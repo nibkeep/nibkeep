@@ -123,7 +123,7 @@ fn a_tree_and_its_git_repositories_reach_the_other_computer() {
 		.ok()
 		.stdout_eq(str![[r#"
 Started the tree notes in [ROOT]/laptop/library/notes: 2 files, committed as revision [SHORT_ID]
-new       proj, a Git repository
+  new       proj, a Git repository
 
 "#]]);
 	synced(&laptop, &desktop).ok();
@@ -166,7 +166,7 @@ Nothing changed in the tree's copy here
 		.ok()
 		.stdout_eq(str![[r#"
 Committed 1 change as revision [SHORT_ID]
-new       tools, a Git repository
+  new       tools, a Git repository
 
 "#]]);
 	synced(&laptop, &desktop).ok();
@@ -220,7 +220,7 @@ Wrote .nib into the tree's folder, which tells nib there which library to use
 		.ok()
 		.stdout_eq(str![[r#"
 Committed 1 change as revision [SHORT_ID]
-new       plan.md
+  new       plan.md
 
 "#]]);
 	synced(&laptop, &desktop).ok();
@@ -308,11 +308,11 @@ fn commit_apart(laptop: &Device, notes: &Path, desktop: &Device, on_desktop: &Pa
 		.ok()
 		.stdout_eq(str![[r#"
 Committed 5 changes as revision [SHORT_ID]
-new       new.md
-edited    notes.md
-edited    old.md
-edited    photo.bin
-edited    plan.md
+  new       new.md
+  edited    notes.md
+  edited    old.md
+  edited    photo.bin
+  edited    plan.md
 
 "#]]);
 	write(on_desktop, "notes.md", b"one\ntwo\nthree\nFOUR, desktop\n");
@@ -323,10 +323,10 @@ edited    plan.md
 		.ok()
 		.stdout_eq(str![[r#"
 Committed 4 changes as revision [SHORT_ID]
-deleted   old.md
-edited    notes.md
-edited    photo.bin
-edited    plan.md
+  deleted   old.md
+  edited    notes.md
+  edited    photo.bin
+  edited    plan.md
 
 "#]]);
 }
@@ -379,10 +379,10 @@ competing old.md: deleted on one device while changed on another; a commit keeps
 		.ok()
 		.stdout_eq(str![[r#"
 Committed 4 changes as revision [SHORT_ID]
-edited    notes.md
-edited    old.md
-edited    photo.bin
-edited    plan.md
+  edited    notes.md
+  edited    old.md
+  edited    photo.bin
+  edited    plan.md
 
 "#]]);
 }

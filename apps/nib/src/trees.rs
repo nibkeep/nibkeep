@@ -1603,8 +1603,10 @@ fn start_command<E: Environment>(
 		started.root.display(),
 		count(started.committed.changes.len(), "file", "files"),
 	)?;
-	secret_text(&started.committed, output)?;
-	repositories_text(&started.committed.repositories, output)?;
+	indented(output, |listed| {
+		secret_text(&started.committed, listed)?;
+		repositories_text(&started.committed.repositories, listed)
+	})?;
 	pointer_text(&settled, output)
 }
 
@@ -1689,17 +1691,10 @@ fn status_output(
 			output,
 		);
 	}
-	let nothing = status.changes.is_empty()
-		&& status.behind.is_empty()
-		&& status.competing.is_empty()
-		&& status.skipped.is_empty()
-		&& status.cut_short.is_empty()
-		&& status.sealed.is_empty()
-		&& repositories.changes.is_empty()
-		&& repositories.work.is_empty();
-	if nothing {
+	// Said first, above whatever else is listed: a status that lists only what changed
+	// elsewhere, or what no commit takes, does not read as changes here.
+	if status.changes.is_empty() && repositories.changes.is_empty() {
 		writeln!(output, "Nothing changed in the tree's copy here")?;
-		return Ok(());
 	}
 	changes_text(&status.changes, output)?;
 	for path in &status.secret {
@@ -1775,14 +1770,17 @@ fn committed_output(
 	}
 	let Some(revision) = committed.revision.map(short) else {
 		writeln!(output, "Nothing to commit")?;
-		return secret_text(committed, output);
+		return indented(output, |listed| secret_text(committed, listed));
 	};
 	// The repositories' changes count with the files', as both are listed below.
 	let recorded = committed.changes.len() + committed.repositories.len();
 	let changes = count(recorded, "change", "changes");
 	writeln!(output, "Committed {changes} as revision {revision}")?;
-	changes_text(&committed.changes, output)?;
-	secret_text(committed, output)?;
+	indented(output, |listed| {
+		changes_text(&committed.changes, listed)?;
+		secret_text(committed, listed)?;
+		repositories_text(&committed.repositories, listed)
+	})?;
 	if *purged > 0 {
 		writeln!(
 			output,
@@ -1796,7 +1794,21 @@ fn committed_output(
 			count(committed.made_secret.len(), "file", "files")
 		)?;
 	}
-	repositories_text(&committed.repositories, output)
+	Ok(())
+}
+
+/// Prints what `list` prints, each line set in by two spaces, as what a commit recorded is
+/// listed under its line: so it does not read as a status, which lists changes not set in.
+fn indented(
+	output: &mut dyn Write,
+	list: impl FnOnce(&mut dyn Write) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+	let mut listed = Vec::new();
+	list(&mut listed)?;
+	for line in String::from_utf8_lossy(&listed).lines() {
+		writeln!(output, "  {line}")?;
+	}
+	Ok(())
 }
 
 /// Prints changes, one a line, as a word and a path, ordered by what they are and then by
@@ -1968,11 +1980,7 @@ fn log_output(
 				writeln!(output, "    {line}")?;
 			}
 		}
-		let mut changes = Vec::new();
-		changes_text(&entry.changes, &mut changes)?;
-		for line in String::from_utf8_lossy(&changes).lines() {
-			writeln!(output, "  {line}")?;
-		}
+		indented(output, |listed| changes_text(&entry.changes, listed))?;
 	}
 	Ok(())
 }

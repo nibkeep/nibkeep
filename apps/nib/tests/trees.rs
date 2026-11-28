@@ -223,7 +223,7 @@ fn init_in_the_librarys_folder_makes_any_folder_a_tree_that_names_the_library() 
 	let committed = test.nib(&["commit", "-m", "Plan"]).expect("commits");
 	assert_eq!(
 		ids_hidden(&committed),
-		"Committed 1 change as revision <id>\nnew       docs/plan.md\n"
+		"Committed 1 change as revision <id>\n  new       docs/plan.md\n"
 	);
 	let whole = test.nib(&["status", "--library-wide"]).expect("status");
 	assert!(whole.starts_with("Ada, on laptop, in "), "{whole}");
@@ -598,7 +598,7 @@ fn status_and_commit_show_and_record_what_changed() {
 		.expect("commits");
 	assert_eq!(
 		ids_hidden(&committed),
-		"Committed 2 changes as revision <id>\ndeleted   docs/plan.md\nnew       docs/new.md\n"
+		"Committed 2 changes as revision <id>\n  deleted   docs/plan.md\n  new       docs/new.md\n"
 	);
 	test.here = here.clone();
 	assert_eq!(
@@ -1123,6 +1123,35 @@ fn restore_and_revert_write_the_copy_and_record_nothing() {
 }
 
 #[test]
+fn a_status_says_when_nothing_waits_to_be_committed_whatever_else_it_lists() {
+	let (mut test, _) = with_two_commits("tree nothing to commit");
+	let here = test.here.clone();
+	// A restore over edits keeps them beside the copy, which the status lists and no commit
+	// takes.
+	write(&here, "notes.md", "mine\n");
+	test.nib(&["restore", "notes.md"]).expect("restores");
+	let clean = "Nothing changed in the tree's copy here\n\
+		skipped   notes.md.orig: NibKeep wrote it, the edits a restore took from the copy; \
+		rename it to keep it in the tree\n";
+	assert_eq!(test.nib(&["status"]).expect("status"), clean);
+
+	// What a commit recorded is listed under it, set in, so that a status printed right after
+	// it does not read as one with it.
+	write(&here, "notes.md", "one\nTWO\nthree\n");
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		"edited    notes.md\nskipped   notes.md.orig: NibKeep wrote it, the edits a restore \
+		 took from the copy; rename it to keep it in the tree\n"
+	);
+	let committed = test.nib(&["commit", "-m", "Third"]).expect("commits");
+	assert_eq!(
+		ids_hidden(&committed),
+		"Committed 1 change as revision <id>\n  edited    notes.md\n"
+	);
+	assert_eq!(test.nib(&["status"]).expect("status"), clean);
+}
+
+#[test]
 fn a_tree_is_cloned_into_a_new_folder_at_a_revision() {
 	let (mut test, revisions) = with_two_commits("tree cloned");
 	let here = test.here.clone();
@@ -1291,7 +1320,7 @@ fn a_tree_records_its_git_repositories_when_it_starts() {
 		.nib(&["init", "--yes", "--message", "Start"])
 		.expect("starts");
 	assert!(
-		started.contains("new       proj, a Git repository"),
+		started.contains("\n  new       proj, a Git repository"),
 		"{started}"
 	);
 	assert!(!started.contains("README"), "{started}");
@@ -1330,7 +1359,8 @@ fn a_commit_records_what_changed_of_a_repository_and_pin_pins_it() {
 	);
 	let committed = test.nib(&["commit", "-m", "Backup"]).expect("commits");
 	assert!(
-		committed.contains("edited    proj, a Git repository's remotes, branch or pinned commit"),
+		committed
+			.contains("\n  edited    proj, a Git repository's remotes, branch or pinned commit"),
 		"{committed}"
 	);
 	// The repository's change counts, as the files' do.
@@ -1439,7 +1469,7 @@ fn a_tree_keeps_its_env_as_a_secret_file_read_with_the_secrets_alone() {
 	// The library's first secret sets up its secrets, with a passphrase of their own.
 	test.passphrases = ["secrets passphrase", "secrets passphrase"].into();
 	let started = test.nib(&["init", "--yes"]).expect("starts");
-	assert!(started.contains("secret    .env"), "{started}");
+	assert!(started.contains("\n  secret    .env"), "{started}");
 	assert!(started.contains("2 files"), "{started}");
 
 	// A later edit is a secret file's, which needs the passphrase to commit.
@@ -1454,10 +1484,10 @@ fn a_tree_keeps_its_env_as_a_secret_file_read_with_the_secrets_alone() {
 	let left = test
 		.nib(&["commit", "--leave-secrets"])
 		.expect("commits the rest");
-	assert!(left.contains("left      .env"), "{left}");
+	assert!(left.contains("\n  left      .env"), "{left}");
 	test.passphrases = ["secrets passphrase"].into();
 	let committed = test.nib(&["commit"]).expect("commits");
-	assert!(committed.contains("secret    .env"), "{committed}");
+	assert!(committed.contains("\n  secret    .env"), "{committed}");
 
 	// Its lines show only when asked for.
 	write(&here, ".env", "TOKEN=third\n");
@@ -1507,7 +1537,7 @@ fn a_tree_of_another_space_takes_its_first_secret_file_as_the_personal_space_s_w
 	test.passphrases = ["secrets passphrase", "secrets passphrase"].into();
 	let committed = test.nib(&["commit"]).expect("commits");
 	assert!(
-		committed.contains("secret    power-switch/wifi.env"),
+		committed.contains("\n  secret    power-switch/wifi.env"),
 		"{committed}"
 	);
 	// In a space that has none yet, the passphrase of the locked secrets is enough.
@@ -1518,7 +1548,7 @@ fn a_tree_of_another_space_takes_its_first_secret_file_as_the_personal_space_s_w
 	write(&test.here, ".env", "TOKEN=s3ntinel\n");
 	test.passphrases = ["secrets passphrase"].into();
 	let committed = test.nib(&["commit"]).expect("commits");
-	assert!(committed.contains("secret    .env"), "{committed}");
+	assert!(committed.contains("\n  secret    .env"), "{committed}");
 }
 
 #[test]
