@@ -4,7 +4,7 @@
 use crate::common::{DRIFT, Device, add, text, texts};
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_log::{Log, LogError, Received, SpaceKeys};
-use nibkeep_model::storage::{Memory, Origin, Recorded, Statements};
+use nibkeep_model::storage::{Memory, Origin, Recorded, Removal, Statements};
 use nibkeep_model::{FieldName, Statement};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::{Clock, Timestamp};
@@ -213,6 +213,27 @@ impl Statements for Failing {
 			self.write()?;
 		}
 		let Ok(()) = self.memory.note_replaced(id, replaced);
+		Ok(())
+	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, Self::Error> {
+		Ok(self
+			.memory
+			.removals(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), Self::Error> {
+		// A note of none writes nothing.
+		let ids: Vec<StatementId> = ids.into_iter().collect();
+		if !ids.is_empty() {
+			self.write()?;
+		}
+		let Ok(()) = self.memory.note_removed(ids, removal);
 		Ok(())
 	}
 }

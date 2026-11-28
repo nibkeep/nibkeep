@@ -28,7 +28,7 @@ pub(crate) fn status(
 		&[Checkout],
 		&std::collections::BTreeMap<nibkeep_base::SpaceId, nibkeep_node::ThumbnailCounts>,
 	),
-	checks: Checks<'_>,
+	(checks, conflicts): (Checks<'_>, &[SpaceConflict]),
 	folder: &std::path::Path,
 	json: bool,
 	output: &mut dyn Write,
@@ -69,6 +69,7 @@ pub(crate) fn status(
 			"spaces": spaces,
 			"checkouts": checkouts,
 			"checks": checks_json(&checks),
+			"conflicts": conflicts.iter().map(conflict_json).collect::<Vec<_>>(),
 		});
 		return print_json(&value, output);
 	}
@@ -98,6 +99,7 @@ pub(crate) fn status(
 		)?;
 	}
 	checks_text(&checks, output)?;
+	conflicts_text(conflicts, output)?;
 	if checkouts.is_empty() {
 		return Ok(());
 	}
@@ -124,6 +126,65 @@ pub(crate) fn status(
 				checkout.path.display()
 			)?;
 		}
+	}
+	Ok(())
+}
+
+/// A value that waits for a person to settle it, in a space, with its entity's name.
+pub(crate) struct SpaceConflict {
+	/// The space.
+	pub(crate) space: nibkeep_base::SpaceId,
+	/// The entity's name, if it has one.
+	pub(crate) name: Option<String>,
+	/// The conflict.
+	pub(crate) conflict: nibkeep_node::Conflict,
+}
+
+/// A conflict that waits for a person, in JSON.
+fn conflict_json(found: &SpaceConflict) -> serde_json::Value {
+	let conflict = &found.conflict;
+	json!({
+		"space": found.space.to_string(),
+		"entity": conflict.entity.to_string(),
+		"name": found.name,
+		"field": conflict.field.to_string(),
+		"statement": conflict.statement.to_string(),
+		"clash": conflict.clash,
+		"removal": conflict.removal,
+		"competing": conflict.competing,
+	})
+}
+
+/// Prints the conflicts that wait for a person, each with what keeps it open.
+fn conflicts_text(conflicts: &[SpaceConflict], output: &mut dyn Write) -> Result<(), CliError> {
+	if conflicts.is_empty() {
+		return Ok(());
+	}
+	writeln!(
+		output,
+		"{}, which nib show shows, and a new value or a removal settles:",
+		count(conflicts.len(), "conflict", "conflicts")
+	)?;
+	for found in conflicts {
+		let conflict = &found.conflict;
+		let mut kinds = Vec::new();
+		if conflict.clash {
+			kinds.push("edits clash");
+		}
+		if conflict.removal {
+			kinds.push("edited while removed elsewhere");
+		}
+		if conflict.competing {
+			kinds.push("competing values");
+		}
+		writeln!(
+			output,
+			"  {}  {}  {}: {}",
+			short(conflict.entity),
+			found.name.as_deref().unwrap_or("(no name)"),
+			conflict.field,
+			kinds.join(", ")
+		)?;
 	}
 	Ok(())
 }
@@ -2636,6 +2697,9 @@ pub(crate) fn entity(
 				} else if shown.presence == Presence::DateUnknown && dated {
 					notes.push("date unknown".to_owned());
 				}
+				if let Some(conflict) = &shown.conflict {
+					notes.extend(conflict_notes(conflict));
+				}
 				let mut text = if notes.is_empty() {
 					text
 				} else {
@@ -2665,6 +2729,29 @@ pub(crate) fn entity(
 	}
 	print_lines(&lines, output)?;
 	linked_from((view.id, links, more), recorded_before, name_of, output)
+}
+
+/// What a conflict of a value says beside it: edits that clash, and an edit made apart from
+/// a removal.
+fn conflict_notes(conflict: &nibkeep_node::ValueConflict) -> Vec<String> {
+	let mut notes = Vec::new();
+	if conflict.clash {
+		notes.push("conflict: edits clash".to_owned());
+	}
+	if !conflict.removed.is_empty() {
+		notes.push("conflict: edited while removed elsewhere".to_owned());
+	}
+	notes
+}
+
+/// A value's conflict in JSON, or null.
+fn value_conflict_json(conflict: Option<&nibkeep_node::ValueConflict>) -> serde_json::Value {
+	conflict.map_or(serde_json::Value::Null, |conflict| {
+		json!({
+			"clash": conflict.clash,
+			"removed": conflict.removed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		})
+	})
 }
 
 /// Prints the values of a secret field, one per line, or in JSON with the entity and the
@@ -2976,6 +3063,8 @@ fn entity_json(
 				.map(|shown| {
 					json!({
 						"statement": shown.statement.to_string(),
+						"statements": shown.statements.iter().map(ToString::to_string).collect::<Vec<_>>(),
+						"conflict": value_conflict_json(shown.conflict.as_ref()),
 						"kind": kind_json(shown.value.kind()),
 						"value": value_json(&shown.value),
 						"valid_time": shown.valid_time.as_ref().map(ToString::to_string),

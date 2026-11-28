@@ -50,7 +50,7 @@ fn setting_a_field_replaces_the_values_the_writer_saw() {
 }
 
 #[test]
-fn concurrent_writes_keep_both_values() {
+fn concurrent_edits_of_one_value_keep_both_and_clash() {
 	let first = set(1, 1, NAME, text("Grandma"), &[]);
 	let phone = set(2, 1, NAME, text("Granny"), &[1]);
 	let laptop = set(3, 1, NAME, text("Gran"), &[1]);
@@ -65,13 +65,19 @@ fn concurrent_writes_keep_both_values() {
 			values(state.current(entity(1), &field(NAME)).infallible()),
 			[text("Granny"), text("Gran")]
 		);
-		let Resolution::Competing(competing) = state
+		// One value, the edit with the smaller ID shown, whose edits clash.
+		let Resolution::Values(shown) = state
 			.resolve(entity(1), &field(NAME), Some(&one))
 			.infallible()
 		else {
-			panic!("the values compete");
+			panic!("the edits are of one value");
 		};
-		assert_eq!(values(competing), [text("Granny"), text("Gran")]);
+		assert_eq!(values(shown), [text("Granny")]);
+		let merged = state
+			.values(entity(1), &field(NAME), Some(&one))
+			.infallible();
+		assert_eq!(merged[0].heads, [statement_id(2), statement_id(3)]);
+		assert!(merged[0].clash.is_some());
 	}
 }
 

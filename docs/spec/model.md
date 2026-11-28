@@ -117,7 +117,22 @@ An operation of another kind, from a newer version of this specification, is kep
 
 The *current* statements are the asserted statements that no operation supersedes. This depends only on the set of operations, so devices that have received the same operations have the same current statements, in whatever order they arrived.
 
-- **Setting** a field corrects what it shows. It supersedes the statements that the writer's app showed for the field on the day it was showing (today, unless another day was chosen, below), and the statements that repeat their value and qualifiers. In a field whose last writer wins, it supersedes every current statement. Statements of other days, which it did not show, stay: they are the field's history in the world. Two devices that set a field at the same time leave two current values ([concurrent edits](../Technical-design.md#51-statements-and-operations)).
+**Values and their edits.** The current statements of an entity's field that share history (section 5) are one value. Each of them is an *edit* of it, made apart from the others, as on two devices offline. Current statements with no history in common are different values. The statements of a field whose last writer wins are never merged.
+
+**Merging edits.** The edits of a value merge in the order of their IDs, each from where it splits from those before it, its *base* (section 5). So every replica shows the same merge.
+
+- A value and its qualifiers merge as one, compared without the notes of moves and migrations (section 4). Where one side left them as the base has them, the other side's count. Where both made the same change, it counts once.
+- Where both changed them apart, a text merges by lines and then by words, as [Merging text](merge.md) says, if both sides have the same qualifiers and the base holds text too. The text of a field whose values are codes (section 8), such as passwords, and of the fields that NibKeep reserves for entities, qualifiers, types and fields (sections 4, 7 and 8) merges whole, as values of every other kind do.
+- Anything else *clashes*: both sides changed the value apart, or the same part of a text. Where bases merge first, as section 5 says, a clash takes the base's side.
+- More than 16 edits of one value clash whole, which bounds the work that a faulty replica can make every view of it do.
+
+The merge is shown, never written. The value shows under the ID of its edit with the smallest ID, and the log gains nothing until a person edits it. Search finds the words of each edit.
+
+**Conflicts.** A value whose edits clash is a *conflict*. It shows the side of the edit with the smallest ID where they clash, and is marked, with its base and each side, until a person settles it. A value edited apart from its removal is a conflict too: its history holds a statement that a retraction took away, and one of its edits was made in a change that does not build on the retraction's ([Log](log.md#3-history)). A retraction that could not supersede that statement, as one that names another entity, does not count, nor does one in the edit's own change, as a secret edit retracts what it replaces beside it (section 9).
+
+**Settling.** Every write names the statements it replaces, those that the writer's app showed. Setting a value replaces every edit behind it, and a change that builds on a removal knows of it. So setting the value settles its conflict, and so does removing it. A write that names only some of a value's edits leaves the others, which merge with it as before.
+
+- **Setting** a field corrects what it shows. It supersedes the edits behind the values that the writer's app showed for the field on the day it was showing (today, unless another day was chosen, below), and the statements that repeat their value and qualifiers. In a field whose last writer wins, it supersedes every current statement. Statements of other days, which it did not show, stay: they are the field's history in the world. What another device wrote meanwhile stays, and merges with what was set ([concurrent edits](../Technical-design.md#51-statements-and-operations)).
 - **Adding** a value supersedes nothing. A change in the world, such as a new employer, a marriage or a weighing, is added with the date it happened, or as an interval when its end is known too. A second phone number, or a competing claim with its own source, is added too.
 - **Removing** a value retracts the statements that show it on the chosen day, and those that repeat them. The same value on other days stays. In a field whose last writer wins, it retracts every current statement. A wrong value in the past is corrected by superseding its statement alone.
 
@@ -140,7 +155,7 @@ How the current statements of a field are shown depends on the field's multiplic
 
 | Multiplicity | Shown |
 | --- | --- |
-| One | The value that came last by the chosen day (below). Several values that are shown together are *competing values*, until a person chooses one by setting the field, or corrects their dates |
+| One | The value that came last by the chosen day (below). Several values that are shown together, which share no history, are *competing values*, until a person chooses one by setting the field, or corrects their dates |
 | Many | All values shown on the chosen day, in the order of section 11 |
 | Last writer wins | The statement recorded last by system time, and among statements recorded at the same time, the one with the greatest ID. Meant for low-value fields such as "last opened" |
 

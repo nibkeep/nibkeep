@@ -1,13 +1,13 @@
 //! Two computers of the person's on the home network: one joins the other's library with the
 //! code it shows, typed again if mistyped, both change it and sync, a value changed on both
-//! while apart competes until one is chosen, and a revoked device syncs no more.
+//! while apart is a conflict until one is chosen, and a revoked device syncs no more.
 
 use nibkeep_end_to_end::{Device, EndToEnd, str};
 
 use crate::common::{paired, pairing_alone, synced};
 
-/// The names that compete in an entity's field of names, sorted.
-fn competing_names(device: &Device, entity: &str) -> Vec<String> {
+/// Of an entity's name, how many edits are behind it, and whether they clash.
+fn edits_of_name(device: &Device, entity: &str) -> (usize, bool) {
 	let entity = device.nib(&["--json", "show", entity]).ok().json();
 	let name = entity["fields"]
 		.as_array()
@@ -15,20 +15,19 @@ fn competing_names(device: &Device, entity: &str) -> Vec<String> {
 		.iter()
 		.find(|field| field["name"] == "org.nibkeep.name")
 		.expect("a name");
-	assert_eq!(name["competing"], true, "{name}");
-	let mut names: Vec<String> = name["values"]
+	assert_eq!(name["competing"], false, "{name}");
+	let values = name["values"].as_array().expect("values");
+	assert_eq!(values.len(), 1, "{name}");
+	let edits = values[0]["statements"]
 		.as_array()
-		.expect("values")
-		.iter()
-		.map(|value| value["value"]["full"].as_str().expect("a name").to_owned())
-		.collect();
-	names.sort_unstable();
-	names
+		.expect("statements")
+		.len();
+	(edits, values[0]["conflict"]["clash"] == true)
 }
 
 #[test]
 #[ignore = "end-to-end: cargo end-to-end"]
-fn two_computers_pair_sync_compete_and_part() {
+fn two_computers_pair_sync_settle_a_conflict_and_part() {
 	let test = EndToEnd::new("two devices");
 	let (laptop, desktop) = paired(&test);
 
@@ -55,8 +54,8 @@ Synced with nib on laptop: sent 1 change, received 1 change.
 "#]]);
 	}
 
-	// Renamed on both while apart, the two names compete once synced, and both show the same:
-	// in the order of the changes' IDs, which are random.
+	// Renamed on both while apart, the two names are edits of one, which clash once synced,
+	// and both show the same: the edit with the smaller ID, which is random, marked.
 	laptop
 		.nib(&["edit", &grace, "name=Grace Brewster Hopper"])
 		.ok();
@@ -66,7 +65,7 @@ Synced with nib on laptop: sent 1 change, received 1 change.
 [..]
   id                [ID]
   type              std.person
-  org.nibkeep.name  [..]; [..]  (competing)
+  org.nibkeep.name  [..] (conflict: edits clash)
 
 "#]]);
 	assert_eq!(
@@ -74,11 +73,15 @@ Synced with nib on laptop: sent 1 change, received 1 change.
 		shown.stdout,
 		"the same on both"
 	);
-	assert_eq!(
-		competing_names(&laptop, &grace),
-		["Amazing Grace", "Grace Brewster Hopper"]
-	);
-	// One chosen, the competition ends, on both once synced.
+	assert_eq!(edits_of_name(&laptop, &grace), (2, true));
+	let conflicts = |device: &Device| {
+		device.nib(&["--json", "status"]).ok().json()["conflicts"]
+			.as_array()
+			.expect("conflicts")
+			.len()
+	};
+	assert_eq!(conflicts(&desktop), 1, "status lists it");
+	// One chosen, the conflict ends, on both once synced.
 	desktop
 		.nib(&["edit", &grace, "name=Grace Brewster Hopper"])
 		.ok();
@@ -90,6 +93,7 @@ Grace Brewster Hopper
   org.nibkeep.name  Grace Brewster Hopper
 
 "#]]);
+	assert_eq!(conflicts(&laptop), 0, "settled");
 
 	// Revoked by the laptop, the desktop syncs with it no more, and what it adds stays its own.
 	laptop

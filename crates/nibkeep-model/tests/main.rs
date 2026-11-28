@@ -4,6 +4,7 @@ mod common;
 mod history;
 mod known_fields;
 mod languages;
+mod merging;
 mod migrations;
 mod names;
 mod new_values;

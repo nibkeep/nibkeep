@@ -250,7 +250,9 @@ impl Model {
 			Edit::AddForm { .. } | Edit::RemoveForm(..) | Edit::RemoveFormIn { .. } => {
 				unreachable!("the simulation writes no forms")
 			}
-			Edit::Replace { .. } => unreachable!("the simulation writes no replacements"),
+			Edit::Replace { .. } | Edit::Settle { .. } => {
+				unreachable!("the simulation writes no replacements")
+			}
 			Edit::Delete => {
 				let changes = !entity.deleted;
 				entity.deleted = true;

@@ -135,7 +135,7 @@ fn a_correction_replaces_what_shows_and_keeps_its_date() {
 }
 
 #[test]
-fn a_correction_made_while_another_device_corrected_competes_with_it() {
+fn a_correction_made_while_another_device_corrected_clashes_with_it() {
 	let mut rng = TestRng::new("corrections apart");
 	let (mut library, person) = employed("corrections apart", &mut rng);
 	let personal = library.personal_space();
@@ -170,20 +170,22 @@ fn a_correction_made_while_another_device_corrected_competes_with_it() {
 		&today(),
 		&mut rng,
 	);
-	// Each keeps the date of what it corrected, so they compete, rather than the later one
-	// hiding the other as history.
+	// Each keeps the date of what it corrected, so they are edits of one value, which clash,
+	// rather than the later one hiding the other as history.
 	let on = shown(&library, person, "local.employer", day("2026-10-12"));
-	assert_eq!(on.len(), 2, "{on:?}");
-	assert!(on.contains(&dated("Globex Inc", "2019-03")), "{on:?}");
+	assert_eq!(on.len(), 1, "{on:?}");
 	assert!(
-		on.contains(&dated("Globex Corporation", "2019-03")),
+		on[0] == dated("Globex Inc", "2019-03") || on[0] == dated("Globex Corporation", "2019-03"),
 		"{on:?}"
 	);
+	let view = view(&library);
+	let employer = view.values(&name("local.employer"));
+	assert_eq!(employer[0].statements.len(), 2);
 	assert!(
-		view(&library)
-			.fields
-			.iter()
-			.any(|field| field.field == name("local.employer") && field.competing)
+		employer[0]
+			.conflict
+			.as_ref()
+			.is_some_and(|conflict| conflict.clash)
 	);
 }
 

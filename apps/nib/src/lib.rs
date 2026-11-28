@@ -2975,7 +2975,7 @@ fn run_command<E: Environment>(
 			&[][..],
 			&std::collections::BTreeMap::new(),
 		);
-		return output::status(status, checks, &folder, cli.json, output);
+		return output::status(status, (checks, &[]), &folder, cli.json, output);
 	}
 	if let Command::Verify {
 		drive_checked: true,
@@ -5401,9 +5401,22 @@ fn reading_command<E: Environment>(
 			for space in library.spaces() {
 				thumbnails.insert(space, library.thumbnail_counts(space)?);
 			}
+			// The values that wait for a person to settle them, with their entities' names.
+			let day = dating(environment, environment.now(), None).day;
+			let mut conflicts = Vec::new();
+			for space in library.spaces() {
+				for conflict in library.conflicts(space, day)? {
+					let name = library.name(space, conflict.entity)?;
+					conflicts.push(output::SpaceConflict {
+						space,
+						name,
+						conflict,
+					});
+				}
+			}
 			output::status(
 				(&library.status()?, &checkouts, &thumbnails),
-				checks,
+				(checks, &conflicts),
 				library_folder,
 				json,
 				output,

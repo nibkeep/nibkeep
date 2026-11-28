@@ -144,6 +144,31 @@ impl<S: Statements> History<'_, S> {
 		self.merged_base(&sides, (read, merge), &mut Graph::new(), &mut budget)
 	}
 
+	/// The base that `sides` merge from, each side the statements behind it, as
+	/// [`History::merge_base`] says of single statements: so a merge of several statements
+	/// takes the next from where it splits from those before it. `graph` keeps the parents
+	/// that were looked up, for the next call.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read, or what `read` or `merge` return.
+	pub fn merge_base_of<T, E: From<S::Error>>(
+		&self,
+		sides: &[&[StatementId]],
+		graph: &mut Graph,
+		(read, merge): (
+			&mut impl FnMut(StatementId) -> Result<T, E>,
+			&mut impl FnMut(Option<&T>, T, T) -> Result<T, E>,
+		),
+	) -> Result<Option<T>, E> {
+		let sides: Vec<BTreeSet<StatementId>> = sides
+			.iter()
+			.map(|side| side.iter().copied().collect())
+			.collect();
+		let mut budget = MOST_MERGES;
+		self.merged_base(&sides, (read, merge), graph, &mut budget)
+	}
+
 	/// The statements that `heads` build on, themselves among them, with each one's parents
 	/// added to `graph`, where those already there are not looked up again.
 	fn reach(

@@ -3573,6 +3573,7 @@ dependencies = [
  "blake3",
  "icu_locale",
  "nibkeep-base",
+ "nibkeep-merge",
  "nibkeep-testkit",
  "nibkeep-time",
  "proptest",

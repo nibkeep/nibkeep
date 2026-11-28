@@ -12,6 +12,7 @@ mod checkouts;
 mod choices;
 mod claims;
 mod common;
+mod conflicts;
 mod consent;
 mod copies;
 mod dropping;

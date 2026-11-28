@@ -40,11 +40,12 @@ pub use library::checkouts::{
 	CheckedOut, Checkout, CopyState, EditsRecorded, Ended, remove_view_copies,
 };
 pub use library::claims::ClaimInSpace;
+pub use library::conflicts::{Conflict, ConflictView, Piece, Side};
 pub use library::copies::{ReplicaCopy, TakenIn};
 pub use library::dropping::{DropRefusal, DropRefusals, DropStage, DropWait, Dropping};
 pub use library::entities::{
 	Census, DatedValue, Dating, Edit, EntityView, FieldView, Listed, More, NewValue, OtherForm,
-	Searched, ShownValue,
+	Searched, ShownValue, ValueConflict,
 };
 pub use library::export::{ExportCheck, ExportKind, ExportProblem, Exported, OWN_RECORDS};
 pub use library::files::{AddedFile, Question, resolved_path};

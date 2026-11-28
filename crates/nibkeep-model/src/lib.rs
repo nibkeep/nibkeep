@@ -17,6 +17,7 @@ mod statement;
 pub mod storage;
 mod types;
 mod value;
+mod values;
 
 pub use history::{Graph, History};
 pub use kinds::{Decimal, Name, ParseValueError, Quantity};
@@ -24,7 +25,8 @@ pub use language::{Languages, ParseLanguagesError, Tag};
 pub use name::{FieldName, MigrationName, ParseNameError, TypeName};
 pub use qualifiers::Qualifiers;
 pub use schema::{DefinitionError, Types};
-pub use state::{Counted, Resolution, State, content, presence_on};
+pub use state::{Counted, CountedValues, Resolution, State, content, presence_on};
 pub use statement::{Operation, Statement, UnknownOperation};
 pub use types::{FieldDef, Fit, Labels, Multiplicity, OtherMultiplicity, TypeDef};
 pub use value::{OtherKind, UnknownValue, Value, ValueKind};
+pub use values::{Clash, FieldValue};

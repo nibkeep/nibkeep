@@ -281,8 +281,15 @@ impl Library {
 	) -> Result<Option<EntityView>, NodeError> {
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
-			let state = stored.log().state_as_of(millis);
-			entity_view(&state, &open.types, &self.languages, entity, day)
+			let log = stored.log();
+			let state = log.state_as_of(millis);
+			entity_view(
+				&state,
+				(&open.types, &self.languages),
+				entity,
+				day,
+				&mut |edit, removal| super::entities::knows(log, edit, removal),
+			)
 		})
 	}
 

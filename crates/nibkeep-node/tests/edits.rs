@@ -621,10 +621,26 @@ fn an_edit_replaces_what_its_app_showed_and_no_more() {
 			values: vec![text("Caliban's War")],
 		}],
 	);
-	// Neither replaces the other: they compete, for a person to choose.
-	let (titles, competing) = values(&library, book, "local.title");
-	assert!(are(&titles, &["Leviathan Wakes (2011)", "Caliban's War"]));
-	assert!(competing);
+	// Neither replaces the other: they are edits of one title, which clash, for a person to
+	// settle; the title shows the edit with the smaller ID meanwhile.
+	let view = library
+		.entity(personal, book, this_day())
+		.expect("a space")
+		.expect("the book");
+	let titles = view.values(&name("local.title"));
+	assert_eq!(titles.len(), 1);
+	assert!(
+		["Leviathan Wakes (2011)", "Caliban's War"]
+			.map(text)
+			.contains(&titles[0].value)
+	);
+	assert_eq!(titles[0].statements.len(), 2);
+	assert!(
+		titles[0]
+			.conflict
+			.as_ref()
+			.is_some_and(|conflict| conflict.clash)
+	);
 }
 
 #[test]

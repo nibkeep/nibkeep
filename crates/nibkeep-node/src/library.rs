@@ -34,6 +34,7 @@ pub(crate) mod behind;
 pub(crate) mod checking;
 pub(crate) mod checkouts;
 pub(crate) mod claims;
+pub(crate) mod conflicts;
 pub(crate) mod copies;
 mod deleting_types;
 pub(crate) mod direct;

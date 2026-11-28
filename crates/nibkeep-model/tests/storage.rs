@@ -202,6 +202,22 @@ where
 	Ok(())
 }
 
+/// Checks that two states note alike the retractions that named each statement.
+fn same_removals<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements<Error = Infallible>,
+	B: Statements<Error = Infallible>,
+{
+	for n in 0..12 {
+		let id = statement_id(n);
+		prop_assert_eq!(
+			one.storage().removals(id).infallible(),
+			other.storage().removals(id).infallible()
+		);
+	}
+	Ok(())
+}
+
 proptest! {
 	#[test]
 	fn opened_secrets_answer_as_if_kept_with_the_ordinary_statements(
@@ -254,6 +270,12 @@ proptest! {
 		}
 		same_answers(&layered, &together)?;
 		same_history(&layered, &together)?;
+		// Retractions are noted as they were written, of secret statements too.
+		let mut written = State::new();
+		for (operation, recorded) in &operations {
+			written.apply(operation, *recorded).infallible();
+		}
+		same_removals(&layered, &written)?;
 
 		// Forgetting one, and then the rest, leaves what the ordinary statements alone say.
 		if let Some((first, _)) = secrets.first() {
@@ -412,6 +434,7 @@ proptest! {
 		}
 		same_answers(&overlay, &together)?;
 		same_history(&overlay, &together)?;
+		same_removals(&overlay, &together)?;
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}

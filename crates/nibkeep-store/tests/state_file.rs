@@ -329,6 +329,17 @@ proptest! {
 			in_memory.apply(&Operation::assert(secret.clone()), *recorded).infallible();
 		}
 		same_answers(&on_disk, &in_memory)?;
+		// Retractions are noted as they were written, of secret statements too.
+		let mut written = State::new();
+		for (operation, origin) in &operations {
+			written.apply_from(operation, *origin).infallible();
+		}
+		for n in 0..13 {
+			prop_assert_eq!(
+				read(on_disk.storage().removals(statement_id(n))),
+				written.storage().removals(statement_id(n)).infallible()
+			);
+		}
 		// Each statement keeps when and by which change it was recorded and restated.
 		let origins = |all: Vec<nibkeep_model::storage::Recorded<'_>>| -> Vec<(Statement, Origin)> {
 			all.into_iter()

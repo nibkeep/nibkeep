@@ -47,7 +47,9 @@ The formats are in the [cryptography specification](spec/crypto.md).
 ### 5.1 Statements and operations
 
 - **Every value is a statement:** a random ID, the entity, the field, the value and its qualifiers. Qualifiers map field names to values, as in Wikidata. They say such things as when a value was true and where it came from.
-- **Two operations change data.** An assertion adds a statement and names the statements it supersedes; a retraction only supersedes. Concurrent writes do not supersede each other, so both values stay until a person chooses, and no clock is needed to notice them.
+- **Two operations change data.** An assertion adds a statement and names the statements it supersedes; a retraction only supersedes. Concurrent writes do not supersede each other, so both stay, and no clock is needed to notice them.
+- **Edits of one value merge, shown and never written** ([data model](spec/model.md#6-current-values)). Current statements that share history, what each replaced, are edits of one value made apart. They merge by the value's kind: text by lines and then by words ([merging text](spec/merge.md)), codes and other kinds whole, a value with its qualifiers. Every replica shows the same merge, and the log gains nothing until a person edits the value. A merge written by the engine would be a change nobody made, which every device would write at once.
+- **What a merge cannot settle is a conflict, for a person:** edits that clash, and an edit made apart from the value's removal, as Git's modify/delete. Whether an edit knew of a removal is read from the changes' parents, which tell exactly which changes an author had seen; so a removal made from a stale view, which named a statement already replaced, is caught too. The state file keeps which change removed each statement, a table rebuilt from the log. Values with no history in common, as two weighings entered for one day, are competing claims, as before. Every write names what it replaces, so an edit of a value names every edit behind it, and settles the conflict. Weighed: a rule on statements' history alone, which settling would have to restate a removed statement for, and which cannot tell a stale removal.
 - **Replicas converge by construction:** the current state is a function of the set of operations, and a past state is the same function over fewer of them.
 - **Names are global and namespaced,** such as `org.nibkeep.name`, so types combine like traits and share fields. Only NibKeep defines fields named `org.nibkeep.`.
 - **Values carry their kind,** so values of a kind an app does not know are kept unchanged.
@@ -184,7 +186,7 @@ Revocations, roles and AI agents add rules of their own, in sections [11](#11-re
 ### 6.6 Ordered lists and long text
 
 - **An ordered list** keeps each item's position on its membership, as a fractional key in a field whose last writer wins, as in Kleppmann's work on moving list elements and in Figma. Moving an item never loses or duplicates it. Items inserted at one place at once on two devices may interleave, which lists ordered by hand can bear.
-- **Long text** waits until notes need it. A CRDT library, such as Loro, Automerge or Yjs, is chosen then.
+- **Long text** merges as any text does, by lines and then by words, from where its edits split ([5.1](#51-statements-and-operations)). Not chosen: a CRDT, which keeps deleted text in its history, where a purge could not destroy it; sends edits a key at a time, against some 330 bytes for each signed change; takes whole the files that other editors write; never reports a clash; and would put its format into the specification. It stays a candidate if two people ever edit one text live.
 
 ## 7. A device's library
 

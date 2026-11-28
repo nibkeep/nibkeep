@@ -61,6 +61,21 @@ impl Origin {
 	}
 }
 
+/// A retraction that took a statement away: when it shows from, what it could supersede, and
+/// the change it came in. A value edited apart from its removal is in conflict with it
+/// ([data model: current values]).
+///
+/// [data model: current values]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/model.md#6-current-values
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Removal {
+	/// When it shows from.
+	pub at: Timestamp,
+	/// Which of the statements whose IDs it named it supersedes.
+	pub scope: Scope,
+	/// The hash of the change it came in, if it came in a change.
+	pub change: Option<Hash>,
+}
+
 /// A statement, with the system time it was first recorded at, and the change that first
 /// asserted it: borrowed from storage in memory, or read from storage on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +474,26 @@ pub trait Statements {
 		id: StatementId,
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), Self::Error>;
+
+	/// The retractions that named the statement with this ID, whether or not it has arrived,
+	/// in order: those that [`Statements::note_removed`] noted.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, Self::Error>;
+
+	/// Notes that a retraction named the statements `ids`, whether or not they have arrived.
+	/// Notes add up, whatever order they come in.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be written.
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), Self::Error>;
 }
 
 /// Which of the statements whose IDs an operation names it supersedes.
@@ -531,6 +566,8 @@ pub struct Memory {
 	again: BTreeMap<StatementId, BTreeSet<Hash>>,
 	/// The statements that each statement replaced, of those that replaced any.
 	replaced: BTreeMap<StatementId, BTreeSet<StatementId>>,
+	/// The retractions that named each statement, of those that any named.
+	removals: BTreeMap<StatementId, BTreeSet<Removal>>,
 }
 
 impl Memory {
@@ -778,6 +815,24 @@ impl Statements for Memory {
 		let mut replaced = replaced.into_iter().peekable();
 		if replaced.peek().is_some() {
 			self.replaced.entry(id).or_default().extend(replaced);
+		}
+		Ok(())
+	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, Infallible> {
+		Ok(self
+			.removals
+			.get(&id)
+			.map_or_else(Vec::new, |removals| removals.iter().copied().collect()))
+	}
+
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), Infallible> {
+		for id in ids {
+			self.removals.entry(id).or_default().insert(removal);
 		}
 		Ok(())
 	}
@@ -1145,6 +1200,19 @@ impl<S: Statements> Statements for Layers<S> {
 	) -> Result<(), S::Error> {
 		self.ordinary.note_replaced(id, replaced)
 	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
+		self.ordinary.removals(id)
+	}
+
+	/// Notes it with the ordinary statements, as [`Statements::note_replaced`] does.
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), S::Error> {
+		self.ordinary.note_removed(ids, removal)
+	}
 }
 
 /// A storage that reads through to another, `base`, and keeps what is written to it in
@@ -1355,6 +1423,20 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		let Ok(()) = self.top.note_replaced(id, replaced);
 		Ok(())
 	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
+		let Ok(top) = self.top.removals(id);
+		Ok(merged(self.base.removals(id)?, top))
+	}
+
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), S::Error> {
+		let Ok(()) = self.top.note_removed(ids, removal);
+		Ok(())
+	}
 }
 
 /// A storage as it stood at the end of a millisecond in the past: the statements recorded
@@ -1497,6 +1579,21 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 		&mut self,
 		_: StatementId,
 		_: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	/// The retractions that had named the statement by then.
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
+		let mut removals = self.base.removals(id)?;
+		removals.retain(|removal| self.by_then(removal.at));
+		Ok(removals)
+	}
+
+	fn note_removed(
+		&mut self,
+		_: impl IntoIterator<Item = StatementId>,
+		_: Removal,
 	) -> Result<(), S::Error> {
 		Ok(())
 	}

@@ -8,7 +8,7 @@ use crate::common;
 use crate::common::{DRIFT, Device, add, field, set, text, texts};
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_log::{Kind, Log, LogError, Parcel, Received, SpaceKeys};
-use nibkeep_model::storage::{Infallibly, Statements};
+use nibkeep_model::storage::{Infallibly, Removal, Statements};
 use nibkeep_model::{Operation, Value};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Clock;
@@ -647,6 +647,18 @@ impl Statements for Opaque {
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), Self::Error> {
 		self.0.note_replaced(id, replaced)
+	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, Self::Error> {
+		self.0.removals(id)
+	}
+
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), Self::Error> {
+		self.0.note_removed(ids, removal)
 	}
 }
 

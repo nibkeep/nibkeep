@@ -507,7 +507,7 @@ flowchart TB
 - **Derived data is disposable.** Search indexes, thumbnails and embeddings can be rebuilt from originals; they may be cached or shared, but are never the only copy of anything. A person's correction, such as a fixed transcript or a confirmed face, becomes regular data.
 - **Peers are known.** Devices sync only with devices that share a space, so NibKeep needs no public discovery network such as a DHT. Devices meet on the LAN, through optional self-hostable rendezvous and relay servers, or via a USB drive carrying an encrypted bundle to a relative without Internet.
 - **Sync is set reconciliation.** Changes and blobs are immutable and named by hash, so two devices find which hashes the other lacks and send only those.
-- **Conflicts are expected.** Two offline edits to one field are kept as concurrent values and shown to a person, as genealogy software keeps disagreements with sources (S2), unless the type says the last writer wins, as for "last opened". Concurrent edits to a binary file make two versions. Nothing is overwritten silently.
+- **Conflicts are expected.** Two offline edits of one value merge where they can, as a spelling fixed on one device and a sentence added on another. Where they clash, or one device removed what the other edited, the value is shown to a person, with both sides, to settle. Values with no history in common, such as two claims with their sources, are kept side by side, as genealogy software keeps disagreements (S2). A type can say the last writer wins, as for "last opened". Concurrent edits to a binary file make two versions. Nothing is overwritten silently.
 
 ### 7.1 Plugins
 

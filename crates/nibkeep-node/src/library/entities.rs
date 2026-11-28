@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nibkeep_base::{EntityId, SpaceId, StatementId};
+use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{LINKED_PERSON, NAME, USER};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
@@ -65,8 +65,15 @@ pub struct FieldView {
 /// A value as it is shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownValue {
-	/// The statement that holds it.
+	/// The statement that holds it: the only one behind it, or the edit with the smallest ID
+	/// where edits made apart merge.
 	pub statement: StatementId,
+	/// The statements behind it, ordered by ID, the first [`ShownValue::statement`]: several
+	/// where edits of it made apart merge, as on two devices offline. An edit of the value
+	/// names them all, as what it replaces.
+	pub statements: Vec<StatementId>,
+	/// What keeps the value from being settled, if anything (`docs/spec/model.md`, section 6).
+	pub conflict: Option<ValueConflict>,
 	/// The value.
 	pub value: Value,
 	/// When it was true, if its valid time can be read: a date for something that happened,
@@ -83,6 +90,18 @@ pub struct ShownValue {
 	pub other_forms: usize,
 	/// The other forms, ordered by the IDs of their statements.
 	pub forms: Vec<OtherForm>,
+}
+
+/// What keeps a value from being settled: edits of it that clash, or that were made apart
+/// from its removal. Setting the value settles it, and so does removing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueConflict {
+	/// Whether its edits clash: then the value shows the side of the edit with the smallest
+	/// ID where they clash.
+	pub clash: bool,
+	/// The statements of its history that a removal took away, ordered by ID, which an edit
+	/// behind it was made without.
+	pub removed: Vec<StatementId>,
 }
 
 /// Another form of a value shown, in another language or script.
@@ -183,6 +202,19 @@ pub enum Edit {
 		/// The statements of the values that the app showed; none if it showed none.
 		shown: Vec<StatementId>,
 		/// The values; without any, the values shown are removed.
+		values: Vec<Value>,
+	},
+	/// Settles a value's conflict, or competing values: makes these the field's values in
+	/// place of the statements named, every edit behind each value, as
+	/// [`ShownValue::statements`] lists them, even where they hold these values already; or,
+	/// without values, removes them. Statements of other fields, or of entities that are
+	/// neither this one nor merged into it, are passed over.
+	Settle {
+		/// The field.
+		field: FieldName,
+		/// The statements that the values replace.
+		statements: Vec<StatementId>,
+		/// The values; without any, the statements are removed.
 		values: Vec<Value>,
 	},
 	/// Adds a value to the field. A second value of a field with one value competes with
@@ -514,6 +546,7 @@ impl Library {
 				&& edits.iter().any(|edit| {
 					matches!(edit, Edit::Set(field, _)
 						| Edit::Replace { field, .. }
+						| Edit::Settle { field, .. }
 						| Edit::Add(field, _)
 						| Edit::Remove(field, _)
 						| Edit::RemoveForm(field, _)
@@ -625,12 +658,13 @@ impl Library {
 	) -> Result<Option<EntityView>, NodeError> {
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
+			let log = stored.log();
 			entity_view(
-				stored.log().state(),
-				&open.types,
-				&self.languages,
+				log.state(),
+				(&open.types, &self.languages),
 				entity,
 				day,
+				&mut |edit, removal| knows(log, edit, removal),
 			)
 		})
 	}
@@ -875,13 +909,24 @@ fn lookup(
 	}
 }
 
-/// An entity of a state, as a person sees it on `day`, as [`Library::entity`] says.
+/// Whether the change `edit` builds on the change `removal`, as `log` holds them: an edit
+/// that knows of a removal settles the conflict between them.
+pub(crate) fn knows<S: Statements, H: nibkeep_log::History<Error = S::Error>>(
+	log: &nibkeep_log::Log<S, H>,
+	edit: Hash,
+	removal: Hash,
+) -> Result<bool, NodeError> {
+	Ok(log.is_ancestor_of(ChangeId::from_hash(removal), ChangeId::from_hash(edit))?)
+}
+
+/// An entity of a state, as a person sees it on `day`, as [`Library::entity`] says; `knows`
+/// tells whether one change builds on another, as [`knows`] does.
 pub(crate) fn entity_view<S: Statements>(
 	state: &State<S>,
-	types: &Types,
-	languages: &Languages,
+	(types, languages): (&Types, &Languages),
 	entity: EntityId,
 	day: Day,
+	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
 ) -> Result<Option<EntityView>, NodeError>
 where
 	NodeError: From<S::Error>,
@@ -897,16 +942,22 @@ where
 			continue;
 		}
 		let definition = types.field(&field);
-		let (statements, competing) =
-			state.resolve_counted(entity, &field, definition.as_ref(), day, languages)?;
+		let (shown, competing) =
+			state.resolve_values(entity, &field, definition.as_ref(), day, languages)?;
 		let mut values = Vec::new();
 		// The field's forms, read once for all its values, when one of them has several.
-		let groups = if statements.iter().any(|(_, forms)| *forms > 1) {
+		let groups = if shown.iter().any(|(_, forms)| *forms > 1) {
 			state.form_groups(entity, &field)?
 		} else {
 			Vec::new()
 		};
-		for (statement, forms) in statements {
+		for (value, forms) in shown {
+			let removed = state.unseen_removals(&value, knows)?;
+			let conflict = (value.clash.is_some() || !removed.is_empty()).then(|| ValueConflict {
+				clash: value.clash.is_some(),
+				removed,
+			});
+			let statement = value.statement;
 			let others = if forms > 1 {
 				other_forms(&groups, &statement)
 			} else {
@@ -914,6 +965,8 @@ where
 			};
 			values.push(ShownValue {
 				statement: statement.id,
+				statements: value.heads,
+				conflict,
 				value: statement.value.clone(),
 				valid_time: statement.qualifiers.valid_time().cloned(),
 				presence: presence_on(&statement, day),
@@ -1368,6 +1421,7 @@ where
 {
 	if let Edit::Set(field, _)
 	| Edit::Replace { field, .. }
+	| Edit::Settle { field, .. }
 	| Edit::Add(field, _)
 	| Edit::Remove(field, _)
 	| Edit::RemoveForm(field, _)
@@ -1390,7 +1444,7 @@ where
 		Edit::Set(field, values) => set_operations(
 			(state, types, languages),
 			(entity, dating),
-			(field, None),
+			(field, None, false),
 			values,
 			&mut assert,
 		)?,
@@ -1401,7 +1455,18 @@ where
 		} => set_operations(
 			(state, types, languages),
 			(entity, dating),
-			(field, Some(&shown)),
+			(field, Some(&shown), false),
+			values,
+			&mut assert,
+		)?,
+		Edit::Settle {
+			field,
+			statements,
+			values,
+		} => set_operations(
+			(state, types, languages),
+			(entity, dating),
+			(field, Some(&statements), true),
 			values,
 			&mut assert,
 		)?,
@@ -1461,7 +1526,7 @@ where
 fn set_operations<S: Statements>(
 	(state, types, languages): (&State<S>, &Types, &Languages),
 	(entity, dating): (EntityId, &Dating),
-	(field, shown): (FieldName, Option<&[StatementId]>),
+	(field, shown, settling): (FieldName, Option<&[StatementId]>, bool),
 	values: Vec<Value>,
 	assert: &mut impl FnMut(FieldName, Value, Qualifiers, Vec<StatementId>) -> Operation,
 ) -> Result<Vec<Operation>, NodeError>
@@ -1474,10 +1539,9 @@ where
 		form,
 	}) = setting(
 		state,
-		types,
-		languages,
+		(types, languages),
 		entity,
-		(&field, shown),
+		(&field, shown, settling),
 		&values,
 		dating,
 	)?
@@ -1669,7 +1733,9 @@ where
 		if whole && is_multiplicity(types.field(&field).as_ref(), Multiplicity::LastWriterWins) {
 			state.current(entity, &field)?
 		} else {
-			with_repeats(state, entity, &field, &forms)?
+			// Every edit behind each value shown goes with it.
+			let now = state.values(entity, &field, types.field(&field).as_ref())?;
+			with_repeats(state, (entity, &field), &now, &forms, true)?
 		};
 	Ok(vec![Operation::retract(entity, ids(&removed))])
 }
@@ -1837,10 +1903,9 @@ struct Form {
 /// statements of the field.
 fn setting<S: Statements>(
 	state: &State<S>,
-	types: &Types,
-	languages: &Languages,
+	(types, languages): (&Types, &Languages),
 	entity: EntityId,
-	(field, shown): (&FieldName, Option<&[StatementId]>),
+	(field, named, settling): (&FieldName, Option<&[StatementId]>, bool),
 	values: &[Value],
 	dating: &Dating,
 ) -> Result<Option<Setting>, NodeError>
@@ -1851,30 +1916,57 @@ where
 		return Err(NodeError::OneValue(field.clone()));
 	}
 	let definition = types.field(field);
+	let now = state.values(entity, field, definition.as_ref())?;
 	// A field whose last writer wins hides older values, which setting it replaces too; any
 	// other field keeps what belongs to other days. One value set in place of the one value
 	// shown corrects the form shown; other settings replace the values shown, every form.
-	let shown = match shown {
+	// Setting what the field shows replaces every edit behind each value; a write that names
+	// statements replaces those, as the writer's app showed them.
+	let shown = match named {
 		Some(ids) => named_statements(state, entity, field, ids)?,
 		None => resolve(state, types, languages, entity, field, dating.day)?.0,
 	};
+	let behind = named.is_none();
 	let last_writer_wins = is_multiplicity(definition.as_ref(), Multiplicity::LastWriterWins);
 	let correcting = !last_writer_wins && shown.len() == 1 && values.len() == 1;
 	let replaced = if last_writer_wins {
 		state.current(entity, field)?
 	} else if correcting {
-		with_repeats(state, entity, field, &shown)?
+		with_repeats(state, (entity, field), &now, &shown, behind)?
 	} else {
 		let forms: Vec<Cow<'_, Statement>> = values_shown(state, entity, field, &shown)?
 			.into_iter()
 			.flatten()
 			.collect();
-		with_repeats(state, entity, field, &forms)?
+		with_repeats(state, (entity, field), &now, &forms, behind)?
 	};
-	let unchanged = same_values(&shown, values)
+	// A write that names statements replaces them, also those replaced since, so that what
+	// it writes builds on what its writer saw: an edit merges with what came meanwhile, and
+	// a removal competes with it.
+	let mut replaced = replaced;
+	if !behind && !last_writer_wins {
+		for statement in &shown {
+			if !replaced.iter().any(|each| each.id == statement.id) {
+				replaced.push(statement.clone());
+			}
+		}
+	}
+	// What the writer saw: the merge of each value whose edits it names, all of them, and a
+	// value that is in conflict, which a setting settles, is never left unchanged.
+	let seen = if behind {
+		shown.clone()
+	} else {
+		as_seen(&now, &shown)
+	};
+	let clashing = behind
+		&& now.iter().any(|value| {
+			value.clash.is_some() && seen.iter().any(|shown| shown.id == value.statement.id)
+		});
+	let unchanged = !settling
+		&& !clashing
+		&& same_values(&seen, values)
 		&& dating.valid_time.as_ref().is_none_or(|valid_time| {
-			shown
-				.iter()
+			seen.iter()
 				.all(|statement| statement.qualifiers.valid_time() == Some(valid_time))
 		});
 	if unchanged {
@@ -1943,23 +2035,58 @@ where
 }
 
 /// Shown statements, with the current statements of the field that repeat their value and
-/// qualifiers, which show as one with them and go with them.
+/// qualifiers, which show as one with them and go with them; with `behind`, each shows a
+/// value of `values`, and every edit behind it goes too.
 fn with_repeats<'a, S: Statements>(
 	state: &'a State<S>,
-	entity: EntityId,
-	field: &FieldName,
+	(entity, field): (EntityId, &FieldName),
+	values: &[nibkeep_model::FieldValue<'_>],
 	shown: &[Cow<'a, Statement>],
+	behind: bool,
 ) -> Result<Vec<Cow<'a, Statement>>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	let shown: BTreeSet<(Vec<u8>, Vec<u8>)> =
+	let contents: BTreeSet<(Vec<u8>, Vec<u8>)> =
 		shown.iter().map(|statement| content(statement)).collect();
+	let mut heads: BTreeSet<StatementId> = BTreeSet::new();
+	if behind {
+		let ids: BTreeSet<StatementId> = shown.iter().map(|statement| statement.id).collect();
+		for value in values {
+			if ids.contains(&value.statement.id) || contents.contains(&content(&value.statement)) {
+				heads.extend(value.heads.iter().copied());
+			}
+		}
+	}
 	Ok(state
 		.current(entity, field)?
 		.into_iter()
-		.filter(|statement| shown.contains(&content(statement)))
+		.filter(|statement| heads.contains(&statement.id) || contents.contains(&content(statement)))
 		.collect())
+}
+
+/// What a writer that named `named` saw of the field's `values`: the merge of each value
+/// whose edits it named, all of them, and else the statements it named.
+fn as_seen<'a>(
+	values: &[nibkeep_model::FieldValue<'_>],
+	named: &[Cow<'a, Statement>],
+) -> Vec<Cow<'a, Statement>> {
+	let ids: BTreeSet<StatementId> = named.iter().map(|statement| statement.id).collect();
+	let mut seen = Vec::new();
+	let mut covered = BTreeSet::new();
+	for value in values {
+		if value.is_merged() && value.heads.iter().all(|head| ids.contains(head)) {
+			seen.push(Cow::Owned(value.statement.clone().into_owned()));
+			covered.extend(value.heads.iter().copied());
+		}
+	}
+	seen.extend(
+		named
+			.iter()
+			.filter(|statement| !covered.contains(&statement.id))
+			.cloned(),
+	);
+	seen
 }
 
 /// Whether removing `value` removes a value shown: the same value, or, for a name given only

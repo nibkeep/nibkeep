@@ -13,6 +13,7 @@ publish.workspace = true
 
 [dependencies]
 nibkeep-base = { workspace = true }
+nibkeep-merge = { workspace = true }
 nibkeep-time = { workspace = true }
 icu_locale = { workspace = true }
 rand_core = { workspace = true }

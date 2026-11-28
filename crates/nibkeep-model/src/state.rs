@@ -7,7 +7,8 @@ use nibkeep_base::cbor;
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::{Day, Presence, Start, Timestamp, happened_by, holds_on};
 
-use crate::storage::{Memory, Origin, Recorded, Scope, Statements};
+use crate::storage::{Memory, Origin, Recorded, Removal, Scope, Statements};
+use crate::values::FieldValue;
 use crate::{
 	FieldDef, FieldName, Languages, Multiplicity, Operation, Statement, Tag, TypeName, Value,
 	fields,
@@ -33,6 +34,10 @@ fn is_own_record(field: &FieldName) -> bool {
 
 /// The values of a field to show, each in the form chosen, with the number of forms it has.
 pub type Counted<'a> = Vec<(Cow<'a, Statement>, usize)>;
+
+/// The values of a field to show, each with the statements behind it, and the number of forms
+/// it has.
+pub type CountedValues<'a> = Vec<(FieldValue<'a>, usize)>;
 
 /// How the current statements of a field are to be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,18 +119,36 @@ impl<S: Statements> State<S> {
 					origin.shown(),
 				)
 			}
-			Operation::Retract { entity, statements } => self.storage.supersede(
-				Scope::named(*entity),
-				statements.iter().copied(),
-				origin.shown(),
-			),
+			Operation::Retract { entity, statements } => {
+				self.remove(Scope::named(*entity), statements, origin)
+			}
 			Operation::RetractSecret { statements } => {
-				self.storage
-					.supersede(Scope::Secret, statements.iter().copied(), origin.shown())
+				self.remove(Scope::Secret, statements, origin)
 			}
 			// An operation that this version does not know has no effect here.
 			Operation::Unknown(_) => Ok(()),
 		}
+	}
+
+	/// Supersedes what a retraction names, and notes the removal, which a value edited apart
+	/// from it is in conflict with.
+	fn remove(
+		&mut self,
+		scope: Scope,
+		statements: &BTreeSet<StatementId>,
+		origin: Origin,
+	) -> Result<(), S::Error> {
+		let at = origin.shown();
+		self.storage.note_removed(
+			statements.iter().copied(),
+			Removal {
+				at,
+				scope,
+				change: origin.change,
+			},
+		)?;
+		self.storage
+			.supersede(scope, statements.iter().copied(), at)
 	}
 
 	/// The part of the state about an entity and the entities merged with it: their
@@ -153,6 +176,11 @@ impl<S: Statements> State<S> {
 					if let Some(at) = self.storage.superseded_at(id)? {
 						let Ok(()) = excerpt.supersede(Scope::Entity(member), [id], at);
 					}
+					// Its history, so that edits of a value merge there as here.
+					let Ok(()) = excerpt.note_replaced(id, self.storage.replaced(id)?);
+					for removal in self.storage.removals(id)? {
+						let Ok(()) = excerpt.note_removed([id], removal);
+					}
 				}
 			}
 		}
@@ -174,6 +202,7 @@ impl<S: Statements> State<S> {
 				excerpt.insert(recorded.statement.into_owned(), origin);
 			}
 		}
+		self.with_histories(&mut excerpt)?;
 		Ok(State::in_storage(excerpt))
 	}
 
@@ -229,7 +258,41 @@ impl<S: Statements> State<S> {
 				excerpt.insert(recorded.statement.into_owned(), origin);
 			}
 		}
+		self.with_histories(&mut excerpt)?;
 		Ok(State::in_storage(excerpt))
+	}
+
+	/// Adds to `excerpt`, which holds current statements, the history of the values whose
+	/// current statements share it: the statements they build on, superseded as here, with
+	/// what each replaced, so that edits of a value merge in the excerpt as in the state.
+	fn with_histories(&self, excerpt: &mut Memory) -> Result<(), S::Error> {
+		let mut heads: BTreeMap<(EntityId, FieldName), Vec<StatementId>> = BTreeMap::new();
+		let Ok(current) = excerpt.current_statements();
+		for recorded in current {
+			let statement = &recorded.statement;
+			heads
+				.entry((statement.entity, statement.field.clone()))
+				.or_default()
+				.push(statement.id);
+		}
+		for ((entity, field), ids) in heads {
+			if ids.len() < 2 {
+				continue;
+			}
+			let fields = [field];
+			for (id, parents) in self.history(entity, &fields).graph(ids)? {
+				let Ok(held) = excerpt.contains(id);
+				if !held && let Some(recorded) = self.storage.get(id)? {
+					let origin = recorded.origin();
+					excerpt.insert(recorded.statement.into_owned(), origin);
+					if let Some(at) = self.storage.superseded_at(id)? {
+						let Ok(()) = excerpt.supersede(Scope::Entity(entity), [id], at);
+					}
+				}
+				let Ok(()) = excerpt.note_replaced(id, parents);
+			}
+		}
+		Ok(())
 	}
 
 	/// The statement with this ID, current or superseded.
@@ -409,15 +472,30 @@ impl<S: Statements> State<S> {
 				Resolution::Values(self.last_written(entity, field)?.into_iter().collect())
 			}
 			Some(Multiplicity::One) => {
-				let current = self.current(entity, field)?;
-				if current.len() > 1 {
-					Resolution::Competing(current)
+				let shown = self.shown(entity, field, definition)?;
+				if shown.len() > 1 {
+					Resolution::Competing(shown)
 				} else {
-					Resolution::Values(current)
+					Resolution::Values(shown)
 				}
 			}
-			_ => Resolution::Values(self.current(entity, field)?),
+			_ => Resolution::Values(self.shown(entity, field, definition)?),
 		})
+	}
+
+	/// The statements that show an entity's field's values, as [`State::values`] finds them:
+	/// one for each value, merged where edits of it share history.
+	fn shown(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+		definition: Option<&FieldDef>,
+	) -> Result<Vec<Cow<'_, Statement>>, S::Error> {
+		Ok(self
+			.values(entity, field, definition)?
+			.into_iter()
+			.map(|value| value.statement)
+			.collect())
 	}
 
 	/// How the current statements of an entity's field are to be shown on `day`, by their
@@ -484,6 +562,64 @@ impl<S: Statements> State<S> {
 		day: Day,
 		languages: &Languages,
 	) -> Result<(Counted<'_>, bool), S::Error> {
+		let (values, competing) = self.resolve_values(entity, field, definition, day, languages)?;
+		Ok((
+			values
+				.into_iter()
+				.map(|(value, forms)| (value.statement, forms))
+				.collect(),
+			competing,
+		))
+	}
+
+	/// The values of an entity's field to show, as [`State::resolve_counted`] chooses them,
+	/// each with the statements behind it and where their edits clash, as [`State::values`]
+	/// finds them, and the number of forms it has; and whether they compete.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn resolve_values(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+		definition: Option<&FieldDef>,
+		day: Day,
+		languages: &Languages,
+	) -> Result<(CountedValues<'_>, bool), S::Error> {
+		let values = self.values(entity, field, definition)?;
+		let statements: Vec<Cow<'_, Statement>> =
+			values.iter().map(|value| value.statement.clone()).collect();
+		let mut of_statement: BTreeMap<StatementId, FieldValue<'_>> = values
+			.into_iter()
+			.map(|value| (value.statement.id, value))
+			.collect();
+		let (shown, competing) =
+			self.choose(entity, field, definition, day, languages, statements)?;
+		let shown = shown
+			.into_iter()
+			.map(|(statement, forms)| {
+				let mut value = of_statement
+					.remove(&statement.id)
+					.unwrap_or_else(|| FieldValue::single(statement.clone()));
+				value.statement = statement;
+				(value, forms)
+			})
+			.collect();
+		Ok((shown, competing))
+	}
+
+	/// Of the statements that show an entity's field's values, those to show on `day` to a
+	/// reader of `languages`, each with the number of forms it has, and whether they compete.
+	fn choose<'a>(
+		&'a self,
+		entity: EntityId,
+		field: &FieldName,
+		definition: Option<&FieldDef>,
+		day: Day,
+		languages: &Languages,
+		statements: Vec<Cow<'a, Statement>>,
+	) -> Result<(Counted<'a>, bool), S::Error> {
 		Ok(match definition.map(FieldDef::multiplicity) {
 			Some(Multiplicity::LastWriterWins) => {
 				// The value written last, in the form that suits the reader.
@@ -498,17 +634,14 @@ impl<S: Statements> State<S> {
 				(value.into_iter().collect(), false)
 			}
 			Some(Multiplicity::One) => {
-				let shown: Vec<_> = one_on(groups(self.current(entity, field)?), day)
+				let shown: Vec<_> = one_on(groups(statements), day)
 					.into_iter()
 					.map(|group| group.counted(languages))
 					.collect();
 				let competing = shown.len() > 1;
 				(shown, competing)
 			}
-			_ => (
-				many_on(groups(self.current(entity, field)?), day, languages),
-				false,
-			),
+			_ => (many_on(groups(statements), day, languages), false),
 		})
 	}
 

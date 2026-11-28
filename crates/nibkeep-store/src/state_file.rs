@@ -12,7 +12,7 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::{Origin, Recorded, Scope, Statements};
+use nibkeep_model::storage::{Origin, Recorded, Removal, Scope, Statements};
 use nibkeep_model::{FieldName, Qualifiers, Statement, Value};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
@@ -22,7 +22,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -72,7 +72,9 @@ const CHECKPOINT_PAGES: i64 = 10_000;
 /// migration at once both do, is noted too, by the statement's ID and the change's
 /// multihash, so that a purge of the statement takes it as well. What each statement
 /// replaced is kept by both statements' IDs, as either may not have arrived, or never
-/// arrive here opened, as a secret one.
+/// arrive here opened, as a secret one. So is each retraction that named a statement, with
+/// the entity it named, as `supersessions` keeps it, its change and its time, by which a
+/// value edited apart from its removal is found.
 const SCHEMA: &str = "
 	CREATE TABLE entities (
 		n INTEGER PRIMARY KEY,
@@ -113,6 +115,14 @@ const SCHEMA: &str = "
 		id BLOB NOT NULL,
 		replaced BLOB NOT NULL,
 		PRIMARY KEY (id, replaced)
+	) WITHOUT ROWID;
+	CREATE TABLE removed (
+		id BLOB NOT NULL,
+		entity BLOB NOT NULL,
+		change BLOB NOT NULL,
+		removed_millis INTEGER NOT NULL,
+		removed_counter INTEGER NOT NULL,
+		PRIMARY KEY (id, entity, change, removed_millis, removed_counter)
 	) WITHOUT ROWID;
 	CREATE TABLE mark (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
@@ -1347,6 +1357,74 @@ impl Statements for StateFile {
 			self.write(
 				"INSERT OR IGNORE INTO replaced (id, replaced) VALUES (?1, ?2)",
 				params![id.as_bytes(), before.as_bytes()],
+			)?;
+		}
+		Ok(())
+	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, StoreError> {
+		let mut removals = self.query(
+			"SELECT entity, change, removed_millis, removed_counter FROM removed WHERE id = ?1",
+			[id.as_bytes()],
+			|row| {
+				let named: Vec<u8> = row.get(0).map_err(database_error)?;
+				let scope = match named.as_slice() {
+					[] => Scope::Any,
+					SECRET_SCOPE => Scope::Secret,
+					bytes => Scope::Entity(EntityId::from_bytes(
+						bytes
+							.try_into()
+							.map_err(|_| damaged("a removal names no entity"))?,
+					)),
+				};
+				let change: Vec<u8> = row.get(1).map_err(database_error)?;
+				let change = if change.is_empty() {
+					None
+				} else {
+					Some(
+						Hash::from_multihash(&change)
+							.map_err(|_| damaged("a hash is not valid"))?,
+					)
+				};
+				let millis: i64 = row.get(2).map_err(database_error)?;
+				let counter: u32 = row.get(3).map_err(database_error)?;
+				Ok(Removal {
+					at: Timestamp::new(from_ordered(millis), counter),
+					scope,
+					change,
+				})
+			},
+		)?;
+		removals.sort();
+		Ok(removals)
+	}
+
+	fn note_removed(
+		&mut self,
+		ids: impl IntoIterator<Item = StatementId>,
+		removal: Removal,
+	) -> Result<(), StoreError> {
+		// As `supersessions` keeps the entity that an operation named.
+		let named: &[u8] = match &removal.scope {
+			Scope::Entity(entity) => entity.as_bytes(),
+			Scope::Any => &[],
+			Scope::Secret => SECRET_SCOPE,
+		};
+		let change = removal
+			.change
+			.map_or_else(Vec::new, |change| change.to_multihash());
+		for id in ids {
+			self.write(
+				"INSERT OR IGNORE INTO removed
+					(id, entity, change, removed_millis, removed_counter)
+					VALUES (?1, ?2, ?3, ?4, ?5)",
+				params![
+					id.as_bytes(),
+					named,
+					change,
+					ordered(removal.at.millis()),
+					removal.at.counter()
+				],
 			)?;
 		}
 		Ok(())
