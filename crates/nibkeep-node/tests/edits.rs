@@ -2,8 +2,8 @@
 //! search.
 
 use crate::common::{library, now, this_day, today};
-use nibkeep_base::EntityId;
-use nibkeep_model::{FieldDef, FieldName, TypeDef, TypeName, Value, ValueKind, fields};
+use nibkeep_base::{EntityId, StatementId};
+use nibkeep_model::{FieldDef, FieldName, Tag, TypeDef, TypeName, Value, ValueKind, fields};
 use nibkeep_node::{Edit, Library, NodeError};
 use nibkeep_testkit::TestRng;
 
@@ -220,6 +220,22 @@ fn edits_that_cannot_be_made_are_refused() {
 	assert!(matches!(
 		refused(vec![Edit::Remove(name("local.tag"), text("never there"))]),
 		NodeError::NoValue(_)
+	));
+	assert!(matches!(
+		refused(vec![Edit::Replace {
+			field: fields::DELETED,
+			shown: Vec::new(),
+			values: vec![Value::Boolean(true)],
+		}]),
+		NodeError::OwnField(_)
+	));
+	assert!(matches!(
+		refused(vec![Edit::Replace {
+			field: name("local.title"),
+			shown: Vec::new(),
+			values: vec![text("a"), text("b")],
+		}]),
+		NodeError::OneValue(_)
 	));
 	let nobody = EntityId::random(&mut rng);
 	assert!(matches!(
@@ -552,4 +568,263 @@ fn types_are_given_and_taken_away() {
 			Err(NodeError::OwnType(_))
 		));
 	}
+}
+
+/// The values that a field of an entity shows, each with the statement that holds it.
+fn shown(library: &Library, entity: EntityId, field: &str) -> Vec<(StatementId, Value)> {
+	let personal = library.personal_space();
+	let view = library
+		.entity(personal, entity, this_day())
+		.expect("a space")
+		.expect("the entity");
+	view.values(&name(field))
+		.iter()
+		.map(|shown| (shown.statement, shown.value.clone()))
+		.collect()
+}
+
+/// The statements of [`shown`] alone.
+fn statements(shown: &[(StatementId, Value)]) -> Vec<StatementId> {
+	shown.iter().map(|(statement, _)| *statement).collect()
+}
+
+/// Whether `values` are `wanted`, in any order.
+fn are(values: &[Value], wanted: &[&str]) -> bool {
+	values.len() == wanted.len() && wanted.iter().all(|wanted| values.contains(&text(wanted)))
+}
+
+#[test]
+fn an_edit_replaces_what_its_app_showed_and_no_more() {
+	let mut rng = TestRng::new("replaced as shown");
+	let (mut library, book) = with_a_book("replaced as shown", &mut rng);
+	let personal = library.personal_space();
+	let mut edit = |library: &mut Library, edits: Vec<Edit>| {
+		library
+			.edit_entity(personal, book, edits, &today(), now(), &mut rng)
+			.expect("edits");
+	};
+	// The app shows the title, and the person begins to change it; meanwhile another
+	// device's correction of it arrives.
+	let title = statements(&shown(&library, book, "local.title"));
+	edit(
+		&mut library,
+		vec![Edit::Set(
+			name("local.title"),
+			vec![text("Leviathan Wakes (2011)")],
+		)],
+	);
+	edit(
+		&mut library,
+		vec![Edit::Replace {
+			field: name("local.title"),
+			shown: title,
+			values: vec![text("Caliban's War")],
+		}],
+	);
+	// Neither replaces the other: they compete, for a person to choose.
+	let (titles, competing) = values(&library, book, "local.title");
+	assert!(are(&titles, &["Leviathan Wakes (2011)", "Caliban's War"]));
+	assert!(competing);
+}
+
+#[test]
+fn an_edit_that_changes_nothing_it_showed_writes_nothing() {
+	let mut rng = TestRng::new("nothing changed as shown");
+	let (mut library, book) = with_a_book("nothing changed as shown", &mut rng);
+	let personal = library.personal_space();
+	let title = statements(&shown(&library, book, "local.title"));
+	library
+		.edit_entity(
+			personal,
+			book,
+			vec![Edit::Set(
+				name("local.title"),
+				vec![text("Leviathan Wakes (2011)")],
+			)],
+			&today(),
+			now(),
+			&mut rng,
+		)
+		.expect("edits");
+	let changes = library.status().expect("reads the status").spaces[0].changes;
+	// An editor saves every field as it showed it, this one unchanged: what another device
+	// wrote since stays, alone.
+	library
+		.edit_entity(
+			personal,
+			book,
+			vec![Edit::Replace {
+				field: name("local.title"),
+				shown: title,
+				values: vec![text("Leviathan Wakes")],
+			}],
+			&today(),
+			now(),
+			&mut rng,
+		)
+		.expect("edits");
+	assert_eq!(
+		library.status().expect("reads the status").spaces[0].changes,
+		changes
+	);
+	assert_eq!(
+		values(&library, book, "local.title"),
+		(vec![text("Leviathan Wakes (2011)")], false)
+	);
+}
+
+#[test]
+fn values_added_meanwhile_stay() {
+	let mut rng = TestRng::new("added meanwhile");
+	let (mut library, book) = with_a_book("added meanwhile", &mut rng);
+	let personal = library.personal_space();
+	let mut edit = |library: &mut Library, edits: Vec<Edit>| {
+		library
+			.edit_entity(personal, book, edits, &today(), now(), &mut rng)
+			.expect("edits");
+	};
+	edit(
+		&mut library,
+		vec![Edit::Set(
+			name("local.tag"),
+			vec![text("space"), text("noir")],
+		)],
+	);
+	let tags = statements(&shown(&library, book, "local.tag"));
+	edit(
+		&mut library,
+		vec![Edit::Add(name("local.tag"), text("series"))],
+	);
+	edit(
+		&mut library,
+		vec![Edit::Replace {
+			field: name("local.tag"),
+			shown: tags,
+			values: vec![text("space"), text("opera")],
+		}],
+	);
+	let (tags, _) = values(&library, book, "local.tag");
+	assert!(are(&tags, &["space", "opera", "series"]));
+
+	// Clearing what the app showed, which "series" had not reached yet, leaves it.
+	let showing: Vec<StatementId> = shown(&library, book, "local.tag")
+		.into_iter()
+		.filter(|(_, value)| *value != text("series"))
+		.map(|(statement, _)| statement)
+		.collect();
+	edit(
+		&mut library,
+		vec![Edit::Replace {
+			field: name("local.tag"),
+			shown: showing,
+			values: Vec::new(),
+		}],
+	);
+	assert_eq!(
+		values(&library, book, "local.tag"),
+		(vec![text("series")], false)
+	);
+}
+
+#[test]
+fn a_replacement_corrects_the_form_it_showed() {
+	let mut rng = TestRng::new("form replaced");
+	let (mut library, book) = with_a_book("form replaced", &mut rng);
+	let personal = library.personal_space();
+	library
+		.edit_entity(
+			personal,
+			book,
+			vec![Edit::AddForm {
+				field: name("local.title"),
+				of: None,
+				value: text("Пробуждение Левиафана"),
+			}],
+			&today().with_language(Tag::parse("ru").expect("a tag")),
+			now(),
+			&mut rng,
+		)
+		.expect("adds a form");
+	let title: Vec<StatementId> = shown(&library, book, "local.title")
+		.into_iter()
+		.filter(|(_, value)| *value == text("Leviathan Wakes"))
+		.map(|(statement, _)| statement)
+		.collect();
+	library
+		.edit_entity(
+			personal,
+			book,
+			vec![Edit::Replace {
+				field: name("local.title"),
+				shown: title,
+				values: vec![text("Leviathan wakes")],
+			}],
+			&today(),
+			now(),
+			&mut rng,
+		)
+		.expect("edits");
+	let view = library
+		.entity(personal, book, this_day())
+		.expect("a space")
+		.expect("the entity");
+	let [value] = view.values(&name("local.title")) else {
+		panic!("one value");
+	};
+	assert_eq!(value.value, text("Leviathan wakes"));
+	assert_eq!(
+		value
+			.forms
+			.iter()
+			.map(|form| form.value.clone())
+			.collect::<Vec<_>>(),
+		[text("Пробуждение Левиафана")]
+	);
+}
+
+#[test]
+fn a_replacement_passes_over_statements_of_other_fields_and_entities() {
+	let mut rng = TestRng::new("replaced elsewhere");
+	let (mut library, book) = with_a_book("replaced elsewhere", &mut rng);
+	let personal = library.personal_space();
+	let other = library
+		.create_entity(
+			personal,
+			&[BOOK],
+			vec![
+				(name("local.title"), text("Caliban's War")),
+				(name("local.tag"), text("space")),
+			],
+			now(),
+			&mut rng,
+		)
+		.expect("creates");
+	let mut named = statements(&shown(&library, other, "local.title"));
+	named.extend(statements(&shown(&library, other, "local.tag")));
+	library
+		.edit_entity(
+			personal,
+			book,
+			vec![Edit::Replace {
+				field: name("local.title"),
+				shown: named,
+				values: vec![text("Abaddon's Gate")],
+			}],
+			&today(),
+			now(),
+			&mut rng,
+		)
+		.expect("edits");
+	// The book's title, of which the edit named nothing, gets a competing value.
+	let (titles, competing) = values(&library, book, "local.title");
+	assert!(are(&titles, &["Leviathan Wakes", "Abaddon's Gate"]));
+	assert!(competing);
+	assert_eq!(
+		values(&library, other, "local.title"),
+		(vec![text("Caliban's War")], false)
+	);
+	assert_eq!(
+		values(&library, other, "local.tag"),
+		(vec![text("space")], false)
+	);
 }

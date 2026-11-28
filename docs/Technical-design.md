@@ -84,7 +84,7 @@ A value holds until the next one, so an employer and a dog's weight are recorded
 - **In a field with many values,** each value shows by its own valid time. The one that started later shows first, unless another is marked preferred.
 - **Three kinds of edit:**
   - A change in the world adds a dated value and supersedes nothing, so offline devices never conflict over ending the previous value.
-  - A correction sets the field: it supersedes what the writer's app showed. The new value keeps the valid time of what it replaces, or gets the moment it was set.
+  - A correction sets the field: it supersedes what the writer's app showed, which the app names (`Edit::Replace`). So a value that another device wrote while the person edited stays, rather than being replaced unseen: in a field with one value, it competes with the correction. The new value keeps the valid time of what it replaces, or gets the moment it was set.
   - A wrong value in the past is corrected by superseding that statement alone.
 
 The rules are in the [data model specification](spec/model.md#6-current-values).

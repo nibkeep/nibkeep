@@ -100,6 +100,7 @@ Devices write apart, each trusts the others it was paired with, and no server or
 - **A code brings back only what its source holds:** a backup, or the computer's library that no longer unlocks. *Mitigation:* backups kept up to date; later, recovery through another member's device, and relays that hold the recovery file ([technical design](Technical-design.md#111-recovery-codes)).
 - **Copies of one content that two replicas sealed apart** are settled within a space on the one with the smallest sealed hash ([technical design](Technical-design.md#79-blobs)), but across spaces both stay.
 - **Of two thumbnails of one content,** the one not shown stays while its maker never syncs again, as only its maker purges it.
+- **Two edits of one value in a field with many values show as two values,** with no flag, as only a field with one value has competing values ([data model](spec/model.md#6-current-values)). *Mitigation:* tell two edits of one value by what each superseded, and show them as competing in every field.
 - **Two devices that settle two files at one path apart,** each deleting the copy of the other's file, delete both. `nib restore` brings either back.
 - **A copy beside renamed and edited becomes a new file,** and the other file is deleted, as only a copy renamed as it was written counts as that file moved; the content and the old file's history stay. So does a copy edited and committed, when a crash cut the commit short before it recorded the edit, then renamed before the next commit.
 
@@ -301,6 +302,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **`nib mcp enable` tells only Claude Code and Codex,** through their own commands. For Claude Desktop's chats, Cursor, Gemini CLI and the rest, the person pastes the line that `--print` gives.
 - **An AI client's session that is already running sees a library's server only once it starts anew,** as clients load their servers when a session starts.
 - **An AI agent's replica holds the names of all the person's spaces,** as it holds the personal space ([identity](spec/identity.md#8-spaces-of-ones-own)), so a program of the agent's that reads its replica's files can read the names of spaces not chosen for it; NibKeep's own tools name only those the replica holds. *Mitigation:* an AI agent's replica without the personal space, which a later step allows (above).
+- **The MCP server's `edit` replaces what a field shows as it writes,** not what the AI agent read with `show` before: a value that another device wrote in between is replaced unseen. `nib edit` reads and writes at once. *Mitigation:* `show` gives the statement of each value, and `edit` takes those it replaces, as apps name them (`Edit::Replace`).
 - **An AI client is named as it names itself,** so two clients that give one name share a key, and history cannot tell them apart.
 
 ### Plugins

@@ -245,10 +245,12 @@ impl Model {
 				}
 				Outcome::Applied(true)
 			}
-			// The simulation writes no languages, and so no forms.
+			// The simulation writes no languages, and so no forms; and it reads no statements
+			// for a replacement to name, which the tests of edits cover.
 			Edit::AddForm { .. } | Edit::RemoveForm(..) | Edit::RemoveFormIn { .. } => {
 				unreachable!("the simulation writes no forms")
 			}
+			Edit::Replace { .. } => unreachable!("the simulation writes no replacements"),
 			Edit::Delete => {
 				let changes = !entity.deleted;
 				entity.deleted = true;

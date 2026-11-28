@@ -164,8 +164,27 @@ impl Dating {
 /// A change to an entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
-	/// Makes these the field's values, replacing those it has; without values, clears it.
+	/// Makes these the field's values, replacing those it shows as the edit is written;
+	/// without values, clears it. A program that shows values to a person, who edits them
+	/// over a while, writes [`Edit::Replace`] instead.
 	Set(FieldName, Vec<Value>),
+	/// Makes these the field's values in place of those that the writer's app showed as the
+	/// person began to edit (`docs/spec/model.md`, section 6): the statements `shown`, in any
+	/// of their forms. What another device wrote since, which the person did not see, stays:
+	/// in a field with one value, a value it changed competes with these; otherwise it shows
+	/// beside them, as one it added does. It writes
+	/// nothing if these are the values that the statements hold, so an editor can save every
+	/// field as it showed it. Statements of other fields, or of entities that are neither
+	/// this one nor merged into it, are passed over. In a field whose last writer wins, it
+	/// replaces every value, as setting does.
+	Replace {
+		/// The field.
+		field: FieldName,
+		/// The statements of the values that the app showed; none if it showed none.
+		shown: Vec<StatementId>,
+		/// The values; without any, the values shown are removed.
+		values: Vec<Value>,
+	},
 	/// Adds a value to the field. A second value of a field with one value competes with
 	/// the first until a person chooses, as a claim against another.
 	Add(FieldName, Value),
@@ -494,6 +513,7 @@ impl Library {
 			if self.has_members(space)?
 				&& edits.iter().any(|edit| {
 					matches!(edit, Edit::Set(field, _)
+						| Edit::Replace { field, .. }
 						| Edit::Add(field, _)
 						| Edit::Remove(field, _)
 						| Edit::RemoveForm(field, _)
@@ -1347,6 +1367,7 @@ where
 	NodeError: From<S::Error>,
 {
 	if let Edit::Set(field, _)
+	| Edit::Replace { field, .. }
 	| Edit::Add(field, _)
 	| Edit::Remove(field, _)
 	| Edit::RemoveForm(field, _)
@@ -1366,31 +1387,24 @@ where
 	let language = dating.language.as_ref();
 	let at = (entity, dating.day);
 	Ok(match edit {
-		Edit::Set(field, values) => {
-			let Some(Setting {
-				mut supersedes,
-				valid_time,
-				form,
-			}) = setting(state, types, languages, entity, &field, &values, dating)?
-			else {
-				return Ok(Vec::new());
-			};
-			if values.is_empty() {
-				return Ok(vec![Operation::retract(entity, supersedes)]);
-			}
-			values
-				.into_iter()
-				.map(|value| {
-					let qualifiers = corrected(valid_time.clone(), form.as_ref(), &value, language);
-					assert(
-						field.clone(),
-						value,
-						qualifiers,
-						std::mem::take(&mut supersedes),
-					)
-				})
-				.collect()
-		}
+		Edit::Set(field, values) => set_operations(
+			(state, types, languages),
+			(entity, dating),
+			(field, None),
+			values,
+			&mut assert,
+		)?,
+		Edit::Replace {
+			field,
+			shown,
+			values,
+		} => set_operations(
+			(state, types, languages),
+			(entity, dating),
+			(field, Some(&shown)),
+			values,
+			&mut assert,
+		)?,
 		Edit::AddForm { field, of, value } => {
 			let shown = resolve(state, types, languages, entity, &field, dating.day)?.0;
 			let target = form_of(state, entity, &field, &shown, of.as_ref())?;
@@ -1439,6 +1453,53 @@ where
 		}
 		Edit::AddType(_) | Edit::RemoveType(_) => type_operations(state, entity, edit, rng)?,
 	})
+}
+
+/// The operations that set an entity's field to `values`, in place of what it shows now,
+/// or, given `shown`, of those statements, which the writer's app showed; none if it
+/// already holds them. `assert` makes an assertion that supersedes statements.
+fn set_operations<S: Statements>(
+	(state, types, languages): (&State<S>, &Types, &Languages),
+	(entity, dating): (EntityId, &Dating),
+	(field, shown): (FieldName, Option<&[StatementId]>),
+	values: Vec<Value>,
+	assert: &mut impl FnMut(FieldName, Value, Qualifiers, Vec<StatementId>) -> Operation,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let Some(Setting {
+		mut supersedes,
+		valid_time,
+		form,
+	}) = setting(
+		state,
+		types,
+		languages,
+		entity,
+		(&field, shown),
+		&values,
+		dating,
+	)?
+	else {
+		return Ok(Vec::new());
+	};
+	if values.is_empty() {
+		return Ok(vec![Operation::retract(entity, supersedes)]);
+	}
+	let language = dating.language.as_ref();
+	Ok(values
+		.into_iter()
+		.map(|value| {
+			let qualifiers = corrected(valid_time.clone(), form.as_ref(), &value, language);
+			assert(
+				field.clone(),
+				value,
+				qualifiers,
+				std::mem::take(&mut supersedes),
+			)
+		})
+		.collect())
 }
 
 /// The operations that give an entity a type or take one away.
@@ -1771,13 +1832,15 @@ struct Form {
 	language: Option<String>,
 }
 
-/// What setting a field to `values` does, or `None` if the field already shows them.
+/// What setting a field to `values` does, or `None` if the field already shows them: in
+/// place of what it shows now, or, given `shown`, of what the writer's app showed, those
+/// statements of the field.
 fn setting<S: Statements>(
 	state: &State<S>,
 	types: &Types,
 	languages: &Languages,
 	entity: EntityId,
-	field: &FieldName,
+	(field, shown): (&FieldName, Option<&[StatementId]>),
 	values: &[Value],
 	dating: &Dating,
 ) -> Result<Option<Setting>, NodeError>
@@ -1791,7 +1854,10 @@ where
 	// A field whose last writer wins hides older values, which setting it replaces too; any
 	// other field keeps what belongs to other days. One value set in place of the one value
 	// shown corrects the form shown; other settings replace the values shown, every form.
-	let shown = resolve(state, types, languages, entity, field, dating.day)?.0;
+	let shown = match shown {
+		Some(ids) => named_statements(state, entity, field, ids)?,
+		None => resolve(state, types, languages, entity, field, dating.day)?.0,
+	};
 	let last_writer_wins = is_multiplicity(definition.as_ref(), Multiplicity::LastWriterWins);
 	let correcting = !last_writer_wins && shown.len() == 1 && values.len() == 1;
 	let replaced = if last_writer_wins {
@@ -1817,9 +1883,11 @@ where
 	let valid_time = match &dating.valid_time {
 		Some(valid_time) => Some(valid_time.clone()),
 		// A correction keeps the date of what it replaces, the last of them in the field's
-		// order; a value on a day that showed nothing starts on that day.
+		// order, or of what the app showed, which another device may have replaced since; a
+		// value on a day that showed nothing starts on that day.
 		None if dated_one(state, definition.as_ref(), entity, field)? => match replaced
 			.iter()
+			.chain(&shown)
 			.max_by_key(|statement| statement.qualifiers.valid_time().map(Edtf::start))
 		{
 			Some(last) => last.qualifiers.valid_time().cloned(),
@@ -1844,6 +1912,34 @@ where
 		valid_time,
 		form,
 	}))
+}
+
+/// The statements among `ids` of an entity's field, current or replaced since, each once, in
+/// the order given: those of the entity and of the entities merged into it. Others are
+/// passed over.
+fn named_statements<'a, S: Statements>(
+	state: &'a State<S>,
+	entity: EntityId,
+	field: &FieldName,
+	ids: &[StatementId],
+) -> Result<Vec<Cow<'a, Statement>>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut seen = BTreeSet::new();
+	let mut named = Vec::new();
+	for id in ids {
+		if !seen.insert(*id) {
+			continue;
+		}
+		if let Some(statement) = state.statement(*id)?
+			&& statement.field == *field
+			&& state.canonical(statement.entity)? == entity
+		{
+			named.push(statement);
+		}
+	}
+	Ok(named)
 }
 
 /// Shown statements, with the current statements of the field that repeat their value and

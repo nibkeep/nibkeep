@@ -2,7 +2,7 @@
 //! and a correction in the past (`docs/spec/model.md`, section 6).
 
 use crate::common::{library, now, today};
-use nibkeep_base::EntityId;
+use nibkeep_base::{EntityId, StatementId};
 use nibkeep_model::{FieldDef, FieldName, TypeDef, TypeName, Value, ValueKind};
 use nibkeep_node::{Dating, Edit, Library};
 use nibkeep_testkit::TestRng;
@@ -132,6 +132,59 @@ fn a_correction_replaces_what_shows_and_keeps_its_date() {
 	assert_eq!(on("2026-10-12"), [dated("Globex Inc", "2019-03")]);
 	// The past stays as it was.
 	assert_eq!(on("2000-01-01"), [dated("Acme", "1990/2015")]);
+}
+
+#[test]
+fn a_correction_made_while_another_device_corrected_competes_with_it() {
+	let mut rng = TestRng::new("corrections apart");
+	let (mut library, person) = employed("corrections apart", &mut rng);
+	let personal = library.personal_space();
+	let view = |library: &Library| {
+		library
+			.entity(personal, person, day("2026-10-12"))
+			.expect("a space")
+			.expect("the entity")
+	};
+	// The app shows Globex, and the person begins to correct it; meanwhile another device's
+	// correction arrives.
+	let globex: Vec<StatementId> = view(&library)
+		.values(&name("local.employer"))
+		.iter()
+		.map(|shown| shown.statement)
+		.collect();
+	edit(
+		&mut library,
+		person,
+		vec![Edit::Set(name("local.employer"), vec![text("Globex Inc")])],
+		&today(),
+		&mut rng,
+	);
+	edit(
+		&mut library,
+		person,
+		vec![Edit::Replace {
+			field: name("local.employer"),
+			shown: globex,
+			values: vec![text("Globex Corporation")],
+		}],
+		&today(),
+		&mut rng,
+	);
+	// Each keeps the date of what it corrected, so they compete, rather than the later one
+	// hiding the other as history.
+	let on = shown(&library, person, "local.employer", day("2026-10-12"));
+	assert_eq!(on.len(), 2, "{on:?}");
+	assert!(on.contains(&dated("Globex Inc", "2019-03")), "{on:?}");
+	assert!(
+		on.contains(&dated("Globex Corporation", "2019-03")),
+		"{on:?}"
+	);
+	assert!(
+		view(&library)
+			.fields
+			.iter()
+			.any(|field| field.field == name("local.employer") && field.competing)
+	);
 }
 
 #[test]
