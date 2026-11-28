@@ -419,15 +419,19 @@ fn two_processes_write_an_encrypted_database_at_once_and_a_crash_harms_neither()
 		);
 		// Writing and reading while the child writes, until both have written a good deal
 		// at once: the child's rows grow, and are always whole transactions, as this process
-		// sees them.
-		let started = std::time::Instant::now();
+		// sees them. A slow machine may take long, but the child must not stop writing.
 		let [before] = child::noted(&notebook);
+		let mut progress = (before, std::time::Instant::now());
 		let mut seen = 0;
 		let mut step = 0;
 		while step < 150 || child::noted::<1>(&notebook)[0] < before + 300 {
+			let [written] = child::noted(&notebook);
+			if written > progress.0 {
+				progress = (written, std::time::Instant::now());
+			}
 			assert!(
-				started.elapsed() < Duration::from_secs(60),
-				"round {round}: the child wrote too little beside this process"
+				progress.1.elapsed() < Duration::from_secs(60),
+				"round {round}: the child stopped writing beside this process"
 			);
 			last = common::write_once(&mut database, "parent", last);
 			if step % 10 == 0 {

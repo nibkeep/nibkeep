@@ -324,7 +324,6 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 ### Tests that fail now and then
 
 - **Tests that failed once or twice and passed when run again,** each worth a look if it comes back:
-  - `two_processes_write_an_encrypted_database_at_once_and_a_crash_harms_neither` (`crates/nibkeep-store/tests/crash.rs`) ran past its 60 s limit ("the child wrote too little") on CI's Linux runner, and on CI's Windows runner on 2026-11-13; it takes 30 to 41 s on a desktop. *Mitigation:* a limit on how long the child goes without writing, not on the whole run.
   - The tests of several programs on one replica (`several.rs`) on Windows, where a busy writer keeps another program's opening waiting past SQLite's 5 s. The burst that commits by itself, above, may end it.
   - `an_endpoint_takes_its_port_or_the_next_free_one` (`crates/nibkeep-net/tests/connections.rs`) on CI's Windows runner, which gave the endpoint none of the ten ports from 53391, likely because Windows had reserved them. *Mitigation:* an endpoint that finds none of its ports takes one the system gives, which DNS-SD announces like any.
   - The end-to-end story of two devices, when every story ran at once, listed the revoked device with its last sync instead of `(revoked)` alone: once as `(synced …; revoked)`, and on 2026-11-16 as `(last sync failed …: the other device is no replica of this library; revoked)`. Alone, it passed both times.
