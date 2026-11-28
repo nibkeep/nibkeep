@@ -56,6 +56,8 @@ enum Side<'a> {
 	Nothing,
 	/// A version that the library holds.
 	Version(&'a Version),
+	/// The text of a merge of branches, which no blob holds.
+	Text(&'a [u8]),
 	/// The copy on the disk, as it was found.
 	Copy(&'a super::walk::Found),
 }
@@ -205,8 +207,12 @@ impl Library {
 			if secret && !self.secrets_unlocked(space) {
 				continue;
 			}
-			let old = old.as_ref().map_or(Side::Nothing, Side::Version);
-			let new = new.as_ref().map_or(Side::Nothing, Side::Version);
+			let old = old
+				.as_ref()
+				.map_or(Side::Nothing, |old| side_of(before, old));
+			let new = new
+				.as_ref()
+				.map_or(Side::Nothing, |new| side_of(after, new));
 			diffs.push(self.file_diff(space, (path, change), (&old, &new), (secret, shown))?);
 		}
 		Ok(diffs)
@@ -236,7 +242,7 @@ impl Library {
 			});
 			let old = match (&pending.change, &base) {
 				(Change::New, _) | (_, None) => Side::Nothing,
-				(_, Some(version)) => Side::Version(version),
+				(_, Some(version)) => side_of(&state, version),
 			};
 			let new = match &pending.found {
 				Some(found) => Side::Copy(found),
@@ -309,6 +315,7 @@ impl Library {
 	) -> Result<Option<Vec<u8>>, NodeError> {
 		Ok(match side {
 			Side::Nothing => Some(Vec::new()),
+			Side::Text(text) => Some(text.to_vec()),
 			Side::Version(Version::Link { target }) => Some(target.clone().into_bytes()),
 			Side::Version(Version::File { content, .. }) => {
 				self.version_bytes(space, content, secret)?
@@ -338,24 +345,24 @@ impl Library {
 	}
 }
 
+/// What a side of a diff holds of a version of a state of the tree.
+fn side_of<'a>(state: &'a TreeState, version: &'a Version) -> Side<'a> {
+	state
+		.text_of(version)
+		.map_or(Side::Version(version), Side::Text)
+}
+
 /// Whether content is text: its first 8,000 bytes hold no zero byte, as Git decides.
 pub(super) fn is_text(bytes: &[u8]) -> bool {
 	!bytes[..bytes.len().min(TEXT_HEAD)].contains(&0)
 }
 
 /// The names that conflict markers give the three versions of a file.
-const MARKERS: nibkeep_merge::Labels<'static> = nibkeep_merge::Labels {
+pub(super) const MARKERS: nibkeep_merge::Labels<'static> = nibkeep_merge::Labels {
 	ours: "ours",
 	base: "original",
 	theirs: "theirs",
 };
-
-/// Merges the changes that two versions of a text file made to a third: the merged text,
-/// or, where they clash, the text with Git's conflict markers around the clashes.
-pub(super) fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
-	let merged = nibkeep_merge::merge(base, ours, theirs);
-	merged.text().ok_or_else(|| merged.marked(&MARKERS))
-}
 
 #[cfg(test)]
 mod tests {

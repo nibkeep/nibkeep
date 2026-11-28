@@ -102,7 +102,6 @@ fn the_overview_lists_every_command_once_by_what_it_works_on() {
 	for (alias, name) in [
 		("st", "status"),
 		("ci", "commit"),
-		("up", "update"),
 		("push", "sync"),
 		("annotate", "blame"),
 		("backout", "revert"),

@@ -170,13 +170,13 @@ Committed 1 change as revision [SHORT_ID]
 
 "#]]);
 	synced(&laptop, &desktop).ok();
-	in_tree(&desktop, &on_desktop, &["update", "--no-clone"])
+	in_tree(&desktop, &on_desktop, &["pull", "--no-sync", "--no-clone"])
 		.ok()
 		.stdout_eq(str![[r#"
-to clone  tools, from https://example.invalid/tools.git (origin), recorded by laptop: nib update --clone clones it
+to clone  tools, from https://example.invalid/tools.git (origin), recorded by laptop: nib pull --clone clones it
 
 "#]]);
-	in_tree(&desktop, &on_desktop, &["update", "--clone"])
+	in_tree(&desktop, &on_desktop, &["pull", "--no-sync", "--clone"])
 		.ok()
 		.stdout_eq(str![[r#"
 cloned    tools, from https://example.invalid/tools.git (origin), recorded by laptop
@@ -331,28 +331,27 @@ Committed 4 changes as revision [SHORT_ID]
 "#]]);
 }
 
-/// Synced, the two commits compete; the desktop's update merges what it can, puts the rest
-/// side by side, and brings back the file it deleted, which the laptop edited; and the
-/// desktop settles them: one plan, the laptop's photo, and the rest as merged and brought
-/// back.
+/// Synced, the desktop's pull merges what merges, and leaves conflicts where the commits
+/// clash: the plan's text with markers, the photo and the file it deleted, which the laptop
+/// edited, as its copy has them. The desktop settles them: one plan, the laptop's photo, and
+/// the file brought back.
 fn settle_on_desktop(laptop: &Device, desktop: &Device, on_desktop: &Path) {
 	synced(laptop, desktop).ok();
 	let status = in_tree(desktop, on_desktop, &["--json", "status"])
 		.ok()
 		.json();
 	assert_eq!(
-		status["competing"],
-		serde_json::json!(["notes.md", "old.md", "photo.bin", "plan.md"])
+		status["behind"],
+		serde_json::json!(["new.md", "notes.md", "old.md", "photo.bin", "plan.md"])
 	);
-	in_tree(desktop, on_desktop, &["update"])
+	in_tree(desktop, on_desktop, &["pull", "--no-sync"])
 		.ok()
 		.stdout_eq(str![[r#"
 written   new.md
-written   old.md
-merged    notes.md, to commit
-conflict  photo.bin
-conflict  plan.md
-competing old.md: deleted on one device while changed on another; a commit keeps it, unless it is deleted first
+merged    notes.md
+conflict  old.md: nib resolve settles it
+conflict  photo.bin: nib resolve settles it
+conflict  plan.md: nib resolve settles it
 
 "#]]);
 	assert_eq!(
@@ -364,22 +363,37 @@ competing old.md: deleted on one device while changed on another; a commit keeps
 		plan.contains("<<<<<<<") && plan.contains("Plan: run") && plan.contains("Plan: swim today"),
 		"{plan}"
 	);
-	assert_eq!(
-		fs::read(on_desktop.join("photo.bin.conflict-laptop")).expect("beside"),
-		[0, 1, 2, 3]
-	);
+	assert!(!on_desktop.join("old.md").exists());
+	assert!(!on_desktop.join("photo.bin.conflict-laptop").exists());
+	in_tree(desktop, on_desktop, &["commit", "--message", "Too soon"])
+		.fails()
+		.stderr_eq(str![[r#"
+nib: old.md, photo.bin, plan.md are in conflict; settle them first
+
+"#]]);
 
 	write(on_desktop, "plan.md", b"Plan: run, then swim\n");
-	fs::rename(
-		on_desktop.join("photo.bin.conflict-laptop"),
-		on_desktop.join("photo.bin"),
+	in_tree(desktop, on_desktop, &["resolve", "plan.md"]).ok();
+	in_tree(
+		desktop,
+		on_desktop,
+		&["resolve", "--theirs", "photo.bin", "old.md"],
 	)
-	.expect("renames");
+	.ok()
+	.stdout_eq(str![[r#"
+settled   photo.bin
+settled   old.md
+Nothing is recorded: nib commit records them, for every device.
+
+"#]]);
+	assert_eq!(
+		fs::read(on_desktop.join("photo.bin")).expect("reads"),
+		[0, 1, 2, 3]
+	);
 	in_tree(desktop, on_desktop, &["commit", "--message", "Settled"])
 		.ok()
 		.stdout_eq(str![[r#"
-Committed 4 changes as revision [SHORT_ID]
-  edited    notes.md
+Committed 3 changes as revision [SHORT_ID]
   edited    old.md
   edited    photo.bin
   edited    plan.md
@@ -389,7 +403,7 @@ Committed 4 changes as revision [SHORT_ID]
 
 #[test]
 #[ignore = "end-to-end: cargo end-to-end"]
-fn commits_made_apart_compete_until_one_computer_settles_them() {
+fn commits_made_apart_merge_and_clash_until_one_computer_settles_them() {
 	let test = EndToEnd::new("tree commits apart");
 	let (laptop, desktop) = paired(&test);
 	let notes = laptop.library().join("notes");
@@ -411,11 +425,11 @@ fn commits_made_apart_compete_until_one_computer_settles_them() {
 	// The laptop takes what settled it, and both copies are the same, with nothing left to
 	// commit or settle.
 	synced(&laptop, &desktop).ok();
-	in_tree(&laptop, &notes, &["update"])
+	in_tree(&laptop, &notes, &["pull", "--no-sync"])
 		.ok()
 		.stdout_eq(str![[r#"
-written   notes.md
 written   plan.md
+merged    notes.md
 
 "#]]);
 	assert_eq!(files(&notes), files(&on_desktop));
@@ -428,7 +442,6 @@ Nothing changed in the tree's copy here
 	in_tree(&laptop, &notes, &["log"]).ok().stdout_eq(str![[r#"
 revision [SHORT_ID]  [TIME]  Ada
     Settled
-  edited    notes.md
   edited    old.md
   edited    photo.bin
   edited    plan.md

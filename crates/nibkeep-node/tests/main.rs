@@ -65,6 +65,7 @@ mod sources;
 mod spaces;
 mod sync;
 mod thumbnails;
+mod tree_conflicts;
 mod tree_crashes;
 mod tree_devices;
 mod tree_git;

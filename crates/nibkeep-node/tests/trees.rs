@@ -490,7 +490,7 @@ fn a_copy_that_matches_no_version_is_committed_only_with_force() {
 }
 
 #[test]
-fn edits_of_a_file_that_changed_elsewhere_are_committed_only_with_force() {
+fn edits_of_a_file_that_changed_elsewhere_are_committed_once_updated() {
 	let mut rng = TestRng::new("tree stale");
 	let (mut library, tree, root) = with_tree("tree stale", &[("a.txt", "First\n")], &mut rng);
 	let personal = library.personal_space();
@@ -513,15 +513,25 @@ fn edits_of_a_file_that_changed_elsewhere_are_committed_only_with_force() {
 		library.commit_tree(personal, tree, &Commit::new(None), now() + 3_000, &mut rng),
 		Err(NodeError::TreeStale(paths)) if paths == ["a.txt"]
 	));
-	library
-		.commit_tree(
-			personal,
-			tree,
-			&Commit::new(None).with_force(),
-			now() + 4_000,
-			&mut rng,
-		)
-		.expect("commits on top");
+	// Forced too: an update brings the move, and the edit goes with it.
+	let forced = Commit::new(None).with_force();
+	assert!(matches!(
+		library.commit_tree(personal, tree, &forced, now() + 4_000, &mut rng),
+		Err(NodeError::TreeStale(_))
+	));
+	library.update_tree(personal, tree, false).expect("updates");
+	assert_eq!(
+		fs::read_to_string(root.join("b.txt")).expect("reads"),
+		"Second
+"
+	);
+	let committed = library
+		.commit_tree(personal, tree, &Commit::new(None), now() + 5_000, &mut rng)
+		.expect("commits");
+	assert_eq!(
+		changes(&committed.changes),
+		[("b.txt".to_owned(), Change::Edited)]
+	);
 }
 
 #[test]
@@ -1721,7 +1731,7 @@ fn a_folder_moves_with_every_file_that_competes_for_a_path_in_it() {
 		)
 		.expect("adds a competing file");
 	let status = library.tree_status(personal, tree).expect("status");
-	assert_eq!(status.competing, ["docs/a.txt"]);
+	assert_eq!(status.behind, ["docs/a.txt"]);
 	library
 		.move_in_tree(personal, tree, ("docs", "notes"), now() + 3_000, &mut rng)
 		.expect("moves");

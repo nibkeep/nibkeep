@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_store::EncryptedDatabase;
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -35,6 +35,8 @@ const TABLES: &str = "
 		size INTEGER NOT NULL,
 		modified INTEGER,
 		read_at INTEGER NOT NULL,
+		heads BLOB,
+		parts BLOB,
 		PRIMARY KEY (tree, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS roots (
@@ -52,20 +54,35 @@ const TABLES: &str = "
 	CREATE TABLE IF NOT EXISTS whole (
 		tree BLOB NOT NULL PRIMARY KEY
 	) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS conflicts (
+	CREATE TABLE IF NOT EXISTS unsettled (
 		tree BLOB NOT NULL,
 		path TEXT NOT NULL,
-		of_path TEXT NOT NULL,
 		entity BLOB NOT NULL,
-		content BLOB,
-		target TEXT,
+		clashes INTEGER NOT NULL,
+		settled INTEGER NOT NULL,
+		edited INTEGER NOT NULL,
+		in_tree INTEGER NOT NULL,
+		secret INTEGER NOT NULL,
+		emptied INTEGER NOT NULL,
+		heads BLOB NOT NULL,
+		before BLOB NOT NULL,
+		others BLOB NOT NULL,
+		sources BLOB NOT NULL,
+		left_content BLOB,
+		left_target TEXT,
+		left_executable INTEGER NOT NULL,
 		PRIMARY KEY (tree, path)
 	) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS written_out (
+	CREATE TABLE IF NOT EXISTS stages (
 		tree BLOB NOT NULL,
-		entity BLOB NOT NULL,
-		versions TEXT NOT NULL,
-		PRIMARY KEY (tree, entity)
+		path TEXT NOT NULL,
+		stage INTEGER NOT NULL,
+		at TEXT NOT NULL,
+		content BLOB,
+		target TEXT,
+		executable INTEGER NOT NULL,
+		text BLOB,
+		PRIMARY KEY (tree, path, stage)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS repositories (
 		tree BLOB NOT NULL,
@@ -106,15 +123,104 @@ const TABLES: &str = "
 	) WITHOUT ROWID;
 ";
 
-/// The copy of another file that competes for a path, written beside it.
+/// What an index made before conflicts had stages held, which goes: the copies it recorded as
+/// written beside paths stay marked.
+const FORMER: &str = "
+	DROP TABLE IF EXISTS conflicts;
+	DROP TABLE IF EXISTS written_out;
+	";
+
+/// What clashes in a conflict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+	clippy::struct_excessive_bools,
+	reason = "each clash is apart from the others"
+)]
+pub(crate) struct Clashes {
+	/// Versions of the content, or of a link's target.
+	pub(crate) content: bool,
+	/// A deletion and a change made apart from it.
+	pub(crate) deletion: bool,
+	/// Paths that the file was moved to apart.
+	pub(crate) path: bool,
+	/// Files added or moved to one path apart.
+	pub(crate) files: bool,
+	/// What a revert undoes and what later revisions changed.
+	pub(crate) revert: bool,
+}
+
+impl Clashes {
+	const fn bits(self) -> i64 {
+		self.content as i64
+			| (self.deletion as i64) << 1
+			| (self.path as i64) << 2
+			| (self.files as i64) << 3
+			| (self.revert as i64) << 4
+	}
+
+	const fn of_bits(bits: i64) -> Self {
+		Self {
+			content: bits & 1 != 0,
+			deletion: bits & 2 != 0,
+			path: bits & 4 != 0,
+			files: bits & 8 != 0,
+			revert: bits & 16 != 0,
+		}
+	}
+
+	/// Whether anything clashes.
+	pub(crate) fn any(self) -> bool {
+		self != Self::default()
+	}
+}
+
+/// One stage of a conflict: what the base, this copy or the other side holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Conflict {
-	/// The path that the file competes for, which the copy was written beside.
-	pub(crate) of_path: String,
-	/// The file.
+pub(crate) struct Stage {
+	/// Its path in the tree.
+	pub(crate) path: String,
+	/// Its version.
+	pub(crate) version: Version,
+	/// Its text, where no version of the tree holds it, as of edits not committed or of a
+	/// merge; of a secret file, sealed under a key derived from the space's secrets.
+	pub(crate) text: Option<Vec<u8>>,
+}
+
+/// A conflict at a path of a tree's copy, kept until the person settles it, and once settled,
+/// until a commit records it if the tree's own values clash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+	clippy::struct_excessive_bools,
+	reason = "each says one thing of the conflict"
+)]
+pub(crate) struct Unsettled {
+	/// The file or link it is about.
 	pub(crate) entity: EntityId,
-	/// The version written, a content hash without its executable bit or a link's target.
-	pub(crate) written: Option<Version>,
+	pub(crate) clashes: Clashes,
+	/// Whether the person settled it, so that a commit records what the copy holds.
+	pub(crate) settled: bool,
+	/// Whether this copy's side holds changes not committed.
+	pub(crate) edited: bool,
+	/// Whether values of the tree clash with each other, which a commit settles, rather than
+	/// changes not committed with the tree.
+	pub(crate) in_tree: bool,
+	/// Whether it is of a secret file.
+	pub(crate) secret: bool,
+	/// Whether a purge took what its stages held.
+	pub(crate) emptied: bool,
+	/// The statements it takes in, which a commit of the settlement replaces.
+	pub(crate) heads: BTreeSet<StatementId>,
+	/// The statements that this copy's side builds on.
+	pub(crate) before: BTreeSet<StatementId>,
+	/// The other files at the path that it takes in, which a commit of the settlement deletes.
+	pub(crate) others: Vec<EntityId>,
+	/// The contents that its stages were made of, which a purge of any of them empties.
+	pub(crate) sources: Vec<Hash>,
+	/// What the copy held when the conflict was written, if it was there.
+	pub(crate) left: Option<Version>,
+	pub(crate) base: Option<Stage>,
+	pub(crate) ours: Option<Stage>,
+	pub(crate) theirs: Option<Stage>,
 }
 
 /// A version of a file or a link of a tree.
@@ -135,12 +241,14 @@ pub(crate) enum Version {
 }
 
 impl Version {
-	/// What tells this version from the others of a file, its executable bit aside: a hash
-	/// of its content, or a link's target.
-	pub(crate) fn key(&self) -> String {
+	/// The version with its executable bit as given; a link has none.
+	pub(crate) fn with_bit(&self, executable: bool) -> Self {
 		match self {
-			Version::File { content, .. } => content.to_string(),
-			Version::Link { target } => format!("link {target}"),
+			Version::File { content, .. } => Version::File {
+				content: *content,
+				executable,
+			},
+			Version::Link { .. } => self.clone(),
 		}
 	}
 }
@@ -163,6 +271,14 @@ pub(crate) struct Entry {
 	/// When the copy was read, in nanoseconds since 1970, by the system's clock: a copy
 	/// changed within two seconds before is read again, as its time may not tell.
 	pub(crate) read_at: i64,
+	/// The statements that the copy builds on, of its content, path, executable bit and
+	/// deletions, which a commit replaces: those of the other files at its path that it
+	/// takes in too. Empty if they are not known, as of an entry that an index made before
+	/// this held.
+	pub(crate) heads: BTreeSet<StatementId>,
+	/// The contents that its version merges, if it is the merge of branches, which no blob
+	/// holds.
+	pub(crate) parts: Vec<Hash>,
 }
 
 /// How long before a copy was read a change may leave its time as it was: two seconds,
@@ -192,10 +308,24 @@ impl Index {
 	/// Opens the index in the replica's folder, under `key`, making it if it is not there.
 	pub(crate) fn open(folder: &Path, key: &nibkeep_crypto::Key) -> Result<Self, NodeError> {
 		let database = EncryptedDatabase::open(&folder.join(INDEX), key, UnwrapErr(SysRng))?;
-		database
-			.connection()
-			.execute_batch(TABLES)
-			.map_err(database_error)?;
+		let connection = database.connection();
+		connection.execute_batch(TABLES).map_err(database_error)?;
+		connection.execute_batch(FORMER).map_err(database_error)?;
+		// The entries of an index made before they named what their copies build on.
+		for column in ["heads", "parts"] {
+			let there: bool = connection
+				.query_row(
+					"SELECT EXISTS (SELECT 1 FROM pragma_table_info('entries') WHERE name = ?1)",
+					params![column],
+					|row| row.get(0),
+				)
+				.map_err(database_error)?;
+			if !there {
+				connection
+					.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} BLOB"))
+					.map_err(database_error)?;
+			}
+		}
 		Ok(Self { database })
 	}
 
@@ -204,8 +334,8 @@ impl Index {
 		let connection = self.database.connection();
 		let mut statement = connection
 			.prepare(
-				"SELECT path, entity, content, target, executable, size, modified, read_at
-				 FROM entries WHERE tree = ?1",
+				"SELECT path, entity, content, target, executable, size, modified, read_at, heads,
+				 parts FROM entries WHERE tree = ?1",
 			)
 			.map_err(database_error)?;
 		let rows = statement
@@ -219,28 +349,20 @@ impl Index {
 					row.get::<_, i64>(5)?,
 					row.get::<_, Option<i64>>(6)?,
 					row.get::<_, i64>(7)?,
+					row.get::<_, Option<Vec<u8>>>(8)?,
+					row.get::<_, Option<Vec<u8>>>(9)?,
 				))
 			})
 			.map_err(database_error)?;
 		let mut entries = BTreeMap::new();
 		for row in rows {
-			let (path, entity, content, target, executable, size, modified, read_at) =
+			let (path, entity, content, target, executable, size, modified, read_at, heads, parts) =
 				row.map_err(database_error)?;
-			let Some(entity) = entity_of(&entity) else {
+			let (Some(entity), Some(version)) = (
+				entity_of(&entity),
+				version_from(content, target, executable),
+			) else {
 				continue;
-			};
-			let version = match (content, target) {
-				(Some(content), None) => {
-					let Ok(content) = Hash::from_multihash(&content) else {
-						continue;
-					};
-					Version::File {
-						content,
-						executable,
-					}
-				}
-				(None, Some(target)) => Version::Link { target },
-				_ => continue,
 			};
 			entries.insert(
 				path,
@@ -250,6 +372,8 @@ impl Index {
 					size: u64::try_from(size).unwrap_or(0),
 					modified,
 					read_at,
+					heads: ids_of(&heads.unwrap_or_default()),
+					parts: contents_of(&parts.unwrap_or_default()),
 				},
 			);
 		}
@@ -275,7 +399,94 @@ impl Index {
 	pub(crate) fn unmark(&self, tree: EntityId, paths: &[String]) -> Result<(), NodeError> {
 		let connection = self.database.connection();
 		for path in paths {
-			for table in ["marked", "conflicts"] {
+			connection
+				.execute(
+					"DELETE FROM marked WHERE tree = ?1 AND path = ?2",
+					params![tree.as_bytes().as_slice(), path],
+				)
+				.map_err(database_error)?;
+		}
+		Ok(())
+	}
+
+	/// Keeps a conflict at a path of a tree's copy, in place of any there, with its stages.
+	pub(crate) fn keep_conflict(
+		&self,
+		tree: EntityId,
+		path: &str,
+		conflict: &Unsettled,
+	) -> Result<(), NodeError> {
+		let tree = tree.as_bytes().as_slice();
+		let transaction = self
+			.database
+			.connection()
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		let (content, target, executable) = version_into(conflict.left.as_ref());
+		transaction
+			.execute(
+				"INSERT OR REPLACE INTO unsettled (tree, path, entity, clashes, settled, edited,
+				 in_tree, secret, emptied, heads, before, others, sources, left_content,
+				 left_target, left_executable)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+				params![
+					tree,
+					path,
+					conflict.entity.as_bytes().as_slice(),
+					conflict.clashes.bits(),
+					conflict.settled,
+					conflict.edited,
+					conflict.in_tree,
+					conflict.secret,
+					conflict.emptied,
+					ids_into(&conflict.heads),
+					ids_into(&conflict.before),
+					conflict
+						.others
+						.iter()
+						.flat_map(|other| *other.as_bytes())
+						.collect::<Vec<u8>>(),
+					contents_into(&conflict.sources),
+					content,
+					target,
+					executable,
+				],
+			)
+			.map_err(database_error)?;
+		transaction
+			.execute(
+				"DELETE FROM stages WHERE tree = ?1 AND path = ?2",
+				params![tree, path],
+			)
+			.map_err(database_error)?;
+		let stages = [&conflict.base, &conflict.ours, &conflict.theirs];
+		for (number, stage) in (1_i64..).zip(stages) {
+			let Some(stage) = stage else {
+				continue;
+			};
+			let (content, target, executable) = version_into(Some(&stage.version));
+			transaction
+				.execute(
+					"INSERT INTO stages (tree, path, stage, at, content, target, executable, text)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+					params![
+						tree, path, number, stage.path, content, target, executable, stage.text
+					],
+				)
+				.map_err(database_error)?;
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Forgets the conflicts at these paths of a tree's copy.
+	pub(crate) fn forget_conflicts(
+		&self,
+		tree: EntityId,
+		paths: &[String],
+	) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		for path in paths {
+			for table in ["unsettled", "stages"] {
 				connection
 					.execute(
 						&format!("DELETE FROM {table} WHERE tree = ?1 AND path = ?2"),
@@ -287,125 +498,94 @@ impl Index {
 		Ok(())
 	}
 
-	/// Marks the copy written at `path` beside the path `of_path` of another file that
-	/// competes for it, `entity`, with the version written: what becomes of the copy settles
-	/// that file at the next commit, while it still competes for that path.
-	pub(crate) fn mark_conflict(
-		&self,
-		tree: EntityId,
-		(path, of_path): (&str, &str),
-		(entity, version): (EntityId, &Version),
-	) -> Result<(), NodeError> {
-		self.mark(
-			tree,
-			path,
-			"NibKeep wrote it, the file of another device at the same path",
-		)?;
-		let (content, target) = match version {
-			Version::File { content, .. } => (Some(content.to_multihash()), None),
-			Version::Link { target } => (None, Some(target.as_str())),
-		};
-		self.database
-			.connection()
-			.execute(
-				"INSERT OR REPLACE INTO conflicts (tree, path, of_path, entity, content, target)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-				params![
-					tree.as_bytes().as_slice(),
-					path,
-					of_path,
-					entity.as_bytes().as_slice(),
-					content,
-					target
-				],
-			)
-			.map(drop)
-			.map_err(database_error)
-	}
-
-	/// The copies of other files that compete for paths, written beside them, by path.
+	/// The conflicts of a tree's copy, by path, with their stages.
 	pub(crate) fn conflicts(
 		&self,
 		tree: EntityId,
-	) -> Result<BTreeMap<String, Conflict>, NodeError> {
+	) -> Result<BTreeMap<String, Unsettled>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, of_path, entity, content, target FROM conflicts WHERE tree = ?1")
+			.prepare(
+				"SELECT path, entity, clashes, settled, edited, in_tree, secret, emptied, heads,
+				 before, others, sources, left_content, left_target, left_executable
+				 FROM unsettled WHERE tree = ?1",
+			)
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![tree.as_bytes().as_slice()], |row| {
-				Ok((
-					row.get::<_, String>(0)?,
-					row.get::<_, String>(1)?,
-					row.get::<_, Vec<u8>>(2)?,
-					row.get::<_, Option<Vec<u8>>>(3)?,
-					row.get::<_, Option<String>>(4)?,
-				))
+				let entity = entity_of(&row.get::<_, Vec<u8>>(1)?);
+				let clashes = Clashes::of_bits(row.get(2)?);
+				let (settled, edited, in_tree) = (row.get(3)?, row.get(4)?, row.get(5)?);
+				let (secret, emptied) = (row.get(6)?, row.get(7)?);
+				let heads = ids_of(&row.get::<_, Vec<u8>>(8)?);
+				let before = ids_of(&row.get::<_, Vec<u8>>(9)?);
+				let others = row.get::<_, Vec<u8>>(10)?;
+				let sources = contents_of(&row.get::<_, Vec<u8>>(11)?);
+				let left = version_from(row.get(12)?, row.get(13)?, row.get(14)?);
+				let conflict = entity.map(|entity| Unsettled {
+					entity,
+					clashes,
+					settled,
+					edited,
+					in_tree,
+					secret,
+					emptied,
+					heads,
+					before,
+					others: others
+						.as_chunks::<16>()
+						.0
+						.iter()
+						.map(|entity| EntityId::from_bytes(*entity))
+						.collect(),
+					sources,
+					left,
+					base: None,
+					ours: None,
+					theirs: None,
+				});
+				Ok((row.get::<_, String>(0)?, conflict))
 			})
 			.map_err(database_error)?;
 		let mut conflicts = BTreeMap::new();
 		for row in rows {
-			let (path, of_path, entity, content, target) = row.map_err(database_error)?;
-			let written = match (content, target) {
-				(Some(content), _) => {
-					Hash::from_multihash(&content)
-						.ok()
-						.map(|content| Version::File {
-							content,
-							executable: false,
-						})
-				}
-				(None, Some(target)) => Some(Version::Link { target }),
-				(None, None) => None,
+			if let (path, Some(conflict)) = row.map_err(database_error)? {
+				conflicts.insert(path, conflict);
+			}
+		}
+		if conflicts.is_empty() {
+			return Ok(conflicts);
+		}
+		let mut statement = connection
+			.prepare(
+				"SELECT path, stage, at, content, target, executable, text FROM stages
+				 WHERE tree = ?1",
+			)
+			.map_err(database_error)?;
+		let rows = statement
+			.query_map(params![tree.as_bytes().as_slice()], |row| {
+				let version = version_from(row.get(3)?, row.get(4)?, row.get(5)?);
+				let (at, text): (String, Option<Vec<u8>>) = (row.get(2)?, row.get(6)?);
+				let stage = version.map(|version| Stage {
+					path: at,
+					version,
+					text,
+				});
+				Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, stage))
+			})
+			.map_err(database_error)?;
+		for row in rows {
+			let (path, number, stage) = row.map_err(database_error)?;
+			let Some(conflict) = conflicts.get_mut(&path) else {
+				continue;
 			};
-			if let Some(entity) = entity_of(&entity) {
-				conflicts.insert(
-					path,
-					Conflict {
-						of_path,
-						entity,
-						written,
-					},
-				);
+			match number {
+				1 => conflict.base = stage,
+				2 => conflict.ours = stage,
+				_ => conflict.theirs = stage,
 			}
 		}
 		Ok(conflicts)
-	}
-
-	/// Forgets that the copy at `path` is another file's that competes for a path, which it
-	/// no longer does: the copy, if it is there, stays marked.
-	pub(crate) fn forget_conflict(&self, tree: EntityId, path: &str) -> Result<(), NodeError> {
-		self.database
-			.connection()
-			.execute(
-				"DELETE FROM conflicts WHERE tree = ?1 AND path = ?2",
-				params![tree.as_bytes().as_slice(), path],
-			)
-			.map(drop)
-			.map_err(database_error)
-	}
-
-	/// Records that an update wrote out these competing versions of a file into its copy,
-	/// merged, so that a commit of the copy supersedes them.
-	pub(crate) fn write_out(
-		&self,
-		tree: EntityId,
-		entity: EntityId,
-		versions: &BTreeSet<String>,
-	) -> Result<(), NodeError> {
-		let joined = versions.iter().cloned().collect::<Vec<_>>().join("\n");
-		self.database
-			.connection()
-			.execute(
-				"INSERT OR REPLACE INTO written_out (tree, entity, versions) VALUES (?1, ?2, ?3)",
-				params![
-					tree.as_bytes().as_slice(),
-					entity.as_bytes().as_slice(),
-					joined
-				],
-			)
-			.map(drop)
-			.map_err(database_error)
 	}
 
 	/// Notes the versions of secret files that an update of a tree is about to write, by
@@ -512,49 +692,6 @@ impl Index {
 			writing.push((path, entity, version));
 		}
 		Ok(writing)
-	}
-
-	/// Forgets the versions written out of files that a commit recorded.
-	pub(crate) fn forget_written_out(
-		&self,
-		tree: EntityId,
-		entities: &[EntityId],
-	) -> Result<(), NodeError> {
-		let connection = self.database.connection();
-		for entity in entities {
-			connection
-				.execute(
-					"DELETE FROM written_out WHERE tree = ?1 AND entity = ?2",
-					params![tree.as_bytes().as_slice(), entity.as_bytes().as_slice()],
-				)
-				.map_err(database_error)?;
-		}
-		Ok(())
-	}
-
-	/// The competing versions written out into each file's copy, by [`Version::key`].
-	pub(crate) fn written_out(
-		&self,
-		tree: EntityId,
-	) -> Result<BTreeMap<EntityId, BTreeSet<String>>, NodeError> {
-		let connection = self.database.connection();
-		let mut statement = connection
-			.prepare("SELECT entity, versions FROM written_out WHERE tree = ?1")
-			.map_err(database_error)?;
-		let rows = statement
-			.query_map(params![tree.as_bytes().as_slice()], |row| {
-				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
-			})
-			.map_err(database_error)?;
-		let mut written = BTreeMap::new();
-		for row in rows {
-			let (entity, versions) = row.map_err(database_error)?;
-			if let Some(entity) = entity_of(&entity) {
-				let keys = versions.split('\n').map(str::to_owned).collect();
-				written.insert(entity, keys);
-			}
-		}
-		Ok(written)
 	}
 
 	/// Records that this copy holds the Git repository `entity` at `path`, as a commit or a
@@ -966,18 +1103,12 @@ fn change_in(
 	let mut setting = transaction
 		.prepare(
 			"INSERT OR REPLACE INTO entries
-			 (tree, path, entity, content, target, executable, size, modified, read_at)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+			 (tree, path, entity, content, target, executable, size, modified, read_at, heads, parts)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
 		)
 		.map_err(database_error)?;
 	for (path, entry) in set {
-		let (content, target, executable) = match &entry.version {
-			Version::File {
-				content,
-				executable,
-			} => (Some(content.to_multihash()), None, *executable),
-			Version::Link { target } => (None, Some(target.as_str()), false),
-		};
+		let (content, target, executable) = version_into(Some(&entry.version));
 		setting
 			.execute(params![
 				tree,
@@ -989,10 +1120,69 @@ fn change_in(
 				i64::try_from(entry.size).unwrap_or(i64::MAX),
 				entry.modified,
 				entry.read_at,
+				ids_into(&entry.heads),
+				contents_into(&entry.parts),
 			])
 			.map_err(database_error)?;
 	}
 	Ok(())
+}
+
+/// A version as the index keeps it: a content hash or a link's target, and an executable bit.
+fn version_into(version: Option<&Version>) -> (Option<Vec<u8>>, Option<&str>, bool) {
+	match version {
+		Some(Version::File {
+			content,
+			executable,
+		}) => (Some(content.to_multihash()), None, *executable),
+		Some(Version::Link { target }) => (None, Some(target.as_str()), false),
+		None => (None, None, false),
+	}
+}
+
+/// The version that the index keeps, if it keeps one.
+fn version_from(
+	content: Option<Vec<u8>>,
+	target: Option<String>,
+	executable: bool,
+) -> Option<Version> {
+	match (content, target) {
+		(Some(content), None) => Some(Version::File {
+			content: Hash::from_multihash(&content).ok()?,
+			executable,
+		}),
+		(None, Some(target)) => Some(Version::Link { target }),
+		_ => None,
+	}
+}
+
+/// Statements' IDs one after another.
+fn ids_into(ids: &BTreeSet<StatementId>) -> Vec<u8> {
+	ids.iter().flat_map(|id| *id.as_bytes()).collect()
+}
+
+/// The statements' IDs written one after another.
+fn ids_of(bytes: &[u8]) -> BTreeSet<StatementId> {
+	bytes
+		.as_chunks::<16>()
+		.0
+		.iter()
+		.map(|id| StatementId::from_bytes(*id))
+		.collect()
+}
+
+/// Content hashes one on each line.
+fn contents_into(contents: &[Hash]) -> Vec<u8> {
+	let lines: Vec<String> = contents.iter().map(Hash::to_string).collect();
+	lines.join("\n").into_bytes()
+}
+
+/// The content hashes written one on each line.
+fn contents_of(bytes: &[u8]) -> Vec<Hash> {
+	String::from_utf8_lossy(bytes)
+		.lines()
+		.filter_map(|line| line.parse().ok())
+		.collect()
 }
 
 /// The hashes written one on each line.

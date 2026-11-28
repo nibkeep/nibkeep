@@ -166,7 +166,7 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 	(
 		"Trees",
 		&[
-			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "update", "pull",
+			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "pull",
 			"clone",
 		],
 	),
@@ -740,15 +740,31 @@ pub enum Command {
 		)]
 		port: u16,
 	},
-	/// Syncs with your other devices, then updates the copy of the tree.
+	/// Syncs, then rebases the copy of the tree here on what arrived.
 	///
-	/// It syncs as nib sync does, then brings the copy of the tree here to the tree as they
-	/// left it, as nib update does: what Git's pull does. The copy is brought up to date even
-	/// if the sync fails, which it says after.
+	/// It syncs as nib sync does, then brings the copy of the tree here to the tree as your
+	/// other devices left it, even if the sync fails, which it says after. A file you did not
+	/// edit moves forward to what the tree has, and what devices committed apart is merged,
+	/// with nothing left to commit. Your edits not committed go on top of what arrived, and
+	/// stay to commit. Where changes clash, the copy gets a conflict, which nib status lists
+	/// and nib resolve settles: text with Git's conflict markers, the base shown; anything
+	/// else stays as your copy has it. A commit in several parts waits until all its parts
+	/// have arrived. The Git repositories that this copy lacks are listed, with where they
+	/// come from, and cloned with your Git once you agree. Secret files are written with the
+	/// secrets unlocked, readable only by you; a secret file moved elsewhere, and a
+	/// .nibsecret that lost lines, are written once you agree.
 	Pull {
 		/// How long to look for your other devices on the network, in seconds.
-		#[arg(long, value_name = "SECONDS", default_value_t = 10)]
+		#[arg(
+			long,
+			value_name = "SECONDS",
+			default_value_t = 10,
+			conflicts_with = "no_sync"
+		)]
 		wait: u64,
+		/// Writes what has arrived already, without syncing first.
+		#[arg(long)]
+		no_sync: bool,
 		/// Writes what parts have arrived of a commit whose other parts have not.
 		#[arg(long)]
 		partial: bool,
@@ -850,12 +866,16 @@ pub enum Absent {
 	/// Git's fetch.
 	#[command(hide = true)]
 	Fetch(Rest),
+	/// Subversion's, Mercurial's and Fossil's update.
+	#[command(hide = true, alias = "up")]
+	Update(Rest),
 }
 
 impl Absent {
 	/// The command's name, and what to do instead.
 	const fn instead(&self) -> (&'static str, &'static str) {
-		const NO_BRANCHES: &str = "a tree has no branches or tags: what devices change apart competes, and nib update merges it";
+		const NO_BRANCHES: &str =
+			"a tree has no branches or tags: what devices commit apart merges when you pull";
 		match self {
 			Self::Add(_) => (
 				"add",
@@ -879,6 +899,10 @@ impl Absent {
 			Self::Fetch(_) => (
 				"fetch",
 				"nib sync brings what your other devices recorded without writing it, and nib pull writes it too",
+			),
+			Self::Update(_) => (
+				"update",
+				"nib pull syncs and writes what your other devices committed, and nib pull --no-sync writes what has arrived",
 			),
 		}
 	}
@@ -3451,11 +3475,12 @@ fn tree_command<E: Environment>(
 		),
 		Command::Pull {
 			wait,
+			no_sync,
 			partial,
 			clone,
 			no_clone,
 		} => {
-			let wait = Duration::from_secs(*wait);
+			let wait = (!*no_sync).then(|| Duration::from_secs(*wait));
 			let update = (*partial, *clone, *no_clone);
 			pull_command(library, cli, (wait, update), environment, timings, output)
 		}
@@ -3822,23 +3847,24 @@ fn sync_command<E: Environment>(
 	}
 }
 
-/// Runs `nib pull`: syncs, then brings the copy of the tree here up to date, whatever the
-/// sync did, and then says how the sync failed, if it did. With --json, one object holds
-/// what each printed: `sync`, `null` where it failed before it synced, and `update`.
+/// Runs `nib pull`: syncs, unless it is to wait for nothing, then rebases the copy of the
+/// tree here on the tree, whatever the sync did, and then says how the sync failed, if it
+/// did. With --json, one object holds what each printed: `sync`, `null` where it did not
+/// sync or failed before it synced, and `update`.
 fn pull_command<E: Environment>(
 	library: &mut Library,
 	cli: &Cli,
-	(wait, update): (Duration, (bool, bool, bool)),
+	(wait, update): (Option<Duration>, (bool, bool, bool)),
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	let mut synced = Vec::new();
-	let sync = if json {
-		sync_command(library, cli, wait, environment, &mut synced)
-	} else {
-		sync_command(library, cli, wait, environment, output)
+	let sync = match wait {
+		None => Ok(()),
+		Some(wait) if json => sync_command(library, cli, wait, environment, &mut synced),
+		Some(wait) => sync_command(library, cli, wait, environment, output),
 	};
 	let mut updated = Vec::new();
 	if let Err(error) =

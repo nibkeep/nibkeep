@@ -77,8 +77,9 @@ pub use library::thumbnails::{
 };
 pub use library::trees::{
 	BlameLine, Change, CloneFolder, Commit, Committed, CopiesRemoved, CutShort, DIFF_CONTEXT,
-	FileDiff, GitRepository, InTree, MadeSecret, RecordedRepository, Reverted, StartPreview,
-	ToClone, Tree, TreeChange, TreeEntry, TreeEntryKind, TreeLogEntry, TreePoint, TreeSecrets,
+	FileDiff, GitRepository, InTree, MadeSecret, RecordedRepository, Resolution, Resolved,
+	Reverted, StageHolds, StartPreview, ToClone, Tree, TreeChange, TreeClash, TreeConflict,
+	TreeEntry, TreeEntryKind, TreeLogEntry, TreePoint, TreeSecrets, TreeStage, TreeStages,
 	TreeStarted, TreeStatus, Updated, Written, is_safe_tree_path, tree_path_at,
 };
 pub use library::verify::{Problem, Report, SpaceReport};

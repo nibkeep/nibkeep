@@ -1052,30 +1052,6 @@ fn an_executable_bit_taken_away_shows_in_the_log_and_reverts() {
 }
 
 #[test]
-fn what_revert_writes_beside_a_copy_is_shown_until_it_is_gone() {
-	let mut rng = TestRng::new("tree revert beside");
-	let (mut library, tree, root, _) =
-		with_bytes("tree revert beside", &[("photo.bin", &[0, 1, 2])], &mut rng);
-	let personal = library.personal_space();
-	fs::write(root.join("photo.bin"), [0, 1, 2, 3]).expect("writes");
-	let second = commit(&mut library, tree, now() + 2_000, &mut rng);
-	fs::write(root.join("photo.bin"), [0, 1, 2, 3, 4]).expect("writes");
-	commit(&mut library, tree, now() + 3_000, &mut rng);
-	let reverted = library
-		.revert_in_tree(personal, tree, second)
-		.expect("reverts");
-	assert_eq!(reverted.conflicts, ["photo.bin"]);
-	let beside = format!("photo.bin.before-{}", &second.to_string()[..8]);
-	assert_eq!(fs::read(root.join(&beside)).expect("reads"), [0, 1, 2]);
-	let status = library.tree_status(personal, tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.changes);
-	assert_eq!(status.skipped.len(), 1, "{:?}", status.skipped);
-	fs::remove_file(root.join(&beside)).expect("deletes it");
-	let status = library.tree_status(personal, tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.skipped);
-}
-
-#[test]
 fn edits_a_restore_keeps_never_take_a_path_of_the_tree() {
 	let mut rng = TestRng::new("tree restore beside");
 	let (library, tree, root, _) = with_bytes(

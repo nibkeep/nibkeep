@@ -100,60 +100,90 @@ impl Library {
 	/// Returns an error if the library has no such space, or the space cannot be read.
 	pub fn conflicts(&self, space: SpaceId, day: Day) -> Result<Vec<Conflict>, NodeError> {
 		let open = self.space(space)?;
-		open.stored.reading(|stored| {
-			let log = stored.log();
-			let state = log.state();
-			let storage = state.storage();
-			// The fields with several values, or with a value that has a history: only those
-			// can hold a conflict.
-			let mut counted: BTreeMap<(EntityId, FieldName), (usize, bool)> = BTreeMap::new();
-			for recorded in storage.current_statements()? {
-				let statement = &recorded.statement;
-				if is_own(&statement.field) {
-					continue;
+		open.stored
+			.reading(|stored| {
+				let log = stored.log();
+				let state = log.state();
+				let storage = state.storage();
+				// The fields with several values, or with a value that has a history: only those
+				// can hold a conflict.
+				let mut counted: BTreeMap<(EntityId, FieldName), (usize, bool)> = BTreeMap::new();
+				for recorded in storage.current_statements()? {
+					let statement = &recorded.statement;
+					if is_own(&statement.field) {
+						continue;
+					}
+					let entity = state.canonical(statement.entity)?;
+					// A deleted entity is hidden, its conflicts with it.
+					if state.is_deleted(entity)? {
+						continue;
+					}
+					let edited = !storage.replaced(statement.id)?.is_empty();
+					let count = counted
+						.entry((entity, statement.field.clone()))
+						.or_default();
+					count.0 += 1;
+					count.1 |= edited;
 				}
-				let entity = state.canonical(statement.entity)?;
-				// A deleted entity is hidden, its conflicts with it.
-				if state.is_deleted(entity)? {
-					continue;
+				let mut conflicts = Vec::new();
+				// A tree's files merge as the tree says, text by lines and words.
+				let mut tree_files = Vec::new();
+				for ((entity, field), (count, edited)) in counted {
+					if count < 2 && !edited {
+						continue;
+					}
+					if Library::is_tree_file_value(state, entity, &field)? {
+						if count > 1 && !tree_files.contains(&entity) {
+							tree_files.push(entity);
+						}
+						continue;
+					}
+					let definition = open.types.field(&field);
+					let (shown, competing) = state.resolve_values(
+						entity,
+						&field,
+						definition.as_ref(),
+						day,
+						&self.languages,
+					)?;
+					for (value, _) in &shown {
+						let removed = state.unseen_removals(value, &mut |edit, removal| {
+							knows(log, edit, removal)
+						})?;
+						if value.clash.is_some() || !removed.is_empty() || competing {
+							conflicts.push(Conflict {
+								entity,
+								field: field.clone(),
+								statement: value.statement.id,
+								clash: value.clash.is_some(),
+								removal: !removed.is_empty(),
+								competing,
+							});
+						}
+					}
 				}
-				let edited = !storage.replaced(statement.id)?.is_empty();
-				let count = counted
-					.entry((entity, statement.field.clone()))
-					.or_default();
-				count.0 += 1;
-				count.1 |= edited;
-			}
-			let mut conflicts = Vec::new();
-			for ((entity, field), (count, edited)) in counted {
-				if count < 2 && !edited {
-					continue;
-				}
-				let definition = open.types.field(&field);
-				let (shown, competing) = state.resolve_values(
-					entity,
-					&field,
-					definition.as_ref(),
-					day,
-					&self.languages,
-				)?;
-				for (value, _) in &shown {
-					let removed = state
-						.unseen_removals(value, &mut |edit, removal| knows(log, edit, removal))?;
-					if value.clash.is_some() || !removed.is_empty() || competing {
+				Ok((conflicts, tree_files))
+			})
+			.and_then(|(mut conflicts, tree_files)| {
+				for entity in tree_files {
+					if let Some((field, statement, removal)) =
+						self.tree_file_clash(space, entity)?
+					{
 						conflicts.push(Conflict {
 							entity,
-							field: field.clone(),
-							statement: value.statement.id,
-							clash: value.clash.is_some(),
-							removal: !removed.is_empty(),
-							competing,
+							field,
+							statement,
+							clash: true,
+							removal,
+							competing: false,
 						});
 					}
 				}
-			}
-			Ok(conflicts)
-		})
+				conflicts.sort_by(|a, b| {
+					(a.entity, &a.field, a.statement).cmp(&(b.entity, &b.field, b.statement))
+				});
+				Ok(conflicts)
+			})
 	}
 
 	/// The conflict of the value of an entity's field that `statement` is behind, any of its

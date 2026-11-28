@@ -48,6 +48,15 @@ fn age(path: &Path, seconds: u64) {
 		.expect("ages");
 }
 
+/// The paths of a copy's conflicts.
+fn competing(status: &nibkeep_node::TreeStatus) -> Vec<String> {
+	status
+		.conflicts
+		.iter()
+		.map(|conflict| conflict.path.clone())
+		.collect()
+}
+
 fn read(root: &Path, path: &str) -> String {
 	fs::read_to_string(root.join(path)).expect("reads")
 }
@@ -233,7 +242,7 @@ fn a_tree_written_into_a_folder_that_holds_files_keeps_every_one_of_them() {
 		[("mine.txt", &Change::New), ("notes.md", &Change::Edited)]
 	);
 	assert_eq!(status.behind, ["old.txt"]);
-	nibkeep_testkit::assert_empty!(status.competing);
+	nibkeep_testkit::assert_empty!(competing(&status));
 	let updated = desk.update_tree(personal, tree, false).expect("updates");
 	assert_eq!(updated.written, ["old.txt"]);
 	assert_eq!(read(&on_desk, "old.txt"), "old, the second version\n");
@@ -267,7 +276,7 @@ fn a_file_that_differed_where_the_tree_was_written_is_committed_as_its_next_vers
 	// One file, with a new version: nothing competes, on either device.
 	for library in [&laptop, &desk] {
 		let status = library.tree_status(personal, tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
+		nibkeep_testkit::assert_empty!(competing(&status));
 		nibkeep_testkit::assert_empty!(status.changes);
 	}
 }
@@ -351,7 +360,7 @@ fn a_file_that_would_be_secret_where_the_tree_s_is_not_stays_out_of_commits() {
 	// The notes stayed here: the laptop has the tree's, and nothing competes with them.
 	assert_eq!(read(&on_laptop, "notes.md"), "notes\n");
 	let status = laptop.tree_status(personal, tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
+	nibkeep_testkit::assert_empty!(competing(&status));
 }
 
 #[cfg(unix)]
@@ -378,7 +387,7 @@ fn a_file_that_cannot_be_read_where_the_tree_was_written_stays_out_of_commits() 
 	let personal = desk.personal_space();
 	let status = desk.tree_status(personal, tree).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);
-	nibkeep_testkit::assert_empty!(status.competing);
+	nibkeep_testkit::assert_empty!(competing(&status));
 	let mut rng = TestRng::new(name);
 	commit(&mut desk, tree, now() + 80_000, &mut rng);
 	assert_eq!(read(&on_desk, "notes.md"), "mine\n");
@@ -673,75 +682,9 @@ fn an_edited_copy_never_loses_its_edits_whatever_its_size_and_time() {
 }
 
 #[test]
-fn clashing_edits_are_marked_in_text_and_set_side_by_side_otherwise() {
-	let mut two = Two::new(
-		"tree update clash",
-		&[("notes.md", b"one\n"), ("photo.bin", &[0, 1, 2])],
-	);
-	write(&two.on_laptop, "notes.md", b"laptop\n");
-	write(&two.on_laptop, "photo.bin", &[0, 1, 2, 3]);
-	two.commit_on_laptop("Laptop");
-	two.sync();
-	write(&two.on_desk, "notes.md", b"desk\n");
-	write(&two.on_desk, "photo.bin", &[0, 9]);
-	let personal = two.desk.personal_space();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.conflicts, ["notes.md", "photo.bin"]);
-	let merged = read(&two.on_desk, "notes.md");
-	assert!(
-		merged.contains("<<<<<<<") && merged.contains("laptop") && merged.contains("desk"),
-		"{merged}"
-	);
-	assert_eq!(
-		fs::read(two.on_desk.join("photo.bin")).expect("reads"),
-		[0, 9]
-	);
-	assert_eq!(
-		fs::read(two.on_desk.join("photo.bin.conflict-laptop")).expect("the other beside"),
-		[0, 1, 2, 3]
-	);
-	// The other version beside is no file of the tree.
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	let changed: Vec<&str> = status
-		.changes
-		.iter()
-		.map(|change| change.path.as_str())
-		.collect();
-	assert_eq!(changed, ["notes.md", "photo.bin"]);
-}
-
-#[test]
-fn commits_made_apart_on_two_devices_compete_until_a_commit_settles_them() {
-	let mut two = Two::new(
-		"tree update competing",
-		&[("notes.md", b"one\ntwo\nthree\nfour\n")],
-	);
-	write(&two.on_laptop, "notes.md", b"ONE\ntwo\nthree\nfour\n");
-	two.commit_on_laptop("Laptop");
-	write(&two.on_desk, "notes.md", b"one\ntwo\nthree\nFOUR\n");
-	two.commit_on_desk("Desk");
-	two.sync();
-	let personal = two.desk.personal_space();
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	assert_eq!(status.competing, ["notes.md"]);
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_desk, "notes.md"), "ONE\ntwo\nthree\nFOUR\n");
-	two.commit_on_desk("Settled");
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
-	nibkeep_testkit::assert_empty!(status.changes);
-}
-
-#[test]
 fn competing_versions_are_listed_as_competing_alone_on_both_devices() {
-	// Which version shows first follows the statements' random IDs. Each device holds one
-	// of them, so on one device or the other, its own is not first: neither counts its copy
-	// as behind, as both list it as competing.
+	// Each device holds its own version: both are behind the clash, which a pull brings, and
+	// list no change.
 	let mut two = Two::new(
 		"tree status competing alone",
 		&[("notes.md", b"one\n"), ("photo.bin", &[0])],
@@ -756,121 +699,9 @@ fn competing_versions_are_listed_as_competing_alone_on_both_devices() {
 	let personal = two.laptop.personal_space();
 	for library in [&two.laptop, &two.desk] {
 		let status = library.tree_status(personal, two.tree).expect("status");
-		assert_eq!(status.competing, ["notes.md", "photo.bin"]);
-		nibkeep_testkit::assert_empty!(status.behind);
+		assert_eq!(status.behind, ["notes.md", "photo.bin"]);
+		nibkeep_testkit::assert_empty!(status.conflicts);
 		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-#[test]
-fn two_devices_that_add_one_path_give_it_two_files_until_one_goes() {
-	let mut two = Two::new("tree update two adds", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "plan.md", b"laptop's plan\n");
-	two.commit_on_laptop("Laptop");
-	write(&two.on_desk, "plan.md", b"desk's plan\n");
-	two.commit_on_desk("Desk");
-	two.sync();
-	let personal = two.desk.personal_space();
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	assert_eq!(status.competing, ["plan.md"]);
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.conflicts, ["plan.md"]);
-	let mine = read(&two.on_desk, "plan.md");
-	let beside = read(&two.on_desk, "plan.md.conflict-laptop");
-	assert_eq!(mine, "desk's plan\n");
-	assert_eq!(beside, "laptop's plan\n");
-	// Keeping the other under a name of its own settles it: it moves there.
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("laptop-plan.md"),
-	)
-	.expect("renames");
-	two.commit_on_desk("Both kept");
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
-	let paths: Vec<String> = two
-		.desk
-		.tree_entries(personal, two.tree)
-		.expect("reads")
-		.into_iter()
-		.map(|entry| entry.path)
-		.collect();
-	assert_eq!(paths, ["a.txt", "laptop-plan.md", "plan.md"]);
-}
-
-#[test]
-fn a_file_deleted_elsewhere_while_edited_here_keeps_its_copy() {
-	let mut two = Two::new(
-		"tree update deleted edited",
-		&[("a.txt", b"a\n"), ("b.txt", b"b\n")],
-	);
-	fs::remove_file(two.on_laptop.join("a.txt")).expect("deletes");
-	two.commit_on_laptop("Laptop deletes");
-	two.sync();
-	write(&two.on_desk, "a.txt", b"a, edited\n");
-	let personal = two.desk.personal_space();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	let kept: Vec<&str> = updated.kept.iter().map(|(path, _)| path.as_str()).collect();
-	assert_eq!(kept, ["a.txt"]);
-	assert_eq!(read(&two.on_desk, "a.txt"), "a, edited\n");
-}
-
-/// Two devices that committed apart: the laptop a new version of `a.txt`, the desk its
-/// deletion; synced, before either saw the other.
-fn deleted_apart_from_a_new_version(name: &str) -> Two {
-	let mut two = Two::new(name, &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
-	write(&two.on_laptop, "a.txt", b"a, edited on the laptop\n");
-	two.commit_on_laptop("Laptop edits");
-	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
-	two.commit_on_desk("Desk deletes");
-	two.sync();
-	two
-}
-
-#[test]
-fn a_file_deleted_on_one_device_while_another_gave_it_a_new_version_stays_on_both() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, stays");
-	let personal = two.laptop.personal_space();
-	// Both list it, and neither as behind.
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		assert_eq!(status.competing, ["a.txt"]);
-		nibkeep_testkit::assert_empty!(status.behind);
-	}
-	// The laptop keeps its copy; the desk gets the new version back. Both list it.
-	let updated = two
-		.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.contested, ["a.txt"]);
-	nibkeep_testkit::assert_empty!(updated.deleted);
-	nibkeep_testkit::assert_empty!(updated.written);
-	assert_eq!(read(&two.on_laptop, "a.txt"), "a, edited on the laptop\n");
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.written, ["a.txt"]);
-	assert_eq!(updated.contested, ["a.txt"]);
-	assert_eq!(read(&two.on_desk, "a.txt"), "a, edited on the laptop\n");
-	// A commit settles it: the file stays, on both, with nothing left to settle.
-	two.commit_on_desk("Desk keeps it");
-	two.sync();
-	for (library, root) in [(&two.laptop, &two.on_laptop), (&two.desk, &two.on_desk)] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-		let updated = library
-			.update_tree(personal, two.tree, false)
-			.expect("updates");
-		nibkeep_testkit::assert_empty!(updated.deleted);
-		assert_eq!(read(root, "a.txt"), "a, edited on the laptop\n");
 	}
 }
 
@@ -901,227 +732,53 @@ fn an_executable_bit_taken_away_while_another_device_deleted_the_file_competes()
 	fs::remove_file(two.on_desk.join("run.sh")).expect("deletes");
 	two.commit_on_desk("Desk deletes");
 	two.sync();
-	// The deletion did not see the bit taken away, so the two compete, as for a new version.
+	// The deletion did not see the bit taken away, so the two clash, as for a new version.
 	for library in [&two.laptop, &two.desk] {
 		let status = library.tree_status(personal, two.tree).expect("status");
-		assert_eq!(status.competing, ["run.sh"]);
-		nibkeep_testkit::assert_empty!(status.behind);
+		assert_eq!(status.behind, ["run.sh"]);
 	}
 	let updated = two
 		.laptop
 		.update_tree(personal, two.tree, false)
 		.expect("updates");
-	assert_eq!(updated.contested, ["run.sh"]);
-	nibkeep_testkit::assert_empty!(updated.deleted);
+	assert_eq!(updated.conflicts, ["run.sh"]);
 	assert!(two.on_laptop.join("run.sh").exists());
+	// The desk keeps it deleted, until it takes the other side.
 	let updated = two
 		.desk
 		.update_tree(personal, two.tree, false)
 		.expect("updates");
-	assert_eq!(updated.written, ["run.sh"]);
-	assert_eq!(updated.contested, ["run.sh"]);
+	assert_eq!(updated.conflicts, ["run.sh"]);
+	assert!(!two.on_desk.join("run.sh").exists());
+	two.desk
+		.resolve_in_tree(
+			personal,
+			two.tree,
+			"run.sh",
+			nibkeep_node::Resolution::Theirs,
+		)
+		.expect("settles");
 	let mode = fs::metadata(two.on_desk.join("run.sh"))
 		.expect("written back")
 		.permissions()
 		.mode();
 	assert_eq!(mode & 0o111, 0, "{mode:o}");
-	// A commit settles it: the file stays, on both, not executable, with nothing to settle.
 	two.commit_on_desk("Desk keeps it");
 	two.sync();
 	for (library, root) in [(&two.laptop, &two.on_laptop), (&two.desk, &two.on_desk)] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-		let updated = library
+		library
 			.update_tree(personal, two.tree, false)
 			.expect("updates");
-		nibkeep_testkit::assert_empty!(updated.deleted);
+		let status = library.tree_status(personal, two.tree).expect("status");
+		nibkeep_testkit::assert_empty!(status.conflicts);
+		nibkeep_testkit::assert_empty!(status.changes);
+		nibkeep_testkit::assert_empty!(status.behind);
 		let mode = fs::metadata(root.join("run.sh"))
 			.expect("kept")
 			.permissions()
 			.mode();
 		assert_eq!(mode & 0o111, 0, "{mode:o}");
 	}
-}
-
-#[test]
-fn a_file_moved_on_one_device_while_another_deleted_it_competes() {
-	let mut two = Two::new(
-		"tree deleted apart, moved",
-		&[("a.txt", b"a\n"), ("b.txt", b"b\n")],
-	);
-	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("moved.txt")).expect("moves");
-	two.commit_on_laptop("Laptop moves");
-	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
-	two.commit_on_desk("Desk deletes");
-	two.sync();
-	let personal = two.laptop.personal_space();
-	// The deletion did not see the move, so the two compete, as for a new version.
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		assert_eq!(status.competing, ["moved.txt"]);
-	}
-	let updated = two
-		.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.contested, ["moved.txt"]);
-	nibkeep_testkit::assert_empty!(updated.deleted);
-	assert_eq!(read(&two.on_laptop, "moved.txt"), "a\n");
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.written, ["moved.txt"]);
-	assert_eq!(read(&two.on_desk, "moved.txt"), "a\n");
-	two.commit_on_desk("Desk keeps it");
-	two.sync();
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-#[test]
-fn a_file_deleted_again_once_its_new_version_was_seen_goes_everywhere() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, deleted again");
-	let personal = two.laptop.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	// The desk has seen the laptop's version, and deletes the file again.
-	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
-	two.commit_on_desk("Desk deletes again");
-	two.sync();
-	let updated = two
-		.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.deleted, ["a.txt"]);
-	assert!(!two.on_laptop.join("a.txt").exists());
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-#[test]
-fn a_commit_before_an_update_leaves_a_deletion_and_a_new_version_competing() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, unseen");
-	let personal = two.laptop.personal_space();
-	// Unseen, the deletion is not committed over, nor the new version deleted.
-	two.commit_on_laptop("Laptop, before an update");
-	two.commit_on_desk("Desk, before an update");
-	two.sync();
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		assert_eq!(status.competing, ["a.txt"]);
-	}
-	// An edit on the laptop waits for an update, as an edit of competing versions does.
-	write(&two.on_laptop, "a.txt", b"a, edited again\n");
-	let at = two.tick();
-	assert!(matches!(
-		two.laptop
-			.commit_tree(personal, two.tree, &Commit::new(None), at, &mut two.rng),
-		Err(nibkeep_node::NodeError::TreeStale(_))
-	));
-}
-
-#[test]
-fn a_contested_copy_deleted_here_before_an_update_is_deleted_by_the_next_commit() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, then here too");
-	let personal = two.laptop.personal_space();
-	// The laptop agrees with the deletion before it updates.
-	fs::remove_file(two.on_laptop.join("a.txt")).expect("deletes");
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert!(!two.on_laptop.join("a.txt").exists());
-	two.commit_on_laptop("Laptop deletes it too");
-	two.sync();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert!(!two.on_desk.join("a.txt").exists());
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-#[test]
-fn a_contested_copy_moved_here_before_an_update_is_kept_where_it_went() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, moved here");
-	let personal = two.laptop.personal_space();
-	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("c.txt")).expect("moves");
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	two.commit_on_laptop("Laptop moves it");
-	two.sync();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_desk, "c.txt"), "a, edited on the laptop\n");
-	assert!(!two.on_desk.join("a.txt").exists());
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-#[test]
-fn two_devices_that_settle_one_contest_apart_keep_one_version() {
-	let mut two = deleted_apart_from_a_new_version("tree deleted apart, settled twice");
-	let personal = two.laptop.personal_space();
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	two.commit_on_laptop("Laptop keeps it");
-	two.commit_on_desk("Desk keeps it");
-	two.sync();
-	for library in [&two.laptop, &two.desk] {
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-		nibkeep_testkit::assert_empty!(status.changes);
-	}
-}
-
-/// A third device of the library, the phone, paired with the laptop, with a copy of the tree
-/// written as the laptop has it now.
-fn phone_of(two: &mut Two, name: &str) -> (Library, PathBuf) {
-	let directory = new_folder(&format!("{name}, phone"));
-	let code = PairingCode::generate(&mut two.rng);
-	let (paired, joined) = common::pair_named(
-		&mut two.laptop,
-		&directory,
-		"phone",
-		(&code, &code),
-		&mut two.rng,
-	);
-	paired.expect("the laptop paired");
-	let mut phone = joined.expect("the phone joined").library;
-	let on_phone = new_folder(&format!("{name}, on phone"));
-	let at = two.tick();
-	let personal = phone.personal_space();
-	phone
-		.write_tree(
-			personal,
-			two.tree,
-			&on_phone,
-			TreePoint::Now,
-			at,
-			&mut two.rng,
-		)
-		.expect("the phone writes its copy");
-	(phone, on_phone)
 }
 
 /// Syncs two libraries.
@@ -1137,107 +794,6 @@ fn commit(library: &mut Library, tree: EntityId, at: u64, rng: &mut TestRng) {
 	library
 		.commit_tree(personal, tree, &Commit::new(None), at, rng)
 		.expect("commits");
-}
-
-#[test]
-fn a_newer_version_that_arrives_after_an_update_saw_the_deletion_waits_for_another() {
-	let name = "tree deleted apart, newer version";
-	let mut two = Two::new(name, &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
-	let (mut phone, on_phone) = phone_of(&mut two, name);
-	let personal = two.laptop.personal_space();
-	// The laptop gives a.txt a version, which the phone takes, and gives it a newer one;
-	// meanwhile the desk deletes it, having seen neither.
-	write(&two.on_laptop, "a.txt", b"a, laptop\n");
-	two.commit_on_laptop("Laptop");
-	let at = two.tick();
-	sync_two(&mut two.laptop, &mut phone, at);
-	phone
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	write(&on_phone, "a.txt", b"a, laptop, then phone\n");
-	let at = two.tick();
-	commit(&mut phone, two.tree, at, &mut two.rng);
-	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
-	two.commit_on_desk("Desk deletes");
-	// The laptop sees the deletion against its version, and updates.
-	two.sync();
-	let updated = two
-		.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.contested, ["a.txt"]);
-	// The phone's newer version arrives: the laptop's copy is behind, no change to commit,
-	// until an update writes the newer version, which a commit keeps.
-	let at = two.tick();
-	sync_two(&mut two.laptop, &mut phone, at);
-	let status = two.laptop.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.changes);
-	assert_eq!(status.competing, ["a.txt"]);
-	assert_eq!(status.behind, ["a.txt"]);
-	two.commit_on_laptop("Nothing to settle yet");
-	assert!(
-		two.laptop
-			.tree_status(personal, two.tree)
-			.expect("status")
-			.competing
-			.contains(&"a.txt".to_owned())
-	);
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_laptop, "a.txt"), "a, laptop, then phone\n");
-	two.commit_on_laptop("Keeps it");
-	let at = two.tick();
-	sync_two(&mut two.laptop, &mut phone, at);
-	two.sync();
-	for (library, root) in [
-		(&two.laptop, &two.on_laptop),
-		(&two.desk, &two.on_desk),
-		(&phone, &on_phone),
-	] {
-		library
-			.update_tree(personal, two.tree, false)
-			.expect("updates");
-		assert_eq!(read(root, "a.txt"), "a, laptop, then phone\n");
-		let status = library.tree_status(personal, two.tree).expect("status");
-		nibkeep_testkit::assert_empty!(status.competing);
-	}
-}
-
-#[test]
-fn versions_made_apart_come_back_merged_where_the_file_was_deleted() {
-	let name = "tree deleted apart, two versions";
-	let mut two = Two::new(name, &[("a.txt", b"one\ntwo\nthree\n"), ("b.txt", b"b\n")]);
-	let (mut phone, on_phone) = phone_of(&mut two, name);
-	let personal = two.laptop.personal_space();
-	// The laptop and the phone change other lines apart; the desk deletes the file.
-	write(&two.on_laptop, "a.txt", b"ONE\ntwo\nthree\n");
-	two.commit_on_laptop("Laptop");
-	write(&on_phone, "a.txt", b"one\ntwo\nTHREE\n");
-	let at = two.tick();
-	commit(&mut phone, two.tree, at, &mut two.rng);
-	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
-	two.commit_on_desk("Desk deletes");
-	let at = two.tick();
-	sync_two(&mut two.laptop, &mut phone, at);
-	two.sync();
-	// Where it was deleted, both versions come back, merged; neither edit is lost.
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(updated.contested, ["a.txt"]);
-	assert_eq!(read(&two.on_desk, "a.txt"), "ONE\ntwo\nTHREE\n");
-	two.commit_on_desk("Desk keeps both");
-	two.sync();
-	let at = two.tick();
-	sync_two(&mut two.laptop, &mut phone, at);
-	for (library, root) in [(&two.laptop, &two.on_laptop), (&phone, &on_phone)] {
-		library
-			.update_tree(personal, two.tree, false)
-			.expect("updates");
-		assert_eq!(read(root, "a.txt"), "ONE\ntwo\nTHREE\n");
-	}
 }
 
 #[test]
@@ -1366,29 +922,6 @@ fn competing_versions_are_committed_over_only_once_written_out() {
 		.expect("updates");
 	assert_eq!(read(&two.on_desk, "notes.md"), "ONE\ntwo\nthree\nFOUR!\n");
 	two.commit_on_desk("Merged");
-}
-
-#[test]
-fn a_status_between_renaming_the_other_file_and_committing_keeps_what_settles_it() {
-	let mut two = Two::new("tree conflict status", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "plan.md", b"laptop's plan\n");
-	two.commit_on_laptop("Laptop");
-	write(&two.on_desk, "plan.md", b"desk's plan\n");
-	two.commit_on_desk("Desk");
-	two.sync();
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("laptop-plan.md"),
-	)
-	.expect("renames");
-	two.desk.tree_status(personal, two.tree).expect("status");
-	two.commit_on_desk("Both kept");
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
 }
 
 #[test]
@@ -1592,55 +1125,7 @@ fn a_device_s_own_commit_cut_short_stays_in_its_copy() {
 	assert_eq!(read(&two.on_laptop, "a.txt"), "a, again\n");
 }
 
-#[test]
-fn a_copy_beside_gets_the_other_device_s_newer_version() {
-	let mut two = Two::new("tree beside refreshed", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "plan.md", b"laptop's plan\n");
-	two.commit_on_laptop("Laptop");
-	write(&two.on_desk, "plan.md", b"desk's plan\n");
-	two.commit_on_desk("Desk");
-	two.sync();
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(
-		read(&two.on_desk, "plan.md.conflict-laptop"),
-		"laptop's plan\n"
-	);
-	write(&two.on_laptop, "plan.md", b"laptop's plan, again\n");
-	two.commit_on_laptop("Laptop, again");
-	two.sync();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	nibkeep_testkit::assert_empty!(updated.skipped);
-	assert_eq!(
-		read(&two.on_desk, "plan.md.conflict-laptop"),
-		"laptop's plan, again\n"
-	);
-	assert_eq!(read(&two.on_desk, "plan.md"), "desk's plan\n");
-}
-
 impl Two {
-	/// Both devices add `plan.md` apart, sync, and update: each copy keeps its own, with the
-	/// other device's beside it.
-	fn both_add_plan(&mut self) {
-		write(&self.on_laptop, "plan.md", b"laptop's plan\n");
-		self.commit_on_laptop("Laptop's plan");
-		write(&self.on_desk, "plan.md", b"desk's plan\n");
-		self.commit_on_desk("Desk's plan");
-		self.sync();
-		let personal = self.desk.personal_space();
-		self.desk
-			.update_tree(personal, self.tree, false)
-			.expect("the desk updates");
-		self.laptop
-			.update_tree(personal, self.tree, false)
-			.expect("the laptop updates");
-	}
-
 	/// The desk's index of copies, lost.
 	fn with_desk_index_lost(self) -> Self {
 		let Self {
@@ -1665,34 +1150,6 @@ impl Two {
 			rng,
 		}
 	}
-}
-
-#[test]
-fn a_copy_beside_whose_file_found_a_place_of_its_own_goes_and_settles_nothing() {
-	let mut two = Two::new("tree beside obsolete", &[("a.txt", b"a\n")]);
-	two.both_add_plan();
-	assert_eq!(
-		read(&two.on_laptop, "plan.md.conflict-desk"),
-		"desk's plan\n"
-	);
-	// The desk keeps both: the laptop's file, renamed.
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("laptop-plan.md"),
-	)
-	.expect("renames");
-	two.commit_on_desk("Keep both");
-	two.sync();
-	let personal = two.laptop.personal_space();
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_laptop, "plan.md"), "desk's plan\n");
-	assert_eq!(read(&two.on_laptop, "laptop-plan.md"), "laptop's plan\n");
-	assert!(!two.on_laptop.join("plan.md.conflict-desk").exists());
-	let status = two.laptop.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.changes);
-	nibkeep_testkit::assert_empty!(status.competing);
 }
 
 #[test]
@@ -1747,114 +1204,6 @@ fn after_the_index_is_lost_an_update_puts_no_copy_of_a_file_beside_itself() {
 }
 
 #[test]
-fn a_file_moved_here_and_edited_elsewhere_is_not_written_back() {
-	let mut two = Two::new(
-		"tree moved here edited there",
-		&[("a.txt", b"one\n"), ("c.txt", b"c\n")],
-	);
-	write(&two.on_laptop, "a.txt", b"one, edited\n");
-	two.commit_on_laptop("Edit");
-	two.sync();
-	fs::rename(two.on_desk.join("a.txt"), two.on_desk.join("b.txt")).expect("moves here");
-	let personal = two.desk.personal_space();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert!(!two.on_desk.join("a.txt").exists());
-	assert!(
-		updated.kept.iter().any(|(path, _)| path == "a.txt"),
-		"{updated:?}"
-	);
-	assert_eq!(read(&two.on_desk, "b.txt"), "one\n");
-}
-
-#[test]
-fn a_file_moved_apart_on_two_devices_is_committed_without_force() {
-	let mut two = Two::new("tree paths compete", &[("a.txt", b"a\n")]);
-	fs::create_dir(two.on_laptop.join("x")).expect("makes a folder");
-	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("x/a.txt")).expect("moves");
-	two.commit_on_laptop("To x");
-	fs::create_dir(two.on_desk.join("y")).expect("makes a folder");
-	fs::rename(two.on_desk.join("a.txt"), two.on_desk.join("y/a.txt")).expect("moves");
-	two.commit_on_desk("To y");
-	two.sync();
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	two.commit_on_desk("Settle");
-	two.sync();
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	let status = two.laptop.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
-	nibkeep_testkit::assert_empty!(status.changes);
-}
-
-#[test]
-fn a_copy_beside_renamed_before_a_newer_version_was_written_is_a_new_file() {
-	let mut two = Two::new("tree beside renamed stale", &[("a.txt", b"a\n")]);
-	two.both_add_plan();
-	write(&two.on_laptop, "plan.md", b"laptop's plan, again\n");
-	two.commit_on_laptop("Laptop, again");
-	two.sync();
-	// The desk renames the copy beside before it updates.
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("keep.md"),
-	)
-	.expect("renames");
-	two.commit_on_desk("Keep it");
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_desk, "keep.md"), "laptop's plan\n");
-	assert_eq!(
-		read(&two.on_desk, "plan.md.conflict-laptop"),
-		"laptop's plan, again\n"
-	);
-	assert_eq!(read(&two.on_desk, "plan.md"), "desk's plan\n");
-}
-
-#[test]
-fn the_place_of_a_copy_beside_whose_file_is_gone_is_free_again() {
-	let mut two = Two::new("tree beside gone", &[("a.txt", b"a\n")]);
-	two.both_add_plan();
-	fs::remove_file(two.on_laptop.join("plan.md")).expect("deletes");
-	two.commit_on_laptop("No plan");
-	two.sync();
-	fs::remove_file(two.on_desk.join("plan.md.conflict-laptop")).expect("deletes the copy");
-	let personal = two.desk.personal_space();
-	two.desk.tree_status(personal, two.tree).expect("status");
-	write(
-		&two.on_desk,
-		"plan.md.conflict-laptop",
-		b"a file of my own\n",
-	);
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	assert!(
-		status
-			.changes
-			.iter()
-			.any(|change| change.path == "plan.md.conflict-laptop"),
-		"{status:?}"
-	);
-}
-
-#[test]
-fn an_edit_of_a_file_whose_path_another_holds_too_is_committed_without_force() {
-	let mut two = Two::new("tree two at one path edit", &[("a.txt", b"a\n")]);
-	two.both_add_plan();
-	write(&two.on_desk, "plan.md", b"desk's plan, edited\n");
-	two.commit_on_desk("Edit");
-	write(&two.on_laptop, "plan.md", b"laptop's plan, edited\n");
-	two.commit_on_laptop("Edit");
-}
-
-#[test]
 fn parts_taken_with_partial_stay_after_a_plain_update() {
 	let mut two = Two::new("tree partial kept", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
 	write(&two.on_laptop, "a.txt", b"a, again\n");
@@ -1884,94 +1233,6 @@ fn parts_taken_with_partial_stay_after_a_plain_update() {
 		.expect("updates");
 	nibkeep_testkit::assert_empty!(plain.written);
 	assert_eq!(read(&two.on_desk, &written[0]), content);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_copy_beside_of_an_executable_file_gets_newer_versions() {
-	use std::os::unix::fs::PermissionsExt as _;
-	let mut two = Two::new("tree beside executable", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "run.sh", b"echo laptop\n");
-	fs::set_permissions(
-		two.on_laptop.join("run.sh"),
-		fs::Permissions::from_mode(0o755),
-	)
-	.expect("makes it executable");
-	two.commit_on_laptop("Laptop");
-	write(&two.on_desk, "run.sh", b"echo desk\n");
-	two.commit_on_desk("Desk");
-	two.sync();
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	write(&two.on_laptop, "run.sh", b"echo laptop, again\n");
-	two.commit_on_laptop("Laptop, again");
-	two.sync();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	nibkeep_testkit::assert_empty!(updated.skipped);
-	assert_eq!(
-		read(&two.on_desk, "run.sh.conflict-laptop"),
-		"echo laptop, again\n"
-	);
-}
-
-#[test]
-fn a_file_added_elsewhere_where_one_not_committed_is_here_stays_beside_it() {
-	let mut two = Two::new("tree beside local file", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "plan.md", b"laptop's plan\n");
-	two.commit_on_laptop("Laptop's plan");
-	two.sync();
-	write(&two.on_desk, "plan.md", b"desk's plan, not committed\n");
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(
-		read(&two.on_desk, "plan.md.conflict-laptop"),
-		"laptop's plan\n"
-	);
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates again");
-	assert_eq!(
-		read(&two.on_desk, "plan.md.conflict-laptop"),
-		"laptop's plan\n"
-	);
-	// Keeping both: the laptop's file renamed, the desk's committed as a file of its own.
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("laptop-plan.md"),
-	)
-	.expect("renames");
-	two.commit_on_desk("Both");
-	two.sync();
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_laptop, "laptop-plan.md"), "laptop's plan\n");
-	assert_eq!(
-		read(&two.on_laptop, "plan.md"),
-		"desk's plan, not committed\n"
-	);
-}
-
-#[test]
-fn an_update_before_the_commit_does_not_undo_what_the_person_did_with_a_copy_beside() {
-	let mut two = Two::new("tree beside settled then update", &[("a.txt", b"a\n")]);
-	two.both_add_plan();
-	fs::remove_file(two.on_desk.join("plan.md.conflict-laptop")).expect("deletes the copy");
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert!(!two.on_desk.join("plan.md.conflict-laptop").exists());
-	two.commit_on_desk("Only mine");
-	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.competing);
 }
 
 #[test]
@@ -2124,65 +1385,6 @@ fn a_competing_file_with_no_copy_here_is_written_with_its_versions_merged() {
 }
 
 #[test]
-fn a_file_moved_apart_stays_where_this_device_moved_it() {
-	let mut two = Two::new(
-		"tree moved apart stays",
-		&[("a.txt", b"a\n"), ("b.txt", b"b\n")],
-	);
-	fs::create_dir(two.on_laptop.join("x")).expect("makes a folder");
-	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("x/a.txt")).expect("moves");
-	two.commit_on_laptop("To x");
-	fs::create_dir(two.on_desk.join("y")).expect("makes a folder");
-	fs::rename(two.on_desk.join("a.txt"), two.on_desk.join("y/a.txt")).expect("moves");
-	two.commit_on_desk("To y");
-	two.sync();
-	let personal = two.desk.personal_space();
-	let updated = two
-		.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_desk, "y/a.txt"), "a\n");
-	assert!(!two.on_desk.join("x/a.txt").exists());
-	assert!(
-		updated.kept.iter().any(|(path, _)| path == "y/a.txt"),
-		"{updated:?}"
-	);
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_laptop, "x/a.txt"), "a\n");
-}
-
-#[test]
-fn a_copy_beside_renamed_onto_its_path_keeps_the_other_device_s_file() {
-	let mut two = Two::new("tree take theirs", &[("a.txt", b"a\n")]);
-	write(&two.on_laptop, "plan.md", b"laptop's plan\n");
-	two.commit_on_laptop("Laptop's plan");
-	two.sync();
-	write(&two.on_desk, "plan.md", b"desk's draft, not committed\n");
-	let personal = two.desk.personal_space();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	// Theirs it is.
-	fs::rename(
-		two.on_desk.join("plan.md.conflict-laptop"),
-		two.on_desk.join("plan.md"),
-	)
-	.expect("renames");
-	two.commit_on_desk("Take theirs");
-	two.sync();
-	two.desk
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	two.laptop
-		.update_tree(personal, two.tree, false)
-		.expect("updates");
-	assert_eq!(read(&two.on_desk, "plan.md"), "laptop's plan\n");
-	assert_eq!(read(&two.on_laptop, "plan.md"), "laptop's plan\n");
-}
-
-#[test]
 fn a_move_made_on_both_devices_deletes_nothing() {
 	let mut two = Two::new("tree same move", &[("x.txt", b"x\n"), ("b.txt", b"b\n")]);
 	fs::rename(two.on_laptop.join("x.txt"), two.on_laptop.join("y.txt")).expect("moves");
@@ -2217,5 +1419,5 @@ fn an_untouched_copy_whose_versions_compete_blocks_no_commit() {
 	two.commit_on_desk("Only b");
 	let personal = two.desk.personal_space();
 	let status = two.desk.tree_status(personal, two.tree).expect("status");
-	assert_eq!(status.competing, ["notes.md"]);
+	assert_eq!(status.behind, ["notes.md"]);
 }

@@ -8,15 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::SystemTime;
 
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::Value;
-use nibkeep_std::CONTENT;
+use nibkeep_model::storage::Statements as _;
+use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT, TREE_PATH};
 
-use super::index::{Conflict, Entry, Index, Version};
+use super::index::{Clashes, Entry, Index, Unsettled, Version};
 use super::locate::{Listings, Located, located_in};
-use super::secrecy::Rules;
+use super::secrecy::{Rules, is_nibsecret};
 use super::walk::{Found, FoundKind, Walked, hash_found, look, nanos, walk};
-use super::{Change, Current, Purged, TreeState};
+use super::{Change, Current, Purged, TreeClash, TreeConflict, TreeState};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -68,16 +69,11 @@ fn look_tracked(
 fn show_marked(
 	marked: BTreeMap<String, String>,
 	(root, listings): (&Path, &Listings),
-	conflicts: &BTreeMap<String, Conflict>,
 	compared: &mut Compared,
 ) {
 	for (path, why) in marked {
 		if located_in(listings, root, &path) == Located::Absent {
-			// The copy of another device's file is forgotten only once a commit settled
-			// that file.
-			if !conflicts.contains_key(&path) {
-				compared.unmarked.push(path);
-			}
+			compared.unmarked.push(path);
 		} else {
 			let why = format!("{why}; rename it to keep it in the tree");
 			compared.marked.push((path, why));
@@ -101,11 +97,86 @@ pub(super) struct Pending {
 	pub(super) hash: Option<Hash>,
 	/// The version that the change is from, if it is from one.
 	pub(super) base: Option<Version>,
-	/// Whether what it changes changed in the tree since the copy was written.
+	/// Whether an update would bring something to what it changes.
 	pub(super) stale: bool,
+	/// Whether a conflict waits there for the person.
+	pub(super) unsettled: bool,
+	/// The statements that the copy builds on, which a commit replaces; empty if they are
+	/// not known, or there are none.
+	pub(super) heads: BTreeSet<StatementId>,
+	/// What it settles, if it records the settlement of a conflict.
+	pub(super) settles: Option<Settles>,
 	/// Whether it is of a secret file, or would go in as one, as the tree's rules say
 	/// without what a commit chooses.
 	pub(super) secret: bool,
+}
+
+/// What a change settles: what clashed, and the other files at its path, which go.
+#[derive(Clone, Debug)]
+pub(super) struct Settles {
+	pub(super) clashes: Clashes,
+	pub(super) others: Vec<EntityId>,
+}
+
+/// How a copy stands to the tree.
+enum Standing {
+	/// It builds on all that the tree holds of its file.
+	Current,
+	/// It holds what the tree does, recorded again since, as by another device that made the
+	/// same change: it builds on these statements.
+	Same(BTreeSet<StatementId>),
+	/// An update would bring something; of a move that waits for the person's agreement, as
+	/// `held` says, nothing that a commit has to wait for.
+	Behind { held: bool },
+}
+
+impl Standing {
+	/// How the copy whose entry is `entry`, at `path`, stands to the tree.
+	fn of(state: &TreeState, path: &str, entry: &Entry) -> Self {
+		let entity = entry.entity;
+		if !state.by_entity.contains_key(&entity) {
+			// Deleted in the tree, which the copy knows once an update told it.
+			let seen = state
+				.heads
+				.get(&entity)
+				.is_some_and(|heads| heads.all().all(|head| entry.heads.contains(&head)));
+			return if seen {
+				Self::Current
+			} else {
+				Self::Behind { held: false }
+			};
+		}
+		let now = state.all_heads(entity);
+		let holds = state.has_version(entity, &entry.version);
+		let clashes = state.clashes(entity);
+		if !entry.heads.is_empty() && now.is_subset(&entry.heads) && (holds || clashes) {
+			return Self::Current;
+		}
+		// A file with no version that an update could write, as one whose content was purged,
+		// or one that a change made secret with none of a secret file's, brings nothing.
+		let nothing = state.own.get(&entity).is_some_and(Option::is_none);
+		if (holds || nothing) && !clashes && state.at(entity, path) {
+			return Self::Same(now);
+		}
+		let held = holds && !clashes && (state.is_secret(entity) || is_nibsecret(path));
+		Self::Behind { held }
+	}
+
+	const fn is_behind(&self) -> bool {
+		matches!(self, Self::Behind { .. })
+	}
+
+	const fn is_stale(&self) -> bool {
+		matches!(self, Self::Behind { held: false })
+	}
+
+	/// The statements that the copy whose entry is `entry` builds on.
+	fn heads(self, entry: &Entry) -> BTreeSet<StatementId> {
+		match self {
+			Self::Same(now) => now,
+			Self::Current | Self::Behind { .. } => entry.heads.clone(),
+		}
+	}
 }
 
 /// What comparing a tree's copy with the tree and the index found.
@@ -113,6 +184,8 @@ pub(super) struct Pending {
 pub(super) struct Compared {
 	pub(super) pending: Vec<Pending>,
 	pub(super) behind: BTreeSet<String>,
+	/// The conflicts of the copy, by path.
+	pub(super) conflicts: Vec<TreeConflict>,
 	pub(super) skipped: Vec<(String, String)>,
 	pub(super) read: usize,
 	/// The entries to write to the index: copies found as a version of the tree.
@@ -187,12 +260,7 @@ impl Library {
 		let tracked: BTreeSet<&String> = entries.keys().chain(state.by_path.keys()).collect();
 		let listings = Listings::apart(&self.apart());
 		let conflicts = index.conflicts(tree)?;
-		show_marked(
-			index.marked(tree)?,
-			(root, &listings),
-			&conflicts,
-			&mut compared,
-		);
+		show_marked(index.marked(tree)?, (root, &listings), &mut compared);
 		let unreachable = look_tracked(
 			tracked,
 			(root, &listings),
@@ -229,14 +297,7 @@ impl Library {
 					.is_some_and(|current| current.version.is_some());
 				if let Some(entry) = entry {
 					deleted.push((path, entry.clone()));
-				} else if to_write
-					&& !state
-						.by_path
-						.get(&path)
-						.is_some_and(|current| state.contested.contains_key(&current.entity))
-				{
-					// A file deleted here while another device gave it a new version is listed
-					// among the competing.
+				} else if to_write && !conflicts.contains_key(&path) {
 					compared.behind.insert(path);
 				}
 				continue;
@@ -248,14 +309,7 @@ impl Library {
 			self.compare_path(space, path, at, &against, &mut compared)?;
 		}
 		pair_moves((new, deleted), state, read_new, &mut compared);
-		settle_conflicts(
-			&conflicts,
-			(root, &listings),
-			(state, &entries),
-			&mut compared,
-		);
-		let written = index.written_out(tree)?;
-		settle_competing(state, (&entries, &written), &found, &mut compared);
+		apply_conflicts(&conflicts, state, &found, &mut compared);
 		settle_secrets_and_purges(state, purged, &mut compared);
 		Ok(compared)
 	}
@@ -296,85 +350,67 @@ impl Library {
 		let Some((copy, hash)) = copy_of(&path, at, (known, executable), compared) else {
 			return Ok(());
 		};
-		let refreshed = |entity: EntityId, version: Version| Entry {
-			entity,
-			version,
-			size: at.size,
-			modified: at.modified,
+		let looked = Looked {
+			path,
+			at,
+			copy,
+			hash,
+			executable,
 			read_at: against.read_at,
 		};
-		let pending =
-			|change: Change, (entity, base): (EntityId, Option<&Version>), stale: bool| Pending {
-				path: path.clone(),
-				change,
-				entity: Some(entity),
-				found: Some(at.clone()),
-				hash,
-				base: base.cloned(),
-				stale,
-				secret: false,
-			};
 		if let Some(entry) = entry {
-			let from = (entry.entity, Some(&entry.version));
-			let in_state = against.state.holds(&path, entry.entity, &entry.version);
-			if copy == entry.version {
-				if !in_state {
-					compared.behind.insert(path.clone());
-				}
-				if !untouched {
-					compared
-						.refreshed
-						.push((path, refreshed(entry.entity, copy)));
-				}
-			} else if let Some(current) =
-				current.filter(|current| current.version.as_ref() == Some(&copy))
-			{
-				// The copy holds the tree's version, as a commit or a write here left it
-				// before the index was told.
-				compared
-					.refreshed
-					.push((path, refreshed(current.entity, copy)));
-			} else if same_content(&copy, &entry.version) {
-				let change = Change::Executable(executable);
-				compared.pending.push(pending(change, from, !in_state));
-			} else {
-				compared
-					.pending
-					.push(pending(Change::Edited, from, !in_state));
-			}
+			compare_indexed(against.state, (entry, current), looked, untouched, compared);
 			return Ok(());
 		}
 		// The index has nothing here, and the tree has something.
 		let Some(current) = current else {
 			return Ok(());
 		};
+		self.compare_unindexed(space, current, looked, against, compared)
+	}
+
+	/// Compares the copy at a path that the index does not hold, where the tree holds
+	/// `current`.
+	fn compare_unindexed(
+		&self,
+		space: SpaceId,
+		current: &Current,
+		looked: Looked<'_>,
+		against: &Against<'_>,
+		compared: &mut Compared,
+	) -> Result<(), NodeError> {
+		let state = against.state;
 		let from = (current.entity, current.version.as_ref());
+		let seen = || (false, state.all_heads(current.entity));
 		if current.version.is_none() {
 			// The content it was edited from was purged: which version it was, nobody knows.
-			compared.pending.push(pending(Change::Unknown, from, false));
-		} else if current.version.as_ref() == Some(&copy) {
-			compared
-				.refreshed
-				.push((path, refreshed(current.entity, copy)));
+			let change = looked.pending(Change::Unknown, from, seen());
+			compared.pending.push(change);
+		} else if current.version.as_ref() == Some(&looked.copy) {
+			let entry = looked.as_tree(state, current.entity);
+			compared.refreshed.push((looked.path, entry));
 		} else if against.known {
-			// Never written here: added here and elsewhere, as two devices that add one path
-			// give it two files.
-			compared.pending.push(pending(Change::New, from, true));
-		} else if let Some(past) = self.past_version(space, current.entity, &copy)? {
-			// The copy holds an older version: the tree changed since it was written.
-			compared.behind.insert(path.clone());
+			// Never written here: added here and elsewhere, which an update tells apart.
+			let unseen = (true, BTreeSet::new());
 			compared
-				.refreshed
-				.push((path, refreshed(current.entity, past)));
+				.pending
+				.push(looked.pending(Change::New, from, unseen));
+		} else if let Some(past) = self.past_version(space, current.entity, &looked.copy)? {
+			// The copy holds an older version: the tree changed since it was written.
+			compared.behind.insert(looked.path.clone());
+			let heads = self.heads_holding(space, current.entity, (&looked.path, &past))?;
+			let entry = looked.entry((current.entity, past), (heads, Vec::new()));
+			compared.refreshed.push((looked.path, entry));
 		} else if current
 			.version
 			.as_ref()
-			.is_some_and(|version| same_content(&copy, version))
+			.is_some_and(|version| same_content(&looked.copy, version))
 		{
-			let change = Change::Executable(executable);
-			compared.pending.push(pending(change, from, false));
+			let change = Change::Executable(looked.executable);
+			compared.pending.push(looked.pending(change, from, seen()));
 		} else {
-			compared.pending.push(pending(Change::Unknown, from, false));
+			let change = looked.pending(Change::Unknown, from, seen());
+			compared.pending.push(change);
 		}
 		Ok(())
 	}
@@ -403,6 +439,150 @@ impl Library {
 			.any(|past| past.value == Value::Blob(*content));
 		let held = had && self.space(space)?.stored.holds_blob(content);
 		Ok(held.then(|| copy.clone()))
+	}
+
+	/// The statements, current or past, that gave a file or a link the version that a copy at
+	/// `path` holds, and that path: what the copy builds on, where the index does not say.
+	pub(super) fn heads_holding(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		(path, version): (&str, &Version),
+	) -> Result<BTreeSet<StatementId>, NodeError> {
+		let state = self.space(space)?.stored.log().state();
+		let storage = state.storage();
+		let (fields, value) = match version {
+			Version::File { content, .. } => (vec![CONTENT, SECRET_CONTENT], Value::Blob(*content)),
+			Version::Link { target } => (vec![LINK_TARGET], Value::Text(target.clone())),
+		};
+		let wanted = fields
+			.into_iter()
+			.map(|field| (field, value.clone()))
+			.chain([(TREE_PATH, Value::Text(path.to_owned()))]);
+		let mut heads = BTreeSet::new();
+		for (field, value) in wanted {
+			for id in storage.of_field(entity, &field)? {
+				if storage
+					.get(id)?
+					.is_some_and(|recorded| recorded.statement.value == value)
+				{
+					heads.insert(id);
+				}
+			}
+		}
+		Ok(heads)
+	}
+}
+
+/// A copy as a comparison found it: at its path, what it holds, with its hash if it was read,
+/// and its executable bit.
+struct Looked<'a> {
+	path: String,
+	at: &'a Found,
+	copy: Version,
+	hash: Option<Hash>,
+	executable: bool,
+	/// When the comparison began.
+	read_at: i64,
+}
+
+impl Looked<'_> {
+	/// The index's entry of the copy, as found, holding `version` of `entity`, built on
+	/// `heads`, which merges `parts`.
+	fn entry(
+		&self,
+		(entity, version): (EntityId, Version),
+		(heads, parts): (BTreeSet<StatementId>, Vec<Hash>),
+	) -> Entry {
+		Entry {
+			entity,
+			version,
+			size: self.at.size,
+			modified: self.at.modified,
+			read_at: self.read_at,
+			heads,
+			parts,
+		}
+	}
+
+	/// The entry of a copy that holds the tree's version: of what clashes, the first, as a
+	/// clone writes it, so that an update brings the rest.
+	fn as_tree(&self, state: &TreeState, entity: EntityId) -> Entry {
+		let version = self.copy.clone();
+		if state.clashes(entity) {
+			self.entry((entity, version), (state.first_of(entity).0, Vec::new()))
+		} else {
+			let built_on = (state.all_heads(entity), state.parts_of(entity));
+			self.entry((entity, version), built_on)
+		}
+	}
+
+	/// A change of the copy to commit, from `base`, of `entity`, refused if `refused` says,
+	/// built on `heads`.
+	fn pending(
+		&self,
+		change: Change,
+		(entity, base): (EntityId, Option<&Version>),
+		(refused, heads): (bool, BTreeSet<StatementId>),
+	) -> Pending {
+		Pending {
+			path: self.path.clone(),
+			change,
+			entity: Some(entity),
+			found: Some(self.at.clone()),
+			hash: self.hash,
+			base: base.cloned(),
+			stale: refused,
+			unsettled: false,
+			heads,
+			settles: None,
+			secret: false,
+		}
+	}
+}
+
+/// Compares the copy at a path that the index holds, as `entry`, where the tree holds
+/// `current`, if anything.
+fn compare_indexed(
+	state: &TreeState,
+	(entry, current): (&Entry, Option<&Current>),
+	looked: Looked<'_>,
+	untouched: bool,
+	compared: &mut Compared,
+) {
+	let standing = Standing::of(state, &looked.path, entry);
+	// Of files alike at one path, the path's own.
+	let entity = match standing {
+		Standing::Same(_) => state.beside(entry.entity)[0],
+		_ => entry.entity,
+	};
+	let from = (entity, Some(&entry.version));
+	if standing.is_behind() && looked.copy == entry.version {
+		compared.behind.insert(looked.path.clone());
+	}
+	let refused = standing.is_stale();
+	if looked.copy == entry.version {
+		if !untouched || matches!(standing, Standing::Same(_)) || entity != entry.entity {
+			let built_on = (standing.heads(entry), entry.parts.clone());
+			let refreshed = looked.entry((entity, looked.copy.clone()), built_on);
+			compared.refreshed.push((looked.path, refreshed));
+		}
+	} else if let Some(current) = current
+		.filter(|current| current.version.as_ref() == Some(&looked.copy))
+		.filter(|current| !state.clashes(current.entity))
+	{
+		// The copy holds the tree's version, as a commit or a write here left it before the
+		// index was told.
+		let refreshed = looked.as_tree(state, current.entity);
+		compared.refreshed.push((looked.path, refreshed));
+	} else {
+		let change = if same_content(&looked.copy, &entry.version) {
+			Change::Executable(looked.executable)
+		} else {
+			Change::Edited
+		};
+		let change = looked.pending(change, from, (refused, standing.heads(entry)));
+		compared.pending.push(change);
 	}
 }
 
@@ -448,217 +628,122 @@ fn copy_of(
 	}
 }
 
-/// Settles the files of other devices that competed for paths, whose copies were written
-/// beside, once those copies are gone, while each still competes for the path it was
-/// written beside: a new file that holds the file's version is that file, moved there, as
-/// when the person renamed the copy; and if none does, the file is deleted. A copy written
-/// before a newer version came settles nothing: the next update writes that version. The
-/// record of a copy whose file no longer competes for that path is forgotten.
-fn settle_conflicts(
-	conflicts: &BTreeMap<String, Conflict>,
-	(root, listings): (&Path, &Listings),
-	(state, entries): (&TreeState, &BTreeMap<String, Entry>),
-	compared: &mut Compared,
-) {
-	// The files with copies of their own here, as the index has them or this comparison
-	// found them, as when the person renamed a copy beside onto its path.
-	let placed: BTreeSet<EntityId> = entries
-		.values()
-		.map(|entry| entry.entity)
-		.chain(compared.refreshed.iter().map(|(_, entry)| entry.entity))
+/// Whether two versions are of one kind: both files, or both links.
+fn of_one_kind(one: Option<&Version>, other: Option<&Version>) -> bool {
+	matches!(
+		(one, other),
+		(Some(Version::File { .. }), Some(Version::File { .. }))
+			| (Some(Version::Link { .. }), Some(Version::Link { .. }))
+	)
+}
+
+/// The file that stays of several at one path once their clash is settled, and those that go:
+/// of one kind, secret or not, the one recorded first, so that two devices that settle it
+/// apart keep the same; of different kinds, the one whose side the person chose.
+fn kept_of(state: &TreeState, conflict: &Unsettled) -> (EntityId, Vec<EntityId>) {
+	let all: Vec<EntityId> = std::iter::once(conflict.entity)
+		.chain(conflict.others.iter().copied())
 		.collect();
-	for (beside, conflict) in conflicts {
-		if located_in(listings, root, beside) != Located::Absent {
-			continue;
-		}
-		if !still_competes(state, &placed, conflict) {
-			compared.unmarked.push(beside.clone());
-			continue;
-		}
-		let (Some(own), Some(written)) = (
-			state.own.get(&conflict.entity).cloned().flatten(),
-			&conflict.written,
-		) else {
-			continue;
-		};
-		if !same_content(&own, written) {
-			continue;
-		}
-		let mut renamed = None;
-		for pending in &mut compared.pending {
-			if pending.change != Change::New {
-				continue;
-			}
-			let Some(found) = &pending.found else {
-				continue;
-			};
-			if pending.hash.is_none() && found.kind == FoundKind::File {
-				pending.hash = hash_found(found).ok();
-			}
-			let holds = match &found.kind {
-				FoundKind::Link(target) => Some(Version::Link {
-					target: target.clone(),
-				}),
-				FoundKind::File => pending.hash.map(|content| Version::File {
-					content,
-					executable: false,
-				}),
-			};
-			if holds.is_some_and(|holds| same_content(&holds, &own)) {
-				renamed = Some(pending.path.clone());
-				break;
-			}
-		}
-		// What this copy holds at the path, not yet committed, is a file of its own once the
-		// other leaves the path.
-		for pending in &mut compared.pending {
-			if pending.path == conflict.of_path
-				&& pending.change == Change::New
-				&& pending.entity == Some(conflict.entity)
-			{
-				pending.entity = None;
-				pending.base = None;
-				pending.stale = false;
-			}
-		}
-		let renamed = renamed.and_then(|path| {
-			compared
-				.pending
-				.iter_mut()
-				.find(|pending| pending.path == path)
-		});
-		if let Some(pending) = renamed {
-			pending.change = Change::Moved {
-				from: beside.clone(),
-			};
-			pending.entity = Some(conflict.entity);
-			pending.base = Some(own);
-		} else {
-			compared.pending.push(Pending {
-				path: beside.clone(),
-				change: Change::Deleted,
-				entity: Some(conflict.entity),
-				found: None,
-				hash: None,
-				base: Some(own),
-				stale: false,
-				secret: false,
-			});
-		}
-	}
-	compared.pending.sort_by(|a, b| a.path.cmp(&b.path));
-}
-
-/// Whether the file of a copy written beside a path still holds that path, with no copy of
-/// its own in this one: what the copy beside settles. Whatever holds the path here, another
-/// file of the tree or one not committed yet, keeps it.
-pub(super) fn still_competes(
-	state: &TreeState,
-	placed: &BTreeSet<EntityId>,
-	conflict: &Conflict,
-) -> bool {
-	state.at(conflict.entity, &conflict.of_path) && !placed.contains(&conflict.entity)
-}
-
-/// Whether an update wrote out into a file's copy every value of it that competes: every
-/// version, and of a file deleted on one device while another gave it a new version, that
-/// version and every deletion. A version or a deletion that came since is not written out.
-pub(super) fn written_out(
-	state: &TreeState,
-	entity: EntityId,
-	written: &BTreeMap<EntityId, BTreeSet<String>>,
-) -> bool {
-	let has = |key: &str| written.get(&entity).is_some_and(|keys| keys.contains(key));
-	if let Some(deletions) = state.contested.get(&entity) {
-		let own = state.own.get(&entity).cloned().flatten();
-		if !deletions.iter().all(|key| has(key)) || own.is_some_and(|own| !has(&own.key())) {
-			return false;
-		}
-	}
-	let Some(versions) = state.versions.get(&entity) else {
-		return true;
+	let own = |entity: EntityId| state.own.get(&entity).and_then(Option::as_ref);
+	let alike = all.iter().all(|&other| {
+		state.is_secret(other) == state.is_secret(conflict.entity)
+			&& of_one_kind(own(other), own(conflict.entity))
+	});
+	let kept = if alike {
+		state
+			.beside(conflict.entity)
+			.into_iter()
+			.find(|entity| all.contains(entity))
+			.unwrap_or(conflict.entity)
+	} else {
+		conflict.entity
 	};
-	versions.iter().all(|version| has(&version.key()))
+	(
+		kept,
+		all.into_iter().filter(|other| *other != kept).collect(),
+	)
 }
 
-/// Makes the copies of files whose own values compete, versions or paths, changes to
-/// commit, as committing them settles the competition: their values supersede the others.
-/// A change of a file whose versions compete is refused without force until an update wrote
-/// them all out into the copy. Files that compete with another file for one path settle
-/// through the copy beside instead.
-fn settle_competing(
+/// Takes in the conflicts of the copy: a change at a path with one that waits for the person
+/// is unsettled, which no commit records; a settled one is a change to commit, whatever the
+/// copy holds, which records the settlement.
+fn apply_conflicts(
+	conflicts: &BTreeMap<String, Unsettled>,
 	state: &TreeState,
-	(entries, written): (
-		&BTreeMap<String, Entry>,
-		&BTreeMap<EntityId, BTreeSet<String>>,
-	),
 	found: &BTreeMap<String, Found>,
 	compared: &mut Compared,
 ) {
-	for path in &state.competing {
-		if compared.pending.iter().any(|pending| pending.path == *path) {
-			continue;
-		}
-		let held = state
-			.by_entity
-			.values()
-			.filter(|held| *held == path)
-			.count();
-		if held > 1 {
-			continue;
-		}
-		let entry = entries.get(path);
-		let (Some(at), Some(entity)) = (
-			found.get(path),
-			entry
-				.map(|entry| entry.entity)
-				.or_else(|| state.by_path.get(path).map(|current| current.entity)),
-		) else {
-			continue;
-		};
-		// Until an update wrote out its competing versions, a copy nobody touched is no
-		// change: committing it would drop them unseen.
-		if !state.at(entity, path) || !written_out(state, entity, written) {
-			continue;
-		}
-		let own = state.own.get(&entity).cloned().flatten();
-		// A copy untouched since it was written holds the version it was written at.
-		let known = entry
-			.filter(|entry| entry.untouched(at.size, at.modified))
-			.and_then(|entry| match entry.version {
-				Version::File { content, .. } => Some(content),
-				Version::Link { .. } => None,
-			});
-		let hash = match at.kind {
-			FoundKind::File => known.or_else(|| hash_found(at).ok()),
-			FoundKind::Link(_) => None,
-		};
-		compared.pending.push(Pending {
+	for (path, conflict) in conflicts {
+		let clashes = [
+			(conflict.clashes.content, TreeClash::Content),
+			(conflict.clashes.deletion, TreeClash::Deletion),
+			(conflict.clashes.path, TreeClash::Path),
+			(conflict.clashes.files, TreeClash::Files),
+			(conflict.clashes.revert, TreeClash::Revert),
+		];
+		compared.conflicts.push(TreeConflict {
 			path: path.clone(),
-			change: Change::Edited,
-			entity: Some(entity),
-			found: Some(at.clone()),
-			hash,
-			base: own,
-			stale: false,
-			secret: false,
+			clashes: clashes
+				.into_iter()
+				.filter_map(|(clashes, what)| clashes.then_some(what))
+				.collect(),
+			settled: conflict.settled,
+		});
+		// What came since the conflict was written, which an update takes in.
+		let more = if state.by_entity.contains_key(&conflict.entity) {
+			!state.all_heads(conflict.entity).is_subset(&conflict.heads)
+		} else {
+			state
+				.heads
+				.get(&conflict.entity)
+				.is_some_and(|heads| !heads.all().all(|head| conflict.heads.contains(&head)))
+		};
+		if more {
+			compared.behind.insert(path.clone());
+		}
+		let at = found.get(path);
+		let position = compared.pending.iter().position(|pending| {
+			pending.path == *path
+				|| matches!(&pending.change, Change::Moved { from } if from == path)
+		});
+		let position = position.unwrap_or_else(|| {
+			compared.pending.push(Pending {
+				path: path.clone(),
+				change: if at.is_some() {
+					Change::Edited
+				} else {
+					Change::Deleted
+				},
+				entity: Some(conflict.entity),
+				found: at.cloned(),
+				hash: None,
+				base: conflict.left.clone(),
+				stale: false,
+				unsettled: false,
+				heads: BTreeSet::new(),
+				settles: None,
+				secret: false,
+			});
+			compared.pending.len() - 1
+		});
+		let pending = &mut compared.pending[position];
+		pending.stale = more;
+		if !conflict.settled {
+			pending.unsettled = true;
+			continue;
+		}
+		let (kept, others) = kept_of(state, conflict);
+		pending.entity = Some(kept);
+		pending.heads.clone_from(&conflict.heads);
+		if pending.found.is_some() && !matches!(pending.change, Change::Moved { .. }) {
+			pending.change = Change::Edited;
+		}
+		pending.settles = Some(Settles {
+			clashes: conflict.clashes,
+			others,
 		});
 	}
-	// Whatever found them, changes of this copy's files whose versions compete wait for an
-	// update; the settling of a copy beside does not, as no update writes those out.
-	let here: BTreeSet<EntityId> = entries.values().map(|entry| entry.entity).collect();
-	for pending in &mut compared.pending {
-		if let Some(entity) = pending.entity
-			&& here.contains(&entity)
-			&& matches!(
-				pending.change,
-				Change::Edited | Change::Executable(_) | Change::Deleted | Change::Moved { .. }
-			)
-			&& !written_out(state, entity, written)
-		{
-			pending.stale = true;
-		}
-	}
+	// What the paths of unsettled conflicts hold is not behind beside them.
 	compared.pending.sort_by(|a, b| a.path.cmp(&b.path));
 }
 
@@ -724,34 +809,42 @@ fn pair_moves(
 				hash,
 				base: None,
 				stale: false,
+				unsettled: false,
+				heads: BTreeSet::new(),
+				settles: None,
 				secret: false,
 			});
 			continue;
 		};
 		let (from, entry) = deleted.remove(position);
-		// A version that came since was not seen; a path that changed takes this one.
-		let changed_elsewhere = !state.has_version(entry.entity, &entry.version);
+		let standing = Standing::of(state, &from, &entry);
 		compared.pending.push(Pending {
 			path,
 			change: Change::Moved { from },
 			entity: Some(entry.entity),
 			found: Some(at),
 			hash,
-			base: Some(entry.version),
-			stale: changed_elsewhere,
+			base: Some(entry.version.clone()),
+			stale: standing.is_behind(),
+			unsettled: false,
+			heads: standing.heads(&entry),
+			settles: None,
 			secret: false,
 		});
 	}
 	for (path, entry) in deleted {
-		let changed_elsewhere = !state.has_version(entry.entity, &entry.version);
+		let standing = Standing::of(state, &path, &entry);
 		compared.pending.push(Pending {
 			path,
 			change: Change::Deleted,
 			entity: Some(entry.entity),
 			found: None,
 			hash: None,
-			base: Some(entry.version),
-			stale: changed_elsewhere,
+			base: Some(entry.version.clone()),
+			stale: standing.is_behind(),
+			unsettled: false,
+			heads: standing.heads(&entry),
+			settles: None,
 			secret: false,
 		});
 	}

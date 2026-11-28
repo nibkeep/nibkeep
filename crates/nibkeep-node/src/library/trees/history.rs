@@ -17,7 +17,7 @@ use nibkeep_std::{
 };
 use nibkeep_time::Timestamp;
 
-use super::{Change, Changes, TreeChange, TreeState, read_tree_state, tree_entities};
+use super::{Change, TreeChange, TreeState, read_tree_state, tree_entities};
 use crate::NodeError;
 use crate::library::{Author, Library, Space};
 
@@ -112,11 +112,8 @@ impl Library {
 					let state = stored.log().state();
 					let entities = tree_entities(state, tree)?;
 					let millis = before_commits_under_way(stored, state, tree, millis)?;
-					let log = stored.log();
-					let changes = Changes::of(log);
-					let readable = self.secrets_unlocked(space);
-					let then = log.state_as_of(millis);
-					read_tree_state(&then, tree, &entities, (Some(&changes), readable))
+					let then = stored.log().state_as_of(millis);
+					read_tree_state(&then, tree, &entities, &self.reading_trees(space)?)
 				})
 			}
 			TreePoint::Revision(revision) => {
@@ -216,11 +213,10 @@ impl Library {
 			}
 		}
 		let entities: Vec<EntityId> = entities.into_iter().collect();
-		let changes = Changes::of(log);
-		let readable = self.secrets_unlocked(space);
+		let reading = self.reading_trees(space)?;
 		Ok((
-			read_tree_state(&with, tree, &entities, (Some(&changes), readable))?,
-			read_tree_state(&apart, tree, &entities, (Some(&changes), readable))?,
+			read_tree_state(&with, tree, &entities, &reading)?,
+			read_tree_state(&apart, tree, &entities, &reading)?,
 		))
 	}
 
@@ -511,7 +507,7 @@ impl Library {
 		let open = self.space(space)?;
 		// The version shown, and the versions it builds on, each with the versions it
 		// replaced, and its content, the change that made it and when.
-		let Some((shown, graph, versions)) = open.stored.reading(|stored| {
+		let Some((shown, heads, graph, versions)) = open.stored.reading(|stored| {
 			let state = stored.log().state();
 			let storage = state.storage();
 			let mut current = Vec::new();
@@ -529,8 +525,11 @@ impl Library {
 			let Some(&(_, _, shown)) = current.first() else {
 				return Ok(None);
 			};
+			let heads: Vec<StatementId> = current.iter().map(|&(_, _, id)| id).collect();
 			let fields = [field];
-			let graph = state.history(entity, &fields).graph([shown])?;
+			let graph = state
+				.history(entity, &fields)
+				.graph(heads.iter().copied())?;
 			let mut versions = BTreeMap::new();
 			for &id in graph.keys() {
 				if let Some(recorded) = storage.get(id)?
@@ -539,26 +538,29 @@ impl Library {
 					versions.insert(id, (*content, recorded.change, recorded.at));
 				}
 			}
-			Ok::<_, NodeError>(Some((shown, graph, versions)))
+			Ok::<_, NodeError>(Some((shown, heads, graph, versions)))
 		})?
 		else {
 			return Ok(Vec::new());
 		};
-		let lines = self.blame_versions(space, path, secret, (shown, &graph, &versions))?;
-		// A line names the commit that recorded its version, as the part that did names it.
-		let revisions = open.stored.reading(|stored| {
-			let storage = stored.log().state().storage();
-			let mut by_change = BTreeMap::new();
-			for id in storage.of_field(entity, &COMMITTED_IN)? {
-				if let Some(recorded) = storage.get(id)?
-					&& let (Value::Reference(revision), Some(change)) =
-						(&recorded.statement.value, recorded.change)
-				{
-					by_change.insert(change, *revision);
-				}
+		// Of branches that merged, each line as the branch it came from has it.
+		let merged = state
+			.own
+			.get(&entity)
+			.and_then(Option::as_ref)
+			.and_then(|own| state.text_of(own));
+		let lines = match merged {
+			None => self.blame_versions(space, path, secret, (shown, &graph, &versions))?,
+			Some(merged) => {
+				let merged = String::from_utf8_lossy(merged).into_owned();
+				let blamed = (&heads[..], &graph, &versions);
+				self.blame_merged(space, (path, secret), &merged, blamed)?
 			}
-			Ok::<_, NodeError>(by_change)
-		})?;
+		};
+		// A line names the commit that recorded its version, as the part that did names it.
+		let revisions = open
+			.stored
+			.reading(|stored| revisions_by_change(stored.log().state(), entity))?;
 		let mut authors: BTreeMap<Hash, Option<Author>> = BTreeMap::new();
 		let mut blamed = Vec::with_capacity(lines.len());
 		for (text, (change, at)) in lines {
@@ -584,6 +586,53 @@ impl Library {
 			});
 		}
 		Ok(blamed)
+	}
+
+	/// The lines of `text`, the merge of the branches whose versions are `heads`, each as the
+	/// branch it came from has it, as [`Library::blame_versions`] tells of each; a line that no
+	/// branch holds as it is, the merge made, once the last branch came.
+	#[allow(clippy::type_complexity, reason = "what blame read, passed along")]
+	fn blame_merged(
+		&self,
+		space: SpaceId,
+		(path, secret): (&str, bool),
+		text: &str,
+		(heads, graph, versions): (
+			&[StatementId],
+			&nibkeep_model::Graph,
+			&BTreeMap<StatementId, (Hash, Option<Hash>, Timestamp)>,
+		),
+	) -> Result<Vec<(String, Made)>, NodeError> {
+		let mut lines: Vec<(String, Option<Made>)> = split_lines(text)
+			.into_iter()
+			.map(|line| (line, None))
+			.collect();
+		let mut newest: Option<Made> = None;
+		for &head in heads {
+			let Some(&(content, change, at)) = versions.get(&head) else {
+				continue;
+			};
+			if newest.is_none_or(|newest| order(newest) < order((change, at))) {
+				newest = Some((change, at));
+			}
+			let blamed = self.blame_versions(space, path, secret, (head, graph, versions))?;
+			let before = self
+				.version_bytes(space, &content, secret)?
+				.ok_or_else(|| NodeError::NoCopyHere(path.to_owned()))?;
+			let before = String::from_utf8_lossy(&before);
+			for (line, carried) in lines.iter_mut().zip(carried(&before, text, &blamed)) {
+				if let Some(carried) = carried
+					&& line.1.is_none_or(|earlier| order(carried) < order(earlier))
+				{
+					line.1 = Some(carried);
+				}
+			}
+		}
+		// What no branch held as it is, the merge made, once the last branch came.
+		Ok(lines
+			.into_iter()
+			.filter_map(|(line, made)| Some((line, made.or(newest)?)))
+			.collect())
 	}
 
 	/// The lines of the version `shown` of a file, each with the version that last changed
@@ -687,6 +736,27 @@ impl Library {
 			.remove(&shown)
 			.map_or_else(Vec::new, |(_, lines)| lines))
 	}
+}
+
+/// The revisions whose commits recorded a file, by the changes of their parts.
+fn revisions_by_change<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+) -> Result<BTreeMap<Hash, EntityId>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let storage = state.storage();
+	let mut by_change = BTreeMap::new();
+	for id in storage.of_field(entity, &COMMITTED_IN)? {
+		if let Some(recorded) = storage.get(id)?
+			&& let (Value::Reference(revision), Some(change)) =
+				(&recorded.statement.value, recorded.change)
+		{
+			by_change.insert(change, *revision);
+		}
+	}
+	Ok(by_change)
 }
 
 /// What made a line: the change that recorded its version, if a change did, and when.

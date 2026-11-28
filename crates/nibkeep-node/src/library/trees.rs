@@ -9,6 +9,7 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 //! [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 
+mod branches;
 mod commit;
 mod compare;
 mod diff;
@@ -18,6 +19,7 @@ mod index;
 mod locate;
 mod paths;
 mod repositories;
+mod resolve;
 mod secrecy;
 mod update;
 mod walk;
@@ -29,14 +31,14 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Name, Statement, TypeName, Value, fields};
 use nibkeep_std::{
-	COMMITTED_IN, CONTENT, EXECUTABLE, FILE, GIT_REPOSITORY, IN_TREE, LINK_TARGET, ON_DEVICE,
-	PARTS, PATH, REVISION, ROOT_OF, SECRET_CONTENT, SECRET_FILE, SYMBOLIC_LINK, TREE, TREE_PATH,
-	TREE_ROOT,
+	COMMITTED_IN, CONTENT, EXECUTABLE, FILE, GIT_REPOSITORY, IN_TREE, LINK_TARGET, MEDIA_TYPE,
+	ON_DEVICE, PARTS, PATH, REVISION, ROOT_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
+	TREE, TREE_PATH, TREE_ROOT,
 };
 
 use nibkeep_log::{ChangeId, Log};
@@ -53,6 +55,7 @@ use crate::NodeError;
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, TreeLogEntry, TreePoint};
 pub use self::paths::is_safe_tree_path;
+pub use self::resolve::{Resolution, Resolved, StageHolds, TreeStage, TreeStages};
 pub use self::update::Updated;
 pub use self::write::{CopiesRemoved, Reverted, Written};
 
@@ -98,7 +101,8 @@ pub struct TreeEntry {
 pub enum TreeEntryKind {
 	/// A file: its content, unless a purge took it away, and whether it is executable.
 	File {
-		/// The hash of its content.
+		/// The hash of its content: of branches that merged, the hash of their merge, which
+		/// no blob holds.
 		content: Option<Hash>,
 		/// Whether it is executable.
 		executable: bool,
@@ -157,11 +161,12 @@ pub struct TreeStatus {
 	/// What a commit would record, by path.
 	pub changes: Vec<TreeChange>,
 	/// The paths that changed in the tree since the copy was written, as by another device,
-	/// which the copy does not have yet: other versions, moves, additions and deletions.
+	/// to which an update would bring something: other versions, moves, additions, deletions
+	/// and clashes.
 	pub behind: Vec<String>,
-	/// The paths that have competing values, as when two devices committed one file
-	/// offline: several versions, several paths, or several files at one path.
-	pub competing: Vec<String>,
+	/// The conflicts that an update or a revert left in the copy, by path: those the person
+	/// has to settle, and those settled that a commit has to record.
+	pub conflicts: Vec<TreeConflict>,
 	/// What the copy holds that a commit cannot take, by path, with why.
 	pub skipped: Vec<(String, String)>,
 	/// The commits cut short, as by a crash, before all their parts were made: the next
@@ -180,6 +185,33 @@ pub struct TreeStatus {
 	/// The secret files of the tree that this copy lacks, as this replica cannot read them:
 	/// its secrets are locked, or not on this device.
 	pub sealed: Vec<String>,
+}
+
+/// A conflict at a path of a tree's copy, whose three stages [`Library::tree_stages`] gives,
+/// and which [`Library::resolve_in_tree`] settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeConflict {
+	/// The path, where the copy has the file, or had it.
+	pub path: String,
+	/// What clashes.
+	pub clashes: Vec<TreeClash>,
+	/// Whether the person settled it, and a commit has to record that.
+	pub settled: bool,
+}
+
+/// What clashes in a conflict of a tree's copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeClash {
+	/// Versions of the content, or of a link's target.
+	Content,
+	/// A deletion and a change made apart from it.
+	Deletion,
+	/// Paths that the file was moved to apart.
+	Path,
+	/// Files added or moved to one path apart.
+	Files,
+	/// What a revert undoes and what later revisions changed.
+	Revert,
 }
 
 /// The secret files of a tree, and its ordinary files that look secret
@@ -324,8 +356,9 @@ impl<'a> Commit<'a> {
 		self
 	}
 
-	/// Records on top what changed from a version that is no longer the tree's, which
-	/// history keeps, and what was edited from a version this replica does not know.
+	/// Records what was edited from a version this replica does not know, and the deletion
+	/// of every file of a copy that holds none. A path that is behind or unsettled is refused
+	/// all the same: an update brings it, and settling it says which side counts.
 	#[must_use]
 	pub fn with_force(mut self) -> Self {
 		self.force = true;
@@ -429,6 +462,7 @@ struct Current {
 struct TreeState {
 	by_path: BTreeMap<String, Current>,
 	by_entity: BTreeMap<EntityId, String>,
+	/// The paths whose values in the tree clash with each other.
 	competing: BTreeSet<String>,
 	/// The deleted files and links, by their last paths: what a file restored at its path
 	/// is again.
@@ -436,17 +470,23 @@ struct TreeState {
 	/// The version of each file and link that is not deleted, its own, also of one that
 	/// competes for its path with another.
 	own: BTreeMap<EntityId, Option<Version>>,
-	/// The versions of the files and links that have competing ones, as when two devices
-	/// committed one file apart, each with its statements' order.
-	versions: BTreeMap<EntityId, Vec<Version>>,
-	/// The paths of the files and links whose paths compete, as when two devices moved one
-	/// file apart: each is at its place at any of them.
-	paths: BTreeMap<EntityId, Vec<String>>,
+	/// The files and links with several versions, as when two devices committed one file
+	/// apart, and what became of them.
+	branched: BTreeMap<EntityId, Branched>,
+	/// The texts of merges of branches, by their hashes, which no blob holds.
+	texts: BTreeMap<Hash, Vec<u8>>,
+	/// The paths of the files and links that two devices moved apart, which clash, with the
+	/// path they moved it from, if that is known: each is at its place at any of them.
+	paths: BTreeMap<EntityId, (Vec<String>, Option<String>)>,
 	/// The files and links deleted on one device while another gave them a new version,
-	/// before either saw the other, with the keys of the deletions that compete with it, as
-	/// competing values: they stay, among the competing, until a commit settles them,
+	/// before either saw the other, which clash: they stay until a commit settles them,
 	/// keeping them, or deleting them again.
-	contested: BTreeMap<EntityId, Vec<String>>,
+	contested: BTreeSet<EntityId>,
+	/// The statements behind each file and link, deleted ones too.
+	heads: BTreeMap<EntityId, Heads>,
+	/// The files and links at each path that holds several, the one recorded first before
+	/// the others: the path's own.
+	rivals: BTreeMap<String, Vec<EntityId>>,
 	/// The secret files of the tree, whose content only the space's secrets open.
 	secret: BTreeSet<EntityId>,
 	/// The secret files whose versions this replica cannot read now, as its secrets are
@@ -456,7 +496,154 @@ struct TreeState {
 	secret_paths: BTreeSet<String>,
 }
 
+/// The current statements behind a file or a link, by what they say.
+#[derive(Clone, Debug, Default)]
+struct Heads {
+	/// Of its content, or its target.
+	content: Vec<StatementId>,
+	path: Vec<StatementId>,
+	executable: Vec<StatementId>,
+	deletions: Vec<StatementId>,
+}
+
+impl Heads {
+	fn all(&self) -> impl Iterator<Item = StatementId> {
+		[&self.content, &self.path, &self.executable, &self.deletions]
+			.into_iter()
+			.flatten()
+			.copied()
+	}
+}
+
+/// What became of the versions of a file or a link that has several.
+#[derive(Clone, Debug)]
+struct Branched {
+	/// The versions, each once, in the order of their statements' IDs.
+	versions: Vec<Version>,
+	/// Whether they clash.
+	clash: bool,
+	/// Whether this device cannot read what their merge needs: the first stands in.
+	missing: bool,
+}
+
 impl TreeState {
+	/// The text of a version that no blob holds, as it merges branches.
+	fn text_of(&self, version: &Version) -> Option<&[u8]> {
+		match version {
+			Version::File { content, .. } => self.texts.get(content).map(Vec::as_slice),
+			Version::Link { .. } => None,
+		}
+	}
+
+	/// What to write of a version of the tree.
+	fn content<'a>(&'a self, version: &'a Version, secret: bool) -> write::Content<'a> {
+		match (self.text_of(version), version) {
+			(Some(text), Version::File { executable, .. }) => {
+				write::Content::bytes(text, *executable, secret)
+			}
+			_ => write::Content::of(version, secret),
+		}
+	}
+
+	/// The contents that the version the tree shows of a file merges, if no blob holds it.
+	fn parts_of(&self, entity: EntityId) -> Vec<Hash> {
+		let own = self.own.get(&entity).and_then(Option::as_ref);
+		match (self.branched.get(&entity), own) {
+			(Some(branched), Some(own))
+				if !branched.missing
+					&& !branched.clash
+					&& !branched
+						.versions
+						.iter()
+						.any(|version| compare::same_content(version, own)) =>
+			{
+				branched
+					.versions
+					.iter()
+					.filter_map(|version| match version {
+						Version::File { content, .. } => Some(*content),
+						Version::Link { .. } => None,
+					})
+					.collect()
+			}
+			_ => Vec::new(),
+		}
+	}
+
+	/// The files and links at the path of `entity`, itself among them, the path's own first.
+	fn beside(&self, entity: EntityId) -> Vec<EntityId> {
+		self.by_entity
+			.get(&entity)
+			.and_then(|path| self.rivals.get(path))
+			.cloned()
+			.unwrap_or_else(|| vec![entity])
+	}
+
+	/// Whether two files or links at one path are one to the person: the same content or
+	/// target, both secret or neither.
+	fn alike(&self, one: EntityId, other: EntityId) -> bool {
+		let own = |entity| self.own.get(&entity).and_then(Option::as_ref);
+		self.is_secret(one) == self.is_secret(other)
+			&& matches!((own(one), own(other)), (Some(a), Some(b)) if compare::same_content(a, b))
+	}
+
+	/// The other files and links at the path of `entity` that clash with it.
+	fn clashing_beside(&self, entity: EntityId) -> Vec<EntityId> {
+		self.beside(entity)
+			.into_iter()
+			.filter(|other| *other != entity && !self.alike(entity, *other))
+			.collect()
+	}
+
+	/// The statements behind a file or a link, and behind the others at its path: what a copy
+	/// that has all of them has seen.
+	fn all_heads(&self, entity: EntityId) -> BTreeSet<StatementId> {
+		self.beside(entity)
+			.iter()
+			.filter_map(|beside| self.heads.get(beside))
+			.flat_map(Heads::all)
+			.collect()
+	}
+
+	/// Whether values of the tree clash at a file or a link.
+	fn clashes(&self, entity: EntityId) -> bool {
+		self.branched
+			.get(&entity)
+			.is_some_and(|branched| branched.clash)
+			|| self.paths.contains_key(&entity)
+			|| self.contested.contains(&entity)
+			|| !self.clashing_beside(entity).is_empty()
+	}
+
+	/// The statements that a copy holding the first of what clashes at a file builds on, with
+	/// the version it holds: what a clone writes, for the next update to bring the rest.
+	fn first_of(&self, entity: EntityId) -> (BTreeSet<StatementId>, Option<Version>) {
+		let own = self.own.get(&entity).cloned().flatten();
+		let Some(heads) = self.heads.get(&entity) else {
+			return (BTreeSet::new(), own);
+		};
+		let branched = self.branched.get(&entity).filter(|branched| branched.clash);
+		let first = |ids: &[StatementId], alone: bool| -> Vec<StatementId> {
+			ids.iter()
+				.copied()
+				.take(if alone { 1 } else { ids.len() })
+				.collect()
+		};
+		let seen = first(&heads.content, branched.is_some())
+			.into_iter()
+			.chain(first(&heads.path, self.paths.contains_key(&entity)))
+			.chain(heads.executable.iter().copied())
+			.collect();
+		let version = match (branched, &own) {
+			(Some(branched), Some(own)) => branched
+				.versions
+				.first()
+				.map(|first| first.with_bit(compare::is_executable(Some(own)))),
+			_ => own,
+		};
+		(seen, version)
+	}
+
 	/// Stands in, for each secret file that this replica cannot read now, the version that
 	/// its copy here held when it was last written or committed, as the index says, so that
 	/// the copy is neither written over nor deleted, and nothing of it is taken for a change,
@@ -469,8 +656,17 @@ impl TreeState {
 			};
 			let version = Some(entry.version.clone());
 			self.own.insert(entity, version.clone());
-			if self.by_path.contains_key(&path) {
+			// The statements of its content are sealed too: the copy builds on those it did.
+			let heads = self.heads.entry(entity).or_default();
+			let known: BTreeSet<StatementId> = heads.all().collect();
+			heads.content = entry.heads.difference(&known).copied().collect();
+			if let Some(there) = self.by_path.get(&path) {
+				let first = there.entity;
 				self.competing.insert(path.clone());
+				self.rivals
+					.entry(path.clone())
+					.or_insert_with(|| vec![first])
+					.push(entity);
 			} else {
 				self.by_path
 					.insert(path.clone(), Current { entity, version });
@@ -484,33 +680,20 @@ impl TreeState {
 		self.secret.contains(&entity)
 	}
 
-	/// Whether the state holds `entity` at `path`, at `version`.
-	fn holds(&self, path: &str, entity: EntityId, version: &Version) -> bool {
-		self.at(entity, path) && self.has_version(entity, version)
-	}
-
 	/// Whether `entity` is at `path`: its path, or one of those that compete.
 	fn at(&self, entity: EntityId, path: &str) -> bool {
 		self.by_entity.get(&entity).is_some_and(|at| at == path)
 			|| self
 				.paths
 				.get(&entity)
-				.is_some_and(|paths| paths.iter().any(|at| at == path))
+				.is_some_and(|(paths, _)| paths.iter().any(|at| at == path))
 	}
 
-	/// Whether the state holds `version` of `entity`, wherever it is: its own version, or
-	/// one of those that compete.
+	/// Whether the state holds `version` of `entity`, wherever it is.
 	fn has_version(&self, entity: EntityId, version: &Version) -> bool {
-		// Of a file whose versions compete, any of them: which one shows first follows the
-		// statements' random IDs. An edit of such a file waits for an update all the same
-		// (`compare::settle_competing`).
-		match self.versions.get(&entity) {
-			Some(all) => all.contains(version),
-			None => self
-				.own
-				.get(&entity)
-				.is_some_and(|own| own.as_ref() == Some(version)),
-		}
+		self.own
+			.get(&entity)
+			.is_some_and(|own| own.as_ref() == Some(version))
 	}
 }
 
@@ -713,10 +896,11 @@ impl Library {
 		let root = self.root_here(space, tree)?;
 		let mut index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.tree_state(space, tree)?;
+		let state = self.tree_state_known(space, tree, &index)?;
 		let apart = self.apart();
 		settle_tree((tree, &root, &apart), &mut index, (&purged, &state))?;
 		self.follow_cut_short(space, (tree, &root, &apart), &mut index, &state)?;
+		let state = self.state_to_pull(space, tree, state, &index)?.state;
 		// Where content was purged, new files are read too, as a commit reads them, so that
 		// one holding it is not shown as a change to commit.
 		let read_new = !purged.is_empty();
@@ -733,6 +917,7 @@ impl Library {
 			changes: compared
 				.pending
 				.iter()
+				.filter(|pending| !pending.unsettled)
 				.map(|pending| TreeChange {
 					path: pending.path.clone(),
 					change: pending.change.clone(),
@@ -741,12 +926,12 @@ impl Library {
 			secret: compared
 				.pending
 				.iter()
-				.filter(|pending| pending.secret)
+				.filter(|pending| pending.secret && !pending.unsettled)
 				.map(|pending| pending.path.clone())
 				.collect(),
 			sealed: state.sealed.keys().cloned().collect(),
 			behind: compared.behind.into_iter().collect(),
-			competing: state.competing.into_iter().collect(),
+			conflicts: compared.conflicts,
 			skipped: compared
 				.skipped
 				.into_iter()
@@ -769,8 +954,9 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::TreeStale`] if a path changed here and in the tree since the
-	/// copy was written, as by another device, [`NodeError::UnknownVersion`] if a copy was
+	/// Returns [`NodeError::TreeStale`] if an update would bring something to a path it
+	/// records, as another device's version, and [`NodeError::TreeUnsettled`] if a conflict
+	/// waits there for the person; [`NodeError::UnknownVersion`] if a copy was
 	/// edited from a version this replica does not know, and [`NodeError::TreeEmptied`] if
 	/// every file of the tree is gone from its copy, unless the commit is forced;
 	/// [`NodeError::NoTreeHere`] if the tree has no folder on this device, and
@@ -984,15 +1170,7 @@ impl Library {
 		let Located::Here(source) = located(&root, from, &apart) else {
 			return Err(NodeError::NotInTree(from.to_owned()));
 		};
-		// Copies that NibKeep wrote there for other reasons, as checkouts, are recorded by
-		// their paths, which a move would leave behind.
-		if self
-			.left_out(space, tree, &root, &index)?
-			.iter()
-			.any(|path| under(path))
-		{
-			return Err(NodeError::HoldsOtherCopies(from.to_owned()));
-		}
+		self.check_tree_movable((space, tree), (&root, &index), from)?;
 		let blocked = |why| match why {
 			Blocked::Taken => NodeError::PlaceTaken(root.join(to)),
 			Blocked::Unsafe => NodeError::UnsafePath(to.to_owned()),
@@ -1011,11 +1189,14 @@ impl Library {
 		let mut changes = Vec::new();
 		let mut removed = Vec::new();
 		let mut set = Vec::new();
+		let mut made: Vec<(EntityId, StatementId)> = Vec::new();
 		{
 			let open = self.space(space)?;
 			let space_state = open.stored.log().state();
 			for (old, new, entity) in &moved {
-				parts.push((*entity, moving(space_state, *entity, old, new, rng)?));
+				let operations = moving(space_state, *entity, (old, new), None, rng)?;
+				made.extend(commit::asserted(&operations).map(|id| (*entity, id)));
+				parts.push((*entity, operations));
 				changes.push(TreeChange {
 					path: new.clone(),
 					change: Change::Moved { from: old.clone() },
@@ -1024,7 +1205,10 @@ impl Library {
 			// The index's entries move with the copies, whatever the tree holds.
 			for (old, entry) in entries.iter().filter(|(path, _)| under(path)) {
 				removed.push(old.clone());
-				set.push((moved_to(old), entry.clone()));
+				let mut entry = entry.clone();
+				let here = made.iter().filter(|(entity, _)| *entity == entry.entity);
+				entry.heads.extend(here.map(|(_, id)| *id));
+				set.push((moved_to(old), entry));
 			}
 		}
 		// A move is a commit in parts, a part for each file after one with its revision
@@ -1061,6 +1245,34 @@ impl Library {
 }
 
 impl Library {
+	/// Checks that what is at or under `from` in a tree's copy may move: no copy that NibKeep
+	/// wrote there for other reasons, as a checkout, which is recorded by its path, which a
+	/// move would leave behind; and no conflict, which is kept by its path too.
+	fn check_tree_movable(
+		&self,
+		(space, tree): (SpaceId, EntityId),
+		(root, index): (&Path, &Index),
+		from: &str,
+	) -> Result<(), NodeError> {
+		let under = |path: &str| path == from || path.starts_with(&format!("{from}/"));
+		if self
+			.left_out(space, tree, root, index)?
+			.iter()
+			.any(|path| under(path))
+		{
+			return Err(NodeError::HoldsOtherCopies(from.to_owned()));
+		}
+		let unsettled: Vec<String> = index
+			.conflicts(tree)?
+			.into_keys()
+			.filter(|path| under(path))
+			.collect();
+		if !unsettled.is_empty() {
+			return Err(NodeError::TreeUnsettled(unsettled));
+		}
+		Ok(())
+	}
+
 	/// The folder `folder` as the file system resolves it, if a tree may start there: a
 	/// folder, in no tree's folder on this device and holding none, and holding no Git
 	/// repository.
@@ -1190,6 +1402,83 @@ impl Library {
 		Ok(root)
 	}
 
+	/// Whether a value of a field of `entity` is one that a tree records of its files, which
+	/// merges as the tree's merge says, rather than as other values do.
+	pub(crate) fn is_tree_file_value<S: nibkeep_model::storage::Statements>(
+		state: &nibkeep_model::State<S>,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<bool, NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
+		let recorded = [
+			CONTENT,
+			SECRET_CONTENT,
+			LINK_TARGET,
+			TREE_PATH,
+			EXECUTABLE,
+			SIZE,
+			MEDIA_TYPE,
+			COMMITTED_IN,
+			fields::NAME,
+		];
+		if !recorded.contains(field) {
+			return Ok(false);
+		}
+		let types = state.types(entity)?;
+		let kind = [FILE, SECRET_FILE, SYMBOLIC_LINK]
+			.iter()
+			.any(|kind| types.contains(kind));
+		Ok(kind && !state.current(entity, &IN_TREE)?.is_empty())
+	}
+
+	/// What clashes of a tree's file or link, as the tree merges its branches: the field
+	/// whose values clash, of its content or target, or else of its path, the first of
+	/// their statements, and whether a deletion clashes with them; `None` if nothing does.
+	/// Files at one path are each a value of their own, and are not told.
+	pub(crate) fn tree_file_clash(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+	) -> Result<Option<(FieldName, StatementId, bool)>, NodeError> {
+		let open = self.space(space)?;
+		open.stored.reading(|stored| {
+			let state = stored.log().state();
+			let trees: Vec<EntityId> = state
+				.current(entity, &IN_TREE)?
+				.iter()
+				.filter_map(|statement| statement.value.as_reference())
+				.collect();
+			for tree in trees {
+				let read = read_tree_state(state, tree, &[entity], &self.reading_trees(space)?)?;
+				let (Some(heads), true) = (read.heads.get(&entity), read.clashes(entity)) else {
+					continue;
+				};
+				let content = read
+					.branched
+					.get(&entity)
+					.is_some_and(|branched| branched.clash);
+				let (ids, field) = if content || !read.paths.contains_key(&entity) {
+					let first = heads.content.first().copied();
+					let statement = match first {
+						Some(first) => state.statement(first)?,
+						None => None,
+					};
+					let field = statement.map_or(CONTENT, |statement| statement.field.clone());
+					(&heads.content, field)
+				} else {
+					(&heads.path, TREE_PATH)
+				};
+				let first = ids.first().or(heads.deletions.first()).copied();
+				if let Some(first) = first {
+					return Ok(Some((field, first, read.contested.contains(&entity))));
+				}
+			}
+			Ok(None)
+		})
+	}
+
 	/// The index of this replica's copies of trees.
 	fn index(&self) -> Result<Index, NodeError> {
 		Index::open(self.directory(), &self.derived_key(INDEX_CONTEXT))
@@ -1259,25 +1548,66 @@ impl Library {
 		Ok(file)
 	}
 
-	/// The files and links of a tree, as the state says: of competing values, the one in
-	/// the statement with the smallest ID, and the path listed among the competing. A path
-	/// that no tree may hold, as a faulty or hostile replica could record, is left out, so
-	/// that nothing is ever written there.
+	/// The files and links of a tree, as the library has them: branches of a file merged, and
+	/// where they clash, the one in the statement with the smallest ID, the path listed among
+	/// the competing. A path that no tree may hold, as a faulty or hostile replica could
+	/// record, is left out, so that nothing is ever written there.
 	fn tree_state(&self, space: SpaceId, tree: EntityId) -> Result<TreeState, NodeError> {
+		let entries = match self.index_if_any()? {
+			Some(index) => index.entries(tree)?,
+			None => BTreeMap::new(),
+		};
+		self.tree_state_with(space, tree, (&entries, false))
+	}
+
+	/// The files and links of a tree, as [`Library::tree_state`] reads them, but for the texts
+	/// of the merges that this replica's copy holds, as its index says, which are not made
+	/// again: what a status and a commit need.
+	fn tree_state_known(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		index: &Index,
+	) -> Result<TreeState, NodeError> {
+		self.tree_state_with(space, tree, (&index.entries(tree)?, true))
+	}
+
+	fn tree_state_with(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		(entries, known): (&BTreeMap<String, Entry>, bool),
+	) -> Result<TreeState, NodeError> {
 		let open = self.space(space)?;
-		let readable = self.secrets_unlocked(space);
 		let mut read = open.stored.reading(|stored| {
-			let log = stored.log();
-			let state = log.state();
+			let state = stored.log().state();
 			let entities = tree_entities(state, tree)?;
-			read_tree_state(state, tree, &entities, (Some(&Changes::of(log)), readable))
+			let mut reading = self.reading_trees(space)?;
+			if known {
+				reading.known = entries
+					.values()
+					.filter(|entry| !entry.parts.is_empty())
+					.map(|entry| (entry.entity, entry))
+					.collect();
+			}
+			read_tree_state(state, tree, &entities, &reading)
 		})?;
-		if !read.sealed.is_empty()
-			&& let Some(index) = self.index_if_any()?
-		{
-			read.fill_sealed(&index.entries(tree)?);
+		if !read.sealed.is_empty() {
+			read.fill_sealed(entries);
 		}
 		Ok(read)
+	}
+
+	/// What reading a state of a tree of a space needs beside the state.
+	fn reading_trees(&self, space: SpaceId) -> Result<Reading<'_>, NodeError> {
+		let log = self.space(space)?.stored.log();
+		Ok(Reading {
+			library: self,
+			space,
+			log,
+			changes: Changes::of(log),
+			known: BTreeMap::new(),
+		})
 	}
 
 	/// Records in the index which of the entries set are of secret files, with the sealed
@@ -1290,12 +1620,19 @@ impl Library {
 		state: &TreeState,
 		set: &[(String, Entry)],
 	) -> Result<(), NodeError> {
-		let versions = set.iter().filter_map(|(_, entry)| match entry.version {
-			Version::File { content, .. } if state.is_secret(entry.entity) => {
-				Some((entry.entity, content))
-			}
-			_ => None,
-		});
+		let versions = set
+			.iter()
+			.filter(|(_, entry)| state.is_secret(entry.entity))
+			.flat_map(|(_, entry)| {
+				let own = match entry.version {
+					Version::File { content, .. } => Some(content),
+					Version::Link { .. } => None,
+				};
+				// What a merge merges too, which tells a purge of it.
+				own.into_iter()
+					.chain(entry.parts.iter().copied())
+					.map(|content| (entry.entity, content))
+			});
 		self.note_secret_versions(space, (tree, index), versions)
 	}
 
@@ -1347,7 +1684,7 @@ impl Library {
 			.collect()
 	}
 
-	/// Whether the content that an entry of the index holds was purged. Of an ordinary file:
+	/// Whether content that the index holds of a file was purged. Of an ordinary file:
 	/// no key of an ordinary blob opens it any more, and no value of the file, current or
 	/// past, holds it. Of a secret file: a purge destroyed every secret blob key whose sealed
 	/// hash its copy was written or committed with, which this replica tells with its secrets
@@ -1355,14 +1692,11 @@ impl Library {
 	fn is_purged(
 		&self,
 		space: SpaceId,
-		entry: &Entry,
+		(entity, content): (EntityId, Hash),
 		secret_versions: &SecretVersions,
 	) -> Result<bool, NodeError> {
-		let Version::File { content, .. } = entry.version else {
-			return Ok(false);
-		};
 		let log = self.space(space)?.stored.log();
-		if let Some(sealed) = secret_versions.get(&(entry.entity, content)) {
+		if let Some(sealed) = secret_versions.get(&(entity, content)) {
 			if sealed.is_empty() {
 				return Ok(false);
 			}
@@ -1374,7 +1708,7 @@ impl Library {
 			return Ok(true);
 		}
 		let state = log.state();
-		if secret_file_of(state, entry.entity)? != Secrecy::Ordinary {
+		if secret_file_of(state, entity)? != Secrecy::Ordinary {
 			return Ok(false);
 		}
 		if log
@@ -1383,7 +1717,7 @@ impl Library {
 		{
 			return Ok(false);
 		}
-		for entity in state.merged(state.canonical(entry.entity)?)? {
+		for entity in state.merged(state.canonical(entity)?)? {
 			for id in state.storage().of_field(entity, &CONTENT)? {
 				if state
 					.statement(id)?
@@ -1417,16 +1751,33 @@ impl Library {
 		if index.settled(space)? != Some(purges) {
 			let mut learned = BTreeSet::new();
 			let mut learned_secrets = BTreeSet::new();
+			let mut learn = |entity: EntityId, content: Hash, also: Option<Hash>| {
+				if !self.is_purged(space, (entity, content), &secret_versions)? {
+					return Ok::<_, NodeError>(());
+				}
+				if secret_versions.contains_key(&(entity, content)) {
+					learned_secrets.extend([Some(content), also].into_iter().flatten());
+				} else {
+					learned.extend([Some(content), also].into_iter().flatten());
+				}
+				Ok(())
+			};
 			for tree in roots.keys() {
 				for entry in index.entries(*tree)?.values() {
-					if let Version::File { content, .. } = entry.version
-						&& self.is_purged(space, entry, &secret_versions)?
-					{
-						if secret_versions.contains_key(&(entry.entity, content)) {
-							learned_secrets.insert(content);
-						} else {
-							learned.insert(content);
-						}
+					let Version::File { content, .. } = entry.version else {
+						continue;
+					};
+					if entry.parts.is_empty() {
+						learn(entry.entity, content, None)?;
+					}
+					// A merge goes with any of what it merges.
+					for part in &entry.parts {
+						learn(entry.entity, *part, Some(content))?;
+					}
+				}
+				for conflict in index.conflicts(*tree)?.values() {
+					for source in &conflict.sources {
+						learn(conflict.entity, *source, None)?;
 					}
 				}
 			}
@@ -1482,9 +1833,9 @@ impl Library {
 				let Version::File { content, .. } = entry.version else {
 					continue;
 				};
-				if !contents.contains(&content)
-					|| secret_versions.contains_key(&(entry.entity, content)) != secret
-				{
+				let holds = contents.contains(&content)
+					|| entry.parts.iter().any(|part| contents.contains(part));
+				if !holds || secret_versions.contains_key(&(entry.entity, content)) != secret {
 					continue;
 				}
 				let Located::Here(on_disk) = located(&root, &path, &self.apart()) else {
@@ -1681,6 +2032,18 @@ fn settle_tree(
 		}
 	}
 	index.change(tree, &removed, &[])?;
+	// The stages made of purged content go, and their paths stay unsettled.
+	for (path, mut conflict) in index.conflicts(tree)? {
+		let purged = conflict
+			.sources
+			.iter()
+			.any(|source| purged.contains(source, conflict.secret));
+		if purged && !conflict.emptied {
+			conflict.emptied = true;
+			(conflict.base, conflict.ours, conflict.theirs) = (None, None, None);
+			index.keep_conflict(tree, &path, &conflict)?;
+		}
+	}
 	Ok(deleted)
 }
 
@@ -1719,6 +2082,14 @@ impl Library {
 		let listings = Listings::apart(apart);
 		let at = |path: &str| located_in(&listings, root, path);
 		let gone = |path: &str| at(path) == Located::Absent;
+		// What a copy that holds the tree's version builds on; of another version, not known.
+		let seen = |entity: EntityId, version: &Version| {
+			if state.has_version(entity, version) && !state.clashes(entity) {
+				state.all_heads(entity)
+			} else {
+				BTreeSet::new()
+			}
+		};
 		let holding = |path: &str, (entity, version): (EntityId, &Version)| {
 			let Located::Here(on_disk) = at(path) else {
 				return None;
@@ -1731,6 +2102,8 @@ impl Library {
 				size: found.size,
 				modified: found.modified,
 				read_at,
+				heads: seen(entity, version),
+				parts: state.parts_of(entity),
 			})
 		};
 		let mut removed: Vec<String> = Vec::new();
@@ -1780,6 +2153,8 @@ impl Library {
 			// Read again, as what the copy holds now the index cannot tell.
 			let entry = Entry {
 				entity,
+				heads: seen(entity, &version),
+				parts: state.parts_of(entity),
 				version,
 				size: 0,
 				modified: None,
@@ -1787,24 +2162,7 @@ impl Library {
 			};
 			set.insert(path, entry);
 		}
-		for (path, entry) in &entries {
-			let Some(now_at) = state.by_entity.get(&entry.entity) else {
-				continue;
-			};
-			if now_at == path
-				|| entries.contains_key(now_at)
-				|| set.contains_key(now_at)
-				|| removed.contains(path)
-				|| !gone(path)
-			{
-				continue;
-			}
-			let Some(moved) = holding(now_at, (entry.entity, &entry.version)) else {
-				continue;
-			};
-			removed.push(path.clone());
-			set.insert(now_at.clone(), moved);
-		}
+		moved_alone(state, &entries, (&holding, &gone), (&mut removed, &mut set));
 		let set: Vec<(String, Entry)> = set.into_iter().collect();
 		index.change(tree, &removed, &set)?;
 		// Which of them are secret files, as the update or the commit would have noted.
@@ -1835,12 +2193,7 @@ impl Library {
 			.by_entity
 			.iter()
 			.filter(|(entity, path)| {
-				!state.competing.contains(*path)
-					&& !state.paths.contains_key(*entity)
-					&& state
-						.versions
-						.get(*entity)
-						.is_none_or(|versions| versions.len() < 2)
+				!state.competing.contains(*path) && !state.branched.contains_key(*entity)
 			})
 			.filter_map(|(entity, path)| {
 				let version = state.own.get(entity).cloned().flatten()?;
@@ -1899,6 +2252,49 @@ impl Library {
 			}
 		}
 		Ok(own)
+	}
+}
+
+/// Takes in the entries whose copies are gone from their paths, of files or links that the
+/// tree has at other paths, where the copy at that path holds the entry's version and nothing
+/// else took it in: the move it was, which a crash cut short.
+#[allow(
+	clippy::type_complexity,
+	reason = "what follow_cut_short tells, passed along"
+)]
+fn moved_alone(
+	state: &TreeState,
+	entries: &BTreeMap<String, Entry>,
+	(holding, gone): (
+		&dyn Fn(&str, (EntityId, &Version)) -> Option<Entry>,
+		&dyn Fn(&str) -> bool,
+	),
+	(removed, set): (&mut Vec<String>, &mut BTreeMap<String, Entry>),
+) {
+	for (path, entry) in entries {
+		let Some(now_at) = state.by_entity.get(&entry.entity) else {
+			continue;
+		};
+		if now_at == path
+			|| entries.contains_key(now_at)
+			|| set.contains_key(now_at)
+			|| removed.contains(path)
+			|| !gone(path)
+		{
+			continue;
+		}
+		let Some(mut moved) = holding(now_at, (entry.entity, &entry.version)) else {
+			continue;
+		};
+		if moved.heads.is_empty() {
+			// It moved alone: it still builds on the version it was written at.
+			moved.heads.clone_from(&entry.heads);
+			moved.parts.clone_from(&entry.parts);
+			let paths = state.heads.get(&entry.entity).map(|heads| &heads.path);
+			moved.heads.extend(paths.into_iter().flatten());
+		}
+		removed.push(path.clone());
+		set.insert(now_at.clone(), moved);
 	}
 }
 
@@ -2027,95 +2423,145 @@ impl<'a> Changes<'a> {
 	}
 }
 
+/// What reading a state of a tree needs beside the state: the space's log as it is now, with
+/// the histories of all that a past or partial state holds, and the content of versions, for
+/// the merges of branches.
+pub(super) struct Reading<'a> {
+	library: &'a Library,
+	space: SpaceId,
+	log: &'a Log<StateFile, LogFile>,
+	changes: Changes<'a>,
+	/// The merges that this replica's copy holds, by file, which are not made again.
+	known: BTreeMap<EntityId, &'a Entry>,
+}
+
+impl Reading<'_> {
+	/// What the versions of a file or a link, each with its statement, merge to: the version
+	/// to show, with the executable bit `executable`, its text if no blob holds it, and what
+	/// became of them, if they are several.
+	#[allow(clippy::type_complexity, reason = "three results, read once")]
+	fn merged(
+		&self,
+		(entity, secret): (EntityId, bool),
+		versions: &[(StatementId, Version)],
+		executable: bool,
+	) -> Result<(Option<Version>, Option<Vec<u8>>, Option<Branched>), NodeError> {
+		let all = distinct(
+			versions
+				.iter()
+				.map(|(_, version)| version.clone())
+				.collect(),
+		);
+		if all.len() < 2 {
+			return Ok((all.into_iter().next(), None, None));
+		}
+		let branched = |clash: bool, missing: bool| {
+			Some(Branched {
+				versions: all.clone(),
+				clash,
+				missing,
+			})
+		};
+		if let Some(entry) = self.known.get(&entity) {
+			let same = all.len() == entry.parts.len()
+				&& all.iter().all(
+					|version| matches!(version, Version::File { content, .. } if entry.parts.contains(content)),
+				);
+			if same && versions.iter().all(|(id, _)| entry.heads.contains(id)) {
+				let version = entry.version.with_bit(executable);
+				return Ok((Some(version), None, branched(false, false)));
+			}
+		}
+		let heads: Vec<StatementId> = versions.iter().map(|(id, _)| *id).collect();
+		let mut history = self
+			.library
+			.branches(self.space, self.log.state(), (entity, secret));
+		let Some(shown) = history.shown(&heads, nibkeep_merge::Side::Ours)? else {
+			return Ok((all.first().cloned(), None, branched(false, true)));
+		};
+		let version = shown.piece.version.with_bit(executable);
+		let text = shown.piece.text.filter(|_| !all.contains(&version));
+		Ok((Some(version), text, branched(shown.clash, false)))
+	}
+}
+
 /// The files and links among `entities`, as `state` says, as [`Library::tree_state`] reads
-/// them; and the deleted ones, by their last paths. With `changes`, a file deleted while
-/// another device gave it a new version, moved it or changed its executable bit, before
-/// either saw the other, stays among the competing. Without `readable`, a secret file whose content shows not is sealed, rather
-/// than purged.
+/// them; and the deleted ones, by their last paths. A file deleted while another device gave
+/// it a new version, moved it or changed its executable bit, before either saw the other,
+/// stays among the competing. Where the space's secrets are locked, a secret file whose
+/// content shows not is sealed, rather than purged.
 fn read_tree_state<S: nibkeep_model::storage::Statements>(
 	state: &nibkeep_model::State<S>,
 	tree: EntityId,
 	entities: &[EntityId],
-	(changes, readable): (Option<&Changes<'_>>, bool),
+	reading: &Reading<'_>,
 ) -> Result<TreeState, NodeError>
 where
 	NodeError: From<S::Error>,
 {
 	let tree = state.canonical(tree)?;
+	let readable = reading.library.secrets_unlocked(reading.space);
+	let live = reading.log.state();
 	let mut read = TreeState::default();
 	// Of the deleted at each path, the one deleted last, with when.
 	let mut deleted_at: BTreeMap<String, nibkeep_time::Timestamp> = BTreeMap::new();
+	let mut at_path: BTreeMap<String, Vec<EntityId>> = BTreeMap::new();
 	for &entity in entities {
 		let Some((is_link, is_secret)) = kind_in_tree(state, entity, tree)? else {
 			continue;
 		};
-		let values = |field: &FieldName| -> Result<Vec<Value>, NodeError> {
+		let values = |field: &FieldName| -> Result<Vec<(StatementId, Value)>, NodeError> {
 			let mut statements = state.current(entity, field)?;
 			statements.sort_by_key(|statement| statement.id);
 			Ok(statements
 				.into_iter()
-				.map(|statement| statement.value.clone())
+				.map(|statement| (statement.id, statement.value.clone()))
 				.collect())
 		};
-		let texts = |field: &FieldName| -> Result<Vec<String>, NodeError> {
+		let texts = |field: &FieldName| -> Result<Vec<(StatementId, String)>, NodeError> {
 			Ok(values(field)?
 				.into_iter()
-				.filter_map(|value| match value {
-					Value::Text(text) => Some(text),
+				.filter_map(|(id, value)| match value {
+					Value::Text(text) => Some((id, text)),
 					_ => None,
 				})
 				.collect())
 		};
-		let paths = distinct(texts(&TREE_PATH)?);
+		let path_heads = texts(&TREE_PATH)?;
 		if is_secret {
 			read.secret.insert(entity);
 			read.secret_paths.extend(all_paths(state, entity)?);
 		}
-		let Some(path) = paths.first().cloned() else {
+		let Some((path, moved_apart, moved_from)) =
+			branches::merged_path(live, entity, &path_heads)?
+		else {
 			continue;
 		};
 		if !is_safe_tree_path(&path) {
 			continue;
 		}
-		let all: Vec<Version> = if is_link {
-			texts(&LINK_TARGET)?
-				.into_iter()
-				.map(|target| Version::Link { target })
-				.collect()
-		} else {
-			let executable = values(&EXECUTABLE)?.contains(&Value::Boolean(true));
-			let field = if is_secret { &SECRET_CONTENT } else { &CONTENT };
-			values(field)?
-				.into_iter()
-				.filter_map(|value| match value {
-					Value::Blob(content) => Some(Version::File {
-						content,
-						executable,
-					}),
-					_ => None,
-				})
-				.collect()
-		};
-		let all = distinct(all);
-		let competing = all.len() > 1;
-		let version = all.first().cloned();
+		let (bits, executable, versions) = versions_of(state, live, (entity, is_link, is_secret))?;
+		let deletions: Vec<(StatementId, Value)> = values(&fields::DELETED)?;
+		read.heads.insert(
+			entity,
+			Heads {
+				content: versions.iter().map(|(id, _)| *id).collect(),
+				path: path_heads.iter().map(|(id, _)| *id).collect(),
+				executable: bits.iter().map(|(id, _)| *id).collect(),
+				deletions: deletions.iter().map(|(id, _)| *id).collect(),
+			},
+		);
 		let deleted = state.is_deleted(entity)?;
-		if is_secret && version.is_none() && !deleted && !readable {
+		if is_secret && versions.is_empty() && !deleted && !readable {
 			// Sealed, not purged: which version the tree holds, the secrets alone tell.
 			read.sealed.insert(path, entity);
 			continue;
 		}
-		let unseen = match changes {
-			// A file whose content was purged has no version to keep.
-			Some(changes) if deleted && version.is_some() => {
-				unseen_deletions(state, entity, changes)?
-			}
-			_ => None,
-		};
-		if let Some(deletions) = unseen {
-			read.contested.insert(entity, deletions);
-			read.competing.insert(path.clone());
-		} else if deleted {
+		// A file whose content was purged has no version to keep.
+		let contested =
+			deleted && !versions.is_empty() && unseen_deletions(state, entity, &reading.changes)?;
+		if deleted && !contested {
+			let version = versions.first().map(|(_, version)| version.clone());
 			note_deleted(
 				state,
 				(&mut read, &mut deleted_at),
@@ -2124,25 +2570,136 @@ where
 			)?;
 			continue;
 		}
-		// The paths of a file whose paths compete are all competing, its own among them.
-		if competing {
-			read.competing.insert(path.clone());
-			read.versions.insert(entity, all);
+		let (version, text, branched) =
+			reading.merged((entity, is_secret), &versions, executable)?;
+		if let (Some(text), Some(Version::File { content, .. })) = (text, &version) {
+			read.texts.insert(*content, text);
 		}
-		read.own.insert(entity, version.clone());
-		if paths.len() > 1 {
+		if contested {
+			read.contested.insert(entity);
+			read.competing.insert(path.clone());
+		}
+		if let Some(branched) = branched {
+			if branched.clash {
+				read.competing.insert(path.clone());
+			}
+			read.branched.insert(entity, branched);
+		}
+		read.own.insert(entity, version);
+		// The paths of a file whose paths clash are all competing, its own among them.
+		let mut paths = distinct(path_heads.into_iter().map(|(_, path)| path).collect());
+		paths.retain(|path| is_safe_tree_path(path));
+		if moved_apart && paths.len() > 1 {
 			read.competing.extend(paths.iter().cloned());
-			read.paths.insert(entity, paths.clone());
+			read.paths.insert(entity, (paths, moved_from));
 		}
-		if read.by_path.contains_key(&path) {
-			read.competing.insert(path.clone());
-		} else {
-			read.by_path
-				.insert(path.clone(), Current { entity, version });
-		}
+		at_path.entry(path.clone()).or_default().push(entity);
 		read.by_entity.insert(entity, path);
 	}
+	place_at_paths(state, &mut read, at_path)?;
 	Ok(read)
+}
+
+/// The executable bits of a file of a tree, with what they merge to, and its versions, with
+/// their statements, of its content, or of a link's target.
+#[allow(clippy::type_complexity, reason = "three results, read once")]
+fn versions_of<S: nibkeep_model::storage::Statements>(
+	state: &nibkeep_model::State<S>,
+	live: &nibkeep_log::SpaceState<StateFile>,
+	(entity, is_link, is_secret): (EntityId, bool, bool),
+) -> Result<(Vec<(StatementId, bool)>, bool, Vec<(StatementId, Version)>), NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let values = |field: &FieldName| -> Result<Vec<(StatementId, Value)>, NodeError> {
+		let mut statements = state.current(entity, field)?;
+		statements.sort_by_key(|statement| statement.id);
+		Ok(statements
+			.into_iter()
+			.map(|statement| (statement.id, statement.value.clone()))
+			.collect())
+	};
+	let bits: Vec<(StatementId, bool)> = values(&EXECUTABLE)?
+		.into_iter()
+		.filter_map(|(id, value)| match value {
+			Value::Boolean(set) => Some((id, set)),
+			_ => None,
+		})
+		.collect();
+	let executable = branches::merged_bit(live, entity, &bits)?;
+	let field = match (is_link, is_secret) {
+		(true, _) => &LINK_TARGET,
+		(false, true) => &SECRET_CONTENT,
+		(false, false) => &CONTENT,
+	};
+	let versions = values(field)?
+		.into_iter()
+		.filter_map(|(id, value)| match value {
+			Value::Text(target) if is_link => Some((id, Version::Link { target })),
+			Value::Blob(content) if !is_link => Some((
+				id,
+				Version::File {
+					content,
+					executable,
+				},
+			)),
+			_ => None,
+		})
+		.collect();
+	Ok((bits, executable, versions))
+}
+
+/// Puts the files and links read at their paths, `at_path` saying which are at each: of
+/// several at one path, the one recorded first is the path's own, so that every device keeps
+/// the same, and the others its rivals.
+fn place_at_paths<S: nibkeep_model::storage::Statements>(
+	state: &nibkeep_model::State<S>,
+	read: &mut TreeState,
+	at_path: BTreeMap<String, Vec<EntityId>>,
+) -> Result<(), NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	for (path, mut there) in at_path {
+		if there.len() > 1 {
+			// The one recorded first is the path's own, so that every device keeps the same.
+			let mut ordered = Vec::with_capacity(there.len());
+			for entity in there {
+				ordered.push((first_recorded(state, entity)?, entity));
+			}
+			ordered.sort();
+			there = ordered.into_iter().map(|(_, entity)| entity).collect();
+		}
+		let entity = there[0];
+		let version = read.own.get(&entity).cloned().flatten();
+		read.by_path
+			.insert(path.clone(), Current { entity, version });
+		if there.len() > 1 {
+			read.rivals.insert(path.clone(), there);
+			if !read.clashing_beside(entity).is_empty() {
+				read.competing.insert(path);
+			}
+		}
+	}
+	Ok(())
+}
+
+/// When a file or a link was first recorded, as its first type was.
+fn first_recorded<S: nibkeep_model::storage::Statements>(
+	state: &nibkeep_model::State<S>,
+	entity: EntityId,
+) -> Result<Option<nibkeep_time::Timestamp>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut first = None;
+	for id in state.storage().of_field(entity, &fields::TYPE)? {
+		let at = state.recorded(id)?;
+		if first.is_none_or(|first| at < first) {
+			first = Some(at);
+		}
+	}
+	Ok(first.flatten())
 }
 
 /// The values, each once, in their order: one value stated twice, as by two devices that
@@ -2189,16 +2746,15 @@ where
 	Ok(())
 }
 
-/// The keys of the deletions of a deleted file or link, if it has a version, a path or an
-/// executable bit that none of them saw: one recorded by a change that no change that deleted
-/// it builds on, as when one device deleted it while another gave it a new version, moved it
+/// Whether a deleted file or link has a version, a path or an executable bit that none of its
+/// deletions saw: one recorded by a change that no change that deleted it builds on, as when one device deleted it while another gave it a new version, moved it
 /// or took its bit away, before either saw the other. A version that a purge stated again
 /// counts as seen, whichever change it came in.
 fn unseen_deletions<S: nibkeep_model::storage::Statements>(
 	state: &nibkeep_model::State<S>,
 	entity: EntityId,
 	changes: &Changes<'_>,
-) -> Result<Option<Vec<String>>, NodeError>
+) -> Result<bool, NodeError>
 where
 	NodeError: From<S::Error>,
 {
@@ -2213,12 +2769,12 @@ where
 			.get(statement.id)?
 			.and_then(|recorded| recorded.change)
 		else {
-			return Ok(None);
+			return Ok(false);
 		};
-		deletions.push((deletion_key(statement.id), change));
+		deletions.push(change);
 	}
 	if deletions.is_empty() {
-		return Ok(None);
+		return Ok(false);
 	}
 	for field in [
 		&CONTENT,
@@ -2238,18 +2794,18 @@ where
 				continue;
 			}
 			let mut seen = false;
-			for (_, deletion) in &deletions {
+			for deletion in &deletions {
 				if changes.saw(change, *deletion)? {
 					seen = true;
 					break;
 				}
 			}
 			if !seen {
-				return Ok(Some(deletions.into_iter().map(|(key, _)| key).collect()));
+				return Ok(true);
 			}
 		}
 	}
-	Ok(None)
+	Ok(false)
 }
 
 /// What an entity is in a tree, if it is a file or a link of it: whether it is a link, and
@@ -2373,12 +2929,6 @@ where
 		}
 	}
 	Ok(paths)
-}
-
-/// The key of a deletion of a file among its competing values, as written out: no version's
-/// key is one.
-fn deletion_key(statement: nibkeep_base::StatementId) -> String {
-	format!("deleted {statement}")
 }
 
 /// The path in the tree at `root` of what is at `path`, a full path, whether or not it is

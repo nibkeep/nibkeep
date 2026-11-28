@@ -6,7 +6,7 @@
 //! [trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 //! [one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::SystemTime;
@@ -54,8 +54,8 @@ struct Part {
 struct Indexing {
 	removed: Vec<String>,
 	set: Vec<(String, Entry)>,
-	/// The entities whose versions that competed the part recorded over.
-	entities: Vec<EntityId>,
+	/// The paths of the conflicts whose settlement the part recorded.
+	settled: Vec<String>,
 	/// Whether the part ends what the commit records of Git repositories.
 	holds: bool,
 	/// What it recorded of a file or a link, by path.
@@ -90,10 +90,14 @@ impl Library {
 	) -> Result<Committed, NodeError> {
 		let mut index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.tree_state(space, tree)?;
+		let whole_state = self.tree_state_known(space, tree, &index)?;
 		let apart = self.apart();
-		super::settle_tree((tree, root, &apart), &mut index, (&purged, &state))?;
-		self.follow_cut_short(space, (tree, root, &apart), &mut index, &state)?;
+		super::settle_tree((tree, root, &apart), &mut index, (&purged, &whole_state))?;
+		self.follow_cut_short(space, (tree, root, &apart), &mut index, &whole_state)?;
+		// What an update would bring: not the parts of another device's commit whose others
+		// have not arrived, but for deletions, which would take them too.
+		let heads_now = whole_state.heads.clone();
+		let state = self.state_to_pull(space, tree, whole_state, &index)?.state;
 		// Where content was purged, new files are read too, so that none holding it is
 		// sealed again.
 		let read_new = !purged.is_empty();
@@ -116,6 +120,7 @@ impl Library {
 			return Err(NodeError::TreeEmptied(root.to_path_buf()));
 		}
 		let mut pending = std::mem::take(&mut compared.pending);
+		deletions_behind(&mut pending, &state, &heads_now);
 		self.add_made_secret(root, (&state, commit), &mut pending);
 		let chosen = chosen(pending, commit)?;
 		let unlocked =
@@ -355,18 +360,14 @@ impl Library {
 		read_at: i64,
 	) -> Result<Vec<Part>, NodeError> {
 		let mut indexing = Indexing::default();
-		// Only new content supersedes the versions that competed; any change of a file whose
-		// deletions competed settles them.
-		if one.pending.change == Change::Edited
-			|| one
-				.pending
-				.entity
-				.is_some_and(|entity| state.contested.contains_key(&entity))
-		{
-			indexing.entities.extend(one.pending.entity);
+		if one.pending.settles.is_some() {
+			indexing.settled.push(one.pending.path.clone());
 		}
 		if let Change::Moved { from } = &one.pending.change {
 			indexing.removed.push(from.clone());
+			if one.pending.settles.is_some() {
+				indexing.settled.push(from.clone());
+			}
 		}
 		match index_entry(&one, state, read_at) {
 			Some(entry) => {
@@ -442,10 +443,14 @@ impl Library {
 				&& pending.entity.is_some_and(|entity| {
 					state.by_entity.contains_key(&entity) && !state.is_secret(entity)
 				});
-			let sealed = match (&pending.found, &pending.change) {
-				(Some(at), Change::New | Change::Edited | Change::Unknown)
-					if at.kind == FoundKind::File =>
-				{
+			let seals = match &pending.change {
+				Change::New | Change::Edited | Change::Unknown => true,
+				// A move of a copy whose content settles a clash records that content too.
+				Change::Moved { .. } => pending.settles.is_some(),
+				Change::Deleted | Change::Executable(_) => false,
+			};
+			let sealed = match &pending.found {
+				Some(at) if seals && at.kind == FoundKind::File => {
 					let secret = pending.secret;
 					match self.seal_copy(space, at, secret, (wall_millis, rng)) {
 						Ok(sealed) if !purged.contains(&sealed.hash, secret) => Some(sealed),
@@ -508,6 +513,9 @@ impl Library {
 				hash: None,
 				base: current.version.clone(),
 				stale: false,
+				unsettled: false,
+				heads: state.all_heads(current.entity),
+				settles: None,
 				secret: true,
 			});
 		}
@@ -601,23 +609,29 @@ impl Library {
 			.as_ref()
 			.is_some_and(|at| matches!(at.kind, FoundKind::Link(_)));
 		let secret = pending.secret;
+		let heads = &pending.heads;
+		let was = is_executable(
+			pending
+				.base
+				.as_ref()
+				.or_else(|| existing.and_then(|entity| state.own.get(&entity)?.as_ref())),
+		);
 		let mut operations = Vec::new();
 		let mut left = existing;
 		match (&pending.change, &pending.found, existing) {
 			(Change::Deleted, _, Some(entity)) => operations.push(deleting(entity, rng)),
 			(Change::Moved { .. }, Some(at), Some(entity)) => {
-				// From where the tree has it, as a copy written beside has a name of its own.
-				let from = state.by_entity.get(&entity).map_or("", String::as_str);
-				operations.extend(moving(space_state, entity, from, &pending.path, rng)?);
-				let was = is_executable(state.own.get(&entity).and_then(Option::as_ref));
-				if let Some(executable) = at.executable
-					&& executable != was
-				{
-					operations.extend(set_executable(space_state, entity, executable, rng)?);
-				}
+				let version = (at, sealed, pending);
+				operations.extend(moved(space_state, (entity, state), version, was, rng)?);
 			}
 			(Change::Executable(executable), _, Some(entity)) => {
-				operations.extend(set_executable(space_state, entity, *executable, rng)?);
+				operations.push(set_executable(
+					space_state,
+					entity,
+					*executable,
+					heads,
+					rng,
+				)?);
 			}
 			(Change::Deleted | Change::Moved { .. } | Change::Executable(_), _, _)
 			| (_, None, _) => {}
@@ -625,7 +639,17 @@ impl Library {
 				if existing_is_link == Some(found_is_link) && state.is_secret(entity) == secret =>
 			{
 				let version = (at, sealed, pending);
-				operations.extend(new_version(space_state, entity, version, state, rng)?);
+				operations.extend(new_version(space_state, entity, version, was, rng)?);
+				// Moved apart on two devices: the path of this copy, as the person chose.
+				if pending
+					.settles
+					.as_ref()
+					.is_some_and(|settles| settles.clashes.path)
+				{
+					let from = state.by_entity.get(&entity).map_or("", String::as_str);
+					let path = (from, pending.path.as_str());
+					operations.extend(moving(space_state, entity, path, Some(heads), rng)?);
+				}
 			}
 			(_, Some(at), existing)
 				if state.deleted.get(&pending.path).is_some_and(|deleted| {
@@ -640,10 +664,12 @@ impl Library {
 				if let Some(entity) = existing {
 					operations.push(deleting(entity, rng));
 				}
-				let deleted = state.deleted[&pending.path].entity;
+				let deleted = &state.deleted[&pending.path];
+				let was = is_executable(deleted.version.as_ref());
+				let deleted = deleted.entity;
 				operations.extend(clearing(space_state, deleted, &fields::DELETED)?);
 				let version = (at, sealed, pending);
-				operations.extend(new_version(space_state, deleted, version, state, rng)?);
+				operations.extend(new_version(space_state, deleted, version, was, rng)?);
 				left = Some(deleted);
 			}
 			(_, Some(at), existing) => {
@@ -666,13 +692,13 @@ impl Library {
 		if pending.change == Change::Deleted {
 			left = None;
 		}
-		// A file deleted elsewhere while this copy's version came, which stays: its deletion,
-		// which competed with it, goes.
-		if let Some(entity) = left
-			&& state.contested.contains_key(&entity)
-		{
-			operations.extend(clearing(space_state, entity, &fields::DELETED)?);
-		}
+		operations.extend(settling(
+			space_state,
+			state,
+			pending,
+			(existing, left),
+			rng,
+		)?);
 		Ok((left, operations))
 	}
 
@@ -695,10 +721,28 @@ impl Library {
 	}
 }
 
-/// What a commit takes of what changed: everything, or what is at or under the paths it
-/// gives, a move counting if either of its ends is. Unless it is forced, it refuses changes
-/// to what changed in the tree meanwhile, and copies edited from a version this replica does
-/// not know.
+/// Refuses the deletions of files that a pull leaves out something of, as the parts of
+/// another device's commit whose others have not arrived: a deletion builds on what the log
+/// holds, which would take them too, unseen.
+fn deletions_behind(
+	pending: &mut [Pending],
+	state: &TreeState,
+	heads_now: &BTreeMap<EntityId, super::Heads>,
+) {
+	for pending in pending {
+		let Some(entity) = pending.entity.filter(|_| pending.change == Change::Deleted) else {
+			continue;
+		};
+		let known: BTreeSet<StatementId> = state
+			.heads
+			.get(&entity)
+			.map_or_default(|heads| heads.all().collect());
+		pending.stale |= heads_now
+			.get(&entity)
+			.is_some_and(|heads| !heads.all().all(|head| known.contains(&head)));
+	}
+}
+
 /// Whether a copy with none of the tree's files or repositories left is to delete some: more
 /// likely a drive that is not there, or a folder emptied by mistake, than all deleted on
 /// purpose.
@@ -724,13 +768,13 @@ fn take_in(
 	indexing: impl IntoIterator<Item = Indexing>,
 	committed: &mut Committed,
 ) -> Result<(bool, Vec<(EntityId, Hash)>), NodeError> {
-	let (mut removed, mut set, mut entities) = (Vec::new(), Vec::new(), Vec::new());
+	let (mut removed, mut set, mut settled) = (Vec::new(), Vec::new(), Vec::new());
 	let mut holds = false;
 	let mut secrets = Vec::new();
 	for indexed in indexing {
 		removed.extend(indexed.removed);
 		set.extend(indexed.set);
-		entities.extend(indexed.entities);
+		settled.extend(indexed.settled);
 		holds |= indexed.holds;
 		if let (Some(secret), Some(change)) = (indexed.secret, &indexed.change) {
 			secrets.push(secret);
@@ -739,8 +783,7 @@ fn take_in(
 		committed.changes.extend(indexed.change);
 	}
 	index.change(tree, &removed, &set)?;
-	// The versions that competed, which these parts recorded over.
-	index.forget_written_out(tree, &entities)?;
+	index.forget_conflicts(tree, &settled)?;
 	committed.secret.sort();
 	committed.secret.dedup();
 	Ok((holds, secrets))
@@ -838,6 +881,58 @@ fn hold(index: &super::index::Index, tree: EntityId, plan: &Plan) -> Result<(), 
 	Ok(())
 }
 
+/// What a change of a copy records of what it settles, beside its own operations, where
+/// `existing` is the file it changes and `left` the one it leaves at its path: of a file
+/// deleted elsewhere that the person kept, the deletion goes; and the other files at the
+/// path that the settlement decided against, and those alike, which were one file to the
+/// person, are deleted.
+fn settling<S: Statements>(
+	space_state: &State<S>,
+	state: &TreeState,
+	pending: &Pending,
+	(existing, left): (Option<EntityId>, Option<EntityId>),
+	rng: &mut impl CryptoRng,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let heads = &pending.heads;
+	let mut operations = Vec::new();
+	// A file deleted elsewhere while this copy's version came, which the person kept: its
+	// deletion, which clashed with it, goes.
+	if let Some(entity) = left
+		&& let Some(settles) = &pending.settles
+		&& settles.clashes.deletion
+	{
+		let deletions = seen(space_state, entity, &fields::DELETED, heads)?;
+		if !deletions.is_empty() {
+			operations.push(Operation::retract(entity, deletions));
+		}
+	}
+	// The other files at the path that the settlement decided against, and those alike,
+	// which were one file to the person.
+	let others = pending.settles.iter().flat_map(|settles| &settles.others);
+	let alike = existing.into_iter().flat_map(|entity| {
+		state
+			.beside(entity)
+			.into_iter()
+			.filter(move |other| *other != entity && state.alike(entity, *other))
+	});
+	let mut gone: Vec<EntityId> = others.copied().chain(alike).collect();
+	gone.sort();
+	gone.dedup();
+	for other in gone {
+		if Some(other) != left && state.by_entity.contains_key(&other) {
+			operations.push(deleting(other, rng));
+		}
+	}
+	Ok(operations)
+}
+
+/// What a commit takes of what changed: everything, or what is at or under the paths it
+/// gives, a move counting if either of its ends is. It refuses paths with a conflict that
+/// waits for the person, and those to which an update would bring something; and unless it
+/// is forced, copies edited from a version this replica does not know.
 fn chosen(pending: Vec<Pending>, commit: &Commit<'_>) -> Result<Vec<Pending>, NodeError> {
 	let chosen: Vec<Pending> = pending
 		.into_iter()
@@ -853,18 +948,22 @@ fn chosen(pending: Vec<Pending>, commit: &Commit<'_>) -> Result<Vec<Pending>, No
 				})
 		})
 		.collect();
+	let paths_where = |refused: fn(&Pending) -> bool| -> Vec<String> {
+		chosen
+			.iter()
+			.filter(|pending| refused(pending))
+			.map(|pending| pending.path.clone())
+			.collect()
+	};
+	let unsettled = paths_where(|pending| pending.unsettled);
+	if !unsettled.is_empty() {
+		return Err(NodeError::TreeUnsettled(unsettled));
+	}
+	let behind = paths_where(|pending| pending.stale);
+	if !behind.is_empty() {
+		return Err(NodeError::TreeStale(behind));
+	}
 	if !commit.force {
-		let paths_where = |refused: fn(&Pending) -> bool| -> Vec<String> {
-			chosen
-				.iter()
-				.filter(|pending| refused(pending))
-				.map(|pending| pending.path.clone())
-				.collect()
-		};
-		let changed_elsewhere = paths_where(|pending| pending.stale);
-		if !changed_elsewhere.is_empty() {
-			return Err(NodeError::TreeStale(changed_elsewhere));
-		}
 		let unknown = paths_where(|pending| pending.change == Change::Unknown);
 		if !unknown.is_empty() {
 			return Err(NodeError::UnknownVersion(unknown));
@@ -904,13 +1003,101 @@ fn index_entry(recorded: &Recorded, state: &TreeState, read_at: i64) -> Option<E
 		.map_or((at.size, at.modified, read_at), |sealed| {
 			(sealed.size, sealed.modified, sealed.read_at)
 		});
+	// What the copy builds on now: what it did, with what the change recorded in place of
+	// what it replaced.
+	let mut heads = pending.heads.clone();
+	for operation in &recorded.operations {
+		match operation {
+			Operation::Assert { supersedes, .. } => {
+				heads.retain(|head| !supersedes.contains(head));
+			}
+			Operation::Retract { statements, .. } | Operation::RetractSecret { statements } => {
+				heads.retain(|head| !statements.contains(head));
+			}
+			Operation::Unknown(_) => {}
+		}
+	}
+	heads.extend(asserted(&recorded.operations));
+	let parts = if recorded.sealed.is_some() {
+		Vec::new()
+	} else {
+		state.parts_of(entity)
+	};
 	Some(Entry {
 		entity,
 		version,
 		size,
 		modified,
 		read_at,
+		heads,
+		parts,
 	})
+}
+
+/// The statements among `operations` that a copy builds on: of a file's content or a link's
+/// target, its path, its executable bit and its deletion.
+pub(super) fn asserted(operations: &[Operation]) -> impl Iterator<Item = StatementId> {
+	operations.iter().filter_map(|operation| match operation {
+		Operation::Assert { statement, .. } => [
+			CONTENT,
+			SECRET_CONTENT,
+			LINK_TARGET,
+			TREE_PATH,
+			EXECUTABLE,
+			fields::DELETED,
+		]
+		.contains(&statement.field)
+		.then_some(statement.id),
+		_ => None,
+	})
+}
+
+/// The statements of a field of an entity that a change of a copy replaces: those among
+/// `heads`, which the copy builds on, replaced since or not, so that what arrived unseen
+/// stays and merges; or where what it builds on is not known, the current ones.
+fn seen<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	field: &FieldName,
+	heads: &BTreeSet<StatementId>,
+) -> Result<Vec<StatementId>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	if heads.is_empty() {
+		return Ok(state
+			.current(entity, field)?
+			.iter()
+			.map(|statement| statement.id)
+			.collect());
+	}
+	let mut seen = Vec::new();
+	for &head in heads {
+		if state
+			.statement(head)?
+			.is_some_and(|statement| statement.entity == entity && statement.field == *field)
+		{
+			seen.push(head);
+		}
+	}
+	Ok(seen)
+}
+
+/// The operation that sets a field of an entity to `value`, in place of what the copy builds
+/// on of it, as [`seen`] tells.
+fn replacing_seen<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	(field, value): (FieldName, Value),
+	heads: &BTreeSet<StatementId>,
+	rng: &mut impl CryptoRng,
+) -> Result<Operation, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let replaced = seen(state, entity, &field, heads)?;
+	let statement = Statement::new(StatementId::random(rng), entity, field, value);
+	Ok(Operation::replace(statement, replaced))
 }
 
 /// The values of a new file or link of a tree.
@@ -952,35 +1139,68 @@ fn new_values(
 	values
 }
 
-/// The operations that record a new version of what is at a path, on top of what the tree
-/// holds, at the path where the copy has it.
-fn new_version<S: Statements>(
-	state: &State<S>,
-	entity: EntityId,
+/// The operations that record a move of a copy, from where the tree has its file: its path,
+/// and with it a new version, if the copy's content was sealed, as one that settles a clash,
+/// or else its executable bit, if this copy changed it from `was`.
+fn moved<S: Statements>(
+	space_state: &State<S>,
+	(entity, state): (EntityId, &TreeState),
 	(at, sealed, pending): (&Found, Option<&Sealed>, &Pending),
-	tree_state: &TreeState,
+	was: bool,
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<Operation>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
+	let heads = &pending.heads;
+	let from = state.by_entity.get(&entity).map_or("", String::as_str);
+	let path = (from, pending.path.as_str());
+	let mut operations = moving(space_state, entity, path, Some(heads), rng)?;
+	if sealed.is_some() {
+		let version = (at, sealed, pending);
+		operations.extend(new_version(space_state, entity, version, was, rng)?);
+	} else if let Some(executable) = at.executable
+		&& executable != was
+	{
+		operations.push(set_executable(space_state, entity, executable, heads, rng)?);
+	}
+	Ok(operations)
+}
+
+/// The operations that record a new version of what is at a path, on top of what the copy
+/// builds on, whose executable bit was `was`.
+fn new_version<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	(at, sealed, pending): (&Found, Option<&Sealed>, &Pending),
+	was: bool,
+	rng: &mut impl CryptoRng,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let heads = &pending.heads;
 	let mut operations = Vec::new();
 	match (&at.kind, sealed) {
-		(FoundKind::Link(target), _) => operations.push(replacing(
-			state,
-			entity,
-			LINK_TARGET,
-			Value::Text(target.clone()),
-			rng,
-		)?),
+		(FoundKind::Link(target), _) => {
+			let target = (LINK_TARGET, Value::Text(target.clone()));
+			operations.push(replacing_seen(state, entity, target, heads, rng)?);
+		}
 		(FoundKind::File, Some(sealed)) => {
 			let content = Value::Blob(sealed.hash);
 			if pending.secret {
-				operations.push(replacing(state, entity, SECRET_CONTENT, content, rng)?);
+				let content = (SECRET_CONTENT, content);
+				operations.push(replacing_seen(state, entity, content, heads, rng)?);
 				// Nothing ordinary stands for a secret file's content, whatever a change said.
 				operations.extend(clearing(state, entity, &CONTENT)?);
 			} else {
-				operations.push(replacing(state, entity, CONTENT, content, rng)?);
+				operations.push(replacing_seen(
+					state,
+					entity,
+					(CONTENT, content),
+					heads,
+					rng,
+				)?);
 			}
 			let size = Value::Integer(integer(sealed.size));
 			operations.push(replacing(state, entity, SIZE, size, rng)?);
@@ -991,16 +1211,14 @@ where
 				}
 				None => operations.extend(clearing(state, entity, &MEDIA_TYPE)?),
 			}
-			let executable = sealed.executable(at, tree_state, pending);
-			operations.extend(set_executable(state, entity, executable, rng)?);
+			// The bit only where this copy changed it, so that one set elsewhere stays.
+			if let Some(executable) = sealed.executable_here.or(at.executable)
+				&& executable != was
+			{
+				operations.push(set_executable(state, entity, executable, heads, rng)?);
+			}
 		}
 		(FoundKind::File, None) => {}
-	}
-	if let Some(from) = tree_state.by_entity.get(&entity)
-		&& (*from != pending.path || tree_state.competing.contains(&pending.path))
-	{
-		// Also where its path competes with another: the path of this copy supersedes them.
-		operations.extend(moving(state, entity, from, &pending.path, rng)?);
 	}
 	Ok(operations)
 }
@@ -1056,20 +1274,23 @@ pub(super) fn deleting(entity: EntityId, rng: &mut impl CryptoRng) -> Operation 
 	policies::assert(entity, fields::DELETED, Value::Boolean(true), rng)
 }
 
-/// The operations that move a file or a link of a tree from `from` to `to`: its path, and
-/// its name if its file name changed.
+/// The operations that move a file or a link of a tree from `from` to `to`: its path, in
+/// place of what the copy builds on of it, if `heads` says, and its name if its file name
+/// changed.
 pub(super) fn moving<S: Statements>(
 	state: &State<S>,
 	entity: EntityId,
-	from: &str,
-	to: &str,
+	(from, to): (&str, &str),
+	heads: Option<&BTreeSet<StatementId>>,
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<Operation>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	let path = Value::Text(to.to_owned());
-	let mut operations = vec![replacing(state, entity, TREE_PATH, path, rng)?];
+	let path = (TREE_PATH, Value::Text(to.to_owned()));
+	let unknown = BTreeSet::new();
+	let heads = heads.unwrap_or(&unknown);
+	let mut operations = vec![replacing_seen(state, entity, path, heads, rng)?];
 	if file_name(from) != file_name(to) {
 		let name = Value::Name(Name::new(file_name(to)));
 		operations.push(replacing(state, entity, fields::NAME, name, rng)?);
@@ -1077,29 +1298,22 @@ where
 	Ok(operations)
 }
 
-/// The operations that make a file executable, or not. A new file states its bit only if it
-/// is executable; a bit taken away is stated false, rather than retracted, so that the log
-/// shows it, and a deletion that did not see it competes with it, as with a new version.
+/// The operation that makes a file executable, or not, in place of what the copy builds on
+/// of its bit. A new file states its bit only if it is executable; a bit taken away is stated
+/// false, rather than retracted, so that the log shows it, and a deletion that did not see it
+/// clashes with it, as with a new version.
 fn set_executable<S: Statements>(
 	state: &State<S>,
 	entity: EntityId,
 	executable: bool,
+	heads: &BTreeSet<StatementId>,
 	rng: &mut impl CryptoRng,
-) -> Result<Vec<Operation>, NodeError>
+) -> Result<Operation, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	let current = state.current(entity, &EXECUTABLE)?;
-	let is = current
-		.iter()
-		.any(|statement| statement.value == Value::Boolean(true));
-	if is == executable && current.len() <= 1 {
-		return Ok(Vec::new());
-	}
-	let replaced: Vec<StatementId> = current.iter().map(|statement| statement.id).collect();
-	let value = Value::Boolean(executable);
-	let statement = Statement::new(StatementId::random(rng), entity, EXECUTABLE, value);
-	Ok(vec![Operation::replace(statement, replaced)])
+	let bit = (EXECUTABLE, Value::Boolean(executable));
+	replacing_seen(state, entity, bit, heads, rng)
 }
 
 /// The operation that sets a field of an entity to `value`, superseding its current values.

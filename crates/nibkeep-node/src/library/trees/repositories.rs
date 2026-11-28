@@ -616,7 +616,8 @@ impl Library {
 				(Some(recorded), Some(position)) if chosen(&new[position].path) => {
 					let repository = new.remove(position);
 					plan.forget.push(path.clone());
-					let mut operations = moving(state, *entity, path, &repository.path, rng)?;
+					let to = (path.as_str(), repository.path.as_str());
+					let mut operations = moving(state, *entity, to, None, rng)?;
 					let mut edits = Plan::default();
 					changed(state, (recorded, repository, &before), &mut edits, rng)?;
 					operations.extend(edits.operations.into_iter().flat_map(|(_, edits)| edits));

@@ -927,11 +927,16 @@ fn an_ordinary_file_that_a_change_made_secret_stays_in_its_tree_and_is_never_sea
 	nibkeep_testkit::assert_empty!(updated.deleted);
 	assert_eq!(read(&root, "notes.md"), "# Notes\n");
 	assert_eq!(at_path(&library, tree, "notes.md"), notes);
-	// Its version, an ordinary one, is none of a secret file's, so an edit goes in on top
-	// only with force, and sealed for the secrets.
+	// Its version, an ordinary one, is none of a secret file's, which no update brings: an
+	// edit goes in sealed for the secrets.
 	write(&root, "notes.md", SENTINEL);
-	let forced = Commit::new(None).with_force();
-	let committed = commit(&mut library, tree, &forced, now() + 3_000, &mut rng);
+	let committed = commit(
+		&mut library,
+		tree,
+		&Commit::new(None),
+		now() + 3_000,
+		&mut rng,
+	);
 	assert_eq!(committed.secret, ["notes.md"]);
 	assert!(!nibkeep_testkit::holds_anywhere(
 		&directory,

@@ -103,8 +103,7 @@ Devices write apart, each trusts the others it was paired with, and no server or
 - **Search finds the words of each edit of a merged value,** also a word that one edit took out and the merge leaves out ([data model](spec/model.md#6-current-values)), as the index holds statements, not merges. *Mitigation:* the index of a value's merge, as derived data.
 - **An edit saved from a view made before a removal arrived wins over the removal unflagged:** its change builds on the removal, which tells that its device knew of it, not that the person saw it ([data model](spec/model.md#6-current-values)). *Mitigation:* `Edit::Replace` tells the app that a statement it names was removed since, for the person to choose.
 - **`nib edit` that sets a value edited apart from its removal to the value it shows writes nothing,** so the conflict stays; another value, or removing it, settles it, as `Edit::Settle` does. *Mitigation:* the edit asks the log, as `nib show` does, whether the value is in conflict.
-- **Two devices that settle two files at one path apart,** each deleting the copy of the other's file, delete both. `nib restore` brings either back.
-- **A copy beside renamed and edited becomes a new file,** and the other file is deleted, as only a copy renamed as it was written counts as that file moved; the content and the old file's history stay. So does a copy edited and committed, when a crash cut the commit short before it recorded the edit, then renamed before the next commit.
+- **A copy edited and committed, when a crash cut the commit short before it recorded the edit, then renamed before the next commit,** becomes a new file, and the old one is deleted; the content and the old file's history stay.
 
 ### What a device knows of the others
 
@@ -144,12 +143,12 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 - **Another member's devices count a backup's copies without its name.**
 - **Where groups hold each other, what ends a member's paths through groups also takes in the cycle's changes,** as exact paths cost too much for some shapes; only two admins acting at once make such a cycle. The secrets may then take an unneeded new key, and a key that never had a path may show as removed until it has one.
 - **Empty folders are not kept,** as in Git.
-- **Text files merge by words where their lines clash** ([merging text](Technical-design.md#152-merging-text)), so two edits of one line of code that each work alone may merge into a line that does not, where Git would mark it. `nib update` lists the files it merged, for the person to look over.
+- **Text files merge by words where their lines clash** ([merging text](Technical-design.md#152-merging-text)), so two edits of one line of code that each work alone may merge into a line that does not, where Git would mark it, and every device shows the merge. `nib pull` lists the files it merged, for the person to look over.
 - **Git repositories are read by `nib`,** which runs the person's Git; a program that commits through the engine alone leaves them as they are.
 - **The log, diffs and blame leave Git repositories out,** and a picture of the past clones none.
-- **A repository moved or deleted elsewhere stays where it is here,** with any work in it: an update lists a moved one for the person to move, and leaves a deleted one out of commits until the person deletes or renames it.
+- **A repository moved or deleted elsewhere stays where it is here,** with any work in it: a pull lists a moved one for the person to move, and leaves a deleted one out of commits until the person deletes or renames it.
 - **A tree inside the working tree of another repository,** as in a home folder that Git keeps, writes there as anywhere; only a repository in the tree's folder or below it is Git's alone.
-- **With the secrets locked, a secret file shows no change made elsewhere,** and an update writes it only once the secrets are unlocked ([technical design](Technical-design.md#151-secrets-in-trees)). Diffs between revisions, pictures of the past and reverts leave secret files out meanwhile.
+- **With the secrets locked, a secret file shows no change made elsewhere,** and a pull writes it only once the secrets are unlocked ([technical design](Technical-design.md#151-secrets-in-trees)). Diffs between revisions, pictures of the past and reverts leave secret files out meanwhile.
 - **An ordinary file made secret is purged only at a terminal:** `nib commit --secret` asks first, and with `--json` it lists the files and purges nothing.
 - **While the secrets are locked, an app shows every secret field a record's types have,** empty ones too, as sealed values do not say which record they belong to.
 
@@ -195,7 +194,6 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **Each check that records something writes to the log file of each space it read,** so other programs that have the space open read it again, at most every few minutes. *Mitigation:* checks recorded in a file of their own.
 - **A damaged thumbnail that the regular check finds is reported without its file.** *Mitigation:* find the file by the thumbnail's content hash.
 - **Purged content is known only by the copies that held it,** as a purge names what it destroys by sealed hashes: a copy that the replica never held as a tree's file, or any copy after the index was lost, is not recognised, and a commit would record it again. **A root whose values another replica restated in a purge** counts only through the index, so without the index the tree has no folder here until it is named again. *Mitigation:* what a tree needs of purges kept in the log's derived state, which comes back with it.
-- **Another device's update deletes the old copy before it writes the new file** when a copy beside was renamed and edited, so a crash between the two leaves neither until its next update. *Mitigation:* write the new file first.
 
 ### Hardening against an infected device
 
@@ -226,9 +224,6 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **`nib mcp serve`, on an AI agent's replica, connects as before,** without the sync role.
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
 - **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. *Mitigation:* limits measured on phones, and raised as far as they allow.
-- **Executable bits set apart on two devices are not listed as competing:** the file counts as executable while any of its current bits says so, until a commit sets its bit again. *Mitigation:* the bit among what tells versions apart, so that an update merges it as it merges content.
-- **A copy beside another is named after the device** whose replica made the other version, or `elsewhere`; of two from devices with one name, the second is skipped until the first is gone. *Mitigation:* a short mark of the replica in the name when two devices share one.
-- **Two devices that add one path with the same content still get a copy beside,** which the person deletes. *Mitigation:* an update that finds the same content and bit keeps the file with the smaller ID and deletes the other: an ordinary change, with no new rule.
 - **Two devices that change one repository's record apart,** as with two branches checked out at once, record two edits that clash; a clone takes the one in the statement with the smallest ID until a device records another. *Mitigation:* `nib status` lists the conflict, for the person to settle.
 
 ## 4. Not built yet
@@ -287,7 +282,11 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 ### Trees
 
 - **A revision has no name,** so lists show it by its type; `nib log` and `nib show` show its message.
-- **Other versions written beside a copy pile up** as `NAME.conflict-DEVICE-2` and on, and so do the edits that restores keep, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
+- **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
+- **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#15-trees)).
+- **Files added at one path apart, settled apart on two devices,** where one keeps the content of the file recorded first, take the other's choice without a clash: keeping what that file held changes nothing of it. History shows both. *Mitigation:* none planned.
+- **A deletion committed while a sync brings another device's change of the file** can build on that change without the copy having had it, and wins over it unflagged, as a deletion names no versions that it replaces. *Mitigation:* the commit reads the file's statements again in the batch that saves it, and leaves the deletion for later if they changed.
+- **The library-wide `nib status` lists a tree's file whose branches clash, but not two files at one path,** which the tree's own status lists; and it merges the branches of each file that has several again, reading their contents, until the file's next commit. *Mitigation:* the files at one path read with the tree's state, and the merges that the index holds taken from it.
 - **A folder whose `.git` is a file,** as a worktree's or a submodule's, is left out and recorded as nothing.
 - **A Git repository with other remotes where a tree records one** is taken as the tree's, with nothing cloned or said, when the tree is written there, and the next commit records its remotes; something there that holds no repository is listed as not cloned. *Mitigation:* `nib clone` asks Git for each repository's remotes, and lists one that shares none with the record.
 - **When a library's folder moves, its trees' `.nib` files outside it still name the old folder** ([technical design](Technical-design.md#15-trees)). A command in such a tree's folder says so, and `nib init FOLDER`, run in the library's new folder, writes the file again, one tree at a time. *Mitigation:* the library, opened in its new folder, writes the files of its trees on this device.

@@ -290,7 +290,7 @@ impl Git {
 impl Git {
 	/// Clones a repository that the tree `tree` of `space` records, and its copy here does
 	/// not hold, into the folder the engine makes for it, and records the clone, as `nib
-	/// clone` and `nib update` do. A clone that fails is removed, with the folders made for
+	/// clone` and `nib pull` do. A clone that fails is removed, with the folders made for
 	/// it, as nothing in them is the person's; one whose branch no remote has takes the
 	/// remote's own branch instead.
 	///

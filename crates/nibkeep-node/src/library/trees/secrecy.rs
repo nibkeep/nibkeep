@@ -16,6 +16,11 @@ use super::walk::{Found, FoundKind, open_found};
 /// The name of the files that say which other files are secret.
 pub(crate) const NIBSECRET: &str = ".nibsecret";
 
+/// Whether a path of a tree is that of a `.nibsecret` file.
+pub(crate) fn is_nibsecret(path: &str) -> bool {
+	path == NIBSECRET || path.ends_with(&format!("/{NIBSECRET}"))
+}
+
 /// How much of a `.nibsecret` file is read: more is no list of names.
 const READ_LIMIT: u64 = 64 * 1024;
 

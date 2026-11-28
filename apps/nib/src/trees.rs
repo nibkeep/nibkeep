@@ -13,8 +13,9 @@ use clap::Subcommand;
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_git::Git;
 use nibkeep_node::{
-	BlameLine, Change, Commit, Committed, DIFF_CONTEXT, FileDiff, Library, NodeError, Reverted,
-	ToClone, Tree, TreeChange, TreeLogEntry, TreePoint, TreeSecrets, TreeStatus, Updated, Written,
+	BlameLine, Change, Commit, Committed, DIFF_CONTEXT, FileDiff, Library, NodeError, Resolution,
+	Reverted, ToClone, Tree, TreeChange, TreeClash, TreeConflict, TreeLogEntry, TreePoint,
+	TreeSecrets, TreeStatus, Updated, Written,
 };
 use serde_json::json;
 
@@ -33,9 +34,9 @@ pub enum TreeCommand {
 	/// without: new files, new versions, moves, deletions and executable bits; and the Git
 	/// repositories in it, as your Git describes them: their remotes, with no credential,
 	/// branch, and commit if pinned. New files need no adding first, and a file gone from
-	/// one path and found with the same content at another moved. Every version is kept.
-	/// What changed elsewhere since the copy was written is refused, unless --force records
-	/// it on top. A new file is secret if its name is one such as `.env` or a private
+	/// one path and found with the same content at another moved. Every version is kept. A
+	/// path to which a pull would bring something is refused until you pull, and one with a
+	/// conflict until you settle it with nib resolve. A new file is secret if its name is one such as `.env` or a private
 	/// key's, or a `.nibsecret` file names it, in Git's syntax for `.gitignore`: it is
 	/// sealed for the secrets, whose passphrase this asks for, and stays secret for good.
 	/// With --pin or --unpin, it records only that.
@@ -50,8 +51,8 @@ pub enum TreeCommand {
 		/// The revision's message.
 		#[arg(short, long)]
 		message: Option<String>,
-		/// Records on top what changed elsewhere since the copy was written, which history
-		/// keeps, and copies edited from a version this device does not know.
+		/// Records copies edited from a version this device does not know, as after its index
+		/// was lost, and the deletion of every file of a copy that holds none.
 		#[arg(long)]
 		force: bool,
 		/// Takes in this new file as a secret file, though no name or .nibsecret makes it
@@ -216,30 +217,31 @@ pub enum TreeCommand {
 		/// The revision, by its ID or the start of it.
 		revision: String,
 	},
-	/// Brings the copy here to the tree as your other devices left it.
+	/// Settles a conflict that a pull or a revert left in the copy here.
 	///
-	/// It brings what has reached this device: writes new versions, moves, additions and
-	/// deletions, and merges your edits with newer versions. Where versions compete, as
-	/// when two devices committed one file apart, text is merged three ways, with Git's
-	/// conflict markers where edits clash, and anything else stays as it is, with the other
-	/// version beside it as NAME.conflict-DEVICE. A file edited here and deleted elsewhere
-	/// stays. Nothing is recorded: committing what it wrote settles what competed. A commit
-	/// in several parts waits until all its parts have arrived. The Git repositories that
-	/// this copy lacks are listed, with where they come from, and cloned with your Git once
-	/// you agree. Secret files are written with the secrets unlocked, readable only by you;
-	/// a secret file moved elsewhere, and a .nibsecret that lost lines, are written once
-	/// you agree. nib pull syncs first.
-	#[command(visible_alias = "up")]
-	Update {
-		/// Writes what parts have arrived of a commit whose other parts have not.
-		#[arg(long)]
-		partial: bool,
-		/// Clones the Git repositories added elsewhere without asking.
-		#[arg(long, conflicts_with = "no_clone")]
-		clone: bool,
-		/// Clones no Git repository, and lists those it would.
-		#[arg(long)]
-		no_clone: bool,
+	/// It takes the file at the path given, or the conflicts in the folder, as your copy
+	/// holds it now, deleted if it is not there; or with --mine or --theirs, writes your side
+	/// or the other one into the copy, with what merged cleanly of both. --theirs-as keeps
+	/// yours and writes the other side under another name, as a new file. A file that still
+	/// holds conflict markers is refused, unless --force. It records nothing: where values
+	/// of the tree clashed, as when devices committed apart, the next commit records what
+	/// the copy holds, whatever that is, and settles them for every device.
+	Resolve {
+		/// The files and folders.
+		#[arg(required = true)]
+		paths: Vec<PathBuf>,
+		/// Your side.
+		#[arg(long, conflicts_with_all = ["theirs", "theirs_as"])]
+		mine: bool,
+		/// The other side.
+		#[arg(long, conflicts_with = "theirs_as")]
+		theirs: bool,
+		/// Your side at the path, and the other side under this name.
+		#[arg(long, value_name = "NAME")]
+		theirs_as: Option<PathBuf>,
+		/// Takes a file that still holds conflict markers as it is.
+		#[arg(short, long, conflicts_with_all = ["mine", "theirs", "theirs_as"])]
+		force: bool,
 	},
 	/// Writes a tree into a folder, as it is or as it was.
 	///
@@ -250,7 +252,7 @@ pub enum TreeCommand {
 	///
 	/// A copy goes into a folder that holds files too, and replaces none of them: a file that
 	/// holds the tree's version counts as written, one that holds an older version is brought
-	/// up to date by nib update, and one that holds anything else stays, as an edit, which
+	/// up to date by nib pull, and one that holds anything else stays, as an edit, which
 	/// nib commit records and nib restore replaces with the tree's version. The Git
 	/// repositories there stay as they are, and what the tree does not have, the next commit
 	/// takes in, unless a `.nibignore` file leaves it out.
@@ -398,7 +400,7 @@ fn clones_text(clones: &[(ToClone, Cloning)], output: &mut dyn Write) -> Result<
 			Cloning::Cloned => writeln!(output, "cloned    {path}, {from}")?,
 			Cloning::NotAgreed => writeln!(
 				output,
-				"to clone  {path}, {from}: nib update --clone clones it"
+				"to clone  {path}, {from}: nib pull --clone clones it"
 			)?,
 			Cloning::Refused(why) => writeln!(output, "not cloned {path}: {}", shown(why))?,
 			Cloning::Failed(why) => writeln!(output, "could not clone {path}: {}", shown(why))?,
@@ -507,6 +509,9 @@ pub(crate) fn tree_command<E: Environment>(
 		}
 		TreeCommand::Rm { paths, force, .. } => {
 			rm_command(library, (paths, *force), json, environment, output)
+		}
+		resolve @ TreeCommand::Resolve { .. } => {
+			resolve_command(library, resolve, json, (environment, timings), output)
 		}
 		read @ (TreeCommand::Log { .. } | TreeCommand::Diff { .. } | TreeCommand::Blame { .. }) => {
 			read_command(library, read, json, (environment, timings), output)
@@ -701,7 +706,7 @@ pub(crate) fn status_command<E: Environment>(
 	status_output((&status, &repositories), json, output)
 }
 
-/// Runs what `nib update` does, as `nib pull` does once it synced.
+/// Rebases the copy of the tree here on the tree, as `nib pull` does once it synced.
 pub(crate) fn update_here<E: Environment>(
 	library: &mut Library,
 	(partial, clone, no_clone): (bool, bool, bool),
@@ -830,9 +835,9 @@ fn commit_command<E: Environment>(
 	committed_output((&committed, &purged), json, output)
 }
 
-/// Runs `nib update`: brings the copy here to the tree, the secrets unlocked if a
-/// person is there to type their passphrase, and writes what it held back once the person
-/// agrees; then clones the Git repositories the copy lacks.
+/// Rebases the copy here on the tree, the secrets unlocked if a person is there to type
+/// their passphrase, and writes what it held back once the person agrees; then clones the
+/// Git repositories the copy lacks.
 fn update_command<E: Environment>(
 	library: &mut Library,
 	(partial, cloning): (bool, Option<bool>),
@@ -1123,14 +1128,6 @@ fn back_command<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	match command {
-		TreeCommand::Update {
-			partial,
-			clone,
-			no_clone,
-		} => {
-			let update = (*partial, clone_choice(*clone, *no_clone));
-			update_command(library, update, json, (environment, timings), output)
-		}
 		TreeCommand::Restore { path, at, as_of } => {
 			let (tree, root) = tree_here(library, environment)?;
 			secrets_if_asked(library, tree.id, (environment, timings))?;
@@ -1278,7 +1275,7 @@ fn held_text(written: &Written, output: &mut dyn Write) -> Result<(), CliError> 
 	for path in &written.older {
 		writeln!(
 			output,
-			"older     {}: an older version, which nib update brings up to date",
+			"older     {}: an older version, which nib pull brings up to date",
 			shown(path)
 		)?;
 	}
@@ -1328,8 +1325,8 @@ fn merge_updates(first: &mut Updated, then: Updated) {
 	first.deleted.extend(then.deleted);
 	first.merged.extend(then.merged);
 	first.conflicts.extend(then.conflicts);
+	first.unsettled = then.unsettled;
 	first.kept = then.kept;
-	first.contested = then.contested;
 	first.skipped = then.skipped;
 	first.waiting = then.waiting;
 	first.held = then.held;
@@ -1345,6 +1342,129 @@ fn merge_updates(first: &mut Updated, then: Updated) {
 	}
 	first.moved.sort();
 	first.moved.dedup();
+}
+
+/// The conflicts of a tree's copy, in JSON.
+fn conflicts_json(conflicts: &[TreeConflict]) -> Vec<serde_json::Value> {
+	conflicts
+		.iter()
+		.map(|conflict| {
+			let clashes: Vec<&str> = conflict
+				.clashes
+				.iter()
+				.map(|clash| clash_name(*clash))
+				.collect();
+			json!({
+				"path": conflict.path,
+				"clashes": clashes,
+				"settled": conflict.settled,
+			})
+		})
+		.collect()
+}
+
+/// Prints the conflicts of a tree's copy: those to settle, and those settled to commit.
+fn conflicts_text(conflicts: &[TreeConflict], output: &mut dyn Write) -> Result<(), CliError> {
+	for conflict in conflicts {
+		let clashes: Vec<&str> = conflict
+			.clashes
+			.iter()
+			.map(|clash| clash_name(*clash))
+			.collect();
+		if conflict.settled {
+			writeln!(
+				output,
+				"settled   {}, which a commit records",
+				shown(&conflict.path)
+			)?;
+		} else {
+			writeln!(
+				output,
+				"conflict  {}, {}: nib resolve settles it",
+				shown(&conflict.path),
+				clashes.join(", ")
+			)?;
+		}
+	}
+	Ok(())
+}
+
+/// How a clash of a tree's copy is named.
+const fn clash_name(clash: TreeClash) -> &'static str {
+	match clash {
+		TreeClash::Content => "content",
+		TreeClash::Deletion => "deleted on one side",
+		TreeClash::Path => "moved apart",
+		TreeClash::Files => "added apart",
+		TreeClash::Revert => "reverted",
+	}
+}
+
+/// Runs `nib resolve`: settles the conflicts at the paths given, as the copy holds them, or
+/// by writing the side chosen.
+fn resolve_command<E: Environment>(
+	library: &mut Library,
+	command: &TreeCommand,
+	json: bool,
+	(environment, timings): (&mut E, &mut Timings),
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let TreeCommand::Resolve {
+		paths,
+		mine,
+		theirs,
+		theirs_as,
+		force,
+	} = command
+	else {
+		return Ok(());
+	};
+	let (tree, root) = tree_here(library, environment)?;
+	let theirs_as = match theirs_as {
+		Some(name) => Some(nibkeep_node::tree_path_at(
+			&root,
+			&absolute(name, environment)?,
+		)?),
+		None => None,
+	};
+	let how = match (*mine, *theirs, &theirs_as) {
+		(true, _, _) => Resolution::Mine,
+		(_, true, _) => Resolution::Theirs,
+		(_, _, Some(name)) => Resolution::TheirsAs(name),
+		_ => Resolution::Copy { force: *force },
+	};
+	let space = library.default_space();
+	let mut settled = Vec::new();
+	let mut to_commit = Vec::new();
+	for path in paths {
+		let path = nibkeep_node::tree_path_at(&root, &absolute(path, environment)?)?;
+		let resolved = match library.resolve_in_tree(space, tree.id, &path, how) {
+			Err(NodeError::SecretsLocked) => {
+				secrets_for(library, (environment, timings), NodeError::SecretsLocked)?;
+				library.resolve_in_tree(space, tree.id, &path, how)?
+			}
+			resolved => resolved?,
+		};
+		settled.extend(resolved.settled);
+		to_commit.extend(resolved.to_commit);
+	}
+	if json {
+		return print_json(
+			&json!({ "settled": settled, "to_commit": to_commit }),
+			output,
+		);
+	}
+	for path in &settled {
+		writeln!(output, "settled   {}", shown(path))?;
+	}
+	if !to_commit.is_empty() {
+		writeln!(
+			output,
+			"Nothing is recorded: nib commit records {}, for every device.",
+			if to_commit.len() == 1 { "it" } else { "them" }
+		)?;
+	}
+	Ok(())
 }
 
 /// Prints the secret files not written, as this device cannot read them.
@@ -1675,7 +1795,7 @@ fn status_output(
 				"root": status.root.display().to_string(),
 				"changes": changes_json(&status.changes),
 				"behind": status.behind,
-				"competing": status.competing,
+				"conflicts": conflicts_json(&status.conflicts),
 				"skipped": skipped,
 				"cut_short": cut_short,
 				"secret": status.secret,
@@ -1721,13 +1841,7 @@ fn status_output(
 			shown(path)
 		)?;
 	}
-	for path in &status.competing {
-		writeln!(
-			output,
-			"competing {}, which devices changed apart",
-			shown(path)
-		)?;
-	}
+	conflicts_text(&status.conflicts, output)?;
 	for (path, why) in &status.skipped {
 		writeln!(output, "skipped   {}: {}", shown(path), shown(why))?;
 	}
@@ -2246,7 +2360,7 @@ fn updated_output(
 				"deleted": updated.deleted,
 				"merged": updated.merged,
 				"conflicts": updated.conflicts,
-				"contested": updated.contested,
+				"unsettled": updated.unsettled,
 				"kept": with_why(&updated.kept),
 				"skipped": with_why(&updated.skipped),
 				"waiting": waiting,
@@ -2258,7 +2372,7 @@ fn updated_output(
 		);
 	}
 	let nothing = updated.written.is_empty()
-		&& updated.contested.is_empty()
+		&& updated.unsettled.is_empty()
 		&& updated.moved.is_empty()
 		&& updated.deleted.is_empty()
 		&& updated.merged.is_empty()
@@ -2284,15 +2398,15 @@ fn updated_output(
 	}
 
 	for path in &updated.merged {
-		writeln!(output, "merged    {}, to commit", shown(path))?;
+		writeln!(output, "merged    {}", shown(path))?;
 	}
 	for path in &updated.conflicts {
-		writeln!(output, "conflict  {}", shown(path))?;
+		writeln!(output, "conflict  {}: nib resolve settles it", shown(path))?;
 	}
-	for path in &updated.contested {
+	for path in &updated.unsettled {
 		writeln!(
 			output,
-			"competing {}: deleted on one device while changed on another; a commit keeps it, unless it is deleted first",
+			"unsettled {}, left as it is: nib resolve settles it",
 			shown(path)
 		)?;
 	}

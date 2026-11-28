@@ -299,10 +299,43 @@ pub enum NodeError {
 	/// Paths of a tree that changed in the copy and in the tree since the copy was written,
 	/// as by another device.
 	#[error(
-		"the tree changed elsewhere at {} since this copy was written; update the copy first, or commit with force to record these on top",
+		"the tree changed elsewhere at {} since this copy was written; pull first",
 		.0.join(", ")
 	)]
 	TreeStale(Vec<String>),
+	/// Paths of a tree whose conflicts wait for the person, which no commit records until
+	/// they are settled.
+	#[error(
+		"{} {} in conflict; settle {} first",
+		.0.join(", "),
+		if .0.len() == 1 { "is" } else { "are" },
+		if .0.len() == 1 { "it" } else { "them" }
+	)]
+	TreeUnsettled(Vec<String>),
+	/// A path of a tree to settle where its copy has no conflict.
+	#[error("{0} has no conflict to settle")]
+	NothingToSettle(String),
+	/// A path of a tree to settle as its copy has it, which still holds conflict markers.
+	#[error("{0} still holds conflict markers")]
+	MarkersLeft(String),
+	/// A folder, or a path with several conflicts, where one conflict's other side is to go
+	/// under a name of its own.
+	#[error("the other side goes under a name of its own for one file in conflict, not all at {0}")]
+	OneConflictOnly(String),
+	/// A side of a conflict of a tree's copy whose content a purge took.
+	#[error("what the sides of the conflict at {0} held was purged; settle it as the copy has it")]
+	StagesPurged(String),
+	/// The other side of a conflict of a tree's copy, asked for under a name, where that side
+	/// deleted the file.
+	#[error("the other side deleted {0}, so there is nothing to write")]
+	NothingOfTheirs(String),
+	/// The name under which to write the other side of a conflict of a secret file, where the
+	/// tree's rules would make no secret file.
+	#[error("{0} would not be a secret file, which the other side's content is")]
+	NotASecretName(String),
+	/// A side of a conflict of a tree's copy that could not be written, with why.
+	#[error("{0} could not be written: {1}")]
+	NotWritten(String, String),
 	/// Paths of a tree whose copies were edited from a version this replica does not know,
 	/// as after its index was lost.
 	#[error(

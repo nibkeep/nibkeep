@@ -13,7 +13,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::Value;
 use nibkeep_std::{ON_DEVICE, PATH, ROOT_OF, TREE_ROOT};
@@ -277,14 +277,26 @@ impl Library {
 			Rules::built_in()
 		};
 		for (path, current) in &state.by_path {
-			let Some(version) = &current.version else {
+			// Of what clashes, the first, which an update then brings the rest to.
+			let (heads, version) = if state.clashes(current.entity) {
+				state.first_of(current.entity)
+			} else {
+				(state.all_heads(current.entity), current.version.clone())
+			};
+			let Some(version) = &version else {
 				let why = "its content was purged".to_owned();
 				written.skipped.push((path.clone(), why));
 				continue;
 			};
+			let parts = if Some(version) == current.version.as_ref() {
+				state.parts_of(current.entity)
+			} else {
+				Vec::new()
+			};
 			let taken = if held {
 				let secret = state.is_secret(current.entity);
-				self.take_found(space, place, (path, current.entity, version), read_at)?
+				let taking = (path.as_str(), current.entity, version);
+				self.take_found(space, place, taking, (read_at, &heads))?
 					.unless_secret(!secret && rules.is_secret(path))
 			} else {
 				Taken::Nothing
@@ -306,7 +318,7 @@ impl Library {
 					continue;
 				}
 			}
-			let content = Content::of(version, state.is_secret(current.entity));
+			let content = state.content(version, state.is_secret(current.entity));
 			match self.write_new(space, place, path, &content) {
 				Ok(found) => {
 					written.written.push(path.clone());
@@ -318,6 +330,8 @@ impl Library {
 							size: found.size,
 							modified: found.modified,
 							read_at,
+							heads,
+							parts,
 						},
 					));
 				}
@@ -339,7 +353,7 @@ impl Library {
 		space: SpaceId,
 		place: Place<'_>,
 		(path, entity, version): (&str, EntityId, &Version),
-		read_at: i64,
+		(read_at, heads): (i64, &BTreeSet<StatementId>),
 	) -> Result<Taken, NodeError> {
 		let Located::Here(on_disk) = located(place.root, path, place.apart) else {
 			return Ok(Taken::Nothing);
@@ -368,22 +382,27 @@ impl Library {
 				target: target.clone(),
 			},
 		};
-		let entry = |version: Version, modified: Option<i64>| Entry {
+		let entry = |version: Version, modified: Option<i64>, heads: BTreeSet<StatementId>| Entry {
 			entity,
 			version,
 			size: found.size,
 			modified,
 			read_at,
+			heads,
+			parts: Vec::new(),
 		};
 		if &copy == version {
-			return Ok(Taken::Copy(Kept::Same, entry(copy, found.modified)));
+			let same = entry(copy, found.modified, heads.clone());
+			return Ok(Taken::Copy(Kept::Same, same));
 		}
 		if !same_content(&copy, version)
 			&& let Some(past) = self.past_version(space, entity, &copy)?
 		{
-			return Ok(Taken::Copy(Kept::Older, entry(past, found.modified)));
+			let heads = self.heads_holding(space, entity, (path, &past))?;
+			return Ok(Taken::Copy(Kept::Older, entry(past, found.modified, heads)));
 		}
-		Ok(Taken::Copy(Kept::Differing, entry(version.clone(), None)))
+		let edited = entry(version.clone(), None, heads.clone());
+		Ok(Taken::Copy(Kept::Differing, edited))
 	}
 
 	/// Refuses a folder to write a tree into where a checkout of this device, of any space,
@@ -553,7 +572,7 @@ impl Library {
 		}
 		written.sealed.sort();
 		for (candidate, version, secret, there) in plan {
-			let content = Content::of(&version, secret);
+			let content = then.content(&version, secret);
 			let done = match &there {
 				None => self.write_new(space, place, &candidate, &content).map(drop),
 				Some((found, false)) => self.write_over(space, found, &content),
@@ -761,9 +780,12 @@ impl Library {
 		}
 		// First what is in the way goes, then what moved goes back, then what was deleted
 		// comes back, then edits are undone: the order in which no step meets another's.
-		for (path, added) in &plan.additions {
-			undo_addition(place, (path, added.as_ref()), &mut reverted);
-		}
+		self.undo_additions(
+			space,
+			(place, &index, tree),
+			(&plan, &now, &entries),
+			&mut reverted,
+		)?;
 		let at = undo_moves(place, &plan.moves, &mut reverted);
 		for (path, version) in &plan.deletions {
 			let Some(version) = version else {
@@ -771,31 +793,65 @@ impl Library {
 				reverted.skipped.push((path.clone(), why));
 				continue;
 			};
-			let content = Content::of(version, plan.secret.contains(path));
+			let content = before.content(version, plan.secret.contains(path));
 			match self.write_new(space, place, path, &content) {
 				Ok(_) => reverted.written.push(path.clone()),
 				Err(why) => reverted.skipped.push((path.clone(), why)),
 			}
 		}
-		let short = &revision.to_string()[..8];
 		for (path, versions) in &plan.edits {
 			let secret = plan.secret.contains(path);
+			let entity = now.by_path.get(path).map(|current| current.entity);
+			let heads = entries
+				.get(path)
+				.map_or_default(|entry| entry.heads.clone());
 			let path = at.get(path).unwrap_or(path);
-			if let Some(beside) = self.undo_edit(
+			let Some(entity) = entity else {
+				continue;
+			};
+			let undoing = (path.as_str(), entity, secret, heads);
+			self.undo_edit(
 				space,
-				(place, short),
-				(path, secret),
+				(place, &index, tree),
+				undoing,
 				versions,
 				&mut reverted,
-			) {
-				index.mark(
-					tree,
-					&beside,
-					"NibKeep wrote it, the version from before a reverted revision",
-				)?;
+			)?;
+		}
+		reverted.conflicts.sort();
+		Ok(reverted)
+	}
+
+	/// Undoes a revision's additions of files: deletes their copies, where they are as it left
+	/// them; one that later revisions changed stays, as a conflict.
+	fn undo_additions(
+		&self,
+		space: SpaceId,
+		(place, index, tree): (Place<'_>, &super::index::Index, EntityId),
+		(plan, now, entries): (&Undoing, &TreeState, &BTreeMap<String, Entry>),
+		reverted: &mut Reverted,
+	) -> Result<(), NodeError> {
+		for (path, added) in &plan.additions {
+			let entity = now.by_path.get(path).map(|current| current.entity);
+			let entry = entries.get(path);
+			let row = undo_addition(place, (path, added.as_ref()), reverted);
+			if let (Some(row), Some(entity)) = (row, entity) {
+				let heads = entry.map_or_default(|entry| entry.heads.clone());
+				let piece = |version: &Version| super::branches::Piece::whole(version);
+				let clashed = super::branches::Clashed {
+					base: added.as_ref().map(piece),
+					ours: piece(&row),
+					theirs: piece(&row),
+					marked: None,
+				};
+				let secret = now.is_secret(entity);
+				let undoing = (path.as_str(), entity, secret, heads);
+				let mut conflict = self.revert_conflict(space, undoing, &clashed, &row)?;
+				(conflict.clashes.deletion, conflict.theirs) = (true, None);
+				index.keep_conflict(tree, path, &conflict)?;
 			}
 		}
-		Ok(reverted)
+		Ok(())
 	}
 
 	/// Refuses a folder to write a tree into, before anything is made there: in a folder
@@ -931,28 +987,30 @@ fn undoing(
 }
 
 /// Undoes a revision's addition of a file: deletes its copy, if it is as the revision left
-/// it; one that later revisions changed stays, as a conflict.
+/// it; one that later revisions changed stays, as a conflict, and what it holds is returned.
 fn undo_addition(
 	place: Place<'_>,
 	(path, added): (&String, Option<&Version>),
 	reverted: &mut Reverted,
-) {
+) -> Option<Version> {
 	let on_disk = match located(place.root, path, place.apart) {
 		Located::Here(on_disk) => on_disk,
-		Located::Absent => return,
+		Located::Absent => return None,
 		Located::Unknown(why) => {
 			reverted.skipped.push((path.clone(), why));
-			return;
+			return None;
 		}
 	};
-	let unchanged = look(&on_disk).is_ok_and(|found| {
-		copy_version(&found)
-			.zip(added)
-			.is_some_and(|(holds, added)| same_version(&found, &holds, added))
-	});
+	let found = look(&on_disk).ok();
+	let holds = found.as_ref().and_then(copy_version);
+	let unchanged = found
+		.as_ref()
+		.zip(holds.as_ref())
+		.zip(added)
+		.is_some_and(|((found, holds), added)| same_version(found, holds, added));
 	if !unchanged {
 		reverted.conflicts.push(path.clone());
-		return;
+		return holds;
 	}
 	match fs::remove_file(&on_disk) {
 		Ok(()) => {
@@ -961,6 +1019,7 @@ fn undo_addition(
 		}
 		Err(error) => reverted.skipped.push((path.clone(), error.to_string())),
 	}
+	None
 }
 
 /// Undoes moves, all at once, as [`undo_moves_at`] does them.
@@ -1130,39 +1189,40 @@ pub(super) fn undo_moves_at(
 }
 
 impl Library {
-	/// Undoes a revision's edit of the file whose copy is at `path`: writes its version from
-	/// before, or that version merged three ways with what later revisions changed. Returns
-	/// the path it wrote the version from before at, beside the copy, if the merge could not.
+	/// Undoes a revision's edit of the file `entity` whose copy is at `path`: writes its
+	/// version from before, or that version merged three ways with what later revisions
+	/// changed; where they clash, keeps the conflict in the index, which the person settles
+	/// as any other, with text marked in the copy, and anything else left as it is.
 	fn undo_edit(
 		&self,
 		space: SpaceId,
-		(place, short): (Place<'_>, &str),
-		(path, secret): (&str, bool),
+		(place, index, tree): (Place<'_>, &super::index::Index, EntityId),
+		(path, entity, secret, heads): (&str, EntityId, bool, BTreeSet<StatementId>),
 		(before, after): &(Version, Version),
 		reverted: &mut Reverted,
-	) -> Option<String> {
+	) -> Result<(), NodeError> {
 		if secret && !self.secrets_unlocked(space) {
 			let why = "a secret file, which is written only with the secrets unlocked".to_owned();
 			reverted.skipped.push((path.to_owned(), why));
-			return None;
+			return Ok(());
 		}
 		let on_disk = match located(place.root, path, place.apart) {
 			Located::Here(on_disk) => on_disk,
 			Located::Absent => {
 				let why = "its copy is not here".to_owned();
 				reverted.skipped.push((path.to_owned(), why));
-				return None;
+				return Ok(());
 			}
 			Located::Unknown(why) => {
 				reverted.skipped.push((path.to_owned(), why));
-				return None;
+				return Ok(());
 			}
 		};
 		let found = match look(&on_disk) {
 			Ok(found) => found,
 			Err(why) => {
 				reverted.skipped.push((path.to_owned(), why));
-				return None;
+				return Ok(());
 			}
 		};
 		match self.merge_back(space, &found, (before, after), secret) {
@@ -1173,32 +1233,90 @@ impl Library {
 					Err(why) => reverted.skipped.push((path.to_owned(), why)),
 				}
 			}
-			Ok(Merged::Clashed(content)) => {
-				match self.write_over(space, &found, &content.as_content(secret)) {
-					Ok(()) => reverted.conflicts.push(path.to_owned()),
-					Err(why) => reverted.skipped.push((path.to_owned(), why)),
-				}
-			}
-			Ok(Merged::Beside) => {
-				let beside = format!("{path}.before-{short}");
-				match self.write_new(space, place, &beside, &Content::of(before, secret)) {
-					Ok(_) => {
-						reverted.conflicts.push(path.to_owned());
-						return Some(beside);
+			Ok(Merged::Clashed(clashed, executable)) => {
+				let left = match &clashed.marked {
+					Some(marked) => Version::File {
+						content: nibkeep_base::Hash::of(marked),
+						executable,
+					},
+					None => clashed.ours.version.with_bit(executable),
+				};
+				let undoing = (path, entity, secret, heads);
+				let conflict = self.revert_conflict(space, undoing, &clashed, &left)?;
+				// Kept first, so that no commit takes in its markers, whatever stops the revert.
+				index.keep_conflict(tree, path, &conflict)?;
+				let written = match &clashed.marked {
+					Some(marked) => {
+						let content = Content::bytes(marked, executable, secret);
+						self.write_over(space, &found, &content)
 					}
-					Err(why) => reverted.skipped.push((path.to_owned(), why)),
+					None => Ok(()),
+				};
+				match written {
+					Ok(()) => reverted.conflicts.push(path.to_owned()),
+					Err(why) => {
+						index.forget_conflicts(tree, &[path.to_owned()])?;
+						reverted.skipped.push((path.to_owned(), why));
+					}
 				}
 			}
 			Err(why) => reverted.skipped.push((path.to_owned(), why)),
 		}
-		None
+		Ok(())
+	}
+
+	/// The conflict of undoing a revision at `path`: the version it made as the base, the
+	/// copy as this side, and the version from before as the other.
+	fn revert_conflict(
+		&self,
+		space: SpaceId,
+		(path, entity, secret, heads): (&str, EntityId, bool, BTreeSet<StatementId>),
+		clashed: &super::branches::Clashed,
+		left: &Version,
+	) -> Result<super::index::Unsettled, NodeError> {
+		let bit = super::compare::is_executable(Some(left));
+		let stage = |piece: &super::branches::Piece| {
+			self.stage_of(space, (piece.clone(), path, bit), secret)
+		};
+		let content = |piece: &super::branches::Piece| match piece.version {
+			Version::File { content, .. } => Some(content),
+			Version::Link { .. } => None,
+		};
+		let sources = [
+			clashed.base.as_ref(),
+			Some(&clashed.ours),
+			Some(&clashed.theirs),
+		]
+		.into_iter()
+		.flatten()
+		.filter_map(content)
+		.collect();
+		Ok(super::index::Unsettled {
+			entity,
+			clashes: super::index::Clashes {
+				revert: true,
+				..super::index::Clashes::default()
+			},
+			settled: false,
+			edited: true,
+			in_tree: false,
+			secret,
+			emptied: false,
+			heads: heads.clone(),
+			before: heads,
+			others: Vec::new(),
+			sources,
+			left: Some(left.clone()),
+			base: clashed.base.as_ref().map(stage).transpose()?,
+			ours: Some(stage(&clashed.ours)?),
+			theirs: Some(stage(&clashed.theirs)?),
+		})
 	}
 
 	/// What undoing an edit makes of a copy: the version from before, if the copy holds what
 	/// the revision made; or else that version merged three ways with what the copy holds,
 	/// by lines, and by words where the text is UTF-8, so that text in any encoding stays as
-	/// it is. The executable bit merges
-	/// three ways too: what later revisions set stays.
+	/// it is. The executable bit merges three ways too: what later revisions set stays.
 	fn merge_back(
 		&self,
 		space: SpaceId,
@@ -1206,7 +1324,17 @@ impl Library {
 		(before, after): (&Version, &Version),
 		secret: bool,
 	) -> Result<Merged, String> {
+		use super::branches::{Clashed, Merge, Piece, merge};
 		let holds = copy_version(found).ok_or("it cannot be read")?;
+		let whole = |executable: bool| {
+			let found = Clashed {
+				base: Some(Piece::whole(after)),
+				ours: Piece::whole(&holds),
+				theirs: Piece::whole(before),
+				marked: None,
+			};
+			Merged::Clashed(Box::new(found), executable)
+		};
 		let (
 			Version::File {
 				content: was,
@@ -1224,7 +1352,7 @@ impl Library {
 			} else if same_content(&holds, after) {
 				Merged::Clean(Owned::Version(before.clone()))
 			} else {
-				Merged::Beside
+				whole(false)
 			});
 		};
 		let holds_executable = found.executable.unwrap_or(*became_executable);
@@ -1244,7 +1372,7 @@ impl Library {
 			return Ok(Merged::Clean(Owned::Version(wanted)));
 		}
 		if found.kind != FoundKind::File {
-			return Ok(Merged::Beside);
+			return Ok(whole(executable));
 		}
 		let was_bytes = self.version_bytes(space, was, secret).ok().flatten();
 		let became_bytes = self.version_bytes(space, became, secret).ok().flatten();
@@ -1258,20 +1386,22 @@ impl Library {
 			(was_bytes, became_bytes, read as u64 <= READ_LIMIT)
 		else {
 			// Too large to merge, or a version this device does not hold.
-			return Ok(Merged::Beside);
+			return Ok(whole(executable));
 		};
-		let text = [&was_bytes, &became_bytes, &ours]
-			.iter()
-			.all(|bytes| super::diff::is_text(bytes));
-		if !text {
-			return Ok(Merged::Beside);
-		}
-		Ok(
-			match super::diff::merge_text(&became_bytes, &ours, &was_bytes) {
-				Ok(merged) => Merged::Clean(Owned::Bytes(merged, executable)),
-				Err(clashed) => Merged::Clashed(Owned::Bytes(clashed, executable)),
-			},
-		)
+		let (base, mine, theirs) = (
+			Piece::of_bytes(became_bytes),
+			Piece::of_bytes(ours),
+			Piece::of_bytes(was_bytes),
+		);
+		Ok(match merge(Some(&base), &mine, &theirs) {
+			Merge::Clean(Piece {
+				text: Some(text), ..
+			}) => Merged::Clean(Owned::Bytes(text, executable)),
+			Merge::Clean(piece) => {
+				Merged::Clean(Owned::Version(piece.version.with_bit(executable)))
+			}
+			Merge::Clash(found) => Merged::Clashed(found, executable),
+		})
 	}
 
 	/// Writes `content` at the path `path` of the tree at the place's folder, where nothing
@@ -1493,10 +1623,9 @@ enum Merged {
 	Unchanged,
 	/// What to write, cleanly.
 	Clean(Owned),
-	/// What to write, with Git's conflict markers where edits clash.
-	Clashed(Owned),
-	/// The copy stays as it is, and the version from before goes beside it.
-	Beside,
+	/// A clash, with the executable bit that merged: text gets Git's conflict markers, and
+	/// anything else stays as the copy has it.
+	Clashed(Box<super::branches::Clashed>, bool),
 }
 
 /// Content to write that this module owns.
@@ -1617,7 +1746,7 @@ fn new_file(temporary: &Path, private: bool) -> io::Result<File> {
 	not(unix),
 	expect(clippy::unnecessary_wraps, reason = "it can fail only on Unix")
 )]
-fn set_executable(path: &Path, executable: bool) -> Result<(), String> {
+pub(super) fn set_executable(path: &Path, executable: bool) -> Result<(), String> {
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;

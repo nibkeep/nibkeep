@@ -717,6 +717,7 @@ fn what_nib_lacks_says_what_to_do_instead() {
 		(&["reset", "--hard"][..], "nib restore"),
 		(&["rebase", "main"][..], "no branches"),
 		(&["fetch"][..], "nib sync"),
+		(&["update"][..], "nib pull"),
 	] {
 		let refused = test.nib(command);
 		let Err(error @ CliError::NoSuchCommand { .. }) = refused else {
@@ -1203,17 +1204,17 @@ fn a_tree_is_cloned_into_a_new_folder_at_a_revision() {
 }
 
 #[test]
-fn update_brings_the_copy_to_the_tree_as_it_is() {
+fn pull_without_syncing_brings_the_copy_to_the_tree_as_it_is() {
 	let mut test = with_tree("tree update command");
 	let here = test.here.clone();
 	assert_eq!(
-		test.nib(&["update"]).expect("updates"),
+		test.nib(&["pull", "--no-sync"]).expect("updates"),
 		"The copy here has the tree as it is\n"
 	);
 	// Elsewhere, as with nib edit on another device, a file moves.
 	test.nib(&["edit", "plan.md", "std.tree-path=docs/later.md"])
 		.expect("moves it in the tree");
-	let updated = test.nib(&["up"]).expect("updates");
+	let updated = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert_eq!(updated, "moved     docs/later.md, from docs/plan.md\n");
 	assert!(here.join("docs/later.md").exists());
 	assert_eq!(
@@ -1398,21 +1399,23 @@ fn as_never_cloned(test: &Test) {
 fn update_clones_a_repository_this_copy_lacks_once_the_person_agrees() {
 	let mut test = with_repository("tree git clone");
 	as_never_cloned(&test);
-	let listed = test.nib(&["update", "--no-clone"]).expect("updates");
+	let listed = test
+		.nib(&["pull", "--no-sync", "--no-clone"])
+		.expect("updates");
 	assert!(
 		listed.contains(
 			"to clone  proj, from https://example.invalid/proj.git (origin), recorded by"
 		),
 		"{listed}"
 	);
-	assert!(listed.contains("nib update --clone clones it"), "{listed}");
+	assert!(listed.contains("nib pull --clone clones it"), "{listed}");
 	assert!(!test.here.join("proj").exists());
 	// Asked, the person says no, then yes.
 	test.answers = Some(["n"].into_iter().collect());
-	test.nib(&["update"]).expect("updates");
+	test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert!(!test.here.join("proj").exists());
 	test.answers = Some(["y"].into_iter().collect());
-	let cloned = test.nib(&["update"]).expect("updates");
+	let cloned = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert!(cloned.contains("cloned    proj"), "{cloned}");
 	assert!(
 		test.questions
@@ -1430,7 +1433,7 @@ fn update_clones_a_repository_this_copy_lacks_once_the_person_agrees() {
 	);
 	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "main");
 	// Not listed again.
-	let again = test.nib(&["update"]).expect("updates");
+	let again = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert!(!again.contains("proj"), "{again}");
 }
 
@@ -1441,7 +1444,9 @@ fn a_branch_that_no_remote_has_is_cloned_as_the_remote_s_own() {
 	git(&test, &proj, &["switch", "--quiet", "--create", "feature"]);
 	test.nib(&["commit", "-m", "Feature"]).expect("commits");
 	as_never_cloned(&test);
-	let cloned = test.nib(&["update", "--clone"]).expect("updates");
+	let cloned = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
 	assert!(cloned.contains("cloned    proj"), "{cloned}");
 	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "main");
 }
@@ -1455,7 +1460,9 @@ fn a_clone_that_fails_leaves_nothing_behind() {
 	git(&test, &proj, &["commit", "--quiet", "-m", "Not pushed"]);
 	test.nib(&["commit", "--pin", "proj"]).expect("pins");
 	as_never_cloned(&test);
-	let failed = test.nib(&["update", "--clone"]).expect("updates");
+	let failed = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
 	assert!(failed.contains("could not clone proj"), "{failed}");
 	assert!(!proj.exists());
 }
@@ -1561,13 +1568,13 @@ fn update_asks_before_it_moves_a_secret_file_where_another_device_moved_it() {
 	test.nib(&["init", "--yes"]).expect("starts");
 	test.nib(&["edit", ".env", "std.tree-path=public/env.txt"])
 		.expect("moves it, as another device may");
-	let held = test.nib(&["update"]).expect("updates");
+	let held = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert!(held.contains("held      .env -> public/env.txt"), "{held}");
 	assert!(here.join(".env").exists());
 	// At a terminal, it asks for the secrets, and whether to write the move.
 	test.answers = Some(["y"].into());
 	test.passphrases = ["secrets passphrase"].into();
-	let moved = test.nib(&["update"]).expect("updates");
+	let moved = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert_eq!(test.questions.len(), 1, "{:?}", test.questions);
 	assert!(
 		moved.contains("moved     public/env.txt, from .env"),
