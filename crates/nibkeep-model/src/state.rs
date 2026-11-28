@@ -106,6 +106,8 @@ impl<S: Statements> State<S> {
 				any_entity,
 			} => {
 				self.record(statement, origin)?;
+				self.storage
+					.note_replaced(statement.id, supersedes.iter().copied())?;
 				self.storage.supersede(
 					Scope::named((!any_entity).then_some(statement.entity)),
 					supersedes.iter().copied(),

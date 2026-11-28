@@ -1099,6 +1099,79 @@ fn a_secret_file_deleted_from_its_tree_is_still_the_tree_s() {
 	assert_eq!(in_tree(&library), Some(InTree { tree, path: None }));
 }
 
+#[test]
+fn competing_versions_of_a_secret_file_merge_from_the_version_both_started_from() {
+	let mut rng = TestRng::new("tree secret merge");
+	let name = "tree secret merge";
+	let (_, mut laptop, tree, root) = with_tree(
+		name,
+		&[(
+			".env",
+			"A=1
+keep
+B=2
+keep
+C=3
+",
+		)],
+		&mut rng,
+	);
+	let (_, mut desk) = desk_of(&mut laptop, &format!("{name}, desk"), true, &mut rng);
+	let personal = laptop.personal_space();
+	let on_desk = folder(&format!("{name}, desk copy"));
+	fs::remove_dir(&on_desk).expect("removes");
+	desk.write_tree(
+		personal,
+		tree,
+		&on_desk,
+		TreePoint::Now,
+		now() + 2_000,
+		&mut rng,
+	)
+	.expect("the desk writes its copy");
+	write(
+		&on_desk,
+		".env",
+		"A=10
+keep
+B=2
+keep
+C=3
+",
+	);
+	commit(&mut desk, tree, &Commit::new(None), now() + 3_000, &mut rng);
+	write(
+		&root,
+		".env",
+		"A=1
+keep
+B=2
+keep
+C=30
+",
+	);
+	commit(
+		&mut laptop,
+		tree,
+		&Commit::new(None),
+		now() + 4_000,
+		&mut rng,
+	);
+	synced(&mut laptop, &mut desk, now() + 5_000, (1, 2));
+	let updated = laptop.update_tree(personal, tree, false).expect("updates");
+	nibkeep_testkit::assert_empty!(updated.conflicts);
+	assert_eq!(updated.merged, [".env"]);
+	assert_eq!(
+		read(&root, ".env"),
+		"A=10
+keep
+B=2
+keep
+C=30
+"
+	);
+}
+
 /// What an update of the laptop's copy has to do when a crash cuts it short: the desk moved
 /// the laptop's key to `deploy/keys/server.key`, then gave it a new version. Returns the
 /// laptop and its folder, its tree and copy, and the key's new version.

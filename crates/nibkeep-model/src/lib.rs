@@ -5,6 +5,7 @@
 //! The formats and rules are specified in `docs/spec/model.md`.
 
 pub mod fields;
+mod history;
 mod kinds;
 mod language;
 pub mod migration;
@@ -17,6 +18,7 @@ pub mod storage;
 mod types;
 mod value;
 
+pub use history::{Graph, History};
 pub use kinds::{Decimal, Name, ParseValueError, Quantity};
 pub use language::{Languages, ParseLanguagesError, Tag};
 pub use name::{FieldName, MigrationName, ParseNameError, TypeName};

@@ -2,7 +2,7 @@
 
 use crate::common;
 
-use nibkeep_model::storage::Infallibly;
+use nibkeep_model::storage::{Infallibly, Statements as _};
 use std::collections::BTreeSet;
 
 use crate::common::{DRIFT, Device, field, set, text};
@@ -330,6 +330,74 @@ fn what_a_secret_value_replaced_stays_replaced_for_every_device() {
 	assert!(
 		values(&space.phone, space.login, PASSWORD).is_empty(),
 		"no secret value is shown"
+	);
+}
+
+#[test]
+fn a_secret_value_replaced_what_its_change_retracted_on_every_device() {
+	let mut space = space("history");
+	let first = create_login(&mut space);
+	let wall = start() + 2_000;
+	space.laptop.receive_from(&space.phone, &space.keys, wall);
+	// The phone and the laptop each change the password, before either sees the other's.
+	let phone = set_password(&mut space, "phone", wall);
+	let operation = set(
+		&mut space.rng,
+		&space.laptop.log,
+		space.login,
+		PASSWORD,
+		text("laptop"),
+	);
+	let Operation::Assert { statement, .. } = &operation else {
+		unreachable!("setting asserts");
+	};
+	let laptop = statement.id;
+	space
+		.laptop
+		.commit(&space.keys, vec![operation], wall + 1, &mut space.rng);
+	space
+		.phone
+		.receive_from(&space.laptop, &space.keys, wall + 2_000);
+	space
+		.archive
+		.receive_from(&space.phone, &space.archive_keys, wall + 2_000);
+
+	// Each replaced the first, as every device notes, the archive's too, which cannot read
+	// any of them.
+	for device in [&space.phone, &space.archive] {
+		let storage = device.log.state().storage();
+		assert_eq!(storage.replaced(phone).infallible(), [first]);
+		assert_eq!(storage.replaced(laptop).infallible(), [first]);
+	}
+	let fields = [field(PASSWORD)];
+	let state = space.phone.log.state();
+	let history = state.history(space.login, &fields);
+	assert_eq!(history.bases(&[phone, laptop]).infallible(), [first]);
+}
+
+#[test]
+fn a_secret_value_replaced_the_ordinary_value_it_retracted() {
+	let mut space = space("history-ordinary");
+	space.phone.log.set_secret_fields([]);
+	let ordinary = set(
+		&mut space.rng,
+		&space.phone.log,
+		space.login,
+		PASSWORD,
+		text("old"),
+	);
+	let Operation::Assert { statement, .. } = &ordinary else {
+		unreachable!("setting asserts");
+	};
+	let old = statement.id;
+	space
+		.phone
+		.commit(&space.keys, vec![ordinary], start(), &mut space.rng);
+	space.phone.log.set_secret_fields([field(PASSWORD)]);
+	let new = set_password(&mut space, "new", start() + 1_000);
+	assert_eq!(
+		space.phone.log.state().storage().replaced(new).infallible(),
+		[old]
 	);
 }
 

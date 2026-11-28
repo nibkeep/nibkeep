@@ -186,6 +186,22 @@ where
 	Ok(())
 }
 
+/// Checks that two states note alike what each statement replaced.
+fn same_history<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements<Error = Infallible>,
+	B: Statements<Error = Infallible>,
+{
+	for n in 0..12 {
+		let id = statement_id(n);
+		prop_assert_eq!(
+			one.storage().replaced(id).infallible(),
+			other.storage().replaced(id).infallible()
+		);
+	}
+	Ok(())
+}
+
 proptest! {
 	#[test]
 	fn opened_secrets_answer_as_if_kept_with_the_ordinary_statements(
@@ -237,6 +253,7 @@ proptest! {
 			together.apply(&Operation::assert(secret.clone()), *recorded).infallible();
 		}
 		same_answers(&layered, &together)?;
+		same_history(&layered, &together)?;
 
 		// Forgetting one, and then the rest, leaves what the ordinary statements alone say.
 		if let Some((first, _)) = secrets.first() {
@@ -394,6 +411,7 @@ proptest! {
 			together.apply(operation, *recorded).infallible();
 		}
 		same_answers(&overlay, &together)?;
+		same_history(&overlay, &together)?;
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}

@@ -100,6 +100,13 @@ The arrays of statement IDs are sorted by the bytes of the IDs and have no dupli
 
 A superseded statement stays superseded for good.
 
+**Histories.** The statements that a statement *replaced* are those its assertion superseded. A secret statement replaced what the retractions of its change superseded, as what it supersedes is retracted beside it, its entity sealed with it. Where a change seals several statements of one entity, each replaced all of those.
+
+- The statements of a value form a graph, as a file's commits do in Git: those of the fields that hold it, usually one field, and for a file of a tree its content and link target.
+- Two current statements that build on one statement, by what they replaced or what those replaced, are two branches of the value. They split at the statements that both build on and that no other such statement builds on.
+- A statement of another entity or field is no part of the history. One that a replica does not hold, such as a secret statement it has not opened or a purged one, is passed through to what it replaced.
+- Where two branches split at several statements, as when two devices each merged the same pair, those are merged first, in the order of their IDs. Their merge is the base that the branches merge from, as in Git's recursive merge.
+
 **One entity per change.** Every ordinary change is about one entity ([technical design](../Technical-design.md#62-one-entity-per-change)): its operations name that entity. Three kinds of change hold more: one that governs the space, which is never purged; one that defines types and fields, whose definitions go together; and a purge, which takes the values of every entity it names, as a purge of content takes every value that holds it ([Log](log.md#7-purging-values)). Nothing checks this rule in another replica's changes, as their payloads are sealed. A change about several entities only makes a purge of one of them state the others again ([Log](log.md#7-purging-values)).
 
 NibKeep's own engine saves what a program asks it to write as a change for each entity, in one batch, all or none ([Storage](storage.md#2-the-log-file)). The changes follow the order in which each entity first comes, the definitions first. What a program's assertion replaces of another entity, such as one merged into its own, the engine retracts from that entity in that entity's own change. It splits a retraction of statements of several entities by entity.

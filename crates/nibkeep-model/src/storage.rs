@@ -437,6 +437,28 @@ pub trait Statements {
 		ids: impl IntoIterator<Item = StatementId>,
 		at: Timestamp,
 	) -> Result<(), Self::Error>;
+
+	/// The statements that the statement with this ID replaced, of any entity, whether or not
+	/// they have arrived, ordered by ID: those that [`Statements::note_replaced`] noted, the
+	/// edges of the statements' history ([`History`](crate::History)).
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error>;
+
+	/// Notes that the statement with this ID replaced the statements `replaced`, whether or
+	/// not either has arrived: those its assertion superseded, or those that the change that
+	/// sealed it retracted. Notes add up, whatever order they come in.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be written.
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), Self::Error>;
 }
 
 /// Which of the statements whose IDs an operation names it supersedes.
@@ -507,6 +529,8 @@ pub struct Memory {
 	by_reference: BTreeMap<EntityId, SmallSet<StatementId>>,
 	/// The changes that asserted each statement besides the one it is recorded by.
 	again: BTreeMap<StatementId, BTreeSet<Hash>>,
+	/// The statements that each statement replaced, of those that replaced any.
+	replaced: BTreeMap<StatementId, BTreeSet<StatementId>>,
 }
 
 impl Memory {
@@ -734,6 +758,26 @@ impl Statements for Memory {
 					supersessions.insert(scope, at);
 				}
 			}
+		}
+		Ok(())
+	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Infallible> {
+		Ok(self
+			.replaced
+			.get(&id)
+			.map_or_else(Vec::new, |replaced| replaced.iter().copied().collect()))
+	}
+
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), Infallible> {
+		// Nothing is kept for a note of none, so that the storage does not depend on it.
+		let mut replaced = replaced.into_iter().peekable();
+		if replaced.peek().is_some() {
+			self.replaced.entry(id).or_default().extend(replaced);
 		}
 		Ok(())
 	}
@@ -1087,6 +1131,20 @@ impl<S: Statements> Statements for Layers<S> {
 	) -> Result<(), S::Error> {
 		self.ordinary.supersede(scope, ids, at)
 	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.ordinary.replaced(id)
+	}
+
+	/// Notes it with the ordinary statements, whether or not the statements are secret: the
+	/// notes hold only IDs, which a change's payload and header show alike.
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), S::Error> {
+		self.ordinary.note_replaced(id, replaced)
+	}
 }
 
 /// A storage that reads through to another, `base`, and keeps what is written to it in
@@ -1283,6 +1341,20 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		let Ok(()) = self.top.supersede(scope, ids, at);
 		Ok(())
 	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		let Ok(top) = self.top.replaced(id);
+		Ok(merged(self.base.replaced(id)?, top))
+	}
+
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), S::Error> {
+		let Ok(()) = self.top.note_replaced(id, replaced);
+		Ok(())
+	}
 }
 
 /// A storage as it stood at the end of a millisecond in the past: the statements recorded
@@ -1411,6 +1483,20 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 		_: Scope,
 		_: impl IntoIterator<Item = StatementId>,
 		_: Timestamp,
+	) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	/// What a statement replaced, as noted now: what replaced which does not change with
+	/// time, though a statement asserted again later may have noted more.
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.replaced(id)
+	}
+
+	fn note_replaced(
+		&mut self,
+		_: StatementId,
+		_: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), S::Error> {
 		Ok(())
 	}

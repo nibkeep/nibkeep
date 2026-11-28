@@ -456,8 +456,8 @@ impl Library {
 	}
 
 	/// Blame for the file at `path` of a tree: for each line of its current version, the
-	/// revision and the author that last changed it, through every version it had, whatever
-	/// its path then.
+	/// revision and the author that last changed it, through every version it builds on,
+	/// whatever its path then.
 	///
 	/// # Errors
 	///
@@ -504,51 +504,47 @@ impl Library {
 			return Err(NodeError::SecretsLocked);
 		}
 		let field = if secret { SECRET_CONTENT } else { CONTENT };
+		let shown = match state.own.get(&entity) {
+			Some(Some(super::index::Version::File { content, .. })) => Some(*content),
+			_ => None,
+		};
 		let open = self.space(space)?;
-		// Its versions, in the order they were recorded, each with the change that made it.
-		let versions: Vec<(Hash, Hash, Timestamp)> = open.stored.reading(|stored| {
+		// The version shown, and the versions it builds on, each with the versions it
+		// replaced, and its content, the change that made it and when.
+		let Some((shown, graph, versions)) = open.stored.reading(|stored| {
 			let state = stored.log().state();
 			let storage = state.storage();
-			let mut versions = Vec::new();
+			let mut current = Vec::new();
 			for id in storage.of_field(entity, &field)? {
 				if let Some(recorded) = storage.get(id)?
-					&& let (Value::Blob(content), Some(change)) =
-						(&recorded.statement.value, recorded.change)
+					&& let Value::Blob(content) = &recorded.statement.value
+					&& state.is_current(id)?
 				{
-					versions.push((recorded.at, id, *content, change));
+					current.push((Some(*content) != shown, recorded.at, id));
 				}
 			}
-			versions.sort();
-			Ok::<_, NodeError>(
-				versions
-					.into_iter()
-					.map(|(at, _, content, change)| (content, change, at))
-					.collect(),
-			)
-		})?;
-		let mut lines: Vec<(String, Hash, u64)> = Vec::new();
-		let versions: Vec<(Hash, Hash, u64)> = versions
-			.into_iter()
-			.map(|(content, change, at)| (content, change, at.millis()))
-			.collect();
-		let mut previous: Option<String> = None;
-		for (content, change, at) in versions {
-			let bytes = self
-				.version_bytes(space, &content, secret)?
-				.ok_or_else(|| NodeError::NoCopyHere(path.to_owned()))?;
-			if !super::diff::is_text(&bytes) {
-				return Err(NodeError::NotText(path.to_owned()));
-			}
-			let text = String::from_utf8_lossy(&bytes).into_owned();
-			lines = match &previous {
-				None => split_lines(&text)
-					.into_iter()
-					.map(|line| (line, change, at))
-					.collect(),
-				Some(before) => carried(before, &text, &lines, (change, at)),
+			// The version the tree shows, or of competing ones the last recorded; none of a
+			// file whose content a purge took away.
+			current.sort_by_key(|&(other, at, id)| (other, std::cmp::Reverse((at, id))));
+			let Some(&(_, _, shown)) = current.first() else {
+				return Ok(None);
 			};
-			previous = Some(text);
-		}
+			let fields = [field];
+			let graph = state.history(entity, &fields).graph([shown])?;
+			let mut versions = BTreeMap::new();
+			for &id in graph.keys() {
+				if let Some(recorded) = storage.get(id)?
+					&& let Value::Blob(content) = &recorded.statement.value
+				{
+					versions.insert(id, (*content, recorded.change, recorded.at));
+				}
+			}
+			Ok::<_, NodeError>(Some((shown, graph, versions)))
+		})?
+		else {
+			return Ok(Vec::new());
+		};
+		let lines = self.blame_versions(space, path, secret, (shown, &graph, &versions))?;
 		// A line names the commit that recorded its version, as the part that did names it.
 		let revisions = open.stored.reading(|stored| {
 			let storage = stored.log().state().storage();
@@ -565,28 +561,140 @@ impl Library {
 		})?;
 		let mut authors: BTreeMap<Hash, Option<Author>> = BTreeMap::new();
 		let mut blamed = Vec::with_capacity(lines.len());
-		for (text, change, at) in lines {
-			let author = if let Some(author) = authors.get(&change) {
-				author.clone()
-			} else {
-				let author = open.stored.reading(|stored| {
-					match stored.log().change(ChangeId::from_hash(change))? {
-						Some(header) => self.author_with_key(open, stored, header.author()),
-						None => Ok(None),
-					}
-				})?;
-				authors.insert(change, author.clone());
-				author
+		for (text, (change, at)) in lines {
+			let author = match change {
+				None => None,
+				Some(change) if authors.contains_key(&change) => authors[&change].clone(),
+				Some(change) => {
+					let author = open.stored.reading(|stored| {
+						match stored.log().change(ChangeId::from_hash(change))? {
+							Some(header) => self.author_with_key(open, stored, header.author()),
+							None => Ok(None),
+						}
+					})?;
+					authors.insert(change, author.clone());
+					author
+				}
 			};
 			blamed.push(BlameLine {
 				text,
-				revision: revisions.get(&change).copied(),
+				revision: change.and_then(|change| revisions.get(&change).copied()),
 				author,
-				at,
+				at: at.millis(),
 			});
 		}
 		Ok(blamed)
 	}
+
+	/// The lines of the version `shown` of a file, each with the version that last changed
+	/// it, as `graph` gives the versions it builds on and `versions` their contents, the
+	/// changes that made them and when: each version's lines are carried from the versions
+	/// it replaced, read before it, and a line that several carry takes the earliest of
+	/// what they give, so that a merge names the version each line came from.
+	#[allow(clippy::type_complexity, reason = "what blame read, passed along")]
+	fn blame_versions(
+		&self,
+		space: SpaceId,
+		path: &str,
+		secret: bool,
+		(shown, graph, versions): (
+			StatementId,
+			&nibkeep_model::Graph,
+			&BTreeMap<StatementId, (Hash, Option<Hash>, Timestamp)>,
+		),
+	) -> Result<Vec<(String, Made)>, NodeError> {
+		let made = |id: &StatementId| versions.get(id).map(|&(_, change, at)| (change, at));
+		let order_of = |id: StatementId| (made(&id).map(|(_, at)| at), id);
+		// How many of the versions it replaced each waits for, and which wait for it.
+		let mut parents_left: BTreeMap<StatementId, usize> = BTreeMap::new();
+		let mut children: BTreeMap<StatementId, Vec<StatementId>> = BTreeMap::new();
+		for (&id, parents) in graph {
+			parents_left.insert(id, parents.len());
+			for parent in parents {
+				children.entry(*parent).or_default().push(id);
+			}
+		}
+		// Each version once all it replaced are read, by when it was recorded; then, of a
+		// history that goes round in a circle, as only a faulty replica writes, the rest. A
+		// version's lines are let go once every version that replaced it is read.
+		let mut ready: BTreeSet<(Option<Timestamp>, StatementId)> = parents_left
+			.iter()
+			.filter(|&(_, &left)| left == 0)
+			.map(|(&id, _)| order_of(id))
+			.collect();
+		let mut rest: BTreeSet<(Option<Timestamp>, StatementId)> =
+			graph.keys().map(|&id| order_of(id)).collect();
+		let mut unread_children: BTreeMap<StatementId, usize> = children
+			.iter()
+			.map(|(&id, children)| (id, children.len()))
+			.collect();
+		let mut read: BTreeMap<StatementId, (String, Vec<(String, Made)>)> = BTreeMap::new();
+		while let Some(next) = ready.pop_first().or_else(|| rest.first().copied()) {
+			if !rest.remove(&next) {
+				continue;
+			}
+			let (_, id) = next;
+			let (Some(&(content, change, at)), Some(parents)) = (versions.get(&id), graph.get(&id))
+			else {
+				continue;
+			};
+			let bytes = self
+				.version_bytes(space, &content, secret)?
+				.ok_or_else(|| NodeError::NoCopyHere(path.to_owned()))?;
+			if !super::diff::is_text(&bytes) {
+				return Err(NodeError::NotText(path.to_owned()));
+			}
+			let text = String::from_utf8_lossy(&bytes).into_owned();
+			let mut lines: Vec<(String, Option<Made>)> = split_lines(&text)
+				.into_iter()
+				.map(|line| (line, None))
+				.collect();
+			for parent in parents {
+				let Some((before, blamed)) = read.get(parent) else {
+					continue;
+				};
+				for (line, carried) in lines.iter_mut().zip(carried(before, &text, blamed)) {
+					if let Some(carried) = carried
+						&& line.1.is_none_or(|earlier| order(carried) < order(earlier))
+					{
+						line.1 = Some(carried);
+					}
+				}
+			}
+			let lines = lines
+				.into_iter()
+				.map(|(line, carried)| (line, carried.unwrap_or((change, at))))
+				.collect();
+			for parent in parents {
+				if let Some(left) = unread_children.get_mut(parent) {
+					*left = left.saturating_sub(1);
+					if *left == 0 && *parent != shown {
+						read.remove(parent);
+					}
+				}
+			}
+			for child in children.get(&id).into_iter().flatten() {
+				if let Some(left) = parents_left.get_mut(child) {
+					*left = left.saturating_sub(1);
+					if *left == 0 {
+						ready.insert(order_of(*child));
+					}
+				}
+			}
+			read.insert(id, (text, lines));
+		}
+		Ok(read
+			.remove(&shown)
+			.map_or_else(Vec::new, |(_, lines)| lines))
+	}
+}
+
+/// What made a line: the change that recorded its version, if a change did, and when.
+type Made = (Option<Hash>, Timestamp);
+
+/// The order in which what made a line goes first, of several: the earliest.
+const fn order((change, at): Made) -> (Timestamp, Option<Hash>) {
+	(at, change)
 }
 
 /// What the log lists as one entry: a commit, by its revision, or another change.
@@ -957,41 +1065,25 @@ pub(super) fn split_lines(text: &str) -> Vec<String> {
 	text.lines().map(str::to_owned).collect()
 }
 
-/// The lines of `after`, each with what last changed it: those that `before` held carry
-/// what they had, and the others what made `after`.
-fn carried(
-	before: &str,
-	after: &str,
-	blamed: &[(String, Hash, u64)],
-	made: (Hash, u64),
-) -> Vec<(String, Hash, u64)> {
+/// Of each line of `after`, what made it, if `before`, whose lines `blamed` says what made,
+/// held it already.
+fn carried(before: &str, after: &str, blamed: &[(String, Made)]) -> Vec<Option<Made>> {
 	let patch = diffy::DiffOptions::new()
 		.set_context_len(usize::MAX)
 		.create_patch(before, after);
 	let Some(hunk) = patch.hunks().first() else {
-		return blamed.to_vec();
+		return blamed.iter().map(|(_, made)| Some(*made)).collect();
 	};
 	let mut old = blamed.iter();
 	let mut lines = Vec::new();
 	for line in hunk.lines() {
 		match line {
-			diffy::Line::Context(text) => {
-				let (_, change, at) =
-					old.next()
-						.cloned()
-						.unwrap_or((String::new(), made.0, made.1));
-				lines.push((trimmed(text), change, at));
-			}
+			diffy::Line::Context(_) => lines.push(old.next().map(|(_, made)| *made)),
 			diffy::Line::Delete(_) => {
 				old.next();
 			}
-			diffy::Line::Insert(text) => lines.push((trimmed(text), made.0, made.1)),
+			diffy::Line::Insert(_) => lines.push(None),
 		}
 	}
 	lines
-}
-
-/// A line without its end.
-fn trimmed(line: &str) -> String {
-	line.trim_end_matches(['\n', '\r']).to_owned()
 }

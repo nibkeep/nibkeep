@@ -2874,6 +2874,37 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let applied = self.state.apply_from(operation, origin);
 			self.read(applied)?;
 		}
+		// What a secret statement replaced is retracted beside it, as its entity is sealed
+		// with it: each part's sealed statements replaced what that part retracts.
+		let parts = std::iter::once((&payload.operations, &payload.sealed)).chain(
+			payload
+				.restated
+				.values()
+				.map(|restated| (&restated.operations, &restated.sealed)),
+		);
+		for (operations, sealed) in parts {
+			let retracted: BTreeSet<StatementId> = operations
+				.iter()
+				.filter_map(|operation| match operation {
+					Operation::Retract { statements, .. }
+					| Operation::RetractSecret { statements } => Some(statements),
+					_ => None,
+				})
+				.flatten()
+				.copied()
+				.collect();
+			if retracted.is_empty() {
+				continue;
+			}
+			for &statement in sealed.keys() {
+				self.check_storage()?;
+				let noted = self
+					.state
+					.storage_mut()
+					.note_replaced(statement, retracted.iter().copied());
+				self.read(noted)?;
+			}
+		}
 		Ok(())
 	}
 

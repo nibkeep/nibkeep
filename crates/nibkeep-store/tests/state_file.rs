@@ -235,6 +235,10 @@ where
 		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
 		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
 		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
+		prop_assert_eq!(
+			read(one.storage().replaced(id)),
+			other.storage().replaced(id).infallible()
+		);
 	}
 	Ok(())
 }

@@ -14,9 +14,8 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
-use nibkeep_log::ChangeId;
+use nibkeep_model::Value;
 use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{Operation, Value};
 use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
 
 use super::compare::{same_content, still_competes};
@@ -68,6 +67,17 @@ pub struct Updated {
 	/// The secret files not written, as this replica cannot read them: its secrets are
 	/// locked, or not on this device.
 	pub sealed: Vec<String>,
+}
+
+/// What competing versions of a file merge from.
+enum Base {
+	/// The text of where their histories split.
+	Text(Vec<u8>),
+	/// Where they split, which is no text that this replica reads: a link, a version whose
+	/// content is not here, or a secret one while the secrets are locked.
+	Unread,
+	/// Nothing: they share no version.
+	Nothing,
 }
 
 /// A version to write at a path where a copy may be.
@@ -584,27 +594,32 @@ impl Library {
 	) -> Result<Option<bool>, NodeError> {
 		let path = &arrival.path;
 		let space = here.space;
-		// A newer version builds on the one this copy was written at; competing versions
-		// build on the last one they all superseded.
-		let base = if arrival.competing.is_empty() {
-			arrival.base.clone()
+		let secret = arrival.secret;
+		let written_executable = matches!(
+			arrival.base,
+			Some(Version::File {
+				executable: true,
+				..
+			})
+		);
+		// A newer version builds on the one this copy was written at, with its executable
+		// bit; competing versions build on where their histories split, with the bit this
+		// copy was written with, and on nothing if they share no version.
+		let (base_bytes, base_executable) = if arrival.competing.is_empty() {
+			let bytes = match &arrival.base {
+				Some(Version::File { content, .. }) => {
+					self.version_bytes(space, content, secret)?
+				}
+				Some(Version::Link { .. }) => None,
+				None => Some(Vec::new()),
+			};
+			(bytes, written_executable)
 		} else {
-			// Its content, with the executable bit this copy was written with.
-			let written = matches!(
-				arrival.base,
-				Some(Version::File {
-					executable: true,
-					..
-				})
-			);
-			self.common_base(space, arrival.entity)?
-				.map(|base| match base {
-					Version::File { content, .. } => Version::File {
-						content,
-						executable: written,
-					},
-					link @ Version::Link { .. } => link,
-				})
+			match self.merge_base(space, arrival.entity)? {
+				Base::Text(bytes) => (Some(bytes), written_executable),
+				Base::Unread => (None, written_executable),
+				Base::Nothing => (Some(Vec::new()), false),
+			}
 		};
 		let mut ours = match &found.kind {
 			FoundKind::File => {
@@ -617,12 +632,6 @@ impl Library {
 				(read as u64 <= READ_LIMIT).then_some(bytes)
 			}
 			FoundKind::Link(_) => None,
-		};
-		let secret = arrival.secret;
-		let base_bytes = match &base {
-			Some(Version::File { content, .. }) => self.version_bytes(space, content, secret)?,
-			Some(Version::Link { .. }) => None,
-			None => Some(Vec::new()),
 		};
 		let mut clashed = false;
 		let mut merged_any = false;
@@ -675,7 +684,7 @@ impl Library {
 			}
 		}
 		if merged_any && let Some(bytes) = &ours {
-			let executable = merged_executable(found, base.as_ref(), &arrival.version);
+			let executable = merged_executable(found, base_executable, &arrival.version);
 			let merged = Content::bytes(bytes, executable, secret);
 			if let Err(why) = self.write_over(space, found, &merged) {
 				updated.skipped.push((path.clone(), why));
@@ -861,89 +870,56 @@ impl Library {
 		}
 	}
 
-	/// The version of a file that its competing versions all started from: of the versions
-	/// that each superseded, directly or through the versions before it, the one recorded
-	/// last, as their payloads say.
-	fn common_base(&self, space: SpaceId, entity: EntityId) -> Result<Option<Version>, NodeError> {
+	/// What the competing versions of a file merge from: where their histories split, merged
+	/// first where they split at several versions, as two devices that each merged the same
+	/// pair leave them ([`History::merge_base`](nibkeep_model::History::merge_base)).
+	fn merge_base(&self, space: SpaceId, entity: EntityId) -> Result<Base, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let storage = state.storage();
-		let mut competing = Vec::new();
-		for field in [CONTENT, SECRET_CONTENT, LINK_TARGET] {
-			for id in storage.of_field(entity, &field)? {
+		let fields = [CONTENT, SECRET_CONTENT, LINK_TARGET];
+		let mut heads = Vec::new();
+		for field in &fields {
+			for id in storage.of_field(entity, field)? {
 				if state.is_current(id)? {
-					competing.push(id);
+					heads.push(id);
 				}
 			}
 		}
-		let mut common: Option<BTreeSet<StatementId>> = None;
-		for id in competing {
-			let before = self.superseded_through(space, id)?;
-			common = Some(match common {
-				Some(common) => common.intersection(&before).copied().collect(),
-				None => before,
-			});
-		}
-		let mut last: Option<(nibkeep_time::Timestamp, Version)> = None;
-		for id in common.unwrap_or_default() {
-			let Some(recorded) = storage.get(id)? else {
-				continue;
+		let mut read = |id: StatementId| -> Result<Option<Vec<u8>>, NodeError> {
+			let Some(statement) = state.statement(id)? else {
+				return Ok(None);
 			};
-			let version = match recorded.statement.value.clone() {
-				Value::Blob(content) => Version::File {
-					content,
-					executable: false,
-				},
-				Value::Text(target) => Version::Link { target },
-				_ => continue,
+			let Value::Blob(content) = &statement.value else {
+				return Ok(None);
 			};
-			if last.as_ref().is_none_or(|(at, _)| recorded.at > *at) {
-				last = Some((recorded.at, version));
-			}
-		}
-		Ok(last.map(|(_, version)| version))
-	}
-
-	/// The statements that a statement superseded, directly or through those it superseded
-	/// in turn, as the payloads of their changes say.
-	fn superseded_through(
-		&self,
-		space: SpaceId,
-		statement: StatementId,
-	) -> Result<BTreeSet<StatementId>, NodeError> {
-		let open = self.space(space)?;
-		let log = open.stored.log();
-		let mut seen = BTreeSet::new();
-		let mut waiting = vec![statement];
-		while let Some(id) = waiting.pop() {
-			let change = log
-				.state()
-				.storage()
-				.get(id)?
-				.and_then(|recorded| recorded.change);
-			let Some(change) = change else {
-				continue;
-			};
-			let Some(payload) = log.payload(ChangeId::from_hash(change), &open.keys)? else {
-				continue;
-			};
-			for operation in &payload.operations {
-				if let Operation::Assert {
-					statement,
-					supersedes,
-					..
-				} = operation
-					&& statement.id == id
-				{
-					for before in supersedes {
-						if seen.insert(*before) {
-							waiting.push(*before);
-						}
-					}
+			let secret = statement.field == SECRET_CONTENT;
+			let bytes = self.version_bytes(space, content, secret)?;
+			Ok(bytes.filter(|bytes| super::diff::is_text(bytes)))
+		};
+		// Bases merged into one keep the marks where they clash, as Git's recursive merge does.
+		let mut merge = |base: Option<&Option<Vec<u8>>>,
+		                 ours: Option<Vec<u8>>,
+		                 theirs: Option<Vec<u8>>|
+		 -> Result<Option<Vec<u8>>, NodeError> {
+			let base = base.map_or_else(|| Some(Vec::new()), Clone::clone);
+			Ok(match (base, ours, theirs) {
+				(Some(base), Some(ours), Some(theirs)) => {
+					Some(match diffy::merge_bytes(&base, &ours, &theirs) {
+						Ok(merged) | Err(merged) => merged,
+					})
 				}
-			}
-		}
-		Ok(seen)
+				_ => None,
+			})
+		};
+		let base = state
+			.history(entity, &fields)
+			.merge_base(&heads, &mut read, &mut merge)?;
+		Ok(match base {
+			None => Base::Nothing,
+			Some(None) => Base::Unread,
+			Some(Some(text)) => Base::Text(text),
+		})
 	}
 
 	/// Holds back, until the person agrees, what changed elsewhere that could expose a
@@ -1107,21 +1083,18 @@ fn entry_for(
 	}
 }
 
-/// The executable bit of a merge: the copy's, if this copy changed it from the version both
-/// started from, and else the one that arrived.
-fn merged_executable(found: &Found, base: Option<&Version>, arrived: &Version) -> bool {
-	let is = |version: Option<&Version>| {
-		matches!(
-			version,
-			Some(Version::File {
+/// The executable bit of a merge: the copy's, if this copy changed it from `base`, the bit
+/// of the version both started from, and else the one that arrived.
+fn merged_executable(found: &Found, base: bool, arrived: &Version) -> bool {
+	match found.executable {
+		Some(here) if here != base => here,
+		_ => matches!(
+			arrived,
+			Version::File {
 				executable: true,
 				..
-			})
-		)
-	};
-	match found.executable {
-		Some(here) if here != is(base) => here,
-		_ => is(Some(arrived)),
+			}
+		),
 	}
 }
 

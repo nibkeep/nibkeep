@@ -22,7 +22,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -70,7 +70,9 @@ const CHECKPOINT_PAGES: i64 = 10_000;
 /// it: its entity is the single byte 1, which no entity's 16 bytes are. A change that
 /// asserted a statement besides the one it is recorded by, as two devices that run one
 /// migration at once both do, is noted too, by the statement's ID and the change's
-/// multihash, so that a purge of the statement takes it as well.
+/// multihash, so that a purge of the statement takes it as well. What each statement
+/// replaced is kept by both statements' IDs, as either may not have arrived, or never
+/// arrive here opened, as a secret one.
 const SCHEMA: &str = "
 	CREATE TABLE entities (
 		n INTEGER PRIMARY KEY,
@@ -106,6 +108,11 @@ const SCHEMA: &str = "
 		superseded_millis INTEGER NOT NULL,
 		superseded_counter INTEGER NOT NULL,
 		PRIMARY KEY (id, entity)
+	) WITHOUT ROWID;
+	CREATE TABLE replaced (
+		id BLOB NOT NULL,
+		replaced BLOB NOT NULL,
+		PRIMARY KEY (id, replaced)
 	) WITHOUT ROWID;
 	CREATE TABLE mark (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
@@ -1319,6 +1326,28 @@ impl Statements for StateFile {
 					],
 				)?;
 			}
+		}
+		Ok(())
+	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT replaced FROM replaced WHERE id = ?1 ORDER BY replaced",
+			[id.as_bytes()],
+			|row| statement_id(row, 0),
+		)
+	}
+
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), StoreError> {
+		for before in replaced {
+			self.write(
+				"INSERT OR IGNORE INTO replaced (id, replaced) VALUES (?1, ?2)",
+				params![id.as_bytes(), before.as_bytes()],
+			)?;
 		}
 		Ok(())
 	}

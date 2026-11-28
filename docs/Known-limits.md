@@ -169,7 +169,7 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A search that finds more than a page by words** counts the rest by words alone, as a minimum ([technical design](Technical-design.md#76-search)), but still reads the types of every entity found: on a desktop computer, the first 50 of 1,667 take about 10 ms, 2.5 of them in the index. A count from the index alone would cost less, but would no longer be a minimum.
 - **A tree's status reads the tree's whole state** to tell what changed elsewhere, 0.4 s for 10,000 files on a desktop computer, and `nib log` reads every statement of every file, 0.4 s for 10,000 files committed twice. *Mitigation:* what changed kept by path, updated from incoming changes.
 - **A large tree outgrows SQLite's 32 MiB cache of the state file** (10,000 files committed twice take 41 MB): a program that keeps the library open, as an app does, reads it from the disk again after a large commit, so its status or log takes two to three times as long as in `nib`. *Mitigation:* a larger cache that such a program chooses (the [open question](Technical-design.md#20-open-questions) of memory for caches).
-- **A tree at a revision is replayed** from the payloads of every change it builds on, in the whole space, as no past state is kept: quick for a few thousand changes, slower for many more. **Leaving out a commit not yet whole** replays the whole space too, and **merging competing versions reads their history** back to the version they all superseded. *Mitigation:* a tree's state kept for each revision, as derived data.
+- **A tree at a revision is replayed** from the payloads of every change it builds on, in the whole space, as no past state is kept: quick for a few thousand changes, slower for many more. **Leaving out a commit not yet whole** replays the whole space too. *Mitigation:* a tree's state kept for each revision, as derived data.
 
 ### Writing and locks
 
@@ -222,12 +222,10 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A login entry that another computer's dotfolders brought** shows in the startup settings beside this computer's, under the same name. *Mitigation:* `nibsync` started from an entry whose replica is not on this computer removes the entry and ends.
 - **`nib mcp serve`, on an AI agent's replica, connects as before,** without the sync role.
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
-- **Blame and the log order a file's versions by time,** so of competing versions, blame follows only the later one. *Mitigation:* order them by what each builds on.
 - **Executable bits set apart on two devices are not listed as competing:** the file counts as executable while any of its current bits says so, until a commit sets its bit again. *Mitigation:* the bit among what tells versions apart, so that an update merges it as it merges content.
 - **A copy beside another is named after the device** whose replica made the other version, or `elsewhere`; of two from devices with one name, the second is skipped until the first is gone. *Mitigation:* a short mark of the replica in the name when two devices share one.
 - **Two devices that add one path with the same content still get a copy beside,** which the person deletes. *Mitigation:* an update that finds the same content and bit keeps the file with the smaller ID and deletes the other: an ordinary change, with no new rule.
 - **Two devices that change one repository's record apart,** as with two branches checked out at once, record competing values; a clone takes the one in the statement with the smallest ID until a device records another. *Mitigation:* `nib status` shows the competing values, for the person to choose.
-- **Competing versions of a secret file merge from nothing,** marking every line that differs, as their common version is sought only through ordinary payloads, which name no secret statement. *Mitigation:* with the secrets unlocked, search the sealed statements too.
 
 ## 4. Not built yet
 

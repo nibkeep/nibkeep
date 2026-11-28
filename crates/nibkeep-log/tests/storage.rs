@@ -194,6 +194,27 @@ impl Statements for Failing {
 		let Ok(()) = self.memory.supersede(scope, ids, at);
 		Ok(())
 	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		Ok(self
+			.memory
+			.replaced(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), Self::Error> {
+		// A note of none writes nothing.
+		let replaced: Vec<StatementId> = replaced.into_iter().collect();
+		if !replaced.is_empty() {
+			self.write()?;
+		}
+		let Ok(()) = self.memory.note_replaced(id, replaced);
+		Ok(())
+	}
 }
 
 #[test]

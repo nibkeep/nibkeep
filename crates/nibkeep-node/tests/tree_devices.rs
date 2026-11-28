@@ -1373,6 +1373,156 @@ fn competing_versions_merge_from_the_version_both_started_from() {
 	);
 }
 
+/// Updates the desk's copy, and then the laptop's, with nothing left to settle by hand.
+fn update_both(two: &mut Two) {
+	let personal = two.desk.personal_space();
+	for library in [&mut two.desk, &mut two.laptop] {
+		let updated = library
+			.update_tree(personal, two.tree, false)
+			.expect("updates");
+		nibkeep_testkit::assert_empty!(updated.conflicts);
+	}
+}
+
+#[test]
+fn versions_that_split_where_two_devices_merged_the_same_pair_merge_from_both_merged() {
+	let lines = |first: &str, third: &str, fifth: &str| {
+		format!(
+			"{first}
+k1
+l2
+k2
+{third}
+k3
+l4
+k4
+{fifth}
+"
+		)
+	};
+	let mut two = Two::new(
+		"tree split twice",
+		&[("notes.md", lines("l1", "l3", "l5").as_bytes())],
+	);
+	// Each changes a line apart, and each merges both changes and commits the merge.
+	write(
+		&two.on_laptop,
+		"notes.md",
+		lines("L1", "l3", "l5").as_bytes(),
+	);
+	two.commit_on_laptop("Laptop, first");
+	write(&two.on_desk, "notes.md", lines("l1", "l3", "D5").as_bytes());
+	two.commit_on_desk("Desk, first");
+	two.sync();
+	update_both(&mut two);
+	assert_eq!(read(&two.on_laptop, "notes.md"), lines("L1", "l3", "D5"));
+	two.commit_on_laptop("Laptop, merged");
+	two.commit_on_desk("Desk, merged");
+	// The laptop takes its first change back; the desk changes another line.
+	write(
+		&two.on_laptop,
+		"notes.md",
+		lines("l1", "l3", "D5").as_bytes(),
+	);
+	two.commit_on_laptop("Laptop, taken back");
+	write(&two.on_desk, "notes.md", lines("L1", "D3", "D5").as_bytes());
+	two.commit_on_desk("Desk, second");
+	two.sync();
+	// Where the versions split, at both changes merged, the line taken back was changed on
+	// the laptop alone: it stays taken back, though the desk's change was made last.
+	update_both(&mut two);
+	assert_eq!(read(&two.on_desk, "notes.md"), lines("l1", "D3", "D5"));
+	assert_eq!(read(&two.on_laptop, "notes.md"), lines("l1", "D3", "D5"));
+}
+
+#[test]
+fn blame_follows_each_line_into_the_version_it_came_from_through_a_merge() {
+	let mut two = Two::new(
+		"tree blame merge",
+		&[(
+			"notes.md",
+			b"a
+b
+c
+d
+e
+",
+		)],
+	);
+	let personal = two.laptop.personal_space();
+	let tree = two.tree;
+	let commit_on = |library: &mut Library, at: u64, rng: &mut TestRng| {
+		library
+			.commit_tree(personal, tree, &Commit::new(None), at, rng)
+			.expect("commits")
+			.revision
+			.expect("a revision")
+	};
+	write(
+		&two.on_laptop,
+		"notes.md",
+		b"A
+b
+c
+d
+e
+",
+	);
+	let laptop = commit_on(&mut two.laptop, two.at + 1_000, &mut two.rng);
+	write(
+		&two.on_desk,
+		"notes.md",
+		b"a
+b
+c
+d
+E
+",
+	);
+	let desk = commit_on(&mut two.desk, two.at + 2_000, &mut two.rng);
+	two.at += 2_000;
+	two.sync();
+	two.laptop
+		.update_tree(personal, two.tree, false)
+		.expect("updates");
+	write(
+		&two.on_laptop,
+		"notes.md",
+		b"A
+b
+C
+d
+E
+",
+	);
+	let merged = commit_on(&mut two.laptop, two.at + 1_000, &mut two.rng);
+	let first = two
+		.laptop
+		.tree_log(personal, two.tree, None)
+		.expect("reads")
+		.last()
+		.and_then(|entry| entry.revision)
+		.expect("the first revision");
+	let blame = two
+		.laptop
+		.tree_blame(personal, two.tree, "notes.md")
+		.expect("blames");
+	let lines: Vec<(&str, Option<EntityId>)> = blame
+		.iter()
+		.map(|line| (line.text.as_str(), line.revision))
+		.collect();
+	assert_eq!(
+		lines,
+		[
+			("A", Some(laptop)),
+			("b", Some(first)),
+			("C", Some(merged)),
+			("d", Some(first)),
+			("E", Some(desk)),
+		]
+	);
+}
+
 #[test]
 fn a_device_s_own_commit_cut_short_stays_in_its_copy() {
 	let mut two = Two::new(

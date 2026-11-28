@@ -636,6 +636,18 @@ impl Statements for Opaque {
 	) -> Result<(), Self::Error> {
 		self.0.supersede(scope, ids, at)
 	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		self.0.replaced(id)
+	}
+
+	fn note_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), Self::Error> {
+		self.0.note_replaced(id, replaced)
+	}
 }
 
 #[test]
