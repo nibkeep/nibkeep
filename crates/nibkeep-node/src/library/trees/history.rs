@@ -1068,22 +1068,16 @@ pub(super) fn split_lines(text: &str) -> Vec<String> {
 /// Of each line of `after`, what made it, if `before`, whose lines `blamed` says what made,
 /// held it already.
 fn carried(before: &str, after: &str, blamed: &[(String, Made)]) -> Vec<Option<Made>> {
-	let patch = diffy::DiffOptions::new()
-		.set_context_len(usize::MAX)
-		.create_patch(before, after);
-	let Some(hunk) = patch.hunks().first() else {
-		return blamed.iter().map(|(_, made)| Some(*made)).collect();
-	};
-	let mut old = blamed.iter();
-	let mut lines = Vec::new();
-	for line in hunk.lines() {
-		match line {
-			diffy::Line::Context(_) => lines.push(old.next().map(|(_, made)| *made)),
-			diffy::Line::Delete(_) => {
-				old.next();
-			}
-			diffy::Line::Insert(_) => lines.push(None),
-		}
+	let after_lines = nibkeep_merge::lines(after.as_bytes());
+	let hunks = nibkeep_merge::diff(&nibkeep_merge::lines(before.as_bytes()), &after_lines);
+	let made = |line: usize| blamed.get(line).map(|(_, made)| *made);
+	let mut lines = Vec::with_capacity(after_lines.len());
+	let mut old = 0;
+	for hunk in &hunks {
+		lines.extend((old..hunk.old.start).map(made));
+		lines.extend(hunk.new.clone().map(|_| None));
+		old = hunk.old.end;
 	}
+	lines.extend((old..).take(after_lines.len() - lines.len()).map(made));
 	lines
 }

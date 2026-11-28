@@ -9,13 +9,14 @@ type Target = (&'static str, fn(&[u8]));
 
 #[test]
 fn every_seed_passes() {
-	let targets: [Target; 8] = [
+	let targets: [Target; 9] = [
 		("cbor", nibkeep_fuzz::cbor),
 		("log", nibkeep_fuzz::log),
 		("model", nibkeep_fuzz::model),
 		("keys", nibkeep_fuzz::keys),
 		("crypto", nibkeep_fuzz::crypto),
 		("text", nibkeep_fuzz::text),
+		("merge", nibkeep_fuzz::merge),
 		("encrypted", nibkeep_fuzz::encrypted),
 		("sync", nibkeep_fuzz::sync),
 	];

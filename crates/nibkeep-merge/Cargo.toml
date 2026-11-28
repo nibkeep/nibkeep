@@ -1,0 +1,25 @@
+[package]
+autotests = false
+name = "nibkeep-merge"
+description = "Three-way merges of text by lines, then words, and line diffs, for NibKeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-segmentation = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"

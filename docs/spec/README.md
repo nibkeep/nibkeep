@@ -11,6 +11,7 @@ All the specifications are at version 1 ([the plan](../Plan.md#version-1-of-the-
 | [Cryptography](crypto.md) | Keys, envelopes, passphrases, signatures, and keys sealed to a public key |
 | [Data model](model.md) | Names, values, statements and qualifiers, the operations that change them, and types |
 | [Log](log.md) | Signed, encrypted changes, how they are accepted, history, and ordered lists |
+| [Merging text](merge.md) | How three texts merge, by lines and then by words, what clashes, and conflict markers |
 | [Storage](storage.md) | How a device keeps its spaces on disk |
 | [Key file](keys.md) | How a device keeps its keys at rest, and how they are unlocked |
 | [Identity](identity.md) | Who a library and its spaces belong to, and its replicas |

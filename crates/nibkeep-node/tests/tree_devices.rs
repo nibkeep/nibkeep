@@ -603,6 +603,48 @@ fn an_edit_here_is_merged_with_a_newer_version_from_elsewhere() {
 }
 
 #[test]
+fn edits_of_different_words_on_one_line_merge_and_a_word_edited_twice_is_marked() {
+	let mut two = Two::new(
+		"tree update words",
+		&[
+			("recipe.md", b"Mix flor, milk and two eggs.\n"),
+			("plan.md", b"Run at six.\n"),
+		],
+	);
+	write(
+		&two.on_laptop,
+		"recipe.md",
+		b"Mix flor, milk and two eggs. Serve with jam.\n",
+	);
+	write(&two.on_laptop, "plan.md", b"Run at seven.\n");
+	two.commit_on_laptop("Laptop");
+	two.sync();
+	write(
+		&two.on_desk,
+		"recipe.md",
+		b"Mix flour, milk and two eggs.\n",
+	);
+	write(&two.on_desk, "plan.md", b"Swim at eight.\n");
+	let personal = two.desk.personal_space();
+	let updated = two
+		.desk
+		.update_tree(personal, two.tree, false)
+		.expect("updates");
+	assert_eq!(updated.merged, ["recipe.md"]);
+	assert_eq!(updated.conflicts, ["plan.md"]);
+	assert_eq!(
+		read(&two.on_desk, "recipe.md"),
+		"Mix flour, milk and two eggs. Serve with jam.\n"
+	);
+	// The swim merges; the hour, changed on both, is marked on its line, with the base.
+	assert_eq!(
+		read(&two.on_desk, "plan.md"),
+		"<<<<<<< ours\nSwim at eight.\n||||||| original\nSwim at six.\n=======\nSwim at \
+		 seven.\n>>>>>>> theirs\n"
+	);
+}
+
+#[test]
 fn an_edited_copy_never_loses_its_edits_whatever_its_size_and_time() {
 	let mut two = Two::new(
 		"tree update keeps edits",

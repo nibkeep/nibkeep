@@ -19,6 +19,7 @@ nibkeep-crypto = { path = "../crates/nibkeep-crypto" }
 nibkeep-governance = { path = "../crates/nibkeep-governance" }
 nibkeep-keys = { path = "../crates/nibkeep-keys" }
 nibkeep-log = { path = "../crates/nibkeep-log" }
+nibkeep-merge = { path = "../crates/nibkeep-merge" }
 nibkeep-model = { path = "../crates/nibkeep-model" }
 nibkeep-store = { path = "../crates/nibkeep-store" }
 nibkeep-sync = { path = "../crates/nibkeep-sync" }
@@ -68,6 +69,13 @@ bench = false
 [[bin]]
 name = "text"
 path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merge"
+path = "fuzz_targets/merge.rs"
 test = false
 doc = false
 bench = false

@@ -1,5 +1,6 @@
 //! What the fuzz targets check, for every input: that reading bytes from a disk or another
-//! device never panics, and that what is read writes out again as it reads.
+//! device never panics, and that what is read writes out again as it reads. Merging texts
+//! that other devices wrote never panics either, and keeps the rules of a merge.
 //!
 //! Each function is a fuzz target. A target that reads several kinds of value takes the
 //! first byte of the input to choose one. The tests replay the inputs in `seeds/`, among
@@ -239,6 +240,65 @@ pub fn crypto(data: &[u8]) {
 			}
 		}
 		_ => {}
+	}
+}
+
+/// Texts that other devices wrote, merged three ways: the base, ours and theirs, split at
+/// the bytes 0xFF, which UTF-8 never holds. A merge treats both sides alike, gives the
+/// other side where one side is unchanged, takes a change made alike once, and writes its
+/// clashes between markers; a diff of the sides' lines turns one into the other.
+pub fn merge(data: &[u8]) {
+	use nibkeep_merge::{Labels, Piece};
+
+	let mut texts = data.splitn(3, |&byte| byte == 0xff);
+	let (Some(base), Some(ours), Some(theirs)) = (texts.next(), texts.next(), texts.next()) else {
+		return;
+	};
+	let merged = nibkeep_merge::merge(base, ours, theirs);
+	let swapped = nibkeep_merge::merge(base, theirs, ours);
+	assert_eq!(merged.pieces().len(), swapped.pieces().len());
+	for pair in merged.pieces().iter().zip(swapped.pieces()) {
+		match pair {
+			(Piece::Clean(one), Piece::Clean(other)) => assert!(one == other),
+			(Piece::Clash(one), Piece::Clash(other)) => assert!(
+				one.base == other.base && one.ours == other.theirs && one.theirs == other.ours,
+				"swapping the sides swaps the sides of each clash"
+			),
+			_ => panic!("swapping the sides changes nothing but the clashes"),
+		}
+	}
+	for (one, other, made) in [
+		(ours, base, ours),
+		(base, theirs, theirs),
+		(ours, ours, ours),
+	] {
+		assert_eq!(
+			nibkeep_merge::merge(base, one, other).text().as_deref(),
+			Some(made)
+		);
+	}
+	let labels = Labels {
+		ours: "ours",
+		base: "base",
+		theirs: "theirs",
+	};
+	let marked = merged.marked(&labels);
+	assert_eq!(
+		merged.is_clean(),
+		merged.text().is_some_and(|text| text == marked)
+	);
+	let (old, new) = (nibkeep_merge::lines(ours), nibkeep_merge::lines(theirs));
+	let mut made: Vec<&[u8]> = Vec::new();
+	let mut at = 0;
+	for hunk in nibkeep_merge::diff(&old, &new) {
+		made.extend_from_slice(&old[at..hunk.old.start]);
+		made.extend_from_slice(&new[hunk.new]);
+		at = hunk.old.end;
+	}
+	made.extend_from_slice(&old[at..]);
+	assert!(made == new, "a diff turns one text into the other");
+	if let (Ok(old), Ok(new)) = (std::str::from_utf8(ours), std::str::from_utf8(theirs)) {
+		let _ = nibkeep_merge::unified(old, new, 3, ("a", "b"));
 	}
 }
 

@@ -28,6 +28,7 @@ nibkeep-governance = { path = "crates/nibkeep-governance", version = "0.2.0" }
 nibkeep-import = { path = "crates/nibkeep-import", version = "0.2.0" }
 nibkeep-keys = { path = "crates/nibkeep-keys", version = "0.2.0" }
 nibkeep-log = { path = "crates/nibkeep-log", version = "0.2.0" }
+nibkeep-merge = { path = "crates/nibkeep-merge", version = "0.2.0" }
 nibkeep-model = { path = "crates/nibkeep-model", version = "0.2.0" }
 nibkeep-bonjour = { path = "crates/nibkeep-bonjour", version = "0.2.0" }
 nibkeep-net = { path = "crates/nibkeep-net", version = "0.2.0" }
@@ -57,9 +58,6 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # it on the clipboard.
 ctrlc = { version = "3.5", features = ["termination"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
-# Diffs of trees' files, line by line, and their three-way merges with Git's conflict markers
-# (technical design: trees); no dependencies of its own by default.
-diffy = { version = "0.5.2", default-features = false }
 directories = "6.0"
 # How much space a disk has free, so that receiving blobs never fills it.
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
@@ -114,6 +112,10 @@ sha2 = "0.11"
 # when it is released.
 spake2 = { version = "=0.5.0-pre.0", default-features = false }
 sys-locale = "0.3.2"
+# Unicode's word boundaries (UAX #29), by which merges of text part words where lines clash
+# (technical design: merging text); no dependencies of its own. Its Unicode version is the
+# specification's, which a test of nibkeep-merge checks.
+unicode-segmentation = "1.13.3"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
 unicode-normalization = "0.1.25"

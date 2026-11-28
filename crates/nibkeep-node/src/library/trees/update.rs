@@ -648,7 +648,7 @@ impl Library {
 				_ => None,
 			};
 			if let Some((mine, from, theirs)) = text {
-				match diffy::merge_bytes(&from, &mine, &theirs) {
+				match super::diff::merge_text(&from, &mine, &theirs) {
 					Ok(merged) => ours = Some(merged),
 					Err(marked) => {
 						ours = Some(marked);
@@ -905,7 +905,7 @@ impl Library {
 			let base = base.map_or_else(|| Some(Vec::new()), Clone::clone);
 			Ok(match (base, ours, theirs) {
 				(Some(base), Some(ours), Some(theirs)) => {
-					Some(match diffy::merge_bytes(&base, &ours, &theirs) {
+					Some(match super::diff::merge_text(&base, &ours, &theirs) {
 						Ok(merged) | Err(merged) => merged,
 					})
 				}

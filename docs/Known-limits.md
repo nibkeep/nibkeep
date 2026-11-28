@@ -142,6 +142,7 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 - **Another member's devices count a backup's copies without its name.**
 - **Where groups hold each other, what ends a member's paths through groups also takes in the cycle's changes,** as exact paths cost too much for some shapes; only two admins acting at once make such a cycle. The secrets may then take an unneeded new key, and a key that never had a path may show as removed until it has one.
 - **Empty folders are not kept,** as in Git.
+- **Text files merge by words where their lines clash** ([merging text](Technical-design.md#152-merging-text)), so two edits of one line of code that each work alone may merge into a line that does not, where Git would mark it. `nib update` lists the files it merged, for the person to look over.
 - **Git repositories are read by `nib`,** which runs the person's Git; a program that commits through the engine alone leaves them as they are.
 - **The log, diffs and blame leave Git repositories out,** and a picture of the past clones none.
 - **A repository moved or deleted elsewhere stays where it is here,** with any work in it: an update lists a moved one for the person to move, and leaves a deleted one out of commits until the person deletes or renames it.
@@ -222,6 +223,7 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A login entry that another computer's dotfolders brought** shows in the startup settings beside this computer's, under the same name. *Mitigation:* `nibsync` started from an entry whose replica is not on this computer removes the entry and ends.
 - **`nib mcp serve`, on an AI agent's replica, connects as before,** without the sync role.
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
+- **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. *Mitigation:* limits measured on phones, and raised as far as they allow.
 - **Executable bits set apart on two devices are not listed as competing:** the file counts as executable while any of its current bits says so, until a commit sets its bit again. *Mitigation:* the bit among what tells versions apart, so that an update merges it as it merges content.
 - **A copy beside another is named after the device** whose replica made the other version, or `elsewhere`; of two from devices with one name, the second is skipped until the first is gone. *Mitigation:* a short mark of the replica in the name when two devices share one.
 - **Two devices that add one path with the same content still get a copy beside,** which the person deletes. *Mitigation:* an update that finds the same content and bit keeps the file with the smaller ID and deletes the other: an ordinary change, with no new rule.

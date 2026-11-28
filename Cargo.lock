@@ -1316,15 +1316,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c"
 
 [[package]]
-name = "diffy"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
-dependencies = [
- "hashbrown 0.17.1",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3568,6 +3559,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nibkeep-merge"
+version = "0.2.0"
+dependencies = [
+ "proptest",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "nibkeep-model"
 version = "0.2.0"
 dependencies = [
@@ -3601,7 +3600,6 @@ version = "0.2.0"
 dependencies = [
  "base64ct",
  "blake3",
- "diffy",
  "directories",
  "file-id",
  "fs4",
@@ -3619,6 +3617,7 @@ dependencies = [
  "nibkeep-governance",
  "nibkeep-keys",
  "nibkeep-log",
+ "nibkeep-merge",
  "nibkeep-model",
  "nibkeep-net",
  "nibkeep-std",

@@ -1196,7 +1196,8 @@ impl Library {
 
 	/// What undoing an edit makes of a copy: the version from before, if the copy holds what
 	/// the revision made; or else that version merged three ways with what the copy holds,
-	/// byte by byte, so that text in any encoding stays as it is. The executable bit merges
+	/// by lines, and by words where the text is UTF-8, so that text in any encoding stays as
+	/// it is. The executable bit merges
 	/// three ways too: what later revisions set stays.
 	fn merge_back(
 		&self,
@@ -1265,10 +1266,12 @@ impl Library {
 		if !text {
 			return Ok(Merged::Beside);
 		}
-		Ok(match diffy::merge_bytes(&became_bytes, &ours, &was_bytes) {
-			Ok(merged) => Merged::Clean(Owned::Bytes(merged, executable)),
-			Err(clashed) => Merged::Clashed(Owned::Bytes(clashed, executable)),
-		})
+		Ok(
+			match super::diff::merge_text(&became_bytes, &ours, &was_bytes) {
+				Ok(merged) => Merged::Clean(Owned::Bytes(merged, executable)),
+				Err(clashed) => Merged::Clashed(Owned::Bytes(clashed, executable)),
+			},
+		)
 	}
 
 	/// Writes `content` at the path `path` of the tree at the place's folder, where nothing

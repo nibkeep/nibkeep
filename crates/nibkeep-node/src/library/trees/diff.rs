@@ -280,13 +280,12 @@ impl Library {
 				};
 				let old_text = String::from_utf8_lossy(old_bytes);
 				let new_text = String::from_utf8_lossy(new_bytes);
-				let made = diffy::DiffOptions::new()
-					.set_context_len(shown.context)
-					.set_original_filename(format!("a/{from}"))
-					.set_modified_filename(format!("b/{path}"))
-					.create_patch(&old_text, &new_text)
-					.to_string();
-				Some(made)
+				Some(nibkeep_merge::unified(
+					&old_text,
+					&new_text,
+					shown.context,
+					(&format!("a/{from}"), &format!("b/{path}")),
+				))
 			}
 			_ => None,
 		};
@@ -342,6 +341,20 @@ impl Library {
 /// Whether content is text: its first 8,000 bytes hold no zero byte, as Git decides.
 pub(super) fn is_text(bytes: &[u8]) -> bool {
 	!bytes[..bytes.len().min(TEXT_HEAD)].contains(&0)
+}
+
+/// The names that conflict markers give the three versions of a file.
+const MARKERS: nibkeep_merge::Labels<'static> = nibkeep_merge::Labels {
+	ours: "ours",
+	base: "original",
+	theirs: "theirs",
+};
+
+/// Merges the changes that two versions of a text file made to a third: the merged text,
+/// or, where they clash, the text with Git's conflict markers around the clashes.
+pub(super) fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+	let merged = nibkeep_merge::merge(base, ours, theirs);
+	merged.text().ok_or_else(|| merged.marked(&MARKERS))
 }
 
 #[cfg(test)]

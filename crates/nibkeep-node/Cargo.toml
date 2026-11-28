@@ -17,6 +17,8 @@ nibkeep-crypto = { workspace = true }
 nibkeep-governance = { workspace = true }
 nibkeep-keys = { workspace = true }
 nibkeep-log = { workspace = true }
+# Diffs, blame and three-way merges of trees' files.
+nibkeep-merge = { workspace = true }
 nibkeep-model = { workspace = true }
 nibkeep-net = { workspace = true }
 nibkeep-std = { workspace = true }
@@ -25,8 +27,6 @@ nibkeep-sync = { workspace = true }
 nibkeep-time = { workspace = true }
 base64ct = { workspace = true }
 blake3 = { workspace = true }
-# Diffs, blame and three-way merges of trees' files.
-diffy = { workspace = true }
 fs4 = { workspace = true }
 # The random numbers of the encrypted index of each replica's copies of trees.
 getrandom = { workspace = true }

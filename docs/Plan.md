@@ -32,6 +32,7 @@
 | `nibkeep-time` | Foundations | EDTF dates and ranges, the rules of time travel, hybrid logical clocks for system time | No |
 | `nibkeep-crypto` | Security | Versioned envelopes, keys that can be destroyed, signatures, Argon2id, keys sealed with HPKE and X-Wing, sealed blobs | No |
 | `nibkeep-model` | Data model | Entities, types as data, fields and qualifiers, relationship entities, secret fields, concurrent values, merging and splitting entities | No |
+| `nibkeep-merge` | Data model | Three-way merges of text, by lines and then by words, alike on every replica, and the diffs they are made of ([specification](spec/merge.md)) | No |
 | `nibkeep-log` | Data model | Each space's log of signed, hash-linked changes; applying what `nibkeep-governance` decides counts; history and "as of" queries; ordered lists, and long text later | No |
 | `nibkeep-testkit` | Tests | Repeatable randomness, a clock set by hand, test folders, child processes for crash tests, LazyFS mounts, test pictures | – |
 | `nibkeep-store` | Storage | The log file, the state file and search, the blob store, records of which device holds what | Yes |
@@ -62,7 +63,7 @@ Crates without I/O are plain, synchronous Rust. They are the easiest to test and
 Arrows point from a crate to the crates it uses. Left out of the diagram:
 
 - `nibkeep-testkit`, which the tests of every crate use;
-- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
+- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives` and `nibkeep-merge`, used by `nibkeep-node`; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
 - `nibkeep`, which gives the engine and the crates whose types its API uses, such as IDs, values and dates, one name.
 
 ```mermaid
