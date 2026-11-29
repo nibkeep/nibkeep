@@ -8,6 +8,7 @@
 //!
 //! [technical design: AI agents]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#14-ai-agents
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -15,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
+use nibkeep_base::{EntityId, StatementId};
 use nibkeep_node::{Closed, Library, Network, NetworkOptions, PassphraseParams, SyncedWith};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -104,6 +106,9 @@ pub struct McpServer {
 	changed: Option<u64>,
 	/// The revision that a client of a revision before chose with `initialize`, if one did.
 	before: Option<&'static str>,
+	/// What the AI agent last read of each entity, with `show` or after an `edit`: the
+	/// statements of every value, which an `edit` that names nothing it replaces replaces.
+	read: HashMap<EntityId, Vec<StatementId>>,
 }
 
 impl McpServer {
@@ -153,6 +158,7 @@ impl McpServer {
 			synced: None,
 			changed: None,
 			before: None,
+			read: HashMap::new(),
 		})
 	}
 
@@ -411,28 +417,7 @@ impl McpServer {
 			return (said.to_string(), false);
 		}
 		if tool.name == "sync" {
-			let wait = match arguments.get("wait").map(Value::as_u64) {
-				None => self.wait,
-				Some(Some(seconds)) if seconds <= MAX_WAIT_SECONDS => Duration::from_secs(seconds),
-				Some(_) => {
-					return (
-						format!("wait is a number of seconds, up to {MAX_WAIT_SECONDS}"),
-						true,
-					);
-				}
-			};
-			return match self.sync(wait, environment) {
-				Ok(synced) => {
-					let mut text = Vec::new();
-					let printed = output::synced_with(&synced, true, &mut text);
-					let failed = synced.iter().any(|with| with.synced.is_err());
-					match printed {
-						Ok(()) => (String::from_utf8_lossy(&text).trim().to_owned(), failed),
-						Err(error) => (error.to_string(), true),
-					}
-				}
-				Err(error) => (error.to_string(), true),
-			};
+			return self.sync_tool(arguments, environment);
 		}
 		if own
 			&& self
@@ -442,11 +427,13 @@ impl McpServer {
 			// A sync that finds nobody holds up nothing: the tool works on what the replica has.
 			let _ = self.sync(self.wait, environment);
 		}
+		// A view of the past is no reading of what an edit replaces.
+		let past = arguments.get("as_of").is_some_and(|given| !given.is_null());
 		let arguments = match tool.command_line(arguments) {
 			Ok(arguments) => arguments,
 			Err(message) => return (message, true),
 		};
-		let cli = match Cli::try_parse_from(arguments) {
+		let mut cli = match Cli::try_parse_from(arguments) {
 			Ok(cli) => cli,
 			Err(error) => return (error.to_string().trim().to_owned(), true),
 		};
@@ -472,6 +459,7 @@ impl McpServer {
 				&mut opened
 			}
 		};
+		let edited = replacing_what_was_read(&self.read, library, &mut cli);
 		let mut printed = Vec::new();
 		let ran = library_command(
 			library,
@@ -487,13 +475,78 @@ impl McpServer {
 				if tool.changes && own {
 					self.changed = Some(environment.now());
 				}
+				if matches!(tool.name, "show" | "edit") && !past {
+					self.note_read(&printed);
+				}
 				(String::from_utf8_lossy(&printed).trim().to_owned(), false)
 			}
-			Err(error) => (
-				candidates_named(library, error, environment).to_string(),
-				true,
-			),
+			Err(error) => {
+				// A value removed since the AI agent read it: setting the field again sets it
+				// in place of what it shows, as the error says, settling the removal.
+				if let (CliError::RemovedMeanwhile(_), Some(entity)) = (&error, edited) {
+					self.read.remove(&entity);
+				}
+				(
+					candidates_named(library, error, environment).to_string(),
+					true,
+				)
+			}
 		}
+	}
+
+	/// The `sync` tool on an AI agent's own replica: syncs once, within the seconds that
+	/// `wait` gives or else the server's wait, and returns what it says, and whether that is
+	/// an error.
+	fn sync_tool<E: Environment>(
+		&mut self,
+		arguments: &Map<String, Value>,
+		environment: &mut E,
+	) -> (String, bool) {
+		let wait = match arguments.get("wait").map(Value::as_u64) {
+			None => self.wait,
+			Some(Some(seconds)) if seconds <= MAX_WAIT_SECONDS => Duration::from_secs(seconds),
+			Some(_) => {
+				return (
+					format!("wait is a number of seconds, up to {MAX_WAIT_SECONDS}"),
+					true,
+				);
+			}
+		};
+		match self.sync(wait, environment) {
+			Ok(synced) => {
+				let mut text = Vec::new();
+				let printed = output::synced_with(&synced, true, &mut text);
+				let failed = synced.iter().any(|with| with.synced.is_err());
+				match printed {
+					Ok(()) => (String::from_utf8_lossy(&text).trim().to_owned(), failed),
+					Err(error) => (error.to_string(), true),
+				}
+			}
+			Err(error) => (error.to_string(), true),
+		}
+	}
+
+	/// Keeps the statements of every value of the entity that a `show` or an `edit`
+	/// printed, as what the AI agent read of it.
+	fn note_read(&mut self, printed: &[u8]) {
+		let Ok(shown) = serde_json::from_slice::<Value>(printed) else {
+			return;
+		};
+		let Some(entity) = shown["id"]
+			.as_str()
+			.and_then(|id| id.parse::<EntityId>().ok())
+		else {
+			return;
+		};
+		let statements = shown["fields"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.flat_map(|field| field["values"].as_array().into_iter().flatten())
+			.flat_map(|value| value["statements"].as_array().into_iter().flatten())
+			.filter_map(|statement| statement.as_str()?.parse::<StatementId>().ok())
+			.collect();
+		self.read.insert(entity, statements);
 	}
 
 	/// Syncs once with the user's other replicas that it finds within `wait`.
@@ -519,6 +572,26 @@ impl McpServer {
 		}
 		Ok(synced)
 	}
+}
+
+/// Of an edit that names nothing it replaces, makes it replace what the AI agent last read of
+/// the entity, as `read` holds it, so that what another device wrote since stays, as `nib
+/// edit --replacing` keeps it. Returns the entity an edit edits, if it is found.
+fn replacing_what_was_read(
+	read: &HashMap<EntityId, Vec<StatementId>>,
+	library: &Library,
+	cli: &mut Cli,
+) -> Option<EntityId> {
+	let Command::Edit(edit) = &mut cli.command else {
+		return None;
+	};
+	let (_, entity) = library.locate_or_deleted(&edit.entity).ok()?;
+	if edit.replacing.is_empty()
+		&& let Some(statements) = read.get(&entity)
+	{
+		edit.replacing.clone_from(statements);
+	}
+	Some(entity)
 }
 
 /// Serves `nib mcp` on standard input and output until the input ends.
@@ -1220,9 +1293,10 @@ const TOOLS: [Tool; 13] = [
 		about: None,
 		rules: "First work out whether the person tells of a change in the world (add the new \
 			value, field+=value, with its date) or a correction (set the field, field=value, \
-			which keeps the value's date); when it is not clear, ask. When you set a field, \
-			give replacing the statements of the values you read with show, so that what \
-			another device wrote meanwhile is kept. Add before replacing, delete nothing the \
+			which keeps the value's date); when it is not clear, ask. Setting a field \
+			replaces the values you last read of the entity, with show or an edit, so that \
+			what another device wrote meanwhile is kept; replacing names others. Add before \
+			replacing, delete nothing the \
 			person did not ask to, say what you changed and how to undo it, and ask before \
 			changing many entities.",
 	},

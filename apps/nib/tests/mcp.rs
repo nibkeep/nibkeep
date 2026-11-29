@@ -456,6 +456,85 @@ fn an_edit_that_names_what_it_replaces_keeps_what_came_meanwhile() {
 }
 
 #[test]
+fn an_edit_that_names_nothing_replaces_what_the_ai_agent_last_read() {
+	let mut setup = Setup::new("mcp read");
+	let file = user_passphrase(&setup);
+	let (user, file) = (path(&setup.user).to_owned(), path(&file).to_owned());
+	let library = [
+		"--library",
+		user.as_str(),
+		"--passphrase-file",
+		file.as_str(),
+	];
+	let nib = |test: &mut Test, words: &[&str]| {
+		let mut arguments = library.to_vec();
+		arguments.extend_from_slice(words);
+		test.nib(&arguments).expect("runs");
+	};
+	nib(&mut setup.test, &["mcp", "enable", "--print"]);
+	let mut server = McpServer::open(
+		&cli(&[&library[..], &["mcp", "serve", "--wait", "0"]].concat()),
+		&mut setup.test,
+	)
+	.expect("serves");
+	let test = &mut setup.test;
+	let added = structured(&call(
+		&mut server,
+		test,
+		"new",
+		&json!({
+			"type": "std.book",
+			"values": ["std.title=Leviathan wakes", "std.published=2011"],
+			"language": "en",
+		}),
+	));
+	let id = added["id"].as_str().expect("an ID").to_owned();
+	structured(&call(&mut server, test, "show", &json!({ "entity": id })));
+	// The person corrects the title meanwhile, as another device would.
+	nib(test, &["edit", &id, "std.title=Leviathan Wakes"]);
+	let edited = structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.title=The Leviathan wakes"] }),
+	));
+	// Both edits of what the AI agent read count, merged.
+	assert_eq!(
+		values_of(&edited, "std.title"),
+		[json!("The Leviathan Wakes")]
+	);
+	assert_eq!(statements_of(&edited, "std.title").len(), 2);
+	// What the edit printed is what it read next: setting the title again replaces both.
+	let again = structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.title=Leviathan Wakes"] }),
+	));
+	assert_eq!(statements_of(&again, "std.title").len(), 1, "{again}");
+	// A value the person removed since is not written over unseen; setting it again, as
+	// the refusal says, keeps the AI agent's value over the removal.
+	nib(test, &["edit", &id, "std.published="]);
+	let refused = call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.published=2012"] }),
+	);
+	assert!(
+		error_text(&refused).contains("removed meanwhile"),
+		"{refused}"
+	);
+	let set = structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.published=2012"] }),
+	));
+	assert_eq!(values_of(&set, "std.published").len(), 1, "{set}");
+}
+
+#[test]
 fn a_client_of_the_revision_before_initializes_first() {
 	let mut setup = Setup::new("mcp before");
 	let mut server = setup.server();

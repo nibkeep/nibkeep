@@ -304,7 +304,6 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **`nib mcp enable` tells only Claude Code and Codex,** through their own commands. For Claude Desktop's chats, Cursor, Gemini CLI and the rest, the person pastes the line that `--print` gives.
 - **An AI client's session that is already running sees a library's server only once it starts anew,** as clients load their servers when a session starts.
 - **An AI agent's replica holds the names of all the person's spaces,** as it holds the personal space ([identity](spec/identity.md#8-spaces-of-ones-own)), so a program of the agent's that reads its replica's files can read the names of spaces not chosen for it; NibKeep's own tools name only those the replica holds. *Mitigation:* an AI agent's replica without the personal space, which a later step allows (above).
-- **An AI agent's `edit` that sets a field without `replacing`** replaces what the field shows as it writes, not what the agent read with `show` before: a value that another device wrote in between is replaced unseen. The tool asks for the statements that `show` gave. *Mitigation:* the MCP server keeps what `show` gave the agent of each entity, and an `edit` without `replacing` replaces that.
 - **An AI client is named as it names itself,** so two clients that give one name share a key, and history cannot tell them apart.
 
 ### Plugins
