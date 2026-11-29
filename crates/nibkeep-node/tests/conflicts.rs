@@ -1,11 +1,13 @@
 //! Conflicts: edits of one value made apart merge and show once, those that clash are marked,
 //! listed and seen three ways, a value edited apart from its removal is a conflict, and an
-//! edit that names every edit behind a value settles it.
+//! edit that names every edit behind a value settles it. Secret values merge and conflict as
+//! ordinary ones do.
 
 use crate::common::{library, now, this_day, today};
 use nibkeep_base::{EntityId, StatementId};
+use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldDef, FieldName, TypeDef, TypeName, Value, ValueKind};
-use nibkeep_node::{Edit, Library, Piece, ShownValue};
+use nibkeep_node::{Edit, Library, NewProtection, Piece, ShownValue};
 use nibkeep_testkit::TestRng;
 
 const RECIPE: TypeName = TypeName::from_static("local.recipe");
@@ -22,21 +24,40 @@ fn method() -> FieldName {
 	name("local.method")
 }
 
-/// A library with a recipe whose method is `first`, and the recipe.
-fn with_a_recipe(test: &str, first: &str, rng: &mut TestRng) -> (Library, EntityId) {
+/// The recipe's secret, a text whose values are sealed.
+fn secret() -> FieldName {
+	name("local.secret")
+}
+
+/// A library with a recipe whose `field`, the method or the secret, is `first`, and the
+/// recipe. For the secret, the secrets are set up first, which leaves them unlocked.
+fn with_a_recipe(
+	test: &str,
+	field: &FieldName,
+	first: &str,
+	rng: &mut TestRng,
+) -> (Library, EntityId) {
 	let (_, mut library) = library(test, rng);
 	let personal = library.personal_space();
 	let recipe = TypeDef::new(RECIPE, 1)
 		.with_field(method(), FieldDef::new(ValueKind::Text))
+		.with_field(secret(), FieldDef::new(ValueKind::Text).secret())
 		.with_field(name("local.serves"), FieldDef::new(ValueKind::Integer));
 	library
 		.define_type(personal, &recipe, now(), rng)
 		.expect("defines");
+	if *field == secret() {
+		let protection =
+			NewProtection::Passphrase("tr0ub4dor", PassphraseParams::new(64, 1, 1).expect("valid"));
+		library
+			.set_up_secrets(&protection, now(), rng)
+			.expect("sets up the secrets");
+	}
 	let entity = library
 		.create_entity(
 			personal,
 			&[RECIPE],
-			vec![(method(), text(first))],
+			vec![(field.clone(), text(first))],
 			now(),
 			rng,
 		)
@@ -44,14 +65,14 @@ fn with_a_recipe(test: &str, first: &str, rng: &mut TestRng) -> (Library, Entity
 	(library, entity)
 }
 
-/// The values the method shows.
-fn shown(library: &Library, entity: EntityId) -> Vec<ShownValue> {
+/// The values `field` shows.
+fn shown(library: &Library, entity: EntityId, field: &FieldName) -> Vec<ShownValue> {
 	let personal = library.personal_space();
 	library
 		.entity(personal, entity, this_day())
 		.expect("a space")
 		.expect("the entity")
-		.values(&method())
+		.values(field)
 		.to_vec()
 }
 
@@ -67,23 +88,29 @@ fn changes(library: &Library) -> usize {
 	library.status().expect("reads the status").spaces[0].changes
 }
 
-/// Two edits of the method made apart from `base`: one written while the other's app still
+/// Two edits of `field` made apart from `base`: one written while the other's app still
 /// showed the base, which names it.
-fn edited_apart(test: &str, base: &str, one: &str, other: &str) -> (Library, EntityId, TestRng) {
+fn edited_apart(
+	test: &str,
+	field: &FieldName,
+	base: &str,
+	one: &str,
+	other: &str,
+) -> (Library, EntityId, TestRng) {
 	let mut rng = TestRng::new(test);
-	let (mut library, recipe) = with_a_recipe(test, base, &mut rng);
-	let showing: Vec<StatementId> = shown(&library, recipe)[0].statements.clone();
+	let (mut library, recipe) = with_a_recipe(test, field, base, &mut rng);
+	let showing: Vec<StatementId> = shown(&library, recipe, field)[0].statements.clone();
 	edit(
 		&mut library,
 		recipe,
-		vec![Edit::Set(method(), vec![text(one)])],
+		vec![Edit::Set(field.clone(), vec![text(one)])],
 		&mut rng,
 	);
 	edit(
 		&mut library,
 		recipe,
 		vec![Edit::Replace {
-			field: method(),
+			field: field.clone(),
 			shown: showing,
 			values: vec![text(other)],
 		}],
@@ -94,41 +121,47 @@ fn edited_apart(test: &str, base: &str, one: &str, other: &str) -> (Library, Ent
 
 #[test]
 fn edits_of_one_value_made_apart_merge_and_show_once() {
-	let (library, recipe, _) = edited_apart(
-		"conflicts merge",
-		"Mix flor, milk and two eggs. Fry on a hot pan.",
-		"Mix flour, milk and two eggs. Fry on a hot pan.",
-		"Mix flor, milk and two eggs. Fry on a hot pan. Serve with jam.",
-	);
-	let changes = changes(&library);
-	let values = shown(&library, recipe);
-	assert_eq!(values.len(), 1);
-	let value = &values[0];
-	assert_eq!(
-		value.value,
-		text("Mix flour, milk and two eggs. Fry on a hot pan. Serve with jam.")
-	);
-	assert_eq!(value.statements.len(), 2);
-	assert_eq!(value.statement, value.statements[0]);
-	assert_eq!(value.conflict, None);
-	// Showing the merge writes nothing, and nothing waits for a person.
-	assert_eq!(self::changes(&library), changes);
-	let personal = library.personal_space();
-	assert_eq!(
-		library.conflicts(personal, this_day()).expect("lists"),
-		Vec::new()
-	);
+	// A secret edit retracts what it replaces beside it, which is no removal.
+	for field in [method(), secret()] {
+		let (library, recipe, _) = edited_apart(
+			&format!("conflicts merge {field}"),
+			&field,
+			"Mix flor, milk and two eggs. Fry on a hot pan.",
+			"Mix flour, milk and two eggs. Fry on a hot pan.",
+			"Mix flor, milk and two eggs. Fry on a hot pan. Serve with jam.",
+		);
+		let changes = changes(&library);
+		let values = shown(&library, recipe, &field);
+		assert_eq!(values.len(), 1, "{field}");
+		let value = &values[0];
+		assert_eq!(
+			value.value,
+			text("Mix flour, milk and two eggs. Fry on a hot pan. Serve with jam.")
+		);
+		assert_eq!(value.statements.len(), 2);
+		assert_eq!(value.statement, value.statements[0]);
+		assert_eq!(value.conflict, None, "{field}");
+		// Showing the merge writes nothing, and nothing waits for a person.
+		assert_eq!(self::changes(&library), changes);
+		let personal = library.personal_space();
+		assert_eq!(
+			library.conflicts(personal, this_day()).expect("lists"),
+			Vec::new(),
+			"{field}"
+		);
+	}
 }
 
 #[test]
 fn edits_that_clash_are_marked_listed_and_seen_three_ways() {
 	let (library, recipe, _) = edited_apart(
 		"conflicts clash",
+		&method(),
 		"Mix flor, milk and two eggs.",
 		"Mix flour, milk and three eggs.",
 		"Mix flor, milk and 2 eggs. Serve with jam.",
 	);
-	let value = shown(&library, recipe).remove(0);
+	let value = shown(&library, recipe, &method()).remove(0);
 	let conflict = value.conflict.clone().expect("a conflict");
 	assert!(conflict.clash);
 	nibkeep_testkit::assert_empty!(conflict.removed);
@@ -169,11 +202,12 @@ fn edits_that_clash_are_marked_listed_and_seen_three_ways() {
 fn setting_a_value_settles_its_conflict_even_with_the_side_shown() {
 	let (mut library, recipe, mut rng) = edited_apart(
 		"conflicts set",
+		&method(),
 		"Mix two eggs.",
 		"Mix three eggs.",
 		"Mix 2 eggs.",
 	);
-	let value = shown(&library, recipe).remove(0);
+	let value = shown(&library, recipe, &method()).remove(0);
 	let showing = value.value.clone();
 	edit(
 		&mut library,
@@ -181,7 +215,7 @@ fn setting_a_value_settles_its_conflict_even_with_the_side_shown() {
 		vec![Edit::Set(method(), vec![showing.clone()])],
 		&mut rng,
 	);
-	let values = shown(&library, recipe);
+	let values = shown(&library, recipe, &method());
 	assert_eq!(values.len(), 1);
 	assert_eq!(values[0].value, showing);
 	assert_eq!(values[0].statements.len(), 1);
@@ -190,112 +224,130 @@ fn setting_a_value_settles_its_conflict_even_with_the_side_shown() {
 
 #[test]
 fn an_editor_that_saves_a_merge_unchanged_writes_nothing() {
-	let (mut library, recipe, mut rng) = edited_apart(
-		"conflicts saved unchanged",
-		"one two three",
-		"ONE two three",
-		"one two THREE",
-	);
-	let value = shown(&library, recipe).remove(0);
-	assert_eq!(value.value, text("ONE two THREE"));
-	let before = changes(&library);
-	// The editor names every edit behind the value it showed, which it saves as it was.
-	edit(
-		&mut library,
-		recipe,
-		vec![Edit::Replace {
-			field: method(),
-			shown: value.statements.clone(),
-			values: vec![value.value.clone()],
-		}],
-		&mut rng,
-	);
-	assert_eq!(changes(&library), before);
-	// One that names a single edit leaves the other, which merges with what it wrote.
-	edit(
-		&mut library,
-		recipe,
-		vec![Edit::Replace {
-			field: method(),
-			shown: vec![value.statements[0]],
-			values: vec![text("ONE TWO three")],
-		}],
-		&mut rng,
-	);
-	let values = shown(&library, recipe);
-	assert_eq!(values.len(), 1);
-	assert_eq!(values[0].value, text("ONE TWO THREE"));
-	assert_eq!(values[0].conflict, None);
+	for field in [method(), secret()] {
+		let (mut library, recipe, mut rng) = edited_apart(
+			&format!("conflicts saved unchanged {field}"),
+			&field,
+			"one two three",
+			"ONE two three",
+			"one two THREE",
+		);
+		let value = shown(&library, recipe, &field).remove(0);
+		assert_eq!(value.value, text("ONE two THREE"));
+		assert_eq!(value.conflict, None, "{field}");
+		let before = changes(&library);
+		// The editor names every edit behind the value it showed, which it saves as it was.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: value.statements.clone(),
+				values: vec![value.value.clone()],
+			}],
+			&mut rng,
+		);
+		assert_eq!(changes(&library), before, "{field}");
+		// One that names a single edit leaves the other, which merges with what it wrote.
+		let personal = library.personal_space();
+		let edits = library
+			.conflict(personal, recipe, &field, value.statement, this_day())
+			.expect("reads")
+			.expect("the value")
+			.edits;
+		let first = edits
+			.iter()
+			.find(|side| side.value == Some(text("ONE two three")))
+			.expect("the first edit");
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: vec![first.statement],
+				values: vec![text("ONE TWO three")],
+			}],
+			&mut rng,
+		);
+		let values = shown(&library, recipe, &field);
+		assert_eq!(values.len(), 1);
+		assert_eq!(values[0].value, text("ONE TWO THREE"), "{field}");
+		assert_eq!(values[0].conflict, None, "{field}");
+	}
 }
 
 #[test]
 fn an_edit_made_apart_from_a_removal_is_a_conflict_until_settled() {
-	let mut rng = TestRng::new("conflicts removal");
-	let (mut library, recipe) = with_a_recipe("conflicts removal", "Fry the eggs.", &mut rng);
-	let showing = shown(&library, recipe)[0].statements.clone();
-	// One device edits the method; another, still showing the first, removes it.
-	edit(
-		&mut library,
-		recipe,
-		vec![Edit::Set(method(), vec![text("Boil the eggs.")])],
-		&mut rng,
-	);
-	edit(
-		&mut library,
-		recipe,
-		vec![Edit::Replace {
-			field: method(),
-			shown: showing.clone(),
-			values: Vec::new(),
-		}],
-		&mut rng,
-	);
-	let value = shown(&library, recipe).remove(0);
-	assert_eq!(value.value, text("Boil the eggs."));
-	let conflict = value.conflict.clone().expect("a conflict");
-	assert!(!conflict.clash);
-	assert_eq!(conflict.removed, showing);
-	let personal = library.personal_space();
-	let listed = library.conflicts(personal, this_day()).expect("lists");
-	assert_eq!(listed.len(), 1);
-	assert!(listed[0].removal);
-	let view = library
-		.conflict(personal, recipe, &method(), value.statement, this_day())
-		.expect("reads")
-		.expect("the conflict");
-	assert_eq!(view.removed.len(), 1);
-	assert_eq!(view.removed[0].value, Some(text("Fry the eggs.")));
-	assert!(view.removed[0].author.is_some());
-	// Keeping the edit settles it: a write that knows of the removal.
-	edit(
-		&mut library,
-		recipe,
-		vec![Edit::Settle {
-			field: method(),
-			statements: value.statements.clone(),
-			values: vec![value.value.clone()],
-		}],
-		&mut rng,
-	);
-	let values = shown(&library, recipe);
-	assert_eq!(values.len(), 1);
-	assert_eq!(values[0].value, text("Boil the eggs."));
-	assert_eq!(values[0].conflict, None);
-	assert_eq!(
-		library.conflicts(personal, this_day()).expect("lists"),
-		Vec::new()
-	);
+	for field in [method(), secret()] {
+		let test = format!("conflicts removal {field}");
+		let mut rng = TestRng::new(&test);
+		let (mut library, recipe) = with_a_recipe(&test, &field, "Fry the eggs.", &mut rng);
+		let showing = shown(&library, recipe, &field)[0].statements.clone();
+		// One device edits the value; another, still showing the first, removes it.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Set(field.clone(), vec![text("Boil the eggs.")])],
+			&mut rng,
+		);
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: showing.clone(),
+				values: Vec::new(),
+			}],
+			&mut rng,
+		);
+		let value = shown(&library, recipe, &field).remove(0);
+		assert_eq!(value.value, text("Boil the eggs."));
+		let conflict = value.conflict.clone().expect("a conflict");
+		assert!(!conflict.clash);
+		assert_eq!(conflict.removed, showing, "{field}");
+		let personal = library.personal_space();
+		let listed = library.conflicts(personal, this_day()).expect("lists");
+		assert_eq!(listed.len(), 1);
+		assert!(listed[0].removal);
+		let view = library
+			.conflict(personal, recipe, &field, value.statement, this_day())
+			.expect("reads")
+			.expect("the conflict");
+		assert_eq!(view.removed.len(), 1);
+		assert_eq!(view.removed[0].value, Some(text("Fry the eggs.")));
+		assert!(view.removed[0].author.is_some());
+		// Keeping the edit settles it: a write that knows of the removal.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Settle {
+				field: field.clone(),
+				statements: value.statements.clone(),
+				values: vec![value.value.clone()],
+			}],
+			&mut rng,
+		);
+		let values = shown(&library, recipe, &field);
+		assert_eq!(values.len(), 1);
+		assert_eq!(values[0].value, text("Boil the eggs."));
+		assert_eq!(values[0].conflict, None, "{field}");
+		assert_eq!(
+			library.conflicts(personal, this_day()).expect("lists"),
+			Vec::new()
+		);
+	}
 }
 
 #[test]
 fn settling_without_values_removes_the_value() {
 	let (mut library, recipe, mut rng) = edited_apart(
 		"conflicts settled by removal",
+		&method(),
 		"Mix two eggs.",
 		"Mix three eggs.",
 		"Mix 2 eggs.",
 	);
-	let value = shown(&library, recipe).remove(0);
+	let value = shown(&library, recipe, &method()).remove(0);
 	edit(
 		&mut library,
 		recipe,
@@ -306,13 +358,13 @@ fn settling_without_values_removes_the_value() {
 		}],
 		&mut rng,
 	);
-	nibkeep_testkit::assert_empty!(shown(&library, recipe));
+	nibkeep_testkit::assert_empty!(shown(&library, recipe, &method()));
 }
 
 #[test]
 fn competing_claims_are_listed() {
 	let mut rng = TestRng::new("conflicts competing");
-	let (mut library, recipe) = with_a_recipe("conflicts competing", "Fry.", &mut rng);
+	let (mut library, recipe) = with_a_recipe("conflicts competing", &method(), "Fry.", &mut rng);
 	edit(
 		&mut library,
 		recipe,

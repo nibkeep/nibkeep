@@ -378,6 +378,35 @@ fn a_retraction_in_the_edits_own_change_or_of_another_entity_is_no_removal() {
 }
 
 #[test]
+fn a_retraction_beside_an_edit_made_apart_is_no_removal() {
+	let mut state = State::new();
+	let apply = |state: &mut State, operation: &Operation, n: u8| {
+		state
+			.apply_in(operation, at(u64::from(n)), Some(change(n)))
+			.infallible();
+	};
+	apply(&mut state, &set(1, 1, NOTE, text("one two three"), &[]), 1);
+	// Two secret edits made apart, each retracting what it replaces beside it.
+	for (n, edited) in [(2, "ONE two three"), (3, "one two THREE")] {
+		apply(
+			&mut state,
+			&set(u16::from(n), 1, NOTE, text(edited), &[1]),
+			n,
+		);
+		apply(&mut state, &Operation::retract(entity(1), ids(&[1])), n);
+	}
+	let value = values(&state, NOTE, &one_text()).remove(0);
+	assert_eq!(value.statement.value, text("ONE two THREE"));
+	// Neither change builds on the other's, and neither removed the statement.
+	assert_eq!(unseen(&state, false), Vec::<StatementId>::new());
+	// A change that replaced it only with a statement of another field removed it: a change
+	// that seals statements of several fields has each replace all it retracts.
+	apply(&mut state, &set(4, 1, ITEM, text("Eggs"), &[1]), 4);
+	apply(&mut state, &Operation::retract(entity(1), ids(&[1])), 4);
+	assert_eq!(unseen(&state, false), ids(&[1]));
+}
+
+#[test]
 fn excerpts_merge_as_the_state_does() {
 	let state = recipe(
 		"Mix flour, milk and two eggs. Fry on a hot pan.",

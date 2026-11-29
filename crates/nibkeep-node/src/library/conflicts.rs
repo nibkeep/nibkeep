@@ -188,7 +188,7 @@ impl Library {
 
 	/// The conflict of the value of an entity's field that `statement` is behind, any of its
 	/// edits, seen three ways on `day`; `None` if no current statement of the field is
-	/// `statement`. A value with no conflict shows its one edit and nothing else.
+	/// `statement`. A value with no conflict shows its edits and nothing else.
 	///
 	/// # Errors
 	///

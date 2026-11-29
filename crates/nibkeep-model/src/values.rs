@@ -217,7 +217,9 @@ impl<S: Statements> State<S> {
 	/// either came in no change, one that is not the retraction's. A value edited apart from
 	/// its removal is in conflict with it, until an edit that knows of the removal replaces
 	/// the value, or the value is removed. A retraction that could not supersede the
-	/// statement, as one that names another entity, is passed over.
+	/// statement, as one that names another entity, is passed over, and so is one whose change
+	/// replaced the statement with another of the value's entity and field: that is an edit,
+	/// as a secret edit retracts what it replaces beside it.
 	///
 	/// # Errors
 	///
@@ -227,10 +229,13 @@ impl<S: Statements> State<S> {
 		value: &FieldValue<'_>,
 		builds_on: &mut (impl FnMut(Hash, Hash) -> Result<bool, E> + ?Sized),
 	) -> Result<Vec<StatementId>, E> {
-		let fields = [value.statement.field.clone()];
-		let history = self.history(value.statement.entity, &fields);
+		let (entity, field) = (value.statement.entity, &value.statement.field);
+		let fields = [field.clone()];
+		let history = self.history(entity, &fields);
 		let mut graph = history.graph(value.heads.iter().copied())?;
 		let mut removed = BTreeSet::new();
+		// Read once a retraction is not known of, which is rare.
+		let mut edits = None;
 		for &head in &value.heads {
 			let Some(edit) = self.storage().get(head)? else {
 				continue;
@@ -256,7 +261,19 @@ impl<S: Statements> State<S> {
 						(Some(edit), Some(removal)) => edit == removal || builds_on(edit, removal)?,
 						(edit, removal) => edit == removal,
 					};
-					if !knew {
+					if knew {
+						continue;
+					}
+					if edits.is_none() {
+						edits = Some(self.edits(entity, field)?);
+					}
+					let edited = removal.change.is_some_and(|change| {
+						edits
+							.as_ref()
+							.and_then(|edits| edits.get(&ancestor))
+							.is_some_and(|changes| changes.contains(&change))
+					});
+					if !edited {
 						removed.insert(ancestor);
 						break;
 					}
@@ -264,6 +281,32 @@ impl<S: Statements> State<S> {
 			}
 		}
 		Ok(removed.into_iter().collect())
+	}
+
+	/// The statements that those of an entity's field replaced, each with the changes that
+	/// asserted a statement of the field that replaced it.
+	fn edits(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<BTreeMap<StatementId, BTreeSet<Hash>>, S::Error> {
+		let mut edits: BTreeMap<StatementId, BTreeSet<Hash>> = BTreeMap::new();
+		for id in self.storage().of_field(entity, field)? {
+			let replaced = self.storage().replaced(id)?;
+			if replaced.is_empty() {
+				continue;
+			}
+			let mut changes: BTreeSet<Hash> =
+				self.storage().asserted_again(id)?.into_iter().collect();
+			changes.extend(self.storage().get(id)?.and_then(|recorded| recorded.change));
+			for statement in replaced {
+				edits
+					.entry(statement)
+					.or_default()
+					.extend(changes.iter().copied());
+			}
+		}
+		Ok(edits)
 	}
 }
 
