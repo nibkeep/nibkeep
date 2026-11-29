@@ -185,6 +185,15 @@ pub struct TreeStatus {
 	/// The secret files of the tree that this copy lacks, as this replica cannot read them:
 	/// its secrets are locked, or not on this device.
 	pub sealed: Vec<String>,
+	/// The paths of the tree that the copy holds as they were written or committed, sorted:
+	/// neither changes nor conflicts, and nothing that a commit cannot take.
+	pub clean: Vec<String>,
+	/// What `.nibignore` files leave out of the copy, sorted, as
+	/// [`Library::tree_status_ignored`] lists it, and empty from [`Library::tree_status`]: a
+	/// folder left out whole as one path ending in `/`, and a file as its path. A file that
+	/// the tree holds is never listed, though a `.nibignore` came to name it; a folder left
+	/// out whole is, though the tree holds files in it, which stay among the others.
+	pub ignored: Vec<String>,
 }
 
 /// A conflict at a path of a tree's copy, whose three stages [`Library::tree_stages`] gives,
@@ -892,6 +901,30 @@ impl Library {
 	/// [`NodeError::TreeFolderGone`] if its folder is gone, and an error if the space or the
 	/// index cannot be read.
 	pub fn tree_status(&self, space: SpaceId, tree: EntityId) -> Result<TreeStatus, NodeError> {
+		self.tree_status_in(space, tree, false)
+	}
+
+	/// What [`Library::tree_status`] says, and what `.nibignore` files leave out of the copy,
+	/// which takes a second walk of its folder.
+	///
+	/// # Errors
+	///
+	/// As [`Library::tree_status`].
+	pub fn tree_status_ignored(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+	) -> Result<TreeStatus, NodeError> {
+		self.tree_status_in(space, tree, true)
+	}
+
+	/// What [`Library::tree_status`] says, with what is ignored, if `ignored`.
+	fn tree_status_in(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		ignored: bool,
+	) -> Result<TreeStatus, NodeError> {
 		let _locked = self.lock_trees()?;
 		let root = self.root_here(space, tree)?;
 		let mut index = self.index()?;
@@ -911,6 +944,42 @@ impl Library {
 		if compared.known {
 			index.know(tree)?;
 		}
+		// A file found is clean unless it is a change, a conflict, or what a commit cannot
+		// take: a file the tree does not hold is a new one, a change.
+		let clean = {
+			let changed: BTreeSet<&str> = (compared.pending.iter())
+				.map(|pending| pending.path.as_str())
+				.chain(
+					compared
+						.conflicts
+						.iter()
+						.map(|conflict| conflict.path.as_str()),
+				)
+				.chain(compared.skipped.iter().map(|(path, _)| path.as_str()))
+				.collect();
+			(compared.found.iter())
+				.filter(|path| !changed.contains(path.as_str()))
+				.cloned()
+				.collect()
+		};
+		let ignored = if ignored {
+			let skipped: BTreeSet<&str> = (compared.skipped.iter())
+				.map(|(path, _)| path.as_str())
+				.collect();
+			let taken = |path: &str| {
+				compared.found.contains(path)
+					|| skipped.contains(path)
+					|| state.by_path.contains_key(path)
+			};
+			walk::ignored(
+				&root,
+				(&compared.left_out, &self.apart()),
+				&compared.folders,
+				&taken,
+			)
+		} else {
+			Vec::new()
+		};
 		// What a pull would bring something to: the copies as they are, and edited ones,
 		// whose commits wait for it.
 		let mut behind = compared.behind;
@@ -950,6 +1019,8 @@ impl Library {
 			cut_short: self.cut_short(space, tree)?,
 			read: compared.read,
 			repositories: compared.repositories,
+			clean,
+			ignored,
 		})
 	}
 

@@ -56,21 +56,74 @@ pub(crate) struct Walked {
 	pub(crate) skipped: Vec<(String, String)>,
 	/// The folders that hold Git repositories, by path in the tree.
 	pub(crate) repositories: Vec<String>,
+	/// The folders it went into, by path in the tree, which [`ignored`] does not list.
+	pub(crate) folders: BTreeSet<String>,
 }
 
-/// Reads the folder of a tree at `root`: what its commits may take, left out what the
-/// `.nibignore` files name and what is always left out, the paths `left_out`, which NibKeep
-/// wrote there for other reasons, and the folders `apart`, full paths, such as the library's
-/// own, whatever its name.
-pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
-	let filter_root = root.to_path_buf();
-	let filter_left_out = Arc::new(left_out.clone());
-	let filter_apart = apart.to_vec();
-	let repositories = Arc::new(std::sync::Mutex::new(Vec::new()));
-	let filter_repositories = Arc::clone(&repositories);
-	let entries = WalkBuilder::new(root)
-		// The `.nibignore` files alone: none of Git's, nor the crate's own `.ignore`, nor
-		// the ignore files of folders above the tree.
+/// What a walk of a tree's folder leaves out whatever `.nibignore` files say: the paths that
+/// NibKeep wrote there for other reasons, by path in the tree, and the folders apart, full
+/// paths.
+#[derive(Clone)]
+struct Apart {
+	root: PathBuf,
+	left_out: Arc<BTreeSet<String>>,
+	folders: Vec<PathBuf>,
+}
+
+impl Apart {
+	fn new(root: &Path, left_out: &BTreeSet<String>, folders: &[PathBuf]) -> Self {
+		Self {
+			root: root.to_path_buf(),
+			left_out: Arc::new(left_out.clone()),
+			folders: folders.to_vec(),
+		}
+	}
+
+	/// Whether a walk leaves out what is at `entry`, below the tree's folder, whatever
+	/// `.nibignore` files say: what NibKeep writes, the folders apart and the paths left
+	/// out, every `.git`, a bare repository, and a folder that holds a Git repository,
+	/// which goes into `repositories`.
+	fn leaves_out(
+		&self,
+		entry: &ignore::DirEntry,
+		repositories: Option<&std::sync::Mutex<Vec<PathBuf>>>,
+	) -> bool {
+		let name = entry.file_name().to_string_lossy();
+		if is_reserved(&name) || is_temporary(&name) {
+			return true;
+		}
+		if self.folders.iter().any(|apart| entry.path() == apart) {
+			return true;
+		}
+		let left_out = entry
+			.path()
+			.strip_prefix(&self.root)
+			.ok()
+			.and_then(|relative| tree_path_of(relative).ok())
+			.is_some_and(|path| self.left_out.contains(&path));
+		if left_out {
+			return true;
+		}
+		// A folder that holds a Git repository, in a `.git` folder or file, is recorded as a
+		// reference, not file by file.
+		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+		if is_folder && fs::symlink_metadata(entry.path().join(".git")).is_ok() {
+			if let Some(Ok(mut found)) = repositories.map(std::sync::Mutex::lock) {
+				found.push(entry.path().to_path_buf());
+			}
+			return true;
+		}
+		// A bare repository is Git's own folder: neither its files nor a reference.
+		is_folder && is_bare(entry.path())
+	}
+}
+
+/// A walk of the folder at `root` that never follows a link, and reads no ignore files but
+/// `.nibignore`, if `nibignore`: none of Git's, nor the crate's own `.ignore`, nor the
+/// ignore files of folders above the tree.
+fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
+	let mut walker = WalkBuilder::new(root);
+	walker
 		.standard_filters(false)
 		.hidden(false)
 		.parents(false)
@@ -79,39 +132,24 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		.git_global(false)
 		.git_exclude(false)
 		.require_git(false)
-		.follow_links(false)
-		.add_custom_ignore_filename(NIBIGNORE)
+		.follow_links(false);
+	if nibignore {
+		walker.add_custom_ignore_filename(NIBIGNORE);
+	}
+	walker
+}
+
+/// Reads the folder of a tree at `root`: what its commits may take, left out what the
+/// `.nibignore` files name and what is always left out, the paths `left_out`, which NibKeep
+/// wrote there for other reasons, and the folders `apart`, full paths, such as the library's
+/// own, whatever its name.
+pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	let filter = Apart::new(root, left_out, apart);
+	let repositories = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let filter_repositories = Arc::clone(&repositories);
+	let entries = walker(root, true)
 		.filter_entry(move |entry| {
-			if entry.depth() == 0 {
-				return true;
-			}
-			let name = entry.file_name().to_string_lossy();
-			if is_reserved(&name) || is_temporary(&name) {
-				return false;
-			}
-			if filter_apart.iter().any(|apart| entry.path() == apart) {
-				return false;
-			}
-			let left_out = entry
-				.path()
-				.strip_prefix(&filter_root)
-				.ok()
-				.and_then(|relative| tree_path_of(relative).ok())
-				.is_some_and(|path| filter_left_out.contains(&path));
-			if left_out {
-				return false;
-			}
-			// A folder that holds a Git repository, in a `.git` folder or file, is recorded
-			// as a reference, not file by file.
-			let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
-			if is_folder && fs::symlink_metadata(entry.path().join(".git")).is_ok() {
-				if let Ok(mut found) = filter_repositories.lock() {
-					found.push(entry.path().to_path_buf());
-				}
-				return false;
-			}
-			// A bare repository is Git's own folder: neither its files nor a reference.
-			!(is_folder && is_bare(entry.path()))
+			entry.depth() == 0 || !filter.leaves_out(entry, Some(&filter_repositories))
 		})
 		.build();
 	let mut walked = Walked::default();
@@ -132,10 +170,13 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		let Some(kind) = entry.file_type() else {
 			continue;
 		};
+		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
 		if kind.is_dir() {
+			if let Ok(path) = tree_path_of(relative) {
+				walked.folders.insert(path);
+			}
 			continue;
 		}
-		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
 		let path = match tree_path_of(relative) {
 			Ok(path) => path,
 			Err(why) => {
@@ -165,6 +206,69 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		.collect();
 	walked.repositories.sort();
 	walked
+}
+
+/// What the `.nibignore` files leave out of the folder of a tree at `root`, by path in the
+/// tree, sorted: a folder left out whole as one path ending in `/`, without what it holds,
+/// and a file as its path. `folders` are the folders that [`walk`] went into, with the same
+/// `left_out` and `apart`; `taken` says whether a file is no such path, as one that the walk
+/// found or the tree holds.
+pub(crate) fn ignored(
+	root: &Path,
+	(left_out, apart): (&BTreeSet<String>, &[PathBuf]),
+	folders: &BTreeSet<String>,
+	taken: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+	let filter = Apart::new(root, left_out, apart);
+	let entered = Arc::new(folders.clone());
+	let ignored = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let filter_ignored = Arc::clone(&ignored);
+	let entries = walker(root, false)
+		.filter_entry(move |entry| {
+			if entry.depth() == 0 {
+				return true;
+			}
+			if filter.leaves_out(entry, None) {
+				return false;
+			}
+			if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+				return true;
+			}
+			let Some(path) = entry
+				.path()
+				.strip_prefix(&filter.root)
+				.ok()
+				.and_then(|relative| tree_path_of(relative).ok())
+			else {
+				return false;
+			};
+			if entered.contains(&path) {
+				return true;
+			}
+			if let Ok(mut ignored) = filter_ignored.lock() {
+				ignored.push(format!("{path}/"));
+			}
+			false
+		})
+		.build();
+	let mut files = Vec::new();
+	for entry in entries.flatten() {
+		if entry.depth() == 0 || entry.file_type().is_none_or(|kind| kind.is_dir()) {
+			continue;
+		}
+		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+		if let Ok(path) = tree_path_of(relative)
+			&& !taken(&path)
+		{
+			files.push(path);
+		}
+	}
+	let mut ignored = ignored
+		.lock()
+		.map_or_default(|mut found| std::mem::take(&mut *found));
+	ignored.extend(files);
+	ignored.sort();
+	ignored
 }
 
 /// Whether a folder is a bare Git repository: it holds `HEAD`, `objects` and `refs`.

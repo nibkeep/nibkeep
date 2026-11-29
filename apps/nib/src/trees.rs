@@ -696,14 +696,33 @@ pub(crate) fn in_tree_here<E: Environment>(
 /// elsewhere.
 pub(crate) fn status_command<E: Environment>(
 	library: &mut Library,
+	listing: Listing,
 	json: bool,
 	environment: &E,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let (tree, root) = tree_here(library, environment)?;
-	let status = library.tree_status(library.default_space(), tree.id)?;
+	let space = library.default_space();
+	let mut status = if listing.ignored {
+		library.tree_status_ignored(space, tree.id)?
+	} else {
+		library.tree_status(space, tree.id)?
+	};
+	if !listing.clean {
+		status.clean.clear();
+	}
 	let repositories = repositories_here(library, (tree.id, &root), &status, environment)?;
-	status_output((&status, &repositories), json, output)
+	status_output((&status, &repositories), (listing, json), output)
+}
+
+/// What `nib status` lists besides what changed: the files that did not, and what
+/// `.nibignore` files leave out.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Listing {
+	/// The tree's files that did not change.
+	pub(crate) clean: bool,
+	/// What `.nibignore` files leave out.
+	pub(crate) ignored: bool,
 }
 
 /// Rebases the copy of the tree here on the tree, as `nib pull` does once it synced.
@@ -1769,7 +1788,7 @@ fn tree_here<E: Environment>(
 /// Prints what changed in a tree's copy, and in the tree elsewhere.
 fn status_output(
 	(status, repositories): (&TreeStatus, &Repositories),
-	json: bool,
+	(listing, json): (Listing, bool),
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
@@ -1789,8 +1808,7 @@ fn status_output(
 				})
 			})
 			.collect();
-		return print_json(
-			&json!({
+		let mut printed = json!({
 				"tree": status.tree.to_string(),
 				"root": status.root.display().to_string(),
 				"changes": changes_json(&status.changes),
@@ -1802,14 +1820,21 @@ fn status_output(
 				"sealed": status.sealed,
 				"read": status.read,
 				"repositories": changes_json(&repositories.changes),
+				"repositories_here": status.repositories,
 				"only_here": repositories
 					.work
 					.iter()
 					.map(|(path, work)| json!({ "path": path, "work": work }))
 					.collect::<Vec<_>>(),
-			}),
-			output,
-		);
+		});
+		// Only when asked, as they hold most of a tree's paths.
+		if listing.clean {
+			printed["clean"] = json!(status.clean);
+		}
+		if listing.ignored {
+			printed["ignored"] = json!(status.ignored);
+		}
+		return print_json(&printed, output);
 	}
 	// Said first, above whatever else is listed: a status that lists only what changed
 	// elsewhere, or what no commit takes, does not read as changes here.
@@ -1853,6 +1878,12 @@ fn status_output(
 			cut.made,
 			cut.parts
 		)?;
+	}
+	for path in &status.clean {
+		writeln!(output, "clean     {}", shown(path))?;
+	}
+	for path in &status.ignored {
+		writeln!(output, "ignored   {}", shown(path))?;
 	}
 	Ok(())
 }

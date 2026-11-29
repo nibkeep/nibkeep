@@ -628,6 +628,99 @@ fn status_and_commit_show_and_record_what_changed() {
 }
 
 #[test]
+fn status_lists_the_files_that_did_not_change_and_what_is_ignored_when_asked() {
+	let mut test = with_tree("tree status all");
+	let here = test.here.clone();
+	write(&here, "keep.tmp", "kept\n");
+	test.nib(&["commit", "-m", "Keep"]).expect("commits");
+	// A folder left out whole is one path, and a file the tree holds stays its own though a
+	// .nibignore names it now.
+	write(&here, ".nibignore", "*.log\n*.tmp\ntarget/\n");
+	write(&here, "target/out/a.bin", "a\n");
+	write(&here, "target/b.bin", "b\n");
+	write(&here, "docs/draft.tmp", "draft\n");
+	write(&here, "notes.md", "# Notes, edited\n");
+	let changed = "edited    .nibignore\nedited    notes.md\n";
+	let clean = "clean     docs/plan.md\nclean     keep.tmp\n";
+	let ignored = "ignored   build.log\nignored   docs/draft.tmp\nignored   target/\n";
+	assert_eq!(test.nib(&["status"]).expect("status"), changed);
+	assert_eq!(
+		test.nib(&["status", "--all"]).expect("status"),
+		format!("{changed}{clean}{ignored}")
+	);
+	assert_eq!(
+		test.nib(&["status", "-c"]).expect("status"),
+		format!("{changed}{clean}")
+	);
+	assert_eq!(
+		test.nib(&["status", "-i"]).expect("status"),
+		format!("{changed}{ignored}")
+	);
+	assert_eq!(
+		test.nib(&["st", "-A"]).expect("status"),
+		test.nib(&["status", "--clean", "--ignored"])
+			.expect("status")
+	);
+	let shown = test.json(&["status", "--all"]);
+	assert_eq!(
+		shown["clean"],
+		serde_json::json!(["docs/plan.md", "keep.tmp"])
+	);
+	assert_eq!(
+		shown["ignored"],
+		serde_json::json!(["build.log", "docs/draft.tmp", "target/"])
+	);
+	// Most of a tree's paths, so only when asked.
+	let shown = test.json(&["status"]);
+	assert!(shown.get("clean").is_none(), "{shown}");
+	assert!(shown.get("ignored").is_none(), "{shown}");
+	assert!(Cli::try_parse_from(["nib", "status", "--all", "--library-wide"]).is_err());
+	assert!(Cli::try_parse_from(["nib", "status", "--ignored", "--secrets"]).is_err());
+
+	// Committed, a file is clean; deleted, it is a change and no longer clean.
+	test.nib(&["commit", "-m", "Ignore more"]).expect("commits");
+	fs::remove_file(here.join("docs/plan.md")).expect("deletes");
+	assert_eq!(
+		test.nib(&["status", "--clean"]).expect("status"),
+		"deleted   docs/plan.md\nclean     .nibignore\nclean     keep.tmp\nclean     notes.md\n"
+	);
+
+	// A folder left out whole is listed though the tree holds a file in it, which stays
+	// clean; a pattern taken back lists what it leaves out one by one.
+	test.nib(&["commit", "-m", "Drop the plan"])
+		.expect("commits");
+	write(&here, "out/kept.txt", "kept\n");
+	test.nib(&["commit", "-m", "Keep"]).expect("commits");
+	write(
+		&here,
+		".nibignore",
+		"*.log\n*.tmp\ntarget/\nout/\ncache/*\n!cache/keep/\n",
+	);
+	write(&here, "out/new.txt", "new\n");
+	write(&here, "cache/a/one.bin", "1\n");
+	write(&here, "cache/b.bin", "2\n");
+	write(&here, "cache/keep/two.bin", "2\n");
+	let shown = test.json(&["status", "--all"]);
+	assert_eq!(
+		shown["ignored"],
+		serde_json::json!([
+			"build.log",
+			"cache/a/",
+			"cache/b.bin",
+			"docs/draft.tmp",
+			"out/",
+			"target/"
+		])
+	);
+	assert_eq!(
+		shown["clean"],
+		serde_json::json!(["keep.tmp", "notes.md", "out/kept.txt"])
+	);
+	assert_eq!(shown["changes"][0]["path"], ".nibignore");
+	assert_eq!(shown["changes"][1]["path"], "cache/keep/two.bin");
+}
+
+#[test]
 fn a_move_moves_the_copy_and_the_file_at_once() {
 	let mut test = with_tree("tree move");
 	let here = test.here.clone();
@@ -693,6 +786,11 @@ fn outside_a_tree_the_tree_commands_say_so() {
 	// The library's status, as there is no tree's to show.
 	let status = test.nib(&["status"]).expect("status");
 	assert!(status.starts_with("Ada, on laptop, in "), "{status}");
+	// Only a tree has files to list.
+	assert!(matches!(
+		test.nib(&["status", "--all"]),
+		Err(CliError::NotInTree(_))
+	));
 	// Reading history names the other ways in.
 	let refused = test.nib(&["log"]);
 	assert!(
@@ -1349,6 +1447,13 @@ fn status_names_the_work_that_only_this_computer_holds() {
 		),
 		"{status}"
 	);
+	// Every folder that holds a repository, whatever it holds, and none of it as ignored.
+	let shown = test.json(&["status", "--all"]);
+	assert_eq!(shown["repositories_here"], serde_json::json!(["proj"]));
+	assert_eq!(shown["only_here"][0]["path"], "proj");
+	let listed = shown.to_string();
+	assert!(!listed.contains("proj/"), "{listed}");
+	assert!(!listed.contains("more.md"), "{listed}");
 }
 
 #[test]

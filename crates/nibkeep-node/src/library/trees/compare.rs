@@ -208,6 +208,13 @@ pub(super) struct Compared {
 	pub(super) marked: Vec<(String, String)>,
 	/// The folders that hold Git repositories, by path in the tree.
 	pub(super) repositories: Vec<String>,
+	/// The folders that the walk went into, by path in the tree.
+	pub(super) folders: BTreeSet<String>,
+	/// The paths at which the copy holds a file or a link that could be read.
+	pub(super) found: BTreeSet<String>,
+	/// What the walk left out whatever `.nibignore` files say: the paths NibKeep wrote there
+	/// for other reasons.
+	pub(super) left_out: BTreeSet<String>,
 	/// What makes the copy's new files secret: the built-in names, and its `.nibsecret`
 	/// files.
 	pub(super) rules: Rules,
@@ -246,10 +253,12 @@ impl Library {
 			mut found,
 			skipped,
 			repositories,
+			folders,
 		} = walk(root, &left_out, &self.apart());
 		let mut compared = Compared {
 			skipped,
 			repositories,
+			folders,
 			known: index.knows(tree)?,
 			read_at,
 			rules: Rules::of_copy(&found),
@@ -311,6 +320,9 @@ impl Library {
 		pair_moves((new, deleted), state, read_new, &mut compared);
 		apply_conflicts(&conflicts, state, &found, &mut compared);
 		settle_secrets_and_purges(state, purged, &mut compared);
+		// Moved, not copied: what a status lists of every file is told from it.
+		compared.found = found.into_keys().collect();
+		compared.left_out = left_out;
 		Ok(compared)
 	}
 

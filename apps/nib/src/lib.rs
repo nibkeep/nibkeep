@@ -378,6 +378,18 @@ pub enum Command {
 		/// a rule named them, or taken in as ordinary.
 		#[arg(long, conflicts_with = "library_wide")]
 		secrets: bool,
+		/// Lists the files that did not change too, and what `.nibignore` files leave out, as
+		/// --clean and --ignored do together.
+		#[arg(short = 'A', long, conflicts_with_all = ["library_wide", "secrets"])]
+		all: bool,
+		/// Lists the tree's files that did not change too.
+		#[arg(short, long, conflicts_with_all = ["library_wide", "secrets"])]
+		clean: bool,
+		/// Lists what `.nibignore` files leave out too: a folder left out whole as one path
+		/// ending in `/`. A file the tree holds stays the tree's, though a `.nibignore` names
+		/// it, or the folder it is in.
+		#[arg(short, long, conflicts_with_all = ["library_wide", "secrets"])]
+		ignored: bool,
 	},
 	/// Checks every change, log file and readable file of the library.
 	///
@@ -3460,9 +3472,21 @@ fn tree_command<E: Environment>(
 		Command::Status { secrets: true, .. } => {
 			trees::secrets_command(library, json, environment, output)
 		}
-		Command::Status { library_wide, .. } => {
-			if !*library_wide && trees::in_tree_here(library, environment)? {
-				return trees::status_command(library, json, environment, output);
+		Command::Status {
+			library_wide,
+			all,
+			clean,
+			ignored,
+			..
+		} => {
+			let listing = trees::Listing {
+				clean: *all || *clean,
+				ignored: *all || *ignored,
+			};
+			// Only a tree has files to list, so a listing outside one says so.
+			let listed = listing.clean || listing.ignored;
+			if !*library_wide && (listed || trees::in_tree_here(library, environment)?) {
+				return trees::status_command(library, listing, json, environment, output);
 			}
 			reading_command(library, cli, folder, environment, output)
 		}
