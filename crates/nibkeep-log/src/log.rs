@@ -15,7 +15,7 @@ use nibkeep_time::{Clock, Timestamp};
 
 use crate::history::{Accepted, History, MemoryHistory, Status, Summary};
 use crate::keys::Unwrapped;
-use crate::payload::{open_sealed, seal};
+use crate::payload::{Unsealed, open_sealed, seal};
 use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restores, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -624,10 +624,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					supersedes,
 					..
 				} if is_secret(&statement) => {
+					// What it supersedes is sealed with it, for its history, as the
+					// retraction beside it is the change's for every statement it seals.
+					let superseded = supersedes.clone();
 					let retraction =
 						self.read(self.take_secret(statement.entity, supersedes, &mut taking))?;
 					payload.operations.extend(retraction);
-					secret.push(statement);
+					secret.push((statement, superseded));
 				}
 				Operation::Retract {
 					entity: Some(entity),
@@ -649,12 +652,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut wrapped = Vec::new();
 		if !secret.is_empty() {
 			let secrets_key = keys.newest_secrets().ok_or(LogError::SecretsLocked)?;
-			for statement in secret {
+			for (statement, superseded) in secret {
 				let record_key = Key::generate(rng);
 				let id = statement.id;
-				payload
-					.sealed
-					.insert(id, seal(self.space, &statement, &record_key, rng));
+				payload.sealed.insert(
+					id,
+					seal(self.space, &statement, &superseded, &record_key, rng),
+				);
 				record_keys.insert(id, key_hash(&record_key));
 				let key = WrappedKey::wrap(self.space, id, &record_key, secrets_key, rng);
 				wrapped.push((id, key));
@@ -2874,37 +2878,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let applied = self.state.apply_from(operation, origin);
 			self.read(applied)?;
 		}
-		// What a secret statement replaced is retracted beside it, as its entity is sealed
-		// with it: each part's sealed statements replaced what that part retracts.
-		let parts = std::iter::once((&payload.operations, &payload.sealed)).chain(
-			payload
-				.restated
-				.values()
-				.map(|restated| (&restated.operations, &restated.sealed)),
-		);
-		for (operations, sealed) in parts {
-			let retracted: BTreeSet<StatementId> = operations
-				.iter()
-				.filter_map(|operation| match operation {
-					Operation::Retract { statements, .. }
-					| Operation::RetractSecret { statements } => Some(statements),
-					_ => None,
-				})
-				.flatten()
-				.copied()
-				.collect();
-			if retracted.is_empty() {
-				continue;
-			}
-			for &statement in sealed.keys() {
-				self.check_storage()?;
-				let noted = self
-					.state
-					.storage_mut()
-					.note_replaced(statement, retracted.iter().copied());
-				self.read(noted)?;
-			}
-		}
+		// What a secret statement replaced is sealed with it, and noted once it is opened.
 		Ok(())
 	}
 
@@ -3248,8 +3222,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 		};
 		// A statement that a purge states again counts from the change it came from.
-		let (envelope, origin) = if let Some(envelope) = payload.sealed.get(&id) {
-			(Some(envelope), Origin::new(timestamp, Some(hash)))
+		let (envelope, operations, origin) = if let Some(envelope) = payload.sealed.get(&id) {
+			(
+				Some(envelope),
+				&payload.operations,
+				Origin::new(timestamp, Some(hash)),
+			)
 		} else {
 			let Some((&source, restated)) = payload
 				.restated
@@ -3265,14 +3243,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				return Ok(());
 			};
 			let origin = Origin::restated(at, timestamp, Some(hash));
-			(restated.sealed.get(&id), origin)
+			(restated.sealed.get(&id), &restated.operations, origin)
 		};
-		let Some(statement) =
-			envelope.and_then(|envelope| open_sealed(self.space, id, envelope, &record_key))
+		let Some(Unsealed {
+			statement,
+			superseded,
+		}) = envelope.and_then(|envelope| open_sealed(self.space, id, envelope, &record_key))
 		else {
 			return Ok(());
 		};
-		self.state.storage_mut().open(&statement, origin);
+		// One sealed in the earlier form, alone, replaced what its part of the change
+		// retracts, as what it supersedes is retracted beside it.
+		let replaced = superseded.unwrap_or_else(|| retracted(operations));
+		let storage = self.state.storage_mut();
+		storage.open(&statement, origin);
+		storage.open_replaced(id, replaced);
 		Ok(())
 	}
 }
@@ -3367,6 +3352,21 @@ fn fits_an_ai_agent(payload: &Payload) -> bool {
 		})
 }
 
+/// Every statement that operations retract, ordinary or secret.
+fn retracted(operations: &[Operation]) -> BTreeSet<StatementId> {
+	operations
+		.iter()
+		.filter_map(|operation| match operation {
+			Operation::Retract { statements, .. } | Operation::RetractSecret { statements } => {
+				Some(statements)
+			}
+			_ => None,
+		})
+		.flatten()
+		.copied()
+		.collect()
+}
+
 /// Whether operations only set fields that govern the space, or retract statements, but
 /// secret ones, as no statement that governs is secret. A field of NibKeep's own that this
 /// version does not know may govern in a later version: its statements are kept, with no
@@ -3383,11 +3383,14 @@ fn holds_only_governing(operations: &[Operation]) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use nibkeep_base::cbor;
+	use nibkeep_crypto::Envelope;
 	use nibkeep_model::{Statement, Value};
 	use nibkeep_testkit::TestRng;
 	use nibkeep_time::Timestamp;
 
 	use super::*;
+	use crate::keys::associated_data;
 
 	/// A change whose payload does not fit its kind seals a statement: whenever its record
 	/// key arrives, before or after the change, and also when secrets are unlocked, the
@@ -3415,9 +3418,10 @@ mod tests {
 		);
 		// An ordinary change that sets a replica's key, which it must not.
 		let mut payload = Payload::from(vec![Operation::assert(key)]);
-		payload
-			.sealed
-			.insert(secret.id, seal(space, &secret, &record_key, &mut rng));
+		payload.sealed.insert(
+			secret.id,
+			seal(space, &secret, &BTreeSet::new(), &record_key, &mut rng),
+		);
 		let mut draft = Draft::new([], Timestamp::new(1_800_000_000_000, 0), payload);
 		draft.record_keys.insert(secret.id, key_hash(&record_key));
 		let parcel = Change::create(space, &keys, &author, &draft, &mut rng);
@@ -3449,5 +3453,75 @@ mod tests {
 			assert!(!log.state().storage().is_open(secret.id));
 			assert_eq!(log.state().statements().expect("reads").len(), 0);
 		}
+	}
+
+	/// What a sealed statement replaced is what its seal names, known once it is opened and
+	/// forgotten as the secrets are locked; one sealed alone, in the earlier form, replaced
+	/// everything its change retracts.
+	#[test]
+	fn a_sealed_statement_replaced_what_its_seal_names() {
+		let mut rng = TestRng::new("replaced what its seal names");
+		let space = rng.space_id();
+		let mut keys = SpaceKeys::new(0, rng.key());
+		keys.insert_secrets(0, rng.key());
+		let author = rng.signing_key();
+		let entity = rng.entity_id();
+		let field: FieldName = "local.codes".parse().expect("a field name");
+		let mut code = |text: &str| {
+			Statement::new(
+				rng.statement_id(),
+				entity,
+				field.clone(),
+				Value::Text(text.to_owned()),
+			)
+		};
+		let (alone, named) = (code("alone"), code("named"));
+		let (one, other) = (rng.statement_id(), rng.statement_id());
+		let mut payload = Payload::from(vec![Operation::retract_secret(BTreeSet::from([
+			one, other,
+		]))]);
+		let mut record_keys = BTreeMap::new();
+		let mut wrapped = Vec::new();
+		for (statement, superseded) in [(&alone, None), (&named, Some(BTreeSet::from([one])))] {
+			let record_key = Key::generate(&mut rng);
+			let envelope = match superseded {
+				Some(superseded) => seal(space, statement, &superseded, &record_key, &mut rng),
+				None => Envelope::seal(
+					&record_key,
+					&cbor::to_vec(statement),
+					&associated_data(space, &statement.id),
+					&mut rng,
+				),
+			};
+			payload.sealed.insert(statement.id, envelope);
+			record_keys.insert(statement.id, key_hash(&record_key));
+			let secrets = keys.newest_secrets().expect("a secrets key");
+			wrapped.push((
+				statement.id,
+				WrappedKey::wrap(space, statement.id, &record_key, secrets, &mut rng),
+			));
+		}
+		let mut draft = Draft::new([], Timestamp::new(1_800_000_000_000, 0), payload);
+		draft.record_keys = record_keys;
+		let parcel = Change::create(space, &keys, &author, &draft, &mut rng);
+		let mut log = Log::new(space, Clock::new(3_600_000));
+		for (id, key) in wrapped {
+			log.receive_wrapped_key(id, key, &keys)
+				.expect("keeps the key");
+		}
+		log.receive(parcel, &keys, 1_800_000_000_000)
+			.expect("accepts");
+		let replaced = |log: &Log, id| {
+			let Ok(replaced) = log.state().storage().replaced(id);
+			replaced
+		};
+		assert!(log.state().storage().is_open(alone.id));
+		assert_eq!(replaced(&log, alone.id), [one.min(other), one.max(other)]);
+		assert_eq!(replaced(&log, named.id), [one]);
+		log.lock_secrets();
+		assert_eq!(replaced(&log, alone.id), []);
+		assert_eq!(replaced(&log, named.id), []);
+		log.unlock_secrets(&keys).expect("unlocks");
+		assert_eq!(replaced(&log, named.id), [one]);
 	}
 }

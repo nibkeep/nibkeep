@@ -463,8 +463,8 @@ pub trait Statements {
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error>;
 
 	/// Notes that the statement with this ID replaced the statements `replaced`, whether or
-	/// not either has arrived: those its assertion superseded, or those that the change that
-	/// sealed it retracted. Notes add up, whatever order they come in.
+	/// not either has arrived: those its assertion superseded, or, of a secret statement,
+	/// those that its seal names. Notes add up, whatever order they come in.
 	///
 	/// # Errors
 	///
@@ -876,11 +876,22 @@ impl<S> Layers<S> {
 		let Ok(()) = self.opened.put(statement, origin);
 	}
 
-	/// Forgets one opened secret statement, if it is opened.
+	/// Notes what an opened secret statement replaced, which only those who open it learn,
+	/// as it is sealed with it: kept with the opened statements, and forgotten with it.
+	pub fn open_replaced(
+		&mut self,
+		id: StatementId,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) {
+		let Ok(()) = self.opened.note_replaced(id, replaced);
+	}
+
+	/// Forgets one opened secret statement, if it is opened, and what it replaced.
 	pub fn forget(&mut self, id: StatementId) {
 		if let Some((statement, _)) = self.opened.statements.remove(&id) {
 			self.opened.unindex(&statement);
 		}
+		self.opened.replaced.remove(&id);
 	}
 
 	/// Forgets every opened secret statement.
@@ -1187,12 +1198,15 @@ impl<S: Statements> Statements for Layers<S> {
 		self.ordinary.supersede(scope, ids, at)
 	}
 
+	/// What the ordinary statements' notes say, with what an opened secret statement's seal
+	/// says it replaced ([`Layers::open_replaced`]).
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
-		self.ordinary.replaced(id)
+		let Ok(opened) = self.opened.replaced(id);
+		Ok(merged(self.ordinary.replaced(id)?, opened))
 	}
 
-	/// Notes it with the ordinary statements, whether or not the statements are secret: the
-	/// notes hold only IDs, which a change's payload and header show alike.
+	/// Notes it with the ordinary statements: what an assertion superseded, which a change's
+	/// payload shows to everyone who reads it.
 	fn note_replaced(
 		&mut self,
 		id: StatementId,

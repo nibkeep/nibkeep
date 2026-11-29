@@ -334,7 +334,7 @@ fn what_a_secret_value_replaced_stays_replaced_for_every_device() {
 }
 
 #[test]
-fn a_secret_value_replaced_what_its_change_retracted_on_every_device() {
+fn a_secret_value_replaced_what_its_seal_names_where_it_is_opened() {
 	let mut space = space("history");
 	let first = create_login(&mut space);
 	let wall = start() + 2_000;
@@ -362,13 +362,14 @@ fn a_secret_value_replaced_what_its_change_retracted_on_every_device() {
 		.archive
 		.receive_from(&space.phone, &space.archive_keys, wall + 2_000);
 
-	// Each replaced the first, as every device notes, the archive's too, which cannot read
-	// any of them.
-	for device in [&space.phone, &space.archive] {
-		let storage = device.log.state().storage();
-		assert_eq!(storage.replaced(phone).infallible(), [first]);
-		assert_eq!(storage.replaced(laptop).infallible(), [first]);
-	}
+	// Each replaced the first, as its seal says to the devices that open it: not to the
+	// archive, which cannot.
+	let storage = space.phone.log.state().storage();
+	assert_eq!(storage.replaced(phone).infallible(), [first]);
+	assert_eq!(storage.replaced(laptop).infallible(), [first]);
+	let storage = space.archive.log.state().storage();
+	assert_eq!(storage.replaced(phone).infallible(), []);
+	assert_eq!(storage.replaced(laptop).infallible(), []);
 	let fields = [field(PASSWORD)];
 	let state = space.phone.log.state();
 	let history = state.history(space.login, &fields);

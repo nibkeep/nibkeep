@@ -399,8 +399,8 @@ fn a_retraction_beside_an_edit_made_apart_is_no_removal() {
 	assert_eq!(value.statement.value, text("ONE two THREE"));
 	// Neither change builds on the other's, and neither removed the statement.
 	assert_eq!(unseen(&state, false), Vec::<StatementId>::new());
-	// A change that replaced it only with a statement of another field removed it: a change
-	// that seals statements of several fields has each replace all it retracts.
+	// A change that replaced it only with a statement of another field removed it, as one
+	// sealed in the earlier form, alone, replaced everything its change retracts.
 	apply(&mut state, &set(4, 1, ITEM, text("Eggs"), &[1]), 4);
 	apply(&mut state, &Operation::retract(entity(1), ids(&[1])), 4);
 	assert_eq!(unseen(&state, false), ids(&[1]));

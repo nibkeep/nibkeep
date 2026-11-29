@@ -1,7 +1,7 @@
 //! What a change holds: ordinary operations, sealed secret statements, and what it states
 //! again of the changes it purges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{SpaceId, StatementId};
@@ -22,8 +22,9 @@ use crate::keys::associated_data;
 pub struct Payload {
 	/// The operations that everyone with the space key can read.
 	pub operations: Vec<Operation>,
-	/// Secret statements, by ID, each encrypted with its record key. What they supersede
-	/// is retracted in `operations`, so that every replica applies it.
+	/// Secret statements, by ID, each encrypted with its record key, with what it
+	/// supersedes. What they supersede is also retracted in `operations`, so that every
+	/// replica applies it.
 	pub sealed: BTreeMap<StatementId, Envelope>,
 	/// What the change states again of earlier changes, by the change each came from: the
 	/// rest of the changes it purges.
@@ -78,34 +79,74 @@ impl From<Vec<Operation>> for Payload {
 	}
 }
 
-/// Encrypts a secret statement with its record key.
+/// A sealed statement, opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unsealed {
+	/// The statement.
+	pub(crate) statement: Statement,
+	/// The statements it superseded, which only those who open it learn: `None` for one
+	/// sealed alone, in the earlier form, which replaced what its change retracts.
+	pub(crate) superseded: Option<BTreeSet<StatementId>>,
+}
+
+/// Encrypts a secret statement with its record key, with the statements it supersedes: the
+/// array `[statement, superseded]`, where `superseded` is an array of statement IDs in
+/// ascending order.
 pub(crate) fn seal(
 	space: SpaceId,
 	statement: &Statement,
+	superseded: &BTreeSet<StatementId>,
 	record_key: &Key,
 	rng: &mut impl CryptoRng,
 ) -> Envelope {
+	let sealed = Cbor::Array(vec![
+		statement.to_cbor(),
+		Cbor::Array(superseded.iter().map(ToCbor::to_cbor).collect()),
+	]);
 	Envelope::seal(
 		record_key,
-		&cbor::to_vec(statement),
+		&cbor::to_vec(&sealed),
 		&associated_data(space, &statement.id),
 		rng,
 	)
 }
 
-/// Decrypts a sealed statement with its record key. Returns `None` if it does not open,
-/// or is not the statement with this ID.
+/// Decrypts a sealed statement with its record key: `[statement, superseded]`, or a
+/// statement alone, as sealed before what it superseded was sealed with it. Returns `None`
+/// if it does not open, has neither form, or is not the statement with this ID.
 pub(crate) fn open_sealed(
 	space: SpaceId,
 	id: StatementId,
 	envelope: &Envelope,
 	record_key: &Key,
-) -> Option<Statement> {
+) -> Option<Unsealed> {
 	let plaintext = envelope
 		.open(record_key, &associated_data(space, &id))
 		.ok()?;
-	let statement: Statement = cbor::from_slice(&plaintext).ok()?;
-	(statement.id == id).then_some(statement)
+	let sealed: Cbor = cbor::from_slice(&plaintext).ok()?;
+	let unsealed = match &sealed {
+		Cbor::Array(items) => match items.as_slice() {
+			[statement, superseded] => Unsealed {
+				statement: Statement::from_cbor(statement).ok()?,
+				superseded: Some(read_ids(superseded)?),
+			},
+			_ => Unsealed {
+				statement: Statement::from_cbor(&sealed).ok()?,
+				superseded: None,
+			},
+		},
+		_ => return None,
+	};
+	(unsealed.statement.id == id).then_some(unsealed)
+}
+
+/// Reads an array of statement IDs in strictly ascending order.
+fn read_ids(value: &Cbor) -> Option<BTreeSet<StatementId>> {
+	let ids = Vec::<StatementId>::from_cbor(value).ok()?;
+	if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+		return None;
+	}
+	Some(ids.into_iter().collect())
 }
 
 impl ToCbor for Payload {
@@ -171,5 +212,80 @@ impl FromCbor for Payload {
 			sealed: read_by_statement(sealed, EXPECTED)?,
 			restated: restated_by_change,
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_model::Value;
+	use nibkeep_testkit::TestRng;
+
+	use super::*;
+
+	fn statement(rng: &mut TestRng) -> Statement {
+		Statement::new(
+			rng.statement_id(),
+			rng.entity_id(),
+			"local.codes".parse().expect("a field name"),
+			Value::Text("a code".to_owned()),
+		)
+	}
+
+	/// A statement sealed with what it superseded opens to both, and only with its ID.
+	#[test]
+	fn a_sealed_statement_opens_with_what_it_superseded() {
+		let mut rng = TestRng::new("sealed with what it superseded");
+		let space = rng.space_id();
+		let key = Key::generate(&mut rng);
+		let statement = statement(&mut rng);
+		let superseded: BTreeSet<StatementId> = [rng.statement_id(), rng.statement_id()]
+			.into_iter()
+			.collect();
+		let envelope = seal(space, &statement, &superseded, &key, &mut rng);
+		assert_eq!(
+			open_sealed(space, statement.id, &envelope, &key),
+			Some(Unsealed {
+				statement: statement.clone(),
+				superseded: Some(superseded),
+			})
+		);
+		assert_eq!(
+			open_sealed(space, rng.statement_id(), &envelope, &key),
+			None
+		);
+		let none = seal(space, &statement, &BTreeSet::new(), &key, &mut rng);
+		assert_eq!(
+			open_sealed(space, statement.id, &none, &key).and_then(|unsealed| unsealed.superseded),
+			Some(BTreeSet::new())
+		);
+	}
+
+	/// A statement sealed alone, in the earlier form, opens with nothing said of what it
+	/// superseded; one whose superseded statements are out of order does not open.
+	#[test]
+	fn a_statement_sealed_alone_or_out_of_order() {
+		let mut rng = TestRng::new("sealed alone");
+		let space = rng.space_id();
+		let key = Key::generate(&mut rng);
+		let statement = statement(&mut rng);
+		let data = associated_data(space, &statement.id);
+		let alone = Envelope::seal(&key, &cbor::to_vec(&statement), &data, &mut rng);
+		assert_eq!(
+			open_sealed(space, statement.id, &alone, &key),
+			Some(Unsealed {
+				statement: statement.clone(),
+				superseded: None,
+			})
+		);
+		let (low, high) = {
+			let (one, other) = (rng.statement_id(), rng.statement_id());
+			(one.min(other), one.max(other))
+		};
+		let disordered = Cbor::Array(vec![
+			statement.to_cbor(),
+			Cbor::Array(vec![high.to_cbor(), low.to_cbor()]),
+		]);
+		let envelope = Envelope::seal(&key, &cbor::to_vec(&disordered), &data, &mut rng);
+		assert_eq!(open_sealed(space, statement.id, &envelope, &key), None);
 	}
 }

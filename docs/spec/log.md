@@ -1,6 +1,6 @@
 # Log
 
-- **Version:** 1
+- **Version:** 2
 
 Each space keeps a log of its changes ([6.5](../Design.md#65-history-and-deletion)). A change is a set of operations ([Data model](model.md#5-operations)) that one replica made at one time, signed by that replica. Its payload is sealed under a key of its own, which the space key opens. This specification describes changes, how a replica accepts them, and the history and ordered lists built on them. The reasons for the choices are in the [technical design](../Technical-design.md#61-changes). Structures are written in canonical CBOR as described in [Encoding](encoding.md).
 
@@ -103,12 +103,12 @@ The values of secret fields are encrypted twice ([6.9](../Design.md#69-secrets))
 | Item | Content |
 | --- | --- |
 | `operations` | The operations that everyone with the space key can read |
-| `sealed` | Secret statements: an array of `[id, envelope]`, where `id` is the statement's ID and `envelope` holds the statement, encrypted with its record key with the associated data `[space, id]`; sorted by ID, without duplicates |
+| `sealed` | Secret statements: an array of `[id, envelope]`, where `id` is the statement's ID and `envelope` holds `[statement, superseded]`, the statement and the IDs of the statements it supersedes in ascending order, encrypted with its record key with the associated data `[space, id]`; sorted by ID, without duplicates |
 | `restated` | What a purge states again (section 7): an array of `[change, operations, sealed]`, sorted by the changes' IDs, without duplicates, where `change` is the ID of the change that these operations and sealed statements came from |
 
 The IDs of the statements sealed in `sealed` and `restated` together are those of the header's `sealed`, each once.
 
-A sealed statement is asserted, and what it supersedes is retracted in `operations`. IDs reveal nothing, so every replica applies the supersession, whether or not it can open the statement, and also after the statement is purged. The secret statements it supersedes are retracted with a retraction of secret statements, `[4, superseded]`, which names no entity; so is a secret statement taken away without a new one. An ordinary statement that it supersedes, written before its field was made secret, is retracted from its entity ([Data model](model.md#5-operations)). A replica writes one retraction of secret statements in a change, for all the secret statements the change takes away.
+A sealed statement is asserted, and what it supersedes is retracted in `operations`. IDs reveal nothing, so every replica applies the supersession, whether or not it can open the statement, and also after the statement is purged. The secret statements it supersedes are retracted with a retraction of secret statements, `[4, superseded]`, which names no entity; so is a secret statement taken away without a new one. An ordinary statement that it supersedes, written before its field was made secret, is retracted from its entity ([Data model](model.md#5-operations)). A replica writes one retraction of secret statements in a change, for all the secret statements the change takes away. So which statement a sealed one replaced, for its history ([Data model](model.md#5-operations)), is known from its `superseded`, which only those who open it read. An envelope that holds a statement alone, as version 1 sealed it, replaced every statement that its part of the change retracts. An engine of version 1 does not open a statement sealed with `superseded`, and ignores it while it applies the retraction beside it, so a value that a later engine edited looks removed there: every device that holds the secrets takes version 2 before one of them writes secret values.
 
 **Record keys** are random keys, one for each secret statement, known by the statement's ID. A record key is wrapped ([Cryptography](crypto.md#2-envelopes)) with the key derived from the space's secrets key with the context `nibkeep 2026-10 record keys`, and the associated data `[space, id]`. A wrapped key is the CBOR array `[epoch, envelope]`, where `epoch` is the number of the secrets key. Wrapped keys are not part of changes: they are stored and travel on their own, so they can be destroyed.
 

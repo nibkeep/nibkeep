@@ -7,7 +7,7 @@ use crate::common::{library, now, this_day, today};
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldDef, FieldName, TypeDef, TypeName, Value, ValueKind};
-use nibkeep_node::{Edit, Library, NewProtection, Piece, ShownValue};
+use nibkeep_node::{Edit, Library, NewProtection, Piece, ShownValue, Unlocker};
 use nibkeep_testkit::TestRng;
 
 const RECIPE: TypeName = TypeName::from_static("local.recipe");
@@ -29,8 +29,18 @@ fn secret() -> FieldName {
 	name("local.secret")
 }
 
-/// A library with a recipe whose `field`, the method or the secret, is `first`, and the
-/// recipe. For the secret, the secrets are set up first, which leaves them unlocked.
+/// The recipe's tags: codes, and many.
+fn tags() -> FieldName {
+	name("local.tags")
+}
+
+/// The recipe's codes: secret, codes, and many, as a login's recovery codes are.
+fn codes() -> FieldName {
+	name("local.codes")
+}
+
+/// A library with a recipe whose `field` is `first`, and the recipe. For a secret field,
+/// the secrets are set up first, which leaves them unlocked.
 fn with_a_recipe(
 	test: &str,
 	field: &FieldName,
@@ -42,11 +52,16 @@ fn with_a_recipe(
 	let recipe = TypeDef::new(RECIPE, 1)
 		.with_field(method(), FieldDef::new(ValueKind::Text))
 		.with_field(secret(), FieldDef::new(ValueKind::Text).secret())
-		.with_field(name("local.serves"), FieldDef::new(ValueKind::Integer));
+		.with_field(name("local.serves"), FieldDef::new(ValueKind::Integer))
+		.with_field(tags(), FieldDef::new(ValueKind::Text).code().many())
+		.with_field(
+			codes(),
+			FieldDef::new(ValueKind::Text).secret().code().many(),
+		);
 	library
 		.define_type(personal, &recipe, now(), rng)
 		.expect("defines");
-	if *field == secret() {
+	if *field == secret() || *field == codes() {
 		let protection =
 			NewProtection::Passphrase("tr0ub4dor", PassphraseParams::new(64, 1, 1).expect("valid"));
 		library
@@ -378,4 +393,56 @@ fn competing_claims_are_listed() {
 	let listed = library.conflicts(personal, this_day()).expect("lists");
 	assert_eq!(listed.len(), 2);
 	assert!(listed.iter().all(|conflict| conflict.competing));
+}
+
+/// Values set together in a field with many values stay values of their own, and none is in
+/// conflict, secret ones too: what each sealed value replaced is sealed with it, and found
+/// again once the secrets are locked and unlocked.
+#[test]
+fn values_set_together_stay_apart_secret_ones_too() {
+	for field in [tags(), codes()] {
+		let test = format!("conflicts set together {field}");
+		let mut rng = TestRng::new(&test);
+		let (mut library, recipe) = with_a_recipe(&test, &field, "a", &mut rng);
+		let set = |library: &mut Library, values: &[&str], rng: &mut TestRng| {
+			let values = values.iter().map(|value| text(value)).collect();
+			edit(library, recipe, vec![Edit::Set(field.clone(), values)], rng);
+		};
+		set(&mut library, &["b", "c"], &mut rng);
+		set(&mut library, &["b", "d", "e"], &mut rng);
+		let apart = |library: &Library| {
+			let mut values: Vec<(Value, usize, bool)> = shown(library, recipe, &field)
+				.into_iter()
+				.map(|value| {
+					(
+						value.value,
+						value.statements.len(),
+						value.conflict.is_some(),
+					)
+				})
+				.collect();
+			values.sort_by(|one, other| format!("{one:?}").cmp(&format!("{other:?}")));
+			values
+		};
+		let expected = vec![
+			(text("b"), 1, false),
+			(text("d"), 1, false),
+			(text("e"), 1, false),
+		];
+		assert_eq!(apart(&library), expected, "{field}");
+		let personal = library.personal_space();
+		assert_eq!(
+			library.conflicts(personal, this_day()).expect("lists"),
+			Vec::new(),
+			"{field}"
+		);
+		if field == codes() {
+			library.lock_secrets();
+			assert_eq!(apart(&library), Vec::new());
+			library
+				.unlock_secrets(&Unlocker::Passphrase("tr0ub4dor"))
+				.expect("unlocks");
+			assert_eq!(apart(&library), expected);
+		}
+	}
 }
