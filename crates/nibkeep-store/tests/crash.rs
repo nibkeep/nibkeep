@@ -429,9 +429,16 @@ fn two_processes_write_an_encrypted_database_at_once_and_a_crash_harms_neither()
 			if written > progress.0 {
 				progress = (written, std::time::Instant::now());
 			}
+			if let Some(status) = child.try_wait().expect("checks the child") {
+				panic!(
+					"round {round}: the child ended by itself ({status}) at row {written}\n{}",
+					child::errors_written(&notebook)
+				);
+			}
 			assert!(
 				progress.1.elapsed() < Duration::from_secs(60),
-				"round {round}: the child stopped writing beside this process"
+				"round {round}: the child stopped writing beside this process at row {written}\n{}",
+				child::errors_written(&notebook)
 			);
 			last = common::write_once(&mut database, "parent", last);
 			if step % 10 == 0 {
