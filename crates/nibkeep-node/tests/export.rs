@@ -201,7 +201,7 @@ fn a_full_export_holds_every_statement_with_its_history() {
 		serde_json::from_slice(&fs::read(directory.join("manifest.json")).expect("a manifest"))
 			.expect("JSON");
 	assert_eq!(manifest["format"], "nibkeep-export");
-	assert_eq!(manifest["version"], 1);
+	assert_eq!(manifest["version"], 2);
 	assert_eq!(manifest["history"], true);
 	assert_eq!(
 		manifest["space"]["id"],

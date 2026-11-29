@@ -1,6 +1,6 @@
 # Export
 
-- **Version:** 1
+- **Version:** 2
 
 An export holds the data of a space in ordinary files that stay useful without NibKeep ([P3](../Design.md#p3-your-data-outlives-nibkeep)): JSON that any program reads, the files a person added, unchanged, and SHA-256 sums that standard tools check. It is a way out, a second picture of the data to check the library against, and a way to carry data across a change of format by importing it again. Data is changed in NibKeep, not in an export: an edited export does not import as an edit.
 
@@ -28,7 +28,7 @@ Text files are UTF-8, and every line ends with a line feed, the last included. P
 | Key | Value |
 | --- | --- |
 | `"format"` | `"nibkeep-export"` |
-| `"version"` | `1` |
+| `"version"` | `2` |
 | `"space"` | An object: the space's `"id"`, and its `"name"`, or `null` |
 | `"as_of"` | When the space's last change was recorded, changes to secret values aside, as a moment (section 5); `null` for a space without changes |
 | `"history"` | `true` for a full export, `false` for one of current values (section 3) |
@@ -38,6 +38,8 @@ Text files are UTF-8, and every line ends with a line feed, the last included. P
 | `"secrets"` | `"left out"`: this version does not export secret values |
 
 The export describes the space as recorded at `"as_of"`. So exporting a space that has not changed since gives the same files, byte for byte.
+
+An export of version 1 has none of the keys `"replaces"`, `"removed_apart"` and `"edits"` (section 3), and writes edits made apart each as the statement it is. An engine reads exports of its own version and every earlier one; one that reads only version 1 refuses an export of version 2.
 
 ## 3. Entities
 
@@ -60,12 +62,17 @@ The values of a field are the entity's own statements. Entities merged into it h
 | `"change"` | The change that recorded it, or the purge that stated it again: the number of the change's line in `changes.jsonl`, from 0 |
 | `"recorded"` | For a value that a purge stated again, when it was first recorded, as a moment. Left out otherwise, as the value was recorded when its change was |
 | `"replaced"` | When it was replaced, corrected or removed, as a moment; left out while it is current |
+| `"replaces"` | The IDs of the statements of the line that it replaced ([Data model](model.md#5-operations)), sorted: those its assertion superseded, and through a statement that the replica does not hold, such as a purged one, what that one replaced, as a history passes through it. Left out if there are none |
+| `"removed_apart"` | `true` if a retraction took the statement away while an edit of its value, still current, was made apart from it, as on another device offline: the value is in conflict with its removal ([Data model](model.md#6-current-values)). Left out otherwise |
+| `"edits"` | Of a merge of edits made apart, in an export of current values, the IDs of the edits, sorted (below). Left out otherwise |
 
 Statements are sorted by when they were recorded, then by ID. Who recorded a value, and when, is given once per change, not per value.
 
-**A full export** holds every entity of the space, including deleted ones and those that define types, with every statement, current and replaced.
+**A full export** holds every entity of the space, including deleted ones and those that define types, with every statement, current and replaced. It has no key `"edits"`.
 
-**An export of current values** is for giving a collection to someone. It holds only the current statements, including dated values that held in the past. It has none of the keys `"change"`, `"recorded"` and `"replaced"`, and no `changes.jsonl`. It leaves out deleted entities, and NibKeep's own records of users, devices, replicas and spaces.
+**An export of current values** is for giving a collection to someone. It holds only the current values, including dated values that held in the past. It has none of the keys `"change"`, `"recorded"`, `"replaced"`, `"replaces"` and `"removed_apart"`, and no `changes.jsonl`. It leaves out deleted entities, and NibKeep's own records of users, devices, replicas and spaces.
+
+**Edits made apart.** Current statements of a field that share history are edits of one value, made apart, as on two devices offline ([Data model](model.md#6-current-values)). A full export writes each edit as the statement it is, with what it replaced, so that an import builds the history again, and the edits merge or clash as they did. An export of current values holds no history. It writes their merge as one value, as every reader shows it, with the edits' IDs in `"edits"`, so it holds no text that the merge took out. The merge sorts as the first of its edits. Its ID is its own, the same in every export: the first 16 bytes of the BLAKE3 key derived with the context `nibkeep 2026-11 exported merges` from the canonical encoding of `[entity, field, edits, value, qualifiers]`, as a version 4 UUID, where `edits` is the array of the edits' IDs, sorted by their bytes, and `value` and `qualifiers` are the merge's. Edits that clash are written as values of their own, and so are edits that another value of the line names as what it is another form of, by `org.nibkeep.alternative` ([Data model](model.md#4-qualifiers)), so that the form stays one of a value the export holds.
 
 Both leave out the values of secret fields, purged values, which no longer exist, and thumbnails (`std.thumbnail`), which are made again from the originals ([technical design](../Technical-design.md#98-thumbnails)).
 
@@ -115,7 +122,7 @@ sha256sum -c SHA256SUMS
 
 checks every file of the export. `nib verify --export` checks the sums too, and compares:
 
-- the export with what an export of its library's space as of `"as_of"` holds, so changes made since do not count;
+- the export with what an export of its library's space as of `"as_of"` holds, in the export's version, so changes made since do not count;
 - the manifest's counts with what the export holds.
 
 Values purged since, and types changed since in what is secret or what names an entity, make an export differ.
@@ -126,7 +133,10 @@ Importing an export into a space adds what the export holds and the space lacks.
 
 - An export whose sums do not match its files is refused, and nothing of it is imported.
 - The files of `files/` come first, each checked against the hash it is named by.
-- Each statement keeps its ID, its entity's ID, its value and its qualifiers. Of a value, an import reads only these, and whether `"replaced"` holds a moment. It ignores the other keys, and `changes.jsonl`. A statement that the space holds already is not asserted again. One that the export shows as replaced is replaced in the space too, after it is asserted if it was missing. One that the space holds as replaced stays replaced.
+- Each statement keeps its ID, its entity's ID, its value and its qualifiers. Of a value, an import reads only these, whether `"replaced"` holds a moment, and the keys `"replaces"`, `"removed_apart"` and `"edits"`. It ignores the other keys, and `changes.jsonl`. A statement that the space holds already is not asserted again. One that it lacks is asserted superseding the statements of its line that its `"replaces"` names, so that its history is as it was, and edits made apart are one value again. One that the export shows as replaced, and that no statement the import asserts replaces, is retracted, after it is asserted if it was missing. One that the space holds as replaced stays replaced.
+- A statement marked `"removed_apart"` is retracted in a change of its own, after the change that asserts the statements of its entity, if the space holds no retraction of it, even where a statement that replaces it is there already. The edits do not build on that change, so the value is in conflict with its removal, as it was.
+- A merge with `"edits"` is not imported where the space holds any of the edits, as the space merges them itself.
+- An export of version 1 has none of these three keys. Its statements come in with no history, so edits made apart compete as values of their own.
 - A definition of a type that the space already defines with entities of its own ([Data model](model.md#8-types)), as in a library whose definitions took random IDs, is not imported with its IDs. The space adds to its own definition what the export's holds and its own lacks, as defining the type again does. It leaves out a type it cannot take as it is, such as one with a field that the space defines with another kind. The definitions of the type's fields go with it.
 - NibKeep's own records of users, devices, replicas and spaces are left out, with every statement of their entities. So are the fields that govern a space, its replicas' signing keys and their owners. So an import never lets another library's replica write to the space.
 - In an export of one user, the person linked to the export's user becomes the importing user's own in the personal space, as a library made anew from its export needs. The user is linked to that person instead, and the person the user was linked to is deleted. That person must hold only a name, never changed, as a new library makes it, and nothing but the user's link may refer to it. A person whom the user described, or whom the data refers to, stays the user's, beside the export's.

@@ -6,21 +6,23 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Languages, State, TypeName, Types, Value};
+use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
 use nibkeep_std::CONTENT;
 use nibkeep_store::StoredLog;
 use nibkeep_time::Timestamp;
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use super::entities::display_name;
+use super::entities::{display_name, knows};
 use super::{Author, Library, Space, json, policies};
 use crate::NodeError;
 
-/// The version of the format of exports.
-const VERSION: u64 = 1;
+/// The version of the format of exports that this version writes; it reads every earlier
+/// one too.
+pub(crate) const VERSION: u64 = 2;
 
 /// The types of NibKeep's own records of who uses a library, recovery codes among them: an
 /// export of current values leaves them out, a merge refuses them, and edits neither give
@@ -124,10 +126,16 @@ impl Library {
 		let mut sums = Vec::new();
 		let path = directory.join("entities.jsonl");
 		let mut lines = Summed::create(&path).map_err(NodeError::file(&path))?;
-		let written = entities_of(open, stored, stored.log().state(), kind, &mut |line| {
-			lines.write_all(line.as_bytes())?;
-			lines.write_all(b"\n")
-		})?;
+		let written = entities_of(
+			open,
+			stored,
+			stored.log().state(),
+			(kind, VERSION),
+			&mut |line| {
+				lines.write_all(line.as_bytes())?;
+				lines.write_all(b"\n")
+			},
+		)?;
 		sums.push((
 			"entities.jsonl".to_owned(),
 			lines.finish().map_err(NodeError::file(&path))?,
@@ -223,7 +231,7 @@ fn entities_of<S: Statements>(
 	open: &Space,
 	stored: &StoredLog,
 	state: &State<S>,
-	kind: ExportKind,
+	form: (ExportKind, u64),
 	line: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Written, NodeError>
 where
@@ -234,7 +242,15 @@ where
 	let mut author = |change: Hash| -> Result<Option<Author>, NodeError> {
 		authors.of(open, stored, state, change, &languages)
 	};
-	write_entities(state, &open.types, &languages, kind, &mut author, line)
+	let mut builds_on = |edit: Hash, removal: Hash| knows(stored.log(), edit, removal);
+	write_entities(
+		state,
+		(&open.types, &languages),
+		form,
+		&mut author,
+		&mut builds_on,
+		line,
+	)
 }
 
 /// What the lines of an export's entities hold, besides themselves.
@@ -310,19 +326,95 @@ struct Pending {
 	/// The change that recorded it, or the purge that stated it again, and when.
 	change: ChangeKey,
 	change_at: Timestamp,
+	/// Whether it is current.
+	current: bool,
+	/// The files that it and its qualifiers refer to.
+	blobs: Vec<Hash>,
+	/// The statement that it is another form of, in another language or script, if any.
+	form_of: Option<StatementId>,
 	/// Its JSON, without the change's number.
 	value: Map<String, Json>,
 }
 
+/// The context of the IDs of the merges that an export of current values writes.
+const MERGES: &str = "nibkeep 2026-11 exported merges";
+
+/// The ID of the merge of edits made apart that an export of current values writes, the
+/// same in every export: derived with the context `nibkeep 2026-11 exported merges` from the
+/// canonical encoding of `[entity, field, edits, value, qualifiers]`, `edits` the IDs of the
+/// edits, ordered.
+fn merge_id(merged: &Statement, edits: &[StatementId]) -> StatementId {
+	let material = Cbor::Array(vec![
+		merged.entity.to_cbor(),
+		merged.field.to_cbor(),
+		Cbor::Array(edits.iter().map(ToCbor::to_cbor).collect()),
+		merged.value.to_cbor(),
+		merged.qualifiers.to_cbor(),
+	]);
+	StatementId::derived(MERGES, &cbor::to_vec(&material))
+}
+
+/// The files that a statement and its qualifiers refer to.
+fn blobs_of(statement: &Statement) -> Vec<Hash> {
+	std::iter::once(&statement.value)
+		.chain(statement.qualifiers.iter().map(|(_, qualifier)| qualifier))
+		.filter_map(|value| match value {
+			Value::Blob(hash) => Some(*hash),
+			_ => None,
+		})
+		.collect()
+}
+
+/// A statement's value, as an export writes it, without when it was recorded or replaced.
+fn value_json(statement: &Statement) -> Map<String, Json> {
+	let mut value = Map::new();
+	value.insert("statement".to_owned(), json!(statement.id.to_string()));
+	json::value(&statement.value, &mut value);
+	if !statement.qualifiers.is_empty() {
+		value.insert(
+			"qualifiers".to_owned(),
+			json::qualifiers(&statement.qualifiers),
+		);
+	}
+	value
+}
+
+/// The statements of `written` that the statement `id` replaced (`docs/spec/model.md`,
+/// section 5): directly, or through statements that the replica does not hold, such as
+/// purged ones, as a history passes through them.
+fn replaced_of<S: Statements>(
+	storage: &S,
+	id: StatementId,
+	written: &BTreeSet<StatementId>,
+) -> Result<BTreeSet<StatementId>, S::Error> {
+	let mut found = BTreeSet::new();
+	let mut seen = BTreeSet::from([id]);
+	let mut waiting = vec![id];
+	while let Some(next) = waiting.pop() {
+		for replaced in storage.replaced(next)? {
+			if !seen.insert(replaced) {
+				continue;
+			}
+			if written.contains(&replaced) {
+				found.insert(replaced);
+			} else if storage.get(replaced)?.is_none() {
+				waiting.push(replaced);
+			}
+		}
+	}
+	Ok(found)
+}
+
 /// Writes the lines of an export's entities from a state, one call of `line` each, ordered
-/// by entity ID; with, in a full export, the changes they name, whose authors `author`
-/// names by their hashes.
+/// by entity ID, in the export's `version`; with, in a full export, the changes they name,
+/// whose authors `author` names by their hashes. `knows(edit, removal)` tells whether one
+/// change builds on another, which says whether a value was edited apart from its removal.
 pub(crate) fn write_entities<S: Statements>(
 	state: &State<S>,
-	types: &Types,
-	languages: &Languages,
-	kind: ExportKind,
+	(types, languages): (&Types, &Languages),
+	(kind, version): (ExportKind, u64),
 	author: &mut dyn FnMut(Hash) -> Result<Option<Author>, NodeError>,
+	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
 	line: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Written, NodeError>
 where
@@ -343,8 +435,6 @@ where
 			continue;
 		}
 		let mut fields: BTreeMap<FieldName, Vec<Pending>> = BTreeMap::new();
-		// The files the entity's line refers to, which count only if the line is written.
-		let mut blobs = BTreeSet::new();
 		for (field, ids) in storage.of_entity(entity)? {
 			let mut values = Vec::new();
 			for id in ids {
@@ -367,23 +457,7 @@ where
 					continue;
 				}
 				let statement = recorded.statement;
-				for value in std::iter::once(&statement.value)
-					.chain(statement.qualifiers.iter().map(|(_, qualifier)| qualifier))
-				{
-					if let Value::Blob(hash) = value {
-						blobs.insert(*hash);
-					}
-				}
-
-				let mut value = Map::new();
-				value.insert("statement".to_owned(), json!(statement.id.to_string()));
-				json::value(&statement.value, &mut value);
-				if !statement.qualifiers.is_empty() {
-					value.insert(
-						"qualifiers".to_owned(),
-						json::qualifiers(&statement.qualifiers),
-					);
-				}
+				let mut value = value_json(&statement);
 				if kind == ExportKind::Full {
 					// A value that a purge stated again came in the purge, later than it was
 					// first recorded.
@@ -402,10 +476,12 @@ where
 						.change
 						.map_or(ChangeKey::Unsigned(change_at), ChangeKey::Change),
 					change_at,
+					current: replaced.is_none(),
+					blobs: blobs_of(&statement),
+					form_of: statement.qualifiers.alternative(),
 					value,
 				});
 			}
-			values.sort_by_key(|pending| (pending.at, pending.id));
 			if !values.is_empty() {
 				fields.insert(field, values);
 			}
@@ -413,7 +489,18 @@ where
 		if fields.is_empty() || (kind == ExportKind::Current && !is_given(state, entity)?) {
 			continue;
 		}
-		written.blobs.append(&mut blobs);
+		if version >= 2 {
+			match kind {
+				ExportKind::Full => note_histories(state, types, entity, &mut fields, knows)?,
+				ExportKind::Current => write_merges(state, types, entity, &mut fields)?,
+			}
+		}
+		for values in fields.values_mut() {
+			values.sort_by_key(|pending| (pending.at, pending.id));
+			for pending in values.iter() {
+				written.blobs.extend(pending.blobs.iter().copied());
+			}
+		}
 		let entity_types: Vec<String> = state
 			.types(entity)?
 			.iter()
@@ -432,6 +519,129 @@ where
 	}
 	written.changes = changes.lines;
 	Ok(written)
+}
+
+/// Notes in the values of a full export's line of an entity what each replaced, of the
+/// statements the line holds, and marks the statements that a retraction took away while an
+/// edit of their value, still current, was made apart from it, as `knows` tells: so an import
+/// builds their histories again, with the conflicts in them.
+fn note_histories<S: Statements>(
+	state: &State<S>,
+	types: &Types,
+	entity: EntityId,
+	fields: &mut BTreeMap<FieldName, Vec<Pending>>,
+	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
+) -> Result<(), NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let storage = state.storage();
+	let written: BTreeSet<StatementId> = fields
+		.values()
+		.flatten()
+		.map(|pending| pending.id)
+		.collect();
+	let mut removed = BTreeSet::new();
+	for (field, values) in fields.iter_mut() {
+		let mut edited = false;
+		for pending in values.iter_mut() {
+			let replaced = replaced_of(storage, pending.id, &written)?;
+			if replaced.is_empty() {
+				continue;
+			}
+			edited |= pending.current;
+			let replaced: Vec<String> = replaced.iter().map(ToString::to_string).collect();
+			pending.value.insert("replaces".to_owned(), json!(replaced));
+		}
+		// Only a value that has a history can have been edited apart from its removal.
+		if !edited {
+			continue;
+		}
+		let definition = types.field(field);
+		for value in state.values(entity, field, definition.as_ref())? {
+			if value.statement.entity == entity {
+				removed.extend(state.unseen_removals(&value, &mut *knows)?);
+			}
+		}
+	}
+	for pending in fields.values_mut().flatten() {
+		if removed.contains(&pending.id) {
+			pending
+				.value
+				.insert("removed_apart".to_owned(), json!(true));
+		}
+	}
+	Ok(())
+}
+
+/// Writes in an export of current values each merge of edits made apart as one value, as
+/// every reader shows it: under an ID derived from the edits and the merge, with the IDs of
+/// the edits. Edits that clash stay values of their own, and so do edits that another value
+/// of the line is a form of, which would otherwise be a form of nothing.
+fn write_merges<S: Statements>(
+	state: &State<S>,
+	types: &Types,
+	entity: EntityId,
+	fields: &mut BTreeMap<FieldName, Vec<Pending>>,
+) -> Result<(), NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let forms_of: BTreeSet<StatementId> = fields
+		.values()
+		.flatten()
+		.filter_map(|pending| pending.form_of)
+		.collect();
+	for (field, values) in fields.iter_mut() {
+		if values.len() < 2 {
+			continue;
+		}
+		let definition = types.field(field);
+		let mut pending: BTreeMap<StatementId, Pending> = std::mem::take(values)
+			.into_iter()
+			.map(|pending| (pending.id, pending))
+			.collect();
+		for value in state.values(entity, field, definition.as_ref())? {
+			if value.statement.entity != entity {
+				continue;
+			}
+			if !value.is_merged()
+				|| value.clash.is_some()
+				|| value.heads.iter().any(|head| forms_of.contains(head))
+			{
+				values.extend(value.heads.iter().filter_map(|id| pending.remove(id)));
+				continue;
+			}
+			let edits: Vec<Pending> = value
+				.heads
+				.iter()
+				.filter_map(|id| pending.remove(id))
+				.collect();
+			let Some(first) = edits.iter().min_by_key(|edit| (edit.at, edit.id)) else {
+				continue;
+			};
+			let id = merge_id(&value.statement, &value.heads);
+			let mut merged = value.statement.into_owned();
+			merged.id = id;
+			let mut object = value_json(&merged);
+			let heads: Vec<String> = value.heads.iter().map(ToString::to_string).collect();
+			object.insert("edits".to_owned(), json!(heads));
+			values.push(Pending {
+				at: first.at,
+				id,
+				change: first.change,
+				change_at: first.change_at,
+				current: true,
+				blobs: blobs_of(&merged),
+				form_of: merged.qualifiers.alternative(),
+				value: object,
+			});
+		}
+		// What the state does not show among its values, as a faulty statement may not be,
+		// stays as it was.
+		values.extend(pending.into_values());
+	}
+	Ok(())
 }
 
 /// The fields of an entity's line, as JSON; with, if `changes` are given, the number of
@@ -660,7 +870,7 @@ impl Write for Summed {
 fn readme(kind: ExportKind) -> String {
 	let holds = match kind {
 		ExportKind::Full => {
-			"every value its entities have had, with when each was recorded, by whom, and when it was replaced"
+			"every value its entities have had, with when each was recorded, by whom, what it replaced, and when it was replaced"
 		}
 		ExportKind::Current => {
 			"the values its entities have now, without who recorded them or when"
@@ -777,10 +987,16 @@ impl Library {
 		open.stored.reading(|stored| {
 			let then = stored.log().state_as_of(manifest.as_of);
 			let mut expected = Vec::new();
-			let written = entities_of(open, stored, &then, manifest.kind, &mut |line| {
-				expected.push(line.to_owned());
-				Ok(())
-			})?;
+			let written = entities_of(
+				open,
+				stored,
+				&then,
+				(manifest.kind, manifest.version),
+				&mut |line| {
+					expected.push(line.to_owned());
+					Ok(())
+				},
+			)?;
 			// A file gone or damaged is told of by the sums; its lines are compared as they are.
 			let held = fs::read(directory.join("entities.jsonl")).unwrap_or_default();
 			let held = String::from_utf8_lossy(&held);
@@ -851,6 +1067,8 @@ pub(crate) struct Manifest {
 	pub(crate) as_of: u64,
 	pub(crate) as_of_text: Option<String>,
 	pub(crate) kind: ExportKind,
+	/// The version of the format it is written in.
+	pub(crate) version: u64,
 	/// How many entities and files it says it holds.
 	pub(crate) entities: Option<usize>,
 	pub(crate) files: Option<usize>,
@@ -867,12 +1085,12 @@ pub(crate) fn read_manifest(directory: &Path) -> Result<Manifest, String> {
 	if manifest["format"] != "nibkeep-export" {
 		return Err("its manifest names no nibkeep-export".to_owned());
 	}
-	if manifest["version"] != VERSION {
+	let Some(version @ 1..=VERSION) = manifest["version"].as_u64() else {
 		return Err(format!(
 			"it is of version {}, which this version does not read",
 			manifest["version"]
 		));
-	}
+	};
 	let space = manifest["space"]["id"]
 		.as_str()
 		.and_then(|id| id.parse().ok())
@@ -909,6 +1127,7 @@ pub(crate) fn read_manifest(directory: &Path) -> Result<Manifest, String> {
 		as_of,
 		as_of_text,
 		kind,
+		version,
 		entities: count("entities"),
 		files: count("files"),
 		missing_files,

@@ -222,6 +222,7 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **`nib mcp serve`, on an AI agent's replica, connects as before,** without the sync role.
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
 - **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. *Mitigation:* limits measured on phones, and raised as far as they allow.
+- **An import asserts no statement that the space holds already,** so one brought in before, as from an export of version 1, keeps the history it has there, and its edits made apart compete as values of their own ([Export](spec/export.md#7-importing)). *Mitigation:* assert such a statement again, superseding what the export says it replaced.
 - **Two devices that change one repository's record apart,** as with two branches checked out at once, record two edits that clash; a clone takes the one in the statement with the smallest ID until a device records another. *Mitigation:* `nib status` lists the conflict, for the person to settle.
 
 ## 4. Not built yet
@@ -287,6 +288,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **The library-wide `nib status` lists a tree's file whose branches clash, but not two files at one path,** which the tree's own status lists; and it merges the branches of each file that has several again, reading their contents, until the file's next commit. *Mitigation:* the files at one path read with the tree's state, and the merges that the index holds taken from it.
 - **A folder whose `.git` is a file,** as a worktree's or a submodule's, is left out and recorded as nothing.
 - **A Git repository with other remotes where a tree records one** is taken as the tree's, with nothing cloned or said, when the tree is written there, and the next commit records its remotes; something there that holds no repository is listed as not cloned. *Mitigation:* `nib clone` asks Git for each repository's remotes, and lists one that shares none with the record.
+- **An export of current values writes each branch of a tree's file as a value of its own where both changed its content,** as contents merge whole there, where the tree shows their merge by lines ([Export](spec/export.md#3-entities)). A full export holds their history, which an import builds again. *Mitigation:* the tree's merge, as the index of its copy holds it, in the export.
 - **When a library's folder moves, its trees' `.nib` files outside it still name the old folder** ([technical design](Technical-design.md#15-trees)). A command in such a tree's folder says so, and `nib init FOLDER`, run in the library's new folder, writes the file again, one tree at a time. *Mitigation:* the library, opened in its new folder, writes the files of its trees on this device.
 
 ### Types and vocabulary

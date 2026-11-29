@@ -2,7 +2,7 @@
 
 These are the formats that NibKeep stores and sends, described precisely enough to write another implementation ([P3](../Design.md#p3-your-data-outlives-nibkeep)). A format is specified here before anything relies on it.
 
-All the specifications are at version 1 ([the plan](../Plan.md#version-1-of-the-formats)). Every change to a format changes its version and, for structures that carry one, their suite number. Each new version says whether engines that know only the previous version can still read and write what it stores, or must leave it alone ([technical design](../Technical-design.md#710-separate-apps-on-one-library)).
+Each specification gives its version, which started at 1 ([the plan](../Plan.md#version-1-of-the-formats)). Every change to a format changes its version and, for structures that carry one, their suite number. Each new version says whether engines that know only the previous version can still read and write what it stores, or must leave it alone ([technical design](../Technical-design.md#710-separate-apps-on-one-library)).
 
 | Specification | Covers |
 | --- | --- |

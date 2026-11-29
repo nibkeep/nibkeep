@@ -51,11 +51,25 @@ pub struct Imported {
 }
 
 /// A line of an export's entities, as an import reads it: its entity, whether it is one of
-/// NibKeep's own records, and its statements, each with whether the export shows it replaced.
+/// NibKeep's own records, and its statements.
 struct Line {
 	entity: EntityId,
 	own_record: bool,
-	held: Vec<(Statement, bool)>,
+	held: Vec<Held>,
+}
+
+/// A statement of a line of an export, with what the export says of it besides
+/// (`docs/spec/export.md`, section 3).
+struct Held {
+	statement: Statement,
+	/// Whether the export shows it replaced.
+	replaced: bool,
+	/// The statements of the line that it replaced.
+	replaces: Vec<StatementId>,
+	/// Whether a retraction took it away while an edit of its value was made apart from it.
+	removed_apart: bool,
+	/// Of a merge of edits made apart, in an export of current values, the edits.
+	edits: Vec<StatementId>,
 }
 
 /// What an entity of an export defines, if it defines a type or a field.
@@ -71,8 +85,8 @@ impl Line {
 	fn current(&self) -> impl Iterator<Item = &Statement> {
 		self.held
 			.iter()
-			.filter(|(_, replaced)| !replaced)
-			.map(|(statement, _)| statement)
+			.filter(|held| !held.replaced)
+			.map(|held| &held.statement)
 	}
 
 	/// Of a record of a user, the persons that the user is linked to.
@@ -313,11 +327,16 @@ impl Library {
 			});
 		// Those that come in as they are go together in one change, as definitions do.
 		let mut operations = Vec::new();
+		let mut apart = Vec::new();
 		for line in &as_they_are {
-			operations.extend(self.lacking(space, line, imported)?);
+			let lacking = self.lacking(space, line, imported)?;
+			operations.extend(lacking.operations);
+			apart.extend(lacking.apart);
 		}
-		if !operations.is_empty() {
-			self.commit(space, operations, wall_millis, rng)?;
+		for operations in [operations, apart] {
+			if !operations.is_empty() {
+				self.commit(space, operations, wall_millis, rng)?;
+			}
 		}
 		// What the rest define, read as a space reads its own definitions, with how many lines
 		// each type takes.
@@ -332,13 +351,11 @@ impl Library {
 			if let Some(name) = name {
 				*lines_of.entry(name).or_default() += 1;
 			}
-			for (statement, replaced) in &line.held {
-				if !replaced {
-					let Ok(()) = state.apply(
-						&Operation::assert(statement.clone()),
-						Timestamp::new(wall_millis, 0),
-					);
-				}
+			for held in line.held.iter().filter(|held| !held.replaced) {
+				let Ok(()) = state.apply(
+					&Operation::assert(held.statement.clone()),
+					Timestamp::new(wall_millis, 0),
+				);
 			}
 		}
 		let mut defined = Types::new();
@@ -464,7 +481,8 @@ impl Library {
 	}
 
 	/// Imports one entity of an export: the statements of its line that the space lacks,
-	/// and the replacements that it lacks, in one change.
+	/// and the replacements that it lacks, in one change; then, in a change of its own, the
+	/// removals that edits were made apart from.
 	fn import_entity(
 		&mut self,
 		space: SpaceId,
@@ -473,54 +491,123 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let operations = self.lacking(space, line, imported)?;
-		if operations.is_empty() {
-			return Ok(());
+		let lacking = self.lacking(space, line, imported)?;
+		for operations in [lacking.operations, lacking.apart] {
+			if !operations.is_empty() {
+				self.commit(space, operations, wall_millis, rng)?;
+			}
 		}
-		self.commit(space, operations, wall_millis, rng)
+		Ok(())
 	}
 
 	/// What the space lacks of a line of an export, counted in `imported`: the assertions of
-	/// the statements it does not hold, and a retraction of those that the export shows
-	/// replaced and it does not; nothing of NibKeep's own records, nor of the fields that
-	/// govern a space.
+	/// the statements it does not hold, each replacing what the export says it replaced, and
+	/// a retraction of those that the export shows replaced and the space does not, unless
+	/// one of those assertions replaces them; and apart, a retraction of those that a removal
+	/// took away while an edit was made apart from it, where the space holds no retraction of
+	/// them. Nothing of NibKeep's own records, nor of the fields that govern a space, nor a
+	/// merge of edits that the space holds any of.
 	fn lacking(
 		&self,
 		space: SpaceId,
 		line: &Line,
 		imported: &mut Imported,
-	) -> Result<Vec<Operation>, NodeError> {
+	) -> Result<Lacking, NodeError> {
+		let mut lacking = Lacking::default();
 		if line.own_record {
 			imported.skipped += 1;
-			return Ok(Vec::new());
+			return Ok(lacking);
 		}
 		imported.entities += 1;
-		let mut operations = Vec::new();
-		let mut retract: Vec<StatementId> = Vec::new();
-		{
-			let storage = self.space(space)?.stored.log().state().storage();
-			for (statement, replaced) in &line.held {
-				if fields::is_governing(&statement.field) {
-					continue;
-				}
-				let known = storage.contains(statement.id)?;
-				if !known {
-					operations.push(Operation::assert(statement.clone()));
-					imported.added += 1;
-				}
-				if *replaced && (!known || !storage.is_superseded(statement.id)?) {
-					retract.push(statement.id);
-				}
+		let storage = self.space(space)?.stored.log().state().storage();
+		// What a statement replaced is of its line alone.
+		let of_line: BTreeSet<StatementId> =
+			line.held.iter().map(|held| held.statement.id).collect();
+		let mut taken = Vec::new();
+		for held in &line.held {
+			if fields::is_governing(&held.statement.field) {
+				continue;
+			}
+			// A space that holds any of a merge's edits merges them itself.
+			let mut holds_an_edit = false;
+			for &edit in &held.edits {
+				holds_an_edit |= storage.contains(edit)?;
+			}
+			if holds_an_edit {
+				continue;
+			}
+			let known = storage.contains(held.statement.id)?;
+			if !known {
+				lacking.operations.push(Operation::replace(
+					held.statement.clone(),
+					held.replaces
+						.iter()
+						.copied()
+						.filter(|id| of_line.contains(id)),
+				));
+				imported.added += 1;
+			}
+			taken.push((held, known));
+		}
+		// What an assertion of this import replaces needs no retraction.
+		let replaced_now: BTreeSet<StatementId> = taken
+			.iter()
+			.filter(|(_, known)| !known)
+			.flat_map(|(held, _)| held.replaces.iter().copied())
+			.filter(|id| of_line.contains(id))
+			.collect();
+		let mut retract = Vec::new();
+		let mut apart = Vec::new();
+		for (held, known) in taken {
+			let id = held.statement.id;
+			// One that the space holds as replaced stays replaced.
+			let replaced_here = known && storage.is_superseded(id)?;
+			if held.replaced && !replaced_here {
+				imported.replaced += 1;
+			}
+			// A removal that an edit was made apart from comes after the edit, even where the
+			// edit replaced the statement already, as in an import that stopped between them.
+			if held.removed_apart && storage.removals(id)?.is_empty() {
+				apart.push(id);
+			} else if held.replaced && !replaced_here && !replaced_now.contains(&id) {
+				retract.push(id);
 			}
 		}
-		if let Some((statement, _)) = line.held.first()
-			&& !retract.is_empty()
-		{
-			imported.replaced += retract.len();
-			operations.push(Operation::retract(statement.entity, retract));
+		if !retract.is_empty() {
+			lacking
+				.operations
+				.push(Operation::retract(line.entity, retract));
 		}
-		Ok(operations)
+		if !apart.is_empty() {
+			lacking.apart.push(Operation::retract(line.entity, apart));
+		}
+		Ok(lacking)
 	}
+}
+
+/// What a space lacks of a line of an export: what one change writes, and what a change
+/// after it writes, the removals that edits were made apart from, so that those edits do not
+/// build on them.
+#[derive(Default)]
+struct Lacking {
+	operations: Vec<Operation>,
+	apart: Vec<Operation>,
+}
+
+/// Reads the statement IDs of a key of a value of an export, if it has the key.
+fn read_ids(value: &Json, key: &str) -> Result<Vec<StatementId>, String> {
+	let Some(ids) = value.get(key) else {
+		return Ok(Vec::new());
+	};
+	ids.as_array()
+		.ok_or_else(|| format!("{key} that is no list"))?
+		.iter()
+		.map(|id| {
+			id.as_str()
+				.and_then(|id| id.parse().ok())
+				.ok_or_else(|| format!("{key} that names no statement"))
+		})
+		.collect()
 }
 
 /// Reads a line of an export's entities.
@@ -561,7 +648,13 @@ fn read_line(line: &str) -> Result<Line, String> {
 			let replaced = value
 				.get("replaced")
 				.is_some_and(|replaced| !replaced.is_null());
-			held.push((statement, replaced));
+			held.push(Held {
+				statement,
+				replaced,
+				replaces: read_ids(value, "replaces")?,
+				removed_apart: value.get("removed_apart") == Some(&Json::Bool(true)),
+				edits: read_ids(value, "edits")?,
+			});
 		}
 	}
 	Ok(Line {

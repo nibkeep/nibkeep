@@ -1,14 +1,18 @@
 //! Conflicts: edits of one value made apart merge and show once, those that clash are marked,
 //! listed and seen three ways, a value edited apart from its removal is a conflict, and an
 //! edit that names every edit behind a value settles it. Secret values merge and conflict as
-//! ordinary ones do.
+//! ordinary ones do. Edits made apart, and their conflicts, come back from an export.
 
-use crate::common::{library, now, this_day, today};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::common::{library, now, sum_again, this_day, today};
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldDef, FieldName, TypeDef, TypeName, Value, ValueKind};
-use nibkeep_node::{Edit, Library, NewProtection, Piece, ShownValue, Unlocker};
+use nibkeep_node::{Edit, ExportKind, Library, NewProtection, Piece, ShownValue, Unlocker};
 use nibkeep_testkit::TestRng;
+use serde_json::{Value as Json, json};
 
 const RECIPE: TypeName = TypeName::from_static("local.recipe");
 
@@ -679,5 +683,434 @@ fn values_set_together_stay_apart_secret_ones_too() {
 				.expect("unlocks");
 			assert_eq!(apart(&library), expected);
 		}
+	}
+}
+
+/// A directory for an export, apart from any library's.
+fn export_directory(name: &str) -> PathBuf {
+	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, exported"))
+		.join("export")
+}
+
+/// The library's export of its personal space, in a directory of its own.
+fn exported(library: &Library, name: &str, kind: ExportKind) -> PathBuf {
+	let directory = export_directory(name);
+	library
+		.export(library.personal_space(), &directory, kind)
+		.expect("exports");
+	directory
+}
+
+/// The values of an entity's field, as an export's line of the entity writes them.
+fn exported_values(directory: &Path, entity: EntityId, field: &FieldName) -> Vec<Json> {
+	let entities = fs::read_to_string(directory.join("entities.jsonl")).expect("entities");
+	let line = entities
+		.lines()
+		.map(|line| serde_json::from_str::<Json>(line).expect("JSON"))
+		.find(|line| line["id"] == json!(entity.to_string()))
+		.expect("the entity's line");
+	line["fields"]
+		.as_array()
+		.expect("fields")
+		.iter()
+		.find(|written| written["name"] == json!(field.to_string()))
+		.map_or_else(Vec::new, |written| {
+			written["values"].as_array().expect("values").clone()
+		})
+}
+
+/// The text form of statement IDs.
+fn ids(statements: &[StatementId]) -> Json {
+	json!(
+		statements
+			.iter()
+			.map(ToString::to_string)
+			.collect::<Vec<_>>()
+	)
+}
+
+/// Checks an export against the library it came from.
+fn assert_verified(library: &Library, directory: &Path) {
+	let check = library.verify_export(directory).expect("checks");
+	nibkeep_testkit::assert_empty!(check.problems);
+}
+
+#[test]
+fn edits_made_apart_come_back_from_an_export_as_one_value() {
+	for (test, one, other, clash) in [
+		(
+			"conflicts export merge",
+			"Mix flour, milk and two eggs.",
+			"Mix flor, milk and two eggs. Serve with jam.",
+			false,
+		),
+		(
+			"conflicts export clash",
+			"Mix flour, milk and three eggs.",
+			"Mix flor, milk and 2 eggs.",
+			true,
+		),
+	] {
+		let (mut from, recipe, mut rng) =
+			edited_apart(test, &method(), "Mix flor, milk and two eggs.", one, other);
+		let before = shown(&from, recipe, &method()).remove(0);
+		let directory = exported(&from, test, ExportKind::Full);
+		assert_verified(&from, &directory);
+		// Each edit names what it replaced: the statement that both started from.
+		let values = exported_values(&directory, recipe, &method());
+		assert_eq!(values.len(), 3, "{test}");
+		let base = &values[0];
+		assert_eq!(base.get("replaces"), None);
+		for edit in &values[1..] {
+			assert_eq!(edit["replaces"], json!([base["statement"]]), "{test}");
+		}
+		// A library made from the export shows them as one value, as the one it came from.
+		let (_, mut into) = library(&format!("{test}, into"), &mut rng);
+		let personal = into.personal_space();
+		into.import(personal, &directory, now() + 3_600_000, &mut rng)
+			.expect("imports");
+		let after = shown(&into, recipe, &method());
+		assert_eq!(after.len(), 1, "{test}");
+		assert_eq!(after[0].value, before.value);
+		assert_eq!(after[0].statements, before.statements);
+		assert_eq!(after[0].conflict.is_some(), clash, "{test}");
+		// Nothing comes back into the library it came from.
+		let changes = changes(&from);
+		let personal = from.personal_space();
+		let back = from
+			.import(personal, &directory, now() + 3_600_000, &mut rng)
+			.expect("imports back");
+		assert_eq!((back.added, back.replaced), (0, 0), "{test}");
+		assert_eq!(self::changes(&from), changes, "{test}");
+	}
+}
+
+#[test]
+fn a_value_edited_apart_from_its_removal_stays_in_conflict_through_an_export() {
+	let test = "conflicts export removal";
+	let mut rng = TestRng::new(test);
+	let (mut from, recipe) = with_a_recipe(test, &method(), "Fry the eggs.", &mut rng);
+	let showing = shown(&from, recipe, &method())[0].statements.clone();
+	edit(
+		&mut from,
+		recipe,
+		vec![Edit::Set(method(), vec![text("Boil the eggs.")])],
+		&mut rng,
+	);
+	edit(
+		&mut from,
+		recipe,
+		vec![Edit::Replace {
+			field: method(),
+			shown: showing.clone(),
+			values: Vec::new(),
+		}],
+		&mut rng,
+	);
+	let directory = exported(&from, test, ExportKind::Full);
+	assert_verified(&from, &directory);
+	// The removed statement says that the edit was made apart from its removal.
+	let values = exported_values(&directory, recipe, &method());
+	assert_eq!(values.len(), 2);
+	assert_eq!(values[0]["statement"], ids(&showing)[0]);
+	assert_eq!(values[0]["removed_apart"], json!(true));
+	assert_eq!(values[1].get("removed_apart"), None);
+	assert_eq!(values[1]["replaces"], ids(&showing));
+	let (_, mut into) = library(&format!("{test}, into"), &mut rng);
+	let personal = into.personal_space();
+	into.import(personal, &directory, now() + 3_600_000, &mut rng)
+		.expect("imports");
+	let after = shown(&into, recipe, &method());
+	assert_eq!(after.len(), 1);
+	assert_eq!(after[0].value, text("Boil the eggs."));
+	let conflict = after[0].conflict.clone().expect("a conflict");
+	assert_eq!((conflict.clash, conflict.removed), (false, showing.clone()));
+	// A library that holds the edit and not the removal, as one whose import stopped between
+	// them, takes the removal after the edit.
+	let stripped = exported(&from, &format!("{test} stripped"), ExportKind::Full);
+	let entities = fs::read_to_string(stripped.join("entities.jsonl")).expect("entities");
+	assert!(entities.contains("\"removed_apart\":true,"));
+	fs::write(
+		stripped.join("entities.jsonl"),
+		entities.replace("\"removed_apart\":true,", ""),
+	)
+	.expect("writes");
+	sum_again(&stripped, "entities.jsonl");
+	let (_, mut partial) = library(&format!("{test}, partial"), &mut rng);
+	let space = partial.personal_space();
+	partial
+		.import(space, &stripped, now() + 3_600_000, &mut rng)
+		.expect("imports");
+	assert_eq!(shown(&partial, recipe, &method())[0].conflict, None);
+	partial
+		.import(space, &directory, now() + 7_200_000, &mut rng)
+		.expect("imports");
+	let conflict = shown(&partial, recipe, &method())[0]
+		.conflict
+		.clone()
+		.expect("a conflict");
+	assert_eq!(conflict.removed, showing);
+	// Importing it again, or into the library it came from, adds nothing.
+	let again = into
+		.import(personal, &directory, now() + 7_200_000, &mut rng)
+		.expect("imports again");
+	assert_eq!((again.added, again.replaced), (0, 0));
+	let changes = changes(&from);
+	let personal = from.personal_space();
+	let back = from
+		.import(personal, &directory, now() + 3_600_000, &mut rng)
+		.expect("imports back");
+	assert_eq!((back.added, back.replaced), (0, 0));
+	assert_eq!(self::changes(&from), changes);
+	// Once settled, the export marks nothing, and the value comes back settled.
+	let value = shown(&from, recipe, &method()).remove(0);
+	edit(
+		&mut from,
+		recipe,
+		vec![Edit::Settle {
+			field: method(),
+			statements: value.statements.clone(),
+			values: vec![value.value.clone()],
+		}],
+		&mut rng,
+	);
+	let directory = exported(&from, &format!("{test} settled"), ExportKind::Full);
+	assert!(
+		exported_values(&directory, recipe, &method())
+			.iter()
+			.all(|value| value.get("removed_apart").is_none())
+	);
+	let (_, mut into) = library(&format!("{test} settled, into"), &mut rng);
+	let personal = into.personal_space();
+	into.import(personal, &directory, now() + 3_600_000, &mut rng)
+		.expect("imports");
+	let after = shown(&into, recipe, &method());
+	assert_eq!(after.len(), 1);
+	assert_eq!(after[0].value, text("Boil the eggs."));
+	assert_eq!(after[0].conflict, None);
+}
+
+#[test]
+fn an_export_of_current_values_writes_a_merge_as_it_shows() {
+	let test = "conflicts export current";
+	let (mut from, recipe, mut rng) = edited_apart(
+		test,
+		&method(),
+		"Mix flor, milk and two eggs. Fry on a hot pan.",
+		"Mix flour, milk and two eggs. Fry on a hot pan.",
+		"Mix flor, milk and two eggs. Fry on a hot pan. Serve with jam.",
+	);
+	let before = shown(&from, recipe, &method()).remove(0);
+	let directory = exported(&from, test, ExportKind::Current);
+	assert_verified(&from, &directory);
+	// One value, the merge, under an ID of its own, that names the edits behind it.
+	let values = exported_values(&directory, recipe, &method());
+	assert_eq!(values.len(), 1);
+	assert_eq!(
+		values[0]["value"],
+		json!("Mix flour, milk and two eggs. Fry on a hot pan. Serve with jam.")
+	);
+	assert_eq!(values[0]["edits"], ids(&before.statements));
+	let merge = values[0]["statement"].clone();
+	assert!(
+		!ids(&before.statements)
+			.as_array()
+			.expect("IDs")
+			.contains(&merge)
+	);
+	// Every export of it writes the same.
+	let again = exported(&from, &format!("{test} again"), ExportKind::Current);
+	assert_eq!(
+		fs::read(directory.join("entities.jsonl")).expect("entities"),
+		fs::read(again.join("entities.jsonl")).expect("entities")
+	);
+	// A library that holds none of the edits takes the merge as a value of its own.
+	let (_, mut into) = library(&format!("{test}, into"), &mut rng);
+	let personal = into.personal_space();
+	into.import(personal, &directory, now() + 3_600_000, &mut rng)
+		.expect("imports");
+	let after = shown(&into, recipe, &method());
+	assert_eq!(after.len(), 1);
+	assert_eq!(after[0].value, before.value);
+	assert_eq!(ids(&after[0].statements), json!([merge]));
+	assert_eq!(after[0].conflict, None);
+	// One that holds them merges them itself, and takes nothing.
+	let changes = changes(&from);
+	let personal = from.personal_space();
+	let back = from
+		.import(personal, &directory, now() + 3_600_000, &mut rng)
+		.expect("imports back");
+	assert_eq!((back.added, back.replaced), (0, 0));
+	assert_eq!(self::changes(&from), changes);
+}
+
+#[test]
+fn an_export_of_current_values_writes_edits_that_clash_apart() {
+	let test = "conflicts export current clash";
+	let (from, recipe, _) = edited_apart(
+		test,
+		&method(),
+		"Mix two eggs.",
+		"Mix three eggs.",
+		"Mix 2 eggs.",
+	);
+	let before = shown(&from, recipe, &method()).remove(0);
+	assert!(before.conflict.is_some());
+	let directory = exported(&from, test, ExportKind::Current);
+	assert_verified(&from, &directory);
+	let values = exported_values(&directory, recipe, &method());
+	assert!(values.iter().all(|value| value.get("edits").is_none()));
+	let mut written: Vec<String> = values
+		.iter()
+		.map(|value| value["statement"].as_str().expect("an ID").to_owned())
+		.collect();
+	written.sort();
+	assert_eq!(json!(written), ids(&before.statements));
+}
+
+#[test]
+fn an_export_of_current_values_writes_edits_that_a_form_names_apart() {
+	let test = "conflicts export current form";
+	let (mut from, recipe, mut rng) = edited_apart(
+		test,
+		&method(),
+		"Mix flor and milk.",
+		"Mix flour and milk.",
+		"Mix flor and milk. Serve hot.",
+	);
+	let before = shown(&from, recipe, &method()).remove(0);
+	assert_eq!(before.conflict, None);
+	edit(
+		&mut from,
+		recipe,
+		vec![Edit::AddForm {
+			field: method(),
+			of: None,
+			value: text("Mélanger la farine et le lait."),
+		}],
+		&mut rng,
+	);
+	let directory = exported(&from, test, ExportKind::Current);
+	assert_verified(&from, &directory);
+	// The form names an edit, which stays in the export, with the other edit beside it.
+	let values = exported_values(&directory, recipe, &method());
+	assert!(values.iter().all(|value| value.get("edits").is_none()));
+	let written: Vec<&str> = values
+		.iter()
+		.map(|value| value["statement"].as_str().expect("an ID"))
+		.collect();
+	for id in &before.statements {
+		assert!(written.contains(&id.to_string().as_str()));
+	}
+	let form = values
+		.iter()
+		.find(|value| value["value"] == json!("Mélanger la farine et le lait."))
+		.expect("the form");
+	let named = form["qualifiers"]["org.nibkeep.alternative"]["value"]
+		.as_str()
+		.expect("the value it is a form of");
+	assert!(written.contains(&named));
+}
+
+/// Rewrites an export as version 1 wrote it: without what each value replaced, and in an
+/// export of current values, each edit of `field` as a value of its own, with the text
+/// `edits` gives it.
+fn as_version_1(
+	directory: &Path,
+	entity: EntityId,
+	field: &FieldName,
+	edits: &[(StatementId, &str)],
+) {
+	let mut lines = String::new();
+	for line in fs::read_to_string(directory.join("entities.jsonl"))
+		.expect("entities")
+		.lines()
+	{
+		let mut line: Json = serde_json::from_str(line).expect("JSON");
+		let this = line["id"] == json!(entity.to_string());
+		for written in line["fields"].as_array_mut().expect("fields") {
+			let merged = written["values"]
+				.as_array()
+				.expect("values")
+				.iter()
+				.any(|value| value.get("edits").is_some());
+			if this && written["name"] == json!(field.to_string()) && merged {
+				written["values"] = edits
+					.iter()
+					.map(
+						|(id, text)| json!({ "kind": "text", "statement": id.to_string(), "value": text }),
+					)
+					.collect();
+			}
+			for value in written["values"].as_array_mut().expect("values") {
+				let object = value.as_object_mut().expect("an object");
+				object.remove("replaces");
+				object.remove("removed_apart");
+			}
+		}
+		lines.push_str(&line.to_string());
+		lines.push('\n');
+	}
+	fs::write(directory.join("entities.jsonl"), lines).expect("writes");
+	sum_again(directory, "entities.jsonl");
+	let path = directory.join("manifest.json");
+	let mut manifest: Json =
+		serde_json::from_str(&fs::read_to_string(&path).expect("a manifest")).expect("JSON");
+	manifest["version"] = json!(1);
+	let text = serde_json::to_string_pretty(&manifest).expect("JSON") + "\n";
+	fs::write(&path, text).expect("writes");
+	sum_again(directory, "manifest.json");
+}
+
+#[test]
+fn an_export_of_version_1_still_imports_and_checks() {
+	let test = "conflicts export version 1";
+	let (one, other) = (
+		"Mix flour, milk and two eggs.",
+		"Mix flor, milk and two eggs. Serve with jam.",
+	);
+	let (from, recipe, mut rng) =
+		edited_apart(test, &method(), "Mix flor, milk and two eggs.", one, other);
+	let statements = shown(&from, recipe, &method()).remove(0).statements;
+	let personal = from.personal_space();
+	let view = from
+		.conflict(personal, recipe, &method(), statements[0], this_day())
+		.expect("reads")
+		.expect("the value");
+	let edits: Vec<(StatementId, &str)> = view
+		.edits
+		.iter()
+		.map(|side| {
+			let written = if side.value == Some(text(one)) {
+				one
+			} else {
+				other
+			};
+			(side.statement, written)
+		})
+		.collect();
+	for kind in [ExportKind::Full, ExportKind::Current] {
+		let name = format!("{test} {kind:?}");
+		let directory = exported(&from, &name, kind);
+		as_version_1(&directory, recipe, &method(), &edits);
+		// It checks against the library as version 1 wrote it.
+		assert_verified(&from, &directory);
+		// And imports as it did, every statement with its ID and value.
+		let (_, mut into) = library(&format!("{name}, into"), &mut rng);
+		let personal = into.personal_space();
+		let imported = into
+			.import(personal, &directory, now() + 3_600_000, &mut rng)
+			.expect("imports");
+		assert!(imported.added > 0);
+		let mut after: Vec<StatementId> = into
+			.entity(personal, recipe, this_day())
+			.expect("a space")
+			.expect("the recipe")
+			.values(&method())
+			.iter()
+			.flat_map(|value| value.statements.clone())
+			.collect();
+		after.sort();
+		assert_eq!(after, statements, "{kind:?}");
 	}
 }
