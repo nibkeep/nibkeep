@@ -221,7 +221,7 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A login entry that another computer's dotfolders brought** shows in the startup settings beside this computer's, under the same name. *Mitigation:* `nibsync` started from an entry whose replica is not on this computer removes the entry and ends.
 - **`nib mcp serve`, on an AI agent's replica, connects as before,** without the sync role.
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
-- **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. *Mitigation:* limits measured on phones, and raised as far as they allow.
+- **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. **The work outside the limits grows with the text:** a merge holds about 36 bytes for each byte of its three texts, so two files near the 64 MiB that a tree reads would take gigabytes, more than a phone has, and its worst case within the limits takes over two seconds on a phone's slower cores. *Mitigation:* texts over a size merge whole, as content that is no text does, and a lower budget of steps, both measured on phones: a new version of the merge.
 - **An import asserts no statement that the space holds already,** so one brought in before, as from an export of version 1, keeps the history it has there, and its edits made apart compete as values of their own ([Export](spec/export.md#7-importing)). *Mitigation:* assert such a statement again, superseding what the export says it replaced.
 
 ## 4. Not built yet
@@ -323,7 +323,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **Tests that failed once or twice and passed when run again,** each worth a look if it comes back:
   - The tests of several programs on one replica (`several.rs`) on Windows, where a busy writer keeps another program's opening waiting past SQLite's 5 s. The burst that commits by itself, above, may end it.
   - `an_endpoint_takes_its_port_or_the_next_free_one` (`crates/nibkeep-net/tests/connections.rs`) on CI's Windows runner, which gave the endpoint none of the ten ports from 53391, likely because Windows had reserved them. *Mitigation:* an endpoint that finds none of its ports takes one the system gives, which DNS-SD announces like any.
-  - The end-to-end story of two devices, when every story ran at once, listed the revoked device with its last sync instead of `(revoked)` alone: once as `(synced …; revoked)`, and on 2026-11-16 as `(last sync failed …: the other device is no replica of this library; revoked)`. Alone, it passed both times.
+  - The end-to-end story of two devices, when every story ran at once, listed the revoked device with its last sync instead of `(revoked)` alone: once as `(synced …; revoked)`, and once as `(last sync failed …: the other device is no replica of this library; revoked)`. Alone, it passed both times.
 
 ### What no test covers
 
