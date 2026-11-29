@@ -701,6 +701,7 @@ pub(crate) fn status_command<E: Environment>(
 	environment: &E,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
+	choose_tree_space(library, None, environment)?;
 	let (tree, root) = tree_here(library, environment)?;
 	let space = library.default_space();
 	let mut status = if listing.ignored {

@@ -721,6 +721,29 @@ fn status_lists_the_files_that_did_not_change_and_what_is_ignored_when_asked() {
 }
 
 #[test]
+fn status_lists_every_file_of_a_tree_in_another_space() {
+	let mut test = library("tree status all in a space");
+	let top = test.here.clone();
+	test.nib(&["space", "new", "Work"]).expect("makes");
+	test.here = top.join("work");
+	write(&test.here, "notes.md", "# Notes\n");
+	write(&test.here, ".nibignore", "*.log\n");
+	write(&test.here, "build.log", "noise\n");
+	test.nib(&["--space", "Work", "init", "--yes"])
+		.expect("starts");
+	write(&test.here, "draft.md", "# Draft\n");
+	// The space is the tree's, here as without --all, not the library's first.
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		"new       draft.md\n"
+	);
+	assert_eq!(
+		test.nib(&["status", "--all"]).expect("status"),
+		"new       draft.md\nclean     .nibignore\nclean     notes.md\nignored   build.log\n"
+	);
+}
+
+#[test]
 fn a_move_moves_the_copy_and_the_file_at_once() {
 	let mut test = with_tree("tree move");
 	let here = test.here.clone();
