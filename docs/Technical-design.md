@@ -1177,7 +1177,6 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 
 Each is decided here, with its reasons, when its time comes.
 
-- **Long text:** which CRDT library, such as Loro, Automerge or Yjs, when notes need it.
 - **Reading old shapes** without migrating them ([5.7](#57-migrations)): translating between a type's shapes when reading, with lenses as in Cambria, instead of or besides rewriting. A viewer's device in a shared space could then show what no editor's has migrated yet. Also a type that marks a field as replaced by another shape, so that apps write only the new one.
 - **A process that keeps a library open** between `nib` commands, as `ssh-agent` keeps keys, only if commands go over their budget ([Plan](Plan.md#benchmarks)). Opening is not what is slow, as the state is on disk: 6 ms for 10,007 entities, when `nib list` took 0.16 s, mostly reading and decrypting pages that a lasting process would keep in memory.
 - **Memory for caches:** an engine option through which an app with a tight budget, such as an iOS app extension with about 120 MB, says what it can afford when it opens a library, rather than a setting stored in the library that other apps share. SQLite's soft heap limit could cap all of a process's caches at once.

@@ -170,7 +170,7 @@ People do not fill in forms at a family dinner, so capture comes first and struc
 ### P9. Small core, proven building blocks
 
 - The core (data model, storage, sync, security, plugin host) stays small enough for one person to understand and audit.
-- Not building on someone else's *product* does not mean avoiding *libraries*. NibKeep reuses established protocols and libraries for hashing, encryption, transport, CRDTs and storage, and builds its own only where its goals differ.
+- Not building on someone else's *product* does not mean avoiding *libraries*. NibKeep reuses established protocols and libraries for hashing, encryption, transport and storage, and builds its own only where its goals differ.
 - Every milestone must be useful on its own ([Plan](Plan.md#1-approach)).
 
 ## 5. Scenarios
