@@ -168,19 +168,15 @@ impl Library {
 				Ok((conflicts, tree_files))
 			})
 			.and_then(|(mut conflicts, tree_files)| {
-				for entity in tree_files {
-					if let Some((field, statement, removal)) =
-						self.tree_file_clash(space, entity)?
-					{
-						conflicts.push(Conflict {
-							entity,
-							field,
-							statement,
-							clash: true,
-							removal,
-							competing: false,
-						});
-					}
+				for (entity, field, statement, removal) in self.tree_clashes(space, &tree_files)? {
+					conflicts.push(Conflict {
+						entity,
+						field,
+						statement,
+						clash: true,
+						removal,
+						competing: false,
+					});
 				}
 				conflicts.sort_by(|a, b| {
 					(a.entity, &a.field, a.statement).cmp(&(b.entity, &b.field, b.statement))

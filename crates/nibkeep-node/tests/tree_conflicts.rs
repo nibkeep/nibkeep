@@ -211,6 +211,26 @@ impl Devices {
 	}
 
 	/// The paths of a device's conflicts, each with what clashes, and whether it is settled.
+	/// The conflicts of the library as a whole, as a device lists them: each tree's file's
+	/// name, with the field that clashes.
+	fn listed(&self, device: usize) -> Vec<(String, String)> {
+		let library = &self.libraries[device];
+		let personal = library.personal_space();
+		library
+			.conflicts(personal, common::this_day())
+			.expect("lists")
+			.into_iter()
+			.map(|conflict| {
+				assert!(conflict.clash);
+				let name = library
+					.name(personal, conflict.entity)
+					.expect("reads")
+					.unwrap_or_default();
+				(name, conflict.field.to_string())
+			})
+			.collect()
+	}
+
 	fn conflicts(&self, device: usize) -> Vec<(String, Vec<TreeClash>, bool)> {
 		self.status(device)
 			.conflicts
@@ -752,6 +772,9 @@ fn two_moves_of_one_file_to_different_paths_clash() {
 		assert_eq!(devices.update(device).conflicts, [path]);
 		assert_eq!(devices.files(device), [path]);
 		assert_eq!(devices.conflicts(device), one(path, TreeClash::Path, false));
+		let listed = devices.listed(device);
+		assert_eq!(listed.len(), 1);
+		assert_eq!(listed[0].1, "std.tree-path");
 	}
 	let stages = devices.stages(DESK, "desk.md");
 	let path = |stage: Option<nibkeep_node::TreeStage>| stage.expect("a stage").path;
@@ -1053,6 +1076,57 @@ fn one_path_added_twice_with_different_content_clashes_and_one_file_stays() {
 		assert_empty!(devices.update(device).conflicts);
 		assert_eq!(devices.read(device, "plan.md"), "the desk's\n");
 		devices.assert_clean(device);
+	}
+}
+
+#[test]
+fn the_library_lists_files_added_at_one_path_apart_unless_alike() {
+	let mut devices = Devices::new("added apart, listed", 2, &[("b", b"b")]);
+	devices.edit(LAPTOP, "plan.md", b"the laptop's\n");
+	devices.edit(DESK, "plan.md", b"the desk's\n");
+	devices.edit(LAPTOP, "same.md", b"same\n");
+	devices.edit(DESK, "same.md", b"same\n");
+	devices.sync_all();
+	// One conflict for the path, before a pull and after it, as the tree's own status has.
+	let wanted = [("plan.md".to_owned(), "std.tree-path".to_owned())];
+	for device in [LAPTOP, DESK] {
+		assert_eq!(devices.listed(device), wanted);
+	}
+	devices.update(DESK);
+	assert_eq!(devices.listed(DESK), wanted);
+	// Settled and committed, it goes, on every device.
+	devices
+		.resolve(DESK, "plan.md", Resolution::Mine)
+		.expect("settles");
+	devices.commit(DESK);
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		assert_empty!(devices.listed(device));
+	}
+}
+
+#[test]
+fn the_library_lists_a_file_whose_branches_clash_not_one_whose_branches_merge() {
+	let merging = edited_apart(
+		"branches merge, listed",
+		2,
+		b"one, the laptop's\n\ntwo\n\nthree\n",
+		b"one\n\ntwo\n\nthree, the desk's\n",
+	);
+	let clashing = clashing("branches clash, listed", 2);
+	// Before a pull, which makes the merge, and after it, which keeps it in the index.
+	for pulled in [false, true] {
+		for device in [LAPTOP, DESK] {
+			if pulled {
+				merging.update(device);
+				clashing.update(device);
+			}
+			assert_empty!(merging.listed(device));
+			assert_eq!(
+				clashing.listed(device),
+				[("notes.md".to_owned(), "std.content".to_owned())]
+			);
+		}
 	}
 }
 

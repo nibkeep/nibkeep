@@ -1547,49 +1547,108 @@ impl Library {
 		Ok(kind && !state.current(entity, &IN_TREE)?.is_empty())
 	}
 
-	/// What clashes of a tree's file or link, as the tree merges its branches: the field
-	/// whose values clash, of its content or target, or else of its path, the first of
-	/// their statements, and whether a deletion clashes with them; `None` if nothing does.
-	/// Files at one path are each a value of their own, and are not told.
-	pub(crate) fn tree_file_clash(
+	/// What clashes of the files and links of a space's trees, as each tree's own status tells
+	/// it: of `candidates`, files whose values may clash, and of every file that shares a path
+	/// of its tree with another, which the paths and trees of all files, read at once, tell.
+	/// Each tree is read once, for those of its files, with the merges that this replica's
+	/// copy of it holds taken from its index rather than made again. Each clash is the file,
+	/// the field whose values clash, of its content or target, or else of its path, the first
+	/// of their statements, and whether a deletion clashes with them. Files at one path that
+	/// clash are told once, by the path's own file, and a file in several trees once.
+	pub(crate) fn tree_clashes(
 		&self,
 		space: SpaceId,
-		entity: EntityId,
-	) -> Result<Option<(FieldName, StatementId, bool)>, NodeError> {
+		candidates: &[EntityId],
+	) -> Result<Vec<(EntityId, FieldName, StatementId, bool)>, NodeError> {
+		// Without the index, as where it cannot be opened now, merges are made again.
+		let index = self.index_if_any().ok().flatten();
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
 			let state = stored.log().state();
-			let trees: Vec<EntityId> = state
-				.current(entity, &IN_TREE)?
-				.iter()
-				.filter_map(|statement| statement.value.as_reference())
-				.collect();
-			for tree in trees {
-				let read = read_tree_state(state, tree, &[entity], &self.reading_trees(space)?)?;
-				let (Some(heads), true) = (read.heads.get(&entity), read.clashes(entity)) else {
-					continue;
-				};
-				let content = read
-					.branched
-					.get(&entity)
-					.is_some_and(|branched| branched.clash);
-				let (ids, field) = if content || !read.paths.contains_key(&entity) {
-					let first = heads.content.first().copied();
-					let statement = match first {
-						Some(first) => state.statement(first)?,
-						None => None,
-					};
-					let field = statement.map_or(CONTENT, |statement| statement.field.clone());
-					(&heads.content, field)
-				} else {
-					(&heads.path, TREE_PATH)
-				};
-				let first = ids.first().or(heads.deletions.first()).copied();
-				if let Some(first) = first {
-					return Ok(Some((field, first, read.contested.contains(&entity))));
+			let storage = state.storage();
+			let mut canonical: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+			let mut canonical_tree = |tree: EntityId| -> Result<EntityId, NodeError> {
+				if let Some(&known) = canonical.get(&tree) {
+					return Ok(known);
+				}
+				let found = state.canonical(tree)?;
+				canonical.insert(tree, found);
+				Ok(found)
+			};
+			let mut by_tree: BTreeMap<EntityId, BTreeSet<EntityId>> = BTreeMap::new();
+			for &entity in candidates {
+				for statement in state.current(entity, &IN_TREE)? {
+					if let Some(tree) = statement.value.as_reference() {
+						by_tree
+							.entry(canonical_tree(tree)?)
+							.or_default()
+							.insert(entity);
+					}
 				}
 			}
-			Ok(None)
+			// Files deleted for good keep their paths, and clash with none.
+			let deleted: BTreeSet<EntityId> = storage
+				.current_in_field(&fields::DELETED)?
+				.into_iter()
+				.filter(|recorded| recorded.statement.value == Value::Boolean(true))
+				.map(|recorded| recorded.statement.entity)
+				.collect();
+			let mut trees_of: BTreeMap<EntityId, Vec<EntityId>> = BTreeMap::new();
+			for recorded in storage.current_in_field(&IN_TREE)? {
+				let entity = recorded.statement.entity;
+				if let Some(tree) = recorded.statement.value.as_reference()
+					&& !deleted.contains(&entity)
+				{
+					trees_of
+						.entry(entity)
+						.or_default()
+						.push(canonical_tree(tree)?);
+				}
+			}
+			let mut at_path: BTreeMap<(EntityId, String), BTreeSet<EntityId>> = BTreeMap::new();
+			for recorded in storage.current_in_field(&TREE_PATH)? {
+				let Value::Text(path) = &recorded.statement.value else {
+					continue;
+				};
+				let entity = recorded.statement.entity;
+				for &tree in trees_of.get(&entity).into_iter().flatten() {
+					at_path
+						.entry((tree, path.clone()))
+						.or_default()
+						.insert(entity);
+				}
+			}
+			for ((tree, _), there) in at_path {
+				if there.len() > 1 {
+					by_tree.entry(tree).or_default().extend(there);
+				}
+			}
+			let mut told = BTreeSet::new();
+			let mut clashes = Vec::new();
+			for (tree, entities) in by_tree {
+				let entries = match &index {
+					Some(index) => index.entries(tree)?,
+					None => BTreeMap::new(),
+				};
+				let mut reading = self.reading_trees(space)?;
+				reading.known = entries
+					.values()
+					.filter(|entry| !entry.parts.is_empty())
+					.map(|entry| (entry.entity, entry))
+					.collect();
+				let entities: Vec<EntityId> = entities.into_iter().collect();
+				let read = read_tree_state(state, tree, &entities, &reading)?;
+				for entity in entities {
+					if told.contains(&entity) {
+						continue;
+					}
+					if let Some((field, first, removal)) = clash_of(state, &read, entity)? {
+						told.insert(entity);
+						clashes.push((entity, field, first, removal));
+					}
+				}
+			}
+			Ok(clashes)
 		})
 	}
 
@@ -2712,6 +2771,48 @@ where
 	}
 	place_at_paths(state, &mut read, at_path)?;
 	Ok(read)
+}
+
+/// What clashes of a tree's file or link that `read` holds: the field whose values clash, of
+/// its content or target, or else of its path, the first of their statements, and whether a
+/// deletion clashes with them. `None` if nothing does, and for a file that clashes only with
+/// others at its path and is not the path's own, which tells that clash.
+fn clash_of<S: nibkeep_model::storage::Statements>(
+	state: &nibkeep_model::State<S>,
+	read: &TreeState,
+	entity: EntityId,
+) -> Result<Option<(FieldName, StatementId, bool)>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let Some(heads) = read.heads.get(&entity) else {
+		return Ok(None);
+	};
+	if !read.clashes(entity) {
+		return Ok(None);
+	}
+	let content = read
+		.branched
+		.get(&entity)
+		.is_some_and(|branched| branched.clash);
+	let moved = read.paths.contains_key(&entity);
+	let contested = read.contested.contains(&entity);
+	if !(content || moved || contested) && read.beside(entity).first() != Some(&entity) {
+		return Ok(None);
+	}
+	let (ids, field) = if content || (contested && !moved) {
+		let first = heads.content.first().copied();
+		let statement = match first {
+			Some(first) => state.statement(first)?,
+			None => None,
+		};
+		let field = statement.map_or(CONTENT, |statement| statement.field.clone());
+		(&heads.content, field)
+	} else {
+		(&heads.path, TREE_PATH)
+	};
+	let first = ids.first().or(heads.deletions.first()).copied();
+	Ok(first.map(|first| (field, first, contested)))
 }
 
 /// The executable bits of a file of a tree, with what they merge to, and its versions, with
