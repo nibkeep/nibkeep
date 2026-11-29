@@ -1480,6 +1480,17 @@ fn status_names_the_work_that_only_this_computer_holds() {
 }
 
 #[test]
+fn status_leaves_a_repositorys_stashes_out_of_the_work_only_here() {
+	let mut test = with_repository("tree git stash");
+	let proj = test.here.join("proj");
+	write(&test.here, "proj/README.md", "Set aside\n");
+	git(&test, &proj, &["stash", "--quiet"]);
+	assert_ne!(git(&test, &proj, &["stash", "list"]), "");
+	let listed = test.json(&["status", "--json"]);
+	assert_eq!(listed["only_here"], serde_json::json!([]));
+}
+
+#[test]
 fn a_commit_records_what_changed_of_a_repository_and_pin_pins_it() {
 	let mut test = with_repository("tree git commit");
 	let proj = test.here.join("proj");

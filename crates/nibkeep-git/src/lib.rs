@@ -169,8 +169,10 @@ impl Git {
 	}
 
 	/// The work that the repository in `folder` holds and its remotes lack: changes not
-	/// committed, commits not pushed, stashes, a pinned commit that it has and no remote
-	/// has, or no remote at all. A reference brings back only what a remote holds.
+	/// committed, commits not pushed, a pinned commit that it has and no remote has, or no
+	/// remote at all. A reference brings back only what a remote holds. Stashes are left
+	/// out: work set aside on purpose, which Git never pushes, so they would name the
+	/// repository for good.
 	#[must_use]
 	pub fn work_only_here(&self, folder: &Path, pinned: Option<&str>) -> Vec<String> {
 		let mut work = Vec::new();
@@ -198,12 +200,6 @@ impl Git {
 		{
 			let commits = if count == 1 { "commit" } else { "commits" };
 			work.push(format!("{count} {commits} not pushed"));
-		}
-		if self
-			.run(folder, &["stash", "list"])
-			.is_some_and(|stashes| !stashes.is_empty())
-		{
-			work.push("stashes".to_owned());
 		}
 		// A pinned commit this clone does not have is no work of this computer's.
 		if let Some(pinned) = pinned
