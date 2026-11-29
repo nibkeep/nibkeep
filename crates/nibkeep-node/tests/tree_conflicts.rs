@@ -831,6 +831,10 @@ fn an_edit_and_a_deletion_clash_and_each_copy_keeps_its_version() {
 			devices.conflicts(device),
 			one("notes.md", TreeClash::Deletion, false)
 		);
+		assert_eq!(
+			devices.listed(device),
+			[("notes.md".to_owned(), "std.content".to_owned())]
+		);
 		// The copy that deleted it keeps it deleted; the third moves on to the edit.
 		assert_eq!(devices.holds(device, "notes.md"), device != DESK);
 		assert_empty!(devices.status(device).behind);
@@ -855,6 +859,7 @@ fn an_edit_and_a_deletion_clash_and_each_copy_keeps_its_version() {
 		assert_empty!(devices.update(device).conflicts);
 		assert!(devices.holds(device, "notes.md"));
 		devices.assert_clean(device);
+		assert_empty!(devices.listed(device));
 	}
 }
 
@@ -881,6 +886,10 @@ fn a_deletion_chosen_over_an_edit_goes_everywhere() {
 	assert!(!devices.holds(LAPTOP, "notes.md"));
 	devices.assert_clean(LAPTOP);
 	assert_eq!(devices.tree_paths(LAPTOP), ["b"]);
+	// Deleted again on purpose, it is in conflict with nothing.
+	for device in [LAPTOP, DESK] {
+		assert_empty!(devices.listed(device));
+	}
 }
 
 #[test]

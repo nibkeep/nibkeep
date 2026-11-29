@@ -131,14 +131,21 @@ impl Library {
 				// A tree's files merge as the tree says, text by lines and words.
 				let mut tree_files = Vec::new();
 				for (entity, field) in candidates {
-					// A deleted entity is hidden, its conflicts with it.
-					if is_own(&field) || state.is_deleted(entity)? {
+					if is_own(&field) {
 						continue;
 					}
+					// A tree's file deleted apart from a version of it is in conflict with it,
+					// which the tree tells: each commit replaces the revision it saw recorded
+					// of the file, so a deletion and a version committed apart leave edits of
+					// it that clash.
 					if Library::is_tree_file_value(state, entity, &field)? {
 						if !tree_files.contains(&entity) {
 							tree_files.push(entity);
 						}
+						continue;
+					}
+					// Any other deleted entity is hidden, its conflicts with it.
+					if state.is_deleted(entity)? {
 						continue;
 					}
 					let definition = open.types.field(&field);
