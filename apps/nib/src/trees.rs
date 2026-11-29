@@ -2067,6 +2067,7 @@ fn log_output(
 					"message": entry.message,
 					"arrived": entry.part.map(|(arrived, parts)| json!({ "parts": arrived, "of": parts })),
 					"changes": changes_json(&entry.changes),
+					"in_copy": entry.in_copy,
 				})
 			})
 			.collect();
@@ -2083,9 +2084,14 @@ fn log_output(
 		let part = entry.part.map_or_else(String::new, |(arrived, parts)| {
 			format!(", {arrived} of {parts} parts so far")
 		});
+		let waiting = if entry.in_copy == Some(false) {
+			", not in the copy here yet"
+		} else {
+			""
+		};
 		writeln!(
 			output,
-			"{what}  {}  {}{part}",
+			"{what}  {}  {}{part}{waiting}",
 			moment_text(entry.at, zone),
 			who(entry.author.as_ref())
 		)?;

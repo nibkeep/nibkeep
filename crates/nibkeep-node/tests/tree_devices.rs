@@ -1421,3 +1421,109 @@ fn an_untouched_copy_whose_versions_compete_blocks_no_commit() {
 	let status = two.desk.tree_status(personal, two.tree).expect("status");
 	assert_eq!(status.behind, ["notes.md"]);
 }
+
+/// Whether each entry of the log, by its message, is in the copy here.
+fn in_copy(library: &Library, tree: EntityId) -> Vec<(String, Option<bool>)> {
+	let personal = library.personal_space();
+	library
+		.tree_log(personal, tree, None)
+		.expect("logs")
+		.into_iter()
+		.map(|entry| (entry.message.unwrap_or_default(), entry.in_copy))
+		.collect()
+}
+
+#[test]
+fn the_log_marks_what_a_pull_would_bring_to_the_copy_here() {
+	let mut two = Two::new(
+		"tree log in copy",
+		&[("notes.md", b"one\n"), ("old.txt", b"old\n")],
+	);
+	write(&two.on_laptop, "notes.md", b"one, edited\n");
+	two.commit_on_laptop("Edit");
+	write(&two.on_laptop, "new.txt", b"new\n");
+	fs::remove_file(two.on_laptop.join("old.txt")).expect("deletes");
+	two.commit_on_laptop("Add and delete");
+	two.sync();
+	let pulled = |pulled: bool| {
+		vec![
+			("Add and delete".to_owned(), Some(pulled)),
+			("Edit".to_owned(), Some(pulled)),
+			("Start".to_owned(), Some(true)),
+		]
+	};
+	assert_eq!(in_copy(&two.laptop, two.tree), pulled(true));
+	assert_eq!(in_copy(&two.desk, two.tree), pulled(false));
+	// An edit here waits for the pull too, and is listed as behind.
+	write(&two.on_desk, "notes.md", b"one\nand two\n");
+	let personal = two.desk.personal_space();
+	let status = two.desk.tree_status(personal, two.tree).expect("status");
+	assert_eq!(status.behind, ["new.txt", "notes.md", "old.txt"]);
+	two.desk
+		.update_tree(personal, two.tree, false)
+		.expect("pulls");
+	assert_eq!(in_copy(&two.desk, two.tree), pulled(true));
+}
+
+#[test]
+fn the_log_marks_nothing_of_a_tree_with_no_copy_here() {
+	let (_, _, desk, tree, _) = joined("tree log no copy", &[("a.txt", b"a\n")], &[]);
+	assert_eq!(in_copy(&desk, tree), [("Start".to_owned(), None)]);
+}
+
+#[test]
+fn the_log_marks_no_file_added_alike_at_a_path_the_copy_holds() {
+	let mut two = Two::new("tree log added alike", &[("b.txt", b"b\n")]);
+	write(&two.on_laptop, "notes.md", b"same\n");
+	two.commit_on_laptop("Laptop adds");
+	write(&two.on_desk, "notes.md", b"same\n");
+	two.commit_on_desk("Desk adds");
+	two.sync();
+	// The laptop's was recorded first, and is the path's own; the desk's copy holds the same,
+	// which its index still names by the desk's file, as no status has looked at it since.
+	let marks = in_copy(&two.desk, two.tree);
+	assert!(
+		marks.iter().all(|(_, in_copy)| *in_copy == Some(true)),
+		"{marks:?}"
+	);
+	let personal = two.desk.personal_space();
+	let status = two.desk.tree_status(personal, two.tree).expect("status");
+	nibkeep_testkit::assert_empty!(status.behind);
+}
+
+#[test]
+fn the_log_takes_what_a_conflict_holds_as_in_the_copy() {
+	let mut two = Two::new("tree log conflict", &[("notes.md", b"one\n")]);
+	write(&two.on_laptop, "notes.md", b"ONE\n");
+	two.commit_on_laptop("Laptop");
+	write(&two.on_desk, "notes.md", b"one!\n");
+	two.commit_on_desk("Desk");
+	two.sync();
+	let marks = |library: &Library| {
+		in_copy(library, two.tree)
+			.into_iter()
+			.filter(|(message, _)| message != "Start")
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		marks(&two.desk),
+		[
+			("Desk".to_owned(), Some(true)),
+			("Laptop".to_owned(), Some(false))
+		]
+	);
+	let personal = two.desk.personal_space();
+	let updated = two
+		.desk
+		.update_tree(personal, two.tree, false)
+		.expect("pulls");
+	assert_eq!(updated.conflicts, ["notes.md"]);
+	// The pull brought the laptop's version into the conflict: no pull brings more.
+	assert_eq!(
+		marks(&two.desk),
+		[
+			("Desk".to_owned(), Some(true)),
+			("Laptop".to_owned(), Some(true))
+		]
+	);
+}

@@ -472,6 +472,71 @@ impl Library {
 		}
 		Ok(heads)
 	}
+
+	/// Of each file and link of the tree to whose copy here a pull would bring something, as
+	/// `state` shows the tree and the index the copy, the statements that the copy builds on:
+	/// none of one that it does not hold yet. A conflict's statements count as built on, as a
+	/// pull brings nothing more of them; where the index does not say what a copy builds on,
+	/// the statements that gave it its version do. Read from the index alone, the copies
+	/// unread: a file that the index lacks counts as not held only where it holds the whole
+	/// copy, as `known` says.
+	pub(super) fn awaiting_pull(
+		&self,
+		space: SpaceId,
+		state: &TreeState,
+		(entries, conflicts, known): (&BTreeMap<String, Entry>, &BTreeMap<String, Unsettled>, bool),
+	) -> Result<BTreeMap<EntityId, BTreeSet<StatementId>>, NodeError> {
+		let mut awaiting = BTreeMap::new();
+		for (path, entry) in entries {
+			let mut heads = if entry.heads.is_empty() {
+				self.heads_holding(space, entry.entity, (path, &entry.version))?
+			} else {
+				entry.heads.clone()
+			};
+			let behind = match conflicts.get(path) {
+				Some(conflict) => {
+					heads.extend(conflict.heads.iter().copied());
+					!state.all_heads(conflict.entity).is_subset(&heads)
+				}
+				None => Standing::of(
+					state,
+					path,
+					&Entry {
+						heads: heads.clone(),
+						..entry.clone()
+					},
+				)
+				.is_behind(),
+			};
+			if behind {
+				awaiting.insert(entry.entity, heads);
+			}
+		}
+		// What another device added, which the copy holds nothing of yet, but in a conflict, at
+		// a path the index holds nothing at, as a comparison finds it.
+		if !known {
+			return Ok(awaiting);
+		}
+		let held: BTreeSet<EntityId> = entries
+			.values()
+			.map(|entry| entry.entity)
+			.chain(
+				conflicts
+					.values()
+					.flat_map(|conflict| conflict.others.iter().copied().chain([conflict.entity])),
+			)
+			.collect();
+		for (path, current) in &state.by_path {
+			if current.version.is_some()
+				&& !held.contains(&current.entity)
+				&& !entries.contains_key(path)
+				&& !conflicts.contains_key(path)
+			{
+				awaiting.insert(current.entity, BTreeSet::new());
+			}
+		}
+		Ok(awaiting)
+	}
 }
 
 /// A copy as a comparison found it: at its path, what it holds, with its hash if it was read,

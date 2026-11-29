@@ -794,6 +794,8 @@ fn log_diff_and_blame_read_the_tree_s_history() {
 	assert!(log.contains("    Start"), "{log}");
 	let notes_log = test.json(&["log", "notes.md"]);
 	assert_eq!(notes_log.as_array().map(Vec::len), Some(2));
+	// The copy here holds both, as this device made them.
+	assert_eq!(notes_log[0]["in_copy"], true);
 
 	let diff = test
 		.nib(&["diff", &revisions[0], &revisions[1]])

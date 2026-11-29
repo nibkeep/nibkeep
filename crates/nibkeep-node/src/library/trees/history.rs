@@ -55,6 +55,9 @@ pub struct TreeLogEntry {
 	pub part: Option<(u64, u64)>,
 	/// What it did to the tree's files and links, by path.
 	pub changes: Vec<TreeChange>,
+	/// Whether the copy of the tree on this device builds on it: `false` if a pull would
+	/// bring what it did; `None` if the tree has no copy here.
+	pub in_copy: Option<bool>,
 }
 
 /// A line of a file of a tree, with what last changed it.
@@ -74,6 +77,8 @@ pub struct BlameLine {
 #[derive(Clone, Debug, Default)]
 struct Said {
 	fields: BTreeMap<FieldName, Value>,
+	/// The statements it made.
+	statements: BTreeSet<StatementId>,
 }
 
 /// A revision of a tree, as its statements say.
@@ -338,6 +343,9 @@ impl Library {
 			}
 			None => None,
 		};
+		// What marks the changes a pull would bring, which leaves the log unmarked rather than
+		// failing it where the index or the tree as a pull brings it cannot be read.
+		let waiting = self.waiting_for_pull(space, tree).ok().flatten();
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
 			let state = stored.log().state();
@@ -373,11 +381,21 @@ impl Library {
 				let about_chosen = chosen.is_none_or(|chosen| about.contains_key(&chosen));
 				let commit = by_change_revision.get(&(change, recorded)).copied();
 				let changes = what_changed(&about, recorded);
+				// Whether the copy here builds on what it said, as far as a pull would bring
+				// something of it.
+				let in_copy = waiting.as_ref().map(|waiting| {
+					!about.iter().any(|(entity, said)| {
+						waiting
+							.get(entity)
+							.is_some_and(|waits| !waits.is_disjoint(&said.statements))
+					})
+				});
 				match at_entry.entry(commit.ok_or(change)) {
 					std::collections::btree_map::Entry::Occupied(entry) => {
 						let entry = &mut grouped[*entry.get()];
 						entry.changes.extend(changes);
 						entry.chosen |= about_chosen;
+						entry.in_copy = entry.in_copy.zip(in_copy).map(|(one, other)| one && other);
 					}
 					std::collections::btree_map::Entry::Vacant(entry) => {
 						entry.insert(grouped.len());
@@ -386,6 +404,7 @@ impl Library {
 							commit,
 							changes,
 							chosen: about_chosen,
+							in_copy,
 						});
 					}
 				}
@@ -447,8 +466,50 @@ impl Library {
 				message: revision.and_then(|revision| revision.message.clone()),
 				part,
 				changes,
+				in_copy: grouped.in_copy,
 			},
 		)))
+	}
+
+	/// The statements of the tree's files and links that its copy here does not build on,
+	/// of each that a pull would bring something to: those the tree shows, and all they
+	/// replaced, but those the copy builds on and all they replaced. `None` if the tree has
+	/// no copy on this device.
+	fn waiting_for_pull(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+	) -> Result<Option<BTreeMap<EntityId, BTreeSet<StatementId>>>, NodeError> {
+		let tree = self.check_tree(space, tree)?;
+		if !self.roots_here(space)?.contains_key(&tree) {
+			return Ok(None);
+		}
+		let Some(index) = self.index_if_any()? else {
+			return Ok(None);
+		};
+		let entries = index.entries(tree)?;
+		let conflicts = index.conflicts(tree)?;
+		let now = self.tree_state_known(space, tree, &index)?;
+		// As a pull would bring it: without commits whose parts have not all arrived.
+		let now = self.state_to_pull(space, tree, now, &index)?.state;
+		let known = index.knows(tree)?;
+		let awaiting = self.awaiting_pull(space, &now, (&entries, &conflicts, known))?;
+		let state = self.space(space)?.stored.log().state();
+		let mut waiting = BTreeMap::new();
+		for (entity, built_on) in awaiting {
+			let shown = now
+				.heads
+				.get(&entity)
+				.map(super::Heads::all)
+				.into_iter()
+				.flatten();
+			let mut waits = with_replaced(state, shown)?;
+			for statement in with_replaced(state, built_on)? {
+				waits.remove(&statement);
+			}
+			waiting.insert(entity, waits);
+		}
+		Ok(Some(waiting))
 	}
 
 	/// Blame for the file at `path` of a tree: for each line of its current version, the
@@ -776,6 +837,26 @@ struct Grouped {
 	changes: Vec<TreeChange>,
 	/// Whether it is about the file or link that the log was asked for, if any.
 	chosen: bool,
+	/// Whether the copy here builds on it; `None` if the tree has no copy here.
+	in_copy: Option<bool>,
+}
+
+/// `heads` and every statement they replaced, through those this replica does not hold.
+fn with_replaced<S: Statements>(
+	state: &State<S>,
+	heads: impl IntoIterator<Item = StatementId>,
+) -> Result<BTreeSet<StatementId>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut reached = BTreeSet::new();
+	let mut waiting: Vec<StatementId> = heads.into_iter().collect();
+	while let Some(next) = waiting.pop() {
+		if reached.insert(next) {
+			waiting.extend(state.storage().replaced(next)?);
+		}
+	}
+	Ok(reached)
 }
 
 /// The commits of a tree's changes, as its log groups them.
@@ -881,13 +962,15 @@ where
 				let Some(change) = recorded.change else {
 					continue;
 				};
-				told.by_change
+				let said = told
+					.by_change
 					.entry((change, recorded.at))
 					.or_default()
 					.entry(entity)
-					.or_default()
-					.fields
+					.or_default();
+				said.fields
 					.insert(field.clone(), recorded.statement.value.clone());
+				said.statements.insert(id);
 			}
 		}
 	}

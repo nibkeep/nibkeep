@@ -162,7 +162,7 @@ pub struct TreeStatus {
 	pub changes: Vec<TreeChange>,
 	/// The paths that changed in the tree since the copy was written, as by another device,
 	/// to which an update would bring something: other versions, moves, additions, deletions
-	/// and clashes.
+	/// and clashes. Of those among the changes, a commit waits for a pull.
 	pub behind: Vec<String>,
 	/// The conflicts that an update or a revert left in the copy, by path: those the person
 	/// has to settle, and those settled that a commit has to record.
@@ -911,6 +911,16 @@ impl Library {
 		if compared.known {
 			index.know(tree)?;
 		}
+		// What a pull would bring something to: the copies as they are, and edited ones,
+		// whose commits wait for it.
+		let mut behind = compared.behind;
+		behind.extend(
+			compared
+				.pending
+				.iter()
+				.filter(|pending| pending.stale)
+				.map(|pending| pending.path.clone()),
+		);
 		Ok(TreeStatus {
 			tree,
 			root,
@@ -930,7 +940,7 @@ impl Library {
 				.map(|pending| pending.path.clone())
 				.collect(),
 			sealed: state.sealed.keys().cloned().collect(),
-			behind: compared.behind.into_iter().collect(),
+			behind: behind.into_iter().collect(),
 			conflicts: compared.conflicts,
 			skipped: compared
 				.skipped
