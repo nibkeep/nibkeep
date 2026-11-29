@@ -223,7 +223,6 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **`nib list TYPE --where/--sort FIELD`** also finds fields of the other types that entities of TYPE have (`types::field_of_listed`).
 - **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. *Mitigation:* limits measured on phones, and raised as far as they allow.
 - **An import asserts no statement that the space holds already,** so one brought in before, as from an export of version 1, keeps the history it has there, and its edits made apart compete as values of their own ([Export](spec/export.md#7-importing)). *Mitigation:* assert such a statement again, superseding what the export says it replaced.
-- **Two devices that change one repository's record apart,** as with two branches checked out at once, record two edits that clash; a clone takes the one in the statement with the smallest ID until a device records another. *Mitigation:* `nib status` lists the conflict, for the person to settle.
 
 ## 4. Not built yet
 
@@ -284,7 +283,6 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
 - **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#15-trees)).
 - **Files added at one path apart, settled apart on two devices,** where one keeps the content of the file recorded first, take the other's choice without a clash: keeping what that file held changes nothing of it. History shows both. *Mitigation:* none planned.
-- **Of two files at one path, one that a sync changed while a commit deleted the path stays in the tree unflagged,** while the commit deletes the other and the path leaves the copy's index; a pull writes the changed one back. *Mitigation:* a deletion's files left together when one of them changed.
 - **The library-wide `nib status` merges again the branches of a tree's file whose branches clash, or of which this device has no copy,** reading their contents, until the file's next commit; and it reads the path of every file of a space's trees, deleted ones too, to find files at one path. *Mitigation:* the merges and the files at one path kept in the state file, as derived data.
 - **While the space's secrets are locked, a secret file and an ordinary one added at one path apart do not clash** in a status, the tree's own or the library's, as the secret file is left out until the secrets open it. *Mitigation:* place a sealed secret file at its path, never alike with an ordinary one.
 - **A folder whose `.git` is a file,** as a worktree's or a submodule's, is left out and recorded as nothing.

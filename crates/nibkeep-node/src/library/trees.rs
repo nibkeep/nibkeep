@@ -74,6 +74,20 @@ const TREE_TYPES: [TypeName; 7] = [
 	GIT_REPOSITORY,
 ];
 
+/// The fields that a tree records of its files and links, besides the tree they are in,
+/// which only a commit changes.
+pub(crate) const TREE_FILE_FIELDS: [FieldName; 9] = [
+	CONTENT,
+	SECRET_CONTENT,
+	LINK_TARGET,
+	TREE_PATH,
+	EXECUTABLE,
+	SIZE,
+	MEDIA_TYPE,
+	COMMITTED_IN,
+	fields::NAME,
+];
+
 /// A tree of a space, and where its folder is on this device, if it has a root here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tree {
@@ -1526,20 +1540,17 @@ impl Library {
 	where
 		NodeError: From<S::Error>,
 	{
-		let recorded = [
-			CONTENT,
-			SECRET_CONTENT,
-			LINK_TARGET,
-			TREE_PATH,
-			EXECUTABLE,
-			SIZE,
-			MEDIA_TYPE,
-			COMMITTED_IN,
-			fields::NAME,
-		];
-		if !recorded.contains(field) {
-			return Ok(false);
-		}
+		Ok(TREE_FILE_FIELDS.contains(field) && Library::is_tree_file(state, entity)?)
+	}
+
+	/// Whether `entity` is a file or a link of a tree, deleted or not.
+	pub(crate) fn is_tree_file<S: nibkeep_model::storage::Statements>(
+		state: &nibkeep_model::State<S>,
+		entity: EntityId,
+	) -> Result<bool, NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
 		let types = state.types(entity)?;
 		let kind = [FILE, SECRET_FILE, SYMBOLIC_LINK]
 			.iter()

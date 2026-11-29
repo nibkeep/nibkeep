@@ -1183,3 +1183,39 @@ fn a_clone_is_refused_once_what_the_person_agreed_to_changed() {
 	));
 	assert!(!two.on_desk.join("tools/proj").exists());
 }
+
+#[test]
+fn branches_checked_out_apart_on_two_devices_are_a_conflict_to_settle() {
+	let mut two = Two::new("tree git branches apart", &[ORIGIN]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	let cloned = described("proj", &[ORIGIN], 'a');
+	two.clone_proj(&cloned);
+	let mut on_laptop = described("proj", &[ORIGIN], 'a');
+	on_laptop.branch = Some("laptop-work".to_owned());
+	two.one.commit_with(&[on_laptop]);
+	let mut on_desk = cloned;
+	on_desk.branch = Some("desk-work".to_owned());
+	let at = two.one.tick();
+	two.desk
+		.commit_tree(
+			personal,
+			tree,
+			&Commit::new(None).with_repositories(&[on_desk]),
+			at,
+			&mut two.one.rng,
+		)
+		.expect("commits");
+	two.sync();
+	for library in [&two.one.library, &two.desk] {
+		let conflicts = library
+			.conflicts(personal, common::this_day())
+			.expect("lists");
+		assert!(
+			conflicts
+				.iter()
+				.any(|conflict| conflict.field == nibkeep_std::GIT_BRANCH && conflict.clash),
+			"{conflicts:?}"
+		);
+	}
+}

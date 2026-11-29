@@ -1685,30 +1685,35 @@ fn a_folder_that_holds_a_checkout_does_not_move() {
 }
 
 #[test]
-fn a_copy_deleted_here_of_what_the_tree_deleted_too_needs_no_commit() {
-	let mut rng = TestRng::new("tree deleted both");
+fn a_tree_s_file_is_deleted_and_brought_back_only_by_a_commit() {
+	let mut rng = TestRng::new("tree file deleted apart");
 	let files = [("a.txt", "a"), ("b.txt", "b")];
-	let (mut library, tree, root) = with_tree("tree deleted both", &files, &mut rng);
+	let (mut library, tree, root) = with_tree("tree file deleted apart", &files, &mut rng);
 	let personal = library.personal_space();
 	let a = at_path(&library, tree, "a.txt");
-	library
-		.edit_entity(
-			personal,
-			a,
-			vec![Edit::Delete],
-			&common::today(),
-			now() + 2_000,
-			&mut rng,
-		)
-		.expect("deletes it, as another device would");
+	for edit in [Edit::Delete, Edit::Restore] {
+		assert!(matches!(
+			library.edit_entity(
+				personal,
+				a,
+				vec![edit],
+				&common::today(),
+				now() + 2_000,
+				&mut rng,
+			),
+			Err(NodeError::TreeFileDeletion(_))
+		));
+	}
+	// A commit deletes it, and brings it back.
 	fs::remove_file(root.join("a.txt")).expect("deletes the copy");
-	let status = library.tree_status(personal, tree).expect("status");
-	nibkeep_testkit::assert_empty!(status.changes);
-	nibkeep_testkit::assert_empty!(status.behind);
-	write(&root, "b.txt", "bb");
 	library
 		.commit_tree(personal, tree, &Commit::new(None), now() + 3_000, &mut rng)
-		.expect("commits without force");
+		.expect("commits the deletion");
+	write(&root, "a.txt", "a");
+	library
+		.commit_tree(personal, tree, &Commit::new(None), now() + 4_000, &mut rng)
+		.expect("commits it again");
+	assert_eq!(at_path(&library, tree, "a.txt"), a);
 }
 
 #[test]

@@ -183,6 +183,12 @@ pub enum NodeError {
 	/// The field is one that NibKeep reserves for its own structure.
 	#[error("{0} is one of NibKeep's own fields, which only its own commands set")]
 	OwnField(FieldName),
+	/// The entity is a file or link of a tree, which only a commit of a copy of the tree
+	/// deletes or brings back, so that every copy and the tree's history see it.
+	#[error(
+		"{0} is a file of a tree, which only a commit deletes or brings back: do it in a copy of the tree, and commit"
+	)]
+	TreeFileDeletion(String),
 	/// A field with one value was given several.
 	#[error("{0} takes one value")]
 	OneValue(FieldName),

@@ -997,6 +997,80 @@ three
 }
 
 #[test]
+fn a_deletion_of_two_files_at_one_path_waits_whole_when_a_sync_changed_one() {
+	let mut devices = Devices::new(
+		"deletion of a double while a sync arrives",
+		3,
+		&[("b", b"b")],
+	);
+	// The laptop and the desk add the same file apart, which the laptop shows as one; the
+	// third device holds only the laptop's.
+	devices.edit(LAPTOP, "plan.md", b"the plan\n");
+	devices.sync(LAPTOP, THIRD);
+	devices.update(THIRD);
+	devices.edit(DESK, "plan.md", b"the plan\n");
+	devices.sync(LAPTOP, DESK);
+	assert_empty!(devices.update(LAPTOP).conflicts);
+	devices.edit(THIRD, "plan.md", b"the plan, edited\n");
+	devices.delete(LAPTOP, "plan.md");
+	// While the laptop commits, its nibsync takes in the third device's edit of one of the
+	// two files.
+	let syncing = RefCell::new(
+		Library::open(
+			&devices.directories[LAPTOP],
+			&Unlocker::Passphrase("correct horse"),
+		)
+		.expect("opens the laptop's replica again"),
+	);
+	let third = RefCell::new(devices.libraries.remove(THIRD));
+	let at = devices.tick();
+	let meanwhile = || {
+		let (a, b) = sync_in_memory(
+			&mut syncing.borrow_mut(),
+			&mut third.borrow_mut(),
+			at,
+			(1, 3),
+		);
+		a.expect("the laptop synced");
+		b.expect("the third device synced");
+	};
+	let committed = devices
+		.try_commit(LAPTOP, &Commit::new(None).meanwhile(&meanwhile))
+		.expect("commits");
+	drop(syncing);
+	devices.libraries.insert(THIRD, third.into_inner());
+	assert_eq!(committed.behind, ["plan.md"]);
+	assert_empty!(committed.changes);
+	// Neither file is deleted: the path stays in the copy's index, and the deletion waits
+	// for the edit, which a pull brings to clash with it.
+	assert_eq!(devices.tree_paths(LAPTOP), ["b", "plan.md"]);
+	let status = devices.status(LAPTOP);
+	assert_empty!(status.cut_short);
+	assert_eq!(status.changes, [change("plan.md", Change::Deleted)]);
+	assert_eq!(devices.update(LAPTOP).conflicts, ["plan.md"]);
+	assert_eq!(
+		devices.conflicts(LAPTOP),
+		one("plan.md", TreeClash::Deletion, false)
+	);
+}
+
+#[test]
+fn a_copy_deleted_here_of_what_another_device_deleted_too_needs_no_commit() {
+	let mut devices = Devices::new("deleted on both", 2, &[("a.txt", b"a"), ("b.txt", b"b")]);
+	devices.delete(DESK, "a.txt");
+	devices.commit(DESK);
+	devices.sync_all();
+	devices.delete(LAPTOP, "a.txt");
+	let status = devices.status(LAPTOP);
+	assert_empty!(status.changes);
+	assert_empty!(status.behind);
+	devices.write(LAPTOP, "b.txt", b"bb");
+	devices
+		.try_commit(LAPTOP, &Commit::new(None))
+		.expect("commits without force");
+}
+
+#[test]
 fn an_edit_not_committed_clashes_with_a_deletion_from_elsewhere() {
 	let mut devices = Devices::new(
 		"edit not committed, deleted",

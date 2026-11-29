@@ -47,9 +47,11 @@ struct Part {
 	/// alone.
 	operations: Vec<Operation>,
 	indexing: Indexing,
-	/// Of a part that deletes a file, the file and the statements behind it that the
-	/// deletion builds on, which must still be all once the part is saved.
-	deleting: Option<(EntityId, BTreeSet<StatementId>)>,
+	/// Of a part that deletes a file, every file that the deletion of its path deletes, a
+	/// double at the path too, each with the statements behind it that the deletion builds
+	/// on, which must still be all once the parts are saved: if one file moved on, the
+	/// deletion of the path waits whole.
+	deleting: Vec<(EntityId, BTreeSet<StatementId>)>,
 }
 
 /// What the index takes in once a part is saved, and what the commit says it recorded.
@@ -256,7 +258,7 @@ impl Library {
 				entity,
 				operations,
 				indexing: Indexing::default(),
-				deleting: None,
+				deleting: Vec::new(),
 			})
 			.collect();
 		for one in recorded {
@@ -271,7 +273,7 @@ impl Library {
 					holds: number + 1 == last,
 					..Indexing::default()
 				},
-				deleting: None,
+				deleting: Vec::new(),
 			});
 		}
 		Ok(parts)
@@ -296,12 +298,20 @@ impl Library {
 		let mut parts = parts.into_iter().peekable();
 		let mut revision = None;
 		let mut held = false;
+		// The first file of the deletion whose parts are being saved, and whether a file of
+		// it moved on.
+		let mut deletion: Option<(EntityId, bool)> = None;
 		while revision.is_none() || parts.peek().is_some() {
 			// What the index takes in once the batch is saved, and not before: an index ahead
 			// of the log would take a version that the log never got for the copy's.
 			let mut indexing: Vec<Indexing> = Vec::new();
 			let mut left_behind: Vec<String> = Vec::new();
 			let mut made = committed.parts;
+			let in_group = |part: &Part, waiting: &Option<(EntityId, bool)>| {
+				waiting.as_ref().is_some_and(|(first, _)| {
+					part.deleting.first().map(|(file, _)| file) == Some(first)
+				})
+			};
 			let cut = self.batch(space, |library| {
 				if revision.is_none() {
 					let (made_now, operations) =
@@ -313,13 +323,28 @@ impl Library {
 				let Some(revision) = revision else {
 					return Ok(false);
 				};
-				for part in parts.by_ref().take(PARTS_IN_A_BATCH) {
-					// A deletion whose file another device changed since the copy was read,
-					// as a sync that arrived meanwhile: the part counts, deleting nothing,
-					// and the deletion waits for a pull.
-					if let (Some(entity), Some((file, known))) = (part.entity, &part.deleting)
+				// A batch takes the parts of one path's deletion together, so that they
+				// are judged together.
+				let mut taken = 0;
+				while let Some(part) =
+					parts.next_if(|next| taken < PARTS_IN_A_BATCH || in_group(next, &deletion))
+				{
+					taken += 1;
+					// A deletion of which a file changed since the copy was read, as by a sync
+					// that arrived meanwhile: each of the path's parts counts, deleting
+					// nothing, and the deletion waits for a pull. Judged at the path's first
+					// part, before any of its files is deleted.
+					if !part.deleting.is_empty() && !in_group(&part, &deletion) {
+						let mut moved = false;
+						for (file, known) in &part.deleting {
+							moved |= library.moved_on(space, *file, known)?;
+						}
+						deletion = part.deleting.first().map(|(file, _)| (*file, moved));
+					}
+					if let Some(entity) = part.entity
 						&& !part.operations.is_empty()
-						&& library.moved_on(space, *file, known)?
+						&& in_group(&part, &deletion)
+						&& deletion.is_some_and(|(_, moved)| moved)
 					{
 						if cut_here(made) {
 							return Ok(true);
@@ -421,21 +446,30 @@ impl Library {
 		let deleted = one.pending.change == Change::Deleted;
 		let deleting = |file: EntityId| {
 			let heads = state.heads.get(&file).filter(|_| deleted)?;
-			Some((file, heads.all().collect()))
+			Some((file, heads.all().collect::<BTreeSet<StatementId>>()))
 		};
 		let operations = std::mem::take(&mut one.operations);
-		let mut parts: Vec<Part> = self
+		let by_entity: Vec<(EntityId, Vec<Operation>)> = self
 			.space(space)?
 			.by_entity(operations)?
 			.into_iter()
-			.map(|(entity, operations)| {
-				let entity = entity.unwrap_or(fallback);
-				Part {
-					entity: Some(entity),
-					operations,
-					indexing: Indexing::default(),
-					deleting: deleting(entity),
-				}
+			.map(|(entity, operations)| (entity.unwrap_or(fallback), operations))
+			.collect();
+		let group: Vec<(EntityId, BTreeSet<StatementId>)> = by_entity
+			.iter()
+			.filter_map(|(entity, _)| deleting(*entity))
+			.collect();
+		let mut parts: Vec<Part> = by_entity
+			.into_iter()
+			.map(|(entity, operations)| Part {
+				entity: Some(entity),
+				operations,
+				indexing: Indexing::default(),
+				deleting: if group.iter().any(|(file, _)| *file == entity) {
+					group.clone()
+				} else {
+					Vec::new()
+				},
 			})
 			.collect();
 		match parts.last_mut() {
@@ -444,7 +478,7 @@ impl Library {
 				entity: None,
 				operations: Vec::new(),
 				indexing,
-				deleting: None,
+				deleting: Vec::new(),
 			}),
 		}
 		Ok(parts)

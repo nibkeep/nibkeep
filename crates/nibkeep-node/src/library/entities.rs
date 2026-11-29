@@ -541,6 +541,15 @@ impl Library {
 			}) {
 				return Err(NodeError::OwnType(own));
 			}
+			// A tree's file is deleted and brought back by commits, which every copy pulls,
+			// the tree's history shows, and a commit of the file made apart clashes with.
+			if Library::is_tree_file(state, entity)?
+				&& edits
+					.iter()
+					.any(|edit| matches!(edit, Edit::Delete | Edit::Restore))
+			{
+				return Err(NodeError::TreeFileDeletion(entity.to_string()));
+			}
 			// In a space with members, a member's link to a person takes both sides, each
 			// replacing only its own statements: only `Library::link_member` writes it.
 			if self.has_members(space)?
