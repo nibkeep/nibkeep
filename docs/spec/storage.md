@@ -387,7 +387,7 @@ Sealed records keep a database from being read without its key, or changed or mo
 
 The state file keeps a space's state and search index on disk, read as needed ([technical design](../Technical-design.md#75-the-state-file)): every ordinary statement that operations asserted, which are superseded, and the indexes of the current ones, which search reads ([technical design](../Technical-design.md#76-search) says what they hold). It is an encrypted database (section 4), and nothing in it is authoritative: it can always be rebuilt from the log. Secret statements never reach it opened; a replica that opens them keeps them in memory.
 
-SQLite's `user_version` holds its format version, 4. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6).
+SQLite's `user_version` holds its format version, 5. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6).
 
 ```sql
 CREATE TABLE entities (
@@ -467,8 +467,18 @@ CREATE TABLE applied (
 CREATE TABLE indexed_fields (
     only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
     secret TEXT NOT NULL,
-    last_writer_wins TEXT NOT NULL
+    last_writer_wins TEXT NOT NULL,
+    codes TEXT NOT NULL,
+    one_value TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE noted_values (
+    entity BLOB NOT NULL,
+    field TEXT NOT NULL,
+    merged INTEGER NOT NULL,
+    conflict INTEGER NOT NULL,
+    PRIMARY KEY (entity, field)
+) WITHOUT ROWID;
+CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 ```
 
 - `entities` holds each entity the file holds anything of, with its ID, numbered as the file first took in a statement of it, one that refers to it, or one that shows under it. Other tables refer to entities by these numbers; lists of entities are ordered by ID, through this table's index of IDs.
@@ -481,7 +491,8 @@ CREATE TABLE indexed_fields (
 - `indexed` holds each statement that search finds, by number: its entity, by number; the entity it shows under, by number, its own or, for merged entities, the one they were merged into ([Data model](model.md)); whether that entity is deleted, 1 or 0; its field; the BLAKE3 hash of its value in canonical CBOR, as a multihash ([Encoding](encoding.md)), which finds entities by value; the words of its text, separated by spaces; and, for a field that can name an entity, the name it holds, lowercased, which finds entities by name. Words are compared ignoring case and accents, and split at every character that is not a letter or digit, so none holds a space. So search reads the entities its words find, and whether they are deleted, from the index alone. A merge, or a merge undone, moves the statements of the merged entities, and of those whose statements showed under them, to the entity they now show under, and looks again at the last-writer-wins fields of the merged entities, as which value was written last among them may change; other statements stay. Deleting or restoring an entity marks its rows.
 - `words` holds each word of each statement in `indexed`, by the statement's number, to find statements by a whole word, or by a word's beginning through the range of words that start with it.
 - `applied` holds the IDs, as multihashes, of the changes whose operations the state file holds. A change is accepted on its header and its operations applied once its payload and key are there ([Log](log.md#2-accepting-changes)), so a change the state file covers may still be waiting for them.
-- `indexed_fields` holds, in one row, the fields that were secret and those whose last writer won when the indexes were built, one field name per line. Indexes built with other special fields than the current ones are not searched. When the fields change, the statements of each field that became or stopped being secret or last-writer-wins are taken out and, unless the field is secret, indexed again under the current rules; other fields stay as they are. If that failed, they are brought up to date before the next change.
+- `indexed_fields` holds, in one row, the fields that were secret, those whose last writer won, those that held codes and those that took one value when the indexes were built, one field name per line. Indexes built with other special fields than the current ones are not searched. When the fields change, the statements of each field that became or stopped being one of these are taken out and, unless the field is secret, indexed again under the current rules, with what `noted_values` holds of it; other fields stay as they are. If that failed, they are brought up to date before the next change.
+- `noted_values` holds, of an entity's ordinary fields, by the entity their statements show under, those whose current statements hold a value that is the merge of edits made apart, or one that may be in conflict ([Data model](model.md#6-current-values)): edits of it that clash, an edit made apart from its removal, or several values of a field that takes one. Each row holds the entity's ID, the field, and whether either holds, 1 or 0; a field with neither has no row. A change updates the rows of the fields it touches, and of every field of entities that a merge, or a merge undone, moves; whether an edit was made apart from a removal is told by the log, and where it cannot tell, the value is noted as perhaps in conflict. A merged value is indexed in `indexed` as it shows, under its edit with the smallest ID, in place of the edits behind it. So search finds a merge's words, and a list of conflicts reads only the fields noted, with the secret values opened, which never reach the file. Secret fields, those whose last writer wins and an entity's types, deletion and merge are not noted.
 
 Statements and entities are numbered so rows, and the indexes that refer to them, go to the end of their tables and B-trees rather than to random places, and a change, or a batch to entities that came together, dirties fewer pages ([hashes and IDs](../Technical-design.md#2-encoding-identifiers-and-hashes)). A statement's content is kept once.
 

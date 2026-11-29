@@ -126,7 +126,7 @@ The *current* statements are the asserted statements that no operation supersede
 - Anything else *clashes*: both sides changed the value apart, or the same part of a text. Where bases merge first, as section 5 says, a clash takes the base's side.
 - More than 16 edits of one value clash whole, which bounds the work that a faulty replica can make every view of it do.
 
-The merge is shown, never written. The value shows under the ID of its edit with the smallest ID, and the log gains nothing until a person edits it. Search finds the words of each edit.
+The merge is shown, never written. The value shows under the ID of its edit with the smallest ID, and the log gains nothing until a person edits it. Search finds the merge's words, as it shows.
 
 **Conflicts.** A value whose edits clash is a *conflict*. It shows the side of the edit with the smallest ID where they clash, and is marked, with its base and each side, until a person settles it. A value edited apart from its removal is a conflict too: its history holds a statement that a retraction took away, and one of its edits was made in a change that does not build on the retraction's ([Log](log.md#3-history)). A retraction that could not supersede that statement, as one that names another entity, does not count. Nor does one whose change replaced the statement with another of the same entity and field: that is an edit, as a secret edit retracts what it replaces beside it (section 9).
 

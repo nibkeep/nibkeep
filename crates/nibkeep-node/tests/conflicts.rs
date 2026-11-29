@@ -47,7 +47,18 @@ fn with_a_recipe(
 	first: &str,
 	rng: &mut TestRng,
 ) -> (Library, EntityId) {
-	let (_, mut library) = library(test, rng);
+	let (_, library, recipe) = with_a_recipe_in(test, field, first, rng);
+	(library, recipe)
+}
+
+/// A library with a recipe, as [`with_a_recipe`] makes, with the library's folder.
+fn with_a_recipe_in(
+	test: &str,
+	field: &FieldName,
+	first: &str,
+	rng: &mut TestRng,
+) -> (std::path::PathBuf, Library, EntityId) {
+	let (directory, mut library) = library(test, rng);
 	let personal = library.personal_space();
 	let recipe = TypeDef::new(RECIPE, 1)
 		.with_field(method(), FieldDef::new(ValueKind::Text))
@@ -77,7 +88,7 @@ fn with_a_recipe(
 			rng,
 		)
 		.expect("creates");
-	(library, entity)
+	(directory, library, entity)
 }
 
 /// The values `field` shows.
@@ -509,6 +520,114 @@ fn competing_claims_are_listed() {
 	let listed = library.conflicts(personal, this_day()).expect("lists");
 	assert_eq!(listed.len(), 2);
 	assert!(listed.iter().all(|conflict| conflict.competing));
+}
+
+#[test]
+fn a_search_finds_a_merged_value_as_it_shows() {
+	let (library, recipe, _) = edited_apart(
+		"conflicts search",
+		&method(),
+		"Mix flor, milk and two eggs.",
+		"Mix flour, milk and two eggs.",
+		"Mix flor, milk and two eggs. Serve with jam.",
+	);
+	let personal = library.personal_space();
+	let found = |query: &str| -> Vec<EntityId> {
+		library
+			.search(personal, query)
+			.expect("searches")
+			.iter()
+			.map(|listed| listed.id)
+			.collect()
+	};
+	assert_eq!(found("flour jam"), [recipe]);
+	assert_eq!(
+		found("flor"),
+		Vec::<EntityId>::new(),
+		"a word an edit took out"
+	);
+}
+
+#[test]
+fn values_of_entities_merged_together_compete_until_the_merge_is_undone() {
+	let mut rng = TestRng::new("conflicts merged");
+	let (mut library, first) = with_a_recipe("conflicts merged", &method(), "Fry.", &mut rng);
+	let personal = library.personal_space();
+	let second = library
+		.create_entity(
+			personal,
+			&[RECIPE],
+			vec![(method(), text("Boil."))],
+			now(),
+			&mut rng,
+		)
+		.expect("creates");
+	let listed = |library: &Library| library.conflicts(personal, this_day()).expect("lists");
+	assert_eq!(listed(&library), Vec::new());
+	library
+		.merge_entities(personal, second, first, now(), &mut rng)
+		.expect("merges");
+	let competing = listed(&library);
+	assert_eq!(competing.len(), 2, "{competing:?}");
+	assert!(
+		competing
+			.iter()
+			.all(|conflict| conflict.entity == first && conflict.competing)
+	);
+	library
+		.undo_merge(personal, second, now(), &mut rng)
+		.expect("undoes the merge");
+	assert_eq!(listed(&library), Vec::new());
+}
+
+#[test]
+fn conflicts_noted_are_found_again_in_a_state_file_made_anew() {
+	let mut rng = TestRng::new("conflicts made anew");
+	let (directory, mut library, recipe) =
+		with_a_recipe_in("conflicts made anew", &method(), "Mix.", &mut rng);
+	let showing = shown(&library, recipe, &method())[0].statements.clone();
+	edit(
+		&mut library,
+		recipe,
+		vec![Edit::Set(method(), vec![text("Stir.")])],
+		&mut rng,
+	);
+	edit(
+		&mut library,
+		recipe,
+		vec![Edit::Replace {
+			field: method(),
+			shown: showing,
+			values: vec![text("Whisk.")],
+		}],
+		&mut rng,
+	);
+	let personal = library.personal_space();
+	let before = library.conflicts(personal, this_day()).expect("lists");
+	assert_eq!(before.len(), 1);
+	drop(library);
+	// The state file is derived from the log, which makes it anew.
+	let mut state_files = Vec::new();
+	let mut folders = vec![directory.clone()];
+	while let Some(folder) = folders.pop() {
+		for entry in std::fs::read_dir(&folder).expect("lists") {
+			let path = entry.expect("an entry").path();
+			if path.is_dir() {
+				folders.push(path);
+			} else if path.file_name().is_some_and(|name| name == "state.sqlite") {
+				state_files.push(path);
+			}
+		}
+	}
+	assert_ne!(state_files.len(), 0, "the state files");
+	for path in state_files {
+		std::fs::remove_file(&path).expect("deletes the state file");
+	}
+	let library = Library::open(&directory, &Unlocker::Passphrase("correct horse")).expect("opens");
+	assert_eq!(
+		library.conflicts(personal, this_day()).expect("lists"),
+		before
+	);
 }
 
 /// Values set together in a field with many values stay values of their own, and none is in

@@ -120,10 +120,9 @@ pub struct StoredLog {
 	/// written, if they were built.
 	index_built_with: Option<SpecialFields>,
 	max_drift_millis: u64,
-	secret_fields: BTreeSet<FieldName>,
-	/// The fields whose last writer wins, of which search finds only the value written
-	/// last.
-	last_writer_wins: BTreeSet<FieldName>,
+	/// The fields the space treats specially: secret ones, those whose last writer wins, of
+	/// which search finds only the value written last, codes and those with one value.
+	special: SpecialFields,
 	/// Whether the person locked the secrets, so that building the log again must not open
 	/// them.
 	locked: bool,
@@ -324,22 +323,21 @@ impl StoredLog {
 		let seen = (file.data_version()?, state.data_version()?);
 		// The fields the indexes were built with, which the space's types made special last
 		// time, count until the space says otherwise, unless more fields are secret now.
-		let (secret_fields, last_writer_wins) = match state.indexed_fields() {
-			Ok(Some((secret, last))) if secret_fields.is_subset(&secret) => (secret, last),
-			_ => (secret_fields, BTreeSet::new()),
+		let special = match state.indexed_fields() {
+			Ok(Some(built)) if secret_fields.is_subset(&built.secret) => built,
+			_ => SpecialFields {
+				secret: secret_fields,
+				..SpecialFields::default()
+			},
 		};
 		let mut log = Log::with_history(space, Clock::new(max_drift_millis), state, file);
-		log.set_secret_fields(secret_fields.iter().cloned());
-		let fields = Fields {
-			secret: &secret_fields,
-			last_writer_wins: &last_writer_wins,
-		};
+		log.set_secret_fields(special.secret.iter().cloned());
 		let dropped = build(
 			&mut log,
 			keys,
 			max_drift_millis,
 			&state_key,
-			fields,
+			&special,
 			&|| alone,
 		)?;
 		let mut stored = Self {
@@ -351,8 +349,7 @@ impl StoredLog {
 			state_key,
 			index_built_with: None,
 			max_drift_millis,
-			secret_fields,
-			last_writer_wins,
+			special,
 			locked: false,
 			unshredded: false,
 			standing: Standing::Usable,
@@ -994,7 +991,7 @@ impl StoredLog {
 	/// Returns an error if the state file or the log file cannot be read.
 	pub fn named(&self, name: &str) -> Result<Option<Vec<EntityId>>, StoreError> {
 		if self.standing == Standing::Broken
-			|| self.secret_fields.iter().any(fields::can_name)
+			|| self.special.secret.iter().any(fields::can_name)
 			|| self.check_index().is_err()
 		{
 			return Ok(None);
@@ -1467,7 +1464,7 @@ impl StoredLog {
 	/// The fields whose values are secret.
 	#[must_use]
 	pub const fn secret_fields(&self) -> &BTreeSet<FieldName> {
-		&self.secret_fields
+		&self.special.secret
 	}
 
 	/// Changes which fields are secret, for example after a type of the space marked
@@ -1481,35 +1478,51 @@ impl StoredLog {
 		&mut self,
 		secret_fields: impl IntoIterator<Item = FieldName>,
 	) -> Result<(), StoreError> {
-		self.secret_fields = secret_fields.into_iter().collect();
+		self.special.secret = secret_fields.into_iter().collect();
 		self.log
-			.set_secret_fields(self.secret_fields.iter().cloned());
+			.set_secret_fields(self.special.secret.iter().cloned());
 		self.build_index()
+	}
+
+	/// The fields the space treats specially, as last set.
+	#[must_use]
+	pub const fn special_fields(&self) -> &SpecialFields {
+		&self.special
 	}
 
 	/// The fields whose last writer wins, of which search finds only the value written last.
 	#[must_use]
 	pub const fn last_writer_wins_fields(&self) -> &BTreeSet<FieldName> {
-		&self.last_writer_wins
+		&self.special.last_writer_wins
 	}
 
-	/// Changes which fields are secret, as [`StoredLog::set_secret_fields`] does, and which
-	/// show only the value written last, of which search finds only that value; for example
-	/// after a type of the space defined such fields. Builds the indexes again once.
+	/// Changes which fields the space treats specially, as [`StoredLog::set_secret_fields`]
+	/// does for secret ones: those that show only the value written last, of which search
+	/// finds only that value, those that hold codes, whose edits made apart merge whole, and
+	/// those that take one value, whose values made apart compete; for example after a type
+	/// of the space defined such fields. Builds the indexes again once.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the state file cannot be read to build the indexes again.
-	pub fn set_fields(
-		&mut self,
-		secret: impl IntoIterator<Item = FieldName>,
-		last_writer_wins: impl IntoIterator<Item = FieldName>,
-	) -> Result<(), StoreError> {
-		self.secret_fields = secret.into_iter().collect();
+	pub fn set_fields(&mut self, special: SpecialFields) -> Result<(), StoreError> {
+		self.special = special;
 		self.log
-			.set_secret_fields(self.secret_fields.iter().cloned());
-		self.last_writer_wins = last_writer_wins.into_iter().collect();
+			.set_secret_fields(self.special.secret.iter().cloned());
 		self.build_index()
+	}
+
+	/// The fields of entities, by the entities their statements show under, whose values
+	/// may be in conflict, as noted when changes were taken in: edits that clash, an edit
+	/// made apart from a removal, or values of a field with one value that may compete.
+	/// Secret fields are not among them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be read, or its indexes cannot be used.
+	pub fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, StoreError> {
+		self.check_index()?;
+		self.postings().noted_conflicts()
 	}
 
 	/// Brings the indexes up to date, if the fields that are secret or show the value written
@@ -1521,10 +1534,10 @@ impl StoredLog {
 		if self.index_matches() {
 			return Ok(());
 		}
-		let special = (self.secret_fields.clone(), self.last_writer_wins.clone());
+		let special = self.special.clone();
 		let in_transaction = self.postings().in_transaction();
 		let was = self.index_built_with.clone();
-		let built = ensure_index(&mut self.log, was.as_ref(), special, in_transaction);
+		let built = ensure_index(&mut self.log, was.as_ref(), &special, in_transaction);
 		self.note_index();
 		built
 	}
@@ -1538,7 +1551,7 @@ impl StoredLog {
 	fn index_matches(&self) -> bool {
 		matches!(
 			&self.index_built_with,
-			Some((secret, last)) if *secret == self.secret_fields && *last == self.last_writer_wins
+			Some(built) if *built == self.special
 		)
 	}
 
@@ -1561,10 +1574,7 @@ impl StoredLog {
 
 	/// Which fields the space treats specially.
 	fn fields(&self) -> Fields<'_> {
-		Fields {
-			secret: &self.secret_fields,
-			last_writer_wins: &self.last_writer_wins,
-		}
+		self.special.fields()
 	}
 
 	/// Forgets the opened secret values, as [`Log::lock_secrets`] does.
@@ -3163,17 +3173,14 @@ impl StoredLog {
 				self.log.state().storage().ordinary().data_version()?,
 			))
 		});
-		let fields = Fields {
-			secret: &self.secret_fields,
-			last_writer_wins: &self.last_writer_wins,
-		};
+		let special = &self.special;
 		let built = seen.and_then(|seen| {
 			build(
 				&mut self.log,
 				&keys,
 				self.max_drift_millis,
 				&self.state_key,
-				fields,
+				special,
 				&|| lock.alone(),
 			)?;
 			Ok(seen)
@@ -3222,12 +3229,11 @@ impl StoredLog {
 	/// the space open may have made more fields secret, whose values are sealed from then on
 	/// here too.
 	fn adopt_indexed_fields(&mut self) {
-		if let Ok(Some((secret, last_writer_wins))) = self.postings().indexed_fields()
-			&& self.secret_fields.is_subset(&secret)
+		if let Ok(Some(built)) = self.postings().indexed_fields()
+			&& self.special.secret.is_subset(&built.secret)
 		{
-			self.log.set_secret_fields(secret.iter().cloned());
-			self.secret_fields = secret;
-			self.last_writer_wins = last_writer_wins;
+			self.log.set_secret_fields(built.secret.iter().cloned());
+			self.special = built;
 		}
 	}
 }
@@ -3252,19 +3258,14 @@ fn build(
 	keys: &SpaceKeys,
 	max_drift_millis: u64,
 	state_key: &Key,
-	fields: Fields<'_>,
+	special: &SpecialFields,
 	may_remake: &dyn Fn() -> bool,
 ) -> Result<Vec<Hash>, StoreError> {
 	let attempt = |log: &mut Log<StateFile, LogFile>| -> Result<Vec<Hash>, StoreError> {
-		let dropped = load(log, keys, fields)?;
-		if !indexed_with(log, fields)? {
+		let dropped = load(log, keys, special.fields())?;
+		if !indexed_with(log, special)? {
 			let was = log.state().storage().ordinary().indexed_fields()?;
-			ensure_index(
-				log,
-				was.as_ref(),
-				(fields.secret.clone(), fields.last_writer_wins.clone()),
-				false,
-			)?;
+			ensure_index(log, was.as_ref(), special, false)?;
 		}
 		Ok(dropped)
 	};
@@ -3294,23 +3295,23 @@ fn open_state(path: &Path, key: &Key, alone: bool) -> Result<StateFile, StoreErr
 }
 
 /// Whether the indexes of a log's state were built with the fields that are special now.
-fn indexed_with(log: &Log<StateFile, LogFile>, fields: Fields<'_>) -> Result<bool, StoreError> {
-	Ok(matches!(
-		log.state().storage().ordinary().indexed_fields()?,
-		Some((secret, last)) if secret == *fields.secret && last == *fields.last_writer_wins
-	))
+fn indexed_with(
+	log: &Log<StateFile, LogFile>,
+	special: &SpecialFields,
+) -> Result<bool, StoreError> {
+	Ok(log.state().storage().ordinary().indexed_fields()?.as_ref() == Some(special))
 }
 
-/// Brings the indexes of a log's state to the fields that are special, secret and whose
-/// last writer wins: from the fields they were built with, `was`, indexing again the fields
-/// that changed, or anew, if they were not built. It runs in a transaction of its own, which
+/// Brings the indexes of a log's state to the fields that are special: from the fields they
+/// were built with, `was`, indexing again the fields that changed, or anew, if they were not
+/// built. It runs in a transaction of its own, which
 /// only the indexes are written in, so that a failure leaves the state file readable, or
 /// else, in a transaction that has begun, of a batch or of a burst of changes, in a
 /// savepoint of it, which commits with its changes.
 fn ensure_index(
 	log: &mut Log<StateFile, LogFile>,
 	was: Option<&SpecialFields>,
-	(secret, last_writer_wins): SpecialFields,
+	special: &SpecialFields,
 	in_transaction: bool,
 ) -> Result<(), StoreError> {
 	let own = !in_transaction;
@@ -3319,24 +3320,13 @@ fn ensure_index(
 	} else {
 		log.storage_mut().savepoint(Savepoint::Indexes)?;
 	}
-	let fields = Fields {
-		secret: &secret,
-		last_writer_wins: &last_writer_wins,
-	};
+	let fields = special.fields();
 	let postings = log.state().storage().ordinary();
 	let brought = match was {
-		Some((was_secret, was_last)) => index::rebuild_fields(
-			log,
-			postings,
-			Fields {
-				secret: was_secret,
-				last_writer_wins: was_last,
-			},
-			fields,
-		),
+		Some(was) => index::rebuild_fields(log, postings, was.fields(), fields),
 		None => index::build(log, postings, fields),
 	};
-	let built = brought.and_then(|()| postings.set_indexed_fields(&secret, &last_writer_wins));
+	let built = brought.and_then(|()| postings.set_indexed_fields(special));
 	match built {
 		Ok(()) if own => log.storage_mut().commit(),
 		Ok(()) => log.storage_mut().release(Savepoint::Indexes),
@@ -3453,7 +3443,17 @@ fn catch_up(
 	}
 	// The changes the state file takes in go into the indexes too, in the same transaction,
 	// unless the indexes are to be built anew, with other fields.
-	let indexed = indexed_with(log, fields)?;
+	let indexed = log
+		.state()
+		.storage()
+		.ordinary()
+		.indexed_fields()?
+		.is_some_and(|built| {
+			built.secret == *fields.secret
+				&& built.last_writer_wins == *fields.last_writer_wins
+				&& built.codes == *fields.codes
+				&& built.one_value == *fields.one_value
+		});
 	// Each change goes into the indexes right after it goes into the state, as the indexes
 	// follow the state change by change.
 	let mut wrote = false;

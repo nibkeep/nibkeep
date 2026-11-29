@@ -11,7 +11,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::SigningKey;
 use nibkeep_log::{Log, LogError, SpaceKeys};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
-use nibkeep_store::{StoreError, StoredLog, log_path};
+use nibkeep_store::{SpecialFields, StoreError, StoredLog, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Clock;
 
@@ -297,7 +297,11 @@ fn the_fields_can_change_in_a_batch() {
 	stored.begin_batch(&space.keys).expect("begins a batch");
 	// The note becomes a field whose last writer wins, which builds the indexes again.
 	stored
-		.set_fields([password()], [note()])
+		.set_fields(SpecialFields {
+			secret: [password()].into(),
+			last_writer_wins: [note()].into(),
+			..SpecialFields::default()
+		})
 		.expect("changes the fields");
 	space.commit(&mut stored, 2, false);
 	stored.end_batch().expect("ends the batch");

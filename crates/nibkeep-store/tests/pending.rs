@@ -14,7 +14,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::SigningKey;
 use nibkeep_log::{LogError, SpaceKeys};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
-use nibkeep_store::{StoreError, StoredLog, Ticks, log_path};
+use nibkeep_store::{SpecialFields, StoreError, StoredLog, Ticks, log_path};
 use nibkeep_testkit::{ManualClock, TestRng, millis_at};
 
 const DRIFT: u64 = 3_600_000;
@@ -269,7 +269,11 @@ fn the_fields_can_change_in_a_burst() {
 	// The note becomes a field whose last writer wins, which builds the indexes again, in the
 	// transaction of the burst if one is open.
 	stored
-		.set_fields([password()], [note()])
+		.set_fields(SpecialFields {
+			secret: [password()].into(),
+			last_writer_wins: [note()].into(),
+			..SpecialFields::default()
+		})
 		.expect("changes the fields");
 	assert_eq!(stored.search("value").expect("searches").len(), 1);
 	for value in 3..6 {

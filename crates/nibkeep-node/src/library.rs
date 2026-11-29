@@ -2085,14 +2085,16 @@ impl Space {
 	}
 
 	/// Makes the fields that the types mark secret the secret ones, and tells search which
-	/// fields show only the value written last.
+	/// fields show only the value written last, which hold codes and which take one value.
 	fn refresh_fields(&mut self, types: &Types) -> Result<(), NodeError> {
-		let secret = types.secret_fields();
-		let last_writer_wins = types.last_writer_wins_fields();
-		if secret != *self.stored.secret_fields()
-			|| last_writer_wins != *self.stored.last_writer_wins_fields()
-		{
-			self.stored.set_fields(secret, last_writer_wins)?;
+		let special = nibkeep_store::SpecialFields {
+			secret: types.secret_fields(),
+			last_writer_wins: types.last_writer_wins_fields(),
+			codes: types.code_fields(),
+			one_value: types.one_value_fields(),
+		};
+		if special != *self.stored.special_fields() {
+			self.stored.set_fields(special)?;
 		}
 		Ok(())
 	}

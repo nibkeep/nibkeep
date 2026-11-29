@@ -21,5 +21,5 @@ pub use encrypted::EncryptedDatabase;
 pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use index::{Found, holds_words};
-pub use state_file::{Mark, StateFile};
+pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{BlobInventory, SealedCheck, StoredLog, Ticks, log_path};

@@ -12,7 +12,7 @@ use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::SigningKey;
 use nibkeep_log::SpaceKeys;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
-use nibkeep_store::{StoreError, StoredLog, log_path};
+use nibkeep_store::{SpecialFields, StoreError, StoredLog, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
 
 const DRIFT: u64 = 3_600_000;
@@ -175,7 +175,10 @@ fn a_field_made_secret_by_another_is_sealed_here_from_then_on() {
 	let mut other = space.open();
 	// The other's types make the field secret.
 	other
-		.set_fields([password(), pin.clone()], [])
+		.set_fields(SpecialFields {
+			secret: [password(), pin.clone()].into(),
+			..SpecialFields::default()
+		})
 		.expect("makes it secret");
 	let id = space.rng.statement_id();
 	let statement = Statement::new(id, space.login, pin.clone(), Value::Text("1234".into()));

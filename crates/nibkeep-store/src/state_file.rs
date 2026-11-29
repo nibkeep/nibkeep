@@ -17,12 +17,12 @@ use nibkeep_model::{FieldName, Qualifiers, Statement, Value};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
 
-use crate::index::{Indexed, Postings};
+use crate::index::{Fields, Indexed, Noted, Postings};
 use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -70,11 +70,14 @@ const CHECKPOINT_PAGES: i64 = 10_000;
 /// it: its entity is the single byte 1, which no entity's 16 bytes are. A change that
 /// asserted a statement besides the one it is recorded by, as two devices that run one
 /// migration at once both do, is noted too, by the statement's ID and the change's
-/// multihash, so that a purge of the statement takes it as well. What each statement
-/// replaced is kept by both statements' IDs, as either may not have arrived, or never
-/// arrive here opened, as a secret one. So is each retraction that named a statement, with
-/// the entity it named, as `supersessions` keeps it, its change and its time, by which a
-/// value edited apart from its removal is found.
+/// multihash, so that a purge of the statement takes it as well. What each ordinary
+/// statement replaced is kept by both statements' IDs, as either may not have arrived; a
+/// secret one's is sealed with it, and kept in memory once it is opened. So is each
+/// retraction that named a statement, with the entity it named, as `supersessions` keeps
+/// it, its change and its time, by which a value edited apart from its removal is found.
+/// Of the fields of entities, by the entity their statements show under, those whose value
+/// is a merge of edits made apart, or may be in conflict, are noted, so that neither a
+/// search nor a list of conflicts reads every statement.
 const SCHEMA: &str = "
 	CREATE TABLE entities (
 		n INTEGER PRIMARY KEY,
@@ -153,8 +156,18 @@ const SCHEMA: &str = "
 	CREATE TABLE indexed_fields (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
 		secret TEXT NOT NULL,
-		last_writer_wins TEXT NOT NULL
+		last_writer_wins TEXT NOT NULL,
+		codes TEXT NOT NULL,
+		one_value TEXT NOT NULL
 	) WITHOUT ROWID;
+	CREATE TABLE noted_values (
+		entity BLOB NOT NULL,
+		field TEXT NOT NULL,
+		merged INTEGER NOT NULL,
+		conflict INTEGER NOT NULL,
+		PRIMARY KEY (entity, field)
+	) WITHOUT ROWID;
+	CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 ";
 
 /// The columns that a recorded statement is read from, in the order [`recorded`] reads
@@ -1435,9 +1448,32 @@ impl Statements for StateFile {
 /// one byte, which no entity's 16 bytes are, nor the empty blob of the earlier form.
 const SECRET_SCOPE: &[u8] = &[1];
 
-/// The fields that a space treats specially: those that are secret, and those whose last
-/// writer wins.
-pub(crate) type SpecialFields = (BTreeSet<FieldName>, BTreeSet<FieldName>);
+/// The fields that a space treats specially, which its indexes are built with: those that
+/// are secret on this replica, those whose last writer wins, those that hold codes, which
+/// merge whole, and those that take one value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpecialFields {
+	/// The fields that are secret on this replica.
+	pub secret: BTreeSet<FieldName>,
+	/// The fields whose last writer wins, which show only the value written last.
+	pub last_writer_wins: BTreeSet<FieldName>,
+	/// The fields that hold codes, whose edits made apart merge whole.
+	pub codes: BTreeSet<FieldName>,
+	/// The fields that take one value, whose values made apart compete.
+	pub one_value: BTreeSet<FieldName>,
+}
+
+impl SpecialFields {
+	/// The same, as the indexes take them.
+	pub(crate) const fn fields(&self) -> Fields<'_> {
+		Fields {
+			secret: &self.secret,
+			last_writer_wins: &self.last_writer_wins,
+			codes: &self.codes,
+			one_value: &self.one_value,
+		}
+	}
+}
 
 /// The fields an index was built with, as text: their names, one on each line.
 fn field_list(fields: &BTreeSet<FieldName>) -> String {
@@ -1494,26 +1530,30 @@ fn indexed_row(row: &Row<'_>, column: usize) -> Result<Indexed, StoreError> {
 }
 
 impl StateFile {
-	/// The secret fields and the fields whose last writer wins that the indexes were built
-	/// with, if they were built.
+	/// The special fields that the indexes were built with, if they were built.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the database fails, or is damaged.
 	pub(crate) fn indexed_fields(&self) -> Result<Option<SpecialFields>, StoreError> {
 		let lists = self.query(
-			"SELECT secret, last_writer_wins FROM indexed_fields",
+			"SELECT secret, last_writer_wins, codes, one_value FROM indexed_fields",
 			[],
 			|row| {
-				let secret: String = row.get(0).map_err(database_error)?;
-				let last: String = row.get(1).map_err(database_error)?;
-				Ok((secret, last))
+				let mut lists: [String; 4] = Default::default();
+				for (column, list) in lists.iter_mut().enumerate() {
+					*list = row.get(column).map_err(database_error)?;
+				}
+				Ok(lists)
 			},
 		)?;
 		match lists.into_iter().next() {
-			Some((secret, last)) => {
-				Ok(Some((parse_field_list(&secret)?, parse_field_list(&last)?)))
-			}
+			Some([secret, last, codes, one]) => Ok(Some(SpecialFields {
+				secret: parse_field_list(&secret)?,
+				last_writer_wins: parse_field_list(&last)?,
+				codes: parse_field_list(&codes)?,
+				one_value: parse_field_list(&one)?,
+			})),
 			None => Ok(None),
 		}
 	}
@@ -1524,15 +1564,17 @@ impl StateFile {
 	///
 	/// Returns [`StoreError::Transaction`] outside a transaction, and an error if the
 	/// database fails.
-	pub(crate) fn set_indexed_fields(
-		&self,
-		secret: &BTreeSet<FieldName>,
-		last_writer_wins: &BTreeSet<FieldName>,
-	) -> Result<(), StoreError> {
+	pub(crate) fn set_indexed_fields(&self, special: &SpecialFields) -> Result<(), StoreError> {
 		self.write(
-			"INSERT OR REPLACE INTO indexed_fields (only, secret, last_writer_wins)
-				VALUES (0, ?1, ?2)",
-			params![field_list(secret), field_list(last_writer_wins)],
+			"INSERT OR REPLACE INTO indexed_fields
+				(only, secret, last_writer_wins, codes, one_value)
+				VALUES (0, ?1, ?2, ?3, ?4)",
+			params![
+				field_list(&special.secret),
+				field_list(&special.last_writer_wins),
+				field_list(&special.codes),
+				field_list(&special.one_value),
+			],
 		)
 	}
 
@@ -1609,6 +1651,7 @@ impl Postings for StateFile {
 	}
 	fn clear(&self) -> Result<(), StoreError> {
 		self.write("DELETE FROM words", [])?;
+		self.write("DELETE FROM noted_values", [])?;
 		self.write("DELETE FROM indexed", [])
 	}
 	fn with_word(&self, word: &str) -> Result<Vec<(i64, EntityId)>, StoreError> {
@@ -1709,7 +1752,61 @@ impl Postings for StateFile {
 				WHERE statement IN (SELECT statement FROM indexed WHERE field = ?1)",
 			[field.as_str()],
 		)?;
+		self.write(
+			"DELETE FROM noted_values WHERE field = ?1",
+			[field.as_str()],
+		)?;
 		self.write("DELETE FROM indexed WHERE field = ?1", [field.as_str()])
+	}
+
+	fn noted(&self, entity: EntityId, field: &FieldName) -> Result<Noted, StoreError> {
+		let noted = self.query(
+			"SELECT merged, conflict FROM noted_values WHERE entity = ?1 AND field = ?2",
+			params![entity.as_bytes(), field.as_str()],
+			|row| {
+				Ok(Noted {
+					merged: row.get(0).map_err(database_error)?,
+					conflict: row.get(1).map_err(database_error)?,
+				})
+			},
+		)?;
+		Ok(noted.into_iter().next().unwrap_or_default())
+	}
+
+	fn note(&self, entity: EntityId, field: &FieldName, noted: Noted) -> Result<(), StoreError> {
+		if noted.any() {
+			self.write(
+				"INSERT OR REPLACE INTO noted_values (entity, field, merged, conflict)
+					VALUES (?1, ?2, ?3, ?4)",
+				params![
+					entity.as_bytes(),
+					field.as_str(),
+					noted.merged,
+					noted.conflict
+				],
+			)
+		} else {
+			self.write(
+				"DELETE FROM noted_values WHERE entity = ?1 AND field = ?2",
+				params![entity.as_bytes(), field.as_str()],
+			)
+		}
+	}
+
+	fn noted_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
+		self.query(
+			"SELECT field FROM noted_values WHERE entity = ?1 ORDER BY field",
+			[entity.as_bytes()],
+			|row| field_name(row, 0),
+		)
+	}
+
+	fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, StoreError> {
+		self.query(
+			"SELECT entity, field FROM noted_values WHERE conflict = 1 ORDER BY entity, field",
+			[],
+			|row| Ok((entity_id(row, 0)?, field_name(row, 1)?)),
+		)
 	}
 }
 

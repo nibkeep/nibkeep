@@ -256,6 +256,20 @@ impl Types {
 		self.fields_where(|definition| definition.multiplicity() == Multiplicity::LastWriterWins)
 	}
 
+	/// The fields that hold codes, whose edits made apart merge whole, as the types combined
+	/// define them.
+	#[must_use]
+	pub fn code_fields(&self) -> BTreeSet<FieldName> {
+		self.fields_where(FieldDef::is_code)
+	}
+
+	/// The fields that take one value, whose values made apart compete, as the types
+	/// combined define them.
+	#[must_use]
+	pub fn one_value_fields(&self) -> BTreeSet<FieldName> {
+		self.fields_where(|definition| definition.multiplicity() == Multiplicity::One)
+	}
+
 	/// The fields that a search goes through: those that stand for what they refer to, or
 	/// are searched through, as [`Types::field`] defines them.
 	#[must_use]

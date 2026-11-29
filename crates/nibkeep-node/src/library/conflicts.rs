@@ -3,7 +3,8 @@
 //! (`docs/spec/model.md`, section 6). [`Edit::Settle`](super::entities::Edit::Settle)
 //! settles one.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{ChangeId, EntityId, SpaceId, StatementId};
 use nibkeep_model::storage::Statements;
@@ -13,6 +14,7 @@ use nibkeep_time::{Day, Timestamp};
 use super::entities::knows;
 use super::{Author, Library};
 use crate::NodeError;
+use nibkeep_store::StoreError;
 
 /// A value of a space that waits for a person to settle it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,35 +107,36 @@ impl Library {
 				let log = stored.log();
 				let state = log.state();
 				let storage = state.storage();
-				// The fields with several values, or with a value that has a history: only those
-				// can hold a conflict.
-				let mut counted: BTreeMap<(EntityId, FieldName), (usize, bool)> = BTreeMap::new();
-				for recorded in storage.current_statements()? {
-					let statement = &recorded.statement;
-					if is_own(&statement.field) {
-						continue;
+				// The fields noted as perhaps in conflict as changes came in, and of the secret
+				// values, which never reach the state file, those opened: or, where the noted
+				// fields cannot be read, every field with several values, or with a value that
+				// has a history.
+				let candidates = match stored.noted_conflicts() {
+					Ok(noted) => {
+						let opened = storage.opened().map(Cow::Borrowed);
+						let mut candidates = candidate_fields(state, opened)?;
+						candidates.extend(noted);
+						candidates
 					}
-					let entity = state.canonical(statement.entity)?;
-					// A deleted entity is hidden, its conflicts with it.
-					if state.is_deleted(entity)? {
-						continue;
-					}
-					let edited = !storage.replaced(statement.id)?.is_empty();
-					let count = counted
-						.entry((entity, statement.field.clone()))
-						.or_default();
-					count.0 += 1;
-					count.1 |= edited;
-				}
+					Err(StoreError::State(_)) => candidate_fields(
+						state,
+						storage
+							.current_statements()?
+							.into_iter()
+							.map(|recorded| recorded.statement),
+					)?,
+					Err(error) => return Err(error.into()),
+				};
 				let mut conflicts = Vec::new();
 				// A tree's files merge as the tree says, text by lines and words.
 				let mut tree_files = Vec::new();
-				for ((entity, field), (count, edited)) in counted {
-					if count < 2 && !edited {
+				for (entity, field) in candidates {
+					// A deleted entity is hidden, its conflicts with it.
+					if is_own(&field) || state.is_deleted(entity)? {
 						continue;
 					}
 					if Library::is_tree_file_value(state, entity, &field)? {
-						if count > 1 && !tree_files.contains(&entity) {
+						if !tree_files.contains(&entity) {
 							tree_files.push(entity);
 						}
 						continue;
@@ -282,6 +285,36 @@ impl Library {
 			}))
 		})
 	}
+}
+
+/// Of current statements, the fields that may hold a conflict, by the entities they show
+/// under: those with several values, or with a value that has a history.
+fn candidate_fields<'a, S: Statements>(
+	state: &nibkeep_model::State<S>,
+	statements: impl IntoIterator<Item = Cow<'a, nibkeep_model::Statement>>,
+) -> Result<BTreeSet<(EntityId, FieldName)>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut counted: BTreeMap<(EntityId, FieldName), (usize, bool)> = BTreeMap::new();
+	for statement in statements {
+		if is_own(&statement.field) || !state.is_current(statement.id)? {
+			continue;
+		}
+		let entity = state.canonical(statement.entity)?;
+		let count = counted
+			.entry((entity, statement.field.clone()))
+			.or_default();
+		count.0 += 1;
+		if !count.1 {
+			count.1 = !state.storage().replaced(statement.id)?.is_empty();
+		}
+	}
+	Ok(counted
+		.into_iter()
+		.filter(|(_, (count, history))| *count > 1 || *history)
+		.map(|(field, _)| field)
+		.collect())
 }
 
 /// Whether a field is one of an entity's own record, which shows no conflict: its types, its

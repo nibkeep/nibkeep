@@ -8,9 +8,11 @@ use nibkeep_base::cbor;
 #[cfg(test)]
 use nibkeep_base::small::SmallSet;
 use nibkeep_base::{EntityId, Hash, StatementId};
-use nibkeep_log::{History, Log, SpaceState};
+use nibkeep_log::{ChangeId, History, Log, SpaceState};
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Operation, Statement, Value, fields};
+use nibkeep_model::{
+	FieldDef, FieldName, FieldValue, Operation, Statement, Value, ValueKind, fields,
+};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -102,8 +104,21 @@ pub(crate) trait Postings {
 	/// Marks the statements that show under an entity as deleted, or not.
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), Self::Error>;
 
-	/// Takes the statements of a field, of every entity, out of the indexes.
+	/// Takes the statements of a field, of every entity, out of the indexes, and forgets
+	/// what is noted of it.
 	fn remove_field(&self, field: &FieldName) -> Result<(), Self::Error>;
+
+	/// What is noted of a field of an entity that statements show under.
+	fn noted(&self, entity: EntityId, field: &FieldName) -> Result<Noted, Self::Error>;
+
+	/// Notes it; noting nothing forgets it.
+	fn note(&self, entity: EntityId, field: &FieldName, noted: Noted) -> Result<(), Self::Error>;
+
+	/// The fields noted of an entity.
+	fn noted_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, Self::Error>;
+
+	/// The fields of entities noted as perhaps in conflict, ordered by entity and field.
+	fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, Self::Error>;
 }
 
 /// The entities that statements show under, and whether they are deleted, as the state
@@ -129,12 +144,36 @@ impl Shown {
 	}
 }
 
-/// Which fields a space treats specially: those that are secret on this replica, and those
-/// whose last writer wins.
+/// Which fields a space treats specially: those that are secret on this replica, those
+/// whose last writer wins, those that hold codes, which merge whole, and those that take
+/// one value, whose values compete.
 #[derive(Clone, Copy)]
 pub(crate) struct Fields<'a> {
 	pub(crate) secret: &'a BTreeSet<FieldName>,
 	pub(crate) last_writer_wins: &'a BTreeSet<FieldName>,
+	pub(crate) codes: &'a BTreeSet<FieldName>,
+	pub(crate) one_value: &'a BTreeSet<FieldName>,
+}
+
+/// What is noted of a field of an entity, by the entity it shows under: whether a value of
+/// it is the merge of edits made apart, and whether one may be in conflict, which a reader
+/// works out ([data model: current values]). Nothing is noted of most fields.
+///
+/// [data model: current values]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/model.md#6-current-values
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Noted {
+	/// A value is the merge of several edits, which the indexes hold in place of each.
+	pub(crate) merged: bool,
+	/// Edits of a value clash, or were made apart from a removal, or values of a field with
+	/// one value may compete.
+	pub(crate) conflict: bool,
+}
+
+impl Noted {
+	/// Whether anything is noted.
+	pub(crate) const fn any(self) -> bool {
+		self.merged || self.conflict
+	}
 }
 
 /// What is indexed of a statement.
@@ -192,6 +231,8 @@ where
 	postings.clear()?;
 	let mut shown = Shown::default();
 	let mut last = LastWritten::default();
+	// The fields that may hold a merge or a conflict: several values, or one with a history.
+	let mut candidates: BTreeMap<(EntityId, FieldName), (usize, bool)> = BTreeMap::new();
 	for statement in state.statements()? {
 		if fields.last_writer_wins.contains(&statement.field)
 			&& last.of(state, &statement)? != Some(statement.id)
@@ -199,8 +240,21 @@ where
 			continue;
 		}
 		add(log, postings, fields, &mut shown, &statement)?;
+		let under = shown.of(state, statement.entity)?.0;
+		let candidate = candidates
+			.entry((under, statement.field.clone()))
+			.or_default();
+		candidate.0 += 1;
+		if !candidate.1 {
+			candidate.1 = !state.storage().replaced(statement.id)?.is_empty();
+		}
 	}
-	Ok(())
+	let touched = candidates
+		.into_iter()
+		.filter(|(_, (count, history))| *count > 1 || *history)
+		.map(|(field, _)| field)
+		.collect();
+	note_values(log, postings, fields, &mut shown, touched)
 }
 
 /// Brings the indexes of a log's current state in `postings` from the fields they were built
@@ -230,7 +284,10 @@ where
 			was.last_writer_wins
 				.symmetric_difference(fields.last_writer_wins),
 		)
+		.chain(was.codes.symmetric_difference(fields.codes))
+		.chain(was.one_value.symmetric_difference(fields.one_value))
 		.collect();
+	let mut touched = BTreeSet::new();
 	for field in changed {
 		postings.remove_field(field)?;
 		if fields.secret.contains(field) {
@@ -243,9 +300,10 @@ where
 				continue;
 			}
 			add(log, postings, fields, &mut shown, statement)?;
+			touched.insert((statement.entity, field.clone()));
 		}
 	}
-	Ok(())
+	note_values(log, postings, fields, &mut shown, touched)
 }
 
 /// What the operations of a change touch, noted as they are taken in: what is looked at
@@ -263,6 +321,8 @@ struct Touched {
 	/// The entities that merges taken out of the indexes showed under: where the statements
 	/// of the entities merged showed before.
 	merged_under: BTreeSet<EntityId>,
+	/// The fields that changed, with their entities, whose values may merge or conflict.
+	values: BTreeSet<(EntityId, FieldName)>,
 }
 
 impl Touched {
@@ -278,6 +338,7 @@ impl Touched {
 		if *field == fields::DELETED {
 			self.deletions.insert(entity);
 		}
+		self.values.insert((entity, field.clone()));
 		if *field == fields::MERGED_INTO {
 			self.merged.insert(entity);
 			self.merged_into.extend(other);
@@ -389,6 +450,23 @@ where
 	{
 		return build(log, postings, fields);
 	}
+	// What is noted of the fields that changed is looked at again, and where merges moved
+	// statements, of every field of the entities they show under now, under those alone.
+	let mut values = std::mem::take(&mut touched.values);
+	for &entity in touched
+		.merged
+		.iter()
+		.chain(&touched.merged_into)
+		.chain(&touched.merged_under)
+	{
+		for field in postings.noted_fields(entity)? {
+			postings.note(entity, &field, Noted::default())?;
+			values.insert((entity, field));
+		}
+		for field in state.fields(state.canonical(entity)?)? {
+			values.insert((entity, field));
+		}
+	}
 	// What shows under a deleted or restored entity is marked so.
 	for entity in touched.deletions {
 		let entity = state.canonical(entity)?;
@@ -417,6 +495,133 @@ where
 		if let Some(last) = state.last_written(entity, &field)? {
 			add(log, postings, fields, &mut shown, &last)?;
 		}
+	}
+	note_values(log, postings, fields, &mut shown, values)
+}
+
+/// Whether a field is of an entity's own record, which shows no conflict and never merges:
+/// its types, its deletion and its merge.
+fn is_entity_record(field: &FieldName) -> bool {
+	[fields::TYPE, fields::DELETED, fields::MERGED_INTO].contains(field)
+}
+
+/// Notes what is noted of fields of entities, by the entities they show under, as
+/// [`note_field`] does, each once. Secret fields, those whose last writer wins and those
+/// of an entity's own record are passed over.
+fn note_values<S, H, P>(
+	log: &Log<S, H>,
+	postings: &P,
+	fields: Fields<'_>,
+	shown: &mut Shown,
+	touched: BTreeSet<(EntityId, FieldName)>,
+) -> Result<(), S::Error>
+where
+	S: Statements,
+	H: History<Error = S::Error>,
+	P: Postings<Error = S::Error>,
+{
+	let state = log.state();
+	let mut done = BTreeSet::new();
+	for (entity, field) in touched {
+		if fields.secret.contains(&field)
+			|| fields.last_writer_wins.contains(&field)
+			|| is_entity_record(&field)
+		{
+			continue;
+		}
+		let entity = state.canonical(entity)?;
+		if done.insert((entity, field.clone())) {
+			note_field(log, postings, fields, shown, (entity, &field))?;
+		}
+	}
+	Ok(())
+}
+
+/// Notes whether a value of an entity's field, with those of the entities merged into it, is
+/// the merge of edits made apart, and whether one may be in conflict: its edits clash, or an
+/// edit of it was made apart from its removal, or the field takes one value and has several
+/// ([data model: current values]). A field merged now or before is indexed again, each value
+/// as it shows: a merge under its edit with the smallest ID, in place of the edits behind it.
+///
+/// That changes do not build on a removal is told by the log; where it cannot tell, the
+/// value is noted as perhaps in conflict, which a reader works out anyway.
+///
+/// [data model: current values]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/model.md#6-current-values
+fn note_field<S, H, P>(
+	log: &Log<S, H>,
+	postings: &P,
+	fields: Fields<'_>,
+	shown: &mut Shown,
+	(entity, field): (EntityId, &FieldName),
+) -> Result<(), S::Error>
+where
+	S: Statements,
+	H: History<Error = S::Error>,
+	P: Postings<Error = S::Error>,
+{
+	let state = log.state();
+	let storage = state.storage();
+	let was = postings.noted(entity, field)?;
+	// Values with no history, one, or several of a field that takes many, neither merge nor
+	// conflict: that is told by the statements' IDs, without reading values, which may be
+	// long.
+	let mut ids = 0;
+	let mut history = false;
+	for member in state.merged(entity)? {
+		for id in storage.of_field(member, field)? {
+			if storage.is_superseded(id)? {
+				continue;
+			}
+			ids += 1;
+			history = history || !storage.replaced(id)?.is_empty();
+		}
+	}
+	let plain = !history && (ids < 2 || !fields.one_value.contains(field));
+	let noted = if plain {
+		if was.merged {
+			for statement in state.current(entity, field)? {
+				postings.remove(statement.id)?;
+				add(log, postings, fields, shown, &statement)?;
+			}
+		}
+		Noted::default()
+	} else {
+		let current = state.current(entity, field)?;
+		let definition = FieldDef::new(ValueKind::Text);
+		let definition = if fields.codes.contains(field) {
+			definition.code()
+		} else {
+			definition
+		};
+		let values = state.values(entity, field, Some(&definition))?;
+		let mut builds_on = |edit: Hash, removal: Hash| -> Result<bool, S::Error> {
+			Ok(log
+				.is_ancestor_of(ChangeId::from_hash(removal), ChangeId::from_hash(edit))
+				.unwrap_or(false))
+		};
+		let mut noted = Noted {
+			merged: values.iter().any(FieldValue::is_merged),
+			conflict: fields.one_value.contains(field) && values.len() > 1,
+		};
+		for value in &values {
+			if noted.conflict {
+				break;
+			}
+			noted.conflict =
+				value.clash.is_some() || !state.unseen_removals(value, &mut builds_on)?.is_empty();
+		}
+		if noted.merged || was.merged {
+			for statement in &current {
+				postings.remove(statement.id)?;
+			}
+			for value in &values {
+				add(log, postings, fields, shown, &value.statement)?;
+			}
+		}
+		noted
+	};
+	if noted != was {
+		postings.note(entity, field, noted)?;
 	}
 	Ok(())
 }
@@ -711,6 +916,8 @@ struct Maps {
 	touched: BTreeSet<StatementId>,
 	/// How often the indexes were emptied.
 	cleared: usize,
+	/// What is noted of fields of entities.
+	noted: BTreeMap<(EntityId, FieldName), Noted>,
 }
 
 /// Two sets of indexes are equal when they hold the same, whatever was done to them.
@@ -722,6 +929,7 @@ impl PartialEq for Maps {
 			&& self.shown == other.shown
 			&& self.names == other.names
 			&& self.indexed == other.indexed
+			&& self.noted == other.noted
 	}
 }
 
@@ -894,7 +1102,53 @@ impl Postings for MemoryPostings {
 		for id in ids {
 			self.remove(id)?;
 		}
+		self.0
+			.borrow_mut()
+			.noted
+			.retain(|(_, noted), _| noted != field);
 		Ok(())
+	}
+
+	fn noted(&self, entity: EntityId, field: &FieldName) -> Result<Noted, Self::Error> {
+		Ok(self
+			.0
+			.borrow()
+			.noted
+			.get(&(entity, field.clone()))
+			.copied()
+			.unwrap_or_default())
+	}
+
+	fn note(&self, entity: EntityId, field: &FieldName, noted: Noted) -> Result<(), Self::Error> {
+		let mut maps = self.0.borrow_mut();
+		if noted.any() {
+			maps.noted.insert((entity, field.clone()), noted);
+		} else {
+			maps.noted.remove(&(entity, field.clone()));
+		}
+		Ok(())
+	}
+
+	fn noted_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, Self::Error> {
+		Ok(self
+			.0
+			.borrow()
+			.noted
+			.keys()
+			.filter(|(of, _)| *of == entity)
+			.map(|(_, field)| field.clone())
+			.collect())
+	}
+
+	fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, Self::Error> {
+		Ok(self
+			.0
+			.borrow()
+			.noted
+			.iter()
+			.filter(|(_, noted)| noted.conflict)
+			.map(|(key, _)| key.clone())
+			.collect())
 	}
 
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), Self::Error> {
@@ -1170,6 +1424,8 @@ mod tests {
 		let fields = Fields {
 			secret: &secret,
 			last_writer_wins: &last_writer_wins,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let index = MemoryPostings::default();
 		let [apart, from, into] = [
@@ -1217,6 +1473,8 @@ mod tests {
 		let fields = Fields {
 			secret: &secret,
 			last_writer_wins: &last_writer_wins,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let index = MemoryPostings::default();
 		let [from, into] = [writer.rng.entity_id(), writer.rng.entity_id()];
@@ -1321,6 +1579,23 @@ mod tests {
 		fn remove_field(&self, field: &FieldName) -> Result<(), Self::Error> {
 			self.postings.remove_field(field)
 		}
+		fn noted(&self, entity: EntityId, field: &FieldName) -> Result<Noted, Self::Error> {
+			self.postings.noted(entity, field)
+		}
+		fn note(
+			&self,
+			entity: EntityId,
+			field: &FieldName,
+			noted: Noted,
+		) -> Result<(), Self::Error> {
+			self.postings.note(entity, field, noted)
+		}
+		fn noted_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, Self::Error> {
+			self.postings.noted_fields(entity)
+		}
+		fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, Self::Error> {
+			self.postings.noted_conflicts()
+		}
 	}
 
 	#[test]
@@ -1331,6 +1606,8 @@ mod tests {
 		let fields = Fields {
 			secret: &secret,
 			last_writer_wins: &last_writer_wins,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let index = Counting::default();
 		// Two entities hold "lovelace", one of them "ada" too; three more hold "adam", and ten
@@ -1550,6 +1827,8 @@ mod tests {
 		let fields = Fields {
 			secret: &secret,
 			last_writer_wins: &last_writer_wins,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let (changes, wall) = written(steps, space, &keys, &entities, &mut rng);
 		let mut in_order = (
@@ -1740,10 +2019,14 @@ mod tests {
 		let was = Fields {
 			secret: &was.0,
 			last_writer_wins: &was.1,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let now = Fields {
 			secret: &now.0,
 			last_writer_wins: &now.1,
+			codes: &BTreeSet::new(),
+			one_value: &BTreeSet::new(),
 		};
 		let (changes, wall) = written(steps, space, &keys, &entities, &mut rng);
 		let mut log = Log::new(space, Clock::new(DRIFT));
