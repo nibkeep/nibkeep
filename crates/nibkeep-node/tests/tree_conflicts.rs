@@ -14,9 +14,10 @@ use crate::common::{library, now, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_node::{
 	Change, Commit, Committed, Library, NodeError, PairingCode, Resolution, StageHolds, TreeChange,
-	TreeClash, TreePoint, TreeStages, TreeStatus, Updated, resolved_path,
+	TreeClash, TreePoint, TreeStages, TreeStatus, Unlocker, Updated, resolved_path,
 };
 use nibkeep_testkit::{TestRng, assert_empty};
+use std::cell::RefCell;
 
 const LAPTOP: usize = 0;
 const DESK: usize = 1;
@@ -38,6 +39,7 @@ fn new_folder(name: &str) -> PathBuf {
 struct Devices {
 	name: String,
 	libraries: Vec<Library>,
+	directories: Vec<PathBuf>,
 	roots: Vec<PathBuf>,
 	tree: EntityId,
 	at: u64,
@@ -48,7 +50,7 @@ impl Devices {
 	fn new(name: &str, count: usize, files: &[(&str, &[u8])]) -> Self {
 		let name = format!("tree conflicts, {name}");
 		let mut rng = TestRng::new(&name);
-		let (_, mut laptop) = library(&format!("{name}, laptop"), &mut rng);
+		let (directory, mut laptop) = library(&format!("{name}, laptop"), &mut rng);
 		let root = folder(&format!("{name}, on laptop"));
 		for (path, content) in files {
 			write_at(&root, path, content);
@@ -61,6 +63,7 @@ impl Devices {
 		let mut devices = Self {
 			name,
 			libraries: vec![laptop],
+			directories: vec![directory],
 			roots: vec![root],
 			tree,
 			at: now() + 80_000,
@@ -99,6 +102,7 @@ impl Devices {
 			)
 			.expect("clones");
 		self.libraries.push(library);
+		self.directories.push(directory);
 		self.roots.push(root);
 		self.libraries.len() - 1
 	}
@@ -882,6 +886,82 @@ fn a_deletion_not_committed_clashes_with_an_edit_from_elsewhere() {
 	devices.sync_all();
 	devices.update(LAPTOP);
 	assert!(!devices.holds(LAPTOP, "notes.md"));
+}
+
+#[test]
+fn a_deletion_whose_file_changed_while_it_was_saved_waits_for_a_pull() {
+	let mut devices = Devices::new(
+		"deletion while a sync arrives",
+		2,
+		&[("notes.md", THREE), ("b", b"b")],
+	);
+	devices.edit(
+		DESK,
+		"notes.md",
+		b"one, the desk's
+
+two
+
+three
+",
+	);
+	devices.delete(LAPTOP, "notes.md");
+	// While the laptop commits, its nibsync takes in the desk's edit, through a handle of
+	// its own on the laptop's replica.
+	let syncing = RefCell::new(
+		Library::open(
+			&devices.directories[LAPTOP],
+			&Unlocker::Passphrase("correct horse"),
+		)
+		.expect("opens the laptop's replica again"),
+	);
+	let desk = RefCell::new(devices.libraries.remove(DESK));
+	let at = devices.tick();
+	let meanwhile = || {
+		let (a, b) = sync_in_memory(
+			&mut syncing.borrow_mut(),
+			&mut desk.borrow_mut(),
+			at,
+			(1, 2),
+		);
+		a.expect("the laptop synced");
+		b.expect("the desk synced");
+	};
+	let committed = devices
+		.try_commit(LAPTOP, &Commit::new(None).meanwhile(&meanwhile))
+		.expect("commits");
+	drop(syncing);
+	devices.libraries.insert(DESK, desk.into_inner());
+	assert_eq!(committed.behind, ["notes.md"]);
+	assert_empty!(committed.changes);
+	assert!(!devices.holds(LAPTOP, "notes.md"));
+	// The deletion waits for the edit, which a pull brings to clash with it.
+	let status = devices.status(LAPTOP);
+	assert_empty!(status.cut_short);
+	assert_eq!(status.changes, [change("notes.md", Change::Deleted)]);
+	let refused = devices.try_commit(LAPTOP, &Commit::new(None));
+	assert!(
+		matches!(refused, Err(NodeError::TreeStale(_))),
+		"{refused:?}"
+	);
+	assert_eq!(devices.update(LAPTOP).conflicts, ["notes.md"]);
+	assert_eq!(
+		devices.conflicts(LAPTOP),
+		one("notes.md", TreeClash::Deletion, false)
+	);
+	// The desk still holds its edit, and the commit, which counts every part, is whole there.
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(
+		devices.read(DESK, "notes.md"),
+		"one, the desk's
+
+two
+
+three
+"
+	);
+	assert_empty!(devices.status(DESK).cut_short);
 }
 
 #[test]

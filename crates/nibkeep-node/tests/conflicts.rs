@@ -354,6 +354,122 @@ fn an_edit_made_apart_from_a_removal_is_a_conflict_until_settled() {
 }
 
 #[test]
+fn setting_a_value_edited_apart_from_its_removal_to_itself_settles_it() {
+	for field in [method(), secret()] {
+		let test = format!("conflicts removal set {field}");
+		let mut rng = TestRng::new(&test);
+		let (mut library, recipe) = with_a_recipe(&test, &field, "Fry the eggs.", &mut rng);
+		let showing = shown(&library, recipe, &field)[0].statements.clone();
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Set(field.clone(), vec![text("Boil the eggs.")])],
+			&mut rng,
+		);
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: showing,
+				values: Vec::new(),
+			}],
+			&mut rng,
+		);
+		assert!(shown(&library, recipe, &field)[0].conflict.is_some());
+		// Setting the field to what it shows, as `nib edit` does, keeps the edit.
+		let before = changes(&library);
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Set(field.clone(), vec![text("Boil the eggs.")])],
+			&mut rng,
+		);
+		assert_eq!(changes(&library), before + 1, "{field}");
+		let values = shown(&library, recipe, &field);
+		assert_eq!(values.len(), 1);
+		assert_eq!(values[0].value, text("Boil the eggs."));
+		assert_eq!(values[0].conflict, None, "{field}");
+		// Once settled, setting it to itself writes nothing.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Set(field.clone(), vec![text("Boil the eggs.")])],
+			&mut rng,
+		);
+		assert_eq!(changes(&library), before + 1, "{field}");
+	}
+}
+
+#[test]
+fn an_edit_of_a_value_removed_since_it_was_shown_is_refused_until_settled() {
+	for field in [method(), secret()] {
+		let test = format!("conflicts removed meanwhile {field}");
+		let mut rng = TestRng::new(&test);
+		let (mut library, recipe) = with_a_recipe(&test, &field, "Fry the eggs.", &mut rng);
+		let showing = shown(&library, recipe, &field)[0].statements.clone();
+		// Another device removes the value while an editor shows it.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Set(field.clone(), Vec::new())],
+			&mut rng,
+		);
+		let personal = library.personal_space();
+		let before = changes(&library);
+		let saved = library.edit_entity(
+			personal,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: showing.clone(),
+				values: vec![text("Boil the eggs.")],
+			}],
+			&today(),
+			now(),
+			&mut rng,
+		);
+		match saved {
+			Err(nibkeep_node::NodeError::RemovedMeanwhile {
+				field: named,
+				statements,
+			}) => {
+				assert_eq!(named, field);
+				assert_eq!(statements, showing, "{field}");
+			}
+			other => panic!("{field}: {other:?}"),
+		}
+		assert_eq!(changes(&library), before, "nothing written");
+		// Removing it from the same view removes nothing more, and says nothing.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Replace {
+				field: field.clone(),
+				shown: showing.clone(),
+				values: Vec::new(),
+			}],
+			&mut rng,
+		);
+		// The person chose the edit over the removal.
+		edit(
+			&mut library,
+			recipe,
+			vec![Edit::Settle {
+				field: field.clone(),
+				statements: showing,
+				values: vec![text("Boil the eggs.")],
+			}],
+			&mut rng,
+		);
+		let values = shown(&library, recipe, &field);
+		assert_eq!(values.len(), 1, "{field}");
+		assert_eq!(values[0].value, text("Boil the eggs."));
+		assert_eq!(values[0].conflict, None, "{field}");
+	}
+}
+
+#[test]
 fn settling_without_values_removes_the_value() {
 	let (mut library, recipe, mut rng) = edited_apart(
 		"conflicts settled by removal",

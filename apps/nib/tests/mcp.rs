@@ -337,6 +337,124 @@ fn a_client_of_the_current_revision_calls_every_tool() {
 	assert!(error_text(&synced).contains("not found"), "{synced}");
 }
 
+/// The statements of a field's values, as `show` lists them.
+fn statements_of(shown: &Value, field: &str) -> Vec<Value> {
+	shown["fields"]
+		.as_array()
+		.expect("fields")
+		.iter()
+		.find(|listed| listed["name"] == field)
+		.expect("the field")["values"]
+		.as_array()
+		.expect("values")
+		.iter()
+		.flat_map(|value| value["statements"].as_array().expect("statements").clone())
+		.collect()
+}
+
+/// The values of a field, as `show` gives them.
+fn values_of(shown: &Value, field: &str) -> Vec<Value> {
+	shown["fields"]
+		.as_array()
+		.expect("fields")
+		.iter()
+		.find(|listed| listed["name"] == field)
+		.expect("the field")["values"]
+		.as_array()
+		.expect("values")
+		.iter()
+		.map(|value| value["value"].clone())
+		.collect()
+}
+
+#[test]
+fn an_edit_that_names_what_it_replaces_keeps_what_came_meanwhile() {
+	let mut setup = Setup::new("mcp replacing");
+	let mut server = setup.server();
+	let test = &mut setup.test;
+	let added = structured(&call(
+		&mut server,
+		test,
+		"new",
+		&json!({ "type": "std.book", "values": ["std.title=Leviathan wakes"], "language": "en" }),
+	));
+	let id = added["id"].as_str().expect("an ID").to_owned();
+	let read = structured(&call(&mut server, test, "show", &json!({ "entity": id })));
+	let replacing = statements_of(&read, "std.title");
+	// Another device corrects the title meanwhile.
+	structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.title=Leviathan Wakes"] }),
+	));
+	let edited = structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({
+			"entity": id,
+			"changes": ["std.title=The Leviathan wakes"],
+			"replacing": replacing,
+		}),
+	));
+	// Both edits of what it read count, merged.
+	assert_eq!(
+		values_of(&edited, "std.title"),
+		[json!("The Leviathan Wakes")]
+	);
+	assert_eq!(statements_of(&edited, "std.title").len(), 2);
+	// A field set beside it, none of whose statements it names, is set as it shows.
+	structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.published=2011"] }),
+	));
+	let read = structured(&call(&mut server, test, "show", &json!({ "entity": id })));
+	let both = structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({
+			"entity": id,
+			"changes": ["std.title=Leviathan Wakes", "std.published=2012"],
+			"replacing": statements_of(&read, "std.title"),
+		}),
+	));
+	assert_eq!(values_of(&both, "std.published").len(), 1, "{both}");
+	assert_eq!(values_of(&both, "std.title"), [json!("Leviathan Wakes")]);
+	// A value removed since it was read is not written over unseen.
+	let read = structured(&call(&mut server, test, "show", &json!({ "entity": id })));
+	structured(&call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.published="] }),
+	));
+	let refused = call(
+		&mut server,
+		test,
+		"edit",
+		&json!({
+			"entity": id,
+			"changes": ["std.published=2013"],
+			"replacing": statements_of(&read, "std.published"),
+		}),
+	);
+	assert!(
+		error_text(&refused).contains("removed meanwhile"),
+		"{refused}"
+	);
+	let wrong = call(
+		&mut server,
+		test,
+		"edit",
+		&json!({ "entity": id, "changes": ["std.title=X"], "replacing": ["not an ID"] }),
+	);
+	assert!(error_text(&wrong).contains("statement"), "{wrong}");
+}
+
 #[test]
 fn a_client_of_the_revision_before_initializes_first() {
 	let mut setup = Setup::new("mcp before");

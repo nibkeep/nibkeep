@@ -183,9 +183,10 @@ impl Dating {
 /// A change to an entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
-	/// Makes these the field's values, replacing those it shows as the edit is written;
-	/// without values, clears it. A program that shows values to a person, who edits them
-	/// over a while, writes [`Edit::Replace`] instead.
+	/// Makes these the field's values, replacing those it shows as the edit is written, and
+	/// every edit behind each; without values, clears it. It settles a value in conflict,
+	/// also when it holds these values already. A program that shows values to a person,
+	/// who edits them over a while, writes [`Edit::Replace`] instead.
 	Set(FieldName, Vec<Value>),
 	/// Makes these the field's values in place of those that the writer's app showed as the
 	/// person began to edit (`docs/spec/model.md`, section 6): the statements `shown`, in any
@@ -555,13 +556,51 @@ impl Library {
 				}) {
 				return Err(NodeError::OwnField(LINKED_PERSON));
 			}
+			// The edits of values edited apart from their removal, as `nib show` finds them,
+			// which setting a field settles even to the values it shows; and what an app
+			// showed that was removed since, which it is told of.
+			let log = self.space(space)?.stored.log();
+			let mut unsettled = BTreeSet::new();
+			for edit in &edits {
+				match edit {
+					Edit::Set(field, _) => {
+						for value in state.values(entity, field, types.field(field).as_ref())? {
+							let mut knows = |edit, removal| knows(log, edit, removal);
+							if !state.unseen_removals(&value, &mut knows)?.is_empty() {
+								unsettled.extend(value.heads.iter().copied());
+							}
+						}
+					}
+					// A removal of what was removed already removes nothing more.
+					Edit::Replace {
+						field,
+						shown,
+						values,
+					} if !values.is_empty() => {
+						let statements = state.removed(entity, field, shown)?;
+						if !statements.is_empty() {
+							return Err(NodeError::RemovedMeanwhile {
+								field: field.clone(),
+								statements,
+							});
+						}
+					}
+					_ => {}
+				}
+			}
 			// Each edit sees the ones before it, in a copy of the entity's part of the state.
 			let mut working = state.excerpt(entity)?;
 			let at = Timestamp::new(wall_millis, 0);
 			let mut operations = Vec::new();
 			for edit in edits {
-				let made =
-					edit_operations(&working, types, &self.languages, entity, edit, dating, rng)?;
+				let made = edit_operations(
+					&working,
+					(types, &self.languages),
+					entity,
+					edit,
+					(dating, &unsettled),
+					rng,
+				)?;
 				// Each changes only the entity it names, so that what an edit replaced of an
 				// entity merged into this one is gone for the next edit too.
 				let made = super::scope(made, |id| {
@@ -1407,13 +1446,14 @@ fn sort_listed(listed: &mut [Listed]) {
 }
 
 /// The operations of one edit of an entity, as the state stands after the edits before it.
+/// `unsettled` holds the edits of values edited apart from their removal, which setting the
+/// field settles.
 fn edit_operations<S: Statements>(
 	state: &State<S>,
-	types: &Types,
-	languages: &Languages,
+	(types, languages): (&Types, &Languages),
 	entity: EntityId,
 	edit: Edit,
-	dating: &Dating,
+	(dating, unsettled): (&Dating, &BTreeSet<StatementId>),
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<Operation>, NodeError>
 where
@@ -1444,7 +1484,7 @@ where
 		Edit::Set(field, values) => set_operations(
 			(state, types, languages),
 			(entity, dating),
-			(field, None, false),
+			(field, None, Settling::Unsettled(unsettled)),
 			values,
 			&mut assert,
 		)?,
@@ -1455,7 +1495,7 @@ where
 		} => set_operations(
 			(state, types, languages),
 			(entity, dating),
-			(field, Some(&shown), false),
+			(field, Some(&shown), Settling::Clashes),
 			values,
 			&mut assert,
 		)?,
@@ -1466,7 +1506,7 @@ where
 		} => set_operations(
 			(state, types, languages),
 			(entity, dating),
-			(field, Some(&statements), true),
+			(field, Some(&statements), Settling::Always),
 			values,
 			&mut assert,
 		)?,
@@ -1526,7 +1566,7 @@ where
 fn set_operations<S: Statements>(
 	(state, types, languages): (&State<S>, &Types, &Languages),
 	(entity, dating): (EntityId, &Dating),
-	(field, shown, settling): (FieldName, Option<&[StatementId]>, bool),
+	(field, shown, settling): (FieldName, Option<&[StatementId]>, Settling<'_>),
 	values: Vec<Value>,
 	assert: &mut impl FnMut(FieldName, Value, Qualifiers, Vec<StatementId>) -> Operation,
 ) -> Result<Vec<Operation>, NodeError>
@@ -1879,6 +1919,17 @@ fn has_one_value(types: &Types, field: &FieldName) -> bool {
 	})
 }
 
+/// What a setting that leaves the values as they are settles: then it writes them again.
+#[derive(Clone, Copy)]
+enum Settling<'a> {
+	/// Values whose edits clash, when it sets what the field shows.
+	Clashes,
+	/// Those, and the values whose edits are in this set, edited apart from their removal.
+	Unsettled(&'a BTreeSet<StatementId>),
+	/// Every value it names, as settling a conflict does.
+	Always,
+}
+
 /// What setting a field does.
 struct Setting {
 	/// The statements it supersedes.
@@ -1905,7 +1956,7 @@ fn setting<S: Statements>(
 	state: &State<S>,
 	(types, languages): (&Types, &Languages),
 	entity: EntityId,
-	(field, named, settling): (&FieldName, Option<&[StatementId]>, bool),
+	(field, named, settling): (&FieldName, Option<&[StatementId]>, Settling<'_>),
 	values: &[Value],
 	dating: &Dating,
 ) -> Result<Option<Setting>, NodeError>
@@ -1958,11 +2009,18 @@ where
 	} else {
 		as_seen(&now, &shown)
 	};
+	let in_conflict = |value: &nibkeep_model::FieldValue<'_>| match settling {
+		Settling::Unsettled(unsettled) => {
+			value.clash.is_some() || value.heads.iter().any(|head| unsettled.contains(head))
+		}
+		Settling::Clashes => value.clash.is_some(),
+		Settling::Always => true,
+	};
 	let clashing = behind
 		&& now.iter().any(|value| {
-			value.clash.is_some() && seen.iter().any(|shown| shown.id == value.statement.id)
+			in_conflict(value) && seen.iter().any(|shown| shown.id == value.statement.id)
 		});
-	let unchanged = !settling
+	let unchanged = !matches!(settling, Settling::Always)
 		&& !clashing
 		&& same_values(&seen, values)
 		&& dating.valid_time.as_ref().is_none_or(|valid_time| {

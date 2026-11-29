@@ -1751,7 +1751,8 @@ fn start_command<E: Environment>(
 }
 
 /// Prints what a commit did of secret files: those it sealed for the secrets, those it
-/// left, and the ordinary files that hold a secret file's content.
+/// left, and the ordinary files that hold a secret file's content; and the deletions it
+/// left, as another device's change of their files arrived while it saved.
 fn secret_text(committed: &Committed, output: &mut dyn Write) -> Result<(), CliError> {
 	for path in &committed.secret {
 		writeln!(output, "secret    {}, sealed for the secrets", shown(path))?;
@@ -1767,6 +1768,13 @@ fn secret_text(committed: &Committed, output: &mut dyn Write) -> Result<(), CliE
 		writeln!(
 			output,
 			"plain     {}: holds a secret file's content, which the secrets do not protect here",
+			shown(path)
+		)?;
+	}
+	for path in &committed.behind {
+		writeln!(
+			output,
+			"behind    {}: not deleted, as another device changed it meanwhile; nib pull brings that change",
 			shown(path)
 		)?;
 	}
@@ -1904,6 +1912,7 @@ fn committed_output(
 				"repositories": changes_json(&committed.repositories),
 				"secret": committed.secret,
 				"left": committed.left,
+				"behind": committed.behind,
 				"unprotected": committed.unprotected,
 				"made_secret": committed
 					.made_secret

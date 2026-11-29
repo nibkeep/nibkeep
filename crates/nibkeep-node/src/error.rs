@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_keys::KeysError;
 use nibkeep_log::LogError;
 use nibkeep_model::{DefinitionError, FieldName, TypeName};
@@ -189,6 +189,16 @@ pub enum NodeError {
 	/// A value to remove, or to add a form to, is not one of the field's.
 	#[error("{0} has no such value")]
 	NoValue(FieldName),
+	/// An edit that replaces what an app showed names statements of a value that was
+	/// removed since, which the person did not see: settling the value
+	/// ([`Edit::Settle`](crate::Edit::Settle)) keeps the edit over the removal.
+	#[error("a value of {field} that the edit replaces was removed meanwhile")]
+	RemovedMeanwhile {
+		/// The field.
+		field: FieldName,
+		/// The statements named that a removal took away, ordered by ID.
+		statements: Vec<StatementId>,
+	},
 	/// A form is to be added to a field that shows several values, without saying which.
 	#[error("{0} shows several values; say which one the new form is of")]
 	WhichValue(FieldName),

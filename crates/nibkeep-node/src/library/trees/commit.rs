@@ -47,6 +47,9 @@ struct Part {
 	/// alone.
 	operations: Vec<Operation>,
 	indexing: Indexing,
+	/// Of a part that deletes a file, the file and the statements behind it that the
+	/// deletion builds on, which must still be all once the part is saved.
+	deleting: Option<(EntityId, BTreeSet<StatementId>)>,
 }
 
 /// What the index takes in once a part is saved, and what the commit says it recorded.
@@ -179,6 +182,9 @@ impl Library {
 			made_secret,
 			..Committed::default()
 		};
+		if let Some(meanwhile) = commit.meanwhile {
+			(meanwhile.0)();
+		}
 		let saving = (tree, commit, count);
 		let all = self.save_parts(
 			space,
@@ -250,6 +256,7 @@ impl Library {
 				entity,
 				operations,
 				indexing: Indexing::default(),
+				deleting: None,
 			})
 			.collect();
 		for one in recorded {
@@ -264,6 +271,7 @@ impl Library {
 					holds: number + 1 == last,
 					..Indexing::default()
 				},
+				deleting: None,
 			});
 		}
 		Ok(parts)
@@ -292,6 +300,7 @@ impl Library {
 			// What the index takes in once the batch is saved, and not before: an index ahead
 			// of the log would take a version that the log never got for the copy's.
 			let mut indexing: Vec<Indexing> = Vec::new();
+			let mut left_behind: Vec<String> = Vec::new();
 			let mut made = committed.parts;
 			let cut = self.batch(space, |library| {
 				if revision.is_none() {
@@ -305,6 +314,25 @@ impl Library {
 					return Ok(false);
 				};
 				for part in parts.by_ref().take(PARTS_IN_A_BATCH) {
+					// A deletion whose file another device changed since the copy was read,
+					// as a sync that arrived meanwhile: the part counts, deleting nothing,
+					// and the deletion waits for a pull.
+					if let (Some(entity), Some((file, known))) = (part.entity, &part.deleting)
+						&& !part.operations.is_empty()
+						&& library.moved_on(space, *file, known)?
+					{
+						if cut_here(made) {
+							return Ok(true);
+						}
+						let operations =
+							library.part_operations(space, revision, entity, Vec::new(), rng)?;
+						library.commit(space, operations, wall_millis, rng)?;
+						made += 1;
+						if let Some(change) = &part.indexing.change {
+							left_behind.push(change.path.clone());
+						}
+						continue;
+					}
 					match (part.entity, part.operations.is_empty()) {
 						(_, true) => {}
 						(Some(entity), false) => {
@@ -331,6 +359,7 @@ impl Library {
 			})?;
 			committed.revision = revision;
 			committed.parts = made;
+			committed.behind.extend(left_behind);
 			let (holds, secrets) = take_in(index, tree, indexing, committed)?;
 			self.note_secret_versions(space, (tree, index), secrets)?;
 			if holds {
@@ -387,15 +416,26 @@ impl Library {
 		// What cannot be told of an entity, which tree's records never hold, goes with the
 		// one the change leaves at its path.
 		let fallback = one.entity.or(one.pending.entity).unwrap_or(tree);
+		// Each file a deletion deletes, as a double at its path too, with what the tree
+		// showed of it, where it shows it.
+		let deleted = one.pending.change == Change::Deleted;
+		let deleting = |file: EntityId| {
+			let heads = state.heads.get(&file).filter(|_| deleted)?;
+			Some((file, heads.all().collect()))
+		};
 		let operations = std::mem::take(&mut one.operations);
 		let mut parts: Vec<Part> = self
 			.space(space)?
 			.by_entity(operations)?
 			.into_iter()
-			.map(|(entity, operations)| Part {
-				entity: Some(entity.unwrap_or(fallback)),
-				operations,
-				indexing: Indexing::default(),
+			.map(|(entity, operations)| {
+				let entity = entity.unwrap_or(fallback);
+				Part {
+					entity: Some(entity),
+					operations,
+					indexing: Indexing::default(),
+					deleting: deleting(entity),
+				}
 			})
 			.collect();
 		match parts.last_mut() {
@@ -404,9 +444,45 @@ impl Library {
 				entity: None,
 				operations: Vec::new(),
 				indexing,
+				deleting: None,
 			}),
 		}
 		Ok(parts)
+	}
+
+	/// Whether a file of a tree has statements of its content, path, executable bit or
+	/// deletions now that are not among `known`, as one that another device changed since.
+	fn moved_on(
+		&self,
+		space: SpaceId,
+		file: EntityId,
+		known: &BTreeSet<StatementId>,
+	) -> Result<bool, NodeError> {
+		let state = self.space(space)?.stored.log().state();
+		// The values that the tree's heads count, as the tree's state reads them.
+		let counted = |field: &FieldName, value: &Value| match value {
+			Value::Blob(_) => *field == CONTENT || *field == SECRET_CONTENT,
+			Value::Text(_) => *field == LINK_TARGET || *field == TREE_PATH,
+			Value::Boolean(_) => *field == EXECUTABLE,
+			_ => false,
+		} || *field == fields::DELETED;
+		for field in [
+			&CONTENT,
+			&SECRET_CONTENT,
+			&LINK_TARGET,
+			&TREE_PATH,
+			&EXECUTABLE,
+			&fields::DELETED,
+		] {
+			if state
+				.current(file, field)?
+				.iter()
+				.any(|statement| counted(field, &statement.value) && !known.contains(&statement.id))
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// What a part of the commit of `revision` saves: what it records of `entity`, and that

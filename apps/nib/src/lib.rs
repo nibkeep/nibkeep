@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
-use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::RecoveryCode;
 use nibkeep_model::{FieldName, Languages, ParseLanguagesError, Tag, TypeName};
 use nibkeep_node::{
@@ -1697,6 +1697,13 @@ pub struct EditArgs {
 	/// As `--form`, with forms added to this value of the field, given in any of its forms.
 	#[arg(long, value_name = "VALUE")]
 	form_of: Option<String>,
+	/// The statements of the values that `field=value` replaces, as `nib show --json` lists
+	/// them for each value, given once each. A value written meanwhile, as on another
+	/// device, then stays and merges with the new one, rather than being replaced unseen.
+	/// A field none of whose statements it names is set as without it: in place of what it
+	/// shows as it writes.
+	#[arg(long, value_name = "STATEMENT", value_parser = parse_statement)]
+	replacing: Vec<StatementId>,
 }
 
 /// What `field+=value` and `field-=value` work on.
@@ -2736,6 +2743,11 @@ pub enum CliError {
 	/// A field is set and cleared in one edit.
 	#[error("{0} is both set and cleared")]
 	SetAndCleared(nibkeep_model::FieldName),
+	/// A value that `nib edit --replacing` names was removed since it was shown.
+	#[error(
+		"a value of {0} that the edit replaces was removed meanwhile: show the entity again; 		 setting the field without --replacing keeps the new value over the removal"
+	)]
+	RemovedMeanwhile(nibkeep_model::FieldName),
 	/// A value cannot be read as its field's kind says.
 	#[error("{field} takes {expected}")]
 	Value {
@@ -4954,11 +4966,12 @@ fn unsound(problems: usize) -> String {
 }
 
 /// The edits that changes on the command line ask for: values that one command sets for a
-/// field are set together, before the values it adds and removes.
+/// field are set together, before the values it adds and removes, in place of the
+/// statements of `replacing` where it names any, or else of what the field shows.
 /// Values added and removed are forms if `forms` says so.
 fn edits(
 	changes: &[String],
-	forms: Forms<'_>,
+	(forms, replacing): (Forms<'_>, &[StatementId]),
 	view: &EntityView,
 	library: &Library,
 	space: nibkeep_base::SpaceId,
@@ -5052,16 +5065,58 @@ fn edits(
 	{
 		return Err(CliError::NoForms);
 	}
+	let sets = sets
+		.into_iter()
+		.map(|(field, values)| setting((library, space, view.id), field, values, replacing))
+		.collect::<Result<Vec<_>, _>>()?;
 	// Types are given before any is taken away, so that an entity can trade its only type.
 	Ok(given
 		.into_iter()
 		.chain(taken)
-		.chain(
-			sets.into_iter()
-				.map(|(field, values)| Edit::Set(field, values)),
-		)
+		.chain(sets)
 		.chain(others)
 		.collect())
+}
+
+/// The edit that sets a field of an entity to `values`: in place of those statements of
+/// `replacing` that are the field's, current or replaced since, where it names any; or else
+/// of what the field shows.
+fn setting(
+	(library, space, entity): (&Library, nibkeep_base::SpaceId, EntityId),
+	field: nibkeep_model::FieldName,
+	values: Vec<nibkeep_model::Value>,
+	replacing: &[StatementId],
+) -> Result<Edit, CliError> {
+	if replacing.is_empty() {
+		return Ok(Edit::Set(field, values));
+	}
+	let of_field: std::collections::BTreeSet<StatementId> = library
+		.history(space, entity, Some(&field))?
+		.into_iter()
+		.flat_map(|history| history.fields)
+		.flat_map(|past| past.values)
+		.map(|past| past.statement)
+		.collect();
+	let shown: Vec<StatementId> = replacing
+		.iter()
+		.copied()
+		.filter(|id| of_field.contains(id))
+		.collect();
+	Ok(if shown.is_empty() {
+		Edit::Set(field, values)
+	} else {
+		Edit::Replace {
+			field,
+			shown,
+			values,
+		}
+	})
+}
+
+/// Reads a statement's ID, as `nib show --json` gives it, from the command line.
+fn parse_statement(text: &str) -> Result<StatementId, String> {
+	text.parse()
+		.map_err(|_| "a statement is named by its ID, as nib show --json lists it".to_owned())
 }
 
 /// The ranked languages that the system's languages make: each language, with its script
@@ -5949,6 +6004,7 @@ fn edit_command<E: Environment>(
 		language,
 		form,
 		form_of,
+		replacing,
 	} = arguments;
 	let (space, id) = library.locate_or_deleted(entity)?;
 	// The command works in the space that holds the entity.
@@ -5970,14 +6026,19 @@ fn edit_command<E: Environment>(
 		(None, true) => Forms::OfTheOnly,
 		(None, false) => Forms::No,
 	};
-	let mut edits = edits(changes, forms, &view, library, space)?;
+	let mut edits = edits(changes, (forms, replacing), &view, library, space)?;
 	if *delete {
 		edits.push(Edit::Delete);
 	}
 	if *restore {
 		edits.push(Edit::Restore);
 	}
-	library.edit_entity(space, id, edits, &dating, now, environment.rng())?;
+	library
+		.edit_entity(space, id, edits, &dating, now, environment.rng())
+		.map_err(|error| match error {
+			NodeError::RemovedMeanwhile { field, .. } => CliError::RemovedMeanwhile(field),
+			other => other.into(),
+		})?;
 	show(
 		library,
 		space,

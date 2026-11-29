@@ -286,7 +286,26 @@ pub struct Commit<'a> {
 	secret: Vec<String>,
 	ordinary: Vec<String>,
 	leave_secrets: bool,
+	meanwhile: Option<Meanwhile<'a>>,
 }
+
+/// What runs while a commit saves, as another program writing to the replica then would.
+#[derive(Clone, Copy)]
+struct Meanwhile<'a>(&'a dyn Fn());
+
+impl std::fmt::Debug for Meanwhile<'_> {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str("Meanwhile")
+	}
+}
+
+impl PartialEq for Meanwhile<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		std::ptr::addr_eq(self.0, other.0)
+	}
+}
+
+impl Eq for Meanwhile<'_> {}
 
 /// Where a commit learns what Git says of the repositories in a copy.
 #[derive(Clone, Copy)]
@@ -333,6 +352,7 @@ impl<'a> Commit<'a> {
 			secret: Vec::new(),
 			ordinary: Vec::new(),
 			leave_secrets: false,
+			meanwhile: None,
 		}
 	}
 
@@ -406,6 +426,15 @@ impl<'a> Commit<'a> {
 		self.cut_after = Some(parts);
 		self
 	}
+
+	/// Runs `during` once the copy is read and before the commit is saved, as another
+	/// program that writes to the replica then would, such as `nibsync` taking in a sync:
+	/// for trying what a commit does with what arrives while it saves.
+	#[must_use]
+	pub fn meanwhile(mut self, during: &'a dyn Fn()) -> Self {
+		self.meanwhile = Some(Meanwhile(during));
+		self
+	}
 }
 
 /// What a commit recorded.
@@ -427,6 +456,10 @@ pub struct Committed {
 	/// The paths of the changes of secret files that it left, as the secrets were locked or
 	/// not on this device, which a later commit takes.
 	pub left: Vec<String>,
+	/// The paths of the files whose deletion it left, as another device's change of the
+	/// file arrived while it saved: a pull brings that change, and a later commit the
+	/// deletion, if the person still wants it. Ordered as recorded.
+	pub behind: Vec<String>,
 	/// The paths of the new ordinary files that hold the content of a secret file of the
 	/// tree, which the secrets do not protect there.
 	pub unprotected: Vec<String>,

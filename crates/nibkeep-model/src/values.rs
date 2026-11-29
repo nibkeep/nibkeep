@@ -283,6 +283,57 @@ impl<S: Statements> State<S> {
 		Ok(removed.into_iter().collect())
 	}
 
+	/// Of `ids`, the statements of an entity's field that a removal took away, ordered by ID:
+	/// a retraction that could supersede them, in a change that replaced them with no
+	/// statement of their field, as an edit does. An app that names one as what it replaces
+	/// showed the value before it was removed.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn removed(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+		ids: &[StatementId],
+	) -> Result<Vec<StatementId>, S::Error> {
+		let mut removed = BTreeSet::new();
+		let mut edits = None;
+		for &id in ids {
+			let Some(statement) = self.storage().get(id)? else {
+				continue;
+			};
+			if statement.statement.field != *field
+				|| self.canonical(statement.statement.entity)? != entity
+			{
+				continue;
+			}
+			let secret = self.storage().is_secret(id)?;
+			for removal in self.storage().removals(id)? {
+				if !removal
+					.scope
+					.covers(Some(statement.statement.entity), secret)
+				{
+					continue;
+				}
+				if edits.is_none() {
+					edits = Some(self.edits(statement.statement.entity, field)?);
+				}
+				let edited = removal.change.is_some_and(|change| {
+					edits
+						.as_ref()
+						.and_then(|edits| edits.get(&id))
+						.is_some_and(|changes| changes.contains(&change))
+				});
+				if !edited {
+					removed.insert(id);
+					break;
+				}
+			}
+		}
+		Ok(removed.into_iter().collect())
+	}
+
 	/// The statements that those of an entity's field replaced, each with the changes that
 	/// asserted a statement of the field that replaced it.
 	fn edits(

@@ -1214,14 +1214,17 @@ const TOOLS: [Tool; 13] = [
 			parameter("language", Kind::Text, Some("--language"), "language"),
 			parameter("form", Kind::Flag, Some("--form"), "form"),
 			parameter("form_of", Kind::Text, Some("--form-of"), "form_of"),
+			parameter("replacing", Kind::Texts, Some("--replacing"), "replacing"),
 		],
 		changes: true,
 		about: None,
 		rules: "First work out whether the person tells of a change in the world (add the new \
 			value, field+=value, with its date) or a correction (set the field, field=value, \
-			which keeps the value's date); when it is not clear, ask. Add before replacing, \
-			delete nothing the person did not ask to, say what you changed and how to undo it, \
-			and ask before changing many entities.",
+			which keeps the value's date); when it is not clear, ask. When you set a field, \
+			give replacing the statements of the values you read with show, so that what \
+			another device wrote meanwhile is kept. Add before replacing, delete nothing the \
+			person did not ask to, say what you changed and how to undo it, and ask before \
+			changing many entities.",
 	},
 	Tool {
 		name: "find",
