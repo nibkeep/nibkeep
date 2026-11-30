@@ -1,7 +1,7 @@
 # NibKeep development plan
 
 > [!NOTE]
-> **Status: draft.** Last updated 2026-11-25.
+> **Status: draft.** Last updated 2026-11-30.
 > How NibKeep gets built: which Rust crates implement the layers of the [design guidelines](Design.md), in what order, and how each step is tested. The design guidelines say *what* to build and why. The [technical design](Technical-design.md) says how it is built.
 
 ## Contents
@@ -62,8 +62,8 @@ Crates without I/O are plain, synchronous Rust. They are the easiest to test and
 
 Arrows point from a crate to the crates it uses. Left out of the diagram:
 
-- `nibkeep-testkit`, which the tests of every crate use;
-- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives` and `nibkeep-merge`, used by `nibkeep-node`; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
+- `nibkeep-testkit`, which the tests of every crate use, and the tools of the tests and benchmarks, `nibkeep-generate` and `nibkeep-end-to-end`;
+- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
 - `nibkeep`, which gives the engine and the crates whose types its API uses, such as IDs, values and dates, one name.
 
 ```mermaid
@@ -243,7 +243,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 
 ### Version 1 of the formats
 
-The formats are at version 1. From now on a format changes only by a new version, which every later version of NibKeep reads.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the export are at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 

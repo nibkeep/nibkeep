@@ -8,7 +8,7 @@ What NibKeep does not do yet, or does imperfectly, beyond what the [specificatio
 4. [Not built yet](#4-not-built-yet): features with nothing in their way.
 5. [Tests](#5-tests): tests that fail now and then, and what no test covers.
 
-A mitigation that would change which changes count, or what the formats hold, says so: the formats are at [version 1](Plan.md#version-1-of-the-formats), so it needs a new version.
+A mitigation that would change which changes count, or what the formats hold, says so: the formats have reached [version 1](Plan.md#version-1-of-the-formats), so it needs a new version.
 
 The first two groups stay however much is built: their mitigations make them rarer or visible, not gone. Progress shows in groups 3 to 5.
 

@@ -2,7 +2,7 @@
 
 This page holds the technical design that NibKeep has settled on, with the reasons in brief. The [specifications](spec/README.md) define the formats precisely. The [design guidelines](Design.md) say what NibKeep is for, [Known limits](Known-limits.md) what is missing or imperfect, and the [development plan](Plan.md) what comes next.
 
-A decision is changed here, in place, with its reasons; the page's history keeps the older ones. The formats are at version 1. A format changes only by a new version, which every later version of NibKeep reads ([how versions are numbered](Plan.md#version-1-of-the-formats)).
+A decision is changed here, in place, with its reasons; the page's history keeps the older ones. The formats have reached version 1. A format changes only by a new version, which every later version of NibKeep reads ([how versions are numbered](Plan.md#version-1-of-the-formats)).
 
 ## 1. Code layout
 
