@@ -57,6 +57,28 @@ pub(crate) fn is_home(address: Ipv4Addr, has_gateway: bool, tunnel: bool) -> boo
 	address.is_private() && has_gateway && !tunnel
 }
 
+/// The indices of the interfaces that carry home networks, as discovery takes them: for
+/// what the system says of those networks, such as whether Windows counts one as public.
+#[must_use]
+pub fn home_interfaces() -> Vec<u32> {
+	let mut indices: Vec<u32> = netdev::get_interfaces()
+		.into_iter()
+		.filter(|interface| interface.is_up() && !interface.is_loopback())
+		.filter(|interface| {
+			let gateway = interface.gateway.is_some();
+			let tunnel = interface.is_point_to_point() || interface.is_tun();
+			interface
+				.ipv4
+				.iter()
+				.any(|network| is_home(network.addr(), gateway, tunnel))
+		})
+		.map(|interface| interface.index)
+		.collect();
+	indices.sort_unstable();
+	indices.dedup();
+	indices
+}
+
 /// The networks of this device that are home networks, as [`is_home`] says, on interfaces
 /// that are up and not loopback.
 fn home_networks() -> Vec<Ipv4Net> {

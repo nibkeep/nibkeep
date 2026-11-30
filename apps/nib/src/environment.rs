@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use getrandom::SysRng;
 use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
-use nibkeep_node::at_login::{self, LoginEntry};
+use nibkeep_node::at_login::{self, FirewallBlock, LoginEntry};
 use nibkeep_node::{NodeError, PassphraseParams};
 use nibkeep_passwords::{Board, ClipboardError};
 use zeroize::Zeroizing;
@@ -199,6 +199,14 @@ pub trait Environment {
 		Firewall::NotHere
 	}
 
+	/// Starts asking what of the firewall may keep the person's other devices from reaching
+	/// this computer, where `nib` can tell, as of Windows' own: none elsewhere. Asking
+	/// Windows takes a second or two, so a sync asks as it starts, and reads the answer only
+	/// if it finds none of the other devices.
+	fn check_firewall(&mut self) -> FirewallCheck {
+		FirewallCheck::Answered(Vec::new())
+	}
+
 	/// The engine's version that a copy of `nibsync` tells, or `None` if it is gone.
 	fn sync_version(&self, program: &Path) -> Option<String> {
 		at_login::service_version(program)
@@ -212,6 +220,27 @@ pub trait Environment {
 	/// Returns an error if it cannot be started.
 	fn start_sync(&mut self, program: &Path) -> Result<(), NodeError> {
 		at_login::start_service(program)
+	}
+}
+
+/// What of the firewall may keep the person's other devices out, as asked: known, or on
+/// its way.
+#[derive(Debug)]
+pub enum FirewallCheck {
+	/// The answer, known already.
+	Answered(Vec<FirewallBlock>),
+	/// The answer, on its way from a thread, which goes on alone if it is not read.
+	Asking(std::thread::JoinHandle<Vec<FirewallBlock>>),
+}
+
+impl FirewallCheck {
+	/// The answer, once it comes: none if asking failed.
+	#[must_use]
+	pub fn blocks(self) -> Vec<FirewallBlock> {
+		match self {
+			Self::Answered(blocks) => blocks,
+			Self::Asking(thread) => thread.join().unwrap_or_default(),
+		}
 	}
 }
 
@@ -363,6 +392,21 @@ impl Environment for System {
 		}
 		#[cfg(not(windows))]
 		Firewall::NotHere
+	}
+
+	fn check_firewall(&mut self) -> FirewallCheck {
+		#[cfg(windows)]
+		{
+			let programs: Vec<PathBuf> = [self.nib_program(), self.sync_program()]
+				.into_iter()
+				.flatten()
+				.collect();
+			FirewallCheck::Asking(std::thread::spawn(move || {
+				nibkeep_node::at_login::firewall::blocks(&programs)
+			}))
+		}
+		#[cfg(not(windows))]
+		FirewallCheck::Answered(Vec::new())
 	}
 
 	fn sync_program(&self) -> Option<PathBuf> {

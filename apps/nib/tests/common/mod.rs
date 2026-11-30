@@ -71,6 +71,10 @@ pub(crate) struct Test {
 	pub(crate) login_entry: Option<PathBuf>,
 	/// What opening the firewall comes to.
 	pub(crate) firewall: nibkeep_cli::Firewall,
+	/// What of the firewall keeps the other devices out, as Windows' would tell it.
+	pub(crate) firewall_blocks: Vec<nibkeep_node::at_login::FirewallBlock>,
+	/// How many times `nib` started asking what of the firewall keeps the other devices out.
+	pub(crate) firewall_asked: usize,
 	/// The home of the test's own Git settings, never the computer's.
 	pub(crate) git_home: PathBuf,
 	/// The programs of AI clients installed, by name, such as a script in place of `claude`:
@@ -152,6 +156,8 @@ impl Test {
 			started: Vec::new(),
 			login_entry: None,
 			firewall: nibkeep_cli::Firewall::NotHere,
+			firewall_blocks: Vec::new(),
+			firewall_asked: 0,
 			git_home: git_home(name),
 			ai_clients: Vec::new(),
 		}
@@ -334,6 +340,11 @@ impl Environment for Test {
 
 	fn open_firewall(&mut self) -> nibkeep_cli::Firewall {
 		self.firewall
+	}
+
+	fn check_firewall(&mut self) -> nibkeep_cli::FirewallCheck {
+		self.firewall_asked += 1;
+		nibkeep_cli::FirewallCheck::Answered(self.firewall_blocks.clone())
 	}
 
 	fn sync_version(&self, program: &std::path::Path) -> Option<String> {

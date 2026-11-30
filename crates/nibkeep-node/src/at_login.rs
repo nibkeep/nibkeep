@@ -1632,11 +1632,31 @@ mod run {
 	}
 }
 
+/// What of Windows' own firewall may keep the person's other devices from reaching this
+/// computer, as `firewall::blocks` reads it on Windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirewallBlock {
+	/// A home network that Windows counts as public, where NibKeep's rule does not apply: its
+	/// name.
+	PublicNetwork(String),
+	/// A home network that Windows counts as an organization's domain, where NibKeep's rule
+	/// does not apply either: its name.
+	DomainNetwork(String),
+	/// A rule that blocks one of NibKeep's programs from taking connections on a network in
+	/// use, as Windows makes when its question about the program is refused: the program.
+	Program(PathBuf),
+}
+
 /// Windows' firewall: the rule that lets other replicas reach any of NibKeep's programs on
 /// private networks, by port.
 #[cfg(windows)]
 pub mod firewall {
+	use std::io::Read;
+	use std::path::PathBuf;
 	use std::process::{Command, Stdio};
+	use std::time::{Duration, Instant};
+
+	use super::FirewallBlock;
 
 	/// The rule's name.
 	pub const RULE: &str = "NibKeep";
@@ -1663,18 +1683,281 @@ pub mod firewall {
 		has_rule()
 	}
 
-	/// Runs a script of PowerShell, with no console window, as from an app: whether it
-	/// succeeded.
-	fn powershell(script: &str) -> bool {
+	/// What of Windows' firewall may keep the person's other devices from reaching this
+	/// computer: each home network, as discovery takes them, that Windows counts as public or
+	/// as a domain's, and each rule that blocks one of `programs`, NibKeep's programs here,
+	/// on a network in use. It takes a second or two, as PowerShell starts, and at most
+	/// [`PATIENCE`]. None where PowerShell cannot tell, nor off every home network.
+	#[must_use]
+	pub fn blocks(programs: &[PathBuf]) -> Vec<FirewallBlock> {
+		let interfaces = nibkeep_net::home_interfaces();
+		if interfaces.is_empty() {
+			return Vec::new();
+		}
+		// A rule names the program by the path it ran from, which a link may stand in for.
+		let mut paths = Vec::new();
+		for program in programs {
+			paths.push(program.clone());
+			if let Ok(real) = std::fs::canonicalize(program) {
+				paths.push(without_verbatim(real));
+			}
+		}
+		paths.sort();
+		paths.dedup();
+		powershell_output(&blocks_script(&interfaces, &paths), PATIENCE)
+			.and_then(|printed| parse_blocks(&printed))
+			.unwrap_or_default()
+	}
+
+	/// How long [`blocks`] waits for PowerShell, which may wait for ever on a service of
+	/// Windows that is stuck.
+	pub const PATIENCE: Duration = Duration::from_secs(10);
+
+	/// A canonical path as Windows' own tools write it: `C:\…` for `\\?\C:\…`, and
+	/// `\\server\share\…` for `\\?\UNC\server\share\…`.
+	fn without_verbatim(path: PathBuf) -> PathBuf {
+		let Some(text) = path.to_str() else {
+			return path;
+		};
+		if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+			PathBuf::from(format!(r"\\{share}"))
+		} else if let Some(local) = text.strip_prefix(r"\\?\") {
+			PathBuf::from(local)
+		} else {
+			path
+		}
+	}
+
+	/// `text` as a string of PowerShell in single quotes, in which each of the quotes that
+	/// PowerShell takes for a single one, typographic ones too, is doubled.
+	fn quoted(text: &str) -> String {
+		let mut quoted = String::from("'");
+		for character in text.chars() {
+			if matches!(
+				character,
+				'\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+			) {
+				quoted.push(character);
+			}
+			quoted.push(character);
+		}
+		quoted.push('\'');
+		quoted
+	}
+
+	/// The script that [`blocks`] runs: a line for each network it counts and each rule
+	/// that blocks, as [`parse_blocks`] reads them, then `end`, in UTF-8 without a byte
+	/// order mark, for names in any language.
+	fn blocks_script(interfaces: &[u32], programs: &[PathBuf]) -> String {
+		let interfaces = interfaces
+			.iter()
+			.map(u32::to_string)
+			.collect::<Vec<_>>()
+			.join(",");
+		let programs = programs
+			.iter()
+			.map(|program| quoted(&program.display().to_string()))
+			.collect::<Vec<_>>()
+			.join(",");
+		format!(
+			"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$ErrorActionPreference = 'SilentlyContinue'
+$interfaces = @({interfaces})
+$programs = @({programs})
+$categories = @()
+foreach ($connection in @(Get-NetConnectionProfile | Where-Object {{ $interfaces -contains $_.InterfaceIndex }})) {{
+	switch (\"$($connection.NetworkCategory)\") {{
+		'Private' {{ $categories += 'Private' }}
+		'Public' {{ $categories += 'Public'; \"public`t$($connection.Name)\" }}
+		'DomainAuthenticated' {{ $categories += 'Domain'; \"domain`t$($connection.Name)\" }}
+	}}
+}}
+foreach ($program in $programs) {{
+	foreach ($filter in @(Get-NetFirewallApplicationFilter -Program $program)) {{
+		foreach ($rule in @($filter | Get-NetFirewallRule)) {{
+			$scope = \"$($rule.Profile)\"
+			$applies = $scope -eq 'Any' -or @($categories | Where-Object {{ $scope -match $_ }}).Count -gt 0
+			if ($rule.Enabled -eq 'True' -and $rule.Action -eq 'Block' -and $rule.Direction -eq 'Inbound' -and $applies) {{
+				\"program`t$($filter.Program)\"
+			}}
+		}}
+	}}
+}}
+'end'"
+		)
+	}
+
+	/// What [`blocks_script`] printed, each once, in the order printed: `None` if it did not
+	/// get to its end, as when PowerShell could not read it, which says nothing.
+	fn parse_blocks(printed: &str) -> Option<Vec<FirewallBlock>> {
+		let mut blocks = Vec::new();
+		for line in printed.trim_start_matches('\u{feff}').lines() {
+			let block = match line.trim_end().split_once('\t') {
+				Some(("public", name)) => FirewallBlock::PublicNetwork(name.to_owned()),
+				Some(("domain", name)) => FirewallBlock::DomainNetwork(name.to_owned()),
+				Some(("program", path)) => FirewallBlock::Program(PathBuf::from(path)),
+				_ if line.trim_end() == "end" => return Some(blocks),
+				_ => continue,
+			};
+			if !blocks.contains(&block) {
+				blocks.push(block);
+			}
+		}
+		None
+	}
+
+	/// PowerShell, to run a script with no console window, as from an app.
+	fn powershell_command(script: &str) -> Command {
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		Command::new("powershell")
+		let mut command = Command::new("powershell");
+		command
 			.creation_flags(CREATE_NO_WINDOW)
 			.args(["-NoProfile", "-NonInteractive", "-Command", script])
 			.stdin(Stdio::null())
+			.stderr(Stdio::null());
+		command
+	}
+
+	/// Runs a script of PowerShell: whether it succeeded.
+	fn powershell(script: &str) -> bool {
+		powershell_command(script)
 			.stdout(Stdio::null())
-			.stderr(Stdio::null())
 			.status()
 			.is_ok_and(|status| status.success())
+	}
+
+	/// Runs a script of PowerShell for up to `patience`: what it printed, whether or not
+	/// its last command succeeded, or `None` if it could not start or took longer, when it
+	/// is ended.
+	fn powershell_output(script: &str, patience: Duration) -> Option<String> {
+		let mut child = powershell_command(script)
+			.stdout(Stdio::piped())
+			.spawn()
+			.ok()?;
+		let mut stdout = child.stdout.take()?;
+		let reader = std::thread::spawn(move || {
+			let mut printed = Vec::new();
+			let _ = stdout.read_to_end(&mut printed);
+			printed
+		});
+		let started = Instant::now();
+		loop {
+			match child.try_wait() {
+				Ok(Some(_)) => break,
+				Ok(None) if started.elapsed() < patience => {
+					std::thread::sleep(Duration::from_millis(50));
+				}
+				_ => {
+					let _ = child.kill();
+					let _ = child.wait();
+					return None;
+				}
+			}
+		}
+		let printed = reader.join().ok()?;
+		Some(String::from_utf8_lossy(&printed).into_owned())
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::path::PathBuf;
+		use std::time::{Duration, Instant};
+
+		use super::{
+			FirewallBlock, PATIENCE, blocks_script, parse_blocks, powershell_output,
+			without_verbatim,
+		};
+
+		#[test]
+		fn what_the_script_prints_is_read_once_each() {
+			assert_eq!(
+				parse_blocks(
+					"\u{feff}public\tДом\r\ndomain\tOffice\nprogram\tC:\\Tools\\nibsync.exe\nprogram\tC:\\Tools\\nibsync.exe\nnoise\nend\r\n"
+				),
+				Some(vec![
+					FirewallBlock::PublicNetwork("Дом".to_owned()),
+					FirewallBlock::DomainNetwork("Office".to_owned()),
+					FirewallBlock::Program(PathBuf::from(r"C:\Tools\nibsync.exe")),
+				])
+			);
+			// A script that stopped short says nothing, not that nothing blocks.
+			assert_eq!(parse_blocks("public\tHome\n"), None);
+			assert_eq!(parse_blocks(""), None);
+		}
+
+		#[test]
+		fn the_script_quotes_programs_as_powershell_reads_them() {
+			let script = blocks_script(&[7, 13], &[PathBuf::from(r"C:\Ada's O’Brien\nib.exe")]);
+			assert!(script.contains("$interfaces = @(7,13)"), "{script}");
+			assert!(
+				script.contains(r"$programs = @('C:\Ada''s O’’Brien\nib.exe')"),
+				"{script}"
+			);
+		}
+
+		#[test]
+		fn canonical_paths_are_written_as_windows_tools_write_them() {
+			assert_eq!(
+				without_verbatim(PathBuf::from(r"\\?\C:\Tools\nib.exe")),
+				PathBuf::from(r"C:\Tools\nib.exe")
+			);
+			assert_eq!(
+				without_verbatim(PathBuf::from(r"\\?\UNC\server\tools\nib.exe")),
+				PathBuf::from(r"\\server\tools\nib.exe")
+			);
+			assert_eq!(
+				without_verbatim(PathBuf::from(r"C:\Tools\nib.exe")),
+				PathBuf::from(r"C:\Tools\nib.exe")
+			);
+		}
+
+		#[test]
+		fn the_script_runs_to_its_end_in_windows_powershell() {
+			// Programs with quotes of every kind, which no rule names, and no network: the
+			// script gets to its end, and what it prints, without a byte order mark, parses.
+			let programs = [PathBuf::from(r"C:\Ada's O’Brien ‘tools‛\nib.exe")];
+			let printed = powershell_output(&blocks_script(&[], &programs), PATIENCE)
+				.expect("PowerShell starts");
+			assert_eq!(printed.trim_end(), "end", "{printed:?}");
+			// And what this computer's own networks and rules come to: no rule blocks a
+			// test's program, whatever Windows counts its networks as.
+			let program = std::env::current_exe().expect("runs from a file");
+			let blocks = super::blocks(std::slice::from_ref(&program));
+			assert!(
+				!blocks
+					.iter()
+					.any(|block| matches!(block, FirewallBlock::Program(_))),
+				"{blocks:?}"
+			);
+		}
+
+		#[test]
+		fn home_interfaces_are_named_as_windows_names_its_networks() {
+			// The script finds a home network's category by the index that discovery gives
+			// its interface, so each must be one that Windows gives a network.
+			let indices = powershell_output(
+				"Get-NetConnectionProfile | ForEach-Object { $_.InterfaceIndex }",
+				PATIENCE,
+			)
+			.expect("PowerShell starts");
+			let indices: Vec<u32> = indices
+				.lines()
+				.filter_map(|line| line.trim().parse().ok())
+				.collect();
+			for home in nibkeep_net::home_interfaces() {
+				assert!(indices.contains(&home), "{home} among {indices:?}");
+			}
+		}
+
+		#[test]
+		fn powershell_that_takes_too_long_is_ended() {
+			let started = Instant::now();
+			assert_eq!(
+				powershell_output("Start-Sleep -Seconds 60", Duration::from_secs(1)),
+				None
+			);
+			assert!(started.elapsed() < Duration::from_secs(20), "ended");
+		}
 	}
 }

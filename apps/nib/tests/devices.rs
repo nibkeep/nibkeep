@@ -6,6 +6,7 @@ use crate::common::library;
 use clap::Parser;
 use nibkeep_cli::{Cli, CliError};
 use nibkeep_node::NodeError;
+use nibkeep_node::at_login::FirewallBlock;
 
 #[test]
 fn a_new_library_lists_this_device_alone() {
@@ -194,11 +195,11 @@ fn the_secrets_go_with_a_device_paired_only_as_asked() {
 }
 
 /// Holds the sync role of the library in `directory`, whose keys the mock keystore holds,
-/// on `port`, with the other replica at `other`, until `stop` is set.
+/// on `port`, with the other replica at `other`, or nowhere it finds, until `stop` is set.
 fn hold(
 	directory: &std::path::Path,
 	port: u16,
-	other: ([u8; 32], u16),
+	other: Option<([u8; 32], u16)>,
 	stop: &std::sync::atomic::AtomicBool,
 	now: u64,
 ) {
@@ -217,10 +218,15 @@ fn hold(
 			port: Some(port),
 			accept: true,
 		},
-		known: vec![(
-			other.0,
-			vec![SocketAddr::from((Ipv4Addr::LOCALHOST, other.1))],
-		)],
+		known: other
+			.map(|(endpoint, port)| {
+				(
+					endpoint,
+					vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))],
+				)
+			})
+			.into_iter()
+			.collect(),
 		quiet: std::time::Duration::from_millis(200),
 		appear_wait: std::time::Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
@@ -245,12 +251,14 @@ fn free_port() -> u16 {
 		.port()
 }
 
-#[test]
-fn nib_sync_asks_the_program_that_syncs_this_device() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-	let mut test = library("asks the holder");
+/// Pairs a library on a device named desk, in a folder of its own named after `name`, with
+/// the test's: the two libraries' folders, the test's first, and their endpoints.
+fn paired_with_desk(
+	test: &mut common::Test,
+	name: &str,
+) -> ([std::path::PathBuf; 2], [[u8; 32]; 2]) {
 	let laptop = test.here.join(".nib");
-	let desk = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "asked desk");
+	let desk = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
 	std::fs::remove_dir(&desk).expect("removes");
 	let mut sponsor =
 		nibkeep_node::Library::open(&laptop, &nibkeep_node::Unlocker::Keystore).expect("opens");
@@ -270,13 +278,99 @@ fn nib_sync_asks_the_program_that_syncs_this_device() {
 			.expect("opens")
 			.endpoint(),
 	];
-	drop(sponsor);
-	let ports = [free_port(), free_port()];
+	([laptop, desk], endpoints)
+}
+
+/// What Windows' firewall keeps out in the tests that ask it, and what `nib` notes of each.
+fn firewall_blocks() -> (Vec<FirewallBlock>, [&'static str; 3]) {
+	(
+		vec![
+			FirewallBlock::PublicNetwork("Home".to_owned()),
+			FirewallBlock::DomainNetwork("Office".to_owned()),
+			FirewallBlock::Program(r"C:\Tools\nibsync.exe".into()),
+		],
+		[
+			"Windows counts the network Home as public, where its firewall keeps your other devices out: if it is your home's, make it private in Windows' settings, under Network & internet",
+			"Windows counts the network Office as an organization's, where NibKeep's rule in its firewall does not apply, so your other devices may not reach this computer",
+			r"Windows' firewall blocks C:\Tools\nibsync.exe, as its question about it was refused once: allow it in Windows Security, under Firewall & network protection, Allow an app through firewall",
+		],
+	)
+}
+
+#[test]
+fn a_sync_that_finds_no_device_says_what_of_the_firewall_keeps_them_out() {
+	let mut test = library("sync blocked");
+	paired_with_desk(&mut test, "blocked desk");
+	let (blocks, notes) = firewall_blocks();
+	test.firewall_blocks = blocks;
+	// The desk is away, which fails nothing, but may be kept out.
+	let synced = test.nib(&["sync", "--wait", "1"]).expect("syncs");
+	assert!(
+		synced.contains("desk: not found on the network"),
+		"{synced}"
+	);
+	assert_eq!(test.notes, notes);
+	// What scripts read stays as it is, and the notes go beside it.
+	test.notes.clear();
+	let json = test.json(&["sync", "--wait", "1"]);
+	assert_eq!(json[0]["error"], "not found on the network", "{json}");
+	assert_eq!(test.notes, notes);
+	assert_eq!(test.firewall_asked, 2);
+}
+
+#[test]
+fn the_firewall_is_asked_about_when_the_program_that_syncs_finds_no_device() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let mut test = library("holder blocked");
+	let ([laptop, _], _) = paired_with_desk(&mut test, "holder blocked desk");
+	let (blocks, notes) = firewall_blocks();
+	test.firewall_blocks = blocks;
+	let port = free_port();
 	let stop = AtomicBool::new(false);
 	let now = test.now;
 	std::thread::scope(|scope| {
-		scope.spawn(|| hold(&laptop, ports[0], (endpoints[1], ports[1]), &stop, now));
-		scope.spawn(|| hold(&desk, ports[1], (endpoints[0], ports[0]), &stop, now));
+		// The desk is away: the holder finds it nowhere.
+		scope.spawn(|| hold(&laptop, port, None, &stop, now));
+		let records = nibkeep_node::Library::open(&laptop, &nibkeep_node::Unlocker::Keystore)
+			.expect("opens")
+			.sync_records(nibkeep_testkit::TestRng::new("a reader"))
+			.expect("records");
+		let waited = std::time::Instant::now();
+		while records.holder().expect("reads").is_none() {
+			assert!(
+				waited.elapsed() < std::time::Duration::from_secs(30),
+				"held"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		let synced = test.nib(&["sync", "--wait", "1"]);
+		stop.store(true, Ordering::SeqCst);
+		let synced = synced.expect("syncs");
+		assert!(
+			synced.contains("desk: not found on the network"),
+			"{synced}"
+		);
+	});
+	assert_eq!(test.notes, notes);
+}
+
+#[test]
+fn nib_sync_asks_the_program_that_syncs_this_device() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let mut test = library("asks the holder");
+	let ([laptop, desk], endpoints) = paired_with_desk(&mut test, "asked desk");
+	// A device found tells that nothing keeps them all out.
+	test.firewall_blocks = firewall_blocks().0;
+	let ports = [free_port(), free_port()];
+	let stop = AtomicBool::new(false);
+	let now = test.now;
+	let (at_desk, at_laptop) = (
+		Some((endpoints[1], ports[1])),
+		Some((endpoints[0], ports[0])),
+	);
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&laptop, ports[0], at_desk, &stop, now));
+		scope.spawn(|| hold(&desk, ports[1], at_laptop, &stop, now));
 		// Asked only once the holder holds the role: before, nib sync would sync itself.
 		let records = nibkeep_node::Library::open(&laptop, &nibkeep_node::Unlocker::Keystore)
 			.expect("opens")
@@ -301,6 +395,13 @@ fn nib_sync_asks_the_program_that_syncs_this_device() {
 			"{listed}"
 		);
 	});
+	// Asked as the sync started, and not read.
+	assert_eq!(test.firewall_asked, 1);
+	assert!(
+		!test.notes.iter().any(|note| note.contains("firewall")),
+		"{:?}",
+		test.notes
+	);
 }
 
 #[test]

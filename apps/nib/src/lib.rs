@@ -42,7 +42,7 @@ use nibkeep_std::{FILE, PHOTO, VIDEO};
 use nibkeep_time::{Day, Edtf};
 
 pub use environment::{
-	Account, Environment, Firewall, System, clear_git_variables, platform_keystore,
+	Account, Environment, Firewall, FirewallCheck, System, clear_git_variables, platform_keystore,
 };
 pub use mcp::McpServer;
 use nibkeep_node::pointer::{
@@ -2894,7 +2894,31 @@ pub fn run<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	// The parts are timed only when asked for, so that every write is not.
-	run_command(cli, environment, output, &mut Timings::default())
+	let ran = run_command(cli, environment, output, &mut Timings::default());
+	if let Err(error) = &ran
+		&& found_no_device(error)
+	{
+		let check = environment.check_firewall();
+		note_firewall_blocks(check, environment);
+	}
+	ran
+}
+
+/// Whether `error` is of adding a device that found none on the network, which a firewall
+/// may cause.
+fn found_no_device(error: &CliError) -> bool {
+	matches!(
+		error,
+		CliError::Node(NodeError::NoSponsor | NodeError::PairingExpired)
+	)
+}
+
+/// Notes what of the firewall may keep the person's other devices out, as `check` answers,
+/// once a sync or adding a device found none of them.
+fn note_firewall_blocks<E: Environment>(check: FirewallCheck, environment: &mut E) {
+	for block in check.blocks() {
+		environment.note(&output::firewall_block(&block));
+	}
 }
 
 /// Runs a command as [`run`] does, and tells how long its parts took.
@@ -2913,7 +2937,14 @@ pub fn run_timed<E: Environment>(
 		inner: output,
 		spent: Duration::ZERO,
 	};
-	run_command(cli, environment, &mut timed, &mut timings)?;
+	let ran = run_command(cli, environment, &mut timed, &mut timings);
+	if let Err(error) = &ran
+		&& found_no_device(error)
+	{
+		let check = environment.check_firewall();
+		note_firewall_blocks(check, environment);
+	}
+	ran?;
 	// What is still buffered is written now, so that printing counts all of it.
 	timed.flush()?;
 	timings.print = timed.spent;
@@ -3905,6 +3936,8 @@ fn sync_command<E: Environment>(
 	if library.peers()?.is_empty() {
 		return Err(NodeError::NoOtherReplicas.into());
 	}
+	// Asked as the sync starts, which waits a while anyway, for if it finds no device.
+	let mut firewall = Some(environment.check_firewall());
 	// A program that syncs this device for all is asked to sync now; one that holds the role
 	// for a moment, as another nib sync, is waited for.
 	let waited = Instant::now();
@@ -3913,7 +3946,8 @@ fn sync_command<E: Environment>(
 			break role;
 		}
 		if library.sync_records(UnwrapErr(SysRng))?.holder()?.is_some() {
-			if let Some(asked) = ask_to_sync(library, wait, cli, environment, output)? {
+			let asking = (cli, &mut firewall);
+			if let Some(asked) = ask_to_sync(library, wait, asking, environment, output)? {
 				return asked;
 			}
 			continue;
@@ -3930,6 +3964,15 @@ fn sync_command<E: Environment>(
 	let now = clock(environment);
 	let synced = nibkeep_node::sync_with_others(library, &network, wait, &now, environment.rng())?;
 	output::synced_with(&synced, json, output)?;
+	// None found: they may be away, or kept out.
+	if !synced.is_empty()
+		&& synced
+			.iter()
+			.all(|with| matches!(with.synced, Err(NodeError::NotFound)))
+		&& let Some(check) = firewall
+	{
+		note_firewall_blocks(check, environment);
+	}
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
 	}
@@ -3998,12 +4041,13 @@ fn pull_command<E: Environment>(
 const ASK_WAIT: Duration = Duration::from_mins(2);
 
 /// Asks the program that holds this device's sync role to sync with all the other devices
-/// it finds, waits until it did, and says what happened, as it recorded it: the result of
-/// `nib sync`. `None` if the holder let go of the role first, for `nib sync` to sync itself.
+/// it finds, waits until it did, and says what happened, as it recorded it, with what
+/// `firewall` answers if it found none: the result of `nib sync`. `None` if the holder let
+/// go of the role first, for `nib sync` to sync itself.
 fn ask_to_sync<E: Environment>(
 	library: &mut Library,
 	wait: Duration,
-	cli: &Cli,
+	(cli, firewall): (&Cli, &mut Option<FirewallCheck>),
 	environment: &mut E,
 	output: &mut dyn Write,
 ) -> Result<Option<Result<(), CliError>>, CliError> {
@@ -4028,12 +4072,15 @@ fn ask_to_sync<E: Environment>(
 	}
 	// What the holder's sync brought, as a revocation of this device.
 	library.catch_up()?;
-	let failed = output::asked(
-		&library.peers()?,
-		&records.synced_since(asked)?,
-		json,
-		output,
-	)?;
+	let peers = library.peers()?;
+	let synced = records.synced_since(asked)?;
+	let failed = output::asked(&peers, &synced, json, output)?;
+	if !peers.is_empty()
+		&& peers.iter().all(|peer| !synced.contains_key(&peer.id))
+		&& let Some(check) = firewall.take()
+	{
+		note_firewall_blocks(check, environment);
+	}
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
 	}
@@ -9728,6 +9775,22 @@ mod tests {
 		assert_eq!(super::output::size_text(1 << 30), "1 GiB");
 		assert_eq!(super::output::size_text(500_000_000), "500 MB");
 		assert_eq!(super::output::size_text(22), "22 bytes");
+	}
+
+	#[test]
+	fn adding_a_device_that_finds_none_asks_what_of_the_firewall_keeps_it_out() {
+		use nibkeep_node::NodeError;
+		assert!(super::found_no_device(&CliError::Node(
+			NodeError::NoSponsor
+		)));
+		assert!(super::found_no_device(&CliError::Node(
+			NodeError::PairingExpired
+		)));
+		// No other device to look for, or one found that failed, is no firewall's doing.
+		assert!(!super::found_no_device(&CliError::Node(
+			NodeError::NoOtherReplicas
+		)));
+		assert!(!super::found_no_device(&CliError::SyncsFailed(1)));
 	}
 
 	#[test]

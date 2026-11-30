@@ -9,6 +9,8 @@
 
 mod discovery;
 
+pub use discovery::home_interfaces;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

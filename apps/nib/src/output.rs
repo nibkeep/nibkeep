@@ -2877,6 +2877,24 @@ pub(crate) fn at_login_on(
 	Ok(())
 }
 
+/// What `nib` notes of what of Windows' firewall may keep the person's other devices out,
+/// with what to do about it.
+pub(crate) fn firewall_block(block: &nibkeep_node::at_login::FirewallBlock) -> String {
+	use nibkeep_node::at_login::FirewallBlock;
+	match block {
+		FirewallBlock::PublicNetwork(name) => format!(
+			"Windows counts the network {name} as public, where its firewall keeps your other devices out: if it is your home's, make it private in Windows' settings, under Network & internet"
+		),
+		FirewallBlock::DomainNetwork(name) => format!(
+			"Windows counts the network {name} as an organization's, where NibKeep's rule in its firewall does not apply, so your other devices may not reach this computer"
+		),
+		FirewallBlock::Program(program) => format!(
+			"Windows' firewall blocks {}, as its question about it was refused once: allow it in Windows Security, under Firewall & network protection, Allow an app through firewall",
+			program.display()
+		),
+	}
+}
+
 /// That `nib sync --at-login off` turned syncing from login off, or that it was not on.
 pub(crate) fn at_login_off(
 	turned_off: &at_login::TurnedOff,
