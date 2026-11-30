@@ -238,7 +238,17 @@ fn map(len: usize) -> Option<NonNull<u8>> {
 
 /// Gives back to the system what [`map`] mapped.
 #[allow(unsafe_code)]
-fn unmap(pointer: NonNull<u8>, len: usize) {
+fn unmap(
+	pointer: NonNull<u8>,
+	#[cfg_attr(
+		windows,
+		expect(
+			unused_variables,
+			reason = "VirtualFree releases a whole mapping by its address"
+		)
+	)]
+	len: usize,
+) {
 	#[cfg(unix)]
 	{
 		// SAFETY: the range is a mapping that `map` made, unmapped once, here.
