@@ -16,6 +16,7 @@ use nibkeep_base::EntityId;
 use nibkeep_node::{Background, BackgroundOptions, DEFAULT_PORT, NetworkOptions, NodeError};
 use serde_json::{Value as Json, json};
 
+use crate::firewall::Check;
 use crate::held::{hold, waiting, with_open};
 use crate::{Failure, app, clock, locked};
 
@@ -128,7 +129,8 @@ pub fn serving() -> Result<Json, Failure> {
 
 /// Asks the program that syncs this device to sync now, with the device whose replica the
 /// request's `id` names, or with all it finds, and says what each sync did, as it recorded
-/// it.
+/// it; and in `firewall`, if it found none of them, what of the firewall may keep them out
+/// ([`crate::firewall`]).
 ///
 /// # Errors
 ///
@@ -149,6 +151,8 @@ pub fn sync(request: &Json) -> Result<Json, Failure> {
 		}
 		Ok((library.sync_records(UnwrapErr(SysRng))?, peers))
 	})?;
+	// Asked as the sync starts, which waits a while anyway, for if it finds no device.
+	let firewall = Check::start();
 	// The app holds the role, or waits for it, from now on, as when a device was added
 	// elsewhere since the library was unlocked.
 	serve()?;
@@ -174,5 +178,35 @@ pub fn sync(request: &Json) -> Result<Json, Failure> {
 			})
 		})
 		.collect();
-	Ok(json!({"synced": rows, "holder": holder}))
+	let firewall = if found_none(&rows) {
+		firewall.answer()
+	} else {
+		json!([])
+	};
+	Ok(json!({"synced": rows, "holder": holder, "firewall": firewall}))
+}
+
+/// Whether a sync whose `rows` [`sync`] answers found none of the devices it looked for,
+/// who may be away, or kept out.
+fn found_none(rows: &[Json]) -> bool {
+	!rows.is_empty() && rows.iter().all(|row| row["found"] == false)
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::found_none;
+
+	#[test]
+	fn syncing_found_none_only_when_every_device_was_not_found() {
+		let away = json!({"found": false, "error": null});
+		let synced = json!({"found": true, "error": null});
+		let failed = json!({"found": true, "error": "the sync failed"});
+		assert!(found_none(std::slice::from_ref(&away)));
+		assert!(found_none(&[away.clone(), away.clone()]));
+		assert!(!found_none(&[away.clone(), synced]));
+		assert!(!found_none(&[away, failed]));
+		assert!(!found_none(&[]));
+	}
 }

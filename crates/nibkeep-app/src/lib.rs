@@ -9,7 +9,8 @@
 //!   one ([`setup`]), with keys in the platform's keystore or protected by a passphrase
 //!   ([`keystore`]);
 //! - syncing with the person's other devices ([`syncing`]), adding a device ([`pairing`]),
-//!   and joining a space that someone shares ([`joining`]);
+//!   and joining a space that someone shares ([`joining`]), with what of the firewall may
+//!   keep the other devices out when none is found ([`firewall`]);
 //! - the spaces on this device ([`holding`]), making a space ([`spaces`]), recovery codes
 //!   ([`recovery`]), and syncing from login ([`at_login`]).
 //!
@@ -22,6 +23,7 @@
 
 pub mod at_login;
 mod failure;
+pub mod firewall;
 pub mod held;
 pub mod holding;
 pub mod joining;

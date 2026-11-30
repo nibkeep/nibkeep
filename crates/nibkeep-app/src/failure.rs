@@ -3,16 +3,26 @@
 
 use std::fmt;
 
+use nibkeep_node::at_login::FirewallBlock;
 use nibkeep_node::{KeysError, NodeError};
 use serde_json::{Value as Json, json};
 
-use crate::keystore;
+use crate::{firewall, keystore};
 
 /// Why a request failed, as the app tells people.
 #[derive(Debug)]
 pub enum Failure {
 	/// The engine failed, or a passphrase did not unlock.
 	Node(NodeError),
+	/// Adding a device or joining found none of the other devices on the network, as the
+	/// engine said with `error`, and `firewall` is what of the firewall may keep them out
+	/// ([`firewall::Check`]): the failure is the engine's, with that beside it.
+	FoundNone {
+		/// What the engine said.
+		error: NodeError,
+		/// What of the firewall may keep the other devices out: none, as far as it tells.
+		firewall: Vec<FirewallBlock>,
+	},
 	/// The request needs the library, which is locked.
 	Locked,
 	/// Another program has the library to itself, as while it makes a space's state file
@@ -60,40 +70,8 @@ impl Failure {
 	/// `key_lost`, and a library whose drive must be checked first, `removed`.
 	#[must_use]
 	pub fn kind_and_message(&self) -> (&'static str, String) {
-		let busy = || {
-			(
-				"busy",
-				"another program has the library to itself; try again in a moment".to_owned(),
-			)
-		};
 		match self {
-			Self::Node(NodeError::Keys(KeysError::WrongPassphrase)) => {
-				("passphrase", "the passphrase is wrong".to_owned())
-			}
-			Self::Node(error) if keystore::cancelled(error) => {
-				("cancelled", "nothing was confirmed".to_owned())
-			}
-			Self::Node(error) if keystore::lost(error) => {
-				("key_lost", "the keystore no longer has the key".to_owned())
-			}
-			Self::Node(NodeError::UncleanRemoval) => {
-				("removed", NodeError::UncleanRemoval.to_string())
-			}
-			Self::Node(NodeError::Exists) => ("exists", NodeError::Exists.to_string()),
-			Self::Node(NodeError::NotInKeystore) => {
-				("needs_keystore", NodeError::NotInKeystore.to_string())
-			}
-			Self::Node(NodeError::NoOtherReplicas) => (
-				"no_other_devices",
-				"the library is on no other device yet".to_owned(),
-			),
-			Self::Node(NodeError::RecoveryCutShort) => (
-				"recovery_cut_short",
-				"bringing the library back here was cut short; bring it back again with your recovery code".to_owned(),
-			),
-			// A change refused while another program has the library to itself.
-			Self::Node(error) if error.in_use() => busy(),
-			Self::Node(error) => ("engine", error.to_string()),
+			Self::Node(error) | Self::FoundNone { error, .. } => of_engine(error),
 			Self::Locked => ("locked", "the library is locked".to_owned()),
 			Self::Busy => busy(),
 			Self::SecretsLocked => (
@@ -118,12 +96,55 @@ impl Failure {
 		}
 	}
 
-	/// The failure as an answer: `{"error": message, "kind": kind}`.
+	/// The failure as an answer: `{"error": message, "kind": kind}`, and for one that found
+	/// none of the other devices, `firewall` too, as [`firewall::answer`] writes it, if
+	/// anything of it may keep them out.
 	#[must_use]
 	pub fn answer(&self) -> Json {
 		let (kind, message) = self.kind_and_message();
-		json!({"error": message, "kind": kind})
+		let mut answer = json!({"error": message, "kind": kind});
+		if let Self::FoundNone { firewall, .. } = self
+			&& !firewall.is_empty()
+		{
+			answer["firewall"] = firewall::answer(firewall);
+		}
+		answer
 	}
+}
+
+/// The kind and message of a failure of the engine's, as [`Failure::kind_and_message`] says.
+fn of_engine(error: &NodeError) -> (&'static str, String) {
+	match error {
+		NodeError::Keys(KeysError::WrongPassphrase) => {
+			("passphrase", "the passphrase is wrong".to_owned())
+		}
+		error if keystore::cancelled(error) => ("cancelled", "nothing was confirmed".to_owned()),
+		error if keystore::lost(error) => {
+			("key_lost", "the keystore no longer has the key".to_owned())
+		}
+		NodeError::UncleanRemoval => ("removed", NodeError::UncleanRemoval.to_string()),
+		NodeError::Exists => ("exists", NodeError::Exists.to_string()),
+		NodeError::NotInKeystore => ("needs_keystore", NodeError::NotInKeystore.to_string()),
+		NodeError::NoOtherReplicas => (
+			"no_other_devices",
+			"the library is on no other device yet".to_owned(),
+		),
+		NodeError::RecoveryCutShort => (
+			"recovery_cut_short",
+			"bringing the library back here was cut short; bring it back again with your recovery code".to_owned(),
+		),
+		// A change refused while another program has the library to itself.
+		error if error.in_use() => busy(),
+		error => ("engine", error.to_string()),
+	}
+}
+
+/// The kind and message of a failure because another program has the library to itself.
+fn busy() -> (&'static str, String) {
+	(
+		"busy",
+		"another program has the library to itself; try again in a moment".to_owned(),
+	)
 }
 
 impl fmt::Display for Failure {

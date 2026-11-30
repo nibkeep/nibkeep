@@ -48,13 +48,31 @@ fn mock() -> Option<Arc<CredentialStore>> {
 /// The library held is the process's, so the tests that use it take turns.
 static TURNS: Mutex<()> = Mutex::new(());
 
-/// This test's turn, with the app named, and never the person's syncing from login.
+/// This test's turn, with the app named, and never the person's syncing from login, nor
+/// the computer's firewall: nothing of it keeps the other devices out.
 fn turn() -> MutexGuard<'static, ()> {
 	let turn = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
 	LOCK_AS_IT_LETS_GO.store(false, Ordering::SeqCst);
 	nibkeep_app::start(&APP);
 	nibkeep_app::at_login::set_place(&mut json!({}));
+	nibkeep_app::firewall::fake(Some(Vec::new()));
 	turn
+}
+
+/// Has the firewall keep the other devices out, as Windows' would tell it, in the checks
+/// started from now on: what the app is answered of it.
+fn kept_out() -> Json {
+	use nibkeep_node::at_login::FirewallBlock;
+	nibkeep_app::firewall::fake(Some(vec![
+		FirewallBlock::PublicNetwork("Home".to_owned()),
+		FirewallBlock::DomainNetwork("Office".to_owned()),
+		FirewallBlock::Program(PathBuf::from(r"C:\Apps\Example\nibsync.exe")),
+	]));
+	json!([
+		{"kind": "public_network", "name": "Home"},
+		{"kind": "domain_network", "name": "Office"},
+		{"kind": "program", "path": r"C:\Apps\Example\nibsync.exe"},
+	])
 }
 
 /// A folder of the test's own, empty.

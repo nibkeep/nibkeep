@@ -7,7 +7,7 @@ use nibkeep_app::{Failure, joining};
 use nibkeep_node::NodeError;
 use serde_json::json;
 
-use crate::{ask, folder, lock_as_it_lets_go, made, turn};
+use crate::{ask, folder, kept_out, lock_as_it_lets_go, made, turn};
 
 #[test]
 fn joining_a_library_made_to_join_stays_unlocked_if_joining_fails() {
@@ -46,6 +46,31 @@ fn joining_a_library_made_to_join_stays_locked_if_locked_as_it_joins() {
 		unlocked["seconds"].is_number(),
 		"the library made stays, locked: {unlocked}"
 	);
+}
+
+#[test]
+fn joining_that_finds_no_inviting_device_says_what_of_the_firewall_keeps_it_out() {
+	let _turn = turn();
+	made("joins a space kept out");
+	let firewall = kept_out();
+	let looked = ask(&json!({"op": "join_space", "code": "11-111-111", "seconds": 1}));
+	assert_eq!(looked["kind"], "engine", "{looked}");
+	assert_eq!(
+		looked["error"],
+		NodeError::NoSponsor.to_string(),
+		"{looked}"
+	);
+	assert_eq!(looked["firewall"], firewall, "{looked}");
+	// A library made to join one says so of the join that failed.
+	let failed = ask(&json!({
+		"op": "create_and_join", "folder": folder("made to join kept out"), "user": "Bea",
+		"device": "phone", "passphrase": "correct horse", "code": "11-111-111", "seconds": 1,
+	}));
+	assert_eq!(failed["failed"]["firewall"], firewall, "{failed}");
+	// Where nothing keeps it out, the answer is the engine's alone.
+	nibkeep_app::firewall::fake(Some(Vec::new()));
+	let away = ask(&json!({"op": "join_space", "code": "11-111-111", "seconds": 1}));
+	assert_eq!(away, Failure::Node(NodeError::NoSponsor).answer());
 }
 
 #[test]

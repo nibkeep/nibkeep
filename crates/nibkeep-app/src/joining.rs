@@ -17,6 +17,7 @@ use nibkeep_base::EntityId;
 use nibkeep_node::{Library, NetworkOptions, NodeError, PairingCode};
 use serde_json::{Value as Json, json};
 
+use crate::firewall::Check;
 use crate::held::{Mark, hold, keep, let_go, waiting};
 use crate::setup::{Protect, create_library};
 use crate::{Failure, holding, locked, take, wall_millis};
@@ -128,7 +129,8 @@ pub fn join_space(request: &Json) -> Result<Json, Failure> {
 }
 
 /// Joins a shared space with `code` on `library`, as [`join_space`] says, waiting up to
-/// `wait` to find the inviting device, unless `join` is stopped first.
+/// `wait` to find the inviting device, unless `join` is stopped first. If it finds none,
+/// the failure says what of the firewall may keep it out ([`crate::firewall`]).
 fn join_with(
 	library: &mut Library,
 	join: &Join,
@@ -136,6 +138,8 @@ fn join_with(
 	wait: Duration,
 	also: &[EntityId],
 ) -> Result<Json, Failure> {
+	// Asked as the join starts, for if it finds no inviting device.
+	let firewall = Check::start();
 	let borrowed = nibkeep_node::borrow_network(library, &join.stop, UnwrapErr(SysRng))?;
 	// Stopped before the network was lent, as borrowing stops while it waits.
 	if join.stopped() {
@@ -156,7 +160,7 @@ fn join_with(
 	);
 	drop(network);
 	drop(borrowed);
-	let joined = joined?;
+	let joined = joined.map_err(|error| firewall.failure(error))?;
 	// The devices chosen besides those that take new spaces, as nib space join --on does:
 	// the space is joined by now, so a failure to give it only says so.
 	let not_given = if also.is_empty() {

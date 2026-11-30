@@ -17,6 +17,7 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_node::{AskedFor, Closed, DEFAULT_PORT, NetworkOptions, NodeError, PairingCode};
 use serde_json::{Value as Json, json};
 
+use crate::firewall::Check;
 use crate::held::{hold, waiting};
 use crate::{Failure, clock, holding, locked};
 
@@ -168,12 +169,15 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 /// that syncs this device; then gives the network back, before the app hears that the wait
 /// is over. What it added, or why not: the device and its app, and whether it asked for the
 /// secrets, in `asked_for_secrets`, and in `secrets`, `asked`, or `given` if it was given
-/// them.
+/// them; or if none came, unless the person stopped the wait, what of the firewall may
+/// keep it out ([`crate::firewall`]).
 fn wait_for_device(
 	copy: Closed,
 	code: &PairingCode,
 	waiting: &nibkeep_node::Waiting<'_>,
 ) -> Result<Json, Json> {
+	// Asked as the wait starts, for if no device comes.
+	let firewall = Check::start();
 	let paired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 		let now = clock();
 		let mut rng = UnwrapErr(SysRng);
@@ -207,7 +211,8 @@ fn wait_for_device(
 				AskedFor::SecretsGiven => Some("given"),
 			},
 		})),
-		Ok(Err(error)) => Err(Failure::from(error).answer()),
+		Ok(Err(error)) if waiting.stop.load(Ordering::SeqCst) => Err(Failure::from(error).answer()),
+		Ok(Err(error)) => Err(firewall.failure(error).answer()),
 		Err(_) => Err(json!({"error": "adding the device failed", "kind": "panic"})),
 	}
 }

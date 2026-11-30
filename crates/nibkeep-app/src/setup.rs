@@ -17,6 +17,7 @@ use nibkeep_node::{
 };
 use serde_json::{Value as Json, json};
 
+use crate::firewall::Check;
 use crate::held::{Mark, hold, keep, let_go, waiting};
 use crate::keystore::keystore;
 use crate::{Failure, app, clock, syncing, take, wall_millis, wipe};
@@ -548,7 +549,9 @@ pub fn join_library(
 	joined
 }
 
-/// Joins as [`join_library`] says, into a folder that is there.
+/// Joins as [`join_library`] says, into a folder that is there. If it finds no device that
+/// shows the code, the failure says what of the firewall may keep it out
+/// ([`crate::firewall`]).
 fn join_into(
 	directory: &Path,
 	(code, device): (&PairingCode, &str),
@@ -556,6 +559,8 @@ fn join_into(
 	secrets: Option<NewProtection<'_>>,
 ) -> Result<Library, Failure> {
 	let mut rng = UnwrapErr(SysRng);
+	// Asked as joining starts, for if it finds no device that shows the code.
+	let firewall = Check::start();
 	let mut joining = Joining::new(device, app().name, &mut rng)?;
 	if let Some(secrets) = secrets {
 		joining = joining.asking_for_secrets(secrets, &mut rng);
@@ -575,7 +580,8 @@ fn join_into(
 		FIND_SPONSOR,
 		&now,
 		&mut rng,
-	)?;
+	)
+	.map_err(|error| firewall.failure(error))?;
 	// Taken with the first sync, the secrets are locked until the person unlocks them.
 	let mut library = joined.library;
 	library.lock_secrets();

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
-use crate::{ask, folder, made, turn};
+use crate::{ask, folder, kept_out, made, turn};
 
 /// How adding a device goes, once the wait ended, or after fifteen seconds.
 fn ended() -> Json {
@@ -49,6 +49,50 @@ fn devices_are_added_one_at_a_time_with_a_code_until_stopped_or_locked() {
 	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
 	let locked = ended();
 	assert_eq!(locked["pairing"], false, "{locked}");
+}
+
+#[test]
+fn devices_that_never_come_say_what_of_the_firewall_keeps_them_out() {
+	let _turn = turn();
+	made("adds a device kept out");
+	let firewall = kept_out();
+	let added = ask(&json!({"op": "add_device", "seconds": 1}));
+	assert!(added["code"].is_string(), "{added}");
+	let expired = ended();
+	assert_eq!(expired["pairing"], false, "{expired}");
+	assert_eq!(
+		expired["failed"]["error"], "no device paired before the code expired",
+		"{expired}"
+	);
+	assert_eq!(expired["failed"]["firewall"], firewall, "{expired}");
+	// A wait that the person stops is none of the firewall's doing.
+	assert!(ask(&json!({"op": "add_device", "seconds": 60}))["code"].is_string());
+	assert_eq!(ask(&json!({"op": "stop_adding"})), json!({}));
+	let stopped = ended();
+	assert!(stopped["failed"]["error"].is_string(), "{stopped}");
+	assert_eq!(stopped["failed"].get("firewall"), None, "{stopped}");
+}
+
+#[test]
+#[cfg_attr(
+	not(feature = "testing"),
+	ignore = "looks for the device that shows the code for a minute, and five seconds with the feature testing"
+)]
+fn devices_joining_that_finds_none_says_what_of_the_firewall_keeps_it_out() {
+	let _turn = turn();
+	let firewall = kept_out();
+	let failed = ask(&json!({
+		"op": "join", "folder": folder("joins kept out"), "code": "12-345-678",
+		"device": "phone", "passphrase": "correct horse",
+	}));
+	assert_eq!(failed["kind"], "engine", "{failed}");
+	assert!(
+		failed["error"]
+			.as_str()
+			.is_some_and(|error| error.starts_with("no device on the network shows this code")),
+		"{failed}"
+	);
+	assert_eq!(failed["firewall"], firewall, "{failed}");
 }
 
 #[test]
