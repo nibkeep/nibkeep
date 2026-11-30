@@ -70,7 +70,7 @@ Personal: 18 entities, 23 changes
 	// The laptop gets it from the restored computer, the file's content too, while the
 	// desktop that was is away.
 	assert_eq!(
-		sorted(&synced(&laptop, &restored).fails()),
+		sorted(&synced(&laptop, &restored).ok()),
 		[
 			"Looking for your other devices…",
 			"Synced with nib on laptop: sent 8 changes, 1 key, 1 file (39 bytes), received nothing.",

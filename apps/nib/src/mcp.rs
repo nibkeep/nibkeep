@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 use nibkeep_base::{EntityId, StatementId};
-use nibkeep_node::{Closed, Library, Network, NetworkOptions, PassphraseParams, SyncedWith};
+use nibkeep_node::{
+	Closed, Library, Network, NetworkOptions, NodeError, PassphraseParams, SyncedWith,
+};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
@@ -516,7 +518,12 @@ impl McpServer {
 			Ok(synced) => {
 				let mut text = Vec::new();
 				let printed = output::synced_with(&synced, true, &mut text);
-				let failed = synced.iter().any(|with| with.synced.is_err());
+				// A device not found is away, which is no error, as for nib sync.
+				let failed = synced.iter().any(|with| {
+					with.synced
+						.as_ref()
+						.is_err_and(|error| !matches!(error, NodeError::NotFound))
+				});
 				match printed {
 					Ok(()) => (String::from_utf8_lossy(&text).trim().to_owned(), failed),
 					Err(error) => (error.to_string(), true),

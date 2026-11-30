@@ -723,6 +723,8 @@ pub enum Command {
 	/// Each gets what the other has, files too. Where a program syncs this device for all, as
 	/// nib sync --serve or an app that has the library open does, it asks that one to sync
 	/// now, and says what happened. As nib push, it sends your commits, as Git's push does.
+	/// A device not found on the network is away, which is no failure: it gets the changes
+	/// once it syncs with a device that has them.
 	#[command(visible_alias = "push")]
 	Sync {
 		/// Syncs this device for every program here, until stopped: answers your other
@@ -2388,7 +2390,7 @@ pub enum CliError {
 		/// The devices that a sync reached.
 		holders: Vec<String>,
 	},
-	/// Devices that could not be synced with, while the others were.
+	/// Devices found that could not be synced with; devices not found are only away.
 	#[error("{}", syncs_failed(*.0))]
 	SyncsFailed(usize),
 	/// The program that syncs this device did not answer `nib sync` in time.
@@ -3877,7 +3879,18 @@ fn sync_command<E: Environment>(
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
 	}
-	match synced.iter().filter(|with| with.synced.is_err()).count() {
+	// A device not found is away, as a library's devices often are, and gets the changes
+	// once it syncs with one that has them: only a device found that could not be synced
+	// with fails the sync.
+	let failed = synced
+		.iter()
+		.filter(|with| {
+			with.synced
+				.as_ref()
+				.is_err_and(|error| !matches!(error, NodeError::NotFound))
+		})
+		.count();
+	match failed {
 		0 => Ok(()),
 		failed => Err(CliError::SyncsFailed(failed)),
 	}

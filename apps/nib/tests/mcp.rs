@@ -332,9 +332,10 @@ fn a_client_of_the_current_revision_calls_every_tool() {
 		&json!({ "type": "std.book" }),
 	));
 	assert!(book.to_string().contains("std.published"), "{book}");
-	// The user's replica is not waiting, so the sync finds nobody.
-	let synced = call(&mut server, test, "sync", &json!({}));
-	assert!(error_text(&synced).contains("not found"), "{synced}");
+	// The user's replica is not waiting, so the sync finds nobody: it is away, which is no
+	// error.
+	let synced = structured(&call(&mut server, test, "sync", &json!({})));
+	assert!(synced.to_string().contains("not found"), "{synced}");
 }
 
 /// The statements of a field's values, as `show` lists them.

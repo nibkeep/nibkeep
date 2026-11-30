@@ -6907,7 +6907,7 @@ fn record_json(record: &ReplicaRecord) -> serde_json::Value {
 
 /// Prints what the program that holds the sync role did, as asked to sync: of each other
 /// replica, how its sync went, as `synced` recorded it since the ask, or that it was not
-/// found. Returns how many failed.
+/// found. Returns how many failed: those found that could not be synced with.
 pub(crate) fn asked(
 	peers: &[Replica],
 	synced: &std::collections::BTreeMap<EntityId, ReplicaRecord>,
@@ -6915,10 +6915,10 @@ pub(crate) fn asked(
 	output: &mut dyn Write,
 ) -> Result<usize, CliError> {
 	let fresh = |replica: &Replica| synced.get(&replica.id);
-	// As when nib syncs itself, one not found failed too.
+	// As when nib syncs itself, one not found is away, which fails nothing.
 	let failed = peers
 		.iter()
-		.filter(|replica| fresh(replica).is_none_or(|record| record.error.is_some()))
+		.filter(|replica| fresh(replica).is_some_and(|record| record.error.is_some()))
 		.count();
 	if json {
 		let value: Vec<serde_json::Value> = peers

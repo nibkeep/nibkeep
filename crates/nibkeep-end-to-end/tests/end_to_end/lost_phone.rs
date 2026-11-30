@@ -19,7 +19,7 @@ fn a_lost_phone_is_revoked_and_what_it_wrote_is_reviewed_and_accepted() {
 	// laptop is away, which the sync tells.
 	phone.nib(&["new", "person", "name=Grace Hopper"]).ok();
 	assert_eq!(
-		sorted(&synced(&desktop, &phone).fails()),
+		sorted(&synced(&desktop, &phone).ok()),
 		[
 			"Looking for your other devices…",
 			"Synced with nib on desktop: sent 1 change, received nothing.",
@@ -46,7 +46,7 @@ Your other devices stop syncing with it once they sync with this one, and the li
 	// The desktop hears of it from the laptop, as it looks for the phone one last time: what
 	// the phone added is set aside on both, and shows on neither.
 	assert_eq!(
-		sorted(&synced(&laptop, &desktop).fails()),
+		sorted(&synced(&laptop, &desktop).ok()),
 		[
 			"Looking for your other devices…",
 			"Synced with nib on laptop: sent 1 change, received 1 change.",
