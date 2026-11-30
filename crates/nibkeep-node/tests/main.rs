@@ -36,6 +36,7 @@ mod moving_secrets;
 mod nested_groups;
 mod new_secrets_keys;
 mod planner;
+mod plugins;
 mod policies;
 mod power_loss;
 mod purge;

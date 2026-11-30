@@ -9,6 +9,7 @@ mod clients;
 mod environment;
 mod mcp;
 mod output;
+mod plugins;
 mod trees;
 mod types;
 
@@ -172,6 +173,7 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 	),
 	("Files and secrets", &["file", "policy", "secret"]),
 	("Devices and sharing", &["sync", "device", "space", "mcp"]),
+	("Plugins", &["plugin"]),
 	("Safekeeping", &["backup", "recovery", "purges"]),
 ];
 
@@ -788,6 +790,17 @@ pub enum Command {
 		/// Clones no Git repository, and lists those it would.
 		#[arg(long)]
 		no_clone: bool,
+	},
+	/// Approves plugins for your apps, and signs plugins' packages.
+	///
+	/// A plugin runs in the app it is for, which shows what it asks for before it runs.
+	/// Approved here, it reaches your other devices, where it runs only if the app receives
+	/// plugins there. nib runs no plugins.
+	#[command(subcommand_required = true, arg_required_else_help = true)]
+	Plugin {
+		/// What to do.
+		#[command(subcommand)]
+		command: plugins::PluginCommand,
 	},
 	/// Serves nib to AI clients, and lets them work on your library.
 	///
@@ -2709,6 +2722,29 @@ pub enum CliError {
 	/// A revocation was not confirmed.
 	#[error("nothing was revoked; add --yes to revoke for good")]
 	UnconfirmedRevoke,
+	/// A plugin's approval was not confirmed.
+	#[error("nothing was approved; add --yes to approve what it asks for")]
+	UnconfirmedPlugin,
+	/// A file is no author's key.
+	#[error("{} is no author's key, as nib plugin key makes", .0.display())]
+	PluginKey(PathBuf),
+	/// A file of a plugin's is not given by a path relative to the current folder.
+	#[error("{} is not a path inside the current folder; give the plugin's files by such paths", .0.display())]
+	PluginFilePath(PathBuf),
+	/// A plugin's manifest is not one.
+	#[error("the manifest is not one: {0}")]
+	PluginManifest(String),
+	/// No plugin approved has the name or ID given.
+	#[error("you approved no plugin called {0}; nib plugin list lists those you did")]
+	NoSuchPlugin(String),
+	/// Several plugins approved have the name or ID given.
+	#[error("several plugins are called {plugin}: {which}; give one by its approval's ID")]
+	WhichPlugin {
+		/// The name or ID given.
+		plugin: String,
+		/// Each, with its app, author and approval.
+		which: String,
+	},
 	/// Whether another device takes new spaces, which only that device says.
 	#[error("only {0} says whether it takes new spaces: run nib device mark --new-spaces there")]
 	NewSpacesElsewhere(String),
@@ -2984,6 +3020,24 @@ impl Write for Timed<'_> {
 	}
 }
 
+/// Runs a command that needs no library, if `cli` gives one: nib secret generate, and an
+/// author's nib plugin commands.
+fn without_library<E: Environment>(
+	cli: &Cli,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Option<Result<(), CliError>> {
+	match &cli.command {
+		Command::Secret {
+			command: SecretCommand::Generate { recipe },
+		} => Some(generate_command(recipe, cli.json, environment, output)),
+		Command::Plugin { command } if command.needs_no_library() => {
+			Some(plugins::authoring(command, cli.json, environment, output))
+		}
+		_ => None,
+	}
+}
+
 fn run_command<E: Environment>(
 	cli: &Cli,
 	environment: &mut E,
@@ -2996,11 +3050,8 @@ fn run_command<E: Environment>(
 		let (verb, instead) = absent.instead();
 		return Err(CliError::NoSuchCommand { verb, instead });
 	}
-	if let Command::Secret {
-		command: SecretCommand::Generate { recipe },
-	} = &cli.command
-	{
-		return generate_command(recipe, cli.json, environment, output);
+	if let Some(done) = without_library(cli, environment, output) {
+		return done;
 	}
 	let (found, making) = command_folder(cli, environment)?;
 	place_not_through_pointer(cli, &found)?;
@@ -3426,6 +3477,9 @@ fn library_command<E: Environment>(
 		}
 		Command::Type { command } => type_command(library, command, json, environment, output),
 		Command::Space { command } => space_command(library, command, cli, environment, output),
+		Command::Plugin { command } => {
+			plugins::command(library, command, cli.json, environment, output)
+		}
 		Command::Device { command } => {
 			let directory = folder.join(LIBRARY_DATA);
 			device_command(

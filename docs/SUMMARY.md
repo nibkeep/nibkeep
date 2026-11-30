@@ -17,6 +17,7 @@
   - [Export](spec/export.md)
   - [Storage policies](spec/policies.md)
   - [Sync](spec/sync.md)
+  - [Plugins](spec/plugins.md)
 - [Development plan](Plan.md)
 - [Known limits](Known-limits.md)
 - [Working with AI agents](Agents.md)

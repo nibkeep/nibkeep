@@ -630,6 +630,12 @@ pub enum NodeError {
 		"AI agents are not allowed on this library here; the user allows them with nib mcp enable"
 	)]
 	AiAgentsNotAllowedHere,
+	/// The device's clock gave a moment that is no day NibKeep reads.
+	#[error("this device's clock is far off; set it right, then try again")]
+	Clock,
+	/// A plugin's package was refused, or what an approval pins is not its plugin.
+	#[error(transparent)]
+	Plugin(#[from] crate::plugins::PackageError),
 	/// The key of the AI client named was revoked.
 	#[error("the AI agent {0} was revoked; the user allows AI agents again with nib mcp enable")]
 	AiAgentRevoked(String),

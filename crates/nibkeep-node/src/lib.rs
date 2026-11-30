@@ -13,6 +13,7 @@ mod info;
 mod library;
 mod network;
 mod place;
+pub mod plugins;
 pub mod pointer;
 mod recovery_file;
 mod role;
@@ -29,6 +30,7 @@ pub use error::NodeError;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
 };
+pub use library::approvals::PluginApproval;
 pub use library::backups::{
 	AddedBackup, Backup, BackupEdit, BackupMoved, BackupState, BackupUpdate, NewBackup,
 };

@@ -29,6 +29,7 @@ use crate::{MemberRole, NodeError};
 
 pub(crate) mod accounts;
 pub(crate) mod agents;
+pub(crate) mod approvals;
 pub(crate) mod backups;
 pub(crate) mod behind;
 pub(crate) mod checking;

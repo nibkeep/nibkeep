@@ -54,7 +54,7 @@
 | `nibkeep-git` | Engine | Runs the person's own Git for the repositories in trees, shielded from variables that point it elsewhere. `nib` uses it; the engine knows nothing of it ([technical design](Technical-design.md#15-trees)) | Yes |
 | `nibkeep-import` | Engine | Importers on the engine's public API, such as for Google Takeout archives, read in place ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) | Yes |
 | `nibkeep` | Engine | NibKeep under one name: the API of `nibkeep-node` at its root, and as modules the crates whose types that API uses: `base`, `model`, `time`, `vocabulary` (`nibkeep-std`) and `crypto` | Yes |
-| `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call, and those that read secrets in memory that is overwritten and in a helper process ([technical design](Technical-design.md#171-plugins)); capabilities in phase 9 | Yes |
+| `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call, and those that read secrets in memory that is overwritten and in a helper process ([technical design](Technical-design.md#171-plugins)); their packages and approvals are `nibkeep-node`'s | Yes |
 
 Crates without I/O are plain, synchronous Rust. They are the easiest to test and to build for phones. Only the storage, keystore, network and engine crates touch disks, keystores, networks or the clock.
 
@@ -250,7 +250,7 @@ Every change to a format makes a new version. Its specification says whether eng
 What comes next is meant to add to the formats, never to change them:
 
 - Phase 8 adds relays as a new version of the sync protocol, and what replicas say about them as ordinary statements.
-- Phase 9 adds plugins' approvals and pinned versions as ordinary entities, as long as the app that runs a plugin enforces its limits, rather than a rule that every replica applies, as for AI agents.
+- Phase 9 adds plugins' approvals and pinned versions as ordinary entities, as long as the app that runs a plugin enforces its limits, rather than a rule that every replica applies, as for AI agents. Its first step did so, with the standard type `std.plugin-approval` and a new format, plugins' packages ([Plugins](spec/plugins.md)).
 - A change to which changes count, such as recovering through another member's device ([technical design](Technical-design.md#111-recovery-codes)), would be a new version of the log, which every device needs before it counts. A design that can add instead does so.
 
 The fixture of version 1 is `fixtures/libraries/v1`. From now on fixtures are only ever added (`fixtures/README.md`).
@@ -267,7 +267,7 @@ The fixture of version 1 is `fixtures/libraries/v1`. From now on fixtures are on
 Both come after version 1 of the formats, and are meant to add to the formats only. Each will be planned in detail when it comes closer.
 
 - **Phase 8. Phones and the Internet.** Sync over the Internet through self-hostable relays; file providers. Scenarios S1 (Grandma's story) and S4 ("That Christmas").
-- **Phase 9. Plugins.** Plugins' capabilities and approvals, once they are decided ([open questions](Technical-design.md#20-open-questions)), on the host that runs them ([technical design](Technical-design.md#171-plugins)). Scenario S8 (installing a plugin).
+- **Phase 9. Plugins.** Plugins' packages and approvals are built, on the host that runs them ([technical design](Technical-design.md#171-plugins)); left are each app's extension points, and the host holding a plugin to its capabilities ([open questions](Technical-design.md#20-open-questions)). Scenario S8 (installing a plugin).
 
 ## 6. Risks
 

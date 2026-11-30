@@ -348,6 +348,8 @@ A thumbnail belongs to a content, not to a file, so files with the same content 
 - A move takes along the thumbnails of the content it moves as files' ordinary content. A thumbnail that a file staying behind shows stays, and the move writes it anew in the new space.
 - Exports leave thumbnails out.
 
+**Plugin approvals.** A person's approval of a plugin (`std.plugin-approval`) pins one package of it, a blob in `std.package`, with the plugin's app, ID, author's key, name and version, and the spaces it is granted ([Plugins](plugins.md#3-approvals)).
+
 **Secret files.** A secret file (`std.secret-file`) holds its content in a secret field, `std.secret-content`. It refers to the records it belongs to through `std.attached-to`, whose reverse name is `std.attachments` ([technical design](../Technical-design.md#95-secret-files)). NibKeep records neither where it was found nor its plain copies: it has no origins and no checkouts. A tree's secret file is the exception (below).
 
 **Trees.** A tree (`std.tree`) is a folder whose files NibKeep tracks by their paths, with every version ([technical design](../Technical-design.md#15-trees)).

@@ -481,14 +481,37 @@ pub const GIT_UPSTREAM: FieldName = FieldName::from_static("std.git-upstream");
 /// keep as Git says it is: only present if the person pinned it. A code.
 pub const GIT_COMMIT: FieldName = FieldName::from_static("std.git-commit");
 
+/// A person's approval of a plugin in an app, which pins one package of it: an ordinary
+/// entity of the personal space, which the app that runs plugins enforces
+/// (`docs/spec/plugins.md`).
+pub const PLUGIN_APPROVAL: TypeName = TypeName::from_static("std.plugin-approval");
+
+/// The ID of the app that a plugin is for, such as `org.example.notes`. A code.
+pub const APP: FieldName = FieldName::from_static("std.app");
+
+/// A plugin's ID among its author's plugins, as its package names it. A code.
+pub const PLUGIN_ID: FieldName = FieldName::from_static("std.plugin-id");
+
+/// The key of a plugin's author, in its text form. A code.
+pub const AUTHOR_KEY: FieldName = FieldName::from_static("std.author-key");
+
+/// A version, as whoever made it names it. A code.
+pub const VERSION: FieldName = FieldName::from_static("std.version");
+
+/// The package that an approval pins, as a blob of the space.
+pub const PACKAGE: FieldName = FieldName::from_static("std.package");
+
+/// A space that a plugin is granted, by its ID in text form. A code.
+pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space");
+
 /// The standard types, as a space installs them.
 #[must_use]
-pub fn types() -> [TypeDef; 29] {
+pub fn types() -> [TypeDef; 30] {
 	TYPES.clone()
 }
 
 /// The standard types, built once.
-static TYPES: LazyLock<[TypeDef; 29]> = LazyLock::new(build);
+static TYPES: LazyLock<[TypeDef; 30]> = LazyLock::new(build);
 
 /// The fields that the standard types make secret, found once.
 static SECRET: LazyLock<Vec<FieldName>> = LazyLock::new(|| {
@@ -612,7 +635,7 @@ fn thumbnail() -> TypeDef {
 }
 
 /// Builds the standard types.
-fn build() -> [TypeDef; 29] {
+fn build() -> [TypeDef; 30] {
 	let name = || FieldDef::new(ValueKind::Name);
 	let links = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference)
@@ -716,7 +739,7 @@ fn build() -> [TypeDef; 29] {
 		.chain(works())
 		.chain(file_types())
 		.chain(others)
-		.chain(tree_types())
+		.chain(trees_and_plugins())
 		.map(|definition| labelled(&definition))
 		.collect();
 	types.try_into().expect("as many types as declared")
@@ -849,6 +872,24 @@ fn tree_types() -> [TypeDef; 5] {
 	]
 }
 
+/// The types of trees, then of plugins.
+fn trees_and_plugins() -> impl Iterator<Item = TypeDef> {
+	tree_types().into_iter().chain(plugin_types())
+}
+
+/// The types of plugins: a person's approval of one.
+fn plugin_types() -> [TypeDef; 1] {
+	let code = || FieldDef::new(ValueKind::Text).code();
+	[TypeDef::new(PLUGIN_APPROVAL, 1)
+		.with_field(fields::NAME, FieldDef::new(ValueKind::Name))
+		.with_field(APP, code())
+		.with_field(PLUGIN_ID, code())
+		.with_field(AUTHOR_KEY, code())
+		.with_field(VERSION, code())
+		.with_field(PACKAGE, FieldDef::new(ValueKind::Blob))
+		.with_field(GRANTED_SPACE, code().many())]
+}
+
 /// The fields that the standard vocabulary makes secret, such as passwords. They are secret
 /// in every space, whether it defines the vocabulary's types or not.
 #[must_use]
@@ -858,7 +899,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 153] = [
+const LABELS: [(&str, &str); 160] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1011,6 +1052,13 @@ const LABELS: [(&str, &str); 153] = [
 	("std.git-branch", "Branch"),
 	("std.git-upstream", "Upstream"),
 	("std.git-commit", "Pinned commit"),
+	("std.plugin-approval", "Plugin approval"),
+	("std.app", "App"),
+	("std.plugin-id", "Plugin"),
+	("std.author-key", "Author's key"),
+	("std.version", "Version"),
+	("std.package", "Package"),
+	("std.granted-space", "Granted space"),
 	("org.nibkeep.name", "Name"),
 ];
 

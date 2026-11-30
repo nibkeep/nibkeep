@@ -96,6 +96,7 @@ std.pen-name                  2 fields   Pen name
 std.person                    13 fields  Person
 std.photo                     8 fields   Photo
 std.play                      8 fields   Play
+std.plugin-approval           7 fields   Plugin approval
 std.portrayal                 4 fields   Portrayal
 std.revision                  3 fields   Revision
 std.season                    7 fields   Season
@@ -141,7 +142,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(42));
+	assert_eq!(listed.as_array().map(Vec::len), Some(43));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");

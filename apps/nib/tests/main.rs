@@ -23,6 +23,7 @@ mod merges;
 mod nibsync;
 mod passwords;
 mod pipes;
+mod plugins;
 mod policies;
 mod protect;
 mod purge;
