@@ -440,6 +440,14 @@ fn two_processes_write_an_encrypted_database_at_once_and_a_crash_harms_neither()
 				"round {round}: the child stopped writing beside this process at row {written}\n{}",
 				child::errors_written(&notebook)
 			);
+			// SQLite's busy handler does not queue for the write lock but looks again now and
+			// then, so this process, which takes the lock again at once, could keep the child
+			// waiting past its 5 s, as it did on CI's Windows runner. A child that has noted
+			// nothing for a second has the lock to itself until it notes.
+			if progress.1.elapsed() > Duration::from_secs(1) {
+				std::thread::sleep(Duration::from_millis(2));
+				continue;
+			}
 			last = common::write_once(&mut database, "parent", last);
 			if step % 10 == 0 {
 				let [noted] = child::noted(&notebook);
