@@ -54,7 +54,7 @@
 | `nibkeep-git` | Engine | Runs the person's own Git for the repositories in trees, shielded from variables that point it elsewhere. `nib` uses it; the engine knows nothing of it ([technical design](Technical-design.md#15-trees)) | Yes |
 | `nibkeep-import` | Engine | Importers on the engine's public API, such as for Google Takeout archives, read in place ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) | Yes |
 | `nibkeep` | Engine | NibKeep under one name: the API of `nibkeep-node` at its root, and as modules the crates whose types that API uses: `base`, `model`, `time`, `vocabulary` (`nibkeep-std`) and `crypto` | Yes |
-| `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call ([technical design](Technical-design.md#171-plugins)); capabilities in phase 9 | Yes |
+| `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call, and those that read secrets in memory that is overwritten and in a helper process ([technical design](Technical-design.md#171-plugins)); capabilities in phase 9 | Yes |
 
 Crates without I/O are plain, synchronous Rust. They are the easiest to test and to build for phones. Only the storage, keystore, network and engine crates touch disks, keystores, networks or the clock.
 

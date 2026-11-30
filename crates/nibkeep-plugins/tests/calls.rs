@@ -38,7 +38,7 @@ fn calls_a_plugin_calls_the_functions_the_app_gives_it() {
 		let host = host(execution);
 		let plugin = compile(&host, QUADRUPLE);
 		// The app's state: how often the plugin called it.
-		let mut linker = host.linker::<u32>().expect("a linker");
+		let mut linker = host.linker::<u32>();
 		linker
 			.root()
 			.func_wrap(
@@ -64,7 +64,7 @@ fn calls_a_plugin_calls_the_functions_the_app_gives_it() {
 fn calls_a_prepared_plugin_starts_many_times_each_with_its_own_state() {
 	let host = host(nibkeep_plugins::Execution::for_this_platform());
 	let plugin = compile(&host, ADD);
-	let linker = host.linker::<&'static str>().expect("a linker");
+	let linker = host.linker::<&'static str>();
 	let prepared = host.prepare(&linker, &plugin).expect("prepared");
 	let mut first = prepared.start("first", LIMITS).expect("started");
 	let mut second = prepared.start("second", LIMITS).expect("started");

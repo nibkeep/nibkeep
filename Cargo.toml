@@ -131,8 +131,6 @@ uuid = "1.28"
 # The plugin host (technical design: plugins): WebAssembly components, compiled by Cranelift or
 # interpreted by Pulley, whose bytecode Cranelift makes too.
 wasmtime = { version = "48.0.10", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
-# Of WASI, the host gives plugins only clocks, random numbers and streams in memory.
-wasmtime-wasi = { version = "48.0.10", default-features = false, features = ["p2"] }
 windows-native-keyring-store = { version = "1.1", default-features = false }
 xaes-256-gcm = { version = "0.1", default-features = false, features = ["zeroize"] }
 secret-service = { version = "5.2", default-features = false, features = ["rt-async-io-crypto-rust"] }

@@ -9,6 +9,7 @@ fn keyed(execution: Execution, key: u8) -> Host {
 	Host::new(Options {
 		execution,
 		cache_key: Some([key; 32]),
+		..Options::default()
 	})
 	.expect("a host")
 }
@@ -21,7 +22,7 @@ fn cache_a_saved_plugin_loads_back_on_a_host_with_its_key() {
 		// Also on a new host with the same key, as after the app starts again.
 		for host in [host, keyed(execution, 7)] {
 			let plugin = host.load(&saved).expect("loaded");
-			let linker = host.linker().expect("a linker");
+			let linker = host.linker();
 			let mut running = host
 				.prepare(&linker, &plugin)
 				.expect("prepared")

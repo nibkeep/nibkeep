@@ -5,6 +5,7 @@ mod cache;
 mod calls;
 mod imports;
 mod limits;
+mod wiped;
 
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ fn compile(host: &Host, text: &str) -> Plugin {
 /// The plugin written in `text`, started on `host` with no functions of the host's own.
 fn start(host: &Host, text: &str, limits: Limits) -> Result<Running<()>, Error> {
 	let plugin = compile(host, text);
-	let linker = host.linker().expect("a linker");
+	let linker = host.linker();
 	host.prepare(&linker, &plugin)?.start((), limits)
 }
 

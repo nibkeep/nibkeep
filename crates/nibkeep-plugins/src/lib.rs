@@ -7,7 +7,10 @@
 //! - with a deadline on every call and a ceiling on its memory ([`Limits`]), which stop it
 //!   ([`Stop`]), after which it answers no more;
 //! - with clocks and random numbers of WASI, and neither files, nor the network, nor
-//!   anything else that the app does not give it.
+//!   anything else that the app does not give it;
+//! - for a plugin that reads secrets, in memory of the host's own, which is overwritten as
+//!   the plugin stops ([`Options::wipe_memory`]), and in a process of its own, a helper, which
+//!   is gone once it has answered ([`helper`]).
 //!
 //! An app compiles a plugin once, as it is installed ([`Host::compile`]), and keeps what was
 //! compiled ([`Host::save`]), which only a host with the same key loads back ([`Host::load`]).
@@ -17,6 +20,8 @@
 //!
 //! The app gives Wasmtime's types to `bindgen!` through [`wasmtime`], this crate's own.
 
+pub mod helper;
+mod memory;
 mod wasi;
 
 use std::fmt;
@@ -25,10 +30,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use wasmtime::component::{Component, Instance, InstancePre, Linker, ResourceTable};
+use wasmtime::component::{Component, Instance, InstancePre, Linker};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap};
-use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
+#[cfg(feature = "testing")]
+pub use memory::WipeHook;
 pub use wasmtime;
 
 /// How often the host's clock for deadlines ticks.
@@ -77,6 +83,16 @@ pub struct Options {
 	/// key loads back: a secret of this device's, never shared with another. Without one,
 	/// the host makes a key of its own, and loads only what it saved itself.
 	pub cache_key: Option<[u8; 32]>,
+	/// Whether plugins run in memory of the host's own, which is overwritten as a plugin
+	/// stops, locked out of swap where the system lets the program lock that much, and left
+	/// out of core dumps on Linux and Android: for plugins that read secrets. Compiled
+	/// plugins then check the bounds of every access to memory, as interpreted ones always
+	/// do, which makes them slower. What the host copies out of a plugin's memory, as the
+	/// values a call returns, is the app's to overwrite.
+	pub wipe_memory: bool,
+	/// In tests, what sees a plugin's memory just before and just after it is overwritten.
+	#[cfg(feature = "testing")]
+	pub wipe_hook: Option<WipeHook>,
 }
 
 impl Default for Options {
@@ -84,6 +100,9 @@ impl Default for Options {
 		Options {
 			execution: Execution::for_this_platform(),
 			cache_key: None,
+			wipe_memory: false,
+			#[cfg(feature = "testing")]
+			wipe_hook: None,
 		}
 	}
 }
@@ -93,7 +112,8 @@ impl fmt::Debug for Options {
 		f.debug_struct("Options")
 			.field("execution", &self.execution)
 			.field("cache_key", &self.cache_key.map(|_| "…"))
-			.finish()
+			.field("wipe_memory", &self.wipe_memory)
+			.finish_non_exhaustive()
 	}
 }
 
@@ -160,6 +180,9 @@ pub enum Error {
 	/// The plugin stopped.
 	#[error("the plugin stopped: {0}")]
 	Stopped(Stop),
+	/// The helper process failed, or did not answer in time ([`helper`]).
+	#[error("the plugin's helper failed: {0}")]
+	Helper(String),
 }
 
 /// The plugin host: an engine, its key, and the clock of its deadlines.
@@ -167,6 +190,7 @@ pub struct Host {
 	engine: Engine,
 	execution: Execution,
 	key: [u8; 32],
+	wipe_memory: bool,
 	ticker: Arc<Ticker>,
 }
 
@@ -200,6 +224,19 @@ impl Host {
 			config.memory_guard_size(0);
 			config.memory_reservation_for_growth(1 << 20);
 		}
+		if options.wipe_memory {
+			config.with_host_memory(Arc::new(memory::Creator {
+				#[cfg(feature = "testing")]
+				hook: options.wipe_hook,
+			}));
+			// A memory of the host's own moves as it grows, with neither a reservation nor a
+			// guard, so compiled code checks the bounds of every access. Its first bytes are
+			// copied in, as Wasmtime maps them copy-on-write only into memories of its own.
+			config.memory_reservation(0);
+			config.memory_guard_size(0);
+			config.memory_reservation_for_growth(0);
+			config.memory_init_cow(false);
+		}
 		let engine = Engine::new(&config).map_err(|error| Error::Host(error.to_string()))?;
 		let key = if let Some(key) = options.cache_key {
 			key
@@ -213,6 +250,7 @@ impl Host {
 			engine,
 			execution: options.execution,
 			key,
+			wipe_memory: options.wipe_memory,
 			ticker: Arc::new(ticker),
 		})
 	}
@@ -278,38 +316,45 @@ impl Host {
 			.map_err(|_| Error::Foreign)
 	}
 
-	/// A linker that has what a plugin has of WASI, to which the app adds its world's
-	/// functions, which reach the app's own state through [`State::data_mut`].
-	///
-	/// # Errors
-	///
-	/// Fails only if Wasmtime refuses WASI's functions.
-	pub fn linker<T: Send + 'static>(&self) -> Result<Linker<State<T>>, Error> {
-		let mut linker = Linker::new(&self.engine);
-		wasi::add(&mut linker).map_err(|error| Error::Link(format!("{error:#}")))?;
-		Ok(linker)
+	/// Whether plugins run in memory of the host's own, which is overwritten as they stop.
+	#[must_use]
+	pub fn wipe_memory(&self) -> bool {
+		self.wipe_memory
 	}
 
-	/// Prepares `plugin` to start with `linker`'s functions, once for any number of starts.
-	/// What the plugin imports and the linker lacks, such as WASI's files and sockets,
-	/// becomes a trap, which stops the plugin if it calls it.
+	/// An empty linker, to which the app adds its world's functions, which reach the app's
+	/// own state through [`State::data_mut`]. WASI is not the app's to add:
+	/// [`Host::prepare`] adds what a plugin has of it.
+	#[must_use]
+	pub fn linker<T: Send + 'static>(&self) -> Linker<State<T>> {
+		Linker::new(&self.engine)
+	}
+
+	/// Prepares `plugin` to start with `linker`'s functions, once for any number of starts,
+	/// and with what a plugin has of WASI: reading the clocks, random numbers, and an empty
+	/// environment. Every other function the plugin imports and the linker lacks, such as
+	/// WASI's files, sockets and standard streams, becomes a trap, which stops the plugin if
+	/// it calls it.
 	///
 	/// # Errors
 	///
-	/// Fails with [`Error::Link`] if the plugin imports a function of the linker's with
-	/// another type.
+	/// Fails with [`Error::Link`] if the plugin imports a function of the linker's, or of
+	/// WASI's, with another type.
 	pub fn prepare<T: Send + 'static>(
 		&self,
 		linker: &Linker<State<T>>,
 		plugin: &Plugin,
 	) -> Result<Prepared<T>, Error> {
+		let link = |error: wasmtime::Error| Error::Link(format!("{error:#}"));
 		let mut linker = linker.clone();
+		let imports = plugin.component.component_type();
+		for (import, _) in imports.imports(&self.engine) {
+			wasi::define(&mut linker, import).map_err(link)?;
+		}
 		linker
 			.define_unknown_imports_as_traps(&plugin.component)
-			.map_err(|error| Error::Link(format!("{error:#}")))?;
-		let pre = linker
-			.instantiate_pre(&plugin.component)
-			.map_err(|error| Error::Link(format!("{error:#}")))?;
+			.map_err(link)?;
+		let pre = linker.instantiate_pre(&plugin.component).map_err(link)?;
 		Ok(Prepared {
 			pre,
 			ticker: Arc::clone(&self.ticker),
@@ -362,8 +407,6 @@ impl<T: Send + 'static> Prepared<T> {
 	pub fn start(&self, data: T, limits: Limits) -> Result<Running<T>, Error> {
 		let state = State {
 			data,
-			wasi: WasiCtx::builder().build(),
-			table: ResourceTable::new(),
 			ceiling: Ceiling {
 				memory: limits.memory,
 				used: 0,
@@ -459,8 +502,6 @@ impl<T: 'static> fmt::Debug for Running<T> {
 /// What a running plugin's store holds: the app's state for it, and the host's.
 pub struct State<T> {
 	data: T,
-	wasi: WasiCtx,
-	table: ResourceTable,
 	ceiling: Ceiling,
 }
 
@@ -478,15 +519,6 @@ impl<T> State<T> {
 	}
 }
 
-impl<T: Send> WasiView for State<T> {
-	fn ctx(&mut self) -> WasiCtxView<'_> {
-		WasiCtxView {
-			ctx: &mut self.wasi,
-			table: &mut self.table,
-		}
-	}
-}
-
 /// The ceiling of a plugin's memory.
 struct Ceiling {
 	memory: usize,
@@ -497,7 +529,7 @@ struct Ceiling {
 /// A plugin asked for more memory, or more table, than it may have.
 #[derive(Debug, thiserror::Error)]
 #[error("over the plugin's ceiling")]
-struct OverCeiling;
+pub(crate) struct OverCeiling;
 
 impl ResourceLimiter for Ceiling {
 	fn memory_growing(

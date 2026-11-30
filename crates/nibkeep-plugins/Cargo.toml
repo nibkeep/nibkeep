@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "nibkeep-plugins"
-description = "The plugin host of NibKeep's apps: WebAssembly components, compiled where the system allows it and interpreted where not, with a deadline and a ceiling of memory, and neither files nor the network"
+description = "The plugin host of NibKeep's apps: WebAssembly components, compiled where the system allows it and interpreted where not, with a deadline and a ceiling of memory, neither files nor the network, and for plugins that read secrets memory that is overwritten and a process of their own"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,18 +12,29 @@ keywords.workspace = true
 # Not published while its API still changes freely; it carries the licenses all the same.
 publish = false
 
+[features]
+# Lets a test see a plugin's memory just before and just after it is overwritten.
+testing = []
+
 [dependencies]
 blake3 = { workspace = true }
 getrandom = { workspace = true }
 thiserror = { workspace = true }
 wasmtime = { workspace = true }
-wasmtime-wasi = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["mm", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 
 [dev-dependencies]
+nibkeep-plugins = { path = ".", features = ["testing"] }
 wat = { workspace = true }
 
-# Loading a compiled plugin is `unsafe`, as Wasmtime trusts its machine code: the one block
-# that does it says why it is sound.
+# Loading a compiled plugin is `unsafe`, as Wasmtime trusts its machine code, and so is the
+# memory of the host's own that plugins run in: each block says why it is sound.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -35,3 +46,9 @@ pedantic = { level = "warn", priority = -1 }
 [[test]]
 name = "tests"
 path = "tests/main.rs"
+
+# Starts itself as a plugin's helper, so it has a `main` of its own rather than the harness.
+[[test]]
+name = "helper"
+path = "tests/helper.rs"
+harness = false
