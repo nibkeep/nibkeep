@@ -422,17 +422,19 @@ impl Environment for System {
 	}
 
 	fn interruptible(&mut self) {
-		// Ctrl+C, and a terminal closed on Linux and macOS, end the wait instead of nib: on
-		// Windows and macOS what nib copied would otherwise stay on the clipboard. Windows
-		// ends a program whose console window is closed without waiting for it, so there the
-		// copy stays until something else is copied.
+		// Ctrl+C, and a terminal closed, end the wait instead of nib: on Windows and macOS
+		// what nib copied would otherwise stay on the clipboard.
 		if self.interruptions.is_none() {
 			let (interrupted, interruptions) = mpsc::channel();
+			#[cfg(windows)]
+			let closed = interrupted.clone();
 			if ctrlc::set_handler(move || {
 				let _ = interrupted.send(());
 			})
 			.is_ok()
 			{
+				#[cfg(windows)]
+				listen_for_close(closed);
 				self.interruptions = Some(interruptions);
 			}
 		}
@@ -466,6 +468,25 @@ impl Environment for System {
 		}
 		sys_locale::get_locales().collect()
 	}
+}
+
+/// Ends the wait when the console window is closed. Windows ends a program whose console is
+/// closed once the routine that handles it returns, and ctrlc's returns at once; tokio's holds
+/// nib until it ends by itself, or for the five seconds Windows waits, enough to clear what it
+/// copied. Windows asks the routine added last first, so this one goes after ctrlc's.
+#[cfg(windows)]
+fn listen_for_close(interrupted: mpsc::Sender<()>) {
+	let Ok(mut closed) = tokio::signal::windows::ctrl_close() else {
+		return;
+	};
+	std::thread::spawn(move || {
+		let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+			return;
+		};
+		if runtime.block_on(closed.recv()).is_some() {
+			let _ = interrupted.send(());
+		}
+	});
 }
 
 /// Makes the platform's keystore the one that libraries use. Returns whether there is one.

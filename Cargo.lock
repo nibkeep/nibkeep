@@ -3362,6 +3362,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "thiserror 2.0.21",
+ "tokio",
  "whoami",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
