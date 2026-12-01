@@ -89,6 +89,7 @@ std.film                      16 fields  Film
 std.folder                    3 fields   Folder
 std.game                      16 fields  Game
 std.git-repository            8 fields   Git repository
+std.imported                  2 fields   Imported
 std.login                     8 fields   Login
 std.organization              5 fields   Organization
 std.origin                    10 fields  Where it was found
@@ -142,7 +143,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(43));
+	assert_eq!(listed.as_array().map(Vec::len), Some(44));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");

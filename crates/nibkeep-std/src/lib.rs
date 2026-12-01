@@ -391,6 +391,17 @@ pub const IN_FOLDER: FieldName = FieldName::from_static("std.in-folder");
 /// What a folder or a source is for, or what a photo or a video shows, as text.
 pub const DESCRIPTION: FieldName = FieldName::from_static("std.description");
 
+/// A record or a folder that an importer brought from another app, such as a login from
+/// another password manager, beside what it is: it keeps its ID there, so that importing
+/// again updates it rather than adding it twice.
+pub const IMPORTED: TypeName = TypeName::from_static("std.imported");
+
+/// The importer that brought a record, by its ID, such as a plugin's. A code.
+pub const IMPORTED_BY: FieldName = FieldName::from_static("std.imported-by");
+
+/// A record's ID in the app it was imported from, as its importer gives it. A code.
+pub const IMPORTED_ID: FieldName = FieldName::from_static("std.imported-id");
+
 /// A secret file: content that only the replicas holding the secrets read, such as the scan
 /// of a passport, attached to the records it belongs to or a record of its own. NibKeep keeps
 /// it sealed in the store, and records neither where it was found nor its plain copies, so it
@@ -506,12 +517,12 @@ pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space")
 
 /// The standard types, as a space installs them.
 #[must_use]
-pub fn types() -> [TypeDef; 30] {
+pub fn types() -> [TypeDef; 31] {
 	TYPES.clone()
 }
 
 /// The standard types, built once.
-static TYPES: LazyLock<[TypeDef; 30]> = LazyLock::new(build);
+static TYPES: LazyLock<[TypeDef; 31]> = LazyLock::new(build);
 
 /// The fields that the standard types make secret, found once.
 static SECRET: LazyLock<Vec<FieldName>> = LazyLock::new(|| {
@@ -635,7 +646,7 @@ fn thumbnail() -> TypeDef {
 }
 
 /// Builds the standard types.
-fn build() -> [TypeDef; 30] {
+fn build() -> [TypeDef; 31] {
 	let name = || FieldDef::new(ValueKind::Name);
 	let links = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference)
@@ -712,27 +723,8 @@ fn build() -> [TypeDef; 30] {
 			.with_field(fields::NAME, name())
 			.with_field(DESCRIPTION, text())
 			.with_field(IN_FOLDER, in_folder()),
-		// Version 2 added a tree's files' fields, for the secret files of trees (the technical
-		// design's section on secrets in trees).
-		TypeDef::new(SECRET_FILE, 2)
-			.with_field(fields::NAME, name())
-			.with_field(SECRET_CONTENT, FieldDef::new(ValueKind::Blob).secret())
-			.with_field(MEDIA_TYPE, code())
-			.with_field(SIZE, integer())
-			.with_field(ATTACHED_TO, links("std.attachments"))
-			.with_field(IN_FOLDER, in_folder())
-			.with_field(
-				IN_TREE,
-				FieldDef::new(ValueKind::Reference)
-					.with_reverse(FieldName::from_static("std.tree-contents")),
-			)
-			.with_field(TREE_PATH, code())
-			.with_field(EXECUTABLE, FieldDef::new(ValueKind::Boolean))
-			.with_field(
-				COMMITTED_IN,
-				FieldDef::new(ValueKind::Reference)
-					.with_reverse(FieldName::from_static("std.recorded")),
-			),
+		imported_type(),
+		secret_file_type(),
 	];
 	let types: Vec<TypeDef> = books
 		.into_iter()
@@ -872,6 +864,48 @@ fn tree_types() -> [TypeDef; 5] {
 	]
 }
 
+/// The type of a secret file.
+fn secret_file_type() -> TypeDef {
+	let name = || FieldDef::new(ValueKind::Name);
+	let code = || FieldDef::new(ValueKind::Text).code();
+	let links = |reverse: &'static str| {
+		FieldDef::new(ValueKind::Reference)
+			.many()
+			.with_reverse(FieldName::from_static(reverse))
+	};
+	let integer = || FieldDef::new(ValueKind::Integer);
+	let in_folder = || links("std.folder-contents").search_through();
+	// Version 2 added a tree's files' fields, for the secret files of trees (the technical
+	// design's section on secrets in trees).
+	TypeDef::new(SECRET_FILE, 2)
+		.with_field(fields::NAME, name())
+		.with_field(SECRET_CONTENT, FieldDef::new(ValueKind::Blob).secret())
+		.with_field(MEDIA_TYPE, code())
+		.with_field(SIZE, integer())
+		.with_field(ATTACHED_TO, links("std.attachments"))
+		.with_field(IN_FOLDER, in_folder())
+		.with_field(
+			IN_TREE,
+			FieldDef::new(ValueKind::Reference)
+				.with_reverse(FieldName::from_static("std.tree-contents")),
+		)
+		.with_field(TREE_PATH, code())
+		.with_field(EXECUTABLE, FieldDef::new(ValueKind::Boolean))
+		.with_field(
+			COMMITTED_IN,
+			FieldDef::new(ValueKind::Reference)
+				.with_reverse(FieldName::from_static("std.recorded")),
+		)
+}
+
+/// The type of what an importer brought from another app, beside what it is.
+fn imported_type() -> TypeDef {
+	let code = || FieldDef::new(ValueKind::Text).code();
+	TypeDef::new(IMPORTED, 1)
+		.with_field(IMPORTED_BY, code())
+		.with_field(IMPORTED_ID, code())
+}
+
 /// The types of trees, then of plugins.
 fn trees_and_plugins() -> impl Iterator<Item = TypeDef> {
 	tree_types().into_iter().chain(plugin_types())
@@ -899,7 +933,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 160] = [
+const LABELS: [(&str, &str); 163] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -987,6 +1021,9 @@ const LABELS: [(&str, &str); 160] = [
 	("std.crop", "Crop"),
 	("std.login", "Login"),
 	("std.folder", "Folder"),
+	("std.imported", "Imported"),
+	("std.imported-by", "Imported by"),
+	("std.imported-id", "ID in the other app"),
 	("std.secret-file", "Secret file"),
 	("std.author", "Author"),
 	("std.published", "Published"),

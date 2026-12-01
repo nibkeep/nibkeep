@@ -138,6 +138,9 @@ space ea06efa2-9411-4717-9331-af8b702456d6 Personal: 12 entities, 34 changes
     std.git-upstream Text, one, labels en "Upstream"
     std.in-tree Reference, one, labels en "In tree"
     std.tree-path Text, one, labels en "Path in tree"
+  type std.imported 1, labels en "Imported"
+    std.imported-by Text, one, labels en "Imported by"
+    std.imported-id Text, one, labels en "ID in the other app"
   type std.login 1, labels en "Login"
     org.nibkeep.name Name, one, labels en "Name"
     std.in-folder Reference, many, labels en "Folder"
@@ -286,7 +289,7 @@ space ea06efa2-9411-4717-9331-af8b702456d6 Personal: 12 entities, 34 changes
     std.longitude Decimal, one, labels en "Longitude"
     std.taken Date, one, labels en "Taken"
     std.width Integer, one, labels en "Width"
-  defined by 32 types and 251 fields
+  defined by 33 types and 253 fields
   entity fc2cdf16-ef6f-4c3a-90a1-eb3b2533f101 "A Wizard of Earthsea": local.book
     local.price decimal 12.50 (a573b5c8-1702-45b8-b46a-0357dd856a21)
     local.shelf "hall" [2026-10-12T09:23:00Z] (d8141fdd-8e9a-400f-b88e-a4b467b6cdf9)
