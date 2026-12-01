@@ -1,6 +1,6 @@
-//! Of WASI, a plugin has the clocks' readings, random numbers and an empty environment, under
-//! whichever release of WASI 0.2 it imports; it starts though it imports files, the network,
-//! the standard streams or waiting, and stops if it calls them.
+//! Of WASI, a plugin has the clocks' readings, random numbers, an empty environment and no
+//! folders, under whichever release of WASI 0.2 it imports; it starts though it imports
+//! files, the network, the standard streams or waiting, and stops if it calls them.
 
 use nibkeep_plugins::{Error, Stop};
 
@@ -103,6 +103,39 @@ const IN_MEMORY: &str = r#"(component
 	(func (export "arguments") (result u32) (canon lift (core func $i "arguments")))
 	(func (export "seconds") (result u64) (canon lift (core func $i "seconds"))))"#;
 
+/// A plugin that asks WASI for the folders it may open files in, as wasi-libc does before it
+/// opens a file: it gives back how many it got.
+const FOLDERS: &str = r#"(component $plugin
+	(import "wasi:filesystem/types@0.2.12" (instance $types
+		(export "descriptor" (type (sub resource)))))
+	(alias export $types "descriptor" (type $descriptor))
+	(import "wasi:filesystem/preopens@0.2.12" (instance $preopens
+		(alias outer $plugin $descriptor (type $outer))
+		(export "descriptor" (type $folder (eq $outer)))
+		(export "get-directories" (func (result (list (tuple (own $folder) string)))))))
+	(core module $memory
+		(memory (export "memory") 1)
+		(func (export "realloc") (param i32 i32 i32 i32) (result i32)
+			i32.const 1024))
+	(core instance $memory_instance (instantiate $memory))
+	(alias core export $memory_instance "memory" (core memory $mem))
+	(alias core export $memory_instance "realloc" (core func $realloc))
+	(alias export $preopens "get-directories" (func $folders))
+	(core func $folders_core (canon lower (func $folders) (memory $mem) (realloc $realloc)))
+	(core module $m
+		(import "memory" "memory" (memory 1))
+		(import "wasi" "folders" (func $folders (param i32)))
+		(func (export "folders") (result i32)
+			i32.const 0
+			call $folders
+			i32.const 4
+			i32.load))
+	(core instance $wasi (export "folders" (func $folders_core)))
+	(core instance $i (instantiate $m
+		(with "memory" (instance $memory_instance))
+		(with "wasi" (instance $wasi))))
+	(func (export "folders") (result u32) (canon lift (core func $i "folders"))))"#;
+
 /// A plugin that imports `interface` of WASI, with a function `name` that it calls.
 ///
 /// The function's type is simpler than WASI's own: had the host given the plugin that
@@ -155,6 +188,16 @@ fn imports_a_plugin_gets_random_bytes_the_time_of_day_and_no_arguments() {
 }
 
 #[test]
+fn imports_a_plugin_has_no_folders_to_open_files_in() {
+	for execution in EXECUTIONS {
+		let host = host(execution);
+		let mut running = start(&host, FOLDERS, LIMITS).expect("started");
+		let (folders,): (u32,) = call(&mut running, "folders", ()).expect("folders");
+		assert_eq!(folders, 0, "{execution:?}");
+	}
+}
+
+#[test]
 fn imports_a_plugin_that_asks_for_more_random_bytes_than_it_may_hold_is_stopped() {
 	for execution in EXECUTIONS {
 		let host = host(execution);
@@ -170,7 +213,6 @@ fn imports_a_plugin_that_asks_for_more_random_bytes_than_it_may_hold_is_stopped(
 #[test]
 fn imports_a_plugin_that_reaches_for_files_the_network_streams_or_waiting_is_stopped() {
 	let reaching = [
-		("wasi:filesystem/preopens@0.2.12", "get-directories"),
 		("wasi:filesystem/types@0.2.12", "filesystem-error-code"),
 		("wasi:sockets/instance-network@0.2.12", "instance-network"),
 		("wasi:sockets/tcp-create-socket@0.2.12", "create-tcp-socket"),

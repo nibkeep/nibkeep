@@ -1,7 +1,9 @@
 //! What a plugin has of WASI, written by the host itself: reading the clocks, random numbers,
-//! and an empty environment, which a plugin's standard library reaches for. Everything else
-//! of WASI is a trap ([`crate::Host::prepare`]): the file system, sockets, the standard
-//! streams, exiting, and waiting on a clock, whose wait no deadline would cut short.
+//! an empty environment, and no folders, which a plugin's standard library reaches for, as
+//! wasi-libc asks for the folders it may open files in before it opens one. Everything else
+//! of WASI is a trap ([`crate::Host::prepare`]): the rest of the file system, sockets, the
+//! standard streams, exiting, and waiting on a clock, whose wait no deadline would cut
+//! short.
 //!
 //! Each interface is defined under the very name the plugin imports, version and all, so
 //! that a plugin built for any release of WASI 0.2 has it: Wasmtime's linker would match
@@ -12,7 +14,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
 use wasmtime::StoreContextMut;
-use wasmtime::component::{ComponentType, Linker, LinkerInstance, Lower};
+use wasmtime::component::{ComponentType, Linker, LinkerInstance, Lower, Resource};
 
 use crate::{OverCeiling, State};
 
@@ -70,6 +72,7 @@ pub(crate) fn define<T: 'static>(
 		"wasi:random/insecure" => insecure,
 		"wasi:random/insecure-seed" => insecure_seed,
 		"wasi:cli/environment" => environment,
+		"wasi:filesystem/preopens" => preopens,
 		_ => return Ok(()),
 	};
 	add(&mut linker.instance(import)?)
@@ -135,4 +138,12 @@ fn environment<T: 'static>(instance: &mut LinkerInstance<'_, State<T>>) -> wasmt
 	})?;
 	instance.func_wrap("get-arguments", |_, (): ()| Ok((Vec::<String>::new(),)))?;
 	instance.func_wrap("initial-cwd", |_, (): ()| Ok((None::<String>,)))
+}
+
+/// No folders, so a plugin opens no file. A folder would be a resource of WASI's file system,
+/// whose type the traps of [`crate::Host::prepare`] define as the host's `()`.
+fn preopens<T: 'static>(instance: &mut LinkerInstance<'_, State<T>>) -> wasmtime::Result<()> {
+	instance.func_wrap("get-directories", |_, (): ()| {
+		Ok((Vec::<(Resource<()>, String)>::new(),))
+	})
 }

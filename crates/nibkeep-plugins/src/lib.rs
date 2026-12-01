@@ -6,8 +6,8 @@
 //!   Pulley's bytecode too, so a host compiles every plugin it runs itself;
 //! - with a deadline on every call and a ceiling on its memory ([`Limits`]), which stop it
 //!   ([`Stop`]), after which it answers no more;
-//! - with clocks and random numbers of WASI, and neither files, nor the network, nor
-//!   anything else that the app does not give it;
+//! - with clocks and random numbers of WASI, no folders, and neither files, nor the
+//!   network, nor anything else that the app does not give it;
 //! - for a plugin that reads secrets, in memory of the host's own, which is overwritten as
 //!   the plugin stops ([`Options::wipe_memory`]), and in a process of its own, a helper, which
 //!   is gone once it has answered ([`helper`]).
@@ -331,10 +331,10 @@ impl Host {
 	}
 
 	/// Prepares `plugin` to start with `linker`'s functions, once for any number of starts,
-	/// and with what a plugin has of WASI: reading the clocks, random numbers, and an empty
-	/// environment. Every other function the plugin imports and the linker lacks, such as
-	/// WASI's files, sockets and standard streams, becomes a trap, which stops the plugin if
-	/// it calls it.
+	/// and with what a plugin has of WASI: reading the clocks, random numbers, an empty
+	/// environment, and no folders to open files in. Every other function the plugin imports
+	/// and the linker lacks, such as WASI's files, sockets and standard streams, becomes a
+	/// trap, which stops the plugin if it calls it.
 	///
 	/// # Errors
 	///
