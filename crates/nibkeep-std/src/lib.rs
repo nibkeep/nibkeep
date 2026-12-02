@@ -378,6 +378,35 @@ pub const PASSWORD: FieldName = FieldName::from_static("std.password");
 /// `totp` link. Secret.
 pub const ONE_TIME_CODE: FieldName = FieldName::from_static("std.one-time-code");
 
+/// The email address an account knows its holder by, as a code.
+pub const EMAIL: FieldName = FieldName::from_static("std.email");
+
+/// The phone number an account knows its holder by, as a code.
+pub const PHONE: FieldName = FieldName::from_static("std.phone");
+
+/// An account's ID at its service, beside the user name, such as a customer number, as a
+/// code.
+pub const USER_ID: FieldName = FieldName::from_static("std.user-id");
+
+/// A payment card, such as a credit or debit card: its number, the name on it, the month it
+/// is valid until, and its codes. What pays with it is secret.
+pub const PAYMENT_CARD: TypeName = TypeName::from_static("std.payment-card");
+
+/// The number on a payment card: secret, and a code.
+pub const CARD_NUMBER: FieldName = FieldName::from_static("std.card-number");
+
+/// The name on a payment card, as text.
+pub const CARDHOLDER: FieldName = FieldName::from_static("std.cardholder");
+
+/// The month a payment card is valid until, as a date, such as `2027-05`.
+pub const VALID_UNTIL: FieldName = FieldName::from_static("std.valid-until");
+
+/// The security code of a payment card, printed on its back: secret, and a code.
+pub const SECURITY_CODE: FieldName = FieldName::from_static("std.security-code");
+
+/// The PIN of a payment card: secret, and a code.
+pub const PIN: FieldName = FieldName::from_static("std.pin");
+
 /// The recovery codes of a login, each a value: secret.
 pub const RECOVERY_CODE: FieldName = FieldName::from_static("std.recovery-code");
 
@@ -517,12 +546,12 @@ pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space")
 
 /// The standard types, as a space installs them.
 #[must_use]
-pub fn types() -> [TypeDef; 31] {
+pub fn types() -> [TypeDef; 32] {
 	TYPES.clone()
 }
 
 /// The standard types, built once.
-static TYPES: LazyLock<[TypeDef; 31]> = LazyLock::new(build);
+static TYPES: LazyLock<[TypeDef; 32]> = LazyLock::new(build);
 
 /// The fields that the standard types make secret, found once.
 static SECRET: LazyLock<Vec<FieldName>> = LazyLock::new(|| {
@@ -646,7 +675,7 @@ fn thumbnail() -> TypeDef {
 }
 
 /// Builds the standard types.
-fn build() -> [TypeDef; 31] {
+fn build() -> [TypeDef; 32] {
 	let name = || FieldDef::new(ValueKind::Name);
 	let links = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference)
@@ -710,13 +739,26 @@ fn build() -> [TypeDef; 31] {
 			.with_field(PORTRAYAL_KIND, FieldDef::new(ValueKind::Text)),
 	];
 	let others = [
-		TypeDef::new(LOGIN, 1)
+		// Version 2 added the email, phone number and user ID an account knows its holder by.
+		TypeDef::new(LOGIN, 2)
 			.with_field(fields::NAME, name())
 			.with_field(WEBSITE, code().many())
 			.with_field(USERNAME, code())
+			.with_field(USER_ID, code())
+			.with_field(EMAIL, code())
+			.with_field(PHONE, code())
 			.with_field(PASSWORD, secret().code())
 			.with_field(ONE_TIME_CODE, secret().code())
 			.with_field(RECOVERY_CODE, secret().code().many())
+			.with_field(SECRET_NOTES, secret())
+			.with_field(IN_FOLDER, in_folder()),
+		TypeDef::new(PAYMENT_CARD, 1)
+			.with_field(fields::NAME, name())
+			.with_field(CARD_NUMBER, secret().code())
+			.with_field(CARDHOLDER, text())
+			.with_field(VALID_UNTIL, FieldDef::new(ValueKind::Date))
+			.with_field(SECURITY_CODE, secret().code())
+			.with_field(PIN, secret().code())
 			.with_field(SECRET_NOTES, secret())
 			.with_field(IN_FOLDER, in_folder()),
 		TypeDef::new(FOLDER, 1)
@@ -933,7 +975,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 163] = [
+const LABELS: [(&str, &str); 172] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1020,6 +1062,7 @@ const LABELS: [(&str, &str); 163] = [
 	("std.edits", "Edits"),
 	("std.crop", "Crop"),
 	("std.login", "Login"),
+	("std.payment-card", "Payment card"),
 	("std.folder", "Folder"),
 	("std.imported", "Imported"),
 	("std.imported-by", "Imported by"),
@@ -1063,6 +1106,14 @@ const LABELS: [(&str, &str); 163] = [
 	("std.checked-out-on", "Checked out on"),
 	("std.website", "Web site"),
 	("std.username", "User name"),
+	("std.user-id", "User ID"),
+	("std.email", "Email"),
+	("std.phone", "Phone number"),
+	("std.card-number", "Card number"),
+	("std.cardholder", "Name on card"),
+	("std.valid-until", "Valid until"),
+	("std.security-code", "Security code"),
+	("std.pin", "PIN"),
 	("std.password", "Password"),
 	("std.one-time-code", "One-time codes"),
 	("std.recovery-code", "Recovery codes"),

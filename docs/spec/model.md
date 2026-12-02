@@ -350,6 +350,8 @@ A thumbnail belongs to a content, not to a file, so files with the same content 
 
 **Plugin approvals.** A person's approval of a plugin (`std.plugin-approval`) pins one package of it, a blob in `std.package`, with the plugin's app, ID, author's key, name and version, and the spaces it is granted ([Plugins](plugins.md#3-approvals)).
 
+**Logins and payment cards.** A login (`std.login`) is an account at a service: its sites, user name, user ID, email and phone number are codes that a search finds without the secrets, and its password, one-time codes, recovery codes and secret notes are secret. A payment card (`std.payment-card`) has its number, security code and PIN as secret codes, the name on it as text, and the month it is valid until as a date (`std.valid-until`), such as `2027-05`.
+
 **Imported records.** A record or a folder that an importer brought from another app, such as a login from another password manager, is also `std.imported`: it keeps the importer's ID (`std.imported-by`) and its own ID in the other app (`std.imported-id`), both codes, so that importing again finds it and updates it rather than adding it twice.
 
 **Secret files.** A secret file (`std.secret-file`) holds its content in a secret field, `std.secret-content`. It refers to the records it belongs to through `std.attached-to`, whose reverse name is `std.attachments` ([technical design](../Technical-design.md#95-secret-files)). NibKeep records neither where it was found nor its plain copies: it has no origins and no checkouts. A tree's secret file is the exception (below).

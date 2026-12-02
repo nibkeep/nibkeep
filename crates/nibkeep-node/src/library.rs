@@ -3309,6 +3309,20 @@ mod tests {
 		);
 	}
 
+	/// The vocabulary's secret fields that logins have.
+	fn secret_fields_of_logins() -> Vec<FieldName> {
+		let types = nibkeep_std::types();
+		let login = types
+			.iter()
+			.find(|definition| *definition.name() == nibkeep_std::LOGIN)
+			.expect("logins");
+		nibkeep_std::secret_fields()
+			.iter()
+			.filter(|field| login.field(field).is_some())
+			.cloned()
+			.collect()
+	}
+
 	#[test]
 	fn a_space_made_before_the_vocabulary_had_secrets_keeps_them_secret_and_marks_them() {
 		let mut rng = TestRng::new("vocabulary secret");
@@ -3395,9 +3409,7 @@ mod tests {
 				&mut rng,
 			)
 			.expect("creates");
-		// Of logins, every one but the content of secret files.
-		let mut of_logins = vocabulary.to_vec();
-		of_logins.retain(|field| *field != nibkeep_std::SECRET_CONTENT);
+		let of_logins = secret_fields_of_logins();
 		assert_eq!(
 			library
 				.secret_fields_of(personal, &[nibkeep_std::LOGIN])

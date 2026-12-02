@@ -90,9 +90,10 @@ std.folder                    3 fields   Folder
 std.game                      16 fields  Game
 std.git-repository            8 fields   Git repository
 std.imported                  2 fields   Imported
-std.login                     8 fields   Login
+std.login                     11 fields  Login
 std.organization              5 fields   Organization
 std.origin                    10 fields  Where it was found
+std.payment-card              8 fields   Payment card
 std.pen-name                  2 fields   Pen name
 std.person                    13 fields  Person
 std.photo                     8 fields   Photo
@@ -143,7 +144,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(44));
+	assert_eq!(listed.as_array().map(Vec::len), Some(45));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");
@@ -330,13 +331,16 @@ fn types_and_fields_are_shown_with_their_labels() {
 	assert_eq!(
 		test.nib(&["type", "show", "std.login"]).expect("shows"),
 		"\
-std.login (Login), version 1
+std.login (Login), version 2
   org.nibkeep.name   name                                                            Name
+  std.email          text, code                                                      Email
   std.in-folder      reference, many, searched through, reverse std.folder-contents  Folder
   std.one-time-code  text, secret, code                                              One-time codes
   std.password       text, secret, code                                              Password
+  std.phone          text, code                                                      Phone number
   std.recovery-code  text, many, secret, code                                        Recovery codes
   std.secret-notes   text, secret                                                    Secret notes
+  std.user-id        text, code                                                      User ID
   std.username       text, code                                                      User name
   std.website        text, many, code                                                Web site
 "
@@ -344,6 +348,6 @@ std.login (Login), version 1
 	let shown = test.json(&["type", "show", "std.login"]);
 	assert_eq!(shown["label"], "Login");
 	assert_eq!(shown["labels"], json!({ "en": "Login" }));
-	assert_eq!(shown["fields"][3]["name"], "std.password");
-	assert_eq!(shown["fields"][3]["label"], "Password");
+	assert_eq!(shown["fields"][4]["name"], "std.password");
+	assert_eq!(shown["fields"][4]["label"], "Password");
 }

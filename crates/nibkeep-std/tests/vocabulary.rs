@@ -123,8 +123,21 @@ fn a_login_keeps_what_signs_in_secret_and_what_finds_it_searchable() {
 	] {
 		assert!(field(secret.clone()).is_secret(), "{secret}");
 	}
-	for searchable in [fields::NAME, nibkeep_std::WEBSITE, nibkeep_std::USERNAME] {
+	for searchable in [
+		fields::NAME,
+		nibkeep_std::WEBSITE,
+		nibkeep_std::USERNAME,
+		nibkeep_std::USER_ID,
+		nibkeep_std::EMAIL,
+		nibkeep_std::PHONE,
+	] {
 		assert!(!field(searchable.clone()).is_secret(), "{searchable}");
+		// Each but the name is a code, found whole.
+		assert_eq!(
+			field(searchable.clone()).is_code(),
+			searchable != fields::NAME,
+			"{searchable}"
+		);
 	}
 	assert!(field(nibkeep_std::WEBSITE).is_code());
 	assert_eq!(
@@ -149,13 +162,36 @@ fn a_login_keeps_what_signs_in_secret_and_what_finds_it_searchable() {
 	assert_eq!(
 		secret,
 		[
+			"std.card-number",
 			"std.one-time-code",
 			"std.password",
+			"std.pin",
 			"std.recovery-code",
 			"std.secret-content",
-			"std.secret-notes"
+			"std.secret-notes",
+			"std.security-code"
 		]
 	);
+}
+
+#[test]
+fn a_payment_card_keeps_what_pays_secret_and_its_month_as_a_date() {
+	let types = nibkeep_std::types();
+	let card = types
+		.iter()
+		.find(|definition| *definition.name() == nibkeep_std::PAYMENT_CARD)
+		.expect("a type of payment cards");
+	let field = |name| card.field(&name).cloned().expect("listed");
+	for secret in [
+		nibkeep_std::CARD_NUMBER,
+		nibkeep_std::SECURITY_CODE,
+		nibkeep_std::PIN,
+	] {
+		assert!(field(secret.clone()).is_secret(), "{secret}");
+		assert!(field(secret.clone()).is_code(), "{secret}");
+	}
+	assert!(!field(nibkeep_std::CARDHOLDER).is_secret());
+	assert_eq!(field(nibkeep_std::VALID_UNTIL).kind(), ValueKind::Date);
 }
 
 #[test]
