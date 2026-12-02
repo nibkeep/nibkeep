@@ -407,6 +407,18 @@ pub const SECURITY_CODE: FieldName = FieldName::from_static("std.security-code")
 /// The PIN of a payment card: secret, and a code.
 pub const PIN: FieldName = FieldName::from_static("std.pin");
 
+/// A Wi-Fi network: the name it goes by, and the password that joins it, which is secret.
+pub const WIFI_NETWORK: TypeName = TypeName::from_static("std.wifi-network");
+
+/// The name a Wi-Fi network goes by, its SSID, as a code.
+pub const NETWORK_NAME: FieldName = FieldName::from_static("std.network-name");
+
+/// A postal address, as text, such as the one an account or a card's bills go to.
+pub const ADDRESS: FieldName = FieldName::from_static("std.address");
+
+/// Notes on a record that need no secrets to be read, as text, beside its secret notes.
+pub const NOTES: FieldName = FieldName::from_static("std.notes");
+
 /// The recovery codes of a login, each a value: secret.
 pub const RECOVERY_CODE: FieldName = FieldName::from_static("std.recovery-code");
 
@@ -546,12 +558,12 @@ pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space")
 
 /// The standard types, as a space installs them.
 #[must_use]
-pub fn types() -> [TypeDef; 32] {
+pub fn types() -> [TypeDef; 33] {
 	TYPES.clone()
 }
 
 /// The standard types, built once.
-static TYPES: LazyLock<[TypeDef; 32]> = LazyLock::new(build);
+static TYPES: LazyLock<[TypeDef; 33]> = LazyLock::new(build);
 
 /// The fields that the standard types make secret, found once.
 static SECRET: LazyLock<Vec<FieldName>> = LazyLock::new(|| {
@@ -674,8 +686,58 @@ fn thumbnail() -> TypeDef {
 		.with_field(PICTURE_HASH, integer())
 }
 
+/// What signs in, pays or joins, with its secrets: logins, payment cards and Wi-Fi networks.
+fn accounts() -> [TypeDef; 3] {
+	let name = || FieldDef::new(ValueKind::Name);
+	let text = || FieldDef::new(ValueKind::Text);
+	let code = || FieldDef::new(ValueKind::Text).code();
+	let secret = || FieldDef::new(ValueKind::Text).secret();
+	let in_folder = || {
+		FieldDef::new(ValueKind::Reference)
+			.many()
+			.with_reverse(FieldName::from_static("std.folder-contents"))
+			.search_through()
+	};
+	[
+		// Version 2 added the email, phone number and user ID an account knows its holder by,
+		// its address, and notes that are no secret.
+		TypeDef::new(LOGIN, 2)
+			.with_field(fields::NAME, name())
+			.with_field(WEBSITE, code().many())
+			.with_field(USERNAME, code())
+			.with_field(USER_ID, code())
+			.with_field(EMAIL, code())
+			.with_field(PHONE, code())
+			.with_field(PASSWORD, secret().code())
+			.with_field(ONE_TIME_CODE, secret().code())
+			.with_field(RECOVERY_CODE, secret().code().many())
+			.with_field(SECRET_NOTES, secret())
+			.with_field(NOTES, text())
+			.with_field(ADDRESS, text())
+			.with_field(IN_FOLDER, in_folder()),
+		TypeDef::new(PAYMENT_CARD, 1)
+			.with_field(fields::NAME, name())
+			.with_field(CARD_NUMBER, secret().code())
+			.with_field(CARDHOLDER, text())
+			.with_field(VALID_UNTIL, FieldDef::new(ValueKind::Date))
+			.with_field(SECURITY_CODE, secret().code())
+			.with_field(PIN, secret().code())
+			.with_field(SECRET_NOTES, secret())
+			.with_field(NOTES, text())
+			.with_field(ADDRESS, text())
+			.with_field(IN_FOLDER, in_folder()),
+		TypeDef::new(WIFI_NETWORK, 1)
+			.with_field(fields::NAME, name())
+			.with_field(NETWORK_NAME, code())
+			.with_field(PASSWORD, secret().code())
+			.with_field(SECRET_NOTES, secret())
+			.with_field(NOTES, text())
+			.with_field(IN_FOLDER, in_folder()),
+	]
+}
+
 /// Builds the standard types.
-fn build() -> [TypeDef; 32] {
+fn build() -> [TypeDef; 33] {
 	let name = || FieldDef::new(ValueKind::Name);
 	let links = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference)
@@ -685,7 +747,6 @@ fn build() -> [TypeDef; 32] {
 	let role = || FieldDef::new(ValueKind::Reference).role();
 	let text = || FieldDef::new(ValueKind::Text);
 	let code = || FieldDef::new(ValueKind::Text).code();
-	let secret = || FieldDef::new(ValueKind::Text).secret();
 	let integer = || FieldDef::new(ValueKind::Integer);
 	let in_folder = || links("std.folder-contents").search_through();
 	let date = || FieldDef::new(ValueKind::Date);
@@ -739,28 +800,6 @@ fn build() -> [TypeDef; 32] {
 			.with_field(PORTRAYAL_KIND, FieldDef::new(ValueKind::Text)),
 	];
 	let others = [
-		// Version 2 added the email, phone number and user ID an account knows its holder by.
-		TypeDef::new(LOGIN, 2)
-			.with_field(fields::NAME, name())
-			.with_field(WEBSITE, code().many())
-			.with_field(USERNAME, code())
-			.with_field(USER_ID, code())
-			.with_field(EMAIL, code())
-			.with_field(PHONE, code())
-			.with_field(PASSWORD, secret().code())
-			.with_field(ONE_TIME_CODE, secret().code())
-			.with_field(RECOVERY_CODE, secret().code().many())
-			.with_field(SECRET_NOTES, secret())
-			.with_field(IN_FOLDER, in_folder()),
-		TypeDef::new(PAYMENT_CARD, 1)
-			.with_field(fields::NAME, name())
-			.with_field(CARD_NUMBER, secret().code())
-			.with_field(CARDHOLDER, text())
-			.with_field(VALID_UNTIL, FieldDef::new(ValueKind::Date))
-			.with_field(SECURITY_CODE, secret().code())
-			.with_field(PIN, secret().code())
-			.with_field(SECRET_NOTES, secret())
-			.with_field(IN_FOLDER, in_folder()),
 		TypeDef::new(FOLDER, 1)
 			.with_field(fields::NAME, name())
 			.with_field(DESCRIPTION, text())
@@ -772,6 +811,7 @@ fn build() -> [TypeDef; 32] {
 		.into_iter()
 		.chain(works())
 		.chain(file_types())
+		.chain(accounts())
 		.chain(others)
 		.chain(trees_and_plugins())
 		.map(|definition| labelled(&definition))
@@ -975,7 +1015,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 172] = [
+const LABELS: [(&str, &str); 176] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1063,6 +1103,7 @@ const LABELS: [(&str, &str); 172] = [
 	("std.crop", "Crop"),
 	("std.login", "Login"),
 	("std.payment-card", "Payment card"),
+	("std.wifi-network", "Wi-Fi network"),
 	("std.folder", "Folder"),
 	("std.imported", "Imported"),
 	("std.imported-by", "Imported by"),
@@ -1114,6 +1155,9 @@ const LABELS: [(&str, &str); 172] = [
 	("std.valid-until", "Valid until"),
 	("std.security-code", "Security code"),
 	("std.pin", "PIN"),
+	("std.network-name", "Network name"),
+	("std.address", "Address"),
+	("std.notes", "Notes"),
 	("std.password", "Password"),
 	("std.one-time-code", "One-time codes"),
 	("std.recovery-code", "Recovery codes"),

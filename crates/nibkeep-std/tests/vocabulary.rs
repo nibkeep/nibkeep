@@ -195,6 +195,39 @@ fn a_payment_card_keeps_what_pays_secret_and_its_month_as_a_date() {
 }
 
 #[test]
+fn a_wi_fi_network_keeps_its_password_secret_and_its_name_searchable() {
+	let types = nibkeep_std::types();
+	let network = types
+		.iter()
+		.find(|definition| *definition.name() == nibkeep_std::WIFI_NETWORK)
+		.expect("a type of Wi-Fi networks");
+	let field = |name| network.field(&name).cloned().expect("listed");
+	assert!(field(nibkeep_std::PASSWORD).is_secret());
+	assert!(field(nibkeep_std::PASSWORD).is_code());
+	assert!(!field(nibkeep_std::NETWORK_NAME).is_secret());
+	assert!(field(nibkeep_std::NETWORK_NAME).is_code());
+	// Notes and an address are text in the open, wherever they are listed.
+	for listing in [
+		nibkeep_std::LOGIN,
+		nibkeep_std::PAYMENT_CARD,
+		nibkeep_std::WIFI_NETWORK,
+	] {
+		let definition = types
+			.iter()
+			.find(|definition| *definition.name() == listing)
+			.expect("listed");
+		let notes = definition.field(&nibkeep_std::NOTES).expect("notes");
+		assert!(!notes.is_secret(), "{listing}");
+		assert_eq!(notes.kind(), ValueKind::Text);
+		if listing != nibkeep_std::WIFI_NETWORK {
+			let address = definition.field(&nibkeep_std::ADDRESS).expect("an address");
+			assert!(!address.is_secret(), "{listing}");
+			assert_eq!(address.kind(), ValueKind::Text);
+		}
+	}
+}
+
+#[test]
 fn a_secret_file_keeps_its_content_secret_and_what_finds_it_searchable() {
 	let types = nibkeep_std::types();
 	let secret_file = types
