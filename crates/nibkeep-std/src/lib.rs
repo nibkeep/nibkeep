@@ -443,6 +443,11 @@ pub const IMPORTED_BY: FieldName = FieldName::from_static("std.imported-by");
 /// A record's ID in the app it was imported from, as its importer gives it. A code.
 pub const IMPORTED_ID: FieldName = FieldName::from_static("std.imported-id");
 
+/// The fields that the last import of a record wrote, by their names, each a code: importing
+/// again makes them what the file says, clearing those it no longer has, and leaves the
+/// fields a person added.
+pub const IMPORTED_FIELDS: FieldName = FieldName::from_static("std.imported-fields");
+
 /// A secret file: content that only the replicas holding the secrets read, such as the scan
 /// of a passport, attached to the records it belongs to or a record of its own. NibKeep keeps
 /// it sealed in the store, and records neither where it was found nor its plain copies, so it
@@ -983,9 +988,11 @@ fn secret_file_type() -> TypeDef {
 /// The type of what an importer brought from another app, beside what it is.
 fn imported_type() -> TypeDef {
 	let code = || FieldDef::new(ValueKind::Text).code();
-	TypeDef::new(IMPORTED, 1)
+	// Version 2 added the fields that the last import wrote.
+	TypeDef::new(IMPORTED, 2)
 		.with_field(IMPORTED_BY, code())
 		.with_field(IMPORTED_ID, code())
+		.with_field(IMPORTED_FIELDS, code().many())
 }
 
 /// The types of trees, then of plugins.
@@ -1015,7 +1022,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 176] = [
+const LABELS: [(&str, &str); 177] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1108,6 +1115,7 @@ const LABELS: [(&str, &str); 176] = [
 	("std.imported", "Imported"),
 	("std.imported-by", "Imported by"),
 	("std.imported-id", "ID in the other app"),
+	("std.imported-fields", "Fields imported"),
 	("std.secret-file", "Secret file"),
 	("std.author", "Author"),
 	("std.published", "Published"),

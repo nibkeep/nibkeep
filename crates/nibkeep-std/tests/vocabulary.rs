@@ -228,6 +228,31 @@ fn a_wi_fi_network_keeps_its_password_secret_and_its_name_searchable() {
 }
 
 #[test]
+fn an_imported_record_keeps_its_ids_and_the_fields_its_import_wrote_as_codes() {
+	let types = nibkeep_std::types();
+	let imported = types
+		.iter()
+		.find(|definition| *definition.name() == nibkeep_std::IMPORTED)
+		.expect("a type of imported records");
+	assert_eq!(imported.version(), 2);
+	for name in [
+		nibkeep_std::IMPORTED_BY,
+		nibkeep_std::IMPORTED_ID,
+		nibkeep_std::IMPORTED_FIELDS,
+	] {
+		let field = imported.field(&name).expect("listed");
+		assert!(field.is_code() && !field.is_secret(), "{name}");
+	}
+	assert_eq!(
+		imported
+			.field(&nibkeep_std::IMPORTED_FIELDS)
+			.expect("listed")
+			.multiplicity(),
+		nibkeep_model::Multiplicity::Many
+	);
+}
+
+#[test]
 fn a_secret_file_keeps_its_content_secret_and_what_finds_it_searchable() {
 	let types = nibkeep_std::types();
 	let secret_file = types
