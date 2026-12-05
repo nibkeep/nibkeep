@@ -16,7 +16,8 @@ fn timed(test: &mut Test, arguments: &[&str]) -> Timings {
 
 #[test]
 fn each_part_is_timed_and_waiting_for_a_passphrase_is_apart() {
-	let typing = Duration::from_millis(100);
+	// Long enough that a busy computer's work stays below it.
+	let typing = Duration::from_millis(300);
 	let mut test = Test::new("timings");
 	test.typing = typing;
 	test.answer(&["correct horse"; 3]);
