@@ -61,6 +61,11 @@ pub struct Replica {
 	/// Whether it was revoked, every key of it: no replica sends it anything, and of its
 	/// changes only those that every replica which revoked it had count.
 	pub revoked: bool,
+	/// Whether, revoked, it could still revoke back the replicas that revoked it, which were
+	/// all added after it, and stay, as of two that revoke each other the one added first
+	/// does: a revocation from a replica added before it ends that
+	/// ([`Library::revoking_back`]). Never an AI agent's, whose revocations do not count.
+	pub may_revoke_back: bool,
 	/// Whether its record was deleted, which keeps it from nothing: only revoking does.
 	pub deleted: bool,
 	/// Whether it is an AI agent's, as the change that listed its key says.
@@ -102,6 +107,7 @@ impl Replica {
 			signing: Some(replica.signing),
 			this: false,
 			revoked: replica.revoked,
+			may_revoke_back: false,
 			deleted: false,
 			ai_agent: replica.ai_agent,
 			set_aside: 0,
@@ -159,9 +165,11 @@ impl Library {
 			let record = nibkeep_governance::replica(state, id)?;
 			let keys = roster.keys_of(id);
 			let mut revoked = true;
+			let mut may_revoke_back = false;
 			let mut ai_agent = false;
 			for key in keys {
 				revoked &= log.is_revoked(key, &personal.keys)?;
+				may_revoke_back |= log.may_revoke_back(key, &personal.keys)?;
 				ai_agent |= log.is_ai_agent(key, &personal.keys)?;
 			}
 			let device = record.as_ref().and_then(|record| record.device);
@@ -174,6 +182,7 @@ impl Library {
 				signing: keys.first().copied(),
 				this: id == self.info.replica,
 				revoked,
+				may_revoke_back: revoked && may_revoke_back && !ai_agent,
 				deleted: record.is_none_or(|record| record.deleted),
 				ai_agent,
 				set_aside: keys

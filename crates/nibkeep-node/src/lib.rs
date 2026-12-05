@@ -68,7 +68,7 @@ pub use library::purge::{Purge, PurgedCheckout};
 pub use library::recovering::{Recovered, RecoveredFrom, RecoveredSecrets, Recovering};
 pub use library::recovery::{RecoveryCheck, RecoveryCodeInfo, RecoveryKeys};
 pub use library::removal::{REMOVALS_AT_ONCE, Removals, Removed};
-pub use library::revocation::SetAside;
+pub use library::revocation::{RevokingBack, SetAside};
 pub use library::secret_files::AddedSecretFile;
 pub use library::secrets::SecretsState;
 pub use library::sources::{FileFrom, FoundElsewhere, Source, taken_of};

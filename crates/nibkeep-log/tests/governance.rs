@@ -469,6 +469,33 @@ fn a_revoked_replica_may_revoke_back_only_one_added_after_it() {
 }
 
 #[test]
+fn a_replica_was_added_before_those_listed_after_it() {
+	let mut space = Space::new("added before", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	space.sync(0, 1);
+	let [first, phone, tablet] = [0, 1, 2].map(|device| space.devices[device].key.verifying_key());
+	let added_before = |first, second| {
+		space.devices[1]
+			.log
+			.added_before(first, second, &space.keys)
+			.expect("reads")
+	};
+	// By when each was first listed: the one that started the space, the phone, the tablet.
+	// So a revocation of the tablet by the phone is final, and one of the phone by the tablet
+	// lasts until the phone revokes back.
+	assert!(added_before(&first, &phone));
+	assert!(added_before(&phone, &tablet));
+	assert!(added_before(&first, &tablet));
+	assert!(!added_before(&tablet, &phone));
+	assert!(!added_before(&phone, &first));
+	// None was added before itself.
+	assert!(!added_before(&phone, &phone));
+}
+
+#[test]
 fn an_accepted_change_counts_after_all() {
 	let mut space = Space::new("accepted", 2);
 	let listing = space.listing(1);

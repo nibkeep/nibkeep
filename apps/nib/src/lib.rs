@@ -1604,13 +1604,17 @@ pub enum DeviceCommand {
 	///
 	/// It revokes every copy of the library on the device, or one copy by its ID: no device
 	/// syncs with it any more, what it changed that this device does not have is set aside
-	/// for review, and the library gets a new key that it does not get. Revoking is final.
+	/// for review, and the library gets a new key that it does not get. Revoking cannot be
+	/// undone, and is final from a device added before the revoked one: one added before
+	/// this device could revoke this device back, and stay, which nib says, with the devices
+	/// to revoke it from as well. Where the revoked device held the secrets, they get a new
+	/// key at once: from the keystore, or after their passphrase, asked for at a terminal.
 	/// Without --yes, it says what it would revoke, and revokes nothing.
 	Revoke {
 		/// The device, by its name or ID, one copy of the library by its ID, or an AI
 		/// agent by its name, as nib device list shows them.
 		device: String,
-		/// Revokes for good, which cannot be undone.
+		/// Revokes, which cannot be undone.
 		#[arg(long)]
 		yes: bool,
 		/// Revokes too the recovery codes made on it, which it names: whoever has the device
@@ -2720,7 +2724,7 @@ pub enum CliError {
 	#[error("nib diff compares two revisions at most, then takes paths")]
 	DiffTakesTwoRevisions,
 	/// A revocation was not confirmed.
-	#[error("nothing was revoked; add --yes to revoke for good")]
+	#[error("nothing was revoked; add --yes to revoke")]
 	UnconfirmedRevoke,
 	/// A plugin's approval was not confirmed.
 	#[error("nothing was approved; add --yes to approve what it asks for")]
@@ -3739,6 +3743,7 @@ fn device_command<E: Environment>(
 			(device, *yes, *codes),
 			cli.json,
 			environment,
+			timings,
 			output,
 		),
 		DeviceCommand::Mark { .. } => mark_command(library, command, cli.json, environment, output),
@@ -3824,22 +3829,40 @@ fn mark_command<E: Environment>(
 }
 
 /// Runs `nib device revoke`: with `yes`, revokes a device's replicas, and with `codes` the
-/// recovery codes that they made; without it, says what it would revoke.
+/// recovery codes that they made; without it, says what it would revoke. Either way it says
+/// which of them could revoke this device back, and where revoking them is final; and once
+/// they are revoked, where they held the secrets, it unlocks those for their new key.
 fn revoke_command<E: Environment>(
 	library: &mut Library,
 	(device, yes, codes): (&str, bool, bool),
 	json: bool,
 	environment: &mut E,
+	timings: &mut Timings,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let mut replicas = library.to_revoke(device)?;
 	let ids: Vec<_> = replicas.iter().map(|replica| replica.id).collect();
+	// All that the name names, those revoked before too, which may still revoke back.
+	let named: Vec<_> = library
+		.replicas_named(device)?
+		.into_iter()
+		.map(|replica| replica.id)
+		.collect();
 	// The spaces that this device does not hold, where the devices that do revoke them: only
 	// named, so that a failure to read them never stops a revocation.
 	let out_of_reach = library.out_of_reach(&ids).unwrap_or_default();
 	// The recovery codes made on it, which it names, and revokes as asked.
 	let mut made = library.recovery_codes_made_by(&ids)?;
+	// Those that could revoke back once revoked from here, which is the same before the
+	// revocation and after it: found before, so that a failure revokes nothing.
+	let back = library.revoking_back(&named)?;
+	let could: Vec<_> = library
+		.replicas()?
+		.into_iter()
+		.filter(|replica| back.replicas.contains(&replica.id))
+		.collect();
 	let mut elsewhere = Vec::new();
+	let mut secrets_key = None;
 	if yes && !replicas.is_empty() {
 		let spaces = library.revoke(&ids, environment.now(), environment.rng())?;
 		elsewhere = spaces
@@ -3866,11 +3889,20 @@ fn revoke_command<E: Environment>(
 			.into_iter()
 			.filter(|replica| ids.contains(&replica.id))
 			.collect();
+		if replicas.iter().any(|replica| replica.given_secrets) {
+			secrets_key = new_secrets_key(library, json, environment, timings);
+		}
 	}
 	output::revoked(
 		&replicas,
 		(&made, codes),
-		(yes, &elsewhere),
+		&output::Revocation {
+			confirmed: yes,
+			elsewhere: &elsewhere,
+			could_revoke_back: &could,
+			final_from: &back.final_from,
+			secrets_key,
+		},
 		&out_of_reach,
 		json,
 		output,
@@ -3880,6 +3912,61 @@ fn revoke_command<E: Environment>(
 	} else {
 		Err(CliError::UnconfirmedRevoke)
 	}
+}
+
+/// After a revocation of a replica that held the secrets: unlocks them here, which gives
+/// them a new key that it does not get, and says what became of that. From the keystore
+/// without a word; after their passphrase only where a person can type it, at a terminal
+/// and without `json`, who may press Enter to leave it for later. `None` where no device
+/// that remains holds the secrets. The revocation is made by then, so that nothing here
+/// fails the command: the first device that unlocks the secrets makes the key otherwise.
+fn new_secrets_key<E: Environment>(
+	library: &mut Library,
+	json: bool,
+	environment: &mut E,
+	timings: &mut Timings,
+) -> Option<output::NewSecretsKey> {
+	match library.secrets_state() {
+		Ok(SecretsState::Here) => {}
+		Ok(SecretsState::NotSetUp) | Err(_) => return None,
+		Ok(_) => return Some(output::NewSecretsKey::WaitsElsewhere),
+	}
+	match library.secrets_protection() {
+		Ok(Some(Protection::Keystore { .. })) => {
+			let _ = unlock_secrets(library, false, environment, timings);
+		}
+		Ok(Some(Protection::Passphrase { .. })) if !json && environment.can_ask() => {
+			let prompt = "Revoked. Passphrase for secrets, to give them a new key now, or Enter \
+			              to do it later: ";
+			for _ in 0..CODE_TRIES {
+				let Ok(typed) = ask_once(environment, timings, prompt) else {
+					break;
+				};
+				if typed.is_empty() {
+					break;
+				}
+				match library.unlock_secrets(&Unlocker::Passphrase(&typed)) {
+					Ok(()) => {
+						let now = environment.now();
+						let _ = library.settle_secrets(now, environment.rng());
+						break;
+					}
+					Err(NodeError::Keys(KeysError::WrongPassphrase)) => {
+						environment.note("that is not the passphrase of the secrets");
+					}
+					Err(_) => break,
+				}
+			}
+		}
+		_ => {}
+	}
+	let made = library.secrets_keys_safe().unwrap_or(false);
+	library.lock_secrets();
+	Some(if made {
+		output::NewSecretsKey::Made
+	} else {
+		output::NewSecretsKey::WaitsHere
+	})
 }
 
 /// Runs `nib device accept`: accepts the changes of a device's replicas that were set

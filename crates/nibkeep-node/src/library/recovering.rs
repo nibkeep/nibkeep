@@ -637,7 +637,7 @@ impl Library {
 		// What it names only: a failure to read it leaves the recovery to go on.
 		let out_of_reach = self.out_of_reach(&ids).unwrap_or_default();
 		let revoked_elsewhere = if revoked.is_empty() {
-			self.revoke_in_spaces_telling(now(), rng).0
+			self.revoke_in_spaces_telling(&[], now(), rng).0
 		} else {
 			self.revoke(&ids, now(), rng)?
 		};

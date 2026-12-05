@@ -94,14 +94,17 @@ Personal: 18 entities, 23 changes
 	);
 
 	// The device that the computer was is revoked, as the computer said to do once synced;
-	// then the computer syncs with the laptop alone.
+	// then the computer syncs with the laptop alone. The computer was added after the device
+	// that it was, which could revoke it back if someone held it: the laptop, added before,
+	// revokes it for good.
 	restored
 		.nib(&["device", "revoke", "desktop", "--yes"])
 		.ok()
 		.stdout_eq(str![[r#"
-Revoked, for good:
+Revoked:
   [SHORT_ID]  nib on desktop
 Your other devices stop syncing with it once they sync with this one, and the library has a new key that it does not get.
+nib on desktop was added before this device, so it can still revoke this device back, and stay. Revoke it from nib on laptop too, added before it: that is final.
 
 "#]]);
 	synced(&laptop, &restored).ok().stdout_eq(str![[r#"
@@ -113,7 +116,7 @@ Synced with nib on laptop: sent 1 change, received 1 change.
 		devices(&restored),
 		[
 			"nib on restored (this one)",
-			"nib on desktop (revoked)",
+			"nib on desktop (revoked, could revoke back: see nib device revoke)",
 			"nib on laptop"
 		]
 	);

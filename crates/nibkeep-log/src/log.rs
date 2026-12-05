@@ -1391,6 +1391,24 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(self.governance(keys)?.may_revoke_back(key.as_bytes()))
 	}
 
+	/// Whether `first` was added before `second`, as decides which of two keys that revoke
+	/// each other stays: a revocation of `second` by `first` is final, and one of `first` by
+	/// `second` lasts until `first` revokes `second` back.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn added_before(
+		&self,
+		first: &VerifyingKey,
+		second: &VerifyingKey,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		Ok(self
+			.governance(keys)?
+			.added_before(first.as_bytes(), second.as_bytes()))
+	}
+
 	/// Whether a governing change that counts lists a key, or the space's first change does
 	/// not govern it.
 	///

@@ -29,6 +29,7 @@ mod protect;
 mod purge;
 mod purges;
 mod recovery;
+mod revoking;
 mod secret_files;
 mod secrets;
 mod spaces;

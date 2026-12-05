@@ -430,6 +430,50 @@ fn a_device_that_unlocks_after_a_revocation_makes_the_new_secrets_key() {
 }
 
 #[test]
+fn a_device_says_whether_the_secrets_have_a_key_that_the_revoked_one_lacks() {
+	const DESK: usize = 1;
+	let mut devices = Devices::new(
+		"secrets key safe",
+		&[(LAPTOP, "desk", true), (LAPTOP, "old phone", true)],
+	);
+	devices.synced(DESK, LAPTOP);
+	// Nobody was revoked: the key they have is safe.
+	assert!(
+		devices.libraries[LAPTOP]
+			.secrets_keys_safe()
+			.expect("reads")
+	);
+	// Revoked with the secrets locked: nothing says so there until they are unlocked, which
+	// makes the key.
+	devices.libraries[LAPTOP].lock_secrets();
+	devices.revoke(LAPTOP, "old phone");
+	assert!(
+		!devices.libraries[LAPTOP]
+			.secrets_keys_safe()
+			.expect("reads")
+	);
+	devices.unlock(LAPTOP);
+	assert!(
+		devices.libraries[LAPTOP]
+			.secrets_keys_safe()
+			.expect("reads")
+	);
+	assert_eq!(devices.secrets_keys(LAPTOP).0.len(), 2);
+	// The desk, which has not heard of the revocation, takes its old key for a safe one;
+	// once it has, it made one of its own, and took the laptop's.
+	assert!(devices.libraries[DESK].secrets_keys_safe().expect("reads"));
+	devices.synced(DESK, LAPTOP);
+	assert!(devices.libraries[DESK].secrets_keys_safe().expect("reads"));
+	// A device that holds no secrets gives none out, and says so of none.
+	let tablet = devices.pair(LAPTOP, "tablet", false);
+	assert!(
+		!devices.libraries[tablet]
+			.secrets_keys_safe()
+			.expect("reads")
+	);
+}
+
+#[test]
 fn two_devices_that_make_a_new_secrets_key_at_once_each_take_the_others() {
 	const DESK: usize = 1;
 	let mut devices = Devices::new(

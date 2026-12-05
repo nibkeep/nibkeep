@@ -326,6 +326,75 @@ fn a_revoked_device_is_revoked_in_every_space_with_a_new_key() {
 }
 
 #[test]
+fn a_revocation_is_made_again_in_a_space_only_as_the_person_asks_on_an_earlier_device() {
+	let mut rng = TestRng::new("spaces and a second revocation");
+	let (_, mut laptop) = library("spaces, second revocation laptop", &mut rng);
+	let household = laptop
+		.create_space("Household", now() + 100_000, &mut rng)
+		.expect("makes the space");
+	// Each is listed in Household before the next is paired: the desk, the phone, the tablet.
+	let mut at = now() + 101_000;
+	let mut desk = paired(&mut laptop, "earlier desk", &mut rng);
+	at = sync_rounds(&mut laptop, &mut desk, at, 4);
+	let mut phone = paired(&mut laptop, "lost phone", &mut rng);
+	at = sync_rounds(&mut laptop, &mut phone, at + 70_000, 4);
+	let mut tablet = paired(&mut laptop, "later tablet", &mut rng);
+	at = sync_rounds(&mut laptop, &mut tablet, at + 70_000, 4);
+	at = sync_rounds(&mut laptop, &mut desk, at, 2);
+	for device in [&desk, &phone, &tablet] {
+		assert_eq!(found(device, household, "household"), ["Household"]);
+	}
+	let keys = |library: &Library| {
+		let personal = library.space_key_numbers(library.personal_space());
+		let household = library.space_key_numbers(household);
+		(
+			personal.expect("reads").0.len(),
+			household.expect("reads").0.len(),
+		)
+	};
+	assert_eq!(keys(&desk), (1, 1));
+
+	// The tablet, added last, revokes the phone, there and in Household: the phone could
+	// revoke it back in both. An infected tablet would write the same of an honest phone.
+	let phone_replica = phone.status().expect("tells").replica.id;
+	at += 1_000;
+	tablet
+		.revoke(&[phone_replica], at, &mut rng)
+		.expect("revokes the phone");
+	assert_eq!(keys(&tablet), (2, 2));
+	// The others hear of it, and no device makes it final unasked, on the tablet's word:
+	// none revokes the phone again, which would give each space another key.
+	at = sync_rounds(&mut tablet, &mut laptop, at, 2);
+	at = sync_rounds(&mut laptop, &mut desk, at, 2);
+	at = sync_rounds(&mut tablet, &mut laptop, at, 1);
+	assert_eq!(keys(&laptop), (2, 2));
+	assert_eq!(keys(&desk), (2, 2));
+	let listed = |library: &Library| {
+		library
+			.replicas()
+			.expect("lists")
+			.into_iter()
+			.find(|replica| replica.id == phone_replica)
+			.expect("listed")
+	};
+	assert!(listed(&desk).revoked && listed(&desk).may_revoke_back);
+
+	// The person revokes it on the desk too, added before it: that is final, and made in
+	// Household as well, where the desk was listed before the phone.
+	let again = desk.to_revoke("lost phone").expect("names it");
+	assert_eq!(again.len(), 1);
+	at += 1_000;
+	desk.revoke(&[phone_replica], at, &mut rng)
+		.expect("revokes the phone again");
+	assert_eq!(keys(&desk), (3, 3));
+	assert!(listed(&desk).revoked && !listed(&desk).may_revoke_back);
+	// Asked again, it has nothing left to revoke.
+	assert_eq!(desk.to_revoke("lost phone").expect("names it"), Vec::new());
+	sync_rounds(&mut desk, &mut laptop, at, 2);
+	assert_eq!(keys(&laptop), (3, 3));
+}
+
+#[test]
 fn a_space_besides_the_personal_one_holds_secret_values_once_the_secrets_are_set_up() {
 	let mut rng = TestRng::new("spaces without secrets");
 	let (_, mut laptop) = library("spaces, no secrets", &mut rng);

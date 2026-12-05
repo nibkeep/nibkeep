@@ -8,14 +8,14 @@
 use std::path::PathBuf;
 
 use crate::common::{
-	LOGIN, library, login_type, now, pair_joining, pair_named, passwords, sync_in_memory, this_day,
-	today,
+	LOGIN, library, login_type, now, pair_ai_agent_named, pair_joining, pair_named, passwords,
+	sync_in_memory, this_day, today,
 };
 use nibkeep_base::EntityId;
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldName, Name, TypeDef, TypeName, Value, fields};
 use nibkeep_node::{
-	Edit, Joining, Library, NewProtection, NodeError, PairingCode, SyncError, Synced,
+	Edit, Joining, Library, NewProtection, NodeError, PairingCode, RevokingBack, SyncError, Synced,
 };
 use nibkeep_std::CONTENT;
 use nibkeep_testkit::TestRng;
@@ -203,6 +203,16 @@ impl Devices {
 		library
 			.revoke(&replicas, at, &mut self.rng)
 			.expect("revokes");
+	}
+
+	/// The replica on the device named `name`, as the device `on` lists it.
+	fn replica(&self, on: usize, name: &str) -> nibkeep_node::Replica {
+		self.libraries[on]
+			.replicas()
+			.expect("lists")
+			.into_iter()
+			.find(|replica| replica.device_name.as_deref() == Some(name))
+			.expect("listed")
 	}
 
 	/// The names of the devices that a device counts as revoked, sorted.
@@ -644,6 +654,135 @@ fn a_revoked_device_added_after_the_one_that_revoked_it_stays_refused() {
 	);
 	assert!(phone.is_err(), "{phone:?}");
 	assert_eq!(devices.revoked(LAPTOP), ["phone"]);
+}
+
+/// The names of the devices of `replicas`, sorted.
+fn device_names(replicas: &[nibkeep_node::Replica]) -> Vec<String> {
+	let mut names: Vec<String> = replicas
+		.iter()
+		.filter_map(|replica| replica.device_name.clone())
+		.collect();
+	names.sort();
+	names
+}
+
+#[test]
+fn a_revocation_from_a_device_added_later_is_final_once_an_earlier_one_revokes_too() {
+	let mut devices = Devices::new("revoked from a later one", &["desk", "phone", "tablet"]);
+	for device in [DESK, PHONE, TABLET, DESK, PHONE] {
+		devices.synced(device, LAPTOP);
+	}
+	let phone = devices.replica(TABLET, "phone").id;
+	let laptop = devices.replica(TABLET, "laptop").id;
+	// Revoked from the tablet, added after it, the phone could revoke the tablet back, and
+	// stay. The laptop and the desk were added before it: from them it is final.
+	let from_the_tablet = devices.libraries[TABLET]
+		.revoking_back(&[phone])
+		.expect("reads");
+	assert_eq!(from_the_tablet.replicas, [phone]);
+	assert_eq!(
+		device_names(&from_the_tablet.final_from),
+		["desk", "laptop"]
+	);
+	assert_eq!(
+		devices.libraries[DESK]
+			.revoking_back(&[phone])
+			.expect("reads"),
+		RevokingBack::default()
+	);
+	// No device was added before the laptop, which started the library.
+	let first = devices.libraries[TABLET]
+		.revoking_back(&[laptop])
+		.expect("reads");
+	assert_eq!(first.replicas, [laptop]);
+	assert_eq!(first.final_from, Vec::new());
+	// The tablet revokes the phone all the same: it lists it as one that could revoke back,
+	// and has nothing more to revoke.
+	devices.revoke(TABLET, "phone");
+	let listed = devices.replica(TABLET, "phone");
+	assert!(listed.revoked && listed.may_revoke_back, "{listed:?}");
+	let revoked = devices.libraries[TABLET]
+		.revoking_back(&[phone])
+		.expect("reads");
+	assert_eq!(revoked.replicas, [phone]);
+	assert_eq!(device_names(&revoked.final_from), ["desk", "laptop"]);
+	assert_eq!(
+		devices.libraries[TABLET]
+			.to_revoke("phone")
+			.expect("names it"),
+		Vec::new()
+	);
+	// The desk hears of it, and lists the phone as one that could revoke back. The desk was
+	// added before the phone, so it revokes the phone too, which is final.
+	devices.synced(TABLET, LAPTOP);
+	devices.synced(DESK, LAPTOP);
+	let listed = devices.replica(DESK, "phone");
+	assert!(listed.revoked && listed.may_revoke_back, "{listed:?}");
+	assert_eq!(
+		devices.libraries[DESK]
+			.revoking_back(&[phone])
+			.expect("reads"),
+		RevokingBack::default()
+	);
+	devices.revoke(DESK, "phone");
+	let listed = devices.replica(DESK, "phone");
+	assert!(listed.revoked && !listed.may_revoke_back, "{listed:?}");
+	assert_eq!(
+		devices.libraries[DESK]
+			.revoking_back(&[phone])
+			.expect("reads"),
+		RevokingBack::default()
+	);
+	assert_eq!(
+		devices.libraries[DESK]
+			.to_revoke("phone")
+			.expect("names it"),
+		Vec::new()
+	);
+	// The phone, infected, revokes the tablet back: that reaches nobody who heard the desk.
+	devices.synced(DESK, LAPTOP);
+	devices.revoke(PHONE, "tablet");
+	let (phone, laptop) = devices.sync(PHONE, LAPTOP);
+	assert!(
+		matches!(laptop, Err(NodeError::Sync(SyncError::NotAReplica))),
+		"{laptop:?}"
+	);
+	assert!(phone.is_err(), "{phone:?}");
+	assert_eq!(devices.revoked(LAPTOP), ["phone"]);
+}
+
+#[test]
+fn an_ai_agents_replica_neither_revokes_back_nor_revokes_for_good() {
+	let mut devices = Devices::new("agents revoke nothing", &["desk"]);
+	let directory = devices.new_directory("server");
+	let code = PairingCode::generate(&mut devices.rng);
+	let (paired, joined) = pair_ai_agent_named(
+		&mut devices.libraries[LAPTOP],
+		&directory,
+		("server", "Claude"),
+		&code,
+		&mut devices.rng,
+	);
+	devices.joined(directory, paired, joined);
+	devices.pair("tablet");
+	let phone = devices.pair("phone");
+	// From the phone, added last: the agent's replica could revoke nothing back, though it
+	// was added before the phone; and the tablet's revocation is final from the laptop and
+	// the desk, not from the agent's replica, though that was added before the tablet too.
+	let agent = devices.replica(phone, "server");
+	assert!(agent.ai_agent, "{agent:?}");
+	assert_eq!(
+		devices.libraries[phone]
+			.revoking_back(&[agent.id])
+			.expect("reads"),
+		RevokingBack::default()
+	);
+	let tablet = devices.replica(phone, "tablet").id;
+	let back = devices.libraries[phone]
+		.revoking_back(&[tablet])
+		.expect("reads");
+	assert_eq!(back.replicas, [tablet]);
+	assert_eq!(device_names(&back.final_from), ["desk", "laptop"]);
 }
 
 #[test]

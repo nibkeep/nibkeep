@@ -588,6 +588,10 @@ pub struct Governance {
 	/// The revoked keys that would stay if they revoked back the keys that revoked them, as
 	/// of two that revoke each other.
 	may_revoke_back: BTreeSet<KeyBytes>,
+	/// For each key that a listing gave a time, whether it was listed through a recovery
+	/// code, and when it was first listed: of two keys, the smaller was added before the
+	/// other.
+	added: BTreeMap<KeyBytes, (bool, (Timestamp, ChangeId))>,
 	/// The ordinary changes that counting governing changes accept, each with the changes
 	/// that accept it and their authors.
 	accepted: BTreeMap<ChangeId, Vec<(ChangeId, KeyBytes)>>,
@@ -723,7 +727,11 @@ impl Governance {
 		// Of two keys that revoke each other, the one listed through a code, or else the one
 		// listed later, sets nothing aside, as `attackers` decides. In a space with members,
 		// only a member's own replicas revoke its replicas.
-		let rank = |key: &KeyBytes| (through_code.contains(key), first_listed.get(key).copied());
+		governance.added = first_listed
+			.into_iter()
+			.map(|(key, listed)| (key, (through_code.contains(&key), listed)))
+			.collect();
+		let rank = |key: &KeyBytes| governance.added.get(key);
 		let authors: BTreeMap<ChangeId, &KeyBytes> =
 			facts.iter().map(|fact| (fact.id, &fact.author)).collect();
 		for (key, revocations) in &governance.revoked {
@@ -745,6 +753,18 @@ impl Governance {
 	#[must_use]
 	pub fn may_revoke_back(&self, key: &KeyBytes) -> bool {
 		self.may_revoke_back.contains(key)
+	}
+
+	/// Whether `first` was added before `second`, as decides which of two keys that revoke
+	/// each other stays: `first` was not listed through a recovery code and `second` was, or
+	/// else `first` was listed first. A revocation of `second` by `first` is then final, as
+	/// `second` cannot revoke `first` back and stay. False if a listing gave either no time.
+	#[must_use]
+	pub fn added_before(&self, first: &KeyBytes, second: &KeyBytes) -> bool {
+		match (self.added.get(first), self.added.get(second)) {
+			(Some(first), Some(second)) => first < second,
+			_ => false,
+		}
 	}
 
 	/// The counting changes that make a field secret for good, if any does.

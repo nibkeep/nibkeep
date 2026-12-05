@@ -13,7 +13,7 @@ Most people will not type `nib` commands. They will use apps made for one purpos
 - **Never secrets.** Secret fields, such as passwords, open only after the user confirms on the device ([6.9](Design.md#69-secrets)), which an AI agent cannot do; `nib` asks for the secrets' passphrase only on a terminal.
 - **Never pairing devices.** Pairing (`nib device pair`, `nib init --join`), whose code the user types on the other device, and recovery (`nib recovery from-copy`, `nib recovery restore`), which revokes other devices, are for the user alone. So is making a device of a library that `nib` calls a copy. An AI agent may run `nib sync`, which only exchanges what the user's devices already hold.
 - **Never the user's word on their drives.** Only the user can choose to keep a library on a drive that a removal can damage (`nib init --allow-fat`), or say that a drive was checked for errors (`nib verify --drive-checked`).
-- **Never revoking devices,** nor accepting a revoked device's changes. Revoking is final, so `nib device revoke` and `nib device accept` are for the user alone.
+- **Never revoking devices,** nor accepting a revoked device's changes. Revoking cannot be undone, so `nib device revoke` and `nib device accept` are for the user alone.
 
 ## Connecting an AI agent
 

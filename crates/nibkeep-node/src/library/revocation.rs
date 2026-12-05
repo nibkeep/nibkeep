@@ -43,6 +43,21 @@ pub struct SetAside {
 	pub entities: Vec<(EntityId, Option<String>)>,
 }
 
+/// What a revocation from this replica leaves open: of two replicas that revoke each
+/// other, the one added first stays, so that a replica revoked only from replicas added
+/// after it could revoke them back, and stay.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevokingBack {
+	/// The replicas, of those asked about, that could revoke back once this replica revoked
+	/// them, as it has or would: those that this replica was not added before, unless a
+	/// replica added before them revoked them already.
+	pub replicas: Vec<EntityId>,
+	/// The user's other replicas that remain and were added before every key of those that
+	/// could revoke back: revoking them from one of these is final. Empty if no replica
+	/// remains that was, as when one of them is the replica that started the library.
+	pub final_from: Vec<Replica>,
+}
+
 impl Library {
 	/// The user's replicas that `target` names: the replica with that ID, or the replicas
 	/// of the device with that ID or name, or the AI agent's replica of that name, revoked
@@ -58,21 +73,118 @@ impl Library {
 	}
 
 	/// The replicas that revoking `target` revokes, as [`Library::replicas_named`] finds
-	/// them, those whose every key is revoked already left out.
+	/// them, those left out that it has nothing to revoke of: whose every key is revoked
+	/// already, unless a key of them could revoke back and this replica was added before it,
+	/// so that revoking it from here too is final.
 	///
 	/// # Errors
 	///
 	/// Returns the errors of [`Library::replicas_named`], and [`NodeError::WhichDevice`] if
 	/// `target` names this replica or its device.
 	pub fn to_revoke(&self, target: &str) -> Result<Vec<Replica>, NodeError> {
-		let mut chosen = self.replicas_named(target)?;
+		let chosen = self.replicas_named(target)?;
 		if chosen.iter().any(|replica| replica.this) {
 			return Err(NodeError::WhichDevice(
 				"this device cannot revoke itself; revoke it from another of yours".to_owned(),
 			));
 		}
-		chosen.retain(|replica| !replica.revoked);
-		Ok(chosen)
+		let roster = self.roster(self.info.personal)?;
+		let mut revoking = Vec::new();
+		for replica in chosen {
+			if !self.keys_to_revoke(&roster, replica.id)?.is_empty() {
+				revoking.push(replica);
+			}
+		}
+		Ok(revoking)
+	}
+
+	/// The keys of a replica of the user that revoking it from this replica revokes: every
+	/// key that its record has and that is not revoked, but this replica's own; and each
+	/// revoked one that could revoke back the replicas that revoked it, if this replica was
+	/// added before it, so that this revocation is final. Never an AI agent's revoked key,
+	/// which revokes nothing back, as an AI agent's revocation never counts.
+	fn keys_to_revoke(
+		&self,
+		roster: &Roster,
+		replica: EntityId,
+	) -> Result<Vec<VerifyingKey>, NodeError> {
+		let own = self.replica.signing.verifying_key();
+		let open = self.space(self.info.personal)?;
+		let log = open.stored.log();
+		let mut keys = Vec::new();
+		for key in roster.keys_of(replica) {
+			if *key == own {
+				continue;
+			}
+			if !log.is_revoked(key, &open.keys)?
+				|| (log.may_revoke_back(key, &open.keys)?
+					&& !log.is_ai_agent(key, &open.keys)?
+					&& log.added_before(&own, key, &open.keys)?)
+			{
+				keys.push(*key);
+			}
+		}
+		Ok(keys)
+	}
+
+	/// Which of `replicas`, the user's, could revoke back once this replica revoked them, as
+	/// before the person confirms and after, and where revoking them is final. A replica that
+	/// could revoke this one back, and stay, is one that the person did not get rid of, which
+	/// they are told. One that a replica added before it revoked could not, nor one that this
+	/// replica was added before. An AI agent's replica revokes nothing, so that it neither
+	/// revokes back nor revokes anything for good.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub fn revoking_back(&self, replicas: &[EntityId]) -> Result<RevokingBack, NodeError> {
+		let own = self.replica.signing.verifying_key();
+		let roster = self.roster(self.info.personal)?;
+		let open = self.space(self.info.personal)?;
+		let log = open.stored.log();
+		let mut back = RevokingBack::default();
+		// The keys that could revoke back.
+		let mut keys: Vec<VerifyingKey> = Vec::new();
+		for &replica in replicas {
+			let before = keys.len();
+			for key in roster.keys_of(replica) {
+				if *key == own || log.is_ai_agent(key, &open.keys)? {
+					continue;
+				}
+				let revoked_for_good =
+					log.is_revoked(key, &open.keys)? && !log.may_revoke_back(key, &open.keys)?;
+				if !revoked_for_good && !log.added_before(&own, key, &open.keys)? {
+					keys.push(*key);
+				}
+			}
+			if keys.len() > before {
+				back.replicas.push(replica);
+			}
+		}
+		if keys.is_empty() {
+			return Ok(back);
+		}
+		for replica in self.replicas()? {
+			if replica.this || replica.revoked || replica.ai_agent || replicas.contains(&replica.id)
+			{
+				continue;
+			}
+			let mut earlier = false;
+			for own_key in roster.keys_of(replica.id) {
+				if log.is_revoked(own_key, &open.keys)? {
+					continue;
+				}
+				let mut before_all = true;
+				for key in &keys {
+					before_all &= log.added_before(own_key, key, &open.keys)?;
+				}
+				earlier |= before_all;
+			}
+			if earlier {
+				back.final_from.push(replica);
+			}
+		}
+		Ok(back)
 	}
 
 	/// The numbers of the keys of a space that this replica holds, in order, and the number
@@ -100,15 +212,18 @@ impl Library {
 		}
 	}
 
-	/// Revokes replicas of the user, for good: no replica syncs with them any more, those of
-	/// their changes that this replica does not have are set aside, and the personal space
-	/// gets a new key, sealed to every replica that remains, so that they cannot read what is
-	/// added later. Each revocation names the key it revokes: every key that the replica's
-	/// record has, but this replica's own. The person confirms before the call. In every
-	/// other space and group where they are listed, it revokes them too, and the devices
-	/// that they added there and that the personal space does not list, which nothing tells
-	/// from one that a thief paired on them: returns the spaces and groups where it revoked
-	/// such a device.
+	/// Revokes replicas of the user: no replica syncs with them any more, those of their
+	/// changes that this replica does not have are set aside, and the personal space gets a
+	/// new key, sealed to every replica that remains, so that they cannot read what is added
+	/// later. It is for good where this replica was added before them; one added before this
+	/// replica could revoke it back, and stay, as [`Library::revoking_back`] tells. Each
+	/// revocation names the key it revokes: every key that the replica's record has, but
+	/// this replica's own, and those revoked already unless they could revoke back and this
+	/// replica was added before them, which ends that. The person confirms before the call.
+	/// In every other space and group where they are listed, it revokes them too, and the
+	/// devices that they added there and that the personal space does not list, which
+	/// nothing tells from one that a thief paired on them: returns the spaces and groups
+	/// where it revoked such a device.
 	///
 	/// # Errors
 	///
@@ -135,16 +250,11 @@ impl Library {
 				"{unknown} is no other replica of yours"
 			)));
 		}
-		let own = self.replica.signing.verifying_key();
 		let roster = self.roster(personal)?;
-		let open = self.space(personal)?;
-		let log = open.stored.log();
 		let mut revoking = Vec::new();
 		for &replica in replicas {
-			for key in roster.keys_of(replica) {
-				if *key != own && !log.is_revoked(key, &open.keys)? {
-					revoking.push((replica, *key));
-				}
+			for key in self.keys_to_revoke(&roster, replica)? {
+				revoking.push((replica, key));
 			}
 		}
 		self.record_own_endpoint(wall_millis, rng)?;
@@ -152,7 +262,8 @@ impl Library {
 		self.rotate(personal, &revoking, &roster, wall_millis, rng)?;
 		// And in every other space where they are listed, each with a new key. The personal
 		// space's revocation is made: a space where this fails revokes after the next sync.
-		let (elsewhere, _) = self.revoke_in_spaces_telling(wall_millis, rng);
+		let asked: Vec<VerifyingKey> = revoking.iter().map(|(_, key)| *key).collect();
+		let (elsewhere, _) = self.revoke_in_spaces_telling(&asked, wall_millis, rng);
 		// A new secrets key, if the secrets are unlocked here and a revoked replica may have
 		// held them; or else the first replica that unlocks them makes one.
 		let _ = self.settle_secrets(wall_millis, rng);

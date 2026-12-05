@@ -611,7 +611,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		self.revoke_in_spaces_telling(wall_millis, rng).1
+		self.revoke_in_spaces_telling(&[], wall_millis, rng).1
 	}
 
 	/// Revokes in each space as [`Library::revoke_in_spaces`] says, with the replicas of this
@@ -626,8 +626,15 @@ impl Library {
 	/// a record made for it, as nothing tells whose it is. Returns the spaces and groups
 	/// where it revoked such a replica, and the first error, as a space where it fails is
 	/// left until the next sync.
+	///
+	/// The keys of `asked` are those that the person revokes from this replica now, none
+	/// after a sync: such a key is revoked again in a space where it is revoked already but
+	/// could revoke back, if this replica was added there before it, which makes it final
+	/// there as in the personal space. No replica does that unasked, on another's word: an
+	/// infected device's revocation of a device added before it would become final.
 	pub(crate) fn revoke_in_spaces_telling(
 		&mut self,
+		asked: &[VerifyingKey],
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> (Vec<SpaceId>, Result<(), NodeError>) {
@@ -642,7 +649,7 @@ impl Library {
 			if space == personal {
 				continue;
 			}
-			match self.revoke_in_space(space, &ended, wall_millis, rng) {
+			match self.revoke_in_space(space, (&ended, asked), wall_millis, rng) {
 				Ok(true) => elsewhere.push(space),
 				Ok(false) => {}
 				Err(error) => {
@@ -1000,12 +1007,12 @@ impl Library {
 	}
 
 	/// Revokes in one space, as [`Library::revoke_in_spaces_telling`] does, with the keys of
-	/// `ended` too, which [`Library::ended_by_revocations`] gives. Returns whether it revoked
-	/// one of those.
+	/// `ended` too, which [`Library::ended_by_revocations`] gives, and those of `asked` again
+	/// where that makes their revocation final. Returns whether it revoked one of `ended`.
 	fn revoke_in_space(
 		&mut self,
 		space: SpaceId,
-		ended: &BTreeSet<[u8; 32]>,
+		(ended, asked): (&BTreeSet<[u8; 32]>, &[VerifyingKey]),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<bool, NodeError> {
@@ -1025,10 +1032,17 @@ impl Library {
 			let log = open.stored.log();
 			let personal_open = self.space(personal)?;
 			let personal_log = personal_open.stored.log();
+			let own = self.replica.signing.verifying_key();
 			for record in roster.replicas() {
 				for key in roster.keys_of(record) {
 					let added_by_revoked = ended.contains(key.as_bytes());
-					if log.is_revoked(key, &open.keys)?
+					// Revoked here already: again only as the person asks, where it could
+					// revoke back and this replica was added here before it.
+					let settled = log.is_revoked(key, &open.keys)?
+						&& !(asked.contains(key)
+							&& log.may_revoke_back(key, &open.keys)?
+							&& log.added_before(&own, key, &open.keys)?);
+					if settled
 						|| !(added_by_revoked
 							|| personal_log.is_revoked(key, &personal_open.keys)?)
 						|| self.listing_owner(space, key)? != Some(member)

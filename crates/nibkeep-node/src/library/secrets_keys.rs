@@ -435,6 +435,30 @@ impl Library {
 		Ok(())
 	}
 
+	/// Whether, in every space whose secrets this replica gives out, the secrets have a safe
+	/// key: one that no replica which held them and was revoked, or ended, was given, as a
+	/// revocation made with the secrets unlocked makes at once. False while its secrets are
+	/// locked, or it gives none out: then the first replica that unlocks them makes the key,
+	/// which a program says after a revocation. Each such space seals with the key chosen
+	/// anew, the one that settling the secrets chooses.
+	///
+	/// # Errors
+	///
+	/// Returns an error if a space cannot be read.
+	pub fn secrets_keys_safe(&mut self) -> Result<bool, NodeError> {
+		let mut gives = false;
+		for space in self.secret_spaces()? {
+			let Some(roster) = self.giving_roster(space)? else {
+				continue;
+			};
+			gives = true;
+			if !self.choose_secrets_key_with(space, &roster)? {
+				return Ok(false);
+			}
+		}
+		Ok(gives)
+	}
+
 	/// The roster of a space whose secrets this replica gives out: one whose secrets it holds
 	/// unlocked, where it remains, has a key of its own and is no AI agent's.
 	fn giving_roster(&self, space: SpaceId) -> Result<Option<Roster>, NodeError> {

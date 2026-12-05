@@ -6629,6 +6629,7 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"device_name": replica.device_name,
 		"this": replica.this,
 		"revoked": replica.revoked,
+		"may_revoke_back": replica.may_revoke_back,
 		"deleted": replica.deleted,
 		"ai_agent": replica.ai_agent,
 		"set_aside": replica.set_aside,
@@ -6848,7 +6849,9 @@ pub(crate) fn replicas(
 		if replica.marks.away {
 			notes.push("away from home".to_owned());
 		}
-		if replica.revoked {
+		if replica.may_revoke_back {
+			notes.push("revoked, could revoke back: see nib device revoke".to_owned());
+		} else if replica.revoked {
 			notes.push("revoked".to_owned());
 		} else if replica.deleted {
 			notes.push("deleted, still syncs until revoked".to_owned());
@@ -7111,27 +7114,142 @@ fn changes_text(count: usize) -> String {
 	}
 }
 
-/// Prints the replicas that a revocation revokes, or would revoke without `confirmed`, and
-/// the spaces named in `elsewhere` where it also revoked devices that they had added.
+/// What became of the secrets' new key after a revocation of a replica that held them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewSecretsKey {
+	/// Made here, at once.
+	Made,
+	/// Made as the secrets are next unlocked here: nobody unlocked them now.
+	WaitsHere,
+	/// Made on a device that holds the secrets, which this one does not.
+	WaitsElsewhere,
+}
+
+impl NewSecretsKey {
+	/// Its name in JSON.
+	const fn name(self) -> &'static str {
+		match self {
+			Self::Made => "made",
+			Self::WaitsHere => "waits_here",
+			Self::WaitsElsewhere => "waits_elsewhere",
+		}
+	}
+}
+
+/// What `nib device revoke` says beside the replicas that it revokes.
+pub(crate) struct Revocation<'a> {
+	/// Whether the person confirmed, so that they are revoked.
+	pub(crate) confirmed: bool,
+	/// The spaces where it also revoked devices that they had added, with their names.
+	pub(crate) elsewhere: &'a [(nibkeep_base::SpaceId, String)],
+	/// Of the replicas that the person named, those that could revoke back, revoked from
+	/// this device as they are or would be.
+	pub(crate) could_revoke_back: &'a [Replica],
+	/// The other devices' replicas where revoking those is final.
+	pub(crate) final_from: &'a [Replica],
+	/// What became of the secrets' new key, where a replica revoked now held them.
+	pub(crate) secrets_key: Option<NewSecretsKey>,
+}
+
+/// Replicas named in a sentence, as `nib on desk and nib on phone`, sorted, and whether
+/// they are several.
+fn replicas_named<'a>(replicas: impl IntoIterator<Item = &'a Replica>) -> (String, bool) {
+	let mut names: Vec<String> = replicas.into_iter().map(replica_text).collect();
+	names.sort();
+	names.dedup();
+	(named_list(&names), names.len() > 1)
+}
+
+/// What a revocation leaves open, in a paragraph: the replicas that could revoke back, and
+/// where revoking them is final. Before it is made, as `confirmed` says, after it, and for
+/// those that this device has nothing to revoke of, as `already` says.
+fn revoking_back_text(
+	(confirmed, already): (bool, bool),
+	could: &[Replica],
+	final_from: &[Replica],
+) -> String {
+	let (names, several) = replicas_named(could);
+	let (it, them, was, it_is) = spoken_of(several);
+	let mut earlier: Vec<String> = final_from.iter().map(replica_text).collect();
+	earlier.sort();
+	earlier.dedup();
+	let earlier = match earlier.as_slice() {
+		[] => None,
+		[one] => Some(one.clone()),
+		[rest @ .., last] => Some(format!("{} or {last}", rest.join(", "))),
+	};
+	let none =
+		format!("None of your devices was added before {them}, so none revokes {them} for good.");
+	if !confirmed && !already {
+		let from = earlier.map_or(none, |earlier| {
+			format!("Revoked from {earlier}, added before {them}, {it_is} revoked for good.")
+		});
+		return format!(
+			"{names} {was} added before this device: revoked from here, {it} could revoke \
+			 this device back, and stay. {from}"
+		);
+	}
+	let from = earlier.map_or(none, |earlier| {
+		format!("Revoke {them} from {earlier} too, added before {them}: that is final.")
+	});
+	if already {
+		format!(
+			"{names} can still revoke back the devices that revoked {them}, which were added \
+			 after {them}, and stay. {from}"
+		)
+	} else {
+		format!(
+			"{names} {was} added before this device, so {it} can still revoke this device \
+			 back, and stay. {from}"
+		)
+	}
+}
+
+/// "it", "them", "was" and "it is", or as several are spoken of.
+fn spoken_of(several: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+	if several {
+		("they", "them", "were", "they are")
+	} else {
+		("it", "it", "was", "it is")
+	}
+}
+
+/// Prints the replicas that a revocation revokes, or would revoke unless confirmed, and
+/// what `revocation` says of it: the spaces where it also revoked devices that they had
+/// added, which of them could revoke this device back, and the secrets' new key.
 pub(crate) fn revoked(
 	replicas: &[Replica],
-	(codes, codes_too): (&[nibkeep_node::RecoveryCodeInfo], bool),
-	(confirmed, elsewhere): (bool, &[(nibkeep_base::SpaceId, String)]),
+	codes: (&[nibkeep_node::RecoveryCodeInfo], bool),
+	revocation: &Revocation<'_>,
 	out_of_reach: &[nibkeep_node::HeldElsewhere],
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
+	let Revocation {
+		confirmed,
+		elsewhere,
+		could_revoke_back,
+		final_from,
+		secrets_key,
+	} = *revocation;
 	if json {
 		return print_json(
 			&json!({
 				"revoked": confirmed,
 				"replicas": replicas.iter().map(replica_json).collect::<Vec<_>>(),
+				"final": could_revoke_back.is_empty(),
+				"could_revoke_back": could_revoke_back
+					.iter()
+					.map(|replica| replica.id.to_string())
+					.collect::<Vec<_>>(),
+				"final_from": final_from.iter().map(replica_json).collect::<Vec<_>>(),
+				"new_secrets_key": secrets_key.map(NewSecretsKey::name),
 				"also_revoked_in": elsewhere
 					.iter()
 					.map(|(space, _)| space.to_string())
 					.collect::<Vec<_>>(),
 				"out_of_reach": elsewhere_json(out_of_reach),
-				"codes": codes.iter().map(|code| json!({
+				"codes": codes.0.iter().map(|code| json!({
 					"record": code.record.to_string(),
 					"name": code.name,
 					"revoked": code.revoked,
@@ -7142,15 +7260,20 @@ pub(crate) fn revoked(
 	}
 	if replicas.is_empty() {
 		writeln!(output, "That is revoked already.")?;
+		if !could_revoke_back.is_empty() {
+			let told = revoking_back_text((confirmed, true), could_revoke_back, final_from);
+			writeln!(output, "{told}")?;
+		}
 		return Ok(());
 	}
 	writeln!(
 		output,
 		"{}",
-		if confirmed {
-			"Revoked, for good:"
-		} else {
-			"Would revoke, for good:"
+		match (confirmed, could_revoke_back.is_empty()) {
+			(true, true) => "Revoked, for good:",
+			(true, false) => "Revoked:",
+			(false, true) => "Would revoke, for good:",
+			(false, false) => "Would revoke:",
 		}
 	)?;
 	for replica in replicas {
@@ -7163,57 +7286,117 @@ pub(crate) fn revoked(
 			 library has a new key that it does not get."
 		)?;
 	}
-	revoked_elsewhere((confirmed, elsewhere), out_of_reach, output)?;
-	// The recovery codes made on it: whoever has it may have read them as they were made.
-	if !codes.is_empty() {
-		let names: Vec<String> = codes.iter().map(|code| code.name.clone()).collect();
-		let names = named_list(&names);
-		match (confirmed, codes_too) {
-			(false, _) => writeln!(
-				output,
-				"Recovery codes made on it: {names}. With --codes, they are revoked too; \
-				 without it, they stay."
-			)?,
-			(true, true) => writeln!(
-				output,
-				"Revoked the recovery codes made on it too: {names}."
-			)?,
-			(true, false) => writeln!(
-				output,
-				"The recovery codes made on it stay: {names}. nib recovery revoke revokes one."
-			)?,
-		}
+	if !could_revoke_back.is_empty() {
+		let told = revoking_back_text((confirmed, false), could_revoke_back, final_from);
+		writeln!(output, "{told}")?;
 	}
-	// Revoking takes nothing back from a device that was given the secrets: said apart, by
-	// name.
+	// Revoked before from a device added after it, which this device, added before it, ends.
+	let ends: Vec<&Replica> = replicas
+		.iter()
+		.filter(|replica| {
+			replica.may_revoke_back && !could_revoke_back.iter().any(|could| could.id == replica.id)
+		})
+		.collect();
+	if !confirmed && !ends.is_empty() {
+		let (names, several) = replicas_named(ends);
+		let (it, them, was, it_is) = spoken_of(several);
+		writeln!(
+			output,
+			"{names} {was} revoked from a device added after {them}, which {it} could still \
+			 revoke back. This device was added before {them}: revoked from here, {it_is} \
+			 revoked for good."
+		)?;
+	}
+	revoked_elsewhere((confirmed, elsewhere), out_of_reach, output)?;
+	revoked_codes_told(codes, confirmed, output)?;
+	revoked_secrets_told(replicas, (confirmed, secrets_key), output)
+}
+
+/// Says what became of the recovery codes made on a revoked device, or would: whoever has
+/// it may have read them as they were made.
+fn revoked_codes_told(
+	(codes, codes_too): (&[nibkeep_node::RecoveryCodeInfo], bool),
+	confirmed: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if codes.is_empty() {
+		return Ok(());
+	}
+	let names: Vec<String> = codes.iter().map(|code| code.name.clone()).collect();
+	let names = named_list(&names);
+	match (confirmed, codes_too) {
+		(false, _) => writeln!(
+			output,
+			"Recovery codes made on it: {names}. With --codes, they are revoked too; \
+			 without it, they stay."
+		)?,
+		(true, true) => writeln!(
+			output,
+			"Revoked the recovery codes made on it too: {names}."
+		)?,
+		(true, false) => writeln!(
+			output,
+			"The recovery codes made on it stay: {names}. nib recovery revoke revokes one."
+		)?,
+	}
+	Ok(())
+}
+
+/// Says, apart and by name, which of the replicas revoked held the secrets, as revoking
+/// takes nothing back from a device that was given them; and, once they are revoked, what
+/// became of the secrets' new key.
+fn revoked_secrets_told(
+	replicas: &[Replica],
+	(confirmed, secrets_key): (bool, Option<NewSecretsKey>),
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
 	let held: Vec<String> = replicas
 		.iter()
 		.filter(|replica| replica.given_secrets)
 		.map(replica_text)
 		.collect();
-	if !held.is_empty() {
-		let (names, they) = match held.as_slice() {
-			[one] => (one.clone(), "It"),
-			[rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "They"),
-			[] => unreachable!("not empty"),
-		};
-		writeln!(output)?;
-		if confirmed {
-			writeln!(
-				output,
-				"{names} held the secrets. {they} can still read every password and secret \
-				 note saved until now, though none saved from now on. Change the passwords that \
-				 matter."
-			)?;
-		} else {
-			writeln!(
-				output,
-				"{names} held the secrets. Revoked, {} could still read every password and \
-				 secret note saved until then, though none saved after: change the passwords \
-				 that matter then.",
-				they.to_lowercase()
-			)?;
-		}
+	let (names, they) = match held.as_slice() {
+		[] => return Ok(()),
+		[one] => (one.clone(), "It"),
+		[rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "They"),
+	};
+	writeln!(output)?;
+	if !confirmed {
+		writeln!(
+			output,
+			"{names} held the secrets. Revoked, {} could still read every password and \
+			 secret note saved until then, though none saved after: change the passwords \
+			 that matter then.",
+			they.to_lowercase()
+		)?;
+		return Ok(());
+	}
+	writeln!(
+		output,
+		"{names} held the secrets. {they} can still read every password and secret \
+		 note saved until now, though none saved from now on. Change the passwords that \
+		 matter."
+	)?;
+	match secrets_key {
+		Some(NewSecretsKey::Made) => writeln!(
+			output,
+			"The secrets have a new key too, which {} not get.",
+			if held.len() == 1 {
+				"it does"
+			} else {
+				"they do"
+			}
+		)?,
+		Some(NewSecretsKey::WaitsHere) => writeln!(
+			output,
+			"The secrets get their new key the next time they are unlocked here."
+		)?,
+		Some(NewSecretsKey::WaitsElsewhere) => writeln!(
+			output,
+			"The secrets get their new key the next time they are unlocked on a device \
+			 that holds them, once it has synced with this one."
+		)?,
+		None => {}
 	}
 	Ok(())
 }
@@ -7546,8 +7729,9 @@ mod tests {
 	use nibkeep_node::{CheckStatus, Part, Problem, Report, Round, SpaceReport};
 
 	use super::{
-		Checks, backup_update_lines, checks_text, imported, kept_text, question, recovered,
-		recovered_out_of_reach, report, revoked, revoked_elsewhere, type_definition, update_json,
+		Checks, Revocation, backup_update_lines, checks_text, imported, kept_text, question,
+		recovered, recovered_out_of_reach, report, revoked, revoked_elsewhere, type_definition,
+		update_json,
 	};
 
 	#[test]
@@ -7662,7 +7846,14 @@ mod tests {
 		let family = SpaceId::from_bytes([7; 16]);
 		let named = [(family, "Family".to_owned())];
 		let mut json = Vec::new();
-		revoked(&[], (&[], false), (true, &named), &[], true, &mut json).expect("prints");
+		let revocation = Revocation {
+			confirmed: true,
+			elsewhere: &named,
+			could_revoke_back: &[],
+			final_from: &[],
+			secrets_key: None,
+		};
+		revoked(&[], (&[], false), &revocation, &[], true, &mut json).expect("prints");
 		let json: serde_json::Value = serde_json::from_slice(&json).expect("JSON");
 		assert_eq!(
 			json["also_revoked_in"],
