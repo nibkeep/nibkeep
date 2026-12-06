@@ -151,7 +151,7 @@ pub fn sync(request: &Json) -> Result<Json, Failure> {
 		}
 		Ok((library.sync_records(UnwrapErr(SysRng))?, peers))
 	})?;
-	// Asked as the sync starts, which waits a while anyway, for if it finds no device.
+	// Asked only if the sync finds none of the devices.
 	let firewall = Check::start();
 	// The app holds the role, or waits for it, from now on, as when a device was added
 	// elsewhere since the library was unlocked.

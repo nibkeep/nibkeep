@@ -1,9 +1,9 @@
 //! What of the firewall may keep the person's other devices from reaching this computer, as
 //! `nib` notes it: on Windows, a home network that Windows counts as public or as a
 //! domain's, where NibKeep's rule does not apply, and a rule that blocks the app's program
-//! or the `nibsync` beside it. Asking Windows takes a second or two, so a sync, adding a
-//! device or a join starts asking as it starts, and reads the answer only if it found none
-//! of the other devices. Elsewhere there is nothing to ask.
+//! or the `nibsync` beside it. A sync, adding a device or a join asks Windows only once it
+//! found none of the other devices, as asking takes a second or two. Elsewhere there is
+//! nothing to ask.
 //!
 //! The answer is data, for the app to word: a list of `{"kind": "public_network", "name":
 //! …}`, `{"kind": "domain_network", "name": …}` and `{"kind": "program", "path": …}`.
@@ -25,55 +25,33 @@ pub fn fake(blocks: Option<Vec<FirewallBlock>>) {
 	*locked(&FAKE) = blocks;
 }
 
-/// A check of what of the firewall may keep the other devices out, as started: known, or
-/// on its way.
+/// A check of what of the firewall may keep the other devices out: its answer, or `None`
+/// until it is read, when it asks.
 #[derive(Debug)]
-pub struct Check(Asked);
-
-#[derive(Debug)]
-enum Asked {
-	/// The answer, known already.
-	Answered(Vec<FirewallBlock>),
-	/// The answer, on its way from a thread, which goes on alone if it is not read.
-	#[cfg(windows)]
-	Asking(std::thread::JoinHandle<Vec<FirewallBlock>>),
-}
+pub struct Check(Option<Vec<FirewallBlock>>);
 
 impl Check {
-	/// Starts asking, on Windows, of the app's own program and the `nibsync` beside it, if
-	/// it ships one; elsewhere, or as a test faked it, the answer is known at once.
+	/// Starts a check, which asks Windows only once it is read, and leaves nothing running
+	/// if it is not: of the app's own program and the `nibsync` beside it, if it ships one.
+	/// As a test faked it, the answer is known at once.
 	#[must_use]
 	pub fn start() -> Self {
-		if let Some(blocks) = locked(&FAKE).clone() {
-			return Self::answered(blocks);
-		}
-		#[cfg(windows)]
-		{
-			Self(Asked::Asking(std::thread::spawn(|| {
-				nibkeep_node::at_login::firewall::blocks(&programs())
-			})))
-		}
-		#[cfg(not(windows))]
-		Self::answered(Vec::new())
+		Self(locked(&FAKE).clone())
 	}
 
 	/// A check whose answer is `blocks`.
 	#[must_use]
 	pub fn answered(blocks: Vec<FirewallBlock>) -> Self {
-		Self(Asked::Answered(blocks))
+		Self(Some(blocks))
 	}
 
-	/// The answer, once it comes: none if asking failed.
+	/// The answer, asked now if it is not known: none if asking failed, or off Windows.
 	#[must_use]
 	pub fn blocks(self) -> Vec<FirewallBlock> {
-		match self.0 {
-			Asked::Answered(blocks) => blocks,
-			#[cfg(windows)]
-			Asked::Asking(thread) => thread.join().unwrap_or_default(),
-		}
+		self.0.unwrap_or_else(asked)
 	}
 
-	/// The answer as JSON, once it comes.
+	/// The answer as JSON, asked now if it is not known.
 	#[must_use]
 	pub fn answer(self) -> Json {
 		answer(&self.blocks())
@@ -81,7 +59,7 @@ impl Check {
 
 	/// The failure that `error` comes to: if it says that none of the other devices was
 	/// found, one that says what of the firewall may keep them out, as this check answers;
-	/// otherwise the engine's, without waiting for the answer.
+	/// otherwise the engine's, without asking.
 	#[must_use]
 	pub fn failure(self, error: NodeError) -> Failure {
 		if found_none(&error) {
@@ -121,6 +99,16 @@ pub fn answer(blocks: &[FirewallBlock]) -> Json {
 		.collect()
 }
 
+/// What Windows answers of the app's programs, as [`Check::blocks`] asks: none elsewhere.
+fn asked() -> Vec<FirewallBlock> {
+	#[cfg(windows)]
+	{
+		nibkeep_node::at_login::firewall::blocks(&programs())
+	}
+	#[cfg(not(windows))]
+	Vec::new()
+}
+
 /// The programs that the other devices reach here: the app's own, and the `nibsync` beside
 /// it, if it ships one, which syncs from login.
 #[cfg(windows)]
@@ -149,6 +137,14 @@ mod tests {
 
 	use super::{Check, answer};
 	use crate::Failure;
+
+	#[test]
+	fn a_check_asks_nothing_until_it_is_read() {
+		// Started as a sync starts, and dropped when it found a device: nothing was asked,
+		// so no PowerShell is left running when the app ends. The crate's unit tests fake
+		// no answer, so this check would ask Windows if it were read.
+		assert_eq!(Check::start().0, None);
+	}
 
 	#[test]
 	fn firewall_blocks_are_data_for_the_app_to_word() {

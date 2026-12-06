@@ -559,7 +559,7 @@ fn join_into(
 	secrets: Option<NewProtection<'_>>,
 ) -> Result<Library, Failure> {
 	let mut rng = UnwrapErr(SysRng);
-	// Asked as joining starts, for if it finds no device that shows the code.
+	// Asked only if joining finds no device that shows the code.
 	let firewall = Check::start();
 	let mut joining = Joining::new(device, app().name, &mut rng)?;
 	if let Some(secrets) = secrets {

@@ -138,7 +138,7 @@ fn join_with(
 	wait: Duration,
 	also: &[EntityId],
 ) -> Result<Json, Failure> {
-	// Asked as the join starts, for if it finds no inviting device.
+	// Asked only if the join finds no inviting device.
 	let firewall = Check::start();
 	let borrowed = nibkeep_node::borrow_network(library, &join.stop, UnwrapErr(SysRng))?;
 	// Stopped before the network was lent, as borrowing stops while it waits.

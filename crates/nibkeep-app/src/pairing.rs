@@ -176,7 +176,7 @@ fn wait_for_device(
 	code: &PairingCode,
 	waiting: &nibkeep_node::Waiting<'_>,
 ) -> Result<Json, Json> {
-	// Asked as the wait starts, for if no device comes.
+	// Asked only if no device comes.
 	let firewall = Check::start();
 	let paired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 		let now = clock();

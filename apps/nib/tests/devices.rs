@@ -352,6 +352,7 @@ fn the_firewall_is_asked_about_when_the_program_that_syncs_finds_no_device() {
 		);
 	});
 	assert_eq!(test.notes, notes);
+	assert_eq!(test.firewall_asked, 1);
 }
 
 #[test]
@@ -395,8 +396,8 @@ fn nib_sync_asks_the_program_that_syncs_this_device() {
 			"{listed}"
 		);
 	});
-	// Asked as the sync started, and not read.
-	assert_eq!(test.firewall_asked, 1);
+	// A device found: Windows' firewall is not asked, so no PowerShell starts to outlive nib.
+	assert_eq!(test.firewall_asked, 0);
 	assert!(
 		!test.notes.iter().any(|note| note.contains("firewall")),
 		"{:?}",

@@ -42,7 +42,7 @@ use nibkeep_std::{FILE, PHOTO, VIDEO};
 use nibkeep_time::{Day, Edtf};
 
 pub use environment::{
-	Account, Environment, Firewall, FirewallCheck, System, clear_git_variables, platform_keystore,
+	Account, Environment, Firewall, System, clear_git_variables, platform_keystore,
 };
 pub use mcp::McpServer;
 use nibkeep_node::pointer::{
@@ -2902,8 +2902,7 @@ pub fn run<E: Environment>(
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
-		let check = environment.check_firewall();
-		note_firewall_blocks(check, environment);
+		note_firewall_blocks(environment);
 	}
 	ran
 }
@@ -2917,10 +2916,10 @@ fn found_no_device(error: &CliError) -> bool {
 	)
 }
 
-/// Notes what of the firewall may keep the person's other devices out, as `check` answers,
-/// once a sync or adding a device found none of them.
-fn note_firewall_blocks<E: Environment>(check: FirewallCheck, environment: &mut E) {
-	for block in check.blocks() {
+/// Notes what of the firewall may keep the person's other devices out, asked once a sync or
+/// adding a device found none of them.
+fn note_firewall_blocks<E: Environment>(environment: &mut E) {
+	for block in environment.check_firewall() {
 		environment.note(&output::firewall_block(&block));
 	}
 }
@@ -2945,8 +2944,7 @@ pub fn run_timed<E: Environment>(
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
-		let check = environment.check_firewall();
-		note_firewall_blocks(check, environment);
+		note_firewall_blocks(environment);
 	}
 	ran?;
 	// What is still buffered is written now, so that printing counts all of it.
@@ -4023,8 +4021,6 @@ fn sync_command<E: Environment>(
 	if library.peers()?.is_empty() {
 		return Err(NodeError::NoOtherReplicas.into());
 	}
-	// Asked as the sync starts, which waits a while anyway, for if it finds no device.
-	let mut firewall = Some(environment.check_firewall());
 	// A program that syncs this device for all is asked to sync now; one that holds the role
 	// for a moment, as another nib sync, is waited for.
 	let waited = Instant::now();
@@ -4033,8 +4029,7 @@ fn sync_command<E: Environment>(
 			break role;
 		}
 		if library.sync_records(UnwrapErr(SysRng))?.holder()?.is_some() {
-			let asking = (cli, &mut firewall);
-			if let Some(asked) = ask_to_sync(library, wait, asking, environment, output)? {
+			if let Some(asked) = ask_to_sync(library, wait, cli, environment, output)? {
 				return asked;
 			}
 			continue;
@@ -4056,9 +4051,8 @@ fn sync_command<E: Environment>(
 		&& synced
 			.iter()
 			.all(|with| matches!(with.synced, Err(NodeError::NotFound)))
-		&& let Some(check) = firewall
 	{
-		note_firewall_blocks(check, environment);
+		note_firewall_blocks(environment);
 	}
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
@@ -4128,13 +4122,13 @@ fn pull_command<E: Environment>(
 const ASK_WAIT: Duration = Duration::from_mins(2);
 
 /// Asks the program that holds this device's sync role to sync with all the other devices
-/// it finds, waits until it did, and says what happened, as it recorded it, with what
-/// `firewall` answers if it found none: the result of `nib sync`. `None` if the holder let
-/// go of the role first, for `nib sync` to sync itself.
+/// it finds, waits until it did, and says what happened, as it recorded it, with what of
+/// the firewall may keep them out if it found none: the result of `nib sync`. `None` if the
+/// holder let go of the role first, for `nib sync` to sync itself.
 fn ask_to_sync<E: Environment>(
 	library: &mut Library,
 	wait: Duration,
-	(cli, firewall): (&Cli, &mut Option<FirewallCheck>),
+	cli: &Cli,
 	environment: &mut E,
 	output: &mut dyn Write,
 ) -> Result<Option<Result<(), CliError>>, CliError> {
@@ -4162,11 +4156,8 @@ fn ask_to_sync<E: Environment>(
 	let peers = library.peers()?;
 	let synced = records.synced_since(asked)?;
 	let failed = output::asked(&peers, &synced, json, output)?;
-	if !peers.is_empty()
-		&& peers.iter().all(|peer| !synced.contains_key(&peer.id))
-		&& let Some(check) = firewall.take()
-	{
-		note_firewall_blocks(check, environment);
+	if !peers.is_empty() && peers.iter().all(|peer| !synced.contains_key(&peer.id)) {
+		note_firewall_blocks(environment);
 	}
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
