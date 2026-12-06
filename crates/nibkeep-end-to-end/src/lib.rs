@@ -52,6 +52,20 @@ const KEPT: [&str; 8] = [
 	"NUMBER_OF_PROCESSORS",
 ];
 
+/// The folders that a person's profile on Windows holds already, which a device's home
+/// folder holds from the start. Programs of the system that `nib` starts, such as
+/// PowerShell, make them where they are missing. PowerShell keeps caches of its own in its
+/// folder whenever it runs, however it is started, so the check as a test ends leaves that
+/// folder out. Elsewhere there are none.
+const PROFILE: &[&str] = if cfg!(windows) {
+	&["AppData/Roaming", POWERSHELL]
+} else {
+	&[]
+};
+
+/// PowerShell's folder in a profile on Windows.
+const POWERSHELL: &str = "AppData/Local/Microsoft/Windows/PowerShell";
+
 /// Whether the program is on this device: not on another one, such as a phone, to which tests
 /// go without it, unless `NIBKEEP_NIB` names it there.
 #[must_use]
@@ -276,9 +290,9 @@ impl EndToEnd {
 		&self.0.folder
 	}
 
-	/// A new device, with folders of its own: its library's, still empty, a home folder, a
-	/// folder of NibKeep's state, a temporary folder, a passphrase file, which every command
-	/// reads, and settings for Git.
+	/// A new device, with folders of its own: its library's, still empty, a home folder, with
+	/// what a profile on Windows holds there, a folder of NibKeep's state, a temporary
+	/// folder, a passphrase file, which every command reads, and settings for Git.
 	///
 	/// # Panics
 	///
@@ -305,6 +319,9 @@ impl EndToEnd {
 			&folders.temporary,
 		] {
 			fs::create_dir_all(folder).expect("makes the device's folders");
+		}
+		for folder in PROFILE {
+			fs::create_dir_all(folders.home.join(folder)).expect("makes the device's folders");
 		}
 		write_private(
 			&folders.passphrase_file,
@@ -508,10 +525,7 @@ impl Shared {
 					device.name
 				));
 			}
-			let written: Vec<OsString> = fs::read_dir(&device.home)
-				.expect("lists the home folder")
-				.map(|entry| entry.expect("an entry").file_name())
-				.collect();
+			let written = written_into(&device.home);
 			if !written.is_empty() {
 				failures.push(format!(
 					"{}: nib wrote {written:?} into its home folder",
@@ -547,6 +561,33 @@ impl Drop for Shared {
 	}
 }
 
+/// What was written into a device's home folder, as paths within it: each file or folder
+/// that the test did not make there, but for what PowerShell keeps in its folder.
+fn written_into(home: &Path) -> Vec<PathBuf> {
+	let made: BTreeSet<&Path> = PROFILE
+		.iter()
+		.flat_map(|folder| Path::new(folder).ancestors())
+		.collect();
+	let mut written = Vec::new();
+	let mut folders = vec![PathBuf::new()];
+	while let Some(folder) = folders.pop() {
+		for entry in fs::read_dir(home.join(&folder)).expect("lists the home folder") {
+			let entry = entry.expect("an entry");
+			let path = folder.join(entry.file_name());
+			if path == Path::new(POWERSHELL) {
+				continue;
+			}
+			if made.contains(path.as_path()) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+				folders.push(path);
+			} else {
+				written.push(path);
+			}
+		}
+	}
+	written.sort();
+	written
+}
+
 /// A device's folders, and its passphrase.
 #[derive(Clone)]
 struct Folders {
@@ -573,7 +614,9 @@ impl Folders {
 	/// entry, and libraries outside the test's folder.
 	///
 	/// On Windows, the program finds the person's known folders, such as Downloads, through
-	/// the system, which reads none of these variables.
+	/// the system. Their settings name most of them within `%USERPROFILE%`, which the system
+	/// takes from the program's environment, so they are within the device's home folder. A
+	/// folder that the person moved, such as Documents into OneDrive, stays theirs.
 	fn environment(&self) -> Vec<(&'static str, OsString)> {
 		let mut variables: Vec<(&'static str, OsString)> = KEPT
 			.iter()
@@ -1217,6 +1260,39 @@ mod tests {
 		assert_eq!(
 			dbus_address(Path::new("/tmp/end to end, keystore/no-bus")),
 			"unix:path=/tmp/end%20to%20end%2c%20keystore/no-bus"
+		);
+	}
+
+	#[test]
+	fn what_powershell_keeps_in_a_profile_is_not_counted_as_written() {
+		let (build, _) = build_folder();
+		let home = nibkeep_testkit::empty_directory(
+			build.parent().expect("target").join("tmp"),
+			"written into a home folder",
+		);
+		for folder in PROFILE {
+			fs::create_dir_all(home.join(folder)).expect("makes the profile's folders");
+		}
+		if cfg!(windows) {
+			fs::write(
+				home.join(POWERSHELL)
+					.join("StartupProfileData-NonInteractive"),
+				"",
+			)
+			.expect("writes PowerShell's cache");
+		}
+		assert_eq!(written_into(&home), Vec::<PathBuf>::new());
+		// What nib would write, in the profile's folders as beside them, is all counted.
+		fs::create_dir_all(home.join("AppData/Local/NibKeep")).expect("makes a folder");
+		fs::write(home.join(".nibkeep"), "").expect("writes a file");
+		let deepest = if cfg!(windows) {
+			"AppData/Local/NibKeep"
+		} else {
+			"AppData"
+		};
+		assert_eq!(
+			written_into(&home),
+			[PathBuf::from(".nibkeep"), PathBuf::from(deepest)]
 		);
 	}
 }
