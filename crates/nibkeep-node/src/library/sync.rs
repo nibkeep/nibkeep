@@ -489,6 +489,8 @@ pub struct Syncing<'a> {
 	records: Option<Records>,
 	/// The pass of removals whose challenges this sync puts to the other replica, if one is.
 	removals: Option<&'a mut Removals>,
+	/// The spaces that received changes, which migrate once received.
+	received: BTreeSet<SpaceId>,
 }
 
 /// A batch of what a sync receives of a space, saved together ([technical design: saving in
@@ -579,6 +581,7 @@ impl<'a> Syncing<'a> {
 			plan: None,
 			records: None,
 			removals: None,
+			received: BTreeSet::new(),
 		}
 	}
 
@@ -1301,6 +1304,7 @@ impl Holder for Syncing<'_> {
 		}
 		if received {
 			self.plan = None;
+			self.received.insert(space);
 		}
 		self.received_in_batch()?;
 		Ok(received)
@@ -1386,7 +1390,14 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		self.save_received_checks();
 		// What came may define types, or change the lists of languages.
-		self.library.read_again(space)
+		self.library.read_again(space)?;
+		// What came in a type's old shape, as from a device with an older program, moves to
+		// its newer one.
+		if self.received.remove(&space) {
+			let now = (self.now)();
+			self.library.migrate_quietly(space, now, &mut self.rng);
+		}
+		Ok(())
 	}
 
 	fn pause(&mut self) -> Result<(), NodeError> {
@@ -1838,6 +1849,8 @@ impl<'a> Joining<'a> {
 					wall: std::cell::Cell::new(super::wall_clock()),
 					accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
 					acting: None,
+					migrations: nibkeep_std::migrations(),
+					migrating: false,
 					thumbnailer: None,
 				};
 				library.refresh_languages()?;

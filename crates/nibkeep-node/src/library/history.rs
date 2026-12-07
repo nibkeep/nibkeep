@@ -6,7 +6,7 @@ use nibkeep_base::{EntityId, SpaceId, StatementId};
 use std::collections::BTreeMap;
 
 use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{FieldName, Qualifiers, Value, fields};
+use nibkeep_model::{FieldName, MigrationName, Qualifiers, Value, fields};
 use nibkeep_time::{Day, Edtf, Timestamp};
 
 use super::entities::{EntityView, display_name, entity_view};
@@ -56,6 +56,9 @@ pub struct PastValue {
 	/// What the move that carried it from another space noted of it, if one did: the
 	/// mover's account, which only that space proves.
 	pub carried: Option<Carried>,
+	/// The migration that wrote it, and the statements it moved it from, as its note says:
+	/// the migrating device's account, not proof.
+	pub migrated: Option<(MigrationName, Vec<StatementId>)>,
 }
 
 /// What a move noted of a value that it carried from another space, as its mover's account
@@ -156,6 +159,10 @@ impl Library {
 							replaced: storage.superseded_at(id)?,
 							author,
 							carried,
+							migrated: statement
+								.qualifiers
+								.get(&fields::MIGRATED_FROM)
+								.and_then(nibkeep_model::migration::read_note),
 						});
 					}
 				}

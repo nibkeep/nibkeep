@@ -540,3 +540,38 @@ fn what_an_ai_agent_may_not_write_counts_nowhere_it_arrives() {
 		);
 	}
 }
+
+/// Moves a book's name to a title of its own.
+fn to_title(
+	migrating: &nibkeep_model::migration::Migrating<'_>,
+) -> Vec<nibkeep_model::migration::Write> {
+	migrating
+		.of_field(&fields::NAME)
+		.map(|statement| {
+			nibkeep_model::migration::Write::new(
+				FieldName::from_static("local.title"),
+				statement.value.clone(),
+				[statement.id],
+			)
+		})
+		.collect()
+}
+
+#[test]
+fn an_ai_agent_migrates_nothing() {
+	let mut devices = Devices::new("ai agent migrates nothing", false);
+	let personal = devices.personal();
+	let book = devices.book.clone();
+	devices.libraries[AGENT].set_migrations(vec![nibkeep_model::migration::Migration {
+		name: "local.titles".parse().expect("a name"),
+		of_type: book,
+		replaces: vec![fields::NAME],
+		run: to_title,
+	}]);
+	let at = devices.tick();
+	let agent = &mut devices.libraries[AGENT];
+	assert!(refused(&agent.migrate(personal, at, &mut devices.rng)));
+	// Nor after a write of its own, which would write the migration's notes.
+	devices.add(AGENT, "Caliban's War");
+	assert_eq!(devices.books(AGENT), ["Caliban's War", "Leviathan Wakes"]);
+}

@@ -165,6 +165,8 @@ Any value can be purged through the key of the change that asserted it ([technic
 - every other that asserted it too, as devices that run one migration at once do ([Data model](model.md#12-migrations)), or that asserted another statement under its ID, as only a faulty replica does;
 - the purges that state it again.
 
+A value that a migration wrote is purged with the statements it was moved from, as its note names them, and theirs ([Data model](model.md#12-migrations)), so that no older shape keeps it.
+
 A copy asserted concurrently on a replica that had not seen the purge needs a further purge. So do the values of one change that two replicas purge concurrently, one each, as each purge states the other's value again.
 
 **Restoring.** A change whose header names `restores` gives back what purges destroyed, as a copy that waits before purging does when its owner stops a purge ([technical design](../Technical-design.md#911-copies-that-wait)).

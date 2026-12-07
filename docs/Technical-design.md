@@ -112,10 +112,12 @@ The rules are in the [data model specification](spec/model.md#6-current-values).
 
 - **A migration moves statements to a newer shape** of a type: to new fields, or to new entities, such as a book's publication date to its edition. Every change to the standard vocabulary beyond a new field reaches existing spaces this way. A field never changes its meaning: a new meaning takes a new name, as in the AT Protocol's Lexicon. Likewise, a migration never changes once released.
 - **Ordinary changes.** A migration's changes count by roles like any other's. In a shared space, editors' and admins' devices migrate, and a viewer's device reads the old shape until one of them does.
+- **It runs by itself.** Each device runs the migrations that its program knows on a space after each write there and each sync that brought changes, wherever values of an old shape are current, as when a device with an older program wrote them. An AI agent's replica, which may write no note, migrates nothing, nor does a viewer's. A migration that moves or writes a secret field waits until the secrets are open. `nib migrate` shows what is left, and moves it with `--yes`.
+- **A correction made meanwhile follows the value.** A device with an older program may correct a value while another migrates it. Once the correction arrives, it is migrated in place of what the migration wrote from the value: each statement that a migration writes supersedes what it wrote before, on the same entity, from a statement that the value it comes from replaced.
 - **IDs derived from what it replaces,** so devices that run a migration at once write one statement, and make one edition, not two. An ID never hashes what a statement says: a secret statement's ID is in its change's header, which relays read, so a password hashed into it could be guessed offline.
 - **What it writes depends on its inputs alone,** so every device writes the same statement under each ID.
 - **Two changes may assert one statement.** It counts from the earliest, and a purge takes both. So purging a value that two members' devices migrated at once needs an admin, as for a value another member wrote.
-- **A note, not proof.** Each value a migration writes names the migration and the statements it replaced, in `org.nibkeep.migrated-from`. Values compare without the note, so a migrated copy and the same value typed again stay one. An AI agent writes no note; this is the one rule of the log that migrations add. A purge of a migrated value is to follow the note, or a purged password would stay in the history of its old field.
+- **A note, not proof.** Each value a migration writes names the migration and the statements it replaced, in `org.nibkeep.migrated-from`. Values compare without the note, so a migrated copy and the same value typed again stay one. An AI agent writes no note; this is the one rule of the log that migrations add. A purge of a migrated value follows the note, and the notes of what it names, so that a purged password stays in no history of its old field.
 - **Predictable IDs** let a device plant a statement where a migration will write. That gives it no more than editing the value would, and history shows it.
 
 The rules are in the [data model specification](spec/model.md#12-migrations).
@@ -1183,7 +1185,7 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 - **Making an ordinary file secret** outside trees, as trees do ([15.1](#151-secrets-in-trees)).
 - **Importers and exporters for CSV and KeePass's KDBX,** as plugins, and **no core dumps** from the programs that hold secrets.
 - **Separate apps:** joining by a link, and file providers ([section 7.10](#710-separate-apps-on-one-library)).
-- **Running migrations** ([5.7](#57-migrations)), with the first change to the standard vocabulary after version 1; it changes no format. The code that runs one shows first what it would change, as `nib purge` does. It carries over to the new shape a correction made while devices migrated, and writes under a random ID where the derived one is taken. Purges follow a migrated value's note to the statements it replaced. An editor is told before purging a value that another member's device migrated too, which only an admin may purge.
+- **An editor told before purging a value that another member's device migrated too** ([5.7](#57-migrations)), which only an admin may purge.
 
 ## 20. Open questions
 

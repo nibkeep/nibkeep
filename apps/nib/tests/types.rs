@@ -354,3 +354,17 @@ std.login (Login), version 2
 	assert_eq!(shown["fields"][6]["name"], "std.password");
 	assert_eq!(shown["fields"][6]["label"], "Password");
 }
+
+#[test]
+fn nothing_is_left_to_migrate_while_no_standard_type_changed_its_shape() {
+	let mut test = library("types, migrate");
+	let shown = test.nib(&["migrate"]).expect("shows");
+	assert_eq!(
+		shown,
+		"Every value here is in its type's newest shape: nothing to migrate.\n"
+	);
+	assert_eq!(
+		test.json(&["migrate", "--yes"]),
+		serde_json::json!({ "moved": true, "migrations": [] })
+	);
+}

@@ -153,6 +153,22 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Imported, NodeError> {
+		// Its batches refer to what the ones before wrote, so what it brings in a type's old
+		// shape is migrated once it ends, not between them.
+		let was = std::mem::replace(&mut self.migrating, true);
+		let imported = self.import_all(space, directory, wall_millis, rng);
+		self.migrating = was;
+		self.migrate_quietly(space, wall_millis, rng);
+		imported
+	}
+
+	fn import_all(
+		&mut self,
+		space: SpaceId,
+		directory: &Path,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Imported, NodeError> {
 		let manifest = read_manifest(directory).map_err(NodeError::ExportDamaged)?;
 		self.check_not_purged_since(space, &manifest)?;
 		let unmatched = check_sums(directory)?

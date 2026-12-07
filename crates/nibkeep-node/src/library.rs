@@ -56,6 +56,7 @@ pub(crate) mod listing;
 pub(crate) mod media;
 pub(crate) mod members;
 pub(crate) mod merge;
+pub(crate) mod migrating;
 pub(crate) mod moving;
 pub(crate) mod planner;
 pub(crate) mod policies;
@@ -138,6 +139,11 @@ pub struct Library {
 	/// The AI client that the library acts as, if it does ([`Library::act_as_ai_agent`]):
 	/// its key signs the library's changes.
 	pub(crate) acting: Option<agents::Acting>,
+	/// The migrations it runs after each write and each sync: the standard types' unless
+	/// set otherwise.
+	pub(crate) migrations: Vec<nibkeep_model::migration::Migration>,
+	/// Whether it is migrating now, so that the changes it commits do not migrate again.
+	pub(crate) migrating: bool,
 }
 
 /// The computer's wall clock, in milliseconds since the Unix epoch.
@@ -376,6 +382,8 @@ impl Library {
 				wall: std::cell::Cell::new(wall_clock()),
 				accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
 				acting: None,
+				migrations: nibkeep_std::migrations(),
+				migrating: false,
 				thumbnailer: None,
 			})
 			.map(|mut library| {
@@ -633,6 +641,8 @@ impl Library {
 			wall: std::cell::Cell::new(wall_clock()),
 			accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
 			acting: None,
+			migrations: nibkeep_std::migrations(),
+			migrating: false,
 			thumbnailer: None,
 		})
 	}
@@ -1444,6 +1454,8 @@ impl Library {
 		if space != self.info.personal && self.space(space)?.is_group()? {
 			let _ = self.after_group_change(space, wall_millis, rng);
 		}
+		// What the write left in a type's old shape moves to its newer one.
+		self.migrate_quietly(space, wall_millis, rng);
 		Ok(())
 	}
 

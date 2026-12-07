@@ -59,6 +59,7 @@ pub use library::languages::{LanguageSettings, LanguagesFor};
 pub use library::links::{Linking, Links};
 pub use library::listing::Listing;
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
+pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,

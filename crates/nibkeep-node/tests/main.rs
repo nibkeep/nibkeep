@@ -31,6 +31,7 @@ mod leaving;
 mod linked_copies;
 mod logins;
 mod merges;
+mod migrations;
 mod moves;
 mod moving_secrets;
 mod nested_groups;

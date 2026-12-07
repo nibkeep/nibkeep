@@ -565,6 +565,17 @@ pub const PACKAGE: FieldName = FieldName::from_static("std.package");
 /// A space that a plugin is granted, by its ID in text form. A code.
 pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space");
 
+/// The migrations of the standard types, which every device runs on the spaces it may
+/// write to, after each write and each sync ([technical design: migrations]): none yet, as
+/// no standard type has changed the shape of its values since version 1 of the formats,
+/// only gained fields, which need none.
+///
+/// [technical design: migrations]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#57-migrations
+#[must_use]
+pub fn migrations() -> Vec<nibkeep_model::migration::Migration> {
+	Vec::new()
+}
+
 /// The standard types, as a space installs them.
 #[must_use]
 pub fn types() -> [TypeDef; 33] {

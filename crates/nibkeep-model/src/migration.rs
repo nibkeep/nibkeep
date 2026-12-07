@@ -14,11 +14,154 @@
 //! [technical design: migrations]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#57-migrations
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 
-use crate::{MigrationName, Value};
+use crate::{FieldName, MigrationName, Qualifiers, Statement, TypeName, Value};
+
+/// A migration: what moves the values of an old shape of a type to its newer shape. It is
+/// named as a type is, and never changes once released: one that does something else takes
+/// another name.
+///
+/// It runs on every entity of [`Migration::of_type`] that has current statements of the
+/// fields of the old shape, [`Migration::replaces`], wherever they are current, as when a
+/// device with an older program wrote them; it replaces every one of them, writing what
+/// [`Migration::run`] says and removing the rest.
+#[derive(Clone)]
+pub struct Migration {
+	/// Its name.
+	pub name: MigrationName,
+	/// The type whose entities it migrates.
+	pub of_type: TypeName,
+	/// The fields of the old shape, every current statement of which it replaces. It never
+	/// writes to them on an entity of the type it migrates, so that what it wrote is never
+	/// migrated again.
+	pub replaces: Vec<FieldName>,
+	/// What it writes for an entity, from what [`Migrating`] gives it: what that depends on
+	/// alone, in an order of its own, so that devices that run it at once write the same.
+	pub run: fn(&Migrating<'_>) -> Vec<Write>,
+}
+
+impl fmt::Debug for Migration {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("Migration")
+			.field("name", &self.name)
+			.field("of_type", &self.of_type)
+			.field("replaces", &self.replaces)
+			.finish_non_exhaustive()
+	}
+}
+
+/// What a migration is given for one entity: the entity's current statements of the fields
+/// it replaces, ordered by ID, and the IDs of the entities it may make for it.
+#[derive(Clone, Debug)]
+pub struct Migrating<'a> {
+	space: SpaceId,
+	migration: &'a MigrationName,
+	entity: EntityId,
+	statements: &'a [Statement],
+}
+
+impl<'a> Migrating<'a> {
+	/// What `migration` is given for `entity` of `space`: its current `statements` of the
+	/// fields it replaces, ordered by ID. Of a field whose last writer wins, only the one it
+	/// shows.
+	#[must_use]
+	pub const fn new(
+		space: SpaceId,
+		migration: &'a MigrationName,
+		entity: EntityId,
+		statements: &'a [Statement],
+	) -> Self {
+		Self {
+			space,
+			migration,
+			entity,
+			statements,
+		}
+	}
+
+	/// The entity it migrates.
+	#[must_use]
+	pub const fn entity(&self) -> EntityId {
+		self.entity
+	}
+
+	/// The entity's current statements of the fields it replaces, ordered by ID.
+	#[must_use]
+	pub const fn statements(&self) -> &'a [Statement] {
+		self.statements
+	}
+
+	/// The current statements of `field`, ordered by ID.
+	pub fn of_field<'b>(
+		&'b self,
+		field: &'b FieldName,
+	) -> impl Iterator<Item = &'a Statement> + 'b {
+		self.statements
+			.iter()
+			.filter(move |statement| statement.field == *field)
+	}
+
+	/// The ID of the entity that the migration makes for this one under `label`, such as an
+	/// edition for a book, by which values it writes may refer to it ([`entity_id`]).
+	#[must_use]
+	pub fn made(&self, label: &str) -> EntityId {
+		entity_id(self.space, self.migration, self.entity, label)
+	}
+}
+
+/// A statement that a migration writes, from statements it replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Write {
+	/// Where it goes: `None` for the entity migrated, or the label of an entity that the
+	/// migration makes for it ([`Migrating::made`]).
+	pub made: Option<String>,
+	/// The field.
+	pub field: FieldName,
+	/// The value.
+	pub value: Value,
+	/// Its qualifiers, to which the migration's note is added.
+	pub qualifiers: Qualifiers,
+	/// The statements it comes from, of those the migration was given: at least one.
+	pub replaces: BTreeSet<StatementId>,
+}
+
+impl Write {
+	/// A statement of the entity migrated, that its `field` has `value`, from the statements
+	/// `replaces`.
+	#[must_use]
+	pub fn new(
+		field: FieldName,
+		value: Value,
+		replaces: impl IntoIterator<Item = StatementId>,
+	) -> Self {
+		Self {
+			made: None,
+			field,
+			value,
+			qualifiers: Qualifiers::new(),
+			replaces: replaces.into_iter().collect(),
+		}
+	}
+
+	/// The statement, of the entity that the migration makes under `label` instead.
+	#[must_use]
+	pub fn of_made(mut self, label: &str) -> Self {
+		self.made = Some(label.to_owned());
+		self
+	}
+
+	/// The statement, with these qualifiers.
+	#[must_use]
+	pub fn with_qualifiers(mut self, qualifiers: Qualifiers) -> Self {
+		self.qualifiers = qualifiers;
+		self
+	}
+}
 
 /// The context of the key that a migrated statement's ID is derived from.
 const STATEMENTS: &str = "nibkeep 2026-11 migrated statements";

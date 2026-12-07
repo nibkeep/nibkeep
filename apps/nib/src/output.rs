@@ -4919,6 +4919,10 @@ pub(crate) fn history(
 								"recorded": carried.recorded.map(moment_json),
 								"replaced": carried.replaced.map(moment_json),
 							})),
+							"migrated": value.migrated.as_ref().map(|(migration, replaced)| json!({
+								"migration": migration.to_string(),
+								"replaced": replaced.iter().map(ToString::to_string).collect::<Vec<_>>(),
+							})),
 						})
 					})
 					.collect();
@@ -4962,7 +4966,8 @@ pub(crate) fn history(
 }
 
 /// What `nib history` notes of a past value: its language, its valid time, a purge that
-/// stated it again, a move that carried it, and when it was replaced.
+/// stated it again, a move that carried it, a migration that moved it to its type's newer
+/// shape, and when it was replaced.
 fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String> {
 	let mut notes = Vec::new();
 	if let Some(language) = &value.language {
@@ -4981,6 +4986,9 @@ fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String>
 	// one carried current may be replaced here since.
 	if let Some(carried) = &value.carried {
 		notes.push(carried_text(carried, zone));
+	}
+	if let Some((migration, _)) = &value.migrated {
+		notes.push(format!("moved to a newer shape by {migration}"));
 	}
 	if let Some(replaced) = value.replaced
 		&& value
@@ -7755,6 +7763,52 @@ fn copies_text(copies: &Copies, output: &mut dyn Write) -> Result<(), CliError> 
 		)?;
 	}
 	writeln!(output, "It takes {}.", amount_text(copies.size))?;
+	Ok(())
+}
+
+/// What `nib migrate` found left in an older shape, or moved, with `moved`.
+pub(crate) fn migrations(
+	migrated: &[nibkeep_node::Migrated],
+	moved: bool,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let migrations: Vec<serde_json::Value> = migrated
+			.iter()
+			.map(|migrated| {
+				json!({
+					"migration": migrated.migration.to_string(),
+					"entities": migrated.entities,
+					"statements": migrated.statements,
+				})
+			})
+			.collect();
+		return print_json(&json!({ "moved": moved, "migrations": migrations }), output);
+	}
+	if migrated.is_empty() {
+		writeln!(
+			output,
+			"Every value here is in its type's newest shape: nothing to migrate."
+		)?;
+		return Ok(());
+	}
+	for migrated in migrated {
+		let verb = if moved { "moved" } else { "would move" };
+		writeln!(
+			output,
+			"{} {verb} {} of {}.",
+			migrated.migration,
+			count(migrated.statements, "value", "values"),
+			count(migrated.entities, "entity", "entities"),
+		)?;
+	}
+	if !moved {
+		writeln!(
+			output,
+			"nib migrate --yes moves them now; any write or sync here does too."
+		)?;
+	}
 	Ok(())
 }
 

@@ -624,6 +624,21 @@ pub enum NodeError {
 	/// set the change aside ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#14-ai-agents)).
 	#[error("an AI agent may not {0}; the user can, on a device of theirs")]
 	AiAgentMayNot(&'static str),
+	/// This replica may not edit the space, as a viewer's, so it moves no values to their
+	/// type's newer shape: an editor's or an admin's device does.
+	#[error(
+		"this device may not edit the space, so it leaves moving values to their type's newer \
+		 shape to an editor's or an admin's device"
+	)]
+	MayNotMigrate,
+	/// A migration would write what it may not, so it writes nothing: a program's fault.
+	#[error("the migration {migration} is faulty, so it moved nothing: {reason}")]
+	FaultyMigration {
+		/// The migration.
+		migration: nibkeep_model::MigrationName,
+		/// What it would write that it may not.
+		reason: &'static str,
+	},
 	/// An AI client asked to work on the user's replica, where the person did not allow AI
 	/// agents ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#14-ai-agents)).
 	#[error(

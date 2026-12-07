@@ -162,6 +162,7 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 		"Entities",
 		&[
 			"new", "show", "edit", "list", "find", "history", "merge", "move", "purge", "type",
+			"migrate",
 		],
 	),
 	(
@@ -406,6 +407,17 @@ pub enum Command {
 		/// library was open; then verifies the whole library.
 		#[arg(long, conflicts_with = "export")]
 		drive_checked: bool,
+	},
+	/// Shows or moves the values left in an older shape of their type.
+	///
+	/// A migration moves such values to their type's newer shape. Every write and sync here
+	/// runs it by itself, so this shows what it has left, as on a device that may not edit
+	/// the space, or says why it failed. With --yes, moves them now. In the space chosen, or
+	/// the one --space names.
+	Migrate {
+		/// Moves them now.
+		#[arg(long)]
+		yes: bool,
 	},
 	/// Adds an entity of a type, with its values.
 	///
@@ -3177,6 +3189,9 @@ fn run_command<E: Environment>(
 			environment,
 			output,
 		),
+		Command::Migrate { yes } => {
+			migrate_command(&mut library, *yes, cli.json, environment, output)
+		}
 		_ => library_command(&mut library, cli, &folder, environment, timings, output),
 	};
 	// An entity named ambiguously is told apart by what the library knows of each.
@@ -6093,6 +6108,24 @@ fn history_command<E: Environment>(
 	}
 	let name_of = |entity| library.name(space, entity).ok().flatten();
 	output::history(&history, &name_of, &environment.time_zone(), json, output)
+}
+
+/// `nib migrate`: what migrations have left in the space, and with `yes`, moving it.
+fn migrate_command<E: Environment>(
+	library: &mut Library,
+	yes: bool,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let space = library.default_space();
+	let migrated = if yes {
+		let now = environment.now();
+		library.migrate(space, now, environment.rng())?
+	} else {
+		library.pending_migrations(space)?
+	};
+	output::migrations(&migrated, yes, json, output)
 }
 
 /// Runs `nib new`, in the personal space: adds an entity of a type, with values as

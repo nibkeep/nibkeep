@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Value};
+use nibkeep_model::{FieldName, Value, fields};
 use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PATH};
 
 use super::Library;
@@ -147,6 +147,7 @@ impl Library {
 		if statements.is_empty() {
 			return Err(NodeError::NoValue(field.clone()));
 		}
+		with_migrated_from(state, &mut statements)?;
 		let of_secrets = open.stored.secret_fields().contains(field);
 		let ContentsPurged {
 			contents,
@@ -399,6 +400,51 @@ impl Library {
 
 /// A place where a file was found: its device, and its path there.
 type Place = (EntityId, String);
+
+/// Adds the statements that the migrated values among `statements` were moved from, as
+/// their notes name them, and theirs in turn, so that a purged value stays in no older
+/// shape's history: only those that the change which wrote the value replaced or took
+/// away, as a note is no proof.
+fn with_migrated_from<S: Statements>(
+	state: &nibkeep_model::State<S>,
+	statements: &mut Vec<StatementId>,
+) -> Result<(), NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let storage = state.storage();
+	let mut next = statements.clone();
+	while let Some(id) = next.pop() {
+		let Some(statement) = state.statement(id)? else {
+			continue;
+		};
+		let noted = statement
+			.qualifiers
+			.get(&fields::MIGRATED_FROM)
+			.and_then(nibkeep_model::migration::read_note);
+		let Some((_, from)) = noted else {
+			continue;
+		};
+		let replaced = storage.replaced(id)?;
+		let mut changes = storage.asserted_again(id)?;
+		changes.extend(storage.get(id)?.and_then(|recorded| recorded.change));
+		for from in from {
+			if statements.contains(&from) || state.statement(from)?.is_none() {
+				continue;
+			}
+			let took_away = storage.removals(from)?.iter().any(|removal| {
+				removal
+					.change
+					.is_some_and(|change| changes.contains(&change))
+			});
+			if replaced.contains(&from) || took_away {
+				statements.push(from);
+				next.push(from);
+			}
+		}
+	}
+	Ok(())
+}
 
 /// Of the entities that hold the content a purge takes, `holders`, those that lose it too
 /// besides the one purged, `purged`, and the thumbnails made of it, which a purge names

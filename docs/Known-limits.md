@@ -293,7 +293,8 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 ### Types and vocabulary
 
-- **The standard vocabulary in existing spaces is not brought up to date:** that needs migrations, whose IDs and note are settled but which nothing runs yet ([technical design](Technical-design.md#57-migrations)).
+- **A value removed on a device with an older program while another device migrated it stays in its new shape,** with no conflict, as a value's history that conflicts look at stays within its field, and the migrated value is in another. *Mitigation:* a migrated value's history that reaches across fields through its note, so that its removal is a conflict, as an edit made apart from a removal is.
+- **An editor is not told before purging a value that another member's device migrated too,** which only an admin may purge, so the purge does not take that member's copy ([technical design](Technical-design.md#19-decided-not-built-yet)).
 - **Qualifiers that types define** are not possible yet.
 - **A record's fields are ordered by label,** after the vocabulary's, as types keep no order of their fields, and a person cannot order them; only an imported record keeps the order of the app it came from (`std.imported-order`). *Mitigation:* the same field on any record, which the person sets by moving a field.
 
