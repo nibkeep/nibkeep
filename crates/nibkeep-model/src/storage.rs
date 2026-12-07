@@ -218,6 +218,27 @@ pub trait Statements {
 		field: &FieldName,
 	) -> Result<Vec<StatementId>, Self::Error>;
 
+	/// How many statements of an entity's field are current. A storage that can count them
+	/// at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn count_current(&self, entity: EntityId, field: &FieldName) -> Result<usize, Self::Error> {
+		count_current_one_by_one(self, entity, field)
+	}
+
+	/// Whether a current statement of an entity's field replaced others, as
+	/// [`Statements::replaced`] tells: whether a value of the field has a history, without
+	/// which values neither merge nor clash. A storage that can tell it at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn has_history(&self, entity: EntityId, field: &FieldName) -> Result<bool, Self::Error> {
+		has_history_one_by_one(self, entity, field)
+	}
+
 	/// The fields of an entity that have statements, current or superseded, each with them,
 	/// ordered by field and by ID.
 	///
@@ -494,6 +515,36 @@ pub trait Statements {
 		ids: impl IntoIterator<Item = StatementId>,
 		removal: Removal,
 	) -> Result<(), Self::Error>;
+}
+
+/// [`Statements::count_current`], by looking at each statement of the field in turn.
+fn count_current_one_by_one<S: Statements + ?Sized>(
+	storage: &S,
+	entity: EntityId,
+	field: &FieldName,
+) -> Result<usize, S::Error> {
+	let mut current = 0;
+	for id in storage.of_field(entity, field)? {
+		if !storage.is_superseded(id)? {
+			current += 1;
+		}
+	}
+	Ok(current)
+}
+
+/// [`Statements::has_history`], by looking at each statement of the field in turn: first
+/// at what it replaced, which most statements tell quickly, being nothing.
+fn has_history_one_by_one<S: Statements + ?Sized>(
+	storage: &S,
+	entity: EntityId,
+	field: &FieldName,
+) -> Result<bool, S::Error> {
+	for id in storage.of_field(entity, field)? {
+		if !storage.replaced(id)?.is_empty() && !storage.is_superseded(id)? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Which of the statements whose IDs an operation names it supersedes.
@@ -1042,6 +1093,28 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(merged(self.ordinary.of_field(entity, field)?, opened))
 	}
 
+	/// Counts them in the ordinary storage, which holds all of them when no secret statement
+	/// of the field is opened.
+	fn count_current(&self, entity: EntityId, field: &FieldName) -> Result<usize, S::Error> {
+		let Ok(opened) = self.opened.of_field(entity, field);
+		if opened.is_empty() {
+			self.ordinary.count_current(entity, field)
+		} else {
+			count_current_one_by_one(self, entity, field)
+		}
+	}
+
+	/// Asks the ordinary storage, which holds all of them when no secret statement of the
+	/// field is opened.
+	fn has_history(&self, entity: EntityId, field: &FieldName) -> Result<bool, S::Error> {
+		let Ok(opened) = self.opened.of_field(entity, field);
+		if opened.is_empty() {
+			self.ordinary.has_history(entity, field)
+		} else {
+			has_history_one_by_one(self, entity, field)
+		}
+	}
+
 	fn of_entity(&self, entity: EntityId) -> Result<Vec<(FieldName, Vec<StatementId>)>, S::Error> {
 		let mut fields = self.ordinary.of_entity(entity)?;
 		let Ok(opened) = self.opened.of_entity(entity);
@@ -1199,10 +1272,15 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	/// What the ordinary statements' notes say, with what an opened secret statement's seal
-	/// says it replaced ([`Layers::open_replaced`]).
+	/// says it replaced ([`Layers::open_replaced`]), unless an ordinary statement has its ID:
+	/// such a secret does not count.
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
 		let Ok(opened) = self.opened.replaced(id);
-		Ok(merged(self.ordinary.replaced(id)?, opened))
+		let ordinary = self.ordinary.replaced(id)?;
+		if opened.is_empty() || self.ordinary.contains(id)? {
+			return Ok(ordinary);
+		}
+		Ok(merged(ordinary, opened))
 	}
 
 	/// Notes it with the ordinary statements: what an assertion superseded, which a change's

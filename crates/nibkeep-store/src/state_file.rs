@@ -50,6 +50,14 @@ const WRITING_CACHE_KIB: i64 = 128 * 1024;
 /// import above took 94 seconds with SQLite's default.
 const CHECKPOINT_PAGES: i64 = 10_000;
 
+/// How many prepared statements of the state file are kept to be run again. rusqlite keeps
+/// 16, but the file runs some 60 different statements, some in a form for each number of
+/// fields asked for, and an import of real data runs 42 of them. With 16 kept, each was
+/// prepared anew almost every time it ran: importing 66,147 entities and credits on a
+/// Windows laptop took 157 seconds rather than 126. Statements are prepared only when they
+/// are run, so room left unused costs nothing.
+const STATEMENTS_KEPT: usize = 128;
+
 /// The tables and indexes of the state file.
 ///
 /// Statements are numbered as they come, and the indexes of the search refer to them by
@@ -847,6 +855,9 @@ fn open_database(
 		.connection()
 		.pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES)
 		.map_err(database_error)?;
+	database
+		.connection()
+		.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
 	Ok(database)
 }
 
@@ -1059,6 +1070,31 @@ impl Statements for StateFile {
 			params![self.held_number(entity)?, field.as_str()],
 			|row| statement_id(row, 0),
 		)
+	}
+
+	/// In one query: a statement held is current while its row has no time of supersession.
+	fn count_current(&self, entity: EntityId, field: &FieldName) -> Result<usize, StoreError> {
+		self.count(
+			"SELECT count(*) FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded_millis IS NULL",
+			params![self.held_number(entity)?, field.as_str()],
+		)
+	}
+
+	/// In one query, which goes through the index of fields and reads the row of a statement,
+	/// to see whether it is current, only if it replaced others, which most did not. Looking
+	/// up every statement of the field by its ID instead would read pages from all over the
+	/// file, and a field with hundreds of values, such as the cast of a film, is looked at
+	/// each time one is added.
+	fn has_history(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
+		let current = self.query(
+			"SELECT coalesce(max(superseded_millis IS NULL), 0) FROM statements
+				WHERE entity = ?1 AND field = ?2
+					AND EXISTS (SELECT 1 FROM replaced WHERE replaced.id = statements.id)",
+			params![self.held_number(entity)?, field.as_str()],
+			|row| row.get::<_, bool>(0).map_err(database_error),
+		)?;
+		Ok(current.into_iter().next().unwrap_or(false))
 	}
 
 	fn of_entity(

@@ -186,7 +186,8 @@ where
 	Ok(())
 }
 
-/// Checks that two states note alike what each statement replaced.
+/// Checks that two states note alike what each statement replaced, and so count alike the
+/// current statements of each field and tell alike whether one of them replaced others.
 fn same_history<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
 where
 	A: Statements<Error = Infallible>,
@@ -198,6 +199,20 @@ where
 			one.storage().replaced(id).infallible(),
 			other.storage().replaced(id).infallible()
 		);
+	}
+	for n in 0..3 {
+		let entity = entity(n);
+		for name in FIELDS {
+			let field = field(name);
+			prop_assert_eq!(
+				one.storage().count_current(entity, &field).infallible(),
+				other.storage().count_current(entity, &field).infallible()
+			);
+			prop_assert_eq!(
+				one.storage().has_history(entity, &field).infallible(),
+				other.storage().has_history(entity, &field).infallible()
+			);
+		}
 	}
 	Ok(())
 }
@@ -223,8 +238,16 @@ proptest! {
 	fn opened_secrets_answer_as_if_kept_with_the_ordinary_statements(
 		operations in prop::collection::vec(ordinary(), 0..24),
 		secrets in secrets(),
+		seals in prop::collection::vec(prop::collection::btree_set(0..12_u16, 0..3), 6),
 		opened_first in any::<bool>(),
 	) {
+		// What the seal of each secret, 6 to 11, says it replaced.
+		let sealed = |id: StatementId| -> Vec<StatementId> {
+			(6..12_u16)
+				.zip(&seals)
+				.find(|(n, _)| statement_id(*n) == id)
+				.map_or_default(|(_, seal)| seal.iter().map(|&n| statement_id(n)).collect())
+		};
 		// A secret with the ID of an ordinary statement does not count, whatever arrived
 		// first.
 		let asserted: BTreeSet<StatementId> = operations
@@ -248,6 +271,7 @@ proptest! {
 				layered
 					.storage_mut()
 					.open(secret, Origin::new(*recorded, None));
+				layered.storage_mut().open_replaced(secret.id, sealed(secret.id));
 			}
 		};
 		if opened_first {
@@ -265,8 +289,13 @@ proptest! {
 		if !opened_first {
 			open(&mut layered);
 		}
+		// What a secret that does not count replaced does not count either.
 		for (secret, recorded) in &counting {
 			together.apply(&Operation::assert(secret.clone()), *recorded).infallible();
+			together
+				.storage_mut()
+				.note_replaced(secret.id, sealed(secret.id))
+				.infallible();
 		}
 		same_answers(&layered, &together)?;
 		same_history(&layered, &together)?;
@@ -336,6 +365,40 @@ fn an_opened_secret_with_the_id_of_an_ordinary_statement_does_not_count() {
 		[entity(1), entity(2)]
 	);
 	assert_eq!(state.statements().infallible().len(), 2);
+}
+
+/// What the seal of an opened secret says it replaced counts only for a secret that counts:
+/// not for an ordinary statement with its ID, which a faulty device sealed it under.
+#[test]
+fn what_an_opened_secret_replaced_counts_only_for_a_secret_that_counts() {
+	let mut state = State::in_storage(Layers::new(Memory::default()));
+	state
+		.apply(
+			&Operation::assert(statement(1, 1, NAME, text("Ada"))),
+			at(1),
+		)
+		.infallible();
+	let storage = state.storage_mut();
+	storage.open(
+		&statement(1, 2, NAME, text("hunter2")),
+		Origin::new(at(2), None),
+	);
+	storage.open_replaced(statement_id(1), [statement_id(8)]);
+	storage.open(
+		&statement(2, 2, NAME, text("Grace")),
+		Origin::new(at(2), None),
+	);
+	storage.open_replaced(statement_id(2), [statement_id(9)]);
+	let (storage, name) = (state.storage(), field(NAME));
+	nibkeep_testkit::assert_empty!(storage.replaced(statement_id(1)).infallible());
+	assert!(!storage.has_history(entity(1), &name).infallible());
+	assert_eq!(storage.count_current(entity(1), &name).infallible(), 1);
+	assert_eq!(
+		storage.replaced(statement_id(2)).infallible(),
+		[statement_id(9)]
+	);
+	assert!(storage.has_history(entity(2), &name).infallible());
+	assert_eq!(storage.count_current(entity(2), &name).infallible(), 1);
 }
 
 /// A retraction of secret statements takes away the secret statements with its IDs, whether
@@ -502,4 +565,51 @@ fn an_entity_whose_statements_were_all_replaced_is_still_described() {
 	assert_eq!(state.storage().described().infallible(), [entity(1)]);
 	let then = State::in_storage(AsOf::new(state.storage(), 0));
 	nibkeep_testkit::assert_empty!(then.storage().described().infallible());
+}
+
+#[test]
+fn a_field_counts_its_current_statements_and_tells_whether_one_replaced_others() {
+	let note = field("org.example.note");
+	let mut state = State::new();
+	let answers = |state: &State<Memory>| {
+		(
+			state.storage().count_current(entity(1), &note).infallible(),
+			state.storage().has_history(entity(1), &note).infallible(),
+		)
+	};
+	assert_eq!(answers(&state), (0, false));
+	state
+		.apply(
+			&common::set(1, 1, "org.example.note", text("Milk"), &[]),
+			at(1),
+		)
+		.infallible();
+	assert_eq!(answers(&state), (1, false));
+	// An edit replaces the statement it corrects, which is no longer current.
+	state
+		.apply(
+			&common::set(2, 1, "org.example.note", text("Oat milk"), &[1]),
+			at(2),
+		)
+		.infallible();
+	assert_eq!(answers(&state), (1, true));
+	// A value added beside it replaced nothing.
+	state
+		.apply(
+			&common::set(3, 1, "org.example.note", text("Eggs"), &[]),
+			at(3),
+		)
+		.infallible();
+	assert_eq!(answers(&state), (2, true));
+	// Once the edit is removed, no current statement replaced another.
+	state
+		.apply(&Operation::retract(entity(1), [statement_id(2)]), at(4))
+		.infallible();
+	assert_eq!(answers(&state), (1, false));
+	// Another entity's field is apart.
+	assert_eq!(
+		state.storage().count_current(entity(2), &note).infallible(),
+		0
+	);
+	assert!(!state.storage().has_history(entity(2), &note).infallible());
 }

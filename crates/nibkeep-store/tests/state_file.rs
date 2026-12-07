@@ -175,17 +175,7 @@ where
 			excerpt.statements().infallible(),
 			other_excerpt.statements().infallible()
 		);
-		for field in FIELDS {
-			let field = field.parse().expect("a field name");
-			prop_assert_eq!(
-				read(one.current(entity, &field)),
-				other.current(entity, &field).infallible()
-			);
-			prop_assert_eq!(
-				read(one.last_written(entity, &field)),
-				other.last_written(entity, &field).infallible()
-			);
-		}
+		same_fields(one, other, entity)?;
 	}
 	prop_assert_eq!(
 		read(one.storage().field_names()),
@@ -243,6 +233,39 @@ where
 	Ok(())
 }
 
+/// Checks that two states answer alike about each field of an entity.
+fn same_fields<A, B>(
+	one: &State<A>,
+	other: &State<B>,
+	entity: EntityId,
+) -> Result<(), TestCaseError>
+where
+	A: Statements,
+	A::Error: Debug,
+	B: Statements<Error = Infallible>,
+{
+	for field in FIELDS {
+		let field = field.parse().expect("a field name");
+		prop_assert_eq!(
+			read(one.current(entity, &field)),
+			other.current(entity, &field).infallible()
+		);
+		prop_assert_eq!(
+			read(one.last_written(entity, &field)),
+			other.last_written(entity, &field).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().count_current(entity, &field)),
+			other.storage().count_current(entity, &field).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().has_history(entity, &field)),
+			other.storage().has_history(entity, &field).infallible()
+		);
+	}
+	Ok(())
+}
+
 /// Each test case gets a file of its own.
 static CASES: AtomicUsize = AtomicUsize::new(0);
 
@@ -271,22 +294,40 @@ fn secrets() -> impl Strategy<Value = Vec<(Statement, Timestamp)>> {
 	})
 }
 
-/// Applies operations, in transactions of `batch` operations, opening secrets after
-/// `opened_after` of them.
+/// What the seal of each secret, 10 to 12, says it replaced.
+fn sealed(seals: &[BTreeSet<u16>], id: StatementId) -> Vec<StatementId> {
+	(10..13_u16)
+		.zip(seals)
+		.find(|(n, _)| statement_id(*n) == id)
+		.map_or_default(|(_, seal)| seal.iter().map(|&n| statement_id(n)).collect())
+}
+
+/// Opens the secrets, with what their seals say they replaced.
+fn open_secrets(
+	state: &mut State<Layers<StateFile>>,
+	secrets: &[(Statement, Timestamp)],
+	seals: &[BTreeSet<u16>],
+) {
+	for (secret, recorded) in secrets {
+		let layers = state.storage_mut();
+		layers.open(secret, Origin::new(*recorded, None));
+		layers.open_replaced(secret.id, sealed(seals, secret.id));
+	}
+}
+
+/// Applies operations, in transactions of `batch` operations, opening secrets with their
+/// seals after `opened_after` of them.
 fn apply_all(
 	state: &mut State<Layers<StateFile>>,
 	operations: &[(Operation, Origin)],
 	secrets: &[(Statement, Timestamp)],
+	seals: &[BTreeSet<u16>],
 	batch: usize,
 	opened_after: usize,
 ) {
 	for (index, chunk) in operations.chunks(batch).enumerate() {
 		if index * batch >= opened_after {
-			for (secret, recorded) in secrets {
-				state
-					.storage_mut()
-					.open(secret, Origin::new(*recorded, None));
-			}
+			open_secrets(state, secrets, seals);
 		}
 		state.storage_mut().ordinary_mut().begin().expect("begins");
 		for (operation, origin) in chunk {
@@ -298,11 +339,7 @@ fn apply_all(
 			.commit()
 			.expect("commits");
 	}
-	for (secret, recorded) in secrets {
-		state
-			.storage_mut()
-			.open(secret, Origin::new(*recorded, None));
-	}
+	open_secrets(state, secrets, seals);
 }
 
 proptest! {
@@ -312,6 +349,7 @@ proptest! {
 	fn a_state_file_answers_as_the_state_in_memory_does(
 		operations in prop::collection::vec(operation(), 0..32),
 		secrets in secrets(),
+		seals in prop::collection::vec(prop::collection::btree_set(0..13_u16, 0..3), 3),
 		batch in 1..8_usize,
 		opened_after in 0..32_usize,
 	) {
@@ -319,7 +357,7 @@ proptest! {
 		let path = directory(&format!("answers-{case}")).join("state");
 		let key = key("answers");
 		let mut on_disk = State::in_storage(Layers::new(open(&path, &key).expect("opens")));
-		apply_all(&mut on_disk, &operations, &secrets, batch, opened_after);
+		apply_all(&mut on_disk, &operations, &secrets, &seals, batch, opened_after);
 		let mut in_memory = State::new();
 		let secret_ids: BTreeSet<StatementId> = secrets.iter().map(|(secret, _)| secret.id).collect();
 		for (operation, origin) in &operations {
@@ -327,6 +365,10 @@ proptest! {
 		}
 		for (secret, recorded) in &secrets {
 			in_memory.apply(&Operation::assert(secret.clone()), *recorded).infallible();
+			in_memory
+				.storage_mut()
+				.note_replaced(secret.id, sealed(&seals, secret.id))
+				.infallible();
 		}
 		same_answers(&on_disk, &in_memory)?;
 		// Retractions are noted as they were written, of secret statements too.

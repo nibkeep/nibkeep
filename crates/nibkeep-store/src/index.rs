@@ -563,20 +563,21 @@ where
 	let storage = state.storage();
 	let was = postings.noted(entity, field)?;
 	// Values with no history, one, or several of a field that takes many, neither merge nor
-	// conflict: that is told by the statements' IDs, without reading values, which may be
-	// long.
-	let mut ids = 0;
+	// conflict: that is told without reading values, which may be long, and the statements
+	// are counted only in a field that takes one value, as a field may have hundreds.
+	let one_value = fields.one_value.contains(field);
+	let mut current = 0;
 	let mut history = false;
 	for member in state.merged(entity)? {
-		for id in storage.of_field(member, field)? {
-			if storage.is_superseded(id)? {
-				continue;
-			}
-			ids += 1;
-			history = history || !storage.replaced(id)?.is_empty();
+		history = storage.has_history(member, field)?;
+		if one_value && !history {
+			current += storage.count_current(member, field)?;
+		}
+		if history || current > 1 {
+			break;
 		}
 	}
-	let plain = !history && (ids < 2 || !fields.one_value.contains(field));
+	let plain = !history && current < 2;
 	let noted = if plain {
 		if was.merged {
 			for statement in state.current(entity, field)? {
@@ -601,7 +602,7 @@ where
 		};
 		let mut noted = Noted {
 			merged: values.iter().any(FieldValue::is_merged),
-			conflict: fields.one_value.contains(field) && values.len() > 1,
+			conflict: one_value && values.len() > 1,
 		};
 		for value in &values {
 			if noted.conflict {
