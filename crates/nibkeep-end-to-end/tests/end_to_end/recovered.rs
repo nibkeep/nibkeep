@@ -183,7 +183,9 @@ The passphrase again:
 	fs::rename(&drive, test.folder().join("USB drive, put away")).expect("puts the drive away");
 
 	// The new computer syncs with the desktop, which serves, and introduces itself; the desktop
-	// learns that the laptop is revoked.
+	// learns that the laptop is revoked. A device in hand beats a code: the laptop, which the
+	// code did not list, could revoke the new computer back, and stay; and as it started the
+	// library, no device was added before it to make the revocation final.
 	synced(&desktop, &restored).ok().stdout_eq(str![[r#"
 Looking for your other devices…
 Synced with nib on desktop: sent 6 changes, received nothing.
@@ -193,7 +195,7 @@ Synced with nib on desktop: sent 6 changes, received nothing.
 		devices(&desktop),
 		[
 			"nib on desktop (this one)",
-			"nib on laptop (revoked; held the secrets)",
+			"nib on laptop (revoked, could revoke back: see nib device revoke; held the secrets)",
 			"nib on restored (holds the secrets)",
 		]
 	);
