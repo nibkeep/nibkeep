@@ -1300,7 +1300,8 @@ mod tests {
 	}
 
 	/// A search that looks at every current statement, to compare the index with: of a
-	/// field whose last writer wins, at the one written last.
+	/// field whose last writer wins, at the one written last, and of equal values merged
+	/// together, at the statement that shows them.
 	fn every_statement(state: &SpaceState, fields: Fields<'_>, query: &str) -> Vec<Found> {
 		let words = words(query);
 		let Some(last) = words.len().checked_sub(1) else {
@@ -1322,9 +1323,35 @@ mod tests {
 			{
 				continue;
 			}
+			// Of a field with a history, equal values merge, and only the statement that
+			// shows each value counts.
+			let canonical = state.canonical(statement.entity).infallible();
+			let history = state
+				.merged(canonical)
+				.infallible()
+				.into_iter()
+				.any(|member| {
+					state
+						.storage()
+						.has_history(member, &statement.field)
+						.infallible()
+				});
+			if history
+				&& !state
+					.values(
+						canonical,
+						&statement.field,
+						Some(&FieldDef::new(ValueKind::Text)),
+					)
+					.infallible()
+					.iter()
+					.any(|value| value.statement.id == statement.id)
+			{
+				continue;
+			}
 			let held = self::words(text);
 			let (matched, statements) = entities
-				.entry(state.canonical(statement.entity).infallible())
+				.entry(canonical)
 				.or_insert_with(|| (vec![false; words.len()], BTreeSet::new()));
 			for (index, word) in words.iter().enumerate() {
 				if held
