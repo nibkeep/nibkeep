@@ -51,6 +51,7 @@ fn calls_failures_answer_with_kinds_that_apps_tell_apart() {
 	);
 	assert_eq!(kind(NodeError::Exists.into()), "exists");
 	assert_eq!(kind(NodeError::NoOtherReplicas.into()), "no_other_devices");
+	assert_eq!(kind(NodeError::NoPhoneId.into()), "no_phone_id");
 	assert_eq!(kind(Failure::Locked), "locked");
 	assert_eq!(kind(Failure::SecretsLocked), "secrets_locked");
 	assert_eq!(kind(Failure::Request("no".to_owned())), "request");

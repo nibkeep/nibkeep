@@ -290,6 +290,9 @@ enum Found {
 	Here { folder: PathBuf, whole: bool },
 	/// Only copies: replicas that are not here, or that a program may still be bringing in.
 	Copies,
+	/// Replicas in an app's own folder on a phone whose ID the app could not read, which
+	/// cannot be told from copies.
+	NoPhoneId,
 	/// Two or more replicas that are here.
 	Several(Vec<PathBuf>),
 }
@@ -440,6 +443,7 @@ impl Library {
 			Found::Nothing => Err(NodeError::NoLibrary),
 			Found::Here { folder, .. } => Ok(folder),
 			Found::Copies => Err(NodeError::Copied),
+			Found::NoPhoneId => Err(NodeError::NoPhoneId),
 			Found::Several(folders) => Err(NodeError::SeveralHere(folders)),
 		}
 	}
@@ -2276,6 +2280,11 @@ fn found(directory: &Path) -> Found {
 	let Some(folders) = replica_folders(directory) else {
 		return Found::Nothing;
 	};
+	// Not taken for copies, which an app offers to make a device from, revoking the phone's
+	// own: the phone may give its ID again.
+	if !folders.is_empty() && place::phone_without_id(&directory.join(REPLICAS)) {
+		return Found::NoPhoneId;
+	}
 	let copies = folders.iter().any(|(_, here)| !here);
 	let mut here: Vec<PathBuf> = folders
 		.into_iter()
@@ -2340,6 +2349,7 @@ fn read_key_file(directory: &Path) -> Result<(PathBuf, KeyFile), NodeError> {
 			Ok((folder, key_file))
 		}
 		Found::Copies => Err(NodeError::Copied),
+		Found::NoPhoneId => Err(NodeError::NoPhoneId),
 		Found::Several(folders) => Err(NodeError::SeveralHere(folders)),
 	}
 }
@@ -2439,6 +2449,7 @@ fn new_replica_folder_at(
 	match found(directory) {
 		Found::Here { folder, .. } if Some(folder.as_path()) == replacing => {}
 		Found::Here { .. } | Found::Several(_) => return Err(NodeError::Exists),
+		Found::NoPhoneId => return Err(NodeError::NoPhoneId),
 		Found::Nothing | Found::Copies => {}
 	}
 	// Before anything is made, as a program that syncs the folder would take it to the cloud.

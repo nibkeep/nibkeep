@@ -39,6 +39,38 @@ fn library_is_made_unlocked_locked_and_unlocked_again() {
 }
 
 #[test]
+fn library_on_a_phone_whose_id_does_not_read_is_neither_its_own_nor_a_copy() {
+	let _turn = turn();
+	let folder = crate::folder("phone").to_str().expect("UTF-8").to_owned();
+	let declare =
+		|id: &str| ask(&json!({"op": "declare_phone", "folder": folder, "id": id, "disk": ""}));
+	declare("70686f6e65");
+	assert_eq!(made("phone"), folder, "made in the phone's folder");
+	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
+	// The keystore fails as the app starts again.
+	declare("");
+	let found = ask(&json!({"op": "library_at", "folder": folder}));
+	assert_eq!(found["kind"], "no_phone_id", "{found}");
+	let unlocked = ask(&json!({"op": "unlock", "folder": folder, "passphrase": "correct horse"}));
+	assert_eq!(unlocked["kind"], "no_phone_id", "{unlocked}");
+	let from_copy = ask(&json!({
+		"op": "from_copy", "folder": folder, "device": "phone",
+		"copy_passphrase": "correct horse", "passphrase": "correct horse",
+	}));
+	assert_eq!(
+		from_copy["kind"], "request",
+		"no copy to make it from: {from_copy}"
+	);
+	// Read the next time, the ID finds the phone's own library.
+	declare("70686f6e65");
+	let found = ask(&json!({"op": "library_at", "folder": folder}));
+	assert_eq!(found["copied"], false, "{found}");
+	assert_eq!(found["protection"], "passphrase", "{found}");
+	let unlocked = ask(&json!({"op": "unlock", "folder": folder, "passphrase": "correct horse"}));
+	assert!(unlocked["seconds"].is_number(), "{unlocked}");
+}
+
+#[test]
 fn library_made_in_a_folder_that_holds_one_or_not_at_all_leaves_nothing() {
 	let _turn = turn();
 	let folder = made("twice");

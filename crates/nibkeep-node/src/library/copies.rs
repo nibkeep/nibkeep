@@ -82,9 +82,13 @@ pub struct TakenIn {
 impl Library {
 	/// The copies that a library's directory holds: the folders of replicas that are not
 	/// here, also those that a program may still be bringing in, but the one that a recovery
-	/// in place replaces, until it is set aside.
+	/// in place replaces, until it is set aside. None in an app's own folder on a phone whose
+	/// ID the app could not read, where the phone's own replica cannot be told from them.
 	#[must_use]
 	pub fn copies_in(directory: &Path) -> Vec<ReplicaCopy> {
+		if crate::place::phone_without_id(&directory.join(REPLICAS)) {
+			return Vec::new();
+		}
 		let here = Self::replica_folder(directory).ok();
 		let replaced = here.as_deref().and_then(super::recovering::replaced_by);
 		// Sorted by folder, as the folders are.

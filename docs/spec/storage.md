@@ -71,7 +71,7 @@ A replica is *here* when:
 - in an app's own folder on a phone, the phone's ID is there and matches its hash;
 - elsewhere, the drive's serial and the volume's UUID match their hashes; on the drive that the system runs from, the computer's ID matches its hash, or neither the place file nor this computer has one; and the folder's ID matches its hash or, where either side has none, the recorded path, looked up on its drive, leads to this folder or to nothing.
 
-What either side could not read is not compared, except on a phone, where no replica is made without the phone's ID.
+What either side could not read is not compared, except on a phone: no replica is made there without the phone's ID, and while the app gives none, the replicas there are neither here nor copies, so none is opened, and no device is made from one.
 
 **What names a disk,** for counting copies by disk ([Log](log.md#11-accounts-of-copies)), is the first of these that the system gives:
 

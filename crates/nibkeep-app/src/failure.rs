@@ -67,7 +67,8 @@ impl Failure {
 	/// The failure's kind and message. Only a passphrase that does not unlock is of the kind
 	/// `passphrase`; a keystore's prompt that the person turned down is `cancelled`, a key
 	/// that the keystore no longer has, as when a phone's screen lock was removed,
-	/// `key_lost`, and a library whose drive must be checked first, `removed`.
+	/// `key_lost`, a library whose drive must be checked first, `removed`, and a phone whose
+	/// ID the app could not read, `no_phone_id`, where the app offers only to try again.
 	#[must_use]
 	pub fn kind_and_message(&self) -> (&'static str, String) {
 		match self {
@@ -123,6 +124,7 @@ fn of_engine(error: &NodeError) -> (&'static str, String) {
 			("key_lost", "the keystore no longer has the key".to_owned())
 		}
 		NodeError::UncleanRemoval => ("removed", NodeError::UncleanRemoval.to_string()),
+		NodeError::NoPhoneId => ("no_phone_id", NodeError::NoPhoneId.to_string()),
 		NodeError::Exists => ("exists", NodeError::Exists.to_string()),
 		NodeError::NotInKeystore => ("needs_keystore", NodeError::NotInKeystore.to_string()),
 		NodeError::NoOtherReplicas => (

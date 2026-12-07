@@ -106,6 +106,7 @@ fn dispatch(op: &str, request: &mut Json) -> Result<Json, nibkeep_app::Failure> 
 	use nibkeep_app::{held, holding, joining, pairing, recovery, setup, spaces};
 	match op {
 		"library_at" => setup::library_at(&nibkeep_app::take(request, "folder")),
+		"declare_phone" => Ok(setup::declare_phone(request)),
 		"create" => setup::create(request),
 		"join" => setup::join(request),
 		"from_copy" => setup::from_copy(request),

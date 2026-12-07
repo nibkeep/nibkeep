@@ -764,6 +764,45 @@ fn a_phones_folder_declared_through_a_link_before_it_exists_is_the_same_once_it_
 }
 
 #[test]
+fn a_phone_whose_id_does_not_read_takes_its_library_for_no_copy() {
+	let mut rng = TestRng::new("no phone id");
+	let root = root("no phone id");
+	let nib = root.join("app").join("library").join(".nib");
+	nibkeep_node::declare_phone(&nib, b"phone".to_vec());
+	drop(start(&nib, &mut rng));
+	// The keystore fails as the app starts, so it declares its folder with no ID.
+	nibkeep_node::declare_phone(&nib, Vec::new());
+	assert!(matches!(
+		Library::open(&nib, &unlocker()),
+		Err(NodeError::NoPhoneId)
+	));
+	assert!(matches!(
+		Library::protection(&nib),
+		Err(NodeError::NoPhoneId)
+	));
+	assert!(matches!(
+		Library::replica_folder(&nib),
+		Err(NodeError::NoPhoneId)
+	));
+	// Nothing to make the device from, which would revoke the phone's own.
+	assert_eq!(Library::copies_in(&nib), Vec::new());
+	assert!(matches!(
+		Library::create(
+			&nib,
+			&NewLibrary::new("Ada", "phone", "app"),
+			&protection(),
+			now(),
+			&mut rng,
+		),
+		Err(NodeError::NoPhoneId)
+	));
+	// The next start reads the ID, and the library is the phone's own again.
+	nibkeep_node::declare_phone(&nib, b"phone".to_vec());
+	Library::open(&nib, &unlocker()).expect("the phone's own library opens");
+	assert_eq!(Library::copies_in(&nib), Vec::new());
+}
+
+#[test]
 fn a_disk_too_full_for_what_a_copy_holds_makes_no_device_from_it() {
 	let mut rng = TestRng::new("too full");
 	let root = root("too full");

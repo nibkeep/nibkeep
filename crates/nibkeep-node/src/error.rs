@@ -60,9 +60,9 @@ pub enum NodeError {
 		"the library on this drive was not closed: the drive was removed without ejecting it, or lost its power, while the library was open, or a program that had it open was stopped; check the drive for errors first (Scan and fix on Windows, First Aid on a Mac, fsck on Linux), then say that it was checked, and the library is verified"
 	)]
 	UncleanRemoval,
-	/// An app's own folder on a phone, whose ID the app could not read: a replica made there
-	/// would never open again.
-	#[error("this phone gives the app no ID to keep its library by")]
+	/// An app's own folder on a phone, whose ID the app could not read: a replica there
+	/// cannot be told from a copy, and one made there would never open again.
+	#[error("the app could not read this phone's ID, by which it knows its library; try again")]
 	NoPhoneId,
 	/// The directory is on a network drive, on which SQLite's write-ahead log does not work.
 	#[error(

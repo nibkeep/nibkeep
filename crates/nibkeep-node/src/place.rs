@@ -220,18 +220,32 @@ pub(crate) fn computer_id() -> Option<Vec<u8>> {
 	system::computer()
 }
 
-/// Where a folder is now: as declared, if a folder that holds it was, or as the system
-/// reports.
-pub(crate) fn whereabouts(folder: &Path) -> Whereabouts {
-	let folder = canonical(folder);
-	let declared = DECLARED
+/// The declaration of the innermost declared folder that holds `folder`, a canonical path.
+fn declared_for(folder: &Path) -> Option<Declared> {
+	DECLARED
 		.lock()
 		.unwrap_or_else(std::sync::PoisonError::into_inner)
 		.iter()
 		.filter(|declared| folder.starts_with(declared.folder()))
 		.max_by_key(|declared| declared.folder().components().count())
-		.cloned();
-	match declared {
+		.cloned()
+}
+
+/// Whether `folder` is in an app's own folder on a phone that the app declared without the
+/// phone's ID, as when its keystore failed: no replica there can be told from a copy, so
+/// none is taken for either.
+pub(crate) fn phone_without_id(folder: &Path) -> bool {
+	matches!(
+		declared_for(&canonical(folder)),
+		Some(Declared::Phone { phone, .. }) if phone.is_empty()
+	)
+}
+
+/// Where a folder is now: as declared, if a folder that holds it was, or as the system
+/// reports.
+pub(crate) fn whereabouts(folder: &Path) -> Whereabouts {
+	let folder = canonical(folder);
+	match declared_for(&folder) {
 		Some(Declared::Phone { folder, phone, .. }) => Whereabouts {
 			drive: Drive {
 				system: true,
@@ -273,13 +287,7 @@ pub(crate) fn whereabouts(folder: &Path) -> Whereabouts {
 #[must_use]
 pub fn disk_name(folder: &Path) -> Option<Vec<u8>> {
 	let folder = canonical(folder);
-	let declared = DECLARED
-		.lock()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.iter()
-		.filter(|declared| folder.starts_with(declared.folder()))
-		.max_by_key(|declared| declared.folder().components().count())
-		.cloned();
+	let declared = declared_for(&folder);
 	let named = |kind: &[u8], name: &[u8]| [kind, b"\0", name].concat();
 	let now = whereabouts(&folder);
 	let drive = match declared {
