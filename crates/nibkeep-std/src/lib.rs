@@ -448,6 +448,10 @@ pub const IMPORTED_ID: FieldName = FieldName::from_static("std.imported-id");
 /// fields a person added.
 pub const IMPORTED_FIELDS: FieldName = FieldName::from_static("std.imported-fields");
 
+/// The order in which the app a record was imported from showed its fields: their names, one
+/// per line, in one code. Apps show the fields it names in that order, before any other.
+pub const IMPORTED_ORDER: FieldName = FieldName::from_static("std.imported-order");
+
 /// A secret file: content that only the replicas holding the secrets read, such as the scan
 /// of a passport, attached to the records it belongs to or a record of its own. NibKeep keeps
 /// it sealed in the store, and records neither where it was found nor its plain copies, so it
@@ -988,11 +992,12 @@ fn secret_file_type() -> TypeDef {
 /// The type of what an importer brought from another app, beside what it is.
 fn imported_type() -> TypeDef {
 	let code = || FieldDef::new(ValueKind::Text).code();
-	// Version 2 added the fields that the last import wrote.
-	TypeDef::new(IMPORTED, 2)
+	// Version 2 added the fields that the last import wrote, and version 3 their order.
+	TypeDef::new(IMPORTED, 3)
 		.with_field(IMPORTED_BY, code())
 		.with_field(IMPORTED_ID, code())
 		.with_field(IMPORTED_FIELDS, code().many())
+		.with_field(IMPORTED_ORDER, code())
 }
 
 /// The types of trees, then of plugins.
@@ -1022,7 +1027,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 177] = [
+const LABELS: [(&str, &str); 178] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1116,6 +1121,7 @@ const LABELS: [(&str, &str); 177] = [
 	("std.imported-by", "Imported by"),
 	("std.imported-id", "ID in the other app"),
 	("std.imported-fields", "Fields imported"),
+	("std.imported-order", "Order of the fields imported"),
 	("std.secret-file", "Secret file"),
 	("std.author", "Author"),
 	("std.published", "Published"),

@@ -295,7 +295,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 - **The standard vocabulary in existing spaces is not brought up to date:** that needs migrations, whose IDs and note are settled but which nothing runs yet ([technical design](Technical-design.md#57-migrations)).
 - **Qualifiers that types define** are not possible yet.
-- **A record's fields are ordered by label,** after the vocabulary's, as types keep no order of their fields; a card imported from another program loses its template's order.
+- **A record's fields are ordered by label,** after the vocabulary's, as types keep no order of their fields, and a person cannot order them; only an imported record keeps the order of the app it came from (`std.imported-order`). *Mitigation:* the same field on any record, which the person sets by moving a field.
 
 ### AI agents
 

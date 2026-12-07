@@ -89,7 +89,7 @@ std.film                      16 fields  Film
 std.folder                    3 fields   Folder
 std.game                      16 fields  Game
 std.git-repository            8 fields   Git repository
-std.imported                  3 fields   Imported
+std.imported                  4 fields   Imported
 std.login                     13 fields  Login
 std.organization              5 fields   Organization
 std.origin                    10 fields  Where it was found
