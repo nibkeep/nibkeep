@@ -12,7 +12,7 @@ use nibkeep_node::{
 };
 use nibkeep_node::{
 	AskedFor, CheckStatus, CopyHeld, Damaged, DeviceMarks, DeviceRole, Disk, DiskReplica, FileCopy,
-	Part, ReplicaRecord, at_login,
+	Part, ReplicaRecord, SecretsState, at_login,
 };
 use nibkeep_time::Presence;
 use serde_json::json;
@@ -6326,7 +6326,7 @@ pub(crate) fn recovery_shown(
 /// `nib recovery confirm`.
 pub(crate) fn recovery_made(
 	code: &nibkeep_crypto::RecoveryCode,
-	stands: Option<&nibkeep_node::RecoveryCodeInfo>,
+	(stands, here): (Option<&nibkeep_node::RecoveryCodeInfo>, CodeSecrets),
 	(replaced, codes): (
 		&[nibkeep_node::RecoveryCodeInfo],
 		&[nibkeep_node::RecoveryCodeInfo],
@@ -6350,7 +6350,7 @@ pub(crate) fn recovery_made(
 		writeln!(
 			output,
 			"The recovery code {name} now stands{}.",
-			secrets_text(named)
+			secrets_text(named, here)
 		)?;
 		recovery_backups_told(named, output)?;
 		recovery_replacing_told(named, (replaced, codes), output)?;
@@ -6366,7 +6366,7 @@ pub(crate) fn recovery_made(
 /// Says that a recovery code that the person typed stands.
 pub(crate) fn recovery_confirmed(
 	code: &nibkeep_node::RecoveryCodeInfo,
-	already: bool,
+	(already, here): (bool, CodeSecrets),
 	(replaced, codes): (
 		&[nibkeep_node::RecoveryCodeInfo],
 		&[nibkeep_node::RecoveryCodeInfo],
@@ -6385,7 +6385,7 @@ pub(crate) fn recovery_confirmed(
 		);
 		return print_json(&value, output);
 	}
-	let secrets = secrets_text(code);
+	let secrets = secrets_text(code, here);
 	if already {
 		writeln!(
 			output,
@@ -6405,11 +6405,47 @@ pub(crate) fn recovery_confirmed(
 }
 
 /// Whether a recovery code opens the secrets, as the end of a sentence about it.
-fn secrets_text(code: &nibkeep_node::RecoveryCodeInfo) -> &'static str {
+/// Why a recovery code that `nib` names does not open the secrets, if it does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodeSecrets {
+	/// The library has no secrets yet.
+	NoneYet,
+	/// This device holds them, and the person left them out.
+	LeftOut,
+	/// This device holds them, and another device made the code, which alone gives it them.
+	MadeElsewhere,
+	/// This device does not hold them.
+	NotHere,
+}
+
+impl CodeSecrets {
+	/// Why a code that this device names, where its secrets are as `here` says, would not
+	/// open them, as made on this device or not.
+	pub(crate) fn of(here: SecretsState, made_here: bool) -> Self {
+		match here {
+			SecretsState::NotSetUp => Self::NoneYet,
+			SecretsState::Here if made_here => Self::LeftOut,
+			SecretsState::Here => Self::MadeElsewhere,
+			SecretsState::Asked | SecretsState::Elsewhere => Self::NotHere,
+		}
+	}
+}
+
+fn secrets_text(code: &nibkeep_node::RecoveryCodeInfo, why: CodeSecrets) -> &'static str {
 	if code.holds_secrets {
-		", and opens the secrets too"
-	} else {
-		"; it does not open the secrets, which nib recovery confirm --secrets gives it"
+		return ", and opens the secrets too";
+	}
+	match why {
+		CodeSecrets::NoneYet => "",
+		CodeSecrets::LeftOut => {
+			"; it does not open the secrets, as asked, so it will not bring the passwords back: nib recovery confirm gives it them"
+		}
+		CodeSecrets::MadeElsewhere => {
+			"; it does not open the secrets, which only the device that made it gives it, so it will not bring the passwords back: nib recovery new makes one here that does"
+		}
+		CodeSecrets::NotHere => {
+			"; it does not open the secrets, which this device does not hold, so it will not bring the passwords back: a code made on a device that holds them does"
+		}
 	}
 }
 
@@ -6499,7 +6535,7 @@ pub(crate) fn recovery_checked(
 			Some((_, 0)) => writeln!(output, "It opens the secrets too.")?,
 			Some((0, _)) => writeln!(
 				output,
-				"It does not open the secrets; nib recovery confirm --secrets gives it them."
+				"It does not open the secrets; nib recovery confirm gives it them, on the device that made it."
 			)?,
 			Some((_, lacked)) => writeln!(
 				output,

@@ -42,6 +42,18 @@ fn make_code(test: &mut Test) -> &'static str {
 	code
 }
 
+/// Whether the code that stands, which no newer one replaced, opens the secrets.
+fn standing_holds_secrets(test: &mut Test) -> bool {
+	let listed = test.json(&["recovery", "list"]);
+	let standing = listed
+		.as_array()
+		.expect("a list")
+		.iter()
+		.find(|code| code["replaced_by"].is_null() && code["revoked"] == false)
+		.expect("a code stands");
+	standing["holds_secrets"].as_bool().expect("a boolean")
+}
+
 #[test]
 fn a_code_is_made_and_counts_once_typed_back() {
 	let mut test = library("recovery, made");
@@ -192,9 +204,16 @@ fn a_code_is_revoked_only_once_confirmed() {
 }
 
 #[test]
-fn a_code_is_given_the_secrets_when_asked() {
+fn a_code_takes_the_secrets_where_this_device_holds_them_unless_told_not_to() {
 	let mut test = library("recovery, secrets");
-	// The library's first secret sets its secrets up.
+	// A code made before the library's first secret says nothing of the secrets.
+	let made = test.nib(&["recovery", "new"]).expect("makes");
+	let before = printed_code(&made);
+	test.answer(&[before]);
+	let confirmed = test.nib(&["recovery", "confirm"]).expect("confirms");
+	assert!(!confirmed.contains("secrets"), "{confirmed}");
+	// The library's first secret sets its secrets up, and says that the code that stands
+	// does not open them.
 	test.nib(&["type", "add", "login", "title:text", "password:text:secret"])
 		.expect("adds a type");
 	test.nib(&["new", "login", "title=Bank"])
@@ -207,29 +226,59 @@ fn a_code_is_given_the_secrets_when_asked() {
 	]);
 	test.nib(&["secret", "set", "Bank", "password"])
 		.expect("sets the password");
-	// A code made without the secrets opens none.
-	let code = make_code(&mut test);
-	assert_eq!(test.json(&["recovery", "list"])[0]["holds_secrets"], false);
+	assert!(
+		test.notes
+			.iter()
+			.any(|note| note.contains("does not open the secrets")),
+		"{:?}",
+		test.notes
+	);
+	// Left out as asked, it says what it will not bring back.
+	let made = test
+		.nib(&["recovery", "new", "--without-secrets"])
+		.expect("makes");
+	let code = printed_code(&made);
+	test.answer(&[code]);
+	let confirmed = test
+		.nib(&["recovery", "confirm", "--without-secrets"])
+		.expect("confirms");
+	assert!(
+		confirmed.contains(
+			"does not open the secrets, as asked, so it will not bring the passwords back"
+		),
+		"{confirmed}"
+	);
+	assert!(!standing_holds_secrets(&mut test));
 	test.answer(&["secrets passphrase", code]);
 	let checked = test.json(&["recovery", "check", "--secrets"]);
 	assert_eq!(checked["secrets"]["opens"], 0);
 	assert_eq!(checked["secrets"]["lacks"], 1);
-	// Confirmed again with the secrets, it opens them.
+	// Confirmed again, it takes them.
 	test.answer(&["secrets passphrase", code]);
-	let confirmed = test
-		.nib(&["recovery", "confirm", "--secrets"])
-		.expect("confirms");
+	let confirmed = test.nib(&["recovery", "confirm"]).expect("confirms");
 	assert!(
 		confirmed.contains("stands already, and opens the secrets too"),
 		"{confirmed}"
 	);
-	assert_eq!(test.json(&["recovery", "list"])[0]["holds_secrets"], true);
+	assert!(standing_holds_secrets(&mut test));
 	test.answer(&["secrets passphrase", code]);
 	let checked = test
 		.nib(&["recovery", "check", "--secrets"])
 		.expect("checks");
 	assert!(checked.contains("It opens the secrets too."), "{checked}");
-	// A wrong passphrase for the secrets stops before any code is shown.
+	// A new code takes them at once, after their passphrase.
+	test.answer(&["secrets passphrase"]);
+	let made = test.nib(&["recovery", "new"]).expect("makes");
+	let code = printed_code(&made);
+	test.answer(&[code]);
+	let confirmed = test
+		.nib(&["recovery", "confirm", "--without-secrets"])
+		.expect("confirms");
+	assert!(confirmed.contains("now stands"), "{confirmed}");
+	test.answer(&["secrets passphrase", code]);
+	test.nib(&["recovery", "confirm"]).expect("confirms");
+	// A wrong passphrase for the secrets stops before any code is shown, also with the
+	// --secrets of older scripts.
 	test.answer(&["not the passphrase"]);
 	let (printed, result) = test.nib_printing(&["recovery", "new", "--secrets"]);
 	assert!(result.is_err());
@@ -572,6 +621,54 @@ fn pair(laptop: &Test, (test, name): (&str, &str)) -> Test {
 }
 
 #[test]
+fn a_code_made_on_another_device_without_the_secrets_is_confirmed_as_it_is() {
+	let mut laptop = library("recovery, made elsewhere");
+	laptop.now = later();
+	let mut desk = pair(&laptop, ("recovery, made elsewhere", "desk"));
+	desk.now = later();
+	// The desk makes a code before the library has secrets.
+	let code = make_code(&mut desk);
+	sync(&laptop, &desk);
+	// The laptop sets the secrets up, which the code does not open, as it says.
+	laptop
+		.nib(&["type", "add", "login", "title:text", "password:text:secret"])
+		.expect("adds a type");
+	laptop
+		.nib(&["new", "login", "title=Bank"])
+		.expect("adds a login");
+	laptop.answer(&[
+		"secrets passphrase",
+		"secrets passphrase",
+		"hunter2",
+		"hunter2",
+	]);
+	laptop
+		.nib(&["secret", "set", "Bank", "password"])
+		.expect("sets the password");
+	assert!(
+		laptop
+			.notes
+			.iter()
+			.any(|note| note.contains("does not open the secrets")),
+		"{:?}",
+		laptop.notes
+	);
+	// Typed back on the laptop, it stands, and says that only the desk gives it the secrets.
+	laptop.answer(&["secrets passphrase", code]);
+	let confirmed = laptop.nib(&["recovery", "confirm"]).expect("confirms");
+	assert!(
+		confirmed.contains(
+			"stands already; it does not open the secrets, which only the device that made it gives it"
+		),
+		"{confirmed}"
+	);
+	assert_eq!(
+		laptop.json(&["recovery", "list"])[0]["holds_secrets"],
+		false
+	);
+}
+
+#[test]
 fn a_recovery_keeps_the_devices_named_or_said_to_be_at_hand() {
 	let mut laptop = library("recovery, keeping");
 	// Every device's clock after the pairings, so that none takes the others' changes for
@@ -693,11 +790,11 @@ fn library_with_a_password(name: &str) -> (Test, &'static str) {
 #[test]
 fn a_code_made_with_the_secrets_brings_them_back_under_a_passphrase_of_their_own() {
 	let (mut test, path) = library_with_a_password("recovery, recovering the secrets");
+	test.answer(&["secrets passphrase"]);
 	let made = test.nib(&["recovery", "new"]).expect("makes");
 	let code = printed_code(&made);
 	test.answer(&["secrets passphrase", code]);
-	test.nib(&["recovery", "confirm", "--secrets"])
-		.expect("confirms");
+	test.nib(&["recovery", "confirm"]).expect("confirms");
 	test.nib(&["backup", "update", "Blue stick"])
 		.expect("updates");
 	// The laptop is lost. The code, then a passphrase for the secrets here, twice: one
@@ -743,7 +840,13 @@ fn a_code_made_with_the_secrets_brings_them_back_under_a_passphrase_of_their_own
 #[test]
 fn a_code_made_without_the_secrets_says_that_they_did_not_come_back() {
 	let (mut test, path) = library_with_a_password("recovery, the secrets lost");
-	let code = make_code(&mut test);
+	let made = test
+		.nib(&["recovery", "new", "--without-secrets"])
+		.expect("makes");
+	let code = printed_code(&made);
+	test.answer(&[code]);
+	test.nib(&["recovery", "confirm", "--without-secrets"])
+		.expect("confirms");
 	test.nib(&["backup", "update", "Blue stick"])
 		.expect("updates");
 	let mut new = Test::with_keystore("recovery, the secrets lost, new computer");

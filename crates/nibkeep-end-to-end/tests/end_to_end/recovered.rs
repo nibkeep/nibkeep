@@ -91,7 +91,7 @@ It holds 0 files (0 bytes).
 Your computers update it whenever they find it, while nib sync --serve, syncing from login or an app runs; nib backup update does it by hand.
 
 "#]]);
-	let mut making = laptop.start_at_terminal(&["recovery", "new", "--secrets"]);
+	let mut making = laptop.start_at_terminal(&["recovery", "new"]);
 	making.answer_unseen("Passphrase for secrets: ", SECRETS);
 	let code = making.wait_until("a recovery code", printed_code);
 	test.secret(&code);

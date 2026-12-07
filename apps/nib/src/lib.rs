@@ -1363,9 +1363,12 @@ pub enum RecoveryCommand {
 	/// nib recovery confirm, so that a code written down wrongly is never relied on. It
 	/// replaces the codes made before it, which are revoked once every backup carries it.
 	New {
-		/// Gives the code the secrets too, so that it brings the passwords back: asks for the
-		/// secrets' passphrase first.
+		/// Leaves the secrets out, so that the code does not bring the passwords back. Where
+		/// this device holds the secrets, a code takes them, after their passphrase.
 		#[arg(long)]
+		without_secrets: bool,
+		/// What a code takes by itself now, kept so that older scripts still run.
+		#[arg(long, hide = true, conflicts_with = "without_secrets")]
 		secrets: bool,
 		/// Revokes the codes made before it at once, rather than once every backup carries
 		/// it: a backup not updated since then brings nothing back.
@@ -1376,9 +1379,13 @@ pub enum RecoveryCommand {
 	///
 	/// The library names it, if nothing names it yet.
 	Confirm {
-		/// Gives the code the secrets too, also one that the library names already: asks
-		/// for the secrets' passphrase first.
+		/// Leaves the secrets out of a code that does not hold them yet. Where this device
+		/// holds the secrets, a code takes them, also one that the library names already,
+		/// after their passphrase.
 		#[arg(long)]
+		without_secrets: bool,
+		/// What a code takes by itself now, kept so that older scripts still run.
+		#[arg(long, hide = true, conflicts_with = "without_secrets")]
 		secrets: bool,
 		/// Revokes the codes made before the newest at once, rather than once every backup
 		/// carries it: a backup not updated since then brings nothing back.
@@ -7393,10 +7400,15 @@ fn typed_recovery_code<E: Environment>(
 	Err(CliError::NotARecoveryCode)
 }
 
+/// What `nib` says as a library's secrets are set up while a recovery code stands, which
+/// was made without them.
+const SECRETS_NOT_IN_CODES: &str = "your recovery code does not open the secrets, which are new: nib recovery confirm on the device that made it gives it them, so that it brings the passwords back";
+
 /// Runs `nib recovery new`: makes a code and shows it, which counts once typed back.
 fn recovery_new_command<E: Environment>(
 	library: &mut Library,
 	(secrets, revoke_older): (bool, bool),
+	here: SecretsState,
 	json: bool,
 	environment: &mut E,
 	output: &mut dyn Write,
@@ -7433,7 +7445,8 @@ fn recovery_new_command<E: Environment>(
 		Vec::new()
 	};
 	let codes = library.recovery_codes()?;
-	output::recovery_made(&code, stands.as_ref(), (&replaced, &codes), json, output)
+	let made = (stands.as_ref(), output::CodeSecrets::of(here, true));
+	output::recovery_made(&code, made, (&replaced, &codes), json, output)
 }
 
 /// Runs `nib recovery`.
@@ -7446,36 +7459,49 @@ fn recovery_command<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	const TYPE_IT: &str = "The recovery code: ";
+	// A code takes the secrets where this device holds them, unless told not to, so that one
+	// made in passing does not leave the passwords behind.
+	let here = library.secrets_state()?;
+	let secrets = match command {
+		RecoveryCommand::New {
+			without_secrets, ..
+		}
+		| RecoveryCommand::Confirm {
+			without_secrets, ..
+		} => here == SecretsState::Here && !without_secrets,
+		RecoveryCommand::Check { secrets } => *secrets,
+		_ => false,
+	};
 	// The secrets are unlocked first, so that a wrong passphrase stops before a code is shown.
-	if let RecoveryCommand::New { secrets: true, .. }
-	| RecoveryCommand::Confirm { secrets: true, .. }
-	| RecoveryCommand::Check { secrets: true } = command
-	{
+	if secrets {
 		unlock_secrets(library, false, environment, timings)?;
 	}
 	match command {
-		RecoveryCommand::New {
-			secrets,
-			revoke_older,
-		} => {
-			let new = (*secrets, *revoke_older);
-			recovery_new_command(library, new, json, environment, output)
+		RecoveryCommand::New { revoke_older, .. } => {
+			let new = (secrets, *revoke_older);
+			recovery_new_command(library, new, here, json, environment, output)
 		}
-		RecoveryCommand::Confirm {
-			secrets,
-			revoke_older,
-		} => {
+		RecoveryCommand::Confirm { revoke_older, .. } => {
 			let code = typed_recovery_code(TYPE_IT, environment, json, output)?;
 			let standing = library
 				.check_recovery_code(&code)?
 				.code
 				.filter(|named| !named.revoked);
 			let already = standing.is_some();
+			let mut made_here = true;
 			let named = match standing {
-				Some(named) if !*secrets || named.holds_secrets => named,
-				_ => {
+				Some(named) if !secrets || named.holds_secrets => named,
+				standing => {
 					let now = environment.now();
-					library.add_recovery_code(&code, *secrets, now, environment.rng())?
+					let added = library.add_recovery_code(&code, secrets, now, environment.rng());
+					// Only the device that made it gives it the secrets: it stands as it is.
+					match (added, standing) {
+						(Err(NodeError::RecoveryCodeMadeElsewhere), Some(named)) => {
+							made_here = false;
+							named
+						}
+						(added, _) => added?,
+					}
 				}
 			};
 			// At once only for the newest code, which replaces the others: an older one typed
@@ -7485,7 +7511,8 @@ fn recovery_command<E: Environment>(
 			let replaced =
 				library.revoke_replaced_recovery_codes(at_once, now, environment.rng())?;
 			let codes = library.recovery_codes()?;
-			output::recovery_confirmed(&named, already, (&replaced, &codes), json, output)
+			let told = (already, output::CodeSecrets::of(here, made_here));
+			output::recovery_confirmed(&named, told, (&replaced, &codes), json, output)
 		}
 		RecoveryCommand::List => {
 			let zone = environment.time_zone();
@@ -8799,7 +8826,16 @@ pub(crate) fn unlock_secrets<E: Environment>(
 			let protection =
 				NewProtection::Passphrase(&passphrase, environment.passphrase_params());
 			let now = environment.now();
-			return Ok(library.set_up_secrets(&protection, now, environment.rng())?);
+			library.set_up_secrets(&protection, now, environment.rng())?;
+			// The codes that stand were made without them, and would not bring them back.
+			if library
+				.recovery_codes()?
+				.iter()
+				.any(|code| !code.revoked && code.replaced_by.is_none())
+			{
+				environment.note(SECRETS_NOT_IN_CODES);
+			}
+			return Ok(());
 		}
 		Some(Protection::Passphrase { .. }) => {
 			let asked = Instant::now();
