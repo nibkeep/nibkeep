@@ -20,7 +20,7 @@
 - **Step by step.** Each phase ends with something usable, or with scenarios from the design guidelines that run as tests. A phase starts only when the one before it is done.
 - **Crates when needed.** The crate map below is the target. A crate is created when a phase needs it, not up front.
 - **Decisions in writing.** Technical decisions and their reasons are in the [technical design](Technical-design.md), changed in place when a decision changes. Product decisions are in the design guidelines.
-- **Documents as a book.** The documents read on GitHub as they are, and as a book built with [mdBook](https://rust-lang.github.io/mdBook/). Continuous integration builds the book, checks every link in both forms, and publishes the book from `main` on [GitHub Pages](https://nibkeep.github.io/nibkeep/).
+- **Documents as a book.** The documents read on GitHub as they are, and as a book built with [mdBook](https://rust-lang.github.io/mdBook/). Continuous integration builds the book, checks every link in both forms, and publishes the book from `main` on [GitHub Pages](https://nibkeep.org/nibkeep/).
 
 ## 2. From layers to crates
 

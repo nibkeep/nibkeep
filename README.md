@@ -3,11 +3,11 @@
 NibKeep is a local-first, peer-to-peer system for personal data. It keeps a typed, versioned graph of the things in your life, together with the files they refer to, and replicates it across your own devices and those of the people you share it with. It needs no company's server.
 
 > [!NOTE]
-> NibKeep is in early development. Its crates are on [crates.io](https://crates.io/crates/nibkeep) at 0.x, while their API still changes freely. Its formats have reached version 1, so they change only by new versions, which every later version of NibKeep reads. What it still does imperfectly is in the [known limits](https://nibkeep.github.io/nibkeep/Known-limits.html).
+> NibKeep is in early development. Its crates are on [crates.io](https://crates.io/crates/nibkeep) at 0.x, while their API still changes freely. Its formats have reached version 1, so they change only by new versions, which every later version of NibKeep reads. What it still does imperfectly is in the [known limits](https://nibkeep.org/nibkeep/Known-limits.html).
 
 ## Documents
 
-The [documentation](https://nibkeep.github.io/nibkeep/) says what NibKeep is for, how it is built and why, which formats it stores and sends, and how it gets built step by step. Start with the [design guidelines](https://nibkeep.github.io/nibkeep/Design.html), then the [technical design](https://nibkeep.github.io/nibkeep/Technical-design.html). The same documents are in [`docs/`](https://github.com/nibkeep/nibkeep/tree/main/docs), and [CONTRIBUTING.md](https://github.com/nibkeep/nibkeep/blob/main/CONTRIBUTING.md#working-on-the-documentation) says how to build the book yourself.
+The [documentation](https://nibkeep.org/nibkeep/) says what NibKeep is for, how it is built and why, which formats it stores and sends, and how it gets built step by step. Start with the [design guidelines](https://nibkeep.org/nibkeep/Design.html), then the [technical design](https://nibkeep.org/nibkeep/Technical-design.html). The same documents are in [`docs/`](https://github.com/nibkeep/nibkeep/tree/main/docs), and [CONTRIBUTING.md](https://github.com/nibkeep/nibkeep/blob/main/CONTRIBUTING.md#working-on-the-documentation) says how to build the book yourself.
 
 ## Building
 
