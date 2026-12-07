@@ -133,9 +133,21 @@ fn endpoints_find_each_other_by_what_they_announce() {
 	});
 }
 
+/// The first of ten ports in a row that no program holds now, from 53391 on: Windows
+/// reserves ranges of ports that change with each start, and a runner may hold some.
+fn free_ports() -> u16 {
+	(0..64)
+		.map(|step| 53_391 + step * nibkeep_net::PORTS)
+		.find(|&first| {
+			(first..first + nibkeep_net::PORTS)
+				.all(|port| std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok())
+		})
+		.expect("ten free ports in a row")
+}
+
 #[test]
 fn an_endpoint_takes_its_port_or_the_next_free_one() {
-	let port = 53_391;
+	let port = free_ports();
 	let first = Network::start(
 		&[8; 32],
 		Options {
