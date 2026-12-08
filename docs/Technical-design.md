@@ -36,11 +36,29 @@ A decision is changed here, in place, with its reasons; the page's history keeps
 - **Envelopes** use XChaCha20-Poly1305. Its 24-byte nonces can be random, so devices can encrypt with a shared key without coordinating. AES-256-GCM's 12-byte nonces are too short to pick at random over a space key's lifetime.
 - **Databases that stay on one device** use XAES-256-GCM: the state file ([section 7.5](#75-the-state-file)) and the sync role's `sync.sqlite`. They are read page by page, which AES instructions make two to three times faster. What travels between devices stays XChaCha20-Poly1305, which is fast in software, since some devices, such as a Raspberry Pi 3B, have no AES instructions.
 - **Keys travel with HPKE** in base mode, with X-Wing, HKDF-SHA256 and ChaCha20-Poly1305, the suite of age's post-quantum recipients. So recorded traffic stays confidential against a future quantum computer. A public key for sealing is 1,216 bytes and a sealed key about 1.2 KB, which is fine for rare events such as pairing and rotation.
-- **Signatures are Ed25519,** verified strictly, over a context and the message. A post-quantum signature (ML-DSA-65, 3,309 bytes) on every change would cost far more than it protects, as a signature forged in the future reveals nothing recorded today. Suite numbers leave room for ML-DSA, and for P-256, which secure hardware supports.
+- **Connections are post-quantum too.** TLS's only key exchange is X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)), the hybrid of ML-KEM-768 and X25519. What travels inside is sealed already, but a recording would still show the log's headers, the names of the devices and apps that pairing sends, and the replicas' and recovery codes' public keys. No classical key exchange is offered, so there is none to fall back to. ring, which does the rest of TLS, has no ML-KEM: the ML-KEM half is RustCrypto's, the one X-Wing uses, beside ring's X25519, in a crypto provider of `nibkeep-net`'s own. Not chosen: rustls's provider on aws-lc, which has the hybrid built in but brings a large C library to every target.
+- **Signatures are Ed25519,** verified strictly, over a context and the message. Where a forgery would hand over keys or code, they are to be hybrid ([4.1](#41-hybrid-signatures)). Suite numbers also leave room for P-256, which secure hardware supports.
 - **Passphrases** go through Argon2id with RFC 9106's parameters, after normalization to NFC. Keys for separate purposes are derived with BLAKE3.
-- **Randomness** comes from the caller, so tests run with fixed seeds, and nothing below the engine reads the system's random number generator.
+- **Randomness** comes from the caller, so tests run with fixed seeds, and nothing below the engine reads the system's random number generator. TLS is the exception: its key exchange in `nibkeep-net` reads it, as ring does for the rest of TLS.
 
 The formats are in the [cryptography specification](spec/crypto.md).
+
+### 4.1 Hybrid signatures
+
+Decided, not built yet. A signature forged today reveals nothing recorded today, but one forged once a quantum computer exists can list a replica of the forger's in a space, and the other replicas then seal keys to it, the old ones too. A recovery code's signature lists a replica as the owner's. So signatures that list, grant or install move to a hybrid suite before such a computer exists.
+
+- **Suite 2 is Ed25519 and ML-DSA-65** ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), pure ML-DSA, both over the same context and message. A signature counts only if both halves verify, so it holds as long as either algorithm does: ML-DSA and its implementations are young. A suite-2 key takes only suite-2 signatures, so neither half can be stripped off. ML-DSA-65 is of the same strength as ML-KEM-768. Its verifying key is 1,952 bytes and its signature 3,309.
+- **One secret.** Both halves come from one 32-byte key, each derived with BLAKE3 under a context of its own: the Ed25519 key, and the seed from which ML-DSA makes its key pair. So a key file and a recovery code stay 32 bytes.
+- **Where:**
+  - **Recovery codes.** A code's record holds the full ML-DSA verifying key beside the Ed25519 one, and its listings carry both signatures. Only the code yields that key, so it is recorded as the code is made, and a code needs no reprint.
+  - **Governing changes,** which list, revoke, grant keys and choose spaces. A replica's record states its suite-2 key, and its governing changes carry both signatures. They are rare, so 3.3 KB on each costs little.
+  - **Plugins' packages** and their authors' keys ([17.1](#171-plugins)).
+  - **Releases** ([section 19](#19-decided-not-built-yet)).
+- **Ordinary changes keep Ed25519 alone.** They are signed by the Ed25519 half of the replica's key and name it as their author, so each stays about 250 bytes, where ML-DSA would add 3.3 KB. Forging one needs a quantum computer at the time, and reveals nothing.
+- **Endpoint keys stay Ed25519,** as iroh knows no other, and TLS's proof only has to hold while a connection is made. So does the hello's signature.
+- **No migration.** Replicas and codes have suite-2 keys from the start, in new versions of the log and the key file, which come while few libraries exist ([the plan](Plan.md#version-1-of-the-formats)). So no rule moves a space from one suite to the other, and none retires suite 1.
+- **Libraries:** RustCrypto's `ml-dsa`, beside its `ml-kem`.
+- **Not chosen:** ML-DSA alone, which would rest everything on an algorithm and implementations as young as these; ML-DSA-87, CNSA 2.0's choice for national security systems, whose keys and signatures are larger by a third or more, for a margin these keys do not need; SLH-DSA for releases, conservative but 7.8 KB a signature and slow to sign, where one suite for everything means one verifier; LMS and XMSS, whose signers must never reuse a state.
 
 ## 5. Data model
 
@@ -641,7 +659,7 @@ The fields are in the [data model](spec/model.md#10-relationships).
 
 ### 10.1 Transport and connections
 
-- **iroh,** QUIC with TLS 1.3 and endpoints known by a key, **on the home network only.** Relays are off and nothing is published to DNS until phase 8. Its 200 or so crates all sit under `nibkeep-net`. A Noise handshake over TCP would have been a handshake to design, and phase 8 needs iroh's relays anyway.
+- **iroh,** QUIC with TLS 1.3, a post-quantum key exchange ([section 4](#4-cryptography)) and endpoints known by a key, **on the home network only.** Relays are off and nothing is published to DNS until phase 8. Its 200 or so crates all sit under `nibkeep-net`. A Noise handshake over TCP would have been a handshake to design, and phase 8 needs iroh's relays anyway.
 - **Transports are pluggable** behind one sync protocol: relays in phase 8, and later bundles on a USB drive for a relative without Internet, or Bluetooth where iroh supports it.
 - **Not IPFS,** which is built for public content among strangers. Its DHT reveals what a node provides and asks for, anyone with a CID can read the content, and a full node is heavy for a phone. IPFS can be an export target for public content. Freenet is set aside for the same reason, though its split between contracts and delegates is a model for plugins.
 - **Each connection proves the replica.** The endpoint key is derived from the replica's signing key and named on its record, so its other replicas know whom to look for. TLS proves the endpoint key. Then each side signs a value exported from the TLS session, and both endpoint keys, with its signing key. So the peer is a listed replica, for this connection alone.
@@ -1178,7 +1196,8 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 - **Relays,** so that devices that never meet on one network sync, in phase 8.
 - **Pairing by QR code,** besides the typed code, and **safety codes** that two members compare in a space with secrets, as Signal users do.
 - **A space that asks for confirmation for its ordinary fields too,** as for its secret fields.
-- **Signed releases,** and reproducible builds later.
+- **Hybrid signatures** ([4.1](#41-hybrid-signatures)) for recovery codes, governing changes and plugins' packages.
+- **Signed releases,** with a hybrid key ([4.1](#41-hybrid-signatures)), and reproducible builds later.
 - **Background sync on phones,** and the login item on macOS.
 - **Keys inside secure hardware,** with the P-256 suite; Windows Hello and Touch ID.
 - **Rotating secrets keys with values sealed anew,** so that a revoked holder cannot read old secrets.

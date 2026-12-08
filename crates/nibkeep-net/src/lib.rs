@@ -1,5 +1,6 @@
-//! Connections between NibKeep replicas on the home network: iroh's QUIC with TLS, no
-//! relays and nothing published to DNS, and replicas found by mDNS on the interfaces of home
+//! Connections between NibKeep replicas on the home network: iroh's QUIC with TLS, whose
+//! only key exchange is the post-quantum hybrid X25519MLKEM768, no relays and nothing
+//! published to DNS, and replicas found by mDNS on the interfaces of home
 //! networks alone, which announces an endpoint's key and addresses and no names. The API
 //! blocks, so that the engine stays synchronous: a [`Network`] runs its own Tokio runtime,
 //! and a [`Connection`] carries the messages of `nibkeep-sync` as its [`Transport`].
@@ -8,6 +9,7 @@
 //! `docs/Technical-design.md`, section 10.
 
 mod discovery;
+mod kx;
 
 pub use discovery::home_interfaces;
 
@@ -238,6 +240,7 @@ impl Network {
 		let endpoint = runtime.block_on(async {
 			let builder = || {
 				Endpoint::builder(presets::Minimal)
+					.crypto_provider(kx::provider())
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()])
 					.address_lookup(known.clone())

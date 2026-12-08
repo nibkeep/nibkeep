@@ -3523,14 +3523,19 @@ dependencies = [
 name = "nibkeep-net"
 version = "0.2.0"
 dependencies = [
+ "getrandom 0.4.3",
  "iroh",
  "libc",
  "mdns-sd",
+ "ml-kem",
  "netdev 0.46.3",
  "nibkeep-bonjour",
  "nibkeep-sync",
+ "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -93,6 +93,9 @@ keyring-core = "1.0"
 # -p netdev@0.46.3 -p netwatch`, which CI runs, builds with the newest libc. Meanwhile `cargo
 # update --verbose` shows crates kept back because they need a newer libc.
 libc = "=0.2.189"
+# The ML-KEM-768 half of TLS's key exchange, X25519MLKEM768, which ring lacks (technical
+# design: sync between devices). X-Wing's ML-KEM is this crate too.
+ml-kem = { version = "0.3.2", default-features = false, features = ["hazmat", "zeroize"] }
 # DNS-SD over mDNS on chosen interfaces, which Bonjour and Avahi resolve and iroh's own
 # lookup does not offer (technical design: finding replicas).
 mdns-sd = { version = "0.21.6", default-features = false }
@@ -104,6 +107,9 @@ nom-exif = "3.8"
 rand_core = "0.10"
 rpassword = "7.5"
 rusqlite = { version = "0.41", features = ["bundled"] }
+# The TLS of iroh, whose crypto provider is ring's with X25519MLKEM768 as its only key
+# exchange (technical design: sync between devices).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0"
 # Google Takeout's archives, read without unpacking them.
 tar = { version = "0.4.46", default-features = false }
@@ -150,6 +156,8 @@ regex = "1.13"
 snapbox = { version = "1.2.2", features = ["regex"] }
 # The plugins of the plugin host's tests, written in WebAssembly's text format.
 wat = "1.263"
+# X25519 apart from ring, to check TLS's hybrid key exchange against RFC 10024.
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # Windows' own calls: the end-to-end tests' job that ends a command with what it started, and
 # the drives under a volume and their partition tables, which nibkeep-drives reads.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading"] }

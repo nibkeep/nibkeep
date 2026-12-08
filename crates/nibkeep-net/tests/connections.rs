@@ -51,6 +51,37 @@ fn messages_go_both_ways_over_a_bound_connection() {
 	});
 }
 
+/// A peer whose TLS offers only classical key exchanges, as iroh's own provider does, finds
+/// no key exchange in common: replicas take X25519MLKEM768 alone.
+#[test]
+fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
+	let server = Network::start(&[5; 32], Options::LOCAL).expect("starts");
+	let addresses = server.local_addresses();
+	let id = iroh::EndpointId::from_bytes(&server.endpoint()).expect("an endpoint ID");
+	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+	let connected = runtime.block_on(async {
+		let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+			.secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
+			.bind()
+			.await
+			.expect("binds");
+		let address = iroh::EndpointAddr::from_parts(
+			id,
+			addresses.iter().copied().map(iroh::TransportAddr::Ip),
+		);
+		tokio::time::timeout(TIMEOUT, classical.connect(address, b"nibkeep/sync/1"))
+			.await
+			.expect("the handshake ends in time")
+	});
+	match connected {
+		Ok(_) => panic!("a classical key exchange was accepted"),
+		Err(error) => assert!(
+			error.to_string().contains("NoKxGroupsInCommon"),
+			"refused for another reason: {error}"
+		),
+	}
+}
+
 #[test]
 fn another_connection_has_another_binding() {
 	let server = Network::start(&[3; 32], Options::LOCAL).expect("starts");

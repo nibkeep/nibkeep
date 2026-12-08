@@ -12,10 +12,17 @@ publish.workspace = true
 
 [dependencies]
 nibkeep-sync = { workspace = true }
+getrandom = { workspace = true }
 iroh = { workspace = true }
+ml-kem = { workspace = true }
 netdev = { workspace = true }
+rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+x25519-dalek = { workspace = true }
 
 # Discovery: Bonjour, the system's, on Apple's systems, and mdns-sd elsewhere (technical design: finding replicas).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]

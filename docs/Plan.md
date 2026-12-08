@@ -240,10 +240,11 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
 - **Recovery** with no backup, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: with relays, or when there is a need.
 - **Thin clients,** and old versions thinned out by policy, when a phase needs them.
+- **Hybrid signatures** ([technical design](Technical-design.md#41-hybrid-signatures)) for recovery codes, governing changes and plugins' packages, before NibKeep holds anyone else's data.
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the export are at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads, but for post-quantum security ([below](#post-quantum-foundations)): the log, the export and the sync protocol are at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 
@@ -252,6 +253,10 @@ What comes next is meant to add to the formats, never to change them:
 - Phase 8 adds relays as a new version of the sync protocol, and what replicas say about them as ordinary statements.
 - Phase 9 adds plugins' approvals and pinned versions as ordinary entities, as long as the app that runs a plugin enforces its limits, rather than a rule that every replica applies, as for AI agents. Its first step did so, with the standard type `std.plugin-approval` and a new format, plugins' packages ([Plugins](spec/plugins.md)).
 - A change to which changes count, such as recovering through another member's device ([technical design](Technical-design.md#111-recovery-codes)), would be a new version of the log, which every device needs before it counts. A design that can add instead does so.
+
+#### Post-quantum foundations
+
+Post-quantum security is the exception while NibKeep holds no one else's data: its formats replace what they change. So no library keeps a classical key that it would later have to retire, and no rule has to move a space from one suite to another. Version 2 of the sync protocol takes the hybrid key exchange X25519MLKEM768 alone, and replicas of version 1 cannot connect to it. Hybrid signatures ([technical design](Technical-design.md#41-hybrid-signatures)) are to come the same way, in new versions of the log, the key file and plugins' packages. That step decides whether libraries of the versions before are carried over, as by export and import.
 
 The fixture of version 1 is `fixtures/libraries/v1`. From now on fixtures are only ever added (`fixtures/README.md`).
 

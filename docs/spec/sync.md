@@ -1,6 +1,6 @@
 # Sync
 
-- **Version:** 1
+- **Version:** 2
 
 This specification describes how replicas pair, how a user is invited to a space, and how replicas sync their spaces over the home network ([6.10](../Design.md#610-users-people-and-devices)). The [technical design](../Technical-design.md#10-sync-between-devices) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md). Later versions add relays.
 
@@ -13,7 +13,7 @@ On each replica, one program runs the replica's endpoint, and both connects and 
 
 ## 1. Connections
 
-Replicas connect with [iroh](https://www.iroh.computer/) 1.x: QUIC with TLS 1.3, where each side proves an Ed25519 key, its *endpoint key*. Three protocols are named by their ALPN: `nibkeep/pair/1` for pairing (section 2), `nibkeep/sync/1` for syncing (section 3), and `nibkeep/invite/1` for invitations to a space (section 7).
+Replicas connect with [iroh](https://www.iroh.computer/) 1.x: QUIC with TLS 1.3, where each side proves an Ed25519 key, its *endpoint key*. TLS's only key exchange is X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)), the hybrid of ML-KEM-768 and X25519 ([technical design](../Technical-design.md#4-cryptography)). Version 1 offered X25519 and the NIST curves instead, so replicas of versions 1 and 2 find no key exchange in common and do not connect. Three protocols are named by their ALPN: `nibkeep/pair/1` for pairing (section 2), `nibkeep/sync/1` for syncing (section 3), and `nibkeep/invite/1` for invitations to a space (section 7).
 
 **Endpoint keys.** A replica's endpoint key is the Ed25519 key whose 32-byte secret BLAKE3 derives from the 32 bytes of the replica's signing key, with the context `nibkeep 2026-10 endpoint key`. Its public key, the *endpoint ID*, is in the replica's record ([Identity](identity.md#1-users-people-devices-and-replicas)). A new signing key brings a new endpoint key.
 
