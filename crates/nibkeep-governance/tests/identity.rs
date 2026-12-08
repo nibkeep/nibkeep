@@ -108,8 +108,8 @@ fn founding_a_personal_space_records_who_and_where() {
 	}
 	assert_eq!(
 		key.to_text().len(),
-		43,
-		"32 bytes in base64url without padding"
+		2646,
+		"the Ed25519 and ML-DSA keys' 1,984 bytes in base64url without padding"
 	);
 	assert!(
 		name(&state, EntityId::from_bytes([1; 16]))

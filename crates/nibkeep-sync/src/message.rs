@@ -3,7 +3,7 @@
 
 use nibkeep_base::cbor::{self, Bytes, FromCbor, ToCbor, Value};
 use nibkeep_base::{Hash, SpaceId, StatementId};
-use nibkeep_crypto::{Signature, VerifyingKey};
+use nibkeep_crypto::{Ed25519Signature, ShortKey};
 use nibkeep_governance::{
 	Grant, InvitationGrant, InvitationRequest, JoinRequest, Offer, RecoveryListing,
 };
@@ -76,7 +76,7 @@ pub(crate) enum SyncMessage {
 	/// `[1, key, signature]`: who the sender is; or `[1, key, signature, listings]`, from an
 	/// initiator listed by a recovery code, which introduces itself so to a peer that does
 	/// not know its key yet.
-	Hello(VerifyingKey, Signature, Vec<RecoveryListing>),
+	Hello(Box<ShortKey>, Ed25519Signature, Vec<RecoveryListing>),
 	/// `[2, spaces]`: the spaces to sync.
 	Spaces(Vec<SpaceId>),
 	/// `[3, space, message]`: a message of negentropy.
@@ -422,8 +422,8 @@ impl SyncMessage {
 					_ => return Err(wrong_form(1)),
 				};
 				Self::Hello(
-					VerifyingKey::from_cbor(key).map_err(protocol)?,
-					Signature::from_cbor(signature).map_err(protocol)?,
+					Box::new(ShortKey::from_cbor(key).map_err(protocol)?),
+					Ed25519Signature::from_cbor(signature).map_err(protocol)?,
 					listings,
 				)
 			}
@@ -609,12 +609,12 @@ mod tests {
 		let listing = RecoveryListing::sign(
 			&code,
 			(rng.space_id(), rng.entity_id(), rng.entity_id()),
-			&signing.verifying_key(),
+			signing.verifying_key(),
 			&encryption,
 		);
 		SyncMessage::Hello(
-			signing.verifying_key(),
-			signing.sign("test", b"hello"),
+			Box::new(signing.short_key()),
+			signing.sign_ed25519("test", b"hello"),
 			vec![listing; count],
 		)
 		.encode()

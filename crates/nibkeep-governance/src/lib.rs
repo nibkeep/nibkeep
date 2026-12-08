@@ -96,7 +96,7 @@ pub const RECOVERY_CODE: TypeName = TypeName::from_static("org.nibkeep.recovery-
 /// replica's listing that a code signed, on the replica's record.
 pub use nibkeep_model::fields::{RECOVERY_ENTRY, RECOVERY_KEY, RECOVERY_LISTING, RECOVERY_REVOKED};
 
-/// The names of entities; a replica's Ed25519 verifying key as text, see
+/// The names of entities; a replica's verifying key as text, with both halves, see
 /// [`VerifyingKey::to_text`]; its X-Wing encryption key, which keys are sealed to; its
 /// endpoint ID, which its other replicas connect to; and the user a replica belongs to.
 pub use nibkeep_model::fields::{ENCRYPTION_KEY, ENDPOINT, NAME, OWNER, SIGNING_KEY};

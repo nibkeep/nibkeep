@@ -158,7 +158,7 @@ impl Library {
 	/// What this replica said itself of the spaces given to it later, as the personal space,
 	/// `personal`, states it on its own record with its own key: whether it takes them.
 	pub(super) fn own_mark(&self, personal: &Personal) -> bool {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		personal
 			.marks
 			.iter()
@@ -181,7 +181,12 @@ impl Library {
 		Ok(personal
 			.marks
 			.into_iter()
-			.filter(|(record, author, _)| roster.keys_of(*record).contains(author))
+			.filter(|(record, author, _)| {
+				roster
+					.keys_of(*record)
+					.iter()
+					.any(|key| key.id() == *author)
+			})
 			.map(|(record, _, takes)| (record, takes))
 			.collect())
 	}
@@ -267,7 +272,7 @@ impl Library {
 			// One that declined or dropped it takes no entry: it asks again, itself.
 			let declined = roster.keys_of(replica).iter().any(|key| {
 				newest
-					.get(&(space, *key.as_bytes()))
+					.get(&(space, *key.id().as_bytes()))
 					.is_some_and(|(_, choice)| !choice.holds)
 			});
 			if declined {

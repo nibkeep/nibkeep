@@ -25,7 +25,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{Signature, SigningKey, VerifyingKey, Zeroizing};
 
 /// The version of the package format.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 
 /// The purpose for which an author signs a package.
 const CONTEXT: &str = "nibkeep plugin package";
@@ -34,7 +34,7 @@ const CONTEXT: &str = "nibkeep plugin package";
 pub const MAX_PACKAGE: usize = 64 << 20;
 
 /// The first line of an author's key file.
-const KEY_FILE: &str = "nibkeep plugin author key 1";
+const KEY_FILE: &str = "nibkeep plugin author key 2";
 
 /// What a WebAssembly component begins with: the magic bytes, and the version and layer of
 /// the component model's binary format.

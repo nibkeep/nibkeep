@@ -159,15 +159,19 @@ struct Infected<'a> {
 impl Holder for Infected<'_> {
 	type Error = NodeError;
 
-	fn verifying_key(&self) -> nibkeep_crypto::VerifyingKey {
-		self.syncing.verifying_key()
+	fn short_key(&self) -> nibkeep_crypto::ShortKey {
+		self.syncing.short_key()
 	}
 
-	fn sign(&self, context: &'static str, message: &[u8]) -> nibkeep_crypto::Signature {
-		self.syncing.sign(context, message)
+	fn sign_ed25519(
+		&self,
+		context: &'static str,
+		message: &[u8],
+	) -> nibkeep_crypto::Ed25519Signature {
+		self.syncing.sign_ed25519(context, message)
 	}
 
-	fn spaces_with(&self, _: &nibkeep_crypto::VerifyingKey) -> Result<Vec<SpaceId>, NodeError> {
+	fn spaces_with(&self, _: &nibkeep_crypto::ShortKey) -> Result<Vec<SpaceId>, NodeError> {
 		Ok(vec![self.space])
 	}
 
@@ -183,7 +187,7 @@ impl Holder for Infected<'_> {
 	fn sends(
 		&self,
 		_: SpaceId,
-		_: &nibkeep_crypto::VerifyingKey,
+		_: &nibkeep_crypto::ShortKey,
 		_: &Holding,
 	) -> Result<bool, NodeError> {
 		Ok(true)
@@ -192,7 +196,7 @@ impl Holder for Infected<'_> {
 	fn wanted_blobs(
 		&mut self,
 		_: SpaceId,
-		_: &nibkeep_crypto::VerifyingKey,
+		_: &nibkeep_crypto::ShortKey,
 		_: &BTreeSet<Hash>,
 		_: usize,
 	) -> Result<Vec<Hash>, NodeError> {
@@ -212,7 +216,7 @@ impl Holder for Infected<'_> {
 	fn receive_change(
 		&mut self,
 		_: SpaceId,
-		_: &nibkeep_crypto::VerifyingKey,
+		_: &nibkeep_crypto::ShortKey,
 		_: Parcel,
 	) -> Result<bool, NodeError> {
 		Ok(false)

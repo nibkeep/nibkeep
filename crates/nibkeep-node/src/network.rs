@@ -682,7 +682,7 @@ pub fn join(
 		.and_then(|_| {
 			connection.close();
 			let mut connection = network.connect(sponsor, Protocol::Sync, CONNECT_TIMEOUT)?;
-			let mut syncing = Syncing::new(&mut library, now).trusting(grant.sponsor);
+			let mut syncing = Syncing::new(&mut library, now).trusting(&grant.sponsor);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();
 			// Saves what a sync that failed received.
@@ -1018,7 +1018,7 @@ pub fn join_space(
 		.connect(admin, Protocol::Sync, CONNECT_TIMEOUT)
 		.map_err(NodeError::from)
 		.and_then(|mut connection| {
-			let mut syncing = Syncing::new(library, now).trusting(invitation.grant.admin);
+			let mut syncing = Syncing::new(library, now).trusting(&invitation.grant.admin);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();
 			// Saves what a sync that failed received.

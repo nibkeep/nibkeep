@@ -682,7 +682,7 @@ where
 /// The authors of changes, each found once per signing key.
 #[derive(Default)]
 struct Authors {
-	by_key: BTreeMap<String, Option<Author>>,
+	by_key: BTreeMap<nibkeep_crypto::KeyId, Option<Author>>,
 }
 
 impl Authors {
@@ -700,16 +700,15 @@ impl Authors {
 		let Some(key) = stored
 			.log()
 			.change(nibkeep_log::ChangeId::from_hash(change))?
-			.map(|change| *change.author())
+			.map(|change| change.author())
 		else {
 			return Ok(None);
 		};
-		let text = key.to_text();
-		if let Some(author) = self.by_key.get(&text) {
+		if let Some(author) = self.by_key.get(&key) {
 			return Ok(author.clone());
 		}
-		let author = Library::author_in(open, stored, state, &key, languages)?;
-		self.by_key.insert(text, author.clone());
+		let author = Library::author_in(open, stored, state, key, languages)?;
+		self.by_key.insert(key, author.clone());
 		Ok(author)
 	}
 }

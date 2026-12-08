@@ -112,7 +112,7 @@ impl Family {
 
 	/// A device's replica record, derived from the space and its key.
 	fn record(&self, device: usize) -> EntityId {
-		replica_record(self.id, &self.devices[device].key.verifying_key())
+		replica_record(self.id, self.devices[device].key.verifying_key())
 	}
 
 	/// The governing operations that list a device's key on its record, owned by its member,
@@ -128,7 +128,7 @@ impl Family {
 		RecoveryListing::sign(
 			code,
 			(self.id, self.record(device), self.members[owner]),
-			&self.devices[device].key.verifying_key(),
+			self.devices[device].key.verifying_key(),
 			&self.encryptions[device],
 		)
 	}

@@ -1190,11 +1190,11 @@ pub(super) fn key_records<'k>(
 	keys: impl IntoIterator<Item = &'k KeyBytes>,
 ) -> impl Iterator<Item = EntityId> {
 	keys.into_iter()
-		.filter_map(nibkeep_crypto::VerifyingKey::from_bytes)
+		.map(|key| nibkeep_crypto::KeyId::from_bytes(*key))
 		.flat_map(move |key| {
 			[
-				crate::replica_record(space, &key),
-				crate::device_record(space, &key),
+				crate::replica_record(space, key),
+				crate::device_record(space, key),
 			]
 		})
 }

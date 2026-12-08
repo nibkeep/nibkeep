@@ -364,7 +364,7 @@ impl Families {
 
 	/// A device's replica record in the space, derived from the space and its key.
 	fn record_in_space(&self, device: usize) -> EntityId {
-		replica_record(self.space.id, &self.devices[device].key.verifying_key())
+		replica_record(self.space.id, self.devices[device].key.verifying_key())
 	}
 
 	/// Device `of` follows the household in the family's space, as its copy of the group's log

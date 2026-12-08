@@ -333,7 +333,7 @@ fn a_joiner_tells_nothing_of_itself_to_a_device_that_does_not_prove_the_code() {
 		let secrets: [&[u8]; 4] = [
 			b"Hidden laptop",
 			b"Hidden app",
-			request.signing.as_bytes(),
+			request.signing.ed25519().as_bytes(),
 			&encryption,
 		];
 		ended_unproven(answer, &joined, &sent, &secrets);
@@ -384,7 +384,7 @@ fn an_invited_user_tells_nothing_of_themselves_to_a_device_that_does_not_prove_t
 			b"Hidden laptop",
 			b"Hidden app",
 			request.user.as_bytes(),
-			request.signing.as_bytes(),
+			request.signing.ed25519().as_bytes(),
 			&encryption,
 		];
 		ended_unproven(answer, &accepted, &sent, &secrets);

@@ -622,7 +622,7 @@ fn pair_in_process(
 			let synced = nibkeep_sync::joined(&mut joining_end, grant.clone(), listings)
 				.map_err(NodeError::from)
 				.and_then(|_| {
-					let mut syncing = Syncing::new(&mut library, now).trusting(grant.sponsor);
+					let mut syncing = Syncing::new(&mut library, now).trusting(&grant.sponsor);
 					nibkeep_sync::initiate(&mut syncing_end, &mut syncing).map_err(NodeError::from)
 				});
 			match synced {
@@ -907,8 +907,8 @@ fn take(
 		// space ends only if it ends this one too; a lost device's, as from their authors.
 		CopiedItem::Change(parcel) => {
 			let from = match taken_as {
-				As::ThisReplica => syncing.verifying_key(),
-				As::Authors => *parcel.change.author(),
+				As::ThisReplica => syncing.short_key(),
+				As::Authors => parcel.change.author_key(),
 			};
 			syncing.receive_change(space, &from, *parcel)
 		}

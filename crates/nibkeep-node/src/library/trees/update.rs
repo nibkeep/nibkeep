@@ -432,7 +432,7 @@ impl Library {
 	) -> Result<ToPull, NodeError> {
 		let cut = self.cut_short(space, tree)?;
 		let revisions = cut.iter().map(|cut| cut.revision).collect();
-		let this_replica = self.replica.signing.verifying_key();
+		let this_replica = self.replica.signing.id();
 		let taken = index.taken_parts(tree)?;
 		let mut without = BTreeSet::new();
 		let mut waiting = Vec::new();
@@ -445,7 +445,7 @@ impl Library {
 			let own = match changes.first() {
 				Some(first) => log
 					.change(*first)?
-					.is_some_and(|change| *change.author() == this_replica),
+					.is_some_and(|change| change.author() == this_replica),
 				None => true,
 			};
 			if !own {

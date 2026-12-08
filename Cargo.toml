@@ -96,6 +96,8 @@ libc = "=0.2.189"
 # The ML-KEM-768 half of TLS's key exchange, X25519MLKEM768, which ring lacks (technical
 # design: sync between devices). X-Wing's ML-KEM is this crate too.
 ml-kem = { version = "0.3.2", default-features = false, features = ["hazmat", "zeroize"] }
+# The ML-DSA-65 half of hybrid signatures (technical design: hybrid signatures).
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 # DNS-SD over mDNS on chosen interfaces, which Bonjour and Avahi resolve and iroh's own
 # lookup does not offer (technical design: finding replicas).
 mdns-sd = { version = "0.21.6", default-features = false }
@@ -184,6 +186,33 @@ overflow-checks = true
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Signing with ML-DSA takes some 30 ms in a debug build: optimized, with `nibkeep-crypto`, where
+# its generic code is compiled, a debug build signs a governing change in some 2 ms, so that the
+# power-cut tests, which cut within the moment that dropping a space takes, still see it done.
+[profile.dev.package.nibkeep-crypto]
+opt-level = 3
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sponge-cursor]
+opt-level = 3
+
+[profile.dev.package.ctutils]
 opt-level = 3
 
 # Decoding a photo for its thumbnail takes seconds in a debug build: optimized, a debug build

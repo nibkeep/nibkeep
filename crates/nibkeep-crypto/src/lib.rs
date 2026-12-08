@@ -1,5 +1,5 @@
 //! The cryptographic building blocks of NibKeep: keys, envelopes, keys derived from
-//! passphrases, signatures, messages sealed to a public key, keys agreed on from a short
+//! passphrases, hybrid signatures, messages sealed to a public key, keys agreed on from a short
 //! code, and recovery codes.
 //!
 //! The formats are specified in `docs/spec/crypto.md`. The crate does no I/O: functions
@@ -28,5 +28,8 @@ pub use passphrase::PassphraseParams;
 pub use rand_core;
 pub use recovery::{NotARecoveryCode, RecoveryCode};
 pub use sealed::{DecryptionKey, EncryptionKey, SealedMessage};
-pub use signature::{Signature, SigningKey, VerifyingKey};
+pub use signature::{
+	Ed25519Key, Ed25519Signature, KeyId, ML_DSA_KEY_LEN, ML_DSA_SIGNATURE_LEN, ShortKey, Signature,
+	SigningKey, VerifyingKey,
+};
 pub use zeroize::Zeroizing;

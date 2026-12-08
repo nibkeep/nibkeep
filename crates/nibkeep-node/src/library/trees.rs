@@ -1456,7 +1456,7 @@ impl Library {
 				roots.insert(state.canonical(*tree)?, folder.clone());
 			}
 		}
-		let this_replica = self.replica.signing.verifying_key();
+		let this_replica = self.replica.signing.id();
 		for root in open
 			.stored
 			.find(&ON_DEVICE, &Value::Reference(self.info.device))?
@@ -2102,10 +2102,7 @@ impl Library {
 		}
 		// When each replica made its last commit: only a later commit of the same replica
 		// takes in the rest, as another device's knows nothing of it.
-		let mut last: Vec<(
-			nibkeep_crypto::VerifyingKey,
-			Option<nibkeep_time::Timestamp>,
-		)> = Vec::new();
+		let mut last: Vec<(nibkeep_crypto::KeyId, Option<nibkeep_time::Timestamp>)> = Vec::new();
 		for (_, made_by, made_at, _) in &commits {
 			let Some(made_by) = made_by else {
 				continue;
@@ -2396,7 +2393,7 @@ impl Library {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let state_now = log.state();
-		let me = self.replica.signing.verifying_key();
+		let me = self.replica.signing.id();
 		let change_of = |id| -> Result<Option<Hash>, NodeError> {
 			Ok(state_now
 				.storage()

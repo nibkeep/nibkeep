@@ -263,11 +263,11 @@ impl Library {
 		let Some(copy_key) = rosters
 			.get(&self.info.personal)
 			.and_then(|roster| roster.own_key_of(replica))
-			.copied()
+			.map(nibkeep_crypto::VerifyingKey::id)
 		else {
 			return Err(NodeError::NoSecretsInCopy);
 		};
-		let given = self.secrets_given(&rosters, Some(&copy_key), None)?;
+		let given = self.secrets_given(&rosters, Some(copy_key), None)?;
 		let spaces = keep_given(&given, &copied.spaces);
 		let taken = spaces.values().map(BTreeMap::len).sum();
 		if taken == 0 {
@@ -689,7 +689,7 @@ impl Library {
 		self.check_not_ai_agent("hold secrets")?;
 		self.check_shared(space)?;
 		self.check_not_revoked(space)?;
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		{
 			let open = self.space(space)?;
 			if open.stored.log().is_removed(&own_key, &open.keys)? {
@@ -709,7 +709,7 @@ impl Library {
 				"that device does not hold this space's secrets".to_owned(),
 			));
 		}
-		if roster.owner_of(&own_key) != Some(own) {
+		if roster.owner_of(own_key) != Some(own) {
 			return Err(NodeError::ForeignKey);
 		}
 		let encryption = self
@@ -758,7 +758,7 @@ impl Library {
 		self.check_not_revoked(space)?;
 		{
 			let open = self.space(space)?;
-			let own_key = self.replica.signing.verifying_key();
+			let own_key = self.replica.signing.id();
 			if open.stored.log().is_removed(&own_key, &open.keys)? {
 				return Err(NodeError::Removed);
 			}
@@ -809,7 +809,7 @@ impl Library {
 			}
 			_ => return Err(NodeError::NotAsked),
 		};
-		if roster.owner_of(&self.replica.signing.verifying_key()) != Some(own) {
+		if roster.owner_of(self.replica.signing.verifying_key()) != Some(own) {
 			return Err(NodeError::ForeignKey);
 		}
 		let has = given_by_the_one_asked(&roster, replica);
@@ -912,7 +912,7 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		let personal = self.info.personal;
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		// The personal space first, whose errors are told; another space where this fails
 		// says it the next time its secrets settle.
 		let mut spaces: Vec<SpaceId> = rosters.keys().copied().collect();
@@ -935,7 +935,7 @@ impl Library {
 				Err(error) if space == personal => return Err(error),
 				Err(_) => continue,
 			};
-			if roster.owner_of(&own_key) != Some(own) {
+			if roster.owner_of(own_key) != Some(own) {
 				continue;
 			}
 			let mut operations = Vec::new();
@@ -960,7 +960,7 @@ impl Library {
 						held.and_then(|held| held.get(&gift.sealed.epoch))
 							.is_some_and(|key| key_hash(key) == gift.sealed.hash)
 					})
-					.find_map(|gift| roster.replica_of(&gift.author))
+					.find_map(|gift| roster.replica_of(gift.author))
 			} else {
 				None
 			};

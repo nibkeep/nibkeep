@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{BlobReader, VerifyingKey};
+use nibkeep_crypto::{BlobReader, KeyId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
@@ -138,7 +138,7 @@ impl Removals {
 	}
 
 	/// The challenges to put to `peer` in a space, noting when they were first put to it.
-	pub(crate) fn challenges(&mut self, space: SpaceId, peer: &VerifyingKey) -> Vec<Challenge> {
+	pub(crate) fn challenges(&mut self, space: SpaceId, peer: KeyId) -> Vec<Challenge> {
 		let Some(asking) = self.asking.get_mut(peer.as_bytes()) else {
 			return Vec::new();
 		};
@@ -157,7 +157,7 @@ impl Removals {
 	pub(crate) fn proved(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: KeyId,
 		challenges: &[Challenge],
 		answers: &[Option<[u8; 32]>],
 	) {
@@ -587,10 +587,15 @@ impl Library {
 			if replica.this || replica.revoked || replica.deleted {
 				continue;
 			}
-			if let (Some(key), Some(endpoint)) = (replica.signing, replica.endpoint)
-				&& found.contains(&endpoint)
+			if let (Some(id), Some(endpoint)) = (
+				replica
+					.signing
+					.as_ref()
+					.map(nibkeep_crypto::VerifyingKey::id),
+				replica.endpoint,
+			) && found.contains(&endpoint)
 			{
-				replicas.entry(*key.as_bytes()).or_insert(replica);
+				replicas.entry(*id.as_bytes()).or_insert(replica);
 			}
 		}
 		Ok(replicas)

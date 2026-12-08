@@ -41,7 +41,7 @@ fn a_device_that_the_lost_one_added_and_no_other_heard_of_is_revoked_with_it() {
 		desk.replicas()
 			.expect("lists")
 			.iter()
-			.all(|replica| replica.signing != Some(phone_key))
+			.all(|replica| replica.signing.as_ref() != Some(&phone_key))
 	);
 	// The laptop is stolen, and the phone with it. Revoked on the desk, the laptop takes the
 	// phone with it, in the family, which the desk could not name; the tablet, which the
@@ -50,7 +50,7 @@ fn a_device_that_the_lost_one_added_and_no_other_heard_of_is_revoked_with_it() {
 		.replicas()
 		.expect("lists")
 		.into_iter()
-		.find(|replica| replica.signing == Some(laptop_key))
+		.find(|replica| replica.signing.as_ref() == Some(&laptop_key))
 		.expect("the laptop")
 		.id;
 	let elsewhere = desk
@@ -116,7 +116,7 @@ fn a_device_at_hand_that_the_lost_one_added_to_a_space_alone_stays() {
 		.replicas()
 		.expect("lists")
 		.into_iter()
-		.find(|replica| replica.signing == Some(laptop_key))
+		.find(|replica| replica.signing.as_ref() == Some(&laptop_key))
 		.expect("the laptop")
 		.id;
 	let elsewhere = desk
@@ -130,6 +130,6 @@ fn a_device_at_hand_that_the_lost_one_added_to_a_space_alone_stays() {
 		desk.replicas()
 			.expect("lists")
 			.iter()
-			.any(|replica| replica.signing == Some(phone_key) && !replica.revoked)
+			.any(|replica| replica.signing.as_ref() == Some(&phone_key) && !replica.revoked)
 	);
 }

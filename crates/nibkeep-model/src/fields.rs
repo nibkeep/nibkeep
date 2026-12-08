@@ -9,7 +9,8 @@ pub const TYPE: FieldName = FieldName::from_static("org.nibkeep.type");
 /// The names of entities such as users, people, replicas and spaces.
 pub const NAME: FieldName = FieldName::from_static("org.nibkeep.name");
 
-/// A replica's Ed25519 verifying key, as text.
+/// A replica's verifying key, as text, with both halves: see `VerifyingKey::to_text` in
+/// `nibkeep-crypto`.
 pub const SIGNING_KEY: FieldName = FieldName::from_static("org.nibkeep.signing-key");
 
 /// A replica's X-Wing encryption key, which keys are sealed to, as text.
@@ -439,8 +440,8 @@ pub const ALTERNATIVE: FieldName = FieldName::from_static("org.nibkeep.alternati
 pub const CARRIED_FROM: FieldName = FieldName::from_static("org.nibkeep.carried-from");
 
 /// Qualifier of a value that a move carried, the mover's note of who recorded it in the
-/// space it came from: the signing key of their replica, as text, in the form of
-/// [`SIGNING_KEY`].
+/// space it came from: the ID of their replica's signing key, its 32 bytes in base64url
+/// without padding.
 pub const CARRIED_BY: FieldName = FieldName::from_static("org.nibkeep.carried-by");
 
 /// Qualifier of a value that a move carried, the mover's note of when the space it came

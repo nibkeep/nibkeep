@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::{
 	Listing, MemberFor, SpaceReplica, list_replica, make_member_for, replica_record,
 };
@@ -78,11 +78,12 @@ impl Library {
 		member: EntityId,
 	) -> Result<Vec<VerifyingKey>, NodeError> {
 		let (_, owners) = self.users_and_owners(group)?;
+		let roster = self.roster(group)?;
 		let open = self.space(group)?;
 		let log = open.stored.log();
 		let mut keys = Vec::new();
 		for (key, owner) in owners {
-			let Some(key) = VerifyingKey::from_bytes(&key) else {
+			let Some(key) = roster.key(KeyId::from_bytes(key)).cloned() else {
 				continue;
 			};
 			if owner == member
@@ -119,9 +120,10 @@ impl Library {
 		if role == MemberRole::None || !self.inner_groups(space)?.contains(&group) {
 			return Err(missing());
 		}
-		let key = *self
+		let key = self
 			.member_keys(group, member)?
-			.first()
+			.into_iter()
+			.next()
 			.ok_or_else(missing)?;
 		let (users, _) = self.users_and_owners(group)?;
 		let user = *users.get(&member).ok_or_else(missing)?;
@@ -157,11 +159,11 @@ impl Library {
 		let roster = self.roster(personal)?;
 		let open = self.space(personal)?;
 		let log = open.stored.log();
-		let mut keys = BTreeSet::from([*self.replica.signing.verifying_key().as_bytes()]);
+		let mut keys = BTreeSet::from([*self.replica.signing.id().as_bytes()]);
 		for replica in roster.replicas() {
 			for key in roster.keys_of(replica) {
 				if !log.is_revoked(key, &open.keys)? {
-					keys.insert(*key.as_bytes());
+					keys.insert(*key.id().as_bytes());
 				}
 			}
 		}
@@ -187,7 +189,7 @@ impl Library {
 			};
 			let record = governing.statement.entity;
 			let for_user =
-				VerifyingKey::from_text(text).is_some_and(|key| keys.contains(key.as_bytes()));
+				VerifyingKey::from_text(text).is_some_and(|key| keys.contains(key.id().as_bytes()));
 			let has_role = roles
 				.get(&record)
 				.is_some_and(|role| *role != MemberRole::None);
@@ -240,8 +242,8 @@ impl Library {
 	/// Whether this replica listed itself on a member's record in a space, whether that
 	/// listing counts or not.
 	fn listed_itself_on(&self, space: SpaceId, member: EntityId) -> Result<bool, NodeError> {
-		let own = self.replica.signing.verifying_key();
-		let record = replica_record(space, &own);
+		let own = self.replica.signing.id();
+		let record = replica_record(space, own);
 		let open = self.space(space)?;
 		Ok(open
 			.stored
@@ -381,9 +383,12 @@ impl Library {
 		&self,
 		space: SpaceId,
 		(group, member): (SpaceId, EntityId),
-	) -> Result<Vec<VerifyingKey>, NodeError> {
+	) -> Result<Vec<KeyId>, NodeError> {
 		let keys = if self.inner_groups(space)?.contains(&group) {
 			self.member_keys(group, member)?
+				.iter()
+				.map(VerifyingKey::id)
+				.collect()
 		} else {
 			Vec::new()
 		};
@@ -399,7 +404,7 @@ impl Library {
 	pub(crate) fn set_kept_out(
 		&mut self,
 		space: SpaceId,
-		keys: &[VerifyingKey],
+		keys: &[KeyId],
 		keeps: bool,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
@@ -413,7 +418,7 @@ impl Library {
 	pub(crate) fn kept_out_operations(
 		&self,
 		space: SpaceId,
-		keys: &[VerifyingKey],
+		keys: &[KeyId],
 		keeps: bool,
 		rng: &mut impl CryptoRng,
 	) -> Result<Vec<Operation>, NodeError> {
@@ -447,7 +452,7 @@ impl Library {
 		&self,
 		space: SpaceId,
 		member: EntityId,
-	) -> Result<Vec<VerifyingKey>, NodeError> {
+	) -> Result<Vec<KeyId>, NodeError> {
 		let (_, owners) = self.users_and_owners(space)?;
 		let open = self.space(space)?;
 		let log = open.stored.log();
@@ -458,7 +463,7 @@ impl Library {
 			.filter_map(|governing| {
 				VerifyingKey::from_text(governing.counting_text(&fields::MADE_FOR)?)
 			})
-			.map(|key| *key.as_bytes())
+			.map(|key| *key.id().as_bytes())
 			.collect();
 		Ok(log
 			.listed_through_groups(&open.keys)?

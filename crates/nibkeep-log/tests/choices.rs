@@ -100,7 +100,7 @@ impl Family {
 	}
 
 	fn record(&self, device: usize) -> EntityId {
-		replica_record(self.id, &self.devices[device].key.verifying_key())
+		replica_record(self.id, self.devices[device].key.verifying_key())
 	}
 
 	/// Device `by` lists device `device`, as a replica of a member that has a record.

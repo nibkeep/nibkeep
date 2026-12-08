@@ -86,7 +86,7 @@ impl Library {
 		let personal = self.info.personal;
 		let open = self.space(personal)?;
 		let state = open.stored.log().state();
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut approvals = Vec::new();
 		for entity in with_type(&open.stored, &PLUGIN_APPROVAL)? {
 			// An approval once deleted stays revoked, even brought back, as any device of the

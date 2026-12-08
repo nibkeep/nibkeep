@@ -69,7 +69,7 @@ fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 			id,
 			addresses.iter().copied().map(iroh::TransportAddr::Ip),
 		);
-		tokio::time::timeout(TIMEOUT, classical.connect(address, b"nibkeep/sync/1"))
+		tokio::time::timeout(TIMEOUT, classical.connect(address, b"nibkeep/sync/2"))
 			.await
 			.expect("the handshake ends in time")
 	});

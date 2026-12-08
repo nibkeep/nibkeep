@@ -121,7 +121,7 @@ impl Library {
 					&& !log.is_ai_agent(key, &open.keys)?
 					&& log.added_before(&own, key, &open.keys)?)
 			{
-				keys.push(*key);
+				keys.push(key.clone());
 			}
 		}
 		Ok(keys)
@@ -154,7 +154,7 @@ impl Library {
 				let revoked_for_good =
 					log.is_revoked(key, &open.keys)? && !log.may_revoke_back(key, &open.keys)?;
 				if !revoked_for_good && !log.added_before(&own, key, &open.keys)? {
-					keys.push(*key);
+					keys.push(key.clone());
 				}
 			}
 			if keys.len() > before {
@@ -262,7 +262,7 @@ impl Library {
 		self.rotate(personal, &revoking, &roster, wall_millis, rng)?;
 		// And in every other space where they are listed, each with a new key. The personal
 		// space's revocation is made: a space where this fails revokes after the next sync.
-		let asked: Vec<VerifyingKey> = revoking.iter().map(|(_, key)| *key).collect();
+		let asked: Vec<VerifyingKey> = revoking.iter().map(|(_, key)| key.clone()).collect();
 		let (elsewhere, _) = self.revoke_in_spaces_telling(&asked, wall_millis, rng);
 		// A new secrets key, if the secrets are unlocked here and a revoked replica may have
 		// held them; or else the first replica that unlocks them makes one.
@@ -281,7 +281,13 @@ impl Library {
 	) -> Result<(), NodeError> {
 		let personal = self.info.personal;
 		let roster = self.roster(personal)?;
-		self.rotate(personal, &[(replica, *key)], &roster, wall_millis, rng)
+		self.rotate(
+			personal,
+			&[(replica, key.clone())],
+			&roster,
+			wall_millis,
+			rng,
+		)
 	}
 
 	/// The changes set aside in the personal space, waiting for review, ordered by ID.
@@ -336,8 +342,7 @@ impl Library {
 				operations: payload.map(|payload| payload.all_operations().count()),
 				governs: header.kind() == nibkeep_log::Kind::Governing,
 				// A replica's acceptance of its own change counts for nothing.
-				acceptable: review.acceptable
-					&& *header.author() != self.replica.signing.verifying_key(),
+				acceptable: review.acceptable && header.author() != self.replica.signing.id(),
 				entities,
 			});
 		}
@@ -528,14 +533,17 @@ impl Library {
 			group_rosters.push((group, open.stored.log().roster(&open.keys)?));
 		}
 		for key in listed {
-			let encryption = group_rosters.iter().find_map(|(group, group_roster)| {
-				group_roster.encryption_of(nibkeep_governance::replica_record(*group, &key))
+			// The key itself, as the group that lists it states it, with its encryption key.
+			let found = group_rosters.iter().find_map(|(group, group_roster)| {
+				let encryption =
+					group_roster.encryption_of(nibkeep_governance::replica_record(*group, key))?;
+				Some((group_roster.key(key)?.clone(), encryption.clone()))
 			});
-			if let Some(encryption) = encryption {
+			if let Some((full, encryption)) = found {
 				roster.add_listed(
-					nibkeep_governance::replica_record(space, &key),
-					key,
-					encryption.clone(),
+					nibkeep_governance::replica_record(space, key),
+					full,
+					encryption,
 				);
 			}
 		}
@@ -940,7 +948,7 @@ impl Library {
 			operations.push(nibkeep_governance::revoke_recovery_code(*record, key, rng));
 		}
 		let leaving: Vec<(EntityId, VerifyingKey)> =
-			revoking.iter().chain(codes).copied().collect();
+			revoking.iter().chain(codes).cloned().collect();
 		for (replica, encryption) in self.key_recipients(space, roster, &leaving)? {
 			let sealed =
 				SealedSpaceKey::seal(&encryption, space, replica, (epoch, &key, hash), rng);

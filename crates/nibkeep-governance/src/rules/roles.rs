@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_crypto::VerifyingKey;
+use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_model::{Operation, Statement, fields};
 use nibkeep_time::Timestamp;
 
@@ -93,7 +93,7 @@ pub(super) enum Touch {
 	Claim(EntityId),
 	/// A recovery code, or its revocation, on this record, naming this recovery key: only the
 	/// replicas of the member whose record for the code it is state either.
-	Code(EntityId, VerifyingKey),
+	Code(EntityId, KeyId),
 	/// A device's choice of the space, on its record there: only the replicas of its member
 	/// carry it, an admin of another member's not even.
 	Choice(EntityId),
@@ -150,12 +150,12 @@ impl Touch {
 			let text = statement.value.as_text();
 			let key = if *field == fields::RECOVERY_KEY {
 				text.and_then(RecoveryStatement::from_text)
-					.map(|stated| stated.key)
+					.map(|stated| stated.key.id())
 			} else if *field == fields::RECOVERY_ENTRY {
 				text.and_then(RecoveryEntry::from_text)
-					.map(|entry| entry.key)
+					.map(|entry| entry.key.id())
 			} else {
-				text.and_then(VerifyingKey::from_text)
+				text.and_then(VerifyingKey::from_text).map(|key| key.id())
 			};
 			Some(key.map_or(Self::Admin, |key| Self::Code(statement.entity, key)))
 		} else if *field == fields::SPACE_CHOICE {
@@ -2239,8 +2239,7 @@ fn outranks((number, holds): (u64, bool), standing: Option<(u64, bool)>) -> bool
 /// through groups.
 fn keep_out_records(space: SpaceId, keys: &BTreeSet<KeyBytes>) -> BTreeSet<EntityId> {
 	keys.iter()
-		.filter_map(nibkeep_crypto::VerifyingKey::from_bytes)
-		.map(|key| crate::replica_record(space, &key))
+		.map(|key| crate::replica_record(space, KeyId::from_bytes(*key)))
 		.collect()
 }
 

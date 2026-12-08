@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
+use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::rules::{
 	Fact, Followed, Governance, Header, Reach, Role, Standing, View, decide,
 };
@@ -25,7 +25,7 @@ impl Header for Change {
 		Change::id(self)
 	}
 
-	fn author(&self) -> &VerifyingKey {
+	fn author(&self) -> KeyId {
 		Change::author(self)
 	}
 
@@ -65,7 +65,7 @@ pub(super) struct Frontiers {
 #[derive(Clone, Debug)]
 pub(super) struct ReadGoverning {
 	fact: Fact,
-	author: VerifyingKey,
+	author: KeyId,
 	statements: Vec<Statement>,
 }
 
@@ -371,7 +371,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		(governance, view): (&Governance, &View),
 		mut had: impl FnMut(ChangeId) -> bool,
 	) -> Result<bool, LogError> {
-		let author = change.author().as_bytes();
+		let author = change.author();
+		let author = author.as_bytes();
 		// What an AI agent's change purges or seals is never accepted.
 		if governance.is_ai_agent(author) && change.purges_or_seals() {
 			return Ok(false);
@@ -429,7 +430,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let change = &accepted.change;
 		let payload = read_payload(&accepted, keys).ok().flatten();
 		let governance = self.governance(keys)?;
-		let author = change.author().as_bytes();
+		let author = change.author();
+		let author = author.as_bytes();
 		let known = match governance.view() {
 			Some(view) => Some((view, self.known_by(change, view)?)),
 			None => None,
@@ -512,9 +514,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn removals_of(
 		&self,
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Vec<ChangeId>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		let Some(view) = governance.view().filter(|_| governance.governed()) else {
 			return Ok(Vec::new());
@@ -544,7 +547,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn is_removed(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn is_removed(&self, key: impl Into<KeyId>, keys: &SpaceKeys) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		Ok(!self.removals_of(key, keys)?.is_empty())
 	}
 
@@ -618,13 +622,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn listed_through_groups(&self, keys: &SpaceKeys) -> Result<Vec<VerifyingKey>, LogError> {
+	pub fn listed_through_groups(&self, keys: &SpaceKeys) -> Result<Vec<KeyId>, LogError> {
 		let governance = self.governance(keys)?;
 		Ok(governance
 			.view()
 			.map_or_default(View::listed_through_groups_now)
-			.iter()
-			.filter_map(VerifyingKey::from_bytes)
+			.into_iter()
+			.map(KeyId::from_bytes)
 			.collect())
 	}
 
@@ -662,7 +666,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn key_role(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<Option<Role>, LogError> {
+	pub fn key_role(
+		&self,
+		key: impl Into<KeyId>,
+		keys: &SpaceKeys,
+	) -> Result<Option<Role>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		if !governance.members() {
 			return Ok(None);
@@ -682,9 +691,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn group_member_of(
 		&self,
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Option<(SpaceId, EntityId)>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		Ok(governance
 			.view()
@@ -716,9 +726,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn group_members_of(
 		&self,
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Vec<(SpaceId, EntityId)>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		Ok(governance
 			.view()
@@ -758,7 +769,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(false);
 		};
 		let governance = self.governance(keys)?;
-		let author = change.author().as_bytes();
+		let author = change.author();
+		let author = author.as_bytes();
 		// The governing changes it builds on, found once, where they are needed.
 		let mut known = None;
 		// A device that dropped the space, by the change itself or what it builds on, makes
@@ -972,7 +984,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			(holds_only_governing(&payload.operations) && payload.restated.is_empty()).then(|| {
 				ReadGoverning {
 					fact: Fact::read(&accepted.change, &payload.operations),
-					author: *accepted.change.author(),
+					author: accepted.change.author(),
 					statements: payload
 						.operations
 						.iter()
@@ -1015,7 +1027,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 						.value
 						.as_text()
 						.and_then(VerifyingKey::from_text)
-						.is_some_and(|key| fact.lists_on(statement.entity, key.as_bytes(), signed));
+						.is_some_and(|key| {
+							fact.lists_on(statement.entity, key.id().as_bytes(), signed)
+						});
 				GoverningStatement {
 					change: id,
 					author,
@@ -1040,9 +1054,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn listings_by_code(
 		&self,
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Vec<RecoveryListing>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		let mut listings = Vec::new();
 		for &id in governance.listings_of(key.as_bytes()).into_iter().flatten() {
@@ -1050,7 +1065,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let Some((_, read)) = self.governing_change(id, keys, &mut governed)? else {
 				continue;
 			};
-			if read.author != *key {
+			if read.author != key {
 				continue;
 			}
 			listings.extend(read.statements.iter().filter_map(|statement| {
@@ -1059,7 +1074,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					.flatten()
 					.and_then(RecoveryListing::from_text)
 					.filter(|listing| {
-						listing.key == *key
+						listing.key == key
 							&& listing.space == self.space
 							&& listing.record == statement.entity
 					})

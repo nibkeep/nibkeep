@@ -113,8 +113,8 @@ impl RecoveryFile {
 				member: entry.member,
 				root: entry.root,
 				hash: entry.hash,
-				key,
-				signature: *signature,
+				key: key.clone(),
+				signature: signature.clone(),
 			};
 			// An entry that the code signed and that does not open was sealed to it anew by
 			// someone else, as the file's check rules out a damaged drive.
@@ -209,7 +209,7 @@ mod tests {
 		let root = nibkeep_base::Hash::of(b"the first change");
 		let (record, entry, signature) =
 			signed_entry(&code, (space, member, root), &first, &mut rng);
-		let file = RecoveryFile::new(vec![(record, entry.clone(), signature)]);
+		let file = RecoveryFile::new(vec![(record, entry.clone(), signature.clone())]);
 		let read: RecoveryFile = cbor::from_slice(&file.to_bytes()).expect("reads");
 		assert_eq!(read, file);
 		let opened = read.open(&code).expect("opens");
@@ -243,7 +243,7 @@ mod tests {
 		first: &Key,
 		rng: &mut TestRng,
 	) -> (EntityId, SpaceEntry, Signature) {
-		let record = recovery_record(space, member, &code.signing_key().verifying_key());
+		let record = recovery_record(space, member, code.signing_key().verifying_key());
 		let entry = SpaceEntry::seal(
 			&code.decryption_key().encryption_key(),
 			(space, member, root),
@@ -279,7 +279,7 @@ mod tests {
 		];
 		for (record, entry, _) in forged {
 			// With the genuine entry's signature, the best that it can do.
-			let file = RecoveryFile::new(vec![(record, entry.clone(), signature)]);
+			let file = RecoveryFile::new(vec![(record, entry.clone(), signature.clone())]);
 			let read: RecoveryFile = cbor::from_slice(&file.to_bytes()).expect("reads");
 			assert!(matches!(
 				read.open(&code),
@@ -300,7 +300,7 @@ mod tests {
 		let (_, mut resealed, _) =
 			signed_entry(&code, (space, member, root), &another_key, &mut rng);
 		resealed.hash = key_hash(&first);
-		let file = RecoveryFile::new(vec![(record, resealed, signature)]);
+		let file = RecoveryFile::new(vec![(record, resealed, signature.clone())]);
 		assert!(matches!(
 			file.open(&code),
 			Err(NodeError::RecoveryFileChanged)

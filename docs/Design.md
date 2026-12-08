@@ -452,7 +452,7 @@ Why it is built this way:
 
 - **One record per change, not one vault file.** Each change to a login is its own encrypted record, named by its hash: sync moves only what changed, each entry has its own history, and no service name is in plaintext.
 - **Random keys beat salts.** A salt only rules out precomputed tables, and a memory-hard key derivation makes each guess expensive; a random key, like 1Password's Secret Key, makes guessing pointless. RFC 9106 suggests 2 GiB of memory for Argon2id, or 64 MiB where memory is scarce, and an iOS AutoFill extension gets about 120 MB, so phones unlock through the keystore and biometrics instead.
-- **Post-quantum** where keys travel and on every connection, as in OpenSSH and age, and in the signatures that list devices *(planned)*; symmetric 256-bit keys are not threatened.
+- **Post-quantum** where keys travel and on every connection, as in OpenSSH and age, and in the signatures that list devices; symmetric 256-bit keys are not threatened.
 - **Hygiene.** Secrets are wiped from memory after use. Copies are marked sensitive, so clipboard histories skip them, and cleared after a timeout. Turning core dumps off is *(planned)*.
 - **Import and export** *(planned)* with other password managers, through CSV and KeePass's KDBX ([P3](#p3-your-data-outlives-nibkeep)).
 - **Review.** Only reviewed algorithms and libraries, a written threat model, and an outside review before NibKeep holds anyone else's passwords.
@@ -545,7 +545,7 @@ What needs protecting: family media, personal knowledge, secrets, and the histor
 | Key loss (forgotten passphrase, lost devices, death of the owner) | A printed recovery code ([6.10](#610-users-people-and-devices)); after a death, shared spaces go on through other admins or a claim to the role ([6.7](#67-spaces-members-and-devices)), and personal spaces stay closed |
 | Untrusted devices on the home network (smart TVs, robot vacuums) | Encryption between your own devices too; discovery announces no names; such a device joins a space only if someone adds it |
 | Recorded traffic decrypted later by a quantum computer | Hybrid X25519 + ML-KEM-768 wherever keys travel and on every connection; 256-bit symmetric keys |
-| Signatures forged by a future quantum computer, to list a device of the forger's | Hybrid Ed25519 + ML-DSA-65 signatures for recovery codes, governing changes, plugins and releases *(planned)* |
+| Signatures forged by a future quantum computer, to list a device of the forger's | Hybrid Ed25519 + ML-DSA-65 signatures for recovery codes, governing changes and plugins, and for releases *(planned)* |
 | A compromised NibKeep release | Signed releases; reproducible builds later |
 
 ## 8. Glossary

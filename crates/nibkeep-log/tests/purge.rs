@@ -165,7 +165,7 @@ fn a_purge_destroys_the_change_and_states_the_rest_again() {
 		);
 		assert_eq!(
 			log.author_of(edited.note).infallible(),
-			Some(space.phone.key.verifying_key())
+			Some(space.phone.key.id())
 		);
 		// Between the change and its purge, the space shows neither.
 		nibkeep_testkit::assert_empty!(texts_as_of(log, start() + 30_000, space.ada, NOTE));

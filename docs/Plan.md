@@ -157,7 +157,7 @@ nibkeep/
 | --- | --- | --- |
 | **Unit tests, written first** | Every crate | "Concurrent writes to one field keep both values" |
 | **Property tests** with `proptest` | Model, log, sync, time, encodings, indexes | Replicas that receive the same changes in any order end up equal; every value survives encoding and decoding; the search index finds what a scan of every statement finds |
-| **Test vectors** | Crypto, encodings, formats | Published vectors for XChaCha20-Poly1305, ChaCha20-Poly1305, XAES-256-GCM, Argon2id, Ed25519 and HPKE with X-Wing ([list](spec/crypto.md#9-test-vectors)); NibKeep's own vectors once a format is specified |
+| **Test vectors** | Crypto, encodings, formats | Published vectors for XChaCha20-Poly1305, ChaCha20-Poly1305, XAES-256-GCM, Argon2id, Ed25519, ML-DSA-65 and HPKE with X-Wing ([list](spec/crypto.md#9-test-vectors)); NibKeep's own vectors once a format is specified |
 | **Compatibility fixtures** | Every format that is stored or sent | `nibkeep-generate` builds, from a fixed seed, a library that uses every feature of the engine, and grows with it. Its files are committed in `fixtures/` for every version of every format and never deleted. Every later version must read them to the same state and, once exports and history are compared, to the same export and hashes |
 | **Crash and power-loss tests** | Storage, trees | A child process killed while it writes changes, imports blobs, commits a tree's secret files or updates a tree's copy. Power cuts with [LazyFS](https://github.com/dsrhaslab/lazyfs), a file system that drops, on command, data written but not synced: the library must then open, hold everything committed and be sound, and a tree's copy must hold whole versions. LazyFS creates, renames and deletes files at once, so real power cuts on a Raspberry Pi test the syncing of directories. Later: torn writes and a full disk |
 | **Fuzzing** with `cargo-fuzz` | Everything that reads untrusted input | Stored records first: canonical CBOR, changes and payloads, wrapped keys, the key file, values, statements and types, envelopes, sealed blobs, and the text of dates, names and identifiers. What is read must write back as it was read, and nothing sealed opens with the wrong key. Also the messages of pairing, sync and invitations, and the packs of backups. Later, the importers for CSV, KDBX and Google Takeout. Every input that once failed stays in the seeds, which every push replays |
@@ -240,11 +240,10 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
 - **Recovery** with no backup, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: with relays, or when there is a need.
 - **Thin clients,** and old versions thinned out by policy, when a phase needs them.
-- **Hybrid signatures** ([technical design](Technical-design.md#41-hybrid-signatures)) for recovery codes, governing changes and plugins' packages, before NibKeep holds anyone else's data.
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads, but for post-quantum security ([below](#post-quantum-foundations)): the log, the export and the sync protocol are at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads, but for post-quantum security ([below](#post-quantum-foundations)): the log and the sync protocol are at version 3, and the export, the key file, plugins' packages, identity and cryptography at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 
@@ -256,9 +255,9 @@ What comes next is meant to add to the formats, never to change them:
 
 #### Post-quantum foundations
 
-Post-quantum security is the exception while NibKeep holds no one else's data: its formats replace what they change. So no library keeps a classical key that it would later have to retire, and no rule has to move a space from one suite to another. Version 2 of the sync protocol takes the hybrid key exchange X25519MLKEM768 alone, and replicas of version 1 cannot connect to it. Hybrid signatures ([technical design](Technical-design.md#41-hybrid-signatures)) are to come the same way, in new versions of the log, the key file and plugins' packages. That step decides whether libraries of the versions before are carried over, as by export and import.
+Post-quantum security is the exception while NibKeep holds no one else's data: its formats replace what they change. So no library keeps a classical key that it would later have to retire, and no rule has to move a space from one suite to another. Version 2 of the sync protocol takes the hybrid key exchange X25519MLKEM768 alone, and replicas of version 1 cannot connect to it. Hybrid signatures ([technical design](Technical-design.md#41-hybrid-signatures)) came the same way: version 3 of the log and the sync protocol, and version 2 of the key file, plugins' packages, identity and cryptography. No library is carried over from the versions before, as none was in use: a library made before them is made anew.
 
-The fixture of version 1 is `fixtures/libraries/v1`. From now on fixtures are only ever added (`fixtures/README.md`).
+The fixture of version 1 is `fixtures/libraries/v1`, written again with hybrid signatures, the one time a fixture was replaced. From now on fixtures are only ever added (`fixtures/README.md`).
 
 ### Guards for builds under development
 

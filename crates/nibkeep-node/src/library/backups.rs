@@ -1583,7 +1583,7 @@ impl Library {
 						PackItem::Change(parcel) => {
 							// Taken as from its author, so that what a replica that the space
 							// ended made after that is left out, as a sync with it leaves it.
-							let author = *parcel.change.author();
+							let author = parcel.change.author_key();
 							if syncing.receive_change(space, &author, *parcel)? {
 								done.taken.changes += 1;
 							}

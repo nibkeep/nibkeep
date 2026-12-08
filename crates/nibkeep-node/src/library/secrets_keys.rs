@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{EncryptionKey, Key, RecoveryCode, VerifyingKey, key_hash};
+use nibkeep_crypto::{EncryptionKey, Key, KeyId, RecoveryCode, VerifyingKey, key_hash};
 use nibkeep_governance::{Roster, SealedSecretsKey, recovery_record};
 use nibkeep_keys::{SecretsKeys, SpaceKeyMap};
 use nibkeep_log::ChangeId;
@@ -193,7 +193,7 @@ impl Library {
 	pub(super) fn secrets_given(
 		&self,
 		rosters: &std::collections::BTreeMap<SpaceId, Roster>,
-		whose: Option<&VerifyingKey>,
+		whose: Option<KeyId>,
 		recipient: Option<Hash>,
 	) -> Result<Vec<Given>, NodeError> {
 		let mut given = Vec::new();
@@ -214,13 +214,14 @@ impl Library {
 			};
 			let asked_key = roster
 				.secrets_from(own)
-				.and_then(|from| roster.own_key_of(from));
+				.and_then(|from| roster.own_key_of(from))
+				.map(VerifyingKey::id);
 			let mut makers = Makers::of(self.space(space)?);
 			for gift in roster.secrets_gifts(own) {
 				if gift.sealed.recipient != recipient {
 					continue;
 				}
-				let asked = gift.counts && asked_key == Some(&gift.author);
+				let asked = gift.counts && asked_key == Some(gift.author);
 				let made = !asked && self.linked_and_made(space, roster, &mut makers, gift)?;
 				given.push(Given {
 					space,
@@ -260,9 +261,9 @@ impl Library {
 			for named in roster.codes().filter(|named| named.statement.key == key) {
 				let maker = space == self.info.personal
 					&& named.record == own
-					&& roster
-						.replica_of(&named.author)
-						.is_some_and(|maker| roster.own_key_of(maker) == Some(&named.author));
+					&& roster.replica_of(named.author).is_some_and(|maker| {
+						roster.own_key_of(maker).map(VerifyingKey::id) == Some(named.author)
+					});
 				for gift in roster.secrets_gifts(named.record) {
 					if gift.sealed.recipient != recipient {
 						continue;
@@ -336,7 +337,7 @@ impl Library {
 				continue;
 			}
 			for key in roster.keys_of(replica) {
-				departures.extend(log.revocations_of(Some(key), &open.keys)?);
+				departures.extend(log.revocations_of(Some(key.id()), &open.keys)?);
 				departures.extend(log.removals_of(key, &open.keys)?);
 			}
 		}
@@ -465,7 +466,7 @@ impl Library {
 		if !self.secrets_unlocked(space) {
 			return Ok(None);
 		}
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		if log.is_revoked(&own_key, &open.keys)?
@@ -476,7 +477,7 @@ impl Library {
 			return Ok(None);
 		}
 		let roster = self.roster(space)?;
-		if roster.owner_of(&own_key) != Some(self.own_record(space)?) {
+		if roster.owner_of(own_key) != Some(self.own_record(space)?) {
 			return Ok(None);
 		}
 		Ok(Some(roster))
@@ -499,7 +500,7 @@ impl Library {
 			return 0;
 		};
 		// Its record in another space is the one whose key of its own is its own here.
-		let Some(its_key) = personal.roster.own_key_of(replica).copied() else {
+		let Some(its_key) = personal.roster.own_key_of(replica).map(VerifyingKey::id) else {
 			return 0;
 		};
 		let Ok(spaces) = self.secret_spaces() else {
@@ -523,7 +524,7 @@ impl Library {
 	fn give_space_secrets_linked(
 		&mut self,
 		space: SpaceId,
-		(personal, its_key): (&PersonalHolders, &VerifyingKey),
+		(personal, its_key): (&PersonalHolders, &KeyId),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
@@ -534,7 +535,9 @@ impl Library {
 		let given_out = self.given_out(space, &roster)?;
 		let mut operations = Vec::new();
 		for holder in self.known_holders(space, &roster, own, Some(personal))? {
-			if holder.personal.is_none() || roster.own_key_of(holder.replica) != Some(its_key) {
+			if holder.personal.is_none()
+				|| roster.own_key_of(holder.replica).map(VerifyingKey::id) != Some(*its_key)
+			{
 				continue;
 			}
 			for key in &given_out {
@@ -600,7 +603,7 @@ impl Library {
 		let remaining = self.remaining(space, roster, &[])?;
 		let open = self.space(space)?;
 		let log = open.stored.log();
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		let asked = roster.secrets_from(own);
 		let mut holders = Vec::new();
 		'replicas: for (replica, _) in remaining {
@@ -618,7 +621,8 @@ impl Library {
 			let recipient = nibkeep_governance::secrets_recipient(encryption);
 			let giver = roster
 				.secrets_from(replica)
-				.and_then(|from| roster.own_key_of(from));
+				.and_then(|from| roster.own_key_of(from))
+				.map(VerifyingKey::id);
 			let mut known = asked == Some(replica);
 			let mut has = BTreeSet::new();
 			for gift in roster.secrets_gifts(replica) {
@@ -636,7 +640,7 @@ impl Library {
 							.is_some_and(|key| gift.sealed.link_holds(space, replica, key))
 					});
 				known |= linked || ours;
-				if linked || ours || giver == Some(&gift.author) {
+				if linked || ours || giver == Some(gift.author) {
 					has.insert((gift.sealed.epoch, gift.sealed.hash));
 				}
 			}
@@ -680,7 +684,7 @@ impl Library {
 		roster: &Roster,
 		personal: Option<&PersonalHolders>,
 	) -> Result<Vec<Holder>, NodeError> {
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		let standing: BTreeSet<EntityId> = self
 			.key_recipients(space, roster, &[])?
 			.into_iter()
@@ -881,7 +885,7 @@ impl Library {
 			}
 		}
 		self.check_admin(space, "set up the secrets of a shared space")?;
-		if roster.owner_of(&self.replica.signing.verifying_key()) != Some(own) {
+		if roster.owner_of(self.replica.signing.verifying_key()) != Some(own) {
 			return Err(NodeError::ForeignKey);
 		}
 		let mut known = roster.secrets_numbers();

@@ -519,10 +519,10 @@ impl Library {
 			}
 			for key in roster.keys_of(replica) {
 				let holds = newest
-					.get(&(space, *key.as_bytes()))
+					.get(&(space, *key.id().as_bytes()))
 					.is_none_or(|(_, choice)| choice.holds);
 				if !holds
-					|| holders.contains(key.as_bytes())
+					|| holders.contains(key.id().as_bytes())
 					|| personal_log.is_revoked(key, &personal_open.keys)?
 					|| personal_log.is_ai_agent(key, &personal_open.keys)?
 					|| !log.is_listed(key, &open.keys)?
@@ -531,7 +531,7 @@ impl Library {
 				{
 					continue;
 				}
-				holders.push(*key.as_bytes());
+				holders.push(*key.id().as_bytes());
 			}
 		}
 		Ok(holders)

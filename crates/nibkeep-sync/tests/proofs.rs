@@ -17,8 +17,8 @@ fn two(name: &str) -> (TestRng, Replica, Replica, Hash) {
 	let keys = SpaceKeys::new(0, rng.key());
 	let mut a = Replica::new(&mut rng, space, &keys);
 	let mut b = Replica::new(&mut rng, space, &keys);
-	a.peers.insert(*b.key.verifying_key().as_bytes());
-	b.peers.insert(*a.key.verifying_key().as_bytes());
+	a.peers.insert(*b.key.id().as_bytes());
+	b.peers.insert(*a.key.id().as_bytes());
 	let sealed = a.add_blob(&mut rng, 50_000);
 	synced(&mut rng, &mut a, &mut b);
 	assert!(b.blobs.contains_key(&sealed));
@@ -33,8 +33,7 @@ fn synced(rng: &mut TestRng, a: &mut Replica, b: &mut Replica) {
 
 /// Puts these challenges to `b` in `a`'s next sync with it.
 fn challenge(a: &mut Replica, b: &Replica, challenges: Vec<Challenge>) {
-	a.challenges
-		.insert(*b.key.verifying_key().as_bytes(), challenges);
+	a.challenges.insert(*b.key.id().as_bytes(), challenges);
 }
 
 /// A challenge of a blob that `a` holds.

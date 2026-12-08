@@ -60,7 +60,7 @@ fn signed(contents: Value, key: &SigningKey) -> Vec<u8> {
 	let digest = Hash::of(&cbor::encode(&contents));
 	let signature = key.sign("nibkeep plugin package", digest.digest());
 	cbor::encode(&Value::Array(vec![
-		1u64.to_cbor(),
+		2u64.to_cbor(),
 		contents,
 		key.verifying_key().to_cbor(),
 		signature.to_cbor(),
@@ -118,10 +118,13 @@ fn plugins_package_signed_by_another_key_than_it_names_is_refused() {
 #[test]
 fn plugins_package_of_another_version_is_refused() {
 	let bytes = Package::sign(&manifest(), COMPONENT, &files(), &key(1)).expect("signed");
-	let mut items = decoded(&bytes);
-	items[0] = 2u64.to_cbor();
-	let later = cbor::encode(&Value::Array(items));
-	assert_eq!(Package::read(&later).err(), Some(PackageError::Version));
+	// Version 1, whose authors' keys were Ed25519's alone, and a later one.
+	for version in [1u64, 3] {
+		let mut items = decoded(&bytes);
+		items[0] = version.to_cbor();
+		let other = cbor::encode(&Value::Array(items));
+		assert_eq!(Package::read(&other).err(), Some(PackageError::Version));
+	}
 }
 
 #[test]

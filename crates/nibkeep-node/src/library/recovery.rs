@@ -166,7 +166,7 @@ impl Library {
 			.into_iter()
 			.zip(carried)
 			.map(|(code, carried)| {
-				let made_by = roster.replica_of(&code.author);
+				let made_by = roster.replica_of(code.author);
 				let made_on = replicas
 					.iter()
 					.find(|replica| Some(replica.id) == made_by)
@@ -174,7 +174,7 @@ impl Library {
 				RecoveryCodeInfo {
 					record: code.record,
 					name: RecoveryCode::name_of(&code.statement.key),
-					key: code.statement.key,
+					key: code.statement.key.clone(),
 					made_at: code.at.millis(),
 					made_by,
 					made_on,
@@ -184,8 +184,9 @@ impl Library {
 							&code.statement.secrets_encryption,
 						);
 						// Given by the replica that made it, as a recovery takes them.
-						let by_maker = made_by
-							.is_some_and(|maker| roster.own_key_of(maker) == Some(&code.author));
+						let by_maker = made_by.is_some_and(|maker| {
+							roster.own_key_of(maker).map(VerifyingKey::id) == Some(code.author)
+						});
 						by_maker
 							&& roster.secrets_gifts(code.record).iter().any(|gift| {
 								gift.counts
@@ -285,7 +286,7 @@ impl Library {
 					(&first, hash),
 					&mut rng,
 				);
-				(code.record, entry, signed.signature)
+				(code.record, entry, signed.signature.clone())
 			})
 			.collect();
 		Ok(RecoveryFileNeed::Written(RecoveryFile::new(entries)))
@@ -467,7 +468,7 @@ impl Library {
 			}
 			// What another device gave it, a device that recovers with it could not tell from
 			// a key of someone's own making.
-			Some(named) if secrets && named.author != self.replica.signing.verifying_key() => {
+			Some(named) if secrets && named.author != self.replica.signing.id() => {
 				return Err(NodeError::RecoveryCodeMadeElsewhere);
 			}
 			Some(_) => {}
@@ -779,7 +780,7 @@ impl Library {
 		self.rotate_revoking(
 			personal,
 			&[],
-			&[(code.record, code.key)],
+			&[(code.record, code.key.clone())],
 			&roster,
 			wall_millis,
 			rng,

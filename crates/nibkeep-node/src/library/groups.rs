@@ -208,7 +208,7 @@ impl Library {
 		if !self.is_group(group)? {
 			return Err(NodeError::NotAGroup(group));
 		}
-		let own = replica_record(group, &self.replica.signing.verifying_key());
+		let own = replica_record(group, self.replica.signing.verifying_key());
 		let (agreements, withdrawals) = self.joinings(group)?;
 		// Of the joinings of each space, whether one stands, agreed and not withdrawn, and
 		// whether one was withdrawn.
@@ -900,9 +900,10 @@ impl Library {
 			{
 				continue;
 			}
-			if let (Some(owner), Some(encryption)) =
-				(owners.get(key.as_bytes()), roster.encryption_of(record))
-			{
+			if let (Some(owner), Some(encryption)) = (
+				owners.get(key.id().as_bytes()),
+				roster.encryption_of(record),
+			) {
 				remaining.push((record, *owner, encryption.clone()));
 			}
 		}
@@ -1117,7 +1118,7 @@ impl Library {
 				continue;
 			};
 			let admin = owners
-				.get(key.as_bytes())
+				.get(key.id().as_bytes())
 				.is_some_and(|owner| roles.get(owner) == Some(&MemberRole::Admin));
 			if admin
 				&& !log.is_revoked(key, &open.keys)?

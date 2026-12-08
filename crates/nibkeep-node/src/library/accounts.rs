@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::{AWAY, DEVICE, DEVICE_ROLE, KEEPS_UP_TO, WAITS};
 use nibkeep_log::{AccountPage, BackupHead, DeviceRole, Head, History as _, PageBody, PageKind};
 use nibkeep_model::{Operation, Statement, Value};
@@ -298,12 +298,14 @@ impl Copies {
 /// A disk's ID in a space: its name hashed with a key derived from the space's ID, so that
 /// replicas on one disk show one ID within a space, and a disk's IDs in two spaces cannot be
 /// linked; a replica whose disk nothing names is a disk of its own.
-pub(crate) fn disk_id(space: SpaceId, name: Option<&[u8]>, replica: &VerifyingKey) -> Hash {
+pub(crate) fn disk_id(space: SpaceId, name: Option<&[u8]>, replica: impl Into<KeyId>) -> Hash {
 	let key = blake3::derive_key(DISK_CONTEXT, space.as_bytes());
 	let mut hasher = blake3::Hasher::new_keyed(&key);
 	match name {
 		Some(name) => hasher.update(b"disk\0").update(name),
-		None => hasher.update(b"replica\0").update(replica.as_bytes()),
+		None => hasher
+			.update(b"replica\0")
+			.update(replica.into().as_bytes()),
 	};
 	Hash::of(hasher.finalize().as_bytes())
 }
@@ -438,7 +440,12 @@ impl Library {
 
 	/// Whether the replica whose key is `key` counts in a space: listed there, and neither
 	/// revoked nor removed.
-	pub(crate) fn counts_in(&self, space: SpaceId, key: &VerifyingKey) -> Result<bool, NodeError> {
+	pub(crate) fn counts_in(
+		&self,
+		space: SpaceId,
+		key: impl Into<KeyId>,
+	) -> Result<bool, NodeError> {
+		let key: KeyId = key.into();
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		Ok(log.is_listed(key, &open.keys)?
@@ -449,7 +456,7 @@ impl Library {
 	/// This replica's pages of its account of a space, as the log file keeps them, opened,
 	/// by kind, with when each was issued.
 	fn own_pages(&self, space: SpaceId) -> Result<BTreeMap<PageKind, (PageBody, u64)>, NodeError> {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let open = self.space(space)?;
 		let mut pages = BTreeMap::new();
 		for stored in open.stored.account_pages()? {
@@ -472,7 +479,7 @@ impl Library {
 		disk_id(
 			space,
 			place::disk_name(&self.directory).as_deref(),
-			&self.replica.signing.verifying_key(),
+			self.replica.signing.verifying_key(),
 		)
 	}
 
@@ -569,7 +576,7 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
 		let issued_before: BTreeMap<u16, u64> = {
-			let own = self.replica.signing.verifying_key();
+			let own = self.replica.signing.id();
 			self.space(space)?
 				.stored
 				.account_page_ids()?
@@ -593,7 +600,7 @@ impl Library {
 				bodies.insert(*kind, nothing);
 			}
 		}
-		let author = *self.replica.signing.verifying_key().as_bytes();
+		let author = *self.replica.signing.id().as_bytes();
 		let mut issued = Vec::new();
 		let open = self.space(space)?;
 		for (kind, body) in bodies {
@@ -641,13 +648,13 @@ impl Library {
 			return Ok(None);
 		};
 		if page.space() != space
-			|| *page.author() == self.replica.signing.verifying_key()
+			|| page.author().id() == self.replica.signing.id()
 			|| !self.counts_in(space, page.author())?
 		{
 			return Ok(None);
 		}
 		let stored = StoredPage {
-			author: *page.author().as_bytes(),
+			author: *page.author().id().as_bytes(),
 			backup: page.about().map(|backup| *backup.as_bytes()),
 			page: page.kind().number(),
 			issued: page.issued(),
@@ -710,7 +717,7 @@ impl Library {
 	///
 	/// Returns an error if the space cannot be read.
 	pub(crate) fn account_holdings(&self, space: SpaceId) -> Result<Vec<(Hash, u64)>, NodeError> {
-		let own = *self.replica.signing.verifying_key().as_bytes();
+		let own = *self.replica.signing.id().as_bytes();
 		let mut counting: BTreeMap<[u8; 32], bool> = BTreeMap::new();
 		let mut holdings = Vec::new();
 		let open = self.space(space)?;
@@ -725,8 +732,7 @@ impl Library {
 			} else if let Some(counts) = counting.get(&stored.author) {
 				*counts
 			} else {
-				let counts = VerifyingKey::from_bytes(&stored.author)
-					.map_or(Ok(false), |key| self.counts_in(space, &key))?;
+				let counts = self.counts_in(space, KeyId::from_bytes(stored.author))?;
 				counting.insert(stored.author, counts);
 				counts
 			};
@@ -763,7 +769,7 @@ impl Library {
 		space: SpaceId,
 		wall_millis: u64,
 	) -> Result<Copies, NodeError> {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let pages = self.own_pages(space)?;
 		let own_disk = self.own_disk(space);
 		let marks = self.device_marks(self.info.device)?;
@@ -771,8 +777,8 @@ impl Library {
 		let (damaged, unrepaired) = self.own_damage(space, &plain, wall_millis)?;
 		let mut replicas: BTreeMap<[u8; 32], crate::Replica> = BTreeMap::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
-			if let Some(key) = replica.signing {
-				replicas.entry(*key.as_bytes()).or_insert(replica);
+			if let Some(id) = replica.signing.as_ref().map(VerifyingKey::id) {
+				replicas.entry(*id.as_bytes()).or_insert(replica);
 			}
 		}
 		let named = |key: &[u8; 32], this: bool| {
@@ -916,7 +922,7 @@ impl Library {
 		&self,
 		space: SpaceId,
 	) -> Result<BTreeMap<EntityId, BackupAccount>, NodeError> {
-		let own = *self.replica.signing.verifying_key().as_bytes();
+		let own = *self.replica.signing.id().as_bytes();
 		let open = self.space(space)?;
 		// Each author's pages about each backup, opened.
 		let mut by_author: BTreeMap<(EntityId, [u8; 32]), PagesAbout> = BTreeMap::new();
@@ -930,8 +936,7 @@ impl Library {
 			} else if let Some(counts) = counting.get(&stored.author) {
 				*counts
 			} else {
-				let counts = VerifyingKey::from_bytes(&stored.author)
-					.map_or(Ok(false), |key| self.counts_in(space, &key))?;
+				let counts = self.counts_in(space, KeyId::from_bytes(stored.author))?;
 				counting.insert(stored.author, counts);
 				counts
 			};
@@ -939,7 +944,7 @@ impl Library {
 				.then(|| AccountPage::from_bytes(&stored.bytes).ok())
 				.flatten()
 				.filter(|page| {
-					page.author().as_bytes() == &stored.author && page.about() == Some(backup)
+					page.author().id().as_bytes() == &stored.author && page.about() == Some(backup)
 				})
 				.and_then(|page| page.open(&open.keys).ok())
 			else {
@@ -986,7 +991,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
-		let author = *self.replica.signing.verifying_key().as_bytes();
+		let author = *self.replica.signing.id().as_bytes();
 		let id = *backup.as_bytes();
 		let open = self.space(space)?;
 		let mut before: BTreeMap<PageKind, (PageBody, u64)> = BTreeMap::new();
@@ -1103,8 +1108,9 @@ impl Library {
 	pub(crate) fn listed_blobs(
 		&self,
 		space: SpaceId,
-		author: &VerifyingKey,
+		author: impl Into<KeyId>,
 	) -> Result<Option<BTreeSet<Hash>>, NodeError> {
+		let author: KeyId = author.into();
 		let accounts = self.other_accounts_where(space, |of, _| of == author.as_bytes())?;
 		Ok(accounts
 			.get(author.as_bytes())
@@ -1171,7 +1177,7 @@ impl Library {
 		space: SpaceId,
 		keep: impl Fn(&[u8; 32], u16) -> bool,
 	) -> Result<BTreeMap<[u8; 32], Account>, NodeError> {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let open = self.space(space)?;
 		let mut accounts: BTreeMap<[u8; 32], Account> = BTreeMap::new();
 		let mut counting: BTreeMap<[u8; 32], bool> = BTreeMap::new();
@@ -1182,15 +1188,14 @@ impl Library {
 			let counts = if let Some(counts) = counting.get(&stored.author) {
 				*counts
 			} else {
-				let counts = VerifyingKey::from_bytes(&stored.author)
-					.map_or(Ok(false), |key| self.counts_in(space, &key))?;
+				let counts = self.counts_in(space, KeyId::from_bytes(stored.author))?;
 				counting.insert(stored.author, counts);
 				counts
 			};
 			let Some(body) = counts
 				.then(|| AccountPage::from_bytes(&stored.bytes).ok())
 				.flatten()
-				.filter(|page| page.author().as_bytes() == &stored.author)
+				.filter(|page| page.author().id().as_bytes() == &stored.author)
 				.and_then(|page| page.open(&open.keys).ok())
 			else {
 				continue;

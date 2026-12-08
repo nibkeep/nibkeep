@@ -109,12 +109,12 @@ impl Family {
 
 	/// A device's replica record, derived from the space and its key.
 	fn record(&self, device: usize) -> EntityId {
-		replica_record(self.id, &self.devices[device].key.verifying_key())
+		replica_record(self.id, self.devices[device].key.verifying_key())
 	}
 
 	/// A device's device record, derived from the space and its key.
 	fn device_record(&self, device: usize) -> EntityId {
-		device_record(self.id, &self.devices[device].key.verifying_key())
+		device_record(self.id, self.devices[device].key.verifying_key())
 	}
 
 	/// The governing operations that make `member`'s record, with a user ID and a role.

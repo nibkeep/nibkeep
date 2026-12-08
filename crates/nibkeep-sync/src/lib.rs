@@ -171,14 +171,14 @@ pub mod fuzzing {
 			record: nibkeep_base::EntityId::from_bytes([1; 16]),
 			owner: nibkeep_base::EntityId::from_bytes([2; 16]),
 			encryption: Hash::of(b"encryption key"),
-			key: signing.verifying_key(),
+			key: signing.id(),
 			recovery_key: code.verifying_key(),
 			signature: code.sign("sample", b"listing"),
 		};
 		let hello = |listings| {
 			SyncMessage::Hello(
-				signing.verifying_key(),
-				signing.sign("sample", b"hello"),
+				Box::new(signing.short_key()),
+				signing.sign_ed25519("sample", b"hello"),
 				listings,
 			)
 			.encode()

@@ -557,7 +557,7 @@ fn a_purge_that_is_set_aside_deletes_nothing() {
 	laptop.expect_governed();
 	let phone_key = setup.rng.signing_key();
 	let space = setup.space;
-	let phone_record = nibkeep_governance::replica_record(space, &phone_key.verifying_key());
+	let phone_record = nibkeep_governance::replica_record(space, phone_key.verifying_key());
 	let owner = setup.rng.entity_id();
 	// Each key with its own listing, on its record derived from the space and the key.
 	let listing = |rng: &mut TestRng, key: &SigningKey| -> Vec<Operation> {

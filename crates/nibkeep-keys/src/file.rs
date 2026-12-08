@@ -13,8 +13,9 @@ use zeroize::Zeroizing;
 
 use crate::{KeysError, ReplicaKeys, SecretsKeys};
 
-/// The suite of the key file format in version 1 of the specification.
-const SUITE: u8 = 1;
+/// The suite of the key file format in version 2 of the specification, whose signing key is
+/// a hybrid one: a file of suite 1 held a key of Ed25519 alone.
+const SUITE: u8 = 2;
 
 /// The name of the replica compartment, in its associated data.
 const REPLICA: &str = "nibkeep key file: replica";
@@ -647,7 +648,7 @@ impl ToCbor for KeyFile {
 
 impl FromCbor for KeyFile {
 	fn from_cbor(value: &Value) -> Result<Self, cbor::Error> {
-		const EXPECTED: &str = "a key file: [1, replica] or [1, replica, secrets]";
+		const EXPECTED: &str = "a key file: [2, replica] or [2, replica, secrets]";
 		let Value::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};

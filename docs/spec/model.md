@@ -64,7 +64,7 @@ Any value can carry qualifiers. NibKeep defines the following; types can define 
 | `org.nibkeep.language` | Text | The language and script of the value, as a language tag (section 11) |
 | `org.nibkeep.alternative` | Text | The statement ID of the value that this value is another form of, in another language or script (section 11) |
 | `org.nibkeep.carried-from` | Text | On a value that a move carried from another space, with its history: the ID of that space ([Identity](identity.md#8-spaces-of-ones-own)) |
-| `org.nibkeep.carried-by` | Text | On such a value: the signing key, in the form of `org.nibkeep.signing-key`, by which the space it came from recorded it |
+| `org.nibkeep.carried-by` | Text | On such a value: the ID of the signing key by which the space it came from recorded it, its 32 bytes in base64url without padding |
 | `org.nibkeep.carried-at` | Integer | On such a value: when the space it came from recorded it, in milliseconds since 1970 |
 | `org.nibkeep.carried-replaced` | Integer | On such a value, if it is past: when the space it came from recorded that it was replaced, in milliseconds since 1970 |
 | `org.nibkeep.migrated-from` | Text | On a value that a migration wrote: the migration's name and the IDs of the statements it replaced (section 12) |

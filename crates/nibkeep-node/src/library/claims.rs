@@ -241,7 +241,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let own_key = self.replica.signing.verifying_key();
+		let own_key = self.replica.signing.id();
 		{
 			let open = self.space(space)?;
 			let log = open.stored.log();
@@ -254,7 +254,7 @@ impl Library {
 		}
 		let own = self.user_member(space)?;
 		let (_, owners) = self.users_and_owners(space)?;
-		let record = replica_record(space, &own_key);
+		let record = replica_record(space, own_key);
 		let mut seen = BTreeSet::new();
 		let mut unseen = BTreeSet::new();
 		{

@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::list::MEMBERSHIP;
 use nibkeep_model::storage::Statements as _;
@@ -108,7 +107,7 @@ struct Carried {
 	/// When the old space recorded it, if the move brings history.
 	recorded: Option<Timestamp>,
 	/// Who recorded it there, as far as the old space says.
-	author: Option<VerifyingKey>,
+	author: Option<nibkeep_crypto::KeyId>,
 	/// When the old space recorded that it was replaced: it is carried replaced.
 	replaced: Option<Timestamp>,
 }

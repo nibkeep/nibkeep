@@ -1,12 +1,12 @@
 # Key file
 
-- **Version:** 1
+- **Version:** 2
 
 A replica ([Identity](identity.md#1-users-people-devices-and-replicas)) keeps its keys in one file, `keys.cbor`, in its folder ([Storage](storage.md#1-layout)). This specification describes the file; the reasons for the choices are in the [technical design](../Technical-design.md#8-keys-at-rest-and-unlocking). Structures are in canonical CBOR ([Encoding](encoding.md)).
 
 ## 1. The file
 
-The key file is the CBOR array `[1, replica]`, or `[1, replica, secrets]` on a replica that set up the secrets or asked for them, even before it holds any secrets key. `1` names suite 1, the format described here. `replica` and `secrets` are *compartments*, which open separately.
+The key file is the CBOR array `[2, replica]`, or `[2, replica, secrets]` on a replica that set up the secrets or asked for them, even before it holds any secrets key. `2` names suite 2, the format described here, whose signing keys are those of suite 2 of signatures. Suite 1, of Ed25519 signing keys, is no longer read. `replica` and `secrets` are *compartments*, which open separately.
 
 A compartment is the array `[protection, envelope]`:
 
@@ -23,7 +23,7 @@ The replica compartment holds the array `[1, signing key, decryption key, storag
 
 | Item | Content |
 | --- | --- |
-| `signing key` | The replica's 32-byte Ed25519 signing key ([Cryptography](crypto.md#4-signatures)) |
+| `signing key` | The replica's 32-byte signing key, from which both halves of its signatures are derived ([Cryptography](crypto.md#4-signatures)) |
 | `decryption key` | The replica's 32-byte X-Wing seed ([Cryptography](crypto.md#5-sealing-to-a-public-key)) |
 | `storage key` | A 32-byte key that never leaves the replica. The replica tags what it stores with it, to know that what it reads back is what it wrote ([Storage](storage.md#2-the-log-file)) |
 | `spaces` | The space keys: an array of `[space, keys]`, where `keys` is an array of `[epoch, key]` with 32-byte keys ([Log](log.md#1-changes)) |

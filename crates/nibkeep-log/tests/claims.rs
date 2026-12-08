@@ -158,7 +158,7 @@ impl Family {
 
 	/// Device `by` shows that it saw a change, a claim or a rejection.
 	fn see(&mut self, by: usize, change: &Parcel) -> Parcel {
-		let record = replica_record(self.id, &self.devices[by].key.verifying_key());
+		let record = replica_record(self.id, self.devices[by].key.verifying_key());
 		let operation = self.assert(record, fields::SEEN, Value::Text(change.id().to_string()));
 		self.commit(by, vec![operation])
 	}

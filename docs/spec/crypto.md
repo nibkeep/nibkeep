@@ -1,12 +1,12 @@
 # Cryptography
 
-- **Version:** 1
+- **Version:** 2
 
 This specification describes NibKeep's cryptographic building blocks: keys, encrypted envelopes, keys derived from passphrases, signatures, messages sealed to a public key, keys agreed from a short code, and recovery codes. The formats that use them, such as the log and invitations, fix their own context strings and associated data. The reasons for the choices are in the [technical design](../Technical-design.md#4-cryptography). Structures are written in canonical CBOR as described in [Encoding](encoding.md).
 
 XAES-256-GCM is specified here too (section 7). It encrypts the pages of the databases that stay on one device: the state file, the sync role's records and the index of trees' copies ([technical design](../Technical-design.md#4-cryptography)).
 
-Every format starts with an integer that names its algorithms, the *suite*, so algorithms can be replaced later without guessing what old data means ([P3](../Design.md#p3-your-data-outlives-nibkeep)). Version 1 of this specification defines suite 1 of each format.
+Every format starts with an integer that names its algorithms, the *suite*, so algorithms can be replaced later without guessing what old data means ([P3](../Design.md#p3-your-data-outlives-nibkeep)). Version 1 of this specification defined suite 1 of each format. Version 2 adds suite 2 of signatures, the hybrid of Ed25519 and ML-DSA-65 (section 4), which every signing key now is.
 
 ## 1. Keys
 
@@ -56,23 +56,36 @@ RFC 9106 recommends two choices of parameters:
 
 ## 4. Signatures
 
-Signatures are Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)).
+A signing key has two halves, Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)) and ML-DSA-65 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), which make suite 2. Where a forgery would hand over keys or code, both halves sign, and a signature counts only if both verify: it holds as long as either algorithm does. Elsewhere the Ed25519 half signs alone, as suite 1, and the formats that allow that say so ([technical design](../Technical-design.md#41-hybrid-signatures)).
+
+**The signing key** is a key of 32 bytes (section 1). Its halves are derived from it as section 1 says:
+
+| Half | Context | Form |
+| --- | --- | --- |
+| Ed25519 | `nibkeep 2026-12 ed25519 signing key` | The 32 bytes are the secret key of RFC 8032 |
+| ML-DSA-65 | `nibkeep 2026-12 ml-dsa signing seed` | The 32 bytes are the seed ξ from which ML-DSA.KeyGen_internal makes the key pair |
+
+**Forms.**
 
 | Structure | Form |
 | --- | --- |
-| Signing key | 32 random bytes, the secret key of RFC 8032 |
-| Verifying key | The CBOR array `[1, key]`, where `1` names suite 1, Ed25519, and `key` is the 32-byte public key as a byte string. Keys that are of small order, or not in canonical form (with a y-coordinate of at least 2²⁵⁵ − 19), are rejected |
-| Signature | The CBOR array `[1, signature]`, where `signature` is the 64-byte signature as a byte string |
+| Ed25519 key | The 32-byte public key of RFC 8032. Keys that are of small order, or not in canonical form (with a y-coordinate of at least 2²⁵⁵ − 19), are rejected |
+| Verifying key | The CBOR array `[2, ed25519, ml-dsa]`, where `2` names suite 2, `ed25519` is the Ed25519 key and `ml-dsa` the 1,952-byte ML-DSA-65 public key, both as byte strings |
+| Key ID | `BLAKE3-derive-key("nibkeep 2026-12 key ids", ed25519 ‖ BLAKE3(ml-dsa))`, 32 bytes, which names a verifying key. Its text form is the 32 bytes in base64url without padding, 43 characters |
+| Short key | The CBOR array `[2, ed25519, hash]`, where `hash` is the 32-byte BLAKE3 hash of the ML-DSA-65 key. It checks the Ed25519 half's signatures and gives the key's ID, so a format that names an author where Ed25519 signs alone carries 68 bytes, not 1,988 |
+| Verifying key as text | The Ed25519 key's 32 bytes followed by the ML-DSA-65 key's 1,952, in base64url without padding: 2,646 characters |
+| Signature | The CBOR array `[2, ed25519, ml-dsa]`, where `ed25519` is the 64-byte Ed25519 signature and `ml-dsa` the 3,309-byte ML-DSA-65 signature, as byte strings |
+| Ed25519 signature | The CBOR array `[1, signature]`, where `1` names suite 1 and `signature` is the 64-byte signature of the Ed25519 half alone |
 
-**Context.** A signature never covers a message alone. It covers the canonical CBOR encoding of the array `[context, message]`, where `context` is a text string that names what is signed, fixed in the format's specification, and `message` is a byte string. So a signature made for one purpose cannot pass for one made for another.
+**Context.** A signature never covers a message alone. Both halves of a signature cover the canonical CBOR encoding of the array `[2, context, message]`, and an Ed25519 signature covers that of `[context, message]`, where `context` is a text string that names what is signed, fixed in the format's specification, and `message` is a byte string. So a signature made for one purpose cannot pass for one made for another, and the Ed25519 half of a signature cannot pass for an Ed25519 signature. ML-DSA-65 signs in its deterministic variant, pure ML-DSA, with the empty context string of FIPS 204: NibKeep's context is in the message.
 
-**Strict verification.** Verification rejects a signature if:
+**Strict verification.** Ed25519 verification rejects a signature if:
 
 - its scalar S is not smaller than the group order;
 - its point R or the verifying key is of small order; or
 - R does not equal \[S\]B − \[k\]A exactly, without multiplying by the cofactor.
 
-So every implementation accepts exactly the same signatures, which matters because signatures become part of hashed data.
+So every implementation accepts exactly the same signatures, which matters because signatures become part of hashed data. ML-DSA-65 verification is that of FIPS 204, which fixes exactly what it accepts.
 
 ## 5. Sealing to a public key
 
@@ -122,7 +135,7 @@ A *recovery code* is 32 bytes from a cryptographically secure random number gene
 
 | Key | Context | Form |
 | --- | --- | --- |
-| The *recovery key*, which signs | `nibkeep 2026-11 recovery signing key` | The 32 bytes are an Ed25519 signing key (section 4) |
+| The *recovery key*, which signs | `nibkeep 2026-11 recovery signing key` | The 32 bytes are a signing key (section 4) |
 | The decryption key, which opens the space keys sealed to the code | `nibkeep 2026-11 recovery decryption key` | The 32 bytes are an X-Wing seed (section 5) |
 | The secrets decryption key, which opens the secrets keys sealed to the code | `nibkeep 2026-11 recovery secrets decryption key` | The 32 bytes are an X-Wing seed |
 
@@ -133,7 +146,7 @@ A *recovery code* is 32 bytes from a cryptographically secure random number gene
 
 A program that reads a code takes letters in either case, skips hyphens and white space, and reads `I` and `L` as `1` and `O` as `0`. It refuses a text that does not have 65 symbols, a character outside the alphabet, and a group that does not check. Where every group checks, it refuses a format other than 1.
 
-**The name.** A recovery key has a short *name*, printed beside the code to tell one sheet of paper from another. It is the first 20 bits of the key derived with the context `nibkeep 2026-11 recovery names` from the 32 bytes of the key's public key, as four symbols. It tells nothing of the code.
+**The name.** A recovery key has a short *name*, printed beside the code to tell one sheet of paper from another. It is the first 20 bits of the key derived with the context `nibkeep 2026-11 recovery names` from the key's ID (section 4), as four symbols. It tells nothing of the code.
 
 **Test vector.** The code whose bytes are 0, 1, …, 31 is written:
 
@@ -141,15 +154,16 @@ A program that reads a code takes letters in either case, skips hyphens and whit
 20016-081G9-8186P-0W40F-J2GB1-1G6GZ-W3RG6-2491B-650N4-2RBHZ-G68T7-3CE19-T7GZX
 ```
 
-Its recovery key's public key, and the BLAKE3 hashes of the 1,216 bytes of its encryption key and of its secrets encryption key, are, in hexadecimal:
+Its recovery key's ID, the BLAKE3 hash of the 1,952 bytes of that key's ML-DSA-65 half, and the BLAKE3 hashes of the 1,216 bytes of its encryption key and of its secrets encryption key, are, in hexadecimal:
 
 ```text
-c4cfbe45012b4efca3dc335cd6ea00bf65100fac27da14cb6cc55f7f6008645d
+14f54c2792050f559a148888a273ab4078b38510e961312996d46f1aba328995
+96e3e6325c534be93a2f99f8caa6fa065918fcd2ce1f411dfafb2c32d9ddbe57
 51649c5f35c36a6f7ce73774ea1292ee7b8ade6e4360c8bea0716773e4844d5f
 27b6f92cda6dea741b9c714c8fca01b16ad07eeeef4f817e6e141c270b1285df
 ```
 
-The recovery key's name is `NSWN`.
+The recovery key's name is `BMNG`.
 
 ## 9. Test vectors
 
@@ -159,6 +173,7 @@ Implementations check themselves against these published test vectors:
 - ChaCha20-Poly1305: [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html), section 2.8.2.
 - Argon2id: the tests of the [reference implementation](https://github.com/P-H-C/phc-winner-argon2/blob/master/src/test.c).
 - Ed25519: RFC 8032, section 7.1.
+- ML-DSA-65: the key that the seed 0, 1, …, 31 makes, as the [examples](https://github.com/lamps-wg/dilithium-certificates/tree/main/examples) of the IETF LAMPS working group's ML-DSA certificates give it.
 - HPKE with X-Wing: the test vectors of draft-ietf-hpke-pq from its [reference implementation](https://github.com/hpkewg/hpke-pq), commit `6433c8f`.
 - XAES-256-GCM: the test vectors of its [C2SP specification](https://c2sp.org/XAES-256-GCM).
 

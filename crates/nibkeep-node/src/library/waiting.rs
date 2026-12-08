@@ -537,8 +537,8 @@ impl Library {
 		let mut own: BTreeMap<EntityId, WaitingCopy> = BTreeMap::new();
 		let mut own_keys = BTreeSet::new();
 		for replica in self.replicas()? {
-			if let Some(key) = replica.signing {
-				own_keys.insert(*key.as_bytes());
+			if let Some(key) = &replica.signing {
+				own_keys.insert(*key.id().as_bytes());
 			}
 			if replica.revoked || replica.deleted {
 				continue;
@@ -550,8 +550,8 @@ impl Library {
 			if days == 0 || own.contains_key(&device) {
 				continue;
 			}
-			let holds = match replica.signing {
-				Some(key) => self.counts_in(space, &key)?,
+			let holds = match &replica.signing {
+				Some(key) => self.counts_in(space, key)?,
 				None => false,
 			};
 			if holds {
@@ -580,7 +580,7 @@ impl Library {
 		let peers: BTreeMap<[u8; 32], crate::Replica> = self
 			.peers()?
 			.into_iter()
-			.filter_map(|peer| peer.signing.map(|key| (*key.as_bytes(), peer)))
+			.filter_map(|peer| Some((*peer.signing.as_ref()?.id().as_bytes(), peer)))
 			.collect();
 		let mut disks = BTreeSet::new();
 		for (author, head) in self.other_heads(space)? {

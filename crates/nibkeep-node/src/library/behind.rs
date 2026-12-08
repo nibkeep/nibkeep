@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
+use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::Role as MemberRole;
 use nibkeep_log::ChangeId;
@@ -195,7 +195,7 @@ impl Library {
 		if synced.is_empty() || self.is_ai_agent()? {
 			return Ok(Vec::new());
 		}
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut due = Vec::new();
 		for space in self.spaces() {
 			if self.check_not_revoked(space).is_err() {
@@ -236,7 +236,7 @@ impl Library {
 		if self.is_ai_agent()? {
 			return Ok(Vec::new());
 		}
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut waiting = Vec::new();
 		for space in self.spaces() {
 			if self.check_not_revoked(space).is_err() {
@@ -484,14 +484,14 @@ impl Library {
 		&self,
 		space: SpaceId,
 		entity: EntityId,
-		(key, before): (&VerifyingKey, u64),
+		(key, before): (&KeyId, u64),
 	) -> Result<bool, NodeError> {
 		let log = self.space(space)?.stored.log();
 		for (change, at) in self.asking_changes(space, entity)? {
 			if at < before
 				&& log
 					.change(change)?
-					.is_some_and(|change| change.author() == key)
+					.is_some_and(|change| change.author() == *key)
 			{
 				return Ok(true);
 			}

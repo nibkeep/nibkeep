@@ -105,7 +105,7 @@ impl RecoveryCode {
 	/// code.
 	#[must_use]
 	pub fn name_of(recovery_key: &VerifyingKey) -> String {
-		let hash = blake3::derive_key(NAME_CONTEXT, recovery_key.as_bytes());
+		let hash = blake3::derive_key(NAME_CONTEXT, recovery_key.id().as_bytes());
 		let bits = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
 		(0..4)
 			.map(|place| char::from(ALPHABET[((bits >> (27 - 5 * place)) & 0x1f) as usize]))

@@ -77,7 +77,7 @@ fn a_committed_change_is_applied_and_becomes_the_head() {
 	let change = &change.change;
 	assert!(change.parents().is_empty());
 	assert_eq!(change.timestamp(), Timestamp::new(start(), 0));
-	assert_eq!(change.author(), &phone.key.verifying_key());
+	assert_eq!(change.author(), phone.key.id());
 	assert_eq!(change.kind(), Kind::Ordinary);
 	let statement = phone
 		.log
@@ -87,7 +87,7 @@ fn a_committed_change_is_applied_and_becomes_the_head() {
 		.id;
 	assert_eq!(
 		phone.log.author_of(statement).infallible(),
-		Some(phone.key.verifying_key())
+		Some(phone.key.id())
 	);
 }
 
@@ -227,7 +227,7 @@ fn a_change_with_a_bad_signature_is_rejected() {
 	let Cbor::Array(header) = &mut other_author[1] else {
 		panic!("the header is an array");
 	};
-	header[2] = laptop.key.verifying_key().to_cbor();
+	header[2] = laptop.key.short_key().to_cbor();
 	for tampered in [later, other_author] {
 		let tampered = rebuilt(&change, tampered);
 		assert_eq!(
@@ -286,7 +286,7 @@ fn a_change_whose_header_was_changed_on_the_disk_opens_nothing() {
 	let Cbor::Array(header) = &mut other_author[1] else {
 		panic!("the header is an array");
 	};
-	header[2] = laptop.key.verifying_key().to_cbor();
+	header[2] = laptop.key.short_key().to_cbor();
 	let tampered = rebuilt(&change, other_author);
 	assert!(laptop.log.restore(tampered.clone(), &key, false).is_ok());
 	assert!(!laptop.log.is_complete(tampered.id()).infallible());
@@ -315,7 +315,7 @@ fn a_payload_cannot_be_moved_into_another_change() {
 	let header = moved[1].clone();
 	moved[2] = phone
 		.key
-		.sign("nibkeep change", &cbor::encode(&header))
+		.sign_ed25519("nibkeep change", &cbor::encode(&header))
 		.to_cbor();
 	let mut moved = rebuilt(&second, moved);
 	moved.payload.clone_from(&first.payload);
@@ -663,7 +663,7 @@ fn statements_that_govern_the_space_make_a_change_of_their_own() {
 		(&phone.key, &encryption),
 		(owner, false),
 	);
-	let device = nibkeep_governance::replica_record(phone.log.space(), &phone.key.verifying_key());
+	let device = nibkeep_governance::replica_record(phone.log.space(), phone.key.verifying_key());
 	let name = add(&mut rng, device, "org.nibkeep.name", text("phone"));
 	let key = listing[0].clone();
 	assert_eq!(

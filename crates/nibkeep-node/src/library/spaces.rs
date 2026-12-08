@@ -10,7 +10,7 @@ use std::fs;
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Key, VerifyingKey, key_hash};
+use nibkeep_crypto::{Key, KeyId, VerifyingKey, key_hash};
 use nibkeep_governance::{
 	Choice, Code, LISTING, Listing, NewSpace, RecoveryListing, Roster, SPACE, SPACE_ENTRY,
 	SpaceEntry, SpaceReplica, ask_to_be_listed, found_space, list_replica, replica_record,
@@ -32,7 +32,7 @@ pub(super) struct Personal {
 	pub(super) entries: Vec<(EntityId, String)>,
 	pub(super) listings: Vec<(EntityId, String)>,
 	pub(super) choices: Vec<(EntityId, String)>,
-	pub(super) marks: Vec<(EntityId, VerifyingKey, bool)>,
+	pub(super) marks: Vec<(EntityId, KeyId, bool)>,
 }
 
 impl Personal {
@@ -83,7 +83,7 @@ impl Library {
 	/// space and its key; in the personal space, the one the library file names.
 	pub(crate) fn own_record(&self, space: SpaceId) -> Result<EntityId, NodeError> {
 		if self.has_members(space)? {
-			Ok(replica_record(space, &self.replica.signing.verifying_key()))
+			Ok(replica_record(space, self.replica.signing.verifying_key()))
 		} else {
 			Ok(self.info.replica)
 		}
@@ -283,7 +283,7 @@ impl Library {
 					record: listing.record,
 					device_record: nibkeep_governance::device_record(
 						space,
-						&signing.verifying_key(),
+						signing.verifying_key(),
 					),
 					member,
 					signing: &signing.verifying_key(),
@@ -686,9 +686,9 @@ impl Library {
 				let (mut stands, mut ai_agent) = (false, false);
 				for key in keys {
 					if log.is_revoked(key, &open.keys)? {
-						revoked.insert(*key.as_bytes());
+						revoked.insert(*key.id().as_bytes());
 					} else {
-						standing.insert(*key.as_bytes());
+						standing.insert(*key.id().as_bytes());
 						stands = true;
 					}
 					ai_agent |= log.is_ai_agent(key, &open.keys)?;
@@ -735,7 +735,7 @@ impl Library {
 			let roster = self.roster(space)?;
 			let open = self.space(space)?;
 			let log = open.stored.log();
-			let mut added: Vec<(VerifyingKey, [u8; 32])> = Vec::new();
+			let mut added: Vec<(KeyId, [u8; 32])> = Vec::new();
 			for governing in log.governing_statements(&open.keys)? {
 				if !governing.counts {
 					continue;
@@ -745,7 +745,7 @@ impl Library {
 					&& governing.statement.field == fields::SIGNING_KEY
 					&& let Some(key) = text.and_then(VerifyingKey::from_text)
 				{
-					added.push((key, *governing.author.as_bytes()));
+					added.push((key.id(), *governing.author.as_bytes()));
 				} else if governing.statement.field == fields::RECOVERY_LISTING
 					&& let Some(listing) = text.and_then(RecoveryListing::from_text)
 					&& listing.space == space
@@ -757,11 +757,11 @@ impl Library {
 				}
 			}
 			for (key, by) in added {
-				if self.listing_owner(space, &key)? != Some(member) {
+				if self.listing_owner(space, key)? != Some(member) {
 					continue;
 				}
 				listers.entry(*key.as_bytes()).or_default().insert(by);
-				waiting |= !known(key.as_bytes()) && !log.is_revoked(&key, &open.keys)?;
+				waiting |= !known(key.as_bytes()) && !log.is_revoked(key, &open.keys)?;
 			}
 		}
 		Ok((listers, waiting))
@@ -785,15 +785,13 @@ impl Library {
 		let log = open.stored.log();
 		let mut revocations: BTreeSet<nibkeep_log::ChangeId> = BTreeSet::new();
 		for bytes in revoked {
-			if let Some(key) = VerifyingKey::from_bytes(bytes) {
-				revocations.extend(log.revocations_of(Some(&key), &open.keys)?);
-			}
+			revocations.extend(log.revocations_of(Some(KeyId::from_bytes(*bytes)), &open.keys)?);
 		}
 		let heads = self.other_heads(personal)?;
 		for keys in others {
 			let mut told = false;
 			for (author, head) in &heads {
-				if told || !keys.iter().any(|key| key.as_bytes() == author) {
+				if told || !keys.iter().any(|key| key.id().as_bytes() == author) {
 					continue;
 				}
 				// Held here and applied, as a change whose payload is still to come lists
@@ -914,9 +912,9 @@ impl Library {
 			for &own in own_members {
 				let record = code.statement.for_member(own).record(space);
 				if roster.code(record).is_some_and(Code::stands)
-					&& !revoking.contains(&(record, code.statement.key))
+					&& !revoking.contains(&(record, code.statement.key.clone()))
 				{
-					revoking.push((record, code.statement.key));
+					revoking.push((record, code.statement.key.clone()));
 				}
 			}
 		}
@@ -925,7 +923,7 @@ impl Library {
 		}
 		// But what this replica stated there before, whether it counts or not: it names and
 		// revokes each code once, so that a statement set aside is not made at every sync.
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let stated_before: BTreeSet<(EntityId, bool)> = {
 			let open = self.space(space)?;
 			open.stored
@@ -1035,7 +1033,7 @@ impl Library {
 			let own = self.replica.signing.verifying_key();
 			for record in roster.replicas() {
 				for key in roster.keys_of(record) {
-					let added_by_revoked = ended.contains(key.as_bytes());
+					let added_by_revoked = ended.contains(key.id().as_bytes());
 					// Revoked here already: again only as the person asks, where it could
 					// revoke back and this replica was added here before it.
 					let settled = log.is_revoked(key, &open.keys)?
@@ -1050,7 +1048,7 @@ impl Library {
 						continue;
 					}
 					unknown |= added_by_revoked;
-					revoking.push((record, *key));
+					revoking.push((record, key.clone()));
 				}
 			}
 		}
@@ -1064,8 +1062,9 @@ impl Library {
 	fn listing_owner(
 		&self,
 		space: SpaceId,
-		key: &nibkeep_crypto::VerifyingKey,
+		key: impl Into<KeyId>,
 	) -> Result<Option<EntityId>, NodeError> {
+		let key: KeyId = key.into();
 		let open = self.space(space)?;
 		let record = replica_record(space, key);
 		Ok(open
@@ -1076,7 +1075,7 @@ impl Library {
 			.filter(|governing| governing.statement.entity == record)
 			.filter_map(|governing| Listing::from_text(governing.counting_text(&LISTING)?))
 			// The latest, as a device that came back is listed again for its new member.
-			.rfind(|listing| listing.key == *key && listing.verifies())
+			.rfind(|listing| listing.key.id() == key && listing.verifies())
 			.map(|listing| listing.owner))
 	}
 
@@ -1300,9 +1299,9 @@ impl Library {
 					|| listing.ai_agent
 					|| listing.key == own
 					|| !roster.keys_of(*asker).contains(&listing.key)
-					|| listed_now.contains(listing.key.as_bytes())
+					|| listed_now.contains(listing.key.id().as_bytes())
 					|| newest
-						.get(&(space, *listing.key.as_bytes()))
+						.get(&(space, *listing.key.id().as_bytes()))
 						.is_some_and(|(_, choice)| !choice.holds)
 				{
 					continue;
@@ -1345,7 +1344,7 @@ impl Library {
 					},
 					rng,
 				);
-				listed_now.insert(*listing.key.as_bytes());
+				listed_now.insert(*listing.key.id().as_bytes());
 				operations.push(listed);
 			}
 			if operations.is_empty() {
@@ -1504,7 +1503,7 @@ impl Library {
 				continue;
 			}
 			let rank = |choice: &Choice| (choice.number, !choice.holds);
-			let slot = (choice.space, *choice.key.as_bytes());
+			let slot = (choice.space, *choice.key.id().as_bytes());
 			if newest
 				.get(&slot)
 				.is_none_or(|(_, kept)| rank(&choice) > rank(kept))

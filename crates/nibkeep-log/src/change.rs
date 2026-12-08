@@ -8,14 +8,17 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::small::SmallSet;
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Envelope, Key, Signature, SigningKey, VerifyingKey, key_hash};
+use nibkeep_crypto::{
+	Ed25519Signature, Envelope, Key, KeyId, ShortKey, Signature, SigningKey, VerifyingKey, key_hash,
+};
 use nibkeep_time::Timestamp;
 
 use crate::keys::{associated_data, change_keys_key};
 use crate::{LogError, Payload, SpaceKeys};
 
-/// The suite of the change format in version 1 of the specification.
-const SUITE: u8 = 1;
+/// The suite of the change format in version 3 of the specification, whose changes name their
+/// authors by hybrid keys.
+const SUITE: u8 = 2;
 
 /// The context of the signatures of changes.
 const SIGNATURE_CONTEXT: &str = "nibkeep change";
@@ -274,20 +277,64 @@ impl Draft {
 /// that holds them is sealed with a key of the change's own, and kept beside the change,
 /// whose header holds the hashes of both.
 ///
-/// In CBOR, a change is the array `[1, header, signature]`. `docs/spec/log.md` describes
+/// In CBOR, a change is the array `[2, header, signature]`. `docs/spec/log.md` describes
 /// the format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
 	header: Header,
-	signature: Signature,
+	signature: ChangeSignature,
 	id: ChangeId,
+}
+
+/// The author of a change, as its header names it: an ordinary change by its key's short
+/// form, whose Ed25519 half alone signs it; a governing change by its full key, whose two
+/// halves both sign it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Author {
+	Short(ShortKey),
+	Full(VerifyingKey),
+}
+
+impl Author {
+	fn short(&self) -> ShortKey {
+		match self {
+			Self::Short(key) => *key,
+			Self::Full(key) => key.short(),
+		}
+	}
+}
+
+impl ToCbor for Author {
+	fn to_cbor(&self) -> Cbor {
+		match self {
+			Self::Short(key) => key.to_cbor(),
+			Self::Full(key) => key.to_cbor(),
+		}
+	}
+}
+
+/// A change's signature: of the Ed25519 half alone for an ordinary change, of both halves
+/// for a governing change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChangeSignature {
+	Ed25519(Ed25519Signature),
+	Hybrid(Signature),
+}
+
+impl ToCbor for ChangeSignature {
+	fn to_cbor(&self) -> Cbor {
+		match self {
+			Self::Ed25519(signature) => signature.to_cbor(),
+			Self::Hybrid(signature) => signature.to_cbor(),
+		}
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Header {
 	space: SpaceId,
 	epoch: u64,
-	author: VerifyingKey,
+	author: Author,
 	/// Nearly always one or two: a small set.
 	parents: SmallSet<ChangeId>,
 	timestamp: Timestamp,
@@ -303,7 +350,8 @@ struct Header {
 
 impl Change {
 	/// Makes a change: seals the draft's payload with a new change key, wraps that key
-	/// with the space's newest key, and signs the change as `author`.
+	/// with the space's newest key, and signs the change as `author`: with both halves of
+	/// its key if it governs the space, and with the Ed25519 half alone if not.
 	#[must_use]
 	pub fn create(
 		space: SpaceId,
@@ -324,7 +372,10 @@ impl Change {
 		let header = Header {
 			space,
 			epoch,
-			author: author.verifying_key(),
+			author: match draft.kind {
+				Kind::Ordinary => Author::Short(author.short_key()),
+				Kind::Governing => Author::Full(author.verifying_key()),
+			},
 			parents: draft.parents.iter().copied().collect(),
 			timestamp: draft.timestamp,
 			kind: draft.kind,
@@ -334,7 +385,13 @@ impl Change {
 			purges: draft.purges.clone(),
 			restores: draft.restores.clone(),
 		};
-		let signature = author.sign(SIGNATURE_CONTEXT, &cbor::to_vec(&header));
+		let signed = cbor::to_vec(&header);
+		let signature = match draft.kind {
+			Kind::Ordinary => {
+				ChangeSignature::Ed25519(author.sign_ed25519(SIGNATURE_CONTEXT, &signed))
+			}
+			Kind::Governing => ChangeSignature::Hybrid(author.sign(SIGNATURE_CONTEXT, &signed)),
+		};
 		let change = Self::from_parts(header, signature);
 		let key = WrappedChangeKey::wrap(space, change.id(), &change_key, space_key, rng);
 		Parcel {
@@ -345,7 +402,7 @@ impl Change {
 	}
 
 	/// Puts a change together, with its ID: the hash of its encoding.
-	fn from_parts(header: Header, signature: Signature) -> Self {
+	fn from_parts(header: Header, signature: ChangeSignature) -> Self {
 		let mut change = Self {
 			header,
 			signature,
@@ -373,10 +430,28 @@ impl Change {
 		self.header.epoch
 	}
 
-	/// The replica that made the change.
+	/// The ID of the key of the replica that made the change.
 	#[must_use]
-	pub const fn author(&self) -> &VerifyingKey {
-		&self.header.author
+	pub fn author(&self) -> KeyId {
+		match &self.header.author {
+			Author::Short(key) => key.id(),
+			Author::Full(key) => key.id(),
+		}
+	}
+
+	/// The key of the replica that made the change, in short form.
+	#[must_use]
+	pub fn author_key(&self) -> ShortKey {
+		self.header.author.short()
+	}
+
+	/// The full key of the replica that made the change, which a governing change names.
+	#[must_use]
+	pub const fn governing_author(&self) -> Option<&VerifyingKey> {
+		match &self.header.author {
+			Author::Full(key) => Some(key),
+			Author::Short(_) => None,
+		}
 	}
 
 	/// The changes that the author's log ended with when the author made this one.
@@ -434,14 +509,18 @@ impl Change {
 	///
 	/// Returns [`LogError::InvalidSignature`] if the signature is not valid for the author.
 	pub fn verify(&self) -> Result<(), LogError> {
-		self.header
-			.author
-			.verify(
-				SIGNATURE_CONTEXT,
-				&cbor::to_vec(&self.header),
-				&self.signature,
-			)
-			.map_err(|_| LogError::InvalidSignature)
+		let signed = cbor::to_vec(&self.header);
+		match (&self.header.author, &self.signature) {
+			(Author::Short(key), ChangeSignature::Ed25519(signature)) => {
+				key.verify(SIGNATURE_CONTEXT, &signed, signature)
+			}
+			(Author::Full(key), ChangeSignature::Hybrid(signature)) => {
+				key.verify(SIGNATURE_CONTEXT, &signed, signature)
+			}
+			// Reading a change refuses any other pair.
+			_ => return Err(LogError::InvalidSignature),
+		}
+		.map_err(|_| LogError::InvalidSignature)
 	}
 
 	/// Decrypts the change's payload with the change's key, which `key` holds wrapped. Sealed
@@ -528,7 +607,7 @@ impl ToCbor for Header {
 
 impl FromCbor for Header {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		const EXPECTED: &str = "a change header: [space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges], and restores if it restores anything";
+		const EXPECTED: &str = "a change header: [space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges], and restores if it restores anything, with a short author key in an ordinary change and a full one in a governing change";
 		let Cbor::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
@@ -559,13 +638,18 @@ impl FromCbor for Header {
 		else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
+		let kind = Kind::from_cbor(kind)?;
+		let author = match kind {
+			Kind::Ordinary => Author::Short(ShortKey::from_cbor(author)?),
+			Kind::Governing => Author::Full(VerifyingKey::from_cbor(author)?),
+		};
 		Ok(Self {
 			space: SpaceId::from_cbor(space)?,
 			epoch: u64::from_cbor(epoch)?,
-			author: VerifyingKey::from_cbor(author)?,
+			author,
 			parents: read_parents(parents)?,
 			timestamp: Timestamp::from_cbor(timestamp)?,
-			kind: Kind::from_cbor(kind)?,
+			kind,
 			payload_hash: Hash::from_cbor(payload_hash)?,
 			key_hash: Hash::from_cbor(key_hash)?,
 			sealed: read_by_statement(
@@ -650,7 +734,7 @@ impl ToCbor for Change {
 
 impl FromCbor for Change {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		const EXPECTED: &str = "a change: [1, header, signature]";
+		const EXPECTED: &str = "a change: [2, header, signature], signed by both halves of its author's key if it governs the space and by the Ed25519 half alone if not";
 		let Cbor::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
@@ -660,9 +744,11 @@ impl FromCbor for Change {
 		if u8::from_cbor(suite) != Ok(SUITE) {
 			return Err(cbor::Error::Expected(EXPECTED));
 		}
-		Ok(Self::from_parts(
-			Header::from_cbor(header)?,
-			Signature::from_cbor(signature)?,
-		))
+		let header = Header::from_cbor(header)?;
+		let signature = match header.kind {
+			Kind::Ordinary => ChangeSignature::Ed25519(Ed25519Signature::from_cbor(signature)?),
+			Kind::Governing => ChangeSignature::Hybrid(Signature::from_cbor(signature)?),
+		};
+		Ok(Self::from_parts(header, signature))
 	}
 }

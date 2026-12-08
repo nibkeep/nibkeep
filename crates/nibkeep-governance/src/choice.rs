@@ -166,7 +166,7 @@ mod tests {
 		let choice = Choice::sign(&signing, space, 1, true);
 		assert_eq!(
 			choice.record,
-			replica_record(space, &signing.verifying_key())
+			replica_record(space, signing.verifying_key())
 		);
 		assert_eq!(choice.key, signing.verifying_key());
 	}

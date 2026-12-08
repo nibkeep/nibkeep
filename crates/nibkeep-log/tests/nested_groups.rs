@@ -427,7 +427,7 @@ fn a_group_inside_a_group_gives_the_space_once_every_level_agrees_and_its_anchor
 	let listed = nested.devices[2].logs[FAMILY]
 		.listed_through_groups(&nested.worlds[FAMILY].keys)
 		.expect("reads the space");
-	assert!(listed.contains(&nested.devices[1].key.verifying_key()));
+	assert!(listed.contains(&nested.devices[1].key.id()));
 }
 
 #[test]
@@ -648,6 +648,6 @@ fn a_group_inside_a_group_whose_record_has_no_role_there_gives_nothing() {
 	let listed = nested.devices[0].logs[FAMILY]
 		.listed_through_groups(&nested.worlds[FAMILY].keys)
 		.expect("reads the space");
-	assert!(!listed.contains(&nested.devices[1].key.verifying_key()));
-	assert!(listed.contains(&nested.devices[2].key.verifying_key()));
+	assert!(!listed.contains(&nested.devices[1].key.id()));
+	assert!(listed.contains(&nested.devices[2].key.id()));
 }

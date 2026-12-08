@@ -47,7 +47,7 @@ impl Space {
 			.collect();
 		let replicas = devices
 			.iter()
-			.map(|device| nibkeep_governance::replica_record(id, &device.key.verifying_key()))
+			.map(|device| nibkeep_governance::replica_record(id, device.key.verifying_key()))
 			.collect();
 		let user = rng.entity_id();
 		let code = RecoveryCode::generate(&mut rng);
@@ -124,7 +124,7 @@ impl Space {
 				self.replicas[listed],
 				self.user,
 			),
-			&self.devices[listed].key.verifying_key(),
+			self.devices[listed].key.verifying_key(),
 			&self.encryption[listed],
 		)
 	}
@@ -297,7 +297,7 @@ fn a_codes_signature_for_another_space_record_key_or_owner_lists_nothing() {
 	space.sync(0, 2);
 	let other_space = space.rng.space_id();
 	let other_entity = space.rng.entity_id();
-	let other_key = space.devices[2].key.verifying_key();
+	let other_key = space.devices[2].key.id();
 	let changed: [&dyn Fn(&mut RecoveryListing); 4] = [
 		&|listing| listing.space = other_space,
 		&|listing| listing.record = other_entity,
@@ -311,7 +311,7 @@ fn a_codes_signature_for_another_space_record_key_or_owner_lists_nothing() {
 		let forged = RecoveryListing::sign(
 			&code,
 			(forged.space, forged.record, forged.owner),
-			&forged.key,
+			forged.key,
 			&space.encryption[1],
 		);
 		let listing = space.listing_with(1, &forged);

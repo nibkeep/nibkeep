@@ -293,7 +293,7 @@ fn locking_forgets_secret_values_until_unlocked() {
 	assert_eq!(values(&space.phone, space.login, PASSWORD), ["hunter2"]);
 	assert_eq!(
 		space.phone.log.author_of(password).infallible(),
-		Some(space.phone.key.verifying_key())
+		Some(space.phone.key.id())
 	);
 }
 

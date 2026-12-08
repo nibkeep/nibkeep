@@ -6,7 +6,7 @@ use std::io::{self, Read};
 
 use nibkeep_base::cbor::{self, Value};
 use nibkeep_base::{Hash, SpaceId, StatementId};
-use nibkeep_crypto::{Signature, VerifyingKey};
+use nibkeep_crypto::{Ed25519Signature, ShortKey};
 use nibkeep_governance::RecoveryListing;
 use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
 
@@ -31,11 +31,11 @@ pub trait Holder {
 	/// Why reading or writing the data failed.
 	type Error: std::error::Error + Send + Sync + 'static;
 
-	/// The replica's verifying key.
-	fn verifying_key(&self) -> VerifyingKey;
+	/// The replica's key, in the short form that its hello names.
+	fn short_key(&self) -> ShortKey;
 
-	/// Signs a message with the replica's signing key.
-	fn sign(&self, context: &'static str, message: &[u8]) -> Signature;
+	/// Signs a message with the Ed25519 half of the replica's signing key, as its hello is.
+	fn sign_ed25519(&self, context: &'static str, message: &[u8]) -> Ed25519Signature;
 
 	/// The spaces the replica holds in which `peer` is a replica that it syncs with, sorted
 	/// by ID: also those in which [`Holder::introduced`] took a listing of `peer`'s.
@@ -43,7 +43,7 @@ pub trait Holder {
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn spaces_with(&self, peer: &VerifyingKey) -> Result<Vec<SpaceId>, Self::Error>;
+	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, Self::Error>;
 
 	/// The listings of the replica's own key by a recovery code, which it sends in its hello
 	/// as the initiator, so that a peer that does not know its key yet syncs with it: for the
@@ -70,7 +70,7 @@ pub trait Holder {
 	/// Returns an error if the data cannot be read.
 	fn introduced(
 		&mut self,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		listings: &[RecoveryListing],
 	) -> Result<(), Self::Error> {
 		let _ = (peer, listings);
@@ -106,7 +106,7 @@ pub trait Holder {
 	fn sends(
 		&self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		holding: &Holding,
 	) -> Result<bool, Self::Error> {
 		let _ = (space, peer, holding);
@@ -124,7 +124,7 @@ pub trait Holder {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, Self::Error>;
@@ -135,7 +135,7 @@ pub trait Holder {
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn sends_blobs(&self, space: SpaceId, peer: &VerifyingKey) -> Result<bool, Self::Error> {
+	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, Self::Error> {
 		let _ = (space, peer);
 		Ok(true)
 	}
@@ -151,7 +151,7 @@ pub trait Holder {
 	fn challenges(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 	) -> Result<Vec<Challenge>, Self::Error> {
 		let _ = (space, peer);
 		Ok(Vec::new())
@@ -166,7 +166,7 @@ pub trait Holder {
 	fn proved(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 		answers: &[Option<[u8; 32]>],
 	) -> Result<(), Self::Error> {
@@ -185,7 +185,7 @@ pub trait Holder {
 	fn prove(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 	) -> Result<Vec<Option<[u8; 32]>>, Self::Error> {
 		let _ = (space, peer);
@@ -221,7 +221,7 @@ pub trait Holder {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		parcel: Parcel,
 	) -> Result<bool, Self::Error>;
 
@@ -343,8 +343,8 @@ pub struct SpaceSynced {
 /// What a sync did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Synced {
-	/// The other replica's verifying key.
-	pub peer: VerifyingKey,
+	/// The other replica's key, in the short form that its hello names.
+	pub peer: ShortKey,
 	/// The spaces synced, in order.
 	pub spaces: Vec<SpaceSynced>,
 }
@@ -413,8 +413,8 @@ fn send_hello(
 		&transport.peer_endpoint(),
 	);
 	SyncMessage::Hello(
-		holder.verifying_key(),
-		holder.sign(HELLO, &message),
+		Box::new(holder.short_key()),
+		holder.sign_ed25519(HELLO, &message),
 		listings,
 	)
 	.send(transport)
@@ -424,7 +424,7 @@ fn send_hello(
 /// listings by a recovery code that it carries.
 fn receive_hello(
 	transport: &mut impl Transport,
-) -> Result<(VerifyingKey, Vec<RecoveryListing>), SyncError> {
+) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
 	let SyncMessage::Hello(key, signature, listings) = SyncMessage::receive(transport)? else {
 		return Err(SyncError::protocol("expected a hello"));
 	};
@@ -435,7 +435,7 @@ fn receive_hello(
 	);
 	key.verify(HELLO, &message, &signature)
 		.map_err(|_| SyncError::protocol("a hello whose signature does not check"))?;
-	Ok((key, listings))
+	Ok((*key, listings))
 }
 
 fn initiate_with<T: Transport, H: Holder>(
@@ -481,7 +481,7 @@ fn initiate_with<T: Transport, H: Holder>(
 fn sync_space<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 ) -> Result<SpaceSynced, SyncError> {
 	holder.prepare(space).map_err(SyncError::holder)?;
 	let mut reconciling = Reconciling::new(holder.holdings(space).map_err(SyncError::holder)?)?;
@@ -587,7 +587,7 @@ fn sync_space<T: Transport, H: Holder>(
 fn receive_until_sent<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 	asked: &BTreeSet<Hash>,
 	received: &mut Counts,
 ) -> Result<(), SyncError> {
@@ -607,7 +607,7 @@ fn receive_until_sent<T: Transport, H: Holder>(
 fn send_blobs<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 	wanted: &[Hash],
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
@@ -808,7 +808,7 @@ fn begin_space<H: Holder>(holder: &mut H, space: SpaceId) -> Result<Current, Syn
 fn send_wanted<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(now, peer): (&mut Current, &VerifyingKey),
+	(now, peer): (&mut Current, &ShortKey),
 	ids: &[[u8; 32]],
 ) -> Result<(), SyncError> {
 	let space = now.synced.space;
@@ -831,7 +831,7 @@ fn send_wanted<T: Transport, H: Holder>(
 fn answer_asked<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(now, peer): (&mut Current, &VerifyingKey),
+	(now, peer): (&mut Current, &ShortKey),
 	wanted: &[Hash],
 ) -> Result<(), SyncError> {
 	if wanted.len() > WANTED_AT_ONCE {
@@ -854,7 +854,7 @@ fn answer_asked<T: Transport, H: Holder>(
 fn answer_challenges<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 	challenges: &[Challenge],
 ) -> Result<(), SyncError> {
 	holder.pause().map_err(SyncError::holder)?;
@@ -870,7 +870,7 @@ fn answer_challenges<T: Transport, H: Holder>(
 fn ask_as_responder<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(now, peer): (&mut Current, &VerifyingKey),
+	(now, peer): (&mut Current, &ShortKey),
 ) -> Result<(), SyncError> {
 	// The initiator asks again only while the asks before filled a message.
 	if now.asks_done || now.awaiting {
@@ -919,7 +919,7 @@ fn finish(
 fn send_item<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 	holding: &Holding,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
@@ -957,7 +957,7 @@ fn send_item<T: Transport, H: Holder>(
 fn receive_item<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
-	(space, peer): (SpaceId, &VerifyingKey),
+	(space, peer): (SpaceId, &ShortKey),
 	item: Item,
 	asked: &BTreeSet<Hash>,
 	received: &mut Counts,

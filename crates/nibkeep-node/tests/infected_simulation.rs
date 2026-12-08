@@ -29,7 +29,7 @@ use crate::common::in_process::{pipes, settle};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
-use nibkeep_crypto::{Key, PassphraseParams, Signature, VerifyingKey};
+use nibkeep_crypto::{Key, PassphraseParams, ShortKey, VerifyingKey};
 use nibkeep_governance::RecoveryListing;
 use nibkeep_log::{
 	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
@@ -246,7 +246,7 @@ impl Run {
 			.map(|key| {
 				replicas
 					.iter()
-					.find(|replica| replica.signing == Some(*key))
+					.find(|replica| replica.signing.as_ref() == Some(key))
 					.expect("a replica the laptop paired")
 					.id
 			})
@@ -1491,7 +1491,7 @@ impl Run {
 		// The infected library takes what an honest device took of what it made up, so that
 		// it takes what honest devices build on it, as a device that turned against its user
 		// keeps its own changes.
-		let honest_key = self.keys[device];
+		let honest_key = self.keys[device].short();
 		let now = || at;
 		let mut syncing = Syncing::new(&mut self.infected, &now);
 		for parcel in newly_taken {
@@ -1524,7 +1524,9 @@ impl Run {
 			.replicas()
 			.expect("lists")
 			.iter()
-			.any(|replica| replica.id == self.records[2] && replica.signing == Some(self.keys[2]))
+			.any(|replica| {
+				replica.id == self.records[2] && replica.signing.as_ref() == Some(&self.keys[2])
+			})
 	}
 
 	/// Whether an honest device counts the replica of a record as revoked.
@@ -1777,15 +1779,19 @@ struct Infected<'a> {
 impl Holder for Infected<'_> {
 	type Error = NodeError;
 
-	fn verifying_key(&self) -> VerifyingKey {
-		self.syncing.verifying_key()
+	fn short_key(&self) -> nibkeep_crypto::ShortKey {
+		self.syncing.short_key()
 	}
 
-	fn sign(&self, context: &'static str, message: &[u8]) -> Signature {
-		self.syncing.sign(context, message)
+	fn sign_ed25519(
+		&self,
+		context: &'static str,
+		message: &[u8],
+	) -> nibkeep_crypto::Ed25519Signature {
+		self.syncing.sign_ed25519(context, message)
 	}
 
-	fn spaces_with(&self, peer: &VerifyingKey) -> Result<Vec<SpaceId>, NodeError> {
+	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, NodeError> {
 		self.syncing.spaces_with(peer)
 	}
 
@@ -1795,7 +1801,7 @@ impl Holder for Infected<'_> {
 
 	fn introduced(
 		&mut self,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		listings: &[RecoveryListing],
 	) -> Result<(), NodeError> {
 		self.syncing.introduced(peer, listings)
@@ -1829,12 +1835,7 @@ impl Holder for Infected<'_> {
 		Ok(holdings)
 	}
 
-	fn sends(
-		&self,
-		space: SpaceId,
-		peer: &VerifyingKey,
-		holding: &Holding,
-	) -> Result<bool, NodeError> {
+	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
 		if let Holding::Change { id, .. } = holding
 			&& self.forged.iter().any(|forged| forged.parcel.id() == *id)
 		{
@@ -1846,29 +1847,25 @@ impl Holder for Infected<'_> {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
 		self.syncing.wanted_blobs(space, peer, asked, most)
 	}
 
-	fn sends_blobs(&self, space: SpaceId, peer: &VerifyingKey) -> Result<bool, NodeError> {
+	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
 		self.syncing.sends_blobs(space, peer)
 	}
 
-	fn challenges(
-		&mut self,
-		space: SpaceId,
-		peer: &VerifyingKey,
-	) -> Result<Vec<Challenge>, NodeError> {
+	fn challenges(&mut self, space: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, NodeError> {
 		self.syncing.challenges(space, peer)
 	}
 
 	fn proved(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 		answers: &[Option<[u8; 32]>],
 	) -> Result<(), NodeError> {
@@ -1878,7 +1875,7 @@ impl Holder for Infected<'_> {
 	fn prove(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 	) -> Result<Vec<Option<[u8; 32]>>, NodeError> {
 		self.syncing.prove(space, peer, challenges)
@@ -1908,7 +1905,7 @@ impl Holder for Infected<'_> {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		parcel: Parcel,
 	) -> Result<bool, NodeError> {
 		self.syncing.receive_change(space, peer, parcel)

@@ -246,7 +246,7 @@ CREATE TABLE verified_blobs (
 ) WITHOUT ROWID;
 
 CREATE TABLE accounts (
-    author BLOB NOT NULL,          -- the verifying key of the replica that issued the page: 32 bytes
+    author BLOB NOT NULL,          -- the ID of the key of the replica that issued the page: 32 bytes
     page INTEGER NOT NULL,         -- which page it is ([Log](log.md#11-accounts-of-copies))
     issued INTEGER NOT NULL,       -- when it was issued: milliseconds since 1970 (UTC)
     id BLOB NOT NULL,              -- the BLAKE3 hash of its encoding, as a multihash
@@ -256,7 +256,7 @@ CREATE TABLE accounts (
 CREATE INDEX accounts_by_id ON accounts (id);
 
 CREATE TABLE backup_accounts (
-    author BLOB NOT NULL,          -- the verifying key of the replica that issued the page: 32 bytes
+    author BLOB NOT NULL,          -- the ID of the key of the replica that issued the page: 32 bytes
     backup BLOB NOT NULL,          -- the ID of the backup's record: 16 bytes
     page INTEGER NOT NULL,         -- which page it is ([Log](log.md#11-accounts-of-copies))
     issued INTEGER NOT NULL,       -- when it was issued: milliseconds since 1970 (UTC)

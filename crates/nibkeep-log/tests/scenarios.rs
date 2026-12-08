@@ -176,7 +176,7 @@ fn s02_the_shoebox_of_prints() {
 		assert_eq!(claim.qualifiers.source(), Some(&Value::Reference(source)));
 		assert_eq!(
 			family.scanner.log.author_of(claim.id).infallible(),
-			Some(author.verifying_key())
+			Some(author.id())
 		);
 	}
 

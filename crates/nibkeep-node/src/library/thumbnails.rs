@@ -554,7 +554,7 @@ impl Library {
 		if self.is_ai_agent()? {
 			return Ok(0);
 		}
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut purged = 0;
 		for space in self.spaces() {
 			if self.check_not_revoked(space).is_err() {
@@ -590,7 +590,7 @@ impl Library {
 					continue;
 				}
 				for other in others {
-					if self.wrote_only(space, other.entity, &own)? {
+					if self.wrote_only(space, other.entity, own)? {
 						made_twice.push(other.entity);
 					}
 				}
@@ -616,13 +616,13 @@ impl Library {
 		&self,
 		space: SpaceId,
 		entity: EntityId,
-		own: &nibkeep_crypto::VerifyingKey,
+		own: nibkeep_crypto::KeyId,
 	) -> Result<bool, NodeError> {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		for (_, ids) in log.state().storage().of_entity(entity)? {
 			for id in ids {
-				if log.author_of(id)?.is_none_or(|author| author != *own) {
+				if log.author_of(id)?.is_none_or(|author| author != own) {
 					return Ok(false);
 				}
 			}

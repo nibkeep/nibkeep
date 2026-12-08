@@ -814,7 +814,7 @@ fn a_sponsor_lists_a_new_replica_only_by_its_own_listing_in_the_personal_space()
 	let grant = sponsor.grant(&request, &[7; 32], &mut rng).expect("grants");
 	assert_eq!(
 		grant.replica,
-		replica_record(grant.space, &joiner.verifying_key())
+		replica_record(grant.space, joiner.verifying_key())
 	);
 	assert!(!grant.ai_agent);
 	// A listing that another key signed, for another owner, marked as an AI agent's, or

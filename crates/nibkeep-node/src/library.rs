@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{DecryptionKey, Key, SigningKey, VerifyingKey};
+use nibkeep_crypto::{DecryptionKey, Key, KeyId, SigningKey, VerifyingKey};
 use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
 use nibkeep_log::SpaceKeys;
@@ -910,7 +910,7 @@ impl Library {
 			let Some(key) = stored.log().author_of(statement)? else {
 				return Ok(None);
 			};
-			self.author_with_key(open, stored, &key)
+			self.author_with_key(open, stored, key)
 		})
 	}
 
@@ -919,8 +919,9 @@ impl Library {
 		&self,
 		open: &Space,
 		stored: &StoredLog,
-		key: &nibkeep_crypto::VerifyingKey,
+		key: impl Into<KeyId>,
 	) -> Result<Option<Author>, NodeError> {
+		let key: KeyId = key.into();
 		let author = Self::author_in(open, stored, stored.log().state(), key, &self.languages)?;
 		if author.is_some() || !stored.log().has_members(&open.keys)? {
 			return Ok(author);
@@ -949,14 +950,12 @@ impl Library {
 		open: &Space,
 		stored: &StoredLog,
 		state: &State<S>,
-		key: &nibkeep_crypto::VerifyingKey,
+		key_of: KeyId,
 		languages: &Languages,
 	) -> Result<Option<Author>, NodeError>
 	where
 		NodeError: From<S::Error>,
 	{
-		let key_of = key;
-		let key = Value::Text(key.to_text());
 		// Of replicas that claim one key, which only a faulty replica makes, the first by ID
 		// counts, so that every replica names the same author. What the state says of a
 		// replica's key and owner can be taken away, as an AI agent's change may: the
@@ -990,6 +989,14 @@ impl Library {
 				ai_agent: Self::ai_agent_name(open, stored, state, (key_of, replica), languages)?,
 			}));
 		}
+		let mut governing = Governing {
+			stored,
+			keys: &open.keys,
+			read: None,
+		};
+		let Some(key) = key_text((stored.log().space(), &mut governing), state, key_of)? else {
+			return Ok(None);
+		};
 		let state_replica = stored.find(&SIGNING_KEY, &key)?.first().copied();
 		let state_user = match state_replica {
 			Some(replica) => referred(state, &open.types, languages, replica, &OWNER)?,
@@ -997,7 +1004,7 @@ impl Library {
 		};
 		let (replica, user) = match (state_replica, state_user) {
 			(Some(replica), Some(user)) => (replica, user),
-			_ => match governed_record(stored, &open.keys, &key)? {
+			_ => match governed_record(governing.statements()?, &key) {
 				Some(record) => record,
 				None => return Ok(None),
 			},
@@ -1019,7 +1026,7 @@ impl Library {
 		open: &Space,
 		stored: &StoredLog,
 		state: &State<S>,
-		(key, replica): (&nibkeep_crypto::VerifyingKey, EntityId),
+		(key, replica): (KeyId, EntityId),
 		languages: &Languages,
 	) -> Result<Option<String>, NodeError>
 	where
@@ -2190,47 +2197,83 @@ impl Space {
 	}
 }
 
-/// The replica that the counting governing changes of a space list `key`, in its text form,
-/// for, and the user they say it belongs to, if they say both: who a key is, whatever the
-/// state still holds of it.
-fn governed_record(
-	stored: &StoredLog,
-	keys: &SpaceKeys,
-	key: &Value,
-) -> Result<Option<(EntityId, EntityId)>, NodeError> {
-	let statements = stored.log().governing_statements(keys)?;
-	let mut counting = statements.iter().filter(|governing| governing.counts);
-	let Some(listing) = counting.clone().find(|governing| {
-		governing.statement.field == SIGNING_KEY
-			&& governing.lists
-			&& governing.statement.value == *key
-	}) else {
-		return Ok(None);
+/// The text of the verifying key whose ID is `id`, as the space states it: on the replica
+/// record derived from it, or else in a governing change that lists it, so that a replica
+/// is found by its key's text from the key's ID that a change names.
+fn key_text<S: nibkeep_model::storage::Statements>(
+	(space, governing): (SpaceId, &mut Governing),
+	state: &State<S>,
+	id: KeyId,
+) -> Result<Option<Value>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let is_it = |value: &Value| {
+		value
+			.as_text()
+			.and_then(nibkeep_crypto::VerifyingKey::from_text)
+			.is_some_and(|key| key.id() == id)
 	};
-	let replica = listing.statement.entity;
-	// In a space with members, the owner is the one that the key's own listing names, in
-	// the change that lists it: another member could state an owner on the record.
-	if stored.log().has_members(keys)? {
-		return Ok(counting
-			.filter(|governing| {
-				governing.change == listing.change
-					&& governing.statement.entity == replica
-					&& governing.statement.field == fields::LISTING
-			})
-			.find_map(|governing| {
-				let signed =
-					nibkeep_governance::Listing::from_text(governing.statement.value.as_text()?)?;
-				(signed.verifies() && signed.record == replica).then_some(signed.owner)
-			})
-			.map(|owner| (replica, owner)));
+	let record = nibkeep_governance::replica_record(space, id);
+	if let Some(statement) = state
+		.current(record, &SIGNING_KEY)?
+		.into_iter()
+		.find(|statement| is_it(&statement.value))
+	{
+		return Ok(Some(statement.into_owned().value));
 	}
-	Ok(counting
+	Ok(governing
+		.statements()?
+		.iter()
+		.find(|governing| {
+			governing.statement.field == SIGNING_KEY
+				&& governing.lists
+				&& is_it(&governing.statement.value)
+		})
+		.map(|governing| governing.statement.value.clone()))
+}
+
+/// The governing statements of a space, read once when first needed.
+struct Governing<'a> {
+	stored: &'a StoredLog,
+	keys: &'a SpaceKeys,
+	read: Option<Vec<nibkeep_governance::GoverningStatement>>,
+}
+
+impl Governing<'_> {
+	fn statements(&mut self) -> Result<&[nibkeep_governance::GoverningStatement], NodeError> {
+		if self.read.is_none() {
+			self.read = Some(self.stored.log().governing_statements(self.keys)?);
+		}
+		Ok(self.read.as_deref().unwrap_or_default())
+	}
+}
+
+/// The replica that the counting governing changes of a space without members list `key`,
+/// in its text form, for, and the user they say it belongs to, if they say both: who a key
+/// is, whatever the state still holds of it. In a space with members only the counting
+/// listings name an owner ([`members::users_and_owners`]).
+fn governed_record(
+	statements: &[nibkeep_governance::GoverningStatement],
+	key: &Value,
+) -> Option<(EntityId, EntityId)> {
+	let mut counting = statements.iter().filter(|governing| governing.counts);
+	let replica = counting
+		.clone()
+		.find(|governing| {
+			governing.statement.field == SIGNING_KEY
+				&& governing.lists
+				&& governing.statement.value == *key
+		})?
+		.statement
+		.entity;
+	counting
 		.find_map(|governing| {
 			(governing.statement.entity == replica && governing.statement.field == OWNER)
 				.then(|| governing.statement.value.as_reference())
 				.flatten()
 		})
-		.map(|user| (replica, user)))
+		.map(|user| (replica, user))
 }
 
 /// Operations grouped by the entity each is about, the definitions of types and fields under

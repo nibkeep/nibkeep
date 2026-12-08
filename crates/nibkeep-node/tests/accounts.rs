@@ -342,7 +342,8 @@ fn a_page_that_its_replica_did_not_sign_or_that_is_older_is_refused() {
 			})
 			.find(|bytes| {
 				nibkeep_log::AccountPage::from_bytes(bytes).is_ok_and(|page| {
-					*page.author() == desk_key && page.kind() == nibkeep_log::PageKind::Head
+					page.author().id() == desk_key.id()
+						&& page.kind() == nibkeep_log::PageKind::Head
 				})
 			})
 			.expect("the desk's head")

@@ -10,36 +10,35 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_crypto::{EncryptionKey, Signature, SigningKey, VerifyingKey};
+use nibkeep_crypto::{EncryptionKey, KeyId, Signature, SigningKey, VerifyingKey};
 
 /// The context of a listing's signature.
 const LISTINGS: &str = "nibkeep listing";
 
 /// The context from which a replica's record in a space with members is derived.
-const RECORDS: &str = "nibkeep 2026-11 replica records";
+const RECORDS: &str = "nibkeep 2026-12 replica records";
 
 /// The context from which the record of a replica's device in a space with members is
 /// derived.
-const DEVICES: &str = "nibkeep 2026-11 device records";
+const DEVICES: &str = "nibkeep 2026-12 device records";
 
 /// The context from which the record of a space's names in the personal space is derived.
 const SPACE_NAMES: &str = "nibkeep 2026-11 space names";
 
-/// The ID of the record of the replica whose verifying key is `key`, in `space`: the first 16
-/// bytes of the BLAKE3 key derived with the context `nibkeep 2026-11 replica records` from
-/// the space's ID and the key, as a version 4 UUID.
+/// The ID of the record of the replica whose key has the ID `key`, in `space`: the first 16
+/// bytes of the BLAKE3 key derived with the context `nibkeep 2026-12 replica records` from
+/// the space's ID and the key's ID, as a version 4 UUID.
 #[must_use]
-pub fn replica_record(space: SpaceId, key: &VerifyingKey) -> EntityId {
-	derived(RECORDS, space, key)
+pub fn replica_record(space: SpaceId, key: impl Into<KeyId>) -> EntityId {
+	derived(RECORDS, space, key.into())
 }
 
-/// The ID of the record of the device of the replica whose verifying key is `key`, in
-/// `space`, derived as [`replica_record`] is, with the context `nibkeep 2026-11 device
-/// records`: so every replica knows whose device a record is, and whose role allows
-/// changing it.
+/// The ID of the record of the device of the replica whose key has the ID `key`, in `space`,
+/// derived as [`replica_record`] is, with the context `nibkeep 2026-12 device records`: so
+/// every replica knows whose device a record is, and whose role allows changing it.
 #[must_use]
-pub fn device_record(space: SpaceId, key: &VerifyingKey) -> EntityId {
-	derived(DEVICES, space, key)
+pub fn device_record(space: SpaceId, key: impl Into<KeyId>) -> EntityId {
+	derived(DEVICES, space, key.into())
 }
 
 /// The ID of the record in the personal space `personal` that keeps the names of `space`,
@@ -55,20 +54,20 @@ pub fn space_names_record(personal: SpaceId, space: SpaceId) -> EntityId {
 }
 
 /// The first 16 bytes of the BLAKE3 key derived with `context` from the space's ID and the
-/// key, as a version 4 UUID.
-fn derived(context: &str, space: SpaceId, key: &VerifyingKey) -> EntityId {
+/// key's ID, as a version 4 UUID.
+fn derived(context: &str, space: SpaceId, key: KeyId) -> EntityId {
 	let mut material = Vec::with_capacity(48);
 	material.extend_from_slice(space.as_bytes());
 	material.extend_from_slice(key.as_bytes());
 	EntityId::derived(context, &material)
 }
 
-/// A replica's listing in a space, signed by the replica's own key: the space, the record it
-/// lists the key on, the record's owner, whether the replica is an AI agent's, and the hash
-/// of its encryption key, so that nobody states another encryption key with it. In text,
-/// the canonical encoding of `[space, record, owner, ai-agent, encryption, key, signature]`
-/// in base64url without padding, where the signature, with the context `nibkeep listing`, is
-/// of the canonical encoding of `[space, record, owner, ai-agent, encryption]`.
+/// A replica's listing in a space, signed by both halves of the replica's own key: the space,
+/// the record it lists the key on, the record's owner, whether the replica is an AI agent's,
+/// and the hash of its encryption key, so that nobody states another encryption key with it.
+/// In text, the canonical encoding of `[space, record, owner, ai-agent, encryption, key,
+/// signature]` in base64url without padding, where the signature, with the context `nibkeep
+/// listing`, is of the canonical encoding of `[space, record, owner, ai-agent, encryption]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing {
 	/// The space.

@@ -242,7 +242,7 @@ fn shows_as_it_was(space: &Space, device: &Device, edited: &Edited) {
 	assert_eq!(texts(log, space.ada, NOTE), ["met at the library"]);
 	assert_eq!(
 		log.author_of(edited.old_address).infallible(),
-		Some(space.phone.key.verifying_key())
+		Some(space.phone.key.id())
 	);
 }
 

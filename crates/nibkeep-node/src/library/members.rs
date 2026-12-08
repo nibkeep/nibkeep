@@ -123,7 +123,7 @@ impl Library {
 	/// cannot be read.
 	pub fn members(&self, space: SpaceId) -> Result<Vec<SpaceMember>, NodeError> {
 		self.check_shared(space)?;
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let this_member = self.member_in(space)?;
 		let open = self.space(space)?;
 		let log = open.stored.log();
@@ -134,10 +134,10 @@ impl Library {
 		let holders = roster.secrets_holders();
 		let mut replicas: BTreeMap<EntityId, Vec<MemberReplica>> = BTreeMap::new();
 		for record in roster.replicas() {
-			let Some(key) = roster.keys_of(record).first().copied() else {
+			let Some(key) = roster.keys_of(record).first().cloned() else {
 				continue;
 			};
-			let Some(owner) = owners.get(key.as_bytes()) else {
+			let Some(owner) = owners.get(key.id().as_bytes()) else {
 				continue;
 			};
 			let found = nibkeep_governance::replica(state, record)?;
@@ -150,11 +150,11 @@ impl Library {
 					None => None,
 				},
 				endpoint: found.and_then(|found| found.endpoint),
-				signing: key,
 				revoked: log.is_revoked(&key, &open.keys)?,
 				dropped: !log.holds_space(&key, &open.keys)?,
 				ai_agent: log.is_ai_agent(&key, &open.keys)?,
-				this: key == own,
+				this: key.id() == own,
+				signing: key,
 				holds_secrets: holders.contains(&record),
 				asks_for_secrets: roster.secrets_encryption_of(record).is_some()
 					&& roster
@@ -382,7 +382,7 @@ impl Library {
 		let closes = self.check_leave(space)?;
 		// The role none and keeping out go in one change, as this replica changes nothing
 		// there after either.
-		let key = self.replica.signing.verifying_key();
+		let key = self.replica.signing.id();
 		let mut operations = Vec::new();
 		let mut through = Vec::new();
 		if let Some(own) = self.user_member(space)? {
@@ -390,7 +390,7 @@ impl Library {
 			through = self.keys_through_groups(space, own)?;
 		}
 		// A member through a group keeps themselves out, by this replica's key too.
-		if !through.contains(&key) && self.is_listed_through_groups(space, &key)? {
+		if !through.contains(&key) && self.is_listed_through_groups(space, key)? {
 			through.push(key);
 		}
 		operations.extend(self.kept_out_operations(space, &through, true, rng)?);
@@ -402,14 +402,14 @@ impl Library {
 	fn is_listed_through_groups(
 		&self,
 		space: SpaceId,
-		key: &nibkeep_crypto::VerifyingKey,
+		key: impl Into<nibkeep_crypto::KeyId>,
 	) -> Result<bool, NodeError> {
 		let open = self.space(space)?;
 		Ok(open
 			.stored
 			.log()
 			.listed_through_groups(&open.keys)?
-			.contains(key))
+			.contains(&key.into()))
 	}
 
 	/// Checks that this replica's member may leave a shared space now, as before saying what
@@ -878,9 +878,13 @@ impl Library {
 	fn listed_member(
 		&self,
 		space: SpaceId,
-		key: &VerifyingKey,
+		key: impl Into<nibkeep_crypto::KeyId>,
 	) -> Result<Option<EntityId>, NodeError> {
-		Ok(self.users_and_owners(space)?.1.get(key.as_bytes()).copied())
+		Ok(self
+			.users_and_owners(space)?
+			.1
+			.get(key.into().as_bytes())
+			.copied())
 	}
 
 	/// What the counting governing changes of a shared space say of who is who, as
@@ -958,7 +962,7 @@ impl Library {
 	/// which it syncs those spaces with: listed there, not revoked, and with an endpoint on
 	/// their records, each once, with the first such space.
 	pub(crate) fn other_members_replicas(&self) -> Vec<super::sync::Replica> {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut found: BTreeMap<[u8; 32], super::sync::Replica> = BTreeMap::new();
 		for space in self.spaces() {
 			// A space that cannot be read keeps nobody from syncing the others.
@@ -987,14 +991,14 @@ impl Library {
 				}
 				for replica in other.replicas {
 					if replica.revoked
-						|| replica.signing == own
+						|| replica.signing.id() == own
 						|| replica.endpoint.is_none()
-						|| found.contains_key(replica.signing.as_bytes())
+						|| found.contains_key(replica.signing.id().as_bytes())
 					{
 						continue;
 					}
 					found.insert(
-						*replica.signing.as_bytes(),
+						*replica.signing.id().as_bytes(),
 						super::sync::Replica::of_member((space, other.name.as_deref()), &replica),
 					);
 				}
@@ -1012,7 +1016,7 @@ pub(crate) struct AiAgentListings {
 	pub(crate) spaces: Vec<(SpaceId, Vec<Operation>)>,
 }
 
-/// Each member record's user ID, and each listed key's owner.
+/// Each member record's user ID, and each listed key's owner, by the key's ID.
 type UsersAndOwners = (BTreeMap<EntityId, EntityId>, BTreeMap<[u8; 32], EntityId>);
 
 /// What the counting governing changes of a shared space say of who is who: each member
@@ -1036,7 +1040,7 @@ pub(crate) fn users_and_owners(
 			&& listing.record == entity
 			&& listing.verifies()
 		{
-			owners.insert(*listing.key.as_bytes(), listing.owner);
+			owners.insert(*listing.key.id().as_bytes(), listing.owner);
 		}
 	}
 	Ok((users, owners))
@@ -1455,7 +1459,7 @@ impl Accepting for Acceptor<'_> {
 				"the grant is of another space than the offer".to_owned(),
 			));
 		}
-		let record = replica_record(offer.space, &self.library.replica.signing.verifying_key());
+		let record = replica_record(offer.space, self.library.replica.signing.verifying_key());
 		let key = entry
 			.open(&self.library.replica.decryption, record)
 			.filter(|key| key_hash(key) == entry.hash)

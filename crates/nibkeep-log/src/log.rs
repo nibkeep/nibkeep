@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Key, SigningKey, VerifyingKey, key_hash};
+use nibkeep_crypto::{Key, KeyId, SigningKey, key_hash};
 use nibkeep_governance::rules::{Fact, Governance};
 use nibkeep_governance::{Followed, Role};
 use nibkeep_model::storage::{AsOf, Layers, Memory, Origin, Statements};
@@ -1346,7 +1346,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn revocations_of(
 		&self,
-		key: Option<&VerifyingKey>,
+		key: Option<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Vec<ChangeId>, LogError> {
 		let governance = self.governance(keys)?;
@@ -1372,7 +1372,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn is_revoked(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn is_revoked(&self, key: impl Into<KeyId>, keys: &SpaceKeys) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		Ok(self
 			.governance(keys)?
 			.revocations_of(key.as_bytes())
@@ -1387,7 +1388,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn may_revoke_back(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn may_revoke_back(
+		&self,
+		key: impl Into<KeyId>,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		Ok(self.governance(keys)?.may_revoke_back(key.as_bytes()))
 	}
 
@@ -1400,10 +1406,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn added_before(
 		&self,
-		first: &VerifyingKey,
-		second: &VerifyingKey,
+		first: impl Into<KeyId>,
+		second: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<bool, LogError> {
+		let first: KeyId = first.into();
+		let second: KeyId = second.into();
 		Ok(self
 			.governance(keys)?
 			.added_before(first.as_bytes(), second.as_bytes()))
@@ -1415,7 +1423,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn is_listed(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn is_listed(&self, key: impl Into<KeyId>, keys: &SpaceKeys) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		Ok(!governance.governed() || governance.is_listed(key.as_bytes()))
 	}
@@ -1464,7 +1473,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn is_ai_agent(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn is_ai_agent(&self, key: impl Into<KeyId>, keys: &SpaceKeys) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		Ok(self.governance(keys)?.is_ai_agent(key.as_bytes()))
 	}
 
@@ -1478,9 +1488,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn standing_choice(
 		&self,
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		keys: &SpaceKeys,
 	) -> Result<Option<(u64, bool)>, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		Ok(governance
 			.view()
@@ -1494,7 +1505,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn holds_space(&self, key: &VerifyingKey, keys: &SpaceKeys) -> Result<bool, LogError> {
+	pub fn holds_space(&self, key: impl Into<KeyId>, keys: &SpaceKeys) -> Result<bool, LogError> {
+		let key: KeyId = key.into();
 		let governance = self.governance(keys)?;
 		Ok(governance
 			.view()
@@ -2240,7 +2252,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// # Errors
 	///
 	/// Returns an error if the storage of the state or the history cannot be read.
-	pub fn author_of(&self, statement: StatementId) -> Result<Option<VerifyingKey>, S::Error> {
+	pub fn author_of(&self, statement: StatementId) -> Result<Option<KeyId>, S::Error> {
 		let Some(change) = self
 			.state
 			.storage()
@@ -2252,7 +2264,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(self
 			.history
 			.change(ChangeId::from_hash(change))?
-			.map(|change| *change.author()))
+			.map(|change| change.author()))
 	}
 
 	fn parents_accepted(&self, change: &Change) -> Result<bool, LogError> {

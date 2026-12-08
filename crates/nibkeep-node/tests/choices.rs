@@ -424,7 +424,7 @@ fn listing_again_needs_a_newer_choice_to_hold() {
 		.replicas()
 		.expect("lists")
 		.into_iter()
-		.find(|replica| replica.signing == Some(laptop_key))
+		.find(|replica| replica.signing.as_ref() == Some(&laptop_key))
 		.expect("the laptop")
 		.id;
 	project.laptop_chooses(false).expect("drops");

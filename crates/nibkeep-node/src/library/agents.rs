@@ -177,7 +177,7 @@ impl Library {
 		let mut names = Vec::new();
 		for key in &agents.keys {
 			if !self.key_revoked(personal, &key.signing)? {
-				revoking.push(replica_record(personal, &key.signing.verifying_key()));
+				revoking.push(replica_record(personal, key.signing.verifying_key()));
 				names.push(key.name.clone());
 			}
 		}
@@ -309,7 +309,7 @@ impl Library {
 			.keys
 			.iter()
 			.find(|key| key.name == name)
-			.map(|key| replica_record(personal, &key.signing.verifying_key())))
+			.map(|key| replica_record(personal, key.signing.verifying_key())))
 	}
 
 	/// Takes the lock on the file of AI agents, which closing the returned file lets go of.

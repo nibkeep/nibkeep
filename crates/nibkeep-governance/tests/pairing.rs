@@ -243,7 +243,7 @@ fn an_added_replica_has_its_keys_owner_device_and_endpoint() {
 	let user = EntityId::random(&mut rng);
 	let endpoint = [7; 32];
 	let space = SpaceId::random(&mut rng);
-	let new_replica = nibkeep_governance::replica_record(space, &signing.verifying_key());
+	let new_replica = nibkeep_governance::replica_record(space, signing.verifying_key());
 	let space_key = Key::generate(&mut rng);
 	let own = nibkeep_governance::Listing::sign(
 		&signing,
@@ -374,11 +374,11 @@ fn an_added_replica_is_listed_by_its_own_listing_on_records_derived_from_its_key
 	);
 	assert_eq!(
 		added.replica,
-		nibkeep_governance::replica_record(space, &signing.verifying_key())
+		nibkeep_governance::replica_record(space, signing.verifying_key())
 	);
 	assert_eq!(
 		added.device,
-		nibkeep_governance::device_record(space, &signing.verifying_key())
+		nibkeep_governance::device_record(space, signing.verifying_key())
 	);
 	assert!(added.governing.iter().any(|operation| matches!(
 		operation,

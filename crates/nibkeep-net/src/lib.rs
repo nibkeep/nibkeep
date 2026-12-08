@@ -29,13 +29,13 @@ use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
 use tokio::runtime::Runtime;
 
 /// The ALPN of pairing.
-const PAIR: &[u8] = b"nibkeep/pair/1";
+const PAIR: &[u8] = b"nibkeep/pair/2";
 
 /// The ALPN of syncing.
-const SYNC: &[u8] = b"nibkeep/sync/1";
+const SYNC: &[u8] = b"nibkeep/sync/2";
 
 /// The ALPN of invitations to a space.
-const INVITE: &[u8] = b"nibkeep/invite/1";
+const INVITE: &[u8] = b"nibkeep/invite/2";
 
 /// The label of the bytes exported from TLS that bind what is signed to one connection.
 const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
@@ -773,4 +773,11 @@ impl Transport for Connection {
 	fn peer_endpoint(&self) -> [u8; 32] {
 		self.peer
 	}
+}
+
+/// The ID of the endpoint whose key's secret is `secret`: the public half of its key, as
+/// [`Network::endpoint`] gives it once it has started.
+#[must_use]
+pub fn endpoint_of(secret: &[u8; 32]) -> [u8; 32] {
+	*SecretKey::from_bytes(secret).public().as_bytes()
 }

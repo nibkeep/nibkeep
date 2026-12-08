@@ -21,7 +21,7 @@ pub enum PluginCommand {
 	/// Makes a key that signs your plugins' packages, in a file of its own.
 	///
 	/// The file holds the secret key, so keep it to yourself; nib plugin pack signs with it.
-	/// People see a package's author as the key's public half, which this prints, and an
+	/// People see a package's author as the ID of the key's public half, which this prints, and an
 	/// update of a plugin installs only if the same key signed it.
 	Key {
 		/// The file to write, which must not exist yet.
@@ -176,14 +176,18 @@ fn key_command<E: Environment>(
 	};
 	written.write_all(key.to_file_text().as_bytes())?;
 	written.sync_all()?;
-	let author = key.verifying_key().to_text();
+	let author = key.verifying_key();
 	if json {
-		return print_json(&json!({ "file": file, "author": author }), output);
+		return print_json(
+			&json!({ "file": file, "author": author.to_text(), "author_id": author.id().to_text() }),
+			output,
+		);
 	}
 	writeln!(
 		output,
-		"Made an author's key in {}.\nIts public half, which people see as the author of your packages: {author}\nKeep the file to yourself: whoever has it can sign as you.",
-		file.display()
+		"Made an author's key in {}.\nThe ID of its public half, which people see as the author of your packages: {}\nKeep the file to yourself: whoever has it can sign as you.",
+		file.display(),
+		author.id().to_text()
 	)?;
 	Ok(())
 }
@@ -438,7 +442,11 @@ fn approval_screen(
 		"{} {}, a plugin for {}",
 		manifest.name, manifest.version, manifest.app
 	)?;
-	writeln!(output, "  Its author's key: {}", package.author.to_text())?;
+	writeln!(
+		output,
+		"  Its author's key: {}",
+		package.author.id().to_text()
+	)?;
 	writeln!(output, "  The package: {}", package.hash)?;
 	if let Some(previous) = previous {
 		writeln!(
@@ -486,7 +494,11 @@ fn list_command(
 			"{} {}, for {} ({})",
 			approval.name, approval.version, approval.app, approval.plugin
 		)?;
-		writeln!(output, "  Its author's key: {}", approval.author.to_text())?;
+		writeln!(
+			output,
+			"  Its author's key: {}",
+			approval.author.id().to_text()
+		)?;
 		writeln!(output, "  The package: {}", approval.package)?;
 		writeln!(output, "  Its approval: {}", approval.entity)?;
 		writeln!(
@@ -538,7 +550,7 @@ fn revoke_command<E: Environment>(
 						"{} for {}, by {} (its approval {})",
 						approval.name,
 						approval.app,
-						approval.author.to_text(),
+						approval.author.id().to_text(),
 						approval.entity
 					)
 				})
@@ -596,6 +608,7 @@ fn manifest_json(package: &Package) -> Value {
 		"version": manifest.version,
 		"app": manifest.app,
 		"author": package.author.to_text(),
+		"author_id": package.author.id().to_text(),
 		"extension_points": manifest.extension_points,
 		"capabilities": {
 			"read": asked.read,
@@ -618,6 +631,7 @@ fn approval_json(library: &Library, approval: &PluginApproval) -> Result<Value, 
 		"name": approval.name,
 		"version": approval.version,
 		"author": approval.author.to_text(),
+		"author_id": approval.author.id().to_text(),
 		"package": approval.package.to_string(),
 		"spaces": spaces_json(library, &approval.spaces)?,
 		"here": approval.here,

@@ -4,10 +4,10 @@
 //! ([Identity](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/identity.md#4-revoking-replicas)). The state, which
 //! any replica's ordinary changes write to as well, does not decide any of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId};
-use nibkeep_crypto::{EncryptionKey, VerifyingKey};
+use nibkeep_crypto::{EncryptionKey, KeyId, VerifyingKey};
 use nibkeep_time::Timestamp;
 
 use crate::{
@@ -49,8 +49,8 @@ pub struct SpaceGift {
 /// it, by what it builds on.
 #[derive(Clone, Debug)]
 pub struct SecretsGift {
-	/// The key that signed the change.
-	pub author: VerifyingKey,
+	/// The ID of the key that signed the change.
+	pub author: KeyId,
 	/// The secrets key, sealed to the replica.
 	pub sealed: SealedSecretsKey,
 	/// The change that states it.
@@ -68,9 +68,9 @@ pub struct Code {
 	pub record: EntityId,
 	/// The member, the recovery key, and the encryption keys that the recovery key signed.
 	pub statement: RecoveryStatement,
-	/// The key that signed the change that states it: the replica that made the code, in the
-	/// space where it was made, or carried it there.
-	pub author: VerifyingKey,
+	/// The ID of the key that signed the change that states it: the replica that made the
+	/// code, in the space where it was made, or carried it there.
+	pub author: KeyId,
 	/// The change that states it.
 	pub change: ChangeId,
 	/// When that change was made.
@@ -97,7 +97,7 @@ pub struct Roster {
 	/// replica.
 	keys: BTreeMap<EntityId, Vec<VerifyingKey>>,
 	/// The replica each listed key is of.
-	replica_of: BTreeMap<[u8; 32], EntityId>,
+	replica_of: BTreeMap<KeyId, EntityId>,
 	/// Each replica's key of its own: the one key that counting changes list on its record,
 	/// if they list it on no other record. Every replica of the user may list keys on any
 	/// record, of its own making too, and date the change early; a record with two keys, or
@@ -143,7 +143,7 @@ impl Roster {
 				roster
 					.keys
 					.get(&statement.entity)
-					.is_some_and(|keys| keys.contains(&governing.author))
+					.is_some_and(|keys| keys.iter().any(|key| key.id() == governing.author))
 					|| listings
 						.get(&statement.entity)
 						.is_some_and(|changes| changes.contains(&governing.change))
@@ -151,7 +151,10 @@ impl Roster {
 			// Whom a replica takes the secrets from, and with which key, only its key of its
 			// own says: not the change that listed it, nor a key that another listed on its
 			// record, which any replica of the user can.
-			let by_own_key = || roster.own_key.get(&statement.entity) == Some(&governing.author);
+			let by_own_key = || {
+				roster.own_key.get(&statement.entity).map(VerifyingKey::id)
+					== Some(governing.author)
+			};
 			if statement.field == SECRETS_FROM && governing.counts {
 				if by_own_key()
 					&& let Some(from) = statement.value.as_reference()
@@ -233,8 +236,8 @@ impl Roster {
 	) -> BTreeMap<EntityId, BTreeSet<ChangeId>> {
 		let mut listings: BTreeMap<EntityId, BTreeSet<ChangeId>> = BTreeMap::new();
 		// The keys listed on each record, and the records each key is listed on.
-		let mut listed_on: BTreeMap<EntityId, BTreeMap<[u8; 32], VerifyingKey>> = BTreeMap::new();
-		let mut records_of: BTreeMap<[u8; 32], BTreeSet<EntityId>> = BTreeMap::new();
+		let mut listed_on: BTreeMap<EntityId, BTreeMap<KeyId, VerifyingKey>> = BTreeMap::new();
+		let mut records_of: BTreeMap<KeyId, BTreeSet<EntityId>> = BTreeMap::new();
 		for governing in statements.iter().filter(|governing| governing.counts) {
 			let statement = &governing.statement;
 			if statement.field == SIGNING_KEY
@@ -248,13 +251,13 @@ impl Roster {
 				listed_on
 					.entry(statement.entity)
 					.or_default()
-					.insert(*key.as_bytes(), key);
+					.insert(key.id(), key.clone());
 				records_of
-					.entry(*key.as_bytes())
+					.entry(key.id())
 					.or_default()
 					.insert(statement.entity);
-				if !self.replica_of.contains_key(key.as_bytes()) {
-					self.replica_of.insert(*key.as_bytes(), statement.entity);
+				if let btree_map::Entry::Vacant(entry) = self.replica_of.entry(key.id()) {
+					entry.insert(statement.entity);
 					self.keys.entry(statement.entity).or_default().push(key);
 				}
 			}
@@ -265,7 +268,7 @@ impl Roster {
 					.get(bytes)
 					.is_some_and(|records| records.len() == 1)
 			{
-				self.own_key.insert(record, *key);
+				self.own_key.insert(record, key.clone());
 			}
 		}
 		listings
@@ -310,8 +313,12 @@ impl Roster {
 			let statement = &governing.statement;
 			if statement.field == RECOVERY_REVOKED
 				&& let Some(code) = self.codes.get_mut(&statement.entity)
-				&& statement.value.as_text().and_then(VerifyingKey::from_text)
-					== Some(code.statement.key)
+				&& statement
+					.value
+					.as_text()
+					.and_then(VerifyingKey::from_text)
+					.as_ref()
+					== Some(&code.statement.key)
 				&& !code.revoked_by.contains(&governing.change)
 			{
 				code.revoked_by.push(governing.change);
@@ -350,11 +357,11 @@ impl Roster {
 	/// from the space and its key, with the encryption key that its record in the group
 	/// states, unless a counting change of the space lists the key already.
 	pub fn add_listed(&mut self, record: EntityId, key: VerifyingKey, encryption: EncryptionKey) {
-		if self.replica_of.contains_key(key.as_bytes()) {
+		if self.replica_of.contains_key(&key.id()) {
 			return;
 		}
-		self.replica_of.insert(*key.as_bytes(), record);
-		self.keys.entry(record).or_default().push(key);
+		self.replica_of.insert(key.id(), record);
+		self.keys.entry(record).or_default().push(key.clone());
 		self.own_key.entry(record).or_insert(key);
 		self.encryption.entry(record).or_insert(encryption);
 	}
@@ -371,16 +378,26 @@ impl Roster {
 
 	/// The replica a key is of.
 	#[must_use]
-	pub fn replica_of(&self, key: &VerifyingKey) -> Option<EntityId> {
-		self.replica_of.get(key.as_bytes()).copied()
+	pub fn replica_of(&self, key: impl Into<KeyId>) -> Option<EntityId> {
+		self.replica_of.get(&key.into()).copied()
 	}
 
 	/// The replica whose key of its own a key is: the only key on its record, listed on no
 	/// other.
 	#[must_use]
-	pub fn owner_of(&self, key: &VerifyingKey) -> Option<EntityId> {
+	pub fn owner_of(&self, key: impl Into<KeyId>) -> Option<EntityId> {
+		let key = key.into();
 		self.replica_of(key)
-			.filter(|replica| self.own_key.get(replica) == Some(key))
+			.filter(|replica| self.own_key.get(replica).map(VerifyingKey::id) == Some(key))
+	}
+
+	/// The listed key whose ID this is.
+	#[must_use]
+	pub fn key(&self, key: impl Into<KeyId>) -> Option<&VerifyingKey> {
+		let key = key.into();
+		self.keys_of(self.replica_of(key)?)
+			.iter()
+			.find(|listed| listed.id() == key)
 	}
 
 	/// A replica's encryption key.
@@ -417,7 +434,8 @@ impl Roster {
 	) -> impl Iterator<Item = &SealedSecretsKey> + '_ {
 		let giver = self
 			.secrets_from(replica)
-			.and_then(|from| self.own_key.get(&from));
+			.and_then(|from| self.own_key.get(&from))
+			.map(VerifyingKey::id);
 		let recipient = self
 			.secrets_encryption_of(replica)
 			.map(crate::secrets_recipient);
@@ -427,7 +445,7 @@ impl Roster {
 			.flatten()
 			.filter(move |gift| {
 				gift.counts
-					&& giver == Some(&gift.author)
+					&& giver == Some(gift.author)
 					&& Some(gift.sealed.recipient) == recipient
 			})
 			.map(|gift| &gift.sealed)
@@ -583,7 +601,7 @@ mod tests {
 			let lists = field == SIGNING_KEY;
 			self.made.push(GoverningStatement {
 				change,
-				author: *author,
+				author: author.id(),
 				timestamp: at,
 				counts,
 				statement: Statement::new(StatementId::random(&mut self.rng), entity, field, value),
@@ -608,7 +626,10 @@ mod tests {
 			EntityId::random(&mut statements.rng),
 			EntityId::random(&mut statements.rng),
 		);
-		for (record, listed) in [(laptop_record, laptop), (phone_record, phone)] {
+		for (record, listed) in [
+			(laptop_record, laptop.clone()),
+			(phone_record, phone.clone()),
+		] {
 			statements.state(
 				&laptop,
 				true,
@@ -623,7 +644,7 @@ mod tests {
 		);
 		let roster = statements.roster();
 		assert_eq!(roster.keys_of(phone_record), [phone]);
-		assert_eq!(roster.keys_of(laptop_record), [laptop]);
+		assert_eq!(roster.keys_of(laptop_record), std::slice::from_ref(&laptop));
 		assert_eq!(roster.replica_of(&laptop), Some(laptop_record));
 	}
 
@@ -716,9 +737,9 @@ mod tests {
 		let space = nibkeep_base::SpaceId::random(rng);
 		let asked = DecryptionKey::generate(rng);
 		for (record, listed) in [
-			(laptop_record, laptop),
-			(phone_record, phone),
-			(other_record, other),
+			(laptop_record, laptop.clone()),
+			(phone_record, phone.clone()),
+			(other_record, other.clone()),
 		] {
 			statements.state(
 				&laptop,
@@ -862,7 +883,7 @@ mod tests {
 		let phone_key = statements
 			.roster()
 			.own_key_of(phone)
-			.copied()
+			.cloned()
 			.expect("its own");
 		gift(
 			&mut statements,
@@ -961,8 +982,8 @@ mod tests {
 			let thief = DecryptionKey::generate(&mut statements.rng);
 			let made_up = key(&mut statements.rng);
 			let on_record = match listed {
-				Listed::MadeUpInTheSameChange | Listed::MadeUpAndSigned => made_up,
-				Listed::OwnInTheSameChange => other,
+				Listed::MadeUpInTheSameChange | Listed::MadeUpAndSigned => made_up.clone(),
+				Listed::OwnInTheSameChange => other.clone(),
 			};
 			let listing = statements.state(
 				&other,
@@ -1060,7 +1081,10 @@ mod tests {
 		);
 		let space = nibkeep_base::SpaceId::random(rng);
 		let (asked, thief) = (DecryptionKey::generate(rng), DecryptionKey::generate(rng));
-		for (record, listed) in [(laptop_record, laptop), (other_record, other)] {
+		for (record, listed) in [
+			(laptop_record, laptop.clone()),
+			(other_record, other.clone()),
+		] {
 			statements.state(
 				&laptop,
 				true,
@@ -1233,11 +1257,11 @@ mod tests {
 		let roster = statements.roster();
 		let found = roster.code(record).expect("the code");
 		assert_eq!(found.statement, RecoveryStatement::sign(&code, user));
-		assert_eq!((found.author, found.change), (laptop, change));
+		assert_eq!((found.author, found.change), (laptop.id(), change));
 		assert!(found.stands());
 		assert_eq!(roster.codes().count(), 1);
 		// A code is no replica: its key is listed nowhere.
-		assert_eq!(roster.replica_of(&code.signing_key().verifying_key()), None);
+		assert_eq!(roster.replica_of(code.signing_key().verifying_key()), None);
 		assert_eq!(roster.replicas().count(), 0);
 	}
 
@@ -1366,6 +1390,6 @@ mod tests {
 		statements.state(&phone, true, named);
 		let roster = statements.roster();
 		let found = roster.code(record).unwrap();
-		assert_eq!((found.author, found.change), (laptop, first));
+		assert_eq!((found.author, found.change), (laptop.id(), first));
 	}
 }

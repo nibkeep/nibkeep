@@ -116,7 +116,7 @@ fn run(seed: &str, count: usize, steps: usize) -> (usize, usize) {
 		.collect();
 	let all: Vec<[u8; 32]> = replicas
 		.iter()
-		.map(|replica| *replica.key.verifying_key().as_bytes())
+		.map(|replica| *replica.key.id().as_bytes())
 		.collect();
 	for replica in &mut replicas {
 		replica.peers = all.iter().copied().collect();
@@ -226,7 +226,7 @@ fn a_stranger_is_refused_and_learns_nothing() {
 	let keys = SpaceKeys::new(0, rng.key());
 	let mut ours = Replica::new(&mut rng, space, &keys);
 	let mut stranger = Replica::new(&mut rng, space, &keys);
-	stranger.peers.insert(*ours.key.verifying_key().as_bytes());
+	stranger.peers.insert(*ours.key.id().as_bytes());
 	let (initiated, responded) = sync(&mut stranger, &mut ours, rng.bytes(), None);
 	assert!(matches!(
 		responded,
@@ -250,7 +250,7 @@ fn a_replica_listed_by_a_code_introduces_itself_where_the_code_stands() {
 	let keys = SpaceKeys::new(0, rng.key());
 	let mut ours = Replica::new(&mut rng, space, &keys);
 	let mut new = Replica::new(&mut rng, space, &keys);
-	new.peers.insert(*ours.key.verifying_key().as_bytes());
+	new.peers.insert(*ours.key.id().as_bytes());
 	let code = nibkeep_crypto::RecoveryCode::generate(&mut rng);
 	let other = nibkeep_crypto::RecoveryCode::generate(&mut rng);
 	let encryption = nibkeep_crypto::DecryptionKey::generate(&mut rng).encryption_key();
@@ -258,8 +258,7 @@ fn a_replica_listed_by_a_code_introduces_itself_where_the_code_stands() {
 	let listing = |code: &nibkeep_crypto::RecoveryCode, key: &nibkeep_crypto::VerifyingKey| {
 		nibkeep_governance::RecoveryListing::sign(code, (space, record, owner), key, &encryption)
 	};
-	ours.codes
-		.insert(*code.signing_key().verifying_key().as_bytes());
+	ours.codes.insert(*code.signing_key().id().as_bytes());
 	let new_key = new.key.verifying_key();
 	// A listing by a code that does not stand here, or of another key, introduces nobody.
 	let stranger_key = rng.signing_key().verifying_key();
@@ -280,7 +279,7 @@ fn a_replica_listed_by_a_code_introduces_itself_where_the_code_stands() {
 	new.introductions = vec![listing(&other, &new_key), listing(&code, &new_key)];
 	let (initiated, responded) = sync(&mut new, &mut ours, rng.bytes(), None);
 	let synced = responded.expect("syncs");
-	assert_eq!(synced.peer, new_key);
+	assert_eq!(synced.peer, new_key.short());
 	assert_eq!(
 		synced
 			.spaces
@@ -306,8 +305,8 @@ fn a_hello_for_another_connection_does_not_check() {
 	let keys = SpaceKeys::new(0, rng.key());
 	let mut a = Replica::new(&mut rng, space, &keys);
 	let mut b = Replica::new(&mut rng, space, &keys);
-	a.peers.insert(*b.key.verifying_key().as_bytes());
-	b.peers.insert(*a.key.verifying_key().as_bytes());
+	a.peers.insert(*b.key.id().as_bytes());
+	b.peers.insert(*a.key.id().as_bytes());
 	// The initiator signs for one connection; the responder checks against another.
 	let (a_end, b_end) = common::pipes_bound(a.endpoint, b.endpoint, [1; 32], [2; 32]);
 	let (initiated, responded) = common::sync_over(&mut a, &mut b, a_end, b_end);

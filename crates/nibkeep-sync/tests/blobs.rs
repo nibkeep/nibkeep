@@ -15,8 +15,8 @@ fn two(name: &str) -> (TestRng, Replica, Replica) {
 	let keys = SpaceKeys::new(0, rng.key());
 	let mut a = Replica::new(&mut rng, space, &keys);
 	let mut b = Replica::new(&mut rng, space, &keys);
-	a.peers.insert(*b.key.verifying_key().as_bytes());
-	b.peers.insert(*a.key.verifying_key().as_bytes());
+	a.peers.insert(*b.key.id().as_bytes());
+	b.peers.insert(*a.key.id().as_bytes());
 	(rng, a, b)
 }
 
@@ -97,7 +97,7 @@ fn a_blob_that_neither_side_holds_is_asked_for_and_not_sent() {
 fn a_replica_that_sends_no_blobs_to_a_peer_sends_it_none_when_asked() {
 	let (mut rng, mut a, mut b) = two("no blobs to");
 	let sealed = a.add_blob(&mut rng, 1_000);
-	a.no_blobs_to.insert(*b.key.verifying_key().as_bytes());
+	a.no_blobs_to.insert(*b.key.id().as_bytes());
 	for _ in 0..2 {
 		let (initiated, responded) = synced(&mut rng, &mut a, &mut b);
 		assert_eq!(blobs_received(&initiated) + blobs_received(&responded), 0);

@@ -379,7 +379,7 @@ fn a_device_that_dropped_a_space_asks_for_it_again_and_is_listed_again_once_appr
 			.map(|replica| replica.dropped)
 	};
 	let key = own_key(&ada.laptop);
-	assert_eq!(dropped(&ada.desktop, key), Some(true));
+	assert_eq!(dropped(&ada.desktop, key.clone()), Some(true));
 	assert_eq!(known(&ada.laptop, project).here, Here::Declined);
 
 	let at = ada.tick();
@@ -518,7 +518,7 @@ fn a_device_that_turned_against_its_person_cannot_list_one_that_never_asked() {
 	let encryption = nibkeep_crypto::DecryptionKey::generate(&mut ada.rng).encryption_key();
 	let mut listing =
 		nibkeep_governance::Listing::sign(&forger, &encryption, project, (member, false));
-	listing.key = phone_key;
+	listing.key = phone_key.clone();
 	listing.record = nibkeep_governance::replica_record(project, &phone_key);
 	let text = listing.to_text();
 	let listed = nibkeep_governance::list_replica(

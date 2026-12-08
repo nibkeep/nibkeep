@@ -62,7 +62,7 @@ fn an_authors_key_is_a_file_of_its_own() {
 	assert!(printed.contains("Keep the file to yourself"), "{printed}");
 	let written = fs::read_to_string(test.here.join("author.key")).expect("reads");
 	assert!(
-		written.starts_with("nibkeep plugin author key 1\n"),
+		written.starts_with("nibkeep plugin author key 2\n"),
 		"{written}"
 	);
 	#[cfg(unix)]

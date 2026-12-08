@@ -5,7 +5,7 @@
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Envelope, Key, Signature, SigningKey, VerifyingKey};
+use nibkeep_crypto::{Ed25519Signature, Envelope, Key, ShortKey, SigningKey};
 
 use crate::{LogError, SpaceKeys};
 
@@ -15,8 +15,8 @@ const ACCOUNTS_CONTEXT: &str = "nibkeep 2026-11 accounts";
 /// The context of a page's signature.
 const SIGNATURE_CONTEXT: &str = "nibkeep account";
 
-/// The version of the format of pages.
-const VERSION: u64 = 1;
+/// The version of the format of pages: 2, whose authors are named by short keys.
+const VERSION: u64 = 2;
 
 /// How long a page may be, 4 MiB: a page of blobs of a space of ten million blobs takes about
 /// half of it, and longer pages are refused, so that no replica fills another's disk with
@@ -273,10 +273,10 @@ impl PageBody {
 	}
 }
 
-/// One page of a replica's account of what it holds in a space, signed by the replica and
-/// sealed with a space key.
+/// One page of a replica's account of what it holds in a space, signed by the Ed25519 half of
+/// the replica's key and sealed with a space key.
 ///
-/// In CBOR, a page is `[1, header, body, signature]`, where the header is `[space, epoch,
+/// In CBOR, a page is `[2, header, body, signature]`, where the header is `[space, epoch,
 /// author, page, issued]` and the body an envelope ([`Envelope`]) sealed with the key derived
 /// from the space key of `epoch`, with the header's encoding as associated data; the
 /// signature signs the encoding of `[header, body]`.
@@ -284,13 +284,13 @@ impl PageBody {
 pub struct AccountPage {
 	space: SpaceId,
 	epoch: u64,
-	author: VerifyingKey,
+	author: ShortKey,
 	/// The backup whose account it is a page of, if it is not the author's own.
 	about: Option<EntityId>,
 	kind: PageKind,
 	issued: u64,
 	body: Envelope,
-	signature: Signature,
+	signature: Ed25519Signature,
 }
 
 impl AccountPage {
@@ -331,7 +331,7 @@ impl AccountPage {
 		rng: &mut impl CryptoRng,
 	) -> Self {
 		let (epoch, space_key) = keys.newest();
-		let author = signing.verifying_key();
+		let author = signing.short_key();
 		let kind = body.kind();
 		let header = header(space, epoch, &author, (about, kind), issued);
 		let sealed = Envelope::seal(
@@ -340,7 +340,7 @@ impl AccountPage {
 			&cbor::encode(&header),
 			rng,
 		);
-		let signature = signing.sign(SIGNATURE_CONTEXT, &signed(&header, &sealed));
+		let signature = signing.sign_ed25519(SIGNATURE_CONTEXT, &signed(&header, &sealed));
 		Self {
 			space,
 			epoch,
@@ -368,10 +368,10 @@ impl AccountPage {
 		let value = cbor::decode(bytes)
 			.map_err(|error| LogError::Operations(cbor::Error::Decode(error)))?;
 		let Value::Array(items) = &value else {
-			return Err(bad("a page is [1, header, body, signature]"));
+			return Err(bad("a page is [2, header, body, signature]"));
 		};
 		let [version, header, body, signature] = items.as_slice() else {
-			return Err(bad("a page is [1, header, body, signature]"));
+			return Err(bad("a page is [2, header, body, signature]"));
 		};
 		if u64::from_cbor(version).ok() != Some(VERSION) {
 			return Err(bad("a page of another version"));
@@ -405,12 +405,12 @@ impl AccountPage {
 		let page = Self {
 			space: SpaceId::from_cbor(space).map_err(operations)?,
 			epoch: u64::from_cbor(epoch).map_err(operations)?,
-			author: VerifyingKey::from_cbor(author).map_err(operations)?,
+			author: ShortKey::from_cbor(author).map_err(operations)?,
 			about,
 			kind,
 			issued: u64::from_cbor(issued).map_err(operations)?,
 			body: Envelope::from_cbor(body).map_err(operations)?,
-			signature: Signature::from_cbor(signature).map_err(operations)?,
+			signature: Ed25519Signature::from_cbor(signature).map_err(operations)?,
 		};
 		page.author
 			.verify(
@@ -465,9 +465,9 @@ impl AccountPage {
 		self.space
 	}
 
-	/// The verifying key of the replica that issued it.
+	/// The key of the replica that issued it, in short form.
 	#[must_use]
-	pub const fn author(&self) -> &VerifyingKey {
+	pub const fn author(&self) -> &ShortKey {
 		&self.author
 	}
 
@@ -509,7 +509,7 @@ impl AccountPage {
 fn header(
 	space: SpaceId,
 	epoch: u64,
-	author: &VerifyingKey,
+	author: &ShortKey,
 	(about, kind): (Option<EntityId>, PageKind),
 	issued: u64,
 ) -> Value {
@@ -622,7 +622,7 @@ mod tests {
 		let read = AccountPage::from_bytes(&page.to_bytes()).expect("reads");
 		assert_eq!(read, page);
 		assert_eq!(read.to_bytes(), page.to_bytes());
-		assert_eq!(read.author(), &signing.verifying_key());
+		assert_eq!(read.author(), &signing.short_key());
 		assert_eq!(
 			(read.kind(), read.issued(), read.space()),
 			(PageKind::Head, 1_000, space)
@@ -674,7 +674,7 @@ mod tests {
 		let page = AccountPage::issue(space, &keys, &signing, (5, &body), &mut rng);
 		// Another author named, or another time, breaks the signature.
 		let mut forged = page.clone();
-		forged.author = SigningKey::generate(&mut rng).verifying_key();
+		forged.author = SigningKey::generate(&mut rng).short_key();
 		assert!(matches!(
 			AccountPage::from_bytes(&forged.to_bytes()),
 			Err(LogError::InvalidSignature)

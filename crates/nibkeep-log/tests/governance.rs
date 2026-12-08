@@ -62,7 +62,7 @@ impl Space {
 		}
 		let replicas = devices
 			.iter()
-			.map(|device| nibkeep_governance::replica_record(id, &device.key.verifying_key()))
+			.map(|device| nibkeep_governance::replica_record(id, device.key.verifying_key()))
 			.collect();
 		let thing = rng.entity_id();
 		let owner = rng.entity_id();

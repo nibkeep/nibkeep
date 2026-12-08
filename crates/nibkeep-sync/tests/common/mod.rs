@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use nibkeep_base::{Hash, SpaceId, StatementId};
-use nibkeep_crypto::{Key, Signature, SigningKey, VerifyingKey, seal_blob};
+use nibkeep_crypto::{Ed25519Signature, Key, ShortKey, SigningKey, seal_blob};
 use nibkeep_log::{ChangeId, Log, Parcel, Received, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly;
 use nibkeep_sync::{Challenge, Holder, Holding, SyncError, Synced, Transport, TransportError};
@@ -109,17 +109,19 @@ impl Replica {
 impl Holder for Replica {
 	type Error = Infallible;
 
-	fn verifying_key(&self) -> VerifyingKey {
-		self.key.verifying_key()
+	fn short_key(&self) -> ShortKey {
+		self.key.short_key()
 	}
 
-	fn sign(&self, context: &'static str, message: &[u8]) -> Signature {
-		self.key.sign(context, message)
+	fn sign_ed25519(&self, context: &'static str, message: &[u8]) -> Ed25519Signature {
+		self.key.sign_ed25519(context, message)
 	}
 
-	fn spaces_with(&self, peer: &VerifyingKey) -> Result<Vec<SpaceId>, Infallible> {
+	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, Infallible> {
 		Ok(
-			if self.peers.contains(peer.as_bytes()) || self.introduced == Some(*peer.as_bytes()) {
+			if self.peers.contains(peer.id().as_bytes())
+				|| self.introduced == Some(*peer.id().as_bytes())
+			{
 				vec![self.space]
 			} else {
 				Vec::new()
@@ -136,7 +138,7 @@ impl Holder for Replica {
 
 	fn introduced(
 		&mut self,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		listings: &[nibkeep_governance::RecoveryListing],
 	) -> Result<(), Infallible> {
 		// A listing of the peer's own key, in this space, by a code that stands here, for
@@ -144,12 +146,12 @@ impl Holder for Replica {
 		self.introduced = listings
 			.iter()
 			.any(|listing| {
-				listing.key == *peer
+				listing.key == peer.id()
 					&& listing.space == self.space
 					&& listing.verifies()
-					&& self.codes.contains(listing.recovery_key.as_bytes())
+					&& self.codes.contains(listing.recovery_key.id().as_bytes())
 			})
-			.then_some(*peer.as_bytes());
+			.then_some(*peer.id().as_bytes());
 		Ok(())
 	}
 
@@ -189,7 +191,7 @@ impl Holder for Replica {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		_: &VerifyingKey,
+		_: &ShortKey,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, Infallible> {
@@ -213,24 +215,23 @@ impl Holder for Replica {
 		Ok(wanted)
 	}
 
-	fn sends_blobs(&self, _: SpaceId, peer: &VerifyingKey) -> Result<bool, Infallible> {
-		Ok(!self.no_blobs_to.contains(peer.as_bytes()))
+	fn sends_blobs(&self, _: SpaceId, peer: &ShortKey) -> Result<bool, Infallible> {
+		Ok(!self.no_blobs_to.contains(peer.id().as_bytes()))
 	}
 
-	fn challenges(
-		&mut self,
-		_: SpaceId,
-		peer: &VerifyingKey,
-	) -> Result<Vec<Challenge>, Infallible> {
+	fn challenges(&mut self, _: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, Infallible> {
 		// Saved before it asks, as a sync asks once what came is saved.
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
-		Ok(self.challenges.remove(peer.as_bytes()).unwrap_or_default())
+		Ok(self
+			.challenges
+			.remove(peer.id().as_bytes())
+			.unwrap_or_default())
 	}
 
 	fn proved(
 		&mut self,
 		_: SpaceId,
-		_: &VerifyingKey,
+		_: &ShortKey,
 		challenges: &[Challenge],
 		answers: &[Option<[u8; 32]>],
 	) -> Result<(), Infallible> {
@@ -242,7 +243,7 @@ impl Holder for Replica {
 	fn prove(
 		&mut self,
 		_: SpaceId,
-		_: &VerifyingKey,
+		_: &ShortKey,
 		challenges: &[Challenge],
 	) -> Result<Vec<Option<[u8; 32]>>, Infallible> {
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
@@ -278,7 +279,7 @@ impl Holder for Replica {
 	fn receive_change(
 		&mut self,
 		_: SpaceId,
-		_: &VerifyingKey,
+		_: &ShortKey,
 		parcel: Parcel,
 	) -> Result<bool, Infallible> {
 		self.received();

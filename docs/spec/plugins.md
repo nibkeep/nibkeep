@@ -1,20 +1,20 @@
 # Plugins
 
-- **Version:** 1
+- **Version:** 2
 
 This specification describes a plugin's package, which its author signs, and a person's approval of it, which pins one package. The reasons for the choices are in the [technical design](../Technical-design.md#171-plugins). The plugin itself is a WebAssembly component, whose world the app it is for defines.
 
 ## 1. Packages
 
-A package is one file, whose name ends in `.nibplugin` by convention. It is the canonical CBOR encoding ([Encoding](encoding.md#1-canonical-cbor)) of the array `[1, contents, author, signature]`:
+A package is one file, whose name ends in `.nibplugin` by convention. It is the canonical CBOR encoding ([Encoding](encoding.md#1-canonical-cbor)) of the array `[2, contents, author, signature]`:
 
-- `1` is the version of the format.
+- `2` is the version of the format. Version 1, whose authors' keys were Ed25519's alone, is no longer read.
 - `contents` is a map of three keys:
   - `manifest`, what the plugin is and asks for (section 2);
   - `component`, the bytes of the WebAssembly component, which begin with the magic bytes `00 61 73 6d` and the component model's version and layer, `0d 00 01 00`;
   - `files`, a map from a path to the bytes of a file of the plugin's, such as an icon. A path is names joined by `/`, at most 1,024 bytes; no name is empty, `.` or `..`, or holds `\`, `:` or a control character.
-- `author` is the author's verifying key, `[1, key]` ([Cryptography](crypto.md)).
-- `signature` is the author's signature `[1, signature]`, with the context `nibkeep plugin package`, of the 32-byte BLAKE3 digest of the canonical encoding of `contents`.
+- `author` is the author's verifying key, `[2, ed25519, ml-dsa]` ([Cryptography](crypto.md#4-signatures)).
+- `signature` is the author's signature of both halves, `[2, ed25519, ml-dsa]`, with the context `nibkeep plugin package`, of the 32-byte BLAKE3 digest of the canonical encoding of `contents`.
 
 A package is at most 64 MiB. Its identity is the BLAKE3 hash of the whole file ([Encoding](encoding.md#3-hashes)), which an approval pins.
 
@@ -58,7 +58,7 @@ A person's approval of a plugin is an entity of their personal space, of the sta
 | `org.nibkeep.name` | The plugin's name |
 | `std.app` | The ID of the app it is for |
 | `std.plugin-id` | Its ID |
-| `std.author-key` | Its author's verifying key, in its text form |
+| `std.author-key` | Its author's verifying key, in its text form of 2,646 characters ([Cryptography](crypto.md#4-signatures)) |
 | `std.version` | Its version |
 | `std.package` | The package, as a blob of the space |
 | `std.granted-space` | Each space whose entities it may read and write as it asks, by its ID in text form |

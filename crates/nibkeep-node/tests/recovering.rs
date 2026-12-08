@@ -534,7 +534,7 @@ fn a_recovery_file_that_names_what_the_code_never_signed_brings_nothing_back() {
 		.expect("a file");
 	let opened = genuine.open(&code).expect("opens");
 	let (first, root) = (opened.key, *opened.root.hash());
-	let record = recovery_record(personal, made_up, &code.signing_key().verifying_key());
+	let record = recovery_record(personal, made_up, code.signing_key().verifying_key());
 	let entry = SpaceEntry::seal(
 		&code.decryption_key().encryption_key(),
 		(personal, made_up, root),

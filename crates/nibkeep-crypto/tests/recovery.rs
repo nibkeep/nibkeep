@@ -59,9 +59,14 @@ fn the_text_is_the_specifications() {
 fn the_derived_keys_are_the_specifications() {
 	let code = counting();
 	let recovery_key = code.signing_key().verifying_key();
+	// The recovery key's ID, and the BLAKE3 hash of its ML-DSA key's 1,952 bytes.
 	assert_eq!(
-		recovery_key.as_bytes().as_slice(),
-		common::hex("c4cfbe45012b4efca3dc335cd6ea00bf65100fac27da14cb6cc55f7f6008645d")
+		recovery_key.id().as_bytes().as_slice(),
+		common::hex("14f54c2792050f559a148888a273ab4078b38510e961312996d46f1aba328995")
+	);
+	assert_eq!(
+		blake3::hash(recovery_key.ml_dsa_bytes()).to_hex().as_str(),
+		"96e3e6325c534be93a2f99f8caa6fa065918fcd2ce1f411dfafb2c32d9ddbe57"
 	);
 	// The BLAKE3 hashes of the two encryption keys' 1,216 bytes.
 	let encryption = code.decryption_key().encryption_key().to_bytes();
@@ -74,7 +79,7 @@ fn the_derived_keys_are_the_specifications() {
 		blake3::hash(&secrets_encryption).to_hex().as_str(),
 		"27b6f92cda6dea741b9c714c8fca01b16ad07eeeef4f817e6e141c270b1285df"
 	);
-	assert_eq!(RecoveryCode::name_of(&recovery_key), "NSWN");
+	assert_eq!(RecoveryCode::name_of(&recovery_key), "BMNG");
 }
 
 #[test]

@@ -84,7 +84,7 @@ pub struct Carried {
 /// each is found once.
 #[derive(Default)]
 struct Noted {
-	authors: BTreeMap<String, Option<Author>>,
+	authors: BTreeMap<nibkeep_crypto::KeyId, Option<Author>>,
 	spaces: BTreeMap<SpaceId, Option<String>>,
 }
 
@@ -120,7 +120,7 @@ impl Library {
 				}
 			}
 			// Most values have one of a few authors, each found once.
-			let mut authors: BTreeMap<String, Option<Author>> = BTreeMap::new();
+			let mut authors: BTreeMap<nibkeep_crypto::KeyId, Option<Author>> = BTreeMap::new();
 			// And the authors and spaces that moves noted, each found once.
 			let mut noted = Noted::default();
 			let mut by_field: BTreeMap<FieldName, Vec<PastValue>> = BTreeMap::new();
@@ -135,12 +135,11 @@ impl Library {
 						};
 						let author = match log.author_of(id)? {
 							Some(key) => {
-								let text = key.to_text();
-								if let Some(author) = authors.get(&text) {
+								if let Some(author) = authors.get(&key) {
 									author.clone()
 								} else {
-									let author = self.author_with_key(open, stored, &key)?;
-									authors.insert(text, author.clone());
+									let author = self.author_with_key(open, stored, key)?;
+									authors.insert(key, author.clone());
 									author
 								}
 							}
@@ -208,7 +207,7 @@ impl Library {
 		let key = qualifiers
 			.get(&fields::CARRIED_BY)
 			.and_then(Value::as_text)
-			.and_then(nibkeep_crypto::VerifyingKey::from_text);
+			.and_then(nibkeep_crypto::KeyId::from_text);
 		let (recorded, replaced) = (
 			millis(&fields::CARRIED_AT),
 			millis(&fields::CARRIED_REPLACED),
@@ -217,9 +216,8 @@ impl Library {
 			return Ok(None);
 		}
 		let mut author = None;
-		if let Some(key) = &key {
-			let text = key.to_text();
-			if let Some(known) = noted.authors.get(&text) {
+		if let Some(key) = key {
+			if let Some(known) = noted.authors.get(&key) {
 				author.clone_from(known);
 			} else {
 				author = self.author_with_key(open, stored, key)?;
@@ -227,7 +225,7 @@ impl Library {
 					let personal = self.space(self.info.personal)?;
 					author = self.author_with_key(personal, &personal.stored, key)?;
 				}
-				noted.authors.insert(text, author.clone());
+				noted.authors.insert(key, author.clone());
 			}
 		}
 		let from_name = match from {

@@ -246,17 +246,25 @@ impl Library {
 		let sealed: BTreeSet<Hash> = self.ordinary_sealed(space, content)?.into_iter().collect();
 		let mut holders = Vec::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
-			let Some(key) = replica.signing.filter(|_| !replica.this) else {
+			let Some(key) = replica
+				.signing
+				.as_ref()
+				.filter(|_| !replica.this)
+				.map(nibkeep_crypto::VerifyingKey::id)
+			else {
 				continue;
 			};
-			if holders
-				.iter()
-				.any(|holder: &crate::Replica| holder.signing == Some(key))
-			{
+			if holders.iter().any(|holder: &crate::Replica| {
+				holder
+					.signing
+					.as_ref()
+					.map(nibkeep_crypto::VerifyingKey::id)
+					== Some(key)
+			}) {
 				continue;
 			}
 			if self
-				.listed_blobs(space, &key)?
+				.listed_blobs(space, key)?
 				.is_some_and(|listed| !listed.is_disjoint(&sealed))
 			{
 				holders.push(replica);

@@ -14,7 +14,9 @@ use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{DecryptionKey, Key, Signature, SigningKey, VerifyingKey};
+use nibkeep_crypto::{
+	DecryptionKey, Ed25519Signature, Key, KeyId, ShortKey, SigningKey, VerifyingKey,
+};
 use nibkeep_governance::{
 	ENCRYPTION_KEY, ENDPOINT, Grant, JoinRequest, Listing, MAX_NAME_LEN, NewReplica,
 	RecoveryListing, SealedSpaceKey, encryption_key_text, endpoint_of_text, endpoint_secret,
@@ -104,7 +106,7 @@ impl Replica {
 			device: None,
 			device_name: replica.device.clone(),
 			endpoint: replica.endpoint,
-			signing: Some(replica.signing),
+			signing: Some(replica.signing.clone()),
 			this: false,
 			revoked: replica.revoked,
 			may_revoke_back: false,
@@ -179,7 +181,7 @@ impl Library {
 				device,
 				device_name: device.map(name).transpose()?.flatten(),
 				endpoint: record.as_ref().and_then(|record| record.endpoint),
-				signing: keys.first().copied(),
+				signing: keys.first().cloned(),
 				this: id == self.info.replica,
 				revoked,
 				may_revoke_back: revoked && may_revoke_back && !ai_agent,
@@ -187,7 +189,7 @@ impl Library {
 				ai_agent,
 				set_aside: keys
 					.iter()
-					.filter_map(|key| set_aside.get(key.as_bytes()))
+					.filter_map(|key| set_aside.get(key.id().as_bytes()))
 					.sum(),
 				holds_secrets: holders.contains(&id),
 				given_secrets: roster.given_any_secrets(id),
@@ -215,7 +217,7 @@ impl Library {
 	///
 	/// Returns an error if a space cannot be read.
 	pub fn peers(&self) -> Result<Vec<Replica>, NodeError> {
-		let own = self.replica.signing.verifying_key();
+		let own = self.replica.signing.id();
 		let mut peers: Vec<Replica> = self
 			.replicas()?
 			.into_iter()
@@ -223,7 +225,7 @@ impl Library {
 				!replica.this
 					&& !replica.revoked
 					&& replica.endpoint.is_some()
-					&& replica.signing != Some(own)
+					&& replica.signing.as_ref().map(VerifyingKey::id) != Some(own)
 			})
 			.collect();
 		for other in self.other_members_replicas() {
@@ -445,11 +447,9 @@ impl Library {
 	}
 }
 
-/// The public half of an endpoint key: an Ed25519 key, as the signing keys are.
+/// The public half of an endpoint key, an Ed25519 key: the endpoint's ID.
 pub(crate) fn endpoint_of(secret: &Key) -> [u8; 32] {
-	*SigningKey::from_bytes(secret.expose_bytes())
-		.verifying_key()
-		.as_bytes()
+	nibkeep_net::endpoint_of(secret.expose_bytes())
 }
 
 /// The library as a sync reads and changes it.
@@ -457,11 +457,11 @@ pub struct Syncing<'a> {
 	library: &'a mut Library,
 	/// The key that a new replica trusts for its first sync, for spaces that list no replica
 	/// yet: its sponsor's.
-	trusted: Option<VerifyingKey>,
+	trusted: Option<KeyId>,
 	/// The peer that introduced itself with its listings by a recovery code, and the spaces
 	/// and groups where a code that stands here signed its listing, which sync with it as
 	/// with their replicas.
-	introduced: Option<(VerifyingKey, BTreeSet<SpaceId>)>,
+	introduced: Option<(KeyId, BTreeSet<SpaceId>)>,
 	/// The wall clock, read as each change arrives.
 	now: &'a dyn Fn() -> u64,
 	/// How many blobs and ordinary payloads were refused, as the disk would have had too
@@ -534,28 +534,28 @@ impl<'a> Syncing<'a> {
 		&self,
 		id: SpaceId,
 		governed: bool,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 	) -> Result<bool, NodeError> {
-		let own = self.library.replica.signing.verifying_key();
+		let own = self.library.replica.signing.id();
 		for (&other, open) in &self.library.spaces {
 			if other == id || other == self.library.info.personal {
 				continue;
 			}
 			let log = open.stored.log();
-			let remains = |key: &VerifyingKey| -> Result<bool, NodeError> {
+			let remains = |key: KeyId| -> Result<bool, NodeError> {
 				Ok(log.is_listed(key, &open.keys)?
 					&& !log.is_revoked(key, &open.keys)?
 					&& !log.is_removed(key, &open.keys)?)
 			};
 			let adds = self.library.inner_groups(other)?.contains(&id);
-			if adds && remains(peer)? {
+			if adds && remains(peer.id())? {
 				return Ok(true);
 			}
 			if !governed
 				&& open.is_group()?
-				&& remains(&own)?
-				&& remains(peer)?
-				&& gave(log, &open.keys, &own, other, id)?
+				&& remains(own)?
+				&& remains(peer.id())?
+				&& gave(log, &open.keys, own, other, id)?
 			{
 				return Ok(true);
 			}
@@ -595,19 +595,19 @@ impl<'a> Syncing<'a> {
 
 	/// What ended `peer`'s replica in a space, if the space ended it, found once for each
 	/// sync of the space, and again after a governing change came.
-	fn ended(&self, space: SpaceId, peer: &VerifyingKey) -> Result<Option<Rc<Ended>>, NodeError> {
+	fn ended(&self, space: SpaceId, peer: &ShortKey) -> Result<Option<Rc<Ended>>, NodeError> {
 		if let Some(found) = self
 			.ended
 			.borrow()
 			.get(&space)
-			.and_then(|peers| peers.get(peer.as_bytes()))
+			.and_then(|peers| peers.get(peer.id().as_bytes()))
 		{
 			return Ok(found.clone());
 		}
 		let open = self.library.space(space)?;
 		let log = open.stored.log();
 		let removals = log.removals_of(peer, &open.keys)?;
-		let revocations = log.revocations_of(Some(peer), &open.keys)?;
+		let revocations = log.revocations_of(Some(peer.id()), &open.keys)?;
 		let found = if removals.is_empty() && revocations.is_empty() {
 			None
 		} else {
@@ -630,7 +630,7 @@ impl<'a> Syncing<'a> {
 			.borrow_mut()
 			.entry(space)
 			.or_default()
-			.insert(*peer.as_bytes(), found.clone());
+			.insert(*peer.id().as_bytes(), found.clone());
 		Ok(found)
 	}
 
@@ -658,8 +658,8 @@ impl<'a> Syncing<'a> {
 	}
 
 	/// The same, for a new replica's first sync with its sponsor.
-	pub(crate) fn trusting(mut self, sponsor: VerifyingKey) -> Self {
-		self.trusted = Some(sponsor);
+	pub(crate) fn trusting(mut self, sponsor: impl Into<KeyId>) -> Self {
+		self.trusted = Some(sponsor.into());
 		self
 	}
 
@@ -855,7 +855,7 @@ pub(crate) const MIN_FREE_BYTES: u64 = 1 << 30;
 fn gave(
 	log: &nibkeep_log::Log<nibkeep_store::StateFile, nibkeep_store::LogFile>,
 	keys: &nibkeep_log::SpaceKeys,
-	own: &VerifyingKey,
+	own: KeyId,
 	group: SpaceId,
 	space: SpaceId,
 ) -> Result<bool, NodeError> {
@@ -885,16 +885,16 @@ fn refused(error: &StoreError) -> bool {
 impl Holder for Syncing<'_> {
 	type Error = NodeError;
 
-	fn verifying_key(&self) -> VerifyingKey {
-		self.library.replica.signing.verifying_key()
+	fn short_key(&self) -> ShortKey {
+		self.library.replica.signing.short_key()
 	}
 
-	fn sign(&self, context: &'static str, message: &[u8]) -> Signature {
-		self.library.replica.signing.sign(context, message)
+	fn sign_ed25519(&self, context: &'static str, message: &[u8]) -> Ed25519Signature {
+		self.library.replica.signing.sign_ed25519(context, message)
 	}
 
-	fn spaces_with(&self, peer: &VerifyingKey) -> Result<Vec<SpaceId>, NodeError> {
-		if *peer == self.library.replica.signing.verifying_key() {
+	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, NodeError> {
+		if peer.id() == self.library.replica.signing.id() {
 			return Ok(Vec::new());
 		}
 		// The user's own replicas, as the personal space lists them, but AI agents'.
@@ -922,13 +922,13 @@ impl Holder for Syncing<'_> {
 			// A new replica trusts its sponsor for a space it has nothing of yet, and a replica
 			// its user's other replicas for a space that the personal space gave it.
 			let trusted = !governed
-				&& (self.trusted == Some(*peer)
+				&& (self.trusted == Some(peer.id())
 					|| (own_replica && id != self.library.info.personal));
 			// A new device introduced itself here by a recovery code that stands.
 			let introduced = self
 				.introduced
 				.as_ref()
-				.is_some_and(|(key, spaces)| key == peer && spaces.contains(&id));
+				.is_some_and(|(key, spaces)| *key == peer.id() && spaces.contains(&id));
 			if listed || trusted || introduced || self.through_groups(id, governed, peer)? {
 				spaces.push(id);
 			}
@@ -938,10 +938,10 @@ impl Holder for Syncing<'_> {
 
 	fn introductions(&self, peer: &[u8; 32]) -> Result<Vec<RecoveryListing>, NodeError> {
 		// Only a replica that listed itself by a code has any.
-		let own = self.library.replica.signing.verifying_key();
+		let own = self.library.replica.signing.id();
 		let mut listings: BTreeMap<SpaceId, RecoveryListing> = BTreeMap::new();
 		for (&id, open) in &self.library.spaces {
-			if let Some(listing) = open.stored.log().listings_by_code(&own, &open.keys)?.pop() {
+			if let Some(listing) = open.stored.log().listings_by_code(own, &open.keys)?.pop() {
 				listings.insert(id, listing);
 			}
 		}
@@ -960,7 +960,7 @@ impl Holder for Syncing<'_> {
 		else {
 			return Ok(Vec::new());
 		};
-		let shared = self.spaces_with(&key)?;
+		let shared = self.spaces_with(&key.short())?;
 		let personal = self.library.info.personal;
 		let mut shown: Vec<RecoveryListing> = listings
 			.into_iter()
@@ -973,12 +973,12 @@ impl Holder for Syncing<'_> {
 
 	fn introduced(
 		&mut self,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		listings: &[RecoveryListing],
 	) -> Result<(), NodeError> {
 		// Listings of the peer's own key, by space, each space once.
 		let mut by_space: BTreeMap<SpaceId, Vec<&RecoveryListing>> = BTreeMap::new();
-		for listing in listings.iter().filter(|listing| listing.key == *peer) {
+		for listing in listings.iter().filter(|listing| listing.key == peer.id()) {
 			by_space.entry(listing.space).or_default().push(listing);
 		}
 		// In a governed space or group held here that neither lists the peer, which syncs
@@ -1011,7 +1011,7 @@ impl Holder for Syncing<'_> {
 				spaces.insert(space);
 			}
 		}
-		self.introduced = Some((*peer, spaces));
+		self.introduced = Some((peer.id(), spaces));
 		Ok(())
 	}
 
@@ -1020,8 +1020,10 @@ impl Holder for Syncing<'_> {
 		// A replica gives an account of a space only once it counts there. Accounts only
 		// count and show copies, so one that cannot be brought up to date now, as while
 		// another program holds the log file, waits for the next sync, and this one goes on.
-		let own = self.library.replica.signing.verifying_key();
-		if self.library.counts_in(space, &own)? {
+		if self
+			.library
+			.counts_in(space, self.library.replica.signing.id())?
+		{
 			let wall = (self.now)();
 			let _ = self.library.refresh_account(space, wall, &mut self.rng);
 		}
@@ -1081,12 +1083,7 @@ impl Holder for Syncing<'_> {
 		Ok(true)
 	}
 
-	fn sends(
-		&self,
-		space: SpaceId,
-		peer: &VerifyingKey,
-		holding: &Holding,
-	) -> Result<bool, NodeError> {
+	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
 		// A replica whose member left or was removed, or an AI agent's where the space allows
 		// none, gets the changes that ended it and what they build on, and nothing after: no
 		// keys or files either, which it holds already or does without. A revoked one gets
@@ -1101,7 +1098,7 @@ impl Holder for Syncing<'_> {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
@@ -1114,17 +1111,13 @@ impl Holder for Syncing<'_> {
 		self.wanted_among(space, &lists, asked, most)
 	}
 
-	fn sends_blobs(&self, space: SpaceId, peer: &VerifyingKey) -> Result<bool, NodeError> {
+	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
 		// A replica that the space ended gets no files, which it holds already or does
 		// without.
 		Ok(self.ended(space, peer)?.is_none())
 	}
 
-	fn challenges(
-		&mut self,
-		space: SpaceId,
-		peer: &VerifyingKey,
-	) -> Result<Vec<Challenge>, NodeError> {
+	fn challenges(&mut self, space: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, NodeError> {
 		// A revoked replica's copies count for nothing.
 		if self.ended(space, peer)?.is_some_and(|ended| ended.revoked) {
 			return Ok(Vec::new());
@@ -1132,18 +1125,18 @@ impl Holder for Syncing<'_> {
 		Ok(self
 			.removals
 			.as_deref_mut()
-			.map_or_default(|removals| removals.challenges(space, peer)))
+			.map_or_default(|removals| removals.challenges(space, peer.id())))
 	}
 
 	fn proved(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 		answers: &[Option<[u8; 32]>],
 	) -> Result<(), NodeError> {
 		if let Some(removals) = self.removals.as_deref_mut() {
-			removals.proved(space, peer, challenges, answers);
+			removals.proved(space, peer.id(), challenges, answers);
 		}
 		Ok(())
 	}
@@ -1151,7 +1144,7 @@ impl Holder for Syncing<'_> {
 	fn prove(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		challenges: &[Challenge],
 	) -> Result<Vec<Option<[u8; 32]>>, NodeError> {
 		let mut answers = vec![None; challenges.len()];
@@ -1239,7 +1232,7 @@ impl Holder for Syncing<'_> {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &VerifyingKey,
+		peer: &ShortKey,
 		mut parcel: Parcel,
 	) -> Result<bool, NodeError> {
 		let wall_millis = (self.now)();
@@ -1247,7 +1240,7 @@ impl Holder for Syncing<'_> {
 		// knowing of that, built on changes held here, which a revocation sets aside unless
 		// one of its own of the replica that revoked it comes; what it passes on of others'
 		// is taken as from anyone.
-		if parcel.change.author() == peer
+		if parcel.change.author() == peer.id()
 			&& let Some(ended) = self.ended(space, peer)?
 		{
 			let log = self.library.space(space)?.stored.log();

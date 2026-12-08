@@ -218,20 +218,20 @@ impl Library {
 			let Some(value) = values.iter().find(|value| value.heads.contains(&statement)) else {
 				return Ok(None);
 			};
-			let mut authors: BTreeMap<Vec<u8>, Option<Author>> = BTreeMap::new();
+			let mut authors: BTreeMap<nibkeep_crypto::KeyId, Option<Author>> = BTreeMap::new();
 			let mut author_of_key =
-				|key: &nibkeep_crypto::VerifyingKey| -> Result<Option<Author>, NodeError> {
-					if let Some(known) = authors.get(key.as_bytes().as_slice()) {
+				|key: nibkeep_crypto::KeyId| -> Result<Option<Author>, NodeError> {
+					if let Some(known) = authors.get(&key) {
 						return Ok(known.clone());
 					}
 					let author = self.author_with_key(open, stored, key)?;
-					authors.insert(key.as_bytes().to_vec(), author.clone());
+					authors.insert(key, author.clone());
 					Ok(author)
 				};
 			let mut side = |id: StatementId| -> Result<Side, NodeError> {
 				let recorded = storage.get(id)?;
 				let author = match log.author_of(id)? {
-					Some(key) => author_of_key(&key)?,
+					Some(key) => author_of_key(key)?,
 					None => None,
 				};
 				Ok(Side {

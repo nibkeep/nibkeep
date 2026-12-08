@@ -928,7 +928,7 @@ impl Library {
 				.member_roles(&open.keys)?
 				.get(&member)
 				.is_some_and(|role| *role != Role::None);
-			let record = recovery_record(space, member, &code.signing_key().verifying_key());
+			let record = recovery_record(space, member, code.signing_key().verifying_key());
 			if !has_role || !self.roster(space)?.code(record).is_some_and(Code::stands) {
 				return Ok(false);
 			}

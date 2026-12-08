@@ -9,7 +9,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{EncryptionKey, RecoveryCode, Signature, VerifyingKey};
+use nibkeep_crypto::{EncryptionKey, KeyId, RecoveryCode, Signature, VerifyingKey};
 use nibkeep_model::{Operation, Statement, Value, fields};
 
 use crate::encryption_hash;
@@ -18,20 +18,20 @@ use crate::encryption_hash;
 const KEYS: &str = "nibkeep recovery key";
 
 /// The context from which a code's record in a space is derived.
-const RECORDS: &str = "nibkeep 2026-11 recovery records";
+const RECORDS: &str = "nibkeep 2026-12 recovery records";
 
-/// The ID of the record, in `space`, of the code whose recovery key is `key`, for `member`:
-/// the user in a personal space, and the member's record in a space with members. It is the
-/// first 16 bytes of the BLAKE3 key derived with the context `nibkeep 2026-11 recovery
-/// records` from the space's ID, the member's ID and the key, as a version 4 UUID. Each
+/// The ID of the record, in `space`, of the code whose recovery key has the ID `key`, for
+/// `member`: the user in a personal space, and the member's record in a space with members. It
+/// is the first 16 bytes of the BLAKE3 key derived with the context `nibkeep 2026-12 recovery
+/// records` from the space's ID, the member's ID and the key's ID, as a version 4 UUID. Each
 /// member has a record of their own for a code, so that no member's statement of a code
 /// crowds out another's.
 #[must_use]
-pub fn recovery_record(space: SpaceId, member: EntityId, key: &VerifyingKey) -> EntityId {
+pub fn recovery_record(space: SpaceId, member: EntityId, key: impl Into<KeyId>) -> EntityId {
 	let mut material = Vec::with_capacity(64);
 	material.extend_from_slice(space.as_bytes());
 	material.extend_from_slice(member.as_bytes());
-	material.extend_from_slice(key.as_bytes());
+	material.extend_from_slice(key.into().as_bytes());
 	EntityId::derived(RECORDS, &material)
 }
 
@@ -325,8 +325,8 @@ pub fn revoke_recovery_code(
 /// A new replica's listing, signed by a recovery code of its owner's: by it, a device lists
 /// its own key, which nothing else listed, after its user lost their other devices. It names
 /// the space, the record it lists the key on, the record's owner, the hash of the replica's
-/// encryption key and its verifying key, so that the code's signature says nothing of
-/// another space, record, owner or key. In text, the canonical encoding of `[space, record,
+/// encryption key and its key's ID, so that the code's signature says nothing of another
+/// space, record, owner or key. In text, the canonical encoding of `[space, record,
 /// owner, encryption, key, recovery key, signature]` in base64url without padding, where the
 /// signature, with the context `nibkeep recovery listing`, is the recovery key's of the
 /// canonical encoding of `[space, record, owner, encryption, key]`.
@@ -340,8 +340,8 @@ pub struct RecoveryListing {
 	pub owner: EntityId,
 	/// The hash of the replica's encryption key: [`encryption_hash`].
 	pub encryption: Hash,
-	/// The replica's verifying key.
-	pub key: VerifyingKey,
+	/// The ID of the replica's key.
+	pub key: KeyId,
 	/// The code's recovery key.
 	pub recovery_key: VerifyingKey,
 	/// The recovery key's signature of the rest.
@@ -352,15 +352,16 @@ pub struct RecoveryListing {
 const LISTINGS: &str = "nibkeep recovery listing";
 
 impl RecoveryListing {
-	/// The listing, signed with `code`, of the replica whose verifying key is `key` and
-	/// encryption key `encryption`, on the record `record` of `space`, owned by `owner`.
+	/// The listing, signed with `code`, of the replica whose key has the ID `key` and whose
+	/// encryption key is `encryption`, on the record `record` of `space`, owned by `owner`.
 	#[must_use]
 	pub fn sign(
 		code: &RecoveryCode,
 		(space, record, owner): (SpaceId, EntityId, EntityId),
-		key: &VerifyingKey,
+		key: impl Into<KeyId>,
 		encryption: &EncryptionKey,
 	) -> Self {
+		let key = key.into();
 		let signing = code.signing_key();
 		let encryption = encryption_hash(&encryption.to_bytes());
 		let signature = signing.sign(
@@ -372,7 +373,7 @@ impl RecoveryListing {
 			record,
 			owner,
 			encryption,
-			key: *key,
+			key,
 			recovery_key: signing.verifying_key(),
 			signature,
 		}
@@ -387,7 +388,7 @@ impl RecoveryListing {
 				&listing_signed(
 					(self.space, self.record, self.owner),
 					self.encryption,
-					&self.key,
+					self.key,
 				),
 				&self.signature,
 			)
@@ -418,7 +419,7 @@ impl RecoveryListing {
 fn listing_signed(
 	(space, record, owner): (SpaceId, EntityId, EntityId),
 	encryption: Hash,
-	key: &VerifyingKey,
+	key: KeyId,
 ) -> Vec<u8> {
 	cbor::to_vec(&Cbor::Array(vec![
 		space.to_cbor(),
@@ -467,7 +468,7 @@ impl FromCbor for RecoveryListing {
 			record: EntityId::from_cbor(record)?,
 			owner: EntityId::from_cbor(owner)?,
 			encryption: Hash::from_cbor(encryption)?,
-			key: VerifyingKey::from_cbor(key)?,
+			key: KeyId::from_cbor(key)?,
 			recovery_key: VerifyingKey::from_cbor(recovery_key)?,
 			signature: Signature::from_cbor(signature)?,
 		})
@@ -558,7 +559,7 @@ mod tests {
 		}
 		assert_eq!(
 			carried.record(family),
-			recovery_record(family, member, &code.signing_key().verifying_key())
+			recovery_record(family, member, code.signing_key().verifying_key())
 		);
 	}
 
@@ -582,7 +583,7 @@ mod tests {
 			Some(listing.clone())
 		);
 		// The code's signature says nothing of another space, record, owner or key.
-		let other_key = SigningKey::generate(&mut rng).verifying_key();
+		let other_key = SigningKey::generate(&mut rng).id();
 		let other_space = SpaceId::random(&mut rng);
 		let other_entity = EntityId::random(&mut rng);
 		let changed: [&dyn Fn(&mut RecoveryListing); 5] = [

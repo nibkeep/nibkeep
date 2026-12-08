@@ -159,7 +159,7 @@ pub struct PlaceCheck {
 /// [technical design: where the copies are]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#96-where-the-copies-are
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredPage {
-	/// The verifying key of the replica that issued it.
+	/// The key ID of the replica that issued it.
 	pub author: [u8; 32],
 	/// The backup whose account it is a page of, by its record's ID; `None` for the author's
 	/// own account.
@@ -177,7 +177,7 @@ pub struct StoredPage {
 /// A page of a replica's account, as the log file keeps it, without its encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredPageId {
-	/// The verifying key of the replica that issued it.
+	/// The key ID of the replica that issued it.
 	pub author: [u8; 32],
 	/// The backup whose account it is a page of, by its record's ID; `None` for the author's
 	/// own account.

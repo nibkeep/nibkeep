@@ -1,6 +1,6 @@
 # Log
 
-- **Version:** 2
+- **Version:** 3
 
 Each space keeps a log of its changes ([6.5](../Design.md#65-history-and-deletion)). A change is a set of operations ([Data model](model.md#5-operations)) that one replica made at one time, signed by that replica. Its payload is sealed under a key of its own, which the space key opens. This specification describes changes, how a replica accepts them, and the history and ordered lists built on them. The reasons for the choices are in the [technical design](../Technical-design.md#61-changes). Structures are written in canonical CBOR as described in [Encoding](encoding.md).
 
@@ -8,13 +8,13 @@ Every change has a key of its own, so any value can be purged ([technical design
 
 ## 1. Changes
 
-A change is the CBOR array `[1, header, signature]`:
+A change is the CBOR array `[2, header, signature]`:
 
 | Item | Content |
 | --- | --- |
-| `1` | Suite 1: the format described here |
+| `2` | Suite 2: the format described here. Suite 1, whose changes Ed25519 alone signed, is no longer read |
 | `header` | The array described below |
-| `signature` | The author's signature ([Cryptography](crypto.md#4-signatures)) of the canonical encoding of the header, with the context `nibkeep change` |
+| `signature` | The author's signature ([Cryptography](crypto.md#4-signatures)) of the canonical encoding of the header, with the context `nibkeep change`: in a change that governs the space, a signature of both halves of the author's key; in an ordinary change, an Ed25519 signature, of its Ed25519 half alone ([technical design](../Technical-design.md#41-hybrid-signatures)) |
 
 The header is the array `[space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges]`, followed by `restores` in a change that restores anything (section 7):
 
@@ -22,7 +22,7 @@ The header is the array `[space, epoch, author, parents, timestamp, kind, payloa
 | --- | --- |
 | `space` | The ID of the space |
 | `epoch` | The number of the space key that wraps the change's key: 0 for the space's first key, a random number for each new key ([Identity](identity.md#4-revoking-replicas)). New changes use the newest key, but governing changes use key 0 (section 8). Replicas keep older keys to read older changes |
-| `author` | The verifying key of the replica that made the change |
+| `author` | The key of the replica that made the change: in a change that governs the space, its verifying key; in an ordinary change, its short key ([Cryptography](crypto.md#4-signatures)). Either names the key by its ID, as the rules below do |
 | `parents` | The IDs of the changes the author's log ended with, its *heads*, when the author made the change; but a governing change that revokes a replica or sets a role leaves out what builds on a governing change whose payload the author has not read (section 8). Sorted by their bytes, without duplicates |
 | `timestamp` | The system time of the change ([Time](time.md#3-system-time)) |
 | `kind` | `0` for an ordinary change, `1` for a change that governs the space (below) |
@@ -52,7 +52,7 @@ A replica accepts a change from another replica after checking, in this order, t
 
 1. the change has the form described above;
 2. its space is the log's space;
-3. its signature is valid for its author;
+3. its signature is valid for its author, of the form its kind takes;
 4. if it governs the space, it seals and purges nothing, and its epoch is 0 (section 8). One of another epoch is rejected for good, with every change that builds on it, as the header alone decides;
 5. its timestamp is not too far ahead of the wall clock of the replica's device ([Time](time.md#3-system-time));
 6. none of its parents was rejected;
@@ -183,14 +183,14 @@ A space whose first change governs it lists its replicas, and only their changes
 
 A change that does not count is *set aside*. The replica keeps it and passes it on, as it does every accepted change, but applies none of its operations and acts on nothing its header says: it seals and purges nothing.
 
-A replica refuses, without rejecting it, a change from another replica by a key that no governing change it can read lists, other than by the key itself or by a recovery code. It takes the change when it comes again after such a listing. It takes a governing change that lists its own author by a recovery code if it can read the change with the keys it holds, and a governing change it can read names the code (below), whether either counts or not.
+A replica refuses, without rejecting it, a change from another replica by a key whose ID no governing change it can read lists, other than by the key itself or by a recovery code. It takes the change when it comes again after such a listing. It takes a governing change that lists its own author by a recovery code if it can read the change with the keys it holds, and a governing change it can read names the code (below), whether either counts or not.
 
 Whether a change counts depends on the governing changes the replica can read, so it may change as they arrive. Every replica that holds the same changes decides the same.
 
-**Listing.** A governing change *lists* a key when it asserts the key as a replica's `org.nibkeep.signing-key`, with the key's own listing ([Identity](identity.md#8-spaces-of-ones-own)). It *revokes* a key when it asserts the key, in the same text form, as a replica's `org.nibkeep.revoked`: a revocation names the key it revokes. A governing change lists a key on a record only if it also asserts there a listing of the key:
+**Listing.** A governing change *lists* a key when it asserts the key, as the text of its verifying key ([Cryptography](crypto.md#4-signatures)), as a replica's `org.nibkeep.signing-key`, with the key's own listing ([Identity](identity.md#8-spaces-of-ones-own)). It *revokes* a key when it asserts the key, in the same text form, as a replica's `org.nibkeep.revoked`: a revocation names the key it revokes. Keys are told apart by their IDs: a change's author is the listed key whose ID is the author's, so an ordinary change, which names its author by a short key, needs a listing that names the full key. A governing change lists a key on a record only if it also asserts there a listing of the key:
 
 - whose space is the change's space;
-- whose record is that record, derived from the space and the key;
+- whose record is that record, derived from the space and the key's ID;
 - whose owner the change asserts as the record's `org.nibkeep.owner`, and no other;
 - whose encryption key's hash is that of the record's `org.nibkeep.encryption-key` that the change asserts, and of no other it asserts there;
 - whose mark is `true` exactly when the change asserts `org.nibkeep.ai-agent` on the record;
@@ -210,7 +210,7 @@ In a space with members, the statement that names the code counts only from a re
 **Roles.** In a space with members, a change also counts only if its author's role at the change allows it ([technical design](../Technical-design.md#13-sharing)):
 
 - *Whose key it is.* A key's member at a change is the owner that the latest counting listing of the key, among the governing changes the change builds on, names. A change whose author no such listing names has no member, and counts for nothing, so a replica writes in such a space only once it holds its own listing. The space's first change lists its own author. A change that lists its author by a recovery code is the listing owner's, with that member's role at the change, an admin's too.
-- *A member's records* at a change are the member's own record, and the records of the replicas that counting listings among the governing changes it builds on list for the member, with their devices' records, derived from the space and the key ([Identity](identity.md#8-spaces-of-ones-own)). *Members' records* at a change are those that the governing changes it builds on, counting or not, name by user IDs, roles and listings.
+- *A member's records* at a change are the member's own record, and the records of the replicas that counting listings among the governing changes it builds on list for the member, with their devices' records, derived from the space and the key's ID ([Identity](identity.md#8-spaces-of-ones-own)). *Members' records* at a change are those that the governing changes it builds on, counting or not, name by user IDs, roles and listings.
 - *The role at a change.* Counting governing changes that the change builds on give the member roles, as statements of `org.nibkeep.role` on the member's record: `admin`, `editor`, `viewer`, or `none` for one who left or was removed. The role is the lowest of those that no other of them builds on, lowered by each counting governing change that gives the member a lower role and is concurrent with the change.
 - *Ordinary changes.*
   - A viewer's role allows operations on the member's own records.
@@ -248,7 +248,7 @@ Changes that these rules leave undecided, which only rings of three or more such
 - An ordinary change by an AI agent's key does not count if its header purges, restores or seals anything, or its payload asserts a statement that an AI agent may not write ([Identity](identity.md#5-ai-agents)) or retracts secret statements. The header decides as soon as the change is accepted, and the payload once it is read, from what the payload holds alone. Such a change is never accepted.
 - In a space with members, an ordinary change by an AI agent's key also counts only where the space allows AI agents at the change, by the counting governing changes it builds on, as for listings above. It does not count if a counting governing change concurrent with it says the space allows none. So stopping AI agents ends them as a removal does; an admin may accept what they wrote without knowing of it. Allowing them again lets what an AI agent writes after count again.
 
-**Choices.** In a space with members, a governing change states a device's *choice* of the space as `org.nibkeep.space-choice` on the record derived from the space and the device's key ([Identity](identity.md#8-spaces-of-ones-own)), with the device's signature. A choice that does not verify, or names another record or another space, lists nothing and counts for nothing. Only a replica of the device's member states it there, the device itself or another; not even an admin of another member's.
+**Choices.** In a space with members, a governing change states a device's *choice* of the space as `org.nibkeep.space-choice` on the record derived from the space and the ID of the device's key ([Identity](identity.md#8-spaces-of-ones-own)), with the device's signature. A choice that does not verify, or names another record or another space, lists nothing and counts for nothing. Only a replica of the device's member states it there, the device itself or another; not even an admin of another member's.
 
 - Of a key's choices that counting governing changes state, the one with the highest number *stands*; of two with one number, the one that does not hold the space. A key with none holds the space.
 - A key whose standing choice does not hold the space is ended there, as a removal ends a member's replica. A governing change by the key does not count if the standing choice among the governing changes it builds on does not hold the space. An ordinary change by the key counts only if that choice holds the space, and not if a counting choice not to hold it that outranks that one is concurrent with it; an admin may accept such a change.
@@ -319,7 +319,7 @@ Every group's changes are decided by its rules among those that the counting anc
 **Direct members and keeping out.**
 
 - In the space, `org.nibkeep.made-for` on a member's record names a key of a member through a group, and needs an admin. A replica's listing of its own key on that record, with the listing it signed, counts if a counting change that it builds on states `org.nibkeep.made-for` on the record naming a key of the replica's person, as below. So the person becomes a direct member, with the record's role.
-- `org.nibkeep.kept-out` on the record derived from the space and a key says whether the key's person is kept out of the space through groups. `true` on a record of the author's person's keys needs any member; anything else needs an admin.
+- `org.nibkeep.kept-out` on the record derived from the space and a key's ID says whether the key's person is kept out of the space through groups. `true` on a record of the author's person's keys needs any member; anything else needs an admin.
 - At a change, a person is kept out if, for the record of one of their keys, of the counting changes that it builds on and that say so, one that no other of them builds on states `true`. They then have no path through a group.
 - A counting change that keeps the author's person out and is concurrent with the change lowers every such path, as a lower role does.
 - Keeping out a person whom nothing else gives a role ends their replicas, as a removal does. A removal from the space ends no replica of a person whom a group still gives a role.
@@ -328,7 +328,7 @@ Every group's changes are decided by its rules among those that the counting anc
 
 - A person's member is the space's own record whose listing names the key, if one does, or else the smallest of their records in the space, or else of their records in groups.
 - Their role at the change is the highest over every path: each of their records in the space, by the rules of section 8, and each path through a group.
-- Their records, for what a role allows, are those of each of their records in the space, and the records in the space of each of their keys' replicas and devices, derived from the space and the key (section 8).
+- Their records, for what a role allows, are those of each of their records in the space, and the records in the space of each of their keys' replicas and devices, derived from the space and the key's ID (section 8).
 - Every member may revoke their keys in the space, whichever path lists them.
 
 **What counts.** The rules of section 8 apply, with the person's role over every path. A group change's *first anchors* are the counting anchors that name it and build on no other counting anchor that names it. A path is lowered at a change:
@@ -357,13 +357,13 @@ So a claimant lowered below an editor, or removed, gets nothing from the claim, 
 
 ## 11. Accounts of copies
 
-Each replica tells the other replicas of a space what it holds there, in an *account* that it signs and seals with the space key, and that they pass on ([Technical design](../Technical-design.md#96-where-the-copies-are)). An account is split into *pages*, so only what changes is issued again. A page is the CBOR array `[1, header, body, signature]`:
+Each replica tells the other replicas of a space what it holds there, in an *account* that it signs and seals with the space key, and that they pass on ([Technical design](../Technical-design.md#96-where-the-copies-are)). An account is split into *pages*, so only what changes is issued again. A page is the CBOR array `[2, header, body, signature]`, where `2` names version 2 of pages, the one described here:
 
 | Item | Content |
 | --- | --- |
-| `header` | `[space, epoch, author, page, issued]`: the space's ID; the number of the space key that seals the body (section 1); the verifying key of the replica that issued the page; which page it is, below; and when it was issued, in milliseconds since 1970 (UTC) |
+| `header` | `[space, epoch, author, page, issued]`: the space's ID; the number of the space key that seals the body (section 1); the short key of the replica that issued the page ([Cryptography](crypto.md#4-signatures)); which page it is, below; and when it was issued, in milliseconds since 1970 (UTC) |
 | `body` | An envelope ([Cryptography](crypto.md#2-envelopes)) of what the page tells, sealed with the key derived from that space key with the context `nibkeep 2026-11 accounts`, with the canonical encoding of the header as associated data |
-| `signature` | The author's signature ([Cryptography](crypto.md#4-signatures)), with the context `nibkeep account`, of the canonical encoding of `[header, body]` |
+| `signature` | The author's Ed25519 signature ([Cryptography](crypto.md#4-signatures)), of its key's Ed25519 half alone, with the context `nibkeep account`, of the canonical encoding of `[header, body]`: a forged page hands over nothing |
 
 A page's number says what it tells:
 
@@ -375,7 +375,7 @@ A page's number says what it tells:
 
 A page longer than 4 MiB, or that lists something twice, out of order, or on another page than its first byte names, does not read.
 
-**The disk's ID** is the BLAKE3 hash of the 32 bytes of `BLAKE3-keyed-hash(key, name)`, with the key `BLAKE3-derive-key("nibkeep 2026-11 disk", space ID)` and the space ID as its 16 bytes. `name` is `disk`, a zero byte and what names the disk ([Storage](storage.md#11-which-replica-is-here)), or, where nothing names it, `replica`, a zero byte and the replica's verifying key.
+**The disk's ID** is the BLAKE3 hash of the 32 bytes of `BLAKE3-keyed-hash(key, name)`, with the key `BLAKE3-derive-key("nibkeep 2026-11 disk", space ID)` and the space ID as its 16 bytes. `name` is `disk`, a zero byte and what names the disk ([Storage](storage.md#11-which-replica-is-here)), or, where nothing names it, `replica`, a zero byte and the 32 bytes of the replica's key ID.
 
 **Issuing.** A replica issues a page again only when what it tells changes, and a page it no longer has anything for as an empty one, each at least a millisecond later than its last page of that number. It keeps only its own latest pages.
 

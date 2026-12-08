@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use nibkeep_base::{ChangeId, EntityId, SpaceId, StatementId};
-use nibkeep_crypto::VerifyingKey;
+use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_model::{FieldName, Operation, Statement, Value, fields};
 use nibkeep_time::Timestamp;
 
@@ -32,8 +32,8 @@ const ANCHOR_ROUNDS: usize = 8;
 pub trait Header {
 	/// The change's ID.
 	fn id(&self) -> ChangeId;
-	/// The key that signed it.
-	fn author(&self) -> &VerifyingKey;
+	/// The ID of the key that signed it.
+	fn author(&self) -> KeyId;
 	/// When it was made, by its author's clock.
 	fn timestamp(&self) -> Timestamp;
 	/// Whether it is the space's first change, with no parents.
@@ -45,7 +45,7 @@ pub trait Header {
 	fn purges_or_seals(&self) -> bool;
 }
 
-/// A replica's verifying key, by its bytes.
+/// A replica's key, by the bytes of its ID ([`KeyId`]).
 pub type KeyBytes = [u8; 32];
 
 /// What a governing change says that decides which changes count.
@@ -244,11 +244,11 @@ impl Fact {
 					continue;
 				};
 				if *field == fields::SIGNING_KEY {
-					fact.lists.push((statement.entity, *key.as_bytes()));
+					fact.lists.push((statement.entity, *key.id().as_bytes()));
 					fact.devices
 						.push(crate::device_record(change.space(), &key));
 				} else {
-					fact.revokes.push(*key.as_bytes());
+					fact.revokes.push(*key.id().as_bytes());
 				}
 			} else if *field == fields::ENCRYPTION_KEY
 				&& let Ok(bytes) = Base64UrlUnpadded::decode_vec(text)
@@ -294,7 +294,7 @@ impl Fact {
 			&& choice.verifies()
 		{
 			self.choices
-				.push((*choice.key.as_bytes(), choice.number, choice.holds));
+				.push((*choice.key.id().as_bytes(), choice.number, choice.holds));
 		}
 		true
 	}
@@ -320,13 +320,14 @@ impl Fact {
 			}
 		} else if *field == fields::RECOVERY_REVOKED {
 			if let Some(key) = VerifyingKey::from_text(text) {
-				self.code_revokes.push((statement.entity, *key.as_bytes()));
+				self.code_revokes
+					.push((statement.entity, *key.id().as_bytes()));
 			}
 		} else if *field == fields::RECOVERY_LISTING {
 			if let Some(listing) = RecoveryListing::from_text(text)
 				&& listing.record == statement.entity
 				&& listing.space == change.space()
-				&& listing.key == *change.author()
+				&& listing.key == change.author()
 				&& listing.verifies()
 			{
 				by_codes.push(listing);
@@ -364,7 +365,7 @@ impl Fact {
 				record: listing.record,
 				owner: listing.owner,
 				code: listing.code_record(),
-				recovery_key: *listing.recovery_key.as_bytes(),
+				recovery_key: *listing.recovery_key.id().as_bytes(),
 			});
 	}
 
@@ -381,7 +382,7 @@ impl Fact {
 		} else if *field == fields::MADE_FOR
 			&& let Some(key) = VerifyingKey::from_text(text)
 		{
-			self.made_for.push((statement.entity, *key.as_bytes()));
+			self.made_for.push((statement.entity, *key.id().as_bytes()));
 		} else if *field == fields::GROUP
 			&& let Some(group) = GroupRef::from_text(text)
 		{
@@ -426,7 +427,7 @@ impl Fact {
 			.map(|(replica, key)| {
 				listings.iter().find(|listing| {
 					listing.record == *replica
-						&& listing.key.as_bytes() == key
+						&& listing.key.id().as_bytes() == key
 						&& only(*replica, listing.owner, listing.encryption)
 						&& listing.ai_agent == self.marks.contains(replica)
 				})
@@ -781,7 +782,8 @@ impl Governance {
 		if !self.governed {
 			return true;
 		}
-		let author = change.author().as_bytes();
+		let author = change.author();
+		let author = author.as_bytes();
 		// What an AI agent's change purges or seals is never accepted.
 		if self.ai_agents.contains(author) && change.purges_or_seals() {
 			return false;
@@ -793,7 +795,8 @@ impl Governance {
 	/// Whether a counting change of another key accepts a change, where `had(acceptance)`
 	/// says whether the acceptance builds on it.
 	pub fn is_accepted(&self, change: &impl Header, mut had: impl FnMut(ChangeId) -> bool) -> bool {
-		let author = change.author().as_bytes();
+		let author = change.author();
+		let author = author.as_bytes();
 		self.accepted.get(&change.id()).is_some_and(|acceptors| {
 			acceptors
 				.iter()
@@ -1387,8 +1390,8 @@ pub struct Claim {
 pub struct GoverningStatement {
 	/// The change.
 	pub change: ChangeId,
-	/// The change's author.
-	pub author: VerifyingKey,
+	/// The ID of the change's author's key.
+	pub author: KeyId,
 	/// The change's timestamp.
 	pub timestamp: Timestamp,
 	/// Whether the change counts.
@@ -1422,7 +1425,7 @@ mod tests {
 	/// A governing change's header, for reading what its payload says.
 	struct Governing {
 		id: ChangeId,
-		author: VerifyingKey,
+		author: KeyId,
 		space: SpaceId,
 	}
 
@@ -1430,8 +1433,8 @@ mod tests {
 		fn id(&self) -> ChangeId {
 			self.id
 		}
-		fn author(&self) -> &VerifyingKey {
-			&self.author
+		fn author(&self) -> KeyId {
+			self.author
 		}
 		fn timestamp(&self) -> Timestamp {
 			Timestamp::new(1_000, 0)
@@ -1481,13 +1484,10 @@ mod tests {
 		];
 		let header = Governing {
 			id: ChangeId::from_hash(Hash::of(b"a change")),
-			author: author.verifying_key(),
+			author: author.id(),
 			space,
 		};
 		let fact = Fact::read(&header, &operations);
-		assert_eq!(
-			fact.choices(),
-			&[(*device.verifying_key().as_bytes(), 2, false)]
-		);
+		assert_eq!(fact.choices(), &[(*device.id().as_bytes(), 2, false)]);
 	}
 }
