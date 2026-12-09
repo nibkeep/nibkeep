@@ -2653,6 +2653,12 @@ pub enum CliError {
 		.0.display()
 	)]
 	NoTreeHere(PathBuf),
+	/// `nib clone` given a tree that no space here holds, while a space of the person's has
+	/// not arrived yet, as on a device that joined their library and has not synced since.
+	#[error(
+		"there is no tree {0} here yet: a space of yours has not arrived from your other devices; nib sync brings it once one of them is on the network"
+	)]
+	SpaceNotArrived(String),
 	/// `nib init` given a folder, a message or --yes, to make a tree, where neither that folder
 	/// nor the current one is in a library.
 	#[error(
@@ -3613,13 +3619,18 @@ fn tree_command<E: Environment>(
 			}
 			reading_command(library, cli, folder, environment, output)
 		}
-		Command::Trees(command) => trees::tree_command(
-			library,
-			(folder, command),
-			json,
-			(environment, timings),
-			output,
-		),
+		Command::Trees(command) => {
+			if let trees::TreeCommand::Clone { tree, .. } = command {
+				sync_for_clone(library, cli, tree, environment, output)?;
+			}
+			trees::tree_command(
+				library,
+				(folder, command),
+				json,
+				(environment, timings),
+				output,
+			)
+		}
 		Command::Pull {
 			wait,
 			no_sync,
@@ -3633,6 +3644,44 @@ fn tree_command<E: Environment>(
 		}
 		_ => unreachable!("only the commands of trees come here"),
 	}
+}
+
+/// How long `nib clone` looks for the person's other devices on the network, when it syncs
+/// first: as long as `nib pull` does.
+const CLONE_SYNC_WAIT: Duration = Duration::from_secs(10);
+
+/// Before `nib clone`: where no space here holds the tree, and a space of the person's has
+/// not arrived yet, as on a device that has just joined their library, syncs first, as
+/// `nib pull` does, so that the tree is there to write. A sync that fails is noted; if the
+/// space has still not arrived, says so, rather than that there is no such tree.
+fn sync_for_clone<E: Environment>(
+	library: &mut Library,
+	cli: &Cli,
+	tree: &str,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let not_found = |library: &Library| {
+		matches!(
+			library.locate_tree(tree),
+			Err(NodeError::NoEntity(_) | NodeError::NotATree(_))
+		)
+	};
+	if !not_found(library) || !library.space_waiting()? || library.peers()?.is_empty() {
+		return Ok(());
+	}
+	let synced = if cli.json {
+		sync_command(library, cli, CLONE_SYNC_WAIT, environment, &mut io::sink())
+	} else {
+		sync_command(library, cli, CLONE_SYNC_WAIT, environment, output)
+	};
+	if let Err(error) = synced {
+		environment.note(&format!("the sync failed: {error}"));
+	}
+	if not_found(library) && library.space_waiting()? {
+		return Err(CliError::SpaceNotArrived(tree.to_owned()));
+	}
+	Ok(())
 }
 
 /// How long a pairing code works.

@@ -993,6 +993,62 @@ impl Library {
 		Ok(())
 	}
 
+	/// States, on a replica that asked for the secrets and was not given them yet, its secrets
+	/// encryption key in each space where its key is its own and its record does not say it
+	/// yet, as in a space it took after it asked, or says an older one, as after it lost its
+	/// secrets compartment and asked again: the key it stated in the personal space,
+	/// which needs no unlocking. So the replica it asked gives it the secrets of those spaces
+	/// with the personal space's, in one gift, as the secrets would otherwise settle only
+	/// once this replica had unlocked them and the other had again. It states what
+	/// [`Library::settle_secrets`] would state there, and nothing it would not.
+	pub(crate) fn state_asked_secrets(
+		&mut self,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		if self.secrets_state()? != SecretsState::Asked {
+			return Ok(());
+		}
+		let personal = self.info.personal;
+		let rosters = self.rosters()?;
+		let Some(encryption) = rosters
+			.get(&personal)
+			.and_then(|roster| roster.secrets_encryption_of(self.info.replica))
+			.cloned()
+		else {
+			return Ok(());
+		};
+		let own_key = self.replica.signing.id();
+		for (&space, roster) in &rosters {
+			if space == personal {
+				continue;
+			}
+			// A space this replica left, or that cannot be read now, says nothing.
+			let ended =
+				|| -> Result<bool, NodeError> {
+					let open = self.space(space)?;
+					let log = open.stored.log();
+					Ok(log.is_revoked(&own_key, &open.keys)?
+						|| log.is_removed(&own_key, &open.keys)?)
+				};
+			if !matches!(ended(), Ok(false)) {
+				continue;
+			}
+			let Ok(own) = self.own_record(space) else {
+				continue;
+			};
+			if roster.owner_of(own_key) != Some(own)
+				|| roster.secrets_encryption_of(own) == Some(&encryption)
+			{
+				continue;
+			}
+			let operations = vec![nibkeep_governance::state_secrets_key(own, &encryption, rng)];
+			// A space where this fails says it the next time.
+			let _ = self.commit(space, operations, wall_millis, rng);
+		}
+		Ok(())
+	}
+
 	/// Unlocks the secrets: the secrets keys, after the person has confirmed, which open
 	/// the secret values of the spaces and seal new ones. Lock them again soon, with
 	/// [`Library::lock_secrets`]. Secrets keys that another replica gave this one since are

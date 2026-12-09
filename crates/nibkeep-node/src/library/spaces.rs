@@ -147,6 +147,22 @@ impl Library {
 		Ok(self.kept_space_names()?.remove(&space).flatten())
 	}
 
+	/// Whether a space that this device holds has not arrived yet: it keeps no change, as a
+	/// space another device made, which this one took and has not synced since. Cheaper than
+	/// [`Library::status`], which counts what every space holds.
+	///
+	/// # Errors
+	///
+	/// Returns an error if a space cannot be read.
+	pub fn space_waiting(&self) -> Result<bool, NodeError> {
+		for space in self.spaces.values() {
+			if space.stored.log().kept()? == 0 {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
 	/// Finds a space by its name, in any case, by its ID, or by the start of its ID.
 	///
 	/// # Errors
@@ -597,6 +613,7 @@ impl Library {
 			self.carry_choices(&read, &roster, wall_millis, rng),
 			self.give_space_entries_with(&read, &roster, wall_millis, rng),
 			self.settle_space_names(wall_millis, rng),
+			self.state_asked_secrets(wall_millis, rng),
 		];
 		results.into_iter().collect()
 	}

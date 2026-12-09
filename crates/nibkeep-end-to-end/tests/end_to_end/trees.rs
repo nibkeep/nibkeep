@@ -470,3 +470,118 @@ revision [SHORT_ID]  [TIME]  Ada
 
 "#]]);
 }
+
+/// The passphrase of the secrets on the laptop, in the story of a computer added.
+#[cfg(unix)]
+const LAPTOP_SECRETS: &str = "The secrets of the laptop in tree on a new computer";
+/// The passphrase of the secrets that the new computer asks for, in that story.
+#[cfg(unix)]
+const DESKTOP_SECRETS: &str = "The secrets of the desktop in tree on a new computer";
+
+// It types at a terminal, which the tests give a program only on Unix: there, nib asks for
+// passphrases, and must not where it has nothing to unlock.
+#[cfg(unix)]
+#[test]
+#[ignore = "end-to-end: cargo end-to-end"]
+fn a_new_computer_writes_a_tree_of_another_space_by_its_name_before_it_has_the_secrets() {
+	use crate::common::pairing_alone;
+
+	let test = EndToEnd::new("tree on a new computer");
+	for secret in ["secret-token", LAPTOP_SECRETS, DESKTOP_SECRETS] {
+		test.secret(secret);
+	}
+	let laptop = test.device("laptop");
+	let desktop = test.device("desktop");
+	laptop
+		.nib(&[
+			"init",
+			"--name",
+			"Ada",
+			"--device",
+			"laptop",
+			"--languages",
+			"en",
+		])
+		.ok();
+	server(&test, &[&laptop, &desktop], "proj");
+
+	// The laptop keeps a tree in a space that has the tree's name, with a secret file, which
+	// sets up the library's secrets, and a Git repository.
+	laptop.nib(&["space", "new", "Notes"]).ok();
+	let notes = laptop.library().join("notes");
+	write(&notes, "notes.md", b"# Notes\n");
+	write(&notes, ".env", b"TOKEN=s3ntinel\n");
+	repository(&laptop, &notes.join("proj"), "proj");
+	let mut starting = laptop.start_at_terminal(&[
+		"--space",
+		"Notes",
+		"init",
+		"notes",
+		"--yes",
+		"--message",
+		"Start",
+	]);
+	starting.answer_unseen(
+		"The library's first secret. A passphrase for its secrets, not the library's: ",
+		LAPTOP_SECRETS,
+	);
+	starting.answer_unseen("The passphrase again: ", LAPTOP_SECRETS);
+	starting.finish().ok();
+
+	// The desktop joins, asking for the secrets, which the laptop gives nobody while they
+	// are locked there.
+	let alone = pairing_alone();
+	let mut pairing = laptop.start(&["device", "pair"]);
+	let code = pairing.wait_for(r"\d\d-\d{3}-\d{3}");
+	let mut joining =
+		desktop.start_at_terminal(&["init", "--join", &code, "--device", "desktop", "--secrets"]);
+	joining.answer_unseen(
+		"A passphrase for the secrets on this device, not the library's: ",
+		DESKTOP_SECRETS,
+	);
+	joining.answer_unseen("The passphrase again: ", DESKTOP_SECRETS);
+	joining.finish().ok();
+	pairing.finish().ok();
+	drop(alone);
+
+	// It writes the tree by its name, which the space shares, while the laptop serves: the
+	// space has not arrived, so it syncs first. It asks for no passphrase, as it has no
+	// secrets to unlock, writes the rest, and says where to get the secrets.
+	let on_desktop = desktop.library().join("notes");
+	let serving = laptop.start(&["sync", "--serve"]);
+	let cloning = desktop.start_at_terminal(&[
+		"clone",
+		"notes",
+		on_desktop.to_str().expect("UTF-8"),
+		"--clone",
+	]);
+	let cloned = cloning.finish().ok();
+	let _ = serving.kill();
+	for line in [
+		"Wrote 1 file into ",
+		"sealed    .env: a secret file, not written here",
+		"cloned    proj, from https://example.invalid/proj.git (origin), recorded by laptop",
+		"This device asked for the secrets, and was not given them yet: on nib on laptop, run nib secret give ",
+	] {
+		assert!(cloned.stdout.contains(line), "{cloned}");
+	}
+	assert!(!cloned.stderr.contains("Passphrase"), "{cloned}");
+	assert!(!on_desktop.join(".env").exists());
+
+	// The laptop gives them; the desktop's next pull, with its own passphrase, writes the
+	// secret file, and the copy is the laptop's.
+	let serving = laptop.start(&["sync", "--serve"]);
+	desktop.nib(&["sync"]).ok();
+	let _ = serving.kill();
+	let mut giving = laptop.start_at_terminal(&["secret", "give", "desktop"]);
+	giving.answer_unseen("Passphrase for secrets: ", LAPTOP_SECRETS);
+	giving.finish().ok();
+	let serving = laptop.start(&["sync", "--serve"]);
+	let mut command = desktop.command(&["pull"]);
+	command.current_dir(&on_desktop);
+	let mut pulling = desktop.start_command_at_terminal(command);
+	pulling.answer_unseen("Passphrase for secrets: ", DESKTOP_SECRETS);
+	let pulled = pulling.finish().ok();
+	let _ = serving.kill();
+	assert_eq!(files(&on_desktop), files(&notes), "{pulled}");
+}

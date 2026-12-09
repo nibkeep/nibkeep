@@ -6876,6 +6876,10 @@ pub(crate) fn replicas(
 			.collect();
 		return print_json(&serde_json::Value::Array(listed), output);
 	}
+	// Only a device that holds the secrets gives them.
+	let holds_here = replicas
+		.iter()
+		.any(|replica| replica.this && replica.holds_secrets && !replica.revoked);
 	for replica in replicas {
 		let mut notes = Vec::new();
 		if replica.this {
@@ -6904,8 +6908,18 @@ pub(crate) fn replicas(
 			notes.push("held the secrets".to_owned());
 		} else if replica.holds_secrets && !replica.revoked {
 			notes.push("holds the secrets".to_owned());
+		} else if replica.asks_for_secrets && !replica.revoked && replica.this {
+			notes.push(
+				"asked for the secrets: a device that holds them gives them with nib secret give"
+					.to_owned(),
+			);
+		} else if replica.asks_for_secrets && !replica.revoked && holds_here {
+			notes.push(format!(
+				"asks for the secrets: nib secret give {} gives them",
+				short(replica.id)
+			));
 		} else if replica.asks_for_secrets && !replica.revoked {
-			notes.push("asks for the secrets, see nib secret give".to_owned());
+			notes.push("asks for the secrets".to_owned());
 		}
 		if replica.set_aside > 0 {
 			notes.push(format!(
@@ -7465,6 +7479,51 @@ pub(crate) fn asked_for_secrets(
 		"Asked {} for the secrets. There, run {give}; they arrive with the next sync, and \
 		 this device takes them when its secrets are next unlocked.",
 		replica_text(from)
+	)?;
+	Ok(())
+}
+
+/// Says that this device asked for the secrets and was not given them yet, and how to give
+/// them: on a device that holds them, which names this one by the ID of its replica; or,
+/// where it has not asked, how to ask.
+pub(crate) fn secrets_not_given(
+	replicas: &[Replica],
+	asked: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if !asked {
+		let ask = replicas
+			.iter()
+			.find(|replica| replica.holds_secrets && !replica.this && !replica.revoked)
+			.map_or_else(
+				|| "nib secret ask with the name of a device that holds them".to_owned(),
+				|holder| format!("nib secret ask {}", short(holder.id)),
+			);
+		writeln!(
+			output,
+			"Another device holds the secrets: {ask} asks for them; nib pull writes the secret \
+			 files once they have arrived."
+		)?;
+		return Ok(());
+	}
+	let holders: Vec<String> = replicas
+		.iter()
+		.filter(|replica| replica.holds_secrets && !replica.this && !replica.revoked)
+		.map(replica_text)
+		.collect();
+	let on = if holders.is_empty() {
+		"a device that holds them".to_owned()
+	} else {
+		holders.join(" or ")
+	};
+	let give = replicas.iter().find(|replica| replica.this).map_or_else(
+		|| "nib secret give with this device's name".to_owned(),
+		|own| format!("nib secret give {}", short(own.id)),
+	);
+	writeln!(
+		output,
+		"This device asked for the secrets, and was not given them yet: on {on}, run {give}; \
+		 nib pull writes the secret files once they have arrived."
 	)?;
 	Ok(())
 }

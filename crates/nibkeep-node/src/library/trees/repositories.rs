@@ -919,7 +919,7 @@ impl Library {
 			.collect();
 		let recorded_by = statement
 			.and_then(|statement| self.device_name_of(space, statement))
-			.unwrap_or_else(|| "elsewhere".to_owned());
+			.unwrap_or_else(|| "another device".to_owned());
 		ToClone {
 			entity: recorded.entity,
 			path: recorded.path.clone(),

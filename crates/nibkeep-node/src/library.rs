@@ -818,12 +818,21 @@ impl Library {
 	pub fn status(&self) -> Result<Status, NodeError> {
 		let (user, device) = self.user_and_device()?;
 		let mut spaces = Vec::new();
+		let mut kept_names = None;
 		for (&id, space) in &self.spaces {
-			spaces.push(space.status(
-				id,
-				&self.languages,
-				&self.replica.signing.verifying_key(),
-			)?);
+			let mut status =
+				space.status(id, &self.languages, &self.replica.signing.verifying_key())?;
+			// A space whose own name has not come yet, as on a device that took it and has
+			// not synced it, goes by the name kept for it in the personal space.
+			if status.name.is_none() && id != self.info.personal {
+				if kept_names.is_none() {
+					kept_names = Some(self.kept_space_names()?);
+				}
+				status.name = kept_names
+					.as_ref()
+					.and_then(|kept| kept.get(&id).cloned().flatten());
+			}
+			spaces.push(status);
 		}
 		spaces.sort_by_key(|space| (space.id != self.info.personal, space.id));
 		Ok(Status {

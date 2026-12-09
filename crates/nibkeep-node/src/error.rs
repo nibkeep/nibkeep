@@ -446,7 +446,9 @@ pub enum NodeError {
 	SecretsKeyKept,
 	/// Secrets to ask for on a replica that asked already: another that holds them gives
 	/// them.
-	#[error("this device asked for the secrets, and was not given them yet")]
+	#[error(
+		"this device asked for the secrets, and was not given them yet: nib secret give, on a device that holds them, gives them"
+	)]
 	SecretsAsked,
 	/// Secrets to ask for where no replica holds any yet: the first secret sets them up.
 	#[error("no device has the secrets yet; the first secret saved sets them up")]

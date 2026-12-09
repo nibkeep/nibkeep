@@ -872,6 +872,49 @@ impl Library {
 		Ok(trees)
 	}
 
+	/// Finds a tree in whichever space holds it, or in the space chosen, if one is, by its
+	/// ID, the start of its ID, or its name, in any case, as [`Library::locate`] finds an
+	/// entity, but among trees alone: a space, a Git repository or a file that has the
+	/// tree's name is never taken for it.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NotATree`] if the reference finds only what is no tree,
+	/// [`NodeError::NoEntity`] if it finds nothing, and [`NodeError::Ambiguous`] if several
+	/// trees match, in one space or in several.
+	pub fn locate_tree(&self, reference: &str) -> Result<(SpaceId, EntityId), NodeError> {
+		let spaces = match self.chosen {
+			Some(chosen) => vec![chosen],
+			None => self.spaces(),
+		};
+		let mut found = Vec::new();
+		let mut others = false;
+		for space in spaces {
+			let candidates = match self.find_entity(space, reference) {
+				Ok(entity) => vec![entity],
+				Err(NodeError::Ambiguous { candidates, .. }) => candidates,
+				Err(NodeError::NoEntity(_)) => continue,
+				Err(error) => return Err(error),
+			};
+			for tree in candidates {
+				if !self.own_types(space, tree)?.contains(&TREE) {
+					others = true;
+				} else if !found.contains(&(space, tree)) {
+					found.push((space, tree));
+				}
+			}
+		}
+		match found.as_slice() {
+			[only] => Ok(*only),
+			[] if others => Err(NodeError::NotATree(reference.to_owned())),
+			[] => Err(NodeError::NoEntity(reference.to_owned())),
+			_ => Err(NodeError::Ambiguous {
+				reference: reference.to_owned(),
+				candidates: found.iter().map(|&(_, tree)| tree).collect(),
+			}),
+		}
+	}
+
 	/// The tree whose folder on this device holds `folder`, or is it, if there is one.
 	///
 	/// # Errors
@@ -1685,13 +1728,16 @@ impl Library {
 		statement: nibkeep_base::StatementId,
 	) -> Option<String> {
 		let named = || -> Result<Option<String>, NodeError> {
-			let Some(author) = self.author_of(space, statement)? else {
+			let Some(key) = self.space(space)?.stored.log().author_of(statement)? else {
 				return Ok(None);
 			};
+			// The personal space records the device of every replica of the user's, each
+			// space its own record of the replica, under an ID derived for that space.
 			let personal = self.personal_space();
+			let replica = nibkeep_governance::replica_record(personal, key);
 			let roster = self.space(personal)?.stored.log().state();
 			let device = roster
-				.current(author.replica, &nibkeep_governance::ON_DEVICE)?
+				.current(replica, &nibkeep_governance::ON_DEVICE)?
 				.into_iter()
 				.find_map(|statement| statement.value.as_reference());
 			match device {

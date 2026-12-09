@@ -1723,3 +1723,207 @@ fn update_asks_before_it_moves_a_secret_file_where_another_device_moved_it() {
 	);
 	assert!(here.join("public/env.txt").exists());
 }
+
+#[test]
+fn commands_find_a_tree_by_its_name_among_trees_alone() {
+	let mut test = library("tree named as its space");
+	let top = test.here.clone();
+	test.nib(&["space", "new", "Notes"]).expect("makes");
+	test.here = top.join("notes");
+	write(&test.here, "plan.md", "Plan\n");
+	test.nib(&["--space", "Notes", "init", "--yes", "--message", "Start"])
+		.expect("starts");
+	test.here = top.clone();
+	// The space's own record and the name the personal space keeps for it share the tree's
+	// name, in any case: only the tree is a tree.
+	let log = test.nib(&["log", "--tree", "NOTES"]).expect("finds it");
+	assert!(log.contains("Start"), "{log}");
+	let revision = test.json(&["log", "--tree", "notes"])[0]["revision"]
+		.as_str()
+		.expect("a revision")
+		.to_owned();
+	let picture = top.join("picture");
+	let written = test
+		.nib(&[
+			"clone",
+			"notes",
+			picture.to_str().expect("UTF-8"),
+			"-r",
+			&revision,
+		])
+		.expect("writes");
+	assert!(written.starts_with("Wrote 1 file into"), "{written}");
+	assert_eq!(
+		fs::read_to_string(picture.join("plan.md")).expect("reads"),
+		"Plan\n"
+	);
+	// What is no tree is not taken for one.
+	assert!(matches!(
+		test.nib(&["log", "--tree", "Ada"]),
+		Err(CliError::Node(NodeError::NotATree(_)))
+	));
+	assert!(matches!(
+		test.nib(&["clone", "nowhere"]),
+		Err(CliError::Node(NodeError::NoEntity(_)))
+	));
+}
+
+/// A time after the tests' changes, for pairing and syncing.
+fn later() -> u64 {
+	nibkeep_testkit::millis_at("2026-10-12", 11, 0)
+}
+
+/// A test's library, opened as nib opens it, with the mock keystore.
+fn open(test: &Test) -> nibkeep_node::Library {
+	nibkeep_node::Library::open(&test.here.join(".nib"), &nibkeep_node::Unlocker::Keystore)
+		.expect("opens")
+}
+
+#[test]
+fn a_device_that_asked_for_the_secrets_writes_the_rest_of_a_tree_and_is_told_where_to_get_them() {
+	let mut laptop = library("tree secrets not given laptop");
+	let top = laptop.here.clone();
+	laptop.nib(&["space", "new", "Notes"]).expect("makes");
+	laptop.here = top.join("notes");
+	write(&laptop.here, "plan.md", "Plan\n");
+	write(&laptop.here, ".env", "TOKEN=s3ntinel\n");
+	laptop.passphrases = ["laptop secrets", "laptop secrets"].into();
+	laptop
+		.nib(&["--space", "Notes", "init", "--yes", "--message", "Start"])
+		.expect("starts");
+	laptop.here = top;
+	let laptop_id = laptop.json(&["device", "list"])[0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+
+	// The desk joins and asks for the secrets, as nib init --join --secrets does, before the
+	// space has arrived; the laptop gives nobody the secrets while they are locked there.
+	let mut desk = Test::with_keystore("tree secrets not given desk");
+	crate::common::pair_on_localhost(
+		&mut open(&laptop),
+		&desk.here.join(".nib"),
+		("desk", None),
+		&nibkeep_node::NewProtection::Keystore {
+			service: nibkeep_node::KEYSTORE_SERVICE,
+		},
+		later(),
+		&mut nibkeep_testkit::TestRng::new("pairing the desk"),
+	);
+	desk.passphrases = ["desk secrets", "desk secrets"].into();
+	desk.nib(&["secret", "ask", &laptop_id[..8]]).expect("asks");
+	// The first sync takes the space, the second brings what it holds.
+	crate::common::sync_on_localhost(&desk, &laptop, later);
+	crate::common::sync_on_localhost(&desk, &laptop, later);
+	let desk_id = desk.json(&["device", "list"])[0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let listed = desk.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.contains(
+			"(this one; asked for the secrets: a device that holds them gives them with nib secret give)"
+		),
+		"{listed}"
+	);
+
+	// At a terminal, the clone asks for no passphrase, as the desk holds no secrets yet: it
+	// writes the rest, and says where to give them.
+	desk.answers = Some(std::collections::VecDeque::new());
+	let asked = desk.asked;
+	let notes = desk.here.join("notes");
+	let cloned = desk
+		.nib(&["clone", "notes", notes.to_str().expect("UTF-8")])
+		.expect("writes the rest");
+	assert_eq!(desk.asked, asked, "{cloned}");
+	assert!(cloned.starts_with("Wrote 1 file into"), "{cloned}");
+	assert!(cloned.contains("\nsealed    .env: "), "{cloned}");
+	assert!(
+		cloned.contains(&format!(
+			"This device asked for the secrets, and was not given them yet: on nib on laptop, run nib secret give {}; nib pull writes the secret files once they have arrived.",
+			&desk_id[..8]
+		)),
+		"{cloned}"
+	);
+	assert_eq!(
+		fs::read_to_string(notes.join("plan.md")).expect("reads"),
+		"Plan\n"
+	);
+	assert!(!notes.join(".env").exists());
+	// A pull says so too, and asks nothing.
+	let top = desk.here.clone();
+	desk.here = notes.clone();
+	let pulled = desk.nib(&["pull", "--no-sync"]).expect("updates");
+	assert!(
+		pulled.contains("This device asked for the secrets, and was not given them yet"),
+		"{pulled}"
+	);
+	assert_eq!(desk.asked, asked, "{pulled}");
+	desk.here = top;
+
+	// The laptop gives them, the space's with them, as the desk stated its key there once
+	// the space arrived; the next pull, with the desk's own passphrase, writes the file.
+	crate::common::sync_on_localhost(&desk, &laptop, later);
+	let listed = laptop.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.contains(&format!(
+			"asks for the secrets: nib secret give {} gives them",
+			&desk_id[..8]
+		)),
+		"{listed}"
+	);
+	laptop.passphrases = ["laptop secrets"].into();
+	laptop.nib(&["secret", "give", "desk"]).expect("gives");
+	crate::common::sync_on_localhost(&desk, &laptop, later);
+	desk.here = notes.clone();
+	desk.passphrases = ["desk secrets"].into();
+	let pulled = desk.nib(&["pull", "--no-sync"]).expect("updates");
+	assert_eq!(desk.asked, asked + 1, "{pulled}");
+	assert!(!pulled.contains("not given them yet"), "{pulled}");
+	assert_eq!(
+		fs::read_to_string(notes.join(".env")).expect("reads"),
+		"TOKEN=s3ntinel\n"
+	);
+}
+
+#[test]
+fn a_device_that_never_asked_for_the_secrets_is_told_how_to_ask() {
+	let mut laptop = library("tree secrets never asked laptop");
+	write(&laptop.here, "plan.md", "Plan\n");
+	write(&laptop.here, ".env", "TOKEN=s3ntinel\n");
+	laptop.passphrases = ["laptop secrets", "laptop secrets"].into();
+	laptop
+		.nib(&["init", "--yes", "--message", "Start"])
+		.expect("starts");
+	let laptop_id = laptop.json(&["device", "list"])[0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let mut desk = Test::with_keystore("tree secrets never asked desk");
+	crate::common::pair_on_localhost(
+		&mut open(&laptop),
+		&desk.here.join(".nib"),
+		("desk", None),
+		&nibkeep_node::NewProtection::Keystore {
+			service: nibkeep_node::KEYSTORE_SERVICE,
+		},
+		later(),
+		&mut nibkeep_testkit::TestRng::new("pairing the desk that never asks"),
+	);
+	let notes = desk.here.join("notes");
+	let tree = laptop.json(&["status"])["tree"]
+		.as_str()
+		.expect("the tree's ID")
+		.to_owned();
+	let cloned = desk
+		.nib(&["clone", &tree, notes.to_str().expect("UTF-8")])
+		.expect("writes the rest");
+	assert!(cloned.contains("\nsealed    .env: "), "{cloned}");
+	assert!(
+		cloned.contains(&format!(
+			"Another device holds the secrets: nib secret ask {} asks for them; nib pull writes the secret files once they have arrived.",
+			&laptop_id[..8]
+		)),
+		"{cloned}"
+	);
+}

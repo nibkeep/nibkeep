@@ -14,8 +14,8 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_git::Git;
 use nibkeep_node::{
 	BlameLine, Change, Commit, Committed, DIFF_CONTEXT, FileDiff, Library, NodeError, Resolution,
-	Reverted, ToClone, Tree, TreeChange, TreeClash, TreeConflict, TreeLogEntry, TreePoint,
-	TreeSecrets, TreeStatus, Updated, Written,
+	Reverted, SecretsState, ToClone, Tree, TreeChange, TreeClash, TreeConflict, TreeLogEntry,
+	TreePoint, TreeSecrets, TreeStatus, Updated, Written,
 };
 use serde_json::json;
 
@@ -248,7 +248,9 @@ pub enum TreeCommand {
 	/// By default into a folder named after the tree in the current folder: as it is, which
 	/// becomes this device's copy of it, as on a device that joined the library, with its Git
 	/// repositories cloned once you agree; or with --at or --as-of, into an empty or new
-	/// folder, a picture of the past, which is no copy to commit from.
+	/// folder, a picture of the past, which is no copy to commit from. Where no space here
+	/// holds the tree and one of yours has not arrived yet, as on a device that has just
+	/// joined your library, it syncs first, as nib pull does.
 	///
 	/// A copy goes into a folder that holds files too, and replaces none of them: a file that
 	/// holds the tree's version counts as written, one that holds an older version is brought
@@ -257,7 +259,7 @@ pub enum TreeCommand {
 	/// repositories there stay as they are, and what the tree does not have, the next commit
 	/// takes in, unless a `.nibignore` file leaves it out.
 	Clone {
-		/// The tree, by its name or ID.
+		/// The tree, by its name or ID: a space or anything else of that name is no tree.
 		tree: String,
 		/// The folder.
 		folder: Option<PathBuf>,
@@ -883,7 +885,11 @@ fn update_command<E: Environment>(
 		}
 	}
 	let clones = clone_step(library, tree.id, cloning, json, environment)?;
-	updated_output((&updated, &clones), json, output)
+	updated_output((&updated, &clones), json, output)?;
+	if !json {
+		secrets_not_given_text(library, &updated.sealed, output)?;
+	}
+	Ok(())
 }
 
 /// Unlocks the secrets for a command that needs them, asking for their passphrase, or sets
@@ -902,7 +908,9 @@ fn secrets_for<E: Environment>(
 }
 
 /// Unlocks the secrets, if a person is there to type their passphrase, before a command
-/// writes a tree that holds secret files: without them, it writes the rest.
+/// writes a tree that holds secret files: without them, it writes the rest. A device that
+/// holds no secrets yet, as one that asked for them and was not given them, has none to
+/// unlock, and is not asked.
 fn secrets_if_asked<E: Environment>(
 	library: &mut Library,
 	tree: EntityId,
@@ -912,11 +920,30 @@ fn secrets_if_asked<E: Environment>(
 	if !environment.can_ask()
 		|| library.secrets_unlocked(space)
 		|| library.secrets_protection()?.is_none()
+		|| library.secrets_state()? != SecretsState::Here
 		|| library.tree_secrets(space, tree)?.secret.is_empty()
 	{
 		return Ok(());
 	}
 	crate::unlock_secrets(library, false, environment, timings)
+}
+
+/// Says, where secret files were not written because this device holds no secrets yet, how
+/// to get them: given on a device that holds them, if it asked, or else by asking.
+fn secrets_not_given_text(
+	library: &Library,
+	sealed: &[String],
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if sealed.is_empty() {
+		return Ok(());
+	}
+	let asked = match library.secrets_state()? {
+		SecretsState::Asked => true,
+		SecretsState::Elsewhere => false,
+		SecretsState::Here | SecretsState::NotSetUp => return Ok(()),
+	};
+	crate::output::secrets_not_given(&library.replicas()?, asked, output)
 }
 
 /// Asks, for each ordinary file that a commit made secret, whether to purge its old
@@ -974,7 +1001,7 @@ fn choose_tree_space<E: Environment>(
 		return Ok(());
 	}
 	let space = if let Some(named) = named {
-		Some(library.locate(named)?.0)
+		Some(library.locate_tree(named)?.0)
 	} else {
 		let here = current_dir(environment)?;
 		let mut found = None;
@@ -1215,7 +1242,7 @@ fn clone_command<E: Environment>(
 	else {
 		return Ok(());
 	};
-	let (space, tree) = library.locate(tree)?;
+	let (space, tree) = library.locate_tree(tree)?;
 	secrets_if_asked(library, tree, (environment, timings))?;
 	let folder = match folder {
 		Some(folder) => absolute(folder, environment)?,
@@ -1279,7 +1306,8 @@ fn clone_command<E: Environment>(
 	held_text(&written, output)?;
 	sealed_text(&written.sealed, output)?;
 	clones_text(&clones, output)?;
-	pointer_text(&settled, output)
+	pointer_text(&settled, output)?;
+	secrets_not_given_text(library, &written.sealed, output)
 }
 
 /// What a folder held before a tree was written into it, and what came of it.
@@ -1549,7 +1577,7 @@ fn named_or_here<E: Environment>(
 	environment: &E,
 ) -> Result<(EntityId, Option<PathBuf>), CliError> {
 	if let Some(named) = named {
-		let tree = library.find_entity(library.default_space(), named)?;
+		let (_, tree) = library.locate_tree(named)?;
 		Ok((tree, None))
 	} else {
 		let (tree, root) = tree_here(library, environment).map_err(|error| match error {

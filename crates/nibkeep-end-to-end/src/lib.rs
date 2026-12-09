@@ -760,7 +760,14 @@ impl Device {
 	#[cfg(unix)]
 	#[must_use]
 	pub fn start_at_terminal(&self, arguments: &[&str]) -> Running {
-		let command = self.command(arguments);
+		self.start_command_at_terminal(self.command(arguments))
+	}
+
+	/// Starts a command that [`Device::command`] made, as in another folder, at a terminal of
+	/// its own, as [`Device::start_at_terminal`] does.
+	#[cfg(unix)]
+	#[must_use]
+	pub fn start_command_at_terminal(&self, command: Command) -> Running {
 		let line = self.shared.line(&self.folders, &command);
 		let job = self.shared.jobs.get() + 1;
 		self.shared.jobs.set(job);
