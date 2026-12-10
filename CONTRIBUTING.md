@@ -273,6 +273,15 @@ With `--on`, `bench-record.py` measures on another device, as `scripts/test-on-d
 ANDROID_NDK_HOME=~/Android/android-ndk-r30 python3 scripts/bench-record.py --on android --push
 ```
 
+### Releases
+
+A tag `vX.Y.Z` pushed to GitHub builds `nib` and `nibsync` for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon), and attaches them to that version's release, with `SHA256SUMS` (`.github/workflows/release.yml`). A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit and keeps the archives with the run; with `release`, `ref` names a tag, and the archives go to its release, which is made if there is none:
+
+```sh
+gh workflow run release.yml -f ref=main
+gh workflow run release.yml -f ref=v0.3.0 -f release=true
+```
+
 ## Working on the documentation
 
 The documents in `docs/` read on GitHub as they are, and also as [a book](https://nibkeep.org/nibkeep/), with a sidebar, search, and diagrams, which continuous integration publishes from `main` on every push. To read the book while you write, install [mdBook](https://rust-lang.github.io/mdBook/) and its plugin for diagrams, then let the plugin add its scripts, once:

@@ -1,0 +1,126 @@
+# Builds nib and nibsync for Linux, Windows and macOS when a version is tagged, and attaches
+# them to that version's release with their checksums, so that a computer takes them without
+# building. Started by hand, it builds the tag, branch or commit given and keeps the archives
+# with the run; told to release, it attaches them to the release of the tag given, which
+# mends a release whose run failed. Third-party actions are pinned to commits; the comment
+# names the version.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The tag, branch or commit to build
+        required: true
+        default: main
+      release:
+        description: Attach the archives to the release of the tag given above
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time for each tag, so that two never both make its release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # What is built, and what the archives and the release are named after.
+  REF: ${{ github.event_name == 'push' && github.ref_name || inputs.ref }}
+
+jobs:
+  build:
+    name: nib and nibsync (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu that GitHub runs, so that the programs need no newer glibc.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          # On Windows, the C runtime goes into the programs, which then run without Visual
+          # C++'s redistributable.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked -p nibkeep-cli --target ${{ matrix.target }}
+      - name: Pack
+        shell: bash
+        run: |
+          name="nibkeep-cli-${REF//\//-}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp LICENSE-MIT LICENSE-APACHE README.md "dist/$name/"
+          built="target/${{ matrix.target }}/release"
+          if [[ $RUNNER_OS == Windows ]]; then
+            cp "$built/nib.exe" "$built/nibsync.exe" "dist/$name/"
+            (cd "dist/$name" && 7z a -tzip "../$name.zip" .)
+          else
+            cp "$built/nib" "$built/nibsync" "dist/$name/"
+            tar -czf "dist/$name.tar.gz" -C "dist/$name" .
+          fi
+          rm -r "dist/$name"
+          "$built/nib" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: The release
+    needs: build
+    if: github.event_name == 'push' || inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$REF" > /dev/null 2>&1; then
+            gh release upload "$REF" dist/* --clobber
+            exit 0
+          fi
+          prerelease=()
+          if [[ $REF == *-* ]]; then prerelease=(--prerelease); fi
+          cat > notes.md <<EOF
+          \`nib\` and \`nibsync\`, built from this tag, for Linux (x86_64), Windows (x86_64)
+          and macOS (Apple silicon). Unpack the archive for your computer and put both
+          programs on the PATH. \`SHA256SUMS\` lists the archives' checksums.
+
+          They also install from source:
+
+          \`\`\`sh
+          cargo install --locked --git https://github.com/${{ github.repository }} --tag $REF nibkeep-cli
+          \`\`\`
+          EOF
+          gh release create "$REF" dist/* --verify-tag --title "NibKeep ${REF#v}" \
+            --notes-file notes.md "${prerelease[@]}"

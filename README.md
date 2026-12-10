@@ -30,6 +30,8 @@ It also installs from crates.io, with `nibsync` beside it:
 cargo install --locked nibkeep-cli
 ```
 
+From 0.3.0 on, each version's [release](https://github.com/nibkeep/nibkeep/releases) has both built for Linux, Windows and macOS.
+
 A program of your own takes the engine as one crate, [`nibkeep`](https://docs.rs/nibkeep).
 
 ## Contributing
