@@ -154,13 +154,13 @@ impl Library {
 			}
 			carried.push(of_code);
 		}
-		// The secrets keys that the replicas which hold the secrets were given: a key of
-		// someone's own making, given to a code, opens nothing of theirs.
+		// The secrets keys that the replicas which hold the secrets hold, as the records give
+		// them, also those that one which held its own apart kept: a key of someone's own
+		// making, given to a code, opens nothing of theirs.
 		let held: std::collections::BTreeSet<(u64, nibkeep_base::Hash)> = roster
 			.secrets_holders()
 			.into_iter()
-			.flat_map(|holder| roster.secrets_given_to(holder))
-			.map(|sealed| (sealed.epoch, sealed.hash))
+			.flat_map(|holder| roster.secrets_held_by(holder))
 			.collect();
 		Ok(codes
 			.into_iter()

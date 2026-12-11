@@ -588,8 +588,8 @@ impl Library {
 	/// The replicas of a space, but this one's record `own`, known to hold the secrets: those
 	/// that remain, are no AI agent's, have a secrets encryption key, and that this replica
 	/// gave a secrets key, or that a counting gift to whose key carries a link that a key it
-	/// holds checks, or that it takes the secrets from. A replica that only says it holds the
-	/// secrets, with a key of its own making, is none of these.
+	/// holds checks, or that it takes the secrets from once that one gave it a key. A replica
+	/// that only says it holds the secrets, with a key of its own making, is none of these.
 	fn known_holders(
 		&self,
 		space: SpaceId,
@@ -604,7 +604,12 @@ impl Library {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let own_key = self.replica.signing.id();
-		let asked = roster.secrets_from(own);
+		// Only once it gave this one a key: one that holds its own apart, and asked, gives it
+		// nothing before, as a gift that it could not take, linked with no key it holds, would
+		// count as held from then on.
+		let asked = roster
+			.secrets_from(own)
+			.filter(|_| roster.secrets_given_to(own).next().is_some());
 		let mut holders = Vec::new();
 		'replicas: for (replica, _) in remaining {
 			if replica == own {

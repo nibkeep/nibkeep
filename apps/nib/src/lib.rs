@@ -2009,8 +2009,11 @@ pub enum SecretCommand {
 	/// passphrase of their own, asked for twice, and never the library's. That device gives
 	/// them, with nib secret give; they arrive with the next sync, and this device takes
 	/// them when its secrets are next unlocked. It takes them from that device alone. A
-	/// device that asked already asks another this way, without a passphrase. nib protect
-	/// --secrets moves them to the keystore. With --space naming a shared space, asks
+	/// device that asked already asks another this way, without a passphrase. A device that
+	/// holds secrets set up apart from that device's, as nib device list says, asks after
+	/// the passphrase of its own secrets and keeps them: once it takes that device's, it
+	/// gives its own back, so both hold all of them. nib protect --secrets moves them to the
+	/// keystore. With --space naming a shared space, asks
 	/// another member's device there for that space's secrets, by its name, or its ID as
 	/// nib space show --json shows it; this device's secrets must be set up, and your other
 	/// devices take the space's from it by themselves.
@@ -3137,7 +3140,7 @@ fn run_command<E: Environment>(
 			&[][..],
 			&std::collections::BTreeMap::new(),
 		);
-		return output::status(status, (checks, &[]), &folder, cli.json, output);
+		return output::status(status, (checks, &[], &[]), &folder, cli.json, output);
 	}
 	if let Command::Verify {
 		drive_checked: true,
@@ -5787,7 +5790,7 @@ fn reading_command<E: Environment>(
 			}
 			output::status(
 				(&library.status()?, &checkouts, &thumbnails),
-				(checks, &conflicts),
+				(checks, &conflicts, &secrets_apart(library)?),
 				library_folder,
 				json,
 				output,
@@ -8438,6 +8441,57 @@ fn member_device(
 	}
 }
 
+/// The devices that hold the secrets apart from this one, in the personal space and in each
+/// shared space, for `nib status`.
+fn secrets_apart(library: &Library) -> Result<Vec<output::SecretsApart>, CliError> {
+	let mut apart = Vec::new();
+	let replicas = library.replicas()?;
+	let own = replicas.iter().find(|replica| replica.this);
+	for replica in replicas
+		.iter()
+		.filter(|replica| replica.secrets_apart && !replica.revoked)
+	{
+		apart.push(output::SecretsApart {
+			space: None,
+			record: replica.id,
+			device: output::shown(replica.device_name.as_deref().unwrap_or("a device")),
+			own: own.map(|own| own.id),
+			asked: own.is_some_and(|own| own.secrets_from == Some(replica.id)),
+		});
+	}
+	for space in library.spaces() {
+		if space == library.personal_space() || library.secrets_apart(space)?.is_empty() {
+			continue;
+		}
+		let members = library.members(space)?;
+		let own = members
+			.iter()
+			.flat_map(|member| &member.replicas)
+			.find(|replica| replica.this);
+		let name = library.space_name(space)?;
+		for member in &members {
+			for replica in member
+				.replicas
+				.iter()
+				.filter(|replica| replica.secrets_apart && !replica.revoked)
+			{
+				apart.push(output::SecretsApart {
+					space: Some((space, name.clone())),
+					record: replica.record,
+					device: format!(
+						"{}'s {}",
+						output::shown(member.name.as_deref().unwrap_or("someone")),
+						output::shown(replica.device.as_deref().unwrap_or("device"))
+					),
+					own: own.map(|own| own.record),
+					asked: own.is_some_and(|own| own.secrets_from == Some(replica.record)),
+				});
+			}
+		}
+	}
+	Ok(apart)
+}
+
 /// Runs `nib secret ask` in a shared space: asks another member's device that holds the
 /// space's secrets for them, once this device's secrets are unlocked.
 fn ask_space_command<E: Environment>(
@@ -8483,7 +8537,9 @@ fn give_space_command<E: Environment>(
 
 /// Runs `nib secret ask`: sets up the secrets of this device, which holds none while another
 /// does, with a passphrase of their own, and asks for them from the device named; or, on a
-/// device that asked already, asks another
+/// device that asked already, asks another; or, on a device that holds the secrets apart
+/// from the one named, as two that set them up at the same time do, asks it for its own
+/// once the secrets here are unlocked, keeping these
 /// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
 fn ask_command<E: Environment>(
 	library: &mut Library,
@@ -8493,11 +8549,18 @@ fn ask_command<E: Environment>(
 	timings: &mut Timings,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
-	// The device that holds them: of its replicas, one that does.
-	let Some(from) = library
+	// The device that holds them: of its replicas, one that does, one that holds them apart
+	// from this one first.
+	let holding: Vec<Replica> = library
 		.replicas_named(from)?
 		.into_iter()
-		.find(|replica| replica.holds_secrets && !replica.this && !replica.revoked)
+		.filter(|replica| replica.holds_secrets && !replica.this && !replica.revoked)
+		.collect();
+	let Some(from) = holding
+		.iter()
+		.find(|replica| replica.secrets_apart)
+		.or(holding.first())
+		.cloned()
 	else {
 		return Err(NodeError::WhichDevice(
 			"that device does not hold the secrets, or has not said so yet: unlock its secrets \
@@ -8507,7 +8570,14 @@ fn ask_command<E: Environment>(
 		.into());
 	};
 	let now = environment.now();
-	if library.secrets_state()? == SecretsState::Asked {
+	let apart = from.secrets_apart;
+	if apart {
+		unlock_secrets(library, false, environment, timings)?;
+		let now = environment.now();
+		let asked = library.ask_secrets_apart(from.id, now, environment.rng());
+		library.lock_secrets();
+		asked?;
+	} else if library.secrets_state()? == SecretsState::Asked {
 		library.ask_secrets_from(from.id, now, environment.rng())?;
 	} else {
 		// Before the passphrase is asked for.
@@ -8528,7 +8598,7 @@ fn ask_command<E: Environment>(
 		asked?;
 	}
 	let own = library.replicas()?.into_iter().find(|replica| replica.this);
-	output::asked_for_secrets(own.as_ref(), &from, json, output)
+	output::asked_for_secrets(own.as_ref(), (&from, apart), json, output)
 }
 
 /// Runs `nib secret give`: gives the secrets to the replicas of a device, or one replica,

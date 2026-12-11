@@ -336,6 +336,75 @@ fn removing_a_member_who_held_a_spaces_secrets_gives_it_a_new_secrets_key() {
 }
 
 #[test]
+fn two_admins_who_set_up_a_spaces_secrets_at_once_settle_them_once_one_asks_the_other() {
+	let mut household = Household::new("shared secrets apart", MemberRole::Admin);
+	// Both write a password before either hears of the other's, each setting the space's
+	// secrets up.
+	household
+		.set_password(Device::Laptop, "hunter2")
+		.expect("sets");
+	household
+		.set_password(Device::Bea, "correct horse")
+		.expect("sets");
+	household.sync(Device::Bea, Device::Laptop);
+	assert_eq!(household.passwords(Device::Laptop), ["hunter2"]);
+	assert_eq!(household.passwords(Device::Bea), ["correct horse"]);
+	let (space, laptop, bea) = (
+		household.space,
+		household.record("laptop"),
+		household.record("phone"),
+	);
+	assert_eq!(household.laptop.secrets_apart(space).expect("reads"), [bea]);
+	assert_eq!(household.bea.secrets_apart(space).expect("reads"), [laptop]);
+
+	// Bea asks the laptop, keeping her own; Ada gives them; each then reads both.
+	let at = household.tick();
+	household
+		.bea
+		.ask_for_space_secrets(space, laptop, at, &mut TestRng::new("asking"))
+		.expect("asks");
+	assert!(household.holds_secrets("laptop"));
+	household.sync(Device::Bea, Device::Laptop);
+	assert!(
+		household.holds_secrets("phone"),
+		"Bea's own, while she asks"
+	);
+	let at = household.tick();
+	household
+		.laptop
+		.give_space_secrets(space, bea, at, &mut TestRng::new("giving"))
+		.expect("gives");
+	household.sync(Device::Bea, Device::Laptop);
+	household.sync(Device::Bea, Device::Laptop);
+	let both = ["correct horse", "hunter2"];
+	let mut shown = household.passwords(Device::Bea);
+	shown.sort();
+	assert_eq!(shown, both);
+	let mut shown = household.passwords(Device::Laptop);
+	shown.sort();
+	assert_eq!(shown, both);
+	assert_eq!(
+		household.secrets_keys(Device::Bea),
+		household.secrets_keys(Device::Laptop)
+	);
+	assert_eq!(
+		household.laptop.secrets_apart(space).expect("reads"),
+		Vec::<EntityId>::new()
+	);
+	assert_eq!(
+		household.bea.secrets_apart(space).expect("reads"),
+		Vec::<EntityId>::new()
+	);
+
+	// Ada's desk takes Bea's key too, from the laptop.
+	household.sync(Device::Desk, Device::Laptop);
+	household.sync(Device::Desk, Device::Laptop);
+	let mut shown = household.passwords(Device::Desk);
+	shown.sort();
+	assert_eq!(shown, both);
+}
+
+#[test]
 fn a_code_that_holds_its_persons_secrets_is_given_a_shared_spaces_too() {
 	let mut household = Household::new("a code and a space's secrets", MemberRole::Editor);
 	household

@@ -371,3 +371,103 @@ fn a_device_asks_for_the_secrets_and_another_gives_them() {
 	let listed = laptop.nib(&["device", "list"]).expect("lists");
 	assert!(listed.contains("revoked; held the secrets"), "{listed}");
 }
+
+#[test]
+fn secrets_set_up_on_two_devices_at_once_are_settled_by_asking_and_giving() {
+	let mut laptop = with_login("secrets settled laptop");
+	laptop
+		.nib(&["new", "login", "title=Mail"])
+		.expect("adds the login");
+	let mut desk = Test::with_keystore("secrets settled desk");
+	pair(&laptop, &desk);
+	// Each sets them up before it hears of the other.
+	laptop.answer(&["tr0ub4dor", "tr0ub4dor", "hunter2", "hunter2"]);
+	laptop
+		.nib(&["secret", "set", "Bank", "password"])
+		.expect("sets");
+	desk.answer(&["desk secrets", "desk secrets", "swordfish", "swordfish"]);
+	desk.nib(&["secret", "set", "Mail", "password"])
+		.expect("sets");
+	sync(&desk, &laptop);
+	let laptop_id = laptop.json(&["device", "list"])[0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let desk_id = desk.json(&["device", "list"])[0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let listed = laptop.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.contains(&format!(
+			"holds the secrets apart from this one: nib secret ask {} settles them",
+			&desk_id[..8]
+		)),
+		"{listed}"
+	);
+	assert_eq!(laptop.json(&["device", "list"])[1]["secrets_apart"], true);
+	let status = laptop.nib(&["status"]).expect("says");
+	assert!(
+		status.contains(&format!(
+			"The secrets are held apart on desk ({}), as both set them up: nib secret ask {} \
+			 settles them.",
+			&desk_id[..8],
+			&desk_id[..8]
+		)),
+		"{status}"
+	);
+	assert_eq!(laptop.json(&["status"])["secrets_apart"][0]["asked"], false);
+
+	// The desk asks the laptop after its own passphrase, keeping its own.
+	desk.answer(&["desk secrets"]);
+	let asked = desk.nib(&["secret", "ask", &laptop_id[..8]]).expect("asks");
+	assert!(asked.contains("which it set up apart"), "{asked}");
+	assert!(
+		asked.contains(&format!("nib secret give {}", &desk_id[..8])),
+		"{asked}"
+	);
+	let status = desk.nib(&["status"]).expect("says");
+	assert!(
+		status.contains(&format!(
+			"this device asked it for its own: nib secret give {} there settles them.",
+			&desk_id[..8]
+		)),
+		"{status}"
+	);
+	sync(&desk, &laptop);
+	let listed = laptop.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.contains(&format!(
+			"holds the secrets apart from this one, and asked it for them: nib secret give {} \
+			 settles them",
+			&desk_id[..8]
+		)),
+		"{listed}"
+	);
+	laptop.answer(&["tr0ub4dor"]);
+	let given = laptop.nib(&["secret", "give", "desk"]).expect("gives");
+	assert!(given.contains("Gave the secrets to nib on desk"), "{given}");
+
+	// The desk takes them as it next unlocks its own, and gives its own back, which the
+	// laptop takes as it next unlocks them.
+	sync(&desk, &laptop);
+	desk.answer(&["desk secrets"]);
+	let shown = desk
+		.nib(&["secret", "show", "Bank", "password"])
+		.expect("shows");
+	assert_eq!(shown, "hunter2\n");
+	sync(&desk, &laptop);
+	laptop.answer(&["tr0ub4dor"]);
+	let shown = laptop
+		.nib(&["secret", "show", "Mail", "password"])
+		.expect("shows");
+	assert_eq!(shown, "swordfish\n");
+	// Nothing is apart any more, and the keys each holds now are no conflict.
+	for test in [&mut laptop, &mut desk] {
+		let listed = test.nib(&["device", "list"]).expect("lists");
+		assert!(!listed.contains("apart"), "{listed}");
+		let status = test.nib(&["status"]).expect("says");
+		assert!(!status.contains("apart"), "{status}");
+		assert!(!status.contains("conflict"), "{status}");
+	}
+}

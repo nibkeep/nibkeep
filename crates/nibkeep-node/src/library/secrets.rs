@@ -77,8 +77,8 @@ impl Library {
 	/// Where the library's secrets are: here, asked for, held by another replica, or not set
 	/// up anywhere yet, as the key file on the disk and the personal space's records say. A
 	/// replica with a secrets compartment holds them, unless it asked another replica that
-	/// gave it nothing yet; one whose secrets compartment is gone, whatever its records say,
-	/// can ask for them again.
+	/// gave it nothing yet and holds none of its own apart; one whose secrets compartment is
+	/// gone, whatever its records say, can ask for them again.
 	///
 	/// # Errors
 	///
@@ -87,7 +87,7 @@ impl Library {
 		let own = self.info.replica;
 		let roster = self.roster(self.info.personal)?;
 		if self.secrets_protection()?.is_some() {
-			if roster.secrets_given_to(own).next().is_some() {
+			if roster.secrets_given_to(own).next().is_some() || roster.gave_itself_secrets(own) {
 				return Ok(SecretsState::Here);
 			}
 			return Ok(match roster.secrets_from(own) {
@@ -502,6 +502,109 @@ impl Library {
 		self.commit(personal, vec![operation], wall_millis, rng)
 	}
 
+	/// The replicas of `space` that hold its secrets apart from this one, as two that set them
+	/// up at the same time do, before either hears of the other: each remains there, is no AI
+	/// agent's, and holds secrets keys, as the records give them by number and hash, none of
+	/// which this replica holds. Neither reads what the other sealed until the person settles
+	/// them: one asks the other, with [`Library::ask_secrets_apart`] or
+	/// [`Library::ask_for_space_secrets`], whose person gives them, and the one that asked
+	/// then passes its own back ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+	/// Those that take them from themselves come first, as settling with one of them reaches
+	/// those that took theirs from it. Empty where this replica holds none of the space's
+	/// secrets.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read, or this replica has no record there.
+	pub fn secrets_apart(&self, space: SpaceId) -> Result<Vec<EntityId>, NodeError> {
+		self.secrets_apart_with(space, &self.roster(space)?)
+	}
+
+	/// [`Library::secrets_apart`], with the space's roster, as listing the replicas reads it
+	/// anyway; it reads the key file as the library holds it, not on the disk.
+	pub(super) fn secrets_apart_with(
+		&self,
+		space: SpaceId,
+		roster: &Roster,
+	) -> Result<Vec<EntityId>, NodeError> {
+		if self.key_file.secrets_protection().is_none() {
+			return Ok(Vec::new());
+		}
+		let own = self.own_record(space)?;
+		let mine = roster.secrets_held_by(own);
+		if mine.is_empty() {
+			return Ok(Vec::new());
+		}
+		let remaining: BTreeSet<EntityId> = self
+			.remaining(space, roster, &[])?
+			.into_iter()
+			.map(|(replica, _)| replica)
+			.collect();
+		let open = self.space(space)?;
+		let log = open.stored.log();
+		let mut apart = Vec::new();
+		'holders: for holder in roster.secrets_holders() {
+			if holder == own || !remaining.contains(&holder) {
+				continue;
+			}
+			for key in roster.keys_of(holder) {
+				if log.is_ai_agent(key, &open.keys)? {
+					continue 'holders;
+				}
+			}
+			let theirs = roster.secrets_held_by(holder);
+			if !theirs.is_empty() && theirs.is_disjoint(&mine) {
+				apart.push(holder);
+			}
+		}
+		apart.sort_by_key(|&holder| roster.secrets_from(holder) != Some(holder));
+		Ok(apart)
+	}
+
+	/// Asks `from`, which holds the personal space's secrets apart from this replica, as
+	/// [`Library::secrets_apart`] says, for its secrets, keeping this replica's own: states,
+	/// at the time `wall_millis`, that it takes the secrets from `from`. When the person of
+	/// `from` gives them, this replica takes them as its secrets settle, and gives `from` its
+	/// own, linked with those taken, as it gives every replica it takes the secrets from
+	/// once that one gave it a key; so both hold both, and seal with the same key. The
+	/// secrets must be unlocked: this replica's keys go to `from`, as the person confirmed.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::SecretsLocked`] if this replica's secrets are locked, and
+	/// [`NodeError::SecretsElsewhere`] or [`NodeError::SecretsNowhere`] if it holds none;
+	/// [`NodeError::WhichDevice`] if `from` does not hold them apart from this one;
+	/// [`NodeError::ForeignKey`] if this replica's record lists a key that it did not make;
+	/// and an error if this replica is an AI agent's, or the change cannot be saved.
+	pub fn ask_secrets_apart(
+		&mut self,
+		from: EntityId,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		self.check_not_ai_agent("hold secrets")?;
+		let personal = self.info.personal;
+		if !self.secrets_unlocked(personal) {
+			return Err(match self.secrets_state()? {
+				SecretsState::Here => NodeError::SecretsLocked,
+				SecretsState::NotSetUp => NodeError::SecretsNowhere,
+				SecretsState::Asked | SecretsState::Elsewhere => NodeError::SecretsElsewhere,
+			});
+		}
+		if !self.secrets_apart(personal)?.contains(&from) {
+			return Err(NodeError::WhichDevice(
+				"that device does not hold the secrets apart from this one".to_owned(),
+			));
+		}
+		self.check_own_key()?;
+		let own = self.info.replica;
+		if self.roster(personal)?.secrets_from(own) == Some(from) {
+			return Ok(());
+		}
+		let operation = nibkeep_governance::state_secrets_from(own, from, rng);
+		self.commit(personal, vec![operation], wall_millis, rng)
+	}
+
 	/// After the first sync of a replica that asked for the secrets as it joined: states, at
 	/// the time `wall_millis`, that it takes them from the replica that added it, whose key
 	/// is `sponsor`, with the key of the secrets compartment it made, and takes those given;
@@ -667,18 +770,21 @@ impl Library {
 	/// space's secrets from `from`. When the person of `from` chooses to, it gives them, with
 	/// [`Library::give_space_secrets`], and this replica takes them while its secrets are
 	/// unlocked. This user's own replicas pass a space's secrets on to each other by
-	/// themselves, and need not ask.
+	/// themselves, and need not ask. A replica that holds the space's secrets asks only one
+	/// that holds them apart from it, as [`Library::secrets_apart`] says, keeping its own,
+	/// which it then passes back, as [`Library::ask_secrets_apart`] does in the personal
+	/// space.
 	///
 	/// # Errors
 	///
 	/// Returns [`NodeError::NeverShared`] for a space with no members,
 	/// [`NodeError::SetUpSecretsFirst`] if this replica has no secrets compartment,
 	/// [`NodeError::SecretsLocked`] if it is locked, [`NodeError::SecretsSetUp`] if this
-	/// replica holds the space's secrets, [`NodeError::WhichDevice`] if `from` holds none, as
-	/// the records say, or is this replica or ended there, [`NodeError::Removed`] if this
-	/// replica's member left or was removed, [`NodeError::ForeignKey`] if its record lists a
-	/// key it did not make, and an error if this replica is an AI agent's or the change
-	/// cannot be saved.
+	/// replica holds the space's secrets and `from` does not hold them apart from it,
+	/// [`NodeError::WhichDevice`] if `from` holds none, as the records say, or is this replica
+	/// or ended there, [`NodeError::Removed`] if this replica's member left or was removed,
+	/// [`NodeError::ForeignKey`] if its record lists a key it did not make, and an error if
+	/// this replica is an AI agent's or the change cannot be saved.
 	pub fn ask_for_space_secrets(
 		&mut self,
 		space: SpaceId,
@@ -697,7 +803,7 @@ impl Library {
 			}
 		}
 		let compartment = self.open_compartment()?;
-		if self.secrets_unlocked(space) {
+		if self.secrets_unlocked(space) && !self.secrets_apart(space)?.contains(&from) {
 			return Err(NodeError::SecretsSetUp);
 		}
 		let roster = self.roster(space)?;

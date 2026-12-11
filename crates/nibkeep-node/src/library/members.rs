@@ -90,6 +90,10 @@ pub struct MemberReplica {
 	pub asks_for_secrets: bool,
 	/// The replica that it asked for the space's secrets, if it asked one.
 	pub secrets_from: Option<EntityId>,
+	/// Whether it holds the space's secrets apart from this replica: both hold them, and
+	/// neither holds a key that the other does, as when two admins set them up at the same
+	/// time, until a person settles them.
+	pub secrets_apart: bool,
 }
 
 /// Who asks to join a space, as the admin's device shows them before the person confirms:
@@ -132,6 +136,7 @@ impl Library {
 		let (users, owners) = self.users_and_owners(space)?;
 		let roster = self.roster(space)?;
 		let holders = roster.secrets_holders();
+		let apart = self.secrets_apart_with(space, &roster)?;
 		let mut replicas: BTreeMap<EntityId, Vec<MemberReplica>> = BTreeMap::new();
 		for record in roster.replicas() {
 			let Some(key) = roster.keys_of(record).first().cloned() else {
@@ -156,12 +161,9 @@ impl Library {
 				this: key.id() == own,
 				signing: key,
 				holds_secrets: holders.contains(&record),
-				asks_for_secrets: roster.secrets_encryption_of(record).is_some()
-					&& roster
-						.secrets_from(record)
-						.is_some_and(|from| from != record)
-					&& !holders.contains(&record),
+				asks_for_secrets: roster.asks_for_secrets(record, &holders),
 				secrets_from: roster.secrets_from(record).filter(|from| *from != record),
+				secrets_apart: apart.contains(&record),
 			});
 		}
 		// The groups in it have records of their own there, which no user is.

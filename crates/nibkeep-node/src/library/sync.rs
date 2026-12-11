@@ -80,10 +80,16 @@ pub struct Replica {
 	/// may read the secrets: what revoking it cannot take back. A replica that turned against
 	/// its user can stop holding them, as the records say, by listing a key on its record.
 	pub given_secrets: bool,
-	/// Whether it asked for the secrets, and was not given them yet.
+	/// Whether it asked for the secrets, and was not given them yet: it holds none, or holds
+	/// its own apart.
 	pub asks_for_secrets: bool,
 	/// The replica it takes the secrets from: the one it asked, or itself.
 	pub secrets_from: Option<EntityId>,
+	/// Whether it holds the secrets apart from this replica: both hold them, and neither
+	/// holds a key that the other does, as when the two set them up at the same time, until
+	/// the person settles them
+	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+	pub secrets_apart: bool,
 	/// For another user's replica, a shared space that lists it, with which this replica
 	/// syncs it; `None` for the user's own.
 	pub shared: Option<SpaceId>,
@@ -117,6 +123,7 @@ impl Replica {
 			given_secrets: false,
 			asks_for_secrets: false,
 			secrets_from: None,
+			secrets_apart: false,
 			shared: Some(space),
 			member: member.map(str::to_owned),
 			marks: super::accounts::DeviceMarks::default(),
@@ -160,6 +167,7 @@ impl Library {
 			}
 		}
 		let holders = roster.secrets_holders();
+		let apart = self.secrets_apart_with(self.info.personal, &roster)?;
 		let mut replicas = Vec::new();
 		for id in roster.replicas() {
 			// What the record says only names it: a record without a type, or deleted, or
@@ -193,10 +201,9 @@ impl Library {
 					.sum(),
 				holds_secrets: holders.contains(&id),
 				given_secrets: roster.given_any_secrets(id),
-				asks_for_secrets: roster.secrets_encryption_of(id).is_some()
-					&& roster.secrets_from(id).is_some_and(|from| from != id)
-					&& !holders.contains(&id),
+				asks_for_secrets: roster.asks_for_secrets(id, &holders),
 				secrets_from: roster.secrets_from(id),
+				secrets_apart: apart.contains(&id),
 				shared: None,
 				member: None,
 				marks: device

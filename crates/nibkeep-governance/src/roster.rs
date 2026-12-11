@@ -114,6 +114,10 @@ pub struct Roster {
 	/// that lost its secrets can ask for them again, and no other can say it for it.
 	secrets_encryption: BTreeMap<EntityId, EncryptionKey>,
 	secrets_from: BTreeMap<EntityId, EntityId>,
+	/// The replicas that said, in a counting change signed by their keys of their own, that
+	/// they take the secrets from themselves, as one that sets them up does: in a space with
+	/// members, only an admin's replica.
+	took_from_itself: BTreeSet<EntityId>,
 	/// The secrets keys that statements seal to each replica, whether their changes count or
 	/// not.
 	secrets_given: BTreeMap<EntityId, Vec<SecretsGift>>,
@@ -160,6 +164,9 @@ impl Roster {
 					&& let Some(from) = statement.value.as_reference()
 				{
 					roster.secrets_from.insert(statement.entity, from);
+					if from == statement.entity {
+						roster.took_from_itself.insert(from);
+					}
 				}
 				continue;
 			}
@@ -451,6 +458,64 @@ impl Roster {
 			.map(|gift| &gift.sealed)
 	}
 
+	/// The secrets keys that a counting change signed by a replica's key of its own gives it,
+	/// sealed to its secrets encryption key now, as a replica that set them up gives itself
+	/// the keys it made, or took from a copy or a code: none for a replica that never said,
+	/// in a counting change, that it takes them from itself, so that in a space with members
+	/// only an admin's replica sets them up so.
+	fn given_by_itself(&self, replica: EntityId) -> impl Iterator<Item = &SealedSecretsKey> + '_ {
+		let own = self
+			.own_key
+			.get(&replica)
+			.filter(|_| self.took_from_itself.contains(&replica))
+			.map(VerifyingKey::id);
+		let recipient = self
+			.secrets_encryption_of(replica)
+			.map(crate::secrets_recipient);
+		self.secrets_given
+			.get(&replica)
+			.into_iter()
+			.flatten()
+			.filter(move |gift| {
+				gift.counts && own == Some(gift.author) && Some(gift.sealed.recipient) == recipient
+			})
+			.map(|gift| &gift.sealed)
+	}
+
+	/// Whether a replica gave itself secrets keys, sealed to its secrets encryption key now:
+	/// it set them up, or took them from a copy or a code, and holds them, also while it asks
+	/// another replica for that one's, as one that holds them apart does.
+	#[must_use]
+	pub fn gave_itself_secrets(&self, replica: EntityId) -> bool {
+		self.given_by_itself(replica).next().is_some()
+	}
+
+	/// The secrets keys that the records say a replica holds, by number and hash: those that
+	/// the replica it takes the secrets from gave it, and those it gave itself. Two replicas
+	/// that hold the secrets and share none of these hold them apart, as two that set them up
+	/// at the same time do
+	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+	#[must_use]
+	pub fn secrets_held_by(&self, replica: EntityId) -> BTreeSet<(u64, Hash)> {
+		self.secrets_given_to(replica)
+			.chain(self.given_by_itself(replica))
+			.map(|sealed| (sealed.epoch, sealed.hash))
+			.collect()
+	}
+
+	/// Whether a replica asks another for the secrets, which gave it none yet: it states a
+	/// secrets encryption key and another replica to take them from, and holds none, as
+	/// `holders` says, or holds its own apart. `holders` are those of
+	/// [`Roster::secrets_holders`].
+	#[must_use]
+	pub fn asks_for_secrets(&self, replica: EntityId, holders: &BTreeSet<EntityId>) -> bool {
+		self.secrets_encryption_of(replica).is_some()
+			&& self
+				.secrets_from(replica)
+				.is_some_and(|from| from != replica)
+			&& (!holders.contains(&replica) || self.secrets_given_to(replica).next().is_none())
+	}
+
 	/// Whether any counting change gives a replica a secrets key, by whichever replica, and
 	/// sealed to whichever key.
 	#[must_use]
@@ -498,10 +563,11 @@ impl Roster {
 			.collect()
 	}
 
-	/// The replicas that hold the secrets of the space: those that set them up, taking them
-	/// from themselves, and those that the replica they take them from gave a key to, and
-	/// which that replica reaches thus from one that set them up, so that two replicas that
-	/// say they take them from each other hold nothing
+	/// The replicas that hold the secrets of the space: those that set them up, giving
+	/// themselves the keys, whether they take them from themselves or, holding them apart,
+	/// ask another; and those that the replica they take them from gave a key to, and which
+	/// that replica reaches thus from one that set them up, so that two replicas that say
+	/// they take them from each other, and gave themselves none, hold nothing
 	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#13-sharing)).
 	#[must_use]
 	pub fn secrets_holders(&self) -> BTreeSet<EntityId> {
@@ -511,10 +577,11 @@ impl Roster {
 			.copied()
 			.filter(|&replica| self.secrets_given_to(replica).next().is_some())
 			.collect();
-		let mut holders: BTreeSet<EntityId> = given
-			.iter()
+		let mut holders: BTreeSet<EntityId> = self
+			.secrets_given
+			.keys()
 			.copied()
-			.filter(|&replica| self.secrets_from(replica) == Some(replica))
+			.filter(|&replica| self.gave_itself_secrets(replica))
 			.collect();
 		loop {
 			let reached: Vec<EntityId> = given
@@ -909,6 +976,71 @@ mod tests {
 			(&made_up, hash),
 		);
 		assert_eq!(statements.roster().secrets_holders().len(), 3);
+	}
+
+	#[test]
+	fn a_replica_that_gives_itself_a_key_holds_the_secrets_only_once_it_took_them_from_itself() {
+		let Asking {
+			mut statements,
+			laptop: (laptop, laptop_record),
+			phone,
+			space,
+			asked,
+			..
+		} = phone_asks_the_laptop("a key of its own while asking");
+		let laptops = Key::generate(&mut statements.rng);
+		let hash = nibkeep_crypto::key_hash(&laptops);
+		set_up(
+			&mut statements,
+			(&laptop, laptop_record),
+			space,
+			(&laptops, hash),
+		);
+		// The phone, which asks the laptop, gives itself a key of its own making, as a member
+		// who is no admin may in a space with members; and says, in a change that does not
+		// count, that it takes them from itself, which only an admin's counts there.
+		let phone_key = statements
+			.roster()
+			.own_key_of(phone)
+			.cloned()
+			.expect("its own");
+		let made_up = Key::generate(&mut statements.rng);
+		let made_up_hash = nibkeep_crypto::key_hash(&made_up);
+		gift(
+			&mut statements,
+			&phone_key,
+			((space, phone), &asked),
+			(&made_up, made_up_hash),
+		);
+		statements.state(
+			&phone_key,
+			false,
+			(phone, SECRETS_FROM, Value::Reference(phone)),
+		);
+		let roster = statements.roster();
+		assert!(!roster.gave_itself_secrets(phone));
+		assert_eq!(roster.secrets_held_by(phone), BTreeSet::new());
+		let holders = roster.secrets_holders();
+		assert_eq!(holders, BTreeSet::from([laptop_record]));
+		assert!(roster.asks_for_secrets(phone, &holders));
+		// Once a counting change says so, as one that set them up says, it holds its own,
+		// also as it asks the laptop again, holding them apart.
+		for from in [phone, laptop_record] {
+			statements.state(
+				&phone_key,
+				true,
+				(phone, SECRETS_FROM, Value::Reference(from)),
+			);
+		}
+		let roster = statements.roster();
+		assert!(roster.gave_itself_secrets(phone));
+		assert_eq!(
+			roster.secrets_held_by(phone),
+			BTreeSet::from([(0, made_up_hash)])
+		);
+		let holders = roster.secrets_holders();
+		assert_eq!(holders, BTreeSet::from([laptop_record, phone]));
+		assert!(roster.asks_for_secrets(phone, &holders));
 	}
 
 	#[test]

@@ -992,6 +992,9 @@ where
 		let definition = types.field(&field);
 		let (shown, competing) =
 			state.resolve_values(entity, &field, definition.as_ref(), day, languages)?;
+		// The values of a field that governs the space, as the several secrets keys given to
+		// a replica, the rules of governing read, and no person settles.
+		let competing = competing && !fields::is_governing(&field);
 		let mut values = Vec::new();
 		// The field's forms, read once for all its values, when one of them has several.
 		let groups = if shown.iter().any(|(_, forms)| *forms > 1) {

@@ -93,9 +93,9 @@ pub enum Piece {
 
 impl Library {
 	/// The conflicts of a space on `day`, ordered by entity, field and statement, of entities
-	/// that are not deleted: values
-	/// whose edits clash, values edited apart from their removal, and competing values of
-	/// fields with one value (`docs/spec/model.md`, section 6).
+	/// that are not deleted: values whose edits clash, values edited apart from their removal,
+	/// and competing values of fields with one value, of fields that do not govern the space
+	/// (`docs/spec/model.md`, section 6).
 	///
 	/// # Errors
 	///
@@ -320,10 +320,12 @@ where
 		.collect())
 }
 
-/// Whether a field is one of an entity's own record, which shows no conflict: its types, its
-/// deletion and its merge.
+/// Whether a field shows no conflict: one of an entity's own record, its types, its deletion
+/// and its merge; or one that governs the space, whose values the rules of governing read,
+/// as the several secrets keys given to a replica, and no person settles.
 fn is_own(field: &FieldName) -> bool {
 	[fields::TYPE, fields::DELETED, fields::MERGED_INTO].contains(field)
+		|| fields::is_governing(field)
 }
 
 /// The value of a statement, if this replica holds it.

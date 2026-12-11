@@ -28,7 +28,7 @@ pub(crate) fn status(
 		&[Checkout],
 		&std::collections::BTreeMap<nibkeep_base::SpaceId, nibkeep_node::ThumbnailCounts>,
 	),
-	(checks, conflicts): (Checks<'_>, &[SpaceConflict]),
+	(checks, conflicts, apart): (Checks<'_>, &[SpaceConflict], &[SecretsApart]),
 	folder: &std::path::Path,
 	json: bool,
 	output: &mut dyn Write,
@@ -70,6 +70,7 @@ pub(crate) fn status(
 			"checkouts": checkouts,
 			"checks": checks_json(&checks),
 			"conflicts": conflicts.iter().map(conflict_json).collect::<Vec<_>>(),
+			"secrets_apart": apart.iter().map(apart_json).collect::<Vec<_>>(),
 		});
 		return print_json(&value, output);
 	}
@@ -100,6 +101,9 @@ pub(crate) fn status(
 	}
 	checks_text(&checks, output)?;
 	conflicts_text(conflicts, output)?;
+	for found in apart {
+		writeln!(output, "{}", apart_text(found))?;
+	}
 	if checkouts.is_empty() {
 		return Ok(());
 	}
@@ -153,6 +157,65 @@ fn conflict_json(found: &SpaceConflict) -> serde_json::Value {
 		"removal": conflict.removal,
 		"competing": conflict.competing,
 	})
+}
+
+/// A device that holds the secrets apart from this one, as two that set them up at the same
+/// time do, for `nib status`
+/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+pub(crate) struct SecretsApart {
+	/// The shared space whose secrets they are, with its name; `None` for the personal
+	/// space's.
+	pub(crate) space: Option<(nibkeep_base::SpaceId, Option<String>)>,
+	/// The device's replica.
+	pub(crate) record: EntityId,
+	/// The device, as people read it.
+	pub(crate) device: String,
+	/// This device's replica there, and whether it asked that one for its secrets.
+	pub(crate) own: Option<EntityId>,
+	pub(crate) asked: bool,
+}
+
+/// A device that holds the secrets apart from this one, in JSON.
+fn apart_json(found: &SecretsApart) -> serde_json::Value {
+	json!({
+		"space": found.space.as_ref().map(|(space, _)| space.to_string()),
+		"id": found.record.to_string(),
+		"device": found.device,
+		"asked": found.asked,
+	})
+}
+
+/// Says that a device holds the secrets apart from this one, and how the person settles
+/// them: here, by asking it; or there, once this one asked, by giving them.
+fn apart_text(found: &SecretsApart) -> String {
+	let (whose, option) = match &found.space {
+		None => ("The secrets".to_owned(), String::new()),
+		Some((space, name)) => (
+			format!(
+				"The secrets of {}",
+				shown(name.as_deref().unwrap_or("a shared space"))
+			),
+			format!(" --space {}", &space.to_string()[..8]),
+		),
+	};
+	let held = format!(
+		"{whose} are held apart on {} ({}), as both set them up",
+		found.device,
+		short(found.record)
+	);
+	if found.asked {
+		let own = found
+			.own
+			.map_or_else(|| "with this device's name".to_owned(), short);
+		format!(
+			"{held}; this device asked it for its own: nib{option} secret give {own} there settles them."
+		)
+	} else {
+		format!(
+			"{held}: nib{option} secret ask {} settles them.",
+			short(found.record)
+		)
+	}
 }
 
 /// Prints the conflicts that wait for a person, each with what keeps it open.
@@ -975,6 +1038,7 @@ fn members_json(
 						"this": replica.this,
 						"holds_secrets": replica.holds_secrets,
 						"asks_for_secrets": replica.asks_for_secrets,
+						"secrets_apart": replica.secrets_apart,
 					})).collect::<Vec<_>>(),
 				})
 			})
@@ -1003,7 +1067,9 @@ fn print_members(
 				} else {
 					""
 				};
-				let secrets = if replica.holds_secrets {
+				let secrets = if replica.secrets_apart {
+					", holds the secrets apart from this device"
+				} else if replica.holds_secrets {
 					", holds the secrets"
 				} else if replica.asks_for_secrets {
 					", asks for the secrets"
@@ -6715,6 +6781,7 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"holds_secrets": replica.holds_secrets,
 		"given_secrets": replica.given_secrets,
 		"asks_for_secrets": replica.asks_for_secrets,
+		"secrets_apart": replica.secrets_apart,
 		"shared": replica.shared.map(|space| space.to_string()),
 		"member": replica.member,
 		"role": replica.marks.role.as_str(),
@@ -6915,6 +6982,7 @@ pub(crate) fn replicas(
 	let holds_here = replicas
 		.iter()
 		.any(|replica| replica.this && replica.holds_secrets && !replica.revoked);
+	let own = replicas.iter().find(|replica| replica.this);
 	for replica in replicas {
 		let mut notes = Vec::new();
 		if replica.this {
@@ -6941,6 +7009,8 @@ pub(crate) fn replicas(
 		}
 		if replica.revoked && replica.given_secrets {
 			notes.push("held the secrets".to_owned());
+		} else if replica.secrets_apart && !replica.revoked {
+			notes.push(apart_note(replica, own));
 		} else if replica.holds_secrets && !replica.revoked {
 			notes.push("holds the secrets".to_owned());
 		} else if replica.asks_for_secrets && !replica.revoked && replica.this {
@@ -6981,6 +7051,30 @@ pub(crate) fn replicas(
 		writeln!(output, "{}", at_login_text(state))?;
 	}
 	Ok(())
+}
+
+/// What the list of devices says of one that holds the secrets apart from this one, `own`:
+/// that it does, and how the person settles them, by which device asked which.
+fn apart_note(replica: &Replica, own: Option<&Replica>) -> String {
+	let own_id = own.map(|own| own.id);
+	if own.is_some_and(|own| own.secrets_from == Some(replica.id)) {
+		format!(
+			"holds the secrets apart from this one, which asked it for them: nib secret give {} \
+			 there settles them",
+			own_id.map_or_else(|| "with this device's name".to_owned(), short)
+		)
+	} else if own_id.is_some() && replica.secrets_from == own_id {
+		format!(
+			"holds the secrets apart from this one, and asked it for them: nib secret give {} \
+			 settles them",
+			short(replica.id)
+		)
+	} else {
+		format!(
+			"holds the secrets apart from this one: nib secret ask {} settles them",
+			short(replica.id)
+		)
+	}
 }
 
 /// What the program that holds the sync role recorded, as far as it could be read: itself,
@@ -7515,20 +7609,34 @@ fn revoked_secrets_told(
 }
 
 /// Prints that this device asked for the secrets from `from`, and what to do there: name
-/// this one by the ID of its replica, which needs no quoting.
+/// this one by the ID of its replica, which needs no quoting. `apart` says that the two set
+/// them up apart, and that this one gives its own back once it takes them.
 pub(crate) fn asked_for_secrets(
 	own: Option<&Replica>,
-	from: &Replica,
+	(from, apart): (&Replica, bool),
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		return print_json(&json!({"asked": true, "from": replica_json(from)}), output);
+		return print_json(
+			&json!({"asked": true, "apart": apart, "from": replica_json(from)}),
+			output,
+		);
 	}
 	let give = own.map_or_else(
 		|| "nib secret give with this device's name".to_owned(),
 		|own| format!("nib secret give {}", short(own.id)),
 	);
+	if apart {
+		writeln!(
+			output,
+			"Asked {} for its secrets, which it set up apart from this device's. There, run \
+			 {give}; they arrive with the next sync, and when this device's secrets are next \
+			 unlocked, it takes them and gives its own back, so that both hold all of them.",
+			replica_text(from)
+		)?;
+		return Ok(());
+	}
 	writeln!(
 		output,
 		"Asked {} for the secrets. There, run {give}; they arrive with the next sync, and \
@@ -7645,7 +7753,8 @@ pub(crate) fn gave_secrets(
 }
 
 /// Prints that this device asked `member`'s `device` for the secrets of `space`, and what to
-/// do there.
+/// do there; and, where that device holds them apart from this one, that this one gives its
+/// own back.
 pub(crate) fn asked_for_space_secrets(
 	space: &str,
 	(member, device): (&str, &nibkeep_node::MemberReplica),
@@ -7654,11 +7763,25 @@ pub(crate) fn asked_for_space_secrets(
 ) -> Result<(), CliError> {
 	if json {
 		return print_json(
-			&json!({"asked": {"id": device.record.to_string(), "device_name": device.device, "member": member}, "space": space}),
+			&json!({"asked": {"id": device.record.to_string(), "device_name": device.device, "member": member}, "space": space, "apart": device.secrets_apart}),
 			output,
 		);
 	}
+	let apart = device.secrets_apart;
 	let device = shown(device.device.as_deref().unwrap_or("a device"));
+	if apart {
+		writeln!(
+			output,
+			"Asked {}'s {device} for the secrets of {}, which it set up apart from this \
+			 device's. Once {} gives them there, they reach this device with a sync, and when \
+			 its secrets are next unlocked, it takes them and gives its own back, so that both \
+			 hold all of them.",
+			shown(member),
+			shown(space),
+			shown(member)
+		)?;
+		return Ok(());
+	}
 	writeln!(
 		output,
 		"Asked {}'s {device} for the secrets of {}. Once {} gives them there, they reach this \

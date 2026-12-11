@@ -29,8 +29,8 @@ use crate::common::in_process::{pipes, settle};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
-use nibkeep_crypto::{Key, PassphraseParams, ShortKey, VerifyingKey};
-use nibkeep_governance::RecoveryListing;
+use nibkeep_crypto::{DecryptionKey, Key, PassphraseParams, ShortKey, VerifyingKey};
+use nibkeep_governance::{RecoveryListing, SealedSecretsKey};
 use nibkeep_log::{
 	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
 };
@@ -158,6 +158,14 @@ struct Run {
 	/// Whether the infected device sends each of its revocations of an honest device to
 	/// that device without its payload, drawn apart for the same reason.
 	withholds: TestRng,
+	/// What the infected device says of the secrets, drawn apart for the same reason, with
+	/// the key it says it takes them with
+	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+	secrets: TestRng,
+	secrets_key: DecryptionKey,
+	/// How many secrets keys of its making it gave its own record: an honest device shows
+	/// no more there, as none gives it one.
+	gifts_to_itself: usize,
 	rng: TestRng,
 	/// The laptop, which made the library, and the phone, which it paired.
 	honest: Vec<Device>,
@@ -191,7 +199,7 @@ struct Run {
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 19] = [
+const SITUATIONS: [&str; 20] = [
 	"a forged change counted",
 	"a forged change was set aside",
 	"a forged change was not taken",
@@ -211,6 +219,7 @@ const SITUATIONS: [&str; 19] = [
 	"an honest device refused the infected one",
 	"honest devices synced",
 	"an honest device opened again",
+	"the infected device gave an honest device a secrets key",
 ];
 
 macro_rules! check {
@@ -231,7 +240,7 @@ impl Run {
 		let name = format!("infected simulation {seed}");
 		let mut rng = TestRng::new(&name);
 		let mut laptop = laptop(&name, &mut rng);
-		let phone = paired(&mut laptop, &format!("{name}, phone"), "phone", &mut rng);
+		let mut phone = paired(&mut laptop, &format!("{name}, phone"), "phone", &mut rng);
 		let infected = match infection {
 			Infection::OwnDevice => paired(&mut laptop, &format!("{name}, desk"), "desk", &mut rng),
 			Infection::AiAgent => ai_agent(&mut laptop, &format!("{name}, agent"), &mut rng),
@@ -250,13 +259,31 @@ impl Run {
 					.expect("a replica the laptop paired")
 					.id
 			})
-			.collect();
+			.collect::<Vec<EntityId>>();
+		// The phone asks the laptop for the secrets, which the person never gives, with numbers
+		// drawn apart.
+		phone
+			.ask_for_secrets(
+				records[0],
+				&NewProtection::Passphrase(
+					"phone secrets",
+					PassphraseParams::new(64, 1, 1).expect("valid"),
+				),
+				now() + 60_000,
+				&mut TestRng::new(&format!("{name}, phone asks")),
+			)
+			.expect("asks");
 		let mut run = Self {
 			seed,
 			infection,
 			choices: TestRng::new(&format!("{name}, choices")),
 			marks: TestRng::new(&format!("{name}, marks")),
 			withholds: TestRng::new(&format!("{name}, withholds")),
+			secrets: TestRng::new(&format!("{name}, secrets")),
+			secrets_key: DecryptionKey::generate(&mut TestRng::new(&format!(
+				"{name}, secrets key"
+			))),
+			gifts_to_itself: 0,
 			rng,
 			honest: vec![
 				Device {
@@ -844,6 +871,7 @@ impl Run {
 			self.fate(id, fate);
 		}
 		let name = self.honest[device].name;
+		self.check_secrets_held(device);
 		// Whatever the infected device says on its record, an honest device takes new spaces
 		// as it said itself: it said nothing, so it takes them
 		// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1310-devices-that-choose-their-spaces)).
@@ -897,6 +925,52 @@ impl Run {
 				self.honest[revocation.by].name
 			);
 		}
+	}
+
+	/// Whatever the infected device says of the secrets, an honest device shows the laptop
+	/// taking them from itself and the phone asking the laptop, holding none, as they said
+	/// themselves; and shows no more secrets keys given to the infected device than it gave
+	/// itself, as no honest device gives it one
+	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
+	fn check_secrets_held(&self, device: usize) {
+		let library = &self.honest[device].library;
+		let name = self.honest[device].name;
+		let replicas = library.replicas().expect("lists");
+		let listed = |record: EntityId| {
+			replicas
+				.iter()
+				.find(|replica| replica.id == record)
+				.expect("listed")
+		};
+		let laptop = listed(self.records[0]);
+		check!(
+			self,
+			laptop.holds_secrets && laptop.secrets_from == Some(self.records[0]),
+			"the {name} says that the laptop takes the secrets from {:?}, holding them: {}",
+			laptop.secrets_from,
+			laptop.holds_secrets
+		);
+		let phone = listed(self.records[1]);
+		check!(
+			self,
+			!phone.holds_secrets
+				&& phone.asks_for_secrets
+				&& phone.secrets_from == Some(self.records[0]),
+			"the {name} says that the phone holds the secrets ({}), or asks {:?} for them",
+			phone.holds_secrets,
+			phone.secrets_from
+		);
+		let given = library
+			.entity(self.personal(), self.records[2], this_day())
+			.expect("reads")
+			.map_or(0, |shown| shown.values(&fields::SECRETS_KEY).len());
+		check!(
+			self,
+			given <= self.gifts_to_itself,
+			"the {name} shows {given} secrets keys given to the infected device, which gave \
+			 itself {}",
+			self.gifts_to_itself
+		);
 	}
 
 	/// No search finds a password, nor what the infected device wrote plainly to the field of
@@ -1091,6 +1165,12 @@ impl Run {
 		} else {
 			(name, value)
 		};
+		let (entity, name, value) =
+			if name == fields::ENCRYPTION_KEY || name == field("org.nibkeep.later") {
+				self.secrets_statement(Some((entity, name, value)))
+			} else {
+				(entity, name, value)
+			};
 		let current: Vec<StatementId> = self
 			.infected
 			.entity(personal, entity, this_day())
@@ -1109,6 +1189,78 @@ impl Run {
 			1 | 2 if !current.is_empty() => Operation::replace(statement, current),
 			_ => Operation::assert(statement),
 		}
+	}
+
+	/// What the infected device says of the secrets, drawn from a stream of their own, on
+	/// the record of a replica that the stream draws: its secrets encryption key, the replica
+	/// it takes them from, or a secrets key of its making given to the record, as a device
+	/// that set them up apart from the laptop would give itself one, sealed to the secrets
+	/// encryption key that the record states, if any: in place of `stated`, the statement it
+	/// would make otherwise, three times in four, each as often; else a key half the time.
+	fn secrets_statement(
+		&mut self,
+		stated: Option<(EntityId, FieldName, Value)>,
+	) -> (EntityId, FieldName, Value) {
+		let personal = self.personal();
+		let encryption = self.secrets_key.encryption_key();
+		let draw = self.secrets.try_next_u64().expect("infallible");
+		let index = usize::try_from(draw / 4 % 3).expect("small");
+		let record = self.records[index];
+		match (draw % 4, stated) {
+			(0, Some(stated)) => stated,
+			(1, _) => (
+				record,
+				fields::SECRETS_ENCRYPTION_KEY,
+				Value::Text(nibkeep_governance::encryption_key_text(&encryption)),
+			),
+			(2, _) => {
+				let from = self.records[usize::try_from(draw / 12 % 3).expect("small")];
+				(record, fields::SECRETS_FROM, Value::Reference(from))
+			}
+			_ => {
+				let entity = record;
+				let recipient = self
+					.infected
+					.entity(personal, entity, this_day())
+					.ok()
+					.flatten()
+					.and_then(|shown| {
+						shown
+							.values(&fields::SECRETS_ENCRYPTION_KEY)
+							.iter()
+							.find_map(|shown| {
+								shown
+									.value
+									.as_text()
+									.and_then(nibkeep_governance::encryption_key_of_text)
+							})
+					})
+					.unwrap_or_else(|| encryption.clone());
+				let made_up = Key::generate(&mut self.secrets);
+				let epoch = self.secrets.try_next_u64().expect("infallible");
+				let sealed = SealedSecretsKey::seal(
+					&recipient,
+					personal,
+					entity,
+					(epoch, &made_up, nibkeep_crypto::key_hash(&made_up)),
+					(personal, epoch, &made_up),
+					&mut self.secrets,
+				);
+				if entity == self.records[2] {
+					self.gifts_to_itself += 1;
+				} else if recipient != encryption {
+					self.saw("the infected device gave an honest device a secrets key");
+				}
+				(entity, fields::SECRETS_KEY, Value::Text(sealed.to_text()))
+			}
+		}
+	}
+
+	/// What a forged governing change says of the secrets besides, drawn apart.
+	fn secrets_operation(&mut self) -> Operation {
+		let (entity, name, value) = self.secrets_statement(None);
+		let id = StatementId::random(&mut self.secrets);
+		Operation::assert(Statement::new(id, entity, name, value))
 	}
 
 	/// What a forged change builds on: mostly the latest it knows, sometimes nothing, or a
@@ -1257,13 +1409,14 @@ impl Run {
 		} else {
 			self.forged_purges(&parents, &known)
 		};
-		let operations: Vec<Operation> = if purges.is_empty() || self.chance(20) {
+		let mut operations: Vec<Operation> = if purges.is_empty() || self.chance(20) {
 			(0..=self.below(2))
 				.map(|_| self.forged_operation(governs, &known))
 				.collect()
 		} else {
 			Vec::new()
 		};
+		operations.extend(governs.then(|| self.secrets_operation()));
 		let revokes = self.revoked_in(&operations);
 		let mut draft = Draft::new(
 			parents.iter().copied(),
