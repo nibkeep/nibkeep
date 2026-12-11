@@ -13,8 +13,19 @@ use crate::common::{invite_member, now, sync_in_memory, user_library};
 use nibkeep_base::SpaceId;
 use nibkeep_node::{Library, MemberRole, NodeError};
 use nibkeep_testkit::TestRng;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAY: u64 = 86_400_000;
+
+/// The computer's clock, in milliseconds. What a claim gives now goes by the latest wall clock
+/// time a library was given, the computer's when it opened among them, so the family's days
+/// start from it: from a fixed date, the computer's clock would one day pass them.
+fn computer_clock() -> u64 {
+	let since = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.expect("after 1970");
+	u64::try_from(since.as_millis()).expect("fits")
+}
 
 /// Syncs `a` and `b` back and forth once, at `at`; returns the time after.
 fn sync_once(a: &mut Library, b: &mut Library, at: u64) -> u64 {
@@ -49,7 +60,7 @@ impl Family {
 		let mut ada = user_library("Ada", "laptop", rng);
 		let mut bea = user_library("Bea", "phone", rng);
 		let mut cal = user_library("Cal", "tablet", rng);
-		let mut at = now() + 100_000;
+		let mut at = now().max(computer_clock()) + 100_000;
 		let space = ada.create_space("Family", at, rng).expect("makes it");
 		at += 2_000;
 		invite_member(&mut ada, (space, MemberRole::Editor), &mut bea, at);
