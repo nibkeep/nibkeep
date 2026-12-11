@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
@@ -17,6 +17,7 @@ use nibkeep_time::Timestamp;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
+use crate::damage::{self, Damage};
 use crate::{Mark, StoreError};
 
 /// The application ID that marks a log file: `NIBK`.
@@ -201,6 +202,27 @@ const TAG_CONTEXT: &str = "nibkeep 2026-10 stored changes";
 /// How long to wait for another connection that holds the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many rows the check of a log file reads between two looks at whether to stop.
+const CHECK_STEP: usize = 256;
+
+/// How many times in a row the search for the next row of changes may fail before a repair
+/// gives up the rest ([`Salvage::sequences`]): enough to pass any sequence, as each failure
+/// doubles how far the next search starts.
+const SALVAGE_MISSES: u32 = 64;
+
+/// The tables of what this device alone knows, which no other replica could give back: a
+/// repair takes over what still reads of them.
+const DEVICE_TABLES: [&str; 8] = [
+	"verified_blobs",
+	"accounts",
+	"backup_accounts",
+	"damaged_blobs",
+	"place_checks",
+	"opened",
+	"kept",
+	"waits",
+];
+
 /// What one save writes to the log file, besides what the log writes to it as its history.
 #[derive(Default)]
 pub(crate) struct Writes {
@@ -342,6 +364,8 @@ impl Writes {
 /// checked against its stored ID and the tag this replica stored it with.
 pub struct LogFile {
 	connection: Connection,
+	/// Where it is, by which what this program found damaged in it is noted.
+	path: PathBuf,
 	/// The key that tags the changes this replica stores, so that it knows on reading them
 	/// that it wrote them, and need not check their signatures again.
 	tags: Key,
@@ -378,10 +402,42 @@ impl LogFile {
 			.map_err(database)?;
 		Ok(Self {
 			connection,
+			path: path.to_owned(),
 			tags: storage.derive(TAG_CONTEXT),
 			read: Cell::new(0),
 			wrote: Cell::new(false),
 		})
+	}
+
+	/// Where the file is.
+	pub(crate) fn path(&self) -> &Path {
+		&self.path
+	}
+
+	/// Turns a database error into a store error, as [`database`] does, and notes damage
+	/// that it tells of, for a repair ([`crate::damage`]).
+	fn failed(&self, error: rusqlite::Error) -> StoreError {
+		let error = database(error);
+		if error.is_log_damage() {
+			damage::note(&self.path, Damage::Log);
+		}
+		error
+	}
+
+	/// The error for damage that a read found in the file, noted for a repair.
+	fn damaged(&self, what: impl Into<String>) -> StoreError {
+		damage::note(&self.path, Damage::Log);
+		StoreError::Damaged(what.into())
+	}
+
+	/// What a read gave, with damage that it found noted for a repair.
+	fn noted<T>(&self, read: Result<T, StoreError>) -> Result<T, StoreError> {
+		if let Err(error) = &read
+			&& error.is_log_damage()
+		{
+			damage::note(&self.path, Damage::Log);
+		}
+		read
 	}
 
 	/// Begins a transaction, which holds the database's write lock until it ends, waiting
@@ -393,7 +449,7 @@ impl LogFile {
 		self.wrote.set(false);
 		self.connection
 			.execute_batch("BEGIN IMMEDIATE")
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Begins a transaction as [`LogFile::begin`] does, unless another program holds the
@@ -401,7 +457,7 @@ impl LogFile {
 	pub(crate) fn begin_now(&mut self) -> Result<bool, StoreError> {
 		self.connection
 			.busy_timeout(Duration::ZERO)
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let began = self.begin();
 		if let Err(error) = self.connection.busy_timeout(BUSY_TIMEOUT) {
 			if began.is_ok() {
@@ -419,7 +475,7 @@ impl LogFile {
 	/// A number that changes whenever another connection, of this program or another, commits
 	/// a change to the file, as [`data_version`] reads it.
 	pub(crate) fn data_version(&self) -> Result<i64, StoreError> {
-		data_version(&self.connection).map_err(database)
+		data_version(&self.connection).map_err(|error| self.failed(error))
 	}
 
 	/// Whether the transaction that has begun wrote anything.
@@ -434,12 +490,16 @@ impl LogFile {
 
 	/// Commits the transaction.
 	pub(crate) fn commit(&mut self) -> Result<(), StoreError> {
-		self.connection.execute_batch("COMMIT").map_err(database)
+		self.connection
+			.execute_batch("COMMIT")
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Leaves out what was written since the transaction began, and ends it.
 	pub(crate) fn rollback(&mut self) -> Result<(), StoreError> {
-		self.connection.execute_batch("ROLLBACK").map_err(database)
+		self.connection
+			.execute_batch("ROLLBACK")
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Marks where a change of a batch begins, in the transaction that has begun, so that a
@@ -448,21 +508,21 @@ impl LogFile {
 		self.wrote.set(false);
 		self.connection
 			.execute_batch("SAVEPOINT change")
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Keeps what was written since the savepoint, in the transaction.
 	pub(crate) fn release(&mut self) -> Result<(), StoreError> {
 		self.connection
 			.execute_batch("RELEASE change")
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self) -> Result<(), StoreError> {
 		self.connection
 			.execute_batch("ROLLBACK TO change; RELEASE change")
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Runs a statement that writes, inside a transaction.
@@ -474,7 +534,7 @@ impl LogFile {
 		self.connection
 			.prepare_cached(sql)
 			.and_then(|mut statement| statement.execute(parameters))
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// How many changes were read, and checked against their tags, since the file was
@@ -488,19 +548,7 @@ impl LogFile {
 	/// Reads a change from its columns `change` and `tag`, checked against them and its ID.
 	fn checked(&self, id: &[u8], encoded: &[u8], tag: &[u8]) -> Result<Change, StoreError> {
 		self.read.set(self.read.get() + 1);
-		if !self.tags.verify_tag(encoded, tag) {
-			return Err(StoreError::Damaged(
-				"a stored change was not stored by this device".to_owned(),
-			));
-		}
-		let change: Change = cbor::from_slice(encoded)
-			.map_err(|error| StoreError::Damaged(format!("a stored change: {error}")))?;
-		if change.id().hash().to_multihash() != id {
-			return Err(StoreError::Damaged(
-				"a stored change does not have its ID".to_owned(),
-			));
-		}
-		Ok(change)
+		self.noted(decode_change(&self.tags, id, encoded, tag))
 	}
 
 	/// The wrapped keys stored for a change, known by the bytes of its ID.
@@ -508,17 +556,17 @@ impl LogFile {
 		let mut query = self
 			.connection
 			.prepare_cached("SELECT wrapped_key FROM change_keys WHERE change = ?1")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([change], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut keys = Vec::new();
 		for row in rows {
-			let encoded = row.map_err(database)?;
+			let encoded = row.map_err(|error| self.failed(error))?;
 			keys.push(
-				cbor::from_slice(&encoded).map_err(|error| {
+				self.noted(cbor::from_slice(&encoded).map_err(|error| {
 					StoreError::Damaged(format!("a stored change key: {error}"))
-				})?,
+				}))?,
 			);
 		}
 		Ok(keys)
@@ -533,7 +581,7 @@ impl LogFile {
 				"SELECT id, change, tag, payload FROM changes WHERE status IS NULL
 					ORDER BY sequence",
 			)
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
 				Ok((
@@ -543,13 +591,13 @@ impl LogFile {
 					row.get::<_, Option<Vec<u8>>>(3)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut waiting = Vec::new();
 		for row in rows {
-			let (id, encoded, tag, payload) = row.map_err(database)?;
+			let (id, encoded, tag, payload) = row.map_err(|error| self.failed(error))?;
 			waiting.push(Parcel {
 				change: self.checked(&id, &encoded, &tag)?,
-				payload: payload_from(payload)?,
+				payload: self.noted(payload_from(payload))?,
 				keys: self.keys_of(&id)?,
 			});
 		}
@@ -581,7 +629,7 @@ impl LogFile {
 				|row| row.get(0),
 			)
 			.optional()
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// The latest time of an accepted change, from which the space's clock resumes.
@@ -595,7 +643,7 @@ impl LogFile {
 				|row| Ok((row.get(0)?, row.get(1)?)),
 			)
 			.optional()
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		Ok(latest.map(|(millis, counter)| Timestamp::new(millis.cast_unsigned(), counter)))
 	}
 
@@ -613,7 +661,7 @@ impl LogFile {
 				},
 			)
 			.optional()
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// The wrapped keys.
@@ -621,18 +669,18 @@ impl LogFile {
 		let mut query = self
 			.connection
 			.prepare("SELECT statement, wrapped_key FROM wrapped_keys")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
 				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut keys = Vec::new();
 		for row in rows {
-			let (statement, encoded) = row.map_err(database)?;
+			let (statement, encoded) = row.map_err(|error| self.failed(error))?;
 			let wrapped: WrappedKey = cbor::from_slice(&encoded)
-				.map_err(|error| StoreError::Damaged(format!("a stored key: {error}")))?;
-			keys.push((statement_id(&statement)?, wrapped));
+				.map_err(|error| self.damaged(format!("a stored key: {error}")))?;
+			keys.push((self.noted(statement_id(&statement))?, wrapped));
 		}
 		Ok(keys)
 	}
@@ -642,18 +690,18 @@ impl LogFile {
 		let mut query = self
 			.connection
 			.prepare("SELECT sealed, wrapped_key FROM blob_keys")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
 				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut keys = Vec::new();
 		for row in rows {
-			let (sealed, encoded) = row.map_err(database)?;
+			let (sealed, encoded) = row.map_err(|error| self.failed(error))?;
 			let wrapped: WrappedBlobKey = cbor::from_slice(&encoded)
-				.map_err(|error| StoreError::Damaged(format!("a stored blob key: {error}")))?;
-			keys.push((hash(&sealed)?, wrapped));
+				.map_err(|error| self.damaged(format!("a stored blob key: {error}")))?;
+			keys.push((self.noted(hash(&sealed))?, wrapped));
 		}
 		Ok(keys)
 	}
@@ -668,7 +716,7 @@ impl LogFile {
 				|row| row.get(0),
 			)
 			.optional()
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		Ok(verified.and_then(|verified| u64::try_from(verified).ok()))
 	}
 
@@ -678,16 +726,19 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT sealed, verified FROM verified_blobs")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut checks = BTreeMap::new();
 		for row in rows {
-			let (sealed, verified) = row.map_err(database)?;
-			checks.insert(hash(&sealed)?, u64::try_from(verified).unwrap_or(0));
+			let (sealed, verified) = row.map_err(|error| self.failed(error))?;
+			checks.insert(
+				self.noted(hash(&sealed))?,
+				u64::try_from(verified).unwrap_or(0),
+			);
 		}
 		Ok(checks)
 	}
@@ -698,16 +749,19 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT sealed, found FROM damaged_blobs")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut damaged = BTreeMap::new();
 		for row in rows {
-			let (sealed, found) = row.map_err(database)?;
-			damaged.insert(hash(&sealed)?, u64::try_from(found).unwrap_or(0));
+			let (sealed, found) = row.map_err(|error| self.failed(error))?;
+			damaged.insert(
+				self.noted(hash(&sealed))?,
+				u64::try_from(found).unwrap_or(0),
+			);
 		}
 		Ok(damaged)
 	}
@@ -718,7 +772,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT path, content, checked, held FROM place_checks")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -728,13 +782,13 @@ impl LogFile {
 					row.get::<_, bool>(3)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut checks = Vec::new();
 		for row in rows {
-			let (path, content, checked, held) = row.map_err(database)?;
+			let (path, content, checked, held) = row.map_err(|error| self.failed(error))?;
 			checks.push(PlaceCheck {
 				path,
-				content: hash(&content)?,
+				content: self.noted(hash(&content))?,
 				checked: u64::try_from(checked).unwrap_or(0),
 				held,
 			});
@@ -747,15 +801,15 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT file, opened FROM opened")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut opened = BTreeMap::new();
 		for row in rows {
-			let (file, at) = row.map_err(database)?;
+			let (file, at) = row.map_err(|error| self.failed(error))?;
 			if let Ok(bytes) = <[u8; 16]>::try_from(file.as_slice()) {
 				opened.insert(EntityId::from_bytes(bytes), u64::try_from(at).unwrap_or(0));
 			}
@@ -768,7 +822,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT author, page, issued, id, bytes FROM accounts")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -779,17 +833,17 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(4)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut pages = Vec::new();
 		for row in rows {
-			let (author, page, issued, id, bytes) = row.map_err(database)?;
-			let damaged = || StoreError::Damaged("a stored page of an account".to_owned());
+			let (author, page, issued, id, bytes) = row.map_err(|error| self.failed(error))?;
+			let damaged = || self.damaged("a stored page of an account");
 			pages.push(StoredPage {
 				author: author.try_into().map_err(|_| damaged())?,
 				backup: None,
 				page: u16::try_from(page).map_err(|_| damaged())?,
 				issued: u64::try_from(issued).map_err(|_| damaged())?,
-				id: hash(&id)?,
+				id: self.noted(hash(&id))?,
 				bytes,
 			});
 		}
@@ -802,7 +856,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT author, page, issued, id FROM accounts")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -812,17 +866,17 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(3)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut pages = Vec::new();
 		for row in rows {
-			let (author, page, issued, id) = row.map_err(database)?;
-			let damaged = || StoreError::Damaged("a stored page of an account".to_owned());
+			let (author, page, issued, id) = row.map_err(|error| self.failed(error))?;
+			let damaged = || self.damaged("a stored page of an account");
 			pages.push(StoredPageId {
 				author: author.try_into().map_err(|_| damaged())?,
 				backup: None,
 				page: u16::try_from(page).map_err(|_| damaged())?,
 				issued: u64::try_from(issued).map_err(|_| damaged())?,
-				id: hash(&id)?,
+				id: self.noted(hash(&id))?,
 			});
 		}
 		Ok(pages)
@@ -838,7 +892,7 @@ impl LogFile {
 				|row| row.get(0),
 			)
 			.optional()
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		if own.is_some() {
 			return Ok(own);
 		}
@@ -849,7 +903,7 @@ impl LogFile {
 				|row| row.get(0),
 			)
 			.optional()
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// The pages of the accounts of backups that the log file keeps: the latest of each page
@@ -858,7 +912,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT author, backup, page, issued, id, bytes FROM backup_accounts")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -870,17 +924,18 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(5)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut pages = Vec::new();
 		for row in rows {
-			let (author, backup, page, issued, id, bytes) = row.map_err(database)?;
-			let damaged = || StoreError::Damaged("a stored page of a backup's account".to_owned());
+			let (author, backup, page, issued, id, bytes) =
+				row.map_err(|error| self.failed(error))?;
+			let damaged = || self.damaged("a stored page of a backup's account");
 			pages.push(StoredPage {
 				author: author.try_into().map_err(|_| damaged())?,
 				backup: Some(backup.try_into().map_err(|_| damaged())?),
 				page: u16::try_from(page).map_err(|_| damaged())?,
 				issued: u64::try_from(issued).map_err(|_| damaged())?,
-				id: hash(&id)?,
+				id: self.noted(hash(&id))?,
 				bytes,
 			});
 		}
@@ -893,7 +948,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT author, backup, page, issued, id FROM backup_accounts")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -904,17 +959,17 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(4)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut pages = Vec::new();
 		for row in rows {
-			let (author, backup, page, issued, id) = row.map_err(database)?;
-			let damaged = || StoreError::Damaged("a stored page of a backup's account".to_owned());
+			let (author, backup, page, issued, id) = row.map_err(|error| self.failed(error))?;
+			let damaged = || self.damaged("a stored page of a backup's account");
 			pages.push(StoredPageId {
 				author: author.try_into().map_err(|_| damaged())?,
 				backup: Some(backup.try_into().map_err(|_| damaged())?),
 				page: u16::try_from(page).map_err(|_| damaged())?,
 				issued: u64::try_from(issued).map_err(|_| damaged())?,
-				id: hash(&id)?,
+				id: self.noted(hash(&id))?,
 			});
 		}
 		Ok(pages)
@@ -1149,13 +1204,13 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT since, wait FROM waits ORDER BY since")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut waits = Vec::new();
 		for row in rows {
-			let (since, wait) = row.map_err(database)?;
+			let (since, wait) = row.map_err(|error| self.failed(error))?;
 			waits.push((
 				u64::try_from(since).unwrap_or(0),
 				u64::try_from(wait).unwrap_or(0),
@@ -1170,7 +1225,7 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT kind, id, purge, part, received FROM kept")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| {
 				Ok((
@@ -1181,13 +1236,13 @@ impl LogFile {
 					row.get::<_, i64>(4)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut kept = Vec::new();
 		for row in rows {
-			let (kind, id, purge, part, received) = row.map_err(database)?;
+			let (kind, id, purge, part, received) = row.map_err(|error| self.failed(error))?;
 			kept.push(KeptRow {
-				purge: change_id(&purge)?,
-				part: read_kept(kind, &id, &part)?,
+				purge: self.noted(change_id(&purge))?,
+				part: self.noted(read_kept(kind, &id, &part))?,
 				received: u64::try_from(received).unwrap_or(0),
 			});
 		}
@@ -1199,13 +1254,13 @@ impl LogFile {
 		let mut statement = self
 			.connection
 			.prepare_cached("SELECT id FROM kept WHERE kind = 2")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = statement
 			.query_map([], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut kept = BTreeSet::new();
 		for row in rows {
-			kept.insert(hash(&row.map_err(database)?)?);
+			kept.insert(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
 		}
 		Ok(kept)
 	}
@@ -1215,7 +1270,7 @@ impl LogFile {
 		self.connection
 			.prepare_cached("SELECT 1 FROM kept LIMIT 1")
 			.and_then(|mut statement| statement.exists([]))
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Forgets these kept parts, in the transaction that has begun.
@@ -1251,13 +1306,13 @@ impl LogFile {
 		let mut query = self
 			.connection
 			.prepare("PRAGMA integrity_check")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| row.get::<_, String>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut problems = Vec::new();
 		for row in rows {
-			let row = row.map_err(database)?;
+			let row = row.map_err(|error| self.failed(error))?;
 			if row != "ok" {
 				problems.push(row);
 			}
@@ -1272,8 +1327,177 @@ impl LogFile {
 		let busy: i64 = self
 			.connection
 			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		Ok(busy == 0)
+	}
+
+	/// Reads the whole file and tells what it finds wrong, nothing if it is sound: SQLite's
+	/// own check of the database; each change against its tag and ID, its sealed payload
+	/// against the hash that its header holds, and the columns that its header tells: its
+	/// time, its kind, whether it purges changes, and its depth from its parents'; and every
+	/// stored key, page of an account and part kept from a purge, which must decode. What
+	/// the file derives from the changes, such as their statuses and the heads, is not
+	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
+	/// repair ([`crate::damage`]).
+	pub(crate) fn check(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
+		let mut problems = self
+			.integrity_problems()
+			.unwrap_or_else(|error| vec![error.to_string()]);
+		if stop() {
+			return None;
+		}
+		match self.check_changes(stop) {
+			Ok(Some(found)) => problems.extend(found),
+			Ok(None) => return None,
+			Err(error) => problems.push(damage_text(error)),
+		}
+		let decoded = [
+			self.decodes::<WrappedChangeKey>("SELECT wrapped_key FROM change_keys", "change key"),
+			self.decodes::<WrappedKey>("SELECT wrapped_key FROM wrapped_keys", "key"),
+			self.decodes::<WrappedBlobKey>("SELECT wrapped_key FROM blob_keys", "blob key"),
+			self.kept().map(drop),
+			self.account_pages().map(drop),
+			self.backup_account_pages().map(drop),
+		];
+		problems.extend(decoded.into_iter().filter_map(Result::err).map(damage_text));
+		if !problems.is_empty() {
+			damage::note(&self.path, Damage::Log);
+		}
+		Some(problems)
+	}
+
+	/// Checks every change, as [`LogFile::check`] says.
+	fn check_changes(&self, stop: &dyn Fn() -> bool) -> Result<Option<Vec<String>>, StoreError> {
+		let mut query = self
+			.connection
+			.prepare(
+				"SELECT id, change, tag, payload, depth, status, millis, counter, purging, kind
+					FROM changes ORDER BY sequence",
+			)
+			.map_err(|error| self.failed(error))?;
+		let mut rows = query.query([]).map_err(|error| self.failed(error))?;
+		let mut problems = Vec::new();
+		let mut read = 0_usize;
+		while let Some(row) = rows.next().map_err(|error| self.failed(error))? {
+			read += 1;
+			if read.is_multiple_of(CHECK_STEP) && stop() {
+				return Ok(None);
+			}
+			let columns = (|| -> rusqlite::Result<StoredRow> {
+				Ok(StoredRow {
+					id: row.get(0)?,
+					change: row.get(1)?,
+					tag: row.get(2)?,
+					payload: row.get(3)?,
+					numbers: [
+						row.get(4)?,
+						row.get(5)?,
+						row.get(6)?,
+						row.get(7)?,
+						row.get(8)?,
+						row.get(9)?,
+					],
+				})
+			})();
+			let checked = match columns {
+				Ok(columns) => self.check_row(&columns),
+				Err(error) => Err(format!("a stored change does not read: {error}")),
+			};
+			if let Err(problem) = checked {
+				problems.push(problem);
+			}
+		}
+		Ok(Some(problems))
+	}
+
+	/// Checks a change's row, as [`LogFile::check`] says: what is wrong with it, if anything.
+	fn check_row(&self, row: &StoredRow) -> Result<(), String> {
+		let change =
+			decode_change(&self.tags, &row.id, &row.change, &row.tag).map_err(damage_text)?;
+		let id = change.id();
+		let wrong = |what: &str| format!("the stored change {id}: {what}");
+		if let Some(payload) = &row.payload {
+			match payload_from(Some(payload.clone())) {
+				Ok(Some(payload)) if payload.hash() == *change.payload_hash() => {}
+				Ok(_) => return Err(wrong("its sealed payload is not its own")),
+				Err(error) => return Err(wrong(&damage_text(error))),
+			}
+		}
+		let [depth, status, millis, counter, purging, kind] = row.numbers;
+		let Some(status) = status else {
+			// A change that waits for its parents has none of the columns of an accepted
+			// one.
+			if row.numbers.iter().any(Option::is_some) {
+				return Err(wrong("it waits, but has the columns of an accepted change"));
+			}
+			return Ok(());
+		};
+		status_from(status).map_err(|error| wrong(&damage_text(error)))?;
+		let timestamp = change.timestamp();
+		if millis != Some(timestamp.millis().cast_signed())
+			|| counter != Some(i64::from(timestamp.counter()))
+		{
+			return Err(wrong("its stored time is not its own"));
+		}
+		if purging != Some(i64::from(!change.purges().changes.is_empty())) {
+			return Err(wrong("whether it purges changes is stored wrong"));
+		}
+		if kind != Some(kind_to(change.kind())) {
+			return Err(wrong("its stored kind is not its own"));
+		}
+		let mut deepest = 0_u64;
+		for parent in change.parents() {
+			match History::depth(self, *parent) {
+				Ok(Some(found)) => deepest = deepest.max(found),
+				Ok(None) => return Err(wrong("a parent of it is missing")),
+				Err(error) => return Err(wrong(&damage_text(error))),
+			}
+		}
+		if depth != i64::try_from(deepest + 1).ok() {
+			return Err(wrong("its stored depth does not follow from its parents'"));
+		}
+		Ok(())
+	}
+
+	/// Reads the column that a query gives, and tells whether each of its values decodes as
+	/// a `T`, the `what` that it holds.
+	fn decodes<T: FromCbor>(&self, sql: &str, what: &str) -> Result<(), StoreError> {
+		let mut query = self
+			.connection
+			.prepare(sql)
+			.map_err(|error| self.failed(error))?;
+		let mut rows = query.query([]).map_err(|error| self.failed(error))?;
+		while let Some(row) = rows.next().map_err(|error| self.failed(error))? {
+			let encoded: Vec<u8> = row.get(0).map_err(|error| self.failed(error))?;
+			cbor::from_slice::<T>(&encoded)
+				.map_err(|error| self.damaged(format!("a stored {what}: {error}")))?;
+		}
+		Ok(())
+	}
+
+	/// Takes in the rows of what this device alone knows, as a repair read them from the
+	/// damaged file ([`Salvage::device_rows`]), in a transaction of its own: a row that does
+	/// not go in is left out, and the others go in all the same.
+	pub(crate) fn take_device_rows(
+		&mut self,
+		rows: &[(&str, Vec<Vec<rusqlite::types::Value>>)],
+	) -> Result<(), StoreError> {
+		self.begin()?;
+		for (table, rows) in rows {
+			let Some(first) = rows.first() else {
+				continue;
+			};
+			let marks = vec!["?"; first.len()].join(", ");
+			let sql = format!("INSERT OR IGNORE INTO {table} VALUES ({marks})");
+			for row in rows {
+				self.savepoint()?;
+				match self.write(&sql, rusqlite::params_from_iter(row.iter())) {
+					Ok(_) => self.release()?,
+					Err(_) => self.rollback_to_savepoint()?,
+				}
+			}
+		}
+		self.commit()
 	}
 
 	/// The changes that a query of their IDs finds.
@@ -1282,13 +1506,16 @@ impl LogFile {
 		sql: &str,
 		parameters: impl rusqlite::Params,
 	) -> Result<Vec<ChangeId>, StoreError> {
-		let mut query = self.connection.prepare_cached(sql).map_err(database)?;
+		let mut query = self
+			.connection
+			.prepare_cached(sql)
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map(parameters, |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut ids = Vec::new();
 		for row in rows {
-			ids.push(change_id(&row.map_err(database)?)?);
+			ids.push(self.noted(change_id(&row.map_err(|error| self.failed(error))?))?);
 		}
 		Ok(ids)
 	}
@@ -1298,7 +1525,7 @@ impl LogFile {
 		self.connection
 			.prepare_cached(sql)
 			.and_then(|mut statement| statement.exists([parameter]))
-			.map_err(database)
+			.map_err(|error| self.failed(error))
 	}
 
 	/// Moves a change's row to the end of the file.
@@ -1335,17 +1562,16 @@ impl History for LogFile {
 					})
 					.optional()
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let Some((encoded, tag, payload, depth, status)) = row else {
 			return Ok(None);
 		};
 		Ok(Some(Cow::Owned(Accepted {
 			change: self.checked(&id, &encoded, &tag)?,
-			depth: u64::try_from(depth)
-				.map_err(|_| StoreError::Damaged("a stored depth is negative".to_owned()))?,
-			payload: payload_from(payload)?,
+			depth: u64::try_from(depth).map_err(|_| self.damaged("a stored depth is negative"))?,
+			payload: self.noted(payload_from(payload))?,
 			keys: self.keys_of(&id)?,
-			status: status_from(status)?,
+			status: self.noted(status_from(status))?,
 		})))
 	}
 
@@ -1361,7 +1587,7 @@ impl History for LogFile {
 					})
 					.optional()
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		row.map(|(encoded, tag)| Ok(Cow::Owned(self.checked(&id, &encoded, &tag)?)))
 			.transpose()
 	}
@@ -1375,7 +1601,7 @@ impl History for LogFile {
 					.query_row([id.hash().to_multihash()], |row| row.get(0))
 					.optional()
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		status.map(status_from).transpose()
 	}
 
@@ -1388,11 +1614,10 @@ impl History for LogFile {
 					.query_row([id.hash().to_multihash()], |row| row.get(0))
 					.optional()
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		depth
 			.map(|depth| {
-				u64::try_from(depth)
-					.map_err(|_| StoreError::Damaged("a stored depth is negative".to_owned()))
+				u64::try_from(depth).map_err(|_| self.damaged("a stored depth is negative"))
 			})
 			.transpose()
 	}
@@ -1420,7 +1645,7 @@ impl History for LogFile {
 					EXISTS (SELECT 1 FROM change_keys WHERE change_keys.change = changes.id)
 				FROM changes WHERE status IS NOT NULL ORDER BY id",
 			)
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
 				Ok((
@@ -1431,16 +1656,15 @@ impl History for LogFile {
 					row.get::<_, bool>(4)?,
 				))
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut summaries = Vec::new();
 		for row in rows {
-			let (id, millis, depth, payload, key) = row.map_err(database)?;
+			let (id, millis, depth, payload, key) = row.map_err(|error| self.failed(error))?;
 			let number = |value: i64| {
-				u64::try_from(value)
-					.map_err(|_| StoreError::Damaged("a stored change's numbers".to_owned()))
+				u64::try_from(value).map_err(|_| self.damaged("a stored change's numbers"))
 			};
 			summaries.push(Summary {
-				id: change_id(&id)?,
+				id: self.noted(change_id(&id))?,
 				millis: number(millis)?,
 				depth: number(depth)?,
 				complete: payload && key,
@@ -1457,8 +1681,8 @@ impl History for LogFile {
 				[],
 				|row| row.get(0),
 			)
-			.map_err(database)?;
-		usize::try_from(count).map_err(|_| StoreError::Damaged("a count".to_owned()))
+			.map_err(|error| self.failed(error))?;
+		usize::try_from(count).map_err(|_| self.damaged("a count"))
 	}
 
 	fn heads(&self) -> Result<BTreeSet<ChangeId>, StoreError> {
@@ -1508,7 +1732,7 @@ impl History for LogFile {
 					.query_row([statement.as_bytes().as_slice()], |row| row.get(0))
 					.optional()
 			})
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		holder.map(|holder| change_id(&holder)).transpose()
 	}
 
@@ -1516,13 +1740,13 @@ impl History for LogFile {
 		let mut query = self
 			.connection
 			.prepare_cached("SELECT statement FROM holders ORDER BY statement")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut sealed = Vec::new();
 		for row in rows {
-			sealed.push(statement_id(&row.map_err(database)?)?);
+			sealed.push(self.noted(statement_id(&row.map_err(|error| self.failed(error))?))?);
 		}
 		Ok(sealed)
 	}
@@ -1553,13 +1777,13 @@ impl History for LogFile {
 		let mut query = self
 			.connection
 			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([PURGED_STATEMENT], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut statements = Vec::new();
 		for row in rows {
-			statements.push(statement_id(&row.map_err(database)?)?);
+			statements.push(self.noted(statement_id(&row.map_err(|error| self.failed(error))?))?);
 		}
 		Ok(statements)
 	}
@@ -1568,13 +1792,13 @@ impl History for LogFile {
 		let mut query = self
 			.connection
 			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([PURGED_BLOB], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(database)?;
+			.map_err(|error| self.failed(error))?;
 		let mut blobs = Vec::new();
 		for row in rows {
-			blobs.push(hash(&row.map_err(database)?)?);
+			blobs.push(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
 		}
 		Ok(blobs)
 	}
@@ -1742,6 +1966,240 @@ pub(crate) fn payload_from(payload: Option<Vec<u8>>) -> Result<Option<SealedPayl
 		.map(|payload| cbor::from_slice(&payload))
 		.transpose()
 		.map_err(|error| StoreError::Damaged(format!("a stored payload: {error}")))
+}
+
+/// Reads a change from its columns `change` and `tag`, checked against them and its ID, with
+/// `tags`, the key that tags the changes that the replica stores.
+fn decode_change(tags: &Key, id: &[u8], encoded: &[u8], tag: &[u8]) -> Result<Change, StoreError> {
+	if !tags.verify_tag(encoded, tag) {
+		return Err(StoreError::Damaged(
+			"a stored change was not stored by this device".to_owned(),
+		));
+	}
+	let change: Change = cbor::from_slice(encoded)
+		.map_err(|error| StoreError::Damaged(format!("a stored change: {error}")))?;
+	if change.id().hash().to_multihash() != id {
+		return Err(StoreError::Damaged(
+			"a stored change does not have its ID".to_owned(),
+		));
+	}
+	Ok(change)
+}
+
+/// What damage an error tells of, without the words that say it is damage, for a list of
+/// what the check of a log file found wrong.
+fn damage_text(error: StoreError) -> String {
+	match error {
+		StoreError::Damaged(what) => what,
+		error => error.to_string(),
+	}
+}
+
+/// A change's row, as the check of a log file reads it: its ID, change, tag and sealed
+/// payload, and its depth, status, time's milliseconds and counter, whether it purges, and
+/// its kind.
+struct StoredRow {
+	id: Vec<u8>,
+	change: Vec<u8>,
+	tag: Vec<u8>,
+	payload: Option<Vec<u8>>,
+	numbers: [Option<i64>; 6],
+}
+
+/// What still reads of a damaged log file, read through a connection of its own, which only
+/// reads, for a repair ([`crate::StoredLog::repair`]): each row of a change is read alone, by
+/// its sequence, so that damage in one part of the file leaves the others readable.
+pub(crate) struct Salvage {
+	connection: Connection,
+}
+
+impl Salvage {
+	/// Opens the log file at `path` without checking that it is a log file. Opening may move
+	/// what its write-ahead log holds into it, as [`Salvage::empty_wal`] does before it is
+	/// replaced.
+	pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+		let connection = Connection::open_with_flags(
+			path,
+			rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+		)
+		.map_err(database)?;
+		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
+		Ok(Self { connection })
+	}
+
+	/// The sequences of the rows of changes, in the order that the file says their changes
+	/// were made in, those that wait for their parents last, so that parents come before
+	/// their children, unless the file is wrong there too. Each row is found as the first
+	/// after the one before. Where that search fails, it goes on from further along, twice
+	/// as far each time, and gives up after [`SALVAGE_MISSES`] failures in a row: the rows
+	/// it passes over come again from other replicas, and no damaged sequence, however
+	/// large, keeps it going.
+	pub(crate) fn sequences(&self) -> Vec<i64> {
+		let mut found: Vec<(bool, i64, i64, i64)> = Vec::new();
+		let Ok(mut query) = self.connection.prepare(
+			"SELECT sequence, millis, counter FROM changes WHERE sequence > ?1
+				ORDER BY sequence LIMIT 1",
+		) else {
+			return Vec::new();
+		};
+		let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(bool, i64, i64, i64)> {
+			let millis: Option<i64> = row.get(1)?;
+			Ok((
+				millis.is_none(),
+				millis.unwrap_or(0),
+				row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+				row.get(0)?,
+			))
+		};
+		let mut after = 0_i64;
+		let mut misses = 0;
+		while misses < SALVAGE_MISSES {
+			match query.query_row([after], read).optional() {
+				// A row whose sequence is not past the last ends it, as it would loop.
+				Ok(Some(row)) if row.3 > after => {
+					after = row.3;
+					misses = 0;
+					found.push(row);
+				}
+				Ok(_) => break,
+				Err(_) => {
+					let Some(next) = after.checked_add(1_i64 << misses.min(62)) else {
+						break;
+					};
+					after = next;
+					misses += 1;
+				}
+			}
+		}
+		found.sort_unstable();
+		found
+			.into_iter()
+			.map(|(_, _, _, sequence)| sequence)
+			.collect()
+	}
+
+	/// The change in the row with this sequence, with its sealed payload and wrapped keys as
+	/// far as they read, if it decodes. Neither its tag nor its ID need check out, as the
+	/// repair takes it in again as a sync takes in a change from another replica, checking
+	/// all of it: one whose tag alone was damaged is taken in again.
+	pub(crate) fn change(&self, sequence: i64) -> Option<Parcel> {
+		let (id, encoded, payload) = self
+			.connection
+			.prepare_cached("SELECT id, change, payload FROM changes WHERE sequence = ?1")
+			.and_then(|mut query| {
+				query.query_row([sequence], |row| {
+					Ok((
+						row.get::<_, Vec<u8>>(0)?,
+						row.get::<_, Vec<u8>>(1)?,
+						row.get::<_, Option<Vec<u8>>>(2)?,
+					))
+				})
+			})
+			.ok()?;
+		let change: Change = cbor::from_slice(&encoded).ok()?;
+		// Its keys are stored by its ID, which the column may have lost.
+		let id = if change.id().hash().to_multihash() == id {
+			id
+		} else {
+			change.id().hash().to_multihash()
+		};
+		// A payload that does not read, or is not its change's, comes again from another
+		// replica.
+		let payload = payload_from(payload)
+			.ok()
+			.flatten()
+			.filter(|payload| payload.hash() == *change.payload_hash());
+		let keys = self
+			.decoded::<WrappedChangeKey>(
+				"SELECT wrapped_key FROM change_keys WHERE change = ?1",
+				&id,
+			)
+			.into_iter()
+			.map(|(_, key)| key)
+			.collect();
+		Some(Parcel {
+			change,
+			payload,
+			keys,
+		})
+	}
+
+	/// The wrapped keys of secret statements that read.
+	pub(crate) fn wrapped_keys(&self) -> Vec<(StatementId, WrappedKey)> {
+		self.decoded::<WrappedKey>("SELECT wrapped_key, statement FROM wrapped_keys", &[])
+			.into_iter()
+			.filter_map(|(statement, key)| Some((statement_id(&statement?).ok()?, key)))
+			.collect()
+	}
+
+	/// The wrapped keys of sealed blobs that read.
+	pub(crate) fn blob_keys(&self) -> Vec<(Hash, WrappedBlobKey)> {
+		self.decoded::<WrappedBlobKey>("SELECT wrapped_key, sealed FROM blob_keys", &[])
+			.into_iter()
+			.filter_map(|(sealed, key)| Some((hash(&sealed?).ok()?, key)))
+			.collect()
+	}
+
+	/// The values of the first column that a query gives that decode as a `T`, with its
+	/// second column, if it has one: with `parameter` for its parameter, unless that is
+	/// empty. It reads in order up to the first row that fails.
+	fn decoded<T: FromCbor>(&self, sql: &str, parameter: &[u8]) -> Vec<(Option<Vec<u8>>, T)> {
+		let Ok(mut query) = self.connection.prepare(sql) else {
+			return Vec::new();
+		};
+		let columns = query.column_count();
+		let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Vec<u8>, Option<Vec<u8>>)> {
+			Ok((
+				row.get(0)?,
+				if columns > 1 { Some(row.get(1)?) } else { None },
+			))
+		};
+		let rows = if parameter.is_empty() {
+			query.query_map([], read)
+		} else {
+			query.query_map([parameter], read)
+		};
+		let Ok(rows) = rows else {
+			return Vec::new();
+		};
+		rows.map_while(Result::ok)
+			.filter_map(|(encoded, other)| Some((other, cbor::from_slice(&encoded).ok()?)))
+			.collect()
+	}
+
+	/// The rows of what this device alone knows that read, table by table, each read in
+	/// order up to the first that fails.
+	pub(crate) fn device_rows(&self) -> Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)> {
+		DEVICE_TABLES
+			.iter()
+			.map(|&table| (table, self.rows_of(table)))
+			.collect()
+	}
+
+	/// The rows of a table that read, in order up to the first that fails.
+	fn rows_of(&self, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+		let Ok(mut query) = self.connection.prepare(&format!("SELECT * FROM {table}")) else {
+			return Vec::new();
+		};
+		let columns = query.column_count();
+		query
+			.query_map([], |row| {
+				(0..columns)
+					.map(|column| row.get::<_, rusqlite::types::Value>(column))
+					.collect::<rusqlite::Result<Vec<_>>>()
+			})
+			.map_or_else(|_| Vec::new(), |rows| rows.map_while(Result::ok).collect())
+	}
+
+	/// Moves what the write-ahead log holds into the database file, and empties it, before
+	/// the file is replaced: whether it did.
+	pub(crate) fn empty_wal(&self) -> bool {
+		self.connection
+			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+				row.get::<_, i64>(0)
+			})
+			.is_ok_and(|busy| busy == 0)
+	}
 }
 
 /// A change's ID from its bytes, a multihash.

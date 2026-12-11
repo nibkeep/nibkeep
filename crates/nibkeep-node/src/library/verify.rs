@@ -1,4 +1,5 @@
-//! Checking a library: its log files and its blobs, and the files kept where they are.
+//! Checking a library: its log files, state files and blobs, and the files kept where they
+//! are; and repairing a damaged log file or state file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -7,9 +8,10 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_log::ChangeId;
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
-use nibkeep_store::{SealedCheck, StoreError, StoredLog};
+use nibkeep_store::{Damage, SealedCheck, StoreError, StoredLog, found_damaged, log_path};
 
 use super::export::blake3_of;
+use super::repair::Repair;
 use super::{Library, policies};
 use crate::NodeError;
 
@@ -45,13 +47,18 @@ pub struct SpaceReport {
 	pub changed: Vec<PathBuf>,
 	/// What is wrong, if anything.
 	pub problems: Vec<Problem>,
+	/// What a repair of its log file or state file, found damaged, made good, if one ran and
+	/// succeeded.
+	pub repaired: Option<Repair>,
 }
 
 /// Something wrong with a space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Problem {
-	/// SQLite's check of the log file found it damaged, or could not run.
+	/// The check of the log file found it damaged, or could not run: SQLite's own check, or
+	/// the check of a change against its tag, ID and sealed payload, and of the columns that
+	/// its header tells, or of a stored key that does not decode.
 	Database(String),
 	/// A stored change's signature is not valid: the log file was damaged or tampered
 	/// with. Opening the library trusts the signatures checked when changes arrived.
@@ -78,6 +85,14 @@ pub enum Problem {
 	UnknownFile(PathBuf),
 	/// A check could not be finished, as the error says.
 	Unchecked(String),
+	/// SQLite's check of the state file, which authenticates every page, found it damaged,
+	/// or could not run. The state file holds only what is derived from the log file.
+	StateFile(String),
+	/// The log file or the state file is damaged, but another program has the space open,
+	/// and only one that has it alone repairs it.
+	RepairWaits,
+	/// The log file or the state file is damaged, and repairing it failed, as the error says.
+	NotRepaired(String),
 }
 
 impl Report {
@@ -95,10 +110,14 @@ impl Report {
 }
 
 impl Library {
-	/// Checks the library: SQLite's check of every log file, the signature of every
-	/// change, and every blob that the replica can read, read in full against its content
-	/// hash. The rest of every change was checked again, and bad stored keys removed, when
-	/// the library was opened; the report names the keys removed. Blobs found intact are
+	/// Checks the library: every log file in full, as
+	/// [`StoredLog::check_log_file`] says, the signature of every change, every state file,
+	/// as [`StoredLog::check_state_file`] says, and every blob that the replica can read,
+	/// read in full against its content hash. The rest of every change was checked again,
+	/// and bad stored keys removed, when the library was opened; the report names the keys
+	/// removed. A damaged log file or state file is repaired, if this program has the space
+	/// alone ([`Library::repair_space`]); what a repair of a log file lost, the next sync
+	/// brings again from other replicas. Blobs found intact are
 	/// recorded as checked at `wall_millis`; a damaged copy is moved aside, so that a sync
 	/// brings it again, as the regular check does ([technical design: checking and repair]).
 	/// Files that this device keeps where they were found are read there and checked against
@@ -139,6 +158,7 @@ impl Library {
 				in_place: 0,
 				changed: Vec::new(),
 				problems: unnamed.into_iter().collect(),
+				repaired: None,
 			};
 			// Without what another space explains, the files that no space explains are not
 			// told apart; the space's own checks go on.
@@ -161,7 +181,12 @@ impl Library {
 				wall_millis,
 				&mut report,
 			);
-			let open = self.spaces.get_mut(&id).ok_or(NodeError::NoSpace(id))?;
+			self.repair_reported(id, &mut report);
+			// A space that could not be opened again after its repair is checked no further.
+			let Some(open) = self.spaces.get_mut(&id) else {
+				spaces.push(report);
+				continue;
+			};
 			let read = check_in_place(&open.stored, self.info.device, &mut report);
 			// Every unchanged plain copy is recorded as checked, held or not, those read
 			// above without reading them again.
@@ -174,6 +199,63 @@ impl Library {
 		self.note_aside(wall_millis);
 		Ok(Report { spaces })
 	}
+
+	/// Repairs a space whose log file or state file the checks found damaged, as its report
+	/// says, or a read in this program did, and notes the repair in the report.
+	fn repair_reported(&mut self, id: SpaceId, report: &mut SpaceReport) {
+		let reported = report
+			.problems
+			.iter()
+			.filter_map(|problem| match problem {
+				Problem::Database(_) | Problem::ForgedChange(_) | Problem::DamagedChange(..) => {
+					Some(Damage::Log)
+				}
+				Problem::StateFile(_) => Some(Damage::State),
+				_ => None,
+			})
+			.max();
+		let Some(damage) = reported.max(found_damaged(&log_path(&self.directory, id))) else {
+			return;
+		};
+		match self.repair_space(id, damage) {
+			Ok(repaired) => report.repaired = Some(repaired),
+			Err(error) if error.in_use() => report.problems.push(Problem::RepairWaits),
+			Err(error) => report
+				.problems
+				.push(Problem::NotRepaired(error.to_string())),
+		}
+		// The signatures that the repair would have checked are checked here.
+		if report.repaired.is_none()
+			&& damaged_log(report)
+			&& let Some(open) = self.spaces.get(&id)
+		{
+			forged_reported(&open.stored, report);
+		}
+	}
+}
+
+/// Whether a report holds damage that SQLite or the check of the log file found in it.
+fn damaged_log(report: &SpaceReport) -> bool {
+	report
+		.problems
+		.iter()
+		.any(|problem| matches!(problem, Problem::Database(_)))
+}
+
+/// Adds to a report the changes of a space whose signatures do not check out, or that do
+/// not read.
+fn forged_reported(stored: &StoredLog, report: &mut SpaceReport) {
+	match stored.log().forged() {
+		Ok(forged) => {
+			report
+				.problems
+				.extend(forged.into_iter().map(|(id, unreadable)| match unreadable {
+					None => Problem::ForgedChange(id),
+					Some(error) => Problem::DamagedChange(id, error.to_string()),
+				}));
+		}
+		Err(error) => report.problems.push(Problem::Unchecked(error.to_string())),
+	}
 }
 
 /// Checks a space's log file and blobs. The sealed hashes that the replica's other spaces
@@ -185,20 +267,23 @@ fn check_space(
 	wall_millis: u64,
 	report: &mut SpaceReport,
 ) {
-	match stored.integrity_problems() {
+	report.problems.extend(
+		stored
+			.check_log_file(&|| false)
+			.unwrap_or_default()
+			.into_iter()
+			.map(Problem::Database),
+	);
+	// A log file found damaged is repaired, which checks every signature again as it takes
+	// the changes in again; if it is not, they are checked after ([`forged_reported`]).
+	if !damaged_log(report) {
+		forged_reported(stored, report);
+	}
+	match stored.check_state_file() {
 		Ok(found) => report
 			.problems
-			.extend(found.into_iter().map(Problem::Database)),
-		Err(error) => report.problems.push(Problem::Database(error.to_string())),
-	}
-	match stored.log().forged() {
-		Ok(forged) => report
-			.problems
-			.extend(forged.into_iter().map(|(id, unreadable)| match unreadable {
-				None => Problem::ForgedChange(id),
-				Some(error) => Problem::DamagedChange(id, error.to_string()),
-			})),
-		Err(error) => report.problems.push(Problem::Unchecked(error.to_string())),
+			.extend(found.into_iter().map(Problem::StateFile)),
+		Err(error) => report.problems.push(Problem::StateFile(error.to_string())),
 	}
 	report.problems.extend(
 		stored

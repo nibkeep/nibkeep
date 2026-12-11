@@ -461,7 +461,7 @@ flowchart LR
 
 ### 9.7 Checking and repair
 
-Disks lose data silently, and a copy that nobody reads may have been lost long ago. So the replicas read their copies regularly. A damaged sealed blob comes again from another replica, and a damaged original is reported.
+Disks lose data silently, and a copy that nobody reads may have been lost long ago. So the replicas read their copies regularly, and their own files too. A damaged sealed blob comes again from another replica, a damaged original is reported, and a damaged log file is repaired from what still reads of it and from the other replicas.
 
 ```mermaid
 flowchart LR
@@ -482,7 +482,11 @@ flowchart LR
 - **A damaged original.** An original whose size or modification time changed was edited or replaced: it stops counting, but it is not damaged. One whose size and time are unchanged but whose content differs is damaged, or was edited within the second its time records. It stops counting too, and is reported. NibKeep never writes over it, not even from a sealed copy.
 - **What a check finds shows on every device,** as a failing disk is often one that nobody looks at, such as an archive node's. Each account says how many copies its replica found damaged lately, and `nib policy check` names those disks as possibly failing.
 - **A copy counts while it was checked in the last 8 weeks,** two rounds, as its account says. So the copies of a device that stopped syncing stop counting after 8 weeks, and count again with its next account.
-- **Not checked regularly:** log files and state files. Their pages are sealed, so damage shows when they are read, and `nib verify` runs SQLite's check of each log file.
+- **Log files and state files are read in full once a round,** a space at a time, each in turn with a copy. SQLite checks each file, the state file through the VFS that authenticates every page; and each change in a log file is checked against its tag, its ID and its sealed payload, and the columns that its header tells: its time, its kind, whether it purges, and its depth. What the log file derives from the changes, such as their statuses, is not checked. How far a round got through them is kept only in memory, so another program that holds the role reads them again ([Known limits](Known-limits.md#checking-and-repair)).
+- **Any read that meets damage** in a log file or state file notes it in its program, for that program's next repair; the holder's comes within minutes.
+- **A damaged state file** is deleted, and made anew from the log file as the space opens.
+- **A damaged log file is taken in again.** Into a new file, every change that still reads comes in again, with its sealed payload and keys, as a sync takes changes from another replica, checking all of each, so even one whose tag alone was damaged comes back; and what the device alone knows, its checks, accounts, waits, the parts it keeps of purges and when files were opened, is taken over as far as it reads. The new file goes in place of the old, with a state file made anew. The holder then syncs with every replica it finds, which gives back the changes that did not read; changes that build on them wait for them meanwhile. A crash leaves the old file in place, or the new one.
+- **Only a program that has the space alone repairs it:** the holder between syncs, starting nothing new until none runs; a program whose opening meets the damage, before it opens the space; and `nib verify`. A space that another program has open waits for its repair.
 
 ### 9.8 Thumbnails
 

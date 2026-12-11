@@ -18,7 +18,7 @@ use nibkeep_model::storage::Overlay;
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
-use nibkeep_store::{StoreError, StoredLog, Ticks, log_path};
+use nibkeep_store::{Damage, Repaired, StoreError, StoredLog, Ticks, found_damaged, log_path};
 use nibkeep_time::Timestamp;
 
 use crate::engines;
@@ -65,6 +65,7 @@ pub(crate) mod purge;
 pub(crate) mod recovering;
 pub(crate) mod recovery;
 pub(crate) mod removal;
+pub(crate) mod repair;
 pub(crate) mod revocation;
 pub(crate) mod secret_files;
 pub(crate) mod secrets;
@@ -1700,6 +1701,26 @@ fn start(
 	Ok((info, space))
 }
 
+/// Repairs the log file of a space of the library, at `log`, alone, as
+/// [`StoredLog::repair`] says, with its keys and the types that NibKeep defines in code.
+fn repair_log(
+	log: &Path,
+	id: SpaceId,
+	keys: &SpaceKeys,
+	storage: &Key,
+	code_types: &Types,
+) -> Result<Repaired, StoreError> {
+	StoredLog::repair(
+		log,
+		id,
+		keys,
+		storage,
+		MAX_DRIFT_MILLIS,
+		code_types.secret_fields(),
+		true,
+	)
+}
+
 impl Space {
 	/// Opens a space of the library with its keys, and the types that NibKeep defines in
 	/// code; the space's own types then decide which fields are secret.
@@ -1718,14 +1739,42 @@ impl Space {
 		for (&epoch, key) in epochs {
 			keys.insert(epoch, key.clone());
 		}
-		let mut stored = StoredLog::open(
-			log,
-			id,
-			&keys,
-			storage,
-			MAX_DRIFT_MILLIS,
-			code_types.secret_fields(),
-		)?;
+		Self::open_with_keys(log, id, keys, storage, code_types)
+	}
+
+	/// Opens a space of the library with its keys, as [`Space::open`] does. A log file that
+	/// this program found damaged, or whose damage opening meets, is repaired first, if the
+	/// program has the space alone ([`repair_log`]); opening then fails if it meets the damage.
+	fn open_with_keys(
+		log: &Path,
+		id: SpaceId,
+		keys: SpaceKeys,
+		storage: &Key,
+		code_types: &Types,
+	) -> Result<Self, NodeError> {
+		if found_damaged(log) == Some(Damage::Log) {
+			// One that another program has open is opened as it is.
+			let _ = repair_log(log, id, &keys, storage, code_types);
+		}
+		let open = || {
+			StoredLog::open(
+				log,
+				id,
+				&keys,
+				storage,
+				MAX_DRIFT_MILLIS,
+				code_types.secret_fields(),
+			)
+		};
+		let mut stored = match open() {
+			Err(error) if error.is_log_damage() => {
+				if repair_log(log, id, &keys, storage, code_types).is_err() {
+					return Err(error.into());
+				}
+				open()?
+			}
+			opened => opened?,
+		};
 		// Every space of a library is founded by a change that says who may write to it.
 		stored.expect_governed();
 		let mut space = Self {

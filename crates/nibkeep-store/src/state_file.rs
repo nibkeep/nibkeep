@@ -341,6 +341,32 @@ impl StateFile {
 		crate::file::data_version(self.connection()?).map_err(database_error)
 	}
 
+	/// What SQLite's own check of the database finds wrong, nothing if it is sound: it reads
+	/// every page in use, through the VFS, which authenticates each. Damage that it finds
+	/// marks the file damaged, as any read that finds damage does.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database fails, or is damaged.
+	pub(crate) fn integrity_problems(&self) -> Result<Vec<String>, StoreError> {
+		let connection = self.connection()?;
+		let checked = (|| -> rusqlite::Result<Vec<String>> {
+			let mut query = connection.prepare("PRAGMA integrity_check")?;
+			let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+			rows.filter(|row| row.as_ref().map_or(true, |row| row != "ok"))
+				.collect()
+		})();
+		match checked {
+			Ok(problems) => {
+				if !problems.is_empty() {
+					self.damaged.set(true);
+				}
+				Ok(problems)
+			}
+			Err(error) => Err(self.ending(database_error(error))),
+		}
+	}
+
 	/// Keeps the file when it is dropped, though it was found damaged: another program has
 	/// the space open, and only one that has it alone may delete the file.
 	pub(crate) fn keep(&self) {
@@ -862,7 +888,7 @@ fn open_database(
 }
 
 /// Deletes a state file and its write-ahead log and shared memory, if they are there.
-fn remove_files(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_files(path: &Path) -> Result<(), StoreError> {
 	for suffix in ["", "-wal", "-shm"] {
 		let mut name = path.as_os_str().to_owned();
 		name.push(suffix);

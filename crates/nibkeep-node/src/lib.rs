@@ -69,6 +69,7 @@ pub use library::purge::{Purge, PurgedCheckout};
 pub use library::recovering::{Recovered, RecoveredFrom, RecoveredSecrets, Recovering};
 pub use library::recovery::{RecoveryCheck, RecoveryCodeInfo, RecoveryKeys};
 pub use library::removal::{REMOVALS_AT_ONCE, Removals, Removed};
+pub use library::repair::Repair;
 pub use library::revocation::{RevokingBack, SetAside};
 pub use library::secret_files::AddedSecretFile;
 pub use library::secrets::SecretsState;
@@ -126,5 +127,5 @@ pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unl
 pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
 };
-pub use nibkeep_store::{Ticks, holds_words};
+pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

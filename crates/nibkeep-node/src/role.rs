@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use nibkeep_base::{EntityId, Hash};
+use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{NetError, Network, Options};
 use nibkeep_store::EncryptedDatabase;
@@ -22,6 +22,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
+use crate::library::repair::Repair;
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
@@ -962,6 +963,15 @@ pub enum Held {
 	Removed(Result<RemovalPass, NodeError>),
 	/// It updated one of the person's backups that it found, or tried to.
 	BackedUp(BackedUp),
+	/// It repaired a space's log file or state file that a check or a read found damaged,
+	/// or tried to ([`Library::repair_space`]): one that another program has open waits
+	/// until none does, which is told once.
+	Repaired {
+		/// The space.
+		space: SpaceId,
+		/// What the repair made good, or why it failed.
+		repaired: Result<Repair, NodeError>,
+	},
 }
 
 /// An update of a backup that the holder of the sync role found.
@@ -1031,8 +1041,11 @@ enum Finished {
 /// the change came is not synced with again. It runs no endpoint while another program
 /// borrows the network. Beside the syncs, on a thread of its own, it checks a share of the
 /// replica's copies whenever one is due, as `holding.check` paces it, and after a check that
-/// found damage syncs with every replica it finds ([`Library::check_copies`]). `rng` makes
-/// randomness for each thread. `told` hears what it does.
+/// found damage syncs with every replica it finds ([`Library::check_copies`]). A space whose
+/// log file or state file a check or a read found damaged it repairs between syncs, starting
+/// nothing new until none runs, and then syncs with every replica it finds; one that another
+/// program has open waits as long as checks do between looks ([`Library::repair_space`]).
+/// `rng` makes randomness for each thread. `told` hears what it does.
 ///
 /// # Errors
 ///
@@ -1062,11 +1075,12 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 			let (finished, done) = mpsc::channel::<Finished>();
 			loop {
 				let stopping = holding.stop.load(Ordering::SeqCst);
-				if stopping && state.running == 0 && !state.checking && !state.backing_up {
+				if stopping && state.idle() {
 					return Ok(());
 				}
+				let starting = !stopping && !state.repairing(holding, told)?;
 				// A look for the person's backups, which updates those found.
-				if let Some(present) = state.backups_due(stopping) {
+				if let Some(present) = state.backups_due(!starting) {
 					let finished = finished.clone();
 					scope.spawn(move || {
 						let look = run_backups(closed, holding, ending, &present, rng);
@@ -1074,7 +1088,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 					});
 				}
 				// A share of the replica's copies to check, when one is due.
-				if !stopping && !state.checking && Instant::now() >= state.check_at {
+				if starting && !state.checking && Instant::now() >= state.check_at {
 					state.checking = true;
 					let finished = finished.clone();
 					scope.spawn(move || {
@@ -1088,7 +1102,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 				if let Some(network) = state
 					.network
 					.clone()
-					.filter(|_| !lend && !stopping && !state.connecting)
+					.filter(|_| !lend && starting && !state.connecting)
 					&& let Some((due, asked)) = state.due()
 				{
 					state.connecting = true;
@@ -1106,7 +1120,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 				if let Some(network) = state
 					.network
 					.clone()
-					.filter(|_| !lend && !stopping && !state.connecting)
+					.filter(|_| !lend && starting && !state.connecting)
 					&& Instant::now() >= state.remove_at
 				{
 					state.connecting = true;
@@ -1119,7 +1133,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 					});
 				}
 				// A sync that another replica starts.
-				match state.network.clone().filter(|_| !lend && !stopping) {
+				match state.network.clone().filter(|_| !lend && starting) {
 					Some(network) => {
 						if let Some(connection) = network.accept(Some(STEP))? {
 							state.running += 1;
@@ -1312,6 +1326,10 @@ struct State {
 	backups_at: Instant,
 	/// The backups that the last look found.
 	backups_present: BTreeSet<EntityId>,
+	/// When to try again to repair the spaces found damaged that another program had open.
+	repair_at: Instant,
+	/// The spaces whose repair waits for another program, which the program was told of.
+	repair_waits: BTreeSet<SpaceId>,
 }
 
 impl Holding<'_> {
@@ -1338,11 +1356,62 @@ impl Holding<'_> {
 			backing_up: false,
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
+			repair_at: Instant::now(),
+			repair_waits: BTreeSet::new(),
 		})
 	}
 }
 
 impl State {
+	/// Whether no sync, check or look for backups runs.
+	const fn idle(&self) -> bool {
+		self.running == 0 && !self.checking && !self.backing_up
+	}
+
+	/// Whether a repair is due: a check or a read in this program found a space damaged, and
+	/// the last try to repair it, if any, waited out its time. One that is due runs once the
+	/// holder is idle, and nothing new starts meanwhile.
+	fn repairing(
+		&mut self,
+		holding: &Holding<'_>,
+		told: &mut dyn FnMut(Held),
+	) -> Result<bool, NodeError> {
+		let due = Instant::now() >= self.repair_at && !self.watch.damage_found().is_empty();
+		if due && self.idle() {
+			self.repair(holding, told)?;
+		}
+		Ok(due)
+	}
+
+	/// Repairs the spaces found damaged, tells what each repair did, and asks for a sync
+	/// with every replica found after any that succeeded, which brings back what it lost.
+	/// Those that another program has open, or that failed, are tried again after a wait.
+	fn repair(
+		&mut self,
+		holding: &Holding<'_>,
+		told: &mut dyn FnMut(Held),
+	) -> Result<(), NodeError> {
+		let repairs = self.watch.repair_found();
+		self.repair_at = Instant::now() + holding.check.wait;
+		if repairs.iter().any(|(_, repaired)| repaired.is_ok()) {
+			self.records.ask(None, (holding.now)())?;
+		}
+		for (space, repaired) in repairs {
+			// A repair that waits for another program is told once, not at each try.
+			let waits = repaired.as_ref().is_err_and(NodeError::in_use);
+			let new = if waits {
+				self.repair_waits.insert(space)
+			} else {
+				self.repair_waits.remove(&space);
+				true
+			};
+			if new {
+				told(Held::Repaired { space, repaired });
+			}
+		}
+		Ok(())
+	}
+
 	/// Whether a look for the person's backups is due, not while the holder stops: if it
 	/// is, the backups that the last look found, as it begins.
 	fn backups_due(&mut self, stopping: bool) -> Option<BTreeSet<EntityId>> {

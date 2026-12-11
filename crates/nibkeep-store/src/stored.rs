@@ -19,8 +19,9 @@ use nibkeep_log::{
 use nibkeep_model::{FieldName, Operation, Value, fields};
 use nibkeep_time::Clock;
 
-use crate::blobs::BlobFiles;
-use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes};
+use crate::blobs::{BlobFiles, sync_directory};
+use crate::damage::{self, Damage};
+use crate::file::{KeptRow, LogFile, PlaceCheck, Salvage, StoredPage, StoredPageId, Writes};
 use crate::index::{self, Fields, Postings};
 use crate::lock::SpaceLock;
 use crate::state_file::{Savepoint, SpecialFields};
@@ -50,6 +51,17 @@ const PENDING_FOR: Duration = Duration::from_secs(1);
 ///
 /// [technical design: several programs on one replica]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#78-several-programs-on-one-replica
 const REMAKE: &str = "remake";
+
+/// The folder in a space's folder of files being written, in which a repair builds the log
+/// file anew, in a folder of its own ([`repair_folder`]).
+const TEMPORARY: &str = "tmp";
+
+/// The folder in a space's folder of files being written in which a repair builds the log
+/// file anew ([`StoredLog::repair`]).
+const REPAIRING: &str = "repair";
+
+/// How many changes a repair takes in again in one batch.
+const REPAIR_BATCH: usize = 1_000;
 
 /// How long a purge waits for the other programs that have the space open to close it.
 const PURGE_WAIT: Duration = Duration::from_secs(10);
@@ -214,11 +226,27 @@ impl Drop for StoredLog {
 	fn drop(&mut self) {
 		self.commit_pending();
 		// A damaged state file is deleted as it goes, but only by a program that has the
-		// space alone.
-		if self.postings().is_damaged() && !self.lock.alone() {
-			self.postings().keep();
+		// space alone; otherwise it is noted, for the first that has it alone.
+		if self.postings().is_damaged() {
+			if self.lock.alone() {
+				damage::forget(self.file().path(), Damage::State);
+			} else {
+				self.postings().keep();
+				damage::note(self.file().path(), Damage::State);
+			}
 		}
 	}
+}
+
+/// What a repair of a log file did ([`StoredLog::repair`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Repaired {
+	/// How many changes it took in again, of those that still read.
+	pub kept: usize,
+	/// How many rows of changes it lost: those that did not read, or held a change that did
+	/// not decode, or that the log refuses now, as one whose signature is not valid. Other
+	/// replicas give them again when the replica syncs.
+	pub lost: usize,
 }
 
 /// A batch of changes that is open ([technical design: saving in batches]): one transaction of each file
@@ -312,6 +340,15 @@ impl StoredLog {
 		let remake = path.with_file_name(REMAKE);
 		if !alone && remake.exists() {
 			return Err(StoreError::InUse);
+		}
+		if alone {
+			// What a repair cut short left, and a state file that this program found damaged
+			// while others had the space open.
+			let _ = fs::remove_dir_all(repair_folder(path));
+			if damage::found_damaged(path) == Some(Damage::State) {
+				crate::state_file::remove_files(&path.with_file_name("state.sqlite"))?;
+				damage::forget(path, Damage::State);
+			}
 		}
 		let file = LogFile::open(path, storage)?;
 		let blobs = BlobFiles::of_log(path, space);
@@ -898,6 +935,202 @@ impl StoredLog {
 	/// Returns an error if the database fails.
 	pub fn integrity_problems(&self) -> Result<Vec<String>, StoreError> {
 		self.file().integrity_problems()
+	}
+
+	/// Reads the whole log file and tells what it finds wrong, nothing if it is sound: SQLite's
+	/// own check, each change against its tag, ID and sealed payload and the columns that its
+	/// header tells, and every stored key; `None` if `stop` said to stop first. Damage that it
+	/// finds is noted, for a repair ([`StoredLog::repair`]).
+	///
+	/// What fails to read is among what it finds wrong.
+	#[must_use]
+	pub fn check_log_file(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
+		self.file().check(stop)
+	}
+
+	/// Reads the whole state file and tells what SQLite's own check finds wrong, through the
+	/// VFS, which authenticates every page: nothing if it is sound. A damaged state file is
+	/// made anew, alone: at once if this program has the space alone, or else as the first
+	/// that has it alone opens it, which [`crate::found_damaged`] tells the holder of the sync
+	/// role.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the file cannot be read at all, as when it is damaged.
+	pub fn check_state_file(&self) -> Result<Vec<String>, StoreError> {
+		let checked = self.postings().integrity_problems();
+		if self.postings().is_damaged() {
+			damage::note(self.file().path(), Damage::State);
+		}
+		checked
+	}
+
+	/// Repairs the log file of a space, at `path`, alone: takes in again, into a new file,
+	/// every change that still reads, with its sealed payload and wrapped keys as far as they
+	/// read, as a sync takes in changes from another replica, checking all of each, parents
+	/// first, and the wrapped keys of statements and blobs that read, and takes over the
+	/// rows of what this device alone knows that read; then puts the new file, and the state
+	/// file built with it, in place of the old ones. What did not read, and what builds on it,
+	/// the replica gets again from its other replicas when it syncs: the changes that build
+	/// on what was lost wait for it meanwhile. The log decides again what it decided as it
+	/// took each change in, so damage to what the file derives from the changes heals too.
+	/// `keys`, `storage`, `max_drift_millis` and `secret_fields` are those that open the
+	/// space; `governed` has the new log expect the space's first change to govern it, as
+	/// [`StoredLog::expect_governed`] says. A crash on the way leaves the old file in place,
+	/// or the new one, never neither ([technical design: checking and repair]).
+	///
+	/// [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
+	///
+	/// # Errors
+	///
+	/// Returns [`StoreError::InUse`] if another program, or another stored log here, has the
+	/// space open, and an error if the new file cannot be made, or put in place, which then
+	/// leaves the old one.
+	pub fn repair(
+		path: &Path,
+		space: SpaceId,
+		keys: &SpaceKeys,
+		storage: &Key,
+		max_drift_millis: u64,
+		secret_fields: impl IntoIterator<Item = FieldName>,
+		governed: bool,
+	) -> Result<Repaired, StoreError> {
+		let lock = SpaceLock::shared(&path.with_file_name("lock"))?;
+		if !lock.alone() {
+			return Err(StoreError::InUse);
+		}
+		let scratch = repair_folder(path);
+		match fs::remove_dir_all(&scratch) {
+			Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+			_ => {}
+		}
+		let new_log = log_path(&scratch, space);
+		let repaired = (|| {
+			let salvage = Salvage::open(path)?;
+			let repaired = Self::take_in_again(
+				&salvage,
+				&new_log,
+				(space, keys, storage),
+				(max_drift_millis, secret_fields, governed),
+			)?;
+			// The old file holds nothing in its write-ahead log, which would otherwise be
+			// read into the new one in its place, before it is replaced.
+			if !salvage.empty_wal() {
+				return Err(StoreError::Damaged(
+					"the write-ahead log of the damaged log file could not be emptied".to_owned(),
+				));
+			}
+			drop(salvage);
+			let mut wal = path.as_os_str().to_owned();
+			wal.push("-wal");
+			if fs::metadata(PathBuf::from(wal)).is_ok_and(|wal| wal.len() > 0) {
+				return Err(StoreError::Damaged(
+					"the write-ahead log of the damaged log file could not be emptied".to_owned(),
+				));
+			}
+			put_in_place(&new_log, path)?;
+			Ok(repaired)
+		})();
+		let _ = fs::remove_dir_all(&scratch);
+		if repaired.is_ok() {
+			damage::forget(path, Damage::Log);
+		}
+		drop(lock);
+		repaired
+	}
+
+	/// Deletes the state file of the space whose log file is at `path`, which was found
+	/// damaged, alone, so that it is made anew from the log file as the space opens next.
+	///
+	/// # Errors
+	///
+	/// Returns [`StoreError::InUse`] if another program, or another stored log here, has the
+	/// space open, and an error if the file cannot be deleted.
+	pub fn remove_damaged_state(path: &Path) -> Result<(), StoreError> {
+		let lock = SpaceLock::shared(&path.with_file_name("lock"))?;
+		if !lock.alone() {
+			return Err(StoreError::InUse);
+		}
+		crate::state_file::remove_files(&path.with_file_name("state.sqlite"))?;
+		damage::forget(path, Damage::State);
+		drop(lock);
+		Ok(())
+	}
+
+	/// Takes in again what still reads of a damaged log file, as [`StoredLog::repair`] says,
+	/// into a new log file at `new_log`, with the state file beside it.
+	fn take_in_again(
+		salvage: &Salvage,
+		new_log: &Path,
+		(space, keys, storage): (SpaceId, &SpaceKeys, &Key),
+		(max_drift_millis, secret_fields, governed): (
+			u64,
+			impl IntoIterator<Item = FieldName>,
+			bool,
+		),
+	) -> Result<Repaired, StoreError> {
+		let mut repaired = Repaired::default();
+		let mut new = Self::open(
+			new_log,
+			space,
+			keys,
+			storage,
+			max_drift_millis,
+			secret_fields,
+		)?;
+		if governed {
+			new.expect_governed();
+		}
+		let wall = wall_now();
+		new.begin_batch(keys)?;
+		let mut in_batch = 0;
+		for sequence in salvage.sequences() {
+			let Some(parcel) = salvage.change(sequence) else {
+				repaired.lost += 1;
+				continue;
+			};
+			// The log took it in once: one made while the clock was ahead is not refused now
+			// as too far ahead, which would lose it if this replica alone holds it.
+			let now = wall.max(parcel.change.timestamp().millis());
+			let mut received = new.receive(&parcel, keys, now);
+			if matches!(received, Err(StoreError::InBatch)) {
+				// A change that governs, or that waiting changes wait for, comes alone.
+				new.end_batch()?;
+				received = new.receive(&parcel, keys, now);
+				new.begin_batch(keys)?;
+				in_batch = 0;
+			}
+			match received {
+				Ok(_) => repaired.kept += 1,
+				Err(StoreError::Log(_)) => repaired.lost += 1,
+				Err(error) => {
+					new.abandon_batch();
+					return Err(error);
+				}
+			}
+			in_batch += 1;
+			if in_batch == REPAIR_BATCH {
+				new.end_batch()?;
+				new.begin_batch(keys)?;
+				in_batch = 0;
+			}
+		}
+		new.end_batch()?;
+		for (statement, wrapped) in salvage.wrapped_keys() {
+			match new.receive_wrapped_key(statement, wrapped, keys) {
+				Ok(()) | Err(StoreError::Log(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		for (sealed, wrapped) in salvage.blob_keys() {
+			match new.receive_blob_key(sealed, wrapped, keys) {
+				Ok(()) | Err(StoreError::Log(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		new.commit_pending();
+		new.file_mut().take_device_rows(&salvage.device_rows())?;
+		Ok(repaired)
 	}
 
 	/// The sealed hashes of the blobs some of whose stored wrapped keys turned out to be
@@ -3244,6 +3477,57 @@ struct HeldCopy<'a> {
 	key: &'a Key,
 	/// When the replica last found it intact.
 	verified: Option<u64>,
+}
+
+/// The folder in which a repair builds anew the log file at `log`: `tmp/repair` in the
+/// space's folder. It holds a replica's layout of its own, so that the new log file's blobs
+/// would be in it, and what the repair does there touches no blob of the replica. What is
+/// left of a repair cut short is deleted by the next program that opens the space alone.
+fn repair_folder(log: &Path) -> PathBuf {
+	log.with_file_name(TEMPORARY).join(REPAIRING)
+}
+
+/// Puts a log file that a repair made, at `new_log`, in place of the damaged one at `log`,
+/// with the state file built beside it, once both are closed: the old state file is deleted,
+/// the new log file renamed over the old one, and the new state file renamed into place.
+/// The new log file holds everything in its database file first, without a write-ahead log,
+/// as the old one's was emptied. The folder is synced after each step, so that they reach
+/// the disk in order: a crash between two steps leaves a log file without a state file,
+/// which is made anew as the space opens.
+fn put_in_place(new_log: &Path, log: &Path) -> Result<(), StoreError> {
+	let connection = rusqlite::Connection::open(new_log).map_err(crate::file::database)?;
+	let mode: String = connection
+		.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+		.map_err(crate::file::database)?;
+	drop(connection);
+	if !mode.eq_ignore_ascii_case("delete") {
+		return Err(StoreError::Unsupported("leaving write-ahead logging"));
+	}
+	// Windows syncs a file only through a handle that may write to it.
+	fs::OpenOptions::new()
+		.write(true)
+		.open(new_log)?
+		.sync_all()?;
+	let folder = log.parent().unwrap_or_else(|| Path::new("."));
+	let state = log.with_file_name("state.sqlite");
+	let new_state = new_log.with_file_name("state.sqlite");
+	crate::state_file::remove_files(&state)?;
+	let mut shared = log.as_os_str().to_owned();
+	shared.push("-shm");
+	match fs::remove_file(PathBuf::from(shared)) {
+		Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+		_ => {}
+	}
+	sync_directory(folder);
+	fs::rename(new_log, log)?;
+	sync_directory(folder);
+	let mut new_wal = new_state.as_os_str().to_owned();
+	new_wal.push("-wal");
+	// A state file whose write-ahead log stayed is made anew instead.
+	if !Path::new(&new_wal).exists() && fs::rename(&new_state, &state).is_ok() {
+		sync_directory(folder);
+	}
+	Ok(())
 }
 
 /// Builds a space's log from its file into `log`, which keeps its history in the log file

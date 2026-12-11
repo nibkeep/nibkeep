@@ -54,6 +54,7 @@ mod recovery_codes_through_groups;
 mod recovery_file;
 mod relationships;
 mod removal;
+mod repair;
 mod revocation;
 mod revoking_in_spaces;
 mod role;

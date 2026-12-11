@@ -198,18 +198,31 @@ fn a_change_that_this_device_did_not_store_is_found_when_read() {
 	forge_last_change(&directory, personal, false);
 	// Whoever holds a key of the space, but not this device's unlocked keys, cannot pass
 	// a change off as stored by this device: opening reads only what changed since the
-	// state file, and reading the change, as checking the library does, finds it.
+	// state file, and reading the change, as checking the library does, finds it. The
+	// repair that follows checks its signature again, and leaves it out.
 	let mut library =
 		Library::open(&directory, &Unlocker::Passphrase("correct horse")).expect("opens");
 	let report = library.verify(now()).expect("verifies");
 	assert!(!report.is_sound());
 	assert!(
 		report.spaces[0].problems.iter().any(
-			|problem| matches!(problem, Problem::DamagedChange(_, why) if why.contains("not stored by this device"))
+			|problem| matches!(problem, Problem::Database(why) if why.contains("not stored by this device"))
 		),
 		"{:?}",
 		report.spaces[0].problems
 	);
+	assert!(
+		matches!(
+			report.spaces[0].repaired,
+			Some(nibkeep_node::Repair::Log(nibkeep_node::Repaired {
+				lost: 1,
+				..
+			}))
+		),
+		"{:?}",
+		report.spaces[0]
+	);
+	assert!(library.verify(now()).expect("verifies").is_sound());
 }
 
 #[test]

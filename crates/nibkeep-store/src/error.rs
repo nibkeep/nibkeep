@@ -72,4 +72,16 @@ impl StoreError {
 		matches!(self, Self::Database(error)
 			if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
 	}
+
+	/// Whether the error says that the log file is damaged: a stored change, payload or key
+	/// does not check out, or SQLite found the database damaged. A damaged state file says
+	/// so with [`StoreError::State`].
+	#[must_use]
+	pub fn is_log_damage(&self) -> bool {
+		match self {
+			Self::Damaged(_) => true,
+			Self::Database(error) => error.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt),
+			_ => false,
+		}
+	}
 }

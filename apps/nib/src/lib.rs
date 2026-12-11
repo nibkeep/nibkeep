@@ -396,7 +396,10 @@ pub enum Command {
 	},
 	/// Checks every change, log file and readable file of the library.
 	///
-	/// Every blob this device can read is read in full. Fails if anything is wrong.
+	/// State files are checked too, and every blob this device can read is read in full. A
+	/// damaged log file or state file is repaired, unless another program has its space
+	/// open; what a repaired log file lost, the next sync brings again from other devices.
+	/// Fails if anything is wrong.
 	Verify {
 		/// Checks an export instead: every file against its sums, and what it holds against
 		/// what the library held at its moment.

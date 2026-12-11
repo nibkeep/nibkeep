@@ -7,6 +7,7 @@ mod crash;
 mod encrypted;
 mod pending;
 mod power_loss;
+mod repair;
 mod search;
 mod several;
 mod state;

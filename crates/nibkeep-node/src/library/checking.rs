@@ -1,13 +1,16 @@
 //! Checking and repair: the holder of the sync role reads every copy that the replica holds
 //! once in a round of 4 weeks, a share at a time; a sealed blob found damaged is moved aside,
 //! so that a sync brings it again, and an original found damaged is reported, never written
-//! over ([technical design: checking and repair]).
+//! over. It reads each space's log file and state file too, once a round, and notes what it
+//! finds damaged for a repair ([`Library::repair_space`]) ([technical design: checking and
+//! repair]).
 //!
 //! [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
@@ -27,6 +30,22 @@ pub const COUNTS_FOR_MILLIS: u64 = 56 * DAY;
 
 /// How long a check rests at most before it asks again whether to stop.
 const REST_STEP: Duration = Duration::from_millis(100);
+
+/// How far the regular check got through the spaces' log files and state files in the round
+/// under way, for each library that this program checks, by its folder. It is kept in
+/// memory alone, as the sync records keep no place for it, so another program that holds the
+/// sync role reads them again.
+static LOGS: Mutex<BTreeMap<PathBuf, Logs>> = Mutex::new(BTreeMap::new());
+
+/// How far the regular check got through the spaces' log files and state files in a round.
+#[derive(Default)]
+struct Logs {
+	/// When the round began, in milliseconds since 1970.
+	round: u64,
+	/// The spaces whose files are left to read, in order, once the round's first run listed
+	/// them.
+	left: Option<VecDeque<SpaceId>>,
+}
 
 /// How the holder of the sync role paces its checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +129,11 @@ pub struct CheckRun {
 	/// How many copies it found damaged: sealed blobs, which it moved aside so that a sync
 	/// brings them again, and originals, which it reports.
 	pub damaged: usize,
+	/// How many spaces' log files it read in full, each with its state file.
+	pub logs: usize,
+	/// How many of those spaces it found a log file or a state file damaged in: each is noted
+	/// for a repair, which needs the space alone ([`Library::repair_space`]).
+	pub damaged_logs: usize,
 	/// Whether more is due already, as the run ended at its time.
 	pub more: bool,
 	/// How much of its rest after the last file it read the run still owes, as its time
@@ -366,7 +390,14 @@ impl Library {
 	/// holder to sync with every replica it finds, which brings it again. A plain copy found
 	/// damaged is recorded, and left as it is. As a round begins, the copies kept aside are
 	/// read again, and one found intact after all goes back in place. Where the round
-	/// stands, and what the run found, are saved as it ends, after a failure too
+	/// stands, and what the run found, are saved as it ends, after a failure too.
+	///
+	/// Between the copies, each in turn with one, the runs of a round read every space's log
+	/// file and state file in full, a space at a time, from a space that the wall clock
+	/// chooses, as [`nibkeep_store::StoredLog::check_log_file`] and
+	/// [`nibkeep_store::StoredLog::check_state_file`] say; what they find damaged is noted
+	/// for a repair ([`Library::repair_space`]). How far they got is kept in memory alone,
+	/// so another program that holds the sync role reads them again
 	/// ([technical design: checking and repair]).
 	///
 	/// [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
@@ -396,7 +427,15 @@ impl Library {
 		self.note_aside(wall());
 		let mut found: BTreeMap<SpaceId, Found> = BTreeMap::new();
 		let mut run = CheckRun::default();
-		let checked = self.check_due(&mut round, &running, &mut found, &mut run);
+		let mut logs = LOGS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.remove(self.directory())
+			.unwrap_or_default();
+		let checked = self.check_due(&mut round, &running, (&mut found, &mut logs), &mut run);
+		LOGS.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(self.directory().to_path_buf(), logs);
 		let mut saved = Ok(());
 		for (space, found) in found {
 			if let Some(open) = self.spaces.get_mut(&space) {
@@ -421,7 +460,7 @@ impl Library {
 		&mut self,
 		round: &mut Round,
 		running: &Running<'_>,
-		found: &mut BTreeMap<SpaceId, Found>,
+		(found, logs): (&mut BTreeMap<SpaceId, Found>, &mut Logs),
 		run: &mut CheckRun,
 	) -> Result<(), NodeError> {
 		let directory = self.directory().to_path_buf();
@@ -435,6 +474,8 @@ impl Library {
 		);
 		let mut plain: Option<VecDeque<(EntityId, SpaceId, Vec<PlainPlace>)>> = None;
 		let stop = running.stop;
+		// Whether a space's files come next, if any are left, rather than a copy.
+		let mut files_next = true;
 		loop {
 			if stop() {
 				return Ok(());
@@ -446,7 +487,23 @@ impl Library {
 			let now = (running.wall)();
 			let elapsed = now.saturating_sub(round.began);
 			let began = Instant::now();
-			if round.blobs.due(elapsed) {
+			if logs.round != round.began {
+				*logs = Logs {
+					round: round.began,
+					left: None,
+				};
+			}
+			let copies_due = round.blobs.due(elapsed) || round.plain.due(elapsed);
+			let left = logs.left.get_or_insert_with(|| self.spaces_from(now));
+			if let Some(space) = left.front().copied().filter(|_| files_next || !copies_due) {
+				// A check stopped partway starts again with the same space.
+				if !self.check_files_of(space, stop, run) {
+					return Ok(());
+				}
+				left.pop_front();
+				files_next = false;
+			} else if round.blobs.due(elapsed) {
+				files_next = true;
 				let Some((sealed, size)) = sealed_walk.next() else {
 					round.blobs.done = true;
 					continue;
@@ -462,6 +519,7 @@ impl Library {
 				round.blobs.after = Some(sealed.to_multihash());
 				round.blobs.read = round.blobs.read.saturating_add(size);
 			} else if round.plain.due(elapsed) {
+				files_next = true;
 				if plain.is_none() {
 					let after = round
 						.plain
@@ -498,6 +556,42 @@ impl Library {
 			let owed = began.elapsed().saturating_mul(running.pace.rest);
 			run.rest = rest_until(Instant::now() + owed, running.deadline, stop);
 		}
+	}
+
+	/// The library's spaces, in the order of their IDs, from one that `now` chooses, and
+	/// round to the one before it, so that checks cut short time after time read each in
+	/// turn.
+	fn spaces_from(&self, now: u64) -> VecDeque<SpaceId> {
+		let mut spaces: VecDeque<SpaceId> = self.spaces.keys().copied().collect();
+		if !spaces.is_empty() {
+			let first = now % spaces.len() as u64;
+			spaces.rotate_left(usize::try_from(first).unwrap_or(0));
+		}
+		spaces
+	}
+
+	/// Reads a space's log file and state file in full, as
+	/// [`nibkeep_store::StoredLog::check_log_file`] and
+	/// [`nibkeep_store::StoredLog::check_state_file`] say, and counts them in `run`; what it
+	/// finds damaged is noted for a repair. Returns whether it read them, as `stop` may say
+	/// to stop first. A space that went meanwhile is passed over.
+	fn check_files_of(&self, space: SpaceId, stop: &dyn Fn() -> bool, run: &mut CheckRun) -> bool {
+		let Some(open) = self.spaces.get(&space) else {
+			return true;
+		};
+		let Some(log) = open.stored.check_log_file(stop) else {
+			return false;
+		};
+		if stop() {
+			return false;
+		}
+		let state = open
+			.stored
+			.check_state_file()
+			.is_ok_and(|problems| problems.is_empty());
+		run.logs += 1;
+		run.damaged_logs += usize::from(!(log.is_empty() && state));
+		true
 	}
 
 	/// Checks one sealed blob of the replica's blob directory against its sealed hash, for

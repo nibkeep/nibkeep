@@ -7,6 +7,7 @@
 
 mod blobs;
 mod copy;
+mod damage;
 mod encrypted;
 mod error;
 mod file;
@@ -17,9 +18,10 @@ mod stored;
 
 pub use blobs::{blob_directory, blobs_starting_with, hash_file, place_in};
 pub use copy::{CopiedItem, take_copied_log};
+pub use damage::{Damage, found_damaged};
 pub use encrypted::EncryptedDatabase;
 pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use index::{Found, holds_words};
 pub use state_file::{Mark, SpecialFields, StateFile};
-pub use stored::{BlobInventory, SealedCheck, StoredLog, Ticks, log_path};
+pub use stored::{BlobInventory, Repaired, SealedCheck, StoredLog, Ticks, log_path};

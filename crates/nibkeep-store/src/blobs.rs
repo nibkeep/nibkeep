@@ -695,7 +695,7 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 
 /// Syncs a directory, so that a file renamed into it survives a power cut, where the file
 /// system allows it. The rename is in place either way.
-fn sync_directory(directory: &Path) {
+pub(crate) fn sync_directory(directory: &Path) {
 	#[cfg(unix)]
 	{
 		let _ = File::open(directory).and_then(|directory| directory.sync_all());

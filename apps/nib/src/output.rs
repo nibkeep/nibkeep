@@ -2003,6 +2003,7 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 					"in_place": space.in_place,
 					"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
 					"problems": problems,
+					"repaired": repair_json(space.repaired.as_ref()),
 				})
 			})
 			.collect();
@@ -2040,6 +2041,9 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 		for found in &space.problems {
 			writeln!(output, "  {}", problem(found))?;
 		}
+		if let Some(repair) = &space.repaired {
+			writeln!(output, "  {}", repair_text(repair))?;
+		}
 		if space.in_place > 0 {
 			writeln!(
 				output,
@@ -2061,6 +2065,34 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 		}
 	}
 	Ok(())
+}
+
+/// What a repair of a space's damaged files made good, in words.
+fn repair_text(repair: &nibkeep_node::Repair) -> String {
+	match repair {
+		nibkeep_node::Repair::State => "the state file was made anew from the log file".to_owned(),
+		nibkeep_node::Repair::Log(repaired) if repaired.lost == 0 => format!(
+			"the log file was repaired, with all {} taken in again",
+			count(repaired.kept, "change", "changes")
+		),
+		nibkeep_node::Repair::Log(repaired) => format!(
+			"the log file was repaired: {} taken in again and {} lost, which the next sync brings again from other devices that hold {}",
+			count(repaired.kept, "change", "changes"),
+			count(repaired.lost, "change", "changes"),
+			if repaired.lost == 1 { "it" } else { "them" }
+		),
+	}
+}
+
+/// What a repair made good, in JSON.
+fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
+	match repair {
+		None => serde_json::Value::Null,
+		Some(nibkeep_node::Repair::State) => json!({ "state_file": true }),
+		Some(nibkeep_node::Repair::Log(repaired)) => {
+			json!({ "log_file": { "kept": repaired.kept, "lost": repaired.lost } })
+		}
+	}
 }
 
 /// A problem that checking found, in words.
@@ -2090,6 +2122,9 @@ fn problem(problem: &Problem) -> String {
 		),
 		Problem::UnknownFile(path) => format!("{} is not a sealed blob", path.display()),
 		Problem::Unchecked(error) => format!("the checks could not finish: {error}"),
+		Problem::StateFile(found) => format!("the state file is damaged: {found}"),
+		Problem::RepairWaits => "another program has the space open, so the damage waits for its repair: run `nib verify` again once none has, or the program that syncs this device repairs it when its checks find it".to_owned(),
+		Problem::NotRepaired(error) => format!("repairing the damage failed: {error}"),
 		_ => "something else is wrong".to_owned(),
 	}
 }
@@ -7075,7 +7110,27 @@ pub(crate) fn held(
 			json,
 			output,
 		),
+		nibkeep_node::Held::Checked(run) if run.damaged_logs > 0 => progress(
+			&format!(
+				"A check found the log file or state file of {} damaged; each is repaired once no other program has it open.",
+				count(run.damaged_logs, "space", "spaces")
+			),
+			json,
+			output,
+		),
 		nibkeep_node::Held::Checked(_) => Ok(()),
+		nibkeep_node::Held::Repaired { space, repaired } => {
+			let text = match repaired {
+				Ok(repair) => format!("Space {space}: {}.", repair_text(repair)),
+				Err(error) if error.in_use() => format!(
+					"Space {space}: its damaged files wait for their repair until no other program has the space open."
+				),
+				Err(error) => {
+					format!("Space {space}: repairing its damaged files failed: {error}.")
+				}
+			};
+			progress(&text, json, output)
+		}
 		nibkeep_node::Held::Removed(pass) => removal_pass(pass, json, output),
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
@@ -8148,6 +8203,10 @@ mod tests {
 				waiting: 1,
 				in_place: 0,
 				changed: Vec::new(),
+				repaired: Some(nibkeep_node::Repair::Log(nibkeep_node::Repaired {
+					kept: 4,
+					lost: 1,
+				})),
 				problems: vec![
 					Problem::DamagedBlob(content),
 					Problem::Database("row 3 missing from index".to_owned()),
@@ -8167,6 +8226,7 @@ Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index
   change {change} has a bad signature: the log file was damaged or tampered with
+  the log file was repaired: 4 changes taken in again and 1 change lost, which the next sync brings again from other devices that hold it
 "
 			)
 		);
