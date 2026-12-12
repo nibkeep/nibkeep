@@ -17,7 +17,7 @@ Every change goes through a pull request, the maintainer's too. Larger work star
 
 For each change:
 
-1. Make a branch from `main`, in a worktree of its own if other work is under way in the checkout.
+1. Make a branch from `main`, named as the conventions in `CONTRIBUTING.md` say, in a worktree of its own if other work is under way in the checkout.
 2. Write the tests first.
 3. Run the checks that the change can affect. For a small change these are the first two and `cargo test -p CRATE --all-features` for each crate changed, as continuous integration runs most of the others. For a step of the plan, run every one that your system can:
    - `cargo fmt --all --check`
@@ -84,7 +84,7 @@ How to run and record them is in `docs/Development.md` (Benchmarks), including p
 - **Keyring.** Never create entries in the real keyring of the machine you work on: no real `nib init`; tests use the mock keystore.
 - **Builds under development.** A `nib` built from this repository works only on scratch libraries, named with `--library`, in `target/` or a temporary folder. Never on a library found above the repository, or one that `NIBKEEP_LIBRARY` names: a person's own library may be one ([the plan](docs/Plan.md#guards-for-builds-under-development)).
 - **Private data.** Never read `rig/power-switch/wifi.env`, which holds a Wi-Fi password. Samples of real personal data stay out of the repository.
-- **Git.** Never push to `main`: changes reach it by pull requests. Never force-push: a pushed commit stays as it is, and a fix goes on top. The one exception is a branch of the user's own whose commits still lack the sign-off. Commit only when asked; the development workflow of section 2 counts as asking.
+- **Git.** Never push to `main`: changes reach it by pull requests. Never force-push: a pushed commit stays as it is, and a fix goes on top. The only exceptions are for a branch of the user's own: when its commits still lack the sign-off, or when it conflicts with `main` and is rebased onto it. Push it with `--force-with-lease` then. Commit only when asked; the development workflow of section 2 counts as asking.
 - **Deleting.** Look before deleting or overwriting. Don't `pkill` patterns that could match your own shell.
 - **Documentation:**
   - No personal information about the user, nor anything of their own use of NibKeep, such as what they keep in it or on which devices.

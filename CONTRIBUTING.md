@@ -28,7 +28,7 @@ For a small fix, just send a pull request. Before larger work, open an issue, or
 
 You need a current stable [Rust](https://rustup.rs/) toolchain and a C compiler.
 
-1. Fork the repository, clone your fork, and make a branch.
+1. Fork the repository, clone your fork, and make a branch, such as `feature/shell-completions` or `fix/wrong-date`. The [conventions](#conventions) say how to name it.
 
 2. Make the change, with a test that fails without it.
 
@@ -59,6 +59,14 @@ What cargo starts inside the repository's folder never opens a NibKeep library o
 ## What happens to a pull request
 
 - **The maintainer reviews it,** and may ask for changes. Push them as further commits, which are easier to review than a rewritten branch.
+- **If it conflicts with `main`,** put your branch on top of the newest `main`, and replace the pushed one:
+
+  ```sh
+  git fetch https://github.com/nibkeep/nibkeep main
+  git rebase FETCH_HEAD
+  git push --force-with-lease
+  ```
+
 - **It is merged once the checks pass** and the questions are settled. Several small commits may be squashed into one.
 - **If it does not fit,** you get the reason. [GOVERNANCE.md](GOVERNANCE.md) says who decides, and how.
 
@@ -76,6 +84,11 @@ The conventions are described in the [plan](docs/Plan.md#3-engineering-conventio
 - **No secrets in logs,** error messages or panic messages.
 - **Errors** use `thiserror`, in the libraries and in `nib` alike.
 - **Dependencies** are added sparingly. Their licenses must be among those allowed in `deny.toml`: GPL, AGPL and LGPL code cannot be used.
+- **Branch names** start with the kind of change, followed by a few words in lower case with hyphens between them:
+  - `feature/` for something new
+  - `fix/` for a bug
+  - `docs/` for documents only
+  - `chore/` for everything else, such as tests, continuous integration and refactoring
 - **Commit messages** have a subject line that says what the commit does, and a short body where the reason is not plain.
 
 ## Using AI tools
@@ -92,7 +105,7 @@ Every commit needs a `Signed-off-by` line. By adding it, you certify the [Develo
 git commit -s
 ```
 
-If you forgot it, `git rebase --signoff main` adds it to every commit of your branch. If the branch is pushed already, `git push --force-with-lease` then replaces it: that is the one good reason to rewrite a branch under review. Only a person can certify this, so an AI agent does not add the line by itself.
+If you forgot it, `git rebase --signoff main` adds it to every commit of your branch. If the branch is pushed already, `git push --force-with-lease` then replaces it. This and a conflict with `main` are the only good reasons to rewrite a branch under review. Only a person can certify where a change comes from, so an AI agent does not add the line by itself.
 
 There is no contributor license agreement. You keep the copyright to your contributions.
 
