@@ -12,6 +12,7 @@ This book holds the documentation, in the order to read it:
 - [Specifications](spec/README.md): the formats NibKeep stores and sends, precise enough to write another implementation.
 - [Development plan](Plan.md): how NibKeep gets built, phase by phase, and how it is tested.
 - [Known limits](Known-limits.md): what NibKeep does not do yet, or does imperfectly.
+- [Development](Development.md): how to build, test, measure and release NibKeep.
 - [Working with AI agents](Agents.md): how AI agents should read and change the data people keep in NibKeep.
 
 The documentation and specifications are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

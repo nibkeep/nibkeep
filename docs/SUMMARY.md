@@ -20,4 +20,5 @@
   - [Plugins](spec/plugins.md)
 - [Development plan](Plan.md)
 - [Known limits](Known-limits.md)
+- [Development](Development.md)
 - [Working with AI agents](Agents.md)

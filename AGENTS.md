@@ -46,7 +46,7 @@ For each step:
 
 ## 3. Benchmarks
 
-How to run and record them is in `CONTRIBUTING.md` (Benchmarks), including profiling memory with `dhat`; what each number is for, and the budgets, in `docs/Plan.md` (section 4, Benchmarks). In short:
+How to run and record them is in `docs/Development.md` (Benchmarks), including profiling memory with `dhat`; what each number is for, and the budgets, in `docs/Plan.md` (section 4, Benchmarks). In short:
 
 - **The results repository.** Results go to a private Git repository of their own, cloned into `bench-results` in the checkout, which Git ignores, or into the folder that `NIBKEEP_BENCH_RESULTS` names. Its branches are named after this repository's.
 - **The usual run.** `python3 scripts/bench-record.py --push` records a commit on a computer; a device takes `--on android`, with `ANDROID_NDK_HOME`, or `--on ssh:HOST`. The script finds the machine by what its system tells of the hardware, in `machines/*.toml` in the results repository, and describes a machine that none fits, with a label of its own. Record on the devices you have.
@@ -86,7 +86,7 @@ How to run and record them is in `CONTRIBUTING.md` (Benchmarks), including profi
   - Other projects are named only neutrally, without judging them.
   - `HANDOVER.md`, which is not committed, holds only the stage of the implementation: what is built, what is not, and what waits for the user. It is no diary: how a step was built is in its commit, and a step's review, checks and CI runs are not kept.
   - `CLAUDE.local.md`, not committed either, holds what is true only of the user's computer, devices, accounts and data.
-  - What others can use goes to the documentation: how to build and test in `CONTRIBUTING.md`, known limits and tests that fail now and then in `docs/Known-limits.md`, technical decisions and their reasons in `docs/Technical-design.md`, changed in place when a decision changes.
+  - What others can use goes to the documentation: how to take part in `CONTRIBUTING.md`, how to build, test and measure in `docs/Development.md`, known limits and tests that fail now and then in `docs/Known-limits.md`, technical decisions and their reasons in `docs/Technical-design.md`, changed in place when a decision changes.
   - Keep politically sensitive place names out.
 - **Writing style.** Plain English, short sentences, one idea each. Say a thing once, in the document it belongs to, and link to it from the others. Say what is, not how it came to be. A distinction people find elusive is a design smell.
 - **Threat priorities.** One infected device must not damage the others. Memory theft matters only for passwords and other secrets.
