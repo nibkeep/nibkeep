@@ -2,6 +2,7 @@
 
 [Introduction](README.md)
 
+- [Getting started](Getting-started.md)
 - [Design guidelines](Design.md)
 - [Technical design](Technical-design.md)
 - [Specifications](spec/README.md)
@@ -20,4 +21,5 @@
   - [Plugins](spec/plugins.md)
 - [Development plan](Plan.md)
 - [Known limits](Known-limits.md)
+- [Development](Development.md)
 - [Working with AI agents](Agents.md)

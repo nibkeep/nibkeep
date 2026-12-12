@@ -7,11 +7,13 @@ NibKeep is a local-first, peer-to-peer system for personal data. It keeps a type
 
 This book holds the documentation, in the order to read it:
 
+- [Getting started](Getting-started.md): a first library, its first entries, and a second computer that syncs with it.
 - [Design guidelines](Design.md): what NibKeep is for, its principles, scenarios and core concepts.
 - [Technical design](Technical-design.md): how NibKeep is built, and why.
 - [Specifications](spec/README.md): the formats NibKeep stores and sends, precise enough to write another implementation.
 - [Development plan](Plan.md): how NibKeep gets built, phase by phase, and how it is tested.
 - [Known limits](Known-limits.md): what NibKeep does not do yet, or does imperfectly.
+- [Development](Development.md): how to build, test, measure and release NibKeep.
 - [Working with AI agents](Agents.md): how AI agents should read and change the data people keep in NibKeep.
 
 The documentation and specifications are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

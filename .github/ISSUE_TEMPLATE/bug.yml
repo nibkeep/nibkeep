@@ -1,0 +1,49 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time! Issues are public, so please leave out passphrases, recovery codes, files from a library's `.nib` folder and other private data. Replace names in what you paste, if they are private.
+
+        If the bug lets someone read or change what they should not, [report it privately](https://github.com/nibkeep/nibkeep/security/advisories/new) instead.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead. Paste messages as text.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it ourselves?
+      description: The commands or steps, from a new library if you can. If it shows only with your own data, or only now and then, say so.
+      placeholder: |
+        1. nib init
+        2. nib new person name="Ada Lovelace"
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `nib --version` prints, or the version of the `nibkeep` crate.
+      placeholder: nib 0.3.0 (56ceebdca684)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The operating system and its version. For a problem with syncing, of every device that takes part.
+      placeholder: Windows 11 25H2, and Fedora 43
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: For example the kind of drive or network, whether it worked before, or the entry in the known limits that comes close.

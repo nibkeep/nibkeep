@@ -1,5 +1,5 @@
 # The documentation as a book: `mdbook serve --open` shows it, and rebuilds it on every
-# save. See CONTRIBUTING.md for the tools it needs.
+# save. See docs/Development.md for the tools it needs.
 
 [book]
 title = "NibKeep"
