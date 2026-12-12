@@ -150,6 +150,42 @@ fn a_field_is_secret_if_any_type_says_so() {
 }
 
 #[test]
+fn a_field_shows_the_types_added_after_it_was_asked_for() {
+	let mut rng = TestRng::new("asked before");
+	let password = name("org.example.password");
+	let hint = name("org.example.hint");
+	let mut types = Types::new();
+	types.add(
+		TypeDef::new(TypeName::from_static("org.example.login"), 1)
+			.with_field(password.clone(), FieldDef::new(ValueKind::Text)),
+	);
+	assert!(!types.field(&password).expect("defined").is_secret());
+	assert!(!types.secret_fields().contains(&password));
+	assert!(types.field(&hint).is_none());
+
+	// In code.
+	types.add(
+		TypeDef::new(TypeName::from_static("org.example.account"), 1)
+			.with_field(password.clone(), FieldDef::new(ValueKind::Text).secret()),
+	);
+	assert!(types.field(&password).expect("defined").is_secret());
+	assert!(types.secret_fields().contains(&password));
+
+	// In the space.
+	let mut state = State::new();
+	let number = name("org.example.number");
+	let card = TypeDef::new(TypeName::from_static("org.example.card"), 1)
+		.with_field(hint.clone(), FieldDef::new(ValueKind::Text).many())
+		.with_field(number.clone(), FieldDef::new(ValueKind::Integer));
+	assert!(!types.one_value_fields().contains(&number));
+	apply(&mut state, &Types::new().define(&card, &mut rng), 1);
+	types.read(&state).infallible();
+	let defined = types.field(&hint).expect("defined");
+	assert_eq!(defined.multiplicity(), Multiplicity::Many);
+	assert!(types.one_value_fields().contains(&number));
+}
+
+#[test]
 fn a_deleted_field_definition_leaves_the_type() {
 	let mut rng = TestRng::new("deleted");
 	let mut state = State::new();

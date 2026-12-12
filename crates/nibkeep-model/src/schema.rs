@@ -2,8 +2,8 @@
 //! that the space defines as entities. `docs/spec/model.md` describes the format.
 
 use std::collections::{BTreeMap, BTreeSet};
-
 use std::convert::Infallible;
+use std::sync::OnceLock;
 
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, StatementId};
@@ -88,6 +88,10 @@ pub struct Types {
 	space: BTreeMap<TypeName, TypeDef>,
 	/// Both combined, those in code first.
 	combined: BTreeMap<TypeName, TypeDef>,
+	/// The definition of each field that a type lists, as [`Types::field`] gives it: combined
+	/// when first asked for, and dropped when the types change. Searching and showing ask
+	/// for fields' definitions many times, and combining one goes through every type.
+	fields: OnceLock<BTreeMap<FieldName, FieldDef>>,
 	/// For each type that the space defines, the entities that define it.
 	entities: BTreeMap<TypeName, BTreeSet<EntityId>>,
 	/// For each type that the space defines, the first entity that defines each of its
@@ -111,6 +115,7 @@ impl Types {
 			code: BTreeMap::new(),
 			space: BTreeMap::new(),
 			combined: BTreeMap::new(),
+			fields: OnceLock::new(),
 			entities: BTreeMap::new(),
 			field_entities: BTreeMap::new(),
 			marked: BTreeSet::new(),
@@ -210,6 +215,27 @@ impl Types {
 	/// The definition of a field, combined from every type that lists it.
 	#[must_use]
 	pub fn field(&self, name: &FieldName) -> Option<FieldDef> {
+		self.fields().get(name).cloned()
+	}
+
+	/// The definition of every field that a type lists, combined as [`Types::field`] gives it.
+	fn fields(&self) -> &BTreeMap<FieldName, FieldDef> {
+		self.fields.get_or_init(|| {
+			let names: BTreeSet<&FieldName> = self
+				.combined
+				.values()
+				.flat_map(TypeDef::fields)
+				.map(|(name, _)| name)
+				.collect();
+			names
+				.into_iter()
+				.filter_map(|name| Some((name.clone(), self.combine_field(name)?)))
+				.collect()
+		})
+	}
+
+	/// The definition of a field, combined anew from every type that lists it.
+	fn combine_field(&self, name: &FieldName) -> Option<FieldDef> {
 		// A field that NibKeep defines is defined by NibKeep alone, so that no app or space
 		// changes how, for example, every entity's name is shown.
 		self.nibkeep_field(name).or_else(|| {
@@ -236,16 +262,10 @@ impl Types {
 
 	/// The fields of every type for which a definition says yes, ordered by name.
 	fn fields_where(&self, test: impl Fn(&FieldDef) -> bool) -> BTreeSet<FieldName> {
-		let names: BTreeSet<&FieldName> = self
-			.combined
-			.values()
-			.flat_map(TypeDef::fields)
-			.map(|(name, _)| name)
-			.collect();
-		names
-			.into_iter()
-			.filter(|name| self.field(name).as_ref().is_some_and(&test))
-			.cloned()
+		self.fields()
+			.iter()
+			.filter(|(_, definition)| test(definition))
+			.map(|(name, _)| name.clone())
 			.collect()
 	}
 
@@ -560,6 +580,7 @@ impl Types {
 			(None, None) => return,
 		};
 		self.combined.insert(name.clone(), combined);
+		self.fields = OnceLock::new();
 	}
 }
 
