@@ -1,0 +1,30 @@
+name: Feature request
+description: Something that NibKeep should do, or do better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [plan](https://nibkeep.org/nibkeep/Plan.html#5-phases) says what comes next, and the [known limits](https://nibkeep.org/nibkeep/Known-limits.html) what is missing so far. If yours is there, a request still helps: it tells us what matters to people.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: The situation, and what stands in the way today. An example from your own life says more than a general one.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: If you have an idea. A command and what it would print is plenty.
+  - type: textarea
+    id: instead
+    attributes:
+      label: What do you do instead now?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - label: Yes, once we agree on how it should work
