@@ -64,14 +64,15 @@ machine, kind, data revision and recipe, by the time they were measured. A numbe
 then ends with an error; a number more than 20% better is noted, and so is a change of Rust
 version, which can explain a difference by itself. The results are committed; `--push`
 pushes them, and main too, with the machines' descriptions, rebasing on what other machines
-pushed first. Where origin cannot be reached, the run goes on with what this computer has,
-and records here.
+pushed first. Where origin cannot be reached, or does not answer in time, the run goes on
+with what this computer has, and records here.
 
 The libraries are made on a disk, never in memory, as scripts/libraries.py says: on this
 computer in target/bench-libraries, and on a device in the run's directory there.
 """
 
 import argparse
+import contextlib
 import datetime
 import importlib.util
 import json
@@ -82,9 +83,11 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -133,6 +136,11 @@ NO_MODEL = {
 	"system product name", "to be filled by o.e.m.", "default string", "not applicable", "none",
 	"o.e.m.", "unknown", "standard pc",
 }
+# How long git may take to fetch from origin or push to it, a data revision of some megabytes
+# among the rest.
+ORIGIN_SECONDS = 120
+# How many times a push is tried.
+PUSHES = 3
 # How many times each nib command runs.
 NIB_RUNS = 10
 # What the names of programs end with.
@@ -174,6 +182,44 @@ def git_bytes(*arguments, cwd):
 	return done.stdout
 
 
+def git_origin(*arguments, cwd):
+	"""Runs git for what talks to origin. A connection can stall without failing, so git is
+	ended after ORIGIN_SECONDS, which counts as a failure. What it prints goes to files: a
+	pipe would stay open, and be waited for, as long as any program that git started runs."""
+	command = ["git", *arguments]
+	with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+		process = subprocess.Popen(command, cwd=cwd, stdout=output, stderr=errors)
+		stalled = ""
+		try:
+			process.wait(ORIGIN_SECONDS)
+		except subprocess.TimeoutExpired:
+			stalled = f"git {arguments[0]} did not finish in {ORIGIN_SECONDS} seconds, and was ended"
+		finally:
+			if process.poll() is None:
+				end(process)
+		output.seek(0)
+		errors.seek(0)
+		printed, problems = (file.read().decode(errors="replace") for file in (output, errors))
+	return subprocess.CompletedProcess(command, process.returncode, printed, f"{problems}{stalled}".strip())
+
+
+def end(process):
+	"""Ends a process and those it started, such as git's ssh, which would go on without it."""
+	if sys.platform == "win32":
+		subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+	else:
+		listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True).stdout
+		parents = [tuple(map(int, line.split())) for line in listed.splitlines()]
+		family = [process.pid]
+		for member in family:
+			family.extend(pid for pid, parent in parents if parent == member)
+		for pid in family[1:]:
+			with contextlib.suppress(ProcessLookupError):
+				os.kill(pid, signal.SIGKILL)
+	process.kill()
+	process.wait()
+
+
 # The results repository.
 
 
@@ -212,14 +258,23 @@ def remote_has(results, branch):
 	what this computer has, and records here: measuring needs no network."""
 	if not has_origin(results):
 		return False
-	done = subprocess.run(
-		["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"],
-		cwd=results, capture_output=True, text=True, encoding="utf-8",
-	)
+	done = git_origin("ls-remote", "--heads", "origin", f"refs/heads/{branch}", cwd=results)
 	if done.returncode != 0:
-		print(f"origin cannot be reached, so {branch} is not brought up to date: {done.stderr.strip()}", file=sys.stderr)
+		print(f"origin cannot be reached, so {branch} is not brought up to date: {done.stderr}", file=sys.stderr)
 		return False
 	return bool(done.stdout.strip())
+
+
+def fetched(results, branch):
+	"""Whether origin has the branch and it could be fetched, to refs/remotes/origin."""
+	if not remote_has(results, branch):
+		return False
+	done = git_origin(
+		"fetch", "--quiet", "origin", f"refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=results,
+	)
+	if done.returncode != 0:
+		print(f"{branch} cannot be fetched, so it is not brought up to date: {done.stderr}", file=sys.stderr)
+	return done.returncode == 0
 
 
 def code_branch(given):
@@ -252,12 +307,8 @@ def clean_results(results, allowed):
 def update(results, branch):
 	"""Brings the branch checked out up to date with origin's, if origin has it and can be
 	reached."""
-	if not remote_has(results, branch):
-		return
-	if not git_succeeds("fetch", "--quiet", "origin", f"refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=results):
-		print(f"origin cannot be reached, so {branch} is not brought up to date", file=sys.stderr)
-		return
-	git("rebase", "--quiet", "--autostash", f"refs/remotes/origin/{branch}", cwd=results)
+	if fetched(results, branch):
+		git("rebase", "--quiet", "--autostash", f"refs/remotes/origin/{branch}", cwd=results)
 
 
 def switch(results, branch):
@@ -265,8 +316,7 @@ def switch(results, branch):
 	from main the first time."""
 	if git_succeeds("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=results):
 		git("switch", "--quiet", branch, cwd=results)
-	elif remote_has(results, branch):
-		git("fetch", "--quiet", "origin", f"refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=results)
+	elif fetched(results, branch):
 		git("switch", "--quiet", "--create", branch, "--track", f"origin/{branch}", cwd=results)
 	else:
 		git("switch", "--quiet", "--create", branch, "refs/heads/main", cwd=results)
@@ -275,17 +325,19 @@ def switch(results, branch):
 
 def push(results, branch):
 	"""Pushes the branch, which is checked out; if another machine pushed first, rebases on
-	it and tries again. Each machine writes its own files, so rebasing never conflicts. The
-	results stay committed here when it fails."""
-	for _ in range(3):
-		done = subprocess.run(
-			["git", "push", "--quiet", "--set-upstream", "origin", branch],
-			cwd=results, capture_output=True, text=True,
-		)
+	it and tries again, as it does when the push stalls. Each machine writes its own files, so
+	rebasing never conflicts. The results stay committed here when it fails."""
+	for attempt in range(PUSHES):
+		if attempt:
+			print(f"Trying the push of {branch} again, which failed:\n{done.stderr}", file=sys.stderr)
+			update(results, branch)
+		done = git_origin("push", "--quiet", "--set-upstream", "origin", branch, cwd=results)
 		if done.returncode == 0:
 			return
-		update(results, branch)
-	sys.exit(f"git push failed, and the results wait in {results}:\n{done.stderr.strip()}")
+	sys.exit(
+		f"git push failed, and the results wait in {results}:\n{done.stderr}\n"
+		f"To push them: git -C {results} push origin {branch}"
+	)
 
 
 # Data revisions.

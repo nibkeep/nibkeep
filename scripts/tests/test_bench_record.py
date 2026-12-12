@@ -9,7 +9,10 @@ import io
 import json
 import os
 import pathlib
+import shlex
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -24,6 +27,19 @@ IDENTITY = {
 	"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
 	"GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
 }
+
+# An ssh whose other end is the repository in TEST_ORIGIN, on this computer. Where the file
+# TEST_STALL is, it removes it and stalls: it connects to the port the file names, and waits.
+SSH = """
+import os, pathlib, socket, subprocess, sys
+stall = pathlib.Path(os.environ["TEST_STALL"])
+if stall.exists():
+	port = int(stall.read_text())
+	stall.unlink()
+	socket.create_connection(("127.0.0.1", port)).recv(1)
+service = sys.argv[-1].split()[0].removeprefix("git-")
+sys.exit(subprocess.run(["git", service, os.environ["TEST_ORIGIN"]]).returncode)
+"""
 
 
 def run(*arguments, cwd):
@@ -151,6 +167,55 @@ class Branches(Repositories):
 		self.assertEqual(run("git", "branch", "--show-current", cwd=results), "faster-search")
 		quietly(record.record, results, "linux-desktop", [result("t1", commit="a")])
 		self.assertEqual(run("git", "log", "-1", "--format=%s", cwd=results), "Results of a on linux-desktop")
+
+	def test_a_push_that_stalls_is_ended_and_tried_again(self):
+		results = self.results()
+		origin = self.root / "origin"
+		run("git", "init", "--quiet", "--bare", "--initial-branch", "main", str(origin), cwd=self.root)
+		run("git", "remote", "add", "origin", "ssh://origin/results", cwd=results)
+		(self.root / "ssh.py").write_text(SSH)
+		listener = socket.create_server(("127.0.0.1", 0))
+		self.addCleanup(listener.close)
+		(self.root / "stall").write_text(str(listener.getsockname()[1]))
+		ssh = [pathlib.Path(sys.executable).as_posix(), (self.root / "ssh.py").as_posix()]
+		environment = {
+			"GIT_SSH_COMMAND": shlex.join(ssh), "GIT_SSH_VARIANT": "ssh",
+			"TEST_ORIGIN": str(origin), "TEST_STALL": str(self.root / "stall"),
+		}
+		with mock.patch.dict(os.environ, environment), mock.patch.object(record, "ORIGIN_SECONDS", 5):
+			quietly(record.push, results, "main")
+		self.assertEqual(run("git", "rev-parse", "main", cwd=origin), run("git", "rev-parse", "main", cwd=results))
+		# The ssh that stalled is ended too, which closes its connection.
+		listener.settimeout(10)
+		stalled, _ = listener.accept()
+		with stalled:
+			stalled.settimeout(10)
+			with contextlib.suppress(ConnectionResetError):
+				self.assertEqual(stalled.recv(1), b"")
+
+	def test_a_push_that_keeps_failing_says_how_to_push_by_hand(self):
+		results = self.results()
+		run("git", "remote", "add", "origin", str(self.root / "nowhere"), cwd=results)
+		with self.assertRaises(SystemExit) as ended:
+			quietly(record.push, results, "main")
+		self.assertIn(f"git -C {results} push origin main", str(ended.exception))
+
+	def test_a_results_branch_that_cannot_be_fetched_starts_from_main(self):
+		results = self.results()
+		origin = self.root / "origin"
+		run("git", "clone", "--quiet", "--bare", str(results), str(origin), cwd=self.root)
+		run("git", "branch", "faster-search", cwd=origin)
+		run("git", "remote", "add", "origin", str(origin), cwd=results)
+		reach = record.git_origin
+
+		def without_fetch(*arguments, cwd):
+			if arguments[0] == "fetch":
+				return subprocess.CompletedProcess(arguments, 1, "", "stalled")
+			return reach(*arguments, cwd=cwd)
+
+		with mock.patch.object(record, "git_origin", without_fetch):
+			quietly(record.switch, results, "faster-search")
+		self.assertEqual(run("git", "branch", "--show-current", cwd=results), "faster-search")
 
 	def test_changes_to_results_by_hand_stop_the_run(self):
 		results = self.results()
