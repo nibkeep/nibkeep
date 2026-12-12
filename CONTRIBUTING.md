@@ -99,7 +99,7 @@ You may use AI tools. What you send is yours all the same: read and understand e
 
 ## Signing off your commits
 
-Every commit needs a `Signed-off-by` line. By adding it, you certify the [Developer Certificate of Origin](https://developercertificate.org/): that you wrote the change or otherwise have the right to submit it under the project's licenses. Git adds the line for you:
+Every commit needs a `Signed-off-by` line. By adding it, you certify the [Developer Certificate of Origin](https://developercertificate.org/): that you wrote the change or otherwise have the right to submit it under the project's licenses. Git adds the line for you, and continuous integration checks that it is there:
 
 ```sh
 git commit -s

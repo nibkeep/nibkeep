@@ -1,0 +1,25 @@
+# Checks that every commit of a pull request is signed off, as CONTRIBUTING.md asks.
+
+name: Sign-off
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the check still running for the old one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sign-off:
+    name: Sign-off
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All of the history, which tells the pull request's commits from its base's.
+          fetch-depth: 0
+      - run: python3 scripts/check-sign-off.py "origin/$GITHUB_BASE_REF"
