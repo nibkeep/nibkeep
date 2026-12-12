@@ -2,6 +2,7 @@
 
 [Introduction](README.md)
 
+- [Getting started](Getting-started.md)
 - [Design guidelines](Design.md)
 - [Technical design](Technical-design.md)
 - [Specifications](spec/README.md)
