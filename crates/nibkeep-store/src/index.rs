@@ -1305,9 +1305,47 @@ mod tests {
 		}
 	}
 
-	/// A search that looks at every current statement, to compare the index with: of a
-	/// field whose last writer wins, at the one written last, and of equal values merged
-	/// together, at the statement that shows them.
+	/// The value that a current statement shows, as the indexes hold it: of a field whose
+	/// last writer wins, only the one written last shows its own; of a field with a history,
+	/// edits made apart merge, and the statement that shows their value, under the smallest
+	/// of their IDs, shows the merge, the others nothing.
+	fn shown_value(state: &SpaceState, fields: Fields<'_>, statement: &Statement) -> Option<Value> {
+		if fields.last_writer_wins.contains(&statement.field) {
+			let last = state
+				.last_written(statement.entity, &statement.field)
+				.infallible();
+			return last
+				.is_some_and(|last| last.id == statement.id)
+				.then(|| statement.value.clone());
+		}
+		let canonical = state.canonical(statement.entity).infallible();
+		let history = state
+			.merged(canonical)
+			.infallible()
+			.into_iter()
+			.any(|member| {
+				state
+					.storage()
+					.has_history(member, &statement.field)
+					.infallible()
+			});
+		if !history {
+			return Some(statement.value.clone());
+		}
+		state
+			.values(
+				canonical,
+				&statement.field,
+				Some(&FieldDef::new(ValueKind::Text)),
+			)
+			.infallible()
+			.into_iter()
+			.find(|value| value.statement.id == statement.id)
+			.map(|value| value.statement.value.clone())
+	}
+
+	/// A search that looks at every current statement, to compare the index with, at the
+	/// value each shows.
 	fn every_statement(state: &SpaceState, fields: Fields<'_>, query: &str) -> Vec<Found> {
 		let words = words(query);
 		let Some(last) = words.len().checked_sub(1) else {
@@ -1315,47 +1353,14 @@ mod tests {
 		};
 		let mut entities: BTreeMap<EntityId, (Vec<bool>, BTreeSet<StatementId>)> = BTreeMap::new();
 		for statement in state.statements().infallible() {
-			let Value::Text(text) = &statement.value else {
-				continue;
-			};
 			if fields::is_reserved(&statement.field) {
 				continue;
 			}
-			if fields.last_writer_wins.contains(&statement.field)
-				&& state
-					.last_written(statement.entity, &statement.field)
-					.infallible()
-					.is_none_or(|last| last.id != statement.id)
-			{
+			let Some(Value::Text(text)) = shown_value(state, fields, &statement) else {
 				continue;
-			}
-			// Of a field with a history, equal values merge, and only the statement that
-			// shows each value counts.
+			};
 			let canonical = state.canonical(statement.entity).infallible();
-			let history = state
-				.merged(canonical)
-				.infallible()
-				.into_iter()
-				.any(|member| {
-					state
-						.storage()
-						.has_history(member, &statement.field)
-						.infallible()
-				});
-			if history
-				&& !state
-					.values(
-						canonical,
-						&statement.field,
-						Some(&FieldDef::new(ValueKind::Text)),
-					)
-					.infallible()
-					.iter()
-					.any(|value| value.statement.id == statement.id)
-			{
-				continue;
-			}
-			let held = self::words(text);
+			let held = self::words(&text);
 			let (matched, statements) = entities
 				.entry(canonical)
 				.or_insert_with(|| (vec![false; words.len()], BTreeSet::new()));
@@ -1383,17 +1388,16 @@ mod tests {
 		found
 	}
 
-	/// The entities that a name finds, looked for in every current statement: of a field
-	/// whose last writer wins, in the one written last.
+	/// The entities that a name finds, looked for in every current statement, in the value
+	/// each shows.
 	fn every_name(state: &SpaceState, fields: Fields<'_>, lowered: &str) -> Vec<EntityId> {
 		let mut named = BTreeSet::new();
 		for statement in state.statements().infallible() {
-			if fields::name_key(&statement.field, &statement.value).as_deref() == Some(lowered)
-				&& (!fields.last_writer_wins.contains(&statement.field)
-					|| state
-						.last_written(statement.entity, &statement.field)
-						.infallible()
-						.is_some_and(|last| last.id == statement.id))
+			if !fields::can_name(&statement.field) {
+				continue;
+			}
+			if let Some(value) = shown_value(state, fields, &statement)
+				&& fields::name_key(&statement.field, &value).as_deref() == Some(lowered)
 			{
 				named.insert(state.canonical(statement.entity).infallible());
 			}
