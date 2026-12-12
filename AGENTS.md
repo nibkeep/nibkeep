@@ -93,7 +93,7 @@ How to run and record them is in `docs/Development.md` (Benchmarks), including p
   - Keep politically sensitive place names out.
 - **Writing style.** Plain English, short sentences, one idea each. Say a thing once, in the document it belongs to, and link to it from the others. Say what is, not how it came to be. A distinction people find elusive is a design smell.
 - **Threat priorities.** One infected device must not damage the others. Memory theft matters only for passwords and other secrets.
-- **Formats at version 1.** A format changes only by a new version, which every later version of NibKeep reads (`docs/Plan.md`, "Version 1 of the formats"). Post-quantum security is the exception while NibKeep holds no one else's data: its formats replace what they change (`docs/Plan.md`, "Post-quantum foundations").
+- **Formats at version 1.** A format changes only by a new version, which every later version of NibKeep reads (`docs/Plan.md`, "Version 1 of the formats").
 
 ## 7. Pitfalls
 
