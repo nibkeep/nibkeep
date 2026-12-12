@@ -1,0 +1,13 @@
+# Proposes newer versions of the actions that the workflows use, which are pinned to
+# commits and so never change by themselves. One pull request a month holds them all.
+
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
