@@ -1,6 +1,7 @@
 # Checks every push to main and every pull request, and looks for new
 # security advisories once a week. The jobs on macOS run only in the weekly
-# run and when started by hand, not for pushes or pull requests. A push to main
+# run and when started by hand, not for pushes or pull requests. The long tests
+# are skipped for a pull request that changes no file they read. A push to main
 # also publishes the documents as a book, on GitHub Pages.
 # Third-party actions are pinned to commits; the comment names the version.
 
@@ -63,20 +64,35 @@ jobs:
       # disk; line tables still say where a test failed.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      # Even so, the tests' programs leave the Linux runner's disk less than 1 GiB free,
-      # below which a library refuses what it receives, so the tests that sync miss it.
-      # Tools that this job never uses go, in the background while it builds.
-      - name: Make room on the disk
-        if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out merged into its base. The second commit is the
+          # base, which tells what it changes.
+          fetch-depth: 2
+      # The steps below are skipped and not the job, which main requires: a skipped job of
+      # a matrix does not report under its name, and the pull request could not be merged.
+      # A push to main always runs the tests: a run that waits gives way to a newer push,
+      # and code that it was to test would go untested if that one changed only documents.
+      - name: Whether the pull request needs the tests
+        id: change
+        if: github.event_name == 'pull_request'
+        run: python scripts/tests-needed.py
+      # Even with line tables only, the tests' programs leave the Linux runner's disk less
+      # than 1 GiB free, below which a library refuses what it receives, so the tests that
+      # sync miss it. Tools that this job never uses go, in the background while it builds.
+      - name: Make room on the disk
+        if: runner.os == 'Linux' && steps.change.outputs.tests != 'skip'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-09
+        if: steps.change.outputs.tests != 'skip'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.change.outputs.tests != 'skip'
       - run: cargo test --locked --workspace --all-features
+        if: steps.change.outputs.tests != 'skip'
       - name: The room the tests left on the disk
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && steps.change.outputs.tests != 'skip'
         run: df -h .
 
   msrv:

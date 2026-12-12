@@ -44,7 +44,7 @@ You need a current stable [Rust](https://rustup.rs/) toolchain and a C compiler.
 
 4. Commit with [your sign-off](#signing-off-your-commits), push the branch to your fork, and open a pull request. Say what the change is for, and how you tested it. One pull request does one thing.
 
-The whole test suite takes half an hour or more, so leave it to continuous integration. That runs it on Linux and Windows for every pull request, which takes an hour or two. Someone has to approve the first run for a new contributor. To run most of what it checks yourself:
+The whole test suite takes half an hour or more, so leave it to continuous integration. That runs it on Linux and Windows for every pull request, which takes an hour or two, but skips it where only documents or scripts changed. Someone has to approve the first run for a new contributor. To run most of what it checks yourself:
 
 ```sh
 cargo test --workspace --all-features
