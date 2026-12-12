@@ -243,7 +243,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads, but for post-quantum security ([below](#post-quantum-foundations)): the log and the sync protocol are at version 3, and the export, the key file, plugins' packages, identity and cryptography at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the sync protocol are at version 3, and the export, the key file, plugins' packages, identity and cryptography at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 
@@ -255,7 +255,9 @@ What comes next is meant to add to the formats, never to change them:
 
 #### Post-quantum foundations
 
-Post-quantum security is the exception while NibKeep holds no one else's data: its formats replace what they change. So no library keeps a classical key that it would later have to retire, and no rule has to move a space from one suite to another. Version 2 of the sync protocol takes the hybrid key exchange X25519MLKEM768 alone, and replicas of version 1 cannot connect to it. Hybrid signatures ([technical design](Technical-design.md#41-hybrid-signatures)) came the same way: version 3 of the log and the sync protocol, and version 2 of the key file, plugins' packages, identity and cryptography. No library is carried over from the versions before, as none was in use: a library made before them is made anew.
+Post-quantum security replaced formats in place, before any library was in use. So no library keeps a classical key that it would later have to retire, and no rule has to move a space from one suite to another. Version 2 of the sync protocol takes the hybrid key exchange X25519MLKEM768 alone, and replicas of version 1 cannot connect to it. Hybrid signatures ([technical design](Technical-design.md#41-hybrid-signatures)) came with version 3 of the log and the sync protocol, and version 2 of the key file, plugins' packages, identity and cryptography. A library made before them is made anew.
+
+No format is replaced this way again. What is left of the post-quantum work adds to the formats, or makes a new version like any other change: signed releases and a suite for signing keys inside secure hardware ([technical design](Technical-design.md#19-decided-not-built-yet)), and a hybrid signature in a plugin's approval ([known limits](Known-limits.md)).
 
 The fixture of version 1 is `fixtures/libraries/v1`, written again with hybrid signatures, the one time a fixture was replaced. From now on fixtures are only ever added (`fixtures/README.md`).
 
