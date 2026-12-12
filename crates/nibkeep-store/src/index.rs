@@ -1305,11 +1305,15 @@ mod tests {
 		}
 	}
 
-	/// The value that a current statement shows, as the indexes hold it: of a field whose
-	/// last writer wins, only the one written last shows its own; of a field with a history,
-	/// edits made apart merge, and the statement that shows their value, under the smallest
-	/// of their IDs, shows the merge, the others nothing.
+	/// The value that a current statement shows, as the indexes hold it: a secret field's
+	/// none; of a field whose last writer wins, only the one written last shows its own; of
+	/// a field with a history, edits made apart merge, codes whole, and the statement that
+	/// shows their value, under the smallest of their IDs, shows the merge, the others
+	/// nothing.
 	fn shown_value(state: &SpaceState, fields: Fields<'_>, statement: &Statement) -> Option<Value> {
+		if fields.secret.contains(&statement.field) {
+			return None;
+		}
 		if fields.last_writer_wins.contains(&statement.field) {
 			let last = state
 				.last_written(statement.entity, &statement.field)
@@ -1332,12 +1336,14 @@ mod tests {
 		if !history {
 			return Some(statement.value.clone());
 		}
+		let definition = FieldDef::new(ValueKind::Text);
+		let definition = if fields.codes.contains(&statement.field) {
+			definition.code()
+		} else {
+			definition
+		};
 		state
-			.values(
-				canonical,
-				&statement.field,
-				Some(&FieldDef::new(ValueKind::Text)),
-			)
+			.values(canonical, &statement.field, Some(&definition))
 			.infallible()
 			.into_iter()
 			.find(|value| value.statement.id == statement.id)
