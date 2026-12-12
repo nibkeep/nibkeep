@@ -318,8 +318,9 @@ struct Touched {
 	merged: BTreeSet<EntityId>,
 	/// The entities they were, or are, merged into.
 	merged_into: BTreeSet<EntityId>,
-	/// The entities that merges taken out of the indexes showed under: where the statements
-	/// of the entities merged showed before.
+	/// Where the statements of the entities merged showed before: the entities that merges
+	/// taken out of the indexes showed under, and those that the statements moved showed
+	/// under.
 	merged_under: BTreeSet<EntityId>,
 	/// The fields that changed, with their entities, whose values may merge or conflict.
 	values: BTreeSet<(EntityId, FieldName)>,
@@ -451,7 +452,8 @@ where
 		return build(log, postings, fields);
 	}
 	// What is noted of the fields that changed is looked at again, and where merges moved
-	// statements, of every field of the entities they show under now, under those alone.
+	// statements, of every field of the entities they showed under before and show under
+	// now, under the latter alone.
 	let mut values = std::mem::take(&mut touched.values);
 	for &entity in touched
 		.merged
@@ -633,7 +635,10 @@ where
 /// show, and so do the statements in `fresh`, indexed by this change. Of every field whose
 /// last writer wins of an entity moved, the value written last among the entities merged
 /// together may have changed, for the entities merged into too: `touched` notes those
-/// fields, for the caller to look at again.
+/// fields, for the caller to look at again, and the entities that the statements showed
+/// under before, whose noted fields the caller looks at again. A merge into a smaller ID
+/// moves statements while the merge before it stays current, so where they showed is
+/// known only from what was indexed of them.
 ///
 /// Returns `false` if a statement turns out indexed as another entity's or field's than the
 /// state's statement of its ID: two different statements with one ID, which only a faulty
@@ -735,6 +740,7 @@ where
 			last_writer_wins.insert((entity, field.clone()));
 		}
 	}
+	merged_under.extend(under);
 	Ok(true)
 }
 
@@ -1541,6 +1547,43 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn a_merge_that_takes_precedence_moves_what_is_noted_of_the_entity_merged() {
+		let mut writer = Writer::new("a merge that takes precedence");
+		let title: FieldName = "org.nibkeep.title".parse().expect("a field name");
+		let (secret, last_writer_wins) = (BTreeSet::new(), BTreeSet::new());
+		let one_value = BTreeSet::from([title.clone()]);
+		let fields = Fields {
+			secret: &secret,
+			last_writer_wins: &last_writer_wins,
+			codes: &BTreeSet::new(),
+			one_value: &one_value,
+		};
+		let index = MemoryPostings::default();
+		let from = writer.rng.entity_id();
+		let (first, second) = (writer.rng.entity_id(), writer.rng.entity_id());
+		// Of two merges of an entity, the one into the smaller ID counts.
+		let (smaller, larger) = (first.min(second), first.max(second));
+		// Two titles compete, which is noted where they show.
+		for text in ["Ada", "Lovelace"] {
+			let statement = writer.statement(from, &title, Value::Text(text.to_owned()));
+			writer.commit(&index, fields, Operation::assert(statement));
+		}
+		let conflict = Noted {
+			merged: false,
+			conflict: true,
+		};
+		for into in [larger, smaller] {
+			let merge = writer.statement(from, &fields::MERGED_INTO, Value::Reference(into));
+			writer.commit(&index, fields, Operation::assert(merge));
+			let built = MemoryPostings::default();
+			build(&writer.log, &built, fields).infallible();
+			assert!(index == built, "{}", differences(&index, &built));
+			assert_eq!(index.noted(into, &title).infallible(), conflict);
+		}
+		assert_eq!(index.noted(larger, &title).infallible(), Noted::default());
+	}
+
 	/// Postings that count how often each word's and each beginning's statements are read,
 	/// and each candidate's own statements.
 	#[derive(Default)]
@@ -1686,24 +1729,34 @@ mod tests {
 		nibkeep_testkit::assert_empty!(words(" -- "));
 	}
 
-	/// Where two indexes differ: the statements indexed in one and not the other, or
-	/// differently, for a report.
+	/// Where two indexes differ, for a report: in each map that two indexes compare, the
+	/// keys held in one and not the other, or with other values. What is indexed of each
+	/// statement comes first, as the words, values, entities and names follow from it.
 	fn differences(index: &MemoryPostings, built: &MemoryPostings) -> String {
-		use std::fmt::Write as _;
+		use std::fmt::{Debug, Write as _};
+
+		fn compare<K: Debug + Ord, V: Debug + PartialEq>(
+			report: &mut String,
+			map: &str,
+			kept: &BTreeMap<K, V>,
+			expected: &BTreeMap<K, V>,
+		) {
+			for key in kept.keys().chain(expected.keys()).collect::<BTreeSet<_>>() {
+				let (kept, expected) = (kept.get(key), expected.get(key));
+				if kept != expected {
+					let _ = write!(report, "\n{map} {key:?}: kept {kept:?}, built {expected:?}");
+				}
+			}
+		}
 
 		let (index, built) = (index.0.borrow(), built.0.borrow());
 		let mut report = String::new();
-		for id in index
-			.indexed
-			.keys()
-			.chain(built.indexed.keys())
-			.collect::<BTreeSet<_>>()
-		{
-			let (kept, expected) = (index.indexed.get(id), built.indexed.get(id));
-			if kept != expected {
-				let _ = write!(report, "\n{id}: indexed as {kept:?}, built as {expected:?}");
-			}
-		}
+		compare(&mut report, "indexed", &index.indexed, &built.indexed);
+		compare(&mut report, "noted", &index.noted, &built.noted);
+		compare(&mut report, "word", &index.words, &built.words);
+		compare(&mut report, "value", &index.values, &built.values);
+		compare(&mut report, "shown under", &index.shown, &built.shown);
+		compare(&mut report, "name", &index.names, &built.names);
 		report
 	}
 
