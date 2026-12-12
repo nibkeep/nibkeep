@@ -144,7 +144,7 @@ nibkeep/
 - **Versions.** Formats and programs are numbered separately. Each format has its own version, a whole number stated in its specification ([version 1 of the formats](#version-1-of-the-formats)). The crates and `nib` follow [semantic versioning](https://semver.org/), as Cargo expects, and stay at 0.x while the engine's API still changes freely. Each release names the format versions it reads and writes. A 0.x release still keeps data for good: that promise belongs to the formats, not to the program's version number.
 - **Dependencies.** As few as possible ([P9](Design.md#p9-small-core-proven-building-blocks)). Their licenses must be permissive, such as MIT, Apache-2.0, BSD, ISC or Zlib, or MPL-2.0, so that closed apps and app stores stay possible. `cargo-deny` checks this, and checks them against the RustSec advisory database. `cargo-about` generates the license notices that apps must show.
 - **Phones from the start.** Continuous integration also builds the crates for iOS and Android, so nothing that phones cannot run slips in.
-- **Project files.** `LICENSE-MIT`, `LICENSE-APACHE` and `COPYRIGHT`; `CONTRIBUTING.md`, with the DCO sign-off; `CODE_OF_CONDUCT.md`; and `SECURITY.md`, with private vulnerability reporting.
+- **Project files.** `LICENSE-MIT`, `LICENSE-APACHE` and `COPYRIGHT`; `CONTRIBUTING.md`, with the DCO sign-off; `GOVERNANCE.md`, with who decides and what may be built on the engine; `CODE_OF_CONDUCT.md`; `SECURITY.md`, with private vulnerability reporting; and the forms for issues and pull requests in `.github/`.
 
 ## 4. Testing strategy
 
