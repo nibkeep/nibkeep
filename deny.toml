@@ -20,6 +20,9 @@ targets = [
 [advisories]
 # Crates with known vulnerabilities fail the check. Unmaintained and yanked
 # crates are reported too. Every ignored advisory needs a comment saying why.
+# Unmaintained crates count wherever they are among the dependencies: by default,
+# cargo-deny 0.22 and later look only at the workspace's direct ones.
+unmaintained = "all"
 ignore = [
     # Unmaintained, not vulnerable: since zbus 6 these live inside zbus itself. They
     # come with zbus 5, which zbus-secret-service-keyring-store 1.0.1, its latest
