@@ -1524,6 +1524,86 @@ fn a_commit_records_what_changed_of_a_repository_and_pin_pins_it() {
 	));
 }
 
+#[test]
+fn the_log_show_and_diff_tell_what_changed_of_a_repository_s_record() {
+	let mut test = with_repository("tree git history");
+	let proj = test.here.join("proj");
+	let ssh = "git@example.invalid:me/proj.git";
+	git(&test, &proj, &["remote", "set-url", "origin", ssh]);
+	let heading = "edited    proj, a Git repository's remotes, branch or pinned commit\n";
+	let lines = format!(
+		"-remote origin https://example.invalid/proj.git\n+remote origin {ssh}\n branch main\n upstream origin\n"
+	);
+	// Before the commit, as it would record it.
+	let diff = test.nib(&["diff"]).expect("diffs");
+	assert!(diff.starts_with(heading), "{diff}");
+	assert!(diff.ends_with(&lines), "{diff}");
+	assert_eq!(test.nib(&["diff", "--", "proj"]).expect("diffs"), diff);
+	assert_eq!(
+		test.nib(&["diff", "--", "notes.md"]).expect("diffs"),
+		"No differences\n"
+	);
+	test.nib(&["commit", "-m", "Take proj over SSH"])
+		.expect("commits");
+	assert_eq!(test.nib(&["diff"]).expect("diffs"), "No differences\n");
+
+	let log = test.nib(&["log"]).expect("logs");
+	assert!(log.contains(&format!("\n  {heading}")), "{log}");
+	assert!(
+		log.contains("\n  new       proj, a Git repository\n"),
+		"{log}"
+	);
+	let log = test.json(&["log"]);
+	assert_eq!(log[0]["changes"], serde_json::json!([]));
+	assert_eq!(
+		log[0]["repositories"],
+		serde_json::json!([{ "path": "proj", "change": "edited" }])
+	);
+	assert_eq!(
+		test.json(&["log", "proj"]).as_array().map(Vec::len),
+		Some(2)
+	);
+
+	let revision = log[0]["revision"].as_str().expect("a commit").to_owned();
+	let shown = test.nib(&["show", &revision]).expect("shows");
+	assert!(shown.contains(&format!("\n{heading}")), "{shown}");
+	assert!(shown.ends_with(&lines), "{shown}");
+	let shown = test.json(&["show", &revision]);
+	let diff = &shown["diff"][0];
+	assert_eq!(diff["path"], "proj");
+	assert_eq!(diff["repository"], true);
+	assert!(
+		diff["patch"]
+			.as_str()
+			.is_some_and(|patch| patch.ends_with(&lines)),
+		"{diff}"
+	);
+	// A revert names what it leaves.
+	let reverted = test.nib(&["revert", &revision]).expect("reverts");
+	assert!(reverted.starts_with("skipped   proj: "), "{reverted}");
+}
+
+#[test]
+fn status_and_diff_tell_that_the_tree_s_only_repository_is_gone() {
+	let mut test = with_repository("tree git gone");
+	fs::remove_dir_all(test.here.join("proj")).expect("deletes");
+	let status = test.nib(&["status"]).expect("status");
+	assert!(
+		status.contains("deleted   proj, a Git repository\n"),
+		"{status}"
+	);
+	let diff = test.nib(&["diff"]).expect("diffs");
+	assert!(
+		diff.starts_with("deleted   proj, a Git repository\n"),
+		"{diff}"
+	);
+	let committed = test.nib(&["commit", "-m", "Gone"]).expect("commits");
+	assert!(
+		committed.contains("deleted   proj, a Git repository\n"),
+		"{committed}"
+	);
+}
+
 /// The repository `proj` of a test's tree gone, as on a computer that never had it: its
 /// folder, and the index of copies with it.
 fn as_never_cloned(test: &Test) {

@@ -513,7 +513,7 @@ struct Current {
 	version: Option<Version>,
 }
 
-/// The files and links of a tree, as the state says.
+/// The files and links of a tree, and its Git repositories, as the state says.
 #[derive(Debug, Default)]
 struct TreeState {
 	by_path: BTreeMap<String, Current>,
@@ -550,6 +550,8 @@ struct TreeState {
 	sealed: BTreeMap<String, EntityId>,
 	/// Every path that a secret file of the tree has had: a new file there is secret too.
 	secret_paths: BTreeSet<String>,
+	/// The Git repositories that the tree records, at the paths that a tree may hold.
+	repositories: BTreeMap<EntityId, repositories::Recorded>,
 }
 
 /// The current statements behind a file or a link, by what they say.
@@ -583,6 +585,14 @@ struct Branched {
 }
 
 impl TreeState {
+	/// Takes in a Git repository as the state records it, if it does, at a path that a tree
+	/// may hold.
+	fn take_repository(&mut self, recorded: Option<repositories::Recorded>) {
+		let recorded = recorded.filter(|recorded| is_safe_tree_path(&recorded.path));
+		self.repositories
+			.extend(recorded.map(|recorded| (recorded.entity, recorded)));
+	}
+
 	/// The text of a version that no blob holds, as it merges branches.
 	fn text_of(&self, version: &Version) -> Option<&[u8]> {
 		match version {
@@ -2734,8 +2744,13 @@ where
 	let mut deleted_at: BTreeMap<String, nibkeep_time::Timestamp> = BTreeMap::new();
 	let mut at_path: BTreeMap<String, Vec<EntityId>> = BTreeMap::new();
 	for &entity in entities {
-		let Some((is_link, is_secret)) = kind_in_tree(state, entity, tree)? else {
-			continue;
+		let (is_link, is_secret) = match kind_in_tree(state, entity, tree)? {
+			None => continue,
+			Some(Kind::Repository) => {
+				read.take_repository(repositories::read_repository(state, entity, tree)?);
+				continue;
+			}
+			Some(kind) => (kind == Kind::Link, kind == Kind::Secret),
 		};
 		let values = |field: &FieldName| -> Result<Vec<(StatementId, Value)>, NodeError> {
 			let mut statements = state.current(entity, field)?;
@@ -3077,20 +3092,29 @@ where
 	Ok(false)
 }
 
-/// What an entity is in a tree, if it is a file or a link of it: whether it is a link, and
-/// whether it is a secret file. A secret file is the tree's whose commit made it, for good,
-/// whatever changes said later of its tree or its types, as any replica may say them; an
-/// entity once in the tree whose tree is another now is the other's.
+/// What an entity of a tree is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+	File,
+	Secret,
+	Link,
+	Repository,
+}
+
+/// What an entity is in a tree, if it is a file, a link or a Git repository of it. A secret
+/// file is the tree's whose commit made it, for good, whatever changes said later of its
+/// tree or its types, as any replica may say them; an entity once in the tree whose tree is
+/// another now is the other's.
 fn kind_in_tree<S: nibkeep_model::storage::Statements>(
 	state: &nibkeep_model::State<S>,
 	entity: EntityId,
 	tree: EntityId,
-) -> Result<Option<(bool, bool)>, NodeError>
+) -> Result<Option<Kind>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
 	match secret_file_of(state, entity)? {
-		Secrecy::Of(of) if of == tree => return Ok(Some((false, true))),
+		Secrecy::Of(of) if of == tree => return Ok(Some(Kind::Secret)),
 		Secrecy::Of(_) | Secrecy::OfNone => return Ok(None),
 		Secrecy::Ordinary => {}
 	}
@@ -3104,8 +3128,15 @@ where
 		return Ok(None);
 	}
 	let types = state.types(entity)?;
-	let is_link = types.contains(&SYMBOLIC_LINK);
-	Ok((is_link || types.contains(&FILE)).then_some((is_link, false)))
+	let kinds = [
+		(SYMBOLIC_LINK, Kind::Link),
+		(FILE, Kind::File),
+		(GIT_REPOSITORY, Kind::Repository),
+	];
+	Ok(kinds
+		.into_iter()
+		.find(|(name, _)| types.contains(name))
+		.map(|(_, kind)| kind))
 }
 
 /// The earliest of some statements of an entity, by time and then ID, with its value and

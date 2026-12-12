@@ -119,9 +119,10 @@ pub enum TreeCommand {
 	///
 	/// The changes to the file at the path given are followed across its moves: when each
 	/// was made, by whom, and its revision's message. A change made otherwise, such as with
-	/// nib edit, is listed without one.
+	/// nib edit, is listed without one. Of a Git repository it lists the changes to what the
+	/// tree records of it, and none of its own commits, which git log lists.
 	Log {
-		/// The file or link, as the tree names it now.
+		/// The file, link or Git repository, as the tree names it now.
 		path: Option<PathBuf>,
 		/// The tree, by its name or ID, instead of the one here; paths are then the tree's.
 		#[arg(long, value_name = "TREE")]
@@ -133,8 +134,9 @@ pub enum TreeCommand {
 	/// revision, how the tree differs from it to the tree now; with two, from the first to
 	/// the second, as their authors had the tree. With paths after the revisions, as git
 	/// diff takes them, only the files at or under them. A secret file shows only that it
-	/// changed, unless --secrets asks for its lines. What one revision changed, nib show
-	/// shows.
+	/// changed, unless --secrets asks for its lines. Of a Git repository it shows what the
+	/// tree records: its remotes, its branch and the commit it is pinned at. What one
+	/// revision changed, nib show shows.
 	Diff {
 		/// Up to two revisions to compare, then paths: the first that is no revision of the
 		/// tree begins the paths.
@@ -426,13 +428,17 @@ fn repositories_here<E: Environment>(
 	status: &TreeStatus,
 	environment: &E,
 ) -> Result<Repositories, CliError> {
-	if status.repositories.is_empty() {
-		return Ok(Repositories::default());
-	}
 	let space = library.default_space();
 	let git = Git::from_template(&environment.git());
 	let described = git.describe(root, &status.repositories);
+	// Also where none is found: one that the copy held may be gone.
 	let changes = library.repository_changes(space, tree, (&status.repositories, &described))?;
+	if status.repositories.is_empty() {
+		return Ok(Repositories {
+			changes,
+			work: Vec::new(),
+		});
+	}
 	let pinned: std::collections::BTreeMap<String, String> = library
 		.tree_repositories(space, tree)?
 		.into_iter()
@@ -1118,19 +1124,26 @@ fn read_command<E: Environment>(
 				[from, to, ..] => Some((TreePoint::Revision(from), TreePoint::Revision(to))),
 			};
 			let shown = (*secrets, unified.unwrap_or(DIFF_CONTEXT));
-			let mut diffs = library.tree_diff_with_context(space, tree, between, shown)?;
+			let mut diffs = match (between, &root) {
+				(None, Some(root)) => {
+					copy_diff(library, (tree, root), shown, (rest, paths), environment)?
+				}
+				_ => library.tree_diff_with_context(space, tree, between, shown)?,
+			};
 			if !rest.is_empty() || !paths.is_empty() {
 				let mut chosen = Vec::new();
 				for path in paths {
 					chosen.push(path_given(path, root.as_deref(), environment)?);
 				}
 				let entries = library.tree_entries(space, tree)?;
+				let repositories = library.tree_repositories(space, tree)?;
 				for named in rest {
 					let path = path_given(Path::new(named), root.as_deref(), environment)?;
 					let on_disk = root.is_some()
 						&& fs::symlink_metadata(absolute(Path::new(named), environment)?).is_ok();
 					if !on_disk
 						&& !entries.iter().any(|entry| at_or_under(&entry.path, &path))
+						&& !repositories.iter().any(|one| at_or_under(&one.path, &path))
 						&& !diffs.iter().any(|diff| diff_at_or_under(diff, &path))
 					{
 						return Err(match revision_of(library, (space, tree), named)? {
@@ -1649,6 +1662,41 @@ fn at_or_under(path: &str, given: &str) -> bool {
 			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// How the copy of a tree in `root` differs from the tree, with what Git says of the
+/// repositories in it, as a commit asks it. Git runs several times for each repository, so
+/// not at all where the paths to show, named or given, if any, concern none.
+fn copy_diff<E: Environment>(
+	library: &Library,
+	(tree, root): (EntityId, &Path),
+	shown: (bool, usize),
+	(named, given): (&[String], &[PathBuf]),
+	environment: &E,
+) -> Result<Vec<FileDiff>, CliError> {
+	let asked = named
+		.iter()
+		.map(Path::new)
+		.chain(given.iter().map(PathBuf::as_path))
+		.map(|path| path_given(path, Some(root), environment))
+		.collect::<Result<Vec<String>, CliError>>()?;
+	let space = library.default_space();
+	let git = Git::from_template(&environment.git());
+	let recorded = library.tree_repositories(space, tree)?;
+	let concerned = |repository: &String| {
+		asked
+			.iter()
+			.any(|path| at_or_under(repository, path) || at_or_under(path, repository))
+	};
+	let read = |found: &[String]| {
+		let mut known = found.iter().chain(recorded.iter().map(|one| &one.path));
+		if asked.is_empty() || known.any(concerned) {
+			git.describe(root, found)
+		} else {
+			Vec::new()
+		}
+	};
+	Ok(library.tree_copy_diff(space, tree, shown, &read)?)
+}
+
 /// Whether a file's diff is of `given` or under it, where it is or where it was.
 fn diff_at_or_under(diff: &FileDiff, given: &str) -> bool {
 	at_or_under(&diff.path, given)
@@ -2136,6 +2184,7 @@ fn log_output(
 					"message": entry.message,
 					"arrived": entry.part.map(|(arrived, parts)| json!({ "parts": arrived, "of": parts })),
 					"changes": changes_json(&entry.changes),
+					"repositories": changes_json(&entry.repositories),
 					"in_copy": entry.in_copy,
 				})
 			})
@@ -2169,7 +2218,10 @@ fn log_output(
 				writeln!(output, "    {line}")?;
 			}
 		}
-		indented(output, |listed| changes_text(&entry.changes, listed))?;
+		indented(output, |listed| {
+			changes_text(&entry.changes, listed)?;
+			repositories_text(&entry.repositories, listed)
+		})?;
 	}
 	Ok(())
 }
@@ -2187,6 +2239,7 @@ pub(crate) fn diff_json(diffs: &[FileDiff]) -> serde_json::Value {
 			shown["patch"] = json!(diff.patch);
 			shown["binary"] = json!(diff.binary);
 			shown["secret"] = json!(diff.secret);
+			shown["repository"] = json!(diff.repository);
 			shown
 		})
 		.collect();
@@ -2202,8 +2255,8 @@ const GREEN: &str = "\u{1b}[32m";
 /// The escape that ends a color, as Git writes it, before the line break.
 const PLAIN: &str = "\u{1b}[m";
 
-/// Prints a diff: each file's change, and the lines of text that changed, in Git's colors
-/// if `colors` says so.
+/// Prints a diff: each file's or repository's change, and the lines of text that changed, in
+/// Git's colors if `colors` says so.
 pub(crate) fn diff_text(
 	diffs: &[FileDiff],
 	colors: bool,
@@ -2215,13 +2268,15 @@ pub(crate) fn diff_text(
 	}
 	for diff in diffs {
 		let mut change = Vec::new();
-		changes_text(
-			&[TreeChange {
-				path: diff.path.clone(),
-				change: diff.change.clone(),
-			}],
-			&mut change,
-		)?;
+		let changed = [TreeChange {
+			path: diff.path.clone(),
+			change: diff.change.clone(),
+		}];
+		if diff.repository {
+			repositories_text(&changed, &mut change)?;
+		} else {
+			changes_text(&changed, &mut change)?;
+		}
 		for line in String::from_utf8_lossy(&change).split_inclusive('\n') {
 			colored_line(line, colors.then_some(BOLD), output)?;
 		}

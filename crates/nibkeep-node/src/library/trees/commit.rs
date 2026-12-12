@@ -178,7 +178,11 @@ impl Library {
 			});
 		}
 		let mut committed = Committed {
-			repositories: repositories.changes.clone(),
+			repositories: repositories
+				.changes
+				.iter()
+				.map(|changed| changed.change.clone())
+				.collect(),
 			left,
 			unprotected,
 			made_secret,
@@ -866,7 +870,7 @@ fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 			|| repositories
 				.changes
 				.iter()
-				.any(|change| change.change == Change::Deleted))
+				.any(|changed| changed.change.change == Change::Deleted))
 }
 
 /// Takes into the index what parts saved record, in one transaction, as one for each part

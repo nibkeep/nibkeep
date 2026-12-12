@@ -22,6 +22,7 @@ use super::history::{READ_LIMIT, TreePoint};
 use super::index::{Entry, Version};
 use super::locate::{Blocked, Located, located, place_for_new};
 use super::paths::{fits_this_system, is_reserved};
+use super::repositories::repositories_between;
 use super::secrecy::Rules;
 use super::walk::{Found, FoundKind, hash_found, look, nanos, open_found, walk};
 use super::{TREE_TYPES, TreeState, version_of};
@@ -982,6 +983,10 @@ fn undoing(
 			}
 			(None, None) => {}
 		}
+	}
+	for changed in repositories_between(before, after) {
+		let why = "it is a Git repository, which a revert leaves to Git".to_owned();
+		reverted.skipped.push((changed.change.path, why));
 	}
 	plan
 }

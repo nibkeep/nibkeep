@@ -16,8 +16,8 @@ use crate::common::{library, now, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Change, Commit, Edit, GitRepository, Library, NodeError, PairingCode, RecordedRepository,
-	TreeChange, TreePoint, resolved_path,
+	Change, Commit, Edit, FileDiff, GitRepository, Library, NodeError, PairingCode,
+	RecordedRepository, TreeChange, TreePoint, resolved_path,
 };
 use nibkeep_testkit::TestRng;
 
@@ -1218,4 +1218,328 @@ fn branches_checked_out_apart_on_two_devices_are_a_conflict_to_settle() {
 			"{conflicts:?}"
 		);
 	}
+}
+
+/// What the log says of repositories, newest first: each entry's changes to them.
+fn logged(one: &One, path: Option<&str>) -> Vec<Vec<(String, Change)>> {
+	let personal = one.library.personal_space();
+	one.library
+		.tree_log(personal, one.tree, path)
+		.expect("reads")
+		.into_iter()
+		.map(|entry| {
+			assert!(
+				entry.changes.iter().all(|change| change.path != "proj"),
+				"a repository is none of the files: {:?}",
+				entry.changes
+			);
+			entry
+				.repositories
+				.into_iter()
+				.map(|change| (change.path, change.change))
+				.collect()
+		})
+		.collect()
+}
+
+/// The last revision of a tree.
+fn last_revision(one: &One) -> EntityId {
+	let personal = one.library.personal_space();
+	one.library
+		.tree_log(personal, one.tree, None)
+		.expect("reads")[0]
+		.revision
+		.expect("a commit")
+}
+
+/// What the last revision changed, as its diff shows it.
+fn last_diff(one: &One) -> Vec<FileDiff> {
+	let personal = one.library.personal_space();
+	one.library
+		.revision_diff(personal, last_revision(one), false)
+		.expect("diffs")
+		.expect("a revision")
+}
+
+const BACKUP: (&str, &str) = ("backup", "git@backup.example:me/proj.git");
+
+#[test]
+fn the_log_lists_every_change_to_what_a_tree_records_of_a_repository() {
+	let mut one = One::new("tree git log", &[ORIGIN]);
+	let edited = || vec![("proj".to_owned(), Change::Edited)];
+	// A remote added, then taken away, which states nothing new of the repository; then its
+	// branch, with none checked out; then a pin, and its end.
+	one.commit_with(&[described("proj", &[ORIGIN, BACKUP], 'a')]);
+	one.commit_with(&[described("proj", &[ORIGIN], 'a')]);
+	let mut detached = described("proj", &[ORIGIN], 'a');
+	detached.branch = None;
+	one.commit_with(std::slice::from_ref(&detached));
+	let personal = one.library.personal_space();
+	for pinned in [Some(commit('a')), None] {
+		let at = one.tick();
+		one.library
+			.pin_repository(
+				personal,
+				one.tree,
+				"proj",
+				pinned.as_deref(),
+				at,
+				&mut one.rng,
+			)
+			.expect("pins");
+	}
+	// A commit of a file alone says nothing of the repository.
+	write(&one.root, "notes.md", b"notes, again\n");
+	one.commit_with(&[detached]);
+	let new = vec![("proj".to_owned(), Change::New)];
+	assert_eq!(
+		logged(&one, None),
+		[
+			vec![],
+			edited(),
+			edited(),
+			edited(),
+			edited(),
+			edited(),
+			new.clone()
+		]
+	);
+	// The log of the repository's own path leaves the file's commit out.
+	assert_eq!(
+		logged(&one, Some("proj")),
+		[edited(), edited(), edited(), edited(), edited(), new]
+	);
+}
+
+#[test]
+fn the_log_follows_a_repository_that_moved_and_was_deleted() {
+	let mut one = One::new("tree git log moves", &[ORIGIN]);
+	fs::create_dir(one.root.join("tools")).expect("makes a folder");
+	fs::rename(one.root.join("proj"), one.root.join("tools/proj")).expect("moves");
+	one.commit_with(&[described("tools/proj", &[ORIGIN], 'a')]);
+	fs::remove_dir_all(one.root.join("tools/proj")).expect("deletes");
+	one.commit_with(&[]);
+	let from = "proj".to_owned();
+	assert_eq!(
+		logged(&one, None),
+		[
+			vec![("tools/proj".to_owned(), Change::Deleted)],
+			vec![("tools/proj".to_owned(), Change::Moved { from })],
+			vec![("proj".to_owned(), Change::New)],
+		]
+	);
+}
+
+#[test]
+fn the_log_of_a_path_is_of_what_held_it_last() {
+	let mut one = One::new("tree git log path", &[ORIGIN]);
+	let proj = || described("proj", &[ORIGIN], 'a');
+	fs::remove_file(one.root.join("notes.md")).expect("deletes");
+	one.commit_with(&[proj()]);
+	// A repository takes the path of the file, and goes too.
+	fs::create_dir_all(one.root.join("notes.md/.git")).expect("makes a repository");
+	one.commit_with(&[described("notes.md", &[ORIGIN], 'b'), proj()]);
+	fs::remove_dir_all(one.root.join("notes.md")).expect("deletes");
+	one.commit_with(&[proj()]);
+	assert_eq!(
+		logged(&one, Some("notes.md")),
+		[
+			vec![("notes.md".to_owned(), Change::Deleted)],
+			vec![("notes.md".to_owned(), Change::New)],
+		]
+	);
+}
+
+#[test]
+fn a_revision_s_diff_shows_what_it_changed_of_a_repository_s_record() {
+	let mut one = One::new("tree git revision diff", &[ORIGIN]);
+	let first = last_diff(&one);
+	let shown: Vec<(&str, &Change, bool)> = first
+		.iter()
+		.map(|diff| (diff.path.as_str(), &diff.change, diff.repository))
+		.collect();
+	assert_eq!(
+		shown,
+		[
+			("notes.md", &Change::New, false),
+			("proj", &Change::New, true)
+		]
+	);
+	assert_eq!(
+		first[1].patch.as_deref(),
+		Some(
+			"--- a/proj\n+++ b/proj\n@@ -0,0 +1,3 @@\n\
+			+remote origin https://example.com/me/proj.git\n+branch main\n+upstream origin\n"
+		)
+	);
+	let ssh = ("origin", "git@example.com:me/proj.git");
+	one.commit_with(&[described("proj", &[ssh], 'a')]);
+	let diff = last_diff(&one);
+	assert_eq!(diff.len(), 1, "{diff:?}");
+	assert_eq!(diff[0].change, Change::Edited);
+	assert!(!diff[0].binary && !diff[0].secret);
+	assert_eq!(
+		diff[0].patch.as_deref(),
+		Some(
+			"--- a/proj\n+++ b/proj\n@@ -1,3 +1,3 @@\n\
+			-remote origin https://example.com/me/proj.git\n\
+			+remote origin git@example.com:me/proj.git\n branch main\n upstream origin\n"
+		)
+	);
+	// A pin is a commit, and the only one that shows.
+	let at = one.tick();
+	let personal = one.library.personal_space();
+	one.library
+		.pin_repository(
+			personal,
+			one.tree,
+			"proj",
+			Some(&commit('a')),
+			at,
+			&mut one.rng,
+		)
+		.expect("pins");
+	let patch = last_diff(&one)[0].patch.clone().expect("a diff");
+	assert!(
+		patch.contains(&format!("\n+commit {}\n", commit('a'))),
+		"{patch}"
+	);
+	// Moved as it was, it has no lines to show.
+	fs::create_dir(one.root.join("tools")).expect("makes a folder");
+	fs::rename(one.root.join("proj"), one.root.join("tools/proj")).expect("moves");
+	one.commit_with(&[described("tools/proj", &[ssh], 'a')]);
+	let from = "proj".to_owned();
+	let moved = last_diff(&one);
+	assert_eq!(moved.len(), 1, "{moved:?}");
+	assert_eq!(moved[0].path, "tools/proj");
+	assert_eq!(moved[0].change, Change::Moved { from });
+	assert_eq!(moved[0].patch, None);
+	// Deleted, its record goes.
+	fs::remove_dir_all(one.root.join("tools/proj")).expect("deletes");
+	one.commit_with(&[]);
+	let gone = last_diff(&one);
+	assert_eq!(gone[0].change, Change::Deleted);
+	let patch = gone[0].patch.as_deref().expect("a diff");
+	assert!(
+		patch.contains("\n-remote origin git@example.com:me/proj.git\n"),
+		"{patch}"
+	);
+}
+
+#[test]
+fn a_diff_of_the_copy_shows_what_a_commit_would_record_of_a_repository() {
+	let mut one = One::new("tree git copy diff", &[ORIGIN]);
+	let personal = one.library.personal_space();
+	write(&one.root, "notes.md", b"notes, again\n");
+	repository_at(&one.root, "another");
+	let now = [
+		described("another", &[BACKUP], 'b'),
+		described("proj", &[ORIGIN, BACKUP], 'a'),
+	];
+	let read = |found: &[String]| {
+		assert_eq!(found, ["another", "proj"]);
+		now.to_vec()
+	};
+	let before_commit = one
+		.library
+		.tree_copy_diff(personal, one.tree, (false, 0), &read)
+		.expect("diffs");
+	let shown: Vec<(&str, &Change, bool)> = before_commit
+		.iter()
+		.map(|diff| (diff.path.as_str(), &diff.change, diff.repository))
+		.collect();
+	assert_eq!(
+		shown,
+		[
+			("another", &Change::New, true),
+			("notes.md", &Change::Edited, false),
+			("proj", &Change::Edited, true),
+		]
+	);
+	let patch = before_commit[2].patch.as_deref().expect("a diff");
+	assert!(
+		patch.ends_with("\n+remote backup git@backup.example:me/proj.git\n"),
+		"{patch}"
+	);
+	// It is what the commit records.
+	one.commit_with(&now);
+	let revision = last_revision(&one);
+	let recorded = one
+		.library
+		.revision_diff_with_context(personal, revision, (false, 0))
+		.expect("diffs")
+		.expect("a revision");
+	assert_eq!(recorded, before_commit);
+	nibkeep_testkit::assert_empty!(
+		one.library
+			.tree_copy_diff(personal, one.tree, (false, 0), &read)
+			.expect("diffs")
+	);
+}
+
+#[test]
+fn a_revert_leaves_repositories_and_says_so() {
+	let mut one = One::new("tree git revert", &[ORIGIN]);
+	one.commit_with(&[described("proj", &[ORIGIN, BACKUP], 'a')]);
+	let personal = one.library.personal_space();
+	let reverted = one
+		.library
+		.revert_in_tree(personal, one.tree, last_revision(&one))
+		.expect("reverts");
+	assert_eq!(reverted.skipped.len(), 1, "{reverted:?}");
+	assert_eq!(reverted.skipped[0].0, "proj");
+	assert!(
+		reverted.skipped[0].1.contains("Git repository"),
+		"{reverted:?}"
+	);
+	nibkeep_testkit::assert_empty!(reverted.written);
+}
+
+#[test]
+fn what_another_replica_records_of_a_repository_forges_no_line_and_no_path() {
+	let mut one = One::new("tree git forged", &[ORIGIN]);
+	let personal = one.library.personal_space();
+	let entity = one.recorded()[0].entity;
+	let mut edit = |field, value: &str| {
+		one.at += 1_000;
+		one.library
+			.edit_entity(
+				personal,
+				entity,
+				vec![Edit::Set(field, vec![Value::Text(value.to_owned())])],
+				&common::today(),
+				one.at,
+				&mut one.rng,
+			)
+			.expect("edits");
+	};
+	edit(
+		nibkeep_std::GIT_BRANCH,
+		"main\nremote origin forged\u{1b}[2J",
+	);
+	one.commit_with(&[described("proj", &[ORIGIN, BACKUP], 'a')]);
+	let patch = last_diff(&one)[0].patch.clone().expect("a diff");
+	assert!(!patch.contains("\nremote origin forged"), "{patch}");
+	assert!(!patch.contains("\n remote origin forged"), "{patch}");
+	assert!(!patch.contains('\u{1b}'), "{patch}");
+	// A path out of the tree is shown nowhere, as none is written there.
+	let mut edit = |field, value: &str| {
+		one.at += 1_000;
+		one.library
+			.edit_entity(
+				personal,
+				entity,
+				vec![Edit::Set(field, vec![Value::Text(value.to_owned())])],
+				&common::today(),
+				one.at,
+				&mut one.rng,
+			)
+			.expect("edits");
+	};
+	edit(nibkeep_std::TREE_PATH, "../elsewhere");
+	let log = one
+		.library
+		.tree_log(personal, one.tree, None)
+		.expect("reads");
+	nibkeep_testkit::assert_empty!(log[0].repositories.clone());
 }

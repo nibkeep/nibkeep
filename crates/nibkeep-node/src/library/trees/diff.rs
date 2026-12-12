@@ -11,8 +11,9 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 
 use super::history::{READ_LIMIT, TreePoint};
 use super::index::Version;
+use super::repositories::repositories_between;
 use super::walk::open_found;
-use super::{Change, TreeState, version_of};
+use super::{Change, GitRepository, TreeState, version_of};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -23,7 +24,7 @@ const TEXT_HEAD: usize = 8_000;
 /// number: three, as Git and Mercurial show.
 pub const DIFF_CONTEXT: usize = 3;
 
-/// How one file or link of a tree differs between two points.
+/// How one file, link or Git repository of a tree differs between two points.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDiff {
 	/// Its path at the later point, or where it was, if it is gone then.
@@ -39,6 +40,10 @@ pub struct FileDiff {
 	/// secrets unlocked
 	/// ([technical design: secrets in trees](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-secrets-in-trees)).
 	pub secret: bool,
+	/// Whether it is a Git repository, whose text is what the tree records of it, a line
+	/// each: its remotes, its branch, the remote that the branch follows, and its commit if
+	/// it is pinned. What is in the repository is Git's, and no diff of a tree shows it.
+	pub repository: bool,
 }
 
 /// What a diff shows of each file's lines.
@@ -120,8 +125,30 @@ impl Library {
 				let after = self.tree_state_at(space, tree, to)?;
 				self.diff_states(space, (&before, &after), shown)?
 			}
-			None => self.diff_copy(space, tree, shown)?,
+			None => self.diff_copy(space, tree, shown)?.0,
 		};
+		diffs.sort_by(|a, b| a.path.cmp(&b.path));
+		Ok(diffs)
+	}
+
+	/// How the copy of a tree on this device differs from the tree as the library has it
+	/// now, as [`Library::tree_diff_with_context`] tells it, with its Git repositories too,
+	/// which that one leaves out: `read` describes those in the folders found, for a program
+	/// that asks Git only once the folder is walked.
+	///
+	/// # Errors
+	///
+	/// As [`Library::tree_diff`].
+	pub fn tree_copy_diff(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		(secrets, context): (bool, usize),
+		read: &dyn Fn(&[String]) -> Vec<GitRepository>,
+	) -> Result<Vec<FileDiff>, NodeError> {
+		let (mut diffs, found) = self.diff_copy(space, tree, Shown { secrets, context })?;
+		let changed = self.record_changes(space, tree, (&found, &read(&found)))?;
+		diffs.extend(changed.into_iter().map(|changed| changed.diff(context)));
 		diffs.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(diffs)
 	}
@@ -215,16 +242,19 @@ impl Library {
 				.map_or(Side::Nothing, |new| side_of(after, new));
 			diffs.push(self.file_diff(space, (path, change), (&old, &new), (secret, shown))?);
 		}
+		let repositories = repositories_between(before, after).into_iter();
+		diffs.extend(repositories.map(|changed| changed.diff(shown.context)));
 		Ok(diffs)
 	}
 
-	/// How the copy of a tree on this device differs from the tree as the library has it.
+	/// How the copy of a tree on this device differs from the tree as the library has it,
+	/// but for its Git repositories, whose folders it returns too.
 	fn diff_copy(
 		&self,
 		space: SpaceId,
 		tree: EntityId,
 		shown: Shown,
-	) -> Result<Vec<FileDiff>, NodeError> {
+	) -> Result<(Vec<FileDiff>, Vec<String>), NodeError> {
 		let _locked = self.lock_trees()?;
 		let root = self.root_here(space, tree)?;
 		let index = self.index()?;
@@ -252,7 +282,7 @@ impl Library {
 			let at = (path, pending.change.clone());
 			diffs.push(self.file_diff(space, at, (&old, &new), (pending.secret, shown))?);
 		}
-		Ok(diffs)
+		Ok((diffs, compared.repositories))
 	}
 
 	/// How one file differs between two sides; of a secret file, only that it changed unless
@@ -271,6 +301,7 @@ impl Library {
 				patch: None,
 				binary: false,
 				secret,
+				repository: false,
 			});
 		}
 		let old_bytes = self.side_bytes(space, old, secret)?;
@@ -301,6 +332,7 @@ impl Library {
 			patch: unified,
 			binary,
 			secret,
+			repository: false,
 		})
 	}
 

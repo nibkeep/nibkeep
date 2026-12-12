@@ -147,7 +147,7 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 - **Empty folders are not kept,** as in Git.
 - **Text files merge by words where their lines clash** ([merging text](Technical-design.md#152-merging-text)), so two edits of one line of code that each work alone may merge into a line that does not, where Git would mark it, and every device shows the merge. `nib pull` lists the files it merged, for the person to look over.
 - **Git repositories are read by `nib`,** which runs the person's Git; a program that commits through the engine alone leaves them as they are.
-- **The log, diffs and blame leave Git repositories out,** and a picture of the past clones none.
+- **A picture of the past clones no Git repository,** and `nib revert` undoes no change to what a tree records of one, such as its remotes: it lists the repository as skipped, for the person to change it with Git.
 - **A repository moved or deleted elsewhere stays where it is here,** with any work in it: a pull lists a moved one for the person to move, and leaves a deleted one out of commits until the person deletes or renames it.
 - **A tree inside the working tree of another repository,** as in a home folder that Git keeps, writes there as anywhere; only a repository in the tree's folder or below it is Git's alone.
 - **With the secrets locked, a secret file shows no change made elsewhere,** and a pull writes it only once the secrets are unlocked ([technical design](Technical-design.md#151-secrets-in-trees)). Diffs between revisions, pictures of the past, reverts and the log's marks of what a pull would bring leave secret files out meanwhile.

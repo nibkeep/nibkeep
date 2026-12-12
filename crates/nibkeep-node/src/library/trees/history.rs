@@ -12,12 +12,15 @@ use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Operation, State, Value, fields};
 use nibkeep_std::{
-	COMMITTED_IN, CONTENT, EXECUTABLE, IN_TREE, LINK_TARGET, MESSAGE, PARTS, REVISION,
-	SECRET_CONTENT, SIZE, TREE_PATH,
+	COMMITTED_IN, CONTENT, EXECUTABLE, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
+	GIT_UPSTREAM, IN_TREE, LINK_TARGET, MESSAGE, PARTS, REVISION, SECRET_CONTENT, SIZE, TREE_PATH,
 };
 use nibkeep_time::Timestamp;
 
-use super::{Change, TreeChange, TreeState, read_tree_state, tree_entities};
+use super::{
+	Change, Kind, TreeChange, TreeState, is_safe_tree_path, kind_in_tree, read_tree_state,
+	tree_entities,
+};
 use crate::NodeError;
 use crate::library::{Author, Library, Space};
 
@@ -55,6 +58,9 @@ pub struct TreeLogEntry {
 	pub part: Option<(u64, u64)>,
 	/// What it did to the tree's files and links, by path.
 	pub changes: Vec<TreeChange>,
+	/// What it changed of what the tree records of its Git repositories, by path: never what
+	/// is in them, whose history is Git's.
+	pub repositories: Vec<TreeChange>,
 	/// Whether the copy of the tree on this device builds on it: `false` if a pull would
 	/// bring what it did; `None` if the tree has no copy here.
 	pub in_copy: Option<bool>,
@@ -316,9 +322,10 @@ impl Library {
 		Ok(changes.into_iter().map(|(_, change)| change).collect())
 	}
 
-	/// The log of a tree, newest first: each change that touched its files and links, with
-	/// who made it, its revision and the revision's message, and what it did, by path. With
-	/// `path`, only the changes to the file or link there, also when it was elsewhere then.
+	/// The log of a tree, newest first: each change that touched its files and links, or
+	/// what it records of its Git repositories, with who made it, its revision and the
+	/// revision's message, and what it did, by path. With `path`, only the changes to the
+	/// file, link or repository there, also when it was elsewhere then.
 	///
 	/// # Errors
 	///
@@ -331,16 +338,8 @@ impl Library {
 		path: Option<&str>,
 	) -> Result<Vec<TreeLogEntry>, NodeError> {
 		let tree = self.check_tree(space, tree)?;
-		let chosen = match path {
-			Some(path) => {
-				let state = self.tree_state(space, tree)?;
-				let current = state
-					.by_path
-					.get(path)
-					.or_else(|| state.deleted.get(path))
-					.ok_or_else(|| NodeError::NotInTree(path.to_owned()))?;
-				Some(current.entity)
-			}
+		let given = match path {
+			Some(path) => Some((path, self.tree_state(space, tree)?)),
 			None => None,
 		};
 		// What marks the changes a pull would bring, which leaves the log unmarked rather than
@@ -352,14 +351,22 @@ impl Library {
 			let entities = tree_entities(state, tree)?;
 			let revisions = revisions_of(stored, state, tree)?;
 			let told = told_by_changes(state, tree, &entities, &revisions)?;
+			let chosen = match &given {
+				Some((path, now)) => Some(
+					told.held_at(path, now)
+						.ok_or_else(|| NodeError::NotInTree((*path).to_owned()))?,
+				),
+				None => None,
+			};
 			let Commits {
 				by_change: by_change_revision,
 				made,
 			} = commits(state, &revisions, &told.parts)?;
 			let paths = &told.paths;
-			let what_changed = |about: &BTreeMap<EntityId, Said>, at: Timestamp| {
+			let what_changed = |about: &BTreeMap<EntityId, Said>, at: Timestamp, git: bool| {
 				about
 					.iter()
+					.filter(|(entity, _)| told.repositories.contains(entity) == git)
 					.filter_map(|(entity, said)| {
 						let path_then = |before: bool| {
 							paths.get(entity).and_then(|list| {
@@ -369,7 +376,7 @@ impl Library {
 									.map(|(_, path)| path.clone())
 							})
 						};
-						what_it_did(said, path_then(false), path_then(true))
+						what_it_did((said, git), path_then(false), path_then(true))
 					})
 					.collect::<Vec<TreeChange>>()
 			};
@@ -377,10 +384,11 @@ impl Library {
 			// change once: what each part said goes into its commit's entry.
 			let mut grouped: Vec<Grouped> = Vec::new();
 			let mut at_entry: BTreeMap<Result<EntityId, Hash>, usize> = BTreeMap::new();
-			for ((change, recorded), about) in told.by_change {
+			for (&(change, recorded), about) in &told.by_change {
 				let about_chosen = chosen.is_none_or(|chosen| about.contains_key(&chosen));
 				let commit = by_change_revision.get(&(change, recorded)).copied();
-				let changes = what_changed(&about, recorded);
+				let changes = what_changed(about, recorded, false);
+				let repositories = what_changed(about, recorded, true);
 				// Whether the copy here builds on what it said, as far as a pull would bring
 				// something of it.
 				let in_copy = waiting.as_ref().map(|waiting| {
@@ -394,6 +402,7 @@ impl Library {
 					std::collections::btree_map::Entry::Occupied(entry) => {
 						let entry = &mut grouped[*entry.get()];
 						entry.changes.extend(changes);
+						entry.repositories.extend(repositories);
 						entry.chosen |= about_chosen;
 						entry.in_copy = entry.in_copy.zip(in_copy).map(|(one, other)| one && other);
 					}
@@ -403,6 +412,7 @@ impl Library {
 							change,
 							commit,
 							changes,
+							repositories,
 							chosen: about_chosen,
 							in_copy,
 						});
@@ -437,9 +447,11 @@ impl Library {
 	where
 		NodeError: From<S::Error>,
 	{
-		let mut changes = grouped.changes;
-		changes.sort_by(|a, b| a.path.cmp(&b.path));
-		changes.dedup();
+		let in_order = |mut changes: Vec<TreeChange>| {
+			changes.sort_by(|a, b| a.path.cmp(&b.path));
+			changes.dedup();
+			changes
+		};
 		let first = match grouped.commit {
 			Some(commit) => type_change(state, commit)?,
 			None => None,
@@ -465,7 +477,8 @@ impl Library {
 				revision: grouped.commit,
 				message: revision.and_then(|revision| revision.message.clone()),
 				part,
-				changes,
+				changes: in_order(grouped.changes),
+				repositories: in_order(grouped.repositories),
 				in_copy: grouped.in_copy,
 			},
 		)))
@@ -835,7 +848,9 @@ struct Grouped {
 	commit: Option<EntityId>,
 	/// What it did to the tree's files and links, by path.
 	changes: Vec<TreeChange>,
-	/// Whether it is about the file or link that the log was asked for, if any.
+	/// What it changed of what the tree records of its Git repositories, by path.
+	repositories: Vec<TreeChange>,
+	/// Whether it is about what is at the path that the log was asked for, if any.
 	chosen: bool,
 	/// Whether the copy here builds on it; `None` if the tree has no copy here.
 	in_copy: Option<bool>,
@@ -897,20 +912,53 @@ where
 	Ok(commits)
 }
 
-/// What the changes to a tree's files and links told, as its log reads them.
+/// What the changes to a tree's files, links and Git repositories told, as its log reads
+/// them.
 struct Told {
-	/// What each change said of each file and link, by change and when it was recorded: a
-	/// purge states parts of several changes again, each with the time of the change it came
-	/// from.
+	/// What each change said of each of them, by change and when it was recorded: a purge
+	/// states parts of several changes again, each with the time of the change it came from.
 	by_change: BTreeMap<(Hash, Timestamp), BTreeMap<EntityId, Said>>,
-	/// Each file's and link's paths over time, in order.
+	/// The paths of each over time, in order.
 	paths: BTreeMap<EntityId, Vec<(Timestamp, String)>>,
+	/// Which of them are Git repositories.
+	repositories: BTreeSet<EntityId>,
 	/// The parts of commits that recorded them, or the tree, but their first parts: the
 	/// revision each names, and its change, with when it was recorded.
 	parts: Vec<(EntityId, Option<(Hash, Timestamp)>)>,
 }
 
-/// What each change said of each file and link among `entities`, revisions aside; each one's
+impl Told {
+	/// What the tree holds at `path` as it is `now`, or else held there last: a file or a
+	/// link before a Git repository.
+	fn held_at(&self, path: &str, now: &TreeState) -> Option<EntityId> {
+		let file = now.by_path.get(path).map(|current| current.entity);
+		let repository = || {
+			let mut recorded = now.repositories.values();
+			recorded
+				.find(|recorded| recorded.path == path)
+				.map(|recorded| recorded.entity)
+		};
+		// Of what is gone, what came to the path last.
+		let gone = || {
+			let deleted_file = now.deleted.get(path).map(|current| current.entity);
+			let repositories = self.repositories.iter().copied().filter(|entity| {
+				let last = self.paths.get(entity).and_then(|list| list.last());
+				last.is_some_and(|(_, last)| last == path)
+			});
+			let came = |entity: &EntityId| {
+				let list = self.paths.get(entity).and_then(|list| list.last());
+				list.map(|(at, _)| *at)
+			};
+			deleted_file
+				.into_iter()
+				.chain(repositories)
+				.max_by_key(came)
+		};
+		file.or_else(repository).or_else(gone)
+	}
+}
+
+/// What each change said of each entity among `entities`, revisions aside; each one's
 /// paths over time; and the parts of commits that recorded them or `tree`, which name their
 /// revisions on them.
 fn told_by_changes<S: Statements>(
@@ -926,6 +974,7 @@ where
 	let mut told = Told {
 		by_change: BTreeMap::new(),
 		paths: BTreeMap::new(),
+		repositories: BTreeSet::new(),
 		parts: Vec::new(),
 	};
 	let mut part = |recorded: &nibkeep_model::storage::Recorded<'_>| {
@@ -945,12 +994,15 @@ where
 		if revisions.contains_key(&entity) {
 			continue;
 		}
+		let mut repository = false;
 		for (field, ids) in storage.of_entity(entity)? {
 			for id in ids {
 				let Some(recorded) = storage.get(id)? else {
 					continue;
 				};
 				part(&recorded);
+				repository |= field == fields::TYPE
+					&& recorded.statement.value == Value::Text(GIT_REPOSITORY.to_string());
 				if field == TREE_PATH
 					&& let Value::Text(path) = &recorded.statement.value
 				{
@@ -973,6 +1025,10 @@ where
 				said.statements.insert(id);
 			}
 		}
+		// Only of those once said to be one is the kind read, as most are files.
+		if repository && kind_in_tree(state, entity, tree)? == Some(Kind::Repository) {
+			told.repositories.insert(entity);
+		}
 	}
 	for list in told.paths.values_mut() {
 		list.sort();
@@ -989,11 +1045,16 @@ impl From<NoRevision> for NodeError {
 	}
 }
 
-/// What a change that said `said` of a file or link did to it, at the path it had then, or
-/// before it for a move.
-fn what_it_did(said: &Said, now: Option<String>, before: Option<String>) -> Option<TreeChange> {
+/// What a change that said `said` of a file or link, or of a Git repository if `repository`,
+/// did to it, at the path it had then, or before it for a move.
+fn what_it_did(
+	(said, repository): (&Said, bool),
+	now: Option<String>,
+	before: Option<String>,
+) -> Option<TreeChange> {
 	let has = |field: &FieldName| said.fields.contains_key(field);
-	let path = now?;
+	// A repository shows only at a path that a tree may hold, as in a diff.
+	let path = now.filter(|path| !repository || is_safe_tree_path(path))?;
 	let change = if has(&fields::TYPE) {
 		Change::New
 	} else if said.fields.get(&fields::DELETED) == Some(&Value::Boolean(true)) {
@@ -1003,6 +1064,20 @@ fn what_it_did(said: &Said, now: Option<String>, before: Option<String>) -> Opti
 			Some(from) if from != path => Change::Moved { from },
 			_ => Change::Edited,
 		}
+	} else if repository {
+		// A commit names its revision on each repository whose record it changed, also where
+		// it only took something away, such as a remote, and so stated nothing else.
+		let record = [
+			GIT_REMOTE,
+			GIT_BRANCH,
+			GIT_UPSTREAM,
+			GIT_COMMIT,
+			COMMITTED_IN,
+		];
+		if !record.iter().any(has) {
+			return None;
+		}
+		Change::Edited
 	} else if has(&CONTENT) || has(&SECRET_CONTENT) || has(&SIZE) || has(&LINK_TARGET) {
 		// A secret file's new version is sealed, and shows by its size, which is ordinary.
 		Change::Edited

@@ -29,7 +29,10 @@ use super::git::{cloneable, is_commit, is_safe_name, recordable_address};
 use super::index::Index;
 use super::locate::{Blocked, Listings, Located, holds_git, located, place_for_new};
 use super::walk::walk;
-use super::{Change, Committed, TREE_TYPES, TreeChange, is_safe_tree_path, tree_entities};
+use super::{
+	Change, Committed, FileDiff, TREE_TYPES, TreeChange, TreeState, is_safe_tree_path,
+	tree_entities,
+};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
@@ -122,6 +125,158 @@ pub(super) struct Recorded {
 	statements: Vec<StatementId>,
 }
 
+impl Recorded {
+	/// What it says of the repository, its path aside.
+	fn record(&self) -> Record {
+		Record {
+			remotes: self
+				.remotes
+				.iter()
+				.map(|(name, values)| {
+					let addresses = values.iter().map(|(address, _)| address.clone());
+					(name.clone(), addresses.collect())
+				})
+				.collect(),
+			branch: self.branch.clone(),
+			upstream: self.upstream.clone(),
+			pinned: self.pinned.clone(),
+		}
+	}
+}
+
+/// What a tree records of a repository, its path aside, as a diff compares it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Record {
+	/// Its remotes, by name, each with every address recorded for it.
+	remotes: BTreeMap<String, Vec<String>>,
+	branch: Option<String>,
+	upstream: Option<String>,
+	pinned: Option<String>,
+}
+
+impl Record {
+	/// What a commit records of a repository found new.
+	fn new(repository: &GitRepository) -> Self {
+		let said = Snapshot::of(repository);
+		Self {
+			remotes: said
+				.remotes
+				.into_iter()
+				.map(|(name, address)| (name, vec![address]))
+				.collect(),
+			branch: said.branch,
+			upstream: said.upstream,
+			pinned: None,
+		}
+	}
+
+	/// As a diff shows it: a line for each remote, then the branch, the upstream and the
+	/// pinned commit. A value that another device recorded may hold line breaks, which would
+	/// forge lines, or other control characters: none of them shows.
+	fn text(&self) -> String {
+		let mut text = String::new();
+		let mut line = |key: &str, value: &str| {
+			text.push_str(key);
+			text.push(' ');
+			text.push_str(&value.replace(char::is_control, "\u{fffd}"));
+			text.push('\n');
+		};
+		for (name, addresses) in &self.remotes {
+			for address in addresses {
+				line("remote", &format!("{name} {address}"));
+			}
+		}
+		for (key, value) in [
+			("branch", &self.branch),
+			("upstream", &self.upstream),
+			("commit", &self.pinned),
+		] {
+			if let Some(value) = value {
+				line(key, value);
+			}
+		}
+		text
+	}
+}
+
+/// A change to what a tree records of a repository: one that a commit made, or would make.
+#[derive(Clone, Debug)]
+pub(super) struct RecordChange {
+	pub(super) change: TreeChange,
+	before: Record,
+	after: Record,
+}
+
+impl RecordChange {
+	/// `change` at `path`, from what the tree records before it to what it records after.
+	fn new(path: &str, change: Change, (before, after): (Record, Record)) -> Self {
+		Self {
+			change: TreeChange {
+				path: path.to_owned(),
+				change,
+			},
+			before,
+			after,
+		}
+	}
+
+	/// What changed between two states of a tree of what each records of a repository, if
+	/// anything did.
+	fn between(before: Option<&Recorded>, after: Option<&Recorded>) -> Option<Self> {
+		let (path, change) = match (before, after) {
+			(None, None) => return None,
+			(None, Some(after)) => (&after.path, Change::New),
+			(Some(before), None) => (&before.path, Change::Deleted),
+			(Some(before), Some(after)) if before.path != after.path => {
+				let from = before.path.clone();
+				(&after.path, Change::Moved { from })
+			}
+			(Some(before), Some(after)) if before.record() == after.record() => return None,
+			(Some(_), Some(after)) => (&after.path, Change::Edited),
+		};
+		let records = (
+			before.map_or_default(Recorded::record),
+			after.map_or_default(Recorded::record),
+		);
+		Some(Self::new(path, change, records))
+	}
+
+	/// How it shows in a diff, with `context` unchanged lines around each change.
+	pub(super) fn diff(self, context: usize) -> FileDiff {
+		let TreeChange { path, change } = self.change;
+		let patch = (self.before != self.after).then(|| {
+			let from = match &change {
+				Change::Moved { from } => from.as_str(),
+				_ => path.as_str(),
+			};
+			nibkeep_merge::unified(
+				&self.before.text(),
+				&self.after.text(),
+				context,
+				(&format!("a/{from}"), &format!("b/{path}")),
+			)
+		});
+		FileDiff {
+			path,
+			change,
+			patch,
+			binary: false,
+			secret: false,
+			repository: true,
+		}
+	}
+}
+
+/// What changed of a tree's repositories between two of its states.
+pub(super) fn repositories_between(before: &TreeState, after: &TreeState) -> Vec<RecordChange> {
+	let (before, after) = (&before.repositories, &after.repositories);
+	let entities: BTreeSet<&EntityId> = before.keys().chain(after.keys()).collect();
+	entities
+		.into_iter()
+		.filter_map(|entity| RecordChange::between(before.get(entity), after.get(entity)))
+		.collect()
+}
+
 /// What Git said of a repository when this copy last recorded or cloned it: what a commit
 /// tells what changed here from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,7 +352,8 @@ impl Snapshot {
 pub(super) struct Plan {
 	/// What it records, by the repository each is about.
 	pub(super) operations: Vec<(EntityId, Vec<Operation>)>,
-	pub(super) changes: Vec<TreeChange>,
+	/// What that changes, by path.
+	pub(super) changes: Vec<RecordChange>,
 	/// The repositories this copy holds after it, by path, with what Git said of each.
 	pub(super) hold: Vec<(String, EntityId, String)>,
 	/// The paths of repositories it no longer holds.
@@ -224,72 +380,84 @@ where
 	let tree = state.canonical(tree)?;
 	let mut recorded = Vec::new();
 	for &entity in entities {
-		if !state.types(entity)?.contains(&GIT_REPOSITORY) || state.is_deleted(entity)? {
-			continue;
-		}
-		let mut in_tree = false;
-		for statement in state.current(entity, &IN_TREE)? {
-			if let Value::Reference(of) = statement.value {
-				in_tree |= state.canonical(of)? == tree;
-			}
-		}
-		if !in_tree {
-			continue;
-		}
-		let first = |field: &FieldName| -> Result<Option<String>, NodeError> {
-			let mut statements = state.current(entity, field)?;
-			statements.sort_by_key(|statement| statement.id);
-			Ok(statements
-				.into_iter()
-				.find_map(|statement| match &statement.value {
-					Value::Text(text) => Some(text.clone()),
-					_ => None,
-				}))
-		};
-		let Some(path) = first(&TREE_PATH)? else {
-			continue;
-		};
-		let mut remotes: BTreeMap<String, Vec<(String, StatementId)>> = BTreeMap::new();
-		let mut current = state.current(entity, &GIT_REMOTE)?;
-		current.sort_by_key(|statement| statement.id);
-		for statement in current {
-			if let Value::Text(text) = &statement.value
-				&& let Some((name, address)) = text.split_once(' ')
-			{
-				remotes
-					.entry(name.to_owned())
-					.or_default()
-					.push((address.to_owned(), statement.id));
-			}
-		}
-		let mut statements = Vec::new();
-		for field in [
-			IN_TREE,
-			TREE_PATH,
-			GIT_REMOTE,
-			GIT_BRANCH,
-			GIT_UPSTREAM,
-			GIT_COMMIT,
-		] {
-			statements.extend(
-				state
-					.current(entity, &field)?
-					.iter()
-					.map(|statement| statement.id),
-			);
-		}
-		recorded.push(Recorded {
-			entity,
-			path,
-			remotes,
-			branch: first(&GIT_BRANCH)?,
-			upstream: first(&GIT_UPSTREAM)?,
-			pinned: first(&GIT_COMMIT)?,
-			statements,
-		});
+		recorded.extend(read_repository(state, entity, tree)?);
 	}
 	recorded.sort_by(|a, b| a.path.cmp(&b.path));
 	Ok(recorded)
+}
+
+/// What `state` records of an entity as a repository of `tree`, if it is one.
+pub(super) fn read_repository<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	tree: EntityId,
+) -> Result<Option<Recorded>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	if !state.types(entity)?.contains(&GIT_REPOSITORY) || state.is_deleted(entity)? {
+		return Ok(None);
+	}
+	let mut in_tree = false;
+	for statement in state.current(entity, &IN_TREE)? {
+		if let Value::Reference(of) = statement.value {
+			in_tree |= state.canonical(of)? == tree;
+		}
+	}
+	if !in_tree {
+		return Ok(None);
+	}
+	let first = |field: &FieldName| -> Result<Option<String>, NodeError> {
+		let mut statements = state.current(entity, field)?;
+		statements.sort_by_key(|statement| statement.id);
+		Ok(statements
+			.into_iter()
+			.find_map(|statement| match &statement.value {
+				Value::Text(text) => Some(text.clone()),
+				_ => None,
+			}))
+	};
+	let Some(path) = first(&TREE_PATH)? else {
+		return Ok(None);
+	};
+	let mut remotes: BTreeMap<String, Vec<(String, StatementId)>> = BTreeMap::new();
+	let mut current = state.current(entity, &GIT_REMOTE)?;
+	current.sort_by_key(|statement| statement.id);
+	for statement in current {
+		if let Value::Text(text) = &statement.value
+			&& let Some((name, address)) = text.split_once(' ')
+		{
+			remotes
+				.entry(name.to_owned())
+				.or_default()
+				.push((address.to_owned(), statement.id));
+		}
+	}
+	let mut statements = Vec::new();
+	for field in [
+		IN_TREE,
+		TREE_PATH,
+		GIT_REMOTE,
+		GIT_BRANCH,
+		GIT_UPSTREAM,
+		GIT_COMMIT,
+	] {
+		statements.extend(
+			state
+				.current(entity, &field)?
+				.iter()
+				.map(|statement| statement.id),
+		);
+	}
+	Ok(Some(Recorded {
+		entity,
+		path,
+		remotes,
+		branch: first(&GIT_BRANCH)?,
+		upstream: first(&GIT_UPSTREAM)?,
+		pinned: first(&GIT_COMMIT)?,
+		statements,
+	}))
 }
 
 /// The remotes of what Git says, as they are recorded: with no credential, by name, and
@@ -309,18 +477,20 @@ fn recordable_remotes(repository: &GitRepository) -> BTreeMap<String, String> {
 
 /// Adds to `plan` what records what changed of a repository here since `before`: remotes
 /// added, changed or removed here, the branch and upstream if they changed here, and the
-/// commit of a pinned one if it moved here. What changed elsewhere stays.
+/// commit of a pinned one if it moved here. What changed elsewhere stays. Returns what the
+/// tree records of it then.
 fn changed<S: Statements>(
 	state: &State<S>,
 	(recorded, repository, before): (&Recorded, &GitRepository, &Snapshot),
 	plan: &mut Plan,
 	rng: &mut impl CryptoRng,
-) -> Result<(), NodeError>
+) -> Result<Record, NodeError>
 where
 	NodeError: From<S::Error>,
 {
 	let entity = recorded.entity;
 	let now = Snapshot::of(repository);
+	let mut after = recorded.record();
 	let mut operations = Vec::new();
 	// Only the remotes added, changed or removed here: other devices' stay, competing
 	// values too, unless this one records the name again.
@@ -340,27 +510,30 @@ where
 			let value = Value::Text(format!("{name} {address}"));
 			operations.push(policies::assert(entity, GIT_REMOTE, value, rng));
 		}
+		after.remotes.insert(name.clone(), vec![address.clone()]);
 	}
 	for name in before.remotes.keys() {
 		if !now.remotes.contains_key(name)
 			&& let Some(values) = recorded.remotes.get(name)
 		{
 			retracted.extend(values.iter().map(|(_, statement)| *statement));
+			after.remotes.remove(name);
 		}
 	}
 	if !retracted.is_empty() {
 		operations.push(Operation::retract(entity, retracted));
 	}
 	for (field, here, then, recorded) in [
-		(GIT_BRANCH, &now.branch, &before.branch, &recorded.branch),
+		(GIT_BRANCH, &now.branch, &before.branch, &mut after.branch),
 		(
 			GIT_UPSTREAM,
 			&now.upstream,
 			&before.upstream,
-			&recorded.upstream,
+			&mut after.upstream,
 		),
 	] {
 		if here != then && here != recorded {
+			recorded.clone_from(here);
 			match here {
 				Some(value) => {
 					let value = Value::Text(value.clone());
@@ -377,15 +550,15 @@ where
 	{
 		let value = Value::Text(commit.clone());
 		operations.push(replacing(state, entity, GIT_COMMIT, value, rng)?);
+		after.pinned = Some(commit.clone());
 	}
 	if !operations.is_empty() {
 		plan.operations.push((entity, operations));
-		plan.changes.push(TreeChange {
-			path: repository.path.clone(),
-			change: Change::Edited,
-		});
+		let records = (recorded.record(), after.clone());
+		plan.changes
+			.push(RecordChange::new(&repository.path, Change::Edited, records));
 	}
-	Ok(())
+	Ok(after)
 }
 
 /// Whether a path of a tree is inside a folder that holds a Git repository here, or that
@@ -528,9 +701,24 @@ impl Library {
 		tree: EntityId,
 		(found, described): (&[String], &[GitRepository]),
 	) -> Result<Vec<TreeChange>, NodeError> {
+		let changes = self.record_changes(space, tree, (found, described))?;
+		Ok(changes.into_iter().map(|changed| changed.change).collect())
+	}
+
+	/// What [`Library::repository_changes`] says, with the records before and after.
+	pub(super) fn record_changes(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		(found, described): (&[String], &[GitRepository]),
+	) -> Result<Vec<RecordChange>, NodeError> {
 		let root = self.root_here(space, tree)?;
 		let apart = self.apart();
 		let index = self.index()?;
+		// None here, and none that was: most trees, whose state need not be read for it.
+		if described.is_empty() && index.repositories(tree)?.is_empty() {
+			return Ok(Vec::new());
+		}
 		let scope = Scope {
 			root: &root,
 			apart: &apart,
@@ -619,28 +807,27 @@ impl Library {
 					let to = (path.as_str(), repository.path.as_str());
 					let mut operations = moving(state, *entity, to, None, rng)?;
 					let mut edits = Plan::default();
-					changed(state, (recorded, repository, &before), &mut edits, rng)?;
+					let after = changed(state, (recorded, repository, &before), &mut edits, rng)?;
 					operations.extend(edits.operations.into_iter().flat_map(|(_, edits)| edits));
 					plan.operations.push((*entity, operations));
 					let now = Snapshot::of(repository).to_record();
 					plan.hold.push((repository.path.clone(), *entity, now));
-					plan.changes.push(TreeChange {
-						path: repository.path.clone(),
-						change: Change::Moved { from: path.clone() },
-					});
+					let moved = Change::Moved { from: path.clone() };
+					let records = (recorded.record(), after);
+					plan.changes
+						.push(RecordChange::new(&repository.path, moved, records));
 				}
 				// A move to a place not chosen waits for a commit that chooses it.
 				(Some(_), Some(position)) => {
 					new.remove(position);
 				}
-				(Some(_), None) if within(path, scope.paths) => {
+				(Some(recorded), None) if within(path, scope.paths) => {
 					plan.forget.push(path.clone());
 					plan.operations
 						.push((*entity, vec![deleting(*entity, rng)]));
-					plan.changes.push(TreeChange {
-						path: path.clone(),
-						change: Change::Deleted,
-					});
+					let records = (recorded.record(), Record::default());
+					plan.changes
+						.push(RecordChange::new(path, Change::Deleted, records));
 				}
 				(None, _) if within(path, scope.paths) => plan.forget.push(path.clone()),
 				(Some(_) | None, _) => {}
@@ -654,12 +841,12 @@ impl Library {
 			plan.operations.push((entity, operations));
 			let now = Snapshot::of(repository).to_record();
 			plan.hold.push((repository.path.clone(), entity, now));
-			plan.changes.push(TreeChange {
-				path: repository.path.clone(),
-				change: Change::New,
-			});
+			let records = (Record::default(), Record::new(repository));
+			plan.changes
+				.push(RecordChange::new(&repository.path, Change::New, records));
 		}
-		plan.changes.sort_by(|a, b| a.path.cmp(&b.path));
+		plan.changes
+			.sort_by(|a, b| a.change.path.cmp(&b.change.path));
 		Ok(plan)
 	}
 
