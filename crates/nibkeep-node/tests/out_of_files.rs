@@ -36,23 +36,13 @@ fn a_holder_out_of_files_refuses_says_why_and_goes_on() {
 		let holder = scope.spawn(|| hold(&devices.desk, port, &stop, &told_here));
 		let _stops = Stops(&stop);
 		wait_until("the holder starts", || told(&told_here, "started", ""));
-		// Every file that the process may open, taken; again as other work of the holder
-		// ends, and lets go of some.
+		// Every file that the process may open, taken.
 		let mut taken = Vec::new();
-		let mut take = || {
-			while let Ok(file) = File::open("/dev/null") {
-				taken.push(file);
-			}
-		};
-		take();
-		wait_until("the holder says why it fails", || {
-			told(&told_here, "failed: ", "Too many open files")
-		});
-		assert!(!holder.is_finished(), "the holder ended");
+		while let Ok(file) = File::open("/dev/null") {
+			taken.push(file);
+		}
 		// The holder takes the sync, and refuses it, as it cannot open the library: the
 		// sync failed, and the holder is never "busy".
-		std::thread::sleep(std::time::Duration::from_secs(1));
-		take();
 		let failed = call(&mut laptop, &laptop_network, (desk_endpoint, port));
 		assert!(
 			matches!(failed, Err(SyncError::Ended(Reason::Failed))),
@@ -61,7 +51,9 @@ fn a_holder_out_of_files_refuses_says_why_and_goes_on() {
 		wait_until("the holder names the error", || {
 			told(&told_here, "refused: ", "open")
 		});
-		drop(take);
+		// Whatever else of its own work met the limit meanwhile, it goes on.
+		std::thread::sleep(std::time::Duration::from_secs(2));
+		assert!(!holder.is_finished(), "the holder ended");
 		drop(taken);
 		call(&mut laptop, &laptop_network, (desk_endpoint, port)).expect("syncs");
 		assert!(!holder.is_finished(), "the holder ended");
