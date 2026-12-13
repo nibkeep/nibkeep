@@ -226,7 +226,7 @@ impl Drop for StoredLog {
 	fn drop(&mut self) {
 		self.commit_pending();
 		// A damaged state file is deleted as it goes, but only by a program that has the
-		// space alone; otherwise it is noted, for the first that has it alone.
+		// space alone; otherwise it is marked, for the first that has it alone.
 		if self.postings().is_damaged() {
 			if self.lock.alone() {
 				damage::forget(self.file().path(), Damage::State);
@@ -342,7 +342,7 @@ impl StoredLog {
 			return Err(StoreError::InUse);
 		}
 		if alone {
-			// What a repair cut short left, and a state file that this program found damaged
+			// What a repair cut short left, and a state file that a program found damaged
 			// while others had the space open.
 			let _ = fs::remove_dir_all(repair_folder(path));
 			if damage::found_damaged(path) == Some(Damage::State) {
@@ -951,8 +951,8 @@ impl StoredLog {
 	/// Reads the whole state file and tells what SQLite's own check finds wrong, through the
 	/// VFS, which authenticates every page: nothing if it is sound. A damaged state file is
 	/// made anew, alone: at once if this program has the space alone, or else as the first
-	/// that has it alone opens it, which [`crate::found_damaged`] tells the holder of the sync
-	/// role.
+	/// that has it alone opens it, which the space's mark tells the holder of the sync role
+	/// ([`crate::found_damaged`]).
 	///
 	/// # Errors
 	///

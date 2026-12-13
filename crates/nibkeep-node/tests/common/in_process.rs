@@ -17,12 +17,12 @@ use nibkeep_testkit::{TestRng, millis_at};
 /// How long a test waits for the other side over the network.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The passphrase of the libraries that pairing makes in these tests.
+pub(crate) const PASSPHRASE: &str = "battery staple";
+
 /// How a library made by pairing protects its keys: a quick passphrase.
 pub(crate) fn protection() -> NewProtection<'static> {
-	NewProtection::Passphrase(
-		"battery staple",
-		PassphraseParams::new(64, 1, 1).expect("valid"),
-	)
+	NewProtection::Passphrase(PASSPHRASE, PassphraseParams::new(64, 1, 1).expect("valid"))
 }
 
 /// Pairs `joining` in `directory` with `sponsor`, which shows the code `shown`, that the new

@@ -112,6 +112,12 @@ fn write_to_log(path: &Path, sql: &str, parameters: impl rusqlite::Params) {
 	connection.execute(sql, parameters).expect("writes");
 }
 
+/// What the mark in the space's folder says, that a program found the space damaged and left
+/// it for one that repairs it, if there is one.
+fn mark(setup: &Setup) -> Option<String> {
+	fs::read_to_string(setup.path.with_file_name("damage")).ok()
+}
+
 /// Flips a bit in the stored bytes of a change, in the closed log file at `path`.
 fn damage_change(path: &Path, id: ChangeId) {
 	let id = id.hash().to_multihash();
@@ -261,10 +267,12 @@ fn a_damaged_state_file_is_found_by_its_check_and_made_anew() {
 	assert!(stored.check_state_file().is_err());
 	drop(stored);
 	assert_eq!(found_damaged(&setup.path), Some(Damage::State));
+	assert_eq!(mark(&setup).as_deref(), Some("state"));
 	drop(other);
 	// The first that has it alone makes it anew, from the log file.
 	let stored = open(&setup).expect("opens");
 	assert_eq!(found_damaged(&setup.path), None);
+	assert_eq!(mark(&setup), None);
 	assert_eq!(
 		stored.check_state_file().expect("checks"),
 		Vec::<String>::new()
@@ -368,4 +376,72 @@ fn a_change_made_while_the_clock_was_ahead_is_kept_by_a_repair() {
 	);
 	let stored = open(&setup).expect("opens");
 	assert_eq!(named(&stored, ahead).as_deref(), Some("Grace"));
+}
+
+#[test]
+fn damage_found_while_another_program_has_the_space_open_is_marked_for_the_one_that_repairs() {
+	let mut setup = setup("repair, marked");
+	let mut stored = open(&setup).expect("opens");
+	commit(&mut setup, &mut stored, "Ada", start());
+	let (_, lost) = commit(&mut setup, &mut stored, "Grace", start() + 1_000);
+	drop(stored);
+	damage_change(&setup.path, lost.id());
+	assert_eq!(mark(&setup), None);
+
+	let other = open(&setup).expect("opens");
+	let stored = open(&setup).expect("opens");
+	let problems = stored.check_log_file(&|| false).expect("not stopped");
+	assert_eq!(problems.len(), 1, "{problems:?}");
+	assert_eq!(mark(&setup).as_deref(), Some("log"));
+	drop(stored);
+	drop(other);
+	assert_eq!(
+		repair(&setup).expect("repairs"),
+		Repaired { kept: 1, lost: 1 }
+	);
+	assert_eq!(mark(&setup), None);
+	assert_eq!(found_damaged(&setup.path), None);
+}
+
+#[test]
+fn a_mark_that_another_program_left_is_found_and_goes_with_the_repair() {
+	let mut setup = setup("repair, marked by another");
+	let mut stored = open(&setup).expect("opens");
+	commit(&mut setup, &mut stored, "Ada", start());
+	let (_, lost) = commit(&mut setup, &mut stored, "Grace", start() + 1_000);
+	drop(stored);
+	damage_change(&setup.path, lost.id());
+	let marked = setup.path.with_file_name("damage");
+
+	// Another program found the damage, and ended as it wrote the mark: one that says
+	// nothing clear asks for the larger repair.
+	fs::write(&marked, b"").expect("writes");
+	assert_eq!(found_damaged(&setup.path), Some(Damage::Log));
+	fs::write(&marked, b"log").expect("writes");
+	assert_eq!(found_damaged(&setup.path), Some(Damage::Log));
+
+	// A state file made anew leaves it: the log file still waits for its repair.
+	StoredLog::remove_damaged_state(&setup.path).expect("removes");
+	assert_eq!(mark(&setup).as_deref(), Some("log"));
+	assert_eq!(
+		repair(&setup).expect("repairs"),
+		Repaired { kept: 1, lost: 1 }
+	);
+	assert_eq!(mark(&setup), None);
+	assert_eq!(found_damaged(&setup.path), None);
+}
+
+#[test]
+fn a_state_file_marked_damaged_is_made_anew_by_the_next_program_that_has_the_space_alone() {
+	let mut setup = setup("repair, state marked");
+	let mut stored = open(&setup).expect("opens");
+	let (entity, _) = commit(&mut setup, &mut stored, "Ada", start());
+	drop(stored);
+	fs::write(setup.path.with_file_name("damage"), b"state").expect("writes");
+	assert_eq!(found_damaged(&setup.path), Some(Damage::State));
+
+	let stored = open(&setup).expect("opens");
+	assert_eq!(mark(&setup), None);
+	assert_eq!(found_damaged(&setup.path), None);
+	assert_eq!(named(&stored, entity).as_deref(), Some("Ada"));
 }

@@ -22,8 +22,9 @@ pub enum Repair {
 }
 
 impl Library {
-	/// What this program found damaged in the library's spaces, by checks or reads, and did
-	/// not repair yet, in the order of the spaces' IDs.
+	/// What this program or another found damaged in the library's spaces, by checks or
+	/// reads, and none repaired yet, as their marks say ([`nibkeep_store::found_damaged`]),
+	/// in the order of the spaces' IDs.
 	#[must_use]
 	pub fn damage_found(&self) -> Vec<(SpaceId, Damage)> {
 		self.spaces
@@ -65,7 +66,7 @@ impl Library {
 		Ok(repaired?)
 	}
 
-	/// Repairs each space that this program found damaged, as [`Library::repair_space`]
+	/// Repairs each space that this program or another found damaged, as [`Library::repair_space`]
 	/// says, with what each repair did, or why it failed.
 	pub fn repair_found(&mut self) -> Vec<(SpaceId, Result<Repair, NodeError>)> {
 		self.damage_found()

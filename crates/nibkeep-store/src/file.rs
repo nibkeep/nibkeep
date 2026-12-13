@@ -364,7 +364,7 @@ impl Writes {
 /// checked against its stored ID and the tag this replica stored it with.
 pub struct LogFile {
 	connection: Connection,
-	/// Where it is, by which what this program found damaged in it is noted.
+	/// Where it is, beside which what a program found damaged in it is marked.
 	path: PathBuf,
 	/// The key that tags the changes this replica stores, so that it knows on reading them
 	/// that it wrote them, and need not check their signatures again.

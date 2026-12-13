@@ -1042,7 +1042,8 @@ enum Finished {
 /// borrows the network. Beside the syncs, on a thread of its own, it checks a share of the
 /// replica's copies whenever one is due, as `holding.check` paces it, and after a check that
 /// found damage syncs with every replica it finds ([`Library::check_copies`]). A space whose
-/// log file or state file a check or a read found damaged it repairs between syncs, starting
+/// log file or state file a check or a read found damaged, in it or in another program that
+/// shares the replica, it repairs between syncs, starting
 /// nothing new until none runs, and then syncs with every replica it finds; one that another
 /// program has open waits as long as checks do between looks ([`Library::repair_space`]).
 /// `rng` makes randomness for each thread. `told` hears what it does.
@@ -1368,8 +1369,8 @@ impl State {
 		self.running == 0 && !self.checking && !self.backing_up
 	}
 
-	/// Whether a repair is due: a check or a read in this program found a space damaged, and
-	/// the last try to repair it, if any, waited out its time. One that is due runs once the
+	/// Whether a repair is due: a check or a read, in this program or another, found a space
+	/// damaged, and the last try to repair it, if any, waited out its time. One that is due runs once the
 	/// holder is idle, and nothing new starts meanwhile.
 	fn repairing(
 		&mut self,
