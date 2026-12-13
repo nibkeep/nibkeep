@@ -2121,3 +2121,52 @@ fn the_changes_that_wait_for_a_rejected_change_are_rejected_with_it() {
 		}
 	}
 }
+
+#[test]
+fn changes_that_come_before_the_first_change_are_refused_until_it_lists_their_keys() {
+	let mut space = Space::new("before the first change", 2);
+	let keys = space.keys.clone();
+	let root = space.devices[0]
+		.log
+		.root()
+		.infallible()
+		.expect("a first change");
+	let root = space.devices[0]
+		.log
+		.parcel(root)
+		.infallible()
+		.expect("the first change");
+	// The founder writes, and so does a key that no governing change lists.
+	let note = space.note("the founder's");
+	let founders = space.commit(0, note);
+	let note = space.note("an outsider's");
+	let parents = BTreeSet::from([root.id()]);
+	let outsiders = made(&mut space, 1, &keys, (Kind::Ordinary, parents), note);
+	let wall = space.tick();
+	let mut log = Log::new(space.id, Clock::new(DRIFT));
+	log.expect_governed();
+	// Before the first change, no governing change that the replica can read lists a key.
+	for change in [&founders, &outsiders] {
+		assert_eq!(
+			log.receive(change.clone(), &keys, wall),
+			Err(LogError::UnknownAuthor)
+		);
+		assert!(!log.contains(change.id()).infallible());
+	}
+	assert_eq!(
+		log.receive(root.clone(), &keys, wall),
+		Ok(Received::Accepted(vec![root.id()]))
+	);
+	// Sent again, the founder's change is taken, as the first change lists its key, and the
+	// outsider's is refused still.
+	assert_eq!(
+		log.receive(founders.clone(), &keys, wall),
+		Ok(Received::Accepted(vec![founders.id()]))
+	);
+	assert_eq!(
+		log.receive(outsiders.clone(), &keys, wall),
+		Err(LogError::UnknownAuthor)
+	);
+	assert!(!log.contains(outsiders.id()).infallible());
+	assert!(log.missing().infallible().is_empty());
+}
