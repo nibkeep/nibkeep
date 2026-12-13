@@ -226,6 +226,22 @@ Where it cannot go on, it tries again after two seconds, then twice as long each
 
 As it ends, a copy removes the status and lets go of the lock, then of each role once the syncs under way end; a copy that starts meanwhile takes each role as it is let go. A copy that ended because the list was empty reads it again once it let go: if a library was added meanwhile and no other copy runs, it serves again. As it takes a library that a passphrase protects off the list, it removes the login entry with the last library, as turning off does. On Linux, it also ends once logind says that its session, `XDG_SESSION_ID`, is closing, or no longer knows it three times in a row, ten seconds apart.
 
+**As a system service,** on a server that nobody logs in to, `nibsync --service` holds the sync role of one library. It reads no list or status, makes no login entry, and uses no keystore. It takes:
+
+| Option | Variable | Value |
+| --- | --- | --- |
+| `--library DIR` | `NIBKEEP_LIBRARY` | The library's folder, which holds `.nib`. Relative to the folder where it starts |
+| `--key-file FILE` | `NIBKEEP_KEY_FILE` | The file that unlocks the library's keys |
+| `--port N` | `NIBKEEP_PORT` | The UDP port that it takes connections on: by default 53300, and 0 for any |
+
+An option given wins over its variable. Without the library or the key file, it ends with status 2.
+
+**The file of `--key-file`** holds a passphrase ([Key file](keys.md)): what precedes its first line feed or carriage return. `nib init --key-file FILE`, alone or with `--join CODE`, makes it new, failing where a file is there: 32 bytes from the system's random source, as 64 lowercase hexadecimal digits and a line feed, readable and writable by its owner alone, written to disk with its folder before the library is made with that passphrase. Where no library is made with it, `nib` removes it again. On Unix, a file with any permission for its group or for others unlocks nothing, and `nibsync` ends with status 1. `--key-file` never protects the secrets compartment: `nib` refuses it with `--secrets`, and with `nib recovery restore` and `nib recovery from-copy`.
+
+**Its port.** It first tries the port on IPv4's every address. Where it cannot bind it, it says why and ends with status 1, as it does when the endpoint finds the port taken; it takes no other. It announces the replica on the local network (section 1) and answers as every holder does (section 5).
+
+**As it runs,** it writes lines of plain text on its standard error: that it started, with its version and the library's folder; that it holds the role, or waits for the program that holds it; the port it took; each sync; and why the library cannot be opened. It opens the library with the file's passphrase and holds the role as a copy does (step 4 above). Where it cannot open the library, as before the library is there or with a passphrase that does not open it, it tries again after two seconds, then twice as long each time, up to a minute. SIGTERM, SIGINT and SIGHUP end it: it lets go of the role once the syncs under way end, and ends with status 0.
+
 ## 7. Invitations
 
 An admin of a space with members invites a user to it from one of the admin's replicas, the *admin's replica*, which shows a code. The person types it on a replica of the new user's own library, the *joiner* ([technical design](../Technical-design.md#13-sharing), [Identity](identity.md#9-members-and-invitations)). The code is a pairing code (section 2): eight digits that take three tries and expire ten minutes after they are shown. The code has matched by the time the admin's replica shows who asks, so declining spends it. Before it shows a code, the admin's replica checks that its member is an admin of the space now.

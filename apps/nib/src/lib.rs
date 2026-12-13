@@ -10,6 +10,7 @@ mod environment;
 mod mcp;
 mod output;
 mod plugins;
+pub mod service;
 mod trees;
 mod types;
 
@@ -103,12 +104,28 @@ pub struct Cli {
 		env = "NIBKEEP_PASSPHRASE_FILE"
 	)]
 	pub passphrase_file: Option<PathBuf>,
+	/// Unlocks the library with the key file that nib init --key-file made, in place of a
+	/// passphrase, for a server that nobody types at, such as a NAS. nib init, and nib init
+	/// --join, make the file, readable by you alone, with a random key, and refuse one that is
+	/// there. Anyone who reads the file has the library's keys. It never unlocks the library's
+	/// secrets. Over --passphrase-file.
+	#[arg(long, global = true, value_name = "FILE", env = "NIBKEEP_KEY_FILE")]
+	pub key_file: Option<PathBuf>,
 	/// What to do.
 	#[command(subcommand)]
 	pub command: Command,
 }
 
 impl Cli {
+	/// The file that unlocks the library in place of a passphrase typed, if one is given: a
+	/// key file over a passphrase file.
+	fn given(&self) -> Option<Given<'_>> {
+		self.key_file
+			.as_deref()
+			.map(Given::Key)
+			.or(self.passphrase_file.as_deref().map(Given::Passphrase))
+	}
+
 	/// How the endpoint of nib starts: on the home network, taking connections at the port
 	/// that the command asks for, or only making them, from any free port.
 	fn network(&self, accept: bool) -> nibkeep_node::NetworkOptions {
@@ -315,8 +332,8 @@ pub enum Command {
 		#[arg(long)]
 		device: Option<String>,
 		/// Protects the library's keys with a passphrase instead of the platform's keystore.
-		/// Giving it makes a library.
-		#[arg(long)]
+		/// Giving it makes a library. Not with --key-file.
+		#[arg(long, conflicts_with = "key_file")]
 		passphrase: bool,
 		/// The languages you read, ranked, such as `en, *-Latn, ru`: English first, then
 		/// anything in the Latin script, then Russian. Without it, the system's. Giving it
@@ -2520,17 +2537,53 @@ pub enum CliError {
 	/// The passphrase is empty.
 	#[error("the passphrase is empty")]
 	EmptyPassphrase,
-	/// The file that gives the passphrase cannot be read.
-	#[error("the passphrase file {} cannot be read: {error}", path.display())]
-	PassphraseFile {
+	/// The file that gives the passphrase, or the key file, cannot be read.
+	#[error("the {what} {} cannot be read: {error}", path.display())]
+	UnlockingFile {
+		/// What the file is: a passphrase file or a key file.
+		what: &'static str,
 		/// The file.
 		path: PathBuf,
 		/// Why not.
 		error: io::Error,
 	},
-	/// The file that gives the passphrase can be read by others.
-	#[error("others can read the passphrase file {}; make it yours alone, such as with chmod 600", .0.display())]
-	PassphraseFileOpen(PathBuf),
+	/// The file that gives the passphrase, or the key file, can be read by others.
+	#[error("others can read the {what} {}; make it yours alone, such as with chmod 600", path.display())]
+	UnlockingFileOpen {
+		/// What the file is: a passphrase file or a key file.
+		what: &'static str,
+		/// The file.
+		path: PathBuf,
+	},
+	/// A key file to make, where a file is.
+	#[error(
+		"the key file {} is there already; nib makes a new one, and never replaces a file, which may unlock another library",
+		.0.display()
+	)]
+	KeyFileThere(PathBuf),
+	/// A key file that could not be made.
+	#[error("the key file {} cannot be made: {error}", path.display())]
+	KeyFileNotMade {
+		/// The file.
+		path: PathBuf,
+		/// Why not.
+		error: io::Error,
+	},
+	/// The secrets, asked for by a device that a key file unlocks.
+	#[error(
+		"a device that a key file unlocks never holds the library's secrets; nib init --join takes --key-file or --secrets, not both"
+	)]
+	KeyFileSecrets,
+	/// A key file for a library brought back.
+	#[error(
+		"nib recovery brings a library back under a passphrase or the keystore, not a key file; bring it back on a computer, then join the server to it with nib init --join CODE --key-file FILE"
+	)]
+	KeyFileRecovery,
+	/// A new library, with no keystore to keep its keys and nobody to type a passphrase.
+	#[error(
+		"there is no platform keystore here for the library's keys, nor a terminal to type a passphrase at; nib init --key-file FILE protects them with a new key file, as on a server, and --passphrase with a passphrase typed at a terminal"
+	)]
+	NoKeystoreToStart,
 	/// Syncing from login, for a library whose keys a passphrase protects.
 	#[error(
 		"syncing from login needs the library's keys in the keystore, as nobody is there to type a passphrase at login; nib protect puts them there"
@@ -3156,12 +3209,7 @@ fn run_command<E: Environment>(
 	{
 		return at_login_command(*switch, &directory, cli, environment, timings, output);
 	}
-	let opened = open(
-		&directory,
-		cli.passphrase_file.as_deref(),
-		environment,
-		timings,
-	);
+	let opened = open(&directory, cli.given(), environment, timings);
 	let mut library = opened.map_err(|error| opened_error(error, &directory))?;
 	check_found(&library, &found, cli, environment)?;
 	if library.told_of_syncing()? {
@@ -4259,6 +4307,24 @@ enum Making<'a> {
 	FromCopy,
 }
 
+/// Makes the key file that `--key-file` names, if it does, for the library that `making`
+/// makes: only for a library of its own, and never with the secrets.
+fn make_key_file_for<'a, E: Environment>(
+	making: &Making<'_>,
+	path: Option<&'a Path>,
+	environment: &mut E,
+) -> Result<Option<&'a Path>, CliError> {
+	match (making, path) {
+		(_, None) => Ok(None),
+		(Making::Join(_, true), Some(_)) => Err(CliError::KeyFileSecrets),
+		(Making::Recover(..) | Making::FromCopy, Some(_)) => Err(CliError::KeyFileRecovery),
+		(Making::New(..) | Making::Join(..), Some(path)) => {
+			make_key_file(path, environment)?;
+			Ok(Some(path))
+		}
+	}
+}
+
 /// Runs `nib init` that makes a library or joins one, or `nib recovery` that brings one back,
 /// once it is clear that a new replica can go where the library is.
 fn new_library<E: Environment>(
@@ -4313,8 +4379,10 @@ fn new_library<E: Environment>(
 	) {
 		Library::check_place(directory).map_err(|error| no_journal(error.into(), directory))?;
 	}
-	let protection = (passphrase, cli.passphrase_file.as_deref());
-	match making {
+	let made_key = make_key_file_for(&making, cli.key_file.as_deref(), environment)?;
+	let there = Library::protection(directory).is_ok();
+	let protection = (passphrase, cli.given());
+	let made = match making {
 		Making::Join(code, secrets) => join_command(
 			directory,
 			(code, device, secrets),
@@ -4350,7 +4418,15 @@ fn new_library<E: Environment>(
 			output,
 		),
 	}
-	.map_err(|error| no_journal(error, directory))
+	.map_err(|error| no_journal(error, directory));
+	// A key file that protects no new library goes, so that trying again makes it anew.
+	if made.is_err()
+		&& let Some(path) = made_key
+		&& (there || Library::protection(directory).is_err())
+	{
+		let _ = std::fs::remove_file(path);
+	}
+	made
 }
 
 /// Runs `nib sync --at-login on` or `off`: turns syncing this library from login on or off
@@ -4575,7 +4651,7 @@ fn serve_command<E: Environment>(
 fn join_command<E: Environment>(
 	directory: &Path,
 	(code, device, secrets): (&PairingCode, Option<&str>, bool),
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -4764,7 +4840,7 @@ fn from_copy_secrets_command<E: Environment>(
 fn from_copy_command<E: Environment>(
 	directory: &Path,
 	device: Option<&str>,
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -4860,7 +4936,7 @@ fn from_copy_command<E: Environment>(
 fn recover_command<E: Environment>(
 	directory: &Path,
 	(source, device, keep): (Option<&Path>, Option<&str>, &[String]),
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -5645,7 +5721,7 @@ fn show_added(
 fn init_command<E: Environment>(
 	directory: &Path,
 	(name, device, languages): (Option<&str>, Option<&str>, Option<&Languages>),
-	passphrase: (bool, Option<&Path>),
+	passphrase: (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -9846,7 +9922,7 @@ fn no_journal(error: CliError, directory: &Path) -> CliError {
 fn init<E: Environment>(
 	directory: &Path,
 	new: &NewLibrary<'_>,
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -9875,32 +9951,74 @@ fn init<E: Environment>(
 	}
 }
 
-/// The passphrase in the first line of a file, which nobody else may be able to read.
 /// The passphrase that protects a new library's keys, where the person asked for one with
 /// `passphrase` or in `file`, or this computer has no keystore: read from the file, or
-/// asked for twice. `None` for the keystore.
+/// asked for twice. `None` for the keystore. Without a keystore, a passphrase that cannot
+/// be asked for, as with no terminal, is [`CliError::NoKeystoreToStart`].
 fn new_passphrase<E: Environment>(
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Option<zeroize::Zeroizing<String>>, CliError> {
-	if !(passphrase || file.is_some() || !environment.keystore()) {
+	let asked_for = passphrase || file.is_some();
+	if !asked_for && environment.keystore() {
 		return Ok(None);
 	}
 	Ok(Some(match file {
-		Some(file) => passphrase_in(file)?,
+		Some(file) => file.read()?,
 		None => ask_twice(
 			environment,
 			timings,
 			("A passphrase for the library: ", "The passphrase again: "),
 			(|| CliError::EmptyPassphrase, || CliError::PassphrasesDiffer),
-		)?,
+		)
+		.map_err(|error| match error {
+			CliError::Io(_) if !asked_for => CliError::NoKeystoreToStart,
+			other => other,
+		})?,
 	}))
 }
 
-fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
+/// A file that gives what unlocks a library's keys, in place of a passphrase typed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Given<'a> {
+	/// A passphrase file, which the person wrote: `--passphrase-file`.
+	Passphrase(&'a Path),
+	/// A key file, which `nib init --key-file` wrote: `--key-file`.
+	Key(&'a Path),
+}
+
+impl Given<'_> {
+	/// What the file is, as errors name it.
+	fn what(self) -> &'static str {
+		match self {
+			Self::Passphrase(_) => "passphrase file",
+			Self::Key(_) => "key file",
+		}
+	}
+
+	/// What unlocks the keys: the first line of the file, which nobody else may be able to
+	/// read.
+	fn read(self) -> Result<zeroize::Zeroizing<String>, CliError> {
+		let (Self::Passphrase(path) | Self::Key(path)) = self;
+		read_unlocking(path, self.what())
+	}
+}
+
+/// Reads the key in a key file, which `nib init --key-file` wrote, and which nobody else
+/// may be able to read: for `nibsync --service`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, others can read it, or it is empty.
+pub fn read_key_file(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
+	Given::Key(path).read()
+}
+
+fn read_unlocking(path: &Path, what: &'static str) -> Result<zeroize::Zeroizing<String>, CliError> {
 	use std::io::Read;
-	let unreadable = |error: io::Error| CliError::PassphraseFile {
+	let unreadable = |error: io::Error| CliError::UnlockingFile {
+		what,
 		path: path.to_owned(),
 		error,
 	};
@@ -9910,7 +10028,10 @@ fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
 	{
 		use std::os::unix::fs::PermissionsExt;
 		if metadata.permissions().mode() & 0o077 != 0 {
-			return Err(CliError::PassphraseFileOpen(path.to_owned()));
+			return Err(CliError::UnlockingFileOpen {
+				what,
+				path: path.to_owned(),
+			});
 		}
 	}
 	// Room for all of it at once, so that growing leaves no copies behind.
@@ -9923,6 +10044,66 @@ fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
 		return Err(CliError::EmptyPassphrase);
 	}
 	Ok(text)
+}
+
+/// How many random bytes a key file holds: 256 bits, written as 64 hexadecimal digits.
+const KEY_FILE_BYTES: usize = 32;
+
+/// Makes a key file at `path`, readable by its owner alone, with a new random key, which
+/// then protects a new library's keys as a passphrase would. Refuses a file that is there.
+/// The file and its folder are synchronized, as a library whose key file is lost cannot be
+/// opened.
+fn make_key_file<E: Environment>(path: &Path, environment: &mut E) -> Result<(), CliError> {
+	use nibkeep_crypto::rand_core::Rng as _;
+	use std::fmt::Write as _;
+	let mut bytes = zeroize::Zeroizing::new([0; KEY_FILE_BYTES]);
+	environment.rng().fill_bytes(&mut bytes[..]);
+	// Room for all of it at once, so that growing leaves no copies behind.
+	let mut text = zeroize::Zeroizing::new(String::with_capacity(2 * KEY_FILE_BYTES + 1));
+	for byte in bytes.iter() {
+		let _ = write!(text, "{byte:02x}");
+	}
+	text.push('\n');
+	let mut options = std::fs::OpenOptions::new();
+	options.write(true).create_new(true);
+	#[cfg(unix)]
+	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+	let not_made = |error: io::Error| match error.kind() {
+		io::ErrorKind::AlreadyExists => CliError::KeyFileThere(path.to_owned()),
+		_ => CliError::KeyFileNotMade {
+			path: path.to_owned(),
+			error,
+		},
+	};
+	let mut file = options.open(path).map_err(not_made)?;
+	let written = file
+		.write_all(text.as_bytes())
+		.and_then(|()| file.sync_all())
+		.and_then(|()| synchronize_folder(path));
+	if let Err(error) = written {
+		drop(file);
+		let _ = std::fs::remove_file(path);
+		return Err(not_made(error));
+	}
+	Ok(())
+}
+
+/// Synchronizes the folder that holds `path`, so that a new file in it stays after a power
+/// cut: on Unix; elsewhere, synchronizing the file is enough.
+fn synchronize_folder(path: &Path) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		let folder = match path.parent() {
+			Some(parent) if !parent.as_os_str().is_empty() => parent,
+			_ => Path::new("."),
+		};
+		std::fs::File::open(folder)?.sync_all()
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = path;
+		Ok(())
+	}
 }
 
 fn create<E: Environment>(
@@ -9940,7 +10121,7 @@ fn create<E: Environment>(
 /// Opens the library, asking for its passphrase if it has one, unless a file gives it.
 fn open<E: Environment>(
 	directory: &Path,
-	passphrase_file: Option<&Path>,
+	given: Option<Given<'_>>,
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -9948,8 +10129,8 @@ fn open<E: Environment>(
 	let mut waited = Duration::ZERO;
 	let (mut library, opening) = match Library::protection(directory)? {
 		Protection::Passphrase { .. } => {
-			let passphrase = if let Some(file) = passphrase_file {
-				passphrase_in(file)?
+			let passphrase = if let Some(file) = given {
+				file.read()?
 			} else {
 				let asked = Instant::now();
 				let passphrase = environment.passphrase("Passphrase: ")?;

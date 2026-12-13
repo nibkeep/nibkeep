@@ -133,7 +133,7 @@ impl McpServer {
 		let mut silent = NoTerminal::new(environment);
 		let opened = open(
 			&found.folder.join(LIBRARY_DATA),
-			cli.passphrase_file.as_deref(),
+			cli.given(),
 			&mut silent,
 			&mut Timings::default(),
 		);

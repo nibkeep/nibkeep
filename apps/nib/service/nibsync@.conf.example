@@ -1,0 +1,13 @@
+# The settings of one instance of nibsync@.service: copy to /etc/nibkeep/INSTANCE.conf, such
+# as /etc/nibkeep/family.conf for nibsync@family, readable by root alone.
+
+# The library: the folder that holds it in its folder .nib.
+NIBKEEP_LIBRARY=/var/lib/nibkeep/family
+
+# The key file that nib init --key-file made, which unlocks the library's keys. Anyone who
+# reads it has them, so only the user nibkeep may read it.
+NIBKEEP_KEY_FILE=/var/lib/nibkeep/family.key
+
+# The UDP port that the router forwards to this computer, one for each library: nibsync
+# takes this one and no other.
+NIBKEEP_PORT=53300

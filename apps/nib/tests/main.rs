@@ -14,6 +14,7 @@ mod files;
 mod history;
 mod imports;
 mod init;
+mod key_file;
 mod keystore;
 mod kinds;
 mod languages;
