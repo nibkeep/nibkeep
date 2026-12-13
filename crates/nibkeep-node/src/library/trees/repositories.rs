@@ -11,7 +11,8 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use getrandom::SysRng;
@@ -35,8 +36,10 @@ use super::{
 };
 use crate::NodeError;
 use crate::library::Library;
+use crate::library::checkouts::{sync_folder_of, temporary_for};
 use crate::library::entities::NewValue;
 use crate::library::policies;
+use crate::rename::{rename_new, rename_new_folder};
 
 /// What Git says of a repository in a tree's copy: what `nib` reads from the person's Git,
 /// and gives a commit to record.
@@ -99,14 +102,57 @@ pub struct ToClone {
 	pub refused: Option<String>,
 }
 
-/// The folder that a clone goes into, made empty, with the folders made for it: what to
-/// remove, from the innermost, if the clone fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where Git makes a clone before it goes to its place: in a hidden folder of its own beside
+/// that, which commits leave out, so that nothing half made is ever at the place. Beside
+/// it, as the person's Git may have settings for the folder around it, such as the key to
+/// connect with. Dropped, it is removed with what Git left in it, and with the folders made
+/// for the clone, if nothing else came into them.
+#[derive(Debug)]
 pub struct CloneFolder {
-	/// The folder, empty.
+	/// The folder for Git to clone into, empty.
 	pub folder: PathBuf,
-	/// The folders made to hold it, from the outermost, none of which was there.
-	pub made: Vec<PathBuf>,
+	/// The hidden folder that holds it, and the lock.
+	hidden: PathBuf,
+	/// The folders made to hold the clone's place, from the outermost, none of which was
+	/// there.
+	made: Vec<PathBuf>,
+	/// Held while the clone runs, which tells it from one that was stopped.
+	lock: Option<File>,
+}
+
+/// The name of the folder that Git clones into, in the hidden folder.
+const CLONE: &str = "clone";
+
+/// The name of the file in the hidden folder that a running clone holds locked.
+const LOCK: &str = "lock";
+
+impl Drop for CloneFolder {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.folder);
+		let _ = fs::remove_file(self.hidden.join(LOCK));
+		// Closed first, as some file systems on Windows keep an open file's name until then.
+		self.lock = None;
+		let _ = fs::remove_dir(&self.hidden);
+		for folder in self.made.iter().rev() {
+			if fs::remove_dir(folder).is_err() {
+				break;
+			}
+		}
+	}
+}
+
+/// Removes the hidden folder `hidden` of a clone that was stopped, if there is one; `false`
+/// if it is still there, as its clone runs, the file system does not tell, or a program holds
+/// a file in it. The caller holds the lock of the trees.
+pub(super) fn remove_stopped_clone(hidden: &Path) -> bool {
+	if !fs::symlink_metadata(hidden).is_ok_and(|metadata| metadata.is_dir()) {
+		return true;
+	}
+	let stopped = match File::options().write(true).open(hidden.join(LOCK)) {
+		Ok(lock) => lock.try_lock().is_ok(),
+		Err(error) => error.kind() == io::ErrorKind::NotFound,
+	};
+	stopped && fs::remove_dir_all(hidden).is_ok()
 }
 
 /// A repository as the space records it, with the statements that say so.
@@ -589,6 +635,14 @@ fn gone_here(scope: &Scope<'_>, path: &str) -> bool {
 				)
 		}
 		Located::Unknown(_) => false,
+	}
+}
+
+/// Why a clone cannot go to the path `path` of the tree at `root`.
+fn not_there(why: Blocked, (root, path): (&Path, &str)) -> NodeError {
+	match why {
+		Blocked::Taken => NodeError::PlaceTaken(root.join(path)),
+		Blocked::Unsafe => NodeError::UnsafePath(path.to_owned()),
 	}
 }
 
@@ -1120,17 +1174,18 @@ impl Library {
 		}
 	}
 
-	/// Makes the folder that a clone goes into, empty, once its place is checked as a file's
-	/// is, parents and all: never through a link, outside the tree's folder, into `.nib`, a
-	/// `.git` or the library's own folder, nor inside another Git repository. What the tree
-	/// records must still be what `to` says, as the person agreed to it.
+	/// Makes the folder for Git to clone into, empty, hidden beside the clone's place, once
+	/// that is checked as a file's is, parents and all: never through a link, outside the
+	/// tree's folder, into `.nib`, a `.git` or the library's own folder, nor inside another
+	/// Git repository. What the tree records must still be what `to` says, as the person
+	/// agreed to it. [`Library::repository_cloned`] then puts the clone in its place.
 	///
 	/// # Errors
 	///
 	/// Returns [`NodeError::RepositoryChanged`] if the record is no longer what `to` says,
 	/// or a clone may not take it now, [`NodeError::UnsafePath`] if its place is no safe
-	/// one, [`NodeError::PlaceTaken`] if something is there, and an error if a folder cannot
-	/// be made.
+	/// one, [`NodeError::PlaceTaken`] if something is there, [`NodeError::CloneRuns`] if
+	/// another program clones it, and an error if a folder cannot be made.
 	pub fn prepare_clone(
 		&self,
 		space: SpaceId,
@@ -1157,10 +1212,7 @@ impl Library {
 		if !is_safe_tree_path(path) || path.contains(char::is_control) {
 			return Err(NodeError::UnsafePath(path.to_owned()));
 		}
-		let blocked = |why| match why {
-			Blocked::Taken => NodeError::PlaceTaken(root.join(path)),
-			Blocked::Unsafe => NodeError::UnsafePath(path.to_owned()),
-		};
+		let blocked = |why| not_there(why, (&root, path));
 		let target = place_for_new(&root, path, &apart).map_err(blocked)?;
 		let mut made: Vec<PathBuf> = target
 			.ancestors()
@@ -1177,30 +1229,52 @@ impl Library {
 		if place_for_new(&root, path, &apart).map_err(blocked)? != target {
 			return Err(NodeError::UnsafePath(path.to_owned()));
 		}
-		fs::create_dir(&target).map_err(|error| match error.kind() {
-			std::io::ErrorKind::AlreadyExists => NodeError::PlaceTaken(target.clone()),
-			_ => NodeError::file(&target)(error),
-		})?;
-		Ok(CloneFolder {
-			folder: target,
+		let hidden = temporary_for(&target, CLONE);
+		if !remove_stopped_clone(&hidden) {
+			return Err(NodeError::CloneRuns {
+				path: path.to_owned(),
+				hidden,
+			});
+		}
+		fs::create_dir(&hidden).map_err(NodeError::file(&hidden))?;
+		let mut place = CloneFolder {
+			folder: hidden.join(CLONE),
+			hidden,
 			made,
-		})
+			lock: None,
+		};
+		let lock = place.hidden.join(LOCK);
+		let held = File::create_new(&lock).map_err(NodeError::file(&lock))?;
+		match held.try_lock() {
+			// A file system without locks tells no other program that the clone runs.
+			Ok(()) | Err(TryLockError::Error(_)) => {}
+			Err(error @ TryLockError::WouldBlock) => {
+				return Err(NodeError::file(&lock)(error.into()));
+			}
+		}
+		place.lock = Some(held);
+		fs::create_dir(&place.folder).map_err(NodeError::file(&place.folder))?;
+		Ok(place)
 	}
 
-	/// Notes that this device's copy of a tree holds the repository that `to` names, as a
-	/// clone made it at its path, with what Git says of the clone, `described`: no longer
-	/// one to clone, and one whose folder gone later is deleted.
+	/// Puts the clone that Git made in `place` at the path of the repository that `to` names,
+	/// checked again as [`Library::prepare_clone`] checks it, where nothing came meanwhile,
+	/// and notes that this device's copy of the tree holds it, with what Git says of the
+	/// clone, `described`: no longer one to clone, and one whose folder gone later is
+	/// deleted. A clone that cannot go there, or cannot be noted, is removed.
 	///
 	/// # Errors
 	///
 	/// Returns [`NodeError::RepositoryChanged`] if the tree no longer records it at that
-	/// path, as when another device moved or deleted it meanwhile, and an error if the index
-	/// cannot be written.
+	/// path, as when another device moved or deleted it meanwhile, [`NodeError::UnsafePath`]
+	/// if its way goes through a link now, [`NodeError::PlaceTaken`] if something came to its
+	/// place, and an error if it cannot be moved there or the index cannot be written.
 	pub fn repository_cloned(
 		&self,
 		space: SpaceId,
 		tree: EntityId,
 		(to, described): (&ToClone, &GitRepository),
+		place: CloneFolder,
 	) -> Result<(), NodeError> {
 		let _locked = self.lock_trees()?;
 		let still = self
@@ -1210,9 +1284,24 @@ impl Library {
 		if !still {
 			return Err(NodeError::RepositoryChanged(to.path.clone()));
 		}
+		let root = self.root_here(space, tree)?;
+		let index = self.index()?;
+		let target = place_for_new(&root, &to.path, &self.apart())
+			.map_err(|why| not_there(why, (&root, &to.path)))?;
+		rename_new_folder(&place.folder, &target).map_err(|error| match error.kind() {
+			io::ErrorKind::AlreadyExists => NodeError::PlaceTaken(target.clone()),
+			_ => NodeError::file(&target)(error),
+		})?;
+		sync_folder_of(&target);
 		let record = Snapshot::of(described).to_record();
-		self.index()?
-			.hold_repository(tree, &to.path, (to.entity, &record))
+		let held = index.hold_repository(tree, &to.path, (to.entity, &record));
+		if held.is_err() {
+			// Back to where dropping `place` removes it.
+			let _ = rename_new(&target, &place.folder);
+		}
+		// Its hidden folder goes while the trees are locked.
+		drop(place);
+		held
 	}
 }
 

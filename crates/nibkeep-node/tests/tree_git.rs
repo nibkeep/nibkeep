@@ -17,7 +17,7 @@ use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
 	Change, Commit, Edit, FileDiff, GitRepository, Library, NodeError, PairingCode,
-	RecordedRepository, TreeChange, TreePoint, resolved_path,
+	RecordedRepository, ToClone, TreeChange, TreePoint, before_placing_at, resolved_path,
 };
 use nibkeep_testkit::TestRng;
 
@@ -50,8 +50,9 @@ fn write(root: &Path, path: &str, content: &[u8]) {
 /// Makes `path` hold a Git repository, as far as a tree can tell: a `.git` folder, and a
 /// file of its own.
 fn repository_at(root: &Path, path: &str) {
-	fs::create_dir_all(root.join(path).join(".git")).expect("makes a repository");
-	write(root, &format!("{path}/code.rs"), b"fn main() {}\n");
+	let folder = root.join(path);
+	fs::create_dir_all(folder.join(".git")).expect("makes a repository");
+	write(&folder, "code.rs", b"fn main() {}\n");
 }
 
 /// A commit named by 40 times `digit`.
@@ -389,13 +390,23 @@ impl Two {
 			.iter()
 			.find(|repository| repository.path == "proj")
 			.expect("listed");
-		self.desk
+		let place = self
+			.desk
 			.prepare_clone(personal, tree, proj)
 			.expect("prepares");
-		repository_at(&self.on_desk, "proj");
+		repository_at(&place.folder, "");
 		self.desk
-			.repository_cloned(personal, tree, (proj, cloned))
+			.repository_cloned(personal, tree, (proj, cloned), place)
 			.expect("notes");
+	}
+
+	/// What the desk may clone: the repository `proj`, which its copy lacks.
+	fn proj_to_clone(&self) -> ToClone {
+		let personal = self.desk.personal_space();
+		self.desk
+			.repositories_to_clone(personal, self.one.tree)
+			.expect("lists")
+			.remove(0)
 	}
 
 	fn sync(&mut self) {
@@ -452,18 +463,26 @@ fn another_device_lists_the_repositories_to_clone_and_where_they_come_from() {
 			.len(),
 		1
 	);
-	// Its folder made, as Git then clones into it, and noted once cloned.
+	// Git clones into a hidden folder beside its place, which no status or commit sees, and
+	// it is noted once it is in its place.
 	let place = two
 		.desk
 		.prepare_clone(personal, tree, proj)
 		.expect("prepares");
-	assert_eq!(place.folder, two.on_desk.join("proj"));
 	assert!(place.folder.is_dir());
-	nibkeep_testkit::assert_empty!(place.made);
-	repository_at(&two.on_desk, "proj");
+	repository_at(&place.folder, "");
+	assert!(!two.on_desk.join("proj").exists());
+	let status = two.desk.tree_status(personal, tree).expect("status");
+	nibkeep_testkit::assert_empty!(status.changes);
+	nibkeep_testkit::assert_empty!(status.repositories);
+	assert!(place.folder.join("code.rs").exists(), "the clone runs on");
+	let described = described("proj", &[ORIGIN], 'a');
 	two.desk
-		.repository_cloned(personal, tree, (proj, &described("proj", &[ORIGIN], 'a')))
+		.repository_cloned(personal, tree, (proj, &described), place)
 		.expect("notes");
+	assert_eq!(names_in(&two.on_desk), ["notes.md", "proj"]);
+	assert!(two.on_desk.join("proj/.git").is_dir());
+	assert!(two.on_desk.join("proj/code.rs").exists());
 	nibkeep_testkit::assert_empty!(
 		two.desk
 			.repositories_to_clone(personal, tree)
@@ -471,6 +490,142 @@ fn another_device_lists_the_repositories_to_clone_and_where_they_come_from() {
 	);
 	assert!(two.desk.tree_repositories(personal, tree).expect("lists")[0].here);
 	two.sync();
+}
+
+/// The names in a folder, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+	let mut names: Vec<String> = fs::read_dir(folder)
+		.expect("lists")
+		.map(|entry| entry.expect("an entry").file_name())
+		.map(|name| name.into_string().expect("Unicode"))
+		.collect();
+	names.sort();
+	names
+}
+
+#[test]
+fn a_clone_replaces_nothing_that_comes_into_its_place_meanwhile() {
+	let two = Two::new("tree git clone raced", &[ORIGIN]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	let proj = two.proj_to_clone();
+	let cloned = described("proj", &[ORIGIN], 'a');
+	let at = two.on_desk.join("proj");
+	let cloning = || {
+		let place = two
+			.desk
+			.prepare_clone(personal, tree, &proj)
+			.expect("prepares");
+		repository_at(&place.folder, "");
+		place
+	};
+	let taken = |noted: Result<(), NodeError>| {
+		assert!(
+			matches!(&noted, Err(NodeError::PlaceTaken(place)) if *place == at),
+			"{noted:?}"
+		);
+		assert_eq!(fs::read_to_string(&at).expect("reads"), "mine");
+		// The clone is gone.
+		assert_eq!(names_in(&two.on_desk), ["notes.md", "proj"]);
+		fs::remove_file(&at).expect("deletes");
+	};
+	// While Git clones, and once the place was found free.
+	let place = cloning();
+	fs::write(&at, "mine").expect("writes");
+	taken(
+		two.desk
+			.repository_cloned(personal, tree, (&proj, &cloned), place),
+	);
+	let place = cloning();
+	let arrives = at.clone();
+	before_placing_at(&at, move || fs::write(arrives, "mine").expect("writes"));
+	taken(
+		two.desk
+			.repository_cloned(personal, tree, (&proj, &cloned), place),
+	);
+	// Nothing was noted: it is still to clone.
+	assert_eq!(two.proj_to_clone(), proj);
+}
+
+#[test]
+fn a_clone_that_stops_leaves_nothing_once_the_tree_is_looked_at() {
+	let two = Two::new("tree git clone stopped", &[ORIGIN]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	let proj = two.proj_to_clone();
+	let place = two
+		.desk
+		.prepare_clone(personal, tree, &proj)
+		.expect("prepares");
+	repository_at(&place.folder, "");
+	// Another program neither clones it too, nor takes its folder for one left behind.
+	assert!(matches!(
+		two.desk.prepare_clone(personal, tree, &proj),
+		Err(NodeError::CloneRuns { .. })
+	));
+	two.desk.tree_status(personal, tree).expect("status");
+	assert!(place.folder.join("code.rs").exists());
+	// One that fails is removed.
+	let folder = place.folder.clone();
+	let hidden = folder.parent().expect("a folder").to_owned();
+	drop(place);
+	assert_eq!(names_in(&two.on_desk), ["notes.md"]);
+	// As a program that was stopped leaves it: with its lock, which nothing holds.
+	let stopped = || {
+		repository_at(&folder, "");
+		fs::write(hidden.join("lock"), "").expect("writes");
+	};
+	stopped();
+	let status = two.desk.tree_status(personal, tree).expect("status");
+	nibkeep_testkit::assert_empty!(status.changes);
+	nibkeep_testkit::assert_empty!(status.repositories);
+	assert_eq!(names_in(&two.on_desk), ["notes.md"]);
+	// A new clone takes its place too.
+	stopped();
+	let place = two
+		.desk
+		.prepare_clone(personal, tree, &proj)
+		.expect("prepares");
+	nibkeep_testkit::assert_empty!(names_in(&place.folder));
+	drop(place);
+	// One in a folder where the tree records no repository any more goes too.
+	let elsewhere = two.on_desk.join("tools/.nib-clone-0123456789abcdef");
+	repository_at(&elsewhere, "clone");
+	fs::write(elsewhere.join("lock"), "").expect("writes");
+	two.desk.tree_status(personal, tree).expect("status");
+	nibkeep_testkit::assert_empty!(names_in(&two.on_desk.join("tools")));
+}
+
+/// On Windows, the lock that a clone holds keeps the folders around it in their place.
+#[cfg(unix)]
+#[test]
+fn a_clone_does_not_go_through_a_link_put_in_place_of_a_folder_around_it() {
+	let mut two = Two::new("tree git clone relinked", &[ORIGIN]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	fs::create_dir(two.one.root.join("tools")).expect("makes a folder");
+	fs::rename(two.one.root.join("proj"), two.one.root.join("tools/proj")).expect("moves");
+	let cloned = described("tools/proj", &[ORIGIN], 'a');
+	two.one.commit_with(std::slice::from_ref(&cloned));
+	two.sync();
+	two.desk
+		.update_tree(personal, tree, false)
+		.expect("updates");
+	let proj = two.proj_to_clone();
+	let place = two
+		.desk
+		.prepare_clone(personal, tree, &proj)
+		.expect("prepares");
+	repository_at(&place.folder, "");
+	let outside = folder("tree git clone relinked, outside");
+	fs::rename(two.on_desk.join("tools"), outside.join("tools")).expect("moves");
+	std::os::unix::fs::symlink(outside.join("tools"), two.on_desk.join("tools")).expect("links");
+	assert!(matches!(
+		two.desk
+			.repository_cloned(personal, tree, (&proj, &cloned), place),
+		Err(NodeError::UnsafePath(_))
+	));
+	nibkeep_testkit::assert_empty!(names_in(&outside.join("tools")));
 }
 
 #[test]

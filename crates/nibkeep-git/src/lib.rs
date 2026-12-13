@@ -7,12 +7,11 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_node::{CloneFolder, GitRepository, Library, ToClone};
+use nibkeep_node::{GitRepository, Library, ToClone};
 
 /// Clears from a command of Git the variables that would make it work on another repository
 /// than the folder it is given, as a hook or an alias of Git that runs `nib` sets them.
@@ -250,11 +249,14 @@ impl Git {
 	///
 	/// Returns what Git said, if a step failed.
 	pub fn clone(&self, to: &ToClone, folder: &Path) -> Result<(), String> {
-		let mut cloning = self.command();
+		let mut cloning = self.cloning();
 		cloning
-			.arg("clone")
-			.arg("--no-recurse-submodules")
+			.args(["clone", "--quiet", "--no-recurse-submodules"])
 			.arg(format!("--origin={}", to.remote));
+		if cfg!(windows) {
+			// Kept in the clone's own settings, as Git reads such paths only with it there.
+			cloning.arg("--config=core.longpaths=true");
+		}
 		if let Some(branch) = &to.branch {
 			cloning.arg(format!("--branch={branch}"));
 		}
@@ -271,7 +273,7 @@ impl Git {
 			checked(adding)?;
 		}
 		if let Some(pinned) = &to.pinned {
-			let mut resetting = self.command();
+			let mut resetting = self.cloning();
 			resetting
 				.arg("-C")
 				.arg(folder)
@@ -281,20 +283,30 @@ impl Git {
 		}
 		Ok(())
 	}
+
+	/// A command of it that writes a clone's files, in a folder that the engine then moves to
+	/// the clone's place: with no daemon left to watch the folder, which would hold it there
+	/// on Windows, and with paths longer than Windows' 260 characters, also those of the
+	/// clone's `.git`, as the folder's own path is longer than the place's.
+	fn cloning(&self) -> Command {
+		let mut command = self.command();
+		command.args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"]);
+		command
+	}
 }
 
 impl Git {
 	/// Clones a repository that the tree `tree` of `space` records, and its copy here does
-	/// not hold, into the folder the engine makes for it, and records the clone, as `nib
-	/// clone` and `nib pull` do. A clone that fails is removed, with the folders made for
-	/// it, as nothing in them is the person's; one whose branch no remote has takes the
+	/// not hold, into the hidden folder the engine makes for it, and has the engine put the
+	/// clone in its place and record it, as `nib clone` and `nib pull` do. A clone that fails
+	/// is removed, with the folders made for it; one whose branch no remote has takes the
 	/// remote's own branch instead.
 	///
 	/// # Errors
 	///
 	/// Returns why, if the engine gives the clone no place, Git fails or cannot read the
-	/// clone, or the clone cannot be recorded, as when the repository moved or was deleted
-	/// elsewhere meanwhile.
+	/// clone, or the clone cannot go to its place or be recorded, as when something came
+	/// there, or the repository moved or was deleted elsewhere, meanwhile.
 	pub fn clone_recorded(
 		&self,
 		library: &Library,
@@ -309,48 +321,24 @@ impl Git {
 			&& repository.branch.is_some()
 			&& why.contains("not found in upstream")
 		{
-			remove_clone(&place);
+			drop(place);
 			let without_branch = ToClone {
 				branch: None,
 				..repository.clone()
 			};
-			// What is in the place now, if the engine gives none, is not this clone's: it
-			// stays.
 			place = library
 				.prepare_clone(space, tree, repository)
 				.map_err(|error| error.to_string())?;
 			cloned = self.clone(&without_branch, &place.folder);
 		}
-		if let Err(why) = cloned {
-			remove_clone(&place);
-			return Err(why);
-		}
-		let Some(described) = self.describe_one(&place.folder, &repository.path) else {
-			remove_clone(&place);
-			return Err("Git cannot read the clone".to_owned());
-		};
+		cloned?;
+		let described = self
+			.describe_one(&place.folder, &repository.path)
+			.ok_or("Git cannot read the clone")?;
 		// Moved or deleted elsewhere meanwhile: the clone goes, and an update tells.
-		if let Err(error) = library.repository_cloned(space, tree, (repository, &described)) {
-			remove_clone(&place);
-			return Err(error.to_string());
-		}
-		Ok(())
-	}
-}
-
-/// Removes a clone that failed, and the folders made for it, from the innermost, each only
-/// if nothing else came into it meanwhile: a folder in which Git made no repository is
-/// removed only if it is empty, as what is in it is not the clone's.
-fn remove_clone(place: &CloneFolder) {
-	if fs::symlink_metadata(place.folder.join(".git")).is_ok_and(|metadata| metadata.is_dir()) {
-		let _ = fs::remove_dir_all(&place.folder);
-	} else {
-		let _ = fs::remove_dir(&place.folder);
-	}
-	for folder in place.made.iter().rev() {
-		if fs::remove_dir(folder).is_err() {
-			break;
-		}
+		library
+			.repository_cloned(space, tree, (repository, &described), place)
+			.map_err(|error| error.to_string())
 	}
 }
 

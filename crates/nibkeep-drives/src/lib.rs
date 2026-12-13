@@ -1,15 +1,24 @@
 //! The physical drives that a volume is on, named by their partition tables, as Windows
 //! itself reads them, for counting copies by disk ([technical design: where the copies
 //! are]): the volume is asked which drives its extents are on, and each drive for its
-//! layout, whose GPT's GUID or MBR's signature names it. These are calls into Windows of
-//! their own, so `unsafe` code, kept to this crate. Elsewhere this crate is empty: Linux
+//! layout, whose GPT's GUID or MBR's signature names it. Elsewhere this is empty: Linux
 //! reads the same from udev's records, in `nibkeep-node`.
 //!
+//! And a rename that replaces nothing ([technical design: trees]), which Rust has not, and
+//! which on other systems `nibkeep-node` takes from `rustix`.
+//!
+//! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
+//!
 //! [technical design: where the copies are]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#96-where-the-copies-are
+//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
+#[cfg(windows)]
+mod rename;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use rename::rename_new;
 #[cfg(windows)]
 pub use windows::partition_tables;
 

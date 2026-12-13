@@ -20,7 +20,7 @@ use nibkeep_std::{ON_DEVICE, PATH, ROOT_OF, TREE_ROOT};
 
 use super::history::{READ_LIMIT, TreePoint};
 use super::index::{Entry, Version};
-use super::locate::{Blocked, Located, located, place_for_new};
+use super::locate::{Blocked, Located, goes_through_folders, located, place_for_new};
 use super::paths::{fits_this_system, is_reserved};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
@@ -32,6 +32,7 @@ use crate::library::checkouts::{
 	copy_checked, put_in_place, remove_leftover, sync_folder_of, temporary_for,
 };
 use crate::library::entities::NewValue;
+use crate::rename::{arrive, rename_new};
 
 /// What writing a tree, or part of one, wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1061,11 +1062,7 @@ pub(super) fn bring_back_aside<'a>(place: Place<'_>, paths: impl Iterator<Item =
 			continue;
 		}
 		let source = place.root.join(path);
-		let aside = aside_for(&source);
-		if fs::symlink_metadata(&aside).is_ok()
-			&& fs::symlink_metadata(&source).is_err()
-			&& fs::rename(&aside, &source).is_ok()
-		{
+		if rename_new(&aside_for(&source), &source).is_ok() {
 			sync_folder_of(&source);
 		}
 	}
@@ -1141,7 +1138,7 @@ fn bring_back(
 	found: &Found,
 ) -> Result<(), NodeError> {
 	if located(place.root, path, place.apart) == Located::Absent
-		&& fs::rename(place.root.join(beside), &found.on_disk).is_ok()
+		&& rename_new(&place.root.join(beside), &found.on_disk).is_ok()
 	{
 		sync_folder_of(&found.on_disk);
 		index.unmark(tree, &[beside.to_owned()])?;
@@ -1168,7 +1165,7 @@ pub(super) fn undo_moves_at(
 			}
 		};
 		let temporary = aside_for(&source);
-		if fs::symlink_metadata(&temporary).is_ok() || fs::rename(&source, &temporary).is_err() {
+		if rename_new(&source, &temporary).is_err() {
 			skipped.push((from.clone(), "it could not be moved".to_owned()));
 			continue;
 		}
@@ -1184,8 +1181,15 @@ pub(super) fn undo_moves_at(
 				at.insert(from.clone(), to.clone());
 			}
 			Err(why) => {
-				// Back where it was, as nothing took its place meanwhile.
-				let _ = fs::rename(&temporary, &source);
+				// Back where it was, unless something took that place too: then it waits, and
+				// goes back once the place is free, as after a crash.
+				let why = match rename_new(&temporary, &source) {
+					Ok(()) => why,
+					Err(_) => format!(
+						"{why}, and it could not go back, so it waits as {}",
+						temporary.display()
+					),
+				};
 				skipped.push((from.clone(), why));
 			}
 		}
@@ -1423,22 +1427,31 @@ impl Library {
 			return Err("this system cannot write its name".to_owned());
 		}
 		let blocked = |why| match why {
-			Blocked::Taken => "something is in its place".to_owned(),
+			Blocked::Taken => IN_ITS_PLACE.to_owned(),
 			Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
 		};
+		let linked = || "its way goes through a link".to_owned();
 		let target = place_for_new(place.root, path, place.apart).map_err(blocked)?;
 		if let Some(parent) = target.parent() {
 			make_folders(parent).map_err(|error| error.to_string())?;
 			// What made the folders may have raced a link into them.
 			if place_for_new(place.root, path, place.apart).as_ref() != Ok(&target) {
-				return Err("its way goes through a link".to_owned());
+				return Err(linked());
 			}
 		}
+		arrive(&target);
 		let temporary = temporary_for(&target, "tree");
 		remove_leftover(&temporary);
 		let made = self
 			.write_temporary(space, content, &temporary)
-			.and_then(|()| put_in_place(&temporary, &target).map_err(|error| error.to_string()));
+			.and_then(|()| {
+				// The copy beside its place is in the tree's folder, then, and so is its place: a
+				// link that comes later leads to no such copy.
+				if !goes_through_folders(place.root, &target) {
+					return Err(linked());
+				}
+				put_in_place(&temporary, &target).map_err(|error| not_placed(&error))
+			});
 		if made.is_err() {
 			remove_leftover(&temporary);
 		}
@@ -1605,19 +1618,35 @@ pub(super) fn make_folders(folder: &Path) -> io::Result<()> {
 	Ok(())
 }
 
+/// Why a copy was not written or moved where something else is.
+const IN_ITS_PLACE: &str = "something is in its place";
+
+/// Why a copy could not be put in its place, which must be free.
+fn not_placed(error: &io::Error) -> String {
+	match error.kind() {
+		io::ErrorKind::AlreadyExists => IN_ITS_PLACE.to_owned(),
+		_ => error.to_string(),
+	}
+}
+
 /// Moves what is at `temporary`, beside a copy, to the path `to` of the tree, which must be
 /// free: never through a link, into the library, nor onto something.
 fn move_into_place(place: Place<'_>, temporary: &Path, to: &str) -> Result<(), String> {
-	let blocked = |_| "something is in its place".to_owned();
+	let blocked = |_| IN_ITS_PLACE.to_owned();
 	let target = place_for_new(place.root, to, place.apart).map_err(blocked)?;
 	if let Some(parent) = target.parent() {
 		make_folders(parent).map_err(|error| error.to_string())?;
 	}
 	// What made the folders may have raced a link into them, or something into its place.
 	if place_for_new(place.root, to, place.apart).as_ref() != Ok(&target) {
-		return Err("something is in its place".to_owned());
+		return Err(IN_ITS_PLACE.to_owned());
 	}
-	fs::rename(temporary, &target).map_err(|error| error.to_string())?;
+	rename_new(temporary, &target).map_err(|error| not_placed(&error))?;
+	// A link that came in place of a folder on its way took it elsewhere.
+	if !goes_through_folders(place.root, &target) {
+		let _ = rename_new(&target, temporary);
+		return Err(IN_ITS_PLACE.to_owned());
+	}
 	sync_folder_of(&target);
 	Ok(())
 }

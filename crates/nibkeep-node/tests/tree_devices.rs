@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 use crate::common::{library, now, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_node::{
-	Change, Commit, Library, NodeError, PairingCode, TreePoint, Written, resolved_path,
+	Change, Commit, Library, NodeError, PairingCode, TreePoint, Written, before_placing_at,
+	resolved_path,
 };
 use nibkeep_testkit::TestRng;
 
@@ -850,6 +851,125 @@ fn a_file_moved_and_edited_elsewhere_is_moved_and_written_here() {
 	nibkeep_testkit::assert_empty!(updated.conflicts);
 	assert_eq!(read(&two.on_desk, "c.txt"), "one, edited\n");
 	assert!(!two.on_desk.join("c.txt.conflict-laptop").exists());
+}
+
+/// Writes `content` at `path`, as another program, right before an update renames a copy to
+/// it.
+fn arrives(root: &Path, path: &str, content: &'static str) {
+	let place = root.join(path);
+	let at = place.clone();
+	before_placing_at(&place, move || fs::write(at, content).expect("writes"));
+}
+
+#[test]
+fn an_update_moves_no_copy_onto_what_another_program_puts_there_meanwhile() {
+	let mut two = Two::new(
+		"tree update move raced",
+		&[("a.txt", b"A\n"), ("b.txt", b"B\n")],
+	);
+	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("c.txt")).expect("moves");
+	two.commit_on_laptop("Move");
+	two.sync();
+	let personal = two.desk.personal_space();
+	let update = |two: &Two| {
+		two.desk
+			.update_tree(personal, two.tree, false)
+			.expect("updates")
+	};
+	arrives(&two.on_desk, "c.txt", "another program's\n");
+	let updated = update(&two);
+	nibkeep_testkit::assert_empty!(updated.moved);
+	let skipped = |why: &str| ("a.txt".to_owned(), why.to_owned());
+	assert!(
+		updated
+			.skipped
+			.contains(&skipped("something is in its place")),
+		"{:?}",
+		updated.skipped
+	);
+	assert_eq!(read(&two.on_desk, "a.txt"), "A\n");
+	assert_eq!(read(&two.on_desk, "c.txt"), "another program's\n");
+
+	// Something comes to the place it left, too: the copy waits beside it, and the update says
+	// where.
+	fs::remove_file(two.on_desk.join("c.txt")).expect("deletes");
+	arrives(&two.on_desk, "c.txt", "another program's\n");
+	arrives(&two.on_desk, "a.txt", "another's too\n");
+	let updated = update(&two);
+	nibkeep_testkit::assert_empty!(updated.moved);
+	assert_eq!(read(&two.on_desk, "a.txt"), "another's too\n");
+	assert_eq!(read(&two.on_desk, "c.txt"), "another program's\n");
+	let waits = fs::read_dir(&two.on_desk)
+		.expect("lists")
+		.map(|entry| entry.expect("an entry").path())
+		.find(|path| fs::read(path).is_ok_and(|content| content == b"A\n"))
+		.expect("the copy");
+	let said = updated
+		.skipped
+		.iter()
+		.any(|(path, why)| path == "a.txt" && why.contains(&waits.display().to_string()));
+	assert!(said, "{:?}", updated.skipped);
+
+	// It goes back once the place is free.
+	fs::remove_file(two.on_desk.join("a.txt")).expect("deletes");
+	fs::remove_file(two.on_desk.join("c.txt")).expect("deletes");
+	two.desk.tree_status(personal, two.tree).expect("status");
+	assert_eq!(read(&two.on_desk, "a.txt"), "A\n");
+	assert_eq!(
+		update(&two).moved,
+		[("a.txt".to_owned(), "c.txt".to_owned())]
+	);
+	assert_eq!(read(&two.on_desk, "c.txt"), "A\n");
+}
+
+#[test]
+fn an_update_moves_no_copy_through_a_link_that_comes_on_its_way_meanwhile() {
+	let mut two = Two::new(
+		"tree update move relinked",
+		&[("a.txt", b"A\n"), ("b.txt", b"B\n")],
+	);
+	fs::create_dir(two.on_laptop.join("new")).expect("makes a folder");
+	fs::rename(two.on_laptop.join("a.txt"), two.on_laptop.join("new/a.txt")).expect("moves");
+	two.commit_on_laptop("Move");
+	two.sync();
+	let outside = folder("tree update move relinked, outside");
+	let (at, to) = (two.on_desk.join("new"), outside.clone());
+	before_placing_at(&at.join("a.txt"), move || {
+		common::link_in_place_of(&at, &to);
+	});
+	let updated = two
+		.desk
+		.update_tree(two.desk.personal_space(), two.tree, false)
+		.expect("updates");
+	nibkeep_testkit::assert_empty!(updated.moved);
+	assert_eq!(read(&two.on_desk, "a.txt"), "A\n");
+	assert_eq!(fs::read_dir(&outside).expect("lists").count(), 0);
+}
+
+#[test]
+fn an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile() {
+	let mut two = Two::new("tree update write relinked", &[("a.txt", b"A\n")]);
+	write(&two.on_laptop, "new/b.txt", b"B\n");
+	two.commit_on_laptop("Add");
+	two.sync();
+	let outside = folder("tree update write relinked, outside");
+	let (at, to) = (two.on_desk.join("new"), outside.clone());
+	before_placing_at(&at.join("b.txt"), move || {
+		common::link_in_place_of(&at, &to);
+	});
+	let updated = two
+		.desk
+		.update_tree(two.desk.personal_space(), two.tree, false)
+		.expect("updates");
+	nibkeep_testkit::assert_empty!(updated.written);
+	assert_eq!(
+		updated.skipped,
+		[(
+			"new/b.txt".to_owned(),
+			"its way goes through a link".to_owned()
+		)]
+	);
+	assert_eq!(fs::read_dir(&outside).expect("lists").count(), 0);
 }
 
 #[test]

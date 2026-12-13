@@ -1,6 +1,6 @@
 [package]
 name = "nibkeep-drives"
-description = "The physical drives under a volume, named by their partition tables, as Windows reads them, with unsafe code for its calls"
+description = "What NibKeep asks Windows of its drives, with unsafe code for the calls: the physical drives under a volume, by their partition tables, and a rename that replaces nothing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

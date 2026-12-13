@@ -23,6 +23,7 @@ use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
 use super::{Library, policies};
 use crate::NodeError;
+use crate::rename::rename_new;
 
 /// Whether a checkout's copy is as it was written, or as its edits were recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1200,18 +1201,13 @@ pub(super) fn remove_leftover(temporary: &Path) {
 }
 
 /// Puts the copy written to `temporary` at `path`, unless something is there, and saves the
-/// folder's entries to the disk. A file system without hard links gets the copy renamed,
-/// after a check that nothing is there.
+/// folder's entries to the disk: by a hard link, or where the file system has none, by a
+/// rename that replaces nothing.
 pub(super) fn put_in_place(temporary: &Path, path: &Path) -> io::Result<()> {
 	match fs::hard_link(temporary, path) {
 		Ok(()) => remove_leftover(temporary),
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
-		Err(_) => {
-			if fs::symlink_metadata(path).is_ok() {
-				return Err(io::ErrorKind::AlreadyExists.into());
-			}
-			fs::rename(temporary, path)?;
-		}
+		Err(_) => rename_new(temporary, path)?,
 	}
 	sync_folder_of(path);
 	Ok(())

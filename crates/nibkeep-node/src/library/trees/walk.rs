@@ -58,6 +58,16 @@ pub(crate) struct Walked {
 	pub(crate) repositories: Vec<String>,
 	/// The folders it went into, by path in the tree, which [`ignored`] does not list.
 	pub(crate) folders: BTreeSet<String>,
+	/// The hidden folders that clones are made in, on the disk: of one that runs, or that was
+	/// stopped.
+	pub(crate) clones: Vec<PathBuf>,
+}
+
+/// The folders that a walk meets and does not go into, on the disk.
+#[derive(Debug, Default)]
+struct Met {
+	repositories: Vec<PathBuf>,
+	clones: Vec<PathBuf>,
 }
 
 /// What a walk of a tree's folder leaves out whatever `.nibignore` files say: the paths that
@@ -82,14 +92,17 @@ impl Apart {
 	/// Whether a walk leaves out what is at `entry`, below the tree's folder, whatever
 	/// `.nibignore` files say: what NibKeep writes, the folders apart and the paths left
 	/// out, every `.git`, a bare repository, and a folder that holds a Git repository,
-	/// which goes into `repositories`.
-	fn leaves_out(
-		&self,
-		entry: &ignore::DirEntry,
-		repositories: Option<&std::sync::Mutex<Vec<PathBuf>>>,
-	) -> bool {
+	/// which goes into `met`, as a folder that a clone is made in does.
+	fn leaves_out(&self, entry: &ignore::DirEntry, met: Option<&std::sync::Mutex<Met>>) -> bool {
 		let name = entry.file_name().to_string_lossy();
+		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
 		if is_reserved(&name) || is_temporary(&name) {
+			if is_folder
+				&& name.starts_with(".nib-clone-")
+				&& let Some(Ok(mut met)) = met.map(std::sync::Mutex::lock)
+			{
+				met.clones.push(entry.path().to_path_buf());
+			}
 			return true;
 		}
 		if self.folders.iter().any(|apart| entry.path() == apart) {
@@ -106,10 +119,9 @@ impl Apart {
 		}
 		// A folder that holds a Git repository, in a `.git` folder or file, is recorded as a
 		// reference, not file by file.
-		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
 		if is_folder && fs::symlink_metadata(entry.path().join(".git")).is_ok() {
-			if let Some(Ok(mut found)) = repositories.map(std::sync::Mutex::lock) {
-				found.push(entry.path().to_path_buf());
+			if let Some(Ok(mut met)) = met.map(std::sync::Mutex::lock) {
+				met.repositories.push(entry.path().to_path_buf());
 			}
 			return true;
 		}
@@ -145,11 +157,11 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 /// own, whatever its name.
 pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
 	let filter = Apart::new(root, left_out, apart);
-	let repositories = Arc::new(std::sync::Mutex::new(Vec::new()));
-	let filter_repositories = Arc::clone(&repositories);
+	let met = Arc::new(std::sync::Mutex::new(Met::default()));
+	let filter_met = Arc::clone(&met);
 	let entries = walker(root, true)
 		.filter_entry(move |entry| {
-			entry.depth() == 0 || !filter.leaves_out(entry, Some(&filter_repositories))
+			entry.depth() == 0 || !filter.leaves_out(entry, Some(&filter_met))
 		})
 		.build();
 	let mut walked = Walked::default();
@@ -196,10 +208,12 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 			(Err(why), entry) => walked.skipped.push((entry.key().clone(), why)),
 		}
 	}
-	let found = repositories
+	let met = met
 		.lock()
-		.map_or_default(|mut found| std::mem::take(&mut *found));
-	walked.repositories = found
+		.map_or_default(|mut met| std::mem::take(&mut *met));
+	walked.clones = met.clones;
+	walked.repositories = met
+		.repositories
 		.iter()
 		.filter_map(|folder| folder.strip_prefix(root).ok())
 		.filter_map(|relative| tree_path_of(relative).ok())
@@ -278,15 +292,17 @@ pub(crate) fn is_bare(folder: &Path) -> bool {
 		&& fs::symlink_metadata(folder.join("refs")).is_ok_and(|metadata| metadata.is_dir())
 }
 
-/// Whether a name is that of what NibKeep writes beside a copy before it puts it in place,
-/// as `.nib-tree-` or `.nib-checkout-` and sixteen hexadecimal digits, which a crash may
-/// leave behind.
+/// Whether a name is that of what NibKeep writes beside a copy or a clone before it puts it
+/// in place, as `.nib-tree-`, `.nib-checkout-` or `.nib-clone-` and sixteen hexadecimal
+/// digits, which a crash may leave behind.
 fn is_temporary(name: &str) -> bool {
-	[".nib-tree-", ".nib-checkout-"].iter().any(|start| {
-		name.strip_prefix(start).is_some_and(|digest| {
-			digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+	[".nib-tree-", ".nib-checkout-", ".nib-clone-"]
+		.iter()
+		.any(|start| {
+			name.strip_prefix(start).is_some_and(|digest| {
+				digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+			})
 		})
-	})
 }
 
 /// What is at `on_disk`, without following a link: a file or a link, with its size, time

@@ -59,7 +59,8 @@ nibkeep-drives = { workspace = true }
 sysinfo = { workspace = true }
 winreg = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# Renames that replace nothing, and the volume that holds a folder on Apple's systems.
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 rustix = { workspace = true }
 
 [dev-dependencies]

@@ -15,6 +15,7 @@ use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT, TREE_PATH};
 
 use super::index::{Clashes, Entry, Index, Unsettled, Version};
 use super::locate::{Listings, Located, located_in};
+use super::repositories::remove_stopped_clone;
 use super::secrecy::{Rules, is_nibsecret};
 use super::walk::{Found, FoundKind, Walked, hash_found, look, nanos, walk};
 use super::{Change, Current, Purged, TreeClash, TreeConflict, TreeState};
@@ -236,7 +237,8 @@ impl Library {
 	///
 	/// No copy that holds content in `purged`, of the kind it would be, is ever a change to
 	/// commit. With `read_new`, every new file is read, as a commit must to tell whether it
-	/// holds purged content.
+	/// holds purged content. What stopped clones left in the copy goes; the caller holds the
+	/// lock of the trees.
 	pub(super) fn compare(
 		&self,
 		space: SpaceId,
@@ -254,7 +256,11 @@ impl Library {
 			skipped,
 			repositories,
 			folders,
+			clones,
 		} = walk(root, &left_out, &self.apart());
+		for hidden in clones {
+			remove_stopped_clone(&hidden);
+		}
 		let mut compared = Compared {
 			skipped,
 			repositories,
