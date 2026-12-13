@@ -1743,7 +1743,7 @@ impl Space {
 	}
 
 	/// Opens a space of the library with its keys, as [`Space::open`] does. A log file that
-	/// this program found damaged, or whose damage opening meets, is repaired first, if the
+	/// a program found damaged, or whose damage opening meets, is repaired first, if the
 	/// program has the space alone ([`repair_log`]); opening then fails if it meets the damage.
 	fn open_with_keys(
 		log: &Path,

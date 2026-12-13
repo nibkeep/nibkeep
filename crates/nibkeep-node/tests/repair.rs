@@ -8,6 +8,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,10 +19,13 @@ use nibkeep_governance::{NAME, PERSON};
 use nibkeep_model::{Name, Value};
 use nibkeep_node::{
 	Closed, Damage, Held, Holding, Library, NetworkOptions, Pace, PairingCode, Problem, Repair,
-	Repaired, Role,
+	Repaired, Role, Unlocker,
 };
 use nibkeep_store::log_path;
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, child};
+
+/// Set in a child, to the directory of the library it opens.
+const CHILD: &str = "NIBKEEP_REPAIR_CHILD";
 
 /// A pace that never rests, for tests.
 const QUICK: Pace = Pace {
@@ -32,11 +36,12 @@ const QUICK: Pace = Pace {
 
 /// A laptop's library and a desk's, paired, each holding a file and knowing two people that
 /// the laptop added one after the other, with the desk's log file damaged where the first
-/// came in: closed, with the personal space, the desk's log file, and how many changes the
-/// damage took.
+/// came in: closed, with the desk's directory, the personal space, the desk's log file, and
+/// how many changes the damage took.
 struct Damaged {
 	laptop: Closed,
 	desk: Closed,
+	directory: PathBuf,
 	space: SpaceId,
 	log: PathBuf,
 	changes: usize,
@@ -75,6 +80,7 @@ fn damaged(name: &str, rng: &mut TestRng) -> Damaged {
 	Damaged {
 		laptop: laptop.close(),
 		desk,
+		directory,
 		space,
 		log,
 		changes,
@@ -364,4 +370,59 @@ fn the_holder_repairs_a_log_file_that_its_check_finds_damaged_and_syncs() {
 		});
 		stop.store(true, Ordering::SeqCst);
 	});
+}
+
+#[test]
+#[cfg_attr(target_os = "ios", ignore = "an iOS app may not start a process")]
+fn damage_that_another_program_found_is_repaired_by_this_one() {
+	if let Some(directory) = std::env::var_os(CHILD) {
+		// Another program, such as an app, whose check finds the damage while the space is
+		// open elsewhere, and which ends without repairing it.
+		let mut desk = Library::open(
+			Path::new(&directory),
+			&Unlocker::Passphrase(crate::common::in_process::PASSPHRASE),
+		)
+		.expect("opens");
+		let records = desk.sync_records(TestRng::new("records")).expect("records");
+		let run = desk
+			.check_copies(&records, &|| now() + 100_000, QUICK, &|| false)
+			.expect("checks");
+		assert_eq!(run.damaged_logs, 1, "{run:?}");
+		std::process::exit(0);
+	}
+	let mut rng = TestRng::new("another program finds it");
+	let damaged = damaged("another program finds it", &mut rng);
+	let errors = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		"another program finds it, errors",
+	);
+	// This program has the space open meanwhile, as the holder of the sync role does.
+	let mut desk = damaged.desk.open().expect("opens");
+	assert_eq!(desk.damage_found(), Vec::new());
+	let status = Command::new(std::env::current_exe().expect("this test"))
+		.args(["--exact", &nibkeep_testkit::this_test(), "--nocapture"])
+		.env(CHILD, &damaged.directory)
+		.stdout(Stdio::null())
+		.stderr(child::errors(&errors))
+		.status()
+		.expect("runs the other program");
+	assert!(status.success(), "{}", child::errors_written(&errors));
+
+	// What it found outlives it, on the disk, for this program to repair, as the holder of
+	// the sync role does between syncs.
+	let marked = damaged.log.with_file_name("damage");
+	assert_eq!(fs::read_to_string(&marked).ok().as_deref(), Some("log"));
+	assert_eq!(desk.damage_found(), [(damaged.space, Damage::Log)]);
+	let repairs = desk.repair_found();
+	assert!(
+		matches!(&repairs[..], [(space, repaired)] if *space == damaged.space && lost(repaired, damaged.changes)),
+		"{repairs:?}"
+	);
+	assert!(!marked.exists(), "the mark goes with the repair");
+	assert_eq!(desk.damage_found(), Vec::new());
+
+	let mut laptop = damaged.laptop.open().expect("opens");
+	sync(&mut laptop, &mut desk, now() + 110_000);
+	assert_eq!(found(&desk, "Grace"), 1);
+	assert_eq!(found(&desk, "Hedy"), 1);
 }
