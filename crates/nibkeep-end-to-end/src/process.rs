@@ -1,15 +1,31 @@
 //! A command run apart from the test and from the person at the computer: on Unix in a session
-//! of its own, with no terminal to ask on, or with a terminal of its own, which the test types
-//! into; on Windows in a console that nobody sees, and in a job of its own. It ends with what
-//! it started there, whether the test kills it, it ends by itself, or the test is interrupted.
+//! of its own, with no terminal to ask on, and on Windows in a console that nobody sees, and in
+//! a job of its own; or, on both, with a terminal of its own, which the test types into. It
+//! ends with what it started there, whether the test kills it, it ends by itself, or the test is
+//! interrupted.
 
-#[cfg(unix)]
-use std::fs::File;
+// Only a console of Windows draws its screen, but the tests of how it is read run everywhere.
+#[cfg(any(windows, test))]
+mod screen;
+#[cfg(windows)]
+mod windows;
+
 use std::io::{ErrorKind, Read, Write};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use windows::Child;
+
+/// The side of a terminal that the test types into: on Unix, also the one that it reads.
+#[cfg(unix)]
+type Terminal = std::fs::File;
+#[cfg(windows)]
+type Terminal = windows::Console;
 
 /// A running command, with what it printed so far.
 pub(crate) struct Process {
@@ -17,12 +33,11 @@ pub(crate) struct Process {
 	/// Its standard input, where the test writes to it, until the test closes it.
 	stdin: Option<ChildStdin>,
 	stdout: Arc<Mutex<Vec<u8>>>,
-	/// What it printed on its standard error, or for a command at a terminal, what the
-	/// terminal showed.
+	/// What it printed on its standard error, or for a command at a terminal, what came from
+	/// the terminal.
 	stderr: Arc<Mutex<Vec<u8>>>,
-	/// The terminal's side that the test reads and types into, for a command at a terminal.
-	#[cfg(unix)]
-	terminal: Option<File>,
+	/// Its terminal, for a command at a terminal.
+	terminal: Option<Terminal>,
 	readers: Vec<JoinHandle<()>>,
 	/// How it ended, once it has.
 	ended: Option<ExitStatus>,
@@ -43,11 +58,7 @@ impl Process {
 		command
 			.stdin(if input { Stdio::piped() } else { Stdio::null() })
 			.stderr(Stdio::piped());
-		Self::spawn(
-			command,
-			#[cfg(unix)]
-			None,
-		)
+		Self::spawn(command, None)
 	}
 
 	/// Starts `command` at a terminal of its own, as a person runs it: the terminal is its
@@ -63,45 +74,73 @@ impl Process {
 		Self::spawn(command, Some(ours))
 	}
 
+	/// Starts `command`, which names its program by its full path and sets all its variables, at
+	/// a terminal of its own, a pseudo-console, as on Unix.
+	#[cfg(windows)]
+	#[allow(clippy::needless_pass_by_value)] // As on Unix.
+	pub(crate) fn start_at_terminal(command: Command) -> Self {
+		let (console, drawn) = windows::Console::open();
+		let (child, stdout) = console.start(&command);
+		Self::started(child, None, stdout, Some(Box::new(drawn)), Some(console))
+	}
+
 	/// Starts `command`, whose standard input and error are set, with its standard output
-	/// to a pipe, apart, and at `terminal` if it is given, the test's side of a terminal.
-	fn spawn(mut command: Command, #[cfg(unix)] terminal: Option<File>) -> Self {
+	/// to a pipe, apart, and at `terminal` if it is given, the test's side of a terminal, which
+	/// on Windows std starts nothing at.
+	fn spawn(mut command: Command, terminal: Option<Terminal>) -> Self {
 		command.stdout(Stdio::piped());
 		apart(&mut command);
 		#[cfg(unix)]
 		if terminal.is_some() {
 			unix::controlled_by_its_terminal(&mut command);
 		}
+		#[cfg(windows)]
+		let alone = windows::starting();
 		let mut child = command
 			.spawn()
 			.unwrap_or_else(|error| panic!("cannot start {command:?}: {error}"));
+		#[cfg(windows)]
+		drop(alone);
 		// The command holds the test's copies of the terminal's other side: closed, the
 		// terminal ends when the program and what it started have closed theirs.
 		drop(command);
 		#[cfg(unix)]
 		unix::started(&child);
+		let stdin = child.stdin.take();
+		let stdout = child.stdout.take().expect("piped");
+		let stderr = child.stderr.take().map(|piped| Box::new(piped) as _);
+		#[cfg(unix)]
+		let stderr = stderr.or_else(|| {
+			let terminal = terminal.as_ref()?;
+			Some(Box::new(terminal.try_clone().expect("reads the terminal")) as _)
+		});
+		#[cfg(windows)]
+		let child = Child::from(child);
+		Self::started(child, stdin, stdout, stderr, terminal)
+	}
+
+	/// The command that runs as `child`, with what it prints read from `printed`, and what it
+	/// prints on its standard error, or what its terminal shows, from `errors`.
+	fn started(
+		child: Child,
+		stdin: Option<ChildStdin>,
+		printed: impl Read + Send + 'static,
+		errors: Option<Box<dyn Read + Send>>,
+		terminal: Option<Terminal>,
+	) -> Self {
 		#[cfg(windows)]
 		let job = windows::Job::around(&child);
 		let stdout = Arc::default();
 		let stderr = Arc::default();
-		let mut readers = vec![read_into(
-			child.stdout.take().expect("piped"),
-			Arc::clone(&stdout),
-		)];
-		if let Some(piped) = child.stderr.take() {
-			readers.push(read_into(piped, Arc::clone(&stderr)));
-		}
-		#[cfg(unix)]
-		if let Some(terminal) = &terminal {
-			let shown = terminal.try_clone().expect("reads the terminal");
-			readers.push(read_into(shown, Arc::clone(&stderr)));
+		let mut readers = vec![read_into(printed, Arc::clone(&stdout))];
+		if let Some(errors) = errors {
+			readers.push(read_into(errors, Arc::clone(&stderr)));
 		}
 		Self {
-			stdin: child.stdin.take(),
 			child,
+			stdin,
 			stdout,
 			stderr,
-			#[cfg(unix)]
 			terminal,
 			readers,
 			ended: None,
@@ -112,7 +151,6 @@ impl Process {
 
 	/// Types `text` at its terminal, as keys that a person presses: `\r` for Enter. Returns
 	/// whether it could: not without a terminal, or once the terminal ended.
-	#[cfg(unix)]
 	pub(crate) fn type_at_terminal(&mut self, text: &str) -> bool {
 		self.terminal.as_mut().is_some_and(|terminal| {
 			terminal
@@ -131,11 +169,28 @@ impl Process {
 		(since.replace("\r\n", "\n"), shown.len())
 	}
 
-	/// Whether its terminal shows what is typed, as it does unless the program reads a
-	/// passphrase; `None` without a terminal, or if its settings cannot be read.
+	/// What its terminal showed after the first `from` bytes of its text, with the line ends of
+	/// files, and how many bytes that text has in all.
+	#[cfg(windows)]
+	pub(crate) fn shown_since(&self, from: usize) -> (String, usize) {
+		let shown = self.stderr();
+		let since = shown.as_bytes().get(from..).unwrap_or_default();
+		(String::from_utf8_lossy(since).into_owned(), shown.len())
+	}
+
+	/// Whether its terminal would not show what is typed now, as when the program reads a
+	/// passphrase: not without a terminal, or if its settings cannot be read.
 	#[cfg(unix)]
-	pub(crate) fn terminal_echoes(&self) -> Option<bool> {
-		self.terminal.as_ref().and_then(unix::echoes)
+	pub(crate) fn hides_typing(&self) -> bool {
+		self.terminal.as_ref().and_then(unix::echoes) == Some(false)
+	}
+
+	/// Whether its terminal would not show what is typed now: always, as a console of Windows
+	/// shows what is typed only when a program reads it, by the settings of that time. So a
+	/// passphrase typed before the program hides it is not shown either.
+	#[cfg(windows)]
+	pub(crate) fn hides_typing(&self) -> bool {
+		self.terminal.is_some()
 	}
 
 	/// Writes `text` to its standard input. Returns whether it could: not once it ended, or
@@ -162,12 +217,13 @@ impl Process {
 	/// What it printed so far on its standard error, or for a command at a terminal, what
 	/// the terminal showed, with the line ends of files.
 	pub(crate) fn stderr(&self) -> String {
-		let text = text(&self.stderr);
-		#[cfg(unix)]
-		if self.terminal.is_some() {
-			return text.replace("\r\n", "\n");
+		if self.terminal.is_none() {
+			return text(&self.stderr);
 		}
-		text
+		#[cfg(unix)]
+		return text(&self.stderr).replace("\r\n", "\n");
+		#[cfg(windows)]
+		return screen::text(&self.stderr.lock().unwrap_or_else(PoisonError::into_inner));
 	}
 
 	/// How it ended, if it has: then, what it started has ended too, and what it printed has
@@ -205,11 +261,15 @@ impl Process {
 		}
 	}
 
-	/// Interrupts it, with what it started, as Ctrl-C on a terminal does, unless it ended.
-	#[cfg(unix)]
+	/// Interrupts it, with what it started, as Ctrl-C on a terminal does, unless it ended. On
+	/// Windows, that takes a terminal, where the test types Ctrl-C: a program can send it only
+	/// to those that share its own console.
 	pub(crate) fn interrupt(&mut self) {
 		if self.ended().is_none() {
+			#[cfg(unix)]
 			unix::interrupt_group(&self.child);
+			#[cfg(windows)]
+			assert!(self.type_at_terminal("\x03"), "no terminal takes Ctrl-C");
 		}
 	}
 
@@ -240,6 +300,11 @@ impl Process {
 		#[cfg(windows)]
 		if let Some(job) = &self.job {
 			job.kill();
+		}
+		// A console ends only when it is closed, and then shows the last that was printed.
+		#[cfg(windows)]
+		if let Some(console) = &mut self.terminal {
+			console.close();
 		}
 		let started = Instant::now();
 		while self.readers.iter().any(|reader| !reader.is_finished())
@@ -311,9 +376,6 @@ fn apart(command: &mut Command) {
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 	command.creation_flags(CREATE_NO_WINDOW);
 }
-
-#[cfg(not(any(unix, windows)))]
-fn apart(_command: &mut Command) {}
 
 #[cfg(unix)]
 mod unix {
@@ -500,69 +562,74 @@ mod unix {
 	}
 }
 
-#[cfg(windows)]
-mod windows {
-	use std::os::windows::io::AsRawHandle;
-	use std::process::Child;
+#[cfg(all(test, windows))]
+mod tests {
+	use super::*;
 
-	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-	use windows_sys::Win32::System::JobObjects::{
-		AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-		JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-		SetInformationJobObject, TerminateJobObject,
-	};
-
-	/// A job that holds the command and what it starts, killed with them when it closes: when
-	/// the test ends it, or when the test's process ends, however it ends.
-	pub(super) struct Job(HANDLE);
-
-	impl Job {
-		/// A job around `child`, if Windows makes one. A program that the command starts
-		/// before it is in the job is not in it.
-		#[allow(unsafe_code)]
-		pub(super) fn around(child: &Child) -> Option<Self> {
-			// SAFETY: the calls take a job handle that this function made and checked, the
-			// child's own handle, which lives as long as `child`, and a pointer to a
-			// structure on the stack, with its size.
-			unsafe {
-				let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-				if job.is_null() {
-					return None;
-				}
-				let job = Self(job);
-				let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-				limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-				let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-					.expect("a small structure");
-				let limited = SetInformationJobObject(
-					job.0,
-					JobObjectExtendedLimitInformation,
-					(&raw const limits).cast(),
-					size,
-				);
-				let assigned = AssignProcessToJobObject(job.0, child.as_raw_handle());
-				(limited != 0 && assigned != 0).then_some(job)
-			}
+	/// The shell of Windows that runs `line`, with the variables that it needs.
+	fn shell(line: &str) -> Command {
+		let shell = std::env::var_os("ComSpec").expect("the shell's path");
+		let mut command = Command::new(shell);
+		command.args(["/d", "/v:on", "/c", line]).env_clear();
+		for name in ["SystemRoot", "PATH"] {
+			command.env(name, std::env::var_os(name).unwrap_or_default());
 		}
-
-		/// Kills every program in the job, with an exit code that no program of NibKeep ends
-		/// with by itself, as a signal's 128 + 9 is on Unix.
-		#[allow(unsafe_code)]
-		pub(super) fn kill(&self) {
-			// SAFETY: the handle is this job's, open until it is dropped.
-			unsafe {
-				TerminateJobObject(self.0, 137);
-			}
-		}
+		command
 	}
 
-	impl Drop for Job {
-		#[allow(unsafe_code)]
-		fn drop(&mut self) {
-			// SAFETY: the handle is this job's, and is closed only here.
-			unsafe {
-				CloseHandle(self.0);
-			}
+	fn finished(process: &mut Process) -> Option<i32> {
+		let status = process.wait(Duration::from_secs(60));
+		status.expect("it ends by itself").code()
+	}
+
+	#[test]
+	fn a_command_at_a_terminal_reads_and_shows_there_and_prints_apart() {
+		let mut command =
+			shell("(echo Shown)>&2& set /p name=& echo Printed !name!, %GREETING%& exit 7");
+		command.env("GREETING", "Hello");
+		let mut process = Process::start_at_terminal(command);
+		assert!(process.type_at_terminal("Ada\r"));
+		assert_eq!(finished(&mut process), Some(7));
+		assert_eq!(process.stdout(), "Printed Ada, Hello\r\n");
+		assert_eq!(process.stderr(), "Shown\nAda\n");
+	}
+
+	/// A command at a terminal that started a program which runs for ten minutes.
+	fn pinging() -> Process {
+		let mut process = Process::start_at_terminal(shell("ping -n 600 127.0.0.1"));
+		let started = Instant::now();
+		while !process.stdout().contains("127.0.0.1") {
+			assert!(process.ended().is_none(), "{}", process.stdout());
+			assert!(started.elapsed() < Duration::from_secs(60), "it starts");
+			std::thread::sleep(Duration::from_millis(10));
 		}
+		process
+	}
+
+	#[test]
+	fn a_command_at_a_terminal_is_killed_with_what_it_started() {
+		let mut process = pinging();
+		assert_eq!(process.kill().code(), Some(137));
+		// What it started held its output open, which has ended.
+		assert!(process.readers.iter().all(JoinHandle::is_finished));
+	}
+
+	#[test]
+	fn ctrl_c_ends_what_runs_at_a_terminal() {
+		let mut process = pinging();
+		process.interrupt();
+		// Long before the ten minutes are over.
+		finished(&mut process);
+	}
+
+	#[test]
+	fn a_terminal_shows_the_lines_that_scrolled_away_too() {
+		let lines = usize::from(screen::ROWS.unsigned_abs()) * 2;
+		let mut process = Process::start_at_terminal(shell(&format!(
+			"(for /l %i in (1,1,{lines}) do @echo Line %i)>&2"
+		)));
+		assert_eq!(finished(&mut process), Some(0));
+		let written = (1..=lines).fold(String::new(), |text, line| format!("{text}Line {line}\n"));
+		assert_eq!(process.stderr(), written);
 	}
 }

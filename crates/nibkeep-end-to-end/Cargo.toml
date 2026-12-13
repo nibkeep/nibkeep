@@ -27,7 +27,7 @@ windows-sys = { workspace = true }
 
 # The workspace's lints, but with `unsafe` code where it is marked and its safety written
 # down, as in the other crates that need it: to run each command in a session or a job of its
-# own, and to end it with what it started.
+# own, at a terminal of its own if asked, and to end it with what it started.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
