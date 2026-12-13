@@ -1116,10 +1116,15 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		// A change from elsewhere by a key that no governing change lists is not kept, so
 		// that nobody can fill a replica with changes that never count. It is taken once a
 		// listing of its key arrives, as sync sends it again; a key's listing of itself by a
-		// recovery code is taken where the replica holds the code's statement.
+		// recovery code is taken where the replica holds the code's statement. In a space whose
+		// first change must govern it, nothing lists a key before that change arrives.
 		let first = change.parents().is_empty() && change.kind() == Kind::Governing;
 		if signature == Signature::Check && !first {
-			let known = self.governance(keys)?.is_known(change.author().as_bytes());
+			let known = {
+				let governance = self.governance(keys)?;
+				(governance.governed() || !self.expects_governed)
+					&& governance.is_known(change.author().as_bytes())
+			};
 			if !known && !self.lists_itself_by_code(parcel, keys)? {
 				return Err(LogError::UnknownAuthor);
 			}
