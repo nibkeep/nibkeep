@@ -1,0 +1,7 @@
+# What a build of the Containerfile may read: the static builds and the licenses. Everything
+# else stays out, above all target/, which can hold hundreds of gigabytes. Podman and Docker
+# both read this file.
+*
+!target/image/
+!LICENSE-MIT
+!LICENSE-APACHE

@@ -146,6 +146,34 @@ jobs:
           rustup target add aarch64-apple-ios
           cargo check --locked --target aarch64-apple-ios -p netdev@0.46.3 -p netwatch
 
+  # The static build for Linux on ARM, which a release makes for a NAS and for the image
+  # (release.yml): that it links with musl, needs no library of the system, and runs. On an
+  # ARM runner, in the debug profile, without debug information, to keep it quick.
+  static-arm:
+    name: Static build (aarch64-unknown-linux-musl)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: cargo build --locked -p nibkeep-cli --target aarch64-unknown-linux-musl
+      - name: It needs no library, and runs
+        run: |
+          built=target/aarch64-unknown-linux-musl/debug
+          if readelf -d "$built/nib" "$built/nibsync" | grep NEEDED; then
+            echo "::error::The static build needs the libraries above"
+            exit 1
+          fi
+          "$built/nib" --version
+          "$built/nibsync" --version
+
   fuzz-seeds:
     name: Fuzz seeds
     runs-on: ubuntu-latest
