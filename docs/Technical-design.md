@@ -175,7 +175,7 @@ The rules are in the [data model specification](spec/model.md#12-migrations).
 
 Purging destroys keys. Every copy, on every device and in every backup, becomes unreadable once it learns of the purge. History cannot be rewritten as in Git, because changes are signed and live on devices that may be offline for weeks. Any value can be purged, whether or not its field was marked secret.
 
-- **A purge names what it destroys in its signed header:** the keys and payloads of changes, the record keys of secret statements, and the keys of blobs. Every replica acts on it, relays without keys too. It stays in force even if the purging change is purged later.
+- **A purge names what it destroys in its signed header:** the keys and payloads of changes, the record keys of secret statements, and the keys of blobs. Every replica acts on it, and it stays in force even if the purging change is purged later. A relay holds no keys and never acts on it: without the member list, it cannot tell a valid purge from one that an outsider signed.
 - **A purge reaches only its ancestors,** which every replica checks from headers. A purge that names others is rejected for good. Blobs may be named freely.
 - **Purging a value** purges every change that asserted it; `nib purge` finds every such change it can see. A copy asserted concurrently on a device that had not seen the purge needs a further purge, which `nib purge` offers when the copy arrives.
 - **A secret value** is purged through its record key alone.
