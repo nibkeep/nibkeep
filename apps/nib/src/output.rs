@@ -6772,6 +6772,7 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"name": replica.name,
 		"device": replica.device.map(|device| device.to_string()),
 		"device_name": replica.device_name,
+		"addresses": addresses_json(&replica.addresses),
 		"this": replica.this,
 		"revoked": replica.revoked,
 		"may_revoke_back": replica.may_revoke_back,
@@ -7000,6 +7001,9 @@ pub(crate) fn replicas(
 		if replica.marks.away {
 			notes.push("away from home".to_owned());
 		}
+		if !replica.addresses.is_empty() {
+			notes.push(format!("reached at {}", addresses_text(&replica.addresses)));
+		}
 		if replica.may_revoke_back {
 			notes.push("revoked, could revoke back: see nib device revoke".to_owned());
 		} else if replica.revoked {
@@ -7051,6 +7055,47 @@ pub(crate) fn replicas(
 		writeln!(output, "{}", at_login_text(state))?;
 	}
 	Ok(())
+}
+
+/// Prints where this device is reached over the Internet, as it states it.
+pub(crate) fn addresses(
+	addresses: &[nibkeep_node::Address],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(&json!({ "addresses": addresses_json(addresses) }), output);
+	}
+	if addresses.is_empty() {
+		writeln!(
+			output,
+			"This device states no address: other devices reach it on their network alone."
+		)?;
+	} else {
+		writeln!(
+			output,
+			"Devices that do not find this device on their network reach it at {}.",
+			addresses_text(addresses)
+		)?;
+	}
+	Ok(())
+}
+
+/// Addresses for people, separated by commas.
+fn addresses_text(addresses: &[nibkeep_node::Address]) -> String {
+	addresses
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+/// Addresses in JSON: an array of their entries, `host:port`.
+fn addresses_json(addresses: &[nibkeep_node::Address]) -> serde_json::Value {
+	addresses
+		.iter()
+		.map(|address| serde_json::Value::String(address.to_string()))
+		.collect()
 }
 
 /// What the list of devices says of one that holds the secrets apart from this one, `own`:

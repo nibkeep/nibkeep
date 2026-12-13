@@ -1684,6 +1684,24 @@ pub enum DeviceCommand {
 		#[arg(long, value_enum, value_name = "take|ask")]
 		new_spaces: Option<NewSpacesArg>,
 	},
+	/// Says where your other devices, and the members of your spaces, reach this device over
+	/// the Internet.
+	///
+	/// Give up to four addresses, each a host and a port: a name, such as
+	/// `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300` or
+	/// `[2001:db8::7]:53300`. A device that does not find this one on its network connects to
+	/// them. Give them only on a device that takes connections there, such as a NAS whose
+	/// router forwards the port to it. Every member of a space that this device holds sees
+	/// them. Without addresses, it says those that this device states; --clear takes them
+	/// away.
+	Address {
+		/// The addresses, each a host and a port.
+		#[arg(value_name = "HOST:PORT", conflicts_with = "clear")]
+		addresses: Vec<String>,
+		/// Takes the addresses away.
+		#[arg(long)]
+		clear: bool,
+	},
 	/// Lists the changes of revoked devices that were set aside.
 	///
 	/// They were set aside as no device that revoked them had them; so are those of devices
@@ -2780,6 +2798,15 @@ pub enum CliError {
 		/// Each, with its app, author and approval.
 		which: String,
 	},
+	/// What was given as an address of this device is no address.
+	#[error("{0}")]
+	NotAnAddress(String),
+	/// More addresses were given than a device states.
+	#[error("a device states at most {most} addresses")]
+	TooManyAddresses {
+		/// How many a device states at most.
+		most: usize,
+	},
 	/// Whether another device takes new spaces, which only that device says.
 	#[error("only {0} says whether it takes new spaces: run nib device mark --new-spaces there")]
 	NewSpacesElsewhere(String),
@@ -3822,6 +3849,23 @@ fn device_command<E: Environment>(
 			output,
 		),
 		DeviceCommand::Mark { .. } => mark_command(library, command, cli.json, environment, output),
+		DeviceCommand::Address { addresses, clear } => {
+			let given = addresses
+				.iter()
+				.map(|entry| entry.parse::<nibkeep_node::Address>())
+				.collect::<Result<Vec<_>, _>>()
+				.map_err(|error| CliError::NotAnAddress(error.to_string()))?;
+			if given.len() > nibkeep_node::MOST_ADDRESSES {
+				return Err(CliError::TooManyAddresses {
+					most: nibkeep_node::MOST_ADDRESSES,
+				});
+			}
+			if *clear || !given.is_empty() {
+				let now = environment.now();
+				library.state_addresses(&given, now, environment.rng())?;
+			}
+			output::addresses(&library.own_addresses()?, cli.json, output)
+		}
 		DeviceCommand::Review => output::set_aside(
 			&library.set_aside()?,
 			&library.replicas()?,

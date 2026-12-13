@@ -28,6 +28,7 @@ use crate::place::{self, PLACE, PlaceFile, Verdict};
 use crate::{MemberRole, NodeError};
 
 pub(crate) mod accounts;
+pub(crate) mod addresses;
 pub(crate) mod agents;
 pub(crate) mod approvals;
 pub(crate) mod backups;

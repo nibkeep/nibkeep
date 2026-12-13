@@ -30,6 +30,7 @@ pub use error::NodeError;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
 };
+pub use library::addresses::{Address, MOST_ADDRESSES, NotAnAddress, addresses_in};
 pub use library::approvals::PluginApproval;
 pub use library::backups::{
 	AddedBackup, Backup, BackupEdit, BackupMoved, BackupState, BackupUpdate, NewBackup,

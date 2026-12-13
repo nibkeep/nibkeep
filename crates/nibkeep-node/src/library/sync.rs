@@ -56,6 +56,8 @@ pub struct Replica {
 	pub device_name: Option<String>,
 	/// Its endpoint ID, which the others connect to, if it has one.
 	pub endpoint: Option<[u8; 32]>,
+	/// Where it is reached over the Internet, as its own keys state it, if anywhere.
+	pub addresses: Vec<super::addresses::Address>,
 	/// Its verifying key.
 	pub signing: Option<VerifyingKey>,
 	/// Whether it is this replica.
@@ -112,6 +114,7 @@ impl Replica {
 			device: None,
 			device_name: replica.device.clone(),
 			endpoint: replica.endpoint,
+			addresses: Vec::new(),
 			signing: Some(replica.signing.clone()),
 			this: false,
 			revoked: replica.revoked,
@@ -189,6 +192,7 @@ impl Library {
 				device,
 				device_name: device.map(name).transpose()?.flatten(),
 				endpoint: record.as_ref().and_then(|record| record.endpoint),
+				addresses: keys.first().map_or_default(|key| self.addresses_of(key)),
 				signing: keys.first().cloned(),
 				this: id == self.info.replica,
 				revoked,
@@ -235,8 +239,11 @@ impl Library {
 					&& replica.signing.as_ref().map(VerifyingKey::id) != Some(own)
 			})
 			.collect();
-		for other in self.other_members_replicas() {
+		for mut other in self.other_members_replicas() {
 			if !peers.iter().any(|peer| peer.signing == other.signing) {
+				if let Some(key) = &other.signing {
+					other.addresses = self.addresses_of(key);
+				}
 				peers.push(other);
 			}
 		}
@@ -244,7 +251,8 @@ impl Library {
 	}
 
 	/// Makes sure that this replica's record has its current encryption key and endpoint ID,
-	/// which an AI agent may have taken away.
+	/// which an AI agent may have taken away, and that its other spaces state the addresses
+	/// that the personal space does.
 	/// An AI agent's replica, which may not write them, leaves them to the replica that paired
 	/// it.
 	///
@@ -294,10 +302,13 @@ impl Library {
 				current,
 			));
 		}
-		if operations.is_empty() {
-			return Ok(());
+		if !operations.is_empty() {
+			self.commit(self.info.personal, operations, wall_millis, rng)?;
 		}
-		self.commit(self.info.personal, operations, wall_millis, rng)
+		// The addresses it states in the personal space, in its other spaces too. A space
+		// that cannot take them now keeps nobody from syncing: they follow next time.
+		let _ = self.keep_addresses_in_step(wall_millis, rng);
+		Ok(())
 	}
 
 	/// What to grant a replica that asks to join, and the operations that record it, as
