@@ -10,7 +10,7 @@ use std::path::Path;
 
 use nibkeep_end_to_end::{Device, EndToEnd, Ran, str};
 
-use crate::common::{paired, synced};
+use crate::common::{paired, pairing_alone, synced};
 
 /// Writes a file, with the folders it is in.
 fn write(root: &Path, path: &str, content: &[u8]) {
@@ -472,20 +472,15 @@ revision [SHORT_ID]  [TIME]  Ada
 }
 
 /// The passphrase of the secrets on the laptop, in the story of a computer added.
-#[cfg(unix)]
 const LAPTOP_SECRETS: &str = "The secrets of the laptop in tree on a new computer";
 /// The passphrase of the secrets that the new computer asks for, in that story.
-#[cfg(unix)]
 const DESKTOP_SECRETS: &str = "The secrets of the desktop in tree on a new computer";
 
-// It types at a terminal, which the tests give a program only on Unix: there, nib asks for
-// passphrases, and must not where it has nothing to unlock.
-#[cfg(unix)]
+// It runs at a terminal, where nib asks for passphrases, and must not where it has nothing to
+// unlock.
 #[test]
 #[ignore = "end-to-end: cargo end-to-end"]
 fn a_new_computer_writes_a_tree_of_another_space_by_its_name_before_it_has_the_secrets() {
-	use crate::common::pairing_alone;
-
 	let test = EndToEnd::new("tree on a new computer");
 	for secret in ["secret-token", LAPTOP_SECRETS, DESKTOP_SECRETS] {
 		test.secret(secret);

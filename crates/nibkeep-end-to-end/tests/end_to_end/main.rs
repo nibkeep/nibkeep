@@ -14,8 +14,6 @@ mod interrupted;
 mod killed;
 mod lost_phone;
 mod planner;
-// It types at a terminal, which the tests give a program only on Unix.
-#[cfg(unix)]
 mod recovered;
 mod restored;
 mod shared_space;

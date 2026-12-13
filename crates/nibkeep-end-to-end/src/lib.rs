@@ -755,9 +755,6 @@ impl Device {
 	/// [`Running::answer_unseen`]. The terminal is its standard input and error too, so
 	/// that nib asks what it asks only a person, and [`Ran::stderr`] holds what the terminal
 	/// showed; its standard output stays apart, as for every command.
-	///
-	/// Not on Windows, where std starts no program at a pseudo-console.
-	#[cfg(unix)]
 	#[must_use]
 	pub fn start_at_terminal(&self, arguments: &[&str]) -> Running {
 		self.start_command_at_terminal(self.command(arguments))
@@ -765,7 +762,6 @@ impl Device {
 
 	/// Starts a command that [`Device::command`] made, as in another folder, at a terminal of
 	/// its own, as [`Device::start_at_terminal`] does.
-	#[cfg(unix)]
 	#[must_use]
 	pub fn start_command_at_terminal(&self, command: Command) -> Running {
 		let line = self.shared.line(&self.folders, &command);
@@ -781,6 +777,7 @@ impl Device {
 			job,
 			at_terminal: true,
 			answered: 0,
+			unseen: Vec::new(),
 		}
 	}
 
@@ -807,8 +804,8 @@ impl Device {
 			line,
 			job,
 			at_terminal: false,
-			#[cfg(unix)]
 			answered: 0,
+			unseen: Vec::new(),
 		}
 	}
 
@@ -877,8 +874,9 @@ pub struct Running {
 	/// Whether it runs at a terminal of its own, in the transcript's foreground.
 	at_terminal: bool,
 	/// How many bytes the terminal showed before the last answer typed there.
-	#[cfg(unix)]
 	answered: usize,
+	/// What was typed that the terminal must never show.
+	unseen: Vec<String>,
 }
 
 impl Running {
@@ -960,7 +958,6 @@ impl Running {
 	///
 	/// Panics if it ends, or takes longer than a few minutes, before it asks, or has no
 	/// terminal.
-	#[cfg(unix)]
 	#[track_caller]
 	pub fn answer(&mut self, prompt: &str, text: &str) {
 		self.type_after(prompt, text, false);
@@ -968,18 +965,17 @@ impl Running {
 
 	/// Waits until its terminal asks `prompt`, as [`Running::answer`] does, and then until
 	/// it shows nothing typed, as when nib reads a passphrase or a recovery code; then types
-	/// `text` and Enter, which the terminal does not show.
+	/// `text` and Enter, which the terminal does not show, as [`Running::finish`] checks.
 	///
 	/// # Panics
 	///
 	/// Panics as [`Running::answer`] does.
-	#[cfg(unix)]
 	#[track_caller]
 	pub fn answer_unseen(&mut self, prompt: &str, text: &str) {
 		self.type_after(prompt, text, true);
+		self.unseen.push(text.to_owned());
 	}
 
-	#[cfg(unix)]
 	#[track_caller]
 	fn type_after(&mut self, prompt: &str, text: &str, unseen: bool) {
 		assert!(self.at_terminal, "job{} has no terminal", self.job);
@@ -993,9 +989,7 @@ impl Running {
 		// it has read it.
 		if unseen {
 			let what = format!("{what}, with what is typed unseen");
-			self.poll(&what, |process| {
-				(process.terminal_echoes() == Some(false)).then_some(())
-			});
+			self.poll(&what, |process| process.hides_typing().then_some(()));
 		}
 		self.shared.write(&format!(
 			"# job{} asked {prompt:?}; typed {}\n",
@@ -1025,9 +1019,13 @@ impl Running {
 		panic!("it ended, or took too long, before it printed {what}:\n{ran}");
 	}
 
-	/// Interrupts it, as Ctrl-C on a terminal does, with what it started: on Unix, where the
-	/// tests interrupt commands, which Windows gives no other program's console.
-	#[cfg(unix)]
+	/// Interrupts it, as Ctrl-C on a terminal does, with what it started. On Windows, only a
+	/// command at a terminal takes Ctrl-C, which is typed there.
+	///
+	/// # Panics
+	///
+	/// Panics on Windows if it has no terminal.
+	#[track_caller]
 	pub fn interrupt(&mut self) {
 		self.shared.write(&if self.at_terminal {
 			format!("# job{} interrupted, as with Ctrl-C\n", self.job)
@@ -1057,7 +1055,8 @@ impl Running {
 	///
 	/// # Panics
 	///
-	/// Panics if it takes longer than a few minutes, after it is killed.
+	/// Panics if it takes longer than a few minutes, after it is killed, or if its terminal
+	/// showed what was typed unseen.
 	#[track_caller]
 	#[must_use]
 	pub fn finish(mut self) -> Ran {
@@ -1071,7 +1070,14 @@ impl Running {
 		} else {
 			format!("wait \"$job{}\"  # ended with {status}\n", self.job)
 		});
-		self.shared.ran(self.line.clone(), status, &self.process)
+		let ran = self.shared.ran(self.line.clone(), status, &self.process);
+		for unseen in &self.unseen {
+			assert!(
+				!ran.stderr.contains(unseen),
+				"its terminal showed {unseen:?}, typed unseen:\n{ran}"
+			);
+		}
+		ran
 	}
 
 	/// Kills it at once, with what it started, as a crash or the system's task manager ends a

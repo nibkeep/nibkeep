@@ -161,8 +161,9 @@ wat = "1.263"
 # X25519 apart from ring, to check TLS's hybrid key exchange against RFC 10024.
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # Windows' own calls: the end-to-end tests' job that ends a command with what it started, and
-# the drives under a volume and their partition tables, which nibkeep-drives reads.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# the pseudo-console it asks on; and the drives under a volume and their partition tables,
+# which nibkeep-drives reads.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
