@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use crate::common::{DRIFT, Device, add, pair, send, text, texts};
 use nibkeep_base::EntityId;
 use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, SpaceKeys, Status,
+	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, Received, SpaceKeys, Status,
 };
 use nibkeep_model::storage::Infallibly;
 use nibkeep_model::{Operation, Statement, Value, fields};
@@ -2011,4 +2011,113 @@ fn a_replica_told_which_change_founded_a_space_takes_no_other() {
 	);
 	assert!(device.log.receive(parcel, &keys, start() + 60_000).is_ok());
 	assert!(device.log.contains(real_root).infallible());
+}
+
+/// A change of `kind` by device `by`, with `keys`, on `parents`, that no device takes in yet,
+/// as a device that turned against its user makes one.
+fn made(
+	space: &mut Space,
+	by: usize,
+	keys: &SpaceKeys,
+	(kind, parents): (Kind, BTreeSet<ChangeId>),
+	operations: Vec<Operation>,
+) -> Parcel {
+	let timestamp = Timestamp::new(space.tick(), 0);
+	let mut draft = Draft::new(parents, timestamp, Payload::from(operations));
+	draft.kind = kind;
+	Change::create(
+		space.id,
+		keys,
+		&space.devices[by].key,
+		&draft,
+		&mut space.rng,
+	)
+}
+
+#[test]
+fn the_changes_that_wait_for_a_rejected_change_are_rejected_with_it() {
+	let mut space = Space::new("waiting for a rejected change", 3);
+	let listing = space.listing(1);
+	space.commit(0, listing);
+	space.sync(0, 1);
+	space.sync(0, 2);
+	let keys = space.keys.clone();
+	let heads = space.devices[1].log.heads().infallible();
+	// Changes that their headers alone reject: a governing change wrapped with another key
+	// than the first, a first change that does not govern the space, and a second first
+	// change.
+	let mut its_own = keys.clone();
+	its_own.insert(7, space.rng.key());
+	let revoking = space.revoking(0);
+	let other_epoch = made(&mut space, 1, &its_own, (Kind::Governing, heads), revoking);
+	let note = space.note("an ordinary first change");
+	let ungoverned = made(
+		&mut space,
+		1,
+		&keys,
+		(Kind::Ordinary, BTreeSet::new()),
+		note,
+	);
+	let listing = space.listing(1);
+	let second = made(
+		&mut space,
+		1,
+		&keys,
+		(Kind::Governing, BTreeSet::new()),
+		listing,
+	);
+	for (parent, error) in [
+		(other_epoch, LogError::GoverningEpoch),
+		(ungoverned, LogError::UngovernedRoot),
+		(second, LogError::SecondRoot),
+	] {
+		// A listed replica builds on it, and on what it built.
+		let note = space.note("a child");
+		let parents = BTreeSet::from([parent.id()]);
+		let child = made(&mut space, 1, &keys, (Kind::Ordinary, parents), note);
+		let note = space.note("a grandchild");
+		let parents = BTreeSet::from([child.id()]);
+		let grandchild = made(&mut space, 1, &keys, (Kind::Ordinary, parents), note);
+		let wall = space.tick();
+		// The phone gets the changes on it first, the tablet last.
+		for device in [0, 2] {
+			let log = &mut space.devices[device].log;
+			let kept = log.kept().infallible();
+			if device == 0 {
+				for change in [&grandchild, &child] {
+					assert_eq!(
+						log.receive(change.clone(), &keys, wall),
+						Ok(Received::Waiting)
+					);
+				}
+				assert_eq!(log.receive(parent.clone(), &keys, wall), Err(error.clone()));
+			} else {
+				assert_eq!(log.receive(parent.clone(), &keys, wall), Err(error.clone()));
+				assert_eq!(
+					log.receive(grandchild.clone(), &keys, wall),
+					Ok(Received::Waiting)
+				);
+				assert_eq!(
+					log.receive(child.clone(), &keys, wall),
+					Err(LogError::RejectedParent)
+				);
+			}
+			// Whatever order they came in, every change on it is rejected for good, and waits
+			// for nothing.
+			assert_eq!(log.rejected().get(&parent.id()), Some(&error));
+			for change in [&child, &grandchild] {
+				assert_eq!(
+					log.rejected().get(&change.id()),
+					Some(&LogError::RejectedParent)
+				);
+				assert!(!log.contains(change.id()).infallible());
+			}
+			assert_eq!(log.kept().infallible(), kept);
+			assert!(log.missing().infallible().is_empty());
+			assert_eq!(
+				log.receive(grandchild.clone(), &keys, wall),
+				Err(LogError::RejectedParent)
+			);
+		}
+	}
 }

@@ -1007,7 +1007,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		// the formats, stays.
 		if signature == Signature::Check && change.kind() == Kind::Governing && change.epoch() != 0
 		{
-			self.rejected.insert(id, LogError::GoverningEpoch);
+			self.reject(id, LogError::GoverningEpoch);
 			return Err(LogError::GoverningEpoch);
 		}
 		self.clock.check(change.timestamp(), wall_millis)?;
@@ -1016,7 +1016,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.iter()
 			.any(|parent| self.rejected.contains_key(parent))
 		{
-			self.rejected.insert(id, LogError::RejectedParent);
+			self.reject(id, LogError::RejectedParent);
 			return Err(LogError::RejectedParent);
 		}
 		self.check_governed(id, &parcel, keys, signature)?;
@@ -1109,7 +1109,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				None
 			};
 			if let Some(error) = refused {
-				self.rejected.insert(id, error.clone());
+				self.reject(id, error.clone());
 				return Err(error);
 			}
 		}
