@@ -1,8 +1,10 @@
 # Sync
 
-- **Version:** 3
+- **Version:** 4
 
 This specification describes how replicas pair, how a user is invited to a space, and how replicas sync their spaces over the home network ([6.10](../Design.md#610-users-people-and-devices)). The [technical design](../Technical-design.md#10-sync-between-devices) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md). Later versions add relays.
+
+Version 4 lets a replica state addresses where its peers reach it over the Internet (section 1). Its protocols and messages are those of version 3, so replicas of versions 3 and 4 sync with each other. A replica of version 3 does not read the addresses, and finds its peers on the home network alone.
 
 On each replica, one program runs the replica's endpoint, and both connects and waits for connections: the one that holds the sync role (section 5, the [technical design](../Technical-design.md#105-the-sync-role)).
 
@@ -19,9 +21,18 @@ Replicas connect with [iroh](https://www.iroh.computer/) 1.x: QUIC with TLS 1.3,
 
 **Ports.** A replica takes connections on the first free UDP port from 53300 to 53309, unless told to start from another. If all ten are taken, as by other libraries of the device, it takes any free port. It never asks the router to map ports.
 
-**Finding replicas.** In this version, replicas connect only on the home network, use no relays and publish nothing to DNS. Each finds the others by DNS-SD ([RFC 6763](https://www.rfc-editor.org/rfc/rfc6763.html)) over mDNS ([RFC 6762](https://www.rfc-editor.org/rfc/rfc6762.html)), as Bonjour and Avahi do ([technical design](../Technical-design.md#102-finding-replicas)). A replica announces the service `_nibkeep._udp.local.`, with its endpoint ID in z-base-32 as the instance's name, on the host `<endpoint ID>.local.`, with its IPv4 addresses and port. It also announces a TXT record, empty except while it pairs or invites (below), and no names.
+**Finding replicas.** Replicas use no relays, publish nothing to DNS and ask no router to map ports. Each finds the others on the home network by DNS-SD ([RFC 6763](https://www.rfc-editor.org/rfc/rfc6763.html)) over mDNS ([RFC 6762](https://www.rfc-editor.org/rfc/rfc6762.html)), as Bonjour and Avahi do ([technical design](../Technical-design.md#102-finding-replicas)). A replica announces the service `_nibkeep._udp.local.`, with its endpoint ID in z-base-32 as the instance's name, on the host `<endpoint ID>.local.`, with its IPv4 addresses and port. It also announces a TXT record, empty except while it pairs or invites (below), and no names.
 
 A replica announces only on the interfaces of home networks: those that have a private IPv4 address and a gateway, and are not a tunnel. It takes in only the addresses of endpoints on one of its home networks, and announces nothing while it has none. While it pairs, it adds the TXT attribute `announced=nibkeep-pair-NN`, where `NN` are the code's first two digits; while it invites someone to a space, `announced=nibkeep-invite-NN`.
+
+**Addresses.** A replica that its peers can reach over the Internet, such as one on a computer at home whose router forwards its port, states its addresses on its own record in each space it holds, as `org.nibkeep.address` ([Identity](identity.md#1-users-people-devices-and-replicas)):
+
+- The text holds 1 to 4 entries, separated by single spaces. An entry is a host and a port, `host:port`. The host is a DNS name, an IPv4 address, or an IPv6 address in brackets. The port is from 1 to 65535. An empty text states no address.
+- A statement counts only where the replica's own key made it. So no other replica, an admin's included, can send a replica's peers to another address.
+- Of the counting statements of a peer in the spaces that a replica shares with it, the latest by time stands.
+- A replica skips an entry of another form, and the entries after the fourth. So a later version can add other kinds of entries.
+
+A replica connects to a peer's addresses when it does not find the peer on the home network. It looks up each entry's host with the system's resolver, then connects to the peer's endpoint ID at the addresses it got, one after the other, until one connection is made. It gives each address 10 seconds. TLS proves the endpoint key, so an address that leads to another endpoint fails. A replica takes connections from any address, and checks them alike (section 3). Pairing and invitations stay on the home network, as their codes are announced there alone.
 
 **Binding.** Both sides export 32 bytes from the TLS session ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5)) with the label `EXPORTER-nibkeep-2026-10` and an empty context. These bytes, the *binding*, are the same on both sides of one connection and on no other.
 
@@ -136,7 +147,7 @@ For its first sync, a joiner takes the sponsor's key from the grant for the spac
 
 A group's log syncs as a space of its own, and also with the replicas of each space that adds the group, at any level, and that remain there: listed, not revoked and not removed. So a space's sync carries its groups' logs. A space that a group gave a replica, which it has nothing of yet, syncs with the replicas of a group it is in ([Identity](identity.md#10-groups)).
 
-To sync with its user's other replicas, a replica looks up the endpoint IDs in the records of the replicas in its personal space that belong to its user, are not deleted or revoked, and are not itself. It connects to those it finds on the network. To sync with other users, it also looks up, in each space with members that lists it, the endpoint IDs in the records of the replicas that counting listings there give the space's other members, and that are not revoked. It syncs with each once, whichever spaces they share, and shows it by the member's name there. It also looks up the replicas of the members of the groups in those spaces, in the groups' logs that it holds.
+To sync with its user's other replicas, a replica looks up the endpoint IDs in the records of the replicas in its personal space that belong to its user, are not deleted or revoked, and are not itself. It connects to those it finds on the home network, and to those that state addresses (section 1). To sync with other users, it also looks up, in each space with members that lists it, the endpoint IDs in the records of the replicas that counting listings there give the space's other members, and that are not revoked. It syncs with each once, whichever spaces they share, and shows it by the member's name there. It also looks up the replicas of the members of the groups in those spaces, in the groups' logs that it holds.
 
 **Who connects.** The holder of a replica's sync role both answers the replicas that connect and connects to them, a sync of each on a thread of its own (section 5). A program that syncs without the role, such as `nib sync` on a replica whose role no program holds, only connects, and refuses others' connections at once. A replica ends a connection with `[0, 3]` while another program has the library to itself for a moment, such as while it makes a space's state file anew.
 
@@ -171,7 +182,8 @@ A program notices the others' writes to the records by SQLite's count of changes
 
 **The holder** is the only program that runs the replica's endpoint. It answers every replica that connects, each on a thread of its own with a library of its own, while it also connects, one sync at a time, to the replicas it finds on the network:
 
-- when it takes the role, or starts its endpoint again after a loan: to each that it finds in the next five seconds, as discovery finds them;
+- when it takes the role, or starts its endpoint again after a loan: to each that it finds in the next five seconds, as discovery finds them; then to each that states addresses and that discovery did not find;
+- every five minutes: to each replica that states addresses, that it does not find on the home network, and that it did not sync with in those five minutes;
 - when another replica appears on the network: after a random wait of up to five seconds, unless that one connected meanwhile;
 - three seconds after new changes came into the replica, made by a program here or received in a sync: with each other replica that has not seen every change. A replica has seen the changes once a sync begun after them reached it. Only new changes count, by the number of changes that the replica keeps in all its spaces: not what the holder records, nor a sync that brought nothing new;
 - when another program asks: with the replica asked for, or with all it finds. The ask is answered once that sync ends, and the records then tell how it went. A sync that cannot start, as when the library cannot be opened, leaves the ask for the next.

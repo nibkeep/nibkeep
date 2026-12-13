@@ -243,7 +243,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the sync protocol are at version 3, and the export, the key file, plugins' packages, identity, cryptography and storage at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the sync protocol is at version 4, the log and identity at version 3, and the export, the key file, plugins' packages, cryptography and storage at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 

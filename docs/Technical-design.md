@@ -667,7 +667,7 @@ The fields are in the [data model](spec/model.md#10-relationships).
 
 ### 10.1 Transport and connections
 
-- **iroh,** QUIC with TLS 1.3, a post-quantum key exchange ([section 4](#4-cryptography)) and endpoints known by a key, **on the home network only.** Relays are off and nothing is published to DNS until phase 8. Its 200 or so crates all sit under `nibkeep-net`. A Noise handshake over TCP would have been a handshake to design, and phase 8 needs iroh's relays anyway.
+- **iroh,** QUIC with TLS 1.3, a post-quantum key exchange ([section 4](#4-cryptography)) and endpoints known by a key, **on the home network, and at the addresses that replicas state.** Relays are off and nothing is published to DNS. Its 200 or so crates all sit under `nibkeep-net`. A Noise handshake over TCP would have been a handshake to design, and phase 8 needs iroh's relays anyway.
 - **Transports are pluggable** behind one sync protocol: relays in phase 8, and later bundles on a USB drive for a relative without Internet, or Bluetooth where iroh supports it.
 - **Not IPFS,** which is built for public content among strangers. Its DHT reveals what a node provides and asks for, anyone with a CID can read the content, and a full node is heavy for a phone. IPFS can be an export target for public content. Freenet is set aside for the same reason, though its split between contracts and delegates is a model for plugins.
 - **Each connection proves the replica.** The endpoint key is derived from the replica's signing key and named on its record, so its other replicas know whom to look for. TLS proves the endpoint key. Then each side signs a value exported from the TLS session, and both endpoint keys, with its signing key. So the peer is a listed replica, for this connection alone.
@@ -679,6 +679,9 @@ The protocol is in the [sync specification](spec/sync.md).
 
 - **DNS-SD over mDNS** (RFC 6763), which Bonjour, Avahi and Android all speak. A replica announces `_nibkeep._udp.local.` under its endpoint ID. It announces no names, so strangers learn nothing of whose devices these are. While it pairs or invites, its TXT record carries the code's first two digits (`nibkeep-pair-NN`, `nibkeep-invite-NN`).
 - **Home networks only.** A replica announces on them and takes in only addresses there. One that vanishes is forgotten within two minutes.
+- **Addresses in the log.** A replica that its peers can reach over the Internet, such as a computer at home whose router forwards its port, states up to four addresses on its own record, `org.nibkeep.address`. A peer that does not find it at home connects there. Only the replica's own key can state them, so nobody can send its peers elsewhere, and TLS proves the endpoint at the other end anyway. There is no service to run or to trust, and nothing about the person is published.
+- **What addresses cost.** Every member of a space that the replica holds sees its addresses, and so where the home is on the Internet. An address that changes needs a DNS name that the person keeps up to date, such as from a dynamic DNS service, since NibKeep publishes nothing. A home without a public address needs a relay (phase 8).
+- **No ports opened by themselves.** A replica never asks the router to map a port, by UPnP or NAT-PMP. A port open to the Internet is a choice for the person who runs the router.
 - **Computers and Android use `mdns-sd`,** which shares UDP port 5353 with the system's responder and needs no async runtime. **Apple's systems use Bonjour** (`nibkeep-bonjour`), as iOS allows nothing else without an entitlement; an iOS app declares `_nibkeep._udp`. Not `swarm-discovery`: Bonjour and Avahi list its services but do not resolve them.
 
 ### 10.3 Reconciliation

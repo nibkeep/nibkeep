@@ -242,7 +242,7 @@ Each of these reads more as the library grows. Most can keep what they compute i
 
 Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
-- **Two users sync only on one network,** when their devices meet in one home; an invitation's code works only there too.
+- **Two devices sync only on one network, or where one states an address that the other reaches,** such as a computer at home whose router forwards its port ([finding replicas](Technical-design.md#102-finding-replicas)). A home without a public address has none. Pairing and an invitation's code work only on one network.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
 - **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.
 
