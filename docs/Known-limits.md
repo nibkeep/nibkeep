@@ -236,6 +236,17 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. **The work outside the limits grows with the text:** a merge holds about 36 bytes for each byte of its three texts, so two files near the 64 MiB that a tree reads would take gigabytes, more than a phone has, and its worst case within the limits takes over two seconds on a phone's slower cores. *Mitigation:* texts over a size merge whole, as content that is no text does, and a lower budget of steps, both measured on phones: a new version of the merge.
 - **An import asserts no statement that the space holds already,** so one brought in before, as from an export of version 1, keeps the history it has there, and its edits made apart compete as values of their own ([Export](spec/export.md#7-importing)). *Mitigation:* assert such a statement again, superseding what the export says it replaced.
 
+### Calls from other devices
+
+The holder of the sync role refuses strangers before it opens the library, and bounds what callers hold ([technical design](Technical-design.md#105-the-sync-role)). What remains:
+
+- **Every connection costs its handshake first,** with ML-KEM, before any check, and a caller can make up endpoint keys at will. Stalled connections are closed after 10 seconds, but new ones keep coming. *Mitigation:* QUIC's address validation and a limit by address, both before the handshake.
+- **The limits count connections, not addresses:** one caller can hold the 64 places where strangers wait, 10 seconds at a time, and so keep out a device that pairs, joins or comes back by a recovery code, while known replicas pass. *Mitigation:* a share of the places for each address.
+- **A known device can hold two answers for five minutes each,** with a library open for each, by stalling between messages. *Mitigation:* a shorter wait until the first space's reconciliation begins.
+- **A hello with many recovery listings must come whole within 10 seconds:** a listing is about 5.5 KB, so 1,024 take 5.6 MB, which needs some 5 Mbit/s. *Mitigation:* a longer wait for a hello that carries listings.
+- **Each sync answered opens the library anew,** which costs a small board some 270 ms of processor time. *Mitigation:* a few libraries kept open between answers, caught up before each, closed when idle or when another program needs a space alone.
+- **The files that answers take are estimated,** at six for each space, not counted, and Windows has no budget of files, only the counts of answers.
+
 ## 4. Not built yet
 
 ### Relays

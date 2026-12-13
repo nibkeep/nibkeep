@@ -11,16 +11,18 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_net::{NetError, Network, Options};
+use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
 use nibkeep_store::EncryptedDatabase;
+use nibkeep_sync::{Reason, SyncError};
 use rusqlite::{OptionalExtension, params};
 
 use crate::library::backups::{Backup, BackupUpdate};
+use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::repair::Repair;
 use crate::network::{
@@ -61,6 +63,62 @@ const REMOVE_SOON: Duration = Duration::from_secs(10);
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
+
+/// How many syncs that other replicas start the holder answers at once, at most: each opens
+/// a library of its own, which holds files open and takes memory.
+const MOST_ANSWERS: usize = 16;
+
+/// How many of those one endpoint starts at once, at most: a sync, and the next, which it
+/// may start before this side sees the first end.
+const MOST_ANSWERS_EACH: usize = 2;
+
+/// How many files the syncs that the holders in the process answer hold open, by estimate.
+static ANSWER_FILES: Mutex<usize> = Mutex::new(0);
+
+/// How many files a library opened to answer a sync holds open, about, with `spaces` spaces:
+/// each space's log and state databases, their journals, its lock and its gate; and the
+/// library's own.
+const fn answer_files(spaces: usize) -> usize {
+	6 * spaces + 8
+}
+
+/// How many files the syncs answered in the process may hold open at once: half of what
+/// the process may open, as the system says, which leaves the rest to the holder's own
+/// work and the program's; no limit where the system says none.
+fn files_for_answers() -> Option<usize> {
+	#[cfg(unix)]
+	return rustix::process::getrlimit(rustix::process::Resource::Nofile)
+		.current
+		.and_then(|most| usize::try_from(most).ok())
+		.map(|most| most / 2);
+	#[cfg(not(unix))]
+	return None;
+}
+
+/// The files that a sync answered holds open, by estimate, counted until it ends.
+struct FilesTaken(usize);
+
+impl FilesTaken {
+	/// Takes `files` for a sync to answer, if the process has as many to spare, or if no
+	/// other sync answered holds any: so one sync is always answered.
+	fn take(files: usize) -> Option<Self> {
+		let Some(most) = files_for_answers() else {
+			return Some(Self(0));
+		};
+		let mut taken = ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+		if *taken > 0 && *taken + files > most {
+			return None;
+		}
+		*taken += files;
+		Some(Self(files))
+	}
+}
+
+impl Drop for FilesTaken {
+	fn drop(&mut self) {
+		*ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
+	}
+}
 
 /// The sync role of a replica, held: the lock on its `sync.lock`, which the system lets go
 /// of when the program ends, even by a crash.
@@ -972,6 +1030,10 @@ pub enum Held {
 		/// What the repair made good, or why it failed.
 		repaired: Result<Repair, NodeError>,
 	},
+	/// Something failed that passes, as when the process had no more files to open: the
+	/// holder refuses what it cannot do meanwhile, and goes on. The same failure is told
+	/// once, until the holder does all it does again.
+	Failed(NodeError),
 }
 
 /// An update of a backup that the holder of the sync role found.
@@ -1018,8 +1080,8 @@ struct BackupLook {
 /// A sync that ended, on the thread that ran it, with how many changes the replica kept
 /// as it began.
 enum Finished {
-	/// What was answered, or `None` if answering panicked.
-	Answered(Option<Box<Answered>>, usize),
+	/// What was answered, or `None` if answering panicked, and the endpoint that called.
+	Answered(Option<Box<Answered>>, usize, [u8; 32]),
 	/// The syncs with the replicas it connected to, or why none could start, and the asks
 	/// they answer.
 	Synced(Result<Vec<SyncedWith>, NodeError>, usize, Vec<i64>),
@@ -1074,91 +1136,55 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	let held = std::thread::scope(|scope| {
 		let held = (|| -> Result<(), NodeError> {
 			let (finished, done) = mpsc::channel::<Finished>();
+			// The failure that passes told last, until a step succeeds.
+			let mut failing: Option<String> = None;
 			loop {
 				let stopping = holding.stop.load(Ordering::SeqCst);
 				if stopping && state.idle() {
 					return Ok(());
 				}
-				let starting = !stopping && !state.repairing(holding, told)?;
-				// A look for the person's backups, which updates those found.
-				if let Some(present) = state.backups_due(!starting) {
-					let finished = finished.clone();
-					scope.spawn(move || {
-						let look = run_backups(closed, holding, ending, &present, rng);
-						let _ = finished.send(Finished::BackedUp(look));
-					});
-				}
-				// A share of the replica's copies to check, when one is due.
-				if starting && !state.checking && Instant::now() >= state.check_at {
-					state.checking = true;
-					let finished = finished.clone();
-					scope.spawn(move || {
-						let checked = run_checks(closed, holding, ending, rng);
-						let _ = finished.send(Finished::Checked(checked));
-					});
-				}
-				let lend = state.tend_network(closed, holding, stopping, told)?;
-				state.look(holding)?;
-				// A sync to start, one at a time, while the network is not lent.
-				if let Some(network) = state
-					.network
-					.clone()
-					.filter(|_| !lend && starting && !state.connecting)
-					&& let Some((due, asked)) = state.due()
-				{
-					state.connecting = true;
-					state.running += 1;
-					let (finished, kept) = (finished.clone(), state.holder.kept);
-					let peers = state.holder.peers.clone();
-					scope.spawn(move || {
-						let found = due.iter().copied().collect();
-						let synced = run_syncs(closed, &network, (peers, &found), holding.now, rng);
-						let _ = finished.send(Finished::Synced(synced, kept, asked));
-					});
-				}
-				// A pass of removals, when one is due and no sync to start is, as a sync of
-				// its own: the replicas asked to prove their copies are connected to.
-				if let Some(network) = state
-					.network
-					.clone()
-					.filter(|_| !lend && starting && !state.connecting)
-					&& Instant::now() >= state.remove_at
-				{
-					state.connecting = true;
-					state.running += 1;
-					let found: BTreeSet<[u8; 32]> = state.holder.present.keys().copied().collect();
-					let (finished, kept) = (finished.clone(), state.holder.kept);
-					scope.spawn(move || {
-						let pass = run_removals(closed, &network, &found, holding.now, rng);
-						let _ = finished.send(Finished::Removed(pass, kept));
-					});
-				}
-				// A sync that another replica starts.
-				match state.network.clone().filter(|_| !lend && starting) {
-					Some(network) => {
-						if let Some(connection) = network.accept(Some(STEP))? {
-							state.running += 1;
-							let finished = finished.clone();
-							let kept = state.holder.kept;
-							scope.spawn(move || {
-								let answered = catch_unwind(AssertUnwindSafe(|| {
-									answer_connection(
-										Some(closed),
-										connection,
-										holding.now,
-										&mut rng(),
-									)
-								}))
-								.ok()
-								.map(Box::new);
-								let _ = finished.send(Finished::Answered(answered, kept));
-							});
-						}
+				// What the holder starts, then the syncs that others start. A failure that
+				// passes in the first leaves the endpoint as it was, which goes on answering
+				// and refusing.
+				let started = start_work(
+					&mut state,
+					(scope, &finished),
+					(closed, holding, rng, ending),
+					stopping,
+					told,
+				);
+				let whole = started.is_ok();
+				let (starting, lend) = match started {
+					Ok(started) => started,
+					Err(error) => {
+						passing(error, &mut failing, told)?;
+						(!stopping, false)
 					}
-					None => std::thread::sleep(STEP),
-				}
-				while let Ok(ended) = done.try_recv() {
-					state.ended(ended, holding, told)?;
+				};
+				let answered = (|| -> Result<(), NodeError> {
+					// A sync that another replica starts, if the holder answers it.
+					match state.network.clone().filter(|_| !lend && starting) {
+						Some(network) => answer_next(
+							&mut state,
+							&network,
+							(scope, &finished),
+							(closed, holding, rng),
+							told,
+						)?,
+						None => std::thread::sleep(STEP),
+					}
+					while let Ok(ended) = done.try_recv() {
+						state.ended(ended, holding, told)?;
+					}
+					Ok(())
+				})();
+				match answered {
+					Ok(()) if whole => failing = None,
+					Ok(()) => {}
+					Err(error) => {
+						passing(error, &mut failing, told)?;
+						std::thread::sleep(STEP);
+					}
 				}
 			}
 		})();
@@ -1168,6 +1194,151 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	let cleared = state.records.clear_holder();
 	drop(role);
 	held.and(cleared)
+}
+
+/// Starts what the holder starts, between the syncs that others start: repairs, a look for
+/// backups, a share of checks, the endpoint, a sync with a replica due one, and a pass of
+/// removals, each but repairs on a thread of the scope, which tells `finished` once it ends.
+/// Whether it starts new work, and whether the network is lent.
+fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
+	state: &mut State,
+	(scope, finished): (
+		&'scope std::thread::Scope<'scope, 'env>,
+		&mpsc::Sender<Finished>,
+	),
+	(closed, holding, rng, ending): (
+		&'env Closed,
+		&'env Holding<'env>,
+		&'env (dyn Fn() -> R + Sync),
+		&'env AtomicBool,
+	),
+	stopping: bool,
+	told: &mut dyn FnMut(Held),
+) -> Result<(bool, bool), NodeError> {
+	let starting = !stopping && !state.repairing(holding, told)?;
+	// A look for the person's backups, which updates those found.
+	if let Some(present) = state.backups_due(!starting) {
+		let finished = finished.clone();
+		scope.spawn(move || {
+			let look = run_backups(closed, holding, ending, &present, rng);
+			let _ = finished.send(Finished::BackedUp(look));
+		});
+	}
+	// A share of the replica's copies to check, when one is due.
+	if starting && !state.checking && Instant::now() >= state.check_at {
+		state.checking = true;
+		let finished = finished.clone();
+		scope.spawn(move || {
+			let checked = run_checks(closed, holding, ending, rng);
+			let _ = finished.send(Finished::Checked(checked));
+		});
+	}
+	let lend = state.tend_network(closed, holding, stopping, told)?;
+	state.look(holding)?;
+	// A sync to start, one at a time, while the network is not lent.
+	if let Some(network) = state
+		.network
+		.clone()
+		.filter(|_| !lend && starting && !state.connecting)
+		&& let Some((due, asked)) = state.due()
+	{
+		state.connecting = true;
+		state.running += 1;
+		let (finished, kept) = (finished.clone(), state.holder.kept);
+		let peers = state.holder.peers.clone();
+		scope.spawn(move || {
+			let found = due.iter().copied().collect();
+			let synced = run_syncs(closed, &network, (peers, &found), holding.now, rng);
+			let _ = finished.send(Finished::Synced(synced, kept, asked));
+		});
+	}
+	// A pass of removals, when one is due and no sync to start is, as a sync of
+	// its own: the replicas asked to prove their copies are connected to.
+	if let Some(network) = state
+		.network
+		.clone()
+		.filter(|_| !lend && starting && !state.connecting)
+		&& Instant::now() >= state.remove_at
+	{
+		state.connecting = true;
+		state.running += 1;
+		let found: BTreeSet<[u8; 32]> = state.holder.present.keys().copied().collect();
+		let (finished, kept) = (finished.clone(), state.holder.kept);
+		scope.spawn(move || {
+			let pass = run_removals(closed, &network, &found, holding.now, rng);
+			let _ = finished.send(Finished::Removed(pass, kept));
+		});
+	}
+	Ok((starting, lend))
+}
+
+/// Answers the next sync that another replica starts, if one comes within a step and the
+/// holder admits it, on a thread of the scope, which tells `finished` once it ends; or
+/// refuses it at once, and tells why.
+fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
+	state: &mut State,
+	network: &Network,
+	(scope, finished): (
+		&'scope std::thread::Scope<'scope, 'env>,
+		&mpsc::Sender<Finished>,
+	),
+	(closed, holding, rng): (
+		&'env Closed,
+		&'env Holding<'env>,
+		&'env (dyn Fn() -> R + Sync),
+	),
+	told: &mut dyn FnMut(Held),
+) -> Result<(), NodeError> {
+	let Some(connection) = network.accept(Some(STEP))? else {
+		return Ok(());
+	};
+	let endpoint = connection.peer();
+	match state.admit(&connection) {
+		Ok(files) => {
+			state.running += 1;
+			let finished = finished.clone();
+			let kept = state.holder.kept;
+			scope.spawn(move || {
+				let answered = catch_unwind(AssertUnwindSafe(|| {
+					answer_connection(Some(closed), connection, holding.now, &mut rng())
+				}))
+				.ok()
+				.map(Box::new);
+				drop(files);
+				let _ = finished.send(Finished::Answered(answered, kept, endpoint));
+			});
+		}
+		Err((reason, error)) => {
+			connection.end_with(&nibkeep_sync::end_message(reason));
+			told(Held::Answered(Answered {
+				endpoint,
+				replica: None,
+				synced: Err(error),
+				refused: 0,
+				deleted: Vec::new(),
+			}));
+		}
+	}
+	Ok(())
+}
+
+/// Tells of a failure that passes, such as the process's having no more files to open, once
+/// until the holder does all it does again, after the last told, `failing`; returns any
+/// other.
+fn passing(
+	error: NodeError,
+	failing: &mut Option<String>,
+	told: &mut dyn FnMut(Held),
+) -> Result<(), NodeError> {
+	if !error.may_pass() {
+		return Err(error);
+	}
+	let text = error.to_string();
+	if failing.as_ref() != Some(&text) {
+		*failing = Some(text);
+		told(Held::Failed(error));
+	}
+	Ok(())
 }
 
 /// Syncs with each of `peers` that was `found` on the network, one after the other, on a
@@ -1331,6 +1502,11 @@ struct State {
 	repair_at: Instant,
 	/// The spaces whose repair waits for another program, which the program was told of.
 	repair_waits: BTreeSet<SpaceId>,
+	/// Who may call the endpoint to sync, as the library last said.
+	callers: Callers,
+	/// How many syncs that other replicas started it answers, in all and by endpoint.
+	answers: usize,
+	answers_by: BTreeMap<[u8; 32], usize>,
 }
 
 impl Holding<'_> {
@@ -1342,6 +1518,7 @@ impl Holding<'_> {
 	) -> Result<State, NodeError> {
 		Ok(State {
 			holder: Holder::new(&watch, holding)?,
+			callers: watch.callers(),
 			version: records.version()?,
 			asks: records.open_asks()?,
 			watch,
@@ -1359,6 +1536,8 @@ impl Holding<'_> {
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
 			repair_waits: BTreeSet::new(),
+			answers: 0,
+			answers_by: BTreeMap::new(),
 		})
 	}
 }
@@ -1446,6 +1625,7 @@ impl State {
 			for (peer, addresses) in &holding.known {
 				started.remember(*peer, addresses, None);
 			}
+			started.know(self.callers.endpoints().clone());
 			self.records
 				.set_holder(holding.program, started.port(), self.since)?;
 			// A program that borrowed the network meanwhile may have read the record of
@@ -1479,6 +1659,7 @@ impl State {
 		}
 		if self.watch.catch_up()? {
 			self.holder.peers = self.watch.peers()?;
+			self.refresh_callers();
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
 		}
@@ -1513,6 +1694,69 @@ impl State {
 		let asked: Vec<i64> = self.asks.drain(..).map(|(ask, _)| ask).collect();
 		self.answering.extend(asked.iter().copied());
 		Some((due, asked))
+	}
+
+	/// Reads again who may call the endpoint, as changes came, and tells the endpoint.
+	fn refresh_callers(&mut self) {
+		self.callers = self.watch.callers();
+		if let Some(network) = &self.network {
+			network.know(self.callers.endpoints().clone());
+		}
+	}
+
+	/// Whether to answer a connection that another endpoint opened, before the library is
+	/// opened for it: one to sync from a replica that a space held here lists, as its
+	/// endpoint or the key that its hello proves says, or from a new device that a recovery
+	/// code introduces; while fewer than [`MOST_ANSWERS`] syncs that others started run,
+	/// fewer than [`MOST_ANSWERS_EACH`] from its endpoint, and the process has files to
+	/// spare. If it does, the files that the sync takes, until it ends; if not, what to tell
+	/// the other side, and why.
+	fn admit(&mut self, connection: &Connection) -> Result<FilesTaken, (Reason, NodeError)> {
+		if connection.protocol() != Protocol::Sync {
+			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
+		}
+		let endpoint = connection.peer();
+		if !self.callers.knows_endpoint(&endpoint) {
+			let hello = connection
+				.first_message()
+				.map(|first| nibkeep_sync::hello_of(first, connection));
+			match hello {
+				Some(Ok((key, listings))) if self.callers.admits(&key, &listings) => {}
+				Some(Err(error)) => return Err((Reason::Refused, NodeError::Sync(error))),
+				_ => return Err((Reason::Refused, NodeError::Sync(SyncError::NotAReplica))),
+			}
+		}
+		let each = self.answers_by.get(&endpoint).copied().unwrap_or(0);
+		let files = (self.answers < MOST_ANSWERS && each < MOST_ANSWERS_EACH)
+			.then(|| FilesTaken::take(answer_files(self.callers.spaces())))
+			.flatten()
+			.ok_or((Reason::Busy, NodeError::TooManySyncs))?;
+		self.answers += 1;
+		*self.answers_by.entry(endpoint).or_default() += 1;
+		Ok(files)
+	}
+
+	/// Notes what a sync that ended no longer holds, before what may fail: an answer's
+	/// place, or the connecting and the asks it answers.
+	fn no_longer_waits(&mut self, ended: &Finished) {
+		match ended {
+			Finished::Answered(_, _, endpoint) => {
+				self.answers -= 1;
+				if let Some(each) = self.answers_by.get_mut(endpoint) {
+					*each -= 1;
+					if *each == 0 {
+						self.answers_by.remove(endpoint);
+					}
+				}
+			}
+			Finished::Synced(_, _, asked) => {
+				self.connecting = false;
+				for ask in asked {
+					self.answering.remove(ask);
+				}
+			}
+			_ => {}
+		}
 	}
 
 	/// Notes a sync that ended: records it, tells the program, and answers the asks it
@@ -1571,18 +1815,20 @@ impl State {
 			told(Held::Removed(pass));
 			return Ok(());
 		}
+		self.no_longer_waits(&ended);
 		// What the sync brought counts as having come before its end.
 		if self.watch.catch_up()? {
 			self.holder.peers = self.watch.peers()?;
+			self.refresh_callers();
 		}
 		self.holder
 			.counted(self.watch.changes_kept()?, Instant::now());
 		match ended {
-			Finished::Answered(None, _)
+			Finished::Answered(None, ..)
 			| Finished::Checked(_)
 			| Finished::Removed(..)
 			| Finished::BackedUp(_) => {}
-			Finished::Answered(Some(answered), kept) => {
+			Finished::Answered(Some(answered), kept, _) => {
 				if let Some(replica) = &answered.replica {
 					let synced = counts(&answered.synced);
 					self.holder.synced(answered.endpoint, &synced, kept);
@@ -1590,17 +1836,12 @@ impl State {
 				}
 				told(Held::Answered(*answered));
 			}
-			Finished::Synced(Err(_), _, asked) => {
+			Finished::Synced(Err(_), ..) => {
 				// None could start, as the library could not be opened: the asks wait for
 				// the next sync, as they are read again.
-				self.connecting = false;
-				for ask in asked {
-					self.answering.remove(&ask);
-				}
 				self.version = self.version.wrapping_sub(1);
 			}
 			Finished::Synced(Ok(synced), kept, asked) => {
-				self.connecting = false;
 				for with in synced {
 					if !tried(&with) {
 						continue;
@@ -1613,7 +1854,6 @@ impl State {
 					told(Held::Synced(with));
 				}
 				for ask in asked {
-					self.answering.remove(&ask);
 					self.records.answer(ask, now)?;
 				}
 			}
