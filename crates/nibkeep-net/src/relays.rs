@@ -137,8 +137,37 @@ pub(crate) fn parse(text: &str) -> Result<RelayUrl, NetError> {
 		return Err(wrong());
 	}
 	let url: RelayUrl = text.parse().map_err(|_| wrong())?;
-	if url.host_str().is_none_or(str::is_empty) {
+	// The host must read as it is written: a name that URLs read as an IP address, such as
+	// `0x7f.1`, would reach another host than the one stated, and one that they refuse, such
+	// as `relay.123` or a wrong `xn--` label, reaches none.
+	let read = url.host_str().unwrap_or_default();
+	let written = written_host(rest);
+	let same = match (ip_of(written), ip_of(read)) {
+		(Some(written), Some(read)) => written == read,
+		(None, None) => !read.is_empty() && read.eq_ignore_ascii_case(written),
+		_ => false,
+	};
+	if !same {
 		return Err(wrong());
 	}
 	Ok(url)
+}
+
+/// The host of a relay's text after `https://`: an IPv6 address with its brackets, or what
+/// comes before the port.
+fn written_host(rest: &str) -> &str {
+	if rest.starts_with('[') {
+		rest.find(']').map_or(rest, |end| &rest[..=end])
+	} else {
+		rest.rsplit_once(':').map_or(rest, |(host, _)| host)
+	}
+}
+
+/// The IP address that a host is, if it is one, as a URL writes it.
+fn ip_of(host: &str) -> Option<std::net::IpAddr> {
+	host.strip_prefix('[')
+		.and_then(|host| host.strip_suffix(']'))
+		.unwrap_or(host)
+		.parse()
+		.ok()
 }

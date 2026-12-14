@@ -742,11 +742,12 @@ impl Network {
 
 	/// Connects to an endpoint at these addresses and through its relay, `https://` and a
 	/// host, all at once: the relay forwards what QUIC sends, sealed, and iroh makes the
-	/// connection direct where it can.
+	/// connection direct where it can. A relay that does not read as one is passed over, as
+	/// an entry of another form is, and the addresses are tried all the same.
 	///
 	/// # Errors
 	///
-	/// As [`Network::connect`], and an error if `relay` does not read as a relay.
+	/// As [`Network::connect`].
 	pub fn connect_through(
 		&self,
 		peer: [u8; 32],
@@ -756,7 +757,7 @@ impl Network {
 		timeout: Duration,
 	) -> Result<Connection, NetError> {
 		let id = EndpointId::from_bytes(&peer).map_err(connect_error)?;
-		let relay = relay.map(relays::parse).transpose()?;
+		let relay = relay.and_then(|relay| relays::parse(relay).ok());
 		let addresses = addresses
 			.iter()
 			.copied()
@@ -1133,6 +1134,13 @@ impl Transport for Connection {
 #[must_use]
 pub fn endpoint_of(secret: &[u8; 32]) -> [u8; 32] {
 	*SecretKey::from_bytes(secret).public().as_bytes()
+}
+
+/// Whether `text` reads as a relay, as iroh reads it: `https://` and a host, with a port
+/// after a colon, and nothing else, where the host reads as it is written.
+#[must_use]
+pub fn reads_as_relay(text: &str) -> bool {
+	relays::parse(text).is_ok()
 }
 
 /// An endpoint ID as text: z-base-32, in lowercase, as the announcements and links name it.

@@ -208,15 +208,20 @@ impl FromStr for Relay {
 	type Err = NotAnAddress;
 
 	/// Reads an entry, `https://host` or `https://host:port`, with no path: a DNS name or an
-	/// IPv4 address, or an IPv6 address in brackets, and a port from 1 to 65535.
+	/// IPv4 address, or an IPv6 address in brackets, and a port from 1 to 65535. The relay
+	/// must also read as iroh reads it, so that no relay is stated that a network refuses.
 	fn from_str(entry: &str) -> Result<Self, Self::Err> {
 		let wrong = || NotAnAddress(entry.to_owned());
 		let rest = entry.strip_prefix(RELAY_SCHEME).ok_or_else(wrong)?;
 		let (host, port) = host_and_port(rest).ok_or_else(wrong)?;
-		Ok(Self {
+		let relay = Self {
 			host,
 			port: port.filter(|port| *port != HTTPS_PORT),
-		})
+		};
+		if !nibkeep_net::reads_as_relay(&relay.to_string()) {
+			return Err(wrong());
+		}
+		Ok(relay)
 	}
 }
 
@@ -450,7 +455,9 @@ impl Library {
 	}
 
 	/// The relay that the newest statement of the user's other replicas in the personal
-	/// space names, among those that name one, as a link names it.
+	/// space names, among those that name one, as a link names it. AI agents' replicas are
+	/// not the user's other replicas here, as in the specification's spaces, so that an
+	/// agent's replica puts no relay of its own into a person's links.
 	///
 	/// # Errors
 	///
@@ -460,7 +467,7 @@ impl Library {
 		let keys: Vec<KeyId> = self
 			.replicas()?
 			.iter()
-			.filter(|replica| !replica.this && !replica.revoked)
+			.filter(|replica| !replica.this && !replica.revoked && !replica.ai_agent)
 			.filter_map(|replica| replica.signing.as_ref().map(VerifyingKey::id))
 			.filter(|key| *key != own)
 			.collect();
@@ -727,8 +734,14 @@ mod tests {
 			"https://[relay]:443",
 			"https://[2001:db8::9]443",
 			"HTTPS://relay.example.org",
+			// Hosts that URLs refuse, or read as an IP address, as iroh would.
+			"https://relay.123",
+			"https://nas.example.0x1",
+			"https://0x7f.1",
+			"https://xn--a.example.org",
 		] {
 			assert!(wrong.parse::<Relay>().is_err(), "{wrong:?}");
+			assert_eq!(addresses_in(wrong), Addresses::default(), "{wrong:?}");
 		}
 		assert!("https://relay.example.org".parse::<Address>().is_err());
 	}

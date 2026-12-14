@@ -1704,20 +1704,27 @@ impl State {
 			self.asks.retain(|(ask, _)| !answering.contains(ask));
 		}
 		if self.watch.catch_up()? {
-			self.holder.peers = self.watch.peers()?;
-			self.refresh_callers();
+			self.took_in()?;
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
-			// The relay that the replica states now, as a change of its statement came.
-			if let Some(network) = &self.network {
-				self.watch.follow_relay(network)?;
-			}
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
 			for (replica, present) in self.holder.look(network, Instant::now()) {
 				self.records.record_presence(replica, present, now)?;
 			}
+		}
+		Ok(())
+	}
+
+	/// Follows what changes that came into the replica may change: its peers and their
+	/// addresses, who may call, and the relay that the replica states. Wherever the holder
+	/// takes changes in, so that none is passed over.
+	fn took_in(&mut self) -> Result<(), NodeError> {
+		self.holder.peers = self.watch.peers()?;
+		self.refresh_callers();
+		if let Some(network) = &self.network {
+			self.watch.follow_relay(network)?;
 		}
 		Ok(())
 	}
@@ -1911,10 +1918,10 @@ impl State {
 			return Ok(());
 		}
 		self.no_longer_waits(&ended);
-		// What the sync brought counts as having come before its end.
+		// What the sync brought counts as having come before its end, and what another
+		// program changed meanwhile, such as the relay that the replica states, is followed.
 		if self.watch.catch_up()? {
-			self.holder.peers = self.watch.peers()?;
-			self.refresh_callers();
+			self.took_in()?;
 		}
 		self.holder
 			.counted(self.watch.changes_kept()?, Instant::now());
@@ -2230,6 +2237,62 @@ mod tests {
 		)
 		.expect("creates");
 		(Removed(directory), library)
+	}
+
+	/// A relay that another program states while a sync runs is taken in as the sync ends,
+	/// and the holder follows it there: a look after finds nothing new to follow it by.
+	#[test]
+	fn a_relay_stated_as_a_sync_ends_is_followed() {
+		let (_removed, library) = library("relay-at-end");
+		let closed = library.close();
+		let watch = closed.open().expect("opens");
+		let records = watch
+			.sync_records(TestRng::new("records"))
+			.expect("records");
+		let stop = AtomicBool::new(false);
+		let now = || millis_at("2026-11-01", 10, 5);
+		let holding = Holding {
+			program: "test",
+			network: Options {
+				discovery: false,
+				port: None,
+				accept: false,
+				direct: false,
+			},
+			known: Vec::new(),
+			quiet: Duration::from_millis(200),
+			appear_wait: Duration::from_millis(200),
+			check: Pace::DEFAULT,
+			stop: &stop,
+			now: &now,
+		};
+		let mut state = Holding::state(watch, records, &holding, now()).expect("starts");
+		let network = Arc::new(state.watch.network(holding.network).expect("starts"));
+		assert_eq!(network.relay(), None);
+		state.network = Some(network.clone());
+		// A sync runs; meanwhile another program states a relay.
+		state.running = 1;
+		let relay: crate::Relay = "https://localhost:1".parse().expect("a relay");
+		closed
+			.open()
+			.expect("opens")
+			.state_addresses(
+				&crate::Addresses {
+					direct: Vec::new(),
+					relay: Some(relay),
+				},
+				now(),
+				&mut TestRng::new("states"),
+			)
+			.expect("states");
+		state
+			.ended(
+				Finished::Synced(Ok(Vec::new()), 0, Vec::new()),
+				&holding,
+				&mut |_| {},
+			)
+			.expect("ends");
+		assert_eq!(network.relay().as_deref(), Some("https://localhost:1"));
 	}
 
 	#[test]
