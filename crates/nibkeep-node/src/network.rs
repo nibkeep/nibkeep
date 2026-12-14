@@ -194,13 +194,32 @@ fn try_each<T>(
 const STOP_CHECK: Duration = Duration::from_millis(250);
 
 impl Library {
-	/// Starts this replica's endpoint, as `options` say.
+	/// Starts this replica's endpoint, as `options` say, with the relay that the replica
+	/// states as its home relay, if it states one.
 	///
 	/// # Errors
 	///
 	/// Returns an error if networking cannot start.
 	pub fn network(&self, options: Options) -> Result<Network, NodeError> {
-		start_network(&self.endpoint_secret(), options)
+		let network = start_network(&self.endpoint_secret(), options)?;
+		self.follow_relay(&network)?;
+		Ok(network)
+	}
+
+	/// Has `network` keep a connection to the relay that this replica states, as its home
+	/// relay, or to none if it states none: as it starts, and once a change of its statement
+	/// comes in. Returns whether the relay changed.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub fn follow_relay(&self, network: &Network) -> Result<bool, NodeError> {
+		let relay = self.own_addresses()?.relay.map(|relay| relay.to_string());
+		if network.relay() == relay {
+			return Ok(false);
+		}
+		network.set_relay(relay.as_deref())?;
+		Ok(true)
 	}
 }
 
@@ -1123,10 +1142,11 @@ pub fn sync_with_found(
 		.collect()
 }
 
-/// Connects to the endpoint `peer` for a sync at the addresses it states: looks up the
-/// entries' hosts at once, for up to [`ADDRESS_TIMEOUT`], then connects to it at all the
-/// addresses it got at once, for up to [`ADDRESS_TIMEOUT`] more. TLS proves the endpoint, so
-/// an address where another answers is not reached.
+/// Connects to the endpoint `peer` for a sync at the addresses it states, and through its
+/// relay: looks up the addresses' hosts at once, for up to [`ADDRESS_TIMEOUT`], then connects
+/// to it at all the addresses it got and through the relay at once, for up to
+/// [`ADDRESS_TIMEOUT`] more. TLS proves the endpoint, so an address or a relay where another
+/// answers does not reach it.
 ///
 /// # Errors
 ///
@@ -1135,21 +1155,34 @@ pub fn sync_with_found(
 pub fn connect_at_addresses(
 	network: &Network,
 	peer: [u8; 32],
-	addresses: &[crate::Address],
+	addresses: &crate::Addresses,
+) -> Result<Connection, NodeError> {
+	connect_by(network, peer, addresses, Protocol::Sync)
+}
+
+/// Connects to the endpoint `peer` with `protocol` at `addresses` and through their relay,
+/// as [`connect_at_addresses`] does.
+pub(crate) fn connect_by(
+	network: &Network,
+	peer: [u8; 32],
+	addresses: &crate::Addresses,
+	protocol: Protocol,
 ) -> Result<Connection, NodeError> {
 	let not_reached = |why: String| NodeError::NotReached {
 		addresses: addresses
+			.entries()
 			.iter()
 			.map(ToString::to_string)
 			.collect::<Vec<_>>()
 			.join(", "),
 		why,
 	};
-	let (sockets, why) = look_up(addresses);
-	if sockets.is_empty() {
+	let (sockets, why) = look_up(&addresses.direct);
+	let relay = addresses.relay.as_ref().map(ToString::to_string);
+	if sockets.is_empty() && relay.is_none() {
 		return Err(not_reached(why));
 	}
-	match network.connect_at(peer, &sockets, Protocol::Sync, ADDRESS_TIMEOUT) {
+	match network.connect_through(peer, &sockets, relay.as_deref(), protocol, ADDRESS_TIMEOUT) {
 		Ok(connection) => Ok(connection),
 		Err(NetError::Refused) => Err(NetError::Refused.into()),
 		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),

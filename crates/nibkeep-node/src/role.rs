@@ -64,6 +64,10 @@ const REMOVE_SOON: Duration = Duration::from_secs(10);
 /// find on the network, unless it synced with it meanwhile.
 const ADDRESS_EVERY: Duration = Duration::from_mins(5);
 
+/// How long the holder's endpoint may be away from its relay, from when it takes it or loses
+/// it, before the holder tells so.
+const RELAY_PATIENCE: Duration = Duration::from_secs(30);
+
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
@@ -1014,6 +1018,14 @@ pub enum Held {
 	},
 	/// It stopped its endpoint, as another program borrows the network.
 	Lent,
+	/// Its endpoint reached the relay that the replica states, through which other replicas
+	/// reach it, or has been away from it for a while: told as that changes.
+	Relay {
+		/// The relay, as the replica states it.
+		relay: String,
+		/// Whether it reached it; if not, why, as far as it knows.
+		reached: Result<(), String>,
+	},
 	/// It answered a sync that another replica started.
 	Answered(Answered),
 	/// It synced with another replica, which it connected to.
@@ -1239,6 +1251,7 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 	}
 	let lend = state.tend_network(closed, holding, stopping, told)?;
 	state.look(holding)?;
+	state.watch_relay(told);
 	// A sync to start, one at a time, while the network is not lent.
 	if let Some(network) = state
 		.network
@@ -1525,6 +1538,20 @@ struct State {
 	/// How many syncs that other replicas started it answers, in all and by endpoint.
 	answers: usize,
 	answers_by: BTreeMap<[u8; 32], usize>,
+	/// How its endpoint stands with the relay that the replica states.
+	relay: RelayWatch,
+}
+
+/// How the holder's endpoint stands with the relay that the replica states, and what the
+/// holder told of it.
+#[derive(Default)]
+struct RelayWatch {
+	/// The relay.
+	relay: Option<String>,
+	/// Since when the endpoint has been away from it.
+	away_since: Option<Instant>,
+	/// What the holder told last: that it reached it, or that it did not.
+	told: Option<bool>,
 }
 
 impl Holding<'_> {
@@ -1556,6 +1583,7 @@ impl Holding<'_> {
 			repair_waits: BTreeSet::new(),
 			answers: 0,
 			answers_by: BTreeMap::new(),
+			relay: RelayWatch::default(),
 		})
 	}
 }
@@ -1680,6 +1708,10 @@ impl State {
 			self.refresh_callers();
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
+			// The relay that the replica states now, as a change of its statement came.
+			if let Some(network) = &self.network {
+				self.watch.follow_relay(network)?;
+			}
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -1688,6 +1720,51 @@ impl State {
 			}
 		}
 		Ok(())
+	}
+
+	/// Tells when the endpoint reaches the relay that the replica states, and when it has
+	/// been away from it for [`RELAY_PATIENCE`], as it took it or lost it.
+	fn watch_relay(&mut self, told: &mut dyn FnMut(Held)) {
+		let Some((relay, state)) = self
+			.network
+			.as_ref()
+			.and_then(|network| network.relay_state())
+		else {
+			self.relay = RelayWatch::default();
+			return;
+		};
+		let now = Instant::now();
+		if self.relay.relay.as_ref() != Some(&relay) {
+			self.relay = RelayWatch {
+				relay: Some(relay.clone()),
+				away_since: Some(now),
+				told: None,
+			};
+		}
+		let watch = &mut self.relay;
+		if state == nibkeep_net::RelayState::Connected {
+			watch.away_since = None;
+			if watch.told != Some(true) {
+				watch.told = Some(true);
+				told(Held::Relay {
+					relay,
+					reached: Ok(()),
+				});
+			}
+			return;
+		}
+		let away_since = *watch.away_since.get_or_insert(now);
+		if watch.told != Some(false) && now.duration_since(away_since) >= RELAY_PATIENCE {
+			watch.told = Some(false);
+			let why = match state {
+				nibkeep_net::RelayState::Failed(why) => why,
+				_ => "no answer that this device trusts".to_owned(),
+			};
+			told(Held::Relay {
+				relay,
+				reached: Err(why),
+			});
+		}
 	}
 
 	/// The replicas to connect to now, and the asks that connecting answers, if there are

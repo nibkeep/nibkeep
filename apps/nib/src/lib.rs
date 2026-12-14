@@ -143,6 +143,7 @@ impl Cli {
 			discovery: true,
 			port: (port != 0).then_some(port),
 			accept,
+			direct: true,
 		}
 	}
 }
@@ -1707,14 +1708,19 @@ pub enum DeviceCommand {
 	/// find this device on their network. Give up to four addresses, each a host and a port:
 	/// a name, such as `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300`
 	/// or `[2001:db8::7]:53300`. Give them only on a device that takes connections there,
-	/// such as a NAS whose router forwards the port to it. Every member of a space that this
-	/// device holds sees them. Without addresses, it says those that this device states;
-	/// --clear takes them away.
+	/// such as a NAS whose router forwards the port to it. A device that no other can reach
+	/// at an address of its own, such as one behind a router that forwards no port, gives a
+	/// relay instead, or beside them: `https://` and its host, such as
+	/// `https://relay.example.org`, with a port after a colon if it is not 443. This device
+	/// keeps a connection to its relay, and the others reach it through there; the relay
+	/// passes on what they send, which it cannot read. Every member of a space that this
+	/// device holds sees them. Without entries, it says those that this device states;
+	/// --clear takes them all away.
 	Address {
-		/// The addresses, each a host and a port.
-		#[arg(value_name = "HOST:PORT", conflicts_with = "clear")]
+		/// The addresses, each a host and a port, and at most one relay.
+		#[arg(value_name = "HOST:PORT|https://HOST", conflicts_with = "clear")]
 		addresses: Vec<String>,
-		/// Takes the addresses away.
+		/// Takes the addresses and the relay away.
 		#[arg(long)]
 		clear: bool,
 	},
@@ -2853,8 +2859,8 @@ pub enum CliError {
 	/// What was given as an address of this device is no address.
 	#[error("{0}")]
 	NotAnAddress(String),
-	/// More addresses were given than a device states.
-	#[error("a device states at most {most} addresses")]
+	/// More addresses, or relays, were given than a device states.
+	#[error("a device states at most {most} addresses and one relay")]
 	TooManyAddresses {
 		/// How many a device states at most.
 		most: usize,
@@ -3897,16 +3903,16 @@ fn device_command<E: Environment>(
 		),
 		DeviceCommand::Mark { .. } => mark_command(library, command, cli.json, environment, output),
 		DeviceCommand::Address { addresses, clear } => {
-			let given = addresses
+			let entries = addresses
 				.iter()
-				.map(|entry| entry.parse::<nibkeep_node::Address>())
+				.map(|entry| entry.parse::<nibkeep_node::Entry>())
 				.collect::<Result<Vec<_>, _>>()
 				.map_err(|error| CliError::NotAnAddress(error.to_string()))?;
-			if given.len() > nibkeep_node::MOST_ADDRESSES {
-				return Err(CliError::TooManyAddresses {
+			let given = nibkeep_node::Addresses::from_entries(entries).map_err(|_| {
+				CliError::TooManyAddresses {
 					most: nibkeep_node::MOST_ADDRESSES,
-				});
-			}
+				}
+			})?;
 			if *clear || !given.is_empty() {
 				let now = environment.now();
 				library.state_addresses(&given, now, environment.rng())?;

@@ -21,6 +21,11 @@ use nibkeep_node::pointer::LIBRARY_DATA;
 use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions, service};
 
 fn main() -> ExitCode {
+	// A relay that tests run, which only a build with debug assertions trusts.
+	if let Err(error) = nibkeep_node::trust_test_relay_from_environment() {
+		eprintln!("{SERVICE_PROGRAM}: {error}");
+		return ExitCode::FAILURE;
+	}
 	let mut arguments = std::env::args_os().skip(1);
 	match arguments.next() {
 		None => {}
@@ -42,6 +47,7 @@ fn main() -> ExitCode {
 		discovery: true,
 		port: Some(DEFAULT_PORT),
 		accept: true,
+		direct: true,
 	};
 	let mut options =
 		ServiceOptions::new(program, BackgroundOptions::new(SERVICE_PROGRAM, network));

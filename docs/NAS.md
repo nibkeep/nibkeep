@@ -98,9 +98,22 @@ At home, your devices find the NAS on the network by themselves. Away from home,
 
 Your devices learn the address as they sync, at home or with another device that has it. On the laptop, `nib sync`, then `nib device list` shows the NAS as reached at that address. Away from home, a device that does not find the NAS on its network connects to it there. Give up to four addresses, such as an IPv4 address and an IPv6 address; `nib device address --clear` takes them away.
 
-Every member of a space that the NAS holds sees the address, and so learns where your home is on the Internet. Pairing a device, and joining a space by an invitation's code, still need the home network.
+Every member of a space that the NAS holds sees the address, and so learns where your home is on the Internet.
 
-Some providers share one public address among many homes. Their routers forward no port from the Internet: if the address on the router's status page is not the one that websites see, or is in `100.64.0.0/10`, your devices sync with the NAS at home only.
+## Reach it through a relay
+
+Some providers share one public address among many homes. Their routers forward no port from the Internet: if the address on the router's status page is not the one that websites see, or is in `100.64.0.0/10`, your devices cannot reach the NAS at an address. Give the NAS a relay instead, a server on the Internet that passes on what your devices send it, such as one that `nibrelay` serves on a rented server or at a relative's:
+
+```sh
+sudo -u nibkeep -H nib --library /var/lib/nibkeep/family \
+    --key-file /var/lib/nibkeep/family.key device address https://relay.example.org
+```
+
+Give the relay's port after a colon if it is not 443, such as `https://relay.example.org:8443`. The NAS keeps a connection to the relay, and your devices that do not find it at home connect to it through there. A NAS that has an address too states both, such as `device address home.example.org:53300 https://relay.example.org`, and your devices try both at once. The journal says when the service reached the relay, and when it could not for 30 seconds, with why if it knows.
+
+The relay passes on what your devices send, sealed between them, and cannot read it. It learns the IP addresses of your devices and of the NAS, which of them talk to each other, when and how much. Choose one that you run, or whose operator you trust with that. Every member of a space that the NAS holds sees the relay too.
+
+Pairing a device, and joining a space by an invitation's code, still need the home network.
 
 ## Stop or update it
 

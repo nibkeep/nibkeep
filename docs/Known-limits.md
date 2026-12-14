@@ -22,7 +22,7 @@ Each of these is one piece of work that closes several limits:
 - **Accounts that say more,** sent as changes since the last one and telling originals from checkouts: every replica keeping every other's whole account, and removers that wait for another disk's proof.
 - **Checks recorded once per replica, in a file of their own:** shared blobs read once per space, and checks that write to each space's log.
 - **A burst that commits by itself after a moment of no use:** bursts left open by idle programs, and perhaps the Windows failures of `several.rs`.
-- **Relays,** in phase 8: the limits under [Relays](#relays), and most of [what a device knows of the others](#what-a-device-knows-of-the-others).
+- **Relays that keep what they pass on,** in phase 8, for devices that are never online at once: most of the limits under [Relays](#relays), and most of [what a device knows of the others](#what-a-device-knows-of-the-others).
 
 ## 1. Systems, devices and libraries
 
@@ -113,7 +113,7 @@ Devices write apart, each trusts the others it was paired with, and no server or
 
 ### What a device knows of the others
 
-A device knows of the others what its last syncs told it. Syncing more often, as syncing from login does, and relays later, narrow these.
+A device knows of the others what its last syncs told it. Syncing more often, as syncing from login and relays do, and relays that keep what they pass on later, narrow these.
 
 - **An account counts what a replica held at its last sync,** and a mark shows elsewhere only after two syncs ([where the copies are](Technical-design.md#96-where-the-copies-are)).
 - **A device that a revoked device added stays in the spaces shared with others** until each of the person's other remaining replicas, another app's on the same computer too, has synced since the revocation, as any of them may have paired it ([technical design](Technical-design.md#11-revocation-and-new-keys)). One that never syncs again keeps it there. *Mitigation:* revoke what is no longer used.
@@ -256,10 +256,13 @@ The holder of the sync role refuses strangers before it opens the library, and b
 
 ### Relays
 
-Relays, in phase 8, let devices that never meet on one network sync. Until then:
+Relays, in phase 8, let devices that never meet on one network sync. A device states a relay beside its addresses, through which the others reach it, as a NAS in a home without a public address does ([finding replicas](Technical-design.md#102-finding-replicas)). What is left:
 
-- **Two devices sync only on one network, or where one states an address that the other reaches,** such as a computer at home whose router forwards its port ([finding replicas](Technical-design.md#102-finding-replicas)). A home without a public address has none. Pairing and an invitation's code work only on one network.
-- **A device that is off, at the addresses it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
+- **Two devices sync only when both are online: on one network, at an address that one states and the other reaches, or through the relay that one states.** A relay passes packets on and keeps nothing for a device that is off. *Mitigation:* relays that keep what they pass on.
+- **Pairing and an invitation's code work only on one network.**
+- **A device's relay is the one that its own statement names, on each device:** nothing gives one to a device by itself, such as the relay of the person's other devices, or a nearer one by speed.
+- **A relay that is not reached is told only after 30 seconds, and often without why:** iroh gives no error for a relay whose certificate is not trusted, or that shares no key exchange with the device, so `nibsync --service` says it got no answer that the device trusts. *Mitigation:* the errors of iroh's probes of the relay, which it does not expose yet.
+- **A device that is off, at the addresses or the relay that it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
 - **The MCP server of an AI agent connects to devices at their addresses only when the agent asks it to sync, and as it ends,** not in the syncs before its tools, which may not hold a tool up. *Mitigation:* those syncs on a thread of their own.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
 - **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.

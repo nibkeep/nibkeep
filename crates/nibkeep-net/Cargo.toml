@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "nibkeep-net"
-description = "Connections between NibKeep replicas on the home network, through iroh"
+description = "Connections between NibKeep replicas, on the home network and through relays, with iroh"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,13 +11,25 @@ readme.workspace = true
 keywords.workspace = true
 publish.workspace = true
 
+[features]
+# A relay in this process, with a certificate for localhost that it makes itself, for the
+# tests of this crate and of others: never in a build that people use.
+testing = ["dep:iroh-relay", "dep:rcgen"]
+
 [dependencies]
 nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }
 iroh = { workspace = true }
+iroh-relay = { workspace = true, optional = true }
 netdev = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+# This crate with its relay for tests.
+nibkeep-net = { path = ".", features = ["testing"] }
 
 [[test]]
 name = "tests"

@@ -6773,6 +6773,7 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"device": replica.device.map(|device| device.to_string()),
 		"device_name": replica.device_name,
 		"addresses": addresses_json(&replica.addresses),
+		"relay": relay_json(&replica.addresses),
 		"this": replica.this,
 		"revoked": replica.revoked,
 		"may_revoke_back": replica.may_revoke_back,
@@ -7002,7 +7003,10 @@ pub(crate) fn replicas(
 			notes.push("away from home".to_owned());
 		}
 		if !replica.addresses.is_empty() {
-			notes.push(format!("reached at {}", addresses_text(&replica.addresses)));
+			notes.push(format!(
+				"reached {}",
+				reached_text(&replica.addresses, true)
+			));
 		}
 		if replica.may_revoke_back {
 			notes.push("revoked, could revoke back: see nib device revoke".to_owned());
@@ -7057,14 +7061,21 @@ pub(crate) fn replicas(
 	Ok(())
 }
 
-/// Prints where this device is reached over the Internet, as it states it.
+/// Prints where this device is reached over the Internet, as it states it: its addresses
+/// and its relay.
 pub(crate) fn addresses(
-	addresses: &[nibkeep_node::Address],
+	addresses: &nibkeep_node::Addresses,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		return print_json(&json!({ "addresses": addresses_json(addresses) }), output);
+		return print_json(
+			&json!({
+				"addresses": addresses_json(addresses),
+				"relay": relay_json(addresses),
+			}),
+			output,
+		);
 	}
 	if addresses.is_empty() {
 		writeln!(
@@ -7074,28 +7085,52 @@ pub(crate) fn addresses(
 	} else {
 		writeln!(
 			output,
-			"Devices that do not find this device on their network reach it at {}.",
-			addresses_text(addresses)
+			"Devices that do not find this device on their network reach it {}.",
+			reached_text(addresses, false)
 		)?;
 	}
 	Ok(())
 }
 
-/// Addresses for people, separated by commas.
-fn addresses_text(addresses: &[nibkeep_node::Address]) -> String {
-	addresses
+/// Where a device is reached, for people: at its addresses, separated by commas, and
+/// through its relay. The list of devices says it shorter, within its parentheses.
+fn reached_text(addresses: &nibkeep_node::Addresses, in_list: bool) -> String {
+	let at = addresses
+		.direct
 		.iter()
 		.map(ToString::to_string)
 		.collect::<Vec<_>>()
-		.join(", ")
+		.join(", ");
+	let Some(relay) = &addresses.relay else {
+		return format!("at {at}");
+	};
+	let through = if in_list {
+		format!("through {relay}")
+	} else {
+		format!("through the relay {relay}")
+	};
+	match (at.is_empty(), in_list) {
+		(true, _) => through,
+		(false, true) => format!("at {at} and {through}"),
+		(false, false) => format!("at {at}, and {through}"),
+	}
 }
 
 /// Addresses in JSON: an array of their entries, `host:port`.
-fn addresses_json(addresses: &[nibkeep_node::Address]) -> serde_json::Value {
+fn addresses_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
 	addresses
+		.direct
 		.iter()
 		.map(|address| serde_json::Value::String(address.to_string()))
 		.collect()
+}
+
+/// A relay in JSON: its entry, `https://host` or `https://host:port`, or null.
+fn relay_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
+	addresses
+		.relay
+		.as_ref()
+		.map_or(serde_json::Value::Null, |relay| relay.to_string().into())
 }
 
 /// What the list of devices says of one that holds the secrets apart from this one, `own`:
@@ -7236,6 +7271,26 @@ pub(crate) fn held(
 		}
 		nibkeep_node::Held::Lent => progress(
 			"Another program adds a device; syncing goes on once it is done.",
+			json,
+			output,
+		),
+		nibkeep_node::Held::Relay {
+			relay,
+			reached: Ok(()),
+		} => progress(
+			&format!(
+				"Reached the relay {relay}: devices that do not find this one reach it through there."
+			),
+			json,
+			output,
+		),
+		nibkeep_node::Held::Relay {
+			relay,
+			reached: Err(why),
+		} => progress(
+			&format!(
+				"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
+			),
 			json,
 			output,
 		),

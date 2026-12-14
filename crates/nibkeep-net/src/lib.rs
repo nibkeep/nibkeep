@@ -1,16 +1,24 @@
-//! Connections between NibKeep replicas on the home network: iroh's QUIC with TLS, whose
-//! only key exchange is the post-quantum hybrid X25519MLKEM768, no relays and nothing
-//! published to DNS, and replicas found by mDNS on the interfaces of home
-//! networks alone, which announces an endpoint's key and addresses and no names. The API
-//! blocks, so that the engine stays synchronous: a [`Network`] runs its own Tokio runtime,
-//! and a [`Connection`] carries the messages of `nibkeep-sync` as its [`Transport`].
+//! Connections between NibKeep replicas: iroh's QUIC with TLS, whose only key exchange is the
+//! post-quantum hybrid X25519MLKEM768, and nothing published to DNS. Replicas find each other
+//! by mDNS on the interfaces of home networks alone, which announces an endpoint's key and
+//! addresses and no names; further away, at the addresses that they state, and through the
+//! relays that they state, which forward what QUIC sends sealed. The API blocks, so that the
+//! engine stays synchronous: a [`Network`] runs its own Tokio runtime, and a [`Connection`]
+//! carries the messages of `nibkeep-sync` as its [`Transport`].
 //!
 //! The connections are specified in `docs/spec/sync.md`, and the reasons for them are in
 //! `docs/Technical-design.md`, section 10.
 
 mod discovery;
+mod relays;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use discovery::home_interfaces;
+pub use relays::{
+	TEST_RELAY_VARIABLE, trust_test_relay, trust_test_relay_from_environment,
+	trust_test_relay_given,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -23,7 +31,7 @@ use iroh::endpoint::{
 	ConnectError, ConnectingError, Connection as Quic, ConnectionError, QuicTransportConfig,
 	RecvStream, SendStream, TransportErrorCode, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
 use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
 use tokio::runtime::Runtime;
 
@@ -113,6 +121,10 @@ pub struct Options {
 	/// Whether it takes connections; one that only connects refuses them at once, so that
 	/// a peer that connects to it learns so, rather than waiting for an answer.
 	pub accept: bool,
+	/// Whether it sends and takes packets over IP itself, as replicas do; without, only
+	/// through relays, so that peers never learn its IP addresses, as tests use to show that
+	/// a relay carries a connection. Discovery needs it.
+	pub direct: bool,
 }
 
 impl Options {
@@ -121,6 +133,7 @@ impl Options {
 		discovery: true,
 		port: Some(DEFAULT_PORT),
 		accept: true,
+		direct: true,
 	};
 
 	/// For tests: no discovery, any free port, taking connections.
@@ -128,6 +141,7 @@ impl Options {
 		discovery: false,
 		port: None,
 		accept: true,
+		direct: true,
 	};
 }
 
@@ -185,6 +199,17 @@ fn refused(error: &ConnectionError) -> bool {
 		if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
 }
 
+/// How an endpoint stands with its home relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayState {
+	/// It is not connected yet, and no try failed.
+	Connecting,
+	/// It is connected, so its peers reach it there.
+	Connected,
+	/// It is not connected, as the last try failed, with why; it tries again.
+	Failed(String),
+}
+
 /// What mDNS found: each endpoint seen on the network, with what it announces.
 pub(crate) type Seen = Arc<Mutex<BTreeMap<[u8; 32], Option<String>>>>;
 
@@ -212,6 +237,8 @@ pub struct Network {
 	/// The endpoints that may call it, whose connections wait for their first message
 	/// beside any number of others.
 	callers: Known,
+	/// Its home relay, as given and as iroh takes it, which it keeps a connection to.
+	home: Mutex<Option<(String, iroh::RelayUrl)>>,
 }
 
 /// How many connections that others opened wait to be taken.
@@ -372,17 +399,34 @@ impl Network {
 			.enable_all()
 			.build()
 			.map_err(start_error)?;
+		if options.discovery && !options.direct {
+			return Err(NetError::Start(
+				"discovery needs an endpoint that connects directly".to_owned(),
+			));
+		}
 		let seen: Seen = Arc::default();
 		let known = MemoryLookup::new();
 		let endpoint = runtime.block_on(async {
+			// No relay of its own until it is given one; a peer's relay it reaches all the
+			// same, and its certificate chains to the public roots, or to a test relay's.
 			let builder = || {
-				Endpoint::builder(presets::Minimal)
+				let builder = Endpoint::builder(presets::Minimal)
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()])
 					.address_lookup(known.clone())
 					.transport_config(one_stream())
+					.relay_mode(RelayMode::Custom(RelayMap::empty()))
+					.ca_tls_config(relays::roots());
+				if options.direct {
+					builder
+				} else {
+					builder.clear_ip_transports()
+				}
 			};
+			if !options.direct {
+				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
+			}
 			let Some(first) = options.port else {
 				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
 			};
@@ -437,7 +481,93 @@ impl Network {
 			port,
 			port_refused,
 			callers: known_endpoints,
+			home: Mutex::new(None),
 		})
+	}
+
+	/// Takes `relay` as its home relay, in place of any other, or none: it keeps a connection
+	/// to it, through which its peers reach it. `relay` is `https://` and a host, with a port
+	/// after a colon where it is not 443.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `relay` does not read as a relay.
+	pub fn set_relay(&self, relay: Option<&str>) -> Result<(), NetError> {
+		let relay = relay
+			.map(|text| relays::parse(text).map(|url| (text.to_owned(), url)))
+			.transpose()?;
+		let mut home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+		if home.as_ref().map(|(text, _)| text) == relay.as_ref().map(|(text, _)| text) {
+			return Ok(());
+		}
+		self.runtime.block_on(async {
+			if let Some((_, old)) = home.as_ref() {
+				self.endpoint.remove_relay(old).await;
+			}
+			if let Some((_, url)) = &relay {
+				self.endpoint
+					.insert_relay(url.clone(), Arc::new(relays::config(url)))
+					.await;
+			}
+		});
+		*home = relay;
+		Ok(())
+	}
+
+	/// Its home relay, as it was given, if it has one.
+	#[must_use]
+	pub fn relay(&self) -> Option<String> {
+		self.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.as_ref()
+			.map(|(text, _)| text.clone())
+	}
+
+	/// Its home relay, as it was given, and how the endpoint stands with it, if it has one.
+	#[must_use]
+	pub fn relay_state(&self) -> Option<(String, RelayState)> {
+		use iroh::Watcher as _;
+		let (text, url) = self
+			.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone()?;
+		let statuses = self.endpoint.home_relay_status().get();
+		let status = statuses.iter().find(|status| *status.url() == url);
+		let state = match status {
+			Some(status) if status.is_connected() => RelayState::Connected,
+			Some(status) => status.last_error().map_or(RelayState::Connecting, |error| {
+				RelayState::Failed(error.to_string())
+			}),
+			// iroh takes a relay as its home once it has measured it: one that does not
+			// answer is never taken.
+			None => RelayState::Connecting,
+		};
+		Some((text, state))
+	}
+
+	/// Waits up to `timeout` until the endpoint is connected to its home relay.
+	///
+	/// # Errors
+	///
+	/// Returns why it is not, as the last try to reach the relay failed, if it is not by
+	/// then, or has no relay.
+	pub fn wait_for_relay(&self, timeout: Duration) -> Result<(), String> {
+		let started = Instant::now();
+		loop {
+			match self.relay_state() {
+				None => return Err("it has no relay".to_owned()),
+				Some((_, RelayState::Connected)) => return Ok(()),
+				Some((_, state)) if started.elapsed() >= timeout => {
+					return Err(match state {
+						RelayState::Failed(why) => why,
+						_ => "the relay did not answer in time".to_owned(),
+					});
+				}
+				Some(_) => std::thread::sleep(LOOK_EVERY),
+			}
+		}
 	}
 
 	/// Tells the endpoint which others it knows, such as those of the replicas that its
@@ -607,8 +737,31 @@ impl Network {
 		protocol: Protocol,
 		timeout: Duration,
 	) -> Result<Connection, NetError> {
+		self.connect_through(peer, addresses, None, protocol, timeout)
+	}
+
+	/// Connects to an endpoint at these addresses and through its relay, `https://` and a
+	/// host, all at once: the relay forwards what QUIC sends, sealed, and iroh makes the
+	/// connection direct where it can.
+	///
+	/// # Errors
+	///
+	/// As [`Network::connect`], and an error if `relay` does not read as a relay.
+	pub fn connect_through(
+		&self,
+		peer: [u8; 32],
+		addresses: &[SocketAddr],
+		relay: Option<&str>,
+		protocol: Protocol,
+		timeout: Duration,
+	) -> Result<Connection, NetError> {
 		let id = EndpointId::from_bytes(&peer).map_err(connect_error)?;
-		let addresses = addresses.iter().copied().map(TransportAddr::Ip);
+		let relay = relay.map(relays::parse).transpose()?;
+		let addresses = addresses
+			.iter()
+			.copied()
+			.map(TransportAddr::Ip)
+			.chain(relay.map(TransportAddr::Relay));
 		self.connect_to(EndpointAddr::from_parts(id, addresses), protocol, timeout)
 	}
 

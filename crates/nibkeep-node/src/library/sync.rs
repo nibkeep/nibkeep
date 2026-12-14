@@ -56,8 +56,9 @@ pub struct Replica {
 	pub device_name: Option<String>,
 	/// Its endpoint ID, which the others connect to, if it has one.
 	pub endpoint: Option<[u8; 32]>,
-	/// Where it is reached over the Internet, as its own keys state it, if anywhere.
-	pub addresses: Vec<super::addresses::Address>,
+	/// Where it is reached over the Internet, its addresses and its relay, as its own keys
+	/// state them, if anywhere.
+	pub addresses: super::addresses::Addresses,
 	/// Its verifying key.
 	pub signing: Option<VerifyingKey>,
 	/// Whether it is this replica.
@@ -114,7 +115,7 @@ impl Replica {
 			device: None,
 			device_name: replica.device.clone(),
 			endpoint: replica.endpoint,
-			addresses: Vec::new(),
+			addresses: super::addresses::Addresses::default(),
 			signing: Some(replica.signing.clone()),
 			this: false,
 			revoked: replica.revoked,

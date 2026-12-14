@@ -190,6 +190,7 @@ fn wait_for_device(
 				discovery: true,
 				port: Some(DEFAULT_PORT),
 				accept: true,
+				direct: true,
 			})?;
 			(borrowed, network)
 		};

@@ -161,6 +161,88 @@ fn this_device_cannot_be_revoked_from_itself() {
 }
 
 #[test]
+fn a_device_states_its_addresses_and_a_relay() {
+	let mut test = library("addresses stated");
+	assert_eq!(
+		test.nib(&["device", "address"]).expect("says"),
+		"This device states no address: other devices reach it on their network alone.\n"
+	);
+	assert_eq!(
+		test.nib(&[
+			"device",
+			"address",
+			"nas.example.org:53300",
+			"https://relay.example.org:8443"
+		])
+		.expect("states"),
+		"Devices that do not find this device on their network reach it at \
+		 nas.example.org:53300, and through the relay https://relay.example.org:8443.\n"
+	);
+	let json = test.json(&["device", "address"]);
+	assert_eq!(
+		json,
+		serde_json::json!({
+			"addresses": ["nas.example.org:53300"],
+			"relay": "https://relay.example.org:8443",
+		})
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.ends_with(
+			"  nib on laptop (this one; reached at nas.example.org:53300 and through \
+			 https://relay.example.org:8443)\n"
+		),
+		"{listed}"
+	);
+	let json = test.json(&["device", "list"]);
+	assert_eq!(
+		(&json[0]["addresses"], &json[0]["relay"]),
+		(
+			&serde_json::json!(["nas.example.org:53300"]),
+			&"https://relay.example.org:8443".into()
+		)
+	);
+	// A relay alone, at HTTPS's own port, which goes unsaid.
+	assert_eq!(
+		test.nib(&["device", "address", "https://relay.example.org:443"])
+			.expect("states"),
+		"Devices that do not find this device on their network reach it through the relay \
+		 https://relay.example.org.\n"
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.ends_with("  nib on laptop (this one; reached through https://relay.example.org)\n"),
+		"{listed}"
+	);
+	// One relay at most, and only https:// with a host.
+	let two = test.nib(&[
+		"device",
+		"address",
+		"https://relay.example.org",
+		"https://other.example.org",
+	]);
+	assert_eq!(
+		two.err().map(|error| error.to_string()).as_deref(),
+		Some("a device states at most 4 addresses and one relay")
+	);
+	for wrong in ["http://relay.example.org", "https://relay.example.org/path"] {
+		let refused = test.nib(&["device", "address", wrong]);
+		assert!(
+			matches!(refused, Err(CliError::NotAnAddress(_))),
+			"{wrong}: {refused:?}"
+		);
+	}
+	assert_eq!(
+		test.json(&["device", "address"])["relay"],
+		"https://relay.example.org"
+	);
+	assert_eq!(
+		test.json(&["device", "address", "--clear"]),
+		serde_json::json!({ "addresses": [], "relay": null })
+	);
+}
+
+#[test]
 fn nothing_is_set_aside_in_a_new_library() {
 	let mut test = library("nothing set aside");
 	assert_eq!(
@@ -217,6 +299,7 @@ fn hold(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.map(|(endpoint, port)| {

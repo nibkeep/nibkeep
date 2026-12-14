@@ -34,6 +34,12 @@ Run them when a change touches `nib`, syncing or storage. A test compares what `
 
 Each test's folders stay in `target/tmp`, under `end to end, NAME`, until it runs again. Beside them, `commands.sh` lists what the test ran, in order, with how long each command took, as a shell function for each device that sets its environment: a failing test can be read there, or run again by hand. Each command runs without a terminal, unless the test asks for one: on Unix in a session of its own, where a command that asks for a passphrase fails at once, and on Windows in a console that nobody sees, where it waits until its three minutes are up. `Device::start_at_terminal` gives a command a terminal of its own, where the test answers what `nib` asks, such as the secrets' passphrase, with `Running::answer_unseen` and `Running::answer`. A test can also write to a command's standard input, with `Device::start_with_input`, as an AI agent's client does to `nib mcp`, and interrupt it as Ctrl-C does, with `Running::interrupt`, on Windows only at a terminal.
 
+## Relays in tests
+
+Tests that sync through a relay run one in their own process: `nibkeep_net::testing::TestRelay`, behind the crate's feature `testing`, starts iroh's relay server on 127.0.0.1, with a certificate for `localhost` that signs itself, and its TLS as `nibrelay`'s ([technical design](Technical-design.md#102-finding-replicas)). A replica trusts a relay's certificate only where it chains to the public roots that iroh embeds, so `TestRelay::start` also tells every endpoint that the process starts after it to trust that certificate, through `nibkeep_net::trust_test_relay`. Endpoints with `Options::direct` false send and take packets only through relays, so a test of two of them proves that they synced through the relay.
+
+A `nib` or `nibsync` built with debug assertions, as `cargo build` makes them, trusts one more relay where `NIBKEEP_TEST_RELAY` names it: the relay, a space, and the file of its certificate, in PEM or DER, such as `NIBKEEP_TEST_RELAY="https://localhost:8443 target/relay.pem"`. It asks that relay for no address by QUIC. A release build ignores the variable, so nothing leads a program that people use to trust another certificate; the profile `checked` has debug assertions, and honours it.
+
 ## On other devices
 
 Windows shows no prompt for the administrator's consent to a program that a scheduled task started, so `nib sync --at-login on` there asks for the firewall's rule in vain; try it from a terminal in the person's session.

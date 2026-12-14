@@ -149,6 +149,7 @@ fn join_with(
 		discovery: true,
 		port: None,
 		accept: false,
+		direct: true,
 	})?;
 	let joined = nibkeep_node::join_space(
 		library,

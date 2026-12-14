@@ -1,0 +1,253 @@
+//! Endpoints that reach each other through a relay: iroh's relay server in this process, on
+//! 127.0.0.1, with a certificate of its own for `localhost` that the endpoints trust as tests
+//! do. The endpoints here send nothing over IP themselves, so all they send goes through it.
+
+use std::time::Duration;
+
+use nibkeep_net::testing::TestRelay;
+use nibkeep_net::{NetError, Network, Options, Protocol};
+use nibkeep_sync::Transport;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// An endpoint that sends and takes packets only through relays.
+const RELAYED: Options = Options {
+	direct: false,
+	..Options::LOCAL
+};
+
+/// Sends a message each way over a connection from `client` to `server`, which `connect`
+/// opens, and checks that both sides are bound alike.
+fn exchange(
+	server: &Network,
+	client: &Network,
+	connect: impl FnOnce() -> Result<nibkeep_net::Connection, NetError>,
+) {
+	std::thread::scope(|scope| {
+		let accepted = scope.spawn(|| {
+			let mut connection = server
+				.accept(Some(TIMEOUT))
+				.expect("accepts")
+				.expect("a connection");
+			assert_eq!(connection.peer(), client.endpoint());
+			assert_eq!(connection.receive().expect("a message"), b"hello");
+			connection.send(b"goodbye").expect("sends");
+			let binding = connection.binding();
+			connection.close();
+			binding
+		});
+		let mut connection = connect().expect("connects");
+		assert_eq!(connection.peer(), server.endpoint());
+		connection.send(b"hello").expect("sends");
+		assert_eq!(connection.receive().expect("an answer"), b"goodbye");
+		let binding = connection.binding();
+		connection.close();
+		assert_eq!(binding, accepted.join().expect("the server ran"));
+	});
+}
+
+#[test]
+fn an_endpoint_is_reached_through_its_relay_alone() {
+	let relay = TestRelay::start();
+	let server = Network::start(&[21; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	assert_eq!(server.relay().as_deref(), Some(relay.url()));
+	assert!(server.local_addresses().is_empty(), "no socket of its own");
+	// The client has no relay of its own, and knows no address of the server's.
+	let client = Network::start(&[22; 32], RELAYED).expect("starts");
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&[],
+			Some(relay.url()),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+}
+
+#[test]
+fn an_endpoint_follows_a_change_of_its_relay() {
+	let (first, second) = (TestRelay::start(), TestRelay::start());
+	let server = Network::start(&[23; 32], RELAYED).expect("starts");
+	let client = Network::start(&[24; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(first.url()))
+		.expect("takes the relay");
+	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&[],
+			Some(first.url()),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+	server
+		.set_relay(Some(second.url()))
+		.expect("takes the other");
+	server.wait_for_relay(TIMEOUT).expect("reaches the other");
+	assert_eq!(server.relay().as_deref(), Some(second.url()));
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&[],
+			Some(second.url()),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+	// iroh lets go of the first once it has been idle for a minute.
+	server.set_relay(None).expect("takes none");
+	assert_eq!(server.relay(), None);
+}
+
+#[test]
+fn an_endpoint_with_addresses_is_reached_through_its_relay_too() {
+	let relay = TestRelay::start();
+	let server = Network::start(&[26; 32], Options::LOCAL).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	let client = Network::start(&[27; 32], Options::LOCAL).expect("starts");
+	// An address where nothing answers, and the relay.
+	let nowhere = "127.0.0.1:9".parse().expect("an address");
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&[nowhere],
+			Some(relay.url()),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+}
+
+/// The relay's certificate must chain to a root that the endpoint trusts: the public ones,
+/// and in tests those of the test relays.
+#[test]
+fn a_relay_whose_certificate_is_not_trusted_is_not_reached() {
+	let relay = TestRelay::untrusted();
+	let server = Network::start(&[28; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	let error = server
+		.wait_for_relay(Duration::from_secs(8))
+		.expect_err("never reaches it");
+	assert_ne!(error, "");
+}
+
+/// A program that people use trusts a test relay only where a build with debug assertions is
+/// asked to, by the relay and its certificate's file, as `nib` takes them from
+/// `NIBKEEP_TEST_RELAY`; with no QUIC address discovery, which the HTTPS probes do without.
+#[test]
+fn a_test_relay_is_trusted_as_given_with_its_certificate_file() {
+	let relay = TestRelay::untrusted();
+	let folder = std::env::temp_dir().join(format!("nibkeep-test-relay-{}", std::process::id()));
+	std::fs::create_dir_all(&folder).expect("makes a folder");
+	let file = folder.join("relay certificate.der");
+	std::fs::write(&file, relay.certificate()).expect("writes");
+	for wrong in [
+		String::new(),
+		relay.url().to_owned(),
+		format!("{} {}", relay.url(), folder.join("none").display()),
+		format!("http://localhost {}", file.display()),
+	] {
+		assert!(
+			nibkeep_net::trust_test_relay_given(&wrong).is_err(),
+			"{wrong}"
+		);
+	}
+	nibkeep_net::trust_test_relay_given(&format!("{} {}", relay.url(), file.display()))
+		.expect("trusts it");
+	std::fs::remove_dir_all(&folder).expect("removes");
+	let server = Network::start(&[29; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	server.wait_for_relay(TIMEOUT).expect("reaches it");
+	let client = Network::start(&[30; 32], RELAYED).expect("starts");
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&[],
+			Some(relay.url()),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+}
+
+/// A relay whose TLS offers only classical key exchanges, as `iroh-relay`'s own program does,
+/// shares no key exchange with a replica, which offers X25519MLKEM768 alone.
+#[test]
+fn a_relay_without_the_hybrid_key_exchange_is_not_reached() {
+	let relay = TestRelay::classical();
+	let server = Network::start(&[29; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	assert!(server.wait_for_relay(Duration::from_secs(8)).is_err());
+}
+
+/// A relay that refuses an endpoint forwards nothing for it.
+#[test]
+fn a_relay_that_refuses_the_caller_does_not_reach_the_peer() {
+	let client = Network::start(&[31; 32], RELAYED).expect("starts");
+	let relay = TestRelay::refusing(client.endpoint());
+	let server = Network::start(&[30; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	assert!(
+		client
+			.connect_through(
+				server.endpoint(),
+				&[],
+				Some(relay.url()),
+				Protocol::Sync,
+				Duration::from_secs(5),
+			)
+			.is_err()
+	);
+}
+
+#[test]
+fn a_relay_is_https_with_a_host_and_nothing_else() {
+	let network = Network::start(&[32; 32], RELAYED).expect("starts");
+	for wrong in [
+		"http://relay.example.org",
+		"relay.example.org",
+		"https://",
+		"https://relay.example.org/path",
+		"https://relay.example.org/?query",
+		"https://user@relay.example.org",
+		"https://relay.example.org#part",
+	] {
+		assert!(network.set_relay(Some(wrong)).is_err(), "{wrong}");
+	}
+	assert_eq!(network.relay(), None);
+	network
+		.set_relay(Some("https://relay.example.org:8443"))
+		.expect("a relay");
+}
+
+/// Without direct connections, an endpoint has no socket of its own to announce.
+#[test]
+fn discovery_needs_direct_connections() {
+	let started = Network::start(
+		&[33; 32],
+		Options {
+			discovery: true,
+			..RELAYED
+		},
+	);
+	assert!(matches!(started, Err(NetError::Start(_))));
+}

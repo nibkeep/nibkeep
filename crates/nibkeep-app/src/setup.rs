@@ -569,6 +569,7 @@ fn join_into(
 		discovery: true,
 		port: None,
 		accept: false,
+		direct: true,
 	})?;
 	let now = clock();
 	let joined = nibkeep_node::join(

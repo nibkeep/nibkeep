@@ -270,6 +270,7 @@ fn hold(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: vec![(
 			other.0,

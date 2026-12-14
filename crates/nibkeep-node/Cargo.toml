@@ -63,6 +63,8 @@ sysinfo = { workspace = true }
 winreg = { workspace = true }
 
 [dev-dependencies]
+# With its relay for tests.
+nibkeep-net = { workspace = true, features = ["testing"] }
 nibkeep-testkit = { workspace = true }
 nibkeep-thumbnails = { workspace = true }
 # Pictures with pixels, for the tests of thumbnails.

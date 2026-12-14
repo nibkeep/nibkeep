@@ -12,21 +12,26 @@ use crate::common::holders::{
 use crate::common::{invite_member, now, sync_in_memory, today, user_library};
 use nibkeep_model::{Value, fields};
 use nibkeep_net::{Network, Options};
-use nibkeep_node::{Address, Closed, Edit, Library, MemberRole, NodeError, sync_with_others};
+use nibkeep_node::{
+	Address, Addresses, Closed, Edit, Library, MemberRole, NodeError, sync_with_others,
+};
 use nibkeep_testkit::TestRng;
 
 /// The NAS of [`Devices`], which states the addresses.
 const NAS: usize = 0;
 
-fn addresses(entries: &[&str]) -> Vec<Address> {
-	entries
-		.iter()
-		.map(|entry| entry.parse().expect(entry))
-		.collect()
+fn addresses(entries: &[&str]) -> Addresses {
+	Addresses {
+		direct: entries
+			.iter()
+			.map(|entry| entry.parse::<Address>().expect(entry))
+			.collect(),
+		relay: None,
+	}
 }
 
 /// The addresses that a library reads of its one peer.
-fn of_the_peer(library: &Library) -> Vec<Address> {
+fn of_the_peer(library: &Library) -> Addresses {
 	let peers = library.peers().expect("lists");
 	assert_eq!(peers.len(), 1, "{peers:?}");
 	peers[0].addresses.clone()
@@ -45,7 +50,10 @@ fn a_device_states_its_addresses_and_its_other_devices_read_them() {
 	let mut devices = Devices::new("addresses stated", true);
 	let laptop = devices.pair("laptop", None);
 	devices.sync(NAS, laptop);
-	assert_eq!(of_the_peer(&devices.libraries[laptop]), []);
+	assert_eq!(
+		of_the_peer(&devices.libraries[laptop]),
+		Addresses::default()
+	);
 
 	let stated = addresses(&["nas.example.org:53300", "[2001:db8::7]:53300"]);
 	let at = devices.tick();
@@ -75,12 +83,18 @@ fn a_device_states_its_addresses_and_its_other_devices_read_them() {
 	// Taken away, they are gone everywhere.
 	let at = devices.tick();
 	let cleared = devices.libraries[NAS]
-		.state_addresses(&[], at, &mut devices.rng)
+		.state_addresses(&Addresses::default(), at, &mut devices.rng)
 		.expect("takes them away");
 	assert_eq!(cleared, 1);
 	devices.sync(NAS, laptop);
-	assert_eq!(devices.libraries[NAS].own_addresses().expect("reads"), []);
-	assert_eq!(of_the_peer(&devices.libraries[laptop]), []);
+	assert_eq!(
+		devices.libraries[NAS].own_addresses().expect("reads"),
+		Addresses::default()
+	);
+	assert_eq!(
+		of_the_peer(&devices.libraries[laptop]),
+		Addresses::default()
+	);
 }
 
 #[test]
@@ -114,8 +128,14 @@ fn addresses_that_another_device_states_for_it_count_for_nobody() {
 		)
 		.expect("writes");
 	devices.sync(NAS, laptop);
-	assert_eq!(of_the_peer(&devices.libraries[laptop]), []);
-	assert_eq!(devices.libraries[NAS].own_addresses().expect("reads"), []);
+	assert_eq!(
+		of_the_peer(&devices.libraries[laptop]),
+		Addresses::default()
+	);
+	assert_eq!(
+		devices.libraries[NAS].own_addresses().expect("reads"),
+		Addresses::default()
+	);
 
 	// What the NAS states replaces it, and counts.
 	let stated = addresses(&["203.0.113.7:53300"]);
@@ -179,13 +199,19 @@ fn addresses_that_another_device_writes_over_are_stated_again_from_another_space
 	let at = devices.tick();
 	assert_eq!(
 		devices.libraries[NAS]
-			.state_addresses(&[], at, &mut devices.rng)
+			.state_addresses(&Addresses::default(), at, &mut devices.rng)
 			.expect("takes them away"),
 		2
 	);
 	devices.sync(NAS, laptop);
-	assert_eq!(of_the_peer(&devices.libraries[laptop]), []);
-	assert_eq!(devices.libraries[NAS].own_addresses().expect("reads"), []);
+	assert_eq!(
+		of_the_peer(&devices.libraries[laptop]),
+		Addresses::default()
+	);
+	assert_eq!(
+		devices.libraries[NAS].own_addresses().expect("reads"),
+		Addresses::default()
+	);
 }
 
 #[test]
@@ -310,6 +336,7 @@ fn an_address_where_another_endpoint_answers_is_not_reached() {
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 	)
 	.expect("starts");

@@ -32,7 +32,9 @@ pub use error::NodeError;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
 };
-pub use library::addresses::{Address, MOST_ADDRESSES, NotAnAddress, addresses_in};
+pub use library::addresses::{
+	Address, Addresses, Entry, MOST_ADDRESSES, NotAnAddress, Relay, addresses_in,
+};
 pub use library::approvals::PluginApproval;
 pub use library::backups::{
 	AddedBackup, Backup, BackupEdit, BackupMoved, BackupState, BackupUpdate, NewBackup,
@@ -132,6 +134,7 @@ pub use nibkeep_governance::{NotACode, PairingCode};
 pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unlocker};
 pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
+	TEST_RELAY_VARIABLE, trust_test_relay_from_environment,
 };
 pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

@@ -55,6 +55,7 @@ pub fn serve() -> Result<Json, Failure> {
 			discovery: true,
 			port: Some(DEFAULT_PORT),
 			accept: true,
+			direct: true,
 		},
 	);
 	// Without the secrets, which syncing never needs.
