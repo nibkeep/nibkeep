@@ -297,6 +297,13 @@ podman run -d --name nibsync --network host -v nibkeep:/data --restart unless-st
   ghcr.io/nibkeep/nibsync:X.Y.Z
 ```
 
+For devices away from home to reach it, forward its UDP port on your router to the host, and state the address there, as [on a NAS](NAS.md#reach-it-from-away):
+
+```sh
+podman run --rm -v nibkeep:/data --entrypoint nib \
+  ghcr.io/nibkeep/nibsync:X.Y.Z device address home.example.org:53300
+```
+
 To build the image yourself, put the static builds in `target/image/amd64` and `target/image/arm64`, then:
 
 ```sh
