@@ -9,7 +9,6 @@
 //! `docs/Technical-design.md`, section 10.
 
 mod discovery;
-mod kx;
 
 pub use discovery::home_interfaces;
 
@@ -378,7 +377,7 @@ impl Network {
 		let endpoint = runtime.block_on(async {
 			let builder = || {
 				Endpoint::builder(presets::Minimal)
-					.crypto_provider(kx::provider())
+					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()])
 					.address_lookup(known.clone())

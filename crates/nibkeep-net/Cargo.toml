@@ -13,17 +13,11 @@ publish.workspace = true
 
 [dependencies]
 nibkeep-sync = { workspace = true }
-getrandom = { workspace = true }
+nibkeep-tls = { workspace = true }
 iroh = { workspace = true }
-ml-kem = { workspace = true }
 netdev = { workspace = true }
-rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-zeroize = { workspace = true }
-
-[dev-dependencies]
-x25519-dalek = { workspace = true }
 
 [[test]]
 name = "tests"

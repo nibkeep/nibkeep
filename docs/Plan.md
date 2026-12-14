@@ -46,6 +46,7 @@
 | `nibkeep-generate` | Tests | The library generator behind the compatibility fixtures and the benchmarks, and `nibkeep-bench` | Yes |
 | `nibkeep-sync` | Sync | Set reconciliation, blob transfer and proofs that a replica holds a copy, as a state machine without I/O. The planner and the removal of copies are in `nibkeep-node` | No |
 | `nibkeep-net` | Transports | Connections through iroh, and discovery on the home network that announces no names; relays and bundles on a USB drive later | Yes |
+| `nibkeep-tls` | Transports | TLS's post-quantum key exchange, X25519MLKEM768, as a crypto provider of ring's for rustls, which replicas and relays use; it holds no key of NibKeep's own | No |
 | `nibkeep-bonjour` | Transports | Apple's DNS-SD, by which replicas find each other on macOS and iOS, with `unsafe` code for its C interface | Yes |
 | `nibkeep-passwords` | Domain | Password records: the password generator, one-time codes, clipboard handling; importers and exporters later | Partly |
 | `nibkeep-end-to-end` | Tests | The end-to-end tests of `nib`, which reach it only as a program ([technical design](Technical-design.md#18-end-to-end-tests)) | – |
@@ -63,7 +64,7 @@ Crates without I/O are plain, synchronous Rust. They are the easiest to test and
 Arrows point from a crate to the crates it uses. Left out of the diagram:
 
 - `nibkeep-testkit`, which the tests of every crate use, and the tools of the tests and benchmarks, `nibkeep-generate` and `nibkeep-end-to-end`;
-- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
+- the crates that use no other crate of the workspace: `nibkeep-bonjour` and `nibkeep-tls`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
 - `nibkeep`, which gives the engine and the crates whose types its API uses, such as IDs, values and dates, one name.
 
 ```mermaid

@@ -42,6 +42,7 @@ nibkeep-sync = { path = "crates/nibkeep-sync", version = "0.3.0" }
 nibkeep-testkit = { path = "crates/nibkeep-testkit" }
 nibkeep-thumbnails = { path = "crates/nibkeep-thumbnails", version = "0.3.0" }
 nibkeep-time = { path = "crates/nibkeep-time", version = "0.3.0" }
+nibkeep-tls = { path = "crates/nibkeep-tls", version = "0.3.0" }
 
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 # Whether a terminal takes colors, by NO_COLOR and TERM, and Windows' console made to take
