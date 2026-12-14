@@ -17,9 +17,10 @@ pub mod plugins;
 pub mod pointer;
 mod recovery_file;
 mod role;
+pub mod service;
 
 pub use background::{
-	Background, BackgroundOptions, BackgroundState, ask_to_sync, ask_to_sync_each,
+	Background, BackgroundOptions, BackgroundState, Told, ask_to_sync, ask_to_sync_each,
 };
 pub use backup::{
 	BackupDrive, BackupFolder, PickerRules, named_at as backup_named_at,

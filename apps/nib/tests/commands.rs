@@ -173,8 +173,16 @@ fn the_options_of_every_command_are_few() {
 		.filter(|argument| argument.is_global_set() && !argument.is_hide_set())
 		.map(|argument| argument.get_id().as_str())
 		.collect();
-	assert_eq!(global, ["library", "space", "json", "passphrase_file"]);
+	assert_eq!(
+		global,
+		["library", "space", "json", "passphrase_file", "key_file"]
+	);
 	assert!(parsed(&["--timings", "list"]).is_ok());
+	// A key file protects the keys in place of a passphrase typed.
+	assert_eq!(
+		parsed(&["init", "--passphrase", "--key-file", "key"]).expect_err("one or the other"),
+		ErrorKind::ArgumentConflict
+	);
 	assert_eq!(
 		parsed(&["--port", "53400", "list"]).expect_err("no such option there"),
 		ErrorKind::UnknownArgument

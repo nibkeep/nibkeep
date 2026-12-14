@@ -63,6 +63,7 @@ mod role;
 mod scenarios;
 mod secret_files;
 mod secrets;
+mod service;
 mod several;
 mod shared_secrets;
 mod simulation;

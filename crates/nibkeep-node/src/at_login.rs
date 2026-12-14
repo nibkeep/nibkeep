@@ -49,11 +49,11 @@ const LOOKING: Duration = Duration::from_millis(50);
 const VERSION_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a library's thread looks at what its holder does.
-const STEP: Duration = Duration::from_millis(100);
+pub(crate) const STEP: Duration = Duration::from_millis(100);
 
 /// How long a library's thread waits at most before it tries again to serve a library that
 /// it could not.
-const LONGEST_WAIT: Duration = Duration::from_mins(1);
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_mins(1);
 
 /// This computer's folder within NibKeep's folder of state for the person, where the list
 /// and the files beside it are: in `~/.local/state/nibkeep` on Linux (or
@@ -1125,7 +1125,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Waits for `wait`, or less if stopped: whether it was stopped.
-fn pause(wait: Duration, stop: &AtomicBool) -> bool {
+pub(crate) fn pause(wait: Duration, stop: &AtomicBool) -> bool {
 	let paused = Instant::now();
 	while paused.elapsed() < wait {
 		if stop.load(Ordering::SeqCst) {

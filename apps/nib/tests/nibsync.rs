@@ -126,3 +126,190 @@ fn of_two_copies_the_one_the_list_names_runs() {
 	assert!(!service_running(&state).expect("looks"));
 	assert_eq!(ServiceStatus::read(&state).expect("reads"), None);
 }
+
+/// `nibsync --service` with these arguments, kept from the computer's keystore and from
+/// libraries and key files that the environment names, with what it writes to standard
+/// error read as it goes.
+struct Service {
+	child: Child,
+	stderr: std::sync::Arc<std::sync::Mutex<String>>,
+	reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Service {
+	fn start(arguments: &[&str]) -> Self {
+		use std::io::Read;
+		let mut child = Command::new(built())
+			.arg("--service")
+			.args(arguments)
+			.env("NIBKEEP_NO_KEYSTORE", "1")
+			.env("NIBKEEP_NO_LOGIN_ENTRY", "1")
+			.env("NIBKEEP_LIBRARY", "")
+			.env_remove("NIBKEEP_KEY_FILE")
+			.env_remove("NIBKEEP_PORT")
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("starts");
+		let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+		let reader = {
+			let (mut pipe, stderr) = (child.stderr.take().expect("a pipe"), stderr.clone());
+			std::thread::spawn(move || {
+				let mut chunk = [0; 4096];
+				while let Ok(read) = pipe.read(&mut chunk) {
+					if read == 0 {
+						break;
+					}
+					stderr
+						.lock()
+						.expect("not poisoned")
+						.push_str(&String::from_utf8_lossy(&chunk[..read]));
+				}
+			})
+		};
+		Self {
+			child,
+			stderr,
+			reader: Some(reader),
+		}
+	}
+
+	fn stderr(&self) -> String {
+		self.stderr.lock().expect("not poisoned").clone()
+	}
+
+	/// Waits until it ends, and returns its exit code and all it wrote.
+	fn end(mut self) -> (Option<i32>, String) {
+		wait_until("the service ends", || {
+			self.child.try_wait().expect("waits").is_some()
+		});
+		let status = self.child.wait().expect("waits");
+		if let Some(reader) = self.reader.take() {
+			reader.join().expect("read");
+		}
+		(status.code(), self.stderr())
+	}
+}
+
+impl Drop for Service {
+	fn drop(&mut self) {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+	}
+}
+
+/// A key file in the test's folder, as nib init --key-file writes one.
+fn key_file(test: &Test) -> PathBuf {
+	let key = test.here.join("key");
+	nibkeep_testkit::write_private(
+		&key,
+		"4f1c0a5e9b2d7c3e8f6a1b0c9d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e\n",
+	);
+	key
+}
+
+#[test]
+fn the_service_needs_a_library_and_its_key_file() {
+	let test = Test::new("service needs");
+	let key = key_file(&test);
+	let library = test.here.to_str().expect("UTF-8");
+	for arguments in [
+		&[][..],
+		&["--library", library][..],
+		&["--key-file", key.to_str().expect("UTF-8")][..],
+	] {
+		let (code, said) = Service::start(arguments).end();
+		assert_eq!(code, Some(2), "{arguments:?}: {said}");
+		assert_eq!(
+			said,
+			"nibsync: --service needs the library, with --library FOLDER or NIBKEEP_LIBRARY, and its key file, with --key-file FILE or NIBKEEP_KEY_FILE\n"
+		);
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))
+			.expect("lets others read it");
+		let (code, said) = Service::start(&[
+			"--library",
+			library,
+			"--key-file",
+			key.to_str().expect("UTF-8"),
+		])
+		.end();
+		assert_eq!(code, Some(1), "{said}");
+		assert_eq!(
+			said,
+			format!(
+				"nibsync: others can read the key file {}; make it yours alone, such as with chmod 600\n",
+				key.display()
+			)
+		);
+	}
+}
+
+#[test]
+fn the_service_ends_at_once_where_another_program_has_its_port() {
+	let test = Test::new("service port taken");
+	let key = key_file(&test);
+	let taken = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("binds");
+	let port = taken.local_addr().expect("an address").port().to_string();
+	let (code, said) = Service::start(&[
+		"--library",
+		test.here.to_str().expect("UTF-8"),
+		"--key-file",
+		key.to_str().expect("UTF-8"),
+		"--port",
+		&port,
+	])
+	.end();
+	assert_eq!(code, Some(1), "{said}");
+	assert!(
+		said.contains(&format!(
+			"\nThe UDP port {port} cannot be used ("
+		)) && said.ends_with(
+			"). The router forwards one port to this computer, so nibsync takes no other: stop the program that has it, or give nibsync another port with --port, and forward that one.\n"
+		),
+		"{said}"
+	);
+}
+
+/// It tries again while the library cannot be opened, and SIGTERM, as the system's service
+/// manager sends it, ends it cleanly.
+#[cfg(unix)]
+#[test]
+fn the_service_tries_again_until_sigterm_stops_it() {
+	let test = Test::new("service sigterm");
+	let key = key_file(&test);
+	let service = Service::start(&[
+		"--library",
+		test.here.to_str().expect("UTF-8"),
+		"--key-file",
+		key.to_str().expect("UTF-8"),
+		"--port",
+		"0",
+	]);
+	wait_until("it tries to open the library", || {
+		service
+			.stderr()
+			.contains(": there is no library here. Trying again in 2 s.\n")
+	});
+	let sent = Command::new("kill")
+		.args(["-TERM", &service.child.id().to_string()])
+		.status()
+		.expect("runs kill");
+	assert!(sent.success());
+	let (code, said) = service.end();
+	assert_eq!(code, Some(0), "{said}");
+	let folder = std::path::absolute(&test.here).expect("absolute");
+	assert!(
+		said.starts_with(&format!(
+			"nibsync {ENGINE_VERSION} serves the library in {}.\nCannot open the library in {}: there is no library here. Trying again in 2 s.\n",
+			folder.display(),
+			folder.display()
+		)),
+		"{said}"
+	);
+	assert!(said.ends_with("\nStopped.\n"), "{said}");
+}
