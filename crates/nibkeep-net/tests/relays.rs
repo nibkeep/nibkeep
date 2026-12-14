@@ -1,8 +1,13 @@
-//! Endpoints that reach each other through a relay: iroh's relay server in this process, on
+//! Endpoints that reach each other through a relay: `nibrelay`'s server in this process, on
 //! 127.0.0.1, with a certificate of its own for `localhost` that the endpoints trust as tests
 //! do. The endpoints here send nothing over IP themselves, so all they send goes through it.
 
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
 use std::time::Duration;
+
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::pem::PemObject as _;
 
 use nibkeep_net::testing::TestRelay;
 use nibkeep_net::{NetError, Network, Options, Protocol};
@@ -184,23 +189,62 @@ fn a_test_relay_is_trusted_as_given_with_its_certificate_file() {
 	});
 }
 
-/// A relay whose TLS offers only classical key exchanges, as `iroh-relay`'s own program does,
-/// shares no key exchange with a replica, which offers X25519MLKEM768 alone.
+/// A server on 127.0.0.1 whose TLS offers X25519 alone, as a relay's would without the
+/// hybrid key exchange, with a certificate for `localhost` that the endpoints trust: where it
+/// is reached, `https://localhost:PORT`.
+fn classical_server() -> String {
+	let folder = std::env::temp_dir().join(format!("nibkeep-classical-{}", std::process::id()));
+	std::fs::create_dir_all(&folder).expect("makes a folder");
+	let (_, key, certificate) =
+		nibkeep_relay::testing::self_signed(&folder).expect("a certificate");
+	let key = PrivateKeyDer::from_pem_file(&key).expect("its key");
+	std::fs::remove_dir_all(&folder).expect("removes");
+	let provider = rustls::crypto::CryptoProvider {
+		kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+		..rustls::crypto::ring::default_provider()
+	};
+	let config = Arc::new(
+		rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.expect("TLS 1.3")
+			.with_no_client_auth()
+			.with_single_cert(vec![certificate.clone()], key)
+			.expect("a certificate and its key"),
+	);
+	let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listens");
+	let url = format!(
+		"https://localhost:{}",
+		listener.local_addr().expect("an address").port()
+	);
+	nibkeep_net::trust_test_relay(&url, &certificate, None).expect("trusts it");
+	std::thread::spawn(move || {
+		for mut stream in listener.incoming().flatten() {
+			let config = Arc::clone(&config);
+			std::thread::spawn(move || {
+				if let Ok(mut connection) = rustls::ServerConnection::new(config) {
+					let _ = connection.complete_io(&mut stream);
+				}
+			});
+		}
+	});
+	url
+}
+
+/// A relay whose TLS offers only classical key exchanges shares no key exchange with a
+/// replica, which offers X25519MLKEM768 alone.
 #[test]
 fn a_relay_without_the_hybrid_key_exchange_is_not_reached() {
-	let relay = TestRelay::classical();
+	let relay = classical_server();
 	let server = Network::start(&[29; 32], RELAYED).expect("starts");
-	server
-		.set_relay(Some(relay.url()))
-		.expect("takes the relay");
+	server.set_relay(Some(&relay)).expect("takes the relay");
 	assert!(server.wait_for_relay(Duration::from_secs(8)).is_err());
 }
 
-/// A relay that refuses an endpoint forwards nothing for it.
+/// A relay that lists the endpoints it forwards for forwards nothing for another.
 #[test]
 fn a_relay_that_refuses_the_caller_does_not_reach_the_peer() {
+	let relay = TestRelay::listing(&[nibkeep_net::endpoint_of(&[30; 32])]);
 	let client = Network::start(&[31; 32], RELAYED).expect("starts");
-	let relay = TestRelay::refusing(client.endpoint());
 	let server = Network::start(&[30; 32], RELAYED).expect("starts");
 	server
 		.set_relay(Some(relay.url()))

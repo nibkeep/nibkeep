@@ -1,27 +1,21 @@
 //! A device pairs, and a person in another house joins a space, through the link that the
 //! device that shows the code shows beside it, which names a relay ([sync, section 2]): the
-//! relay runs in the test's own process, with a certificate that `nib` trusts as a build with
-//! debug assertions does, where `NIBKEEP_TEST_RELAY` names it ([Development: relays in tests]).
+//! relay is `nibrelay`, run on this computer, with a certificate that `nib` trusts as a build
+//! with debug assertions does, where `NIBKEEP_TEST_RELAY` names it ([Development: relays in
+//! tests]).
 //!
 //! [sync, section 2]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#2-pairing
 //! [Development: relays in tests]: https://github.com/nibkeep/nibkeep/blob/main/docs/Development.md#relays-in-tests
 
 use nibkeep_end_to_end::{EndToEnd, str};
-use nibkeep_net::testing::TestRelay;
 
 use crate::common::pairing_alone;
 
 #[test]
 #[ignore = "end-to-end: cargo end-to-end"]
 fn a_device_pairs_and_a_person_joins_a_space_through_a_link() {
-	let relay = TestRelay::start();
 	let test = EndToEnd::new("links");
-	let certificate = test.folder().join("relay certificate.der");
-	std::fs::write(&certificate, relay.certificate()).expect("writes");
-	test.set_variable(
-		"NIBKEEP_TEST_RELAY",
-		format!("{} {}", relay.url(), certificate.display()),
-	);
+	let relay = test.relay();
 	let (laptop, desktop, bea) = (
 		test.device("laptop"),
 		test.device("desktop"),

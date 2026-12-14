@@ -126,6 +126,7 @@ nib: a device could not be synced with
 	laptop.nib(&["device", "list"]).ok().stdout_eq(str![[r#"
 [SHORT_ID]  nib on laptop (this one)
 [SHORT_ID]  nib on desktop (revoked)
+This device's endpoint ID, which a relay's list names: [ENDPOINT].
 
 "#]]);
 }

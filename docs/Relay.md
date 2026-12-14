@@ -50,7 +50,7 @@ install -m 640 -g nibrelay "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/pr
 
 **Open,** by default: the relay forwards for every device that connects, each connection up to 1024 KiB each second, which `NIBKEEP_RELAY_RATE` changes. Anyone who learns its name can use it, as a device's key costs nothing to make, so an open relay may carry strangers' traffic, at that rate each.
 
-**Listed:** the relay forwards only for the devices that a file lists, with no limit on their rate unless `NIBKEEP_RELAY_RATE` sets one. Set `NIBKEEP_RELAY_ACCESS=listed` and `NIBKEEP_RELAY_LIST=/etc/nibkeep/relay.list`. The list names a device by its endpoint ID in z-base-32, one on each line, as the links that a device shows to pair a device or invite someone name it (`nibkeep:pair/ENDPOINT?…`); a `#` begins a comment:
+**Listed:** the relay forwards only for the devices that a file lists, with no limit on their rate unless `NIBKEEP_RELAY_RATE` sets one. Set `NIBKEEP_RELAY_ACCESS=listed` and `NIBKEEP_RELAY_LIST=/etc/nibkeep/relay.list`. The list names a device by its endpoint ID in z-base-32, one on each line, as the links that a device shows to pair a device or invite someone name it (`nibkeep:pair/ENDPOINT?…`). `nib device list` shows the endpoint ID of the device it runs on, on its last line, and `nib device list --json` gives that of each of your devices, as `endpoint`. A `#` begins a comment:
 
 ```text
 # The NAS at home
@@ -59,7 +59,7 @@ rdsctha8183zxkxm18bkwsymumerhp3zazu6r89cqaeen9c6mqdo
 t43m8t6eokkjew59qcdctqgamu9bfsuy6po46r9tc4xwkwyi5ryo
 ```
 
-List every device that uses the relay: the one whose addresses name it, and every device that reaches that one through it. The relay takes the list again once it has changed and stayed the same for 2 seconds, so that a list caught while it is written is not taken, and then disconnects a device taken off it at once. A list that it cannot read leaves the devices it listed before, and the journal says which line is wrong. The relay does not start without a list that reads.
+List every device that uses the relay: the one whose addresses name it, and every device that reaches that one through it. A new device has no endpoint ID until it joins, so a listed relay refuses one that pairs or joins a space through a link that names it: pair it at home, or through an open relay ([known limits](Known-limits.md#relays)). The relay takes the list again once it has changed and stayed the same for 2 seconds, so that a list caught while it is written is not taken, and then disconnects a device taken off it at once. A list that it cannot read leaves the devices it listed before, and the journal says which line is wrong. The relay does not start without a list that reads.
 
 ## Start the service
 
@@ -85,7 +85,7 @@ It gets its certificate for relay.example.org from https://acme-v02.api.letsencr
 Taking connections for https://relay.example.org: HTTPS at [::]:443, HTTP at [::]:80, QUIC at [::]:7842.
 ```
 
-Lines that begin with `Certificate` tell how getting the certificate goes. The relay's URL, `https://relay.example.org`, is what your devices state to be reached through it ([sync specification](spec/sync.md#1-connections)).
+Lines that begin with `Certificate` tell how getting the certificate goes. The relay's URL, `https://relay.example.org`, is what your devices state to be reached through it ([sync specification](spec/sync.md#1-connections)): `nib device address https://relay.example.org`, on a device that the others cannot reach directly, such as [a NAS at home](NAS.md#reach-it-through-a-relay), and they reach it through the relay.
 
 The unit runs the relay with a sandbox: it may bind ports 80 and 443 and do nothing else that needs root, write only in `/var/lib/nibrelay`, and keep up to 65,536 files open, about one for each device connected. A failure, such as a port that another program has, starts it again every 10 seconds.
 

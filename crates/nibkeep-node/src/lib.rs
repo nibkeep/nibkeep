@@ -136,7 +136,7 @@ pub use nibkeep_governance::{NotACode, PairingCode};
 pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unlocker};
 pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
-	TEST_RELAY_VARIABLE, trust_test_relay_from_environment,
+	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
 pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

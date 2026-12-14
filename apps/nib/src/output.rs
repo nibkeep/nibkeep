@@ -6812,6 +6812,7 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"device_name": replica.device_name,
 		"addresses": addresses_json(&replica.addresses),
 		"relay": relay_json(&replica.addresses),
+		"endpoint": replica.endpoint.as_ref().map(nibkeep_node::endpoint_text),
 		"this": replica.this,
 		"revoked": replica.revoked,
 		"may_revoke_back": replica.may_revoke_back,
@@ -7088,6 +7089,25 @@ pub(crate) fn replicas(
 			"{}  {}{notes}",
 			short(replica.id),
 			replica_text(replica),
+		)?;
+	}
+	this_device_text(own, holder, at_login, output)
+}
+
+/// What `nib device list` says of this device after the list: its endpoint ID, which a
+/// relay that forwards only for the devices it lists names it by, the program that syncs it,
+/// and whether syncing from login is on.
+fn this_device_text(
+	own: Option<&Replica>,
+	holder: Option<&nibkeep_node::HolderRecord>,
+	at_login: Option<&at_login::AtLoginStatus>,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if let Some(endpoint) = own.and_then(|own| own.endpoint.as_ref()) {
+		writeln!(
+			output,
+			"This device's endpoint ID, which a relay's list names: {}.",
+			nibkeep_node::endpoint_text(endpoint)
 		)?;
 	}
 	if let Some(holder) = holder {

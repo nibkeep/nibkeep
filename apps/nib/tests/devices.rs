@@ -13,8 +13,12 @@ fn a_new_library_lists_this_device_alone() {
 	let mut test = library("devices listed");
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	let lines: Vec<&str> = listed.lines().collect();
-	assert_eq!(lines.len(), 1, "{listed}");
+	assert_eq!(lines.len(), 2, "{listed}");
 	assert!(lines[0].ends_with("  nib on laptop (this one)"), "{listed}");
+	assert!(
+		lines[1].starts_with("This device's endpoint ID, which a relay's list names: "),
+		"{listed}"
+	);
 	let json = test.json(&["device", "list"]);
 	assert_eq!(json[0]["name"], "nib");
 	assert_eq!(json[0]["device_name"], "laptop");
@@ -35,7 +39,7 @@ fn a_device_is_marked_as_an_archive_node_and_away_from_home() {
 	);
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	assert!(
-		listed.ends_with("  nib on laptop (this one; an archive node; away from home)\n"),
+		listed.contains("  nib on laptop (this one; an archive node; away from home)\n"),
 		"{listed}"
 	);
 	let json = test.json(&["device", "list"]);
@@ -156,7 +160,13 @@ fn this_device_cannot_be_revoked_from_itself() {
 	);
 	// Nothing changed: the device is listed as before.
 	let listed = test.nib(&["device", "list"]).expect("lists");
-	assert!(listed.ends_with("  nib on laptop (this one)\n"), "{listed}");
+	assert!(
+		listed.starts_with(&format!(
+			"{}  nib on laptop (this one)\nThis device's endpoint ID",
+			&listed[..8]
+		)),
+		"{listed}"
+	);
 	assert_eq!(test.json(&["device", "list"])[0]["revoked"], false);
 }
 
@@ -188,10 +198,10 @@ fn a_device_states_its_addresses_and_a_relay() {
 	);
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	assert!(
-		listed.ends_with(
+		listed.lines().next().is_some_and(|line| line.ends_with(
 			"  nib on laptop (this one; reached at nas.example.org:53300 and through \
-			 https://relay.example.org:8443)\n"
-		),
+			 https://relay.example.org:8443)"
+		)),
 		"{listed}"
 	);
 	let json = test.json(&["device", "list"]);
@@ -202,6 +212,15 @@ fn a_device_states_its_addresses_and_a_relay() {
 			&"https://relay.example.org:8443".into()
 		)
 	);
+	// Its endpoint ID, which a relay's list names, as a link does.
+	let endpoint = json[0]["endpoint"].as_str().expect("an endpoint ID");
+	assert_eq!(endpoint.len(), 52, "{endpoint}");
+	assert!(
+		listed.ends_with(&format!(
+			"\nThis device's endpoint ID, which a relay's list names: {endpoint}.\n"
+		)),
+		"{listed}"
+	);
 	// A relay alone, at HTTPS's own port, which goes unsaid.
 	assert_eq!(
 		test.nib(&["device", "address", "https://relay.example.org:443"])
@@ -211,7 +230,8 @@ fn a_device_states_its_addresses_and_a_relay() {
 	);
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	assert!(
-		listed.ends_with("  nib on laptop (this one; reached through https://relay.example.org)\n"),
+		listed.lines().next().is_some_and(|line| line
+			.ends_with("  nib on laptop (this one; reached through https://relay.example.org)")),
 		"{listed}"
 	);
 	// One relay at most, and only https:// with a host.

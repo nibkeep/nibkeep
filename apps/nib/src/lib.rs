@@ -1688,7 +1688,8 @@ pub enum DeviceCommand {
 	/// Lists your devices: the copies of the library on them.
 	///
 	/// Each copy is kept by an app; those revoked are listed too, with how many of their
-	/// changes wait for review.
+	/// changes wait for review. This device's endpoint ID comes last, which a relay that
+	/// forwards only for the devices it lists names it by.
 	List,
 	/// Revokes a device of yours, such as a lost phone.
 	///
@@ -3939,7 +3940,11 @@ fn device_command<E: Environment>(
 			let holder = records.and_then(|records| records.holder().ok().flatten());
 			let zone = environment.time_zone();
 			let synced = (holder.as_ref(), recorded.as_ref());
-			let replicas = library.replicas()?;
+			let mut replicas = library.replicas()?;
+			// This replica's endpoint ID, which its record states only once it has synced.
+			for replica in replicas.iter_mut().filter(|replica| replica.this) {
+				replica.endpoint = Some(library.endpoint());
+			}
 			let this = replicas
 				.iter()
 				.find(|replica| replica.this)

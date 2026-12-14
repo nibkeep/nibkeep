@@ -1,6 +1,6 @@
 //! Replicas that reach each other through the relay that one of them states, beside its
 //! addresses (`docs/spec/sync.md`, section 1), and devices that pair, or join a space, through
-//! the relay that a link names (sections 2 and 7): iroh's relay server in this process, which
+//! the relay that a link names (sections 2 and 7): `nibrelay`'s server in this process, which
 //! the endpoints trust as tests do. The endpoints here send nothing over IP themselves, so all
 //! that they send goes through the relay.
 

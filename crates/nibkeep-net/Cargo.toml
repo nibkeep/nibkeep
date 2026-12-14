@@ -12,17 +12,16 @@ keywords.workspace = true
 publish.workspace = true
 
 [features]
-# A relay in this process, with a certificate for localhost that it makes itself, for the
-# tests of this crate and of others: never in a build that people use.
-testing = ["dep:iroh-relay", "dep:rcgen"]
+# A relay in this process, nibrelay's server with a certificate for localhost that it makes
+# itself, for the tests of this crate and of others: never in a build that people use.
+testing = ["dep:nibkeep-relay"]
 
 [dependencies]
+nibkeep-relay = { workspace = true, features = ["testing"], optional = true }
 nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }
 iroh = { workspace = true }
-iroh-relay = { workspace = true, optional = true }
 netdev = { workspace = true }
-rcgen = { workspace = true, optional = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
