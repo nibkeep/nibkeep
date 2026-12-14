@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use crate::common::{Test, library};
+use crate::common::{Reader, Test, library};
 use clap::Parser;
 use nibkeep_cli::{Cli, CliError};
 use nibkeep_node::{NodeError, before_placing_at, resolved_path};
@@ -1084,7 +1084,7 @@ fn diff_and_show_color_their_lines_on_a_terminal_as_git_does() {
 
 	// On a terminal, Git's: files and their headers bold, the hunks' lines cyan, removed
 	// lines red and added ones green, each line ending its color.
-	test.colors = true;
+	test.reader = Reader::ColorTerminal;
 	let colored = test.nib(&between).expect("diffs");
 	assert_eq!(
 		colored,
@@ -1109,7 +1109,7 @@ fn diff_and_show_color_their_lines_on_a_terminal_as_git_does() {
 
 	// Asked for, also for a program, as git diff --color is; alone, it takes no revision
 	// for its value.
-	test.colors = false;
+	test.reader = Reader::Program;
 	let asked = test
 		.nib(&["diff", "--color", &revisions[0], &revisions[1]])
 		.expect("diffs");
@@ -1142,7 +1142,7 @@ fn diff_and_show_color_their_lines_on_a_terminal_as_git_does() {
 		"{lookalike:?}"
 	);
 
-	// Each hunk's header is cyan, a line keeps its carriage return inside its color, and the
+	// Each hunk's header is cyan, a line's color ends before its carriage return, and the
 	// note that a file ends without a line break stays plain.
 	let lines: Vec<String> = (1..=12).map(|n| format!("line {n}\r")).collect();
 	write(&here, "far.md", &lines.join("\n"));
@@ -1160,14 +1160,14 @@ fn diff_and_show_color_their_lines_on_a_terminal_as_git_does() {
 		 \u{1b}[1m--- a/far.md\u{1b}[m\n\
 		 \u{1b}[1m+++ b/far.md\u{1b}[m\n\
 		 \u{1b}[36m@@ -1,2 +1,2 @@\u{1b}[m\n\
-		 \u{1b}[31m-line 1\r\u{1b}[m\n\
-		 \u{1b}[32m+LINE 1\r\u{1b}[m\n \
+		 \u{1b}[31m-line 1\u{1b}[m\r\n\
+		 \u{1b}[32m+LINE 1\u{1b}[m\r\n \
 		 line 2\r\n\
 		 \u{1b}[36m@@ -11,2 +11,2 @@\u{1b}[m\n \
 		 line 11\r\n\
-		 \u{1b}[31m-line 12\r\u{1b}[m\n\
+		 \u{1b}[31m-line 12\u{1b}[m\r\n\
 		 \\ No newline at end of file\n\
-		 \u{1b}[32m+LINE 12\r\u{1b}[m\n\
+		 \u{1b}[32m+LINE 12\u{1b}[m\r\n\
 		 \\ No newline at end of file\n",
 		"{far:?}"
 	);
@@ -1182,7 +1182,7 @@ fn diff_and_show_color_their_lines_on_a_terminal_as_git_does() {
 		shown.contains("\u{1b}[31m-two\u{1b}[m\n\u{1b}[32m+TWO\u{1b}[m\n"),
 		"{shown:?}"
 	);
-	test.colors = true;
+	test.reader = Reader::ColorTerminal;
 	assert_eq!(test.nib(&["show", &revisions[1]]).expect("shows"), shown);
 	let plain = test
 		.nib(&["show", "--color=never", &revisions[1]])

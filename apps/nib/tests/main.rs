@@ -33,6 +33,7 @@ mod revoking;
 mod secret_files;
 mod secrets;
 mod spaces;
+mod terminal;
 mod thumbnails;
 mod time;
 mod timings;
