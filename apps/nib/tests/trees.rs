@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use crate::common::{Test, library};
 use clap::Parser;
 use nibkeep_cli::{Cli, CliError};
-use nibkeep_node::NodeError;
+use nibkeep_node::{NodeError, before_placing_at, resolved_path};
 
 /// Writes a file, with its folders, and makes it look written an hour ago, so that what
 /// reads it again only because it was written a moment ago does not.
@@ -1653,6 +1653,11 @@ fn update_clones_a_repository_this_copy_lacks_once_the_person_agrees() {
 		"https://example.invalid/proj.git"
 	);
 	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "main");
+	// It works where it is now, though Git cloned it elsewhere, and leaves nothing there.
+	assert_eq!(git(&test, &proj, &["status", "--porcelain"]), "");
+	git(&test, &proj, &["fetch", "--quiet", "origin"]);
+	git(&test, &proj, &["fsck", "--strict"]);
+	assert_eq!(clones_beside(&test), 0);
 	// Not listed again.
 	let again = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert!(!again.contains("proj"), "{again}");
@@ -1686,6 +1691,90 @@ fn a_clone_that_fails_leaves_nothing_behind() {
 		.expect("updates");
 	assert!(failed.contains("could not clone proj"), "{failed}");
 	assert!(!proj.exists());
+	assert_eq!(clones_beside(&test), 0);
+}
+
+#[test]
+fn a_clone_reads_its_long_paths_where_it_is_then() {
+	let mut test = with_repository("tree git long");
+	let proj = test.here.join("proj");
+	let long = format!(
+		"{0}/{0}/{0}/{0}/{0}/long.txt",
+		"a-folder-of-fifty-".repeat(3)
+	);
+	write(&test.here, &format!("proj/{long}"), "long\n");
+	let settings = ["-c", "core.longpaths=true"];
+	for arguments in [
+		&["add", "."][..],
+		&["commit", "--quiet", "-m", "Long"],
+		&["push", "--quiet"],
+	] {
+		git(&test, &proj, &[&settings, arguments].concat());
+	}
+	test.nib(&["commit", "-m", "Long"]).expect("commits");
+	as_never_cloned(&test);
+	let cloned = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
+	assert!(cloned.contains("cloned    proj"), "{cloned}");
+	assert_eq!(
+		fs::read_to_string(proj.join(&long)).expect("reads"),
+		"long\n"
+	);
+	assert_eq!(git(&test, &proj, &["status", "--porcelain"]), "");
+	// Git says no more than a warning of a path too long for it: an edit shows that it reads
+	// the file.
+	write(&test.here, &format!("proj/{long}"), "long, edited\n");
+	git(&test, &proj, &["add", "."]);
+	assert_eq!(
+		git(&test, &proj, &["status", "--porcelain"]),
+		format!("M  {long}")
+	);
+}
+
+/// How many hidden folders that Git clones into are in a test's tree.
+fn clones_beside(test: &Test) -> usize {
+	fs::read_dir(&test.here)
+		.expect("lists")
+		.map(|entry| entry.expect("an entry").file_name())
+		.filter(|name| name.to_string_lossy().starts_with(".nib-clone-"))
+		.count()
+}
+
+#[test]
+fn a_move_or_a_clone_says_what_came_into_its_place_and_leaves_it() {
+	let mut test = with_repository("tree git raced");
+	let root = resolved_path(&test.here).expect("resolves");
+	let arrives = |path: &str| {
+		let place = root.join(path);
+		let at = place.clone();
+		before_placing_at(&place, move || fs::write(at, "mine").expect("writes"));
+		place
+	};
+	let place = arrives("plan.md");
+	let refused = test
+		.nib(&["mv", "notes.md", "plan.md"])
+		.expect_err("its place is taken");
+	let says = format!("{} exists already", place.display());
+	assert!(refused.to_string().contains(&says), "{refused}");
+	assert_eq!(fs::read_to_string(&place).expect("reads"), "mine");
+	assert_eq!(
+		fs::read_to_string(root.join("notes.md")).expect("reads"),
+		"# Notes\n"
+	);
+
+	as_never_cloned(&test);
+	let place = arrives("proj");
+	let failed = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
+	let says = format!("{} exists already", place.display());
+	assert!(
+		failed.contains("could not clone proj") && failed.contains(&says),
+		"{failed}"
+	);
+	assert_eq!(fs::read_to_string(&place).expect("reads"), "mine");
+	assert_eq!(clones_beside(&test), 0);
 }
 
 #[test]

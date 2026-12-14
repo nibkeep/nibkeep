@@ -15,7 +15,8 @@ use crate::common::{library, now, this_day, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::{Value, fields};
 use nibkeep_node::{
-	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, resolved_path,
+	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, before_placing_at,
+	resolved_path,
 };
 use nibkeep_std::{COMMITTED_IN, CONTENT, FILE, IN_TREE, MESSAGE, PARTS, REVISION, TREE_PATH};
 use nibkeep_testkit::TestRng;
@@ -722,6 +723,93 @@ fn moving_in_a_tree_moves_the_copy_and_the_file_at_once() {
 		),
 		Err(NodeError::NotInTree(_))
 	));
+}
+
+#[test]
+fn a_move_replaces_nothing_that_another_program_puts_in_its_place_meanwhile() {
+	let mut rng = TestRng::new("tree move raced");
+	let files = [("a.txt", "a"), ("docs/b.txt", "b")];
+	let (mut library, tree, root) = with_tree("tree move raced", &files, &mut rng);
+	let personal = library.personal_space();
+	// A file comes to the place of a file and of a folder, each once the place was found free.
+	for (from, to) in [("a.txt", "notes/a.md"), ("docs", "papers")] {
+		let place = root.join(to);
+		let arrives = place.clone();
+		before_placing_at(&place, move || {
+			fs::write(arrives, "another program's").expect("writes");
+		});
+		let moved = library.move_in_tree(personal, tree, (from, to), now() + 2_000, &mut rng);
+		assert!(
+			matches!(&moved, Err(NodeError::PlaceTaken(taken)) if *taken == place),
+			"{to}: {moved:?}"
+		);
+		assert_eq!(
+			fs::read_to_string(&place).expect("reads"),
+			"another program's"
+		);
+	}
+	assert_eq!(fs::read_to_string(root.join("a.txt")).expect("reads"), "a");
+	assert_eq!(
+		fs::read_to_string(root.join("docs/b.txt")).expect("reads"),
+		"b"
+	);
+	let status = library.tree_status(personal, tree).expect("status");
+	assert_eq!(
+		changes(&status.changes),
+		[
+			("notes/a.md".to_owned(), Change::New),
+			("papers".to_owned(), Change::New),
+		]
+	);
+}
+
+#[test]
+fn a_move_goes_back_if_a_link_comes_in_place_of_a_folder_on_its_way() {
+	let mut rng = TestRng::new("tree move relinked");
+	let files = [("a.txt", "a"), ("notes/b.txt", "b")];
+	let (mut library, tree, root) = with_tree("tree move relinked", &files, &mut rng);
+	let personal = library.personal_space();
+	let outside = folder("tree move relinked, outside");
+	let at = root.join("new");
+	let to = outside.clone();
+	before_placing_at(&at.join("a.txt"), move || {
+		common::link_in_place_of(&at, &to);
+	});
+	let moved = library.move_in_tree(
+		personal,
+		tree,
+		("a.txt", "new/a.txt"),
+		now() + 2_000,
+		&mut rng,
+	);
+	assert!(matches!(moved, Err(NodeError::UnsafePath(_))), "{moved:?}");
+	assert_eq!(fs::read_to_string(root.join("a.txt")).expect("reads"), "a");
+	assert_eq!(fs::read_dir(&outside).expect("lists").count(), 0);
+}
+
+#[test]
+fn a_move_may_spell_a_name_in_other_case() {
+	let mut rng = TestRng::new("tree move case");
+	let files = [("readme.md", "r"), ("docs/b.txt", "b")];
+	let (mut library, tree, root) = with_tree("tree move case", &files, &mut rng);
+	let personal = library.personal_space();
+	let readme = at_path(&library, tree, "readme.md");
+	let mut at = now() + 2_000;
+	for (from, to) in [("readme.md", "README.md"), ("docs", "Docs")] {
+		at += 1_000;
+		library
+			.move_in_tree(personal, tree, (from, to), at, &mut rng)
+			.expect("moves");
+	}
+	let mut names: Vec<_> = fs::read_dir(&root)
+		.expect("lists")
+		.map(|entry| entry.expect("an entry").file_name())
+		.collect();
+	names.sort();
+	assert_eq!(names, ["Docs", "README.md"]);
+	assert_eq!(at_path(&library, tree, "README.md"), readme);
+	at_path(&library, tree, "Docs/b.txt");
+	nibkeep_testkit::assert_empty!(library.tree_status(personal, tree).expect("status").changes);
 }
 
 #[test]

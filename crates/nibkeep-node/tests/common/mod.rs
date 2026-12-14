@@ -490,3 +490,20 @@ pub(crate) fn sum_again(directory: &Path, path: &str) {
 	}
 	std::fs::write(directory.join("SHA256SUMS"), sums).expect("writes");
 }
+
+/// Puts a link to the folder `to` at `at`, in place of the empty folder there: on Windows a
+/// junction, which takes no right that a user lacks.
+pub(crate) fn link_in_place_of(at: &Path, to: &Path) {
+	std::fs::remove_dir(at).expect("removes the folder");
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(to, at).expect("links");
+	#[cfg(windows)]
+	{
+		let made = std::process::Command::new("cmd")
+			.args(["/d", "/c", "mklink", "/J"])
+			.args([at, to])
+			.output()
+			.expect("runs cmd");
+		assert!(made.status.success(), "{made:?}");
+	}
+}

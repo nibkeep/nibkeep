@@ -15,7 +15,8 @@ use crate::common::{library, now, today};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, resolved_path,
+	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, before_placing_at,
+	resolved_path,
 };
 use nibkeep_std::{COMMITTED_IN, TREE_PATH};
 use nibkeep_testkit::TestRng;
@@ -1229,6 +1230,29 @@ fn a_file_whose_tree_changed_is_the_other_tree_s_alone() {
 }
 
 #[test]
+fn a_restore_sets_edits_aside_onto_nothing_that_comes_there_meanwhile() {
+	let mut rng = TestRng::new("tree restore raced");
+	let (library, tree, root, _) = with_bytes("tree restore raced", &[("a.txt", b"a\n")], &mut rng);
+	let personal = library.personal_space();
+	write(&root, "a.txt", "a, edited\n");
+	let place = root.join("a.txt.orig");
+	let arrives = place.clone();
+	before_placing_at(&place, move || {
+		fs::write(arrives, "another program's\n").expect("writes");
+	});
+	let restored = library
+		.restore_in_tree(personal, tree, "a.txt", TreePoint::Now)
+		.expect("restores the rest");
+	nibkeep_testkit::assert_empty!(restored.written);
+	assert_eq!(
+		restored.skipped,
+		[("a.txt".to_owned(), "something is in its place".to_owned())]
+	);
+	assert_eq!(read(&root, "a.txt"), "a, edited\n");
+	assert_eq!(read(&root, "a.txt.orig"), "another program's\n");
+}
+
+#[test]
 fn nibkeep_own_leftovers_are_left_out_and_names_like_them_are_not() {
 	let mut rng = TestRng::new("tree leftovers");
 	let (mut library, tree, root, _) = with_bytes(
@@ -1246,6 +1270,9 @@ fn nibkeep_own_leftovers_are_left_out_and_names_like_them_are_not() {
 		"a crash's leftover",
 	)
 	.expect("writes");
+	let clone = root.join(".nib-clone-0123456789abcdef/clone");
+	fs::create_dir_all(clone.join(".git")).expect("makes a folder");
+	fs::write(clone.join("code.rs"), "a clone cut short").expect("writes");
 	let status = library.tree_status(personal, tree).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);
 	let _ = &mut library;

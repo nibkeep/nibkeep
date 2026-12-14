@@ -10,7 +10,9 @@ use nibkeep_base::EntityId;
 use nibkeep_model::{
 	Decimal, FieldDef, FieldName, Name, Quantity, TypeDef, TypeName, Value, ValueKind, fields,
 };
-use nibkeep_node::{Edit, ExportKind, ExportProblem, Library, NodeError, Unlocker};
+use nibkeep_node::{
+	Edit, ExportKind, ExportProblem, Library, NodeError, Unlocker, before_placing_at,
+};
 use nibkeep_testkit::TestRng;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -518,6 +520,17 @@ fn an_export_writes_over_nothing() {
 		files(&directory),
 		[("notes.txt".to_owned(), b"mine".to_vec())]
 	);
+	// Nor does it replace a file that comes to its place while it is written.
+	let place = fresh("export raced");
+	let arrives = place.clone();
+	before_placing_at(&place, move || fs::write(arrives, "mine").expect("writes"));
+	assert!(matches!(
+		library.export(personal, &place, ExportKind::Full),
+		Err(NodeError::ExportExists(_))
+	));
+	assert_eq!(fs::read_to_string(&place).expect("reads"), "mine");
+	let beside = fs::read_dir(place.parent().expect("a folder")).expect("lists");
+	assert_eq!(beside.count(), 1, "nothing is left beside it");
 	// An empty directory takes an export.
 	let empty = fresh("export into empty");
 	fs::create_dir_all(&empty).expect("makes a directory");

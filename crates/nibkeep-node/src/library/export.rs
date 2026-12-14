@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use super::entities::{display_name, knows};
 use super::{Author, Library, Space, json, policies};
 use crate::NodeError;
+use crate::rename::rename_new;
 
 /// The version of the format of exports that this version writes; it reads every earlier
 /// one too.
@@ -101,7 +102,12 @@ impl Library {
 			if directory.exists() {
 				fs::remove_dir(directory).map_err(NodeError::file(directory))?;
 			}
-			fs::rename(&partial, directory).map_err(NodeError::file(directory))?;
+			rename_new(&partial, directory).map_err(|error| match error.kind() {
+				io::ErrorKind::AlreadyExists => {
+					NodeError::ExportExists(directory.display().to_string())
+				}
+				_ => NodeError::file(directory)(error),
+			})?;
 			if let Some(parent) = directory.parent() {
 				sync_directory(parent);
 			}
