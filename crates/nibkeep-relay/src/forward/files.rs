@@ -14,6 +14,7 @@ use rustls::sign::CertifiedKey;
 use rustls::{Error as TlsError, InconsistentKeys};
 use tokio::time::MissedTickBehavior;
 
+use super::settled::Settled;
 use super::{Event, Events};
 
 /// Why a certificate and its key do not read. No error names what the key's file holds.
@@ -150,26 +151,28 @@ impl Files {
 		Ok((Resolver(RwLock::new(Arc::new(pair?))), seen))
 	}
 
-	/// Looks at the files every `every`, and serves their pair once they changed and read:
-	/// a pair that does not read, as while a renewal has written one file and not yet the
+	/// Looks at the files every `every`, and serves their pair once they changed, stayed
+	/// the same for one look more, and read: a chain caught while it is written, whose
+	/// first certificate is whole and the others not yet, is not served for one look. A
+	/// pair that does not read, as while a renewal has written one file and not yet the
 	/// other, leaves the last. It tells each change once.
 	pub(super) async fn watch(
 		self,
 		resolver: Arc<Resolver>,
-		mut seen: Seen,
+		seen: Seen,
 		every: Duration,
 		events: Events,
 	) {
 		let mut ticks = tokio::time::interval(every);
 		ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 		ticks.tick().await;
+		let mut settled = Settled::new(seen);
 		loop {
 			ticks.tick().await;
 			let (now, pair) = self.look().await;
-			if now == seen {
+			if !settled.take(now) {
 				continue;
 			}
-			seen = now;
 			match pair {
 				Ok(pair) => {
 					*resolver.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(pair);

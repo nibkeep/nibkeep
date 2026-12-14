@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for what should come within moments.
@@ -112,20 +112,37 @@ impl Running {
 	/// Sends it a signal, by its name, such as `TERM`, and waits for it to end: its
 	/// status.
 	#[cfg(unix)]
-	fn signal(mut self, name: &str) -> Option<i32> {
+	fn signal(self, name: &str) -> Option<i32> {
+		self.end(name).0
+	}
+
+	/// Sends it a signal, by its name, such as `TERM`, and waits for it to end: its
+	/// status, and the lines that it wrote after those seen.
+	#[cfg(unix)]
+	fn end(mut self, name: &str) -> (Option<i32>, Vec<String>) {
 		let status = Command::new("kill")
 			.args(["-s", name, &self.child.id().to_string()])
 			.status()
 			.expect("kill runs");
 		assert!(status.success());
 		let deadline = Instant::now() + WAIT;
-		loop {
+		let status = loop {
 			if let Some(status) = self.child.try_wait().expect("its status") {
-				return status.code();
+				break status.code();
 			}
 			assert!(Instant::now() < deadline, "it did not end");
 			std::thread::sleep(Duration::from_millis(20));
+		};
+		let mut rest = Vec::new();
+		loop {
+			let left = deadline.saturating_duration_since(Instant::now());
+			match self.lines.recv_timeout(left) {
+				Ok(line) => rest.push(line),
+				Err(RecvTimeoutError::Disconnected) => break,
+				Err(RecvTimeoutError::Timeout) => panic!("its standard error did not end"),
+			}
 		}
+		(status, rest)
 	}
 }
 
