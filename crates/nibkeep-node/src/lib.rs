@@ -11,6 +11,7 @@ mod engines;
 mod error;
 mod info;
 mod library;
+mod link;
 mod network;
 mod place;
 pub mod plugins;
@@ -99,12 +100,13 @@ pub use library::waiting::{
 pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
+pub use link::{Link, LinkKind, NotALink, keep_link_relay};
 pub use network::{
 	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
 	RemovalPass, Showing, SyncedWith, Waiting, WrongTry, answer, answer_connection,
-	connect_at_addresses, invite, invite_closed, join, join_space, pair, pair_ai_agent,
-	pair_ai_agent_in, pair_closed, pair_device, pair_giving_secrets, remove_unkept, retry_in_use,
-	sync_with_found, sync_with_others,
+	connect_at_addresses, invite, invite_closed, join, join_by_link, join_space,
+	join_space_by_link, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
+	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::PassphraseParams;
 pub use nibkeep_governance::Role as MemberRole;

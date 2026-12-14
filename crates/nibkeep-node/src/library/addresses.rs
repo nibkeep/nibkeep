@@ -342,7 +342,7 @@ pub fn addresses_in(text: &str) -> Addresses {
 }
 
 /// The first [`MOST_ADDRESSES`] addresses of `entries`, and the first relay; the rest are
-/// skipped, as readers of a statement skip them.
+/// skipped, as readers of a statement or a link skip them.
 pub(crate) fn first_entries(entries: impl IntoIterator<Item = Entry>) -> Addresses {
 	let mut addresses = Addresses::default();
 	for entry in entries {
@@ -447,6 +447,36 @@ impl Library {
 			.into_iter()
 			.map(|(key, (_, text))| (key, addresses_in(&text)))
 			.collect()
+	}
+
+	/// The relay that the newest statement of the user's other replicas in the personal
+	/// space names, among those that name one, as a link names it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub(crate) fn relay_of_others(&self) -> Result<Option<Relay>, NodeError> {
+		let own = self.replica.signing.id();
+		let keys: Vec<KeyId> = self
+			.replicas()?
+			.iter()
+			.filter(|replica| !replica.this && !replica.revoked)
+			.filter_map(|replica| replica.signing.as_ref().map(VerifyingKey::id))
+			.filter(|key| *key != own)
+			.collect();
+		let mut newest: Option<(Timestamp, Relay)> = None;
+		for (at, text) in self
+			.stated_by(self.info.personal, &keys, true)?
+			.into_values()
+		{
+			let Some(relay) = addresses_in(&text).relay else {
+				continue;
+			};
+			if newest.as_ref().is_none_or(|(before, _)| at > *before) {
+				newest = Some((at, relay));
+			}
+		}
+		Ok(newest.map(|(_, relay)| relay))
 	}
 
 	/// The latest statement of this replica's addresses that its own key made, in the

@@ -17,6 +17,8 @@ snapbox = { workspace = true }
 [dev-dependencies]
 # A photo with a picture, of which nib makes a thumbnail.
 image = { workspace = true }
+# A relay in the test's own process, which devices pair and join a space through.
+nibkeep-net = { workspace = true, features = ["testing"] }
 
 [target.'cfg(unix)'.dependencies]
 ctrlc = { workspace = true }

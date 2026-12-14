@@ -208,6 +208,8 @@ struct Shared {
 	git_settings: RefCell<BTreeMap<String, String>>,
 	/// The devices whose function for Git the transcript has.
 	git_functions: RefCell<BTreeSet<String>>,
+	/// The variables that the test sets for the devices that it makes after.
+	variables: RefCell<Vec<(&'static str, OsString)>>,
 }
 
 impl EndToEnd {
@@ -240,6 +242,9 @@ impl EndToEnd {
 				r"(?m)(?<redacted>\b[0-9a-f]{8}\b)(?:[^-0-9a-f]|$)",
 			),
 			("[CODE]", r"\b\d\d-\d{3}-\d{3}\b"),
+			// A link to pair or to invite, and a relay that a test runs.
+			("[LINK]", r#"nibkeep:(?:pair|invite)/[^"\s]+"#),
+			("[RELAY]", r"https://localhost:\d+"),
 			("[TIME]", r"\b\d{4}-\d\d-\d\d \d\d:\d\d\b"),
 			// A recovery code, as nib prints it, five groups to a line, and its name.
 			("[RECOVERY_CODE]", r"\b[0-9A-Z]{5}(?:-[0-9A-Z]{5}){2,4}\b"),
@@ -262,6 +267,7 @@ impl EndToEnd {
 			secrets: RefCell::default(),
 			git_settings: RefCell::default(),
 			git_functions: RefCell::default(),
+			variables: RefCell::default(),
 		};
 		shared.write(&format!(
 			"#!/bin/sh\n\
@@ -275,6 +281,12 @@ impl EndToEnd {
 			quoted(&shared.program)
 		));
 		Self(Rc::new(shared))
+	}
+
+	/// Sets `name` to `value` for every device made after this, besides the usual variables,
+	/// such as `NIBKEEP_TEST_RELAY` for a relay that the test runs.
+	pub fn set_variable(&self, name: &'static str, value: impl Into<OsString>) {
+		self.0.variables.borrow_mut().push((name, value.into()));
 	}
 
 	/// Text that no device may hold in plain, which every device is checked for as the test
@@ -327,6 +339,7 @@ impl EndToEnd {
 			key_file: server.then(|| root.join("key")),
 			git_config: root.join("gitconfig"),
 			ceiling: self.0.folder.clone(),
+			variables: self.0.variables.borrow().clone(),
 			root,
 		};
 		for folder in [
@@ -625,6 +638,8 @@ struct Folders {
 	git_config: PathBuf,
 	/// The test's folder, in which and above which the program looks for no library.
 	ceiling: PathBuf,
+	/// The variables that the test sets for every device, besides the usual ones.
+	variables: Vec<(&'static str, OsString)>,
 }
 
 impl Folders {
@@ -689,6 +704,7 @@ impl Folders {
 			// Any free port, so that tests run side by side.
 			("NIBKEEP_PORT", "0".into()),
 		]);
+		variables.extend(self.variables.iter().cloned());
 		variables
 	}
 

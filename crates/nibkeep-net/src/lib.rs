@@ -1134,3 +1134,22 @@ impl Transport for Connection {
 pub fn endpoint_of(secret: &[u8; 32]) -> [u8; 32] {
 	*SecretKey::from_bytes(secret).public().as_bytes()
 }
+
+/// An endpoint ID as text: z-base-32, in lowercase, as the announcements and links name it.
+#[must_use]
+pub fn endpoint_text(endpoint: &[u8; 32]) -> String {
+	EndpointId::from_bytes(endpoint).map_or_else(
+		// Not a point of Ed25519: no endpoint has it, so no link names it.
+		|_| String::new(),
+		|endpoint| endpoint.to_z32(),
+	)
+}
+
+/// The endpoint ID that `text` names in z-base-32, as [`endpoint_text`] writes it; capitals
+/// read as lowercase. `None` if it names none.
+#[must_use]
+pub fn endpoint_from_text(text: &str) -> Option<[u8; 32]> {
+	EndpointId::from_z32(&text.to_ascii_lowercase())
+		.ok()
+		.map(|endpoint| *endpoint.as_bytes())
+}

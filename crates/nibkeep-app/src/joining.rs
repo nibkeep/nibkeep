@@ -14,7 +14,7 @@ use std::time::Duration;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::EntityId;
-use nibkeep_node::{Library, NetworkOptions, NodeError, PairingCode};
+use nibkeep_node::{Library, Link, NetworkOptions, NodeError, PairingCode};
 use serde_json::{Value as Json, json};
 
 use crate::firewall::Check;
@@ -80,6 +80,22 @@ pub fn code_arg(request: &Json) -> Result<PairingCode, Failure> {
 		.map_err(|_| Failure::Request("the code is the eight digits shown".to_owned()))
 }
 
+/// The request's `link`, which the device that shows the code shows beside it, if it gives
+/// one: the device that types the code connects there, from any network.
+///
+/// # Errors
+///
+/// A [`Failure::Request`] if it is no link.
+pub fn link_arg(request: &Json) -> Result<Option<Link>, Failure> {
+	match request["link"].as_str().map(str::trim) {
+		None | Some("") => Ok(None),
+		Some(link) => link
+			.parse()
+			.map(Some)
+			.map_err(|error: nibkeep_node::NotALink| Failure::Request(error.to_string())),
+	}
+}
+
 /// How long a join waits to find the inviting device: a minute, or the request's `seconds`
 /// if fewer.
 #[must_use]
@@ -99,7 +115,8 @@ pub fn stop() {
 }
 
 /// Joins a shared space with the request's `code`, waiting a minute, or `seconds`, to find
-/// the device that invites this one, and gives it to the person's devices that the request
+/// the device that invites this one, or connecting where the request's `link` says, and
+/// gives it to the person's devices that the request
 /// names in `also`, besides those that take new spaces: the space, its name, the role the
 /// invitation gives, the person it names this user, if any, and why it was not given to
 /// those devices, if it was not. It works on a library of its own, without the secrets,
@@ -112,6 +129,7 @@ pub fn stop() {
 /// joining fails.
 pub fn join_space(request: &Json) -> Result<Json, Failure> {
 	let code = code_arg(request)?;
+	let link = link_arg(request)?;
 	// Under way from here, so that a lock as it opens the library stops it.
 	let join = Join::start();
 	let copy = {
@@ -125,17 +143,18 @@ pub fn join_space(request: &Json) -> Result<Json, Failure> {
 	};
 	let also = holding::replicas_arg(request, "also")?;
 	let mut library = nibkeep_node::retry_in_use(OPEN_WAIT, || copy.open())?;
-	join_with(&mut library, &join, &code, join_wait(request), &also)
+	let found = (link.as_ref(), join_wait(request));
+	join_with(&mut library, &join, (&code, found), &also)
 }
 
-/// Joins a shared space with `code` on `library`, as [`join_space`] says, waiting up to
-/// `wait` to find the inviting device, unless `join` is stopped first. If it finds none,
+/// Joins a shared space with `code` on `library`, as [`join_space`] says, at the link if
+/// one is given, or waiting up to `wait` to find the inviting device, unless `join` is
+/// stopped first. If it finds none,
 /// the failure says what of the firewall may keep it out ([`crate::firewall`]).
 fn join_with(
 	library: &mut Library,
 	join: &Join,
-	code: &PairingCode,
-	wait: Duration,
+	(code, (link, wait)): (&PairingCode, (Option<&Link>, Duration)),
 	also: &[EntityId],
 ) -> Result<Json, Failure> {
 	// Asked only if the join finds no inviting device.
@@ -151,14 +170,17 @@ fn join_with(
 		accept: false,
 		direct: true,
 	})?;
-	let joined = nibkeep_node::join_space(
-		library,
-		&network,
-		code,
-		wait,
-		&wall_millis,
-		&mut UnwrapErr(SysRng),
-	);
+	let mut rng = UnwrapErr(SysRng);
+	let joined = match link {
+		Some(link) => nibkeep_node::join_space_by_link(
+			library,
+			&network,
+			(code, link),
+			&wall_millis,
+			&mut rng,
+		),
+		None => nibkeep_node::join_space(library, &network, code, wait, &wall_millis, &mut rng),
+	};
 	drop(network);
 	drop(borrowed);
 	let joined = joined.map_err(|error| firewall.failure(error))?;
@@ -183,7 +205,8 @@ fn join_with(
 
 /// Makes a library, as [`crate::setup::create`] does, for someone whom another user invited
 /// to a shared space, and joins the space with the `code` their device shows, checked
-/// first, waiting a minute, or `seconds`, to find it. The library stays, unlocked, if
+/// first, waiting a minute, or `seconds`, to find it, or at the `link` that it shows beside
+/// the code. The library stays, unlocked, if
 /// joining fails: the answer says why, in `failed`, or what was joined, in `joined`. If the
 /// library was locked meanwhile, it stays, locked, and its join stops if it has not started
 /// looking for the inviting device yet.
@@ -195,6 +218,7 @@ fn join_with(
 pub fn create_and_join(request: &mut Json) -> Result<Json, Failure> {
 	let since = Mark::now();
 	let code = code_arg(request)?;
+	let link = link_arg(request)?;
 	let wait = join_wait(request);
 	let folder = take(request, "folder");
 	let passphrase = take(request, "passphrase");
@@ -206,7 +230,7 @@ pub fn create_and_join(request: &mut Json) -> Result<Json, Failure> {
 	let join = Join::since(&since);
 	// Whatever happens as it joins, the library is made, and kept unless it was locked.
 	let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-		join_with(&mut library, &join, &code, wait, &[])
+		join_with(&mut library, &join, (&code, (link.as_ref(), wait)), &[])
 	}));
 	drop(join);
 	keep(library, since)?;

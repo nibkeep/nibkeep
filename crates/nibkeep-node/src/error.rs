@@ -518,6 +518,32 @@ pub enum NodeError {
 		"no device on the network shows this code; check the code, and that both devices are on the same network"
 	)]
 	NoSponsor,
+	/// A link was to be shown, and names nowhere: this replica states no address and no
+	/// relay, none was given, and the user's other replicas state no relay.
+	#[error(
+		"a link names where this device is reached, and neither it nor your other devices state a relay or an address: give a relay"
+	)]
+	NoLink,
+	/// A link of another kind was given: one to invite to a space, where a device pairs, or
+	/// the other way round.
+	#[error("{}", match link {
+		crate::LinkKind::Pair => "this is a link to add a device of yours, not to join a space: the new device joins the library with it",
+		crate::LinkKind::Invite => "this is a link to join a space that you were invited to, not to add a device of yours: a library that is there already joins the space with it",
+	})]
+	OtherLink {
+		/// The kind of link given.
+		link: crate::LinkKind,
+	},
+	/// The device that a link names was not reached at its entries.
+	#[error(
+		"the device that shows the code was not reached at {addresses}: {why}; check that it still shows the code"
+	)]
+	LinkNotReached {
+		/// The link's entries, for people.
+		addresses: String,
+		/// Why the last of them failed.
+		why: String,
+	},
 	/// No replica paired before the pairing code expired.
 	#[error("no device paired before the code expired")]
 	PairingExpired,

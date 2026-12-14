@@ -3426,6 +3426,7 @@ dependencies = [
  "ctrlc",
  "image",
  "libc",
+ "nibkeep-net",
  "nibkeep-testkit",
  "regex",
  "serde_json",

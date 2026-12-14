@@ -432,8 +432,9 @@ pub fn create_library(
 /// Joins the library of another device of the person's, as [`join_library`] does, into
 /// the request's `folder`, with the `code` it shows, as the device named `device`, with
 /// its keys protected by `passphrase` or with `keystore`, the keystore; with `replace`,
-/// in place of the library there. In an app that reads secrets, with `secrets`, the
-/// secrets too, protected as it says. Holds the library, unlocked, unless the library was
+/// in place of the library there; at the `link` that the other device shows beside the
+/// code, if one is given, from any network. In an app that reads secrets, with `secrets`,
+/// the secrets too, protected as it says. Holds the library, unlocked, unless the library was
 /// locked as it joined.
 ///
 /// # Errors
@@ -443,6 +444,7 @@ pub fn join(request: &mut Json) -> Result<Json, Failure> {
 	let since = Mark::now();
 	let folder = take(request, "folder");
 	let code = take(request, "code");
+	let link = crate::joining::link_arg(request)?;
 	let device = take(request, "device");
 	let passphrase = take(request, "passphrase");
 	let protect = Protect::of(request, &passphrase);
@@ -460,7 +462,13 @@ pub fn join(request: &mut Json) -> Result<Json, Failure> {
 		passphrase,
 		keystore: *keystore,
 	});
-	let joined = join_library(&folder, (&code, &device), &protect, asks.as_ref(), replace);
+	let joined = join_library(
+		&folder,
+		(&code, link.as_ref(), &device),
+		&protect,
+		asks.as_ref(),
+		replace,
+	);
 	if let Some(secrets) = secrets.as_mut() {
 		wipe(secrets);
 	}
@@ -469,7 +477,7 @@ pub fn join(request: &mut Json) -> Result<Json, Failure> {
 }
 
 /// Joins the library of another device of the person's, which shows `code`, on the same
-/// network, as a replica of its own in a folder named `device`, with its keys protected as
+/// network, or at `link`, which it shows beside the code, from any network, as a replica of its own in a folder named `device`, with its keys protected as
 /// `protect` says: on a phone, the app's own folder; on a computer, the folder that the
 /// person chose, where `nib` and the other apps then use it too, as after `nib init
 /// --join`. A folder that holds only copies of replicas made elsewhere takes the new one
@@ -486,7 +494,7 @@ pub fn join(request: &mut Json) -> Result<Json, Failure> {
 /// to be replaced is there, or joining fails.
 pub fn join_library(
 	folder: &str,
-	(code, device): (&str, &str),
+	(code, link, device): (&str, Option<&nibkeep_node::Link>, &str),
 	protect: &Protect<'_>,
 	secrets: Option<&Protect<'_>>,
 	replace: bool,
@@ -535,7 +543,7 @@ pub fn join_library(
 			))
 		})?;
 	}
-	let joined = join_into(&directory, (&code, device), &protection, secrets);
+	let joined = join_into(&directory, (&code, link, device), &protection, secrets);
 	if joined.is_err() {
 		// What a failed join leaves of the library goes with it.
 		remove_empty(&directory, &made);
@@ -554,7 +562,7 @@ pub fn join_library(
 /// ([`crate::firewall`]).
 fn join_into(
 	directory: &Path,
-	(code, device): (&PairingCode, &str),
+	(code, link, device): (&PairingCode, Option<&nibkeep_node::Link>, &str),
 	protection: &NewProtection<'_>,
 	secrets: Option<NewProtection<'_>>,
 ) -> Result<Library, Failure> {
@@ -572,16 +580,27 @@ fn join_into(
 		direct: true,
 	})?;
 	let now = clock();
-	let joined = nibkeep_node::join(
-		directory,
-		joining,
-		&network,
-		code,
-		protection,
-		FIND_SPONSOR,
-		&now,
-		&mut rng,
-	)
+	let joined = match link {
+		Some(link) => nibkeep_node::join_by_link(
+			directory,
+			joining,
+			&network,
+			(code, link),
+			protection,
+			&now,
+			&mut rng,
+		),
+		None => nibkeep_node::join(
+			directory,
+			joining,
+			&network,
+			code,
+			protection,
+			FIND_SPONSOR,
+			&now,
+			&mut rng,
+		),
+	}
 	.map_err(|error| firewall.failure(error))?;
 	// Taken with the first sync, the secrets are locked until the person unlocks them.
 	let mut library = joined.library;

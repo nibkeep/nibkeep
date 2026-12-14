@@ -841,7 +841,7 @@ pub(crate) fn shown(text: &str) -> String {
 
 /// The code of an invitation to a space, and what to do with it.
 pub(crate) fn invitation_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	(space, role): (&str, nibkeep_node::MemberRole),
 	(minutes, suggest_admin): (u64, bool),
 	json: bool,
@@ -851,6 +851,7 @@ pub(crate) fn invitation_code(
 		print_json(
 			&json!({
 				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
 				"minutes": minutes,
 				"space": space,
 				"role": role.as_text(),
@@ -861,7 +862,8 @@ pub(crate) fn invitation_code(
 	} else {
 		writeln!(
 			output,
-			"On their device, in their library, run:\n\n    nib space join {code}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On their device, in their library, run:\n\n    nib space join {code}{}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			with_article(role),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
@@ -869,6 +871,7 @@ pub(crate) fn invitation_code(
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 		if suggest_admin {
 			writeln!(
@@ -5470,30 +5473,65 @@ fn presence_json(shown: &ShownValue) -> &'static str {
 
 /// Prints the code that pairs a new device, before waiting for it.
 pub(crate) fn pairing_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	minutes: u64,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
 		print_json(
-			&json!({ "code": code.to_string(), "minutes": minutes }),
+			&json!({
+				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
+				"minutes": minutes,
+			}),
 			output,
 		)?;
 	} else {
 		writeln!(
 			output,
-			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}\n\nThe code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}{}\n\nThe code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
 				"minute",
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 	}
 	output.flush()?;
 	Ok(())
+}
+
+/// The link given to the command that types a code, quoted for a shell, if one is shown.
+fn link_argument(link: Option<&nibkeep_node::Link>) -> String {
+	link.map_or_else(String::new, |link| format!(" --link \"{link}\""))
+}
+
+/// Where the device that types a code may be: with a link, anywhere.
+fn network_text(link: Option<&nibkeep_node::Link>) -> &'static str {
+	if link.is_some() {
+		"The link reaches this device from any network: give it as you like, and the code apart from it, such as by a call."
+	} else {
+		"Both devices must be on the same network."
+	}
+}
+
+/// Says that the device that types a code looks for the one that shows it: on the network,
+/// or at the link given.
+pub(crate) fn looking(
+	link: Option<&nibkeep_node::Link>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let text = if link.is_some() {
+		"Connecting to the device that shows the code, where the link says…"
+	} else {
+		"Looking for the device that shows the code…"
+	};
+	progress(text, json, output)
 }
 
 /// Tells, while a code waits on, of a try that failed before the code matched, such as a

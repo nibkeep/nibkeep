@@ -113,7 +113,7 @@ Give the relay's port after a colon if it is not 443, such as `https://relay.exa
 
 The relay passes on what your devices send, sealed between them, and cannot read it. It learns the IP addresses of your devices and of the NAS, which of them talk to each other, when and how much. Choose one that you run, or whose operator you trust with that. Every member of a space that the NAS holds sees the relay too.
 
-Pairing a device, and joining a space by an invitation's code, still need the home network.
+A device of yours away from home pairs through the NAS's relay too: `nib device pair --link`, on a device at home, shows a link to it beside the code ([Getting started](Getting-started.md#pair-away-from-home)).
 
 ## Stop or update it
 

@@ -21,6 +21,7 @@ use crate::library::members::{Acceptor, Invitee, Inviter};
 use crate::library::removal::{Removals, Removed};
 use crate::library::sync::{AskedFor, Joining, Replica, Sponsor, Syncing};
 use crate::library::taking::NewDevice;
+use crate::link::{Link, LinkKind};
 use crate::role::Records;
 use crate::{Closed, Library, MemberRole, NodeError};
 
@@ -187,6 +188,61 @@ fn try_each<T>(
 				});
 			}
 		}
+	}
+}
+
+/// Where a device that types a code finds the device that shows it.
+#[derive(Clone, Copy)]
+enum Finding<'a> {
+	/// On the network, by the announcement of the code's first two digits, waiting up to
+	/// this long for the first.
+	Announced(Duration),
+	/// At a link's endpoint, at its entries, and no other.
+	Link(&'a Link),
+}
+
+/// Calls `attempt` with the device that shows a code, as [`try_each`] does: with each that
+/// announces `announcement`, or with the link's endpoint alone.
+fn try_found<T>(
+	network: &Network,
+	announcement: &str,
+	finding: Finding<'_>,
+	mut attempt: impl FnMut([u8; 32]) -> Result<T, TryFailed>,
+) -> Result<T, NodeError> {
+	match finding {
+		Finding::Announced(timeout) => try_each(network, announcement, timeout, attempt),
+		Finding::Link(link) => attempt(link.endpoint)
+			.map_err(|(TryFailed::Unmatched(error) | TryFailed::Spent(error))| error),
+	}
+}
+
+/// Connects with `protocol` to `device`, which shows a code: where it was found on the
+/// network, or at a link's entries.
+fn connect_found(
+	network: &Network,
+	device: [u8; 32],
+	finding: Finding<'_>,
+	protocol: Protocol,
+) -> Result<Connection, NodeError> {
+	match finding {
+		Finding::Announced(_) => Ok(network.connect(device, protocol, CONNECT_TIMEOUT)?),
+		Finding::Link(link) => {
+			connect_by(network, device, &link.addresses, protocol).map_err(|error| match error {
+				NodeError::NotReached { addresses, why } => {
+					NodeError::LinkNotReached { addresses, why }
+				}
+				error => error,
+			})
+		}
+	}
+}
+
+/// Checks that a link given to join is of the kind `wanted`.
+fn check_link(link: &Link, wanted: LinkKind) -> Result<(), NodeError> {
+	if link.kind == wanted {
+		Ok(())
+	} else {
+		Err(NodeError::OtherLink { link: link.kind })
 	}
 }
 
@@ -666,6 +722,59 @@ pub fn join(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<Joined, NodeError> {
+	join_found(
+		directory,
+		joining,
+		(network, Finding::Announced(timeout)),
+		code,
+		protection,
+		now,
+		rng,
+	)
+}
+
+/// Makes a library by pairing as [`join`] does, with the replica that shows `code` and
+/// `link` beside it, away from its network
+/// ([sync, section 2](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#2-pairing)):
+/// it connects to the link's endpoint at the link's entries, as to a peer's addresses, and
+/// to no other endpoint; and its first sync connects there too.
+///
+/// # Errors
+///
+/// Returns [`NodeError::OtherLink`] for a link to invite to a space,
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries, and
+/// the other errors of [`join`].
+pub fn join_by_link(
+	directory: &Path,
+	joining: Joining,
+	network: &Network,
+	(code, link): (&PairingCode, &Link),
+	protection: &NewProtection<'_>,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<Joined, NodeError> {
+	check_link(link, LinkKind::Pair)?;
+	join_found(
+		directory,
+		joining,
+		(network, Finding::Link(link)),
+		code,
+		protection,
+		now,
+		rng,
+	)
+}
+
+/// Makes a library by pairing with the replica that shows `code`, found as `finding` says.
+fn join_found(
+	directory: &Path,
+	joining: Joining,
+	(network, finding): (&Network, Finding<'_>),
+	code: &PairingCode,
+	protection: &NewProtection<'_>,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<Joined, NodeError> {
 	// Before the code is spent. Copies of replicas made elsewhere stay, and the new one
 	// goes beside them.
 	match Library::replica_folder(directory) {
@@ -678,10 +787,9 @@ pub fn join(
 	let asks_for_secrets = joining.asks_for_secrets();
 	let request = joining.request();
 	let announcement = code.announcement();
-	let (sponsor, mut connection, grant) = try_each(network, &announcement, timeout, |sponsor| {
-		let mut connection = network
-			.connect(sponsor, Protocol::Pair, CONNECT_TIMEOUT)
-			.map_err(|error| TryFailed::Unmatched(error.into()))?;
+	let (sponsor, mut connection, grant) = try_found(network, &announcement, finding, |sponsor| {
+		let mut connection = connect_found(network, sponsor, finding, Protocol::Pair)
+			.map_err(TryFailed::Unmatched)?;
 		match nibkeep_sync::join(&mut connection, &request, code, rng) {
 			Ok(grant) => Ok((sponsor, connection, grant)),
 			Err(error) => {
@@ -706,7 +814,7 @@ pub fn join(
 		.map_err(NodeError::from)
 		.and_then(|_| {
 			connection.close();
-			let mut connection = network.connect(sponsor, Protocol::Sync, CONNECT_TIMEOUT)?;
+			let mut connection = connect_found(network, sponsor, finding, Protocol::Sync)?;
 			let mut syncing = Syncing::new(&mut library, now).trusting(&grant.sponsor);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();
@@ -733,8 +841,7 @@ pub fn join(
 				let _ = library.set_takes_new_spaces(false, now(), rng);
 			}
 			if asks_for_secrets
-				&& let Ok(mut connection) =
-					network.connect(sponsor, Protocol::Sync, CONNECT_TIMEOUT)
+				&& let Ok(mut connection) = connect_found(network, sponsor, finding, Protocol::Sync)
 			{
 				let _ =
 					nibkeep_sync::initiate(&mut connection, &mut Syncing::new(&mut library, now));
@@ -995,14 +1102,52 @@ pub fn join_space(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<JoinedSpace, NodeError> {
+	join_space_found(
+		library,
+		(network, Finding::Announced(timeout)),
+		code,
+		now,
+		rng,
+	)
+}
+
+/// Joins a shared space as [`join_space`] does, invited by the replica that shows `code` and
+/// `link` beside it, away from its network
+/// ([sync, section 7](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#7-invitations)):
+/// it connects to the link's endpoint at the link's entries, and to no other endpoint; and
+/// its first sync of the space connects there too.
+///
+/// # Errors
+///
+/// Returns [`NodeError::OtherLink`] for a link to pair a device,
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries, and
+/// the other errors of [`join_space`].
+pub fn join_space_by_link(
+	library: &mut Library,
+	network: &Network,
+	(code, link): (&PairingCode, &Link),
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<JoinedSpace, NodeError> {
+	check_link(link, LinkKind::Invite)?;
+	join_space_found(library, (network, Finding::Link(link)), code, now, rng)
+}
+
+/// Joins a shared space, invited by the replica that shows `code`, found as `finding` says.
+fn join_space_found(
+	library: &mut Library,
+	(network, finding): (&Network, Finding<'_>),
+	code: &PairingCode,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<JoinedSpace, NodeError> {
 	library.check_not_ai_agent("join spaces")?;
 	library.check_not_revoked(library.personal_space())?;
 	let request = library.invitation_request()?;
 	let announcement = code.invitation_announcement();
-	let (admin, invitation, back) = try_each(network, &announcement, timeout, |admin| {
-		let mut connection = network
-			.connect(admin, Protocol::Invite, CONNECT_TIMEOUT)
-			.map_err(|error| TryFailed::Unmatched(error.into()))?;
+	let (admin, invitation, back) = try_found(network, &announcement, finding, |admin| {
+		let mut connection = connect_found(network, admin, finding, Protocol::Invite)
+			.map_err(TryFailed::Unmatched)?;
 		let mut acceptor = Acceptor::new(library);
 		let accepted = nibkeep_sync::accept(&mut connection, &request, &mut acceptor, code, rng);
 		let (held, taken, back) = (acceptor.held, acceptor.taken, acceptor.back);
@@ -1039,10 +1184,8 @@ pub fn join_space(
 	})?;
 	let space = invitation.offer.space;
 	let started = now();
-	let synced = network
-		.connect(admin, Protocol::Sync, CONNECT_TIMEOUT)
-		.map_err(NodeError::from)
-		.and_then(|mut connection| {
+	let synced =
+		connect_found(network, admin, finding, Protocol::Sync).and_then(|mut connection| {
 			let mut syncing = Syncing::new(library, now).trusting(&invitation.grant.admin);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();

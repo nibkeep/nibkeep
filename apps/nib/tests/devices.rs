@@ -276,6 +276,43 @@ fn the_secrets_go_with_a_device_paired_only_as_asked() {
 	assert!(!parses(&["init", "--name", "Ada", "--secrets"]));
 }
 
+#[test]
+fn a_link_is_asked_for_beside_a_code_and_taken_with_one() {
+	let parses = |arguments: &[&str]| {
+		nibkeep_cli::Cli::try_parse_from(std::iter::once("nib").chain(arguments.iter().copied()))
+			.is_ok()
+	};
+	let relay = "https://relay.example.org";
+	// The endpoint is Ed25519's base point.
+	let link = "nibkeep:pair/mbugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3uy?at=https://relay.example.org";
+	assert!(parses(&["device", "pair", "--link"]));
+	assert!(parses(&["device", "pair", "--link", "--relay", relay]));
+	assert!(parses(&[
+		"space",
+		"invite",
+		"Household",
+		"--link",
+		"--relay",
+		relay
+	]));
+	// A relay names nothing without a link, and is https:// and a host.
+	assert!(!parses(&["device", "pair", "--relay", relay]));
+	assert!(!parses(&["space", "invite", "Household", "--relay", relay]));
+	assert!(!parses(&[
+		"device",
+		"pair",
+		"--link",
+		"--relay",
+		"relay.example.org"
+	]));
+	// A link goes with a code.
+	assert!(parses(&["init", "--join", "37-482-177", "--link", link]));
+	assert!(parses(&["space", "join", "37-482-177", "--link", link]));
+	assert!(!parses(&["init", "--link", link]));
+	assert!(!parses(&["init", "--join", "37-482-177", "--link", relay]));
+	assert!(!parses(&["space", "join", "37-482-177", "--link", relay]));
+}
+
 /// Holds the sync role of the library in `directory`, whose keys the mock keystore holds,
 /// on `port`, with the other replica at `other`, or nowhere it finds, until `stop` is set.
 fn hold(
