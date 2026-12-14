@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::common::{Test, library};
+use crate::common::{Meanwhile, Test, library};
 use nibkeep_cli::CliError;
 use nibkeep_passwords::{GeneratorError, OneTimeCode, OneTimeError};
 
@@ -67,16 +67,32 @@ fn a_copied_secret_is_marked_sensitive_and_cleared_after_a_while() {
 #[test]
 fn what_the_person_copies_meanwhile_stays() {
 	let mut test = with_password("nib secret copy meanwhile");
-	test.copied_meanwhile = Some("a link");
+	test.copied_meanwhile = Some(Meanwhile::Text("a link"));
 	test.answer(&[SECRETS]);
 	let printed = test
 		.nib(&["secret", "copy", "Bank", "password"])
 		.expect("copies");
 	assert!(
-		printed.ends_with("The clipboard holds something else now, which stays.\n"),
+		printed.ends_with("Something was copied since, which stays on the clipboard.\n"),
 		"{printed}"
 	);
 	assert_eq!(test.clip().text.as_deref(), Some("a link"));
+}
+
+#[test]
+fn a_secret_copied_again_by_another_run_keeps_its_time() {
+	let mut test = with_password("nib secret copy again");
+	test.copied_meanwhile = Some(Meanwhile::SecretAgain);
+	test.answer(&[SECRETS]);
+	let printed = test
+		.nib(&["secret", "copy", "Bank", "password"])
+		.expect("copies");
+	assert!(
+		printed.ends_with("Something was copied since, which stays on the clipboard.\n"),
+		"{printed}"
+	);
+	// The other run clears it in its time.
+	assert_eq!(test.clip().text.as_deref(), Some("a sentinel password"));
 }
 
 #[test]

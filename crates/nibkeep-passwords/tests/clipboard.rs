@@ -14,6 +14,8 @@ struct Memory {
 	broken: bool,
 	/// Whether reading fails, as when another program holds the clipboard.
 	busy: bool,
+	/// What it answers whether another board copied the secret again, if not that none did.
+	copied_again: Option<Result<bool, ClipboardError>>,
 }
 
 impl Board for Memory {
@@ -31,6 +33,10 @@ impl Board for Memory {
 			return Err(ClipboardError::new("busy"));
 		}
 		Ok(self.text.clone().map(Zeroizing::new))
+	}
+
+	fn copied_again(&mut self) -> Result<bool, ClipboardError> {
+		self.copied_again.clone().unwrap_or(Ok(false))
 	}
 
 	fn clear(&mut self) -> Result<(), ClipboardError> {
@@ -69,6 +75,27 @@ fn what_was_copied_since_stays() {
 	assert!(!clipboard.clear_if_ours().expect("read"));
 	assert_eq!(clipboard.board().text.as_deref(), Some("a link"));
 	assert_eq!(clipboard.board().clears, 0);
+}
+
+#[test]
+fn a_secret_that_another_program_copied_again_is_left_for_it_to_clear() {
+	let mut clipboard = clipboard();
+	clipboard.copy_secret("hunter2").expect("copied");
+	clipboard.board().copied_again = Some(Ok(true));
+	assert!(!clipboard.clear_if_ours().expect("read"));
+	assert_eq!(clipboard.board().text.as_deref(), Some("hunter2"));
+	assert!(!clipboard.holds_secret());
+}
+
+#[test]
+fn a_secret_put_back_by_a_program_that_will_not_clear_it_is_cleared() {
+	let mut clipboard = clipboard();
+	clipboard.copy_secret("hunter2").expect("copied");
+	// A program that pastes as plain text puts the text back without its marks.
+	clipboard.board().text = Some("hunter2".to_owned());
+	clipboard.board().sensitive = false;
+	assert!(clipboard.clear_if_ours().expect("read"));
+	assert_eq!(clipboard.board().text, None);
 }
 
 #[test]
@@ -124,6 +151,11 @@ fn a_clipboard_busy_for_a_moment_is_cleared_when_asked_again() {
 	assert!(clipboard.clear_if_ours().is_err());
 	assert!(clipboard.holds_secret());
 	clipboard.board().busy = false;
+	// Nor does it clear, or forget the secret, while it cannot tell whose copy it is.
+	clipboard.board().copied_again = Some(Err(ClipboardError::new("busy")));
+	assert!(clipboard.clear_if_ours().is_err());
+	assert!(clipboard.holds_secret());
+	clipboard.board().copied_again = None;
 	assert!(clipboard.clear_if_ours().expect("read"));
 	assert_eq!(clipboard.board().text, None);
 }

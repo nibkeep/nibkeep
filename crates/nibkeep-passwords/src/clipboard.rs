@@ -1,7 +1,13 @@
 //! Copying secrets to the clipboard: marked as sensitive, so that clipboard histories and
 //! cloud clipboards leave them out, and cleared after a while if the clipboard still holds
-//! them, so that whatever a person copied since stays. Waiting is the caller's: an app has
-//! its own timers, and `nib` its own process.
+//! them, so that whatever a person copied since stays, the same secret copied again by
+//! another program of NibKeep's among it. Waiting is the caller's: an app has its own timers,
+//! and `nib` its own process.
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::fmt;
 use std::time::Duration;
@@ -29,6 +35,19 @@ pub trait Board {
 	/// Returns an error if the clipboard cannot be read.
 	fn text(&mut self) -> Result<Option<Zeroizing<String>>, ClipboardError>;
 
+	/// Whether the secret on the clipboard is another board's copy, as when the person ran
+	/// `nib secret copy` twice, which its own program clears in its time. Asked only where the
+	/// text is that of this board's last sensitive copy. False where nothing tells, such as
+	/// where the platform cannot, or where a program that clears nothing put the text back: the
+	/// secret is then this board's to clear.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the clipboard cannot be read.
+	fn copied_again(&mut self) -> Result<bool, ClipboardError> {
+		Ok(false)
+	}
+
 	/// Empties the clipboard.
 	///
 	/// # Errors
@@ -44,6 +63,10 @@ impl<B: Board + ?Sized> Board for Box<B> {
 
 	fn text(&mut self) -> Result<Option<Zeroizing<String>>, ClipboardError> {
 		(**self).text()
+	}
+
+	fn copied_again(&mut self) -> Result<bool, ClipboardError> {
+		(**self).copied_again()
 	}
 
 	fn clear(&mut self) -> Result<(), ClipboardError> {
@@ -124,8 +147,9 @@ impl<B: Board> Clipboard<B> {
 	}
 
 	/// Clears the clipboard if it still holds the secret copied last; whatever was copied
-	/// since stays. Returns whether it cleared. The clipboard holds the secret no longer
-	/// either way, as far as this clipboard knows; but nothing changes if it fails.
+	/// since stays, also the same secret where another program copied it and clears it itself
+	/// ([`Board::copied_again`]). Returns whether it cleared. Either way, what the clipboard
+	/// holds is no longer this one's to clear; but nothing changes if it fails.
 	///
 	/// # Errors
 	///
@@ -138,7 +162,8 @@ impl<B: Board> Clipboard<B> {
 		let holds = self
 			.board
 			.text()?
-			.is_some_and(|text| self.hash(&text) == copied);
+			.is_some_and(|text| self.hash(&text) == copied)
+			&& !self.board.copied_again()?;
 		if holds {
 			self.board.clear()?;
 		}
@@ -158,7 +183,14 @@ impl<B: Board> Clipboard<B> {
 
 /// The clipboard of a computer: Linux (Wayland, or X11), Windows and macOS.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub struct SystemBoard(arboard::Clipboard);
+pub struct SystemBoard {
+	board: arboard::Clipboard,
+	/// The number of the last secret's copy, if it carries one.
+	#[cfg(target_os = "windows")]
+	number: Option<u32>,
+	#[cfg(target_os = "macos")]
+	number: Option<isize>,
+}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl SystemBoard {
@@ -168,34 +200,36 @@ impl SystemBoard {
 	///
 	/// Returns an error if there is none, such as on Linux without a display.
 	pub fn new() -> Result<Self, ClipboardError> {
-		arboard::Clipboard::new()
-			.map(Self)
-			.map_err(|error| ClipboardError::new(error.to_string()))
+		let board =
+			arboard::Clipboard::new().map_err(|error| ClipboardError::new(error.to_string()))?;
+		Ok(Self {
+			board,
+			#[cfg(any(target_os = "windows", target_os = "macos"))]
+			number: None,
+		})
 	}
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Board for SystemBoard {
 	fn copy(&mut self, text: &str, sensitive: bool) -> Result<(), ClipboardError> {
+		#[cfg(target_os = "windows")]
+		if sensitive {
+			self.number = windows::copy_secret(text)?;
+			return Ok(());
+		}
 		#[cfg_attr(
-			not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+			not(any(target_os = "linux", target_os = "macos")),
 			expect(unused_mut, reason = "no mark for a sensitive copy here")
 		)]
-		let mut set = self.0.set();
+		let mut set = self.board.set();
+		#[cfg(not(target_os = "windows"))]
 		if sensitive {
 			// KDE's mark, which other Linux clipboard managers read too.
 			#[cfg(target_os = "linux")]
 			{
 				use arboard::SetExtLinux;
 				set = set.exclude_from_history();
-			}
-			#[cfg(target_os = "windows")]
-			{
-				use arboard::SetExtWindows;
-				set = set
-					.exclude_from_history()
-					.exclude_from_cloud()
-					.exclude_from_monitoring();
 			}
 			// org.nspasteboard.ConcealedType.
 			#[cfg(target_os = "macos")]
@@ -205,19 +239,36 @@ impl Board for SystemBoard {
 			}
 		}
 		set.text(text)
-			.map_err(|error| ClipboardError::new(error.to_string()))
+			.map_err(|error| ClipboardError::new(error.to_string()))?;
+		#[cfg(target_os = "macos")]
+		if sensitive {
+			self.number = macos::number_copy(&objc2_app_kit::NSPasteboard::generalPasteboard());
+		}
+		Ok(())
 	}
 
 	fn text(&mut self) -> Result<Option<Zeroizing<String>>, ClipboardError> {
-		match self.0.get_text() {
+		match self.board.get_text() {
 			Ok(text) => Ok(Some(Zeroizing::new(text))),
 			Err(arboard::Error::ContentNotAvailable) => Ok(None),
 			Err(error) => Err(ClipboardError::new(error.to_string())),
 		}
 	}
 
+	// On Linux, `arboard` can put no number beside a copy.
+	#[cfg(any(target_os = "windows", target_os = "macos"))]
+	fn copied_again(&mut self) -> Result<bool, ClipboardError> {
+		#[cfg(target_os = "windows")]
+		let number = windows::copy_number()?;
+		#[cfg(target_os = "macos")]
+		let number = macos::copy_number(&objc2_app_kit::NSPasteboard::generalPasteboard());
+		// A program that puts the text back by itself leaves the number out, and one that puts
+		// back all that it found there, such as after pasting something else, keeps it.
+		Ok(number.is_some() && number != self.number)
+	}
+
 	fn clear(&mut self) -> Result<(), ClipboardError> {
-		self.0
+		self.board
 			.clear()
 			.map_err(|error| ClipboardError::new(error.to_string()))
 	}
