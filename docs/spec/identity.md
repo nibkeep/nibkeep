@@ -40,7 +40,7 @@ Users, people, devices, replicas, spaces, groups, backups and recovery codes are
 | | `org.nibkeep.signing-key` | Text: the replica's verifying key, in its text form of 2,646 characters, which holds both halves ([Cryptography](crypto.md#4-signatures)) |
 | | `org.nibkeep.encryption-key` | Text: the replica's encryption key ([Cryptography](crypto.md#5-sealing-to-a-public-key)), which keys are sealed to, its 1,216 bytes in base64url without padding |
 | | `org.nibkeep.endpoint` | Text, last writer wins: the replica's endpoint ID ([Sync](sync.md#1-connections)), its 32 bytes in base64url without padding |
-| | `org.nibkeep.address` | Text, last writer wins: where the replica's peers reach it over the Internet, up to 4 entries of a host and a port ([Sync](sync.md#1-connections)). It counts only where the replica's own key states it, in an ordinary change |
+| | `org.nibkeep.address` | Text, last writer wins: where the replica's peers reach it over the Internet, up to 4 entries of a host and a port, and a relay ([Sync](sync.md#1-connections)). It counts only where the replica's own key states it, in an ordinary change |
 | | `org.nibkeep.owner` | Reference, a role: the user the replica belongs to |
 | | `org.nibkeep.on-device` | Reference: the device the replica is on |
 | | `org.nibkeep.languages` | Text, last writer wins: the languages the app shows values in, ranked |
