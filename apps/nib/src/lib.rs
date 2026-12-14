@@ -4226,15 +4226,15 @@ fn sync_command<E: Environment>(
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
 	}
-	// A device not found is away, as a library's devices often are, and gets the changes
-	// once it syncs with one that has them: only a device found that could not be synced
-	// with fails the sync.
+	// A device not found, or not reached at its addresses, is away, as a library's devices
+	// often are, and gets the changes once it syncs with one that has them: only a device
+	// found that could not be synced with fails the sync.
 	let failed = synced
 		.iter()
 		.filter(|with| {
-			with.synced
-				.as_ref()
-				.is_err_and(|error| !matches!(error, NodeError::NotFound))
+			with.synced.as_ref().is_err_and(|error| {
+				!matches!(error, NodeError::NotFound | NodeError::NotReached { .. })
+			})
 		})
 		.count();
 	match failed {

@@ -617,6 +617,15 @@ pub enum NodeError {
 	/// A replica to sync with was not found on the network.
 	#[error("not found on the network")]
 	NotFound,
+	/// A replica to sync with was found neither on the network nor at the addresses that it
+	/// states: it is away, as when it is off, or this device is offline.
+	#[error("not found on the network, nor reached at {addresses}: {why}")]
+	NotReached {
+		/// The addresses that it states, for people.
+		addresses: String,
+		/// Why the last of them failed.
+		why: String,
+	},
 	/// This replica was revoked from another device: it can change nothing, and no other
 	/// device syncs with it.
 	#[error("this device was revoked from another of yours; pair it again to use the library here")]

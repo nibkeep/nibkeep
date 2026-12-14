@@ -520,9 +520,9 @@ impl McpServer {
 				let printed = output::synced_with(&synced, true, &mut text);
 				// A device not found is away, which is no error, as for nib sync.
 				let failed = synced.iter().any(|with| {
-					with.synced
-						.as_ref()
-						.is_err_and(|error| !matches!(error, NodeError::NotFound))
+					with.synced.as_ref().is_err_and(|error| {
+						!matches!(error, NodeError::NotFound | NodeError::NotReached { .. })
+					})
 				});
 				match printed {
 					Ok(()) => (String::from_utf8_lossy(&text).trim().to_owned(), failed),

@@ -105,7 +105,7 @@ For files that need no such history, such as photos, put a folder inside the lib
 
 ## Add a second computer
 
-Both computers must be on the same home network: NibKeep does not sync over the Internet yet. On the first, ask for a code:
+Both computers must be on the same home network to pair. Afterwards they sync wherever they find each other on a network, and away from home with a device that states an address, such as [a NAS](NAS.md#reach-it-from-away). On the first, ask for a code:
 
 ```console
 $ nib device pair

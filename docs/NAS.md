@@ -8,12 +8,14 @@ This page uses the folder `/var/lib/nibkeep`, a library named `family`, and a co
 
 ## Install nib and nibsync
 
-Put `nib` and `nibsync` in `/usr/local/bin`. Each [release](https://github.com/nibkeep/nibkeep/releases) has them built for Linux on x86_64. For another processor, such as the ARM of many NAS, build them with a current stable [Rust](https://rustup.rs/) toolchain:
+Put `nib` and `nibsync` in `/usr/local/bin`. Each [release](https://github.com/nibkeep/nibkeep/releases) has static builds that run on any Linux: `x86_64-unknown-linux-musl` for x86_64, and `aarch64-unknown-linux-musl` for 64-bit ARM, such as many NAS and the Raspberry Pi. Download the archive for the NAS's processor, [check it](Development.md#verifying-a-release), and install both programs. The archive also holds, in `service/`, the files that the steps below use:
 
 ```sh
-cargo install --locked nibkeep-cli
-sudo install -m 755 ~/.cargo/bin/nib ~/.cargo/bin/nibsync /usr/local/bin/
+mkdir nibkeep && tar -xzf nibkeep-cli-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz -C nibkeep
+sudo install -m 755 nibkeep/nib nibkeep/nibsync /usr/local/bin/
 ```
+
+For another processor, build them with a current stable [Rust](https://rustup.rs/) toolchain: `cargo install --locked nibkeep-cli`. A NAS that runs containers can run [the image](Development.md#the-image-for-containers) instead.
 
 ## Make a user for it
 
@@ -52,7 +54,7 @@ nib device mark nas --archive
 
 ## Start the service
 
-Copy [`nibsync@.service`](https://github.com/nibkeep/nibkeep/blob/main/apps/nib/service/nibsync@.service) to `/etc/systemd/system/`. Copy [`nibsync@.conf.example`](https://github.com/nibkeep/nibkeep/blob/main/apps/nib/service/nibsync@.conf.example) to `/etc/nibkeep/family.conf`, and set the library's folder, its key file and its port there. Then start it, now and at every boot:
+Copy [`nibsync@.service`](https://github.com/nibkeep/nibkeep/blob/main/apps/nib/service/nibsync@.service), from the archive's `service/` folder, to `/etc/systemd/system/`. Copy [`nibsync@.conf.example`](https://github.com/nibkeep/nibkeep/blob/main/apps/nib/service/nibsync@.conf.example) to `/etc/nibkeep/family.conf`, and set the library's folder, its key file and its port there. Then start it, now and at every boot:
 
 ```sh
 sudo systemctl daemon-reload
@@ -81,7 +83,24 @@ ReadWritePaths=/srv/nibkeep
 
 The service takes connections on one UDP port, 53300 unless `family.conf` names another, and on no other. If another program has the port, it says so in the journal and ends, and systemd starts it again every 10 seconds until the port is free. If the NAS has a firewall, let in that port, and UDP port 5353 for finding devices at home.
 
-Forward the same UDP port on your router to the NAS, so that devices away from home can reach it. NibKeep does not sync over the Internet yet: until it does, your devices sync with the NAS at home.
+## Reach it from away
+
+At home, your devices find the NAS on the network by themselves. Away from home, they reach it at an address that the NAS states: your router's public address, or a DNS name for it, and the port that the router forwards to the NAS.
+
+1. On the router, forward the service's UDP port to the NAS.
+2. Find the router's public address on its status page. If your provider changes it now and then, use a name from a dynamic DNS service that follows it, such as `home.example.org`.
+3. State the address on the NAS, as the user `nibkeep`:
+
+   ```sh
+   sudo -u nibkeep -H nib --library /var/lib/nibkeep/family \
+       --key-file /var/lib/nibkeep/family.key device address home.example.org:53300
+   ```
+
+Your devices learn the address as they sync, at home or with another device that has it. On the laptop, `nib sync`, then `nib device list` shows the NAS as reached at that address. Away from home, a device that does not find the NAS on its network connects to it there. Give up to four addresses, such as an IPv4 address and an IPv6 address; `nib device address --clear` takes them away.
+
+Every member of a space that the NAS holds sees the address, and so learns where your home is on the Internet. Pairing a device, and joining a space by an invitation's code, still need the home network.
+
+Some providers share one public address among many homes. Their routers forward no port from the Internet: if the address on the router's status page is not the one that websites see, or is in `100.64.0.0/10`, your devices sync with the NAS at home only.
 
 ## Stop or update it
 

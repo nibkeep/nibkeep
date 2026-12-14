@@ -29,6 +29,10 @@ type AiAgent<'a> = (&'a str, &'a [SpaceId]);
 /// How long connecting to a replica found on the network may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a replica gives each address that a peer states, when it connects to it there
+/// ([sync, section 1](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
+pub const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a sponsor waits for the new replica's first sync, after pairing.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_mins(2);
 
@@ -1099,8 +1103,10 @@ pub fn sync_with_others(
 /// Syncs once with each of `peers` whose endpoint is among those `found` on the network,
 /// one after the other, as [`sync_with_others`] does once it found them: so that a program
 /// can look for the others with the library closed, with [`Library::peers`] and
-/// [`Network::find`]. A peer that was not found is in the result as
-/// [`NodeError::NotFound`].
+/// [`Network::find`]. A peer that was not found it connects to at the addresses that it
+/// states, if any ([`connect_at_addresses`]). A peer that was not found and states none is
+/// in the result as [`NodeError::NotFound`]; one that was not reached there either, as
+/// [`NodeError::NotReached`].
 pub fn sync_with_found(
 	library: &mut Library,
 	network: &Network,
@@ -1115,8 +1121,55 @@ pub fn sync_with_found(
 		.collect()
 }
 
-/// Syncs once with `replica`, if its endpoint is among those `found`, putting to it the
-/// challenges that `removals` has for it, if a pass is given.
+/// Connects to the endpoint `peer` for a sync at the addresses it states: looks up each
+/// entry's host, then tries the addresses it got one after the other, each for
+/// [`ADDRESS_TIMEOUT`], until one connects. An endpoint that answers but refuses ends the
+/// tries, as it is the peer.
+///
+/// # Errors
+///
+/// Returns [`NodeError::NotReached`] if none connects, with why the last failed, and
+/// [`NodeError::Network`] with [`NetError::Refused`] if the peer refused.
+pub fn connect_at_addresses(
+	network: &Network,
+	peer: [u8; 32],
+	addresses: &[crate::Address],
+) -> Result<Connection, NodeError> {
+	let mut why = "no address".to_owned();
+	for address in addresses {
+		let resolved = match address.resolve() {
+			Ok(resolved) if resolved.is_empty() => {
+				why = format!("{address} has no address");
+				continue;
+			}
+			Ok(resolved) => resolved,
+			Err(error) => {
+				why = format!("{address}: {error}");
+				continue;
+			}
+		};
+		for socket in resolved {
+			match network.connect_at(peer, &[socket], Protocol::Sync, ADDRESS_TIMEOUT) {
+				Ok(connection) => return Ok(connection),
+				Err(NetError::Refused) => return Err(NetError::Refused.into()),
+				Err(NetError::Timeout) => why = format!("{address}: no answer in time"),
+				Err(error) => why = format!("{address}: {error}"),
+			}
+		}
+	}
+	Err(NodeError::NotReached {
+		addresses: addresses
+			.iter()
+			.map(ToString::to_string)
+			.collect::<Vec<_>>()
+			.join(", "),
+		why,
+	})
+}
+
+/// Syncs once with `replica`, if its endpoint is among those `found`, or else at the
+/// addresses that it states, putting to it the challenges that `removals` has for it, if a
+/// pass is given.
 fn sync_one(
 	library: &mut Library,
 	network: &Network,
@@ -1125,7 +1178,7 @@ fn sync_one(
 	(now, rng): (&dyn Fn() -> u64, &mut impl CryptoRng),
 	removals: Option<&mut Removals>,
 ) -> SyncedWith {
-	let Some(endpoint) = replica.endpoint.filter(|endpoint| found.contains(endpoint)) else {
+	let Some(endpoint) = replica.endpoint else {
 		return SyncedWith {
 			replica,
 			synced: Err(NodeError::NotFound),
@@ -1133,41 +1186,47 @@ fn sync_one(
 			deleted: Vec::new(),
 		};
 	};
+	let started = now();
+	let connected = if found.contains(&endpoint) {
+		network
+			.connect(endpoint, Protocol::Sync, CONNECT_TIMEOUT)
+			.map_err(NodeError::from)
+	} else if replica.addresses.is_empty() {
+		Err(NodeError::NotFound)
+	} else {
+		connect_at_addresses(network, endpoint, &replica.addresses)
+	};
 	let mut refused = 0;
 	let mut deleted = Vec::new();
-	let started = now();
-	let result = network
-		.connect(endpoint, Protocol::Sync, CONNECT_TIMEOUT)
-		.map_err(NodeError::from)
-		.and_then(|mut connection| {
-			// What the checkouts held before, to tell whether purges that arrive leave
-			// their copies unchanged.
-			let known = library.checkout_contents().unwrap_or_default();
-			let mut syncing = Syncing::new(library, now);
-			if let Some(removals) = removals {
-				syncing = syncing.proving(removals);
-			}
-			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
-			refused = syncing.refused();
-			// Saves what a sync that failed received.
-			drop(syncing);
-			connection.close();
-			let synced = synced?;
-			library.settle_keys(now(), rng)?;
-			// What a restore that came brought back, and a wait that the marks changed.
-			let _ = library.settle_waiting(now());
-			// The sync is done; a later one settles what this one could not.
-			deleted = library
-				.settle_checkouts(&known, now(), rng)
-				.unwrap_or_default();
-			// What moves left behind, now that another device holds what moved.
-			deleted.extend(
-				library
-					.settle_moves(&synced, started, now(), rng)
-					.unwrap_or_default(),
-			);
-			Ok(synced)
-		});
+	let result = connected.and_then(|mut connection| {
+		// What the checkouts held before, to tell whether purges that arrive leave
+		// their copies unchanged.
+		let known = library.checkout_contents().unwrap_or_default();
+		let mut syncing = Syncing::new(library, now);
+		if let Some(removals) = removals {
+			syncing = syncing.proving(removals);
+		}
+		let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
+		refused = syncing.refused();
+		// Saves what a sync that failed received.
+		drop(syncing);
+		connection.close();
+		let synced = synced?;
+		library.settle_keys(now(), rng)?;
+		// What a restore that came brought back, and a wait that the marks changed.
+		let _ = library.settle_waiting(now());
+		// The sync is done; a later one settles what this one could not.
+		deleted = library
+			.settle_checkouts(&known, now(), rng)
+			.unwrap_or_default();
+		// What moves left behind, now that another device holds what moved.
+		deleted.extend(
+			library
+				.settle_moves(&synced, started, now(), rng)
+				.unwrap_or_default(),
+		);
+		Ok(synced)
+	});
 	SyncedWith {
 		replica,
 		synced: result,

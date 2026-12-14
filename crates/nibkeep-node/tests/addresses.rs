@@ -2,10 +2,17 @@
 //! record in each space it holds, which count only where its own key states them
 //! (`docs/spec/sync.md`, section 1).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use crate::common::devices::Devices;
+use crate::common::holders::{
+	Stops, Told, caller, clock, free_port, hold, paired, told, wait_until,
+};
 use crate::common::{invite_member, now, sync_in_memory, today, user_library};
 use nibkeep_model::{Value, fields};
-use nibkeep_node::{Address, Edit, Library, MemberRole};
+use nibkeep_net::{Network, Options};
+use nibkeep_node::{Address, Closed, Edit, Library, MemberRole, NodeError, sync_with_others};
 use nibkeep_testkit::TestRng;
 
 /// The NAS of [`Devices`], which states the addresses.
@@ -150,4 +157,130 @@ fn a_member_reads_the_addresses_in_the_space_that_they_share() {
 		ada.state_addresses(&stated, at, &mut rng).expect("states"),
 		0
 	);
+}
+
+/// Has the desk state `entries` as its addresses, and the laptop read them.
+fn state_on_the_desk(laptop: &Closed, desk: &Closed, entries: &[&str]) {
+	let mut rng = TestRng::new("stating on the desk");
+	let mut laptop = laptop.open().expect("opens");
+	let mut desk = desk.open().expect("opens");
+	desk.state_addresses(&addresses(entries), clock(), &mut rng)
+		.expect("states");
+	let (first, second) = sync_in_memory(&mut laptop, &mut desk, clock() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	assert_eq!(of_the_peer(&laptop), addresses(entries));
+}
+
+/// Syncs the laptop once with the others, over an endpoint that finds nobody on the
+/// network and takes no connections: what came of its sync with the desk.
+fn laptop_syncs(laptop: &Closed) -> Result<(usize, usize), NodeError> {
+	let (mut library, network) = caller(laptop);
+	let mut rng = TestRng::new("the laptop syncs");
+	let mut synced = sync_with_others(
+		&mut library,
+		&network,
+		Duration::from_millis(200),
+		&clock,
+		&mut rng,
+	)
+	.expect("syncs with the others");
+	assert_eq!(synced.len(), 1);
+	synced.remove(0).synced.map(|synced| {
+		synced
+			.spaces
+			.iter()
+			.fold((0, 0), |(received, sent), space| {
+				(received + space.received.changes, sent + space.sent.changes)
+			})
+	})
+}
+
+#[test]
+fn a_device_that_does_not_find_another_on_its_network_syncs_at_its_address() {
+	let devices = paired("reached at an address");
+	let port = free_port();
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&["unresolvable.invalid:53300", &format!("127.0.0.1:{port}")],
+	);
+	// Not reached while nothing answers there; away, not failed.
+	let away = laptop_syncs(&devices.laptop);
+	assert!(
+		matches!(&away, Err(NodeError::NotReached { addresses, .. }) if addresses.contains("unresolvable.invalid:53300")),
+		"{away:?}"
+	);
+	let stop = AtomicBool::new(false);
+	let told_here = Told::default();
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&devices.desk, port, &stop, &told_here));
+		let _stops = Stops(&stop);
+		wait_until("the holder starts", || told(&told_here, "started", ""));
+		// The first address does not resolve, so the second is tried.
+		laptop_syncs(&devices.laptop).expect("syncs at the second address");
+		wait_until("the desk answers", || told(&told_here, "answered", ""));
+		stop.store(true, Ordering::SeqCst);
+	});
+}
+
+#[test]
+fn an_address_where_another_endpoint_answers_is_not_reached() {
+	let devices = paired("another endpoint there");
+	let port = free_port();
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&[&format!("127.0.0.1:{port}")],
+	);
+	// Another endpoint takes connections at the desk's address: TLS proves it is not the
+	// desk's.
+	let other = Network::start(
+		&[7; 32],
+		Options {
+			discovery: false,
+			port: Some(port),
+			accept: true,
+		},
+	)
+	.expect("starts");
+	assert_eq!(other.port(), Some(port));
+	let wrong = laptop_syncs(&devices.laptop);
+	assert!(
+		matches!(&wrong, Err(NodeError::NotReached { .. })),
+		"{wrong:?}"
+	);
+	assert!(
+		other
+			.accept(Some(Duration::ZERO))
+			.expect("accepts")
+			.is_none()
+	);
+}
+
+#[test]
+fn a_holder_connects_to_a_device_that_states_an_address_once_it_takes_the_role() {
+	let devices = paired("holders at addresses");
+	let (laptop_port, desk_port) = (free_port(), free_port());
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&[&format!("127.0.0.1:{desk_port}")],
+	);
+	let stop = AtomicBool::new(false);
+	let (on_laptop, on_desk) = (Told::default(), Told::default());
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&devices.desk, desk_port, &stop, &on_desk));
+		let _stops = Stops(&stop);
+		wait_until("the desk's holder starts", || told(&on_desk, "started", ""));
+		scope.spawn(|| hold(&devices.laptop, laptop_port, &stop, &on_laptop));
+		// Neither finds the other on the network; the laptop connects to the desk at its
+		// address, as the desk states one and the laptop none.
+		wait_until("the laptop syncs with the desk", || {
+			told(&on_laptop, "Synced", "synced: Ok")
+		});
+		wait_until("the desk answers", || told(&on_desk, "answered", ""));
+		stop.store(true, Ordering::SeqCst);
+	});
+	assert!(!told(&on_desk, "Synced", ""), "the desk connects to no one");
 }

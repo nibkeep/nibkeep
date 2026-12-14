@@ -97,10 +97,11 @@ pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
 pub use network::{
-	Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired, RemovalPass, Showing,
-	SyncedWith, Waiting, WrongTry, answer, answer_connection, invite, invite_closed, join,
-	join_space, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
-	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
+	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
+	RemovalPass, Showing, SyncedWith, Waiting, WrongTry, answer, answer_connection,
+	connect_at_addresses, invite, invite_closed, join, join_space, pair, pair_ai_agent,
+	pair_ai_agent_in, pair_closed, pair_device, pair_giving_secrets, remove_unkept, retry_in_use,
+	sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::PassphraseParams;
 pub use nibkeep_governance::Role as MemberRole;

@@ -60,6 +60,10 @@ const LENT_TRY: Duration = Duration::from_secs(2);
 /// How soon a pass of removals that had room for no more is followed by another.
 const REMOVE_SOON: Duration = Duration::from_secs(10);
 
+/// How often the holder connects to a replica that states addresses and that it does not
+/// find on the network, unless it synced with it meanwhile.
+const ADDRESS_EVERY: Duration = Duration::from_mins(5);
+
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
@@ -1245,9 +1249,23 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		state.connecting = true;
 		state.running += 1;
 		let (finished, kept) = (finished.clone(), state.holder.kept);
-		let peers = state.holder.peers.clone();
+		// Those on the network it connects to there, the others at their addresses.
+		let peers: Vec<crate::Replica> = state
+			.holder
+			.peers
+			.iter()
+			.filter(|peer| {
+				peer.endpoint
+					.is_some_and(|endpoint| due.contains(&endpoint))
+			})
+			.cloned()
+			.collect();
+		let found: BTreeSet<[u8; 32]> = due
+			.iter()
+			.filter(|endpoint| state.holder.present.contains_key(*endpoint))
+			.copied()
+			.collect();
 		scope.spawn(move || {
-			let found = due.iter().copied().collect();
 			let synced = run_syncs(closed, &network, (peers, &found), holding.now, rng);
 			let _ = finished.send(Finished::Synced(synced, kept, asked));
 		});
@@ -1846,6 +1864,15 @@ impl State {
 					if !tried(&with) {
 						continue;
 					}
+					// One not reached at its addresses is away: told, as why may be the
+					// address, but not recorded as a sync that failed.
+					if matches!(with.synced, Err(NodeError::NotReached { .. })) {
+						if let Some(endpoint) = with.replica.endpoint {
+							self.holder.unreached.insert(endpoint);
+						}
+						told(Held::Synced(with));
+						continue;
+					}
 					if let Some(endpoint) = with.replica.endpoint {
 						let counted = counts(&with.synced);
 						self.holder.synced(endpoint, &counted, kept);
@@ -1902,6 +1929,12 @@ struct Holder {
 	present: BTreeMap<[u8; 32], Option<Instant>>,
 	/// When the holder took the role, until it synced with all it found then.
 	taken: Option<Instant>,
+	/// When it last synced with each other replica, by endpoint, or tried to at its
+	/// addresses.
+	tried: BTreeMap<[u8; 32], Instant>,
+	/// The replicas that state addresses and that the last try did not reach there, by
+	/// endpoint: new changes alone do not send the holder to them again.
+	unreached: BTreeSet<[u8; 32]>,
 	quiet: Duration,
 	appear_wait: Duration,
 	/// A source of jitter for the wait after a replica appears.
@@ -1917,6 +1950,8 @@ impl Holder {
 			synced: BTreeMap::new(),
 			present: BTreeMap::new(),
 			taken: None,
+			tried: BTreeMap::new(),
+			unreached: BTreeSet::new(),
 			quiet: holding.quiet,
 			appear_wait: holding.appear_wait,
 			jitter: u64::from_le_bytes(library.endpoint()[..8].try_into().unwrap_or_default()),
@@ -1952,7 +1987,9 @@ impl Holder {
 		if let Ok((received, _)) = synced {
 			let seen = self.synced.entry(endpoint).or_default();
 			*seen = (*seen).max(kept + received);
+			self.unreached.remove(&endpoint);
 		}
+		self.tried.insert(endpoint, Instant::now());
 		self.present.insert(endpoint, None);
 	}
 
@@ -1998,7 +2035,7 @@ impl Holder {
 	/// The endpoints to sync with now, among those on the network: those asked for; one
 	/// that appeared, once its wait is over, which is none in the while after the role is
 	/// taken; and once the changes have been quiet a while, those that have not seen every
-	/// change.
+	/// change. And among those not on the network that state addresses ([`Self::at_addresses`]).
 	fn due(&mut self, asked: Option<&BTreeSet<EntityId>>, now: Instant) -> Vec<[u8; 32]> {
 		let mut due = BTreeSet::new();
 		let quiet = self.grew.is_some_and(|grew| now >= grew + self.quiet);
@@ -2007,6 +2044,10 @@ impl Holder {
 				continue;
 			};
 			let Some(appeared) = self.present.get(&endpoint).copied() else {
+				if self.at_addresses(peer, endpoint, asked, quiet, now) {
+					self.tried.insert(endpoint, now);
+					due.insert(endpoint);
+				}
 				continue;
 			};
 			let behind = self
@@ -2029,6 +2070,40 @@ impl Holder {
 			}
 		}
 		due.into_iter().collect()
+	}
+
+	/// Whether to connect now to `peer`, at `endpoint`, which is not on the network, at the
+	/// addresses that it states: when asked to; once the while after the role is taken is
+	/// over, if not tried since; five minutes after the last sync with it or try; and, once
+	/// the changes have been quiet a while, if it has not seen every change and the last
+	/// try did not fail.
+	fn at_addresses(
+		&self,
+		peer: &crate::Replica,
+		endpoint: [u8; 32],
+		asked: Option<&BTreeSet<EntityId>>,
+		quiet: bool,
+		now: Instant,
+	) -> bool {
+		if peer.addresses.is_empty() {
+			return false;
+		}
+		if asked.is_some_and(|asked| asked.contains(&peer.id)) {
+			return true;
+		}
+		let Some(from) = self.taken.map(|taken| taken + self.appear_wait) else {
+			return false;
+		};
+		if now < from {
+			return false;
+		}
+		let tried = self.tried.get(&endpoint).copied();
+		let behind = self
+			.synced
+			.get(&endpoint)
+			.is_none_or(|kept| *kept < self.kept);
+		tried.is_none_or(|tried| tried < from || now >= tried + ADDRESS_EVERY)
+			|| (quiet && behind && !self.unreached.contains(&endpoint))
 	}
 }
 
