@@ -2258,6 +2258,16 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// Returns an error if the storage of the state or the history cannot be read.
 	pub fn author_of(&self, statement: StatementId) -> Result<Option<KeyId>, S::Error> {
+		Ok(self.asserted(statement)?.map(|(author, _)| author))
+	}
+
+	/// The replica that first asserted a statement, and the time of its change, if this
+	/// replica can read the statement.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage of the state or the history cannot be read.
+	pub fn asserted(&self, statement: StatementId) -> Result<Option<(KeyId, Timestamp)>, S::Error> {
 		let Some(change) = self
 			.state
 			.storage()
@@ -2269,7 +2279,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(self
 			.history
 			.change(ChangeId::from_hash(change))?
-			.map(|change| change.author()))
+			.map(|change| (change.author(), change.timestamp())))
 	}
 
 	fn parents_accepted(&self, change: &Change) -> Result<bool, LogError> {

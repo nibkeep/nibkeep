@@ -284,6 +284,17 @@ pub const POSITION: FieldName = FieldName::from_static("org.nibkeep.position");
 /// A replica's endpoint ID, which its other replicas connect to, as text.
 pub const ENDPOINT: FieldName = FieldName::from_static("org.nibkeep.endpoint");
 
+/// Where a replica's peers reach it over the Internet, as text: up to four entries of a host
+/// and a port, separated by spaces, on its own record, counting only where its own key states
+/// it ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
+/// It came after version 1 of the formats, so it is one of [`ADDED_LATER`].
+pub const ADDRESS: FieldName = FieldName::from_static("org.nibkeep.address");
+
+/// The fields of NibKeep's own that came after version 1 of the formats fixed those that
+/// [`is_known`] names. They stand in ordinary changes. A governing change that states one
+/// keeps it with no effect, as one from a later version (`docs/spec/log.md`, section 1).
+pub const ADDED_LATER: [FieldName; 1] = [ADDRESS];
+
 /// The list that a membership of an ordered list belongs to: a reference.
 pub const LIST: FieldName = FieldName::from_static("org.nibkeep.list");
 

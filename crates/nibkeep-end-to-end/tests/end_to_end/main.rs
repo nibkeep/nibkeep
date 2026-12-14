@@ -13,6 +13,7 @@ mod first_steps;
 mod interrupted;
 mod killed;
 mod lost_phone;
+mod nas;
 mod planner;
 mod recovered;
 mod restored;

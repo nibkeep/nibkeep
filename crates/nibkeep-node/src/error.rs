@@ -605,12 +605,27 @@ pub enum NodeError {
 	/// A sync panicked, which the program that holds the sync role went on after.
 	#[error("the sync failed unexpectedly")]
 	Panicked,
+	/// A sync that another device started while this one answered as many at once as it
+	/// takes, from that device or from all: the other was told to try again later.
+	#[error(
+		"this device answers as many syncs at once as it takes; the other device was told to try again later"
+	)]
+	TooManySyncs,
 	/// The library has no other replica to sync with.
 	#[error("this library has no other device to sync with")]
 	NoOtherReplicas,
 	/// A replica to sync with was not found on the network.
 	#[error("not found on the network")]
 	NotFound,
+	/// A replica to sync with was found neither on the network nor at the addresses that it
+	/// states: it is away, as when it is off, or this device is offline.
+	#[error("not found on the network, nor reached at {addresses}: {why}")]
+	NotReached {
+		/// The addresses that it states, for people.
+		addresses: String,
+		/// Why the last of them failed.
+		why: String,
+	},
 	/// This replica was revoked from another device: it can change nothing, and no other
 	/// device syncs with it.
 	#[error("this device was revoked from another of yours; pair it again to use the library here")]
@@ -780,6 +795,20 @@ impl NodeError {
 		matches!(self, Self::Store(StoreError::InUse))
 	}
 
+	/// Whether the program may go on after the error, which passes: the process or the system
+	/// had no more files to open, or a database could not be opened, as when files ran out.
+	#[must_use]
+	pub fn may_pass(&self) -> bool {
+		match self {
+			Self::File { error, .. } | Self::Store(StoreError::Io(error)) => out_of_files(error),
+			Self::Store(StoreError::Database(rusqlite::Error::SqliteFailure(failure, _))) => {
+				failure.code == rusqlite::ErrorCode::CannotOpen
+			}
+			Self::Network(NetError::Start(why)) => why.contains(&out_of_files_error().to_string()),
+			_ => false,
+		}
+	}
+
 	/// Whether a pairing or an invitation failed because the code that a device typed did not
 	/// match the one shown.
 	#[must_use]
@@ -792,6 +821,26 @@ impl NodeError {
 		let path = path.to_owned();
 		move |error| Self::File { path, error }
 	}
+}
+
+/// Whether an error of the system says that the process, or the system, has no more files
+/// to open.
+pub(crate) fn out_of_files(error: &io::Error) -> bool {
+	#[cfg(unix)]
+	return matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+	// ERROR_TOO_MANY_OPEN_FILES.
+	#[cfg(windows)]
+	return error.raw_os_error() == Some(4);
+	#[cfg(not(any(unix, windows)))]
+	return false;
+}
+
+/// The error of the system that says that the process has no more files to open.
+fn out_of_files_error() -> io::Error {
+	#[cfg(unix)]
+	return io::Error::from_raw_os_error(libc::EMFILE);
+	#[cfg(not(unix))]
+	return io::Error::from_raw_os_error(4);
 }
 
 /// What [`NodeError::SecretsNeeded`] says: of one secret file, or of several.

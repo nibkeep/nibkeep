@@ -133,7 +133,7 @@ impl McpServer {
 		let mut silent = NoTerminal::new(environment);
 		let opened = open(
 			&found.folder.join(LIBRARY_DATA),
-			cli.passphrase_file.as_deref(),
+			cli.given(),
 			&mut silent,
 			&mut Timings::default(),
 		);
@@ -241,14 +241,14 @@ impl McpServer {
 			.synced
 			.is_some_and(|at| at > changed && now.saturating_sub(at) < SYNCED_MILLIS);
 		if now.saturating_sub(changed) >= QUIET_MILLIS && !tried_since {
-			let _ = self.sync(self.wait, environment);
+			let _ = self.sync(self.wait, false, environment);
 		}
 	}
 
 	/// Syncs what the AI agent changed since the last sync, as the server ends.
 	pub fn finish<E: Environment>(mut self, environment: &mut E) {
 		if self.changed.is_some() {
-			let _ = self.sync(self.wait, environment);
+			let _ = self.sync(self.wait, true, environment);
 		}
 	}
 
@@ -427,7 +427,8 @@ impl McpServer {
 				.is_none_or(|at| now.saturating_sub(at) >= SYNCED_MILLIS)
 		{
 			// A sync that finds nobody holds up nothing: the tool works on what the replica has.
-			let _ = self.sync(self.wait, environment);
+			// So it connects to none at their addresses, which may not answer for a while.
+			let _ = self.sync(self.wait, false, environment);
 		}
 		// A view of the past is no reading of what an edit replaces.
 		let past = arguments.get("as_of").is_some_and(|given| !given.is_null());
@@ -514,15 +515,15 @@ impl McpServer {
 				);
 			}
 		};
-		match self.sync(wait, environment) {
+		match self.sync(wait, true, environment) {
 			Ok(synced) => {
 				let mut text = Vec::new();
 				let printed = output::synced_with(&synced, true, &mut text);
 				// A device not found is away, which is no error, as for nib sync.
 				let failed = synced.iter().any(|with| {
-					with.synced
-						.as_ref()
-						.is_err_and(|error| !matches!(error, NodeError::NotFound))
+					with.synced.as_ref().is_err_and(|error| {
+						!matches!(error, NodeError::NotFound | NodeError::NotReached { .. })
+					})
 				});
 				match printed {
 					Ok(()) => (String::from_utf8_lossy(&text).trim().to_owned(), failed),
@@ -560,6 +561,7 @@ impl McpServer {
 	fn sync<E: Environment>(
 		&mut self,
 		wait: Duration,
+		at_addresses: bool,
 		environment: &mut E,
 	) -> Result<Vec<SyncedWith>, CliError> {
 		self.synced = Some(environment.now());
@@ -572,8 +574,19 @@ impl McpServer {
 		let Served::Own(library) = &mut self.served else {
 			unreachable!("only an AI agent's own replica syncs")
 		};
-		let synced =
-			nibkeep_node::sync_with_others(library, network, wait, &now, environment.rng())?;
+		let synced = if at_addresses {
+			nibkeep_node::sync_with_others(library, network, wait, &now, environment.rng())?
+		} else {
+			// Only those found on the network.
+			let mut peers = library.peers()?;
+			let endpoints = peers.iter().filter_map(|peer| peer.endpoint).collect();
+			let found = network.find(&endpoints, wait);
+			peers.retain(|peer| {
+				peer.endpoint
+					.is_some_and(|endpoint| found.contains(&endpoint))
+			});
+			nibkeep_node::sync_with_found(library, network, peers, &found, &now, environment.rng())
+		};
 		if synced.iter().any(|with| with.synced.is_ok()) {
 			self.changed = None;
 		}

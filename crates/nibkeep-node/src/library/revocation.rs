@@ -464,6 +464,9 @@ impl Library {
 		if settled.is_ok() {
 			settled = replaced;
 		}
+		// The addresses it states, in a space that the sync gave it too, or where another
+		// replica wrote over them; a space that cannot take them now follows next time.
+		let _ = self.keep_addresses_in_step(wall_millis, rng);
 		// The drops that this device makes, which the sync may have moved on.
 		let dropped = self.settle_drops(wall_millis, rng);
 		if settled.is_ok() {

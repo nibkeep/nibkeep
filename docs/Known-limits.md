@@ -94,6 +94,7 @@ Devices write apart, each trusts the others it was paired with, and no server or
 - **Two groups that each hold the other,** which two admins can make at once, give nothing through the cycle; a member of one acts in the other only through a third space or group that holds both. An admin takes one of them out to mend it.
 - **An AI agent that writes changes without NibKeep's programs can take statements away from the library's records,** such as a type's field or a policy's number, and delete, restore or merge such records or a Git repository's, which its own replica refuses ([technical design](Technical-design.md#14-ai-agents)), as replicas judge its change by the payload alone. Stating again what it took away undoes it. A clone still trusts a repository record that lost its pin or its deletion this way, as the addresses are still the person's. Any AI agent may take values away from the person's data, and delete it, which history shows. *Mitigation:* history offers to undo what an agent took away; a rule for every replica would need retractions to name their fields, a change of the formats not made before version 1.
 - **A thief who steals and unlocks a waiting archive node** reads what waits there until its wait ends.
+- **Whoever reads a server's key file has the library's keys** ([technical design](Technical-design.md#106-syncing-from-login)), and so does whoever reads a backup of the server's disk that holds it; the file itself is all it takes. Only the service's user may read it, and it never unlocks the secrets. *Mitigation:* the key file sealed to the server's TPM, as systemd's encrypted credentials are, so that a disk taken away unlocks nothing.
 - **Android's decoders read a picked file before the engine does,** so a crafted picture that the person picks reaches them; one from another device never does.
 
 ### Devices that write apart
@@ -130,6 +131,8 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 - **`nib mcp serve` on an AI agent's own replica holds it open** while it runs, so `nib` cannot use that copy meanwhile. On the user's replica, it opens the library for each tool call.
 - **The guard for builds under development covers only what cargo starts in the workspace** ([the plan](Plan.md#guards-for-builds-under-development)): a `nib` run straight from `target/debug`, or by `cargo run` outside the workspace, still looks above its folder and takes `NIBKEEP_LIBRARY` from the shell. The agents' rule to use scratch libraries covers those.
 - **`nib init --join` does not hold the sync role while it joins,** as no other program has the new replica open yet.
+- **A server serves one library for each `nibsync --service`,** each on a UDP port of its own that the router forwards, as each library's replica has its own endpoint key.
+- **A server under a key file is made only by joining.** `nib recovery restore` and `nib recovery from-copy` refuse `--key-file`: a library comes back on a computer, which the server then joins. `nib protect` moves a library from its key file to a typed passphrase or the keystore, never to a new key file.
 - **A new device tries each device that announces its code's first two digits, lowest ID first** ([sync](spec/sync.md#2-pairing)), so when two pairings at once share those digits, 1 in 90, each try of the person whose device sorts later also spends one of the other's three tries, so two mistyped codes and a right one can spend the other's code. A try that reaches a device during its first sync waits until that sync ends. *Mitigation:* the other device answers that it is busy while it syncs.
 - **Outside the personal space, a code's record has no type and no name,** as a viewer may write nothing else there; `nib recovery list` names a code from the personal space.
 - **Which devices hold a space is read from their choices** in the personal space, so a device that asked for a space and was not given it yet, or that dropped it and asked again, shows as holding it, in `nib space list` and wherever a revocation, a recovery or a backup update names a space's holders, until a device that holds the space approves the request.
@@ -236,13 +239,26 @@ Each of these reads more as the library grows. Most can keep what they compute i
 - **A diff or a merge past its limits** ([merging text](spec/merge.md#2-differences)), as of a long file rewritten in many places, finds more changes than were made: `nib diff` shows lines that did not change, and a merge clashes where it could merge. **The work outside the limits grows with the text:** a merge holds about 36 bytes for each byte of its three texts, so two files near the 64 MiB that a tree reads would take gigabytes, more than a phone has, and its worst case within the limits takes over two seconds on a phone's slower cores. *Mitigation:* texts over a size merge whole, as content that is no text does, and a lower budget of steps, both measured on phones: a new version of the merge.
 - **An import asserts no statement that the space holds already,** so one brought in before, as from an export of version 1, keeps the history it has there, and its edits made apart compete as values of their own ([Export](spec/export.md#7-importing)). *Mitigation:* assert such a statement again, superseding what the export says it replaced.
 
+### Calls from other devices
+
+The holder of the sync role refuses strangers before it opens the library, and bounds what callers hold ([technical design](Technical-design.md#105-the-sync-role)). What remains:
+
+- **Every connection costs its handshake first,** with ML-KEM, before any check, and a caller can make up endpoint keys at will. Stalled connections are closed after 10 seconds, but new ones keep coming. *Mitigation:* QUIC's address validation and a limit by address, both before the handshake.
+- **The limits count connections, not addresses:** one caller can hold the 64 places where strangers wait, 10 seconds at a time, and so keep out a device that pairs, joins or comes back by a recovery code, while known replicas pass. *Mitigation:* a share of the places for each address.
+- **A known device can hold two answers for five minutes each,** with a library open for each, by stalling between messages. *Mitigation:* a shorter wait until the first space's reconciliation begins.
+- **A hello with many recovery listings must come whole within 10 seconds:** a listing is about 5.5 KB, so 1,024 take 5.6 MB, which needs some 5 Mbit/s. *Mitigation:* a longer wait for a hello that carries listings.
+- **Each sync answered opens the library anew,** which costs a small board some 270 ms of processor time. *Mitigation:* a few libraries kept open between answers, caught up before each, closed when idle or when another program needs a space alone.
+- **The files that answers take are estimated,** at six for each space, not counted, and Windows has no budget of files, only the counts of answers.
+
 ## 4. Not built yet
 
 ### Relays
 
 Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
-- **Two users sync only on one network,** when their devices meet in one home; an invitation's code works only there too.
+- **Two devices sync only on one network, or where one states an address that the other reaches,** such as a computer at home whose router forwards its port ([finding replicas](Technical-design.md#102-finding-replicas)). A home without a public address has none. Pairing and an invitation's code work only on one network.
+- **A device that is off, at the addresses it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
+- **The MCP server of an AI agent connects to devices at their addresses only when the agent asks it to sync, and as it ends,** not in the syncs before its tools, which may not hold a tool up. *Mitigation:* those syncs on a thread of their own.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
 - **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.
 
@@ -340,6 +356,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **Tests that failed once or twice and passed when run again,** each worth a look if it comes back:
   - The tests of several programs on one replica (`several.rs`) on Windows, where a busy writer keeps another program's opening waiting past SQLite's 5 s. The burst that commits by itself, above, may end it.
   - The end-to-end story of two devices, when every story ran at once, listed the revoked device with its last sync instead of `(revoked)` alone: once as `(synced …; revoked)`, and once as `(last sync failed …: the other device is no replica of this library; revoked)`. Alone, it passed both times.
+  - The end-to-end story of a recovered computer, when every story ran at once, listed the restored device with its last sync, `(synced …; holds the secrets)`, instead of `(holds the secrets)` alone. Alone, it passed.
 
 ### What no test covers
 
@@ -348,4 +365,5 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **The simulation's infected replica writes only part of what its key can sign** (`crates/nibkeep-node/tests/infected_simulation.rs`): changes of the personal space, as a device of the person's or an AI agent's replica, with any parents, times, kinds, keys, purges and statements, also on the replicas' records, secrets keys of its making given to them among them, and in the field of passwords, whole or without their payload or key. It writes no secret statements, blobs or their keys, no keys of its own making or changes signed with them, and no sync messages that misstate what it holds, and is in no space with members; holes there are found only by review or by hand-written tests such as `infected_in_groups.rs`. Its checks of what counts skip a change without its payload or space key, or whose payload does not fit its kind, which adds nothing but is not set aside either. *Mitigation:* each step that widens what a device may write widens what this replica writes, and members, roles and groups are added to it.
 - **The end-to-end tests recover a library only from a backup, asking about each device kept,** not in place of a library that no longer unlocks, nor with `--keep`, which `nib`'s own tests cover in process. *Mitigation:* a story that forgets a library's passphrase and recovers in place, keeping a device with `--keep`.
 - **No end-to-end test copies a secret,** so none checks that `nib secret copy` clears the system's clipboard, nor that it does when its terminal closes: a test would replace what the person at the computer copied. `nib`'s own tests cover copying with a clipboard in memory. *Mitigation:* a story whose terminal the test closes, with a clipboard of its own: in a window station of its own on Windows, and with a display server of its own on Linux.
+- **No test makes the endpoint take another port than the one that `nibsync --service` found free,** as another program would have to take it in between; the service then ends as when the port was taken from the start.
 - **No test covers a code's secrets in a space reached through a group,** nor anyone's secrets there, nor recovering them; a code gets them by the same rule as where its member is in the space itself.

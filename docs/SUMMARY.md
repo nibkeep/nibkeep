@@ -3,6 +3,7 @@
 [Introduction](README.md)
 
 - [Getting started](Getting-started.md)
+  - [Serving a library from a NAS](NAS.md)
 - [Design guidelines](Design.md)
 - [Technical design](Technical-design.md)
 - [Specifications](spec/README.md)

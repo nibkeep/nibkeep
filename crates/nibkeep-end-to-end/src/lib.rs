@@ -299,6 +299,22 @@ impl EndToEnd {
 	/// Panics if the folders cannot be made.
 	#[must_use]
 	pub fn device(&self, name: &str) -> Device {
+		self.device_with(name, false)
+	}
+
+	/// A new device as [`EndToEnd::device`] makes one, but a server, such as a NAS, whose
+	/// commands take the key file `key` in its folder, [`Device::key_file`], rather than its
+	/// passphrase file: nib init --key-file makes it.
+	///
+	/// # Panics
+	///
+	/// Panics if the folders cannot be made.
+	#[must_use]
+	pub fn server(&self, name: &str) -> Device {
+		self.device_with(name, true)
+	}
+
+	fn device_with(&self, name: &str, server: bool) -> Device {
 		let root = self.0.folder.join(name);
 		let folders = Folders {
 			name: name.to_owned(),
@@ -308,6 +324,7 @@ impl EndToEnd {
 			temporary: root.join("temporary"),
 			passphrase_file: root.join("passphrase"),
 			passphrase: format!("The passphrase of {name} in {}", self.0.name),
+			key_file: server.then(|| root.join("key")),
 			git_config: root.join("gitconfig"),
 			ceiling: self.0.folder.clone(),
 			root,
@@ -601,6 +618,9 @@ struct Folders {
 	temporary: PathBuf,
 	passphrase_file: PathBuf,
 	passphrase: String,
+	/// The key file that unlocks a server's library, in place of the passphrase file, which
+	/// nib init --key-file makes.
+	key_file: Option<PathBuf>,
 	/// Git's settings for the device, in place of the person's.
 	git_config: PathBuf,
 	/// The test's folder, in which and above which the program looks for no library.
@@ -658,10 +678,13 @@ impl Folders {
 			("NIBKEEP_NO_KEYSTORE", "1".into()),
 			("NIBKEEP_NO_LOGIN_ENTRY", "1".into()),
 			("NIBKEEP_STATE", self.state.clone().into_os_string()),
-			(
-				"NIBKEEP_PASSPHRASE_FILE",
-				self.passphrase_file.clone().into_os_string(),
-			),
+			match &self.key_file {
+				Some(key_file) => ("NIBKEEP_KEY_FILE", key_file.clone().into_os_string()),
+				None => (
+					"NIBKEEP_PASSPHRASE_FILE",
+					self.passphrase_file.clone().into_os_string(),
+				),
+			},
 			("NIBKEEP_CEILING", self.ceiling.clone().into_os_string()),
 			// Any free port, so that tests run side by side.
 			("NIBKEEP_PORT", "0".into()),
@@ -781,8 +804,29 @@ impl Device {
 		}
 	}
 
+	/// Starts `nibsync`, installed beside nib, with these arguments, in the library's
+	/// folder, with the device's environment, in the background, as
+	/// [`Device::start`] starts nib.
+	#[must_use]
+	pub fn start_nibsync(&self, arguments: &[&str]) -> Running {
+		let program = self
+			.shared
+			.program
+			.with_file_name(format!("nibsync{}", std::env::consts::EXE_SUFFIX));
+		self.start_command(self.folders.command(&program, arguments), false)
+	}
+
+	/// The key file of a server, which [`EndToEnd::server`] made it to take.
+	#[must_use]
+	pub fn key_file(&self) -> Option<&Path> {
+		self.folders.key_file.as_deref()
+	}
+
 	fn start_reading(&self, arguments: &[&str], input: bool) -> Running {
-		let command = self.command(arguments);
+		self.start_command(self.command(arguments), input)
+	}
+
+	fn start_command(&self, command: Command, input: bool) -> Running {
 		let line = self.shared.line(&self.folders, &command);
 		let job = self.shared.jobs.get() + 1;
 		self.shared.jobs.set(job);
@@ -894,6 +938,25 @@ impl Running {
 		});
 		self.shared
 			.write(&format!("# job{} printed {found}\n", self.job));
+		found
+	}
+
+	/// Waits until what it printed on its standard error matches `pattern`, as a service
+	/// writes its log there, and returns the first match.
+	///
+	/// # Panics
+	///
+	/// Panics if the pattern is not a regular expression, or as [`Running::wait_until`] does.
+	#[track_caller]
+	pub fn wait_for_error(&mut self, pattern: &str) -> String {
+		let regex = Regex::new(pattern).expect("a pattern");
+		let found = self.poll(pattern, |process| {
+			regex
+				.find(&process.stderr())
+				.map(|found| found.as_str().to_owned())
+		});
+		self.shared
+			.write(&format!("# job{} wrote {found}\n", self.job));
 		found
 	}
 
@@ -1033,6 +1096,15 @@ impl Running {
 			format!("kill -INT -- -\"$job{}\"\n", self.job)
 		});
 		self.process.interrupt();
+	}
+
+	/// Asks it to end, with what it started, as the system's service manager does, with
+	/// SIGTERM.
+	#[cfg(unix)]
+	pub fn terminate(&mut self) {
+		self.shared
+			.write(&format!("kill -TERM -- -\"$job{}\"\n", self.job));
+		self.process.terminate();
 	}
 
 	/// Closes its standard input, which it then reads to the end.

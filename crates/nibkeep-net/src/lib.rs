@@ -16,13 +16,13 @@ pub use discovery::home_interfaces;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-	ConnectError, ConnectingError, Connection as Quic, ConnectionError, RecvStream, SendStream,
-	TransportErrorCode, presets,
+	ConnectError, ConnectingError, Connection as Quic, ConnectionError, QuicTransportConfig,
+	RecvStream, SendStream, TransportErrorCode, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
@@ -40,12 +40,32 @@ const INVITE: &[u8] = b"nibkeep/invite/2";
 /// The label of the bytes exported from TLS that bind what is signed to one connection.
 const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
 
-/// How long a side waits for the next message: long enough for the other to save what it
-/// received before it answers.
+/// How long a side waits for the next message to begin: long enough for the other to save
+/// what it received before it answers.
 const RECEIVE_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// How long a side that was connected to waits for the other to open its stream.
-const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a side that was connected to waits for the other to open its stream and send its
+/// first message, whole: the side that connects speaks first, at once.
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a message that has begun to come may pause: once the other side sends a message,
+/// its bytes come as fast as the link carries them.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many connections from endpoints that this one does not know may wait for their first
+/// message at once; others that come meanwhile are closed at once.
+pub const MOST_WAITING: usize = 64;
+
+/// How many bytes the first messages of connections from endpoints that this one does not
+/// know take at most, all together, while they come and until they are taken: room for the
+/// longest, so that strangers cannot fill the memory with messages.
+const FIRST_ROOM: u32 = 32 * 1024 * 1024;
+
+const _: () = assert!(MAX_MESSAGE_LEN <= FIRST_ROOM as usize);
+
+/// The code with which a side closes a connection that sent no first message in time, or
+/// that came while too many others waited for theirs.
+const NOT_TAKEN: u32 = 1;
 
 /// How long closing waits for the other side to read what was sent.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,8 +132,8 @@ impl Options {
 	};
 }
 
-/// A connection that another endpoint opened, with its stream, once its handshake is done.
-type Incoming = (Quic, SendStream, RecvStream, Protocol);
+/// A connection that another endpoint opened, with its stream, once its first message came.
+type Incoming = (Quic, SendStream, RecvStream, Protocol, Vec<u8>);
 
 /// Why networking failed.
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +189,9 @@ fn refused(error: &ConnectionError) -> bool {
 /// What mDNS found: each endpoint seen on the network, with what it announces.
 pub(crate) type Seen = Arc<Mutex<BTreeMap<[u8; 32], Option<String>>>>;
 
+/// The endpoints that this one knows, as [`Network::know`] says.
+type Known = Arc<RwLock<BTreeSet<[u8; 32]>>>;
+
 /// This replica's endpoint on the network, which connects to others and takes their
 /// connections.
 pub struct Network {
@@ -187,19 +210,31 @@ pub struct Network {
 	port: Option<u16>,
 	/// The port asked for, and why it could not be had, if the endpoint took another.
 	port_refused: Option<(u16, String)>,
+	/// The endpoints that may call it, whose connections wait for their first message
+	/// beside any number of others.
+	callers: Known,
 }
 
 /// How many connections that others opened wait to be taken.
 const WAITING_CONNECTIONS: usize = 16;
 
 /// Takes in the connections that others open, doing each handshake on its own, until the
-/// endpoint closes; or refuses them all, without `queue`.
-async fn take_in(endpoint: Endpoint, queue: Option<tokio::sync::mpsc::Sender<Incoming>>) {
+/// endpoint closes; or refuses them all, without `queue`. A connection is taken once its
+/// first message came, within [`FIRST_MESSAGE_TIMEOUT`]; one from an endpoint not `known`
+/// waits only while fewer than [`MOST_WAITING`] such do.
+async fn take_in(
+	endpoint: Endpoint,
+	queue: Option<tokio::sync::mpsc::Sender<Incoming>>,
+	known: Known,
+) {
+	let waiting = Arc::new(tokio::sync::Semaphore::new(MOST_WAITING));
+	let room = Arc::new(tokio::sync::Semaphore::new(FIRST_ROOM as usize));
 	while let Some(incoming) = endpoint.accept().await {
 		let Some(queue) = queue.clone() else {
 			incoming.refuse();
 			continue;
 		};
+		let (known, waiting, room) = (known.clone(), waiting.clone(), room.clone());
 		tokio::spawn(async move {
 			let Ok(accepting) = incoming.accept() else {
 				return;
@@ -213,13 +248,116 @@ async fn take_in(endpoint: Endpoint, queue: Option<tokio::sync::mpsc::Sender<Inc
 				INVITE => Protocol::Invite,
 				_ => return,
 			};
-			if let Ok(Ok((send, receive))) =
-				tokio::time::timeout(STREAM_TIMEOUT, quic.accept_bi()).await
-			{
-				let _ = queue.send((quic, send, receive, protocol)).await;
+			let peer = *quic.remote_id().as_bytes();
+			let is_known = known
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.contains(&peer);
+			let place = if is_known {
+				None
+			} else if let Ok(place) = waiting.try_acquire_owned() {
+				Some(place)
+			} else {
+				quic.close(NOT_TAKEN.into(), b"too many connections wait");
+				return;
+			};
+			let first = tokio::time::timeout(FIRST_MESSAGE_TIMEOUT, async {
+				let (send, mut receive) = quic.accept_bi().await.ok()?;
+				let length = read_length(&mut receive, false).await.ok()??;
+				let (first, share) = if place.is_some() {
+					read_first(&mut receive, length, &room).await?
+				} else {
+					let mut first = vec![0; length as usize];
+					read_part(&mut receive, &mut first, false).await.ok()?;
+					(first, None)
+				};
+				Some((send, receive, first, share))
+			})
+			.await;
+			match first {
+				// It keeps its place, and its share of the room, while it waits to be taken.
+				Ok(Some((send, receive, first, share))) => {
+					let _ = queue.send((quic, send, receive, protocol, first)).await;
+					drop(share);
+				}
+				_ => quic.close(NOT_TAKEN.into(), b"no first message in time"),
 			}
+			drop(place);
 		});
 	}
+}
+
+/// How many bytes of a first message from an endpoint not known come at a time, each part
+/// taking its share of the room only once the part before it came.
+const FIRST_PART: u32 = 64 * 1024;
+
+/// Reads the first message, `length` bytes long, of a connection from an endpoint not known
+/// off `stream`, taking its share of `room` part by part as the bytes come: so that only
+/// what was sent takes room, not what a length announces. `None` if it fails or the room
+/// is closed.
+async fn read_first(
+	stream: &mut RecvStream,
+	length: u32,
+	room: &Arc<tokio::sync::Semaphore>,
+) -> Option<(Vec<u8>, Option<tokio::sync::OwnedSemaphorePermit>)> {
+	let mut first = Vec::new();
+	let mut share: Option<tokio::sync::OwnedSemaphorePermit> = None;
+	let mut left = length;
+	while left > 0 {
+		let part = left.min(FIRST_PART);
+		let taken = room.clone().acquire_many_owned(part).await.ok()?;
+		match &mut share {
+			Some(share) => share.merge(taken),
+			None => share = Some(taken),
+		}
+		let start = first.len();
+		first.resize(start + part as usize, 0);
+		read_part(stream, &mut first[start..], false).await.ok()?;
+		left -= part;
+	}
+	Some((first, share))
+}
+
+/// Reads `buffer` whole off `stream`, waiting at most [`STALL_TIMEOUT`] for each part of it,
+/// but for its first byte if `first_waits`. `Ok(false)` if the stream ended before that
+/// byte, where it may end.
+async fn read_part(
+	stream: &mut RecvStream,
+	buffer: &mut [u8],
+	first_waits: bool,
+) -> Result<bool, String> {
+	let mut filled = 0;
+	while filled < buffer.len() {
+		let read = stream.read(&mut buffer[filled..]);
+		let read = if filled == 0 && first_waits {
+			read.await
+		} else {
+			tokio::time::timeout(STALL_TIMEOUT, read)
+				.await
+				.map_err(|_| "the other device stopped sending in the middle of a message")?
+		};
+		match read.map_err(|error| error.to_string())? {
+			Some(count) => filled += count,
+			None if filled == 0 && first_waits => return Ok(false),
+			None => return Err("the stream ended in the middle of a message".to_owned()),
+		}
+	}
+	Ok(true)
+}
+
+/// Reads the next message's length off `stream`: `None` where the stream ended, as it may
+/// between messages. Only its first byte waits as long as the other side takes to begin it,
+/// if `first_waits`.
+async fn read_length(stream: &mut RecvStream, first_waits: bool) -> Result<Option<u32>, String> {
+	let mut length = [0; 4];
+	if !read_part(stream, &mut length, first_waits).await? {
+		return Ok(None);
+	}
+	let length = u32::from_be_bytes(length);
+	if usize::try_from(length).map_or(true, |length| length > MAX_MESSAGE_LEN) {
+		return Err("a message too long".to_owned());
+	}
+	Ok(Some(length))
 }
 
 impl Network {
@@ -244,6 +382,7 @@ impl Network {
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()])
 					.address_lookup(known.clone())
+					.transport_config(one_stream())
 			};
 			let Some(first) = options.port else {
 				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
@@ -274,7 +413,8 @@ impl Network {
 		} else {
 			(None, None)
 		};
-		runtime.spawn(take_in(endpoint.clone(), queue));
+		let known_endpoints = Known::default();
+		runtime.spawn(take_in(endpoint.clone(), queue, known_endpoints.clone()));
 		let discovery = if options.discovery {
 			// The port it took, which is another than the one asked for if that was taken.
 			let port =
@@ -297,7 +437,16 @@ impl Network {
 			discovery,
 			port,
 			port_refused,
+			callers: known_endpoints,
 		})
+	}
+
+	/// Tells the endpoint which others it knows, such as those of the replicas that its
+	/// library syncs with: a connection from one of them waits for its first message however
+	/// many others do, while one from an endpoint not among them waits only while fewer than
+	/// [`MOST_WAITING`] such do, and is closed at once otherwise.
+	pub fn know(&self, endpoints: BTreeSet<[u8; 32]>) {
+		*self.callers.write().unwrap_or_else(PoisonError::into_inner) = endpoints;
 	}
 
 	/// The IPv4 port it takes connections on.
@@ -523,16 +672,28 @@ impl Network {
 				.ok_or_else(|| NetError::Connect("the endpoint was closed".to_owned()))
 		})?;
 		accepted
-			.map(|(quic, send, receive, protocol)| {
-				Connection::new(
+			.map(|(quic, send, receive, protocol, first)| {
+				let mut connection = Connection::new(
 					self.runtime.clone(),
 					self.endpoint(),
 					(quic, send, receive),
 					protocol,
-				)
+				)?;
+				connection.pending = Some(first);
+				Ok(connection)
 			})
 			.transpose()
 	}
+}
+
+/// The transport's settings: the side that connects may open one bidirectional stream at a
+/// time, and no other, so that a connection holds at most one stream's worth of what was
+/// sent and not yet read.
+fn one_stream() -> QuicTransportConfig {
+	QuicTransportConfig::builder()
+		.max_concurrent_bidi_streams(1_u32.into())
+		.max_concurrent_uni_streams(0_u32.into())
+		.build()
 }
 
 /// A builder that binds `port` on every interface, IPv6 too where there is IPv6.
@@ -563,12 +724,14 @@ pub struct Connection {
 	runtime: Arc<Runtime>,
 	quic: Quic,
 	send: SendStream,
+	/// The first message, which came before the connection was taken, until it is received.
+	pending: Option<Vec<u8>>,
 	/// The messages that came, read off the stream as soon as they come, so that the
 	/// connection holds no data unread while this side saves what came before; each with
 	/// its share of the room it takes.
 	received: tokio::sync::mpsc::UnboundedReceiver<Result<Received, String>>,
 	/// What reads the messages off the stream.
-	reader: tokio::task::JoinHandle<()>,
+	reader: Reader,
 	protocol: Protocol,
 	binding: [u8; 32],
 	own: [u8; 32],
@@ -580,6 +743,16 @@ pub struct Connection {
 	failure: Option<String>,
 }
 
+/// What reads a connection's messages off its stream, which stops once this goes, so that
+/// a connection dropped unclosed, as on an error, can close.
+struct Reader(tokio::task::JoinHandle<()>);
+
+impl Drop for Reader {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
 /// How many bytes of messages that came wait to be taken, at most: room for the longest.
 const RECEIVED_ROOM: u32 = 32 * 1024 * 1024;
 
@@ -589,28 +762,23 @@ const _: () = assert!(MAX_MESSAGE_LEN <= RECEIVED_ROOM as usize);
 type Received = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
 
 /// Reads messages off `stream` as they come, into `received`, while they take no more than
-/// `room`, until the stream ends or fails.
+/// `room`, until the stream ends or fails. A message's first byte may take as long as the
+/// other side takes to begin it; the rest of it comes without a pause of [`STALL_TIMEOUT`].
 async fn read_messages(
 	mut stream: RecvStream,
 	room: Arc<tokio::sync::Semaphore>,
 	received: tokio::sync::mpsc::UnboundedSender<Result<Received, String>>,
 ) {
 	loop {
-		let mut length = [0; 4];
-		match stream.read_exact(&mut length).await {
-			Ok(()) => {}
+		let length = match read_length(&mut stream, true).await {
+			Ok(Some(length)) => length,
 			// The end of the stream, where a message may start, is no failure.
-			Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return,
+			Ok(None) => return,
 			Err(error) => {
-				let _ = received.send(Err(error.to_string()));
+				let _ = received.send(Err(error));
 				return;
 			}
-		}
-		let length = u32::from_be_bytes(length);
-		if usize::try_from(length).map_or(true, |length| length > MAX_MESSAGE_LEN) {
-			let _ = received.send(Err("a message too long".to_owned()));
-			return;
-		}
+		};
 		// The room a message takes is its size, within the room there is, so that one as
 		// large as the room still fits.
 		let Ok(share) = room
@@ -621,8 +789,8 @@ async fn read_messages(
 			return;
 		};
 		let mut message = vec![0; length as usize];
-		if let Err(error) = stream.read_exact(&mut message).await {
-			let _ = received.send(Err(error.to_string()));
+		if let Err(error) = read_part(&mut stream, &mut message, false).await {
+			let _ = received.send(Err(error));
 			return;
 		}
 		if received.send(Ok((message, share))).is_err() {
@@ -644,11 +812,12 @@ impl Connection {
 		let peer = *quic.remote_id().as_bytes();
 		let (sender, received) = tokio::sync::mpsc::unbounded_channel();
 		let room = Arc::new(tokio::sync::Semaphore::new(RECEIVED_ROOM as usize));
-		let reader = runtime.spawn(read_messages(receive, room, sender));
+		let reader = Reader(runtime.spawn(read_messages(receive, room, sender)));
 		let mut connection = Self {
 			runtime,
 			quic,
 			send,
+			pending: None,
 			received,
 			reader,
 			protocol,
@@ -695,6 +864,14 @@ impl Connection {
 		self.peer
 	}
 
+	/// The first message of a connection that another endpoint opened, which came before the
+	/// connection was taken, until it is received: so that this side can tell who calls
+	/// before it does anything else.
+	#[must_use]
+	pub fn first_message(&self) -> Option<&[u8]> {
+		self.pending.as_deref()
+	}
+
 	/// Ends the connection, once the other side has read what this side sent, or after a
 	/// few seconds.
 	pub fn close(mut self) {
@@ -710,12 +887,33 @@ impl Connection {
 			self.quic.close(0_u32.into(), b"done");
 		});
 	}
-}
 
-impl Drop for Connection {
-	fn drop(&mut self) {
-		// A connection dropped unclosed, as on an error, stops reading, which lets it close.
-		self.reader.abort();
+	/// Sends `message` as the last, and ends the connection as [`Connection::close`] does,
+	/// without waiting for it: for a side that refuses a connection at once, and goes on.
+	pub fn end_with(self, message: &[u8]) {
+		let Self {
+			runtime,
+			quic,
+			mut send,
+			mut received,
+			reader,
+			..
+		} = self;
+		let Ok(length) = u32::try_from(message.len()) else {
+			return;
+		};
+		let mut bytes = length.to_be_bytes().to_vec();
+		bytes.extend_from_slice(message);
+		runtime.spawn(async move {
+			let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+				let _ = send.write_all(&bytes).await;
+				let _ = send.finish();
+				while received.recv().await.is_some() {}
+			})
+			.await;
+			quic.close(0_u32.into(), b"done");
+			drop(reader);
+		});
 	}
 }
 
@@ -737,6 +935,9 @@ impl Transport for Connection {
 	}
 
 	fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
+		if let Some(first) = self.pending.take() {
+			return Ok(first);
+		}
 		if let Some(failure) = &self.failure {
 			return Err(self.failed(failure));
 		}
@@ -759,7 +960,7 @@ impl Transport for Connection {
 
 	fn has_message(&mut self) -> bool {
 		// The reader passes on whole messages, or why it stopped.
-		self.failure.is_some() || !self.received.is_empty()
+		self.pending.is_some() || self.failure.is_some() || !self.received.is_empty()
 	}
 
 	fn binding(&self) -> [u8; 32] {

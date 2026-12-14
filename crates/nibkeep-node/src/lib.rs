@@ -17,9 +17,10 @@ pub mod plugins;
 pub mod pointer;
 mod recovery_file;
 mod role;
+pub mod service;
 
 pub use background::{
-	Background, BackgroundOptions, BackgroundState, ask_to_sync, ask_to_sync_each,
+	Background, BackgroundOptions, BackgroundState, Told, ask_to_sync, ask_to_sync_each,
 };
 pub use backup::{
 	BackupDrive, BackupFolder, PickerRules, named_at as backup_named_at,
@@ -30,6 +31,7 @@ pub use error::NodeError;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
 };
+pub use library::addresses::{Address, MOST_ADDRESSES, NotAnAddress, addresses_in};
 pub use library::approvals::PluginApproval;
 pub use library::backups::{
 	AddedBackup, Backup, BackupEdit, BackupMoved, BackupState, BackupUpdate, NewBackup,
@@ -95,10 +97,11 @@ pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
 pub use network::{
-	Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired, RemovalPass, Showing,
-	SyncedWith, Waiting, WrongTry, answer, answer_connection, invite, invite_closed, join,
-	join_space, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
-	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
+	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
+	RemovalPass, Showing, SyncedWith, Waiting, WrongTry, answer, answer_connection,
+	connect_at_addresses, invite, invite_closed, join, join_space, pair, pair_ai_agent,
+	pair_ai_agent_in, pair_closed, pair_device, pair_giving_secrets, remove_unkept, retry_in_use,
+	sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::PassphraseParams;
 pub use nibkeep_governance::Role as MemberRole;

@@ -1,19 +1,24 @@
 //! `nibsync`: syncs the libraries that the person chose with their other devices, from
 //! login, with no window ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#106-syncing-from-login)).
-//! With `--version`, it tells the engine's version, so that the newest copy runs.
+//! With `--version`, it tells the engine's version, so that the newest copy runs. With
+//! `--service`, it serves one library as a system service, such as on a NAS: with no login
+//! session and no keystore, its keys unlocked by a key file.
 
 // No console window on Windows, where the login starts it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use clap::Parser;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_node::at_login::{self, ENGINE_VERSION, LoginEntry, SERVICE_PROGRAM, ServiceOptions};
-use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions};
+use nibkeep_node::pointer::LIBRARY_DATA;
+use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions, service};
 
 fn main() -> ExitCode {
 	let mut arguments = std::env::args_os().skip(1);
@@ -23,10 +28,7 @@ fn main() -> ExitCode {
 			println!("{SERVICE_PROGRAM} {ENGINE_VERSION}");
 			return ExitCode::SUCCESS;
 		}
-		Some(_) => {
-			eprintln!("usage: {SERVICE_PROGRAM} [--version]");
-			return ExitCode::from(2);
-		}
+		Some(_) => return serve_service(AsService::parse()),
 	}
 	// As the replicas it opens record it, beside the other programs.
 	nibkeep_node::name_program(SERVICE_PROGRAM);
@@ -35,11 +37,7 @@ fn main() -> ExitCode {
 		eprintln!("{SERVICE_PROGRAM}: there is no home folder here");
 		return ExitCode::FAILURE;
 	};
-	let stop = Arc::new(AtomicBool::new(false));
-	{
-		let stop = Arc::clone(&stop);
-		let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
-	}
+	let stop = stop_on_signals();
 	let network = NetworkOptions {
 		discovery: true,
 		port: Some(DEFAULT_PORT),
@@ -64,6 +62,112 @@ fn main() -> ExitCode {
 			ExitCode::FAILURE
 		}
 	}
+}
+
+/// Syncs the libraries that you turned on with nib sync --at-login on, from login, with no
+/// window, when started with no arguments. With --service, it serves one library as a system
+/// service instead.
+#[derive(Debug, Parser)]
+#[command(name = SERVICE_PROGRAM, bin_name = SERVICE_PROGRAM, version = ENGINE_VERSION)]
+struct AsService {
+	/// Serves one library as a system service, such as on a NAS: with no login session, no
+	/// keystore and no login entry, its keys unlocked by a key file, never its secrets. It
+	/// takes connections at one UDP port, announces itself on the home network, writes what
+	/// it does to standard error, and ends on SIGTERM or SIGINT. While the library cannot be
+	/// opened, it tries again.
+	#[arg(long, required = true)]
+	service: bool,
+	/// The library: the folder that holds it in its folder .nib, as nib --library takes it.
+	/// Without it, the one that the environment variable `NIBKEEP_LIBRARY` names.
+	#[arg(long, value_name = "FOLDER")]
+	library: Option<PathBuf>,
+	/// The key file that nib init --key-file made, which unlocks the library's keys.
+	#[arg(long, value_name = "FILE", env = "NIBKEEP_KEY_FILE")]
+	key_file: Option<PathBuf>,
+	/// The UDP port to take connections on, and no other: the one that the router forwards
+	/// to this computer. It ends if another program has it. With 0, any free one.
+	#[arg(
+		long,
+		value_name = "PORT",
+		env = "NIBKEEP_PORT",
+		default_value_t = DEFAULT_PORT
+	)]
+	port: u16,
+}
+
+/// Runs `nibsync --service`: serves one library, until stopped, writing what it does to
+/// standard error, as plain lines for the system's journal.
+fn serve_service(arguments: AsService) -> ExitCode {
+	let given = |path: Option<PathBuf>| path.filter(|path| !path.as_os_str().is_empty());
+	// An empty NIBKEEP_LIBRARY names none, as for nib.
+	let library = arguments
+		.library
+		.or_else(|| std::env::var_os("NIBKEEP_LIBRARY").map(PathBuf::from));
+	let (Some(library), Some(key_file)) = (given(library), given(arguments.key_file)) else {
+		eprintln!(
+			"{SERVICE_PROGRAM}: --service needs the library, with --library FOLDER or NIBKEEP_LIBRARY, and its key file, with --key-file FILE or NIBKEEP_KEY_FILE"
+		);
+		return ExitCode::from(2);
+	};
+	let folder = match std::path::absolute(&library) {
+		Ok(folder) => folder,
+		Err(error) => {
+			eprintln!("{SERVICE_PROGRAM}: {}: {error}", library.display());
+			return ExitCode::FAILURE;
+		}
+	};
+	let directory = folder.join(LIBRARY_DATA);
+	let key = match nibkeep_cli::read_key_file(&key_file) {
+		Ok(key) => key,
+		Err(error) => {
+			eprintln!(
+				"{SERVICE_PROGRAM}: {}",
+				nibkeep_cli::printable(&error.to_string())
+			);
+			return ExitCode::FAILURE;
+		}
+	};
+	// As the replicas it opens record it, beside the other programs.
+	nibkeep_node::name_program(SERVICE_PROGRAM);
+	let stop = stop_on_signals();
+	let port = (arguments.port != 0).then_some(arguments.port);
+	let options = service::Options::new(port);
+	log(&format!(
+		"{SERVICE_PROGRAM} {ENGINE_VERSION} serves the library in {}.\n",
+		folder.display()
+	));
+	let ended = service::serve(
+		&directory,
+		&key,
+		&options,
+		(now, || UnwrapErr(SysRng)),
+		&stop,
+		move |event| log(&nibkeep_cli::service::event_text(&event, &folder)),
+	);
+	log(&nibkeep_cli::service::ended_text(&ended));
+	match ended {
+		service::Ended::Stopped => ExitCode::SUCCESS,
+		service::Ended::PortTaken { .. } => ExitCode::FAILURE,
+	}
+}
+
+/// Writes lines to standard error at once, with what another device wrote, such as its
+/// name, unable to change what a terminal shows.
+fn log(text: &str) {
+	if !text.is_empty() {
+		eprint!("{}", nibkeep_cli::printable(text));
+	}
+}
+
+/// A flag that SIGINT, SIGTERM and SIGHUP set, as Ctrl-C and the system's service manager
+/// send them, and Windows' Ctrl-C and closing of the console.
+fn stop_on_signals() -> Arc<AtomicBool> {
+	let stop = Arc::new(AtomicBool::new(false));
+	{
+		let stop = Arc::clone(&stop);
+		let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
+	}
+	stop
 }
 
 /// How often it tries again to reach the platform's keystore, which may not be there yet at

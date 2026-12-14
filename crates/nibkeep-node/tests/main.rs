@@ -1,12 +1,14 @@
 //! The crate's integration tests, one binary of them: each file is a module.
 
 mod accounts;
+mod addresses;
 mod ai_agent_keys;
 mod ai_agents;
 mod ai_agents_in_spaces;
 mod backups;
 mod backups_picked;
 mod batch;
+mod callers;
 mod checking;
 mod checkouts;
 mod choices;
@@ -61,6 +63,7 @@ mod role;
 mod scenarios;
 mod secret_files;
 mod secrets;
+mod service;
 mod several;
 mod shared_secrets;
 mod simulation;
