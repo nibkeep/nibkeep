@@ -1,0 +1,32 @@
+# The settings of nibrelay.service: copy to /etc/nibkeep/relay.conf. nibrelay --help tells
+# more of each.
+
+# The DNS name of this server, at which devices reach the relay. A link to the relay names it
+# as https://relay.example.org.
+NIBKEEP_RELAY_HOST=relay.example.org
+
+# Its certificate from Let's Encrypt, which reaches the relay at port 443. The folder keeps
+# the certificate and the account there.
+NIBKEEP_RELAY_ACME_CACHE=/var/lib/nibrelay
+# To try the setup first, with a certificate from Let's Encrypt's staging environment, which
+# no device trusts:
+#NIBKEEP_RELAY_ACME_STAGING=true
+
+# Or a certificate that another tool, such as Certbot, renews, in place of the settings
+# above: remove NIBKEEP_RELAY_ACME_CACHE then, as the relay ends at once if given both. It
+# reads both files again when they change. The user nibrelay must be able to read them.
+#NIBKEEP_RELAY_CERTIFICATE=/etc/nibkeep/relay/fullchain.pem
+#NIBKEEP_RELAY_KEY=/etc/nibkeep/relay/privkey.pem
+
+# The address it takes connections at: by default every address of IPv6 and IPv4. On a
+# server whose IPv6 is turned off:
+#NIBKEEP_RELAY_LISTEN=0.0.0.0
+
+# For whom it forwards: open, for every device, or listed, for the devices that the list names,
+# one endpoint ID on each line.
+#NIBKEEP_RELAY_ACCESS=listed
+#NIBKEEP_RELAY_LIST=/etc/nibkeep/relay.list
+
+# What each connection may send, in KiB each second: by default 1024 for an open relay, and
+# no limit for a listed one; 0 sets no limit.
+#NIBKEEP_RELAY_RATE=1024

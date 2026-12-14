@@ -23,7 +23,7 @@ LINK = re.compile(r"\]\(\s*<?([^)\s>]+)|^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?$", re.M
 def manifests():
 	"""The manifest of each member of the workspace, by its folder."""
 	found = {}
-	for manifest in [*sorted((ROOT / "crates").glob("*/Cargo.toml")), ROOT / "apps" / "nib" / "Cargo.toml"]:
+	for manifest in [*sorted((ROOT / "crates").glob("*/Cargo.toml")), *sorted((ROOT / "apps").glob("*/Cargo.toml"))]:
 		with open(manifest, "rb") as file:
 			found[manifest.parent] = tomllib.load(file)
 	return found

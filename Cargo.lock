@@ -3638,6 +3638,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "nibkeep-relay"
+version = "0.3.0"
+dependencies = [
+ "iroh",
+ "iroh-base",
+ "iroh-relay",
+ "nibkeep-tls",
+ "rcgen",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "nibkeep-relay-cli"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "iroh",
+ "iroh-relay",
+ "nibkeep-relay",
+ "nibkeep-tls",
+ "rustls",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nibkeep-sqlite-vfs"
 version = "0.3.0"
 dependencies = [

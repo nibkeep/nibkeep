@@ -1,8 +1,9 @@
 # Builds nib and nibsync for Linux, Windows and macOS when a version is tagged, and attaches
 # them to that version's release with their checksums, so that a computer takes them without
 # building. Static builds for Linux on x86_64 and ARM run on any Linux, such as a NAS's, and
-# an image for containers holds them, which the release publishes. GitHub attests where each
-# archive, the checksums and the image were built, with no key kept anywhere. Started by
+# an image for containers holds them, which the release publishes. The relay, nibrelay, is
+# built only so, for a server, with an image of its own. GitHub attests where each archive,
+# the checksums and the images were built, with no key kept anywhere. Started by
 # hand, it builds the tag, branch or commit given and keeps the archives and the image with
 # the run; told to release, it attaches them to the release of the tag given, which mends a
 # release whose run failed. Third-party actions are pinned to commits; the comment names the
@@ -38,7 +39,7 @@ env:
 
 jobs:
   build:
-    name: nib and nibsync (${{ matrix.target }})
+    name: The programs (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +85,11 @@ jobs:
           # C++'s redistributable.
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --locked -p nibkeep-cli --target ${{ matrix.target }}
+      # The relay, for a server: a build of its own, so that its server's dependencies go into
+      # nib and nibsync with no feature.
+      - name: Build the relay
+        if: endsWith(matrix.target, '-linux-musl')
+        run: cargo build --release --locked -p nibkeep-relay-cli --target ${{ matrix.target }}
       - name: Pack
         shell: bash
         run: |
@@ -111,17 +117,31 @@ jobs:
           "$built/nib" --version
           # On Windows, nibsync has no console to print to.
           if [[ $RUNNER_OS != Windows ]]; then "$built/nibsync" --version; fi
+          # The relay, in an archive of its own, with the files that run it as a service.
+          if [[ ${{ matrix.target }} == *-linux-musl ]]; then
+            relay="nibrelay-${REF//\//-}-${{ matrix.target }}"
+            if readelf -d "$built/nibrelay" | grep NEEDED; then
+              echo "::error::The static build of nibrelay needs the libraries above"
+              exit 1
+            fi
+            mkdir -p "dist/$relay"
+            cp LICENSE-MIT LICENSE-APACHE "$built/nibrelay" "dist/$relay/"
+            cp -R apps/nibrelay/service "dist/$relay/service"
+            tar -czf "dist/$relay.tar.gz" -C "dist/$relay" .
+            rm -r "dist/$relay"
+            "$built/nibrelay" --version
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  # The image for containers, from the static builds, for linux/amd64 and linux/arm64. It
-  # only copies files, so no program of the other platform runs while it is built. It is
-  # kept with the run, and the last job publishes it.
+  # The images for containers, nibsync's and nibrelay's, from the static builds, for
+  # linux/amd64 and linux/arm64. They only copy files, so no program of the other platform
+  # runs while they are built. They are kept with the run, and the last job publishes them.
   image:
-    name: The image for containers
+    name: The images for containers
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -137,22 +157,32 @@ jobs:
         run: |
           for platform in amd64:x86_64 arm64:aarch64; do
             arch=${platform%%:*}
+            target="${platform#*:}-unknown-linux-musl"
             mkdir -p "target/image/$arch"
-            tar -xzf dist/*-"${platform#*:}"-unknown-linux-musl.tar.gz -C "target/image/$arch" ./nib ./nibsync
-            podman build --platform "linux/$arch" --tag "nibsync:$arch" \
-              --label org.opencontainers.image.version="$REF" \
-              --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
-              --file Containerfile .
+            tar -xzf dist/nibkeep-cli-*-"$target".tar.gz -C "target/image/$arch" ./nib ./nibsync
+            tar -xzf dist/nibrelay-*-"$target".tar.gz -C "target/image/$arch" ./nibrelay
+            # Each image is a stage of the Containerfile.
+            for image in nibsync nibrelay; do
+              podman build --platform "linux/$arch" --target "$image" --tag "$image:$arch" \
+                --label org.opencontainers.image.version="$REF" \
+                --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+                --file Containerfile .
+            done
           done
           podman run --rm --entrypoint nib nibsync:amd64 --version
-          podman manifest create nibsync \
-            containers-storage:localhost/nibsync:amd64 containers-storage:localhost/nibsync:arm64
-          podman manifest push --all nibsync oci-archive:nibsync.tar
-          skopeo inspect --raw oci-archive:nibsync.tar
+          podman run --rm nibrelay:amd64 --version
+          for image in nibsync nibrelay; do
+            podman manifest create "$image" \
+              "containers-storage:localhost/$image:amd64" "containers-storage:localhost/$image:arm64"
+            podman manifest push --all "$image" "oci-archive:$image.tar"
+            skopeo inspect --raw "oci-archive:$image.tar"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image
-          path: nibsync.tar
+          path: |
+            nibsync.tar
+            nibrelay.tar
           if-no-files-found: error
 
   release:
@@ -194,11 +224,12 @@ jobs:
           \`nib\` and \`nibsync\`, built from this tag, for Linux (x86_64), Windows (x86_64)
           and macOS (Apple silicon), and static builds for any Linux on x86_64 or 64-bit ARM,
           such as a NAS (\`linux-musl\`). Unpack the archive for your computer and put both
-          programs on the PATH. \`SHA256SUMS\` lists the archives' checksums.
+          programs on the PATH. The \`nibrelay\` archives hold the relay, for a server on
+          Linux. \`SHA256SUMS\` lists the archives' checksums.
 
           The image \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nibsync:${REF#v}\` runs \`nibsync\`
-          in a container. GitHub attests that this repository's workflow built each file and
-          the image:
+          in a container, and \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nibrelay:${REF#v}\` the
+          relay. GitHub attests that this repository's workflow built each file and image:
 
           \`\`\`sh
           gh attestation verify FILE --repo ${{ github.repository }}
@@ -213,11 +244,11 @@ jobs:
           gh release create "$REF" dist/* --verify-tag --title "NibKeep ${REF#v}" \
             --notes-file notes.md "${prerelease[@]}"
 
-  # Publishes the image once the release is made: as the version, and as latest for the
+  # Publishes the images once the release is made: as the version, and as latest for the
   # newest release that is not a pre-release, so that mending an older one leaves latest.
-  # Its attestation goes to the registry beside it.
+  # Their attestations go to the registry beside them.
   image-release:
-    name: The image in the registry
+    name: The images in the registry
     needs: [image, release]
     if: github.event_name == 'push' || inputs.release
     runs-on: ubuntu-24.04
@@ -236,23 +267,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nibsync"
           # Skopeo and the attestation both take the login from Docker's settings.
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          skopeo copy --all --preserve-digests --digestfile digest \
-            oci-archive:nibsync.tar "docker://$image:${REF#v}"
           newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          if [[ $REF == "$newest" ]]; then
-            skopeo copy --all --preserve-digests \
-              "docker://$image@$(cat digest)" "docker://$image:latest"
-          fi
-          echo "name=$image" >> "$GITHUB_OUTPUT"
-          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
-      - name: Attest the image
+          for name in nibsync nibrelay; do
+            image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$name"
+            skopeo copy --all --preserve-digests --digestfile "$name.digest" \
+              "oci-archive:$name.tar" "docker://$image:${REF#v}"
+            if [[ $REF == "$newest" ]]; then
+              skopeo copy --all --preserve-digests \
+                "docker://$image@$(cat "$name.digest")" "docker://$image:latest"
+            fi
+            echo "$name=$image" >> "$GITHUB_OUTPUT"
+            echo "$name-digest=$(cat "$name.digest")" >> "$GITHUB_OUTPUT"
+          done
+      - name: Attest the image of nibsync
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.publish.outputs.name }}
-          subject-digest: ${{ steps.publish.outputs.digest }}
+          subject-name: ${{ steps.publish.outputs.nibsync }}
+          subject-digest: ${{ steps.publish.outputs.nibsync-digest }}
           push-to-registry: true
           # A record of where the image is stored would need a fourth permission.
+          create-storage-record: false
+      - name: Attest the image of nibrelay
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.nibrelay }}
+          subject-digest: ${{ steps.publish.outputs.nibrelay-digest }}
+          push-to-registry: true
           create-storage-record: false

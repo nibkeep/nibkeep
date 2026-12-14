@@ -51,8 +51,9 @@ fn messages_go_both_ways_over_a_bound_connection() {
 	});
 }
 
-/// A peer whose TLS offers only classical key exchanges, as ring's provider does, finds no
-/// key exchange in common: replicas take X25519MLKEM768 alone.
+/// A peer whose TLS offers only classical key exchanges finds no key exchange in common:
+/// replicas take X25519MLKEM768 alone. It names its provider, as iroh's own offers the
+/// hybrid too where a build of iroh's relay server, as the relay's tests are, turns it on.
 #[test]
 fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 	let server = Network::start(&[5; 32], Options::LOCAL).expect("starts");
@@ -60,10 +61,11 @@ fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 	let id = iroh::EndpointId::from_bytes(&server.endpoint()).expect("an endpoint ID");
 	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
 	let connected = runtime.block_on(async {
-		// Not iroh's own provider, which offers the hybrid too where iroh-relay's server is
-		// built, as for this crate's relay for tests.
-		let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Empty)
-			.crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+		let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+			.crypto_provider(std::sync::Arc::new(rustls::crypto::CryptoProvider {
+				kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+				..rustls::crypto::ring::default_provider()
+			}))
 			.secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
 			.bind()
 			.await
