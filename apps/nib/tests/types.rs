@@ -71,7 +71,7 @@ org.nibkeep.device            7 fields
 org.nibkeep.field-definition  12 fields
 org.nibkeep.group             1 field
 org.nibkeep.recovery-code     7 fields
-org.nibkeep.replica           20 fields
+org.nibkeep.replica           21 fields
 org.nibkeep.space             1 field
 org.nibkeep.space-names       2 fields
 org.nibkeep.storage-policy    5 fields

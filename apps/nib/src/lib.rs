@@ -1701,16 +1701,15 @@ pub enum DeviceCommand {
 		#[arg(long, value_enum, value_name = "take|ask")]
 		new_spaces: Option<NewSpacesArg>,
 	},
-	/// Says where your other devices, and the members of your spaces, reach this device over
-	/// the Internet.
+	/// Says where other devices reach this one over the Internet.
 	///
-	/// Give up to four addresses, each a host and a port: a name, such as
-	/// `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300` or
-	/// `[2001:db8::7]:53300`. A device that does not find this one on its network connects to
-	/// them. Give them only on a device that takes connections there, such as a NAS whose
-	/// router forwards the port to it. Every member of a space that this device holds sees
-	/// them. Without addresses, it says those that this device states; --clear takes them
-	/// away.
+	/// Your other devices, and the members of your spaces, connect there when they do not
+	/// find this device on their network. Give up to four addresses, each a host and a port:
+	/// a name, such as `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300`
+	/// or `[2001:db8::7]:53300`. Give them only on a device that takes connections there,
+	/// such as a NAS whose router forwards the port to it. Every member of a space that this
+	/// device holds sees them. Without addresses, it says those that this device states;
+	/// --clear takes them away.
 	Address {
 		/// The addresses, each a host and a port.
 		#[arg(value_name = "HOST:PORT", conflicts_with = "clear")]
