@@ -1224,7 +1224,7 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 - **Relays,** so that devices that never meet on one network sync, in phase 8.
 - **Pairing by QR code,** besides the typed code, and **safety codes** that two members compare in a space with secrets, as Signal users do.
 - **A space that asks for confirmation for its ordinary fields too,** as for its secret fields.
-- **Signed releases,** with a hybrid key ([4.1](#41-hybrid-signatures)), and reproducible builds later.
+- **Signed releases,** with a hybrid key ([4.1](#41-hybrid-signatures)), and reproducible builds later. Until then, GitHub attests which workflow and commit built each release ([Development](Development.md#verifying-a-release)). Each attestation is signed with a key made for its run, so no key is kept, but with ECDSA alone.
 - **Background sync on phones,** and the login item on macOS.
 - **Signing keys inside secure hardware,** made there and never leaving it, so that malware on a device cannot take its replica's signing key away. They need a suite of their own: P-256, the curve that secure hardware supports, with ML-DSA-65, both halves inside the hardware. P-256 alone would give up what hybrid signatures guard ([4.1](#41-hybrid-signatures)). Where the hardware makes no ML-DSA key, the signing key stays in the key file.
 - **Windows Hello and Touch ID.**

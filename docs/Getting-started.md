@@ -7,7 +7,7 @@ This page takes you through a first session with `nib`, NibKeep's command-line t
 
 ## Install
 
-Each [release](https://github.com/nibkeep/nibkeep/releases) has `nib` and `nibsync` built for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon). Unpack the archive for your computer, and put both programs in a folder on your `PATH`. `SHA256SUMS` lists the archives' checksums.
+Each [release](https://github.com/nibkeep/nibkeep/releases) has `nib` and `nibsync` built for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon), and static builds for any Linux on x86_64 or 64-bit ARM, such as a NAS. Unpack the archive for your computer, and put both programs in a folder on your `PATH`. `SHA256SUMS` lists the archives' checksums, and GitHub [attests](Development.md#verifying-a-release) where each was built. A NAS can also run `nibsync` from [the image for containers](Development.md#the-image-for-containers).
 
 With a current stable [Rust](https://rustup.rs/) toolchain and a C compiler, you can build them instead:
 

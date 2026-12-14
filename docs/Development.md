@@ -260,11 +260,59 @@ ANDROID_NDK_HOME=~/Android/android-ndk-r30 python3 scripts/bench-record.py --on 
 
 ## Releases
 
-A tag `vX.Y.Z` pushed to GitHub builds `nib` and `nibsync` for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon), and attaches them to that version's release, with `SHA256SUMS` (`.github/workflows/release.yml`). A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit and keeps the archives with the run; with `release`, `ref` names a tag, and the archives go to its release, which is made if there is none:
+A tag `vX.Y.Z` pushed to GitHub builds `nib` and `nibsync`, and attaches them to that version's release with `SHA256SUMS` (`.github/workflows/release.yml`). Each archive is named `nibkeep-cli-vX.Y.Z-TARGET`, after the computer it is for:
+
+| Target | Computer |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Linux on x86_64, with glibc 2.35 or later |
+| `x86_64-unknown-linux-musl` | Any Linux on x86_64, such as a NAS |
+| `aarch64-unknown-linux-musl` | Any Linux on 64-bit ARM, such as a NAS or a Raspberry Pi |
+| `x86_64-pc-windows-msvc` | Windows on x86_64 |
+| `aarch64-apple-darwin` | macOS on Apple silicon |
+
+The `linux-musl` builds are static: they need no library of the system, not even glibc. Without D-Bus, `nib` finds no keystore there, and `nibsync --service` needs none. Each is built with musl on a runner of its own processor. The Linux archives also hold, in `service/`, the files that run `nibsync` as a service of the system. Continuous integration checks that the build for 64-bit ARM links and runs.
+
+A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit, and keeps the archives and the image with the run. With `release`, it runs from the tag that `ref` names, and attaches the archives to its release, which is made if there is none:
 
 ```sh
 gh workflow run release.yml -f ref=main
-gh workflow run release.yml -f ref=v0.3.0 -f release=true
+gh workflow run release.yml --ref v0.4.0 -f ref=v0.4.0 -f release=true
+```
+
+### The image for containers
+
+A release also publishes an image that runs `nibsync`, for `linux/amd64` and `linux/arm64`: `ghcr.io/nibkeep/nibsync:X.Y.Z`, and `ghcr.io/nibkeep/nibsync:latest` for the newest release that is not a pre-release. The `Containerfile` makes it from the static builds, on a base that holds only CA certificates and time zones. It runs as the user 65532, not as root.
+
+- **What it runs.** `nibsync --service` serves the library in `/data/library`, which the key file `/data/key` unlocks, on UDP port 53300. The variables `NIBKEEP_LIBRARY`, `NIBKEEP_KEY_FILE` and `NIBKEEP_PORT` change them.
+- **The volume.** `/data` is a volume. A folder of the host mounted there must be writable by the user 65532, or the container runs as the folder's owner, with `--user`.
+- **The network.** Pairing a device and finding devices on the home network need the host's network: run the container with `--network host`. In a network of its own, the other devices do not hear its announcements.
+- **`nib`.** The image also holds `nib`, which makes the library in the volume.
+
+To make a copy of your library in the volume, run `nib device pair` on one of your devices, and give the code it shows to `nib init --join` in the container. Then start the service:
+
+```sh
+podman run --rm -it --network host -v nibkeep:/data --entrypoint nib \
+  ghcr.io/nibkeep/nibsync:X.Y.Z init --join CODE --device nas --library /data/library --key-file /data/key
+podman run -d --name nibsync --network host -v nibkeep:/data --restart unless-stopped \
+  ghcr.io/nibkeep/nibsync:X.Y.Z
+```
+
+To build the image yourself, put the static builds in `target/image/amd64` and `target/image/arm64`, then:
+
+```sh
+podman build --platform linux/amd64 --tag nibsync:amd64 --file Containerfile .
+podman build --platform linux/arm64 --tag nibsync:arm64 --file Containerfile .
+```
+
+The image's build reads only those programs and the licenses (`.dockerignore`). On Linux with musl's `musl-gcc`, `cargo build --release --locked -p nibkeep-cli --target x86_64-unknown-linux-musl` makes the static build for x86_64, as the release workflow does. For a processor other than your own, [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) makes one: `cargo zigbuild --release --locked -p nibkeep-cli --target aarch64-unknown-linux-musl`.
+
+### Verifying a release
+
+GitHub attests that the release workflow of `nibkeep/nibkeep` built each archive, `SHA256SUMS` and the image, and from which commit: the tag's, which is why a release by hand runs from its tag. Each attestation is signed with a key made for that run alone, so no key is kept anywhere. To check a file you downloaded, or the image, with [GitHub's CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify nibkeep-cli-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz --repo nibkeep/nibkeep
+gh attestation verify oci://ghcr.io/nibkeep/nibsync:X.Y.Z --repo nibkeep/nibkeep
 ```
 
 ## The documentation

@@ -1,9 +1,12 @@
 # Builds nib and nibsync for Linux, Windows and macOS when a version is tagged, and attaches
 # them to that version's release with their checksums, so that a computer takes them without
-# building. Started by hand, it builds the tag, branch or commit given and keeps the archives
-# with the run; told to release, it attaches them to the release of the tag given, which
-# mends a release whose run failed. Third-party actions are pinned to commits; the comment
-# names the version or the branch.
+# building. Static builds for Linux on x86_64 and ARM run on any Linux, such as a NAS's, and
+# an image for containers holds them, which the release publishes. GitHub attests where each
+# archive, the checksums and the image were built, with no key kept anywhere. Started by
+# hand, it builds the tag, branch or commit given and keeps the archives and the image with
+# the run; told to release, it attaches them to the release of the tag given, which mends a
+# release whose run failed. Third-party actions are pinned to commits; the comment names the
+# version or the branch.
 
 name: Release
 
@@ -43,12 +46,26 @@ jobs:
           # The oldest Ubuntu that GitHub runs, so that the programs need no newer glibc.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          # Static, with musl: they need no library of the system, so they run on any Linux.
+          # Each is built on its own processor, so that its programs run once there.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
+      # The attestations name the commit of the workflow's run as the one built. So a release
+      # by hand runs from its tag, which is checked before anything is built.
+      - name: A release by hand runs from its tag
+        if: github.event_name == 'workflow_dispatch' && inputs.release && github.ref != format('refs/tags/{0}', inputs.ref)
+        shell: bash
+        run: |
+          echo "::error::Start the workflow from the tag: gh workflow run release.yml --ref $REF -f ref=$REF -f release=true"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.REF }}
@@ -56,6 +73,10 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+      # musl's wrapper of GCC, for the crates' C code, such as SQLite.
+      - name: Install musl
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
         shell: bash
         env:
@@ -70,6 +91,15 @@ jobs:
           mkdir -p "dist/$name"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/$name/"
           built="target/${{ matrix.target }}/release"
+          # A static build needs no library of the system, not even glibc.
+          if [[ ${{ matrix.target }} == *-musl ]] && readelf -d "$built/nib" "$built/nibsync" | grep NEEDED; then
+            echo "::error::The static build needs the libraries above"
+            exit 1
+          fi
+          # The files that run nibsync as a service of the system.
+          if [[ $RUNNER_OS == Linux && -d apps/nib/service ]]; then
+            cp -R apps/nib/service "dist/$name/service"
+          fi
           if [[ $RUNNER_OS == Windows ]]; then
             cp "$built/nib.exe" "$built/nibsync.exe" "dist/$name/"
             (cd "dist/$name" && 7z a -tzip "../$name.zip" .)
@@ -79,27 +109,76 @@ jobs:
           fi
           rm -r "dist/$name"
           "$built/nib" --version
+          # On Windows, nibsync has no console to print to.
+          if [[ $RUNNER_OS != Windows ]]; then "$built/nibsync" --version; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
+  # The image for containers, from the static builds, for linux/amd64 and linux/arm64. It
+  # only copies files, so no program of the other platform runs while it is built. It is
+  # kept with the run, and the last job publishes it.
+  image:
+    name: The image for containers
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-linux-musl"
+          path: dist
+          merge-multiple: true
+      - name: Build
+        run: |
+          for platform in amd64:x86_64 arm64:aarch64; do
+            arch=${platform%%:*}
+            mkdir -p "target/image/$arch"
+            tar -xzf dist/*-"${platform#*:}"-unknown-linux-musl.tar.gz -C "target/image/$arch" ./nib ./nibsync
+            podman build --platform "linux/$arch" --tag "nibsync:$arch" \
+              --label org.opencontainers.image.version="$REF" \
+              --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+              --file Containerfile .
+          done
+          podman run --rm --entrypoint nib nibsync:amd64 --version
+          podman manifest create nibsync \
+            containers-storage:localhost/nibsync:amd64 containers-storage:localhost/nibsync:arm64
+          podman manifest push --all nibsync oci-archive:nibsync.tar
+          skopeo inspect --raw oci-archive:nibsync.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: nibsync.tar
+          if-no-files-found: error
+
   release:
     name: The release
-    needs: build
+    needs: [build, image]
     if: github.event_name == 'push' || inputs.release
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the attestation.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          # The archives, which are named after their targets, and not the image.
+          pattern: "*-*"
           path: dist
           merge-multiple: true
       - name: Checksums
         working-directory: dist
         run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Attest the archives and the checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
       - name: Attach
         env:
           GH_TOKEN: ${{ github.token }}
@@ -113,8 +192,17 @@ jobs:
           if [[ $REF == *-* ]]; then prerelease=(--prerelease); fi
           cat > notes.md <<EOF
           \`nib\` and \`nibsync\`, built from this tag, for Linux (x86_64), Windows (x86_64)
-          and macOS (Apple silicon). Unpack the archive for your computer and put both
+          and macOS (Apple silicon), and static builds for any Linux on x86_64 or 64-bit ARM,
+          such as a NAS (\`linux-musl\`). Unpack the archive for your computer and put both
           programs on the PATH. \`SHA256SUMS\` lists the archives' checksums.
+
+          The image \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nibsync:${REF#v}\` runs \`nibsync\`
+          in a container. GitHub attests that this repository's workflow built each file and
+          the image:
+
+          \`\`\`sh
+          gh attestation verify FILE --repo ${{ github.repository }}
+          \`\`\`
 
           They also install from source:
 
@@ -124,3 +212,47 @@ jobs:
           EOF
           gh release create "$REF" dist/* --verify-tag --title "NibKeep ${REF#v}" \
             --notes-file notes.md "${prerelease[@]}"
+
+  # Publishes the image once the release is made: as the version, and as latest for the
+  # newest release that is not a pre-release, so that mending an older one leaves latest.
+  # Its attestation goes to the registry beside it.
+  image-release:
+    name: The image in the registry
+    needs: [image, release]
+    if: github.event_name == 'push' || inputs.release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      # For the attestation.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - name: Publish
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nibsync"
+          # Skopeo and the attestation both take the login from Docker's settings.
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --all --preserve-digests --digestfile digest \
+            oci-archive:nibsync.tar "docker://$image:${REF#v}"
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ $REF == "$newest" ]]; then
+            skopeo copy --all --preserve-digests \
+              "docker://$image@$(cat digest)" "docker://$image:latest"
+          fi
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
+      - name: Attest the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.name }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+          # A record of where the image is stored would need a fourth permission.
+          create-storage-record: false
