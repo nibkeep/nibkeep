@@ -1688,8 +1688,8 @@ pub enum DeviceCommand {
 	/// Lists your devices: the copies of the library on them.
 	///
 	/// Each copy is kept by an app; those revoked are listed too, with how many of their
-	/// changes wait for review. This device's endpoint ID comes last, which a relay that
-	/// forwards only for the devices it lists names it by.
+	/// changes wait for review. After the list comes this device's endpoint ID, by which a
+	/// relay that forwards only for the devices it lists names it.
 	List,
 	/// Revokes a device of yours, such as a lost phone.
 	///

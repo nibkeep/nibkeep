@@ -264,18 +264,23 @@ impl Library {
 
 	/// Has `network` keep a connection to the relay that this replica states, as its home
 	/// relay, or to none if it states none: as it starts, and once a change of its statement
-	/// comes in. Returns whether the relay changed.
+	/// comes in. A relay that the network does not take is passed over, as an entry of
+	/// another form is, and the replica is reached at its addresses alone. Returns whether
+	/// the relay changed.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the personal space cannot be read.
 	pub fn follow_relay(&self, network: &Network) -> Result<bool, NodeError> {
 		let relay = self.own_addresses()?.relay.map(|relay| relay.to_string());
-		if network.relay() == relay {
+		let before = network.relay();
+		if before == relay {
 			return Ok(false);
 		}
-		network.set_relay(relay.as_deref())?;
-		Ok(true)
+		if network.set_relay(relay.as_deref()).is_err() {
+			network.set_relay(None)?;
+		}
+		Ok(network.relay() != before)
 	}
 }
 

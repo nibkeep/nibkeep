@@ -160,6 +160,14 @@ The code works for 10 minutes; 3 wrong tries end it. The link reaches this devic
 
 Without `--relay`, the link names the relay that this device states with `nib device address`, or else the one that your other devices state, such as [a NAS's](NAS.md#reach-it-through-a-relay). The new device connects where the link says, instead of looking on its network. The link is no secret, and does not hold the code: send it as you like, and say the code apart, so that someone who reads the message cannot use it. `nib space invite --link` and `nib space join CODE --link LINK` invite someone in another house to a space the same way.
 
+`--relay` puts the relay in the link alone. After the first sync, two devices reach each other on one network, or through an address or a relay that one of them states. So that they keep syncing while apart, state the relay on one of them, such as the one that stays at home:
+
+```sh
+nib device address https://relay.example.org
+```
+
+The other devices then reach it through the relay, once they have synced with it. A device that stays at home behind a router, such as a NAS, does this best, as it is online most often.
+
 ## Take your data out
 
 An export is a folder of ordinary files, here beside the library: your entities as JSON, your files as you added them, and checksums of them all. Nothing in it needs NibKeep to be read.

@@ -34,6 +34,12 @@ Run them when a change touches `nib`, syncing or storage. A test compares what `
 
 Each test's folders stay in `target/tmp`, under `end to end, NAME`, until it runs again. Beside them, `commands.sh` lists what the test ran, in order, with how long each command took, as a shell function for each device that sets its environment: a failing test can be read there, or run again by hand. Each command runs without a terminal, unless the test asks for one: on Unix in a session of its own, where a command that asks for a passphrase fails at once, and on Windows in a console that nobody sees, where it waits until its three minutes are up. `Device::start_at_terminal` gives a command a terminal of its own, where the test answers what `nib` asks, such as the secrets' passphrase, with `Running::answer_unseen` and `Running::answer`. A test can also write to a command's standard input, with `Device::start_with_input`, as an AI agent's client does to `nib mcp`, and interrupt it as Ctrl-C does, with `Running::interrupt`, on Windows only at a terminal.
 
+## Relays in tests
+
+Tests that sync through a relay run `nibrelay`'s own server: `nibkeep_net::testing::TestRelay`, behind the crate's feature `testing`, starts `nibkeep-relay`'s relay for tests in the test's process, on 127.0.0.1, with a certificate for `localhost` that signs itself ([technical design](Technical-design.md#107-relays)); `TestRelay::listing` starts one that forwards only for the endpoints given. A replica trusts a relay's certificate only where it chains to the public roots that iroh embeds, so `TestRelay` also tells every endpoint that the process starts after it to trust that certificate, through `nibkeep_net::trust_test_relay`. Endpoints with `Options::direct` false send and take packets only through relays, so a test of two of them proves that they synced through the relay.
+
+A `nib` or `nibsync` built with debug assertions, as `cargo build` makes them, trusts one more relay where `NIBKEEP_TEST_RELAY` names it: the relay, a space, and the file of its certificate, in PEM or DER, such as `NIBKEEP_TEST_RELAY="https://localhost:8443 target/relay.pem"`. It asks that relay for no address by QUIC. A release build ignores the variable, so nothing leads a program that people use to trust another certificate; the profile `checked` has debug assertions, and honours it. The end-to-end tests run the program `nibrelay` itself, built from the workspace as `nib` is, or the one that `NIBKEEP_NIBRELAY` names: `EndToEnd::relay` starts it on 127.0.0.1, open, with such a certificate, and sets `NIBKEEP_TEST_RELAY` for the devices made after, so that the story `links` pairs a device and invites someone through it.
+
 ### The relay against Pebble
 
 The relay's tests run in `cargo test`, with certificates from files. One more gets its certificate by ACME from Pebble, Let's Encrypt's test authority, in a container, and runs when asked: run it when a change touches the relay's TLS, its certificates, or the version of `iroh-relay`. Start Pebble on the host's network, with the relay's name sent to this computer, and give the test Pebble's roots:
@@ -49,12 +55,6 @@ podman stop pebble
 ```
 
 `GODEBUG=tlsmlkem=0` takes ML-KEM from Pebble's TLS, as from an authority that lacks it, and the relay must still get its certificate ([technical design](Technical-design.md#107-relays)). The test takes TCP port 5001, where Pebble checks the name.
-
-## Relays in tests
-
-Tests that sync through a relay run `nibrelay`'s own server: `nibkeep_net::testing::TestRelay`, behind the crate's feature `testing`, starts the relay for tests of `nibkeep-relay` in the test's process, on 127.0.0.1, with a certificate for `localhost` that signs itself ([technical design](Technical-design.md#107-relays)); `TestRelay::listing` starts one that forwards only for the endpoints given. A replica trusts a relay's certificate only where it chains to the public roots that iroh embeds, so `TestRelay` also tells every endpoint that the process starts after it to trust that certificate, through `nibkeep_net::trust_test_relay`. Endpoints with `Options::direct` false send and take packets only through relays, so a test of two of them proves that they synced through the relay.
-
-A `nib` or `nibsync` built with debug assertions, as `cargo build` makes them, trusts one more relay where `NIBKEEP_TEST_RELAY` names it: the relay, a space, and the file of its certificate, in PEM or DER, such as `NIBKEEP_TEST_RELAY="https://localhost:8443 target/relay.pem"`. It asks that relay for no address by QUIC. A release build ignores the variable, so nothing leads a program that people use to trust another certificate; the profile `checked` has debug assertions, and honours it. The end-to-end tests run the program `nibrelay` itself, built from the workspace as `nib` is, or the one that `NIBKEEP_NIBRELAY` names: `EndToEnd::relay` starts it on 127.0.0.1, open, with such a certificate, and sets `NIBKEEP_TEST_RELAY` for the devices made after, so that the story `links` pairs a device and invites someone through it.
 
 ## On other devices
 
@@ -296,7 +296,7 @@ The `linux-musl` builds are static: they need no library of the system, not even
 
 The relay, `nibrelay`, is built only so, for a server: `nibrelay-vX.Y.Z-x86_64-unknown-linux-musl` and `nibrelay-vX.Y.Z-aarch64-unknown-linux-musl`, which hold its unit in `service/` ([Running a relay](Relay.md)). It is built apart from `nib` and `nibsync`, so that the features that its server takes of shared dependencies do not reach them. Continuous integration checks that the builds for 64-bit ARM link and run.
 
-A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit, and keeps the archives and the image with the run. With `release`, it runs from the tag that `ref` names, and attaches the archives to its release, which is made if there is none:
+A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit, and keeps the archives and the images with the run. With `release`, it runs from the tag that `ref` names, and attaches the archives to its release, which is made if there is none:
 
 ```sh
 gh workflow run release.yml -f ref=main

@@ -112,6 +112,22 @@ fn an_endpoint_follows_a_change_of_its_relay() {
 }
 
 #[test]
+fn a_relay_that_does_not_read_is_passed_over_and_the_addresses_tried() {
+	let server = Network::start(&[28; 32], Options::LOCAL).expect("starts");
+	let client = Network::start(&[29; 32], Options::LOCAL).expect("starts");
+	// A name that URLs read as an IP address, which iroh would take for another host.
+	exchange(&server, &client, || {
+		client.connect_through(
+			server.endpoint(),
+			&server.local_addresses(),
+			Some("https://0x7f.1"),
+			Protocol::Sync,
+			TIMEOUT,
+		)
+	});
+}
+
+#[test]
 fn an_endpoint_with_addresses_is_reached_through_its_relay_too() {
 	let relay = TestRelay::start();
 	let server = Network::start(&[26; 32], Options::LOCAL).expect("starts");
@@ -274,13 +290,25 @@ fn a_relay_is_https_with_a_host_and_nothing_else() {
 		"https://relay.example.org/?query",
 		"https://user@relay.example.org",
 		"https://relay.example.org#part",
+		"https://relay.123",
+		"https://nas.example.0x1",
+		"https://0x7f.1",
+		"https://xn--a.example.org",
 	] {
 		assert!(network.set_relay(Some(wrong)).is_err(), "{wrong}");
 	}
 	assert_eq!(network.relay(), None);
-	network
-		.set_relay(Some("https://relay.example.org:8443"))
-		.expect("a relay");
+	for right in [
+		"https://relay.example.org:8443",
+		"https://Relay.Example.org",
+		"https://203.0.113.9",
+		"https://[2001:db8::9]:8443",
+		"https://localhost:1",
+	] {
+		network.set_relay(Some(right)).expect(right);
+		assert!(nibkeep_net::reads_as_relay(right), "{right}");
+	}
+	assert!(!nibkeep_net::reads_as_relay("https://0x7f.1"));
 }
 
 /// Without direct connections, an endpoint has no socket of its own to announce.
