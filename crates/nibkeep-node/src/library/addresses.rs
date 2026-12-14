@@ -2,6 +2,7 @@
 //! record in each space it holds, which count only where its own key states them
 //! ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
@@ -171,86 +172,136 @@ fn text_of(addresses: &[Address]) -> String {
 		.join(" ")
 }
 
+/// What a replica's own keys state of its addresses in one space, the latest of it: when,
+/// and the statement's text as it stands, entries of other kinds included.
+type Stated = (Timestamp, String);
+
 impl Library {
-	/// The addresses that this replica states, as its record in the personal space holds
-	/// them: where its peers reach it over the Internet.
+	/// The addresses that this replica states: of the statements that its own key made in
+	/// the spaces that it holds, the latest. Where its peers reach it over the Internet.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the personal space cannot be read.
 	pub fn own_addresses(&self) -> Result<Vec<Address>, NodeError> {
-		let key = self.replica.signing.id();
 		Ok(self
-			.stated_in(self.info.personal, key)?
-			.map_or_default(|(_, addresses)| addresses))
+			.own_statement()?
+			.map_or_default(|(_, text)| addresses_in(&text)))
 	}
 
 	/// States where this replica's peers reach it over the Internet, on its own record in
-	/// every space it holds and is listed in; with none, it takes them away. Only the first
-	/// [`MOST_ADDRESSES`] are stated, as peers read no more. An AI agent's replica states
-	/// none. Returns in how many spaces it changed what the record says.
+	/// every space it holds and is listed in; with none, an empty text, which takes them
+	/// away, as the latest statement stands. Only the first [`MOST_ADDRESSES`] are stated, as
+	/// peers read no more. An AI agent's replica states none. Returns in how many spaces it
+	/// changed what the record says.
 	///
 	/// # Errors
 	///
-	/// Returns an error if a space cannot be read, or a change cannot be saved.
+	/// Returns an error if a space cannot be read, or a change cannot be saved; the spaces
+	/// after it are stated all the same.
 	pub fn state_addresses(
 		&mut self,
 		addresses: &[Address],
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
-		let addresses = &addresses[..addresses.len().min(MOST_ADDRESSES)];
 		if self.is_ai_agent()? {
 			return Ok(0);
 		}
-		let mut changed = 0;
-		for space in self.held_spaces() {
-			if self.state_in(space, addresses, wall_millis, rng)? {
-				changed += 1;
-			}
-		}
-		Ok(changed)
+		let text = text_of(&addresses[..addresses.len().min(MOST_ADDRESSES)]);
+		self.state_everywhere(&text, wall_millis, rng)
 	}
 
-	/// Keeps what this replica states in the personal space in every other space it holds
-	/// and is listed in, as one that it joined later lacks them.
+	/// Keeps the statement of this replica's addresses alike in every space it holds and is
+	/// listed in: the latest that its own key made in any of them. So a space that it took
+	/// later states them too, and one where another replica wrote over its statement states
+	/// them again. A replica that never stated any writes nothing.
 	pub(crate) fn keep_addresses_in_step(
 		&mut self,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let key = self.replica.signing.id();
-		let Some((_, own)) = self.stated_in(self.info.personal, key)? else {
-			// Never stated, or taken away: other spaces may still hold what it stated there.
-			for space in self.held_spaces() {
-				if space != self.info.personal {
-					self.state_in(space, &[], wall_millis, rng)?;
-				}
-			}
+		if self.is_ai_agent()? {
 			return Ok(());
-		};
-		for space in self.held_spaces() {
-			if space != self.info.personal {
-				self.state_in(space, &own, wall_millis, rng)?;
-			}
+		}
+		if let Some((_, text)) = self.own_statement()? {
+			self.state_everywhere(&text, wall_millis, rng)?;
 		}
 		Ok(())
 	}
 
 	/// The addresses that the replica with this key states, in the spaces that this replica
-	/// holds: of the statements that its own keys made, the latest by time. A space that
-	/// cannot be read is passed over.
+	/// holds: of the statements that its own keys made, the latest by time.
 	#[must_use]
 	pub fn addresses_of(&self, key: &VerifyingKey) -> Vec<Address> {
-		let mut latest: Option<(Timestamp, Vec<Address>)> = None;
+		self.addresses_by_key(&[key.id()])
+			.remove(&key.id())
+			.unwrap_or_default()
+	}
+
+	/// The addresses that the replicas with these keys state, as [`Library::addresses_of`]
+	/// says, reading each space once. A space that cannot be read, or where the key is
+	/// revoked, is passed over.
+	pub(crate) fn addresses_by_key(&self, keys: &[KeyId]) -> BTreeMap<KeyId, Vec<Address>> {
+		let mut latest: BTreeMap<KeyId, Stated> = BTreeMap::new();
 		for space in self.spaces() {
-			if let Ok(Some((at, addresses))) = self.stated_in(space, key.id())
-				&& latest.as_ref().is_none_or(|(before, _)| at > *before)
-			{
-				latest = Some((at, addresses));
+			let Ok(stated) = self.stated_by(space, keys, true) else {
+				continue;
+			};
+			for (key, (at, text)) in stated {
+				if latest.get(&key).is_none_or(|(before, _)| at > *before) {
+					latest.insert(key, (at, text));
+				}
 			}
 		}
-		latest.map_or_default(|(_, addresses)| addresses)
+		latest
+			.into_iter()
+			.map(|(key, (_, text))| (key, addresses_in(&text)))
+			.collect()
+	}
+
+	/// The latest statement of this replica's addresses that its own key made, in the
+	/// spaces that it holds and is not revoked in.
+	fn own_statement(&self) -> Result<Option<Stated>, NodeError> {
+		let key = self.replica.signing.id();
+		let mut latest: Option<Stated> = None;
+		for space in self.held_spaces() {
+			// The personal space must be read; another that cannot be, is passed over.
+			let stated = match self.stated_by(space, &[key], false) {
+				Ok(stated) => stated,
+				Err(error) if space == self.info.personal => return Err(error),
+				Err(_) => continue,
+			};
+			if let Some((at, text)) = stated.into_values().next()
+				&& latest.as_ref().is_none_or(|(before, _)| at > *before)
+			{
+				latest = Some((at, text));
+			}
+		}
+		Ok(latest)
+	}
+
+	/// States `text` on this replica's record in every space it holds, where its own key
+	/// does not state it already. Returns in how many it changed the record; a space that
+	/// fails stops none after it, and its error is returned once all were tried.
+	fn state_everywhere(
+		&mut self,
+		text: &str,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<usize, NodeError> {
+		let mut changed = 0;
+		let mut failed = None;
+		for space in self.held_spaces() {
+			match self.state_in(space, text, wall_millis, rng) {
+				Ok(true) => changed += 1,
+				Ok(false) => {}
+				Err(error) => {
+					failed.get_or_insert(error);
+				}
+			}
+		}
+		failed.map_or(Ok(changed), Err)
 	}
 
 	/// The spaces that this replica holds and is not revoked in.
@@ -261,56 +312,63 @@ impl Library {
 			.collect()
 	}
 
-	/// The addresses that a space's record of the replica with this key states, by the
-	/// replica's own keys, the latest of them with the time of its change; `None` if the
-	/// space lists no such replica, or its own keys stated none there.
-	fn stated_in(
+	/// What a space's records of the replicas with these keys state of their addresses, by
+	/// each replica's own keys: the latest statement of each, with the time of its change.
+	/// A key that the space does not list, or whose own keys stated none there, is not in
+	/// it; nor, if `unrevoked`, one that the space revoked.
+	fn stated_by(
 		&self,
 		space: SpaceId,
-		key: KeyId,
-	) -> Result<Option<(Timestamp, Vec<Address>)>, NodeError> {
+		keys: &[KeyId],
+		unrevoked: bool,
+	) -> Result<BTreeMap<KeyId, Stated>, NodeError> {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let roster = log.roster(&open.keys)?;
-		let Some(record) = roster.replica_of(key) else {
-			return Ok(None);
-		};
-		let own: Vec<KeyId> = roster
-			.keys_of(record)
-			.iter()
-			.map(VerifyingKey::id)
-			.collect();
-		let mut latest: Option<(Timestamp, Vec<Address>)> = None;
-		for statement in log.state().current(record, &fields::ADDRESS)? {
-			let Some((author, at)) = log.asserted(statement.id)? else {
+		let mut stated = BTreeMap::new();
+		for key in keys {
+			let Some(record) = roster.replica_of(*key) else {
 				continue;
 			};
-			if !own.contains(&author) {
+			if unrevoked && log.is_revoked(*key, &open.keys)? {
 				continue;
 			}
-			let Some(text) = statement.value.as_text() else {
-				continue;
-			};
-			if latest.as_ref().is_none_or(|(before, _)| at > *before) {
-				latest = Some((at, addresses_in(text)));
+			let own: Vec<KeyId> = roster
+				.keys_of(record)
+				.iter()
+				.map(VerifyingKey::id)
+				.collect();
+			let mut latest: Option<Stated> = None;
+			for statement in log.state().current(record, &fields::ADDRESS)? {
+				let Some((author, at)) = log.asserted(statement.id)? else {
+					continue;
+				};
+				let Some(text) = statement.value.as_text() else {
+					continue;
+				};
+				if own.contains(&author) && latest.as_ref().is_none_or(|(before, _)| at > *before) {
+					latest = Some((at, text.to_owned()));
+				}
+			}
+			if let Some(latest) = latest {
+				stated.insert(*key, latest);
 			}
 		}
-		Ok(latest)
+		Ok(stated)
 	}
 
-	/// States addresses on this replica's record in one space, unless its own key states
-	/// them there already; with none, it takes away every statement of them. Returns whether
-	/// it changed what the record says. A space that does not list this replica is passed
-	/// over.
+	/// States `text` on this replica's record in one space, in place of what the record
+	/// states there, unless its own key states exactly that already, or the text is empty
+	/// and nothing is stated. Returns whether it changed what the record says. A space that
+	/// does not list this replica is passed over.
 	fn state_in(
 		&mut self,
 		space: SpaceId,
-		addresses: &[Address],
+		text: &str,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<bool, NodeError> {
 		let key = self.replica.signing.id();
-		let text = text_of(addresses);
 		let (record, current, already) = {
 			let open = self.space(space)?;
 			let log = open.stored.log();
@@ -321,10 +379,9 @@ impl Library {
 			let stated = log.state().current(record, &fields::ADDRESS)?;
 			let current: Vec<StatementId> = stated.iter().map(|statement| statement.id).collect();
 			let already = match &stated[..] {
-				[] => addresses.is_empty(),
+				[] => text.is_empty(),
 				[one] => {
-					!addresses.is_empty()
-						&& one.value.as_text() == Some(text.as_str())
+					one.value.as_text() == Some(text)
 						&& log.author_of(one.id)?.is_some_and(|author| author == key)
 				}
 				_ => false,
@@ -334,19 +391,15 @@ impl Library {
 		if already {
 			return Ok(false);
 		}
-		let operation = if addresses.is_empty() {
-			Operation::retract(record, current)
-		} else {
-			Operation::replace(
-				Statement::new(
-					StatementId::random(rng),
-					record,
-					fields::ADDRESS,
-					Value::Text(text),
-				),
-				current,
-			)
-		};
+		let operation = Operation::replace(
+			Statement::new(
+				StatementId::random(rng),
+				record,
+				fields::ADDRESS,
+				Value::Text(text.to_owned()),
+			),
+			current,
+		);
 		self.commit(space, vec![operation], wall_millis, rng)?;
 		Ok(true)
 	}

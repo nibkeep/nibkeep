@@ -2039,14 +2039,24 @@ impl Holder {
 	fn due(&mut self, asked: Option<&BTreeSet<EntityId>>, now: Instant) -> Vec<[u8; 32]> {
 		let mut due = BTreeSet::new();
 		let quiet = self.grew.is_some_and(|grew| now >= grew + self.quiet);
+		// At most one that is not asked for at its addresses in a batch, so that a batch
+		// ends soon, as a program that borrows the network waits for it.
+		let mut dialing = 0;
+		let mut left_out = false;
 		for peer in &self.peers {
 			let Some(endpoint) = peer.endpoint else {
 				continue;
 			};
 			let Some(appeared) = self.present.get(&endpoint).copied() else {
+				let is_asked = asked.is_some_and(|asked| asked.contains(&peer.id));
 				if self.at_addresses(peer, endpoint, asked, quiet, now) {
-					self.tried.insert(endpoint, now);
-					due.insert(endpoint);
+					if is_asked || dialing == 0 {
+						dialing += usize::from(!is_asked);
+						self.tried.insert(endpoint, now);
+						due.insert(endpoint);
+					} else {
+						left_out = true;
+					}
 				}
 				continue;
 			};
@@ -2061,7 +2071,8 @@ impl Holder {
 				due.insert(endpoint);
 			}
 		}
-		if quiet {
+		// One left out of this batch at its addresses keeps the changes due for the next.
+		if quiet && !left_out {
 			self.grew = None;
 		}
 		for endpoint in &due {

@@ -128,6 +128,67 @@ fn addresses_that_another_device_states_for_it_count_for_nobody() {
 }
 
 #[test]
+fn addresses_that_another_device_writes_over_are_stated_again_from_another_space() {
+	let mut devices = Devices::new("addresses written over", true);
+	let laptop = devices.pair("laptop", None);
+	let at = devices.tick();
+	devices.libraries[NAS]
+		.create_space("Photos", at, &mut devices.rng)
+		.expect("makes it");
+	let stated = addresses(&["nas.example.org:53300"]);
+	let at = devices.tick();
+	let changed = devices.libraries[NAS]
+		.state_addresses(&stated, at, &mut devices.rng)
+		.expect("states");
+	assert_eq!(changed, 2, "the personal space and Photos");
+	devices.sync(NAS, laptop);
+	assert_eq!(of_the_peer(&devices.libraries[laptop]), stated);
+	let personal = devices.personal();
+	let nas = devices.libraries[laptop]
+		.replicas()
+		.expect("lists")
+		.into_iter()
+		.find(|replica| !replica.this)
+		.expect("the NAS")
+		.id;
+	let at = devices.tick();
+	let elsewhere = Edit::Set(
+		fields::ADDRESS,
+		vec![Value::Text("elsewhere.example.org:53300".to_owned())],
+	);
+	devices.libraries[laptop]
+		.edit_entity(
+			personal,
+			nas,
+			vec![elsewhere],
+			&today(),
+			at,
+			&mut devices.rng,
+		)
+		.expect("writes");
+	// The NAS's statement in Photos stands; once the NAS has the write, it states its own
+	// again in the personal space, and the laptop has that once they sync again.
+	devices.sync(NAS, laptop);
+	assert_eq!(
+		devices.libraries[NAS].own_addresses().expect("reads"),
+		stated
+	);
+	devices.sync(NAS, laptop);
+	assert_eq!(of_the_peer(&devices.libraries[laptop]), stated);
+	// Taken away, the empty statement stands everywhere, as the latest.
+	let at = devices.tick();
+	assert_eq!(
+		devices.libraries[NAS]
+			.state_addresses(&[], at, &mut devices.rng)
+			.expect("takes them away"),
+		2
+	);
+	devices.sync(NAS, laptop);
+	assert_eq!(of_the_peer(&devices.libraries[laptop]), []);
+	assert_eq!(devices.libraries[NAS].own_addresses().expect("reads"), []);
+}
+
+#[test]
 fn a_member_reads_the_addresses_in_the_space_that_they_share() {
 	let mut rng = TestRng::new("addresses in a space");
 	let mut ada = user_library("Ada", "nas", &mut rng);
@@ -200,10 +261,18 @@ fn laptop_syncs(laptop: &Closed) -> Result<(usize, usize), NodeError> {
 fn a_device_that_does_not_find_another_on_its_network_syncs_at_its_address() {
 	let devices = paired("reached at an address");
 	let port = free_port();
+	let closed = std::iter::repeat_with(free_port)
+		.find(|other| *other != port)
+		.expect("another port");
+	// A name that does not resolve, an address where nothing answers, then the desk's.
 	state_on_the_desk(
 		&devices.laptop,
 		&devices.desk,
-		&["unresolvable.invalid:53300", &format!("127.0.0.1:{port}")],
+		&[
+			"unresolvable.invalid:53300",
+			&format!("127.0.0.1:{closed}"),
+			&format!("127.0.0.1:{port}"),
+		],
 	);
 	// Not reached while nothing answers there; away, not failed.
 	let away = laptop_syncs(&devices.laptop);
@@ -217,8 +286,8 @@ fn a_device_that_does_not_find_another_on_its_network_syncs_at_its_address() {
 		scope.spawn(|| hold(&devices.desk, port, &stop, &told_here));
 		let _stops = Stops(&stop);
 		wait_until("the holder starts", || told(&told_here, "started", ""));
-		// The first address does not resolve, so the second is tried.
-		laptop_syncs(&devices.laptop).expect("syncs at the second address");
+		// The addresses are tried at once, so the dead ones before it hold nothing up.
+		laptop_syncs(&devices.laptop).expect("syncs at the third address");
 		wait_until("the desk answers", || told(&told_here, "answered", ""));
 		stop.store(true, Ordering::SeqCst);
 	});

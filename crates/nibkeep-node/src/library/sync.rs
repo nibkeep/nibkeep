@@ -171,6 +171,12 @@ impl Library {
 		}
 		let holders = roster.secrets_holders();
 		let apart = self.secrets_apart_with(self.info.personal, &roster)?;
+		let mut addresses = self.addresses_by_key(
+			&roster
+				.replicas()
+				.filter_map(|id| roster.keys_of(id).first().map(VerifyingKey::id))
+				.collect::<Vec<_>>(),
+		);
 		let mut replicas = Vec::new();
 		for id in roster.replicas() {
 			// What the record says only names it: a record without a type, or deleted, or
@@ -192,7 +198,10 @@ impl Library {
 				device,
 				device_name: device.map(name).transpose()?.flatten(),
 				endpoint: record.as_ref().and_then(|record| record.endpoint),
-				addresses: keys.first().map_or_default(|key| self.addresses_of(key)),
+				addresses: keys
+					.first()
+					.and_then(|key| addresses.remove(&key.id()))
+					.unwrap_or_default(),
 				signing: keys.first().cloned(),
 				this: id == self.info.replica,
 				revoked,
@@ -239,11 +248,22 @@ impl Library {
 					&& replica.signing.as_ref().map(VerifyingKey::id) != Some(own)
 			})
 			.collect();
-		for mut other in self.other_members_replicas() {
+		let others: Vec<Replica> = self
+			.other_members_replicas()
+			.into_iter()
+			.filter(|other| !peers.iter().any(|peer| peer.signing == other.signing))
+			.collect();
+		let mut addresses = self.addresses_by_key(
+			&others
+				.iter()
+				.filter_map(|other| other.signing.as_ref().map(VerifyingKey::id))
+				.collect::<Vec<_>>(),
+		);
+		for mut other in others {
+			if let Some(key) = &other.signing {
+				other.addresses = addresses.remove(&key.id()).unwrap_or_default();
+			}
 			if !peers.iter().any(|peer| peer.signing == other.signing) {
-				if let Some(key) = &other.signing {
-					other.addresses = self.addresses_of(key);
-				}
 				peers.push(other);
 			}
 		}

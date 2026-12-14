@@ -257,7 +257,8 @@ The holder of the sync role refuses strangers before it opens the library, and b
 Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 - **Two devices sync only on one network, or where one states an address that the other reaches,** such as a computer at home whose router forwards its port ([finding replicas](Technical-design.md#102-finding-replicas)). A home without a public address has none. Pairing and an invitation's code work only on one network.
-- **A device tries a peer's addresses one after the other, for 10 seconds each,** so a sync away from home waits that long for each address of a device that is off, and a holder tries again every five minutes. *Mitigation:* try the addresses together, as Happy Eyeballs does ([RFC 8305](https://www.rfc-editor.org/rfc/rfc8305)).
+- **A device that is off, at the addresses it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
+- **The MCP server of an AI agent connects to devices at their addresses only when the agent asks it to sync, and as it ends,** not in the syncs before its tools, which may not hold a tool up. *Mitigation:* those syncs on a thread of their own.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
 - **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.
 

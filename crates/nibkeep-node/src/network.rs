@@ -4,8 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, SpaceId};
@@ -1121,50 +1123,78 @@ pub fn sync_with_found(
 		.collect()
 }
 
-/// Connects to the endpoint `peer` for a sync at the addresses it states: looks up each
-/// entry's host, then tries the addresses it got one after the other, each for
-/// [`ADDRESS_TIMEOUT`], until one connects. An endpoint that answers but refuses ends the
-/// tries, as it is the peer.
+/// Connects to the endpoint `peer` for a sync at the addresses it states: looks up the
+/// entries' hosts at once, for up to [`ADDRESS_TIMEOUT`], then connects to it at all the
+/// addresses it got at once, for up to [`ADDRESS_TIMEOUT`] more. TLS proves the endpoint, so
+/// an address where another answers is not reached.
 ///
 /// # Errors
 ///
-/// Returns [`NodeError::NotReached`] if none connects, with why the last failed, and
+/// Returns [`NodeError::NotReached`] if it does not connect, with why, and
 /// [`NodeError::Network`] with [`NetError::Refused`] if the peer refused.
 pub fn connect_at_addresses(
 	network: &Network,
 	peer: [u8; 32],
 	addresses: &[crate::Address],
 ) -> Result<Connection, NodeError> {
-	let mut why = "no address".to_owned();
-	for address in addresses {
-		let resolved = match address.resolve() {
-			Ok(resolved) if resolved.is_empty() => {
-				why = format!("{address} has no address");
-				continue;
-			}
-			Ok(resolved) => resolved,
-			Err(error) => {
-				why = format!("{address}: {error}");
-				continue;
-			}
-		};
-		for socket in resolved {
-			match network.connect_at(peer, &[socket], Protocol::Sync, ADDRESS_TIMEOUT) {
-				Ok(connection) => return Ok(connection),
-				Err(NetError::Refused) => return Err(NetError::Refused.into()),
-				Err(NetError::Timeout) => why = format!("{address}: no answer in time"),
-				Err(error) => why = format!("{address}: {error}"),
-			}
-		}
-	}
-	Err(NodeError::NotReached {
+	let not_reached = |why: String| NodeError::NotReached {
 		addresses: addresses
 			.iter()
 			.map(ToString::to_string)
 			.collect::<Vec<_>>()
 			.join(", "),
 		why,
-	})
+	};
+	let (sockets, why) = look_up(addresses);
+	if sockets.is_empty() {
+		return Err(not_reached(why));
+	}
+	match network.connect_at(peer, &sockets, Protocol::Sync, ADDRESS_TIMEOUT) {
+		Ok(connection) => Ok(connection),
+		Err(NetError::Refused) => Err(NetError::Refused.into()),
+		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),
+		Err(error) => Err(not_reached(error.to_string())),
+	}
+}
+
+/// The addresses that the entries' hosts give, each looked up on a thread of its own, as the
+/// system's resolver may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last
+/// entry that gave none failed.
+fn look_up(addresses: &[crate::Address]) -> (Vec<SocketAddr>, String) {
+	let (send, receive) = mpsc::channel();
+	for (n, address) in addresses.iter().enumerate() {
+		let (send, address) = (send.clone(), address.clone());
+		std::thread::spawn(move || {
+			let _ = send.send((n, address.resolve()));
+		});
+	}
+	drop(send);
+	let mut resolved: Vec<Option<std::io::Result<Vec<SocketAddr>>>> =
+		addresses.iter().map(|_| None).collect();
+	let until = Instant::now() + ADDRESS_TIMEOUT;
+	while let Some(left) = until.checked_duration_since(Instant::now()) {
+		match receive.recv_timeout(left) {
+			Ok((n, result)) => resolved[n] = Some(result),
+			Err(_) => break,
+		}
+	}
+	let mut sockets: Vec<SocketAddr> = Vec::new();
+	let mut why = "no address".to_owned();
+	for (address, result) in addresses.iter().zip(resolved) {
+		match result {
+			Some(Ok(found)) if found.is_empty() => why = format!("{address} has no address"),
+			Some(Ok(found)) => {
+				for socket in found {
+					if !sockets.contains(&socket) {
+						sockets.push(socket);
+					}
+				}
+			}
+			Some(Err(error)) => why = format!("{address}: {error}"),
+			None => why = format!("{address}: its name was not looked up in time"),
+		}
+	}
+	(sockets, why)
 }
 
 /// Syncs once with `replica`, if its endpoint is among those `found`, or else at the
