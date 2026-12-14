@@ -73,32 +73,50 @@ fn settings_that_do_not_hold_end_it_with_status_2() {
 }
 
 #[test]
-fn a_host_that_is_no_dns_name_ends_it_with_status_1() {
+fn a_host_that_is_no_dns_name_and_files_that_do_not_read_end_it_with_status_2() {
 	let folder = folder("settings-host");
 	let (certificate, key, _) =
 		nibkeep_relay::testing::self_signed(&folder).expect("a certificate");
-	let output = run(
-		&[
-			"--host",
+	let missing = folder.join("missing").into_os_string();
+	let local = [
+		"--listen",
+		"127.0.0.1",
+		"--https-port",
+		"0",
+		"--http-port",
+		"0",
+		"--quic-port",
+		"0",
+	];
+	for (host, certificate, list, says) in [
+		(
 			"192.0.2.1",
-			"--listen",
-			"127.0.0.1",
-			"--https-port",
-			"0",
-			"--http-port",
-			"0",
-			"--quic-port",
-			"0",
-		],
-		&[
-			("NIBKEEP_RELAY_CERTIFICATE", certificate.into_os_string()),
-			("NIBKEEP_RELAY_KEY", key.into_os_string()),
-		],
-	);
-	let stderr = String::from_utf8_lossy(&output.stderr);
-	assert_eq!(output.status.code(), Some(1), "{stderr}");
-	assert!(
-		stderr.contains("\"192.0.2.1\" is not a host name that a relay can have"),
-		"{stderr}"
-	);
+			certificate.clone().into_os_string(),
+			None,
+			"\"192.0.2.1\" is not a host name that a relay can have",
+		),
+		("localhost", missing.clone(), None, "cannot read "),
+		(
+			"localhost",
+			certificate.clone().into_os_string(),
+			Some(missing.clone()),
+			"cannot read the list ",
+		),
+	] {
+		let mut variables = vec![
+			("NIBKEEP_RELAY_HOST", OsString::from(host)),
+			("NIBKEEP_RELAY_CERTIFICATE", certificate),
+			("NIBKEEP_RELAY_KEY", key.clone().into_os_string()),
+		];
+		if let Some(list) = list {
+			variables.extend([
+				("NIBKEEP_RELAY_ACCESS", OsString::from("listed")),
+				("NIBKEEP_RELAY_LIST", list),
+			]);
+		}
+		let output = run(&local, &variables);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert_eq!(output.status.code(), Some(2), "{stderr}");
+		assert!(stderr.contains(says), "{stderr}");
+	}
 }

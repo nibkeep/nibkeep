@@ -35,11 +35,12 @@ class Relay(unittest.TestCase):
 		self.assertEqual(foreign(tree), ["nibkeep-crypto", "nibkeep-keys"])
 
 	def test_nibrelay_depends_on_no_crate_of_nibkeep_s_but_the_relay_s_and_tls(self):
-		# Its normal dependencies on every platform, with the features that a build of the
-		# package alone has: what goes into the program, and not what builds or tests it.
+		# Its normal and build dependencies on every platform, with the features that a build
+		# of the package alone has: what goes into the program or builds it, and not what
+		# tests it.
 		done = subprocess.run(
 			[
-				"cargo", "tree", "--locked", "--package", "nibkeep-relay-cli", "--edges", "normal",
+				"cargo", "tree", "--locked", "--package", "nibkeep-relay-cli", "--edges", "normal,build",
 				"--target", "all", "--prefix", "none", "--format", "{p}",
 			],
 			cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",

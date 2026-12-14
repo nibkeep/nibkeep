@@ -12,6 +12,7 @@ use iroh_relay::server::clients::Clients;
 use iroh_relay::server::{Access as Admission, AccessControl, ClientRequest};
 use tokio::time::MissedTickBehavior;
 
+use super::settled::Settled;
 use super::{Event, Events};
 
 /// What a relay tells an endpoint that its list does not name.
@@ -44,36 +45,8 @@ const TELL_REFUSALS: Duration = Duration::from_secs(10);
 
 /// What the relay found in the list's file the last time it looked: its bytes, or why it
 /// could not read them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Seen(Result<Vec<u8>, String>);
-
-/// What the relay takes of the list's file: only what it found twice in a row, so that a
-/// file caught while it is written, as empty or cut short, is not taken for the list.
-#[derive(Debug)]
-struct Settled {
-	/// What it took last.
-	taken: Seen,
-	/// What it found last, if that differs from what it took.
-	found: Option<Seen>,
-}
-
-impl Settled {
-	/// What it found now, if it should take that: the same as the time before, and not what
-	/// it took last.
-	fn take(&mut self, now: Seen) -> Option<Seen> {
-		if now == self.taken {
-			self.found = None;
-			return None;
-		}
-		if self.found.as_ref() == Some(&now) {
-			self.found = None;
-			self.taken = now.clone();
-			return Some(now);
-		}
-		self.found = Some(now);
-		None
-	}
-}
 
 /// The refusals that the relay has not told.
 #[derive(Debug, Default)]
@@ -216,15 +189,12 @@ pub(super) async fn watch(
 	let mut ticks = tokio::time::interval(every);
 	ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 	ticks.tick().await;
-	let mut settled = Settled {
-		taken: seen,
-		found: None,
-	};
+	let mut settled = Settled::new(seen);
 	loop {
 		ticks.tick().await;
 		let read = tokio::fs::read(&listed.path).await;
 		let now = Seen(read.as_ref().map(Clone::clone).map_err(ToString::to_string));
-		if settled.take(now).is_none() {
+		if !settled.take(now) {
 			continue;
 		}
 		let event = match read {
@@ -255,26 +225,6 @@ pub(super) async fn watch(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn a_list_is_taken_once_it_reads_the_same_twice() {
-		let seen = |text: &str| Seen(Ok(text.as_bytes().to_vec()));
-		let mut settled = Settled {
-			taken: seen("a"),
-			found: None,
-		};
-		assert_eq!(settled.take(seen("a")), None);
-		// Caught while it is written: empty, then cut short, then whole.
-		assert_eq!(settled.take(seen("")), None);
-		assert_eq!(settled.take(seen("a\nb")), None);
-		assert_eq!(settled.take(seen("a\nb\nc")), None);
-		assert_eq!(settled.take(seen("a\nb\nc")), Some(seen("a\nb\nc")));
-		assert_eq!(settled.take(seen("a\nb\nc")), None);
-		// Gone for a moment and back as it was: nothing to take.
-		assert_eq!(settled.take(Seen(Err("gone".to_owned()))), None);
-		assert_eq!(settled.take(seen("a\nb\nc")), None);
-		assert_eq!(settled.take(seen("a\nb\nc")), None);
-	}
 
 	#[test]
 	fn refusals_are_told_at_most_once_in_ten_seconds_with_a_count_of_the_others() {

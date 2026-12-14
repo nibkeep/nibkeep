@@ -11,6 +11,7 @@ use iroh::{
 };
 use iroh_relay::RelayQuicConfig;
 use rustls::pki_types::CertificateDer;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::{Running, WAIT, folder};
 
@@ -156,7 +157,24 @@ async fn it_forwards_with_a_certificate_from_files_and_ends_on_sigterm() {
 	a.close().await;
 	b.close().await;
 
-	assert_eq!(running.signal("TERM"), Some(0));
+	// What scanners send to the HTTP port, as the start of TLS, is theirs to fail: the
+	// relay tells nothing of it.
+	let http = Running::address(&ports, "HTTP");
+	for _ in 0..20 {
+		let mut stream = tokio::net::TcpStream::connect(http)
+			.await
+			.expect("connected");
+		stream
+			.write_all(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\r\n\r\n")
+			.await
+			.expect("sent");
+		let mut answer = Vec::new();
+		let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await;
+	}
+
+	let (status, rest) = running.end("TERM");
+	assert_eq!(status, Some(0));
+	assert_eq!(rest, ["Stopped."]);
 }
 
 #[cfg(unix)]

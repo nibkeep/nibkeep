@@ -9,6 +9,7 @@
 
 mod files;
 mod list;
+mod settled;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
@@ -224,6 +225,20 @@ pub enum Error {
 	/// Its server stopped by itself.
 	#[error("the server stopped: {0}")]
 	Stopped(String),
+}
+
+impl Error {
+	/// Whether the settings do not hold, the files they name included, so that the relay
+	/// cannot start until a person changes them: a service manager should not start it
+	/// again by itself. Its server failing, as when another program has one of its ports,
+	/// is not.
+	#[must_use]
+	pub fn is_settings(&self) -> bool {
+		matches!(
+			self,
+			Self::Host(_) | Self::Rate | Self::List(_) | Self::Certificate(_)
+		)
+	}
 }
 
 /// A running relay, which stops when dropped.

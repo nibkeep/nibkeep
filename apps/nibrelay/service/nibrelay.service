@@ -1,7 +1,7 @@
 # Runs nibrelay, NibKeep's relay, on a server that has a public address and a DNS name: it
 # forwards connections between devices that cannot reach each other, and holds no keys.
 # /etc/nibkeep/relay.conf holds its settings. systemctl enable --now nibrelay starts it. See
-# the page "A relay" of the documentation.
+# the page "Running a relay" of the documentation.
 
 [Unit]
 Description=NibKeep relay
@@ -21,9 +21,11 @@ Group=nibrelay
 StateDirectory=nibrelay
 StateDirectoryMode=0700
 UMask=0077
-# A failure, as a port that another program has, starts it again.
+# A failure, as a port that another program has, starts it again; settings that do not
+# hold, the files they name included, end it with status 2, and wait for a person.
 Restart=on-failure
 RestartSec=10s
+RestartPreventExitStatus=2
 TimeoutStopSec=30s
 # Each device connected to the relay holds an open file.
 LimitNOFILE=65536
