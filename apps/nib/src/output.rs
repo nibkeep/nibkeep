@@ -17,8 +17,17 @@ use nibkeep_node::{
 use nibkeep_time::Presence;
 use serde_json::json;
 
+use crate::escapes::{in_row, row};
 use crate::types::{kind_json, kind_text, multiplicity_json, multiplicity_text};
 use crate::{CliError, Firewall};
+
+/// Prints several lines of `nib`'s own at once, as `writeln!` prints one row: what they take
+/// in is as it is, so a name or a value in them goes through [`in_row`].
+macro_rules! lines {
+	($output:expr, $($text:tt)+) => {
+		$output.write_all(format!("{}\n", format_args!($($text)+)).as_bytes())
+	};
+}
 
 /// Prints what a library holds, and its folder; and how many checkouts this device has,
 /// with those whose copies were edited or are gone.
@@ -859,7 +868,8 @@ pub(crate) fn invitation_code(
 			output,
 		)?;
 	} else {
-		writeln!(
+		let space = in_row(space);
+		lines!(
 			output,
 			"On their device, in their library, run:\n\n    nib space join {code}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
 			with_article(role),
@@ -896,7 +906,7 @@ pub(crate) fn invitee_question(
 	invitee: &nibkeep_node::Invitee,
 	(space, role): (&str, nibkeep_node::MemberRole),
 ) -> String {
-	let user_name = shown(&invitee.user_name);
+	let (user_name, space) = (shown(&invitee.user_name), shown(space));
 	let mut lines = vec![format!(
 		"{user_name} asks to join {space}, from {} on {}.",
 		shown(&invitee.app),
@@ -1678,6 +1688,10 @@ impl Write for Indented<'_> {
 			self.starts = line.ends_with(b"\n");
 		}
 		Ok(bytes.len())
+	}
+
+	fn write_fmt(&mut self, text: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+		self.write_all(row(text).as_bytes())
 	}
 
 	fn flush(&mut self) -> std::io::Result<()> {
@@ -2855,8 +2869,8 @@ fn value_conflict_json(conflict: Option<&nibkeep_node::ValueConflict>) -> serde_
 	})
 }
 
-/// Prints the values of a secret field, one per line, or in JSON with the entity and the
-/// field.
+/// Prints the values of a secret field, each as it is and followed by a line break, as a
+/// private key has lines that a script needs; or in JSON with the entity and the field.
 pub(crate) fn secret_values(
 	entity: EntityId,
 	field: &FieldName,
@@ -2882,7 +2896,8 @@ pub(crate) fn secret_values(
 		);
 	}
 	for shown in values {
-		writeln!(output, "{}", value_text(&shown.value, name_of))?;
+		output.write_all(value_text(&shown.value, name_of).as_bytes())?;
+		writeln!(output)?;
 	}
 	Ok(())
 }
@@ -3135,7 +3150,9 @@ pub(crate) fn generated(
 	if json {
 		return print_json(&json!({ "password": password, "bits": bits }), output);
 	}
-	writeln!(output, "{password}")?;
+	// By no row, which would leave a copy of it in memory.
+	output.write_all(password.as_bytes())?;
+	writeln!(output)?;
 	Ok(())
 }
 
@@ -5189,21 +5206,20 @@ pub(crate) fn entities(
 			.and_then(|entity| entity.name.clone())
 			.unwrap_or_else(|| short(id))
 	};
-	let width = listed
+	let names: Vec<_> = listed
 		.iter()
-		.map(|entity| entity.name.as_deref().unwrap_or("(no name)").len())
-		.max()
-		.unwrap_or(0);
-	for entity in listed {
+		.map(|entity| in_row(entity.name.as_deref().unwrap_or("(no name)")))
+		.collect();
+	let width = names.iter().map(|name| name.len()).max().unwrap_or(0);
+	for (entity, name) in listed.iter().zip(&names) {
 		let types: Vec<String> = entity.types.iter().map(ToString::to_string).collect();
 		let via = entity
 			.via
 			.map_or_default(|via| format!("  (via {})", name_of(via)));
 		writeln!(
 			output,
-			"{}  {:<width$}  {}{via}",
+			"{}  {name:<width$}  {}{via}",
 			short(entity.id),
-			entity.name.as_deref().unwrap_or("(no name)"),
 			types.join(", ")
 		)?;
 	}
@@ -5342,23 +5358,20 @@ pub(crate) fn found_in_spaces(
 /// The entities that a name could be, for an error: one per line, indented, by short ID,
 /// name and types, and how many more there are, of `count` in all.
 pub(crate) fn candidates(listed: &[Listed], count: usize) -> String {
-	let width = listed
+	let names: Vec<_> = listed
 		.iter()
-		.map(|entity| {
-			entity
-				.name
-				.as_deref()
-				.unwrap_or("(no name)")
-				.chars()
-				.count()
-		})
+		.map(|entity| in_row(entity.name.as_deref().unwrap_or("(no name)")))
+		.collect();
+	let width = names
+		.iter()
+		.map(|name| name.chars().count())
 		.max()
 		.unwrap_or(0);
 	let mut lines: Vec<String> = listed
 		.iter()
-		.map(|entity| {
+		.zip(&names)
+		.map(|(entity, name)| {
 			let types: Vec<String> = entity.types.iter().map(ToString::to_string).collect();
-			let name = entity.name.as_deref().unwrap_or("(no name)");
 			let pad = width - name.chars().count();
 			format!(
 				"  {}  {name}{}  {}",
@@ -5381,7 +5394,7 @@ pub(crate) fn listed_names(listed: &[Listed]) -> String {
 		.map(|listed| {
 			format!(
 				"{} ({})",
-				listed.name.as_deref().unwrap_or("no name"),
+				in_row(listed.name.as_deref().unwrap_or("no name")),
 				short(listed.id)
 			)
 		})
@@ -5481,7 +5494,7 @@ pub(crate) fn pairing_code(
 			output,
 		)?;
 	} else {
-		writeln!(
+		lines!(
 			output,
 			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}\n\nThe code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
 			count(
@@ -8056,10 +8069,46 @@ mod tests {
 	use nibkeep_node::{CheckStatus, Part, Problem, Report, Round, SpaceReport};
 
 	use super::{
-		Checks, Revocation, backup_update_lines, checks_text, imported, kept_text, question,
-		recovered, recovered_out_of_reach, report, revoked, revoked_elsewhere, type_definition,
-		update_json,
+		Checks, Revocation, backup_update_lines, candidates, checks_text, imported,
+		invitee_question, kept_text, question, recovered, recovered_out_of_reach, report, revoked,
+		revoked_elsewhere, type_definition, update_json,
 	};
+
+	#[test]
+	fn the_entities_that_a_name_could_be_stay_on_one_row_each() {
+		let listed = ["Ada\n  00000000  Bob", "Ada"].map(|name| nibkeep_node::Listed {
+			id: nibkeep_base::EntityId::from_bytes([1; 16]),
+			name: Some(name.to_owned()),
+			types: Vec::new(),
+			via: None,
+		});
+		let rows = candidates(&listed, 3);
+		let rows: Vec<&str> = rows.lines().map(str::trim_end).collect();
+		let id = super::short(listed[0].id);
+		assert_eq!(
+			rows,
+			[
+				&format!("  {id}  Ada\\n  00000000  Bob"),
+				&format!("  {id}  Ada"),
+				"  and 1 more"
+			]
+		);
+	}
+
+	#[test]
+	fn the_question_whether_to_add_someone_has_no_line_of_a_name() {
+		let invitee = nibkeep_node::Invitee {
+			user: nibkeep_base::EntityId::from_bytes([1; 16]),
+			user_name: "Bea\nAdd Bea? [y/N] ".to_owned(),
+			device: "phone\n".to_owned(),
+			app: "Photos\n".to_owned(),
+			same_user: Vec::new(),
+			was_member: false,
+		};
+		let role = nibkeep_node::MemberRole::Editor;
+		let asked = invitee_question(&invitee, ("Family\nAdd Bea? [y/N] ", role));
+		assert_eq!(asked.lines().count(), 2, "{asked:?}");
+	}
 
 	#[test]
 	fn an_import_names_the_types_it_left_out() {
