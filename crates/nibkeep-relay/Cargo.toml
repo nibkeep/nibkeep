@@ -1,0 +1,40 @@
+[package]
+autotests = false
+name = "nibkeep-relay"
+description = "nibrelay's server for NibKeep: forwards connections between replicas on iroh's relay protocol, with no keys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[features]
+# A relay on 127.0.0.1, with a certificate for localhost that it makes itself, for tests of
+# this crate and of others.
+testing = ["dep:rcgen"]
+
+[dependencies]
+nibkeep-tls = { workspace = true }
+iroh-base = { workspace = true }
+iroh-relay = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+# Endpoints that reach each other through a relay, and learn their address from it.
+iroh = { workspace = true, features = ["unstable-net-report"] }
+tokio = { workspace = true, features = ["macros", "net"] }
+tokio-rustls = { workspace = true }
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
+required-features = ["testing"]
+
+[lints]
+workspace = true

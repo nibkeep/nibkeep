@@ -34,6 +34,22 @@ Run them when a change touches `nib`, syncing or storage. A test compares what `
 
 Each test's folders stay in `target/tmp`, under `end to end, NAME`, until it runs again. Beside them, `commands.sh` lists what the test ran, in order, with how long each command took, as a shell function for each device that sets its environment: a failing test can be read there, or run again by hand. Each command runs without a terminal, unless the test asks for one: on Unix in a session of its own, where a command that asks for a passphrase fails at once, and on Windows in a console that nobody sees, where it waits until its three minutes are up. `Device::start_at_terminal` gives a command a terminal of its own, where the test answers what `nib` asks, such as the secrets' passphrase, with `Running::answer_unseen` and `Running::answer`. A test can also write to a command's standard input, with `Device::start_with_input`, as an AI agent's client does to `nib mcp`, and interrupt it as Ctrl-C does, with `Running::interrupt`, on Windows only at a terminal.
 
+### The relay against Pebble
+
+The relay's tests run in `cargo test`, with certificates from files. One more gets its certificate by ACME from Pebble, Let's Encrypt's test authority, in a container, and runs when asked: run it when a change touches the relay's TLS, its certificates, or the version of `iroh-relay`. Start Pebble on the host's network, with the relay's name sent to this computer, and give the test Pebble's roots:
+
+```sh
+podman run -d --rm --name pebble --network host --add-host relay.pebble.localhost:127.0.0.1 \
+  -e PEBBLE_VA_NOSLEEP=1 -e GODEBUG=tlsmlkem=0 ghcr.io/letsencrypt/pebble:latest
+mkdir -p target/pebble
+podman cp pebble:/test/certs/pebble.minica.pem target/pebble/minica.pem
+curl --cacert target/pebble/minica.pem https://localhost:15000/roots/0 -o target/pebble/root.pem
+NIBKEEP_RELAY_PEBBLE=$PWD/target/pebble cargo test -p nibkeep-relay --all-features --test tests -- --ignored acme::
+podman stop pebble
+```
+
+`GODEBUG=tlsmlkem=0` takes ML-KEM from Pebble's TLS, as from an authority that lacks it, and the relay must still get its certificate ([technical design](Technical-design.md#107-relays)). The test takes TCP port 5001, where Pebble checks the name.
+
 ## On other devices
 
 Windows shows no prompt for the administrator's consent to a program that a scheduled task started, so `nib sync --at-login on` there asks for the firewall's rule in vain; try it from a terminal in the person's session.
@@ -270,7 +286,9 @@ A tag `vX.Y.Z` pushed to GitHub builds `nib` and `nibsync`, and attaches them to
 | `x86_64-pc-windows-msvc` | Windows on x86_64 |
 | `aarch64-apple-darwin` | macOS on Apple silicon |
 
-The `linux-musl` builds are static: they need no library of the system, not even glibc. Without D-Bus, `nib` finds no keystore there, and `nibsync --service` needs none. Each is built with musl on a runner of its own processor. The Linux archives also hold, in `service/`, the files that run `nibsync` as a service of the system. Continuous integration checks that the build for 64-bit ARM links and runs.
+The `linux-musl` builds are static: they need no library of the system, not even glibc. Without D-Bus, `nib` finds no keystore there, and `nibsync --service` needs none. Each is built with musl on a runner of its own processor. The Linux archives also hold, in `service/`, the files that run `nibsync` as a service of the system.
+
+The relay, `nibrelay`, is built only so, for a server: `nibrelay-vX.Y.Z-x86_64-unknown-linux-musl` and `nibrelay-vX.Y.Z-aarch64-unknown-linux-musl`, which hold its unit in `service/` ([Running a relay](Relay.md)). It is built apart from `nib` and `nibsync`, so that the features that its server takes of shared dependencies do not reach them. Continuous integration checks that the builds for 64-bit ARM link and run.
 
 A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release. Started by hand, the workflow builds a tag, branch or commit, and keeps the archives and the image with the run. With `release`, it runs from the tag that `ref` names, and attaches the archives to its release, which is made if there is none:
 
@@ -281,7 +299,7 @@ gh workflow run release.yml --ref v0.4.0 -f ref=v0.4.0 -f release=true
 
 ### The image for containers
 
-A release also publishes an image that runs `nibsync`, for `linux/amd64` and `linux/arm64`: `ghcr.io/nibkeep/nibsync:X.Y.Z`, and `ghcr.io/nibkeep/nibsync:latest` for the newest release that is not a pre-release. The `Containerfile` makes it from the static builds, on a base that holds only CA certificates and time zones. It runs as the user 65532, not as root.
+A release also publishes an image that runs `nibsync`, for `linux/amd64` and `linux/arm64`: `ghcr.io/nibkeep/nibsync:X.Y.Z`, and `ghcr.io/nibkeep/nibsync:latest` for the newest release that is not a pre-release. The `Containerfile` makes it from the static builds, on a base that holds only CA certificates and time zones. It runs as the user 65532, not as root. Another stage of the `Containerfile` makes the relay's image, `ghcr.io/nibkeep/nibrelay`, which [Running a relay](Relay.md#in-a-container) describes.
 
 - **What it runs.** `nibsync --service` serves the library in `/data/library`, which the key file `/data/key` unlocks, on UDP port 53300. The variables `NIBKEEP_LIBRARY`, `NIBKEEP_KEY_FILE` and `NIBKEEP_PORT` change them.
 - **The volume.** `/data` is a volume. A folder of the host mounted there must be writable by the user 65532, or the container runs as the folder's owner, with `--user`.
@@ -307,11 +325,11 @@ podman run --rm -v nibkeep:/data --entrypoint nib \
 To build the image yourself, put the static builds in `target/image/amd64` and `target/image/arm64`, then:
 
 ```sh
-podman build --platform linux/amd64 --tag nibsync:amd64 --file Containerfile .
-podman build --platform linux/arm64 --tag nibsync:arm64 --file Containerfile .
+podman build --platform linux/amd64 --target nibsync --tag nibsync:amd64 --file Containerfile .
+podman build --platform linux/arm64 --target nibsync --tag nibsync:arm64 --file Containerfile .
 ```
 
-The image's build reads only those programs and the licenses (`.dockerignore`). On Linux with musl's `musl-gcc`, `cargo build --release --locked -p nibkeep-cli --target x86_64-unknown-linux-musl` makes the static build for x86_64, as the release workflow does. For a processor other than your own, [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) makes one: `cargo zigbuild --release --locked -p nibkeep-cli --target aarch64-unknown-linux-musl`.
+`--target nibrelay` builds the relay's image from `nibrelay` there. The image's build reads only those programs and the licenses (`.dockerignore`). On Linux with musl's `musl-gcc`, `cargo build --release --locked -p nibkeep-cli --target x86_64-unknown-linux-musl` makes the static build for x86_64, as the release workflow does, and `-p nibkeep-relay-cli` the relay's. For a processor other than your own, [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) makes one: `cargo zigbuild --release --locked -p nibkeep-cli --target aarch64-unknown-linux-musl`.
 
 ### Verifying a release
 
@@ -320,6 +338,7 @@ GitHub attests that the release workflow of `nibkeep/nibkeep` built each archive
 ```sh
 gh attestation verify nibkeep-cli-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz --repo nibkeep/nibkeep
 gh attestation verify oci://ghcr.io/nibkeep/nibsync:X.Y.Z --repo nibkeep/nibkeep
+gh attestation verify oci://ghcr.io/nibkeep/nibrelay:X.Y.Z --repo nibkeep/nibkeep
 ```
 
 ## The documentation

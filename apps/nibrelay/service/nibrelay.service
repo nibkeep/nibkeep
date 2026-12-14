@@ -1,0 +1,66 @@
+# Runs nibrelay, NibKeep's relay, on a server that has a public address and a DNS name: it
+# forwards connections between devices that cannot reach each other, and holds no keys.
+# /etc/nibkeep/relay.conf holds its settings. systemctl enable --now nibrelay starts it. See
+# the page "A relay" of the documentation.
+
+[Unit]
+Description=NibKeep relay
+Documentation=https://github.com/nibkeep/nibkeep/blob/main/docs/Relay.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/nibrelay
+# NIBKEEP_RELAY_HOST and the others, as nibrelay.conf.example shows.
+EnvironmentFile=/etc/nibkeep/relay.conf
+# A user of its own. Its state folder, /var/lib/nibrelay, keeps the certificate from Let's
+# Encrypt and the account there, where nobody else may read them.
+User=nibrelay
+Group=nibrelay
+StateDirectory=nibrelay
+StateDirectoryMode=0700
+UMask=0077
+# A failure, as a port that another program has, starts it again.
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+# Each device connected to the relay holds an open file.
+LimitNOFILE=65536
+# HTTPS and HTTP take ports 443 and 80, below 1024, which only this capability binds; it has
+# no other.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# It writes only its state folder.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nibrelay
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# No PrivateUsers=: in a user namespace of its own, the capability above would bind no port
+# of the server's network.
+RemoveIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# The network, and the local socket of the system's DNS resolver.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
