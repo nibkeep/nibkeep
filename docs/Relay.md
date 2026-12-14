@@ -56,7 +56,7 @@ install -m 640 -g nibrelay "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/pr
 
 **Open,** by default: the relay forwards for every device that connects, each connection up to 1024 KiB each second, which `NIBKEEP_RELAY_RATE` changes. Anyone who learns its name can use it, as a device's key costs nothing to make, so an open relay may carry strangers' traffic, at that rate each.
 
-**Listed:** the relay forwards only for the devices that a file lists, with no limit on their rate unless `NIBKEEP_RELAY_RATE` sets one. Set `NIBKEEP_RELAY_ACCESS=listed` and `NIBKEEP_RELAY_LIST=/etc/nibkeep/relay.list`. The list names a device by its endpoint ID in z-base-32, one on each line, as the links that a device shows to pair a device or invite someone name it (`nibkeep:pair/ENDPOINT?…`). `nib device list` shows the endpoint ID of the device it runs on, on its last line, and `nib device list --json` gives that of each of your devices, as `endpoint`. A `#` begins a comment:
+**Listed:** the relay forwards only for the devices that a file lists, with no limit on their rate unless `NIBKEEP_RELAY_RATE` sets one. Set `NIBKEEP_RELAY_ACCESS=listed` and `NIBKEEP_RELAY_LIST=/etc/nibkeep/relay.list`. The list names a device by its endpoint ID in z-base-32, one on each line, as the links that a device shows to pair a device or invite someone name it (`nibkeep:pair/ENDPOINT?…`). `nib device list` shows the endpoint ID of the device it runs on, after the list of devices, and `nib device list --json` gives that of each of your devices, as `endpoint`. A `#` begins a comment:
 
 ```text
 # The NAS at home
