@@ -123,9 +123,11 @@ nib: a device could not be synced with
 [SHORT_ID]  Grace Brewster Hopper  std.person
 
 "#]]);
+	// Whether the laptop recorded its last sync with the desktop depends on whether it did
+	// so before it was killed, right after the desktop's sync ended.
 	laptop.nib(&["device", "list"]).ok().stdout_eq(str![[r#"
 [SHORT_ID]  nib on laptop (this one)
-[SHORT_ID]  nib on desktop (revoked)
+[SHORT_ID]  nib on desktop ([..]revoked)
 This device's endpoint ID, which a relay's list names: [ENDPOINT].
 
 "#]]);
