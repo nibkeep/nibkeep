@@ -592,14 +592,14 @@ fn accept_until(
 		if left.is_zero() {
 			return Ok(None);
 		}
-		let Some(mut connection) = network.accept(Some(left))? else {
+		let Some(connection) = network.accept(Some(left))? else {
 			return Ok(None);
 		};
 		if wanted(&connection) {
 			return Ok(Some(connection));
 		}
-		let _ = nibkeep_sync::refuse(&mut connection, Reason::Busy);
-		connection.close();
+		// Without waiting for the other side, so that many keep none from the one wanted.
+		connection.end_with(&nibkeep_sync::end_message(Reason::Busy));
 	}
 }
 

@@ -7278,6 +7278,11 @@ pub(crate) fn held(
 			};
 			backup_update_text(&update.backup, &update.folder, updated, json, output)
 		}
+		nibkeep_node::Held::Failed(error) => progress(
+			&format!("Syncing failed for a moment, and goes on once it can: {error}."),
+			json,
+			output,
+		),
 	}
 }
 

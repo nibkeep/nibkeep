@@ -44,10 +44,12 @@ Either side may end a connection with the message `[0, reason]`, then close it:
 | --- | --- |
 | `1` | Wrong code: the pairing code did not match |
 | `2` | Refused: the peer is not a replica that this replica syncs with |
-| `3` | Busy: the replica is syncing with another; try again later |
+| `3` | Busy: the replica is syncing with others, as many as it takes at once; try again later |
 | `4` | Failed: something went wrong on this side |
 | `5` | Declined: the person who invites declined the one who asked (section 7) |
 | `6` | Holds the space: the invited library holds the space already (section 7) |
+
+**Waiting.** The side that connects opens its stream and sends its first message at once. The side connected to closes a connection whose first message has not come whole within 10 seconds, with QUIC's application error code 1, and answers nothing on it. Once a message has begun, its bytes never pause for 30 seconds. Between messages, a side waits up to 5 minutes, as the other may be saving what it received. A side lets at most 64 connections from endpoints that it does not know wait for their first message at once, and holds at most 32 MiB of those messages. It closes any more at once, with the same code. A connection from the endpoint of a replica that it syncs with always waits.
 
 ## 2. Pairing
 
@@ -187,6 +189,8 @@ A program notices the others' writes to the records by SQLite's count of changes
 - when another replica appears on the network: after a random wait of up to five seconds, unless that one connected meanwhile;
 - three seconds after new changes came into the replica, made by a program here or received in a sync: with each other replica that has not seen every change. A replica has seen the changes once a sync begun after them reached it. Only new changes count, by the number of changes that the replica keeps in all its spaces: not what the holder records, nor a sync that brought nothing new;
 - when another program asks: with the replica asked for, or with all it finds. The ask is answered once that sync ends, and the records then tell how it went. A sync that cannot start, as when the library cannot be opened, leaves the ask for the next.
+
+**Whom the holder answers.** Before it opens the library for a sync that another replica starts, the holder checks the caller against what the library said when last read: the endpoint IDs in the records of the replicas that it syncs with (section 4), the keys that its spaces list, revoked ones too, and the recovery codes that stand in each space. It answers a caller whose endpoint ID is among them, or whose hello proves a key that a space lists, or carries a listing that would introduce it (section 3). Any other gets `[0, 2]`. The holder answers at most 16 syncs at once, and at most 2 from one endpoint. Where the system limits the files that a program may open, it also answers only while the answers' libraries, at about six files for each space they hold, take at most half of them; it always answers one. It ends a sync over these limits with `[0, 3]`. It ends with `[0, 4]` one that it cannot answer as the system refused a file, as when the program may open no more, and names the error. A step of its own that fails so is reported once, and it goes on answering.
 
 The holder records itself, the replicas that come and go, and each sync as it ends. A replica that refuses the connection, as where only a program without the role runs (section 4), is neither recorded nor reported as a failed sync.
 

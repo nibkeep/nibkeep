@@ -425,7 +425,31 @@ fn send_hello(
 fn receive_hello(
 	transport: &mut impl Transport,
 ) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
-	let SyncMessage::Hello(key, signature, listings) = SyncMessage::receive(transport)? else {
+	let message = SyncMessage::receive(transport)?;
+	checked_hello(message, transport)
+}
+
+/// Who sent `message`, the first that the other side sent on `transport`, as the side that
+/// connected: its key, if the message is a hello whose signature checks, with the listings
+/// by a recovery code that it carries. So a side that takes connections can tell whether it
+/// answers one before it does anything else, such as open its library.
+///
+/// # Errors
+///
+/// Returns an error if the message is no hello, or its signature does not check.
+pub fn hello_of(
+	message: &[u8],
+	transport: &impl Transport,
+) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
+	checked_hello(SyncMessage::decode(message)?, transport)
+}
+
+/// The key of a hello whose signature checks, and its listings.
+fn checked_hello(
+	message: SyncMessage,
+	transport: &impl Transport,
+) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
+	let SyncMessage::Hello(key, signature, listings) = message else {
 		return Err(SyncError::protocol("expected a hello"));
 	};
 	let message = hello_message(

@@ -141,8 +141,10 @@ fn reason_of(value: &Value) -> Result<Reason, SyncError> {
 	Reason::of_number(number).ok_or_else(|| SyncError::protocol("an unknown reason"))
 }
 
-/// The message that ends a connection, `[0, reason]`, in either protocol.
-pub(crate) fn end_message(reason: Reason) -> Vec<u8> {
+/// The message that ends a connection, `[0, reason]`, in any protocol: for a side that
+/// refuses a connection before it says anything else.
+#[must_use]
+pub fn end_message(reason: Reason) -> Vec<u8> {
 	message(0, vec![reason.number().to_cbor()])
 }
 

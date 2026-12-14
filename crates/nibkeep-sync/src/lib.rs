@@ -19,13 +19,14 @@ mod transport;
 
 pub use error::{Reason, SyncError};
 pub use invite::{Accepting, Invitation, Inviting, accept, invite};
+pub use message::end_message;
 pub use pack::{MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, pack_header, pack_item};
 pub use pair::{Joined, Sponsored, Sponsoring, join, joined, refuse, sponsor};
 pub use proof::{
 	CHALLENGES_AT_ONCE, Challenge, MOST_RANGE_LEN, MOST_RANGES, RANGE_LEN, RANGES, Range,
 };
 pub use reconcile::{Holding, item_id};
-pub use session::{BlobBytes, Counts, Holder, SpaceSynced, Synced, initiate, respond};
+pub use session::{BlobBytes, Counts, Holder, SpaceSynced, Synced, hello_of, initiate, respond};
 pub use transport::{MAX_MESSAGE_LEN, Transport, TransportError};
 
 /// How many listings by a recovery code an initiator's hello carries at most: one for each

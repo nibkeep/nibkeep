@@ -655,6 +655,27 @@ fn a_state_file_that_its_key_does_not_open_is_refused() {
 	));
 }
 
+/// A state file that the system does not let the program open is no damage, which would
+/// make it anew: the error is the system's.
+#[cfg(unix)]
+#[test]
+fn a_state_file_that_the_system_does_not_open_is_an_error_of_the_system() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let path = directory("not opened").join("state");
+	drop(open(&path, &key("right")).expect("opens"));
+	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("sets");
+	let opened = open(&path, &key("right"));
+	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("sets");
+	match opened {
+		Err(StoreError::Io(error)) => {
+			assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+		}
+		other => panic!("{:?}", other.map(|_| ())),
+	}
+	open(&path, &key("right")).expect("opens");
+}
+
 #[test]
 fn the_earliest_time_a_statement_was_superseded_counts() {
 	let path = directory("earliest").join("state");

@@ -820,14 +820,22 @@ fn open_database(
 	rng: impl CryptoRng + Send + 'static,
 ) -> Result<EncryptedDatabase, StoreError> {
 	// A file cut short within its first page reads as empty, and SQLite cannot make it again
-	// over what is left: it is damaged.
+	// over what is left: it is damaged. But SQLite says the same of a file that the system
+	// does not open, as when the process has no more files to open, or may not write it:
+	// an error of the system, which is no damage.
 	let torn = |error: rusqlite::Error| {
-		let cut = error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
-			&& std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
-		if cut {
-			damaged("SQLite cannot open what is left of it")
-		} else {
-			database_error(error)
+		if error.sqlite_error_code() != Some(rusqlite::ErrorCode::CannotOpen)
+			|| !std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+		{
+			return database_error(error);
+		}
+		match std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(path)
+		{
+			Ok(_) => damaged("SQLite cannot open what is left of it"),
+			Err(error) => StoreError::Io(error),
 		}
 	};
 	let mut database = EncryptedDatabase::open(path, key, rng).map_err(|error| match error {
