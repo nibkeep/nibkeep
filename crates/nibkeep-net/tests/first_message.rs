@@ -39,14 +39,20 @@ async fn stall(
 		.connect(address, b"nibkeep/sync/2")
 		.await
 		.expect("connects");
-	let (mut send, _) = connection
-		.open_bi()
-		.await
-		.map_err(|error| error.to_string())?;
-	send.write_all(&[0, 0])
-		.await
-		.map_err(|error| error.to_string())?;
-	Ok((connection, send))
+	let stream = async {
+		let (mut send, _) = connection.open_bi().await.ok()?;
+		send.write_all(&[0, 0]).await.ok()?;
+		Some(send)
+	}
+	.await;
+	match stream {
+		Some(stream) => Ok((connection, stream)),
+		// A stream that the close reaches says only that the connection is lost, so the
+		// connection says why: the close may come before the stream opens or after.
+		None => Err(tokio::time::timeout(TIMEOUT, connection.closed())
+			.await
+			.map_or_else(|_| "not closed".to_owned(), |why| why.to_string())),
+	}
 }
 
 #[test]
