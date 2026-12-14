@@ -7,6 +7,7 @@
 
 mod clients;
 mod environment;
+mod escapes;
 mod mcp;
 mod output;
 mod plugins;
@@ -44,6 +45,7 @@ use nibkeep_time::{Day, Edtf};
 pub use environment::{
 	Account, Environment, Firewall, System, clear_git_variables, platform_keystore,
 };
+use escapes::Printer;
 pub use mcp::McpServer;
 use nibkeep_node::pointer::{
 	self, Found, LIBRARY_DATA, PointerError, holds_library,
@@ -2929,7 +2931,8 @@ pub fn run<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	// The parts are timed only when asked for, so that every write is not.
-	let ran = run_command(cli, environment, output, &mut Timings::default());
+	let mut printer = Printer::new(output, environment.on_terminal());
+	let ran = run_command(cli, environment, &mut printer, &mut Timings::default());
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
@@ -2971,7 +2974,8 @@ pub fn run_timed<E: Environment>(
 		inner: output,
 		spent: Duration::ZERO,
 	};
-	let ran = run_command(cli, environment, &mut timed, &mut timings);
+	let mut printer = Printer::new(&mut timed, environment.on_terminal());
+	let ran = run_command(cli, environment, &mut printer, &mut timings);
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
@@ -2992,8 +2996,8 @@ pub fn run_timed<E: Environment>(
 /// invisible ones that hide or reorder text, as a zero-width space or a right-to-left
 /// override. So an argument that a script read on Windows, ending in a carriage return,
 /// shows it, and a name or path that another device wrote cannot change what the terminal
-/// shows in an error, a note or a question. What commands print on standard output is left
-/// as it is, for other programs to read.
+/// shows in an error, a note or a question. What commands print on standard output shows
+/// them by a rule of its own, and only on a terminal.
 #[must_use]
 pub fn printable(line: &str) -> std::borrow::Cow<'_, str> {
 	fn hidden(c: char) -> bool {
@@ -3105,7 +3109,7 @@ fn without_library<E: Environment>(
 fn run_command<E: Environment>(
 	cli: &Cli,
 	environment: &mut E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 	timings: &mut Timings,
 ) -> Result<(), CliError> {
 	// As the replicas it opens record it, beside the other programs.
@@ -3470,7 +3474,7 @@ fn library_command<E: Environment>(
 	folder: &Path,
 	environment: &mut E,
 	timings: &mut Timings,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {
@@ -3585,7 +3589,7 @@ fn tree_command<E: Environment>(
 	folder: &Path,
 	environment: &mut E,
 	timings: &mut Timings,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {
@@ -5668,7 +5672,7 @@ fn show_command<E: Environment>(
 	(reference, on, as_of): (&str, Option<Day>, Option<Moment>),
 	(unified, colors, json): (Option<usize>, bool, bool),
 	environment: &E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let (space, entity) = library.locate_or_deleted(reference)?;
 	let context = unified.unwrap_or(nibkeep_node::DIFF_CONTEXT);
@@ -5748,7 +5752,7 @@ fn reading_command<E: Environment>(
 	cli: &Cli,
 	library_folder: &Path,
 	environment: &E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {

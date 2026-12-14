@@ -19,6 +19,7 @@ use nibkeep_node::{
 };
 use serde_json::json;
 
+use crate::escapes::Printer;
 use crate::output::{count, moment_text, print_json, short, shown};
 use crate::{CliError, ColorWhen, Environment, Timings, absolute, current_dir};
 use nibkeep_node::pointer::{self, Settled};
@@ -484,7 +485,7 @@ pub(crate) fn tree_command<E: Environment>(
 	(library_folder, command): (&Path, &TreeCommand),
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	choose_tree_space(library, named_tree(command), environment)?;
 	match command {
@@ -1077,7 +1078,7 @@ fn read_command<E: Environment>(
 	command: &TreeCommand,
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	match command {
 		TreeCommand::Log { path, tree } => {
@@ -2260,7 +2261,7 @@ const PLAIN: &str = "\u{1b}[m";
 pub(crate) fn diff_text(
 	diffs: &[FileDiff],
 	colors: bool,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	if diffs.is_empty() {
 		writeln!(output, "No differences")?;
@@ -2302,7 +2303,7 @@ pub(crate) fn diff_text(
 /// removed line may start as a header does; each hunk's header cyan; removed lines red and
 /// added ones green; and the lines around them, and the note that a file ends without a
 /// line break, as they are.
-fn colored_patch(patch: &str, output: &mut dyn Write) -> io::Result<()> {
+fn colored_patch(patch: &str, output: &mut Printer<'_>) -> io::Result<()> {
 	let mut in_hunks = false;
 	for line in patch.split_inclusive('\n') {
 		in_hunks |= line.starts_with("@@");
@@ -2319,15 +2320,21 @@ fn colored_patch(patch: &str, output: &mut dyn Write) -> io::Result<()> {
 }
 
 /// Prints a line, with its line break if it has one, in a color if one is given, which
-/// ends before the line break.
-fn colored_line(line: &str, color: Option<&str>, output: &mut dyn Write) -> io::Result<()> {
+/// ends before the line break and the carriage return that belongs to it, as Git's does.
+fn colored_line(
+	line: &str,
+	color: Option<&'static str>,
+	output: &mut Printer<'_>,
+) -> io::Result<()> {
 	let Some(color) = color else {
 		return output.write_all(line.as_bytes());
 	};
-	let (line, end) = line
-		.strip_suffix('\n')
-		.map_or((line, ""), |line| (line, "\n"));
-	write!(output, "{color}{line}{PLAIN}{end}")
+	let text = line.strip_suffix('\n').unwrap_or(line);
+	let text = text.strip_suffix('\r').unwrap_or(text);
+	output.code(color)?;
+	output.write_all(text.as_bytes())?;
+	output.code(PLAIN)?;
+	output.write_all(&line.as_bytes()[text.len()..])
 }
 
 /// Prints blame: each line with the revision, author and time that last changed it.

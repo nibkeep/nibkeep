@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::clients::{
 	AI_CLIENTS, AiClient, ai_client, mcp_servers_entry, server_line, server_name,
 };
+use crate::escapes::Printer;
 use crate::{
 	Cli, CliError, Command, Environment, LIBRARY_DATA, McpAction, Timings, candidates_named, clock,
 	library_command, library_folder, open, output,
@@ -469,7 +470,7 @@ impl McpServer {
 			&self.folder,
 			environment,
 			&mut Timings::default(),
-			&mut printed,
+			&mut Printer::new(&mut printed, false),
 		);
 		match ran {
 			Ok(()) => {

@@ -43,8 +43,8 @@ pub(crate) struct Test {
 	pub(crate) downloads: Option<PathBuf>,
 	/// The answers to questions on the terminal, in order, or `None` for no terminal.
 	pub(crate) answers: Option<VecDeque<&'static str>>,
-	/// Whether what `nib` prints goes to a terminal that shows colors.
-	pub(crate) colors: bool,
+	/// What reads what `nib` prints.
+	pub(crate) reader: Reader,
 	/// The questions asked on the terminal.
 	pub(crate) questions: Vec<String>,
 	/// The clipboard, if the environment has one.
@@ -80,6 +80,17 @@ pub(crate) struct Test {
 	/// The programs of AI clients installed, by name, such as a script in place of `claude`:
 	/// never the computer's own.
 	pub(crate) ai_clients: Vec<(&'static str, PathBuf)>,
+}
+
+/// What reads what `nib` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+	/// Another program, or a file.
+	Program,
+	/// A terminal that shows no colors, or is asked for none.
+	Terminal,
+	/// A terminal that shows colors.
+	ColorTerminal,
 }
 
 /// What is copied while `nib` waits to clear the clipboard.
@@ -158,7 +169,7 @@ impl Test {
 			languages: Vec::new(),
 			downloads: None,
 			answers: None,
-			colors: false,
+			reader: Reader::Program,
 			questions: Vec::new(),
 			clipboard: Some(Rc::default()),
 			waited: Vec::new(),
@@ -310,8 +321,12 @@ impl Environment for Test {
 		self.answers.is_some()
 	}
 
+	fn on_terminal(&self) -> bool {
+		self.reader != Reader::Program
+	}
+
 	fn colors(&self) -> bool {
-		self.colors
+		self.reader == Reader::ColorTerminal
 	}
 
 	fn ask(&mut self, question: &str) -> io::Result<Option<String>> {
