@@ -49,8 +49,9 @@ unicode-normalization = { workspace = true }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 directories = { workspace = true }
 
-# Opening the copies of trees' files without following a link or waiting on a pipe; and
-# how many files the process may open, which bounds the syncs it answers at once.
+# Opening the copies of trees' files without following a link or waiting on a pipe; how
+# many files the process may open, which bounds the syncs it answers at once; renames that
+# replace nothing, and the volume that holds a folder on Apple's systems.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true, features = ["process"] }

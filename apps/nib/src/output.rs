@@ -3094,7 +3094,7 @@ pub(crate) fn copied(
 	Ok(())
 }
 
-/// How a copy ended: whether the clipboard was cleared, or held something else, and
+/// How a copy ended: whether the clipboard was cleared, or held what was copied since, and
 /// whether the person interrupted the wait.
 pub(crate) fn copy_ended(
 	(entity, field, values): (EntityId, &FieldName, usize),
@@ -3119,7 +3119,7 @@ pub(crate) fn copy_ended(
 	} else {
 		writeln!(
 			output,
-			"The clipboard holds something else now, which stays."
+			"Something was copied since, which stays on the clipboard."
 		)?;
 	}
 	Ok(())

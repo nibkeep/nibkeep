@@ -216,6 +216,40 @@ pub(crate) fn place_for_new(
 	Ok(at)
 }
 
+/// Whether the way from `root` to `at`, in it, still goes through folders alone, and no link
+/// came in place of one since it was checked.
+pub(crate) fn goes_through_folders(root: &Path, at: &Path) -> bool {
+	at.ancestors()
+		.skip(1)
+		.take_while(|folder| *folder != root)
+		.all(|folder| fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()))
+}
+
+/// Where the path `to` of the tree at `root` is, if it only spells the last name of the path
+/// `from` in other case, and the file system, which ignores case, finds the copy at `from`
+/// by it: no other copy can be there, so a rename to it replaces nothing.
+pub(crate) fn respelled(
+	root: &Path,
+	(from, to): (&str, &str),
+	apart: &[PathBuf],
+) -> Option<PathBuf> {
+	let split = |path| str::rsplit_once(path, '/').unwrap_or(("", path));
+	let ((from_folder, was), (to_folder, becomes)) = (split(from), split(to));
+	let lowered = becomes.to_lowercase();
+	if from_folder != to_folder || was == becomes || was.to_lowercase() != lowered {
+		return None;
+	}
+	let Located::Here(source) = located(root, from, apart) else {
+		return None;
+	};
+	let folder = source.parent()?;
+	let names = list(folder).ok()?;
+	let mut alike = names.keys().filter(|name| name.to_lowercase() == lowered);
+	let alone = alike.next().is_some_and(|name| name == was) && alike.next().is_none();
+	let target = folder.join(becomes);
+	(alone && fs::symlink_metadata(&target).is_ok()).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

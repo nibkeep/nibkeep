@@ -9,6 +9,9 @@
 
 mod ai_agent;
 mod common;
+// Only on Windows is a clipboard of the test's own at hand.
+#[cfg(windows)]
+mod copied;
 mod first_steps;
 mod interrupted;
 mod killed;

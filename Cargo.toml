@@ -51,6 +51,10 @@ apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 # The clipboard on computers, for copying secrets: without images, with Wayland's own
 # protocol for clipboard managers.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# What arboard itself uses on Windows and macOS, for the number beside a secret's copy.
+clipboard-win = "5.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64ct = { version = "1.8", features = ["alloc"] }
 blake3 = "1.8"
@@ -131,6 +135,7 @@ unicode-normalization = "0.1.25"
 # What the engine asks Windows and macOS of the drive that holds a library, and of the
 # computer (technical design: copies of a replica), through safe interfaces: the ID of a folder and the serial of
 # its volume, the registry, the mounted drives, and on macOS the volume that holds a folder.
+# rustix also has Linux's and Apple's renames that replace nothing (technical design: trees).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
@@ -161,9 +166,10 @@ wat = "1.263"
 # X25519 apart from ring, to check TLS's hybrid key exchange against RFC 10024.
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # Windows' own calls: the end-to-end tests' job that ends a command with what it started, and
-# the pseudo-console it asks on; and the drives under a volume and their partition tables,
-# which nibkeep-drives reads.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# the pseudo-console it asks on, with a clipboard of the tests' own; and the drives under a
+# volume and their partition tables, and the rename that replaces nothing, which
+# nibkeep-drives has.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

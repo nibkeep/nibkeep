@@ -16,6 +16,7 @@ mod place;
 pub mod plugins;
 pub mod pointer;
 mod recovery_file;
+mod rename;
 mod role;
 pub mod service;
 
@@ -112,6 +113,8 @@ pub use place::{
 	disk_name, serial_disk_name,
 };
 pub use recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
+#[doc(hidden)]
+pub use rename::before_placing_at;
 pub use role::{
 	BackedUp, Borrowed, FoundBackup, Held, HolderRecord, Holding, Records, ReplicaRecord, Role,
 	borrow_network, hold, tried,

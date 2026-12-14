@@ -54,7 +54,7 @@ pub(crate) struct Test {
 	/// What the clipboard held as each wait began, and whether it was marked as sensitive.
 	pub(crate) held: Vec<(Option<String>, bool)>,
 	/// What the person copies while `nib` waits, if anything.
-	pub(crate) copied_meanwhile: Option<&'static str>,
+	pub(crate) copied_meanwhile: Option<Meanwhile>,
 	/// Whether the person interrupts `nib` while it waits.
 	pub(crate) interrupts: bool,
 	/// What `nib` told the person beside its output.
@@ -82,6 +82,15 @@ pub(crate) struct Test {
 	pub(crate) ai_clients: Vec<(&'static str, PathBuf)>,
 }
 
+/// What is copied while `nib` waits to clear the clipboard.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Meanwhile {
+	/// Other text.
+	Text(&'static str),
+	/// The same secret, by another run of `nib`.
+	SecretAgain,
+}
+
 /// What a clipboard holds, as the platform's would.
 #[derive(Debug, Default)]
 pub(crate) struct Clip {
@@ -93,6 +102,8 @@ pub(crate) struct Clip {
 	pub(crate) interruptible: bool,
 	/// For each copy, whether `nib` took interruptions already.
 	pub(crate) copied_interruptible: Vec<bool>,
+	/// Whether the copy on it is another run's of `nib`.
+	pub(crate) anothers: bool,
 }
 
 /// The test's clipboard, shared with the test.
@@ -103,6 +114,7 @@ impl Board for Shared {
 		let mut clip = self.0.borrow_mut();
 		clip.text = Some(text.to_owned());
 		clip.sensitive = sensitive;
+		clip.anothers = false;
 		let interruptible = clip.interruptible;
 		clip.copied_interruptible.push(interruptible);
 		Ok(())
@@ -110,6 +122,10 @@ impl Board for Shared {
 
 	fn text(&mut self) -> Result<Option<Zeroizing<String>>, ClipboardError> {
 		Ok(self.0.borrow().text.clone().map(Zeroizing::new))
+	}
+
+	fn copied_again(&mut self) -> Result<bool, ClipboardError> {
+		Ok(self.0.borrow().anothers)
 	}
 
 	fn clear(&mut self) -> Result<(), ClipboardError> {
@@ -371,10 +387,16 @@ impl Environment for Test {
 			let clip = clip.borrow();
 			self.held.push((clip.text.clone(), clip.sensitive));
 		}
-		if let (Some(text), Some(clip)) = (self.copied_meanwhile, &self.clipboard) {
+		if let Some(clip) = &self.clipboard {
 			let mut clip = clip.borrow_mut();
-			clip.text = Some(text.to_owned());
-			clip.sensitive = false;
+			match self.copied_meanwhile {
+				Some(Meanwhile::Text(text)) => {
+					clip.text = Some(text.to_owned());
+					clip.sensitive = false;
+				}
+				Some(Meanwhile::SecretAgain) => clip.anothers = true,
+				None => {}
+			}
 		}
 		self.interrupts
 	}

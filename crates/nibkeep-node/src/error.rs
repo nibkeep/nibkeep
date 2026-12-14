@@ -264,8 +264,8 @@ pub enum NodeError {
 	/// A file to check out into a folder whose name is no name a file can have.
 	#[error("{0:?} is not a name a file can have; give the path of the copy")]
 	NotAFileName(String),
-	/// Something is where a checkout's copy would go.
-	#[error("{} exists already, and a checkout replaces nothing", .0.display())]
+	/// Something is where a copy, a move or a clone would go.
+	#[error("{} exists already, and nothing replaces it", .0.display())]
 	PlaceTaken(PathBuf),
 	/// No checkout on this device is the one named.
 	#[error("{0} is not checked out on this device")]
@@ -381,6 +381,18 @@ pub enum NodeError {
 	/// What a tree records of a Git repository changed while it was cloned.
 	#[error("the tree's record of the Git repository at {0} changed meanwhile; update again")]
 	RepositoryChanged(String),
+	/// Another program clones a Git repository of a tree, or a stopped one left its hidden
+	/// folder, which cannot be told on this file system, or cannot be removed.
+	#[error(
+		"the Git repository at {path} is being cloned already; if no program clones it, delete {}",
+		.hidden.display()
+	)]
+	CloneRuns {
+		/// The repository's path in the tree.
+		path: String,
+		/// The folder that the clone is made in.
+		hidden: PathBuf,
+	},
 	/// A tree records no Git repository at a path.
 	#[error("the tree records no Git repository at {0}")]
 	NoRepository(String),

@@ -1,6 +1,6 @@
 //! What running a command apart takes on Windows: a job, which ends with everything that was
 //! started in it, and for a command at a terminal, a pseudo-console, in which std starts no
-//! program.
+//! program, and a window station, whose clipboard is not the person's.
 
 use std::ffi::OsStr;
 use std::io::{self, PipeReader, PipeWriter, Write};
@@ -9,10 +9,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-	CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+	CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+	WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
 	COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, SetConsoleCtrlHandler,
@@ -21,6 +22,10 @@ use windows_sys::Win32::System::JobObjects::{
 	AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 	JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
 	SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::StationsAndDesktops::{
+	CreateDesktopW, CreateWindowStationW, GetProcessWindowStation, GetUserObjectInformationW,
+	SetProcessWindowStation, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
 	CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -41,6 +46,60 @@ const COLUMNS: i16 = 1000;
 pub(super) fn starting() -> MutexGuard<'static, ()> {
 	static STARTING: Mutex<()> = Mutex::new(());
 	STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The desktop of a window station of the tests' own, named as `CreateProcessW` takes it. A
+/// clipboard belongs to a window station, so what is started there copies to a clipboard that
+/// is not the person's, and shows them no window. Called while no other command is started, as
+/// the test's process enters the station for a moment to make the desktop there.
+#[allow(unsafe_code)]
+fn desktop(_alone: &MutexGuard<'static, ()>) -> &'static [u16] {
+	static DESKTOP: OnceLock<Vec<u16>> = OnceLock::new();
+	DESKTOP.get_or_init(|| {
+		let check = |done: bool| {
+			assert!(
+				done,
+				"cannot make a window station: {}",
+				io::Error::last_os_error()
+			);
+		};
+		let mut name = [0_u16; 256];
+		// SAFETY: the pointers are to texts that end with a zero and to a buffer, given with
+		// its size, which live until the block ends, or are null where Windows takes that. The
+		// handles are the ones that Windows gave, checked, and the two made here are never
+		// closed, so that the station lasts as long as the test's process.
+		unsafe {
+			// Only an administrator may name one: Windows names it after the person's session,
+			// and gives the same one again.
+			let station = CreateWindowStationW(null(), 0, GENERIC_ALL, null());
+			check(!station.is_null());
+			let persons = GetProcessWindowStation();
+			check(SetProcessWindowStation(station) != 0);
+			let desktop = CreateDesktopW(
+				wide(OsStr::new("tests")).as_ptr(),
+				null(),
+				null(),
+				0,
+				GENERIC_ALL,
+				null(),
+			);
+			let made = io::Error::last_os_error();
+			check(SetProcessWindowStation(persons) != 0);
+			assert!(!desktop.is_null(), "cannot make a desktop: {made}");
+			check(
+				GetUserObjectInformationW(
+					station,
+					UOI_NAME,
+					name.as_mut_ptr().cast(),
+					u32::try_from(size_of_val(&name)).expect("a small buffer"),
+					null_mut(),
+				) != 0,
+			);
+		}
+		let name = name.split(|symbol| *symbol == 0).next().expect("a name");
+		let name = String::from_utf16(name).expect("a name in Unicode");
+		wide(OsStr::new(&format!("{name}\\tests")))
+	})
 }
 
 /// A command that was started: std's own can only be one that std started.
@@ -165,11 +224,13 @@ impl Console {
 			);
 		};
 
-		let _alone = starting();
+		let alone = starting();
+		let desktop = desktop(&alone);
 		// SAFETY: each pointer is to a buffer or structure that lives until the block ends: the
-		// texts, which end with a zero, the list of attributes, as large as Windows asks, for
-		// one attribute, and its value, the console's handle, which is open. The handles that
-		// CreateProcessW gives are owned, or closed, here alone.
+		// texts, which end with a zero, and of which Windows writes into the command line alone;
+		// the list of attributes, as large as Windows asks, for one attribute; and its value, the
+		// console's handle, which is open. The handles that CreateProcessW gives are owned, or
+		// closed, here alone.
 		let process = unsafe {
 			// A program takes Ctrl-C only if its parent does, as the test does not when it was
 			// itself started in a process group of its own.
@@ -200,6 +261,7 @@ impl Console {
 				u32::try_from(size_of::<STARTUPINFOEXW>()).expect("a small structure");
 			startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 			startup.StartupInfo.hStdOutput = its_stdout.as_raw_handle();
+			startup.StartupInfo.lpDesktop = desktop.as_ptr().cast_mut();
 			startup.lpAttributeList = attributes;
 			check(SetHandleInformation(
 				its_stdout.as_raw_handle(),

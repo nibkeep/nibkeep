@@ -3604,8 +3604,11 @@ version = "0.3.0"
 dependencies = [
  "arboard",
  "blake3",
+ "clipboard-win",
  "hmac",
  "nibkeep-testkit",
+ "objc2-app-kit",
+ "objc2-foundation",
  "rand_core",
  "sha1",
  "sha2 0.11.0",

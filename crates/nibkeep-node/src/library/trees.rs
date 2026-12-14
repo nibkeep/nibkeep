@@ -46,11 +46,14 @@ use nibkeep_store::{LogFile, StateFile};
 
 use self::commit::moving;
 use self::index::{Entry, INDEX_CONTEXT, Index, SecretVersions, Version};
-use self::locate::{Blocked, Listings, Located, located, located_in, place_for_new};
+use self::locate::{
+	Blocked, Listings, Located, goes_through_folders, located, located_in, place_for_new, respelled,
+};
 pub use self::repositories::{CloneFolder, GitRepository, RecordedRepository, ToClone};
 use super::Library;
 use super::entities::NewValue;
 use crate::NodeError;
+use crate::rename::rename_new;
 
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, TreeLogEntry, TreePoint};
@@ -1298,7 +1301,9 @@ impl Library {
 
 	/// Moves a file or a link of a tree, or a folder with everything in it, on the disk and
 	/// in the tree at once, as one commit: from the path `from` of the tree to `to`, which
-	/// must be free. Edits not committed move with the copy, and stay to commit.
+	/// must be free, or spell `from` in other case. Nothing is replaced, not even what
+	/// another program puts there meanwhile, but on a file system that cannot refuse to
+	/// replace. Edits not committed move with the copy, and stay to commit.
 	///
 	/// # Errors
 	///
@@ -1352,20 +1357,7 @@ impl Library {
 			return Err(NodeError::NotInTree(from.to_owned()));
 		};
 		self.check_tree_movable((space, tree), (&root, &index), from)?;
-		let blocked = |why| match why {
-			Blocked::Taken => NodeError::PlaceTaken(root.join(to)),
-			Blocked::Unsafe => NodeError::UnsafePath(to.to_owned()),
-		};
-		let target = place_for_new(&root, to, &apart).map_err(blocked)?;
-		if let Some(parent) = target.parent() {
-			write::make_folders(parent).map_err(NodeError::file(parent))?;
-			// What made the folders may have raced a link into them.
-			if place_for_new(&root, to, &apart).as_ref() != Ok(&target) {
-				return Err(NodeError::UnsafePath(to.to_owned()));
-			}
-		}
-		fs::rename(&source, &target).map_err(NodeError::file(&source))?;
-		save_move(&source, &target);
+		let copy = MovedCopy::moved(&root, source, (from, to), &apart)?;
 		let mut parts: Vec<(EntityId, Vec<nibkeep_model::Operation>)> = Vec::new();
 		let mut changes = Vec::new();
 		let mut removed = Vec::new();
@@ -1408,8 +1400,8 @@ impl Library {
 		let revision = match saved {
 			Ok(revision) => revision,
 			Err(error) => {
-				// The copy goes back where the tree has it.
-				let _ = fs::rename(&target, &source);
+				// The copy goes back where the tree has it, unless something came there.
+				copy.back();
 				return Err(error);
 			}
 		};
@@ -2282,6 +2274,78 @@ fn settle_tree(
 		}
 	}
 	Ok(deleted)
+}
+
+/// A copy that `nib mv` moved on the disk, until the tree records it.
+struct MovedCopy {
+	source: PathBuf,
+	target: PathBuf,
+	/// Whether the move only spells its name in other case.
+	respelled: bool,
+}
+
+impl MovedCopy {
+	/// Moves the copy at `source`, the path `from` of the tree at `root`, to the path `to`,
+	/// and saves the folders' entries: where nothing is, not even what another program puts
+	/// there meanwhile, unless `to` spells `from` in other case, and through no link.
+	fn moved(
+		root: &Path,
+		source: PathBuf,
+		(from, to): (&str, &str),
+		apart: &[PathBuf],
+	) -> Result<Self, NodeError> {
+		let taken = || NodeError::PlaceTaken(root.join(to));
+		let unsafe_path = || NodeError::UnsafePath(to.to_owned());
+		if let Some(target) = respelled(root, (from, to), apart) {
+			fs::rename(&source, &target).map_err(NodeError::file(&source))?;
+			// Linux renames nothing where its file system finds one file by both names.
+			if !matches!(located(root, to, apart), Located::Here(_)) {
+				return Err(taken());
+			}
+			save_move(&source, &target);
+			return Ok(Self {
+				source,
+				target,
+				respelled: true,
+			});
+		}
+		let target = place_for_new(root, to, apart).map_err(|why| match why {
+			Blocked::Taken => taken(),
+			Blocked::Unsafe => unsafe_path(),
+		})?;
+		if let Some(parent) = target.parent() {
+			write::make_folders(parent).map_err(NodeError::file(parent))?;
+			// What made the folders may have raced a link into them.
+			if place_for_new(root, to, apart).as_ref() != Ok(&target) {
+				return Err(unsafe_path());
+			}
+		}
+		rename_new(&source, &target).map_err(|error| match error.kind() {
+			io::ErrorKind::AlreadyExists => taken(),
+			_ => NodeError::file(&source)(error),
+		})?;
+		let copy = Self {
+			source,
+			target,
+			respelled: false,
+		};
+		// A link that came in place of a folder on its way took it elsewhere.
+		if !goes_through_folders(root, &copy.target) {
+			copy.back();
+			return Err(unsafe_path());
+		}
+		save_move(&copy.source, &copy.target);
+		Ok(copy)
+	}
+
+	/// Moves the copy back where it was, unless something came there.
+	fn back(&self) {
+		let _ = if self.respelled {
+			fs::rename(&self.target, &self.source)
+		} else {
+			rename_new(&self.target, &self.source)
+		};
+	}
 }
 
 /// Saves the entries of the folders that a move took a copy from and put it into, before
