@@ -178,6 +178,8 @@ fn built(package: &str, name: &str) -> PathBuf {
 pub struct Relay {
 	process: Process,
 	url: String,
+	/// The folder of its mailboxes and their UDP port, where it keeps mailboxes.
+	mailboxes: Option<(PathBuf, u16)>,
 }
 
 impl Relay {
@@ -185,6 +187,50 @@ impl Relay {
 	#[must_use]
 	pub fn url(&self) -> &str {
 		&self.url
+	}
+
+	/// A link that opens a mailbox of `storage`, such as `1GiB`, at 127.0.0.1, as its
+	/// operator makes one with `nibrelay mailbox link`.
+	///
+	/// # Panics
+	///
+	/// Panics if the relay keeps no mailboxes, or the command fails.
+	#[must_use]
+	pub fn mailbox_link(&self, storage: &str) -> String {
+		let (_, port) = self.mailboxes.as_ref().expect("a relay with mailboxes");
+		let at = format!("127.0.0.1:{port}");
+		self.mailbox_command(&["link", "--storage", storage, "--at", &at])
+			.trim()
+			.to_owned()
+	}
+
+	/// The relay's mailboxes, as `nibrelay mailbox list` shows them to its operator.
+	///
+	/// # Panics
+	///
+	/// Panics if the relay keeps no mailboxes, or the command fails.
+	#[must_use]
+	pub fn mailbox_list(&self) -> String {
+		self.mailbox_command(&["list"])
+	}
+
+	/// Runs `nibrelay --mailboxes FOLDER mailbox` with `arguments`; returns what it wrote to
+	/// standard output.
+	fn mailbox_command(&self, arguments: &[&str]) -> String {
+		let (folder, _) = self.mailboxes.as_ref().expect("a relay with mailboxes");
+		let outcome = Command::new(relay_program())
+			.arg("--mailboxes")
+			.arg(folder)
+			.arg("mailbox")
+			.args(arguments)
+			.output()
+			.expect("runs nibrelay");
+		assert!(
+			outcome.status.success(),
+			"nibrelay mailbox {arguments:?} failed:\n{}",
+			String::from_utf8_lossy(&outcome.stderr)
+		);
+		String::from_utf8(outcome.stdout).expect("text")
 	}
 }
 
@@ -344,6 +390,22 @@ impl EndToEnd {
 	/// Panics if `nibrelay` cannot be built, or does not start.
 	#[must_use]
 	pub fn relay(&self) -> Relay {
+		self.start_relay(false)
+	}
+
+	/// Runs `nibrelay` as [`EndToEnd::relay`] does, keeping mailboxes too, in the folder
+	/// `mailboxes` of the relay's, at a free UDP port on this computer.
+	///
+	/// # Panics
+	///
+	/// Panics if `nibrelay` cannot be built, or does not start.
+	#[must_use]
+	pub fn relay_with_mailboxes(&self) -> Relay {
+		self.start_relay(true)
+	}
+
+	/// Runs `nibrelay`, keeping mailboxes if `mailboxes` says so.
+	fn start_relay(&self, mailboxes: bool) -> Relay {
 		let folder = self.0.folder.join("relay");
 		fs::create_dir_all(&folder).expect("makes the relay's folder");
 		let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
@@ -372,6 +434,21 @@ impl EndToEnd {
 			"--key".into(),
 			key.into(),
 		]);
+		let mailboxes = mailboxes.then(|| {
+			// A port that is free now, which the relay takes at once.
+			let port = std::net::UdpSocket::bind("127.0.0.1:0")
+				.and_then(|socket| socket.local_addr())
+				.expect("a free UDP port")
+				.port();
+			let mailboxes = folder.join("mailboxes");
+			arguments.extend([
+				"--mailboxes".into(),
+				mailboxes.clone().into(),
+				"--mailbox-port".into(),
+				port.to_string().into(),
+			]);
+			(mailboxes, port)
+		});
 		let mut command = Command::new(program);
 		command.args(&arguments).current_dir(&folder);
 		// Its settings are the arguments alone, none of the test's environment.
@@ -394,7 +471,11 @@ impl EndToEnd {
 				let rest = line.strip_prefix("Taking connections for ")?;
 				Some(rest.split_once(": ")?.0.to_owned())
 			});
-			if let Some(url) = url {
+			let ready = mailboxes.is_none()
+				|| told
+					.lines()
+					.any(|line| line.starts_with("Taking mailboxes' connections"));
+			if let Some(url) = url.filter(|_| ready) {
 				break url;
 			}
 			assert!(process.ended().is_none(), "nibrelay ended:\n{told}");
@@ -408,7 +489,11 @@ impl EndToEnd {
 			"NIBKEEP_TEST_RELAY",
 			format!("{url} {}", certificate.display()),
 		);
-		Relay { process, url }
+		Relay {
+			process,
+			url,
+			mailboxes,
+		}
 	}
 
 	/// Text that no device may hold in plain, which every device is checked for as the test
