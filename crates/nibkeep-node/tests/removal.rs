@@ -7,15 +7,19 @@
 
 use crate::common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::common::devices::{Devices, blob_files, bytes};
+use crate::common::devices::{Devices, MARKS_STAND, blob_files, bytes};
+use crate::common::holders::{Stops, caller};
 use crate::common::replica_folder;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_node::{Behind, DeviceRole, MoveHistory, MoveSecrets, NewProtection};
+use nibkeep_node::{
+	Address, Addresses, Behind, DeviceRole, MoveHistory, MoveSecrets, NewProtection,
+};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -33,9 +37,19 @@ const ACCOUNTS_AGAIN: u64 = 61_000;
 
 /// A NAS that is an archive node, a desk and a laptop, each on a disk of its own, which all
 /// hold an older and a newer file of 30,000 bytes that the NAS added, so that the others hold
-/// them sealed alone, and know of each other's copies. Returns the devices, the desk, the laptop, the older file with its content,
-/// and the newer's content.
+/// them sealed alone, and know of each other's copies. The NAS has been an archive node for
+/// 30 days as the desk and the laptop see it, so that its disk stands as one for their
+/// removals. Returns the devices, the desk, the laptop, the older file with its content, and
+/// the newer's content.
 fn three(name: &str) -> (Devices, usize, usize, (EntityId, Hash), Hash) {
+	let (mut devices, desk, laptop, older, newer) = three_just_marked(name);
+	devices.marks_stand(&[desk, laptop]);
+	(devices, desk, laptop, older, newer)
+}
+
+/// The devices of [`three`], whose removals have not yet found the NAS to be an archive
+/// node.
+fn three_just_marked(name: &str) -> (Devices, usize, usize, (EntityId, Hash), Hash) {
 	let mut devices = Devices::new(name, true);
 	let desk = devices.pair("desk", None);
 	let laptop = devices.pair("laptop", None);
@@ -87,7 +101,9 @@ fn a_device_removes_a_file_it_no_longer_keeps_once_other_disks_prove_theirs() {
 
 #[test]
 fn a_device_that_waits_removes_nothing_before_its_wait_has_passed() {
-	let (mut devices, _, laptop, (_, older), _) = three("removal, waits");
+	// The NAS's disk stands as an archive node's 30 days after the laptop's first pass, as
+	// its own wait ends.
+	let (mut devices, _, laptop, (_, older), _) = three_just_marked("removal, waits");
 	// The laptop was an archive node, which waits 30 days: no longer one, it still waits
 	// that long before it lets a copy go on the other devices' proofs.
 	devices.mark(laptop, DeviceRole::Archive, None);
@@ -176,7 +192,7 @@ fn two_devices_that_remove_one_file_at_once_hold_it_for_each_other() {
 }
 
 #[test]
-fn a_file_whose_policy_needs_a_copy_away_from_home_stays_until_relays() {
+fn a_file_whose_policy_needs_a_copy_away_from_home_stays_while_no_disk_away_holds_it() {
 	let (mut devices, _, laptop, (file, older), _) = three("removal, away");
 	let space = devices.personal();
 	let critical = devices.libraries[laptop]
@@ -195,6 +211,241 @@ fn a_file_whose_policy_needs_a_copy_away_from_home_stays_until_relays() {
 	assert_eq!(removed.copies, 0);
 	assert_eq!(removed.waiting, 1);
 	assert!(devices.holds(laptop, &older));
+}
+
+/// A NAS that is an archive node, a desk, a laptop and a phone, each on a disk of its own,
+/// which all hold an older file of 30,000 bytes, Critical, and a newer one, Standard, that
+/// the NAS added, and know of each other's copies. Returns the devices, the desk, the laptop,
+/// the phone, and the older file's content.
+fn four_with_a_critical_file(name: &str) -> (Devices, usize, usize, usize, Hash) {
+	let mut devices = Devices::new(name, true);
+	let desk = devices.pair("desk", None);
+	let laptop = devices.pair("laptop", None);
+	let phone = devices.pair("phone", None);
+	devices.record_endpoints();
+	let (file, older) = devices.add(0, "older.bin", &bytes(15, 30_000));
+	devices.add(0, "newer.bin", &bytes(16, 30_000));
+	let space = devices.personal();
+	let critical = devices.libraries[0]
+		.find_policy(space, "Critical")
+		.expect("Critical");
+	let at = devices.tick();
+	devices.libraries[0]
+		.set_policy(space, file, Some(critical), at, &mut devices.rng)
+		.expect("sets");
+	for device in [desk, laptop, phone] {
+		devices.sync(device, 0);
+	}
+	// Their accounts list what came, and travel through the NAS.
+	devices.advance(ACCOUNTS_AGAIN);
+	for _ in 0..2 {
+		for device in [desk, laptop, phone] {
+			devices.sync(device, 0);
+		}
+	}
+	for device in [0, desk, laptop, phone] {
+		assert!(devices.holds(device, &older), "device {device}");
+	}
+	(devices, desk, laptop, phone, older)
+}
+
+#[test]
+fn a_device_that_says_it_is_an_archive_node_kept_away_stands_for_no_copy_before_30_days() {
+	// A device that turned against its user can mark its own device, in the personal space
+	// that its key writes, as an archive node kept away from home, and say so in its
+	// accounts. Another device lets no copy go on its word before 30 days have passed since
+	// it first found it so, and keeps its own copy meanwhile, as the honest devices keep
+	// theirs; a person who looks at the devices sees the marks in that while. The phone here
+	// claims both.
+	let (mut devices, desk, laptop, phone, older) =
+		four_with_a_critical_file("removal, claims to be away");
+	devices.mark_away(phone, DeviceRole::Archive);
+	devices.advance(ACCOUNTS_AGAIN);
+	devices.sync(phone, 0);
+	devices.sync(laptop, 0);
+	keeps_one(&mut devices, laptop);
+	// Critical asks for three other disks, one away from home: the phone's is not one yet.
+	let removed = devices.remove(laptop);
+	assert_eq!(removed.copies, 0, "{removed:?}");
+	assert_eq!(removed.waiting, 1, "{removed:?}");
+	devices.advance(MARKS_STAND - DAY);
+	let removed = devices.remove(laptop);
+	assert_eq!(removed.copies, 0, "{removed:?}");
+	for device in [0, desk, laptop, phone] {
+		assert!(devices.holds(device, &older), "device {device}");
+	}
+	// Once the phone has said so for 30 days, its disk stands as kept away, and its proof,
+	// with the NAS's and the desk's, lets the laptop's copy go. They keep theirs.
+	devices.advance(DAY);
+	let removed = devices.remove(laptop);
+	assert_eq!(removed.copies, 1, "{removed:?}");
+	assert!(!devices.holds(laptop, &older));
+	for device in [0, desk, phone] {
+		assert!(devices.holds(device, &older), "device {device}");
+		assert_eq!(devices.held_for_others(device).len(), 1, "device {device}");
+	}
+}
+
+#[test]
+fn a_device_newly_marked_as_an_archive_node_stands_for_no_copy_before_30_days() {
+	let (mut devices, _, laptop, (_, older), _) = three_just_marked("removal, new archive node");
+	keeps_one(&mut devices, laptop);
+	// Standard asks for a copy on an archive node: the NAS's disk is not one yet.
+	let removed = devices.remove(laptop);
+	assert_eq!(removed.copies, 0, "{removed:?}");
+	assert_eq!(removed.waiting, 1, "{removed:?}");
+	devices.advance(MARKS_STAND - DAY);
+	assert_eq!(devices.remove(laptop).copies, 0);
+	assert!(devices.holds(laptop, &older));
+	devices.advance(DAY);
+	assert_eq!(devices.remove(laptop).copies, 1);
+	assert!(!devices.holds(laptop, &older));
+}
+
+#[test]
+fn a_mark_that_lapses_starts_its_30_days_again() {
+	let (mut devices, _, laptop, (_, older), _) = three_just_marked("removal, mark lapses");
+	keeps_one(&mut devices, laptop);
+	assert_eq!(devices.remove(laptop).copies, 0);
+	// Twenty days on, the NAS is an everyday device for a while, then an archive node again.
+	devices.advance(20 * DAY);
+	for role in [DeviceRole::Everyday, DeviceRole::Archive] {
+		devices.mark(0, role, None);
+		devices.advance(ACCOUNTS_AGAIN);
+		devices.sync(laptop, 0);
+		devices.sync(laptop, 0);
+		assert_eq!(devices.remove(laptop).copies, 0);
+	}
+	// Its disk stands as an archive node's 30 days after the laptop found it one again, not
+	// after it first did.
+	devices.advance(MARKS_STAND - DAY);
+	assert_eq!(devices.remove(laptop).copies, 0);
+	assert!(devices.holds(laptop, &older));
+	devices.advance(DAY);
+	assert_eq!(devices.remove(laptop).copies, 1);
+	assert!(!devices.holds(laptop, &older));
+}
+
+/// Has `device` state `entries` as its addresses, and the laptop read them, through the NAS.
+fn state_addresses(devices: &mut Devices, (device, laptop): (usize, usize), entries: &[String]) {
+	let stated = Addresses {
+		direct: entries
+			.iter()
+			.map(|entry| entry.parse::<Address>().expect("an address"))
+			.collect(),
+		relay: None,
+	};
+	let at = devices.tick();
+	devices.libraries[device]
+		.state_addresses(&stated, at, &mut devices.rng)
+		.expect("states");
+	if device != 0 {
+		devices.sync(device, 0);
+	}
+	devices.sync(laptop, 0);
+}
+
+#[test]
+fn a_device_not_found_on_the_network_proves_its_copies_at_its_addresses() {
+	let (mut devices, desk, laptop, (_, older), _) = three("removal, at addresses");
+	keeps_one(&mut devices, laptop);
+	// The desk alone is found on the network: the NAS, whose copy Standard asks for, as an
+	// archive node's, can prove none.
+	let desk_found = BTreeSet::from([devices.libraries[desk].endpoint()]);
+	let removed = devices.remove_finding(laptop, &desk_found);
+	assert_eq!(removed.copies, 0, "{removed:?}");
+	assert_eq!(removed.waiting, 1, "{removed:?}");
+	assert!(devices.held_for_others(0).is_empty());
+	// Once it states an address, the laptop reaches it there, and it proves its copy.
+	state_addresses(
+		&mut devices,
+		(0, laptop),
+		&["nas.example.org:53300".to_owned()],
+	);
+	let removed = devices.remove_finding(laptop, &desk_found);
+	assert_eq!(removed.copies, 1, "{removed:?}");
+	assert!(!devices.holds(laptop, &older));
+	assert_eq!(devices.held_for_others(0).len(), 1);
+	assert_eq!(devices.held_for_others(desk).len(), 1);
+}
+
+#[test]
+fn a_pass_reaches_the_devices_that_prove_at_the_addresses_they_state() {
+	let (mut devices, desk, laptop, (_, older), newer) = three("removal, reached at addresses");
+	keeps_one(&mut devices, laptop);
+	// The NAS and the desk state where they take connections; the laptop finds neither on
+	// its network.
+	let ports = [free_port(), free_port()];
+	for (device, port) in [(0, ports[0]), (desk, ports[1])] {
+		state_addresses(
+			&mut devices,
+			(device, laptop),
+			&[format!("127.0.0.1:{port}")],
+		);
+	}
+	let space = devices.personal();
+	let at = devices.tick();
+	let clock = move || at;
+	let closed: Vec<nibkeep_node::Closed> = devices
+		.libraries
+		.drain(..)
+		.map(nibkeep_node::Library::close)
+		.collect();
+	let stop = AtomicBool::new(false);
+	std::thread::scope(|scope| {
+		for (device, port) in [(0, ports[0]), (desk, ports[1])] {
+			let (closed, stop, clock) = (&closed[device], &stop, &clock);
+			scope.spawn(move || {
+				run_holder(
+					closed,
+					(port, Vec::new()),
+					nibkeep_node::Pace::DEFAULT,
+					(stop, clock),
+				);
+			});
+		}
+		let _stops = Stops(&stop);
+		let (mut library, network) = caller(&closed[laptop]);
+		let records = library
+			.sync_records(nibkeep_testkit::TestRng::new("the laptop's records"))
+			.expect("opens");
+		let mut rng = nibkeep_testkit::TestRng::new("the laptop's pass");
+		let started = Instant::now();
+		loop {
+			let pass = nibkeep_node::remove_unkept(
+				&mut library,
+				&network,
+				&records,
+				(&BTreeSet::new(), &BTreeSet::new()),
+				&clock,
+				&mut rng,
+			)
+			.expect("runs a pass");
+			if pass.removed.copies == 1 {
+				// Both were reached at their addresses, and proved their copies there.
+				assert_eq!(pass.synced.len(), 2, "{pass:?}");
+				assert!(
+					pass.synced.iter().all(|with| with.synced.is_ok()),
+					"{pass:?}"
+				);
+				break;
+			}
+			assert!(
+				started.elapsed() < Duration::from_secs(60),
+				"not removed in time: {pass:?}"
+			);
+			std::thread::sleep(Duration::from_millis(200));
+		}
+		let holds = |content: &Hash| {
+			library
+				.file_content(space, content, u64::MAX)
+				.expect("reads")
+				.is_some()
+		};
+		assert!(!holds(&older));
+		assert!(holds(&newer));
+		stop.store(true, Ordering::SeqCst);
+	});
 }
 
 #[test]
