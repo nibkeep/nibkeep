@@ -332,3 +332,53 @@ fn a_search_for_what_others_announce_passes_by_those_tried() {
 		Err(NetError::Timeout)
 	));
 }
+
+/// A peer that speaks no `nibkeep/blob/1`, as one with an older program, says so in its
+/// handshake, which tells it apart from one that cannot be reached; it syncs all the same.
+#[test]
+fn a_peer_that_does_not_speak_a_protocol_says_so() {
+	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+	let older = runtime.block_on(async {
+		iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+			.crypto_provider(nibkeep_tls::provider())
+			.secret_key(iroh::SecretKey::from_bytes(&[7; 32]))
+			.alpns(vec![b"nibkeep/sync/2".to_vec()])
+			.bind()
+			.await
+			.expect("binds")
+	});
+	let taking = older.clone();
+	runtime.spawn(async move {
+		while let Some(incoming) = taking.accept().await {
+			tokio::spawn(async move {
+				if let Ok(accepting) = incoming.accept()
+					&& let Ok(connection) = accepting.await
+				{
+					// Holds the connection open until the other side closes it.
+					let _ = connection.accept_bi().await;
+					connection.closed().await;
+				}
+			});
+		}
+	});
+	let addresses: Vec<std::net::SocketAddr> = older
+		.bound_sockets()
+		.into_iter()
+		.map(|mut address| {
+			if address.ip().is_unspecified() {
+				address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+			}
+			address
+		})
+		.filter(std::net::SocketAddr::is_ipv4)
+		.collect();
+	let id = *older.id().as_bytes();
+	let client = Network::start(&[8; 32], Options::LOCAL).expect("starts");
+	match client.connect_at(id, &addresses, Protocol::Blob, TIMEOUT) {
+		Err(NetError::Unsupported) => {}
+		Err(other) => panic!("failed otherwise: {other}"),
+		Ok(_) => panic!("connected with a protocol that the peer does not speak"),
+	}
+	let synced = client.connect_at(id, &addresses, Protocol::Sync, TIMEOUT);
+	assert!(synced.is_ok(), "{:?}", synced.err());
+}

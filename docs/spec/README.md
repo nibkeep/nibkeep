@@ -18,4 +18,5 @@ Each specification gives its version, which started at 1 ([the plan](../Plan.md#
 | [Export](export.md) | Ordinary files, JSON and SHA-256 sums that hold a space without NibKeep |
 | [Storage policies](policies.md) | How many copies files need, where, and the rules that choose |
 | [Sync](sync.md) | How replicas pair, invite and sync, over the home network or the Internet |
+| [Blobs between replicas](blob.md) | How replicas move sealed blobs apart from a sync, and go on with a transfer that stopped |
 | [Plugins](plugins.md) | A plugin's signed package, and a person's approval of it |

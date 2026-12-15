@@ -15,7 +15,7 @@ use crate::reconcile::Reconciling;
 use crate::{CHALLENGES_AT_ONCE, Challenge, Holding, SyncError, Transport};
 
 /// The context of the signature that proves who a side is.
-const HELLO: &str = "nibkeep sync hello";
+pub(crate) const HELLO: &str = "nibkeep sync hello";
 
 /// How many items one message asks for: their IDs take 2 MiB.
 const WANTED_AT_ONCE: usize = 65_536;
@@ -25,6 +25,26 @@ const BLOB_CHUNK: usize = 1024 * 1024;
 
 /// The bytes of a sealed blob, as a replica reads them.
 pub type BlobBytes<'a> = Box<dyn Read + 'a>;
+
+/// The bytes of a blob past its first `skip`, which are read and dropped first.
+struct Skipping<'a> {
+	bytes: BlobBytes<'a>,
+	skip: u64,
+}
+
+impl Read for Skipping<'_> {
+	fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+		if self.skip > 0 {
+			let skipped = io::copy(&mut (&mut self.bytes).take(self.skip), &mut io::sink())?;
+			if skipped < self.skip {
+				self.skip = 0;
+				return Ok(0);
+			}
+			self.skip = 0;
+		}
+		self.bytes.read(out)
+	}
+}
 
 /// A replica's data, as a sync reads and changes it. Each method works on one space.
 pub trait Holder {
@@ -265,6 +285,83 @@ pub trait Holder {
 		bytes: &mut dyn Read,
 	) -> Result<bool, Self::Error>;
 
+	/// A sealed blob that the replica holds, with its whole size in bytes, read from byte
+	/// `offset` on, for `nibkeep/blob/1`; `None` as for [`Holder::blob`]. By default, the
+	/// bytes of [`Holder::blob`] past the first `offset`.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn blob_from(
+		&self,
+		space: SpaceId,
+		sealed: &Hash,
+		offset: u64,
+	) -> Result<Option<(u64, BlobBytes<'_>)>, Self::Error> {
+		Ok(self.blob(space, sealed)?.map(|(size, bytes)| {
+			let bytes: BlobBytes<'_> = Box::new(Skipping {
+				bytes,
+				skip: offset,
+			});
+			(size, bytes)
+		}))
+	}
+
+	/// How many bytes of a sealed blob the replica holds as a part of it, which a transfer
+	/// through `nibkeep/blob/1` left when it stopped, and from whose end it reads the rest;
+	/// 0 by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn part(&self, space: SpaceId, sealed: &Hash) -> Result<u64, Self::Error> {
+		let _ = (space, sealed);
+		Ok(0)
+	}
+
+	/// Which of the sealed blobs of a space that `peer` offers through `nibkeep/blob/1`,
+	/// each with its size, the replica takes, in their order: for each, the offset from which
+	/// it takes it, the length of the part of it that it holds or 0, or `None` if it does not
+	/// take it. It takes only those it would ask `peer` for in a sync, with room for the
+	/// bytes it lacks, and none whose part another connection writes. Takes none by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn takes_blobs(
+		&mut self,
+		space: SpaceId,
+		peer: &ShortKey,
+		offers: &[(Hash, u64)],
+	) -> Result<Vec<Option<u64>>, Self::Error> {
+		let _ = (space, peer);
+		Ok(vec![None; offers.len()])
+	}
+
+	/// Takes the bytes of a sealed blob of `size` bytes from byte `offset` to its end, from
+	/// the other replica through `nibkeep/blob/1`, and returns whether it now holds the
+	/// blob: as [`Holder::receive_blob`], but writing them after the part of the blob that it
+	/// holds, which they go on from, so that a transfer that stops goes on later. It need not
+	/// read all of `bytes`. By default, takes a blob from its start as
+	/// [`Holder::receive_blob`] does, and nothing from another offset.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be written, or reading `bytes` fails.
+	fn receive_blob_from(
+		&mut self,
+		space: SpaceId,
+		sealed: Hash,
+		(size, offset): (u64, u64),
+		bytes: &mut dyn Read,
+	) -> Result<bool, Self::Error> {
+		if offset == 0 {
+			self.receive_blob(space, sealed, size, bytes)
+		} else {
+			Ok(false)
+		}
+	}
+
 	/// The encoding of a page of an account that the replica keeps, by the hash of its
 	/// encoding; `None` if it no longer keeps it.
 	///
@@ -347,6 +444,13 @@ pub struct Synced {
 	pub peer: ShortKey,
 	/// The spaces synced, in order.
 	pub spaces: Vec<SpaceSynced>,
+	/// For each space whose sync left blobs to `nibkeep/blob/1`, as [`initiate_apart`] does,
+	/// the sealed blobs that the responder asked for there, in order; empty otherwise.
+	pub left: Vec<(SpaceId, Vec<Hash>)>,
+	/// Whether the sync left blobs to move through `nibkeep/blob/1`, with which the
+	/// initiator connects once it ended ([`crate::initiate_blobs`]): as the initiator said
+	/// with an empty ask in a space.
+	pub blobs_follow: bool,
 }
 
 /// Syncs with the replica at the other end of `transport`, as the side that connected.
@@ -360,7 +464,28 @@ pub fn initiate<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
 ) -> Result<Synced, SyncError> {
-	let result = initiate_with(transport, holder);
+	let result = initiate_with(transport, holder, false);
+	if let Err(error) = &result {
+		end(transport, error);
+	}
+	result
+}
+
+/// Syncs as [`initiate`] does, but leaves the sealed blobs to `nibkeep/blob/1`
+/// ([`crate::initiate_blobs`]), which goes on from where a transfer stopped: it asks for
+/// none, and notes in [`Synced::left`] those that the responder asks for, sending none
+/// ([Sync: blobs apart]).
+///
+/// [Sync: blobs apart]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#3-syncing
+///
+/// # Errors
+///
+/// As [`initiate`].
+pub fn initiate_apart<T: Transport, H: Holder>(
+	transport: &mut T,
+	holder: &mut H,
+) -> Result<Synced, SyncError> {
+	let result = initiate_with(transport, holder, true);
 	if let Err(error) = &result {
 		end(transport, error);
 	}
@@ -386,14 +511,14 @@ pub fn respond<T: Transport, H: Holder>(
 
 /// Tells the other side why this side ends the connection, unless the other side ended it
 /// or the connection failed.
-fn end(transport: &mut impl Transport, error: &SyncError) {
+pub(crate) fn end(transport: &mut impl Transport, error: &SyncError) {
 	if let Some(reason) = error.reason() {
 		let _ = SyncMessage::End(reason).send(transport);
 	}
 }
 
 /// What a side signs to prove who it is: `[binding, own endpoint, peer's endpoint]`.
-fn hello_message(binding: &[u8; 32], own: &[u8; 32], peer: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn hello_message(binding: &[u8; 32], own: &[u8; 32], peer: &[u8; 32]) -> Vec<u8> {
 	cbor::encode(&Value::Array(vec![
 		Value::Bytes(binding.to_vec()),
 		Value::Bytes(own.to_vec()),
@@ -465,6 +590,7 @@ fn checked_hello(
 fn initiate_with<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
+	apart: bool,
 ) -> Result<Synced, SyncError> {
 	let mut introductions = holder
 		.introductions(&transport.peer_endpoint())
@@ -491,22 +617,36 @@ fn initiate_with<T: Transport, H: Holder>(
 		return Err(SyncError::protocol("spaces that were not offered"));
 	}
 	let mut spaces = Vec::new();
+	let mut left = Vec::new();
+	let mut blobs_follow = false;
 	for space in agreed {
-		spaces.push(sync_space(transport, holder, (space, &peer))?);
+		let (synced, asked, follows) = sync_space(transport, holder, (space, &peer), apart)?;
+		spaces.push(synced);
+		if !asked.is_empty() {
+			left.push((space, asked));
+		}
+		blobs_follow |= follows;
 	}
 	SyncMessage::Done.send(transport)?;
 	match SyncMessage::receive(transport)? {
-		SyncMessage::Done => Ok(Synced { peer, spaces }),
+		SyncMessage::Done => Ok(Synced {
+			peer,
+			spaces,
+			left,
+			blobs_follow,
+		}),
 		_ => Err(SyncError::protocol("expected the end")),
 	}
 }
 
-/// Syncs one space as the initiator.
+/// Syncs one space as the initiator; `apart`, leaving the sealed blobs to `nibkeep/blob/1`,
+/// with those that the responder asked for, which it returns, and whether any are to move.
 fn sync_space<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
 	(space, peer): (SpaceId, &ShortKey),
-) -> Result<SpaceSynced, SyncError> {
+	apart: bool,
+) -> Result<(SpaceSynced, Vec<Hash>, bool), SyncError> {
 	holder.prepare(space).map_err(SyncError::holder)?;
 	let mut reconciling = Reconciling::new(holder.holdings(space).map_err(SyncError::holder)?)?;
 	SyncMessage::Reconcile(space, reconciling.initiate()?).send(transport)?;
@@ -547,31 +687,14 @@ fn sync_space<T: Transport, H: Holder>(
 		)?;
 	}
 	// The initiator asks for the blobs it keeps, once what came is saved, so that it knows
-	// what the space's files are now; then the responder asks.
-	let mut asked = BTreeSet::new();
-	loop {
-		holder.pause().map_err(SyncError::holder)?;
-		let wanted = holder
-			.wanted_blobs(space, peer, &asked, WANTED_AT_ONCE)
-			.map_err(SyncError::holder)?;
-		if wanted.is_empty() {
-			break;
-		}
-		let more = wanted.len() >= WANTED_AT_ONCE;
-		asked.extend(wanted.iter().copied());
-		SyncMessage::Asked(space, wanted).send(transport)?;
-		receive_until_sent(
-			transport,
-			holder,
-			(space, peer),
-			&asked,
-			&mut synced.received,
-		)?;
-		if !more {
-			break;
-		}
+	// what the space's files are now, unless it leaves them apart; then the responder asks.
+	if !apart {
+		ask_for_blobs(transport, holder, (space, peer), &mut synced.received)?;
 	}
+	let mut left = Vec::new();
 	loop {
+		// What came is saved before the responder asks, as it is before this side asks.
+		holder.pause().map_err(SyncError::holder)?;
 		SyncMessage::YourAsks(space).send(transport)?;
 		let SyncMessage::Asked(of, wanted) = next_message(transport, holder)? else {
 			return Err(SyncError::protocol("expected the blobs asked for"));
@@ -579,11 +702,29 @@ fn sync_space<T: Transport, H: Holder>(
 		if of != space || wanted.len() > WANTED_AT_ONCE {
 			return Err(SyncError::protocol("blobs asked for out of turn"));
 		}
-		send_blobs(transport, holder, (space, peer), &wanted, &mut synced.sent)?;
+		if apart {
+			left.extend(wanted.iter().copied());
+		} else {
+			send_blobs(transport, holder, (space, peer), &wanted, &mut synced.sent)?;
+		}
 		SyncMessage::Sent(space).send(transport)?;
 		if wanted.len() < WANTED_AT_ONCE {
 			break;
 		}
+	}
+	// Apart, an empty ask tells the responder that blobs of the space move through blob/1,
+	// which this side connects with once the sync has ended.
+	let follows = apart && blobs_to_move(holder, (space, peer), &left)?;
+	if follows {
+		holder.pause().map_err(SyncError::holder)?;
+		SyncMessage::Asked(space, Vec::new()).send(transport)?;
+		receive_until_sent(
+			transport,
+			holder,
+			(space, peer),
+			&BTreeSet::new(),
+			&mut synced.received,
+		)?;
 	}
 	// Last, the responder proves the blobs that this side asks it to, as this side is about
 	// to remove its own copies.
@@ -603,7 +744,60 @@ fn sync_space<T: Transport, H: Holder>(
 			.map_err(SyncError::holder)?;
 	}
 	holder.finish_space(space).map_err(SyncError::holder)?;
-	Ok(synced)
+	Ok((synced, left, follows))
+}
+
+/// Whether any sealed blob of a space is to move through `nibkeep/blob/1` after a sync that
+/// left them apart: one that the responder asked for, `asked`, that this side holds and
+/// gives it, or one that this side keeps and lacks of those that the responder holds.
+fn blobs_to_move<H: Holder>(
+	holder: &mut H,
+	(space, peer): (SpaceId, &ShortKey),
+	asked: &[Hash],
+) -> Result<bool, SyncError> {
+	if !asked.is_empty() && holder.sends_blobs(space, peer).map_err(SyncError::holder)? {
+		for sealed in asked {
+			if holder
+				.blob(space, sealed)
+				.map_err(SyncError::holder)?
+				.is_some()
+			{
+				return Ok(true);
+			}
+		}
+	}
+	holder.pause().map_err(SyncError::holder)?;
+	Ok(!holder
+		.wanted_blobs(space, peer, &BTreeSet::new(), 1)
+		.map_err(SyncError::holder)?
+		.is_empty())
+}
+
+/// Asks, as the initiator, for the sealed blobs of a space that it keeps and lacks, and takes
+/// them, once what came is saved.
+fn ask_for_blobs<T: Transport, H: Holder>(
+	transport: &mut T,
+	holder: &mut H,
+	(space, peer): (SpaceId, &ShortKey),
+	received: &mut Counts,
+) -> Result<(), SyncError> {
+	let mut asked = BTreeSet::new();
+	loop {
+		holder.pause().map_err(SyncError::holder)?;
+		let wanted = holder
+			.wanted_blobs(space, peer, &asked, WANTED_AT_ONCE)
+			.map_err(SyncError::holder)?;
+		if wanted.is_empty() {
+			return Ok(());
+		}
+		let more = wanted.len() >= WANTED_AT_ONCE;
+		asked.extend(wanted.iter().copied());
+		SyncMessage::Asked(space, wanted).send(transport)?;
+		receive_until_sent(transport, holder, (space, peer), &asked, received)?;
+		if !more {
+			return Ok(());
+		}
+	}
 }
 
 /// Takes the items that the other side sends of a space until it says it sent what was
@@ -660,8 +854,21 @@ fn send_blob<T: Transport, H: Holder>(
 		return Ok(());
 	};
 	SyncMessage::Item(space, Item::Blob(*sealed, size)).send(transport)?;
-	let mut left = size;
-	let mut chunk = vec![0; BLOB_CHUNK];
+	send_bytes(transport, &mut reader, size)?;
+	sent.blobs += 1;
+	sent.blob_bytes += size;
+	Ok(())
+}
+
+/// Sends `count` bytes that `reader` reads, in messages `[7, bytes]` of at most 1 MiB.
+pub(crate) fn send_bytes(
+	transport: &mut impl Transport,
+	reader: &mut dyn Read,
+	count: u64,
+) -> Result<(), SyncError> {
+	let mut left = count;
+	let mut chunk =
+		vec![0; usize::try_from(count).map_or(BLOB_CHUNK, |count| count.min(BLOB_CHUNK))];
 	while left > 0 {
 		let want = usize::try_from(left).map_or(BLOB_CHUNK, |left| left.min(BLOB_CHUNK));
 		reader
@@ -670,8 +877,6 @@ fn send_blob<T: Transport, H: Holder>(
 		transport.send(&crate::message::bytes_message(&chunk[..want]))?;
 		left -= want as u64;
 	}
-	sent.blobs += 1;
-	sent.blob_bytes += size;
 	Ok(())
 }
 
@@ -718,6 +923,8 @@ fn respond_with<T: Transport, H: Holder>(
 	let mut synced = Synced {
 		peer,
 		spaces: Vec::new(),
+		left: Vec::new(),
+		blobs_follow: false,
 	};
 	let mut current: Option<Current> = None;
 	let mut started: BTreeSet<SpaceId> = BTreeSet::new();
@@ -758,6 +965,9 @@ fn respond_with<T: Transport, H: Holder>(
 					space,
 					"blobs asked for of a space out of turn",
 				)?;
+				// An initiator that leaves the blobs to blob/1 says so with an empty ask, and
+				// connects with it once the sync has ended.
+				synced.blobs_follow |= wanted.is_empty();
 				answer_asked(transport, holder, (now, &peer), &wanted)?;
 			}
 			SyncMessage::YourAsks(space) => {
@@ -1012,13 +1222,7 @@ fn receive_item<T: Transport, H: Holder>(
 			}
 		}
 		Item::Blob(sealed, size) => {
-			let mut incoming = Incoming {
-				transport,
-				left: size,
-				buffer: Vec::new(),
-				at: 0,
-				error: None,
-			};
+			let mut incoming = Incoming::new(transport, size);
 			// A blob that was not asked for is read past, and kept nowhere: a replica keeps only
 			// what it asks for.
 			let kept = if asked.contains(&sealed) {
@@ -1026,16 +1230,7 @@ fn receive_item<T: Transport, H: Holder>(
 			} else {
 				Ok(false)
 			};
-			// What the holder did not read is read all the same, to reach the next message.
-			while incoming.error.is_none()
-				&& (incoming.at < incoming.buffer.len() || incoming.left > 0)
-			{
-				incoming.at = incoming.buffer.len();
-				let _ = incoming.fill();
-			}
-			if let Some(error) = incoming.error {
-				return Err(error);
-			}
+			incoming.finish()?;
 			if kept.map_err(SyncError::holder)? {
 				received.blobs += 1;
 				received.blob_bytes += size;
@@ -1051,7 +1246,7 @@ fn receive_item<T: Transport, H: Holder>(
 }
 
 /// The bytes of a blob, as they come in messages.
-struct Incoming<'t, T> {
+pub(crate) struct Incoming<'t, T> {
 	transport: &'t mut T,
 	/// The bytes still to come in messages.
 	left: u64,
@@ -1062,7 +1257,28 @@ struct Incoming<'t, T> {
 	error: Option<SyncError>,
 }
 
-impl<T: Transport> Incoming<'_, T> {
+impl<'t, T: Transport> Incoming<'t, T> {
+	/// The `left` bytes that are to come on `transport`.
+	pub(crate) const fn new(transport: &'t mut T, left: u64) -> Self {
+		Self {
+			transport,
+			left,
+			buffer: Vec::new(),
+			at: 0,
+			error: None,
+		}
+	}
+
+	/// Reads what the reader did not, to reach the next message; the error of the
+	/// connection, if it failed.
+	pub(crate) fn finish(mut self) -> Result<(), SyncError> {
+		while self.error.is_none() && (self.at < self.buffer.len() || self.left > 0) {
+			self.at = self.buffer.len();
+			let _ = self.fill();
+		}
+		self.error.map_or(Ok(()), Err)
+	}
+
 	/// Waits for the next message of bytes, if more are to come.
 	fn fill(&mut self) -> io::Result<()> {
 		if self.left == 0 {

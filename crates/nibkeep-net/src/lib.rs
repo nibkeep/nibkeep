@@ -44,6 +44,13 @@ const SYNC: &[u8] = b"nibkeep/sync/2";
 /// The ALPN of invitations to a space.
 const INVITE: &[u8] = b"nibkeep/invite/2";
 
+/// The ALPN of moving sealed blobs apart from a sync.
+const BLOB: &[u8] = b"nibkeep/blob/1";
+
+/// The TLS alert that a peer sends when it speaks none of the protocols offered,
+/// `no_application_protocol`, as QUIC carries it.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
 /// The label of the bytes exported from TLS that bind what is signed to one connection.
 const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
 
@@ -89,6 +96,8 @@ pub enum Protocol {
 	Sync,
 	/// Inviting a user to a space.
 	Invite,
+	/// Moving sealed blobs apart from a sync.
+	Blob,
 }
 
 impl Protocol {
@@ -97,6 +106,7 @@ impl Protocol {
 			Self::Pair => PAIR,
 			Self::Sync => SYNC,
 			Self::Invite => INVITE,
+			Self::Blob => BLOB,
 		}
 	}
 }
@@ -125,6 +135,15 @@ pub struct Options {
 	/// through relays, so that peers never learn its IP addresses, as tests use to show that
 	/// a relay carries a connection. Discovery needs it.
 	pub direct: bool,
+}
+
+/// The protocols that an endpoint speaks; `blobs`, with `nibkeep/blob/1`.
+fn alpns(blobs: bool) -> Vec<Vec<u8>> {
+	let mut alpns = vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()];
+	if blobs {
+		alpns.push(BLOB.to_vec());
+	}
+	alpns
 }
 
 impl Options {
@@ -165,6 +184,9 @@ pub enum NetError {
 	/// Nothing came in time.
 	#[error("no device answered in time")]
 	Timeout,
+	/// The other endpoint does not speak the protocol, as one with an older program does.
+	#[error("the other device does not speak this protocol, as with an older program")]
+	Unsupported,
 }
 
 pub(crate) fn start_error(error: impl std::fmt::Display) -> NetError {
@@ -188,9 +210,17 @@ fn connecting_error(error: ConnectError) -> NetError {
 	};
 	if closed.is_some_and(refused) {
 		NetError::Refused
+	} else if closed.is_some_and(unsupported) {
+		NetError::Unsupported
 	} else {
 		connect_error(error)
 	}
+}
+
+/// Whether a connection ended as the other endpoint speaks none of the protocols offered.
+fn unsupported(error: &ConnectionError) -> bool {
+	matches!(error, ConnectionError::ConnectionClosed(close)
+		if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL))
 }
 
 /// Whether a connection ended as the other endpoint refused it.
@@ -272,6 +302,7 @@ async fn take_in(
 				PAIR => Protocol::Pair,
 				SYNC => Protocol::Sync,
 				INVITE => Protocol::Invite,
+				BLOB => Protocol::Blob,
 				_ => return,
 			};
 			let peer = *quic.remote_id().as_bytes();
@@ -413,7 +444,7 @@ impl Network {
 				let builder = Endpoint::builder(presets::Minimal)
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
-					.alpns(vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()])
+					.alpns(alpns(true))
 					.address_lookup(known.clone())
 					.transport_config(one_stream())
 					.relay_mode(RelayMode::Custom(RelayMap::empty()))
@@ -607,6 +638,14 @@ impl Network {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.insert(peer, announced.map(str::to_owned));
+	}
+
+	/// Stops speaking `nibkeep/blob/1`, as an endpoint of an older version, so that a peer
+	/// that connects with it is refused: for tests that show that peers then sync with the
+	/// blobs in the sync. Never in a build that people use.
+	#[cfg(feature = "testing")]
+	pub fn speak_no_blobs(&self) {
+		self.endpoint.set_alpns(alpns(false));
 	}
 
 	/// This endpoint's ID: the public half of its key.

@@ -21,6 +21,7 @@ use nibkeep_store::EncryptedDatabase;
 use nibkeep_sync::{Reason, SyncError};
 use rusqlite::{OptionalExtension, params};
 
+use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
@@ -292,6 +293,13 @@ CREATE TABLE IF NOT EXISTS unkept (
 	sealed BLOB PRIMARY KEY,
 	since INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS marks (
+	space BLOB NOT NULL,
+	disk BLOB NOT NULL,
+	archive INTEGER,
+	away INTEGER,
+	PRIMARY KEY (space, disk)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS backups (
 	backup BLOB PRIMARY KEY,
 	folder TEXT NOT NULL,
@@ -299,6 +307,18 @@ CREATE TABLE IF NOT EXISTS backups (
 	kept INTEGER
 ) WITHOUT ROWID;
 ";
+
+/// The columns `archive` and `away` of a row of `marks`, as SQLite holds them.
+type MarkRow = (Option<i64>, Option<i64>);
+
+/// Since when a disk has been marked as an archive node's, and as kept away from home, as
+/// the passes of removals found every replica on it saying so ([`Records::mark_disks`]): in
+/// milliseconds since 1970, each while it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarkedSince {
+	pub(crate) archive: Option<u64>,
+	pub(crate) away: Option<u64>,
+}
 
 /// How long a replica holds a sealed blob that it proved to another, so that it does not
 /// remove it meanwhile, and how long a mark of a blob it is removing stands at most:
@@ -745,6 +765,89 @@ impl Records {
 		Ok(())
 	}
 
+	/// Brings up to date, at `at`, since when each disk of the spaces in `marked` has been
+	/// marked, as `marked` says the latest accounts of the replicas on it mark it now: a mark
+	/// found for the first time starts at `at`, and a mark that the disk no longer has is
+	/// forgotten, as are the disks and the spaces that `marked` does not name. Returns since
+	/// when each disk that is marked has been, by its space and ID
+	/// ([storage policies: removing copies]).
+	///
+	/// [storage policies: removing copies]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/policies.md#7-removing-copies
+	pub(crate) fn mark_disks(
+		&self,
+		marked: &BTreeMap<SpaceId, BTreeMap<Hash, DiskMarks>>,
+		at: u64,
+	) -> Result<BTreeMap<(SpaceId, Hash), MarkedSince>, NodeError> {
+		let connection = self.database.connection();
+		let transaction = rusqlite::Transaction::new_unchecked(
+			connection,
+			rusqlite::TransactionBehavior::Immediate,
+		)
+		.map_err(database)?;
+		let mut kept: BTreeMap<(Vec<u8>, Vec<u8>), MarkRow> = BTreeMap::new();
+		let mut since = BTreeMap::new();
+		{
+			let mut select = transaction
+				.prepare_cached("SELECT space, disk, archive, away FROM marks")
+				.map_err(database)?;
+			let rows = select
+				.query_map([], |row| {
+					Ok((
+						(row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?),
+						(row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?),
+					))
+				})
+				.map_err(database)?;
+			for row in rows {
+				let (key, marks) = row.map_err(database)?;
+				kept.insert(key, marks);
+			}
+			let mut write = transaction
+				.prepare_cached(
+					"INSERT INTO marks (space, disk, archive, away) VALUES (?1, ?2, ?3, ?4)
+					 ON CONFLICT (space, disk) DO UPDATE
+					 SET archive = excluded.archive, away = excluded.away",
+				)
+				.map_err(database)?;
+			let now = millis(at);
+			let mut found = BTreeSet::new();
+			for (space, disks) in marked {
+				for (disk, marks) in disks {
+					if !marks.archive && !marks.away {
+						continue;
+					}
+					let key = (space.as_bytes().to_vec(), disk.digest().to_vec());
+					let was = kept.get(&key).copied().unwrap_or_default();
+					let (archive, away) = (
+						marks.archive.then(|| was.0.unwrap_or(now)),
+						marks.away.then(|| was.1.unwrap_or(now)),
+					);
+					if (archive, away) != was {
+						write
+							.execute(params![key.0, key.1, archive, away])
+							.map_err(database)?;
+					}
+					since.insert(
+						(*space, *disk),
+						MarkedSince {
+							archive: unsigned(archive),
+							away: unsigned(away),
+						},
+					);
+					found.insert(key);
+				}
+			}
+			let mut delete = transaction
+				.prepare_cached("DELETE FROM marks WHERE space = ?1 AND disk = ?2")
+				.map_err(database)?;
+			for key in kept.keys().filter(|key| !found.contains(*key)) {
+				delete.execute(params![key.0, key.1]).map_err(database)?;
+			}
+		}
+		transaction.commit().map_err(database)?;
+		Ok(since)
+	}
+
 	/// The sealed blobs that this replica holds for others at `at`, as it proved them.
 	///
 	/// # Errors
@@ -1096,8 +1199,10 @@ struct BackupLook {
 /// A sync that ended, on the thread that ran it, with how many changes the replica kept
 /// as it began.
 enum Finished {
-	/// What was answered, or `None` if answering panicked, and the endpoint that called.
-	Answered(Option<Box<Answered>>, usize, [u8; 32]),
+	/// What was answered, or `None` if answering panicked; how many changes the replica kept
+	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
+	/// endpoint that called.
+	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
 	/// The syncs with the replicas it connected to, or why none could start, and the asks
 	/// they answer.
 	Synced(Result<Vec<SyncedWith>, NodeError>, usize, Vec<i64>),
@@ -1294,9 +1399,10 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		state.connecting = true;
 		state.running += 1;
 		let found: BTreeSet<[u8; 32]> = state.holder.present.keys().copied().collect();
+		let unreached = state.holder.unreached.clone();
 		let (finished, kept) = (finished.clone(), state.holder.kept);
 		scope.spawn(move || {
-			let pass = run_removals(closed, &network, &found, holding.now, rng);
+			let pass = run_removals(closed, &network, (&found, &unreached), holding.now, rng);
 			let _ = finished.send(Finished::Removed(pass, kept));
 		});
 	}
@@ -1328,7 +1434,9 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 		Ok(files) => {
 			state.running += 1;
 			let finished = finished.clone();
-			let kept = state.holder.kept;
+			// The blobs that a sync left apart move after it, while changes may come here: the
+			// sync alone tells what the other side has seen.
+			let kept = (connection.protocol() == Protocol::Sync).then_some(state.holder.kept);
 			scope.spawn(move || {
 				let answered = catch_unwind(AssertUnwindSafe(|| {
 					answer_connection(Some(closed), connection, holding.now, &mut rng())
@@ -1482,18 +1590,19 @@ fn run_backups<R: CryptoRng + Send + 'static>(
 }
 
 /// Runs a pass of removals of the copies that the replica no longer keeps, on a library of
-/// its own, with the replicas `found` on the network ([`remove_unkept`]).
+/// its own, with the replicas `found` on the network and those at their addresses but the
+/// `unreached` ([`remove_unkept`]).
 fn run_removals<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	network: &Network,
-	found: &BTreeSet<[u8; 32]>,
+	reach: (&BTreeSet<[u8; 32]>, &BTreeSet<[u8; 32]>),
 	now: &(dyn Fn() -> u64 + Sync),
 	rng: &(dyn Fn() -> R + Sync),
 ) -> Result<RemovalPass, NodeError> {
 	catch_unwind(AssertUnwindSafe(|| {
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
 		let records = library.sync_records(rng())?;
-		remove_unkept(&mut library, network, &records, found, now, &mut rng())
+		remove_unkept(&mut library, network, &records, reach, now, &mut rng())
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
 }
@@ -1814,7 +1923,8 @@ impl State {
 	/// spare. If it does, the files that the sync takes, until it ends; if not, what to tell
 	/// the other side, and why.
 	fn admit(&mut self, connection: &Connection) -> Result<FilesTaken, (Reason, NodeError)> {
-		if connection.protocol() != Protocol::Sync {
+		// A sync, or the blobs that a sync left apart, which counts as one.
+		if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
 		}
 		let endpoint = connection.peer();
@@ -1907,11 +2017,17 @@ impl State {
 				};
 			if let Ok(pass) = &pass {
 				for with in pass.synced.iter().filter(|with| tried(with)) {
-					if let Some(endpoint) = with.replica.endpoint {
-						let counted = counts(&with.synced);
-						self.holder.synced(endpoint, &counted, kept);
-						self.records.record_sync(with.replica.id, now, counted)?;
+					let Some(endpoint) = with.replica.endpoint else {
+						continue;
+					};
+					// One not reached at its addresses is away, as for a sync.
+					if matches!(with.synced, Err(NodeError::NotReached { .. })) {
+						self.holder.unreached.insert(endpoint);
+						continue;
 					}
+					let counted = counts(&with.synced);
+					self.holder.synced(endpoint, &counted, kept);
+					self.records.record_sync(with.replica.id, now, counted)?;
 				}
 			}
 			told(Held::Removed(pass));
@@ -1931,7 +2047,7 @@ impl State {
 			| Finished::Removed(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept, _) => {
-				if let Some(replica) = &answered.replica {
+				if let (Some(replica), Some(kept)) = (&answered.replica, kept) {
 					let synced = counts(&answered.synced);
 					self.holder.synced(answered.endpoint, &synced, kept);
 					self.records.record_sync(replica.id, now, synced)?;
