@@ -284,6 +284,49 @@ fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 	assert!(logs.is_empty(), "{logs:?}");
 }
 
+/// An infected owner device sets the owner devices to itself alone: the person's other
+/// devices are owner devices no more, cancel nothing, and use no log there, so the orders
+/// that it makes then are carried out after the wait (`docs/Known-limits.md`, "Hardening
+/// against an infected device"). They keep all that they hold, report the mailbox's sync
+/// as failed, and sync directly as before.
+#[test]
+fn an_owner_device_that_takes_the_mailbox_destroys_only_the_mailboxs_copies() {
+	let mut person = Person::new("infected owners");
+	let at = person.later(1_000);
+	let personal = person.personal;
+	let content = add_file(&mut person.laptop, (4, 300), at, &mut person.rng);
+	person.through_mailbox(Device::Laptop);
+
+	let own = own_key(&person.tablet).id();
+	person
+		.as_tablet(|session| {
+			session.set_owners(vec![own])?;
+			session.order(Order::Close)
+		})
+		.expect("takes the mailbox and orders it closed");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(!synced.upkeep.owner, "{synced:?}");
+	assert_eq!(person.state().owners, [own]);
+
+	person.later(u64::from(WAIT) * DAY + DAY);
+	let synced = person.through_mailbox(Device::Phone);
+	assert!(synced.synced.is_err(), "{synced:?}");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.synced.is_err(), "{synced:?}");
+	let file = |library: &Library| {
+		library
+			.file_content(personal, &content, 1 << 20)
+			.expect("reads")
+	};
+	assert_eq!(file(&person.laptop), Some(bytes(4, 300)));
+	assert_eq!(file(&person.phone), None);
+	let at = person.later(1_000);
+	let (first, second) = sync_in_memory(&mut person.laptop, &mut person.phone, at, (1, 2));
+	first.expect("syncs");
+	second.expect("syncs");
+	assert_eq!(file(&person.phone), Some(bytes(4, 300)));
+}
+
 /// An infected owner device orders bad items that name a change of its own that no other
 /// device holds yet, which the mailbox hides at once, then gives the change to the phone
 /// directly: the phone's changes since build on it. The laptop cancels the order, which
