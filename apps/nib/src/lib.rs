@@ -7,6 +7,7 @@
 
 mod clients;
 mod environment;
+mod escapes;
 mod mcp;
 mod output;
 mod plugins;
@@ -45,6 +46,7 @@ use nibkeep_time::{Day, Edtf};
 pub use environment::{
 	Account, Environment, Firewall, System, clear_git_variables, platform_keystore,
 };
+use escapes::{Printer, in_row};
 pub use mcp::McpServer;
 use nibkeep_node::pointer::{
 	self, Found, LIBRARY_DATA, PointerError, holds_library,
@@ -2502,8 +2504,9 @@ pub enum CliError {
 	/// A file to check out that this device lacks, which none of the devices that hold it
 	/// gave, as none was found on the network.
 	#[error(
-		"{name} is not on this device, and no device that holds it was found on the network: {}",
-		holders.join(", ")
+		"{} is not on this device, and no device that holds it was found on the network: {}",
+		in_row(name),
+		in_row(&holders.join(", "))
 	)]
 	NotFetched {
 		/// The file.
@@ -2514,8 +2517,9 @@ pub enum CliError {
 	/// A file to check out that this device lacks, which the devices that hold it, as their
 	/// accounts say, did not give, though a sync reached them.
 	#[error(
-		"{name} is not on this device, and did not come from {}, which hold it as their accounts say; they may have lost it, which nib verify there tells",
-		holders.join(", ")
+		"{} is not on this device, and did not come from {}, which hold it as their accounts say; they may have lost it, which nib verify there tells",
+		in_row(name),
+		in_row(&holders.join(", "))
 	)]
 	NotGiven {
 		/// The file.
@@ -2568,7 +2572,8 @@ pub enum CliError {
 	SecretFolder(PathBuf),
 	/// A secret file to check out, of which NibKeep records no copies.
 	#[error(
-		"{0} is a secret file, of which NibKeep records no copies; nib secret save writes one that nothing keeps track of"
+		"{} is a secret file, of which NibKeep records no copies; nib secret save writes one that nothing keeps track of",
+		in_row(.0)
 	)]
 	SecretFileCheckout(String),
 	/// A field that is not secret, in `nib secret`.
@@ -3065,7 +3070,8 @@ pub fn run<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	// The parts are timed only when asked for, so that every write is not.
-	let ran = run_command(cli, environment, output, &mut Timings::default());
+	let mut printer = Printer::new(output, environment.on_terminal());
+	let ran = run_command(cli, environment, &mut printer, &mut Timings::default());
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
@@ -3107,7 +3113,8 @@ pub fn run_timed<E: Environment>(
 		inner: output,
 		spent: Duration::ZERO,
 	};
-	let ran = run_command(cli, environment, &mut timed, &mut timings);
+	let mut printer = Printer::new(&mut timed, environment.on_terminal());
+	let ran = run_command(cli, environment, &mut printer, &mut timings);
 	if let Err(error) = &ran
 		&& found_no_device(error)
 	{
@@ -3123,13 +3130,13 @@ pub fn run_timed<E: Environment>(
 	Ok(timings)
 }
 
-/// A line for the terminal, with the characters that it would hide or act on, but line
+/// A text for the terminal, with the characters that it would hide or act on, but line
 /// breaks, written as escapes: a carriage return as `\r`, an escape as `\u{1b}`, and the
 /// invisible ones that hide or reorder text, as a zero-width space or a right-to-left
 /// override. So an argument that a script read on Windows, ending in a carriage return,
 /// shows it, and a name or path that another device wrote cannot change what the terminal
-/// shows in an error, a note or a question. What commands print on standard output is left
-/// as it is, for other programs to read.
+/// shows in an error, a note or a question. What commands print on standard output shows
+/// them by a rule of its own, and only on a terminal.
 #[must_use]
 pub fn printable(line: &str) -> std::borrow::Cow<'_, str> {
 	fn hidden(c: char) -> bool {
@@ -3241,7 +3248,7 @@ fn without_library<E: Environment>(
 fn run_command<E: Environment>(
 	cli: &Cli,
 	environment: &mut E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 	timings: &mut Timings,
 ) -> Result<(), CliError> {
 	// As the replicas it opens record it, beside the other programs.
@@ -3601,7 +3608,7 @@ fn library_command<E: Environment>(
 	folder: &Path,
 	environment: &mut E,
 	timings: &mut Timings,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {
@@ -3716,7 +3723,7 @@ fn tree_command<E: Environment>(
 	folder: &Path,
 	environment: &mut E,
 	timings: &mut Timings,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {
@@ -5908,7 +5915,7 @@ fn show_command<E: Environment>(
 	(reference, on, as_of): (&str, Option<Day>, Option<Moment>),
 	(unified, colors, json): (Option<usize>, bool, bool),
 	environment: &E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let (space, entity) = library.locate_or_deleted(reference)?;
 	let context = unified.unwrap_or(nibkeep_node::DIFF_CONTEXT);
@@ -5922,23 +5929,23 @@ fn show_command<E: Environment>(
 			output,
 		);
 	};
-	let mut shown = Vec::new();
 	let what = (reference, on, as_of);
-	show_entity(
-		library,
-		(space, entity),
-		what,
-		json,
-		environment,
-		&mut shown,
-	)?;
 	if json {
+		let mut shown = Vec::new();
+		show_entity(
+			library,
+			(space, entity),
+			what,
+			json,
+			environment,
+			&mut shown,
+		)?;
 		let mut value: serde_json::Value = serde_json::from_slice(&shown)
 			.map_err(|error| CliError::Io(io::Error::other(error)))?;
 		value["diff"] = trees::diff_json(&diff);
 		return output::print_json(&value, output);
 	}
-	output.write_all(&shown)?;
+	show_entity(library, (space, entity), what, json, environment, output)?;
 	writeln!(output)?;
 	trees::diff_text(&diff, colors, output)
 }
@@ -5988,7 +5995,7 @@ fn reading_command<E: Environment>(
 	cli: &Cli,
 	library_folder: &Path,
 	environment: &E,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	let json = cli.json;
 	match &cli.command {
@@ -10074,6 +10081,7 @@ fn join_space_command<E: Environment>(
 				) {
 					Ok(()) => true,
 					Err(error) => {
+						let name = in_row(name);
 						environment.note(&format!("could not link you to {name}: {error}"));
 						false
 					}

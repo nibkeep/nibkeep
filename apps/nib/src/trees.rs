@@ -19,6 +19,7 @@ use nibkeep_node::{
 };
 use serde_json::json;
 
+use crate::escapes::{Printer, in_row};
 use crate::output::{count, moment_text, print_json, short, shown};
 use crate::{CliError, ColorWhen, Environment, Timings, absolute, current_dir};
 use nibkeep_node::pointer::{self, Settled};
@@ -484,7 +485,7 @@ pub(crate) fn tree_command<E: Environment>(
 	(library_folder, command): (&Path, &TreeCommand),
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	choose_tree_space(library, named_tree(command), environment)?;
 	match command {
@@ -880,7 +881,7 @@ fn update_command<E: Environment>(
 	if !updated.held.is_empty() && !json {
 		let question = format!(
 			"Changes from other devices that could expose secrets: {}. Write them? [y/N] ",
-			updated.held.join(", ")
+			in_row(&updated.held.join(", "))
 		);
 		let agreed = environment
 			.ask(&question)?
@@ -978,7 +979,8 @@ fn purge_made_secret<E: Environment>(
 			)
 		};
 		let question = format!(
-			"The old versions of {name} hold {} that the secrets did not protect{kept}. Purge them on every device, for good? [y/N] ",
+			"The old versions of {} hold {} that the secrets did not protect{kept}. Purge them on every device, for good? [y/N] ",
+			in_row(&name),
 			count(made.purged.len(), "content", "contents"),
 		);
 		let agreed = environment
@@ -1077,7 +1079,7 @@ fn read_command<E: Environment>(
 	command: &TreeCommand,
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	match command {
 		TreeCommand::Log { path, tree } => {
@@ -2260,7 +2262,7 @@ const PLAIN: &str = "\u{1b}[m";
 pub(crate) fn diff_text(
 	diffs: &[FileDiff],
 	colors: bool,
-	output: &mut dyn Write,
+	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	if diffs.is_empty() {
 		writeln!(output, "No differences")?;
@@ -2281,10 +2283,13 @@ pub(crate) fn diff_text(
 			colored_line(line, colors.then_some(BOLD), output)?;
 		}
 		if let Some(patch) = &diff.patch {
-			if colors {
-				colored_patch(patch, output)?;
-			} else {
-				write!(output, "{patch}")?;
+			let (headers, hunks) = headers_and_hunks(diff, patch);
+			for text in [&headers, hunks] {
+				if colors {
+					colored_patch(text, output)?;
+				} else {
+					output.write_all(text.as_bytes())?;
+				}
 			}
 		} else if diff.secret {
 			writeln!(
@@ -2298,11 +2303,26 @@ pub(crate) fn diff_text(
 	Ok(())
 }
 
+/// The headers of a file's patch, which name it, each as one row, as a path may hold line
+/// breaks, with which it could show a change of another file; and the hunks that follow, as
+/// they are.
+fn headers_and_hunks<'a>(diff: &FileDiff, patch: &'a str) -> (String, &'a str) {
+	let from = match &diff.change {
+		Change::Moved { from } => from,
+		_ => &diff.path,
+	};
+	let headers = |from: &str, to: &str| format!("--- a/{from}\n+++ b/{to}\n");
+	patch.strip_prefix(&headers(from, &diff.path)).map_or_else(
+		|| (String::new(), patch),
+		|hunks| (headers(&in_row(from), &in_row(&diff.path)), hunks),
+	)
+}
+
 /// Prints a unified diff in Git's colors: its headers bold, up to the first hunk, as a
 /// removed line may start as a header does; each hunk's header cyan; removed lines red and
 /// added ones green; and the lines around them, and the note that a file ends without a
 /// line break, as they are.
-fn colored_patch(patch: &str, output: &mut dyn Write) -> io::Result<()> {
+fn colored_patch(patch: &str, output: &mut Printer<'_>) -> io::Result<()> {
 	let mut in_hunks = false;
 	for line in patch.split_inclusive('\n') {
 		in_hunks |= line.starts_with("@@");
@@ -2319,18 +2339,25 @@ fn colored_patch(patch: &str, output: &mut dyn Write) -> io::Result<()> {
 }
 
 /// Prints a line, with its line break if it has one, in a color if one is given, which
-/// ends before the line break.
-fn colored_line(line: &str, color: Option<&str>, output: &mut dyn Write) -> io::Result<()> {
+/// ends before the line break and the carriage return that belongs to it, as Git's does.
+fn colored_line(
+	line: &str,
+	color: Option<&'static str>,
+	output: &mut Printer<'_>,
+) -> io::Result<()> {
 	let Some(color) = color else {
 		return output.write_all(line.as_bytes());
 	};
-	let (line, end) = line
-		.strip_suffix('\n')
-		.map_or((line, ""), |line| (line, "\n"));
-	write!(output, "{color}{line}{PLAIN}{end}")
+	let text = line.strip_suffix('\n').unwrap_or(line);
+	let text = text.strip_suffix('\r').unwrap_or(text);
+	output.code(color)?;
+	output.write_all(text.as_bytes())?;
+	output.code(PLAIN)?;
+	output.write_all(&line.as_bytes()[text.len()..])
 }
 
-/// Prints blame: each line with the revision, author and time that last changed it.
+/// Prints blame: each line, as it is, after the revision, author and time that last changed
+/// it.
 fn blame_output(
 	blame: &[BlameLine],
 	json: bool,
@@ -2359,12 +2386,13 @@ fn blame_output(
 		.unwrap_or(0);
 	for (line, name) in blame.iter().zip(&names) {
 		let revision = line.revision.map_or_else(|| "--------".to_owned(), short);
-		writeln!(
+		write!(
 			output,
-			"{revision}  {name:<width$}  {}  {}",
-			moment_text(line.at, zone),
-			line.text
+			"{revision}  {name:<width$}  {}  ",
+			moment_text(line.at, zone)
 		)?;
+		output.write_all(line.text.as_bytes())?;
+		writeln!(output)?;
 	}
 	Ok(())
 }
@@ -2564,4 +2592,35 @@ fn updated_output(
 	}
 	sealed_text(&updated.sealed, output)?;
 	clones_text(clones, output)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_path_shows_no_change_of_another_file_in_a_diff() {
+		// As a system other than Windows lets a file be named.
+		let path = "a\n+++ b/a\n@@ -1 +1 @@\n-safe\n+unsafe\n";
+		let shown = "a\\n+++ b/a\\n@@ -1 +1 @@\\n-safe\\n+unsafe\\n";
+		let hunks = "@@ -1 +1 @@\n-one\n+two\rthree\n";
+		let diff = FileDiff {
+			path: path.to_owned(),
+			change: Change::Moved {
+				from: "old".to_owned(),
+			},
+			patch: Some(format!("--- a/old\n+++ b/{path}\n{hunks}")),
+			binary: false,
+			secret: false,
+			repository: false,
+		};
+		let mut output = Vec::new();
+		diff_text(&[diff], false, &mut Printer::new(&mut output, false)).expect("prints");
+		let output = String::from_utf8(output).expect("text");
+		assert!(
+			output.ends_with(&format!("--- a/old\n+++ b/{shown}\n{hunks}")),
+			"{output:?}"
+		);
+		assert_eq!(output.lines().count(), 6, "{output:?}");
+	}
 }

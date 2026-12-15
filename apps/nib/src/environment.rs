@@ -122,6 +122,12 @@ pub trait Environment {
 		false
 	}
 
+	/// Whether what a command prints goes to a terminal, where the characters that the
+	/// terminal would act on show as escapes: no, unless the environment says so.
+	fn on_terminal(&self) -> bool {
+		false
+	}
+
 	/// Whether what a command prints goes to a terminal that shows colors, so that a diff
 	/// is colored as Git colors it: no, unless the environment says so.
 	fn colors(&self) -> bool {
@@ -411,9 +417,13 @@ impl Environment for System {
 		io::stdin().is_terminal() && io::stderr().is_terminal()
 	}
 
+	fn on_terminal(&self) -> bool {
+		io::stdout().is_terminal()
+	}
+
 	fn colors(&self) -> bool {
 		// Not where NO_COLOR asks for none (https://no-color.org), nor on a dumb terminal.
-		io::stdout().is_terminal()
+		self.on_terminal()
 			&& !anstyle_query::no_color()
 			&& anstyle_query::term_supports_color()
 			&& takes_escapes()

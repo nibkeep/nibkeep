@@ -183,11 +183,15 @@ fn key_command<E: Environment>(
 			output,
 		);
 	}
+	writeln!(output, "Made an author's key in {}.", file.display())?;
 	writeln!(
 		output,
-		"Made an author's key in {}.\nThe ID of its public half, which people see as the author of your packages: {}\nKeep the file to yourself: whoever has it can sign as you.",
-		file.display(),
+		"The ID of its public half, which people see as the author of your packages: {}",
 		author.id().to_text()
+	)?;
+	writeln!(
+		output,
+		"Keep the file to yourself: whoever has it can sign as you."
 	)?;
 	Ok(())
 }
