@@ -987,18 +987,24 @@ fn a_record_key_of_a_purged_statement_is_taken_no_more() {
 }
 
 #[test]
-fn the_endpoint_key_is_made_once_readable_by_its_owner_alone() {
+fn the_endpoint_key_and_the_database_are_made_readable_by_their_owner_alone() {
 	let folder = folder("mailbox endpoint key");
 	let secret = mailbox::endpoint_secret(&folder).expect("makes it");
 	assert_eq!(mailbox::endpoint_secret(&folder).expect("reads it"), secret);
+	drop(mailbox::MailboxStore::open(&folder, Settings::default()).expect("opens"));
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt as _;
-		let mode = std::fs::metadata(folder.join(mailbox::ENDPOINT_KEY))
-			.expect("the file")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o777, 0o600);
+		let mode = |name: &str| {
+			std::fs::metadata(folder.join(name))
+				.expect("the file")
+				.permissions()
+				.mode()
+				& 0o777
+		};
+		assert_eq!(mode(mailbox::ENDPOINT_KEY), 0o600);
+		assert_eq!(mode(mailbox::DATABASE), 0o600);
+		assert_eq!(mode(mailbox::BLOBS), 0o700);
 	}
 }
 

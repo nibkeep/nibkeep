@@ -199,7 +199,14 @@ impl MailboxStore {
 	) -> Result<Self, MailboxError> {
 		private_folder(folder)?;
 		private_folder(&folder.join(BLOBS))?;
-		let mut db = Connection::open(folder.join(DATABASE))?;
+		// Readable by its owner alone, as SQLite gives its journal the database's permissions.
+		let path = folder.join(DATABASE);
+		let mut options = fs::OpenOptions::new();
+		options.append(true).create(true);
+		#[cfg(unix)]
+		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+		drop(options.open(&path)?);
+		let mut db = Connection::open(path)?;
 		db.busy_timeout(BUSY_TIMEOUT)?;
 		let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
 		db.pragma_update(None, "synchronous", "NORMAL")?;
@@ -654,7 +661,7 @@ fn recount(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<()> {
 	Ok(())
 }
 
-/// The mailboxes' totals of what they hold, by mailbox, as [`recount`] counts them: for
+/// The mailboxes' totals of what they hold, by mailbox, as a count anew gives them: for
 /// tests that check the running count.
 #[cfg(feature = "testing")]
 impl MailboxStore {
