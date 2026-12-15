@@ -10,7 +10,8 @@
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS base
 
 # The relay, which holds no keys. Its volume keeps the certificate from Let's Encrypt, with
-# NIBKEEP_RELAY_ACME_CACHE=/data, or holds a certificate's files and a list of devices.
+# NIBKEEP_RELAY_ACME_CACHE=/data, or holds a certificate's files and a list of devices; and
+# the mailboxes, with NIBKEEP_RELAY_MAILBOXES=/data/mailboxes.
 FROM base AS nibrelay
 ARG TARGETARCH
 COPY --chmod=0755 target/image/${TARGETARCH}/nibrelay /usr/local/bin/
@@ -22,12 +23,12 @@ LABEL org.opencontainers.image.title="nibrelay" \
 	org.opencontainers.image.source="https://github.com/nibkeep/nibkeep" \
 	org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-# HTTPS, HTTP, and QUIC address discovery. The user 65532 binds ports 443 and 80 where the
-# container's network lets every user bind them, as Docker's does; Podman's needs
-# --sysctl net.ipv4.ip_unprivileged_port_start=80.
+# HTTPS, HTTP, QUIC address discovery, and the mailboxes. The user 65532 binds ports 443 and
+# 80 where the container's network lets every user bind them, as Docker's does; Podman's
+# needs --sysctl net.ipv4.ip_unprivileged_port_start=80.
 ENV HOME=/data
 VOLUME /data
-EXPOSE 443/tcp 80/tcp 7842/udp
+EXPOSE 443/tcp 80/tcp 7842/udp 53340/udp
 USER 65532:65532
 WORKDIR /data
 ENTRYPOINT ["nibrelay"]

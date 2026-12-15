@@ -1,5 +1,6 @@
 # Runs nibrelay, NibKeep's relay, on a server that has a public address and a DNS name: it
-# forwards connections between devices that cannot reach each other, and holds no keys.
+# forwards connections between devices that cannot reach each other, keeps mailboxes if its
+# settings turn them on, and holds no keys.
 # /etc/nibkeep/relay.conf holds its settings. systemctl enable --now nibrelay starts it. See
 # the page "Running a relay" of the documentation.
 
@@ -15,7 +16,7 @@ ExecStart=/usr/local/bin/nibrelay
 # NIBKEEP_RELAY_HOST and the others, as nibrelay.conf.example shows.
 EnvironmentFile=/etc/nibkeep/relay.conf
 # A user of its own. Its state folder, /var/lib/nibrelay, keeps the certificate from Let's
-# Encrypt and the account there, where nobody else may read them.
+# Encrypt and the account there, and the mailboxes, where nobody else may read them.
 User=nibrelay
 Group=nibrelay
 StateDirectory=nibrelay
@@ -27,7 +28,8 @@ Restart=on-failure
 RestartSec=10s
 RestartPreventExitStatus=2
 TimeoutStopSec=30s
-# Each device connected to the relay holds an open file.
+# Each device connected to the relay holds an open file, and each blob that goes to a
+# mailbox one more.
 LimitNOFILE=65536
 # HTTPS and HTTP take ports 443 and 80, below 1024, which only this capability binds; it has
 # no other.
