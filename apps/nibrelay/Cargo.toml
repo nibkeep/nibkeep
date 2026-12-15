@@ -17,6 +17,13 @@ path = "src/main.rs"
 
 [dependencies]
 nibkeep-relay = { workspace = true }
+# The mailboxes: their endpoint, their protocol, and their links.
+nibkeep-base = { workspace = true }
+nibkeep-crypto = { workspace = true }
+nibkeep-net = { workspace = true }
+nibkeep-sync = { workspace = true }
+nibkeep-time = { workspace = true }
+getrandom = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "signal"] }
 # What iroh's relay server tells, as plain lines: its warnings and errors, and what its ACME
@@ -27,6 +34,9 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 nibkeep-relay = { workspace = true, features = ["testing"] }
 nibkeep-tls = { workspace = true }
+# Devices that sync through the mailboxes.
+nibkeep-log = { workspace = true }
+nibkeep-testkit = { workspace = true }
 # Endpoints that reach each other through the relay.
 iroh = { workspace = true }
 iroh-relay = { workspace = true }

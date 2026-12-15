@@ -175,3 +175,57 @@ async fn a_listed_relay_does_not_start_without_a_list_that_reads() {
 		"{wrong:?}"
 	);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_relay_also_forwards_for_the_endpoints_its_mailboxes_admit() {
+	use nibkeep_base::MailboxId;
+	use nibkeep_crypto::Ed25519SigningKey;
+	use nibkeep_relay::forward::Admits;
+	use nibkeep_relay::mailbox::Settings;
+	use nibkeep_relay::testing::{TestClock, mailboxes};
+	use nibkeep_sync::mailbox::{Caller, Mailboxes as _, Token};
+	use nibkeep_testkit::{TestRng, millis_at};
+
+	let folder = folder("access-mailboxes");
+	let list = folder.join("endpoints");
+	write_list(&list, &[]);
+	let clock = TestClock::at(millis_at("2027-01-15", 12, 0));
+	let mut store =
+		mailboxes(&folder.join("mailboxes"), Settings::default(), &clock).expect("opens");
+	// A replica that proved its key by a hello to the mailbox it opened, and a guest that
+	// presented a pass.
+	let mut rng = TestRng::new("access mailboxes");
+	let (replica, guest, stranger) = (new_key(), new_key(), new_key());
+	let caller = Caller {
+		mailbox: MailboxId::from_random_bytes(rng.bytes()),
+		key: rng.signing_key().short_key(),
+		endpoint: *replica.public().as_bytes(),
+	};
+	let relay_key = Ed25519SigningKey::from_bytes(&rng.bytes());
+	let token = Token::sign(&relay_key, caller.mailbox, 1 << 30, clock.now() + 1);
+	assert!(store.open(&token, &caller).expect("opens"));
+	store.welcome(&caller).expect("welcomes");
+	let pass = store.guest_pass(&caller).expect("asks").expect("a pass");
+	store
+		.present(&pass.pass, guest.public().as_bytes())
+		.expect("presents")
+		.expect("works");
+	let mut settings = testing::settings(&folder, Access::Listed(list)).expect("settings");
+	let admitting = store.clone();
+	settings.admits = Some(Admits::new(move |endpoint| {
+		admitting.forwards(endpoint.as_bytes()).unwrap_or(false)
+	}));
+	let (events, _) = events();
+	let relay = Local::start(settings, events).await.expect("a relay");
+	for key in [replica, guest] {
+		let admitted = endpoint(&relay, key).await;
+		assert_eq!(home_relay(&admitted).await, Ok(()));
+		admitted.close().await;
+	}
+	let refused = endpoint(&relay, stranger).await;
+	assert_eq!(
+		home_relay(&refused).await,
+		Err("not listed on this relay".to_owned())
+	);
+	refused.close().await;
+}

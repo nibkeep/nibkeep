@@ -6,7 +6,10 @@ use nibkeep_base::cbor::{FromCbor, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 
-use super::{MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OWNERS, MOST_WAIT_DAYS, Token};
+use super::{
+	MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS,
+	MOST_WAIT_DAYS, Token,
+};
 use crate::message::{end_message, kind_and_items, message, protocol, reason_of, wrong_form};
 use crate::{Reason, SyncError, Transport};
 
@@ -291,7 +294,7 @@ impl MailboxState {
 		)?;
 		let orders = sorted_by(
 			orders,
-			usize::MAX,
+			MOST_ORDERS,
 			"orders",
 			|value| {
 				let Value::Array(items) = value else {
@@ -309,7 +312,7 @@ impl MailboxState {
 						Value::Null => None,
 						due => Some(number(due)?),
 					},
-					objections: sorted(objections, 0, usize::MAX, "objections", key)?,
+					objections: sorted(objections, 0, MOST_OBJECTIONS, "objections", key)?,
 				})
 			},
 			|order| order.number,
@@ -735,7 +738,7 @@ mod tests {
 		let mut repeated = keys(2);
 		repeated.push(repeated[1]);
 		assert!(Request::decode(&owners(repeated)).is_err(), "repeated");
-		// An access list of 1,024 keys at most, which may be empty.
+		// An access list of 256 keys at most, which may be empty.
 		let list = |count: usize| {
 			let keys: Vec<KeyId> = (0..count)
 				.map(|n| {
@@ -747,8 +750,8 @@ mod tests {
 			message(21, vec![log().to_cbor(), first.to_cbor(), keys.to_cbor()])
 		};
 		assert!(Request::decode(&list(0)).is_ok());
-		assert!(Request::decode(&list(1024)).is_ok());
-		assert!(Request::decode(&list(1025)).is_err());
+		assert!(Request::decode(&list(256)).is_ok());
+		assert!(Request::decode(&list(257)).is_err());
 		// 256 logs in a sync at most.
 		let logs = |count: u16| {
 			let logs: Vec<SpaceId> = (0..count)
@@ -802,6 +805,84 @@ mod tests {
 		assert!(
 			Request::decode(&raw(Value::Array(vec![5_u8.to_cbor(), log().to_cbor()]))).is_err()
 		);
+	}
+
+	/// The `n`th of many distinct 32 bytes, in order.
+	fn nth(n: usize, salt: u8) -> [u8; 32] {
+		let mut bytes = [salt; 32];
+		bytes[..4].copy_from_slice(&u32::try_from(n).expect("small").to_be_bytes());
+		bytes
+	}
+
+	#[test]
+	fn a_state_at_every_limit_fits_in_a_message() {
+		use crate::MAX_MESSAGE_LEN;
+		use crate::mailbox::{
+			AddedKey, LogState, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS,
+			MOST_ORDERS, MOST_OWNERS, MailboxState, Order, OrderState,
+		};
+		let key = |n: usize, salt: u8| KeyId::from_bytes(nth(n, salt));
+		let logs = (0..MOST_LOGS)
+			.map(|n| LogState {
+				log: SpaceId::from_bytes(nth(n, 0)[..16].try_into().expect("16 bytes")),
+				first: ChangeId::from_hash(Hash::of(&nth(n, 1))),
+				list: (0..MOST_LISTED).map(|n| key(n, 2)).collect(),
+				// Each owner device and each listed replica adds one key at most.
+				added: (0..MOST_LISTED + MOST_OWNERS)
+					.map(|n| AddedKey {
+						key: key(n, 3),
+						by: key(n, 4),
+					})
+					.collect(),
+			})
+			.collect();
+		let orders = (0..MOST_ORDERS)
+			.map(|n| OrderState {
+				number: u64::MAX - (MOST_ORDERS - n) as u64,
+				// The largest order: hashes are longer than item IDs.
+				order: Order::Release {
+					log: SpaceId::from_bytes([9; 16]),
+					blobs: (0..MOST_IN_ORDER)
+						.map(|n| Hash::of(&nth(n, 5)))
+						.collect::<std::collections::BTreeSet<_>>()
+						.into_iter()
+						.collect(),
+				},
+				by: key(n, 6),
+				made: u64::MAX,
+				due: Some(u64::MAX),
+				objections: (0..MOST_OBJECTIONS).map(|n| key(n, 7)).collect(),
+			})
+			.collect();
+		let state = MailboxState {
+			storage: u64::MAX,
+			used: u64::MAX,
+			wait: u32::MAX,
+			upload: u64::MAX,
+			uploaded: u64::MAX,
+			owners: (0..MOST_OWNERS).map(|n| key(n, 8)).collect(),
+			logs,
+			orders,
+		};
+		let encoded = Answer::State(Box::new(state.clone())).encode();
+		assert!(
+			encoded.len() < MAX_MESSAGE_LEN,
+			"{} bytes, over {MAX_MESSAGE_LEN}",
+			encoded.len()
+		);
+		assert_eq!(
+			Answer::decode(&encoded).ok(),
+			Some(Answer::State(Box::new(state.clone())))
+		);
+		// One order more, or one objection more, breaks the protocol.
+		let mut more = state.clone();
+		let mut extra = more.orders[0].clone();
+		extra.number = u64::MAX;
+		more.orders.push(extra);
+		assert!(Answer::decode(&Answer::State(Box::new(more)).encode()).is_err());
+		let mut more = state;
+		more.orders[0].objections.push(key(MOST_OBJECTIONS, 7));
+		assert!(Answer::decode(&Answer::State(Box::new(more)).encode()).is_err());
 	}
 
 	#[test]

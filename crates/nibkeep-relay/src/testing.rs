@@ -1,5 +1,7 @@
 //! A relay for tests, of this crate and of others: on 127.0.0.1, at free ports, with a
-//! certificate for `localhost` that it makes itself, which a test's endpoints trust.
+//! certificate for `localhost` that it makes itself, which a test's endpoints trust. And a
+//! relay's mailboxes in a folder, on a clock that the test sets ([`TestClock`],
+//! [`mailboxes`]).
 //!
 //! ```no_run
 //! # async fn example(folder: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -18,6 +20,8 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iroh_base::RelayUrl;
@@ -28,6 +32,71 @@ use rustls::pki_types::pem::PemObject as _;
 use crate::forward::{
 	Access, Certificate, CertificateError, Error, Events, Ports, Relay, Settings,
 };
+use crate::mailbox::{self, Clock, MailboxError, MailboxStore};
+
+/// A relay's clock that a test sets, in milliseconds since 1970. Clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct TestClock(Arc<AtomicU64>);
+
+impl TestClock {
+	/// A clock at `now`.
+	#[must_use]
+	pub fn at(now: u64) -> Self {
+		Self(Arc::new(AtomicU64::new(now)))
+	}
+
+	/// The time now.
+	#[must_use]
+	pub fn now(&self) -> u64 {
+		self.0.load(Ordering::SeqCst)
+	}
+
+	/// Sets the time.
+	pub fn set(&self, now: u64) {
+		self.0.store(now, Ordering::SeqCst);
+	}
+
+	/// Moves the time on by `millis`.
+	pub fn advance(&self, millis: u64) {
+		self.0.fetch_add(millis, Ordering::SeqCst);
+	}
+
+	/// The clock, as [`MailboxStore`] takes one.
+	#[must_use]
+	pub fn clock(&self) -> Clock {
+		let time = self.0.clone();
+		Arc::new(move || time.load(Ordering::SeqCst))
+	}
+}
+
+/// A relay's mailboxes in `folder`, as [`MailboxStore::open`] keeps them, on `clock`. Opened
+/// again on the same folder, they hold what they held.
+///
+/// ```no_run
+/// # fn example(folder: &std::path::Path) -> Result<(), nibkeep_relay::mailbox::MailboxError> {
+/// use nibkeep_relay::mailbox::Settings;
+/// use nibkeep_relay::testing::{TestClock, mailboxes};
+///
+/// let clock = TestClock::at(1_800_000_000_000);
+/// let store = mailboxes(folder, Settings::default(), &clock)?;
+/// // `store` answers connections as `nibkeep_sync::mailbox::Mailboxes`, behind
+/// // `nibkeep_net::MailboxServer` or `nibkeep_sync::mailbox::respond_mailbox`.
+/// clock.advance(31 * 86_400_000);
+/// store.tick(clock.now())?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// As [`MailboxStore::open`].
+pub fn mailboxes(
+	folder: &Path,
+	settings: mailbox::Settings,
+	clock: &TestClock,
+) -> Result<MailboxStore, MailboxError> {
+	MailboxStore::open_with_clock(folder, settings, clock.clock())
+}
 
 /// The settings of a relay for tests: at `localhost`, on 127.0.0.1, at free ports, with a
 /// new certificate for `localhost`, which it writes into `folder` as `relay.pem` and

@@ -3,7 +3,9 @@
 mod access;
 mod acme;
 mod certificate;
+mod conformance;
 mod forward;
+mod mailbox;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

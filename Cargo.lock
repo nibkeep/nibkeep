@@ -3643,11 +3643,19 @@ dependencies = [
 name = "nibkeep-relay"
 version = "0.3.0"
 dependencies = [
+ "getrandom 0.4.3",
  "iroh",
  "iroh-base",
  "iroh-relay",
+ "nibkeep-base",
+ "nibkeep-crypto",
+ "nibkeep-log",
+ "nibkeep-sync",
+ "nibkeep-testkit",
+ "nibkeep-time",
  "nibkeep-tls",
  "rcgen",
+ "rusqlite",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
@@ -3659,9 +3667,17 @@ name = "nibkeep-relay-cli"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.3",
  "iroh",
  "iroh-relay",
+ "nibkeep-base",
+ "nibkeep-crypto",
+ "nibkeep-log",
+ "nibkeep-net",
  "nibkeep-relay",
+ "nibkeep-sync",
+ "nibkeep-testkit",
+ "nibkeep-time",
  "nibkeep-tls",
  "rustls",
  "tokio",

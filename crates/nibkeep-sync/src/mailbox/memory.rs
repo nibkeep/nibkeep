@@ -11,8 +11,9 @@ use nibkeep_log::{
 };
 
 use super::{
-	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_PASSES, MailboxOffer,
-	MailboxState, Mailboxes, Order, OrderState, PASS_LIFETIME, Refusal, Token,
+	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_OBJECTIONS,
+	MOST_ORDERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, OrderState,
+	PASS_LIFETIME, Refusal, Token,
 };
 use crate::{BlobBytes, Holding, item_id};
 
@@ -527,10 +528,16 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		key: KeyId,
 	) -> Result<Decided<()>, MemoryError> {
-		self.lock()
-			.log(caller, log)?
-			.added
-			.insert(caller.key.id(), key);
+		let mut inner = self.lock();
+		let by = caller.key.id();
+		let owner = inner.mailbox(caller.mailbox)?.owners.contains(&by);
+		let held = inner.log(caller, log)?;
+		// A key that another added adds none: so a log has one added key for each owner device
+		// and each key on its list at most.
+		if !owner && !held.list.contains(&by) {
+			return Ok(Err(Refusal::NotAllowed));
+		}
+		held.added.insert(by, key);
 		Ok(Ok(()))
 	}
 
@@ -566,7 +573,7 @@ impl Mailboxes for MemoryMailboxes {
 			Order::RemoveLog { log } => mailbox.logs.contains_key(log),
 			Order::Close => true,
 		};
-		if !holds {
+		if !holds || mailbox.orders.len() >= MOST_ORDERS {
 			return Ok(Ok(None));
 		}
 		let number = mailbox.next_order;
@@ -600,7 +607,9 @@ impl Mailboxes for MemoryMailboxes {
 
 	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MemoryError> {
 		if let Some(ordered) = self.lock().mailbox(caller.mailbox)?.orders.get_mut(&number) {
-			ordered.objections.insert(caller.key.id());
+			if ordered.objections.len() < MOST_OBJECTIONS {
+				ordered.objections.insert(caller.key.id());
+			}
 			ordered.due = None;
 		}
 		Ok(Ok(()))

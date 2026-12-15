@@ -1,0 +1,1209 @@
+//! The mailboxes as `nibkeep/mailbox/1` reads and changes them: [`Mailboxes`] for
+//! [`MailboxStore`], with the rules of section 5 of the specification.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
+
+use nibkeep_base::cbor::{self, FromCbor, ToCbor as _, Value};
+use nibkeep_base::{ChangeId, Hash, SpaceId, StatementId};
+use nibkeep_crypto::KeyId;
+use nibkeep_log::{
+	AccountPage, HeaderLog, HeaderStore as _, HeaderVerdict, Parcel, PayloadFate, Uploader,
+	WrappedBlobKey, WrappedChangeKey, WrappedKey,
+};
+use nibkeep_sync::mailbox::{
+	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_PASSES, MailboxOffer,
+	MailboxState, Mailboxes, Order, PASS_LIFETIME, Refusal, Token,
+};
+use nibkeep_sync::{BlobBytes, Holding, item_id};
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use super::headers::{SqlHeaderStore, bytes, decoded};
+use super::{
+	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, add_used, hidden, hidden_all,
+	key_id, log_row, orders, owners, space_id,
+};
+
+/// The item ID of a change, complete or not.
+pub(super) fn change_item(id: ChangeId, complete: bool) -> [u8; 32] {
+	item_id(&Holding::Change {
+		id,
+		millis: 0,
+		depth: 0,
+		complete,
+	})
+}
+
+/// The wait time of a mailbox, in days: the one an owner device set, or the relay's.
+pub(super) fn wait_days(db: &Connection, mailbox: &[u8], relay: u32) -> rusqlite::Result<u32> {
+	let set: Option<Option<u32>> = db
+		.prepare_cached("SELECT wait FROM mailboxes WHERE mailbox = ?1")?
+		.query_row([mailbox], |row| row.get(0))
+		.optional()?;
+	Ok(set.flatten().unwrap_or(relay))
+}
+
+/// Who pays for what `caller` uploads to a log: itself, if it is an owner device or on the
+/// log's list; else the listed replica that added its key.
+pub(super) fn payer(
+	db: &Connection,
+	mailbox: &[u8],
+	log: i64,
+	caller: KeyId,
+) -> rusqlite::Result<KeyId> {
+	let key = caller.as_bytes();
+	let own: bool = db
+		.prepare_cached(
+			"SELECT EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?3)
+			OR EXISTS (SELECT 1 FROM listed WHERE log = ?2 AND key = ?3)",
+		)?
+		.query_row(params![mailbox, log, key], |row| row.get(0))?;
+	if own {
+		return Ok(caller);
+	}
+	let by: Option<Vec<u8>> = db
+		.prepare_cached("SELECT MIN(by) FROM added WHERE log = ?1 AND key = ?2")?
+		.query_row(params![log, key], |row| row.get(0))?;
+	by.map_or(Ok(caller), |by| key_id(&by))
+}
+
+/// Whose upload limit binds `caller` in a mailbox: its own, if it is an owner device or on a
+/// list; else that of the listed replica that added its key.
+fn mailbox_payer(db: &Connection, mailbox: &[u8], caller: KeyId) -> rusqlite::Result<KeyId> {
+	let key = caller.as_bytes();
+	let by: Option<Vec<u8>> = db
+		.prepare_cached(
+			"SELECT CASE WHEN EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?2)
+				OR EXISTS (SELECT 1 FROM listed AS d JOIN logs AS l ON l.id = d.log
+					WHERE l.mailbox = ?1 AND d.key = ?2)
+			THEN NULL ELSE (SELECT MIN(a.by) FROM added AS a JOIN logs AS l ON l.id = a.log
+				WHERE l.mailbox = ?1 AND a.key = ?2) END",
+		)?
+		.query_row(params![mailbox, key], |row| row.get(0))?;
+	by.map_or(Ok(caller), |by| key_id(&by))
+}
+
+/// What `key` uploaded to a mailbox today, by the day of `now` in UTC.
+pub(super) fn uploaded(
+	db: &Connection,
+	mailbox: &[u8],
+	key: KeyId,
+	now: u64,
+) -> rusqlite::Result<u64> {
+	let row: Option<(u64, u64)> = db
+		.prepare_cached("SELECT day, bytes FROM uploads WHERE mailbox = ?1 AND key = ?2")?
+		.query_row(params![mailbox, key.as_bytes()], |row| {
+			Ok((row.get(0)?, row.get(1)?))
+		})
+		.optional()?;
+	Ok(match row {
+		Some((day, bytes)) if day == now / DAY => bytes,
+		_ => 0,
+	})
+}
+
+/// Whether `key` may upload `bytes` more to a mailbox today.
+fn may_upload(
+	db: &Connection,
+	mailbox: &[u8],
+	key: KeyId,
+	bytes: u64,
+	(limit, now): (u64, u64),
+) -> rusqlite::Result<bool> {
+	Ok(uploaded(db, mailbox, key, now)?.saturating_add(bytes) <= limit)
+}
+
+/// Counts `bytes` that `key` uploaded to a mailbox.
+pub(super) fn count_upload(
+	db: &Connection,
+	mailbox: &[u8],
+	key: KeyId,
+	bytes: u64,
+	now: u64,
+) -> rusqlite::Result<()> {
+	if bytes == 0 {
+		return Ok(());
+	}
+	let total = uploaded(db, mailbox, key, now)?.saturating_add(bytes);
+	db.prepare_cached(
+		"INSERT OR REPLACE INTO uploads (mailbox, key, day, bytes) VALUES (?1, ?2, ?3, ?4)",
+	)?
+	.execute(params![mailbox, key.as_bytes(), now / DAY, total])?;
+	Ok(())
+}
+
+fn size(bytes: &[u8]) -> u64 {
+	bytes.len() as u64
+}
+
+fn signed(bytes: u64) -> i64 {
+	i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+/// The encoding of an order, as `[24]` carries it.
+pub(super) fn encode_order(order: &Order) -> Vec<u8> {
+	let value = match order {
+		Order::Purge { log, change } => vec![1_u8.to_cbor(), log.to_cbor(), change.to_cbor()],
+		Order::BadItems { log, items } => vec![
+			2_u8.to_cbor(),
+			log.to_cbor(),
+			Value::Array(items.iter().map(|id| Value::Bytes(id.to_vec())).collect()),
+		],
+		Order::Release { log, blobs } => vec![3_u8.to_cbor(), log.to_cbor(), blobs.to_cbor()],
+		Order::RemoveLog { log } => vec![4_u8.to_cbor(), log.to_cbor()],
+		Order::Close => vec![5_u8.to_cbor()],
+	};
+	cbor::encode(&Value::Array(value))
+}
+
+/// An order from its encoding.
+pub(super) fn decode_order(bytes: &[u8]) -> rusqlite::Result<Order> {
+	fn read<T: FromCbor>(value: &Value) -> rusqlite::Result<T> {
+		T::from_cbor(value).map_err(|_| super::conversion("an order that does not read"))
+	}
+	let wrong = || super::conversion("an order that does not read");
+	let Ok(Value::Array(items)) = cbor::decode(bytes) else {
+		return Err(wrong());
+	};
+	let kind: u8 = items.first().map_or_else(|| Err(wrong()), read)?;
+	Ok(match (kind, items.as_slice()) {
+		(1, [_, log, change]) => Order::Purge {
+			log: read(log)?,
+			change: read(change)?,
+		},
+		(2, [_, log, Value::Array(ids)]) => Order::BadItems {
+			log: read(log)?,
+			items: ids
+				.iter()
+				.map(|id| match id {
+					Value::Bytes(id) => id.as_slice().try_into().map_err(|_| wrong()),
+					_ => Err(wrong()),
+				})
+				.collect::<rusqlite::Result<_>>()?,
+		},
+		(3, [_, log, blobs]) => Order::Release {
+			log: read(log)?,
+			blobs: read(blobs)?,
+		},
+		(4, [_, log]) => Order::RemoveLog { log: read(log)? },
+		(5, [_]) => Order::Close,
+		_ => return Err(wrong()),
+	})
+}
+
+/// Logs by their row, mailbox, space ID and first change.
+type Logs = Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)>;
+
+/// Drops, from every log, the changes that waited 30 days for their parents, with their
+/// payloads and keys; returns how many.
+pub(super) fn drop_expired(db: &Connection, now: u64) -> Result<usize, MailboxError> {
+	let Some(until) = now.checked_sub(nibkeep_log::MAX_WAIT_MILLIS) else {
+		return Ok(0);
+	};
+	let logs: Logs = {
+		let mut query = db.prepare(
+			"SELECT DISTINCT l.id, l.mailbox, l.log, l.first FROM waiting AS w
+			JOIN logs AS l ON l.id = w.log WHERE w.since <= ?1",
+		)?;
+		let rows = query.query_map([until], |row| {
+			Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+		})?;
+		rows.collect::<Result<_, _>>()?
+	};
+	let mut dropped = 0;
+	for (row, mailbox, log, first) in logs {
+		let mut header_log = HeaderLog::with_store(
+			space_id(&log)?,
+			decoded(&first)?,
+			MAX_DRIFT,
+			SqlHeaderStore::new(db, row),
+		);
+		let gone = header_log.drop_expired(now)?;
+		let mut delta = header_log.into_store().delta;
+		for id in &gone {
+			delta -= drop_keys(db, row, *id)?;
+		}
+		dropped += gone.len();
+		add_used(db, &mailbox, delta)?;
+	}
+	Ok(dropped)
+}
+
+/// Deletes the wrapped keys of a change; the bytes they took.
+pub(super) fn drop_keys(db: &Connection, log: i64, id: ChangeId) -> rusqlite::Result<i64> {
+	let id = bytes(&id);
+	let size: i64 = db
+		.prepare_cached(
+			"SELECT IFNULL(SUM(LENGTH(key)), 0) FROM change_keys WHERE log = ?1 AND change = ?2",
+		)?
+		.query_row(params![log, id], |row| row.get(0))?;
+	db.prepare_cached("DELETE FROM change_keys WHERE log = ?1 AND change = ?2")?
+		.execute(params![log, id])?;
+	Ok(size)
+}
+
+/// The changes of a log as it lists them: those that no order hides, each complete once the
+/// mailbox holds its sealed payload and a key from its author or an owner device.
+fn change_holdings(
+	db: &Connection,
+	mailbox: &[u8],
+	log: i64,
+	hides: &Hides,
+) -> rusqlite::Result<Vec<Holding>> {
+	let owners = owners(db, mailbox)?;
+	let with_payload: BTreeSet<Vec<u8>> = {
+		let mut query = db.prepare_cached("SELECT id FROM payloads WHERE log = ?1")?;
+		let ids = query.query_map([log], |row| row.get(0))?;
+		ids.collect::<rusqlite::Result<_>>()?
+	};
+	let mut keyed: HashMap<Vec<u8>, Vec<KeyId>> = HashMap::new();
+	{
+		let mut query = db.prepare_cached("SELECT change, by FROM change_keys WHERE log = ?1")?;
+		let rows = query.query_map([log], |row| {
+			Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+		})?;
+		for pair in rows {
+			let (change, by) = pair?;
+			keyed.entry(change).or_default().push(key_id(&by)?);
+		}
+	}
+	let mut holdings = Vec::new();
+	let mut query = db.prepare_cached(
+		"SELECT id, millis, depth, author FROM accepted WHERE log = ?1
+		UNION ALL SELECT id, millis, depth, author FROM waiting WHERE log = ?1",
+	)?;
+	let changes = query.query_map([log], |row| {
+		Ok((
+			row.get::<_, Vec<u8>>(0)?,
+			row.get::<_, u64>(1)?,
+			row.get::<_, u64>(2)?,
+			row.get::<_, Vec<u8>>(3)?,
+		))
+	})?;
+	for change in changes {
+		let (id, millis, depth, author) = change?;
+		if hides.changes.contains(&id) {
+			continue;
+		}
+		let author = key_id(&author)?;
+		let complete = !hides.content.contains(&id)
+			&& with_payload.contains(&id)
+			&& keyed
+				.get(&id)
+				.is_some_and(|keys| keys.iter().any(|by| *by == author || owners.contains(by)));
+		holdings.push(Holding::Change {
+			id: decoded(&id)?,
+			millis,
+			depth,
+			complete,
+		});
+	}
+	Ok(holdings)
+}
+
+impl MailboxStore {
+	/// The log of a caller's mailbox that it may change now: `None` if the mailbox does not
+	/// hold it, or an order hides all of it.
+	fn open_log(
+		db: &Connection,
+		caller: &Caller,
+		log: SpaceId,
+	) -> rusqlite::Result<Option<LogRow>> {
+		let mailbox = caller.mailbox.as_bytes();
+		if hidden_all(db, mailbox, log)? {
+			return Ok(None);
+		}
+		log_row(db, mailbox, log)
+	}
+}
+
+impl Mailboxes for MailboxStore {
+	type Error = MailboxError;
+
+	fn now(&self) -> u64 {
+		self.time()
+	}
+
+	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
+		self.read(|db| Ok(access(db, caller)?))
+	}
+
+	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
+		let now = self.time();
+		self.write(|db, _| {
+			let access = access(db, caller)?;
+			if access.is_some() {
+				db.prepare_cached(
+					"INSERT OR REPLACE INTO endpoints (key, endpoint, seen) VALUES (?1, ?2, ?3)",
+				)?
+				.execute(params![
+					caller.key.id().as_bytes(),
+					caller.endpoint.as_slice(),
+					now
+				])?;
+			}
+			Ok(access)
+		})
+	}
+
+	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, MailboxError> {
+		let now = self.time();
+		let key = caller.key.id();
+		self.write(|db, _| {
+			let mailbox = token.mailbox.as_bytes();
+			let closed: bool = db
+				.prepare_cached("SELECT EXISTS (SELECT 1 FROM closed WHERE mailbox = ?1)")?
+				.query_row([mailbox], |row| row.get(0))?;
+			if closed {
+				return Ok(false);
+			}
+			let opener: Option<Vec<u8>> = db
+				.prepare_cached("SELECT opener FROM mailboxes WHERE mailbox = ?1")?
+				.query_row([mailbox], |row| row.get(0))
+				.optional()?;
+			if let Some(opener) = opener {
+				return Ok(opener == key.as_bytes());
+			}
+			db.prepare_cached(
+				"INSERT INTO mailboxes (mailbox, storage, opener, opened) VALUES (?1, ?2, ?3, ?4)",
+			)?
+			.execute(params![mailbox, token.storage, key.as_bytes(), now])?;
+			db.prepare_cached("INSERT INTO owners (mailbox, key) VALUES (?1, ?2)")?
+				.execute(params![mailbox, key.as_bytes()])?;
+			Ok(true)
+		})
+	}
+
+	fn present(
+		&mut self,
+		pass: &[u8; 16],
+		endpoint: &[u8; 32],
+	) -> Result<Option<u64>, MailboxError> {
+		let now = self.time();
+		self.write(|db, _| {
+			let until: Option<u64> = db
+				.prepare_cached("SELECT until FROM passes WHERE pass = ?1")?
+				.query_row([pass.as_slice()], |row| row.get(0))
+				.optional()?;
+			// A pass works once.
+			db.prepare_cached("DELETE FROM passes WHERE pass = ?1")?
+				.execute([pass.as_slice()])?;
+			if until.is_none_or(|until| now > until) {
+				return Ok(None);
+			}
+			let forwarded = now + PASS_LIFETIME;
+			db.prepare_cached("INSERT OR REPLACE INTO guests (endpoint, until) VALUES (?1, ?2)")?
+				.execute(params![endpoint.as_slice(), forwarded])?;
+			Ok(Some(forwarded))
+		})
+	}
+
+	fn state(&mut self, caller: &Caller, access: &Access) -> Result<MailboxState, MailboxError> {
+		let now = self.time();
+		let settings = self.settings();
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let (storage, used): (u64, u64) = db
+				.prepare_cached("SELECT storage, used FROM mailboxes WHERE mailbox = ?1")?
+				.query_row([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
+			let mut logs = Vec::new();
+			for &log in &access.logs {
+				let Some(row) = log_row(db, mailbox, log)? else {
+					continue;
+				};
+				let list = {
+					let mut query =
+						db.prepare_cached("SELECT key FROM listed WHERE log = ?1 ORDER BY key")?;
+					let keys = query.query_map([row.id], |row| row.get::<_, Vec<u8>>(0))?;
+					keys.map(|key| key_id(&key?))
+						.collect::<rusqlite::Result<Vec<_>>>()?
+				};
+				let mut added = {
+					let mut query =
+						db.prepare_cached("SELECT key, by FROM added WHERE log = ?1")?;
+					let pairs = query.query_map([row.id], |row| {
+						Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+					})?;
+					pairs
+						.map(|pair| {
+							let (key, by) = pair?;
+							Ok(AddedKey {
+								key: key_id(&key)?,
+								by: key_id(&by)?,
+							})
+						})
+						.collect::<rusqlite::Result<Vec<_>>>()?
+				};
+				added.sort();
+				logs.push(LogState {
+					log,
+					first: row.first,
+					list,
+					added,
+				});
+			}
+			Ok(MailboxState {
+				storage,
+				used,
+				wait: wait_days(db, mailbox, settings.wait)?,
+				upload: settings.upload,
+				uploaded: uploaded(
+					db,
+					mailbox,
+					mailbox_payer(db, mailbox, caller.key.id())?,
+					now,
+				)?,
+				owners: owners(db, mailbox)?.into_iter().collect(),
+				logs,
+				orders: orders::states(db, mailbox)?,
+			})
+		})
+	}
+
+	fn set_log(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		first: ChangeId,
+		list: &[KeyId],
+	) -> Result<Decided<()>, MailboxError> {
+		self.write(|db, _| {
+			let mailbox = caller.mailbox.as_bytes();
+			let row = match log_row(db, mailbox, log)? {
+				Some(row) if row.first != first => {
+					return Ok(Err(Refusal::Broken(
+						"another first change of a log".to_owned(),
+					)));
+				}
+				Some(row) => {
+					db.prepare_cached("DELETE FROM listed WHERE log = ?1")?
+						.execute([row.id])?;
+					db.prepare_cached("DELETE FROM added WHERE log = ?1")?
+						.execute([row.id])?;
+					row.id
+				}
+				None => {
+					let count: usize = db
+						.prepare_cached("SELECT COUNT(*) FROM logs WHERE mailbox = ?1")?
+						.query_row([mailbox], |row| row.get(0))?;
+					if count >= MOST_LOGS {
+						return Ok(Err(Refusal::Broken("a log too many".to_owned())));
+					}
+					db.prepare_cached(
+						"INSERT INTO logs (mailbox, log, first) VALUES (?1, ?2, ?3)",
+					)?
+					.execute(params![
+						mailbox,
+						log.as_bytes(),
+						bytes(&first)
+					])?;
+					db.last_insert_rowid()
+				}
+			};
+			let mut insert =
+				db.prepare_cached("INSERT OR IGNORE INTO listed (log, key) VALUES (?1, ?2)")?;
+			for key in list {
+				insert.execute(params![row, key.as_bytes()])?;
+			}
+			Ok(Ok(()))
+		})
+	}
+
+	fn set_owners(
+		&mut self,
+		caller: &Caller,
+		owners: &[KeyId],
+	) -> Result<Decided<()>, MailboxError> {
+		self.write(|db, _| {
+			let mailbox = caller.mailbox.as_bytes();
+			db.prepare_cached("DELETE FROM owners WHERE mailbox = ?1")?
+				.execute([mailbox])?;
+			let mut insert =
+				db.prepare_cached("INSERT OR IGNORE INTO owners (mailbox, key) VALUES (?1, ?2)")?;
+			for key in owners {
+				insert.execute(params![mailbox, key.as_bytes()])?;
+			}
+			Ok(Ok(()))
+		})
+	}
+
+	fn add_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		key: KeyId,
+	) -> Result<Decided<()>, MailboxError> {
+		self.write(|db, _| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = log_row(db, mailbox, log)? else {
+				return Ok(Err(Refusal::NotAllowed));
+			};
+			let by = caller.key.id();
+			// A key that another added adds none: so a log has one added key for each owner
+			// device and each key on its list at most.
+			let may: bool = db
+				.prepare_cached(
+					"SELECT EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?3)
+					OR EXISTS (SELECT 1 FROM listed WHERE log = ?2 AND key = ?3)",
+				)?
+				.query_row(params![mailbox, row.id, by.as_bytes()], |row| row.get(0))?;
+			if !may {
+				return Ok(Err(Refusal::NotAllowed));
+			}
+			db.prepare_cached("INSERT OR REPLACE INTO added (log, by, key) VALUES (?1, ?2, ?3)")?
+				.execute(params![row.id, by.as_bytes(), key.as_bytes()])?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn order(
+		&mut self,
+		caller: &Caller,
+		order: &Order,
+	) -> Result<Decided<Option<u64>>, MailboxError> {
+		let now = self.time();
+		let wait = self.settings().wait;
+		self.write(|db, _| Ok(Ok(orders::take(db, caller, order, now, wait)?)))
+	}
+
+	fn order_of(&mut self, caller: &Caller, number: u64) -> Result<Option<Order>, MailboxError> {
+		self.read(|db| {
+			let encoded: Option<Vec<u8>> = db
+				.prepare_cached("SELECT encoded FROM orders WHERE mailbox = ?1 AND number = ?2")?
+				.query_row(params![caller.mailbox.as_bytes(), number], |row| row.get(0))
+				.optional()?;
+			Ok(encoded.map(|encoded| decode_order(&encoded)).transpose()?)
+		})
+	}
+
+	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
+		self.write(|db, _| {
+			orders::cancel(db, caller.mailbox.as_bytes(), number)?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
+		self.write(|db, _| {
+			orders::object(db, caller.mailbox.as_bytes(), number, caller.key.id())?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn lift(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
+		let wait = self.settings().wait;
+		self.write(|db, _| {
+			orders::lift(db, caller.mailbox.as_bytes(), number, now, wait)?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn set_wait(&mut self, caller: &Caller, days: u32) -> Result<Decided<()>, MailboxError> {
+		if days < self.settings().wait {
+			return Ok(Err(Refusal::Broken(
+				"a wait time under the relay's".to_owned(),
+			)));
+		}
+		self.write(|db, _| {
+			db.prepare_cached("UPDATE mailboxes SET wait = ?2 WHERE mailbox = ?1")?
+				.execute(params![caller.mailbox.as_bytes(), days])?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, MailboxError> {
+		let now = self.time();
+		self.write(|db, _| {
+			let mailbox = caller.mailbox.as_bytes();
+			let working: usize = db
+				.prepare_cached("SELECT COUNT(*) FROM passes WHERE mailbox = ?1 AND until >= ?2")?
+				.query_row(params![mailbox, now], |row| row.get(0))?;
+			if working >= MOST_PASSES {
+				return Ok(Err(Refusal::Busy));
+			}
+			let mut pass = [0; 16];
+			getrandom::fill(&mut pass).map_err(std::io::Error::other)?;
+			let until = now + PASS_LIFETIME;
+			db.prepare_cached("INSERT INTO passes (pass, mailbox, until) VALUES (?1, ?2, ?3)")?
+				.execute(params![pass.as_slice(), mailbox, until])?;
+			Ok(Ok(GuestPass { pass, until }))
+		})
+	}
+
+	fn holdings(&mut self, caller: &Caller, log: SpaceId) -> Result<Vec<Holding>, MailboxError> {
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(Vec::new());
+			};
+			let hides = Hides::of(db, mailbox, log)?;
+			let mut holdings = change_holdings(db, mailbox, row.id, &hides)?;
+			let mut query =
+				db.prepare_cached("SELECT item, statement, key FROM record_keys WHERE log = ?1")?;
+			let keys = query.query_map([row.id], |row| {
+				Ok((
+					row.get::<_, Vec<u8>>(0)?,
+					row.get::<_, Vec<u8>>(1)?,
+					row.get::<_, Vec<u8>>(2)?,
+				))
+			})?;
+			for key in keys {
+				let (item, statement, key) = key?;
+				if hides.items.contains(&item) || hides.statements.contains(&statement) {
+					continue;
+				}
+				holdings.push(Holding::RecordKey {
+					statement: StatementId::from_bytes(
+						statement
+							.as_slice()
+							.try_into()
+							.map_err(|_| super::conversion("a statement ID"))?,
+					),
+					key: decoded(&key)?,
+				});
+			}
+			let mut query =
+				db.prepare_cached("SELECT item, sealed, key FROM blob_keys WHERE log = ?1")?;
+			let keys = query.query_map([row.id], |row| {
+				Ok((
+					row.get::<_, Vec<u8>>(0)?,
+					row.get::<_, Vec<u8>>(1)?,
+					row.get::<_, Vec<u8>>(2)?,
+				))
+			})?;
+			for key in keys {
+				let (item, sealed, key) = key?;
+				if hides.items.contains(&item) || hides.blobs.contains(&sealed) {
+					continue;
+				}
+				holdings.push(Holding::BlobKey {
+					sealed: decoded(&sealed)?,
+					key: decoded(&key)?,
+				});
+			}
+			let mut query =
+				db.prepare_cached("SELECT id, issued, item FROM pages WHERE log = ?1")?;
+			let pages = query.query_map([row.id], |row| {
+				Ok((
+					row.get::<_, Vec<u8>>(0)?,
+					row.get::<_, u64>(1)?,
+					row.get::<_, Vec<u8>>(2)?,
+				))
+			})?;
+			for page in pages {
+				let (id, issued, item) = page?;
+				if hides.items.contains(&item) {
+					continue;
+				}
+				holdings.push(Holding::Account {
+					id: decoded(&id)?,
+					issued,
+				});
+			}
+			Ok(holdings)
+		})
+	}
+
+	fn parcel(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, MailboxError> {
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(None);
+			};
+			let key = bytes(&id);
+			if hidden(db, mailbox, log, Hide::Change, &key)? {
+				return Ok(None);
+			}
+			let store = SqlHeaderStore::new(db, row.id);
+			let header_log = HeaderLog::with_store(log, row.first, MAX_DRIFT, store);
+			let Some(change) = header_log.header(id)? else {
+				return Ok(None);
+			};
+			if hidden(db, mailbox, log, Hide::Content, &key)? {
+				return Ok(Some(Parcel {
+					change,
+					payload: None,
+					keys: Vec::new(),
+				}));
+			}
+			let payload = header_log.payload(id)?;
+			let mut keys: Vec<WrappedChangeKey> = Vec::new();
+			let mut query = db.prepare_cached(
+				"SELECT key FROM change_keys WHERE log = ?1 AND change = ?2 ORDER BY by",
+			)?;
+			let rows = query.query_map(params![row.id, key], |row| row.get::<_, Vec<u8>>(0))?;
+			for wrapped in rows {
+				let wrapped: WrappedChangeKey = decoded(&wrapped?)?;
+				if !keys.contains(&wrapped) {
+					keys.push(wrapped);
+				}
+			}
+			Ok(Some(Parcel {
+				change,
+				payload,
+				keys,
+			}))
+		})
+	}
+
+	fn page(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		id: &Hash,
+	) -> Result<Option<Vec<u8>>, MailboxError> {
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(None);
+			};
+			let page: Option<(Vec<u8>, Vec<u8>)> = db
+				.prepare_cached("SELECT page, item FROM pages WHERE log = ?1 AND id = ?2")?
+				.query_row(params![row.id, bytes(id)], |row| {
+					Ok((row.get(0)?, row.get(1)?))
+				})
+				.optional()?;
+			let Some((page, item)) = page else {
+				return Ok(None);
+			};
+			if hidden(db, mailbox, log, Hide::Item, &item)? {
+				return Ok(None);
+			}
+			Ok(Some(page))
+		})
+	}
+
+	fn receive_change(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		parcel: Parcel,
+	) -> Result<bool, MailboxError> {
+		let now = self.time();
+		let limit = self.settings().upload;
+		self.write(|db, work| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(false);
+			};
+			let id = parcel.id();
+			let key = bytes(&id);
+			// What an order hides or destroyed is taken from no replica, nor what builds on
+			// a change that an order of bad items names.
+			let mut whole_hidden = hidden(db, mailbox, log, Hide::Change, &key)?
+				|| hidden(db, mailbox, log, Hide::Item, &change_item(id, true))?
+				|| hidden(db, mailbox, log, Hide::Item, &change_item(id, false))?;
+			for parent in parcel.change.parents() {
+				whole_hidden =
+					whole_hidden || hidden(db, mailbox, log, Hide::Change, &bytes(parent))?;
+			}
+			if whole_hidden {
+				return Ok(false);
+			}
+			let content_hidden = hidden(db, mailbox, log, Hide::Content, &key)?;
+			let uploader = caller.key.id();
+			let payer = payer(db, mailbox, row.id, uploader)?;
+			let mut header_log =
+				HeaderLog::with_store(log, row.first, MAX_DRIFT, SqlHeaderStore::new(db, row.id));
+			let held = header_log.is_held(id)?;
+			// Over its upload limit, a replica uploads nothing more that day, headers
+			// included.
+			let header = if held {
+				0
+			} else {
+				size(&cbor::to_vec(&parcel.change))
+			};
+			if !may_upload(db, mailbox, payer, header, (limit, now))? {
+				return Ok(false);
+			}
+			let has_payload = header_log.store().has_payload(id)?;
+			let mut payload = parcel.payload.filter(|payload| {
+				!content_hidden && !has_payload && payload.hash() == *parcel.change.payload_hash()
+			});
+			if let Some(sealed) = &payload {
+				let bytes = size(&cbor::to_vec(sealed));
+				let fits = may_upload(db, mailbox, payer, header + bytes, (limit, now))?
+					&& super::blobs::room_for(self, db, work, mailbox, bytes)?;
+				if !fits {
+					payload = None;
+				}
+			}
+			let received = header_log.receive(
+				parcel.change.clone(),
+				payload.clone(),
+				Uploader::from(uploader),
+				now,
+			)?;
+			let mut delta = header_log.into_store().delta;
+			let taken = matches!(
+				received.verdict,
+				HeaderVerdict::Accepted | HeaderVerdict::Waiting
+			);
+			let mut counted = if taken { header } else { 0 };
+			let kept_payload = received.payload == PayloadFate::Kept;
+			if kept_payload {
+				counted += payload
+					.as_ref()
+					.map_or(0, |sealed| size(&cbor::to_vec(sealed)));
+			}
+			// The first key that each replica gives is kept, and none of its later ones.
+			let mut kept_key = false;
+			let holds = taken || received.verdict == HeaderVerdict::Held;
+			if holds
+				&& !content_hidden
+				&& let Some(wrapped) = parcel.keys.first()
+			{
+				let encoded = cbor::to_vec(wrapped);
+				let had: bool = db
+					.prepare_cached(
+						"SELECT EXISTS (SELECT 1 FROM change_keys
+							WHERE log = ?1 AND change = ?2 AND by = ?3)",
+					)?
+					.query_row(params![row.id, key, uploader.as_bytes()], |row| row.get(0))?;
+				let bytes = size(&encoded);
+				if !had && may_upload(db, mailbox, payer, counted + bytes, (limit, now))? {
+					db.prepare_cached(
+						"INSERT INTO change_keys (log, change, by, key) VALUES (?1, ?2, ?3, ?4)",
+					)?
+					.execute(params![
+						row.id,
+						key,
+						uploader.as_bytes(),
+						encoded
+					])?;
+					delta += signed(bytes);
+					counted += bytes;
+					kept_key = true;
+				}
+			}
+			// What the log rejected with it goes, keys too.
+			for (rejected, _) in &received.rejected {
+				delta -= drop_keys(db, row.id, *rejected)?;
+			}
+			add_used(db, mailbox, delta)?;
+			count_upload(db, mailbox, payer, counted, now)?;
+			Ok(taken || kept_payload || kept_key)
+		})
+	}
+
+	fn receive_record_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		statement: StatementId,
+		key: WrappedKey,
+	) -> Result<bool, MailboxError> {
+		let item = item_id(&Holding::RecordKey {
+			statement,
+			key: key.clone(),
+		});
+		let encoded = cbor::to_vec(&key);
+		self.receive_key(
+			caller,
+			log,
+			(Hide::Statement, statement.as_bytes()),
+			item,
+			|db, row| {
+				db.prepare_cached(
+					"INSERT OR IGNORE INTO record_keys (log, item, statement, key) VALUES (?1, ?2, ?3, ?4)",
+				)?
+				.execute(params![row, item.as_slice(), statement.as_bytes(), encoded])
+				.map(|inserted| (inserted > 0).then(|| size(&encoded)))
+			},
+		)
+	}
+
+	fn receive_blob_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		sealed: Hash,
+		key: WrappedBlobKey,
+	) -> Result<bool, MailboxError> {
+		let item = item_id(&Holding::BlobKey {
+			sealed,
+			key: key.clone(),
+		});
+		let encoded = cbor::to_vec(&key);
+		let sealed = bytes(&sealed);
+		self.receive_key(caller, log, (Hide::Blob, &sealed), item, |db, row| {
+			db.prepare_cached(
+				"INSERT OR IGNORE INTO blob_keys (log, item, sealed, key) VALUES (?1, ?2, ?3, ?4)",
+			)?
+			.execute(params![row, item.as_slice(), sealed, encoded])
+			.map(|inserted| (inserted > 0).then(|| size(&encoded)))
+		})
+	}
+
+	fn receive_page(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		page: Vec<u8>,
+	) -> Result<bool, MailboxError> {
+		let Ok(read) = AccountPage::from_bytes(&page) else {
+			return Ok(false);
+		};
+		if read.space() != log {
+			return Ok(false);
+		}
+		let now = self.time();
+		let limit = self.settings().upload;
+		let id = read.id();
+		let item = item_id(&Holding::Account {
+			id,
+			issued: read.issued(),
+		});
+		// A page is the latest of its author's for its number in the account: a later one
+		// replaces it.
+		let slot = cbor::encode(&Value::Array(vec![
+			read.author().id().to_cbor(),
+			read.about().map_or(Value::Null, |about| about.to_cbor()),
+			read.kind().number().to_cbor(),
+		]));
+		self.write(|db, work| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(false);
+			};
+			if hidden(db, mailbox, log, Hide::Item, &item)? {
+				return Ok(false);
+			}
+			let before: Option<(Vec<u8>, u64, i64)> = db
+				.prepare_cached(
+					"SELECT id, issued, LENGTH(page) FROM pages WHERE log = ?1 AND slot = ?2",
+				)?
+				.query_row(params![row.id, slot], |row| {
+					Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+				})
+				.optional()?;
+			// As a replica keeps them: a page later than the one it holds, issued later, or at
+			// the same time with a larger hash of its encoding.
+			if let Some((held, issued, _)) = &before {
+				let held: Hash = decoded(held)?;
+				if (*issued, held.digest()) >= (read.issued(), id.digest()) {
+					return Ok(false);
+				}
+			}
+			let length = size(&page);
+			let payer = payer(db, mailbox, row.id, caller.key.id())?;
+			if !may_upload(db, mailbox, payer, length, (limit, now))?
+				|| !super::blobs::room_for(self, db, work, mailbox, length)?
+			{
+				return Ok(false);
+			}
+			if let Some((held, _, size)) = before {
+				db.prepare_cached("DELETE FROM pages WHERE log = ?1 AND id = ?2")?
+					.execute(params![row.id, held])?;
+				add_used(db, mailbox, -size)?;
+			}
+			db.prepare_cached(
+				"INSERT INTO pages (log, id, slot, issued, item, page) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+			)?
+			.execute(params![
+				row.id,
+				bytes(&id),
+				slot,
+				read.issued(),
+				item.as_slice(),
+				page
+			])?;
+			add_used(db, mailbox, signed(length))?;
+			count_upload(db, mailbox, payer, length, now)?;
+			Ok(true)
+		})
+	}
+
+	fn wanted_blobs(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		asked: &BTreeSet<Hash>,
+		most: usize,
+	) -> Result<Vec<Hash>, MailboxError> {
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(Vec::new());
+			};
+			let hides = Hides::of(db, mailbox, log)?;
+			// Neither one it holds whole nor a temporary file that went.
+			let whole: BTreeSet<Vec<u8>> = {
+				let mut query = db.prepare_cached(
+					"SELECT sealed FROM blobs WHERE log = ?1 AND whole = 1
+					UNION SELECT sealed FROM gone WHERE log = ?1",
+				)?;
+				let rows = query.query_map([row.id], |row| row.get(0))?;
+				rows.collect::<rusqlite::Result<_>>()?
+			};
+			let mut keyed = BTreeSet::new();
+			let mut query =
+				db.prepare_cached("SELECT item, sealed FROM blob_keys WHERE log = ?1")?;
+			let rows = query.query_map([row.id], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+			})?;
+			for key in rows {
+				let (item, sealed) = key?;
+				if hides.items.contains(&item)
+					|| hides.blobs.contains(&sealed)
+					|| whole.contains(&sealed)
+				{
+					continue;
+				}
+				let sealed: Hash = decoded(&sealed)?;
+				if !asked.contains(&sealed) {
+					keyed.insert(sealed);
+				}
+			}
+			Ok(keyed.into_iter().take(most).collect())
+		})
+	}
+
+	fn blob_from(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		sealed: &Hash,
+		offset: u64,
+	) -> Result<Option<(u64, BlobBytes<'_>)>, MailboxError> {
+		super::blobs::read(self, caller, log, sealed, offset)
+	}
+
+	fn takes_blobs(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		offers: &[MailboxOffer],
+	) -> Result<Vec<Option<u64>>, MailboxError> {
+		super::blobs::takes(self, caller, log, offers)
+	}
+
+	fn receive_blob_from(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		offer: &MailboxOffer,
+		offset: u64,
+		bytes: &mut dyn Read,
+	) -> Result<bool, MailboxError> {
+		super::blobs::receive(self, caller, log, offer, offset, bytes)
+	}
+}
+
+impl MailboxStore {
+	/// Takes a wrapped record or blob key, unless an order hides it, by what it wraps the key
+	/// of or by its item, or `caller`'s upload limit does not allow it. `insert` keeps it, and
+	/// says how many bytes it took if it was new. Keys take little room: the storage limit
+	/// does not hold them back.
+	fn receive_key(
+		&self,
+		caller: &Caller,
+		log: SpaceId,
+		(kind, of): (Hide, &[u8]),
+		item: [u8; 32],
+		insert: impl FnOnce(&Connection, i64) -> rusqlite::Result<Option<u64>>,
+	) -> Result<bool, MailboxError> {
+		let now = self.time();
+		let limit = self.settings().upload;
+		self.write(|db, _| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(false);
+			};
+			if hidden(db, mailbox, log, kind, of)? || hidden(db, mailbox, log, Hide::Item, &item)? {
+				return Ok(false);
+			}
+			let payer = payer(db, mailbox, row.id, caller.key.id())?;
+			// The key's bytes, at most: checked before it is written.
+			if !may_upload(db, mailbox, payer, 1, (limit, now))? {
+				return Ok(false);
+			}
+			let Some(length) = insert(db, row.id)? else {
+				return Ok(false);
+			};
+			if !may_upload(db, mailbox, payer, length, (limit, now))? {
+				undo_key(db, row.id, &item)?;
+				return Ok(false);
+			}
+			add_used(db, mailbox, signed(length))?;
+			count_upload(db, mailbox, payer, length, now)?;
+			Ok(true)
+		})
+	}
+}
+
+/// Deletes a key just inserted, by its item, from either table.
+fn undo_key(db: &Connection, log: i64, item: &[u8; 32]) -> rusqlite::Result<()> {
+	db.execute(
+		"DELETE FROM record_keys WHERE log = ?1 AND item = ?2",
+		params![log, item.as_slice()],
+	)?;
+	db.execute(
+		"DELETE FROM blob_keys WHERE log = ?1 AND item = ?2",
+		params![log, item.as_slice()],
+	)?;
+	Ok(())
+}
+
+/// How `caller` may use its mailbox now, as [`Mailboxes::access`] says.
+fn access(db: &Connection, caller: &Caller) -> rusqlite::Result<Option<Access>> {
+	let mailbox = caller.mailbox.as_bytes();
+	let exists: bool = db
+		.prepare_cached("SELECT EXISTS (SELECT 1 FROM mailboxes WHERE mailbox = ?1)")?
+		.query_row([mailbox], |row| row.get(0))?;
+	if !exists {
+		return Ok(None);
+	}
+	let key = caller.key.id();
+	let owner = owners(db, mailbox)?.contains(&key);
+	let mut query = db.prepare_cached(
+		"SELECT log FROM logs AS l WHERE mailbox = ?1 AND (?3
+			OR EXISTS (SELECT 1 FROM listed WHERE log = l.id AND key = ?2)
+			OR EXISTS (SELECT 1 FROM added WHERE log = l.id AND key = ?2))
+		ORDER BY log",
+	)?;
+	let rows = query.query_map(params![mailbox, key.as_bytes(), owner], |row| {
+		row.get::<_, Vec<u8>>(0)
+	})?;
+	let logs = rows
+		.map(|log| space_id(&log?))
+		.collect::<rusqlite::Result<Vec<_>>>()?;
+	if !owner && logs.is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(Access { owner, logs }))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn orders_read_as_they_were_written() {
+		let log = SpaceId::from_bytes([3; 16]);
+		for order in [
+			Order::Purge {
+				log,
+				change: ChangeId::from_hash(Hash::of(b"purge")),
+			},
+			Order::BadItems {
+				log,
+				items: vec![[1; 32], [2; 32]],
+			},
+			Order::Release {
+				log,
+				blobs: vec![Hash::of(b"one"), Hash::of(b"two")],
+			},
+			Order::RemoveLog { log },
+			Order::Close,
+		] {
+			assert_eq!(decode_order(&encode_order(&order)).ok(), Some(order));
+		}
+	}
+}

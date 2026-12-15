@@ -1,8 +1,11 @@
 //! `nibrelay`: NibKeep's relay, a server with no keys, which forwards connections between
 //! devices that cannot reach each other directly
 //! ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#107-relays)).
-//! It writes what it does to standard error, as plain lines for the system's journal, and
-//! ends on SIGTERM, SIGINT and SIGHUP.
+//! With `--mailboxes`, it also keeps mailboxes for replicas that are seldom online at the
+//! same time. It writes what it does to standard error, as plain lines for the system's
+//! journal, and ends on SIGTERM, SIGINT and SIGHUP.
+
+mod mailboxes;
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -14,10 +17,13 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use nibkeep_relay::forward::{
-	Access, Acme, Certificate, Event, Events, HTTP_PORT, HTTPS_PORT, QUIC_PORT, Relay, Settings,
+	Access, Acme, Admits, Certificate, Event, Events, HTTP_PORT, HTTPS_PORT, QUIC_PORT, Relay,
+	Settings,
 };
+use nibkeep_relay::mailbox::{self, WAIT_DAYS};
+use nibkeep_sync::mailbox::MAILBOX_PORT;
 use tracing::callsite::Identifier;
 use tracing::field::{Field, Visit};
 use tracing::{Level, Metadata, Subscriber};
@@ -39,16 +45,20 @@ const MOST_RATE: u32 = u32::MAX / 1024;
 const SETTINGS_DO_NOT_HOLD: u8 = 2;
 
 /// NibKeep's relay: forwards connections between devices that cannot reach each other
-/// directly, such as a NAS behind a router that forwards no port. It holds no keys and
-/// reads no library: what it forwards is sealed. It writes what it does to standard error,
-/// and ends on SIGTERM, SIGINT and SIGHUP.
+/// directly, such as a NAS behind a router that forwards no port, and, with --mailboxes,
+/// keeps mailboxes for replicas that are seldom online at the same time. It holds no keys
+/// and reads no library: what it forwards and keeps is sealed. It writes what it does to
+/// standard error, and ends on SIGTERM, SIGINT and SIGHUP.
 #[derive(Debug, Parser)]
 #[command(name = PROGRAM, bin_name = PROGRAM, version = VERSION)]
 struct Arguments {
+	/// What to do other than serve.
+	#[command(subcommand)]
+	command: Option<Command>,
 	/// The DNS name at which devices reach the relay, such as relay.example.org, which its
 	/// certificate names.
-	#[arg(long, value_name = "NAME", env = "NIBKEEP_RELAY_HOST")]
-	host: String,
+	#[arg(long, value_name = "NAME", env = "NIBKEEP_RELAY_HOST", global = true)]
+	host: Option<String>,
 	/// The file of its certificate in PEM, followed by those that issued it, which a tool
 	/// such as Certbot renews; it is read again when it changes. Without it and --key, the
 	/// relay gets its certificate from Let's Encrypt, which needs --acme-cache.
@@ -127,6 +137,52 @@ struct Arguments {
 		value_parser = clap::value_parser!(u32).range(0..=i64::from(MOST_RATE))
 	)]
 	rate: Option<u32>,
+	/// The folder of its mailboxes, which turns them on: it keeps the mailbox endpoint's key,
+	/// made at the first start, the mailboxes' database and their files. Back it up whole.
+	#[arg(
+		long,
+		value_name = "FOLDER",
+		env = "NIBKEEP_RELAY_MAILBOXES",
+		global = true
+	)]
+	mailboxes: Option<PathBuf>,
+	/// The UDP port of the mailbox endpoint.
+	#[arg(
+		long,
+		value_name = "PORT",
+		env = "NIBKEEP_RELAY_MAILBOX_PORT",
+		default_value_t = MAILBOX_PORT,
+		global = true
+	)]
+	mailbox_port: u16,
+	/// How many days a mailbox keeps what an order destroys, so that a person can stop an
+	/// order that was not theirs: at most 30. Owner devices may set a mailbox's longer.
+	#[arg(
+		long,
+		value_name = "DAYS",
+		env = "NIBKEEP_RELAY_WAIT_DAYS",
+		default_value_t = WAIT_DAYS,
+		value_parser = clap::value_parser!(u32).range(0..=i64::from(WAIT_DAYS))
+	)]
+	wait_days: u32,
+	/// What each replica may upload to a mailbox in a day, counted from midnight in UTC, such
+	/// as 1GiB or 500MB.
+	#[arg(
+		long,
+		value_name = "SIZE",
+		env = "NIBKEEP_RELAY_UPLOAD_LIMIT",
+		default_value = "1GiB",
+		value_parser = mailboxes::parse_size
+	)]
+	upload_limit: u64,
+}
+
+/// What `nibrelay` does other than serve.
+#[derive(Debug, Clone, Subcommand)]
+enum Command {
+	/// Makes links that open mailboxes, or lists them.
+	#[command(subcommand)]
+	Mailbox(mailboxes::MailboxCommand),
 }
 
 /// For whom a relay forwards.
@@ -139,14 +195,41 @@ enum Who {
 }
 
 fn main() -> ExitCode {
-	let arguments = Arguments::parse();
-	let settings = match settings(arguments) {
+	let mut arguments = Arguments::parse();
+	if let Some(Command::Mailbox(command)) = arguments.command.take() {
+		return mailboxes::run(
+			command,
+			given(arguments.mailboxes).as_deref(),
+			arguments.host.as_deref().filter(|host| !host.is_empty()),
+			arguments.mailbox_port,
+		);
+	}
+	let (mut settings, mailbox_settings) = match settings(arguments) {
 		Ok(settings) => settings,
 		Err(why) => {
 			line(&format!("{PROGRAM}: {why}"));
 			return ExitCode::from(SETTINGS_DO_NOT_HOLD);
 		}
 	};
+	// The mailboxes' endpoint runs a runtime of its own, so it starts before the relay's.
+	let serving = match mailbox_settings.map(|settings| mailboxes::Serving::start(&settings)) {
+		None => None,
+		Some(Ok(serving)) => Some(serving),
+		Some(Err(mailboxes::NotStarted::Settings(why))) => {
+			line(&format!("{PROGRAM}: {why}."));
+			return ExitCode::from(SETTINGS_DO_NOT_HOLD);
+		}
+		Some(Err(mailboxes::NotStarted::Failed(why))) => {
+			line(&format!("{PROGRAM}: {why}."));
+			return ExitCode::FAILURE;
+		}
+	};
+	if let Some(serving) = &serving {
+		let store = serving.store().clone();
+		settings.admits = Some(Admits::new(move |endpoint| {
+			store.forwards(endpoint.as_bytes()).unwrap_or(false)
+		}));
+	}
 	let _ = tracing::subscriber::set_global_default(
 		tracing_subscriber::registry().with(Lines::new(line).with_filter(filter_fn(needed))),
 	);
@@ -160,12 +243,30 @@ fn main() -> ExitCode {
 			return ExitCode::FAILURE;
 		}
 	};
-	runtime.block_on(serve(settings))
+	let ended = runtime.block_on(serve(settings, serving.as_ref()));
+	// The mailboxes' endpoint stops its own runtime, which it may not do in the relay's.
+	drop(serving);
+	ended.unwrap_or_else(|| {
+		line("Stopped.");
+		ExitCode::SUCCESS
+	})
 }
 
-/// The relay's settings from the arguments, or why they do not hold.
-fn settings(arguments: Arguments) -> Result<Settings, String> {
-	let given = |path: Option<PathBuf>| path.filter(|path| !path.as_os_str().is_empty());
+/// A path that was given, and not as an empty variable.
+fn given(path: Option<PathBuf>) -> Option<PathBuf> {
+	path.filter(|path| !path.as_os_str().is_empty())
+}
+
+/// The relay's settings from the arguments, with its mailboxes' if they are on, or why they
+/// do not hold.
+fn settings(
+	arguments: Arguments,
+) -> Result<(Settings, Option<mailboxes::MailboxSettings>), String> {
+	let Some(host) = arguments.host.filter(|host| !host.is_empty()) else {
+		return Err(
+			"the relay needs the DNS name at which devices reach it: --host NAME".to_owned(),
+		);
+	};
 	let certificate = match (given(arguments.certificate), given(arguments.key)) {
 		(Some(certificate), Some(key)) => Certificate::Files { certificate, key },
 		(None, None) => {
@@ -184,7 +285,15 @@ fn settings(arguments: Arguments) -> Result<Settings, String> {
 		}
 		(Who::Listed, None) => return Err("a listed relay needs its list: --list FILE".to_owned()),
 	};
-	let mut settings = Settings::new(arguments.host, certificate, access);
+	let mailboxes = given(arguments.mailboxes).map(|folder| mailboxes::MailboxSettings {
+		folder,
+		port: arguments.mailbox_port,
+		settings: mailbox::Settings {
+			wait: arguments.wait_days,
+			upload: arguments.upload_limit,
+		},
+	});
+	let mut settings = Settings::new(host, certificate, access);
 	settings.listen = arguments.listen;
 	settings.ports.https = arguments.https_port;
 	settings.ports.http = arguments.http_port;
@@ -192,16 +301,17 @@ fn settings(arguments: Arguments) -> Result<Settings, String> {
 	if let Some(rate) = arguments.rate {
 		settings.rate = NonZeroU32::new(rate.saturating_mul(1024));
 	}
-	Ok(settings)
+	Ok((settings, mailboxes))
 }
 
-/// Runs the relay until a signal ends it, or it fails.
-async fn serve(settings: Settings) -> ExitCode {
+/// Runs the relay, with its mailboxes if they are served, until a signal ends it, or it
+/// fails: `None` once it stopped as a signal asked, and the status to end with otherwise.
+async fn serve(settings: Settings, mailboxes: Option<&mailboxes::Serving>) -> Option<ExitCode> {
 	let stopped = match signals() {
 		Ok(stopped) => stopped,
 		Err(error) => {
 			line(&format!("{PROGRAM} cannot wait for signals: {error}."));
-			return ExitCode::FAILURE;
+			return Some(ExitCode::FAILURE);
 		}
 	};
 	line(&format!("{PROGRAM} {VERSION} {}.", what(&settings)));
@@ -217,16 +327,20 @@ async fn serve(settings: Settings) -> ExitCode {
 			acme.cache.display()
 		)),
 	}
+	let [kept, taking] = mailboxes.map_or_default(mailboxes::Serving::lines);
+	if mailboxes.is_some() {
+		line(&kept);
+	}
 	let events: Events = Arc::new(|event| line(&event_text(&event)));
 	let mut relay = match Relay::start(settings, events).await {
 		Ok(relay) => relay,
 		Err(error) => {
 			line(&format!("{PROGRAM} cannot start: {error}."));
-			return if error.is_settings() {
+			return Some(if error.is_settings() {
 				ExitCode::from(SETTINGS_DO_NOT_HOLD)
 			} else {
 				ExitCode::FAILURE
-			};
+			});
 		}
 	};
 	// The URL as a replica's statement names the relay, with no path.
@@ -237,36 +351,42 @@ async fn serve(settings: Settings) -> ExitCode {
 		relay.http_address(),
 		relay.quic_address()
 	));
+	if mailboxes.is_some() {
+		line(&taking);
+	}
 	tokio::select! {
 		signal = stopped => {
 			if let Err(error) = signal {
 				line(&format!("{PROGRAM} cannot wait for signals: {error}."));
 				let _ = relay.stop().await;
-				return ExitCode::FAILURE;
+				return Some(ExitCode::FAILURE);
 			}
 			match relay.stop().await {
-				Ok(()) => {
-					line("Stopped.");
-					ExitCode::SUCCESS
-				}
+				Ok(()) => None,
 				Err(error) => {
 					line(&format!("{}.", sentence(&error.to_string())));
-					ExitCode::FAILURE
+					Some(ExitCode::FAILURE)
 				}
 			}
 		}
 		error = relay.ended() => {
 			line(&format!("{}.", sentence(&error.to_string())));
-			ExitCode::FAILURE
+			Some(ExitCode::FAILURE)
 		}
 	}
 }
 
 /// What the relay does, after its name and version.
 fn what(settings: &Settings) -> String {
-	let who = match &settings.access {
-		Access::Open => "forwards for every device".to_owned(),
-		Access::Listed(list) => format!("forwards for the devices that {} lists", list.display()),
+	let who = match (&settings.access, settings.admits.is_some()) {
+		(Access::Open, _) => "forwards for every device".to_owned(),
+		(Access::Listed(list), false) => {
+			format!("forwards for the devices that {} lists", list.display())
+		}
+		(Access::Listed(list), true) => format!(
+			"forwards for the devices that {} lists and those of its mailboxes",
+			list.display()
+		),
 	};
 	match settings.rate {
 		Some(rate) => format!(
@@ -366,6 +486,9 @@ fn printable(text: &str) -> String {
 /// failures are their peers', and the relay keeps no record of who connected.
 const CONNECTIONS: [&str; 4] = ["conn", "qad-conn", "handler", "client-connection-actor"];
 
+/// The crate of iroh's endpoint, which the mailboxes' endpoint runs.
+const IROH: &str = "iroh";
+
 /// The span of the ACME client, which gets and renews the certificate.
 const ACME: &str = "acme";
 
@@ -392,6 +515,11 @@ fn needed(metadata: &Metadata<'_>) -> bool {
 	if metadata.is_span() {
 		let name = metadata.name();
 		return target.starts_with("iroh_relay") && (CONNECTIONS.contains(&name) || name == ACME);
+	}
+	// iroh's endpoint, the mailboxes', tells of single connections, and of itself as it
+	// closes; what fails of its own, the mailboxes tell.
+	if target == IROH || target.starts_with(&format!("{IROH}::")) {
+		return false;
 	}
 	// Its debug lines tell the ACME client's events, and its own requests' responses
 	// whole, which are not needed.
@@ -571,6 +699,7 @@ mod tests {
 			});
 			let quic = tracing::info_span!(target: "iroh_relay::quic", "qad-conn");
 			quic.in_scope(|| tracing::error!(target: "iroh_relay::quic", "QUIC failed"));
+			tracing::error!(target: "iroh::socket::transports::relay", "relay_recv_channel closed");
 			tracing::info!(target: "iroh_relay::server", "serving");
 			tracing::debug!(target: "iroh_relay::server", "Connection opened");
 		});
