@@ -241,6 +241,7 @@ fn the_service_holds_the_role_and_syncs_both_ways() {
 			discovery: false,
 			port: Some(ports[1]),
 			accept: true,
+			direct: true,
 		},
 	);
 	desk_options.known = vec![(

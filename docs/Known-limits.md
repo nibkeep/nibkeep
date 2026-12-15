@@ -22,7 +22,7 @@ Each of these is one piece of work that closes several limits:
 - **Accounts that say more,** sent as changes since the last one and telling originals from checkouts: every replica keeping every other's whole account, and removers that wait for another disk's proof.
 - **Checks recorded once per replica, in a file of their own:** shared blobs read once per space, and checks that write to each space's log.
 - **A burst that commits by itself after a moment of no use:** bursts left open by idle programs, and perhaps the Windows failures of `several.rs`.
-- **Relays,** in phase 8: the limits under [Relays](#relays), and most of [what a device knows of the others](#what-a-device-knows-of-the-others).
+- **Relays that keep what they pass on,** in phase 8, for devices that are never online at once: most of the limits under [Relays](#relays), and most of [what a device knows of the others](#what-a-device-knows-of-the-others).
 
 ## 1. Systems, devices and libraries
 
@@ -68,6 +68,10 @@ Each of these is one piece of work that closes several limits:
 - **Two computers that update one backup on a share at once** rely on the share's file system lock, which some NFS servers do not keep. *Mitigation:* try the lock when the backup is added, and refuse a share that does not keep it.
 - **On a file system that cannot refuse to replace,** as NFS and some FUSE drivers on Linux, some network shares on macOS, and any on Android, NibKeep looks whether a move's place is free, then renames, which replaces a file that another program puts there in between ([trees](Technical-design.md#15-trees)). Windows always refuses. *Mitigation:* a file there gets its new name by a hard link, which replaces nothing, before the old name goes.
 - **A replica that connects to one whose NibKeep is from before the sync protocol's version 2 waits until its timeout,** rather than learning that the other runs another version ([sync](spec/sync.md#1-connections)). The other refuses the post-quantum key exchange, but iroh's QUIC loses the refusal of a ClientHello that spans two packets, as the hybrid's does. One from before that connects to a replica of version 2 says that it cannot connect, as no key exchange is in common, and the replica of version 2 learns nothing of it. Replicas of versions 2 and 3, which name their protocols anew for hybrid signatures, find no protocol in common, and neither says that the other runs another version. *Mitigation:* the refusal delivered, offered to iroh's QUIC; or the sync protocol's version announced by mDNS, so that a replica that finds an older one says so before it connects.
+- **A relay that is not reached is told only after 30 seconds, and often without why:** iroh gives no error for a relay whose certificate is not trusted, or that shares no key exchange with the device, so `nibsync --service` says it got no answer that the device trusts. *Mitigation:* the errors of iroh's probes of the relay, which it does not expose yet.
+- **Anyone can fill an open relay:** its rate is limited for each connection, not for each device nor for the relay as a whole, and the number of connections is not limited, as iroh's server does not limit it yet; keys cost nothing, so a limit on each would hold back nobody who wants more. *Mitigation:* a listed relay; limits on connections and on the relay as a whole, once iroh's server has them.
+- **A relay's QUIC address discovery answers every device,** listed or not, as iroh's server takes no list for it. It tells only the address that a packet comes from, so a stranger gains only that. *Mitigation:* the list there too, once iroh's server takes one.
+- **A rare warning of a failure in a relay's journal can name a device and its address,** though the relay leaves out iroh's events of single connections. *Mitigation:* leave out those warnings' names too, once iroh tells them apart.
 
 ### Data from other services
 
@@ -113,7 +117,7 @@ Devices write apart, each trusts the others it was paired with, and no server or
 
 ### What a device knows of the others
 
-A device knows of the others what its last syncs told it. Syncing more often, as syncing from login does, and relays later, narrow these.
+A device knows of the others what its last syncs told it. Syncing more often, as syncing from login and relays do, and relays that keep what they pass on later, narrow these.
 
 - **An account counts what a replica held at its last sync,** and a mark shows elsewhere only after two syncs ([where the copies are](Technical-design.md#96-where-the-copies-are)).
 - **A device that a revoked device added stays in the spaces shared with others** until each of the person's other remaining replicas, another app's on the same computer too, has synced since the revocation, as any of them may have paired it ([technical design](Technical-design.md#11-revocation-and-new-keys)). One that never syncs again keeps it there. *Mitigation:* revoke what is no longer used.
@@ -134,6 +138,7 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 - **The guard for builds under development covers only what cargo starts in the workspace** ([the plan](Plan.md#guards-for-builds-under-development)): a `nib` run straight from `target/debug`, or by `cargo run` outside the workspace, still looks above its folder and takes `NIBKEEP_LIBRARY` from the shell. The agents' rule to use scratch libraries covers those.
 - **`nib init --join` does not hold the sync role while it joins,** as no other program has the new replica open yet.
 - **A server serves one library for each `nibsync --service`,** each on a UDP port of its own that the router forwards, as each library's replica has its own endpoint key.
+- **A device's relay is the one that its own statement names, on each device:** nothing gives one to a device by itself, such as the relay of the person's other devices, or a nearer one by speed.
 - **A server under a key file is made only by joining.** `nib recovery restore` and `nib recovery from-copy` refuse `--key-file`: a library comes back on a computer, which the server then joins. `nib protect` moves a library from its key file to a typed passphrase or the keystore, never to a new key file.
 - **A new device tries each device that announces its code's first two digits, lowest ID first** ([sync](spec/sync.md#2-pairing)), so when two pairings at once share those digits, 1 in 90, each try of the person whose device sorts later also spends one of the other's three tries, so two mistyped codes and a right one can spend the other's code. A try that reaches a device during its first sync waits until that sync ends. *Mitigation:* the other device answers that it is busy while it syncs.
 - **Outside the personal space, a code's record has no type and no name,** as a viewer may write nothing else there; `nib recovery list` names a code from the personal space.
@@ -256,10 +261,15 @@ The holder of the sync role refuses strangers before it opens the library, and b
 
 ### Relays
 
-Relays, in phase 8, let devices that never meet on one network sync. Until then:
+Relays, in phase 8, let devices that never meet on one network sync. A device states a relay beside its addresses, through which the others reach it, as a NAS in a home without a public address does ([finding replicas](Technical-design.md#102-finding-replicas)), and `nibrelay` is the relay that anyone may run ([relays](Technical-design.md#107-relays)). What is left:
 
-- **Two devices sync only on one network, or where one states an address that the other reaches,** such as a computer at home whose router forwards its port ([finding replicas](Technical-design.md#102-finding-replicas)). A home without a public address has none. Pairing and an invitation's code work only on one network.
-- **A device that is off, at the addresses it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
+- **Two devices sync only when both are online: on one network, at an address that one states and the other reaches, or through the relay that one states.** A relay passes packets on and keeps nothing for a device that is off. *Mitigation:* relays that keep what they pass on.
+- **A listed relay takes a device only once its operator lists it:** no guest pass, and no list that the person's devices keep, until relays that keep what they pass on. A new device that pairs through a link that names a listed relay is refused, as it has no endpoint ID that a list could name until it joins, and the link fails as if the code's device were away; so does a device that joins a space through such a link, unless the operator listed it. *Mitigation:* pair at home, or through an open relay; to join a space, list the joiner's endpoint ID first, which `nib device list` shows on its device; a guest pass in the link, which the relay takes.
+- **A link that names no relay of its own falls back to one that another device states, which may be away:** a link names the relay given, or this device's, or the newest that the person's other devices state. *Mitigation:* give the relay with `--relay`.
+- **A device that is off, at the addresses or the relay that it states, holds a sync up for 10 to 20 seconds,** as a sync away from home waits that long for its answer, and a holder tries again every five minutes. *Mitigation:* remember for a while which addresses did not answer.
+- **A device taken off a relay's list as it connects can stay connected:** the relay disconnects the devices that a new list leaves out as it takes the list, and one that the old list admitted a moment before, and that registers after, keeps its connection until it ends. *Mitigation:* check each new connection against the list once more as it registers; until then, restart the relay after taking a device off.
+- **A relay does not check that the files of its certificate name its host:** it serves one for another name, which every device refuses, and its journal does not say why. *Mitigation:* check the names as it reads the files, and say so in the journal.
+- **A relay's certificate from Let's Encrypt needs its HTTPS port to be 443 on the Internet,** where Let's Encrypt checks the name by TLS-ALPN-01. *Mitigation:* a certificate from files, which another tool gets by DNS-01; DNS-01 in the relay.
 - **The MCP server of an AI agent connects to devices at their addresses only when the agent asks it to sync, and as it ends,** not in the syncs before its tools, which may not hold a tool up. *Mitigation:* those syncs on a thread of their own.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
 - **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.

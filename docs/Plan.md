@@ -45,7 +45,10 @@
 | `nibkeep-app` | App | What the core of every app answers alike, as JSON: the library held between the app's calls, set up, unlocked and locked, synced, with devices added and spaces joined, the spaces on a device, recovery codes and syncing from login ([technical design](Technical-design.md#17-apps)) | Yes |
 | `nibkeep-generate` | Tests | The library generator behind the compatibility fixtures and the benchmarks, and `nibkeep-bench` | Yes |
 | `nibkeep-sync` | Sync | Set reconciliation, blob transfer and proofs that a replica holds a copy, as a state machine without I/O. The planner and the removal of copies are in `nibkeep-node` | No |
-| `nibkeep-net` | Transports | Connections through iroh, and discovery on the home network that announces no names; relays and bundles on a USB drive later | Yes |
+| `nibkeep-net` | Transports | Connections through iroh, at addresses and through relays, and discovery on the home network that announces no names; bundles on a USB drive later | Yes |
+| `nibkeep-tls` | Transports | TLS's post-quantum key exchange, X25519MLKEM768, as a crypto provider of ring's for rustls, which replicas and relays use; it holds no key of NibKeep's own | No |
+| `nibkeep-relay` | Transports | The relay's server, on iroh's: forwards between replicas with NibKeep's key exchange, its certificate from Let's Encrypt or from files, for every endpoint or those that a list names; it holds no keys and uses no crate of NibKeep's but `nibkeep-tls` ([technical design](Technical-design.md#107-relays)) | Yes |
+| `nibkeep-relay-cli` | App | The relay, in `apps/nibrelay`, with the binary `nibrelay`, for a server ([Running a relay](Relay.md)) | Yes |
 | `nibkeep-bonjour` | Transports | Apple's DNS-SD, by which replicas find each other on macOS and iOS, with `unsafe` code for its C interface | Yes |
 | `nibkeep-passwords` | Domain | Password records: the password generator, one-time codes, clipboard handling; importers and exporters later | Partly |
 | `nibkeep-end-to-end` | Tests | The end-to-end tests of `nib`, which reach it only as a program ([technical design](Technical-design.md#18-end-to-end-tests)) | – |
@@ -63,7 +66,8 @@ Crates without I/O are plain, synchronous Rust. They are the easiest to test and
 Arrows point from a crate to the crates it uses. Left out of the diagram:
 
 - `nibkeep-testkit`, which the tests of every crate use, and the tools of the tests and benchmarks, `nibkeep-generate` and `nibkeep-end-to-end`;
-- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
+- the relay: `nibkeep-relay-cli`, which uses `nibkeep-relay`, which uses `nibkeep-tls` alone, as a test of the scripts checks, so that no code that handles keys or libraries runs on a relay's server;
+- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-tls`, used by `nibkeep-net` and `nibkeep-relay`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
 - `nibkeep`, which gives the engine and the crates whose types its API uses, such as IDs, values and dates, one name.
 
 ```mermaid
@@ -120,7 +124,8 @@ nibkeep/
 ├── Cargo.toml          workspace: shared package settings, dependencies and lints
 ├── crates/             the libraries
 ├── apps/
-│   └── nib/            package nibkeep-cli: binaries nib and nibsync
+│   ├── nib/            package nibkeep-cli: binaries nib and nibsync
+│   └── nibrelay/       package nibkeep-relay-cli: binary nibrelay
 ├── fixtures/           compatibility fixtures, never deleted
 ├── fuzz/               fuzz targets
 ├── book.toml           the documents as a book, built with mdBook
@@ -243,7 +248,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the sync protocol is at version 4, the log and identity at version 3, and the export, the key file, plugins' packages, cryptography and storage at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the sync protocol is at version 5, the log and identity at version 3, and the export, the key file, plugins' packages, cryptography and storage at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 

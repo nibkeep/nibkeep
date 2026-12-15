@@ -90,14 +90,40 @@ pub(crate) fn told(told: &Told, start: &str, part: &str) -> bool {
 ///
 /// If the holder ends with an error.
 pub(crate) fn hold(closed: &Closed, port: u16, stop: &AtomicBool, told: &Told) {
+	let network = NetworkOptions {
+		discovery: false,
+		port: Some(port),
+		accept: true,
+		direct: true,
+	};
+	hold_with(closed, network, stop, told);
+}
+
+/// Holds the role of `closed` with an endpoint that sends and takes packets only through
+/// relays, until `stop` is set, noting what it tells in `told`.
+///
+/// # Panics
+///
+/// If the holder ends with an error.
+pub(crate) fn hold_relayed(closed: &Closed, stop: &AtomicBool, told: &Told) {
+	hold_with(closed, RELAYED, stop, told);
+}
+
+/// An endpoint that sends and takes packets only through relays, and takes connections.
+pub(crate) const RELAYED: NetworkOptions = NetworkOptions {
+	discovery: false,
+	port: None,
+	accept: true,
+	direct: false,
+};
+
+/// Holds the role of `closed` with an endpoint as `network` says, until `stop` is set,
+/// noting what it tells in `told`.
+fn hold_with(closed: &Closed, network: NetworkOptions, stop: &AtomicBool, told: &Told) {
 	let role = Role::take(closed).expect("takes").expect("free");
 	let holding = Holding {
 		program: "test",
-		network: NetworkOptions {
-			discovery: false,
-			port: Some(port),
-			accept: true,
-		},
+		network,
 		known: Vec::new(),
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
@@ -118,6 +144,10 @@ pub(crate) fn hold(closed: &Closed, port: u16, stop: &AtomicBool, told: &Told) {
 					Ok(_) => "answered".to_owned(),
 					Err(error) => format!("refused: {error}"),
 				},
+				Held::Relay { relay, reached } => match reached {
+					Ok(()) => format!("relay {relay}: reached"),
+					Err(why) => format!("relay {relay}: {why}"),
+				},
 				other => format!("{other:?}"),
 			};
 			told.lock().expect("locks").push(line);
@@ -134,6 +164,7 @@ pub(crate) fn caller(closed: &Closed) -> (Library, Network) {
 			discovery: false,
 			port: None,
 			accept: false,
+			direct: true,
 		})
 		.expect("starts");
 	(library, network)

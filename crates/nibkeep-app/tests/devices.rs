@@ -120,3 +120,56 @@ fn devices_joining_is_refused_before_the_network_starts() {
 	}));
 	assert_eq!(no_copy["kind"], "request", "{no_copy}");
 }
+
+#[test]
+fn devices_are_added_with_a_link_that_names_the_relay_given() {
+	let _turn = turn();
+	made("adds a device with a link");
+	// Without the link asked for, none is shown.
+	let plain = ask(&json!({"op": "add_device", "seconds": 60}));
+	assert_eq!(plain["link"], Json::Null, "{plain}");
+	assert_eq!(ask(&json!({"op": "stop_adding"})), json!({}));
+	assert_eq!(ended()["pairing"], false);
+	// A device that states nothing, and whose other devices state nothing, has no link to show.
+	let none = ask(&json!({"op": "add_device", "link": true}));
+	assert_eq!(none["kind"], "engine", "{none}");
+	assert_eq!(
+		none["error"],
+		nibkeep_node::NodeError::NoLink.to_string(),
+		"{none}"
+	);
+	let wrong = ask(&json!({"op": "add_device", "link": true, "relay": "relay.example.org"}));
+	assert_eq!(wrong["kind"], "request", "{wrong}");
+	let added = ask(&json!({
+		"op": "add_device", "seconds": 60, "link": true, "relay": "https://relay.example.org",
+	}));
+	let link = added["link"].as_str().expect("a link").to_owned();
+	assert!(
+		link.starts_with("nibkeep:pair/") && link.ends_with("?at=https://relay.example.org"),
+		"{added}"
+	);
+	assert_eq!(ask(&json!({"op": "stop_adding"})), json!({}));
+	assert_eq!(ended()["pairing"], false);
+	// A link to pair joins no space, and one to invite joins no library.
+	let other = |link| nibkeep_node::NodeError::OtherLink { link }.to_string();
+	let space = ask(&json!({"op": "join_space", "code": "12-345-678", "link": link}));
+	assert_eq!(
+		space["error"],
+		other(nibkeep_node::LinkKind::Pair),
+		"{space}"
+	);
+	let not_a_link = ask(&json!({
+		"op": "join_space", "code": "12-345-678", "link": "https://relay.example.org",
+	}));
+	assert_eq!(not_a_link["kind"], "request", "{not_a_link}");
+	let invite = link.replacen("nibkeep:pair/", "nibkeep:invite/", 1);
+	let library = ask(&json!({
+		"op": "join", "folder": folder("joins at a link"), "code": "12-345-678",
+		"device": "phone", "passphrase": "correct horse", "link": invite,
+	}));
+	assert_eq!(
+		library["error"],
+		other(nibkeep_node::LinkKind::Invite),
+		"{library}"
+	);
+}

@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-# Everything in crates/ is a library; apps/nib is the command-line tool.
-members = ["apps/nib", "crates/*"]
+# Everything in crates/ is a library; apps/nib is the command-line tool, and apps/nibrelay
+# the relay's server.
+members = ["apps/nib", "apps/nibrelay", "crates/*"]
 
 [workspace.package]
 version = "0.3.0"
@@ -35,6 +36,7 @@ nibkeep-bonjour = { path = "crates/nibkeep-bonjour", version = "0.3.0" }
 nibkeep-net = { path = "crates/nibkeep-net", version = "0.3.0" }
 nibkeep-node = { path = "crates/nibkeep-node", version = "0.3.0" }
 nibkeep-passwords = { path = "crates/nibkeep-passwords", version = "0.3.0" }
+nibkeep-relay = { path = "crates/nibkeep-relay", version = "0.3.0" }
 nibkeep-sqlite-vfs = { path = "crates/nibkeep-sqlite-vfs", version = "0.3.0" }
 nibkeep-std = { path = "crates/nibkeep-std", version = "0.3.0" }
 nibkeep-store = { path = "crates/nibkeep-store", version = "0.3.0" }
@@ -42,6 +44,7 @@ nibkeep-sync = { path = "crates/nibkeep-sync", version = "0.3.0" }
 nibkeep-testkit = { path = "crates/nibkeep-testkit" }
 nibkeep-thumbnails = { path = "crates/nibkeep-thumbnails", version = "0.3.0" }
 nibkeep-time = { path = "crates/nibkeep-time", version = "0.3.0" }
+nibkeep-tls = { path = "crates/nibkeep-tls", version = "0.3.0" }
 
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 # Whether a terminal takes colors, by NO_COLOR and TERM, and Windows' console made to take
@@ -76,9 +79,14 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 hmac = "0.13"
 hpke = { version = "0.14.1", default-features = false, features = ["alloc", "chacha", "hkdfsha2", "mlkem", "x25519"] }
 icu_locale = "2.3"
-# Connections between replicas: QUIC with TLS, without relays, port mapping or metrics on the
-# home network (technical design: sync between devices).
+# Connections between replicas: QUIC with TLS, through the relays that replicas state, without
+# port mapping or metrics (technical design: sync between devices).
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
+# The keys and IDs of iroh's endpoints, which a relay lists, without the rest of iroh.
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
+# nibrelay's server: iroh's relay protocol, QUIC address discovery and certificates from
+# ACME, with TLS settings that the program gives it (technical design: relays).
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 # The gzip of Google Takeout's tgz archives.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 infer = { version = "0.22", default-features = false }
@@ -131,6 +139,10 @@ sys-locale = "0.3.2"
 unicode-segmentation = "1.13.3"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
+# What iroh's relay server tells, which nibrelay writes as plain lines; iroh-relay's server
+# already depends on both.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 unicode-normalization = "0.1.25"
 # What the engine asks Windows and macOS of the drive that holds a library, and of the
 # computer (technical design: copies of a replica), through safe interfaces: the ID of a folder and the serial of
@@ -155,12 +167,17 @@ zip = { version = "9.5", default-features = false, features = ["deflate-flate2"]
 
 # Only for tests.
 ciborium = "0.2"
+# A certificate for localhost, which a relay in tests makes for itself; iroh-relay's server
+# already depends on it.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 proptest = "1.12"
 # The end-to-end tests of nib (technical design: end-to-end tests): what it prints, compared with what the
 # test expects, with what changes from run to run, such as IDs, redacted; SNAPSHOTS=overwrite
 # writes what it printed into the test.
 regex = "1.13"
 snapbox = { version = "1.2.2", features = ["regex"] }
+# TLS handshakes with a relay in its tests, as a client of its HTTPS port.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # The plugins of the plugin host's tests, written in WebAssembly's text format.
 wat = "1.263"
 # X25519 apart from ring, to check TLS's hybrid key exchange against RFC 10024.

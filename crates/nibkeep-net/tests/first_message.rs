@@ -10,14 +10,12 @@ use iroh::endpoint::{Connection as Quic, SendStream};
 use nibkeep_net::{MOST_WAITING, Network, Options, Protocol};
 use nibkeep_sync::Transport;
 
-use crate::kx;
-
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An endpoint of iroh's own, which connects as a replica does, with the secret `secret`.
 async fn raw(secret: &[u8; 32]) -> iroh::Endpoint {
 	iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-		.crypto_provider(kx::provider())
+		.crypto_provider(nibkeep_tls::provider())
 		.secret_key(iroh::SecretKey::from_bytes(secret))
 		.bind()
 		.await

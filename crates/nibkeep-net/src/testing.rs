@@ -1,0 +1,120 @@
+//! A relay in this process, for tests: `nibrelay`'s own server, from `nibkeep-relay`'s
+//! relay for tests, on 127.0.0.1 at free ports, with a certificate for `localhost` that it
+//! makes itself. The endpoints started after it trust it, as [`crate::trust_test_relay`]
+//! says, unless it is one that nothing trusts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nibkeep_relay::forward::Access;
+use nibkeep_relay::testing::Local;
+use tokio::runtime::Runtime;
+
+/// A relay that runs in this process until it is dropped.
+pub struct TestRelay {
+	runtime: Runtime,
+	relay: Option<Local>,
+	folder: PathBuf,
+	url: String,
+	certificate: Vec<u8>,
+}
+
+impl TestRelay {
+	/// A relay that forwards for every endpoint, which the endpoints trust.
+	///
+	/// # Panics
+	///
+	/// If the relay cannot start.
+	#[must_use]
+	pub fn start() -> Self {
+		Self::with(None, true)
+	}
+
+	/// A relay whose certificate nothing trusts.
+	///
+	/// # Panics
+	///
+	/// If the relay cannot start.
+	#[must_use]
+	pub fn untrusted() -> Self {
+		Self::with(None, false)
+	}
+
+	/// A relay that forwards only for the endpoints `listed`, as `nibrelay` does with a list,
+	/// which the endpoints trust.
+	///
+	/// # Panics
+	///
+	/// If the relay cannot start.
+	#[must_use]
+	pub fn listing(listed: &[[u8; 32]]) -> Self {
+		Self::with(Some(listed), true)
+	}
+
+	fn with(listed: Option<&[[u8; 32]]>, trusted: bool) -> Self {
+		/// Tells apart the folders of the relays of one process.
+		static RELAYS: AtomicUsize = AtomicUsize::new(0);
+		let folder = std::env::temp_dir().join(format!(
+			"nibkeep-test-relay-{}-{}",
+			std::process::id(),
+			RELAYS.fetch_add(1, Ordering::Relaxed)
+		));
+		std::fs::create_dir_all(&folder).expect("makes the relay's folder");
+		let access = match listed {
+			None => Access::Open,
+			Some(listed) => {
+				let list = folder.join("relay.list");
+				let lines: Vec<String> = listed.iter().map(crate::endpoint_text).collect();
+				std::fs::write(&list, lines.join("\n")).expect("writes the list");
+				Access::Listed(list)
+			}
+		};
+		let settings =
+			nibkeep_relay::testing::settings(&folder, access).expect("the relay's settings");
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.thread_name("test-relay")
+			.enable_all()
+			.build()
+			.expect("a runtime");
+		let relay = runtime
+			.block_on(Local::start(settings, Arc::new(|_| {})))
+			.expect("the relay starts");
+		// As a replica's statement names it: no path.
+		let url = format!("https://localhost:{}", relay.relay().https_address().port());
+		let certificate = relay.certificate().to_vec();
+		if trusted {
+			let quic = relay.relay().quic_address().port();
+			crate::trust_test_relay(&url, &certificate, Some(quic)).expect("trusts the relay");
+		}
+		Self {
+			runtime,
+			relay: Some(relay),
+			folder,
+			url,
+			certificate,
+		}
+	}
+
+	/// Where it is reached: `https://localhost:PORT`.
+	#[must_use]
+	pub fn url(&self) -> &str {
+		&self.url
+	}
+
+	/// Its certificate, which signs itself, in DER.
+	#[must_use]
+	pub fn certificate(&self) -> &[u8] {
+		&self.certificate
+	}
+}
+
+impl Drop for TestRelay {
+	fn drop(&mut self) {
+		if let Some(relay) = self.relay.take() {
+			let _ = self.runtime.block_on(relay.stop());
+		}
+		let _ = std::fs::remove_dir_all(&self.folder);
+	}
+}

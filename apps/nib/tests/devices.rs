@@ -13,8 +13,12 @@ fn a_new_library_lists_this_device_alone() {
 	let mut test = library("devices listed");
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	let lines: Vec<&str> = listed.lines().collect();
-	assert_eq!(lines.len(), 1, "{listed}");
+	assert_eq!(lines.len(), 2, "{listed}");
 	assert!(lines[0].ends_with("  nib on laptop (this one)"), "{listed}");
+	assert!(
+		lines[1].starts_with("This device's endpoint ID, which a relay's list names: "),
+		"{listed}"
+	);
 	let json = test.json(&["device", "list"]);
 	assert_eq!(json[0]["name"], "nib");
 	assert_eq!(json[0]["device_name"], "laptop");
@@ -35,7 +39,7 @@ fn a_device_is_marked_as_an_archive_node_and_away_from_home() {
 	);
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	assert!(
-		listed.ends_with("  nib on laptop (this one; an archive node; away from home)\n"),
+		listed.contains("  nib on laptop (this one; an archive node; away from home)\n"),
 		"{listed}"
 	);
 	let json = test.json(&["device", "list"]);
@@ -156,8 +160,106 @@ fn this_device_cannot_be_revoked_from_itself() {
 	);
 	// Nothing changed: the device is listed as before.
 	let listed = test.nib(&["device", "list"]).expect("lists");
-	assert!(listed.ends_with("  nib on laptop (this one)\n"), "{listed}");
+	assert!(
+		listed.starts_with(&format!(
+			"{}  nib on laptop (this one)\nThis device's endpoint ID",
+			&listed[..8]
+		)),
+		"{listed}"
+	);
 	assert_eq!(test.json(&["device", "list"])[0]["revoked"], false);
+}
+
+#[test]
+fn a_device_states_its_addresses_and_a_relay() {
+	let mut test = library("addresses stated");
+	assert_eq!(
+		test.nib(&["device", "address"]).expect("says"),
+		"This device states no address: other devices reach it on their network alone.\n"
+	);
+	assert_eq!(
+		test.nib(&[
+			"device",
+			"address",
+			"nas.example.org:53300",
+			"https://relay.example.org:8443"
+		])
+		.expect("states"),
+		"Devices that do not find this device on their network reach it at \
+		 nas.example.org:53300, and through the relay https://relay.example.org:8443.\n"
+	);
+	let json = test.json(&["device", "address"]);
+	assert_eq!(
+		json,
+		serde_json::json!({
+			"addresses": ["nas.example.org:53300"],
+			"relay": "https://relay.example.org:8443",
+		})
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.lines().next().is_some_and(|line| line.ends_with(
+			"  nib on laptop (this one; reached at nas.example.org:53300 and through \
+			 https://relay.example.org:8443)"
+		)),
+		"{listed}"
+	);
+	let json = test.json(&["device", "list"]);
+	assert_eq!(
+		(&json[0]["addresses"], &json[0]["relay"]),
+		(
+			&serde_json::json!(["nas.example.org:53300"]),
+			&"https://relay.example.org:8443".into()
+		)
+	);
+	// Its endpoint ID, which a relay's list names, as a link does.
+	let endpoint = json[0]["endpoint"].as_str().expect("an endpoint ID");
+	assert_eq!(endpoint.len(), 52, "{endpoint}");
+	assert!(
+		listed.ends_with(&format!(
+			"\nThis device's endpoint ID, which a relay's list names: {endpoint}.\n"
+		)),
+		"{listed}"
+	);
+	// A relay alone, at HTTPS's own port, which goes unsaid.
+	assert_eq!(
+		test.nib(&["device", "address", "https://relay.example.org:443"])
+			.expect("states"),
+		"Devices that do not find this device on their network reach it through the relay \
+		 https://relay.example.org.\n"
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.lines().next().is_some_and(|line| line
+			.ends_with("  nib on laptop (this one; reached through https://relay.example.org)")),
+		"{listed}"
+	);
+	// One relay at most, and only https:// with a host.
+	let two = test.nib(&[
+		"device",
+		"address",
+		"https://relay.example.org",
+		"https://other.example.org",
+	]);
+	assert_eq!(
+		two.err().map(|error| error.to_string()).as_deref(),
+		Some("a device states at most 4 addresses and one relay")
+	);
+	for wrong in ["http://relay.example.org", "https://relay.example.org/path"] {
+		let refused = test.nib(&["device", "address", wrong]);
+		assert!(
+			matches!(refused, Err(CliError::NotAnAddress(_))),
+			"{wrong}: {refused:?}"
+		);
+	}
+	assert_eq!(
+		test.json(&["device", "address"])["relay"],
+		"https://relay.example.org"
+	);
+	assert_eq!(
+		test.json(&["device", "address", "--clear"]),
+		serde_json::json!({ "addresses": [], "relay": null })
+	);
 }
 
 #[test]
@@ -194,6 +296,43 @@ fn the_secrets_go_with_a_device_paired_only_as_asked() {
 	assert!(!parses(&["init", "--name", "Ada", "--secrets"]));
 }
 
+#[test]
+fn a_link_is_asked_for_beside_a_code_and_taken_with_one() {
+	let parses = |arguments: &[&str]| {
+		nibkeep_cli::Cli::try_parse_from(std::iter::once("nib").chain(arguments.iter().copied()))
+			.is_ok()
+	};
+	let relay = "https://relay.example.org";
+	// The endpoint is Ed25519's base point.
+	let link = "nibkeep:pair/mbugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3uy?at=https://relay.example.org";
+	assert!(parses(&["device", "pair", "--link"]));
+	assert!(parses(&["device", "pair", "--link", "--relay", relay]));
+	assert!(parses(&[
+		"space",
+		"invite",
+		"Household",
+		"--link",
+		"--relay",
+		relay
+	]));
+	// A relay names nothing without a link, and is https:// and a host.
+	assert!(!parses(&["device", "pair", "--relay", relay]));
+	assert!(!parses(&["space", "invite", "Household", "--relay", relay]));
+	assert!(!parses(&[
+		"device",
+		"pair",
+		"--link",
+		"--relay",
+		"relay.example.org"
+	]));
+	// A link goes with a code.
+	assert!(parses(&["init", "--join", "37-482-177", "--link", link]));
+	assert!(parses(&["space", "join", "37-482-177", "--link", link]));
+	assert!(!parses(&["init", "--link", link]));
+	assert!(!parses(&["init", "--join", "37-482-177", "--link", relay]));
+	assert!(!parses(&["space", "join", "37-482-177", "--link", relay]));
+}
+
 /// Holds the sync role of the library in `directory`, whose keys the mock keystore holds,
 /// on `port`, with the other replica at `other`, or nowhere it finds, until `stop` is set.
 fn hold(
@@ -217,6 +356,7 @@ fn hold(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.map(|(endpoint, port)| {

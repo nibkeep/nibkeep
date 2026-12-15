@@ -68,14 +68,27 @@ pub fn failed_try(error: &NodeError, left: usize) -> Json {
 /// which asks first; it gets the personal space and the `spaces` of this device's that the
 /// request names, or by default, every space for a computer and none for a phone. With
 /// `give_secrets`, in an app that reads them, the secrets too, to a device that asks for
-/// them: the person chose to, and unlocked them. The library is opened only once the
-/// device connects. Returns the code; [`pairing`] says how it goes.
+/// them: the person chose to, and unlocked them. With `link`, it also makes a link that
+/// reaches this device from any network, through the request's `relay`, `https://` and a
+/// host, or else the relay that this device states, or else the newest that the person's
+/// other devices state, and waits at that relay. The library is opened only once the
+/// device connects. Returns the code, and the link or null; [`pairing`] says how it goes.
 ///
 /// # Errors
 ///
 /// Where a device is being added already, the library is locked, the secrets to give are
-/// locked, or this device may not add that one.
+/// locked, this device may not add that one, the relay given is none, or the link would
+/// name no relay and no address.
 pub fn add_device(request: &Json) -> Result<Json, Failure> {
+	let link = request["link"].as_bool() == Some(true);
+	let relay = match request["relay"].as_str().map(str::trim) {
+		None | Some("") => None,
+		Some(relay) => Some(
+			relay
+				.parse::<nibkeep_node::Relay>()
+				.map_err(|error| Failure::Request(error.to_string()))?,
+		),
+	};
 	let window = request["seconds"]
 		.as_u64()
 		.map_or(PAIRING_WINDOW, Duration::from_secs)
@@ -105,7 +118,7 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 	// The library is opened once: to check that it may add devices, and for a closed
 	// library of the pairing's own, without the secrets, unless it gives them, as the app's
 	// may be locked or replaced meanwhile.
-	let copy = {
+	let (copy, link) = {
 		let held = hold();
 		let Some(closed) = held.as_ref() else {
 			return Err(Failure::Locked);
@@ -116,12 +129,16 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 		let library = waiting(|| closed.open())?;
 		library.check_not_ai_agent("add devices")?;
 		library.check_new_device(&device)?;
+		let link = link
+			.then(|| library.link_for(nibkeep_node::LinkKind::Pair, relay))
+			.transpose()?;
 		let mut copy = library.close();
 		if !give_secrets {
 			copy.lock_secrets();
 		}
-		copy
+		(copy, link)
 	};
+	let shown_link = link.as_ref().map(ToString::to_string);
 	let code = PairingCode::generate(&mut UnwrapErr(SysRng));
 	let stop = Arc::new(AtomicBool::new(false));
 	let shown = code.to_string();
@@ -151,7 +168,7 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 			give_secrets,
 			device: &device,
 		};
-		let done = wait_for_device(copy, &code, &waiting);
+		let done = wait_for_device(copy, (&code, link.as_ref()), &waiting);
 		update(&own, |pairing| pairing.done = Some(done));
 	});
 	*pairing = Some(Pairing {
@@ -162,7 +179,7 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 		failed_try: None,
 		done: None,
 	});
-	Ok(json!({"code": shown, "seconds": window.as_secs()}))
+	Ok(json!({"code": shown, "link": shown_link, "seconds": window.as_secs()}))
 }
 
 /// Waits for a new device to pair with `code`, on the network borrowed from the program
@@ -173,7 +190,7 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 /// keep it out ([`crate::firewall`]).
 fn wait_for_device(
 	copy: Closed,
-	code: &PairingCode,
+	(code, link): (&PairingCode, Option<&nibkeep_node::Link>),
 	waiting: &nibkeep_node::Waiting<'_>,
 ) -> Result<Json, Json> {
 	// Asked only if no device comes.
@@ -190,7 +207,12 @@ fn wait_for_device(
 				discovery: true,
 				port: Some(DEFAULT_PORT),
 				accept: true,
+				direct: true,
 			})?;
+			// It waits at the link's relay, through which the new device reaches it.
+			if let Some(link) = link {
+				nibkeep_node::keep_link_relay(&network, link)?;
+			}
 			(borrowed, network)
 		};
 		let paired = nibkeep_node::pair_closed(&copy, &network, code, waiting, &now, &mut rng);

@@ -841,7 +841,7 @@ pub(crate) fn shown(text: &str) -> String {
 
 /// The code of an invitation to a space, and what to do with it.
 pub(crate) fn invitation_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	(space, role): (&str, nibkeep_node::MemberRole),
 	(minutes, suggest_admin): (u64, bool),
 	json: bool,
@@ -851,6 +851,7 @@ pub(crate) fn invitation_code(
 		print_json(
 			&json!({
 				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
 				"minutes": minutes,
 				"space": space,
 				"role": role.as_text(),
@@ -861,7 +862,8 @@ pub(crate) fn invitation_code(
 	} else {
 		writeln!(
 			output,
-			"On their device, in their library, run:\n\n    nib space join {code}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On their device, in their library, run:\n\n    nib space join {code}{}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			with_article(role),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
@@ -869,6 +871,7 @@ pub(crate) fn invitation_code(
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 		if suggest_admin {
 			writeln!(
@@ -5470,30 +5473,65 @@ fn presence_json(shown: &ShownValue) -> &'static str {
 
 /// Prints the code that pairs a new device, before waiting for it.
 pub(crate) fn pairing_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	minutes: u64,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
 		print_json(
-			&json!({ "code": code.to_string(), "minutes": minutes }),
+			&json!({
+				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
+				"minutes": minutes,
+			}),
 			output,
 		)?;
 	} else {
 		writeln!(
 			output,
-			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}\n\nThe code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}{}\n\nThe code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
 				"minute",
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 	}
 	output.flush()?;
 	Ok(())
+}
+
+/// The link given to the command that types a code, quoted for a shell, if one is shown.
+fn link_argument(link: Option<&nibkeep_node::Link>) -> String {
+	link.map_or_else(String::new, |link| format!(" --link \"{link}\""))
+}
+
+/// Where the device that types a code may be: with a link, anywhere.
+fn network_text(link: Option<&nibkeep_node::Link>) -> &'static str {
+	if link.is_some() {
+		"The link reaches this device from any network: give it as you like, and the code apart from it, such as by a call."
+	} else {
+		"Both devices must be on the same network."
+	}
+}
+
+/// Says that the device that types a code looks for the one that shows it: on the network,
+/// or at the link given.
+pub(crate) fn looking(
+	link: Option<&nibkeep_node::Link>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let text = if link.is_some() {
+		"Connecting to the device that shows the code, where the link says…"
+	} else {
+		"Looking for the device that shows the code…"
+	};
+	progress(text, json, output)
 }
 
 /// Tells, while a code waits on, of a try that failed before the code matched, such as a
@@ -6773,6 +6811,8 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"device": replica.device.map(|device| device.to_string()),
 		"device_name": replica.device_name,
 		"addresses": addresses_json(&replica.addresses),
+		"relay": relay_json(&replica.addresses),
+		"endpoint": replica.endpoint.as_ref().map(nibkeep_node::endpoint_text),
 		"this": replica.this,
 		"revoked": replica.revoked,
 		"may_revoke_back": replica.may_revoke_back,
@@ -7002,7 +7042,10 @@ pub(crate) fn replicas(
 			notes.push("away from home".to_owned());
 		}
 		if !replica.addresses.is_empty() {
-			notes.push(format!("reached at {}", addresses_text(&replica.addresses)));
+			notes.push(format!(
+				"reached {}",
+				reached_text(&replica.addresses, true)
+			));
 		}
 		if replica.may_revoke_back {
 			notes.push("revoked, could revoke back: see nib device revoke".to_owned());
@@ -7048,6 +7091,25 @@ pub(crate) fn replicas(
 			replica_text(replica),
 		)?;
 	}
+	this_device_text(own, holder, at_login, output)
+}
+
+/// What `nib device list` says of this device after the list: its endpoint ID, which a
+/// relay that forwards only for the devices it lists names it by, the program that syncs it,
+/// and whether syncing from login is on.
+fn this_device_text(
+	own: Option<&Replica>,
+	holder: Option<&nibkeep_node::HolderRecord>,
+	at_login: Option<&at_login::AtLoginStatus>,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if let Some(endpoint) = own.and_then(|own| own.endpoint.as_ref()) {
+		writeln!(
+			output,
+			"This device's endpoint ID, which a relay's list names: {}.",
+			nibkeep_node::endpoint_text(endpoint)
+		)?;
+	}
 	if let Some(holder) = holder {
 		writeln!(output, "{} syncs this device.", holder.program)?;
 	}
@@ -7057,14 +7119,21 @@ pub(crate) fn replicas(
 	Ok(())
 }
 
-/// Prints where this device is reached over the Internet, as it states it.
+/// Prints where this device is reached over the Internet, as it states it: its addresses
+/// and its relay.
 pub(crate) fn addresses(
-	addresses: &[nibkeep_node::Address],
+	addresses: &nibkeep_node::Addresses,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		return print_json(&json!({ "addresses": addresses_json(addresses) }), output);
+		return print_json(
+			&json!({
+				"addresses": addresses_json(addresses),
+				"relay": relay_json(addresses),
+			}),
+			output,
+		);
 	}
 	if addresses.is_empty() {
 		writeln!(
@@ -7074,28 +7143,52 @@ pub(crate) fn addresses(
 	} else {
 		writeln!(
 			output,
-			"Devices that do not find this device on their network reach it at {}.",
-			addresses_text(addresses)
+			"Devices that do not find this device on their network reach it {}.",
+			reached_text(addresses, false)
 		)?;
 	}
 	Ok(())
 }
 
-/// Addresses for people, separated by commas.
-fn addresses_text(addresses: &[nibkeep_node::Address]) -> String {
-	addresses
+/// Where a device is reached, for people: at its addresses, separated by commas, and
+/// through its relay. The list of devices says it shorter, within its parentheses.
+fn reached_text(addresses: &nibkeep_node::Addresses, in_list: bool) -> String {
+	let at = addresses
+		.direct
 		.iter()
 		.map(ToString::to_string)
 		.collect::<Vec<_>>()
-		.join(", ")
+		.join(", ");
+	let Some(relay) = &addresses.relay else {
+		return format!("at {at}");
+	};
+	let through = if in_list {
+		format!("through {relay}")
+	} else {
+		format!("through the relay {relay}")
+	};
+	match (at.is_empty(), in_list) {
+		(true, _) => through,
+		(false, true) => format!("at {at} and {through}"),
+		(false, false) => format!("at {at}, and {through}"),
+	}
 }
 
 /// Addresses in JSON: an array of their entries, `host:port`.
-fn addresses_json(addresses: &[nibkeep_node::Address]) -> serde_json::Value {
+fn addresses_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
 	addresses
+		.direct
 		.iter()
 		.map(|address| serde_json::Value::String(address.to_string()))
 		.collect()
+}
+
+/// A relay in JSON: its entry, `https://host` or `https://host:port`, or null.
+fn relay_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
+	addresses
+		.relay
+		.as_ref()
+		.map_or(serde_json::Value::Null, |relay| relay.to_string().into())
 }
 
 /// What the list of devices says of one that holds the secrets apart from this one, `own`:
@@ -7236,6 +7329,26 @@ pub(crate) fn held(
 		}
 		nibkeep_node::Held::Lent => progress(
 			"Another program adds a device; syncing goes on once it is done.",
+			json,
+			output,
+		),
+		nibkeep_node::Held::Relay {
+			relay,
+			reached: Ok(()),
+		} => progress(
+			&format!(
+				"Reached the relay {relay}: devices that do not find this one reach it through there."
+			),
+			json,
+			output,
+		),
+		nibkeep_node::Held::Relay {
+			relay,
+			reached: Err(why),
+		} => progress(
+			&format!(
+				"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
+			),
 			json,
 			output,
 		),

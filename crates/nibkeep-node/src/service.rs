@@ -40,6 +40,7 @@ impl Options {
 			discovery: true,
 			port,
 			accept: true,
+			direct: true,
 		};
 		Self {
 			background: BackgroundOptions::new(SERVICE_PROGRAM, network),

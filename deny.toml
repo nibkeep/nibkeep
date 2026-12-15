@@ -30,9 +30,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; the keyring store is on zbus 5" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; the keyring store is on zbus 5" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; the keyring store is on zbus 5" },
-    # Unmaintained, not vulnerable: a macro crate that the netlink crates use, through
-    # which iroh watches the network interfaces on Linux. Remove when they drop it.
-    { id = "RUSTSEC-2024-0436", reason = "paste: used at build time by netlink crates under iroh" },
     # Unmaintained, not vulnerable: nom-exif 3.8.0, its latest release, needs it for
     # the dates of photos' metadata. Remove when nom-exif drops it.
     { id = "RUSTSEC-2026-0543", reason = "chrono: required by nom-exif, which reads photos' metadata" },

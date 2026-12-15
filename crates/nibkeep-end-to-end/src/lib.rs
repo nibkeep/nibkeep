@@ -5,7 +5,8 @@
 //! This crate reaches `nib` only as a program, never through its code, on which it does not
 //! depend. The program is the one that `NIBKEEP_NIB` names, such as a release build, or else
 //! the one that the tests build from this workspace as they start, as `cargo install` would,
-//! but in the tests' profile.
+//! but in the tests' profile. A test that needs a relay runs `nibrelay` likewise: the one that
+//! `NIBKEEP_NIBRELAY` names, or else one built from this workspace.
 //!
 //! The tests are ignored but when asked for, as some need a network that carries multicast:
 //! `cargo end-to-end` runs them all, and `cargo end-to-end NAME` those whose names hold
@@ -113,41 +114,84 @@ fn program() -> &'static Path {
 			program_here(),
 			"the program is not on this device; NIBKEEP_NIB names it"
 		);
-		let (folder, profile) = build_folder();
-		let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-		let mut build = Command::new(cargo);
-		build
-			.args(["build", "--package", "nibkeep-cli", "--bins", "--profile"])
-			.arg(&profile)
-			.current_dir(env!("CARGO_MANIFEST_DIR"));
-		// The tests are in target/PROFILE, or in target/TRIPLE/PROFILE if they were built for
-		// a target named, whose triple the build script tells.
-		let above = folder.parent().expect("target");
-		let triple = env!("END_TO_END_TARGET");
-		if above.file_name().is_some_and(|name| name == triple) {
-			build
-				.arg("--target")
-				.arg(triple)
-				.arg("--target-dir")
-				.arg(above.parent().expect("target"));
-		} else {
-			build.arg("--target-dir").arg(above);
-		}
-		// Without what cargo tells a test about its own crate, which build scripts that
-		// watch such variables would take for a change, and build again every time.
-		for (variable, _) in std::env::vars_os() {
-			if variable.to_str().is_some_and(told_to_a_test) {
-				build.env_remove(variable);
-			}
-		}
-		let outcome = build.output().expect("runs cargo");
-		assert!(
-			outcome.status.success(),
-			"cargo could not build nib:\n{}",
-			String::from_utf8_lossy(&outcome.stderr)
-		);
-		folder.join(format!("nib{}", std::env::consts::EXE_SUFFIX))
+		built("nibkeep-cli", "nib")
 	})
+}
+
+/// `nibrelay`, which [`EndToEnd::relay`] runs: the one that `NIBKEEP_NIBRELAY` names, such as
+/// a release build, or else the one built from this workspace, once for every test executable.
+fn relay_program() -> &'static Path {
+	static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+	PROGRAM.get_or_init(|| {
+		if let Some(program) = std::env::var_os("NIBKEEP_NIBRELAY") {
+			let program = PathBuf::from(program);
+			assert!(
+				program.is_absolute(),
+				"NIBKEEP_NIBRELAY must be a full path"
+			);
+			return program;
+		}
+		built("nibkeep-relay-cli", "nibrelay")
+	})
+}
+
+/// The program `name` of `package`, built from this workspace in the tests' profile, as
+/// `cargo install` would.
+fn built(package: &str, name: &str) -> PathBuf {
+	let (folder, profile) = build_folder();
+	let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+	let mut build = Command::new(cargo);
+	build
+		.args(["build", "--package", package, "--bins", "--profile"])
+		.arg(&profile)
+		.current_dir(env!("CARGO_MANIFEST_DIR"));
+	// The tests are in target/PROFILE, or in target/TRIPLE/PROFILE if they were built for
+	// a target named, whose triple the build script tells.
+	let above = folder.parent().expect("target");
+	let triple = env!("END_TO_END_TARGET");
+	if above.file_name().is_some_and(|name| name == triple) {
+		build
+			.arg("--target")
+			.arg(triple)
+			.arg("--target-dir")
+			.arg(above.parent().expect("target"));
+	} else {
+		build.arg("--target-dir").arg(above);
+	}
+	// Without what cargo tells a test about its own crate, which build scripts that
+	// watch such variables would take for a change, and build again every time.
+	for (variable, _) in std::env::vars_os() {
+		if variable.to_str().is_some_and(told_to_a_test) {
+			build.env_remove(variable);
+		}
+	}
+	let outcome = build.output().expect("runs cargo");
+	assert!(
+		outcome.status.success(),
+		"cargo could not build {name}:\n{}",
+		String::from_utf8_lossy(&outcome.stderr)
+	);
+	folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// A `nibrelay` that a test runs, [`EndToEnd::relay`], until it is dropped.
+pub struct Relay {
+	process: Process,
+	url: String,
+}
+
+impl Relay {
+	/// Where devices reach it, as a device states it: `https://localhost:PORT`.
+	#[must_use]
+	pub fn url(&self) -> &str {
+		&self.url
+	}
+}
+
+impl Drop for Relay {
+	fn drop(&mut self) {
+		self.process.kill();
+	}
 }
 
 /// Whether cargo sets this variable for a test, about the test's own crate.
@@ -208,6 +252,8 @@ struct Shared {
 	git_settings: RefCell<BTreeMap<String, String>>,
 	/// The devices whose function for Git the transcript has.
 	git_functions: RefCell<BTreeSet<String>>,
+	/// The variables that the test sets for the devices that it makes after.
+	variables: RefCell<Vec<(&'static str, OsString)>>,
 }
 
 impl EndToEnd {
@@ -240,6 +286,11 @@ impl EndToEnd {
 				r"(?m)(?<redacted>\b[0-9a-f]{8}\b)(?:[^-0-9a-f]|$)",
 			),
 			("[CODE]", r"\b\d\d-\d{3}-\d{3}\b"),
+			// A link to pair or to invite, and a relay that a test runs.
+			("[LINK]", r#"nibkeep:(?:pair|invite)/[^"\s]+"#),
+			("[RELAY]", r"https://localhost:\d+"),
+			// An endpoint ID in z-base-32, as nib device list shows this device's.
+			("[ENDPOINT]", r"\b[13-9a-km-uw-z]{52}\b"),
 			("[TIME]", r"\b\d{4}-\d\d-\d\d \d\d:\d\d\b"),
 			// A recovery code, as nib prints it, five groups to a line, and its name.
 			("[RECOVERY_CODE]", r"\b[0-9A-Z]{5}(?:-[0-9A-Z]{5}){2,4}\b"),
@@ -262,6 +313,7 @@ impl EndToEnd {
 			secrets: RefCell::default(),
 			git_settings: RefCell::default(),
 			git_functions: RefCell::default(),
+			variables: RefCell::default(),
 		};
 		shared.write(&format!(
 			"#!/bin/sh\n\
@@ -275,6 +327,88 @@ impl EndToEnd {
 			quoted(&shared.program)
 		));
 		Self(Rc::new(shared))
+	}
+
+	/// Sets `name` to `value` for every device made after this, besides the usual variables.
+	pub fn set_variable(&self, name: &'static str, value: impl Into<OsString>) {
+		self.0.variables.borrow_mut().push((name, value.into()));
+	}
+
+	/// Runs `nibrelay` on this computer until the relay is dropped: on 127.0.0.1, at free
+	/// ports, forwarding for every device, with a certificate for `localhost` that signs
+	/// itself, in the folder `relay` of the test's. The devices made after this trust it, as a
+	/// build of `nib` with debug assertions does where `NIBKEEP_TEST_RELAY` names it.
+	///
+	/// # Panics
+	///
+	/// Panics if `nibrelay` cannot be built, or does not start.
+	#[must_use]
+	pub fn relay(&self) -> Relay {
+		let folder = self.0.folder.join("relay");
+		fs::create_dir_all(&folder).expect("makes the relay's folder");
+		let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+			.expect("a certificate");
+		let (certificate, key) = (folder.join("relay.pem"), folder.join("relay.key"));
+		fs::write(&certificate, made.cert.pem()).expect("writes the certificate");
+		write_private(&key, &made.signing_key.serialize_pem());
+		let program = relay_program();
+		let mut arguments: Vec<OsString> = [
+			"--host",
+			"localhost",
+			"--listen",
+			"127.0.0.1",
+			"--https-port",
+			"0",
+			"--http-port",
+			"0",
+			"--quic-port",
+			"0",
+		]
+		.map(OsString::from)
+		.to_vec();
+		arguments.extend([
+			"--certificate".into(),
+			certificate.clone().into(),
+			"--key".into(),
+			key.into(),
+		]);
+		let mut command = Command::new(program);
+		command.args(&arguments).current_dir(&folder);
+		// Its settings are the arguments alone, none of the test's environment.
+		for (variable, _) in std::env::vars_os() {
+			if variable.to_string_lossy().starts_with("NIBKEEP_RELAY_") {
+				command.env_remove(variable);
+			}
+		}
+		let words: Vec<String> = arguments.iter().map(quoted).collect();
+		self.0.write(&format!(
+			"# A relay for the devices, until the test ends; at other ports in a new run.\n{} {} &\n",
+			quoted(program),
+			words.join(" ")
+		));
+		let mut process = Process::start(command);
+		let started = Instant::now();
+		let url = loop {
+			let told = process.stderr();
+			let url = told.lines().find_map(|line| {
+				let rest = line.strip_prefix("Taking connections for ")?;
+				Some(rest.split_once(": ")?.0.to_owned())
+			});
+			if let Some(url) = url {
+				break url;
+			}
+			assert!(process.ended().is_none(), "nibrelay ended:\n{told}");
+			assert!(
+				started.elapsed() < PATIENCE,
+				"nibrelay did not start:\n{told}"
+			);
+			std::thread::sleep(Duration::from_millis(20));
+		};
+		self.set_variable(
+			"NIBKEEP_TEST_RELAY",
+			format!("{url} {}", certificate.display()),
+		);
+		Relay { process, url }
 	}
 
 	/// Text that no device may hold in plain, which every device is checked for as the test
@@ -327,6 +461,7 @@ impl EndToEnd {
 			key_file: server.then(|| root.join("key")),
 			git_config: root.join("gitconfig"),
 			ceiling: self.0.folder.clone(),
+			variables: self.0.variables.borrow().clone(),
 			root,
 		};
 		for folder in [
@@ -625,6 +760,8 @@ struct Folders {
 	git_config: PathBuf,
 	/// The test's folder, in which and above which the program looks for no library.
 	ceiling: PathBuf,
+	/// The variables that the test sets for every device, besides the usual ones.
+	variables: Vec<(&'static str, OsString)>,
 }
 
 impl Folders {
@@ -689,6 +826,7 @@ impl Folders {
 			// Any free port, so that tests run side by side.
 			("NIBKEEP_PORT", "0".into()),
 		]);
+		variables.extend(self.variables.iter().cloned());
 		variables
 	}
 

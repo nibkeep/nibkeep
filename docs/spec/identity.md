@@ -4,7 +4,7 @@
 
 This specification says who a library and its spaces belong to, and where the library is kept, for one user with several replicas ([6.7](../Design.md#67-spaces-members-and-devices), [6.10](../Design.md#610-users-people-and-devices)). Section 8 adds spaces of one's own besides the personal one, and section 9 their members, roles, invitations, leaving, removing and claims to the admin role ([technical design](../Technical-design.md#13-sharing)). Section 10 covers groups, and section 11 recovery codes. The reasons for the choices are in the technical design's sections on [the engine and nib](../Technical-design.md#16-the-engine-and-nib), [users and people](../Technical-design.md#56-users-and-the-people-in-the-data), [revocation](../Technical-design.md#11-revocation-and-new-keys) and [AI agents](../Technical-design.md#14-ai-agents), and in [apps on one library](../Design.md#611-apps-on-one-library).
 
-Version 2 lists the keys of suite 2 of signatures, which hold both halves, and derives records from the keys' IDs ([Cryptography](crypto.md#4-signatures)). What version 1 wrote is not read. Version 3 adds a replica's addresses, `org.nibkeep.address`. A field of NibKeep's own added after version 1 of the formats is not among those that the log knows ([Log](log.md#1-changes)), so a replica of version 2 keeps the statement as an unknown field, with no effect.
+Version 2 lists the keys of suite 2 of signatures, which hold both halves, and derives records from the keys' IDs ([Cryptography](crypto.md#4-signatures)). What version 1 wrote is not read. Version 3 adds a replica's addresses, `org.nibkeep.address`. A field of NibKeep's own added after version 1 of the formats is not among those that the log knows ([Log](log.md#1-changes)), so a replica of version 2 keeps the statement as an unknown field, with no effect. Version 5 of the [sync protocol](sync.md#1-connections) adds a relay to `org.nibkeep.address`, an entry beside the addresses, which a replica of sync version 4 skips as an entry of another form; this specification's version does not change.
 
 ## 1. Users, people, devices and replicas
 
@@ -40,7 +40,7 @@ Users, people, devices, replicas, spaces, groups, backups and recovery codes are
 | | `org.nibkeep.signing-key` | Text: the replica's verifying key, in its text form of 2,646 characters, which holds both halves ([Cryptography](crypto.md#4-signatures)) |
 | | `org.nibkeep.encryption-key` | Text: the replica's encryption key ([Cryptography](crypto.md#5-sealing-to-a-public-key)), which keys are sealed to, its 1,216 bytes in base64url without padding |
 | | `org.nibkeep.endpoint` | Text, last writer wins: the replica's endpoint ID ([Sync](sync.md#1-connections)), its 32 bytes in base64url without padding |
-| | `org.nibkeep.address` | Text, last writer wins: where the replica's peers reach it over the Internet, up to 4 entries of a host and a port ([Sync](sync.md#1-connections)). It counts only where the replica's own key states it, in an ordinary change |
+| | `org.nibkeep.address` | Text, last writer wins: where the replica's peers reach it over the Internet, up to 4 entries of a host and a port, and a relay ([Sync](sync.md#1-connections)). It counts only where the replica's own key states it, in an ordinary change |
 | | `org.nibkeep.owner` | Reference, a role: the user the replica belongs to |
 | | `org.nibkeep.on-device` | Reference: the device the replica is on |
 | | `org.nibkeep.languages` | Text, last writer wins: the languages the app shows values in, ranked |

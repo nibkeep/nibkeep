@@ -313,3 +313,26 @@ fn the_service_tries_again_until_sigterm_stops_it() {
 	);
 	assert!(said.ends_with("\nStopped.\n"), "{said}");
 }
+
+#[test]
+fn the_service_tells_whether_it_reached_its_relay() {
+	use nibkeep_node::Held;
+	use nibkeep_node::service::Event;
+	let folder = Path::new("/srv/library");
+	let reached = Held::Relay {
+		relay: "https://relay.example.org".to_owned(),
+		reached: Ok(()),
+	};
+	assert_eq!(
+		nibkeep_cli::service::event_text(&Event::Held(&reached), folder),
+		"Reached the relay https://relay.example.org: devices that do not find this one reach it through there.\n"
+	);
+	let away = Held::Relay {
+		relay: "https://relay.example.org".to_owned(),
+		reached: Err("the relay did not answer in time".to_owned()),
+	};
+	assert_eq!(
+		nibkeep_cli::service::event_text(&Event::Held(&away), folder),
+		"The relay https://relay.example.org cannot be reached (the relay did not answer in time): devices that do not find this one reach it there once it can be.\n"
+	);
+}

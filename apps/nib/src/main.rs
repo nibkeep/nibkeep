@@ -29,6 +29,11 @@ fn nib() -> ExitCode {
 	// With nib --help listing the commands by what they work on.
 	let matches = nibkeep_cli::command().get_matches();
 	let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+	// A relay that tests run, which only a build with debug assertions trusts.
+	if let Err(error) = nibkeep_node::trust_test_relay_from_environment() {
+		eprintln!("nib: {error}");
+		return ExitCode::FAILURE;
+	}
 	let mut system = System::new();
 	// A command's work goes on when nothing reads what it prints, as when `head` has read
 	// enough.

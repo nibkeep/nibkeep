@@ -105,7 +105,7 @@ For files that need no such history, such as photos, put a folder inside the lib
 
 ## Add a second computer
 
-Both computers must be on the same home network to pair. Afterwards they sync wherever they find each other on a network, and away from home with a device that states an address, such as [a NAS](NAS.md#reach-it-from-away). On the first, ask for a code:
+Both computers must be on the same home network to pair, or reach a relay (below). Afterwards they sync wherever they find each other on a network, and away from home with a device that states an address, such as [a NAS](NAS.md#reach-it-from-away). On the first, ask for a code:
 
 ```console
 $ nib device pair
@@ -144,6 +144,29 @@ Synced with nib on laptop: sent 1 change, received nothing.
 `nib sync --at-login on` syncs a computer whenever you are logged in, so that you need neither command. It needs the library's key in the keystore, not a passphrase, and on macOS it works only while its Terminal is open so far. `nib device list` shows your devices, and `nib device revoke` shuts out a lost one.
 
 If the devices do not find each other, a firewall or the network may keep them apart. NibKeep uses UDP ports 53300 to 53309, and 5353 for finding devices. Guest networks often keep their devices apart.
+
+### Pair away from home
+
+A computer elsewhere, such as at work, pairs through a relay: a server on the Internet that passes on what your devices send it, sealed, such as one that `nibrelay` serves. Ask for a link beside the code, through the relay you use:
+
+```console
+$ nib device pair --link --relay https://relay.example.org
+On the new device, in the folder for the library, run:
+
+    nib init --join 35-143-454 --link "nibkeep:pair/x5y8…?at=https://relay.example.org"
+
+The code works for 10 minutes; 3 wrong tries end it. The link reaches this device from any network: give it as you like, and the code apart from it, such as by a call. Waiting…
+```
+
+Without `--relay`, the link names the relay that this device states with `nib device address`, or else the one that your other devices state, such as [a NAS's](NAS.md#reach-it-through-a-relay). The new device connects where the link says, instead of looking on its network. The link is no secret, and does not hold the code: send it as you like, and say the code apart, so that someone who reads the message cannot use it. `nib space invite --link` and `nib space join CODE --link LINK` invite someone in another house to a space the same way.
+
+`--relay` puts the relay in the link alone. After the first sync, two devices reach each other on one network, or through an address or a relay that one of them states. So that they keep syncing while apart, state the relay on one of them, such as the one that stays at home:
+
+```sh
+nib device address https://relay.example.org
+```
+
+The other devices then reach it through the relay, once they have synced with it. A device that stays at home behind a router, such as a NAS, does this best, as it is online most often.
 
 ## Take your data out
 

@@ -143,8 +143,58 @@ impl Cli {
 			discovery: true,
 			port: (port != 0).then_some(port),
 			accept,
+			direct: true,
 		}
 	}
+}
+
+/// A link that a command that shows a code shows beside it, which reaches this device from
+/// another network.
+#[derive(Debug, Args)]
+pub struct LinkArgs {
+	/// Shows a link beside the code too, which reaches this device from another network,
+	/// through a relay: give the link as you like, and the code apart from it, such as by a
+	/// call. This device waits at the relay while it shows the code.
+	#[arg(long)]
+	pub link: bool,
+	/// With --link, the relay that the link names, `https://` and its host, such as
+	/// `https://relay.example.org`. Without it, the one that this device states with nib
+	/// device address, or else the newest that your other devices state.
+	#[arg(long, value_name = "https://HOST", value_parser = parse_relay, requires = "link")]
+	pub relay: Option<nibkeep_node::Relay>,
+}
+
+impl LinkArgs {
+	/// The link that `library` shows beside a code of `kind`, if one is asked for.
+	fn of(
+		&self,
+		library: &Library,
+		kind: nibkeep_node::LinkKind,
+	) -> Result<Option<nibkeep_node::Link>, CliError> {
+		if !self.link {
+			return Ok(None);
+		}
+		Ok(Some(library.link_for(kind, self.relay.clone())?))
+	}
+}
+
+/// What `nib space join` takes.
+#[derive(Debug, Args)]
+pub struct SpaceJoin {
+	/// The code, as nib space invite shows it.
+	pub code: PairingCode,
+	/// The link that nib space invite --link shows beside the code, which reaches that
+	/// device from another network: this device connects there instead of looking for it on
+	/// its network.
+	#[arg(long, value_name = "LINK", value_parser = parse_link)]
+	pub link: Option<nibkeep_node::Link>,
+	/// Agrees, without asking, to be the person whom the invitation names you.
+	#[arg(long)]
+	pub yes: bool,
+	/// Gives the space to that device of yours too, by its name or ID, as nib space new --on
+	/// does; give it once for each.
+	#[arg(long = "on", value_name = "DEVICE")]
+	pub on: Vec<String>,
 }
 
 /// The UDP port that a command takes connections on.
@@ -346,9 +396,14 @@ pub enum Command {
 		)]
 		languages: Option<Languages>,
 		/// Joins the library of another device of yours, which shows this code: nib device
-		/// pair shows it there. Both devices must be on the same network.
+		/// pair shows it there. Both devices must be on the same network, but with --link.
 		#[arg(long, value_name = "CODE", value_parser = parse_code, conflicts_with = "name")]
 		join: Option<PairingCode>,
+		/// With --join, the link that nib device pair --link shows beside the code, which
+		/// reaches that device from another network: this device connects there instead of
+		/// looking for it on its network.
+		#[arg(long, value_name = "LINK", value_parser = parse_link, requires = "join")]
+		link: Option<nibkeep_node::Link>,
 		/// With --join, asks the device that shows the code for the library's secrets too,
 		/// with a passphrase of their own here, asked for twice before the code is used. It
 		/// gives them if its secrets are unlocked, as nib device pair --give-secrets does;
@@ -1154,8 +1209,8 @@ pub enum SpaceCommand {
 	///
 	/// It shows a code to give to nib space join on their device, which then gets the space
 	/// and syncs it with yours. The code works once, for ten minutes, and both devices must
-	/// be on the same network. It shows who asks to join before they are added, and asks
-	/// you to confirm, but with --yes.
+	/// be on the same network, but with --link. It shows who asks to join before they are
+	/// added, and asks you to confirm, but with --yes.
 	Invite {
 		/// The space, by its name or the start of its ID.
 		space: String,
@@ -1169,6 +1224,9 @@ pub enum SpaceCommand {
 		/// Adds whoever joins with the code, without asking.
 		#[arg(long)]
 		yes: bool,
+		/// A link beside the code.
+		#[command(flatten)]
+		link: LinkArgs,
 		/// The port to take the connection on.
 		#[command(flatten)]
 		port: Port,
@@ -1178,17 +1236,7 @@ pub enum SpaceCommand {
 	/// Their device shows the code: this device gets the space, and those of your other
 	/// devices that take new spaces get it when they sync. If the invitation names the
 	/// person in the space whom you are, it asks whether you are.
-	Join {
-		/// The code, as nib space invite shows it.
-		code: PairingCode,
-		/// Agrees, without asking, to be the person whom the invitation names you.
-		#[arg(long)]
-		yes: bool,
-		/// Gives the space to that device of yours too, by its name or ID, as nib space new
-		/// --on does; give it once for each.
-		#[arg(long = "on", value_name = "DEVICE")]
-		on: Vec<String>,
-	},
+	Join(SpaceJoin),
 	/// Says whether a space allows AI agents, or sets it as an admin.
 	///
 	/// An AI agent's copy of the library is listed there, by nib device pair --ai-agent
@@ -1602,9 +1650,9 @@ pub enum DeviceCommand {
 	///
 	/// It shows a code to give to nib init --join on the device, which then gets a copy of
 	/// the library. The code works for ten minutes, three wrong tries end it, and both
-	/// devices must be on the same network. A computer gets every space of this device's,
-	/// and takes the spaces made later; a phone, with --phone, gets your personal space
-	/// alone, and asks before it takes a space made later. The new device gets no secrets,
+	/// devices must be on the same network, but with --link. A computer gets every space of
+	/// this device's, and takes the spaces made later; a phone, with --phone, gets your
+	/// personal space alone, and asks before it takes a space made later. The new device gets no secrets,
 	/// but with --give-secrets.
 	Pair {
 		/// Adds a copy of the library for an AI agent instead, named after it, such as
@@ -1630,6 +1678,9 @@ pub enum DeviceCommand {
 		/// the code.
 		#[arg(long, conflicts_with = "ai_agent")]
 		give_secrets: bool,
+		/// A link beside the code.
+		#[command(flatten)]
+		link: LinkArgs,
 		/// The port to take the connection on.
 		#[command(flatten)]
 		port: Port,
@@ -1637,7 +1688,8 @@ pub enum DeviceCommand {
 	/// Lists your devices: the copies of the library on them.
 	///
 	/// Each copy is kept by an app; those revoked are listed too, with how many of their
-	/// changes wait for review.
+	/// changes wait for review. After the list comes this device's endpoint ID, by which a
+	/// relay that forwards only for the devices it lists names it.
 	List,
 	/// Revokes a device of yours, such as a lost phone.
 	///
@@ -1707,14 +1759,19 @@ pub enum DeviceCommand {
 	/// find this device on their network. Give up to four addresses, each a host and a port:
 	/// a name, such as `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300`
 	/// or `[2001:db8::7]:53300`. Give them only on a device that takes connections there,
-	/// such as a NAS whose router forwards the port to it. Every member of a space that this
-	/// device holds sees them. Without addresses, it says those that this device states;
-	/// --clear takes them away.
+	/// such as a NAS whose router forwards the port to it. A device that no other can reach
+	/// at an address of its own, such as one behind a router that forwards no port, gives a
+	/// relay instead, or beside them: `https://` and its host, such as
+	/// `https://relay.example.org`, with a port after a colon if it is not 443. This device
+	/// keeps a connection to its relay, and the others reach it through there; the relay
+	/// passes on what they send, which it cannot read. Every member of a space that this
+	/// device holds sees them. Without entries, it says those that this device states;
+	/// --clear takes them all away.
 	Address {
-		/// The addresses, each a host and a port.
-		#[arg(value_name = "HOST:PORT", conflicts_with = "clear")]
+		/// The addresses, each a host and a port, and at most one relay.
+		#[arg(value_name = "HOST:PORT|https://HOST", conflicts_with = "clear")]
 		addresses: Vec<String>,
-		/// Takes the addresses away.
+		/// Takes the addresses and the relay away.
 		#[arg(long)]
 		clear: bool,
 	},
@@ -2853,8 +2910,8 @@ pub enum CliError {
 	/// What was given as an address of this device is no address.
 	#[error("{0}")]
 	NotAnAddress(String),
-	/// More addresses were given than a device states.
-	#[error("a device states at most {most} addresses")]
+	/// More addresses, or relays, were given than a device states.
+	#[error("a device states at most {most} addresses and one relay")]
 	TooManyAddresses {
 		/// How many a device states at most.
 		most: usize,
@@ -3770,13 +3827,39 @@ const PAIRING_MINUTES: u64 = 10;
 /// How long a new device looks for the one that shows its code.
 const FIND_SPONSOR: Duration = Duration::from_mins(1);
 
+/// How long a device that shows a code with a link waits for the link's relay to answer,
+/// before it shows the code all the same.
+const RELAY_WAIT: Duration = Duration::from_secs(10);
+
+/// Has the endpoint of a device that shows a code wait at the link's relay, if there is a
+/// link, and tells if the relay does not answer: the code still works on this network.
+fn wait_at_link<E: Environment>(
+	network: &nibkeep_node::Network,
+	link: Option<&nibkeep_node::Link>,
+	environment: &mut E,
+) -> Result<(), CliError> {
+	let Some(link) = link else {
+		return Ok(());
+	};
+	nibkeep_node::keep_link_relay(network, link)?;
+	if let Some(relay) = &link.addresses.relay
+		&& let Err(why) = network.wait_for_relay(RELAY_WAIT)
+	{
+		environment.note(&format!(
+			"the relay {relay} does not answer ({why}): a device away from this network may not reach this one through it"
+		));
+	}
+	Ok(())
+}
+
 /// Runs `nib device pair`: shows a code, and waits for a new device, or an AI agent's
 /// replica, to pair with it and to sync for the first time.
 fn pair_command<E: Environment>(
 	library: &mut Library,
-	((ai_agent, spaces, give_secrets), device): (
+	((ai_agent, spaces, give_secrets), device, link): (
 		(Option<&str>, &[nibkeep_base::SpaceId], bool),
 		&nibkeep_node::NewDevice,
+		&LinkArgs,
 	),
 	cli: &Cli,
 	environment: &mut E,
@@ -3789,6 +3872,8 @@ fn pair_command<E: Environment>(
 	if ai_agent.is_none() {
 		library.check_new_device(device)?;
 	}
+	// Where the link names, before a code is shown.
+	let link = link.of(library, nibkeep_node::LinkKind::Pair)?;
 	// Unlocked first, the secrets are given to a new device that asks for them.
 	if give_secrets {
 		unlock_secrets(library, false, environment, timings)?;
@@ -3799,8 +3884,10 @@ fn pair_command<E: Environment>(
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	// It waits at the link's relay, through which the new device reaches it.
+	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
-	output::pairing_code(&code, PAIRING_MINUTES, json, output)?;
+	output::pairing_code((&code, link.as_ref()), PAIRING_MINUTES, json, output)?;
 	let now = clock(environment);
 	// Each try that fails before the code matched shows as the code waits on; one that cannot
 	// be shown stops nothing.
@@ -3853,7 +3940,11 @@ fn device_command<E: Environment>(
 			let holder = records.and_then(|records| records.holder().ok().flatten());
 			let zone = environment.time_zone();
 			let synced = (holder.as_ref(), recorded.as_ref());
-			let replicas = library.replicas()?;
+			let mut replicas = library.replicas()?;
+			// This replica's endpoint ID, which its record states only once it has synced.
+			for replica in replicas.iter_mut().filter(|replica| replica.this) {
+				replica.endpoint = Some(library.endpoint());
+			}
 			let this = replicas
 				.iter()
 				.find(|replica| replica.this)
@@ -3867,6 +3958,7 @@ fn device_command<E: Environment>(
 			phone,
 			spaces,
 			give_secrets,
+			link,
 			..
 		} => {
 			let mut chosen = Vec::new();
@@ -3880,7 +3972,7 @@ fn device_command<E: Environment>(
 			let pairing = (ai_agent.as_deref(), &chosen[..], *give_secrets);
 			pair_command(
 				library,
-				(pairing, &device),
+				(pairing, &device, link),
 				cli,
 				environment,
 				timings,
@@ -3897,16 +3989,16 @@ fn device_command<E: Environment>(
 		),
 		DeviceCommand::Mark { .. } => mark_command(library, command, cli.json, environment, output),
 		DeviceCommand::Address { addresses, clear } => {
-			let given = addresses
+			let entries = addresses
 				.iter()
-				.map(|entry| entry.parse::<nibkeep_node::Address>())
+				.map(|entry| entry.parse::<nibkeep_node::Entry>())
 				.collect::<Result<Vec<_>, _>>()
 				.map_err(|error| CliError::NotAnAddress(error.to_string()))?;
-			if given.len() > nibkeep_node::MOST_ADDRESSES {
-				return Err(CliError::TooManyAddresses {
+			let given = nibkeep_node::Addresses::from_entries(entries).map_err(|_| {
+				CliError::TooManyAddresses {
 					most: nibkeep_node::MOST_ADDRESSES,
-				});
-			}
+				}
+			})?;
 			if *clear || !given.is_empty() {
 				let now = environment.now();
 				library.state_addresses(&given, now, environment.rng())?;
@@ -4340,9 +4432,9 @@ fn ask_to_sync<E: Environment>(
 enum Making<'a> {
 	/// A new library, `nib init`, with the user's name, if given, and languages.
 	New(Option<&'a str>, Option<&'a Languages>),
-	/// A copy of a library on another device, `nib init --join`, and whether to ask for its
-	/// secrets.
-	Join(&'a PairingCode, bool),
+	/// A copy of a library on another device, `nib init --join`, at the link given, if one
+	/// is, and whether to ask for its secrets.
+	Join(&'a PairingCode, Option<&'a nibkeep_node::Link>, bool),
 	/// The library brought back with a recovery code, `nib recovery restore`, from a source,
 	/// keeping these devices.
 	Recover(Option<&'a Path>, &'a [String]),
@@ -4359,7 +4451,7 @@ fn make_key_file_for<'a, E: Environment>(
 ) -> Result<Option<&'a Path>, CliError> {
 	match (making, path) {
 		(_, None) => Ok(None),
-		(Making::Join(_, true), Some(_)) => Err(CliError::KeyFileSecrets),
+		(Making::Join(_, _, true), Some(_)) => Err(CliError::KeyFileSecrets),
 		(Making::Recover(..) | Making::FromCopy, Some(_)) => Err(CliError::KeyFileRecovery),
 		(Making::New(..) | Making::Join(..), Some(path)) => {
 			make_key_file(path, environment)?;
@@ -4384,12 +4476,13 @@ fn new_library<E: Environment>(
 			passphrase,
 			languages,
 			join,
+			link,
 			secrets,
 			allow_fat,
 			..
 		} => {
 			let making = match (join, name) {
-				(Some(code), _) => Making::Join(code, *secrets),
+				(Some(code), _) => Making::Join(code, link.as_ref(), *secrets),
 				(None, name) => Making::New(name.as_deref(), languages.as_ref()),
 			};
 			(making, device.as_deref(), *passphrase, *allow_fat)
@@ -4426,9 +4519,9 @@ fn new_library<E: Environment>(
 	let there = Library::protection(directory).is_ok();
 	let protection = (passphrase, cli.given());
 	let made = match making {
-		Making::Join(code, secrets) => join_command(
+		Making::Join(code, link, secrets) => join_command(
 			directory,
-			(code, device, secrets),
+			(code, link, device, secrets),
 			protection,
 			cli,
 			environment,
@@ -4693,7 +4786,12 @@ fn serve_command<E: Environment>(
 /// library here, and syncs with it.
 fn join_command<E: Environment>(
 	directory: &Path,
-	(code, device, secrets): (&PairingCode, Option<&str>, bool),
+	(code, link, device, secrets): (
+		&PairingCode,
+		Option<&nibkeep_node::Link>,
+		Option<&str>,
+		bool,
+	),
 	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
@@ -4743,18 +4841,29 @@ fn join_command<E: Environment>(
 		joining = joining.asking_for_secrets(protection, environment.rng());
 	}
 	let network = joining.network(cli.network(false))?;
-	output::progress("Looking for the device that shows the code…", json, output)?;
+	output::looking(link, json, output)?;
 	let now = clock(environment);
-	let joined = nibkeep_node::join(
-		directory,
-		joining,
-		&network,
-		code,
-		&protection,
-		FIND_SPONSOR,
-		&now,
-		environment.rng(),
-	)
+	let joined = match link {
+		Some(link) => nibkeep_node::join_by_link(
+			directory,
+			joining,
+			&network,
+			(code, link),
+			&protection,
+			&now,
+			environment.rng(),
+		),
+		None => nibkeep_node::join(
+			directory,
+			joining,
+			&network,
+			code,
+			&protection,
+			FIND_SPONSOR,
+			&now,
+			environment.rng(),
+		),
+	}
 	.map_err(|error| match error {
 		error @ NodeError::Keys(KeysError::Keystore(_)) => CliError::Keystore(error),
 		other => CliError::Node(other),
@@ -5253,6 +5362,18 @@ fn device_name<E: Environment>(given: Option<&str>, environment: &E) -> String {
 		},
 		str::to_owned,
 	)
+}
+
+/// Reads a link to pair or to invite from the command line.
+fn parse_link(text: &str) -> Result<nibkeep_node::Link, String> {
+	text.parse()
+		.map_err(|error: nibkeep_node::NotALink| error.to_string())
+}
+
+/// Reads a relay, `https://` and its host, from the command line.
+fn parse_relay(text: &str) -> Result<nibkeep_node::Relay, String> {
+	text.parse()
+		.map_err(|error: nibkeep_node::NotAnAddress| error.to_string())
 }
 
 /// Reads a pairing code from the command line.
@@ -9270,6 +9391,7 @@ fn space_command<E: Environment>(
 			role,
 			person,
 			yes,
+			link,
 			..
 		} => {
 			let space = library.find_space(space)?;
@@ -9282,12 +9404,9 @@ fn space_command<E: Environment>(
 				role: role.role(),
 				person,
 			};
-			invite_command(library, (&invitation, *yes), cli, environment, output)
+			invite_command(library, (&invitation, *yes, link), cli, environment, output)
 		}
-		SpaceCommand::Join { code, yes, on } => {
-			let also = devices_named(library, on)?;
-			join_space_command(library, (code, *yes, &also), cli, environment, output)
-		}
+		SpaceCommand::Join(join) => join_space_command(library, join, cli, environment, output),
 		SpaceCommand::AiAgents { space, switch } => {
 			let space = library.find_space(space)?;
 			if let Some(switch) = switch {
@@ -9824,7 +9943,7 @@ const INVITATION_MINUTES: u64 = 10;
 /// the person confirms, or at once with `confirmed`, as a member of `space` with `role`.
 fn invite_command<E: Environment>(
 	library: &mut Library,
-	(invitation, confirmed): (&nibkeep_node::Invitation, bool),
+	(invitation, confirmed, link): (&nibkeep_node::Invitation, bool, &LinkArgs),
 	cli: &Cli,
 	environment: &mut E,
 	output: &mut dyn Write,
@@ -9840,15 +9959,18 @@ fn invite_command<E: Environment>(
 		.space_name(space)?
 		.unwrap_or_else(|| space.to_string());
 	let suggest = role != MemberRole::Admin && library.suggests_second_admin(space)?;
+	// Before showing a code: where the link names.
+	let link = link.of(library, nibkeep_node::LinkKind::Invite)?;
 	// The program that syncs this device stops its endpoint while this one invites; nib
 	// stops waiting for it only as it ends.
 	let _borrowed =
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
 	output::invitation_code(
-		&code,
+		(&code, link.as_ref()),
 		(&name, role),
 		(INVITATION_MINUTES, suggest),
 		json,
@@ -9891,35 +10013,46 @@ fn invite_command<E: Environment>(
 	}
 }
 
-/// Runs `nib space join`: joins the space that the device showing `code` invites to, and, if
-/// the invitation names the person whom the user is, links them once they agree, or at once
-/// with `confirmed`.
+/// Runs `nib space join`: joins the space that the device showing the code invites to, at the
+/// link if one is given, and, if the invitation names the person whom the user is, links them
+/// once they agree, or at once with --yes.
 fn join_space_command<E: Environment>(
 	library: &mut Library,
-	(code, confirmed, also): (&PairingCode, bool, &[EntityId]),
+	join: &SpaceJoin,
 	cli: &Cli,
 	environment: &mut E,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let json = cli.json;
+	let (code, link, confirmed) = (&join.code, join.link.as_ref(), join.yes);
+	let also = devices_named(library, &join.on)?;
 	library.check_not_ai_agent("join spaces")?;
 	let _borrowed =
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let network = library.network(cli.network(false))?;
-	output::progress("Looking for the device that shows the code…", json, output)?;
+	output::looking(link, json, output)?;
 	let now = clock(environment);
-	let joined = nibkeep_node::join_space(
-		library,
-		&network,
-		code,
-		FIND_SPONSOR,
-		&now,
-		environment.rng(),
-	)?;
+	let joined = match link {
+		Some(link) => nibkeep_node::join_space_by_link(
+			library,
+			&network,
+			(code, link),
+			&now,
+			environment.rng(),
+		),
+		None => nibkeep_node::join_space(
+			library,
+			&network,
+			code,
+			FIND_SPONSOR,
+			&now,
+			environment.rng(),
+		),
+	}?;
 	// The devices of the person's chosen besides those that take new spaces.
 	if !also.is_empty() {
 		let now = environment.now();
-		library.give_space(joined.space, also, now, environment.rng())?;
+		library.give_space(joined.space, &also, now, environment.rng())?;
 	}
 	let linked = match &joined.person {
 		None => None,

@@ -227,6 +227,7 @@ fn run_holder(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: others
 			.into_iter()

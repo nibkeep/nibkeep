@@ -1,0 +1,177 @@
+//! Who may use a relay: everyone, or the endpoints that its list names.
+
+use std::path::Path;
+
+use iroh::SecretKey;
+use nibkeep_relay::forward::{Access, Error, Event, ListError};
+use nibkeep_relay::testing::{self, Local};
+
+use crate::{endpoint, events, folder, home_relay, new_key, wait_for};
+
+/// Writes the list: each key's endpoint ID in z-base-32, on a line of its own, after a comment.
+fn write_list(path: &Path, keys: &[&SecretKey]) {
+	let mut text = String::from("# The endpoints that this relay forwards for.\n\n");
+	for key in keys {
+		text.push_str(&key.public().to_z32());
+		text.push_str("  # a device\n");
+	}
+	std::fs::write(path, text).expect("written");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_relay_takes_every_endpoint() {
+	let folder = folder("access-open");
+	let (events, _) = events();
+	let relay = Local::start(
+		testing::settings(&folder, Access::Open).expect("settings"),
+		events,
+	)
+	.await
+	.expect("a relay");
+	for _ in 0..3 {
+		let endpoint = endpoint(&relay, new_key()).await;
+		assert_eq!(home_relay(&endpoint).await, Ok(()));
+		endpoint.close().await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_relay_refuses_an_endpoint_it_does_not_list_until_its_list_does() {
+	let folder = folder("access-listed");
+	let list = folder.join("endpoints");
+	let (anna, ben) = (new_key(), new_key());
+	write_list(&list, &[&anna]);
+	let (events, mut seen) = events();
+	let relay = Local::start(
+		testing::settings(&folder, Access::Listed(list.clone())).expect("settings"),
+		events,
+	)
+	.await
+	.expect("a relay");
+	let listed = endpoint(&relay, anna.clone()).await;
+	assert_eq!(home_relay(&listed).await, Ok(()));
+	let unlisted = endpoint(&relay, ben.clone()).await;
+	assert_eq!(
+		home_relay(&unlisted).await,
+		Err("not listed on this relay".to_owned())
+	);
+	let refused = wait_for(&mut seen, |event| matches!(event, Event::Refused { .. })).await;
+	assert!(matches!(refused, Event::Refused { endpoint, others: 0 } if endpoint == ben.public()));
+	unlisted.close().await;
+
+	write_list(&list, &[&anna, &ben]);
+	let read = wait_for(&mut seen, |event| matches!(event, Event::Listed { .. })).await;
+	assert!(matches!(read, Event::Listed { endpoints: 2 }), "{read:?}");
+	let now_listed = endpoint(&relay, ben).await;
+	assert_eq!(home_relay(&now_listed).await, Ok(()));
+	listed.close().await;
+	now_listed.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_taken_off_the_list_is_disconnected() {
+	let folder = folder("access-taken-off");
+	let list = folder.join("endpoints");
+	let anna = new_key();
+	write_list(&list, &[&anna]);
+	let (events, mut seen) = events();
+	let relay = Local::start(
+		testing::settings(&folder, Access::Listed(list.clone())).expect("settings"),
+		events,
+	)
+	.await
+	.expect("a relay");
+	let endpoint = endpoint(&relay, anna).await;
+	assert_eq!(home_relay(&endpoint).await, Ok(()));
+	// The relay told of its list as it started.
+	let first = wait_for(&mut seen, |event| matches!(event, Event::Listed { .. })).await;
+	assert!(matches!(first, Event::Listed { endpoints: 1 }), "{first:?}");
+	write_list(&list, &[]);
+	let read = wait_for(&mut seen, |event| matches!(event, Event::Listed { .. })).await;
+	assert!(matches!(read, Event::Listed { endpoints: 0 }), "{read:?}");
+	// It is let go at once, and refused as it connects again.
+	assert_eq!(
+		home_relay_refused(&endpoint).await,
+		"not listed on this relay".to_owned()
+	);
+	endpoint.close().await;
+}
+
+/// Waits until the endpoint's home relay refuses it, and gives the reason.
+async fn home_relay_refused(endpoint: &iroh::Endpoint) -> String {
+	use iroh::Watcher as _;
+	let mut statuses = endpoint.home_relay_status();
+	let deadline = std::time::Instant::now() + crate::WAIT;
+	loop {
+		if let Some(reason) = statuses
+			.get()
+			.iter()
+			.find_map(|status| status.auth_denied_reason().map(str::to_owned))
+		{
+			return reason;
+		}
+		assert!(std::time::Instant::now() < deadline, "not refused");
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_does_not_read_leaves_the_endpoints_listed_before() {
+	let folder = folder("access-bad-list");
+	let list = folder.join("endpoints");
+	let anna = new_key();
+	write_list(&list, &[&anna]);
+	let (events, mut seen) = events();
+	let relay = Local::start(
+		testing::settings(&folder, Access::Listed(list.clone())).expect("settings"),
+		events,
+	)
+	.await
+	.expect("a relay");
+	let text = format!("{}\nnot an endpoint\n", anna.public().to_z32());
+	std::fs::write(&list, text).expect("written");
+	let refused = wait_for(&mut seen, |event| matches!(event, Event::ListNotRead(_))).await;
+	assert!(
+		matches!(
+			&refused,
+			Event::ListNotRead(ListError::Line { line: 2, .. })
+		),
+		"{refused:?}"
+	);
+	// Taken away, the file leaves the list as it was too.
+	std::fs::remove_file(&list).expect("removed");
+	let gone = wait_for(&mut seen, |event| matches!(event, Event::ListNotRead(_))).await;
+	assert!(
+		matches!(&gone, Event::ListNotRead(ListError::Read { .. })),
+		"{gone:?}"
+	);
+	let endpoint = endpoint(&relay, anna).await;
+	assert_eq!(home_relay(&endpoint).await, Ok(()));
+	endpoint.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_relay_does_not_start_without_a_list_that_reads() {
+	let folder = folder("access-no-list");
+	let list = folder.join("endpoints");
+	let (events, _) = events();
+	let missing = Local::start(
+		testing::settings(&folder, Access::Listed(list.clone())).expect("settings"),
+		events.clone(),
+	)
+	.await;
+	assert!(
+		matches!(missing, Err(Error::List(ListError::Read { .. }))),
+		"{missing:?}"
+	);
+	std::fs::write(&list, "# a comment\nybndrfg8ejkmcpqxot1uwisza345h769\n").expect("written");
+	let wrong = Local::start(
+		testing::settings(&folder, Access::Listed(list)).expect("settings"),
+		events,
+	)
+	.await;
+	assert!(
+		matches!(wrong, Err(Error::List(ListError::Line { line: 2, .. }))),
+		"{wrong:?}"
+	);
+}
