@@ -1413,8 +1413,21 @@ fn a_sealed_blob_whose_part_turns_out_wrong_is_dropped_and_comes_again() {
 		"the wrong part is dropped"
 	);
 	assert_eq!(received.sealed_blobs().expect("lists"), Vec::<Hash>::new());
-	// A part longer than the blob is dropped too, and the blob comes from its start.
+	// A part longer than the blob, which a peer that names another size leaves, is dropped
+	// too, even read from its end, and the blob then comes from its start.
+	let longer = bytes.len() as u64 + 1;
 	fs::write(part_path(&laptop.root, &sealed), vec![0; bytes.len() + 1]).expect("writes");
+	assert!(
+		!received
+			.receive_sealed_blob_from(sealed, (size, longer), &[][..])
+			.expect("reads")
+	);
+	assert_eq!(
+		received.sealed_part_len(&sealed),
+		0,
+		"the longer part is dropped"
+	);
+	assert!(!part_path(&laptop.root, &sealed).exists());
 	assert!(
 		received
 			.receive_sealed_blob_from(sealed, (size, 0), bytes.as_slice())

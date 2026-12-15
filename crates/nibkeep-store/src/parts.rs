@@ -148,13 +148,14 @@ impl Part {
 	}
 
 	/// Writes the bytes of a blob of `size` bytes from `offset` on, which `bytes` reads, after
-	/// the part, as they come; from the start if `offset` is 0. Once the blob is whole, reads
-	/// it in full against its sealed hash.
+	/// the part, as they come; from the start if `offset` is 0. Once the blob is whole, checks
+	/// it against its sealed hash: the part held before, read again, and the bytes that came.
 	///
 	/// # Errors
 	///
-	/// Returns an error if reading `bytes` or the part fails, or writing the part does; the
-	/// part keeps what was written.
+	/// Returns an error if reading `bytes` or the part fails, or writing the part does. A part
+	/// keeps what came if reading `bytes` fails, as when the transfer stops; one whose write
+	/// fails, as on a full disk, is deleted, so that it holds no room meanwhile.
 	pub(crate) fn receive(
 		mut self,
 		(size, offset): (u64, u64),
@@ -192,7 +193,9 @@ impl Part {
 			if count == 0 {
 				break;
 			}
-			self.file.write_all(&buffer[..count])?;
+			if let Err(error) = self.file.write_all(&buffer[..count]) {
+				return Err(self.dropped(error));
+			}
 			hasher.update(&buffer[..count]);
 			length += count as u64;
 		}
@@ -203,8 +206,16 @@ impl Part {
 			self.delete()?;
 			return Ok(Came::Wrong);
 		}
-		self.file.sync_all()?;
+		if let Err(error) = self.file.sync_all() {
+			return Err(self.dropped(error));
+		}
 		Ok(Came::Whole(self))
+	}
+
+	/// Deletes the part after `error`, a write to it that failed, and returns the error.
+	fn dropped(self, error: io::Error) -> io::Error {
+		let _ = self.delete();
+		error
 	}
 
 	/// Moves the part, whole and checked, among the files that the space of `blobs` writes,

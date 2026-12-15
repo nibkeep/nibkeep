@@ -101,9 +101,12 @@ fn a_device_removes_a_file_it_no_longer_keeps_once_other_disks_prove_theirs() {
 
 #[test]
 fn a_device_that_waits_removes_nothing_before_its_wait_has_passed() {
-	// The NAS's disk stands as an archive node's 30 days after the laptop's first pass, as
-	// its own wait ends.
+	// The NAS's disk stands as an archive node's 30 days after the laptop first found it one,
+	// 10 days before the laptop's own wait ends: from then on, the wait is all that keeps
+	// the copy. (Copies' checks count for 8 weeks, so the test stays within them.)
 	let (mut devices, _, laptop, (_, older), _) = three_just_marked("removal, waits");
+	devices.plan_removals(laptop);
+	devices.advance(10 * DAY);
 	// The laptop was an archive node, which waits 30 days: no longer one, it still waits
 	// that long before it lets a copy go on the other devices' proofs.
 	devices.mark(laptop, DeviceRole::Archive, None);
@@ -259,6 +262,11 @@ fn a_device_that_says_it_is_an_archive_node_kept_away_stands_for_no_copy_before_
 	// claims both.
 	let (mut devices, desk, laptop, phone, older) =
 		four_with_a_critical_file("removal, claims to be away");
+	// The NAS's disk stands as an archive node's 15 days before the phone's would, so that at
+	// the end what the phone claims is all that waits: the archive node that Critical asks
+	// for is there, the disk away is not.
+	devices.plan_removals(laptop);
+	devices.advance(15 * DAY);
 	devices.mark_away(phone, DeviceRole::Archive);
 	devices.advance(ACCOUNTS_AGAIN);
 	devices.sync(phone, 0);

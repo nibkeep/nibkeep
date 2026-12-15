@@ -1449,7 +1449,8 @@ fn sync_one(
 		library.settle_keys(now(), rng)?;
 		// The files that the sync left apart move now, so that what follows finds them; if
 		// that fails, what came is settled all the same.
-		let moved = if apart && synced.blobs_follow {
+		let follows = apart && synced.blobs_follow;
+		let moved = if follows {
 			move_blobs(
 				library,
 				network,
@@ -1460,6 +1461,10 @@ fn sync_one(
 		} else {
 			Ok(0)
 		};
+		// A sync that took the place of blob/1, with an older peer, may have brought keys.
+		if follows {
+			library.settle_keys(now(), rng)?;
+		}
 		// What a restore that came brought back, and a wait that the marks changed.
 		let _ = library.settle_waiting(now());
 		// The sync is done; a later one settles what this one could not.
@@ -1705,7 +1710,7 @@ pub fn answer(
 		.as_ref()
 		.is_ok_and(|synced| synced.blobs_follow)
 	{
-		answer_blobs_after(closed, network, &mut answered, now, rng)?;
+		answer_blobs_after(closed, network, &mut answered, now, rng);
 	}
 	Ok(Some(answered))
 }
@@ -1718,18 +1723,18 @@ const BLOBS_FOLLOW_WAIT: Duration = Duration::from_secs(30);
 /// that left them apart, from the same replica, if it comes within [`BLOBS_FOLLOW_WAIT`], and
 /// adds what moved to it: or the sync that it makes instead, with the blobs in it, if this
 /// endpoint refused `nibkeep/blob/1`. Another connection meanwhile is told to try again
-/// later.
+/// later. If none can be taken, the sync stands as it was.
 fn answer_blobs_after(
 	closed: &Closed,
 	network: &Network,
 	answered: &mut Answered,
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
-) -> Result<(), NodeError> {
+) {
 	let until = Instant::now() + BLOBS_FOLLOW_WAIT;
 	while let Some(left) = until.checked_duration_since(Instant::now()) {
-		let Some(connection) = network.accept(Some(left))? else {
-			return Ok(());
+		let Ok(Some(connection)) = network.accept(Some(left)) else {
+			return;
 		};
 		if connection.peer() != answered.endpoint {
 			connection.end_with(&nibkeep_sync::end_message(Reason::Busy));
@@ -1743,9 +1748,8 @@ fn answer_blobs_after(
 			(Err(error), synced) => *synced = Err(error),
 			(Ok(_), Err(_)) => {}
 		}
-		return Ok(());
+		return;
 	}
-	Ok(())
 }
 
 /// Answers a connection that another replica opened, as [`answer`] does once it accepted

@@ -1199,8 +1199,10 @@ struct BackupLook {
 /// A sync that ended, on the thread that ran it, with how many changes the replica kept
 /// as it began.
 enum Finished {
-	/// What was answered, or `None` if answering panicked, and the endpoint that called.
-	Answered(Option<Box<Answered>>, usize, [u8; 32]),
+	/// What was answered, or `None` if answering panicked; how many changes the replica kept
+	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
+	/// endpoint that called.
+	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
 	/// The syncs with the replicas it connected to, or why none could start, and the asks
 	/// they answer.
 	Synced(Result<Vec<SyncedWith>, NodeError>, usize, Vec<i64>),
@@ -1432,7 +1434,9 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 		Ok(files) => {
 			state.running += 1;
 			let finished = finished.clone();
-			let kept = state.holder.kept;
+			// The blobs that a sync left apart move after it, while changes may come here: the
+			// sync alone tells what the other side has seen.
+			let kept = (connection.protocol() == Protocol::Sync).then_some(state.holder.kept);
 			scope.spawn(move || {
 				let answered = catch_unwind(AssertUnwindSafe(|| {
 					answer_connection(Some(closed), connection, holding.now, &mut rng())
@@ -2043,7 +2047,7 @@ impl State {
 			| Finished::Removed(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept, _) => {
-				if let Some(replica) = &answered.replica {
+				if let (Some(replica), Some(kept)) = (&answered.replica, kept) {
 					let synced = counts(&answered.synced);
 					self.holder.synced(answered.endpoint, &synced, kept);
 					self.records.record_sync(replica.id, now, synced)?;
