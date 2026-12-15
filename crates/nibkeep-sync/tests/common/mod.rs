@@ -56,6 +56,9 @@ pub(crate) struct Replica {
 	pub(crate) codes: BTreeSet<[u8; 32]>,
 	/// The peer that introduced itself in this sync by such a listing, if one did.
 	pub(crate) introduced: Option<[u8; 32]>,
+	/// The parts of sealed blobs that transfers through `nibkeep/blob/1` left as they
+	/// stopped.
+	pub(crate) parts: BTreeMap<Hash, Vec<u8>>,
 }
 
 impl Replica {
@@ -87,7 +90,23 @@ impl Replica {
 			introductions: Vec::new(),
 			codes: BTreeSet::new(),
 			introduced: None,
+			parts: BTreeMap::new(),
 		}
+	}
+
+	/// The sealed blobs it keeps and lacks, sorted, none of `asked`.
+	fn lacks(&self, asked: &BTreeSet<Hash>) -> Vec<Hash> {
+		self.log
+			.wrapped_blob_keys()
+			.map(|(sealed, _)| *sealed)
+			.filter(|sealed| {
+				!self.blobs.contains_key(sealed)
+					&& !self.declines.contains(sealed)
+					&& !asked.contains(sealed)
+			})
+			.collect::<BTreeSet<Hash>>()
+			.into_iter()
+			.collect()
 	}
 
 	/// Seals a blob of `len` bytes and keeps it, with its key; returns its sealed hash.
@@ -198,19 +217,7 @@ impl Holder for Replica {
 		assert_eq!(space, self.space);
 		// Saved before it asks, as a sync asks once what came is saved.
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
-		let wanted: Vec<Hash> = self
-			.log
-			.wrapped_blob_keys()
-			.map(|(sealed, _)| *sealed)
-			.filter(|sealed| {
-				!self.blobs.contains_key(sealed)
-					&& !self.declines.contains(sealed)
-					&& !asked.contains(sealed)
-			})
-			.collect::<BTreeSet<Hash>>()
-			.into_iter()
-			.take(most)
-			.collect();
+		let wanted: Vec<Hash> = self.lacks(asked).into_iter().take(most).collect();
 		self.asks.push(wanted.len());
 		Ok(wanted)
 	}
@@ -333,6 +340,69 @@ impl Holder for Replica {
 			&& Hash::of(&received) == sealed
 		{
 			self.blobs.insert(sealed, received);
+			return Ok(true);
+		}
+		Ok(false)
+	}
+
+	fn part(&self, _: SpaceId, sealed: &Hash) -> Result<u64, Infallible> {
+		Ok(self.parts.get(sealed).map_or(0, |part| part.len() as u64))
+	}
+
+	fn takes_blobs(
+		&mut self,
+		space: SpaceId,
+		peer: &ShortKey,
+		offers: &[(Hash, u64)],
+	) -> Result<Vec<Option<u64>>, Infallible> {
+		let _ = peer;
+		let lacks: BTreeSet<Hash> = self.lacks(&BTreeSet::new()).into_iter().collect();
+		offers
+			.iter()
+			.map(|(sealed, _)| {
+				if lacks.contains(sealed) {
+					self.part(space, sealed).map(Some)
+				} else {
+					Ok(None)
+				}
+			})
+			.collect()
+	}
+
+	fn receive_blob_from(
+		&mut self,
+		_: SpaceId,
+		sealed: Hash,
+		(size, offset): (u64, u64),
+		bytes: &mut dyn Read,
+	) -> Result<bool, Infallible> {
+		self.unsaved.store(0, Ordering::Relaxed);
+		if self.log.wrapped_blob_keys_of(&sealed).is_empty() || self.blobs.contains_key(&sealed) {
+			return Ok(false);
+		}
+		let part = self.parts.entry(sealed).or_default();
+		if offset != part.len() as u64 {
+			if offset != 0 {
+				return Ok(false);
+			}
+			part.clear();
+		}
+		// Written as the bytes come, so that what came stays if the transfer stops.
+		let mut buffer = [0; 4096];
+		loop {
+			match bytes.read(&mut buffer) {
+				Ok(0) => break,
+				Ok(count) => part.extend_from_slice(&buffer[..count]),
+				Err(_) => return Ok(false),
+			}
+		}
+		if (part.len() as u64) < size {
+			return Ok(false);
+		}
+		// Whole: kept if it has its sealed hash, and dropped either way as a part.
+		let whole = self.parts.remove(&sealed).unwrap_or_default();
+		if whole.len() as u64 == size && Hash::of(&whole) == sealed {
+			self.blobs.insert(sealed, whole);
 			return Ok(true);
 		}
 		Ok(false)
@@ -511,14 +581,60 @@ pub(crate) fn sync(
 	sync_over(a, b, a_end, b_end)
 }
 
+/// Syncs two replicas as [`sync`] does, `a` leaving the sealed blobs to `nibkeep/blob/1`.
+pub(crate) fn sync_apart(
+	a: &mut Replica,
+	b: &mut Replica,
+	binding: [u8; 32],
+	budget: Option<usize>,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	let (a_end, b_end) = pipes(a.endpoint, b.endpoint, binding, budget);
+	run_over(a, b, a_end, b_end, Exchange::Apart)
+}
+
+/// Moves the sealed blobs that `synced`, `a`'s sync with `b` apart, left, over
+/// `nibkeep/blob/1`: `a` connects to `b`, and its end is cut after `budget` messages if one
+/// is given. Returns what each side's exchange gave.
+pub(crate) fn move_blobs(
+	a: &mut Replica,
+	b: &mut Replica,
+	binding: [u8; 32],
+	budget: Option<usize>,
+	synced: &Synced,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	let (a_end, b_end) = pipes(a.endpoint, b.endpoint, binding, budget);
+	run_over(a, b, a_end, b_end, Exchange::Blobs(synced))
+}
+
+/// What two sides run over a connection.
+#[derive(Clone, Copy)]
+enum Exchange<'s> {
+	/// A sync.
+	Sync,
+	/// A sync that leaves the blobs apart.
+	Apart,
+	/// The exchange of blobs that a sync apart left.
+	Blobs(&'s Synced),
+}
+
 /// Syncs two replicas over the two ends of a connection: `a` connects to `b`. In a sync that
 /// succeeds, neither side waits for the other, or sends to it, while it holds what it
 /// received unsaved.
 pub(crate) fn sync_over(
 	a: &mut Replica,
 	b: &mut Replica,
+	a_end: Pipe,
+	b_end: Pipe,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	run_over(a, b, a_end, b_end, Exchange::Sync)
+}
+
+fn run_over(
+	a: &mut Replica,
+	b: &mut Replica,
 	mut a_end: Pipe,
 	mut b_end: Pipe,
+	exchange: Exchange<'_>,
 ) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
 	// What a sync that failed received was saved as it ended, as a replica's is.
 	a.unsaved.store(0, Ordering::Relaxed);
@@ -528,11 +644,18 @@ pub(crate) fn sync_over(
 	b_end.watched = Some((b.unsaved.clone(), noted.clone()));
 	let synced = std::thread::scope(|scope| {
 		let initiator = scope.spawn(|| {
-			let synced = nibkeep_sync::initiate(&mut a_end, a);
+			let synced = match exchange {
+				Exchange::Sync => nibkeep_sync::initiate(&mut a_end, a),
+				Exchange::Apart => nibkeep_sync::initiate_apart(&mut a_end, a),
+				Exchange::Blobs(synced) => nibkeep_sync::initiate_blobs(&mut a_end, a, synced),
+			};
 			drop(a_end);
 			synced
 		});
-		let responded = nibkeep_sync::respond(&mut b_end, b);
+		let responded = match exchange {
+			Exchange::Blobs(_) => nibkeep_sync::respond_blobs(&mut b_end, b),
+			Exchange::Sync | Exchange::Apart => nibkeep_sync::respond(&mut b_end, b),
+		};
 		drop(b_end);
 		(initiator.join().expect("the initiator ran"), responded)
 	});

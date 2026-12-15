@@ -7,6 +7,7 @@
 //! The protocol is specified in `docs/spec/sync.md`, and the reasons for it are in
 //! `docs/Technical-design.md`, section 10.
 
+mod blob;
 mod error;
 mod invite;
 mod message;
@@ -17,6 +18,7 @@ mod reconcile;
 mod session;
 mod transport;
 
+pub use blob::{BLOBS_AT_ONCE, blobs_to_move, initiate_blobs, respond_blobs};
 pub use error::{Reason, SyncError};
 pub use invite::{Accepting, Invitation, Inviting, accept, invite};
 pub use message::end_message;
@@ -26,7 +28,9 @@ pub use proof::{
 	CHALLENGES_AT_ONCE, Challenge, MOST_RANGE_LEN, MOST_RANGES, RANGE_LEN, RANGES, Range,
 };
 pub use reconcile::{Holding, item_id};
-pub use session::{BlobBytes, Counts, Holder, SpaceSynced, Synced, hello_of, initiate, respond};
+pub use session::{
+	BlobBytes, Counts, Holder, SpaceSynced, Synced, hello_of, initiate, initiate_apart, respond,
+};
 pub use transport::{MAX_MESSAGE_LEN, Transport, TransportError};
 
 /// How many listings by a recovery code an initiator's hello carries at most: one for each
@@ -38,6 +42,7 @@ pub const MOST_INTRODUCTIONS: usize = 1024;
 pub mod fuzzing {
 	use nibkeep_base::{Hash, SpaceId};
 
+	use crate::blob::{BlobMessage, BlobRead};
 	use crate::message::{InviteMessage, Item, PairMessage, SyncMessage};
 	use crate::reconcile::Reconciling;
 	use crate::{Holding, Reason};
@@ -64,6 +69,66 @@ pub mod fuzzing {
 		SyncMessage::decode(bytes)
 			.ok()
 			.map(|message| message.encode())
+	}
+
+	/// Reads a message of `nibkeep/blob/1`, and writes it out again, if it is one.
+	#[must_use]
+	pub fn blob_message(bytes: &[u8]) -> Option<Vec<u8>> {
+		BlobMessage::decode(bytes)
+			.ok()
+			.map(|message| message.encode())
+	}
+
+	/// Messages of `nibkeep/blob/1`, as seeds for the fuzz targets.
+	#[must_use]
+	pub fn blob_samples() -> Named {
+		let space = SpaceId::from_bytes([5; 16]);
+		let sealed = Hash::of(b"sealed");
+		let signing = nibkeep_crypto::SigningKey::from_bytes(&[6; 32]);
+		vec![
+			("end", BlobMessage::End(Reason::Refused).encode()),
+			(
+				"hello",
+				BlobMessage::Hello(
+					Box::new(signing.short_key()),
+					signing.sign_ed25519("sample", b"hello"),
+				)
+				.encode(),
+			),
+			(
+				"read",
+				BlobMessage::Read(
+					space,
+					vec![
+						BlobRead {
+							sealed,
+							offset: 0,
+							len: None,
+						},
+						BlobRead {
+							sealed,
+							offset: 1 << 20,
+							len: Some(4096),
+						},
+					],
+				)
+				.encode(),
+			),
+			("follows", BlobMessage::Follows(sealed, Some(7)).encode()),
+			("follows-not", BlobMessage::Follows(sealed, None).encode()),
+			("ended", BlobMessage::Ended(space).encode()),
+			(
+				"offer",
+				BlobMessage::Offer(space, vec![(sealed, 7)]).encode(),
+			),
+			(
+				"offsets",
+				BlobMessage::Offsets(space, vec![Some(3), None]).encode(),
+			),
+			("bytes", BlobMessage::Bytes(b"sealed!".to_vec()).encode()),
+			("kept", BlobMessage::Kept(space, 1).encode()),
+			("done", BlobMessage::Done.encode()),
+		]
 	}
 
 	/// Reads a pack to its end, and checks that each item writes out again as it reads;

@@ -104,7 +104,7 @@ pub(crate) enum SyncMessage {
 }
 
 /// A message's items, if it is an array that starts with an unsigned integer: its kind.
-fn kind_and_items(bytes: &[u8]) -> Result<(u64, Vec<Value>), SyncError> {
+pub(crate) fn kind_and_items(bytes: &[u8]) -> Result<(u64, Vec<Value>), SyncError> {
 	let value = cbor::decode(bytes).map_err(|error| SyncError::protocol(error.to_string()))?;
 	kind_and_items_of(value)
 }
@@ -122,7 +122,7 @@ fn kind_and_items_of(value: Value) -> Result<(u64, Vec<Value>), SyncError> {
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "for map_err")]
-fn protocol(error: cbor::Error) -> SyncError {
+pub(crate) fn protocol(error: cbor::Error) -> SyncError {
 	SyncError::protocol(error.to_string())
 }
 
@@ -136,7 +136,7 @@ fn tag_of(value: &Value) -> Result<[u8; 32], SyncError> {
 		.map_err(|_| SyncError::protocol("a tag that is not 32 bytes"))
 }
 
-fn reason_of(value: &Value) -> Result<Reason, SyncError> {
+pub(crate) fn reason_of(value: &Value) -> Result<Reason, SyncError> {
 	let number = u8::from_cbor(value).map_err(protocol)?;
 	Reason::of_number(number).ok_or_else(|| SyncError::protocol("an unknown reason"))
 }
@@ -174,7 +174,7 @@ pub(crate) fn bytes_message(bytes: &[u8]) -> Vec<u8> {
 	message
 }
 
-fn message(kind: u8, mut items: Vec<Value>) -> Vec<u8> {
+pub(crate) fn message(kind: u8, mut items: Vec<Value>) -> Vec<u8> {
 	items.insert(0, kind.to_cbor());
 	cbor::encode(&Value::Array(items))
 }
@@ -186,7 +186,7 @@ fn pake_message(bytes: &[u8], tag: Option<&[u8; 32]>) -> Vec<u8> {
 	message(1, items)
 }
 
-fn wrong_form(kind: u64) -> SyncError {
+pub(crate) fn wrong_form(kind: u64) -> SyncError {
 	SyncError::protocol(format!("a message of kind {kind} of the wrong form"))
 }
 
