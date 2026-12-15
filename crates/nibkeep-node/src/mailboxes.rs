@@ -80,8 +80,8 @@ impl MailboxSyncedWith {
 }
 
 /// How a replica reaches the mailbox endpoints of relays: [`Network`] connects over the
-/// network, through no relay, as [`connect_mailbox`] does; a test may connect over a transport
-/// of its own, such as one to mailboxes in its own process.
+/// network, through no relay; a test may connect over a transport of its own, such as one to
+/// mailboxes in its own process.
 pub trait MailboxConnector {
 	/// A connection to a mailbox endpoint.
 	type Connection: Transport;
