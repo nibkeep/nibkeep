@@ -18,13 +18,18 @@ CREATE TABLE mailboxes (
 	used INTEGER NOT NULL DEFAULT 0,
 	-- The wait time that an owner device set, in days; NULL for the relay's.
 	wait INTEGER,
+	-- A shorter wait time that an owner device set, which holds from `wait_from` on.
+	wait_next INTEGER,
+	wait_from INTEGER,
 	opener BLOB NOT NULL,
 	opened INTEGER NOT NULL,
 	next_order INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
 -- The mailboxes that an order closed, which no token opens again.
 CREATE TABLE closed (mailbox BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE owners (mailbox BLOB, key BLOB, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
+-- The owner devices: since when each is one, and when it leaves, once a set no longer
+-- names it; NULL while one names it.
+CREATE TABLE owners (mailbox BLOB, key BLOB, since INTEGER NOT NULL, leaves INTEGER, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
 CREATE INDEX owners_key ON owners (key);
 CREATE TABLE logs (
 	id INTEGER PRIMARY KEY,
@@ -33,7 +38,8 @@ CREATE TABLE logs (
 	first BLOB NOT NULL,
 	UNIQUE (mailbox, log)
 );
-CREATE TABLE listed (log INTEGER, key BLOB, PRIMARY KEY (log, key)) WITHOUT ROWID;
+-- Each log's access list, as `owners` keeps the owner devices.
+CREATE TABLE listed (log INTEGER, key BLOB, since INTEGER NOT NULL, leaves INTEGER, PRIMARY KEY (log, key)) WITHOUT ROWID;
 CREATE INDEX listed_key ON listed (key);
 -- The key that each listed replica, `by`, added to a log's list.
 CREATE TABLE added (log INTEGER, by BLOB, key BLOB NOT NULL, PRIMARY KEY (log, by)) WITHOUT ROWID;
@@ -133,7 +139,8 @@ CREATE TABLE hidden (
 ) WITHOUT ROWID;
 CREATE INDEX hidden_order ON hidden (mailbox, number);
 
-CREATE TABLE passes (pass BLOB PRIMARY KEY, mailbox BLOB NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
+-- The guest passes until they expire, presented or not.
+CREATE TABLE passes (pass BLOB PRIMARY KEY, mailbox BLOB NOT NULL, until INTEGER NOT NULL, presented INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE INDEX passes_mailbox ON passes (mailbox, until);
 -- The endpoints that presented a pass, until when the relay forwards for them.
 CREATE TABLE guests (endpoint BLOB PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID;

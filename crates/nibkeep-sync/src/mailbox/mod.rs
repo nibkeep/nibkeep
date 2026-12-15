@@ -19,7 +19,9 @@ pub use initiate::{MailboxSession, MailboxSynced, present_guest};
 pub use link::{GuestLink, MailboxLink, NotALink, TOKEN_CONTEXT, Token, from_z_base_32, z_base_32};
 #[cfg(any(test, feature = "testing"))]
 pub use memory::MemoryMailboxes;
-pub use message::{AddedKey, GuestPass, LogState, MailboxState, Order, OrderState, Welcome};
+pub use message::{
+	AddedKey, GuestPass, Leaving, LogState, MailboxState, Order, OrderState, Welcome,
+};
 pub use respond::{
 	Access, Caller, Decided, MailboxOffer, Mailboxes, Refusal, Served, respond_mailbox,
 };
@@ -35,8 +37,13 @@ pub const MOST_LOGS: usize = 256;
 /// ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN)).
 pub const MOST_LISTED: usize = 256;
 
-/// How many owner devices a mailbox has at most; it has at least one.
+/// How many owner devices a mailbox has at most; it has at least one. As many may be
+/// leaving besides, and as many as [`MOST_LISTED`] a log's list.
 pub const MOST_OWNERS: usize = 64;
+
+/// How many keys that listed replicas added a log has at most: one for each owner device and
+/// each listed replica.
+pub const MOST_ADDED: usize = MOST_LISTED + MOST_OWNERS;
 
 /// How many items or blobs one order names at most; it names at least one.
 pub const MOST_IN_ORDER: usize = 1024;
@@ -64,3 +71,7 @@ pub const MOST_CONNECTIONS: usize = 64;
 
 /// How many connections from one endpoint the relay answers at once at most.
 pub const MOST_FROM_ONE: usize = 2;
+
+/// How many connections of one replica's key the relay answers at once at most, once their
+/// hellos proved it, whatever their endpoints.
+pub const MOST_OF_ONE_KEY: usize = 4;

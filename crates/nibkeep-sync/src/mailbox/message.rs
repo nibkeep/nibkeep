@@ -7,7 +7,7 @@ use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 
 use super::{
-	MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS,
+	MOST_ADDED, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS,
 	MOST_WAIT_DAYS, Token,
 };
 use crate::message::{end_message, kind_and_items, message, protocol, reason_of, wrong_form};
@@ -145,7 +145,7 @@ impl std::fmt::Debug for GuestPass {
 }
 
 /// A mailbox's state, as the replica that asks may see it: `[storage, used, wait, upload,
-/// uploaded, owners, logs, orders]`.
+/// uploaded, owners, logs, orders, leaving]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailboxState {
 	/// The storage limit, in bytes.
@@ -158,16 +158,29 @@ pub struct MailboxState {
 	pub upload: u64,
 	/// How many this replica uploaded since the relay's last midnight, in UTC.
 	pub uploaded: u64,
-	/// The owner devices' key IDs, sorted; empty for a replica that is not one.
+	/// The owner devices' key IDs, as the last set named them, sorted; empty for a replica
+	/// that is not one.
 	pub owners: Vec<KeyId>,
 	/// The logs that the replica may use, sorted by their IDs.
 	pub logs: Vec<LogState>,
 	/// The orders that are open or stopped on those logs or on the mailbox, sorted by their
 	/// numbers.
 	pub orders: Vec<OrderState>,
+	/// The owner devices that a set no longer names, which keep their access until they
+	/// leave, sorted by their keys; empty for a replica that is not an owner device.
+	pub leaving: Vec<Leaving>,
 }
 
-/// A log in a mailbox's state: `[log, first, list, added]`.
+/// A key that leaves a mailbox's owner devices or a log's list: `[key, until]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Leaving {
+	/// The key.
+	pub key: KeyId,
+	/// When it leaves, in milliseconds since 1970.
+	pub until: u64,
+}
+
+/// A log in a mailbox's state: `[log, first, list, added, leaving]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogState {
 	/// The log's ID, its space's or group's.
@@ -175,10 +188,13 @@ pub struct LogState {
 	/// The ID of its first change.
 	pub first: ChangeId,
 	/// Its access list: the key IDs of the replicas that may use it besides the owner
-	/// devices, sorted.
+	/// devices, as the last set named them, sorted.
 	pub list: Vec<KeyId>,
 	/// The keys that listed replicas added (`[23]`), sorted.
 	pub added: Vec<AddedKey>,
+	/// The keys that a set of the list no longer names, which keep their access until they
+	/// leave, sorted by their keys.
+	pub leaving: Vec<Leaving>,
 }
 
 /// A key that a listed replica added to a log's access list: `[key, by]`.
@@ -232,6 +248,7 @@ impl MailboxState {
 									})
 									.collect(),
 							),
+							leaving_to_cbor(&log.leaving),
 						])
 					})
 					.collect(),
@@ -251,6 +268,7 @@ impl MailboxState {
 					})
 					.collect(),
 			),
+			leaving_to_cbor(&self.leaving),
 		])
 	}
 
@@ -259,11 +277,37 @@ impl MailboxState {
 		let Value::Array(items) = value else {
 			return Err(wrong());
 		};
-		let [storage, used, wait, upload, uploaded, owners, logs, orders] = items.as_slice() else {
+		let [
+			storage,
+			used,
+			wait,
+			upload,
+			uploaded,
+			owners,
+			logs,
+			orders,
+			leaving,
+		] = items.as_slice()
+		else {
 			return Err(wrong());
 		};
 		let number = |value: &Value| u64::from_cbor(value).map_err(protocol);
 		let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
+		let leaving_of = |value: &Value, most: usize| {
+			sorted_by(
+				value,
+				most,
+				"keys leaving",
+				|value| match value {
+					Value::Array(pair) if pair.len() == 2 => Ok(Leaving {
+						key: key(&pair[0])?,
+						until: number(&pair[1])?,
+					}),
+					_ => Err(wrong()),
+				},
+				|leaving| leaving.key,
+			)
+		};
 		let logs = sorted_by(
 			logs,
 			MOST_LOGS,
@@ -272,22 +316,21 @@ impl MailboxState {
 				let Value::Array(items) = value else {
 					return Err(wrong());
 				};
-				let [log, first, list, added] = items.as_slice() else {
+				let [log, first, list, added, leaving] = items.as_slice() else {
 					return Err(wrong());
 				};
 				Ok(LogState {
 					log: SpaceId::from_cbor(log).map_err(protocol)?,
 					first: ChangeId::from_cbor(first).map_err(protocol)?,
 					list: sorted(list, 0, MOST_LISTED, "keys", key)?,
-					added: sorted(added, 0, MOST_LISTED + MOST_OWNERS, "keys added", |value| {
-						match value {
-							Value::Array(pair) if pair.len() == 2 => Ok(AddedKey {
-								key: key(&pair[0])?,
-								by: key(&pair[1])?,
-							}),
-							_ => Err(wrong()),
-						}
+					added: sorted(added, 0, MOST_ADDED, "keys added", |value| match value {
+						Value::Array(pair) if pair.len() == 2 => Ok(AddedKey {
+							key: key(&pair[0])?,
+							by: key(&pair[1])?,
+						}),
+						_ => Err(wrong()),
 					})?,
+					leaving: leaving_of(leaving, MOST_LISTED)?,
 				})
 			},
 			|log| log.log,
@@ -326,8 +369,19 @@ impl MailboxState {
 			owners: sorted(owners, 0, MOST_OWNERS, "owners", key)?,
 			logs,
 			orders,
+			leaving: leaving_of(leaving, MOST_OWNERS)?,
 		})
 	}
+}
+
+/// Keys leaving, as the state carries them: `[[key, until], ...]`.
+fn leaving_to_cbor(leaving: &[Leaving]) -> Value {
+	Value::Array(
+		leaving
+			.iter()
+			.map(|leaving| Value::Array(vec![leaving.key.to_cbor(), leaving.until.to_cbor()]))
+			.collect(),
+	)
 }
 
 /// The replica's first message.
@@ -818,8 +872,8 @@ mod tests {
 	fn a_state_at_every_limit_fits_in_a_message() {
 		use crate::MAX_MESSAGE_LEN;
 		use crate::mailbox::{
-			AddedKey, LogState, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS,
-			MOST_ORDERS, MOST_OWNERS, MailboxState, Order, OrderState,
+			AddedKey, Leaving, LogState, MOST_ADDED, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS,
+			MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS, MailboxState, Order, OrderState,
 		};
 		let key = |n: usize, salt: u8| KeyId::from_bytes(nth(n, salt));
 		let logs = (0..MOST_LOGS)
@@ -827,11 +881,16 @@ mod tests {
 				log: SpaceId::from_bytes(nth(n, 0)[..16].try_into().expect("16 bytes")),
 				first: ChangeId::from_hash(Hash::of(&nth(n, 1))),
 				list: (0..MOST_LISTED).map(|n| key(n, 2)).collect(),
-				// Each owner device and each listed replica adds one key at most.
-				added: (0..MOST_LISTED + MOST_OWNERS)
+				added: (0..MOST_ADDED)
 					.map(|n| AddedKey {
 						key: key(n, 3),
 						by: key(n, 4),
+					})
+					.collect(),
+				leaving: (0..MOST_LISTED)
+					.map(|n| Leaving {
+						key: key(n, 10),
+						until: u64::MAX,
 					})
 					.collect(),
 			})
@@ -863,6 +922,12 @@ mod tests {
 			owners: (0..MOST_OWNERS).map(|n| key(n, 8)).collect(),
 			logs,
 			orders,
+			leaving: (0..MOST_OWNERS)
+				.map(|n| Leaving {
+					key: key(n, 11),
+					until: u64::MAX,
+				})
+				.collect(),
 		};
 		let encoded = Answer::State(Box::new(state.clone())).encode();
 		assert!(

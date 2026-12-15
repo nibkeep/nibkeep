@@ -295,7 +295,8 @@ pub(super) fn object(
 	Ok(())
 }
 
-/// Lifts the objections to an order, which waits its wait time again from `now`.
+/// Lifts the objections to a stopped order, which waits its wait time again from `now`. An
+/// open order it leaves as it is.
 pub(super) fn lift(
 	db: &Connection,
 	mailbox: &[u8],
@@ -305,7 +306,9 @@ pub(super) fn lift(
 ) -> rusqlite::Result<()> {
 	let due = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
 	let lifted = db
-		.prepare_cached("UPDATE orders SET due = ?3 WHERE mailbox = ?1 AND number = ?2")?
+		.prepare_cached(
+			"UPDATE orders SET due = ?3 WHERE mailbox = ?1 AND number = ?2 AND due IS NULL",
+		)?
 		.execute(params![mailbox, number, due])?;
 	if lifted > 0 {
 		db.prepare_cached("DELETE FROM objections WHERE mailbox = ?1 AND number = ?2")?
