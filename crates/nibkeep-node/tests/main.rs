@@ -34,6 +34,7 @@ mod languages;
 mod leaving;
 mod linked_copies;
 mod logins;
+mod lying_relay;
 mod mailboxes;
 mod merges;
 mod migrations;
