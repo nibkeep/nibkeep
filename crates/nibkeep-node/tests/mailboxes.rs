@@ -334,6 +334,81 @@ fn a_purge_is_ordered_once(
 }
 
 #[test]
+fn a_purge_that_a_restore_undid_is_no_longer_ordered() {
+	let mut devices = crate::common::devices::Devices::new("a purge undone", true);
+	let laptop = devices.pair("laptop", None);
+	let (photo, _) = devices.add(laptop, "photo.jpg", &bytes(7, 2_000));
+	devices.sync(laptop, 0);
+	let relay = TestMailbox::start(&[8; 32]);
+	let (_, link) = mailbox_link(&relay, 8);
+	let at = devices.tick();
+	let network = devices.libraries[laptop]
+		.network(NetworkOptions::LOCAL)
+		.expect("starts");
+	open_mailbox(
+		&mut devices.libraries[laptop],
+		&network,
+		&link,
+		DEFAULT_KEPT,
+		&|| at,
+		&mut devices.rng,
+	)
+	.expect("opens");
+	drop(network);
+	devices.sync(laptop, 0);
+	// The laptop purges the photo and orders the mailbox to carry the purge out.
+	let space = devices.personal();
+	let at = devices.tick();
+	devices.libraries[laptop]
+		.purge(
+			space,
+			photo,
+			&nibkeep_std::CONTENT,
+			None,
+			at,
+			&mut devices.rng,
+		)
+		.expect("purges");
+	let mut ordered = Vec::new();
+	for _ in 0..2 {
+		let at = devices.tick();
+		ordered.extend(
+			through_mailboxes(&mut devices.libraries[laptop], at)[0]
+				.upkeep
+				.ordered
+				.iter()
+				.map(|(number, _)| *number),
+		);
+	}
+	assert_eq!(ordered.len(), 1);
+	// The NAS, an archive node, kept what the purge destroyed, and stops the purge: the
+	// restore counts, the purge keeps nothing purged, and the NAS, an owner device too,
+	// cancels the order as it syncs with the mailbox.
+	devices.sync(laptop, 0);
+	let waiting = devices.libraries[0].waiting_purges().expect("lists");
+	assert_eq!(waiting.len(), 1);
+	let at = devices.tick();
+	devices.libraries[0]
+		.stop_purge(&waiting, at, &mut devices.rng)
+		.expect("stops it");
+	let at = devices.tick();
+	let synced = through_mailboxes(&mut devices.libraries[0], at);
+	assert_eq!(synced[0].upkeep.cancelled, ordered, "{synced:?}");
+	// Nor does the laptop, which takes the restore through the mailbox, order it again.
+	let at = devices.tick();
+	through_mailboxes(&mut devices.libraries[laptop], at);
+	let at = devices.tick();
+	let synced = through_mailboxes(&mut devices.libraries[laptop], at);
+	assert_eq!(synced[0].upkeep.ordered, [], "{synced:?}");
+	assert!(
+		!state(&mut devices.libraries[laptop])
+			.orders
+			.iter()
+			.any(|open| matches!(open.order, Order::Purge { .. }))
+	);
+}
+
+#[test]
 fn an_owner_device_keeps_the_mailbox_in_step() {
 	let mut rng = TestRng::new("mailbox upkeep");
 	let mut laptop = user_library("Ada", "laptop", &mut rng);

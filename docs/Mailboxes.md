@@ -58,7 +58,7 @@ It connects to each mailbox to ask how it stands. `--json` gives the same for sc
 
 The relay cannot tell a real purge from a forged one, as it cannot read your spaces. So it destroys nothing because a device asks: your devices order it, and it waits 30 days before it carries out an order. Meanwhile it no longer hands out what the order names. That way, a device of yours that is lost or infected cannot wipe the mailbox at once.
 
-Your devices order by themselves what your spaces decide: a purge, and a space taken out. A device that disagrees with an order, such as with a purge that does not count for it, stops it. Yours cancel such an order, and the other members' devices object to it, which holds it until you decide:
+Your devices order by themselves what your spaces decide: a purge, and a space taken out. A device that disagrees with an order, such as with a purge that does not count for it, or that a restore undid, stops it. Yours cancel such an order, and the other members' devices object to it, which holds it until you decide:
 
 - `nib mailbox cancel 4` cancels order 4;
 - `nib mailbox lift 4` lifts the objections to it, after which it waits its time again;

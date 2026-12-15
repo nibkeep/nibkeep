@@ -6,11 +6,13 @@
 //! other replicas object to the orders that they do not agree with; opening a mailbox with a
 //! link; what its person asks of it; and the guest passes that links carry.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nibkeep_base::{Hash, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_log::ChangeId;
 use nibkeep_net::{Connection, NetError, Network};
 use nibkeep_sync::mailbox::{
 	GuestLink, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Order, OrderState, Welcome,
@@ -337,8 +339,9 @@ fn keep_in_step(
 		Some(records) => records.ordered(used.mailbox)?,
 		None => BTreeSet::new(),
 	};
+	let mut read = Read::default();
 	for &log in logs {
-		for change in library.counting_purges(log)? {
+		for change in read.purges(library, log)?.clone() {
 			if ordered.contains(&(log, change)) {
 				continue;
 			}
@@ -359,13 +362,12 @@ fn keep_in_step(
 			}
 		}
 	}
-	let mut items = BTreeMap::new();
 	for open in &state.orders {
 		let cancels = match &open.order {
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, &open.order, &mut items)?,
+			_ => disagrees(library, &open.order, &mut read)?,
 		};
 		if cancels {
 			session.cancel(open.number)?;
@@ -385,7 +387,7 @@ fn object(
 	upkeep: &mut MailboxUpkeep,
 ) -> Result<(), NodeError> {
 	let own = library.own_key_id();
-	let mut items = BTreeMap::new();
+	let mut read = Read::default();
 	for open in &state.orders {
 		let OrderState {
 			number,
@@ -400,7 +402,7 @@ fn object(
 		{
 			continue;
 		}
-		if disagrees(library, order, &mut items)? {
+		if disagrees(library, order, &mut read)? {
 			session.object(*number)?;
 			upkeep.objected.push(*number);
 		}
@@ -408,25 +410,50 @@ fn object(
 	Ok(())
 }
 
-/// Whether the replica disagrees with an order: of a purge that it holds and that does not
-/// count, or of bad items that name a change that it holds as accepted. `items` keeps the
-/// item IDs of each log's accepted changes, once read.
-fn disagrees(
-	library: &Library,
-	order: &Order,
-	items: &mut BTreeMap<SpaceId, BTreeSet<[u8; 32]>>,
-) -> Result<bool, NodeError> {
+/// What a replica read of its logs to decide on a mailbox's orders, each once.
+#[derive(Default)]
+struct Read {
+	/// The purges that count in each log, as [`Library::counting_purges`] says.
+	purges: BTreeMap<SpaceId, BTreeSet<ChangeId>>,
+	/// The item IDs of each log's accepted changes.
+	items: BTreeMap<SpaceId, BTreeSet<[u8; 32]>>,
+}
+
+impl Read {
+	/// The purges that count in `log`: each that keeps something purged.
+	fn purges(
+		&mut self,
+		library: &Library,
+		log: SpaceId,
+	) -> Result<&BTreeSet<ChangeId>, NodeError> {
+		Ok(match self.purges.entry(log) {
+			Entry::Occupied(read) => read.into_mut(),
+			Entry::Vacant(unread) => unread.insert(library.counting_purges(log)?),
+		})
+	}
+
+	/// The item IDs of `log`'s accepted changes.
+	fn items(&mut self, library: &Library, log: SpaceId) -> Result<&BTreeSet<[u8; 32]>, NodeError> {
+		Ok(match self.items.entry(log) {
+			Entry::Occupied(read) => read.into_mut(),
+			Entry::Vacant(unread) => unread.insert(library.accepted_items(log)?),
+		})
+	}
+}
+
+/// Whether the replica disagrees with an order: of a purge that it holds and that keeps
+/// nothing purged, as one set aside, or one that a counting change restored, so that the
+/// mailbox would destroy for good what counts again; or of bad items that name a change that
+/// it holds as accepted.
+fn disagrees(library: &Library, order: &Order, read: &mut Read) -> Result<bool, NodeError> {
 	match order {
 		Order::Purge { log, change } if library.holds_space(*log) => {
-			Ok(library.held_change(*log, *change)? == Some(false))
+			Ok(library.held_change(*log, *change)?.is_some()
+				&& !read.purges(library, *log)?.contains(change))
 		}
-		Order::BadItems { log, items: named } if library.holds_space(*log) => {
-			if !items.contains_key(log) {
-				items.insert(*log, library.accepted_items(*log)?);
-			}
-			Ok(items
-				.get(log)
-				.is_some_and(|held| named.iter().any(|item| held.contains(item))))
+		Order::BadItems { log, items } if library.holds_space(*log) => {
+			let held = read.items(library, *log)?;
+			Ok(items.iter().any(|item| held.contains(item)))
 		}
 		_ => Ok(false),
 	}
