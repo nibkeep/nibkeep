@@ -1289,6 +1289,21 @@ impl Holder for Syncing<'_> {
 		peer: &Peer,
 		mut parcel: Parcel,
 	) -> Result<bool, NodeError> {
+		// A relay takes into a log no change of another space, and drops a payload that is
+		// not its change's: a mailbox that sends one lies, and the sync with it ends, keeping
+		// what came before.
+		if matches!(peer, Peer::Mailbox(_)) {
+			if parcel.change.space() != space {
+				return Err(NodeError::MailboxLied("a change of another log"));
+			}
+			if parcel
+				.payload
+				.as_ref()
+				.is_some_and(|payload| payload.hash() != *parcel.change.payload_hash())
+			{
+				return Err(NodeError::MailboxLied("a payload that is not its change's"));
+			}
+		}
 		let wall_millis = (self.now)();
 		let peer = peer.replica();
 		// Of what a replica that the space ended made itself, only what it made without

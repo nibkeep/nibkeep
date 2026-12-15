@@ -814,6 +814,13 @@ pub enum NodeError {
 		"the space {0} still names this mailbox, and only an admin there may take it out; ask one to, then close it"
 	)]
 	MailboxStillNamed(String),
+	/// A mailbox sent what its relay checks and would have refused, so that the relay lies:
+	/// a change of another log, or a payload that is not its change's ([mailbox
+	/// specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
+	#[error(
+		"the mailbox sent {0}, which its relay would have refused: the relay does not keep to the protocol"
+	)]
+	MailboxLied(&'static str),
 	/// A mailbox that this device may not control, as its user does not own it.
 	#[error("only a device of the mailbox's owner may {0}")]
 	OwnersOnly(&'static str),

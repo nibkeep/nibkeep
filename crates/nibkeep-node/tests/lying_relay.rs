@@ -43,11 +43,11 @@ const LIES: [Lie; 14] = [
 ];
 
 /// The lies that a device can tell from the truth, so that its sync with the mailbox fails:
-/// a connection refused or ended. A relay that leaves out what it holds, or serves an old
-/// state, says what may be so; a change that no space's key signed is one that a relay keeps,
-/// as an outsider may send it; and a blob with wrong bytes is refused silently, as from a
-/// replica (`docs/Known-limits.md`, Relays).
-const TOLD: [Lie; 2] = [Lie::Refuses, Lie::Ends];
+/// what the relay's own checks drop, and a connection refused or ended. A relay that leaves
+/// out what it holds, or serves an old state, says what may be so; a change that no space's
+/// key signed is one that a relay keeps, as an outsider may send it; and a blob with wrong
+/// bytes is refused silently, as from a replica (`docs/Known-limits.md`, Relays).
+const TOLD: [Lie; 4] = [Lie::OtherLog, Lie::TamperedPayload, Lie::Refuses, Lie::Ends];
 
 /// The laptop, which opened the person's mailbox and syncs with the relay as it is, and the
 /// phone, which syncs with it as it lies; and a stranger's laptop, whose log at another
