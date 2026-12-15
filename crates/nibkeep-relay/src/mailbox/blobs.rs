@@ -14,8 +14,8 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use super::headers::bytes;
 use super::store::count_upload;
 use super::{
-	Hide, MailboxError, MailboxStore, PART_LIFETIME, TEMPORARY, Work, add_used, hidden, hidden_all,
-	space_id,
+	DAY, Hide, MailboxError, MailboxStore, PART_LIFETIME, TEMPORARY, Work, add_used, hidden,
+	hidden_all, space_id,
 };
 
 /// A blob that one connection writes: no other writes it until this is dropped.
@@ -26,10 +26,12 @@ struct Claim<'a> {
 
 impl<'a> Claim<'a> {
 	fn take(writing: &'a Mutex<HashSet<(i64, Vec<u8>)>>, blob: (i64, Vec<u8>)) -> Option<Self> {
-		let mut claimed = writing.lock().unwrap_or_else(PoisonError::into_inner);
-		claimed
-			.insert(blob.clone())
-			.then_some(Self { writing, blob })
+		let claimed = writing
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.insert(blob.clone());
+		// Made only once claimed: a claim that is dropped gives the blob up.
+		claimed.then(|| Self { writing, blob })
 	}
 }
 
@@ -107,8 +109,55 @@ fn let_go(
 	Ok(if counted { freed } else { 0 })
 }
 
+/// A temporary file that may go for room: its log's row and space ID, its sealed hash, and
+/// its size.
+type Evictable = Vec<(i64, Vec<u8>, Vec<u8>, u64)>;
+
+/// How many bytes over its storage limit a mailbox would be with `bytes` more, and the
+/// temporary files that no order hides, the oldest first, which may go for room.
+fn over_by(db: &Connection, mailbox: &[u8], bytes: u64) -> rusqlite::Result<(u64, Evictable)> {
+	// Nothing new needs no room, though headers and keys took the mailbox over its limit.
+	if bytes == 0 {
+		return Ok((0, Vec::new()));
+	}
+	let (storage, used): (u64, u64) = db
+		.prepare_cached("SELECT storage, used FROM mailboxes WHERE mailbox = ?1")?
+		.query_row([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
+	let over = used.saturating_add(bytes).saturating_sub(storage);
+	if over == 0 {
+		return Ok((0, Vec::new()));
+	}
+	let mut query = db.prepare_cached(
+		"SELECT b.log, l.log, b.sealed, b.written FROM blobs AS b JOIN logs AS l
+		ON l.id = b.log WHERE l.mailbox = ?1 AND b.whole = 1 AND b.kept = 0
+		ORDER BY b.came, b.sealed",
+	)?;
+	let rows = query.query_map([mailbox], |row| {
+		Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+	})?;
+	let mut counted: Evictable = Vec::new();
+	for candidate in rows {
+		let candidate: (i64, Vec<u8>, Vec<u8>, u64) = candidate?;
+		let space = space_id(&candidate.1)?;
+		if !hidden_all(db, mailbox, space)?
+			&& !hidden(db, mailbox, space, Hide::Blob, &candidate.2)?
+		{
+			counted.push(candidate);
+		}
+	}
+	Ok((over, counted))
+}
+
+/// Whether `bytes` more would fit in a mailbox, once the temporary files that may go for
+/// room went. It deletes none.
+pub(super) fn fits(db: &Connection, mailbox: &[u8], bytes: u64) -> rusqlite::Result<bool> {
+	let (over, evictable) = over_by(db, mailbox, bytes)?;
+	Ok(evictable.iter().map(|candidate| candidate.3).sum::<u64>() >= over)
+}
+
 /// Makes room for `bytes` more in a mailbox, deleting temporary files, the oldest first, that
-/// no order hides; whether they fit. It deletes none if deleting all would not do.
+/// no order hides; whether they fit. It deletes none if deleting all would not do. Called
+/// only for bytes that came and count, so that nothing goes for room that is never taken.
 pub(super) fn room_for(
 	store: &MailboxStore,
 	db: &Connection,
@@ -116,34 +165,10 @@ pub(super) fn room_for(
 	mailbox: &[u8],
 	bytes: u64,
 ) -> rusqlite::Result<bool> {
-	let (storage, used): (u64, u64) = db
-		.prepare_cached("SELECT storage, used FROM mailboxes WHERE mailbox = ?1")?
-		.query_row([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
-	let mut over = used.saturating_add(bytes).saturating_sub(storage);
+	let (mut over, candidates) = over_by(db, mailbox, bytes)?;
 	if over == 0 {
 		return Ok(true);
 	}
-	let candidates: Vec<(i64, Vec<u8>, Vec<u8>, u64)> = {
-		let mut query = db.prepare_cached(
-			"SELECT b.log, l.log, b.sealed, b.written FROM blobs AS b JOIN logs AS l
-			ON l.id = b.log WHERE l.mailbox = ?1 AND b.whole = 1 AND b.kept = 0
-			ORDER BY b.came, b.sealed",
-		)?;
-		let rows = query.query_map([mailbox], |row| {
-			Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-		})?;
-		let mut counted: Vec<(i64, Vec<u8>, Vec<u8>, u64)> = Vec::new();
-		for candidate in rows {
-			let candidate: (i64, Vec<u8>, Vec<u8>, u64) = candidate?;
-			let space = space_id(&candidate.1)?;
-			if !hidden_all(db, mailbox, space)?
-				&& !hidden(db, mailbox, space, Hide::Blob, &candidate.2)?
-			{
-				counted.push(candidate);
-			}
-		}
-		counted
-	};
 	let evictable: u64 = candidates.iter().map(|candidate| candidate.3).sum();
 	if evictable < over {
 		return Ok(false);
@@ -208,7 +233,11 @@ pub(super) fn expire(
 		let freed = if whole {
 			let_go(store, db, work, (&mailbox, &space, log), &sealed)?
 		} else {
-			delete(store, db, work, &mailbox, &space, log, &sealed)?
+			// A part that an order hides is not counted.
+			let counted = !hidden_all(db, &mailbox, space_id(&space)?)?
+				&& !hidden(db, &mailbox, space_id(&space)?, Hide::Blob, &sealed)?;
+			let freed = delete(store, db, work, &mailbox, &space, log, &sealed)?;
+			if counted { freed } else { 0 }
 		};
 		add_used(db, &mailbox, -freed)?;
 		count += 1;
@@ -262,7 +291,9 @@ pub(super) fn read<'a>(
 }
 
 /// For each offer, the offset from which the mailbox takes the blob, as
-/// [`Mailboxes::takes_blobs`] says.
+/// [`Mailboxes::takes_blobs`] says: the end of the part that it holds. It plans within the
+/// sender's upload limit and the room that the mailbox has or can make, but sets nothing
+/// aside and deletes nothing: the bytes count, and make room, as they come.
 ///
 /// [`Mailboxes::takes_blobs`]: nibkeep_sync::mailbox::Mailboxes::takes_blobs
 pub(super) fn takes(
@@ -273,7 +304,7 @@ pub(super) fn takes(
 ) -> Result<Vec<Option<u64>>, MailboxError> {
 	let now = store.time();
 	let limit = store.settings().upload;
-	store.write(|db, work| {
+	store.read(|db| {
 		let mailbox = caller.mailbox.as_bytes();
 		let Some(row) = super::log_row(db, mailbox, log)? else {
 			return Ok(vec![None; offers.len()]);
@@ -281,26 +312,25 @@ pub(super) fn takes(
 		if hidden_all(db, mailbox, log)? {
 			return Ok(vec![None; offers.len()]);
 		}
-		let payer = super::store::payer(db, mailbox, row.id, caller.key.id())?;
+		let payer = super::store::payer(db, mailbox, caller.key.id())?;
 		let allowed = limit.saturating_sub(super::store::uploaded(db, mailbox, payer, now)?);
 		let mut planned: u64 = 0;
 		let mut taken = Vec::with_capacity(offers.len());
 		for offer in offers {
 			let key = bytes(&offer.sealed);
 			let held = self::row(db, row.id, &key)?;
+			let part = held.map_or(0, |held| held.written);
 			if held.is_some_and(|held| held.whole)
+				|| part > offer.size
 				|| hidden(db, mailbox, log, Hide::Blob, &key)?
 				|| (!offer.kept && gone(db, row.id, &key)?)
 			{
 				taken.push(None);
 				continue;
 			}
-			let part = held
-				.filter(|held| held.size == offer.size)
-				.map_or(0, |held| held.written);
-			let rest = offer.size.saturating_sub(part);
+			let rest = offer.size - part;
 			let fits = planned.saturating_add(rest) <= allowed
-				&& room_for(store, db, work, mailbox, planned.saturating_add(rest))?;
+				&& fits(db, mailbox, planned.saturating_add(rest))?;
 			if !fits {
 				taken.push(None);
 				continue;
@@ -312,16 +342,173 @@ pub(super) fn takes(
 	})
 }
 
-/// What a blob's bytes came to.
-enum Came {
-	/// The bytes, `count` of them after `from`, and whether the connection gave out first.
-	Bytes { from: u64, count: u64, cut: bool },
-	/// None: the mailbox does not take the blob.
-	Refused,
+/// How many bytes of a blob the mailbox sets aside at once while they come: counted against
+/// the sender's upload limit before they come, and given back if they do not.
+const SLICE: u64 = 1 << 20;
+
+/// What a step of a blob's transfer comes to.
+enum Step {
+	/// Take at most so many bytes more, set aside on the day given.
+	Take(u64, u64),
+	/// All the blob's bytes are there: check their hash.
+	Check,
+	/// Stop, the part kept, or none if it was not taken: whether the blob is whole.
+	Stop(bool),
+	/// Stop, and cut the file back to the part, as the bytes that came are not kept.
+	CutBack,
 }
 
-/// Takes a blob's bytes from `offset` on, as [`Mailboxes::receive_blob_from`] says. The
-/// database is not held while they come.
+/// A transfer of a blob's bytes, which one connection holds alone.
+struct Transfer<'a> {
+	store: &'a MailboxStore,
+	caller: &'a Caller,
+	log: SpaceId,
+	/// The log's row.
+	row: i64,
+	key: Vec<u8>,
+	offer: &'a MailboxOffer,
+	/// The end of the part.
+	at: u64,
+}
+
+impl Transfer<'_> {
+	fn mailbox(&self) -> &[u8] {
+		self.caller.mailbox.as_bytes()
+	}
+
+	/// Whether the mailbox counts the blob's bytes: no order hides it.
+	fn counted(&self, db: &Connection) -> rusqlite::Result<bool> {
+		Ok(!hidden_all(db, self.mailbox(), self.log)?
+			&& !hidden(db, self.mailbox(), self.log, Hide::Blob, &self.key)?)
+	}
+
+	/// Begins: the part must end where the replica begins, so that no transfer cuts what
+	/// another wrote, nor gives the blob a size or a label.
+	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
+		if !self.counted(db)? || (!self.offer.kept && gone(db, self.row, &self.key)?) {
+			return Ok(Some(Step::Stop(false)));
+		}
+		match self::row(db, self.row, &self.key)? {
+			Some(held) if held.whole => return Ok(Some(Step::Stop(true))),
+			Some(held) if held.written != self.at || held.written > self.offer.size => {
+				return Ok(Some(Step::Stop(false)));
+			}
+			Some(_) => {}
+			None if self.at != 0 => return Ok(Some(Step::Stop(false))),
+			None => {
+				db.prepare_cached(
+					"INSERT INTO blobs (log, sealed, size, kept, came, written, whole, touched)
+					VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?5)",
+				)?
+				.execute(params![
+					self.row,
+					self.key,
+					self.offer.size,
+					self.offer.kept,
+					now
+				])?;
+			}
+		}
+		Ok(None)
+	}
+
+	/// Settles the bytes that came, `came` of those set aside, and sets the next aside.
+	fn step(
+		&mut self,
+		db: &Connection,
+		work: &mut Work,
+		came: Option<(u64, u64, u64, bool)>,
+		now: u64,
+	) -> rusqlite::Result<Step> {
+		let mailbox = self.mailbox().to_vec();
+		let payer = super::store::payer(db, &mailbox, self.caller.key.id())?;
+		if let Some((set_aside, day, count, cut)) = came {
+			super::store::give_back(db, &mailbox, payer, set_aside - count, day)?;
+			let held = self::row(db, self.row, &self.key)?;
+			if !held.is_some_and(|held| !held.whole && held.written == self.at) {
+				// An order deleted the part meanwhile.
+				work.files.push(
+					self.store
+						.blob_path(&mailbox, self.log.as_bytes(), &self.key),
+				);
+				return Ok(Step::Stop(false));
+			}
+			// Room is made only for bytes that came, and count.
+			if !self.counted(db)? || !room_for(self.store, db, work, &mailbox, count)? {
+				return Ok(Step::CutBack);
+			}
+			add_used(db, &mailbox, i64::try_from(count).unwrap_or(i64::MAX))?;
+			self.at += count;
+			db.prepare_cached(
+				"UPDATE blobs SET written = ?3, touched = ?4 WHERE log = ?1 AND sealed = ?2",
+			)?
+			.execute(params![self.row, self.key, self.at, now])?;
+			if cut || count < set_aside {
+				return Ok(Step::Stop(false));
+			}
+		}
+		if self.at == self.offer.size {
+			return Ok(Step::Check);
+		}
+		let limit = self.store.settings().upload;
+		let allowed = limit.saturating_sub(super::store::uploaded(db, &mailbox, payer, now)?);
+		let next = SLICE.min(self.offer.size - self.at).min(allowed);
+		if next == 0 {
+			return Ok(Step::Stop(false));
+		}
+		count_upload(db, &mailbox, payer, next, now)?;
+		Ok(Step::Take(next, now / DAY))
+	}
+
+	/// Ends once all the bytes are there and their hash and length are `hashed`: the blob is
+	/// whole, of the size and with the label of this transfer, if they are its bytes; else
+	/// none of them is kept.
+	fn end(
+		&self,
+		db: &Connection,
+		work: &mut Work,
+		hashed: (Hash, u64),
+		now: u64,
+	) -> rusqlite::Result<bool> {
+		let mailbox = self.mailbox();
+		let held = self::row(db, self.row, &self.key)?;
+		if !held.is_some_and(|held| !held.whole && held.written == self.at) {
+			return Ok(false);
+		}
+		if hashed == (self.offer.sealed, self.at) {
+			db.prepare_cached(
+				"UPDATE blobs SET size = ?3, kept = ?4, whole = 1, came = ?5
+				WHERE log = ?1 AND sealed = ?2",
+			)?
+			.execute(params![self.row, self.key, self.at, self.offer.kept, now])?;
+			if self.offer.kept {
+				db.prepare_cached("DELETE FROM gone WHERE log = ?1 AND sealed = ?2")?
+					.execute(params![self.row, self.key])?;
+			}
+			return Ok(true);
+		}
+		// Bytes that are not the blob's: none of them is kept.
+		let counted = self.counted(db)?;
+		let freed = delete(
+			self.store,
+			db,
+			work,
+			mailbox,
+			self.log.as_bytes(),
+			self.row,
+			&self.key,
+		)?;
+		if counted {
+			add_used(db, mailbox, -freed)?;
+		}
+		Ok(false)
+	}
+}
+
+/// Takes a blob's bytes from `offset` on, as [`Mailboxes::receive_blob_from`] says, in
+/// slices: each is counted against the sender's upload limit, by the day on which it is set
+/// aside, before it comes, and takes room once it came. The database is not held while they
+/// come.
 ///
 /// [`Mailboxes::receive_blob_from`]: nibkeep_sync::mailbox::Mailboxes::receive_blob_from
 pub(super) fn receive(
@@ -332,120 +519,72 @@ pub(super) fn receive(
 	offset: u64,
 	reading: &mut dyn Read,
 ) -> Result<bool, MailboxError> {
-	let now = store.time();
-	let limit = store.settings().upload;
 	let mailbox = caller.mailbox.as_bytes();
 	let key = bytes(&offer.sealed);
-	let path = store.blob_path(mailbox, log.as_bytes(), &key);
-	// Set aside what the mailbox will take: the part, and how many bytes more.
-	let begun = store.write(|db, _| {
-		let Some(row) = super::log_row(db, mailbox, log)? else {
-			return Ok(None);
-		};
-		if hidden_all(db, mailbox, log)? || hidden(db, mailbox, log, Hide::Blob, &key)? {
-			return Ok(None);
-		}
-		let payer = super::store::payer(db, mailbox, row.id, caller.key.id())?;
-		let allowed = limit.saturating_sub(super::store::uploaded(db, mailbox, payer, now)?);
-		match self::row(db, row.id, &key)? {
-			Some(held) if held.whole => return Ok(Some((row.id, payer, 0, 0, true))),
-			Some(held) if held.size == offer.size && offset <= held.written => {
-				// What lies past the offset is written again.
-				let cut = held.written - offset;
-				db.prepare_cached(
-					"UPDATE blobs SET written = ?3, touched = ?4 WHERE log = ?1 AND sealed = ?2",
-				)?
-				.execute(params![row.id, key, offset, now])?;
-				add_used(db, mailbox, -i64::try_from(cut).unwrap_or(i64::MAX))?;
-			}
-			Some(_) if offset > 0 => return Ok(None),
-			held => {
-				// A part of another size, or none: it begins anew, labelled by this offer.
-				if let Some(held) = held {
-					add_used(
-						db,
-						mailbox,
-						-i64::try_from(held.written).unwrap_or(i64::MAX),
-					)?;
-				}
-				db.prepare_cached(
-					"INSERT OR REPLACE INTO blobs
-					(log, sealed, size, kept, came, written, whole, touched)
-					VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?5)",
-				)?
-				.execute(params![row.id, key, offer.size, offer.kept, now])?;
-			}
-		}
-		let most = offer.size.saturating_sub(offset).min(allowed);
-		Ok(Some((row.id, payer, offset, most, false)))
-	})?;
-	let Some((row, payer, from, most, whole)) = begun else {
+	let Some(row) = store.read(|db| Ok(super::log_row(db, mailbox, log)?.map(|row| row.id)))?
+	else {
 		return Ok(false);
 	};
-	if whole {
-		return Ok(true);
-	}
+	// No other connection writes the blob meanwhile, nor does the time delete its part.
 	let Some(_claim) = Claim::take(&store.shared.writing, (row, key.clone())) else {
-		// Another connection writes it now.
 		return Ok(false);
 	};
-	let came = write_part(&path, from, most, reading)?;
-	let Came::Bytes { from, count, cut } = came else {
-		return Ok(false);
+	let mut transfer = Transfer {
+		store,
+		caller,
+		log,
+		row,
+		key,
+		offer,
+		at: offset,
 	};
-	let end = from + count;
-	let sealed = if !cut && end == offer.size {
-		Some(hash_of(&path)?)
-	} else {
-		None
-	};
-	store.write(|db, work| {
-		let updated = db
-			.prepare_cached(
-				"UPDATE blobs SET written = ?3, touched = ?4 WHERE log = ?1 AND sealed = ?2
-				AND whole = 0",
-			)?
-			.execute(params![row, key, end, now])?;
-		count_upload(db, mailbox, payer, count, now)?;
-		if updated == 0 {
-			// An order or the time deleted the part meanwhile.
-			work.files.push(path.clone());
-			return Ok(false);
+	let path = store.blob_path(mailbox, log.as_bytes(), &transfer.key);
+	let begun = store.write(|db, work| {
+		let now = store.time();
+		match transfer.begin(db, now)? {
+			Some(step) => Ok(step),
+			None => Ok(transfer.step(db, work, None, now)?),
 		}
-		add_used(db, mailbox, i64::try_from(count).unwrap_or(i64::MAX))?;
-		match sealed {
-			Some(hash) if hash == offer.sealed => {
-				db.prepare_cached(
-					"UPDATE blobs SET whole = 1, came = ?3 WHERE log = ?1 AND sealed = ?2",
-				)?
-				.execute(params![row, key, now])?;
-				let kept: bool = db
-					.prepare_cached("SELECT kept FROM blobs WHERE log = ?1 AND sealed = ?2")?
-					.query_row(params![row, key], |row| row.get(0))?;
-				if kept {
-					db.prepare_cached("DELETE FROM gone WHERE log = ?1 AND sealed = ?2")?
-						.execute(params![row, key])?;
+	})?;
+	let mut file = None;
+	let mut step = begun;
+	let mut buffer = vec![0; 64 * 1024];
+	loop {
+		match step {
+			Step::Stop(whole) => return Ok(whole),
+			Step::CutBack => {
+				if let Some(file) = &file {
+					cut_back(file, transfer.at)?;
 				}
-				Ok(true)
+				return Ok(false);
 			}
-			Some(_) => {
-				// Bytes that are not the blob's: none of them is kept.
-				let freed = delete(store, db, work, mailbox, log.as_bytes(), row, &key)?;
-				add_used(db, mailbox, -freed)?;
-				Ok(false)
+			Step::Check => break,
+			Step::Take(set_aside, day) => {
+				let part = match &mut file {
+					Some(part) => part,
+					None => file.insert(open_part(&path, transfer.at)?),
+				};
+				let (count, cut) = write_part(part, set_aside, reading, &mut buffer)?;
+				step =
+					store.write(|db, work| {
+						Ok(transfer.step(
+							db,
+							work,
+							Some((set_aside, day, count, cut)),
+							store.time(),
+						)?)
+					})?;
 			}
-			None => Ok(false),
 		}
-	})
+	}
+	drop(file);
+	let hashed = hash_of(&path, transfer.at)?;
+	store.write(|db, work| Ok(transfer.end(db, work, hashed, store.time())?))
 }
 
-/// Writes at most `most` bytes from `reading` into a part's file at `from`.
-fn write_part(
-	path: &std::path::Path,
-	from: u64,
-	most: u64,
-	reading: &mut dyn Read,
-) -> Result<Came, MailboxError> {
+/// Opens a part's file to write at its end, `at`, cutting off what lies past it: bytes
+/// that a transfer wrote but the database did not count.
+fn open_part(path: &std::path::Path, at: u64) -> io::Result<fs::File> {
 	if let Some(folder) = path.parent() {
 		super::private_folder(folder)?;
 	}
@@ -454,12 +593,25 @@ fn write_part(
 	#[cfg(unix)]
 	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 	let mut file = options.open(path)?;
-	file.set_len(from)?;
-	file.seek(SeekFrom::Start(from))?;
-	if most == 0 {
-		return Ok(Came::Refused);
-	}
-	let mut buffer = vec![0; 64 * 1024];
+	file.set_len(at)?;
+	file.seek(SeekFrom::Start(at))?;
+	Ok(file)
+}
+
+/// Cuts a part's file back to its end, `at`, past which the bytes are not kept.
+fn cut_back(file: &fs::File, at: u64) -> io::Result<()> {
+	file.set_len(at)?;
+	file.sync_data()
+}
+
+/// Writes at most `most` bytes from `reading` at the file's end: how many, and whether the
+/// connection gave out first.
+fn write_part(
+	file: &mut fs::File,
+	most: u64,
+	reading: &mut dyn Read,
+	buffer: &mut [u8],
+) -> io::Result<(u64, bool)> {
 	let mut count: u64 = 0;
 	let mut cut = false;
 	while count < most {
@@ -481,19 +633,21 @@ fn write_part(
 		}
 	}
 	file.sync_data()?;
-	Ok(Came::Bytes { from, count, cut })
+	Ok((count, cut))
 }
 
-/// The hash of a file's bytes.
-fn hash_of(path: &std::path::Path) -> io::Result<Hash> {
-	let mut file = fs::File::open(path)?;
+/// The hash of a file's first `length` bytes, and how many it has of them.
+fn hash_of(path: &std::path::Path, length: u64) -> io::Result<(Hash, u64)> {
+	let mut file = fs::File::open(path)?.take(length);
 	let mut hasher = Hasher::new();
 	let mut buffer = vec![0; 64 * 1024];
+	let mut count: u64 = 0;
 	loop {
 		let read = file.read(&mut buffer)?;
 		if read == 0 {
-			return Ok(hasher.finalize());
+			return Ok((hasher.finalize(), count));
 		}
 		hasher.update(&buffer[..read]);
+		count += read as u64;
 	}
 }

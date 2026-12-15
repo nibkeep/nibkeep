@@ -111,6 +111,19 @@ pub trait Mailboxes {
 	/// Returns an error if the store cannot be read.
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, Self::Error>;
 
+	/// Whether `caller`'s key may hold this connection, once a hello proved it: the relay
+	/// answers at most [`MOST_OF_ONE_KEY`] of one key at once. A store that counts them
+	/// holds the place until it, the connection's own clone, is dropped. Always by default.
+	///
+	/// [`MOST_OF_ONE_KEY`]: super::MOST_OF_ONE_KEY
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store fails.
+	fn connect(&mut self, _caller: &Caller) -> Result<bool, Self::Error> {
+		Ok(true)
+	}
+
 	/// As [`Mailboxes::access`], once a hello checked: the store notes here the endpoint that
 	/// `caller`'s key uses, for the relay's forwarding. Calls `access` by default.
 	///
@@ -172,7 +185,10 @@ pub trait Mailboxes {
 	/// `[23]`, from a replica that may use `log`: adds `key` to the log's access list until an
 	/// owner device next sets it, in place of the key that `caller` added there before. Only an
 	/// owner device or a replica that the list itself names may add one: a replica whose key
-	/// was added gets [`Refusal::NotAllowed`].
+	/// was added gets [`Refusal::NotAllowed`]. Where the log holds [`MOST_ADDED`] keys added
+	/// already, as while keys leave, one that added none there gets [`Refusal::Busy`].
+	///
+	/// [`MOST_ADDED`]: super::MOST_ADDED
 	///
 	/// # Errors
 	///
@@ -456,6 +472,9 @@ fn respond_with<T: Transport, M: Mailboxes>(
 			Some(token),
 		),
 	};
+	if !mailboxes.connect(&caller).map_err(SyncError::holder)? {
+		return Err(SyncError::Busy);
+	}
 	if let Some(token) = token {
 		let opens = token.verify(&transport.own_endpoint())
 			&& mailboxes.now() <= token.expires
@@ -620,9 +639,12 @@ fn seen(mut state: MailboxState, access: &Access) -> MailboxState {
 	let listed: BTreeSet<SpaceId> = access.logs.iter().copied().collect();
 	if !access.owner {
 		state.owners.clear();
+		state.leaving.clear();
 	}
 	state.owners.sort_unstable();
 	state.owners.dedup();
+	state.leaving.sort_unstable();
+	state.leaving.dedup_by_key(|leaving| leaving.key);
 	state.logs.retain(|log| listed.contains(&log.log));
 	state.logs.sort_by_key(|log| log.log);
 	state.logs.dedup_by_key(|log| log.log);

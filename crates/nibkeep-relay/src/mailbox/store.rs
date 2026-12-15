@@ -12,16 +12,18 @@ use nibkeep_log::{
 	WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_sync::mailbox::{
-	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_PASSES, MailboxOffer,
-	MailboxState, Mailboxes, Order, PASS_LIFETIME, Refusal, Token,
+	Access, AddedKey, Caller, Decided, GuestPass, Leaving, LogState, MOST_ADDED, MOST_LISTED,
+	MOST_LOGS, MOST_OF_ONE_KEY, MOST_OWNERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes,
+	Order, PASS_LIFETIME, Refusal, Token,
 };
 use nibkeep_sync::{BlobBytes, Holding, item_id};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{SqlHeaderStore, bytes, decoded};
+use super::keys::{self, Keys};
 use super::{
 	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, add_used, hidden, hidden_all,
-	key_id, log_row, orders, owners, space_id,
+	key_id, log_row, orders, owners, recount, space_id,
 };
 
 /// The item ID of a change, complete or not.
@@ -43,33 +45,10 @@ pub(super) fn wait_days(db: &Connection, mailbox: &[u8], relay: u32) -> rusqlite
 	Ok(set.flatten().unwrap_or(relay))
 }
 
-/// Who pays for what `caller` uploads to a log: itself, if it is an owner device or on the
-/// log's list; else the listed replica that added its key.
-pub(super) fn payer(
-	db: &Connection,
-	mailbox: &[u8],
-	log: i64,
-	caller: KeyId,
-) -> rusqlite::Result<KeyId> {
-	let key = caller.as_bytes();
-	let own: bool = db
-		.prepare_cached(
-			"SELECT EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?3)
-			OR EXISTS (SELECT 1 FROM listed WHERE log = ?2 AND key = ?3)",
-		)?
-		.query_row(params![mailbox, log, key], |row| row.get(0))?;
-	if own {
-		return Ok(caller);
-	}
-	let by: Option<Vec<u8>> = db
-		.prepare_cached("SELECT MIN(by) FROM added WHERE log = ?1 AND key = ?2")?
-		.query_row(params![log, key], |row| row.get(0))?;
-	by.map_or(Ok(caller), |by| key_id(&by))
-}
-
-/// Whose upload limit binds `caller` in a mailbox: its own, if it is an owner device or on a
-/// list; else that of the listed replica that added its key.
-fn mailbox_payer(db: &Connection, mailbox: &[u8], caller: KeyId) -> rusqlite::Result<KeyId> {
+/// Whose upload limit binds `caller` in a mailbox, in every log, and whose waiting changes
+/// count with its own: its own, if it is an owner device or on a list; else that of the
+/// listed replica that added its key. The state shows the same.
+pub(super) fn payer(db: &Connection, mailbox: &[u8], caller: KeyId) -> rusqlite::Result<KeyId> {
 	let key = caller.as_bytes();
 	let by: Option<Vec<u8>> = db
 		.prepare_cached(
@@ -130,6 +109,43 @@ pub(super) fn count_upload(
 	)?
 	.execute(params![mailbox, key.as_bytes(), now / DAY, total])?;
 	Ok(())
+}
+
+/// Gives back `bytes` that `key` set aside on `day` but did not upload: only on that day, as
+/// a later one counts anew.
+pub(super) fn give_back(
+	db: &Connection,
+	mailbox: &[u8],
+	key: KeyId,
+	bytes: u64,
+	day: u64,
+) -> rusqlite::Result<()> {
+	if bytes > 0 {
+		db.prepare_cached(
+			"UPDATE uploads SET bytes = MAX(0, bytes - ?3) WHERE mailbox = ?1 AND key = ?2
+			AND day = ?4",
+		)?
+		.execute(params![mailbox, key.as_bytes(), bytes, day])?;
+	}
+	Ok(())
+}
+
+/// Key IDs as the database keeps them.
+fn key_ids(keys: &[Vec<u8>]) -> rusqlite::Result<Vec<KeyId>> {
+	keys.iter().map(|key| key_id(key)).collect()
+}
+
+/// Keys leaving, as the database keeps them.
+fn leaving_keys(leaving: &[(Vec<u8>, u64)]) -> rusqlite::Result<Vec<Leaving>> {
+	leaving
+		.iter()
+		.map(|(key, until)| {
+			Ok(Leaving {
+				key: key_id(key)?,
+				until: *until,
+			})
+		})
+		.collect()
 }
 
 fn size(bytes: &[u8]) -> u64 {
@@ -224,7 +240,14 @@ pub(super) fn drop_expired(db: &Connection, now: u64) -> Result<usize, MailboxEr
 			delta -= drop_keys(db, row, *id)?;
 		}
 		dropped += gone.len();
-		add_used(db, &mailbox, delta)?;
+		// What an order hides is not counted, so the mailbox is counted anew where one
+		// hides any of the log.
+		let hides = Hides::of(db, &mailbox, space_id(&log)?)?;
+		if hides.all || !hides.changes.is_empty() || !hides.content.is_empty() {
+			recount(db, &mailbox)?;
+		} else {
+			add_used(db, &mailbox, delta)?;
+		}
 	}
 	Ok(dropped)
 }
@@ -324,6 +347,29 @@ impl Mailboxes for MailboxStore {
 		self.time()
 	}
 
+	fn connect(&mut self, caller: &Caller) -> Result<bool, MailboxError> {
+		if self.place.is_some() {
+			return Ok(true);
+		}
+		let key = caller.key.id();
+		let mut connected = self
+			.shared
+			.connected
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let count = connected.entry(key).or_default();
+		if *count >= MOST_OF_ONE_KEY {
+			return Ok(false);
+		}
+		*count += 1;
+		drop(connected);
+		self.place = Some(super::Place {
+			shared: self.shared.clone(),
+			key,
+		});
+		Ok(true)
+	}
+
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
 		self.read(|db| Ok(access(db, caller)?))
 	}
@@ -361,15 +407,16 @@ impl Mailboxes for MailboxStore {
 				.prepare_cached("SELECT opener FROM mailboxes WHERE mailbox = ?1")?
 				.query_row([mailbox], |row| row.get(0))
 				.optional()?;
+			// Again to the replica that opened it, while it is an owner device.
 			if let Some(opener) = opener {
-				return Ok(opener == key.as_bytes());
+				return Ok(opener == key.as_bytes() && owners(db, mailbox)?.contains(&key));
 			}
 			db.prepare_cached(
 				"INSERT INTO mailboxes (mailbox, storage, opener, opened) VALUES (?1, ?2, ?3, ?4)",
 			)?
 			.execute(params![mailbox, token.storage, key.as_bytes(), now])?;
-			db.prepare_cached("INSERT INTO owners (mailbox, key) VALUES (?1, ?2)")?
-				.execute(params![mailbox, key.as_bytes()])?;
+			db.prepare_cached("INSERT INTO owners (mailbox, key, since) VALUES (?1, ?2, ?3)")?
+				.execute(params![mailbox, key.as_bytes(), now])?;
 			Ok(true)
 		})
 	}
@@ -381,13 +428,14 @@ impl Mailboxes for MailboxStore {
 	) -> Result<Option<u64>, MailboxError> {
 		let now = self.time();
 		self.write(|db, _| {
+			// A pass works once, and counts among the mailbox's until it expires.
 			let until: Option<u64> = db
-				.prepare_cached("SELECT until FROM passes WHERE pass = ?1")?
+				.prepare_cached(
+					"UPDATE passes SET presented = 1 WHERE pass = ?1 AND presented = 0
+					RETURNING until",
+				)?
 				.query_row([pass.as_slice()], |row| row.get(0))
 				.optional()?;
-			// A pass works once.
-			db.prepare_cached("DELETE FROM passes WHERE pass = ?1")?
-				.execute([pass.as_slice()])?;
 			if until.is_none_or(|until| now > until) {
 				return Ok(None);
 			}
@@ -411,13 +459,7 @@ impl Mailboxes for MailboxStore {
 				let Some(row) = log_row(db, mailbox, log)? else {
 					continue;
 				};
-				let list = {
-					let mut query =
-						db.prepare_cached("SELECT key FROM listed WHERE log = ?1 ORDER BY key")?;
-					let keys = query.query_map([row.id], |row| row.get::<_, Vec<u8>>(0))?;
-					keys.map(|key| key_id(&key?))
-						.collect::<rusqlite::Result<Vec<_>>>()?
-				};
+				let (list, leaving) = keys::read(db, Keys::List(row.id))?;
 				let mut added = {
 					let mut query =
 						db.prepare_cached("SELECT key, by FROM added WHERE log = ?1")?;
@@ -438,24 +480,22 @@ impl Mailboxes for MailboxStore {
 				logs.push(LogState {
 					log,
 					first: row.first,
-					list,
+					list: key_ids(&list)?,
 					added,
+					leaving: leaving_keys(&leaving)?,
 				});
 			}
+			let (owners, leaving) = keys::read(db, Keys::Owners(mailbox))?;
 			Ok(MailboxState {
 				storage,
 				used,
 				wait: wait_days(db, mailbox, settings.wait)?,
 				upload: settings.upload,
-				uploaded: uploaded(
-					db,
-					mailbox,
-					mailbox_payer(db, mailbox, caller.key.id())?,
-					now,
-				)?,
-				owners: owners(db, mailbox)?.into_iter().collect(),
+				uploaded: uploaded(db, mailbox, payer(db, mailbox, caller.key.id())?, now)?,
+				owners: key_ids(&owners)?,
 				logs,
 				orders: orders::states(db, mailbox)?,
+				leaving: leaving_keys(&leaving)?,
 			})
 		})
 	}
@@ -467,6 +507,8 @@ impl Mailboxes for MailboxStore {
 		first: ChangeId,
 		list: &[KeyId],
 	) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
+		let relay_wait = self.settings().wait;
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
 			let row = match log_row(db, mailbox, log)? {
@@ -476,8 +518,7 @@ impl Mailboxes for MailboxStore {
 					)));
 				}
 				Some(row) => {
-					db.prepare_cached("DELETE FROM listed WHERE log = ?1")?
-						.execute([row.id])?;
+					// The keys that listed replicas added hold until the list is set.
 					db.prepare_cached("DELETE FROM added WHERE log = ?1")?
 						.execute([row.id])?;
 					row.id
@@ -500,11 +541,15 @@ impl Mailboxes for MailboxStore {
 					db.last_insert_rowid()
 				}
 			};
-			let mut insert =
-				db.prepare_cached("INSERT OR IGNORE INTO listed (log, key) VALUES (?1, ?2)")?;
-			for key in list {
-				insert.execute(params![row, key.as_bytes()])?;
-			}
+			let leaves = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
+			keys::set(
+				db,
+				mailbox,
+				Keys::List(row),
+				list,
+				(now, leaves),
+				MOST_LISTED,
+			)?;
 			Ok(Ok(()))
 		})
 	}
@@ -514,15 +559,19 @@ impl Mailboxes for MailboxStore {
 		caller: &Caller,
 		owners: &[KeyId],
 	) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
+		let relay_wait = self.settings().wait;
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
-			db.prepare_cached("DELETE FROM owners WHERE mailbox = ?1")?
-				.execute([mailbox])?;
-			let mut insert =
-				db.prepare_cached("INSERT OR IGNORE INTO owners (mailbox, key) VALUES (?1, ?2)")?;
-			for key in owners {
-				insert.execute(params![mailbox, key.as_bytes()])?;
-			}
+			let leaves = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
+			keys::set(
+				db,
+				mailbox,
+				Keys::Owners(mailbox),
+				owners,
+				(now, leaves),
+				MOST_OWNERS,
+			)?;
 			Ok(Ok(()))
 		})
 	}
@@ -549,6 +598,17 @@ impl Mailboxes for MailboxStore {
 				.query_row(params![mailbox, row.id, by.as_bytes()], |row| row.get(0))?;
 			if !may {
 				return Ok(Err(Refusal::NotAllowed));
+			}
+			// One for each owner device and listed replica at most, keys leaving aside.
+			let (count, had): (usize, bool) = db
+				.prepare_cached(
+					"SELECT COUNT(*), IFNULL(MAX(by = ?2), 0) FROM added WHERE log = ?1",
+				)?
+				.query_row(params![row.id, by.as_bytes()], |row| {
+					Ok((row.get(0)?, row.get(1)?))
+				})?;
+			if !had && count >= MOST_ADDED {
+				return Ok(Err(Refusal::Busy));
 			}
 			db.prepare_cached("INSERT OR REPLACE INTO added (log, by, key) VALUES (?1, ?2, ?3)")?
 				.execute(params![row.id, by.as_bytes(), key.as_bytes()])?;
@@ -605,9 +665,28 @@ impl Mailboxes for MailboxStore {
 				"a wait time under the relay's".to_owned(),
 			)));
 		}
+		let now = self.time();
+		let relay_wait = self.settings().wait;
 		self.write(|db, _| {
-			db.prepare_cached("UPDATE mailboxes SET wait = ?2 WHERE mailbox = ?1")?
-				.execute(params![caller.mailbox.as_bytes(), days])?;
+			let mailbox = caller.mailbox.as_bytes();
+			let current = wait_days(db, mailbox, relay_wait)?;
+			// A longer wait time holds at once; a shorter one once the current has passed.
+			if days >= current {
+				db.prepare_cached(
+					"UPDATE mailboxes SET wait = ?2, wait_next = NULL, wait_from = NULL
+					WHERE mailbox = ?1",
+				)?
+				.execute(params![mailbox, days])?;
+			} else {
+				db.prepare_cached(
+					"UPDATE mailboxes SET wait_next = ?2, wait_from = ?3 WHERE mailbox = ?1",
+				)?
+				.execute(params![
+					mailbox,
+					days,
+					now + u64::from(current) * DAY
+				])?;
+			}
 			Ok(Ok(()))
 		})
 	}
@@ -616,6 +695,17 @@ impl Mailboxes for MailboxStore {
 		let now = self.time();
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
+			// A mailbox ordered closed gives none.
+			let closing: bool = db
+				.prepare_cached(
+					"SELECT EXISTS (SELECT 1 FROM hidden WHERE mailbox = ?1 AND kind = 0
+						AND number > 0)",
+				)?
+				.query_row([mailbox], |row| row.get(0))?;
+			if closing {
+				return Ok(Err(Refusal::NotAllowed));
+			}
+			// Presented or not, until they expire.
 			let working: usize = db
 				.prepare_cached("SELECT COUNT(*) FROM passes WHERE mailbox = ?1 AND until >= ?2")?
 				.query_row(params![mailbox, now], |row| row.get(0))?;
@@ -794,6 +884,16 @@ impl Mailboxes for MailboxStore {
 			};
 			let id = parcel.id();
 			let key = bytes(&id);
+			let uploader = caller.key.id();
+			let payer = payer(db, mailbox, uploader)?;
+			// Every header received counts against the upload limit, whether the relay
+			// takes it or not: what it rejects for good, it remembers. Over its limit, a
+			// replica uploads nothing more that day, headers included.
+			let header = size(&cbor::to_vec(&parcel.change));
+			if !may_upload(db, mailbox, payer, header, (limit, now))? {
+				return Ok(false);
+			}
+			count_upload(db, mailbox, payer, header, now)?;
 			// What an order hides or destroyed is taken from no replica, nor what builds on
 			// a change that an order of bad items names.
 			let mut whole_hidden = hidden(db, mailbox, log, Hide::Change, &key)?
@@ -807,50 +907,36 @@ impl Mailboxes for MailboxStore {
 				return Ok(false);
 			}
 			let content_hidden = hidden(db, mailbox, log, Hide::Content, &key)?;
-			let uploader = caller.key.id();
-			let payer = payer(db, mailbox, row.id, uploader)?;
 			let mut header_log =
 				HeaderLog::with_store(log, row.first, MAX_DRIFT, SqlHeaderStore::new(db, row.id));
-			let held = header_log.is_held(id)?;
-			// Over its upload limit, a replica uploads nothing more that day, headers
-			// included.
-			let header = if held {
-				0
-			} else {
-				size(&cbor::to_vec(&parcel.change))
-			};
-			if !may_upload(db, mailbox, payer, header, (limit, now))? {
-				return Ok(false);
-			}
 			let has_payload = header_log.store().has_payload(id)?;
 			let mut payload = parcel.payload.filter(|payload| {
 				!content_hidden && !has_payload && payload.hash() == *parcel.change.payload_hash()
 			});
-			if let Some(sealed) = &payload {
-				let bytes = size(&cbor::to_vec(sealed));
-				let fits = may_upload(db, mailbox, payer, header + bytes, (limit, now))?
-					&& super::blobs::room_for(self, db, work, mailbox, bytes)?;
-				if !fits {
-					payload = None;
-				}
+			let payload_bytes = payload
+				.as_ref()
+				.map_or(0, |sealed| size(&cbor::to_vec(sealed)));
+			// Room is made only for a payload that the log keeps, once it decided.
+			if payload.is_some()
+				&& !(may_upload(db, mailbox, payer, payload_bytes, (limit, now))?
+					&& super::blobs::fits(db, mailbox, payload_bytes)?)
+			{
+				payload = None;
 			}
-			let received = header_log.receive(
-				parcel.change.clone(),
-				payload.clone(),
-				Uploader::from(uploader),
-				now,
-			)?;
+			// The waiting changes of a key that a listed replica added count against that
+			// replica's, so that a new key does not bring room for more.
+			let received =
+				header_log.receive(parcel.change.clone(), payload, Uploader::from(payer), now)?;
 			let mut delta = header_log.into_store().delta;
 			let taken = matches!(
 				received.verdict,
 				HeaderVerdict::Accepted | HeaderVerdict::Waiting
 			);
-			let mut counted = if taken { header } else { 0 };
 			let kept_payload = received.payload == PayloadFate::Kept;
 			if kept_payload {
-				counted += payload
-					.as_ref()
-					.map_or(0, |sealed| size(&cbor::to_vec(sealed)));
+				// It fits, as `fits` said: nothing else took room since.
+				super::blobs::room_for(self, db, work, mailbox, payload_bytes)?;
+				count_upload(db, mailbox, payer, payload_bytes, now)?;
 			}
 			// The first key that each replica gives is kept, and none of its later ones.
 			let mut kept_key = false;
@@ -867,7 +953,7 @@ impl Mailboxes for MailboxStore {
 					)?
 					.query_row(params![row.id, key, uploader.as_bytes()], |row| row.get(0))?;
 				let bytes = size(&encoded);
-				if !had && may_upload(db, mailbox, payer, counted + bytes, (limit, now))? {
+				if !had && may_upload(db, mailbox, payer, bytes, (limit, now))? {
 					db.prepare_cached(
 						"INSERT INTO change_keys (log, change, by, key) VALUES (?1, ?2, ?3, ?4)",
 					)?
@@ -878,7 +964,7 @@ impl Mailboxes for MailboxStore {
 						encoded
 					])?;
 					delta += signed(bytes);
-					counted += bytes;
+					count_upload(db, mailbox, payer, bytes, now)?;
 					kept_key = true;
 				}
 			}
@@ -887,7 +973,6 @@ impl Mailboxes for MailboxStore {
 				delta -= drop_keys(db, row.id, *rejected)?;
 			}
 			add_used(db, mailbox, delta)?;
-			count_upload(db, mailbox, payer, counted, now)?;
 			Ok(taken || kept_payload || kept_key)
 		})
 	}
@@ -992,7 +1077,7 @@ impl Mailboxes for MailboxStore {
 				}
 			}
 			let length = size(&page);
-			let payer = payer(db, mailbox, row.id, caller.key.id())?;
+			let payer = payer(db, mailbox, caller.key.id())?;
 			if !may_upload(db, mailbox, payer, length, (limit, now))?
 				|| !super::blobs::room_for(self, db, work, mailbox, length)?
 			{
@@ -1119,7 +1204,7 @@ impl MailboxStore {
 			if hidden(db, mailbox, log, kind, of)? || hidden(db, mailbox, log, Hide::Item, &item)? {
 				return Ok(false);
 			}
-			let payer = payer(db, mailbox, row.id, caller.key.id())?;
+			let payer = payer(db, mailbox, caller.key.id())?;
 			// The key's bytes, at most: checked before it is written.
 			if !may_upload(db, mailbox, payer, 1, (limit, now))? {
 				return Ok(false);

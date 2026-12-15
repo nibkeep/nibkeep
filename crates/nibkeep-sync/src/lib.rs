@@ -192,7 +192,7 @@ pub mod fuzzing {
 		key: nibkeep_crypto::KeyId,
 		other: nibkeep_crypto::KeyId,
 	) -> crate::mailbox::MailboxState {
-		use crate::mailbox::{AddedKey, LogState, MailboxState, Order, OrderState};
+		use crate::mailbox::{AddedKey, Leaving, LogState, MailboxState, Order, OrderState};
 
 		MailboxState {
 			storage: 1 << 30,
@@ -208,6 +208,10 @@ pub mod fuzzing {
 				added: vec![AddedKey {
 					key: other,
 					by: key,
+				}],
+				leaving: vec![Leaving {
+					key: other,
+					until: 1_802_592_000_000,
 				}],
 			}],
 			orders: vec![
@@ -228,6 +232,10 @@ pub mod fuzzing {
 					objections: vec![other],
 				},
 			],
+			leaving: vec![Leaving {
+				key: other,
+				until: 1_802_592_000_000,
+			}],
 		}
 	}
 

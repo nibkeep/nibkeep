@@ -24,7 +24,8 @@ const DAY: u64 = 86_400_000;
 /// says, with the labels of blobs, the first wrapped key of each uploader, and the storage
 /// and upload limits, but check no change's header, destroy nothing once the wait time ends,
 /// and reset no upload count at midnight. An order hides what it names but for a purge's,
-/// and a log that an order removes, or all, for one that closes the mailbox.
+/// and a log that an order removes, or all, for one that closes the mailbox. A key taken off
+/// the owner devices or a list leaves at once, and a shorter wait time holds at once.
 /// Clones share the mailboxes, so that a test reads what a connection did.
 #[derive(Clone, Default)]
 pub struct MemoryMailboxes {
@@ -52,7 +53,8 @@ struct Inner {
 	mailboxes: BTreeMap<MailboxId, Mailbox>,
 	/// The replica that opened each mailbox with its token.
 	opened: BTreeMap<MailboxId, KeyId>,
-	passes: BTreeMap<[u8; 16], (MailboxId, u64)>,
+	/// The guest passes until they expire, and whether each was presented.
+	passes: BTreeMap<[u8; 16], (MailboxId, u64, bool)>,
 	forwarded: BTreeMap<[u8; 32], u64>,
 	endpoints: BTreeMap<KeyId, [u8; 32]>,
 	drawn: u64,
@@ -413,8 +415,9 @@ impl Mailboxes for MemoryMailboxes {
 	) -> Result<Option<u64>, MemoryError> {
 		let mut inner = self.lock();
 		let now = inner.now;
-		match inner.passes.remove(pass) {
-			Some((_, until)) if now <= until => {
+		match inner.passes.get_mut(pass) {
+			Some((_, until, presented)) if now <= *until && !*presented => {
+				*presented = true;
 				let until = now + PASS_LIFETIME;
 				inner.forwarded.insert(*endpoint, until);
 				Ok(Some(until))
@@ -443,6 +446,8 @@ impl Mailboxes for MemoryMailboxes {
 					first: held.first,
 					list: held.list.iter().copied().collect(),
 					added,
+					// The memory's take keys off at once.
+					leaving: Vec::new(),
 				}
 			})
 			.collect();
@@ -471,6 +476,7 @@ impl Mailboxes for MemoryMailboxes {
 			owners: mailbox.owners.iter().copied().collect(),
 			logs,
 			orders,
+			leaving: Vec::new(),
 		})
 	}
 
@@ -620,7 +626,10 @@ impl Mailboxes for MemoryMailboxes {
 		let now = inner.now;
 		let mailbox = inner.mailbox(caller.mailbox)?;
 		let wait = mailbox.wait;
-		if let Some(ordered) = mailbox.orders.get_mut(&number) {
+		// Only a stopped order opens again.
+		if let Some(ordered) = mailbox.orders.get_mut(&number)
+			&& ordered.due.is_none()
+		{
 			ordered.objections.clear();
 			ordered.due = Some(now + u64::from(wait) * DAY);
 		}
@@ -641,10 +650,20 @@ impl Mailboxes for MemoryMailboxes {
 	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, MemoryError> {
 		let mut inner = self.lock();
 		let now = inner.now;
+		// A mailbox ordered closed gives none.
+		let closing = inner
+			.mailbox(caller.mailbox)?
+			.orders
+			.values()
+			.any(|ordered| matches!(ordered.order, Order::Close));
+		if closing {
+			return Ok(Err(Refusal::NotAllowed));
+		}
+		// Presented or not, until they expire.
 		let working = inner
 			.passes
 			.values()
-			.filter(|(mailbox, until)| *mailbox == caller.mailbox && now <= *until)
+			.filter(|(mailbox, until, _)| *mailbox == caller.mailbox && now <= *until)
 			.count();
 		if working >= MOST_PASSES {
 			return Ok(Err(Refusal::Busy));
@@ -654,7 +673,7 @@ impl Mailboxes for MemoryMailboxes {
 		let mut pass = [0; 16];
 		pass.copy_from_slice(&drawn.digest()[..16]);
 		let until = now + PASS_LIFETIME;
-		inner.passes.insert(pass, (caller.mailbox, until));
+		inner.passes.insert(pass, (caller.mailbox, until, false));
 		Ok(Ok(GuestPass { pass, until }))
 	}
 
