@@ -466,6 +466,12 @@ impl Fact {
 		self.root
 	}
 
+	/// The statements that it retracts or replaces.
+	#[must_use]
+	pub fn retracted(&self) -> &[StatementId] {
+		&self.retracts
+	}
+
 	/// The devices' choices of the space that it states, which verify on the records they
 	/// name: each key, its choice's number and whether it holds the space.
 	#[must_use]

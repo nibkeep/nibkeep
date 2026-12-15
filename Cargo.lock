@@ -3372,6 +3372,7 @@ dependencies = [
  "nibkeep-git",
  "nibkeep-import",
  "nibkeep-model",
+ "nibkeep-net",
  "nibkeep-node",
  "nibkeep-passwords",
  "nibkeep-std",

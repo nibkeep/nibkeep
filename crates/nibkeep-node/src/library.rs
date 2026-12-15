@@ -55,6 +55,7 @@ pub(crate) mod languages;
 pub(crate) mod linked_copies;
 pub(crate) mod links;
 pub(crate) mod listing;
+pub(crate) mod mailboxes;
 pub(crate) mod media;
 pub(crate) mod members;
 pub(crate) mod merge;
