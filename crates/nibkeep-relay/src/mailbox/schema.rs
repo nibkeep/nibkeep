@@ -56,7 +56,6 @@ CREATE TABLE accepted (
 	PRIMARY KEY (log, id)
 ) WITHOUT ROWID;
 CREATE TABLE parents (log INTEGER, child BLOB, parent BLOB, PRIMARY KEY (log, child, parent)) WITHOUT ROWID;
-CREATE TABLE sealing (log INTEGER, statement BLOB, change BLOB, PRIMARY KEY (log, statement, change)) WITHOUT ROWID;
 CREATE TABLE rejected (log INTEGER, id BLOB, why INTEGER NOT NULL, PRIMARY KEY (log, id)) WITHOUT ROWID;
 CREATE TABLE waiting (
 	log INTEGER,

@@ -1776,3 +1776,36 @@ fn the_state_shows_what_the_limit_counts() {
 	assert!(world.state(&replica).uploaded >= 5_000);
 	assert_eq!(world.state(&adder).uploaded, 0);
 }
+
+#[test]
+fn a_purge_of_a_change_that_it_does_not_build_on_is_taken_and_may_be_ordered() {
+	let mut world = World::new("mailbox purge beside", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let left = world.change(&owner, &[root.id()], Purges::default());
+	let right = world.change(&owner, &[root.id()], Purges::default());
+	assert!(world.send(&owner, left.clone()));
+	assert!(world.send(&owner, right.clone()));
+	// Replicas reject it, as what it purges is no ancestor of it; the relay does not check.
+	let beside = world.change(
+		&owner,
+		&[left.id()],
+		Purges {
+			changes: BTreeSet::from([right.id()]),
+			..Purges::default()
+		},
+	);
+	assert!(world.send(&owner, beside.clone()));
+	assert_eq!(world.listed(beside.id()), Some((3, true)));
+	// An owner device may order it, which hides what it names until the owner devices cancel
+	// the order.
+	world
+		.order(&Order::Purge {
+			log: world.space,
+			change: beside.id(),
+		})
+		.expect("an order");
+	assert_eq!(world.listed(right.id()), Some((2, false)));
+	world.assert_counted();
+}

@@ -450,9 +450,11 @@ impl Read {
 }
 
 /// Whether the replica disagrees with an order: of a purge that it holds and that keeps
-/// nothing purged, as one set aside, or one that a counting change restored, so that the
-/// mailbox would destroy for good what counts again; or of bad items that name a change that
-/// it holds as accepted.
+/// nothing purged, as one set aside or rejected, or one that a counting change restored, so
+/// that the mailbox would destroy for good what counts again; or of bad items that name a
+/// change that it holds as accepted. A relay takes a purge whatever it names, so the order
+/// of one that names what the purge does not build on comes to the replica, which rejected
+/// it.
 fn disagrees(library: &Library, order: &Order, read: &mut Read) -> Result<bool, NodeError> {
 	match order {
 		Order::Purge { log, change } if library.holds_space(*log) => {
