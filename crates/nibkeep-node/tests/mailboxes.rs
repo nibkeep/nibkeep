@@ -18,6 +18,8 @@ use nibkeep_node::{
 	NetworkOptions, NodeError, Relay, Syncing, Unlocker, UsedMailbox, ask_mailbox, join_by_link,
 	link_with_guest, mailbox_state, open_mailbox, sync_with_mailboxes,
 };
+use nibkeep_relay::mailbox::Settings;
+use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_testkit::TestRng;
 
 use crate::common::devices::bytes;
@@ -39,7 +41,10 @@ fn text(text: &str) -> Value {
 }
 
 /// The mailbox `n` of a relay, and the link that opens it, of 1 GiB.
-fn mailbox_link(relay: &TestMailbox, n: u8) -> (MailboxId, nibkeep_node::mailbox::MailboxLink) {
+fn mailbox_link<M>(relay: &TestMailbox<M>, n: u8) -> (MailboxId, nibkeep_node::mailbox::MailboxLink)
+where
+	M: nibkeep_node::mailbox::Mailboxes + Clone + Send + 'static,
+{
 	let mailbox = MailboxId::from_bytes([n; 16]);
 	(mailbox, relay.link(relay.token(mailbox, 1 << 30)))
 }
@@ -149,11 +154,43 @@ fn add_book(
 
 #[test]
 fn two_devices_never_online_together_sync_a_change_and_files_through_a_mailbox() {
-	let mut rng = TestRng::new("through a mailbox");
-	let mut phone = user_library("Ada", "phone", &mut rng);
-	let mut laptop = pair_device(&mut phone, "through a mailbox", "laptop", &mut rng);
 	let relay = TestMailbox::start(&[1; 32]);
-	let (mailbox, link) = mailbox_link(&relay, 1);
+	two_devices_sync_through(&relay, "through a mailbox", |mailbox, log, sealed| {
+		relay.mailboxes().blob(mailbox, log, sealed)
+	});
+}
+
+/// The same through the relay's own store, in a folder, as `nibrelay` keeps mailboxes.
+#[test]
+fn two_devices_never_online_together_sync_a_change_and_files_through_a_relays_store() {
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "relay's store, S1");
+	let clock = TestClock::at(now());
+	let store = mailboxes(&folder, Settings::default(), &clock).expect("opens");
+	let relay = TestMailbox::serve(&[11; 32], store.clone());
+	two_devices_sync_through(&relay, "through a relay's store", |mailbox, log, sealed| {
+		store.blob(mailbox, log, sealed).expect("reads")
+	});
+	// What the store counted as it went is what it holds.
+	for (counted, recounted) in store.counted_and_recounted().expect("counts").into_values() {
+		assert_eq!(counted, recounted);
+	}
+}
+
+/// Two replicas of one user, never online at the same time once the second has learnt of
+/// the mailbox, sync a change and files through `relay`'s mailbox: a small file kept, a large
+/// one temporary, as the record says. `blob` reads a sealed blob that the mailbox holds, with
+/// whether it is a kept file.
+fn two_devices_sync_through<M>(
+	relay: &TestMailbox<M>,
+	test: &str,
+	blob: impl Fn(MailboxId, SpaceId, &Hash) -> Option<(Vec<u8>, bool)>,
+) where
+	M: nibkeep_node::mailbox::Mailboxes + Clone + Send + 'static,
+{
+	let mut rng = TestRng::new(test);
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(&mut phone, test, "laptop", &mut rng);
+	let (mailbox, link) = mailbox_link(relay, 1);
 	let personal = phone.personal_space();
 	// The phone opens the mailbox, which keeps files of up to 1,000 bytes for good.
 	let record = open(&mut phone, &link, 1_000, &mut rng);
@@ -196,7 +233,7 @@ fn two_devices_never_online_together_sync_a_change_and_files_through_a_mailbox()
 	// The mailbox holds both sealed files: the small one kept, the large one temporary.
 	let mut held: Vec<(usize, bool)> = sealed_blobs(&phone)
 		.iter()
-		.filter_map(|sealed| relay.mailboxes().blob(mailbox, personal, sealed))
+		.filter_map(|sealed| blob(mailbox, personal, sealed))
 		.map(|(bytes, kept)| (bytes.len(), kept))
 		.collect();
 	held.sort_unstable();

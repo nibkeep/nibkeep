@@ -6,6 +6,7 @@
 pub(crate) mod devices;
 pub(crate) mod holders;
 pub(crate) mod in_process;
+pub(crate) mod mailboxes;
 pub(crate) mod tree_rounds;
 pub(crate) mod tree_turns;
 

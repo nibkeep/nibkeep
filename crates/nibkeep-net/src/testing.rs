@@ -13,7 +13,7 @@ use nibkeep_base::MailboxId;
 use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_relay::forward::Access;
 use nibkeep_relay::testing::Local;
-use nibkeep_sync::mailbox::{MailboxLink, Mailboxes as _, MemoryMailboxes, Token};
+use nibkeep_sync::mailbox::{MailboxLink, Mailboxes, MemoryMailboxes, Token};
 use tokio::runtime::Runtime;
 
 use crate::{MailboxServer, Network};
@@ -126,24 +126,37 @@ impl Drop for TestRelay {
 	}
 }
 
-/// A relay's mailboxes, kept in memory ([`MemoryMailboxes`]), served at a mailbox endpoint
-/// of their own on this computer, at a free port, until it is dropped.
-pub struct TestMailbox {
+/// A relay's mailboxes, served at a mailbox endpoint of their own on this computer, at a free
+/// port, until it is dropped: kept in memory ([`MemoryMailboxes`]) unless the test gives
+/// others, such as the relay's store in a folder.
+pub struct TestMailbox<M = MemoryMailboxes> {
 	key: Ed25519SigningKey,
-	mailboxes: MemoryMailboxes,
+	mailboxes: M,
 	server: MailboxServer,
 }
 
 impl TestMailbox {
-	/// Mailboxes at the endpoint whose key's secret is `secret`, which signs their tokens.
+	/// Mailboxes in memory at the endpoint whose key's secret is `secret`, which signs their
+	/// tokens.
 	///
 	/// # Panics
 	///
 	/// If the endpoint cannot start.
 	#[must_use]
 	pub fn start(secret: &[u8; 32]) -> Self {
+		Self::serve(secret, MemoryMailboxes::new())
+	}
+}
+
+impl<M: Mailboxes + Clone + Send + 'static> TestMailbox<M> {
+	/// `mailboxes` at the endpoint whose key's secret is `secret`, which signs their tokens.
+	///
+	/// # Panics
+	///
+	/// If the endpoint cannot start.
+	#[must_use]
+	pub fn serve(secret: &[u8; 32], mailboxes: M) -> Self {
 		let network = Network::start_mailboxes(secret, None).expect("the endpoint starts");
-		let mailboxes = MemoryMailboxes::new();
 		let server =
 			MailboxServer::start(network, mailboxes.clone(), |_, _| {}).expect("it serves");
 		Self {
@@ -178,7 +191,7 @@ impl TestMailbox {
 
 	/// The mailboxes, as the tests look at them and set their clock.
 	#[must_use]
-	pub const fn mailboxes(&self) -> &MemoryMailboxes {
+	pub const fn mailboxes(&self) -> &M {
 		&self.mailboxes
 	}
 

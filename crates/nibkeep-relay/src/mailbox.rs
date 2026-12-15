@@ -661,10 +661,53 @@ fn recount(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<()> {
 	Ok(())
 }
 
-/// The mailboxes' totals of what they hold, by mailbox, as a count anew gives them: for
-/// tests that check the running count.
+/// What the mailboxes hold, as tests look at it beside what replicas are answered: the running
+/// count of each against a count anew, every order, and the bytes of each blob.
 #[cfg(feature = "testing")]
 impl MailboxStore {
+	/// Every order of `mailbox` that is open or stopped, as an owner device reads them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub fn orders_of(
+		&self,
+		mailbox: MailboxId,
+	) -> Result<Vec<nibkeep_sync::mailbox::OrderState>, MailboxError> {
+		self.read(|db| Ok(orders::states(db, mailbox.as_bytes())?))
+	}
+
+	/// A blob that a log of `mailbox` holds whole, by its sealed hash, hidden or not: its bytes,
+	/// and whether it is a kept file.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database or the blob's file cannot be read.
+	pub fn blob(
+		&self,
+		mailbox: MailboxId,
+		log: SpaceId,
+		sealed: &nibkeep_base::Hash,
+	) -> Result<Option<(Vec<u8>, bool)>, MailboxError> {
+		let key = headers::bytes(sealed);
+		let kept = self.read(|db| {
+			let Some(row) = log_row(db, mailbox.as_bytes(), log)? else {
+				return Ok(None);
+			};
+			Ok(db
+				.prepare_cached(
+					"SELECT kept FROM blobs WHERE log = ?1 AND sealed = ?2 AND whole = 1",
+				)?
+				.query_row(params![row.id, key], |row| row.get::<_, bool>(0))
+				.optional()?)
+		})?;
+		let Some(kept) = kept else {
+			return Ok(None);
+		};
+		let bytes = fs::read(self.blob_path(mailbox.as_bytes(), log.as_bytes(), &key))?;
+		Ok(Some((bytes, kept)))
+	}
+
 	/// What each mailbox holds as it counted it as it went, and as a count anew gives:
 	/// the two are the same.
 	///

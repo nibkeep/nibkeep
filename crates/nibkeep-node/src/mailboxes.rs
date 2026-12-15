@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use nibkeep_base::{Hash, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{Connection, NetError, Network};
+use nibkeep_sync::Transport;
 use nibkeep_sync::mailbox::{
 	GuestLink, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Order, OrderState, Welcome,
 };
@@ -75,6 +76,39 @@ impl MailboxSyncedWith {
 	}
 }
 
+/// How a replica reaches the mailbox endpoints of relays: [`Network`] connects over the
+/// network, through no relay, as [`connect_mailbox`] does; a test may connect over a transport
+/// of its own, such as one to mailboxes in its own process.
+pub trait MailboxConnector {
+	/// A connection to a mailbox endpoint.
+	type Connection: Transport;
+
+	/// Connects to the mailbox endpoint `relay` at `at`.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NotReached`] if it does not connect, with why, and
+	/// [`NodeError::Network`] with [`NetError::Refused`] if the relay refused.
+	fn reach_mailbox(&self, relay: [u8; 32], at: &Address) -> Result<Self::Connection, NodeError>;
+
+	/// Ends a connection, once the other side has read what this side sent.
+	fn end_mailbox(&self, connection: Self::Connection) {
+		drop(connection);
+	}
+}
+
+impl MailboxConnector for Network {
+	type Connection = Connection;
+
+	fn reach_mailbox(&self, relay: [u8; 32], at: &Address) -> Result<Connection, NodeError> {
+		connect_mailbox(self, relay, at)
+	}
+
+	fn end_mailbox(&self, connection: Connection) {
+		connection.close();
+	}
+}
+
 /// Connects to the mailbox endpoint `relay` at `at`: looks up its host, for up to
 /// [`ADDRESS_TIMEOUT`], then connects there, through no relay, for up to as long again.
 ///
@@ -104,28 +138,28 @@ pub(crate) fn connect_mailbox(
 }
 
 /// Says hello as this replica to the mailbox at the other end of `connection`.
-fn hello<'t>(
+fn hello<'t, T: Transport>(
 	library: &mut Library,
-	connection: &'t mut Connection,
+	connection: &'t mut T,
 	mailbox: MailboxId,
 	now: &dyn Fn() -> u64,
-) -> Result<MailboxSession<'t, Connection>, NodeError> {
+) -> Result<MailboxSession<'t, T>, NodeError> {
 	let syncing = Syncing::new(library, now);
 	Ok(MailboxSession::hello(connection, &syncing, mailbox)?)
 }
 
 /// Connects to `mailbox`, says hello, and runs `act` on the session, which ends it.
-fn with_session<T>(
+fn with_session<C: MailboxConnector, T>(
 	library: &mut Library,
-	network: &Network,
+	network: &C,
 	mailbox: &UsedMailbox,
 	now: &dyn Fn() -> u64,
-	act: impl FnOnce(&mut Library, MailboxSession<'_, Connection>) -> Result<T, NodeError>,
+	act: impl FnOnce(&mut Library, MailboxSession<'_, C::Connection>) -> Result<T, NodeError>,
 ) -> Result<T, NodeError> {
-	let mut connection = connect_mailbox(network, mailbox.relay, &mailbox.at)?;
+	let mut connection = network.reach_mailbox(mailbox.relay, &mailbox.at)?;
 	let acted = hello(library, &mut connection, mailbox.mailbox, now)
 		.and_then(|session| act(library, session));
-	connection.close();
+	network.end_mailbox(connection);
 	acted
 }
 
@@ -139,7 +173,7 @@ fn with_session<T>(
 /// Returns an error if the library cannot be read, or the records written.
 pub fn sync_with_mailboxes(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	records: Option<&Records>,
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
@@ -151,7 +185,7 @@ pub fn sync_with_mailboxes(
 /// that are in `only`, if it is given.
 pub(crate) fn sync_mailboxes_in(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	records: Option<&Records>,
 	only: Option<&BTreeSet<MailboxId>>,
 	now: &dyn Fn() -> u64,
@@ -186,7 +220,7 @@ pub(crate) fn sync_mailboxes_in(
 /// mailbox held of them, over a connection of its own.
 pub fn sync_with_mailbox(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	mailbox: UsedMailbox,
 	records: Option<&Records>,
 	now: &dyn Fn() -> u64,
@@ -206,18 +240,18 @@ pub fn sync_with_mailbox(
 /// The sync of [`sync_with_mailbox`], which notes in `with` what it did besides.
 fn sync_mailbox(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	with: &mut MailboxSyncedWith,
 	records: Option<&Records>,
 	(now, rng): (&dyn Fn() -> u64, &mut impl CryptoRng),
 ) -> Result<MailboxSynced, NodeError> {
 	let used = with.mailbox.clone();
-	let mut connection = connect_mailbox(network, used.relay, &used.at)?;
+	let mut connection = network.reach_mailbox(used.relay, &used.at)?;
 	// What the checkouts held before, to tell whether purges that arrive leave their copies
 	// unchanged.
 	let known = library.checkout_contents().unwrap_or_default();
 	let result = sync_connected(library, &mut connection, &used, with, records, now);
-	connection.close();
+	network.end_mailbox(connection);
 	let (synced, state) = result?;
 	library.settle_keys(now(), rng)?;
 	// What a restore that came brought back, and a wait that the marks changed.
@@ -237,9 +271,9 @@ fn sync_mailbox(
 
 /// Says hello on `connection`, reads the state, keeps the mailbox in step or objects, and
 /// syncs; returns what the sync did, and the state that it read before.
-fn sync_connected(
+fn sync_connected<T: Transport>(
 	library: &mut Library,
-	connection: &mut Connection,
+	connection: &mut T,
 	used: &UsedMailbox,
 	with: &mut MailboxSyncedWith,
 	records: Option<&Records>,
@@ -283,9 +317,9 @@ fn sync_connected(
 /// sets the owner devices and the logs' access lists where the state names others, orders
 /// each purge that counts and that it has not ordered yet, as `records` say, and cancels the
 /// orders that it does not agree with.
-fn keep_in_step(
+fn keep_in_step<T: Transport>(
 	library: &Library,
-	session: &mut MailboxSession<'_, Connection>,
+	session: &mut MailboxSession<'_, T>,
 	(used, state, logs): (&UsedMailbox, &MailboxState, &BTreeSet<SpaceId>),
 	records: Option<&Records>,
 	at: u64,
@@ -357,9 +391,9 @@ fn keep_in_step(
 
 /// Objects, as a replica that is not an owner device, to each open order on a log that it
 /// syncs with the mailbox that it does not agree with, and has not objected to yet.
-fn object(
+fn object<T: Transport>(
 	library: &Library,
-	session: &mut MailboxSession<'_, Connection>,
+	session: &mut MailboxSession<'_, T>,
 	state: &MailboxState,
 	logs: &BTreeSet<SpaceId>,
 	upkeep: &mut MailboxUpkeep,
@@ -446,7 +480,7 @@ fn unnamed_logs(
 /// Orders the mailbox, over a connection of its own, to remove `logs`.
 fn order_removals(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	used: &UsedMailbox,
 	logs: &[SpaceId],
 	now: &dyn Fn() -> u64,
@@ -473,7 +507,7 @@ fn order_removals(
 /// mailbox refuses the replica or breaks the protocol.
 pub fn mailbox_state(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	mailbox: &UsedMailbox,
 	now: &dyn Fn() -> u64,
 ) -> Result<(Welcome, MailboxState), NodeError> {
@@ -511,7 +545,7 @@ pub enum MailboxAsk {
 /// mailbox refuses or breaks the protocol.
 pub fn ask_mailbox(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	mailbox: &UsedMailbox,
 	ask: &MailboxAsk,
 	now: &dyn Fn() -> u64,
@@ -551,7 +585,7 @@ pub fn ask_mailbox(
 /// the record cannot be saved.
 pub fn open_mailbox(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	link: &MailboxLink,
 	kept: u64,
 	now: &dyn Fn() -> u64,
@@ -570,7 +604,7 @@ pub fn open_mailbox(
 	};
 	let personal = library.personal_space();
 	library.check_naming(personal, &record)?;
-	let mut connection = connect_mailbox(network, record.relay, &record.at)?;
+	let mut connection = network.reach_mailbox(record.relay, &record.at)?;
 	let opened = (|| -> Result<(), NodeError> {
 		let owners = library.owner_devices()?;
 		let syncing = Syncing::new(library, now);
@@ -583,7 +617,7 @@ pub fn open_mailbox(
 		session.end()?;
 		Ok(())
 	})();
-	connection.close();
+	network.end_mailbox(connection);
 	opened?;
 	library.name_mailbox(personal, &record, now(), rng)?;
 	Ok(record)
@@ -598,7 +632,7 @@ pub fn open_mailbox(
 /// give one.
 pub fn guest_pass_for(
 	library: &mut Library,
-	network: &Network,
+	network: &impl MailboxConnector,
 	relay: &Relay,
 	now: &dyn Fn() -> u64,
 ) -> Result<Option<GuestLink>, NodeError> {

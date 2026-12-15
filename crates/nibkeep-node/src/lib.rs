@@ -106,8 +106,8 @@ pub use library::{
 };
 pub use link::{Link, LinkKind, NotALink, give_guest_pass, keep_link_relay, link_with_guest};
 pub use mailboxes::{
-	MailboxAsk, MailboxSyncedWith, MailboxUpkeep, ask_mailbox, guest_pass_for, mailbox_state,
-	open_mailbox, present_guest_pass, sync_with_mailbox, sync_with_mailboxes,
+	MailboxAsk, MailboxConnector, MailboxSyncedWith, MailboxUpkeep, ask_mailbox, guest_pass_for,
+	mailbox_state, open_mailbox, present_guest_pass, sync_with_mailbox, sync_with_mailboxes,
 };
 pub use network::{
 	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
