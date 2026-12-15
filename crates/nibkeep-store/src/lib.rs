@@ -13,6 +13,7 @@ mod error;
 mod file;
 mod index;
 mod lock;
+mod parts;
 mod state_file;
 mod stored;
 
@@ -23,5 +24,6 @@ pub use encrypted::EncryptedDatabase;
 pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use index::{Found, holds_words};
+pub use parts::{drop_part, part_in_use, part_len, parts};
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{BlobInventory, Repaired, SealedCheck, StoredLog, Ticks, log_path};
