@@ -3667,9 +3667,17 @@ name = "nibkeep-relay-cli"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.3",
  "iroh",
  "iroh-relay",
+ "nibkeep-base",
+ "nibkeep-crypto",
+ "nibkeep-log",
+ "nibkeep-net",
  "nibkeep-relay",
+ "nibkeep-sync",
+ "nibkeep-testkit",
+ "nibkeep-time",
  "nibkeep-tls",
  "rustls",
  "tokio",
