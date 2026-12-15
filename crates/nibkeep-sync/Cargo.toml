@@ -11,16 +11,22 @@ readme.workspace = true
 keywords.workspace = true
 publish.workspace = true
 
+[features]
+# The mailboxes in memory of the tests, for other crates' tests.
+testing = []
+
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
 nibkeep-governance = { workspace = true }
 nibkeep-log = { workspace = true }
+base64ct = { workspace = true }
 blake3 = { workspace = true }
 negentropy = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+nibkeep-sync = { path = ".", features = ["testing"] }
 nibkeep-model = { workspace = true }
 nibkeep-testkit = { workspace = true }
 nibkeep-time = { workspace = true }

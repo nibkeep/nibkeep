@@ -29,7 +29,7 @@ pub use rand_core;
 pub use recovery::{NotARecoveryCode, RecoveryCode};
 pub use sealed::{DecryptionKey, EncryptionKey, SealedMessage};
 pub use signature::{
-	Ed25519Key, Ed25519Signature, KeyId, ML_DSA_KEY_LEN, ML_DSA_SIGNATURE_LEN, ShortKey, Signature,
-	SigningKey, VerifyingKey,
+	Ed25519Key, Ed25519Signature, Ed25519SigningKey, KeyId, ML_DSA_KEY_LEN, ML_DSA_SIGNATURE_LEN,
+	ShortKey, Signature, SigningKey, VerifyingKey,
 };
 pub use zeroize::Zeroizing;

@@ -13,10 +13,18 @@ publish.workspace = true
 
 [features]
 # A relay in this process, nibrelay's server with a certificate for localhost that it makes
-# itself, for the tests of this crate and of others: never in a build that people use.
-testing = ["dep:nibkeep-relay"]
+# itself, and a relay's mailboxes in memory at an endpoint of their own, for the tests of this
+# crate and of others: never in a build that people use.
+testing = [
+  "dep:nibkeep-relay",
+  "dep:nibkeep-base",
+  "dep:nibkeep-crypto",
+  "nibkeep-sync/testing",
+]
 
 [dependencies]
+nibkeep-base = { workspace = true, optional = true }
+nibkeep-crypto = { workspace = true, optional = true }
 nibkeep-relay = { workspace = true, features = ["testing"], optional = true }
 nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }
@@ -29,6 +37,9 @@ tokio = { workspace = true }
 [dev-dependencies]
 # This crate with its relay for tests.
 nibkeep-net = { path = ".", features = ["testing"] }
+nibkeep-base = { workspace = true }
+nibkeep-crypto = { workspace = true }
+nibkeep-log = { workspace = true }
 
 [[test]]
 name = "tests"

@@ -1,15 +1,22 @@
 //! A relay in this process, for tests: `nibrelay`'s own server, from `nibkeep-relay`'s
 //! relay for tests, on 127.0.0.1 at free ports, with a certificate for `localhost` that it
 //! makes itself. The endpoints started after it trust it, as [`crate::trust_test_relay`]
-//! says, unless it is one that nothing trusts.
+//! says, unless it is one that nothing trusts. And a relay's mailboxes, kept in memory, at a
+//! mailbox endpoint of their own ([`TestMailbox`]).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nibkeep_base::MailboxId;
+use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_relay::forward::Access;
 use nibkeep_relay::testing::Local;
+use nibkeep_sync::mailbox::{MailboxLink, Mailboxes as _, MemoryMailboxes, Token};
 use tokio::runtime::Runtime;
+
+use crate::{MailboxServer, Network};
 
 /// A relay that runs in this process until it is dropped.
 pub struct TestRelay {
@@ -116,5 +123,87 @@ impl Drop for TestRelay {
 			let _ = self.runtime.block_on(relay.stop());
 		}
 		let _ = std::fs::remove_dir_all(&self.folder);
+	}
+}
+
+/// A relay's mailboxes, kept in memory ([`MemoryMailboxes`]), served at a mailbox endpoint
+/// of their own on this computer, at a free port, until it is dropped.
+pub struct TestMailbox {
+	key: Ed25519SigningKey,
+	mailboxes: MemoryMailboxes,
+	server: MailboxServer,
+}
+
+impl TestMailbox {
+	/// Mailboxes at the endpoint whose key's secret is `secret`, which signs their tokens.
+	///
+	/// # Panics
+	///
+	/// If the endpoint cannot start.
+	#[must_use]
+	pub fn start(secret: &[u8; 32]) -> Self {
+		let network = Network::start_mailboxes(secret, None).expect("the endpoint starts");
+		let mailboxes = MemoryMailboxes::new();
+		let server =
+			MailboxServer::start(network, mailboxes.clone(), |_, _| {}).expect("it serves");
+		Self {
+			key: Ed25519SigningKey::from_bytes(secret),
+			mailboxes,
+			server,
+		}
+	}
+
+	/// The mailbox endpoint's ID, which names the relay in links and tokens.
+	#[must_use]
+	pub fn endpoint(&self) -> [u8; 32] {
+		self.server.endpoint()
+	}
+
+	/// The addresses the endpoint takes connections on.
+	#[must_use]
+	pub fn addresses(&self) -> Vec<SocketAddr> {
+		self.server.addresses()
+	}
+
+	/// Its host and port, as a link names them: `127.0.0.1:PORT`.
+	///
+	/// # Panics
+	///
+	/// If the endpoint has no IPv4 port.
+	#[must_use]
+	pub fn at(&self) -> String {
+		let port = self.server.network().port().expect("an IPv4 port");
+		format!("127.0.0.1:{port}")
+	}
+
+	/// The mailboxes, as the tests look at them and set their clock.
+	#[must_use]
+	pub const fn mailboxes(&self) -> &MemoryMailboxes {
+		&self.mailboxes
+	}
+
+	/// How many connections it is answering now.
+	#[must_use]
+	pub fn connections(&self) -> usize {
+		self.server.connections()
+	}
+
+	/// A token for the mailbox `mailbox`, of `storage` bytes, that expires a day after the
+	/// mailboxes' clock.
+	#[must_use]
+	pub fn token(&self, mailbox: MailboxId, storage: u64) -> Token {
+		/// A day, in milliseconds.
+		const DAY: u64 = 86_400_000;
+		Token::sign(&self.key, mailbox, storage, self.mailboxes.now() + DAY)
+	}
+
+	/// The link that gives `token`, as the relay's operator would.
+	#[must_use]
+	pub fn link(&self, token: Token) -> MailboxLink {
+		MailboxLink {
+			relay: self.endpoint(),
+			at: self.at(),
+			token,
+		}
 	}
 }

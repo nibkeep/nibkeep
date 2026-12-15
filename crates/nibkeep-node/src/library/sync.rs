@@ -28,7 +28,7 @@ use nibkeep_keys::{
 use nibkeep_log::{ChangeId, LogError, Parcel, Received, WrappedBlobKey, WrappedKey};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_store::{StoreError, log_path};
-use nibkeep_sync::{Challenge, Holder, Holding, Sponsoring};
+use nibkeep_sync::{Challenge, Holder, Holding, Peer, Sponsoring};
 
 use super::planner::Keeps;
 use super::removal::{Removals, answer_from_file};
@@ -1126,7 +1126,11 @@ impl Holder for Syncing<'_> {
 		Ok(true)
 	}
 
-	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
+	fn sends(&self, space: SpaceId, peer: &Peer, holding: &Holding) -> Result<bool, NodeError> {
+		// A mailbox gets everything, as a replica that keeps no account.
+		let Peer::Replica(peer) = peer else {
+			return Ok(true);
+		};
 		// A replica whose member left or was removed, or an AI agent's where the space allows
 		// none, gets the changes that ended it and what they build on, and nothing after: no
 		// keys or files either, which it holds already or does without. A revoked one gets
@@ -1141,10 +1145,14 @@ impl Holder for Syncing<'_> {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
+		// A mailbox lists nothing: every file that it keeps and this one lacks is wanted.
+		let Peer::Replica(peer) = peer else {
+			return self.wanted_among(space, &|_| true, asked, most);
+		};
 		// Nor does a revoked replica give any.
 		if self.ended(space, peer)?.is_some_and(|ended| ended.revoked) {
 			return Ok(Vec::new());
@@ -1154,7 +1162,10 @@ impl Holder for Syncing<'_> {
 		self.wanted_among(space, &lists, asked, most)
 	}
 
-	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
+	fn sends_blobs(&self, space: SpaceId, peer: &Peer) -> Result<bool, NodeError> {
+		let Peer::Replica(peer) = peer else {
+			return Ok(true);
+		};
 		// A replica that the space ended gets no files, which it holds already or does
 		// without.
 		Ok(self.ended(space, peer)?.is_none())
@@ -1192,7 +1203,7 @@ impl Holder for Syncing<'_> {
 	) -> Result<Vec<Option<[u8; 32]>>, NodeError> {
 		let mut answers = vec![None; challenges.len()];
 		// A replica that the space ended removes nothing of it on this one's word.
-		if !self.sends_blobs(space, peer)? {
+		if !self.sends_blobs(space, &Peer::Replica(*peer))? {
 			return Ok(answers);
 		}
 		// Plain challenges, of a content's own bytes, are answered from an unchanged original
@@ -1275,15 +1286,17 @@ impl Holder for Syncing<'_> {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		mut parcel: Parcel,
 	) -> Result<bool, NodeError> {
 		let wall_millis = (self.now)();
+		let peer = peer.replica();
 		// Of what a replica that the space ended made itself, only what it made without
 		// knowing of that, built on changes held here, which a revocation sets aside unless
 		// one of its own of the replica that revoked it comes; what it passes on of others'
 		// is taken as from anyone.
-		if parcel.change.author() == peer.id()
+		if let Some(peer) = peer
+			&& parcel.change.author() == peer.id()
 			&& let Some(ended) = self.ended(space, peer)?
 		{
 			let log = self.library.space(space)?.stored.log();

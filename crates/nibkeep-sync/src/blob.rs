@@ -3,7 +3,7 @@
 //! those it lacks, each from where a transfer of it that stopped left off
 //! ([Blobs](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/blob.md)).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::cbor::{FromCbor, ToCbor, Value};
 use nibkeep_base::{Hash, SpaceId};
@@ -12,7 +12,8 @@ use nibkeep_crypto::{Ed25519Signature, ShortKey};
 use crate::message::{
 	bytes_message, end_message, kind_and_items, message, protocol, reason_of, wrong_form,
 };
-use crate::session::{HELLO, Incoming, end, hello_message, send_bytes};
+use crate::session::{HELLO, Incoming, Peer, end, hello_message, send_bytes};
+use crate::side::{Offered, Side, WithPeer};
 use crate::{Counts, Holder, Reason, SpaceSynced, SyncError, Synced, Transport};
 
 /// How many reads or offers of blobs one message carries at most.
@@ -41,8 +42,9 @@ pub(crate) enum BlobMessage {
 	/// `[4, space]`: the end of the blobs that follow for one message of reads or offers.
 	Ended(SpaceId),
 	/// `[5, space, offers]`: the initiator offers these sealed blobs of the space, each with
-	/// its size.
-	Offer(SpaceId, Vec<(Hash, u64)>),
+	/// its size, `[sealed hash, size]`; to a mailbox, each also with whether the mailbox is
+	/// to keep it, `[sealed hash, size, kept]`.
+	Offer(SpaceId, Vec<Offered>),
 	/// `[6, space, offsets]`: for each offer, the offset from which the responder takes the
 	/// blob, or null.
 	Offsets(SpaceId, Vec<Option<u64>>),
@@ -92,8 +94,10 @@ impl BlobMessage {
 					Value::Array(
 						offers
 							.iter()
-							.map(|(sealed, size)| {
-								Value::Array(vec![sealed.to_cbor(), size.to_cbor()])
+							.map(|offer| {
+								let mut items = vec![offer.sealed.to_cbor(), offer.size.to_cbor()];
+								items.extend(offer.kept.map(Value::Bool));
+								Value::Array(items)
 							})
 							.collect(),
 					),
@@ -166,7 +170,16 @@ impl BlobMessage {
 					.iter()
 					.map(|offer| match offer {
 						Value::Array(offer) => match offer.as_slice() {
-							[hash, size] => Ok((sealed(hash)?, number(size)?)),
+							[hash, size] => Ok(Offered {
+								sealed: sealed(hash)?,
+								size: number(size)?,
+								kept: None,
+							}),
+							[hash, size, Value::Bool(kept)] => Ok(Offered {
+								sealed: sealed(hash)?,
+								size: number(size)?,
+								kept: Some(*kept),
+							}),
 							_ => Err(wrong_form(5)),
 						},
 						_ => Err(wrong_form(5)),
@@ -273,14 +286,14 @@ fn receive_hello(transport: &mut impl Transport) -> Result<ShortKey, SyncError> 
 	Ok(*key)
 }
 
-/// The next message, once the holder has saved what it received, if the message has not
+/// The next message, once this side has saved what it received, if the message has not
 /// arrived yet.
-fn next_message<T: Transport, H: Holder>(
+fn next_message<T: Transport, S: Side>(
 	transport: &mut T,
-	holder: &mut H,
+	holder: &mut S,
 ) -> Result<BlobMessage, SyncError> {
 	if !transport.has_message() {
-		holder.pause().map_err(SyncError::holder)?;
+		holder.pause()?;
 	}
 	BlobMessage::receive(transport)
 }
@@ -305,30 +318,16 @@ fn initiate_with<T: Transport, H: Holder>(
 	if shared.is_empty() {
 		return Err(SyncError::NotAReplica);
 	}
-	let mut spaces = Vec::new();
-	for space in synced
+	let mut side = WithPeer {
+		holder,
+		peer: Peer::Replica(peer),
+	};
+	let spaces = synced
 		.spaces
 		.iter()
 		.map(|synced| synced.space)
-		.filter(|space| shared.contains(space))
-	{
-		let asked = synced
-			.left
-			.iter()
-			.find(|(of, _)| *of == space)
-			.map_or(&[][..], |(_, asked)| asked.as_slice());
-		let mut moved = SpaceSynced {
-			space,
-			sent: Counts::default(),
-			received: Counts::default(),
-		};
-		offer(transport, holder, (space, &peer), asked, &mut moved.sent)?;
-		read(transport, holder, (space, &peer), &mut moved.received)?;
-		if !moved.received.is_empty() {
-			holder.finish_space(space).map_err(SyncError::holder)?;
-		}
-		spaces.push(moved);
-	}
+		.filter(|space| shared.contains(space));
+	let spaces = move_blobs(transport, &mut side, spaces, &synced.left, None)?;
 	BlobMessage::Done.send(transport)?;
 	match BlobMessage::receive(transport)? {
 		BlobMessage::Done => Ok(Synced {
@@ -341,29 +340,75 @@ fn initiate_with<T: Transport, H: Holder>(
 	}
 }
 
+/// Whether a mailbox is to keep a blob of a space, of a size, that it is offered: `true` for a
+/// kept file, `false` for a temporary one.
+pub type Keeps<'k> = dyn FnMut(SpaceId, &Hash, u64) -> bool + 'k;
+
+/// Moves, as the initiator, the sealed blobs of each of `spaces`, in order: it offers those
+/// that the responder asked for there, `left`, and that this side holds, labelled by `keeps`
+/// for a mailbox; then it reads those that this side keeps and lacks. It does not send the
+/// end.
+pub(crate) fn move_blobs<T: Transport, S: Side>(
+	transport: &mut T,
+	holder: &mut S,
+	spaces: impl IntoIterator<Item = SpaceId>,
+	left: &[(SpaceId, Vec<Hash>)],
+	mut keeps: Option<&mut Keeps<'_>>,
+) -> Result<Vec<SpaceSynced>, SyncError> {
+	let mut moved_spaces = Vec::new();
+	for space in spaces {
+		let asked = left
+			.iter()
+			.find(|(of, _)| *of == space)
+			.map_or(&[][..], |(_, asked)| asked.as_slice());
+		let mut moved = SpaceSynced {
+			space,
+			sent: Counts::default(),
+			received: Counts::default(),
+		};
+		offer(
+			transport,
+			holder,
+			(space, asked),
+			keeps.as_deref_mut(),
+			&mut moved.sent,
+		)?;
+		read(transport, holder, space, &mut moved.received)?;
+		if !moved.received.is_empty() {
+			holder.finish_space(space)?;
+		}
+		moved_spaces.push(moved);
+	}
+	Ok(moved_spaces)
+}
+
 /// Offers the responder the sealed blobs of a space that it asked for, those that this side
 /// holds and gives it, and sends those that it takes, from the offsets that it names.
-fn offer<T: Transport, H: Holder>(
+fn offer<T: Transport, S: Side>(
 	transport: &mut T,
-	holder: &mut H,
-	(space, peer): (SpaceId, &ShortKey),
-	asked: &[Hash],
+	holder: &mut S,
+	(space, asked): (SpaceId, &[Hash]),
+	mut keeps: Option<&mut Keeps<'_>>,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
-	if asked.is_empty() || !holder.sends_blobs(space, peer).map_err(SyncError::holder)? {
+	if asked.is_empty() || !holder.sends_blobs(space)? {
 		return Ok(());
 	}
 	let mut seen = BTreeSet::new();
 	let mut offers = Vec::new();
 	for sealed in asked {
 		if seen.insert(*sealed)
-			&& let Some((size, _)) = holder.blob(space, sealed).map_err(SyncError::holder)?
+			&& let Some((size, _)) = holder.blob(space, sealed)?
 		{
-			offers.push((*sealed, size));
+			offers.push(Offered {
+				sealed: *sealed,
+				size,
+				kept: keeps.as_deref_mut().map(|keeps| keeps(space, sealed, size)),
+			});
 		}
 	}
 	for chunk in offers.chunks(BLOBS_AT_ONCE) {
-		holder.pause().map_err(SyncError::holder)?;
+		holder.pause()?;
 		BlobMessage::Offer(space, chunk.to_vec()).send(transport)?;
 		let BlobMessage::Offsets(of, offsets) = BlobMessage::receive(transport)? else {
 			return Err(SyncError::protocol(
@@ -374,18 +419,16 @@ fn offer<T: Transport, H: Holder>(
 			return Err(SyncError::protocol("offsets out of turn"));
 		}
 		let (mut taken, mut bytes) = (0_u64, 0_u64);
-		for (&(sealed, size), offset) in chunk.iter().zip(offsets) {
+		for (offered, offset) in chunk.iter().zip(offsets) {
 			let Some(offset) = offset else {
 				continue;
 			};
+			let (sealed, size) = (offered.sealed, offered.size);
 			if offset > size {
 				return Err(SyncError::protocol("an offset past a blob's end"));
 			}
 			taken += 1;
-			match holder
-				.blob_from(space, &sealed, offset)
-				.map_err(SyncError::holder)?
-			{
+			match holder.blob_from(space, &sealed, offset)? {
 				Some((found, mut reader)) if found == size => {
 					BlobMessage::Follows(sealed, Some(size)).send(transport)?;
 					send_bytes(transport, &mut reader, size - offset)?;
@@ -410,18 +453,16 @@ fn offer<T: Transport, H: Holder>(
 
 /// Reads the sealed blobs of a space that this side keeps and lacks, of those that the
 /// responder holds, each from the end of the part of it that this side holds.
-fn read<T: Transport, H: Holder>(
+fn read<T: Transport, S: Side>(
 	transport: &mut T,
-	holder: &mut H,
-	(space, peer): (SpaceId, &ShortKey),
+	holder: &mut S,
+	space: SpaceId,
 	received: &mut Counts,
 ) -> Result<(), SyncError> {
 	let mut asked = BTreeSet::new();
 	loop {
-		holder.pause().map_err(SyncError::holder)?;
-		let wanted = holder
-			.wanted_blobs(space, peer, &asked, BLOBS_AT_ONCE)
-			.map_err(SyncError::holder)?;
+		holder.pause()?;
+		let wanted = holder.wanted_blobs(space, &asked, BLOBS_AT_ONCE)?;
 		if wanted.is_empty() {
 			return Ok(());
 		}
@@ -431,7 +472,7 @@ fn read<T: Transport, H: Holder>(
 			asked.insert(sealed);
 			reads.push(BlobRead {
 				sealed,
-				offset: holder.part(space, &sealed).map_err(SyncError::holder)?,
+				offset: holder.part(space, &sealed)?,
 				len: None,
 			});
 		}
@@ -448,9 +489,14 @@ fn read<T: Transport, H: Holder>(
 			};
 			let coming = size.saturating_sub(read.offset);
 			let mut incoming = Incoming::new(transport, coming);
-			let whole = holder.receive_blob_from(space, sealed, (size, read.offset), &mut incoming);
+			let offered = Offered {
+				sealed,
+				size,
+				kept: None,
+			};
+			let whole = holder.receive_blob_from(space, &offered, read.offset, &mut incoming);
 			incoming.finish()?;
-			if whole.map_err(SyncError::holder)? {
+			if whole? {
 				received.blobs += 1;
 				received.blob_bytes += coming;
 			}
@@ -482,46 +528,70 @@ fn respond_with<T: Transport, H: Holder>(
 		return Err(SyncError::NotAReplica);
 	}
 	send_hello(transport, holder)?;
-	let mut spaces: Vec<SpaceSynced> = Vec::new();
+	let mut side = WithPeer {
+		holder,
+		peer: Peer::Replica(peer),
+	};
+	let spaces = answer_blobs(transport, &mut side, &shared, None)?;
+	Ok(Synced {
+		peer,
+		spaces,
+		left: Vec::new(),
+		blobs_follow: false,
+	})
+}
+
+/// Answers, as the responder, the reads and offers of the initiator until it is done, and
+/// answers its end. It gives and takes the blobs of `spaces` alone: those of the spaces that
+/// it syncs with the initiator, or for a mailbox, of the logs that the sync before agreed on.
+/// A mailbox, which `asked` names, takes only labelled offers, and only of the blobs that it
+/// asked for in each log; a replica takes only offers without labels.
+pub(crate) fn answer_blobs<T: Transport, S: Side>(
+	transport: &mut T,
+	holder: &mut S,
+	spaces: &BTreeSet<SpaceId>,
+	asked: Option<&BTreeMap<SpaceId, BTreeSet<Hash>>>,
+) -> Result<Vec<SpaceSynced>, SyncError> {
+	let mut moved: Vec<SpaceSynced> = Vec::new();
 	loop {
 		match next_message(transport, holder)? {
 			BlobMessage::Read(space, reads) => {
-				// Only to a replica of the space that the space did not end.
-				let gives = shared.contains(&space)
-					&& holder
-						.sends_blobs(space, &peer)
-						.map_err(SyncError::holder)?;
-				let sent = &mut of_space(&mut spaces, space).sent;
+				// Only of a space that it shares with the initiator, as a peer that the space did
+				// not end.
+				let gives = spaces.contains(&space) && holder.sends_blobs(space)?;
+				let sent = &mut of_space(&mut moved, space).sent;
 				for read in reads {
 					answer_read(transport, holder, (space, gives), read, sent)?;
 				}
 				BlobMessage::Ended(space).send(transport)?;
 			}
 			BlobMessage::Offer(space, offers) => {
-				let received = &mut of_space(&mut spaces, space).received;
+				if offers
+					.iter()
+					.any(|offer| offer.kept.is_some() != asked.is_some())
+				{
+					return Err(SyncError::protocol(
+						"offers labelled where they are not, or not where they are",
+					));
+				}
+				let wanted = asked.map(|asked| asked.get(&space).cloned().unwrap_or_default());
+				let received = &mut of_space(&mut moved, space).received;
 				take_offers(
 					transport,
 					holder,
-					(space, &peer, &shared),
+					(space, spaces, wanted.as_ref()),
 					&offers,
 					received,
 				)?;
 			}
 			BlobMessage::Done => {
-				for synced in &spaces {
+				for synced in &moved {
 					if !synced.received.is_empty() {
-						holder
-							.finish_space(synced.space)
-							.map_err(SyncError::holder)?;
+						holder.finish_space(synced.space)?;
 					}
 				}
 				BlobMessage::Done.send(transport)?;
-				return Ok(Synced {
-					peer,
-					spaces,
-					left: Vec::new(),
-					blobs_follow: false,
-				});
+				return Ok(moved);
 			}
 			_ => return Err(SyncError::protocol("a message out of turn")),
 		}
@@ -545,17 +615,15 @@ fn of_space(spaces: &mut Vec<SpaceSynced>, space: SpaceId) -> &mut SpaceSynced {
 }
 
 /// Answers a read of a sealed blob: its size and the bytes asked for, if this side gives it.
-fn answer_read<T: Transport, H: Holder>(
+fn answer_read<T: Transport, S: Side>(
 	transport: &mut T,
-	holder: &mut H,
+	holder: &mut S,
 	(space, gives): (SpaceId, bool),
 	read: BlobRead,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
 	let found = if gives {
-		holder
-			.blob_from(space, &read.sealed, read.offset)
-			.map_err(SyncError::holder)?
+		holder.blob_from(space, &read.sealed, read.offset)?
 	} else {
 		None
 	};
@@ -573,50 +641,59 @@ fn answer_read<T: Transport, H: Holder>(
 }
 
 /// Answers offers of sealed blobs of a space with the offsets from which this side takes
-/// them, then takes those that follow, and says how many it kept.
-fn take_offers<T: Transport, H: Holder>(
+/// them, then takes those that follow, and says how many it kept. It takes only blobs of
+/// `spaces`, and for a mailbox, only those among `wanted`.
+fn take_offers<T: Transport, S: Side>(
 	transport: &mut T,
-	holder: &mut H,
-	(space, peer, shared): (SpaceId, &ShortKey, &BTreeSet<SpaceId>),
-	offers: &[(Hash, u64)],
+	holder: &mut S,
+	(space, spaces, wanted): (SpaceId, &BTreeSet<SpaceId>, Option<&BTreeSet<Hash>>),
+	offers: &[Offered],
 	received: &mut Counts,
 ) -> Result<(), SyncError> {
-	let mut offsets = if shared.contains(&space) {
-		holder
-			.takes_blobs(space, peer, offers)
-			.map_err(SyncError::holder)?
-	} else {
-		Vec::new()
-	};
-	offsets.resize(offers.len(), None);
-	for (offset, (_, size)) in offsets.iter_mut().zip(offers) {
-		if offset.is_some_and(|offset| offset > *size) {
+	let mut offsets = vec![None; offers.len()];
+	if spaces.contains(&space) {
+		// What a mailbox did not ask for is not put to it.
+		let (at, put): (Vec<usize>, Vec<Offered>) = offers
+			.iter()
+			.enumerate()
+			.filter(|(_, offer)| wanted.is_none_or(|wanted| wanted.contains(&offer.sealed)))
+			.map(|(at, offer)| (at, *offer))
+			.unzip();
+		if !put.is_empty() {
+			let taken = holder.takes_blobs(space, &put)?;
+			for (at, offset) in at.into_iter().zip(taken) {
+				offsets[at] = offset;
+			}
+		}
+	}
+	for (offset, offer) in offsets.iter_mut().zip(offers) {
+		if offset.is_some_and(|offset| offset > offer.size) {
 			*offset = None;
 		}
 	}
 	BlobMessage::Offsets(space, offsets.clone()).send(transport)?;
 	let mut kept = 0_u64;
-	for (&(sealed, size), offset) in offers.iter().zip(offsets) {
+	for (offer, offset) in offers.iter().zip(offsets) {
 		let Some(offset) = offset else {
 			continue;
 		};
 		let BlobMessage::Follows(came, came_size) = next_message(transport, holder)? else {
 			return Err(SyncError::protocol("expected a blob offered"));
 		};
-		if came != sealed {
+		if came != offer.sealed {
 			return Err(SyncError::protocol("a blob out of turn"));
 		}
 		let Some(came_size) = came_size else {
 			continue;
 		};
-		if came_size != size {
+		if came_size != offer.size {
 			return Err(SyncError::protocol("a blob of another size than offered"));
 		}
-		let coming = size - offset;
+		let coming = offer.size - offset;
 		let mut incoming = Incoming::new(transport, coming);
-		let whole = holder.receive_blob_from(space, sealed, (size, offset), &mut incoming);
+		let whole = holder.receive_blob_from(space, offer, offset, &mut incoming);
 		incoming.finish()?;
-		if whole.map_err(SyncError::holder)? {
+		if whole? {
 			kept += 1;
 			received.blobs += 1;
 			received.blob_bytes += coming;
@@ -635,6 +712,14 @@ fn take_offers<T: Transport, H: Holder>(
 mod tests {
 	use super::*;
 
+	fn offered(sealed: Hash) -> Offered {
+		Offered {
+			sealed,
+			size: 7,
+			kept: None,
+		}
+	}
+
 	#[test]
 	fn reads_and_offers_are_from_one_to_a_thousand_and_twenty_four() {
 		let space = SpaceId::from_bytes([1; 16]);
@@ -646,13 +731,13 @@ mod tests {
 		for count in [1, BLOBS_AT_ONCE] {
 			let reads = BlobMessage::Read(space, vec![read; count]).encode();
 			assert!(BlobMessage::decode(&reads).is_ok());
-			let offers = BlobMessage::Offer(space, vec![(read.sealed, 7); count]).encode();
+			let offers = BlobMessage::Offer(space, vec![offered(read.sealed); count]).encode();
 			assert!(BlobMessage::decode(&offers).is_ok());
 		}
 		for count in [0, BLOBS_AT_ONCE + 1] {
 			let reads = BlobMessage::Read(space, vec![read; count]).encode();
 			assert!(BlobMessage::decode(&reads).is_err());
-			let offers = BlobMessage::Offer(space, vec![(read.sealed, 7); count]).encode();
+			let offers = BlobMessage::Offer(space, vec![offered(read.sealed); count]).encode();
 			assert!(BlobMessage::decode(&offers).is_err());
 			let offsets = BlobMessage::Offsets(space, vec![None; count]).encode();
 			assert!(BlobMessage::decode(&offsets).is_err());

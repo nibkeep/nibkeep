@@ -38,7 +38,7 @@ use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName
 use nibkeep_node::{
 	Dating, Edit, Joining, Library, NewProtection, NodeError, PairingCode, Syncing, Unlocker,
 };
-use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding};
+use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -1648,7 +1648,7 @@ impl Run {
 		let now = || at;
 		let mut syncing = Syncing::new(&mut self.infected, &now);
 		for parcel in newly_taken {
-			let _ = syncing.receive_change(space, &honest_key, parcel);
+			let _ = syncing.receive_change(space, &Peer::Replica(honest_key), parcel);
 		}
 		drop(syncing);
 		for id in untaken {
@@ -1988,7 +1988,7 @@ impl Holder for Infected<'_> {
 		Ok(holdings)
 	}
 
-	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
+	fn sends(&self, space: SpaceId, peer: &Peer, holding: &Holding) -> Result<bool, NodeError> {
 		if let Holding::Change { id, .. } = holding
 			&& self.forged.iter().any(|forged| forged.parcel.id() == *id)
 		{
@@ -2000,14 +2000,14 @@ impl Holder for Infected<'_> {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
 		self.syncing.wanted_blobs(space, peer, asked, most)
 	}
 
-	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
+	fn sends_blobs(&self, space: SpaceId, peer: &Peer) -> Result<bool, NodeError> {
 		self.syncing.sends_blobs(space, peer)
 	}
 
@@ -2058,7 +2058,7 @@ impl Holder for Infected<'_> {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		parcel: Parcel,
 	) -> Result<bool, NodeError> {
 		self.syncing.receive_change(space, peer, parcel)

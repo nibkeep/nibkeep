@@ -738,6 +738,51 @@ impl Ed25519Key {
 	}
 }
 
+/// An Ed25519 key that signs alone, whose 32 bytes are the secret key of RFC 8032 as they are
+/// given, not derived from a signing key: an endpoint's key, with which a relay signs the
+/// tokens of its mailboxes. Its signatures cover what those of [`SigningKey::sign_ed25519`]
+/// cover, and [`Ed25519Key::verify`] checks them. It is wiped from memory when it is dropped,
+/// and never printed.
+#[derive(Clone)]
+pub struct Ed25519SigningKey(ed25519_dalek::SigningKey);
+
+impl Ed25519SigningKey {
+	/// The key whose secret key of RFC 8032 is these 32 bytes.
+	#[must_use]
+	pub fn from_bytes(secret: &[u8; 32]) -> Self {
+		Self(ed25519_dalek::SigningKey::from_bytes(secret))
+	}
+
+	/// A new random key.
+	#[must_use]
+	pub fn generate(rng: &mut (impl CryptoRng + ?Sized)) -> Self {
+		let mut secret = Zeroizing::new([0; 32]);
+		rng.fill_bytes(&mut secret[..]);
+		Self::from_bytes(&secret)
+	}
+
+	/// The key that checks its signatures: for an endpoint's key, the endpoint's ID.
+	#[must_use]
+	pub fn verifying_key(&self) -> Ed25519Key {
+		Ed25519Key(self.0.verifying_key())
+	}
+
+	/// Signs `message` for the purpose named by `context`: the canonical CBOR encoding of
+	/// `[context, message]`, as [`SigningKey::sign_ed25519`] does.
+	#[must_use]
+	pub fn sign(&self, context: &'static str, message: &[u8]) -> Ed25519Signature {
+		Ed25519Signature(self.0.sign(&ed25519_bytes(context, message)).to_bytes())
+	}
+}
+
+impl fmt::Debug for Ed25519SigningKey {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_tuple("Ed25519SigningKey")
+			.field(&self.verifying_key())
+			.finish()
+	}
+}
+
 /// A signature of a [`SigningKey`]'s Ed25519 half alone.
 ///
 /// In CBOR, it is the array `[1, signature]`, with the 64-byte Ed25519 signature.

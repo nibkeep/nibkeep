@@ -87,6 +87,14 @@ pub enum SyncError {
 	/// This side's library holds the space that it was invited to already.
 	#[error("this library holds the space already")]
 	HoldsSpace,
+	/// A relay refused what the other side asked of a mailbox, as it may not: a hello that
+	/// does not check, a token that does not open the mailbox, or a request that only owner
+	/// devices make.
+	#[error("the mailbox refused it: {0}")]
+	NotAllowed(&'static str),
+	/// A relay has no room for the connection or the request now.
+	#[error("the relay is busy")]
+	Busy,
 	/// Reading or writing this replica's data failed.
 	#[error(transparent)]
 	Holder(Box<dyn std::error::Error + Send + Sync>),
@@ -114,7 +122,8 @@ impl SyncError {
 	pub(crate) const fn reason(&self) -> Option<Reason> {
 		match self {
 			Self::Ended(_) | Self::Connection(_) => None,
-			Self::NotAReplica => Some(Reason::Refused),
+			Self::NotAReplica | Self::NotAllowed(_) => Some(Reason::Refused),
+			Self::Busy => Some(Reason::Busy),
 			Self::WrongCode => Some(Reason::WrongCode),
 			Self::Declined => Some(Reason::Declined),
 			Self::HoldsSpace => Some(Reason::HoldsSpace),
