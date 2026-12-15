@@ -598,17 +598,14 @@ impl Library {
 	}
 
 	/// The first change of a space or group that this replica holds, which names its log in
-	/// a mailbox.
+	/// a mailbox; `None` while it holds nothing of it, as a space that it learned of and has
+	/// not synced yet.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the space cannot be read, or it holds nothing of it yet.
-	pub(crate) fn first_change(&self, space: SpaceId) -> Result<ChangeId, NodeError> {
-		self.space(space)?
-			.stored
-			.log()
-			.root()?
-			.ok_or_else(|| NodeError::NoSpace(space))
+	/// Returns an error if the space cannot be read.
+	pub(crate) fn first_change(&self, space: SpaceId) -> Result<Option<ChangeId>, NodeError> {
+		Ok(self.space(space)?.stored.log().root()?)
 	}
 
 	/// The purges that count in a space: each that keeps something purged, as

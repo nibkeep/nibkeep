@@ -226,7 +226,7 @@ fn sync_mailbox(
 		.settle_checkouts(&known, now(), rng)
 		.unwrap_or_default();
 	if with.upkeep.owner {
-		let unnamed = unnamed_logs(library, &used, &state)?;
+		let unnamed = unnamed_logs(library, &used, &state, &synced)?;
 		// One that fails is ordered at the next sync.
 		if !unnamed.is_empty() {
 			let _ = order_removals(library, network, &used, &unnamed, now, &mut with.upkeep);
@@ -249,10 +249,22 @@ fn sync_connected(
 	let welcome = session.welcome().clone();
 	let state = session.state()?;
 	with.upkeep.owner = welcome.owner;
-	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
+	// The spaces that it holds, as a peer sync offers them: those that list it, and those
+	// that it waits to be listed in, whose listing it can only learn so; not one that
+	// revoked it or that its member left.
+	let held: BTreeSet<SpaceId> = library
+		.spaces()
+		.into_iter()
+		.filter(|&space| {
+			matches!(
+				library.check_not_revoked(space),
+				Ok(()) | Err(NodeError::NotListed)
+			)
+		})
+		.collect();
 	// The logs of the spaces that name it, and of their groups; and any other that it holds
 	// and that the mailbox lets it use, so that it learns there of a space's record that
-	// names the mailbox before another device tells it.
+	// names the mailbox, or of its own listing, before another device tells it.
 	let mut logs: BTreeSet<SpaceId> = used.logs.iter().copied().collect();
 	logs.extend(welcome.logs.iter().filter(|log| held.contains(log)));
 	if welcome.owner {
@@ -299,7 +311,12 @@ fn keep_in_step(
 		upkeep.owners = true;
 	}
 	for &log in logs {
-		let first = library.first_change(log)?;
+		// A log that the replica holds empty, as a space that it learned of through this
+		// mailbox, or cannot read, it sets once it holds the log's first change: the sync
+		// brings it.
+		let Ok(Some(first)) = library.first_change(log) else {
+			continue;
+		};
 		let list = library.access_list(log, &owners)?;
 		if let Some(held) = state.logs.iter().find(|held| held.log == log) {
 			let mut stated = held.list.clone();
@@ -414,11 +431,15 @@ fn disagrees(
 
 /// The logs that the mailbox holds and the replica holds, that no space that it holds names
 /// any more, as it now knows, and that no order removes yet, as the state read before the
-/// sync says.
+/// sync says. Only of the logs that `synced` synced, so that the replica knows what the
+/// mailbox held of them, and that it holds a first change of: a space that it learned of in
+/// that sync, as through the personal space's log, it holds empty, and its records, which
+/// may name the mailbox, come at the next.
 fn unnamed_logs(
 	library: &Library,
 	used: &UsedMailbox,
 	state: &MailboxState,
+	synced: &MailboxSynced,
 ) -> Result<Vec<SpaceId>, NodeError> {
 	let named: BTreeSet<SpaceId> = library
 		.mailboxes_in_use()?
@@ -435,11 +456,18 @@ fn unnamed_logs(
 		})
 		.collect();
 	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
+	let synced: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
 	Ok(state
 		.logs
 		.iter()
 		.map(|held| held.log)
-		.filter(|log| held.contains(log) && !named.contains(log) && !removing.contains(log))
+		.filter(|log| {
+			held.contains(log)
+				&& synced.contains(log)
+				&& !named.contains(log)
+				&& !removing.contains(log)
+				&& matches!(library.first_change(*log), Ok(Some(_)))
+		})
 		.collect())
 }
 

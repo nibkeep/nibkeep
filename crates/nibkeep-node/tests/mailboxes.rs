@@ -231,6 +231,61 @@ fn two_devices_never_online_together_sync_a_change_and_files_through_a_mailbox()
 	);
 }
 
+#[test]
+fn a_space_learned_through_the_mailbox_is_neither_removed_nor_a_failure() {
+	let mut rng = TestRng::new("a space learned through a mailbox");
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(
+		&mut phone,
+		"a space learned through a mailbox",
+		"laptop",
+		&mut rng,
+	);
+	let relay = TestMailbox::start(&[5; 32]);
+	let (_, link) = mailbox_link(&relay, 5);
+	let record = open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let (first, second) = sync_in_memory(&mut phone, &mut laptop, now() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	// From here on the two are never online together. The phone makes a space and puts it
+	// in the mailbox; the laptop learns of the space from the personal space's log, through
+	// the mailbox, and holds it empty until its next sync there, which brings it. Neither
+	// sync fails, nor orders the space's log removed.
+	let trip = phone
+		.create_space("Trip", now() + 2_000, &mut rng)
+		.expect("makes");
+	phone
+		.name_mailbox(trip, &record, now() + 3_000, &mut rng)
+		.expect("names");
+	through_mailboxes(&mut phone, now() + 4_000);
+	let mut at = now() + 5_000;
+	for _ in 0..2 {
+		let synced = through_mailboxes(&mut laptop, at);
+		assert!(
+			!synced[0]
+				.upkeep
+				.ordered
+				.iter()
+				.any(|(_, order)| matches!(order, Order::RemoveLog { .. })),
+			"{synced:?}"
+		);
+		at += 1_000;
+	}
+	assert!(
+		!state(&mut laptop)
+			.orders
+			.iter()
+			.any(|open| matches!(open.order, Order::RemoveLog { .. }))
+	);
+	assert_eq!(laptop.named_mailboxes(trip).expect("reads").len(), 1);
+	// The phone lists the laptop, which asked through the mailbox, and sends the listing at
+	// its next sync; the laptop then uses the mailbox for the space too.
+	through_mailboxes(&mut phone, at);
+	through_mailboxes(&mut phone, at + 1_000);
+	through_mailboxes(&mut laptop, at + 2_000);
+	assert!(the_mailbox(&laptop).logs.contains(&trip));
+}
+
 /// Purges a book that `laptop`, an owner device, adds to `personal`, and checks that its
 /// syncs with the mailbox order the purge once, from `at`; returns the time they reached.
 fn a_purge_is_ordered_once(
