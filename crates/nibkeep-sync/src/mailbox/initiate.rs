@@ -126,8 +126,8 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	}
 
 	/// `[21]`, as an owner device: adds `log`, whose first change is `first`, or sets the
-	/// access list of the log, whose first change must then be `first`: at most 1,024 key IDs,
-	/// which it sorts.
+	/// access list of the log, whose first change must then be `first`: at most
+	/// [`MOST_LISTED`](super::MOST_LISTED) key IDs, which it sorts.
 	///
 	/// # Errors
 	///
