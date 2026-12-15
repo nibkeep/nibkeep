@@ -30,14 +30,24 @@ pub const MAILBOX_PORT: u16 = 53340;
 /// How many logs a mailbox holds at most.
 pub const MOST_LOGS: usize = 256;
 
-/// How many keys a log's access list names at most.
-pub const MOST_LISTED: usize = 1024;
+/// How many keys a log's access list names at most. With [`MOST_LOGS`], [`MOST_ORDERS`] and
+/// [`MOST_OBJECTIONS`], it keeps a mailbox's state within a message
+/// ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN)).
+pub const MOST_LISTED: usize = 256;
 
 /// How many owner devices a mailbox has at most; it has at least one.
 pub const MOST_OWNERS: usize = 64;
 
 /// How many items or blobs one order names at most; it names at least one.
 pub const MOST_IN_ORDER: usize = 1024;
+
+/// How many orders a mailbox has open or stopped at once at most: it takes no more until
+/// one is cancelled or done.
+pub const MOST_ORDERS: usize = 64;
+
+/// How many objections to an order the mailbox names at most: a later one stops the order
+/// all the same, but the state does not name it.
+pub const MOST_OBJECTIONS: usize = 256;
 
 /// How many guest passes that have not expired a mailbox has at once at most.
 pub const MOST_PASSES: usize = 16;

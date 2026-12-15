@@ -170,7 +170,9 @@ pub trait Mailboxes {
 	-> Result<Decided<()>, Self::Error>;
 
 	/// `[23]`, from a replica that may use `log`: adds `key` to the log's access list until an
-	/// owner device next sets it, in place of the key that `caller` added there before.
+	/// owner device next sets it, in place of the key that `caller` added there before. Only an
+	/// owner device or a replica that the list itself names may add one: a replica whose key
+	/// was added gets [`Refusal::NotAllowed`].
 	///
 	/// # Errors
 	///
@@ -183,8 +185,9 @@ pub trait Mailboxes {
 	) -> Result<Decided<()>, Self::Error>;
 
 	/// `[24]`, from an owner device: takes a destroy order, and gives its number; `None` for
-	/// one that names what the mailbox does not hold, or a change that is not a purge. An
-	/// order that it holds already, open or stopped, gets that order's number.
+	/// one that names what the mailbox does not hold, or a change that is not a purge, and for
+	/// any new order while [`MOST_ORDERS`](super::MOST_ORDERS) are open or stopped. An order
+	/// that it holds already, open or stopped, gets that order's number.
 	///
 	/// # Errors
 	///
@@ -212,7 +215,8 @@ pub trait Mailboxes {
 	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, Self::Error>;
 
 	/// `[26]`, from a replica that may use the order's log, or any for an order to close the
-	/// mailbox: objects to an open or stopped order, which stops it.
+	/// mailbox: objects to an open or stopped order, which stops it. The mailbox names
+	/// [`MOST_OBJECTIONS`](super::MOST_OBJECTIONS) objections of an order at most.
 	///
 	/// # Errors
 	///

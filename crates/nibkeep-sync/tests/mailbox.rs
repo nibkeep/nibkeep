@@ -1151,3 +1151,57 @@ fn a_mailbox_ordered_closed_syncs_nothing_until_the_order_is_cancelled() {
 	let synced = relay.sync(&mut rng, &mut other, mailbox);
 	assert_eq!(totals(&synced).1, (1, 0, 0));
 }
+
+#[test]
+fn a_replica_whose_key_was_added_adds_none() {
+	let (mut rng, relay, mut owner, mut listed) = two_devices("added-adds-none");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let log = owner.spaces()[0];
+	relay.list(&mut rng, &mut owner, mailbox, &[listed.id()]);
+	let keys = SpaceKeys::new(0, rng.key());
+	let mut added = Device::new(&mut rng, &[(log, keys)]);
+	let key = added.id();
+	let (asked, _) = relay.session(&mut rng, &mut listed, mailbox, move |mut session, _| {
+		session.add_key(log, key)?;
+		session.end()
+	});
+	asked.expect("a listed replica adds a key");
+	// The added replica uses the log, but adds no key of its own: else one replica could
+	// chain keys without end.
+	let (welcome, _) = relay.session(&mut rng, &mut added, mailbox, |session, _| {
+		let welcome = session.welcome().clone();
+		session.end()?;
+		Ok(welcome)
+	});
+	assert_eq!(welcome.expect("answered").logs, [log]);
+	let reason = relay.refused(&mut rng, &mut added, mailbox, move |mut session, _| {
+		session.add_key(log, KeyId::from_bytes([8; 32]))
+	});
+	assert_eq!(reason, Reason::Refused);
+}
+
+#[test]
+fn a_mailbox_takes_at_most_sixty_four_orders_at_once() {
+	let (mut rng, relay, mut owner, _) = two_devices("sixty-four-orders");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let (numbers, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		let mut numbers = Vec::new();
+		for n in 0..=nibkeep_sync::mailbox::MOST_ORDERS {
+			let mut bytes = [0; 16];
+			bytes[..2].copy_from_slice(&u16::try_from(n).expect("small").to_be_bytes());
+			let log = SpaceId::from_bytes(bytes);
+			session.set_log(log, first(log), Vec::new())?;
+			numbers.push(session.order(Order::RemoveLog { log })?);
+		}
+		// The same order again gets its number.
+		let again = session.order(Order::RemoveLog {
+			log: SpaceId::from_bytes([0; 16]),
+		})?;
+		session.end()?;
+		Ok((numbers, again))
+	});
+	let (numbers, again) = numbers.expect("answered");
+	assert!(numbers[..64].iter().all(Option::is_some));
+	assert_eq!(numbers[64], None, "a 65th order is not taken");
+	assert_eq!(again, numbers[0]);
+}
