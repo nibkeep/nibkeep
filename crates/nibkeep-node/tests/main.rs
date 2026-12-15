@@ -27,6 +27,7 @@ mod groups;
 mod history;
 mod import;
 mod infected_in_groups;
+mod infected_mailbox;
 mod infected_simulation;
 mod invitations;
 mod languages;

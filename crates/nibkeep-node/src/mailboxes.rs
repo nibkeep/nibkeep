@@ -299,7 +299,12 @@ fn sync_connected<T: Transport>(
 			&mut with.upkeep,
 		)?;
 	} else {
-		object(library, &mut session, &state, &logs, &mut with.upkeep)?;
+		object(
+			library,
+			&mut session,
+			(used, &state, &logs),
+			&mut with.upkeep,
+		)?;
 		logs.retain(|log| welcome.logs.contains(log));
 	}
 	let kept: BTreeMap<SpaceId, u64> = logs.iter().map(|log| (*log, used.kept_of(*log))).collect();
@@ -379,7 +384,7 @@ fn keep_in_step<T: Transport>(
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, &open.order, &mut items)?,
+			_ => disagrees(library, used, &open.order, &mut items)?,
 		};
 		if cancels {
 			session.cancel(open.number)?;
@@ -394,8 +399,7 @@ fn keep_in_step<T: Transport>(
 fn object<T: Transport>(
 	library: &Library,
 	session: &mut MailboxSession<'_, T>,
-	state: &MailboxState,
-	logs: &BTreeSet<SpaceId>,
+	(used, state, logs): (&UsedMailbox, &MailboxState, &BTreeSet<SpaceId>),
 	upkeep: &mut MailboxUpkeep,
 ) -> Result<(), NodeError> {
 	let own = library.own_key_id();
@@ -414,7 +418,7 @@ fn object<T: Transport>(
 		{
 			continue;
 		}
-		if disagrees(library, order, &mut items)? {
+		if disagrees(library, used, order, &mut items)? {
 			session.object(*number)?;
 			upkeep.objected.push(*number);
 		}
@@ -423,10 +427,12 @@ fn object<T: Transport>(
 }
 
 /// Whether the replica disagrees with an order: of a purge that it holds and that does not
-/// count, or of bad items that name a change that it holds as accepted. `items` keeps the
-/// item IDs of each log's accepted changes, once read.
+/// count, of bad items that name a change that it holds as accepted, or of a release of files
+/// that it keeps in the mailbox for good, as `used` says, which NibKeep never orders. `items`
+/// keeps the item IDs of each log's accepted changes, once read.
 fn disagrees(
 	library: &Library,
+	used: &UsedMailbox,
 	order: &Order,
 	items: &mut BTreeMap<SpaceId, BTreeSet<[u8; 32]>>,
 ) -> Result<bool, NodeError> {
@@ -441,6 +447,9 @@ fn disagrees(
 			Ok(items
 				.get(log)
 				.is_some_and(|held| named.iter().any(|item| held.contains(item))))
+		}
+		Order::Release { log, blobs } if library.holds_space(*log) => {
+			library.keeps_in_mailbox(*log, blobs, used.kept_of(*log))
 		}
 		_ => Ok(false),
 	}
