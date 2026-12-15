@@ -16,8 +16,8 @@ use nibkeep_log::{
 use nibkeep_relay::mailbox::{self, MailboxStore, Settings, Ticked};
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
-	Access, Caller, MOST_ORDERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order,
-	PASS_LIFETIME, Refusal, Token,
+	Access, Caller, Leaving, MOST_OF_ONE_KEY, MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer,
+	MailboxState, Mailboxes, Order, PASS_LIFETIME, Refusal, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -950,8 +950,11 @@ fn the_relay_forwards_for_the_endpoints_that_proved_a_listed_key() {
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
 	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
 	assert!(!world.store.forwards(&outsider.endpoint).expect("reads"));
-	// Off the list, the replica's endpoint is forwarded no more.
+	// Off the list, the replica's endpoint is forwarded until it leaves, and then no more.
 	world.set_list(&[]);
+	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
+	world.clock.advance(30 * DAY);
+	world.tick();
 	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
 	world.reopen();
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
@@ -1072,4 +1075,704 @@ fn a_mailbox_keeps_the_latest_page_of_each_author_and_number() {
 	// One that does not read is not taken.
 	assert!(!receive(&mut world, b"not a page"));
 	world.assert_counted();
+}
+
+#[test]
+fn every_header_received_counts_against_the_upload_limit_rejected_or_not() {
+	let settings = Settings {
+		upload: 20_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox rejected headers", settings, GIB);
+	let listed = world.device();
+	world.set_list(&[&listed]);
+	// Changes without parents that govern nothing, each by a key of its own: the relay
+	// rejects them for good, and keeps their IDs so as not to take them again.
+	let mut header = 0;
+	let mut over = false;
+	for sent in 1..=200_u64 {
+		let stranger = world.device();
+		world.millis += 1_000;
+		let draft = Draft::new([], Timestamp::new(world.millis, 0), Payload::default());
+		let change = Change::create(
+			world.space,
+			&world.keys,
+			&stranger.key,
+			&draft,
+			&mut world.rng,
+		);
+		header = cbor::to_vec(&change.change).len() as u64;
+		assert!(!world.send(&listed, change));
+		let uploaded = world.state(&listed).uploaded;
+		assert!(uploaded <= 20_000);
+		if uploaded + header > 20_000 {
+			over = true;
+			assert!(sent < 200);
+			break;
+		}
+		assert_eq!(uploaded, sent * header, "each rejected header counts");
+	}
+	assert!(over, "the rejected headers took the day's limit");
+	// Over it, the replica sends nothing more that day, not even a change that the relay
+	// would take.
+	let root = world.root.clone();
+	assert!(!world.send(&listed, root.clone()));
+	assert!(world.listed(root.id()).is_none());
+	world.clock.advance(DAY);
+	assert!(world.send(&listed, root));
+	assert!(header > 0);
+	world.assert_counted();
+}
+
+/// Bytes that come once `first` ran, as when another connection does something meanwhile.
+struct Meanwhile<'a, F: FnMut()> {
+	bytes: &'a [u8],
+	first: Option<F>,
+}
+
+impl<'a, F: FnMut()> Meanwhile<'a, F> {
+	const fn new(bytes: &'a [u8], first: F) -> Self {
+		Self {
+			bytes,
+			first: Some(first),
+		}
+	}
+}
+
+impl<F: FnMut()> std::io::Read for Meanwhile<'_, F> {
+	fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+		if let Some(mut first) = self.first.take() {
+			first();
+		}
+		self.bytes.read(buffer)
+	}
+}
+
+impl World {
+	/// Sends a key of the blob `sealed` as `from`.
+	fn blob_key(&mut self, from: &Device, sealed: Hash) {
+		let caller = self.caller(from);
+		let key: WrappedBlobKey = self.wrapped();
+		self.store
+			.receive_blob_key(&caller, self.space, sealed, key)
+			.expect("receives");
+	}
+
+	/// Sends `bytes` of an offered blob from `offset` on, as `from`: whether it is whole.
+	fn receive(&mut self, from: &Device, offer: &MailboxOffer, offset: u64, bytes: &[u8]) -> bool {
+		let caller = self.caller(from);
+		let mut bytes = bytes;
+		self.store
+			.receive_blob_from(&caller, self.space, offer, offset, &mut bytes)
+			.expect("receives")
+	}
+
+	fn takes_offer(&mut self, from: &Device, offer: &MailboxOffer) -> Option<u64> {
+		let caller = self.caller(from);
+		self.store
+			.takes_blobs(&caller, self.space, std::slice::from_ref(offer))
+			.expect("answers")[0]
+	}
+}
+
+#[test]
+fn blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connection() {
+	let settings = Settings {
+		upload: 10_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox blob limit", settings, GIB);
+	let owner = world.owner.clone();
+	let (first, first_hash) = world.blob(6_000);
+	let (second, second_hash) = world.blob(6_000);
+	world.blob_key(&owner, first_hash);
+	world.blob_key(&owner, second_hash);
+	let offer = |sealed| MailboxOffer {
+		sealed,
+		size: 6_000,
+		kept: true,
+	};
+	// Each connection is told that it may send its blob whole.
+	assert_eq!(world.takes_offer(&owner, &offer(first_hash)), Some(0));
+	assert_eq!(world.takes_offer(&owner, &offer(second_hash)), Some(0));
+	// The second comes while the first does: together they would go over the limit.
+	let caller = world.caller(&owner);
+	let space = world.space;
+	let mut other = world.store.clone();
+	let second_whole = std::cell::Cell::new(None);
+	let mut reading = Meanwhile::new(&first, || {
+		let mut rest = &second[..];
+		second_whole.set(Some(
+			other
+				.receive_blob_from(&caller, space, &offer(second_hash), 0, &mut rest)
+				.expect("receives"),
+		));
+	});
+	assert!(
+		world
+			.store
+			.receive_blob_from(&caller, space, &offer(first_hash), 0, &mut reading)
+			.expect("receives")
+	);
+	assert_eq!(
+		second_whole.get(),
+		Some(false),
+		"the second stops at the limit"
+	);
+	assert!(world.state(&owner).uploaded <= 10_000);
+	world.assert_counted();
+}
+
+#[test]
+fn a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone() {
+	let settings = Settings {
+		upload: 10_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox blob midnight", settings, GIB);
+	world.clock.set(millis_at("2027-01-15", 23, 59));
+	let owner = world.owner.clone();
+	let (first, first_hash) = world.blob(6_000);
+	let (second, second_hash) = world.blob(3_000);
+	world.blob_key(&owner, first_hash);
+	world.blob_key(&owner, second_hash);
+	let first_offer = MailboxOffer {
+		sealed: first_hash,
+		size: 6_000,
+		kept: true,
+	};
+	let second_offer = MailboxOffer {
+		sealed: second_hash,
+		size: 3_000,
+		kept: true,
+	};
+	// Midnight passes while the first comes, and the replica uploads the second meanwhile.
+	let caller = world.caller(&owner);
+	let space = world.space;
+	let clock = world.clock.clone();
+	let mut other = world.store.clone();
+	let mut reading = Meanwhile::new(&first, || {
+		clock.set(millis_at("2027-01-16", 0, 1));
+		let mut rest = &second[..];
+		assert!(
+			other
+				.receive_blob_from(&caller, space, &second_offer, 0, &mut rest)
+				.expect("receives")
+		);
+	});
+	assert!(
+		world
+			.store
+			.receive_blob_from(&caller, space, &first_offer, 0, &mut reading)
+			.expect("receives")
+	);
+	assert_eq!(
+		world.state(&owner).uploaded,
+		3_000,
+		"the new day counts the second"
+	);
+	world.assert_counted();
+}
+
+#[test]
+fn a_blob_takes_its_size_and_label_from_the_transfer_that_completes_it() {
+	let mut world = World::new("mailbox blob label", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let infected = world.device();
+	world.set_list(&[&infected]);
+	let (bytes, sealed) = world.blob(5_000);
+	world.blob_key(&owner, sealed);
+	world.blob_key(&infected, sealed);
+	let honest = MailboxOffer {
+		sealed,
+		size: 5_000,
+		kept: true,
+	};
+	let lying = MailboxOffer {
+		sealed,
+		size: 1,
+		kept: false,
+	};
+	// A transfer cut after 1,200 bytes leaves a part.
+	assert_eq!(world.takes_offer(&owner, &honest), Some(0));
+	assert!(!world.receive(&owner, &honest, 0, &bytes[..1_200]));
+	// An offer of it as one byte, temporary, is not taken, and the part stays.
+	assert_eq!(world.takes_offer(&infected, &lying), None);
+	assert!(!world.receive(&infected, &lying, 0, &bytes[..1]));
+	// Nor does a transfer that begins anywhere but at the part's end cut it.
+	assert!(!world.receive(&owner, &honest, 0, &bytes[..10]));
+	assert_eq!(world.takes_offer(&owner, &honest), Some(1_200));
+	// While the honest transfer goes on, the lying offer comes again: it changes nothing.
+	let caller = world.caller(&owner);
+	let other_caller = world.caller(&infected);
+	let space = world.space;
+	let mut other = world.store.clone();
+	let mut reading = Meanwhile::new(&bytes[1_200..], || {
+		let mut one = &bytes[..1];
+		assert!(
+			!other
+				.receive_blob_from(&other_caller, space, &lying, 0, &mut one)
+				.expect("receives")
+		);
+	});
+	assert!(
+		world
+			.store
+			.receive_blob_from(&caller, space, &honest, 1_200, &mut reading)
+			.expect("receives")
+	);
+	// Whole, of its size, and kept: thirty days on, it stays.
+	let (size, _) = world
+		.store
+		.blob_from(&caller, space, &sealed, 0)
+		.expect("reads")
+		.expect("whole");
+	assert_eq!(size, 5_000);
+	world.clock.advance(31 * DAY);
+	world.tick();
+	assert_eq!(world.download(&owner, &sealed), Some(bytes));
+	world.assert_counted();
+}
+
+#[test]
+fn a_second_transfer_of_a_blob_on_its_way_is_refused_and_the_first_goes_on() {
+	let mut world = World::new("mailbox blob twice", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	world.set_list(&[&laptop]);
+	let (bytes, sealed) = world.blob(3_000);
+	world.blob_key(&owner, sealed);
+	let offer = MailboxOffer {
+		sealed,
+		size: 3_000,
+		kept: true,
+	};
+	// Two devices of one user upload the same photo at once.
+	let (caller, other_caller, space) = (world.caller(&owner), world.caller(&laptop), world.space);
+	let mut other = world.store.clone();
+	let mut reading = Meanwhile::new(&bytes, || {
+		let mut all = bytes.as_slice();
+		assert!(
+			!other
+				.receive_blob_from(&other_caller, space, &offer, 0, &mut all)
+				.expect("receives")
+		);
+	});
+	assert!(
+		world
+			.store
+			.receive_blob_from(&caller, space, &offer, 0, &mut reading)
+			.expect("receives")
+	);
+	assert_eq!(world.download(&laptop, &sealed), Some(bytes));
+	world.assert_counted();
+}
+
+#[test]
+fn temporary_files_go_for_room_only_as_bytes_that_count_come() {
+	let storage = 9_000;
+	let mut world = World::new("mailbox room", Settings::default(), storage);
+	let owner = world.owner.clone();
+	let infected = world.device();
+	world.set_list(&[&infected]);
+	let root = world.root.clone();
+	assert!(world.send(&owner, root));
+	// A temporary file that leaves ten bytes of room.
+	let key: WrappedBlobKey = world.wrapped();
+	let key_size = cbor::to_vec(&key).len() as u64;
+	let (photo, photo_hash) = world.blob(usize::try_from(storage - key_size - 10).expect("a size"));
+	assert!(world.upload(&owner, &photo, photo_hash, false));
+	// An offer of a blob that never comes is taken, as room can be made; but nothing goes
+	// for it, nor when no byte of it comes.
+	let (_, fake) = world.blob(16);
+	world.blob_key(&infected, fake);
+	let offer = MailboxOffer {
+		sealed: fake,
+		size: 8_000,
+		kept: true,
+	};
+	assert_eq!(world.takes_offer(&infected, &offer), Some(0));
+	assert_eq!(world.download(&owner, &photo_hash).as_ref(), Some(&photo));
+	assert!(!world.receive(&infected, &offer, 0, &[]));
+	assert_eq!(world.download(&owner, &photo_hash).as_ref(), Some(&photo));
+	// Nor for the payload of a change that the relay rejects.
+	let stranger = world.device();
+	world.millis += 1_000;
+	let draft = Draft::new([], Timestamp::new(world.millis, 0), Payload::default());
+	let change = Change::create(
+		world.space,
+		&world.keys,
+		&stranger.key,
+		&draft,
+		&mut world.rng,
+	);
+	assert!(!world.send(&infected, change));
+	assert_eq!(world.download(&owner, &photo_hash), Some(photo));
+	world.assert_counted();
+}
+
+#[test]
+fn what_an_order_hides_is_not_counted_when_it_expires() {
+	let mut world = World::new("mailbox hidden expiry", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	// A wait time longer than a change waits, so that the orders are not carried out.
+	world
+		.store
+		.set_wait(&caller, 60)
+		.expect("sets")
+		.expect("takes");
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	// A part of a blob, which a purge then names.
+	let (bytes, sealed) = world.blob(3_000);
+	world.blob_key(&owner, sealed);
+	let offer = MailboxOffer {
+		sealed,
+		size: 3_000,
+		kept: true,
+	};
+	assert!(!world.receive(&owner, &offer, 0, &bytes[..1_200]));
+	let purges = Purges {
+		blobs: [sealed].into(),
+		..Purges::default()
+	};
+	let purge = world.change(&owner, &[root.id()], purges);
+	assert!(world.send(&owner, purge.clone()));
+	world
+		.order(&Order::Purge {
+			log: world.space,
+			change: purge.id(),
+		})
+		.expect("an order");
+	// A change that waits, which an order of bad items names.
+	let missing = ChangeId::from_hash(Hash::of(b"never comes"));
+	let waiting = world.change(&owner, &[missing], Purges::default());
+	assert!(world.send(&owner, waiting.clone()));
+	let (depth, complete) = world.listed(waiting.id()).expect("listed");
+	let item = item_id(&Holding::Change {
+		id: waiting.id(),
+		millis: 0,
+		depth,
+		complete,
+	});
+	world
+		.order(&Order::BadItems {
+			log: world.space,
+			items: vec![item],
+		})
+		.expect("an order");
+	world.assert_counted();
+	// The part goes after a week, the waiting change after thirty days.
+	world.clock.advance(7 * DAY);
+	assert_eq!(world.tick().files, 1);
+	world.assert_counted();
+	world.clock.set(start() + 30 * DAY);
+	assert_eq!(world.tick().changes, 1);
+	world.assert_counted();
+}
+
+impl World {
+	fn set_owners(&mut self, owners: &[&Device]) {
+		let caller = self.caller(&self.owner.clone());
+		let mut owners: Vec<KeyId> = owners.iter().map(|device| device.id()).collect();
+		owners.sort();
+		self.store
+			.set_owners(&caller, &owners)
+			.expect("sets")
+			.expect("takes");
+	}
+
+	fn access(&mut self, of: &Device) -> Option<Access> {
+		let caller = self.caller(of);
+		self.store.access(&caller).expect("reads")
+	}
+}
+
+#[test]
+fn a_key_taken_off_the_owners_or_a_list_leaves_once_the_wait_time_has_passed() {
+	let mut world = World::new("mailbox leaving", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	let phone = world.device();
+	let guest = world.device();
+	world.set_owners(&[&owner, &laptop]);
+	world.set_list(&[&phone]);
+	let caller = world.caller(&phone);
+	world
+		.store
+		.add_key(&caller, world.space, guest.id())
+		.expect("adds")
+		.expect("takes");
+	// An infected owner device takes the others off.
+	world.clock.advance(DAY);
+	let leaves = world.clock.now() + 30 * DAY;
+	world.set_owners(&[&owner]);
+	world.set_list(&[]);
+	// They keep their access meanwhile, and the state shows when they leave.
+	assert!(world.access(&laptop).is_some_and(|access| access.owner));
+	assert!(world.access(&phone).is_some());
+	let state = world.state(&laptop);
+	assert_eq!(state.owners, vec![owner.id()]);
+	assert_eq!(
+		state.leaving,
+		vec![Leaving {
+			key: laptop.id(),
+			until: leaves
+		}]
+	);
+	assert_eq!(state.logs[0].list, []);
+	assert_eq!(
+		state.logs[0].leaving,
+		vec![Leaving {
+			key: phone.id(),
+			until: leaves
+		}]
+	);
+	// The laptop cancels and objects as before; and a set that names it again keeps it.
+	world.clock.advance(10 * DAY);
+	world.set_owners(&[&owner, &laptop]);
+	assert_eq!(world.state(&laptop).leaving, []);
+	world.clock.set(leaves);
+	world.tick();
+	assert!(world.access(&laptop).is_some_and(|access| access.owner));
+	// The phone leaves once its time came, and the key that it added with it.
+	assert_eq!(world.access(&phone), None);
+	assert_eq!(world.access(&guest), None);
+	assert_eq!(world.state(&owner).logs[0].added, []);
+	world.reopen();
+	assert_eq!(world.access(&phone), None);
+}
+
+#[test]
+fn a_mailbox_has_sixty_four_owner_devices_leaving_at_most_the_newest_leave_first() {
+	let mut world = World::new("mailbox leaving limit", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	world.set_owners(&[&owner, &laptop]);
+	world.clock.advance(DAY);
+	// The laptop is taken off, and then keys made for the purpose, set by set.
+	world.set_owners(&[&owner]);
+	for _ in 0..3 {
+		world.clock.advance(1_000);
+		let made: Vec<Device> = (0..MOST_OWNERS - 1).map(|_| world.device()).collect();
+		let mut set: Vec<&Device> = made.iter().collect();
+		set.push(&owner);
+		world.set_owners(&set);
+		world.set_owners(&[&owner]);
+	}
+	let leaving = world.state(&owner).leaving;
+	assert_eq!(leaving.len(), MOST_OWNERS);
+	assert!(
+		leaving.iter().any(|leaving| leaving.key == laptop.id()),
+		"the oldest stays leaving"
+	);
+	assert!(world.access(&laptop).is_some());
+}
+
+#[test]
+fn a_shorter_wait_time_holds_once_the_current_one_has_passed() {
+	let mut world = World::new("mailbox shorter wait", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	let set_wait = |world: &mut World, days| {
+		world
+			.store
+			.set_wait(&caller, days)
+			.expect("sets")
+			.expect("takes");
+	};
+	// A longer one holds at once.
+	set_wait(&mut world, 60);
+	assert_eq!(world.state(&owner).wait, 60);
+	// A shorter one, only once the 60 days have passed.
+	set_wait(&mut world, 30);
+	assert_eq!(world.state(&owner).wait, 60);
+	world.clock.advance(60 * DAY - 1);
+	world.tick();
+	assert_eq!(world.state(&owner).wait, 60);
+	let (_, purge) = purged(&mut world);
+	let order = Order::Purge {
+		log: world.space,
+		change: purge.id(),
+	};
+	world.order(&order).expect("an order");
+	assert_eq!(
+		world.state(&owner).orders[0].due,
+		Some(start() + 120 * DAY - 1)
+	);
+	world.clock.advance(1);
+	world.tick();
+	assert_eq!(world.state(&owner).wait, 30);
+	// A longer one meanwhile puts the shorter one off.
+	set_wait(&mut world, 40);
+	set_wait(&mut world, 30);
+	set_wait(&mut world, 50);
+	world.clock.advance(40 * DAY);
+	world.tick();
+	assert_eq!(world.state(&owner).wait, 50);
+}
+
+#[test]
+fn a_lift_opens_only_a_stopped_order() {
+	let mut world = World::new("mailbox lift open", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let (_, purge) = purged(&mut world);
+	let number = world
+		.order(&Order::Purge {
+			log: world.space,
+			change: purge.id(),
+		})
+		.expect("an order");
+	// Lifted while open, the order keeps its time.
+	world.clock.advance(20 * DAY);
+	let caller = world.caller(&owner);
+	world
+		.store
+		.lift(&caller, number)
+		.expect("lifts")
+		.expect("takes");
+	assert_eq!(world.state(&owner).orders[0].due, Some(start() + 30 * DAY));
+}
+
+#[test]
+fn passes_count_until_they_expire_presented_or_not_and_a_closing_mailbox_gives_none() {
+	let mut world = World::new("mailbox passes presented", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	for _ in 0..MOST_PASSES {
+		let pass = world
+			.store
+			.guest_pass(&caller)
+			.expect("asks")
+			.expect("a pass");
+		let guest: [u8; 32] = world.rng.bytes();
+		assert!(
+			world
+				.store
+				.present(&pass.pass, &guest)
+				.expect("presents")
+				.is_some()
+		);
+	}
+	assert_eq!(
+		world.store.guest_pass(&caller).expect("asks"),
+		Err(Refusal::Busy)
+	);
+	world.clock.advance(PASS_LIFETIME + 1);
+	assert!(world.store.guest_pass(&caller).expect("asks").is_ok());
+	world.order(&Order::Close).expect("an order");
+	assert_eq!(
+		world.store.guest_pass(&caller).expect("asks"),
+		Err(Refusal::NotAllowed)
+	);
+}
+
+#[test]
+fn a_token_opens_its_mailbox_again_only_for_an_owner_device() {
+	let mut world = World::new("mailbox token again", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	let token = world.token(GIB);
+	let caller = world.caller(&owner);
+	assert!(world.store.open(&token, &caller).expect("opens"));
+	world.set_owners(&[&laptop]);
+	// Leaving, it is an owner device still.
+	assert!(world.store.open(&token, &caller).expect("opens"));
+	world.clock.advance(30 * DAY);
+	world.tick();
+	assert!(!world.store.open(&token, &caller).expect("refuses"));
+}
+
+#[test]
+fn one_key_holds_four_connections_at_most_whatever_its_endpoints() {
+	let mut world = World::new("mailbox connections", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let mut held = Vec::new();
+	for _ in 0..MOST_OF_ONE_KEY {
+		let mut store = world.store.clone();
+		let caller = Caller {
+			endpoint: world.rng.bytes(),
+			..world.caller(&owner)
+		};
+		assert!(store.connect(&caller).expect("connects"));
+		held.push(store);
+	}
+	let mut fifth = world.store.clone();
+	let caller = world.caller(&owner);
+	assert!(!fifth.connect(&caller).expect("connects"));
+	// Another key has places of its own; and one that ends gives its place back.
+	let other = world.device();
+	assert!(
+		world
+			.store
+			.clone()
+			.connect(&world.caller(&other))
+			.expect("connects")
+	);
+	held.pop();
+	assert!(fifth.connect(&caller).expect("connects"));
+}
+
+#[test]
+fn the_waiting_changes_of_an_added_key_count_against_the_replica_that_added_it() {
+	let mut world = World::new("mailbox added waiting", Settings::default(), GIB);
+	let listed = world.device();
+	world.set_list(&[&listed]);
+	let missing = ChangeId::from_hash(Hash::of(b"never comes"));
+	let half = nibkeep_log::MAX_WAITING_PER_UPLOADER / 2;
+	// The listed replica, then a key that it added, then another in that one's place.
+	let mut taken = 0;
+	for round in 0..3 {
+		let sender = if round == 0 {
+			listed.clone()
+		} else {
+			let added = world.device();
+			let caller = world.caller(&listed);
+			world
+				.store
+				.add_key(&caller, world.space, added.id())
+				.expect("adds")
+				.expect("takes");
+			added
+		};
+		for _ in 0..half {
+			let change = world.change(&sender, &[missing], Purges::default());
+			if world.send(&sender, change) {
+				taken += 1;
+			}
+		}
+	}
+	assert_eq!(taken, nibkeep_log::MAX_WAITING_PER_UPLOADER);
+}
+
+#[test]
+fn the_state_shows_what_the_limit_counts() {
+	let settings = Settings {
+		upload: 100_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox uploaded payer", settings, GIB);
+	let owner = world.owner.clone();
+	let replica = world.device();
+	let adder = world.device();
+	let caller = world.caller(&owner);
+	// Added to this log by a listed replica, and listed in another log.
+	world.set_list(&[&adder]);
+	world
+		.store
+		.add_key(&world.caller(&adder), world.space, replica.id())
+		.expect("adds")
+		.expect("takes");
+	let other_log = world.rng.space_id();
+	world
+		.store
+		.set_log(&caller, other_log, world.root.id(), &[replica.id()])
+		.expect("sets")
+		.expect("takes");
+	// A replica on a list counts against its own limit, in every log.
+	let (bytes, sealed) = world.blob(5_000);
+	assert!(world.upload(&replica, &bytes, sealed, true));
+	assert!(world.state(&replica).uploaded >= 5_000);
+	assert_eq!(world.state(&adder).uploaded, 0);
 }

@@ -28,7 +28,7 @@ iroh-base = { workspace = true }
 iroh-relay = { workspace = true }
 rcgen = { workspace = true, optional = true }
 # The mailboxes' database, as nibkeep-store keeps a library's: SQLite, built in.
-rusqlite = { workspace = true, features = ["fallible_uint"] }
+rusqlite = { workspace = true, features = ["array", "fallible_uint"] }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }

@@ -11,13 +11,14 @@
 
 mod blobs;
 mod headers;
+mod keys;
 mod orders;
 mod schema;
 mod store;
 
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -111,10 +112,44 @@ pub enum MailboxError {
 	Version(i64),
 }
 
-/// A relay's mailboxes, in a folder of their own. Clones share them.
-#[derive(Clone)]
+/// A relay's mailboxes, in a folder of their own. Clones share them; a clone that answers a
+/// connection holds that connection's place among those of its key
+/// ([`Mailboxes::connect`](nibkeep_sync::mailbox::Mailboxes::connect)) until it is dropped.
 pub struct MailboxStore {
 	shared: Arc<Shared>,
+	place: Option<Place>,
+}
+
+impl Clone for MailboxStore {
+	/// Another handle on the same mailboxes, which holds no connection's place.
+	fn clone(&self) -> Self {
+		Self {
+			shared: self.shared.clone(),
+			place: None,
+		}
+	}
+}
+
+/// A connection's place among those of its key, which it holds until it ends.
+struct Place {
+	shared: Arc<Shared>,
+	key: KeyId,
+}
+
+impl Drop for Place {
+	fn drop(&mut self) {
+		let mut connected = self
+			.shared
+			.connected
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		if let Some(count) = connected.get_mut(&self.key) {
+			*count -= 1;
+			if *count == 0 {
+				connected.remove(&self.key);
+			}
+		}
+	}
 }
 
 impl std::fmt::Debug for MailboxStore {
@@ -134,6 +169,8 @@ struct Shared {
 	/// The blobs whose bytes a connection is writing now, by their log's row and sealed hash,
 	/// which no other connection writes meanwhile.
 	writing: Mutex<HashSet<(i64, Vec<u8>)>>,
+	/// How many connections of each key are answered now.
+	connected: Mutex<HashMap<KeyId, usize>>,
 }
 
 /// A mailbox, as the operator lists them.
@@ -149,7 +186,7 @@ pub struct MailboxSummary {
 	pub used: u64,
 	/// How many logs it holds.
 	pub logs: usize,
-	/// How many owner devices it has.
+	/// How many owner devices it has, but those leaving.
 	pub owners: usize,
 	/// How many orders are open or stopped.
 	pub orders: usize,
@@ -208,6 +245,7 @@ impl MailboxStore {
 		drop(options.open(&path)?);
 		let mut db = Connection::open(path)?;
 		db.busy_timeout(BUSY_TIMEOUT)?;
+		rusqlite::vtab::array::load_module(&db)?;
 		let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
 		db.pragma_update(None, "synchronous", "NORMAL")?;
 		schema::prepare(&mut db)?.map_err(MailboxError::Version)?;
@@ -218,7 +256,9 @@ impl MailboxStore {
 				settings,
 				clock,
 				writing: Mutex::default(),
+				connected: Mutex::default(),
 			}),
+			place: None,
 		})
 	}
 
@@ -313,7 +353,7 @@ impl MailboxStore {
 			let mut query = db.prepare(
 				"SELECT m.mailbox, m.opened, m.storage, m.used,
 					(SELECT COUNT(*) FROM logs WHERE mailbox = m.mailbox),
-					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox),
+					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox AND leaves IS NULL),
 					(SELECT COUNT(*) FROM orders WHERE mailbox = m.mailbox),
 					EXISTS (SELECT 1 FROM hidden WHERE mailbox = m.mailbox AND kind = 0
 						AND number > 0)
@@ -362,6 +402,7 @@ impl MailboxStore {
 		}
 		ticked.files += self.write(|db, work| blobs::expire(self, db, work, now))?;
 		ticked.changes += self.write(|db, _| store::drop_expired(db, now))?;
+		self.write(|db, _| Ok(keys::leave(db, now)?))?;
 		self.write(|db, _| {
 			db.execute("DELETE FROM passes WHERE until < ?1", [now])?;
 			db.execute("DELETE FROM guests WHERE until < ?1", [now])?;

@@ -4,8 +4,9 @@
 //!
 //! Where they differ by design: the memory's take changes without checking them and count
 //! depths from 0, so depths are not compared; they hide nothing for a purge and nothing that
-//! builds on a bad item, so the scenario names a bad key; and they count use and uploads
-//! otherwise, so those are not compared.
+//! builds on a bad item, so the scenario names a bad key; they count use and uploads
+//! otherwise, so those are not compared; and they take keys off and shorten the wait time at
+//! once, so the scenario does neither.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -430,6 +431,10 @@ where
 		format!("{:?}", mailboxes.present(&passes[0].pass, &[9; 32])),
 	);
 	note(
+		"a pass once one was presented",
+		format!("{:?}", mailboxes.guest_pass(&owner)),
+	);
+	note(
 		"owners",
 		format!(
 			"{:?}",
@@ -449,6 +454,10 @@ where
 		format!("{:?}", mailboxes.access(&listed_one)),
 	);
 	note("closing state", state(mailboxes, &listed_one));
+	note(
+		"closing pass",
+		format!("{:?}", mailboxes.guest_pass(&owner)),
+	);
 	note(
 		"closing takes",
 		format!(

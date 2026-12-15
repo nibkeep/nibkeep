@@ -824,6 +824,13 @@ pub enum NodeError {
 	/// A mailbox that this device may not control, as its user does not own it.
 	#[error("only a device of the mailbox's owner may {0}")]
 	OwnersOnly(&'static str),
+	/// The personal space, taken out of a mailbox of the user's own while another space
+	/// names it: the personal space's record says that the mailbox is the user's, so that
+	/// their devices would control it no more.
+	#[error(
+		"your personal space shows that this mailbox is yours, so it goes out last: take {0} out of it first, or close the mailbox"
+	)]
+	PersonalSpaceLast(String),
 
 	/// Syncing from login, for a library whose keys a passphrase protects: nobody is there
 	/// to type it at login ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#106-syncing-from-login)).

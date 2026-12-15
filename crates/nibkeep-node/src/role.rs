@@ -1350,7 +1350,8 @@ pub enum Held {
 	},
 	/// Something failed that passes, as when the process had no more files to open: the
 	/// holder refuses what it cannot do meanwhile, and goes on. The same failure is told
-	/// once, until the holder does all it does again.
+	/// once, until the holder does all it does again. A pass that could sync with none of
+	/// its mailboxes, as their records could not be read, tells why at each pass.
 	Failed(NodeError),
 }
 
@@ -1401,6 +1402,10 @@ type Due = (Vec<[u8; 32]>, BTreeSet<MailboxId>, Vec<i64>);
 
 /// A sync that ended, on the thread that ran it, with how many changes the replica kept
 /// as it began.
+/// The syncs of a pass: with the replicas it connected to, and with the mailboxes, or why
+/// none of those could start.
+type PassSynced = (Vec<SyncedWith>, Result<Vec<MailboxSyncedWith>, NodeError>);
+
 enum Finished {
 	/// What was answered, or `None` if answering panicked; how many changes the replica kept
 	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
@@ -1408,11 +1413,7 @@ enum Finished {
 	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
 	/// The syncs with the replicas it connected to, then with the mailboxes, or why none
 	/// could start, and the asks they answer.
-	Synced(
-		Result<(Vec<SyncedWith>, Vec<MailboxSyncedWith>), NodeError>,
-		usize,
-		Vec<i64>,
-	),
+	Synced(Result<PassSynced, NodeError>, usize, Vec<i64>),
 	/// A run of the checks of the replica's copies, or why it could not run.
 	Checked(Result<CheckRun, NodeError>),
 	/// A pass of removals, or why it could not run, with how many changes the replica kept
@@ -1706,22 +1707,25 @@ fn run_syncs<R: CryptoRng + Send + 'static>(
 	),
 	now: &(dyn Fn() -> u64 + Sync),
 	rng: &(dyn Fn() -> R + Sync),
-) -> Result<(Vec<SyncedWith>, Vec<MailboxSyncedWith>), NodeError> {
+) -> Result<PassSynced, NodeError> {
 	catch_unwind(AssertUnwindSafe(|| {
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
 		let synced = sync_with_found(&mut library, network, peers, found, now, &mut rng());
-		let mut through = Vec::new();
-		if !mailboxes.is_empty() {
-			let records = library.sync_records(rng())?;
-			through = sync_mailboxes_in(
-				&mut library,
-				network,
-				Some(&records),
-				Some(mailboxes),
-				now,
-				&mut rng(),
-			)?;
-		}
+		// What the mailboxes fail at keeps back none of the syncs with replicas.
+		let through = if mailboxes.is_empty() {
+			Ok(Vec::new())
+		} else {
+			library.sync_records(rng()).and_then(|records| {
+				sync_mailboxes_in(
+					&mut library,
+					network,
+					Some(&records),
+					Some(mailboxes),
+					now,
+					&mut rng(),
+				)
+			})
+		};
 		Ok((synced, through))
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
@@ -2301,10 +2305,6 @@ impl State {
 				self.version = self.version.wrapping_sub(1);
 			}
 			Finished::Synced(Ok((synced, through)), kept, asked) => {
-				for with in through {
-					self.holder.mailbox_synced(&with, kept);
-					told(Held::Mailbox(with));
-				}
 				for with in synced {
 					if !tried(&with) {
 						continue;
@@ -2324,6 +2324,16 @@ impl State {
 						self.records.record_sync(with.replica.id, now, counted)?;
 					}
 					told(Held::Synced(with));
+				}
+				// The mailboxes that failed all at once are synced at the next pass.
+				match through {
+					Ok(through) => {
+						for with in through {
+							self.holder.mailbox_synced(&with, kept);
+							told(Held::Mailbox(with));
+						}
+					}
+					Err(error) => told(Held::Failed(error)),
 				}
 				for ask in asked {
 					self.records.answer(ask, now)?;
@@ -2670,6 +2680,60 @@ mod tests {
 		(Removed(directory), library)
 	}
 
+	/// A pass whose mailboxes could not be synced at all still records and tells its syncs
+	/// with the replicas it connected to, then tells why the mailboxes failed.
+	#[test]
+	fn a_failure_of_the_mailboxes_keeps_the_syncs_with_replicas() {
+		let (_removed, library) = library("mailboxes-failed");
+		let closed = library.close();
+		let watch = closed.open().expect("opens");
+		let records = watch
+			.sync_records(TestRng::new("records"))
+			.expect("records");
+		let stop = AtomicBool::new(false);
+		let now = || millis_at("2026-11-01", 10, 5);
+		let holding = Holding {
+			program: "test",
+			network: Options {
+				discovery: false,
+				port: None,
+				accept: false,
+				direct: false,
+			},
+			known: Vec::new(),
+			quiet: Duration::from_millis(200),
+			appear_wait: Duration::from_millis(200),
+			check: Pace::DEFAULT,
+			stop: &stop,
+			now: &now,
+		};
+		let mut state = Holding::state(watch, records, &holding, now()).expect("starts");
+		let mut replica = state.watch.replicas().expect("lists").remove(0);
+		replica.endpoint = Some([9; 32]);
+		state.running = 1;
+		let with = SyncedWith {
+			replica,
+			synced: Err(NodeError::Panicked),
+			refused: 0,
+			deleted: Vec::new(),
+		};
+		let mut held = Vec::new();
+		state
+			.ended(
+				Finished::Synced(Ok((vec![with], Err(NodeError::Panicked))), 0, Vec::new()),
+				&holding,
+				&mut |told| held.push(told),
+			)
+			.expect("ends");
+		assert!(
+			matches!(
+				held.as_slice(),
+				[Held::Synced(_), Held::Failed(NodeError::Panicked)]
+			),
+			"{held:?}"
+		);
+	}
+
 	/// A relay that another program states while a sync runs is taken in as the sync ends,
 	/// and the holder follows it there: a look after finds nothing new to follow it by.
 	#[test]
@@ -2718,7 +2782,7 @@ mod tests {
 			.expect("states");
 		state
 			.ended(
-				Finished::Synced(Ok((Vec::new(), Vec::new())), 0, Vec::new()),
+				Finished::Synced(Ok((Vec::new(), Ok(Vec::new()))), 0, Vec::new()),
 				&holding,
 				&mut |_| {},
 			)

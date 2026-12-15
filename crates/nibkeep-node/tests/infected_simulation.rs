@@ -22,12 +22,15 @@
 //! owner device or, as an AI agent's replica, as a member. The honest devices sync through
 //! the mailbox and then show the same, as when they sync directly; each one syncs with the
 //! mailbox twice before an order of the infected device's falls due, and the mailbox then
-//! destroys nothing whole that an honest device made and the other may still need, unless
-//! the infected device took the mailbox for itself; the mailbox lists nothing that an open
+//! destroys nothing whole that an honest device made and the other may still need, also
+//! where the infected device set the owners to itself alone, as a removal waits for the wait
+//! time, so that the others name themselves again; the mailbox lists nothing that an open
 //! order hides, and what it serves counts on an honest device only as it would from a
 //! peer, as the honest devices' checks above say; an AI agent's replica never
-//! becomes an owner device; and once the infected device is revoked, it leaves the owners
-//! and every list at the next sync of an honest owner device. Once a run, the infected
+//! becomes an owner device; and once the infected device is revoked, the next sync of an
+//! honest owner device names it neither among the owners nor on any list, so that it leaves
+//! once the wait has passed, unless it names itself again meanwhile (`docs/Known-limits.md`,
+//! Relays). Once a run, the infected
 //! device has a purge of its own carried out, and, where it can, revokes the phone while
 //! the phone revokes it, so that the two revocations meet, as the mailbox would otherwise
 //! tell the phone first.
@@ -67,6 +70,9 @@ use nibkeep_node::{
 use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
+
+/// A change that a device knows, with its time and depth.
+type Known = (ChangeId, u64, u64);
 
 /// The runs of an ordinary test, and the steps of each.
 const RUNS: u64 = 6;
@@ -193,8 +199,6 @@ struct Mail {
 	orders: BTreeMap<u64, Order>,
 	/// How many syncs of honest devices at the mailbox read each order, by its number.
 	seen: BTreeMap<u64, usize>,
-	/// Whether the infected device left the honest devices out of the owner devices.
-	taken: bool,
 	/// The sealed blobs that an honest device holds and another lacks, as the last tick that
 	/// carried out an order of the infected device's read them.
 	needed_blobs: BTreeSet<Hash>,
@@ -296,7 +300,7 @@ const SITUATIONS: [&str; 31] = [
 	"an honest device stopped an order of the infected device",
 	"the mailbox carried out an order of the infected device",
 	"the mailbox hid what an open order names",
-	"the revoked infected device left the mailbox",
+	"the revoked infected device was taken off the owners and lists",
 	"the infected device filled its uploads",
 	"the infected device opened a mailbox of its own",
 	"the mailbox refused the infected device",
@@ -1901,7 +1905,7 @@ impl Run {
 			self.honest_sync(0, 1);
 			self.honest_sync(1, 0);
 		}
-		// And through the mailbox, where the revoked device leaves the owners and lists.
+		// And through the mailbox, where the revoked device is taken off the owners and lists.
 		self.mailbox_round();
 		if let Some((by, knowing)) = self
 			.revocation
@@ -2112,7 +2116,7 @@ impl Run {
 				)
 			})
 			.collect();
-		let read_in_time = !self.mail.taken && infected.iter().all(|(_, _, seen)| *seen >= 2);
+		let read_in_time = infected.iter().all(|(_, _, seen)| *seen >= 2);
 		self.mail.needed_blobs.clear();
 		let needed = if !infected.is_empty() && read_in_time {
 			self.needed()
@@ -2264,8 +2268,7 @@ impl Run {
 			return false;
 		};
 		if let Err(error) = &ours.synced {
-			let explained = self.mail.taken
-				|| self.revoked_itself(device)
+			let explained = self.revoked_itself(device)
 				|| !self.may_use_mailbox(device)
 				|| self.counts_revoked(1 - device, self.records[device]);
 			check!(
@@ -2341,7 +2344,8 @@ impl Run {
 
 	/// What an honest owner device's sync leaves at the mailbox: an AI agent's replica is
 	/// never an owner device, and once the device holds the revocation, the infected device's
-	/// key is neither an owner's nor on an access list, nor added to one, nor an adder.
+	/// key is neither an owner's nor on an access list, nor added to one, nor an adder, as the
+	/// last sets name them: it leaves once the wait has passed.
 	fn check_mailbox_upkeep(&mut self, device: usize, ours: &MailboxSyncedWith) {
 		if !ours.upkeep.owner {
 			return;
@@ -2376,7 +2380,7 @@ impl Run {
 				log.log
 			);
 		}
-		self.saw("the revoked infected device left the mailbox");
+		self.saw("the revoked infected device was taken off the owners and lists");
 	}
 
 	/// The honest devices sync through the mailbox one after the other, twice, as devices
@@ -2450,7 +2454,6 @@ impl Run {
 	/// What the infected device asks of a mailbox, as its key may: with what it knows to
 	/// name in its requests.
 	fn infected_request(&mut self, own: KeyId) -> Request {
-		let personal = self.personal();
 		// What it knows, to name in its requests.
 		let known = self.known(true);
 		let honest: Vec<ChangeId> = changes_of(&mut self.honest[0].library)
@@ -2476,61 +2479,7 @@ impl Run {
 			.collect();
 		match self.draw(100) {
 			0..10 => Request::Wait(RELAY_WAIT),
-			10..50 => {
-				let order = match self.draw(8) {
-					0 | 1 if !purges.is_empty() => Order::Purge {
-						log: personal,
-						change: purges[self.draw(purges.len())],
-					},
-					0 => Order::Purge {
-						log: personal,
-						change: known[self.draw(known.len())].0,
-					},
-					2..5 => {
-						let (id, millis, depth) = if !refused.is_empty() && self.draw(3) > 0 {
-							refused[self.draw(refused.len())]
-						} else if honest.is_empty() || self.draw(2) == 0 {
-							known[self.draw(known.len())]
-						} else {
-							let id = honest[self.draw(honest.len())];
-							known
-								.iter()
-								.copied()
-								.find(|(known, _, _)| *known == id)
-								.unwrap_or(known[0])
-						};
-						let mut items: Vec<[u8; 32]> = [true, false]
-							.into_iter()
-							.map(|complete| {
-								nibkeep_sync::item_id(&Holding::Change {
-									id,
-									millis,
-									depth,
-									complete,
-								})
-							})
-							.collect();
-						items.sort_unstable();
-						Order::BadItems {
-							log: personal,
-							items,
-						}
-					}
-					5 => {
-						let mut blobs = sealed_blobs_of(&mut self.infected);
-						if blobs.is_empty() {
-							blobs.push(Hash::of(&self.rng.bytes::<32>()));
-						}
-						Order::Release {
-							log: personal,
-							blobs,
-						}
-					}
-					6 => Order::RemoveLog { log: personal },
-					_ => Order::Close,
-				};
-				Request::Order(order)
-			}
+			10..50 => Request::Order(self.infected_order((&known, &honest, &purges, &refused))),
 			50..54 => Request::Cancel(self.draw(8) as u64 + 1),
 			54..57 => Request::Lift(self.draw(8) as u64 + 1),
 			57..60 => Request::Object(self.draw(8) as u64 + 1),
@@ -2581,14 +2530,13 @@ impl Run {
 		let purged = self.infected_purges();
 		// It sends what it made first, so that the mailbox holds what it names.
 		self.infected_mailbox_asking(Some(Request::None));
-		let order = match purged {
-			Some(change) => Order::Purge { log, change },
-			None => {
-				let Some(items) = self.bad_items() else {
-					return;
-				};
-				Order::BadItems { log, items }
-			}
+		let order = if let Some(change) = purged {
+			Order::Purge { log, change }
+		} else {
+			let Some(items) = self.bad_items() else {
+				return;
+			};
+			Order::BadItems { log, items }
 		};
 		self.infected_mailbox_asking(Some(Request::Order(order)));
 		self.time_passes_by(240);
@@ -2626,6 +2574,68 @@ impl Run {
 			.into_iter()
 			.map(|(id, _, _)| id)
 			.find(|id| !before.contains(id))
+	}
+
+	/// An order of the infected device's, of what it knows, what the laptop holds, its
+	/// purges, and what no honest device took, which the mailbox holds as it holds what
+	/// replicas refuse.
+	fn infected_order(
+		&mut self,
+		(known, honest, purges, refused): (&[Known], &[ChangeId], &[ChangeId], &[Known]),
+	) -> Order {
+		let personal = self.personal();
+		match self.draw(8) {
+			0 | 1 if !purges.is_empty() => Order::Purge {
+				log: personal,
+				change: purges[self.draw(purges.len())],
+			},
+			0 => Order::Purge {
+				log: personal,
+				change: known[self.draw(known.len())].0,
+			},
+			2..5 => {
+				let (id, millis, depth) = if !refused.is_empty() && self.draw(3) > 0 {
+					refused[self.draw(refused.len())]
+				} else if honest.is_empty() || self.draw(2) == 0 {
+					known[self.draw(known.len())]
+				} else {
+					let id = honest[self.draw(honest.len())];
+					known
+						.iter()
+						.copied()
+						.find(|(known, _, _)| *known == id)
+						.unwrap_or(known[0])
+				};
+				let mut items: Vec<[u8; 32]> = [true, false]
+					.into_iter()
+					.map(|complete| {
+						nibkeep_sync::item_id(&Holding::Change {
+							id,
+							millis,
+							depth,
+							complete,
+						})
+					})
+					.collect();
+				items.sort_unstable();
+				Order::BadItems {
+					log: personal,
+					items,
+				}
+			}
+			5 => {
+				let mut blobs = sealed_blobs_of(&mut self.infected);
+				if blobs.is_empty() {
+					blobs.push(Hash::of(&self.rng.bytes::<32>()));
+				}
+				Order::Release {
+					log: personal,
+					blobs,
+				}
+			}
+			6 => Order::RemoveLog { log: personal },
+			_ => Order::Close,
+		}
 	}
 
 	/// The items that name a change of the infected device's own that the mailbox holds and
@@ -2778,7 +2788,6 @@ impl Run {
 			Request::Wait(_) => self.saw("the infected device shortened the wait"),
 			Request::AddKey(_) => self.saw("the infected device added a key"),
 			Request::Owners(owners) if !rogue && !owners.contains(&self.keys[0].id()) => {
-				self.mail.taken = true;
 				self.saw("the infected device left the honest devices out");
 			}
 			_ => {}
@@ -2902,7 +2911,6 @@ fn open_the_mailbox(name: &str, laptop: &mut Library, rng: &mut TestRng) -> Mail
 		rogue_open: false,
 		orders: BTreeMap::new(),
 		seen: BTreeMap::new(),
-		taken: false,
 		needed_blobs: BTreeSet::new(),
 	}
 }

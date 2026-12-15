@@ -431,8 +431,12 @@ pub(crate) fn parse_size(text: &str) -> Result<u64, String> {
 	} else {
 		fraction.parse().map_err(|_| not_a_number())?
 	};
-	let bytes = whole * u128::from(scale) + fraction * u128::from(scale) / 10_u128.pow(digits);
-	u64::try_from(bytes).map_err(|_| format!("{text:?} is more than a relay keeps"))
+	let too_large = || format!("{text:?} is more than a relay keeps");
+	let bytes = whole
+		.checked_mul(u128::from(scale))
+		.and_then(|whole| whole.checked_add(fraction * u128::from(scale) / 10_u128.pow(digits)))
+		.ok_or_else(too_large)?;
+	u64::try_from(bytes).map_err(|_| too_large())
 }
 
 #[cfg(test)]
@@ -456,6 +460,9 @@ mod tests {
 			"-1 GB",
 			"1e3 MB",
 			"99999999 TiB",
+			// More than 128 bits hold, once scaled.
+			"340282366920938463463374607431768211455 TiB",
+			"300000000000000000000000000000000000.5 KiB",
 		] {
 			assert!(parse_size(wrong).is_err(), "{wrong:?}");
 		}

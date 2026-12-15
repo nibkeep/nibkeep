@@ -130,7 +130,7 @@ MAILBOX                               OPENED (UTC)      USED     STORAGE  LOGS  
 33b384c4-4e58-4b7a-a1ce-1eaff11200f3  2027-01-15 12:34  3.2 GiB  50 GiB   3     2       0
 ```
 
-**The wait time.** A mailbox destroys what its owner's devices order destroyed, such as a purged file or a closed mailbox, only after 30 days by the relay's clock, and hides it meanwhile. A device that turned against its person so destroys nothing at once, and the person's other devices have the time to stop the order. `NIBKEEP_RELAY_WAIT_DAYS` shortens it, down to 0; a mailbox's owner may set theirs longer.
+**The wait time.** A mailbox destroys what its owner's devices order destroyed, such as a purged file or a closed mailbox, only after 30 days by the relay's clock, and hides it meanwhile. A device that turned against its person so destroys nothing at once, and the person's other devices have the time to stop the order. A device that they take off the mailbox keeps its access for the wait time too, so that one turned against its person cannot shut the others out first. `NIBKEEP_RELAY_WAIT_DAYS` shortens it, down to 0; a mailbox's owner may set theirs longer, and shorter again, which holds once the longer one has passed.
 
 **The upload limit.** Each device may upload to a mailbox up to 1 GiB a day, counted from midnight in UTC: about a day of a phone's photos and short videos. A device that turned against its person so fills a mailbox only over weeks, while the person's other devices see its use grow. A library's first upload of many GiB takes as many days. `NIBKEEP_RELAY_UPLOAD_LIMIT` changes it, such as `5GiB`.
 

@@ -6,11 +6,13 @@
 //! other replicas object to the orders that they do not agree with; opening a mailbox with a
 //! link; what its person asks of it; and the guest passes that links carry.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nibkeep_base::{Hash, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_log::ChangeId;
 use nibkeep_net::{Connection, NetError, Network};
 use nibkeep_sync::Transport;
 use nibkeep_sync::mailbox::{
@@ -28,7 +30,8 @@ use crate::{Library, NodeError, Relay};
 /// mailbox in step; as another replica, the orders that it objected to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailboxUpkeep {
-	/// Whether the mailbox answered this replica as an owner device.
+	/// Whether this replica kept the mailbox in step, as an owner device: of a mailbox of its
+	/// user's own, which answered it as one.
 	pub owner: bool,
 	/// Whether it set the owner devices.
 	pub owners: bool,
@@ -170,7 +173,8 @@ fn with_session<C: MailboxConnector, T>(
 ///
 /// # Errors
 ///
-/// Returns an error if the library cannot be read, or the records written.
+/// Returns an error if the mailboxes that the library uses cannot be read, or the records
+/// forget the others; a sync that cannot be recorded is in the result as one that failed.
 pub fn sync_with_mailboxes(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -200,10 +204,17 @@ pub(crate) fn sync_mailboxes_in(
 		if only.is_some_and(|only| !only.contains(&mailbox.mailbox)) {
 			continue;
 		}
-		let (began, kept) = (now(), library.changes_kept()?);
-		let with = sync_with_mailbox(library, network, mailbox, records, now, rng);
-		if let Some(records) = records {
-			records.record_mailbox_sync(with.mailbox.mailbox, (began, kept), with.counts())?;
+		let (began, kept) = (now(), library.changes_kept());
+		let mut with = sync_with_mailbox(library, network, mailbox, records, now, rng);
+		// A sync that cannot be recorded is told as failed, of that mailbox alone: the next
+		// syncs with it again.
+		if let Some(records) = records
+			&& let Err(error) = kept.and_then(|kept| {
+				records.record_mailbox_sync(with.mailbox.mailbox, (began, kept), with.counts())
+			})
+			&& with.synced.is_ok()
+		{
+			with.synced = Err(error);
 		}
 		synced.push(with);
 	}
@@ -260,7 +271,7 @@ fn sync_mailbox(
 		.settle_checkouts(&known, now(), rng)
 		.unwrap_or_default();
 	if with.upkeep.owner {
-		let unnamed = unnamed_logs(library, &used, &state)?;
+		let unnamed = unnamed_logs(library, &used, &state, &synced)?;
 		// One that fails is ordered at the next sync.
 		if !unnamed.is_empty() {
 			let _ = order_removals(library, network, &used, &unnamed, now, &mut with.upkeep);
@@ -282,14 +293,28 @@ fn sync_connected<T: Transport>(
 	let mut session = hello(library, connection, used.mailbox, now)?;
 	let welcome = session.welcome().clone();
 	let state = session.state()?;
-	with.upkeep.owner = welcome.owner;
-	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
+	// Only a mailbox of the user's own, which the personal space names, is kept in step: a
+	// relay may answer as to an owner device for any, as one that another admin named.
+	with.upkeep.owner = welcome.owner && used.own;
+	// The spaces that it holds, as a peer sync offers them: those that list it, and those
+	// that it waits to be listed in, whose listing it can only learn so; not one that
+	// revoked it or that its member left.
+	let held: BTreeSet<SpaceId> = library
+		.spaces()
+		.into_iter()
+		.filter(|&space| {
+			matches!(
+				library.check_not_revoked(space),
+				Ok(()) | Err(NodeError::NotListed)
+			)
+		})
+		.collect();
 	// The logs of the spaces that name it, and of their groups; and any other that it holds
 	// and that the mailbox lets it use, so that it learns there of a space's record that
-	// names the mailbox before another device tells it.
+	// names the mailbox, or of its own listing, before another device tells it.
 	let mut logs: BTreeSet<SpaceId> = used.logs.iter().copied().collect();
 	logs.extend(welcome.logs.iter().filter(|log| held.contains(log)));
-	if welcome.owner {
+	if with.upkeep.owner {
 		keep_in_step(
 			library,
 			&mut session,
@@ -338,7 +363,12 @@ fn keep_in_step<T: Transport>(
 		upkeep.owners = true;
 	}
 	for &log in logs {
-		let first = library.first_change(log)?;
+		// A log that the replica holds empty, as a space that it learned of through this
+		// mailbox, or cannot read, it sets once it holds the log's first change: the sync
+		// brings it.
+		let Ok(Some(first)) = library.first_change(log) else {
+			continue;
+		};
 		let list = library.access_list(log, &owners)?;
 		if let Some(held) = state.logs.iter().find(|held| held.log == log) {
 			let mut stated = held.list.clone();
@@ -369,8 +399,9 @@ fn keep_in_step<T: Transport>(
 		Some(records) => records.ordered(used.mailbox)?,
 		None => BTreeSet::new(),
 	};
+	let mut read = Read::default();
 	for &log in logs {
-		for change in library.counting_purges(log)? {
+		for change in read.purges(library, log)?.clone() {
 			if ordered.contains(&(log, change)) {
 				continue;
 			}
@@ -396,7 +427,7 @@ fn keep_in_step<T: Transport>(
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, used, &open.order)?,
+			_ => disagrees(library, used, &open.order, &mut read)?,
 		};
 		if cancels {
 			session.cancel(open.number)?;
@@ -415,6 +446,7 @@ fn object<T: Transport>(
 	upkeep: &mut MailboxUpkeep,
 ) -> Result<(), NodeError> {
 	let own = library.own_key_id();
+	let mut read = Read::default();
 	for open in &state.orders {
 		let OrderState {
 			number,
@@ -429,7 +461,7 @@ fn object<T: Transport>(
 		{
 			continue;
 		}
-		if disagrees(library, used, order)? {
+		if disagrees(library, used, order, &mut read)? {
 			session.object(*number)?;
 			upkeep.objected.push(*number);
 		}
@@ -437,15 +469,44 @@ fn object<T: Transport>(
 	Ok(())
 }
 
-/// Whether the replica disagrees with an order: of a purge that it holds and that does not
-/// count, of bad items, or of a release of files that it keeps in the mailbox for good, as
-/// `used` says. NibKeep orders neither bad items nor releases, and an order of bad items that
-/// names a change that no replica holds yet hides it, and what builds on it, until it is
-/// destroyed, and is refused for good then, though a replica may get it otherwise.
-fn disagrees(library: &Library, used: &UsedMailbox, order: &Order) -> Result<bool, NodeError> {
+/// What a replica read of its logs to decide on a mailbox's orders, each once.
+#[derive(Default)]
+struct Read {
+	/// The purges that count in each log, as [`Library::counting_purges`] says.
+	purges: BTreeMap<SpaceId, BTreeSet<ChangeId>>,
+}
+
+impl Read {
+	/// The purges that count in `log`: each that keeps something purged.
+	fn purges(
+		&mut self,
+		library: &Library,
+		log: SpaceId,
+	) -> Result<&BTreeSet<ChangeId>, NodeError> {
+		Ok(match self.purges.entry(log) {
+			Entry::Occupied(read) => read.into_mut(),
+			Entry::Vacant(unread) => unread.insert(library.counting_purges(log)?),
+		})
+	}
+}
+
+/// Whether the replica disagrees with an order: of a purge that it holds and that keeps
+/// nothing purged, as one set aside, or one that a counting change restored, so that the
+/// mailbox would destroy for good what counts again; of bad items; or of a release of files
+/// that it keeps in the mailbox for good, as `used` says. NibKeep orders neither bad items nor
+/// releases, and an order of bad items that names a change that no replica holds yet hides
+/// it, and what builds on it, until it is destroyed, and is refused for good then, though a
+/// replica may get it otherwise.
+fn disagrees(
+	library: &Library,
+	used: &UsedMailbox,
+	order: &Order,
+	read: &mut Read,
+) -> Result<bool, NodeError> {
 	match order {
 		Order::Purge { log, change } if library.holds_space(*log) => {
-			Ok(library.held_change(*log, *change)? == Some(false))
+			Ok(library.held_change(*log, *change)?.is_some()
+				&& !read.purges(library, *log)?.contains(change))
 		}
 		Order::BadItems { log, .. } => Ok(library.holds_space(*log)),
 		Order::Release { log, blobs } if library.holds_space(*log) => {
@@ -457,11 +518,15 @@ fn disagrees(library: &Library, used: &UsedMailbox, order: &Order) -> Result<boo
 
 /// The logs that the mailbox holds and the replica holds, that no space that it holds names
 /// any more, as it now knows, and that no order removes yet, as the state read before the
-/// sync says.
+/// sync says. Only of the logs that `synced` synced, so that the replica knows what the
+/// mailbox held of them, and that it holds a first change of: a space that it learned of in
+/// that sync, as through the personal space's log, it holds empty, and its records, which
+/// may name the mailbox, come at the next.
 fn unnamed_logs(
 	library: &Library,
 	used: &UsedMailbox,
 	state: &MailboxState,
+	synced: &MailboxSynced,
 ) -> Result<Vec<SpaceId>, NodeError> {
 	let named: BTreeSet<SpaceId> = library
 		.mailboxes_in_use()?
@@ -478,11 +543,18 @@ fn unnamed_logs(
 		})
 		.collect();
 	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
+	let synced: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
 	Ok(state
 		.logs
 		.iter()
 		.map(|held| held.log)
-		.filter(|log| held.contains(log) && !named.contains(log) && !removing.contains(log))
+		.filter(|log| {
+			held.contains(log)
+				&& synced.contains(log)
+				&& !named.contains(log)
+				&& !removing.contains(log)
+				&& matches!(library.first_change(*log), Ok(Some(_)))
+		})
 		.collect())
 }
 
@@ -549,8 +621,9 @@ pub enum MailboxAsk {
 ///
 /// # Errors
 ///
-/// Returns [`NodeError::OwnersOnly`] if the mailbox does not answer this replica as an owner
-/// device, [`NodeError::NotReached`] if the relay was not reached, and an error if the
+/// Returns [`NodeError::OwnersOnly`] if the mailbox is not the person's own, as the personal
+/// space names it, or does not answer this replica as an owner device,
+/// [`NodeError::NotReached`] if the relay was not reached, and an error if the
 /// mailbox refuses or breaks the protocol.
 pub fn ask_mailbox(
 	library: &mut Library,
@@ -559,6 +632,9 @@ pub fn ask_mailbox(
 	ask: &MailboxAsk,
 	now: &dyn Fn() -> u64,
 ) -> Result<Vec<u64>, NodeError> {
+	if !mailbox.own {
+		return Err(NodeError::OwnersOnly("tell the mailbox what to do"));
+	}
 	with_session(library, network, mailbox, now, |_, mut session| {
 		if !session.welcome().owner {
 			return Err(NodeError::OwnersOnly("tell the mailbox what to do"));

@@ -2,12 +2,28 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor};
 use nibkeep_base::{ChangeId, StatementId};
 use nibkeep_log::{Change, HeaderStore, Rejection, SealedPayload, Uploader, WaitingChange};
-use rusqlite::types::Type;
+use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension as _, params};
+
+/// The walk of [`HeaderStore::ancestors_among`] in one query: from the changes `?2` down
+/// their parents, no deeper than `?3`, of which those among `?4`. Each change is visited
+/// once. `CROSS JOIN` keeps the order of the joins, from each change to its parents: else
+/// the planner may read every parent of the log at each step.
+const ANCESTORS_AMONG: &str = "
+WITH RECURSIVE walk (id, depth) AS (
+	SELECT id, depth FROM accepted WHERE log = ?1 AND id IN rarray(?2)
+	UNION
+	SELECT a.id, a.depth FROM walk AS w
+	CROSS JOIN parents AS p ON p.log = ?1 AND p.child = w.id
+	CROSS JOIN accepted AS a ON a.log = ?1 AND a.id = p.parent
+	WHERE w.depth > ?3 AND a.depth >= ?3
+)
+SELECT id FROM walk WHERE id IN rarray(?4)";
 
 /// The header log of one log of a mailbox, in the tables of a transaction that the caller
 /// holds. It counts the bytes that it adds and removes, so that the mailbox's use follows.
@@ -28,6 +44,11 @@ impl<'c> SqlHeaderStore<'c> {
 pub(super) fn decoded<T: FromCbor>(bytes: &[u8]) -> rusqlite::Result<T> {
 	cbor::from_slice(bytes)
 		.map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(error)))
+}
+
+/// IDs as the database keeps them, as one parameter of `rarray`.
+fn array(ids: impl IntoIterator<Item = ChangeId>) -> Rc<Vec<Value>> {
+	Rc::new(ids.into_iter().map(|id| Value::Blob(bytes(&id))).collect())
 }
 
 /// An ID as the database keeps it.
@@ -74,6 +95,32 @@ impl HeaderStore for SqlHeaderStore<'_> {
 			.map(|parent| decoded(&parent?))
 			.collect::<rusqlite::Result<Vec<ChangeId>>>()?;
 		Ok(Some(parents))
+	}
+
+	/// In one query, whose walk stops at the shallowest of `among`: a purge that names a
+	/// shallow change holds the database for that one statement, not for a round of queries
+	/// for each change on the way.
+	fn ancestors_among(
+		&self,
+		from: &[ChangeId],
+		among: &BTreeSet<ChangeId>,
+	) -> rusqlite::Result<BTreeSet<ChangeId>> {
+		let among = array(among.iter().copied());
+		let floor: Option<u64> = self
+			.db
+			.prepare_cached("SELECT MIN(depth) FROM accepted WHERE log = ?1 AND id IN rarray(?2)")?
+			.query_row(params![self.log, among], |row| row.get(0))?;
+		let Some(floor) = floor else {
+			return Ok(BTreeSet::new());
+		};
+		let mut query = self.db.prepare_cached(ANCESTORS_AMONG)?;
+		query
+			.query_map(
+				params![self.log, array(from.iter().copied()), floor, among],
+				|row| row.get::<_, Vec<u8>>(0),
+			)?
+			.map(|id| decoded(&id?))
+			.collect()
 	}
 
 	fn sealing(&self, statement: StatementId) -> rusqlite::Result<Vec<ChangeId>> {
@@ -302,5 +349,157 @@ impl HeaderStore for SqlHeaderStore<'_> {
 			self.delta -= size;
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::BTreeMap;
+	use std::time::Instant;
+
+	use nibkeep_base::Hash;
+	use nibkeep_testkit::TestRng;
+
+	use super::*;
+
+	/// A change's ID by its number.
+	fn id(number: usize) -> ChangeId {
+		ChangeId::from_hash(Hash::of(&number.to_be_bytes()))
+	}
+
+	/// A log whose changes have the parents that `parents` gives by their numbers, kept in
+	/// the tables as an accepted log keeps them, with their depths; and the parents, by ID.
+	fn log(parents: &[Vec<usize>]) -> (Connection, BTreeMap<ChangeId, Vec<ChangeId>>) {
+		let mut db = Connection::open_in_memory().expect("opens");
+		rusqlite::vtab::array::load_module(&db).expect("loads");
+		super::super::schema::prepare(&mut db)
+			.expect("prepares")
+			.expect("a new database");
+		let transaction = db.transaction().expect("begins");
+		let mut depths: Vec<u64> = Vec::with_capacity(parents.len());
+		let mut by_id = BTreeMap::new();
+		for (number, of) in parents.iter().enumerate() {
+			let depth = 1 + of.iter().map(|&parent| depths[parent]).max().unwrap_or(0);
+			depths.push(depth);
+			transaction
+				.execute(
+					"INSERT INTO accepted (log, id, header, depth, millis, author)
+					VALUES (1, ?1, x'', ?2, 0, x'')",
+					params![bytes(&id(number)), depth],
+				)
+				.expect("inserts");
+			for &parent in of {
+				transaction
+					.execute(
+						"INSERT INTO parents (log, child, parent) VALUES (1, ?1, ?2)",
+						params![bytes(&id(number)), bytes(&id(parent))],
+					)
+					.expect("inserts");
+			}
+			by_id.insert(id(number), of.iter().map(|&parent| id(parent)).collect());
+		}
+		transaction.commit().expect("commits");
+		(db, by_id)
+	}
+
+	/// What the walk must find: those of `among` that are one of `from` or an ancestor.
+	fn expected(
+		parents: &BTreeMap<ChangeId, Vec<ChangeId>>,
+		from: &[ChangeId],
+		among: &BTreeSet<ChangeId>,
+	) -> BTreeSet<ChangeId> {
+		let mut seen = BTreeSet::new();
+		let mut next = from.to_vec();
+		while let Some(change) = next.pop() {
+			if seen.insert(change) {
+				next.extend(parents.get(&change).into_iter().flatten().copied());
+			}
+		}
+		seen.intersection(among).copied().collect()
+	}
+
+	/// A number below `below`, from the test's random bytes.
+	fn below(rng: &mut TestRng, below: usize) -> usize {
+		usize::try_from(u64::from_be_bytes(rng.bytes()) % below as u64).expect("small")
+	}
+
+	#[test]
+	fn the_walk_in_one_query_finds_what_a_walk_by_parents_finds() {
+		let mut rng = TestRng::new("ancestors among");
+		// Branches that merge now and then, as a log's do.
+		let mut parents: Vec<Vec<usize>> = vec![Vec::new()];
+		for number in 1..600 {
+			let mut of: BTreeSet<usize> = BTreeSet::new();
+			for _ in 0..=below(&mut rng, 3) {
+				of.insert(number - 1 - below(&mut rng, number.min(8)));
+			}
+			parents.push(of.into_iter().collect());
+		}
+		let (db, by_id) = log(&parents);
+		let store = SqlHeaderStore::new(&db, 1);
+		for _ in 0..200 {
+			let from: Vec<ChangeId> = (0..=below(&mut rng, 3))
+				.map(|_| id(below(&mut rng, parents.len())))
+				.collect();
+			let mut among: BTreeSet<ChangeId> = (0..=below(&mut rng, 6))
+				.map(|_| id(below(&mut rng, parents.len())))
+				.collect();
+			// One the log does not hold, which is never found.
+			among.insert(id(parents.len() + 1));
+			assert_eq!(
+				store.ancestors_among(&from, &among).expect("walks"),
+				expected(&by_id, &from, &among),
+				"from {from:?} among {among:?}"
+			);
+		}
+		assert_eq!(
+			store
+				.ancestors_among(&[id(5)], &BTreeSet::from([id(parents.len() + 1)]))
+				.expect("walks"),
+			BTreeSet::new()
+		);
+	}
+
+	/// The check of a purge, at the head of a log of 100,000 changes, that names a change on
+	/// another branch near the first: the walk covers the log. Run with `--ignored
+	/// --nocapture` to see the times, the walk in one query against one by parents, query
+	/// after query, as the header log does by default.
+	#[test]
+	#[ignore = "a measure, which takes a while"]
+	fn a_purge_check_on_a_log_of_a_hundred_thousand_changes() {
+		const CHANGES: usize = 100_000;
+		// A line of changes, with one beside the second.
+		let mut parents: Vec<Vec<usize>> = vec![Vec::new(), vec![0], vec![0]];
+		for number in 3..CHANGES {
+			parents.push(vec![number - 1]);
+		}
+		let (db, _) = log(&parents);
+		let store = SqlHeaderStore::new(&db, 1);
+		let from = [id(CHANGES - 1)];
+		let among = BTreeSet::from([id(1)]);
+		let begun = Instant::now();
+		let found = store.ancestors_among(&from, &among).expect("walks");
+		let one_query = begun.elapsed();
+		assert!(found.is_empty());
+		// The default walk: a depth and the parents of each change, by queries.
+		let begun = Instant::now();
+		let floor = store.depth(id(1)).expect("reads").expect("held");
+		let mut next = from.to_vec();
+		let mut seen = BTreeSet::new();
+		while let Some(change) = next.pop() {
+			if seen.insert(change)
+				&& store
+					.depth(change)
+					.expect("reads")
+					.is_some_and(|depth| depth > floor)
+			{
+				next.extend(store.parents(change).expect("reads").into_iter().flatten());
+			}
+		}
+		let by_parents = begun.elapsed();
+		println!(
+			"{CHANGES} changes: one query {one_query:?}, query by query {by_parents:?}, {} visited",
+			seen.len()
+		);
 	}
 }

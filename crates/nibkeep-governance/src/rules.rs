@@ -107,8 +107,10 @@ pub struct Fact {
 	keeps_out: Vec<(EntityId, bool)>,
 	/// The records whose members it says claim the admin role, each with the statement.
 	claims: Vec<(EntityId, StatementId)>,
-	/// The statements it retracts or replaces, which withdraw a claim.
-	retracts: Vec<StatementId>,
+	/// The statements it retracts or replaces, which withdraw a claim, each with the entity
+	/// that the operation is scoped to: `None` for one of the earlier form, which retracts or
+	/// replaces statements of any entity.
+	retracts: Vec<(Option<EntityId>, StatementId)>,
 	/// The claims to the admin role that it rejects, by the changes that made them.
 	rejects: Vec<ChangeId>,
 	/// The records of the recovery codes that it names, with signatures that verify, each
@@ -191,11 +193,7 @@ impl Fact {
 		let mut by_codes: Vec<RecoveryListing> = Vec::new();
 		for operation in operations {
 			fact.touches.extend(Touch::of_operation(operation));
-			match operation {
-				Operation::Retract { statements, .. } => fact.retracts.extend(statements),
-				Operation::Assert { supersedes, .. } => fact.retracts.extend(supersedes),
-				_ => {}
-			}
+			fact.read_retractions(operation);
 			let Operation::Assert { statement, .. } = operation else {
 				continue;
 			};
@@ -279,6 +277,27 @@ impl Fact {
 		fact.settle_listings(&owners, &encryptions, &listings);
 		fact.settle_by_code(&owners, &encryptions, &by_codes);
 		fact
+	}
+
+	/// Notes the statements that an operation retracts or replaces, each with the entity
+	/// that it is scoped to.
+	fn read_retractions(&mut self, operation: &Operation) {
+		match operation {
+			Operation::Retract { entity, statements } => {
+				self.retracts
+					.extend(statements.iter().map(|statement| (*entity, *statement)));
+			}
+			Operation::Assert {
+				statement,
+				supersedes,
+				any_entity,
+			} => {
+				let scope = (!any_entity).then_some(statement.entity);
+				self.retracts
+					.extend(supersedes.iter().map(|superseded| (scope, *superseded)));
+			}
+			_ => {}
+		}
 	}
 
 	/// Notes a device's choice of the space that a statement states, with its text, if it is
@@ -466,9 +485,11 @@ impl Fact {
 		self.root
 	}
 
-	/// The statements that it retracts or replaces.
+	/// The statements that it retracts or replaces, each with the entity that the operation
+	/// is scoped to, whose statements alone it removes: `None` for an operation of the
+	/// earlier form, which removes statements of any entity.
 	#[must_use]
-	pub fn retracted(&self) -> &[StatementId] {
+	pub fn retracted(&self) -> &[(Option<EntityId>, StatementId)] {
 		&self.retracts
 	}
 

@@ -48,6 +48,10 @@ pub struct MailboxRecord {
 	pub kept: u64,
 }
 
+/// The rank of a record of a mailbox among those that the spaces a replica holds state, to
+/// say where it is and whose it is: whether it is outside the personal space, then its time.
+type Rank = (bool, Timestamp);
+
 /// A text that is no mailbox's record of this version, which a replica skips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("not a mailbox's record")]
@@ -215,7 +219,12 @@ impl Library {
 			let Some(text) = governing.counting_text(&fields::MAILBOX) else {
 				continue;
 			};
-			if retracted.contains(&governing.statement.id) {
+			// Only a retraction scoped to the statement's own entity takes it away, as
+			// governance allowed the author that entity alone.
+			let id = governing.statement.id;
+			if retracted.contains(&(Some(governing.statement.entity), id))
+				|| retracted.contains(&(None, id))
+			{
 				continue;
 			}
 			let Ok(record) = text.parse::<MailboxRecord>() else {
@@ -401,11 +410,19 @@ impl Library {
 	/// in it; each with the logs that it syncs there. A space that cannot be read, but the
 	/// personal space, is passed over.
 	///
+	/// The personal space's record of a mailbox says where it is and whose it is, as only
+	/// the user's devices state it; another's, the earliest record. A mailbox is the user's
+	/// own only if the personal space names it: an admin of another space may name any
+	/// mailbox there, as of any member, the user too.
+	///
 	/// # Errors
 	///
 	/// Returns an error if the personal space cannot be read.
 	pub fn mailboxes_in_use(&self) -> Result<Vec<UsedMailbox>, NodeError> {
-		let mut used: BTreeMap<([u8; 32], MailboxId), (Timestamp, UsedMailbox)> = BTreeMap::new();
+		let personal = self.info.personal;
+		// Each mailbox with the rank of the record that says where it is: the personal
+		// space's first, then the earliest.
+		let mut used: BTreeMap<([u8; 32], MailboxId), (Rank, UsedMailbox)> = BTreeMap::new();
 		for space in self.held_spaces() {
 			let named = match self.named_mailboxes(space) {
 				Ok(named) => named,
@@ -419,28 +436,32 @@ impl Library {
 					continue;
 				};
 				let by_other = self.stated_by_other(space, found.author).unwrap_or(false);
+				// In the personal space, every record that counts is of the user's own.
+				let rank = (space != personal, found.stated);
 				let entry = used
 					.entry((record.relay, record.mailbox))
 					.or_insert_with(|| {
 						(
-							found.stated,
+							rank,
 							UsedMailbox {
 								relay: record.relay,
 								at: record.at.clone(),
 								mailbox: record.mailbox,
 								owner: record.owner,
 								owner_name: owner_name.clone(),
-								own: record.owner == self.info.user,
+								own: false,
 								spaces: Vec::new(),
 								logs: Vec::new(),
 							},
 						)
 					});
-				// The earliest record says where the mailbox is.
-				if found.stated < entry.0 {
-					entry.0 = found.stated;
+				if rank < entry.0 {
+					entry.0 = rank;
 					entry.1.at = record.at.clone();
+					entry.1.owner = record.owner;
+					entry.1.owner_name = owner_name;
 				}
+				entry.1.own |= space == personal && record.owner == self.info.user;
 				entry.1.spaces.push(MailboxUse {
 					space,
 					kept: record.kept,
@@ -468,7 +489,9 @@ impl Library {
 
 	/// Whether this replica uses a mailbox of `owner` that `space` names: the owner, with its
 	/// name, if it is its user, or a member of the space with a role, directly or through a
-	/// group in it; `None` if not.
+	/// group in it; `None` if not. A path through a group gives the lower of the group's role
+	/// and the member's there, at every level, so only a group that is in the space, and has
+	/// a role other than `none` there, gives one.
 	fn owner_in(&self, space: SpaceId, owner: EntityId) -> Result<Option<Owner>, NodeError> {
 		if owner == self.info.user {
 			return Ok(Some(Owner {
@@ -479,13 +502,19 @@ impl Library {
 			return Ok(None);
 		}
 		let mut places = vec![space];
-		places.extend(
-			self.inner_groups(space)?
-				.into_iter()
-				.filter(|group| self.spaces.contains_key(group)),
-		);
-		for place in places {
+		let mut seen = BTreeSet::from([space]);
+		while let Some(place) = places.pop() {
 			let open = self.space(place)?;
+			for group in open.stored.log().groups(&open.keys)? {
+				let inner = group.group.group;
+				if group.agreed
+					&& group.role.is_some_and(|role| role != MemberRole::None)
+					&& self.spaces.contains_key(&inner)
+					&& seen.insert(inner)
+				{
+					places.push(inner);
+				}
+			}
 			let roles = open.stored.log().member_roles(&open.keys)?;
 			let (users, _) = self.users_and_owners(place)?;
 			for (record, user) in users {
@@ -648,17 +677,14 @@ impl Library {
 	}
 
 	/// The first change of a space or group that this replica holds, which names its log in
-	/// a mailbox.
+	/// a mailbox; `None` while it holds nothing of it, as a space that it learned of and has
+	/// not synced yet.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the space cannot be read, or it holds nothing of it yet.
-	pub(crate) fn first_change(&self, space: SpaceId) -> Result<ChangeId, NodeError> {
-		self.space(space)?
-			.stored
-			.log()
-			.root()?
-			.ok_or_else(|| NodeError::NoSpace(space))
+	/// Returns an error if the space cannot be read.
+	pub(crate) fn first_change(&self, space: SpaceId) -> Result<Option<ChangeId>, NodeError> {
+		Ok(self.space(space)?.stored.log().root()?)
 	}
 
 	/// The purges that count in a space: each that keeps something purged, as

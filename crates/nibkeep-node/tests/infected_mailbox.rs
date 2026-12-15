@@ -247,7 +247,7 @@ fn an_owner_device_cancels_the_release_of_files_that_it_keeps() {
 
 /// An infected owner device adds its own key to a log's access list, so that it may use the
 /// log once it is no owner device: the next honest owner device's sync after its revocation
-/// sets the list, which takes the key out.
+/// sets the list, which takes the key out once the wait has passed.
 #[test]
 fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 	let mut person = Person::new("infected added key");
@@ -277,20 +277,31 @@ fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 	let state = person.state();
 	assert!(!state.owners.contains(&own));
 	assert!(!named(&state), "{state:?}");
-	// The tablet may use no log of the mailbox any more.
+	// It leaves once the wait has passed, and may use no log of the mailbox then.
+	assert!(
+		state.leaving.iter().any(|leaving| leaving.key == own),
+		"{state:?}"
+	);
+	person.later(u64::from(WAIT) * DAY + DAY);
+	let state = person.state();
+	assert!(state.leaving.is_empty(), "{state:?}");
+	assert!(
+		state.logs.iter().all(|log| log.leaving.is_empty()),
+		"{state:?}"
+	);
 	let logs = person
 		.as_tablet(|session| Ok(session.welcome().logs.clone()))
 		.unwrap_or_default();
 	assert!(logs.is_empty(), "{logs:?}");
 }
 
-/// An infected owner device sets the owner devices to itself alone: the person's other
-/// devices are owner devices no more, cancel nothing, and use no log there, so the orders
-/// that it makes then are carried out after the wait (`docs/Known-limits.md`, "Hardening
-/// against an infected device"). They keep all that they hold, report the mailbox's sync
-/// as failed, and sync directly as before.
+/// An infected owner device sets the owner devices to itself alone, and orders the mailbox
+/// closed. The person's other owner devices keep their access for the wait, so the laptop's
+/// next sync names the owner devices again, the laptop among them, and cancels the order: the
+/// mailbox carries on, and brings the phone the laptop's file (`docs/Known-limits.md`,
+/// Relays).
 #[test]
-fn an_owner_device_that_takes_the_mailbox_destroys_only_the_mailboxs_copies() {
+fn an_owner_device_cannot_take_the_mailbox_from_the_others() {
 	let mut person = Person::new("infected owners");
 	let at = person.later(1_000);
 	let personal = person.personal;
@@ -298,33 +309,33 @@ fn an_owner_device_that_takes_the_mailbox_destroys_only_the_mailboxs_copies() {
 	person.through_mailbox(Device::Laptop);
 
 	let own = own_key(&person.tablet).id();
-	person
+	let number = person
 		.as_tablet(|session| {
 			session.set_owners(vec![own])?;
 			session.order(Order::Close)
 		})
-		.expect("takes the mailbox and orders it closed");
-	let synced = person.through_mailbox(Device::Laptop);
-	assert!(!synced.upkeep.owner, "{synced:?}");
+		.expect("sets the owners and orders the mailbox closed")
+		.expect("a number");
 	assert_eq!(person.state().owners, [own]);
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.upkeep.owner, "{synced:?}");
+	assert!(synced.upkeep.owners, "{synced:?}");
+	assert_eq!(synced.upkeep.cancelled, [number], "{synced:?}");
+	let state = person.state();
+	assert_eq!(state.owners.len(), 3, "{state:?}");
+	assert!(state.leaving.is_empty(), "{state:?}");
 
 	person.later(u64::from(WAIT) * DAY + DAY);
 	let synced = person.through_mailbox(Device::Phone);
-	assert!(synced.synced.is_err(), "{synced:?}");
-	let synced = person.through_mailbox(Device::Laptop);
-	assert!(synced.synced.is_err(), "{synced:?}");
-	let file = |library: &Library| {
-		library
+	assert!(synced.synced.is_ok(), "{synced:?}");
+	assert_eq!(
+		person
+			.phone
 			.file_content(personal, &content, 1 << 20)
-			.expect("reads")
-	};
-	assert_eq!(file(&person.laptop), Some(bytes(4, 300)));
-	assert_eq!(file(&person.phone), None);
-	let at = person.later(1_000);
-	let (first, second) = sync_in_memory(&mut person.laptop, &mut person.phone, at, (1, 2));
-	first.expect("syncs");
-	second.expect("syncs");
-	assert_eq!(file(&person.phone), Some(bytes(4, 300)));
+			.expect("reads"),
+		Some(bytes(4, 300))
+	);
+	assert!(person.through_mailbox(Device::Laptop).synced.is_ok());
 }
 
 /// An infected owner device orders bad items that name a change of its own that no other
@@ -369,7 +380,7 @@ fn an_owner_device_cancels_an_order_of_bad_items() {
 		})
 		.collect();
 	items.sort_unstable();
-	assert!(!items.is_empty());
+	assert_ne!(items.len(), 0);
 	let number = person
 		.as_tablet(|session| {
 			session.order(Order::BadItems {

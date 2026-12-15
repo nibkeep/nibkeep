@@ -268,6 +268,61 @@ fn two_devices_sync_through<M>(
 	);
 }
 
+#[test]
+fn a_space_learned_through_the_mailbox_is_neither_removed_nor_a_failure() {
+	let mut rng = TestRng::new("a space learned through a mailbox");
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(
+		&mut phone,
+		"a space learned through a mailbox",
+		"laptop",
+		&mut rng,
+	);
+	let relay = TestMailbox::start(&[5; 32]);
+	let (_, link) = mailbox_link(&relay, 5);
+	let record = open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let (first, second) = sync_in_memory(&mut phone, &mut laptop, now() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	// From here on the two are never online together. The phone makes a space and puts it
+	// in the mailbox; the laptop learns of the space from the personal space's log, through
+	// the mailbox, and holds it empty until its next sync there, which brings it. Neither
+	// sync fails, nor orders the space's log removed.
+	let trip = phone
+		.create_space("Trip", now() + 2_000, &mut rng)
+		.expect("makes");
+	phone
+		.name_mailbox(trip, &record, now() + 3_000, &mut rng)
+		.expect("names");
+	through_mailboxes(&mut phone, now() + 4_000);
+	let mut at = now() + 5_000;
+	for _ in 0..2 {
+		let synced = through_mailboxes(&mut laptop, at);
+		assert!(
+			!synced[0]
+				.upkeep
+				.ordered
+				.iter()
+				.any(|(_, order)| matches!(order, Order::RemoveLog { .. })),
+			"{synced:?}"
+		);
+		at += 1_000;
+	}
+	assert!(
+		!state(&mut laptop)
+			.orders
+			.iter()
+			.any(|open| matches!(open.order, Order::RemoveLog { .. }))
+	);
+	assert_eq!(laptop.named_mailboxes(trip).expect("reads").len(), 1);
+	// The phone lists the laptop, which asked through the mailbox, and sends the listing at
+	// its next sync; the laptop then uses the mailbox for the space too.
+	through_mailboxes(&mut phone, at);
+	through_mailboxes(&mut phone, at + 1_000);
+	through_mailboxes(&mut laptop, at + 2_000);
+	assert!(the_mailbox(&laptop).logs.contains(&trip));
+}
+
 /// Purges a book that `laptop`, an owner device, adds to `personal`, and checks that its
 /// syncs with the mailbox order the purge once, from `at`; returns the time they reached.
 fn a_purge_is_ordered_once(
@@ -313,6 +368,81 @@ fn a_purge_is_ordered_once(
 		1
 	);
 	at
+}
+
+#[test]
+fn a_purge_that_a_restore_undid_is_no_longer_ordered() {
+	let mut devices = crate::common::devices::Devices::new("a purge undone", true);
+	let laptop = devices.pair("laptop", None);
+	let (photo, _) = devices.add(laptop, "photo.jpg", &bytes(7, 2_000));
+	devices.sync(laptop, 0);
+	let relay = TestMailbox::start(&[8; 32]);
+	let (_, link) = mailbox_link(&relay, 8);
+	let at = devices.tick();
+	let network = devices.libraries[laptop]
+		.network(NetworkOptions::LOCAL)
+		.expect("starts");
+	open_mailbox(
+		&mut devices.libraries[laptop],
+		&network,
+		&link,
+		DEFAULT_KEPT,
+		&|| at,
+		&mut devices.rng,
+	)
+	.expect("opens");
+	drop(network);
+	devices.sync(laptop, 0);
+	// The laptop purges the photo and orders the mailbox to carry the purge out.
+	let space = devices.personal();
+	let at = devices.tick();
+	devices.libraries[laptop]
+		.purge(
+			space,
+			photo,
+			&nibkeep_std::CONTENT,
+			None,
+			at,
+			&mut devices.rng,
+		)
+		.expect("purges");
+	let mut ordered = Vec::new();
+	for _ in 0..2 {
+		let at = devices.tick();
+		ordered.extend(
+			through_mailboxes(&mut devices.libraries[laptop], at)[0]
+				.upkeep
+				.ordered
+				.iter()
+				.map(|(number, _)| *number),
+		);
+	}
+	assert_eq!(ordered.len(), 1);
+	// The NAS, an archive node, kept what the purge destroyed, and stops the purge: the
+	// restore counts, the purge keeps nothing purged, and the NAS, an owner device too,
+	// cancels the order as it syncs with the mailbox.
+	devices.sync(laptop, 0);
+	let waiting = devices.libraries[0].waiting_purges().expect("lists");
+	assert_eq!(waiting.len(), 1);
+	let at = devices.tick();
+	devices.libraries[0]
+		.stop_purge(&waiting, at, &mut devices.rng)
+		.expect("stops it");
+	let at = devices.tick();
+	let synced = through_mailboxes(&mut devices.libraries[0], at);
+	assert_eq!(synced[0].upkeep.cancelled, ordered, "{synced:?}");
+	// Nor does the laptop, which takes the restore through the mailbox, order it again.
+	let at = devices.tick();
+	through_mailboxes(&mut devices.libraries[laptop], at);
+	let at = devices.tick();
+	let synced = through_mailboxes(&mut devices.libraries[laptop], at);
+	assert_eq!(synced[0].upkeep.ordered, [], "{synced:?}");
+	assert!(
+		!state(&mut devices.libraries[laptop])
+			.orders
+			.iter()
+			.any(|open| matches!(open.order, Order::Purge { .. }))
+	);
 }
 
 #[test]
@@ -721,6 +851,172 @@ fn only_an_admin_names_a_mailbox_and_two_stand_at_most() {
 }
 
 #[test]
+fn a_retraction_on_ones_own_record_takes_no_mailbox_away() {
+	// A viewer retracts the space's record of the mailbox in a change scoped to their own
+	// member record, and an editor supersedes it by a statement there: governance lets both
+	// count, as they touch only the author's own record, and neither removes the record.
+	for (role, supersedes) in [(MemberRole::Viewer, false), (MemberRole::Editor, true)] {
+		let Shared {
+			mut ada,
+			bo,
+			bo_member,
+			space,
+			relay,
+			mailbox,
+			mut at,
+			mut rng,
+		} = shared(&format!("own retraction by a {role:?}"), role);
+		let named = ada.named_mailboxes(space).expect("reads").remove(0);
+		let operation = if supersedes {
+			Operation::Assert {
+				statement: Statement::new(
+					StatementId::random(&mut rng),
+					bo_member,
+					name("org.nibkeep.seen"),
+					text("a change"),
+				),
+				supersedes: std::collections::BTreeSet::from([named.statement]),
+				any_entity: false,
+			}
+		} else {
+			Operation::Retract {
+				entity: Some(bo_member),
+				statements: std::collections::BTreeSet::from([named.statement]),
+			}
+		};
+		let directory = bo.library_directory().expect("a folder").to_owned();
+		drop(bo);
+		forge(
+			&directory,
+			&Unlocker::Passphrase("battery staple"),
+			(space, vec![operation]),
+			(None, at),
+			&mut rng,
+		);
+		let mut bo =
+			Library::open(&directory, &Unlocker::Passphrase("battery staple")).expect("opens");
+		at += 1_000;
+		let (first_sync, second_sync) = sync_in_memory(&mut bo, &mut ada, at, (0, 1));
+		first_sync.expect("syncs");
+		second_sync.expect("syncs");
+		for library in [&ada, &bo] {
+			let named: Vec<MailboxId> = library
+				.named_mailboxes(space)
+				.expect("reads")
+				.into_iter()
+				.map(|named| named.record.mailbox)
+				.collect();
+			assert_eq!(named, vec![mailbox], "{role:?}");
+		}
+		// So Ada's device, an owner device, orders no removal of the space's log.
+		at += 1_000;
+		let synced = through_mailboxes(&mut ada, at);
+		assert!(
+			!synced[0]
+				.upkeep
+				.ordered
+				.iter()
+				.any(|(_, order)| matches!(order, Order::RemoveLog { .. })),
+			"{role:?}: {synced:?}"
+		);
+		drop(relay);
+	}
+}
+
+#[test]
+fn the_personal_space_says_where_a_mailbox_of_ones_own_is_and_that_it_is() {
+	let mut rng = TestRng::new("whose mailbox");
+	let mut ada = user_library("Ada", "laptop", &mut rng);
+	let mut bo = user_library("Bo", "laptop", &mut rng);
+	let space = ada.create_space("Trip", now(), &mut rng).expect("makes");
+	invite_member(&mut ada, (space, MemberRole::Admin), &mut bo, now() + 1_000);
+	// Bo, an admin, names Ada's mailbox in the space, with an address of no relay, before
+	// Ada names it in her personal space.
+	let relay = TestMailbox::start(&[3; 32]);
+	let (mailbox, link) = mailbox_link(&relay, 3);
+	let wrong = MailboxRecord {
+		relay: link.relay,
+		at: "127.0.0.1:9".parse().expect("an address"),
+		mailbox,
+		owner: ada.user_id(),
+		kept: DEFAULT_KEPT,
+	};
+	bo.name_mailbox(space, &wrong, now() + 2_000, &mut rng)
+		.expect("names");
+	let (first, second) = sync_in_memory(&mut bo, &mut ada, now() + 3_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	let network = ada.network(NetworkOptions::LOCAL).expect("starts");
+	let record = open_mailbox(
+		&mut ada,
+		&network,
+		&link,
+		DEFAULT_KEPT,
+		&|| now() + 4_000,
+		&mut rng,
+	)
+	.expect("opens");
+	drop(network);
+	// Ada's personal space says where it is, whatever an earlier record elsewhere says.
+	let used = the_mailbox(&ada);
+	assert!(used.own);
+	assert_eq!(used.at, record.at);
+	through_mailboxes(&mut ada, now() + 5_000);
+
+	// Bo names in the space a mailbox of his own, on a relay of his, as Ada's; and the relay
+	// answers Ada's device as an owner device, as Bo set it to.
+	let other_relay = TestMailbox::start(&[7; 32]);
+	let (other, other_link) = mailbox_link(&other_relay, 7);
+	let bos = open(&mut bo, &other_link, DEFAULT_KEPT, &mut rng);
+	bo.name_mailbox(
+		space,
+		&MailboxRecord {
+			owner: ada.user_id(),
+			..bos.clone()
+		},
+		now() + 6_000,
+		&mut rng,
+	)
+	.expect("names");
+	let network = bo.network(NetworkOptions::LOCAL).expect("starts");
+	let mut connection = network
+		.connect_mailbox(
+			other_relay.endpoint(),
+			&other_relay.addresses(),
+			Duration::from_secs(10),
+		)
+		.expect("connects");
+	let ada_key = own_key(&ada).id();
+	let bo_key = own_key(&bo).id();
+	let syncing = Syncing::new(&mut bo, &now);
+	let mut session = MailboxSession::hello(&mut connection, &syncing, other).expect("hello");
+	session.set_owners(vec![bo_key, ada_key]).expect("sets");
+	session.end().expect("ends");
+	drop(syncing);
+	connection.close();
+	drop(network);
+	let (first, second) = sync_in_memory(&mut bo, &mut ada, now() + 7_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	// Ada's device uses it for the space, as another's, and keeps nothing in step there.
+	let used = ada.mailboxes_in_use().expect("reads");
+	let bos_used = used
+		.iter()
+		.find(|used| used.mailbox == other)
+		.expect("uses Bo's");
+	assert!(!bos_used.own);
+	assert_eq!(bos_used.logs, vec![space]);
+	let synced = through_mailboxes(&mut ada, now() + 8_000);
+	let with = synced
+		.iter()
+		.find(|with| with.mailbox.mailbox == other)
+		.expect("synced");
+	assert!(!with.upkeep.owner, "{with:?}");
+	assert!(!with.upkeep.owners, "{with:?}");
+	drop((relay, other_relay));
+}
+
+#[test]
 fn a_mailbox_whose_owner_is_no_member_is_not_used() {
 	let Shared {
 		mut ada,
@@ -760,6 +1056,42 @@ fn a_mailbox_whose_owner_is_no_member_is_not_used() {
 	bo.remove_member(space, ada_member, at + 1, &mut rng)
 		.expect("removes");
 	assert_eq!(bo.mailboxes_in_use().expect("reads"), []);
+}
+
+#[test]
+fn a_mailbox_of_a_member_through_a_group_with_no_role_is_not_used() {
+	let mut rng = TestRng::new("an owner through a group");
+	let mut mona = user_library("Mona", "laptop", &mut rng);
+	let mut sam = user_library("Sam", "phone", &mut rng);
+	let mut at = now() + 100_000;
+	let household = mona
+		.create_group("Household", at, &mut rng)
+		.expect("makes it");
+	let family = mona
+		.create_space("Family", at + 100, &mut rng)
+		.expect("makes it");
+	at += 2_000;
+	invite_member(&mut mona, (household, MemberRole::Editor), &mut sam, at);
+	at += 2_000;
+	mona.add_group(family, household, MemberRole::Editor, at, &mut rng)
+		.expect("adds the group");
+	// Mona names a mailbox of Sam's in the family, of which Sam is a member through the
+	// household.
+	let record = MailboxRecord {
+		relay: [1; 32],
+		at: "127.0.0.1:9".parse().expect("an address"),
+		mailbox: MailboxId::from_bytes([30; 16]),
+		owner: sam.user_id(),
+		kept: DEFAULT_KEPT,
+	};
+	mona.name_mailbox(family, &record, at + 100, &mut rng)
+		.expect("names");
+	let used = mona.mailboxes_in_use().expect("reads");
+	assert_eq!(used.len(), 1, "{used:?}");
+	// Once the household's role in the family is none, the household gives Sam no role there.
+	mona.remove_group(family, household, at + 200, &mut rng)
+		.expect("takes it out");
+	assert_eq!(mona.mailboxes_in_use().expect("reads"), []);
 }
 
 #[test]
