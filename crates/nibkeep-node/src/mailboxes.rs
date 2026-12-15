@@ -345,7 +345,20 @@ fn keep_in_step<T: Transport>(
 			stated.sort_unstable();
 			// One whose first change is another is no log of this space's: the sync checks
 			// what it brings.
-			if held.first != first || stated == list {
+			if held.first != first {
+				continue;
+			}
+			// A key added to the list stays until the list is set: so it is set again once
+			// the key, or the replica that added it, may no longer use the log.
+			let ended = if held.added.is_empty() {
+				false
+			} else {
+				let ended = library.ended_keys(log)?;
+				held.added
+					.iter()
+					.any(|added| ended.contains(&added.key) || ended.contains(&added.by))
+			};
+			if stated == list && !ended {
 				continue;
 			}
 		}

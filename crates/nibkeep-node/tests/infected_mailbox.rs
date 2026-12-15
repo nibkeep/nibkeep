@@ -18,7 +18,7 @@ use nibkeep_testkit::TestRng;
 use crate::common::devices::bytes;
 use crate::common::in_process::{Pipe, sync_in_memory};
 use crate::common::mailboxes::{AT, DAY, InProcess, Relay, settings};
-use crate::common::{now, own_key, pair_device, unique_folder, user_library};
+use crate::common::{now, own_key, own_record, pair_device, unique_folder, user_library};
 
 /// The wait of the relay's mailboxes, in days.
 const WAIT: u32 = 1;
@@ -241,4 +241,43 @@ fn an_owner_device_cancels_the_release_of_files_that_it_keeps() {
 			.expect("reads"),
 		Some(bytes(3, 4_000))
 	);
+}
+
+/// An infected owner device adds its own key to a log's access list, so that it may use the
+/// log once it is no owner device: the next honest owner device's sync after its revocation
+/// sets the list, which takes the key out.
+#[test]
+fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
+	let mut person = Person::new("infected added key");
+	let personal = person.personal;
+	let own = own_key(&person.tablet).id();
+	person
+		.as_tablet(|session| session.add_key(personal, own))
+		.expect("adds its key");
+	let named = |state: &MailboxState| {
+		state
+			.logs
+			.iter()
+			.filter(|log| log.log == personal)
+			.flat_map(|log| log.added.iter())
+			.any(|added| added.key == own || added.by == own)
+	};
+	assert!(named(&person.state()));
+
+	let at = person.later(1_000);
+	let tablet = own_record(&person.tablet);
+	person
+		.laptop
+		.revoke(&[tablet], at, &mut person.rng)
+		.expect("revokes");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.upkeep.owners, "{synced:?}");
+	let state = person.state();
+	assert!(!state.owners.contains(&own));
+	assert!(!named(&state), "{state:?}");
+	// The tablet may use no log of the mailbox any more.
+	let logs = person
+		.as_tablet(|session| Ok(session.welcome().logs.clone()))
+		.unwrap_or_default();
+	assert!(logs.is_empty(), "{logs:?}");
 }

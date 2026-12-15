@@ -569,6 +569,35 @@ impl Library {
 		Ok(keys.into_iter().take(MOST_LISTED).collect())
 	}
 
+	/// The keys of the replicas that this replica knows to have used a space or group, and
+	/// that may use it no more: those that it lists, directly or through its groups, and
+	/// revokes or ends, and its user's revoked replicas'. A key that a mailbox's list added,
+	/// or that one of them added there, goes as an owner device sets the list again.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space or the personal space cannot be read.
+	pub(crate) fn ended_keys(&self, space: SpaceId) -> Result<BTreeSet<KeyId>, NodeError> {
+		let open = self.space(space)?;
+		let log = open.stored.log();
+		let roster = log.roster(&open.keys)?;
+		let mut known: BTreeSet<KeyId> = roster
+			.replicas()
+			.flat_map(|record| roster.keys_of(record).iter().map(VerifyingKey::id))
+			.collect();
+		known.extend(log.listed_through_groups(&open.keys)?);
+		let remaining = self.remaining_keys(space)?;
+		let mut ended: BTreeSet<KeyId> = known.difference(&remaining).copied().collect();
+		for replica in self.replicas()? {
+			if replica.revoked
+				&& let Some(key) = &replica.signing
+			{
+				ended.insert(key.id());
+			}
+		}
+		Ok(ended)
+	}
+
 	/// Whether a mailbox that keeps files of up to `kept` bytes for good keeps one of these
 	/// sealed blobs of a space so, as this replica sees it: one that the space keeps a key
 	/// for, and that this replica holds with no more than `kept` bytes, or does not hold, so
