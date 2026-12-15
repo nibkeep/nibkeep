@@ -87,6 +87,7 @@ impl Person {
 		match device {
 			Device::Laptop => &mut self.laptop,
 			Device::Phone => &mut self.phone,
+			Device::Tablet => &mut self.tablet,
 		}
 	}
 
@@ -168,6 +169,7 @@ impl Person {
 enum Device {
 	Laptop,
 	Phone,
+	Tablet,
 }
 
 /// Adds a file of `size` bytes made from `seed` to the personal space; returns its content's
@@ -280,4 +282,89 @@ fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 		.as_tablet(|session| Ok(session.welcome().logs.clone()))
 		.unwrap_or_default();
 	assert!(logs.is_empty(), "{logs:?}");
+}
+
+/// An infected owner device orders bad items that name a change of its own that no other
+/// device holds yet, which the mailbox hides at once, then gives the change to the phone
+/// directly: the phone's changes since build on it. The laptop cancels the order, which
+/// NibKeep never makes, so the mailbox keeps taking them, and the laptop gets them there.
+#[test]
+fn an_owner_device_cancels_an_order_of_bad_items() {
+	let mut person = Person::new("infected bad items");
+	let personal = person.personal;
+	let held = |person: &Person| -> Vec<Holding> {
+		let mut store = person.relay.store.clone();
+		let caller = nibkeep_node::mailbox::Caller {
+			mailbox: person.mailbox,
+			key: own_key(&person.laptop).short(),
+			endpoint: person.laptop.endpoint(),
+		};
+		nibkeep_node::mailbox::Mailboxes::holdings(&mut store, &caller, personal).expect("lists")
+	};
+	let before = held(&person);
+	let at = person.later(1_000);
+	add_file(&mut person.tablet, (5, 200), at, &mut person.rng);
+	person.through_mailbox(Device::Tablet);
+	let mut items: Vec<[u8; 32]> = held(&person)
+		.iter()
+		.filter(|holding| matches!(holding, Holding::Change { .. }) && !before.contains(holding))
+		.flat_map(|holding| {
+			let Holding::Change {
+				id, millis, depth, ..
+			} = holding
+			else {
+				unreachable!()
+			};
+			[true, false].map(|complete| {
+				nibkeep_sync::item_id(&Holding::Change {
+					id: *id,
+					millis: *millis,
+					depth: *depth,
+					complete,
+				})
+			})
+		})
+		.collect();
+	items.sort_unstable();
+	assert!(!items.is_empty());
+	let number = person
+		.as_tablet(|session| {
+			session.order(Order::BadItems {
+				log: personal,
+				items,
+			})
+		})
+		.expect("orders")
+		.expect("a number");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert_eq!(synced.upkeep.cancelled, [number], "{synced:?}");
+
+	// The wait passes; the tablet gives the phone its change, and the phone adds a file.
+	person.later(u64::from(WAIT) * DAY + DAY);
+	let at = person.later(1_000);
+	let (first, second) = sync_in_memory(&mut person.tablet, &mut person.phone, at, (1, 2));
+	first.expect("syncs");
+	second.expect("syncs");
+	let at = person.later(1_000);
+	let content = add_file(&mut person.phone, (6, 300), at, &mut person.rng);
+	person.through_mailbox(Device::Phone);
+	person.through_mailbox(Device::Laptop);
+	assert_eq!(
+		person
+			.laptop
+			.file_content(personal, &content, 1 << 20)
+			.expect("reads"),
+		Some(bytes(6, 300))
+	);
+	// It holds every change that the phone holds, the tablet's among them.
+	let changes = |library: &mut Library| -> Vec<Holding> {
+		let now = || 0;
+		Syncing::new(library, &now)
+			.holdings(personal)
+			.expect("lists")
+			.into_iter()
+			.filter(|holding| matches!(holding, Holding::Change { .. }))
+			.collect()
+	};
+	assert_eq!(changes(&mut person.laptop), changes(&mut person.phone));
 }

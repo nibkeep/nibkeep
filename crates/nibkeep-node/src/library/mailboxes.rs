@@ -15,7 +15,6 @@ use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::Role as MemberRole;
 use nibkeep_log::ChangeId;
 use nibkeep_model::{Operation, Statement, Value, fields};
-use nibkeep_sync::Holding;
 use nibkeep_sync::mailbox::{MOST_LISTED, MOST_OWNERS, from_z_base_32, z_base_32};
 use nibkeep_time::Timestamp;
 
@@ -686,24 +685,6 @@ impl Library {
 			return Ok(None);
 		}
 		Ok(Some(!log.is_set_aside(change)?))
-	}
-
-	/// The item IDs that name the changes that this replica holds as accepted in a space, as
-	/// a sync's set names them, complete or not.
-	pub(crate) fn accepted_items(&self, space: SpaceId) -> Result<BTreeSet<[u8; 32]>, NodeError> {
-		let log = self.space(space)?.stored.log();
-		let mut items = BTreeSet::new();
-		for summary in log.summaries()? {
-			for complete in [true, false] {
-				items.insert(nibkeep_sync::item_id(&Holding::Change {
-					id: summary.id,
-					millis: summary.millis,
-					depth: summary.depth,
-					complete,
-				}));
-			}
-		}
-		Ok(items)
 	}
 }
 

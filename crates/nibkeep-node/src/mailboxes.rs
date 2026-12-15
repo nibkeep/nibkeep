@@ -391,13 +391,12 @@ fn keep_in_step<T: Transport>(
 			}
 		}
 	}
-	let mut items = BTreeMap::new();
 	for open in &state.orders {
 		let cancels = match &open.order {
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, used, &open.order, &mut items)?,
+			_ => disagrees(library, used, &open.order)?,
 		};
 		if cancels {
 			session.cancel(open.number)?;
@@ -416,7 +415,6 @@ fn object<T: Transport>(
 	upkeep: &mut MailboxUpkeep,
 ) -> Result<(), NodeError> {
 	let own = library.own_key_id();
-	let mut items = BTreeMap::new();
 	for open in &state.orders {
 		let OrderState {
 			number,
@@ -431,7 +429,7 @@ fn object<T: Transport>(
 		{
 			continue;
 		}
-		if disagrees(library, used, order, &mut items)? {
+		if disagrees(library, used, order)? {
 			session.object(*number)?;
 			upkeep.objected.push(*number);
 		}
@@ -440,27 +438,16 @@ fn object<T: Transport>(
 }
 
 /// Whether the replica disagrees with an order: of a purge that it holds and that does not
-/// count, of bad items that name a change that it holds as accepted, or of a release of files
-/// that it keeps in the mailbox for good, as `used` says, which NibKeep never orders. `items`
-/// keeps the item IDs of each log's accepted changes, once read.
-fn disagrees(
-	library: &Library,
-	used: &UsedMailbox,
-	order: &Order,
-	items: &mut BTreeMap<SpaceId, BTreeSet<[u8; 32]>>,
-) -> Result<bool, NodeError> {
+/// count, of bad items, or of a release of files that it keeps in the mailbox for good, as
+/// `used` says. NibKeep orders neither bad items nor releases, and an order of bad items that
+/// names a change that no replica holds yet hides it, and what builds on it, until it is
+/// destroyed, and is refused for good then, though a replica may get it otherwise.
+fn disagrees(library: &Library, used: &UsedMailbox, order: &Order) -> Result<bool, NodeError> {
 	match order {
 		Order::Purge { log, change } if library.holds_space(*log) => {
 			Ok(library.held_change(*log, *change)? == Some(false))
 		}
-		Order::BadItems { log, items: named } if library.holds_space(*log) => {
-			if !items.contains_key(log) {
-				items.insert(*log, library.accepted_items(*log)?);
-			}
-			Ok(items
-				.get(log)
-				.is_some_and(|held| named.iter().any(|item| held.contains(item))))
-		}
+		Order::BadItems { log, .. } => Ok(library.holds_space(*log)),
 		Order::Release { log, blobs } if library.holds_space(*log) => {
 			library.keeps_in_mailbox(*log, blobs, used.kept_of(*log))
 		}
