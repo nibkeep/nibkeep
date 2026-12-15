@@ -21,6 +21,7 @@
   - [Storage policies](spec/policies.md)
   - [Sync](spec/sync.md)
   - [Blobs between replicas](spec/blob.md)
+  - [Mailboxes](spec/mailbox.md)
   - [Plugins](spec/plugins.md)
 - [Development plan](Plan.md)
 - [Known limits](Known-limits.md)

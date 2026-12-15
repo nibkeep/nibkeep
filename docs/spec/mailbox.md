@@ -1,0 +1,178 @@
+# Mailboxes
+
+- **Version:** 1
+
+This specification describes mailboxes: stores on a relay, which hold no keys, where replicas leave the sealed changes and blobs of their spaces for each other, so that replicas that are never online at the same time still sync. It gives the protocol `nibkeep/mailbox/1`, what a mailbox takes and keeps, and what it destroys and when. What replicas do with a mailbox is in [Sync](sync.md#8-mailboxes), and where a space names its mailbox is in [Identity](identity.md#12-mailboxes). The [technical design](../Technical-design.md#109-mailboxes) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md).
+
+## 1. Terms
+
+| Term | Meaning |
+| --- | --- |
+| Relay | A server that runs `nibrelay`. It holds no key of a space, and opens no change ([technical design](../Technical-design.md#107-relays)) |
+| Mailbox | A store on a relay that belongs to one user, its *owner*. It holds logs |
+| Mailbox ID | An identifier ([Encoding](encoding.md#2-identifiers)) that the relay draws for the mailbox |
+| Log | The changes of one space or group in a mailbox, with their sealed payloads, wrapped keys and blobs, and the pages of accounts of copies. A log is named by its space's or group's ID |
+| Owner device | A replica of the owner's, named by the ID of its key ([Cryptography](crypto.md#4-signatures)). Owner devices control the mailbox |
+| Access list | The IDs of the keys of the replicas that may use one log of a mailbox, besides the owner devices |
+| Item | A thing that a log holds, as a sync reconciles it ([Sync](sync.md#3-syncing)): a change, a wrapped record key, a wrapped blob key or a page of an account. Sealed blobs are apart |
+| Destroy order | An owner device's message that tells the mailbox to destroy items or blobs |
+| Wait time | How long a mailbox keeps what an order destroys, from the order on: 30 days unless the relay's operator sets it otherwise |
+| Kept file, temporary file | A blob that the mailbox keeps until an order releases it, or for 30 days at most |
+| Token | Signed data that opens a mailbox once |
+| Guest pass | A code that lets one new device use the relay's forwarding for an hour |
+
+## 2. The mailbox endpoint
+
+A relay that keeps mailboxes runs an iroh endpoint of its own, apart from the ports that forward ([technical design](../Technical-design.md#107-relays)). Its endpoint key is a random Ed25519 key that the relay makes the first time it starts, and keeps. Its public key, the relay's *endpoint ID*, names the relay in the records of mailboxes ([Identity](identity.md#12-mailboxes)), in links and in tokens. The relay takes connections at one UDP port, 53340 unless its operator sets another, on every address of the server.
+
+Connections are those between replicas ([Sync](sync.md#1-connections)): QUIC with TLS 1.3, whose only key exchange is X25519MLKEM768, where TLS proves the relay's endpoint key and the replica's. A replica connects to the relay's endpoint ID at the host and port that the mailbox's record names, as to a peer's addresses, and through no relay. The endpoint speaks one protocol, named by its ALPN, `nibkeep/mailbox/1`. Its framing, its binding, its waits, its limits on connections that wait for their first message, and its reasons for an end, `[0, reason]`, are those of a sync ([Sync](sync.md#1-connections)).
+
+The relay answers at most 64 connections at once, and at most 2 from one endpoint. It ends others with `[0, 3]` (busy).
+
+## 3. Tokens and links
+
+A mailbox is opened with a *token*, which the relay's operator makes and gives to the person who is to own the mailbox, as a link. The token is the canonical encoding of `[1, mailbox, storage, expires, signature]`:
+
+| Item | Content |
+| --- | --- |
+| `1` | The token's version |
+| `mailbox` | The mailbox ID, which the relay draws when it makes the token |
+| `storage` | The mailbox's storage limit, in bytes |
+| `expires` | The milliseconds since 1970 after which the token opens nothing |
+| `signature` | An Ed25519 signature ([Cryptography](crypto.md#4-signatures)) by the relay's endpoint key, with the context `nibkeep 2026-12 mailbox token`, of the canonical encoding of `[1, mailbox, storage, expires]` |
+
+The link is `nibkeep:mailbox/ENDPOINT?at=ENTRY&token=TOKEN`: `ENDPOINT` is the relay's endpoint ID in z-base-32, in lowercase, as in a pairing link ([Sync](sync.md#2-pairing)); `ENTRY` is the host and port of the relay's endpoint, an address as a replica states one ([Sync](sync.md#1-connections)), percent-encoded where a URI's query needs it; `TOKEN` is the token in base64url without padding. A reader skips other parameters.
+
+A token is a secret until it is used: whoever presents it first becomes the mailbox's owner. The relay takes a token whose signature is its own and whose time has not passed. It opens the mailbox for the first replica that presents it, which becomes its first owner device. To that replica it answers again as to an owner, so that an answer that was lost costs nothing; it refuses the token to any other.
+
+## 4. Messages
+
+The replica connects and speaks first; the relay answers. The connection has four phases, in order: the hello, requests, a sync of logs, and blobs. In each phase, the messages are those that the phase names, and a kind belongs to one phase.
+
+### The hello
+
+The replica's first message is one of:
+
+| Message | Meaning |
+| --- | --- |
+| `[1, key, signature, mailbox]` | A hello to a mailbox: the replica's short key, and its Ed25519 signature, as in a sync's hello ([Sync](sync.md#3-syncing)), with the context `nibkeep sync hello`, of `[binding, own endpoint ID, relay's endpoint ID]`; and the mailbox ID |
+| `[2, key, signature, token]` | A hello that opens a mailbox: as above, with the token's bytes in place of the mailbox ID |
+| `[3, pass]` | A guest pass, 16 bytes (section 7) |
+
+The relay checks the signature. It answers a hello with `[1, mailbox, owner, logs]`: the mailbox ID; `owner`, `true` if the ID of the replica's key is an owner device's; and `logs`, the sorted IDs of the logs that the replica may use: every log for an owner device, and for another replica those whose access list names its key. It ends with `[0, 2]` (refused) a hello whose signature does not check, to a mailbox that it does not keep or that is closed, from a replica that is neither an owner device nor on an access list there, and a token that does not open the mailbox (section 3). The replica proves its key by the signature and its endpoint by TLS, so the relay knows which endpoint ID a key uses.
+
+It answers a guest pass with `[3, until]`, the milliseconds since 1970 until which it forwards for the endpoint that presented it, or `[0, 2]`. The connection then ends.
+
+### Requests
+
+After the answer to its hello, the replica sends requests, one at a time, and the relay answers each before the next. A request that the replica may not make, as one that only owner devices make, gets `[0, 2]`, and the connection ends. One that breaks a limit below breaks the protocol.
+
+| Request | Who | Answer | Meaning |
+| --- | --- | --- | --- |
+| `[20]` | Any | `[20, state]` | Reads the mailbox's state (below) |
+| `[21, log, first, list]` | Owner | `[21]` | Adds a log with the ID of its first change, `first`, or sets the access list of one that the mailbox holds, whose first change must then be `first`. `list` is the sorted IDs of keys, at most 1,024. A mailbox holds at most 256 logs |
+| `[22, owners]` | Owner | `[22]` | Sets the owner devices: the sorted IDs of keys, 1 to 64 of them |
+| `[23, log, key]` | Listed | `[23]` | Adds the ID of one key to the log's access list until an owner device next sets that list (section 5). A replica has one such key at a time in a log: a second replaces the first |
+| `[24, order]` | Owner | `[24, number]` | A destroy order (section 6), and the number that the mailbox gives it; `null` for an order that names a log, a change or a blob that the mailbox does not hold, or a change that is not a purge, which it does not take. An order that the mailbox holds already, open or stopped, gets that order's number |
+| `[25, number]` | Owner | `[25]` | Cancels an open or stopped order |
+| `[26, number]` | Listed | `[26]` | Objects to an open order on a log that the replica may use, which stops it (section 6) |
+| `[27, number]` | Owner | `[27]` | Lifts the objections to a stopped order, which opens it again |
+| `[28, days]` | Owner | `[28]` | Sets the mailbox's wait time in days: from the relay's wait time to 365 |
+| `[29]` | Any | `[29, pass, until]` | A guest pass, 16 random bytes, and when it expires (section 7) |
+| `[2, logs]` | Any | `[2, logs]` | Begins the sync of logs: as a sync's spaces ([Sync](sync.md#3-syncing)), the sorted IDs of logs that the replica may use and syncs, and the relay's answer, those of them that it holds |
+| `[8]` | Any | `[8]` | Ends without a sync. The connection closes |
+
+*Any* is a replica that the hello answered, *Owner* an owner device, *Listed* a replica that may use the log named: an owner device, or one that the log's access list names.
+
+**The state** is `[storage, used, wait, upload, uploaded, owners, logs, orders]`:
+
+| Item | Content |
+| --- | --- |
+| `storage` | The storage limit, in bytes |
+| `used` | The bytes that the mailbox holds, but those in the wait time (section 6) |
+| `wait` | The wait time, in days |
+| `upload` | How many bytes each replica may upload in a day (section 5) |
+| `uploaded` | How many it uploaded since the relay's last midnight, in UTC, counted for this replica (section 5) |
+| `owners` | The sorted IDs of the owner devices' keys; empty for a replica that is not one |
+| `logs` | For each log that the replica may use, `[log, first, list, added]`: its ID, the ID of its first change, its access list, and the keys that listed replicas added (`[23]`) as `[key, by]`, sorted |
+| `orders` | For each order that is open or stopped on a log that the replica may use, or on the mailbox: `[number, order, by, made, due, objections]`, where `by` is the ID of the key that made it, `made` when, `due` when the mailbox destroys what it names, or `null` while it is stopped, and `objections` the IDs of the keys that objected, sorted |
+
+### The sync of logs
+
+From `[2, logs]` on, the replica syncs the logs as a sync's initiator does, and the relay answers as its responder, as section 3 of [Sync](sync.md#3-syncing) says from "Spaces" to "Ending", where the space is the log, with these differences:
+
+- The relay holds no account of copies of its own. It brings none up to date, and lists none in its set; it lists the pages that replicas gave it, as it keeps them.
+- Its set lists the changes that it holds, accepted or waiting (section 5), but none that an order hides (section 6). A change is `complete` there if the relay holds its sealed payload and a wrapped key that the change's author or an owner device gave it (section 5).
+- It sends with a change every wrapped key that it holds for it.
+- Blobs move in the next phase, as with blobs apart ([Sync](sync.md#3-syncing)): the replica asks for none with `[9]`, and to each `[9, log, sealed hashes]` of the relay's it answers `[6, log]` alone, and notes what the relay asked for. The relay asks, among the blobs of the log for which it holds a wrapped key, for those that it lacks; neither side sends an empty `[9]`.
+- The replica puts no challenges to the relay, and the relay puts none to the replica.
+
+After `[8]` and its answer, the connection goes on to the blobs.
+
+### Blobs
+
+The replica moves the log's blobs as the initiator of `nibkeep/blob/1` does, from its reads and offers ([Blobs](blob.md)), without a hello, with these differences:
+
+- It offers the blobs that the relay asked for in the sync, those that it holds; and reads those that it keeps and lacks ([Storage policies](policies.md#6-what-a-replica-keeps)), among those for which it holds a wrapped key in the log.
+- An offer is `[sealed hash, size, kept]`, where `kept` is `true` for a blob that the mailbox is to keep, and `false` for a temporary one, as the mailbox's record says ([Identity](identity.md#12-mailboxes)).
+- The relay takes a blob that it asked for, with room for it (section 5), from the offset of the part that it holds.
+
+The replica ends with `[9]`, the relay answers `[9]`, and the connection closes. A replica that has no blob to move sends `[9]` at once.
+
+## 5. What a mailbox takes and keeps
+
+**Logs.** An owner device adds a log, with the ID of its first change. The relay takes into the log only what a replica that may use it sends: an owner device, or a replica that the access list names. The relay never tells a replica that what it holds is valid, and replicas check everything they take from it as they would from a peer ([Log](log.md#2-accepting-changes)).
+
+**The checks of a change.** The relay checks each change as a replica does ([Log](log.md#2-accepting-changes)), but without the space's keys, as its header alone allows: steps 1 to 7, with the log's first change as the change that founded the space, and once its parents are taken, that its timestamp is later than theirs and that what it purges or restores is among its ancestors, as section 2 of the log says. It does not check that the author may write to the space, as only the space's keys open the member list. So it keeps changes that replicas refuse, such as an outsider's, and their descendants. It never decides whether a change counts, and never acts on a purge or a restore: it destroys only by an order (section 6). It drops a sealed payload whose hash is not the header's. A change that it rejects for good, with what builds on it, it does not take again.
+
+**Waiting changes.** A change whose parents the relay does not hold yet waits, as on a replica, and is listed in its set. Each replica that may use the log has at most 10,000 changes waiting in it at once; a change that waits for 30 days is dropped.
+
+**Wrapped keys.** The relay cannot tell a good wrapped key from a bad one. It keeps, for each change, the first wrapped key that each replica gave it, and a replica cannot replace its own. A change is complete once the relay holds its sealed payload and a key from the change's author or from an owner device. So one replica that sends wrong keys spoils no key of another's.
+
+**Wrapped record keys, wrapped blob keys and pages** are kept as they come, as the relay cannot check them; their item IDs hold their bytes, so a wrong one hides no other.
+
+**Blobs.** The relay asks for the blobs of a log for which it holds a wrapped key, and keeps one whose bytes have its sealed hash, as a replica does, in parts while it comes ([Blobs](blob.md#4-parts-that-stop)). A blob is a *kept file* or a *temporary file* as the replica that offered it first labelled it. A kept file stays until an order releases it. A temporary file goes 30 days after it came, or earlier where the mailbox needs room for what it takes, the oldest first.
+
+**The storage limit.** A mailbox holds at most its storage limit, in bytes: the changes, payloads, keys, pages and blobs of every log, including waiting changes and parts, but not what is in the wait time. Where something would not fit, the relay first deletes temporary files, the oldest first; then it takes no more sealed payloads, blobs or pages, but still takes a change's header and wrapped keys, which take little room, as a replica with a full disk does ([Sync](sync.md#3-syncing)).
+
+**The upload limit.** Each replica may upload at most so many bytes in a day, as the relay's operator sets it, counted from the relay's midnight in UTC. Over it, the relay takes nothing more from that replica that day but the headers of changes. A key that a listed replica added to an access list (`[23]`) counts against the limit of the replica that added it.
+
+**Owner devices and access lists.** The first owner device is the replica that opened the mailbox. An owner device sets the owner devices, and each log's access list, as [Sync](sync.md#8-mailboxes) says. A replica that a log's access list names may add one key to it (`[23]`), as for a new device of its user: the key may use the log until an owner device next sets the log's list, which then names it or not.
+
+## 6. Destroy orders
+
+The relay destroys what a log holds only by an order of an owner device, and only after the wait time, by its own clock. No replica can make the wait time shorter. Only the relay's operator can, for the whole relay.
+
+**Orders.**
+
+| Order | Meaning |
+| --- | --- |
+| `[1, log, change]` | A purge: destroy what the change, a purge that the log holds as accepted, names in its purges: the sealed payloads and wrapped keys of the changes, the wrapped record keys of the statements, and the blobs and wrapped blob keys of the sealed hashes |
+| `[2, log, items]` | Bad items: destroy the items whose item IDs ([Sync](sync.md#3-syncing)) the array names, 1 to 1,024 of them, among those that the log holds: data that replicas refused, such as a change of a key that the space does not list, with what builds on it |
+| `[3, log, sealed hashes]` | Release kept files: the blobs, 1 to 1,024 of them, become temporary files, which go once the wait time ends |
+| `[4, log]` | Remove a log: destroy all it holds |
+| `[5]` | Close the mailbox: destroy all it holds, and the mailbox |
+
+**The wait.** From the order on, the relay no longer lists or sends what the order names, and takes it from no replica again; but it keeps it. Once the wait time has passed since the order was made, or since its objections were last lifted, it destroys it, unless the order was cancelled or is stopped. A mailbox that is closed takes no hello once its order is made, but from its owner devices, which can cancel the order. Its item IDs and the hashes of its blobs stay with the relay until the wait time ends, so that what was destroyed is not taken again from a replica that has not heard of the order.
+
+**Objections.** Each replica that may use the order's log, or any replica that may use the mailbox for an order of kind 5, reads the open orders in the state (section 4), and may object (`[26]`). An objection stops the order: nothing is destroyed while it stands. An owner device either cancels the order, which lists and sends what it names again, or lifts its objections (`[27]`), which opens it again with the wait time from then on. A replica may object again.
+
+The wait time applies alike to a purge, to a kept file that is released, to a log that is removed and to a mailbox that is closed.
+
+## 7. Guest passes
+
+A replica that the hello answered may ask for a guest pass (`[29]`): 16 random bytes, which work once, for one hour. A mailbox has at most 16 passes that have not expired at once; a 17th ask gets `[0, 3]`. A new device presents the pass to the relay's endpoint (`[3, pass]`). The relay then forwards for that device's endpoint for an hour, even where it forwards only for those listed ([technical design](../Technical-design.md#107-relays)). A pass that was presented, or that expired, works no more.
+
+A link to pair a device or to invite someone ([Sync](sync.md#2-pairing)) may carry a pass in the parameter `guest`: the relay's endpoint ID in z-base-32, `@`, the host and port of its endpoint, `/`, and the pass in base64url without padding. A device that reads one presents the pass before it connects through the relay that the link names.
+
+**Whom the relay forwards for.** A relay that forwards only for those listed also forwards for the endpoints of the replicas that its mailboxes' owner devices and access lists name, as each last proved its key by a hello, and for the endpoints that presented a pass in the last hour.
+
+## 8. What a relay can do
+
+A relay holds no key of a space, so it cannot read or forge a change, a payload, a key or a blob: what it sends is what replicas made, or is refused. A relay that lies can still:
+
+- withhold what it holds, or send it late, so that replicas that sync only through it lag;
+- send what it holds to anyone, sealed;
+- keep what it should destroy, or destroy what it should keep.
+
+So replicas never take a relay's word for what is valid, and never delete a copy of their own because a mailbox holds one. A replica on an access list that turned against its user can send what an outsider could, at most its upload limit in a day: changes that replicas refuse, wrong keys that spoil no other replica's key, changes that wait, objections that keep data, and passes. An owner device that turned against its user can also make orders, which the wait time holds, and which replicas object to where their own logs disagree ([Sync](sync.md#8-mailboxes)).
