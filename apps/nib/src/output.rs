@@ -8642,7 +8642,8 @@ fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
 		});
 	match &listed.state {
 		Ok((welcome, state)) => {
-			value["owner_device"] = json!(welcome.owner);
+			// Only of a mailbox of the person's own, whatever its relay answers.
+			value["owner_device"] = json!(welcome.owner && listed.mailbox.own);
 			value["storage"] = json!(state.storage);
 			value["used"] = json!(state.used);
 			value["wait_days"] = json!(state.wait);
@@ -8703,7 +8704,7 @@ fn listed_text(
 			return Ok(());
 		}
 	};
-	if welcome.owner {
+	if welcome.owner && listed.mailbox.own {
 		writeln!(
 			output,
 			"  Uses {} of {}; waits {} before it carries out an order",

@@ -230,6 +230,18 @@ fn remove<E: Environment>(
 		.mailboxes_in_use()?
 		.into_iter()
 		.find(|used| used.mailbox == chosen);
+	// The personal space's record says that the mailbox is the person's: taken out while
+	// another space names it, the devices would control it no more.
+	if space == library.personal_space()
+		&& let Some(other) = before
+			.iter()
+			.filter(|used| used.own)
+			.flat_map(|used| &used.spaces)
+			.find(|used| used.space != space)
+	{
+		let name = space_name(library, other.space)?;
+		return Err(NodeError::PersonalSpaceLast(name).into());
+	}
 	library.unname_mailbox(space, chosen, now(), environment.rng())?;
 	// Ordered now, as no device syncs with a mailbox that no space names any more, to order
 	// it then.

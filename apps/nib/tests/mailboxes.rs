@@ -93,6 +93,15 @@ fn opened_with_a_space(
 		.parse()
 		.expect("a space");
 	assert_ne!(relay.mailboxes().changes(mailbox, household), []);
+	// The personal space, which says that the mailbox is the person's, goes out last.
+	let refused = test.nib(&["mailbox", "remove", &personal.to_string()]);
+	assert!(
+		matches!(
+			&refused,
+			Err(CliError::Node(NodeError::PersonalSpaceLast(name))) if name == "Household"
+		),
+		"{refused:?}"
+	);
 	household
 }
 
