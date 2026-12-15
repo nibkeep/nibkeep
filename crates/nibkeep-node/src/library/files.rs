@@ -144,13 +144,14 @@ impl Library {
 		// was is not recorded.
 		let passing = from.found.is_none() && self.in_temporary_folder(&resolved);
 		// A file found here before, unchanged, is not read again, unless its policy keeps it
-		// in the store now, and the device holds it only here.
+		// in the store now, and the device holds it only here. It still goes into the folders
+		// that `from` names.
 		let mut known = None;
 		if !passing && let Some(added) = self.unchanged(space, &found, metadata.len())? {
 			if added.kept == Kept::Store
 				|| self.policy_of(space, added.file)?.needs.kept == Kept::InPlace
 			{
-				self.name_source(space, &found, from, wall_millis, rng)?;
+				self.found_unchanged(space, (&found, added.file), from, wall_millis, rng)?;
 				return Ok(added);
 			}
 			known = Some(added.file);
@@ -709,6 +710,25 @@ impl Library {
 					Value::Text(value),
 				)));
 			}
+		}
+		self.commit(space, operations, wall_millis, rng)
+	}
+
+	/// Records what adding a file found at the same place before, unchanged, still adds: the
+	/// source that `from` names, on its origin, if it names none, and the folders that `from`
+	/// names, that the file is not in yet.
+	fn found_unchanged(
+		&mut self,
+		space: SpaceId,
+		(found, file): (&Found, EntityId),
+		from: &FileFrom,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		self.name_source(space, found, from, wall_millis, rng)?;
+		let operations = self.putting_in_folders(space, file, &from.folders, rng)?;
+		if operations.is_empty() {
+			return Ok(());
 		}
 		self.commit(space, operations, wall_millis, rng)
 	}

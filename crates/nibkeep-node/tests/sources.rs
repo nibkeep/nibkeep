@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::common::{library, now, today, values};
 use nibkeep_model::Value;
 use nibkeep_node::{FileFrom, FoundElsewhere, Kept, Library};
-use nibkeep_std::{DESCRIPTION, FROM_SOURCE, ORIGIN_OF, PATH, SOURCE_NAME, SOURCE_PATH, TAKEN};
+use nibkeep_std::{
+	DESCRIPTION, FROM_SOURCE, IN_FOLDER, ORIGIN_OF, PATH, SOURCE_NAME, SOURCE_PATH, TAKEN,
+};
 use nibkeep_testkit::TestRng;
 use nibkeep_testkit::media::Photo;
 
@@ -283,4 +285,37 @@ fn a_plain_picture_found_again_with_when_it_was_taken_becomes_a_photo() {
 			"2020-08-01T09:00:00Z".parse().expect("a moment")
 		)]
 	);
+}
+
+#[test]
+fn a_known_file_added_again_into_a_folder_goes_into_it() {
+	let mut rng = TestRng::new("known into a folder");
+	let (_, mut library) = library("known into a folder", &mut rng);
+	let space = library.personal_space();
+	let files = folder("known into a folder");
+	let path = write(&files, "IMG_2041.JPG", &christmas().jpeg());
+	let added = library
+		.add_file(space, &path, now(), &mut rng)
+		.expect("adds");
+	let (album, _) = library
+		.folder_named(space, ("Christmas", None), None, now(), &mut rng)
+		.expect("makes it");
+	let into_album = FileFrom {
+		folders: vec![album],
+		..FileFrom::default()
+	};
+	// Added again, unchanged, into the folder: the same file, found there before, goes into
+	// it, and only once however often it is added so.
+	for _ in 0..2 {
+		let again = library
+			.add_file_from(space, &path, &into_album, now(), &mut rng)
+			.expect("adds");
+		assert_eq!(again.file, added.file);
+		assert!(again.known);
+		assert_eq!(again.origin, None);
+		assert_eq!(
+			values(&library, added.file, &IN_FOLDER),
+			[Value::Reference(album)]
+		);
+	}
 }
