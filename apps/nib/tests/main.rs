@@ -30,6 +30,7 @@ mod purge;
 mod purges;
 mod recovery;
 mod revoking;
+mod rows;
 mod secret_files;
 mod secrets;
 mod spaces;

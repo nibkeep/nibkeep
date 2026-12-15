@@ -625,7 +625,8 @@ pub(crate) fn serve<E: Environment>(
 					continue;
 				}
 				if let Some(answer) = server.handle(&line, environment) {
-					writeln!(output, "{answer}")?;
+					// As it is, as JSON may hold characters that a row shows as escapes.
+					output.write_all(format!("{answer}\n").as_bytes())?;
 					output.flush()?;
 				}
 			}
@@ -704,12 +705,10 @@ pub(crate) fn manage<E: Environment>(
 						names.join(", ")
 					)?;
 				}
-				writeln!(
-					output,
-					"Give an AI client this server, named {name}:\n  {}\nor, to a client that takes JSON:\n{}",
-					line_text(&line),
-					serde_json::to_string_pretty(&entry).map_err(io::Error::from)?
-				)?;
+				writeln!(output, "Give an AI client this server, named {name}:")?;
+				writeln!(output, "  {}", line_text(&line))?;
+				writeln!(output, "or, to a client that takes JSON:")?;
+				output::print_json(&entry, output)?;
 			}
 			Ok(())
 		}
