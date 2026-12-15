@@ -490,7 +490,9 @@ impl Library {
 
 	/// Whether this replica uses a mailbox of `owner` that `space` names: the owner, with its
 	/// name, if it is its user, or a member of the space with a role, directly or through a
-	/// group in it; `None` if not.
+	/// group in it; `None` if not. A path through a group gives the lower of the group's role
+	/// and the member's there, at every level, so only a group that is in the space, and has
+	/// a role other than `none` there, gives one.
 	fn owner_in(&self, space: SpaceId, owner: EntityId) -> Result<Option<Owner>, NodeError> {
 		if owner == self.info.user {
 			return Ok(Some(Owner {
@@ -501,13 +503,19 @@ impl Library {
 			return Ok(None);
 		}
 		let mut places = vec![space];
-		places.extend(
-			self.inner_groups(space)?
-				.into_iter()
-				.filter(|group| self.spaces.contains_key(group)),
-		);
-		for place in places {
+		let mut seen = BTreeSet::from([space]);
+		while let Some(place) = places.pop() {
 			let open = self.space(place)?;
+			for group in open.stored.log().groups(&open.keys)? {
+				let inner = group.group.group;
+				if group.agreed
+					&& group.role.is_some_and(|role| role != MemberRole::None)
+					&& self.spaces.contains_key(&inner)
+					&& seen.insert(inner)
+				{
+					places.push(inner);
+				}
+			}
 			let roles = open.stored.log().member_roles(&open.keys)?;
 			let (users, _) = self.users_and_owners(place)?;
 			for (record, user) in users {

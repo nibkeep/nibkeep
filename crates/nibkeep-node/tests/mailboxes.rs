@@ -1022,6 +1022,42 @@ fn a_mailbox_whose_owner_is_no_member_is_not_used() {
 }
 
 #[test]
+fn a_mailbox_of_a_member_through_a_group_with_no_role_is_not_used() {
+	let mut rng = TestRng::new("an owner through a group");
+	let mut mona = user_library("Mona", "laptop", &mut rng);
+	let mut sam = user_library("Sam", "phone", &mut rng);
+	let mut at = now() + 100_000;
+	let household = mona
+		.create_group("Household", at, &mut rng)
+		.expect("makes it");
+	let family = mona
+		.create_space("Family", at + 100, &mut rng)
+		.expect("makes it");
+	at += 2_000;
+	invite_member(&mut mona, (household, MemberRole::Editor), &mut sam, at);
+	at += 2_000;
+	mona.add_group(family, household, MemberRole::Editor, at, &mut rng)
+		.expect("adds the group");
+	// Mona names a mailbox of Sam's in the family, of which Sam is a member through the
+	// household.
+	let record = MailboxRecord {
+		relay: [1; 32],
+		at: "127.0.0.1:9".parse().expect("an address"),
+		mailbox: MailboxId::from_bytes([30; 16]),
+		owner: sam.user_id(),
+		kept: DEFAULT_KEPT,
+	};
+	mona.name_mailbox(family, &record, at + 100, &mut rng)
+		.expect("names");
+	let used = mona.mailboxes_in_use().expect("reads");
+	assert_eq!(used.len(), 1, "{used:?}");
+	// Once the household's role in the family is none, the household gives Sam no role there.
+	mona.remove_group(family, household, at + 200, &mut rng)
+		.expect("takes it out");
+	assert_eq!(mona.mailboxes_in_use().expect("reads"), []);
+}
+
+#[test]
 fn a_link_carries_a_guest_pass_for_the_relay_of_a_mailbox_in_use() {
 	let mut rng = TestRng::new("a guest pass");
 	let mut phone = user_library("Ada", "phone", &mut rng);
