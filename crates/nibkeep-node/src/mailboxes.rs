@@ -139,7 +139,8 @@ fn with_session<T>(
 ///
 /// # Errors
 ///
-/// Returns an error if the library cannot be read, or the records written.
+/// Returns an error if the mailboxes that the library uses cannot be read, or the records
+/// forget the others; a sync that cannot be recorded is in the result as one that failed.
 pub fn sync_with_mailboxes(
 	library: &mut Library,
 	network: &Network,
@@ -169,10 +170,17 @@ pub(crate) fn sync_mailboxes_in(
 		if only.is_some_and(|only| !only.contains(&mailbox.mailbox)) {
 			continue;
 		}
-		let (began, kept) = (now(), library.changes_kept()?);
-		let with = sync_with_mailbox(library, network, mailbox, records, now, rng);
-		if let Some(records) = records {
-			records.record_mailbox_sync(with.mailbox.mailbox, (began, kept), with.counts())?;
+		let (began, kept) = (now(), library.changes_kept());
+		let mut with = sync_with_mailbox(library, network, mailbox, records, now, rng);
+		// A sync that cannot be recorded is told as failed, of that mailbox alone: the next
+		// syncs with it again.
+		if let Some(records) = records
+			&& let Err(error) = kept.and_then(|kept| {
+				records.record_mailbox_sync(with.mailbox.mailbox, (began, kept), with.counts())
+			})
+			&& with.synced.is_ok()
+		{
+			with.synced = Err(error);
 		}
 		synced.push(with);
 	}
