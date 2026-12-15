@@ -208,6 +208,7 @@ impl MailboxStore {
 		drop(options.open(&path)?);
 		let mut db = Connection::open(path)?;
 		db.busy_timeout(BUSY_TIMEOUT)?;
+		rusqlite::vtab::array::load_module(&db)?;
 		let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
 		db.pragma_update(None, "synchronous", "NORMAL")?;
 		schema::prepare(&mut db)?.map_err(MailboxError::Version)?;
