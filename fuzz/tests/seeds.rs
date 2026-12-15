@@ -527,6 +527,11 @@ fn write_sync_seeds() {
 		seed.extend(&message);
 		fs::write(directory.join(format!("blob-{name}")), seed).expect("writes");
 	}
+	for (name, reader, message) in nibkeep_sync::fuzzing::mailbox_samples() {
+		let mut seed = vec![6, reader];
+		seed.extend(&message);
+		fs::write(directory.join(format!("mailbox-{name}")), seed).expect("writes");
+	}
 	let mut seed = vec![2];
 	seed.extend(nibkeep_sync::fuzzing::negentropy_sample());
 	fs::write(directory.join("negentropy"), seed).expect("writes");

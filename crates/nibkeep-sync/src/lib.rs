@@ -10,15 +10,17 @@
 mod blob;
 mod error;
 mod invite;
+pub mod mailbox;
 mod message;
 mod pack;
 mod pair;
 mod proof;
 mod reconcile;
 mod session;
+mod side;
 mod transport;
 
-pub use blob::{BLOBS_AT_ONCE, initiate_blobs, respond_blobs};
+pub use blob::{BLOBS_AT_ONCE, Keeps, initiate_blobs, respond_blobs};
 pub use error::{Reason, SyncError};
 pub use invite::{Accepting, Invitation, Inviting, accept, invite};
 pub use message::end_message;
@@ -29,7 +31,8 @@ pub use proof::{
 };
 pub use reconcile::{Holding, item_id};
 pub use session::{
-	BlobBytes, Counts, Holder, SpaceSynced, Synced, hello_of, initiate, initiate_apart, respond,
+	BlobBytes, Counts, Holder, Peer, SpaceSynced, Synced, hello_of, initiate, initiate_apart,
+	respond,
 };
 pub use transport::{MAX_MESSAGE_LEN, Transport, TransportError};
 
@@ -119,7 +122,34 @@ pub mod fuzzing {
 			("ended", BlobMessage::Ended(space).encode()),
 			(
 				"offer",
-				BlobMessage::Offer(space, vec![(sealed, 7)]).encode(),
+				BlobMessage::Offer(
+					space,
+					vec![crate::side::Offered {
+						sealed,
+						size: 7,
+						kept: None,
+					}],
+				)
+				.encode(),
+			),
+			(
+				"offer-labelled",
+				BlobMessage::Offer(
+					space,
+					vec![
+						crate::side::Offered {
+							sealed,
+							size: 7,
+							kept: Some(true),
+						},
+						crate::side::Offered {
+							sealed: Hash::of(b"temporary"),
+							size: 1 << 30,
+							kept: Some(false),
+						},
+					],
+				)
+				.encode(),
 			),
 			(
 				"offsets",
@@ -129,6 +159,76 @@ pub mod fuzzing {
 			("kept", BlobMessage::Kept(space, 1).encode()),
 			("done", BlobMessage::Done.encode()),
 		]
+	}
+
+	/// A token, and the links to a mailbox and of a guest pass, as seeds.
+	fn sample_links(
+		relay: &nibkeep_crypto::Ed25519SigningKey,
+		token: crate::mailbox::Token,
+	) -> [(&'static str, u8, Vec<u8>); 3] {
+		use crate::mailbox::{GuestLink, MailboxLink};
+
+		let link = MailboxLink {
+			relay: *relay.verifying_key().as_bytes(),
+			at: "relay.example.org:53340".to_owned(),
+			token,
+		};
+		let guest = GuestLink {
+			relay: *relay.verifying_key().as_bytes(),
+			at: "[2001:db8::1]:53340".to_owned(),
+			pass: [2; 16],
+		};
+		[
+			("token", 4, token.to_bytes()),
+			("link", 5, link.to_string().into_bytes()),
+			("guest-link", 6, guest.to_string().into_bytes()),
+		]
+	}
+
+	/// A mailbox's state, as a seed.
+	fn sample_state(
+		log: SpaceId,
+		change: nibkeep_base::ChangeId,
+		key: nibkeep_crypto::KeyId,
+		other: nibkeep_crypto::KeyId,
+	) -> crate::mailbox::MailboxState {
+		use crate::mailbox::{AddedKey, LogState, MailboxState, Order, OrderState};
+
+		MailboxState {
+			storage: 1 << 30,
+			used: 4096,
+			wait: 30,
+			upload: 1 << 28,
+			uploaded: 512,
+			owners: vec![key],
+			logs: vec![LogState {
+				log,
+				first: change,
+				list: vec![key, other],
+				added: vec![AddedKey {
+					key: other,
+					by: key,
+				}],
+			}],
+			orders: vec![
+				OrderState {
+					number: 1,
+					order: Order::RemoveLog { log },
+					by: key,
+					made: 1_800_000_000_000,
+					due: Some(1_802_592_000_000),
+					objections: Vec::new(),
+				},
+				OrderState {
+					number: 2,
+					order: Order::Close,
+					by: key,
+					made: 1_800_000_000_000,
+					due: None,
+					objections: vec![other],
+				},
+			],
+		}
 	}
 
 	/// Reads a pack to its end, and checks that each item writes out again as it reads;
@@ -192,6 +292,153 @@ pub mod fuzzing {
 
 	/// Messages, each with its name.
 	pub type Named = Vec<(&'static str, Vec<u8>)>;
+
+	/// Reads what `nibkeep/mailbox/1` carries, by the reader that `reader` names, and writes
+	/// it out again, if it is that: 0 the replica's hello, 1 the relay's answer to it, 2 a
+	/// request, 3 an answer to one, 4 a token, 5 a link to a mailbox, 6 a guest pass's
+	/// parameter of a link.
+	#[must_use]
+	pub fn mailbox_message(reader: u8, bytes: &[u8]) -> Option<Vec<u8>> {
+		use crate::mailbox::message::{Answer, Hello, HelloAnswer, Request};
+		use crate::mailbox::{GuestLink, MailboxLink, Token};
+		let text = || std::str::from_utf8(bytes).ok();
+		match reader {
+			0 => Hello::decode(bytes).ok().map(|read| read.encode()),
+			1 => HelloAnswer::decode(bytes).ok().map(|read| read.encode()),
+			2 => Request::decode(bytes).ok().map(|read| read.encode()),
+			3 => Answer::decode(bytes).ok().map(|read| read.encode()),
+			4 => Token::from_bytes(bytes).map(|read| read.to_bytes()),
+			5 => text()?
+				.parse::<MailboxLink>()
+				.ok()
+				.map(|read| read.to_string().into_bytes()),
+			6 => text()?
+				.parse::<GuestLink>()
+				.ok()
+				.map(|read| read.to_string().into_bytes()),
+			_ => None,
+		}
+	}
+
+	/// Reads text as a link to a mailbox and as a guest pass's parameter, and checks that what
+	/// is read writes out as text that reads the same.
+	///
+	/// # Panics
+	///
+	/// If it does not.
+	pub fn mailbox_links(bytes: &[u8]) {
+		use crate::mailbox::{GuestLink, MailboxLink};
+		let Ok(text) = std::str::from_utf8(bytes) else {
+			return;
+		};
+		if let Ok(link) = text.parse::<MailboxLink>() {
+			let again = link.to_string().parse::<MailboxLink>();
+			assert!(again.as_ref() == Ok(&link), "a link writes out as it reads");
+		}
+		if let Ok(guest) = text.parse::<GuestLink>() {
+			let again = guest.to_string().parse::<GuestLink>();
+			assert!(
+				again.as_ref() == Ok(&guest),
+				"a pass writes out as it reads"
+			);
+		}
+	}
+
+	/// What `nibkeep/mailbox/1` carries, each with its name and the reader of
+	/// [`mailbox_message`] that reads it, as seeds for the fuzz targets.
+	#[must_use]
+	pub fn mailbox_samples() -> Vec<(&'static str, u8, Vec<u8>)> {
+		use nibkeep_base::{ChangeId, MailboxId};
+		use nibkeep_crypto::{Ed25519SigningKey, KeyId};
+
+		use crate::mailbox::message::{Answer, Hello, HelloAnswer, Request};
+		use crate::mailbox::{GuestPass, Order, Token, Welcome};
+
+		let signing = nibkeep_crypto::SigningKey::from_bytes(&[6; 32]);
+		let relay = Ed25519SigningKey::from_bytes(&[7; 32]);
+		let mailbox = MailboxId::from_bytes([4; 16]);
+		let log = SpaceId::from_bytes([5; 16]);
+		let token = Token::sign(&relay, mailbox, 1 << 30, 1_800_000_000_000);
+		let (key, other) = (KeyId::from_bytes([3; 32]), KeyId::from_bytes([8; 32]));
+		let change = ChangeId::from_hash(Hash::of(b"change"));
+		let sealed = Hash::of(b"sealed");
+		let hello = || {
+			(
+				Box::new(signing.short_key()),
+				signing.sign_ed25519("sample", b"hello"),
+			)
+		};
+		let state = sample_state(log, change, key, other);
+		let request = |name, request: Request| (name, 2, request.encode());
+		let answer = |name, answer: Answer| (name, 3, answer.encode());
+		vec![
+			("hello", 0, {
+				let (key, signature) = hello();
+				Hello::Mailbox(key, signature, mailbox).encode()
+			}),
+			("open", 0, {
+				let (key, signature) = hello();
+				Hello::Open(key, signature, Box::new(token)).encode()
+			}),
+			("guest", 0, Hello::Guest([2; 16]).encode()),
+			(
+				"welcome",
+				1,
+				HelloAnswer::Welcome(Welcome {
+					mailbox,
+					owner: true,
+					logs: vec![log],
+				})
+				.encode(),
+			),
+			("until", 1, HelloAnswer::Until(1_800_003_600_000).encode()),
+			("refused", 1, HelloAnswer::End(Reason::Refused).encode()),
+			request("state", Request::State),
+			request("set-log", Request::SetLog(log, change, vec![key, other])),
+			request("set-owners", Request::SetOwners(vec![key])),
+			request("add-key", Request::AddKey(log, other)),
+			request("purge", Request::Order(Order::Purge { log, change })),
+			request(
+				"bad-items",
+				Request::Order(Order::BadItems {
+					log,
+					items: vec![[1; 32], [2; 32]],
+				}),
+			),
+			request(
+				"release",
+				Request::Order(Order::Release {
+					log,
+					blobs: vec![sealed],
+				}),
+			),
+			request("remove-log", Request::Order(Order::RemoveLog { log })),
+			request("close", Request::Order(Order::Close)),
+			request("cancel", Request::Cancel(1)),
+			request("object", Request::Object(1)),
+			request("lift", Request::Lift(1)),
+			request("set-wait", Request::SetWait(60)),
+			request("guest-pass", Request::GuestPass),
+			request("sync", Request::Sync(vec![log])),
+			request("end", Request::End),
+			answer("state-answered", Answer::State(Box::new(state))),
+			answer("done", Answer::Done(21)),
+			answer("ordered", Answer::Ordered(Some(1))),
+			answer("not-ordered", Answer::Ordered(None)),
+			answer(
+				"pass",
+				Answer::Pass(GuestPass {
+					pass: [2; 16],
+					until: 1_800_003_600_000,
+				}),
+			),
+			answer("logs", Answer::Logs(vec![log])),
+			answer("busy", Answer::End(Reason::Busy)),
+		]
+		.into_iter()
+		.chain(sample_links(&relay, token))
+		.collect()
+	}
 
 	/// Messages of an invitation, as seeds for the fuzz targets.
 	#[must_use]

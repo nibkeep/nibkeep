@@ -14,4 +14,4 @@ mod id;
 pub mod small;
 
 pub use hash::{ChangeId, Hash, HashAlgorithm, Hasher, ParseHashError};
-pub use id::{EntityId, ParseIdError, PersonId, SpaceId, StatementId};
+pub use id::{EntityId, MailboxId, ParseIdError, PersonId, SpaceId, StatementId};

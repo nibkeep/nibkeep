@@ -47,7 +47,7 @@ A token is a secret until it is used: whoever presents it first becomes the mail
 
 ## 4. Messages
 
-The replica connects and speaks first; the relay answers. The connection has four phases, in order: the hello, requests, a sync of logs, and blobs. In each phase, the messages are those that the phase names, and a kind belongs to one phase.
+The replica connects and speaks first; the relay answers. The connection has four phases, in order: the hello, requests, a sync of logs, and blobs. In each phase, the messages are those that the phase names, and each is read as its phase says: a kind may mean one thing in one phase and another in the next, as `[2]`, `[8]` and `[9]` do.
 
 ### The hello
 
@@ -56,16 +56,16 @@ The replica's first message is one of:
 | Message | Meaning |
 | --- | --- |
 | `[1, key, signature, mailbox]` | A hello to a mailbox: the replica's short key, and its Ed25519 signature, as in a sync's hello ([Sync](sync.md#3-syncing)), with the context `nibkeep sync hello`, of `[binding, own endpoint ID, relay's endpoint ID]`; and the mailbox ID |
-| `[2, key, signature, token]` | A hello that opens a mailbox: as above, with the token's bytes in place of the mailbox ID |
+| `[2, key, signature, token]` | A hello that opens a mailbox: as above, with the token in place of the mailbox ID, as a byte string that holds its canonical encoding (section 3) |
 | `[3, pass]` | A guest pass, 16 bytes (section 7) |
 
-The relay checks the signature. It answers a hello with `[1, mailbox, owner, logs]`: the mailbox ID; `owner`, `true` if the ID of the replica's key is an owner device's; and `logs`, the sorted IDs of the logs that the replica may use: every log for an owner device, and for another replica those whose access list names its key. It ends with `[0, 2]` (refused) a hello whose signature does not check, to a mailbox that it does not keep or that is closed, from a replica that is neither an owner device nor on an access list there, and a token that does not open the mailbox (section 3). The replica proves its key by the signature and its endpoint by TLS, so the relay knows which endpoint ID a key uses.
+The relay checks the signature. It answers a hello with `[1, mailbox, owner, logs]`: the mailbox ID; `owner`, `true` if the ID of the replica's key is an owner device's; and `logs`, the sorted IDs of the logs that the replica may use: every log for an owner device, and for another replica those whose access list names its key, or to which a listed replica added it (`[23]`). It ends with `[0, 2]` (refused) a hello whose signature does not check, to a mailbox that it does not keep, from a replica that is neither an owner device nor on an access list there, and a token that does not open the mailbox (section 3). The replica proves its key by the signature and its endpoint by TLS, so the relay knows which endpoint ID a key uses.
 
 It answers a guest pass with `[3, until]`, the milliseconds since 1970 until which it forwards for the endpoint that presented it, or `[0, 2]`. The connection then ends.
 
 ### Requests
 
-After the answer to its hello, the replica sends requests, one at a time, and the relay answers each before the next. A request that the replica may not make, as one that only owner devices make, gets `[0, 2]`, and the connection ends. One that breaks a limit below breaks the protocol.
+After the answer to its hello, the replica sends requests, one at a time, and the relay answers each before the next. A request that the replica may not make, as one that only owner devices make, gets `[0, 2]`, and the connection ends. One that breaks a limit below breaks the protocol, as does a list of keys, items or hashes that is not sorted or repeats one. A number in `[25]`, `[26]` or `[27]` that names no open or stopped order changes nothing, and gets the same answer.
 
 | Request | Who | Answer | Meaning |
 | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ After the answer to its hello, the replica sends requests, one at a time, and th
 | `[27, number]` | Owner | `[27]` | Lifts the objections to a stopped order, which opens it again |
 | `[28, days]` | Owner | `[28]` | Sets the mailbox's wait time in days: from the relay's wait time to 365 |
 | `[29]` | Any | `[29, pass, until]` | A guest pass, 16 random bytes, and when it expires (section 7) |
-| `[2, logs]` | Any | `[2, logs]` | Begins the sync of logs: as a sync's spaces ([Sync](sync.md#3-syncing)), the sorted IDs of logs that the replica may use and syncs, and the relay's answer, those of them that it holds |
+| `[2, logs]` | Any | `[2, logs]` | Begins the sync of logs: as a sync's spaces ([Sync](sync.md#3-syncing)), the sorted IDs of logs that the replica syncs, at most 256, and the relay's answer, those of them that it holds and the replica may use; it passes over the others |
 | `[8]` | Any | `[8]` | Ends without a sync. The connection closes |
 
 *Any* is a replica that the hello answered, *Owner* an owner device, *Listed* a replica that may use the log named: an owner device, or one that the log's access list names.
@@ -104,17 +104,17 @@ From `[2, logs]` on, the replica syncs the logs as a sync's initiator does, and 
 - The relay holds no account of copies of its own. It brings none up to date, and lists none in its set; it lists the pages that replicas gave it, as it keeps them.
 - Its set lists the changes that it holds, accepted or waiting (section 5), but none that an order hides (section 6). A change is `complete` there if the relay holds its sealed payload and a wrapped key that the change's author or an owner device gave it (section 5).
 - It sends with a change every wrapped key that it holds for it.
-- Blobs move in the next phase, as with blobs apart ([Sync](sync.md#3-syncing)): the replica asks for none with `[9]`, and to each `[9, log, sealed hashes]` of the relay's it answers `[6, log]` alone, and notes what the relay asked for. The relay asks, among the blobs of the log for which it holds a wrapped key, for those that it lacks; neither side sends an empty `[9]`.
+- Blobs move in the next phase, as with blobs apart ([Sync](sync.md#3-syncing)): the replica asks for none with `[9]`, not even with an empty one, as the blobs move in the next phase anyway; and to each `[9, log, sealed hashes]` of the relay's it answers `[6, log]` alone, and notes what the relay asked for. The relay asks, among the blobs of the log for which it holds a wrapped key, for those that it lacks; as in a sync, its answer to `[10, log]` may ask for none.
 - The replica puts no challenges to the relay, and the relay puts none to the replica.
 
 After `[8]` and its answer, the connection goes on to the blobs.
 
 ### Blobs
 
-The replica moves the log's blobs as the initiator of `nibkeep/blob/1` does, from its reads and offers ([Blobs](blob.md)), without a hello, with these differences:
+The replica moves the blobs of each log synced, in the order of the logs, as the initiator of `nibkeep/blob/1` does, from its reads and offers ([Blobs](blob.md)), without a hello, with these differences:
 
 - It offers the blobs that the relay asked for in the sync, those that it holds; and reads those that it keeps and lacks ([Storage policies](policies.md#6-what-a-replica-keeps)), among those for which it holds a wrapped key in the log.
-- An offer is `[sealed hash, size, kept]`, where `kept` is `true` for a blob that the mailbox is to keep, and `false` for a temporary one, as the mailbox's record says ([Identity](identity.md#12-mailboxes)).
+- An offer is `[sealed hash, size, kept]`, where `kept` is `true` for a blob that the mailbox is to keep, and `false` for a temporary one, as the mailbox's record says ([Identity](identity.md#12-mailboxes)). An offer without `kept` breaks the protocol here, as one with it does between replicas.
 - The relay takes a blob that it asked for, with room for it (section 5), from the offset of the part that it holds.
 
 The replica ends with `[9]`, the relay answers `[9]`, and the connection closes. A replica that has no blob to move sends `[9]` at once.
@@ -153,7 +153,7 @@ The relay destroys what a log holds only by an order of an owner device, and onl
 | `[4, log]` | Remove a log: destroy all it holds |
 | `[5]` | Close the mailbox: destroy all it holds, and the mailbox |
 
-**The wait.** From the order on, the relay no longer lists or sends what the order names, and takes it from no replica again; but it keeps it. Once the wait time has passed since the order was made, or since its objections were last lifted, it destroys it, unless the order was cancelled or is stopped. A mailbox that is closed takes no hello once its order is made, but from its owner devices, which can cancel the order. Its item IDs and the hashes of its blobs stay with the relay until the wait time ends, so that what was destroyed is not taken again from a replica that has not heard of the order.
+**The wait.** From the order on, the relay no longer lists or sends what the order names, and takes it from no replica again; but it keeps it. Once the wait time has passed since the order was made, or since its objections were last lifted, it destroys it, unless the order was cancelled or is stopped. A mailbox ordered closed lists, sends and takes nothing once its order is made; replicas that may use it still say hello, to read the state and object, and its owner devices can cancel the order. Its item IDs and the hashes of its blobs stay with the relay until the wait time ends, so that what was destroyed is not taken again from a replica that has not heard of the order.
 
 **Objections.** Each replica that may use the order's log, or any replica that may use the mailbox for an order of kind 5, reads the open orders in the state (section 4), and may object (`[26]`). An objection stops the order: nothing is destroyed while it stands. An owner device either cancels the order, which lists and sends what it names again, or lifts its objections (`[27]`), which opens it again with the wait time from then on. A replica may object again.
 

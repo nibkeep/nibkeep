@@ -1,0 +1,865 @@
+//! The relay's side of `nibkeep/mailbox/1`: a store of mailboxes, [`Mailboxes`], and the
+//! function that answers one connection over it, [`respond_mailbox`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+
+use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
+use nibkeep_crypto::{KeyId, ShortKey};
+use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
+
+use super::message::{Answer, Hello, HelloAnswer, Request};
+use super::{GuestPass, MailboxState, Order, Token, Welcome};
+use crate::blob::answer_blobs;
+use crate::message::SyncMessage;
+use crate::session::{HELLO, answer_spaces, end, hello_message};
+use crate::side::{Offered, Side};
+use crate::{BlobBytes, Challenge, Counts, Holding, SpaceSynced, SyncError, Transport};
+
+/// The replica at the other end of a connection to a mailbox, once its hello checked: the
+/// mailbox that it names, its key, which its hello proved, and its endpoint, which the
+/// connection proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+	/// The mailbox.
+	pub mailbox: MailboxId,
+	/// The replica's key.
+	pub key: ShortKey,
+	/// The replica's endpoint ID.
+	pub endpoint: [u8; 32],
+}
+
+/// How a replica may use a mailbox, now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+	/// Whether the ID of its key is an owner device's.
+	pub owner: bool,
+	/// The logs that it may use: every log for an owner device, and for another replica those
+	/// whose access list, or the keys added to it, name its key.
+	pub logs: Vec<SpaceId>,
+}
+
+/// Why a mailbox does not do what a replica asked, which ends the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+	/// The replica may not ask that: `[0, 2]`.
+	NotAllowed,
+	/// The mailbox has no room for it now, as a 17th guest pass: `[0, 3]`.
+	Busy,
+	/// The request breaks a limit, as a 257th log: `[0, 4]`.
+	Broken(String),
+}
+
+/// What a mailbox decided about a request: what it answers, or why it refuses.
+pub type Decided<T> = Result<T, Refusal>;
+
+/// A blob that a replica offers a mailbox: its sealed hash and whole size, and whether the
+/// mailbox is to keep it until an order releases it, or for 30 days at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxOffer {
+	/// Its sealed hash.
+	pub sealed: Hash,
+	/// Its whole size, in bytes.
+	pub size: u64,
+	/// Whether it is a kept file; else a temporary one.
+	pub kept: bool,
+}
+
+/// What one connection to a relay's mailbox endpoint did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "one for each connection")]
+pub enum Served {
+	/// A new device presented a guest pass, and the relay forwards for its endpoint until
+	/// then.
+	Guest {
+		/// The milliseconds since 1970 until which the relay forwards for it.
+		until: u64,
+	},
+	/// A replica used a mailbox.
+	Mailbox {
+		/// The replica.
+		caller: Caller,
+		/// What the sync of each log did, blobs included, in order; empty if the replica did
+		/// not sync.
+		logs: Vec<SpaceSynced>,
+	},
+}
+
+/// A relay's mailboxes, as one connection reads and changes them, for the replica that
+/// connected ([`Caller`]). [`respond_mailbox`] checks what the protocol can: the signatures of
+/// the hello and of a token, a token's time, the limits of messages, and who may make each
+/// request, by [`Mailboxes::access`]. The store checks the rest, as section 5 of the
+/// specification says.
+///
+/// A method returns an error if the store cannot be read or written; the connection then
+/// ends with `[0, 4]`.
+pub trait Mailboxes {
+	/// Why reading or writing the store failed.
+	type Error: std::error::Error + Send + Sync + 'static;
+
+	/// The milliseconds since 1970, by the relay's clock.
+	fn now(&self) -> u64;
+
+	/// How `caller` may use its mailbox now; `None` if it may not: the relay does not keep the
+	/// mailbox, or `caller` is neither an owner device nor on an access list there. A log that
+	/// an order removes, or every log of a mailbox ordered closed, stays among `logs`, so that
+	/// `caller` reads its orders and objects; the store lists, sends and takes nothing of it.
+	/// Asked before each request.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, Self::Error>;
+
+	/// As [`Mailboxes::access`], once a hello checked: the store notes here the endpoint that
+	/// `caller`'s key uses, for the relay's forwarding. Calls `access` by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, Self::Error> {
+		self.access(caller)
+	}
+
+	/// Whether `token`, whose signature and time checked, opens its mailbox for `caller`: it
+	/// does for the first replica that presents it, which becomes the mailbox's first owner
+	/// device, and again for that replica, but for no other.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, Self::Error>;
+
+	/// Takes a guest pass that the endpoint `endpoint` presents: until when the relay forwards
+	/// for it, or `None` if no pass that works is `pass`. A pass works once.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn present(&mut self, pass: &[u8; 16], endpoint: &[u8; 32])
+	-> Result<Option<u64>, Self::Error>;
+
+	/// The mailbox's state for `caller`, whose access is `access`. What `caller` may not see,
+	/// the protocol leaves out besides.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn state(&mut self, caller: &Caller, access: &Access) -> Result<MailboxState, Self::Error>;
+
+	/// `[21]`, from an owner device: adds a log whose first change is `first`, or sets the
+	/// access list of one that the mailbox holds, whose first change must be `first`.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn set_log(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		first: ChangeId,
+		list: &[KeyId],
+	) -> Result<Decided<()>, Self::Error>;
+
+	/// `[22]`, from an owner device: sets the owner devices, 1 to 64 key IDs, sorted.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn set_owners(&mut self, caller: &Caller, owners: &[KeyId])
+	-> Result<Decided<()>, Self::Error>;
+
+	/// `[23]`, from a replica that may use `log`: adds `key` to the log's access list until an
+	/// owner device next sets it, in place of the key that `caller` added there before.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn add_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		key: KeyId,
+	) -> Result<Decided<()>, Self::Error>;
+
+	/// `[24]`, from an owner device: takes a destroy order, and gives its number; `None` for
+	/// one that names what the mailbox does not hold, or a change that is not a purge. An
+	/// order that it holds already, open or stopped, gets that order's number.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn order(
+		&mut self,
+		caller: &Caller,
+		order: &Order,
+	) -> Result<Decided<Option<u64>>, Self::Error>;
+
+	/// The order that is open or stopped under `number`, if any, so that the protocol checks
+	/// who may object to it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn order_of(&mut self, caller: &Caller, number: u64) -> Result<Option<Order>, Self::Error>;
+
+	/// `[25]`, from an owner device: cancels an open or stopped order. An unknown number
+	/// changes nothing.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, Self::Error>;
+
+	/// `[26]`, from a replica that may use the order's log, or any for an order to close the
+	/// mailbox: objects to an open or stopped order, which stops it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, Self::Error>;
+
+	/// `[27]`, from an owner device: lifts the objections to a stopped order, which opens it
+	/// again with the wait time from now on. An unknown number changes nothing.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn lift(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, Self::Error>;
+
+	/// `[28]`, from an owner device: sets the wait time, 1 to 365 days; under the relay's own
+	/// wait time breaks the protocol.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn set_wait(&mut self, caller: &Caller, days: u32) -> Result<Decided<()>, Self::Error>;
+
+	/// `[29]`: a new guest pass, 16 random bytes, for an hour; [`Refusal::Busy`] if the
+	/// mailbox has 16 that have not expired.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, Self::Error>;
+
+	/// What a log holds, for reconciling, as section 4 of the specification says: the changes
+	/// accepted or waiting, but none that an order hides, each complete if the mailbox holds
+	/// its sealed payload and a wrapped key of its author's or an owner device's; the wrapped
+	/// keys; and the pages of accounts that replicas gave it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn holdings(&mut self, caller: &Caller, log: SpaceId) -> Result<Vec<Holding>, Self::Error>;
+
+	/// A change that the log holds, with its sealed payload if the mailbox holds it, and every
+	/// wrapped key that it holds for it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn parcel(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Self::Error>;
+
+	/// A page of an account that the log holds, by its item's ID.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn page(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		id: &Hash,
+	) -> Result<Option<Vec<u8>>, Self::Error>;
+
+	/// Takes a change that `caller` sent, with its sealed payload and wrapped keys, as section
+	/// 5 says; whether it took anything new.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn receive_change(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		parcel: Parcel,
+	) -> Result<bool, Self::Error>;
+
+	/// Takes a wrapped record key that `caller` sent; whether it was new.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn receive_record_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		statement: StatementId,
+		key: WrappedKey,
+	) -> Result<bool, Self::Error>;
+
+	/// Takes a wrapped blob key that `caller` sent; whether it was new.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn receive_blob_key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		sealed: Hash,
+		key: WrappedBlobKey,
+	) -> Result<bool, Self::Error>;
+
+	/// Takes a page of an account that `caller` sent, as it comes; whether it was new.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn receive_page(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		page: Vec<u8>,
+	) -> Result<bool, Self::Error>;
+
+	/// The sealed blobs of the log that the mailbox asks for, at most `most`: those for which
+	/// it holds a wrapped key and that it lacks, none of `asked`, which it asked for before in
+	/// this sync of the log. It takes them in the blobs' phase.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn wanted_blobs(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		asked: &BTreeSet<Hash>,
+		most: usize,
+	) -> Result<Vec<Hash>, Self::Error>;
+
+	/// Saves what came of a log in its sync, or in the blobs' phase. Nothing to do by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be written.
+	fn finish_log(&mut self, caller: &Caller, log: SpaceId) -> Result<(), Self::Error> {
+		let _ = (caller, log);
+		Ok(())
+	}
+
+	/// Saves what came so far, before the mailbox waits for the replica. Nothing to do by
+	/// default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be written.
+	fn pause(&mut self) -> Result<(), Self::Error> {
+		Ok(())
+	}
+
+	/// A sealed blob of the log that the mailbox holds whole, and lists: its whole size, and
+	/// its bytes from `offset` on, which is at most its size.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn blob_from(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		sealed: &Hash,
+		offset: u64,
+	) -> Result<Option<(u64, BlobBytes<'_>)>, Self::Error>;
+
+	/// For each blob that `caller` offers, of those that the mailbox asked for in this
+	/// connection's sync, the offset from which it takes it: the end of the part of it that it
+	/// holds, or 0; `None` for one that it does not take, as one that does not fit.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn takes_blobs(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		offers: &[MailboxOffer],
+	) -> Result<Vec<Option<u64>>, Self::Error>;
+
+	/// Takes the bytes of an offered blob from `offset` on, which it took, as a part while they
+	/// come; whether it holds the blob whole now, its bytes of its sealed hash, labelled as
+	/// the replica that offered it first labelled it. What `bytes` does not give is not to be
+	/// waited for: the connection failed, and the part waits for another.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn receive_blob_from(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		offer: &MailboxOffer,
+		offset: u64,
+		bytes: &mut dyn Read,
+	) -> Result<bool, Self::Error>;
+}
+
+/// Answers, as a relay, one connection to its mailbox endpoint, over `mailboxes`, until the
+/// replica ends it: the hello, the requests, and the sync of logs and their blobs, if the
+/// replica syncs ([Mailboxes, section 4](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#4-messages)).
+///
+/// # Errors
+///
+/// Returns an error if the connection fails, the replica breaks the protocol or ends the
+/// connection, the relay refuses it ([`SyncError::NotAllowed`], [`SyncError::Busy`]), or the
+/// store cannot be read or written. It tells the replica why it ends, as `[0, reason]`. What
+/// was received before is kept.
+pub fn respond_mailbox<T: Transport, M: Mailboxes>(
+	transport: &mut T,
+	mailboxes: &mut M,
+) -> Result<Served, SyncError> {
+	let result = respond_with(transport, mailboxes);
+	if let Err(error) = &result {
+		end(transport, error);
+	}
+	result
+}
+
+fn respond_with<T: Transport, M: Mailboxes>(
+	transport: &mut T,
+	mailboxes: &mut M,
+) -> Result<Served, SyncError> {
+	let (caller, token) = match Hello::receive(transport)? {
+		Hello::Guest(pass) => {
+			let until = mailboxes
+				.present(&pass, &transport.peer_endpoint())
+				.map_err(SyncError::holder)?
+				.ok_or(SyncError::NotAllowed("a guest pass that does not work"))?;
+			HelloAnswer::Until(until).send(transport)?;
+			return Ok(Served::Guest { until });
+		}
+		Hello::Mailbox(key, signature, mailbox) => {
+			(checked(transport, &key, &signature, mailbox)?, None)
+		}
+		Hello::Open(key, signature, token) => (
+			checked(transport, &key, &signature, token.mailbox)?,
+			Some(token),
+		),
+	};
+	if let Some(token) = token {
+		let opens = token.verify(&transport.own_endpoint())
+			&& mailboxes.now() <= token.expires
+			&& mailboxes.open(&token, &caller).map_err(SyncError::holder)?;
+		if !opens {
+			return Err(SyncError::NotAllowed(
+				"a token that does not open the mailbox",
+			));
+		}
+	}
+	let access = mailboxes
+		.welcome(&caller)
+		.map_err(SyncError::holder)?
+		.ok_or(SyncError::NotAllowed(
+			"a replica that may not use the mailbox",
+		))?;
+	HelloAnswer::Welcome(Welcome {
+		mailbox: caller.mailbox,
+		owner: access.owner,
+		logs: sorted(access.logs),
+	})
+	.send(transport)?;
+	loop {
+		let request = Request::receive(transport)?;
+		// Who may do what is asked anew for each request, as one may change it.
+		let access = mailboxes
+			.access(&caller)
+			.map_err(SyncError::holder)?
+			.ok_or(SyncError::NotAllowed(
+				"a replica that may no longer use the mailbox",
+			))?;
+		let answer = match request {
+			Request::Sync(logs) => {
+				let logs = sync(transport, mailboxes, &caller, &access, &logs)?;
+				return Ok(Served::Mailbox { caller, logs });
+			}
+			Request::End => {
+				Answer::Done(8).send(transport)?;
+				return Ok(Served::Mailbox {
+					caller,
+					logs: Vec::new(),
+				});
+			}
+			request => answer(mailboxes, &caller, &access, request)?,
+		};
+		answer.send(transport)?;
+	}
+}
+
+/// The caller of a hello whose signature checks, as a sync's does; else the relay refuses it.
+fn checked(
+	transport: &impl Transport,
+	key: &ShortKey,
+	signature: &nibkeep_crypto::Ed25519Signature,
+	mailbox: MailboxId,
+) -> Result<Caller, SyncError> {
+	let signed = hello_message(
+		&transport.binding(),
+		&transport.peer_endpoint(),
+		&transport.own_endpoint(),
+	);
+	key.verify(HELLO, &signed, signature)
+		.map_err(|_| SyncError::NotAllowed("a hello whose signature does not check"))?;
+	Ok(Caller {
+		mailbox,
+		key: *key,
+		endpoint: transport.peer_endpoint(),
+	})
+}
+
+/// Answers a request but the sync's, if `caller` may make it.
+fn answer<M: Mailboxes>(
+	mailboxes: &mut M,
+	caller: &Caller,
+	access: &Access,
+	request: Request,
+) -> Result<Answer, SyncError> {
+	let owner = || {
+		if access.owner {
+			Ok(())
+		} else {
+			Err(SyncError::NotAllowed(
+				"a request that only owner devices make",
+			))
+		}
+	};
+	let holder = SyncError::holder;
+	Ok(match request {
+		Request::State => {
+			let state = mailboxes.state(caller, access).map_err(holder)?;
+			Answer::State(Box::new(seen(state, access)))
+		}
+		Request::SetLog(log, first, list) => {
+			owner()?;
+			decided(
+				mailboxes
+					.set_log(caller, log, first, &list)
+					.map_err(holder)?,
+			)?;
+			Answer::Done(21)
+		}
+		Request::SetOwners(owners) => {
+			owner()?;
+			decided(mailboxes.set_owners(caller, &owners).map_err(holder)?)?;
+			Answer::Done(22)
+		}
+		Request::AddKey(log, key) => {
+			if !access.logs.contains(&log) {
+				return Err(SyncError::NotAllowed("a key added to a log not listed"));
+			}
+			decided(mailboxes.add_key(caller, log, key).map_err(holder)?)?;
+			Answer::Done(23)
+		}
+		Request::Order(order) => {
+			owner()?;
+			Answer::Ordered(decided(mailboxes.order(caller, &order).map_err(holder)?)?)
+		}
+		Request::Cancel(number) => {
+			owner()?;
+			decided(mailboxes.cancel(caller, number).map_err(holder)?)?;
+			Answer::Done(25)
+		}
+		Request::Object(number) => {
+			// An objection to no open or stopped order changes nothing.
+			if let Some(order) = mailboxes.order_of(caller, number).map_err(holder)? {
+				if order.log().is_some_and(|log| !access.logs.contains(&log)) {
+					return Err(SyncError::NotAllowed("an objection on a log not listed"));
+				}
+				decided(mailboxes.object(caller, number).map_err(holder)?)?;
+			}
+			Answer::Done(26)
+		}
+		Request::Lift(number) => {
+			owner()?;
+			decided(mailboxes.lift(caller, number).map_err(holder)?)?;
+			Answer::Done(27)
+		}
+		Request::SetWait(days) => {
+			owner()?;
+			decided(mailboxes.set_wait(caller, days).map_err(holder)?)?;
+			Answer::Done(28)
+		}
+		Request::GuestPass => Answer::Pass(decided(mailboxes.guest_pass(caller).map_err(holder)?)?),
+		Request::Sync(_) | Request::End => {
+			unreachable!("the sync and the end are answered apart")
+		}
+	})
+}
+
+/// What a store decided, as the protocol takes it: a refusal ends the connection.
+fn decided<T>(decided: Decided<T>) -> Result<T, SyncError> {
+	decided.map_err(|refusal| match refusal {
+		Refusal::NotAllowed => SyncError::NotAllowed("a request that the mailbox refused"),
+		Refusal::Busy => SyncError::Busy,
+		Refusal::Broken(what) => SyncError::Protocol(what),
+	})
+}
+
+/// The state as a replica may see it: the owner devices for one of them, and the logs and
+/// orders on logs that it may use.
+fn seen(mut state: MailboxState, access: &Access) -> MailboxState {
+	let listed: BTreeSet<SpaceId> = access.logs.iter().copied().collect();
+	if !access.owner {
+		state.owners.clear();
+	}
+	state.owners.sort_unstable();
+	state.owners.dedup();
+	state.logs.retain(|log| listed.contains(&log.log));
+	state.logs.sort_by_key(|log| log.log);
+	state.logs.dedup_by_key(|log| log.log);
+	state
+		.orders
+		.retain(|order| order.order.log().is_none_or(|log| listed.contains(&log)));
+	state.orders.sort_by_key(|order| order.number);
+	state.orders.dedup_by_key(|order| order.number);
+	state
+}
+
+fn sorted(mut logs: Vec<SpaceId>) -> Vec<SpaceId> {
+	logs.sort_unstable();
+	logs.dedup();
+	logs
+}
+
+/// Answers the sync of `logs` and then their blobs, as the responder: of those that `caller`
+/// may use. What went each way of each log, in order.
+fn sync<T: Transport, M: Mailboxes>(
+	transport: &mut T,
+	mailboxes: &mut M,
+	caller: &Caller,
+	access: &Access,
+	logs: &[SpaceId],
+) -> Result<Vec<SpaceSynced>, SyncError> {
+	let may: BTreeSet<SpaceId> = access.logs.iter().copied().collect();
+	let agreed: BTreeSet<SpaceId> = logs
+		.iter()
+		.copied()
+		.filter(|log| may.contains(log))
+		.collect();
+	SyncMessage::Spaces(agreed.iter().copied().collect()).send(transport)?;
+	let mut side = MailboxSide { mailboxes, caller };
+	let answered = answer_spaces(transport, &mut side, &agreed, true)?;
+	let asked: BTreeMap<SpaceId, BTreeSet<Hash>> = answered.asked.into_iter().collect();
+	let moved = answer_blobs(transport, &mut side, &agreed, Some(&asked))?;
+	Ok(merged(answered.spaces, moved))
+}
+
+/// What the sync of each log did, with what its blobs' phase did added.
+pub(crate) fn merged(mut synced: Vec<SpaceSynced>, moved: Vec<SpaceSynced>) -> Vec<SpaceSynced> {
+	for more in moved {
+		if let Some(log) = synced.iter_mut().find(|log| log.space == more.space) {
+			add(&mut log.sent, &more.sent);
+			add(&mut log.received, &more.received);
+		} else {
+			synced.push(more);
+		}
+	}
+	synced
+}
+
+const fn add(counts: &mut Counts, more: &Counts) {
+	counts.changes += more.changes;
+	counts.keys += more.keys;
+	counts.blobs += more.blobs;
+	counts.blob_bytes += more.blob_bytes;
+}
+
+/// A mailbox's store, with the replica that uses it, as the code that replicas share reads
+/// and writes it.
+struct MailboxSide<'m, M> {
+	mailboxes: &'m mut M,
+	caller: &'m Caller,
+}
+
+impl<M: Mailboxes> Side for MailboxSide<'_, M> {
+	fn prepare(&mut self, _: SpaceId) -> Result<(), SyncError> {
+		// A mailbox keeps no account of copies of its own.
+		Ok(())
+	}
+
+	fn holdings(&mut self, log: SpaceId) -> Result<Vec<Holding>, SyncError> {
+		self.mailboxes
+			.holdings(self.caller, log)
+			.map_err(SyncError::holder)
+	}
+
+	fn sends(&mut self, _: SpaceId, _: &Holding) -> Result<bool, SyncError> {
+		Ok(true)
+	}
+
+	fn parcel(&mut self, log: SpaceId, id: ChangeId) -> Result<Option<Parcel>, SyncError> {
+		self.mailboxes
+			.parcel(self.caller, log, id)
+			.map_err(SyncError::holder)
+	}
+
+	fn account(&mut self, log: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError> {
+		self.mailboxes
+			.page(self.caller, log, id)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_change(&mut self, log: SpaceId, parcel: Parcel) -> Result<bool, SyncError> {
+		self.mailboxes
+			.receive_change(self.caller, log, parcel)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_record_key(
+		&mut self,
+		log: SpaceId,
+		statement: StatementId,
+		key: WrappedKey,
+	) -> Result<bool, SyncError> {
+		self.mailboxes
+			.receive_record_key(self.caller, log, statement, key)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_blob_key(
+		&mut self,
+		log: SpaceId,
+		sealed: Hash,
+		key: WrappedBlobKey,
+	) -> Result<bool, SyncError> {
+		self.mailboxes
+			.receive_blob_key(self.caller, log, sealed, key)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_account(&mut self, log: SpaceId, page: Vec<u8>) -> Result<bool, SyncError> {
+		self.mailboxes
+			.receive_page(self.caller, log, page)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_blob(
+		&mut self,
+		_: SpaceId,
+		_: Hash,
+		_: u64,
+		_: &mut dyn Read,
+	) -> Result<bool, SyncError> {
+		Err(SyncError::protocol("a blob in a sync with a mailbox"))
+	}
+
+	fn wanted_blobs(
+		&mut self,
+		log: SpaceId,
+		asked: &BTreeSet<Hash>,
+		most: usize,
+	) -> Result<Vec<Hash>, SyncError> {
+		self.mailboxes
+			.wanted_blobs(self.caller, log, asked, most)
+			.map_err(SyncError::holder)
+	}
+
+	fn sends_blobs(&mut self, _: SpaceId) -> Result<bool, SyncError> {
+		Ok(true)
+	}
+
+	fn blob(
+		&mut self,
+		log: SpaceId,
+		sealed: &Hash,
+	) -> Result<Option<(u64, BlobBytes<'_>)>, SyncError> {
+		self.blob_from(log, sealed, 0)
+	}
+
+	fn blob_from(
+		&mut self,
+		log: SpaceId,
+		sealed: &Hash,
+		offset: u64,
+	) -> Result<Option<(u64, BlobBytes<'_>)>, SyncError> {
+		self.mailboxes
+			.blob_from(self.caller, log, sealed, offset)
+			.map_err(SyncError::holder)
+	}
+
+	fn part(&mut self, _: SpaceId, _: &Hash) -> Result<u64, SyncError> {
+		// A mailbox reads no blobs.
+		Ok(0)
+	}
+
+	fn takes_blobs(
+		&mut self,
+		log: SpaceId,
+		offers: &[Offered],
+	) -> Result<Vec<Option<u64>>, SyncError> {
+		let offers: Vec<MailboxOffer> = offers.iter().map(mailbox_offer).collect();
+		let mut taken = self
+			.mailboxes
+			.takes_blobs(self.caller, log, &offers)
+			.map_err(SyncError::holder)?;
+		taken.resize(offers.len(), None);
+		Ok(taken)
+	}
+
+	fn receive_blob_from(
+		&mut self,
+		log: SpaceId,
+		offer: &Offered,
+		offset: u64,
+		bytes: &mut dyn Read,
+	) -> Result<bool, SyncError> {
+		self.mailboxes
+			.receive_blob_from(self.caller, log, &mailbox_offer(offer), offset, bytes)
+			.map_err(SyncError::holder)
+	}
+
+	fn challenges(&mut self, _: SpaceId) -> Result<Vec<Challenge>, SyncError> {
+		Ok(Vec::new())
+	}
+
+	fn proved(
+		&mut self,
+		_: SpaceId,
+		_: &[Challenge],
+		_: &[Option<[u8; 32]>],
+	) -> Result<(), SyncError> {
+		Ok(())
+	}
+
+	fn prove(
+		&mut self,
+		_: SpaceId,
+		challenges: &[Challenge],
+	) -> Result<Vec<Option<[u8; 32]>>, SyncError> {
+		Ok(vec![None; challenges.len()])
+	}
+
+	fn finish_space(&mut self, log: SpaceId) -> Result<(), SyncError> {
+		self.mailboxes
+			.finish_log(self.caller, log)
+			.map_err(SyncError::holder)
+	}
+
+	fn pause(&mut self) -> Result<(), SyncError> {
+		self.mailboxes.pause().map_err(SyncError::holder)
+	}
+}
+
+/// An offer as a mailbox's store takes it: labelled, as the protocol checked.
+fn mailbox_offer(offer: &Offered) -> MailboxOffer {
+	MailboxOffer {
+		sealed: offer.sealed,
+		size: offer.size,
+		kept: offer.kept.unwrap_or(false),
+	}
+}
