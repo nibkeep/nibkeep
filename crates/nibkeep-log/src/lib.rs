@@ -1,12 +1,13 @@
 //! The log of a NibKeep space: signed changes linked by their hashes, with payloads sealed
-//! under keys of their own; the current state and the earlier states they build; and
-//! ordered lists.
+//! under keys of their own; the current state and the earlier states they build; ordered
+//! lists; and the log as a relay keeps it, without the space's keys.
 //!
 //! The formats and rules are specified in `docs/spec/log.md`.
 
 mod account;
 mod change;
 mod error;
+mod header;
 pub mod history;
 mod keys;
 pub mod list;
@@ -18,6 +19,10 @@ pub use change::{
 	Change, ChangeId, Draft, Kind, Parcel, Purges, Restores, SealedPayload, WrappedChangeKey,
 };
 pub use error::LogError;
+pub use header::{
+	HeaderLog, HeaderReceived, HeaderStatus, HeaderStore, HeaderVerdict, MAX_WAIT_MILLIS,
+	MAX_WAITING_PER_UPLOADER, MemoryHeaderStore, PayloadFate, Rejection, Uploader, WaitingChange,
+};
 pub use history::{Accepted, History, MemoryHistory, Status, Summary};
 pub use keys::{SpaceKeys, WrappedBlobKey, WrappedKey};
 pub use log::{Destroyed, Forged, Kept, Log, PurgedBy, Received, Review, SpaceState};

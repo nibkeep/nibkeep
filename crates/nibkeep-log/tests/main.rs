@@ -6,6 +6,7 @@ mod claims;
 mod common;
 mod governance;
 mod groups;
+mod header_log;
 mod list;
 mod log;
 mod nested_groups;
