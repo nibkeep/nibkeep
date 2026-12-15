@@ -70,7 +70,8 @@ fn a_sync_apart_moves_no_blobs_and_notes_what_the_responder_asked_for() {
 	assert!(a.asks.is_empty(), "{:?}", a.asks);
 	assert_eq!(initiated.left, [(a.space, vec![from_a])]);
 	assert!(!b.blobs.contains_key(&from_a) && !a.blobs.contains_key(&from_b));
-	assert!(nibkeep_sync::blobs_to_move(&mut a, &initiated).expect("reads"));
+	// The initiator said that blobs follow, which the responder knows.
+	assert!(initiated.blobs_follow && responded.blobs_follow);
 	// Then each side gets what it lacks, through blob/1.
 	let (initiated, responded) = moved(&mut rng, &mut a, &mut b, &initiated);
 	assert_eq!(sent(&initiated), (1, size_a));
@@ -82,9 +83,10 @@ fn a_sync_apart_moves_no_blobs_and_notes_what_the_responder_asked_for() {
 		assert_eq!(Hash::of(&replica.blobs[&from_b]), from_b);
 	}
 	// Nothing is left to move after.
-	let synced = synced_apart(&mut rng, &mut a, &mut b);
-	assert_eq!(synced.left, []);
-	assert!(!nibkeep_sync::blobs_to_move(&mut a, &synced).expect("reads"));
+	let (initiated, responded) = sync_apart(&mut a, &mut b, rng.bytes(), None);
+	let (initiated, responded) = (initiated.expect("synced"), responded.expect("synced"));
+	assert_eq!(initiated.left, []);
+	assert!(!initiated.blobs_follow && !responded.blobs_follow);
 }
 
 /// The size of a sealed blob that `replica` holds.
@@ -98,7 +100,7 @@ fn a_read_that_stops_goes_on_from_where_it_stopped() {
 	let sealed = b.add_blob(&mut rng, 3 * MIB + 500);
 	let size = sealed_len(&b, &sealed);
 	let synced = synced_apart(&mut rng, &mut a, &mut b);
-	assert!(nibkeep_sync::blobs_to_move(&mut a, &synced).expect("reads"));
+	assert!(synced.blobs_follow);
 	// The responder's end is cut after its hello, the blob's head and a mebibyte of it.
 	let (b_end, a_end) = pipes(b.endpoint, a.endpoint, rng.bytes(), Some(3));
 	let (initiated, _) = std::thread::scope(|scope| {
@@ -291,4 +293,28 @@ fn a_read_with_a_length_gets_those_bytes_and_one_past_the_end_none() {
 			.expect("the responder ran")
 			.expect("it answered");
 	});
+}
+
+#[test]
+fn blobs_follow_only_where_any_are_to_move() {
+	let (mut rng, mut a, mut b) = two("follow");
+	// One that the responder asks for, which the initiator neither holds nor keeps, moves
+	// nowhere.
+	let gone = a.add_blob(&mut rng, 1_000);
+	a.blobs.remove(&gone);
+	a.declines.insert(gone);
+	let (initiated, responded) = sync_apart(&mut a, &mut b, rng.bytes(), None);
+	let (initiated, responded) = (initiated.expect("synced"), responded.expect("synced"));
+	assert_eq!(initiated.left, [(a.space, vec![gone])]);
+	assert!(!initiated.blobs_follow && !responded.blobs_follow);
+	// One that the initiator lacks and the responder holds moves.
+	let from_b = b.add_blob(&mut rng, 1_000);
+	let (initiated, responded) = sync_apart(&mut a, &mut b, rng.bytes(), None);
+	let (initiated, responded) = (initiated.expect("synced"), responded.expect("synced"));
+	assert!(initiated.blobs_follow && responded.blobs_follow);
+	moved(&mut rng, &mut a, &mut b, &initiated);
+	assert!(a.blobs.contains_key(&from_b));
+	// A sync that carries its blobs says nothing of the kind.
+	let (initiated, responded) = crate::common::sync(&mut a, &mut b, rng.bytes(), None);
+	assert!(!initiated.expect("synced").blobs_follow && !responded.expect("synced").blobs_follow);
 }

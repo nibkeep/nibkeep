@@ -18,7 +18,7 @@ mod reconcile;
 mod session;
 mod transport;
 
-pub use blob::{BLOBS_AT_ONCE, blobs_to_move, initiate_blobs, respond_blobs};
+pub use blob::{BLOBS_AT_ONCE, initiate_blobs, respond_blobs};
 pub use error::{Reason, SyncError};
 pub use invite::{Accepting, Invitation, Inviting, accept, invite};
 pub use message::end_message;

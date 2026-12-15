@@ -244,43 +244,6 @@ pub fn respond_blobs<T: Transport, H: Holder>(
 	result
 }
 
-/// Whether a sync that left the sealed blobs to `nibkeep/blob/1` left any to move: any that
-/// the responder asked for that this side holds and gives it, or any that this side keeps
-/// and lacks of those that the responder holds.
-///
-/// # Errors
-///
-/// Returns an error if the data cannot be read.
-pub fn blobs_to_move<H: Holder>(holder: &mut H, synced: &Synced) -> Result<bool, SyncError> {
-	let peer = &synced.peer;
-	for (space, asked) in &synced.left {
-		if holder
-			.sends_blobs(*space, peer)
-			.map_err(SyncError::holder)?
-		{
-			for sealed in asked {
-				if holder
-					.blob(*space, sealed)
-					.map_err(SyncError::holder)?
-					.is_some()
-				{
-					return Ok(true);
-				}
-			}
-		}
-	}
-	for space in &synced.spaces {
-		if !holder
-			.wanted_blobs(space.space, peer, &BTreeSet::new(), 1)
-			.map_err(SyncError::holder)?
-			.is_empty()
-		{
-			return Ok(true);
-		}
-	}
-	Ok(false)
-}
-
 /// Sends this side's hello, as a sync's without listings.
 fn send_hello(transport: &mut impl Transport, holder: &impl Holder) -> Result<(), SyncError> {
 	let signed = hello_message(
@@ -372,6 +335,7 @@ fn initiate_with<T: Transport, H: Holder>(
 			peer,
 			spaces,
 			left: Vec::new(),
+			blobs_follow: false,
 		}),
 		_ => Err(SyncError::protocol("expected the end")),
 	}
@@ -556,6 +520,7 @@ fn respond_with<T: Transport, H: Holder>(
 					peer,
 					spaces,
 					left: Vec::new(),
+					blobs_follow: false,
 				});
 			}
 			_ => return Err(SyncError::protocol("a message out of turn")),

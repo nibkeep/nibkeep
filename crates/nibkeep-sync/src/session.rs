@@ -447,6 +447,10 @@ pub struct Synced {
 	/// For each space whose sync left blobs to `nibkeep/blob/1`, as [`initiate_apart`] does,
 	/// the sealed blobs that the responder asked for there, in order; empty otherwise.
 	pub left: Vec<(SpaceId, Vec<Hash>)>,
+	/// Whether the sync left blobs to move through `nibkeep/blob/1`, with which the
+	/// initiator connects once it ended ([`crate::initiate_blobs`]): as the initiator said
+	/// with an empty ask in a space.
+	pub blobs_follow: bool,
 }
 
 /// Syncs with the replica at the other end of `transport`, as the side that connected.
@@ -614,28 +618,35 @@ fn initiate_with<T: Transport, H: Holder>(
 	}
 	let mut spaces = Vec::new();
 	let mut left = Vec::new();
+	let mut blobs_follow = false;
 	for space in agreed {
-		let (synced, asked) = sync_space(transport, holder, (space, &peer), apart)?;
+		let (synced, asked, follows) = sync_space(transport, holder, (space, &peer), apart)?;
 		spaces.push(synced);
 		if !asked.is_empty() {
 			left.push((space, asked));
 		}
+		blobs_follow |= follows;
 	}
 	SyncMessage::Done.send(transport)?;
 	match SyncMessage::receive(transport)? {
-		SyncMessage::Done => Ok(Synced { peer, spaces, left }),
+		SyncMessage::Done => Ok(Synced {
+			peer,
+			spaces,
+			left,
+			blobs_follow,
+		}),
 		_ => Err(SyncError::protocol("expected the end")),
 	}
 }
 
 /// Syncs one space as the initiator; `apart`, leaving the sealed blobs to `nibkeep/blob/1`,
-/// with those that the responder asked for, which it returns.
+/// with those that the responder asked for, which it returns, and whether any are to move.
 fn sync_space<T: Transport, H: Holder>(
 	transport: &mut T,
 	holder: &mut H,
 	(space, peer): (SpaceId, &ShortKey),
 	apart: bool,
-) -> Result<(SpaceSynced, Vec<Hash>), SyncError> {
+) -> Result<(SpaceSynced, Vec<Hash>, bool), SyncError> {
 	holder.prepare(space).map_err(SyncError::holder)?;
 	let mut reconciling = Reconciling::new(holder.holdings(space).map_err(SyncError::holder)?)?;
 	SyncMessage::Reconcile(space, reconciling.initiate()?).send(transport)?;
@@ -701,6 +712,20 @@ fn sync_space<T: Transport, H: Holder>(
 			break;
 		}
 	}
+	// Apart, an empty ask tells the responder that blobs of the space move through blob/1,
+	// which this side connects with once the sync has ended.
+	let follows = apart && blobs_to_move(holder, (space, peer), &left)?;
+	if follows {
+		holder.pause().map_err(SyncError::holder)?;
+		SyncMessage::Asked(space, Vec::new()).send(transport)?;
+		receive_until_sent(
+			transport,
+			holder,
+			(space, peer),
+			&BTreeSet::new(),
+			&mut synced.received,
+		)?;
+	}
 	// Last, the responder proves the blobs that this side asks it to, as this side is about
 	// to remove its own copies.
 	let mut challenges = holder.challenges(space, peer).map_err(SyncError::holder)?;
@@ -719,7 +744,33 @@ fn sync_space<T: Transport, H: Holder>(
 			.map_err(SyncError::holder)?;
 	}
 	holder.finish_space(space).map_err(SyncError::holder)?;
-	Ok((synced, left))
+	Ok((synced, left, follows))
+}
+
+/// Whether any sealed blob of a space is to move through `nibkeep/blob/1` after a sync that
+/// left them apart: one that the responder asked for, `asked`, that this side holds and
+/// gives it, or one that this side keeps and lacks of those that the responder holds.
+fn blobs_to_move<H: Holder>(
+	holder: &mut H,
+	(space, peer): (SpaceId, &ShortKey),
+	asked: &[Hash],
+) -> Result<bool, SyncError> {
+	if !asked.is_empty() && holder.sends_blobs(space, peer).map_err(SyncError::holder)? {
+		for sealed in asked {
+			if holder
+				.blob(space, sealed)
+				.map_err(SyncError::holder)?
+				.is_some()
+			{
+				return Ok(true);
+			}
+		}
+	}
+	holder.pause().map_err(SyncError::holder)?;
+	Ok(!holder
+		.wanted_blobs(space, peer, &BTreeSet::new(), 1)
+		.map_err(SyncError::holder)?
+		.is_empty())
 }
 
 /// Asks, as the initiator, for the sealed blobs of a space that it keeps and lacks, and takes
@@ -873,6 +924,7 @@ fn respond_with<T: Transport, H: Holder>(
 		peer,
 		spaces: Vec::new(),
 		left: Vec::new(),
+		blobs_follow: false,
 	};
 	let mut current: Option<Current> = None;
 	let mut started: BTreeSet<SpaceId> = BTreeSet::new();
@@ -913,6 +965,9 @@ fn respond_with<T: Transport, H: Holder>(
 					space,
 					"blobs asked for of a space out of turn",
 				)?;
+				// An initiator that leaves the blobs to blob/1 says so with an empty ask, and
+				// connects with it once the sync has ended.
+				synced.blobs_follow |= wanted.is_empty();
 				answer_asked(transport, holder, (now, &peer), &wanted)?;
 			}
 			SyncMessage::YourAsks(space) => {

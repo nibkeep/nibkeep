@@ -33,7 +33,7 @@ Only the initiator asks: it sends reads, offers and done, and the responder answ
 
 ## 2. Reading
 
-The initiator sends `[2, space, reads]`. The responder answers each read in its order: `[3, sealed hash, size]`, then the bytes from `offset`, `length` of them or all to the end, in messages `[7, bytes]` of at most 1 MiB each, in order. It sends no bytes where the offset is at the blob's end or past it, or `length` is 0. It answers `[3, sealed hash, null]` for a blob that it does not give: one that it does not hold, for which it holds no wrapped key in the space, that it is removing ([Storage policies](policies.md#7-removing-copies)), or that it holds only as a damaged copy aside ([Storage](storage.md#3-blobs)). After the last read it sends `[4, space]`.
+The initiator sends `[2, space, reads]`. The responder answers each read in its order: `[3, sealed hash, size]`, then the bytes from `offset`, `length` of them or all to the end, in messages `[7, bytes]` of at most 1 MiB each, in order. It sends no bytes where the offset is at the blob's end or past it, or `length` is 0. It answers `[3, sealed hash, null]` for a blob that it does not give: one that it does not hold, for which it holds no wrapped key in the space, or that it holds only as a damaged copy aside ([Storage](storage.md#3-blobs)). After the last read it sends `[4, space]`.
 
 A blob's bytes are those of its file, whose BLAKE3 hash is its sealed hash ([Storage](storage.md#3-blobs)). A reader checks them only once it holds them all (section 4).
 

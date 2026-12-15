@@ -2272,6 +2272,15 @@ impl StoredLog {
 		crate::parts::part_len(self.blobs.replica(), sealed)
 	}
 
+	/// Whether a program writes the part of a sealed blob now, as it receives the blob.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the blob lock or the part cannot be opened.
+	pub fn sealed_part_in_use(&self, sealed: &Hash) -> Result<bool, StoreError> {
+		Ok(crate::parts::part_in_use(self.blobs.replica(), sealed)?)
+	}
+
 	/// Receives the bytes of a sealed blob of `size` bytes from byte `offset` to its end,
 	/// from another replica through `nibkeep/blob/1`, and writes them after the part of it
 	/// that the replica holds, as they come, or from the start if `offset` is 0

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -530,6 +530,9 @@ pub struct Syncing<'a> {
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
 	received: BTreeSet<SpaceId>,
+	/// The sealed blobs offered through `nibkeep/blob/1` that it took, whose room on the
+	/// disk it counted as it took them.
+	room_taken: BTreeSet<Hash>,
 }
 
 /// A batch of what a sync receives of a space, saved together ([technical design: saving in
@@ -621,6 +624,7 @@ impl<'a> Syncing<'a> {
 			records: None,
 			removals: None,
 			received: BTreeSet::new(),
+			room_taken: BTreeSet::new(),
 		}
 	}
 
@@ -1412,6 +1416,106 @@ impl Holder for Syncing<'_> {
 		let now = (self.now)();
 		let stored = &mut self.space(space)?.stored;
 		let kept = stored.receive_sealed_blob(sealed, size, bytes)?;
+		if kept {
+			self.received_checks.push((space, sealed, now));
+		}
+		Ok(kept)
+	}
+
+	fn blob_from(
+		&self,
+		space: SpaceId,
+		sealed: &Hash,
+		offset: u64,
+	) -> Result<Option<(u64, nibkeep_sync::BlobBytes<'_>)>, NodeError> {
+		let Some((size, mut file)) = self.library.space(space)?.stored.open_sealed_blob(sealed)?
+		else {
+			return Ok(None);
+		};
+		file.seek(SeekFrom::Start(offset.min(size)))
+			.map_err(StoreError::from)?;
+		let file: Box<dyn Read + '_> = Box::new(file);
+		Ok(Some((size, file)))
+	}
+
+	fn part(&self, space: SpaceId, sealed: &Hash) -> Result<u64, NodeError> {
+		Ok(self.library.space(space)?.stored.sealed_part_len(sealed))
+	}
+
+	fn takes_blobs(
+		&mut self,
+		space: SpaceId,
+		peer: &ShortKey,
+		offers: &[(Hash, u64)],
+	) -> Result<Vec<Option<u64>>, NodeError> {
+		let mut offsets = vec![None; offers.len()];
+		// A revoked replica gives no blobs, as in a sync.
+		if self.ended(space, peer)?.is_some_and(|ended| ended.revoked) {
+			return Ok(offsets);
+		}
+		// Only what this replica would ask for in a sync, so that another cannot fill its
+		// disk: of what is offered, as the other holds that.
+		let offered: BTreeSet<Hash> = offers.iter().map(|(sealed, _)| *sealed).collect();
+		let wanted: BTreeSet<Hash> = self
+			.wanted_among(
+				space,
+				&|sealed| offered.contains(sealed),
+				&BTreeSet::new(),
+				usize::MAX,
+			)?
+			.into_iter()
+			.collect();
+		for (&(sealed, size), offset) in offers.iter().zip(offsets.iter_mut()) {
+			if !wanted.contains(&sealed) || self.room_taken.contains(&sealed) {
+				continue;
+			}
+			let stored = &self.library.space(space)?.stored;
+			// None whose part another connection writes.
+			if stored.sealed_part_in_use(&sealed)? {
+				continue;
+			}
+			let part = Some(stored.sealed_part_len(&sealed)).filter(|part| *part <= size);
+			let part = part.unwrap_or(0);
+			if !self.has_room(size - part)? {
+				self.refused += 1;
+				continue;
+			}
+			self.room_taken.insert(sealed);
+			*offset = Some(part);
+		}
+		Ok(offsets)
+	}
+
+	fn receive_blob_from(
+		&mut self,
+		space: SpaceId,
+		sealed: Hash,
+		(size, offset): (u64, u64),
+		bytes: &mut dyn Read,
+	) -> Result<bool, NodeError> {
+		// A blob takes long to come, and is written apart from the log.
+		self.end_batch()?;
+		let taken = self.room_taken.remove(&sealed);
+		if self
+			.space(space)?
+			.stored
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.is_empty()
+		{
+			return Ok(false);
+		}
+		// The room for a blob that it took when it was offered was counted then.
+		if !taken && !self.has_room(size.saturating_sub(offset))? {
+			let stored = &self.space(space)?.stored;
+			if stored.open_sealed_blob(&sealed)?.is_none() {
+				self.refused += 1;
+			}
+			return Ok(false);
+		}
+		let now = (self.now)();
+		let stored = &mut self.space(space)?.stored;
+		let kept = stored.receive_sealed_blob_from(sealed, (size, offset), bytes)?;
 		if kept {
 			self.received_checks.push((space, sealed, now));
 		}

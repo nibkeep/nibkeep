@@ -137,6 +137,15 @@ pub struct Options {
 	pub direct: bool,
 }
 
+/// The protocols that an endpoint speaks; `blobs`, with `nibkeep/blob/1`.
+fn alpns(blobs: bool) -> Vec<Vec<u8>> {
+	let mut alpns = vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()];
+	if blobs {
+		alpns.push(BLOB.to_vec());
+	}
+	alpns
+}
+
 impl Options {
 	/// On the home network, at the default port, taking connections.
 	pub const HOME: Self = Self {
@@ -435,12 +444,7 @@ impl Network {
 				let builder = Endpoint::builder(presets::Minimal)
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
-					.alpns(vec![
-						PAIR.to_vec(),
-						SYNC.to_vec(),
-						INVITE.to_vec(),
-						BLOB.to_vec(),
-					])
+					.alpns(alpns(true))
 					.address_lookup(known.clone())
 					.transport_config(one_stream())
 					.relay_mode(RelayMode::Custom(RelayMap::empty()))
@@ -634,6 +638,14 @@ impl Network {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.insert(peer, announced.map(str::to_owned));
+	}
+
+	/// Stops speaking `nibkeep/blob/1`, as an endpoint of an older version, so that a peer
+	/// that connects with it is refused: for tests that show that peers then sync with the
+	/// blobs in the sync. Never in a build that people use.
+	#[cfg(feature = "testing")]
+	pub fn speak_no_blobs(&self) {
+		self.endpoint.set_alpns(alpns(false));
 	}
 
 	/// This endpoint's ID: the public half of its key.

@@ -1814,7 +1814,8 @@ impl State {
 	/// spare. If it does, the files that the sync takes, until it ends; if not, what to tell
 	/// the other side, and why.
 	fn admit(&mut self, connection: &Connection) -> Result<FilesTaken, (Reason, NodeError)> {
-		if connection.protocol() != Protocol::Sync {
+		// A sync, or the blobs that a sync left apart, which counts as one.
+		if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
 		}
 		let endpoint = connection.peer();
