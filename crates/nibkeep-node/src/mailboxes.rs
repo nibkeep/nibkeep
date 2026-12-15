@@ -27,7 +27,8 @@ use crate::{Library, NodeError, Relay};
 /// mailbox in step; as another replica, the orders that it objected to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailboxUpkeep {
-	/// Whether the mailbox answered this replica as an owner device.
+	/// Whether this replica kept the mailbox in step, as an owner device: of a mailbox of its
+	/// user's own, which answered it as one.
 	pub owner: bool,
 	/// Whether it set the owner devices.
 	pub owners: bool,
@@ -248,7 +249,9 @@ fn sync_connected(
 	let mut session = hello(library, connection, used.mailbox, now)?;
 	let welcome = session.welcome().clone();
 	let state = session.state()?;
-	with.upkeep.owner = welcome.owner;
+	// Only a mailbox of the user's own, which the personal space names, is kept in step: a
+	// relay may answer as to an owner device for any, as one that another admin named.
+	with.upkeep.owner = welcome.owner && used.own;
 	// The spaces that it holds, as a peer sync offers them: those that list it, and those
 	// that it waits to be listed in, whose listing it can only learn so; not one that
 	// revoked it or that its member left.
@@ -267,7 +270,7 @@ fn sync_connected(
 	// names the mailbox, or of its own listing, before another device tells it.
 	let mut logs: BTreeSet<SpaceId> = used.logs.iter().copied().collect();
 	logs.extend(welcome.logs.iter().filter(|log| held.contains(log)));
-	if welcome.owner {
+	if with.upkeep.owner {
 		keep_in_step(
 			library,
 			&mut session,
@@ -534,8 +537,9 @@ pub enum MailboxAsk {
 ///
 /// # Errors
 ///
-/// Returns [`NodeError::OwnersOnly`] if the mailbox does not answer this replica as an owner
-/// device, [`NodeError::NotReached`] if the relay was not reached, and an error if the
+/// Returns [`NodeError::OwnersOnly`] if the mailbox is not the person's own, as the personal
+/// space names it, or does not answer this replica as an owner device,
+/// [`NodeError::NotReached`] if the relay was not reached, and an error if the
 /// mailbox refuses or breaks the protocol.
 pub fn ask_mailbox(
 	library: &mut Library,
@@ -544,6 +548,9 @@ pub fn ask_mailbox(
 	ask: &MailboxAsk,
 	now: &dyn Fn() -> u64,
 ) -> Result<Vec<u64>, NodeError> {
+	if !mailbox.own {
+		return Err(NodeError::OwnersOnly("tell the mailbox what to do"));
+	}
 	with_session(library, network, mailbox, now, |_, mut session| {
 		if !session.welcome().owner {
 			return Err(NodeError::OwnersOnly("tell the mailbox what to do"));

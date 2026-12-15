@@ -38,7 +38,7 @@ Only an admin of a space may, and a space names two mailboxes at most. `--keep` 
 
 A mailbox that another member put in a space you share is used the same way. `nib mailbox list` says that another person chose it.
 
-`nib mailbox remove Household` takes the space out again. Your devices then stop syncing it there, and the mailbox destroys what it holds of it after its wait (below).
+`nib mailbox remove Household` takes the space out again. Your devices then stop syncing it there, and the mailbox destroys what it holds of it after its wait (below). Your personal space goes out last, as it is what shows your devices that the mailbox is yours: while another space is in it, `nib mailbox remove` refuses to take the personal space out.
 
 ## See how it stands
 

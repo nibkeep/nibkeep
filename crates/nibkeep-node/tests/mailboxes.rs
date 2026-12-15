@@ -812,6 +812,99 @@ fn a_retraction_on_ones_own_record_takes_no_mailbox_away() {
 }
 
 #[test]
+fn the_personal_space_says_where_a_mailbox_of_ones_own_is_and_that_it_is() {
+	let mut rng = TestRng::new("whose mailbox");
+	let mut ada = user_library("Ada", "laptop", &mut rng);
+	let mut bo = user_library("Bo", "laptop", &mut rng);
+	let space = ada.create_space("Trip", now(), &mut rng).expect("makes");
+	invite_member(&mut ada, (space, MemberRole::Admin), &mut bo, now() + 1_000);
+	// Bo, an admin, names Ada's mailbox in the space, with an address of no relay, before
+	// Ada names it in her personal space.
+	let relay = TestMailbox::start(&[3; 32]);
+	let (mailbox, link) = mailbox_link(&relay, 3);
+	let wrong = MailboxRecord {
+		relay: link.relay,
+		at: "127.0.0.1:9".parse().expect("an address"),
+		mailbox,
+		owner: ada.user_id(),
+		kept: DEFAULT_KEPT,
+	};
+	bo.name_mailbox(space, &wrong, now() + 2_000, &mut rng)
+		.expect("names");
+	let (first, second) = sync_in_memory(&mut bo, &mut ada, now() + 3_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	let network = ada.network(NetworkOptions::LOCAL).expect("starts");
+	let record = open_mailbox(
+		&mut ada,
+		&network,
+		&link,
+		DEFAULT_KEPT,
+		&|| now() + 4_000,
+		&mut rng,
+	)
+	.expect("opens");
+	drop(network);
+	// Ada's personal space says where it is, whatever an earlier record elsewhere says.
+	let used = the_mailbox(&ada);
+	assert!(used.own);
+	assert_eq!(used.at, record.at);
+	through_mailboxes(&mut ada, now() + 5_000);
+
+	// Bo names in the space a mailbox of his own, on a relay of his, as Ada's; and the relay
+	// answers Ada's device as an owner device, as Bo set it to.
+	let other_relay = TestMailbox::start(&[7; 32]);
+	let (other, other_link) = mailbox_link(&other_relay, 7);
+	let bos = open(&mut bo, &other_link, DEFAULT_KEPT, &mut rng);
+	bo.name_mailbox(
+		space,
+		&MailboxRecord {
+			owner: ada.user_id(),
+			..bos.clone()
+		},
+		now() + 6_000,
+		&mut rng,
+	)
+	.expect("names");
+	let network = bo.network(NetworkOptions::LOCAL).expect("starts");
+	let mut connection = network
+		.connect_mailbox(
+			other_relay.endpoint(),
+			&other_relay.addresses(),
+			Duration::from_secs(10),
+		)
+		.expect("connects");
+	let ada_key = own_key(&ada).id();
+	let bo_key = own_key(&bo).id();
+	let syncing = Syncing::new(&mut bo, &now);
+	let mut session = MailboxSession::hello(&mut connection, &syncing, other).expect("hello");
+	session.set_owners(vec![bo_key, ada_key]).expect("sets");
+	session.end().expect("ends");
+	drop(syncing);
+	connection.close();
+	drop(network);
+	let (first, second) = sync_in_memory(&mut bo, &mut ada, now() + 7_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	// Ada's device uses it for the space, as another's, and keeps nothing in step there.
+	let used = ada.mailboxes_in_use().expect("reads");
+	let bos_used = used
+		.iter()
+		.find(|used| used.mailbox == other)
+		.expect("uses Bo's");
+	assert!(!bos_used.own);
+	assert_eq!(bos_used.logs, vec![space]);
+	let synced = through_mailboxes(&mut ada, now() + 8_000);
+	let with = synced
+		.iter()
+		.find(|with| with.mailbox.mailbox == other)
+		.expect("synced");
+	assert!(!with.upkeep.owner, "{with:?}");
+	assert!(!with.upkeep.owners, "{with:?}");
+	drop((relay, other_relay));
+}
+
+#[test]
 fn a_mailbox_whose_owner_is_no_member_is_not_used() {
 	let Shared {
 		mut ada,
