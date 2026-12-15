@@ -1,7 +1,9 @@
 //! Removing the copies that this replica no longer keeps, once copies on other disks have
 //! proven, right then, that they stand for them ([technical design: the planner]): a pass
-//! plans the removals and the challenges to put to replicas found on the network, the syncs
-//! with those replicas put them, and the copies whose proofs came in time go.
+//! plans the removals and the challenges to put to replicas found on the network or at the
+//! addresses that they state, the syncs with those replicas put them, and the copies whose
+//! proofs came in time go. A disk stands as an archive node's, or as kept away from home,
+//! only once its marks have stood 30 days in this replica's records.
 //!
 //! [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 
@@ -20,7 +22,7 @@ use nibkeep_std::{CONTENT, FILE};
 use nibkeep_sync::Challenge;
 
 use super::Library;
-use super::accounts::{Checked, disk_id};
+use super::accounts::{Checked, DiskMarks, disk_id};
 use super::behind::WaitingMove;
 use super::checking::COUNTS_FOR_MILLIS;
 use super::planner::Keeps;
@@ -36,6 +38,14 @@ const PROOFS_STAND: Duration = Duration::from_secs(480);
 /// How many copies a pass removes at most, so that a device removes a little at a time.
 pub const REMOVALS_AT_ONCE: usize = 1024;
 
+/// How long a disk must have been marked as an archive node's, or as kept away from home,
+/// as this replica's records keep it, before it stands as one for a copy that this replica
+/// removes: 30 days, in milliseconds. So a device that marks itself so stands for no copy
+/// before then ([technical design: the planner]).
+///
+/// [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
+const MARKS_STAND: u64 = 30 * 86_400_000;
+
 /// A copy that a pass is to remove: a sealed blob of a space that this replica holds and no
 /// longer keeps.
 struct Candidate {
@@ -45,8 +55,8 @@ struct Candidate {
 	/// Its size in bytes.
 	size: u64,
 	/// For each disk that may stand for it, the replica there asked to prove its copy, with
-	/// whether the disk is an archive node's.
-	provers: Vec<(Prover, bool)>,
+	/// how the disk stands marked.
+	provers: Vec<(Prover, DiskMarks)>,
 	/// How many of those are to prove their copies, how many of those archive nodes', and
 	/// how many kept away from home.
 	needed: usize,
@@ -82,9 +92,8 @@ pub struct Removals {
 	candidates: Vec<Candidate>,
 	asking: BTreeMap<[u8; 32], Asking>,
 	provers: Vec<Replica>,
-	/// How many copies that it no longer keeps stay for now: no disks found on the network
-	/// can stand for them, their policy needs a copy away from home, or the pass had room for
-	/// no more.
+	/// How many copies that it no longer keeps stay for now: too few disks that the pass
+	/// reaches stand for them as their policy asks, or the pass had room for no more.
 	waiting: usize,
 	/// Whether more copies could be removed than the pass had room for.
 	more: bool,
@@ -94,8 +103,6 @@ pub struct Removals {
 	/// The backups plugged into this computer that may stand for copies, by the key that
 	/// stands for each among the provers, with their folders: this replica reads them itself.
 	backups: BTreeMap<[u8; 32], PathBuf>,
-	/// Of those, the ones kept away from home.
-	away: BTreeSet<[u8; 32]>,
 }
 
 /// A move of this replica's whose leftovers a pass purges once the copies in the new space
@@ -131,7 +138,8 @@ fn needs_of(needs: &BTreeMap<Hash, Needs>, content: &Hash, keeps: &Keeps) -> Nee
 }
 
 impl Removals {
-	/// The replicas to sync with, so that they prove their copies.
+	/// The replicas to sync with, so that they prove their copies: on the network, or at the
+	/// addresses that they state.
 	#[must_use]
 	pub fn provers(&self) -> &[Replica] {
 		&self.provers
@@ -180,10 +188,11 @@ impl Removals {
 	}
 
 	/// Whether enough of the replicas asked for a candidate proved their copies, while their
-	/// proofs stand: as many as it needs, and as many of them archive nodes' as it needs;
-	/// one that proved an original only where `in_place` says that an original counts.
+	/// proofs stand: as many as it needs, and as many of them archive nodes' and away from
+	/// home as it needs; one that proved an original only where `in_place` says that an
+	/// original counts.
 	fn proven(&self, candidate: &Candidate, in_place: bool) -> bool {
-		let proved: Vec<&(Prover, bool)> = candidate
+		let proved: Vec<&(Prover, DiskMarks)> = candidate
 			.provers
 			.iter()
 			.filter(|(prover, _)| in_place || !prover.1)
@@ -196,12 +205,8 @@ impl Removals {
 			})
 			.collect();
 		proved.len() >= candidate.needed
-			&& proved.iter().filter(|(_, archive)| *archive).count() >= candidate.archived
-			&& proved
-				.iter()
-				.filter(|((key, _), _)| self.away.contains(key))
-				.count()
-				>= candidate.away
+			&& proved.iter().filter(|(_, marks)| marks.archive).count() >= candidate.archived
+			&& proved.iter().filter(|(_, marks)| marks.away).count() >= candidate.away
 	}
 
 	/// Whether each of `provers` proved its copy, of a sealed blob of a space or of its
@@ -257,8 +262,8 @@ pub struct Removed {
 	pub copies: usize,
 	/// Their bytes.
 	pub bytes: u64,
-	/// How many copies that this replica no longer keeps stay for now: their copies
-	/// elsewhere were not all found or proven, their policy needs a copy away from home,
+	/// How many copies that this replica no longer keeps stay for now: too few of their
+	/// copies elsewhere were reached and proven, on disks that stand as their policy asks,
 	/// another replica holds them for its own removal, or the pass had room for no more.
 	pub waiting: usize,
 	/// Whether more could be removed than the pass had room for, so that another pass
@@ -273,14 +278,19 @@ pub struct Removed {
 	pub failed: Vec<String>,
 }
 
-/// The replicas found on each disk other than this replica's, in the order of their keys:
+/// The replicas reached on each disk other than this replica's, in the order of their keys:
 /// each with the sealed blobs, and the contents of unchanged originals, that its latest
-/// account lists, and whether the disk is an archive node's.
+/// account lists, and how the disk stands marked.
 type OnDisks = BTreeMap<Hash, Vec<OnDisk>>;
 
-/// What may stand for copies elsewhere: the keys of the replicas found on the network, and
-/// the backups plugged in here.
-type Standing<'a> = (&'a BTreeSet<[u8; 32]>, &'a [BackupHere]);
+/// What may stand for copies of a space elsewhere: the keys of the replicas that a pass
+/// reaches, on the network or at the addresses that they state; the backups plugged in
+/// here; and the space's disks whose marks stand, by their IDs.
+type Standing<'a> = (
+	&'a BTreeSet<[u8; 32]>,
+	&'a [BackupHere],
+	&'a BTreeMap<Hash, DiskMarks>,
+);
 
 /// A backup plugged into this computer, as a pass of removals reads it.
 struct BackupHere {
@@ -306,28 +316,26 @@ fn backup_prover(backup: EntityId) -> [u8; 32] {
 	*hasher.finalize().as_bytes()
 }
 
-/// A replica found on a disk, or a backup plugged in here, as [`OnDisks`] holds it.
+/// A replica reached on a disk, or a backup plugged in here, as [`OnDisks`] holds it.
 struct OnDisk {
 	key: [u8; 32],
 	sealed: Checked,
 	plain: Checked,
-	archive: bool,
-	/// Whether it is kept away from home: only a backup can be, as no replica away is on the
-	/// home network until relays.
-	away: bool,
+	/// How the disk stands marked: a replica's as its marks stand in this replica's records,
+	/// a backup's as its record marks it.
+	marks: DiskMarks,
 }
 
 /// The disks that may stand for a copy of a sealed blob of a content whose policy asks for
 /// `needs`, if enough can, besides `own` copies on this replica's disk: on each, the first
-/// replica found, or backup plugged in here, whose account lists, checked since `since`, an
+/// replica reached, or backup plugged in here, whose account lists, checked since `since`, an
 /// unchanged original of the content, where the policy keeps it in place, or else the sealed
 /// blob. At least one other disk unless `own` copies are enough. Returns each disk's prover,
-/// with whether it is to prove an original and whether the disk is an archive node's, in
-/// the order they are chosen in: those away from home that the policy asks for first, then
-/// the archive nodes' that it asks for, then originals, then archive nodes', then any; and
-/// how many of them are to prove their copies, how many of those archive nodes', and how
-/// many away. `None` if too few disks can: copies away from home only backups plugged in
-/// here stand for, as no replica away is on the home network until relays.
+/// with whether it is to prove an original and how the disk stands marked, in the order
+/// they are chosen in: those away from home that the policy asks for first, then the
+/// archive nodes' that it asks for, then originals, then archive nodes', then any; and how
+/// many of them are to prove their copies, how many of those archive nodes', and how many
+/// away. `None` if too few disks can.
 fn choose_disks(
 	(sealed, content): (&Hash, &Hash),
 	(needs, own): (Needs, usize),
@@ -343,12 +351,24 @@ fn choose_disks(
 		let original = replicas
 			.iter()
 			.find(|replica| in_place && counts(replica.plain.get(content)))
-			.map(|replica| ((replica.key, true), replica.archive, replica.away));
+			.map(|replica| {
+				(
+					(replica.key, true),
+					replica.marks.archive,
+					replica.marks.away,
+				)
+			});
 		if let Some(prover) = original.or_else(|| {
 			replicas
 				.iter()
 				.find(|replica| counts(replica.sealed.get(sealed)))
-				.map(|replica| ((replica.key, false), replica.archive, replica.away))
+				.map(|replica| {
+					(
+						(replica.key, false),
+						replica.marks.archive,
+						replica.marks.away,
+					)
+				})
 		}) {
 			found.push(prover);
 		}
@@ -397,7 +417,7 @@ fn choose_disks(
 	Some(Chosen {
 		provers: chosen
 			.into_iter()
-			.map(|(prover, archive, _)| (prover, archive))
+			.map(|(prover, archive, away)| (prover, DiskMarks { archive, away }))
 			.collect(),
 		needed: total,
 		archived: archived_needed,
@@ -407,7 +427,7 @@ fn choose_disks(
 
 /// The replicas that may stand for a copy, as [`choose_disks`] chooses them.
 struct Chosen {
-	provers: Vec<(Prover, bool)>,
+	provers: Vec<(Prover, DiskMarks)>,
 	needed: usize,
 	archived: usize,
 	away: usize,
@@ -423,7 +443,7 @@ type Put = ([u8; 32], Challenge, [u8; 32]);
 fn challenges_for(
 	(sealed, size, file): (Hash, u64, &mut File),
 	plain: Option<(Hash, &mut BlobReader<File>)>,
-	provers: &[(Prover, bool)],
+	provers: &[(Prover, DiskMarks)],
 	rng: &mut impl CryptoRng,
 ) -> Option<Vec<Put>> {
 	let mut put = Vec::new();
@@ -466,17 +486,19 @@ impl Library {
 	/// Plans a pass of removals, as of `wall_millis`: the sealed blobs that this replica
 	/// holds and no longer keeps, as the planner says, at most [`REMOVALS_AT_ONCE`] of them,
 	/// and for each, other disks whose copies together meet the strictest policy of the files
-	/// that hold or held its content without this replica's, each with a replica on it found
-	/// on the network, whose `found` endpoints say, whose latest account lists a copy checked
-	/// in the last 8 weeks, or a backup plugged into this computer, which this replica reads
-	/// itself and proves at once; the challenges to put to those replicas, with the answers
-	/// that this replica's copies give. A copy whose policy needs a copy away from home waits
-	/// for relays, as no replica away is on the home network, unless a backup kept away is
-	/// plugged in; so does one that another space of the replica keeps a key for, which that
-	/// space may keep. So does one that this replica
-	/// holds for another, as `records` say, which is about to remove its own: asking that one
-	/// to prove its copy would hold it there in turn, and the two would keep each other from
-	/// removing for as long as both try.
+	/// that hold or held its content without this replica's, each with a replica on it whose
+	/// latest account lists a copy checked in the last 8 weeks, found on the network, as its
+	/// `found` endpoint says, or stating addresses where it is reached; or a backup plugged
+	/// into this computer, which this replica reads itself and proves at once; the challenges
+	/// to put to those replicas, with the answers that this replica's copies give.
+	///
+	/// A replica's disk stands as an archive node's, or as kept away from home, as the latest
+	/// accounts of all the replicas on it say, only once they have said so for 30 days, from
+	/// when a pass first found it so: the pass brings `records` up to date first. A copy that
+	/// another space of the replica keeps a key for waits, as that space may keep it. So does
+	/// one that this replica holds for another, as `records` say, which is about to remove its
+	/// own: asking that one to prove its copy would hold it there in turn, and the two would
+	/// keep each other from removing for as long as both try.
 	///
 	/// # Errors
 	///
@@ -491,8 +513,10 @@ impl Library {
 		let plan = self.plan(wall_millis)?;
 		let held = records.holds(wall_millis)?;
 		let mut removals = Removals::default();
-		let found_replicas = self.found_replicas(found)?;
-		let found_keys: BTreeSet<[u8; 32]> = found_replicas.keys().copied().collect();
+		let marks = self.marks_standing(records, plan.keys().copied(), wall_millis)?;
+		let unmarked = BTreeMap::new();
+		let reached = self.reached_replicas(found)?;
+		let reached_keys: BTreeSet<[u8; 32]> = reached.keys().copied().collect();
 		// The backups plugged in here, which this replica reads itself: looked for only if
 		// anything may go.
 		let anything = plan.values().any(|keeps| *keeps != Keeps::All)
@@ -506,11 +530,6 @@ impl Library {
 			.iter()
 			.map(|here| (here.prover, here.folder.clone()))
 			.collect();
-		removals.away = local
-			.iter()
-			.filter(|here| here.away)
-			.map(|here| here.prover)
-			.collect();
 		let mut eligible = Vec::new();
 		let moving = self.contents_moving()?;
 		// A device that waits before purging lets nothing go on another device's word before
@@ -522,9 +541,14 @@ impl Library {
 			let twins = self.twins(space)?;
 			if *keeps != Keeps::All {
 				let waits = waiting.then_some((records, waits.as_slice()));
+				let standing = (
+					&reached_keys,
+					local.as_slice(),
+					marks.get(&space).unwrap_or(&unmarked),
+				);
 				eligible.extend(self.eligible_in(
 					(space, keeps, &twins),
-					((&found_keys, &local), &held, moving.get(&space)),
+					(standing, &held, moving.get(&space)),
 					(wall_millis, waits, &mut unkept_now),
 					&mut removals.waiting,
 				)?);
@@ -565,20 +589,25 @@ impl Library {
 			self.put_challenges(&mut removals, candidate, rng)?;
 		}
 		for waiting in self.moves_waiting_for_copies()? {
-			let found = (&found_keys, local.as_slice());
-			self.plan_move_purge(&mut removals, waiting, found, wall_millis, rng)?;
+			let standing = (
+				&reached_keys,
+				local.as_slice(),
+				marks.get(&waiting.now_in).unwrap_or(&unmarked),
+			);
+			self.plan_move_purge(&mut removals, waiting, standing, wall_millis, rng)?;
 		}
 		removals.provers = removals
 			.asking
 			.keys()
-			.filter_map(|prover| found_replicas.get(prover).cloned())
+			.filter_map(|prover| reached.get(prover).cloned())
 			.collect();
 		Ok(removals)
 	}
 
-	/// The other replicas, neither revoked nor deleted, whose endpoints were `found` on the
-	/// network, by their keys.
-	fn found_replicas(
+	/// The other replicas, neither revoked nor deleted, that a pass reaches, by their keys:
+	/// those whose endpoints were `found` on the network, and those that state addresses
+	/// where they are reached.
+	fn reached_replicas(
 		&self,
 		found: &BTreeSet<[u8; 32]>,
 	) -> Result<BTreeMap<[u8; 32], Replica>, NodeError> {
@@ -593,12 +622,44 @@ impl Library {
 					.as_ref()
 					.map(nibkeep_crypto::VerifyingKey::id),
 				replica.endpoint,
-			) && found.contains(&endpoint)
+			) && (found.contains(&endpoint) || !replica.addresses.is_empty())
 			{
 				replicas.entry(*id.as_bytes()).or_insert(replica);
 			}
 		}
 		Ok(replicas)
+	}
+
+	/// Brings up to date in `records`, as of `wall_millis`, how the other replicas' disks of
+	/// each of `spaces` are marked, as the latest accounts of all the replicas on each say;
+	/// returns, for each space, the disks whose marks have stood [`MARKS_STAND`], each with
+	/// the marks that stand. This replica's own disk is left out.
+	fn marks_standing(
+		&self,
+		records: &Records,
+		spaces: impl Iterator<Item = SpaceId>,
+		wall_millis: u64,
+	) -> Result<BTreeMap<SpaceId, BTreeMap<Hash, DiskMarks>>, NodeError> {
+		let mut marked = BTreeMap::new();
+		for space in spaces {
+			let mut disks = self.marked_disks(space)?;
+			disks.remove(&self.own_disk(space));
+			marked.insert(space, disks);
+		}
+		let stands = |since: Option<u64>| {
+			since.is_some_and(|since| wall_millis.saturating_sub(since) >= MARKS_STAND)
+		};
+		let mut standing: BTreeMap<SpaceId, BTreeMap<Hash, DiskMarks>> = BTreeMap::new();
+		for ((space, disk), since) in records.mark_disks(&marked, wall_millis)? {
+			let marks = DiskMarks {
+				archive: stands(since.archive),
+				away: stands(since.away),
+			};
+			if marks.archive || marks.away {
+				standing.entry(space).or_default().insert(disk, marks);
+			}
+		}
+		Ok(standing)
 	}
 
 	/// The copies of a space that this replica could remove now, those it no longer keeps
@@ -607,7 +668,7 @@ impl Library {
 	fn eligible_in(
 		&self,
 		(space, keeps, twins): (SpaceId, &Keeps, &[(Hash, Hash, Hash)]),
-		((found, local), held, moving): (Standing<'_>, &BTreeSet<Hash>, Option<&BTreeSet<Hash>>),
+		(standing, held, moving): (Standing<'_>, &BTreeSet<Hash>, Option<&BTreeSet<Hash>>),
 		(wall_millis, waits, unkept_now): (u64, DeviceWaits<'_>, &mut BTreeSet<Hash>),
 		waiting: &mut usize,
 	) -> Result<Vec<Candidate>, NodeError> {
@@ -645,7 +706,7 @@ impl Library {
 				.get(content)
 				.is_some_and(|needs| needs.kept == Kept::InPlace)
 		});
-		let disks = self.disks_of(space, (found, local), in_place)?;
+		let disks = self.disks_of(space, standing, in_place)?;
 		// A device that drops the space counts none of its originals, which stay its person's
 		// files, no longer counted, once the space is gone.
 		let originals = if in_place && *keeps != Keeps::Nothing {
@@ -903,25 +964,24 @@ impl Library {
 		Ok(moving)
 	}
 
-	/// The replicas found on each disk of a space other than this replica's, whose `found`
-	/// keys say, with what their latest accounts list there.
+	/// The replicas reached on each disk of a space other than this replica's, whose keys
+	/// `standing` gives, with what their latest accounts list there, and the backups plugged
+	/// in here that hold the space; each disk marked as its marks stand.
 	fn disks_of(
 		&self,
 		space: SpaceId,
-		(found, local): (&BTreeSet<[u8; 32]>, &[BackupHere]),
+		(reached, local, marks): Standing<'_>,
 		originals: bool,
 	) -> Result<OnDisks, NodeError> {
-		let archive = self.archive_disks(space)?;
 		let own_disk = self.own_disk(space);
 		let mut disks = OnDisks::new();
-		for (key, listed) in self.listed_by(space, found, originals)? {
+		for (key, listed) in self.listed_by(space, reached, originals)? {
 			if listed.disk != own_disk {
 				disks.entry(listed.disk).or_default().push(OnDisk {
 					key,
 					sealed: listed.sealed,
 					plain: listed.plain,
-					archive: archive.get(&listed.disk).copied().unwrap_or(false),
-					away: false,
+					marks: marks.get(&listed.disk).copied().unwrap_or_default(),
 				});
 			}
 		}
@@ -938,19 +998,22 @@ impl Library {
 					key: here.prover,
 					sealed: here.sealed.clone(),
 					plain: Checked::new(),
-					archive: true,
-					away: here.away,
+					marks: DiskMarks {
+						archive: true,
+						away: here.away,
+					},
 				});
 			}
 		}
 		// A disk is an archive node's, or away from home, only if all on it are, as counting
 		// says.
 		for on_disk in disks.values_mut() {
-			let archive = on_disk.iter().all(|each| each.archive);
-			let away = on_disk.iter().all(|each| each.away);
+			let marks = DiskMarks {
+				archive: on_disk.iter().all(|each| each.marks.archive),
+				away: on_disk.iter().all(|each| each.marks.away),
+			};
 			for each in on_disk.iter_mut() {
-				each.archive = archive;
-				each.away = away;
+				each.marks = marks;
 			}
 		}
 		Ok(disks)
@@ -995,25 +1058,26 @@ impl Library {
 	}
 
 	/// Adds to a pass a move of this replica's whose leftovers hold content: for each
-	/// content, the sealed copy in the new space that this replica holds, and replicas on
-	/// other disks found on the network whose accounts there list it, as many as make, with
-	/// this replica's disk, the copies that the new entity's policy asks for, archive nodes'
-	/// among them only once the new space has an archive node, and none away from home until
-	/// relays; with challenges for them. A move with a content that this replica holds no
-	/// sealed copy of in the new space, or that too few disks hold, waits.
+	/// content, the sealed copy in the new space that this replica holds, and replicas that
+	/// the pass reaches on other disks, whose keys `standing` gives, whose accounts there list
+	/// it, as many as make, with this replica's disk, the copies that the new entity's policy
+	/// asks for, archive nodes' among them only once this replica's device is one or a disk of
+	/// the new space stands as one, and none away from home; with challenges for them. A move
+	/// with a content that this replica holds no sealed copy of in the new space, or that too
+	/// few disks hold, waits.
 	fn plan_move_purge(
 		&self,
 		removals: &mut Removals,
 		waiting: WaitingMove,
-		(found, local): (&BTreeSet<[u8; 32]>, &[BackupHere]),
+		standing: Standing<'_>,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		let new_space = waiting.now_in;
 		let needs = self.needs_of_contents(new_space)?;
-		let archive_counts = self.has_archive_node(new_space)?;
 		let own_archive = self.device_marks(self.info.device)?.role == DeviceRole::Archive;
-		let disks = self.disks_of(new_space, (found, local), false)?;
+		let archive_counts = own_archive || standing.2.values().any(|marks| marks.archive);
+		let disks = self.disks_of(new_space, standing, false)?;
 		let since = wall_millis.saturating_sub(COUNTS_FOR_MILLIS);
 		let stored = &self.space(new_space)?.stored;
 		let log = stored.log();
@@ -1054,7 +1118,7 @@ impl Library {
 				return Ok(());
 			};
 			// Those chosen alone, as each must prove: the others make up for none.
-			let provers: Vec<(Prover, bool)> =
+			let provers: Vec<(Prover, DiskMarks)> =
 				chosen.provers.into_iter().take(chosen.needed).collect();
 			let Some(challenges) = challenges_for((sealed, size, &mut file), None, &provers, rng)
 			else {

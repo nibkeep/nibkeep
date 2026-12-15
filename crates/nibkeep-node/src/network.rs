@@ -1464,11 +1464,14 @@ pub struct RemovalPass {
 /// Removes, a little at a time, the copies that this replica no longer keeps, once other
 /// disks have proven theirs ([technical design: the planner]): plans a pass
 /// ([`Library::plan_removals`]) among the replicas whose endpoints were `found` on the
-/// network, syncs with each that is to prove its copies, one after the other, putting the
-/// challenges to it, and removes the copies whose proofs came in time
-/// ([`Library::remove_proven`]), marked in `records` while they go; then purges the
-/// thumbnails that it made twice ([`Library::purge_thumbnails_made_twice`]). First, it
-/// destroys what purges destroyed whose wait has ended ([`Library::destroy_due`]).
+/// network and those that state addresses, syncs with each that is to prove its copies, one
+/// after the other, on the network or at its addresses, putting the challenges to it, and
+/// removes the copies whose proofs came in time ([`Library::remove_proven`]), marked in
+/// `records` while they go; then purges the thumbnails that it made twice
+/// ([`Library::purge_thumbnails_made_twice`]). A replica not found whose endpoint is among
+/// those `unreached` at their addresses at the last try is not connected to, and proves
+/// nothing in this pass. First, it destroys what purges destroyed whose wait has ended
+/// ([`Library::destroy_due`]).
 ///
 /// [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 ///
@@ -1481,7 +1484,7 @@ pub fn remove_unkept(
 	library: &mut Library,
 	network: &Network,
 	records: &Records,
-	found: &BTreeSet<[u8; 32]>,
+	(found, unreached): (&BTreeSet<[u8; 32]>, &BTreeSet<[u8; 32]>),
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<RemovalPass, NodeError> {
@@ -1489,7 +1492,18 @@ pub fn remove_unkept(
 	let destroyed = library.destroy_due(now());
 	let mut removals = library.plan_removals(records, found, now(), rng)?;
 	let mut synced = Vec::new();
+	// One not found that was not reached at its addresses at the last try is left to the
+	// holder's syncs, which try there again, so that a device away and off does not hold
+	// every pass up.
+	let left = |replica: &Replica| {
+		replica
+			.endpoint
+			.is_some_and(|endpoint| !found.contains(&endpoint) && unreached.contains(&endpoint))
+	};
 	for replica in removals.provers().to_vec() {
+		if left(&replica) {
+			continue;
+		}
 		synced.push(sync_one(
 			library,
 			network,

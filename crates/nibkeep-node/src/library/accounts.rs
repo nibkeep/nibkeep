@@ -77,6 +77,13 @@ pub struct Disk {
 	pub backups: Vec<DiskBackup>,
 }
 
+/// How a disk is marked: as an archive node's, and as kept away from home.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiskMarks {
+	pub(crate) archive: bool,
+	pub(crate) away: bool,
+}
+
 /// A backup on a disk ([technical design: backups]).
 ///
 /// [technical design: backups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#910-backups
@@ -1117,10 +1124,13 @@ impl Library {
 			.map(|account| account.blobs.iter().map(|(sealed, _)| *sealed).collect()))
 	}
 
-	/// Whether each disk of the space's other replicas is an archive node's, by its ID, as the
-	/// heads of their latest accounts say: only if every replica on it says that its device is
-	/// one.
-	pub(crate) fn archive_disks(&self, space: SpaceId) -> Result<BTreeMap<Hash, bool>, NodeError> {
+	/// How each disk of the space's other replicas that count there is marked, by its ID, as
+	/// the heads of their latest accounts say: as an archive node's, or as kept away from
+	/// home, only if every replica on it says that its device is.
+	pub(crate) fn marked_disks(
+		&self,
+		space: SpaceId,
+	) -> Result<BTreeMap<Hash, DiskMarks>, NodeError> {
 		let head = PageKind::Head.number();
 		let mut disks = BTreeMap::new();
 		for account in self
@@ -1128,8 +1138,12 @@ impl Library {
 			.into_values()
 		{
 			if let Some((head, _)) = account.head {
-				let archive = disks.entry(head.disk).or_insert(true);
-				*archive &= head.role == DeviceRole::Archive;
+				let marks = disks.entry(head.disk).or_insert(DiskMarks {
+					archive: true,
+					away: true,
+				});
+				marks.archive &= head.role == DeviceRole::Archive;
+				marks.away &= head.away;
 			}
 		}
 		Ok(disks)

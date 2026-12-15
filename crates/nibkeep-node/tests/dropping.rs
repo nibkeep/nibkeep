@@ -39,7 +39,8 @@ const LAPTOP: usize = 2;
 
 /// Ada's NAS, an archive node, her desk and her laptop, each on a disk of its own, which all
 /// hold Project, which the laptop made with a file, `plan.bin`, that every device holds; and
-/// their accounts say so.
+/// their accounts say so. The NAS has been an archive node for 30 days as the desk and the
+/// laptop see it, so that its disk stands as one for their removals.
 struct Ada {
 	devices: Devices,
 	project: SpaceId,
@@ -65,6 +66,7 @@ impl Ada {
 		// The desk takes Project through the NAS, and then the plan.
 		ada.sync_all();
 		ada.sync_all();
+		ada.devices.marks_stand(&[DESK, LAPTOP]);
 		for device in [NAS, DESK, LAPTOP] {
 			assert!(ada.holds(device), "device {device} holds Project");
 			assert!(

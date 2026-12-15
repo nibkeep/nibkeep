@@ -14,6 +14,10 @@ use nibkeep_testkit::TestRng;
 
 use super::{now, pair_named, sync_in_memory, sync_in_memory_proving};
 
+/// How long the marks of a disk, as an archive node's or as kept away from home, must have
+/// stood in a replica's records before its removals count them, in milliseconds: 30 days.
+pub(crate) const MARKS_STAND: u64 = 30 * 86_400_000;
+
 /// Says that a folder is on the disk named `disk`.
 pub(crate) fn on_disk(folder: &Path, disk: &str) {
 	declare_drive(
@@ -150,6 +154,16 @@ impl Devices {
 
 	/// Marks the device that library `marked` is on, from that library.
 	pub(crate) fn mark(&mut self, marked: usize, role: DeviceRole, keeps: Option<u64>) {
+		self.set_marks(marked, role, false, keeps);
+	}
+
+	/// Marks the device that library `marked` is on as kept away from home, from that
+	/// library.
+	pub(crate) fn mark_away(&mut self, marked: usize, role: DeviceRole) {
+		self.set_marks(marked, role, true, None);
+	}
+
+	fn set_marks(&mut self, marked: usize, role: DeviceRole, away: bool, keeps: Option<u64>) {
 		let device = self.device_of(marked);
 		let at = self.tick();
 		self.libraries[marked]
@@ -157,7 +171,7 @@ impl Devices {
 				device,
 				DeviceMarks {
 					role,
-					away: false,
+					away,
 					keeps,
 					waits: None,
 				},
@@ -217,13 +231,23 @@ impl Devices {
 
 	/// Plans a pass of removals on `device`, with every other device found.
 	pub(crate) fn plan_removals(&mut self, device: usize) -> Removals {
-		let at = self.tick();
 		let found = self.others_found(device);
+		self.plan_removals_finding(device, &found)
+	}
+
+	/// Plans a pass of removals on `device`, with the devices whose endpoints are `found` on
+	/// the network.
+	pub(crate) fn plan_removals_finding(
+		&mut self,
+		device: usize,
+		found: &BTreeSet<[u8; 32]>,
+	) -> Removals {
+		let at = self.tick();
 		let records = self.libraries[device]
 			.sync_records(TestRng::new(&format!("records of {device} at {at}")))
 			.expect("opens");
 		self.libraries[device]
-			.plan_removals(&records, &found, at, &mut self.rng)
+			.plan_removals(&records, found, at, &mut self.rng)
 			.expect("plans")
 	}
 
@@ -267,6 +291,25 @@ impl Devices {
 		let mut removals = self.plan_removals(device);
 		self.prove(device, &mut removals);
 		self.remove_proven(device, &removals)
+	}
+
+	/// Runs a pass of removals on `device`, as [`Devices::remove`] does, with the devices
+	/// whose endpoints are `found` on the network: it reaches the others at the addresses
+	/// that they state.
+	pub(crate) fn remove_finding(&mut self, device: usize, found: &BTreeSet<[u8; 32]>) -> Removed {
+		let mut removals = self.plan_removals_finding(device, found);
+		self.prove(device, &mut removals);
+		self.remove_proven(device, &removals)
+	}
+
+	/// Has each of `devices` run a pass of removals, in which it finds how the others' disks
+	/// are marked, and moves the clock on by [`MARKS_STAND`], so that those marks count for
+	/// their removals from then on.
+	pub(crate) fn marks_stand(&mut self, devices: &[usize]) {
+		for device in devices {
+			self.plan_removals(*device);
+		}
+		self.advance(MARKS_STAND);
 	}
 
 	/// The sealed blobs that `device` holds for others now, as it proved them.
