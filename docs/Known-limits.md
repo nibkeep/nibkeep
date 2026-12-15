@@ -272,7 +272,10 @@ Relays, in phase 8, let devices that never meet on one network sync. A device st
 - **A relay's certificate from Let's Encrypt needs its HTTPS port to be 443 on the Internet,** where Let's Encrypt checks the name by TLS-ALPN-01. *Mitigation:* a certificate from files, which another tool gets by DNS-01; DNS-01 in the relay.
 - **The MCP server of an AI agent connects to devices at their addresses only when the agent asks it to sync, and as it ends,** not in the syncs before its tools, which may not hold a tool up. *Mitigation:* those syncs on a thread of their own.
 - **A move's leftovers that hold content wait for as many copies in the new space as its policy counts,** without asking for archive nodes' copies until the new space has one, or for one away from home.
-- **A copy whose policy needs one away from home is never removed,** so a device keeps such files above its size.
+- **A disk stands as an archive node's, or as away from home, for a copy that a device removes only 30 days after that device first saw every replica on it say so,** so a device keeps such files above its size meanwhile, a new archive node included, and every device starts the 30 days again once it runs this version. Accepted: it keeps a device that claims so from letting others remove their copies at once.
+- **A blob is checked only once it has come whole:** a replica that sends wrong bytes costs the receiver the whole transfer, which then starts again from its first byte, from whichever replica it comes. *Mitigation:* BLAKE3's tree, which checks each chunk as it comes, once blobs record the tree's hashes.
+- **A video does not play before its file has come whole,** though `nibkeep/blob/1` reads a part of a blob. *Mitigation:* reads of parts as the video plays, checked by BLAKE3's tree.
+- **An opened file that does not come within the wait of `nib file checkout` is not checked out,** though it keeps coming while the sync role's holder keeps the connection, and the next try goes on from where it stopped. *Mitigation:* the apps show how much has come.
 
 ### Recovery codes
 

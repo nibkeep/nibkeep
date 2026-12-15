@@ -1,6 +1,8 @@
 # Storage
 
-- **Version:** 2
+- **Version:** 3
+
+Version 3 adds the folder `partial/`, the parts of sealed blobs that a transfer through `nibkeep/blob/1` left when it stopped (section 3). Engines of version 2 read and write what version 3 stores, and leave the folder as it is.
 
 Version 2 adds the mark `damage` in a space's folder, which says that a program found the space's log file or state file damaged, for one that has the space alone to repair it (section 2). Engines of version 1 read and write what version 2 stores, and leave the mark as it is, so a replica's stored files stay at version 1 (section 1.6).
 
@@ -31,6 +33,7 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `blobs/` | The sealed blobs the replica holds, one file each, shared by its spaces ([section 3](#3-blobs)) |
 | `blobs.lock` | Empty; locked to delete a sealed blob, to save a received wrapped key for one, to take up one that another space holds, and to move one aside after a check ([section 3](#3-blobs)) |
 | `damaged/` | Sealed blobs that checks found damaged, moved aside until an intact copy takes their place ([section 3](#3-blobs)) |
+| `partial/` | Parts of sealed blobs that the replica is receiving, until they are whole ([section 3](#3-blobs)) |
 | `kept/` | On a device that waits before purging, sealed blobs whose keys a purge destroyed, kept apart until the wait ends ([section 3](#3-blobs)) |
 | `spaces/` | The spaces |
 
@@ -338,6 +341,8 @@ The replica's spaces share the directory: it keeps one sealed copy of a content 
 **Writing.** A space writes a sealed blob to a new file in its own `tmp/`, syncs it, and renames it there to `<algorithm>-<digest>` after its sealed hash. It then saves the blob's wrapped key in its log file, and only then renames the file into place in `blobs/`. Opening a space finishes what a crash interrupted: a file in its `tmp/` named after a sealed hash whose wrapped key it saved goes in place, and every other file there is deleted. So every blob in place has a key, and every key a space saved for a blob it wrote has its blob in place once the space is open again.
 
 **Sharing.** A space adding content that another space of the replica holds with a key of the same kind, secret or ordinary, reads that copy whole, checks its content hash, and saves that copy's blob key wrapped with its own keys instead of sealing the content anew ([Log](log.md#6-blob-keys)). Of several such copies, it tries the one with the smallest sealed hash first. It never takes up a copy whose sealed hash it purged, or that does not hold the content; it seals the content anew instead. It saves the key holding `blobs.lock`, after finding the file still in place, so no other space deletes it meanwhile, and, like any key saved apart from a change, after catching up with other programs' writes to the space (section 1.4). A space also saves a wrapped blob key it receives under `blobs.lock`, so a space that purges the blob either sees the key and keeps the file, or deletes the file first, and the sealed blob that follows the key brings it back.
+
+**Parts.** A replica writes a blob that it receives through `nibkeep/blob/1` ([Blobs](blob.md)) to `partial/<algorithm>-<digest>`, from its first byte, as the bytes come, holding an exclusive lock on the file while it writes; a program that finds the lock taken writes nothing to it. A transfer that stops leaves the file, and the next goes on from its end. Once the file holds the blob's size, the replica reads it in full: if its BLAKE3 hash is the sealed hash, the replica syncs it and moves it to the receiving space's `tmp/` under its staged name, then in place, as a blob that it wrote (above); if not, it deletes it. A part is deleted when the replica holds the blob, when no space of the replica holds a wrapped key for it, and when it was last written 7 days ago or more. Nothing reads a part as a blob: the replica does not hold the blob until it is in place.
 
 **Holding.** A replica holds a blob while its file is in place. It deletes the file when it no longer needs a copy, keeping the key, unless another of its spaces keeps a key for it. Each space's `verified_blobs` records when the replica last read a blob in full and found it intact: when it sealed, received or checked it. A row without its file means nothing.
 
