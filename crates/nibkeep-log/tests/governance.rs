@@ -1679,6 +1679,104 @@ fn what_a_change_set_aside_for_writing_a_secret_plainly_purged_comes_back() {
 }
 
 #[test]
+#[ignore = "known limit: docs/Known-limits.md, Hardening against an infected device"]
+fn a_change_set_aside_for_writing_a_secret_plainly_and_purged_since_is_decided_alike() {
+	let mut space = Space::new("plain then purged", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	let marking = space.making_secret(0, PASSWORD);
+	space.commit(0, marking);
+	let note = space.note("keep me");
+	let kept = space.commit(0, note);
+	for to in [1, 2, 3] {
+		space.sync(0, to);
+	}
+	// The phone purges the note in a change that also writes a password plainly.
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let plainly = vec![add(&mut space.rng, space.thing, PASSWORD, text("planted"))];
+	let phone = &mut space.devices[1];
+	let heads = phone.log.heads().infallible();
+	let forged = forge_purging(
+		phone,
+		&keys,
+		heads,
+		plainly,
+		&[kept.id()],
+		wall,
+		&mut space.rng,
+	);
+	// The desk reads it and sets it aside, and what its header destroyed comes back from
+	// the laptop.
+	let desk = &mut space.devices[2];
+	desk.log
+		.receive(forged.clone(), &keys, wall)
+		.expect("takes it");
+	assert!(desk.log.is_set_aside(forged.id()).infallible());
+	space.sync(0, 2);
+	assert_eq!(space.notes(2), ["keep me"]);
+	// Then the phone, or the desk, purges it, which destroys its payload.
+	let desk = &mut space.devices[2];
+	let heads = desk.log.heads().infallible();
+	let other = vec![add(
+		&mut space.rng,
+		space.thing,
+		"org.example.other",
+		text("purged"),
+	)];
+	let wall = space.tick();
+	let desk = &mut space.devices[2];
+	forge_purging(
+		desk,
+		&keys,
+		heads,
+		other,
+		&[forged.id()],
+		wall,
+		&mut space.rng,
+	);
+	assert!(space.set_aside(2, forged.id()));
+	// The tablet gets both from the desk alone, the first without its payload, which no
+	// replica holds any more: it decides as the desk did.
+	space.sync(2, 3);
+	assert!(space.set_aside(3, forged.id()));
+	assert_eq!(space.notes(3), ["keep me"]);
+}
+
+/// Makes an ordinary change of `operations` on `parents` that purges `changes`, signed by
+/// the device's key, and takes it in.
+fn forge_purging(
+	device: &mut Device,
+	keys: &SpaceKeys,
+	parents: BTreeSet<ChangeId>,
+	operations: Vec<Operation>,
+	changes: &[ChangeId],
+	wall: u64,
+	rng: &mut TestRng,
+) -> Parcel {
+	let latest = parents
+		.iter()
+		.filter_map(|&parent| device.log.change(parent).infallible())
+		.map(|change| change.timestamp())
+		.max()
+		.expect("a head");
+	let mut draft = Draft::new(
+		parents,
+		Timestamp::new(latest.millis() + 1, 0),
+		Payload::from(operations),
+	);
+	draft.purges.changes = changes.iter().copied().collect();
+	let forged = Change::create(device.log.space(), keys, &device.key, &draft, rng);
+	device
+		.log
+		.receive(forged.clone(), keys, wall)
+		.expect("takes it");
+	forged
+}
+
+#[test]
 fn nibkeep_own_fields_made_secret_are_still_written_plainly() {
 	let mut space = Space::new("own fields secret", 2);
 	let listing = space.listing(1);
