@@ -13,7 +13,7 @@ use iroh_relay::server::{Access as Admission, AccessControl, ClientRequest};
 use tokio::time::MissedTickBehavior;
 
 use super::settled::Settled;
-use super::{Event, Events};
+use super::{Admits, Event, Events};
 
 /// What a relay tells an endpoint that its list does not name.
 const NOT_LISTED: &str = "not listed on this relay";
@@ -92,10 +92,12 @@ fn parse(text: &[u8]) -> Result<HashSet<EndpointId>, usize> {
 	Ok(endpoints)
 }
 
-/// The access of a listed relay: it admits the endpoints that its list names.
+/// The access of a listed relay: it admits the endpoints that its list names, and those
+/// that its mailboxes admit.
 pub(super) struct Listed {
 	path: PathBuf,
 	endpoints: RwLock<HashSet<EndpointId>>,
+	admits: Option<Admits>,
 	refusals: Mutex<Refusals>,
 	events: Events,
 }
@@ -111,7 +113,11 @@ impl fmt::Debug for Listed {
 
 impl Listed {
 	/// Reads the list at `path`, and tells how many endpoints it names.
-	pub(super) async fn read(path: PathBuf, events: Events) -> Result<(Self, Seen), ListError> {
+	pub(super) async fn read(
+		path: PathBuf,
+		admits: Option<Admits>,
+		events: Events,
+	) -> Result<(Self, Seen), ListError> {
 		let bytes = match tokio::fs::read(&path).await {
 			Ok(bytes) => bytes,
 			Err(error) => return Err(ListError::Read { path, error }),
@@ -126,6 +132,7 @@ impl Listed {
 		let listed = Self {
 			path,
 			endpoints: RwLock::new(endpoints),
+			admits,
 			refusals: Mutex::default(),
 			events,
 		};
@@ -146,32 +153,45 @@ impl Listed {
 
 impl AccessControl for Listed {
 	fn on_connect(&self, request: &ClientRequest) -> impl Future<Output = Admission> + Send {
-		std::future::ready(self.admit(request.endpoint_id()))
+		let endpoint = request.endpoint_id();
+		let listed = self.lists(endpoint);
+		let admits = self.admits.clone();
+		async move {
+			if listed {
+				return Admission::Allow;
+			}
+			if let Some(Admits(admits)) = admits {
+				let admitted = tokio::task::spawn_blocking(move || admits(&endpoint)).await;
+				if admitted.unwrap_or(false) {
+					return Admission::Allow;
+				}
+			}
+			self.refuse(endpoint)
+		}
 	}
 }
 
 impl Listed {
-	/// Whether the list names `endpoint`, telling a refusal now and then.
-	fn admit(&self, endpoint: EndpointId) -> Admission {
-		let listed = self
-			.endpoints
+	/// Whether the list names `endpoint`.
+	fn lists(&self, endpoint: EndpointId) -> bool {
+		self.endpoints
 			.read()
 			.unwrap_or_else(PoisonError::into_inner)
-			.contains(&endpoint);
-		if listed {
-			Admission::Allow
-		} else {
-			let tell = self
-				.refusals
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.refuse(Instant::now());
-			if let Some(others) = tell {
-				(self.events)(Event::Refused { endpoint, others });
-			}
-			Admission::Deny {
-				reason: Some(NOT_LISTED.to_owned()),
-			}
+			.contains(&endpoint)
+	}
+
+	/// Refuses `endpoint`, telling a refusal now and then.
+	fn refuse(&self, endpoint: EndpointId) -> Admission {
+		let tell = self
+			.refusals
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.refuse(Instant::now());
+		if let Some(others) = tell {
+			(self.events)(Event::Refused { endpoint, others });
+		}
+		Admission::Deny {
+			reason: Some(NOT_LISTED.to_owned()),
 		}
 	}
 }

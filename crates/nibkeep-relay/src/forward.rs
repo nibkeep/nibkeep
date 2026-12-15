@@ -71,6 +71,9 @@ pub struct Settings {
 	pub ports: Ports,
 	/// For whom it forwards.
 	pub access: Access,
+	/// For whom a listed relay forwards beside those its list names, as its mailboxes tell:
+	/// asked for each endpoint that the list does not name.
+	pub admits: Option<Admits>,
 	/// What each connection may send through it, in bytes each second, at least
 	/// [`LEAST_RATE`]; with `None`, as much as it can.
 	pub rate: Option<NonZeroU32>,
@@ -91,9 +94,30 @@ impl Settings {
 			listen: Ipv6Addr::UNSPECIFIED.into(),
 			ports: Ports::default(),
 			access,
+			admits: None,
 			rate,
 			watch: WATCH,
 		}
+	}
+}
+
+/// Whether a listed relay forwards for an endpoint that its list does not name: one that a
+/// mailbox noted, or that presented a guest pass in the last hour
+/// ([`MailboxStore::forwards`](crate::mailbox::MailboxStore::forwards)). It may block: the
+/// relay asks it on a thread of its own.
+#[derive(Clone)]
+pub struct Admits(Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>);
+
+impl Admits {
+	/// Admits what `admits` says yes to.
+	pub fn new(admits: impl Fn(&EndpointId) -> bool + Send + Sync + 'static) -> Self {
+		Self(Arc::new(admits))
+	}
+}
+
+impl std::fmt::Debug for Admits {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str("Admits")
 	}
 }
 
@@ -282,7 +306,9 @@ impl Relay {
 		let listed = match &settings.access {
 			Access::Open => None,
 			Access::Listed(path) => {
-				let (listed, seen) = list::Listed::read(path.clone(), Arc::clone(&events)).await?;
+				let (listed, seen) =
+					list::Listed::read(path.clone(), settings.admits.clone(), Arc::clone(&events))
+						.await?;
 				Some((Arc::new(listed), seen))
 			}
 		};
