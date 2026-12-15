@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt::Debug;
 
-use nibkeep_base::StatementId;
 use nibkeep_crypto::KeyId;
 
 use crate::{Change, ChangeId, LogError, SealedPayload};
@@ -38,8 +37,8 @@ pub enum Rejection {
 	SecondRoot,
 	/// The change is not later than one of its parents.
 	NotAfterParents,
-	/// The change purges or restores what it does not build on, or what governs the space,
-	/// or it restores and does something else too.
+	/// The change purges or restores a change that governs the space, or it restores and
+	/// does something else too.
 	InvalidPurge,
 }
 
@@ -120,70 +119,7 @@ pub trait HeaderStore {
 	/// Returns an error if the storage cannot be read.
 	fn depth(&self, id: ChangeId) -> Result<Option<u64>, Self::Error>;
 
-	/// The parents of an accepted change. A store on disk may read them without the rest of
-	/// the header.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the storage cannot be read.
-	fn parents(&self, id: ChangeId) -> Result<Option<Vec<ChangeId>>, Self::Error> {
-		Ok(self
-			.accepted(id)?
-			.map(|change| change.parents().iter().copied().collect()))
-	}
-
-	/// The accepted changes whose headers seal a statement: one, but for a faulty replica's
-	/// changes.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the storage cannot be read.
-	fn sealing(&self, statement: StatementId) -> Result<Vec<ChangeId>, Self::Error>;
-
-	/// Of the accepted changes `among`, those that are one of `from` or an ancestor of one.
-	/// Only changes deeper than the shallowest of `among` can descend from it, so the walk
-	/// from `from` stops at the others. A store on disk may answer in one query.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the storage cannot be read.
-	fn ancestors_among(
-		&self,
-		from: &[ChangeId],
-		among: &BTreeSet<ChangeId>,
-	) -> Result<BTreeSet<ChangeId>, Self::Error> {
-		let mut floor = u64::MAX;
-		for &id in among {
-			if let Some(depth) = self.depth(id)? {
-				floor = floor.min(depth);
-			}
-		}
-		let mut found = BTreeSet::new();
-		if floor == u64::MAX {
-			return Ok(found);
-		}
-		let mut to_visit = from.to_vec();
-		let mut visited = BTreeSet::new();
-		while let Some(id) = to_visit.pop() {
-			if !visited.insert(id) {
-				continue;
-			}
-			if among.contains(&id) {
-				found.insert(id);
-				if found.len() == among.len() {
-					break;
-				}
-			}
-			if self.depth(id)?.is_some_and(|depth| depth > floor)
-				&& let Some(parents) = self.parents(id)?
-			{
-				to_visit.extend(parents);
-			}
-		}
-		Ok(found)
-	}
-
-	/// Keeps an accepted change at its depth, with the statements its header seals.
+	/// Keeps an accepted change at its depth.
 	///
 	/// # Errors
 	///
@@ -283,8 +219,6 @@ pub trait HeaderStore {
 pub struct MemoryHeaderStore {
 	/// The accepted changes, with their depths.
 	accepted: BTreeMap<ChangeId, (Change, u64)>,
-	/// For each sealed statement, the accepted changes that seal it.
-	sealing: BTreeMap<StatementId, BTreeSet<ChangeId>>,
 	rejected: BTreeMap<ChangeId, Rejection>,
 	waiting: BTreeMap<ChangeId, WaitingChange>,
 	/// For each parent of a waiting change, the waiting changes that name it.
@@ -330,19 +264,8 @@ impl HeaderStore for MemoryHeaderStore {
 		Ok(self.accepted.get(&id).map(|&(_, depth)| depth))
 	}
 
-	fn sealing(&self, statement: StatementId) -> Result<Vec<ChangeId>, Infallible> {
-		Ok(self
-			.sealing
-			.get(&statement)
-			.map_or_else(Vec::new, |changes| changes.iter().copied().collect()))
-	}
-
 	fn accept(&mut self, change: &Change, depth: u64) -> Result<(), Infallible> {
-		let id = change.id();
-		for &statement in change.sealed().keys() {
-			self.sealing.entry(statement).or_default().insert(id);
-		}
-		self.accepted.insert(id, (change.clone(), depth));
+		self.accepted.insert(change.id(), (change.clone(), depth));
 		Ok(())
 	}
 

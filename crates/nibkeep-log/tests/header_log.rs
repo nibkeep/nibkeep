@@ -4,11 +4,10 @@
 mod corpus;
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
-use nibkeep_base::{Hash, SpaceId, StatementId};
+use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::SigningKey;
 use nibkeep_log::{
 	Change, ChangeId, Draft, HeaderLog, HeaderReceived, HeaderStatus, HeaderStore, HeaderVerdict,
@@ -188,7 +187,7 @@ fn expected(label: &str) -> Seen {
 		"bad-signature" | "far-future" | "mixed-governing" => Seen::NotKept,
 		"governing-epoch" => Seen::Rejected(LogError::GoverningEpoch),
 		"not-after-parents" => Seen::Rejected(LogError::NotAfterParents),
-		"purges-governing" | "purges-not-ancestor" => Seen::Rejected(LogError::InvalidPurge),
+		"purges-governing" => Seen::Rejected(LogError::InvalidPurge),
 		"second-root" => Seen::Rejected(LogError::SecondRoot),
 		"ungoverned-root" => Seen::Rejected(LogError::UngovernedRoot),
 		"child-of-rejected"
@@ -244,20 +243,25 @@ fn feed(corpus: &Corpus, name: &str, order: &[usize]) {
 	for item in &corpus.items {
 		let (device, relay) = replicas.seen(item);
 		assert_eq!(relay, expected(item.label), "{name}: {}", item.label);
-		// It rejects exactly what the device rejects, in these corpora.
-		assert_eq!(
-			matches!(device, Seen::Rejected(_)),
-			matches!(relay, Seen::Rejected(_)),
-			"{name}: {} is {device:?} on the device, {relay:?} on the relay",
-			item.label
-		);
-		if let Seen::Rejected(error) = &device {
+		// It rejects exactly what the device rejects, in these corpora, but for a purge of a
+		// change that it does not build on, which only replicas check.
+		if item.label == "purges-not-ancestor" {
+			assert_eq!(device, Seen::Rejected(LogError::InvalidPurge), "{name}");
+		} else {
 			assert_eq!(
-				&relay,
-				&Seen::Rejected(error.clone()),
-				"{name}: {}",
+				matches!(device, Seen::Rejected(_)),
+				matches!(relay, Seen::Rejected(_)),
+				"{name}: {} is {device:?} on the device, {relay:?} on the relay",
 				item.label
 			);
+			if let Seen::Rejected(error) = &device {
+				assert_eq!(
+					&relay,
+					&Seen::Rejected(error.clone()),
+					"{name}: {}",
+					item.label
+				);
+			}
 		}
 		// It keeps every payload of the change that it holds, also those that purges
 		// destroyed on the device, and no other.
@@ -838,7 +842,7 @@ fn refuses_a_change_from_too_far_ahead_until_its_time_comes() {
 }
 
 #[test]
-fn keeps_what_a_purge_names_and_checks_only_what_it_may_name() {
+fn keeps_what_a_purge_names_and_checks_only_that_it_purges_no_governing_change() {
 	let mut space = Space::new("purges");
 	let mut log = space.log();
 	let a = uploader(1);
@@ -883,22 +887,8 @@ fn keeps_what_a_purge_names_and_checks_only_what_it_may_name() {
 		Some(purge.change.clone())
 	);
 
-	// What a purge or a restore may not name.
-	let not_ancestor = space.purging(
-		&[beside.id()],
-		Purges {
-			statements: BTreeSet::from([statement]),
-			..Purges::default()
-		},
-	);
-	let other_statement = space.rng.statement_id();
-	let unknown = space.purging(
-		&[beside.id()],
-		Purges {
-			statements: BTreeSet::from([other_statement]),
-			..Purges::default()
-		},
-	);
+	// But a purge or a restore of a change that governs the space, and a change that both
+	// restores and purges, it rejects.
 	let governing = space.purging(
 		&[beside.id()],
 		Purges {
@@ -917,7 +907,7 @@ fn keeps_what_a_purge_names_and_checks_only_what_it_may_name() {
 		},
 		..Draft::new([purge.id()], Timestamp::new(0, 0), Payload::default())
 	});
-	for parcel in [&not_ancestor, &unknown, &governing, &restore_and_purge] {
+	for parcel in [&governing, &restore_and_purge] {
 		assert_eq!(
 			send(&mut log, parcel, a, space.wall()).verdict,
 			HeaderVerdict::Rejected(Rejection::InvalidPurge)
@@ -941,11 +931,57 @@ fn keeps_what_a_purge_names_and_checks_only_what_it_may_name() {
 	);
 }
 
-/// A memory store that counts how many changes an ancestry walk reads the parents of, and
-/// counts more changes of one uploader waiting than it holds.
+#[test]
+fn takes_a_purge_of_what_it_does_not_build_on() {
+	let mut space = Space::new("purges beside");
+	let mut log = space.log();
+	let a = uploader(1);
+	let root = space.root.clone();
+	let statement = space.rng.statement_id();
+	let sealing = space.make(Draft {
+		record_keys: BTreeMap::from([(statement, Hash::of(b"a record key"))]),
+		..Draft::new([root.id()], Timestamp::new(0, 0), Payload::default())
+	});
+	let beside = space.on(&[root.id()]);
+	let wall = space.wall();
+	for parcel in [&root, &sealing, &beside] {
+		send(&mut log, parcel, a, wall);
+	}
+	// What a purge names, the log does not check against what it builds on: replicas do. A
+	// purge of a statement sealed in a change beside it, or in none, or of a change beside it,
+	// or of one that it does not hold, it takes.
+	let other_statement = space.rng.statement_id();
+	let elsewhere = ChangeId::from_hash(Hash::of(b"a change it does not hold"));
+	for purges in [
+		Purges {
+			statements: BTreeSet::from([statement]),
+			..Purges::default()
+		},
+		Purges {
+			statements: BTreeSet::from([other_statement]),
+			..Purges::default()
+		},
+		Purges {
+			changes: BTreeSet::from([sealing.id()]),
+			..Purges::default()
+		},
+		Purges {
+			changes: BTreeSet::from([elsewhere]),
+			..Purges::default()
+		},
+	] {
+		let beside_it = space.purging(&[beside.id()], purges.clone());
+		assert_eq!(
+			send(&mut log, &beside_it, a, space.wall()).verdict,
+			HeaderVerdict::Accepted
+		);
+		assert_eq!(log.purges_of(beside_it.id()).infallible(), Some(purges));
+	}
+}
+
+/// A memory store that counts more changes of one uploader waiting than it holds.
 struct Counting {
 	inner: MemoryHeaderStore,
-	parents_read: Cell<usize>,
 	more_waiting: (Uploader, usize),
 }
 
@@ -953,7 +989,6 @@ impl Default for Counting {
 	fn default() -> Self {
 		Self {
 			inner: MemoryHeaderStore::default(),
-			parents_read: Cell::new(0),
 			more_waiting: (uploader(0), 0),
 		}
 	}
@@ -968,15 +1003,6 @@ impl HeaderStore for Counting {
 
 	fn depth(&self, id: ChangeId) -> Result<Option<u64>, Infallible> {
 		self.inner.depth(id)
-	}
-
-	fn parents(&self, id: ChangeId) -> Result<Option<Vec<ChangeId>>, Infallible> {
-		self.parents_read.set(self.parents_read.get() + 1);
-		self.inner.parents(id)
-	}
-
-	fn sealing(&self, statement: StatementId) -> Result<Vec<ChangeId>, Infallible> {
-		self.inner.sealing(statement)
 	}
 
 	fn accept(&mut self, change: &Change, depth: u64) -> Result<(), Infallible> {
@@ -1028,72 +1054,6 @@ impl HeaderStore for Counting {
 	fn drop_payload(&mut self, id: ChangeId) -> Result<(), Infallible> {
 		self.inner.drop_payload(id)
 	}
-}
-
-#[test]
-fn walks_back_only_as_deep_as_what_a_purge_names() {
-	let mut space = Space::new("long chain");
-	let mut log = HeaderLog::with_store(space.id, space.root.id(), DRIFT, Counting::default());
-	let a = uploader(1);
-	let root = space.root.clone();
-	let wall = space.wall() + 10_000_000;
-	send(&mut log, &root, a, wall);
-	let mut chain = vec![root.id()];
-	for _ in 0..600 {
-		let next = space.on(&[*chain.last().expect("a change")]);
-		assert_eq!(
-			send(&mut log, &next, a, wall).verdict,
-			HeaderVerdict::Accepted
-		);
-		chain.push(next.id());
-	}
-	let head = *chain.last().expect("a change");
-	let parents_read = |log: &HeaderLog<Counting>| log.store().parents_read.replace(0);
-	parents_read(&log);
-
-	// A purge of what it builds on just below reads a few changes' parents.
-	let recent = space.purging(
-		&[head],
-		Purges {
-			changes: BTreeSet::from([chain[chain.len() - 3]]),
-			..Purges::default()
-		},
-	);
-	assert_eq!(
-		send(&mut log, &recent, a, wall).verdict,
-		HeaderVerdict::Accepted
-	);
-	assert!(parents_read(&log) <= 3);
-
-	// One of a change near the first reads the chain down to it, once.
-	let old = space.purging(
-		&[recent.id()],
-		Purges {
-			changes: BTreeSet::from([chain[1], chain[2], chain[400]]),
-			..Purges::default()
-		},
-	);
-	assert_eq!(
-		send(&mut log, &old, a, wall).verdict,
-		HeaderVerdict::Accepted
-	);
-	let read = parents_read(&log);
-	assert!(read >= chain.len() - 3 && read <= chain.len(), "{read}");
-
-	// A branch beside the chain is no ancestor.
-	let branch = space.on(&[chain[10]]);
-	send(&mut log, &branch, a, wall);
-	let beside = space.purging(
-		&[old.id()],
-		Purges {
-			changes: BTreeSet::from([branch.id()]),
-			..Purges::default()
-		},
-	);
-	assert_eq!(
-		send(&mut log, &beside, a, wall).verdict,
-		HeaderVerdict::Rejected(Rejection::InvalidPurge)
-	);
 }
 
 #[test]

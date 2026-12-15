@@ -526,20 +526,17 @@ fn drop_change(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 	}
 	db.prepare_cached("DELETE FROM parents WHERE log = ?1 AND child = ?2")?
 		.execute(params![log, id])?;
-	db.prepare_cached("DELETE FROM sealing WHERE log = ?1 AND change = ?2")?
-		.execute(params![log, id])?;
 	db.prepare_cached("DELETE FROM waiting_on WHERE log = ?1 AND child = ?2")?
 		.execute(params![log, id])?;
 	Ok(freed)
 }
 
 /// The tables that hold a log's rows by its row number.
-const LOG_TABLES: [&str; 15] = [
+const LOG_TABLES: [&str; 14] = [
 	"listed",
 	"added",
 	"accepted",
 	"parents",
-	"sealing",
 	"rejected",
 	"waiting",
 	"waiting_on",

@@ -700,13 +700,17 @@ impl Library {
 			.collect())
 	}
 
-	/// Whether this replica holds a change of a space as accepted, and whether it counts.
+	/// Whether this replica holds a change of a space, accepted, waiting or rejected, and
+	/// whether it counts: one that it rejected does not.
 	pub(crate) fn held_change(
 		&self,
 		space: SpaceId,
 		change: ChangeId,
 	) -> Result<Option<bool>, NodeError> {
 		let log = self.space(space)?.stored.log();
+		if log.rejected().contains_key(&change) {
+			return Ok(Some(false));
+		}
 		if !log.contains(change)? {
 			return Ok(None);
 		}

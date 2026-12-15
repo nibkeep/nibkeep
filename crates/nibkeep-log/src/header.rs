@@ -2,8 +2,6 @@
 //! headers of changes allow, and nothing that needs the space's keys
 //! ([mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
 
-use std::collections::BTreeSet;
-
 use nibkeep_base::SpaceId;
 use nibkeep_time::Clock;
 
@@ -27,9 +25,12 @@ pub const MAX_WAIT_MILLIS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// purges nothing and is wrapped with the space's first key, its timestamp against the wall
 /// clock, that none of its parents was rejected, and that a change without parents is the
 /// first change that the log was made with. Once its parents are accepted, it checks that the
-/// change is later than each of them, and that what it purges or restores is among its
-/// ancestors and of the right kind. A change whose parents are not all accepted waits for
-/// them.
+/// change is later than each of them, and that it purges or restores no change of the log
+/// that governs the space. A change whose parents are not all accepted waits for them.
+///
+/// It does not check that what a purge or a restore names is among its ancestors, which
+/// replicas check: a relay acts on a purge only by an owner device's order, which the owner
+/// devices cancel where they reject the purge.
 ///
 /// It does not check that the change's author may write to the space, as only the space's
 /// keys open the member list: so it keeps changes that replicas refuse, such as an
@@ -381,7 +382,8 @@ impl<S: HeaderStore> HeaderLog<S> {
 	}
 
 	/// What an accepted change purges: the changes, secret statements and sealed blobs that
-	/// its header names. Whether the purge counts, the log cannot tell.
+	/// its header names, as it names them. Neither whether the purge counts nor whether what
+	/// it names is among its ancestors does the log check: replicas do.
 	///
 	/// # Errors
 	///
@@ -393,7 +395,8 @@ impl<S: HeaderStore> HeaderLog<S> {
 			.map(|change| change.purges().clone()))
 	}
 
-	/// What an accepted change restores, as its header names it.
+	/// What an accepted change restores, as its header names it, which the log checks no more
+	/// than what a purge names ([`HeaderLog::purges_of`]).
 	///
 	/// # Errors
 	///
@@ -504,13 +507,9 @@ impl<S: HeaderStore> HeaderLog<S> {
 	}
 
 	/// Checks a change whose parents are all accepted: it must be later than each of them,
-	/// and purge or restore only changes it builds on that do not govern the space, and
-	/// statements sealed in changes it builds on. A change that restores is an ordinary one
-	/// that purges and seals nothing.
-	///
-	/// A statement that a faulty replica sealed in several changes may be purged where any
-	/// of them is an ancestor: a replica takes the earliest that counts, which only the
-	/// space's keys tell, so the log takes what a replica may take.
+	/// and purge or restore no change that the log holds which governs the space; what it
+	/// names may be a change that the log does not hold, or holds beside it. A change that
+	/// restores is an ordinary one that purges and seals nothing.
 	fn check_accepted(&self, change: &Change) -> Result<Result<(), Rejection>, S::Error> {
 		for &parent in change.parents() {
 			if self
@@ -529,44 +528,18 @@ impl<S: HeaderStore> HeaderLog<S> {
 		{
 			return Ok(Err(Rejection::InvalidPurge));
 		}
-		let mut among = BTreeSet::new();
-		let mut statements = Vec::new();
 		for named in [change.purges(), restores] {
 			for &purged in &named.changes {
 				if self
 					.store
 					.accepted(purged)?
-					.is_none_or(|purged| purged.kind() != Kind::Ordinary)
+					.is_some_and(|purged| purged.kind() != Kind::Ordinary)
 				{
 					return Ok(Err(Rejection::InvalidPurge));
 				}
-				among.insert(purged);
-			}
-			for &statement in &named.statements {
-				let sealing = self.store.sealing(statement)?;
-				if sealing.is_empty() {
-					return Ok(Err(Rejection::InvalidPurge));
-				}
-				among.extend(sealing.iter().copied());
-				statements.push(sealing);
 			}
 		}
-		if among.is_empty() {
-			return Ok(Ok(()));
-		}
-		let parents: Vec<ChangeId> = change.parents().iter().copied().collect();
-		let found = self.store.ancestors_among(&parents, &among)?;
-		let changes_found = [change.purges(), restores]
-			.iter()
-			.all(|named| named.changes.iter().all(|id| found.contains(id)));
-		let statements_found = statements
-			.iter()
-			.all(|sealing| sealing.iter().any(|id| found.contains(id)));
-		Ok(if changes_found && statements_found {
-			Ok(())
-		} else {
-			Err(Rejection::InvalidPurge)
-		})
+		Ok(Ok(()))
 	}
 
 	/// Accepts a change whose parents are all accepted, one deeper than the deepest.

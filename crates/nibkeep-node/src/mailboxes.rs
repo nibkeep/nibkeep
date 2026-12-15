@@ -491,12 +491,14 @@ impl Read {
 }
 
 /// Whether the replica disagrees with an order: of a purge that it holds and that keeps
-/// nothing purged, as one set aside, or one that a counting change restored, so that the
-/// mailbox would destroy for good what counts again; of bad items; or of a release of files
-/// that it keeps in the mailbox for good, as `used` says. NibKeep orders neither bad items nor
-/// releases, and an order of bad items that names a change that no replica holds yet hides
-/// it, and what builds on it, until it is destroyed, and is refused for good then, though a
-/// replica may get it otherwise.
+/// nothing purged, as one set aside or rejected, or one that a counting change restored, so
+/// that the mailbox would destroy for good what counts again; of bad items; or of a release
+/// of files that it keeps in the mailbox for good, as `used` says. A relay takes a purge
+/// whatever it names, so the order of one that names what the purge does not build on comes
+/// to the replica, which rejected it. NibKeep orders neither bad items nor releases, and an
+/// order of bad items that names a change that no replica holds yet hides it, and what builds
+/// on it, until it is destroyed, and is refused for good then, though a replica may get it
+/// otherwise.
 fn disagrees(
 	library: &Library,
 	used: &UsedMailbox,
