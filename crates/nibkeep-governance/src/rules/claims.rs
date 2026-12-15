@@ -160,7 +160,7 @@ where
 			let withdraws = fact
 				.retracts
 				.iter()
-				.any(|statement| statements.contains(statement));
+				.any(|(_, statement)| statements.contains(statement));
 			let rejects = fact.rejects.contains(&id);
 			if !(withdraws || rejects) || !(self.counts)(later)? {
 				continue;

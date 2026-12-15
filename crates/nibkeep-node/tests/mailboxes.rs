@@ -684,6 +684,79 @@ fn only_an_admin_names_a_mailbox_and_two_stand_at_most() {
 }
 
 #[test]
+fn a_retraction_on_ones_own_record_takes_no_mailbox_away() {
+	// A viewer retracts the space's record of the mailbox in a change scoped to their own
+	// member record, and an editor supersedes it by a statement there: governance lets both
+	// count, as they touch only the author's own record, and neither removes the record.
+	for (role, supersedes) in [(MemberRole::Viewer, false), (MemberRole::Editor, true)] {
+		let Shared {
+			mut ada,
+			bo,
+			bo_member,
+			space,
+			relay,
+			mailbox,
+			mut at,
+			mut rng,
+		} = shared(&format!("own retraction by a {role:?}"), role);
+		let named = ada.named_mailboxes(space).expect("reads").remove(0);
+		let operation = if supersedes {
+			Operation::Assert {
+				statement: Statement::new(
+					StatementId::random(&mut rng),
+					bo_member,
+					name("org.nibkeep.seen"),
+					text("a change"),
+				),
+				supersedes: std::collections::BTreeSet::from([named.statement]),
+				any_entity: false,
+			}
+		} else {
+			Operation::Retract {
+				entity: Some(bo_member),
+				statements: std::collections::BTreeSet::from([named.statement]),
+			}
+		};
+		let directory = bo.library_directory().expect("a folder").to_owned();
+		drop(bo);
+		forge(
+			&directory,
+			&Unlocker::Passphrase("battery staple"),
+			(space, vec![operation]),
+			(None, at),
+			&mut rng,
+		);
+		let mut bo =
+			Library::open(&directory, &Unlocker::Passphrase("battery staple")).expect("opens");
+		at += 1_000;
+		let (first_sync, second_sync) = sync_in_memory(&mut bo, &mut ada, at, (0, 1));
+		first_sync.expect("syncs");
+		second_sync.expect("syncs");
+		for library in [&ada, &bo] {
+			let named: Vec<MailboxId> = library
+				.named_mailboxes(space)
+				.expect("reads")
+				.into_iter()
+				.map(|named| named.record.mailbox)
+				.collect();
+			assert_eq!(named, vec![mailbox], "{role:?}");
+		}
+		// So Ada's device, an owner device, orders no removal of the space's log.
+		at += 1_000;
+		let synced = through_mailboxes(&mut ada, at);
+		assert!(
+			!synced[0]
+				.upkeep
+				.ordered
+				.iter()
+				.any(|(_, order)| matches!(order, Order::RemoveLog { .. })),
+			"{role:?}: {synced:?}"
+		);
+		drop(relay);
+	}
+}
+
+#[test]
 fn a_mailbox_whose_owner_is_no_member_is_not_used() {
 	let Shared {
 		mut ada,

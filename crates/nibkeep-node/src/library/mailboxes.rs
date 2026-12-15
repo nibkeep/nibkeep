@@ -216,7 +216,12 @@ impl Library {
 			let Some(text) = governing.counting_text(&fields::MAILBOX) else {
 				continue;
 			};
-			if retracted.contains(&governing.statement.id) {
+			// Only a retraction scoped to the statement's own entity takes it away, as
+			// governance allowed the author that entity alone.
+			let id = governing.statement.id;
+			if retracted.contains(&(Some(governing.statement.entity), id))
+				|| retracted.contains(&(None, id))
+			{
 				continue;
 			}
 			let Ok(record) = text.parse::<MailboxRecord>() else {
