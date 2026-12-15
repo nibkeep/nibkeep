@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
 use nibkeep_store::EncryptedDatabase;
@@ -26,6 +26,7 @@ use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::repair::Repair;
+use crate::mailboxes::{MailboxSyncedWith, sync_mailboxes_in};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
@@ -221,6 +222,21 @@ pub struct HolderRecord {
 	pub since: u64,
 }
 
+/// What the replica records of its last sync with a mailbox, or try.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailboxSyncRecord {
+	/// When it last synced, or tried to.
+	pub synced: u64,
+	/// How many changes the replica kept as that sync began.
+	pub kept: usize,
+	/// How many changes that sync brought here.
+	pub received: usize,
+	/// How many it sent there.
+	pub sent: usize,
+	/// Why it failed, if it did.
+	pub error: Option<String>,
+}
+
 /// What the holder of the sync role records of another replica.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplicaRecord {
@@ -305,6 +321,20 @@ CREATE TABLE IF NOT EXISTS backups (
 	folder TEXT NOT NULL,
 	updated INTEGER,
 	kept INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mailboxes (
+	mailbox BLOB PRIMARY KEY,
+	synced INTEGER NOT NULL,
+	kept INTEGER NOT NULL DEFAULT 0,
+	received INTEGER NOT NULL DEFAULT 0,
+	sent INTEGER NOT NULL DEFAULT 0,
+	error TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ordered (
+	mailbox BLOB NOT NULL,
+	log BLOB NOT NULL,
+	change BLOB NOT NULL,
+	PRIMARY KEY (mailbox, log, change)
 ) WITHOUT ROWID;
 ";
 
@@ -986,6 +1016,172 @@ impl Records {
 		Ok(())
 	}
 
+	/// What the replica recorded of its last sync with each mailbox, or try.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub fn mailboxes(&self) -> Result<BTreeMap<MailboxId, MailboxSyncRecord>, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare_cached("SELECT mailbox, synced, kept, received, sent, error FROM mailboxes")
+			.map_err(database)?;
+		let rows = statement
+			.query_map([], |row| {
+				let mailbox: Vec<u8> = row.get(0)?;
+				let count = |n: usize| -> rusqlite::Result<usize> {
+					let value: i64 = row.get(n)?;
+					Ok(usize::try_from(value).unwrap_or(0))
+				};
+				Ok((
+					mailbox,
+					MailboxSyncRecord {
+						synced: unsigned(row.get(1)?).unwrap_or(0),
+						kept: count(2)?,
+						received: count(3)?,
+						sent: count(4)?,
+						error: row.get(5)?,
+					},
+				))
+			})
+			.map_err(database)?;
+		let mut records = BTreeMap::new();
+		for row in rows {
+			let (mailbox, record) = row.map_err(database)?;
+			if let Ok(mailbox) = <[u8; 16]>::try_from(mailbox) {
+				records.insert(MailboxId::from_bytes(mailbox), record);
+			}
+		}
+		Ok(records)
+	}
+
+	/// Records a sync with a mailbox, or a try, that began at `at`, as the replica kept
+	/// `kept` changes: the changes that it brought and sent, or why it failed.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn record_mailbox_sync(
+		&self,
+		mailbox: MailboxId,
+		(at, kept): (u64, usize),
+		result: Result<(usize, usize), String>,
+	) -> Result<(), NodeError> {
+		let (received, sent, error) = match result {
+			Ok((received, sent)) => (received, sent, None),
+			Err(error) => (0, 0, Some(error)),
+		};
+		let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+		self.database
+			.connection()
+			.execute(
+				"INSERT INTO mailboxes (mailbox, synced, kept, received, sent, error)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+				 ON CONFLICT (mailbox) DO UPDATE SET synced = ?2, kept = ?3, received = ?4,
+				 sent = ?5, error = ?6",
+				params![
+					mailbox.as_bytes().as_slice(),
+					millis(at),
+					count(kept),
+					count(received),
+					count(sent),
+					error
+				],
+			)
+			.map(drop)
+			.map_err(database)
+	}
+
+	/// Forgets the mailboxes that the replica no longer uses, but those in `used`, with the
+	/// purges that it ordered them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn forget_mailboxes_but(&self, used: &BTreeSet<MailboxId>) -> Result<(), NodeError> {
+		for mailbox in self.mailboxes()?.into_keys() {
+			if used.contains(&mailbox) {
+				continue;
+			}
+			let connection = self.database.connection();
+			for table in ["mailboxes", "ordered"] {
+				connection
+					.execute(
+						&format!("DELETE FROM {table} WHERE mailbox = ?1"),
+						params![mailbox.as_bytes().as_slice()],
+					)
+					.map_err(database)?;
+			}
+		}
+		Ok(())
+	}
+
+	/// The purges that the replica, as an owner device, ordered a mailbox to carry out, by
+	/// their logs.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub(crate) fn ordered(
+		&self,
+		mailbox: MailboxId,
+	) -> Result<BTreeSet<(SpaceId, ChangeId)>, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare_cached("SELECT log, change FROM ordered WHERE mailbox = ?1")
+			.map_err(database)?;
+		let rows = statement
+			.query_map(params![mailbox.as_bytes().as_slice()], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+			})
+			.map_err(database)?;
+		let mut ordered = BTreeSet::new();
+		for row in rows {
+			let (log, change) = row.map_err(database)?;
+			if let (Ok(log), Ok(change)) =
+				(<[u8; 16]>::try_from(log), Hash::from_multihash(&change))
+			{
+				ordered.insert((SpaceId::from_bytes(log), ChangeId::from_hash(change)));
+			}
+		}
+		Ok(ordered)
+	}
+
+	/// Records that the replica ordered a mailbox to carry out the purge `change` of `log`,
+	/// and a row for the mailbox if it has none yet, which the purge's row goes with.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn record_ordered(
+		&self,
+		mailbox: MailboxId,
+		log: SpaceId,
+		change: ChangeId,
+		at: u64,
+	) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		connection
+			.execute(
+				"INSERT INTO mailboxes (mailbox, synced) VALUES (?1, ?2)
+				 ON CONFLICT (mailbox) DO NOTHING",
+				params![mailbox.as_bytes().as_slice(), millis(at)],
+			)
+			.map_err(database)?;
+		connection
+			.execute(
+				"INSERT INTO ordered (mailbox, log, change) VALUES (?1, ?2, ?3)
+				 ON CONFLICT DO NOTHING",
+				params![
+					mailbox.as_bytes().as_slice(),
+					log.as_bytes().as_slice(),
+					change.hash().to_multihash()
+				],
+			)
+			.map(drop)
+			.map_err(database)
+	}
+
 	/// SQLite's count of what other connections committed, which moves when a program asks.
 	fn version(&self) -> Result<i64, NodeError> {
 		self.database
@@ -1133,6 +1329,9 @@ pub enum Held {
 	Answered(Answered),
 	/// It synced with another replica, which it connected to.
 	Synced(SyncedWith),
+	/// It synced with a mailbox that the replica uses, or tried to: one whose relay was not
+	/// reached is a sync that failed, of that mailbox alone.
+	Mailbox(MailboxSyncedWith),
 	/// It checked a share of the replica's copies.
 	Checked(CheckRun),
 	/// It ran a pass of removals of the copies that the replica no longer keeps, or why it
@@ -1196,6 +1395,10 @@ struct BackupLook {
 	updates: Vec<BackedUp>,
 }
 
+/// The replicas to connect to, the mailboxes to sync with after them, and the asks that
+/// connecting answers.
+type Due = (Vec<[u8; 32]>, BTreeSet<MailboxId>, Vec<i64>);
+
 /// A sync that ended, on the thread that ran it, with how many changes the replica kept
 /// as it began.
 enum Finished {
@@ -1203,9 +1406,13 @@ enum Finished {
 	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
 	/// endpoint that called.
 	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
-	/// The syncs with the replicas it connected to, or why none could start, and the asks
-	/// they answer.
-	Synced(Result<Vec<SyncedWith>, NodeError>, usize, Vec<i64>),
+	/// The syncs with the replicas it connected to, then with the mailboxes, or why none
+	/// could start, and the asks they answer.
+	Synced(
+		Result<(Vec<SyncedWith>, Vec<MailboxSyncedWith>), NodeError>,
+		usize,
+		Vec<i64>,
+	),
 	/// A run of the checks of the replica's copies, or why it could not run.
 	Checked(Result<CheckRun, NodeError>),
 	/// A pass of removals, or why it could not run, with how many changes the replica kept
@@ -1362,7 +1569,7 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		.network
 		.clone()
 		.filter(|_| !lend && starting && !state.connecting)
-		&& let Some((due, asked)) = state.due()
+		&& let Some((due, mailboxes, asked)) = state.due()
 	{
 		state.connecting = true;
 		state.running += 1;
@@ -1384,7 +1591,13 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 			.copied()
 			.collect();
 		scope.spawn(move || {
-			let synced = run_syncs(closed, &network, (peers, &found), holding.now, rng);
+			let synced = run_syncs(
+				closed,
+				&network,
+				(peers, &found, &mailboxes),
+				holding.now,
+				rng,
+			);
 			let _ = finished.send(Finished::Synced(synced, kept, asked));
 		});
 	}
@@ -1481,24 +1694,35 @@ fn passing(
 }
 
 /// Syncs with each of `peers` that was `found` on the network, one after the other, on a
-/// library of its own ([`sync_with_found`]).
+/// library of its own ([`sync_with_found`]), and then with each of `mailboxes` that the
+/// replica still uses ([`crate::sync_with_mailbox`]), which it records.
 fn run_syncs<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	network: &Network,
-	(peers, found): (Vec<crate::Replica>, &BTreeSet<[u8; 32]>),
+	(peers, found, mailboxes): (
+		Vec<crate::Replica>,
+		&BTreeSet<[u8; 32]>,
+		&BTreeSet<MailboxId>,
+	),
 	now: &(dyn Fn() -> u64 + Sync),
 	rng: &(dyn Fn() -> R + Sync),
-) -> Result<Vec<SyncedWith>, NodeError> {
+) -> Result<(Vec<SyncedWith>, Vec<MailboxSyncedWith>), NodeError> {
 	catch_unwind(AssertUnwindSafe(|| {
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
-		Ok(sync_with_found(
-			&mut library,
-			network,
-			peers,
-			found,
-			now,
-			&mut rng(),
-		))
+		let synced = sync_with_found(&mut library, network, peers, found, now, &mut rng());
+		let mut through = Vec::new();
+		if !mailboxes.is_empty() {
+			let records = library.sync_records(rng())?;
+			through = sync_mailboxes_in(
+				&mut library,
+				network,
+				Some(&records),
+				Some(mailboxes),
+				now,
+				&mut rng(),
+			)?;
+		}
+		Ok((synced, through))
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
 }
@@ -1831,6 +2055,7 @@ impl State {
 	/// takes changes in, so that none is passed over.
 	fn took_in(&mut self) -> Result<(), NodeError> {
 		self.holder.peers = self.watch.peers()?;
+		self.holder.mailboxes = in_use(&self.watch);
 		self.refresh_callers();
 		if let Some(network) = &self.network {
 			self.watch.follow_relay(network)?;
@@ -1883,9 +2108,10 @@ impl State {
 		}
 	}
 
-	/// The replicas to connect to now, and the asks that connecting answers, if there are
-	/// any: those asked for, or else those that [`Holder::due`] says.
-	fn due(&mut self) -> Option<(Vec<[u8; 32]>, Vec<i64>)> {
+	/// The replicas to connect to now, the mailboxes to sync with after them, and the asks
+	/// that connecting answers, if there are any: those asked for, or else those that
+	/// [`Holder::due`] and [`Holder::mailboxes_due`] say.
+	fn due(&mut self) -> Option<Due> {
 		let asked: Option<BTreeSet<EntityId>> = if self.asks.is_empty() {
 			None
 		} else if self.asks.iter().any(|(_, replica)| replica.is_none()) {
@@ -1898,13 +2124,16 @@ impl State {
 					.collect(),
 			)
 		};
-		let due = self.holder.due(asked.as_ref(), Instant::now());
-		if due.is_empty() && self.asks.is_empty() {
+		let all = self.asks.iter().any(|(_, replica)| replica.is_none());
+		let now = Instant::now();
+		let mailboxes = self.holder.mailboxes_due(all, now);
+		let due = self.holder.due(asked.as_ref(), now);
+		if due.is_empty() && mailboxes.is_empty() && self.asks.is_empty() {
 			return None;
 		}
 		let asked: Vec<i64> = self.asks.drain(..).map(|(ask, _)| ask).collect();
 		self.answering.extend(asked.iter().copied());
-		Some((due, asked))
+		Some((due, mailboxes, asked))
 	}
 
 	/// Reads again who may call the endpoint, as changes came, and tells the endpoint.
@@ -1973,6 +2202,43 @@ impl State {
 
 	/// Notes a sync that ended: records it, tells the program, and answers the asks it
 	/// answers.
+	/// Takes in the end of a pass of removals: records the syncs that it ran, and when the
+	/// next is due.
+	fn pass_ended(
+		&mut self,
+		(pass, kept): (Result<RemovalPass, NodeError>, usize),
+		holding: &Holding<'_>,
+		told: &mut dyn FnMut(Held),
+	) -> Result<(), NodeError> {
+		let now = (holding.now)();
+		self.connecting = false;
+		// A pass that had room for no more is followed by another soon.
+		let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies > 0);
+		self.remove_at = Instant::now()
+			+ if soon {
+				REMOVE_SOON
+			} else {
+				holding.check.wait
+			};
+		if let Ok(pass) = &pass {
+			for with in pass.synced.iter().filter(|with| tried(with)) {
+				let Some(endpoint) = with.replica.endpoint else {
+					continue;
+				};
+				// One not reached at its addresses is away, as for a sync.
+				if matches!(with.synced, Err(NodeError::NotReached { .. })) {
+					self.holder.unreached.insert(endpoint);
+					continue;
+				}
+				let counted = counts(&with.synced);
+				self.holder.synced(endpoint, &counted, kept);
+				self.records.record_sync(with.replica.id, now, counted)?;
+			}
+		}
+		told(Held::Removed(pass));
+		Ok(())
+	}
+
 	fn ended(
 		&mut self,
 		ended: Finished,
@@ -2006,32 +2272,7 @@ impl State {
 		self.running -= 1;
 		let now = (holding.now)();
 		if let Finished::Removed(pass, kept) = ended {
-			self.connecting = false;
-			// A pass that had room for no more is followed by another soon.
-			let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies > 0);
-			self.remove_at = Instant::now()
-				+ if soon {
-					REMOVE_SOON
-				} else {
-					holding.check.wait
-				};
-			if let Ok(pass) = &pass {
-				for with in pass.synced.iter().filter(|with| tried(with)) {
-					let Some(endpoint) = with.replica.endpoint else {
-						continue;
-					};
-					// One not reached at its addresses is away, as for a sync.
-					if matches!(with.synced, Err(NodeError::NotReached { .. })) {
-						self.holder.unreached.insert(endpoint);
-						continue;
-					}
-					let counted = counts(&with.synced);
-					self.holder.synced(endpoint, &counted, kept);
-					self.records.record_sync(with.replica.id, now, counted)?;
-				}
-			}
-			told(Held::Removed(pass));
-			return Ok(());
+			return self.pass_ended((pass, kept), holding, told);
 		}
 		self.no_longer_waits(&ended);
 		// What the sync brought counts as having come before its end, and what another
@@ -2059,7 +2300,11 @@ impl State {
 				// the next sync, as they are read again.
 				self.version = self.version.wrapping_sub(1);
 			}
-			Finished::Synced(Ok(synced), kept, asked) => {
+			Finished::Synced(Ok((synced, through)), kept, asked) => {
+				for with in through {
+					self.holder.mailbox_synced(&with, kept);
+					told(Held::Mailbox(with));
+				}
 				for with in synced {
 					if !tried(&with) {
 						continue;
@@ -2139,6 +2384,26 @@ struct Holder {
 	appear_wait: Duration,
 	/// A source of jitter for the wait after a replica appears.
 	jitter: u64,
+	/// The mailboxes that the replica uses, by ID.
+	mailboxes: BTreeSet<MailboxId>,
+	/// When it last began a sync with each mailbox, by ID.
+	began: BTreeMap<MailboxId, Instant>,
+	/// How many changes the replica kept after its last sync with each mailbox, by ID, as
+	/// for the other replicas.
+	seen: BTreeMap<MailboxId, usize>,
+	/// When the count of changes last grew.
+	changed: Option<Instant>,
+}
+
+/// The mailboxes that a library's replica uses, by ID; none if the personal space cannot be
+/// read, as the next change taken in reads them again.
+fn in_use(library: &Library) -> BTreeSet<MailboxId> {
+	library
+		.mailboxes_in_use()
+		.unwrap_or_default()
+		.into_iter()
+		.map(|used| used.mailbox)
+		.collect()
 }
 
 impl Holder {
@@ -2155,7 +2420,56 @@ impl Holder {
 			quiet: holding.quiet,
 			appear_wait: holding.appear_wait,
 			jitter: u64::from_le_bytes(library.endpoint()[..8].try_into().unwrap_or_default()),
+			mailboxes: in_use(library),
+			began: BTreeMap::new(),
+			seen: BTreeMap::new(),
+			changed: None,
 		})
+	}
+
+	/// The mailboxes to sync with now, which it notes as begun: on the occasions on which it
+	/// connects to a replica at the addresses that it states (sync specification, section
+	/// 5): once the while after the role is taken is over, if it has not synced with one
+	/// since; five minutes after it last began to; once the changes have been quiet a while,
+	/// if new ones came since it last began to, other than those that its last sync brought;
+	/// and, `all`, when another program asks it to sync with all.
+	fn mailboxes_due(&mut self, all: bool, now: Instant) -> BTreeSet<MailboxId> {
+		let from = self.taken.map(|taken| taken + self.appear_wait);
+		let changed = self.changed.filter(|changed| now >= *changed + self.quiet);
+		let mut due = BTreeSet::new();
+		for mailbox in &self.mailboxes {
+			let began = self.began.get(mailbox).copied();
+			let behind = self.seen.get(mailbox).is_none_or(|seen| *seen < self.kept);
+			let is_due = all
+				|| from.is_some_and(|from| {
+					now >= from
+						&& began.is_none_or(|began| {
+							began < from
+								|| now >= began + ADDRESS_EVERY
+								|| (behind && changed.is_some_and(|changed| began < changed))
+						})
+				});
+			if is_due {
+				due.insert(*mailbox);
+			}
+		}
+		for mailbox in &due {
+			self.began.insert(*mailbox, now);
+		}
+		self.began
+			.retain(|mailbox, _| self.mailboxes.contains(mailbox));
+		self.seen
+			.retain(|mailbox, _| self.mailboxes.contains(mailbox));
+		due
+	}
+
+	/// Notes a sync with a mailbox, which began when the replica kept `kept` changes: once
+	/// it is done, the mailbox has seen those, and what it brought.
+	fn mailbox_synced(&mut self, with: &MailboxSyncedWith, kept: usize) {
+		if let Ok((received, _)) = with.counts() {
+			let seen = self.seen.entry(with.mailbox.mailbox).or_default();
+			*seen = (*seen).max(kept + received);
+		}
 	}
 
 	/// Notes that the holder took the role, and started its endpoint: the replicas it finds
@@ -2169,9 +2483,10 @@ impl Holder {
 	fn counted(&mut self, kept: usize, now: Instant) {
 		if kept > self.kept {
 			self.grew = Some(now);
+			self.changed = Some(now);
 		}
 		if kept < self.kept {
-			for seen in self.synced.values_mut() {
+			for seen in self.synced.values_mut().chain(self.seen.values_mut()) {
 				*seen = (*seen).min(kept);
 			}
 		}
@@ -2403,7 +2718,7 @@ mod tests {
 			.expect("states");
 		state
 			.ended(
-				Finished::Synced(Ok(Vec::new()), 0, Vec::new()),
+				Finished::Synced(Ok((Vec::new(), Vec::new())), 0, Vec::new()),
 				&holding,
 				&mut |_| {},
 			)

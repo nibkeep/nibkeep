@@ -7367,6 +7367,9 @@ pub(crate) fn held(
 		),
 		nibkeep_node::Held::Answered(answered) => self::answered(answered, json, output),
 		nibkeep_node::Held::Synced(with) => synced_with(std::slice::from_ref(with), json, output),
+		nibkeep_node::Held::Mailbox(with) => {
+			synced_through(std::slice::from_ref(with), json, output)
+		}
 		nibkeep_node::Held::Checked(run) if run.damaged > 0 => progress(
 			&format!(
 				"A check found {} damaged; a sealed copy comes again from another device, and an original stays as it is.",
@@ -8220,6 +8223,514 @@ pub(crate) fn migrations(
 		writeln!(
 			output,
 			"nib migrate --yes moves them now; any write or sync here does too."
+		)?;
+	}
+	Ok(())
+}
+
+/// A mailbox that `nib mailbox list` shows: the mailbox as the spaces here name it, with
+/// their names, what this device recorded of its last sync with it, and how it stands, as it
+/// answered, or why it did not.
+pub(crate) struct ListedMailbox {
+	pub(crate) mailbox: nibkeep_node::UsedMailbox,
+	pub(crate) spaces: Vec<(nibkeep_node::MailboxUse, String)>,
+	pub(crate) record: Option<nibkeep_node::MailboxSyncRecord>,
+	pub(crate) state: Result<
+		(
+			nibkeep_node::mailbox::Welcome,
+			nibkeep_node::mailbox::MailboxState,
+		),
+		nibkeep_node::NodeError,
+	>,
+}
+
+/// A mailbox for people: `your mailbox 3f2…` or `Ada's mailbox 3f2…`, with its host.
+fn mailbox_text(used: &nibkeep_node::UsedMailbox) -> String {
+	let whose = if used.own {
+		"your".to_owned()
+	} else {
+		format!(
+			"{}'s",
+			shown(used.owner_name.as_deref().unwrap_or("another person"))
+		)
+	};
+	format!("{whose} mailbox {} at {}", used.mailbox, used.at)
+}
+
+fn mailbox_json(used: &nibkeep_node::UsedMailbox) -> serde_json::Value {
+	json!({
+		"mailbox": used.mailbox.to_string(),
+		"relay": nibkeep_node::endpoint_text(&used.relay),
+		"at": used.at.to_string(),
+		"owner": used.owner.to_string(),
+		"owner_name": used.owner_name,
+		"own": used.own,
+		"logs": used.logs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+	})
+}
+
+/// What a sync with a mailbox sent and received, for people.
+fn through_text(synced: &nibkeep_node::mailbox::MailboxSynced) -> String {
+	let mut sent = nibkeep_node::Counts::default();
+	let mut received = nibkeep_node::Counts::default();
+	for log in &synced.logs {
+		add(&mut sent, &log.sent);
+		add(&mut received, &log.received);
+	}
+	format!(
+		"sent {}, received {}",
+		counts_text(&sent),
+		counts_text(&received)
+	)
+}
+
+fn through_json(with: &nibkeep_node::MailboxSyncedWith) -> serde_json::Value {
+	let upkeep = &with.upkeep;
+	let mut value = json!({
+		"mailbox": mailbox_json(&with.mailbox),
+		"refused": with.refused,
+		"owner_device": upkeep.owner,
+		"set_owners": upkeep.owners,
+		"set_logs": upkeep.logs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		"ordered": upkeep.ordered.iter().map(|(number, order)| json!({
+			"number": number,
+			"order": order_json(order),
+		})).collect::<Vec<_>>(),
+		"cancelled": upkeep.cancelled,
+		"objected": upkeep.objected,
+	});
+	match &with.synced {
+		Ok(done) => {
+			value["spaces"] = spaces_json(&done.logs);
+			value["deleted"] = paths_json(&with.deleted);
+		}
+		Err(error) => value["error"] = json!(error.to_string()),
+	}
+	value
+}
+
+/// Prints the syncs with the mailboxes.
+pub(crate) fn synced_through(
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let value = synced.iter().map(through_json).collect();
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	through_lines(synced, output)
+}
+
+fn through_lines(
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	for with in synced {
+		let mailbox = mailbox_text(&with.mailbox);
+		match &with.synced {
+			Ok(done) => writeln!(output, "Synced through {mailbox}: {}.", through_text(done))?,
+			Err(error) => writeln!(output, "{}: {error}.", capitalized(&mailbox))?,
+		}
+		let upkeep = &with.upkeep;
+		for (number, order) in &upkeep.ordered {
+			writeln!(
+				output,
+				"Ordered it to {} (order {number}).",
+				order_text(order)
+			)?;
+		}
+		if !upkeep.cancelled.is_empty() {
+			writeln!(
+				output,
+				"Cancelled its {} {}, which this device disagrees with.",
+				if upkeep.cancelled.len() == 1 {
+					"order"
+				} else {
+					"orders"
+				},
+				numbers_text(&upkeep.cancelled)
+			)?;
+		}
+		if !upkeep.objected.is_empty() {
+			writeln!(
+				output,
+				"Objected to its {} {}, which this device disagrees with: they wait for the mailbox's owner.",
+				if upkeep.objected.len() == 1 {
+					"order"
+				} else {
+					"orders"
+				},
+				numbers_text(&upkeep.objected)
+			)?;
+		}
+		refused_text(with.refused, output)?;
+		deleted_text(&with.deleted, output)?;
+	}
+	Ok(())
+}
+
+/// Prints the syncs with the user's other devices, then with the mailboxes: in JSON, one
+/// array, whose mailboxes' entries have `mailbox` where the devices' have `replica`.
+pub(crate) fn synced_with_all(
+	(synced, through): (
+		&[nibkeep_node::SyncedWith],
+		&[nibkeep_node::MailboxSyncedWith],
+	),
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let mut buffer = Vec::new();
+		synced_with(synced, true, &mut buffer)?;
+		let mut value: Vec<serde_json::Value> =
+			serde_json::from_slice(&buffer).map_err(std::io::Error::from)?;
+		value.extend(through.iter().map(through_json));
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	synced_with(synced, false, output)?;
+	through_lines(through, output)
+}
+
+fn capitalized(text: &str) -> String {
+	let mut chars = text.chars();
+	chars.next().map_or_else(String::new, |first| {
+		first.to_uppercase().chain(chars).collect()
+	})
+}
+
+fn numbers_text(numbers: &[u64]) -> String {
+	numbers
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+/// What an order asks, for people, after "to".
+fn order_text(order: &nibkeep_node::mailbox::Order) -> String {
+	use nibkeep_node::mailbox::Order;
+	match order {
+		Order::Purge { log, change } => format!("carry out the purge {change} in {log}"),
+		Order::BadItems { log, items } => format!(
+			"destroy {} in {log}",
+			count(items.len(), "bad item", "bad items")
+		),
+		Order::Release { log, blobs } => format!(
+			"release {} kept in {log}",
+			count(blobs.len(), "file", "files")
+		),
+		Order::RemoveLog { log } => format!("destroy what it holds of {log}"),
+		Order::Close => "close, destroying all it holds".to_owned(),
+	}
+}
+
+fn order_json(order: &nibkeep_node::mailbox::Order) -> serde_json::Value {
+	use nibkeep_node::mailbox::Order;
+	match order {
+		Order::Purge { log, change } => {
+			json!({"kind": "purge", "log": log.to_string(), "change": change.to_string()})
+		}
+		Order::BadItems { log, items } => json!({
+			"kind": "bad_items",
+			"log": log.to_string(),
+			"items": items.len(),
+		}),
+		Order::Release { log, blobs } => json!({
+			"kind": "release",
+			"log": log.to_string(),
+			"files": blobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		}),
+		Order::RemoveLog { log } => json!({"kind": "remove_log", "log": log.to_string()}),
+		Order::Close => json!({"kind": "close"}),
+	}
+}
+
+/// Prints a mailbox opened, and the sync with it that followed.
+pub(crate) fn mailbox_opened(
+	record: &nibkeep_node::MailboxRecord,
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"mailbox": record.mailbox.to_string(),
+				"relay": nibkeep_node::endpoint_text(&record.relay),
+				"at": record.at.to_string(),
+				"kept": record.kept,
+				"synced": synced.iter().map(through_json).collect::<Vec<_>>(),
+			}),
+			output,
+		);
+	}
+	writeln!(
+		output,
+		"Opened the mailbox {} at {}, and put your personal space in it: it keeps files of up to {} until you release them, larger ones for 30 days at most.",
+		record.mailbox,
+		record.at,
+		size_text(record.kept)
+	)?;
+	through_lines(synced, output)?;
+	writeln!(
+		output,
+		"Your other devices use it once they learn of it, at their next sync with this one. Put a shared space in it with nib mailbox add."
+	)?;
+	Ok(())
+}
+
+/// Prints a space put in a mailbox.
+pub(crate) fn mailbox_named(
+	(name, space): (&str, nibkeep_base::SpaceId),
+	used: &nibkeep_node::UsedMailbox,
+	kept: u64,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"space": space.to_string(),
+				"mailbox": mailbox_json(used),
+				"kept": kept,
+			}),
+			output,
+		);
+	}
+	writeln!(
+		output,
+		"Put {} in {}, which keeps its files of up to {} until they are released. Its devices sync through it from their next sync.",
+		shown(name),
+		mailbox_text(used),
+		size_text(kept)
+	)?;
+	Ok(())
+}
+
+/// Prints a space taken out of a mailbox, and the order to destroy what the mailbox held of
+/// it, if one was given, or why it failed.
+pub(crate) fn mailbox_unnamed(
+	(name, mailbox): (&str, nibkeep_base::MailboxId),
+	ordered: Option<&Result<Vec<u64>, nibkeep_node::NodeError>>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let ordered = match ordered {
+			None => serde_json::Value::Null,
+			Some(Ok(made)) => json!({ "orders": made }),
+			Some(Err(error)) => json!({ "error": error.to_string() }),
+		};
+		return print_json(
+			&json!({ "mailbox": mailbox.to_string(), "ordered": ordered }),
+			output,
+		);
+	}
+	writeln!(output, "Took {} out of the mailbox {mailbox}.", shown(name))?;
+	match ordered {
+		Some(Ok(made)) if !made.is_empty() => writeln!(
+			output,
+			"Ordered the mailbox to destroy what it holds of it, which it does after its wait (order {}).",
+			numbers_text(made)
+		)?,
+		Some(Err(error)) => writeln!(
+			output,
+			"The mailbox was not told to destroy what it holds of it: {error}. Your devices tell it at their next sync with it, while it holds another space of yours; or close it with nib mailbox close."
+		)?,
+		_ => {}
+	}
+	Ok(())
+}
+
+/// Prints what a mailbox of the person's was asked.
+pub(crate) fn mailbox_asked(
+	used: &nibkeep_node::UsedMailbox,
+	ask: &nibkeep_node::MailboxAsk,
+	made: &[u64],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	use nibkeep_node::MailboxAsk;
+	if json {
+		return print_json(
+			&json!({ "mailbox": mailbox_json(used), "orders": made }),
+			output,
+		);
+	}
+	let mailbox = mailbox_text(used);
+	match ask {
+		MailboxAsk::Cancel(number) => {
+			writeln!(output, "Cancelled the order {number} of {mailbox}.")?;
+		}
+		MailboxAsk::Lift(number) => writeln!(
+			output,
+			"Lifted the objections to the order {number} of {mailbox}: it waits its time again."
+		)?,
+		MailboxAsk::Wait(days) => writeln!(
+			output,
+			"{} waits {} before it carries out an order.",
+			capitalized(&mailbox),
+			count(usize::try_from(*days).unwrap_or(usize::MAX), "day", "days")
+		)?,
+		MailboxAsk::Close => writeln!(
+			output,
+			"Ordered {mailbox} to close, which it does after its wait (order {}); nib mailbox cancel keeps it.",
+			numbers_text(made)
+		)?,
+		MailboxAsk::RemoveLogs(_) => writeln!(
+			output,
+			"Ordered {mailbox} to destroy what it holds of those spaces (order {}).",
+			numbers_text(made)
+		)?,
+	}
+	Ok(())
+}
+
+/// Prints the mailboxes that the device uses, as `nib mailbox list` shows them.
+pub(crate) fn mailboxes(
+	listed: &[ListedMailbox],
+	zone: &jiff::tz::TimeZone,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let value = listed.iter().map(listed_mailbox_json).collect();
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	if listed.is_empty() {
+		writeln!(
+			output,
+			"You use no mailbox. Open one with the link that a relay's operator gives you: nib mailbox open LINK."
+		)?;
+		return Ok(());
+	}
+	for (n, listed) in listed.iter().enumerate() {
+		if n > 0 {
+			writeln!(output)?;
+		}
+		listed_text(listed, zone, output)?;
+	}
+	Ok(())
+}
+
+/// A mailbox as `nib mailbox list --json` shows it.
+fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
+	let mut value = mailbox_json(&listed.mailbox);
+	value["spaces"] = listed
+		.spaces
+		.iter()
+		.map(|(used, name)| {
+			json!({
+				"space": used.space.to_string(),
+				"name": name,
+				"kept": used.kept,
+				"chosen_by_another": used.by_other,
+			})
+		})
+		.collect();
+	value["sync"] = listed
+		.record
+		.as_ref()
+		.map_or(serde_json::Value::Null, |record| {
+			json!({
+				"synced": moment_json(record.synced),
+				"received": record.received,
+				"sent": record.sent,
+				"error": record.error,
+			})
+		});
+	match &listed.state {
+		Ok((welcome, state)) => {
+			value["owner_device"] = json!(welcome.owner);
+			value["storage"] = json!(state.storage);
+			value["used"] = json!(state.used);
+			value["wait_days"] = json!(state.wait);
+			value["orders"] = state
+				.orders
+				.iter()
+				.map(|open| {
+					json!({
+						"number": open.number,
+						"order": order_json(&open.order),
+						"made": moment_json(open.made),
+						"due": open.due.map(moment_json),
+						"objections": open.objections.len(),
+					})
+				})
+				.collect();
+		}
+		Err(error) => value["error"] = json!(error.to_string()),
+	}
+	value
+}
+
+/// Prints a mailbox as `nib mailbox list` shows it.
+fn listed_text(
+	listed: &ListedMailbox,
+	zone: &jiff::tz::TimeZone,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	writeln!(output, "{}", capitalized(&mailbox_text(&listed.mailbox)))?;
+	for (used, name) in &listed.spaces {
+		let chosen = if used.by_other {
+			", chosen by another person"
+		} else {
+			""
+		};
+		writeln!(
+			output,
+			"  {}: files of up to {} kept{chosen}",
+			shown(name),
+			size_text(used.kept)
+		)?;
+	}
+	match &listed.record {
+		Some(record) => match &record.error {
+			Some(error) => writeln!(
+				output,
+				"  Last sync failed {}: {error}",
+				moment_text(record.synced, zone)
+			)?,
+			None => writeln!(output, "  Synced {}", moment_text(record.synced, zone))?,
+		},
+		None => writeln!(output, "  Not synced from this device yet")?,
+	}
+	let (welcome, state) = match &listed.state {
+		Ok(answered) => answered,
+		Err(error) => {
+			writeln!(output, "  Not reached: {error}")?;
+			return Ok(());
+		}
+	};
+	if welcome.owner {
+		writeln!(
+			output,
+			"  Uses {} of {}; waits {} before it carries out an order",
+			amount_text(state.used),
+			size_text(state.storage),
+			count(
+				usize::try_from(state.wait).unwrap_or(usize::MAX),
+				"day",
+				"days"
+			)
+		)?;
+	}
+	for open in &state.orders {
+		let when = open.due.map_or_else(
+			|| {
+				format!(
+					"stopped by {}",
+					count(open.objections.len(), "objection", "objections")
+				)
+			},
+			|due| format!("due {}", moment_text(due, zone)),
+		);
+		writeln!(
+			output,
+			"  Order {}: to {}, {when}",
+			open.number,
+			order_text(&open.order)
 		)?;
 	}
 	Ok(())

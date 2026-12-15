@@ -19,6 +19,7 @@ mod keystore;
 mod kinds;
 mod languages;
 mod links;
+mod mailboxes;
 mod mcp;
 mod merges;
 mod nibsync;

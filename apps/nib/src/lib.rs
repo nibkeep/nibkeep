@@ -8,6 +8,7 @@
 mod clients;
 mod environment;
 mod escapes;
+mod mailboxes;
 mod mcp;
 mod output;
 mod plugins;
@@ -242,7 +243,10 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 		],
 	),
 	("Files and secrets", &["file", "policy", "secret"]),
-	("Devices and sharing", &["sync", "device", "space", "mcp"]),
+	(
+		"Devices and sharing",
+		&["sync", "device", "space", "mailbox", "mcp"],
+	),
 	("Plugins", &["plugin"]),
 	("Safekeeping", &["backup", "recovery", "purges"]),
 ];
@@ -773,6 +777,19 @@ pub enum Command {
 		/// What to do with devices.
 		#[command(subcommand)]
 		command: DeviceCommand,
+	},
+	/// Works with mailboxes, where devices leave changes for each other.
+	///
+	/// Through a mailbox, your devices, and the members of your spaces, sync when they are
+	/// never online at the same time. A mailbox is a store on a relay, which a relay's operator opens for you with a link.
+	/// Your devices leave your spaces' changes and files there sealed, as on a backup: the
+	/// relay holds no keys, and reads none of it. They sync with it as with each other, every
+	/// few minutes while one syncs for all, and as nib sync runs. A space names at most two
+	/// mailboxes, which only its admins choose.
+	Mailbox {
+		/// What to do with mailboxes.
+		#[command(subcommand)]
+		command: mailboxes::MailboxCommand,
 	},
 	/// Works with your backups on drives and network shares.
 	///
@@ -3342,6 +3359,9 @@ fn run_command<E: Environment>(
 		Command::Migrate { yes } => {
 			migrate_command(&mut library, *yes, cli.json, environment, output)
 		}
+		Command::Mailbox { command } => {
+			mailboxes::command(&mut library, command, cli, environment, output)
+		}
 		_ => library_command(&mut library, cli, &folder, environment, timings, output),
 	};
 	// An entity named ambiguously is told apart by what the library knows of each.
@@ -3891,6 +3911,10 @@ fn pair_command<E: Environment>(
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	let mut link = link;
+	if let Some(link) = link.as_mut() {
+		nibkeep_node::give_guest_pass(library, &network, link, &clock(environment));
+	}
 	// It waits at the link's relay, through which the new device reaches it.
 	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
@@ -4284,8 +4308,9 @@ fn sync_command<E: Environment>(
 	let json = cli.json;
 	// A device that sees itself revoked still syncs: a revocation it learns of may set that
 	// one aside.
-	// Without another device, there is nothing to look for on the network.
-	if library.peers()?.is_empty() {
+	// Without another device, or a mailbox, there is nothing to sync with.
+	let alone = library.peers()?.is_empty();
+	if alone && library.mailboxes_in_use()?.is_empty() {
 		return Err(NodeError::NoOtherReplicas.into());
 	}
 	// A program that syncs this device for all is asked to sync now; one that holds the role
@@ -4309,10 +4334,23 @@ fn sync_command<E: Environment>(
 	// It only connects, so that a device that connects to it learns at once to wait for
 	// another that answers, with nib sync --serve.
 	let network = library.network(cli.network(false))?;
-	output::progress("Looking for your other devices…", json, output)?;
 	let now = clock(environment);
-	let synced = nibkeep_node::sync_with_others(library, &network, wait, &now, environment.rng())?;
-	output::synced_with(&synced, json, output)?;
+	let synced = if alone {
+		Vec::new()
+	} else {
+		output::progress("Looking for your other devices…", json, output)?;
+		nibkeep_node::sync_with_others(library, &network, wait, &now, environment.rng())?
+	};
+	// Then the mailboxes, which hold what devices that are away left there.
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	let through = nibkeep_node::sync_with_mailboxes(
+		library,
+		&network,
+		Some(&records),
+		&now,
+		environment.rng(),
+	)?;
+	output::synced_with_all((&synced, &through), json, output)?;
 	// None found: they may be away, or kept out.
 	if !synced.is_empty()
 		&& synced
@@ -4334,7 +4372,8 @@ fn sync_command<E: Environment>(
 				!matches!(error, NodeError::NotFound | NodeError::NotReached { .. })
 			})
 		})
-		.count();
+		.count()
+		+ through.iter().filter(|with| with.synced.is_err()).count();
 	match failed {
 		0 => Ok(()),
 		failed => Err(CliError::SyncsFailed(failed)),
@@ -9974,6 +10013,10 @@ fn invite_command<E: Environment>(
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	let mut link = link;
+	if let Some(link) = link.as_mut() {
+		nibkeep_node::give_guest_pass(library, &network, link, &clock(environment));
+	}
 	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
 	output::invitation_code(

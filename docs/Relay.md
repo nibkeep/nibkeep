@@ -117,7 +117,7 @@ At its first start, the relay makes the key of its mailboxes' endpoint, which th
 sudo -u nibrelay nibrelay mailbox link --mailboxes /var/lib/nibrelay/mailboxes --host relay.example.org --storage 50GiB
 ```
 
-It writes the link, `nibkeep:mailbox/…`, signed by the endpoint's key. Give it to that person alone, by a channel that nobody else reads: whoever uses it first owns the mailbox, and it opens no other. They give it to NibKeep on one of their devices. A link opens a mailbox for 7 days, which `--days` changes. Sizes take KB, MB, GB and TB, or KiB, MiB, GiB and TiB. Where devices reach the mailboxes at another name or port, such as one that a router forwards, `--at HOST:PORT` names it.
+It writes the link, `nibkeep:mailbox/…`, signed by the endpoint's key. Give it to that person alone, by a channel that nobody else reads: whoever uses it first owns the mailbox, and it opens no other. They open it on one of their devices with `nib mailbox open LINK` ([Syncing through a mailbox](Mailboxes.md)). A link opens a mailbox for 7 days, which `--days` changes. Sizes take KB, MB, GB and TB, or KiB, MiB, GiB and TiB. Where devices reach the mailboxes at another name or port, such as one that a router forwards, `--at HOST:PORT` names it.
 
 **List the mailboxes,** with the room each takes, its logs, one for each space, its owner devices and its open orders:
 

@@ -1044,6 +1044,30 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(statements)
 	}
 
+	/// The statements that counting governing changes retract or replace, which the replica
+	/// can read: what takes away a value that counts only where a governing change states
+	/// it, such as a space's mailbox, whatever an ordinary change retracts.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn governing_retractions(
+		&self,
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<StatementId>, LogError> {
+		let mut retracted = BTreeSet::new();
+		let mut governed = false;
+		for id in self.read(self.history.governing())? {
+			let Some((status, read)) = self.governing_change(id, keys, &mut governed)? else {
+				continue;
+			};
+			if status == Status::Applied {
+				retracted.extend(read.fact.retracted().iter().copied());
+			}
+		}
+		Ok(retracted)
+	}
+
 	/// The listings of `key` by a recovery code, in the counting governing changes that list
 	/// it and that it made itself, as a device that recovered with a code lists itself: what
 	/// it shows a peer that does not know it yet

@@ -4,6 +4,7 @@
 
 - [Getting started](Getting-started.md)
   - [Serving a library from a NAS](NAS.md)
+  - [Syncing through a mailbox](Mailboxes.md)
   - [Running a relay](Relay.md)
 - [Design guidelines](Design.md)
 - [Technical design](Technical-design.md)

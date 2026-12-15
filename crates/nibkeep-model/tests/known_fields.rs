@@ -87,4 +87,14 @@ fn a_field_added_after_version_1_is_kept_as_from_a_later_version() {
 		assert!(fields::is_later_governing(&field), "{field}");
 		assert!(!fields::is_governing(&field), "{field}");
 	}
+	// Only a mailbox's record is stated in governing changes, where it counts by the rules
+	// for fields that version 1 does not know: an admin's alone, in a space with members.
+	for field in fields::ADDED_LATER {
+		assert_eq!(
+			fields::is_stated_governing(&field),
+			field == fields::MAILBOX,
+			"{field}"
+		);
+	}
+	assert!(fields::is_stated_governing(&fields::ROLE));
 }
