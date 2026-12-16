@@ -107,7 +107,8 @@ pub struct Exported {
 	/// Their bytes.
 	pub bytes: u64,
 	/// The blobs whose bytes went while it copied, or were lost, which the export holds no
-	/// more: the relay that imports it asks for them again.
+	/// more: the relay that imports it asks for them again. The relay that exports drops
+	/// them only as it reads them itself.
 	pub lost: usize,
 }
 
@@ -306,13 +307,14 @@ impl MailboxStore {
 		to: &Path,
 	) -> Result<bool, TransferError> {
 		if blob.whole {
-			let read = objects::read_from(
+			let read = objects::read_or_keep(
 				self,
 				(mailbox, &blob.space, blob.log),
 				&blob.sealed,
 				blob.length,
 				0,
 				place,
+				false,
 			)?;
 			return Ok(match read {
 				Read::Bytes(mut reader) => {
@@ -350,6 +352,14 @@ impl MailboxStore {
 			&path,
 			OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
 		)?;
+		let tables: i64 = export.query_row(
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'mailboxes'",
+			[],
+			|row| row.get(0),
+		)?;
+		if tables == 0 {
+			return Err(not_an_export());
+		}
 		let version: i64 = export.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 		if version != VERSION {
 			return Err(TransferError::Version(version));
@@ -397,8 +407,13 @@ impl MailboxStore {
 		imported.dropped = dropped.len();
 		let db = self.lock();
 		let attached = Attached::new(&db, &path, "import")?;
+		let mut taken = taken;
 		let transaction = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-		takes(&transaction, mailbox)?;
+		if let Err(error) = takes(&transaction, mailbox) {
+			// Another import took it meanwhile, and its files are those of the folder now.
+			taken.done = matches!(error, TransferError::Kept(_));
+			return Err(error);
+		}
 		transaction.execute(
 			"CREATE TEMP TABLE log_map (old INTEGER PRIMARY KEY, new INTEGER NOT NULL)",
 			[],

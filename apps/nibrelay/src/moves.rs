@@ -88,9 +88,13 @@ pub(crate) fn run(
 	let store = MailboxStore::open(folder, Settings::default())
 		.map_err(|error| Fault::Failed(error.to_string()))?;
 	if let Some(bucket) = bucket.open().map_err(Fault::Settings)? {
+		let place = bucket.place().to_string();
 		store
 			.use_bucket(bucket)
 			.map_err(|error| Fault::Failed(error.to_string()))?;
+		if !crate::bucket::holds_its_objects(&store).map_err(Fault::Failed)? {
+			return Err(Fault::Settings(crate::bucket::wrong_bucket(&place)));
+		}
 	}
 	match command {
 		MoveCommand::Backup { folder: copy } => backup(&store, &copy),

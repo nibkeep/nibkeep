@@ -149,7 +149,7 @@ sudo install -m 600 -o nibrelay /dev/null /etc/nibkeep/relay-bucket.keys
 sudoedit /etc/nibkeep/relay-bucket.keys
 ```
 
-The file must be readable by the user `nibrelay` alone; the relay never writes the secret anywhere. A path after the bucket's name in the URL begins every object's key, so that several relays can share a bucket. The journal names the bucket as the relay starts. A key that the bucket refuses ends it with status 2; a bucket that does not answer leaves the files on the disk until it does. Once files are in the bucket, the relay does not start without it. The bucket's service sees objects of sealed bytes, their sizes and when they come and go, under random names that tell nothing of their mailboxes.
+The file must be readable by the user `nibrelay` alone; the relay never writes the secret anywhere. A path after the bucket's name in the URL begins every object's key, so that several relays can share a bucket. The journal names the bucket as the relay starts. A key that the bucket refuses, or a bucket that holds none of the files that the relay put there, as by a wrong URL or prefix, ends it with status 2; a bucket that does not answer leaves the files on the disk until it does. Once files are in the bucket, the relay does not start without it. The bucket's service sees objects of sealed bytes, their sizes and when they come and go, under random names that tell nothing of their mailboxes.
 
 **Back up** the mailboxes while the relay runs, into a new or empty folder:
 

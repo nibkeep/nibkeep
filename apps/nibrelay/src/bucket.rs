@@ -85,22 +85,44 @@ pub(crate) fn attach(store: &MailboxStore, options: &BucketOptions) -> Result<()
 		}
 		return Ok(());
 	};
-	match bucket.check() {
-		Ok(()) => {}
+	let place = bucket.place().to_string();
+	let answers = match bucket.check() {
+		Ok(()) => true,
 		Err(error) if error.refuses_the_keys() => {
 			return Err(NotStarted::Settings(format!(
-				"the bucket at {} refuses its key: {error}",
-				bucket.place()
+				"the bucket at {place} refuses its key: {error}"
 			)));
 		}
 		// It may come back: until then, whole blobs wait in the folder.
-		Err(error) => line(&format!(
-			"Warning: {error}. Whole blobs wait in the folder until it answers."
-		)),
-	}
+		Err(error) => {
+			line(&format!(
+				"Warning: {error}. Whole blobs wait in the folder until it answers."
+			));
+			false
+		}
+	};
 	store
 		.use_bucket(bucket)
-		.map_err(|error| NotStarted::Failed(error.to_string()))
+		.map_err(|error| NotStarted::Failed(error.to_string()))?;
+	if answers && !holds_its_objects(store).map_err(NotStarted::Failed)? {
+		return Err(NotStarted::Settings(wrong_bucket(&place)));
+	}
+	Ok(())
+}
+
+/// Whether the mailboxes' bucket holds what their database names there: a wrong URL, bucket
+/// or prefix would have every read drop a blob as lost.
+pub(crate) fn holds_its_objects(store: &MailboxStore) -> Result<bool, String> {
+	store
+		.bucket_holds_its_objects()
+		.map_err(|error| format!("cannot check the bucket: {error}"))
+}
+
+/// Why a bucket that lacks the mailboxes' objects is refused.
+pub(crate) fn wrong_bucket(place: &str) -> String {
+	format!(
+		"the bucket at {place} holds none of the objects that the mailboxes name there: check its URL, its prefix and its region"
+	)
 }
 
 /// A thread that takes whole blobs to the bucket and deletes the objects of blobs that

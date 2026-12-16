@@ -378,6 +378,26 @@ fn a_relay_with_a_bucket_takes_whole_blobs_there_as_it_runs() {
 	assert_eq!(running.signal("TERM"), Some(0));
 	#[cfg(not(unix))]
 	drop(running);
+	// Nor with another bucket, as by a wrong prefix, where every read would find them lost.
+	let other = FakeBucket::start().expect("a bucket");
+	let elsewhere = folder.join("elsewhere");
+	std::fs::create_dir_all(&elsewhere).expect("a folder");
+	let wrong = [
+		arguments
+			.iter()
+			.take_while(|argument| **argument != "--bucket")
+			.map(|argument| (*argument).to_owned())
+			.collect(),
+		bucket_options(&other, &elsewhere),
+	]
+	.concat();
+	let wrong: Vec<&str> = wrong.iter().map(String::as_str).collect();
+	let output = run(&wrong, &[]);
+	assert_eq!(output.status.code(), Some(2), "{output:?}");
+	assert!(
+		String::from_utf8_lossy(&output.stderr).contains("holds none of the objects"),
+		"{output:?}"
+	);
 	// Without the bucket, its mailboxes' blobs are out of reach: it does not start.
 	let without: Vec<&str> = arguments
 		.iter()

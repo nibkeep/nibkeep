@@ -324,7 +324,10 @@ fn an_export_leaves_out_a_blob_whose_bytes_were_lost() {
 	let export = folder("transfer-lost-bytes-export");
 	let exported = world.store.export(world.mailbox, &export).expect("exports");
 	assert_eq!((exported.blobs, exported.lost), (2, 1));
-	// The relay that exports asks for it again too.
+	// The relay that exports drops nothing as an export reads, as it may have been given a
+	// wrong bucket; it drops the blob as it reads it itself.
+	assert!(!world.wanted().contains(&moved.1));
+	assert_eq!(world.download(&moved.1).expect("reads"), None);
 	assert!(world.wanted().contains(&moved.1));
 	world.assert_counted();
 	let other = World::new("transfer-lost-bytes-to");
@@ -346,6 +349,15 @@ fn an_import_refuses_what_is_no_export_of_this_version() {
 	let empty = folder("transfer-refusals-empty");
 	assert!(matches!(
 		other.store.import(&empty),
+		Err(TransferError::NotAnExport(_))
+	));
+	let unrelated = folder("transfer-refusals-unrelated");
+	rusqlite::Connection::open(unrelated.join(EXPORT))
+		.expect("opens")
+		.execute("CREATE TABLE notes (text TEXT)", [])
+		.expect("writes");
+	assert!(matches!(
+		other.store.import(&unrelated),
 		Err(TransferError::NotAnExport(_))
 	));
 	let export = folder("transfer-refusals-export");

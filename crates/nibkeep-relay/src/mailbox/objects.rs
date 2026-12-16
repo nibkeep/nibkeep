@@ -184,6 +184,8 @@ impl MailboxStore {
 			if waiting.is_empty() {
 				return Ok(moved);
 			}
+			// A pass that moved nothing ends it: the blobs left are written by connections.
+			let before = moved;
 			for blob in waiting {
 				if stop() {
 					return Ok(moved);
@@ -208,7 +210,38 @@ impl MailboxStore {
 					}
 				}
 			}
+			if moved == before {
+				return Ok(moved);
+			}
 		}
+	}
+
+	/// Whether the bucket holds an object that the database names, if it names any: a bucket
+	/// given by a wrong URL, bucket or prefix holds none, and reads from it would drop every
+	/// blob as lost.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the mailboxes have no bucket, the database fails, or the bucket
+	/// does not answer.
+	pub fn bucket_holds_its_objects(&self) -> Result<bool, MailboxError> {
+		let bucket = self.given_bucket()?;
+		let named: Option<(String, i64)> = self.read(|db| {
+			Ok(db
+				.query_row(
+					"SELECT i.object, b.size FROM in_bucket AS i
+					JOIN blobs AS b ON b.log = i.log AND b.sealed = i.sealed LIMIT 1",
+					[],
+					|row| Ok((row.get(0)?, row.get(1)?)),
+				)
+				.optional()?)
+		})?;
+		let Some((object, size)) = named else {
+			return Ok(true);
+		};
+		Ok(bucket
+			.head(&object)?
+			.is_some_and(|held| i64::try_from(held) == Ok(size)))
 	}
 
 	fn failed(&self) -> std::sync::MutexGuard<'_, Failed> {
@@ -590,11 +623,25 @@ pub(super) enum Read<'a> {
 /// dropped, so that the mailbox asks for it again.
 pub(super) fn read_from<'a>(
 	store: &'a MailboxStore,
+	blob: (&[u8], &[u8], i64),
+	sealed: &[u8],
+	size: u64,
+	offset: u64,
+	place: Place,
+) -> Result<Read<'a>, MailboxError> {
+	read_or_keep(store, blob, sealed, size, offset, place, true)
+}
+
+/// As [`read_from`], but a blob whose bytes are missing is dropped only if `heal` says so:
+/// an export, which may have been given another bucket by mistake, drops nothing.
+pub(super) fn read_or_keep<'a>(
+	store: &'a MailboxStore,
 	(mailbox, space, log): (&[u8], &[u8], i64),
 	sealed: &[u8],
 	size: u64,
 	offset: u64,
 	place: Place,
+	heal: bool,
 ) -> Result<Read<'a>, MailboxError> {
 	let offset = offset.min(size);
 	let blob = Waiting {
@@ -618,7 +665,9 @@ pub(super) fn read_from<'a>(
 			}
 			// Moved to the bucket meanwhile, gone, or lost.
 			let Some(object) = store.read(|db| Ok(object_of(db, log, sealed)?))? else {
-				store.drop_lost(&blob, None)?;
+				if heal {
+					store.drop_lost(&blob, None)?;
+				}
 				return Ok(Read::Gone);
 			};
 			object
@@ -628,7 +677,9 @@ pub(super) fn read_from<'a>(
 	if let Some(reader) = bucket.read_from(&object, offset, size - offset)? {
 		Ok(Read::Bytes(Box::new(reader)))
 	} else {
-		store.drop_lost(&blob, Some(&object))?;
+		if heal {
+			store.drop_lost(&blob, Some(&object))?;
+		}
 		Ok(Read::Gone)
 	}
 }

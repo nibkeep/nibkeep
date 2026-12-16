@@ -444,3 +444,20 @@ fn mailboxes_whose_blobs_are_in_a_bucket_need_it() {
 	));
 	assert_eq!(world.download(&sealed).expect("reads"), Some(bytes));
 }
+
+#[test]
+fn a_bucket_that_holds_none_of_the_named_objects_is_told_apart() {
+	let mut world = World::new("store-a-wrong-bucket");
+	assert!(world.store.bucket_holds_its_objects().expect("checks"));
+	let (bytes, sealed) = world.blob(2_000);
+	assert!(world.upload(&bytes, sealed, true));
+	world.store.move_to_bucket(&|| false).expect("moves");
+	assert!(world.store.bucket_holds_its_objects().expect("checks"));
+	// The same mailboxes given another bucket, as by a wrong prefix.
+	let other = FakeBucket::start().expect("a bucket");
+	let store = mailboxes(&world.folder, Settings::default(), &world.clock).expect("opens");
+	store
+		.use_bucket(other.client().expect("a client"))
+		.expect("takes it");
+	assert!(!store.bucket_holds_its_objects().expect("checks"));
+}
