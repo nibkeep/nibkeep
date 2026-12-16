@@ -30,7 +30,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Adds the file `name` of `files` to the personal space of the library held: its ID.
-fn add(files: &Path, name: &str) -> String {
+pub(crate) fn add(files: &Path, name: &str) -> String {
 	held::with_open(|library| {
 		let personal = library.personal_space();
 		let added = library.add_file(
@@ -168,7 +168,7 @@ impl Drop for Stop<'_> {
 /// A NAS, an archive node on a drive of its own, and a laptop in `laptop`'s `.nib` that
 /// joined it over connections on this computer, which keeps no file but those opened: both
 /// closed.
-fn nas_and_laptop(root: &Path, laptop: &str) -> (Closed, Closed) {
+pub(crate) fn nas_and_laptop(root: &Path, laptop: &str) -> (Closed, Closed) {
 	let mut rng = UnwrapErr(SysRng);
 	// On a drive of its own: two folders of this computer are otherwise on one disk, and the
 	// NAS's copies would count as the laptop's.

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use nibkeep_node::{Closed, Library, NodeError};
 
-use crate::{Failure, joining, pairing, recovery, syncing};
+use crate::{Failure, copies, joining, pairing, recovery, syncing};
 
 /// The library while it is unlocked.
 static LIBRARY: Mutex<Option<Closed>> = Mutex::new(None);
@@ -250,12 +250,14 @@ pub fn lock_secrets() {
 }
 
 /// Stops what the library that the app held did on the network, as it goes: syncing,
-/// adding a device and joining a space; and what the app itself stops and forgets
-/// ([`crate::App::let_go`]).
+/// adding a device and joining a space; forgets the check of a space's copies kept for its
+/// table of files ([`copies::forget`]); and has the app stop and forget what it does
+/// itself ([`crate::App::let_go`]).
 pub fn let_go() {
 	syncing::stop_serving();
 	pairing::stop_adding();
 	joining::stop();
+	copies::forget();
 	if let Some(app) = crate::APP.get() {
 		(app.let_go)();
 	}

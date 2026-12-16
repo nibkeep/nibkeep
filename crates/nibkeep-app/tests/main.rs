@@ -1,6 +1,8 @@
 //! The crate's integration tests, one binary of them: each file is a module.
 
+mod backups;
 mod calls;
+mod copies;
 mod devices;
 mod fetching;
 mod joining;

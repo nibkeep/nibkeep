@@ -120,3 +120,101 @@ fn devices_joining_is_refused_before_the_network_starts() {
 	}));
 	assert_eq!(no_copy["kind"], "request", "{no_copy}");
 }
+
+#[test]
+fn devices_are_listed_with_how_they_are_marked_which_changes_as_asked() {
+	let _turn = turn();
+	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
+	assert_eq!(ask(&json!({"op": "devices"}))["kind"], "locked");
+	made("lists devices");
+	let devices = ask(&json!({"op": "devices"}));
+	let listed = devices["devices"].as_array().expect("devices");
+	assert_eq!(listed.len(), 1, "{devices}");
+	let laptop = &listed[0];
+	assert_eq!(
+		(
+			&laptop["name"],
+			&laptop["this"],
+			&laptop["role"],
+			&laptop["away"]
+		),
+		(
+			&json!("laptop"),
+			&json!(true),
+			&json!("everyday"),
+			&json!(false)
+		),
+		"{devices}"
+	);
+	// No size set: a computer keeps a tenth of its disk.
+	assert!(laptop["keeps"].is_null(), "{devices}");
+	assert!(
+		laptop["keeps_now"].as_u64().is_some_and(|keeps| keeps > 0),
+		"{devices}"
+	);
+	assert_eq!(laptop["apps"], json!(["Example"]), "{devices}");
+	assert_eq!(laptop["replicas"].as_array().map(Vec::len), Some(1));
+	// Of syncing with itself, nothing.
+	assert_eq!(
+		(
+			&laptop["synced"],
+			&laptop["error"],
+			&laptop["seen"],
+			&laptop["present"],
+			&laptop["unreadable"]
+		),
+		(
+			&Json::Null,
+			&Json::Null,
+			&Json::Null,
+			&json!(false),
+			&json!(false)
+		),
+		"{devices}"
+	);
+	let id = laptop["id"].as_str().expect("an ID").to_owned();
+	assert_eq!(
+		ask(&json!({
+			"op": "mark_device", "id": id, "role": "archive", "away": true,
+			"keeps": 5_000_000_000_u64,
+		})),
+		json!({})
+	);
+	let marked = &ask(&json!({"op": "devices"}))["devices"][0];
+	assert_eq!(
+		(
+			&marked["role"],
+			&marked["away"],
+			&marked["keeps"],
+			&marked["keeps_now"]
+		),
+		(
+			&json!("archive"),
+			&json!(true),
+			&json!(5_000_000_000_u64),
+			&json!(5_000_000_000_u64)
+		),
+		"{marked}"
+	);
+	// Only what is given changes; a size of null is the default again.
+	assert_eq!(
+		ask(&json!({"op": "mark_device", "id": id, "keeps": null})),
+		json!({})
+	);
+	let marked = &ask(&json!({"op": "devices"}))["devices"][0];
+	assert_eq!(
+		(&marked["role"], &marked["away"]),
+		(&json!("archive"), &json!(true))
+	);
+	assert!(marked["keeps"].is_null(), "{marked}");
+	// Marks that are none, and devices that are none, are refused.
+	for refused in [
+		json!({"op": "mark_device", "id": id, "role": "vault"}),
+		json!({"op": "mark_device", "id": id, "away": "yes"}),
+		json!({"op": "mark_device", "id": id, "keeps": -1}),
+		json!({"op": "mark_device", "id": "the attic", "away": true}),
+	] {
+		assert_eq!(ask(&refused)["kind"], "request", "{refused}");
+	}
+	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
+}

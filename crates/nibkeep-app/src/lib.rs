@@ -13,7 +13,10 @@
 //!   keep the other devices out when none is found ([`firewall`]);
 //! - the spaces on this device ([`holding`]), making a space ([`spaces`]), recovery codes
 //!   ([`recovery`]), and syncing from login ([`at_login`]);
-//! - fetching a file that other devices hold, as it opens ([`fetching`]).
+//! - fetching a file that other devices hold, as it opens ([`fetching`]);
+//! - the person's devices, as an everyday device or an archive node, at home or away
+//!   ([`devices`]), the copies of a space's files on them, with files pinned to a device
+//!   ([`copies`]), and backups on drives and shares ([`backups`]).
 //!
 //! [`operations::answer`] answers all of them, by the names that every app's interface
 //! sends alike, which [`operations`] lists. An app names itself with [`start`] as each call
@@ -25,6 +28,9 @@
 //! `unsafe` code.
 
 pub mod at_login;
+pub mod backups;
+pub mod copies;
+pub mod devices;
 mod failure;
 pub mod fetching;
 pub mod firewall;

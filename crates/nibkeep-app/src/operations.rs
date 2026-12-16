@@ -68,7 +68,9 @@
 //!   `stop_adding` answers `{}`;
 //! - `join_space`: joins a space that someone shares ([`joining::join_space`]);
 //! - `fetch_file`: fetches a file that other devices hold ([`fetching::fetch_file`]);
-//! - `clear_opened`: removes the copies opened before ([`fetching::clear_opened`]).
+//! - `clear_opened`: removes the copies opened before ([`fetching::clear_opened`]);
+//! - `add_backup` and `update_backup`: makes a backup and updates it, or updates one, with
+//!   a library of their own ([`backups::add_backup`], [`backups::update_backup`]).
 //!
 //! # On the library, opened for them
 //!
@@ -76,7 +78,14 @@
 //!   spaces on this device ([`holding`]);
 //! - `create_space`: makes a space ([`spaces::create`]);
 //! - `recovery_codes`, `new_recovery_code`, `confirm_recovery_code`, `check_recovery_code`
-//!   and `revoke_recovery_code`: recovery codes ([`recovery`]).
+//!   and `revoke_recovery_code`: recovery codes ([`recovery`]);
+//! - `devices` and `mark_device`: the person's devices, and how each is marked
+//!   ([`devices::devices`], [`devices::mark_device`]);
+//! - `space_copies`, `copied_files`, `file_copies` and `pin_file`: the copies of a space's
+//!   files, the files as a table, the copies of one, and pinning files to a device
+//!   ([`copies`]);
+//! - `backups`, `edit_backup` and `remove_backup`: the person's backups, changing one, and
+//!   forgetting one ([`backups`]).
 //!
 //! A failure answers `{"error": message, "kind": kind}`, as [`Failure::answer`] says, and
 //! an operation on the library while it is locked fails with the kind `locked`.
@@ -85,11 +94,12 @@ use serde_json::{Value as Json, json};
 
 use crate::held::{self, with_open};
 use crate::{
-	Failure, at_login, fetching, holding, joining, pairing, recovery, setup, spaces, syncing, take,
+	Failure, at_login, backups, copies, devices, fetching, holding, joining, pairing, recovery,
+	setup, spaces, syncing, take,
 };
 
 /// The operations that the library, opened for them, answers.
-const OPEN: [&str; 11] = [
+const OPEN: [&str; 20] = [
 	"spaces_here",
 	"take_space",
 	"allow_space",
@@ -101,6 +111,15 @@ const OPEN: [&str; 11] = [
 	"confirm_recovery_code",
 	"check_recovery_code",
 	"revoke_recovery_code",
+	"devices",
+	"mark_device",
+	"space_copies",
+	"copied_files",
+	"file_copies",
+	"pin_file",
+	"backups",
+	"edit_backup",
+	"remove_backup",
 ];
 
 /// Answers the operation `op` of the request, the rest of which is `request`, if it is one
@@ -146,6 +165,9 @@ pub fn answer(op: &str, request: &mut Json) -> Option<Result<Json, Failure>> {
 		"join_space" => joining::join_space(request),
 		"fetch_file" => fetching::fetch_file(request),
 		"clear_opened" => fetching::clear_opened(request),
+		// Updating a backup, with a library of its own, so that the window's other calls go on.
+		"add_backup" => backups::add_backup(request),
+		"update_backup" => backups::update_backup(request),
 		op if OPEN.contains(&op) => with_open(|library| match op {
 			// The spaces on this device.
 			"spaces_here" => holding::spaces_here(library),
@@ -160,6 +182,17 @@ pub fn answer(op: &str, request: &mut Json) -> Option<Result<Json, Failure>> {
 			"confirm_recovery_code" => recovery::confirm(library, request),
 			"check_recovery_code" => recovery::check(library, request),
 			"revoke_recovery_code" => recovery::revoke(library, &take(request, "id")),
+			// The person's devices, and the copies of a space's files on them.
+			"devices" => devices::devices(library),
+			"mark_device" => devices::mark_device(library, request),
+			"space_copies" => copies::space_copies(library, request),
+			"copied_files" => copies::copied_files(library, request),
+			"file_copies" => copies::file_copies(library, request),
+			"pin_file" => copies::pin_file(library, request),
+			// The person's backups.
+			"backups" => backups::backups(library),
+			"edit_backup" => backups::edit_backup(library, request),
+			"remove_backup" => backups::remove_backup(library, request),
 			op => Err(Failure::Request(format!("there is no operation {op}"))),
 		}),
 		_ => return None,
