@@ -173,7 +173,45 @@ MAILBOX                               DAY (UTC)   TAKEN    GIVEN    CONNECTIONS
 
 A mailbox's ID gives its days alone, and `--json` a JSON object a line, for a program that bills by use. The relay counts what it gave in memory, and writes it each minute: a relay that stops abruptly loses up to a minute of it. What the relay forwards is not counted for each mailbox.
 
-**Back up** the folder whole: the key, the database `mailboxes.sqlite` and the files in `blobs`. Stop the relay while you copy it, or copy a snapshot of the file system. Without the key, the links and the devices no longer find the mailboxes. A copy restored misses what came after it was made; the devices send that again as they sync.
+**Keep whole files in a bucket** of a service that speaks S3's API, rather than on the relay's disk: the relay takes each file there within a minute of its coming whole, and keeps on its disk only the database, the key, and files while they come. Make the bucket and an access key that may read, write and delete in it, and give them in `/etc/nibkeep/relay.conf`, by the bucket's URL with its name as the path, the region, and a file that holds the key's ID on its first line and its secret on the second:
+
+```sh
+NIBKEEP_RELAY_BUCKET=https://s3.example.com/nibrelay-mailboxes
+NIBKEEP_RELAY_BUCKET_REGION=eu-central-1
+NIBKEEP_RELAY_BUCKET_KEYS=/etc/nibkeep/relay-bucket.keys
+```
+
+```sh
+sudo install -m 600 -o nibrelay /dev/null /etc/nibkeep/relay-bucket.keys
+sudoedit /etc/nibkeep/relay-bucket.keys
+```
+
+The file must be readable by the user `nibrelay` alone; the relay never writes the secret anywhere. A path after the bucket's name in the URL begins every object's key, so that several relays can share a bucket. The journal names the bucket as the relay starts. A key that the bucket refuses, or a bucket that holds none of the files that the relay put there, as by a wrong URL or prefix, ends it with status 2; a bucket that does not answer leaves the files on the disk until it does. Once files are in the bucket, the relay does not start without it. The bucket's service sees objects of sealed bytes, their sizes and when they come and go, under random names that tell nothing of their mailboxes.
+
+**Back up** the mailboxes while the relay runs, into a new or empty folder:
+
+```sh
+sudo -u nibrelay nibrelay mailbox backup /var/backups/nibrelay/2027-01-15 --mailboxes /var/lib/nibrelay/mailboxes
+```
+
+The copy holds the database as it was at one moment, the endpoint's key and the files on the disk; keep it from others, as it holds the key. Files in the bucket stay there, and the copy names them, so keep the bucket too. To restore the relay, or move it to another server, start it on the copy, with the same name and bucket. A copy restored misses what came after it was made, which the devices send again as they sync, and asks again for the files that went from the bucket since. Never run two relays on copies of the same mailboxes, nor with the same bucket and prefix: each would delete the files the other keeps. Without the key, the links and the devices no longer find the mailboxes.
+
+**Move a mailbox to another relay,** such as one closer to its owner, by its ID from `nibrelay mailbox list`. Export it on the relay that keeps it, with the bucket's settings if it has one, then copy the folder to the other relay and import it there:
+
+```sh
+sudo -u nibrelay nibrelay mailbox export 33b384c4-4e58-4b7a-a1ce-1eaff11200f3 /tmp/mailbox --mailboxes /var/lib/nibrelay/mailboxes
+sudo -u nibrelay nibrelay mailbox import /tmp/mailbox --mailboxes /var/lib/nibrelay/mailboxes --host relay2.example.org
+```
+
+The import writes the command that moves the mailbox's devices, such as `nib mailbox move 33b384c4-4e58-4b7a-a1ce-1eaff11200f3 --to 86m8kcpy…@relay2.example.org:53340`; send it to the mailbox's owner, who runs it on one of their devices ([Syncing through a mailbox](Mailboxes.md#when-it-moves)). That device leaves the new place at the old relay too, for the devices that sync only through the mailbox: so the relay that exported keeps the mailbox until you delete it there, once all its devices have synced since. The plan goes along with its issuer: a later token renews it on the new relay only if that relay takes the issuer's tokens, so list the old relay's key there (`nibrelay mailbox issuer add`), or set the plan with `nibrelay mailbox plan`. A relay refuses a mailbox that it keeps or closed, and an export by a version of the relay whose database differs. A file whose bytes are missing or wrong in the export is left out, and the mailbox asks the devices for it again.
+
+**Delete a mailbox** at once, with all it holds and its files in the bucket, such as one whose owner moved it or left:
+
+```sh
+sudo -u nibrelay nibrelay mailbox delete 33b384c4-4e58-4b7a-a1ce-1eaff11200f3 --mailboxes /var/lib/nibrelay/mailboxes
+```
+
+No link or token opens it again. Its owner's devices find it gone at their next sync.
 
 ## What the relay sees
 
@@ -183,6 +221,7 @@ A mailbox's ID gives its days alone, and `--json` a JSON object a line, for a pr
 - **What mailboxes show.** A mailbox keeps changes, keys and files sealed, but it sees what replicas see without keys: each change's author by its key, its time, the changes it builds on and its size, and the sizes of files. It also keeps the keys of the owner devices and of those on access lists, the endpoint that last proved each key and when, and the orders. It cannot tell who the keys belong to, but whoever holds a library that lists them can. Its journal leaves out what iroh tells of single connections, which names devices and their addresses: it names a device when a listed relay refuses one, at most once each 10 seconds with a count of the others, and otherwise only in a rare warning of a failure. Every other warning or error from iroh comes at most once each 10 seconds from each place in its code, with a count of those held back, so that strangers cannot fill the journal.
 - **Address discovery answers anyone,** as it tells only the address a packet comes from.
 - **The mailboxes' journal** says what they serve as the relay starts, and failures; it names no device.
+- **A bucket's service** sees what the relay's disk would: the mailboxes' files, sealed, their sizes and when they come and go, under random names that tell nothing of their mailboxes or devices.
 
 ## In a container
 
@@ -197,7 +236,7 @@ docker run -d --name nibrelay --restart unless-stopped \
 docker exec nibrelay nibrelay mailbox link --storage 50GiB
 ```
 
-Docker lets every user in a container bind ports 80 and 443. Podman does not: add `--sysctl net.ipv4.ip_unprivileged_port_start=80`, and run it as root, as a user's Podman cannot publish those ports. The variables are those of `relay.conf`; files of a certificate or a list go in through a volume.
+Docker lets every user in a container bind ports 80 and 443. Podman does not: add `--sysctl net.ipv4.ip_unprivileged_port_start=80`, and run it as root, as a user's Podman cannot publish those ports. The variables are those of `relay.conf`; files of a certificate, a list or a bucket's key go in through a volume.
 
 ## Stop or update it
 

@@ -87,6 +87,10 @@ iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 # nibrelay's server: iroh's relay protocol, QUIC address discovery and certificates from
 # ACME, with TLS settings that the program gives it (technical design: relays).
 iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
+# nibrelay's bucket store: an S3 client of its own, signed with SigV4, over the HTTP client and
+# the web PKI's roots that iroh-relay's server already depends on (technical design: mailboxes).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+webpki-roots = "1.0"
 # The gzip of Google Takeout's tgz archives.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 infer = { version = "0.22", default-features = false }

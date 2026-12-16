@@ -1,8 +1,10 @@
 //! A relay's mailboxes in their folder, on a clock that the tests set: each rule of what a
 //! mailbox takes and keeps, of destroy orders and of guest passes
 //! ([Mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md), sections 5
-//! to 7), and the same state once the database is opened again.
+//! to 7), and the same state once the database is opened again. The tests of
+//! [`with_a_bucket`] run those with blobs again, their whole blobs moved to a bucket.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -14,7 +16,7 @@ use nibkeep_log::{
 	WrappedKey,
 };
 use nibkeep_relay::mailbox::{self, MailboxStore, Renewal, Settings, Ticked};
-use nibkeep_relay::testing::{TestClock, mailboxes};
+use nibkeep_relay::testing::{FakeBucket, TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
 	Access, Caller, Leaving, MOST_OF_ONE_KEY, MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer,
 	MailboxState, Mailboxes, Order, PASS_LIFETIME, Plan, Refusal, Token,
@@ -36,6 +38,11 @@ const GIB: u64 = 1 << 30;
 /// The relay's clock when a test begins.
 fn start() -> u64 {
 	millis_at("2027-01-15", 12, 0)
+}
+
+thread_local! {
+	/// Whether the test's mailboxes keep whole blobs in a bucket, as [`with_a_bucket`] sets.
+	static WITH_A_BUCKET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A replica: its key and its endpoint.
@@ -66,6 +73,8 @@ struct World {
 	owner: Device,
 	/// The time of the next change.
 	millis: u64,
+	/// The bucket where whole blobs go, with [`with_a_bucket`].
+	bucket: Option<FakeBucket>,
 }
 
 impl World {
@@ -73,7 +82,19 @@ impl World {
 	fn new(name: &str, settings: Settings, storage: u64) -> Self {
 		let mut rng = TestRng::new(name);
 		let clock = TestClock::at(start());
-		let store = mailboxes(&folder(name), settings, &clock).expect("opens");
+		let bucket = WITH_A_BUCKET
+			.get()
+			.then(|| FakeBucket::start().expect("a bucket"));
+		let folder = match bucket {
+			Some(_) => crate::folder(&format!("{name}-in-a-bucket")),
+			None => crate::folder(name),
+		};
+		let store = mailboxes(&folder, settings, &clock).expect("opens");
+		if let Some(bucket) = &bucket {
+			store
+				.use_bucket(bucket.client().expect("a client"))
+				.expect("takes it");
+		}
 		let relay = Ed25519SigningKey::from_bytes(&rng.bytes());
 		let owner = Device {
 			key: rng.signing_key(),
@@ -96,6 +117,7 @@ impl World {
 			root,
 			owner,
 			millis: start() - DAY,
+			bucket,
 		};
 		let root_bytes = cbor::to_vec(&world.root.change).len()
 			+ world
@@ -206,7 +228,31 @@ impl World {
 	}
 
 	fn tick(&self) -> Ticked {
-		self.store.tick(self.clock.now()).expect("ticks")
+		let ticked = self.store.tick(self.clock.now()).expect("ticks");
+		self.check_bucket();
+		ticked
+	}
+
+	/// Moves the whole blobs to the bucket, with [`with_a_bucket`], as the relay's mover does.
+	fn move_blobs(&self) {
+		if self.bucket.is_some() {
+			self.store.move_to_bucket(&|| false).expect("moves");
+			self.check_bucket();
+		}
+	}
+
+	/// With [`with_a_bucket`], deletes what goes from the bucket, as the relay does, and
+	/// checks that the bucket holds the objects that the database names, and no other.
+	fn check_bucket(&self) {
+		let Some(bucket) = &self.bucket else {
+			return;
+		};
+		self.store.delete_from_bucket(&|| false).expect("deletes");
+		let (named, out) = self.store.named_objects().expect("names");
+		assert!(out.is_empty(), "objects left to delete: {out:?}");
+		let held: BTreeSet<String> = bucket.objects().into_keys().collect();
+		assert_eq!(held, named);
+		assert_eq!(bucket.open_uploads(), 0);
 	}
 
 	/// The mailbox counted what it holds as it went as a count anew does.
@@ -219,6 +265,11 @@ impl World {
 	/// Opens the database again, as the relay does at a restart.
 	fn reopen(&mut self) {
 		self.store = mailboxes(&self.folder(), self.settings, &self.clock).expect("opens again");
+		if let Some(bucket) = &self.bucket {
+			self.store
+				.use_bucket(bucket.client().expect("a client"))
+				.expect("takes it");
+		}
 	}
 
 	fn folder(&self) -> PathBuf {
@@ -272,9 +323,12 @@ impl World {
 			return false;
 		};
 		let mut rest = &bytes[usize::try_from(offset).expect("an offset")..];
-		self.store
+		let whole = self
+			.store
 			.receive_blob_from(&caller, self.space, &offer, offset, &mut rest)
-			.expect("receives")
+			.expect("receives");
+		self.move_blobs();
+		whole
 	}
 
 	/// The blob's bytes, as the mailbox sends them to `to`.
@@ -1162,9 +1216,12 @@ impl World {
 	fn receive(&mut self, from: &Device, offer: &MailboxOffer, offset: u64, bytes: &[u8]) -> bool {
 		let caller = self.caller(from);
 		let mut bytes = bytes;
-		self.store
+		let whole = self
+			.store
 			.receive_blob_from(&caller, self.space, offer, offset, &mut bytes)
-			.expect("receives")
+			.expect("receives");
+		self.move_blobs();
+		whole
 	}
 
 	fn takes_offer(&mut self, from: &Device, offer: &MailboxOffer) -> Option<u64> {
@@ -2240,5 +2297,36 @@ fn a_sync_with_nothing_new_reads_the_logs_whole_set() {
 		CHANGES + 1,
 		times[5],
 		times[0]
+	);
+}
+
+/// The tests with blobs again, their whole blobs moved to a bucket as they come, and what goes
+/// deleted from there at each tick.
+mod with_a_bucket {
+	use super::WITH_A_BUCKET;
+
+	macro_rules! again {
+		($($test:ident),* $(,)?) => {$(
+			#[test]
+			fn $test() {
+				WITH_A_BUCKET.set(true);
+				super::$test();
+			}
+		)*};
+	}
+
+	again!(
+		the_storage_limit_takes_temporary_files_first_then_only_headers_and_keys,
+		the_upload_limit_resets_at_midnight_in_utc_and_counts_an_added_key_against_its_adder,
+		temporary_files_go_after_thirty_days_and_parts_after_a_week,
+		a_released_kept_file_becomes_temporary_once_the_wait_time_ends,
+		a_removed_log_and_a_closed_mailbox_hold_nothing_and_the_token_opens_it_no_more,
+		blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connection,
+		a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone,
+		a_blob_takes_its_size_and_label_from_the_transfer_that_completes_it,
+		a_second_transfer_of_a_blob_on_its_way_is_refused_and_the_first_goes_on,
+		temporary_files_go_for_room_only_as_bytes_that_count_come,
+		what_an_order_hides_is_not_counted_when_it_expires,
+		the_state_shows_what_the_limit_counts,
 	);
 }

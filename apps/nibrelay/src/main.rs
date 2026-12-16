@@ -5,7 +5,9 @@
 //! same time. It writes what it does to standard error, as plain lines for the system's
 //! journal, and ends on SIGTERM, SIGINT and SIGHUP.
 
+mod bucket;
 mod mailboxes;
+mod moves;
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -138,7 +140,8 @@ struct Arguments {
 	)]
 	rate: Option<u32>,
 	/// The folder of its mailboxes, which turns them on: it keeps the mailbox endpoint's key,
-	/// made at the first start, the mailboxes' database and their files. Back it up whole.
+	/// made at the first start, the mailboxes' database and their files. Back it up with
+	/// `nibrelay mailbox backup`.
 	#[arg(
 		long,
 		value_name = "FOLDER",
@@ -175,6 +178,9 @@ struct Arguments {
 		value_parser = mailboxes::parse_size
 	)]
 	upload_limit: u64,
+	/// The bucket where the mailboxes keep whole blobs.
+	#[command(flatten)]
+	bucket: bucket::BucketOptions,
 }
 
 /// What `nibrelay` does other than serve.
@@ -202,6 +208,7 @@ fn main() -> ExitCode {
 			given(arguments.mailboxes).as_deref(),
 			arguments.host.as_deref().filter(|host| !host.is_empty()),
 			arguments.mailbox_port,
+			&arguments.bucket,
 		);
 	}
 	let (mut settings, mailbox_settings) = match settings(arguments) {
@@ -292,6 +299,7 @@ fn settings(
 			wait: arguments.wait_days,
 			upload: arguments.upload_limit,
 		},
+		bucket: arguments.bucket,
 	});
 	let mut settings = Settings::new(host, certificate, access);
 	settings.listen = arguments.listen;

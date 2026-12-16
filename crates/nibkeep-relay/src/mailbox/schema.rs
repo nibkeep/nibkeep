@@ -174,6 +174,28 @@ CREATE TABLE usage (
 	PRIMARY KEY (mailbox, day)
 ) WITHOUT ROWID;
 CREATE INDEX usage_day ON usage (day);
+
+-- The whole blobs whose bytes went to the bucket, by their object's key there: no file of the
+-- folder holds them any more.
+CREATE TABLE in_bucket (log INTEGER, sealed BLOB, object TEXT NOT NULL UNIQUE, PRIMARY KEY (log, sealed)) WITHOUT ROWID;
+-- Objects of the bucket that no blob names, to delete: those of blobs that went, until a
+-- delete succeeds, and those that the mover is writing, while `writing` says when it last
+-- wrote, until it names them. `upload` is a multipart upload's ID, to abandon it; a delete
+-- that failed is tried again from `next` on.
+CREATE TABLE objects_out (
+	object TEXT PRIMARY KEY,
+	upload TEXT,
+	writing INTEGER,
+	tries INTEGER NOT NULL DEFAULT 0,
+	next INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX objects_out_next ON objects_out (next);
+-- A blob that goes, by any order, time or need for room, leaves its object to delete.
+CREATE TRIGGER blobs_out AFTER DELETE ON blobs BEGIN
+	INSERT OR IGNORE INTO objects_out (object)
+		SELECT object FROM in_bucket WHERE log = OLD.log AND sealed = OLD.sealed;
+	DELETE FROM in_bucket WHERE log = OLD.log AND sealed = OLD.sealed;
+END;
 ";
 
 /// Makes the tables of a new database, and checks the version of one that has them.
