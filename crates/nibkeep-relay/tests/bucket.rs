@@ -175,7 +175,7 @@ fn a_bucket_that_fails_fails_requests_until_it_comes_back() {
 	// The first answer came before the cut: it reads whole, or fails; it never reads short.
 	match reader.read_to_end(&mut rest) {
 		Ok(_) => assert_eq!(rest.len(), 999),
-		Err(error) => assert!(!error.to_string().is_empty()),
+		Err(error) => assert_ne!(error.to_string(), ""),
 	}
 	fake.cut_reads_after(None);
 	drop(fake);

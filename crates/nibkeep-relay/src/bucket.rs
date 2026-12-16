@@ -9,7 +9,7 @@
 
 pub(crate) mod sigv4;
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::Path;
@@ -66,6 +66,12 @@ pub enum BucketError {
 	/// The client's runtime stopped, as the relay does.
 	#[error("the bucket's client has stopped")]
 	Stopped,
+	/// The mailboxes hold blobs in a bucket, but the relay was not given it.
+	#[error("the mailboxes keep files in a bucket, which the relay was not given")]
+	NotGiven,
+	/// The mailboxes were given a bucket before.
+	#[error("the mailboxes were given a bucket before")]
+	Given,
 }
 
 fn code_text(code: &str) -> String {
@@ -621,10 +627,11 @@ impl Bucket {
 		let query = vec![("uploadId".to_owned(), upload.to_owned())];
 		let mut body = String::from("<CompleteMultipartUpload>");
 		for (number, etag) in (1..).zip(parts) {
-			body.push_str(&format!(
+			let _ = write!(
+				body,
 				"<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
 				escaped(etag)
-			));
+			);
 		}
 		body.push_str("</CompleteMultipartUpload>");
 		self.wait(async move {
@@ -822,30 +829,22 @@ async fn stream(
 			},
 		};
 		let from = at;
-		loop {
-			match response.chunk().await {
-				Ok(Some(chunk)) => {
-					let mut chunk = Vec::from(chunk);
-					if skip > 0 {
-						let skipped = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
-						chunk.drain(..skipped);
-						skip -= skipped as u64;
-					}
-					let room = usize::try_from(end - at).unwrap_or(usize::MAX);
-					chunk.truncate(room);
-					if chunk.is_empty() {
-						continue;
-					}
-					at += chunk.len() as u64;
-					if sender.send(Ok(chunk)).await.is_err() {
-						return;
-					}
-					if at == end {
-						return;
-					}
-				}
-				Ok(None) => break,
-				Err(_) => break,
+		// The answer's end, or a failure, ends the loop.
+		while let Ok(Some(chunk)) = response.chunk().await {
+			let mut chunk = Vec::from(chunk);
+			if skip > 0 {
+				let skipped = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
+				chunk.drain(..skipped);
+				skip -= skipped as u64;
+			}
+			let room = usize::try_from(end - at).unwrap_or(usize::MAX);
+			chunk.truncate(room);
+			if chunk.is_empty() {
+				continue;
+			}
+			at += chunk.len() as u64;
+			if sender.send(Ok(chunk)).await.is_err() || at == end {
+				return;
 			}
 		}
 		if at == end {

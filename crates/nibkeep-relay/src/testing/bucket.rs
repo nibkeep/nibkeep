@@ -3,6 +3,7 @@
 //! test can make it fail, and cut its reads.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -35,12 +36,14 @@ struct Shared {
 	stopped: AtomicBool,
 }
 
+/// A multipart upload: its object's key, and each part's ETag and bytes by its number.
+type Upload = (String, BTreeMap<u32, (String, Vec<u8>)>);
+
 #[derive(Debug, Default)]
 struct State {
 	objects: BTreeMap<String, Vec<u8>>,
-	/// The multipart uploads begun and not completed or aborted, by their ID: the key, and
-	/// each part's ETag and bytes by its number.
-	uploads: BTreeMap<String, (String, BTreeMap<u32, (String, Vec<u8>)>)>,
+	/// The multipart uploads begun and not completed or aborted, by their ID.
+	uploads: BTreeMap<String, Upload>,
 	next_upload: u64,
 	failing: bool,
 	/// How many bytes of a read it sends before it cuts the connection.
@@ -287,7 +290,7 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
 			answer.status
 		);
 		for (name, value) in &answer.headers {
-			head.push_str(&format!("{name}: {value}\r\n"));
+			let _ = write!(head, "{name}: {value}\r\n");
 		}
 		head.push_str("\r\n");
 		writer.write_all(head.as_bytes())?;
@@ -363,15 +366,15 @@ fn decoded(text: &str) -> String {
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut at = 0;
 	while at < bytes.len() {
-		if bytes[at] == b'%' && at + 2 < bytes.len() {
-			if let Some(byte) = std::str::from_utf8(&bytes[at + 1..at + 3])
+		if bytes[at] == b'%'
+			&& at + 2 < bytes.len()
+			&& let Some(byte) = std::str::from_utf8(&bytes[at + 1..at + 3])
 				.ok()
 				.and_then(|pair| u8::from_str_radix(pair, 16).ok())
-			{
-				out.push(byte);
-				at += 3;
-				continue;
-			}
+		{
+			out.push(byte);
+			at += 3;
+			continue;
 		}
 		out.push(bytes[at]);
 		at += 1;
@@ -509,48 +512,51 @@ fn answer(shared: &Shared, request: &Incoming) -> Outgoing {
 			}
 			None => Outgoing::status(404),
 		},
-		("GET", None) => {
-			let Some(bytes) = state.objects.get(&key) else {
-				return Outgoing::error(404, "NoSuchKey");
-			};
-			let mut answer = match request.header("range") {
-				None => {
-					let mut answer = Outgoing::status(200);
-					answer.body.clone_from(bytes);
-					answer
-				}
-				Some(range) => {
-					let Some((first, last)) = range
-						.strip_prefix("bytes=")
-						.and_then(|range| range.split_once('-'))
-					else {
-						return Outgoing::error(400, "InvalidRange");
-					};
-					let Ok(first) = first.parse::<usize>() else {
-						return Outgoing::error(400, "InvalidRange");
-					};
-					let last = last
-						.parse::<usize>()
-						.map_or(bytes.len().saturating_sub(1), |last| {
-							last.min(bytes.len().saturating_sub(1))
-						});
-					if first >= bytes.len() || last < first {
-						return Outgoing::error(416, "InvalidRange");
-					}
-					let mut answer = Outgoing::status(206);
-					answer.headers.push((
-						"Content-Range".to_owned(),
-						format!("bytes {first}-{last}/{}", bytes.len()),
-					));
-					answer.body = bytes[first..=last].to_vec();
-					answer
-				}
-			};
-			answer.cut = state.cut_reads;
-			answer
-		}
+		("GET", None) => read(&state, &key, request),
 		_ => Outgoing::error(400, "NotImplemented"),
 	}
+}
+
+/// Answers a read of an object, whole or from a range.
+fn read(state: &State, key: &str, request: &Incoming) -> Outgoing {
+	let Some(bytes) = state.objects.get(key) else {
+		return Outgoing::error(404, "NoSuchKey");
+	};
+	let mut answer = match request.header("range") {
+		None => {
+			let mut answer = Outgoing::status(200);
+			answer.body.clone_from(bytes);
+			answer
+		}
+		Some(range) => {
+			let Some((first, last)) = range
+				.strip_prefix("bytes=")
+				.and_then(|range| range.split_once('-'))
+			else {
+				return Outgoing::error(400, "InvalidRange");
+			};
+			let Ok(first) = first.parse::<usize>() else {
+				return Outgoing::error(400, "InvalidRange");
+			};
+			let last = last
+				.parse::<usize>()
+				.map_or(bytes.len().saturating_sub(1), |last| {
+					last.min(bytes.len().saturating_sub(1))
+				});
+			if first >= bytes.len() || last < first {
+				return Outgoing::error(416, "InvalidRange");
+			}
+			let mut answer = Outgoing::status(206);
+			answer.headers.push((
+				"Content-Range".to_owned(),
+				format!("bytes {first}-{last}/{}", bytes.len()),
+			));
+			answer.body = bytes[first..=last].to_vec();
+			answer
+		}
+	};
+	answer.cut = state.cut_reads;
+	answer
 }
 
 /// Completes a multipart upload from the parts that its body lists, as S3 does: each but the

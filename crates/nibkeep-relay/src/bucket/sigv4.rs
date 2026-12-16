@@ -46,6 +46,7 @@ impl Scope<'_> {
 /// `-`, `.`, `_` and `~` as `%` and two uppercase hex digits, and `/` too unless `slash` is
 /// false.
 pub(crate) fn uri_encode(text: &str, slash: bool) -> String {
+	use std::fmt::Write as _;
 	let mut encoded = String::with_capacity(text.len());
 	for byte in text.bytes() {
 		if byte.is_ascii_alphanumeric()
@@ -54,7 +55,7 @@ pub(crate) fn uri_encode(text: &str, slash: bool) -> String {
 		{
 			encoded.push(char::from(byte));
 		} else {
-			encoded.push_str(&format!("%{byte:02X}"));
+			let _ = write!(encoded, "%{byte:02X}");
 		}
 	}
 	encoded

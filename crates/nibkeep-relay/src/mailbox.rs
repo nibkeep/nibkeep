@@ -12,9 +12,11 @@
 mod blobs;
 mod headers;
 mod keys;
+mod objects;
 mod orders;
 mod schema;
 mod store;
+mod transfer;
 
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap;
@@ -24,6 +26,11 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "testing")]
+pub use objects::Names;
+pub use objects::{Deleted, Moved, Objects};
+pub use transfer::{Backup, Exported, Imported};
 
 use nibkeep_base::{MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
@@ -110,6 +117,9 @@ pub enum MailboxError {
 	/// The database was made by another version of the relay.
 	#[error("the mailboxes' database is of version {0}, which this relay does not read")]
 	Version(i64),
+	/// The bucket failed, or the relay was not given the bucket where its blobs are.
+	#[error("the mailboxes' bucket failed: {0}")]
+	Bucket(#[from] crate::bucket::BucketError),
 }
 
 /// A relay's mailboxes, in a folder of their own. Clones share them; a clone that answers a
@@ -171,6 +181,8 @@ struct Shared {
 	writing: Mutex<HashSet<(i64, Vec<u8>)>>,
 	/// How many connections of each key are answered now.
 	connected: Mutex<HashMap<KeyId, usize>>,
+	/// The bucket where whole blobs go, if the relay keeps them in one.
+	objects: objects::State,
 }
 
 /// A mailbox, as the operator lists them.
@@ -257,6 +269,7 @@ impl MailboxStore {
 				clock,
 				writing: Mutex::default(),
 				connected: Mutex::default(),
+				objects: objects::State::default(),
 			}),
 			place: None,
 		})
@@ -745,7 +758,7 @@ impl MailboxStore {
 		let Some(kept) = kept else {
 			return Ok(None);
 		};
-		let bytes = fs::read(self.blob_path(mailbox.as_bytes(), log.as_bytes(), &key))?;
+		let bytes = objects::bytes(self, mailbox, log, &key)?;
 		Ok(Some((bytes, kept)))
 	}
 

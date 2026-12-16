@@ -18,14 +18,18 @@ use super::{
 	hidden_all, space_id,
 };
 
-/// A blob that one connection writes: no other writes it until this is dropped.
-struct Claim<'a> {
+/// A blob that one connection writes, or the mover moves: no other writes it until this is
+/// dropped.
+pub(super) struct Claim<'a> {
 	writing: &'a Mutex<HashSet<(i64, Vec<u8>)>>,
 	blob: (i64, Vec<u8>),
 }
 
 impl<'a> Claim<'a> {
-	fn take(writing: &'a Mutex<HashSet<(i64, Vec<u8>)>>, blob: (i64, Vec<u8>)) -> Option<Self> {
+	pub(super) fn take(
+		writing: &'a Mutex<HashSet<(i64, Vec<u8>)>>,
+		blob: (i64, Vec<u8>),
+	) -> Option<Self> {
 		let claimed = writing
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
@@ -255,7 +259,7 @@ pub(super) fn read<'a>(
 ) -> Result<Option<(u64, BlobBytes<'a>)>, MailboxError> {
 	let key = bytes(sealed);
 	let mailbox = caller.mailbox.as_bytes();
-	let size = store.read(|db| {
+	let found = store.read(|db| {
 		let Some(row) = super::log_row(db, mailbox, log)? else {
 			return Ok(None);
 		};
@@ -271,23 +275,28 @@ pub(super) fn read<'a>(
 		let items = keys.query_map(params![row.id, key], |row| row.get::<_, Vec<u8>>(0))?;
 		for item in items {
 			if !hidden(db, mailbox, log, Hide::Item, &item?)? {
-				return Ok(Some(held.size));
+				let place = super::objects::object_of(db, row.id, &key)?
+					.map_or(super::objects::Place::Folder, super::objects::Place::Bucket);
+				return Ok(Some((row.id, held.size, place)));
 			}
 		}
 		Ok(None)
 	})?;
-	let Some(size) = size else {
+	let Some((row, size, place)) = found else {
 		return Ok(None);
 	};
-	let mut file = match fs::File::open(store.blob_path(mailbox, log.as_bytes(), &key)) {
-		Ok(file) => file,
-		// Deleted since, by an order or for room.
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-		Err(error) => return Err(error.into()),
-	};
-	file.seek(SeekFrom::Start(offset.min(size)))?;
-	let reader: BlobBytes<'a> = Box::new(file.take(size.saturating_sub(offset)));
-	Ok(Some((size, reader)))
+	// Deleted since, by an order or for room, or lost.
+	match super::objects::read_from(
+		store,
+		(mailbox, log.as_bytes(), row),
+		&key,
+		size,
+		offset,
+		place,
+	)? {
+		super::objects::Read::Bytes(reader) => Ok(Some((size, reader))),
+		super::objects::Read::Gone => Ok(None),
+	}
 }
 
 /// For each offer, the offset from which the mailbox takes the blob, as
