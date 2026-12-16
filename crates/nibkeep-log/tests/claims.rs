@@ -542,6 +542,69 @@ fn a_claim_whose_claimant_withdraws_it_gives_nothing() {
 	assert!(!family.counts(&as_admin));
 }
 
+#[test]
+fn another_member_takes_nothing_of_a_claim_away_on_their_own_record() {
+	// Vera, an editor, and Nina, a viewer, each name Ivan's claim in a change on their own
+	// record, which is theirs to change: a retraction there, or an assertion there that
+	// replaces it. The change counts, and takes away nothing of Ivan's record.
+	for (by, replacing) in [(2, false), (2, true), (3, false), (3, true)] {
+		let seed = format!("taken back by device {by}, replacing: {replacing}");
+		let mut family = family(&seed, &[OLGA, IVAN, VERA, NINA]);
+		let claim = family.claim(1);
+		family.sync_all();
+		family.see(2, &claim);
+		family.sync_all();
+		let statement = family.statement_of_on(by, &claim);
+		let own = family.members[family.devices[by].person];
+		let operation = if replacing {
+			let seeing = Statement::new(
+				family.rng.statement_id(),
+				own,
+				fields::SEEN,
+				Value::Text(claim.id().to_string()),
+			);
+			Operation::replace(seeing, [statement])
+		} else {
+			Operation::retract(own, [statement])
+		};
+		let taking_back = family.commit(by, vec![operation]);
+		family.sync_all();
+		family.wait(31);
+		let as_admin = family.give_role(1, VERA, "viewer");
+		family.sync_all();
+		assert!(family.counts(&taking_back), "{seed}");
+		assert!(family.counts(&as_admin), "{seed}");
+		assert_eq!(family.role_of(VERA), "viewer", "{seed}");
+	}
+}
+
+#[test]
+fn an_admins_retraction_on_the_claimants_record_withdraws_the_claim() {
+	// Olga, back, takes Ivan's claim away: by a retraction on his record, or by one of the
+	// earlier form, which reaches any entity.
+	for earlier in [false, true] {
+		let seed = format!("withdrawn by an admin, earlier form: {earlier}");
+		let mut family = family(&seed, &[OLGA, IVAN, VERA]);
+		let claim = family.claim(1);
+		family.sync_all();
+		family.see(2, &claim);
+		family.sync_all();
+		let statement = family.statement_of_on(0, &claim);
+		let retraction = Operation::Retract {
+			entity: (!earlier).then_some(family.members[IVAN]),
+			statements: [statement].into(),
+		};
+		let withdrawing = family.commit(0, vec![retraction]);
+		family.sync_all();
+		family.wait(31);
+		let as_admin = family.give_role(1, VERA, "viewer");
+		family.sync_all();
+		assert!(family.counts(&withdrawing), "{seed}");
+		assert!(!family.counts(&as_admin), "{seed}");
+		assert_eq!(family.role_of(VERA), "editor", "{seed}");
+	}
+}
+
 impl Family {
 	/// The statement that a change of one operation asserts, as device `on` reads it.
 	fn statement_of_on(&self, on: usize, change: &Parcel) -> StatementId {
