@@ -2,6 +2,7 @@
 
 mod access;
 mod acme;
+mod bucket;
 mod certificate;
 mod conformance;
 mod forward;
