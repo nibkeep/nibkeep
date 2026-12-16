@@ -75,14 +75,14 @@ fn library_made_in_a_folder_that_holds_one_or_not_at_all_leaves_nothing() {
 	let _turn = turn();
 	let folder = made("twice");
 	let again = ask(&json!({
-		"op": "create", "folder": folder, "user": "Alex", "device": "laptop",
+		"op": "create_library", "folder": folder, "user": "Alex", "device": "laptop",
 		"passphrase": "correct horse",
 	}));
 	assert_eq!(again["kind"], "exists", "{again}");
 	// Refused before any folder is made.
 	let new = crate::folder("refused").join("new").join("deeper");
 	let refused = ask(&json!({
-		"op": "create", "folder": new, "user": "Alex", "device": "laptop", "passphrase": "",
+		"op": "create_library", "folder": new, "user": "Alex", "device": "laptop", "passphrase": "",
 	}));
 	assert_eq!(refused["kind"], "request", "{refused}");
 	assert!(!new.parent().expect("a parent").exists());
@@ -150,7 +150,7 @@ fn library_made_from_a_copy_stays_locked_if_locked_as_it_is_made() {
 	on(&old, "old disk", "old laptop");
 	on(&new, "new disk", "new laptop");
 	let made = ask(&json!({
-		"op": "create", "folder": old, "user": "Alex", "device": "old laptop",
+		"op": "create_library", "folder": old, "user": "Alex", "device": "old laptop",
 		"passphrase": "correct horse",
 	}));
 	assert_eq!(made, json!({}), "made");

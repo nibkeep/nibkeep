@@ -1180,7 +1180,10 @@ An app's core is a library of its own, which the app's interface calls through o
 - the library held, unlocked and locked, where locking never waits for a call: one that holds the library lets go of it as it ends, and one that makes, joins or brings back a library leaves that one locked;
 - finding, making, joining and unlocking a library, and making a device from a copy of one ([copies of a replica](#72-copies-of-a-replica));
 - syncing with the person's other devices ([the sync role](#105-the-sync-role)), adding a device ([pairing](#104-pairing)), and joining a space that someone shares;
-- the spaces on a device ([devices that choose their spaces](#1310-devices-that-choose-their-spaces)), recovery codes ([recovery codes](#111-recovery-codes)) and syncing from login ([syncing from login](#106-syncing-from-login)).
+- the spaces on a device ([devices that choose their spaces](#1310-devices-that-choose-their-spaces)), recovery codes ([recovery codes](#111-recovery-codes)) and syncing from login ([syncing from login](#106-syncing-from-login));
+- fetching a file that other devices hold, as it opens: the app asks the program that syncs the device to sync with those that hold it, and says which were not found or did not give it.
+
+One function answers all of these, by names that every app's interface sends alike, so that an interface that every app shows alike talks to any app's core. The core asks it first, and answers itself the operations it leaves, which are the app's own.
 
 An app names itself, and on a phone gives the keystore, which only its own code reaches. It says whether it reads secrets: one that does not never asks for them, gives them or takes them there, whatever a request says. The C function and the app's own operations stay in the app, so `nibkeep-app` has no `unsafe` code. Its feature `testing` gives cheap passphrases and short waits, for an app's own tests only.
 

@@ -2,6 +2,7 @@
 
 mod calls;
 mod devices;
+mod fetching;
 mod joining;
 mod library;
 mod recovery;
@@ -84,7 +85,7 @@ fn folder(name: &str) -> PathBuf {
 fn made(name: &str) -> String {
 	let folder = folder(name).to_str().expect("UTF-8").to_owned();
 	let made = ask(&json!({
-		"op": "create", "folder": folder, "user": "Alex", "device": "laptop",
+		"op": "create_library", "folder": folder, "user": "Alex", "device": "laptop",
 		"passphrase": "correct horse",
 	}));
 	assert_eq!(made, json!({}), "made");
@@ -101,40 +102,14 @@ fn ask(request: &Json) -> Json {
 	answer
 }
 
-/// The operations of the tests' app: the crate's, by the names the apps give them.
+/// The operations of the tests' app: those that every app answers alike, and of its own,
+/// one that answers that it is its own, and one that panics.
 fn dispatch(op: &str, request: &mut Json) -> Result<Json, nibkeep_app::Failure> {
-	use nibkeep_app::{held, holding, joining, pairing, recovery, setup, spaces};
-	match op {
-		"library_at" => setup::library_at(&nibkeep_app::take(request, "folder")),
-		"declare_phone" => Ok(setup::declare_phone(request)),
-		"create" => setup::create(request),
-		"join" => setup::join(request),
-		"from_copy" => setup::from_copy(request),
-		"unlock" => setup::unlock(request),
-		"create_and_join" => joining::create_and_join(request),
-		"join_space" => joining::join_space(request),
-		op if recovery::CLOSED.contains(&op) => recovery::answer(op, request),
-		"add_device" => pairing::add_device(request),
-		"pairing" => Ok(pairing::pairing()),
-		"stop_adding" => {
-			pairing::stop_adding();
-			Ok(json!({}))
-		}
-		"lock" => {
-			held::lock();
-			Ok(json!({}))
-		}
+	nibkeep_app::operations::answer(op, request).unwrap_or_else(|| match op {
+		"status" => Ok(json!({"own": true})),
 		"panic" => panic!("as asked"),
-		op => held::with_open(|library| match op {
-			"spaces_here" => holding::spaces_here(library),
-			"take_new_spaces" => holding::take_new_spaces(library, request),
-			"create_space" => spaces::create(library, request),
-			"new_recovery_code" => Ok(recovery::new_code()),
-			"confirm_recovery_code" => recovery::confirm(library, request),
-			"check_recovery_code" => recovery::check(library, request),
-			_ => Err(nibkeep_app::Failure::Request(format!(
-				"there is no operation {op}"
-			))),
-		}),
-	}
+		_ => Err(nibkeep_app::Failure::Request(format!(
+			"there is no operation {op}"
+		))),
+	})
 }
