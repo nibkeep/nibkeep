@@ -260,8 +260,35 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	pub fn sync<H: Holder>(
 		self,
 		holder: &mut H,
+		logs: Vec<SpaceId>,
+		keeps: &mut Keeps<'_>,
+	) -> Result<MailboxSynced, SyncError> {
+		self.sync_in(holder, logs, keeps, Mode::Mailbox)
+	}
+
+	/// Syncs `logs` with a mailbox whose plan ended, which takes nothing, as
+	/// [`MailboxSession::sync`] does, but sends it no item; and as it asks for no blob, the
+	/// replica offers none. It reads what it lacks
+	/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
+	///
+	/// # Errors
+	///
+	/// As [`MailboxSession::sync`].
+	pub fn take<H: Holder>(
+		self,
+		holder: &mut H,
+		logs: Vec<SpaceId>,
+		keeps: &mut Keeps<'_>,
+	) -> Result<MailboxSynced, SyncError> {
+		self.sync_in(holder, logs, keeps, Mode::Taking)
+	}
+
+	fn sync_in<H: Holder>(
+		self,
+		holder: &mut H,
 		mut logs: Vec<SpaceId>,
 		keeps: &mut Keeps<'_>,
+		mode: Mode,
 	) -> Result<MailboxSynced, SyncError> {
 		let mailbox = self.welcome.mailbox;
 		let transport = self.transport;
@@ -273,7 +300,7 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 				holder,
 				peer: Peer::Mailbox(mailbox),
 			};
-			let synced = sync_spaces(transport, &mut side, agreed.clone(), Mode::Mailbox)?;
+			let synced = sync_spaces(transport, &mut side, agreed.clone(), mode)?;
 			let moved = move_blobs(transport, &mut side, agreed, &synced.left, Some(keeps))?;
 			BlobMessage::Done.send(transport)?;
 			match BlobMessage::receive(transport)? {

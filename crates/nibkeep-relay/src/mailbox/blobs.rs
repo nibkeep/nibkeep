@@ -309,7 +309,7 @@ pub(super) fn takes(
 		let Some(row) = super::log_row(db, mailbox, log)? else {
 			return Ok(vec![None; offers.len()]);
 		};
-		if hidden_all(db, mailbox, log)? {
+		if hidden_all(db, mailbox, log)? || super::plans::ended(db, mailbox, now)? {
 			return Ok(vec![None; offers.len()]);
 		}
 		let payer = super::store::payer(db, mailbox, caller.key.id())?;
@@ -385,7 +385,10 @@ impl Transfer<'_> {
 	/// Begins: the part must end where the replica begins, so that no transfer cuts what
 	/// another wrote, nor gives the blob a size or a label.
 	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
-		if !self.counted(db)? || (!self.offer.kept && gone(db, self.row, &self.key)?) {
+		if !self.counted(db)?
+			|| super::plans::ended(db, self.mailbox(), now)?
+			|| (!self.offer.kept && gone(db, self.row, &self.key)?)
+		{
 			return Ok(Some(Step::Stop(false)));
 		}
 		match self::row(db, self.row, &self.key)? {

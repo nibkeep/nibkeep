@@ -13,6 +13,7 @@ mod blobs;
 mod headers;
 mod keys;
 mod orders;
+mod plans;
 mod schema;
 mod store;
 
@@ -27,7 +28,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nibkeep_base::{MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
+use nibkeep_sync::mailbox::Plan;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+
+pub use plans::{Renewal, USAGE_DAYS, Usage};
 
 /// The database's file in a mailboxes' folder.
 pub const DATABASE: &str = "mailboxes.sqlite";
@@ -171,6 +175,9 @@ struct Shared {
 	writing: Mutex<HashSet<(i64, Vec<u8>)>>,
 	/// How many connections of each key are answered now.
 	connected: Mutex<HashMap<KeyId, usize>>,
+	/// The bytes that each mailbox sent on each day, by its ID and the day, which
+	/// [`MailboxStore::tick`] counts in the database.
+	given: Mutex<HashMap<(Vec<u8>, u64), u64>>,
 }
 
 /// A mailbox, as the operator lists them.
@@ -180,8 +187,11 @@ pub struct MailboxSummary {
 	pub mailbox: MailboxId,
 	/// When a token opened it, in milliseconds since 1970.
 	pub opened: u64,
-	/// Its storage limit, in bytes.
-	pub storage: u64,
+	/// Its plan: the storage limit, forwarding, and its end.
+	pub plan: Plan,
+	/// When the relay destroys it, once its plan ended, unless a token renews the plan
+	/// before.
+	pub destroys: Option<u64>,
 	/// The bytes it holds, but those in the wait time.
 	pub used: u64,
 	/// How many logs it holds.
@@ -203,6 +213,8 @@ pub struct Ticked {
 	pub files: usize,
 	/// The changes that waited for their parents for 30 days, which it dropped.
 	pub changes: usize,
+	/// The mailboxes whose plans ended the relay's wait time ago, which it destroyed.
+	pub ended: usize,
 }
 
 /// What a call does once its transaction is committed: delete files.
@@ -257,6 +269,7 @@ impl MailboxStore {
 				clock,
 				writing: Mutex::default(),
 				connected: Mutex::default(),
+				given: Mutex::default(),
 			}),
 			place: None,
 		})
@@ -322,8 +335,9 @@ impl MailboxStore {
 	}
 
 	/// Whether the relay forwards for `endpoint`, beside those its list names: one that a
-	/// replica whose key a mailbox's owner devices or access lists name last proved by a
-	/// hello, or one that presented a guest pass in the last hour.
+	/// replica whose key the owner devices or access lists of a mailbox name last proved by
+	/// a hello, while that mailbox's plan forwards and has not ended; or one that presented
+	/// a guest pass in the last hour.
 	///
 	/// # Errors
 	///
@@ -334,9 +348,14 @@ impl MailboxStore {
 			Ok(db.query_row(
 				"SELECT EXISTS (SELECT 1 FROM guests WHERE endpoint = ?1 AND until >= ?2)
 				OR EXISTS (SELECT 1 FROM endpoints AS e WHERE e.endpoint = ?1 AND (
-					EXISTS (SELECT 1 FROM owners WHERE key = e.key)
-					OR EXISTS (SELECT 1 FROM listed WHERE key = e.key)
-					OR EXISTS (SELECT 1 FROM added WHERE key = e.key)))",
+					EXISTS (SELECT 1 FROM owners AS o JOIN mailboxes AS m USING (mailbox)
+						WHERE o.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))
+					OR EXISTS (SELECT 1 FROM listed AS d JOIN logs AS l ON l.id = d.log
+						JOIN mailboxes AS m ON m.mailbox = l.mailbox
+						WHERE d.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))
+					OR EXISTS (SELECT 1 FROM added AS a JOIN logs AS l ON l.id = a.log
+						JOIN mailboxes AS m ON m.mailbox = l.mailbox
+						WHERE a.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))))",
 				params![endpoint.as_slice(), now],
 				|row| row.get(0),
 			)?)
@@ -349,9 +368,10 @@ impl MailboxStore {
 	///
 	/// Returns an error if the database cannot be read.
 	pub fn mailboxes(&self) -> Result<Vec<MailboxSummary>, MailboxError> {
+		let wait = self.settings().wait;
 		self.read(|db| {
 			let mut query = db.prepare(
-				"SELECT m.mailbox, m.opened, m.storage, m.used,
+				"SELECT m.mailbox, m.opened, m.storage, m.forwards, m.ends, m.used,
 					(SELECT COUNT(*) FROM logs WHERE mailbox = m.mailbox),
 					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox AND leaves IS NULL),
 					(SELECT COUNT(*) FROM orders WHERE mailbox = m.mailbox),
@@ -359,16 +379,26 @@ impl MailboxStore {
 						AND number > 0)
 				FROM mailboxes AS m ORDER BY m.opened, m.mailbox",
 			)?;
+			let now = self.time();
 			let rows = query.query_map([], |row| {
+				let plan = Plan {
+					storage: row.get(2)?,
+					forwards: row.get(3)?,
+					ends: row.get(4)?,
+				};
 				Ok(MailboxSummary {
 					mailbox: mailbox_id(&row.get::<_, Vec<u8>>(0)?)?,
 					opened: row.get(1)?,
-					storage: row.get(2)?,
-					used: row.get(3)?,
-					logs: row.get(4)?,
-					owners: row.get(5)?,
-					orders: row.get(6)?,
-					closing: row.get(7)?,
+					plan,
+					destroys: plan
+						.ends
+						.filter(|_| plan.ended(now))
+						.map(|ends| plans::destroys(ends, wait)),
+					used: row.get(5)?,
+					logs: row.get(6)?,
+					owners: row.get(7)?,
+					orders: row.get(8)?,
+					closing: row.get(9)?,
 				})
 			})?;
 			Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -376,10 +406,11 @@ impl MailboxStore {
 	}
 
 	/// Does what time brings, at `now` by the relay's clock: carries out the orders whose
-	/// wait time ended, deletes the temporary files that came 30 days ago and the parts not
-	/// written for a week, drops the changes that waited 30 days for their parents, and
-	/// forgets the guest passes, uploads and endpoints whose time is over. The relay calls it
-	/// every minute.
+	/// wait time ended, destroys the mailboxes whose plans ended the relay's wait time ago,
+	/// deletes the temporary files that came 30 days ago and the parts not written for a
+	/// week, drops the changes that waited 30 days for their parents, forgets the guest
+	/// passes, uploads and endpoints whose time is over, and counts what mailboxes sent. The
+	/// relay calls it every minute.
 	///
 	/// # Errors
 	///
@@ -400,6 +431,22 @@ impl MailboxStore {
 				ticked.orders += 1;
 			}
 		}
+		let wait = self.settings().wait;
+		let ended: Vec<Vec<u8>> = self.read(|db| {
+			let mut query = db.prepare(
+				"SELECT mailbox FROM mailboxes WHERE ends IS NOT NULL AND ends <= ?1
+				ORDER BY ends, mailbox",
+			)?;
+			let gone = now.saturating_sub(u64::from(wait) * DAY);
+			let rows = query.query_map([gone], |row| row.get(0))?;
+			Ok(rows.collect::<Result<Vec<_>, _>>()?)
+		})?;
+		for mailbox in ended {
+			if self.write(|db, work| plans::destroy_ended(self, db, work, &mailbox, (wait, now)))? {
+				ticked.ended += 1;
+			}
+		}
+		self.flush_given()?;
 		ticked.files += self.write(|db, work| blobs::expire(self, db, work, now))?;
 		ticked.changes += self.write(|db, _| store::drop_expired(db, now))?;
 		self.write(|db, _| Ok(keys::leave(db, now)?))?;
@@ -407,6 +454,10 @@ impl MailboxStore {
 			db.execute("DELETE FROM passes WHERE until < ?1", [now])?;
 			db.execute("DELETE FROM guests WHERE until < ?1", [now])?;
 			db.execute("DELETE FROM uploads WHERE day < ?1", [now / DAY])?;
+			db.execute(
+				"DELETE FROM usage WHERE day < ?1",
+				[(now / DAY).saturating_sub(USAGE_DAYS)],
+			)?;
 			db.execute(
 				"DELETE FROM endpoints WHERE key NOT IN (SELECT key FROM owners)
 				AND key NOT IN (SELECT key FROM listed) AND key NOT IN (SELECT key FROM added)",

@@ -23,7 +23,7 @@ use super::headers::{SqlHeaderStore, bytes, decoded};
 use super::keys::{self, Keys};
 use super::{
 	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, add_used, hidden, hidden_all,
-	key_id, log_row, orders, owners, recount, space_id,
+	key_id, log_row, orders, owners, plans, recount, space_id,
 };
 
 /// The item ID of a change, complete or not.
@@ -108,7 +108,7 @@ pub(super) fn count_upload(
 		"INSERT OR REPLACE INTO uploads (mailbox, key, day, bytes) VALUES (?1, ?2, ?3, ?4)",
 	)?
 	.execute(params![mailbox, key.as_bytes(), now / DAY, total])?;
-	Ok(())
+	plans::count_taken(db, mailbox, signed(bytes), now)
 }
 
 /// Gives back `bytes` that `key` set aside on `day` but did not upload: only on that day, as
@@ -121,11 +121,15 @@ pub(super) fn give_back(
 	day: u64,
 ) -> rusqlite::Result<()> {
 	if bytes > 0 {
-		db.prepare_cached(
-			"UPDATE uploads SET bytes = MAX(0, bytes - ?3) WHERE mailbox = ?1 AND key = ?2
-			AND day = ?4",
-		)?
-		.execute(params![mailbox, key.as_bytes(), bytes, day])?;
+		let given_back = db
+			.prepare_cached(
+				"UPDATE uploads SET bytes = MAX(0, bytes - ?3) WHERE mailbox = ?1 AND key = ?2
+				AND day = ?4",
+			)?
+			.execute(params![mailbox, key.as_bytes(), bytes, day])?;
+		if given_back > 0 {
+			plans::count_taken(db, mailbox, -signed(bytes), day * DAY)?;
+		}
 	}
 	Ok(())
 }
@@ -325,7 +329,7 @@ fn change_holdings(
 }
 
 impl MailboxStore {
-	/// The log of a caller's mailbox that it may change now: `None` if the mailbox does not
+	/// The log of a caller's mailbox that it may read now: `None` if the mailbox does not
 	/// hold it, or an order hides all of it.
 	fn open_log(
 		db: &Connection,
@@ -337,6 +341,20 @@ impl MailboxStore {
 			return Ok(None);
 		}
 		log_row(db, mailbox, log)
+	}
+
+	/// The log of a caller's mailbox that takes what it uploads now: as [`Self::open_log`],
+	/// but `None` once the mailbox's plan ended at `now`.
+	fn taking_log(
+		db: &Connection,
+		caller: &Caller,
+		log: SpaceId,
+		now: u64,
+	) -> rusqlite::Result<Option<LogRow>> {
+		if plans::ended(db, caller.mailbox.as_bytes(), now)? {
+			return Ok(None);
+		}
+		Self::open_log(db, caller, log)
 	}
 }
 
@@ -387,38 +405,19 @@ impl Mailboxes for MailboxStore {
 					caller.endpoint.as_slice(),
 					now
 				])?;
+				plans::count_connection(db, caller.mailbox.as_bytes(), now)?;
 			}
 			Ok(access)
 		})
 	}
 
+	fn trusts(&mut self, issuer: &[u8; 32]) -> Result<bool, MailboxError> {
+		self.read(|db| Ok(plans::trusts(db, issuer)?))
+	}
+
 	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, MailboxError> {
 		let now = self.time();
-		let key = caller.key.id();
-		self.write(|db, _| {
-			let mailbox = token.mailbox.as_bytes();
-			let closed: bool = db
-				.prepare_cached("SELECT EXISTS (SELECT 1 FROM closed WHERE mailbox = ?1)")?
-				.query_row([mailbox], |row| row.get(0))?;
-			if closed {
-				return Ok(false);
-			}
-			let opener: Option<Vec<u8>> = db
-				.prepare_cached("SELECT opener FROM mailboxes WHERE mailbox = ?1")?
-				.query_row([mailbox], |row| row.get(0))
-				.optional()?;
-			// Again to the replica that opened it, while it is an owner device.
-			if let Some(opener) = opener {
-				return Ok(opener == key.as_bytes() && owners(db, mailbox)?.contains(&key));
-			}
-			db.prepare_cached(
-				"INSERT INTO mailboxes (mailbox, storage, opener, opened) VALUES (?1, ?2, ?3, ?4)",
-			)?
-			.execute(params![mailbox, token.storage, key.as_bytes(), now])?;
-			db.prepare_cached("INSERT INTO owners (mailbox, key, since) VALUES (?1, ?2, ?3)")?
-				.execute(params![mailbox, key.as_bytes(), now])?;
-			Ok(true)
-		})
+		self.write(|db, _| Ok(plans::open(db, token, caller.key.id(), now)?))
 	}
 
 	fn present(
@@ -451,9 +450,12 @@ impl Mailboxes for MailboxStore {
 		let settings = self.settings();
 		self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
-			let (storage, used): (u64, u64) = db
-				.prepare_cached("SELECT storage, used FROM mailboxes WHERE mailbox = ?1")?
-				.query_row([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
+			let used: u64 = db
+				.prepare_cached("SELECT used FROM mailboxes WHERE mailbox = ?1")?
+				.query_row([mailbox], |row| row.get(0))?;
+			let plan = plans::plan(db, mailbox)?
+				.ok_or(rusqlite::Error::QueryReturnedNoRows)?
+				.plan;
 			let mut logs = Vec::new();
 			for &log in &access.logs {
 				let Some(row) = log_row(db, mailbox, log)? else {
@@ -487,7 +489,7 @@ impl Mailboxes for MailboxStore {
 			}
 			let (owners, leaving) = keys::read(db, Keys::Owners(mailbox))?;
 			Ok(MailboxState {
-				storage,
+				storage: plan.storage,
 				used,
 				wait: wait_days(db, mailbox, settings.wait)?,
 				upload: settings.upload,
@@ -496,6 +498,12 @@ impl Mailboxes for MailboxStore {
 				logs,
 				orders: orders::states(db, mailbox)?,
 				leaving: leaving_keys(&leaving)?,
+				forwards: plan.forwards,
+				ends: plan.ends,
+				destroys: plan
+					.ends
+					.filter(|_| plan.ended(now))
+					.map(|ends| plans::destroys(ends, settings.wait)),
 			})
 		})
 	}
@@ -705,6 +713,11 @@ impl Mailboxes for MailboxStore {
 			if closing {
 				return Ok(Err(Refusal::NotAllowed));
 			}
+			// Nor one whose plan does not forward, or ended.
+			if plans::plan(db, mailbox)?.is_none_or(|row| !row.plan.forwards || row.plan.ended(now))
+			{
+				return Ok(Err(Refusal::NotAllowed));
+			}
 			// Presented or not, until they expire.
 			let working: usize = db
 				.prepare_cached("SELECT COUNT(*) FROM passes WHERE mailbox = ?1 AND until >= ?2")?
@@ -801,7 +814,7 @@ impl Mailboxes for MailboxStore {
 		log: SpaceId,
 		id: ChangeId,
 	) -> Result<Option<Parcel>, MailboxError> {
-		self.read(|db| {
+		let parcel = self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
 			let Some(row) = Self::open_log(db, caller, log)? else {
 				return Ok(None);
@@ -839,7 +852,17 @@ impl Mailboxes for MailboxStore {
 				payload,
 				keys,
 			}))
-		})
+		})?;
+		if let Some(parcel) = &parcel {
+			let payload = parcel
+				.payload
+				.as_ref()
+				.map_or(0, |sealed| size(&cbor::to_vec(sealed)));
+			let keys: u64 = parcel.keys.iter().map(|key| size(&cbor::to_vec(key))).sum();
+			let header = size(&cbor::to_vec(&parcel.change));
+			self.note_given(caller.mailbox.as_bytes(), header + payload + keys);
+		}
+		Ok(parcel)
 	}
 
 	fn page(
@@ -848,7 +871,7 @@ impl Mailboxes for MailboxStore {
 		log: SpaceId,
 		id: &Hash,
 	) -> Result<Option<Vec<u8>>, MailboxError> {
-		self.read(|db| {
+		let page = self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
 			let Some(row) = Self::open_log(db, caller, log)? else {
 				return Ok(None);
@@ -866,7 +889,11 @@ impl Mailboxes for MailboxStore {
 				return Ok(None);
 			}
 			Ok(Some(page))
-		})
+		})?;
+		if let Some(page) = &page {
+			self.note_given(caller.mailbox.as_bytes(), size(page));
+		}
+		Ok(page)
 	}
 
 	fn receive_change(
@@ -879,7 +906,7 @@ impl Mailboxes for MailboxStore {
 		let limit = self.settings().upload;
 		self.write(|db, work| {
 			let mailbox = caller.mailbox.as_bytes();
-			let Some(row) = Self::open_log(db, caller, log)? else {
+			let Some(row) = Self::taking_log(db, caller, log, now)? else {
 				return Ok(false);
 			};
 			let id = parcel.id();
@@ -1054,7 +1081,7 @@ impl Mailboxes for MailboxStore {
 		]));
 		self.write(|db, work| {
 			let mailbox = caller.mailbox.as_bytes();
-			let Some(row) = Self::open_log(db, caller, log)? else {
+			let Some(row) = Self::taking_log(db, caller, log, now)? else {
 				return Ok(false);
 			};
 			if hidden(db, mailbox, log, Hide::Item, &item)? {
@@ -1112,9 +1139,10 @@ impl Mailboxes for MailboxStore {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, MailboxError> {
+		let now = self.time();
 		self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
-			let Some(row) = Self::open_log(db, caller, log)? else {
+			let Some(row) = Self::taking_log(db, caller, log, now)? else {
 				return Ok(Vec::new());
 			};
 			let hides = Hides::of(db, mailbox, log)?;
@@ -1157,7 +1185,18 @@ impl Mailboxes for MailboxStore {
 		sealed: &Hash,
 		offset: u64,
 	) -> Result<Option<(u64, BlobBytes<'_>)>, MailboxError> {
-		super::blobs::read(self, caller, log, sealed, offset)
+		let shared = self.shared.clone();
+		Ok(
+			super::blobs::read(self, caller, log, sealed, offset)?.map(|(size, bytes)| {
+				let giving: BlobBytes<'_> = Box::new(plans::Giving {
+					bytes,
+					shared,
+					mailbox: caller.mailbox.as_bytes().to_vec(),
+					read: 0,
+				});
+				(size, giving)
+			}),
+		)
 	}
 
 	fn takes_blobs(
@@ -1198,7 +1237,7 @@ impl MailboxStore {
 		let limit = self.settings().upload;
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
-			let Some(row) = Self::open_log(db, caller, log)? else {
+			let Some(row) = Self::taking_log(db, caller, log, now)? else {
 				return Ok(false);
 			};
 			if hidden(db, mailbox, log, kind, of)? || hidden(db, mailbox, log, Hide::Item, &item)? {

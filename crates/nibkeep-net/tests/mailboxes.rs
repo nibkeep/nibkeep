@@ -111,7 +111,8 @@ fn a_replica_opens_a_mailbox_at_its_endpoint_and_syncs_there() {
 	assert_eq!(relay.endpoint(), nibkeep_net::endpoint_of(&[21; 32]));
 	// The endpoint's key signs the tokens, and the link names it as the network does.
 	let token = relay.token(MailboxId::from_bytes([1; 16]), 1 << 30);
-	assert!(token.verify(&relay.endpoint()));
+	assert!(token.verify());
+	assert_eq!(token.issuer, relay.endpoint());
 	assert_eq!(
 		z_base_32(&relay.endpoint()),
 		endpoint_text(&relay.endpoint())

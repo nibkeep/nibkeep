@@ -1,5 +1,6 @@
 //! The relay's mailboxes: serving them at their endpoint, the work that time brings, and
-//! the operator's commands, which make a link and list them
+//! the operator's commands, which make links, list the mailboxes and their use, and set
+//! their plans
 //! ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#109-mailboxes)).
 
 use std::path::{Path, PathBuf};
@@ -13,10 +14,11 @@ use nibkeep_base::MailboxId;
 use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_net::{MailboxServer, Network};
 use nibkeep_relay::mailbox::{
-	DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, MailboxSummary, Settings, endpoint_secret,
+	DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, MailboxSummary, Renewal, Settings, Usage,
+	endpoint_secret,
 };
 use nibkeep_sync::SyncError;
-use nibkeep_sync::mailbox::{MailboxLink, Token, z_base_32};
+use nibkeep_sync::mailbox::{MailboxLink, Plan, Token, from_z_base_32, z_base_32};
 use nibkeep_time::Day;
 
 use crate::{Held, SETTINGS_DO_NOT_HOLD, line};
@@ -201,9 +203,89 @@ pub(crate) enum MailboxCommand {
 		/// --mailbox-port, such as where a router forwards another port to the relay.
 		#[arg(long, value_name = "HOST:PORT")]
 		at: Option<String>,
+		/// The day on which the mailbox's plan ends, at midnight in UTC, such as 2027-12-31:
+		/// it then takes nothing, and the relay destroys it once its wait time has passed,
+		/// unless the plan is renewed. Without it, the plan has no end.
+		#[arg(long, value_name = "DAY", value_parser = parse_end)]
+		ends: Option<End>,
+		/// Whether the relay forwards for the mailbox's replicas, where it forwards only for
+		/// those listed.
+		#[arg(long, value_name = "on|off", default_value = "on", value_parser = parse_switch)]
+		forwarding: bool,
 	},
-	/// Lists the mailboxes that links opened, with their use, on standard output.
+	/// Lists the mailboxes that links opened, with their plans and use, on standard output.
 	List,
+	/// Sets a mailbox's plan: what is not given stays. A later token of the plan's issuer
+	/// still renews it.
+	Plan {
+		/// The mailbox's ID, as `nibrelay mailbox list` gives it.
+		mailbox: MailboxId,
+		/// The storage limit, such as 50GiB or 500MB.
+		#[arg(long, value_name = "SIZE", value_parser = parse_size)]
+		storage: Option<u64>,
+		/// The day on which the plan ends, at midnight in UTC, such as 2027-12-31; `now`, to
+		/// end it now; or `never`.
+		#[arg(long, value_name = "DAY", value_parser = parse_end)]
+		ends: Option<End>,
+		/// Whether the relay forwards for the mailbox's replicas.
+		#[arg(long, value_name = "on|off", value_parser = parse_switch)]
+		forwarding: Option<bool>,
+	},
+	/// Renews plans with tokens, as a service that sells plans gives them: reads tokens, or
+	/// links that hold them, one a line, from standard input. A token renews the plan of a
+	/// mailbox that the relay keeps if the plan's issuer signed it and its serial is higher.
+	Renew,
+	/// Lists what each mailbox took, gave and answered on each day, in UTC.
+	Usage {
+		/// The mailbox's ID; without it, every mailbox.
+		mailbox: Option<MailboxId>,
+		/// How many days, today included.
+		#[arg(long, value_name = "DAYS", default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=92))]
+		days: u16,
+		/// Writes a JSON object a line, for programs.
+		#[arg(long)]
+		json: bool,
+	},
+	/// Lists, adds or removes the keys whose tokens the relay takes besides its own: those of
+	/// a service that sells plans.
+	#[command(subcommand)]
+	Issuer(IssuerCommand),
+}
+
+/// What the operator does with the keys whose tokens the relay takes.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub(crate) enum IssuerCommand {
+	/// Adds a key, in z-base-32, as the service that signs the tokens gives it.
+	Add {
+		/// The key.
+		key: String,
+	},
+	/// Removes a key: its tokens open and renew no mailbox from now on, and the plans that
+	/// they set stay.
+	Remove {
+		/// The key.
+		key: String,
+	},
+	/// Lists the keys, the relay's own first.
+	List,
+}
+
+/// When a plan ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+	/// It has no end.
+	Never,
+	/// It ends at these milliseconds since 1970.
+	At(u64),
+}
+
+impl End {
+	const fn millis(self) -> Option<u64> {
+		match self {
+			Self::Never => None,
+			Self::At(millis) => Some(millis),
+		}
+	}
 }
 
 /// Runs the operator's `command` on the mailboxes in `folder`, whose endpoint devices reach
@@ -219,11 +301,35 @@ pub(crate) fn run(
 			"the mailboxes' folder is needed: --mailboxes FOLDER".to_owned(),
 		)),
 		Some(folder) => match command {
-			MailboxCommand::Link { storage, days, at } => {
+			MailboxCommand::Link {
+				storage,
+				days,
+				at,
+				ends,
+				forwarding,
+			} => {
 				let at = at.or_else(|| host.map(|host| format!("{host}:{port}")));
-				link(folder, storage, days, at)
+				let plan = Plan {
+					storage,
+					forwards: forwarding,
+					ends: ends.and_then(End::millis),
+				};
+				link(folder, plan, days, at)
 			}
 			MailboxCommand::List => list(folder),
+			MailboxCommand::Plan {
+				mailbox,
+				storage,
+				ends,
+				forwarding,
+			} => set_plan(folder, mailbox, storage, ends, forwarding),
+			MailboxCommand::Renew => renew(folder, std::io::stdin().lock()),
+			MailboxCommand::Usage {
+				mailbox,
+				days,
+				json,
+			} => usage(folder, mailbox, days, json),
+			MailboxCommand::Issuer(command) => issuer(folder, command),
 		},
 	};
 	match result {
@@ -247,8 +353,8 @@ enum Fault {
 	Failed(String),
 }
 
-/// Makes a link for a mailbox of `storage` bytes that opens it for `days` days.
-fn link(folder: &Path, storage: u64, days: u16, at: Option<String>) -> Result<(), Fault> {
+/// Makes a link for a mailbox of `plan` that opens it for `days` days.
+fn link(folder: &Path, plan: Plan, days: u16, at: Option<String>) -> Result<(), Fault> {
 	if !folder.join(ENDPOINT_KEY).is_file() {
 		return Err(Fault::Settings(format!(
 			"{} holds no mailboxes' key: start the relay with --mailboxes {0} first",
@@ -260,9 +366,14 @@ fn link(folder: &Path, storage: u64, days: u16, at: Option<String>) -> Result<()
 			"the link needs the relay's name: --host NAME, or --at HOST:PORT".to_owned(),
 		));
 	};
-	if storage == 0 {
+	if plan.storage == 0 {
 		return Err(Fault::Settings(
 			"--storage needs more than nothing".to_owned(),
+		));
+	}
+	if plan.ended(now()) {
+		return Err(Fault::Settings(
+			"--ends needs a day to come: a plan that ended opens no mailbox".to_owned(),
 		));
 	}
 	let secret = endpoint_secret(folder).map_err(|error| {
@@ -275,7 +386,7 @@ fn link(folder: &Path, storage: u64, days: u16, at: Option<String>) -> Result<()
 	getrandom::fill(&mut bytes).map_err(|error| Fault::Failed(error.to_string()))?;
 	let key = Ed25519SigningKey::from_bytes(&secret);
 	let expires = now().saturating_add(u64::from(days) * DAY);
-	let token = Token::sign(&key, MailboxId::from_random_bytes(bytes), storage, expires);
+	let token = Token::sign_plan(&key, MailboxId::from_random_bytes(bytes), 1, plan, expires);
 	let link = MailboxLink {
 		relay: *key.verifying_key().as_bytes(),
 		at,
@@ -284,23 +395,255 @@ fn link(folder: &Path, storage: u64, days: u16, at: Option<String>) -> Result<()
 	println!("{link}");
 	line(&format!(
 		"A link for a mailbox of {}, which opens one until {} UTC. Whoever uses it first owns the mailbox: give it to its owner alone.",
-		size_text(storage),
+		plan_text(&plan),
 		moment(expires)
 	));
 	Ok(())
 }
 
-/// Lists the mailboxes in `folder`.
-fn list(folder: &Path) -> Result<(), Fault> {
+/// A plan as people read it: its storage limit, its forwarding, and its end.
+fn plan_text(plan: &Plan) -> String {
+	let forwarding = if plan.forwards {
+		"with forwarding"
+	} else {
+		"without forwarding"
+	};
+	match plan.ends {
+		None => format!("{} {forwarding}, without end", size_text(plan.storage)),
+		Some(ends) => format!(
+			"{} {forwarding}, until {} UTC",
+			size_text(plan.storage),
+			moment(ends)
+		),
+	}
+}
+
+/// Opens the mailboxes in `folder` for a command, which the relay made as it started.
+fn store(folder: &Path) -> Result<MailboxStore, Fault> {
 	if !folder.join(DATABASE).is_file() {
 		return Err(Fault::Settings(format!(
 			"{} holds no mailboxes: start the relay with --mailboxes {0} first",
 			folder.display()
 		)));
 	}
-	let failed = |error: MailboxError| Fault::Failed(format!("{error}"));
-	let store = MailboxStore::open(folder, Settings::default()).map_err(failed)?;
-	let mailboxes = store.mailboxes().map_err(failed)?;
+	Ok(MailboxStore::open(folder, Settings::default())?)
+}
+
+impl From<MailboxError> for Fault {
+	fn from(error: MailboxError) -> Self {
+		Self::Failed(error.to_string())
+	}
+}
+
+/// The relay's endpoint key, which signs the links that its operator makes.
+fn relay_key(folder: &Path) -> Result<[u8; 32], Fault> {
+	let secret = endpoint_secret(folder).map_err(|error| {
+		Fault::Failed(format!(
+			"cannot read the mailboxes' key in {}: {error}",
+			folder.display()
+		))
+	})?;
+	Ok(*Ed25519SigningKey::from_bytes(&secret)
+		.verifying_key()
+		.as_bytes())
+}
+
+/// Sets what is given of a mailbox's plan.
+fn set_plan(
+	folder: &Path,
+	mailbox: MailboxId,
+	storage: Option<u64>,
+	ends: Option<End>,
+	forwarding: Option<bool>,
+) -> Result<(), Fault> {
+	if storage == Some(0) {
+		return Err(Fault::Settings(
+			"--storage needs more than nothing".to_owned(),
+		));
+	}
+	let store = store(folder)?;
+	let Some(mut plan) = store.plan(mailbox)? else {
+		return Err(Fault::Settings(format!(
+			"the relay keeps no mailbox {mailbox}"
+		)));
+	};
+	plan.storage = storage.unwrap_or(plan.storage);
+	plan.forwards = forwarding.unwrap_or(plan.forwards);
+	plan.ends = ends.map_or(plan.ends, End::millis);
+	if !store.set_plan(mailbox, &plan)? {
+		return Err(Fault::Settings(format!(
+			"the relay keeps no mailbox {mailbox}"
+		)));
+	}
+	line(&format!("The plan of {mailbox} is {}.", plan_text(&plan)));
+	Ok(())
+}
+
+/// Renews plans with the tokens that `input` holds, one a line: tells what each did, and
+/// fails if one did not work.
+fn renew(folder: &Path, input: impl std::io::BufRead) -> Result<(), Fault> {
+	let store = store(folder)?;
+	let relay = relay_key(folder)?;
+	let mut refused = 0_usize;
+	for (number, text) in input.lines().enumerate() {
+		let text =
+			text.map_err(|error| Fault::Failed(format!("cannot read the tokens: {error}")))?;
+		let text = text.trim();
+		if text.is_empty() {
+			continue;
+		}
+		let token = text
+			.parse::<MailboxLink>()
+			.map(|link| link.token)
+			.ok()
+			.or_else(|| Token::from_text(text));
+		let Some(token) = token else {
+			line(&format!(
+				"Line {}: no token, nor a link to a mailbox.",
+				number + 1
+			));
+			refused += 1;
+			continue;
+		};
+		let mailbox = token.mailbox;
+		let told = match store.renew(&token, &relay)? {
+			Renewal::Renewed => format!("renewed: {}", plan_text(&token.plan)),
+			Renewal::Current => "its plan has this token's terms, or later ones".to_owned(),
+			Renewal::NoMailbox => {
+				refused += 1;
+				"the relay keeps no such mailbox: none opened it yet, or it is gone".to_owned()
+			}
+			Renewal::NotWorking => {
+				refused += 1;
+				"the token does not work: its issuer is not listed, its signature does not check, or its time is over".to_owned()
+			}
+			Renewal::OtherIssuer => {
+				refused += 1;
+				"another issuer signs the mailbox's plan".to_owned()
+			}
+			_ => {
+				refused += 1;
+				"the token renews nothing".to_owned()
+			}
+		};
+		println!("{mailbox}: {told}");
+	}
+	match refused {
+		0 => Ok(()),
+		1 => Err(Fault::Failed("1 line renewed no plan".to_owned())),
+		more => Err(Fault::Failed(format!("{more} lines renewed no plan"))),
+	}
+}
+
+/// Lists what mailboxes took and gave on each of the last `days` days.
+fn usage(folder: &Path, mailbox: Option<MailboxId>, days: u16, json: bool) -> Result<(), Fault> {
+	let store = store(folder)?;
+	let today = now() / DAY;
+	let from = today.saturating_sub(u64::from(days) - 1);
+	let usage = store.usage(mailbox, from)?;
+	if json {
+		for day in &usage {
+			println!("{}", usage_json(day));
+		}
+	} else {
+		print!("{}", usage_table(&usage));
+	}
+	Ok(())
+}
+
+/// A mailbox's use on a day, as a JSON object.
+fn usage_json(usage: &Usage) -> String {
+	format!(
+		r#"{{"mailbox":"{}","day":"{}","taken":{},"given":{},"connections":{}}}"#,
+		usage.mailbox,
+		day_text(usage.day),
+		usage.taken,
+		usage.given,
+		usage.connections
+	)
+}
+
+/// A day, counted from 1970, as its date.
+fn day_text(day: u64) -> String {
+	i64::try_from(day)
+		.ok()
+		.and_then(Day::from_days_since_epoch)
+		.map_or_else(String::new, |day| day.to_string())
+}
+
+/// The use of mailboxes as a table, a line for each mailbox and day.
+fn usage_table(usage: &[Usage]) -> String {
+	if usage.is_empty() {
+		return "No mailbox took or gave anything on these days.\n".to_owned();
+	}
+	let mut rows =
+		vec![["MAILBOX", "DAY (UTC)", "TAKEN", "GIVEN", "CONNECTIONS"].map(str::to_owned)];
+	for day in usage {
+		rows.push([
+			day.mailbox.to_string(),
+			day_text(day.day),
+			size_text(day.taken),
+			size_text(day.given),
+			day.connections.to_string(),
+		]);
+	}
+	aligned(&rows)
+}
+
+/// Lists, adds or removes the keys whose tokens the relay takes.
+fn issuer(folder: &Path, command: IssuerCommand) -> Result<(), Fault> {
+	let store = store(folder)?;
+	let key = |text: &str| {
+		from_z_base_32(text.trim()).ok_or_else(|| {
+			Fault::Settings(format!(
+				"{text:?} is no key: 52 letters and digits of z-base-32"
+			))
+		})
+	};
+	match command {
+		IssuerCommand::Add { key: text } => {
+			let issuer = key(&text)?;
+			if issuer == relay_key(folder)? {
+				line("The relay takes the tokens of its own key already.");
+			} else if store.trust(&issuer)? {
+				line(&format!(
+					"The relay takes the tokens of {} from now on.",
+					z_base_32(&issuer)
+				));
+			} else {
+				line(&format!(
+					"The relay takes the tokens of {} already.",
+					z_base_32(&issuer)
+				));
+			}
+		}
+		IssuerCommand::Remove { key: text } => {
+			let issuer = key(&text)?;
+			if store.distrust(&issuer)? {
+				line(&format!(
+					"The relay takes no token of {} from now on; the plans that its tokens set stay.",
+					z_base_32(&issuer)
+				));
+			} else {
+				return Err(Fault::Settings(format!(
+					"{} is not listed",
+					z_base_32(&issuer)
+				)));
+			}
+		}
+		IssuerCommand::List => {
+			println!("{}  (the relay's own)", z_base_32(&relay_key(folder)?));
+			for issuer in store.issuers()? {
+				println!("{}", z_base_32(&issuer));
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Lists the mailboxes in `folder`.
+fn list(folder: &Path) -> Result<(), Fault> {
+	let mailboxes = store(folder)?.mailboxes()?;
 	print!("{}", table(&mailboxes));
 	Ok(())
 }
@@ -310,36 +653,53 @@ fn table(mailboxes: &[MailboxSummary]) -> String {
 	if mailboxes.is_empty() {
 		return "No mailbox is open.\n".to_owned();
 	}
-	let mut rows = vec![[
-		"MAILBOX".to_owned(),
-		"OPENED (UTC)".to_owned(),
-		"USED".to_owned(),
-		"STORAGE".to_owned(),
-		"LOGS".to_owned(),
-		"OWNERS".to_owned(),
-		"ORDERS".to_owned(),
-		String::new(),
-	]];
+	let mut rows = vec![
+		[
+			"MAILBOX",
+			"OPENED (UTC)",
+			"USED",
+			"STORAGE",
+			"FORWARDING",
+			"PLAN ENDS (UTC)",
+			"LOGS",
+			"OWNERS",
+			"ORDERS",
+			"",
+		]
+		.map(str::to_owned),
+	];
 	for mailbox in mailboxes {
+		let note = match mailbox.destroys {
+			_ if mailbox.closing => "closing".to_owned(),
+			Some(destroys) => format!("ended, goes {}", moment(destroys)),
+			None => String::new(),
+		};
 		rows.push([
 			mailbox.mailbox.to_string(),
 			moment(mailbox.opened),
 			size_text(mailbox.used),
-			size_text(mailbox.storage),
+			size_text(mailbox.plan.storage),
+			if mailbox.plan.forwards { "on" } else { "off" }.to_owned(),
+			mailbox.plan.ends.map_or_else(|| "never".to_owned(), moment),
 			mailbox.logs.to_string(),
 			mailbox.owners.to_string(),
 			mailbox.orders.to_string(),
-			if mailbox.closing { "closing" } else { "" }.to_owned(),
+			note,
 		]);
 	}
-	let mut widths = [0; 8];
-	for row in &rows {
+	aligned(&rows)
+}
+
+/// Rows as lines of aligned columns.
+fn aligned<const N: usize>(rows: &[[String; N]]) -> String {
+	let mut widths = [0; N];
+	for row in rows {
 		for (width, cell) in widths.iter_mut().zip(row) {
 			*width = (*width).max(cell.chars().count());
 		}
 	}
 	let mut text = String::new();
-	for row in &rows {
+	for row in rows {
 		let cells: Vec<String> = row
 			.iter()
 			.zip(widths)
@@ -387,6 +747,31 @@ pub(crate) fn size_text(bytes: u64) -> String {
 		format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
 	} else {
 		format!("{} {}", tenths / 10, UNITS[unit])
+	}
+}
+
+/// When a plan ends, as the operator writes it: a day, as 2027-12-31, at midnight in UTC;
+/// `now`; or `never`.
+pub(crate) fn parse_end(text: &str) -> Result<End, String> {
+	match text.trim().to_ascii_lowercase().as_str() {
+		"never" => Ok(End::Never),
+		"now" => Ok(End::At(now())),
+		day => day
+			.parse::<Day>()
+			.ok()
+			.and_then(|day| u64::try_from(day.days_since_epoch()).ok())
+			.and_then(|days| days.checked_mul(DAY))
+			.map(End::At)
+			.ok_or_else(|| format!("{text:?} is no day: a date such as 2027-12-31, now or never")),
+	}
+}
+
+/// A switch as the operator writes it: `on` or `off`.
+pub(crate) fn parse_switch(text: &str) -> Result<bool, String> {
+	match text.trim().to_ascii_lowercase().as_str() {
+		"on" => Ok(true),
+		"off" => Ok(false),
+		_ => Err(format!("{text:?} is neither on nor off")),
 	}
 }
 
@@ -494,7 +879,8 @@ mod tests {
 		let mailbox = MailboxSummary {
 			mailbox: MailboxId::from_bytes([7; 16]),
 			opened: 0,
-			storage: 50 << 30,
+			plan: Plan::lasting(50 << 30),
+			destroys: None,
 			used: 1536 << 20,
 			logs: 3,
 			owners: 2,

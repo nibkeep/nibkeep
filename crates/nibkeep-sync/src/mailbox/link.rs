@@ -15,76 +15,188 @@ pub const TOKEN_CONTEXT: &str = "nibkeep 2026-12 mailbox token";
 /// What every link starts with.
 const SCHEME: &str = "nibkeep:";
 
-/// Signed data that opens a mailbox once: the canonical encoding of
-/// `[1, mailbox, storage, expires, signature]`, which the relay's operator makes and gives,
-/// as a [`MailboxLink`], to the person who is to own the mailbox.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Token {
-	/// The mailbox, which the relay drew as it made the token.
-	pub mailbox: MailboxId,
+/// What a mailbox may use, as a token sets it: its storage limit, whether the relay forwards
+/// for its replicas, and when it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
 	/// The mailbox's storage limit, in bytes.
 	pub storage: u64,
-	/// The milliseconds since 1970 after which the token opens nothing.
-	pub expires: u64,
-	/// The relay's signature, by its endpoint key, of the rest.
+	/// Whether the relay forwards for the mailbox's replicas where it forwards only for those
+	/// listed.
+	pub forwards: bool,
+	/// The milliseconds since 1970 at which the plan ends; `None` for a plan without end.
+	pub ends: Option<u64>,
+}
+
+impl Plan {
+	/// A plan of `storage` bytes that forwards and has no end, as a relay's operator gives
+	/// one.
+	#[must_use]
+	pub const fn lasting(storage: u64) -> Self {
+		Self {
+			storage,
+			forwards: true,
+			ends: None,
+		}
+	}
+
+	/// Whether the plan has ended at `now`, in milliseconds since 1970.
+	#[must_use]
+	pub fn ended(&self, now: u64) -> bool {
+		self.ends.is_some_and(|ends| now >= ends)
+	}
+}
+
+/// Signed data that opens a mailbox, or renews its plan: the canonical encoding of
+/// `[2, issuer, mailbox, serial, storage, forwards, until, ends, signature]`, which an issuer
+/// signs and gives, as a [`MailboxLink`], to the person who is to own the mailbox
+/// ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+	/// The public key that signs the token: the relay's endpoint key, or one that its
+	/// operator lists as an issuer.
+	pub issuer: [u8; 32],
+	/// The mailbox, which the issuer drew for a new one.
+	pub mailbox: MailboxId,
+	/// The number that orders the issuer's tokens for the mailbox: a later one has a higher
+	/// one.
+	pub serial: u64,
+	/// The mailbox's plan.
+	pub plan: Plan,
+	/// The milliseconds since 1970 after which the token works no more.
+	pub until: u64,
+	/// The issuer's signature of the rest.
 	pub signature: Ed25519Signature,
 }
 
 impl Token {
-	/// A token signed by `relay`, the relay's endpoint key.
+	/// A token of the first serial, 1, for a plan of `storage` bytes that forwards and has no
+	/// end ([`Plan::lasting`]), which works until `until`, signed by `issuer`: a link that a
+	/// relay's operator makes.
 	#[must_use]
-	pub fn sign(relay: &Ed25519SigningKey, mailbox: MailboxId, storage: u64, expires: u64) -> Self {
+	pub fn sign(issuer: &Ed25519SigningKey, mailbox: MailboxId, storage: u64, until: u64) -> Self {
+		Self::sign_plan(issuer, mailbox, 1, Plan::lasting(storage), until)
+	}
+
+	/// A token for `mailbox` of `plan`, with `serial`, which works until `until`, signed by
+	/// `issuer`.
+	#[must_use]
+	pub fn sign_plan(
+		issuer: &Ed25519SigningKey,
+		mailbox: MailboxId,
+		serial: u64,
+		plan: Plan,
+		until: u64,
+	) -> Self {
+		let key = *issuer.verifying_key().as_bytes();
 		Self {
+			issuer: key,
 			mailbox,
-			storage,
-			expires,
-			signature: relay.sign(TOKEN_CONTEXT, &signed(mailbox, storage, expires)),
+			serial,
+			plan,
+			until,
+			signature: issuer.sign(TOKEN_CONTEXT, &signed(&key, mailbox, serial, &plan, until)),
 		}
 	}
 
-	/// Whether the token's signature is that of the relay whose endpoint ID is `relay`. Its
-	/// time is not checked here.
+	/// Whether the token's signature is its issuer's. Whom the relay trusts, and the token's
+	/// time, are not checked here.
 	#[must_use]
-	pub fn verify(&self, relay: &[u8; 32]) -> bool {
-		Ed25519Key::from_bytes(relay).is_some_and(|key| {
+	pub fn verify(&self) -> bool {
+		Ed25519Key::from_bytes(&self.issuer).is_some_and(|key| {
 			key.verify(
 				TOKEN_CONTEXT,
-				&signed(self.mailbox, self.storage, self.expires),
+				&signed(
+					&self.issuer,
+					self.mailbox,
+					self.serial,
+					&self.plan,
+					self.until,
+				),
 				&self.signature,
 			)
 			.is_ok()
 		})
 	}
 
+	/// Whether the token works at `now`, in milliseconds since 1970, by its time: its `until`
+	/// has not passed, nor has its plan ended.
+	#[must_use]
+	pub fn works_at(&self, now: u64) -> bool {
+		now <= self.until && !self.plan.ended(now)
+	}
+
+	/// The token as text, as a link carries it: its canonical encoding in base64url without
+	/// padding. The token is a secret until it is used.
+	#[must_use]
+	pub fn to_text(&self) -> String {
+		Base64UrlUnpadded::encode_string(&self.to_bytes())
+	}
+
+	/// The token that `text` holds, as [`Token::to_text`] writes it, or `None`.
+	#[must_use]
+	pub fn from_text(text: &str) -> Option<Self> {
+		Self::from_bytes(&Base64UrlUnpadded::decode_vec(text.trim()).ok()?)
+	}
+
 	/// The token's canonical encoding.
 	#[must_use]
 	pub fn to_bytes(&self) -> Vec<u8> {
-		cbor::encode(&Value::Array(vec![
-			1_u8.to_cbor(),
-			self.mailbox.to_cbor(),
-			self.storage.to_cbor(),
-			self.expires.to_cbor(),
-			self.signature.to_cbor(),
-		]))
+		let mut items = items(
+			&self.issuer,
+			self.mailbox,
+			self.serial,
+			&self.plan,
+			self.until,
+		);
+		items.push(self.signature.to_cbor());
+		cbor::encode(&Value::Array(items))
 	}
 
-	/// The token that `bytes` encode canonically, or `None` if they encode none. Its signature
-	/// is not checked here.
+	/// The token that `bytes` encode canonically, or `None` if they encode none, as one of
+	/// another version. Its signature is not checked here.
 	#[must_use]
 	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
 		let Value::Array(items) = cbor::decode(bytes).ok()? else {
 			return None;
 		};
-		let [version, mailbox, storage, expires, signature] = items.as_slice() else {
+		let [
+			version,
+			issuer,
+			mailbox,
+			serial,
+			storage,
+			forwards,
+			until,
+			ends,
+			signature,
+		] = items.as_slice()
+		else {
 			return None;
 		};
-		if u8::from_cbor(version).ok()? != 1 {
+		if u8::from_cbor(version).ok()? != 2 {
 			return None;
 		}
+		let Value::Bytes(issuer) = issuer else {
+			return None;
+		};
+		let Value::Bool(forwards) = forwards else {
+			return None;
+		};
+		let ends = match ends {
+			Value::Null => None,
+			ends => Some(u64::from_cbor(ends).ok()?),
+		};
 		Some(Self {
+			issuer: issuer.as_slice().try_into().ok()?,
 			mailbox: MailboxId::from_cbor(mailbox).ok()?,
-			storage: u64::from_cbor(storage).ok()?,
-			expires: u64::from_cbor(expires).ok()?,
+			serial: u64::from_cbor(serial).ok()?,
+			plan: Plan {
+				storage: u64::from_cbor(storage).ok()?,
+				forwards: *forwards,
+				ends,
+			},
+			until: u64::from_cbor(until).ok()?,
 			signature: Ed25519Signature::from_cbor(signature).ok()?,
 		})
 	}
@@ -94,22 +206,39 @@ impl fmt::Debug for Token {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		// A token is a secret until it is used: whoever presents it first owns the mailbox.
 		f.debug_struct("Token")
+			.field("issuer", &z_base_32(&self.issuer))
 			.field("mailbox", &self.mailbox)
-			.field("storage", &self.storage)
-			.field("expires", &self.expires)
+			.field("serial", &self.serial)
+			.field("plan", &self.plan)
+			.field("until", &self.until)
 			.finish_non_exhaustive()
 	}
 }
 
-/// What the relay signs in a token: the canonical encoding of
-/// `[1, mailbox, storage, expires]`.
-fn signed(mailbox: MailboxId, storage: u64, expires: u64) -> Vec<u8> {
-	cbor::encode(&Value::Array(vec![
-		1_u8.to_cbor(),
+/// The items of a token but its signature: `[2, issuer, mailbox, serial, storage, forwards,
+/// until, ends]`.
+fn items(
+	issuer: &[u8; 32],
+	mailbox: MailboxId,
+	serial: u64,
+	plan: &Plan,
+	until: u64,
+) -> Vec<Value> {
+	vec![
+		2_u8.to_cbor(),
+		Value::Bytes(issuer.to_vec()),
 		mailbox.to_cbor(),
-		storage.to_cbor(),
-		expires.to_cbor(),
-	]))
+		serial.to_cbor(),
+		plan.storage.to_cbor(),
+		Value::Bool(plan.forwards),
+		until.to_cbor(),
+		plan.ends.map_or(Value::Null, |ends| ends.to_cbor()),
+	]
+}
+
+/// What the issuer signs in a token: the canonical encoding of its items but the signature.
+fn signed(issuer: &[u8; 32], mailbox: MailboxId, serial: u64, plan: &Plan, until: u64) -> Vec<u8> {
+	cbor::encode(&Value::Array(items(issuer, mailbox, serial, plan, until)))
 }
 
 /// A link that opens a mailbox: `nibkeep:mailbox/ENDPOINT?at=ENTRY&token=TOKEN`, with the
@@ -133,7 +262,7 @@ impl fmt::Display for MailboxLink {
 			"{SCHEME}mailbox/{}?at={}&token={}",
 			z_base_32(&self.relay),
 			percent_encoded(&self.at),
-			Base64UrlUnpadded::encode_string(&self.token.to_bytes()),
+			self.token.to_text(),
 		)
 	}
 }
@@ -168,8 +297,7 @@ impl FromStr for MailboxLink {
 			if let Some(value) = parameter.strip_prefix("at=") {
 				at = at.or(Some(percent_decoded(value).ok_or(NotALink)?));
 			} else if let Some(value) = parameter.strip_prefix("token=") {
-				let bytes = Base64UrlUnpadded::decode_vec(value).map_err(|_| NotALink)?;
-				token = token.or(Some(Token::from_bytes(&bytes).ok_or(NotALink)?));
+				token = token.or(Some(Token::from_text(value).ok_or(NotALink)?));
 			}
 		}
 		let at = at.filter(|at| !at.is_empty()).ok_or(NotALink)?;

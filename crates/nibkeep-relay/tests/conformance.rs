@@ -19,7 +19,7 @@ use nibkeep_log::{Change, Draft, Kind, Parcel, Payload, SpaceKeys, WrappedBlobKe
 use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
-	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Token,
+	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Plan, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -393,6 +393,79 @@ where
 	);
 }
 
+/// The plan ends: the mailbox takes nothing and gives what it holds, until a later token
+/// renews the plan.
+fn ending<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let ends = start() + 11 * DAY;
+	let plan = Plan {
+		storage: 1 << 30,
+		forwards: true,
+		ends: Some(ends),
+	};
+	let token = Token::sign_plan(&f.relay, f.mailbox, 2, plan, start() + 20 * DAY);
+	note(
+		"renew by a replica that is no owner",
+		format!("{:?}", mailboxes.open(&token, &listed_one)),
+	);
+	note("renew", format!("{:?}", mailboxes.open(&token, &owner)));
+	at(ends);
+	let plan_state = |mailboxes: &mut M, caller: &Caller| {
+		let access = mailboxes.access(caller).expect("reads").expect("may use");
+		let state = mailboxes.state(caller, &access).expect("reads");
+		format!(
+			"{} {} {:?} {:?}",
+			state.storage, state.forwards, state.ends, state.destroys
+		)
+	};
+	note("ended state", plan_state(mailboxes, &listed_one));
+	let late = Hash::of(b"late");
+	note(
+		"ended takes a key",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_key(&listed_one, f.space, late, f.blob_key.clone())
+		),
+	);
+	note(
+		"ended takes a change",
+		format!(
+			"{:?}",
+			mailboxes.receive_change(&listed_one, f.space, f.waiting.clone())
+		),
+	);
+	let offer = MailboxOffer {
+		sealed: late,
+		size: 10,
+		kept: false,
+	};
+	note(
+		"ended takes a blob",
+		format!(
+			"{:?}",
+			mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&offer))
+		),
+	);
+	note(
+		"ended wants",
+		format!(
+			"{:?}",
+			mailboxes.wanted_blobs(&listed_one, f.space, &BTreeSet::new(), 10)
+		),
+	);
+	note("ended pass", format!("{:?}", mailboxes.guest_pass(&owner)));
+	note(
+		"ended gives",
+		format!("{:?}", listed(mailboxes, &owner, f.space)),
+	);
+	let later = Token::sign_plan(&f.relay, f.mailbox, 3, Plan::lasting(1 << 30), ends + DAY);
+	note("renewed", format!("{:?}", mailboxes.open(&later, &owner)));
+	note("renewed state", plan_state(mailboxes, &listed_one));
+}
+
 /// Wait times, guest passes, and closing.
 fn closing<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
 where
@@ -479,6 +552,7 @@ where
 	uploading(mailboxes, f, &mut note);
 	blob(mailboxes, f, &mut note);
 	ordering(mailboxes, at, f, &mut note);
+	ending(mailboxes, at, f, &mut note);
 	closing(mailboxes, f, &mut note);
 	said
 }

@@ -13,7 +13,7 @@ use nibkeep_log::{
 use super::{
 	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_OBJECTIONS,
 	MOST_ORDERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, OrderState,
-	PASS_LIFETIME, Refusal, Token,
+	PASS_LIFETIME, Plan, Refusal, Token,
 };
 use crate::{BlobBytes, Holding, item_id};
 
@@ -60,10 +60,15 @@ struct Inner {
 	drawn: u64,
 	/// After how many bytes of a blob, either way, the store fails.
 	stop_after: Option<u64>,
+	/// The keys besides the relay's whose tokens it takes.
+	issuers: BTreeSet<[u8; 32]>,
 }
 
 struct Mailbox {
-	storage: u64,
+	plan: Plan,
+	/// The issuer and serial of the token that set the plan.
+	issuer: [u8; 32],
+	serial: u64,
 	owners: BTreeSet<KeyId>,
 	wait: u32,
 	logs: BTreeMap<SpaceId, Log>,
@@ -112,6 +117,13 @@ impl Inner {
 		self.mailboxes
 			.get_mut(&id)
 			.ok_or_else(|| MemoryError("no such mailbox".to_owned()))
+	}
+
+	/// Destroys the mailboxes whose plans ended once the relay's wait time has passed since.
+	fn destroy_ended(&mut self) {
+		let gone = self.now.saturating_sub(u64::from(self.wait) * DAY);
+		self.mailboxes
+			.retain(|_, mailbox| mailbox.plan.ends.is_none_or(|ends| ends > gone));
 	}
 
 	fn log(&mut self, caller: &Caller, log: SpaceId) -> Result<&mut Log, MemoryError> {
@@ -184,7 +196,7 @@ impl Mailbox {
 	/// Makes room for `bytes`, deleting temporary files, the oldest first; whether they fit.
 	fn room_for(&mut self, bytes: u64, now: u64) -> bool {
 		loop {
-			if self.used().saturating_add(bytes) <= self.storage {
+			if self.used().saturating_add(bytes) <= self.plan.storage {
 				return true;
 			}
 			let oldest = self
@@ -253,6 +265,26 @@ impl MemoryMailboxes {
 			.mailboxes
 			.get(&caller.mailbox)
 			.is_none_or(|mailbox| mailbox.hides(log))
+	}
+
+	/// Whether the plan of the caller's mailbox has ended, so that it takes nothing.
+	fn ended(&self, caller: &Caller) -> bool {
+		let inner = self.lock();
+		inner
+			.mailboxes
+			.get(&caller.mailbox)
+			.is_none_or(|mailbox| mailbox.plan.ended(inner.now))
+	}
+
+	/// Lists `issuer` as a key whose tokens the relay takes, besides its own.
+	pub fn trust(&self, issuer: [u8; 32]) {
+		self.lock().issuers.insert(issuer);
+	}
+
+	/// The plan of a mailbox, as its latest token set it.
+	#[must_use]
+	pub fn plan(&self, mailbox: MailboxId) -> Option<Plan> {
+		self.lock().mailboxes.get(&mailbox).map(|held| held.plan)
 	}
 
 	/// Sets the relay's clock, in milliseconds since 1970.
@@ -354,6 +386,7 @@ impl Mailboxes for MemoryMailboxes {
 	}
 
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MemoryError> {
+		self.lock().destroy_ended();
 		let inner = self.lock();
 		let Some(mailbox) = inner.mailboxes.get(&caller.mailbox) else {
 			return Ok(None);
@@ -385,18 +418,36 @@ impl Mailboxes for MemoryMailboxes {
 		Ok(access)
 	}
 
+	fn trusts(&mut self, issuer: &[u8; 32]) -> Result<bool, MemoryError> {
+		Ok(self.lock().issuers.contains(issuer))
+	}
+
 	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, MemoryError> {
 		let mut inner = self.lock();
+		inner.destroy_ended();
 		let key = caller.key.id();
-		if let Some(opener) = inner.opened.get(&token.mailbox) {
-			return Ok(*opener == key);
+		if let Some(mailbox) = inner.mailboxes.get_mut(&token.mailbox) {
+			if !mailbox.owners.contains(&key) || mailbox.issuer != token.issuer {
+				return Ok(false);
+			}
+			if token.serial > mailbox.serial {
+				mailbox.plan = token.plan;
+				mailbox.serial = token.serial;
+			}
+			return Ok(true);
+		}
+		// One that was opened before is closed, or destroyed.
+		if inner.opened.contains_key(&token.mailbox) {
+			return Ok(false);
 		}
 		inner.opened.insert(token.mailbox, key);
 		let wait = inner.wait;
 		inner.mailboxes.insert(
 			token.mailbox,
 			Mailbox {
-				storage: token.storage,
+				plan: token.plan,
+				issuer: token.issuer,
+				serial: token.serial,
 				owners: BTreeSet::from([key]),
 				wait,
 				logs: BTreeMap::new(),
@@ -428,7 +479,7 @@ impl Mailboxes for MemoryMailboxes {
 
 	fn state(&mut self, caller: &Caller, access: &Access) -> Result<MailboxState, MemoryError> {
 		let mut inner = self.lock();
-		let upload = inner.upload;
+		let (upload, now, relay_wait) = (inner.upload, inner.now, inner.wait);
 		let mailbox = inner.mailbox(caller.mailbox)?;
 		let logs = access
 			.logs
@@ -464,7 +515,7 @@ impl Mailboxes for MemoryMailboxes {
 			})
 			.collect();
 		Ok(MailboxState {
-			storage: mailbox.storage,
+			storage: mailbox.plan.storage,
 			used: mailbox.used(),
 			wait: mailbox.wait,
 			upload,
@@ -477,6 +528,13 @@ impl Mailboxes for MemoryMailboxes {
 			logs,
 			orders,
 			leaving: Vec::new(),
+			forwards: mailbox.plan.forwards,
+			ends: mailbox.plan.ends,
+			destroys: mailbox
+				.plan
+				.ends
+				.filter(|_| mailbox.plan.ended(now))
+				.map(|ends| ends + u64::from(relay_wait) * DAY),
 		})
 	}
 
@@ -650,13 +708,13 @@ impl Mailboxes for MemoryMailboxes {
 	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, MemoryError> {
 		let mut inner = self.lock();
 		let now = inner.now;
-		// A mailbox ordered closed gives none.
-		let closing = inner
-			.mailbox(caller.mailbox)?
+		// A mailbox ordered closed gives none, nor one whose plan does not forward or ended.
+		let mailbox = inner.mailbox(caller.mailbox)?;
+		let closing = mailbox
 			.orders
 			.values()
 			.any(|ordered| matches!(ordered.order, Order::Close));
-		if closing {
+		if closing || !mailbox.plan.forwards || mailbox.plan.ended(now) {
 			return Ok(Err(Refusal::NotAllowed));
 		}
 		// Presented or not, until they expire.
@@ -747,7 +805,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		parcel: Parcel,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(false);
 		}
 		let mut inner = self.lock();
@@ -817,7 +875,7 @@ impl Mailboxes for MemoryMailboxes {
 		statement: StatementId,
 		key: WrappedKey,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(false);
 		}
 		let id = item_id(&Holding::RecordKey {
@@ -839,7 +897,7 @@ impl Mailboxes for MemoryMailboxes {
 		sealed: Hash,
 		key: WrappedBlobKey,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(false);
 		}
 		let id = item_id(&Holding::BlobKey {
@@ -860,7 +918,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		page: Vec<u8>,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(false);
 		}
 		let Ok(read) = AccountPage::from_bytes(&page) else {
@@ -895,7 +953,7 @@ impl Mailboxes for MemoryMailboxes {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(Vec::new());
 		}
 		let mut inner = self.lock();
@@ -951,7 +1009,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		offers: &[MailboxOffer],
 	) -> Result<Vec<Option<u64>>, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(vec![None; offers.len()]);
 		}
 		let mut inner = self.lock();
@@ -990,7 +1048,7 @@ impl Mailboxes for MemoryMailboxes {
 		offset: u64,
 		bytes: &mut dyn Read,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) {
+		if self.hidden(caller, log) || self.ended(caller) {
 			return Ok(false);
 		}
 		let mut inner = self.lock();

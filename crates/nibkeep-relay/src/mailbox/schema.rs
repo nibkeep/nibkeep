@@ -6,14 +6,22 @@
 use rusqlite::Connection;
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 1;
+pub(super) const VERSION: i64 = 2;
 
 /// The tables, as one script.
 const TABLES: &str = "
--- Each mailbox that a token opened, until an order closes it.
+-- Each mailbox that a token opened, until an order closes it or the relay destroys it once
+-- its plan ended.
 CREATE TABLE mailboxes (
 	mailbox BLOB PRIMARY KEY,
+	-- The plan, as the latest token or the operator set it: the storage limit, whether the
+	-- relay forwards for the mailbox's replicas, and when it ends, NULL for never.
 	storage INTEGER NOT NULL,
+	forwards INTEGER NOT NULL,
+	ends INTEGER,
+	-- The key that signs the plan's tokens, and the serial of the latest.
+	issuer BLOB NOT NULL,
+	serial INTEGER NOT NULL,
 	-- What it holds, in bytes, but what is in the wait time.
 	used INTEGER NOT NULL DEFAULT 0,
 	-- The wait time that an owner device set, in days; NULL for the relay's.
@@ -25,8 +33,13 @@ CREATE TABLE mailboxes (
 	opened INTEGER NOT NULL,
 	next_order INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
--- The mailboxes that an order closed, which no token opens again.
+CREATE INDEX mailboxes_ends ON mailboxes (ends) WHERE ends IS NOT NULL;
+-- The mailboxes that an order closed, or that the relay destroyed once their plans ended,
+-- which no token opens again.
 CREATE TABLE closed (mailbox BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+-- The keys whose tokens the relay takes besides those of its own endpoint key, as its
+-- operator lists them.
+CREATE TABLE issuers (key BLOB PRIMARY KEY, added INTEGER NOT NULL) WITHOUT ROWID;
 -- The owner devices: since when each is one, and when it leaves, once a set no longer
 -- names it; NULL while one names it.
 CREATE TABLE owners (mailbox BLOB, key BLOB, since INTEGER NOT NULL, leaves INTEGER, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
@@ -149,6 +162,18 @@ CREATE INDEX endpoints_endpoint ON endpoints (endpoint);
 -- What each replica uploaded to a mailbox on its last day of uploads, counted by days since
 -- 1970 in UTC.
 CREATE TABLE uploads (mailbox BLOB, key BLOB, day INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
+-- What each mailbox took and gave on each day, by days since 1970 in UTC, for the operator:
+-- the bytes that replicas uploaded to it, those that it sent them, and the connections that
+-- it answered. Kept for `USAGE_DAYS`, also after the mailbox went.
+CREATE TABLE usage (
+	mailbox BLOB,
+	day INTEGER,
+	taken INTEGER NOT NULL DEFAULT 0,
+	given INTEGER NOT NULL DEFAULT 0,
+	connections INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (mailbox, day)
+) WITHOUT ROWID;
+CREATE INDEX usage_day ON usage (day);
 ";
 
 /// Makes the tables of a new database, and checks the version of one that has them.

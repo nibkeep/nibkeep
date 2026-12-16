@@ -169,6 +169,21 @@ pub struct MailboxState {
 	/// The owner devices that a set no longer names, which keep their access until they
 	/// leave, sorted by their keys; empty for a replica that is not an owner device.
 	pub leaving: Vec<Leaving>,
+	/// Whether the plan has the relay forward for the mailbox's replicas.
+	pub forwards: bool,
+	/// When the plan ends, in milliseconds since 1970; `None` for a plan without end.
+	pub ends: Option<u64>,
+	/// `None` while the plan runs; once it ended, when the relay destroys the mailbox unless
+	/// a token renews the plan before.
+	pub destroys: Option<u64>,
+}
+
+impl MailboxState {
+	/// Whether the plan has ended, so that the mailbox takes nothing.
+	#[must_use]
+	pub const fn ended(&self) -> bool {
+		self.destroys.is_some()
+	}
 }
 
 /// A key that leaves a mailbox's owner devices or a log's list: `[key, until]`.
@@ -269,6 +284,9 @@ impl MailboxState {
 					.collect(),
 			),
 			leaving_to_cbor(&self.leaving),
+			Value::Bool(self.forwards),
+			optional(self.ends),
+			optional(self.destroys),
 		])
 	}
 
@@ -287,6 +305,9 @@ impl MailboxState {
 			logs,
 			orders,
 			leaving,
+			Value::Bool(forwards),
+			ends,
+			destroys,
 		] = items.as_slice()
 		else {
 			return Err(wrong());
@@ -335,31 +356,9 @@ impl MailboxState {
 			},
 			|log| log.log,
 		)?;
-		let orders = sorted_by(
-			orders,
-			MOST_ORDERS,
-			"orders",
-			|value| {
-				let Value::Array(items) = value else {
-					return Err(wrong());
-				};
-				let [number_of, order, by, made, due, objections] = items.as_slice() else {
-					return Err(wrong());
-				};
-				Ok(OrderState {
-					number: number(number_of)?,
-					order: Order::from_cbor(order)?,
-					by: key(by)?,
-					made: number(made)?,
-					due: match due {
-						Value::Null => None,
-						due => Some(number(due)?),
-					},
-					objections: sorted(objections, 0, MOST_OBJECTIONS, "objections", key)?,
-				})
-			},
-			|order| order.number,
-		)?;
+		let orders = sorted_by(orders, MOST_ORDERS, "orders", order_state, |order| {
+			order.number
+		})?;
 		Ok(Self {
 			storage: number(storage)?,
 			used: number(used)?,
@@ -370,8 +369,44 @@ impl MailboxState {
 			logs,
 			orders,
 			leaving: leaving_of(leaving, MOST_OWNERS)?,
+			forwards: *forwards,
+			ends: optional_number(ends)?,
+			destroys: optional_number(destroys)?,
 		})
 	}
+}
+
+/// An order's state, as the state lists it: `[number, order, by, made, due, objections]`.
+fn order_state(value: &Value) -> Result<OrderState, SyncError> {
+	let wrong = || SyncError::protocol("an order's state of the wrong form");
+	let Value::Array(items) = value else {
+		return Err(wrong());
+	};
+	let [number, order, by, made, due, objections] = items.as_slice() else {
+		return Err(wrong());
+	};
+	let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
+	Ok(OrderState {
+		number: u64::from_cbor(number).map_err(protocol)?,
+		order: Order::from_cbor(order)?,
+		by: key(by)?,
+		made: u64::from_cbor(made).map_err(protocol)?,
+		due: optional_number(due)?,
+		objections: sorted(objections, 0, MOST_OBJECTIONS, "objections", key)?,
+	})
+}
+
+/// A number, or `None` for `null`.
+fn optional_number(value: &Value) -> Result<Option<u64>, SyncError> {
+	match value {
+		Value::Null => Ok(None),
+		value => u64::from_cbor(value).map(Some).map_err(protocol),
+	}
+}
+
+/// A number, or `null` for none.
+fn optional(number: Option<u64>) -> Value {
+	number.map_or(Value::Null, |number| number.to_cbor())
 }
 
 /// Keys leaving, as the state carries them: `[[key, until], ...]`.
@@ -389,8 +424,8 @@ fn leaving_to_cbor(leaving: &[Leaving]) -> Value {
 pub(crate) enum Hello {
 	/// `[1, key, signature, mailbox]`: a hello to a mailbox.
 	Mailbox(Box<ShortKey>, Ed25519Signature, MailboxId),
-	/// `[2, key, signature, token]`: a hello that opens a mailbox, with the token's encoding
-	/// as a byte string.
+	/// `[2, key, signature, token]`: a hello that opens a mailbox or renews its plan, with
+	/// the token's encoding as a byte string.
 	Open(Box<ShortKey>, Ed25519Signature, Box<Token>),
 	/// `[3, pass]`: a guest pass presented.
 	Guest([u8; 16]),
@@ -928,6 +963,9 @@ mod tests {
 					until: u64::MAX,
 				})
 				.collect(),
+			forwards: true,
+			ends: Some(u64::MAX),
+			destroys: Some(u64::MAX),
 		};
 		let encoded = Answer::State(Box::new(state.clone())).encode();
 		assert!(

@@ -134,9 +134,25 @@ pub trait Mailboxes {
 		self.access(caller)
 	}
 
-	/// Whether `token`, whose signature and time checked, opens its mailbox for `caller`: it
-	/// does for the first replica that presents it, which becomes the mailbox's first owner
-	/// device, and again for that replica, but for no other.
+	/// Whether the relay's operator lists `issuer` as a key whose tokens open mailboxes,
+	/// besides the relay's own endpoint key, which [`respond_mailbox`] trusts by itself. None
+	/// by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store fails.
+	fn trusts(&mut self, issuer: &[u8; 32]) -> Result<bool, Self::Error> {
+		let _ = issuer;
+		Ok(false)
+	}
+
+	/// Whether `token`, whose issuer the relay trusts and whose signature and time checked,
+	/// works for `caller` ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)):
+	/// it opens a mailbox that the relay does not keep and did not close, for the replica
+	/// that presents it, which becomes its first owner device, with the token's plan; and it
+	/// works for an owner device of a mailbox that the relay keeps, if its issuer is the
+	/// plan's, and then renews the plan if its serial is higher than the plan's. It works for
+	/// no other.
 	///
 	/// # Errors
 	///
@@ -476,12 +492,15 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		return Err(SyncError::Busy);
 	}
 	if let Some(token) = token {
-		let opens = token.verify(&transport.own_endpoint())
-			&& mailboxes.now() <= token.expires
+		let trusted = token.issuer == transport.own_endpoint()
+			|| mailboxes.trusts(&token.issuer).map_err(SyncError::holder)?;
+		let works = trusted
+			&& token.verify()
+			&& token.works_at(mailboxes.now())
 			&& mailboxes.open(&token, &caller).map_err(SyncError::holder)?;
-		if !opens {
+		if !works {
 			return Err(SyncError::NotAllowed(
-				"a token that does not open the mailbox",
+				"a token that does not work for the replica",
 			));
 		}
 	}

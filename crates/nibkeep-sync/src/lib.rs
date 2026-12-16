@@ -236,6 +236,9 @@ pub mod fuzzing {
 				key: other,
 				until: 1_802_592_000_000,
 			}],
+			forwards: true,
+			ends: Some(1_800_000_000_000),
+			destroys: Some(1_802_592_000_000),
 		}
 	}
 
