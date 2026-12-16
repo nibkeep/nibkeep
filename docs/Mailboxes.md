@@ -15,7 +15,7 @@ Synced through your mailbox 5b0c… at relay.example.org:53340: sent 214 changes
 Your other devices use it once they learn of it, at their next sync with this one. Put a shared space in it with nib mailbox add.
 ```
 
-Your other devices learn of the mailbox as they sync with this one, then sync with it too. From then on each of them syncs with the mailbox:
+Your other devices learn of the mailbox as they sync with this one, then sync with it too. A device that you pair learns of it as it joins, and the device that pairs it names it to the mailbox at once, so it can use the mailbox from its first sync, even with the other away. From then on each of them syncs with the mailbox:
 
 - every five minutes, and a few seconds after a change, while a program syncs it for all, as `nibsync`, `nib sync --serve` or an app that has the library open does;
 - each time you run `nib sync`, even with no other device around.

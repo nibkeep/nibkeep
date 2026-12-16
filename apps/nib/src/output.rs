@@ -939,9 +939,11 @@ pub(crate) fn invitee_question(
 	lines.join("\n")
 }
 
-/// Says whom an invitation added, and how their first sync went.
+/// Says whom an invitation added, how their first sync went, and the syncs through the
+/// mailboxes that came after.
 pub(crate) fn invited(
 	invited: &nibkeep_node::Invited,
+	through: &[nibkeep_node::MailboxSyncedWith],
 	(space, role): (&str, nibkeep_node::MemberRole),
 	json: bool,
 	output: &mut dyn Write,
@@ -957,6 +959,7 @@ pub(crate) fn invited(
 					"role": role.as_text(),
 				},
 				"synced": { "spaces": spaces_json(&invited.synced.spaces) },
+				"mailboxes": through.iter().map(through_json).collect::<Vec<_>>(),
 			}),
 			output,
 		);
@@ -969,7 +972,7 @@ pub(crate) fn invited(
 		shown(&invited.device)
 	)?;
 	writeln!(output, "Synced with it: {}.", synced_text(&invited.synced))?;
-	Ok(())
+	through_lines(through, output)
 }
 
 /// Says which space this library joined, and how its first sync went.
@@ -6843,9 +6846,11 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 	})
 }
 
-/// Prints the replica that pairing added, and its first sync.
+/// Prints the replica that pairing added, its first sync, and the syncs through the
+/// mailboxes that came after.
 pub(crate) fn paired(
 	paired: &nibkeep_node::Paired,
+	through: &[nibkeep_node::MailboxSyncedWith],
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -6864,6 +6869,7 @@ pub(crate) fn paired(
 					},
 				},
 				"synced": { "spaces": spaces_json(&paired.synced.spaces) },
+				"mailboxes": through.iter().map(through_json).collect::<Vec<_>>(),
 			}),
 			output,
 		);
@@ -6878,6 +6884,7 @@ pub(crate) fn paired(
 		writeln!(output, "Paired {} on {}.", paired.app, paired.device)?;
 	}
 	writeln!(output, "Synced with it: {}.", synced_text(&paired.synced))?;
+	through_lines(through, output)?;
 	match paired.asked_for {
 		AskedFor::Nothing => {}
 		AskedFor::Secrets => writeln!(

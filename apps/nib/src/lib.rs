@@ -3951,7 +3951,34 @@ fn pair_command<E: Environment>(
 		),
 	};
 	library.lock_secrets();
-	output::paired(&paired?, json, printing.into_inner())
+	let paired = paired?;
+	let through = synced_mailboxes_after_joining(library, &network, environment);
+	output::paired(&paired, &through, json, printing.into_inner())
+}
+
+/// Syncs with the mailboxes that the library uses once a device paired with it, or a member
+/// joined one of its spaces, so that an owner device names the new device to them at once
+/// ([sync, section 8]), and it can use them from its first sync, whether or not this device is
+/// online then. The joining is done whatever comes of it: a failure to read which mailboxes
+/// the library uses shows at its next sync.
+///
+/// [sync, section 8]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes
+fn synced_mailboxes_after_joining<E: Environment>(
+	library: &mut Library,
+	network: &nibkeep_node::Network,
+	environment: &mut E,
+) -> Vec<nibkeep_node::MailboxSyncedWith> {
+	let Ok(records) = library.sync_records(UnwrapErr(SysRng)) else {
+		return Vec::new();
+	};
+	nibkeep_node::sync_with_mailboxes(
+		library,
+		network,
+		Some(&records),
+		&clock(environment),
+		environment.rng(),
+	)
+	.unwrap_or_default()
 }
 
 /// Runs `nib device`.
@@ -10059,7 +10086,17 @@ fn invite_command<E: Environment>(
 	);
 	match invited {
 		Err(NodeError::Declined) if unasked => Err(CliError::UnconfirmedInvite),
-		invited => output::invited(&invited?, (&name, role), json, printing.into_inner()),
+		invited => {
+			let invited = invited?;
+			let through = synced_mailboxes_after_joining(library, &network, environment);
+			output::invited(
+				&invited,
+				&through,
+				(&name, role),
+				json,
+				printing.into_inner(),
+			)
+		}
 	}
 }
 
