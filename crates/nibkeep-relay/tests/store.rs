@@ -23,19 +23,21 @@ use crate::folder;
 const DAY: u64 = 86_400_000;
 
 /// A relay's mailboxes with a bucket, one mailbox, opened by its owner device, and one log.
-struct World {
-	rng: TestRng,
-	clock: TestClock,
-	folder: PathBuf,
-	store: MailboxStore,
-	bucket: FakeBucket,
-	mailbox: MailboxId,
-	space: SpaceId,
-	owner: SigningKey,
+pub(crate) struct World {
+	pub(crate) rng: TestRng,
+	pub(crate) clock: TestClock,
+	pub(crate) folder: PathBuf,
+	pub(crate) store: MailboxStore,
+	pub(crate) bucket: FakeBucket,
+	pub(crate) mailbox: MailboxId,
+	pub(crate) space: SpaceId,
+	pub(crate) owner: SigningKey,
+	/// The token that opened the mailbox.
+	pub(crate) token: Token,
 }
 
 impl World {
-	fn new(name: &str) -> Self {
+	pub(crate) fn new(name: &str) -> Self {
 		let mut rng = TestRng::new(name);
 		let clock = TestClock::at(millis_at("2027-01-15", 12, 0));
 		let folder = folder(name);
@@ -52,6 +54,7 @@ impl World {
 		draft.kind = Kind::Governing;
 		let root: Parcel = Change::create(space, &keys, &owner, &draft, &mut rng);
 		let mailbox = MailboxId::from_random_bytes(rng.bytes());
+		let token = Token::sign(&relay, mailbox, 1 << 30, clock.now() + DAY);
 		let mut world = Self {
 			rng,
 			clock,
@@ -61,10 +64,10 @@ impl World {
 			mailbox,
 			space,
 			owner,
+			token,
 		};
-		let token = Token::sign(&relay, mailbox, 1 << 30, world.clock.now() + DAY);
 		let caller = world.caller();
-		assert!(world.store.open(&token, &caller).expect("opens"));
+		assert!(world.store.open(&world.token, &caller).expect("opens"));
 		world
 			.store
 			.set_log(&caller, space, root.id(), &[])
@@ -73,7 +76,7 @@ impl World {
 		world
 	}
 
-	fn caller(&self) -> Caller {
+	pub(crate) fn caller(&self) -> Caller {
 		Caller {
 			mailbox: self.mailbox,
 			key: self.owner.short_key(),
@@ -82,7 +85,7 @@ impl World {
 	}
 
 	/// A blob of `size` random bytes, and its sealed hash.
-	fn blob(&mut self, size: usize) -> (Vec<u8>, Hash) {
+	pub(crate) fn blob(&mut self, size: usize) -> (Vec<u8>, Hash) {
 		let mut bytes = vec![0; size];
 		for chunk in bytes.chunks_mut(32) {
 			let random: [u8; 32] = self.rng.bytes();
@@ -93,7 +96,7 @@ impl World {
 	}
 
 	/// Sends a blob's key and the blob, as the owner device: whether the mailbox holds it whole.
-	fn upload(&mut self, bytes: &[u8], sealed: Hash, kept: bool) -> bool {
+	pub(crate) fn upload(&mut self, bytes: &[u8], sealed: Hash, kept: bool) -> bool {
 		let caller = self.caller();
 		let key: WrappedBlobKey = wrapped(&mut self.rng);
 		self.store
@@ -111,7 +114,7 @@ impl World {
 	}
 
 	/// The blob's bytes, as the mailbox sends them.
-	fn download(&mut self, sealed: &Hash) -> Result<Option<Vec<u8>>, MailboxError> {
+	pub(crate) fn download(&mut self, sealed: &Hash) -> Result<Option<Vec<u8>>, MailboxError> {
 		let caller = self.caller();
 		let Some((_, mut reader)) = self.store.blob_from(&caller, self.space, sealed, 0)? else {
 			return Ok(None);
@@ -122,7 +125,7 @@ impl World {
 	}
 
 	/// The blobs that the mailbox asks for.
-	fn wanted(&mut self) -> Vec<Hash> {
+	pub(crate) fn wanted(&mut self) -> Vec<Hash> {
 		let caller = self.caller();
 		self.store
 			.wanted_blobs(&caller, self.space, &BTreeSet::new(), 10)
@@ -130,7 +133,7 @@ impl World {
 	}
 
 	/// The file of a blob in the folder.
-	fn file(&self, sealed: &Hash) -> PathBuf {
+	pub(crate) fn file(&self, sealed: &Hash) -> PathBuf {
 		let hex = |bytes: &[u8]| {
 			use std::fmt::Write as _;
 			bytes.iter().fold(String::new(), |mut text, byte| {
@@ -145,12 +148,12 @@ impl World {
 			.join(hex(&nibkeep_base::cbor::to_vec(sealed)))
 	}
 
-	fn objects(&self) -> Objects {
+	pub(crate) fn objects(&self) -> Objects {
 		self.store.objects().expect("reads")
 	}
 
 	/// Deletes what goes from the bucket, and checks that it holds what the database names.
-	fn deleted_all(&self) {
+	pub(crate) fn deleted_all(&self) {
 		let deleted = self.store.delete_from_bucket(&|| false).expect("deletes");
 		assert_eq!(deleted.left, 0);
 		let (named, out) = self.store.named_objects().expect("names");
@@ -160,7 +163,7 @@ impl World {
 		assert_eq!(self.bucket.open_uploads(), 0);
 	}
 
-	fn assert_counted(&self) {
+	pub(crate) fn assert_counted(&self) {
 		for (mailbox, (counted, recounted)) in self.store.counted_and_recounted().expect("counts") {
 			assert_eq!(counted, recounted, "the use of {mailbox}");
 		}
@@ -168,7 +171,7 @@ impl World {
 }
 
 /// A wrapped key, which the relay cannot tell from a good one: random bytes.
-fn wrapped<T: nibkeep_base::cbor::FromCbor>(rng: &mut TestRng) -> T {
+pub(crate) fn wrapped<T: nibkeep_base::cbor::FromCbor>(rng: &mut TestRng) -> T {
 	use nibkeep_base::cbor::{self, ToCbor as _, Value};
 	let nonce: [u8; 24] = rng.bytes();
 	let ciphertext: [u8; 48] = rng.bytes();

@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "testing")]
 pub use objects::Names;
 pub use objects::{Deleted, Moved, Objects};
-pub use transfer::{Backup, Exported, Imported};
+pub use transfer::{Backup, EXPORT, Exported, Imported, TransferError};
 
 use nibkeep_base::{MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;

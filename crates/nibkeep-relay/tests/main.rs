@@ -8,6 +8,7 @@ mod conformance;
 mod forward;
 mod mailbox;
 mod store;
+mod transfer;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
