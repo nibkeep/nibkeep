@@ -156,7 +156,8 @@ impl MailboxStore {
 			.to_str()
 			.ok_or_else(|| TransferError::Path(copy.clone()))?;
 		self.lock().execute("VACUUM INTO ?1", [path])?;
-		fs::File::open(&copy)?.sync_all()?;
+		// Opened to write, as Windows flushes no file opened only to read.
+		fs::OpenOptions::new().write(true).open(&copy)?.sync_all()?;
 		let key = self.shared.folder.join(ENDPOINT_KEY);
 		match fs::File::open(&key) {
 			Ok(mut file) => {
