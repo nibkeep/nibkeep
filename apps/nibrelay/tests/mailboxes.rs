@@ -182,13 +182,20 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	// Used, storage, logs, owners and orders.
 	assert_eq!(row[4..], ["B", "1.5", "GiB", "1", "1", "0"], "{table}");
 
-	let (status, rest) = running.end("TERM");
-	assert_eq!(status, Some(0));
-	assert_eq!(rest, ["Stopped."]);
+	// It stops on SIGTERM where there is one; elsewhere the test ends its process.
+	#[cfg(unix)]
+	{
+		let (status, rest) = running.end("TERM");
+		assert_eq!(status, Some(0));
+		assert_eq!(rest, ["Stopped."]);
+	}
+	#[cfg(not(unix))]
+	drop(running);
 	// It keeps its key: a restart serves the same endpoint, and the mailbox.
 	let mut running = Running::start(&arguments, &[]);
 	let (again, _) = endpoint_and_port(&running.line("Taking mailboxes'"));
 	assert_eq!(again, endpoint);
+	#[cfg(unix)]
 	assert_eq!(running.end("TERM").0, Some(0));
 }
 
