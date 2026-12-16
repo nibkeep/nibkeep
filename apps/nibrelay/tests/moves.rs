@@ -272,6 +272,8 @@ fn the_operator_moves_a_mailbox_to_another_relay_and_deletes_it() {
 		)
 	);
 	assert!(said.contains("Imported the mailbox"), "{said}");
+	// Its plan's issuer, the relay it left, is not taken here unless listed.
+	assert!(said.contains("which this relay does not take"), "{said}");
 	let taken = MailboxStore::open(&to, Settings::default()).expect("opens");
 	for (bytes, sealed) in &filled.blobs {
 		assert_eq!(

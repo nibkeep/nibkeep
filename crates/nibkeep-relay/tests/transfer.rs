@@ -11,7 +11,7 @@ use nibkeep_relay::mailbox::{
 	endpoint_secret,
 };
 use nibkeep_relay::testing::mailboxes;
-use nibkeep_sync::mailbox::{Caller, MailboxOffer, Mailboxes};
+use nibkeep_sync::mailbox::{Caller, MailboxOffer, Mailboxes, Plan};
 
 use crate::folder;
 use crate::store::{World, wrapped};
@@ -207,7 +207,19 @@ fn a_backup_or_an_export_needs_an_empty_folder() {
 fn a_mailbox_moves_to_another_relay_with_its_rows_and_blobs() {
 	let mut world = World::new("transfer-a-mailbox-moves");
 	let [moved, in_folder, part] = world.fill();
+	// Its plan goes with it, and what it used stays the relay's.
+	let plan = Plan {
+		storage: 3 << 30,
+		forwards: false,
+		ends: Some(world.clock.now() + 400 * 86_400_000),
+	};
+	assert!(world.store.set_plan(world.mailbox, &plan).expect("sets"));
+	assert_ne!(
+		world.store.usage(Some(world.mailbox), 0).expect("reads"),
+		[]
+	);
 	let before = world.summary();
+	assert_eq!(before.plan, plan);
 	let export = folder("transfer-a-mailbox-moves-export");
 	let exported = world.store.export(world.mailbox, &export).expect("exports");
 	assert_eq!(
@@ -236,6 +248,10 @@ fn a_mailbox_moves_to_another_relay_with_its_rows_and_blobs() {
 	);
 	let caller = world.caller();
 	assert_eq!(summary(&other.store, &caller), before);
+	assert_eq!(
+		other.store.usage(Some(world.mailbox), 0).expect("reads"),
+		[]
+	);
 	for (bytes, sealed) in [&moved, &in_folder] {
 		assert_eq!(
 			download(&other.store, &caller, &world, sealed).expect("reads"),

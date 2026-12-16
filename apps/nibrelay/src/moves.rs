@@ -148,6 +148,16 @@ pub(crate) fn run(
 					imported.dropped
 				);
 			}
+			let issuer = store
+				.plan_issuer(imported.mailbox, endpoint.as_bytes())
+				.map_err(|error| Fault::Failed(error.to_string()))?;
+			if let Some((issuer, false)) = issuer {
+				let _ = write!(
+					text,
+					" Its plan is of tokens of {}, which this relay does not take: list that key with `nibrelay mailbox issuer add`, so that its tokens renew the plan here, or set the plan with `nibrelay mailbox plan`.",
+					z_base_32(&issuer)
+				);
+			}
 			line(&text);
 			Ok(())
 		}

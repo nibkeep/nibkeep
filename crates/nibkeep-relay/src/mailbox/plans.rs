@@ -295,6 +295,31 @@ impl MailboxStore {
 		self.read(|db| Ok(plan(db, mailbox.as_bytes())?.map(|row| row.plan)))
 	}
 
+	/// The key that signed the tokens of `mailbox`'s plan, whose later tokens alone renew it,
+	/// if the relay keeps the mailbox; and whether the relay takes that key's tokens, as its
+	/// own key, `relay`, or one that the operator lists. A mailbox that another relay's
+	/// export brought has the issuer it had there.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub fn plan_issuer(
+		&self,
+		mailbox: MailboxId,
+		relay: &[u8; 32],
+	) -> Result<Option<([u8; 32], bool)>, MailboxError> {
+		self.read(|db| {
+			let Some(row) = plan(db, mailbox.as_bytes())? else {
+				return Ok(None);
+			};
+			let Ok(issuer) = <[u8; 32]>::try_from(row.issuer.as_slice()) else {
+				return Ok(None);
+			};
+			let taken = issuer == *relay || trusts(db, &issuer)?;
+			Ok(Some((issuer, taken)))
+		})
+	}
+
 	/// What mailboxes took and gave on each day from `from`, counted from 1970 in UTC, sorted
 	/// by mailbox and day: of `mailbox` alone, if one is given. What they sent in the last
 	/// minute may not be counted yet.

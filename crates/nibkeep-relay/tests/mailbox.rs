@@ -2328,5 +2328,6 @@ mod with_a_bucket {
 		temporary_files_go_for_room_only_as_bytes_that_count_come,
 		what_an_order_hides_is_not_counted_when_it_expires,
 		the_state_shows_what_the_limit_counts,
+		a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes_after_the_wait,
 	);
 }
