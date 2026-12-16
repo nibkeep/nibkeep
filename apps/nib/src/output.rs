@@ -8376,7 +8376,7 @@ fn through_lines(
 			)?;
 		}
 		if let Some(ended) = &with.ended {
-			writeln!(output, "{}", ended_text(ended))?;
+			writeln!(output, "{}", ended_text(ended, with.mailbox.own))?;
 		}
 		refused_text(with.refused, output)?;
 		deleted_text(&with.deleted, output)?;
@@ -8384,13 +8384,19 @@ fn through_lines(
 	Ok(())
 }
 
-/// A mailbox's plan that ended, for people: dates in UTC, as the relay counts them.
-fn ended_text(ended: &nibkeep_node::PlanEnded) -> String {
+/// A mailbox's plan that ended, for people: dates in UTC, as the relay counts them. Only its
+/// owner renews it, with `nib mailbox renew` if it is `own`.
+fn ended_text(ended: &nibkeep_node::PlanEnded, own: bool) -> String {
 	let utc = jiff::tz::TimeZone::UTC;
 	format!(
-		"Its plan ended {} UTC: it takes nothing more, and its relay destroys it {} UTC unless the plan is renewed with nib mailbox renew.",
+		"Its plan ended {} UTC: it takes nothing more, and its relay destroys it {} UTC unless {}.",
 		moment_text(ended.ended, &utc),
-		moment_text(ended.destroys, &utc)
+		moment_text(ended.destroys, &utc),
+		if own {
+			"the plan is renewed with nib mailbox renew"
+		} else {
+			"its owner renews the plan"
+		}
 	)
 }
 
@@ -8432,7 +8438,7 @@ pub(crate) fn mailbox_renewed(
 		)
 	)?;
 	if let Some(ended) = nibkeep_node::PlanEnded::of(state) {
-		writeln!(output, "{}", ended_text(&ended))?;
+		writeln!(output, "{}", ended_text(&ended, true))?;
 	}
 	Ok(())
 }

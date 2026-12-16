@@ -746,7 +746,8 @@ pub fn open_mailbox(
 
 /// Renews the plan of a mailbox of the person's own with the token that `link` carries, as
 /// the relay's operator or a service that sells plans gives it: presents it to the mailbox
-/// as an owner device, and reads the mailbox's state then. The relay renews the plan if the
+/// as an owner device, where this device uses it, whichever relay the link names, and reads
+/// the mailbox's state then. The relay renews the plan if the
 /// plan's issuer signed the token and its serial is higher; a token that it already took
 /// changes nothing.
 ///
@@ -762,13 +763,14 @@ pub fn renew_mailbox(
 	link: &MailboxLink,
 	now: &dyn Fn() -> u64,
 ) -> Result<MailboxState, NodeError> {
+	// By its ID alone: the link may name the relay where the mailbox was before a move.
 	let Some(used) = library
 		.mailboxes_in_use()?
 		.into_iter()
-		.find(|used| used.own && used.relay == link.relay && used.mailbox == link.token.mailbox)
+		.find(|used| used.own && used.mailbox == link.token.mailbox)
 	else {
 		return Err(NodeError::WhichMailbox(format!(
-			"you use no mailbox {} of your own at that relay: the link renews no other",
+			"you use no mailbox {} of your own: the link renews no other",
 			link.token.mailbox
 		)));
 	};
@@ -813,8 +815,9 @@ pub struct MailboxMoved {
 ///
 /// # Errors
 ///
-/// Returns [`NodeError::NotReached`] if the new relay was not reached, an error if it does not
-/// keep the mailbox, or answers this replica as none that may use it, and an error if a space
+/// Returns [`NodeError::WhichMailbox`] if the mailbox is not the person's own,
+/// [`NodeError::NotReached`] if the new relay was not reached, an error if it does not keep
+/// the mailbox, or answers this replica as none that may use it, and an error if a space
 /// cannot be read or a change saved.
 pub fn move_mailbox(
 	library: &mut Library,
@@ -824,6 +827,12 @@ pub fn move_mailbox(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<MailboxMoved, NodeError> {
+	if !mailbox.own {
+		return Err(NodeError::WhichMailbox(format!(
+			"the mailbox {} is another person's: only its owner moves it",
+			mailbox.mailbox
+		)));
+	}
 	let moved = UsedMailbox {
 		relay,
 		at: at.clone(),

@@ -1372,8 +1372,16 @@ fn a_mailbox_moved_to_another_relay_is_synced_there_once_its_records_name_it() {
 	// The laptop, which syncs only with the mailbox, learns of the move at the old relay.
 	through_mailboxes(&mut laptop, now() + 5_000);
 	assert_eq!(the_mailbox(&laptop).relay, new.endpoint());
+	// A renewal link that still names the old relay renews the plan at the new one, which
+	// takes the old relay's tokens.
+	let renewal = old.link(old.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	assert!(store.trust(&old.endpoint()).expect("lists"));
 	// From then on both sync at the new one, as the old one keeps the mailbox no more.
 	drop(old);
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
+	assert_eq!(state.storage, 2 << 30);
+	drop(network);
 	let book = add_book(&mut phone, personal, "Cibola Burn", now() + 6_000, &mut rng);
 	through_mailboxes(&mut phone, now() + 7_000);
 	through_mailboxes(&mut laptop, now() + 8_000);
