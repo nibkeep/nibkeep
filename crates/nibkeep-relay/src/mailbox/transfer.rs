@@ -27,14 +27,16 @@ use super::{
 pub const EXPORT: &str = "mailbox.sqlite";
 
 /// The tables that an export leaves out: the guest passes, guests, endpoints and the day's
-/// uploads, which last an hour or a day; the closed mailboxes; and what names the objects of
-/// the exporting relay's bucket.
-const LEFT_OUT: [&str; 7] = [
+/// uploads, which last an hour or a day; the closed mailboxes; what each mailbox took and
+/// gave there, which is the exporting relay's to count; and what names the objects of its
+/// bucket.
+const LEFT_OUT: [&str; 8] = [
 	"passes",
 	"guests",
 	"endpoints",
 	"uploads",
 	"closed",
+	"usage",
 	"in_bucket",
 	"objects_out",
 ];

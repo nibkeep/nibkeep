@@ -35,6 +35,8 @@ pub(crate) struct MailboxSettings {
 	pub folder: PathBuf,
 	pub port: u16,
 	pub settings: Settings,
+	/// The bucket where whole blobs go, if one is named.
+	pub bucket: crate::bucket::BucketOptions,
 }
 
 /// Why the mailboxes do not start.
@@ -52,6 +54,8 @@ pub(crate) struct Serving {
 	server: Option<MailboxServer>,
 	stop: Option<Sender<()>>,
 	ticking: Option<JoinHandle<()>>,
+	/// What takes whole blobs to the bucket, if the mailboxes have one.
+	mover: Option<crate::bucket::Mover>,
 	port: u16,
 }
 
@@ -66,6 +70,7 @@ impl Serving {
 				settings.folder.display()
 			))
 		})?;
+		crate::bucket::attach(&store, &settings.bucket)?;
 		let secret = endpoint_secret(&settings.folder).map_err(|error| {
 			NotStarted::Settings(format!(
 				"cannot read or make the mailboxes' key in {}: {error}",
@@ -96,6 +101,7 @@ impl Serving {
 				.spawn(move || tick(&store, &stopped))
 				.map_err(|error| NotStarted::Failed(format!("cannot start a thread: {error}")))?
 		};
+		let mover = crate::bucket::Mover::start(&store)?;
 		// The port it took, where it was to take any free one.
 		let port = match settings.port {
 			0 => server
@@ -109,6 +115,7 @@ impl Serving {
 			server: Some(server),
 			stop: Some(stop),
 			ticking: Some(ticking),
+			mover,
 			port,
 		})
 	}
@@ -125,13 +132,17 @@ impl Serving {
 			1 => "1 day".to_owned(),
 			days => format!("{days} days"),
 		};
+		let bucket = self
+			.store
+			.bucket()
+			.map_or_default(|bucket| format!(" Whole blobs go to the bucket {}.", bucket.place()));
 		let endpoint = self
 			.server
 			.as_ref()
 			.map_or_default(|server| z_base_32(&server.endpoint()));
 		[
 			format!(
-				"It keeps mailboxes in {}, with a wait time of {wait}; each replica may upload {} a day to a mailbox.",
+				"It keeps mailboxes in {}, with a wait time of {wait}; each replica may upload {} a day to a mailbox.{bucket}",
 				self.store.folder().display(),
 				size_text(settings.upload)
 			),
@@ -145,6 +156,7 @@ impl Serving {
 
 impl Drop for Serving {
 	fn drop(&mut self) {
+		drop(self.mover.take());
 		drop(self.stop.take());
 		if let Some(ticking) = self.ticking.take() {
 			let _ = ticking.join();
@@ -154,7 +166,7 @@ impl Drop for Serving {
 }
 
 /// Tells a line, at most once in 10 seconds, with a count of those held back.
-fn tell(held: &Mutex<Held>, text: &str) {
+pub(crate) fn tell(held: &Mutex<Held>, text: &str) {
 	let told = held
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)
@@ -204,6 +216,9 @@ pub(crate) enum MailboxCommand {
 	},
 	/// Lists the mailboxes that links opened, with their use, on standard output.
 	List,
+	/// Backs the mailboxes up, moves one to another relay, or deletes one.
+	#[command(flatten)]
+	Moves(crate::moves::MoveCommand),
 }
 
 /// Runs the operator's `command` on the mailboxes in `folder`, whose endpoint devices reach
@@ -213,6 +228,7 @@ pub(crate) fn run(
 	folder: Option<&Path>,
 	host: Option<&str>,
 	port: u16,
+	bucket: &crate::bucket::BucketOptions,
 ) -> ExitCode {
 	let result = match folder {
 		None => Err(Fault::Settings(
@@ -224,6 +240,9 @@ pub(crate) fn run(
 				link(folder, storage, days, at)
 			}
 			MailboxCommand::List => list(folder),
+			MailboxCommand::Moves(command) => {
+				crate::moves::run(command, folder, host, port, bucket)
+			}
 		},
 	};
 	match result {
@@ -240,7 +259,7 @@ pub(crate) fn run(
 }
 
 /// Why a command failed.
-enum Fault {
+pub(crate) enum Fault {
 	/// What it was given does not hold.
 	Settings(String),
 	/// Something failed.
