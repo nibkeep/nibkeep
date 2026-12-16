@@ -182,6 +182,12 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	// Used, storage, logs, owners and orders.
 	assert_eq!(row[4..], ["B", "1.5", "GiB", "1", "1", "0"], "{table}");
 
+	restarts_as_it_was(running, &arguments, &endpoint);
+}
+
+/// Stops the relay that `running` is, and starts it again with `arguments`: it serves the
+/// same `endpoint`, as it keeps its key, and its mailboxes.
+fn restarts_as_it_was(running: Running, arguments: &[&str], endpoint: &str) {
 	// It stops on SIGTERM where there is one; elsewhere the test ends its process.
 	#[cfg(unix)]
 	{
@@ -192,7 +198,7 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	#[cfg(not(unix))]
 	drop(running);
 	// It keeps its key: a restart serves the same endpoint, and the mailbox.
-	let mut running = Running::start(&arguments, &[]);
+	let mut running = Running::start(arguments, &[]);
 	let (again, _) = endpoint_and_port(&running.line("Taking mailboxes'"));
 	assert_eq!(again, endpoint);
 	#[cfg(unix)]
