@@ -33,8 +33,8 @@ NIBKEEP_RELAY_ACME_CACHE=/var/lib/nibrelay
 
 # Mailboxes, which keep what replicas sync for those that are seldom online at the same time:
 # the folder turns them on. It keeps the mailbox endpoint's key, made at the first start, the
-# mailboxes' database and their files: back it up whole. Devices reach the mailboxes at UDP
-# port 53340, which the firewall must let in.
+# mailboxes' database and their files: back it up with `nibrelay mailbox backup`. Devices
+# reach the mailboxes at UDP port 53340, which the firewall must let in.
 #NIBKEEP_RELAY_MAILBOXES=/var/lib/nibrelay/mailboxes
 #NIBKEEP_RELAY_MAILBOX_PORT=53340
 # How many days a mailbox keeps what an order destroys, so that its owner can stop an order
@@ -42,3 +42,9 @@ NIBKEEP_RELAY_ACME_CACHE=/var/lib/nibrelay
 #NIBKEEP_RELAY_WAIT_DAYS=30
 # What each replica may upload to a mailbox in a day, counted from midnight in UTC.
 #NIBKEEP_RELAY_UPLOAD_LIMIT=1GiB
+# A bucket of a service that speaks S3's API, where the mailboxes keep whole files, by its URL
+# with the bucket's name as the path, and its region; and a file readable by the user nibrelay
+# alone that holds its access key's ID on the first line and its secret on the second.
+#NIBKEEP_RELAY_BUCKET=https://s3.example.com/nibrelay-mailboxes
+#NIBKEEP_RELAY_BUCKET_REGION=us-east-1
+#NIBKEEP_RELAY_BUCKET_KEYS=/etc/nibkeep/relay-bucket.keys
