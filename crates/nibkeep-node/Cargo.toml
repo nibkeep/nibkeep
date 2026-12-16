@@ -65,6 +65,8 @@ winreg = { workspace = true }
 [dev-dependencies]
 # With its relay for tests.
 nibkeep-net = { workspace = true, features = ["testing"] }
+# A relay's mailboxes in a folder, on a clock that the tests set.
+nibkeep-relay = { workspace = true, features = ["testing"] }
 nibkeep-testkit = { workspace = true }
 nibkeep-thumbnails = { workspace = true }
 # Pictures with pixels, for the tests of thumbnails.

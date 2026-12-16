@@ -115,6 +115,8 @@ The relay passes on what your devices send, sealed between them, and cannot read
 
 A device of yours away from home pairs through the NAS's relay too: `nib device pair --link`, on a device at home, shows a link to it beside the code ([Getting started](Getting-started.md#pair-away-from-home)).
 
+A NAS that is online most of the time syncs your other devices as they come and go. Devices that sync with none that is online, such as a relative's phone in another house, need a mailbox on the relay, where they leave their changes for each other ([Syncing through a mailbox](Mailboxes.md)).
+
 ## Stop or update it
 
 `sudo systemctl stop nibsync@family` stops it once the syncs under way end. To update `nib` and `nibsync`, replace both in `/usr/local/bin`, then `sudo systemctl restart nibsync@family`.

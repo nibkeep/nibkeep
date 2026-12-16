@@ -4,6 +4,8 @@ A relay forwards connections between your devices when they cannot reach each ot
 
 The relay holds no keys and opens no library. What your devices send through it is sealed between them, so it cannot read your data, and taking it over gives nobody your keys. It still sees which devices talk, from where and how much (below).
 
+It can also keep [mailboxes](#keep-mailboxes): stores where a person's devices leave what they sync for each other, sealed, so that two phones that are never online at the same time still sync.
+
 This page uses the name `relay.example.org` and a Linux server with systemd. Run the commands there as an administrator, with `sudo`.
 
 ## Install nibrelay
@@ -34,8 +36,9 @@ Devices reach the relay by a DNS name, which its certificate names. Point the na
 | TCP 443 | HTTPS, which carries the relay's connections, and Let's Encrypt's check of the name |
 | TCP 80 | HTTP, which answers the devices' checks for captive portals |
 | UDP 7842 | QUIC address discovery, which tells a device the address it comes from, so that two devices can try to connect directly |
+| UDP 53340 | Mailboxes, if you [turn them on](#keep-mailboxes) |
 
-Let the three in through the server's firewall and the hosting provider's. The relay takes them at every address of IPv6 and IPv4; on a server whose IPv6 is turned off, set `NIBKEEP_RELAY_LISTEN=0.0.0.0` for IPv4 alone. `--https-port`, `--http-port` and `--quic-port` change them, but Let's Encrypt checks the name at port 443 alone, and devices look for address discovery at 7842 alone. With another HTTPS port, the relay's URL names it, such as `https://relay.example.org:8443`, and its certificate comes from files (below).
+Let them in through the server's firewall and the hosting provider's. The relay takes them at every address of IPv6 and IPv4; on a server whose IPv6 is turned off, set `NIBKEEP_RELAY_LISTEN=0.0.0.0` for IPv4 alone. `--https-port`, `--http-port` and `--quic-port` change them, but Let's Encrypt checks the name at port 443 alone, and devices look for address discovery at 7842 alone. With another HTTPS port, the relay's URL names it, such as `https://relay.example.org:8443`, and its certificate comes from files (below).
 
 ## Choose its certificate
 
@@ -89,22 +92,72 @@ Lines that begin with `Certificate` tell how getting the certificate goes. The r
 
 The unit runs the relay with a sandbox: it may bind ports 80 and 443 and do nothing else that needs root, write only in `/var/lib/nibrelay`, and keep up to 65,536 files open, about one for each device connected. A failure, such as a port that another program has, starts it again every 10 seconds. Settings that do not hold, or files that they name and that it cannot read, end it with status 2, and it stays stopped: the journal says why. Fix them, then `sudo systemctl restart nibrelay`.
 
+## Keep mailboxes
+
+A mailbox belongs to one person. Their devices leave there the sealed changes and files of the spaces they choose, and take what the others left, as they would from another device. The relay cannot read what it keeps, as it holds no key of a space. It still checks each change's signature and the changes it builds on, and destroys nothing until the person's devices order it, after a wait (below).
+
+**Turn them on** in `/etc/nibkeep/relay.conf`, with the folder that keeps them, and let UDP port 53340 in through the firewalls:
+
+```sh
+NIBKEEP_RELAY_MAILBOXES=/var/lib/nibrelay/mailboxes
+```
+
+`NIBKEEP_RELAY_MAILBOX_PORT` changes the port. Restart the relay, and the journal says what it serves:
+
+```text
+It keeps mailboxes in /var/lib/nibrelay/mailboxes, with a wait time of 30 days; each replica may upload 1 GiB a day to a mailbox.
+Taking mailboxes' connections for the endpoint 86m8kcpyd3z3ozun78mcasx81tt9boffc86pfnibqmww7b1swgpo at UDP port 53340.
+```
+
+At its first start, the relay makes the key of its mailboxes' endpoint, which the endpoint ID names, in `endpoint.key` in the folder, which only the user `nibrelay` may read. The links name it, and devices check it each time they connect.
+
+**Make a link for a person,** with the room that their mailbox may take:
+
+```sh
+sudo -u nibrelay nibrelay mailbox link --mailboxes /var/lib/nibrelay/mailboxes --host relay.example.org --storage 50GiB
+```
+
+It writes the link, `nibkeep:mailbox/…`, signed by the endpoint's key. Give it to that person alone, by a channel that nobody else reads: whoever uses it first owns the mailbox, and it opens no other. They open it on one of their devices with `nib mailbox open LINK` ([Syncing through a mailbox](Mailboxes.md)). A link opens a mailbox for 7 days, which `--days` changes. Sizes take KB, MB, GB and TB, or KiB, MiB, GiB and TiB. Where devices reach the mailboxes at another name or port, such as one that a router forwards, `--at HOST:PORT` names it.
+
+**List the mailboxes,** with the room each takes, its logs, one for each space, its owner devices and its open orders:
+
+```sh
+sudo -u nibrelay nibrelay mailbox list --mailboxes /var/lib/nibrelay/mailboxes
+```
+
+```text
+MAILBOX                               OPENED (UTC)      USED     STORAGE  LOGS  OWNERS  ORDERS
+33b384c4-4e58-4b7a-a1ce-1eaff11200f3  2027-01-15 12:34  3.2 GiB  50 GiB   3     2       0
+```
+
+**The wait time.** A mailbox destroys what its owner's devices order destroyed, such as a purged file or a closed mailbox, only after 30 days by the relay's clock, and hides it meanwhile. A device that turned against its person so destroys nothing at once, and the person's other devices have the time to stop the order. A device that they take off the mailbox keeps its access for the wait time too, so that one turned against its person cannot shut the others out first. `NIBKEEP_RELAY_WAIT_DAYS` shortens it, down to 0; a mailbox's owner may set theirs longer, and shorter again, which holds once the longer one has passed.
+
+**The upload limit.** Each device may upload to a mailbox up to 1 GiB a day, counted from midnight in UTC: about a day of a phone's photos and short videos. A device that turned against its person so fills a mailbox only over weeks, while the person's other devices see its use grow. A library's first upload of many GiB takes as many days. `NIBKEEP_RELAY_UPLOAD_LIMIT` changes it, such as `5GiB`.
+
+**A listed relay** also forwards for the devices of its mailboxes: those that proved a key that a mailbox's owner devices list, and, for an hour, a new device that presented a guest pass, so that it can pair through a link.
+
+**Back up** the folder whole: the key, the database `mailboxes.sqlite` and the files in `blobs`. Stop the relay while you copy it, or copy a snapshot of the file system. Without the key, the links and the devices no longer find the mailboxes. A copy restored misses what came after it was made; the devices send that again as they sync.
+
 ## What the relay sees
 
 - **Who talks to whom.** Each device that connects names itself by its endpoint ID, and the relay sees which device sends to which, from which IP addresses, when and how much. An endpoint ID names no person, but whoever holds a library that lists the device can tell which device it is.
 - **Never what they send.** Devices encrypt their connections end to end, with a key exchange against quantum computers, and the relay holds no key that opens them.
-- **What it keeps.** It keeps nothing on disk but its certificate and its account at Let's Encrypt, and no record of connections. Its journal leaves out what iroh tells of single connections, which names devices and their addresses: it names a device when a listed relay refuses one, at most once each 10 seconds with a count of the others, and otherwise only in a rare warning of a failure. Every other warning or error from iroh comes at most once each 10 seconds from each place in its code, with a count of those held back, so that strangers cannot fill the journal.
+- **What it keeps.** It keeps nothing on disk but its certificate, its account at Let's Encrypt and its mailboxes, and no record of connections.
+- **What mailboxes show.** A mailbox keeps changes, keys and files sealed, but it sees what replicas see without keys: each change's author by its key, its time, the changes it builds on and its size, and the sizes of files. It also keeps the keys of the owner devices and of those on access lists, the endpoint that last proved each key and when, and the orders. It cannot tell who the keys belong to, but whoever holds a library that lists them can. Its journal leaves out what iroh tells of single connections, which names devices and their addresses: it names a device when a listed relay refuses one, at most once each 10 seconds with a count of the others, and otherwise only in a rare warning of a failure. Every other warning or error from iroh comes at most once each 10 seconds from each place in its code, with a count of those held back, so that strangers cannot fill the journal.
 - **Address discovery answers anyone,** as it tells only the address a packet comes from.
+- **The mailboxes' journal** says what they serve as the relay starts, and failures; it names no device.
 
 ## In a container
 
-A release also publishes an image that runs `nibrelay`, for `linux/amd64` and `linux/arm64`: `ghcr.io/nibkeep/nibrelay:X.Y.Z`. It runs as the user 65532, not as root, and keeps its certificate in the volume `/data`:
+A release also publishes an image that runs `nibrelay`, for `linux/amd64` and `linux/arm64`: `ghcr.io/nibkeep/nibrelay:X.Y.Z`. It runs as the user 65532, not as root, and keeps its certificate and its mailboxes in the volume `/data`:
 
 ```sh
 docker run -d --name nibrelay --restart unless-stopped \
-  -p 443:443 -p 80:80 -p 7842:7842/udp -v nibrelay:/data \
+  -p 443:443 -p 80:80 -p 7842:7842/udp -p 53340:53340/udp -v nibrelay:/data \
   -e NIBKEEP_RELAY_HOST=relay.example.org -e NIBKEEP_RELAY_ACME_CACHE=/data \
+  -e NIBKEEP_RELAY_MAILBOXES=/data/mailboxes \
   ghcr.io/nibkeep/nibrelay:X.Y.Z
+docker exec nibrelay nibrelay mailbox link --storage 50GiB
 ```
 
 Docker lets every user in a container bind ports 80 and 443. Podman does not: add `--sysctl net.ipv4.ip_unprivileged_port_start=80`, and run it as root, as a user's Podman cannot publish those ports. The variables are those of `relay.conf`; files of a certificate or a list go in through a volume.

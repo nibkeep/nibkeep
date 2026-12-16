@@ -17,6 +17,7 @@ mod interrupted;
 mod killed;
 mod links;
 mod lost_phone;
+mod mailbox;
 mod nas;
 mod planner;
 mod recovered;

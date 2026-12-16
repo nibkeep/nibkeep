@@ -793,6 +793,45 @@ pub enum NodeError {
 	#[error("{} did not read back as it was written; the drive may be failing", .0.display())]
 	BackupWrite(PathBuf),
 
+	/// A name or ID names no mailbox that this device uses, or several: the message says which
+	/// ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
+	#[error("{0}")]
+	WhichMailbox(String),
+	/// A space names two mailboxes already, the most that stand.
+	#[error(
+		"this space names two mailboxes already, the most it may: remove one first with nib mailbox remove"
+	)]
+	TwoMailboxes,
+	/// A mailbox link that does not read.
+	#[error(
+		"{0:?} is not a mailbox's link: give the link that the relay's operator gave you, which starts with nibkeep:mailbox/"
+	)]
+	NotAMailboxLink(String),
+	/// A mailbox that cannot be closed from this device, as a space that it holds still names
+	/// it, where this device may not take the mailbox out: its other owner devices would
+	/// cancel the order.
+	#[error(
+		"the space {0} still names this mailbox, and only an admin there may take it out; ask one to, then close it"
+	)]
+	MailboxStillNamed(String),
+	/// A mailbox sent what its relay checks and would have refused, so that the relay lies:
+	/// a change of another log, or a payload that is not its change's ([mailbox
+	/// specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
+	#[error(
+		"the mailbox sent {0}, which its relay would have refused: the relay does not keep to the protocol"
+	)]
+	MailboxLied(&'static str),
+	/// A mailbox that this device may not control, as its user does not own it.
+	#[error("only a device of the mailbox's owner may {0}")]
+	OwnersOnly(&'static str),
+	/// The personal space, taken out of a mailbox of the user's own while another space
+	/// names it: the personal space's record says that the mailbox is the user's, so that
+	/// their devices would control it no more.
+	#[error(
+		"your personal space shows that this mailbox is yours, so it goes out last: take {0} out of it first, or close the mailbox"
+	)]
+	PersonalSpaceLast(String),
+
 	/// Syncing from login, for a library whose keys a passphrase protects: nobody is there
 	/// to type it at login ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#106-syncing-from-login)).
 	#[error(

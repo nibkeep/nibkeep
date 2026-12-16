@@ -531,7 +531,7 @@ impl Library {
 	}
 
 	/// The spaces that this replica holds and is not revoked in.
-	fn held_spaces(&self) -> Vec<SpaceId> {
+	pub(crate) fn held_spaces(&self) -> Vec<SpaceId> {
 		self.spaces()
 			.into_iter()
 			.filter(|space| self.check_not_revoked(*space).is_ok())

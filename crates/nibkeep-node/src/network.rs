@@ -783,6 +783,7 @@ pub fn join_by_link(
 	rng: &mut impl CryptoRng,
 ) -> Result<Joined, NodeError> {
 	check_link(link, LinkKind::Pair)?;
+	present_guest(network, link);
 	join_found(
 		directory,
 		joining,
@@ -1159,7 +1160,18 @@ pub fn join_space_by_link(
 	rng: &mut impl CryptoRng,
 ) -> Result<JoinedSpace, NodeError> {
 	check_link(link, LinkKind::Invite)?;
+	present_guest(network, link);
 	join_space_found(library, (network, Finding::Link(link)), code, now, rng)
+}
+
+/// Presents the link's guest pass, if it carries one, to the relay's mailbox endpoint, so
+/// that the relay forwards for this endpoint: one that it refuses, or that does not reach
+/// it, leaves the connection to try the relay all the same, as one that forwards for all
+/// needs no pass.
+fn present_guest(network: &Network, link: &Link) {
+	if let Some(guest) = &link.guest {
+		let _ = crate::present_guest_pass(network, guest);
+	}
 }
 
 /// Joins a shared space, invited by the replica that shows `code`, found as `finding` says.
@@ -1366,7 +1378,7 @@ pub(crate) fn connect_by(
 /// The addresses that the entries' hosts give, each looked up on a thread of its own, as the
 /// system's resolver may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last
 /// entry that gave none failed.
-fn look_up(addresses: &[crate::Address]) -> (Vec<SocketAddr>, String) {
+pub(crate) fn look_up(addresses: &[crate::Address]) -> (Vec<SocketAddr>, String) {
 	let (send, receive) = mpsc::channel();
 	for (n, address) in addresses.iter().enumerate() {
 		let (send, address) = (send.clone(), address.clone());

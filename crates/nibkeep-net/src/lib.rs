@@ -6,15 +6,21 @@
 //! engine stays synchronous: a [`Network`] runs its own Tokio runtime, and a [`Connection`]
 //! carries the messages of `nibkeep-sync` as its [`Transport`].
 //!
-//! The connections are specified in `docs/spec/sync.md`, and the reasons for them are in
-//! `docs/Technical-design.md`, section 10.
+//! A relay that keeps mailboxes runs an endpoint of another kind, which speaks
+//! `nibkeep/mailbox/1` alone ([`Network::start_mailboxes`]), and serves its mailboxes there
+//! with a [`MailboxServer`].
+//!
+//! The connections are specified in `docs/spec/sync.md` and `docs/spec/mailbox.md`, and the
+//! reasons for them are in `docs/Technical-design.md`, section 10.
 
 mod discovery;
+mod mailboxes;
 mod relays;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 pub use discovery::home_interfaces;
+pub use mailboxes::MailboxServer;
 pub use relays::{
 	TEST_RELAY_VARIABLE, trust_test_relay, trust_test_relay_from_environment,
 	trust_test_relay_given,
@@ -46,6 +52,9 @@ const INVITE: &[u8] = b"nibkeep/invite/2";
 
 /// The ALPN of moving sealed blobs apart from a sync.
 const BLOB: &[u8] = b"nibkeep/blob/1";
+
+/// The ALPN of a relay's mailboxes, which its mailbox endpoint speaks alone.
+const MAILBOX: &[u8] = b"nibkeep/mailbox/1";
 
 /// The TLS alert that a peer sends when it speaks none of the protocols offered,
 /// `no_application_protocol`, as QUIC carries it.
@@ -98,6 +107,9 @@ pub enum Protocol {
 	Invite,
 	/// Moving sealed blobs apart from a sync.
 	Blob,
+	/// A replica's connection to a relay's mailboxes, which only a relay's mailbox endpoint
+	/// takes ([`Network::start_mailboxes`]).
+	Mailbox,
 }
 
 impl Protocol {
@@ -107,6 +119,7 @@ impl Protocol {
 			Self::Sync => SYNC,
 			Self::Invite => INVITE,
 			Self::Blob => BLOB,
+			Self::Mailbox => MAILBOX,
 		}
 	}
 }
@@ -135,6 +148,13 @@ pub struct Options {
 	/// through relays, so that peers never learn its IP addresses, as tests use to show that
 	/// a relay carries a connection. Discovery needs it.
 	pub direct: bool,
+}
+
+/// What an endpoint is: a replica's, or a relay's mailbox endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+	Replica,
+	Mailboxes,
 }
 
 /// The protocols that an endpoint speaks; `blobs`, with `nibkeep/blob/1`.
@@ -303,6 +323,7 @@ async fn take_in(
 				SYNC => Protocol::Sync,
 				INVITE => Protocol::Invite,
 				BLOB => Protocol::Blob,
+				MAILBOX => Protocol::Mailbox,
 				_ => return,
 			};
 			let peer = *quic.remote_id().as_bytes();
@@ -424,6 +445,29 @@ impl Network {
 	///
 	/// Returns an error if the runtime or the endpoint cannot start.
 	pub fn start(secret: &[u8; 32], options: Options) -> Result<Self, NetError> {
+		Self::launch(secret, options, Role::Replica)
+	}
+
+	/// Starts a relay's mailbox endpoint with the 32-byte secret of its key: it takes
+	/// connections that speak `nibkeep/mailbox/1`, and no other, at exactly `port` on every
+	/// address, or at any free port with `None`, as in tests. It finds no one, and keeps no
+	/// relay; [`MailboxServer`] serves its connections.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the runtime or the endpoint cannot start, as when another program
+	/// has the port.
+	pub fn start_mailboxes(secret: &[u8; 32], port: Option<u16>) -> Result<Self, NetError> {
+		let options = Options {
+			discovery: false,
+			port,
+			accept: true,
+			direct: true,
+		};
+		Self::launch(secret, options, Role::Mailboxes)
+	}
+
+	fn launch(secret: &[u8; 32], options: Options, role: Role) -> Result<Self, NetError> {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(2)
 			.thread_name("nibkeep-net")
@@ -444,7 +488,10 @@ impl Network {
 				let builder = Endpoint::builder(presets::Minimal)
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
-					.alpns(alpns(true))
+					.alpns(match role {
+						Role::Replica => alpns(true),
+						Role::Mailboxes => vec![MAILBOX.to_vec()],
+					})
 					.address_lookup(known.clone())
 					.transport_config(one_stream())
 					.relay_mode(RelayMode::Custom(RelayMap::empty()))
@@ -461,6 +508,11 @@ impl Network {
 			let Some(first) = options.port else {
 				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
 			};
+			// A relay's mailbox endpoint is at the port that its links name, or nowhere.
+			if role == Role::Mailboxes {
+				let bound = at(builder(), first).map_err(start_error)?.bind().await;
+				return Ok((bound.map_err(start_error)?, None));
+			}
 			// The first free of the ports from the one asked for, as other libraries of the
 			// computer may have taken some, so that one firewall rule lets them all through.
 			let mut refused = None;
@@ -836,6 +888,21 @@ impl Network {
 			(quic, send, receive),
 			protocol,
 		)
+	}
+
+	/// Connects to a relay's mailbox endpoint, `relay`, at these addresses, through no relay,
+	/// speaking `nibkeep/mailbox/1`.
+	///
+	/// # Errors
+	///
+	/// As [`Network::connect`].
+	pub fn connect_mailbox(
+		&self,
+		relay: [u8; 32],
+		addresses: &[SocketAddr],
+		timeout: Duration,
+	) -> Result<Connection, NetError> {
+		self.connect_through(relay, addresses, None, Protocol::Mailbox, timeout)
 	}
 
 	/// Waits for another endpoint to connect, for up to `timeout`, or for as long as it

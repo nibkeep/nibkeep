@@ -126,12 +126,15 @@ pub fn add_device(request: &Json) -> Result<Json, Failure> {
 		if give_secrets && !closed.secrets_kept() {
 			return Err(Failure::SecretsLocked);
 		}
-		let library = waiting(|| closed.open())?;
+		let mut library = waiting(|| closed.open())?;
 		library.check_not_ai_agent("add devices")?;
 		library.check_new_device(&device)?;
-		let link = link
+		let mut link = link
 			.then(|| library.link_for(nibkeep_node::LinkKind::Pair, relay))
 			.transpose()?;
+		if let Some(link) = link.as_mut() {
+			with_guest_pass(&mut library, link)?;
+		}
 		let mut copy = library.close();
 		if !give_secrets {
 			copy.lock_secrets();
@@ -237,6 +240,26 @@ fn wait_for_device(
 		Ok(Err(error)) => Err(firewall.failure(error).answer()),
 		Err(_) => Err(json!({"error": "adding the device failed", "kind": "panic"})),
 	}
+}
+
+/// Puts in a link a guest pass for its relay, from a mailbox there that the library uses,
+/// asked over an endpoint of its own that only connects.
+fn with_guest_pass(
+	library: &mut nibkeep_node::Library,
+	link: &mut nibkeep_node::Link,
+) -> Result<(), NodeError> {
+	if let Some(relay) = &link.addresses.relay
+		&& library.has_mailbox_on(relay)?
+	{
+		let network = library.network(NetworkOptions {
+			discovery: false,
+			port: None,
+			accept: false,
+			direct: true,
+		})?;
+		nibkeep_node::give_guest_pass(library, &network, link, &clock());
+	}
+	Ok(())
 }
 
 /// Stops waiting for a device to add, as when the person gives up, or the library is

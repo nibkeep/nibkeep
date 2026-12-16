@@ -482,9 +482,11 @@ pub fn encrypted(data: &[u8]) {
 	let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Messages from other devices: of pairing, of syncing, of invitations and of moving blobs,
-/// which must write out as they were read, and of negentropy, which must not panic; and
-/// packs, which backups hold, whose items must write out as they were read.
+/// Messages from other devices: of pairing, of syncing, of invitations, of moving blobs and
+/// of mailboxes, with their tokens, which must write out as they were read, and of
+/// negentropy, which must not panic; links to mailboxes and guest passes, which must read
+/// again as they were read; and packs, which backups hold, whose items must write out as they
+/// were read.
 pub fn sync(data: &[u8]) {
 	match data.split_first() {
 		Some((0, data)) => {
@@ -510,6 +512,15 @@ pub fn sync(data: &[u8]) {
 				assert!(written == data, "what is read writes out as it was read");
 			}
 		}
+		Some((6, data)) => match data.split_first() {
+			Some((reader @ 0..=4, message)) => {
+				if let Some(written) = nibkeep_sync::fuzzing::mailbox_message(*reader, message) {
+					assert!(written == message, "what is read writes out as it was read");
+				}
+			}
+			Some((_, text)) => nibkeep_sync::fuzzing::mailbox_links(text),
+			None => {}
+		},
 		Some((_, data)) => nibkeep_sync::fuzzing::negentropy(data),
 		None => {}
 	}

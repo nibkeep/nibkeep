@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "nibkeep-relay"
-description = "nibrelay's server for NibKeep: forwards connections between replicas on iroh's relay protocol, with no keys"
+description = "nibrelay's server for NibKeep: forwards connections between replicas on iroh's relay protocol, and keeps mailboxes, with no keys of a space"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,15 +17,28 @@ publish.workspace = true
 testing = ["dep:rcgen"]
 
 [dependencies]
+nibkeep-base = { workspace = true }
+nibkeep-crypto = { workspace = true }
+nibkeep-log = { workspace = true }
+nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }
+# The passes and the endpoint key of mailboxes.
+getrandom = { workspace = true }
 iroh-base = { workspace = true }
 iroh-relay = { workspace = true }
 rcgen = { workspace = true, optional = true }
+# The mailboxes' database, as nibkeep-store keeps a library's: SQLite, built in.
+rusqlite = { workspace = true, features = ["array", "fallible_uint"] }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+# Changes, keys and blobs of spaces, which replicas leave in the mailboxes of the tests.
+nibkeep-log = { workspace = true }
+nibkeep-sync = { workspace = true, features = ["testing"] }
+nibkeep-testkit = { workspace = true }
+nibkeep-time = { workspace = true }
 # Endpoints that reach each other through a relay, and learn their address from it.
 iroh = { workspace = true, features = ["unstable-net-report"] }
 tokio = { workspace = true, features = ["macros", "net"] }

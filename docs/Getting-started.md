@@ -168,6 +168,8 @@ nib device address https://relay.example.org
 
 The other devices then reach it through the relay, once they have synced with it. A device that stays at home behind a router, such as a NAS, does this best, as it is online most often.
 
+Devices that are seldom online at the same time, such as two phones, sync through a mailbox instead: a store on a relay where they leave their changes for each other ([Syncing through a mailbox](Mailboxes.md)).
+
 ## Take your data out
 
 An export is a folder of ordinary files, here beside the library: your entities as JSON, your files as you added them, and checksums of them all. Nothing in it needs NibKeep to be read.
@@ -183,6 +185,7 @@ It is not encrypted, and leaves out secret values such as passwords. `nib verify
 - **Passwords and other secrets** open with a passphrase of their own: `nib secret --help`.
 - **Sharing** with your family: `nib space --help`.
 - **Backups** on drives and network shares: `nib backup --help`.
+- **Devices that are never online together,** such as phones in two houses: [Syncing through a mailbox](Mailboxes.md).
 - **AI agents** that read and add to your library: [Working with AI agents](Agents.md).
 - **What works imperfectly** so far: [Known limits](Known-limits.md).
 - **What it is all for:** the [design guidelines](Design.md).

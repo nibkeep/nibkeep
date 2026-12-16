@@ -1,0 +1,500 @@
+//! The relay's mailboxes answer as the mailboxes in memory that `nibkeep-sync`'s tests run
+//! the protocol against: the same calls, in the same order, give the same answers, but where
+//! the memory's keep less than the specification asks, as noted below.
+//!
+//! Where they differ by design: the memory's take changes without checking them and count
+//! depths from 0, so depths are not compared; they hide nothing for a purge and nothing that
+//! builds on a bad item, so the scenario names a bad key; they count use and uploads
+//! otherwise, so those are not compared; and they take keys off and shorten the wait time at
+//! once, so the scenario does neither.
+
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::io::Read as _;
+
+use nibkeep_base::cbor::{self, ToCbor as _, Value};
+use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
+use nibkeep_crypto::{Ed25519SigningKey, SigningKey};
+use nibkeep_log::{Change, Draft, Kind, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
+use nibkeep_relay::mailbox::Settings;
+use nibkeep_relay::testing::{TestClock, mailboxes};
+use nibkeep_sync::mailbox::{
+	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Token,
+};
+use nibkeep_sync::{Holding, item_id};
+use nibkeep_testkit::{TestRng, millis_at};
+use nibkeep_time::Timestamp;
+
+use crate::folder;
+
+/// A day, in milliseconds.
+const DAY: u64 = 86_400_000;
+
+/// What both run on: the same keys, changes and blobs.
+struct Fixture {
+	relay: Ed25519SigningKey,
+	mailbox: MailboxId,
+	space: SpaceId,
+	other_space: SpaceId,
+	owner: SigningKey,
+	listed: SigningKey,
+	added: SigningKey,
+	outsider: SigningKey,
+	root: Parcel,
+	child: Parcel,
+	waiting: Parcel,
+	statement: StatementId,
+	record_key: WrappedKey,
+	blob: Vec<u8>,
+	blob_key: WrappedBlobKey,
+	bad_key: WrappedBlobKey,
+}
+
+fn wrapped<T: cbor::FromCbor>(rng: &mut TestRng) -> T {
+	let nonce: [u8; 24] = rng.bytes();
+	let ciphertext: [u8; 48] = rng.bytes();
+	let value = Value::Array(vec![
+		0_u8.to_cbor(),
+		Value::Array(vec![
+			1_u8.to_cbor(),
+			Value::Bytes(nonce.to_vec()),
+			Value::Bytes(ciphertext.to_vec()),
+		]),
+	]);
+	cbor::from_slice(&cbor::encode(&value)).expect("a wrapped key")
+}
+
+impl Fixture {
+	fn new() -> Self {
+		let mut rng = TestRng::new("mailbox conformance");
+		let space = rng.space_id();
+		let keys = SpaceKeys::new(0, rng.key());
+		let owner = rng.signing_key();
+		let listed = rng.signing_key();
+		let at = millis_at("2027-01-15", 11, 0);
+		let mut draft = Draft::new([], Timestamp::new(at, 0), Payload::default());
+		draft.kind = Kind::Governing;
+		let root = Change::create(space, &keys, &owner, &draft, &mut rng);
+		let draft = Draft::new(
+			[root.id()],
+			Timestamp::new(at + 1_000, 0),
+			Payload::default(),
+		);
+		let child = Change::create(space, &keys, &listed, &draft, &mut rng);
+		let missing = ChangeId::from_hash(Hash::of(b"missing"));
+		let draft = Draft::new([missing], Timestamp::new(at + 2_000, 0), Payload::default());
+		let waiting = Change::create(space, &keys, &listed, &draft, &mut rng);
+		let blob: Vec<u8> = (0..5_000_u32).map(|byte| (byte % 251) as u8).collect();
+		Self {
+			relay: Ed25519SigningKey::from_bytes(&rng.bytes()),
+			mailbox: MailboxId::from_random_bytes(rng.bytes()),
+			space,
+			other_space: rng.space_id(),
+			owner,
+			listed,
+			added: rng.signing_key(),
+			outsider: rng.signing_key(),
+			root,
+			child,
+			waiting,
+			statement: StatementId::from_bytes(rng.bytes()),
+			record_key: wrapped(&mut rng),
+			blob,
+			blob_key: wrapped(&mut rng),
+			bad_key: wrapped(&mut rng),
+		}
+	}
+
+	fn caller(&self, key: &SigningKey) -> Caller {
+		Caller {
+			mailbox: self.mailbox,
+			key: key.short_key(),
+			endpoint: *key.id().as_bytes(),
+		}
+	}
+}
+
+/// What a caller is listed, as both list it: changes by ID and whether complete.
+fn listed<M: Mailboxes>(mailboxes: &mut M, caller: &Caller, log: SpaceId) -> Vec<String>
+where
+	M::Error: Debug,
+{
+	let mut listed: Vec<String> = mailboxes
+		.holdings(caller, log)
+		.expect("lists")
+		.into_iter()
+		.map(|holding| match holding {
+			Holding::Change { id, complete, .. } => format!("change {id} {complete}"),
+			other => format!("{other:?}"),
+		})
+		.collect();
+	listed.sort();
+	listed
+}
+
+/// The state, but for what the two count otherwise.
+fn state<M: Mailboxes>(mailboxes: &mut M, caller: &Caller) -> String
+where
+	M::Error: Debug,
+{
+	let access = mailboxes.access(caller).expect("reads").expect("may use");
+	let MailboxState {
+		wait,
+		owners,
+		logs,
+		orders,
+		..
+	} = mailboxes.state(caller, &access).expect("reads");
+	format!("{wait} {owners:?} {logs:?} {orders:?}")
+}
+
+/// What each call answered, in order.
+type Note<'a> = &'a mut dyn FnMut(&str, String);
+
+/// When the scenario begins.
+fn start() -> u64 {
+	millis_at("2027-01-15", 12, 0)
+}
+
+/// The callers of the scenario: the owner device, a listed replica, the replica whose key it
+/// added, and an outsider.
+fn callers(f: &Fixture) -> [Caller; 4] {
+	[
+		f.caller(&f.owner),
+		f.caller(&f.listed),
+		f.caller(&f.added),
+		f.caller(&f.outsider),
+	]
+}
+
+/// A mailbox opens, and its owner device sets its logs and lists.
+fn opening<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, added, outsider] = callers(f);
+	let token = Token::sign(&f.relay, f.mailbox, 1 << 30, start() + DAY);
+	note("open", format!("{:?}", mailboxes.open(&token, &owner)));
+	note(
+		"open again",
+		format!("{:?}", mailboxes.open(&token, &outsider)),
+	);
+	note("access", format!("{:?}", mailboxes.access(&owner)));
+	note(
+		"set log",
+		format!(
+			"{:?}",
+			mailboxes.set_log(&owner, f.space, f.root.id(), &[f.listed.id()])
+		),
+	);
+	note(
+		"set other log",
+		format!(
+			"{:?}",
+			mailboxes.set_log(&owner, f.other_space, f.root.id(), &[])
+		),
+	);
+	note(
+		"listed access",
+		format!("{:?}", mailboxes.access(&listed_one)),
+	);
+	note(
+		"outsider access",
+		format!("{:?}", mailboxes.access(&outsider)),
+	);
+	note(
+		"add key",
+		format!(
+			"{:?}",
+			mailboxes.add_key(&listed_one, f.space, f.added.id())
+		),
+	);
+	note(
+		"add by added",
+		format!("{:?}", mailboxes.add_key(&added, f.space, f.outsider.id())),
+	);
+	note("added access", format!("{:?}", mailboxes.access(&added)));
+	note("state", state(mailboxes, &listed_one));
+}
+
+/// Replicas leave changes and keys.
+fn uploading<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	for (name, from, parcel) in [
+		("root", &owner, &f.root),
+		("child", &listed_one, &f.child),
+		("waiting", &listed_one, &f.waiting),
+		("child again", &listed_one, &f.child),
+	] {
+		note(
+			name,
+			format!(
+				"{:?}",
+				mailboxes.receive_change(from, f.space, parcel.clone())
+			),
+		);
+	}
+	let parcel = mailboxes
+		.parcel(&owner, f.space, f.child.id())
+		.expect("reads")
+		.expect("holds it");
+	note(
+		"parcel",
+		format!(
+			"{} {}",
+			parcel.payload == f.child.payload,
+			parcel.keys == f.child.keys
+		),
+	);
+	note(
+		"record key",
+		format!(
+			"{:?}",
+			mailboxes.receive_record_key(&listed_one, f.space, f.statement, f.record_key.clone())
+		),
+	);
+	let sealed = Hash::of(&f.blob);
+	note(
+		"blob key",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_key(&listed_one, f.space, sealed, f.blob_key.clone())
+		),
+	);
+	let bad_sealed = Hash::of(b"bad");
+	note(
+		"bad key",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_key(&listed_one, f.space, bad_sealed, f.bad_key.clone())
+		),
+	);
+	note(
+		"listed",
+		format!("{:?}", listed(mailboxes, &owner, f.space)),
+	);
+}
+
+/// A replica leaves a blob, in two parts.
+fn blob<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let sealed = Hash::of(&f.blob);
+	let wanted = mailboxes
+		.wanted_blobs(&listed_one, f.space, &BTreeSet::new(), 10)
+		.expect("lists");
+	note("wanted", format!("{:?}", wanted.contains(&sealed)));
+	let offer = MailboxOffer {
+		sealed,
+		size: f.blob.len() as u64,
+		kept: true,
+	};
+	note(
+		"takes",
+		format!(
+			"{:?}",
+			mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&offer))
+		),
+	);
+	let mut part = &f.blob[..2_000];
+	note(
+		"part",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_from(&listed_one, f.space, &offer, 0, &mut part)
+		),
+	);
+	note(
+		"takes the rest",
+		format!(
+			"{:?}",
+			mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&offer))
+		),
+	);
+	let mut rest = &f.blob[2_000..];
+	note(
+		"rest",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_from(&listed_one, f.space, &offer, 2_000, &mut rest)
+		),
+	);
+	let sent = mailboxes
+		.blob_from(&owner, f.space, &sealed, 0)
+		.expect("reads")
+		.map(|(size, mut reader)| {
+			let mut bytes = Vec::new();
+			reader.read_to_end(&mut bytes).expect("reads");
+			(size, bytes == f.blob)
+		});
+	note("sent", format!("{sent:?}"));
+}
+
+/// An order of bad items hides the bad key; an objection stops it, a lift opens it, and a
+/// cancel lists the key again.
+fn ordering<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let bad_item = item_id(&Holding::BlobKey {
+		sealed: Hash::of(b"bad"),
+		key: f.bad_key.clone(),
+	});
+	let bad = Order::BadItems {
+		log: f.space,
+		items: vec![bad_item],
+	};
+	let number = mailboxes.order(&owner, &bad).expect("orders");
+	note("order", format!("{number:?}"));
+	note(
+		"order again",
+		format!("{:?}", mailboxes.order(&owner, &bad)),
+	);
+	note(
+		"listed after",
+		format!("{:?}", listed(mailboxes, &owner, f.space)),
+	);
+	let number = number.expect("takes").expect("a number");
+	note(
+		"order of",
+		format!("{:?}", mailboxes.order_of(&owner, number)),
+	);
+	note(
+		"object",
+		format!("{:?}", mailboxes.object(&listed_one, number)),
+	);
+	note("stopped", state(mailboxes, &owner));
+	at(start() + 10 * DAY);
+	note("lift", format!("{:?}", mailboxes.lift(&owner, number)));
+	note("lifted", state(mailboxes, &owner));
+	note("cancel", format!("{:?}", mailboxes.cancel(&owner, number)));
+	note(
+		"listed again",
+		format!("{:?}", listed(mailboxes, &owner, f.space)),
+	);
+	note(
+		"order of nothing",
+		format!(
+			"{:?}",
+			mailboxes.order(
+				&owner,
+				&Order::Purge {
+					log: f.space,
+					change: f.child.id(),
+				}
+			)
+		),
+	);
+}
+
+/// Wait times, guest passes, and closing.
+fn closing<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, added, ..] = callers(f);
+	note(
+		"shorter wait",
+		format!("{:?}", mailboxes.set_wait(&owner, 29)),
+	);
+	note(
+		"longer wait",
+		format!("{:?}", mailboxes.set_wait(&owner, 40)),
+	);
+	let mut passes = Vec::new();
+	for _ in 0..MOST_PASSES {
+		passes.push(mailboxes.guest_pass(&owner).expect("asks").expect("a pass"));
+	}
+	note(
+		"passes",
+		format!(
+			"{:?}",
+			passes.iter().map(|pass| pass.until).collect::<Vec<_>>()
+		),
+	);
+	note(
+		"one pass too many",
+		format!("{:?}", mailboxes.guest_pass(&owner)),
+	);
+	note(
+		"present",
+		format!("{:?}", mailboxes.present(&passes[0].pass, &[9; 32])),
+	);
+	note(
+		"present again",
+		format!("{:?}", mailboxes.present(&passes[0].pass, &[9; 32])),
+	);
+	note(
+		"a pass once one was presented",
+		format!("{:?}", mailboxes.guest_pass(&owner)),
+	);
+	note(
+		"owners",
+		format!(
+			"{:?}",
+			mailboxes.set_owners(&owner, &[f.owner.id(), f.added.id()])
+		),
+	);
+	note(
+		"close",
+		format!("{:?}", mailboxes.order(&added, &Order::Close)),
+	);
+	note(
+		"closing",
+		format!("{:?}", listed(mailboxes, &owner, f.space)),
+	);
+	note(
+		"closing access",
+		format!("{:?}", mailboxes.access(&listed_one)),
+	);
+	note("closing state", state(mailboxes, &listed_one));
+	note(
+		"closing pass",
+		format!("{:?}", mailboxes.guest_pass(&owner)),
+	);
+	note(
+		"closing takes",
+		format!(
+			"{:?}",
+			mailboxes.receive_change(&owner, f.space, f.root.clone())
+		),
+	);
+}
+
+/// Runs the scenario: what each call answered, in order.
+fn transcript<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture) -> Vec<String>
+where
+	M::Error: Debug,
+{
+	let mut said = Vec::new();
+	let mut note = |what: &str, answer: String| said.push(format!("{what}: {answer}"));
+	at(start());
+	opening(mailboxes, f, &mut note);
+	uploading(mailboxes, f, &mut note);
+	blob(mailboxes, f, &mut note);
+	ordering(mailboxes, at, f, &mut note);
+	closing(mailboxes, f, &mut note);
+	said
+}
+
+#[test]
+fn the_relays_mailboxes_answer_as_those_in_memory() {
+	let fixture = Fixture::new();
+	let mut memory = MemoryMailboxes::new();
+	let clock_of_memory = memory.clone();
+	let expected = transcript(&mut memory, &|now| clock_of_memory.set_now(now), &fixture);
+	let clock = TestClock::at(0);
+	let mut store =
+		mailboxes(&folder("mailbox conformance"), Settings::default(), &clock).expect("opens");
+	let answered = transcript(&mut store, &|now| clock.set(now), &fixture);
+	for (expected, answered) in expected.iter().zip(&answered) {
+		assert_eq!(answered, expected);
+	}
+	assert_eq!(answered.len(), expected.len());
+}

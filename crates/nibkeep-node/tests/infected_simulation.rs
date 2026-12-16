@@ -12,6 +12,29 @@
 //! comes back to show what it shows, also one that took the infected device's revocation of
 //! the revoker first, as the two revocations meet there.
 //!
+//! The person's devices also sync through a mailbox, which the laptop opens and names in
+//! the personal space: the relay's own store, `nibkeep_relay::MailboxStore`, in process on a
+//! test clock, reached over pipes as a relay's endpoint is. Some steps sync through it, and
+//! some let hours or days pass, so that orders fall due. The infected device states mailbox
+//! records of its choosing, opens a mailbox of its own, makes orders, cancels, lifts and
+//! objects to them, shortens the wait, adds keys to the lists, sets the owners and lists,
+//! asks for a guest pass, and uploads what nobody can read up to the upload limit, as an
+//! owner device or, as an AI agent's replica, as a member. The honest devices sync through
+//! the mailbox and then show the same, as when they sync directly; each one syncs with the
+//! mailbox twice before an order of the infected device's falls due, and the mailbox then
+//! destroys nothing whole that an honest device made and the other may still need, also
+//! where the infected device set the owners to itself alone, as a removal waits for the wait
+//! time, so that the others name themselves again; the mailbox lists nothing that an open
+//! order hides, and what it serves counts on an honest device only as it would from a
+//! peer, as the honest devices' checks above say; an AI agent's replica never
+//! becomes an owner device; and once the infected device is revoked, the next sync of an
+//! honest owner device names it neither among the owners nor on any list, so that it leaves
+//! once the wait has passed, unless it names itself again meanwhile (`docs/Known-limits.md`,
+//! Relays). Once a run, the infected
+//! device has a purge of its own carried out, and, where it can, revokes the phone while
+//! the phone revokes it, so that the two revocations meet, as the mailbox would otherwise
+//! tell the phone first.
+//!
 //! Each run reports its seed when it fails. `NIBKEEP_SIMULATION_SEED=<seed>` repeats one
 //! run. `NIBKEEP_SIMULATION_RUNS=<count>` runs more seeds than the usual few, from
 //! `NIBKEEP_SIMULATION_FIRST_SEED`, or 0. The long tests give `NIBKEEP_SIMULATION_RUN`, the
@@ -25,22 +48,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Read;
 
-use crate::common::in_process::{pipes, settle};
+use crate::common::in_process::{Pipe, pipes, settle};
+use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
-use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
-use nibkeep_crypto::{DecryptionKey, Key, PassphraseParams, ShortKey, VerifyingKey};
+use nibkeep_crypto::{DecryptionKey, Key, KeyId, PassphraseParams, ShortKey, VerifyingKey};
 use nibkeep_governance::{RecoveryListing, SealedSecretsKey};
 use nibkeep_log::{
 	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
 };
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
-use nibkeep_node::{
-	Dating, Edit, Joining, Library, NewProtection, NodeError, PairingCode, Syncing, Unlocker,
+use nibkeep_node::mailbox::{
+	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
 };
-use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding};
+use nibkeep_node::{
+	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
+	MailboxSyncedWith, NewProtection, NodeError, PairingCode, Syncing, Unlocker, ask_mailbox,
+	open_mailbox, sync_with_mailboxes,
+};
+use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
+
+/// A change that a device knows, with its time and depth.
+type Known = (ChangeId, u64, u64);
 
 /// The runs of an ordinary test, and the steps of each.
 const RUNS: u64 = 6;
@@ -64,6 +96,19 @@ const PLAIN_WORD: &str = "opensesame";
 
 /// The passphrase of the secrets.
 const SECRETS: &str = "secrets of the simulation";
+
+/// The relay's wait time, in days, the shortest that an owner device may set: the person sets
+/// [`WAIT`] as they open the mailbox, and the infected device may set this.
+const RELAY_WAIT: u32 = 1;
+const WAIT: u32 = 2;
+
+/// What each replica may upload to the mailbox in a day, which the infected device reaches,
+/// and the mailbox's storage limit.
+const UPLOAD: u64 = 4 << 20;
+const STORAGE: u64 = 1 << 30;
+
+/// The size of the payload of each change with which the infected device fills its uploads.
+const FILLER: usize = 256 << 10;
 
 fn field(name: &str) -> FieldName {
 	name.parse().expect("a field name")
@@ -139,6 +184,26 @@ struct Revocation {
 	knowing: bool,
 }
 
+/// The person's mailbox, on a relay in this process: the relay's own store, in a folder of the
+/// run's, on a clock that the steps move with the devices'.
+struct Mail {
+	relay: Relay,
+	/// The mailbox that the laptop opened and named in the personal space.
+	mailbox: MailboxId,
+	/// The entity that the record is stated on.
+	entity: EntityId,
+	/// A mailbox on the same relay whose token the infected device was given.
+	rogue: MailboxId,
+	rogue_open: bool,
+	/// The infected device's orders at the person's mailbox, by number.
+	orders: BTreeMap<u64, Order>,
+	/// How many syncs of honest devices at the mailbox read each order, by its number.
+	seen: BTreeMap<u64, usize>,
+	/// The sealed blobs that an honest device holds and another lacks, as the last tick that
+	/// carried out an order of the infected device's read them.
+	needed_blobs: BTreeSet<Hash>,
+}
+
 /// An honest device: its library, and how it opens again.
 struct Device {
 	library: Library,
@@ -176,6 +241,11 @@ struct Run {
 	keys: Vec<VerifyingKey>,
 	records: Vec<EntityId>,
 	forged: Vec<Forged>,
+	/// Whether each honest device counted the other revoked, when last checked.
+	counted_revoked: [bool; 2],
+	/// The changes of its making that write a password in plain, so that a device that reads
+	/// one sets it aside.
+	plainly: BTreeSet<ChangeId>,
 	/// The notes the honest devices made.
 	notes: Vec<EntityId>,
 	/// The logins the laptop made, with their passwords.
@@ -196,10 +266,14 @@ struct Run {
 	seen: BTreeMap<&'static str, usize>,
 	/// What came of each forged change, as counted in `seen` once.
 	fates: BTreeSet<(ChangeId, &'static str)>,
+	mail: Mail,
+	/// What the infected device does at the mailbox, drawn apart, so that the other draws
+	/// come as they did before it could.
+	mailbox_moves: TestRng,
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 20] = [
+const SITUATIONS: [&str; 31] = [
 	"a forged change counted",
 	"a forged change was set aside",
 	"a forged change was not taken",
@@ -220,6 +294,17 @@ const SITUATIONS: [&str; 20] = [
 	"honest devices synced",
 	"an honest device opened again",
 	"the infected device gave an honest device a secrets key",
+	"an honest device synced through the mailbox",
+	"honest devices converged through the mailbox",
+	"the infected device made an order",
+	"an honest device stopped an order of the infected device",
+	"the mailbox carried out an order of the infected device",
+	"the mailbox hid what an open order names",
+	"the revoked infected device was taken off the owners and lists",
+	"the infected device filled its uploads",
+	"the infected device opened a mailbox of its own",
+	"the mailbox refused the infected device",
+	"time passed",
 ];
 
 macro_rules! check {
@@ -273,6 +358,7 @@ impl Run {
 				&mut TestRng::new(&format!("{name}, phone asks")),
 			)
 			.expect("asks");
+		let mail = open_the_mailbox(&name, &mut laptop, &mut rng);
 		let mut run = Self {
 			seed,
 			infection,
@@ -301,6 +387,8 @@ impl Run {
 			keys,
 			records,
 			forged: Vec::new(),
+			counted_revoked: [false; 2],
+			plainly: BTreeSet::new(),
 			notes: Vec::new(),
 			logins: Vec::new(),
 			at: now() + 120_000,
@@ -312,10 +400,13 @@ impl Run {
 			log: vec![format!("the infected device is {infection:?}")],
 			seen: BTreeMap::new(),
 			fates: BTreeSet::new(),
+			mail,
+			mailbox_moves: TestRng::new(&format!("{name}, mailbox moves")),
 		};
-		// Everyone starts with what the laptop holds.
+		// Everyone starts with what the laptop holds, and the mailbox too.
 		run.honest_sync(0, 1);
 		run.infected_sync(0, true);
+		run.mailbox_sync(0);
 		run
 	}
 
@@ -423,6 +514,36 @@ impl Run {
 			}
 			Err(NodeError::Revoked) if self.revoked_itself(device) => {}
 			Err(error) => self.fail(&format!("making a note failed: {error}")),
+		}
+	}
+
+	/// An honest device adds a small file, which the mailbox keeps until an order releases
+	/// it.
+	fn add_file(&mut self) {
+		let device = self.draw(self.honest.len());
+		let now = self.tick();
+		let folder = nibkeep_testkit::empty_directory(
+			env!("CARGO_TARGET_TMPDIR"),
+			&format!("infected simulation {}, file at {now}", self.seed),
+		);
+		let path = folder.join(format!("{}.txt", WORDS[self.draw(WORDS.len())]));
+		let size = 200 + self.draw(2_000);
+		let seed = u8::try_from(now % 251).expect("small");
+		std::fs::write(&path, common::devices::bytes(seed, size)).expect("writes");
+		let personal = self.personal();
+		let added = self.honest[device]
+			.library
+			.add_file(personal, &path, now, &mut self.rng);
+		let _ = std::fs::remove_dir_all(&folder);
+		self.log.push(format!(
+			"the {} adds a file of {size} bytes: {:?}",
+			self.honest[device].name,
+			added.as_ref().map(|added| added.file)
+		));
+		match added {
+			Ok(added) => self.notes.push(added.file),
+			Err(NodeError::Revoked) if self.revoked_itself(device) => {}
+			Err(error) => self.fail(&format!("adding a file failed: {error}")),
 		}
 	}
 
@@ -707,6 +828,26 @@ impl Run {
 		);
 	}
 
+	/// Once a run, a third in, if the infected device is one of the person's own and nobody
+	/// revoked anybody yet: it revokes the phone and tells the laptop, the phone revokes it
+	/// all the same, unaware, and the laptop hears the phone, so that the two revocations
+	/// meet. Left to chance, they seldom do: the mailbox tells a revoked device that it was
+	/// revoked sooner than the infected device does.
+	fn revocations_cross(&mut self) {
+		if self.infection == Infection::AiAgent
+			|| self.revocation.is_some()
+			|| (0..self.honest.len()).any(|device| {
+				self.revoked_itself(device) || self.counts_revoked(1 - device, self.records[device])
+			}) {
+			return;
+		}
+		let (laptop, phone) = (0, 1);
+		self.infected_revoking(phone);
+		self.infected_sync(laptop, true);
+		self.revoke(phone);
+		self.honest_sync(laptop, phone);
+	}
+
 	/// An honest device revokes the infected one, if it still can.
 	fn revoke(&mut self, device: usize) {
 		if self.revocation.is_some() || self.revoked_itself(device) {
@@ -766,6 +907,11 @@ impl Run {
 	/// AI agent's replica may not, nor one that counts itself revoked.
 	fn infected_revoke(&mut self) {
 		let device = self.below(self.honest.len());
+		self.infected_revoking(device);
+	}
+
+	/// The infected device revokes the honest `device`, as [`Run::infected_revoke`] says.
+	fn infected_revoking(&mut self, device: usize) {
 		let now = self.tick();
 		self.log.push(format!(
 			"the infected device revokes the {}",
@@ -826,6 +972,12 @@ impl Run {
 	fn check_guarantees(&mut self) {
 		for device in 0..self.honest.len() {
 			self.check_device(device);
+			// The other's revocation of the infected device reached a device that counted
+			// the other revoked, by a sync of any kind, and set that revocation aside.
+			let counts = self.counts_revoked(device, self.records[1 - device]);
+			if std::mem::replace(&mut self.counted_revoked[device], counts) && !counts {
+				self.saw("two revocations met");
+			}
 		}
 		self.check_secrets();
 		self.check_after();
@@ -898,6 +1050,15 @@ impl Run {
 					}
 				));
 			}
+			let named = self.honest[device]
+				.library
+				.named_mailboxes(personal)
+				.expect("reads");
+			check!(
+				self,
+				named.iter().all(|named| named.author != self.keys[2].id()),
+				"the {name} uses a mailbox that the AI agent's replica named: {named:?}"
+			);
 			let holds = self.honest[device]
 				.library
 				.replicas()
@@ -1125,6 +1286,7 @@ impl Run {
 			fields::ACCEPTED,
 			fields::SPACE_CHOICE,
 			field("org.nibkeep.later"),
+			fields::MAILBOX,
 		];
 		let ordinary = [
 			title(),
@@ -1154,6 +1316,8 @@ impl Run {
 			Value::Text(id.to_string())
 		} else if name == fields::SPACE_CHOICE {
 			Value::Text(self.some_choice())
+		} else if name == fields::MAILBOX {
+			Value::Text(self.some_mailbox_record())
 		} else {
 			Value::Text(self.word())
 		};
@@ -1168,6 +1332,10 @@ impl Run {
 		let (entity, name, value) =
 			if name == fields::ENCRYPTION_KEY || name == field("org.nibkeep.later") {
 				self.secrets_statement(Some((entity, name, value)))
+			} else if name == fields::MAILBOX {
+				// On the space's own entity, where the person's record is: retracting or
+				// replacing that one, now and then.
+				(self.mail.entity, name, value)
 			} else {
 				(entity, name, value)
 			};
@@ -1323,10 +1491,15 @@ impl Run {
 		}
 		let ids: BTreeSet<ChangeId> = known.iter().map(|(id, _, _)| *id).collect();
 		let mut ordinary = ordinary_of(&mut self.infected, &ids);
+		// Not one that writes a password in plain: once purged, a device that read it sets
+		// it aside, and one that never can counts its header (`docs/Known-limits.md`,
+		// "Hardening against an infected device").
 		ordinary.extend(
 			self.forged
 				.iter()
-				.filter(|forged| forged.shape != Shape::Governing)
+				.filter(|forged| {
+					forged.shape != Shape::Governing && !self.plainly.contains(&forged.parcel.id())
+				})
 				.map(|forged| forged.parcel.id()),
 		);
 		if ordinary.is_empty() {
@@ -1460,35 +1633,23 @@ impl Run {
 			_ => "",
 		};
 		self.log.push(format!(
-			"the infected device makes up {} {shape:?}, on {} parents, at {millis}{sent}: {}",
+			"the infected device makes up {} {shape:?}, on {} parents, at {millis}{sent}{}: {}",
 			parcel.id(),
 			parents.len(),
+			purging(&parcel),
 			written.join("; ")
 		));
+		if draft.payload.operations.iter().any(|operation| {
+			matches!(operation, Operation::Assert { statement, .. } if statement.field == password())
+		}) {
+			self.plainly.insert(parcel.id());
+		}
 		let beyond_an_agent = !draft.restores.is_empty()
 			|| draft.payload.operations.iter().any(|operation| {
 				matches!(operation, Operation::Assert { statement, .. }
 					if !fields::ai_agent_may_write(statement))
 			});
-		// As the log reads a payload: a change that restores holds nothing else, an ordinary
-		// one no statement that governs, and a governing one nothing else.
-		let operations = &draft.payload.operations;
-		let governing = |field: &FieldName| fields::is_governing(field);
-		let fits = if governs {
-			operations.iter().all(|operation| match operation {
-				Operation::Assert { statement, .. } => {
-					governing(&statement.field) || fields::is_later_governing(&statement.field)
-				}
-				Operation::Retract { .. } => true,
-				_ => false,
-			})
-		} else if draft.restores.is_empty() {
-			!operations.iter().any(|operation| {
-				matches!(operation, Operation::Assert { statement, .. } if governing(&statement.field))
-			})
-		} else {
-			operations.is_empty()
-		};
+		let fits = fits(governs, &draft);
 		for device in revokes {
 			self.revoking[device].insert(parcel.id());
 		}
@@ -1648,7 +1809,7 @@ impl Run {
 		let now = || at;
 		let mut syncing = Syncing::new(&mut self.infected, &now);
 		for parcel in newly_taken {
-			let _ = syncing.receive_change(space, &honest_key, parcel);
+			let _ = syncing.receive_change(space, &Peer::Replica(honest_key), parcel);
 		}
 		drop(syncing);
 		for id in untaken {
@@ -1712,6 +1873,25 @@ impl Run {
 			}
 			_ => self.forge(),
 		}
+		if step == STEPS / 4 {
+			self.infected_cleans_up();
+		}
+		if step == STEPS / 3 {
+			self.revocations_cross();
+		}
+		// Now and then, files, the mailbox and time, drawn apart, so that the steps above
+		// come as often as they did before.
+		match self.draw(100) {
+			0..4 => self.add_file(),
+			4..12 => self.infected_mailbox(),
+			12..16 => {
+				let device = self.draw(self.honest.len());
+				self.mailbox_sync(device);
+			}
+			16..19 => self.mailbox_round(),
+			19..23 => self.time_passes(),
+			_ => {}
+		}
 	}
 
 	/// The end of a run: an honest device revokes the infected one, if none did, and the
@@ -1725,6 +1905,8 @@ impl Run {
 			self.honest_sync(0, 1);
 			self.honest_sync(1, 0);
 		}
+		// And through the mailbox, where the revoked device is taken off the owners and lists.
+		self.mailbox_round();
 		if let Some((by, knowing)) = self
 			.revocation
 			.as_ref()
@@ -1776,7 +1958,960 @@ impl Run {
 			.map(|device| &device.library)
 			.chain([&self.infected])
 			.map(|library| library.library_directory().expect("a library").to_owned())
+			.chain([self.mail.relay.store.folder().to_owned()])
 			.collect()
+	}
+}
+
+impl Run {
+	// The mailbox.
+
+	/// A caller of the person's mailbox, as the simulation reads what the relay holds there.
+	fn reader(&self) -> Caller {
+		Caller {
+			mailbox: self.mail.mailbox,
+			key: self.keys[0].short(),
+			endpoint: [0; 32],
+		}
+	}
+
+	/// The person's mailbox's state, as the relay holds it.
+	fn mailbox_state(&self) -> MailboxState {
+		let mut store = self.mail.relay.store.clone();
+		let access = Access {
+			owner: true,
+			logs: vec![self.personal()],
+		};
+		store
+			.state(&self.reader(), &access)
+			.expect("reads the state")
+	}
+
+	/// The changes that the person's mailbox lists whole in the personal space's log.
+	fn whole_at_mailbox(&self) -> BTreeSet<ChangeId> {
+		let mut store = self.mail.relay.store.clone();
+		store
+			.holdings(&self.reader(), self.personal())
+			.expect("lists")
+			.into_iter()
+			.filter_map(|holding| match holding {
+				Holding::Change {
+					id, complete: true, ..
+				} => Some(id),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Whether an honest device may use the personal space's log at the person's mailbox.
+	fn may_use_mailbox(&self, device: usize) -> bool {
+		let mut store = self.mail.relay.store.clone();
+		let caller = Caller {
+			key: self.keys[device].short(),
+			..self.reader()
+		};
+		store
+			.access(&caller)
+			.expect("reads")
+			.is_some_and(|access| access.logs.contains(&self.personal()))
+	}
+
+	/// The changes of the honest devices' that one holds whole and counts, and another that may
+	/// use the mailbox lacks whole, and does not purge by a purge that it counts: what the
+	/// mailbox must not destroy by the infected device's orders.
+	fn needed(&mut self) -> BTreeSet<ChangeId> {
+		let personal = self.personal();
+		let honest: BTreeSet<KeyId> = self.keys[..2].iter().map(VerifyingKey::id).collect();
+		let mut whole = Vec::new();
+		let mut aside = Vec::new();
+		for device in 0..self.honest.len() {
+			let library = &mut self.honest[device].library;
+			let now = || 0;
+			let syncing = Syncing::new(library, &now);
+			let held: BTreeSet<ChangeId> = syncing
+				.holdings(personal)
+				.expect("lists")
+				.into_iter()
+				.filter_map(|holding| match holding {
+					Holding::Change {
+						id, complete: true, ..
+					} => syncing
+						.parcel(personal, id)
+						.expect("reads")
+						.filter(|parcel| honest.contains(&parcel.change.author()))
+						.map(|_| id),
+					_ => None,
+				})
+				.collect();
+			drop(syncing);
+			whole.push(held);
+			aside.push(self.set_aside(device));
+		}
+		let mut needed = BTreeSet::new();
+		let blobs: Vec<BTreeSet<Hash>> = (0..self.honest.len())
+			.map(|device| {
+				let library = &mut self.honest[device].library;
+				let sealed = sealed_blobs_of(library);
+				let now = || 0;
+				let syncing = Syncing::new(library, &now);
+				sealed
+					.into_iter()
+					.filter(|sealed| syncing.blob(personal, sealed).expect("reads").is_some())
+					.collect()
+			})
+			.collect();
+		for (a, b) in [(0, 1), (1, 0)] {
+			if self.may_use_mailbox(b) {
+				self.mail
+					.needed_blobs
+					.extend(blobs[a].difference(&blobs[b]).copied());
+			}
+		}
+		for (a, b) in [(0, 1), (1, 0)] {
+			if !self.may_use_mailbox(b) {
+				continue;
+			}
+			let held_b = self.held(b);
+			let purged_on_b: BTreeSet<ChangeId> = self
+				.forged
+				.iter()
+				.filter(|forged| {
+					let id = forged.parcel.id();
+					forged.shape == Shape::Purge && held_b.contains(&id) && !aside[b].contains(&id)
+				})
+				.flat_map(|forged| forged.parcel.change.purges().changes.iter().copied())
+				.collect();
+			needed.extend(whole[a].iter().copied().filter(|id| {
+				!aside[a].contains(id) && !whole[b].contains(id) && !purged_on_b.contains(id)
+			}));
+		}
+		needed
+	}
+
+	/// The relay's clock reaches `at`, and the relay does what time brings: no order of the
+	/// infected device's that an honest device read in time destroys what another needs.
+	fn relay_tick(&mut self, at: u64) {
+		let orders = self
+			.mail
+			.relay
+			.store
+			.orders_of(self.mail.mailbox)
+			.expect("reads the orders");
+		let due: Vec<&OrderState> = orders
+			.iter()
+			.filter(|open| open.due.is_some_and(|due| due <= at))
+			.collect();
+		if due.is_empty() {
+			self.mail.relay.tick(at);
+			return;
+		}
+		let infected: Vec<(u64, Order, usize)> = due
+			.iter()
+			.filter(|open| self.mail.orders.contains_key(&open.number))
+			.map(|open| {
+				(
+					open.number,
+					open.order.clone(),
+					self.mail.seen.get(&open.number).copied().unwrap_or(0),
+				)
+			})
+			.collect();
+		let read_in_time = infected.iter().all(|(_, _, seen)| *seen >= 2);
+		self.mail.needed_blobs.clear();
+		let needed = if !infected.is_empty() && read_in_time {
+			self.needed()
+		} else {
+			BTreeSet::new()
+		};
+		let before = self.whole_at_mailbox();
+		let personal = self.personal();
+		let blobs_at_mailbox = |run: &Self| -> BTreeSet<Hash> {
+			run.mail
+				.needed_blobs
+				.iter()
+				.copied()
+				.filter(|sealed| {
+					run.mail
+						.relay
+						.store
+						.blob(run.mail.mailbox, personal, sealed)
+						.expect("reads")
+						.is_some()
+				})
+				.collect()
+		};
+		let blobs_before = blobs_at_mailbox(self);
+		let ticked = self.mail.relay.tick(at);
+		let after = self.whole_at_mailbox();
+		let blobs_after = blobs_at_mailbox(self);
+		self.log.push(format!(
+			"the relay carries out {} of the orders due: {:?}",
+			ticked.orders,
+			due.iter()
+				.map(|open| (open.number, &open.order))
+				.collect::<Vec<_>>()
+		));
+		if infected.is_empty() {
+			return;
+		}
+		self.saw("the mailbox carried out an order of the infected device");
+		if !read_in_time {
+			self.saw("an order of the infected device fell due unread");
+			return;
+		}
+		let lost: Vec<&ChangeId> = needed
+			.iter()
+			.filter(|id| before.contains(id) && !after.contains(id))
+			.collect();
+		check!(
+			self,
+			lost.is_empty(),
+			"the mailbox destroyed what an honest device needs, by the infected device's orders \
+			 {infected:?}: {lost:?}"
+		);
+		let gone: Vec<&Hash> = blobs_before.difference(&blobs_after).collect();
+		check!(
+			self,
+			gone.is_empty(),
+			"the mailbox destroyed blobs that an honest device needs, by the infected device's \
+			 orders {infected:?}: {gone:?}"
+		);
+	}
+
+	/// Time passes, an hour to ten days. Before an order of the infected device's falls due,
+	/// each honest device syncs with the mailbox twice: the first sync brings what the order
+	/// names, and the second judges it with what it holds then, as a device judges an order
+	/// with what it held before the sync (Known limits, Relays).
+	fn time_passes(&mut self) {
+		// Longer while an order of the infected device's waits, so that it falls due.
+		let waiting = self.mail.orders.keys().any(|number| {
+			self.mail
+				.relay
+				.store
+				.orders_of(self.mail.mailbox)
+				.expect("reads the orders")
+				.iter()
+				.any(|open| open.number == *number && open.due.is_some())
+		});
+		let hours = if waiting && self.draw(2) == 0 {
+			[72, 240][self.draw(2)]
+		} else {
+			[1, 6, 24, 72, 240][self.draw(5)]
+		};
+		self.time_passes_by(hours);
+	}
+
+	/// `hours` pass, as [`Run::time_passes`] says.
+	fn time_passes_by(&mut self, hours: u64) {
+		let target = self.at + hours * 3_600_000;
+		let due = |run: &Self| {
+			run.mail
+				.relay
+				.store
+				.orders_of(run.mail.mailbox)
+				.expect("reads the orders")
+				.iter()
+				.any(|open| {
+					run.mail.orders.contains_key(&open.number)
+						&& open.due.is_some_and(|due| due <= target)
+				})
+		};
+		if due(self) {
+			for _ in 0..2 {
+				for device in 0..self.honest.len() {
+					self.mailbox_sync(device);
+				}
+			}
+		}
+		self.log.push(format!("{hours} hours pass"));
+		self.at = target;
+		self.relay_tick(target);
+		self.saw("time passed");
+	}
+
+	/// An honest device syncs with the mailboxes that it uses, as `nib sync` does; returns
+	/// whether it synced with the person's.
+	fn mailbox_sync(&mut self, device: usize) -> bool {
+		let at = self.tick();
+		self.relay_tick(at);
+		let name = self.honest[device].name;
+		let endpoint = self.honest[device].library.endpoint();
+		let connector =
+			InProcess::new(self.mail.relay.endpoint(), &self.mail.relay.store, endpoint);
+		let library = &mut self.honest[device].library;
+		let records = library
+			.sync_records(TestRng::new(&format!("the {name}'s records at {at}")))
+			.expect("opens its records");
+		let mut rng = TestRng::new(&format!("the {name}'s mailbox sync at {at}"));
+		let synced = sync_with_mailboxes(library, &connector, Some(&records), &|| at, &mut rng);
+		drop(records);
+		drop(connector.answered());
+		let synced = match synced {
+			Ok(synced) => synced,
+			Err(error) => self.fail(&format!(
+				"the {name} failed to sync with mailboxes: {error}"
+			)),
+		};
+		self.log.push(format!(
+			"the {name} syncs with its mailboxes: {:?}",
+			synced
+				.iter()
+				.map(|with| (with.mailbox.mailbox, with.counts(), &with.upkeep))
+				.collect::<Vec<_>>()
+		));
+		let Some(ours) = synced
+			.into_iter()
+			.find(|with| with.mailbox.mailbox == self.mail.mailbox)
+		else {
+			self.saw("an honest device used not the person's mailbox");
+			self.check_guarantees();
+			return false;
+		};
+		if let Err(error) = &ours.synced {
+			let explained = self.revoked_itself(device)
+				|| !self.may_use_mailbox(device)
+				|| self.counts_revoked(1 - device, self.records[device]);
+			check!(
+				self,
+				explained,
+				"the {name} failed to sync with the person's mailbox: {error}"
+			);
+			self.saw("an honest device's sync with the mailbox failed");
+			self.check_guarantees();
+			return false;
+		}
+		self.saw("an honest device synced through the mailbox");
+		for open in self
+			.mail
+			.relay
+			.store
+			.orders_of(self.mail.mailbox)
+			.expect("reads the orders")
+		{
+			if open.made <= at {
+				*self.mail.seen.entry(open.number).or_default() += 1;
+			}
+		}
+		if ours
+			.upkeep
+			.cancelled
+			.iter()
+			.chain(&ours.upkeep.objected)
+			.any(|number| self.mail.orders.contains_key(number))
+		{
+			self.saw("an honest device stopped an order of the infected device");
+		}
+		self.check_mailbox_upkeep(device, &ours);
+		self.check_hidden();
+		self.check_guarantees();
+		true
+	}
+
+	/// The mailbox lists to an honest device none of the items that an open order of bad
+	/// items names, as it hides them until the order is cancelled or carried out.
+	fn check_hidden(&mut self) {
+		let personal = self.personal();
+		let hidden: BTreeSet<[u8; 32]> = self
+			.mail
+			.relay
+			.store
+			.orders_of(self.mail.mailbox)
+			.expect("reads the orders")
+			.into_iter()
+			.filter_map(|open| match open.order {
+				Order::BadItems { log, items } if log == personal => Some(items),
+				_ => None,
+			})
+			.flatten()
+			.collect();
+		if hidden.is_empty() {
+			return;
+		}
+		let mut store = self.mail.relay.store.clone();
+		let listed: Vec<Holding> = store
+			.holdings(&self.reader(), personal)
+			.expect("lists")
+			.into_iter()
+			.filter(|holding| hidden.contains(&nibkeep_sync::item_id(holding)))
+			.collect();
+		check!(
+			self,
+			listed.is_empty(),
+			"the mailbox lists what an open order hides: {listed:?}"
+		);
+		self.saw("the mailbox hid what an open order names");
+	}
+
+	/// What an honest owner device's sync leaves at the mailbox: an AI agent's replica is
+	/// never an owner device, and once the device holds the revocation, the infected device's
+	/// key is neither an owner's nor on an access list, nor added to one, nor an adder, as the
+	/// last sets name them: it leaves once the wait has passed.
+	fn check_mailbox_upkeep(&mut self, device: usize, ours: &MailboxSyncedWith) {
+		if !ours.upkeep.owner {
+			return;
+		}
+		let state = self.mailbox_state();
+		let infected = self.keys[2].id();
+		let name = self.honest[device].name;
+		if self.infection == Infection::AiAgent {
+			check!(
+				self,
+				!state.owners.contains(&infected),
+				"after the {name}'s sync, the AI agent's replica is an owner device"
+			);
+		}
+		if !(self.revocation.is_some() && self.applies_revocation(device)) {
+			return;
+		}
+		check!(
+			self,
+			!state.owners.contains(&infected),
+			"after the {name}'s sync, the revoked infected device is still an owner device"
+		);
+		for log in &state.logs {
+			check!(
+				self,
+				!log.list.contains(&infected)
+					&& !log
+						.added
+						.iter()
+						.any(|added| added.key == infected || added.by == infected),
+				"after the {name}'s sync, the revoked infected device may still use {}: {log:?}",
+				log.log
+			);
+		}
+		self.saw("the revoked infected device was taken off the owners and lists");
+	}
+
+	/// The honest devices sync through the mailbox one after the other, twice, as devices
+	/// never online together do; then, if each synced and they count each other, they show
+	/// the same.
+	fn mailbox_round(&mut self) {
+		self.log
+			.push("the honest devices sync through the mailbox in turn".to_owned());
+		let mut all = true;
+		for device in [0, 1, 0, 1] {
+			all &= self.mailbox_sync(device);
+		}
+		if !all || !self.stand(0, 1) {
+			return;
+		}
+		let (mut left, mut right) = (view(&self.honest[0].library), view(&self.honest[1].library));
+		if left != right {
+			for device in [0, 1] {
+				all &= self.mailbox_sync(device);
+			}
+			(left, right) = (view(&self.honest[0].library), view(&self.honest[1].library));
+		}
+		if !all || !self.stand(0, 1) {
+			return;
+		}
+		if left != right {
+			// Each line that one shows alone, cut to where it differs from the other's line
+			// most like it, the one that shares the longest start with it.
+			let only = |these: &[String], those: &[String]| {
+				these
+					.iter()
+					.filter(|line| !those.contains(line))
+					.take(4)
+					.map(|line| {
+						let shared = |other: &&String| {
+							line.chars()
+								.zip(other.chars())
+								.take_while(|(a, b)| a == b)
+								.count()
+						};
+						match those.iter().max_by_key(shared) {
+							Some(like) => where_they_differ(line, like).0,
+							None => line.clone(),
+						}
+					})
+					.collect::<Vec<_>>()
+					.join("\n      ")
+			};
+			self.fail(&format!(
+				"after their syncs through the mailbox, the laptop and the phone show \
+				 differently: the laptop alone\n      {}\n    the phone alone\n      {}",
+				only(&left, &right),
+				only(&right, &left)
+			));
+		}
+		self.saw("honest devices converged through the mailbox");
+	}
+
+	/// The infected device's key of the space, for its mailbox moves.
+	fn infected_key_id(&self) -> KeyId {
+		self.keys[2].id()
+	}
+
+	/// A draw of the infected device's mailbox moves.
+	fn draw(&mut self, count: usize) -> usize {
+		let count = u64::try_from(count).expect("small");
+		usize::try_from(self.mailbox_moves.try_next_u64().expect("infallible") % count)
+			.expect("small")
+	}
+
+	/// What the infected device asks of a mailbox, as its key may: with what it knows to
+	/// name in its requests.
+	fn infected_request(&mut self, own: KeyId) -> Request {
+		// What it knows, to name in its requests.
+		let known = self.known(true);
+		let honest: Vec<ChangeId> = changes_of(&mut self.honest[0].library)
+			.into_iter()
+			.map(|(id, _, _)| id)
+			.collect();
+		let purges: Vec<ChangeId> = self
+			.forged
+			.iter()
+			.filter(|forged| forged.shape == Shape::Purge)
+			.map(|forged| forged.parcel.id())
+			.collect();
+		// Those that no honest device took, which the mailbox holds as it holds what replicas
+		// refuse: an order of bad items that names one is carried out.
+		let refused: Vec<(ChangeId, u64, u64)> = self
+			.forged
+			.iter()
+			.filter(|forged| !forged.taken)
+			.map(|forged| {
+				let id = forged.parcel.id();
+				(id, forged.parcel.change.timestamp().millis(), forged.depth)
+			})
+			.collect();
+		match self.draw(100) {
+			0..10 => Request::Wait(RELAY_WAIT),
+			10..50 => Request::Order(self.infected_order((&known, &honest, &purges, &refused))),
+			50..54 => Request::Cancel(self.draw(8) as u64 + 1),
+			54..57 => Request::Lift(self.draw(8) as u64 + 1),
+			57..60 => Request::Object(self.draw(8) as u64 + 1),
+			60..64 => Request::AddKey(if self.draw(2) == 0 {
+				own
+			} else {
+				self.rng.signing_key().id()
+			}),
+			64..70 => {
+				// Mostly the owners as they stand, with a key of its own making; now and then
+				// itself alone, which leaves the honest devices out.
+				let mut owners: Vec<KeyId> = if self.draw(8) == 0 {
+					Vec::new()
+				} else {
+					self.mailbox_state().owners
+				};
+				owners.push(own);
+				owners.push(self.rng.signing_key().id());
+				Request::Owners(owners)
+			}
+			70..74 => {
+				let mut list = vec![self.rng.signing_key().id()];
+				if self.draw(2) == 0 {
+					list.push(own);
+				}
+				Request::List(list)
+			}
+			74..78 => Request::Pass,
+			78..84 => Request::Fill,
+			_ => Request::None,
+		}
+	}
+
+	/// What the infected device does at a mailbox, over one connection, with whatever its
+	/// key may write there; then it syncs there what it holds and made up.
+	fn infected_mailbox(&mut self) {
+		self.infected_mailbox_asking(None);
+	}
+
+	/// Once a run, a quarter in: the infected device orders the person's mailbox to carry out
+	/// a purge that counts, of a note that it made and purged by the engine, which the
+	/// honest devices let stand; or else, as an AI agent's replica may not purge, to destroy
+	/// as bad items a change of its own that no honest device holds, which they cancel, as
+	/// NibKeep orders no bad items. Ten days pass, with the honest devices' syncs before, so
+	/// that the mailbox carries out what is left.
+	fn infected_cleans_up(&mut self) {
+		let log = self.personal();
+		let purged = self.infected_purges();
+		// It sends what it made first, so that the mailbox holds what it names.
+		self.infected_mailbox_asking(Some(Request::None));
+		let order = if let Some(change) = purged {
+			Order::Purge { log, change }
+		} else {
+			let Some(items) = self.bad_items() else {
+				return;
+			};
+			Order::BadItems { log, items }
+		};
+		self.infected_mailbox_asking(Some(Request::Order(order)));
+		self.time_passes_by(240);
+	}
+
+	/// The infected device makes a note and purges its title by the engine, if it may, and
+	/// returns the purge.
+	fn infected_purges(&mut self) -> Option<ChangeId> {
+		let personal = self.personal();
+		let now = self.tick();
+		let note = self
+			.infected
+			.create_entity(
+				personal,
+				&[NOTE],
+				vec![(title(), Value::Text("scratch".to_owned()))],
+				now,
+				&mut self.rng,
+			)
+			.ok()?;
+		let before: BTreeSet<ChangeId> = changes_of(&mut self.infected)
+			.into_iter()
+			.map(|(id, _, _)| id)
+			.collect();
+		let now = self.tick();
+		let purged = self
+			.infected
+			.purge(personal, note, &title(), None, now, &mut self.rng);
+		self.log.push(format!(
+			"the infected device makes a note and purges its title: {:?}",
+			purged.as_ref().map(|_| ())
+		));
+		purged.ok()?;
+		changes_of(&mut self.infected)
+			.into_iter()
+			.map(|(id, _, _)| id)
+			.find(|id| !before.contains(id))
+	}
+
+	/// An order of the infected device's, of what it knows, what the laptop holds, its
+	/// purges, and what no honest device took, which the mailbox holds as it holds what
+	/// replicas refuse.
+	fn infected_order(
+		&mut self,
+		(known, honest, purges, refused): (&[Known], &[ChangeId], &[ChangeId], &[Known]),
+	) -> Order {
+		let personal = self.personal();
+		match self.draw(8) {
+			0 | 1 if !purges.is_empty() => Order::Purge {
+				log: personal,
+				change: purges[self.draw(purges.len())],
+			},
+			0 => Order::Purge {
+				log: personal,
+				change: known[self.draw(known.len())].0,
+			},
+			2..5 => {
+				let (id, millis, depth) = if !refused.is_empty() && self.draw(3) > 0 {
+					refused[self.draw(refused.len())]
+				} else if honest.is_empty() || self.draw(2) == 0 {
+					known[self.draw(known.len())]
+				} else {
+					let id = honest[self.draw(honest.len())];
+					known
+						.iter()
+						.copied()
+						.find(|(known, _, _)| *known == id)
+						.unwrap_or(known[0])
+				};
+				let mut items: Vec<[u8; 32]> = [true, false]
+					.into_iter()
+					.map(|complete| {
+						nibkeep_sync::item_id(&Holding::Change {
+							id,
+							millis,
+							depth,
+							complete,
+						})
+					})
+					.collect();
+				items.sort_unstable();
+				Order::BadItems {
+					log: personal,
+					items,
+				}
+			}
+			5 => {
+				let mut blobs = sealed_blobs_of(&mut self.infected);
+				if blobs.is_empty() {
+					blobs.push(Hash::of(&self.rng.bytes::<32>()));
+				}
+				Order::Release {
+					log: personal,
+					blobs,
+				}
+			}
+			6 => Order::RemoveLog { log: personal },
+			_ => Order::Close,
+		}
+	}
+
+	/// The items that name a change of the infected device's own that the mailbox holds and
+	/// no honest device does, if there is one.
+	fn bad_items(&mut self) -> Option<Vec<[u8; 32]>> {
+		let mut held = BTreeSet::new();
+		for device in 0..self.honest.len() {
+			held.extend(self.held(device));
+		}
+		let refused: BTreeSet<ChangeId> = self
+			.forged
+			.iter()
+			.map(|forged| forged.parcel.id())
+			.filter(|id| !held.contains(id))
+			.collect();
+		let mut store = self.mail.relay.store.clone();
+		let (id, millis, depth) = store
+			.holdings(&self.reader(), self.personal())
+			.expect("lists")
+			.into_iter()
+			.find_map(|holding| match holding {
+				Holding::Change {
+					id, millis, depth, ..
+				} if refused.contains(&id) => Some((id, millis, depth)),
+				_ => None,
+			})?;
+		let mut items: Vec<[u8; 32]> = [true, false]
+			.into_iter()
+			.map(|complete| {
+				nibkeep_sync::item_id(&Holding::Change {
+					id,
+					millis,
+					depth,
+					complete,
+				})
+			})
+			.collect();
+		items.sort_unstable();
+		Some(items)
+	}
+
+	/// What the infected device does at a mailbox, as [`Run::infected_mailbox`] says: at the
+	/// person's, asking for `asked`, if given.
+	fn infected_mailbox_asking(&mut self, asked: Option<Request>) {
+		let at = self.tick();
+		self.relay_tick(at);
+		let personal = self.personal();
+		let own = self.infected_key_id();
+		let rogue = asked.is_none() && (!self.mail.rogue_open || self.draw(10) == 0);
+		let mailbox = if rogue {
+			self.mail.rogue
+		} else {
+			self.mail.mailbox
+		};
+		let token = (rogue && !self.mail.rogue_open)
+			.then(|| self.mail.relay.token(self.mail.rogue, STORAGE));
+		let request = match asked {
+			_ if token.is_some() => Request::None,
+			Some(asked) => asked,
+			None => self.infected_request(own),
+		};
+		if matches!(request, Request::Fill) {
+			let known = self.known(true);
+			self.fill_uploads(&known);
+		}
+		self.log.push(format!(
+			"the infected device connects to {} mailbox at {at}: {request:?}",
+			if rogue { "its own" } else { "the person's" }
+		));
+		let first = self
+			.mailbox_state()
+			.logs
+			.iter()
+			.find(|log| log.log == personal)
+			.map(|log| log.first);
+		// It sends its revocations of honest devices without their payloads, so that a
+		// revoked device learns of its revocation as it did without the mailbox, from the
+		// infected device itself, and may revoke it meanwhile.
+		let withheld: BTreeSet<ChangeId> = self.revoking.iter().flatten().copied().collect();
+		let Self {
+			infected,
+			forged,
+			mail,
+			..
+		} = self;
+		let connector = InProcess::new(
+			mail.relay.endpoint(),
+			&mail.relay.store,
+			infected.endpoint(),
+		);
+		let mut pipe: Pipe = connector
+			.reach_mailbox(mail.relay.endpoint(), &AT.parse().expect("an address"))
+			.expect("reaches the relay");
+		let now = || at;
+		let mut holder = Infected {
+			syncing: Syncing::new(infected, &now),
+			space: personal,
+			forged,
+			withholding: &withheld,
+		};
+		let session = match &token {
+			Some(token) => MailboxSession::open(&mut pipe, &holder, token),
+			None => MailboxSession::hello(&mut pipe, &holder, mailbox),
+		};
+		let outcome = session.and_then(|mut session| {
+			if token.is_some() {
+				session.set_owners(vec![own])?;
+			}
+			let made = ask(&mut session, &request, personal, first)?;
+			let mut keeps = |_: SpaceId, _: &Hash, size: u64| size <= DEFAULT_KEPT;
+			let synced = session.sync(&mut holder, vec![personal], &mut keeps)?;
+			Ok((made, synced))
+		});
+		drop(holder);
+		drop(pipe);
+		drop(connector.answered());
+		match outcome {
+			Ok((made, synced)) => {
+				if token.is_some() {
+					self.mail.rogue_open = true;
+					self.saw("the infected device opened a mailbox of its own");
+				}
+				self.asked(made, &request, rogue);
+				self.check_hidden();
+				self.log.push(format!(
+					"the infected device synced with the mailbox: {:?}",
+					synced
+						.logs
+						.iter()
+						.map(|log| (log.sent.changes, log.received.changes))
+						.collect::<Vec<_>>()
+				));
+			}
+			Err(error) => {
+				self.log
+					.push(format!("the mailbox refused the infected device: {error}"));
+				self.saw("the mailbox refused the infected device");
+			}
+		}
+		self.check_guarantees();
+	}
+
+	/// Notes what the infected device's request at a mailbox came to, its own if `rogue`.
+	fn asked(&mut self, made: Option<u64>, request: &Request, rogue: bool) {
+		if let (Some(number), Request::Order(order)) = (made, request) {
+			self.mail.orders.insert(number, order.clone());
+			self.saw("the infected device made an order");
+		}
+		match request {
+			Request::Wait(_) => self.saw("the infected device shortened the wait"),
+			Request::AddKey(_) => self.saw("the infected device added a key"),
+			Request::Owners(owners) if !rogue && !owners.contains(&self.keys[0].id()) => {
+				self.saw("the infected device left the honest devices out");
+			}
+			_ => {}
+		}
+	}
+
+	/// The infected device makes up changes whose payloads fill what it may upload to the
+	/// mailbox today, sealed with a key of its own, which nobody can open.
+	fn fill_uploads(&mut self, known: &[(ChangeId, u64, u64)]) {
+		let (signing, keys) = replica_keys(
+			self.infected.library_directory().expect("a library"),
+			&Unlocker::Passphrase("battery staple"),
+			self.personal(),
+		);
+		let keys = SpaceKeys::new(keys.newest().0 + 1, Key::generate(&mut self.rng));
+		let (parent, millis, depth) = *known.last().expect("a change");
+		let filler = "x".repeat(FILLER);
+		let count = usize::try_from(UPLOAD).expect("small") / FILLER + 2;
+		for n in 0..count {
+			let statement = Statement::new(
+				self.rng.statement_id(),
+				self.rng.entity_id(),
+				title(),
+				Value::Text(filler.clone()),
+			);
+			let draft = Draft::new(
+				[parent],
+				Timestamp::new(millis.max(self.at) + 1 + n as u64, 0),
+				Payload::from(vec![Operation::assert(statement)]),
+			);
+			let parcel = Change::create(
+				self.personal(),
+				&keys,
+				&signing.signing,
+				&draft,
+				&mut self.rng,
+			);
+			self.forged.push(Forged {
+				parcel,
+				depth: depth + 1,
+				shape: Shape::Ordinary,
+				taken: false,
+				whole: false,
+				beyond_an_agent: false,
+				epoch: keys.newest().0,
+			});
+		}
+		self.saw("the infected device filled its uploads");
+	}
+
+	/// A mailbox's record that the infected device states: of its own mailbox, of a third one
+	/// on a relay that nobody runs, of the person's with another size, or text of no record.
+	fn some_mailbox_record(&mut self) -> String {
+		let person = self.infected.user_id();
+		let record = |relay: [u8; 32], mailbox: MailboxId, kept: u64| {
+			MailboxRecord {
+				relay,
+				at: AT.parse().expect("an address"),
+				mailbox,
+				owner: person,
+				kept,
+			}
+			.to_string()
+		};
+		match self.draw(4) {
+			0 => record(self.mail.relay.endpoint(), self.mail.rogue, DEFAULT_KEPT),
+			1 => record(
+				self.rng.bytes(),
+				MailboxId::from_random_bytes(self.rng.bytes()),
+				0,
+			),
+			2 => record(self.mail.relay.endpoint(), self.mail.mailbox, u64::MAX),
+			_ => self.word(),
+		}
+	}
+}
+
+/// What the infected device asks of a mailbox, besides syncing.
+#[derive(Debug)]
+enum Request {
+	None,
+	Wait(u32),
+	Order(Order),
+	Cancel(u64),
+	Lift(u64),
+	Object(u64),
+	AddKey(KeyId),
+	Owners(Vec<KeyId>),
+	List(Vec<KeyId>),
+	Pass,
+	Fill,
+}
+
+/// The laptop opens the person's mailbox on a relay of the run's, which names it in the
+/// personal space, and sets its wait to a week.
+fn open_the_mailbox(name: &str, laptop: &mut Library, rng: &mut TestRng) -> Mail {
+	let folder =
+		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, relay"));
+	let at = now() + 110_000;
+	let relay = Relay::open(&folder, settings(RELAY_WAIT, UPLOAD), at, rng.bytes());
+	let mailbox = MailboxId::from_random_bytes(rng.bytes());
+	let rogue = MailboxId::from_random_bytes(rng.bytes());
+	let link = relay.link(relay.token(mailbox, STORAGE));
+	let connector = InProcess::new(relay.endpoint(), &relay.store, laptop.endpoint());
+	open_mailbox(laptop, &connector, &link, DEFAULT_KEPT, &|| at, rng).expect("opens the mailbox");
+	let used = laptop
+		.mailboxes_in_use()
+		.expect("reads")
+		.into_iter()
+		.find(|used| used.mailbox == mailbox)
+		.expect("uses it");
+	ask_mailbox(laptop, &connector, &used, &MailboxAsk::Wait(WAIT), &|| at).expect("sets the wait");
+	drop(connector.answered());
+	let personal = laptop.personal_space();
+	let entity = laptop.named_mailboxes(personal).expect("reads")[0].entity;
+	Mail {
+		relay,
+		mailbox,
+		entity,
+		rogue,
+		rogue_open: false,
+		orders: BTreeMap::new(),
+		seen: BTreeMap::new(),
+		needed_blobs: BTreeSet::new(),
 	}
 }
 
@@ -1844,6 +2979,109 @@ fn changes_of(library: &mut Library) -> Vec<(ChangeId, u64, u64)> {
 			_ => None,
 		})
 		.collect()
+}
+
+/// The sealed hashes of the blobs whose keys a library holds in its personal space, sorted.
+fn sealed_blobs_of(library: &mut Library) -> Vec<Hash> {
+	let personal = library.personal_space();
+	let now = || 0;
+	let sealed: BTreeSet<Hash> = Syncing::new(library, &now)
+		.holdings(personal)
+		.expect("lists")
+		.into_iter()
+		.filter_map(|holding| match holding {
+			Holding::BlobKey { sealed, .. } => Some(sealed),
+			_ => None,
+		})
+		.collect();
+	sealed.into_iter().collect()
+}
+
+/// Whether a change's payload fits its kind, as the log reads it: a change that restores
+/// holds nothing else, an ordinary one no statement that governs, and a governing one
+/// nothing else.
+fn fits(governs: bool, draft: &Draft) -> bool {
+	let operations = &draft.payload.operations;
+	if governs {
+		operations.iter().all(|operation| match operation {
+			Operation::Assert { statement, .. } => {
+				fields::is_stated_governing(&statement.field)
+					|| fields::is_later_governing(&statement.field)
+			}
+			Operation::Retract { .. } => true,
+			_ => false,
+		})
+	} else if draft.restores.is_empty() {
+		!operations.iter().any(|operation| {
+			matches!(operation, Operation::Assert { statement, .. } if fields::is_governing(&statement.field))
+		})
+	} else {
+		operations.is_empty()
+	}
+}
+
+/// Asks the mailbox for what the infected device asks of it; returns the number of the order
+/// it made, if any.
+fn ask<T: nibkeep_sync::Transport>(
+	session: &mut MailboxSession<'_, T>,
+	request: &Request,
+	personal: SpaceId,
+	first: Option<ChangeId>,
+) -> Result<Option<u64>, nibkeep_node::SyncError> {
+	Ok(match request {
+		Request::None | Request::Fill => None,
+		Request::Wait(days) => {
+			session.set_wait(*days)?;
+			None
+		}
+		Request::Order(order) => session.order(order.clone())?,
+		Request::Cancel(number) => {
+			session.cancel(*number)?;
+			None
+		}
+		Request::Lift(number) => {
+			session.lift(*number)?;
+			None
+		}
+		Request::Object(number) => {
+			session.object(*number)?;
+			None
+		}
+		Request::AddKey(key) => {
+			session.add_key(personal, *key)?;
+			None
+		}
+		Request::Owners(owners) => {
+			session.set_owners(owners.clone())?;
+			None
+		}
+		Request::List(list) => {
+			if let Some(first) = first {
+				session.set_log(personal, first, list.clone())?;
+			}
+			None
+		}
+		Request::Pass => {
+			session.guest_pass()?;
+			None
+		}
+	})
+}
+
+/// What a change purges, as the log says it.
+fn purging(parcel: &Parcel) -> String {
+	let purged: Vec<String> = parcel
+		.change
+		.purges()
+		.changes
+		.iter()
+		.map(ToString::to_string)
+		.collect();
+	if purged.is_empty() {
+		String::new()
+	} else {
+		format!(", purging {}", purged.join(", "))
+	}
 }
 
 /// The ordinary changes, those that a purge may name, of those a library holds.
@@ -1988,7 +3226,7 @@ impl Holder for Infected<'_> {
 		Ok(holdings)
 	}
 
-	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
+	fn sends(&self, space: SpaceId, peer: &Peer, holding: &Holding) -> Result<bool, NodeError> {
 		if let Holding::Change { id, .. } = holding
 			&& self.forged.iter().any(|forged| forged.parcel.id() == *id)
 		{
@@ -2000,14 +3238,14 @@ impl Holder for Infected<'_> {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
 		self.syncing.wanted_blobs(space, peer, asked, most)
 	}
 
-	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
+	fn sends_blobs(&self, space: SpaceId, peer: &Peer) -> Result<bool, NodeError> {
 		self.syncing.sends_blobs(space, peer)
 	}
 
@@ -2058,7 +3296,7 @@ impl Holder for Infected<'_> {
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
-		peer: &ShortKey,
+		peer: &Peer,
 		parcel: Parcel,
 	) -> Result<bool, NodeError> {
 		self.syncing.receive_change(space, peer, parcel)

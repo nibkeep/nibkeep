@@ -12,6 +12,7 @@ mod error;
 mod info;
 mod library;
 mod link;
+mod mailboxes;
 mod network;
 mod place;
 pub mod plugins;
@@ -64,6 +65,9 @@ pub use library::import::Imported;
 pub use library::languages::{LanguageSettings, LanguagesFor};
 pub use library::links::{Linking, Links};
 pub use library::listing::Listing;
+pub use library::mailboxes::{
+	DEFAULT_KEPT, MOST_MAILBOXES, MailboxRecord, MailboxUse, NamedMailbox, NotARecord, UsedMailbox,
+};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
@@ -100,7 +104,11 @@ pub use library::waiting::{
 pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
-pub use link::{Link, LinkKind, NotALink, keep_link_relay};
+pub use link::{Link, LinkKind, NotALink, give_guest_pass, keep_link_relay, link_with_guest};
+pub use mailboxes::{
+	MailboxAsk, MailboxConnector, MailboxSyncedWith, MailboxUpkeep, ask_mailbox, guest_pass_for,
+	mailbox_state, open_mailbox, present_guest_pass, sync_with_mailbox, sync_with_mailboxes,
+};
 pub use network::{
 	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
 	RemovalPass, Showing, SyncedWith, Waiting, WrongTry, answer, answer_connection,
@@ -112,6 +120,7 @@ pub use nibkeep_crypto::PassphraseParams;
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
 pub use nibkeep_log::list::Member;
+pub use nibkeep_sync::mailbox;
 pub use place::{
 	Drive, Whereabouts, declare_drive, declare_free_space, declare_phone, declare_phone_with_disk,
 	disk_name, serial_disk_name,
@@ -120,8 +129,8 @@ pub use recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
 #[doc(hidden)]
 pub use rename::before_placing_at;
 pub use role::{
-	BackedUp, Borrowed, FoundBackup, Held, HolderRecord, Holding, Records, ReplicaRecord, Role,
-	borrow_network, hold, tried,
+	BackedUp, Borrowed, FoundBackup, Held, HolderRecord, Holding, MailboxSyncRecord, Records,
+	ReplicaRecord, Role, borrow_network, hold, tried,
 };
 
 /// The service under which the platform's keystore holds the keys of libraries: the same

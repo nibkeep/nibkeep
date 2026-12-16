@@ -239,6 +239,11 @@ opt-level = 3
 [profile.dev.package.ctutils]
 opt-level = 3
 
+# Checking an Ed25519 signature takes some 6 ms in a debug build: optimized, a relay's test
+# fills a log with 10,000 waiting changes, each checked, in seconds.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 # Decoding a photo for its thumbnail takes seconds in a debug build: optimized, a debug build
 # of nib makes thumbnails as fast as a release build, so that tests and the end-to-end tests
 # add photos quickly.

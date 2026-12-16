@@ -13,7 +13,9 @@ use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519Signature, Key, ShortKey, SigningKey, seal_blob};
 use nibkeep_log::{ChangeId, Log, Parcel, Received, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly;
-use nibkeep_sync::{Challenge, Holder, Holding, SyncError, Synced, Transport, TransportError};
+use nibkeep_sync::{
+	Challenge, Holder, Holding, Peer, SyncError, Synced, Transport, TransportError,
+};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Clock;
 
@@ -210,7 +212,7 @@ impl Holder for Replica {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		_: &ShortKey,
+		_: &Peer,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, Infallible> {
@@ -222,8 +224,10 @@ impl Holder for Replica {
 		Ok(wanted)
 	}
 
-	fn sends_blobs(&self, _: SpaceId, peer: &ShortKey) -> Result<bool, Infallible> {
-		Ok(!self.no_blobs_to.contains(peer.id().as_bytes()))
+	fn sends_blobs(&self, _: SpaceId, peer: &Peer) -> Result<bool, Infallible> {
+		Ok(peer
+			.replica()
+			.is_none_or(|peer| !self.no_blobs_to.contains(peer.id().as_bytes())))
 	}
 
 	fn challenges(&mut self, _: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, Infallible> {
@@ -283,12 +287,7 @@ impl Holder for Replica {
 		}))
 	}
 
-	fn receive_change(
-		&mut self,
-		_: SpaceId,
-		_: &ShortKey,
-		parcel: Parcel,
-	) -> Result<bool, Infallible> {
+	fn receive_change(&mut self, _: SpaceId, _: &Peer, parcel: Parcel) -> Result<bool, Infallible> {
 		self.received();
 		// What the log rejects is dropped, as a replica does.
 		Ok(matches!(
@@ -442,6 +441,14 @@ impl Pipe {
 	/// before it waits for it, as over a network: every third, on a watched end.
 	const fn late(&self) -> bool {
 		self.watched.is_some() && self.received % 3 == 2
+	}
+
+	/// Watches this end: how many times it waits for a message, or sends one, while its
+	/// side's holder holds what it received unsaved, as `unsaved` counts it.
+	pub(crate) fn watch(&mut self, unsaved: &Arc<AtomicUsize>) -> Arc<AtomicUsize> {
+		let noted = Arc::new(AtomicUsize::new(0));
+		self.watched = Some((unsaved.clone(), noted.clone()));
+		noted
 	}
 
 	/// Notes a wait or a send while its side's holder holds what it received unsaved.

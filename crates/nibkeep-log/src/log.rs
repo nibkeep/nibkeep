@@ -716,9 +716,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// Whether an operation governs the space ([`Kind::Governing`]): sets a field that
-	/// governs it, or retracts or replaces a statement of such a field that the state holds.
-	/// A change that governs the space holds nothing else: no retraction of secret
-	/// statements, as no statement that governs is secret.
+	/// governs it, or one that a later version added and states in governing changes
+	/// ([`fields::is_stated_governing`]), or retracts or replaces a statement of such a field
+	/// that the state holds. A change that governs the space holds nothing else: no
+	/// retraction of secret statements, as no statement that governs is secret.
 	///
 	/// # Errors
 	///
@@ -729,14 +730,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Operation::RetractSecret { .. } => return Ok(false),
 			_ => None,
 		};
-		if asserted.is_some_and(fields::is_governing) {
+		if asserted.is_some_and(fields::is_stated_governing) {
 			return Ok(true);
 		}
 		for &id in operation.superseded().into_iter().flatten() {
 			if self
 				.state
 				.statement(id)?
-				.is_some_and(|statement| fields::is_governing(&statement.field))
+				.is_some_and(|statement| fields::is_stated_governing(&statement.field))
 			{
 				return Ok(true);
 			}
