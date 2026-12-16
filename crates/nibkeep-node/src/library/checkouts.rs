@@ -348,6 +348,30 @@ impl Library {
 		Ok(path)
 	}
 
+	/// Whether this device holds the current content of a file of a space, so that
+	/// [`Library::view_copy`] writes it without fetching it: a sealed copy in the replica's
+	/// store, or the file where it was found on this device, while a file is there. A file
+	/// without content, a secret one and a deleted one have none here. Cheap enough to ask
+	/// of every file that a folder shows.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library has no such space, or the space cannot be read.
+	pub fn content_here(&self, space: SpaceId, file: EntityId) -> Result<bool, NodeError> {
+		let content = match self.content_to_view(space, file) {
+			Ok((_, _, content)) => content,
+			Err(NodeError::NoContent(_) | NodeError::SecretFile(_)) => return Ok(false),
+			Err(error) => return Err(error),
+		};
+		if self.space(space)?.stored.holds_ordinary_blob(&content) {
+			return Ok(true);
+		}
+		Ok(self
+			.originals_here(space, &content)?
+			.iter()
+			.any(|original| original.is_file()))
+	}
+
 	/// The file of a space to view, as the entity it is now, its name, and its current
 	/// content: any file but a secret one, a tree's too.
 	fn content_to_view(
