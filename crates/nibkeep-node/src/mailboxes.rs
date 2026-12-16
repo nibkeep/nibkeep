@@ -3,8 +3,10 @@
 //! ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes),
 //! [Mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md)): a sync with
 //! each mailbox that the replica uses, in which an owner device keeps the mailbox in step and
-//! other replicas object to the orders that they do not agree with; opening a mailbox with a
-//! link; what its person asks of it; and the guest passes that links carry.
+//! other replicas object to the orders that they do not agree with, and which only takes from a
+//! mailbox whose plan ended; opening a mailbox with a link, and renewing its plan with
+//! another; moving its records to another relay; what its person asks of it; and the guest
+//! passes that links carry.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +63,31 @@ pub struct MailboxSyncedWith {
 	/// The copies of checkouts on this device that it deleted, as it brought purges of their
 	/// content.
 	pub deleted: Vec<PathBuf>,
+	/// The mailbox's plan, if it ended, as its state said before the sync: the sync then only
+	/// took from it.
+	pub ended: Option<PlanEnded>,
+}
+
+/// A mailbox's plan that ended: the mailbox takes nothing, and its relay destroys it unless
+/// a token renews the plan before
+/// ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanEnded {
+	/// When the plan ended, in milliseconds since 1970.
+	pub ended: u64,
+	/// When the relay destroys the mailbox.
+	pub destroys: u64,
+}
+
+impl PlanEnded {
+	/// The end of the plan that `state` tells, if it ended.
+	#[must_use]
+	pub fn of(state: &MailboxState) -> Option<Self> {
+		Some(Self {
+			ended: state.ends?,
+			destroys: state.destroys?,
+		})
+	}
 }
 
 impl MailboxSyncedWith {
@@ -243,6 +270,7 @@ pub fn sync_with_mailbox(
 		upkeep: MailboxUpkeep::default(),
 		refused: 0,
 		deleted: Vec::new(),
+		ended: None,
 	};
 	with.synced = sync_mailbox(library, network, &mut with, records, (now, rng));
 	with
@@ -293,6 +321,7 @@ fn sync_connected<T: Transport>(
 	let mut session = hello(library, connection, used.mailbox, now)?;
 	let welcome = session.welcome().clone();
 	let state = session.state()?;
+	with.ended = PlanEnded::of(&state);
 	// Only a mailbox of the user's own, which the personal space names, is kept in step: a
 	// relay may answer as to an owner device for any, as one that another admin named.
 	with.upkeep.owner = welcome.owner && used.own;
@@ -336,7 +365,12 @@ fn sync_connected<T: Transport>(
 	let mut keeps =
 		|log: SpaceId, _: &Hash, size: u64| kept.get(&log).is_some_and(|most| size <= *most);
 	let mut syncing = Syncing::new(library, now);
-	let synced = session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps);
+	// A mailbox whose plan ended takes nothing: the replica only takes what it holds.
+	let synced = if state.ended() {
+		session.take(&mut syncing, logs.into_iter().collect(), &mut keeps)
+	} else {
+		session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps)
+	};
 	with.refused = syncing.refused();
 	// Saves what a sync that failed received.
 	drop(syncing);
@@ -708,6 +742,116 @@ pub fn open_mailbox(
 	opened?;
 	library.name_mailbox(personal, &record, now(), rng)?;
 	Ok(record)
+}
+
+/// Renews the plan of a mailbox of the person's own with the token that `link` carries, as
+/// the relay's operator or a service that sells plans gives it: presents it to the mailbox
+/// as an owner device, and reads the mailbox's state then. The relay renews the plan if the
+/// plan's issuer signed the token and its serial is higher; a token that it already took
+/// changes nothing.
+///
+/// # Errors
+///
+/// Returns [`NodeError::WhichMailbox`] if this device uses no mailbox of the person's own
+/// that the link names, [`NodeError::OwnersOnly`] if the mailbox does not answer this
+/// replica as an owner device, [`NodeError::NotReached`] if the relay was not reached, and an
+/// error if the relay refuses the token, as one that expired or of another issuer.
+pub fn renew_mailbox(
+	library: &mut Library,
+	network: &impl MailboxConnector,
+	link: &MailboxLink,
+	now: &dyn Fn() -> u64,
+) -> Result<MailboxState, NodeError> {
+	let Some(used) = library
+		.mailboxes_in_use()?
+		.into_iter()
+		.find(|used| used.own && used.relay == link.relay && used.mailbox == link.token.mailbox)
+	else {
+		return Err(NodeError::WhichMailbox(format!(
+			"you use no mailbox {} of your own at that relay: the link renews no other",
+			link.token.mailbox
+		)));
+	};
+	let mut connection = network.reach_mailbox(used.relay, &used.at)?;
+	let renewed = (|| -> Result<MailboxState, NodeError> {
+		let syncing = Syncing::new(library, now);
+		let mut session = MailboxSession::open(&mut connection, &syncing, &link.token)?;
+		drop(syncing);
+		if !session.welcome().owner {
+			return Err(NodeError::OwnersOnly("renew the mailbox's plan"));
+		}
+		let state = session.state()?;
+		session.end()?;
+		Ok(state)
+	})();
+	network.end_mailbox(connection);
+	renewed
+}
+
+/// What [`move_mailbox`] did: the spaces whose records it moved, those whose records another
+/// admin wrote, which name the old relay until that admin moves them, and the sync with the
+/// mailbox at its old relay.
+#[derive(Debug)]
+pub struct MailboxMoved {
+	/// The spaces whose records now name the mailbox at its new relay.
+	pub moved: Vec<SpaceId>,
+	/// The spaces that name the mailbox where this device may not change the record.
+	pub left: Vec<SpaceId>,
+	/// The sync with the mailbox at its old relay, which left the new records there for the
+	/// replicas that sync only with the mailbox; it fails if the old relay keeps it no more.
+	pub old: MailboxSyncedWith,
+}
+
+/// Moves the records of `mailbox` to the relay `relay` at `at`, where its operator moved the
+/// mailbox, with all it holds and the same ID
+/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)):
+/// first checks that the mailbox answers there, then replaces, in each space that names it
+/// and where this device may name a mailbox, its record with one that names the new relay,
+/// in a governing change, and syncs once with the mailbox at its old relay, as
+/// [`sync_with_mailbox`] does with `records`, so that the replicas that sync only with the
+/// mailbox learn of the move there. The next sync is with the mailbox at the new relay.
+///
+/// # Errors
+///
+/// Returns [`NodeError::NotReached`] if the new relay was not reached, an error if it does not
+/// keep the mailbox, or answers this replica as none that may use it, and an error if a space
+/// cannot be read or a change saved.
+pub fn move_mailbox(
+	library: &mut Library,
+	network: &impl MailboxConnector,
+	(mailbox, records): (&UsedMailbox, Option<&Records>),
+	(relay, at): ([u8; 32], &Address),
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<MailboxMoved, NodeError> {
+	let moved = UsedMailbox {
+		relay,
+		at: at.clone(),
+		..mailbox.clone()
+	};
+	with_session(library, network, &moved, now, |_, session| {
+		Ok(session.end()?)
+	})?;
+	let (mut moved, mut left) = (Vec::new(), Vec::new());
+	for space in library.held_spaces() {
+		let names = library.named_mailboxes(space).is_ok_and(|named| {
+			named
+				.iter()
+				.any(|named| named.record.mailbox == mailbox.mailbox)
+		});
+		if !names {
+			continue;
+		}
+		if library.check_may_name_mailbox(space).is_err() {
+			left.push(space);
+			continue;
+		}
+		if library.move_mailbox(space, mailbox.mailbox, (relay, at), now(), rng)? {
+			moved.push(space);
+		}
+	}
+	let old = sync_with_mailbox(library, network, mailbox.clone(), records, now, rng);
+	Ok(MailboxMoved { moved, left, old })
 }
 
 /// A guest pass for the relay of a link that this replica makes, if the relay is on the host

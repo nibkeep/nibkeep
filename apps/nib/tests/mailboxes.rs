@@ -270,3 +270,90 @@ fn nib_sync_brings_a_change_through_a_mailbox_from_a_device_that_is_away() {
 			.contains("Grace Hopper")
 	);
 }
+
+#[test]
+fn a_mailboxs_plan_is_renewed_by_a_link_and_the_mailbox_moved_to_its_new_relay() {
+	use nibkeep_node::mailbox::{Mailboxes as _, Plan};
+	let relay = TestMailbox::start(&[41; 32]);
+	let (mailbox, link) = mailbox_link(&relay, 4);
+	let mut test = library("mailbox plans");
+	test.nib(&["mailbox", "open", &link]).expect("opens");
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(!shown.contains("Its plan"), "{shown}");
+
+	// A link renews the plan: a day of the relay's clock to come.
+	let memory = relay.mailboxes();
+	let ends = memory.now() + 86_400_000;
+	let plan = Plan {
+		storage: 2 << 30,
+		forwards: false,
+		ends: Some(ends),
+	};
+	let renewal = relay.link(relay.plan_token(mailbox, 2, plan)).to_string();
+	let renewed = test.nib(&["mailbox", "renew", &renewal]).expect("renews");
+	assert_eq!(
+		renewed,
+		format!(
+			"The plan of your mailbox {mailbox} has 2 GiB of storage, no forwarding, and ends 2027-01-16 08:00 UTC.\n"
+		)
+	);
+	let entry = &test.json(&["mailbox", "list"])[0];
+	assert_eq!(entry["plan"]["storage"], 2_u64 << 30);
+	assert_eq!(entry["plan"]["forwards"], false);
+	assert_eq!(entry["plan"]["ends"], "2027-01-16T08:00:00Z");
+	assert_eq!(entry["plan"]["destroys"], serde_json::Value::Null);
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(shown.contains("  Its plan ends 2027-01-16"), "{shown}");
+	assert!(
+		shown.contains("  Its relay forwards for its devices only"),
+		"{shown}"
+	);
+
+	// Once it ended, a sync only takes, and says when the mailbox goes.
+	memory.set_now(ends);
+	let synced = test.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(
+		synced.contains(
+			"Its plan ended 2027-01-16 08:00 UTC: it takes nothing more, and its relay destroys it 2027-02-15 08:00 UTC unless the plan is renewed with nib mailbox renew."
+		),
+		"{synced}"
+	);
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(
+		shown.contains("  Its plan ended: it takes nothing"),
+		"{shown}"
+	);
+
+	// Its operator moves it to another relay, which keeps the same mailboxes.
+	let other = TestMailbox::serve(&[42; 32], memory.clone());
+	let to = format!(
+		"{}@{}",
+		nibkeep_node::endpoint_text(&other.endpoint()),
+		other.at()
+	);
+	let refused = Cli::try_parse_from(["nib", "mailbox", "move", "x", "--to", "nowhere"])
+		.expect_err("refuses")
+		.to_string();
+	assert!(refused.contains("is not a relay's place"), "{refused}");
+	let prefix = &mailbox.to_string()[..6];
+	let moved = test
+		.nib(&["mailbox", "move", prefix, "--to", &to])
+		.expect("moves");
+	assert!(
+		moved.starts_with(&format!(
+			"Your mailbox {mailbox} answers at {}: its records name it there now in ",
+			other.at()
+		)),
+		"{moved}"
+	);
+	assert!(
+		moved.contains("Left the new records at the old relay too"),
+		"{moved}"
+	);
+	let entry = &test.json(&["mailbox", "list"])[0];
+	assert_eq!(entry["at"], other.at());
+	assert_eq!(
+		entry["relay"],
+		nibkeep_node::endpoint_text(&other.endpoint())
+	);
+}

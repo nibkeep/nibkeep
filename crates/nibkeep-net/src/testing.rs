@@ -210,6 +210,21 @@ impl<M: Mailboxes + Clone + Send + 'static> TestMailbox<M> {
 		Token::sign(&self.key, mailbox, storage, self.mailboxes.now() + DAY)
 	}
 
+	/// A token for the mailbox `mailbox` of `plan`, with `serial`, that expires a day after the
+	/// mailboxes' clock: one that renews the plan of a mailbox that a token of this relay's
+	/// opened, if its serial is higher.
+	#[must_use]
+	pub fn plan_token(
+		&self,
+		mailbox: MailboxId,
+		serial: u64,
+		plan: nibkeep_sync::mailbox::Plan,
+	) -> Token {
+		/// A day, in milliseconds.
+		const DAY: u64 = 86_400_000;
+		Token::sign_plan(&self.key, mailbox, serial, plan, self.mailboxes.now() + DAY)
+	}
+
 	/// The link that gives `token`, as the relay's operator would.
 	#[must_use]
 	pub fn link(&self, token: Token) -> MailboxLink {

@@ -2203,3 +2203,42 @@ fn the_relay_counts_what_each_mailbox_took_gave_and_answered_by_day() {
 		[]
 	);
 }
+
+/// A measurement for the decision on item numbers (`docs/Technical-design.md`, section
+/// 10.9): what a sync with nothing new costs the relay, which reads the log's whole set, for
+/// a log of 100,000 changes. Run it by hand, in release:
+/// `cargo test --release -p nibkeep-relay --features testing --test tests -- --ignored --nocapture whole_set`.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn a_sync_with_nothing_new_reads_the_logs_whole_set() {
+	const CHANGES: usize = 100_000;
+	let mut world = World::new("mailbox whole set", Settings::default(), 64 * GIB);
+	world.clock.set(start() + 3 * DAY);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	let mut parent = root.id();
+	assert!(world.send(&owner, root));
+	let filling = std::time::Instant::now();
+	for _ in 0..CHANGES {
+		let change = world.change(&owner, &[parent], Purges::default());
+		parent = change.id();
+		assert!(world.send(&owner, change));
+	}
+	eprintln!("{CHANGES} changes taken in {:?}", filling.elapsed());
+	let mut times: Vec<std::time::Duration> = (0..11)
+		.map(|_| {
+			let reading = std::time::Instant::now();
+			let held = world.holdings(&owner);
+			let took = reading.elapsed();
+			assert_eq!(held.len(), CHANGES + 1);
+			took
+		})
+		.collect();
+	times.sort_unstable();
+	eprintln!(
+		"the set of {} changes read in {:?} (median of 11, fastest {:?})",
+		CHANGES + 1,
+		times[5],
+		times[0]
+	);
+}

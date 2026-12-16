@@ -155,6 +155,7 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 		told.starts_with("A link for a mailbox of 1.5 GiB with forwarding, without end, "),
 		"{told}"
 	);
+	a_link_takes_a_plan_without_forwarding_that_ends(&folder_text);
 
 	// A device opens the mailbox with it, at the relay's endpoint.
 	let network = device(51);
@@ -292,6 +293,38 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 	assert_eq!(again.status.code(), Some(2), "{again:?}");
 
 	plans_are_set_and_use_listed(&folder, mailbox);
+}
+
+/// A link of a plan without forwarding, which ends on a day.
+fn a_link_takes_a_plan_without_forwarding_that_ends(folder: &str) {
+	let made = run(
+		&[
+			"mailbox",
+			"link",
+			"--storage",
+			"1GiB",
+			"--forwarding",
+			"off",
+			"--ends",
+			"2100-01-01",
+			"--mailboxes",
+			folder,
+		],
+		&[("NIBKEEP_RELAY_HOST", OsString::from("localhost"))],
+	);
+	assert_eq!(made.status.code(), Some(0), "{made:?}");
+	let link: MailboxLink = String::from_utf8_lossy(&made.stdout)
+		.trim_end()
+		.parse()
+		.expect("a link");
+	assert_eq!(
+		link.token.plan,
+		Plan {
+			storage: 1 << 30,
+			forwards: false,
+			ends: Some(4_102_444_800_000),
+		}
+	);
 }
 
 /// The operator sets the plan of `mailbox` and lists its use, while the relay runs.

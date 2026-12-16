@@ -10,7 +10,7 @@ use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{MailboxId, SpaceId};
 use nibkeep_node::mailbox::MailboxLink;
-use nibkeep_node::{Library, MailboxAsk, NodeError, UsedMailbox};
+use nibkeep_node::{Address, Library, MailboxAsk, NodeError, UsedMailbox};
 
 use crate::environment::Environment;
 use crate::{Cli, CliError, clock, output, parse_size};
@@ -112,6 +112,46 @@ pub enum MailboxCommand {
 		/// The mailbox, by the start of its ID.
 		mailbox: String,
 	},
+	/// Renews the plan of a mailbox of yours with a link.
+	///
+	/// The link is one that the relay's operator, or the service that sold you the plan, gave
+	/// you for the mailbox that you use: it carries a later token, which sets the mailbox's
+	/// storage limit, whether the relay forwards for its devices, and when the plan ends. A
+	/// mailbox whose plan ended takes nothing until it is renewed, and its relay destroys it
+	/// after its wait.
+	Renew {
+		/// The link, which starts with nibkeep:mailbox/.
+		#[arg(value_parser = parse_mailbox_link)]
+		link: MailboxLink,
+	},
+	/// Moves a mailbox of yours to the relay where its operator moved it.
+	///
+	/// The relay's operator moves the mailbox, with all it holds, to another relay, where it
+	/// keeps its ID. This device checks that it answers there, then changes the records of
+	/// it in your personal space and in the spaces where you are an admin; your other devices
+	/// and the members of those spaces sync with it there from their next sync. A space whose
+	/// record another admin wrote names the old relay until that admin moves it too.
+	Move {
+		/// The mailbox, by the start of its ID.
+		mailbox: String,
+		/// The new relay: its endpoint ID, an at sign, and the host and port of its mailbox
+		/// endpoint, as ENDPOINT@relay.example.org:53340.
+		#[arg(long, value_name = "ENDPOINT@HOST:PORT", value_parser = parse_new_place)]
+		to: ([u8; 32], Address),
+	},
+}
+
+/// Reads a relay's place from the command line: `ENDPOINT@HOST:PORT`.
+fn parse_new_place(text: &str) -> Result<([u8; 32], Address), String> {
+	let wrong = || {
+		format!(
+			"{text:?} is not a relay's place: its endpoint ID, an at sign, and the host and port of its mailbox endpoint, as ENDPOINT@relay.example.org:53340"
+		)
+	};
+	let (endpoint, at) = text.trim().split_once('@').ok_or_else(wrong)?;
+	let endpoint = nibkeep_node::mailbox::from_z_base_32(endpoint).ok_or_else(wrong)?;
+	let at: Address = at.parse().map_err(|_| wrong())?;
+	Ok((endpoint, at))
 }
 
 /// Reads a mailbox's link from the command line.
@@ -176,6 +216,29 @@ pub(crate) fn command<E: Environment>(
 			ask_own_mailbox(library, (mailbox.as_deref(), &ask), cli, &now, output)
 		}
 		MailboxCommand::Close { mailbox } => close(library, mailbox, cli, environment, output),
+		MailboxCommand::Renew { link } => {
+			let network = library.network(cli.network(false))?;
+			let state = nibkeep_node::renew_mailbox(library, &network, link, &now)?;
+			output::mailbox_renewed(link.token.mailbox, &state, json, output)
+		}
+		MailboxCommand::Move { mailbox, to } => {
+			let used = which_mailbox(library, Some(mailbox), true)?;
+			let network = library.network(cli.network(false))?;
+			let records = library.sync_records(UnwrapErr(SysRng))?;
+			let moved = nibkeep_node::move_mailbox(
+				library,
+				&network,
+				(&used, Some(&records)),
+				(to.0, &to.1),
+				&now,
+				environment.rng(),
+			)?;
+			let mut names = Vec::new();
+			for space in moved.moved.iter().chain(&moved.left) {
+				names.push((*space, space_name(library, *space)?));
+			}
+			output::mailbox_moved((&used, to), &moved, &names, json, output)
+		}
 	}
 }
 

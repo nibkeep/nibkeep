@@ -12,11 +12,12 @@ use nibkeep_model::{
 	FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, ValueKind,
 };
 use nibkeep_net::testing::TestMailbox;
-use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order};
+use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order, Plan};
 use nibkeep_node::{
-	DEFAULT_KEPT, Library, LinkKind, MailboxAsk, MailboxRecord, MailboxSyncedWith, MemberRole,
-	NetworkOptions, NodeError, Relay, Syncing, Unlocker, UsedMailbox, ask_mailbox, join_by_link,
-	link_with_guest, mailbox_state, open_mailbox, sync_with_mailboxes,
+	Address, DEFAULT_KEPT, Library, LinkKind, MailboxAsk, MailboxRecord, MailboxSyncedWith,
+	MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker, UsedMailbox,
+	ask_mailbox, join_by_link, link_with_guest, mailbox_state, move_mailbox, open_mailbox,
+	renew_mailbox, sync_with_mailboxes,
 };
 use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
@@ -1210,4 +1211,180 @@ fn the_holder_of_the_sync_role_syncs_with_the_mailboxes() {
 	);
 	let recorded = records.mailboxes().expect("reads");
 	assert!(recorded.values().all(|record| record.error.is_some()));
+}
+
+/// A day, in milliseconds.
+const DAY: u64 = 86_400_000;
+
+/// The relay's own store in a folder of the test's, on a clock at [`now`].
+fn relays_store(test: &str) -> (nibkeep_relay::mailbox::MailboxStore, TestClock) {
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), test);
+	let clock = TestClock::at(now());
+	let store = mailboxes(&folder, Settings::default(), &clock).expect("opens");
+	(store, clock)
+}
+
+/// Whether `library` holds `entity` in its personal space.
+fn holds(library: &Library, entity: nibkeep_base::EntityId) -> bool {
+	library
+		.entity(library.personal_space(), entity, crate::common::this_day())
+		.expect("a space")
+		.is_some()
+}
+
+#[test]
+fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
+	let test = "a plan that ended";
+	let mut rng = TestRng::new(test);
+	let (store, clock) = relays_store("relay's store, plan ended");
+	let relay = TestMailbox::serve(&[21; 32], store.clone());
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(&mut phone, test, "laptop", &mut rng);
+	let (mailbox, link) = mailbox_link(&relay, 21);
+	let personal = phone.personal_space();
+	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let (first, second) = sync_in_memory(&mut phone, &mut laptop, now() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	let early = add_book(
+		&mut phone,
+		personal,
+		"Caliban's War",
+		now() + 2_000,
+		&mut rng,
+	);
+	through_mailboxes(&mut phone, now() + 3_000);
+
+	// The plan ends: the phone's sync sends nothing, and tells when the mailbox goes.
+	let ends = clock.now();
+	let ended = Plan {
+		storage: 1 << 30,
+		forwards: true,
+		ends: Some(ends),
+	};
+	assert!(store.set_plan(mailbox, &ended).expect("sets"));
+	let late = add_book(
+		&mut phone,
+		personal,
+		"Abaddon's Gate",
+		now() + 4_000,
+		&mut rng,
+	);
+	let synced = through_mailboxes(&mut phone, now() + 5_000);
+	assert_eq!(
+		synced[0].ended,
+		Some(PlanEnded {
+			ended: ends,
+			destroys: ends + 30 * DAY,
+		})
+	);
+	assert_eq!(synced[0].counts(), Ok((0, 0)));
+	// The laptop still takes what the mailbox holds.
+	let synced = through_mailboxes(&mut laptop, now() + 6_000);
+	assert!(synced[0].ended.is_some());
+	assert!(synced[0].counts().expect("synced").0 > 0);
+	assert!(holds(&laptop, early));
+	assert!(!holds(&laptop, late));
+
+	// A link of the relay's renews the plan; one of a mailbox that the phone does not use
+	// renews none.
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let other = relay.link(relay.plan_token(MailboxId::from_bytes([9; 16]), 2, ended));
+	assert!(matches!(
+		renew_mailbox(&mut phone, &network, &other, &now),
+		Err(NodeError::WhichMailbox(_))
+	));
+	let renewal = relay.link(relay.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
+	assert_eq!(
+		(state.storage, state.forwards, state.ends, state.destroys),
+		(2 << 30, true, None, None)
+	);
+	// Again, it changes nothing.
+	renew_mailbox(&mut phone, &network, &renewal, &now).expect("says hello");
+	drop(network);
+	let synced = through_mailboxes(&mut phone, now() + 7_000);
+	assert_eq!(synced[0].ended, None);
+	assert!(synced[0].counts().expect("synced").1 > 0);
+	through_mailboxes(&mut laptop, now() + 8_000);
+	assert!(holds(&laptop, late));
+}
+
+#[test]
+fn a_mailbox_moved_to_another_relay_is_synced_there_once_its_records_name_it() {
+	let test = "a moved mailbox";
+	let mut rng = TestRng::new(test);
+	// Both relays keep the mailbox, as its operator copied it to the new one.
+	let (store, _clock) = relays_store("relay's store, moved");
+	let old = TestMailbox::serve(&[22; 32], store.clone());
+	let new = TestMailbox::serve(&[23; 32], store.clone());
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(&mut phone, test, "laptop", &mut rng);
+	let (mailbox, link) = mailbox_link(&old, 22);
+	let personal = phone.personal_space();
+	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let (first, second) = sync_in_memory(&mut phone, &mut laptop, now() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	through_mailboxes(&mut laptop, now() + 2_000);
+
+	// A relay that does not keep the mailbox takes no move.
+	let used = the_mailbox(&phone);
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let records = phone
+		.sync_records(TestRng::new("records of the move"))
+		.expect("records");
+	let nowhere = TestMailbox::start(&[24; 32]);
+	let nowhere_at: Address = nowhere.at().parse().expect("an address");
+	assert!(
+		move_mailbox(
+			&mut phone,
+			&network,
+			(&used, Some(&records)),
+			(nowhere.endpoint(), &nowhere_at),
+			&|| now() + 3_000,
+			&mut rng,
+		)
+		.is_err()
+	);
+	assert_eq!(the_mailbox(&phone).relay, old.endpoint());
+
+	// The phone moves its records to the new relay, and leaves them at the old one.
+	let at: Address = new.at().parse().expect("an address");
+	let moved = move_mailbox(
+		&mut phone,
+		&network,
+		(&used, Some(&records)),
+		(new.endpoint(), &at),
+		&|| now() + 4_000,
+		&mut rng,
+	)
+	.expect("moves");
+	drop(network);
+	assert_eq!(moved.moved, vec![personal]);
+	assert_eq!(moved.left, Vec::<SpaceId>::new());
+	assert!(moved.old.synced.is_ok(), "{:?}", moved.old);
+	let used = the_mailbox(&phone);
+	assert_eq!(
+		(used.relay, used.mailbox, &used.at),
+		(new.endpoint(), mailbox, &at)
+	);
+	// The laptop, which syncs only with the mailbox, learns of the move at the old relay.
+	through_mailboxes(&mut laptop, now() + 5_000);
+	assert_eq!(the_mailbox(&laptop).relay, new.endpoint());
+	// From then on both sync at the new one, as the old one keeps the mailbox no more.
+	drop(old);
+	let book = add_book(&mut phone, personal, "Cibola Burn", now() + 6_000, &mut rng);
+	through_mailboxes(&mut phone, now() + 7_000);
+	through_mailboxes(&mut laptop, now() + 8_000);
+	assert!(holds(&laptop, book));
+	assert_eq!(
+		phone
+			.named_mailboxes(personal)
+			.expect("reads")
+			.into_iter()
+			.map(|named| (named.record.relay, named.record.mailbox))
+			.collect::<Vec<_>>(),
+		vec![(new.endpoint(), mailbox)]
+	);
 }

@@ -210,7 +210,13 @@ pub(crate) enum MailboxCommand {
 		ends: Option<End>,
 		/// Whether the relay forwards for the mailbox's replicas, where it forwards only for
 		/// those listed.
-		#[arg(long, value_name = "on|off", default_value = "on", value_parser = parse_switch)]
+		#[arg(
+			long,
+			value_name = "on|off",
+			default_value = "on",
+			value_parser = parse_switch,
+			action = clap::ArgAction::Set
+		)]
 		forwarding: bool,
 	},
 	/// Lists the mailboxes that links opened, with their plans and use, on standard output.
