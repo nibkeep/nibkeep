@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use nibkeep_base::{EntityId, StatementId};
+use nibkeep_base::EntityId;
 use nibkeep_time::Timestamp;
 
 use super::Fact;
@@ -144,23 +144,24 @@ where
 	}
 
 	/// Whether the claim that fact `claim` made, first seen at `seen`, counts for nothing:
-	/// as a counting change retracts its statement, which withdraws it, or as an admin's
-	/// rejection, which another member saw within 30 days after the claim took effect,
-	/// however it is dated, voids it. `None` while one is undecided.
+	/// as a counting change retracts or replaces its statement, by an operation scoped to the
+	/// claim's record or of the earlier form that reaches any entity, which withdraws it, or
+	/// as an admin's rejection, which another member saw within 30 days after the claim took
+	/// effect, however it is dated, voids it. `None` while one is undecided.
 	pub(super) fn void(&mut self, claim: usize, seen: Option<Timestamp>) -> Option<bool> {
 		let id = self.facts[claim].id;
-		let statements: Vec<StatementId> = self.facts[claim]
-			.claims
-			.iter()
-			.map(|(_, statement)| *statement)
-			.collect();
+		let claims = &self.facts[claim].claims;
 		let deadline = seen.map(|seen| after(seen, 2 * WAIT_MILLIS));
 		for later in 0..self.facts.len() {
 			let fact = &self.facts[later];
-			let withdraws = fact
-				.retracts
-				.iter()
-				.any(|(_, statement)| statements.contains(statement));
+			// A change counts if its author may touch the entity that each operation is
+			// scoped to, whose statements alone it removes: so one scoped to another entity,
+			// such as its author's own record, which every member may touch, withdraws nothing.
+			let withdraws = fact.retracts.iter().any(|&(scope, statement)| {
+				claims.iter().any(|&(record, claimed)| {
+					claimed == statement && scope.is_none_or(|scope| scope == record)
+				})
+			});
 			let rejects = fact.rejects.contains(&id);
 			if !(withdraws || rejects) || !(self.counts)(later)? {
 				continue;
