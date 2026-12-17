@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "nibkeep-app"
-description = "What the core of every NibKeep app needs: the library held between the app's calls, set up, unlocked and locked, synced, with devices added and spaces joined, recovery codes and syncing from login, all as JSON"
+description = "What the core of every NibKeep app needs: the library held between the app's calls, set up, unlocked and locked, synced, with devices added and spaces joined, recovery codes, syncing from login, fetching files that other devices hold, the person's devices, the copies of files and backups, all as JSON"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,7 @@ testing = []
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
 nibkeep-node = { workspace = true }
+nibkeep-std = { workspace = true }
 getrandom = { workspace = true }
 jiff = { workspace = true }
 keyring-core = { workspace = true }
@@ -38,6 +39,7 @@ windows-native-keyring-store = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [dev-dependencies]
+nibkeep-store = { workspace = true }
 nibkeep-testkit = { workspace = true }
 
 [lints]

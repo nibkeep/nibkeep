@@ -3327,6 +3327,8 @@ dependencies = [
  "nibkeep-base",
  "nibkeep-crypto",
  "nibkeep-node",
+ "nibkeep-std",
+ "nibkeep-store",
  "nibkeep-testkit",
  "serde_json",
  "windows-native-keyring-store",

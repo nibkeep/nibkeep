@@ -224,6 +224,11 @@ fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 	damage_blobs(&nas.join("blobs"));
 	devices.sync(phone, 0);
 	assert!(devices.holds(phone, &content));
+	assert!(
+		devices.libraries[phone]
+			.content_here(space, file)
+			.expect("reads")
+	);
 	let at = devices.tick();
 	let checked_out = devices.libraries[phone]
 		.checkout(space, file, &folder, at, &mut devices.rng)
@@ -381,6 +386,16 @@ fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	let space = devices.personal();
 	let views =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "planner, viewed, copies");
+	assert!(
+		devices.libraries[0]
+			.content_here(space, file)
+			.expect("reads")
+	);
+	assert!(
+		!devices.libraries[phone]
+			.content_here(space, file)
+			.expect("reads")
+	);
 	// Where the device lacks the file, viewing records it as opened, and fails, so that a
 	// sync brings it.
 	let at = devices.tick();
@@ -390,6 +405,11 @@ fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	));
 	devices.sync(phone, 0);
 	assert!(devices.holds(phone, &content));
+	assert!(
+		devices.libraries[phone]
+			.content_here(space, file)
+			.expect("reads")
+	);
 	let at = devices.tick();
 	let copy = devices.libraries[phone]
 		.view_copy(space, file, &views, at)

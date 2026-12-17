@@ -12,22 +12,33 @@
 //!   and joining a space that someone shares ([`joining`]), with what of the firewall may
 //!   keep the other devices out when none is found ([`firewall`]);
 //! - the spaces on this device ([`holding`]), making a space ([`spaces`]), recovery codes
-//!   ([`recovery`]), and syncing from login ([`at_login`]).
+//!   ([`recovery`]), and syncing from login ([`at_login`]);
+//! - fetching a file that other devices hold, as it opens ([`fetching`]);
+//! - the person's devices, as an everyday device or an archive node, at home or away
+//!   ([`devices`]), the copies of a space's files on them, with files pinned to a device
+//!   ([`copies`]), and backups on drives and shares ([`backups`]).
 //!
-//! An app names itself with [`start`] as each call begins, or answers through [`answer`],
-//! which does. An app that reads secrets says how with [`Secrets`]; one that does not never
-//! asks for, gives or takes them here, whatever a request says.
+//! [`operations::answer`] answers all of them, by the names that every app's interface
+//! sends alike, which [`operations`] lists. An app names itself with [`start`] as each call
+//! begins, or answers through [`answer`], which does. An app that reads secrets says how
+//! with [`Secrets`]; one that does not never asks for, gives or takes them here, whatever a
+//! request says.
 //!
 //! The C function itself is the app's, as are the app's own operations: this crate has no
 //! `unsafe` code.
 
 pub mod at_login;
+pub mod backups;
+pub mod copies;
+pub mod devices;
 mod failure;
+pub mod fetching;
 pub mod firewall;
 pub mod held;
 pub mod holding;
 pub mod joining;
 pub mod keystore;
+pub mod operations;
 pub mod pairing;
 pub mod recovery;
 pub mod setup;
