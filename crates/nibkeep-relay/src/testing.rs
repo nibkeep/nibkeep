@@ -1,7 +1,8 @@
 //! A relay for tests, of this crate and of others: on 127.0.0.1, at free ports, with a
 //! certificate for `localhost` that it makes itself, which a test's endpoints trust. And a
 //! relay's mailboxes in a folder, on a clock that the test sets ([`TestClock`],
-//! [`mailboxes`]).
+//! [`mailboxes`]). And a bucket with an S3 interface, in the test's process
+//! ([`FakeBucket`]).
 //!
 //! ```no_run
 //! # async fn example(folder: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -16,6 +17,8 @@
 //! # Ok(())
 //! # }
 //! ```
+
+mod bucket;
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -33,6 +36,8 @@ use crate::forward::{
 	Access, Certificate, CertificateError, Error, Events, Ports, Relay, Settings,
 };
 use crate::mailbox::{self, Clock, MailboxError, MailboxStore};
+
+pub use bucket::FakeBucket;
 
 /// A relay's clock that a test sets, in milliseconds since 1970. Clones share it.
 #[derive(Clone, Debug, Default)]

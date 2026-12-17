@@ -576,7 +576,7 @@ fn remove_log(
 }
 
 /// Closes a mailbox: destroys all it holds, and the mailbox, whose token opens it no more.
-fn close(
+pub(super) fn close(
 	store: &MailboxStore,
 	db: &Connection,
 	work: &mut Work,

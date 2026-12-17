@@ -60,7 +60,7 @@ use nibkeep_log::{
 };
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
-	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
+	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState, Plan, Token,
 };
 use nibkeep_node::{
 	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
@@ -273,7 +273,7 @@ struct Run {
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 31] = [
+const SITUATIONS: [&str; 32] = [
 	"a forged change counted",
 	"a forged change was set aside",
 	"a forged change was not taken",
@@ -303,6 +303,7 @@ const SITUATIONS: [&str; 31] = [
 	"the revoked infected device was taken off the owners and lists",
 	"the infected device filled its uploads",
 	"the infected device opened a mailbox of its own",
+	"the infected device presented a token of the person's mailbox",
 	"the mailbox refused the infected device",
 	"time passed",
 ];
@@ -2509,6 +2510,7 @@ impl Run {
 			}
 			74..78 => Request::Pass,
 			78..84 => Request::Fill,
+			84..88 => Request::Renew,
 			_ => Request::None,
 		}
 	}
@@ -2690,13 +2692,8 @@ impl Run {
 		} else {
 			self.mail.mailbox
 		};
-		let token = (rogue && !self.mail.rogue_open)
-			.then(|| self.mail.relay.token(self.mail.rogue, STORAGE));
-		let request = match asked {
-			_ if token.is_some() => Request::None,
-			Some(asked) => asked,
-			None => self.infected_request(own),
-		};
+		let opening = rogue && !self.mail.rogue_open;
+		let (request, token) = self.infected_token(asked, (rogue, opening), (own, at));
 		if matches!(request, Request::Fill) {
 			let known = self.known(true);
 			self.fill_uploads(&known);
@@ -2741,7 +2738,7 @@ impl Run {
 			None => MailboxSession::hello(&mut pipe, &holder, mailbox),
 		};
 		let outcome = session.and_then(|mut session| {
-			if token.is_some() {
+			if opening {
 				session.set_owners(vec![own])?;
 			}
 			let made = ask(&mut session, &request, personal, first)?;
@@ -2754,7 +2751,7 @@ impl Run {
 		drop(connector.answered());
 		match outcome {
 			Ok((made, synced)) => {
-				if token.is_some() {
+				if opening {
 					self.mail.rogue_open = true;
 					self.saw("the infected device opened a mailbox of its own");
 				}
@@ -2775,7 +2772,60 @@ impl Run {
 				self.saw("the mailbox refused the infected device");
 			}
 		}
+		if matches!(request, Request::Renew) {
+			self.check_plan_stays();
+		}
 		self.check_guarantees();
+	}
+
+	/// Whether the relay took the infected device's token of the person's mailbox or
+	/// refused it, the plan stays.
+	fn check_plan_stays(&mut self) {
+		let plan = self
+			.mail
+			.relay
+			.store
+			.plan(self.mail.mailbox)
+			.expect("reads");
+		check!(
+			self,
+			plan == Some(Plan::lasting(STORAGE)),
+			"a token of no later serial changed the plan of the person's mailbox: {plan:?}"
+		);
+		self.saw("the infected device presented a token of the person's mailbox");
+	}
+
+	/// What the infected device asks at a mailbox, `asked` if given, its own if `rogue`, and
+	/// the token that it presents: that of its own mailbox, as it first opens it; or one that
+	/// names the person's mailbox with no later serial than the one that opened it, with
+	/// which the relay renews nothing.
+	fn infected_token(
+		&mut self,
+		asked: Option<Request>,
+		(rogue, opening): (bool, bool),
+		(own, at): (KeyId, u64),
+	) -> (Request, Option<Token>) {
+		let request = match asked {
+			_ if opening => Request::None,
+			Some(asked) => asked,
+			None => match self.infected_request(own) {
+				Request::Renew if rogue => Request::None,
+				request => request,
+			},
+		};
+		let token = if opening {
+			Some(self.mail.relay.token(self.mail.rogue, STORAGE))
+		} else if matches!(request, Request::Renew) {
+			let plan = Plan {
+				storage: STORAGE / 2,
+				forwards: false,
+				ends: Some(at),
+			};
+			Some(self.mail.relay.plan_token(self.mail.mailbox, 1, plan))
+		} else {
+			None
+		};
+		(request, token)
 	}
 
 	/// Notes what the infected device's request at a mailbox came to, its own if `rogue`.
@@ -2879,6 +2929,9 @@ enum Request {
 	List(Vec<KeyId>),
 	Pass,
 	Fill,
+	/// It presents a token of the person's mailbox, of the serial that opened it and a
+	/// smaller plan that ends now, as if to renew it.
+	Renew,
 }
 
 /// The laptop opens the person's mailbox on a relay of the run's, which names it in the
@@ -3029,7 +3082,7 @@ fn ask<T: nibkeep_sync::Transport>(
 	first: Option<ChangeId>,
 ) -> Result<Option<u64>, nibkeep_node::SyncError> {
 	Ok(match request {
-		Request::None | Request::Fill => None,
+		Request::None | Request::Fill | Request::Renew => None,
 		Request::Wait(days) => {
 			session.set_wait(*days)?;
 			None

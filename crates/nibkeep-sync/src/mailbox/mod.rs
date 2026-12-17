@@ -16,7 +16,9 @@ pub(crate) mod message;
 mod respond;
 
 pub use initiate::{MailboxSession, MailboxSynced, present_guest};
-pub use link::{GuestLink, MailboxLink, NotALink, TOKEN_CONTEXT, Token, from_z_base_32, z_base_32};
+pub use link::{
+	GuestLink, MailboxLink, NotALink, Plan, TOKEN_CONTEXT, Token, from_z_base_32, z_base_32,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use memory::MemoryMailboxes;
 pub use message::{

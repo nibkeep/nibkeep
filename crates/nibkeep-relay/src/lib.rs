@@ -8,6 +8,7 @@
 //! holds or opens one: only on `nibkeep-tls`, `nibkeep-sync`, `nibkeep-log` and the crates
 //! under them, which a check of the repository's scripts holds it to.
 
+pub mod bucket;
 pub mod forward;
 pub mod mailbox;
 #[cfg(feature = "testing")]

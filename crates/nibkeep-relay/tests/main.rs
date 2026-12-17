@@ -2,10 +2,13 @@
 
 mod access;
 mod acme;
+mod bucket;
 mod certificate;
 mod conformance;
 mod forward;
 mod mailbox;
+mod store;
+mod transfer;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

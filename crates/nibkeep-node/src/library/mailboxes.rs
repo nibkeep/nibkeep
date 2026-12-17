@@ -335,6 +335,65 @@ impl Library {
 		Ok(true)
 	}
 
+	/// Moves the records of `mailbox` in a space to the relay `relay` at `at`: replaces, in
+	/// one governing change, every record there that names the mailbox, at any relay, with one
+	/// that names the new relay, of the owner and largest kept file of the earliest. Returns
+	/// whether the space named the mailbox.
+	///
+	/// # Errors
+	///
+	/// As [`Library::name_mailbox`].
+	pub fn move_mailbox(
+		&mut self,
+		space: SpaceId,
+		mailbox: MailboxId,
+		(relay, at): ([u8; 32], &Address),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<bool, NodeError> {
+		self.check_mailbox_governs(space)?;
+		let found: Vec<NamedMailbox> = self
+			.mailbox_statements(space)?
+			.into_iter()
+			.filter(|found| found.record.mailbox == mailbox)
+			.collect();
+		let Some(first) = found.first() else {
+			return Ok(false);
+		};
+		let record = MailboxRecord {
+			relay,
+			at: at.clone(),
+			..first.record.clone()
+		};
+		let entity = self
+			.space(space)?
+			.own_entity()?
+			.ok_or_else(|| NodeError::Damaged(format!("the space {space} has no record")))?;
+		let mut replaced: BTreeMap<EntityId, Vec<StatementId>> = BTreeMap::new();
+		for found in &found {
+			replaced
+				.entry(found.entity)
+				.or_default()
+				.push(found.statement);
+		}
+		let mut operations = vec![Operation::replace(
+			Statement::new(
+				StatementId::random(rng),
+				entity,
+				fields::MAILBOX,
+				Value::Text(record.to_string()),
+			),
+			replaced.remove(&entity).unwrap_or_default(),
+		)];
+		operations.extend(
+			replaced
+				.into_iter()
+				.map(|(entity, statements)| Operation::retract(entity, statements)),
+		);
+		self.commit(space, operations, wall_millis, rng)?;
+		Ok(true)
+	}
+
 	/// Checks that this replica may name `record`'s mailbox in a space: as
 	/// [`Library::check_mailbox_governs`] says, where the space names fewer than two others.
 	pub(crate) fn check_naming(

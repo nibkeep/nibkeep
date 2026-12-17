@@ -13,12 +13,12 @@ use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey, Signi
 use nibkeep_log::{Change, Draft, Kind, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_net::{MailboxServer, Network, Options};
 use nibkeep_relay::mailbox::{MailboxStore, Settings};
-use nibkeep_sync::mailbox::{MailboxLink, MailboxSession, MailboxSynced, Token, z_base_32};
+use nibkeep_sync::mailbox::{MailboxLink, MailboxSession, MailboxSynced, Plan, Token, z_base_32};
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
-use crate::{Running, folder, run};
+use crate::{Running, folder, run, run_with_input};
 
 /// How long a device waits for the relay.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -147,13 +147,15 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 		.expect("a link");
 	assert_eq!(z_base_32(&link.relay), endpoint);
 	assert_eq!(link.at, format!("localhost:{port}"));
-	assert_eq!(link.token.storage, 3 << 29);
-	assert!(link.token.verify(&link.relay));
+	assert_eq!(link.token.plan, Plan::lasting(3 << 29));
+	assert!(link.token.verify());
+	assert_eq!(link.token.issuer, link.relay);
 	let told = String::from_utf8_lossy(&made.stderr);
 	assert!(
-		told.starts_with("A link for a mailbox of 1.5 GiB, which opens one until "),
+		told.starts_with("A link for a mailbox of 1.5 GiB with forwarding, without end, "),
 		"{told}"
 	);
+	a_link_takes_a_plan_without_forwarding_that_ends(&folder_text);
 
 	// A device opens the mailbox with it, at the relay's endpoint.
 	let network = device(51);
@@ -179,10 +181,220 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	assert_eq!(lines.len(), 2, "{table}");
 	let row: Vec<&str> = lines[1].split_whitespace().collect();
 	assert_eq!(row[0], link.token.mailbox.to_string());
-	// Used, storage, logs, owners and orders.
-	assert_eq!(row[4..], ["B", "1.5", "GiB", "1", "1", "0"], "{table}");
+	// Used, storage, forwarding, the plan's end, logs, owners and orders.
+	assert_eq!(
+		row[4..],
+		["B", "1.5", "GiB", "on", "never", "1", "1", "0"],
+		"{table}"
+	);
 
+	plans_are_renewed_and_set(&mailboxes, link.token.mailbox);
 	restarts_as_it_was(running, &arguments, &endpoint);
+}
+
+/// The operator renews the plan of `mailbox` with a later token, sets it, lists its use, and
+/// lists a service's key as an issuer, while the relay runs.
+fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
+	let folder = text(mailboxes);
+	let secret: [u8; 32] = std::fs::read(mailboxes.join("endpoint.key"))
+		.expect("the key")
+		.try_into()
+		.expect("32 bytes");
+	let relay = Ed25519SigningKey::from_bytes(&secret);
+	// 2100-01-01 at midnight in UTC.
+	let ends = 4_102_444_800_000;
+	let plan = Plan {
+		storage: 2 << 30,
+		forwards: false,
+		ends: Some(ends),
+	};
+	let later = Token::sign_plan(&relay, mailbox, 2, plan, u64::MAX);
+	let input = format!("{}\n\nnot a token\n{}\n", later.to_text(), later.to_text());
+	let renewed = run_with_input(&["mailbox", "renew", "--mailboxes", &folder], &[], &input);
+	assert_eq!(renewed.status.code(), Some(1), "{renewed:?}");
+	let told = String::from_utf8_lossy(&renewed.stdout);
+	assert_eq!(
+		told.lines().collect::<Vec<_>>(),
+		[
+			format!("{mailbox}: renewed: 2 GiB without forwarding, until 2100-01-01 00:00 UTC"),
+			format!("{mailbox}: its plan has this token's terms, or later ones"),
+		],
+		"{renewed:?}"
+	);
+	assert!(
+		String::from_utf8_lossy(&renewed.stderr).contains("Line 3: no token"),
+		"{renewed:?}"
+	);
+
+	// A token of another key renews nothing: its issuer is not listed.
+	let other = Ed25519SigningKey::from_bytes(&[9; 32]);
+	let foreign = Token::sign_plan(&other, mailbox, 3, plan, u64::MAX);
+	let refused = run_with_input(
+		&["mailbox", "renew", "--mailboxes", &folder],
+		&[],
+		&foreign.to_text(),
+	);
+	assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+	assert!(
+		String::from_utf8_lossy(&refused.stdout).contains("the token does not work"),
+		"{refused:?}"
+	);
+	// Listed, it still renews nothing: another issuer signs the mailbox's plan.
+	let issuer = z_base_32(other.verifying_key().as_bytes());
+	let added = run(
+		&["mailbox", "issuer", "add", &issuer, "--mailboxes", &folder],
+		&[],
+	);
+	assert_eq!(added.status.code(), Some(0), "{added:?}");
+	let listed = run(&["mailbox", "issuer", "list", "--mailboxes", &folder], &[]);
+	let keys = String::from_utf8_lossy(&listed.stdout);
+	assert_eq!(
+		keys.lines().collect::<Vec<_>>(),
+		[
+			format!(
+				"{}  (the relay's own)",
+				z_base_32(relay.verifying_key().as_bytes())
+			),
+			issuer.clone(),
+		]
+	);
+	let refused = run_with_input(
+		&["mailbox", "renew", "--mailboxes", &folder],
+		&[],
+		&foreign.to_text(),
+	);
+	assert!(
+		String::from_utf8_lossy(&refused.stdout).contains("another issuer signs"),
+		"{refused:?}"
+	);
+	let removed = run(
+		&[
+			"mailbox",
+			"issuer",
+			"remove",
+			&issuer,
+			"--mailboxes",
+			&folder,
+		],
+		&[],
+	);
+	assert_eq!(removed.status.code(), Some(0), "{removed:?}");
+	let again = run(
+		&[
+			"mailbox",
+			"issuer",
+			"remove",
+			&issuer,
+			"--mailboxes",
+			&folder,
+		],
+		&[],
+	);
+	assert_eq!(again.status.code(), Some(2), "{again:?}");
+
+	plans_are_set_and_use_listed(&folder, mailbox);
+}
+
+/// A link of a plan without forwarding, which ends on a day.
+fn a_link_takes_a_plan_without_forwarding_that_ends(folder: &str) {
+	let made = run(
+		&[
+			"mailbox",
+			"link",
+			"--storage",
+			"1GiB",
+			"--forwarding",
+			"off",
+			"--ends",
+			"2100-01-01",
+			"--mailboxes",
+			folder,
+		],
+		&[("NIBKEEP_RELAY_HOST", OsString::from("localhost"))],
+	);
+	assert_eq!(made.status.code(), Some(0), "{made:?}");
+	let link: MailboxLink = String::from_utf8_lossy(&made.stdout)
+		.trim_end()
+		.parse()
+		.expect("a link");
+	assert_eq!(
+		link.token.plan,
+		Plan {
+			storage: 1 << 30,
+			forwards: false,
+			ends: Some(4_102_444_800_000),
+		}
+	);
+}
+
+/// The operator sets the plan of `mailbox` and lists its use, while the relay runs.
+fn plans_are_set_and_use_listed(folder: &str, mailbox: MailboxId) {
+	// The operator ends the plan now: the mailbox goes once the wait time has passed.
+	let ended = run(
+		&[
+			"mailbox",
+			"plan",
+			&mailbox.to_string(),
+			"--ends",
+			"now",
+			"--forwarding",
+			"on",
+			"--mailboxes",
+			folder,
+		],
+		&[],
+	);
+	assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+	assert!(
+		String::from_utf8_lossy(&ended.stderr).starts_with(&format!(
+			"The plan of {mailbox} is 2 GiB with forwarding, until "
+		)),
+		"{ended:?}"
+	);
+	let listed = run(&["mailbox", "list", "--mailboxes", folder], &[]);
+	let table = String::from_utf8_lossy(&listed.stdout);
+	assert!(table.contains("ended, goes "), "{table}");
+	let unknown = run(
+		&[
+			"mailbox",
+			"plan",
+			&MailboxId::from_bytes([1; 16]).to_string(),
+			"--ends",
+			"never",
+			"--mailboxes",
+			folder,
+		],
+		&[],
+	);
+	assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+	let lasting = run(
+		&[
+			"mailbox",
+			"plan",
+			&mailbox.to_string(),
+			"--ends",
+			"never",
+			"--mailboxes",
+			folder,
+		],
+		&[],
+	);
+	assert_eq!(lasting.status.code(), Some(0), "{lasting:?}");
+
+	// Its use: the one connection that opened it, and nothing taken or given.
+	let usage = run(&["mailbox", "usage", "--json", "--mailboxes", folder], &[]);
+	assert_eq!(usage.status.code(), Some(0), "{usage:?}");
+	let usage = String::from_utf8_lossy(&usage.stdout);
+	let lines: Vec<&str> = usage.lines().collect();
+	assert_eq!(lines.len(), 1, "{usage}");
+	assert!(
+		lines[0].starts_with(&format!("{{\"mailbox\":\"{mailbox}\",\"day\":\"")),
+		"{usage}"
+	);
+	assert!(
+		lines[0].ends_with(r#","taken":0,"given":0,"connections":1}"#),
+		"{usage}"
+	);
 }
 
 /// Stops the relay that `running` is, and starts it again with `arguments`: it serves the

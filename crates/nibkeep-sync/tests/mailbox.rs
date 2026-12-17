@@ -12,7 +12,7 @@ use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey};
 use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
-	GuestLink, MailboxLink, MailboxSession, MailboxSynced, Mailboxes, MemoryMailboxes, Order,
+	GuestLink, MailboxLink, MailboxSession, MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan,
 	Served, Token, from_z_base_32, present_guest, respond_mailbox, z_base_32,
 };
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
@@ -452,23 +452,77 @@ fn every_message_reads_as_it_was_written() {
 }
 
 #[test]
-fn a_token_is_the_relays_and_travels_in_a_link() {
+fn a_token_is_its_issuers_and_travels_in_a_link() {
 	let mut rng = TestRng::new("tokens");
 	let relay = Relay::new(&mut rng);
 	let token = relay.token(&mut rng);
-	assert!(token.verify(&relay.endpoint));
+	assert!(token.verify());
+	assert_eq!(token.issuer, relay.endpoint);
 	assert_eq!(Token::from_bytes(&token.to_bytes()), Some(token));
-	// Another relay's endpoint, or another storage limit, does not check.
+	// Another issuer, or any other term, does not check.
 	let other = Relay::new(&mut rng);
-	assert!(!token.verify(&other.endpoint));
-	assert!(
-		!Token {
-			storage: 1,
+	for changed in [
+		Token {
+			issuer: other.endpoint,
 			..token
-		}
-		.verify(&relay.endpoint)
+		},
+		Token { serial: 2, ..token },
+		Token {
+			until: token.until + 1,
+			..token
+		},
+		Token {
+			plan: Plan {
+				storage: 1,
+				..token.plan
+			},
+			..token
+		},
+		Token {
+			plan: Plan {
+				forwards: false,
+				..token.plan
+			},
+			..token
+		},
+		Token {
+			plan: Plan {
+				ends: Some(token.until),
+				..token.plan
+			},
+			..token
+		},
+	] {
+		assert!(!changed.verify(), "{changed:?}");
+		assert_eq!(Token::from_bytes(&changed.to_bytes()), Some(changed));
+	}
+	// A plan with an end reads back, and a token works until its time and its plan's end.
+	let ending = Token::sign_plan(
+		&other.key,
+		token.mailbox,
+		7,
+		Plan {
+			storage: 5 << 30,
+			forwards: false,
+			ends: Some(token.until - DAY / 2),
+		},
+		token.until,
 	);
-	// The link names the relay, its endpoint and the token, and reads back.
+	assert!(ending.verify());
+	assert_eq!(Token::from_bytes(&ending.to_bytes()), Some(ending));
+	assert!(ending.works_at(token.until - DAY));
+	assert!(!ending.works_at(token.until - DAY / 2));
+	assert!(token.works_at(token.until) && !token.works_at(token.until + 1));
+	// As text, as a link carries it.
+	assert_eq!(Token::from_text(&token.to_text()), Some(token));
+	assert_eq!(Token::from_text("not a token"), None);
+}
+
+#[test]
+fn a_link_names_the_relay_its_endpoint_and_the_token_and_reads_back() {
+	let mut rng = TestRng::new("links");
+	let relay = Relay::new(&mut rng);
+	let token = relay.token(&mut rng);
 	let link = MailboxLink {
 		relay: relay.endpoint,
 		at: "[2001:db8::1]:53340".to_owned(),
@@ -564,7 +618,7 @@ fn a_token_opens_its_mailbox_once_for_the_first_that_presents_it() {
 		"{refused:?}"
 	);
 	let expired = relay.token(&mut rng);
-	relay.mailboxes.set_now(expired.expires + 1);
+	relay.mailboxes.set_now(expired.until + 1);
 	let (refused, _) = open(&mut rng, &mut other, &expired);
 	assert!(
 		matches!(refused, Err(SyncError::Ended(Reason::Refused))),
@@ -1204,4 +1258,208 @@ fn a_mailbox_takes_at_most_sixty_four_orders_at_once() {
 	assert!(numbers[..64].iter().all(Option::is_some));
 	assert_eq!(numbers[64], None, "a 65th order is not taken");
 	assert_eq!(again, numbers[0]);
+}
+
+/// Opens a mailbox as `owner` with `token`, which adds a log of each space it holds.
+fn open_with(relay: &Relay, rng: &mut TestRng, owner: &mut Device, token: &Token) {
+	let (opened, served) = relay.connect(rng, owner.endpoint(), |end| {
+		let mut session = MailboxSession::open(end, &*owner, token)?;
+		for space in owner.spaces() {
+			session.set_log(space, first(space), Vec::new())?;
+		}
+		session.end()
+	});
+	served.expect("the relay answered");
+	opened.expect("the token opened the mailbox");
+}
+
+/// Presents `token` as `device`: the state that the relay then gives, or how it ended.
+fn present(
+	relay: &Relay,
+	rng: &mut TestRng,
+	device: &mut Device,
+	token: &Token,
+) -> Result<nibkeep_sync::mailbox::MailboxState, SyncError> {
+	let (state, _) = relay.connect(rng, device.endpoint(), |end| {
+		let mut session = MailboxSession::open(end, &*device, token)?;
+		let state = session.state()?;
+		session.end()?;
+		Ok(state)
+	});
+	state
+}
+
+#[test]
+fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_plan() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("issuers");
+	let issuer = Ed25519SigningKey::from_bytes(&rng.bytes());
+	let mailbox = MailboxId::from_random_bytes(rng.bytes());
+	let now = relay.mailboxes.now();
+	let plan = |storage, ends| Plan {
+		storage,
+		forwards: true,
+		ends: Some(ends),
+	};
+	let token = |serial, storage, ends| {
+		Token::sign_plan(&issuer, mailbox, serial, plan(storage, ends), now + DAY)
+	};
+	// An issuer that the relay does not list opens nothing.
+	let first_token = token(1, 1 << 30, now + 30 * DAY);
+	assert!(matches!(
+		present(&relay, &mut rng, &mut owner, &first_token),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+	relay.mailboxes.trust(*issuer.verifying_key().as_bytes());
+	let state = present(&relay, &mut rng, &mut owner, &first_token).expect("opened");
+	assert_eq!(
+		(state.storage, state.forwards, state.ends, state.destroys),
+		(1 << 30, true, Some(now + 30 * DAY), None)
+	);
+	// A newer token renews the plan for an owner device; an older or the same changes
+	// nothing, and still answers it.
+	let renewal = token(2, 2 << 30, now + 60 * DAY);
+	let state = present(&relay, &mut rng, &mut owner, &renewal).expect("renewed");
+	assert_eq!((state.storage, state.ends), (2 << 30, Some(now + 60 * DAY)));
+	let state = present(&relay, &mut rng, &mut owner, &first_token).expect("answered");
+	assert_eq!((state.storage, state.ends), (2 << 30, Some(now + 60 * DAY)));
+	// Another replica renews nothing, even one listed, and is refused; so is a token of the
+	// relay's own key for the mailbox, as the plan's issuer is another.
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let newer = token(3, 3 << 30, now + 90 * DAY);
+	assert!(matches!(
+		present(&relay, &mut rng, &mut other, &newer),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+	let own = Token::sign_plan(
+		&relay.key,
+		mailbox,
+		9,
+		plan(9 << 30, now + 90 * DAY),
+		now + DAY,
+	);
+	assert!(matches!(
+		present(&relay, &mut rng, &mut owner, &own),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+	assert_eq!(
+		relay.mailboxes.plan(mailbox),
+		Some(plan(2 << 30, now + 60 * DAY))
+	);
+	// A token whose plan ended opens no mailbox.
+	let ended = Token::sign_plan(
+		&issuer,
+		MailboxId::from_random_bytes(rng.bytes()),
+		1,
+		plan(1 << 30, now),
+		now + DAY,
+	);
+	assert!(matches!(
+		present(&relay, &mut rng, &mut owner, &ended),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+}
+
+#[test]
+fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("plan ended");
+	let now = relay.mailboxes.now();
+	let token = Token::sign_plan(
+		&relay.key,
+		MailboxId::from_random_bytes(rng.bytes()),
+		1,
+		Plan {
+			storage: 1 << 30,
+			forwards: true,
+			ends: Some(now + DAY),
+		},
+		now + DAY,
+	);
+	let mailbox = token.mailbox;
+	open_with(&relay, &mut rng, &mut owner, &token);
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let space = owner.spaces()[0];
+	owner.write(&mut rng, space, 1000);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	// The plan ends: the state says when the relay destroys the mailbox, which gives no
+	// guest pass and takes nothing more, while a replica still takes what it holds.
+	relay.mailboxes.set_now(now + DAY);
+	owner.write(&mut rng, space, 2000);
+	owner.of_mut(space).add_blob(&mut rng, 3_000);
+	let (state, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		let state = session.state()?;
+		session.end()?;
+		Ok(state)
+	});
+	let state = state.expect("the state");
+	assert!(state.ended());
+	assert_eq!(state.destroys, Some(now + DAY + 30 * DAY));
+	let reason = relay.refused(&mut rng, &mut owner, mailbox, |mut session, _| {
+		session.guest_pass().map(|_| ())
+	});
+	assert_eq!(reason, Reason::Refused);
+	let (synced, served) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
+		let logs = device.spaces();
+		session.take(device, logs, &mut |_, _, _| true)
+	});
+	served.expect("the relay synced");
+	assert_eq!(totals(&synced.expect("synced")), ((0, 0, 0), (0, 0, 0)));
+	// A replica that sends all the same, as one of an older version, has nothing taken.
+	relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(relay.mailboxes.changes(mailbox, space).len(), 1);
+	let synced = relay.sync(&mut rng, &mut other, mailbox);
+	assert_eq!(
+		totals(&synced).1.0,
+		1,
+		"the first change comes, the second not"
+	);
+	// Once the relay's wait time has passed since the plan's end, the mailbox is gone.
+	relay.mailboxes.set_now(now + DAY + 30 * DAY);
+	let reason = relay.refused(&mut rng, &mut owner, mailbox, |_, _| Ok(()));
+	assert_eq!(reason, Reason::Refused);
+}
+
+#[test]
+fn a_renewal_before_the_mailbox_goes_brings_it_back() {
+	let (mut rng, relay, mut owner, _) = two_devices("renewed late");
+	let now = relay.mailboxes.now();
+	let plan = |ends| Plan {
+		storage: 1 << 30,
+		forwards: false,
+		ends: Some(ends),
+	};
+	let mailbox = MailboxId::from_random_bytes(rng.bytes());
+	let token =
+		|serial, ends, until| Token::sign_plan(&relay.key, mailbox, serial, plan(ends), until);
+	open_with(
+		&relay,
+		&mut rng,
+		&mut owner,
+		&token(1, now + DAY, now + DAY),
+	);
+	// A plan that does not forward gives no guest pass, even while it runs.
+	let reason = relay.refused(&mut rng, &mut owner, mailbox, |mut session, _| {
+		session.guest_pass().map(|_| ())
+	});
+	assert_eq!(reason, Reason::Refused);
+	relay.mailboxes.set_now(now + 10 * DAY);
+	let state = present(
+		&relay,
+		&mut rng,
+		&mut owner,
+		&token(2, now + 40 * DAY, now + 11 * DAY),
+	)
+	.expect("renewed");
+	assert_eq!((state.ends, state.destroys), (Some(now + 40 * DAY), None));
+	let space = owner.spaces()[0];
+	owner.write(&mut rng, space, 1000);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(relay.mailboxes.changes(mailbox, space).len(), 1);
+	// Past the first plan's end and its wait, the renewed mailbox stays.
+	relay.mailboxes.set_now(now + 32 * DAY);
+	let (state, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		let state = session.state()?;
+		session.end()?;
+		Ok(state)
+	});
+	assert!(!state.expect("still there").ended());
 }

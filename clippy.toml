@@ -1,2 +1,2 @@
 # Names that documentation may write without backticks; ".." keeps the defaults.
-doc-valid-idents = ["LazyFS", "MusicBrainz", "NibKeep", "OneDrive", ".."]
+doc-valid-idents = ["LazyFS", "MusicBrainz", "NibKeep", "OneDrive", "SigV4", "ETag", "ETags", ".."]

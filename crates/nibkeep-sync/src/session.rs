@@ -681,6 +681,9 @@ pub(crate) enum Mode {
 	/// The peer is a mailbox: blobs move in the next phase, which nothing announces, and the
 	/// mailbox is put no challenges.
 	Mailbox,
+	/// The peer is a mailbox whose plan ended, which takes nothing: as [`Mode::Mailbox`], but
+	/// the initiator sends it no item.
+	Taking,
 }
 
 /// What an initiator's sync of its spaces did.
@@ -754,11 +757,13 @@ fn sync_space<T: Transport, S: Side>(
 		sent: Counts::default(),
 		received: Counts::default(),
 	};
-	for holding in reconciling.in_order(&have) {
-		send_item(transport, holder, space, &holding, &mut synced.sent)?;
+	if mode != Mode::Taking {
+		for holding in reconciling.in_order(&have) {
+			send_item(transport, holder, space, &holding, &mut synced.sent)?;
+		}
 	}
 	let none = BTreeSet::new();
-	let mailbox = mode == Mode::Mailbox;
+	let mailbox = matches!(mode, Mode::Mailbox | Mode::Taking);
 	for wanted in need.chunks(WANTED_AT_ONCE) {
 		// What came of the chunk before is saved before the other holder sends more.
 		holder.pause()?;

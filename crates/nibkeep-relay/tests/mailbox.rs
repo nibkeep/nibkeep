@@ -1,8 +1,10 @@
 //! A relay's mailboxes in their folder, on a clock that the tests set: each rule of what a
 //! mailbox takes and keeps, of destroy orders and of guest passes
 //! ([Mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md), sections 5
-//! to 7), and the same state once the database is opened again.
+//! to 7), and the same state once the database is opened again. The tests of
+//! [`with_a_bucket`] run those with blobs again, their whole blobs moved to a bucket.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -13,11 +15,11 @@ use nibkeep_log::{
 	AccountPage, Change, Draft, Kind, PageBody, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey,
 	WrappedKey,
 };
-use nibkeep_relay::mailbox::{self, MailboxStore, Settings, Ticked};
-use nibkeep_relay::testing::{TestClock, mailboxes};
+use nibkeep_relay::mailbox::{self, MailboxStore, Renewal, Settings, Ticked};
+use nibkeep_relay::testing::{FakeBucket, TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
 	Access, Caller, Leaving, MOST_OF_ONE_KEY, MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer,
-	MailboxState, Mailboxes, Order, PASS_LIFETIME, Refusal, Token,
+	MailboxState, Mailboxes, Order, PASS_LIFETIME, Plan, Refusal, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -36,6 +38,11 @@ const GIB: u64 = 1 << 30;
 /// The relay's clock when a test begins.
 fn start() -> u64 {
 	millis_at("2027-01-15", 12, 0)
+}
+
+thread_local! {
+	/// Whether the test's mailboxes keep whole blobs in a bucket, as [`with_a_bucket`] sets.
+	static WITH_A_BUCKET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A replica: its key and its endpoint.
@@ -66,6 +73,8 @@ struct World {
 	owner: Device,
 	/// The time of the next change.
 	millis: u64,
+	/// The bucket where whole blobs go, with [`with_a_bucket`].
+	bucket: Option<FakeBucket>,
 }
 
 impl World {
@@ -73,7 +82,19 @@ impl World {
 	fn new(name: &str, settings: Settings, storage: u64) -> Self {
 		let mut rng = TestRng::new(name);
 		let clock = TestClock::at(start());
-		let store = mailboxes(&folder(name), settings, &clock).expect("opens");
+		let bucket = WITH_A_BUCKET
+			.get()
+			.then(|| FakeBucket::start().expect("a bucket"));
+		let folder = match bucket {
+			Some(_) => crate::folder(&format!("{name}-in-a-bucket")),
+			None => crate::folder(name),
+		};
+		let store = mailboxes(&folder, settings, &clock).expect("opens");
+		if let Some(bucket) = &bucket {
+			store
+				.use_bucket(bucket.client().expect("a client"))
+				.expect("takes it");
+		}
 		let relay = Ed25519SigningKey::from_bytes(&rng.bytes());
 		let owner = Device {
 			key: rng.signing_key(),
@@ -96,6 +117,7 @@ impl World {
 			root,
 			owner,
 			millis: start() - DAY,
+			bucket,
 		};
 		let root_bytes = cbor::to_vec(&world.root.change).len()
 			+ world
@@ -206,7 +228,31 @@ impl World {
 	}
 
 	fn tick(&self) -> Ticked {
-		self.store.tick(self.clock.now()).expect("ticks")
+		let ticked = self.store.tick(self.clock.now()).expect("ticks");
+		self.check_bucket();
+		ticked
+	}
+
+	/// Moves the whole blobs to the bucket, with [`with_a_bucket`], as the relay's mover does.
+	fn move_blobs(&self) {
+		if self.bucket.is_some() {
+			self.store.move_to_bucket(&|| false).expect("moves");
+			self.check_bucket();
+		}
+	}
+
+	/// With [`with_a_bucket`], deletes what goes from the bucket, as the relay does, and
+	/// checks that the bucket holds the objects that the database names, and no other.
+	fn check_bucket(&self) {
+		let Some(bucket) = &self.bucket else {
+			return;
+		};
+		self.store.delete_from_bucket(&|| false).expect("deletes");
+		let (named, out) = self.store.named_objects().expect("names");
+		assert!(out.is_empty(), "objects left to delete: {out:?}");
+		let held: BTreeSet<String> = bucket.objects().into_keys().collect();
+		assert_eq!(held, named);
+		assert_eq!(bucket.open_uploads(), 0);
 	}
 
 	/// The mailbox counted what it holds as it went as a count anew does.
@@ -219,6 +265,11 @@ impl World {
 	/// Opens the database again, as the relay does at a restart.
 	fn reopen(&mut self) {
 		self.store = mailboxes(&self.folder(), self.settings, &self.clock).expect("opens again");
+		if let Some(bucket) = &self.bucket {
+			self.store
+				.use_bucket(bucket.client().expect("a client"))
+				.expect("takes it");
+		}
 	}
 
 	fn folder(&self) -> PathBuf {
@@ -272,9 +323,12 @@ impl World {
 			return false;
 		};
 		let mut rest = &bytes[usize::try_from(offset).expect("an offset")..];
-		self.store
+		let whole = self
+			.store
 			.receive_blob_from(&caller, self.space, &offer, offset, &mut rest)
-			.expect("receives")
+			.expect("receives");
+		self.move_blobs();
+		whole
 	}
 
 	/// The blob's bytes, as the mailbox sends them to `to`.
@@ -1162,9 +1216,12 @@ impl World {
 	fn receive(&mut self, from: &Device, offer: &MailboxOffer, offset: u64, bytes: &[u8]) -> bool {
 		let caller = self.caller(from);
 		let mut bytes = bytes;
-		self.store
+		let whole = self
+			.store
 			.receive_blob_from(&caller, self.space, offer, offset, &mut bytes)
-			.expect("receives")
+			.expect("receives");
+		self.move_blobs();
+		whole
 	}
 
 	fn takes_offer(&mut self, from: &Device, offer: &MailboxOffer) -> Option<u64> {
@@ -1808,4 +1865,469 @@ fn a_purge_of_a_change_that_it_does_not_build_on_is_taken_and_may_be_ordered() {
 		.expect("an order");
 	assert_eq!(world.listed(right.id()), Some((2, false)));
 	world.assert_counted();
+}
+
+impl World {
+	/// A token of the relay's for the mailbox, of `serial` and `plan`.
+	fn plan_token(&self, serial: u64, plan: Plan) -> Token {
+		Token::sign_plan(
+			&self.relay,
+			self.mailbox,
+			serial,
+			plan,
+			self.clock.now() + DAY,
+		)
+	}
+
+	fn relay_key(&self) -> [u8; 32] {
+		*self.relay.verifying_key().as_bytes()
+	}
+}
+
+#[test]
+fn a_later_token_of_the_plans_issuer_renews_it_for_any_owner_device_or_the_operator() {
+	let mut world = World::new("mailbox renew", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	world.set_owners(&[&owner, &laptop]);
+	let laptop_caller = world.caller(&laptop);
+	// Another owner device presents a later token: the plan takes its terms.
+	let later = Plan {
+		storage: 2 * GIB,
+		forwards: false,
+		ends: Some(start() + 365 * DAY),
+	};
+	let token = world.plan_token(2, later);
+	assert!(world.store.open(&token, &laptop_caller).expect("renews"));
+	assert_eq!(world.store.plan(world.mailbox).expect("reads"), Some(later));
+	let state = world.state(&laptop);
+	assert_eq!(
+		(state.storage, state.forwards, state.ends, state.destroys),
+		(2 * GIB, false, Some(start() + 365 * DAY), None)
+	);
+	// An earlier one works as a hello, and changes nothing.
+	let first = world.token(GIB);
+	assert!(
+		world
+			.store
+			.open(&first, &laptop_caller)
+			.expect("says hello")
+	);
+	assert_eq!(world.store.plan(world.mailbox).expect("reads"), Some(later));
+	// A replica that is no owner device gets nothing, whatever the token.
+	let outsider = world.device();
+	let outsider_caller = world.caller(&outsider);
+	let third = world.plan_token(3, Plan::lasting(GIB));
+	assert!(!world.store.open(&third, &outsider_caller).expect("refuses"));
+	assert_eq!(world.store.plan(world.mailbox).expect("reads"), Some(later));
+}
+
+#[test]
+fn a_listed_issuers_tokens_work_but_renew_no_plan_of_another_issuer() {
+	let mut world = World::new("mailbox issuers", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop_caller = world.caller(&owner);
+	let third = world.plan_token(3, Plan::lasting(GIB));
+	let set = Plan {
+		storage: 5 * GIB,
+		forwards: true,
+		ends: Some(start() + 30 * DAY),
+	};
+	// Another issuer signs no token of the plan's, listed or not.
+	let other = Ed25519SigningKey::from_bytes(&world.rng.bytes());
+	let issuer = *other.verifying_key().as_bytes();
+	let foreign = Token::sign_plan(&other, world.mailbox, 9, Plan::lasting(GIB), start() + DAY);
+	let relay = world.relay_key();
+	assert_eq!(
+		world.store.renew(&foreign, &relay).expect("renews"),
+		Renewal::NotWorking
+	);
+	assert!(world.store.trust(&issuer).expect("lists"));
+	assert!(!world.store.trust(&issuer).expect("lists"));
+	assert!(world.store.trusts(&issuer).expect("reads"));
+	assert_eq!(
+		world.store.renew(&foreign, &relay).expect("renews"),
+		Renewal::OtherIssuer
+	);
+	assert!(!world.store.open(&foreign, &laptop_caller).expect("refuses"));
+	// The operator gives the relay a later token of its own.
+	assert_eq!(
+		world.store.renew(&third, &relay).expect("renews"),
+		Renewal::Renewed
+	);
+	assert_eq!(
+		world.store.renew(&third, &relay).expect("renews"),
+		Renewal::Current
+	);
+	assert_eq!(
+		world.store.plan(world.mailbox).expect("reads"),
+		Some(Plan::lasting(GIB))
+	);
+	// Or sets the plan directly: a later token still renews it.
+	assert!(world.store.set_plan(world.mailbox, &set).expect("sets"));
+	assert_eq!(world.store.plan(world.mailbox).expect("reads"), Some(set));
+	let fourth = world.plan_token(4, Plan::lasting(3 * GIB));
+	assert_eq!(
+		world.store.renew(&fourth, &relay).expect("renews"),
+		Renewal::Renewed
+	);
+	// A token of a mailbox that none opened renews nothing.
+	let unknown = Token::sign_plan(
+		&world.relay,
+		MailboxId::from_bytes([3; 16]),
+		2,
+		Plan::lasting(GIB),
+		start() + DAY,
+	);
+	assert_eq!(
+		world.store.renew(&unknown, &relay).expect("renews"),
+		Renewal::NoMailbox
+	);
+	assert!(
+		!world
+			.store
+			.set_plan(MailboxId::from_bytes([3; 16]), &set)
+			.expect("sets")
+	);
+	// The list holds as the relay restarts.
+	world.reopen();
+	assert!(world.store.trusts(&issuer).expect("reads"));
+	assert_eq!(
+		world.store.issuers().expect("lists"),
+		BTreeSet::from([issuer])
+	);
+	assert!(world.store.distrust(&issuer).expect("unlists"));
+	assert!(!world.store.distrust(&issuer).expect("unlists"));
+	assert!(!world.store.trusts(&issuer).expect("reads"));
+	assert_eq!(
+		world.store.plan(world.mailbox).expect("reads"),
+		Some(Plan::lasting(3 * GIB))
+	);
+}
+
+#[test]
+fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes_after_the_wait() {
+	let mut world = World::new("mailbox ended", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let replica = world.device();
+	world.set_list(&[&replica]);
+	let ends = start() + DAY;
+	let plan = Plan {
+		storage: GIB,
+		forwards: true,
+		ends: Some(ends),
+	};
+	let relay = world.relay_key();
+	assert_eq!(
+		world
+			.store
+			.renew(&world.plan_token(2, plan), &relay)
+			.expect("renews"),
+		Renewal::Renewed
+	);
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let (bytes, sealed) = world.blob(1000);
+	assert!(world.upload(&owner, &bytes, sealed, true));
+	for device in [&owner, &replica] {
+		let caller = world.caller(device);
+		world.store.welcome(&caller).expect("welcomes");
+	}
+	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
+
+	// Once the plan ended, it takes nothing.
+	world.clock.set(ends);
+	let child = world.change(&owner, &[root.id()], Purges::default());
+	assert!(!world.send(&owner, child.clone()));
+	assert!(!world.send(&replica, child.clone()));
+	let (more, more_sealed) = world.blob(100);
+	assert!(!world.upload(&owner, &more, more_sealed, true));
+	assert_eq!(world.takes(&owner, 100, false), None);
+	let caller = world.caller(&owner);
+	let key: WrappedKey = world.wrapped();
+	assert!(
+		!world
+			.store
+			.receive_record_key(&caller, world.space, world.rng.statement_id(), key)
+			.expect("receives")
+	);
+	let (_, wanted_sealed) = world.blob(10);
+	let wanted_key: WrappedBlobKey = world.wrapped();
+	assert!(
+		!world
+			.store
+			.receive_blob_key(&caller, world.space, wanted_sealed, wanted_key)
+			.expect("receives")
+	);
+	assert_eq!(
+		world
+			.store
+			.wanted_blobs(&caller, world.space, &BTreeSet::new(), 10)
+			.expect("asks"),
+		[]
+	);
+	// It gives what it holds, and its state says when it goes.
+	assert_eq!(world.listed(root.id()), Some((1, true)));
+	assert_eq!(world.download(&replica, &sealed), Some(bytes));
+	let state = world.state(&replica);
+	assert_eq!(state.ends, Some(ends));
+	assert_eq!(state.destroys, Some(ends + 30 * DAY));
+	assert!(state.ended());
+	// It forwards for none of its replicas, and gives no guest pass.
+	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
+	assert!(!world.store.forwards(&owner.endpoint).expect("reads"));
+	assert_eq!(
+		world.store.guest_pass(&caller).expect("asks"),
+		Err(Refusal::NotAllowed)
+	);
+	// Owner devices still order, as they may destroy what it holds.
+	world
+		.order(&Order::Release {
+			log: world.space,
+			blobs: vec![sealed],
+		})
+		.expect("an order");
+	let listed = world.store.mailboxes().expect("lists");
+	assert_eq!(listed[0].destroys, Some(ends + 30 * DAY));
+
+	// The mailbox's own wait time does not put the end off.
+	let set = world.store.set_wait(&caller, 60).expect("sets");
+	assert_eq!(set, Ok(()));
+	world.clock.set(ends + 30 * DAY - 1);
+	assert_eq!(world.tick().ended, 0);
+	world.clock.set(ends + 30 * DAY);
+	assert_eq!(world.tick().ended, 1);
+	assert_eq!(world.store.access(&caller).expect("reads"), None);
+	assert_eq!(world.store.mailboxes().expect("lists"), []);
+	// No token opens it again.
+	let token = world.plan_token(3, Plan::lasting(GIB));
+	assert!(!world.store.open(&token, &caller).expect("refuses"));
+	assert_eq!(
+		world.store.renew(&token, &relay).expect("renews"),
+		Renewal::NoMailbox
+	);
+	assert_eq!(
+		std::fs::read_dir(world.folder().join(mailbox::BLOBS))
+			.expect("lists")
+			.count(),
+		0
+	);
+}
+
+#[test]
+fn a_renewal_before_the_mailbox_goes_brings_it_back() {
+	let mut world = World::new("mailbox ended renewed", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let ends = start() + DAY;
+	let plan = Plan {
+		storage: GIB,
+		forwards: true,
+		ends: Some(ends),
+	};
+	let caller = world.caller(&owner);
+	assert!(
+		world
+			.store
+			.open(&world.plan_token(2, plan), &caller)
+			.expect("renews")
+	);
+	world.clock.set(ends + 10 * DAY);
+	let root = world.root.clone();
+	assert!(!world.send(&owner, root.clone()));
+	// A token that ended works no more: the relay takes none.
+	let token = world.plan_token(3, plan);
+	assert!(!token.works_at(world.clock.now()));
+	let renewed = Plan {
+		storage: GIB,
+		forwards: true,
+		ends: Some(ends + 365 * DAY),
+	};
+	assert!(
+		world
+			.store
+			.open(&world.plan_token(4, renewed), &caller)
+			.expect("renews")
+	);
+	assert!(world.send(&owner, root));
+	assert_eq!(world.state(&owner).destroys, None);
+	world.clock.set(ends + 60 * DAY);
+	assert_eq!(world.tick().ended, 0);
+	assert!(world.access(&owner).is_some());
+}
+
+#[test]
+fn a_plan_without_forwarding_gives_no_guest_pass_and_forwards_for_none() {
+	let mut world = World::new("mailbox no forwarding", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	world.store.welcome(&caller).expect("welcomes");
+	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
+	let plan = Plan {
+		storage: GIB,
+		forwards: false,
+		ends: None,
+	};
+	assert!(world.store.set_plan(world.mailbox, &plan).expect("sets"));
+	assert!(!world.store.forwards(&owner.endpoint).expect("reads"));
+	assert_eq!(
+		world.store.guest_pass(&caller).expect("asks"),
+		Err(Refusal::NotAllowed)
+	);
+	// It takes and gives all the same.
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	assert_eq!(world.listed(root.id()), Some((1, true)));
+	assert!(!world.state(&owner).forwards);
+}
+
+#[test]
+fn the_relay_counts_what_each_mailbox_took_gave_and_answered_by_day() {
+	let mut world = World::new("mailbox usage", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let replica = world.device();
+	world.set_list(&[&replica]);
+	let caller = world.caller(&replica);
+	world.store.welcome(&caller).expect("welcomes");
+	world.store.welcome(&caller).expect("welcomes");
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let (bytes, sealed) = world.blob(1000);
+	assert!(world.upload(&owner, &bytes, sealed, true));
+	let taken = world.state(&owner).uploaded;
+	assert!(taken > 1000);
+	assert_eq!(world.download(&replica, &sealed), Some(bytes));
+	let parcel = world
+		.store
+		.parcel(&caller, world.space, root.id())
+		.expect("reads")
+		.expect("holds it");
+	let parcel_bytes = cbor::to_vec(&parcel.change).len()
+		+ parcel
+			.payload
+			.as_ref()
+			.map_or(0, |payload| cbor::to_vec(payload).len())
+		+ parcel
+			.keys
+			.iter()
+			.map(|key| cbor::to_vec(key).len())
+			.sum::<usize>();
+	let today = start() / DAY;
+	let usage = world.store.usage(None, today).expect("reads");
+	assert_eq!(
+		usage,
+		[mailbox::Usage {
+			mailbox: world.mailbox,
+			day: today,
+			taken,
+			given: 1000 + parcel_bytes as u64,
+			connections: 2,
+		}]
+	);
+	// The next day counts anew, and a mailbox that went keeps its use until it is old.
+	world.clock.set((today + 1) * DAY + 1);
+	world.store.welcome(&caller).expect("welcomes");
+	world.order(&Order::Close).expect("an order");
+	let days = world
+		.store
+		.usage(Some(world.mailbox), today)
+		.expect("reads");
+	assert_eq!(
+		days.iter()
+			.map(|day| (day.day, day.connections))
+			.collect::<Vec<_>>(),
+		[(today, 2), (today + 1, 1)]
+	);
+	world.clock.advance(30 * DAY);
+	assert_eq!(world.tick().orders, 1);
+	assert_eq!(world.store.usage(None, 0).expect("reads").len(), 2);
+	world.clock.set((today + mailbox::USAGE_DAYS + 1) * DAY);
+	world.tick();
+	assert_eq!(
+		world
+			.store
+			.usage(None, 0)
+			.expect("reads")
+			.iter()
+			.map(|day| day.day)
+			.collect::<Vec<_>>(),
+		[today + 1]
+	);
+	assert_eq!(
+		world
+			.store
+			.usage(Some(MailboxId::from_bytes([3; 16])), 0)
+			.expect("reads"),
+		[]
+	);
+}
+
+/// A measurement for the decision on item numbers (`docs/Technical-design.md`, section
+/// 10.9): what a sync with nothing new costs the relay, which reads the log's whole set, for
+/// a log of 100,000 changes. Run it by hand, in release:
+/// `cargo test --release -p nibkeep-relay --features testing --test tests -- --ignored --nocapture whole_set`.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn a_sync_with_nothing_new_reads_the_logs_whole_set() {
+	const CHANGES: usize = 100_000;
+	let mut world = World::new("mailbox whole set", Settings::default(), 64 * GIB);
+	world.clock.set(start() + 3 * DAY);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	let mut parent = root.id();
+	assert!(world.send(&owner, root));
+	let filling = std::time::Instant::now();
+	for _ in 0..CHANGES {
+		let change = world.change(&owner, &[parent], Purges::default());
+		parent = change.id();
+		assert!(world.send(&owner, change));
+	}
+	eprintln!("{CHANGES} changes taken in {:?}", filling.elapsed());
+	let mut times: Vec<std::time::Duration> = (0..11)
+		.map(|_| {
+			let reading = std::time::Instant::now();
+			let held = world.holdings(&owner);
+			let took = reading.elapsed();
+			assert_eq!(held.len(), CHANGES + 1);
+			took
+		})
+		.collect();
+	times.sort_unstable();
+	eprintln!(
+		"the set of {} changes read in {:?} (median of 11, fastest {:?})",
+		CHANGES + 1,
+		times[5],
+		times[0]
+	);
+}
+
+/// The tests with blobs again, their whole blobs moved to a bucket as they come, and what goes
+/// deleted from there at each tick.
+mod with_a_bucket {
+	use super::WITH_A_BUCKET;
+
+	macro_rules! again {
+		($($test:ident),* $(,)?) => {$(
+			#[test]
+			fn $test() {
+				WITH_A_BUCKET.set(true);
+				super::$test();
+			}
+		)*};
+	}
+
+	again!(
+		the_storage_limit_takes_temporary_files_first_then_only_headers_and_keys,
+		the_upload_limit_resets_at_midnight_in_utc_and_counts_an_added_key_against_its_adder,
+		temporary_files_go_after_thirty_days_and_parts_after_a_week,
+		a_released_kept_file_becomes_temporary_once_the_wait_time_ends,
+		a_removed_log_and_a_closed_mailbox_hold_nothing_and_the_token_opens_it_no_more,
+		blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connection,
+		a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone,
+		a_blob_takes_its_size_and_label_from_the_transfer_that_completes_it,
+		a_second_transfer_of_a_blob_on_its_way_is_refused_and_the_first_goes_on,
+		temporary_files_go_for_room_only_as_bytes_that_count_come,
+		what_an_order_hides_is_not_counted_when_it_expires,
+		the_state_shows_what_the_limit_counts,
+		a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes_after_the_wait,
+	);
 }

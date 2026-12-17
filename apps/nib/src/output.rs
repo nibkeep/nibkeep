@@ -8313,6 +8313,10 @@ fn through_json(with: &nibkeep_node::MailboxSyncedWith) -> serde_json::Value {
 		}
 		Err(error) => value["error"] = json!(error.to_string()),
 	}
+	if let Some(ended) = &with.ended {
+		value["plan_ended"] = moment_json(ended.ended);
+		value["destroys"] = moment_json(ended.destroys);
+	}
 	value
 }
 
@@ -8371,8 +8375,133 @@ fn through_lines(
 				numbers_text(&upkeep.objected)
 			)?;
 		}
+		if let Some(ended) = &with.ended {
+			writeln!(output, "{}", ended_text(ended, with.mailbox.own))?;
+		}
 		refused_text(with.refused, output)?;
 		deleted_text(&with.deleted, output)?;
+	}
+	Ok(())
+}
+
+/// A mailbox's plan that ended, for people: dates in UTC, as the relay counts them. Only its
+/// owner renews it, with `nib mailbox renew` if it is `own`.
+fn ended_text(ended: &nibkeep_node::PlanEnded, own: bool) -> String {
+	let utc = jiff::tz::TimeZone::UTC;
+	format!(
+		"Its plan ended {} UTC: it takes nothing more, and its relay destroys it {} UTC unless {}.",
+		moment_text(ended.ended, &utc),
+		moment_text(ended.destroys, &utc),
+		if own {
+			"the plan is renewed with nib mailbox renew"
+		} else {
+			"its owner renews the plan"
+		}
+	)
+}
+
+fn plan_json(state: &nibkeep_node::mailbox::MailboxState) -> serde_json::Value {
+	json!({
+		"storage": state.storage,
+		"forwards": state.forwards,
+		"ends": state.ends.map(moment_json),
+		"destroys": state.destroys.map(moment_json),
+	})
+}
+
+/// Prints a mailbox's plan renewed, as its state reads after.
+pub(crate) fn mailbox_renewed(
+	mailbox: nibkeep_base::MailboxId,
+	state: &nibkeep_node::mailbox::MailboxState,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({"mailbox": mailbox.to_string(), "plan": plan_json(state)}),
+			output,
+		);
+	}
+	let utc = jiff::tz::TimeZone::UTC;
+	writeln!(
+		output,
+		"The plan of your mailbox {mailbox} has {} of storage, {}, and {}.",
+		size_text(state.storage),
+		if state.forwards {
+			"forwarding"
+		} else {
+			"no forwarding"
+		},
+		state.ends.map_or_else(
+			|| "no end".to_owned(),
+			|ends| format!("ends {} UTC", moment_text(ends, &utc))
+		)
+	)?;
+	if let Some(ended) = nibkeep_node::PlanEnded::of(state) {
+		writeln!(output, "{}", ended_text(&ended, true))?;
+	}
+	Ok(())
+}
+
+/// Prints a mailbox's records moved to another relay.
+pub(crate) fn mailbox_moved(
+	(used, to): (
+		&nibkeep_node::UsedMailbox,
+		&([u8; 32], nibkeep_node::Address),
+	),
+	moved: &nibkeep_node::MailboxMoved,
+	names: &[(nibkeep_base::SpaceId, String)],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"mailbox": used.mailbox.to_string(),
+				"relay": nibkeep_node::endpoint_text(&to.0),
+				"at": to.1.to_string(),
+				"moved": moved.moved.iter().map(ToString::to_string).collect::<Vec<_>>(),
+				"left": moved.left.iter().map(ToString::to_string).collect::<Vec<_>>(),
+				"old": through_json(&moved.old),
+			}),
+			output,
+		);
+	}
+	let listed = |spaces: &[nibkeep_base::SpaceId]| {
+		spaces
+			.iter()
+			.map(|space| {
+				names
+					.iter()
+					.find(|(named, _)| named == space)
+					.map_or_else(|| space.to_string(), |(_, name)| shown(name))
+			})
+			.collect::<Vec<_>>()
+			.join(", ")
+	};
+	writeln!(
+		output,
+		"Your mailbox {} answers at {}: its records name it there now in {}.",
+		used.mailbox,
+		to.1,
+		listed(&moved.moved)
+	)?;
+	if !moved.left.is_empty() {
+		writeln!(
+			output,
+			"Another admin wrote its record in {}, which names the old relay until an admin there moves it with nib mailbox move.",
+			listed(&moved.left)
+		)?;
+	}
+	match &moved.old.synced {
+		Ok(_) => writeln!(
+			output,
+			"Left the new records at the old relay too, for your devices that sync only through the mailbox."
+		)?,
+		Err(error) => writeln!(
+			output,
+			"The old relay was not synced with ({error}): your other devices learn of the move at their next sync with this one."
+		)?,
 	}
 	Ok(())
 }
@@ -8652,6 +8781,7 @@ fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
 			// Only of a mailbox of the person's own, whatever its relay answers.
 			value["owner_device"] = json!(welcome.owner && listed.mailbox.own);
 			value["storage"] = json!(state.storage);
+			value["plan"] = plan_json(state);
 			value["used"] = json!(state.used);
 			value["wait_days"] = json!(state.wait);
 			value["orders"] = state
@@ -8723,6 +8853,21 @@ fn listed_text(
 				"days"
 			)
 		)?;
+		match (state.ends, state.destroys) {
+			(_, Some(destroys)) => writeln!(
+				output,
+				"  Its plan ended: it takes nothing, and its relay destroys it {} unless the plan is renewed with nib mailbox renew",
+				moment_text(destroys, zone)
+			)?,
+			(Some(ends), None) => writeln!(output, "  Its plan ends {}", moment_text(ends, zone))?,
+			(None, None) => {}
+		}
+		if !state.forwards {
+			writeln!(
+				output,
+				"  Its relay forwards for its devices only where it forwards for any"
+			)?;
+		}
 	}
 	for open in &state.orders {
 		let when = open.due.map_or_else(

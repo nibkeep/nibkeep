@@ -64,6 +64,35 @@ Your devices order by themselves what your spaces decide: a purge, and a space t
 - `nib mailbox lift 4` lifts the objections to it, after which it waits its time again;
 - `nib mailbox wait 60` makes the mailbox wait 60 days instead, up to 365.
 
+## When its plan ends
+
+A mailbox has a plan, which the relay's operator sets: its size, whether the relay forwards for your devices, and when it ends. `nib mailbox list` shows the end, if it has one. Once it ended, the mailbox takes nothing more, and your devices only take from it, so that what it holds still reaches them. A sync says so, and when the relay destroys the mailbox, 30 days later unless its operator says otherwise:
+
+```console
+$ nib sync
+Synced through your mailbox 5b0c… at relay.example.org:53340: sent nothing, received 3 changes.
+Its plan ended 2027-03-01 00:00 UTC: it takes nothing more, and its relay destroys it 2027-03-31 00:00 UTC unless the plan is renewed with nib mailbox renew.
+```
+
+The operator renews the plan on the relay, or gives you a link that renews it, which you use on one of your devices:
+
+```console
+$ nib mailbox renew 'nibkeep:mailbox/…'
+The plan of your mailbox 5b0c… has 50 GiB of storage, forwarding, and ends 2028-03-01 00:00 UTC.
+```
+
+## When it moves
+
+The relay's operator can move your mailbox to another relay, with all it holds. It keeps its ID, and the operator tells you its new place: the relay's endpoint ID, and the host and port of its mailboxes. On one of your devices:
+
+```console
+$ nib mailbox move 5b0c --to 86m8kcpyd3z3ozun78mcasx81tt9boffc86pfnibqmww7b1swgpo@relay.example.net:53340
+Your mailbox 5b0c… answers at relay.example.net:53340: its records name it there now in Personal, Household.
+Left the new records at the old relay too, for your devices that sync only through the mailbox.
+```
+
+It checks that the mailbox answers there first. Your other devices, and the members of the spaces that you share through it, sync with it there from their next sync. A space where another admin put your mailbox names the old relay until that admin moves it too, with the same command.
+
 ## Pair and invite through the relay
 
 A relay that forwards only for the devices that its operator lists refuses a new device. A link to pair a device, or to invite someone to a space, carries a *guest pass* for an hour when its relay also keeps a mailbox that you use: the new device shows the pass to the relay, which then forwards for it. So `nib device pair --link` and `nib space invite --link` work through such a relay without asking its operator first ([Getting started](Getting-started.md#pair-away-from-home)).

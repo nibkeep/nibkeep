@@ -1,6 +1,7 @@
 //! The program's tests, one binary of them: each file is a module.
 
 mod mailboxes;
+mod moves;
 mod run;
 mod settings;
 
@@ -45,6 +46,24 @@ fn run(arguments: &[&str], variables: &[(&str, OsString)]) -> Output {
 		.stdin(Stdio::null())
 		.output()
 		.expect("runs")
+}
+
+/// Runs `nibrelay` to its end with `input` on its standard input.
+fn run_with_input(arguments: &[&str], variables: &[(&str, OsString)], input: &str) -> Output {
+	use std::io::Write as _;
+	let mut child = nibrelay(arguments, variables)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("starts");
+	child
+		.stdin
+		.take()
+		.expect("its standard input")
+		.write_all(input.as_bytes())
+		.expect("writes");
+	child.wait_with_output().expect("runs")
 }
 
 /// A running `nibrelay`, killed if the test ends before it.

@@ -13,7 +13,7 @@ use nibkeep_crypto::{Ed25519SigningKey, KeyId};
 use nibkeep_log::{Change, Draft, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_node::mailbox::{
 	Access, Caller, Decided, GuestPass, MailboxLink, MailboxOffer, MailboxState, Mailboxes, Order,
-	OrderState, Refusal, Served, Token, respond_mailbox,
+	OrderState, Plan, Refusal, Served, Token, respond_mailbox,
 };
 use nibkeep_node::{Address, MailboxConnector, NodeError, SyncError};
 use nibkeep_relay::mailbox::{MailboxError, MailboxStore, Settings};
@@ -57,6 +57,12 @@ impl Relay {
 	/// A token for `mailbox`, of `storage` bytes, that expires a day after the relay's clock.
 	pub(crate) fn token(&self, mailbox: MailboxId, storage: u64) -> Token {
 		Token::sign(&self.key, mailbox, storage, self.clock.now() + DAY)
+	}
+
+	/// A token for `mailbox` of `plan`, with `serial`, that expires a day after the relay's
+	/// clock.
+	pub(crate) fn plan_token(&self, mailbox: MailboxId, serial: u64, plan: Plan) -> Token {
+		Token::sign_plan(&self.key, mailbox, serial, plan, self.clock.now() + DAY)
 	}
 
 	/// The link that gives `token`, at [`AT`].
@@ -311,6 +317,10 @@ impl Mailboxes for Lying {
 			return Ok(Some(old.clone()));
 		}
 		Ok(welcome)
+	}
+
+	fn trusts(&mut self, issuer: &[u8; 32]) -> Result<bool, LyingError> {
+		Ok(self.store.trusts(issuer)?)
 	}
 
 	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, LyingError> {

@@ -32,6 +32,13 @@ rusqlite = { workspace = true, features = ["array", "fallible_uint"] }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
+# The bucket store: an S3 client, its requests signed with SigV4 (HMAC-SHA256), over HTTPS
+# with the web PKI's roots, and the secret of its keys cleared from memory once dropped.
+hmac = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+webpki-roots = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # Changes, keys and blobs of spaces, which replicas leave in the mailboxes of the tests.
