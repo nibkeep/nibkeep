@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::common::{library, now, this_day, today};
 use nibkeep_model::{FieldName, Name, TypeName, Value, fields};
-use nibkeep_node::{AddedFile, Edit, Kept, Library, NodeError, resolved_path};
+use nibkeep_node::{
+	AddedFile, Edit, Kept, Library, MediaFacts, NodeError, read_media, resolved_path,
+};
 use nibkeep_std::{
 	CAMERA_MAKE, CAMERA_MODEL, CONTENT, DURATION, FILE, FOUND_ON, HEIGHT, LATITUDE, LONGITUDE,
 	MEDIA_TYPE, ORIGIN, ORIGIN_OF, PATH, PHOTO, SIZE, TAKEN, VIDEO, WIDTH,
@@ -267,6 +269,48 @@ fn a_photo_says_when_where_and_by_which_camera_it_was_taken() {
 	assert_eq!(
 		values(&library, photo, &LONGITUDE),
 		[Value::Decimal("18.070000".parse().expect("a decimal"))]
+	);
+}
+
+#[test]
+fn what_a_file_says_of_itself_is_read_without_adding_it() {
+	let files = folder("media read");
+	let photo = read_media(&write(&files, "IMG_2041.JPG", &christmas().jpeg()));
+	assert_eq!(photo.kind, Some(PHOTO));
+	let fields: Vec<FieldName> = photo.values.into_iter().map(|(field, _)| field).collect();
+	let mut taken = vec![
+		TAKEN,
+		CAMERA_MAKE,
+		CAMERA_MODEL,
+		WIDTH,
+		HEIGHT,
+		LATITUDE,
+		LONGITUDE,
+	];
+	taken.sort();
+	assert_eq!(fields, taken);
+	let video = Video {
+		created: Some(1_577_208_600),
+		duration_millis: 12_345,
+		size: (1920, 1080),
+	};
+	assert_eq!(
+		read_media(&write(&files, "first steps.mp4", &video.mp4())).kind,
+		Some(VIDEO)
+	);
+	// A file that is not a photo or a video, or one cut off in its EXIF data, says nothing.
+	let mut cut = christmas().jpeg();
+	cut.truncate(24);
+	for (name, bytes) in [("notes.txt", b"Plums".to_vec()), ("cut.jpg", cut)] {
+		assert_eq!(
+			read_media(&write(&files, name, &bytes)),
+			MediaFacts::default(),
+			"{name}"
+		);
+	}
+	assert_eq!(
+		read_media(&files.join("missing.jpg")),
+		MediaFacts::default()
 	);
 }
 
