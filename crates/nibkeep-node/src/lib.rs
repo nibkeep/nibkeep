@@ -59,6 +59,7 @@ pub use library::import::Imported;
 pub use library::languages::{LanguageSettings, LanguagesFor};
 pub use library::links::{Linking, Links};
 pub use library::listing::Listing;
+pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};

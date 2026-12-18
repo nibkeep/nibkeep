@@ -3,6 +3,7 @@
 //! this over once there are plugins ([7.1](https://github.com/nibkeep/nibkeep/blob/main/docs/Design.md#71-plugins)).
 
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use nibkeep_model::{Decimal, FieldName, Quantity, TypeName, Value};
@@ -25,21 +26,29 @@ const LONGEST_MILLIS: u64 = 10 * 366 * 24 * 60 * 60 * 1_000;
 
 /// What a photo or a video says of itself: its type, and the values of its fields.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Recorded {
-	pub(crate) kind: Option<TypeName>,
-	pub(crate) values: Vec<(FieldName, Value)>,
+pub struct MediaFacts {
+	/// `std.photo` or `std.video`, for one that says anything of itself.
+	pub kind: Option<TypeName>,
+	/// When and where it was taken, by which camera, how large it is and how long a video
+	/// lasts, as far as it says, sorted by field.
+	pub values: Vec<(FieldName, Value)>,
 }
 
-/// Reads what the file at `path` says of itself, if it is a photo, with EXIF data that
-/// names when it was taken or by which camera, or a video, with a picture of a size.
-/// Anything else, and anything that cannot be read, says nothing: a file is added all the
-/// same.
-pub(crate) fn read(path: &Path) -> Recorded {
+/// Reads what the file at `path` says of itself, as adding a file records it: a photo, with
+/// EXIF data that names when it was taken or by which camera, or a video, with a picture of
+/// a size. Anything else, and anything that cannot be read, says nothing, also where the
+/// reader fails on a file that may be anything.
+#[must_use]
+pub fn read_media(path: &Path) -> MediaFacts {
+	catch_unwind(AssertUnwindSafe(|| read(path))).unwrap_or_default()
+}
+
+fn read(path: &Path) -> MediaFacts {
 	let Ok(file) = File::open(path) else {
-		return Recorded::default();
+		return MediaFacts::default();
 	};
 	let Ok(source) = MediaSource::seekable(file) else {
-		return Recorded::default();
+		return MediaFacts::default();
 	};
 	let mut parser = MediaParser::new();
 	match source.kind() {
@@ -53,7 +62,7 @@ pub(crate) fn read(path: &Path) -> Recorded {
 }
 
 /// What EXIF data says of a photo, if it says when it was taken or by which camera.
-fn photo(exif: &Exif) -> Recorded {
+fn photo(exif: &Exif) -> MediaFacts {
 	let mut values = Vec::new();
 	let offset = exif
 		.get(ExifTag::OffsetTimeOriginal)
@@ -70,7 +79,7 @@ fn photo(exif: &Exif) -> Recorded {
 		}
 	}
 	if values.is_empty() {
-		return Recorded::default();
+		return MediaFacts::default();
 	}
 	// A photo turned a quarter, as orientations 5 to 8 say, is as wide as it is stored high.
 	let turned = exif
@@ -92,7 +101,7 @@ fn photo(exif: &Exif) -> Recorded {
 	}
 	values.extend(place(exif.gps_info()));
 	values.sort_by(|(one, _), (other, _)| one.cmp(other));
-	Recorded {
+	MediaFacts {
 		kind: Some(PHOTO),
 		values,
 	}
@@ -100,7 +109,7 @@ fn photo(exif: &Exif) -> Recorded {
 
 /// What a video's tracks say of it, if they hold a picture: audio comes as tracks too.
 /// Which way the picture is turned is not read yet.
-fn video(track: &TrackInfo) -> Recorded {
+fn video(track: &TrackInfo) -> MediaFacts {
 	let mut values = Vec::new();
 	for (field, tag) in [(WIDTH, TrackInfoTag::Width), (HEIGHT, TrackInfoTag::Height)] {
 		if let Some(pixels) = track.get(tag).and_then(pixels) {
@@ -108,7 +117,7 @@ fn video(track: &TrackInfo) -> Recorded {
 		}
 	}
 	if values.is_empty() {
-		return Recorded::default();
+		return MediaFacts::default();
 	}
 	// A header without a creation time counts from 1904, where the time of its kind starts.
 	if let Some(taken) = track
@@ -139,7 +148,7 @@ fn video(track: &TrackInfo) -> Recorded {
 	}
 	values.extend(place(track.gps_info()));
 	values.sort_by(|(one, _), (other, _)| one.cmp(other));
-	Recorded {
+	MediaFacts {
 		kind: Some(VIDEO),
 		values,
 	}
