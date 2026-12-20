@@ -1532,7 +1532,7 @@ fn the_log_show_and_diff_tell_what_changed_of_a_repository_s_record() {
 	git(&test, &proj, &["remote", "set-url", "origin", ssh]);
 	let heading = "edited    proj, a Git repository's remotes, branch or pinned commit\n";
 	let lines = format!(
-		"-remote origin https://example.invalid/proj.git\n+remote origin {ssh}\n branch main\n upstream origin\n"
+		"-remote origin https://example.invalid/proj.git\n+remote origin {ssh}\n branch main -> origin/main\n"
 	);
 	// Before the commit, as it would record it.
 	let diff = test.nib(&["diff"]).expect("diffs");
@@ -1675,6 +1675,72 @@ fn a_branch_that_no_remote_has_is_cloned_as_the_remote_s_own() {
 		.expect("updates");
 	assert!(cloned.contains("cloned    proj"), "{cloned}");
 	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn a_branch_named_otherwise_on_its_remote_is_cloned_by_its_name_there() {
+	let mut test = with_repository("tree git branch named otherwise");
+	let proj = test.here.join("proj");
+	git(&test, &proj, &["switch", "--quiet", "--create", "fix/x"]);
+	// Not pushed yet, it follows nothing; nor does it follow a pull request, which is no
+	// branch.
+	let diff = test.nib(&["diff"]).expect("diffs");
+	assert!(
+		diff.ends_with("\n-branch main -> origin/main\n+branch fix/x\n"),
+		"{diff}"
+	);
+	git(&test, &proj, &["config", "branch.fix/x.remote", "origin"]);
+	git(
+		&test,
+		&proj,
+		&["config", "branch.fix/x.merge", "refs/pull/1/head"],
+	);
+	assert_eq!(test.nib(&["diff"]).expect("diffs"), diff);
+	write(&test.here, "proj/fix.md", "Fix\n");
+	git(&test, &proj, &["add", "fix.md"]);
+	git(&test, &proj, &["commit", "--quiet", "-m", "Fix"]);
+	git(
+		&test,
+		&proj,
+		&["push", "--quiet", "--set-upstream", "origin", "fix/x:bug"],
+	);
+	let diff = test.nib(&["diff"]).expect("diffs");
+	assert!(diff.ends_with("\n+branch fix/x -> origin/bug\n"), "{diff}");
+	test.nib(&["commit", "-m", "Fix x"]).expect("commits");
+	as_never_cloned(&test);
+	let cloned = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
+	assert!(cloned.contains("cloned    proj"), "{cloned}");
+	assert!(proj.join("fix.md").exists());
+	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "fix/x");
+	assert_eq!(
+		git(&test, &proj, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+		"origin/bug"
+	);
+	assert_eq!(test.nib(&["diff"]).expect("diffs"), "No differences\n");
+	// A name that differs in case alone is another too, also where files take it for one.
+	git(&test, &proj, &["push", "--quiet", "origin", "fix/x:CASE"]);
+	git(&test, &proj, &["fetch", "--quiet", "origin"]);
+	git(
+		&test,
+		&proj,
+		&[
+			"switch",
+			"--quiet",
+			"--create",
+			"case",
+			"--track",
+			"origin/CASE",
+		],
+	);
+	test.nib(&["commit", "-m", "Case"]).expect("commits");
+	as_never_cloned(&test);
+	let cloned = test
+		.nib(&["pull", "--no-sync", "--clone"])
+		.expect("updates");
+	assert!(cloned.contains("cloned    proj"), "{cloned}");
+	assert_eq!(git(&test, &proj, &["branch", "--show-current"]), "case");
 }
 
 #[test]

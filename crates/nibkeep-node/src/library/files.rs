@@ -4,7 +4,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,7 +73,7 @@ struct At {
 /// bytes, what a photo or a video says in its headers, and so what rules look at.
 struct Looked {
 	media_type: Option<String>,
-	recorded: media::Recorded,
+	recorded: media::MediaFacts,
 	types: Vec<TypeName>,
 	facts: Facts,
 }
@@ -428,9 +427,7 @@ impl Library {
 				reason: error.to_string(),
 			})?;
 		let media_type = infer::get(&head).map(|kind| kind.mime_type().to_owned());
-		// What a photo or a video says is read from a file that may be anything; a reader
-		// that fails on it says nothing.
-		let recorded = catch_unwind(AssertUnwindSafe(|| media::read(resolved))).unwrap_or_default();
+		let recorded = media::read_media(resolved);
 		let mut types = vec![FILE];
 		types.extend(recorded.kind.clone());
 		let mut facts = Facts {
@@ -927,7 +924,7 @@ fn file_values(
 /// What `from` gives of a file in place of what it says of itself, `recorded`, the time it
 /// was taken as [`super::sources::taken_of`] decides it; and what it says of itself with
 /// that in place.
-fn given_and_said(recorded: &media::Recorded, from: &FileFrom) -> (OwnedValues, OwnedValues) {
+fn given_and_said(recorded: &media::MediaFacts, from: &FileFrom) -> (OwnedValues, OwnedValues) {
 	let mut given = from.values.clone();
 	if let Some(taken) = &from.taken {
 		let own = recorded
@@ -950,7 +947,7 @@ fn given_and_said(recorded: &media::Recorded, from: &FileFrom) -> (OwnedValues, 
 /// The type of a picture that says nothing of itself, by its media type: a photo or a video
 /// all the same, if where it was found says when or where it was taken.
 fn kind_of(
-	recorded: &media::Recorded,
+	recorded: &media::MediaFacts,
 	given: Values<'_>,
 	media_type: Option<&str>,
 ) -> Option<TypeName> {

@@ -88,7 +88,7 @@ std.file                      13 fields  File
 std.film                      16 fields  Film
 std.folder                    3 fields   Folder
 std.game                      16 fields  Game
-std.git-repository            8 fields   Git repository
+std.git-repository            9 fields   Git repository
 std.imported                  4 fields   Imported
 std.login                     13 fields  Login
 std.organization              5 fields   Organization

@@ -68,6 +68,7 @@ pub use library::listing::Listing;
 pub use library::mailboxes::{
 	DEFAULT_KEPT, MOST_MAILBOXES, MailboxRecord, MailboxUse, NamedMailbox, NotARecord, UsedMailbox,
 };
+pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};

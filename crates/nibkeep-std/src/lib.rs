@@ -538,6 +538,11 @@ pub const GIT_BRANCH: FieldName = FieldName::from_static("std.git-branch");
 /// comes from, if it is one of the repository's remotes. A code.
 pub const GIT_UPSTREAM: FieldName = FieldName::from_static("std.git-upstream");
 
+/// The branch that a Git repository's branch follows on its upstream, only present if its
+/// name there is another: the branch's own name, a space, and its name there, which counts
+/// only while the first is the branch recorded. A code.
+pub const GIT_UPSTREAM_BRANCH: FieldName = FieldName::from_static("std.git-upstream-branch");
+
 /// The commit that a Git repository is pinned at, in full, which commits of the tree then
 /// keep as Git says it is: only present if the person pinned it. A code.
 pub const GIT_COMMIT: FieldName = FieldName::from_static("std.git-commit");
@@ -933,7 +938,8 @@ fn tree_types() -> [TypeDef; 5] {
 	let code = || FieldDef::new(ValueKind::Text).code();
 	let integer = || FieldDef::new(ValueKind::Integer);
 	// Version 2 of each type that a commit records added the commit that last recorded it
-	// (technical design: one entity per change).
+	// (technical design: one entity per change). Version 3 of a Git repository added the
+	// name of the branch that its branch follows.
 	let committed_in = || link("std.recorded");
 	[
 		TypeDef::new(TREE, 2)
@@ -949,13 +955,14 @@ fn tree_types() -> [TypeDef; 5] {
 			.with_field(TREE_PATH, code())
 			.with_field(LINK_TARGET, code())
 			.with_field(COMMITTED_IN, committed_in()),
-		TypeDef::new(GIT_REPOSITORY, 2)
+		TypeDef::new(GIT_REPOSITORY, 3)
 			.with_field(fields::NAME, FieldDef::new(ValueKind::Name))
 			.with_field(IN_TREE, link("std.tree-contents"))
 			.with_field(TREE_PATH, code())
 			.with_field(GIT_REMOTE, code().many())
 			.with_field(GIT_BRANCH, code())
 			.with_field(GIT_UPSTREAM, code())
+			.with_field(GIT_UPSTREAM_BRANCH, code())
 			.with_field(GIT_COMMIT, code())
 			.with_field(COMMITTED_IN, committed_in()),
 		// Version 2 counts its commit's parts with `std.parts` alone (technical design: one entity per change).
@@ -1038,7 +1045,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 178] = [
+const LABELS: [(&str, &str); 179] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1208,6 +1215,7 @@ const LABELS: [(&str, &str); 178] = [
 	("std.git-remote", "Remote"),
 	("std.git-branch", "Branch"),
 	("std.git-upstream", "Upstream"),
+	("std.git-upstream-branch", "Upstream branch"),
 	("std.git-commit", "Pinned commit"),
 	("std.plugin-approval", "Plugin approval"),
 	("std.app", "App"),
