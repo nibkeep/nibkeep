@@ -71,6 +71,7 @@ fn described(path: &str, remotes: &[(&str, &str)], digit: char) -> GitRepository
 			.collect(),
 		branch: Some("main".to_owned()),
 		upstream: Some("origin".to_owned()),
+		upstream_branch: Some("main".to_owned()),
 		commit: Some(commit(digit)),
 	}
 }
@@ -1523,8 +1524,8 @@ fn a_revision_s_diff_shows_what_it_changed_of_a_repository_s_record() {
 	assert_eq!(
 		first[1].patch.as_deref(),
 		Some(
-			"--- a/proj\n+++ b/proj\n@@ -0,0 +1,3 @@\n\
-			+remote origin https://example.com/me/proj.git\n+branch main\n+upstream origin\n"
+			"--- a/proj\n+++ b/proj\n@@ -0,0 +1,2 @@\n\
+			+remote origin https://example.com/me/proj.git\n+branch main -> origin/main\n"
 		)
 	);
 	let ssh = ("origin", "git@example.com:me/proj.git");
@@ -1536,9 +1537,9 @@ fn a_revision_s_diff_shows_what_it_changed_of_a_repository_s_record() {
 	assert_eq!(
 		diff[0].patch.as_deref(),
 		Some(
-			"--- a/proj\n+++ b/proj\n@@ -1,3 +1,3 @@\n\
+			"--- a/proj\n+++ b/proj\n@@ -1,2 +1,2 @@\n\
 			-remote origin https://example.com/me/proj.git\n\
-			+remote origin git@example.com:me/proj.git\n branch main\n upstream origin\n"
+			+remote origin git@example.com:me/proj.git\n branch main -> origin/main\n"
 		)
 	);
 	// A pin is a commit, and the only one that shows.
@@ -1579,6 +1580,201 @@ fn a_revision_s_diff_shows_what_it_changed_of_a_repository_s_record() {
 		patch.contains("\n-remote origin git@example.com:me/proj.git\n"),
 		"{patch}"
 	);
+}
+
+#[test]
+fn a_branch_shows_on_one_line_with_the_branch_it_follows() {
+	let fork = ("fork", "git@example.com:me/fork.git");
+	let mut one = One::new("tree git branch line", &[ORIGIN, fork]);
+	let mut lines_after = |upstream: Option<(&str, &str)>| {
+		let mut now = described("proj", &[ORIGIN, fork], 'a');
+		now.branch = Some("fix/x".to_owned());
+		now.upstream = upstream.map(|(remote, _)| remote.to_owned());
+		now.upstream_branch = upstream.map(|(_, there)| there.to_owned());
+		one.commit_with(&[now]);
+		let patch = last_diff(&one)[0].patch.clone().expect("a diff");
+		let changed: Vec<String> = patch
+			.lines()
+			.skip(2)
+			.filter(|line| line.starts_with(['+', '-']))
+			.map(ToOwned::to_owned)
+			.collect();
+		changed
+	};
+	// A branch of its own, not pushed yet.
+	assert_eq!(
+		lines_after(None),
+		["-branch main -> origin/main", "+branch fix/x"]
+	);
+	assert_eq!(
+		lines_after(Some(("origin", "fix/x"))),
+		["-branch fix/x", "+branch fix/x -> origin/fix/x"]
+	);
+	// Named otherwise there, and then on another remote.
+	assert_eq!(
+		lines_after(Some(("origin", "bug"))),
+		[
+			"-branch fix/x -> origin/fix/x",
+			"+branch fix/x -> origin/bug"
+		]
+	);
+	assert_eq!(
+		lines_after(Some(("fork", "fix/x"))),
+		["-branch fix/x -> origin/bug", "+branch fix/x -> fork/fix/x"]
+	);
+}
+
+#[test]
+fn a_branch_s_name_on_its_remote_is_recorded_only_if_it_is_another() {
+	let mut one = One::new("tree git upstream branch", &[ORIGIN]);
+	assert_eq!(one.recorded()[0].upstream_branch, None);
+	let mut renamed = described("proj", &[ORIGIN], 'a');
+	renamed.upstream_branch = Some("trunk".to_owned());
+	assert_eq!(one.commit_with(&[renamed.clone()]).len(), 1);
+	assert_eq!(one.recorded()[0].upstream_branch.as_deref(), Some("trunk"));
+	nibkeep_testkit::assert_empty!(one.commit_with(&[renamed]));
+	one.commit_with(&[described("proj", &[ORIGIN], 'a')]);
+	assert_eq!(one.recorded()[0].upstream_branch, None);
+}
+
+#[test]
+fn a_branch_is_recorded_with_what_it_follows_not_with_what_another_device_s_did() {
+	let fork = ("fork", "git@example.com:me/fork.git");
+	let mut two = Two::new("tree git branch whole", &[ORIGIN, fork]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	let cloned = described("proj", &[ORIGIN, fork], 'a');
+	two.clone_proj(&cloned);
+	let mut on_laptop = cloned.clone();
+	on_laptop.branch = Some("laptop-work".to_owned());
+	on_laptop.upstream = Some("fork".to_owned());
+	on_laptop.upstream_branch = Some("theirs".to_owned());
+	two.one.commit_with(&[on_laptop]);
+	two.sync();
+	// The desk's branch follows `origin`, as the one before it did there.
+	let mut on_desk = cloned;
+	on_desk.branch = Some("desk-work".to_owned());
+	on_desk.upstream_branch = Some("desk-work".to_owned());
+	let at = two.one.tick();
+	two.desk
+		.commit_tree(
+			personal,
+			tree,
+			&Commit::new(None).with_repositories(&[on_desk]),
+			at,
+			&mut two.one.rng,
+		)
+		.expect("commits");
+	let recorded = two.desk.tree_repositories(personal, tree).expect("lists");
+	assert_eq!(recorded[0].branch.as_deref(), Some("desk-work"));
+	assert_eq!(recorded[0].upstream.as_deref(), Some("origin"));
+	assert_eq!(recorded[0].upstream_branch, None);
+}
+
+#[test]
+fn what_a_branch_follows_is_not_recorded_over_the_branch_another_device_switched_to() {
+	let mut two = Two::new("tree git upstream elsewhere", &[ORIGIN]);
+	let personal = two.desk.personal_space();
+	let tree = two.one.tree;
+	two.clone_proj(&described("proj", &[ORIGIN], 'a'));
+	let mut on_laptop = described("proj", &[ORIGIN], 'a');
+	on_laptop.branch = Some("fix/x".to_owned());
+	on_laptop.upstream_branch = Some("fix/x".to_owned());
+	two.one.commit_with(&[on_laptop]);
+	two.sync();
+	// The desk stays on `main`, which follows another branch now.
+	let mut on_desk = described("proj", &[ORIGIN], 'a');
+	on_desk.upstream_branch = Some("trunk".to_owned());
+	let at = two.one.tick();
+	let committed = two
+		.desk
+		.commit_tree(
+			personal,
+			tree,
+			&Commit::new(None).with_repositories(&[on_desk]),
+			at,
+			&mut two.one.rng,
+		)
+		.expect("commits");
+	nibkeep_testkit::assert_empty!(committed.repositories);
+	let recorded = two.desk.tree_repositories(personal, tree).expect("lists");
+	assert_eq!(recorded[0].branch.as_deref(), Some("fix/x"));
+	assert_eq!(recorded[0].upstream_branch, None);
+}
+
+#[test]
+fn a_name_on_the_remote_counts_only_for_the_branch_it_is_of() {
+	let mut one = One::new("tree git upstream of another", &[ORIGIN]);
+	let mut on = |branch: &str, there: &str| {
+		let mut now = described("proj", &[ORIGIN], 'a');
+		now.branch = Some(branch.to_owned());
+		now.upstream_branch = Some(there.to_owned());
+		one.commit_with(&[now]);
+		one.recorded().remove(0)
+	};
+	assert_eq!(on("fix/x", "bug").upstream_branch.as_deref(), Some("bug"));
+	// Another branch that follows the same one is recorded as it is.
+	assert_eq!(on("fix/y", "bug").upstream_branch.as_deref(), Some("bug"));
+	assert_eq!(on("fix/x", "bug").upstream_branch.as_deref(), Some("bug"));
+	// A `nib` that does not know the field switches to another branch and leaves it.
+	let personal = one.library.personal_space();
+	let entity = one.recorded()[0].entity;
+	let at = one.tick();
+	let main = vec![Value::Text("main".to_owned())];
+	one.library
+		.edit_entity(
+			personal,
+			entity,
+			vec![Edit::Set(nibkeep_std::GIT_BRANCH, main)],
+			&common::today(),
+			at,
+			&mut one.rng,
+		)
+		.expect("edits");
+	assert_eq!(one.recorded()[0].branch.as_deref(), Some("main"));
+	assert_eq!(one.recorded()[0].upstream_branch, None);
+	// Nor does it come back with the branch it was of, once a commit saw it.
+	let mut on = |branch: &str, there: &str| {
+		let mut now = described("proj", &[ORIGIN], 'a');
+		now.branch = Some(branch.to_owned());
+		now.upstream_branch = Some(there.to_owned());
+		one.commit_with(&[now]);
+		one.recorded().remove(0)
+	};
+	assert_eq!(on("fix/z", "fix/z").upstream_branch, None);
+	assert_eq!(on("fix/x", "fix/x").upstream_branch, None);
+}
+
+#[test]
+fn a_clone_takes_the_branch_by_its_name_on_the_remote_it_comes_from() {
+	let fork = ("fork", "git@example.com:me/fork.git");
+	let mut two = Two::new("tree git clone upstream branch", &[ORIGIN, fork]);
+	let mut work = described("proj", &[ORIGIN, fork], 'a');
+	work.branch = Some("fix/x".to_owned());
+	work.upstream = Some("fork".to_owned());
+	work.upstream_branch = Some("bug".to_owned());
+	two.one.commit_with(&[work.clone()]);
+	two.sync();
+	let proj = two.proj_to_clone();
+	assert_eq!(proj.remote, "fork");
+	assert_eq!(proj.branch.as_deref(), Some("fix/x"));
+	assert_eq!(proj.remote_branch.as_deref(), Some("bug"));
+	// Nothing Git could read as an option.
+	work.upstream_branch = Some("--upload-pack=touch".to_owned());
+	two.one.commit_with(&[work.clone()]);
+	two.sync();
+	assert!(two.proj_to_clone().refused.is_some());
+	// The name is the followed remote's, and no other's.
+	work.remotes = vec![
+		("origin".to_owned(), ORIGIN.1.to_owned()),
+		("fork".to_owned(), "/mnt/usb/fork.git".to_owned()),
+	];
+	work.upstream_branch = Some("bug".to_owned());
+	two.one.commit_with(&[work]);
+	two.sync();
+	let proj = two.proj_to_clone();
+	assert_eq!(proj.remote, "origin");
+	assert_eq!((proj.remote_branch, proj.refused), (None, None));
 }
 
 #[test]

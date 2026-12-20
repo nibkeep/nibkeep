@@ -148,21 +148,27 @@ impl Git {
 		let branch = self
 			.run(folder, &["symbolic-ref", "--quiet", "--short", "HEAD"])
 			.filter(|branch| !branch.is_empty());
-		let upstream = branch
-			.as_ref()
-			.and_then(|branch| {
+		let follows = branch.as_ref().and_then(|branch| {
+			let setting = |key: &str| {
 				self.run(
 					folder,
-					&["config", "--get", &format!("branch.{branch}.remote")],
+					&["config", "--get", &format!("branch.{branch}.{key}")],
 				)
-			})
+			};
 			// Git takes an address there too: only a remote's name is the upstream.
-			.filter(|remote| remotes.iter().any(|(name, _)| name == remote));
+			let remote = setting("remote")
+				.filter(|remote| remotes.iter().any(|(name, _)| name == remote))?;
+			// Nor is it one if what it follows there is no branch, such as a pull request.
+			let there = setting("merge")?.strip_prefix("refs/heads/")?.to_owned();
+			Some((remote, there))
+		});
+		let (upstream, upstream_branch) = follows.unzip();
 		Some(GitRepository {
 			path: path.to_owned(),
 			remotes,
 			branch,
 			upstream,
+			upstream_branch,
 			commit: self.head(folder),
 		})
 	}
@@ -241,9 +247,10 @@ impl Git {
 
 	/// Clones a repository into `folder`, empty and checked by the engine, as `to` says:
 	/// from its remote, with the address after `--` so that Git never reads it as an option,
-	/// no submodule, its other remotes added, and its branch checked out, at its pinned
-	/// commit if it has one. Only a repository the engine did not refuse comes here. Git
-	/// speaks English here, so that what it says can be told apart.
+	/// no submodule, its other remotes added, and its branch checked out, by its own name if
+	/// the remote has it by another, at its pinned commit if it has one. Only a repository
+	/// the engine did not refuse comes here. Git speaks English here, so that what it says
+	/// can be told apart.
 	///
 	/// # Errors
 	///
@@ -257,11 +264,23 @@ impl Git {
 			// Kept in the clone's own settings, as Git reads such paths only with it there.
 			cloning.arg("--config=core.longpaths=true");
 		}
-		if let Some(branch) = &to.branch {
+		if let Some(branch) = to.remote_branch.as_ref().or(to.branch.as_ref()) {
 			cloning.arg(format!("--branch={branch}"));
 		}
 		cloning.arg("--").arg(&to.address).arg(folder);
 		checked(cloning)?;
+		if let (Some(branch), Some(there)) = (&to.branch, &to.remote_branch) {
+			// It follows the same branch under its new name. Forced, as Windows and macOS take
+			// two names that differ in case alone for one, which Git then says is there; the
+			// clone has no other branch to lose.
+			let mut renaming = self.command();
+			renaming
+				.arg("-C")
+				.arg(folder)
+				.args(["branch", "--move", "--force", "--"])
+				.args([there, branch]);
+			checked(renaming)?;
+		}
 		for (name, address) in &to.others {
 			let mut adding = self.command();
 			adding
@@ -324,6 +343,7 @@ impl Git {
 			drop(place);
 			let without_branch = ToClone {
 				branch: None,
+				remote_branch: None,
 				..repository.clone()
 			};
 			place = library

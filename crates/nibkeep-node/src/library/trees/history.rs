@@ -13,7 +13,8 @@ use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Operation, State, Value, fields};
 use nibkeep_std::{
 	COMMITTED_IN, CONTENT, EXECUTABLE, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
-	GIT_UPSTREAM, IN_TREE, LINK_TARGET, MESSAGE, PARTS, REVISION, SECRET_CONTENT, SIZE, TREE_PATH,
+	GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE, LINK_TARGET, MESSAGE, PARTS, REVISION,
+	SECRET_CONTENT, SIZE, TREE_PATH,
 };
 use nibkeep_time::Timestamp;
 
@@ -1071,6 +1072,7 @@ fn what_it_did(
 			GIT_REMOTE,
 			GIT_BRANCH,
 			GIT_UPSTREAM,
+			GIT_UPSTREAM_BRANCH,
 			GIT_COMMIT,
 			COMMITTED_IN,
 		];
