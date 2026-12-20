@@ -1,5 +1,5 @@
-//! The Git repositories in a tree: references, recorded by their remotes, branches, the
-//! remote that a branch follows, and the commit only if the person pinned it, as `nib` reads
+//! The Git repositories in a tree: references, recorded by their remotes, branches, what
+//! a branch follows on a remote, and the commit only if the person pinned it, as `nib` reads
 //! them from the person's own Git; never file by file. The engine knows nothing of Git: it
 //! records what `nib` gives it, with no credential, and says what a clone may take from what
 //! other devices recorded ([technical design: trees]).
@@ -22,7 +22,8 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Name, Operation, State, Value, fields};
 use nibkeep_std::{
-	GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY, GIT_UPSTREAM, IN_TREE, TREE_PATH,
+	GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY, GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE,
+	TREE_PATH,
 };
 
 use super::commit::{clearing, deleting, moving, replacing};
@@ -54,6 +55,8 @@ pub struct GitRepository {
 	pub branch: Option<String>,
 	/// The name of the remote that the branch follows, if it follows one.
 	pub upstream: Option<String>,
+	/// The name of the branch that it follows there.
+	pub upstream_branch: Option<String>,
 	/// The commit it has checked out, in full, which a commit records if it is pinned.
 	pub commit: Option<String>,
 }
@@ -71,6 +74,8 @@ pub struct RecordedRepository {
 	pub branch: Option<String>,
 	/// The remote that its branch follows.
 	pub upstream: Option<String>,
+	/// The name of the branch that it follows there, if it is another than its own.
+	pub upstream_branch: Option<String>,
 	/// The commit it is pinned at, if the person pinned it.
 	pub pinned: Option<String>,
 	/// Whether this device's copy of the tree holds it.
@@ -94,6 +99,8 @@ pub struct ToClone {
 	pub others: Vec<(String, String)>,
 	/// The branch to check out.
 	pub branch: Option<String>,
+	/// That branch's name on the remote to clone from, if it is another there.
+	pub remote_branch: Option<String>,
 	/// The commit to check out the branch at, if it is pinned.
 	pub pinned: Option<String>,
 	/// The device whose replica recorded the address, as the space names it.
@@ -165,6 +172,7 @@ pub(super) struct Recorded {
 	remotes: BTreeMap<String, Vec<(String, StatementId)>>,
 	branch: Option<String>,
 	upstream: Option<String>,
+	upstream_branch: Option<String>,
 	pinned: Option<String>,
 	/// Every statement that says what it is, where, or what a clone takes: who made them
 	/// tells whether a clone may trust them.
@@ -185,6 +193,7 @@ impl Recorded {
 				.collect(),
 			branch: self.branch.clone(),
 			upstream: self.upstream.clone(),
+			upstream_branch: self.upstream_branch.clone(),
 			pinned: self.pinned.clone(),
 		}
 	}
@@ -197,6 +206,7 @@ struct Record {
 	remotes: BTreeMap<String, Vec<String>>,
 	branch: Option<String>,
 	upstream: Option<String>,
+	upstream_branch: Option<String>,
 	pinned: Option<String>,
 }
 
@@ -212,13 +222,15 @@ impl Record {
 				.collect(),
 			branch: said.branch,
 			upstream: said.upstream,
+			upstream_branch: said.upstream_branch,
 			pinned: None,
 		}
 	}
 
-	/// As a diff shows it: a line for each remote, then the branch, the upstream and the
-	/// pinned commit. A value that another device recorded may hold line breaks, which would
-	/// forge lines, or other control characters: none of them shows.
+	/// As a diff shows it: a line for each remote, then the branch, with the branch it
+	/// follows on a remote, if any, and the pinned commit. A value that another device
+	/// recorded may hold line breaks, which would forge lines, or other control characters:
+	/// none of them shows.
 	fn text(&self) -> String {
 		let mut text = String::new();
 		let mut line = |key: &str, value: &str| {
@@ -232,14 +244,17 @@ impl Record {
 				line("remote", &format!("{name} {address}"));
 			}
 		}
-		for (key, value) in [
-			("branch", &self.branch),
-			("upstream", &self.upstream),
-			("commit", &self.pinned),
-		] {
-			if let Some(value) = value {
-				line(key, value);
+		if let Some(branch) = &self.branch {
+			match &self.upstream {
+				Some(remote) => {
+					let there = self.upstream_branch.as_ref().unwrap_or(branch);
+					line("branch", &format!("{branch} -> {remote}/{there}"));
+				}
+				None => line("branch", branch),
 			}
+		}
+		if let Some(commit) = &self.pinned {
+			line("commit", commit);
 		}
 		text
 	}
@@ -290,14 +305,15 @@ impl RecordChange {
 	/// How it shows in a diff, with `context` unchanged lines around each change.
 	pub(super) fn diff(self, context: usize) -> FileDiff {
 		let TreeChange { path, change } = self.change;
-		let patch = (self.before != self.after).then(|| {
+		let (before, after) = (self.before.text(), self.after.text());
+		let patch = (before != after).then(|| {
 			let from = match &change {
 				Change::Moved { from } => from.as_str(),
 				_ => path.as_str(),
 			};
 			nibkeep_merge::unified(
-				&self.before.text(),
-				&self.after.text(),
+				&before,
+				&after,
 				context,
 				(&format!("a/{from}"), &format!("b/{path}")),
 			)
@@ -330,6 +346,8 @@ struct Snapshot {
 	remotes: BTreeMap<String, String>,
 	branch: Option<String>,
 	upstream: Option<String>,
+	/// Only if it is another than the branch's own name, as it is recorded.
+	upstream_branch: Option<String>,
 	head: Option<String>,
 }
 
@@ -342,16 +360,21 @@ impl Snapshot {
 			.upstream
 			.clone()
 			.filter(|upstream| remotes.contains_key(upstream));
+		let upstream_branch = repository
+			.upstream_branch
+			.clone()
+			.filter(|there| upstream.is_some() && repository.branch.as_ref() != Some(there));
 		Self {
 			remotes,
 			branch: repository.branch.clone(),
 			upstream,
+			upstream_branch,
 			head: repository.commit.clone(),
 		}
 	}
 
-	/// As the index keeps it: a line for each remote, then the branch, upstream and commit,
-	/// none of which holds a line break.
+	/// As the index keeps it: a line for each remote, then the branch, upstream, the
+	/// branch's name there if it is another, and commit, none of which holds a line break.
 	fn to_record(&self) -> String {
 		let mut lines: Vec<String> = self
 			.remotes
@@ -361,6 +384,7 @@ impl Snapshot {
 		for (key, value) in [
 			("branch", &self.branch),
 			("upstream", &self.upstream),
+			("upstream-branch", &self.upstream_branch),
 			("head", &self.head),
 		] {
 			if let Some(value) = value.as_ref().filter(|value| !value.contains('\n')) {
@@ -385,6 +409,7 @@ impl Snapshot {
 				}
 				"branch" => snapshot.branch = Some(rest.to_owned()),
 				"upstream" => snapshot.upstream = Some(rest.to_owned()),
+				"upstream-branch" => snapshot.upstream_branch = Some(rest.to_owned()),
 				"head" => snapshot.head = Some(rest.to_owned()),
 				_ => {}
 			}
@@ -486,6 +511,7 @@ where
 		GIT_REMOTE,
 		GIT_BRANCH,
 		GIT_UPSTREAM,
+		GIT_UPSTREAM_BRANCH,
 		GIT_COMMIT,
 	] {
 		statements.extend(
@@ -495,15 +521,34 @@ where
 				.map(|statement| statement.id),
 		);
 	}
+	let branch = first(&GIT_BRANCH)?;
+	// Only the name of the branch recorded: a `nib` that does not know the field, or two
+	// devices' edits merged, may leave that of another beside it.
+	let mut named = state.current(entity, &GIT_UPSTREAM_BRANCH)?;
+	named.sort_by_key(|statement| statement.id);
+	let upstream_branch = named.iter().find_map(|statement| match &statement.value {
+		Value::Text(text) => text
+			.split_once(' ')
+			.filter(|(here, _)| Some(*here) == branch.as_deref())
+			.map(|(_, there)| there.to_owned()),
+		_ => None,
+	});
 	Ok(Some(Recorded {
 		entity,
 		path,
 		remotes,
-		branch: first(&GIT_BRANCH)?,
+		branch,
 		upstream: first(&GIT_UPSTREAM)?,
+		upstream_branch,
 		pinned: first(&GIT_COMMIT)?,
 		statements,
 	}))
+}
+
+/// The name that a branch has on the remote it follows, as it is recorded: after the
+/// branch's own, which says whose it is.
+fn named_there(branch: &str, there: &str) -> String {
+	format!("{branch} {there}")
 }
 
 /// The remotes of what Git says, as they are recorded: with no credential, by name, and
@@ -522,9 +567,9 @@ fn recordable_remotes(repository: &GitRepository) -> BTreeMap<String, String> {
 }
 
 /// Adds to `plan` what records what changed of a repository here since `before`: remotes
-/// added, changed or removed here, the branch and upstream if they changed here, and the
-/// commit of a pinned one if it moved here. What changed elsewhere stays. Returns what the
-/// tree records of it then.
+/// added, changed or removed here, the branch with what it follows if either changed here,
+/// and the commit of a pinned one if it moved here. What changed elsewhere stays. Returns
+/// what the tree records of it then.
 fn changed<S: Statements>(
 	state: &State<S>,
 	(recorded, repository, before): (&Recorded, &GitRepository, &Snapshot),
@@ -569,25 +614,39 @@ where
 	if !retracted.is_empty() {
 		operations.push(Operation::retract(entity, retracted));
 	}
-	for (field, here, then, recorded) in [
-		(GIT_BRANCH, &now.branch, &before.branch, &mut after.branch),
-		(
-			GIT_UPSTREAM,
-			&now.upstream,
-			&before.upstream,
-			&mut after.upstream,
-		),
-	] {
-		if here != then && here != recorded {
-			recorded.clone_from(here);
+	// What a branch follows is recorded with it, as what another device's branch follows
+	// says nothing of the one here; and so nothing of it is where the tree records another
+	// branch than the one that stayed checked out here.
+	let follows = now.upstream != before.upstream || now.upstream_branch != before.upstream_branch;
+	if now.branch != before.branch || (follows && now.branch == recorded.branch) {
+		let there = |branch: &Option<String>, there: &Option<String>| {
+			Some(named_there(branch.as_ref()?, there.as_ref()?))
+		};
+		for (field, here, recorded) in [
+			(GIT_BRANCH, now.branch.clone(), recorded.branch.clone()),
+			(
+				GIT_UPSTREAM,
+				now.upstream.clone(),
+				recorded.upstream.clone(),
+			),
+			(
+				GIT_UPSTREAM_BRANCH,
+				there(&now.branch, &now.upstream_branch),
+				there(&recorded.branch, &recorded.upstream_branch),
+			),
+		] {
 			match here {
-				Some(value) => {
-					let value = Value::Text(value.clone());
-					operations.push(replacing(state, entity, field, value, rng)?);
-				}
+				// Also a name that is of another branch than the one recorded.
 				None => operations.extend(clearing(state, entity, &field)?),
+				Some(value) if Some(&value) != recorded.as_ref() => {
+					operations.push(replacing(state, entity, field, Value::Text(value), rng)?);
+				}
+				Some(_) => {}
 			}
 		}
+		after.branch.clone_from(&now.branch);
+		after.upstream.clone_from(&now.upstream);
+		after.upstream_branch.clone_from(&now.upstream_branch);
 	}
 	if recorded.pinned.is_some()
 		&& let Some(commit) = now.head.as_ref().filter(|commit| is_commit(commit))
@@ -703,6 +762,7 @@ impl Library {
 					.collect(),
 				branch: recorded.branch,
 				upstream: recorded.upstream,
+				upstream_branch: recorded.upstream_branch,
 				pinned: recorded.pinned,
 			})
 			.collect())
@@ -933,6 +993,10 @@ impl Library {
 		if let Some(upstream) = said.upstream {
 			values.push(NewValue::new(GIT_UPSTREAM, Value::Text(upstream)));
 		}
+		if let (Some(branch), Some(there)) = (&repository.branch, said.upstream_branch) {
+			let value = Value::Text(named_there(branch, &there));
+			values.push(NewValue::new(GIT_UPSTREAM_BRANCH, value));
+		}
 		self.new_entity(space, &[GIT_REPOSITORY], values, rng)
 	}
 
@@ -1121,6 +1185,14 @@ impl Library {
 			Some((name, (address, statement))) => (name.clone(), address.clone(), Some(statement)),
 			None => (String::new(), String::new(), None),
 		};
+		// Only the remote that the branch follows has it by that name.
+		let remote_branch = recorded.upstream_branch.clone().filter(|there| {
+			recorded.upstream.as_ref() == Some(&remote)
+				&& recorded
+					.branch
+					.as_ref()
+					.is_some_and(|branch| branch != there)
+		});
 		let refused = if statement.is_none() {
 			Some("it has no remote".to_owned())
 		} else if !is_safe_tree_path(&recorded.path) || recorded.path.contains(char::is_control) {
@@ -1138,8 +1210,9 @@ impl Library {
 			Some("its remote's name could be read as an option".to_owned())
 		} else if recorded
 			.branch
-			.as_ref()
-			.is_some_and(|branch| !is_safe_name(branch))
+			.iter()
+			.chain(&remote_branch)
+			.any(|branch| !is_safe_name(branch))
 		{
 			Some("its branch's name could be read as an option".to_owned())
 		} else if recorded
@@ -1168,6 +1241,7 @@ impl Library {
 			address,
 			others,
 			branch: recorded.branch.clone(),
+			remote_branch,
 			pinned: recorded.pinned.clone(),
 			recorded_by,
 			refused,
@@ -1326,6 +1400,7 @@ mod tests {
 			],
 			branch: Some("main".to_owned()),
 			upstream: Some("origin".to_owned()),
+			upstream_branch: Some("trunk".to_owned()),
 			commit: Some("a".repeat(40)),
 		});
 		assert_eq!(said.remotes.len(), 1);
