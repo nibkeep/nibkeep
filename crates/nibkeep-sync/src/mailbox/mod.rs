@@ -4,8 +4,8 @@
 //!
 //! A connection has four phases: the hello, requests, a sync of logs, and blobs. The relay
 //! answers with [`respond_mailbox`], over its store, which implements [`Mailboxes`]; the
-//! replica connects with [`MailboxSession`], or presents a guest pass with
-//! [`present_guest`]. The sync of logs is a sync's, and the blobs move as through
+//! replica connects with [`MailboxSession`], presents a guest pass with [`present_guest`], or
+//! looks for the mailboxes that a recovery code opens with [`find_mailboxes`]. The sync of logs is a sync's, and the blobs move as through
 //! `nibkeep/blob/1`, by the code that replicas share.
 
 mod initiate;
@@ -13,17 +13,21 @@ mod link;
 #[cfg(any(test, feature = "testing"))]
 mod memory;
 pub(crate) mod message;
+mod owners;
 mod respond;
 
-pub use initiate::{MailboxSession, MailboxSynced, present_guest};
+pub use initiate::{MailboxSession, MailboxSynced, find_mailboxes, present_guest};
 pub use link::{
-	GuestLink, MailboxLink, NotALink, Plan, TOKEN_CONTEXT, Token, from_z_base_32, z_base_32,
+	GuestLink, MailboxLink, NotALink, Plan, RecoveryLink, TOKEN_CONTEXT, Token, from_z_base_32,
+	z_base_32,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use memory::MemoryMailboxes;
 pub use message::{
-	AddedKey, GuestPass, Leaving, LogState, MailboxState, Order, OrderState, Welcome,
+	AddedKey, FoundMailbox, GuestPass, Leaving, LeavingOwner, LogState, MailboxState, Order,
+	OrderState, RecoveryCopy, RecoveryJoin, RecoveryState, Welcome,
 };
+pub use owners::{OwnerDevice, OwnerDevices, Removal};
 pub use respond::{
 	Access, Caller, Decided, MailboxOffer, Mailboxes, Refusal, Served, respond_mailbox,
 };
@@ -39,8 +43,8 @@ pub const MOST_LOGS: usize = 256;
 /// ([`MAX_MESSAGE_LEN`](crate::MAX_MESSAGE_LEN)).
 pub const MOST_LISTED: usize = 256;
 
-/// How many owner devices a mailbox has at most; it has at least one. As many may be
-/// leaving besides, and as many as [`MOST_LISTED`] a log's list.
+/// How many owner devices a mailbox has at most; it has at least one. It keeps as many that
+/// were removed besides, and [`MOST_LISTED`] removed from a log's list.
 pub const MOST_OWNERS: usize = 64;
 
 /// How many keys that listed replicas added a log has at most: one for each owner device and
@@ -60,6 +64,23 @@ pub const MOST_OBJECTIONS: usize = 256;
 
 /// How many guest passes that have not expired a mailbox has at once at most.
 pub const MOST_PASSES: usize = 16;
+
+/// How many recovery keys a mailbox's recovery file is for at most.
+pub const MOST_RECOVERY_KEYS: usize = 16;
+
+/// How large a mailbox's recovery file is at most, in bytes: 16 codes' entries take some 80 KB.
+pub const MOST_RECOVERY_FILE: usize = 128 << 10;
+
+/// How many of the replicas that became owner devices by a recovery key a mailbox notes at
+/// most.
+pub const MOST_JOINS: usize = 16;
+
+/// How long it notes one: 30 days, in milliseconds.
+pub const JOIN_LIFETIME: u64 = 30 * 86_400_000;
+
+/// How many mailboxes the relay answers at most to one that looks for those of a recovery
+/// key.
+pub const MOST_FOUND: usize = 16;
 
 /// The longest wait time, in days.
 pub const MOST_WAIT_DAYS: u32 = 365;

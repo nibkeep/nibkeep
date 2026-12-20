@@ -10,6 +10,7 @@ use nibkeep_sync::mailbox::{Caller, MOST_OBJECTIONS, MOST_ORDERS, Order, OrderSt
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{bytes, decoded};
+use super::keys;
 use super::store::{change_item, decode_order, drop_keys, encode_order, wait_days};
 use super::{
 	DAY, Hide, LogRow, MailboxError, MailboxStore, Work, add_used, key_id, log_row, recount,
@@ -531,13 +532,10 @@ fn drop_change(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 	Ok(freed)
 }
 
-/// The tables that hold a log's rows by its row number.
-const LOG_TABLES: [&str; 14] = [
-	"listed",
-	"added",
+/// The tables of what a log holds, by its row number.
+const CONTENT_TABLES: [&str; 10] = [
 	"accepted",
 	"parents",
-	"rejected",
 	"waiting",
 	"waiting_on",
 	"payloads",
@@ -546,8 +544,39 @@ const LOG_TABLES: [&str; 14] = [
 	"blob_keys",
 	"pages",
 	"blobs",
-	"gone",
 ];
+
+/// The other tables that name a log by its row number: who may use it, and what it takes no
+/// more.
+const LOG_TABLES: [&str; 4] = ["listed", "added", "rejected", "gone"];
+
+/// Destroys what the logs of a mailbox hold, and leaves the logs, their access lists, the
+/// orders on them, and what they take no more.
+pub(super) fn empty_logs(
+	store: &MailboxStore,
+	db: &Connection,
+	work: &mut Work,
+	mailbox: &[u8],
+) -> Result<(), MailboxError> {
+	let files: Vec<(Vec<u8>, Vec<u8>)> = {
+		let mut query = db.prepare_cached(
+			"SELECT l.log, b.sealed FROM blobs AS b JOIN logs AS l ON l.id = b.log
+			WHERE l.mailbox = ?1",
+		)?;
+		let rows = query.query_map([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
+		rows.collect::<Result<_, _>>()?
+	};
+	for (space, sealed) in files {
+		work.files.push(store.blob_path(mailbox, &space, &sealed));
+	}
+	for table in CONTENT_TABLES {
+		db.prepare_cached(&format!(
+			"DELETE FROM {table} WHERE log IN (SELECT id FROM logs WHERE mailbox = ?1)"
+		))?
+		.execute([mailbox])?;
+	}
+	Ok(())
+}
 
 /// Removes a log and all it holds, what was destroyed in it included, and the orders on it.
 fn remove_log(
@@ -558,7 +587,7 @@ fn remove_log(
 	log: SpaceId,
 	row: i64,
 ) -> Result<(), MailboxError> {
-	for table in LOG_TABLES {
+	for table in CONTENT_TABLES.into_iter().chain(LOG_TABLES) {
 		db.prepare_cached(&format!("DELETE FROM {table} WHERE log = ?1"))?
 			.execute([row])?;
 	}
@@ -571,6 +600,8 @@ fn remove_log(
 			forget(db, mailbox, state.number)?;
 		}
 	}
+	// The guest passes of the keys that stood in this log alone.
+	keys::drop_dependent(db, mailbox)?;
 	work.folders.push(store.log_folder(mailbox, log.as_bytes()));
 	Ok(())
 }
@@ -599,6 +630,9 @@ pub(super) fn close(
 		"hidden",
 		"passes",
 		"uploads",
+		"recovery",
+		"recovery_keys",
+		"recovery_joins",
 	] {
 		db.prepare_cached(&format!("DELETE FROM {table} WHERE mailbox = ?1"))?
 			.execute([mailbox])?;

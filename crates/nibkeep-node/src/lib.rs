@@ -106,10 +106,15 @@ pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
 pub use link::{Link, LinkKind, NotALink, give_guest_pass, keep_link_relay, link_with_guest};
+pub use mailboxes::recovering::{
+	RecoveryMailbox, RecoveryRelay, RecoverySource, join_mailboxes, read_recovery_link,
+	recovery_network,
+};
 pub use mailboxes::{
-	MailboxAsk, MailboxConnector, MailboxMoved, MailboxSyncedWith, MailboxUpkeep, PlanEnded,
-	ask_mailbox, guest_pass_for, mailbox_state, move_mailbox, open_mailbox, present_guest_pass,
-	renew_mailbox, sync_with_mailbox, sync_with_mailboxes,
+	CodeUsed, ForwardsAlone, MailboxAsk, MailboxConnector, MailboxMoved, MailboxNotices,
+	MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff, ask_mailbox, guest_pass_for,
+	mailbox_state, move_mailbox, open_mailbox, present_guest_pass, renew_mailbox,
+	sync_with_mailbox, sync_with_mailboxes,
 };
 pub use network::{
 	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,

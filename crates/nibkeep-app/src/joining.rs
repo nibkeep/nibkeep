@@ -26,7 +26,7 @@ use crate::{Failure, holding, locked, take, wall_millis};
 const JOIN_WAIT: Duration = Duration::from_mins(1);
 
 /// How long a join waits to open the library, for a program that has it to itself.
-const OPEN_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(10);
 
 /// The stop flags of the joins under way, which [`stop`] sets.
 static JOINS: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());

@@ -67,6 +67,8 @@
 //!   shows ([`pairing::add_device`], [`pairing::pairing`], [`pairing::stop_adding`]);
 //!   `stop_adding` answers `{}`;
 //! - `join_space`: joins a space that someone shares ([`joining::join_space`]);
+//! - `join_mailboxes`: takes this device's place at the person's mailboxes with a recovery
+//!   code ([`recovery::join_mailboxes`]);
 //! - `fetch_file`: fetches a file that other devices hold ([`fetching::fetch_file`]);
 //! - `clear_opened`: removes the copies opened before ([`fetching::clear_opened`]);
 //! - `add_backup` and `update_backup`: makes a backup and updates it, or updates one, with
@@ -163,6 +165,8 @@ pub fn answer(op: &str, request: &mut Json) -> Option<Result<Json, Failure>> {
 		}
 		// Joining a space, on a library of its own, so that the window's other calls go on.
 		"join_space" => joining::join_space(request),
+		// And joining the person's mailboxes.
+		"join_mailboxes" => recovery::join_mailboxes(request),
 		"fetch_file" => fetching::fetch_file(request),
 		"clear_opened" => fetching::clear_opened(request),
 		// Updating a backup, with a library of its own, so that the window's other calls go on.

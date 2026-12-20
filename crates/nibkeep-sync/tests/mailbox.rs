@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId, StatementId};
-use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey};
+use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey, SigningKey};
 use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
-	GuestLink, MailboxLink, MailboxSession, MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan,
-	Served, Token, from_z_base_32, present_guest, respond_mailbox, z_base_32,
+	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MailboxLink, MailboxSession,
+	MailboxState, MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan, RecoveryCopy,
+	RecoveryJoin, RecoveryLink, Served, Token, Welcome, find_mailboxes, from_z_base_32,
+	present_guest, respond_mailbox, z_base_32,
 };
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
 use nibkeep_testkit::TestRng;
@@ -174,6 +176,82 @@ impl Relay {
 		served.expect("the relay answered");
 		set.expect("the lists were set");
 	}
+
+	/// Sets the owner devices as `device`, in this order.
+	fn own(&self, rng: &mut TestRng, mailbox: MailboxId, owners: Vec<KeyId>, device: &mut Device) {
+		let (set, served) = self.session(rng, device, mailbox, |mut session, _| {
+			session.set_owners(owners)?;
+			session.end()
+		});
+		served.expect("the relay answered");
+		set.expect("the owner devices were set");
+	}
+
+	/// What the relay answers to `device`'s hello, and the state that it then gives.
+	fn seen(
+		&self,
+		rng: &mut TestRng,
+		device: &mut Device,
+		mailbox: MailboxId,
+	) -> (Welcome, MailboxState) {
+		let (seen, served) = self.session(rng, device, mailbox, |mut session, _| {
+			let welcome = session.welcome().clone();
+			let state = session.state()?;
+			session.end()?;
+			Ok((welcome, state))
+		});
+		served.expect("the relay answered");
+		seen.expect("the device was answered")
+	}
+
+	/// Has the mailbox keep `file` for the recovery codes whose signing keys are `codes`.
+	fn keep_recovery(
+		&self,
+		rng: &mut TestRng,
+		owner: &mut Device,
+		mailbox: MailboxId,
+		codes: &[&SigningKey],
+		file: &[u8],
+	) {
+		let copy = RecoveryCopy {
+			keys: codes.iter().map(|code| code.short_key().id()).collect(),
+			file: file.to_vec(),
+		};
+		let (set, served) = self.session(rng, owner, mailbox, |mut session, _| {
+			session.set_recovery(Some(copy))?;
+			session.end()
+		});
+		served.expect("the relay answered");
+		set.expect("the recovery file was set");
+	}
+
+	/// The mailboxes that a recovery code opens.
+	fn find(&self, rng: &mut TestRng, code: &SigningKey) -> Result<Vec<FoundMailbox>, SyncError> {
+		let from = rng.bytes();
+		self.connect(rng, from, |end| find_mailboxes(end, code)).0
+	}
+
+	/// Makes `device` an owner device by a recovery code: what the relay answered.
+	fn recover(
+		&self,
+		rng: &mut TestRng,
+		device: &Device,
+		mailbox: MailboxId,
+		code: &SigningKey,
+	) -> Result<Welcome, SyncError> {
+		self.connect(rng, device.endpoint(), |end| {
+			let session = MailboxSession::recover(end, device, code, mailbox)?;
+			let welcome = session.welcome().clone();
+			session.end()?;
+			Ok(welcome)
+		})
+		.0
+	}
+}
+
+/// Whether the relay refused what a run asked.
+fn is_refused<R>(result: &Result<R, SyncError>) -> bool {
+	matches!(result, Err(SyncError::Ended(Reason::Refused)))
 }
 
 /// A request that a session makes.
@@ -473,7 +551,7 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 		},
 		Token {
 			plan: Plan {
-				storage: 1,
+				storage: Some(1),
 				..token.plan
 			},
 			..token
@@ -502,7 +580,7 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 		token.mailbox,
 		7,
 		Plan {
-			storage: 5 << 30,
+			storage: Some(5 << 30),
 			forwards: false,
 			ends: Some(token.until - DAY / 2),
 		},
@@ -547,6 +625,33 @@ fn a_link_names_the_relay_its_endpoint_and_the_token_and_reads_back() {
 		"",
 	] {
 		assert!(wrong.parse::<MailboxLink>().is_err(), "{wrong}");
+	}
+	// A link for a recovery, which carries no token.
+	let recover = RecoveryLink {
+		relay: relay.endpoint,
+		at: "[2001:db8::1]:53340".to_owned(),
+	};
+	let text = recover.to_string();
+	assert_eq!(
+		text,
+		format!(
+			"nibkeep:recover/{}?at=%5B2001:db8::1%5D:53340",
+			z_base_32(&relay.endpoint)
+		)
+	);
+	assert_eq!(text.parse::<RecoveryLink>(), Ok(recover.clone()));
+	assert_eq!(
+		text.replacen("?at=", "?later=1&at=", 1)
+			.parse::<RecoveryLink>(),
+		Ok(recover)
+	);
+	for wrong in [
+		"nibkeep:recover/abc?at=a:1".to_owned(),
+		format!("nibkeep:recover/{}", z_base_32(&relay.endpoint)),
+		format!("nibkeep:recover/{}?at=", z_base_32(&relay.endpoint)),
+		with_more,
+	] {
+		assert!(wrong.parse::<RecoveryLink>().is_err(), "{wrong}");
 	}
 	// A guest pass's parameter.
 	let guest = GuestLink {
@@ -674,6 +779,7 @@ fn each_request_is_for_whom_it_says() {
 	let welcome = welcome.expect("a listed replica is answered");
 	assert!(!welcome.owner);
 	assert_eq!(welcome.logs, [spaces[0]]);
+	assert_eq!(welcome.takes, [spaces[0]]);
 	// What only owner devices ask is refused to it, each ending the connection.
 	let (log, other_log) = (spaces[0], spaces[1]);
 	let asks: Vec<(&str, Ask)> = vec![
@@ -694,6 +800,10 @@ fn each_request_is_for_whom_it_says() {
 		(
 			"set the wait",
 			Box::new(|mut session, _| session.set_wait(60)),
+		),
+		(
+			"take the recovery file away",
+			Box::new(|mut session, _| session.set_recovery(None)),
 		),
 		(
 			"add a key to a log not listed",
@@ -722,6 +832,7 @@ fn each_request_is_for_whom_it_says() {
 	let (state, pass) = asked.expect("allowed");
 	// It sees no owner devices, and only its log.
 	assert_eq!(state.owners, Vec::<KeyId>::new());
+	assert_eq!(state.recovery, None);
 	assert_eq!(state.logs.len(), 1);
 	assert_eq!(state.logs[0].list, [listed.id()]);
 	assert_eq!(
@@ -866,8 +977,9 @@ fn two_logs_sync_through_a_mailbox_both_ways() {
 	// Nothing moves after.
 	let synced = relay.sync(&mut rng, &mut owner, mailbox);
 	assert_eq!(totals(&synced), ((0, 0, 0), (0, 0, 0)));
-	// The relay syncs only the logs that a replica may use.
+	// The relay syncs only the logs that a replica may use, or might until the wait passed.
 	relay.list(&mut rng, &mut owner, mailbox, &[]);
+	relay.mailboxes.set_now(relay.mailboxes.now() + 30 * DAY);
 	let (refused, _) = relay.session(&mut rng, &mut other, mailbox, |_, _| Ok(()));
 	assert!(
 		matches!(refused, Err(SyncError::Ended(Reason::Refused))),
@@ -1296,7 +1408,7 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 	let mailbox = MailboxId::from_random_bytes(rng.bytes());
 	let now = relay.mailboxes.now();
 	let plan = |storage, ends| Plan {
-		storage,
+		storage: Some(storage),
 		forwards: true,
 		ends: Some(ends),
 	};
@@ -1313,15 +1425,21 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 	let state = present(&relay, &mut rng, &mut owner, &first_token).expect("opened");
 	assert_eq!(
 		(state.storage, state.forwards, state.ends, state.destroys),
-		(1 << 30, true, Some(now + 30 * DAY), None)
+		(Some(1 << 30), true, Some(now + 30 * DAY), None)
 	);
 	// A newer token renews the plan for an owner device; an older or the same changes
 	// nothing, and still answers it.
 	let renewal = token(2, 2 << 30, now + 60 * DAY);
 	let state = present(&relay, &mut rng, &mut owner, &renewal).expect("renewed");
-	assert_eq!((state.storage, state.ends), (2 << 30, Some(now + 60 * DAY)));
+	assert_eq!(
+		(state.storage, state.ends),
+		(Some(2 << 30), Some(now + 60 * DAY))
+	);
 	let state = present(&relay, &mut rng, &mut owner, &first_token).expect("answered");
-	assert_eq!((state.storage, state.ends), (2 << 30, Some(now + 60 * DAY)));
+	assert_eq!(
+		(state.storage, state.ends),
+		(Some(2 << 30), Some(now + 60 * DAY))
+	);
 	// Another replica renews nothing, even one listed, and is refused; so is a token of the
 	// relay's own key for the mailbox, as the plan's issuer is another.
 	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
@@ -1368,7 +1486,7 @@ fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes() {
 		MailboxId::from_random_bytes(rng.bytes()),
 		1,
 		Plan {
-			storage: 1 << 30,
+			storage: Some(1 << 30),
 			forwards: true,
 			ends: Some(now + DAY),
 		},
@@ -1423,7 +1541,7 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 	let (mut rng, relay, mut owner, _) = two_devices("renewed late");
 	let now = relay.mailboxes.now();
 	let plan = |ends| Plan {
-		storage: 1 << 30,
+		storage: Some(1 << 30),
 		forwards: false,
 		ends: Some(ends),
 	};
@@ -1462,4 +1580,474 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 		Ok(state)
 	});
 	assert!(!state.expect("still there").ended());
+}
+
+/// What only a key that stands may ask, each with its name, for a mailbox with the log `log`.
+fn asks_of_standing(log: SpaceId, number: u64) -> Vec<(&'static str, Ask)> {
+	vec![
+		(
+			"set a log",
+			Box::new(move |mut session, _| session.set_log(log, first(log), Vec::new())),
+		),
+		(
+			"set the owner devices",
+			Box::new(|mut session, device| session.set_owners(vec![device.id()])),
+		),
+		(
+			"add a key",
+			Box::new(move |mut session, _| session.add_key(log, KeyId::from_bytes([7; 32]))),
+		),
+		(
+			"order",
+			Box::new(|mut session, _| session.order(Order::Close).map(|_| ())),
+		),
+		(
+			"cancel",
+			Box::new(move |mut session, _| session.cancel(number)),
+		),
+		("lift", Box::new(move |mut session, _| session.lift(number))),
+		(
+			"set the wait",
+			Box::new(|mut session, _| session.set_wait(60)),
+		),
+		(
+			"a guest pass",
+			Box::new(|mut session, _| session.guest_pass().map(|_| ())),
+		),
+		(
+			"take the recovery file away",
+			Box::new(|mut session, _| session.set_recovery(None)),
+		),
+	]
+}
+
+#[test]
+fn a_removed_owner_device_reads_and_objects_and_no_more() {
+	let (mut rng, relay, mut owner, mut stolen) = two_devices("removed owner device");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let space = owner.spaces()[0];
+	let both = vec![owner.id(), stolen.id()];
+	relay.own(&mut rng, mailbox, both, &mut owner);
+	owner.write(&mut rng, space, 1000);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	// While it was an owner device, it asked for a pass, added a key and made an order.
+	let keys = SpaceKeys::new(0, rng.key());
+	let mut added = Device::new(&mut rng, &[(space, keys)]);
+	let key = added.id();
+	let (made, _) = relay.session(&mut rng, &mut stolen, mailbox, move |mut session, _| {
+		let pass = session.guest_pass()?;
+		session.add_key(space, key)?;
+		let number = session.order(Order::RemoveLog { log: space })?;
+		session.end()?;
+		Ok((pass, number.expect("taken")))
+	});
+	let (pass, number) = made.expect("an owner device may");
+	assert!(
+		relay
+			.seen(&mut rng, &mut added, mailbox)
+			.0
+			.takes
+			.contains(&space)
+	);
+
+	relay.own(&mut rng, mailbox, vec![owner.id()], &mut owner);
+	let until = relay.mailboxes.now() + 30 * DAY;
+	let (welcome, state) = relay.seen(&mut rng, &mut stolen, mailbox);
+	assert!(!welcome.owner);
+	assert_eq!(welcome.logs.len(), 2, "it may read every log");
+	assert_eq!(welcome.takes, Vec::<SpaceId>::new());
+	assert_eq!((state.owners, state.recovery), (Vec::new(), None));
+	let removed = LeavingOwner {
+		key: stolen.id(),
+		until,
+		by: owner.id(),
+		older: false,
+	};
+	assert_eq!(state.leaving, [removed], "it learns who removed it");
+	let (_, state) = relay.seen(&mut rng, &mut owner, mailbox);
+	assert_eq!(
+		(state.owners, state.leaving),
+		(vec![owner.id()], vec![removed])
+	);
+	// Neither the key that it added nor its pass works any more.
+	assert_eq!(
+		relay.refused(&mut rng, &mut added, mailbox, |_, _| Ok(())),
+		Reason::Refused
+	);
+	let new_device = rng.bytes();
+	let (presented, _) = relay.connect(&mut rng, new_device, |end| present_guest(end, &pass.pass));
+	assert!(is_refused(&presented), "{presented:?}");
+	// It changes nothing.
+	for (name, ask) in asks_of_standing(space, number) {
+		assert_eq!(
+			relay.refused(&mut rng, &mut stolen, mailbox, ask),
+			Reason::Refused,
+			"{name}"
+		);
+	}
+	// What it sends is not taken, and it takes what the mailbox holds, sealed.
+	let (cancelled, _) = relay.session(&mut rng, &mut owner, mailbox, move |mut session, _| {
+		session.cancel(number)?;
+		session.end()
+	});
+	cancelled.expect("cancelled");
+	stolen.write(&mut rng, space, 2000);
+	let synced = relay.sync(&mut rng, &mut stolen, mailbox);
+	assert_eq!(totals(&synced), ((0, 0, 0), (1, 0, 0)));
+	assert_eq!(relay.mailboxes.changes(mailbox, space).len(), 1);
+	// An owner device that turned against the others removes one of them, and orders the log
+	// destroyed: the one removed still objects.
+	let (ordered, _) = relay.session(&mut rng, &mut owner, mailbox, move |mut session, _| {
+		let number = session.order(Order::RemoveLog { log: space })?;
+		session.end()?;
+		Ok(number.expect("taken"))
+	});
+	let number = ordered.expect("ordered");
+	let (objected, _) = relay.session(&mut rng, &mut stolen, mailbox, move |mut session, _| {
+		session.object(number)?;
+		session.end()
+	});
+	objected.expect("it may object");
+	let (_, state) = relay.seen(&mut rng, &mut owner, mailbox);
+	assert_eq!(state.orders[0].due, None, "the order stands still");
+	// Once the wait time has passed, the relay knows it no more.
+	relay.mailboxes.set_now(until);
+	assert_eq!(
+		relay.refused(&mut rng, &mut stolen, mailbox, |_, _| Ok(())),
+		Reason::Refused
+	);
+	assert_eq!(relay.seen(&mut rng, &mut owner, mailbox).1.leaving, []);
+}
+
+#[test]
+fn a_key_removed_in_the_middle_of_a_connection_changes_nothing_from_then_on() {
+	let (mut rng, relay, mut owner, mut stolen) = two_devices("removed in the middle");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let space = owner.spaces()[0];
+	let both = vec![owner.id(), stolen.id()];
+	relay.own(&mut rng, mailbox, both, &mut owner);
+	let mut other = TestRng::new("removed in the middle, the other side");
+	stolen.write(&mut rng, space, 1000);
+	// Its connection is open, and the relay told it that it may, when the owner removes it.
+	let (synced, _) = relay.session(&mut rng, &mut stolen, mailbox, |session, stolen| {
+		assert_eq!(session.welcome().takes.len(), 2);
+		relay.own(&mut other, mailbox, vec![owner.id()], &mut owner);
+		let logs = stolen.spaces();
+		session.sync(stolen, logs, &mut |_, _, _| true)
+	});
+	synced.expect("the sync runs, and nothing is taken");
+	assert_eq!(relay.mailboxes.changes(mailbox, space), []);
+	let both = vec![owner.id(), stolen.id()];
+	relay.own(&mut rng, mailbox, both, &mut owner);
+	let reason = relay.refused(&mut rng, &mut stolen, mailbox, |mut session, _| {
+		session.state()?;
+		relay.own(&mut other, mailbox, vec![owner.id()], &mut owner);
+		session.order(Order::Close)
+	});
+	assert_eq!(reason, Reason::Refused);
+}
+
+#[test]
+fn of_two_owner_devices_that_remove_each_other_the_older_stays() {
+	let (mut rng, relay, mut computer, mut phone) = two_devices("each other");
+	let mailbox = relay.opened(&mut rng, &mut computer);
+	let both = vec![computer.id(), phone.id()];
+	relay.own(&mut rng, mailbox, both, &mut computer);
+	// A stolen phone removes the person's computer, which takes itself back, and removes the
+	// phone for good.
+	relay.own(&mut rng, mailbox, vec![phone.id()], &mut phone);
+	let (welcome, state) = relay.seen(&mut rng, &mut computer, mailbox);
+	assert!(!welcome.owner && state.leaving[0].older);
+	for (name, ask) in asks_of_standing(computer.spaces()[0], 1) {
+		if name == "set the owner devices" {
+			continue;
+		}
+		assert_eq!(
+			relay.refused(&mut rng, &mut computer, mailbox, ask),
+			Reason::Refused,
+			"{name}"
+		);
+	}
+	relay.own(&mut rng, mailbox, vec![computer.id()], &mut computer);
+	assert!(relay.seen(&mut rng, &mut computer, mailbox).0.owner);
+	assert_eq!(
+		relay.refused(&mut rng, &mut phone, mailbox, |mut session, device| {
+			session.set_owners(vec![device.id()])
+		}),
+		Reason::Refused
+	);
+	assert_eq!(relay.mailboxes.owners(mailbox), [computer.id()]);
+}
+
+#[test]
+fn a_key_off_an_access_list_reads_that_log_until_the_wait_passes() {
+	let (mut rng, relay, mut owner, mut listed) = two_devices("off a list");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let spaces = owner.spaces();
+	relay.list(&mut rng, &mut owner, mailbox, &[listed.id()]);
+	for space in &spaces {
+		owner.write(&mut rng, *space, 1000);
+		listed.write(&mut rng, *space, 2000);
+	}
+	// It leaves the first log's list, and stays on the second's.
+	let off = spaces[0];
+	let (set, _) = relay.session(&mut rng, &mut owner, mailbox, move |mut session, _| {
+		session.set_log(off, first(off), Vec::new())?;
+		session.end()
+	});
+	set.expect("set");
+	relay.sync(&mut rng, &mut owner, mailbox);
+	let (welcome, state) = relay.seen(&mut rng, &mut listed, mailbox);
+	assert_eq!(welcome.logs.len(), 2);
+	assert_eq!(welcome.takes, [spaces[1]]);
+	let log = state.logs.iter().find(|log| log.log == off).expect("seen");
+	assert_eq!(
+		(log.leaving[0].key, log.leaving[0].by),
+		(listed.id(), owner.id())
+	);
+	let synced = relay.sync(&mut rng, &mut listed, mailbox);
+	assert_eq!(totals(&synced), ((1, 0, 0), (2, 0, 0)));
+	assert_eq!(relay.mailboxes.changes(mailbox, off).len(), 1);
+	assert_eq!(relay.mailboxes.changes(mailbox, spaces[1]).len(), 2);
+	assert_eq!(
+		relay.refused(&mut rng, &mut listed, mailbox, move |mut session, _| {
+			session.add_key(off, KeyId::from_bytes([7; 32]))
+		}),
+		Reason::Refused
+	);
+	// Named again, it stands again.
+	relay.list(&mut rng, &mut owner, mailbox, &[listed.id()]);
+	let synced = relay.sync(&mut rng, &mut listed, mailbox);
+	assert_eq!(totals(&synced).0, (1, 0, 0));
+	let (set, _) = relay.session(&mut rng, &mut owner, mailbox, move |mut session, _| {
+		session.set_log(off, first(off), Vec::new())?;
+		session.end()
+	});
+	set.expect("set");
+	relay.mailboxes.set_now(relay.mailboxes.now() + 30 * DAY);
+	let (welcome, _) = relay.seen(&mut rng, &mut listed, mailbox);
+	assert_eq!(welcome.logs, [spaces[1]]);
+}
+
+#[test]
+fn a_mailbox_that_keeps_nothing_has_its_replicas_forwarded_for_and_takes_nothing() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("forwards alone");
+	let now = relay.mailboxes.now();
+	let id = MailboxId::from_random_bytes(rng.bytes());
+	let token = |serial, plan| Token::sign_plan(&relay.key, id, serial, plan, now + DAY);
+	open_with(&relay, &mut rng, &mut owner, &token(1, Plan::forwarding()));
+	relay.list(&mut rng, &mut owner, id, &[other.id()]);
+	let space = owner.spaces()[0];
+	owner.write(&mut rng, space, 1000);
+	owner.of_mut(space).add_blob(&mut rng, 3_000);
+	let synced = relay.sync(&mut rng, &mut owner, id);
+	assert_eq!(totals(&synced), ((0, 0, 0), (0, 0, 0)));
+	for device in [&mut owner, &mut other] {
+		let (welcome, state) = relay.seen(&mut rng, device, id);
+		assert_eq!((welcome.logs.len(), welcome.takes.len()), (2, 0));
+		assert_eq!((state.storage, state.used, state.empties), (None, 0, None));
+		assert!(state.forwards);
+		// It gives passes, as one that keeps changes does.
+		let (pass, _) = relay.session(&mut rng, device, id, |mut session, _| {
+			let pass = session.guest_pass()?;
+			session.end()?;
+			Ok(pass)
+		});
+		pass.expect("a pass");
+	}
+	// A plan that keeps what comes has the replicas send it.
+	let state = present(
+		&relay,
+		&mut rng,
+		&mut owner,
+		&token(2, Plan::lasting(1 << 30)),
+	);
+	assert_eq!(state.expect("renewed").storage, Some(1 << 30));
+	relay.sync(&mut rng, &mut owner, id);
+	assert_eq!(relay.mailboxes.changes(id, space).len(), 1);
+	// Back to the one that keeps nothing, the mailbox gives what it holds for the relay's
+	// wait time, and then holds nothing, but its logs and their lists.
+	present(&relay, &mut rng, &mut owner, &token(3, Plan::forwarding())).expect("renewed");
+	let (_, state) = relay.seen(&mut rng, &mut owner, id);
+	assert_eq!(state.empties, Some(now + 30 * DAY));
+	let synced = relay.sync(&mut rng, &mut other, id);
+	assert_eq!(totals(&synced).1.0, 1);
+	relay.mailboxes.set_now(now + 30 * DAY);
+	let (welcome, state) = relay.seen(&mut rng, &mut other, id);
+	assert_eq!(welcome.logs.len(), 2);
+	assert_eq!((state.used, state.empties), (0, None));
+	assert_eq!(relay.mailboxes.changes(id, space), []);
+}
+
+#[test]
+fn a_recovery_code_finds_its_mailboxes_and_makes_a_new_owner_device() {
+	let (mut rng, relay, mut owner, mut new) = two_devices("recovery");
+	let space = owner.spaces()[0];
+	owner.write(&mut rng, space, 1000);
+	let (code, unknown) = (rng.signing_key(), rng.signing_key());
+	let older = relay.opened(&mut rng, &mut owner);
+	assert!(is_refused(&relay.find(&mut rng, &code)), "no file there");
+	relay.keep_recovery(&mut rng, &mut owner, older, &[&code], b"the older file");
+	relay.mailboxes.set_now(relay.mailboxes.now() + 1);
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	relay.keep_recovery(&mut rng, &mut owner, mailbox, &[&code], b"the file");
+	// The code finds both, the one opened last first; another code finds none.
+	let found = relay.find(&mut rng, &code).expect("found");
+	assert_eq!(
+		found
+			.iter()
+			.map(|found| (found.mailbox, found.file.as_slice()))
+			.collect::<Vec<_>>(),
+		[
+			(mailbox, b"the file".as_slice()),
+			(older, b"the older file".as_slice())
+		]
+	);
+	assert!(is_refused(&relay.find(&mut rng, &unknown)));
+	assert!(is_refused(
+		&relay.recover(&mut rng, &new, mailbox, &unknown)
+	));
+	// The new device becomes an owner device, the youngest, and takes the log, which the
+	// others learn of.
+	let welcome = relay
+		.recover(&mut rng, &new, mailbox, &code)
+		.expect("taken");
+	assert!(welcome.owner);
+	assert_eq!((welcome.logs.len(), welcome.takes.len()), (2, 2));
+	assert_eq!(relay.mailboxes.owners(mailbox), [owner.id(), new.id()]);
+	let synced = relay.sync(&mut rng, &mut new, mailbox);
+	assert_eq!(totals(&synced).1, (1, 0, 0));
+	let (_, state) = relay.seen(&mut rng, &mut owner, mailbox);
+	let recovery = state.recovery.expect("for an owner device");
+	assert_eq!(recovery.keys, [code.short_key().id()]);
+	assert_eq!(recovery.by, Some(owner.id()));
+	let join = RecoveryJoin {
+		key: new.id(),
+		recovery: code.short_key().id(),
+		at: relay.mailboxes.now(),
+	};
+	assert_eq!(recovery.joins, [join]);
+	// Removed by one that did not know it yet, the code takes it back, and taking the file
+	// away leaves the note.
+	relay.own(&mut rng, mailbox, vec![owner.id()], &mut owner);
+	relay
+		.recover(&mut rng, &new, mailbox, &code)
+		.expect("again");
+	assert_eq!(relay.mailboxes.owners(mailbox), [owner.id(), new.id()]);
+	let (set, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		session.set_recovery(None)?;
+		session.end()
+	});
+	set.expect("taken away");
+	let recovery = relay.seen(&mut rng, &mut owner, mailbox).1.recovery;
+	let recovery = recovery.expect("for an owner device");
+	assert_eq!((recovery.keys, recovery.by), (Vec::new(), None));
+	assert_eq!(recovery.joins, [join]);
+	assert!(is_refused(&relay.recover(&mut rng, &new, mailbox, &code)));
+	assert_eq!(relay.find(&mut rng, &code).expect("the older").len(), 1);
+	relay.mailboxes.set_now(join.at + JOIN_LIFETIME);
+	let recovery = relay.seen(&mut rng, &mut owner, mailbox).1.recovery;
+	assert_eq!(recovery.expect("for an owner device").joins, []);
+}
+
+#[test]
+fn a_recovery_hello_is_for_its_connection_and_its_mailbox() {
+	let (mut rng, relay, mut owner, new) = two_devices("recovery hello");
+	let code = rng.signing_key();
+	let (one, two) = (
+		relay.opened(&mut rng, &mut owner),
+		relay.opened(&mut rng, &mut owner),
+	);
+	for mailbox in [one, two] {
+		relay.keep_recovery(&mut rng, &mut owner, mailbox, &[&code], b"file");
+	}
+	// The relay of another connection, or a hello that names another mailbox or another key
+	// than the code signed, is refused: what a relay saw of a recovery opens nothing.
+	let other = rng.bytes();
+	let (mut ours, mut theirs) = pipes_bound(new.endpoint(), relay.endpoint, rng.bytes(), other);
+	let mut mailboxes = relay.mailboxes.clone();
+	let refused = std::thread::scope(|scope| {
+		let served = scope.spawn(move || respond_mailbox(&mut theirs, &mut mailboxes));
+		let recovered = MailboxSession::recover(&mut ours, &new, &code, one).map(|_| ());
+		drop(ours);
+		served.join().expect("ran").expect_err("refused");
+		recovered
+	});
+	assert!(is_refused(&refused));
+	assert_eq!(relay.mailboxes.owners(one), [owner.id()]);
+}
+
+#[test]
+fn a_recovery_code_works_past_the_plans_end_and_an_order_to_close() {
+	let (mut rng, relay, mut owner, new) = two_devices("recovery late");
+	let now = relay.mailboxes.now();
+	let code = rng.signing_key();
+	let token = Token::sign_plan(
+		&relay.key,
+		MailboxId::from_random_bytes(rng.bytes()),
+		1,
+		Plan {
+			ends: Some(now + DAY),
+			..Plan::lasting(1 << 30)
+		},
+		now + DAY,
+	);
+	let mailbox = token.mailbox;
+	open_with(&relay, &mut rng, &mut owner, &token);
+	relay.keep_recovery(&mut rng, &mut owner, mailbox, &[&code], b"file");
+	let (ordered, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		session.order(Order::Close)?;
+		session.end()
+	});
+	ordered.expect("ordered");
+	relay.mailboxes.set_now(now + 2 * DAY);
+	assert_eq!(relay.find(&mut rng, &code).expect("found").len(), 1);
+	let welcome = relay
+		.recover(&mut rng, &new, mailbox, &code)
+		.expect("taken");
+	assert!(welcome.owner && welcome.takes.is_empty());
+	// With 64 owner devices, it waits for a place.
+	let mut full: Vec<KeyId> = vec![owner.id()];
+	full.extend((1..MOST_OWNERS).map(|_| KeyId::from_bytes(rng.bytes())));
+	relay.own(&mut rng, mailbox, full, &mut owner);
+	let refused = relay.recover(&mut rng, &new, mailbox, &code);
+	assert!(
+		matches!(refused, Err(SyncError::Ended(Reason::Busy))),
+		"{refused:?}"
+	);
+}
+
+#[test]
+fn a_recovery_file_has_its_limits() {
+	let (mut rng, relay, mut owner, _) = two_devices("recovery limits");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let copy = |keys: usize, bytes: usize| RecoveryCopy {
+		keys: (0..keys)
+			.map(|n| KeyId::from_bytes([u8::try_from(n).expect("few"); 32]))
+			.collect(),
+		file: vec![1; bytes],
+	};
+	let most = copy(
+		nibkeep_sync::mailbox::MOST_RECOVERY_KEYS,
+		nibkeep_sync::mailbox::MOST_RECOVERY_FILE,
+	);
+	for wrong in [
+		copy(0, 1),
+		copy(most.keys.len() + 1, 1),
+		copy(1, most.file.len() + 1),
+	] {
+		let (set, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+			session.set_recovery(Some(wrong))
+		});
+		assert!(matches!(set, Err(SyncError::Protocol(_))), "{set:?}");
+	}
+	let (set, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		session.set_recovery(Some(most.clone()))?;
+		let state = session.state()?;
+		session.end()?;
+		Ok(state)
+	});
+	let recovery = set.expect("at the limits").recovery.expect("an owner's");
+	assert_eq!(recovery.keys, most.keys);
 }

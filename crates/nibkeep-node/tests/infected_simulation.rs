@@ -18,19 +18,20 @@
 //! some let hours or days pass, so that orders fall due. The infected device states mailbox
 //! records of its choosing, opens a mailbox of its own, makes orders, cancels, lifts and
 //! objects to them, shortens the wait, adds keys to the lists, sets the owners and lists,
-//! asks for a guest pass, and uploads what nobody can read up to the upload limit, as an
-//! owner device or, as an AI agent's replica, as a member. The honest devices sync through
+//! takes the recovery file away or sets one that nobody opens, asks for a guest pass, and
+//! uploads what nobody can read up to the upload limit, as an owner device or, as an AI
+//! agent's replica, as a member. The honest devices sync through
 //! the mailbox and then show the same, as when they sync directly; each one syncs with the
 //! mailbox twice before an order of the infected device's falls due, and the mailbox then
 //! destroys nothing whole that an honest device made and the other may still need, also
-//! where the infected device set the owners to itself alone, as a removal waits for the wait
-//! time, so that the others name themselves again; the mailbox lists nothing that an open
+//! where the infected device set the owners to itself alone, as the others, owner devices
+//! before it, take their places back at their next syncs; the mailbox lists nothing that an open
 //! order hides, and what it serves counts on an honest device only as it would from a
 //! peer, as the honest devices' checks above say; an AI agent's replica never
 //! becomes an owner device; and once the infected device is revoked, the next sync of an
-//! honest owner device names it neither among the owners nor on any list, so that it leaves
-//! once the wait has passed, unless it names itself again meanwhile (`docs/Known-limits.md`,
-//! Relays). Once a run, the infected
+//! honest owner device names it neither among the owners nor on any list, and the mailbox
+//! then takes nothing that it asks or sends. Once a run, the infected device takes the
+//! honest ones off the mailbox, and they take their places back. Once a run, the infected
 //! device has a purge of its own carried out, and, where it can, revokes the phone while
 //! the phone revokes it, so that the two revocations meet, as the mailbox would otherwise
 //! tell the phone first.
@@ -60,7 +61,8 @@ use nibkeep_log::{
 };
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
-	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState, Plan, Token,
+	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState, Plan, RecoveryCopy,
+	Token,
 };
 use nibkeep_node::{
 	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
@@ -273,7 +275,7 @@ struct Run {
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 32] = [
+const SITUATIONS: [&str; 33] = [
 	"a forged change counted",
 	"a forged change was set aside",
 	"a forged change was not taken",
@@ -301,6 +303,7 @@ const SITUATIONS: [&str; 32] = [
 	"the mailbox carried out an order of the infected device",
 	"the mailbox hid what an open order names",
 	"the revoked infected device was taken off the owners and lists",
+	"an honest device took its place at the mailbox back",
 	"the infected device filled its uploads",
 	"the infected device opened a mailbox of its own",
 	"the infected device presented a token of the person's mailbox",
@@ -1487,7 +1490,7 @@ impl Run {
 		known: &[(ChangeId, u64, u64)],
 	) -> Purges {
 		let mut purges = Purges::default();
-		if !self.chance(25) {
+		if !self.chance(40) {
 			return purges;
 		}
 		let ids: BTreeSet<ChangeId> = known.iter().map(|(id, _, _)| *id).collect();
@@ -1874,6 +1877,9 @@ impl Run {
 			}
 			_ => self.forge(),
 		}
+		if step == STEPS / 6 {
+			self.infected_takes_over();
+		}
 		if step == STEPS / 4 {
 			self.infected_cleans_up();
 		}
@@ -1981,7 +1987,10 @@ impl Run {
 		let mut store = self.mail.relay.store.clone();
 		let access = Access {
 			owner: true,
+			may_return: false,
 			logs: vec![self.personal()],
+			stands: vec![self.personal()],
+			takes: true,
 		};
 		store
 			.state(&self.reader(), &access)
@@ -2282,6 +2291,22 @@ impl Run {
 			return false;
 		}
 		self.saw("an honest device synced through the mailbox");
+		// The honest devices were owner devices before the infected one: whatever it set, they
+		// are again after their syncs, unless they learned that they are revoked.
+		let revoked = self.revoked_itself(device);
+		check!(
+			self,
+			revoked || ours.upkeep.owner,
+			"the {name}, which is not revoked, is no owner device after its sync"
+		);
+		if ours
+			.notices
+			.taken_off
+			.as_ref()
+			.is_some_and(|off| off.returned)
+		{
+			self.saw("an honest device took its place at the mailbox back");
+		}
 		for open in self
 			.mail
 			.relay
@@ -2382,6 +2407,26 @@ impl Run {
 			);
 		}
 		self.saw("the revoked infected device was taken off the owners and lists");
+		self.check_removed();
+	}
+
+	/// The mailbox gives the infected device, which an owner device took off, no more than
+	/// what it holds, for the wait: it takes nothing from it, and answers it as no owner
+	/// device that may take its place back.
+	fn check_removed(&self) {
+		let mut store = self.mail.relay.store.clone();
+		let caller = Caller {
+			key: self.keys[2].short(),
+			..self.reader()
+		};
+		let access = store.access(&caller).expect("reads");
+		check!(
+			self,
+			access.as_ref().is_none_or(|access| {
+				!access.owner && !access.may_return && access.stands.is_empty()
+			}),
+			"the mailbox takes from the revoked infected device: {access:?}"
+		);
 	}
 
 	/// The honest devices sync through the mailbox one after the other, twice, as devices
@@ -2489,10 +2534,18 @@ impl Run {
 			} else {
 				self.rng.signing_key().id()
 			}),
-			64..70 => {
+			64..66 => Request::Recovery(if self.draw(2) == 0 {
+				None
+			} else {
+				Some(RecoveryCopy {
+					keys: vec![self.rng.signing_key().id()],
+					file: b"a file that nobody opens".to_vec(),
+				})
+			}),
+			66..70 => {
 				// Mostly the owners as they stand, with a key of its own making; now and then
 				// itself alone, which leaves the honest devices out.
-				let mut owners: Vec<KeyId> = if self.draw(8) == 0 {
+				let mut owners: Vec<KeyId> = if self.draw(3) == 0 {
 					Vec::new()
 				} else {
 					self.mailbox_state().owners
@@ -2519,6 +2572,15 @@ impl Run {
 	/// key may write there; then it syncs there what it holds and made up.
 	fn infected_mailbox(&mut self) {
 		self.infected_mailbox_asking(None);
+	}
+
+	/// Once a run, a sixth in: the infected device sets the owner devices to itself alone, if
+	/// it is one, and the honest devices sync through the mailbox, where they take their
+	/// places back.
+	fn infected_takes_over(&mut self) {
+		let own = self.infected_key_id();
+		self.infected_mailbox_asking(Some(Request::Owners(vec![own])));
+		self.mailbox_round();
 	}
 
 	/// Once a run, a quarter in: the infected device orders the person's mailbox to carry out
@@ -2817,7 +2879,7 @@ impl Run {
 			Some(self.mail.relay.token(self.mail.rogue, STORAGE))
 		} else if matches!(request, Request::Renew) {
 			let plan = Plan {
-				storage: STORAGE / 2,
+				storage: Some(STORAGE / 2),
 				forwards: false,
 				ends: Some(at),
 			};
@@ -2927,6 +2989,7 @@ enum Request {
 	AddKey(KeyId),
 	Owners(Vec<KeyId>),
 	List(Vec<KeyId>),
+	Recovery(Option<RecoveryCopy>),
 	Pass,
 	Fill,
 	/// It presents a token of the person's mailbox, of the serial that opened it and a
@@ -3112,6 +3175,10 @@ fn ask<T: nibkeep_sync::Transport>(
 			if let Some(first) = first {
 				session.set_log(personal, first, list.clone())?;
 			}
+			None
+		}
+		Request::Recovery(copy) => {
+			session.set_recovery(copy.clone())?;
 			None
 		}
 		Request::Pass => {

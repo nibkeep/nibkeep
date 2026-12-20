@@ -51,6 +51,7 @@ mod purge;
 mod purge_behind;
 mod receiving;
 mod recovering;
+mod recovering_from_mailbox;
 mod recovering_here;
 mod recovering_secrets;
 mod recovering_spaces;

@@ -3326,6 +3326,7 @@ dependencies = [
  "keyring-core",
  "nibkeep-base",
  "nibkeep-crypto",
+ "nibkeep-net",
  "nibkeep-node",
  "nibkeep-std",
  "nibkeep-store",

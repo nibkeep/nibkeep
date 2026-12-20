@@ -243,7 +243,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Phase 6:** S10 (circles) as a test.
 - **Password records:** importers and exporters for CSV and KeePass's KDBX, perhaps as plugins; and an outside security review.
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
-- **Recovery** with no backup, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: with relays, or when there is a need.
+- **Recovery** with no backup and no mailbox, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: when there is a need.
 - **Thin clients,** and old versions thinned out by policy, when a phase needs them.
 
 ### Version 1 of the formats

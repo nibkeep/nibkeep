@@ -72,7 +72,8 @@ pub struct Settings {
 	/// For whom it forwards.
 	pub access: Access,
 	/// For whom a listed relay forwards beside those its list names, as its mailboxes tell:
-	/// asked for each endpoint that the list does not name.
+	/// asked for each endpoint that the list does not name, as it connects and then every
+	/// five [`watch`](Self::watch), for one that they admit no more is let go.
 	pub admits: Option<Admits>,
 	/// What each connection may send through it, in bytes each second, at least
 	/// [`LEAST_RATE`]; with `None`, as much as it can.
@@ -101,16 +102,21 @@ impl Settings {
 	}
 }
 
-/// Whether a listed relay forwards for an endpoint that its list does not name: one that a
-/// mailbox noted, or that presented a guest pass in the last hour
+/// Whether a listed relay forwards for an endpoint that its list does not name: one whose key
+/// stands in a mailbox, or that presented a guest pass in the last hour
 /// ([`MailboxStore::forwards`](crate::mailbox::MailboxStore::forwards)). It may block: the
 /// relay asks it on a thread of its own.
 #[derive(Clone)]
-pub struct Admits(Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>);
+pub struct Admits(Arc<Asks>);
+
+/// What tells an [`Admits`] about an endpoint.
+type Asks = dyn Fn(&EndpointId) -> Option<bool> + Send + Sync;
 
 impl Admits {
-	/// Admits what `admits` says yes to.
-	pub fn new(admits: impl Fn(&EndpointId) -> bool + Send + Sync + 'static) -> Self {
+	/// Admits what `admits` says yes to. Where it says `None`, as it cannot tell now, such as
+	/// while its store does not read, the relay lets no new endpoint in, and lets none of
+	/// those connected go.
+	pub fn new(admits: impl Fn(&EndpointId) -> Option<bool> + Send + Sync + 'static) -> Self {
 		Self(Arc::new(admits))
 	}
 }
@@ -354,6 +360,14 @@ impl Relay {
 		}
 		if let Some((listed, seen)) = listed {
 			let clients = service.map(|service| service.clients().clone());
+			if let (Some(admits), Some(clients)) = (&settings.admits, &clients) {
+				watchers.0.push(tokio::spawn(list::watch_admitted(
+					Arc::clone(&listed),
+					admits.clone(),
+					clients.clone(),
+					settings.watch * 5,
+				)));
+			}
 			watchers.0.push(tokio::spawn(list::watch(
 				listed,
 				seen,

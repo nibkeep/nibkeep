@@ -545,6 +545,107 @@ fn nib_sync_asks_the_program_that_syncs_this_device() {
 	);
 }
 
+/// What a mailbox tells the person reaches them too where another program syncs this device.
+#[test]
+fn nib_sync_tells_what_the_mailboxes_said_to_the_program_that_syncs() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	use nibkeep_node::mailbox::{Caller, Mailboxes as _};
+	let relay = nibkeep_net::testing::TestMailbox::start(&[35; 32]);
+	let mailbox = nibkeep_base::MailboxId::from_bytes([8; 16]);
+	let link = relay.link(relay.token(mailbox, 1 << 30)).to_string();
+	let mut test = library("asks the holder of a mailbox");
+	test.nib(&["mailbox", "open", &link]).expect("opens");
+	let laptop = test.here.join(".nib");
+	let open =
+		|| nibkeep_node::Library::open(&laptop, &nibkeep_node::Unlocker::Keystore).expect("opens");
+	// Another device of the person's, which this one does not know, took it off the mailbox.
+	let mut memory = relay.mailboxes().clone();
+	let caller = |key| Caller {
+		mailbox,
+		key,
+		endpoint: [0; 32],
+	};
+	let own = open()
+		.replicas()
+		.expect("lists")
+		.into_iter()
+		.find(|replica| replica.this)
+		.and_then(|replica| replica.signing)
+		.expect("its key")
+		.short();
+	let thief = nibkeep_testkit::TestRng::new("a thief at a mailbox")
+		.signing_key()
+		.short_key();
+	for (by, owners) in [(own, vec![thief.id(), own.id()]), (thief, vec![thief.id()])] {
+		memory
+			.set_owners(&caller(by), &owners)
+			.expect("sets")
+			.expect("may");
+	}
+	let stop = AtomicBool::new(false);
+	let (port, now) = (free_port(), test.now);
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&laptop, port, None, &stop, now));
+		let records = open()
+			.sync_records(nibkeep_testkit::TestRng::new("a reader"))
+			.expect("records");
+		let waited = std::time::Instant::now();
+		while records.holder().expect("reads").is_none() {
+			assert!(
+				waited.elapsed() < std::time::Duration::from_secs(30),
+				"held"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		let synced = test.nib(&["sync", "--wait", "0"]);
+		let json = test.nib(&["--json", "sync", "--wait", "0"]);
+		let closing = memory.order(&caller(thief), &nibkeep_node::mailbox::Order::Close);
+		stop.store(true, Ordering::SeqCst);
+		closing.expect("orders").expect("may");
+		let synced = synced.expect("syncs");
+		assert!(synced.contains("Asking a test to sync"), "{synced}");
+		assert!(
+			synced.contains(&format!("Your mailbox {mailbox} at {}: synced", relay.at())),
+			"{synced}"
+		);
+		assert!(
+			synced.contains(
+				"A device that this library does not list took this device off your mailbox: it takes nothing from this device"
+			),
+			"{synced}"
+		);
+		let json: serde_json::Value = serde_json::from_str(&json.expect("syncs")).expect("JSON");
+		assert_eq!(json[0]["mailbox"]["mailbox"], mailbox.to_string(), "{json}");
+		assert_eq!(json[0]["error"], serde_json::Value::Null, "{json}");
+		assert_eq!(json[0]["taken_off"]["by"], thief.id().to_text(), "{json}");
+	});
+	// A mailbox that is not reached fails the sync there as it does where nib syncs itself.
+	drop(relay);
+	let stop = AtomicBool::new(false);
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&laptop, port, None, &stop, now + 60_000));
+		let records = open()
+			.sync_records(nibkeep_testkit::TestRng::new("a later reader"))
+			.expect("records");
+		let waited = std::time::Instant::now();
+		while records.holder().expect("reads").is_none() {
+			assert!(
+				waited.elapsed() < std::time::Duration::from_secs(30),
+				"held"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		test.now = now + 60_000;
+		let synced = test.nib(&["sync", "--wait", "0"]);
+		stop.store(true, Ordering::SeqCst);
+		assert!(
+			matches!(synced, Err(nibkeep_cli::CliError::SyncsFailed(1))),
+			"{synced:?}"
+		);
+	});
+}
+
 #[test]
 fn an_archive_node_waits_the_days_it_is_given_before_purging() {
 	let mut test = library("devices wait");

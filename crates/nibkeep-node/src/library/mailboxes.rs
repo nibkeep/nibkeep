@@ -609,23 +609,56 @@ impl Library {
 	}
 
 	/// The owner devices of this replica's user's mailboxes: the user's replicas that the
-	/// personal space lists and does not revoke, but AI agents', by the IDs of their keys,
-	/// sorted; at most [`MOST_OWNERS`].
+	/// personal space lists and does not revoke, but AI agents', by the IDs of their keys, in
+	/// the order in which the log ranks them when two revoke each other: those listed
+	/// otherwise before those listed through a recovery code, and of each the one listed first
+	/// before the others. At most [`MOST_OWNERS`].
 	///
 	/// # Errors
 	///
 	/// Returns an error if the personal space cannot be read.
 	pub fn owner_devices(&self) -> Result<Vec<KeyId>, NodeError> {
-		let mut owners: BTreeSet<KeyId> = BTreeSet::new();
-		for replica in self.replicas()? {
-			if replica.revoked || replica.ai_agent {
-				continue;
-			}
-			if let Some(key) = &replica.signing {
-				owners.insert(key.id());
-			}
-		}
-		Ok(owners.into_iter().take(MOST_OWNERS).collect())
+		let mut owners: Vec<KeyId> = self
+			.replicas()?
+			.into_iter()
+			.filter(|replica| !replica.revoked && !replica.ai_agent)
+			.filter_map(|replica| replica.signing.map(|key| key.id()))
+			.collect();
+		let open = self.space(self.info.personal)?;
+		open.stored.log().sort_by_added(&mut owners, &open.keys)?;
+		owners.truncate(MOST_OWNERS);
+		Ok(owners)
+	}
+
+	/// The name of the user's device whose replica has `key`, as the personal space tells it;
+	/// `None` if it lists no such replica, or the device has no name.
+	pub(crate) fn device_with(&self, key: KeyId) -> Result<Option<String>, NodeError> {
+		Ok(self
+			.replicas()?
+			.into_iter()
+			.find(|replica| replica.signing.as_ref().map(VerifyingKey::id) == Some(key))
+			.and_then(|replica| replica.device_name))
+	}
+
+	/// Whether the personal space revokes `key` for good, so that it could not revoke back who
+	/// revoked it and stay, and this replica was added there before it.
+	pub(crate) fn revoked_for_good_by_older(&self, key: KeyId) -> Result<bool, NodeError> {
+		let open = self.space(self.info.personal)?;
+		let log = open.stored.log();
+		Ok(log.is_revoked(key, &open.keys)?
+			&& !log.may_revoke_back(key, &open.keys)?
+			&& log.added_before(self.own_key_id(), key, &open.keys)?)
+	}
+
+	/// Whether the personal space lists a replica with `key`, revoked or not.
+	pub(crate) fn knows_replica(&self, key: KeyId) -> Result<bool, NodeError> {
+		let roster = self.roster(self.info.personal)?;
+		Ok(roster.replicas().any(|replica| {
+			roster
+				.keys_of(replica)
+				.iter()
+				.any(|known| known.id() == key)
+		}))
 	}
 
 	/// The access list of a log in a mailbox: the keys of the replicas with which this

@@ -642,7 +642,7 @@ fn initiate_with<T: Transport, H: Holder>(
 		holder,
 		peer: Peer::Replica(peer),
 	};
-	let initiated = sync_spaces(transport, &mut side, agreed, mode)?;
+	let initiated = sync_spaces(transport, &mut side, agreed, |_| mode)?;
 	Ok(Synced {
 		peer,
 		spaces: initiated.spaces,
@@ -681,8 +681,8 @@ pub(crate) enum Mode {
 	/// The peer is a mailbox: blobs move in the next phase, which nothing announces, and the
 	/// mailbox is put no challenges.
 	Mailbox,
-	/// The peer is a mailbox whose plan ended, which takes nothing: as [`Mode::Mailbox`], but
-	/// the initiator sends it no item.
+	/// The peer is a mailbox that takes nothing in this space, as one whose plan ended: as
+	/// [`Mode::Mailbox`], but the initiator sends it no item.
 	Taking,
 }
 
@@ -696,18 +696,19 @@ pub(crate) struct Initiated {
 	pub(crate) blobs_follow: bool,
 }
 
-/// Syncs the spaces agreed on, one after the other, as the initiator, then ends the sync.
+/// Syncs the spaces agreed on, one after the other, each in its `mode`, as the initiator, then
+/// ends the sync.
 pub(crate) fn sync_spaces<T: Transport, S: Side>(
 	transport: &mut T,
 	holder: &mut S,
 	agreed: Vec<SpaceId>,
-	mode: Mode,
+	mode: impl Fn(SpaceId) -> Mode,
 ) -> Result<Initiated, SyncError> {
 	let mut spaces = Vec::new();
 	let mut left = Vec::new();
 	let mut blobs_follow = false;
 	for space in agreed {
-		let (synced, asked, follows) = sync_space(transport, holder, space, mode)?;
+		let (synced, asked, follows) = sync_space(transport, holder, space, mode(space))?;
 		spaces.push(synced);
 		if !asked.is_empty() {
 			left.push((space, asked));

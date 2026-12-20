@@ -2,7 +2,8 @@
 //! person types the code at a terminal, where alone nib reads it. The new computer has the
 //! library and its passwords again, under a new passphrase for them; it keeps the device that
 //! the person still has, as the person answers, and revokes the lost one, which the kept device
-//! learns as it syncs.
+//! learns as it syncs. And a person's only computer lost, with no backup, brought back from the
+//! mailbox that a relay keeps, by the code and the link that nib showed with it.
 
 use std::fs;
 use std::path::PathBuf;
@@ -197,6 +198,89 @@ Synced with nib on desktop: sent 6 changes, received nothing.
 			"nib on desktop (this one)",
 			"nib on laptop (revoked, could revoke back: see nib device revoke; held the secrets)",
 			"nib on restored (holds the secrets)",
+		]
+	);
+}
+
+#[test]
+#[ignore = "end-to-end: cargo end-to-end"]
+fn a_lost_computer_is_brought_back_with_a_recovery_code_from_its_mailbox() {
+	let test = EndToEnd::new("recovered-mailbox");
+	let relay = test.relay_with_mailboxes();
+	let laptop = test.device("laptop");
+	laptop
+		.nib(&[
+			"init",
+			"--name",
+			"Ada",
+			"--device",
+			"laptop",
+			"--languages",
+			"en",
+		])
+		.ok();
+	laptop
+		.nib(&["mailbox", "open", &relay.mailbox_link("1GiB")])
+		.ok();
+	laptop.nib(&["new", "person", "name=Ada Lovelace"]).ok();
+	fs::write(laptop.library().join("report.txt"), "Quarterly report.\n").expect("writes");
+	laptop.nib(&["file", "add", "report.txt"]).ok();
+
+	// The code is shown with the link of the mailbox's relay, to write down together.
+	let mut making = laptop.start_at_terminal(&["recovery", "new"]);
+	let code = making.wait_until("a recovery code", printed_code);
+	test.secret(&code);
+	let link = making.wait_until("the relay's link", |printed| {
+		printed
+			.lines()
+			.map(str::trim)
+			.find(|line| line.starts_with("nibkeep:recover/"))
+			.map(str::to_owned)
+	});
+	making.answer_unseen("Type the code back, or press Enter to do it later: ", &code);
+	making.finish().ok();
+	laptop.nib(&["sync", "--wait", "0"]).ok();
+
+	// The laptop, the only device, is lost with its library. Nobody changed anything at the
+	// relay: the code and the link bring the library back.
+	fs::remove_dir_all(laptop.library()).expect("the laptop is lost");
+	let restored = test.device("restored");
+	let mut recovering =
+		restored.start_at_terminal(&["recovery", "restore", &link, "--device", "restored"]);
+	recovering.answer_unseen("Your recovery code: ", &code);
+	recovering.answer("Keep laptop (nib)? ", "n");
+	recovering.finish().ok().stdout_eq(str![[r#"
+Brought your library back from your mailbox at [..]. Revoked your other devices, which you lost: laptop. Your recovery code still works, so keep it safe, or replace it: nib recovery new.
+Synced through your mailbox [ID] at [..]: sent [..] changes, received nothing.
+...
+Ada, on restored, in [ROOT]/restored/library
+...
+"#]]);
+	restored
+		.nib(&["show", "Ada Lovelace"])
+		.ok()
+		.stdout_eq(str![[r#"
+Ada Lovelace
+...
+"#]]);
+	let copy = restored.library().join("copy.txt");
+	restored
+		.nib(&[
+			"file",
+			"checkout",
+			"report.txt",
+			copy.to_str().expect("UTF-8"),
+		])
+		.ok();
+	assert_eq!(
+		fs::read_to_string(copy).expect("reads"),
+		"Quarterly report.\n"
+	);
+	assert_eq!(
+		devices(&restored),
+		[
+			"nib on restored (this one)",
+			"nib on laptop (revoked, could revoke back: see nib device revoke)",
 		]
 	);
 }

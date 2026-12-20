@@ -14,10 +14,10 @@ use nibkeep_model::{
 use nibkeep_net::testing::TestMailbox;
 use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order, Plan};
 use nibkeep_node::{
-	Address, DEFAULT_KEPT, Library, LinkKind, MailboxAsk, MailboxRecord, MailboxSyncedWith,
-	MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker, UsedMailbox,
-	ask_mailbox, join_by_link, link_with_guest, mailbox_state, move_mailbox, open_mailbox,
-	renew_mailbox, sync_with_mailboxes,
+	Address, DEFAULT_KEPT, ForwardsAlone, Library, LinkKind, MailboxAsk, MailboxRecord,
+	MailboxSyncedWith, MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker,
+	UsedMailbox, ask_mailbox, join_by_link, link_with_guest, mailbox_state, move_mailbox,
+	open_mailbox, renew_mailbox, sync_with_mailboxes,
 };
 use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
@@ -457,9 +457,9 @@ fn an_owner_device_keeps_the_mailbox_in_step() {
 	let record = open(&mut laptop, &link, DEFAULT_KEPT, &mut rng);
 	let mut at = now() + 1_000;
 	through_mailboxes(&mut laptop, at);
-	// The owner devices are the user's two, and the personal space's log lists nobody else.
-	let mut owners = vec![own_key(&laptop).id(), own_key(&phone).id()];
-	owners.sort_unstable();
+	// The owner devices are the user's two, the laptop, which paired the phone, first, and the
+	// personal space's log lists nobody else.
+	let owners = vec![own_key(&laptop).id(), own_key(&phone).id()];
 	let read = state(&mut laptop);
 	assert_eq!(read.owners, owners);
 	assert_eq!(
@@ -1258,7 +1258,7 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	// The plan ends: the phone's sync sends nothing, and tells when the mailbox goes.
 	let ends = clock.now();
 	let ended = Plan {
-		storage: 1 << 30,
+		storage: Some(1 << 30),
 		forwards: true,
 		ends: Some(ends),
 	};
@@ -1272,7 +1272,7 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	);
 	let synced = through_mailboxes(&mut phone, now() + 5_000);
 	assert_eq!(
-		synced[0].ended,
+		synced[0].notices.ended,
 		Some(PlanEnded {
 			ended: ends,
 			destroys: ends + 30 * DAY,
@@ -1281,7 +1281,7 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	assert_eq!(synced[0].counts(), Ok((0, 0)));
 	// The laptop still takes what the mailbox holds.
 	let synced = through_mailboxes(&mut laptop, now() + 6_000);
-	assert!(synced[0].ended.is_some());
+	assert!(synced[0].notices.ended.is_some());
 	assert!(synced[0].counts().expect("synced").0 > 0);
 	assert!(holds(&laptop, early));
 	assert!(!holds(&laptop, late));
@@ -1298,16 +1298,76 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
 	assert_eq!(
 		(state.storage, state.forwards, state.ends, state.destroys),
-		(2 << 30, true, None, None)
+		(Some(2 << 30), true, None, None)
 	);
 	// Again, it changes nothing.
 	renew_mailbox(&mut phone, &network, &renewal, &now).expect("says hello");
 	drop(network);
 	let synced = through_mailboxes(&mut phone, now() + 7_000);
-	assert_eq!(synced[0].ended, None);
+	assert_eq!(synced[0].notices.ended, None);
 	assert!(synced[0].counts().expect("synced").1 > 0);
 	through_mailboxes(&mut laptop, now() + 8_000);
 	assert!(holds(&laptop, late));
+}
+
+#[test]
+fn a_mailbox_whose_plan_only_forwards_takes_nothing_and_is_no_failure() {
+	let test = "a plan that only forwards";
+	let mut rng = TestRng::new(test);
+	let (store, clock) = relays_store("relay's store, forwards alone");
+	let relay = TestMailbox::serve(&[25; 32], store.clone());
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut laptop = pair_device(&mut phone, test, "laptop", &mut rng);
+	let mailbox = MailboxId::from_bytes([25; 16]);
+	let personal = phone.personal_space();
+	let link = relay.link(relay.plan_token(mailbox, 1, Plan::forwarding()));
+	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let (first, second) = sync_in_memory(&mut phone, &mut laptop, now() + 1_000, (0, 1));
+	first.expect("syncs");
+	second.expect("syncs");
+	let book = add_book(&mut phone, personal, "Tiamat", now() + 2_000, &mut rng);
+	let synced_phone = through_mailboxes(&mut phone, now() + 3_000);
+	assert_eq!(
+		synced_phone[0].notices.forwards_alone,
+		Some(ForwardsAlone { empties: None })
+	);
+	assert_eq!(synced_phone[0].counts(), Ok((0, 0)));
+	// It knows the person's devices and the log, so that the relay forwards for them.
+	let read = state(&mut phone);
+	assert_eq!((read.storage, read.used, read.owners.len()), (None, 0, 2));
+	assert_eq!(read.logs.len(), 1);
+	for device in [&mut laptop, &mut phone] {
+		let synced = through_mailboxes(device, now() + 4_000);
+		assert_eq!(synced[0].notices.ended, None);
+		assert!(store.forwards(&device.endpoint()).expect("reads"));
+	}
+	assert!(!holds(&laptop, book));
+
+	// With a plan that keeps, it takes; and with none again, the person's devices still take
+	// what it holds, until the relay lets it go.
+	for (serial, plan) in [(2, Plan::lasting(1 << 30)), (3, Plan::forwarding())] {
+		let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+		let link = relay.link(relay.plan_token(mailbox, serial, plan));
+		renew_mailbox(&mut phone, &network, &link, &now).expect("renews");
+		drop(network);
+		if serial == 2 {
+			let synced = through_mailboxes(&mut phone, now() + 5_000);
+			assert!(synced[0].counts().expect("syncs").1 > 0);
+			assert_eq!(synced[0].notices.forwards_alone, None);
+		}
+	}
+	let late = add_book(&mut phone, personal, "Auberon", now() + 6_000, &mut rng);
+	let synced = through_mailboxes(&mut phone, now() + 7_000);
+	assert_eq!(synced[0].counts(), Ok((0, 0)));
+	let synced = through_mailboxes(&mut laptop, now() + 8_000);
+	assert_eq!(
+		synced[0].notices.forwards_alone,
+		Some(ForwardsAlone {
+			empties: Some(clock.now() + 30 * DAY)
+		})
+	);
+	assert!(holds(&laptop, book));
+	assert!(!holds(&laptop, late));
 }
 
 #[test]
@@ -1380,7 +1440,7 @@ fn a_mailbox_moved_to_another_relay_is_synced_there_once_its_records_name_it() {
 	drop(old);
 	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
 	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
-	assert_eq!(state.storage, 2 << 30);
+	assert_eq!(state.storage, Some(2 << 30));
 	drop(network);
 	let book = add_book(&mut phone, personal, "Cibola Burn", now() + 6_000, &mut rng);
 	through_mailboxes(&mut phone, now() + 7_000);

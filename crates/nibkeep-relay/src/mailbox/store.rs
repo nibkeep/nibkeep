@@ -12,18 +12,17 @@ use nibkeep_log::{
 	WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_sync::mailbox::{
-	Access, AddedKey, Caller, Decided, GuestPass, Leaving, LogState, MOST_ADDED, MOST_LISTED,
-	MOST_LOGS, MOST_OF_ONE_KEY, MOST_OWNERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes,
-	Order, PASS_LIFETIME, Refusal, Token,
+	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, LeavingOwner, LogState, MOST_LOGS,
+	MOST_OF_ONE_KEY, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, PASS_LIFETIME,
+	RecoveryCopy, Refusal, Token,
 };
 use nibkeep_sync::{BlobBytes, Holding, item_id};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{SqlHeaderStore, bytes, decoded};
-use super::keys::{self, Keys};
 use super::{
-	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, add_used, hidden, hidden_all,
-	key_id, log_row, orders, owners, plans, recount, space_id,
+	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, Work, add_used, hidden,
+	hidden_all, key_id, keys, log_row, orders, plans, recount, recovery, space_id,
 };
 
 /// The item ID of a change, complete or not.
@@ -52,9 +51,10 @@ pub(super) fn payer(db: &Connection, mailbox: &[u8], caller: KeyId) -> rusqlite:
 	let key = caller.as_bytes();
 	let by: Option<Vec<u8>> = db
 		.prepare_cached(
-			"SELECT CASE WHEN EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?2)
+			"SELECT CASE WHEN EXISTS (SELECT 1 FROM owners
+					WHERE mailbox = ?1 AND key = ?2 AND until IS NULL)
 				OR EXISTS (SELECT 1 FROM listed AS d JOIN logs AS l ON l.id = d.log
-					WHERE l.mailbox = ?1 AND d.key = ?2)
+					WHERE l.mailbox = ?1 AND d.key = ?2 AND d.until IS NULL)
 			THEN NULL ELSE (SELECT MIN(a.by) FROM added AS a JOIN logs AS l ON l.id = a.log
 				WHERE l.mailbox = ?1 AND a.key = ?2) END",
 		)?
@@ -132,24 +132,6 @@ pub(super) fn give_back(
 		}
 	}
 	Ok(())
-}
-
-/// Key IDs as the database keeps them.
-fn key_ids(keys: &[Vec<u8>]) -> rusqlite::Result<Vec<KeyId>> {
-	keys.iter().map(|key| key_id(key)).collect()
-}
-
-/// Keys leaving, as the database keeps them.
-fn leaving_keys(leaving: &[(Vec<u8>, u64)]) -> rusqlite::Result<Vec<Leaving>> {
-	leaving
-		.iter()
-		.map(|(key, until)| {
-			Ok(Leaving {
-				key: key_id(key)?,
-				until: *until,
-			})
-		})
-		.collect()
 }
 
 fn size(bytes: &[u8]) -> u64 {
@@ -270,14 +252,14 @@ pub(super) fn drop_keys(db: &Connection, log: i64, id: ChangeId) -> rusqlite::Re
 }
 
 /// The changes of a log as it lists them: those that no order hides, each complete once the
-/// mailbox holds its sealed payload and a key from its author or an owner device.
+/// mailbox holds its sealed payload and a key from its author or an owner device that stands.
 fn change_holdings(
 	db: &Connection,
 	mailbox: &[u8],
 	log: i64,
 	hides: &Hides,
 ) -> rusqlite::Result<Vec<Holding>> {
-	let owners = owners(db, mailbox)?;
+	let owners: BTreeSet<KeyId> = keys::owners(db, mailbox)?.standing().collect();
 	let with_payload: BTreeSet<Vec<u8>> = {
 		let mut query = db.prepare_cached("SELECT id FROM payloads WHERE log = ?1")?;
 		let ids = query.query_map([log], |row| row.get(0))?;
@@ -344,17 +326,36 @@ impl MailboxStore {
 	}
 
 	/// The log of a caller's mailbox that takes what it uploads now: as [`Self::open_log`],
-	/// but `None` once the mailbox's plan ended at `now`.
+	/// but `None` where the mailbox's plan keeps nothing or ended at `now`, or the caller's key
+	/// does not stand.
 	fn taking_log(
 		db: &Connection,
 		caller: &Caller,
 		log: SpaceId,
 		now: u64,
 	) -> rusqlite::Result<Option<LogRow>> {
-		if plans::ended(db, caller.mailbox.as_bytes(), now)? {
+		let Some(row) = Self::open_log(db, caller, log)? else {
 			return Ok(None);
-		}
-		Self::open_log(db, caller, log)
+		};
+		let takes = keys::takes_from(db, caller.mailbox.as_bytes(), row.id, caller.key.id(), now)?;
+		Ok(takes.then_some(row))
+	}
+
+	/// Runs `call` as [`MailboxStore::write`] does, if the caller is an owner device that
+	/// stands: looked at anew in the same transaction, so that no other connection removes the
+	/// key between what the relay allowed and what it then does.
+	fn write_as_owner<T>(
+		&self,
+		caller: &Caller,
+		call: impl FnOnce(&Connection, &mut Work) -> Result<Decided<T>, MailboxError>,
+	) -> Result<Decided<T>, MailboxError> {
+		self.write(|db, work| {
+			if keys::owners(db, caller.mailbox.as_bytes())?.stands(&caller.key.id()) {
+				call(db, work)
+			} else {
+				Ok(Err(Refusal::NotAllowed))
+			}
+		})
 	}
 }
 
@@ -389,13 +390,14 @@ impl Mailboxes for MailboxStore {
 	}
 
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
-		self.read(|db| Ok(access(db, caller)?))
+		let now = self.time();
+		self.read(|db| Ok(access(db, caller, now)?))
 	}
 
 	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
 		let now = self.time();
 		self.write(|db, _| {
-			let access = access(db, caller)?;
+			let access = access(db, caller, now)?;
 			if access.is_some() {
 				db.prepare_cached(
 					"INSERT OR REPLACE INTO endpoints (key, endpoint, seen) VALUES (?1, ?2, ?3)",
@@ -461,7 +463,7 @@ impl Mailboxes for MailboxStore {
 				let Some(row) = log_row(db, mailbox, log)? else {
 					continue;
 				};
-				let (list, leaving) = keys::read(db, Keys::List(row.id))?;
+				let (list, leaving) = keys::list(db, row.id)?;
 				let mut added = {
 					let mut query =
 						db.prepare_cached("SELECT key, by FROM added WHERE log = ?1")?;
@@ -482,28 +484,43 @@ impl Mailboxes for MailboxStore {
 				logs.push(LogState {
 					log,
 					first: row.first,
-					list: key_ids(&list)?,
+					list,
 					added,
-					leaving: leaving_keys(&leaving)?,
+					leaving,
 				});
 			}
-			let (owners, leaving) = keys::read(db, Keys::Owners(mailbox))?;
+			let owners = keys::owners(db, mailbox)?;
+			let mut leaving: Vec<LeavingOwner> = owners
+				.devices()
+				.iter()
+				.filter_map(|device| {
+					device.removed.map(|removal| LeavingOwner {
+						key: device.key,
+						until: removal.until,
+						by: removal.by,
+						older: removal.older,
+					})
+				})
+				.collect();
+			leaving.sort_unstable();
 			Ok(MailboxState {
 				storage: plan.storage,
 				used,
 				wait: wait_days(db, mailbox, settings.wait)?,
 				upload: settings.upload,
 				uploaded: uploaded(db, mailbox, payer(db, mailbox, caller.key.id())?, now)?,
-				owners: key_ids(&owners)?,
+				owners: owners.standing().collect(),
 				logs,
 				orders: orders::states(db, mailbox)?,
-				leaving: leaving_keys(&leaving)?,
+				leaving,
 				forwards: plan.forwards,
 				ends: plan.ends,
 				destroys: plan
 					.ends
 					.filter(|_| plan.ended(now))
 					.map(|ends| plans::destroys(ends, settings.wait)),
+				empties: plans::empties(db, mailbox, settings.wait)?,
+				recovery: Some(recovery::state(db, mailbox)?),
 			})
 		})
 	}
@@ -517,7 +534,7 @@ impl Mailboxes for MailboxStore {
 	) -> Result<Decided<()>, MailboxError> {
 		let now = self.time();
 		let relay_wait = self.settings().wait;
-		self.write(|db, _| {
+		self.write_as_owner(caller, |db, _| {
 			let mailbox = caller.mailbox.as_bytes();
 			let row = match log_row(db, mailbox, log)? {
 				Some(row) if row.first != first => {
@@ -549,15 +566,9 @@ impl Mailboxes for MailboxStore {
 					db.last_insert_rowid()
 				}
 			};
-			let leaves = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
-			keys::set(
-				db,
-				mailbox,
-				Keys::List(row),
-				list,
-				(now, leaves),
-				MOST_LISTED,
-			)?;
+			let until = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
+			keys::set_list(db, row, list, caller.key.id(), (now, until))?;
+			keys::drop_dependent(db, mailbox)?;
 			Ok(Ok(()))
 		})
 	}
@@ -571,17 +582,38 @@ impl Mailboxes for MailboxStore {
 		let relay_wait = self.settings().wait;
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
-			let leaves = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
-			keys::set(
-				db,
-				mailbox,
-				Keys::Owners(mailbox),
-				owners,
-				(now, leaves),
-				MOST_OWNERS,
-			)?;
+			let by = caller.key.id();
+			let mut devices = keys::owners(db, mailbox)?;
+			// Also one that a younger owner device removed, which takes itself back.
+			if !devices.may_set(&by) {
+				return Ok(Err(Refusal::NotAllowed));
+			}
+			let until = now + u64::from(wait_days(db, mailbox, relay_wait)?) * DAY;
+			devices.set(by, owners, until);
+			keys::keep_owners(db, mailbox, &devices)?;
+			keys::drop_dependent(db, mailbox)?;
 			Ok(Ok(()))
 		})
+	}
+
+	fn set_recovery(
+		&mut self,
+		caller: &Caller,
+		copy: Option<&RecoveryCopy>,
+	) -> Result<Decided<()>, MailboxError> {
+		self.write_as_owner(caller, |db, _| {
+			recovery::set(db, caller.mailbox.as_bytes(), caller.key.id(), copy)?;
+			Ok(Ok(()))
+		})
+	}
+
+	fn find(&mut self, recovery: &KeyId) -> Result<Vec<FoundMailbox>, MailboxError> {
+		self.read(|db| Ok(recovery::find(db, *recovery)?))
+	}
+
+	fn recover(&mut self, caller: &Caller, recovery: &KeyId) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
+		self.write(|db, _| Ok(recovery::recover(db, caller, *recovery, now)?))
 	}
 
 	fn add_key(
@@ -597,29 +629,21 @@ impl Mailboxes for MailboxStore {
 			};
 			let by = caller.key.id();
 			// A key that another added adds none: so a log has one added key for each owner
-			// device and each key on its list at most.
+			// device and each key on its list at most, which the state may list.
 			let may: bool = db
 				.prepare_cached(
-					"SELECT EXISTS (SELECT 1 FROM owners WHERE mailbox = ?1 AND key = ?3)
-					OR EXISTS (SELECT 1 FROM listed WHERE log = ?2 AND key = ?3)",
+					"SELECT EXISTS (SELECT 1 FROM owners
+						WHERE mailbox = ?1 AND key = ?3 AND until IS NULL)
+					OR EXISTS (SELECT 1 FROM listed WHERE log = ?2 AND key = ?3 AND until IS NULL)",
 				)?
 				.query_row(params![mailbox, row.id, by.as_bytes()], |row| row.get(0))?;
 			if !may {
 				return Ok(Err(Refusal::NotAllowed));
 			}
-			// One for each owner device and listed replica at most, keys leaving aside.
-			let (count, had): (usize, bool) = db
-				.prepare_cached(
-					"SELECT COUNT(*), IFNULL(MAX(by = ?2), 0) FROM added WHERE log = ?1",
-				)?
-				.query_row(params![row.id, by.as_bytes()], |row| {
-					Ok((row.get(0)?, row.get(1)?))
-				})?;
-			if !had && count >= MOST_ADDED {
-				return Ok(Err(Refusal::Busy));
-			}
 			db.prepare_cached("INSERT OR REPLACE INTO added (log, by, key) VALUES (?1, ?2, ?3)")?
 				.execute(params![row.id, by.as_bytes(), key.as_bytes()])?;
+			// Of the key that this one took the place of.
+			keys::drop_dependent(db, mailbox)?;
 			Ok(Ok(()))
 		})
 	}
@@ -631,7 +655,9 @@ impl Mailboxes for MailboxStore {
 	) -> Result<Decided<Option<u64>>, MailboxError> {
 		let now = self.time();
 		let wait = self.settings().wait;
-		self.write(|db, _| Ok(Ok(orders::take(db, caller, order, now, wait)?)))
+		self.write_as_owner(caller, |db, _| {
+			Ok(Ok(orders::take(db, caller, order, now, wait)?))
+		})
 	}
 
 	fn order_of(&mut self, caller: &Caller, number: u64) -> Result<Option<Order>, MailboxError> {
@@ -645,7 +671,7 @@ impl Mailboxes for MailboxStore {
 	}
 
 	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
-		self.write(|db, _| {
+		self.write_as_owner(caller, |db, _| {
 			orders::cancel(db, caller.mailbox.as_bytes(), number)?;
 			Ok(Ok(()))
 		})
@@ -661,7 +687,7 @@ impl Mailboxes for MailboxStore {
 	fn lift(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
 		let now = self.time();
 		let wait = self.settings().wait;
-		self.write(|db, _| {
+		self.write_as_owner(caller, |db, _| {
 			orders::lift(db, caller.mailbox.as_bytes(), number, now, wait)?;
 			Ok(Ok(()))
 		})
@@ -675,7 +701,7 @@ impl Mailboxes for MailboxStore {
 		}
 		let now = self.time();
 		let relay_wait = self.settings().wait;
-		self.write(|db, _| {
+		self.write_as_owner(caller, |db, _| {
 			let mailbox = caller.mailbox.as_bytes();
 			let current = wait_days(db, mailbox, relay_wait)?;
 			// A longer wait time holds at once; a shorter one once the current has passed.
@@ -728,8 +754,15 @@ impl Mailboxes for MailboxStore {
 			let mut pass = [0; 16];
 			getrandom::fill(&mut pass).map_err(std::io::Error::other)?;
 			let until = now + PASS_LIFETIME;
-			db.prepare_cached("INSERT INTO passes (pass, mailbox, until) VALUES (?1, ?2, ?3)")?
-				.execute(params![pass.as_slice(), mailbox, until])?;
+			db.prepare_cached(
+				"INSERT INTO passes (pass, mailbox, by, until) VALUES (?1, ?2, ?3, ?4)",
+			)?
+			.execute(params![
+				pass.as_slice(),
+				mailbox,
+				caller.key.id().as_bytes(),
+				until
+			])?;
 			Ok(Ok(GuestPass { pass, until }))
 		})
 	}
@@ -1276,32 +1309,45 @@ fn undo_key(db: &Connection, log: i64, item: &[u8; 32]) -> rusqlite::Result<()> 
 }
 
 /// How `caller` may use its mailbox now, as [`Mailboxes::access`] says.
-fn access(db: &Connection, caller: &Caller) -> rusqlite::Result<Option<Access>> {
+fn access(db: &Connection, caller: &Caller, now: u64) -> rusqlite::Result<Option<Access>> {
 	let mailbox = caller.mailbox.as_bytes();
-	let exists: bool = db
-		.prepare_cached("SELECT EXISTS (SELECT 1 FROM mailboxes WHERE mailbox = ?1)")?
-		.query_row([mailbox], |row| row.get(0))?;
-	if !exists {
+	let Some(row) = plans::plan(db, mailbox)? else {
 		return Ok(None);
-	}
+	};
 	let key = caller.key.id();
-	let owner = owners(db, mailbox)?.contains(&key);
+	let owners = keys::owners(db, mailbox)?;
+	let owner = owners.stands(&key);
+	let removed = owners.removal(&key).is_some();
 	let mut query = db.prepare_cached(
-		"SELECT log FROM logs AS l WHERE mailbox = ?1 AND (?3
-			OR EXISTS (SELECT 1 FROM listed WHERE log = l.id AND key = ?2)
-			OR EXISTS (SELECT 1 FROM added WHERE log = l.id AND key = ?2))
-		ORDER BY log",
+		"SELECT l.log, (SELECT until IS NULL FROM listed WHERE log = l.id AND key = ?2),
+			EXISTS (SELECT 1 FROM added WHERE log = l.id AND key = ?2)
+		FROM logs AS l WHERE l.mailbox = ?1 ORDER BY l.log",
 	)?;
-	let rows = query.query_map(params![mailbox, key.as_bytes(), owner], |row| {
-		row.get::<_, Vec<u8>>(0)
-	})?;
-	let logs = rows
-		.map(|log| space_id(&log?))
-		.collect::<rusqlite::Result<Vec<_>>>()?;
-	if !owner && logs.is_empty() {
+	let mut rows = query.query(params![mailbox, key.as_bytes()])?;
+	let (mut logs, mut stands) = (Vec::new(), Vec::new());
+	while let Some(row) = rows.next()? {
+		let log = space_id(&row.get::<_, Vec<u8>>(0)?)?;
+		// On the list, and standing or removed; or not on it.
+		let listed: Option<bool> = row.get(1)?;
+		let added: bool = row.get(2)?;
+		let here = owner || added || listed == Some(true);
+		if here {
+			stands.push(log);
+		}
+		if here || removed || listed.is_some() {
+			logs.push(log);
+		}
+	}
+	if !owner && !removed && logs.is_empty() {
 		return Ok(None);
 	}
-	Ok(Some(Access { owner, logs }))
+	Ok(Some(Access {
+		owner,
+		may_return: !owner && owners.may_set(&key),
+		logs,
+		stands,
+		takes: row.plan.takes(now),
+	}))
 }
 
 #[cfg(test)]

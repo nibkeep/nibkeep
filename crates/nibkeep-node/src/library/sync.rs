@@ -506,6 +506,8 @@ pub struct Syncing<'a> {
 	/// How many blobs and ordinary payloads were refused, as the disk would have had too
 	/// little room left, of those that this replica lacked.
 	refused: usize,
+	/// How many changes, wrapped keys and blobs came that this replica lacked.
+	came: usize,
 	/// How many bytes the disk had free, as last read, less what was received since.
 	free: Option<u64>,
 	/// For each space, the peers that it ended, as found since a governing change last came:
@@ -614,6 +616,7 @@ impl<'a> Syncing<'a> {
 			introduced: None,
 			now,
 			refused: 0,
+			came: 0,
 			free: None,
 			ended: RefCell::new(BTreeMap::new()),
 			batch: None,
@@ -691,6 +694,13 @@ impl<'a> Syncing<'a> {
 		}
 		self.free = Some(free - size);
 		Ok(true)
+	}
+
+	/// How many changes, wrapped keys and blobs came so far that this replica lacked, also of
+	/// a sync that then failed.
+	#[must_use]
+	pub const fn came(&self) -> usize {
+		self.came
 	}
 
 	/// How many blobs and ordinary changes were refused, as the disk would have had less
@@ -1369,6 +1379,7 @@ impl Holder for Syncing<'_> {
 		if received {
 			self.plan = None;
 			self.received.insert(space);
+			self.came += 1;
 		}
 		self.received_in_batch()?;
 		Ok(received)
@@ -1387,6 +1398,7 @@ impl Holder for Syncing<'_> {
 			Err(error) if !refused(&error) => return Err(error.into()),
 			_ => open.stored.log().wrapped_keys_of(statement).len() > before,
 		};
+		self.came += usize::from(kept);
 		self.received_in_batch()?;
 		Ok(kept)
 	}
@@ -1407,6 +1419,7 @@ impl Holder for Syncing<'_> {
 		};
 		if kept {
 			self.plan = None;
+			self.came += 1;
 		}
 		Ok(kept)
 	}
@@ -1445,6 +1458,7 @@ impl Holder for Syncing<'_> {
 		let stored = &mut self.space(space)?.stored;
 		let kept = stored.receive_sealed_blob(sealed, size, bytes)?;
 		if kept {
+			self.came += 1;
 			self.received_checks.push((space, sealed, now));
 		}
 		Ok(kept)
@@ -1545,6 +1559,7 @@ impl Holder for Syncing<'_> {
 		let stored = &mut self.space(space)?.stored;
 		let kept = stored.receive_sealed_blob_from(sealed, (size, offset), bytes)?;
 		if kept {
+			self.came += 1;
 			self.received_checks.push((space, sealed, now));
 		}
 		Ok(kept)

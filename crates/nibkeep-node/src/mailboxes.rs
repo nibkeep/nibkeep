@@ -13,13 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nibkeep_base::{Hash, MailboxId, SpaceId};
+use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::ChangeId;
 use nibkeep_net::{Connection, NetError, Network};
-use nibkeep_sync::Transport;
 use nibkeep_sync::mailbox::{
 	GuestLink, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Order, OrderState, Welcome,
 };
+use nibkeep_sync::{Counts, SpaceSynced, Transport};
+use serde_json::{Value as Json, json};
 
 use crate::library::addresses::Address;
 use crate::library::mailboxes::{MailboxRecord, UsedMailbox};
@@ -27,6 +29,11 @@ use crate::library::sync::Syncing;
 use crate::network::{ADDRESS_TIMEOUT, look_up};
 use crate::role::Records;
 use crate::{Library, NodeError, Relay};
+
+pub(crate) mod recovering;
+mod step;
+
+use step::After;
 
 /// What a sync with a mailbox did besides the sync: as an owner device, how it kept the
 /// mailbox in step; as another replica, the orders that it objected to.
@@ -45,6 +52,11 @@ pub struct MailboxUpkeep {
 	pub cancelled: Vec<u64>,
 	/// The orders that it objected to, by their numbers.
 	pub objected: Vec<u64>,
+	/// Whether it set the mailbox's recovery file, or took it away.
+	pub recovery: bool,
+	/// Why it could not do after the sync what was left to bring the mailbox in step, which
+	/// the next sync does.
+	pub failed: Option<String>,
 }
 
 /// A sync with a mailbox.
@@ -63,9 +75,159 @@ pub struct MailboxSyncedWith {
 	/// The copies of checkouts on this device that it deleted, as it brought purges of their
 	/// content.
 	pub deleted: Vec<PathBuf>,
-	/// The mailbox's plan, if it ended, as its state said before the sync: the sync then only
-	/// took from it.
+	/// What the person is to know of the mailbox.
+	pub notices: MailboxNotices,
+	/// The IDs of the recovery keys whose codes open the mailbox's recovery file, as the sync
+	/// left it; `None` where the mailbox does not say, as it tells its owner devices alone.
+	pub recovery: Option<Vec<KeyId>>,
+}
+
+/// What a mailbox's state tells a person about it that they may have to act on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailboxNotices {
+	/// The mailbox's plan, if it ended: the mailbox takes nothing then.
 	pub ended: Option<PlanEnded>,
+	/// What becomes of the mailbox where its plan keeps nothing, so that its relay only
+	/// forwards for the devices of the person who owns it.
+	pub forwards_alone: Option<ForwardsAlone>,
+	/// Who took this device off a mailbox of its person's, if an owner device did.
+	pub taken_off: Option<TakenOff>,
+	/// The standing recovery codes of the person's that devices used with a mailbox of
+	/// theirs which the personal space does not list: someone else may have found the code.
+	pub codes_used: Vec<CodeUsed>,
+}
+
+impl MailboxNotices {
+	/// What `state`, as the mailbox `used` answered it to this replica, tells the person of
+	/// `library`.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub fn of(
+		library: &Library,
+		used: &UsedMailbox,
+		state: &MailboxState,
+	) -> Result<Self, NodeError> {
+		let mut notices = Self {
+			ended: PlanEnded::of(state),
+			forwards_alone: state.storage.is_none().then_some(ForwardsAlone {
+				empties: state.empties,
+			}),
+			..Self::default()
+		};
+		if used.own {
+			notices.taken_off = taken_off(library, state)?;
+			notices.codes_used = codes_used(library, state)?;
+		}
+		Ok(notices)
+	}
+}
+
+/// Notices as the records of syncs hold them: JSON, which only this program reads.
+impl MailboxNotices {
+	pub(crate) fn to_record(&self) -> Option<String> {
+		if *self == Self::default() {
+			return None;
+		}
+		let value = json!({
+			"ended": self.ended.map(|ended| [ended.ended, ended.destroys]),
+			"forwards_alone": self.forwards_alone.map(|alone| [alone.empties]),
+			"taken_off": self.taken_off.as_ref().map(|off| json!({
+				"by": off.by.to_text(),
+				"device": off.device,
+				"until": off.until,
+				"older": off.older,
+				"returned": off.returned,
+			})),
+			"codes_used": self.codes_used.iter().map(|used| json!({
+				"code": used.code,
+				"key": used.key.to_text(),
+				"at": used.at,
+			})).collect::<Vec<_>>(),
+		});
+		Some(value.to_string())
+	}
+
+	/// What [`MailboxNotices::to_record`] wrote, without what does not read.
+	pub(crate) fn from_record(text: &str) -> Self {
+		let value: Json = serde_json::from_str(text).unwrap_or_default();
+		let key = |value: &Json| value.as_str().and_then(KeyId::from_text);
+		let text = |value: &Json| value.as_str().map(str::to_owned);
+		let taken_off = |off: &Json| {
+			Some(TakenOff {
+				by: key(&off["by"])?,
+				device: text(&off["device"]),
+				until: off["until"].as_u64()?,
+				older: off["older"].as_bool()?,
+				returned: off["returned"].as_bool()?,
+			})
+		};
+		let code_used = |used: &Json| {
+			Some(CodeUsed {
+				code: text(&used["code"])?,
+				key: key(&used["key"])?,
+				at: used["at"].as_u64()?,
+			})
+		};
+		let ended = &value["ended"];
+		Self {
+			ended: ended[0]
+				.as_u64()
+				.zip(ended[1].as_u64())
+				.map(|(ended, destroys)| PlanEnded { ended, destroys }),
+			forwards_alone: value["forwards_alone"]
+				.as_array()
+				.map(|alone| ForwardsAlone {
+					empties: alone.first().and_then(Json::as_u64),
+				}),
+			taken_off: taken_off(&value["taken_off"]),
+			codes_used: value["codes_used"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter_map(code_used)
+				.collect(),
+		}
+	}
+}
+
+/// A mailbox whose plan keeps nothing
+/// ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardsAlone {
+	/// Where the mailbox still holds what came under a plan before, when the relay destroys
+	/// it.
+	pub empties: Option<u64>,
+}
+
+/// An owner device that took this one off a mailbox of its person's: the mailbox takes
+/// nothing from it, and gives it what it holds for a while
+/// ([Mailboxes, section 5](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenOff {
+	/// The key of the device that did.
+	pub by: KeyId,
+	/// The name of that device, if the personal space lists it and it has one.
+	pub device: Option<String>,
+	/// When the mailbox forgets this device, which can then take nothing from it.
+	pub until: u64,
+	/// Whether this device was an owner device before that one, so that it may take its place
+	/// back.
+	pub older: bool,
+	/// Whether it did, as the personal space lists it.
+	pub returned: bool,
+}
+
+/// A recovery code that a device used with a mailbox which the personal space does not list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeUsed {
+	/// The code's short name.
+	pub code: String,
+	/// The key of the device that used it.
+	pub key: KeyId,
+	/// When, in milliseconds since 1970.
+	pub at: u64,
 }
 
 /// A mailbox's plan that ended: the mailbox takes nothing, and its relay destroys it unless
@@ -91,6 +253,50 @@ impl PlanEnded {
 }
 
 impl MailboxSyncedWith {
+	/// A sync with `mailbox` that failed, as `error` says, before it did anything.
+	const fn failed(mailbox: UsedMailbox, error: NodeError) -> Self {
+		Self {
+			mailbox,
+			synced: Err(error),
+			upkeep: MailboxUpkeep {
+				owner: false,
+				owners: false,
+				logs: Vec::new(),
+				ordered: Vec::new(),
+				cancelled: Vec::new(),
+				objected: Vec::new(),
+				recovery: false,
+				failed: None,
+			},
+			refused: 0,
+			deleted: Vec::new(),
+			notices: MailboxNotices {
+				ended: None,
+				forwards_alone: None,
+				taken_off: None,
+				codes_used: Vec::new(),
+			},
+			recovery: None,
+		}
+	}
+
+	/// Records the sync, which `began` then, as the replica kept `kept` changes. One that
+	/// cannot be recorded is told as failed, of this mailbox alone: the next syncs with it
+	/// again.
+	fn record(&mut self, records: &Records, (began, kept): (u64, Result<usize, NodeError>)) {
+		if let Err(error) = kept.and_then(|kept| {
+			records.record_mailbox_sync(
+				self.mailbox.mailbox,
+				(began, kept),
+				self.counts(),
+				(self.recovery.as_deref(), &self.notices),
+			)
+		}) && self.synced.is_ok()
+		{
+			self.synced = Err(error);
+		}
+	}
+
 	/// What the sync brought and sent, in changes.
 	///
 	/// # Errors
@@ -233,15 +439,8 @@ pub(crate) fn sync_mailboxes_in(
 		}
 		let (began, kept) = (now(), library.changes_kept());
 		let mut with = sync_with_mailbox(library, network, mailbox, records, now, rng);
-		// A sync that cannot be recorded is told as failed, of that mailbox alone: the next
-		// syncs with it again.
-		if let Some(records) = records
-			&& let Err(error) = kept.and_then(|kept| {
-				records.record_mailbox_sync(with.mailbox.mailbox, (began, kept), with.counts())
-			})
-			&& with.synced.is_ok()
-		{
-			with.synced = Err(error);
+		if let Some(records) = records {
+			with.record(records, (began, kept));
 		}
 		synced.push(with);
 	}
@@ -249,13 +448,14 @@ pub(crate) fn sync_mailboxes_in(
 }
 
 /// Syncs once with `mailbox`, as the sync specification's section 8 says: says hello and
-/// reads the state; as an owner device, keeps the mailbox in step, with the state that it read
-/// before the sync, and with `records` of the purges that it ordered; as another replica,
-/// objects to the open orders that it does not agree with; and syncs the logs, labelling each
-/// blob kept or temporary as the space's record says. What it receives is taken as from a
-/// replica. After the sync, an owner device orders the mailbox to remove the logs that it
-/// holds and that no space it holds names any more, now that the sync brought what the
-/// mailbox held of them, over a connection of its own.
+/// reads the state; as an owner device, brings the mailbox in step with what the replica is
+/// sure of, with `records` of the purges that it ordered; as another replica, objects to the
+/// open orders that it does not agree with; and syncs the logs, labelling each blob kept or
+/// temporary as the space's record says, or only takes, where the mailbox takes nothing. What
+/// it receives is taken as from a replica. After the sync, an owner device brings the rest of
+/// the mailbox in step with what the sync brought, over a connection of its own, if there is
+/// anything to do; and one that a younger owner device took off, and that the personal space
+/// lists still, takes its place back and syncs again.
 pub fn sync_with_mailbox(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -264,19 +464,28 @@ pub fn sync_with_mailbox(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> MailboxSyncedWith {
-	let mut with = MailboxSyncedWith {
-		mailbox,
-		synced: Err(NodeError::NotFound),
-		upkeep: MailboxUpkeep::default(),
-		refused: 0,
-		deleted: Vec::new(),
-		ended: None,
-	};
+	let mut with = MailboxSyncedWith::failed(mailbox, NodeError::NotFound);
 	with.synced = sync_mailbox(library, network, &mut with, records, (now, rng));
+	let returned =
+		|with: &MailboxSyncedWith| with.notices.taken_off.clone().filter(|off| off.returned);
+	if with.synced.is_ok()
+		&& let Some(off) = returned(&with)
+	{
+		// As an owner device again: what the mailbox did not take before, it takes now.
+		let again = sync_mailbox(library, network, &mut with, records, (now, rng));
+		with.synced = match (
+			std::mem::replace(&mut with.synced, Err(NodeError::NotFound)),
+			again,
+		) {
+			(Ok(first), Ok(again)) => Ok(first.with(again)),
+			(_, failed) => failed,
+		};
+		with.notices.taken_off = Some(off);
+	}
 	with
 }
 
-/// The sync of [`sync_with_mailbox`], which notes in `with` what it did besides.
+/// A sync of [`sync_with_mailbox`], which notes in `with` what it did besides.
 fn sync_mailbox(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -292,24 +501,108 @@ fn sync_mailbox(
 	let result = sync_connected(library, &mut connection, &used, with, records, now);
 	network.end_mailbox(connection);
 	let (synced, state) = result?;
+	with.recovery = recovery_keys(&state);
 	library.settle_keys(now(), rng)?;
 	// What a restore that came brought back, and a wait that the marks changed.
 	let _ = library.settle_waiting(now());
-	with.deleted = library
-		.settle_checkouts(&known, now(), rng)
-		.unwrap_or_default();
-	if with.upkeep.owner {
-		let unnamed = unnamed_logs(library, &used, &state, &synced)?;
-		// One that fails is ordered at the next sync.
-		if !unnamed.is_empty() {
-			let _ = order_removals(library, network, &used, &unnamed, now, &mut with.upkeep);
-		}
+	with.deleted.extend(
+		library
+			.settle_checkouts(&known, now(), rng)
+			.unwrap_or_default(),
+	);
+	// Of a mailbox of the person's own: and of none that a sync just now brought word that
+	// this device was revoked.
+	if used.own && library.check_not_revoked(library.personal_space()).is_ok() {
+		// What fails here, the next sync does.
+		with.upkeep.failed = settle_mailbox(library, network, with, (&state, &synced), now)
+			.err()
+			.map(|error| error.to_string());
 	}
 	Ok(synced)
 }
 
-/// Says hello on `connection`, reads the state, keeps the mailbox in step or objects, and
-/// syncs; returns what the sync did, and the state that it read before.
+/// What a sync with a mailbox of the person's own leaves to do, once it is done: as an owner
+/// device, brings the mailbox in step with what the sync brought, and finds who used a
+/// recovery code; as one that a younger owner device took off, takes the place back.
+fn settle_mailbox(
+	library: &mut Library,
+	network: &impl MailboxConnector,
+	with: &mut MailboxSyncedWith,
+	(state, synced): (&MailboxState, &MailboxSynced),
+	now: &dyn Fn() -> u64,
+) -> Result<(), NodeError> {
+	let used = with.mailbox.clone();
+	if with.upkeep.owner {
+		let mut left = None;
+		if !After::of(library, &used, state, synced)?.is_empty() {
+			let upkeep = &mut with.upkeep;
+			with_session(library, network, &used, now, |library, mut session| {
+				if session.welcome().owner {
+					// As it is now: another device may have changed it since.
+					let mut state = session.state()?;
+					After::of(library, &used, &state, synced)?.run(
+						library,
+						(&mut session, &mut state),
+						upkeep,
+					)?;
+					left = Some(state);
+				}
+				Ok(session.end()?)
+			})?;
+		}
+		// The personal space now lists a device that recovered the library meanwhile.
+		with.notices.codes_used = codes_used(library, left.as_ref().unwrap_or(state))?;
+		if let Some(left) = &left {
+			with.recovery = recovery_keys(left);
+		}
+	} else if let Some(off) = &mut with.notices.taken_off
+		&& off.older
+	{
+		let owners = library.owner_devices()?;
+		with_session(library, network, &used, now, |_, mut session| {
+			if !session.welcome().owner {
+				session.set_owners(owners)?;
+			}
+			Ok(session.end()?)
+		})?;
+		with.upkeep.owners = true;
+		off.returned = true;
+	}
+	Ok(())
+}
+
+/// The IDs of the recovery keys whose codes open the recovery file of a mailbox whose state
+/// is `state`: none where its plan keeps nothing. `None` where it does not tell, as to one
+/// that is no owner device.
+fn recovery_keys(state: &MailboxState) -> Option<Vec<KeyId>> {
+	let recovery = state.recovery.as_ref()?;
+	Some(if state.storage.is_some() {
+		recovery.keys.clone()
+	} else {
+		Vec::new()
+	})
+}
+
+/// The codes that devices which the personal space does not list used to become owner devices
+/// of a mailbox, as `state` tells, of those that stand.
+fn codes_used(library: &Library, state: &MailboxState) -> Result<Vec<CodeUsed>, NodeError> {
+	let mut used = Vec::new();
+	for join in state.recovery.iter().flat_map(|recovery| &recovery.joins) {
+		if let Some(code) = library.standing_code(join.recovery)?
+			&& !library.knows_replica(join.key)?
+		{
+			used.push(CodeUsed {
+				code,
+				key: join.key,
+				at: join.at,
+			});
+		}
+	}
+	Ok(used)
+}
+
+/// Says hello on `connection`, reads the state, brings the mailbox in step or objects, and
+/// syncs; returns what the sync did, and the state as this left it before the sync.
 fn sync_connected<T: Transport>(
 	library: &mut Library,
 	connection: &mut T,
@@ -319,12 +612,14 @@ fn sync_connected<T: Transport>(
 	now: &dyn Fn() -> u64,
 ) -> Result<(MailboxSynced, MailboxState), NodeError> {
 	let mut session = hello(library, connection, used.mailbox, now)?;
-	let welcome = session.welcome().clone();
-	let state = session.state()?;
-	with.ended = PlanEnded::of(&state);
+	let owner = session.welcome().owner;
+	let mut state = session.state()?;
+	with.notices = MailboxNotices::of(library, used, &state)?;
 	// Only a mailbox of the user's own, which the personal space names, is kept in step: a
-	// relay may answer as to an owner device for any, as one that another admin named.
-	with.upkeep.owner = welcome.owner && used.own;
+	// relay may answer as to an owner device for any, as one that another admin named. Nor by
+	// a device that knows that it was revoked.
+	let listed = library.check_not_revoked(library.personal_space()).is_ok();
+	with.upkeep.owner = owner && used.own && listed;
 	// The spaces that it holds, as a peer sync offers them: those that list it, and those
 	// that it waits to be listed in, whose listing it can only learn so; not one that
 	// revoked it or that its member left.
@@ -342,14 +637,19 @@ fn sync_connected<T: Transport>(
 	// and that the mailbox lets it use, so that it learns there of a space's record that
 	// names the mailbox, or of its own listing, before another device tells it.
 	let mut logs: BTreeSet<SpaceId> = used.logs.iter().copied().collect();
-	logs.extend(welcome.logs.iter().filter(|log| held.contains(log)));
+	logs.extend(
+		session
+			.welcome()
+			.logs
+			.iter()
+			.filter(|log| held.contains(log)),
+	);
 	if with.upkeep.owner {
-		keep_in_step(
+		step::before(
 			library,
 			&mut session,
-			(used, &state, &logs),
-			records,
-			now(),
+			(used, &mut state, &logs),
+			(records, now()),
 			&mut with.upkeep,
 		)?;
 	} else {
@@ -357,126 +657,62 @@ fn sync_connected<T: Transport>(
 			library,
 			&mut session,
 			(used, &state, &logs),
+			with.notices.taken_off.is_some(),
 			&mut with.upkeep,
 		)?;
-		logs.retain(|log| welcome.logs.contains(log));
+		logs.retain(|log| session.welcome().logs.contains(log));
+	}
+	// A mailbox that holds nothing and takes nothing, as one whose plan only forwards: the
+	// hello told the relay whom to forward for.
+	if state.used == 0 && session.welcome().takes.is_empty() {
+		session.end()?;
+		let nothing = logs.into_iter().map(|space| SpaceSynced {
+			space,
+			sent: Counts::default(),
+			received: Counts::default(),
+		});
+		let synced = MailboxSynced {
+			mailbox: used.mailbox,
+			logs: nothing.collect(),
+		};
+		return Ok((synced, state));
 	}
 	let kept: BTreeMap<SpaceId, u64> = logs.iter().map(|log| (*log, used.kept_of(*log))).collect();
 	let mut keeps =
 		|log: SpaceId, _: &Hash, size: u64| kept.get(&log).is_some_and(|most| size <= *most);
 	let mut syncing = Syncing::new(library, now);
-	// A mailbox whose plan ended takes nothing: the replica only takes what it holds.
-	let synced = if state.ended() {
-		session.take(&mut syncing, logs.into_iter().collect(), &mut keeps)
-	} else {
-		session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps)
-	};
-	with.refused = syncing.refused();
+	let synced = session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps);
+	with.refused += syncing.refused();
 	// Saves what a sync that failed received.
 	drop(syncing);
 	Ok((synced?, state))
 }
 
-/// Keeps a mailbox in step, as an owner device, with the state that it read before the sync:
-/// sets the owner devices and the logs' access lists where the state names others, orders
-/// each purge that counts and that it has not ordered yet, as `records` say, and cancels the
-/// orders that it does not agree with.
-fn keep_in_step<T: Transport>(
-	library: &Library,
-	session: &mut MailboxSession<'_, T>,
-	(used, state, logs): (&UsedMailbox, &MailboxState, &BTreeSet<SpaceId>),
-	records: Option<&Records>,
-	at: u64,
-	upkeep: &mut MailboxUpkeep,
-) -> Result<(), NodeError> {
-	let owners = library.owner_devices()?;
-	let mut stated = state.owners.clone();
-	stated.sort_unstable();
-	if !owners.is_empty() && owners != stated {
-		session.set_owners(owners.clone())?;
-		upkeep.owners = true;
-	}
-	for &log in logs {
-		// A log that the replica holds empty, as a space that it learned of through this
-		// mailbox, or cannot read, it sets once it holds the log's first change: the sync
-		// brings it.
-		let Ok(Some(first)) = library.first_change(log) else {
-			continue;
-		};
-		let list = library.access_list(log, &owners)?;
-		if let Some(held) = state.logs.iter().find(|held| held.log == log) {
-			let mut stated = held.list.clone();
-			stated.sort_unstable();
-			// One whose first change is another is no log of this space's: the sync checks
-			// what it brings.
-			if held.first != first {
-				continue;
-			}
-			// A key added to the list stays until the list is set: so it is set again once
-			// the key, or the replica that added it, may no longer use the log.
-			let ended = if held.added.is_empty() {
-				false
-			} else {
-				let ended = library.ended_keys(log)?;
-				held.added
-					.iter()
-					.any(|added| ended.contains(&added.key) || ended.contains(&added.by))
-			};
-			if stated == list && !ended {
-				continue;
-			}
-		}
-		session.set_log(log, first, list)?;
-		upkeep.logs.push(log);
-	}
-	let ordered = match records {
-		Some(records) => records.ordered(used.mailbox)?,
-		None => BTreeSet::new(),
+/// The owner device that took this replica off a mailbox of its person's, if `state` says
+/// that one did.
+fn taken_off(library: &Library, state: &MailboxState) -> Result<Option<TakenOff>, NodeError> {
+	let own = library.own_key_id();
+	let Some(leaving) = state.leaving.iter().find(|leaving| leaving.key == own) else {
+		return Ok(None);
 	};
-	let mut read = Read::default();
-	for &log in logs {
-		for change in read.purges(library, log)?.clone() {
-			if ordered.contains(&(log, change)) {
-				continue;
-			}
-			let order = Order::Purge { log, change };
-			let number = if let Some(open) = state.orders.iter().find(|open| open.order == order) {
-				Some(open.number)
-			} else {
-				// None while the mailbox does not hold the purge, as before the sync that
-				// brings it: it is ordered at the next.
-				let number = session.order(order.clone())?;
-				if let Some(number) = number {
-					upkeep.ordered.push((number, order));
-				}
-				number
-			};
-			if let (Some(_), Some(records)) = (number, records) {
-				records.record_ordered(used.mailbox, log, change, at)?;
-			}
-		}
-	}
-	for open in &state.orders {
-		let cancels = match &open.order {
-			Order::RemoveLog { log } => used.logs.contains(log),
-			// The replica syncs with it as a space that it holds names it.
-			Order::Close => true,
-			_ => disagrees(library, used, &open.order, &mut read)?,
-		};
-		if cancels {
-			session.cancel(open.number)?;
-			upkeep.cancelled.push(open.number);
-		}
-	}
-	Ok(())
+	Ok(Some(TakenOff {
+		by: leaving.by,
+		device: library.device_with(leaving.by)?,
+		until: leaving.until,
+		older: leaving.older,
+		returned: false,
+	}))
 }
 
 /// Objects, as a replica that is not an owner device, to each open order on a log that it
-/// syncs with the mailbox that it does not agree with, and has not objected to yet.
+/// syncs with the mailbox that it does not agree with, and has not objected to yet; and as
+/// one `taken_off` the owner devices, also to those that would destroy a log still in use, or
+/// the mailbox, which it would have cancelled.
 fn object<T: Transport>(
 	library: &Library,
 	session: &mut MailboxSession<'_, T>,
 	(used, state, logs): (&UsedMailbox, &MailboxState, &BTreeSet<SpaceId>),
+	taken_off: bool,
 	upkeep: &mut MailboxUpkeep,
 ) -> Result<(), NodeError> {
 	let own = library.own_key_id();
@@ -489,13 +725,18 @@ fn object<T: Transport>(
 			objections,
 			..
 		} = open;
-		if due.is_none()
-			|| objections.contains(&own)
-			|| !order.log().is_some_and(|log| logs.contains(&log))
-		{
+		if due.is_none() || objections.contains(&own) {
 			continue;
 		}
-		if disagrees(library, used, order, &mut read)? {
+		let objects = match order {
+			Order::Close => taken_off,
+			Order::RemoveLog { log } => taken_off && used.logs.contains(log),
+			_ => {
+				order.log().is_some_and(|log| logs.contains(&log))
+					&& disagrees(library, used, order, &mut read)?
+			}
+		};
+		if objects {
 			session.object(*number)?;
 			upkeep.objected.push(*number);
 		}
@@ -550,68 +791,6 @@ fn disagrees(
 		}
 		_ => Ok(false),
 	}
-}
-
-/// The logs that the mailbox holds and the replica holds, that no space that it holds names
-/// any more, as it now knows, and that no order removes yet, as the state read before the
-/// sync says. Only of the logs that `synced` synced, so that the replica knows what the
-/// mailbox held of them, and that it holds a first change of: a space that it learned of in
-/// that sync, as through the personal space's log, it holds empty, and its records, which
-/// may name the mailbox, come at the next.
-fn unnamed_logs(
-	library: &Library,
-	used: &UsedMailbox,
-	state: &MailboxState,
-	synced: &MailboxSynced,
-) -> Result<Vec<SpaceId>, NodeError> {
-	let named: BTreeSet<SpaceId> = library
-		.mailboxes_in_use()?
-		.into_iter()
-		.filter(|now| now.relay == used.relay && now.mailbox == used.mailbox)
-		.flat_map(|now| now.logs)
-		.collect();
-	let removing: BTreeSet<SpaceId> = state
-		.orders
-		.iter()
-		.filter_map(|open| match open.order {
-			Order::RemoveLog { log } => Some(log),
-			_ => None,
-		})
-		.collect();
-	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
-	let synced: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
-	Ok(state
-		.logs
-		.iter()
-		.map(|held| held.log)
-		.filter(|log| {
-			held.contains(log)
-				&& synced.contains(log)
-				&& !named.contains(log)
-				&& !removing.contains(log)
-				&& matches!(library.first_change(*log), Ok(Some(_)))
-		})
-		.collect())
-}
-
-/// Orders the mailbox, over a connection of its own, to remove `logs`.
-fn order_removals(
-	library: &mut Library,
-	network: &impl MailboxConnector,
-	used: &UsedMailbox,
-	logs: &[SpaceId],
-	now: &dyn Fn() -> u64,
-	upkeep: &mut MailboxUpkeep,
-) -> Result<(), NodeError> {
-	with_session(library, network, used, now, |_, mut session| {
-		for &log in logs {
-			let order = Order::RemoveLog { log };
-			if let Some(number) = session.order(order.clone())? {
-				upkeep.ordered.push((number, order));
-			}
-		}
-		Ok(session.end()?)
-	})
 }
 
 /// Reads a mailbox's state, as its relay answers this replica: the welcome, which says
@@ -920,4 +1099,56 @@ pub fn present_guest_pass(network: &Network, guest: &GuestLink) -> Result<u64, N
 	let presented = nibkeep_sync::mailbox::present_guest(&mut connection, &guest.pass);
 	connection.close();
 	Ok(presented?)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn notices_read_as_they_were_recorded() {
+		let key = |n| KeyId::from_bytes([n; 32]);
+		assert_eq!(MailboxNotices::default().to_record(), None);
+		let ended = MailboxNotices {
+			ended: Some(PlanEnded {
+				ended: 5,
+				destroys: 9,
+			}),
+			forwards_alone: Some(ForwardsAlone { empties: None }),
+			..MailboxNotices::default()
+		};
+		let told = MailboxNotices {
+			forwards_alone: Some(ForwardsAlone { empties: Some(7) }),
+			taken_off: Some(TakenOff {
+				by: key(1),
+				device: Some("my \"desk\"".to_owned()),
+				until: 11,
+				older: true,
+				returned: false,
+			}),
+			codes_used: vec![CodeUsed {
+				code: "B7Q2".to_owned(),
+				key: key(2),
+				at: 3,
+			}],
+			..MailboxNotices::default()
+		};
+		let unnamed = MailboxNotices {
+			taken_off: Some(TakenOff {
+				by: key(3),
+				device: None,
+				until: 12,
+				older: false,
+				returned: true,
+			}),
+			..MailboxNotices::default()
+		};
+		for notices in [ended, told, unnamed] {
+			let record = notices.to_record().expect("a record");
+			assert_eq!(MailboxNotices::from_record(&record), notices);
+		}
+		for text in ["", "[]", "{\"taken_off\": {\"by\": 5}}"] {
+			assert_eq!(MailboxNotices::from_record(text), MailboxNotices::default());
+		}
+	}
 }

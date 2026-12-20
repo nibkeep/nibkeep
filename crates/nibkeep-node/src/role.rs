@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
+use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
 use nibkeep_store::EncryptedDatabase;
@@ -26,7 +27,7 @@ use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::repair::Repair;
-use crate::mailboxes::{MailboxSyncedWith, sync_mailboxes_in};
+use crate::mailboxes::{MailboxNotices, MailboxSyncedWith, sync_mailboxes_in};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
@@ -235,6 +236,12 @@ pub struct MailboxSyncRecord {
 	pub sent: usize,
 	/// Why it failed, if it did.
 	pub error: Option<String>,
+	/// The IDs of the recovery keys of the person's codes that bring the library back from
+	/// the mailbox, as it last said to this replica; `None` where it never did, as it tells
+	/// its owner devices alone.
+	pub recovery: Option<Vec<KeyId>>,
+	/// What that sync told the person.
+	pub notices: MailboxNotices,
 }
 
 /// What the holder of the sync role records of another replica.
@@ -328,7 +335,9 @@ CREATE TABLE IF NOT EXISTS mailboxes (
 	kept INTEGER NOT NULL DEFAULT 0,
 	received INTEGER NOT NULL DEFAULT 0,
 	sent INTEGER NOT NULL DEFAULT 0,
-	error TEXT
+	error TEXT,
+	recovery BLOB,
+	notices TEXT
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ordered (
 	mailbox BLOB NOT NULL,
@@ -1024,11 +1033,15 @@ impl Records {
 	pub fn mailboxes(&self) -> Result<BTreeMap<MailboxId, MailboxSyncRecord>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare_cached("SELECT mailbox, synced, kept, received, sent, error FROM mailboxes")
+			.prepare_cached(
+				"SELECT mailbox, synced, kept, received, sent, error, recovery, notices
+				 FROM mailboxes",
+			)
 			.map_err(database)?;
 		let rows = statement
 			.query_map([], |row| {
 				let mailbox: Vec<u8> = row.get(0)?;
+				let recovery: Option<Vec<u8>> = row.get(6)?;
 				let count = |n: usize| -> rusqlite::Result<usize> {
 					let value: i64 = row.get(n)?;
 					Ok(usize::try_from(value).unwrap_or(0))
@@ -1041,6 +1054,13 @@ impl Records {
 						received: count(3)?,
 						sent: count(4)?,
 						error: row.get(5)?,
+						recovery: recovery.map(|keys| {
+							let (keys, _) = keys.as_chunks::<32>();
+							keys.iter().copied().map(KeyId::from_bytes).collect()
+						}),
+						notices: row
+							.get::<_, Option<String>>(7)?
+							.map_or_default(|text| MailboxNotices::from_record(&text)),
 					},
 				))
 			})
@@ -1055,8 +1075,25 @@ impl Records {
 		Ok(records)
 	}
 
+	/// What the holder recorded of each mailbox that it synced with at `asked` or later, as
+	/// [`Records::synced_since`] does of replicas.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub fn mailboxes_synced_since(
+		&self,
+		asked: u64,
+	) -> Result<BTreeMap<MailboxId, MailboxSyncRecord>, NodeError> {
+		let mut records = self.mailboxes()?;
+		records.retain(|_, record| record.synced >= asked);
+		Ok(records)
+	}
+
 	/// Records a sync with a mailbox, or a try, that began at `at`, as the replica kept
-	/// `kept` changes: the changes that it brought and sent, or why it failed.
+	/// `kept` changes: the changes that it brought and sent, or why it failed; and the
+	/// recovery keys whose codes open the mailbox, which stay as they were where it did not
+	/// say; and what it told the person.
 	///
 	/// # Errors
 	///
@@ -1066,7 +1103,10 @@ impl Records {
 		mailbox: MailboxId,
 		(at, kept): (u64, usize),
 		result: Result<(usize, usize), String>,
+		(recovery, notices): (Option<&[KeyId]>, &MailboxNotices),
 	) -> Result<(), NodeError> {
+		let recovery: Option<Vec<u8>> =
+			recovery.map(|keys| keys.iter().flat_map(KeyId::as_bytes).copied().collect());
 		let (received, sent, error) = match result {
 			Ok((received, sent)) => (received, sent, None),
 			Err(error) => (0, 0, Some(error)),
@@ -1075,17 +1115,20 @@ impl Records {
 		self.database
 			.connection()
 			.execute(
-				"INSERT INTO mailboxes (mailbox, synced, kept, received, sent, error)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+				"INSERT INTO mailboxes
+				 (mailbox, synced, kept, received, sent, error, recovery, notices)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 				 ON CONFLICT (mailbox) DO UPDATE SET synced = ?2, kept = ?3, received = ?4,
-				 sent = ?5, error = ?6",
+				 sent = ?5, error = ?6, recovery = ifnull(?7, recovery), notices = ?8",
 				params![
 					mailbox.as_bytes().as_slice(),
 					millis(at),
 					count(kept),
 					count(received),
 					count(sent),
-					error
+					error,
+					recovery,
+					notices.to_record()
 				],
 			)
 			.map(drop)

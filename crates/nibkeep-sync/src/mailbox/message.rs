@@ -2,13 +2,15 @@
 //! ([Mailboxes, section 4](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#4-messages)).
 //! The sync of logs speaks a sync's messages, and the blobs `nibkeep/blob/1`'s.
 
+use std::collections::BTreeSet;
+
 use nibkeep_base::cbor::{FromCbor, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 
 use super::{
-	MOST_ADDED, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS,
-	MOST_WAIT_DAYS, Token,
+	MOST_ADDED, MOST_FOUND, MOST_IN_ORDER, MOST_JOINS, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS,
+	MOST_ORDERS, MOST_OWNERS, MOST_RECOVERY_FILE, MOST_RECOVERY_KEYS, MOST_WAIT_DAYS, Token,
 };
 use crate::message::{end_message, kind_and_items, message, protocol, reason_of, wrong_form};
 use crate::{Reason, SyncError, Transport};
@@ -114,16 +116,50 @@ impl Order {
 }
 
 /// What the relay answers to a hello: the mailbox, whether the replica is an owner device,
-/// and the logs that it may use.
+/// the logs that it may use, and those in which the mailbox takes what it sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Welcome {
 	/// The mailbox.
 	pub mailbox: MailboxId,
-	/// Whether the ID of the replica's key is an owner device's.
+	/// Whether the ID of the replica's key is an owner device's, and not removed.
 	pub owner: bool,
 	/// The logs that the replica may use, sorted: every log for an owner device, and for
-	/// another replica those whose access list names its key.
+	/// another replica those whose access list names its key, and those that it may read as
+	/// its key was removed.
 	pub logs: Vec<SpaceId>,
+	/// Those of `logs` in which the mailbox takes what the replica sends, sorted: none once
+	/// the plan ended or while it keeps nothing, and none where the replica's key was
+	/// removed.
+	pub takes: Vec<SpaceId>,
+}
+
+/// A mailbox that keeps a recovery key, with its recovery file, as the relay answers one that
+/// looks for it: `[mailbox, file]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundMailbox {
+	/// The mailbox.
+	pub mailbox: MailboxId,
+	/// Its recovery file, as the owner device that set it wrote it.
+	pub file: Vec<u8>,
+}
+
+/// A recovery file for a mailbox to keep, with the IDs of the recovery keys that open it
+/// ([Mailboxes, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-recovery-through-a-mailbox)).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryCopy {
+	/// The IDs of the recovery keys, sorted, 1 to [`MOST_RECOVERY_KEYS`] of them.
+	pub keys: Vec<KeyId>,
+	/// The file, at most [`MOST_RECOVERY_FILE`] bytes.
+	pub file: Vec<u8>,
+}
+
+impl std::fmt::Debug for RecoveryCopy {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("RecoveryCopy")
+			.field("keys", &self.keys)
+			.field("bytes", &self.file.len())
+			.finish()
+	}
 }
 
 /// A guest pass: 16 random bytes that let one new device use the relay's forwarding for an
@@ -145,11 +181,11 @@ impl std::fmt::Debug for GuestPass {
 }
 
 /// A mailbox's state, as the replica that asks may see it: `[storage, used, wait, upload,
-/// uploaded, owners, logs, orders, leaving]`.
+/// uploaded, owners, logs, orders, leaving, forwards, ends, destroys, empties, recovery]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailboxState {
-	/// The storage limit, in bytes.
-	pub storage: u64,
+	/// The storage limit, in bytes; `None` for a mailbox that keeps nothing.
+	pub storage: Option<u64>,
 	/// The bytes that the mailbox holds, but those in the wait time.
 	pub used: u64,
 	/// The wait time, in days.
@@ -158,17 +194,18 @@ pub struct MailboxState {
 	pub upload: u64,
 	/// How many this replica uploaded since the relay's last midnight, in UTC.
 	pub uploaded: u64,
-	/// The owner devices' key IDs, as the last set named them, sorted; empty for a replica
-	/// that is not one.
+	/// The owner devices' key IDs, the oldest first, without those removed; empty for a
+	/// replica that is not one.
 	pub owners: Vec<KeyId>,
 	/// The logs that the replica may use, sorted by their IDs.
 	pub logs: Vec<LogState>,
 	/// The orders that are open or stopped on those logs or on the mailbox, sorted by their
 	/// numbers.
 	pub orders: Vec<OrderState>,
-	/// The owner devices that a set no longer names, which keep their access until they
-	/// leave, sorted by their keys; empty for a replica that is not an owner device.
-	pub leaving: Vec<Leaving>,
+	/// The owner devices that a set no longer names, which may only read and object until the
+	/// relay forgets them, sorted by their keys; for one of them its own alone, and empty for
+	/// another replica.
+	pub leaving: Vec<LeavingOwner>,
 	/// Whether the plan has the relay forward for the mailbox's replicas.
 	pub forwards: bool,
 	/// When the plan ends, in milliseconds since 1970; `None` for a plan without end.
@@ -176,6 +213,12 @@ pub struct MailboxState {
 	/// `None` while the plan runs; once it ended, when the relay destroys the mailbox unless
 	/// a token renews the plan before.
 	pub destroys: Option<u64>,
+	/// Where the plan keeps nothing and the mailbox holds what came under the plan before it,
+	/// when the relay destroys that.
+	pub empties: Option<u64>,
+	/// What the mailbox keeps for a recovery; `None` for a replica that is not an owner
+	/// device.
+	pub recovery: Option<RecoveryState>,
 }
 
 impl MailboxState {
@@ -186,13 +229,55 @@ impl MailboxState {
 	}
 }
 
-/// A key that leaves a mailbox's owner devices or a log's list: `[key, until]`.
+/// A key removed from a log's access list, which may only read and object until the relay
+/// forgets it: `[key, until, by]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Leaving {
 	/// The key.
 	pub key: KeyId,
-	/// When it leaves, in milliseconds since 1970.
+	/// When the relay forgets it, in milliseconds since 1970.
 	pub until: u64,
+	/// The key of the owner device that removed it.
+	pub by: KeyId,
+}
+
+/// A key removed from a mailbox's owner devices, which may only read and object until the
+/// relay forgets it: `[key, until, by, older]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LeavingOwner {
+	/// The key.
+	pub key: KeyId,
+	/// When the relay forgets it, in milliseconds since 1970.
+	pub until: u64,
+	/// The key of the owner device that removed it.
+	pub by: KeyId,
+	/// Whether it is older there than the one that removed it, so that it may set the owner
+	/// devices.
+	pub older: bool,
+}
+
+/// What a mailbox keeps for a recovery, as its owner devices see it: `[keys, by, joins]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryState {
+	/// The IDs of the recovery keys that open its recovery file, sorted; empty while it
+	/// keeps none.
+	pub keys: Vec<KeyId>,
+	/// The key of the owner device that set the file; `None` while it keeps none.
+	pub by: Option<KeyId>,
+	/// The replicas that became owner devices by a recovery key in the last 30 days, the
+	/// newest first.
+	pub joins: Vec<RecoveryJoin>,
+}
+
+/// A replica that became an owner device by a recovery key: `[key, recovery key, when]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryJoin {
+	/// The replica's key.
+	pub key: KeyId,
+	/// The recovery key.
+	pub recovery: KeyId,
+	/// When, in milliseconds since 1970.
+	pub at: u64,
 }
 
 /// A log in a mailbox's state: `[log, first, list, added, leaving]`.
@@ -207,8 +292,8 @@ pub struct LogState {
 	pub list: Vec<KeyId>,
 	/// The keys that listed replicas added (`[23]`), sorted.
 	pub added: Vec<AddedKey>,
-	/// The keys that a set of the list no longer names, which keep their access until they
-	/// leave, sorted by their keys.
+	/// The keys that a set of the list no longer names, which may only read and object until
+	/// the relay forgets them, sorted by their keys.
 	pub leaving: Vec<Leaving>,
 }
 
@@ -241,7 +326,7 @@ pub struct OrderState {
 impl MailboxState {
 	fn to_cbor(&self) -> Value {
 		Value::Array(vec![
-			self.storage.to_cbor(),
+			optional(self.storage),
 			self.used.to_cbor(),
 			self.wait.to_cbor(),
 			self.upload.to_cbor(),
@@ -263,7 +348,18 @@ impl MailboxState {
 									})
 									.collect(),
 							),
-							leaving_to_cbor(&log.leaving),
+							Value::Array(
+								log.leaving
+									.iter()
+									.map(|leaving| {
+										Value::Array(vec![
+											leaving.key.to_cbor(),
+											leaving.until.to_cbor(),
+											leaving.by.to_cbor(),
+										])
+									})
+									.collect(),
+							),
 						])
 					})
 					.collect(),
@@ -283,10 +379,26 @@ impl MailboxState {
 					})
 					.collect(),
 			),
-			leaving_to_cbor(&self.leaving),
+			Value::Array(
+				self.leaving
+					.iter()
+					.map(|leaving| {
+						Value::Array(vec![
+							leaving.key.to_cbor(),
+							leaving.until.to_cbor(),
+							leaving.by.to_cbor(),
+							Value::Bool(leaving.older),
+						])
+					})
+					.collect(),
+			),
 			Value::Bool(self.forwards),
 			optional(self.ends),
 			optional(self.destroys),
+			optional(self.empties),
+			self.recovery
+				.as_ref()
+				.map_or(Value::Null, RecoveryState::to_cbor),
 		])
 	}
 
@@ -308,70 +420,153 @@ impl MailboxState {
 			Value::Bool(forwards),
 			ends,
 			destroys,
+			empties,
+			recovery,
 		] = items.as_slice()
 		else {
 			return Err(wrong());
 		};
 		let number = |value: &Value| u64::from_cbor(value).map_err(protocol);
 		let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
-		let leaving_of = |value: &Value, most: usize| {
-			sorted_by(
-				value,
-				most,
-				"keys leaving",
-				|value| match value {
-					Value::Array(pair) if pair.len() == 2 => Ok(Leaving {
-						key: key(&pair[0])?,
-						until: number(&pair[1])?,
-					}),
-					_ => Err(wrong()),
-				},
-				|leaving| leaving.key,
-			)
-		};
-		let logs = sorted_by(
-			logs,
-			MOST_LOGS,
-			"logs",
-			|value| {
-				let Value::Array(items) = value else {
-					return Err(wrong());
-				};
-				let [log, first, list, added, leaving] = items.as_slice() else {
-					return Err(wrong());
-				};
-				Ok(LogState {
-					log: SpaceId::from_cbor(log).map_err(protocol)?,
-					first: ChangeId::from_cbor(first).map_err(protocol)?,
-					list: sorted(list, 0, MOST_LISTED, "keys", key)?,
-					added: sorted(added, 0, MOST_ADDED, "keys added", |value| match value {
-						Value::Array(pair) if pair.len() == 2 => Ok(AddedKey {
-							key: key(&pair[0])?,
-							by: key(&pair[1])?,
-						}),
-						_ => Err(wrong()),
-					})?,
-					leaving: leaving_of(leaving, MOST_LISTED)?,
-				})
-			},
-			|log| log.log,
-		)?;
+		let logs = sorted_by(logs, MOST_LOGS, "logs", log_state, |log| log.log)?;
 		let orders = sorted_by(orders, MOST_ORDERS, "orders", order_state, |order| {
 			order.number
 		})?;
 		Ok(Self {
-			storage: number(storage)?,
+			storage: optional_number(storage)?,
 			used: number(used)?,
 			wait: u32::from_cbor(wait).map_err(protocol)?,
 			upload: number(upload)?,
 			uploaded: number(uploaded)?,
-			owners: sorted(owners, 0, MOST_OWNERS, "owners", key)?,
+			owners: distinct(owners, 0, MOST_OWNERS, "owners", key)?,
 			logs,
 			orders,
-			leaving: leaving_of(leaving, MOST_OWNERS)?,
+			leaving: sorted_by(
+				leaving,
+				MOST_OWNERS,
+				"owners leaving",
+				leaving_owner,
+				|leaving| leaving.key,
+			)?,
 			forwards: *forwards,
 			ends: optional_number(ends)?,
 			destroys: optional_number(destroys)?,
+			empties: optional_number(empties)?,
+			recovery: match recovery {
+				Value::Null => None,
+				value => Some(RecoveryState::from_cbor(value)?),
+			},
+		})
+	}
+}
+
+/// A log of a mailbox's state, as it is written there.
+fn log_state(value: &Value) -> Result<LogState, SyncError> {
+	let wrong = || SyncError::protocol("a state of the wrong form");
+	let number = |value: &Value| u64::from_cbor(value).map_err(protocol);
+	let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
+	let Value::Array(items) = value else {
+		return Err(wrong());
+	};
+	let [log, first, list, added, leaving] = items.as_slice() else {
+		return Err(wrong());
+	};
+	Ok(LogState {
+		log: SpaceId::from_cbor(log).map_err(protocol)?,
+		first: ChangeId::from_cbor(first).map_err(protocol)?,
+		list: sorted(list, 0, MOST_LISTED, "keys", key)?,
+		added: sorted(added, 0, MOST_ADDED, "keys added", |value| match value {
+			Value::Array(pair) if pair.len() == 2 => Ok(AddedKey {
+				key: key(&pair[0])?,
+				by: key(&pair[1])?,
+			}),
+			_ => Err(wrong()),
+		})?,
+		leaving: sorted_by(
+			leaving,
+			MOST_LISTED,
+			"keys leaving",
+			|value| match value {
+				Value::Array(items) if items.len() == 3 => Ok(Leaving {
+					key: key(&items[0])?,
+					until: number(&items[1])?,
+					by: key(&items[2])?,
+				}),
+				_ => Err(wrong()),
+			},
+			|leaving| leaving.key,
+		)?,
+	})
+}
+
+/// An owner device that another took off, as a mailbox's state has it.
+fn leaving_owner(value: &Value) -> Result<LeavingOwner, SyncError> {
+	let wrong = || SyncError::protocol("a state of the wrong form");
+	let number = |value: &Value| u64::from_cbor(value).map_err(protocol);
+	let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
+	let Value::Array(items) = value else {
+		return Err(wrong());
+	};
+	let [left, until, by, Value::Bool(older)] = items.as_slice() else {
+		return Err(wrong());
+	};
+	Ok(LeavingOwner {
+		key: key(left)?,
+		until: number(until)?,
+		by: key(by)?,
+		older: *older,
+	})
+}
+
+impl RecoveryState {
+	fn to_cbor(&self) -> Value {
+		Value::Array(vec![
+			self.keys.to_cbor(),
+			self.by.map_or(Value::Null, |by| by.to_cbor()),
+			Value::Array(
+				self.joins
+					.iter()
+					.map(|join| {
+						Value::Array(vec![
+							join.key.to_cbor(),
+							join.recovery.to_cbor(),
+							join.at.to_cbor(),
+						])
+					})
+					.collect(),
+			),
+		])
+	}
+
+	fn from_cbor(value: &Value) -> Result<Self, SyncError> {
+		let wrong = || SyncError::protocol("a recovery state of the wrong form");
+		let key = |value: &Value| KeyId::from_cbor(value).map_err(protocol);
+		let Value::Array(items) = value else {
+			return Err(wrong());
+		};
+		let [keys, by, Value::Array(joins)] = items.as_slice() else {
+			return Err(wrong());
+		};
+		if joins.len() > MOST_JOINS {
+			return Err(wrong());
+		}
+		Ok(Self {
+			keys: sorted(keys, 0, MOST_RECOVERY_KEYS, "recovery keys", key)?,
+			by: match by {
+				Value::Null => None,
+				by => Some(key(by)?),
+			},
+			joins: joins
+				.iter()
+				.map(|join| match join {
+					Value::Array(items) if items.len() == 3 => Ok(RecoveryJoin {
+						key: key(&items[0])?,
+						recovery: key(&items[1])?,
+						at: u64::from_cbor(&items[2]).map_err(protocol)?,
+					}),
+					_ => Err(wrong()),
+				})
+				.collect::<Result<_, _>>()?,
 		})
 	}
 }
@@ -409,16 +604,6 @@ fn optional(number: Option<u64>) -> Value {
 	number.map_or(Value::Null, |number| number.to_cbor())
 }
 
-/// Keys leaving, as the state carries them: `[[key, until], ...]`.
-fn leaving_to_cbor(leaving: &[Leaving]) -> Value {
-	Value::Array(
-		leaving
-			.iter()
-			.map(|leaving| Value::Array(vec![leaving.key.to_cbor(), leaving.until.to_cbor()]))
-			.collect(),
-	)
-}
-
 /// The replica's first message.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Hello {
@@ -429,6 +614,26 @@ pub(crate) enum Hello {
 	Open(Box<ShortKey>, Ed25519Signature, Box<Token>),
 	/// `[3, pass]`: a guest pass presented.
 	Guest([u8; 16]),
+	/// `[4, recovery key, recovery signature]`: asks which mailboxes a recovery code opens.
+	Find(Box<ShortKey>, Ed25519Signature),
+	/// `[5, key, signature, recovery key, recovery signature, mailbox]`: a hello that makes
+	/// the replica an owner device by a recovery code.
+	Recover(Box<RecoveryHello>),
+}
+
+/// What a hello by a recovery code carries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryHello {
+	/// The replica's key, and its signature, as in a hello to a mailbox.
+	pub(crate) key: ShortKey,
+	pub(crate) signature: Ed25519Signature,
+	/// The recovery key, and its signature ([`recovery_join_message`]).
+	///
+	/// [`recovery_join_message`]: super::recovery_join_message
+	pub(crate) recovery: ShortKey,
+	pub(crate) recovery_signature: Ed25519Signature,
+	/// The mailbox.
+	pub(crate) mailbox: MailboxId,
 }
 
 impl Hello {
@@ -447,6 +652,19 @@ impl Hello {
 				],
 			),
 			Self::Guest(pass) => message(3, vec![Value::Bytes(pass.to_vec())]),
+			Self::Find(recovery, signature) => {
+				message(4, vec![recovery.to_cbor(), signature.to_cbor()])
+			}
+			Self::Recover(hello) => message(
+				5,
+				vec![
+					hello.key.to_cbor(),
+					hello.signature.to_cbor(),
+					hello.recovery.to_cbor(),
+					hello.recovery_signature.to_cbor(),
+					hello.mailbox.to_cbor(),
+				],
+			),
 		}
 	}
 
@@ -488,6 +706,16 @@ impl Hello {
 					.try_into()
 					.map_err(|_| SyncError::protocol("a pass that is not 16 bytes"))?,
 			),
+			(4, [recovery, signed]) => Self::Find(Box::new(key(recovery)?), signature(signed)?),
+			(5, [by, signed, recovery, recovery_signed, mailbox]) => {
+				Self::Recover(Box::new(RecoveryHello {
+					key: key(by)?,
+					signature: signature(signed)?,
+					recovery: key(recovery)?,
+					recovery_signature: signature(recovery_signed)?,
+					mailbox: MailboxId::from_cbor(mailbox).map_err(protocol)?,
+				}))
+			}
 			_ => return Err(wrong_form(kind)),
 		})
 	}
@@ -498,10 +726,12 @@ impl Hello {
 pub(crate) enum HelloAnswer {
 	/// `[0, reason]`: the relay ends the connection.
 	End(Reason),
-	/// `[1, mailbox, owner, logs]`: the replica may use the mailbox.
+	/// `[1, mailbox, owner, logs, takes]`: the replica may use the mailbox.
 	Welcome(Welcome),
 	/// `[3, until]`: the relay forwards for the endpoint that presented a pass until then.
 	Until(u64),
+	/// `[4, mailboxes]`: the mailboxes that a recovery code opens, the one opened last first.
+	Found(Vec<FoundMailbox>),
 }
 
 impl HelloAnswer {
@@ -514,9 +744,24 @@ impl HelloAnswer {
 					welcome.mailbox.to_cbor(),
 					Value::Bool(welcome.owner),
 					welcome.logs.to_cbor(),
+					welcome.takes.to_cbor(),
 				],
 			),
 			Self::Until(until) => message(3, vec![until.to_cbor()]),
+			Self::Found(found) => message(
+				4,
+				vec![Value::Array(
+					found
+						.iter()
+						.map(|found| {
+							Value::Array(vec![
+								found.mailbox.to_cbor(),
+								Value::Bytes(found.file.clone()),
+							])
+						})
+						.collect(),
+				)],
+			),
 		}
 	}
 
@@ -528,12 +773,39 @@ impl HelloAnswer {
 		let (kind, items) = kind_and_items(bytes)?;
 		Ok(match (kind, items.as_slice()) {
 			(0, [reason]) => Self::End(reason_of(reason)?),
-			(1, [mailbox, Value::Bool(owner), logs]) => Self::Welcome(Welcome {
-				mailbox: MailboxId::from_cbor(mailbox).map_err(protocol)?,
-				owner: *owner,
-				logs: sorted(logs, 0, MOST_LOGS, "logs", space_of)?,
-			}),
+			(1, [mailbox, Value::Bool(owner), logs, takes]) => {
+				let logs = sorted(logs, 0, MOST_LOGS, "logs", space_of)?;
+				let takes = sorted(takes, 0, MOST_LOGS, "logs", space_of)?;
+				if takes.iter().any(|log| logs.binary_search(log).is_err()) {
+					return Err(SyncError::protocol(
+						"a log that a mailbox takes into and that the replica may not use",
+					));
+				}
+				Self::Welcome(Welcome {
+					mailbox: MailboxId::from_cbor(mailbox).map_err(protocol)?,
+					owner: *owner,
+					logs,
+					takes,
+				})
+			}
 			(3, [until]) => Self::Until(u64::from_cbor(until).map_err(protocol)?),
+			(4, [Value::Array(found)]) if found.len() <= MOST_FOUND => Self::Found(
+				found
+					.iter()
+					.map(|found| match found {
+						Value::Array(items) => match items.as_slice() {
+							[mailbox, Value::Bytes(file)] if file.len() <= MOST_RECOVERY_FILE => {
+								Ok(FoundMailbox {
+									mailbox: MailboxId::from_cbor(mailbox).map_err(protocol)?,
+									file: file.clone(),
+								})
+							}
+							_ => Err(wrong_form(kind)),
+						},
+						_ => Err(wrong_form(kind)),
+					})
+					.collect::<Result<_, _>>()?,
+			),
 			_ => return Err(wrong_form(kind)),
 		})
 	}
@@ -554,7 +826,7 @@ pub(crate) enum Request {
 	State,
 	/// `[21, log, first, list]`: adds a log, or sets its access list.
 	SetLog(SpaceId, ChangeId, Vec<KeyId>),
-	/// `[22, owners]`: sets the owner devices.
+	/// `[22, owners]`: sets the owner devices, those new to the set in this order.
 	SetOwners(Vec<KeyId>),
 	/// `[23, log, key]`: adds a key to the log's access list.
 	AddKey(SpaceId, KeyId),
@@ -570,6 +842,9 @@ pub(crate) enum Request {
 	SetWait(u32),
 	/// `[29]`: asks for a guest pass.
 	GuestPass,
+	/// `[30, keys, file]`: sets the recovery file, with the IDs of the recovery keys that open
+	/// it, or takes it away.
+	SetRecovery(Option<RecoveryCopy>),
 	/// `[2, logs]`: begins the sync of these logs.
 	Sync(Vec<SpaceId>),
 	/// `[8]`: ends without a sync.
@@ -590,6 +865,7 @@ impl Request {
 			Self::Lift(_) => 27,
 			Self::SetWait(_) => 28,
 			Self::GuestPass => 29,
+			Self::SetRecovery(_) => 30,
 			Self::Sync(_) => 2,
 			Self::End => 8,
 		}
@@ -609,6 +885,11 @@ impl Request {
 				message(kind, vec![number.to_cbor()])
 			}
 			Self::SetWait(days) => message(kind, vec![days.to_cbor()]),
+			Self::SetRecovery(None) => message(kind, vec![Value::Array(Vec::new()), Value::Null]),
+			Self::SetRecovery(Some(copy)) => message(
+				kind,
+				vec![copy.keys.to_cbor(), Value::Bytes(copy.file.clone())],
+			),
 			Self::Sync(logs) => message(kind, vec![logs.to_cbor()]),
 		}
 	}
@@ -624,7 +905,7 @@ impl Request {
 				ChangeId::from_cbor(first).map_err(protocol)?,
 				sorted(list, 0, MOST_LISTED, "keys", key)?,
 			),
-			(22, [owners]) => Self::SetOwners(sorted(owners, 1, MOST_OWNERS, "owners", key)?),
+			(22, [owners]) => Self::SetOwners(distinct(owners, 1, MOST_OWNERS, "owners", key)?),
 			(23, [log, added]) => Self::AddKey(space_of(log)?, key(added)?),
 			(24, [order]) => Self::Order(Order::from_cbor(order)?),
 			(25, [of]) => Self::Cancel(number(of)?),
@@ -638,6 +919,16 @@ impl Request {
 				Self::SetWait(days)
 			}
 			(29, []) => Self::GuestPass,
+			(30, [Value::Array(none), Value::Null]) if none.is_empty() => Self::SetRecovery(None),
+			(30, [keys, Value::Bytes(file)]) => {
+				if file.len() > MOST_RECOVERY_FILE {
+					return Err(SyncError::protocol("a recovery file that is too large"));
+				}
+				Self::SetRecovery(Some(RecoveryCopy {
+					keys: sorted(keys, 1, MOST_RECOVERY_KEYS, "recovery keys", key)?,
+					file: file.clone(),
+				}))
+			}
 			(2, [logs]) => Self::Sync(sorted(logs, 0, MOST_LOGS, "logs", space_of)?),
 			(8, []) => Self::End,
 			_ => return Err(wrong_form(kind)),
@@ -677,7 +968,7 @@ pub(crate) enum Answer {
 	End(Reason),
 	/// `[20, state]`.
 	State(Box<MailboxState>),
-	/// `[kind]`: the request of this kind was done: 21, 22, 23, 25, 26, 27, 28, or 8.
+	/// `[kind]`: the request of this kind was done: 21, 22, 23, 25, 26, 27, 28, 30, or 8.
 	Done(u8),
 	/// `[24, number]`: the order's number, or `None` for one not taken.
 	Ordered(Option<u64>),
@@ -710,7 +1001,7 @@ impl Answer {
 		Ok(match (kind, items.as_slice()) {
 			(0, [reason]) => Self::End(reason_of(reason)?),
 			(20, [state]) => Self::State(Box::new(MailboxState::from_cbor(state)?)),
-			(21..=23 | 25..=28 | 8, []) => {
+			(21..=23 | 25..=28 | 30 | 8, []) => {
 				Self::Done(u8::try_from(kind).map_err(|_| wrong_form(kind))?)
 			}
 			(24, [Value::Null]) => Self::Ordered(None),
@@ -752,6 +1043,28 @@ fn tag_of(value: &Value) -> Result<[u8; 32], SyncError> {
 			.map_err(|_| SyncError::protocol("an item ID that is not 32 bytes")),
 		_ => Err(SyncError::protocol("an item ID that is not bytes")),
 	}
+}
+
+/// A list of `least` to `most` values, each read by `read`, without repeats, in an order that
+/// means something.
+fn distinct<T: Ord>(
+	value: &Value,
+	least: usize,
+	most: usize,
+	what: &str,
+	read: impl Fn(&Value) -> Result<T, SyncError>,
+) -> Result<Vec<T>, SyncError> {
+	let Value::Array(items) = value else {
+		return Err(SyncError::protocol(format!("{what} that are not an array")));
+	};
+	if !(least..=most).contains(&items.len()) {
+		return Err(SyncError::protocol(format!("too few or too many {what}")));
+	}
+	let list = items.iter().map(read).collect::<Result<Vec<T>, _>>()?;
+	if list.iter().collect::<BTreeSet<_>>().len() != list.len() {
+		return Err(SyncError::protocol(format!("{what} that repeat")));
+	}
+	Ok(list)
 }
 
 /// A list of `least` to `most` values, each read by `read`, sorted and without repeats.
@@ -821,12 +1134,22 @@ mod tests {
 		assert!(Request::decode(&owners(keys(64))).is_ok());
 		assert!(Request::decode(&owners(keys(65))).is_err(), "65 owners");
 		assert!(Request::decode(&owners(Vec::new())).is_err(), "no owner");
+		// In any order, which says which is older.
 		let mut unsorted = keys(3);
 		unsorted.reverse();
-		assert!(Request::decode(&owners(unsorted)).is_err(), "unsorted");
+		assert_eq!(
+			Request::decode(&owners(unsorted.clone())).ok(),
+			Some(Request::SetOwners(unsorted.clone()))
+		);
 		let mut repeated = keys(2);
-		repeated.push(repeated[1]);
+		repeated.push(repeated[0]);
 		assert!(Request::decode(&owners(repeated)).is_err(), "repeated");
+		// An access list is sorted, as nothing hangs on its order.
+		let unsorted = message(
+			21,
+			vec![log().to_cbor(), first.to_cbor(), unsorted.to_cbor()],
+		);
+		assert!(Request::decode(&unsorted).is_err(), "unsorted");
 		// An access list of 256 keys at most, which may be empty.
 		let list = |count: usize| {
 			let keys: Vec<KeyId> = (0..count)
@@ -907,8 +1230,9 @@ mod tests {
 	fn a_state_at_every_limit_fits_in_a_message() {
 		use crate::MAX_MESSAGE_LEN;
 		use crate::mailbox::{
-			AddedKey, Leaving, LogState, MOST_ADDED, MOST_IN_ORDER, MOST_LISTED, MOST_LOGS,
-			MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS, MailboxState, Order, OrderState,
+			AddedKey, Leaving, LeavingOwner, LogState, MOST_ADDED, MOST_IN_ORDER, MOST_JOINS,
+			MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS, MOST_RECOVERY_KEYS,
+			MailboxState, Order, OrderState, RecoveryJoin, RecoveryState,
 		};
 		let key = |n: usize, salt: u8| KeyId::from_bytes(nth(n, salt));
 		let logs = (0..MOST_LOGS)
@@ -926,6 +1250,7 @@ mod tests {
 					.map(|n| Leaving {
 						key: key(n, 10),
 						until: u64::MAX,
+						by: key(n, 12),
 					})
 					.collect(),
 			})
@@ -949,7 +1274,7 @@ mod tests {
 			})
 			.collect();
 		let state = MailboxState {
-			storage: u64::MAX,
+			storage: Some(u64::MAX),
 			used: u64::MAX,
 			wait: u32::MAX,
 			upload: u64::MAX,
@@ -958,14 +1283,28 @@ mod tests {
 			logs,
 			orders,
 			leaving: (0..MOST_OWNERS)
-				.map(|n| Leaving {
+				.map(|n| LeavingOwner {
 					key: key(n, 11),
 					until: u64::MAX,
+					by: key(n, 13),
+					older: true,
 				})
 				.collect(),
 			forwards: true,
 			ends: Some(u64::MAX),
 			destroys: Some(u64::MAX),
+			empties: Some(u64::MAX),
+			recovery: Some(RecoveryState {
+				keys: (0..MOST_RECOVERY_KEYS).map(|n| key(n, 14)).collect(),
+				by: Some(key(0, 15)),
+				joins: (0..MOST_JOINS)
+					.map(|n| RecoveryJoin {
+						key: key(n, 16),
+						recovery: key(n, 14),
+						at: u64::MAX,
+					})
+					.collect(),
+			}),
 		};
 		let encoded = Answer::State(Box::new(state.clone())).encode();
 		assert!(
@@ -986,6 +1325,60 @@ mod tests {
 		let mut more = state;
 		more.orders[0].objections.push(key(MOST_OBJECTIONS, 7));
 		assert!(Answer::decode(&Answer::State(Box::new(more)).encode()).is_err());
+	}
+
+	#[test]
+	fn a_recovery_file_comes_with_its_keys_or_goes_without_any() {
+		use crate::mailbox::{MOST_RECOVERY_FILE, RecoveryCopy};
+		let set = |keys: Vec<KeyId>, file: Value| message(30, vec![keys.to_cbor(), file]);
+		let file = |len: usize| Value::Bytes(vec![7; len]);
+		assert_eq!(
+			Request::decode(&set(Vec::new(), Value::Null)).ok(),
+			Some(Request::SetRecovery(None))
+		);
+		let most = Request::SetRecovery(Some(RecoveryCopy {
+			keys: keys(16),
+			file: vec![7; MOST_RECOVERY_FILE],
+		}));
+		assert_eq!(Request::decode(&most.encode()).ok(), Some(most));
+		assert!(
+			Request::decode(&set(keys(1), Value::Null)).is_err(),
+			"no file"
+		);
+		assert!(
+			Request::decode(&set(Vec::new(), file(9))).is_err(),
+			"no key"
+		);
+		assert!(Request::decode(&set(keys(17), file(9))).is_err(), "17 keys");
+		assert!(
+			Request::decode(&set(keys(1), file(MOST_RECOVERY_FILE + 1))).is_err(),
+			"too large"
+		);
+		let mut unsorted = keys(2);
+		unsorted.reverse();
+		assert!(
+			Request::decode(&set(unsorted, file(9))).is_err(),
+			"unsorted"
+		);
+	}
+
+	#[test]
+	fn a_relay_takes_into_no_log_that_the_replica_may_not_use() {
+		use nibkeep_base::MailboxId;
+
+		use super::{HelloAnswer, Welcome};
+		let welcome = |logs: Vec<SpaceId>, takes: Vec<SpaceId>| {
+			HelloAnswer::Welcome(Welcome {
+				mailbox: MailboxId::from_bytes([1; 16]),
+				owner: false,
+				logs,
+				takes,
+			})
+			.encode()
+		};
+		let other = SpaceId::from_bytes([6; 16]);
+		assert!(HelloAnswer::decode(&welcome(vec![log(), other], vec![other])).is_ok());
+		assert!(HelloAnswer::decode(&welcome(vec![log()], vec![other])).is_err());
 	}
 
 	#[test]

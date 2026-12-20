@@ -15,13 +15,14 @@ mod keys;
 mod objects;
 mod orders;
 mod plans;
+mod recovery;
 mod schema;
 mod store;
 mod transfer;
 
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -204,11 +205,14 @@ pub struct MailboxSummary {
 	/// When the relay destroys it, once its plan ended, unless a token renews the plan
 	/// before.
 	pub destroys: Option<u64>,
+	/// When the relay destroys what it holds, as its plan keeps nothing, unless a later one
+	/// does before.
+	pub empties: Option<u64>,
 	/// The bytes it holds, but those in the wait time.
 	pub used: u64,
 	/// How many logs it holds.
 	pub logs: usize,
-	/// How many owner devices it has, but those leaving.
+	/// How many owner devices it has, but those removed.
 	pub owners: usize,
 	/// How many orders are open or stopped.
 	pub orders: usize,
@@ -227,6 +231,9 @@ pub struct Ticked {
 	pub changes: usize,
 	/// The mailboxes whose plans ended the relay's wait time ago, which it destroyed.
 	pub ended: usize,
+	/// The mailboxes whose plans keep nothing since the relay's wait time, whose contents it
+	/// destroyed.
+	pub emptied: usize,
 }
 
 /// What a call does once its transaction is committed: delete files.
@@ -348,9 +355,9 @@ impl MailboxStore {
 	}
 
 	/// Whether the relay forwards for `endpoint`, beside those its list names: one that a
-	/// replica whose key the owner devices or access lists of a mailbox name last proved by
-	/// a hello, while that mailbox's plan forwards and has not ended; or one that presented
-	/// a guest pass in the last hour.
+	/// replica whose key stands among the owner devices or on an access list of a mailbox last
+	/// proved by a hello, while that mailbox's plan forwards and has not ended; or one that
+	/// presented a guest pass in the last hour.
 	///
 	/// # Errors
 	///
@@ -362,10 +369,12 @@ impl MailboxStore {
 				"SELECT EXISTS (SELECT 1 FROM guests WHERE endpoint = ?1 AND until >= ?2)
 				OR EXISTS (SELECT 1 FROM endpoints AS e WHERE e.endpoint = ?1 AND (
 					EXISTS (SELECT 1 FROM owners AS o JOIN mailboxes AS m USING (mailbox)
-						WHERE o.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))
+						WHERE o.key = e.key AND o.until IS NULL AND m.forwards 
+							AND (m.ends IS NULL OR m.ends > ?2))
 					OR EXISTS (SELECT 1 FROM listed AS d JOIN logs AS l ON l.id = d.log
 						JOIN mailboxes AS m ON m.mailbox = l.mailbox
-						WHERE d.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))
+						WHERE d.key = e.key AND d.until IS NULL AND m.forwards 
+							AND (m.ends IS NULL OR m.ends > ?2))
 					OR EXISTS (SELECT 1 FROM added AS a JOIN logs AS l ON l.id = a.log
 						JOIN mailboxes AS m ON m.mailbox = l.mailbox
 						WHERE a.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))))",
@@ -386,10 +395,11 @@ impl MailboxStore {
 			let mut query = db.prepare(
 				"SELECT m.mailbox, m.opened, m.storage, m.forwards, m.ends, m.used,
 					(SELECT COUNT(*) FROM logs WHERE mailbox = m.mailbox),
-					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox AND leaves IS NULL),
+					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox AND until IS NULL),
 					(SELECT COUNT(*) FROM orders WHERE mailbox = m.mailbox),
 					EXISTS (SELECT 1 FROM hidden WHERE mailbox = m.mailbox AND kind = 0
-						AND number > 0)
+						AND number > 0),
+					CASE WHEN m.used > 0 THEN m.stopped END
 				FROM mailboxes AS m ORDER BY m.opened, m.mailbox",
 			)?;
 			let now = self.time();
@@ -407,6 +417,9 @@ impl MailboxStore {
 						.ends
 						.filter(|_| plan.ended(now))
 						.map(|ends| plans::destroys(ends, wait)),
+					empties: row
+						.get::<_, Option<u64>>(10)?
+						.map(|stopped| plans::destroys(stopped, wait)),
 					used: row.get(5)?,
 					logs: row.get(6)?,
 					owners: row.get(7)?,
@@ -419,8 +432,9 @@ impl MailboxStore {
 	}
 
 	/// Does what time brings, at `now` by the relay's clock: carries out the orders whose
-	/// wait time ended, destroys the mailboxes whose plans ended the relay's wait time ago,
-	/// deletes the temporary files that came 30 days ago and the parts not written for a
+	/// wait time ended, destroys the mailboxes whose plans ended the relay's wait time ago and
+	/// what those hold whose plans keep nothing since then, forgets the keys removed whose time
+	/// came, deletes the temporary files that came 30 days ago and the parts not written for a
 	/// week, drops the changes that waited 30 days for their parents, forgets the guest
 	/// passes, uploads and endpoints whose time is over, and counts what mailboxes sent. The
 	/// relay calls it every minute.
@@ -459,10 +473,27 @@ impl MailboxStore {
 				ticked.ended += 1;
 			}
 		}
+		let stopped: Vec<Vec<u8>> = self.read(|db| {
+			let mut query = db.prepare(
+				"SELECT mailbox FROM mailboxes WHERE stopped IS NOT NULL AND stopped <= ?1
+				ORDER BY stopped, mailbox",
+			)?;
+			let gone = now.saturating_sub(u64::from(wait) * DAY);
+			let rows = query.query_map([gone], |row| row.get(0))?;
+			Ok(rows.collect::<Result<Vec<_>, _>>()?)
+		})?;
+		for mailbox in stopped {
+			if self.write(|db, work| plans::empty(self, db, work, &mailbox, (wait, now)))? {
+				ticked.emptied += 1;
+			}
+		}
 		self.flush_given()?;
 		ticked.files += self.write(|db, work| blobs::expire(self, db, work, now))?;
 		ticked.changes += self.write(|db, _| store::drop_expired(db, now))?;
-		self.write(|db, _| Ok(keys::leave(db, now)?))?;
+		self.write(|db, _| {
+			keys::forget(db, now)?;
+			Ok(recovery::forget(db, now)?)
+		})?;
 		self.write(|db, _| {
 			db.execute("DELETE FROM passes WHERE until < ?1", [now])?;
 			db.execute("DELETE FROM guests WHERE until < ?1", [now])?;
@@ -597,12 +628,6 @@ fn log_row(db: &Connection, mailbox: &[u8], log: SpaceId) -> rusqlite::Result<Op
 		})
 	})
 	.transpose()
-}
-
-fn owners(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<BTreeSet<KeyId>> {
-	let mut query = db.prepare_cached("SELECT key FROM owners WHERE mailbox = ?1")?;
-	let keys = query.query_map([mailbox], |row| row.get::<_, Vec<u8>>(0))?;
-	keys.map(|key| key_id(&key?)).collect()
 }
 
 /// Adds `delta` bytes to a mailbox's use.

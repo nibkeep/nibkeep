@@ -234,7 +234,7 @@ fn main() -> ExitCode {
 	if let Some(serving) = &serving {
 		let store = serving.store().clone();
 		settings.admits = Some(Admits::new(move |endpoint| {
-			store.forwards(endpoint.as_bytes()).unwrap_or(false)
+			store.forwards(endpoint.as_bytes()).ok()
 		}));
 	}
 	let _ = tracing::subscriber::set_global_default(

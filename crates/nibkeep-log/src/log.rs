@@ -1423,6 +1423,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.added_before(first.as_bytes(), second.as_bytes()))
 	}
 
+	/// Sorts `keys` as [`Log::added_before`] ranks them, the one added first before the others;
+	/// those that no listing gave a time go last, by their IDs.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn sort_by_added(&self, keys: &mut [KeyId], space: &SpaceKeys) -> Result<(), LogError> {
+		let governance = self.governance(space)?;
+		keys.sort_by_key(|key| {
+			let added = governance.added(key.as_bytes()).copied();
+			(added.is_none(), added, *key)
+		});
+		Ok(())
+	}
+
 	/// Whether a governing change that counts lists a key, or the space's first change does
 	/// not govern it.
 	///

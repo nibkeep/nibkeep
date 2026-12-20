@@ -19,8 +19,9 @@ const SCHEME: &str = "nibkeep:";
 /// for its replicas, and when it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-	/// The mailbox's storage limit, in bytes.
-	pub storage: u64,
+	/// The mailbox's storage limit, in bytes; `None` for a mailbox that keeps nothing, and
+	/// only has the relay forward for its replicas.
+	pub storage: Option<u64>,
 	/// Whether the relay forwards for the mailbox's replicas where it forwards only for those
 	/// listed.
 	pub forwards: bool,
@@ -34,10 +35,33 @@ impl Plan {
 	#[must_use]
 	pub const fn lasting(storage: u64) -> Self {
 		Self {
-			storage,
+			storage: Some(storage),
 			forwards: true,
 			ends: None,
 		}
+	}
+
+	/// A plan that only forwards, with a mailbox that keeps nothing, and has no end.
+	#[must_use]
+	pub const fn forwarding() -> Self {
+		Self {
+			storage: None,
+			forwards: true,
+			ends: None,
+		}
+	}
+
+	/// Whether the plan gives anything: storage, forwarding, or both.
+	#[must_use]
+	pub const fn gives_something(&self) -> bool {
+		self.storage.is_some() || self.forwards
+	}
+
+	/// Whether the mailbox takes anything at `now`, in milliseconds since 1970: the plan keeps
+	/// what comes, and has not ended.
+	#[must_use]
+	pub fn takes(&self, now: u64) -> bool {
+		self.storage.is_some() && !self.ended(now)
 	}
 
 	/// Whether the plan has ended at `now`, in milliseconds since 1970.
@@ -154,7 +178,7 @@ impl Token {
 	}
 
 	/// The token that `bytes` encode canonically, or `None` if they encode none, as one of
-	/// another version. Its signature is not checked here.
+	/// another version, or one whose plan gives nothing. Its signature is not checked here.
 	#[must_use]
 	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
 		let Value::Array(items) = cbor::decode(bytes).ok()? else {
@@ -187,12 +211,20 @@ impl Token {
 			Value::Null => None,
 			ends => Some(u64::from_cbor(ends).ok()?),
 		};
+		let storage = match storage {
+			Value::Null => None,
+			storage => Some(u64::from_cbor(storage).ok()?),
+		};
+		// A plan that neither keeps nor forwards gives nothing.
+		if storage.is_none() && !*forwards {
+			return None;
+		}
 		Some(Self {
 			issuer: issuer.as_slice().try_into().ok()?,
 			mailbox: MailboxId::from_cbor(mailbox).ok()?,
 			serial: u64::from_cbor(serial).ok()?,
 			plan: Plan {
-				storage: u64::from_cbor(storage).ok()?,
+				storage,
 				forwards: *forwards,
 				ends,
 			},
@@ -229,7 +261,8 @@ fn items(
 		Value::Bytes(issuer.to_vec()),
 		mailbox.to_cbor(),
 		serial.to_cbor(),
-		plan.storage.to_cbor(),
+		plan.storage
+			.map_or(Value::Null, |storage| storage.to_cbor()),
 		Value::Bool(plan.forwards),
 		until.to_cbor(),
 		plan.ends.map_or(Value::Null, |ends| ends.to_cbor()),
@@ -305,6 +338,53 @@ impl FromStr for MailboxLink {
 			relay,
 			at,
 			token: token.ok_or(NotALink)?,
+		})
+	}
+}
+
+/// A link to the relay that keeps a person's mailbox, for a new device that recovers their
+/// library with a recovery code: `nibkeep:recover/ENDPOINT?at=ENTRY`, with the relay's endpoint
+/// ID and the host and port of its mailbox endpoint as in a [`MailboxLink`]. It holds no secret
+/// and names no mailbox ([Mailboxes, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-recovery-through-a-mailbox)).
+/// A reader skips other parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryLink {
+	/// The relay's endpoint ID.
+	pub relay: [u8; 32],
+	/// The host and port of the relay's mailbox endpoint, an address as a replica states one;
+	/// whoever reads the link checks it as one.
+	pub at: String,
+}
+
+impl fmt::Display for RecoveryLink {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			f,
+			"{SCHEME}recover/{}?at={}",
+			z_base_32(&self.relay),
+			percent_encoded(&self.at),
+		)
+	}
+}
+
+impl FromStr for RecoveryLink {
+	type Err = NotALink;
+
+	fn from_str(text: &str) -> Result<Self, Self::Err> {
+		let rest = text
+			.strip_prefix(SCHEME)
+			.and_then(|rest| rest.strip_prefix("recover/"))
+			.ok_or(NotALink)?;
+		let (endpoint, query) = rest.split_once('?').ok_or(NotALink)?;
+		let at = query
+			.split('&')
+			.find_map(|parameter| parameter.strip_prefix("at="))
+			.ok_or(NotALink)?;
+		Ok(Self {
+			relay: from_z_base_32(endpoint).ok_or(NotALink)?,
+			at: percent_decoded(at)
+				.filter(|at| !at.is_empty())
+				.ok_or(NotALink)?,
 		})
 	}
 }

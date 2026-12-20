@@ -22,6 +22,17 @@ Your other devices learn of the mailbox as they sync with this one, then sync wi
 
 The link opens the mailbox once, until a time that the operator chose: keep it to yourself until you have used it.
 
+## Forward alone, and keep nothing
+
+An operator can also give you a link to a mailbox that keeps nothing, if you want a relay to hold none of your data, not even sealed:
+
+```console
+$ nib mailbox open 'nibkeep:mailbox/…'
+Opened the mailbox 5b0c… at relay.example.org:53340, which keeps nothing: its relay forwards between your devices while they are online together.
+```
+
+Your devices then still tell the relay who they are, so that it forwards for them, for a device that you pair later too, and no more for one that you revoke. It is opened, renewed, moved and closed as any other mailbox. Two of your devices sync through it only while both are online.
+
 ## Files kept and temporary
 
 A mailbox keeps the changes of each space in it, and its files up to a size: 1 MiB unless you give another with `--keep`, such as `--keep 10MiB`. Documents, notes and small pictures so stay there until you release them, for any device that comes later. A larger file, as most photos and videos are, is temporary: the mailbox keeps it 30 days at most, long enough for your other devices to take it, and lets it go first when it is full.
@@ -64,9 +75,43 @@ Your devices order by themselves what your spaces decide: a purge, and a space t
 - `nib mailbox lift 4` lifts the objections to it, after which it waits its time again;
 - `nib mailbox wait 60` makes the mailbox wait 60 days instead, up to 365.
 
+## When you lose a device
+
+Revoke a lost or stolen device from one of your others, as [always](Getting-started.md): `nib device revoke`. At its next sync, the device that revoked it takes it off the mailbox too, or another of yours that learned of it. From then on:
+
+- the lost device can send nothing to the mailbox, order nothing and name no device there, and the relay forwards for it no more;
+- for the wait time, 30 days unless you set more, it can still take what the mailbox holds, sealed, and object to orders, as the mailbox cannot tell which of the two devices is the stolen one;
+- it cannot put itself back.
+
+A stolen device that is still unlocked can take your other devices off in the same way. Of two that take each other off, the one that has been yours for longer stays, and puts the others back by itself at its next sync. So revoke from your oldest device if you can; if you revoked from a newer one, revoke the stolen device again from an older one, and sync: then it cannot come back. `nib sync` says when a device took another off, and what to do.
+
+If the stolen device is your oldest, or the only one, you cannot take it off. If you have no other device, first bring your library back with your recovery code (below). Then take the mailbox out with `nib mailbox close`, ask the relay's operator to end it, and open a new one with a new link.
+
+## Come back after you lost every device
+
+A recovery code brings your library back from the mailbox, with no other device and no backup. Make one while you still have a device:
+
+```sh
+nib recovery new
+```
+
+It shows the code and, with it, a link of your mailbox's relay, which starts with `nibkeep:recover/`. Write down both, on one sheet. The mailbox carries the code from the next sync: `nib recovery list` says so.
+
+On a new computer:
+
+```sh
+nib recovery restore 'nibkeep:recover/…'
+```
+
+It asks for the code, then takes your spaces from the mailbox, asks which of your devices you still have, and revokes the others. What the mailbox did not keep, such as large files that went after 30 days, does not come back from it. If you have a backup too, recover from the mailbox all the same, as it holds what your devices wrote last, and plug the backup in after: the larger files are there.
+
+If you bring the library back from a backup instead, `nib` joins your mailboxes with the same code. Where a relay is not reached then, run `nib mailbox join` later. A mailbox whose relay only forwards keeps no code, so you cannot join it so: sync the new device directly with another of yours that the mailbox knows, or, if you have none left, ask the relay's operator for a link to a new mailbox.
+
+**Keep the code as safely as a passport.** Whoever finds it and knows the relay can read all that the mailbox holds, with nothing else of yours. If that may have happened, make a new code, or revoke the old one with `nib recovery revoke`, then run `nib sync`. `nib` tells you, for 30 days, when a device that you do not know used your code at the mailbox.
+
 ## When its plan ends
 
-A mailbox has a plan, which the relay's operator sets: its size, whether the relay forwards for your devices, and when it ends. `nib mailbox list` shows the end, if it has one. Once it ended, the mailbox takes nothing more, and your devices only take from it, so that what it holds still reaches them. A sync says so, and when the relay destroys the mailbox, 30 days later unless its operator says otherwise:
+A mailbox has a plan, which the relay's operator sets: its size, if it keeps anything, whether the relay forwards for your devices, and when it ends. `nib mailbox list` shows the end, if it has one. Once it ended, the mailbox takes nothing more, and your devices only take from it, so that what it holds still reaches them. A sync says so, and when the relay destroys the mailbox, 30 days later unless its operator says otherwise:
 
 ```console
 $ nib sync
