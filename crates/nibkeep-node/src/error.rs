@@ -807,6 +807,19 @@ pub enum NodeError {
 		"{0:?} is not a mailbox's link: give the link that the relay's operator gave you, which starts with nibkeep:mailbox/"
 	)]
 	NotAMailboxLink(String),
+	/// A link to a relay that keeps a library for its recovery, which does not read.
+	#[error(
+		"this is not a link to bring a library back with: give the one that you wrote down with your recovery code, which starts with nibkeep:recover/"
+	)]
+	NotARecoveryLink,
+	/// A relay, by its address, that keeps no mailbox which the recovery code opens.
+	#[error(
+		"the relay at {0} keeps no mailbox that this recovery code opens: the code may be another library's, revoked, or newer than your devices' last sync with the mailbox, which an older code then opens"
+	)]
+	NoMailboxForCode(String),
+	/// The mailboxes at a relay, by its address, that hold no change of the library yet.
+	#[error("your mailbox at {0} holds nothing of your library")]
+	MailboxHoldsNothing(String),
 	/// A mailbox that cannot be closed from this device, as a space that it holds still names
 	/// it, where this device may not take the mailbox out: its other owner devices would
 	/// cancel the order.

@@ -155,7 +155,7 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 		told.starts_with("A link for a mailbox of 1.5 GiB with forwarding, without end, "),
 		"{told}"
 	);
-	a_link_takes_a_plan_without_forwarding_that_ends(&folder_text);
+	a_link_takes_a_plan(&folder_text);
 
 	// A device opens the mailbox with it, at the relay's endpoint.
 	let network = device(51);
@@ -204,7 +204,7 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 	// 2100-01-01 at midnight in UTC.
 	let ends = 4_102_444_800_000;
 	let plan = Plan {
-		storage: 2 << 30,
+		storage: Some(2 << 30),
 		forwards: false,
 		ends: Some(ends),
 	};
@@ -295,8 +295,10 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 	plans_are_set_and_use_listed(&folder, mailbox);
 }
 
-/// A link of a plan without forwarding, which ends on a day.
-fn a_link_takes_a_plan_without_forwarding_that_ends(folder: &str) {
+/// A link of a plan that only forwards, and one of a plan without forwarding, which ends on a
+/// day.
+fn a_link_takes_a_plan(folder: &str) {
+	a_link_takes_a_plan_that_only_forwards(folder);
 	let made = run(
 		&[
 			"mailbox",
@@ -320,11 +322,78 @@ fn a_link_takes_a_plan_without_forwarding_that_ends(folder: &str) {
 	assert_eq!(
 		link.token.plan,
 		Plan {
-			storage: 1 << 30,
+			storage: Some(1 << 30),
 			forwards: false,
 			ends: Some(4_102_444_800_000),
 		}
 	);
+}
+
+/// A link of a plan that keeps nothing, which makes the relay forward alone; a plan that does
+/// not even forward is none.
+fn a_link_takes_a_plan_that_only_forwards(folder: &str) {
+	let link = |more: &[&str]| {
+		let arguments = [
+			&["mailbox", "link", "--storage", "none"][..],
+			more,
+			&["--mailboxes", folder],
+		]
+		.concat();
+		run(
+			&arguments,
+			&[("NIBKEEP_RELAY_HOST", OsString::from("localhost"))],
+		)
+	};
+	let made = link(&[]);
+	assert_eq!(made.status.code(), Some(0), "{made:?}");
+	let opened: MailboxLink = String::from_utf8_lossy(&made.stdout)
+		.trim_end()
+		.parse()
+		.expect("a link");
+	assert_eq!(opened.token.plan, Plan::forwarding());
+	assert!(
+		String::from_utf8_lossy(&made.stderr)
+			.starts_with("A link for a mailbox of forwarding alone, without end, "),
+		"{made:?}"
+	);
+	let nothing = link(&["--forwarding", "off"]);
+	assert_eq!(nothing.status.code(), Some(2), "{nothing:?}");
+}
+
+/// The operator has a mailbox keep nothing, and then keep again before it is emptied.
+fn a_plan_keeps_nothing_and_keeps_again(folder: &str, mailbox: MailboxId) {
+	let plan = |storage: &str| {
+		run(
+			&[
+				"mailbox",
+				"plan",
+				&mailbox.to_string(),
+				"--storage",
+				storage,
+				"--mailboxes",
+				folder,
+			],
+			&[],
+		)
+	};
+	let listed = || {
+		let listed = run(&["mailbox", "list", "--mailboxes", folder], &[]);
+		String::from_utf8_lossy(&listed.stdout).into_owned()
+	};
+	let none = plan("none");
+	assert_eq!(none.status.code(), Some(0), "{none:?}");
+	let told = String::from_utf8_lossy(&none.stderr);
+	assert!(
+		told.starts_with(&format!(
+			"The plan of {mailbox} is forwarding alone, without end."
+		)),
+		"{told}"
+	);
+	assert!(listed().contains("  none "), "{}", listed());
+	let again = plan("2GiB");
+	assert_eq!(again.status.code(), Some(0), "{again:?}");
+	assert!(listed().contains("  2 GiB "), "{}", listed());
+	assert!(!listed().contains("emptied"), "{}", listed());
 }
 
 /// The operator sets the plan of `mailbox` and lists its use, while the relay runs.
@@ -380,6 +449,7 @@ fn plans_are_set_and_use_listed(folder: &str, mailbox: MailboxId) {
 		&[],
 	);
 	assert_eq!(lasting.status.code(), Some(0), "{lasting:?}");
+	a_plan_keeps_nothing_and_keeps_again(folder, mailbox);
 
 	// Its use: the one connection that opened it, and nothing taken or given.
 	let usage = run(&["mailbox", "usage", "--json", "--mailboxes", folder], &[]);

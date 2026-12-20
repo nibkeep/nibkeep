@@ -272,6 +272,137 @@ fn nib_sync_brings_a_change_through_a_mailbox_from_a_device_that_is_away() {
 }
 
 #[test]
+fn a_mailbox_that_keeps_nothing_is_opened_and_said_to_forward_alone() {
+	use nibkeep_node::mailbox::Plan;
+	let relay = TestMailbox::start(&[33; 32]);
+	let (mailbox, _) = mailbox_link(&relay, 3);
+	let mut test = library("mailbox forwards alone");
+	let alone = |serial| {
+		relay
+			.link(relay.plan_token(mailbox, serial, Plan::forwarding()))
+			.to_string()
+	};
+	let opened = test.nib(&["mailbox", "open", &alone(1)]).expect("opens");
+	assert!(
+		opened.contains("which keeps nothing: its relay forwards between your devices"),
+		"{opened}"
+	);
+	let said = format!(
+		"Your mailbox {mailbox} at {} keeps nothing: its relay only forwards.",
+		relay.at()
+	);
+	assert!(opened.contains(&said), "{opened}");
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(
+		shown.contains("  Keeps nothing: its relay only forwards; waits "),
+		"{shown}"
+	);
+
+	// A plan that keeps is renewed as one that only forwards: the mailbox says until when it
+	// holds what it took.
+	let keeps = relay.link(relay.plan_token(mailbox, 2, Plan::lasting(1 << 30)));
+	test.nib(&["mailbox", "renew", &keeps.to_string()])
+		.expect("renews");
+	let synced = test.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(synced.contains("Synced through your mailbox"), "{synced}");
+	let renewed = test.nib(&["mailbox", "renew", &alone(3)]).expect("renews");
+	assert!(
+		renewed.contains("has no storage, forwarding, and no end."),
+		"{renewed}"
+	);
+	let entry = &test.json(&["mailbox", "list"])[0];
+	assert_eq!(entry["storage"], serde_json::Value::Null);
+	assert_eq!(entry["forwards_alone"], true);
+	assert_eq!(entry["empties"], entry["plan"]["empties"]);
+	let synced = test.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(
+		synced.contains(
+			"Its plan keeps nothing any more: it takes nothing, and its relay destroys what it holds "
+		),
+		"{synced}"
+	);
+}
+
+#[test]
+fn a_device_taken_off_its_mailbox_is_told_who_did_it() {
+	use nibkeep_node::mailbox::{Caller, Mailboxes as _};
+	let relay = TestMailbox::start(&[34; 32]);
+	let (mailbox, link) = mailbox_link(&relay, 5);
+	let mut laptop = library("mailbox taker");
+	let mut desk = Test::with_keystore("mailbox taken");
+	{
+		let mut sponsor =
+			Library::open(&laptop.here.join(".nib"), &Unlocker::Keystore).expect("opens");
+		common::pair_on_localhost(
+			&mut sponsor,
+			&desk.here.join(".nib"),
+			("desk", None),
+			&NewProtection::Keystore {
+				service: KEYSTORE_SERVICE,
+			},
+			later(),
+			&mut TestRng::new("pairing the desk that is taken off"),
+		);
+	}
+	laptop.nib(&["mailbox", "open", &link]).expect("opens");
+	common::sync_on_localhost(&laptop, &desk, later);
+	desk.now = later() + 60_000;
+	let synced = desk.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(!synced.contains("took this device off"), "{synced}");
+
+	// The laptop turns on the desk, which was there after it: the desk waits for another
+	// device to add it again. The desk turns on the laptop: that one comes back by itself.
+	let keys: Vec<_> = [&laptop, &desk]
+		.map(|test| {
+			let library =
+				Library::open(&test.here.join(".nib"), &Unlocker::Keystore).expect("opens");
+			let replicas = library.replicas().expect("lists");
+			let own = replicas.iter().find(|replica| replica.this);
+			own.and_then(|replica| replica.signing.as_ref())
+				.expect("its key")
+				.short()
+		})
+		.into();
+	let mut memory = relay.mailboxes().clone();
+	let mut take = |by: usize| {
+		let caller = Caller {
+			mailbox,
+			key: keys[by],
+			endpoint: [0; 32],
+		};
+		let access = memory.access(&caller).expect("reads").expect("an owner");
+		let own = memory.state(&caller, &access).expect("reads").owners[by];
+		memory
+			.set_owners(&caller, &[own])
+			.expect("sets")
+			.expect("may");
+		keys[by]
+	};
+	take(0);
+	let synced = desk.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(
+		synced.contains("took this device off your mailbox: it takes nothing from this device, and gives it what it holds until "),
+		"{synced}"
+	);
+	let entry = &desk.json(&["mailbox", "list"])[0];
+	assert_eq!(entry["taken_off"]["returned"], false);
+	laptop.now = later() + 120_000;
+	laptop.nib(&["sync", "--wait", "0"]).expect("syncs");
+	let synced = desk.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(!synced.contains("took this device off"), "{synced}");
+	take(1);
+	let synced = laptop.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(
+		synced.contains(
+			"Your device desk took this device off your mailbox, and this device took its place back"
+		),
+		"{synced}"
+	);
+	let synced = laptop.nib(&["sync", "--wait", "0"]).expect("syncs");
+	assert!(!synced.contains("took this device off"), "{synced}");
+}
+
+#[test]
 fn a_mailboxs_plan_is_renewed_by_a_link_and_the_mailbox_moved_to_its_new_relay() {
 	use nibkeep_node::mailbox::{Mailboxes as _, Plan};
 	let relay = TestMailbox::start(&[41; 32]);
@@ -285,7 +416,7 @@ fn a_mailboxs_plan_is_renewed_by_a_link_and_the_mailbox_moved_to_its_new_relay()
 	let memory = relay.mailboxes();
 	let ends = memory.now() + 86_400_000;
 	let plan = Plan {
-		storage: 2 << 30,
+		storage: Some(2 << 30),
 		forwards: false,
 		ends: Some(ends),
 	};
@@ -320,7 +451,7 @@ fn a_mailboxs_plan_is_renewed_by_a_link_and_the_mailbox_moved_to_its_new_relay()
 	);
 	let shown = test.nib(&["mailbox", "list"]).expect("lists");
 	assert!(
-		shown.contains("  Its plan ended: it takes nothing"),
+		shown.contains("  Its plan ended 2027-01-16 08:00 UTC: it takes nothing"),
 		"{shown}"
 	);
 

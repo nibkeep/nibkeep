@@ -1,8 +1,9 @@
 //! Recovery codes, as `nib recovery` works with them
 //! ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#111-recovery-codes)): the
 //! person's codes, which the app shows among the devices; making one, which counts once the
-//! person types it back; checking and revoking one; and bringing the library back with one
-//! on a computer, from a backup or in place of a library here that no longer unlocks.
+//! person types it back; checking and revoking one; bringing the library back with one
+//! on a computer, from a backup, from the person's mailbox, or in place of a library here that
+//! no longer unlocks; and taking this device's place at their mailboxes with one.
 //!
 //! A recovery runs on a thread of its own, which holds it between its two halves: the first
 //! reads the source and says which other devices the person had and whether the code holds
@@ -22,14 +23,16 @@ use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::EntityId;
 use nibkeep_crypto::RecoveryCode;
+use nibkeep_node::mailbox::RecoveryLink;
 use nibkeep_node::{
-	Joining, Library, Protection, RecoveredFrom, RecoveredSecrets, RecoveryCodeInfo, Replica,
-	Unlocker,
+	Joining, Library, MailboxSyncedWith, NetworkOptions, NodeError, Protection, RecoveredFrom,
+	RecoveredSecrets, RecoveryCodeInfo, RecoveryRelay, RecoverySource, Replica, Unlocker,
 };
 use serde_json::{Value as Json, json};
 use zeroize::Zeroizing;
 
-use crate::held::{Mark, keep};
+use crate::held::{Mark, hold, keep, waiting};
+use crate::joining::OPEN_WAIT;
 use crate::keystore::keystore;
 use crate::setup::{Protect, data, replica_id};
 use crate::{Failure, app, clock, locked, take, wall_millis};
@@ -92,15 +95,19 @@ pub fn code_json(code: &RecoveryCodeInfo) -> Json {
 	})
 }
 
-/// The person's recovery codes, the oldest first, revoked ones too; and their backups, each
-/// with when this device last updated it, which making a code names first.
+/// The person's recovery codes, the oldest first, revoked ones too; their backups, each
+/// with when this device last updated it, which making a code names first; and their
+/// mailboxes that a code brings the library back from, each with where it is, the link to
+/// write down with the code, and the names of the codes that it opens to, as this device's
+/// last sync with it left it.
 ///
 /// # Errors
 ///
 /// Where the library's records do not read.
 pub fn codes(library: &Library) -> Result<Json, Failure> {
 	let codes: Vec<Json> = library.recovery_codes()?.iter().map(code_json).collect();
-	let updated = library.sync_records(UnwrapErr(SysRng))?.backup_folders()?;
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	let updated = records.backup_folders()?;
 	let backups: Vec<Json> = library
 		.backups()?
 		.iter()
@@ -111,7 +118,19 @@ pub fn codes(library: &Library) -> Result<Json, Failure> {
 			})
 		})
 		.collect();
-	Ok(json!({"codes": codes, "backups": backups}))
+	let mailboxes: Vec<Json> = library
+		.recovery_mailboxes(&records)?
+		.iter()
+		.map(|mailbox| {
+			json!({
+				"mailbox": mailbox.mailbox.mailbox.to_string(),
+				"at": mailbox.mailbox.at.to_string(),
+				"link": mailbox.link.to_string(),
+				"codes": mailbox.codes,
+			})
+		})
+		.collect();
+	Ok(json!({"codes": codes, "backups": backups, "mailboxes": mailboxes}))
 }
 
 /// A new recovery code, for the person to write down: its text, in groups, and its name.
@@ -237,6 +256,62 @@ pub fn revoke(library: &mut Library, id: &str) -> Result<Json, Failure> {
 	Ok(json!({"code": code_json(&code)}))
 }
 
+/// Takes this device's place at the person's mailboxes with the recovery code that they typed,
+/// as after a recovery that did not reach them, or where another device took this one off;
+/// says of each where it is, and why that failed, if it did. It works on a library of its own,
+/// so that the app's other calls go on while it waits for a relay.
+///
+/// # Errors
+///
+/// Where the code is none, the library is locked, networking cannot start, this device was
+/// revoked, or the engine fails.
+pub fn join_mailboxes(request: &mut Json) -> Result<Json, Failure> {
+	let code = typed(request)?;
+	let copy = {
+		let held = hold();
+		let Some(closed) = held.as_ref() else {
+			return Err(Failure::Locked);
+		};
+		let mut copy = waiting(|| closed.open())?.close();
+		copy.lock_secrets();
+		copy
+	};
+	let library = &mut nibkeep_node::retry_in_use(OPEN_WAIT, || copy.open())?;
+	Ok(json!({"mailboxes": mailboxes_json(&joined(library, &code)?)}))
+}
+
+/// Joins the person's own mailboxes with `code`, if they have any.
+fn joined(library: &mut Library, code: &RecoveryCode) -> Result<Vec<MailboxSyncedWith>, NodeError> {
+	if !library.mailboxes_in_use()?.iter().any(|used| used.own) {
+		return Ok(Vec::new());
+	}
+	let network = library.network(NetworkOptions {
+		discovery: false,
+		port: None,
+		accept: false,
+		direct: true,
+	})?;
+	let mut rng = UnwrapErr(SysRng);
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	let at = (&network, Some(&records));
+	nibkeep_node::join_mailboxes(library, at, code, &clock(), &mut rng)
+}
+
+/// The mailboxes that this device joined: each with where it is, and why that failed, if it
+/// did.
+fn mailboxes_json(joined: &[MailboxSyncedWith]) -> Vec<Json> {
+	joined
+		.iter()
+		.map(|with| {
+			json!({
+				"mailbox": with.mailbox.mailbox.to_string(),
+				"at": with.mailbox.at.to_string(),
+				"error": with.synced.as_ref().err().map(ToString::to_string),
+			})
+		})
+		.collect()
+}
+
 /// The names of the person's codes that stand and that `replica` made.
 #[must_use]
 pub fn made_by(codes: &[RecoveryCodeInfo], replica: EntityId) -> Vec<String> {
@@ -289,9 +364,10 @@ impl Drop for Running {
 static RECOVERY: Mutex<Option<Running>> = Mutex::new(None);
 
 /// Starts bringing the library back on this computer with the recovery code that the request
-/// holds, into the folder `folder`, from the folder `source`: a backup, or the folder of a
+/// holds, into the folder `folder`, from `source`: the folder of a backup, or of a
 /// library on this computer that no longer unlocks, which may be `folder` itself, as when its
-/// passphrase is forgotten. This device is named `device`, and its keys are protected by the
+/// passphrase is forgotten; or the link of the relay that keeps the person's mailbox, which
+/// starts with `nibkeep:recover/`. This device is named `device`, and its keys are protected by the
 /// request's passphrase, or with `keystore`, by the keystore. Returns once the source is read:
 /// with the person's other devices, which the recovery revokes but those kept, and whether
 /// the code holds the secrets; [`finish`] does the rest.
@@ -323,8 +399,13 @@ pub fn start(request: &mut Json) -> Result<Json, Failure> {
 			source.trim()
 		)));
 	}
-	let source = source_directory(&source);
-	still_unlocks(&directory, &source)?;
+	let source = if source.trim_start().starts_with("nibkeep:") {
+		Origin::Relay(nibkeep_node::read_recovery_link(&source)?)
+	} else {
+		let source = source_directory(&source);
+		still_unlocks(&directory, &source)?;
+		Origin::Folder(source)
+	};
 	let (answers, asked) = mpsc::channel();
 	let (says, said) = mpsc::channel();
 	let thread = std::thread::spawn(move || {
@@ -432,6 +513,14 @@ pub fn stop() {
 	drop(running);
 }
 
+/// What a recovery brings a library back from, as the person gave it.
+enum Origin {
+	/// The directory of a backup or of a library.
+	Folder(PathBuf),
+	/// The relay that keeps a mailbox of theirs.
+	Relay(RecoveryLink),
+}
+
 /// The directory of a library or backup in the folder that the person named: its `.nib`
 /// folder, if it holds one, as a library's folder does, or else the folder itself, as a
 /// backup's.
@@ -467,7 +556,7 @@ fn still_unlocks(directory: &Path, source: &Path) -> Result<(), Failure> {
 /// what it read, then waits for the person's answer.
 fn recover(
 	directory: &Path,
-	(source, code): (&Path, &RecoveryCode),
+	(source, code): (&Origin, &RecoveryCode),
 	(device, (passphrase, in_keystore)): (&str, (Zeroizing<String>, bool)),
 	asked: &mpsc::Receiver<Answer>,
 	says: &mpsc::Sender<Said>,
@@ -481,6 +570,20 @@ fn recover(
 		Err(error) => return failed(error.into()),
 	};
 	let now = clock();
+	let network;
+	let source = match source {
+		Origin::Folder(folder) => RecoverySource::Folder(folder),
+		Origin::Relay(link) => {
+			network = match nibkeep_node::recovery_network(&mut rng) {
+				Ok(network) => network,
+				Err(error) => return failed(error.into()),
+			};
+			match RecoveryRelay::new(&network, link) {
+				Ok(relay) => RecoverySource::Relay(relay),
+				Err(error) => return failed(error.into()),
+			}
+		}
+	};
 	// The library's passphrase is needed only to protect the new keys, and goes then, before
 	// the recovery waits for the person.
 	let started = Protect {
@@ -546,7 +649,12 @@ fn recover(
 		let said = match recovering.finish(secrets.as_ref(), &now, &mut rng) {
 			Ok((mut library, recovered)) => {
 				library.lock_secrets();
-				let done = recovered_json(&library, &recovered);
+				let mut done = recovered_json(&library, &recovered);
+				// The library is back, whatever becomes of this.
+				match joined(&mut library, code) {
+					Ok(joined) => done["mailboxes"] = json!(mailboxes_json(&joined)),
+					Err(error) => done["mailboxes_error"] = json!(error.to_string()),
+				}
 				Said::Done(Box::new(library), done)
 			}
 			Err(error) => Said::Failed(error.into()),
@@ -595,7 +703,7 @@ fn devices_json(others: &[Replica]) -> Json {
 /// how many did not; the devices revoked and kept, by their names; the spaces that the
 /// devices revoked held and that did not come back, with the devices kept that hold each,
 /// which revoke them there; what became of the secrets; and what it brought the library back
-/// from.
+/// from. [`recover`] adds the mailboxes that the new device joined.
 fn recovered_json(library: &Library, recovered: &nibkeep_node::Recovered) -> Json {
 	let mut spaces: Vec<String> = recovered
 		.spaces
@@ -611,7 +719,7 @@ fn recovered_json(library: &Library, recovered: &nibkeep_node::Recovered) -> Jso
 	spaces.sort();
 	let source_replica = match &recovered.from {
 		RecoveredFrom::Library { replica, .. } => *replica,
-		RecoveredFrom::Backup { .. } => None,
+		RecoveredFrom::Backup { .. } | RecoveredFrom::Mailboxes { .. } => None,
 	};
 	let names = |replicas: &mut dyn Iterator<Item = &Replica>| -> Vec<String> {
 		let mut names: Vec<String> = replicas
@@ -644,6 +752,10 @@ fn recovered_json(library: &Library, recovered: &nibkeep_node::Recovered) -> Jso
 		RecoveredFrom::Backup { name, updated } => json!({
 			"backup": name,
 			"updated": updated,
+		}),
+		RecoveredFrom::Mailboxes { at, mailboxes } => json!({
+			"mailboxes": mailboxes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+			"at": at.to_string(),
 		}),
 		RecoveredFrom::Library {
 			folder,

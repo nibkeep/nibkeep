@@ -205,9 +205,10 @@ pub(crate) enum MailboxCommand {
 	/// to standard output. Whoever uses it first owns the mailbox, so give it to that person
 	/// alone. It needs the folder of --mailboxes, which the relay made as it started.
 	Link {
-		/// The mailbox's storage limit, such as 50GiB or 500MB.
-		#[arg(long, value_name = "SIZE", value_parser = parse_size)]
-		storage: u64,
+		/// The mailbox's storage limit, such as 50GiB or 500MB; or `none`, for a mailbox that
+		/// keeps nothing: the relay then only forwards for its owner's devices.
+		#[arg(long, value_name = "SIZE|none", value_parser = parse_storage)]
+		storage: Storage,
 		/// For how many days the link opens a mailbox; once it opened one, it opens no other.
 		#[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=365))]
 		days: u16,
@@ -238,9 +239,11 @@ pub(crate) enum MailboxCommand {
 	Plan {
 		/// The mailbox's ID, as `nibrelay mailbox list` gives it.
 		mailbox: MailboxId,
-		/// The storage limit, such as 50GiB or 500MB.
-		#[arg(long, value_name = "SIZE", value_parser = parse_size)]
-		storage: Option<u64>,
+		/// The storage limit, such as 50GiB or 500MB; or `none`, to keep nothing: the mailbox
+		/// then takes nothing more, and the relay destroys what it holds once its wait time has
+		/// passed, unless the plan keeps again before.
+		#[arg(long, value_name = "SIZE|none", value_parser = parse_storage)]
+		storage: Option<Storage>,
 		/// The day on which the plan ends, at midnight in UTC, such as 2027-12-31; `now`, to
 		/// end it now; or `never`.
 		#[arg(long, value_name = "DAY", value_parser = parse_end)]
@@ -291,6 +294,10 @@ pub(crate) enum IssuerCommand {
 	List,
 }
 
+/// What a plan lets a mailbox keep: a storage limit, in bytes, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Storage(Option<u64>);
+
 /// When a plan ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -332,7 +339,7 @@ pub(crate) fn run(
 			} => {
 				let at = at.or_else(|| host.map(|host| format!("{host}:{port}")));
 				let plan = Plan {
-					storage,
+					storage: storage.0,
 					forwards: forwarding,
 					ends: ends.and_then(End::millis),
 				};
@@ -391,10 +398,8 @@ fn link(folder: &Path, plan: Plan, days: u16, at: Option<String>) -> Result<(), 
 			"the link needs the relay's name: --host NAME, or --at HOST:PORT".to_owned(),
 		));
 	};
-	if plan.storage == 0 {
-		return Err(Fault::Settings(
-			"--storage needs more than nothing".to_owned(),
-		));
+	if !plan.gives_something() {
+		return Err(gives_nothing());
 	}
 	if plan.ended(now()) {
 		return Err(Fault::Settings(
@@ -426,20 +431,25 @@ fn link(folder: &Path, plan: Plan, days: u16, at: Option<String>) -> Result<(), 
 	Ok(())
 }
 
+/// Why a plan that keeps nothing and forwards for nobody is none.
+fn gives_nothing() -> Fault {
+	Fault::Settings(
+		"a plan with --storage none and --forwarding off gives nothing: turn forwarding on, or \
+		 end the plan with --ends"
+			.to_owned(),
+	)
+}
+
 /// A plan as people read it: its storage limit, its forwarding, and its end.
 fn plan_text(plan: &Plan) -> String {
-	let forwarding = if plan.forwards {
-		"with forwarding"
-	} else {
-		"without forwarding"
+	let gives = match (plan.storage, plan.forwards) {
+		(None, _) => "forwarding alone".to_owned(),
+		(Some(storage), true) => format!("{} with forwarding", size_text(storage)),
+		(Some(storage), false) => format!("{} without forwarding", size_text(storage)),
 	};
 	match plan.ends {
-		None => format!("{} {forwarding}, without end", size_text(plan.storage)),
-		Some(ends) => format!(
-			"{} {forwarding}, until {} UTC",
-			size_text(plan.storage),
-			moment(ends)
-		),
+		None => format!("{gives}, without end"),
+		Some(ends) => format!("{gives}, until {} UTC", moment(ends)),
 	}
 }
 
@@ -477,30 +487,39 @@ fn relay_key(folder: &Path) -> Result<[u8; 32], Fault> {
 fn set_plan(
 	folder: &Path,
 	mailbox: MailboxId,
-	storage: Option<u64>,
+	storage: Option<Storage>,
 	ends: Option<End>,
 	forwarding: Option<bool>,
 ) -> Result<(), Fault> {
-	if storage == Some(0) {
-		return Err(Fault::Settings(
-			"--storage needs more than nothing".to_owned(),
-		));
-	}
 	let store = store(folder)?;
 	let Some(mut plan) = store.plan(mailbox)? else {
 		return Err(Fault::Settings(format!(
 			"the relay keeps no mailbox {mailbox}"
 		)));
 	};
-	plan.storage = storage.unwrap_or(plan.storage);
+	plan.storage = storage.map_or(plan.storage, |storage| storage.0);
 	plan.forwards = forwarding.unwrap_or(plan.forwards);
 	plan.ends = ends.map_or(plan.ends, End::millis);
+	if !plan.gives_something() {
+		return Err(gives_nothing());
+	}
 	if !store.set_plan(mailbox, &plan)? {
 		return Err(Fault::Settings(format!(
 			"the relay keeps no mailbox {mailbox}"
 		)));
 	}
 	line(&format!("The plan of {mailbox} is {}.", plan_text(&plan)));
+	let empties = store
+		.mailboxes()?
+		.into_iter()
+		.find(|summary| summary.mailbox == mailbox)
+		.and_then(|summary| summary.empties);
+	if let Some(empties) = empties {
+		line(&format!(
+			"The mailbox takes nothing more. Its devices may fetch what it holds until {} UTC; the relay then destroys it.",
+			moment(empties)
+		));
+	}
 	Ok(())
 }
 
@@ -694,16 +713,20 @@ fn table(mailboxes: &[MailboxSummary]) -> String {
 		.map(str::to_owned),
 	];
 	for mailbox in mailboxes {
-		let note = match mailbox.destroys {
+		let note = match (mailbox.destroys, mailbox.empties) {
 			_ if mailbox.closing => "closing".to_owned(),
-			Some(destroys) => format!("ended, goes {}", moment(destroys)),
-			None => String::new(),
+			(Some(destroys), _) => format!("ended, goes {}", moment(destroys)),
+			(None, Some(empties)) => format!("emptied {}", moment(empties)),
+			(None, None) => String::new(),
 		};
 		rows.push([
 			mailbox.mailbox.to_string(),
 			moment(mailbox.opened),
 			size_text(mailbox.used),
-			size_text(mailbox.plan.storage),
+			mailbox
+				.plan
+				.storage
+				.map_or_else(|| "none".to_owned(), size_text),
 			if mailbox.plan.forwards { "on" } else { "off" }.to_owned(),
 			mailbox.plan.ends.map_or_else(|| "never".to_owned(), moment),
 			mailbox.logs.to_string(),
@@ -800,6 +823,17 @@ pub(crate) fn parse_switch(text: &str) -> Result<bool, String> {
 	}
 }
 
+/// What a mailbox keeps, as the operator writes it: a size, or `none`.
+pub(crate) fn parse_storage(text: &str) -> Result<Storage, String> {
+	if text.trim().eq_ignore_ascii_case("none") {
+		return Ok(Storage(None));
+	}
+	match parse_size(text)? {
+		0 => Err("a mailbox that keeps nothing is --storage none".to_owned()),
+		bytes => Ok(Storage(Some(bytes))),
+	}
+}
+
 /// A size as people write it: a number, with a decimal point or not, and a unit, with a
 /// space between them or not: B, or KB, MB, GB and TB in powers of 1000, or KiB, MiB, GiB
 /// and TiB in powers of 1024, in either case.
@@ -886,6 +920,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_storage_limit_is_a_size_or_none() {
+		assert_eq!(parse_storage("None"), Ok(Storage(None)));
+		assert_eq!(parse_storage("1 KiB"), Ok(Storage(Some(1024))));
+		let nothing = parse_storage("0 GB").expect_err("no limit");
+		assert!(nothing.contains("--storage none"), "{nothing}");
+		assert_eq!(
+			plan_text(&Plan::forwarding()),
+			"forwarding alone, without end"
+		);
+	}
+
+	#[test]
 	fn the_upload_limit_by_default_is_the_relays() {
 		use clap::Parser as _;
 		let arguments = crate::Arguments::parse_from(["nibrelay"]);
@@ -906,18 +952,28 @@ mod tests {
 			opened: 0,
 			plan: Plan::lasting(50 << 30),
 			destroys: None,
+			empties: None,
 			used: 1536 << 20,
 			logs: 3,
 			owners: 2,
 			orders: 0,
 			closing: true,
 		};
-		let text = table(&[mailbox]);
+		let text = table(std::slice::from_ref(&mailbox));
 		let lines: Vec<&str> = text.lines().collect();
 		assert_eq!(lines.len(), 2, "{text}");
 		assert!(lines[0].starts_with("MAILBOX "), "{text}");
 		assert!(lines[1].ends_with("  closing"), "{text}");
 		assert_eq!(lines[0].find("USED"), lines[1].find("1.5 GiB"), "{text}");
 		assert_eq!(table(&[]), "No mailbox is open.\n");
+		let emptied = MailboxSummary {
+			plan: Plan::forwarding(),
+			empties: Some(1_800_016_496_000),
+			closing: false,
+			..mailbox
+		};
+		let text = table(&[emptied]);
+		assert!(text.ends_with("  emptied 2027-01-15 12:34\n"), "{text}");
+		assert!(text.contains("  none     on "), "{text}");
 	}
 }

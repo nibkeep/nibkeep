@@ -1,10 +1,10 @@
 //! The list of a listed relay: the endpoints it forwards for, read from a file, and read
 //! again when the file changes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh_base::EndpointId;
@@ -72,6 +72,33 @@ impl Refusals {
 	}
 }
 
+/// The endpoints that the relay let in as its mailboxes admit them and the list does not name
+/// them, each with whether it was let go since.
+#[derive(Debug, Default)]
+struct Admitted(HashMap<EndpointId, bool>);
+
+impl Admitted {
+	fn let_in(&mut self, endpoint: EndpointId) {
+		self.0.insert(endpoint, false);
+	}
+
+	/// Those that `refused` names leave: returns them, to disconnect. Each is returned a
+	/// second time the next time, and only then forgotten, as one that was let in just before
+	/// may have connected only after the first.
+	fn let_go(&mut self, refused: &HashSet<EndpointId>) -> Vec<EndpointId> {
+		let mut gone = Vec::new();
+		self.0.retain(|endpoint, before| {
+			if !refused.contains(endpoint) {
+				*before = false;
+				return true;
+			}
+			gone.push(*endpoint);
+			!std::mem::replace(before, true)
+		});
+		gone
+	}
+}
+
 /// The endpoints that a list names: an endpoint ID in z-base-32 on each line, in either
 /// case, around which spaces do not count; a `#` begins a comment, to the line's end, and
 /// lines with nothing else are skipped. Otherwise, the line that is no endpoint ID,
@@ -98,6 +125,7 @@ pub(super) struct Listed {
 	path: PathBuf,
 	endpoints: RwLock<HashSet<EndpointId>>,
 	admits: Option<Admits>,
+	admitted: Mutex<Admitted>,
 	refusals: Mutex<Refusals>,
 	events: Events,
 }
@@ -133,6 +161,7 @@ impl Listed {
 			path,
 			endpoints: RwLock::new(endpoints),
 			admits,
+			admitted: Mutex::default(),
 			refusals: Mutex::default(),
 			events,
 		};
@@ -162,7 +191,8 @@ impl AccessControl for Listed {
 			}
 			if let Some(Admits(admits)) = admits {
 				let admitted = tokio::task::spawn_blocking(move || admits(&endpoint)).await;
-				if admitted.unwrap_or(false) {
+				if matches!(admitted, Ok(Some(true))) {
+					self.admitted().let_in(endpoint);
 					return Admission::Allow;
 				}
 			}
@@ -172,6 +202,10 @@ impl AccessControl for Listed {
 }
 
 impl Listed {
+	fn admitted(&self) -> MutexGuard<'_, Admitted> {
+		self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	/// Whether the list names `endpoint`.
 	fn lists(&self, endpoint: EndpointId) -> bool {
 		self.endpoints
@@ -242,9 +276,59 @@ pub(super) async fn watch(
 	}
 }
 
+/// Asks every `every` whether the mailboxes still admit the endpoints that came in by them,
+/// and lets go of the others: devices that a mailbox's owner devices removed, those of a plan
+/// that ended, and guests after their hour. One of whom the mailboxes cannot tell now stays.
+pub(super) async fn watch_admitted(
+	listed: Arc<Listed>,
+	Admits(admits): Admits,
+	clients: Clients,
+	every: Duration,
+) {
+	let mut ticks = tokio::time::interval(every);
+	ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+	loop {
+		ticks.tick().await;
+		let mut ask: Vec<EndpointId> = listed.admitted().0.keys().copied().collect();
+		// The list may name it meanwhile.
+		ask.retain(|endpoint| !listed.lists(*endpoint));
+		let admits = Arc::clone(&admits);
+		let refused = tokio::task::spawn_blocking(move || {
+			ask.retain(|endpoint| admits(endpoint) == Some(false));
+			ask.into_iter().collect::<HashSet<_>>()
+		});
+		let Ok(refused) = refused.await else {
+			continue;
+		};
+		for endpoint in listed.admitted().let_go(&refused) {
+			clients.disconnect(endpoint, None);
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_endpoint_admitted_no_more_is_let_go_twice_and_then_forgotten() {
+		let (anna, ben) = (endpoint(1), endpoint(2));
+		let mut admitted = Admitted::default();
+		admitted.let_in(anna);
+		admitted.let_in(ben);
+		let refused = HashSet::from([anna]);
+		assert_eq!(admitted.let_go(&HashSet::new()), []);
+		assert_eq!(admitted.let_go(&refused), [anna]);
+		assert_eq!(admitted.let_go(&refused), [anna]);
+		assert_eq!(admitted.let_go(&refused), []);
+		// Admitted again in between, it counts anew.
+		admitted.let_in(anna);
+		assert_eq!(admitted.let_go(&refused), [anna]);
+		admitted.let_in(anna);
+		assert_eq!(admitted.let_go(&refused), [anna]);
+		assert_eq!(admitted.let_go(&refused), [anna]);
+		assert_eq!(admitted.let_go(&HashSet::from([ben])), [ben]);
+	}
 
 	#[test]
 	fn refusals_are_told_at_most_once_in_ten_seconds_with_a_count_of_the_others() {

@@ -9,8 +9,11 @@ use clap::Subcommand;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{MailboxId, SpaceId};
+use nibkeep_crypto::RecoveryCode;
 use nibkeep_node::mailbox::MailboxLink;
-use nibkeep_node::{Address, Library, MailboxAsk, NodeError, UsedMailbox};
+use nibkeep_node::{
+	Address, Library, MailboxAsk, MailboxNotices, MailboxSyncedWith, NodeError, UsedMailbox,
+};
 
 use crate::environment::Environment;
 use crate::{Cli, CliError, clock, output, parse_size};
@@ -112,6 +115,12 @@ pub enum MailboxCommand {
 		/// The mailbox, by the start of its ID.
 		mailbox: String,
 	},
+	/// Takes this device's place at your mailboxes with your recovery code.
+	///
+	/// nib asks for the code. Use it where your library came back while a relay was not
+	/// reached, or where another device took this one off: the mailbox then takes this
+	/// device's changes again. nib recovery restore does it by itself.
+	Join,
 	/// Renews the plan of a mailbox of yours with a link.
 	///
 	/// The link is one that the relay's operator, or the service that sold you the plan, gave
@@ -216,6 +225,17 @@ pub(crate) fn command<E: Environment>(
 			ask_own_mailbox(library, (mailbox.as_deref(), &ask), cli, &now, output)
 		}
 		MailboxCommand::Close { mailbox } => close(library, mailbox, cli, environment, output),
+		MailboxCommand::Join => {
+			which_mailbox_of_own(library)?;
+			let code =
+				crate::typed_recovery_code("Your recovery code: ", environment, json, output)?;
+			let joined = join_own(library, &code, environment)?;
+			output::mailboxes_joined(&joined, json, output)?;
+			match joined.iter().filter(|with| with.synced.is_err()).count() {
+				0 => Ok(()),
+				failed => Err(CliError::SyncsFailed(failed)),
+			}
+		}
 		MailboxCommand::Renew { link } => {
 			let network = library.network(cli.network(false))?;
 			let state = nibkeep_node::renew_mailbox(library, &network, link, &now)?;
@@ -240,6 +260,42 @@ pub(crate) fn command<E: Environment>(
 			output::mailbox_moved((&used, to), &moved, &names, json, output)
 		}
 	}
+}
+
+/// Takes this device's place at each mailbox of the person's own, by their recovery code, and
+/// syncs with it; nothing where they have none.
+pub(crate) fn join_own<E: Environment>(
+	library: &mut Library,
+	code: &RecoveryCode,
+	environment: &mut E,
+) -> Result<Vec<MailboxSyncedWith>, CliError> {
+	if !library.mailboxes_in_use()?.iter().any(|used| used.own) {
+		return Ok(Vec::new());
+	}
+	let now = clock(environment);
+	let network = library.network(nibkeep_node::NetworkOptions {
+		discovery: false,
+		port: None,
+		accept: false,
+		direct: true,
+	})?;
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	let at = (&network, Some(&records));
+	Ok(nibkeep_node::join_mailboxes(
+		library,
+		at,
+		code,
+		&now,
+		environment.rng(),
+	)?)
+}
+
+/// Refuses a command on the person's own mailboxes where they have none.
+fn which_mailbox_of_own(library: &Library) -> Result<(), CliError> {
+	if library.mailboxes_in_use()?.iter().any(|used| used.own) {
+		return Ok(());
+	}
+	which_mailbox(library, None, true).map(drop)
 }
 
 /// A space's name, or its ID where it has none.
@@ -270,7 +326,8 @@ fn open<E: Environment>(
 		&now,
 		environment.rng(),
 	)?;
-	output::mailbox_opened(&record, &synced, cli.json, output)
+	let keeps = link.token.plan.storage.is_some();
+	output::mailbox_opened((&record, keeps), &synced, cli.json, output)
 }
 
 /// Runs `nib mailbox remove`: takes the space out of the mailbox, and, where the mailbox is
@@ -353,10 +410,15 @@ fn list<E: Environment>(
 			spaces.push((used.clone(), space_name(library, used.space)?));
 		}
 		let record = records.get(&mailbox.mailbox).cloned();
+		let notices = match &state {
+			Ok((_, state)) => MailboxNotices::of(library, &mailbox, state)?,
+			Err(_) => MailboxNotices::default(),
+		};
 		listed.push(output::ListedMailbox {
 			mailbox,
 			spaces,
 			record,
+			notices,
 			state,
 		});
 	}

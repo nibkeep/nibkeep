@@ -1,6 +1,7 @@
 //! Recovering a library on a new device, after its person lost every device, or the means to
-//! unlock them: from a printed recovery code and a source, a backup or a library on this
-//! computer that no longer unlocks ([technical design: recovery codes]). The new device opens
+//! unlock them: from a printed recovery code and a source, a backup, a library on this
+//! computer that no longer unlocks, or the mailboxes of the person's that a relay keeps
+//! ([technical design: recovery codes]). The new device opens
 //! the personal space's first key from the source's recovery file, takes in what the source
 //! holds, opens the keys sealed to the code, and lists itself by the code; then it takes the
 //! person's other spaces and groups that the code is given, and lists itself in each, by the
@@ -11,12 +12,13 @@
 //!
 //! [technical design: recovery codes]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#111-recovery-codes
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_base::{EntityId, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{DecryptionKey, Key, RecoveryCode, VerifyingKey, key_hash};
 use nibkeep_governance::{
@@ -31,9 +33,10 @@ use super::secrets::Compartment;
 use super::sync::{Joining, Replica, endpoint_of};
 use super::{Found, INFO, KEYS, Library, found, new_replica_folder_marked, replica_folders};
 use crate::info::Info;
+use crate::mailboxes::recovering::{RecoveryRelay, RecoverySource};
 use crate::place::same_folder;
 use crate::recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
-use crate::{NodeError, backup};
+use crate::{Address, NodeError, backup};
 
 /// The file in the folder of a replica that a recovery code brings back, until the recovery
 /// is done: the library does not open while it is there, and a recovery run again removes
@@ -105,6 +108,14 @@ pub enum RecoveredFrom {
 		/// open, which the library tries again as it opens. Its keys, and what it holds, are
 		/// of no more use: the person deletes it.
 		set_aside: Option<PathBuf>,
+	},
+	/// The mailboxes of the person's that a relay keeps, where the new replica is an owner
+	/// device now: [`join_mailboxes`](crate::join_mailboxes) sends them what it made.
+	Mailboxes {
+		/// Where the relay was reached.
+		at: Address,
+		/// The mailboxes that gave what they hold: not one that failed, where another did not.
+		mailboxes: Vec<MailboxId>,
 	},
 }
 
@@ -340,19 +351,23 @@ impl Drop for Recovering<'_> {
 }
 
 impl Library {
-	/// Checks, before anything is asked or made, that `code` opens what the source in
-	/// `source` holds for it, a backup or a library that no longer unlocks: the personal
-	/// space's first key, from its recovery file.
+	/// Checks, before anything is asked or made, that `code` opens what `source` holds for it,
+	/// a backup, a library that no longer unlocks or a mailbox: the personal space's first
+	/// key, from its recovery file.
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoRecoverySource`] if `source` is neither a backup nor a library
-	/// with a recovery file, [`NodeError::CodeOpensNothing`] if the code opens nothing there,
+	/// Returns [`NodeError::NoRecoverySource`] if the folder is neither a backup nor a library
+	/// with a recovery file, [`NodeError::NoMailboxForCode`] if the relay keeps no mailbox
+	/// that the code opens, [`NodeError::CodeOpensNothing`] if the code opens nothing there,
 	/// [`NodeError::RecoveryFileChanged`] if the file's entry for the code is not what the code
 	/// signed, [`NodeError::NewerFormats`] if a later version of NibKeep changed the library,
 	/// and an error if the file cannot be read.
-	pub fn check_recovery_source(source: &Path, code: &RecoveryCode) -> Result<(), NodeError> {
-		open_source(source, code).map(|_| ())
+	pub fn check_recovery_source<'a>(
+		source: impl Into<RecoverySource<'a>>,
+		code: &RecoveryCode,
+	) -> Result<(), NodeError> {
+		open_source(source.into(), code).map(|_| ())
 	}
 
 	/// Whether recovering in `directory` from the library in `source` would replace the
@@ -367,16 +382,16 @@ impl Library {
 	}
 
 	/// Recovers the library of the person whose recovery code is `code` on this computer,
-	/// in `directory`, from the source in `source`, as a new replica that `joining` makes,
+	/// in `directory`, from `source`, as a new replica that `joining` makes,
 	/// protected as `protection` says, and the secrets as `secrets` says, if the code holds
 	/// them: [`Library::start_recovery`], then [`Recovering::finish`].
 	///
 	/// # Errors
 	///
 	/// Returns the errors of [`Library::start_recovery`] and [`Recovering::finish`].
-	pub fn recover(
+	pub fn recover<'a>(
 		directory: &Path,
-		(source, code): (&Path, &RecoveryCode),
+		(source, code): (impl Into<RecoverySource<'a>>, &'a RecoveryCode),
 		joining: Joining<'_>,
 		(protection, secrets): (&NewProtection<'_>, Option<&NewProtection<'_>>),
 		now: &dyn Fn() -> u64,
@@ -387,7 +402,7 @@ impl Library {
 	}
 
 	/// Starts recovering the library of the person whose recovery code is `code` on this
-	/// computer, in `directory`, from the source in `source`, as a new replica that `joining`
+	/// computer, in `directory`, from `source`, as a new replica that `joining`
 	/// makes, protected as `protection` says: it opens the personal space's first key from the
 	/// source's recovery file, takes in what the source holds of the personal space, and opens
 	/// the keys sealed to the code; [`Recovering::finish`] does the rest. The code's keys are
@@ -395,7 +410,9 @@ impl Library {
 	/// that fails removes it; one cut short, as by a crash, leaves it marked, and a recovery
 	/// run again removes it and starts over.
 	///
-	/// The source is a backup, or a library on this computer that no longer unlocks: its
+	/// The source is a backup, the mailboxes of the person's that a relay keeps, each of which
+	/// makes the new replica an owner device by the code, or a library on this computer that
+	/// no longer unlocks: its
 	/// directory, in which the replica that is here is read, or else its one copy with a
 	/// recovery file, or the folder of one of its replicas. It is read as a copy is, and never
 	/// written to. If it is the library in `directory`, the new replica goes beside its
@@ -404,8 +421,9 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::Exists`] if another library is here,
-	/// [`NodeError::NoRecoverySource`] if `source` is neither a backup nor a library with a
-	/// recovery file, [`NodeError::CodeOpensNothing`] if the code opens nothing there,
+	/// [`NodeError::NoRecoverySource`] if the folder is neither a backup nor a library with a
+	/// recovery file, [`NodeError::NoMailboxForCode`] if the relay keeps no mailbox that the
+	/// code opens, [`NodeError::CodeOpensNothing`] if the code opens nothing there,
 	/// [`NodeError::RecoveryFileChanged`] if the file's entry for the code is not what the code
 	/// signed, all before anything is written, [`NodeError::RecoveryCodeRevoked`] if the source holds the
 	/// code's revocation, [`NodeError::BackupBusy`] if another program updates the backup,
@@ -413,18 +431,21 @@ impl Library {
 	/// personal space, and an error if the source cannot be read or the new replica made.
 	pub fn start_recovery<'a>(
 		directory: &Path,
-		(source, code): (&'a Path, &'a RecoveryCode),
+		(source, code): (impl Into<RecoverySource<'a>>, &'a RecoveryCode),
 		joining: Joining<'_>,
 		protection: &NewProtection<'_>,
 		now: &dyn Fn() -> u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Recovering<'a>, NodeError> {
+		let source = source.into();
+		let read = match &source {
+			RecoverySource::Folder(folder) => source_replica(folder),
+			RecoverySource::Relay(_) => None,
+		};
 		let cut_short = remove_cut_short(directory)?;
 		let replacing = match Self::replica_folder(directory) {
 			Err(NodeError::NoLibrary | NodeError::Copied) => None,
-			Ok(here) if source_replica(source).is_some_and(|read| same_folder(&read, &here)) => {
-				Some(here)
-			}
+			Ok(here) if read.is_some_and(|read| same_folder(&read, &here)) => Some(here),
 			_ => return Err(NodeError::Exists),
 		};
 		// What the code opens is read before anything is made: a wrong code writes nothing.
@@ -566,10 +587,10 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<bool, NodeError> {
 		let personal = opened.space;
-		self.take_in_source(source, &[personal], now)?;
+		self.take_in_source((source, code), &[personal], now)?;
 		self.finish_opening()?;
 		if self.space(personal)?.stored.log().root()?.is_none() {
-			return Err(NodeError::NoRecoverySource(source.path().to_owned()));
+			return Err(source.holds_nothing());
 		}
 		// The code, which the personal space names and has not revoked, and the keys sealed to
 		// it, which open the rest.
@@ -670,6 +691,14 @@ impl Library {
 				replica: *replica,
 				replaced: false,
 				set_aside: None,
+			},
+			Source::Mailboxes(relay, mailboxes, gave) => RecoveredFrom::Mailboxes {
+				at: relay.at().clone(),
+				mailboxes: mailboxes
+					.iter()
+					.filter(|mailbox| gave.borrow().contains(mailbox))
+					.copied()
+					.collect(),
 			},
 		};
 		Ok(Recovered {
@@ -776,7 +805,7 @@ impl Library {
 				break;
 			}
 			taken_in.extend(others.iter().copied());
-			let taken = self.take_in_source(source, &others, now)?;
+			let taken = self.take_in_source((source, code), &others, now)?;
 			let _ = self.follow_all_groups();
 			let mut keys = 0;
 			for &space in &others {
@@ -1024,21 +1053,29 @@ enum Source<'a> {
 	/// A library on this computer that no longer unlocks: the folder of its replica, which is
 	/// read as a copy is, and the replica, as the folder names it, if it does.
 	Library(PathBuf, Option<EntityId>),
+	/// Mailboxes of the person's that a relay keeps and whose files open with the code, and
+	/// those of them that gave what they hold.
+	Mailboxes(
+		RecoveryRelay<'a>,
+		Vec<MailboxId>,
+		RefCell<BTreeSet<MailboxId>>,
+	),
 }
 
 impl Source<'_> {
-	/// The folder that holds it.
-	fn path(&self) -> &Path {
+	/// Why nothing comes back from it: it holds no first change of the personal space.
+	fn holds_nothing(&self) -> NodeError {
 		match self {
-			Self::Backup(folder, _) => folder,
-			Self::Library(folder, _) => folder,
+			Self::Backup(folder, _) => NodeError::NoRecoverySource(folder.to_path_buf()),
+			Self::Library(folder, _) => NodeError::NoRecoverySource(folder.clone()),
+			Self::Mailboxes(relay, ..) => NodeError::MailboxHoldsNothing(relay.at().to_string()),
 		}
 	}
 
 	/// The replica of a library that it is, as its folder names it.
 	const fn replica(&self) -> Option<EntityId> {
 		match self {
-			Self::Backup(..) => None,
+			Self::Backup(..) | Self::Mailboxes(..) => None,
 			Self::Library(_, replica) => *replica,
 		}
 	}
@@ -1053,17 +1090,18 @@ impl Source<'_> {
 impl Library {
 	/// Takes in what `source` holds of `spaces` and this replica lacks, checked as a sync is:
 	/// what a backup holds, or a library's replica, whose changes are taken as from their
-	/// authors, as a backup's are. Returns how many changes, or items of a library, were new.
+	/// authors, as a backup's are, or the mailboxes, as an owner device that the code makes
+	/// this replica. Returns how many changes, or items of a library, were new.
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::BackupBusy`] if another program updates the backup,
+	/// Returns [`NodeError::NotReached`] if the relay was not reached, [`NodeError::BackupBusy`] if another program updates the backup,
 	/// [`NodeError::NoRoom`] if the disk had no room for all of it, so that the recovery
 	/// revokes no device whose records it lacks, and an error if what is taken in cannot be
 	/// saved.
 	fn take_in_source(
 		&mut self,
-		source: &Source<'_>,
+		(source, code): (&Source<'_>, &RecoveryCode),
 		spaces: &[SpaceId],
 		now: &dyn Fn() -> u64,
 	) -> Result<usize, NodeError> {
@@ -1078,6 +1116,11 @@ impl Library {
 				let taken = self.take_in_lost_replica(folder, spaces, now)?;
 				(taken.items, taken.refused)
 			}
+			Source::Mailboxes(relay, mailboxes, gave) => {
+				let (from, came) = relay.take_in(self, (mailboxes, spaces), code, now)?;
+				gave.borrow_mut().extend(from);
+				(came.taken, came.refused)
+			}
 		};
 		if refused > 0 {
 			return Err(NodeError::NoRoom);
@@ -1086,11 +1129,19 @@ impl Library {
 	}
 }
 
-/// The source in `source`, and what its recovery file gives `code`.
+/// What `source` is, and what its recovery file gives `code`.
 fn open_source<'a>(
-	source: &'a Path,
+	source: RecoverySource<'a>,
 	code: &RecoveryCode,
 ) -> Result<(Source<'a>, OpenedRecovery), NodeError> {
+	let source = match source {
+		RecoverySource::Folder(folder) => folder,
+		RecoverySource::Relay(relay) => {
+			let (mailboxes, opened) = relay.find(code)?;
+			let gave = RefCell::default();
+			return Ok((Source::Mailboxes(relay, mailboxes, gave), opened));
+		}
+	};
 	let no_source = || NodeError::NoRecoverySource(source.to_owned());
 	let (opened, file) = if let Some(backup) = backup::named_at(source) {
 		(Source::Backup(source, backup), source.join(RECOVERY_FILE))

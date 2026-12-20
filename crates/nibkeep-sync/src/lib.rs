@@ -161,12 +161,12 @@ pub mod fuzzing {
 		]
 	}
 
-	/// A token, and the links to a mailbox and of a guest pass, as seeds.
+	/// Tokens, and the links to a mailbox, of a guest pass and for a recovery, as seeds.
 	fn sample_links(
 		relay: &nibkeep_crypto::Ed25519SigningKey,
 		token: crate::mailbox::Token,
-	) -> [(&'static str, u8, Vec<u8>); 3] {
-		use crate::mailbox::{GuestLink, MailboxLink};
+	) -> [(&'static str, u8, Vec<u8>); 5] {
+		use crate::mailbox::{GuestLink, MailboxLink, Plan, RecoveryLink, Token};
 
 		let link = MailboxLink {
 			relay: *relay.verifying_key().as_bytes(),
@@ -178,8 +178,21 @@ pub mod fuzzing {
 			at: "[2001:db8::1]:53340".to_owned(),
 			pass: [2; 16],
 		};
+		let recover = RecoveryLink {
+			relay: link.relay,
+			at: link.at.clone(),
+		};
+		let forwarding = Token::sign_plan(
+			relay,
+			token.mailbox,
+			2,
+			Plan::forwarding(),
+			1_800_000_000_000,
+		);
 		[
 			("token", 4, token.to_bytes()),
+			("forwarding-token", 4, forwarding.to_bytes()),
+			("recovery-link", 7, recover.to_string().into_bytes()),
 			("link", 5, link.to_string().into_bytes()),
 			("guest-link", 6, guest.to_string().into_bytes()),
 		]
@@ -192,10 +205,13 @@ pub mod fuzzing {
 		key: nibkeep_crypto::KeyId,
 		other: nibkeep_crypto::KeyId,
 	) -> crate::mailbox::MailboxState {
-		use crate::mailbox::{AddedKey, Leaving, LogState, MailboxState, Order, OrderState};
+		use crate::mailbox::{
+			AddedKey, Leaving, LeavingOwner, LogState, MailboxState, Order, OrderState,
+			RecoveryJoin, RecoveryState,
+		};
 
 		MailboxState {
-			storage: 1 << 30,
+			storage: Some(1 << 30),
 			used: 4096,
 			wait: 30,
 			upload: 1 << 28,
@@ -212,6 +228,7 @@ pub mod fuzzing {
 				leaving: vec![Leaving {
 					key: other,
 					until: 1_802_592_000_000,
+					by: key,
 				}],
 			}],
 			orders: vec![
@@ -232,13 +249,25 @@ pub mod fuzzing {
 					objections: vec![other],
 				},
 			],
-			leaving: vec![Leaving {
+			leaving: vec![LeavingOwner {
 				key: other,
 				until: 1_802_592_000_000,
+				by: key,
+				older: true,
 			}],
 			forwards: true,
 			ends: Some(1_800_000_000_000),
 			destroys: Some(1_802_592_000_000),
+			empties: None,
+			recovery: Some(RecoveryState {
+				keys: vec![other],
+				by: Some(key),
+				joins: vec![RecoveryJoin {
+					key,
+					recovery: other,
+					at: 1_800_000_000_000,
+				}],
+			}),
 		}
 	}
 
@@ -307,11 +336,11 @@ pub mod fuzzing {
 	/// Reads what `nibkeep/mailbox/1` carries, by the reader that `reader` names, and writes
 	/// it out again, if it is that: 0 the replica's hello, 1 the relay's answer to it, 2 a
 	/// request, 3 an answer to one, 4 a token, 5 a link to a mailbox, 6 a guest pass's
-	/// parameter of a link.
+	/// parameter of a link, 7 a link for a recovery.
 	#[must_use]
 	pub fn mailbox_message(reader: u8, bytes: &[u8]) -> Option<Vec<u8>> {
 		use crate::mailbox::message::{Answer, Hello, HelloAnswer, Request};
-		use crate::mailbox::{GuestLink, MailboxLink, Token};
+		use crate::mailbox::{GuestLink, MailboxLink, RecoveryLink, Token};
 		let text = || std::str::from_utf8(bytes).ok();
 		match reader {
 			0 => Hello::decode(bytes).ok().map(|read| read.encode()),
@@ -327,18 +356,22 @@ pub mod fuzzing {
 				.parse::<GuestLink>()
 				.ok()
 				.map(|read| read.to_string().into_bytes()),
+			7 => text()?
+				.parse::<RecoveryLink>()
+				.ok()
+				.map(|read| read.to_string().into_bytes()),
 			_ => None,
 		}
 	}
 
-	/// Reads text as a link to a mailbox and as a guest pass's parameter, and checks that what
-	/// is read writes out as text that reads the same.
+	/// Reads text as a link to a mailbox, as a guest pass's parameter and as a link for a
+	/// recovery, and checks that what is read writes out as text that reads the same.
 	///
 	/// # Panics
 	///
 	/// If it does not.
 	pub fn mailbox_links(bytes: &[u8]) {
-		use crate::mailbox::{GuestLink, MailboxLink};
+		use crate::mailbox::{GuestLink, MailboxLink, RecoveryLink};
 		let Ok(text) = std::str::from_utf8(bytes) else {
 			return;
 		};
@@ -353,17 +386,25 @@ pub mod fuzzing {
 				"a pass writes out as it reads"
 			);
 		}
+		if let Ok(link) = text.parse::<RecoveryLink>() {
+			let again = link.to_string().parse::<RecoveryLink>();
+			assert!(again.as_ref() == Ok(&link), "a link writes out as it reads");
+		}
 	}
 
 	/// What `nibkeep/mailbox/1` carries, each with its name and the reader of
 	/// [`mailbox_message`] that reads it, as seeds for the fuzz targets.
 	#[must_use]
+	#[expect(
+		clippy::too_many_lines,
+		reason = "a list of samples, one for each message"
+	)]
 	pub fn mailbox_samples() -> Vec<(&'static str, u8, Vec<u8>)> {
 		use nibkeep_base::{ChangeId, MailboxId};
 		use nibkeep_crypto::{Ed25519SigningKey, KeyId};
 
-		use crate::mailbox::message::{Answer, Hello, HelloAnswer, Request};
-		use crate::mailbox::{GuestPass, Order, Token, Welcome};
+		use crate::mailbox::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
+		use crate::mailbox::{FoundMailbox, GuestPass, Order, RecoveryCopy, Token, Welcome};
 
 		let signing = nibkeep_crypto::SigningKey::from_bytes(&[6; 32]);
 		let relay = Ed25519SigningKey::from_bytes(&[7; 32]);
@@ -392,6 +433,21 @@ pub mod fuzzing {
 				Hello::Open(key, signature, Box::new(token)).encode()
 			}),
 			("guest", 0, Hello::Guest([2; 16]).encode()),
+			("find", 0, {
+				let (key, signature) = hello();
+				Hello::Find(key, signature).encode()
+			}),
+			("recover", 0, {
+				let (key, signature) = hello();
+				Hello::Recover(Box::new(RecoveryHello {
+					key: *key,
+					signature,
+					recovery: *key,
+					recovery_signature: signature,
+					mailbox,
+				}))
+				.encode()
+			}),
 			(
 				"welcome",
 				1,
@@ -399,14 +455,24 @@ pub mod fuzzing {
 					mailbox,
 					owner: true,
 					logs: vec![log],
+					takes: vec![log],
 				})
+				.encode(),
+			),
+			(
+				"found",
+				1,
+				HelloAnswer::Found(vec![FoundMailbox {
+					mailbox,
+					file: b"recovery".to_vec(),
+				}])
 				.encode(),
 			),
 			("until", 1, HelloAnswer::Until(1_800_003_600_000).encode()),
 			("refused", 1, HelloAnswer::End(Reason::Refused).encode()),
 			request("state", Request::State),
 			request("set-log", Request::SetLog(log, change, vec![key, other])),
-			request("set-owners", Request::SetOwners(vec![key])),
+			request("set-owners", Request::SetOwners(vec![other, key])),
 			request("add-key", Request::AddKey(log, other)),
 			request("purge", Request::Order(Order::Purge { log, change })),
 			request(
@@ -430,6 +496,14 @@ pub mod fuzzing {
 			request("lift", Request::Lift(1)),
 			request("set-wait", Request::SetWait(60)),
 			request("guest-pass", Request::GuestPass),
+			request(
+				"set-recovery",
+				Request::SetRecovery(Some(RecoveryCopy {
+					keys: vec![key, other],
+					file: b"recovery".to_vec(),
+				})),
+			),
+			request("no-recovery", Request::SetRecovery(None)),
 			request("sync", Request::Sync(vec![log])),
 			request("end", Request::End),
 			answer("state-answered", Answer::State(Box::new(state))),

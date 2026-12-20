@@ -18,8 +18,9 @@ use nibkeep_log::{
 use nibkeep_relay::mailbox::{self, MailboxStore, Renewal, Settings, Ticked};
 use nibkeep_relay::testing::{FakeBucket, TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
-	Access, Caller, Leaving, MOST_OF_ONE_KEY, MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer,
-	MailboxState, Mailboxes, Order, PASS_LIFETIME, Plan, Refusal, Token,
+	Access, Caller, GuestPass, JOIN_LIFETIME, Leaving, LeavingOwner, MOST_JOINS, MOST_OF_ONE_KEY,
+	MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order,
+	PASS_LIFETIME, Plan, RecoveryCopy, RecoveryJoin, Refusal, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -375,7 +376,10 @@ fn a_token_opens_a_mailbox_for_its_first_replica_alone() {
 		access,
 		Some(Access {
 			owner: true,
+			may_return: false,
 			logs: vec![world.space],
+			stands: vec![world.space],
+			takes: true,
 		})
 	);
 	assert_eq!(
@@ -388,14 +392,19 @@ fn a_token_opens_a_mailbox_for_its_first_replica_alone() {
 		world.store.access(&world.caller(&other)).expect("reads"),
 		Some(Access {
 			owner: false,
+			may_return: false,
 			logs: vec![world.space],
+			stands: vec![world.space],
+			takes: true,
 		})
 	);
 	let state = world.state(&owner);
 	// The token's limit, with room for the log's first change.
 	assert!(
-		(GIB..GIB + 65_536).contains(&state.storage),
-		"{}",
+		state
+			.storage
+			.is_some_and(|storage| (GIB..GIB + 65_536).contains(&storage)),
+		"{:?}",
 		state.storage
 	);
 	assert_eq!(state.wait, mailbox::WAIT_DAYS);
@@ -1004,11 +1013,11 @@ fn the_relay_forwards_for_the_endpoints_that_proved_a_listed_key() {
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
 	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
 	assert!(!world.store.forwards(&outsider.endpoint).expect("reads"));
-	// Off the list, the replica's endpoint is forwarded until it leaves, and then no more.
+	// Off the list, the replica's endpoint is forwarded for no more, though it says hello.
 	world.set_list(&[]);
-	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
-	world.clock.advance(30 * DAY);
-	world.tick();
+	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
+	let caller = world.caller(&replica);
+	assert!(world.store.welcome(&caller).expect("welcomes").is_some());
 	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
 	world.reopen();
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
@@ -1531,13 +1540,18 @@ fn what_an_order_hides_is_not_counted_when_it_expires() {
 
 impl World {
 	fn set_owners(&mut self, owners: &[&Device]) {
-		let caller = self.caller(&self.owner.clone());
-		let mut owners: Vec<KeyId> = owners.iter().map(|device| device.id()).collect();
-		owners.sort();
-		self.store
-			.set_owners(&caller, &owners)
-			.expect("sets")
-			.expect("takes");
+		self.set_owners_as(&self.owner.clone(), owners);
+	}
+
+	/// Sets the owner devices as `by`, in this order.
+	fn set_owners_as(&mut self, by: &Device, owners: &[&Device]) {
+		self.try_owners(by, owners).expect("takes");
+	}
+
+	fn try_owners(&mut self, by: &Device, owners: &[&Device]) -> Result<(), Refusal> {
+		let caller = self.caller(by);
+		let owners: Vec<KeyId> = owners.iter().map(|device| device.id()).collect();
+		self.store.set_owners(&caller, &owners).expect("sets")
 	}
 
 	fn access(&mut self, of: &Device) -> Option<Access> {
@@ -1547,62 +1561,314 @@ impl World {
 }
 
 #[test]
-fn a_key_taken_off_the_owners_or_a_list_leaves_once_the_wait_time_has_passed() {
-	let mut world = World::new("mailbox leaving", Settings::default(), GIB);
-	let owner = world.owner.clone();
-	let laptop = world.device();
+fn an_infected_owner_device_keeps_the_others_from_changing_the_mailbox_only_while_it_is_older() {
+	let mut world = World::new("mailbox infected owner", Settings::default(), GIB);
+	let computer = world.owner.clone();
+	let infected = world.device();
+	let tablet = world.device();
 	let phone = world.device();
-	let guest = world.device();
-	world.set_owners(&[&owner, &laptop]);
+	world.set_owners(&[&computer, &infected, &tablet]);
 	world.set_list(&[&phone]);
-	let caller = world.caller(&phone);
+	let root = world.root.clone();
+	assert!(world.send(&computer, root.clone()));
+	// It takes all the others off, and orders all that the mailbox holds destroyed.
+	world.clock.advance(DAY);
+	world.set_owners_as(&infected, &[&infected]);
+	let caller = world.caller(&infected);
+	world
+		.store
+		.set_log(&caller, world.space, root.id(), &[])
+		.expect("sets")
+		.expect("takes");
+	let number = world
+		.store
+		.order(&caller, &Order::Close)
+		.expect("orders")
+		.expect("takes")
+		.expect("an order");
+	// They change nothing meanwhile, but read, and object: nothing is destroyed.
+	let until = world.clock.now() + 30 * DAY;
+	for (device, older) in [(&computer, true), (&tablet, false), (&phone, false)] {
+		let access = world.access(device).expect("it may read");
+		assert!(!access.owner);
+		assert_eq!(access.may_return, older);
+		assert_eq!((access.logs.len(), access.stands.len()), (1, 0));
+		let change = world.change(device, &[root.id()], Purges::default());
+		assert!(!world.send(device, change));
+		assert_eq!(world.takes(device, 10, true), None);
+		let caller = world.caller(device);
+		world
+			.store
+			.object(&caller, number)
+			.expect("objects")
+			.expect("takes");
+	}
+	let state = world.state(&infected);
+	assert_eq!(state.owners, [infected.id()]);
+	assert_eq!(state.orders[0].due, None);
+	let mut leaving = vec![
+		LeavingOwner {
+			key: computer.id(),
+			until,
+			by: infected.id(),
+			older: true,
+		},
+		LeavingOwner {
+			key: tablet.id(),
+			until,
+			by: infected.id(),
+			older: false,
+		},
+	];
+	leaving.sort();
+	assert_eq!(state.leaving, leaving);
+	assert_eq!(
+		state.logs[0].leaving,
+		[Leaving {
+			key: phone.id(),
+			until,
+			by: infected.id(),
+		}]
+	);
+	assert_eq!(
+		world.try_owners(&tablet, &[&tablet]),
+		Err(Refusal::NotAllowed)
+	);
+	// The computer, older than it, takes itself and the tablet back, and removes it: for good,
+	// as it is younger.
+	world.reopen();
+	world.set_owners_as(&computer, &[&computer, &tablet]);
+	assert_eq!(world.state(&computer).owners, [computer.id(), tablet.id()]);
+	assert_eq!(
+		world.try_owners(&infected, &[&infected]),
+		Err(Refusal::NotAllowed)
+	);
+	let caller = world.caller(&computer);
+	world
+		.store
+		.cancel(&caller, number)
+		.expect("cancels")
+		.expect("takes");
+	world.clock.set(until + DAY);
+	world.tick();
+	assert_eq!(world.listed(root.id()), Some((1, true)));
+	assert_eq!(world.access(&infected), None, "forgotten");
+	assert_eq!(world.access(&phone), None, "its list names it no more");
+}
+
+#[test]
+fn what_hangs_on_a_removed_key_goes_with_it() {
+	let mut world = World::new("mailbox removed key", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let stolen = world.device();
+	let guest = world.device();
+	world.set_owners(&[&owner, &stolen]);
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	// A change of the owner's, whose key the stolen device alone gave, and one of its own.
+	let mut theirs = world.change(&owner, &[root.id()], Purges::default());
+	let keys = std::mem::take(&mut theirs.keys);
+	assert!(world.send(&owner, theirs.clone()));
+	theirs.keys = keys;
+	assert!(world.send(&stolen, theirs.clone()));
+	let its = world.change(&stolen, &[root.id()], Purges::default());
+	assert!(world.send(&stolen, its.clone()));
+	assert_eq!(world.listed(theirs.id()), Some((2, true)));
+	let caller = world.caller(&stolen);
 	world
 		.store
 		.add_key(&caller, world.space, guest.id())
 		.expect("adds")
 		.expect("takes");
-	// An infected owner device takes the others off.
-	world.clock.advance(DAY);
-	let leaves = world.clock.now() + 30 * DAY;
+	let ask = |world: &mut World, device: &Device| {
+		let caller = world.caller(device);
+		world.store.guest_pass(&caller).expect("asks").expect("one")
+	};
+	let (presented, left) = (ask(&mut world, &stolen), ask(&mut world, &stolen));
+	let of_guest = ask(&mut world, &guest);
+	let endpoint: [u8; 32] = world.rng.bytes();
+	assert!(
+		world
+			.store
+			.present(&presented.pass, &endpoint)
+			.expect("presents")
+			.is_some()
+	);
+	for device in [&owner, &stolen, &guest] {
+		let caller = world.caller(device);
+		world.store.welcome(&caller).expect("welcomes");
+		assert!(world.store.forwards(&device.endpoint).expect("reads"));
+	}
 	world.set_owners(&[&owner]);
-	world.set_list(&[]);
-	// They keep their access meanwhile, and the state shows when they leave.
-	assert!(world.access(&laptop).is_some_and(|access| access.owner));
-	assert!(world.access(&phone).is_some());
-	let state = world.state(&laptop);
-	assert_eq!(state.owners, vec![owner.id()]);
-	assert_eq!(
-		state.leaving,
-		vec![Leaving {
-			key: laptop.id(),
-			until: leaves
-		}]
-	);
-	assert_eq!(state.logs[0].list, []);
-	assert_eq!(
-		state.logs[0].leaving,
-		vec![Leaving {
-			key: phone.id(),
-			until: leaves
-		}]
-	);
-	// The laptop cancels and objects as before; and a set that names it again keeps it.
-	world.clock.advance(10 * DAY);
-	world.set_owners(&[&owner, &laptop]);
-	assert_eq!(world.state(&laptop).leaving, []);
-	world.clock.set(leaves);
-	world.tick();
-	assert!(world.access(&laptop).is_some_and(|access| access.owner));
-	// The phone leaves once its time came, and the key that it added with it.
-	assert_eq!(world.access(&phone), None);
+	// The relay forwards for it no more, nor for the key that it added; nor does that key, or
+	// a pass that nobody presented, work.
+	assert!(!world.store.forwards(&stolen.endpoint).expect("reads"));
+	assert!(!world.store.forwards(&guest.endpoint).expect("reads"));
 	assert_eq!(world.access(&guest), None);
-	assert_eq!(world.state(&owner).logs[0].added, []);
-	world.reopen();
-	assert_eq!(world.access(&phone), None);
+	for pass in [left, of_guest] {
+		assert_eq!(
+			world
+				.store
+				.present(&pass.pass, &endpoint)
+				.expect("presents"),
+			None
+		);
+	}
+	// Its wrapped key makes no other author's change complete, and its own change stays so.
+	assert_eq!(world.listed(theirs.id()), Some((2, false)));
+	assert_eq!(world.listed(its.id()), Some((2, true)));
+	// On the log's list, it uses that log as a replica there, also with the key that it adds.
+	world.set_owners(&[&owner, &stolen]);
+	world.set_list(&[&stolen]);
+	world
+		.store
+		.add_key(&caller, world.space, guest.id())
+		.expect("adds")
+		.expect("takes");
+	world.set_owners(&[&owner]);
+	let access = world.access(&stolen).expect("listed");
+	assert_eq!((access.owner, access.stands.len()), (false, 1));
+	assert!(world.access(&guest).is_some());
+	world.set_list(&[]);
+	assert_eq!(world.access(&guest), None);
+	world.assert_counted();
 }
 
 #[test]
-fn a_mailbox_has_sixty_four_owner_devices_leaving_at_most_the_newest_leave_first() {
+fn a_guest_pass_goes_with_the_key_or_the_log_that_let_it_be_asked() {
+	let settings = Settings {
+		wait: 1,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox passes of keys gone", settings, GIB);
+	let (listed, first, second) = (world.device(), world.device(), world.device());
+	world.set_list(&[&listed]);
+	let adds = |world: &mut World, key: &Device| {
+		let caller = world.caller(&listed);
+		let space = world.space;
+		world
+			.store
+			.add_key(&caller, space, key.id())
+			.expect("adds")
+			.expect("takes");
+	};
+	let ask = |world: &mut World, device: &Device| {
+		let caller = world.caller(device);
+		world.store.guest_pass(&caller).expect("asks").expect("one")
+	};
+	let works = |world: &mut World, pass: &GuestPass| {
+		let endpoint: [u8; 32] = world.rng.bytes();
+		world
+			.store
+			.present(&pass.pass, &endpoint)
+			.expect("presents")
+			.is_some()
+	};
+	// The same key added again keeps its pass; another in its place takes it away.
+	adds(&mut world, &first);
+	let pass = ask(&mut world, &first);
+	adds(&mut world, &first);
+	assert!(works(&mut world, &pass));
+	let pass = ask(&mut world, &first);
+	adds(&mut world, &second);
+	assert!(!works(&mut world, &pass));
+
+	// So does the end of the only log that the key stands in.
+	let space = world.space;
+	assert!(world.order(&Order::RemoveLog { log: space }).is_some());
+	world.clock.set(start() + DAY - 1_000);
+	let pass = ask(&mut world, &second);
+	world.clock.set(start() + DAY + 1_000);
+	world.tick();
+	assert!(!works(&mut world, &pass));
+}
+
+#[test]
+fn a_blob_of_a_key_removed_meanwhile_stops_at_its_part() {
+	let mut world = World::new("mailbox removed blob", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let stolen = world.device();
+	world.set_owners(&[&owner, &stolen]);
+	// Three mebibytes, of which the first comes before the owner removes the key.
+	let (bytes, sealed) = world.blob(3 << 20);
+	world.blob_key(&stolen, sealed);
+	let offer = MailboxOffer {
+		sealed,
+		size: bytes.len() as u64,
+		kept: true,
+	};
+	assert_eq!(world.takes_offer(&stolen, &offer), Some(0));
+	let (caller, remover) = (world.caller(&stolen), world.caller(&owner));
+	let mut other = world.store.clone();
+	let mut removing = Removing {
+		bytes: &bytes,
+		read: 0,
+		at: 3 << 19,
+		remove: Some(Box::new(move || {
+			other
+				.set_owners(&remover, &[remover.key.id()])
+				.expect("sets")
+				.expect("takes");
+		})),
+	};
+	let whole = world
+		.store
+		.receive_blob_from(&caller, world.space, &offer, 0, &mut removing)
+		.expect("receives");
+	assert!(!whole);
+	assert_eq!(world.takes_offer(&owner, &offer), Some(1 << 20));
+	world.assert_counted();
+}
+
+/// A blob's bytes, at whose byte `at` something happens.
+struct Removing<'a> {
+	bytes: &'a [u8],
+	read: usize,
+	at: usize,
+	remove: Option<Box<dyn FnOnce()>>,
+}
+
+impl std::io::Read for Removing<'_> {
+	fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+		if self.read >= self.at
+			&& let Some(remove) = self.remove.take()
+		{
+			remove();
+		}
+		let read = (&self.bytes[self.read..]).read(buffer)?;
+		self.read += read;
+		Ok(read)
+	}
+}
+
+#[test]
+fn a_key_named_again_stands_at_its_age() {
+	let mut world = World::new("mailbox named again", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let laptop = world.device();
+	let phone = world.device();
+	world.set_owners(&[&owner, &laptop, &phone]);
+	world.set_list(&[&phone]);
+	world.clock.advance(DAY);
+	world.set_owners(&[&owner, &phone]);
+	world.set_list(&[]);
+	world.clock.advance(10 * DAY);
+	world.set_owners(&[&owner, &phone, &laptop]);
+	world.set_list(&[&phone]);
+	let state = world.state(&laptop);
+	assert_eq!(state.owners, [owner.id(), laptop.id(), phone.id()]);
+	assert_eq!(
+		(state.leaving, state.logs[0].leaving.clone()),
+		(vec![], vec![])
+	);
+	world.clock.advance(40 * DAY);
+	world.tick();
+	assert!(world.access(&laptop).is_some_and(|access| access.owner));
+	assert_eq!(world.state(&owner).logs[0].list, [phone.id()]);
+}
+
+#[test]
+fn a_mailbox_keeps_sixty_four_removed_owner_devices_at_most_the_oldest() {
 	let mut world = World::new("mailbox leaving limit", Settings::default(), GIB);
 	let owner = world.owner.clone();
 	let laptop = world.device();
@@ -1613,8 +1879,8 @@ fn a_mailbox_has_sixty_four_owner_devices_leaving_at_most_the_newest_leave_first
 	for _ in 0..3 {
 		world.clock.advance(1_000);
 		let made: Vec<Device> = (0..MOST_OWNERS - 1).map(|_| world.device()).collect();
-		let mut set: Vec<&Device> = made.iter().collect();
-		set.push(&owner);
+		let mut set: Vec<&Device> = vec![&owner];
+		set.extend(&made);
 		world.set_owners(&set);
 		world.set_owners(&[&owner]);
 	}
@@ -1622,7 +1888,7 @@ fn a_mailbox_has_sixty_four_owner_devices_leaving_at_most_the_newest_leave_first
 	assert_eq!(leaving.len(), MOST_OWNERS);
 	assert!(
 		leaving.iter().any(|leaving| leaving.key == laptop.id()),
-		"the oldest stays leaving"
+		"the oldest stays"
 	);
 	assert!(world.access(&laptop).is_some());
 }
@@ -1734,10 +2000,8 @@ fn a_token_opens_its_mailbox_again_only_for_an_owner_device() {
 	let caller = world.caller(&owner);
 	assert!(world.store.open(&token, &caller).expect("opens"));
 	world.set_owners(&[&laptop]);
-	// Leaving, it is an owner device still.
-	assert!(world.store.open(&token, &caller).expect("opens"));
-	world.clock.advance(30 * DAY);
-	world.tick();
+	// Removed, it is none any more, though it may still read.
+	assert!(world.access(&owner).is_some());
 	assert!(!world.store.open(&token, &caller).expect("refuses"));
 }
 
@@ -1893,7 +2157,7 @@ fn a_later_token_of_the_plans_issuer_renews_it_for_any_owner_device_or_the_opera
 	let laptop_caller = world.caller(&laptop);
 	// Another owner device presents a later token: the plan takes its terms.
 	let later = Plan {
-		storage: 2 * GIB,
+		storage: Some(2 * GIB),
 		forwards: false,
 		ends: Some(start() + 365 * DAY),
 	};
@@ -1903,7 +2167,7 @@ fn a_later_token_of_the_plans_issuer_renews_it_for_any_owner_device_or_the_opera
 	let state = world.state(&laptop);
 	assert_eq!(
 		(state.storage, state.forwards, state.ends, state.destroys),
-		(2 * GIB, false, Some(start() + 365 * DAY), None)
+		(Some(2 * GIB), false, Some(start() + 365 * DAY), None)
 	);
 	// An earlier one works as a hello, and changes nothing.
 	let first = world.token(GIB);
@@ -1929,7 +2193,7 @@ fn a_listed_issuers_tokens_work_but_renew_no_plan_of_another_issuer() {
 	let laptop_caller = world.caller(&owner);
 	let third = world.plan_token(3, Plan::lasting(GIB));
 	let set = Plan {
-		storage: 5 * GIB,
+		storage: Some(5 * GIB),
 		forwards: true,
 		ends: Some(start() + 30 * DAY),
 	};
@@ -2013,7 +2277,7 @@ fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes_after_t
 	world.set_list(&[&replica]);
 	let ends = start() + DAY;
 	let plan = Plan {
-		storage: GIB,
+		storage: Some(GIB),
 		forwards: true,
 		ends: Some(ends),
 	};
@@ -2120,7 +2384,7 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 	let owner = world.owner.clone();
 	let ends = start() + DAY;
 	let plan = Plan {
-		storage: GIB,
+		storage: Some(GIB),
 		forwards: true,
 		ends: Some(ends),
 	};
@@ -2138,7 +2402,7 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 	let token = world.plan_token(3, plan);
 	assert!(!token.works_at(world.clock.now()));
 	let renewed = Plan {
-		storage: GIB,
+		storage: Some(GIB),
 		forwards: true,
 		ends: Some(ends + 365 * DAY),
 	};
@@ -2163,7 +2427,7 @@ fn a_plan_without_forwarding_gives_no_guest_pass_and_forwards_for_none() {
 	world.store.welcome(&caller).expect("welcomes");
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
 	let plan = Plan {
-		storage: GIB,
+		storage: Some(GIB),
 		forwards: false,
 		ends: None,
 	};
@@ -2178,6 +2442,269 @@ fn a_plan_without_forwarding_gives_no_guest_pass_and_forwards_for_none() {
 	assert!(world.send(&owner, root.clone()));
 	assert_eq!(world.listed(root.id()), Some((1, true)));
 	assert!(!world.state(&owner).forwards);
+}
+
+/// How many files of blobs the world's mailbox has in the relay's folder.
+fn blob_files(world: &World) -> usize {
+	let mut mailboxes = world
+		.folder()
+		.join(mailbox::BLOBS)
+		.read_dir()
+		.expect("lists");
+	let mailbox = mailboxes.next().expect("the mailbox's").expect("reads");
+	std::fs::read_dir(mailbox.path())
+		.expect("lists")
+		.flat_map(|log| log.expect("reads").path().read_dir().expect("lists"))
+		.count()
+}
+
+#[test]
+fn a_plan_that_keeps_nothing_forwards_takes_nothing_and_lets_go_after_the_wait() {
+	let mut world = World::new("mailbox keeps nothing", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let replica = world.device();
+	world.set_list(&[&replica]);
+	let root = world.root.clone();
+	let (secret, purge) = purged(&mut world);
+	let (bytes, sealed) = world.blob(1_000);
+	assert!(world.upload(&owner, &bytes, sealed, true));
+	let (other, other_sealed) = world.blob(1_000);
+	assert!(world.upload(&owner, &other, other_sealed, true));
+	let copy = RecoveryCopy {
+		keys: vec![KeyId::from_bytes([9; 32])],
+		file: b"file".to_vec(),
+	};
+	let caller = world.caller(&owner);
+	world
+		.store
+		.set_recovery(&caller, Some(&copy))
+		.expect("sets")
+		.expect("takes");
+	// What a purge destroyed stays destroyed, whatever the plan does.
+	world
+		.order(&Order::Purge {
+			log: world.space,
+			change: purge.id(),
+		})
+		.expect("an order");
+	world.clock.advance(30 * DAY);
+	assert_eq!(world.tick().orders, 1);
+	let nothing = Plan {
+		storage: None,
+		forwards: false,
+		ends: None,
+	};
+	assert!(
+		!world
+			.store
+			.set_plan(world.mailbox, &nothing)
+			.expect("answers"),
+		"a plan that gives nothing is none"
+	);
+	let stopped = world.clock.now();
+	assert!(
+		world
+			.store
+			.open(&world.plan_token(2, Plan::forwarding()), &caller)
+			.expect("renews")
+	);
+	// It takes nothing more, and gives what it holds.
+	let child = world.change(&owner, &[root.id()], Purges::default());
+	assert!(!world.send(&owner, child.clone()));
+	assert_eq!(world.takes(&owner, 10, true), None);
+	assert_eq!(world.download(&replica, &sealed), Some(bytes));
+	let caller_of_replica = world.caller(&replica);
+	world.store.welcome(&caller_of_replica).expect("welcomes");
+	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
+	assert!(world.store.guest_pass(&caller).expect("asks").is_ok());
+	let state = world.state(&owner);
+	assert_eq!(state.storage, None);
+	assert_eq!(state.empties, Some(stopped + 30 * DAY));
+	assert_eq!(
+		world.store.mailboxes().expect("lists")[0].empties,
+		Some(stopped + 30 * DAY)
+	);
+	// Another token of the same plan does not put it off.
+	world.clock.advance(29 * DAY);
+	assert!(
+		world
+			.store
+			.open(&world.plan_token(3, Plan::forwarding()), &caller)
+			.expect("renews")
+	);
+	assert_eq!(world.tick().emptied, 0);
+	world.clock.advance(DAY);
+	assert_eq!(world.tick().emptied, 1);
+	assert_eq!(world.tick().emptied, 0);
+	world.reopen();
+	let state = world.state(&owner);
+	assert_eq!((state.used, state.empties), (0, None));
+	assert_eq!(state.logs[0].list, [replica.id()]);
+	assert_eq!(state.recovery.expect("an owner's").keys, []);
+	assert_eq!(world.holdings(&owner), []);
+	world.assert_counted();
+	assert_eq!(blob_files(&world), 0, "no blob's file is left");
+	// With storage again, the replicas send all anew, but for what the purge destroyed.
+	assert!(
+		world
+			.store
+			.open(&world.plan_token(4, Plan::lasting(GIB)), &caller)
+			.expect("renews")
+	);
+	assert!(world.send(&owner, root.clone()));
+	world.send(&owner, secret.clone());
+	assert_eq!(world.listed(root.id()), Some((1, true)));
+	assert_eq!(world.listed(secret.id()), Some((2, false)), "purged");
+	world.assert_counted();
+}
+
+#[test]
+fn a_plan_that_keeps_again_before_the_wait_passed_lets_nothing_go() {
+	let mut world = World::new("mailbox keeps again", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let set = |world: &World, plan: Plan| {
+		assert!(world.store.set_plan(world.mailbox, &plan).expect("sets"));
+	};
+	set(&world, Plan::forwarding());
+	world.clock.advance(20 * DAY);
+	set(&world, Plan::lasting(GIB));
+	world.clock.advance(5 * DAY);
+	set(&world, Plan::forwarding());
+	world.clock.advance(29 * DAY);
+	assert_eq!(world.tick().emptied, 0);
+	assert_eq!(world.listed(root.id()), Some((1, true)));
+	// A plan that ends meanwhile destroys the mailbox as any other does.
+	set(
+		&world,
+		Plan {
+			ends: Some(world.clock.now() + 1),
+			..Plan::forwarding()
+		},
+	);
+	world.clock.advance(31 * DAY);
+	let ticked = world.tick();
+	assert_eq!((ticked.ended, ticked.emptied), (1, 0));
+	assert_eq!(world.store.mailboxes().expect("lists"), []);
+}
+
+#[test]
+fn a_mailbox_keeps_a_recovery_file_that_makes_owner_devices() {
+	let mut world = World::new("mailbox recovery", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	let (code, other) = (KeyId::from_bytes([8; 32]), KeyId::from_bytes([9; 32]));
+	let new = world.device();
+	let caller_of_new = world.caller(&new);
+	assert_eq!(world.store.find(&code).expect("looks"), []);
+	assert_eq!(
+		world.store.recover(&caller_of_new, &code).expect("asks"),
+		Err(Refusal::NotAllowed)
+	);
+	for (keys, file) in [(vec![other], b"first"), (vec![code, other], b"later")] {
+		let copy = RecoveryCopy {
+			keys,
+			file: file.to_vec(),
+		};
+		world
+			.store
+			.set_recovery(&caller, Some(&copy))
+			.expect("sets")
+			.expect("takes");
+	}
+	world.reopen();
+	let found = world.store.find(&code).expect("looks");
+	assert_eq!(found.len(), 1);
+	assert_eq!(
+		(found[0].mailbox, found[0].file.as_slice()),
+		(world.mailbox, b"later".as_slice())
+	);
+	assert_eq!(world.state(&owner).used, 0, "it counts against no limit");
+	world
+		.store
+		.recover(&caller_of_new, &code)
+		.expect("asks")
+		.expect("takes");
+	let state = world.state(&new);
+	assert_eq!(state.owners, [owner.id(), new.id()]);
+	let recovery = state.recovery.expect("an owner's");
+	assert_eq!(
+		(recovery.keys, recovery.by),
+		(vec![code, other], Some(owner.id()))
+	);
+	let join = RecoveryJoin {
+		key: new.id(),
+		recovery: code,
+		at: start(),
+	};
+	assert_eq!(recovery.joins, [join]);
+	// Neither the device itself, nor the file going, takes the note of it away.
+	let caller_of_new = world.caller(&new);
+	world
+		.store
+		.set_recovery(&caller_of_new, None)
+		.expect("sets")
+		.expect("takes");
+	world.set_owners(&[&owner]);
+	let recovery = world.state(&owner).recovery.expect("an owner's");
+	assert_eq!((recovery.keys, recovery.by), (vec![], None));
+	assert_eq!(recovery.joins, [join]);
+	world.clock.advance(JOIN_LIFETIME - 1);
+	world.tick();
+	assert_eq!(world.state(&owner).recovery.expect("its").joins, [join]);
+	world.clock.advance(1);
+	world.tick();
+	assert_eq!(world.state(&owner).recovery.expect("its").joins, []);
+}
+
+#[test]
+fn a_mailbox_notes_the_last_sixteen_devices_that_used_a_code() {
+	let mut world = World::new("mailbox joins", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let code = KeyId::from_bytes([8; 32]);
+	let copy = RecoveryCopy {
+		keys: vec![code],
+		file: b"file".to_vec(),
+	};
+	let caller = world.caller(&owner);
+	world
+		.store
+		.set_recovery(&caller, Some(&copy))
+		.expect("sets")
+		.expect("takes");
+	let mut joined = Vec::new();
+	for _ in 0..=MOST_JOINS {
+		world.clock.advance(1_000);
+		let device = world.device();
+		let caller = world.caller(&device);
+		world
+			.store
+			.recover(&caller, &code)
+			.expect("asks")
+			.expect("takes");
+		joined.push(device.id());
+	}
+	let state = world.state(&owner);
+	assert_eq!(state.owners.len(), MOST_JOINS + 2);
+	joined.reverse();
+	joined.truncate(MOST_JOINS);
+	assert_eq!(
+		state
+			.recovery
+			.expect("an owner's")
+			.joins
+			.iter()
+			.map(|join| join.key)
+			.collect::<Vec<_>>(),
+		joined
+	);
+	// Closing the mailbox takes all of it away.
+	world.order(&Order::Close).expect("an order");
+	assert_eq!(world.store.find(&code).expect("looks").len(), 1);
+	world.clock.advance(30 * DAY);
+	world.tick();
+	assert_eq!(world.store.find(&code).expect("looks"), []);
 }
 
 #[test]

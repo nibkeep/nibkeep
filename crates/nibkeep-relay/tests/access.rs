@@ -185,6 +185,9 @@ async fn a_listed_relay_also_forwards_for_the_endpoints_its_mailboxes_admit() {
 	use nibkeep_relay::testing::{TestClock, mailboxes};
 	use nibkeep_sync::mailbox::{Caller, Mailboxes as _, Token};
 	use nibkeep_testkit::{TestRng, millis_at};
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::time::Duration;
 
 	let folder = folder("access-mailboxes");
 	let list = folder.join("endpoints");
@@ -212,20 +215,59 @@ async fn a_listed_relay_also_forwards_for_the_endpoints_its_mailboxes_admit() {
 		.expect("works");
 	let mut settings = testing::settings(&folder, Access::Listed(list)).expect("settings");
 	let admitting = store.clone();
+	// Whether the store does not read now.
+	let fails = Arc::new(AtomicBool::new(false));
+	let unread = Arc::clone(&fails);
 	settings.admits = Some(Admits::new(move |endpoint| {
-		admitting.forwards(endpoint.as_bytes()).unwrap_or(false)
+		if unread.load(Ordering::SeqCst) {
+			return None;
+		}
+		admitting.forwards(endpoint.as_bytes()).ok()
 	}));
 	let (events, _) = events();
 	let relay = Local::start(settings, events).await.expect("a relay");
-	for key in [replica, guest] {
-		let admitted = endpoint(&relay, key).await;
-		assert_eq!(home_relay(&admitted).await, Ok(()));
-		admitted.close().await;
-	}
+	let admitted = endpoint(&relay, guest).await;
+	assert_eq!(home_relay(&admitted).await, Ok(()));
+	admitted.close().await;
 	let refused = endpoint(&relay, stranger).await;
 	assert_eq!(
 		home_relay(&refused).await,
 		Err("not listed on this relay".to_owned())
 	);
 	refused.close().await;
+
+	// While the store does not read, the relay lets a connected device stay, and no new one in.
+	let admitted = endpoint(&relay, replica).await;
+	assert_eq!(home_relay(&admitted).await, Ok(()));
+	fails.store(true, Ordering::SeqCst);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(home_relay(&admitted).await, Ok(()));
+	let late = endpoint(&relay, new_key()).await;
+	assert_eq!(
+		home_relay(&late).await,
+		Err("not listed on this relay".to_owned())
+	);
+	late.close().await;
+	assert_eq!(home_relay(&admitted).await, Ok(()));
+	fails.store(false, Ordering::SeqCst);
+
+	// The relay lets go of a connected device that the owner devices remove.
+	let remover = Caller {
+		key: rng.signing_key().short_key(),
+		endpoint: [9; 32],
+		..caller
+	};
+	store
+		.set_owners(&caller, &[caller.key.id(), remover.key.id()])
+		.expect("sets")
+		.expect("takes");
+	store
+		.set_owners(&remover, &[remover.key.id()])
+		.expect("sets")
+		.expect("takes");
+	assert_eq!(
+		home_relay_refused(&admitted).await,
+		"not listed on this relay".to_owned()
+	);
+	admitted.close().await;
 }

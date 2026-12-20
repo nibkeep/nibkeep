@@ -1,5 +1,5 @@
 //! An owner device of the person's that turned against them, at a mailbox of theirs
-//! (`docs/spec/mailbox.md`, sections 5, 6 and 8; `docs/spec/sync.md`, section 8): what its
+//! (`docs/spec/mailbox.md`, sections 5, 6, 8 and 9; `docs/spec/sync.md`, section 8): what its
 //! requests do, and what the person's other devices must still hold. The relay is the
 //! relay's own store, on a clock that the tests set, reached over pipes in this process.
 
@@ -121,18 +121,26 @@ impl Person {
 		&mut self,
 		requests: impl FnOnce(&mut MailboxSession<'_, Pipe>) -> Result<T, nibkeep_node::SyncError>,
 	) -> Result<T, nibkeep_node::SyncError> {
+		self.as_infected(Device::Tablet, requests)
+	}
+
+	/// One of the person's devices connects to their mailbox, and does what `requests` says,
+	/// as one that turned against them.
+	fn as_infected<T>(
+		&mut self,
+		device: Device,
+		requests: impl FnOnce(&mut MailboxSession<'_, Pipe>) -> Result<T, nibkeep_node::SyncError>,
+	) -> Result<T, nibkeep_node::SyncError> {
 		let at = self.later(1_000);
-		let connector = InProcess::new(
-			self.relay.endpoint(),
-			&self.relay.store,
-			self.tablet.endpoint(),
-		);
+		let endpoint = self.device(device).endpoint();
+		let connector = InProcess::new(self.relay.endpoint(), &self.relay.store, endpoint);
 		let mut pipe = connector
 			.reach_mailbox(self.relay.endpoint(), &AT.parse().expect("an address"))
 			.expect("reaches the relay");
 		let now = || at;
-		let holder = Syncing::new(&mut self.tablet, &now);
-		let outcome = MailboxSession::hello(&mut pipe, &holder, self.mailbox)
+		let mailbox = self.mailbox;
+		let holder = Syncing::new(self.device(device), &now);
+		let outcome = MailboxSession::hello(&mut pipe, &holder, mailbox)
 			.and_then(|mut session| requests(&mut session));
 		drop(holder);
 		drop(pipe);
@@ -150,7 +158,10 @@ impl Person {
 		};
 		let access = nibkeep_node::mailbox::Access {
 			owner: true,
+			may_return: false,
 			logs: vec![self.personal],
+			stands: vec![self.personal],
+			takes: true,
 		};
 		nibkeep_node::mailbox::Mailboxes::state(&mut store, &caller, &access).expect("reads")
 	}
@@ -247,7 +258,8 @@ fn an_owner_device_cancels_the_release_of_files_that_it_keeps() {
 
 /// An infected owner device adds its own key to a log's access list, so that it may use the
 /// log once it is no owner device: the next honest owner device's sync after its revocation
-/// sets the list, which takes the key out once the wait has passed.
+/// takes it off both, so the mailbox takes nothing more from it, though it may read until the
+/// wait has passed.
 #[test]
 fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 	let mut person = Person::new("infected added key");
@@ -277,11 +289,31 @@ fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 	let state = person.state();
 	assert!(!state.owners.contains(&own));
 	assert!(!named(&state), "{state:?}");
-	// It leaves once the wait has passed, and may use no log of the mailbox then.
 	assert!(
 		state.leaving.iter().any(|leaving| leaving.key == own),
 		"{state:?}"
 	);
+	// The relay refuses it at once, whatever it asks, and takes none of what it sends; it may
+	// read for the wait alone, and say hello no more then.
+	for ask in 0..4 {
+		let refused = person.as_tablet(|session| match ask {
+			0 => session.set_owners(vec![own]),
+			1 => session.add_key(personal, own),
+			2 => session.order(Order::Close).map(drop),
+			_ => session.guest_pass().map(drop),
+		});
+		assert!(
+			matches!(refused, Err(nibkeep_node::SyncError::Ended(_))),
+			"{ask}: {refused:?}"
+		);
+	}
+	let (logs, takes) = person
+		.as_tablet(|session| {
+			let welcome = session.welcome();
+			Ok((welcome.logs.clone(), welcome.takes.clone()))
+		})
+		.expect("says hello");
+	assert_eq!((logs, takes), (vec![personal], vec![]));
 	person.later(u64::from(WAIT) * DAY + DAY);
 	let state = person.state();
 	assert!(state.leaving.is_empty(), "{state:?}");
@@ -296,12 +328,11 @@ fn a_key_that_a_revoked_device_added_leaves_the_list_at_the_next_sync() {
 }
 
 /// An infected owner device sets the owner devices to itself alone, and orders the mailbox
-/// closed. The person's other owner devices keep their access for the wait, so the laptop's
-/// next sync names the owner devices again, the laptop among them, and cancels the order: the
-/// mailbox carries on, and brings the phone the laptop's file (`docs/Known-limits.md`,
-/// Relays).
+/// closed. A device that was an owner device before it takes its place back at its next sync,
+/// with the others, and cancels the order: the mailbox carries on, and brings the phone the
+/// laptop's file. Once the person revokes the infected device, the mailbox refuses it.
 #[test]
-fn an_owner_device_cannot_take_the_mailbox_from_the_others() {
+fn an_owner_device_cannot_take_the_mailbox_from_those_before_it() {
 	let mut person = Person::new("infected owners");
 	let at = person.later(1_000);
 	let personal = person.personal;
@@ -309,33 +340,182 @@ fn an_owner_device_cannot_take_the_mailbox_from_the_others() {
 	person.through_mailbox(Device::Laptop);
 
 	let own = own_key(&person.tablet).id();
+	let take = |person: &mut Person| {
+		person
+			.as_tablet(|session| {
+				session.set_owners(vec![own])?;
+				session.order(Order::Close)
+			})
+			.expect("sets the owners and orders the mailbox closed")
+			.expect("a number")
+	};
+	let number = take(&mut person);
+	assert_eq!(person.state().owners, [own]);
+	let at = person.later(1_000);
+	let late = add_file(&mut person.laptop, (7, 400), at, &mut person.rng);
+	let synced = person.through_mailbox(Device::Laptop);
+	// It takes its place back and syncs again: its person learns of it, and its file is there.
+	let off = synced.notices.taken_off.clone().expect("taken off");
+	assert_eq!((off.by, off.device.as_deref()), (own, Some("tablet")));
+	assert!(off.older && off.returned, "{off:?}");
+	assert!(synced.upkeep.owner && synced.upkeep.owners, "{synced:?}");
+	assert_eq!(synced.upkeep.cancelled, [number], "{synced:?}");
+	assert_eq!(synced.upkeep.failed, None);
+	let sent: usize = synced
+		.synced
+		.as_ref()
+		.expect("synced")
+		.logs
+		.iter()
+		.map(|log| log.sent.blobs)
+		.sum();
+	assert_eq!(sent, 1, "{synced:?}");
+	let state = person.state();
+	assert_eq!(state.owners.len(), 3, "{state:?}");
+	assert!(state.leaving.is_empty(), "{state:?}");
+	assert_eq!(state.orders, []);
+
+	person.later(u64::from(WAIT) * DAY + DAY);
+	let synced = person.through_mailbox(Device::Phone);
+	assert!(synced.synced.is_ok(), "{synced:?}");
+	for (content, whole) in [(content, bytes(4, 300)), (late, bytes(7, 400))] {
+		let held = person.phone.file_content(personal, &content, 1 << 20);
+		assert_eq!(held.expect("reads"), Some(whole));
+	}
+
+	// It does it again, until the person revokes it: then it comes back no more.
+	take(&mut person);
+	let at = person.later(1_000);
+	let tablet = own_record(&person.tablet);
+	person
+		.laptop
+		.revoke(&[tablet], at, &mut person.rng)
+		.expect("revokes");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.notices.taken_off.is_some_and(|off| off.returned));
+	let state = person.state();
+	assert!(!state.owners.contains(&own), "{state:?}");
+	assert!(
+		person
+			.as_tablet(|session| session.set_owners(vec![own]))
+			.is_err()
+	);
+	assert_eq!(person.state().owners, state.owners);
+}
+
+/// An infected owner device takes off one that became one after it. That one only takes from
+/// the mailbox then, tells its person who did it and until when, and keeps the mailbox from
+/// being closed by an objection; an owner device before the infected one brings it back.
+#[test]
+fn a_device_taken_off_by_one_before_it_waits_for_another_to_bring_it_back() {
+	let mut person = Person::new("infected older owner");
+	let own = own_key(&person.phone).id();
 	let number = person
-		.as_tablet(|session| {
+		.as_infected(Device::Phone, |session| {
 			session.set_owners(vec![own])?;
 			session.order(Order::Close)
 		})
 		.expect("sets the owners and orders the mailbox closed")
 		.expect("a number");
+	let at = person.later(1_000);
+	add_file(&mut person.tablet, (8, 300), at, &mut person.rng);
+	let synced = person.through_mailbox(Device::Tablet);
+	let off = synced.notices.taken_off.clone().expect("taken off");
+	assert_eq!((off.by, off.device.as_deref()), (own, Some("phone")));
+	assert!(!off.older && !off.returned, "{off:?}");
+	assert_eq!(off.until, person.state().leaving[0].until);
+	assert_eq!(synced.upkeep.objected, [number], "{synced:?}");
+	assert_eq!(synced.counts().expect("syncs").1, 0, "{synced:?}");
 	assert_eq!(person.state().owners, [own]);
-	let synced = person.through_mailbox(Device::Laptop);
-	assert!(synced.upkeep.owner, "{synced:?}");
-	assert!(synced.upkeep.owners, "{synced:?}");
-	assert_eq!(synced.upkeep.cancelled, [number], "{synced:?}");
-	let state = person.state();
-	assert_eq!(state.owners.len(), 3, "{state:?}");
-	assert!(state.leaving.is_empty(), "{state:?}");
 
-	person.later(u64::from(WAIT) * DAY + DAY);
-	let synced = person.through_mailbox(Device::Phone);
-	assert!(synced.synced.is_ok(), "{synced:?}");
-	assert_eq!(
+	// The order waits for the objection, past the wait; the laptop, older than both, brings
+	// the tablet back, whose file then goes there.
+	person.later(u64::from(WAIT) * DAY - 10_000);
+	assert_eq!(person.state().orders[0].due, None);
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.notices.taken_off.is_some_and(|off| off.returned));
+	assert_eq!(synced.upkeep.cancelled, [number]);
+	let synced = person.through_mailbox(Device::Tablet);
+	assert_eq!(synced.notices.taken_off, None);
+	assert!(synced.counts().expect("syncs").1 > 0, "{synced:?}");
+}
+
+/// The person revokes a stolen device on one that came after it, then on one that was before:
+/// at the mailbox, as in the log, the first leaves the stolen device able to come back, and
+/// the second does not.
+#[test]
+fn a_stolen_device_comes_back_no_more_once_an_older_one_revoked_it_too() {
+	let mut person = Person::new("infected, removed by a younger one");
+	let stolen = own_key(&person.phone).id();
+	let [laptop, tablet] = [&person.laptop, &person.tablet].map(|library| own_key(library).id());
+	let phone = own_record(&person.phone);
+	let removal = |person: &Person| {
+		let leaving = person.state().leaving;
+		assert_eq!(leaving.len(), 1, "{leaving:?}");
+		(leaving[0].key, leaving[0].by, leaving[0].older)
+	};
+	let at = person.later(1_000);
+	person
+		.tablet
+		.revoke(&[phone], at, &mut person.rng)
+		.expect("revokes");
+	person.through_mailbox(Device::Tablet);
+	assert_eq!(removal(&person), (stolen, tablet, true));
+	// The laptop learns of it, and leaves it: the phone could revoke the tablet back.
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(!synced.upkeep.owners, "{synced:?}");
+	assert_eq!(removal(&person), (stolen, tablet, true));
+
+	let at = person.later(1_000);
+	let until = person.state().leaving[0].until;
+	person
+		.laptop
+		.revoke(&[phone], at, &mut person.rng)
+		.expect("revokes");
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(synced.upkeep.owners, "{synced:?}");
+	assert_eq!(removal(&person), (stolen, laptop, false));
+	assert_eq!(person.state().leaving[0].until, until);
+	assert!(
 		person
-			.phone
-			.file_content(personal, &content, 1 << 20)
-			.expect("reads"),
-		Some(bytes(4, 300))
+			.as_infected(Device::Phone, |session| session.set_owners(vec![stolen]))
+			.is_err()
 	);
-	assert!(person.through_mailbox(Device::Laptop).synced.is_ok());
+	assert_eq!(person.state().owners, [laptop, tablet]);
+	// Once.
+	let synced = person.through_mailbox(Device::Laptop);
+	assert!(!synced.upkeep.owners, "{synced:?}");
+}
+
+/// A device that was away for long knows neither who was revoked nor who was added meanwhile:
+/// its sync brings no revoked device back, and takes no new one off.
+#[test]
+fn a_device_that_was_away_undoes_nothing_of_what_the_others_set() {
+	let mut person = Person::new("infected, a device away");
+	let revoked = own_key(&person.tablet).id();
+	let at = person.later(1_000);
+	let tablet = own_record(&person.tablet);
+	person
+		.laptop
+		.revoke(&[tablet], at, &mut person.rng)
+		.expect("revokes");
+	let added = pair_device(
+		&mut person.laptop,
+		"infected, a device away",
+		"new",
+		&mut person.rng,
+	);
+	let added = own_key(&added).id();
+	person.through_mailbox(Device::Laptop);
+	let before = person.state();
+	assert!(before.owners.contains(&added) && !before.owners.contains(&revoked));
+
+	let synced = person.through_mailbox(Device::Phone);
+	assert!(synced.upkeep.owner, "{synced:?}");
+	assert!(!synced.upkeep.owners, "{synced:?}");
+	assert_eq!(synced.upkeep.logs, []);
+	let after = person.state();
+	assert_eq!((after.owners, after.logs), (before.owners, before.logs));
 }
 
 /// An infected owner device orders bad items that name a change of its own that no other

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clap::builder::{PathBufValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
@@ -34,7 +35,7 @@ use nibkeep_crypto::RecoveryCode;
 use nibkeep_model::{FieldName, Languages, ParseLanguagesError, Tag, TypeName};
 use nibkeep_node::{
 	Backup, BackupEdit, DeviceRole, Kept, MoveHistory, MoveSecrets, Needs, NewBackup, NewRule,
-	Place, PolicyEdit, at_login,
+	Place, PolicyEdit, RecoveryMailbox, RecoveryRelay, RecoverySource, at_login,
 };
 use nibkeep_node::{Checkout, Dating, Edit, EntityView, LanguagesFor, NewLibrary};
 use nibkeep_node::{
@@ -806,8 +807,8 @@ pub enum Command {
 	///
 	/// A recovery code is on paper, and brings the library back when every device is lost,
 	/// from a backup, or when this computer's library no longer unlocks. It holds keys and no
-	/// data. Whoever has the code and a backup reads everything, so keep it as safely as a
-	/// passport.
+	/// data. Whoever has the code and a backup, or knows your mailbox's relay, reads
+	/// everything, so keep it as safely as a passport.
 	Recovery {
 		/// What to do with recovery codes.
 		#[command(subcommand)]
@@ -1515,19 +1516,21 @@ pub enum RecoveryCommand {
 	/// Brings your library back on this computer with your recovery code.
 	///
 	/// nib asks for the code, after you lost your devices, or the means to unlock them. The
-	/// library comes from the backup or the library in the folder given, or without one,
+	/// library comes from the backup or the library in the folder given, from your mailbox,
+	/// by the link that you wrote down with the code, or without either,
 	/// from the library here, in the current folder or the one --library names, which no
 	/// longer unlocks, as after a forgotten passphrase. This computer becomes a new device of
 	/// yours, and your other devices are revoked, but those you keep: unless --keep names
 	/// them, nib asks about each where it can ask, at a terminal and without --json, and
 	/// otherwise revokes every one. A library here that no longer unlocks is replaced, and
 	/// its old folder set aside for you to delete; a library elsewhere is left as it was. A
-	/// backup must have been updated since the code was made. If the code holds your secrets,
+	/// backup must have been updated, and a mailbox synced with, since the code was made. If the code holds your secrets,
 	/// nib asks twice for a passphrase for them here, not the library's.
 	Restore {
-		/// The backup, or the folder of a library, to bring the library back from.
-		#[arg(value_name = "SOURCE")]
-		source: Option<PathBuf>,
+		/// The backup, or the folder of a library, to bring the library back from, or the
+		/// link of your mailbox's relay, which starts with nibkeep:recover/.
+		#[arg(value_name = "SOURCE", value_parser = PathBufValueParser::new().try_map(restore_source))]
+		source: Option<RestoreSource>,
 		/// Keeps a device of yours that you still have, rather than revoke it as lost, by its
 		/// name or ID, or an AI agent by its name, as nib device list showed them; give it
 		/// once for each. Then nib asks about no other device. The library that no longer
@@ -3288,7 +3291,7 @@ fn run_command<E: Environment>(
 		return mcp::serve(cli, environment, output);
 	}
 	if making {
-		let library = new_library(&directory, cli, environment, timings, output)?;
+		let (library, joined) = new_library(&directory, cli, environment, timings, output)?;
 		let zone = environment.time_zone();
 		let checks = output::Checks {
 			status: None,
@@ -3300,7 +3303,7 @@ fn run_command<E: Environment>(
 			&[][..],
 			&std::collections::BTreeMap::new(),
 		);
-		return output::status(status, (checks, &[], &[]), &folder, cli.json, output);
+		return output::made(status, checks, joined.as_ref(), &folder, cli.json, output);
 	}
 	if let Command::Verify {
 		drive_checked: true,
@@ -4488,7 +4491,9 @@ fn ask_to_sync<E: Environment>(
 	library.catch_up()?;
 	let peers = library.peers()?;
 	let synced = records.synced_since(asked)?;
-	let failed = output::asked(&peers, &synced, json, output)?;
+	let used = library.mailboxes_in_use()?;
+	let through = records.mailboxes_synced_since(asked)?;
+	let failed = output::asked((&peers, &synced), (&used, &through), json, output)?;
 	if !peers.is_empty() && peers.iter().all(|peer| !synced.contains_key(&peer.id)) {
 		note_firewall_blocks(environment);
 	}
@@ -4510,7 +4515,7 @@ enum Making<'a> {
 	Join(&'a PairingCode, Option<&'a nibkeep_node::Link>, bool),
 	/// The library brought back with a recovery code, `nib recovery restore`, from a source,
 	/// keeping these devices.
-	Recover(Option<&'a Path>, &'a [String]),
+	Recover(Option<&'a RestoreSource>, &'a [String]),
 	/// A device of its own from a copy, `nib recovery from-copy`.
 	FromCopy,
 }
@@ -4541,7 +4546,7 @@ fn new_library<E: Environment>(
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
-) -> Result<Library, CliError> {
+) -> Result<(Library, Option<output::Joined>), CliError> {
 	let (making, device, passphrase, allow_fat) = match &cli.command {
 		Command::Init {
 			name,
@@ -4563,7 +4568,7 @@ fn new_library<E: Environment>(
 		Command::Recovery {
 			command: RecoveryCommand::Restore { source, keep, new },
 		} => (
-			Making::Recover(source.as_deref(), keep),
+			Making::Recover(source.as_ref(), keep),
 			new.device.as_deref(),
 			new.passphrase,
 			new.allow_fat,
@@ -4591,6 +4596,7 @@ fn new_library<E: Environment>(
 	let made_key = make_key_file_for(&making, cli.key_file.as_deref(), environment)?;
 	let there = Library::protection(directory).is_ok();
 	let protection = (passphrase, cli.given());
+	let mut joined = None;
 	let made = match making {
 		Making::Join(code, link, secrets) => join_command(
 			directory,
@@ -4616,7 +4622,11 @@ fn new_library<E: Environment>(
 			environment,
 			timings,
 			output,
-		),
+		)
+		.map(|(library, mailboxes)| {
+			joined = Some(mailboxes);
+			library
+		}),
 		Making::FromCopy => from_copy_command(
 			directory,
 			device,
@@ -4635,7 +4645,7 @@ fn new_library<E: Environment>(
 	{
 		let _ = std::fs::remove_file(path);
 	}
-	made
+	made.map(|library| (library, joined))
 }
 
 /// Runs `nib sync --at-login on` or `off`: turns syncing this library from login on or off
@@ -5153,28 +5163,54 @@ fn from_copy_command<E: Environment>(
 	Ok(library)
 }
 
+/// What `nib recovery restore` brings a library back from, as given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreSource {
+	/// The folder of a backup or of a library.
+	Folder(PathBuf),
+	/// The relay that keeps a mailbox of the person's.
+	Relay(nibkeep_node::mailbox::RecoveryLink),
+}
+
+/// Reads the source of a recovery from the command line: a link of NibKeep's, or else a
+/// folder.
+fn restore_source(given: PathBuf) -> Result<RestoreSource, NodeError> {
+	match given.to_str() {
+		Some(text) if text.trim_start().starts_with("nibkeep:") => {
+			nibkeep_node::read_recovery_link(text).map(RestoreSource::Relay)
+		}
+		_ => Ok(RestoreSource::Folder(given)),
+	}
+}
+
 /// Runs `nib recovery restore`: brings the library back on this computer, as a new device of
-/// the person's, from the backup or the library in `source`, or else the library here, and
-/// the recovery code that the person types, checked against the source before anything else
-/// is asked; the other devices are revoked, but those that `keep` names, or else those that
-/// the person says they still have.
+/// the person's, from the backup or the library in `source`, the mailboxes of theirs at the
+/// relay that it names, or else the library here, and the recovery code that the person
+/// types, checked against the source before anything else is asked; the other devices are
+/// revoked, but those that `keep` names, or else those that the person says they still have.
+/// Then the new device takes its place at the person's mailboxes, by the code: how that went
+/// comes with the library, which is whole whatever it is.
 fn recover_command<E: Environment>(
 	directory: &Path,
-	(source, device, keep): (Option<&Path>, Option<&str>, &[String]),
+	(source, device, keep): (Option<&RestoreSource>, Option<&str>, &[String]),
 	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
-) -> Result<Library, CliError> {
+) -> Result<(Library, output::Joined), CliError> {
 	// Without a source, the library here, which no longer unlocks.
-	let source = match source {
-		Some(source) => absolute(source, environment)?,
-		None => directory.to_owned(),
+	let folder = match source {
+		Some(RestoreSource::Folder(folder)) => Some(absolute(folder, environment)?),
+		Some(RestoreSource::Relay(_)) => None,
+		None => Some(directory.to_owned()),
 	};
 	// Before anything is asked: a library here stays, but for what a recovery cut short left,
 	// or the library that the recovery replaces.
-	let replaces = Library::exists(directory) && Library::recovery_replaces(directory, &source);
+	let replaces = Library::exists(directory)
+		&& folder
+			.as_deref()
+			.is_some_and(|folder| Library::recovery_replaces(directory, folder));
 	if Library::exists(directory) && !replaces {
 		match Library::protection(directory) {
 			Err(NodeError::Copied | NodeError::RecoveryCutShort) => {}
@@ -5195,7 +5231,15 @@ fn recover_command<E: Environment>(
 		return Err(CliError::StillUnlocks);
 	}
 	let code = typed_recovery_code("Your recovery code: ", environment, cli.json, output)?;
-	Library::check_recovery_source(&source, &code)?;
+	let network;
+	let source: RecoverySource<'_> = match (&folder, source) {
+		(None, Some(RestoreSource::Relay(link))) => {
+			network = nibkeep_node::recovery_network(environment.rng())?;
+			RecoverySource::Relay(RecoveryRelay::new(&network, link)?)
+		}
+		(folder, _) => folder.as_deref().unwrap_or(directory).into(),
+	};
+	Library::check_recovery_source(source.clone(), &code)?;
 	let device = device_name(device, environment);
 	let new_passphrase = new_passphrase((passphrase, file), environment, timings)?;
 	let protection = match &new_passphrase {
@@ -5208,7 +5252,7 @@ fn recover_command<E: Environment>(
 	let now = clock(environment);
 	let mut recovering = Library::start_recovery(
 		directory,
-		(&source, &code),
+		(source, &code),
 		joining,
 		&protection,
 		&now,
@@ -5241,7 +5285,8 @@ fn recover_command<E: Environment>(
 		nibkeep_node::RecoveredFrom::Library {
 			set_aside, folder, ..
 		} => folder_size(set_aside.as_ref().unwrap_or(folder)),
-		nibkeep_node::RecoveredFrom::Backup { .. } => 0,
+		nibkeep_node::RecoveredFrom::Backup { .. }
+		| nibkeep_node::RecoveredFrom::Mailboxes { .. } => 0,
 	};
 	output::recovered(
 		&recovered,
@@ -5249,7 +5294,10 @@ fn recover_command<E: Environment>(
 		cli.json,
 		output,
 	)?;
-	Ok(library)
+	// The library is back, whatever becomes of this.
+	let joined = mailboxes::join_own(&mut library, &code, environment);
+	output::joined_after_recovery(&joined, cli.json, output)?;
+	Ok((library, joined))
 }
 
 /// The replicas of the person's other devices that a recovery keeps: those of the devices
@@ -7815,7 +7863,8 @@ fn recovery_new_command<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let code = RecoveryCode::generate(environment.rng());
-	output::recovery_shown(&code, json, output)?;
+	let mailboxes = recovery_mailboxes(library)?;
+	output::recovery_shown(&code, &mailboxes, json, output)?;
 	// With --json, a program asked: the person confirms the code another time.
 	let mut stands = None;
 	for _ in 0..if json { 0 } else { CODE_TRIES } {
@@ -7847,7 +7896,17 @@ fn recovery_new_command<E: Environment>(
 	};
 	let codes = library.recovery_codes()?;
 	let made = (stands.as_ref(), output::CodeSecrets::of(here, true));
-	output::recovery_made(&code, made, (&replaced, &codes), json, output)
+	output::recovery_made(&code, made, (&replaced, &codes, &mailboxes), json, output)
+}
+
+/// The person's mailboxes that a recovery code brings the library back from, with the codes
+/// that each opens to, as this device's last sync with it left it.
+fn recovery_mailboxes(library: &Library) -> Result<Vec<RecoveryMailbox>, CliError> {
+	if library.mailboxes_in_use()?.is_empty() {
+		return Ok(Vec::new());
+	}
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	Ok(library.recovery_mailboxes(&records)?)
 }
 
 /// Runs `nib recovery`.
@@ -7913,11 +7972,14 @@ fn recovery_command<E: Environment>(
 				library.revoke_replaced_recovery_codes(at_once, now, environment.rng())?;
 			let codes = library.recovery_codes()?;
 			let told = (already, output::CodeSecrets::of(here, made_here));
-			output::recovery_confirmed(&named, told, (&replaced, &codes), json, output)
+			let mailboxes = recovery_mailboxes(library)?;
+			let others = (replaced.as_slice(), codes.as_slice(), mailboxes.as_slice());
+			output::recovery_confirmed(&named, told, others, json, output)
 		}
 		RecoveryCommand::List => {
 			let zone = environment.time_zone();
-			output::recovery_list(&library.recovery_codes()?, &zone, json, output)
+			let codes = (library.recovery_codes()?, recovery_mailboxes(library)?);
+			output::recovery_list((&codes.0, &codes.1), &zone, json, output)
 		}
 		RecoveryCommand::Check { .. } => {
 			let code = typed_recovery_code(TYPE_IT, environment, json, output)?;

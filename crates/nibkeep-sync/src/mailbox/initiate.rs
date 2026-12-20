@@ -1,12 +1,15 @@
-//! The replica's side of `nibkeep/mailbox/1`: a connection to a mailbox, [`MailboxSession`],
-//! and a guest pass presented, [`present_guest`].
+//! The replica's side of `nibkeep/mailbox/1`: a connection to a mailbox, [`MailboxSession`], a
+//! guest pass presented, [`present_guest`], and the mailboxes that a recovery code opens,
+//! [`find_mailboxes`].
+
+use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, MailboxId, SpaceId};
-use nibkeep_crypto::KeyId;
+use nibkeep_crypto::{KeyId, SigningKey};
 
-use super::message::{Answer, Hello, HelloAnswer, Request};
-use super::respond::merged;
-use super::{GuestPass, MailboxState, Order, Token, Welcome};
+use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
+use super::respond::{RECOVERY_HELLO, RECOVERY_JOIN, merged, recovery_join_message};
+use super::{FoundMailbox, GuestPass, MailboxState, Order, RecoveryCopy, Token, Welcome};
 use crate::blob::{BlobMessage, move_blobs};
 use crate::session::{HELLO, Mode, agree_on_spaces, end, hello_message, sync_spaces};
 use crate::side::WithPeer;
@@ -23,6 +26,17 @@ pub struct MailboxSynced {
 	pub logs: Vec<SpaceSynced>,
 }
 
+impl MailboxSynced {
+	/// What this sync and a `later` one with the same mailbox did together.
+	#[must_use]
+	pub fn with(self, later: Self) -> Self {
+		Self {
+			logs: merged(self.logs, later.logs),
+			..self
+		}
+	}
+}
+
 /// A replica's connection to a mailbox, once the relay answered its hello: it makes
 /// requests, one at a time, then syncs logs with [`MailboxSession::sync`] or ends with
 /// [`MailboxSession::end`] ([Mailboxes, section 4](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#4-messages)).
@@ -33,6 +47,9 @@ pub struct MailboxSynced {
 pub struct MailboxSession<'t, T> {
 	transport: &'t mut T,
 	welcome: Welcome,
+	/// Whether the state, as last read, says that the mailbox takes nothing: that its plan
+	/// keeps nothing, or ended.
+	takes_nothing: bool,
 }
 
 impl<'t, T: Transport> MailboxSession<'t, T> {
@@ -70,6 +87,39 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		})
 	}
 
+	/// Says hello to `mailbox` with `recovery`, the signing key of a recovery code that it
+	/// keeps, which makes the replica an owner device of it, the youngest, or takes it back if
+	/// another removed it ([Mailboxes, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-recovery-through-a-mailbox)).
+	///
+	/// # Errors
+	///
+	/// As [`MailboxSession::hello`]; the relay refuses a recovery key that the mailbox does not
+	/// keep, and is busy if 64 owner devices stand there.
+	pub fn recover(
+		transport: &'t mut T,
+		holder: &impl Holder,
+		recovery: &SigningKey,
+		mailbox: MailboxId,
+	) -> Result<Self, SyncError> {
+		let signed = recovery_join_message(
+			&transport.binding(),
+			&transport.own_endpoint(),
+			&transport.peer_endpoint(),
+			&holder.short_key().id(),
+			mailbox,
+		);
+		let recovery_signature = recovery.sign_ed25519(RECOVERY_JOIN, &signed);
+		Self::with_hello(transport, holder, |key, signature| {
+			Hello::Recover(Box::new(RecoveryHello {
+				key: *key,
+				signature,
+				recovery: recovery.short_key(),
+				recovery_signature,
+				mailbox,
+			}))
+		})
+	}
+
 	fn with_hello(
 		transport: &'t mut T,
 		holder: &impl Holder,
@@ -88,7 +138,10 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 			let mailbox = match &hello {
 				Hello::Mailbox(_, _, mailbox) => *mailbox,
 				Hello::Open(_, _, token) => token.mailbox,
-				Hello::Guest(_) => unreachable!("a pass is presented apart"),
+				Hello::Recover(hello) => hello.mailbox,
+				Hello::Guest(_) | Hello::Find(..) => {
+					unreachable!("a hello of no replica's")
+				}
 			};
 			hello.send(transport)?;
 			match HelloAnswer::receive(transport)? {
@@ -97,7 +150,11 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 			}
 		})();
 		match result {
-			Ok(welcome) => Ok(Self { transport, welcome }),
+			Ok(welcome) => Ok(Self {
+				transport,
+				welcome,
+				takes_nothing: false,
+			}),
 			Err(error) => {
 				end(transport, &error);
 				Err(error)
@@ -106,7 +163,8 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	}
 
 	/// The relay's answer to the hello: the mailbox, whether the replica is an owner device,
-	/// and the logs that it may use.
+	/// the logs that it may use, and those in which the mailbox takes what it sends; with those
+	/// that [`MailboxSession::set_log`] added since.
 	#[must_use]
 	pub const fn welcome(&self) -> &Welcome {
 		&self.welcome
@@ -120,7 +178,10 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	/// connection.
 	pub fn state(&mut self) -> Result<MailboxState, SyncError> {
 		match self.ask(&Request::State)? {
-			Answer::State(state) => Ok(*state),
+			Answer::State(state) => {
+				self.takes_nothing = state.storage.is_none() || state.ended();
+				Ok(*state)
+			}
 			_ => self.broken(),
 		}
 	}
@@ -141,18 +202,53 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	) -> Result<(), SyncError> {
 		list.sort_unstable();
 		list.dedup();
-		self.done(&Request::SetLog(log, first, list))
+		self.done(&Request::SetLog(log, first, list))?;
+		if let Err(at) = self.welcome.logs.binary_search(&log) {
+			self.welcome.logs.insert(at, log);
+			if !self.takes_nothing
+				&& let Err(at) = self.welcome.takes.binary_search(&log)
+			{
+				self.welcome.takes.insert(at, log);
+			}
+		}
+		Ok(())
 	}
 
-	/// `[22]`, as an owner device: sets the owner devices, 1 to 64 key IDs, which it sorts.
+	/// `[22]`, as an owner device, or one that a younger one removed: sets the owner devices, 1
+	/// to 64 key IDs, the oldest first. Those new to the set become owner devices in this
+	/// order, as does the replica itself where it is named after one new or younger; the others
+	/// keep their ages ([`OwnerDevices::set`](super::OwnerDevices::set)). A key named twice
+	/// counts where it is first.
 	///
 	/// # Errors
 	///
 	/// As [`MailboxSession::set_log`].
 	pub fn set_owners(&mut self, mut owners: Vec<KeyId>) -> Result<(), SyncError> {
-		owners.sort_unstable();
-		owners.dedup();
+		let mut seen = BTreeSet::new();
+		owners.retain(|key| seen.insert(*key));
 		self.done(&Request::SetOwners(owners))
+	}
+
+	/// `[30]`, as an owner device: sets the mailbox's recovery file, whose keys it sorts, or
+	/// takes it away.
+	///
+	/// # Errors
+	///
+	/// As [`MailboxSession::set_log`]; also if there are too many keys, or none, or the file is
+	/// too large, which the relay would take as a break of the protocol.
+	pub fn set_recovery(&mut self, copy: Option<RecoveryCopy>) -> Result<(), SyncError> {
+		let copy = copy.map(|mut copy| {
+			copy.keys.sort_unstable();
+			copy.keys.dedup();
+			copy
+		});
+		if copy.as_ref().is_some_and(|copy| {
+			!(1..=super::MOST_RECOVERY_KEYS).contains(&copy.keys.len())
+				|| copy.file.len() > super::MOST_RECOVERY_FILE
+		}) {
+			return Err(SyncError::protocol("a recovery file out of bounds"));
+		}
+		self.done(&Request::SetRecovery(copy))
 	}
 
 	/// `[23]`, as a replica that may use `log`: adds `key` to its access list until an owner
@@ -250,7 +346,11 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	/// their blobs: it offers those that the mailbox asked for and that `holder` holds, each a
 	/// kept file if `keeps` says so of its log, sealed hash and size, and reads those that
 	/// `holder` keeps and lacks ([`Holder::wanted_blobs`], with [`Peer::Mailbox`]). Of `logs`,
-	/// the relay syncs those that the replica may use. The connection then ends.
+	/// the relay syncs those that the replica may use. In those in which the mailbox takes
+	/// nothing that the replica sends, as the answer to its hello says, it only takes: it sends
+	/// no item, and as the mailbox asks for no blob there, offers none
+	/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
+	/// The connection then ends.
 	///
 	/// # Errors
 	///
@@ -263,13 +363,18 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		logs: Vec<SpaceId>,
 		keeps: &mut Keeps<'_>,
 	) -> Result<MailboxSynced, SyncError> {
-		self.sync_in(holder, logs, keeps, Mode::Mailbox)
+		let takes: BTreeSet<SpaceId> = self.welcome.takes.iter().copied().collect();
+		self.sync_in(holder, logs, keeps, |log| {
+			if takes.contains(&log) {
+				Mode::Mailbox
+			} else {
+				Mode::Taking
+			}
+		})
 	}
 
-	/// Syncs `logs` with a mailbox whose plan ended, which takes nothing, as
-	/// [`MailboxSession::sync`] does, but sends it no item; and as it asks for no blob, the
-	/// replica offers none. It reads what it lacks
-	/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
+	/// Only takes from `logs`, as [`MailboxSession::sync`] does where the mailbox takes
+	/// nothing: for a replica that brings its library back from the mailbox.
 	///
 	/// # Errors
 	///
@@ -280,7 +385,7 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		logs: Vec<SpaceId>,
 		keeps: &mut Keeps<'_>,
 	) -> Result<MailboxSynced, SyncError> {
-		self.sync_in(holder, logs, keeps, Mode::Taking)
+		self.sync_in(holder, logs, keeps, |_| Mode::Taking)
 	}
 
 	fn sync_in<H: Holder>(
@@ -288,7 +393,7 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		holder: &mut H,
 		mut logs: Vec<SpaceId>,
 		keeps: &mut Keeps<'_>,
-		mode: Mode,
+		mode: impl Fn(SpaceId) -> Mode,
 	) -> Result<MailboxSynced, SyncError> {
 		let mailbox = self.welcome.mailbox;
 		let transport = self.transport;
@@ -382,6 +487,42 @@ pub fn present_guest(transport: &mut impl Transport, pass: &[u8; 16]) -> Result<
 			_ => Err(SyncError::protocol(
 				"expected until when the relay forwards",
 			)),
+		}
+	})();
+	if let Err(error) = &result {
+		end(transport, error);
+	}
+	result
+}
+
+/// Asks the relay at the other end of `transport` for the mailboxes that the recovery code whose
+/// signing key is `recovery` opens, with their recovery files, the one opened last first
+/// ([Mailboxes, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-recovery-through-a-mailbox)).
+/// The connection then ends. What a file holds is for [the replica to
+/// check](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/identity.md#11-recovery-codes).
+///
+/// # Errors
+///
+/// Returns an error if the connection fails, the relay breaks the protocol, or ends the
+/// connection, as with `[0, 2]` if no mailbox keeps the recovery key ([`SyncError::Ended`]).
+pub fn find_mailboxes(
+	transport: &mut impl Transport,
+	recovery: &SigningKey,
+) -> Result<Vec<FoundMailbox>, SyncError> {
+	let result = (|| {
+		let signed = hello_message(
+			&transport.binding(),
+			&transport.own_endpoint(),
+			&transport.peer_endpoint(),
+		);
+		Hello::Find(
+			Box::new(recovery.short_key()),
+			recovery.sign_ed25519(RECOVERY_HELLO, &signed),
+		)
+		.send(transport)?;
+		match HelloAnswer::receive(transport)? {
+			HelloAnswer::Found(found) => Ok(found),
+			_ => Err(SyncError::protocol("expected the mailboxes found")),
 		}
 	})();
 	if let Err(error) = &result {

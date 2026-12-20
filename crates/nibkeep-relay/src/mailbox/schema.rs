@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 2;
+pub(super) const VERSION: i64 = 3;
 
 /// The tables, as one script.
 const TABLES: &str = "
@@ -14,11 +14,15 @@ const TABLES: &str = "
 -- its plan ended.
 CREATE TABLE mailboxes (
 	mailbox BLOB PRIMARY KEY,
-	-- The plan, as the latest token or the operator set it: the storage limit, whether the
-	-- relay forwards for the mailbox's replicas, and when it ends, NULL for never.
-	storage INTEGER NOT NULL,
+	-- The plan, as the latest token or the operator set it: the storage limit, NULL for a
+	-- mailbox that keeps nothing, whether the relay forwards for the mailbox's replicas, and
+	-- when it ends, NULL for never.
+	storage INTEGER,
 	forwards INTEGER NOT NULL,
 	ends INTEGER,
+	-- Since when the plan keeps nothing, while the mailbox holds what came under the plan
+	-- before it.
+	stopped INTEGER,
 	-- The key that signs the plan's tokens, and the serial of the latest.
 	issuer BLOB NOT NULL,
 	serial INTEGER NOT NULL,
@@ -34,15 +38,25 @@ CREATE TABLE mailboxes (
 	next_order INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
 CREATE INDEX mailboxes_ends ON mailboxes (ends) WHERE ends IS NOT NULL;
+CREATE INDEX mailboxes_stopped ON mailboxes (stopped) WHERE stopped IS NOT NULL;
 -- The mailboxes that an order closed, or that the relay destroyed once their plans ended,
 -- which no token opens again.
 CREATE TABLE closed (mailbox BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 -- The keys whose tokens the relay takes besides those of its own endpoint key, as its
 -- operator lists them.
 CREATE TABLE issuers (key BLOB PRIMARY KEY, added INTEGER NOT NULL) WITHOUT ROWID;
--- The owner devices: since when each is one, and when it leaves, once a set no longer
--- names it; NULL while one names it.
-CREATE TABLE owners (mailbox BLOB, key BLOB, since INTEGER NOT NULL, leaves INTEGER, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
+-- The owner devices, the oldest of the lowest rank. One that another removed is kept until
+-- `until`, with the key that removed it and whether it was older than that one; these are
+-- NULL while it stands.
+CREATE TABLE owners (
+	mailbox BLOB,
+	key BLOB,
+	rank INTEGER NOT NULL,
+	until INTEGER,
+	by BLOB,
+	older INTEGER,
+	PRIMARY KEY (mailbox, key)
+) WITHOUT ROWID;
 CREATE INDEX owners_key ON owners (key);
 CREATE TABLE logs (
 	id INTEGER PRIMARY KEY,
@@ -51,12 +65,33 @@ CREATE TABLE logs (
 	first BLOB NOT NULL,
 	UNIQUE (mailbox, log)
 );
--- Each log's access list, as `owners` keeps the owner devices.
-CREATE TABLE listed (log INTEGER, key BLOB, since INTEGER NOT NULL, leaves INTEGER, PRIMARY KEY (log, key)) WITHOUT ROWID;
+-- Each log's access list: since when each key is on it, and for one removed from it, until
+-- when it is kept and the key that removed it, as `owners` keeps them.
+CREATE TABLE listed (
+	log INTEGER,
+	key BLOB,
+	since INTEGER NOT NULL,
+	until INTEGER,
+	by BLOB,
+	PRIMARY KEY (log, key)
+) WITHOUT ROWID;
 CREATE INDEX listed_key ON listed (key);
 -- The key that each listed replica, `by`, added to a log's list.
 CREATE TABLE added (log INTEGER, by BLOB, key BLOB NOT NULL, PRIMARY KEY (log, by)) WITHOUT ROWID;
 CREATE INDEX added_key ON added (key);
+
+-- The recovery file that a mailbox keeps, the owner device that gave it, and the recovery
+-- keys that open it; and the devices that a recovery key made owner devices, for 30 days.
+CREATE TABLE recovery (mailbox BLOB PRIMARY KEY, file BLOB NOT NULL, by BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE recovery_keys (mailbox BLOB, key BLOB, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
+CREATE INDEX recovery_keys_key ON recovery_keys (key);
+CREATE TABLE recovery_joins (
+	mailbox BLOB,
+	key BLOB,
+	recovery BLOB NOT NULL,
+	at INTEGER NOT NULL,
+	PRIMARY KEY (mailbox, key)
+) WITHOUT ROWID;
 
 -- Each log's changes, as its header log keeps them.
 CREATE TABLE accepted (
@@ -151,8 +186,8 @@ CREATE TABLE hidden (
 ) WITHOUT ROWID;
 CREATE INDEX hidden_order ON hidden (mailbox, number);
 
--- The guest passes until they expire, presented or not.
-CREATE TABLE passes (pass BLOB PRIMARY KEY, mailbox BLOB NOT NULL, until INTEGER NOT NULL, presented INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+-- The guest passes until they expire, presented or not, with the key that asked for each.
+CREATE TABLE passes (pass BLOB PRIMARY KEY, mailbox BLOB NOT NULL, by BLOB NOT NULL, until INTEGER NOT NULL, presented INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE INDEX passes_mailbox ON passes (mailbox, until);
 -- The endpoints that presented a pass, until when the relay forwards for them.
 CREATE TABLE guests (endpoint BLOB PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID;

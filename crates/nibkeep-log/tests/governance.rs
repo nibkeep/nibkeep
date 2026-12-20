@@ -493,6 +493,14 @@ fn a_replica_was_added_before_those_listed_after_it() {
 	assert!(!added_before(&phone, &first));
 	// None was added before itself.
 	assert!(!added_before(&phone, &phone));
+	// One that nobody listed goes last.
+	let stranger = nibkeep_crypto::KeyId::from_bytes([0; 32]);
+	let mut keys = vec![stranger, tablet.id(), first.id(), phone.id()];
+	space.devices[1]
+		.log
+		.sort_by_added(&mut keys, &space.keys)
+		.expect("reads");
+	assert_eq!(keys, [first.id(), phone.id(), tablet.id(), stranger]);
 }
 
 #[test]

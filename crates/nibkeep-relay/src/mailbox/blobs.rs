@@ -15,7 +15,7 @@ use super::headers::bytes;
 use super::store::count_upload;
 use super::{
 	DAY, Hide, MailboxError, MailboxStore, PART_LIFETIME, TEMPORARY, Work, add_used, hidden,
-	hidden_all, space_id,
+	hidden_all, keys, space_id,
 };
 
 /// A blob that one connection writes, or the mover moves: no other writes it until this is
@@ -124,8 +124,9 @@ fn over_by(db: &Connection, mailbox: &[u8], bytes: u64) -> rusqlite::Result<(u64
 	if bytes == 0 {
 		return Ok((0, Vec::new()));
 	}
+	// A mailbox that keeps nothing has no room.
 	let (storage, used): (u64, u64) = db
-		.prepare_cached("SELECT storage, used FROM mailboxes WHERE mailbox = ?1")?
+		.prepare_cached("SELECT IFNULL(storage, 0), used FROM mailboxes WHERE mailbox = ?1")?
 		.query_row([mailbox], |row| Ok((row.get(0)?, row.get(1)?)))?;
 	let over = used.saturating_add(bytes).saturating_sub(storage);
 	if over == 0 {
@@ -318,7 +319,9 @@ pub(super) fn takes(
 		let Some(row) = super::log_row(db, mailbox, log)? else {
 			return Ok(vec![None; offers.len()]);
 		};
-		if hidden_all(db, mailbox, log)? || super::plans::ended(db, mailbox, now)? {
+		if hidden_all(db, mailbox, log)?
+			|| !keys::takes_from(db, mailbox, row.id, caller.key.id(), now)?
+		{
 			return Ok(vec![None; offers.len()]);
 		}
 		let payer = super::store::payer(db, mailbox, caller.key.id())?;
@@ -391,13 +394,17 @@ impl Transfer<'_> {
 			&& !hidden(db, self.mailbox(), self.log, Hide::Blob, &self.key)?)
 	}
 
+	/// Whether the mailbox still takes the blob from the replica: as [`Self::counted`], and
+	/// its plan and the replica's key let it.
+	fn taken(&self, db: &Connection, now: u64) -> rusqlite::Result<bool> {
+		Ok(self.counted(db)?
+			&& keys::takes_from(db, self.mailbox(), self.row, self.caller.key.id(), now)?)
+	}
+
 	/// Begins: the part must end where the replica begins, so that no transfer cuts what
 	/// another wrote, nor gives the blob a size or a label.
 	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
-		if !self.counted(db)?
-			|| super::plans::ended(db, self.mailbox(), now)?
-			|| (!self.offer.kept && gone(db, self.row, &self.key)?)
-		{
+		if !self.taken(db, now)? || (!self.offer.kept && gone(db, self.row, &self.key)?) {
 			return Ok(Some(Step::Stop(false)));
 		}
 		match self::row(db, self.row, &self.key)? {
@@ -445,8 +452,9 @@ impl Transfer<'_> {
 				);
 				return Ok(Step::Stop(false));
 			}
-			// Room is made only for bytes that came, and count.
-			if !self.counted(db)? || !room_for(self.store, db, work, &mailbox, count)? {
+			// Room is made only for bytes that came, and count. A key removed meanwhile, or a
+			// plan that ended, stops the blob at its part.
+			if !self.taken(db, now)? || !room_for(self.store, db, work, &mailbox, count)? {
 				return Ok(Step::CutBack);
 			}
 			add_used(db, &mailbox, i64::try_from(count).unwrap_or(i64::MAX))?;

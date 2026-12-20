@@ -11,9 +11,10 @@ use nibkeep_log::{
 };
 
 use super::{
-	Access, AddedKey, Caller, Decided, GuestPass, LogState, MOST_LOGS, MOST_OBJECTIONS,
-	MOST_ORDERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, OrderState,
-	PASS_LIFETIME, Plan, Refusal, Token,
+	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, JOIN_LIFETIME, Leaving,
+	LeavingOwner, LogState, MOST_JOINS, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_PASSES,
+	MailboxOffer, MailboxState, Mailboxes, Order, OrderState, OwnerDevices, PASS_LIFETIME, Plan,
+	RecoveryCopy, RecoveryJoin, RecoveryState, Refusal, Token,
 };
 use crate::{BlobBytes, Holding, item_id};
 
@@ -24,8 +25,8 @@ const DAY: u64 = 86_400_000;
 /// says, with the labels of blobs, the first wrapped key of each uploader, and the storage
 /// and upload limits, but check no change's header, destroy nothing once the wait time ends,
 /// and reset no upload count at midnight. An order hides what it names but for a purge's,
-/// and a log that an order removes, or all, for one that closes the mailbox. A key taken off
-/// the owner devices or a list leaves at once, and a shorter wait time holds at once.
+/// and a log that an order removes, or all, for one that closes the mailbox. A shorter wait
+/// time holds at once, and any number of keys removed from a list may read.
 /// Clones share the mailboxes, so that a test reads what a connection did.
 #[derive(Clone, Default)]
 pub struct MemoryMailboxes {
@@ -53,8 +54,8 @@ struct Inner {
 	mailboxes: BTreeMap<MailboxId, Mailbox>,
 	/// The replica that opened each mailbox with its token.
 	opened: BTreeMap<MailboxId, KeyId>,
-	/// The guest passes until they expire, and whether each was presented.
-	passes: BTreeMap<[u8; 16], (MailboxId, u64, bool)>,
+	/// The guest passes until they expire.
+	passes: BTreeMap<[u8; 16], Pass>,
 	forwarded: BTreeMap<[u8; 32], u64>,
 	endpoints: BTreeMap<KeyId, [u8; 32]>,
 	drawn: u64,
@@ -64,12 +65,26 @@ struct Inner {
 	issuers: BTreeSet<[u8; 32]>,
 }
 
+struct Pass {
+	mailbox: MailboxId,
+	/// The replica that asked for it.
+	by: KeyId,
+	until: u64,
+	presented: bool,
+}
+
 struct Mailbox {
 	plan: Plan,
+	/// Since when the plan keeps nothing, where one before it did.
+	stopped: Option<u64>,
 	/// The issuer and serial of the token that set the plan.
 	issuer: [u8; 32],
 	serial: u64,
-	owners: BTreeSet<KeyId>,
+	owners: OwnerDevices,
+	opened: u64,
+	recovery: Option<(RecoveryCopy, KeyId)>,
+	/// The replicas that a recovery key made owner devices, the newest first.
+	joins: Vec<RecoveryJoin>,
 	wait: u32,
 	logs: BTreeMap<SpaceId, Log>,
 	orders: BTreeMap<u64, Ordered>,
@@ -88,6 +103,8 @@ struct Ordered {
 struct Log {
 	first: ChangeId,
 	list: BTreeSet<KeyId>,
+	/// The keys removed from the list, until when they may read, and by which.
+	removed: BTreeMap<KeyId, (u64, KeyId)>,
 	/// The key that each listed replica added, by that replica.
 	added: BTreeMap<KeyId, KeyId>,
 	changes: BTreeMap<ChangeId, Stored>,
@@ -119,11 +136,42 @@ impl Inner {
 			.ok_or_else(|| MemoryError("no such mailbox".to_owned()))
 	}
 
-	/// Destroys the mailboxes whose plans ended once the relay's wait time has passed since.
-	fn destroy_ended(&mut self) {
-		let gone = self.now.saturating_sub(u64::from(self.wait) * DAY);
+	/// Takes away the passes that nobody presented of keys that stand in `mailbox` no more.
+	fn drop_passes(&mut self, mailbox: MailboxId) {
+		let Some(held) = self.mailboxes.get(&mailbox) else {
+			return;
+		};
+		self.passes.retain(|_, pass| {
+			pass.mailbox != mailbox
+				|| pass.presented
+				|| held.owners.stands(&pass.by)
+				|| held.logs.values().any(|log| log.lists(&pass.by))
+		});
+	}
+
+	/// Does what time brings: destroys the mailboxes whose plans ended, and what those hold
+	/// whose plans keep nothing, once the relay's wait time has passed since; and forgets the
+	/// keys removed whose time came, and the joins.
+	fn pass_time(&mut self) {
+		let now = self.now;
+		let gone = now.saturating_sub(u64::from(self.wait) * DAY);
 		self.mailboxes
 			.retain(|_, mailbox| mailbox.plan.ends.is_none_or(|ends| ends > gone));
+		for mailbox in self.mailboxes.values_mut() {
+			if mailbox.stopped.is_some_and(|stopped| stopped <= gone) {
+				mailbox.stopped = None;
+				mailbox.recovery = None;
+				for log in mailbox.logs.values_mut() {
+					log.empty();
+				}
+			}
+			mailbox.owners.forget(now);
+			for log in mailbox.logs.values_mut() {
+				log.removed.retain(|_, (until, _)| *until > now);
+			}
+			mailbox.drop_added();
+			mailbox.joins.retain(|join| join.at + JOIN_LIFETIME > now);
+		}
 	}
 
 	fn log(&mut self, caller: &Caller, log: SpaceId) -> Result<&mut Log, MemoryError> {
@@ -134,7 +182,64 @@ impl Inner {
 	}
 }
 
+impl Log {
+	/// A log that holds nothing yet.
+	const fn new(first: ChangeId, list: BTreeSet<KeyId>) -> Self {
+		Self {
+			first,
+			list,
+			removed: BTreeMap::new(),
+			added: BTreeMap::new(),
+			changes: BTreeMap::new(),
+			record_keys: BTreeMap::new(),
+			blob_keys: BTreeMap::new(),
+			pages: BTreeMap::new(),
+			blobs: BTreeMap::new(),
+			parts: BTreeMap::new(),
+		}
+	}
+
+	/// Destroys what it holds, and leaves who may use it.
+	fn empty(&mut self) {
+		self.changes.clear();
+		self.record_keys.clear();
+		self.blob_keys.clear();
+		self.pages.clear();
+		self.blobs.clear();
+		self.parts.clear();
+	}
+
+	/// Whether a key stands on its list, or was added to it.
+	fn lists(&self, key: &KeyId) -> bool {
+		self.list.contains(key) || self.added.values().any(|added| added == key)
+	}
+}
+
 impl Mailbox {
+	/// The wait time from `now` on, until when a key removed now may read.
+	fn until(&self, now: u64) -> u64 {
+		now + u64::from(self.wait) * DAY
+	}
+
+	/// Takes away the keys that keys which stand no longer added, but in logs whose lists
+	/// name those.
+	fn drop_added(&mut self) {
+		for log in self.logs.values_mut() {
+			let Log { list, added, .. } = log;
+			added.retain(|by, _| self.owners.stands(by) || list.contains(by));
+		}
+	}
+
+	/// Takes a plan, and notes since when it keeps nothing.
+	fn set_plan(&mut self, plan: Plan, now: u64) {
+		if plan.storage.is_some() {
+			self.stopped = None;
+		} else if self.plan.storage.is_some() {
+			self.stopped = Some(now);
+		}
+		self.plan = plan;
+	}
+
 	/// Whether an order hides all that `log` holds: one that removes it, or closes the
 	/// mailbox.
 	fn hides(&self, log: SpaceId) -> bool {
@@ -196,7 +301,7 @@ impl Mailbox {
 	/// Makes room for `bytes`, deleting temporary files, the oldest first; whether they fit.
 	fn room_for(&mut self, bytes: u64, now: u64) -> bool {
 		loop {
-			if self.used().saturating_add(bytes) <= self.plan.storage {
+			if self.used().saturating_add(bytes) <= self.plan.storage.unwrap_or(0) {
 				return true;
 			}
 			let oldest = self
@@ -230,13 +335,13 @@ impl Mailbox {
 }
 
 /// Whether the mailbox holds a change's sealed payload and a wrapped key that its author or
-/// an owner device gave.
-fn complete(stored: &Stored, owners: &BTreeSet<KeyId>) -> bool {
+/// an owner device that stands gave.
+fn complete(stored: &Stored, owners: &OwnerDevices) -> bool {
 	stored.payload.is_some()
 		&& stored
 			.keys
 			.keys()
-			.any(|by| *by == stored.change.author() || owners.contains(by))
+			.any(|by| *by == stored.change.author() || owners.stands(by))
 }
 
 impl MemoryMailboxes {
@@ -267,13 +372,35 @@ impl MemoryMailboxes {
 			.is_none_or(|mailbox| mailbox.hides(log))
 	}
 
-	/// Whether the plan of the caller's mailbox has ended, so that it takes nothing.
-	fn ended(&self, caller: &Caller) -> bool {
+	/// Whether the mailbox takes nothing that the caller sends in a log: its plan ended or
+	/// keeps nothing, an order hides the log, or the caller's key does not stand there.
+	fn refuses(&self, caller: &Caller, log: SpaceId) -> bool {
 		let inner = self.lock();
-		inner
+		let key = caller.key.id();
+		inner.mailboxes.get(&caller.mailbox).is_none_or(|mailbox| {
+			!mailbox.plan.takes(inner.now)
+				|| mailbox.hides(log)
+				|| !(mailbox.owners.stands(&key)
+					|| mailbox.logs.get(&log).is_some_and(|held| held.lists(&key)))
+		})
+	}
+
+	/// Sets a mailbox's plan, as the relay's operator does.
+	pub fn set_plan(&self, mailbox: MailboxId, plan: Plan) {
+		let mut inner = self.lock();
+		let now = inner.now;
+		if let Some(held) = inner.mailboxes.get_mut(&mailbox) {
+			held.set_plan(plan, now);
+		}
+	}
+
+	/// The owner devices of a mailbox that stand, the oldest first.
+	#[must_use]
+	pub fn owners(&self, mailbox: MailboxId) -> Vec<KeyId> {
+		self.lock()
 			.mailboxes
-			.get(&caller.mailbox)
-			.is_none_or(|mailbox| mailbox.plan.ended(inner.now))
+			.get(&mailbox)
+			.map_or_default(|held| held.owners.standing().collect())
 	}
 
 	/// Lists `issuer` as a key whose tokens the relay takes, besides its own.
@@ -386,26 +513,37 @@ impl Mailboxes for MemoryMailboxes {
 	}
 
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MemoryError> {
-		self.lock().destroy_ended();
+		self.lock().pass_time();
 		let inner = self.lock();
 		let Some(mailbox) = inner.mailboxes.get(&caller.mailbox) else {
 			return Ok(None);
 		};
 		let key = caller.key.id();
-		let owner = mailbox.owners.contains(&key);
+		let owner = mailbox.owners.stands(&key);
+		let removed = mailbox.owners.removal(&key).is_some();
 		// A log that an order hides may still be used, to read the state and object.
-		let logs: Vec<SpaceId> = mailbox
-			.logs
-			.iter()
-			.filter(|(_, held)| {
-				owner || held.list.contains(&key) || held.added.values().any(|added| *added == key)
-			})
-			.map(|(log, _)| *log)
-			.collect();
-		if !owner && logs.is_empty() {
+		let logs_where = |may: &dyn Fn(&Log) -> bool| -> Vec<SpaceId> {
+			mailbox
+				.logs
+				.iter()
+				.filter(|(_, held)| may(held))
+				.map(|(log, _)| *log)
+				.collect()
+		};
+		let stands = logs_where(&|held| owner || held.lists(&key));
+		let logs = logs_where(&|held| {
+			owner || removed || held.lists(&key) || held.removed.contains_key(&key)
+		});
+		if !owner && !removed && logs.is_empty() {
 			return Ok(None);
 		}
-		Ok(Some(Access { owner, logs }))
+		Ok(Some(Access {
+			owner,
+			may_return: !owner && mailbox.owners.may_set(&key),
+			logs,
+			stands,
+			takes: mailbox.plan.takes(inner.now),
+		}))
 	}
 
 	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, MemoryError> {
@@ -424,14 +562,15 @@ impl Mailboxes for MemoryMailboxes {
 
 	fn open(&mut self, token: &Token, caller: &Caller) -> Result<bool, MemoryError> {
 		let mut inner = self.lock();
-		inner.destroy_ended();
+		inner.pass_time();
+		let now = inner.now;
 		let key = caller.key.id();
 		if let Some(mailbox) = inner.mailboxes.get_mut(&token.mailbox) {
-			if !mailbox.owners.contains(&key) || mailbox.issuer != token.issuer {
+			if !mailbox.owners.stands(&key) || mailbox.issuer != token.issuer {
 				return Ok(false);
 			}
 			if token.serial > mailbox.serial {
-				mailbox.plan = token.plan;
+				mailbox.set_plan(token.plan, now);
 				mailbox.serial = token.serial;
 			}
 			return Ok(true);
@@ -446,9 +585,13 @@ impl Mailboxes for MemoryMailboxes {
 			token.mailbox,
 			Mailbox {
 				plan: token.plan,
+				stopped: None,
 				issuer: token.issuer,
 				serial: token.serial,
-				owners: BTreeSet::from([key]),
+				owners: OwnerDevices::opened_by(key),
+				opened: now,
+				recovery: None,
+				joins: Vec::new(),
 				wait,
 				logs: BTreeMap::new(),
 				orders: BTreeMap::new(),
@@ -467,8 +610,8 @@ impl Mailboxes for MemoryMailboxes {
 		let mut inner = self.lock();
 		let now = inner.now;
 		match inner.passes.get_mut(pass) {
-			Some((_, until, presented)) if now <= *until && !*presented => {
-				*presented = true;
+			Some(held) if now <= held.until && !held.presented => {
+				held.presented = true;
 				let until = now + PASS_LIFETIME;
 				inner.forwarded.insert(*endpoint, until);
 				Ok(Some(until))
@@ -497,8 +640,15 @@ impl Mailboxes for MemoryMailboxes {
 					first: held.first,
 					list: held.list.iter().copied().collect(),
 					added,
-					// The memory's take keys off at once.
-					leaving: Vec::new(),
+					leaving: held
+						.removed
+						.iter()
+						.map(|(key, (until, by))| Leaving {
+							key: *key,
+							until: *until,
+							by: *by,
+						})
+						.collect(),
 				}
 			})
 			.collect();
@@ -514,6 +664,21 @@ impl Mailboxes for MemoryMailboxes {
 				objections: ordered.objections.iter().copied().collect(),
 			})
 			.collect();
+		let after_wait = |from: u64| from + u64::from(relay_wait) * DAY;
+		let mut leaving: Vec<LeavingOwner> = mailbox
+			.owners
+			.devices()
+			.iter()
+			.filter_map(|device| {
+				device.removed.map(|removal| LeavingOwner {
+					key: device.key,
+					until: removal.until,
+					by: removal.by,
+					older: removal.older,
+				})
+			})
+			.collect();
+		leaving.sort_unstable();
 		Ok(MailboxState {
 			storage: mailbox.plan.storage,
 			used: mailbox.used(),
@@ -524,17 +689,29 @@ impl Mailboxes for MemoryMailboxes {
 				.get(&caller.key.id())
 				.copied()
 				.unwrap_or_default(),
-			owners: mailbox.owners.iter().copied().collect(),
+			owners: mailbox.owners.standing().collect(),
 			logs,
 			orders,
-			leaving: Vec::new(),
+			leaving,
 			forwards: mailbox.plan.forwards,
 			ends: mailbox.plan.ends,
 			destroys: mailbox
 				.plan
 				.ends
 				.filter(|_| mailbox.plan.ended(now))
-				.map(|ends| ends + u64::from(relay_wait) * DAY),
+				.map(after_wait),
+			empties: mailbox
+				.stopped
+				.filter(|_| mailbox.used() > 0)
+				.map(after_wait),
+			recovery: Some(RecoveryState {
+				keys: mailbox
+					.recovery
+					.as_ref()
+					.map_or_default(|(copy, _)| copy.keys.clone()),
+				by: mailbox.recovery.as_ref().map(|(_, by)| *by),
+				joins: mailbox.joins.clone(),
+			}),
 		})
 	}
 
@@ -546,34 +723,30 @@ impl Mailboxes for MemoryMailboxes {
 		list: &[KeyId],
 	) -> Result<Decided<()>, MemoryError> {
 		let mut inner = self.lock();
+		let now = inner.now;
 		let mailbox = inner.mailbox(caller.mailbox)?;
+		let until = mailbox.until(now);
 		if let Some(held) = mailbox.logs.get_mut(&log) {
 			if held.first != first {
 				return Ok(Err(Refusal::Broken(
 					"another first change of a log".to_owned(),
 				)));
 			}
-			held.list = list.iter().copied().collect();
+			let before = std::mem::replace(&mut held.list, list.iter().copied().collect());
+			held.removed.retain(|key, _| !held.list.contains(key));
+			for key in before.difference(&held.list) {
+				held.removed.insert(*key, (until, caller.key.id()));
+			}
 			held.added.clear();
+			inner.drop_passes(caller.mailbox);
 			return Ok(Ok(()));
 		}
 		if mailbox.logs.len() >= MOST_LOGS {
 			return Ok(Err(Refusal::Broken("a log too many".to_owned())));
 		}
-		mailbox.logs.insert(
-			log,
-			Log {
-				first,
-				list: list.iter().copied().collect(),
-				added: BTreeMap::new(),
-				changes: BTreeMap::new(),
-				record_keys: BTreeMap::new(),
-				blob_keys: BTreeMap::new(),
-				pages: BTreeMap::new(),
-				blobs: BTreeMap::new(),
-				parts: BTreeMap::new(),
-			},
-		);
+		mailbox
+			.logs
+			.insert(log, Log::new(first, list.iter().copied().collect()));
 		Ok(Ok(()))
 	}
 
@@ -582,7 +755,82 @@ impl Mailboxes for MemoryMailboxes {
 		caller: &Caller,
 		owners: &[KeyId],
 	) -> Result<Decided<()>, MemoryError> {
-		self.lock().mailbox(caller.mailbox)?.owners = owners.iter().copied().collect();
+		let mut inner = self.lock();
+		let now = inner.now;
+		let id = caller.mailbox;
+		let mailbox = inner.mailbox(id)?;
+		let until = mailbox.until(now);
+		mailbox.owners.set(caller.key.id(), owners, until);
+		mailbox.drop_added();
+		inner.drop_passes(id);
+		Ok(Ok(()))
+	}
+
+	fn set_recovery(
+		&mut self,
+		caller: &Caller,
+		copy: Option<&RecoveryCopy>,
+	) -> Result<Decided<()>, MemoryError> {
+		self.lock().mailbox(caller.mailbox)?.recovery =
+			copy.map(|copy| (copy.clone(), caller.key.id()));
+		Ok(Ok(()))
+	}
+
+	fn find(&mut self, recovery: &KeyId) -> Result<Vec<FoundMailbox>, MemoryError> {
+		let mut inner = self.lock();
+		inner.pass_time();
+		let mut found: Vec<(u64, FoundMailbox)> = inner
+			.mailboxes
+			.iter()
+			.filter_map(|(id, mailbox)| {
+				let (copy, _) = mailbox.recovery.as_ref()?;
+				copy.keys.contains(recovery).then(|| {
+					(
+						mailbox.opened,
+						FoundMailbox {
+							mailbox: *id,
+							file: copy.file.clone(),
+						},
+					)
+				})
+			})
+			.collect();
+		found.sort_by_key(|(opened, _)| std::cmp::Reverse(*opened));
+		Ok(found.into_iter().map(|(_, found)| found).collect())
+	}
+
+	fn recover(&mut self, caller: &Caller, recovery: &KeyId) -> Result<Decided<()>, MemoryError> {
+		let mut inner = self.lock();
+		inner.pass_time();
+		let now = inner.now;
+		let Some(mailbox) = inner.mailboxes.get_mut(&caller.mailbox) else {
+			return Ok(Err(Refusal::NotAllowed));
+		};
+		if !mailbox
+			.recovery
+			.as_ref()
+			.is_some_and(|(copy, _)| copy.keys.contains(recovery))
+		{
+			return Ok(Err(Refusal::NotAllowed));
+		}
+		let key = caller.key.id();
+		if !mailbox.owners.recover(key) {
+			return Ok(Err(Refusal::Busy));
+		}
+		mailbox.joins.retain(|join| join.key != key);
+		mailbox.joins.insert(
+			0,
+			RecoveryJoin {
+				key,
+				recovery: *recovery,
+				at: now,
+			},
+		);
+		// The newest first, and those of one time by their keys, as a relay lists them.
+		mailbox
+			.joins
+			.sort_by_key(|join| (std::cmp::Reverse(join.at), join.key));
+		mailbox.joins.truncate(MOST_JOINS);
 		Ok(Ok(()))
 	}
 
@@ -594,7 +842,7 @@ impl Mailboxes for MemoryMailboxes {
 	) -> Result<Decided<()>, MemoryError> {
 		let mut inner = self.lock();
 		let by = caller.key.id();
-		let owner = inner.mailbox(caller.mailbox)?.owners.contains(&by);
+		let owner = inner.mailbox(caller.mailbox)?.owners.stands(&by);
 		let held = inner.log(caller, log)?;
 		// A key that another added adds none: so a log has one added key for each owner device
 		// and each key on its list at most.
@@ -602,6 +850,7 @@ impl Mailboxes for MemoryMailboxes {
 			return Ok(Err(Refusal::NotAllowed));
 		}
 		held.added.insert(by, key);
+		inner.drop_passes(caller.mailbox);
 		Ok(Ok(()))
 	}
 
@@ -721,7 +970,7 @@ impl Mailboxes for MemoryMailboxes {
 		let working = inner
 			.passes
 			.values()
-			.filter(|(mailbox, until, _)| *mailbox == caller.mailbox && now <= *until)
+			.filter(|pass| pass.mailbox == caller.mailbox && now <= pass.until)
 			.count();
 		if working >= MOST_PASSES {
 			return Ok(Err(Refusal::Busy));
@@ -731,7 +980,15 @@ impl Mailboxes for MemoryMailboxes {
 		let mut pass = [0; 16];
 		pass.copy_from_slice(&drawn.digest()[..16]);
 		let until = now + PASS_LIFETIME;
-		inner.passes.insert(pass, (caller.mailbox, until, false));
+		inner.passes.insert(
+			pass,
+			Pass {
+				mailbox: caller.mailbox,
+				by: caller.key.id(),
+				until,
+				presented: false,
+			},
+		);
 		Ok(Ok(GuestPass { pass, until }))
 	}
 
@@ -805,7 +1062,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		parcel: Parcel,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(false);
 		}
 		let mut inner = self.lock();
@@ -875,7 +1132,7 @@ impl Mailboxes for MemoryMailboxes {
 		statement: StatementId,
 		key: WrappedKey,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(false);
 		}
 		let id = item_id(&Holding::RecordKey {
@@ -897,7 +1154,7 @@ impl Mailboxes for MemoryMailboxes {
 		sealed: Hash,
 		key: WrappedBlobKey,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(false);
 		}
 		let id = item_id(&Holding::BlobKey {
@@ -918,7 +1175,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		page: Vec<u8>,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(false);
 		}
 		let Ok(read) = AccountPage::from_bytes(&page) else {
@@ -953,7 +1210,7 @@ impl Mailboxes for MemoryMailboxes {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(Vec::new());
 		}
 		let mut inner = self.lock();
@@ -1009,7 +1266,7 @@ impl Mailboxes for MemoryMailboxes {
 		log: SpaceId,
 		offers: &[MailboxOffer],
 	) -> Result<Vec<Option<u64>>, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(vec![None; offers.len()]);
 		}
 		let mut inner = self.lock();
@@ -1048,7 +1305,7 @@ impl Mailboxes for MemoryMailboxes {
 		offset: u64,
 		bytes: &mut dyn Read,
 	) -> Result<bool, MemoryError> {
-		if self.hidden(caller, log) || self.ended(caller) {
+		if self.refuses(caller, log) {
 			return Ok(false);
 		}
 		let mut inner = self.lock();
@@ -1116,7 +1373,7 @@ impl Mailboxes for MemoryMailboxes {
 }
 
 /// What a log holds, for reconciling.
-fn holdings(held: &Log, owners: &BTreeSet<KeyId>) -> Vec<Holding> {
+fn holdings(held: &Log, owners: &OwnerDevices) -> Vec<Holding> {
 	let mut holdings: Vec<Holding> = held
 		.changes
 		.iter()
@@ -1151,7 +1408,7 @@ fn holdings(held: &Log, owners: &BTreeSet<KeyId>) -> Vec<Holding> {
 }
 
 /// The item IDs of what a log holds, a change's both complete and not.
-fn holding_ids(held: &Log, owners: &BTreeSet<KeyId>) -> BTreeSet<[u8; 32]> {
+fn holding_ids(held: &Log, owners: &OwnerDevices) -> BTreeSet<[u8; 32]> {
 	let mut ids = BTreeSet::new();
 	for holding in holdings(held, owners) {
 		if let Holding::Change {

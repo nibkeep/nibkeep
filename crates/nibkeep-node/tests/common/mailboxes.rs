@@ -12,8 +12,8 @@ use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519SigningKey, KeyId};
 use nibkeep_log::{Change, Draft, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_node::mailbox::{
-	Access, Caller, Decided, GuestPass, MailboxLink, MailboxOffer, MailboxState, Mailboxes, Order,
-	OrderState, Plan, Refusal, Served, Token, respond_mailbox,
+	Access, Caller, Decided, FoundMailbox, GuestPass, MailboxLink, MailboxOffer, MailboxState,
+	Mailboxes, Order, OrderState, Plan, RecoveryCopy, Refusal, Served, Token, respond_mailbox,
 };
 use nibkeep_node::{Address, MailboxConnector, NodeError, SyncError};
 use nibkeep_relay::mailbox::{MailboxError, MailboxStore, Settings};
@@ -137,7 +137,7 @@ impl<M: Mailboxes + Clone + Send + 'static> MailboxConnector for InProcess<M> {
 	}
 }
 
-/// The ways in which a relay lies ([Mailboxes, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-what-a-relay-can-do)).
+/// The ways in which a relay lies ([Mailboxes, section 9](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#9-what-a-relay-can-do)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Lie {
 	/// It lists and sends no change.
@@ -334,7 +334,7 @@ impl Mailboxes for Lying {
 	fn state(&mut self, caller: &Caller, access: &Access) -> Result<MailboxState, LyingError> {
 		let mut state = self.store.state(caller, access)?;
 		if self.lying(Lie::FalseUse) {
-			state.used = state.storage.saturating_mul(3).max(1 << 40);
+			state.used = state.storage.unwrap_or(0).saturating_mul(3).max(1 << 40);
 			state.uploaded = u64::MAX;
 		}
 		if self.lying(Lie::MadeUpOrders) {
@@ -417,6 +417,22 @@ impl Mailboxes for Lying {
 
 	fn set_owners(&mut self, caller: &Caller, owners: &[KeyId]) -> Result<Decided<()>, LyingError> {
 		Ok(self.store.set_owners(caller, owners)?)
+	}
+
+	fn set_recovery(
+		&mut self,
+		caller: &Caller,
+		copy: Option<&RecoveryCopy>,
+	) -> Result<Decided<()>, LyingError> {
+		Ok(self.store.set_recovery(caller, copy)?)
+	}
+
+	fn find(&mut self, recovery: &KeyId) -> Result<Vec<FoundMailbox>, LyingError> {
+		Ok(self.store.find(recovery)?)
+	}
+
+	fn recover(&mut self, caller: &Caller, recovery: &KeyId) -> Result<Decided<()>, LyingError> {
+		Ok(self.store.recover(caller, recovery)?)
 	}
 
 	fn add_key(

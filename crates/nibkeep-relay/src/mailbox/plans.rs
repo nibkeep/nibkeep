@@ -10,7 +10,8 @@ use nibkeep_crypto::KeyId;
 use nibkeep_sync::mailbox::{Plan, Token};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use super::{DAY, MailboxError, MailboxStore, Shared, Work, mailbox_id, orders};
+use super::{DAY, MailboxError, MailboxStore, Shared, Work, keys, mailbox_id, orders};
+use nibkeep_sync::mailbox::OwnerDevices;
 
 /// How long the relay keeps a mailbox's use of each day: 92 days, a quarter of a year.
 pub const USAGE_DAYS: u64 = 92;
@@ -73,22 +74,31 @@ pub(super) fn plan(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<Option<P
 	.optional()
 }
 
-/// Whether a mailbox's plan ended at `now`, or the relay keeps no such mailbox: then it
-/// takes nothing.
-pub(super) fn ended(db: &Connection, mailbox: &[u8], now: u64) -> rusqlite::Result<bool> {
-	Ok(plan(db, mailbox)?.is_none_or(|row| row.plan.ended(now)))
+/// Whether a mailbox takes anything at `now`: the relay keeps it, and its plan keeps what
+/// comes and has not ended.
+pub(super) fn takes(db: &Connection, mailbox: &[u8], now: u64) -> rusqlite::Result<bool> {
+	Ok(plan(db, mailbox)?.is_some_and(|row| row.plan.takes(now)))
 }
 
-/// When the relay destroys a mailbox whose plan ended at `ends`: once its own wait time,
-/// `wait` days, has passed.
-pub(super) const fn destroys(ends: u64, wait: u32) -> u64 {
-	ends.saturating_add(wait as u64 * DAY)
+/// When the relay destroys a mailbox whose plan ended at `since`, or what one holds whose plan
+/// keeps nothing since then: once its own wait time, `wait` days, has passed.
+pub(super) const fn destroys(since: u64, wait: u32) -> u64 {
+	since.saturating_add(wait as u64 * DAY)
 }
 
-/// Sets a mailbox's plan, and the issuer and serial of its latest token.
-fn set(db: &Connection, mailbox: &[u8], plan: &Plan, serial: u64) -> rusqlite::Result<()> {
+/// Sets a mailbox's plan at `now`, and the serial of its latest token; and notes since when
+/// the plan keeps nothing, where the one before it kept what came.
+fn set(
+	db: &Connection,
+	mailbox: &[u8],
+	plan: &Plan,
+	serial: u64,
+	now: u64,
+) -> rusqlite::Result<()> {
 	db.prepare_cached(
-		"UPDATE mailboxes SET storage = ?2, forwards = ?3, ends = ?4, serial = ?5
+		"UPDATE mailboxes SET storage = ?2, forwards = ?3, ends = ?4, serial = ?5,
+			stopped = CASE WHEN ?2 IS NOT NULL THEN NULL WHEN storage IS NOT NULL THEN ?6
+				ELSE stopped END
 		WHERE mailbox = ?1",
 	)?
 	.execute(params![
@@ -96,9 +106,47 @@ fn set(db: &Connection, mailbox: &[u8], plan: &Plan, serial: u64) -> rusqlite::R
 		plan.storage,
 		plan.forwards,
 		plan.ends,
-		serial
+		serial,
+		now
 	])?;
 	Ok(())
+}
+
+/// When the relay destroys what a mailbox holds, as its plan keeps nothing: `None` for one
+/// whose plan keeps what comes, or that holds nothing.
+pub(super) fn empties(db: &Connection, mailbox: &[u8], wait: u32) -> rusqlite::Result<Option<u64>> {
+	let stopped: Option<u64> = db
+		.prepare_cached("SELECT stopped FROM mailboxes WHERE mailbox = ?1 AND used > 0")?
+		.query_row([mailbox], |row| row.get(0))
+		.optional()?
+		.flatten();
+	Ok(stopped.map(|stopped| destroys(stopped, wait)))
+}
+
+/// Destroys what a mailbox holds whose plan keeps nothing since at least the relay's wait
+/// time, `wait` days, before `now`, and leaves its logs and their access lists; `false` if a
+/// later plan keeps it.
+pub(super) fn empty(
+	store: &MailboxStore,
+	db: &Connection,
+	work: &mut Work,
+	mailbox: &[u8],
+	(wait, now): (u32, u64),
+) -> Result<bool, MailboxError> {
+	let stopped: Option<u64> = db
+		.prepare_cached("SELECT stopped FROM mailboxes WHERE mailbox = ?1")?
+		.query_row([mailbox], |row| row.get(0))
+		.optional()?
+		.flatten();
+	if stopped.is_none_or(|stopped| destroys(stopped, wait) > now) {
+		return Ok(false);
+	}
+	orders::empty_logs(store, db, work, mailbox)?;
+	super::recovery::set(db, mailbox, KeyId::from_bytes([0; 32]), None)?;
+	db.prepare_cached("UPDATE mailboxes SET stopped = NULL WHERE mailbox = ?1")?
+		.execute([mailbox])?;
+	super::recount(db, mailbox)?;
+	Ok(true)
 }
 
 /// Opens a mailbox with `token` for the replica of `key`, or renews its plan, as
@@ -113,11 +161,11 @@ pub(super) fn open(db: &Connection, token: &Token, key: KeyId, now: u64) -> rusq
 	}
 	if let Some(row) = plan(db, mailbox)? {
 		// For an owner device, a token of the plan's issuer: a later one renews it.
-		if row.issuer != token.issuer || !super::owners(db, mailbox)?.contains(&key) {
+		if row.issuer != token.issuer || !keys::owners(db, mailbox)?.stands(&key) {
 			return Ok(false);
 		}
 		if token.serial > row.serial {
-			set(db, mailbox, &token.plan, token.serial)?;
+			set(db, mailbox, &token.plan, token.serial, now)?;
 		}
 		return Ok(true);
 	}
@@ -135,8 +183,7 @@ pub(super) fn open(db: &Connection, token: &Token, key: KeyId, now: u64) -> rusq
 		key.as_bytes(),
 		now
 	])?;
-	db.prepare_cached("INSERT INTO owners (mailbox, key, since) VALUES (?1, ?2, ?3)")?
-		.execute(params![mailbox, key.as_bytes(), now])?;
+	keys::keep_owners(db, mailbox, &OwnerDevices::opened_by(key))?;
 	Ok(true)
 }
 
@@ -265,23 +312,28 @@ impl MailboxStore {
 			if token.serial <= row.serial {
 				return Ok(Renewal::Current);
 			}
-			set(db, mailbox, &token.plan, token.serial)?;
+			set(db, mailbox, &token.plan, token.serial, now)?;
 			Ok(Renewal::Renewed)
 		})
 	}
 
 	/// Sets a mailbox's plan directly, as the operator may: its serial stays, so that a later
-	/// token of its issuer still renews it. `false` if the relay keeps no such mailbox.
+	/// token of its issuer still renews it. `false` if the relay keeps no such mailbox, or the
+	/// plan gives nothing.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the database cannot be written.
 	pub fn set_plan(&self, mailbox: MailboxId, plan: &Plan) -> Result<bool, MailboxError> {
+		if !plan.gives_something() {
+			return Ok(false);
+		}
+		let now = self.time();
 		self.write(|db, _| {
 			let Some(row) = self::plan(db, mailbox.as_bytes())? else {
 				return Ok(false);
 			};
-			set(db, mailbox.as_bytes(), plan, row.serial)?;
+			set(db, mailbox.as_bytes(), plan, row.serial, now)?;
 			Ok(true)
 		})
 	}

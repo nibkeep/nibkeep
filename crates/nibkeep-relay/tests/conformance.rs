@@ -5,8 +5,8 @@
 //! Where they differ by design: the memory's take changes without checking them and count
 //! depths from 0, so depths are not compared; they hide nothing for a purge and nothing that
 //! builds on a bad item, so the scenario names a bad key; they count use and uploads
-//! otherwise, so those are not compared; and they take keys off and shorten the wait time at
-//! once, so the scenario does neither.
+//! otherwise, so those are not compared; and they shorten the wait time at once, so the
+//! scenario does not.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -14,12 +14,13 @@ use std::io::Read as _;
 
 use nibkeep_base::cbor::{self, ToCbor as _, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
-use nibkeep_crypto::{Ed25519SigningKey, SigningKey};
+use nibkeep_crypto::{Ed25519SigningKey, KeyId, SigningKey};
 use nibkeep_log::{Change, Draft, Kind, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
-	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Plan, Token,
+	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Plan,
+	RecoveryCopy, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -143,9 +144,12 @@ where
 		owners,
 		logs,
 		orders,
+		leaving,
+		recovery,
+		empties,
 		..
 	} = mailboxes.state(caller, &access).expect("reads");
-	format!("{wait} {owners:?} {logs:?} {orders:?}")
+	format!("{wait} {owners:?} {logs:?} {orders:?} {leaving:?} {recovery:?} {empties:?}")
 }
 
 /// What each call answered, in order.
@@ -402,7 +406,7 @@ where
 	let [owner, listed_one, ..] = callers(f);
 	let ends = start() + 11 * DAY;
 	let plan = Plan {
-		storage: 1 << 30,
+		storage: Some(1 << 30),
 		forwards: true,
 		ends: Some(ends),
 	};
@@ -417,7 +421,7 @@ where
 		let access = mailboxes.access(caller).expect("reads").expect("may use");
 		let state = mailboxes.state(caller, &access).expect("reads");
 		format!(
-			"{} {} {:?} {:?}",
+			"{:?} {} {:?} {:?}",
 			state.storage, state.forwards, state.ends, state.destroys
 		)
 	};
@@ -464,6 +468,201 @@ where
 	let later = Token::sign_plan(&f.relay, f.mailbox, 3, Plan::lasting(1 << 30), ends + DAY);
 	note("renewed", format!("{:?}", mailboxes.open(&later, &owner)));
 	note("renewed state", plan_state(mailboxes, &listed_one));
+}
+
+/// Owner devices and listed replicas are removed, come back, and are forgotten.
+fn removing<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, added, outsider] = callers(f);
+	let from = start() + 12 * DAY;
+	at(from);
+	let set = |mailboxes: &mut M, by: &Caller, named: &[&SigningKey]| {
+		let named: Vec<_> = named.iter().map(|key| key.id()).collect();
+		format!("{:?}", mailboxes.set_owners(by, &named))
+	};
+	note("two", set(mailboxes, &owner, &[&f.owner, &f.outsider]));
+	let pass = mailboxes.guest_pass(&outsider).expect("asks").expect("one");
+	note(
+		"a key of the younger's",
+		format!("{:?}", mailboxes.add_key(&outsider, f.space, f.added.id())),
+	);
+	// Another key in its place takes away its passes that nobody presented.
+	let of_added = mailboxes.guest_pass(&added).expect("asks").expect("one");
+	let another = KeyId::from_bytes([77; 32]);
+	note(
+		"another key in its place",
+		format!("{:?}", mailboxes.add_key(&outsider, f.space, another)),
+	);
+	note(
+		"the pass of the key replaced",
+		format!("{:?}", mailboxes.present(&of_added.pass, &[7; 32])),
+	);
+	note(
+		"the first key again",
+		format!("{:?}", mailboxes.add_key(&outsider, f.space, f.added.id())),
+	);
+	note(
+		"the younger alone",
+		set(mailboxes, &outsider, &[&f.outsider]),
+	);
+	for (name, caller) in [("owner", &owner), ("younger", &outsider)] {
+		note(name, format!("{:?}", mailboxes.access(caller)));
+		note(name, state(mailboxes, caller));
+		note(name, format!("{:?}", listed(mailboxes, caller, f.space)));
+	}
+	note(
+		"removed",
+		format!(
+			"{:?}",
+			mailboxes.receive_change(&owner, f.space, f.root.clone())
+		),
+	);
+	note("the owner again", set(mailboxes, &owner, &[&f.owner]));
+	note(
+		"its pass",
+		format!("{:?}", mailboxes.present(&pass.pass, &[8; 32])),
+	);
+	note("its key", format!("{:?}", mailboxes.access(&added)));
+	for (name, caller) in [("owner", &owner), ("younger", &outsider)] {
+		note(name, format!("{:?}", mailboxes.access(caller)));
+		note(name, state(mailboxes, caller));
+	}
+	note(
+		"off the list",
+		format!(
+			"{:?}",
+			mailboxes.set_log(&owner, f.space, f.root.id(), &[f.added.id()])
+		),
+	);
+	note("listed", format!("{:?}", mailboxes.access(&listed_one)));
+	note("listed", state(mailboxes, &listed_one));
+	let late = Hash::of(b"late");
+	note(
+		"listed sends",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_key(&listed_one, f.space, late, f.blob_key.clone())
+		),
+	);
+	note(
+		"listed wants",
+		format!(
+			"{:?}",
+			mailboxes.wanted_blobs(&listed_one, f.space, &BTreeSet::new(), 10)
+		),
+	);
+	at(from + 30 * DAY);
+	note("forgotten", format!("{:?}", mailboxes.access(&outsider)));
+	note("forgotten", format!("{:?}", mailboxes.access(&listed_one)));
+	note("after", state(mailboxes, &owner));
+	note(
+		"on the list",
+		format!(
+			"{:?}",
+			mailboxes.set_log(&owner, f.space, f.root.id(), &[f.listed.id()])
+		),
+	);
+	at(from + 60 * DAY);
+	note("after", state(mailboxes, &owner));
+}
+
+/// A recovery file, and the devices that its code makes owner devices.
+fn recovering<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, _, _, new] = callers(f);
+	let from = start() + 80 * DAY;
+	at(from);
+	let code = f.added.id();
+	note("no file", format!("{:?}", mailboxes.find(&code)));
+	note("no file", format!("{:?}", mailboxes.recover(&new, &code)));
+	let copy = RecoveryCopy {
+		keys: vec![code],
+		file: b"file".to_vec(),
+	};
+	note(
+		"file",
+		format!("{:?}", mailboxes.set_recovery(&owner, Some(&copy))),
+	);
+	note("found", format!("{:?}", mailboxes.find(&code)));
+	note("not found", format!("{:?}", mailboxes.find(&f.listed.id())));
+	note("recover", format!("{:?}", mailboxes.recover(&new, &code)));
+	note("recover", state(mailboxes, &new));
+	at(from + DAY);
+	note("again", format!("{:?}", mailboxes.recover(&new, &code)));
+	note(
+		"removed",
+		format!("{:?}", mailboxes.set_owners(&owner, &[f.owner.id()])),
+	);
+	note("removed", state(mailboxes, &owner));
+	note("back", format!("{:?}", mailboxes.recover(&new, &code)));
+	note("back", state(mailboxes, &owner));
+	note(
+		"removed",
+		format!("{:?}", mailboxes.set_owners(&owner, &[f.owner.id()])),
+	);
+	note(
+		"no more",
+		format!("{:?}", mailboxes.set_recovery(&owner, None)),
+	);
+	note("no more", format!("{:?}", mailboxes.recover(&new, &code)));
+	at(from + 40 * DAY);
+	note("after", state(mailboxes, &owner));
+}
+
+/// A plan that keeps nothing: the mailbox gives what it holds for a while, and then nothing.
+fn forwarding<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let from = start() + 130 * DAY;
+	at(from);
+	// But the change that waits for a missing one: the relay let it go after 30 days.
+	let waiting = format!("change {} ", f.waiting.id());
+	let holds = |mailboxes: &mut M| {
+		let mut held = listed(mailboxes, &owner, f.space);
+		held.retain(|item| !item.starts_with(&waiting));
+		format!("{held:?}")
+	};
+	let mut renew = |mailboxes: &mut M, serial, plan| {
+		let token = Token::sign_plan(&f.relay, f.mailbox, serial, plan, from + 60 * DAY);
+		note("renew", format!("{:?}", mailboxes.open(&token, &owner)));
+	};
+	renew(mailboxes, 4, Plan::forwarding());
+	note("access", format!("{:?}", mailboxes.access(&listed_one)));
+	note("state", state(mailboxes, &listed_one));
+	note("holds", holds(mailboxes));
+	note(
+		"takes",
+		format!(
+			"{:?}",
+			mailboxes.receive_change(&owner, f.space, f.waiting.clone())
+		),
+	);
+	at(from + 30 * DAY);
+	note("emptied", format!("{:?}", mailboxes.access(&listed_one)));
+	note("emptied", state(mailboxes, &owner));
+	note("emptied", holds(mailboxes));
+	let token = Token::sign_plan(
+		&f.relay,
+		f.mailbox,
+		5,
+		Plan::lasting(1 << 30),
+		from + 60 * DAY,
+	);
+	note("renew", format!("{:?}", mailboxes.open(&token, &owner)));
+	note(
+		"takes again",
+		format!(
+			"{:?}",
+			mailboxes.receive_change(&owner, f.space, f.root.clone())
+		),
+	);
+	note("holds", holds(mailboxes));
 }
 
 /// Wait times, guest passes, and closing.
@@ -553,6 +752,9 @@ where
 	blob(mailboxes, f, &mut note);
 	ordering(mailboxes, at, f, &mut note);
 	ending(mailboxes, at, f, &mut note);
+	removing(mailboxes, at, f, &mut note);
+	recovering(mailboxes, at, f, &mut note);
+	forwarding(mailboxes, at, f, &mut note);
 	closing(mailboxes, f, &mut note);
 	said
 }
@@ -566,7 +768,16 @@ fn the_relays_mailboxes_answer_as_those_in_memory() {
 	let clock = TestClock::at(0);
 	let mut store =
 		mailboxes(&folder("mailbox conformance"), Settings::default(), &clock).expect("opens");
-	let answered = transcript(&mut store, &|now| clock.set(now), &fixture);
+	// What time brings, the memory does as it is asked, and the store as the relay ticks.
+	let ticking = store.clone();
+	let answered = transcript(
+		&mut store,
+		&|now| {
+			clock.set(now);
+			ticking.tick(now).expect("ticks");
+		},
+		&fixture,
+	);
 	for (expected, answered) in expected.iter().zip(&answered) {
 		assert_eq!(answered, expected);
 	}

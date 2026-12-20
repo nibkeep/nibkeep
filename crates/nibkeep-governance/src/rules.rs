@@ -795,6 +795,14 @@ impl Governance {
 		}
 	}
 
+	/// When `key` was added, as decides which of two keys that revoke each other stays: of two
+	/// keys, the smaller was added before the other, as [`Governance::added_before`] says.
+	/// `None` if no listing gave it a time.
+	#[must_use]
+	pub fn added(&self, key: &KeyBytes) -> Option<&(bool, (Timestamp, ChangeId))> {
+		self.added.get(key)
+	}
+
 	/// The counting changes that make a field secret for good, if any does.
 	#[must_use]
 	pub fn made_secret(&self, field: &FieldName) -> Option<&BTreeSet<ChangeId>> {

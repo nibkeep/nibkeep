@@ -4,17 +4,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
+use nibkeep_base::cbor::{self, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
-use nibkeep_crypto::{KeyId, ShortKey};
+use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
 
-use super::message::{Answer, Hello, HelloAnswer, Request};
-use super::{GuestPass, MailboxState, Order, Token, Welcome};
+use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
+use super::{
+	FoundMailbox, GuestPass, MOST_FOUND, MailboxState, Order, RecoveryCopy, Token, Welcome,
+};
 use crate::blob::answer_blobs;
 use crate::message::SyncMessage;
 use crate::session::{HELLO, answer_spaces, end, hello_message};
 use crate::side::{Offered, Side};
 use crate::{BlobBytes, Challenge, Counts, Holding, SpaceSynced, SyncError, Transport};
+
+/// The context of a recovery key's signature in a hello that looks for mailboxes.
+pub(crate) const RECOVERY_HELLO: &str = "nibkeep 2026-12 recovery hello";
+
+/// The context of a recovery key's signature in a hello that makes a replica an owner device.
+pub(crate) const RECOVERY_JOIN: &str = "nibkeep 2026-12 recovery join";
+
+/// What a recovery key signs to make the replica whose key's ID is `key` an owner device of
+/// `mailbox`: `[binding, own endpoint ID, relay's endpoint ID, key ID, mailbox]`.
+pub(crate) fn recovery_join_message(
+	binding: &[u8; 32],
+	own: &[u8; 32],
+	relay: &[u8; 32],
+	key: &KeyId,
+	mailbox: MailboxId,
+) -> Vec<u8> {
+	cbor::encode(&Value::Array(vec![
+		Value::Bytes(binding.to_vec()),
+		Value::Bytes(own.to_vec()),
+		Value::Bytes(relay.to_vec()),
+		key.to_cbor(),
+		mailbox.to_cbor(),
+	]))
+}
 
 /// The replica at the other end of a connection to a mailbox, once its hello checked: the
 /// mailbox that it names, its key, which its hello proved, and its endpoint, which the
@@ -32,11 +59,22 @@ pub struct Caller {
 /// How a replica may use a mailbox, now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Access {
-	/// Whether the ID of its key is an owner device's.
+	/// Whether the ID of its key is an owner device's that stands.
 	pub owner: bool,
-	/// The logs that it may use: every log for an owner device, and for another replica those
-	/// whose access list, or the keys added to it, name its key.
+	/// Whether it is an owner device that a younger one removed, so that it may set the owner
+	/// devices ([`OwnerDevices::may_set`](super::OwnerDevices::may_set)).
+	pub may_return: bool,
+	/// The logs that it may read, and on whose orders it may object: every log for an owner
+	/// device, also one removed; and for another replica those whose access list, or the keys
+	/// added to it, name its key, and those from whose list its key was removed.
 	pub logs: Vec<SpaceId>,
+	/// Those of `logs` where its key stands: all for an owner device, and for another replica
+	/// those whose access list, or the keys added to it, name its key.
+	pub stands: Vec<SpaceId>,
+	/// Whether the mailbox takes anything now, as its plan keeps what comes and has not ended.
+	/// The store takes what the replica sends in the logs where its key stands, while this
+	/// holds, and looks at both as each item comes.
+	pub takes: bool,
 }
 
 /// Why a mailbox does not do what a replica asked, which ends the connection.
@@ -75,6 +113,11 @@ pub enum Served {
 		/// The milliseconds since 1970 until which the relay forwards for it.
 		until: u64,
 	},
+	/// A new device looked for the mailboxes that a recovery code opens.
+	Found {
+		/// How many there were.
+		mailboxes: usize,
+	},
 	/// A replica used a mailbox.
 	Mailbox {
 		/// The replica.
@@ -101,7 +144,8 @@ pub trait Mailboxes {
 	fn now(&self) -> u64;
 
 	/// How `caller` may use its mailbox now; `None` if it may not: the relay does not keep the
-	/// mailbox, or `caller` is neither an owner device nor on an access list there. A log that
+	/// mailbox, or `caller` is neither an owner device nor on an access list there, nor removed
+	/// from either within the wait time. A log that
 	/// an order removes, or every log of a mailbox ordered closed, stays among `logs`, so that
 	/// `caller` reads its orders and objects; the store lists, sends and takes nothing of it.
 	/// Asked before each request.
@@ -190,7 +234,8 @@ pub trait Mailboxes {
 		list: &[KeyId],
 	) -> Result<Decided<()>, Self::Error>;
 
-	/// `[22]`, from an owner device: sets the owner devices, 1 to 64 key IDs, sorted.
+	/// `[22]`, from an owner device, or one that a younger one removed: sets the owner devices,
+	/// 1 to 64 key IDs, each once, as [`OwnerDevices::set`](super::OwnerDevices::set) says.
 	///
 	/// # Errors
 	///
@@ -201,10 +246,7 @@ pub trait Mailboxes {
 	/// `[23]`, from a replica that may use `log`: adds `key` to the log's access list until an
 	/// owner device next sets it, in place of the key that `caller` added there before. Only an
 	/// owner device or a replica that the list itself names may add one: a replica whose key
-	/// was added gets [`Refusal::NotAllowed`]. Where the log holds [`MOST_ADDED`] keys added
-	/// already, as while keys leave, one that added none there gets [`Refusal::Busy`].
-	///
-	/// [`MOST_ADDED`]: super::MOST_ADDED
+	/// was added gets [`Refusal::NotAllowed`].
 	///
 	/// # Errors
 	///
@@ -278,6 +320,36 @@ pub trait Mailboxes {
 	///
 	/// Returns an error if the store cannot be read or written.
 	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, Self::Error>;
+
+	/// `[30]`, from an owner device: keeps a recovery file, in place of the one before, or takes
+	/// it away.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn set_recovery(
+		&mut self,
+		caller: &Caller,
+		copy: Option<&RecoveryCopy>,
+	) -> Result<Decided<()>, Self::Error>;
+
+	/// The mailboxes whose recovery files are for the recovery key `recovery`, with the files,
+	/// the one opened last first; [`MOST_FOUND`](super::MOST_FOUND) are answered at most.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn find(&mut self, recovery: &KeyId) -> Result<Vec<FoundMailbox>, Self::Error>;
+
+	/// Makes `caller` an owner device of its mailbox, as
+	/// [`OwnerDevices::recover`](super::OwnerDevices::recover) does, and notes it, if the
+	/// mailbox's recovery file is for `recovery`, which the hello proved;
+	/// [`Refusal::NotAllowed`] if it is not, and [`Refusal::Busy`] if too many stand.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read or written.
+	fn recover(&mut self, caller: &Caller, recovery: &KeyId) -> Result<Decided<()>, Self::Error>;
 
 	/// What a log holds, for reconciling, as section 4 of the specification says: the changes
 	/// accepted or waiting, but none that an order hides, each complete if the mailbox holds
@@ -471,7 +543,7 @@ fn respond_with<T: Transport, M: Mailboxes>(
 	transport: &mut T,
 	mailboxes: &mut M,
 ) -> Result<Served, SyncError> {
-	let (caller, token) = match Hello::receive(transport)? {
+	let (caller, by) = match Hello::receive(transport)? {
 		Hello::Guest(pass) => {
 			let until = mailboxes
 				.present(&pass, &transport.peer_endpoint())
@@ -480,29 +552,47 @@ fn respond_with<T: Transport, M: Mailboxes>(
 			HelloAnswer::Until(until).send(transport)?;
 			return Ok(Served::Guest { until });
 		}
+		Hello::Find(recovery, signature) => {
+			let found = find(transport, mailboxes, &recovery, &signature)?;
+			let count = found.len();
+			HelloAnswer::Found(found).send(transport)?;
+			return Ok(Served::Found { mailboxes: count });
+		}
 		Hello::Mailbox(key, signature, mailbox) => {
-			(checked(transport, &key, &signature, mailbox)?, None)
+			(checked(transport, &key, &signature, mailbox)?, By::Key)
 		}
 		Hello::Open(key, signature, token) => (
 			checked(transport, &key, &signature, token.mailbox)?,
-			Some(token),
+			By::Token(token),
 		),
+		Hello::Recover(hello) => {
+			let caller = recovering(transport, &hello)?;
+			(caller, By::Recovery(hello.recovery.id()))
+		}
 	};
 	if !mailboxes.connect(&caller).map_err(SyncError::holder)? {
 		return Err(SyncError::Busy);
 	}
-	if let Some(token) = token {
-		let trusted = token.issuer == transport.own_endpoint()
-			|| mailboxes.trusts(&token.issuer).map_err(SyncError::holder)?;
-		let works = trusted
-			&& token.verify()
-			&& token.works_at(mailboxes.now())
-			&& mailboxes.open(&token, &caller).map_err(SyncError::holder)?;
-		if !works {
-			return Err(SyncError::NotAllowed(
-				"a token that does not work for the replica",
-			));
+	match by {
+		By::Key => {}
+		By::Token(token) => {
+			let trusted = token.issuer == transport.own_endpoint()
+				|| mailboxes.trusts(&token.issuer).map_err(SyncError::holder)?;
+			let works = trusted
+				&& token.verify()
+				&& token.works_at(mailboxes.now())
+				&& mailboxes.open(&token, &caller).map_err(SyncError::holder)?;
+			if !works {
+				return Err(SyncError::NotAllowed(
+					"a token that does not work for the replica",
+				));
+			}
 		}
+		By::Recovery(recovery) => decided(
+			mailboxes
+				.recover(&caller, &recovery)
+				.map_err(SyncError::holder)?,
+		)?,
 	}
 	let access = mailboxes
 		.welcome(&caller)
@@ -514,6 +604,11 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		mailbox: caller.mailbox,
 		owner: access.owner,
 		logs: sorted(access.logs),
+		takes: if access.takes {
+			sorted(access.stands)
+		} else {
+			Vec::new()
+		},
 	})
 	.send(transport)?;
 	loop {
@@ -543,11 +638,64 @@ fn respond_with<T: Transport, M: Mailboxes>(
 	}
 }
 
+/// The replica of a hello by a recovery code, once its own key and the code's have signed it.
+fn recovering(transport: &impl Transport, hello: &RecoveryHello) -> Result<Caller, SyncError> {
+	let caller = checked(transport, &hello.key, &hello.signature, hello.mailbox)?;
+	let signed = recovery_join_message(
+		&transport.binding(),
+		&transport.peer_endpoint(),
+		&transport.own_endpoint(),
+		&hello.key.id(),
+		hello.mailbox,
+	);
+	hello
+		.recovery
+		.verify(RECOVERY_JOIN, &signed, &hello.recovery_signature)
+		.map_err(|_| SyncError::NotAllowed("a recovery key whose signature does not check"))?;
+	Ok(caller)
+}
+
+/// By what a replica says hello to a mailbox.
+enum By {
+	/// Its key alone.
+	Key,
+	/// A token, which opens the mailbox or renews its plan.
+	Token(Box<Token>),
+	/// A recovery key, whose signature checked.
+	Recovery(KeyId),
+}
+
+/// The mailboxes that a recovery key opens, if its signature checks; the relay refuses one
+/// that opens none.
+fn find<T: Transport, M: Mailboxes>(
+	transport: &T,
+	mailboxes: &mut M,
+	recovery: &ShortKey,
+	signature: &Ed25519Signature,
+) -> Result<Vec<FoundMailbox>, SyncError> {
+	let signed = hello_message(
+		&transport.binding(),
+		&transport.peer_endpoint(),
+		&transport.own_endpoint(),
+	);
+	recovery
+		.verify(RECOVERY_HELLO, &signed, signature)
+		.map_err(|_| SyncError::NotAllowed("a recovery key whose signature does not check"))?;
+	let mut found = mailboxes.find(&recovery.id()).map_err(SyncError::holder)?;
+	found.truncate(MOST_FOUND);
+	if found.is_empty() {
+		return Err(SyncError::NotAllowed(
+			"a recovery key that opens no mailbox",
+		));
+	}
+	Ok(found)
+}
+
 /// The caller of a hello whose signature checks, as a sync's does; else the relay refuses it.
 fn checked(
 	transport: &impl Transport,
 	key: &ShortKey,
-	signature: &nibkeep_crypto::Ed25519Signature,
+	signature: &Ed25519Signature,
 	mailbox: MailboxId,
 ) -> Result<Caller, SyncError> {
 	let signed = hello_message(
@@ -584,7 +732,7 @@ fn answer<M: Mailboxes>(
 	Ok(match request {
 		Request::State => {
 			let state = mailboxes.state(caller, access).map_err(holder)?;
-			Answer::State(Box::new(seen(state, access)))
+			Answer::State(Box::new(seen(state, access, &caller.key.id())))
 		}
 		Request::SetLog(log, first, list) => {
 			owner()?;
@@ -596,12 +744,15 @@ fn answer<M: Mailboxes>(
 			Answer::Done(21)
 		}
 		Request::SetOwners(owners) => {
-			owner()?;
+			// Also one that a younger owner device removed, which takes itself back.
+			if !access.may_return {
+				owner()?;
+			}
 			decided(mailboxes.set_owners(caller, &owners).map_err(holder)?)?;
 			Answer::Done(22)
 		}
 		Request::AddKey(log, key) => {
-			if !access.logs.contains(&log) {
+			if !access.stands.contains(&log) {
 				return Err(SyncError::NotAllowed("a key added to a log not listed"));
 			}
 			decided(mailboxes.add_key(caller, log, key).map_err(holder)?)?;
@@ -636,7 +787,21 @@ fn answer<M: Mailboxes>(
 			decided(mailboxes.set_wait(caller, days).map_err(holder)?)?;
 			Answer::Done(28)
 		}
-		Request::GuestPass => Answer::Pass(decided(mailboxes.guest_pass(caller).map_err(holder)?)?),
+		Request::GuestPass => {
+			if !access.owner && access.stands.is_empty() {
+				return Err(SyncError::NotAllowed("a guest pass for a removed key"));
+			}
+			Answer::Pass(decided(mailboxes.guest_pass(caller).map_err(holder)?)?)
+		}
+		Request::SetRecovery(copy) => {
+			owner()?;
+			decided(
+				mailboxes
+					.set_recovery(caller, copy.as_ref())
+					.map_err(holder)?,
+			)?;
+			Answer::Done(30)
+		}
 		Request::Sync(_) | Request::End => {
 			unreachable!("the sync and the end are answered apart")
 		}
@@ -652,16 +817,16 @@ fn decided<T>(decided: Decided<T>) -> Result<T, SyncError> {
 	})
 }
 
-/// The state as a replica may see it: the owner devices for one of them, and the logs and
-/// orders on logs that it may use.
-fn seen(mut state: MailboxState, access: &Access) -> MailboxState {
+/// The state as the replica whose key's ID is `key` may see it: the owner devices, and what
+/// the mailbox keeps for a recovery, for one of them; its own removal for one removed; and the
+/// logs and orders on logs that it may use.
+fn seen(mut state: MailboxState, access: &Access, key: &KeyId) -> MailboxState {
 	let listed: BTreeSet<SpaceId> = access.logs.iter().copied().collect();
 	if !access.owner {
 		state.owners.clear();
-		state.leaving.clear();
+		state.leaving.retain(|leaving| leaving.key == *key);
+		state.recovery = None;
 	}
-	state.owners.sort_unstable();
-	state.owners.dedup();
 	state.leaving.sort_unstable();
 	state.leaving.dedup_by_key(|leaving| leaving.key);
 	state.logs.retain(|log| listed.contains(&log.log));

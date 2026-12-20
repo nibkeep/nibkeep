@@ -203,13 +203,37 @@ fn a_backup_or_an_export_needs_an_empty_folder() {
 	assert_eq!(std::fs::read_dir(&other).expect("reads").count(), 0);
 }
 
+/// A new device becomes an owner device of the world's mailbox by the recovery code given,
+/// which the mailbox then keeps.
+fn recovered_by_a_code(world: &mut World) -> nibkeep_crypto::KeyId {
+	let code = nibkeep_crypto::KeyId::from_bytes([8; 32]);
+	let copy = nibkeep_sync::mailbox::RecoveryCopy {
+		keys: vec![code],
+		file: b"file".to_vec(),
+	};
+	let owner = world.caller();
+	let mut new = owner;
+	new.key = world.rng.signing_key().short_key();
+	world
+		.store
+		.set_recovery(&owner, Some(&copy))
+		.expect("sets")
+		.expect("takes");
+	world
+		.store
+		.recover(&new, &code)
+		.expect("asks")
+		.expect("takes");
+	code
+}
+
 #[test]
 fn a_mailbox_moves_to_another_relay_with_its_rows_and_blobs() {
 	let mut world = World::new("transfer-a-mailbox-moves");
 	let [moved, in_folder, part] = world.fill();
 	// Its plan goes with it, and what it used stays the relay's.
 	let plan = Plan {
-		storage: 3 << 30,
+		storage: Some(3 << 30),
 		forwards: false,
 		ends: Some(world.clock.now() + 400 * 86_400_000),
 	};
@@ -220,6 +244,19 @@ fn a_mailbox_moves_to_another_relay_with_its_rows_and_blobs() {
 	);
 	let before = world.summary();
 	assert_eq!(before.plan, plan);
+	// So do its owner devices at their ages, the recovery file, and who used a code.
+	let code = recovered_by_a_code(&mut world);
+	let owner = world.caller();
+	let state = |store: &mut MailboxStore| {
+		let access = store.access(&owner).expect("reads").expect("may use");
+		let state = store.state(&owner, &access).expect("reads");
+		(state.owners, state.leaving, state.recovery, state.logs)
+	};
+	let kept = state(&mut world.store);
+	let before = MailboxSummary {
+		owners: 2,
+		..before
+	};
 	let export = folder("transfer-a-mailbox-moves-export");
 	let exported = world.store.export(world.mailbox, &export).expect("exports");
 	assert_eq!(
@@ -248,6 +285,8 @@ fn a_mailbox_moves_to_another_relay_with_its_rows_and_blobs() {
 	);
 	let caller = world.caller();
 	assert_eq!(summary(&other.store, &caller), before);
+	assert_eq!(state(&mut other.store), kept);
+	assert_eq!(other.store.find(&code).expect("looks").len(), 1);
 	assert_eq!(
 		other.store.usage(Some(world.mailbox), 0).expect("reads"),
 		[]
