@@ -12,7 +12,8 @@
 //!   and joining a space that someone shares ([`joining`]), with what of the firewall may
 //!   keep the other devices out when none is found ([`firewall`]);
 //! - the spaces on this device ([`holding`]), making a space ([`spaces`]), recovery codes
-//!   ([`recovery`]), and syncing from login ([`at_login`]);
+//!   ([`recovery`]), syncing from login ([`at_login`]), and syncing in the background, as a
+//!   phone's system starts it while the app is closed ([`background`]);
 //! - fetching a file that other devices hold, as it opens ([`fetching`]);
 //! - the person's devices, as an everyday device or an archive node, at home or away
 //!   ([`devices`]), the copies of a space's files on them, with files pinned to a device
@@ -28,6 +29,7 @@
 //! `unsafe` code.
 
 pub mod at_login;
+pub mod background;
 pub mod backups;
 pub mod copies;
 pub mod devices;

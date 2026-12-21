@@ -1,5 +1,6 @@
 //! The crate's integration tests, one binary of them: each file is a module.
 
+mod background;
 mod backups;
 mod calls;
 mod copies;

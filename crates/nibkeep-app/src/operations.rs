@@ -55,6 +55,10 @@
 //!   ([`recovery::answer`]);
 //! - `at_login`, `at_login_on`, `at_login_off`, `at_login_started` and `at_login_place`:
 //!   syncing from login ([`at_login::answer`]);
+//! - `background_sync`, `stop_background_sync`, `background_sync_state`,
+//!   `background_sync_on` and `background_sync_off`: syncing in the background, as a
+//!   phone's system starts it, which opens the library by the keystore itself
+//!   ([`background::answer`]);
 //! - `lock`: locks the library at once ([`held::lock`]); answers `{}`.
 //!
 //! # With the library unlocked, which they open themselves, or never
@@ -66,6 +70,8 @@
 //! - `add_device`, `pairing` and `stop_adding`: adding a device, by a code that this one
 //!   shows ([`pairing::add_device`], [`pairing::pairing`], [`pairing::stop_adding`]);
 //!   `stop_adding` answers `{}`;
+//! - `keep_key_in_keystore`: puts the library's key in the keystore, once its passphrase,
+//!   typed again, opens it ([`background::keep_key_in_keystore`]);
 //! - `join_space`: joins a space that someone shares ([`joining::join_space`]);
 //! - `fetch_file`: fetches a file that other devices hold ([`fetching::fetch_file`]);
 //! - `clear_opened`: removes the copies opened before ([`fetching::clear_opened`]);
@@ -94,8 +100,8 @@ use serde_json::{Value as Json, json};
 
 use crate::held::{self, with_open};
 use crate::{
-	Failure, at_login, backups, copies, devices, fetching, holding, joining, pairing, recovery,
-	setup, spaces, syncing, take,
+	Failure, at_login, background, backups, copies, devices, fetching, holding, joining, pairing,
+	recovery, setup, spaces, syncing, take,
 };
 
 /// The operations that the library, opened for them, answers.
@@ -142,6 +148,8 @@ pub fn answer(op: &str, request: &mut Json) -> Option<Result<Json, Failure>> {
 		op if recovery::CLOSED.contains(&op) => recovery::answer(op, request),
 		// Syncing from login, which holds the library only to read which it is.
 		op if op.starts_with("at_login") => at_login::answer(op, request),
+		// Syncing in the background, which opens the library itself; and the key it needs.
+		op if background::OPERATIONS.contains(&op) => background::answer(op, request),
 		"lock" => {
 			held::lock();
 			Ok(json!({}))

@@ -114,8 +114,8 @@ pub use recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
 #[doc(hidden)]
 pub use rename::before_placing_at;
 pub use role::{
-	BackedUp, Borrowed, FoundBackup, Held, HolderRecord, Holding, Records, ReplicaRecord, Role,
-	borrow_network, hold, tried,
+	BackedUp, Borrowed, FoundBackup, Held, HeldUntil, HolderRecord, Holding, Records,
+	ReplicaRecord, Role, Until, borrow_network, hold, hold_until, tried,
 };
 
 /// The service under which the platform's keystore holds the keys of libraries: the same
