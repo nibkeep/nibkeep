@@ -218,6 +218,14 @@ impl Space {
 	fn set_aside(&self, device: usize, change: ChangeId) -> bool {
 		self.devices[device].log.is_set_aside(change).infallible()
 	}
+
+	/// What became of an accepted change on a device.
+	fn status(&self, device: usize, change: ChangeId) -> Status {
+		nibkeep_log::History::get(self.devices[device].log.history(), change)
+			.infallible()
+			.expect("accepted")
+			.status
+	}
 }
 
 fn governing(
@@ -1253,10 +1261,11 @@ fn a_value_written_plainly_counts_only_where_its_fields_mark_builds_on_it() {
 	let after = password(&mut space, "after");
 	let after = space.commit(1, after);
 	space.sync_both(0, 1);
+	// Those that do not still count, but add nothing.
 	for device in [0, 1] {
-		assert!(!space.set_aside(device, before.id()));
-		assert!(space.set_aside(device, meanwhile.id()));
-		assert!(space.set_aside(device, after.id()));
+		assert_eq!(space.status(device, before.id()), Status::Applied);
+		assert_eq!(space.status(device, meanwhile.id()), Status::Ignored);
+		assert_eq!(space.status(device, after.id()), Status::Ignored);
 		assert_eq!(
 			texts(&space.devices[device].log, space.thing, PASSWORD),
 			["before"]
@@ -1298,7 +1307,7 @@ fn a_replica_cannot_replace_a_secret_by_leaving_the_mark_out_of_its_parents() {
 	);
 	space.sync_both(0, 1);
 	for device in [0, 1] {
-		assert!(space.set_aside(device, forged.id()));
+		assert_eq!(space.status(device, forged.id()), Status::Ignored);
 		assert_eq!(
 			texts(&space.devices[device].log, space.thing, PASSWORD),
 			["hunter2"]
@@ -1397,7 +1406,7 @@ fn a_governing_change_that_holds_other_statements_still_adds_nothing() {
 }
 
 #[test]
-fn a_value_written_plainly_is_set_aside_once_its_field_is_known_to_be_secret() {
+fn a_value_written_plainly_adds_nothing_once_its_field_is_known_to_be_secret() {
 	let mut space = Space::new("made secret late", 3);
 	for listed in [1, 2] {
 		let listing = space.listing(listed);
@@ -1433,12 +1442,13 @@ fn a_value_written_plainly_is_set_aside_once_its_field_is_known_to_be_secret() {
 		.receive_payload(marked.id(), payload, &keys)
 		.expect("takes the payload");
 	assert!(desk.log.is_complete(marked.id()).infallible());
-	assert!(space.set_aside(2, written.id()));
-	assert!(space.set_aside(1, written.id()));
-	assert_eq!(
-		texts(&space.devices[2].log, space.thing, PASSWORD),
-		Vec::<String>::new()
-	);
+	for device in [1, 2] {
+		assert_eq!(space.status(device, written.id()), Status::Ignored);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new()
+		);
+	}
 }
 
 #[test]
@@ -1629,76 +1639,113 @@ fn an_older_replica_sent_its_revocation_without_the_payload_stays_by_revoking_ba
 }
 
 #[test]
-fn what_a_change_set_aside_for_writing_a_secret_plainly_purged_comes_back() {
-	let mut space = Space::new("plain purge", 4);
+fn a_value_written_plainly_adds_what_it_holds_once_its_fields_mark_no_longer_counts() {
+	let mut space = Space::new("mark set aside", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for to in [1, 2] {
+		space.sync(0, to);
+	}
+	// The laptop revokes the desk, which meanwhile makes the field secret; the phone sees
+	// only the desk's change, and writes the field plainly after it.
+	let revoking = space.revoking(2);
+	space.commit(0, revoking);
+	let marking = space.making_secret(2, PASSWORD);
+	space.commit(2, marking);
+	space.sync(2, 1);
+	let plainly = vec![add(&mut space.rng, space.thing, PASSWORD, text("written"))];
+	let written = space.commit(1, plainly);
+	assert_eq!(space.status(1, written.id()), Status::Ignored);
+	// The desk's change does not count, as the revocation does not build on it: the value
+	// adds what it holds, on the phone, which learns of it last, as on the laptop.
+	space.sync(0, 1);
+	space.sync(1, 0);
+	for device in [0, 1] {
+		assert_eq!(space.status(device, written.id()), Status::Applied);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			["written"]
+		);
+	}
+}
+
+#[test]
+fn what_a_change_that_writes_a_secret_plainly_purges_stays_purged() {
+	let mut space = Space::new("plain purge", 3);
 	for listed in [1, 2] {
 		let listing = space.listing(listed);
 		space.commit(0, listing);
 	}
 	let marking = space.making_secret(0, PASSWORD);
 	space.commit(0, marking);
-	let note = space.note("keep me");
-	let kept = space.commit(0, note);
+	let note = space.note("purge me");
+	let noted = space.commit(0, note);
 	space.sync(0, 1);
 	space.sync(0, 2);
 	// The phone purges the note in a change that also writes a password plainly.
-	let phone = &space.devices[1];
-	let parents = phone.log.heads().infallible().clone();
-	let latest = parents
-		.iter()
-		.filter_map(|&parent| phone.log.change(parent).infallible())
-		.map(|change| change.timestamp())
-		.max()
-		.expect("a head");
-	let mut payload = Payload::default();
-	payload
-		.operations
-		.push(add(&mut space.rng, space.thing, PASSWORD, text("planted")));
-	let mut draft = Draft::new(parents, Timestamp::new(latest.millis() + 1, 0), payload);
-	draft.purges.changes = std::collections::BTreeSet::from([kept.id()]);
-	let forged = Change::create(
-		phone.log.space(),
-		&space.keys,
-		&phone.key,
-		&draft,
-		&mut space.rng,
-	);
 	let wall = space.tick();
 	let keys = space.keys.clone();
+	let plainly = vec![add(&mut space.rng, space.thing, PASSWORD, text("planted"))];
+	let phone = &mut space.devices[1];
+	let heads = phone.log.heads().infallible();
+	let forged = forge_purging(
+		phone,
+		&keys,
+		heads,
+		plainly,
+		&[noted.id()],
+		wall,
+		&mut space.rng,
+	);
+	// The desk counts it by its header, and its payload adds nothing.
 	space.devices[2]
 		.log
 		.receive(forged.clone(), &keys, wall)
 		.expect("takes it");
-	let desk = &space.devices[2].log;
-	assert!(desk.is_set_aside(forged.id()).infallible());
-	assert!(!desk.is_change_purged(kept.id()).infallible());
-	// What it destroyed comes back from another replica that has it.
+	assert_eq!(space.status(2, forged.id()), Status::Ignored);
+	assert!(
+		space.devices[2]
+			.log
+			.is_change_purged(noted.id())
+			.infallible()
+	);
+	// Nothing comes back from a replica that still has the note, nor as another field
+	// becomes secret, which decides again the changes that do not build on its mark.
 	space.sync(0, 2);
-	assert_eq!(texts(&space.devices[2].log, space.thing, NOTE), ["keep me"]);
-	// Nor does the purge come back as the space is governed anew, which decides again
-	// whether the changes set aside count.
-	let listing = space.listing(3);
-	space.commit(0, listing);
+	let marking = space.making_secret(0, "org.example.pin");
+	space.commit(0, marking);
 	space.sync(0, 2);
-	let desk = &space.devices[2].log;
-	assert!(desk.is_set_aside(forged.id()).infallible());
-	assert!(!desk.is_change_purged(kept.id()).infallible());
-	assert_eq!(texts(desk, space.thing, NOTE), ["keep me"]);
+	space.sync(2, 0);
+	for device in [0, 2] {
+		assert_eq!(space.status(device, forged.id()), Status::Ignored);
+		assert!(
+			space.devices[device]
+				.log
+				.is_change_purged(noted.id())
+				.infallible()
+		);
+		assert_eq!(space.notes(device), Vec::<String>::new());
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new()
+		);
+	}
 }
 
 #[test]
-#[ignore = "known limit: docs/Known-limits.md, Hardening against an infected device"]
-fn a_change_set_aside_for_writing_a_secret_plainly_and_purged_since_is_decided_alike() {
-	let mut space = Space::new("plain then purged", 4);
-	for listed in [1, 2, 3] {
+fn a_change_that_writes_a_secret_plainly_and_is_purged_since_is_decided_alike() {
+	let mut space = Space::new("plain then purged", 5);
+	for listed in 1..5 {
 		let listing = space.listing(listed);
 		space.commit(0, listing);
 	}
 	let marking = space.making_secret(0, PASSWORD);
 	space.commit(0, marking);
-	let note = space.note("keep me");
-	let kept = space.commit(0, note);
-	for to in [1, 2, 3] {
+	let note = space.note("purge me");
+	let noted = space.commit(0, note);
+	for to in 1..5 {
 		space.sync(0, to);
 	}
 	// The phone purges the note in a change that also writes a password plainly.
@@ -1712,30 +1759,50 @@ fn a_change_set_aside_for_writing_a_secret_plainly_and_purged_since_is_decided_a
 		&keys,
 		heads,
 		plainly,
-		&[kept.id()],
+		&[noted.id()],
 		wall,
 		&mut space.rng,
 	);
-	// The desk reads it and sets it aside, and what its header destroyed comes back from
-	// the laptop.
-	let desk = &mut space.devices[2];
-	desk.log
+	// The desk reads it whole, and the tablet gets its header alone: both act on the header.
+	space.devices[2]
+		.log
 		.receive(forged.clone(), &keys, wall)
 		.expect("takes it");
-	assert!(desk.log.is_set_aside(forged.id()).infallible());
-	space.sync(0, 2);
-	assert_eq!(space.notes(2), ["keep me"]);
-	// Then the phone, or the desk, purges it, which destroys its payload.
-	let desk = &mut space.devices[2];
-	let heads = desk.log.heads().infallible();
+	let mut header = forged.clone();
+	header.payload = None;
+	space.devices[3]
+		.log
+		.receive(header, &keys, wall)
+		.expect("takes the header");
+	assert!(!space.devices[3].log.is_complete(forged.id()).infallible());
+	assert_eq!(space.status(2, forged.id()), Status::Ignored);
+	// The tablet reads the payload later, and decides as the desk did.
+	space.sync(2, 3);
+	assert_eq!(space.status(3, forged.id()), Status::Ignored);
+	for device in [2, 3] {
+		assert!(!space.set_aside(device, forged.id()));
+		assert!(
+			space.devices[device]
+				.log
+				.is_change_purged(noted.id())
+				.infallible()
+		);
+		assert_eq!(space.notes(device), Vec::<String>::new());
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new()
+		);
+	}
+	// Then the desk purges it, which destroys its payload.
+	let wall = space.tick();
 	let other = vec![add(
 		&mut space.rng,
 		space.thing,
 		"org.example.other",
 		text("purged"),
 	)];
-	let wall = space.tick();
 	let desk = &mut space.devices[2];
+	let heads = desk.log.heads().infallible();
 	forge_purging(
 		desk,
 		&keys,
@@ -1745,12 +1812,146 @@ fn a_change_set_aside_for_writing_a_secret_plainly_and_purged_since_is_decided_a
 		wall,
 		&mut space.rng,
 	);
-	assert!(space.set_aside(2, forged.id()));
-	// The tablet gets both from the desk alone, the first without its payload, which no
-	// replica holds any more: it decides as the desk did.
-	space.sync(2, 3);
-	assert!(space.set_aside(3, forged.id()));
-	assert_eq!(space.notes(3), ["keep me"]);
+	// The watch gets both from the desk alone, the first without its payload, which no
+	// replica holds any more; the laptop, which still holds the note, and the phone get
+	// them too. Each decides as the desk did.
+	for to in [4, 0, 1, 3] {
+		space.sync(2, to);
+	}
+	let watched = nibkeep_log::History::get(space.devices[4].log.history(), forged.id())
+		.infallible()
+		.expect("accepted");
+	assert!(watched.payload.is_none(), "the watch never reads it");
+	for device in 0..5 {
+		assert!(!space.set_aside(device, forged.id()), "on {device}");
+		assert_eq!(space.status(device, forged.id()), Status::Ignored);
+		for purged in [noted.id(), forged.id()] {
+			assert!(
+				space.devices[device]
+					.log
+					.is_change_purged(purged)
+					.infallible(),
+				"on {device}"
+			);
+		}
+		assert_eq!(space.notes(device), Vec::<String>::new(), "on {device}");
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new(),
+			"on {device}"
+		);
+	}
+}
+
+#[test]
+fn a_revoked_devices_change_that_writes_a_secret_plainly_is_set_aside_whole() {
+	let mut space = Space::new("revoked plain purge", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	let marking = space.making_secret(0, PASSWORD);
+	space.commit(0, marking);
+	let note = space.note("keep me");
+	let noted = space.commit(0, note);
+	for to in 1..4 {
+		space.sync(0, to);
+	}
+	// The laptop revokes the phone, which, not knowing, purges the note in a change that also
+	// writes a password plainly.
+	let revoking = space.revoking(1);
+	space.commit(0, revoking);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let plainly = vec![add(&mut space.rng, space.thing, PASSWORD, text("planted"))];
+	let phone = &mut space.devices[1];
+	let heads = phone.log.heads().infallible();
+	let forged = forge_purging(
+		phone,
+		&keys,
+		heads,
+		plainly,
+		&[noted.id()],
+		wall,
+		&mut space.rng,
+	);
+	// The desk reads it whole, the tablet gets its header alone: the header decides.
+	space.sync(0, 2);
+	space.sync(0, 3);
+	space.devices[2]
+		.log
+		.receive(forged.clone(), &keys, wall)
+		.expect("takes it");
+	let mut header = forged.clone();
+	header.payload = None;
+	space.devices[3]
+		.log
+		.receive(header, &keys, wall)
+		.expect("takes the header");
+	for device in [2, 3] {
+		assert!(space.set_aside(device, forged.id()), "on {device}");
+		assert!(
+			!space.devices[device]
+				.log
+				.is_change_purged(noted.id())
+				.infallible()
+		);
+		assert_eq!(space.notes(device), ["keep me"]);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new()
+		);
+	}
+}
+
+#[test]
+fn an_ai_agents_change_that_writes_a_secret_plainly_and_purges_is_set_aside_whole() {
+	let mut space = Space::with_ai_agent("ai agent plain purge", 3);
+	let marking = space.making_secret(0, PASSWORD);
+	space.commit(0, marking);
+	let note = space.note("keep me");
+	let noted = space.commit(0, note);
+	space.sync(0, 1);
+	space.sync(0, 2);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let plainly = vec![add(&mut space.rng, space.thing, PASSWORD, text("planted"))];
+	let agent = &mut space.devices[1];
+	let heads = agent.log.heads().infallible();
+	let forged = forge_purging(
+		agent,
+		&keys,
+		heads,
+		plainly,
+		&[noted.id()],
+		wall,
+		&mut space.rng,
+	);
+	// The laptop reads it whole, the desk gets its header alone: the header decides.
+	space.devices[0]
+		.log
+		.receive(forged.clone(), &keys, wall)
+		.expect("takes it");
+	let mut header = forged.clone();
+	header.payload = None;
+	space.devices[2]
+		.log
+		.receive(header, &keys, wall)
+		.expect("takes the header");
+	for device in [0, 1, 2] {
+		assert!(space.set_aside(device, forged.id()), "on {device}");
+		assert!(
+			!space.devices[device]
+				.log
+				.is_change_purged(noted.id())
+				.infallible()
+		);
+		assert_eq!(space.notes(device), ["keep me"]);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			Vec::<String>::new()
+		);
+	}
 }
 
 /// Makes an ordinary change of `operations` on `parents` that purges `changes`, signed by

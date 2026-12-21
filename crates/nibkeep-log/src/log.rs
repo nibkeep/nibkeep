@@ -2347,6 +2347,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(())
 	}
 
+	/// Whether a payload that opened has the form that its change may add: it fits the
+	/// change's kind, and what it states again comes from changes that the change builds on,
+	/// whose times it takes. One that does not adds nothing, for good.
+	fn payload_fits(&self, change: &Change, payload: &Payload) -> Result<bool, LogError> {
+		if !fits_its_kind(change, payload) {
+			return Ok(false);
+		}
+		for &source in payload.restated.keys() {
+			if !self.is_ancestor(source, change)? {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
 	/// Whether an ordinary change's payload asserts, without sealing it, a statement of a
 	/// field that a counting governing change makes secret for good, where no such change for
 	/// that field builds on it: only values written before the field became secret count in
@@ -2354,7 +2369,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Every replica seals what it knows to be secret, so a value written in plain since, as
 	/// by a replica that turned against its user and leaves the mark out of its change's
 	/// parents, would replace a password with one of its own; one that a device which did
-	/// not know wrote at the same time is set aside too.
+	/// not know wrote at the same time adds nothing too. Such a change still counts by its
+	/// header, where the other rules let it: only its payload adds nothing, as a purge may
+	/// destroy the payload before a replica reads it, and every replica must decide alike
+	/// (`docs/spec/log.md`, section 8).
 	fn writes_secret_plainly(
 		&self,
 		change: &Change,
@@ -2947,7 +2965,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// its payload and a good key are there, and opens the secret statements it holds.
 	/// Wrapped keys that turn out not to be the change's are dropped. A payload that is the
 	/// change's but does not open, or does not have the form it must, adds nothing, for
-	/// good.
+	/// good; one that writes plainly what its author knew to be secret adds nothing while it
+	/// does.
 	fn complete(&mut self, id: ChangeId, keys: &SpaceKeys) -> Result<(), LogError> {
 		self.complete_with(id, keys, true)
 	}
@@ -2986,23 +3005,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 			Opened::Payload(payload) => payload,
 		};
-		let fits = fits_its_kind(&accepted.change, &payload);
-		// What it states again must come from changes it builds on, whose times it takes.
-		let mut restates_its_ancestors = true;
-		for &source in payload.restated.keys() {
-			if !self.is_ancestor(source, &accepted.change)? {
-				restates_its_ancestors = false;
-				break;
-			}
-		}
-		if !(fits && restates_its_ancestors) {
+		if !self.payload_fits(&accepted.change, &payload)? {
 			accepted.status = Status::Ignored;
 			return self.store(&accepted);
 		}
-		// An AI agent's change counts only if it writes what an AI agent may; no change counts
-		// that writes plainly what its author knew to be secret.
+		// An AI agent's change counts only if it writes what an AI agent may. One that writes
+		// plainly what its author knew to be secret counts by its header alone.
 		if accepted.change.kind() == Kind::Ordinary {
-			let set_aside = {
+			let (set_aside, plainly) = {
 				let governance = self.governance(keys)?;
 				let mut failed = None;
 				// In a space with members, what its author's role allows of what it writes.
@@ -3016,11 +3026,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				if let Some(error) = failed {
 					return Err(error);
 				}
-				!by_role
+				let set_aside = !by_role
 					|| (governance.is_ai_agent(accepted.change.author().as_bytes())
-						&& !fits_an_ai_agent(&payload))
-					|| self.writes_secret_plainly(&accepted.change, &payload, &governance)?
+						&& !fits_an_ai_agent(&payload));
+				let plainly = !set_aside
+					&& self.writes_secret_plainly(&accepted.change, &payload, &governance)?;
+				(set_aside, plainly)
 			};
+			// What its header says was acted on as it was accepted, and stays so: a replica
+			// that never reads the payload, which a purge may destroy first, decides alike.
+			if plainly {
+				if self.covered.remove(&id) {
+					self.stale = true;
+				}
+				accepted.status = Status::Ignored;
+				return self.store(&accepted);
+			}
 			if set_aside {
 				if self.covered.remove(&id) {
 					self.stale = true;

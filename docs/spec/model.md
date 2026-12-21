@@ -301,7 +301,7 @@ The values of secret fields, such as passwords, are encrypted a second time, wit
 - A replica that defines a type which makes a field secret writes such a statement, on its own record, in the same commit.
 - After each sync, a replica that is not an AI agent's writes one for every field that the space's types make secret and no counting statement names yet, other than those that NibKeep reserves or defines in its own types ([technical design](../Technical-design.md#14-ai-agents)).
 
-Content in a secret field, such as a secret file's, is sealed so that only the secrets open it ([Log](log.md#6-blob-keys)). A change that writes such a field without sealing it does not count, unless the statement that names the field builds on it ([Log](log.md#8-which-changes-count)). So a replica that lacks the secrets key cannot replace a secret value with one of its own.
+Content in a secret field, such as a secret file's, is sealed so that only the secrets open it ([Log](log.md#6-blob-keys)). The payload of a change that writes such a field without sealing it adds nothing, unless the statement that names the field builds on it ([Log](log.md#8-which-changes-count)). So a replica that lacks the secrets key cannot replace a secret value with one of its own.
 
 ## 10. Relationships
 
