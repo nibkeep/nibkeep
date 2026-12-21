@@ -13,8 +13,8 @@ use crate::common::{library, now, pair_with};
 use nibkeep_governance::{NAME, PERSON};
 use nibkeep_model::{Name, Value};
 use nibkeep_node::{
-	Background, BackgroundOptions, Closed, Holding, Library, NetworkOptions, PairingCode, Records,
-	Role,
+	Background, BackgroundOptions, Closed, HeldUntil, Holding, Library, NetworkOptions,
+	PairingCode, Records, Role, Until,
 };
 use nibkeep_testkit::TestRng;
 
@@ -321,6 +321,146 @@ fn holders_answer_and_connect_sync_what_comes_and_record_it() {
 		let report = library.verify(clock()).expect("verifies");
 		assert!(report.is_sound(), "{report:?}");
 	}
+}
+
+/// Holds the role of `closed` for a while, as `until` says, on `port`, with the other
+/// replica at `other`, if it says where: why it let go, and after how long.
+fn hold_for_a_while(
+	closed: &Closed,
+	(port, other): (u16, Option<([u8; 32], u16)>),
+	until: &Until,
+	stop: &AtomicBool,
+) -> (HeldUntil, Duration) {
+	let started = Instant::now();
+	let role = Role::take(closed).expect("takes").expect("free");
+	let holding = Holding {
+		program: "test for a while",
+		network: NetworkOptions {
+			discovery: false,
+			port: Some(port),
+			accept: true,
+		},
+		known: other
+			.into_iter()
+			.map(|(endpoint, port)| {
+				(
+					endpoint,
+					vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))],
+				)
+			})
+			.collect(),
+		quiet: Duration::from_millis(200),
+		appear_wait: Duration::from_millis(200),
+		check: nibkeep_node::Pace::DEFAULT,
+		stop,
+		now: &clock,
+	};
+	let why = nibkeep_node::hold_until(
+		closed,
+		role,
+		&holding,
+		until,
+		&|| TestRng::new("a holder's thread"),
+		&mut |_| {},
+	)
+	.expect("holds");
+	(why, started.elapsed())
+}
+
+#[test]
+fn a_holder_for_a_while_syncs_with_those_it_finds_and_lets_go_once_settled() {
+	let (laptop, phone) = laptop_and_desk("for a while");
+	let mut rng = TestRng::new("for a while");
+	add_person(&laptop, "Ursula Kroeber", &mut rng);
+	add_person(&phone, "Octavia Butler", &mut rng);
+	let stop = AtomicBool::new(false);
+	let ports = [free_port(), free_port()];
+	let endpoints = [endpoint(&laptop), endpoint(&phone)];
+	let until = Until {
+		end: Instant::now() + PATIENCE,
+		alone: Duration::from_secs(10),
+		settle: Duration::from_millis(500),
+	};
+	let (why, took) = std::thread::scope(|scope| {
+		scope.spawn(|| run_holder(&laptop, ports[0], Some((endpoints[1], ports[1])), &stop));
+		let _stops = Stops(&stop);
+		hold_for_a_while(
+			&phone,
+			(ports[1], Some((endpoints[0], ports[0]))),
+			&until,
+			&stop,
+		)
+	});
+	assert_eq!(why, HeldUntil::Settled);
+	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert_eq!(found(&phone, "Kroeber"), 1, "the laptop's change came");
+	assert_eq!(found(&laptop, "Butler"), 1, "the phone's change went");
+	assert_eq!(records(&phone).holder().expect("reads"), None, "let go");
+	let synced = records(&phone).replicas().expect("reads");
+	assert!(
+		synced
+			.values()
+			.any(|replica| replica.synced.is_some() && replica.error.is_none()),
+		"the sync is recorded: {synced:?}"
+	);
+}
+
+#[test]
+fn a_holder_for_a_while_that_finds_nobody_lets_go() {
+	let (_laptop, phone) = laptop_and_desk("alone for a while");
+	let stop = AtomicBool::new(false);
+	let until = Until {
+		end: Instant::now() + PATIENCE,
+		alone: Duration::from_millis(500),
+		settle: Duration::from_millis(500),
+	};
+	let (why, took) = hold_for_a_while(&phone, (free_port(), None), &until, &stop);
+	assert_eq!(why, HeldUntil::Alone);
+	assert!(took < PATIENCE / 2, "let go after {took:?}");
+	// Stopped, it lets go at once, also with time left.
+	stop.store(true, Ordering::SeqCst);
+	let (why, took) = hold_for_a_while(&phone, (free_port(), None), &until, &stop);
+	assert_eq!(why, HeldUntil::Stopped);
+	assert!(took < Duration::from_secs(5), "let go after {took:?}");
+}
+
+#[test]
+fn a_holder_for_a_while_ends_a_sync_under_way_at_its_end() {
+	let (laptop, phone) = laptop_and_desk("cut short");
+	// The laptop's endpoint takes the phone's connection, but nothing on the laptop answers
+	// it, so that the phone's sync waits for an answer for minutes.
+	let port = free_port();
+	let silent = laptop
+		.open()
+		.expect("opens")
+		.network(NetworkOptions {
+			discovery: false,
+			port: Some(port),
+			accept: true,
+		})
+		.expect("starts");
+	let stop = AtomicBool::new(false);
+	let until = Until {
+		end: Instant::now() + Duration::from_secs(2),
+		alone: PATIENCE,
+		settle: PATIENCE,
+	};
+	let (why, took) = hold_for_a_while(
+		&phone,
+		(free_port(), Some((endpoint(&laptop), port))),
+		&until,
+		&stop,
+	);
+	assert_eq!(why, HeldUntil::Ended);
+	assert!(
+		took < Duration::from_secs(8),
+		"the sync under way ended at the end, after {took:?}"
+	);
+	assert_eq!(records(&phone).holder().expect("reads"), None, "let go");
+	drop(silent);
+	let mut library = phone.open().expect("opens");
+	let report = library.verify(clock()).expect("verifies");
+	assert!(report.is_sound(), "{report:?}");
 }
 
 #[test]

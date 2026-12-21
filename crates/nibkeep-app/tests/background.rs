@@ -1,0 +1,73 @@
+//! Syncing in the background: a run opens the library by the keystore alone, and only while
+//! the person leaves the switch on; it records how it went beside the library's folder.
+
+use std::path::Path;
+
+use serde_json::json;
+
+use crate::{ask, folder, turn};
+
+/// A run for the library in `folder`, for a few seconds.
+fn run(folder: &str) -> serde_json::Value {
+	ask(&json!({"op": "background_sync", "folder": folder, "seconds": 5, "why": "test"}))
+}
+
+#[test]
+fn background_sync_runs_only_by_the_keystore_while_the_switch_is_on() {
+	let _turn = turn();
+	// The files beside the library's folder go with the folder made empty around it.
+	let folder = folder_text("background runs") + "/library";
+	let made = ask(&json!({
+		"op": "create_library", "folder": folder, "user": "Alex", "device": "laptop",
+		"passphrase": "correct horse",
+	}));
+	assert_eq!(made, json!({}), "made");
+	let state = ask(&json!({"op": "background_sync_state", "folder": folder}));
+	assert_eq!(
+		state,
+		json!({"on": true, "keystore": false, "last": null}),
+		"on by default, behind a passphrase, never run"
+	);
+	// Behind a passphrase, nobody is there to type it.
+	let ran = run(&folder);
+	assert_eq!(ran["outcome"], "keystore", "{ran}");
+	assert_eq!(ran["why"], "test");
+	let state = ask(&json!({"op": "background_sync_state", "folder": folder}));
+	assert_eq!(state["last"], ran, "recorded");
+	assert!(
+		Path::new(&folder)
+			.with_file_name("library.background-run.json")
+			.exists(),
+		"beside the library's folder"
+	);
+	// Its key goes in the keystore once the passphrase is typed again.
+	let wrong = ask(&json!({
+		"op": "keep_key_in_keystore", "folder": folder, "passphrase": "wrong horse",
+	}));
+	assert_eq!(wrong["kind"], "passphrase", "{wrong}");
+	let kept = ask(&json!({
+		"op": "keep_key_in_keystore", "folder": folder, "passphrase": "correct horse",
+	}));
+	assert_eq!(kept, json!({}));
+	let state = ask(&json!({"op": "background_sync_state", "folder": folder}));
+	assert_eq!(state["keystore"], true);
+	// It opens now, and finds the library on no other device.
+	assert_eq!(run(&folder)["outcome"], "no_devices");
+	// Turned off, it does nothing, and the last run stays recorded.
+	let off = ask(&json!({"op": "background_sync_off", "folder": folder}));
+	assert_eq!(off["on"], false);
+	assert_eq!(run(&folder)["outcome"], "off");
+	let state = ask(&json!({"op": "background_sync_state", "folder": folder}));
+	assert_eq!(state["last"]["outcome"], "no_devices");
+	let on = ask(&json!({"op": "background_sync_on", "folder": folder}));
+	assert_eq!(on["on"], true);
+	// A folder with no library.
+	let empty = folder_text("background none");
+	assert_eq!(run(&empty)["outcome"], "no_library");
+	// Stopping with no run under way does nothing.
+	assert_eq!(ask(&json!({"op": "stop_background_sync"})), json!({}));
+}
+
+fn folder_text(name: &str) -> String {
+	folder(name).to_str().expect("UTF-8").to_owned()
+}

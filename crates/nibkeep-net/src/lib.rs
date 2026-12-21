@@ -497,6 +497,16 @@ impl Network {
 		)
 	}
 
+	/// Closes every connection of the endpoint at once, and takes no more: a sync under
+	/// way on one fails at its next message, as when the other device went. It tells the
+	/// other endpoints, without waiting for them; the endpoint goes once dropped.
+	pub fn close_connections(&self) {
+		let endpoint = self.endpoint.clone();
+		self.runtime.spawn(async move {
+			let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.close()).await;
+		});
+	}
+
 	/// Waits for another endpoint to connect, for up to `timeout`, or for as long as it
 	/// takes; `None` if none did in time. Connections that fail before they speak a
 	/// protocol of NibKeep are passed by.
