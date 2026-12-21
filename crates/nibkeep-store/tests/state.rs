@@ -790,6 +790,39 @@ fn a_state_file_of_another_history_of_the_same_length_is_made_again() {
 }
 
 #[test]
+fn a_state_file_that_holds_a_change_which_came_to_add_nothing_is_made_again() {
+	let mut space = Space::new("came to add nothing");
+	let mut stored = space.open().expect("opens");
+	space.commit(&mut stored, 0, 1, false);
+	let first = *stored
+		.log()
+		.heads()
+		.expect("reads")
+		.first()
+		.expect("a head");
+	space.commit(&mut stored, 1, 2, false);
+	assert_eq!(current(stored.log()).expect("reads").len(), 2);
+	drop(stored);
+	// As a crash leaves the files when the log file took in that the first change adds
+	// nothing, as one that writes a secret in plain does once its field is known to be
+	// secret, and the state file was not built again without it.
+	let connection = rusqlite::Connection::open(&space.path).expect("opens the log file");
+	let moved = connection
+		.execute(
+			"UPDATE changes SET status = 2, sequence = (SELECT max(sequence) + 1 FROM changes) \
+			 WHERE id = ?1",
+			[first.hash().to_multihash()],
+		)
+		.expect("updates the row");
+	assert_eq!(moved, 1);
+	drop(connection);
+	let stored = space.open().expect("opens");
+	let shown = current(stored.log()).expect("reads");
+	assert_eq!(shown.len(), 1, "the state file holds what adds nothing");
+	assert_eq!(shown[0].value, Value::Text("value 2".into()));
+}
+
+#[test]
 fn a_change_that_fails_leaves_the_others_of_its_batch() {
 	let mut space = Space::new("fails in a batch");
 	let mut stored = space.open().expect("opens");

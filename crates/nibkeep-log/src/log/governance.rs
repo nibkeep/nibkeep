@@ -1181,29 +1181,31 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.is_some_and(|view| view.lost_listings(before.view().unwrap_or(&View::default())));
 		// A change that makes a field secret for good, which counts now: the ordinary changes
 		// that it does not build on may have written the field in plain since, or at the same
-		// time, and then no longer count. What it builds on stays as it was.
-		let mut built_on: Vec<BTreeSet<ChangeId>> = Vec::new();
-		for (field, marks) in after.secret_fields() {
-			for &mark in marks {
-				if !before
-					.made_secret(field)
-					.is_some_and(|had| had.contains(&mark))
-				{
-					built_on.push(self.ancestors_of(mark)?);
-				}
-			}
-		}
-		if newly_governed || !losing.is_empty() || !built_on.is_empty() || purges_again {
+		// time, and then add nothing. What it builds on stays as it was.
+		let built_on = self.ancestors_of_marks(after, before)?;
+		// One that no longer counts: those whose payloads added nothing, as they wrote the
+		// field in plain, may add what they hold again.
+		let freed = self.ancestors_of_marks(before, after)?;
+		if newly_governed
+			|| !losing.is_empty()
+			|| !built_on.is_empty()
+			|| !freed.is_empty()
+			|| purges_again
+		{
 			for id in self.read(self.history.ids())? {
 				let Some(change) = self.read(self.history.change(id))? else {
 					continue;
 				};
-				let unseen = change.kind() == Kind::Ordinary
-					&& built_on.iter().any(|ancestors| !ancestors.contains(&id));
+				let ordinary = change.kind() == Kind::Ordinary;
+				let unseen = ordinary && built_on.iter().any(|ancestors| !ancestors.contains(&id));
+				let unmarked = ordinary
+					&& freed.iter().any(|ancestors| !ancestors.contains(&id))
+					&& self.read(self.history.status(id))? == Some(Status::Ignored);
 				if newly_governed
 					|| losing.contains(change.author().as_bytes())
 					|| (purges_again && change.purges_or_restores())
 					|| unseen
+					|| unmarked
 				{
 					candidates.insert(id);
 				}
@@ -1237,8 +1239,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// Decides again whether an accepted ordinary change counts, and takes it in or sets it
-	/// aside; from what its payload writes too if it was set aside, or, with
-	/// `read_payloads`, as a field became secret for good. Returns whether it was set aside after its header was acted on, so
+	/// aside; from what its payload writes too if it was set aside or added nothing, or,
+	/// with `read_payloads`, as a field became secret for good. One that counts and writes
+	/// plainly what its author knew to be secret adds nothing, and one that no longer does
+	/// adds what it holds. Returns whether it was set aside after its header was acted on, so
 	/// that what it purged is to be counted again.
 	fn decide_change(
 		&mut self,
@@ -1278,27 +1282,46 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Err(error);
 		}
 		// An AI agent's change that writes what an AI agent may not is set aside, once its
-		// payload can be read, and so is one that writes plainly what its author knew to be
-		// secret; one that cannot be read yet is decided when it is completed, as is one set
-		// aside that comes to count.
+		// payload can be read; one that writes plainly what its author knew to be secret
+		// counts by its header, and its payload adds nothing. One that cannot be read yet is
+		// decided when it is completed, as is one set aside that comes to count.
 		let ai_agent = governance.is_ai_agent(accepted.change.author().as_bytes());
+		// What added nothing for good stays so: a purged change has no payload left, and one
+		// that does not fit never will.
+		let added_nothing =
+			accepted.status == Status::Ignored && !self.read(self.history.is_change_purged(id))?;
+		let read =
+			ai_agent || read_payloads || accepted.status == Status::SetAside || added_nothing;
 		let payload = match payload {
 			Some(payload) => Some(payload),
-			None if counts
-				&& (ai_agent || read_payloads || accepted.status == Status::SetAside) =>
-			{
-				read_payload(&accepted, keys).ok().flatten()
-			}
+			None if counts && read => read_payload(&accepted, keys).ok().flatten(),
 			None => None,
 		};
+		let mut plainly = None;
 		if counts
-			&& (ai_agent || read_payloads || accepted.status == Status::SetAside)
-			&& let Some(payload) = payload
+			&& read
+			&& let Some(payload) = &payload
 		{
-			counts = (!ai_agent || fits_an_ai_agent(&payload))
-				&& !self.writes_secret_plainly(&accepted.change, &payload, governance)?;
+			counts = !ai_agent || fits_an_ai_agent(payload);
+			plainly = Some(self.writes_secret_plainly(&accepted.change, payload, governance)?);
 		}
 		match (counts, accepted.status) {
+			// What its header says stays acted on.
+			(true, Status::Applied) if plainly == Some(true) => {
+				self.set_status(id, Status::Ignored)?;
+				self.stale = true;
+				Ok(false)
+			}
+			(true, Status::Ignored)
+				if added_nothing
+					&& plainly == Some(false)
+					&& let Some(payload) = &payload
+					&& self.payload_fits(&accepted.change, payload)? =>
+			{
+				self.set_status(id, Status::Pending)?;
+				self.complete(id, keys)?;
+				Ok(false)
+			}
 			(true, Status::SetAside) => {
 				let status = if self.read(self.history.is_change_purged(id))? {
 					Status::Ignored
@@ -1321,6 +1344,27 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				Ok(header.purges_or_seals())
 			}
 		}
+	}
+
+	/// The ancestors of each change that makes a field secret for good by `of` and not by
+	/// `other`.
+	fn ancestors_of_marks(
+		&self,
+		of: &Governance,
+		other: &Governance,
+	) -> Result<Vec<BTreeSet<ChangeId>>, LogError> {
+		let mut ancestors = Vec::new();
+		for (field, marks) in of.secret_fields() {
+			for &mark in marks {
+				if !other
+					.made_secret(field)
+					.is_some_and(|known| known.contains(&mark))
+				{
+					ancestors.push(self.ancestors_of(mark)?);
+				}
+			}
+		}
+		Ok(ancestors)
 	}
 
 	/// Whether `change`, at `depth`, is `revocation` or one of its ancestors.
