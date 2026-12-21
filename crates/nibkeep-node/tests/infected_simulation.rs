@@ -158,6 +158,9 @@ struct Run {
 	/// Whether the infected device sends each of its revocations of an honest device to
 	/// that device without its payload, drawn apart for the same reason.
 	withholds: TestRng,
+	/// Whether a purge of the infected device writes a password plainly too, and which,
+	/// drawn apart for the same reason.
+	plain: TestRng,
 	/// What the infected device says of the secrets, drawn apart for the same reason, with
 	/// the key it says it takes them with
 	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
@@ -279,6 +282,7 @@ impl Run {
 			choices: TestRng::new(&format!("{name}, choices")),
 			marks: TestRng::new(&format!("{name}, marks")),
 			withholds: TestRng::new(&format!("{name}, withholds")),
+			plain: TestRng::new(&format!("{name}, plain")),
 			secrets: TestRng::new(&format!("{name}, secrets")),
 			secrets_key: DecryptionKey::generate(&mut TestRng::new(&format!(
 				"{name}, secrets key"
@@ -1191,6 +1195,55 @@ impl Run {
 		}
 	}
 
+	/// The operations of a change that the infected device makes up: one to three, but in a
+	/// purge, which mostly holds none. Now and then a purge writes a password plainly too: it
+	/// counts by its header alone, whether a device reads its payload or never does, as when
+	/// a purge destroys it.
+	fn forged_operations(
+		&mut self,
+		governs: bool,
+		purges: &Purges,
+		known: &[(ChangeId, u64, u64)],
+	) -> Vec<Operation> {
+		let mut operations: Vec<Operation> = if purges.is_empty() || self.chance(20) {
+			(0..=self.below(2))
+				.map(|_| self.forged_operation(governs, known))
+				.collect()
+		} else {
+			Vec::new()
+		};
+		if !purges.is_empty()
+			&& let Some(plain) = self.plain_password()
+		{
+			operations.push(plain);
+		}
+		operations
+	}
+
+	/// A password that the infected device writes plainly, a fifth of the time, on a login
+	/// or on something new, drawn from a stream of its own.
+	fn plain_password(&mut self) -> Option<Operation> {
+		let draw = self.plain.try_next_u64().expect("infallible");
+		if !draw.is_multiple_of(5) {
+			return None;
+		}
+		let pick = |count: usize| {
+			usize::try_from(draw / 5 % u64::try_from(count).expect("small")).expect("small")
+		};
+		let entity = if self.logins.is_empty() {
+			self.plain.entity_id()
+		} else {
+			self.logins[pick(self.logins.len())]
+		};
+		let value = Value::Text(format!("{PLAIN_WORD} {}", WORDS[pick(WORDS.len())]));
+		Some(Operation::assert(Statement::new(
+			self.plain.statement_id(),
+			entity,
+			password(),
+			value,
+		)))
+	}
+
 	/// What the infected device says of the secrets, drawn from a stream of their own, on
 	/// the record of a replica that the stream draws: its secrets encryption key, the replica
 	/// it takes them from, or a secrets key of its making given to the record, as a device
@@ -1409,13 +1462,7 @@ impl Run {
 		} else {
 			self.forged_purges(&parents, &known)
 		};
-		let mut operations: Vec<Operation> = if purges.is_empty() || self.chance(20) {
-			(0..=self.below(2))
-				.map(|_| self.forged_operation(governs, &known))
-				.collect()
-		} else {
-			Vec::new()
-		};
+		let mut operations = self.forged_operations(governs, &purges, &known);
 		operations.extend(governs.then(|| self.secrets_operation()));
 		let revokes = self.revoked_in(&operations);
 		let mut draft = Draft::new(

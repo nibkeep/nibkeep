@@ -22,8 +22,9 @@ pub enum Status {
 	Pending,
 	/// Its operations are applied.
 	Applied,
-	/// It adds nothing, for good: its payload does not open with its key, or does not have
-	/// the form it must, or the change was purged.
+	/// It adds nothing: for good, as its payload does not open with its key, or does not
+	/// have the form it must, or the change was purged; or while its payload writes plainly
+	/// what its author knew to be secret. What its header says is acted on.
 	Ignored,
 	/// It does not count, for now: its author is not listed, or was revoked, and not every
 	/// replica that revoked it had the change. Its operations are not applied, and what its
