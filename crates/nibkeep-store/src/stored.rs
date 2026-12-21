@@ -3741,9 +3741,10 @@ fn load(
 /// that the log file says are applied and the state file lacks, and those that `keys` let
 /// the log read now, takes them into the indexes, and moves the mark. Returns whether it
 /// wrote anything. Returns [`StoreError::State`] if the mark's tag is no change's in the log
-/// file at the mark's sequence or later, or the state file holds a change that was purged:
-/// the state file is then ahead of the log file, does not belong to it, or holds what a
-/// purge took away, such as when a crash kept it from being written anew.
+/// file at the mark's sequence or later, or the state file holds a change that was purged,
+/// set aside, or came to add nothing since: the state file is then ahead of the log file,
+/// does not belong to it, or holds what the log file took away, such as when a crash kept
+/// it from being written anew.
 fn catch_up(
 	log: &mut Log<StateFile, LogFile>,
 	keys: &SpaceKeys,
@@ -3784,6 +3785,21 @@ fn catch_up(
 			));
 		}
 	}
+	// Nor one that came to add nothing since, as one that writes a secret in plain does once
+	// its field is known to be secret.
+	let since = mark.as_ref().map_or(0, |mark| mark.sequence);
+	for ignored in log.history().ignored_since(since)? {
+		if log
+			.state()
+			.storage()
+			.ordinary()
+			.has_applied(ignored.hash())?
+		{
+			return Err(StoreError::State(
+				"it holds a change that adds nothing".to_owned(),
+			));
+		}
+	}
 	// The changes the state file takes in go into the indexes too, in the same transaction,
 	// unless the indexes are to be built anew, with other fields.
 	let indexed = log
@@ -3805,7 +3821,6 @@ fn catch_up(
 		logged(log, restored)?;
 		wrote |= take_in_indexes(log, fields, indexed)?;
 	}
-	let since = mark.as_ref().map_or(0, |mark| mark.sequence);
 	for id in log.history().applied_since(since)? {
 		if !log.state().storage().ordinary().has_applied(id.hash())? {
 			let reapplied = log.reapply(id, keys);

@@ -620,6 +620,14 @@ impl LogFile {
 		)
 	}
 
+	/// The changes that add nothing in the rows after `sequence`, in their order.
+	pub(crate) fn ignored_since(&self, sequence: i64) -> Result<Vec<ChangeId>, StoreError> {
+		self.ids(
+			"SELECT id FROM changes WHERE sequence > ?1 AND status = 2 ORDER BY sequence",
+			[sequence],
+		)
+	}
+
 	/// The sequence of the row with this tag, if one has it.
 	pub(crate) fn sequence_of(&self, tag: &[u8]) -> Result<Option<i64>, StoreError> {
 		self.connection
