@@ -2203,17 +2203,17 @@ impl StoredLog {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the blob directory cannot be read: none now, as each file is
-	/// looked up.
+	/// Returns an error if the blob directory cannot be read: none now, as each file in a
+	/// directory that cannot be listed is looked up.
 	pub fn sealed_blobs(&self) -> Result<Vec<Hash>, StoreError> {
-		Ok(self
+		let keyed: BTreeSet<Hash> = self
 			.log
 			.wrapped_blob_keys()
 			.map(|(sealed, _)| *sealed)
-			.collect::<BTreeSet<Hash>>()
-			.into_iter()
-			.filter(|sealed| self.blobs.holds(sealed))
-			.collect())
+			.collect();
+		Ok(self
+			.blobs
+			.held_of(&keyed.into_iter().collect::<Vec<Hash>>()))
 	}
 
 	/// Opens a sealed blob of the space that the replica holds as it is stored, for another

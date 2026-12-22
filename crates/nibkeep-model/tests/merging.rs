@@ -377,6 +377,33 @@ fn a_retraction_in_the_edits_own_change_or_of_another_entity_is_no_removal() {
 	assert_eq!(unseen(&state, false), Vec::<StatementId>::new());
 }
 
+/// Whether a change builds on another takes a walk through the log, so that asking it of
+/// every edit behind a value would cost the square of their number.
+#[test]
+fn no_edit_that_retracts_what_it_replaces_is_asked_of_the_log() {
+	let mut state = State::new();
+	for n in 1..=9_u8 {
+		let before: Vec<u16> = (1..u16::from(n)).rev().take(1).collect();
+		let edit = set(u16::from(n), 1, NOTE, text(&format!("{n} eggs")), &before);
+		let retraction = Operation::retract(entity(1), ids(&before));
+		for operation in [edit, retraction] {
+			state
+				.apply_in(&operation, at(u64::from(n)), Some(change(n)))
+				.infallible();
+		}
+	}
+	let value = values(&state, NOTE, &one_text()).remove(0);
+	assert_eq!(value.heads, ids(&[9]));
+	let mut asked = 0;
+	let removed = state
+		.unseen_removals::<Infallible>(&value, &mut |_, _| {
+			asked += 1;
+			Ok(true)
+		})
+		.infallible();
+	assert_eq!((removed, asked), (Vec::new(), 0));
+}
+
 #[test]
 fn a_retraction_beside_an_edit_made_apart_is_no_removal() {
 	let mut state = State::new();
@@ -415,8 +442,6 @@ fn excerpts_merge_as_the_state_does() {
 	let whole = values(&state, NOTE, &one_text());
 	let of_fields = state.excerpt_of_fields(&[field(NOTE)]).infallible();
 	assert_eq!(values(&of_fields, NOTE, &one_text()), whole);
-	let of_entity = state.excerpt(entity(1)).infallible();
-	assert_eq!(values(&of_entity, NOTE, &one_text()), whole);
 	let of_range = state
 		.excerpt_of_range((entity(1), entity(1)), &[field(NOTE)], &[])
 		.infallible();

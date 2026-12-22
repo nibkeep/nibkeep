@@ -230,11 +230,16 @@ impl<S: Statements> State<S> {
 		builds_on: &mut (impl FnMut(Hash, Hash) -> Result<bool, E> + ?Sized),
 	) -> Result<Vec<StatementId>, E> {
 		let (entity, field) = (value.statement.entity, &value.statement.field);
+		// Told first, as the value's history may be long, and most fields have no such
+		// removal.
+		if !self.storage().may_have_removed_edited(entity, field)? {
+			return Ok(Vec::new());
+		}
 		let fields = [field.clone()];
 		let history = self.history(entity, &fields);
 		let mut graph = history.graph(value.heads.iter().copied())?;
 		let mut removed = BTreeSet::new();
-		// Read once a retraction is not known of, which is rare.
+		// Read once there is a retraction that counts.
 		let mut edits = None;
 		for &head in &value.heads {
 			let Some(edit) = self.storage().get(head)? else {
@@ -257,13 +262,9 @@ impl<S: Statements> State<S> {
 					{
 						continue;
 					}
-					let knew = match (edit, removal.change) {
-						(Some(edit), Some(removal)) => edit == removal || builds_on(edit, removal)?,
-						(edit, removal) => edit == removal,
-					};
-					if knew {
-						continue;
-					}
+					// Whether it was an edit is asked first: each edit of a secret value makes
+					// a retraction, and whether a change builds on another may take a walk
+					// through all the changes between them.
 					if edits.is_none() {
 						edits = Some(self.edits(entity, field)?);
 					}
@@ -273,7 +274,14 @@ impl<S: Statements> State<S> {
 							.and_then(|edits| edits.get(&ancestor))
 							.is_some_and(|changes| changes.contains(&change))
 					});
-					if !edited {
+					if edited {
+						continue;
+					}
+					let knew = match (edit, removal.change) {
+						(Some(edit), Some(removal)) => edit == removal || builds_on(edit, removal)?,
+						(edit, removal) => edit == removal,
+					};
+					if !knew {
 						removed.insert(ancestor);
 						break;
 					}

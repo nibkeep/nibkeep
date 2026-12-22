@@ -151,42 +151,6 @@ impl<S: Statements> State<S> {
 			.supersede(scope, statements.iter().copied(), at)
 	}
 
-	/// The part of the state about an entity and the entities merged with it: their
-	/// statements, current or superseded, in memory. It shows them as the whole state does,
-	/// and keeps doing so as new statements about them are applied to it, as edits write
-	/// them: not merges, and superseding only statements of theirs that are not merges. So a
-	/// change to one entity can be tried without copying every other. What it lacks: the
-	/// entities a merge would join them with, and statements superseded before they arrived;
-	/// and it holds opened secret statements as ordinary ones, which a retraction of secret
-	/// statements does not supersede there, as edits write none: the log writes it in place
-	/// of what they take away of secret statements.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the storage cannot be read.
-	pub fn excerpt(&self, entity: EntityId) -> Result<State, S::Error> {
-		let mut excerpt = Memory::default();
-		for member in self.merged(entity)? {
-			for (_, ids) in self.storage.of_entity(member)? {
-				for id in ids {
-					if let Some(recorded) = self.storage.get(id)? {
-						let origin = recorded.origin();
-						excerpt.insert(recorded.statement.into_owned(), origin);
-					}
-					if let Some(at) = self.storage.superseded_at(id)? {
-						let Ok(()) = excerpt.supersede(Scope::Entity(member), [id], at);
-					}
-					// Its history, so that edits of a value merge there as here.
-					let Ok(()) = excerpt.note_replaced(id, self.storage.replaced(id)?);
-					for removal in self.storage.removals(id)? {
-						let Ok(()) = excerpt.note_removed([id], removal);
-					}
-				}
-			}
-		}
-		Ok(State::in_storage(excerpt))
-	}
-
 	/// The current statements of some fields, of every entity, as a state of their own in
 	/// memory, for reading many entities at once: what those fields say now is the same from
 	/// it as from the state, and found without a round trip to the storage for each entity.

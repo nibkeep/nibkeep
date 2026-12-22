@@ -167,13 +167,9 @@ where
 			read(one.referrers(entity)),
 			other.referrers(entity).infallible()
 		);
-		let (excerpt, other_excerpt) = (
-			read(one.excerpt(entity)),
-			other.excerpt(entity).infallible(),
-		);
 		prop_assert_eq!(
-			excerpt.statements().infallible(),
-			other_excerpt.statements().infallible()
+			read(one.storage().of_entity(entity)),
+			other.storage().of_entity(entity).infallible()
 		);
 		same_fields(one, other, entity)?;
 	}
@@ -266,6 +262,49 @@ where
 	Ok(())
 }
 
+/// Checks that a state file without opened secrets finds what the state in memory does of the
+/// values edited apart from their removal, whichever change is said to build on which, and
+/// that it tells whether to look for one from what it holds: a removal of a statement of the
+/// field that another replaced.
+fn same_unseen_removals(
+	one: &State<StateFile>,
+	other: &State,
+	builds_on: bool,
+) -> Result<(), TestCaseError> {
+	let storage = other.storage();
+	let replaced: BTreeSet<StatementId> = (0..10)
+		.flat_map(|n| storage.replaced(statement_id(n)).infallible())
+		.collect();
+	for (n, field) in (0..4).flat_map(|n| FIELDS.map(|field| (n, field))) {
+		let (entity, field) = (entity(n), field.parse().expect("a field name"));
+		let edited = storage
+			.of_field(entity, &field)
+			.infallible()
+			.into_iter()
+			.any(|id| {
+				let mut removals = storage.removals(id).infallible().into_iter();
+				replaced.contains(&id)
+					&& removals.any(|removal| removal.scope.covers(Some(entity), false))
+			});
+		prop_assert_eq!(
+			read(one.storage().may_have_removed_edited(entity, &field)),
+			edited
+		);
+		let values = read(one.values(entity, &field, None));
+		let others = other.values(entity, &field, None).infallible();
+		prop_assert_eq!(&values, &others);
+		for value in &values {
+			prop_assert_eq!(
+				read(one.unseen_removals(value, &mut |_, _| Ok::<_, StoreError>(builds_on))),
+				other
+					.unseen_removals(value, &mut |_, _| Ok::<_, Infallible>(builds_on))
+					.infallible()
+			);
+		}
+	}
+	Ok(())
+}
+
 /// Each test case gets a file of its own.
 static CASES: AtomicUsize = AtomicUsize::new(0);
 
@@ -352,6 +391,7 @@ proptest! {
 		seals in prop::collection::vec(prop::collection::btree_set(0..13_u16, 0..3), 3),
 		batch in 1..8_usize,
 		opened_after in 0..32_usize,
+		builds_on in any::<bool>(),
 	) {
 		let case = CASES.fetch_add(1, Ordering::Relaxed);
 		let path = directory(&format!("answers-{case}")).join("state");
@@ -419,6 +459,7 @@ proptest! {
 		}
 		let reopened = State::in_storage(open(&path, &key).expect("opens again"));
 		same_answers(&reopened, &ordinary)?;
+		same_unseen_removals(&reopened, &ordinary, builds_on)?;
 		for n in 0..13 {
 			prop_assert_eq!(
 				read(reopened.storage().asserted_again(statement_id(n))),

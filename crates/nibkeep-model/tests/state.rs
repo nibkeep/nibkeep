@@ -688,63 +688,6 @@ proptest! {
 	}
 }
 
-proptest! {
-	#[test]
-	fn an_excerpt_shows_its_entity_as_the_whole_state_does(
-		operations in prop::collection::vec(operation(), 1..24),
-		n in 0..3_u16,
-		later in operation(),
-	) {
-		let mut whole = State::new();
-		for (operation, recorded) in &operations {
-			whole.apply(operation, *recorded).infallible();
-		}
-		let canonical = whole.canonical(entity(n)).infallible();
-		let mut excerpt = whole.excerpt(canonical).infallible();
-		// A new statement about the entity, as an edit writes, shows in both. Edits give
-		// statements IDs never seen before, never merge, and supersede only statements of
-		// the entity's that are not merges.
-		let group = whole.merged(canonical).infallible();
-		if let Operation::Assert {
-			statement,
-			supersedes,
-			..
-		} = &later.0
-			&& group.contains(&statement.entity)
-			&& statement.field != fields::MERGED_INTO
-		{
-			let its_own = supersedes.iter().copied().filter(|&id| {
-				whole.statement(id).infallible().is_some_and(|superseded| {
-					group.contains(&superseded.entity) && superseded.field != fields::MERGED_INTO
-				})
-			});
-			let fresh = Operation::replace(
-				Statement::new(
-					statement_id(100),
-					statement.entity,
-					statement.field.clone(),
-					statement.value.clone(),
-				),
-				its_own,
-			);
-			whole.apply(&fresh, later.1).infallible();
-			excerpt.apply(&fresh, later.1).infallible();
-		}
-		let canonical = whole.canonical(entity(n)).infallible();
-		prop_assert_eq!(excerpt.canonical(canonical).infallible(), canonical);
-		prop_assert_eq!(excerpt.merged(canonical).infallible(), whole.merged(canonical).infallible());
-		prop_assert_eq!(excerpt.fields(canonical), whole.fields(canonical));
-		prop_assert_eq!(excerpt.types(canonical).infallible(), whole.types(canonical).infallible());
-		prop_assert_eq!(excerpt.is_deleted(canonical).infallible(), whole.is_deleted(canonical).infallible());
-		for name in [NAME, "org.example.x"] {
-			prop_assert_eq!(
-				excerpt.current(canonical, &field(name)).infallible(),
-				whole.current(canonical, &field(name)).infallible()
-			);
-		}
-	}
-}
-
 #[test]
 fn entities_and_their_fields_are_listed() {
 	use std::collections::BTreeSet;
