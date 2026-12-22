@@ -36,6 +36,10 @@ const DAMAGED: &str = "damaged";
 /// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#911-copies-that-wait)).
 const KEPT: &str = "kept";
 
+/// How many files of a blob directory are listed at most for each sealed blob looked for in
+/// it: past them, as where another space keeps many more, asking about each is quicker.
+const LISTED_FOR_EACH: usize = 16;
+
 /// How many bytes of a file a check reads at a time.
 const CHECK_CHUNK: usize = 1024 * 1024;
 
@@ -85,6 +89,31 @@ impl BlobFiles {
 	/// Whether the replica holds the sealed blob.
 	pub(crate) fn holds(&self, sealed: &Hash) -> bool {
 		self.path(sealed).is_file()
+	}
+
+	/// Of these sealed blobs, those that the replica holds, in the same order, as
+	/// [`BlobFiles::holds`] says of each. Those of one directory, which come together if they
+	/// are ordered, are looked for in a list of its files: asking the file system about one
+	/// file takes about as long as listing a directory of dozens, and a space has a blob for
+	/// each version of each file.
+	pub(crate) fn held_of(&self, sealed: &[Hash]) -> Vec<Hash> {
+		let place = |sealed: &Hash| (sealed.algorithm(), sealed.digest()[0]);
+		let mut held = Vec::with_capacity(sealed.len());
+		for together in sealed.chunk_by(|one, next| place(one) == place(next)) {
+			let listed = match together {
+				[first, _, ..] => self
+					.path(first)
+					.parent()
+					.and_then(|directory| files_up_to(directory, together.len() * LISTED_FOR_EACH)),
+				_ => None,
+			};
+			held.extend(together.iter().filter(|sealed| {
+				listed
+					.as_ref()
+					.map_or_else(|| self.holds(sealed), |names| names.contains(&hex(sealed)))
+			}));
+		}
+		held
 	}
 
 	/// Opens the file of a sealed blob.
@@ -686,6 +715,25 @@ fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
 	entries.map(|entry| Ok(entry?.path())).collect()
 }
 
+/// The names of the files in a directory, none if it does not exist; `None` if it has more
+/// than `most` entries, or one that is no plain file, such as a link, or cannot be read.
+fn files_up_to(directory: &Path, most: usize) -> Option<BTreeSet<String>> {
+	let entries = match fs::read_dir(directory) {
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+		entries => entries.ok()?,
+	};
+	let mut names = BTreeSet::new();
+	for (n, entry) in entries.enumerate() {
+		let entry = entry.ok()?;
+		if n >= most || !entry.file_type().ok()?.is_file() {
+			return None;
+		}
+		// A name that is not Unicode is no blob's.
+		names.extend(entry.file_name().into_string().ok());
+	}
+	Some(names)
+}
+
 fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 	match result {
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -702,4 +750,65 @@ pub(crate) fn sync_directory(directory: &Path) {
 	}
 	#[cfg(not(unix))]
 	let _ = directory;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Looking for many sealed blobs at once finds those that looking for each does, whatever
+	/// else their directories hold.
+	#[test]
+	fn many_blobs_are_found_as_each_is() {
+		let root = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-blobs-found-{}", std::process::id()),
+		);
+		let space = nibkeep_testkit::TestRng::new("found").space_id();
+		let spaces = root.join("spaces").join(space.to_string());
+		let blobs = BlobFiles::of_log(&spaces.join("log.sqlite"), space);
+		let all: Vec<Hash> = (0..4_000_u32)
+			.map(|n| Hash::of(&n.to_le_bytes()))
+			.collect::<BTreeSet<Hash>>()
+			.into_iter()
+			.collect();
+		let of = |byte: u8| -> Vec<Hash> {
+			let own = all.iter().filter(|sealed| sealed.digest()[0] == byte);
+			own.copied().collect()
+		};
+		let keep = |sealed: &Hash| {
+			let path = blobs.path(sealed);
+			fs::create_dir_all(path.parent().expect("a directory")).expect("creates");
+			fs::write(path, b"sealed").expect("writes");
+		};
+		// Directory 0 is missing, 1 holds every other blob, 2 a directory in the place of one,
+		// and 3 many files beside them, as where another space keeps more.
+		of(1).iter().step_by(2).for_each(keep);
+		of(2).iter().skip(1).for_each(keep);
+		fs::create_dir(blobs.path(&of(2)[0])).expect("creates");
+		of(3).iter().skip(1).for_each(keep);
+		let beside = blobs.path(&of(3)[0]).with_file_name("beside");
+		for n in 0..of(3).len() * LISTED_FOR_EACH {
+			fs::write(beside.with_extension(n.to_string()), b"").expect("writes");
+		}
+		let looked_for: Vec<Hash> = all
+			.iter()
+			.copied()
+			.filter(|sealed| sealed.digest()[0] < 5)
+			.collect();
+		let one_by_one = |sealed: &[Hash]| -> Vec<Hash> {
+			let held = sealed.iter().filter(|sealed| blobs.holds(sealed));
+			held.copied().collect()
+		};
+		let held = blobs.held_of(&looked_for);
+		assert_eq!(held, one_by_one(&looked_for));
+		assert!(held.len() > 20, "{} blobs found", held.len());
+		// Also one alone in its directory, and in no order.
+		for few in [&looked_for[..0], &of(1)[..1], &of(1)[1..2]] {
+			assert_eq!(blobs.held_of(few), one_by_one(few));
+		}
+		let backwards: Vec<Hash> = looked_for.iter().rev().copied().collect();
+		assert_eq!(blobs.held_of(&backwards), one_by_one(&backwards));
+		let _ = fs::remove_dir_all(&root);
+	}
 }

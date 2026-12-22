@@ -86,7 +86,7 @@ const STATEMENTS_KEPT: usize = 128;
 /// Of the fields of entities, by the entity their statements show under, those whose value
 /// is a merge of edits made apart, or may be in conflict, are noted, so that neither a
 /// search nor a list of conflicts reads every statement.
-const SCHEMA: &str = "
+const TABLES: &str = "
 	CREATE TABLE entities (
 		n INTEGER PRIMARY KEY,
 		id BLOB NOT NULL UNIQUE
@@ -106,7 +106,6 @@ const SCHEMA: &str = "
 		superseded_counter INTEGER,
 		content BLOB NOT NULL
 	);
-	CREATE INDEX statements_by_field ON statements (entity, field, id);
 	CREATE INDEX statements_by_reference ON statements (reference, field, id)
 		WHERE reference IS NOT NULL;
 	CREATE INDEX statements_in_field ON statements (field, entity, id);
@@ -178,6 +177,23 @@ const SCHEMA: &str = "
 	CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 ";
 
+/// The indexes that keep reading a field from depending on how many values it had, which came
+/// after the tables of this format version: an opened file that lacks them gets them, and
+/// keeps its version, as SQLite keeps every index a file has in step whichever program writes,
+/// so that programs without them share it.
+///
+/// Of an entity's field, the current statements stand together before those superseded, as
+/// null sorts first. This index takes the place of one without the time of supersession, with
+/// which reading the current statements passed over the earlier ones. The other two tell at
+/// once whether a retraction took away a statement of an entity that another replaced.
+const INDEXES: &str = "
+	DROP INDEX IF EXISTS statements_by_field;
+	CREATE INDEX IF NOT EXISTS statements_of_field
+		ON statements (entity, field, superseded_millis, id);
+	CREATE INDEX IF NOT EXISTS replaced_by ON replaced (replaced);
+	CREATE INDEX IF NOT EXISTS removed_of_entity ON removed (entity);
+";
+
 /// The columns that a recorded statement is read from, in the order [`recorded`] reads
 /// them, from the tables of [`FROM_RECORDED`].
 const RECORDED: &str = "s.id, e.id, s.field, s.content, s.recorded_millis, s.recorded_counter,
@@ -246,6 +262,8 @@ pub struct StateFile {
 	/// a transaction, or a part of one, that is left out are forgotten with it, as it may
 	/// have numbered them; and all of them once there are [`NUMBERS_KEPT`].
 	numbers: RefCell<HashMap<EntityId, i64>>,
+	/// How many steps SQLite took in the file's queries, as [`StateFile::steps`] says.
+	steps: Cell<u64>,
 }
 
 impl Drop for StateFile {
@@ -280,6 +298,7 @@ impl StateFile {
 			derived: Cell::new(false),
 			lost: Cell::new(false),
 			numbers: RefCell::default(),
+			steps: Cell::new(0),
 		})
 	}
 
@@ -339,6 +358,21 @@ impl StateFile {
 	/// Returns an error if the database fails.
 	pub fn data_version(&self) -> Result<i64, StoreError> {
 		crate::file::data_version(self.connection()?).map_err(database_error)
+	}
+
+	/// How many steps SQLite's virtual machine took in the queries of the file since it was
+	/// opened. They follow what the queries read and nothing else, so a test can tell by them,
+	/// on any computer, whether something reads more as a library grows.
+	#[must_use]
+	pub const fn steps(&self) -> u64 {
+		self.steps.get()
+	}
+
+	/// Counts the steps that a query took, and has it count anew.
+	fn count_steps(&self, query: &rusqlite::Statement<'_>) {
+		let steps = query.reset_status(rusqlite::StatementStatus::VmStep);
+		self.steps
+			.set(self.steps.get() + u64::try_from(steps).unwrap_or(0));
 	}
 
 	/// What SQLite's own check of the database finds wrong, nothing if it is sound: it reads
@@ -652,7 +686,11 @@ impl StateFile {
 	fn exists(&self, sql: &str, parameters: impl rusqlite::Params) -> Result<bool, StoreError> {
 		self.connection()?
 			.prepare_cached(sql)
-			.and_then(|mut statement| statement.exists(parameters))
+			.and_then(|mut statement| {
+				let exists = statement.exists(parameters);
+				self.count_steps(&statement);
+				exists
+			})
 			.map_err(|error| self.ending(database_error(error)))
 	}
 
@@ -673,6 +711,8 @@ impl StateFile {
 			while let Some(row) = rows.next().map_err(database_error)? {
 				found.push(read(row)?);
 			}
+			drop(rows);
+			self.count_steps(&statement);
 			Ok(found)
 		};
 		rows().map_err(|error| self.ending(error))
@@ -688,7 +728,11 @@ impl StateFile {
 		self.wrote.set(true);
 		self.connection()?
 			.prepare_cached(sql)
-			.and_then(|mut statement| statement.execute(parameters))
+			.and_then(|mut statement| {
+				let changed = statement.execute(parameters);
+				self.count_steps(&statement);
+				changed
+			})
 			.map_err(|error| self.ending(database_error(error)))
 	}
 
@@ -843,8 +887,14 @@ fn open_database(
 	let version: i64 = transaction
 		.pragma_query_value(None, "user_version", |row| row.get(0))
 		.map_err(database_error)?;
+	let mut made = true;
 	match version {
-		FORMAT => {}
+		// The file answers without them too, only slower: where they cannot be made now, as on
+		// a full disk, the next opening tries again.
+		FORMAT => match transaction.execute_batch(INDEXES).map_err(database_error) {
+			Err(StoreError::Database(_)) => made = false,
+			result => result?,
+		},
 		0 => {
 			let tables: i64 = transaction
 				.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
@@ -852,7 +902,8 @@ fn open_database(
 			if tables > 0 {
 				return Err(damaged("it has tables but no format version"));
 			}
-			transaction.execute_batch(SCHEMA).map_err(database_error)?;
+			transaction.execute_batch(TABLES).map_err(database_error)?;
+			transaction.execute_batch(INDEXES).map_err(database_error)?;
 			transaction
 				.pragma_update(None, "user_version", FORMAT)
 				.map_err(database_error)?;
@@ -865,7 +916,12 @@ fn open_database(
 			)));
 		}
 	}
-	transaction.commit().map_err(database_error)?;
+	if made {
+		transaction.commit().map_err(database_error)?;
+	} else {
+		// It rolls back, if the error did not already.
+		drop(transaction);
+	}
 	// A commit that a power cut loses is taken in again from the log file, so the state
 	// file need not wait for the disk at every commit: the write-ahead log keeps it
 	// consistent, possibly behind.
@@ -1107,20 +1163,16 @@ impl Statements for StateFile {
 		)
 	}
 
-	/// In one query, which goes through the index of fields and reads the row of a statement,
-	/// to see whether it is current, only if it replaced others, which most did not. Looking
-	/// up every statement of the field by its ID instead would read pages from all over the
-	/// file, and a field with hundreds of values, such as the cast of a film, is looked at
-	/// each time one is added.
+	/// In one query, which goes through the current statements of the field in the index of
+	/// fields, without reading their rows, which are all over the file: a field with hundreds
+	/// of values, such as the cast of a film, is looked at each time one is added.
 	fn has_history(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
-		let current = self.query(
-			"SELECT coalesce(max(superseded_millis IS NULL), 0) FROM statements
-				WHERE entity = ?1 AND field = ?2
+		self.exists(
+			"SELECT 1 FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded_millis IS NULL
 					AND EXISTS (SELECT 1 FROM replaced WHERE replaced.id = statements.id)",
 			params![self.held_number(entity)?, field.as_str()],
-			|row| row.get::<_, bool>(0).map_err(database_error),
-		)?;
-		Ok(current.into_iter().next().unwrap_or(false))
+		)
 	}
 
 	fn of_entity(
@@ -1151,10 +1203,21 @@ impl Statements for StateFile {
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
+		// Each field after the last by one look into the index of fields, and whether it has a
+		// current statement by another, rather than a walk through every statement.
 		self.query(
-			"SELECT DISTINCT field FROM statements
-				WHERE entity = ?1 AND superseded_millis IS NULL
-				ORDER BY field",
+			"WITH RECURSIVE fields(name) AS (
+				SELECT min(field) FROM statements WHERE entity = ?1
+				UNION ALL
+				SELECT (SELECT min(field) FROM statements WHERE entity = ?1 AND field > name)
+					FROM fields WHERE name IS NOT NULL
+			)
+			SELECT name FROM fields
+				WHERE name IS NOT NULL AND EXISTS (
+					SELECT 1 FROM statements
+						WHERE entity = ?1 AND field = name AND superseded_millis IS NULL
+				)
+				ORDER BY name",
 			[self.held_number(entity)?],
 			|row| field_name(row, 0),
 		)
@@ -1503,6 +1566,23 @@ impl Statements for StateFile {
 			)?;
 		}
 		Ok(())
+	}
+
+	/// In one query, which looks at the retractions that named the entity, and at those of the
+	/// earlier form, which programs no longer write. One of secret statements takes away none
+	/// that the file holds.
+	fn may_have_removed_edited(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<bool, StoreError> {
+		self.exists(
+			"SELECT 1 FROM removed r CROSS JOIN statements s ON s.id = r.id
+				WHERE r.entity IN (?1, X'')
+					AND EXISTS (SELECT 1 FROM replaced WHERE replaced.replaced = r.id)
+					AND s.entity = ?2 AND s.field = ?3",
+			params![entity.as_bytes(), self.held_number(entity)?, field.as_str()],
+		)
 	}
 }
 
@@ -1921,6 +2001,86 @@ mod tests {
 		let mut bytes = [0; 16];
 		bytes[0] = first;
 		EntityId::from_random_bytes(bytes)
+	}
+
+	/// A file that a program without the indexes of [`INDEXES`] made, or wrote to since, gets
+	/// them when it is opened, keeps its version for that program, and answers as before.
+	#[test]
+	fn a_file_without_the_later_indexes_gets_them() {
+		let (directory, mut state) = opened("later-indexes");
+		let indexes = |state: &StateFile| {
+			state
+				.query(
+					"SELECT name, sql FROM sqlite_schema WHERE type = 'index' ORDER BY name",
+					[],
+					|row| {
+						let name: String = row.get(0).map_err(database_error)?;
+						let sql: Option<String> = row.get(1).map_err(database_error)?;
+						Ok((name, sql))
+					},
+				)
+				.expect("lists")
+		};
+		let made = indexes(&state);
+		state
+			.connection()
+			.expect("open")
+			.execute_batch(
+				"DROP INDEX statements_of_field;
+				DROP INDEX replaced_by;
+				DROP INDEX removed_of_entity;
+				CREATE INDEX statements_by_field ON statements (entity, field, id);",
+			)
+			.expect("goes back");
+		let before = indexes(&state);
+		assert_ne!(before, made);
+		let field: FieldName = "org.example.x".parse().expect("a field name");
+		let ids = [1, 2].map(|n| StatementId::from_random_bytes([n; 16]));
+		state.begin().expect("begins");
+		for id in ids {
+			let statement = Statement::new(id, entity(1), field.clone(), Value::Integer(1));
+			state
+				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
+				.expect("puts");
+		}
+		let at = Timestamp::new(2, 0);
+		state
+			.supersede(Scope::Entity(entity(1)), [ids[0]], at)
+			.expect("supersedes");
+		state.commit().expect("commits");
+		let answers = |state: &StateFile| {
+			let current = state.current_of_field(entity(1), &field).expect("reads");
+			let current: Vec<StatementId> = current.iter().map(|each| each.statement.id).collect();
+			assert_eq!(current, [ids[1]]);
+			assert_eq!(state.of_field(entity(1), &field).expect("reads"), ids);
+			let fields = state.current_fields(entity(1)).expect("reads");
+			assert_eq!(fields, std::slice::from_ref(&field));
+		};
+		let again = |state: StateFile| {
+			drop(state);
+			let key = TestRng::new("later-indexes").key();
+			let path = directory.join("state.sqlite");
+			StateFile::open(&path, &key, TestRng::new("again")).expect("opens again")
+		};
+		let run = |state: &StateFile, sql: &str| {
+			let connection = state.connection().expect("open");
+			connection.execute_batch(sql).expect("runs");
+		};
+		// Where one cannot be made, here as its name is taken, the file opens as it is.
+		run(&state, "CREATE TABLE replaced_by (n INTEGER)");
+		let state = again(state);
+		assert_eq!(indexes(&state), before);
+		answers(&state);
+		run(&state, "DROP TABLE replaced_by");
+		let state = again(state);
+		assert_eq!(indexes(&state), made);
+		answers(&state);
+		assert_eq!(
+			state.integrity_problems().expect("checks"),
+			Vec::<String>::new()
+		);
+		drop(state);
+		let _ = fs::remove_dir_all(directory);
 	}
 
 	#[test]

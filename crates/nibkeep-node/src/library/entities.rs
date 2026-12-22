@@ -7,7 +7,7 @@ use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{LINKED_PERSON, NAME, USER};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::{Layers, Memory, Recorded, Statements};
+use nibkeep_model::storage::{Layers, Memory, Overlay, Recorded, Statements};
 use nibkeep_model::{
 	FieldDef, FieldName, Languages, Multiplicity, Operation, Qualifiers, Resolution, State,
 	Statement, Tag, TypeName, Types, Value, content, fields, presence_on,
@@ -597,8 +597,9 @@ impl Library {
 					_ => {}
 				}
 			}
-			// Each edit sees the ones before it, in a copy of the entity's part of the state.
-			let mut working = state.excerpt(entity)?;
+			// Each edit sees the ones before it, written over the state in memory: a copy of the
+			// entity's part would read every value it ever had.
+			let mut working = State::in_storage(Overlay::new(state.storage()));
 			let at = Timestamp::new(wall_millis, 0);
 			let mut operations = Vec::new();
 			for edit in edits {
@@ -2388,26 +2389,82 @@ mod tests {
 	use super::*;
 	use crate::NewLibrary;
 
-	#[test]
-	fn a_space_read_in_parts_lists_what_it_lists_read_at_once() {
-		let mut rng = TestRng::new("in parts");
+	/// A library in a directory of its own, which the test removes.
+	fn library(name: &str, now: u64, rng: &mut TestRng) -> (std::path::PathBuf, Library) {
 		let directory = nibkeep_testkit::empty_directory(
 			std::env::temp_dir(),
-			&format!("nibkeep-entities-in-parts-{}", std::process::id()),
+			&format!("nibkeep-entities-{name}-{}", std::process::id()),
 		);
-		let now = millis_at("2026-10-24", 12, 0);
 		let protection = NewProtection::Passphrase(
 			"correct horse",
 			PassphraseParams::new(64, 1, 1).expect("valid"),
 		);
-		let mut library = Library::create(
+		let library = Library::create(
 			&directory,
 			&NewLibrary::new("Ada", "laptop", "nib"),
 			&protection,
 			now,
-			&mut rng,
+			rng,
 		)
 		.expect("creates");
+		(directory, library)
+	}
+
+	/// How much setting a field reads of the state, in SQLite's steps, does not depend on how
+	/// many values the field had, also where values of it and of another field were removed.
+	#[test]
+	fn setting_a_field_reads_none_of_its_earlier_values() {
+		let mut rng = TestRng::new("earlier values");
+		let now = millis_at("2026-10-24", 12, 0);
+		let (directory, mut library) = library("earlier-values", now, &mut rng);
+		let space = library.personal_space();
+		let [note, other, kept] = ["local.note", "local.other", "local.kept"]
+			.map(|field| field.parse::<FieldName>().expect("a field name"));
+		let text = |n: u64| Value::Text(format!("value {n}"));
+		let entity = library
+			.create_entity(space, &[], vec![(kept, text(0))], now, &mut rng)
+			.expect("creates");
+		let steps = |library: &Library| {
+			let state = library
+				.space(space)
+				.expect("the space")
+				.stored
+				.log()
+				.state();
+			state.storage().ordinary().steps()
+		};
+		// Sets a field to `values`, a minute after the edit before, and says what it read.
+		let mut minute = 0;
+		let mut set = |library: &mut Library, field: &FieldName, values: Vec<Value>| {
+			minute += 1;
+			let at = now + minute * 60_000;
+			let before = steps(library);
+			let edits = vec![Edit::Set(field.clone(), values)];
+			let dating = Dating::today(at, 0).expect("a day");
+			library
+				.edit_entity(space, entity, edits, &dating, at, &mut rng)
+				.expect("sets");
+			steps(library) - before
+		};
+		for field in [&note, &other] {
+			set(&mut library, field, vec![text(1)]);
+			set(&mut library, field, vec![text(2)]);
+			set(&mut library, field, Vec::new());
+		}
+		let read: Vec<u64> = (0..200)
+			.map(|n| set(&mut library, &note, vec![text(n)]))
+			.collect();
+		assert!(read[10] > 0);
+		assert_eq!(read[199], read[10]);
+		drop(library);
+		let _ = std::fs::remove_dir_all(&directory);
+	}
+
+	#[test]
+	fn a_space_read_in_parts_lists_what_it_lists_read_at_once() {
+		let mut rng = TestRng::new("in parts");
+		let now = millis_at("2026-10-24", 12, 0);
+		let (directory, mut library) = library("in-parts", now, &mut rng);
 		let space = library.personal_space();
 		let mut made = Vec::new();
 		for n in 0..90 {

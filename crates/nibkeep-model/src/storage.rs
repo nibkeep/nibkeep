@@ -515,6 +515,22 @@ pub trait Statements {
 		ids: impl IntoIterator<Item = StatementId>,
 		removal: Removal,
 	) -> Result<(), Self::Error>;
+
+	/// Whether a retraction may have taken away a statement of an entity's field that another
+	/// statement replaced: `false` only if none did, and then no value of the field was edited
+	/// apart from its removal, which is told without reading the field's history. A storage
+	/// that can tell it at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn may_have_removed_edited(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<bool, Self::Error> {
+		has_removal_one_by_one(self, entity, field)
+	}
 }
 
 /// [`Statements::count_current`], by looking at each statement of the field in turn.
@@ -541,6 +557,21 @@ fn has_history_one_by_one<S: Statements + ?Sized>(
 ) -> Result<bool, S::Error> {
 	for id in storage.of_field(entity, field)? {
 		if !storage.replaced(id)?.is_empty() && !storage.is_superseded(id)? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// [`Statements::may_have_removed_edited`], by looking at each statement of the field in turn:
+/// whether a retraction named any, replaced or not.
+fn has_removal_one_by_one<S: Statements + ?Sized>(
+	storage: &S,
+	entity: EntityId,
+	field: &FieldName,
+) -> Result<bool, S::Error> {
+	for id in storage.of_field(entity, field)? {
+		if !storage.removals(id)?.is_empty() {
 			return Ok(true);
 		}
 	}
@@ -1305,6 +1336,21 @@ impl<S: Statements> Statements for Layers<S> {
 	) -> Result<(), S::Error> {
 		self.ordinary.note_removed(ids, removal)
 	}
+
+	/// Asks the ordinary storage, which holds all of them when no secret statement of the
+	/// field is opened: what an opened one replaced only its seal says.
+	fn may_have_removed_edited(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<bool, S::Error> {
+		let Ok(opened) = self.opened.of_field(entity, field);
+		if opened.is_empty() {
+			self.ordinary.may_have_removed_edited(entity, field)
+		} else {
+			has_removal_one_by_one(self, entity, field)
+		}
+	}
 }
 
 /// A storage that reads through to another, `base`, and keeps what is written to it in
@@ -1333,6 +1379,33 @@ impl<S: Statements> Overlay<'_, S> {
 		ids.into_iter()
 			.filter(|id| !self.top.statements.contains_key(id))
 			.collect()
+	}
+
+	/// Current statements of the base, without those that the overlay superseded or wrote
+	/// over, with those of `written`, statements written to it, that are current and that
+	/// `wanted` keeps, ordered by ID. What was superseded in the base stays so, and is not
+	/// looked at.
+	fn with_written<'a>(
+		&'a self,
+		base: Vec<Recorded<'a>>,
+		written: Vec<StatementId>,
+		wanted: impl Fn(&Statement) -> bool,
+	) -> Result<Vec<Recorded<'a>>, S::Error> {
+		let mut current = Vec::with_capacity(base.len());
+		for recorded in base {
+			let id = recorded.statement.id;
+			if self.top.statements.contains_key(&id)
+				|| (self.top.superseded.contains_key(&id) && self.is_superseded(id)?)
+			{
+				continue;
+			}
+			current.push(recorded);
+		}
+		if !written.is_empty() {
+			current.extend(self.current_of(written, wanted)?);
+			current.sort_by_key(|recorded| recorded.statement.id);
+		}
+		Ok(current)
 	}
 
 	/// Whether an entity has a current statement, as the overlay shows it.
@@ -1454,6 +1527,44 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		let base = self.unwritten(self.base.referring_to(entity)?);
 		let Ok(top) = self.top.referring_to(entity);
 		Ok(merged(base, top))
+	}
+
+	fn current_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let Ok(top) = self.top.of_field(entity, field);
+		self.with_written(self.base.current_of_field(entity, field)?, top, |_| true)
+	}
+
+	fn current_referring_to(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let Ok(top) = self.top.referring_to(entity);
+		let base = self.base.current_referring_to(entity, field)?;
+		self.with_written(base, top, |statement| statement.field == *field)
+	}
+
+	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, S::Error> {
+		let base = self.base.current_fields(entity)?;
+		if self.top.statements.is_empty() && self.top.superseded.is_empty() {
+			return Ok(base);
+		}
+		let Ok(top) = self.top.of_entity(entity);
+		let fields: BTreeSet<FieldName> = base
+			.into_iter()
+			.chain(top.into_iter().map(|(field, _)| field))
+			.collect();
+		let mut current = Vec::new();
+		for field in fields {
+			if !self.current_of_field(entity, &field)?.is_empty() {
+				current.push(field);
+			}
+		}
+		Ok(current)
 	}
 
 	fn entities(&self) -> Result<Vec<EntityId>, S::Error> {

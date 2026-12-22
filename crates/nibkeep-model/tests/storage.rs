@@ -233,6 +233,30 @@ where
 	Ok(())
 }
 
+/// Checks that a storage says that a removal may have taken away a statement of a field that
+/// another replaced wherever one did.
+fn finds_removed_edited<S>(state: &State<S>) -> Result<(), TestCaseError>
+where
+	S: Statements<Error = Infallible>,
+{
+	let storage = state.storage();
+	for id in (0..12).flat_map(|n| storage.replaced(statement_id(n)).infallible()) {
+		let Some(recorded) = storage.get(id).infallible() else {
+			continue;
+		};
+		let (entity, field) = (recorded.statement.entity, &recorded.statement.field);
+		let secret = storage.is_secret(id).infallible();
+		let removals = storage.removals(id).infallible();
+		if removals
+			.iter()
+			.any(|removal| removal.scope.covers(Some(entity), secret))
+		{
+			prop_assert!(storage.may_have_removed_edited(entity, field).infallible());
+		}
+	}
+	Ok(())
+}
+
 proptest! {
 	#[test]
 	fn opened_secrets_answer_as_if_kept_with_the_ordinary_statements(
@@ -305,6 +329,7 @@ proptest! {
 			written.apply(operation, *recorded).infallible();
 		}
 		same_removals(&layered, &written)?;
+		finds_removed_edited(&layered)?;
 
 		// Forgetting one, and then the rest, leaves what the ordinary statements alone say.
 		if let Some((first, _)) = secrets.first() {
@@ -498,6 +523,7 @@ proptest! {
 		same_answers(&overlay, &together)?;
 		same_history(&overlay, &together)?;
 		same_removals(&overlay, &together)?;
+		finds_removed_edited(&overlay)?;
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}
