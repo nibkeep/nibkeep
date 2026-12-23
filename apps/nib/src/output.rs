@@ -8019,10 +8019,11 @@ fn copies_text(copies: &Copies, output: &mut dyn Write) -> Result<(), CliError> 
 	Ok(())
 }
 
-/// What `nib migrate` found left in an older shape, or moved, with `moved`.
+/// What `nib migrate` found left in an older shape, or moved, with `moved`, and how many trees
+/// wait for the person's word.
 pub(crate) fn migrations(
 	migrated: &[nibkeep_node::Migrated],
-	moved: bool,
+	(moved, trees): (bool, usize),
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -8037,9 +8038,17 @@ pub(crate) fn migrations(
 				})
 			})
 			.collect();
-		return print_json(&json!({ "moved": moved, "migrations": migrations }), output);
+		let report = json!({ "moved": moved, "migrations": migrations, "trees": trees });
+		return print_json(&report, output);
 	}
-	if migrated.is_empty() {
+	if trees > 0 {
+		writeln!(
+			output,
+			"{} in the earlier shape of folders: nib migrate --trees shows them.",
+			count(trees, "tree is", "trees are"),
+		)?;
+	}
+	if migrated.is_empty() && trees == 0 {
 		writeln!(
 			output,
 			"Every value here is in its type's newest shape: nothing to migrate."
@@ -8056,10 +8065,67 @@ pub(crate) fn migrations(
 			count(migrated.entities, "entity", "entities"),
 		)?;
 	}
-	if !moved {
+	if !moved && !migrated.is_empty() {
 		writeln!(
 			output,
 			"nib migrate --yes moves them now; any write or sync here does too."
+		)?;
+	}
+	Ok(())
+}
+
+/// The trees that `nib migrate --trees` found, or turned into folders, with `turned`.
+pub(crate) fn earlier_trees(
+	trees: &[nibkeep_node::EarlierTree],
+	turned: bool,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let trees: Vec<serde_json::Value> = trees
+			.iter()
+			.map(|tree| {
+				json!({
+					"id": tree.id.to_string(),
+					"name": tree.name,
+					"files": tree.files,
+					"folder": tree.folder.as_ref().map(|folder| folder.display().to_string()),
+					"deleted": tree.deleted,
+				})
+			})
+			.collect();
+		return print_json(&json!({ "turned": turned, "trees": trees }), output);
+	}
+	if trees.is_empty() {
+		writeln!(
+			output,
+			"This space has no trees left: its folders are folders."
+		)?;
+		return Ok(());
+	}
+	for tree in trees {
+		let name = tree.name.clone().unwrap_or_else(|| tree.id.to_string());
+		let verb = if turned {
+			"is a folder now"
+		} else {
+			"is a tree"
+		};
+		let folder = (tree.folder.as_ref()).map_or_else(String::new, |folder| {
+			format!(", in {} here", folder.display())
+		});
+		let deleted = if tree.deleted { ", deleted" } else { "" };
+		writeln!(
+			output,
+			"{name} {verb}, with {}{folder}{deleted}.",
+			count(tree.files, "file", "files"),
+		)?;
+	}
+	if !turned {
+		writeln!(
+			output,
+			"nib migrate --trees --yes turns them into folders. Do it once every device that holds \
+			 this space has a version of NibKeep that knows folders: an older one no longer finds \
+			 them. Files, versions, commits and edits not committed stay as they are."
 		)?;
 	}
 	Ok(())

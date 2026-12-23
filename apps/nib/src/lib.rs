@@ -419,10 +419,19 @@ pub enum Command {
 	/// runs it by itself, so this shows what it has left, as on a device that may not edit
 	/// the space, or says why it failed. With --yes, moves them now. In the space chosen, or
 	/// the one --space names.
+	///
+	/// With --trees, shows the space's trees, the earlier shape of folders with commits, which
+	/// wait for your word, and with --yes turns them into folders. Their files, versions and
+	/// commits stay, and so does all that is on the disk, with edits not committed. Do it once
+	/// every device that holds the space has a version of NibKeep that knows folders: an older
+	/// one no longer finds the trees.
 	Migrate {
 		/// Moves them now.
 		#[arg(long)]
 		yes: bool,
+		/// The trees, the earlier shape of folders with commits.
+		#[arg(long)]
+		trees: bool,
 	},
 	/// Adds an entity of a type, with its values.
 	///
@@ -2846,12 +2855,28 @@ pub enum CliError {
 		/// Some of them, one per line, by short ID, name and types.
 		candidates: String,
 	},
+	/// A command that records or writes files, in a tree that no person turned into a folder
+	/// yet.
+	#[error(
+		"{0} is a tree, the earlier shape of a folder, and nothing is recorded in one: \
+		 nib migrate --trees tells how to turn this space's trees into folders"
+	)]
+	EarlierTree(String),
 	/// The engine failed.
 	#[error(transparent)]
-	Node(#[from] NodeError),
+	Node(NodeError),
 	/// Reading or writing failed.
 	#[error(transparent)]
 	Io(#[from] std::io::Error),
+}
+
+impl From<NodeError> for CliError {
+	fn from(error: NodeError) -> Self {
+		match error {
+			NodeError::EarlierTree(name) => Self::EarlierTree(name),
+			error => Self::Node(error),
+		}
+	}
 }
 
 /// How long the parts of a command took. A part that the command had no need of is `None`:
@@ -3208,7 +3233,10 @@ fn run_command<E: Environment>(
 			environment,
 			output,
 		),
-		Command::Migrate { yes } => {
+		Command::Migrate { yes, trees: true } => {
+			turn_trees_command(&mut library, *yes, cli.json, environment, output)
+		}
+		Command::Migrate { yes, trees: false } => {
 			migrate_command(&mut library, *yes, cli.json, environment, output)
 		}
 		_ => library_command(&mut library, cli, &folder, environment, timings, output),
@@ -6187,7 +6215,32 @@ fn migrate_command<E: Environment>(
 	} else {
 		library.pending_migrations(space)?
 	};
-	output::migrations(&migrated, yes, json, output)
+	let trees = library.earlier_trees(space)?.len();
+	output::migrations(&migrated, (yes, trees), json, output)
+}
+
+/// `nib migrate --trees`: the trees of the space, the earlier shape of folders with commits,
+/// and with `yes`, turning them into folders. In the space chosen, or else that of the tree
+/// whose folder the current folder is in.
+fn turn_trees_command<E: Environment>(
+	library: &mut Library,
+	yes: bool,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let here = match library.chosen_space() {
+		Some(chosen) => Some(chosen),
+		None => (library.earlier_root_at(&current_dir(environment)?)?).map(|(space, _)| space),
+	};
+	let space = here.unwrap_or_else(|| library.default_space());
+	let trees = if yes {
+		let now = environment.now();
+		library.turn_trees_into_folders(space, now, environment.rng())?
+	} else {
+		library.earlier_trees(space)?
+	};
+	output::earlier_trees(&trees, yes, json, output)
 }
 
 /// Runs `nib new`, in the personal space: adds an entity of a type, with values as
