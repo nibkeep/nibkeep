@@ -52,7 +52,7 @@ their text
 - A text between markers that is not empty and does not end with a line feed gets one.
 - A marker with an empty label is the seven characters alone.
 
-A tree's files take the labels `ours`, `original` and `theirs`.
+Files in a place take the labels `ours`, `original` and `theirs`.
 
 ## 5. Test vectors
 

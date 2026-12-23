@@ -1,6 +1,6 @@
 # Sync
 
-- **Version:** 3
+- **Version:** 4
 
 This specification describes how replicas pair, how a user is invited to a space, and how replicas sync their spaces over the home network ([6.10](../Design.md#610-users-people-and-devices)). The [technical design](../Technical-design.md#10-sync-between-devices) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md). Later versions add relays.
 
@@ -13,7 +13,7 @@ On each replica, one program runs the replica's endpoint, and both connects and 
 
 ## 1. Connections
 
-Replicas connect with [iroh](https://www.iroh.computer/) 1.x: QUIC with TLS 1.3, where each side proves an Ed25519 key, its *endpoint key*. TLS's only key exchange is X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)), the hybrid of ML-KEM-768 and X25519 ([technical design](../Technical-design.md#4-cryptography)). Version 1 offered X25519 and the NIST curves instead, so replicas of versions 1 and 2 find no key exchange in common and do not connect. Version 3 carries the keys of suite 2 of signatures ([Cryptography](crypto.md#4-signatures)), so its protocols have new names, and replicas of versions 2 and 3 do not connect either. Three protocols are named by their ALPN: `nibkeep/pair/2` for pairing (section 2), `nibkeep/sync/2` for syncing (section 3), and `nibkeep/invite/2` for invitations to a space (section 7).
+Replicas connect with [iroh](https://www.iroh.computer/) 1.x: QUIC with TLS 1.3, where each side proves an Ed25519 key, its *endpoint key*. TLS's only key exchange is X25519MLKEM768 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)), the hybrid of ML-KEM-768 and X25519 ([technical design](../Technical-design.md#4-cryptography)). Version 1 offered X25519 and the NIST curves instead, so replicas of versions 1 and 2 find no key exchange in common and do not connect. Version 3 carries the keys of suite 2 of signatures ([Cryptography](crypto.md#4-signatures)), so its protocols have new names, and replicas of versions 2 and 3 do not connect either. Version 4 sends the recipes of files' versions, and spaces whose files have one home each ([Files and folders](files.md)), which an engine of version 3 would show without their contents and not pass on whole. So its protocols have new names again, and replicas of versions 3 and 4 do not connect. A replica that finds another on the network that offers only earlier names says that it needs an update. Three protocols are named by their ALPN: `nibkeep/pair/3` for pairing (section 2), `nibkeep/sync/3` for syncing (section 3), and `nibkeep/invite/3` for invitations to a space (section 7).
 
 **Endpoint keys.** A replica's endpoint key is the Ed25519 key whose 32-byte secret BLAKE3 derives from the 32 bytes of the replica's signing key, with the context `nibkeep 2026-10 endpoint key`. Its public key, the *endpoint ID*, is in the replica's record ([Identity](identity.md#1-users-people-devices-and-replicas)). A new signing key brings a new endpoint key.
 
@@ -63,7 +63,7 @@ The pairing key only authenticates: the space keys travel sealed to the joiner's
 
 ## 3. Syncing
 
-The side that connects with `nibkeep/sync/2` is the *initiator*, the other the *responder*.
+The side that connects with `nibkeep/sync/3` is the *initiator*, the other the *responder*.
 
 **Hello.** The initiator sends `[1, key, signature]`, then the responder does: its replica's short key, and its Ed25519 signature, of its key's Ed25519 half alone ([Cryptography](crypto.md#4-signatures)), with the context `nibkeep sync hello`, of the canonical encoding of `[binding, own endpoint ID, peer's endpoint ID]`, with the endpoint IDs as 32-byte strings. Each side checks the signature with the key, and refuses (`[0, 2]`) a peer that is not a replica of any space it holds (section 4). The hello's proof only has to hold while the connection is made, as TLS's does, so Ed25519 alone signs it, and the key's ID names the peer ([technical design](../Technical-design.md#41-hybrid-signatures)).
 
@@ -83,22 +83,30 @@ For that sync alone, it then syncs that space with the initiator as with a repli
 
 | Item | Timestamp | ID: the BLAKE3 hash of the canonical encoding of |
 | --- | --- | --- |
-| An accepted change | the milliseconds of the change's timestamp | `[0, change ID, complete]`, where `complete` is `true` if the replica holds the change's sealed payload and a wrapped key |
+| An accepted change | the milliseconds of the change's timestamp | `[0, change ID, complete]`, where `complete` is `true` if the replica holds the change's sealed payload and a wrapped key, and lacks no recipe of it (below) |
 | A wrapped record key | 0 | `[1, statement ID, wrapped key]` |
 | A wrapped blob key | 0 | `[2, sealed hash, wrapped blob key]` |
 | A page of an account of copies that the replica keeps, its own or of a replica that counts in the space ([Log](log.md#11-accounts-of-copies)) | the milliseconds of its issue | `[4, page hash]`, where `page hash` is the BLAKE3 hash of the page's encoding, as a hash |
 
-The initiator sends `[3, space, message]` with its first negentropy message, the responder answers `[3, space, message]`, and so on until the initiator's negentropy has nothing more to send. The initiator then knows which items each side lacks. A change complete on one side only shows as two items, so the side that lacks its payload or key gets them.
+The initiator sends `[3, space, message]` with its first negentropy message, the responder answers `[3, space, message]`, and so on until the initiator's negentropy has nothing more to send. The initiator then knows which items each side lacks. A change complete on one side only shows as two items, so the side that lacks something of it gets it.
+
+A replica *lacks the recipe* of a change if it opened the payload, and that names one ([Log](log.md#5-payloads-and-secret-fields)), which the replica does not hold, unless
+
+- the version came back from a pack that the replica holds ([Files and folders](files.md#6-packs));
+- a pack covers the version, and the replica keeps no pack of the length that its statement gives ([Storage policies](policies.md#6-what-a-replica-keeps));
+- or the replica deleted the recipe because it named a purged content ([Files and folders](files.md#7-purging-versions)).
+
+So no replica goes without a recipe because of a pack that nobody can give it, and two that need nothing of each other agree, whether one holds the recipe and the other a pack or not.
 
 **Sending.** The initiator sends the items that the responder lacks. Then it asks for those it lacks itself, at most 65,536 at a time, with `[5, space, wanted]` and their IDs; the responder answers with those of them that it holds, then `[6, space]`. The responder takes a message for the next space, or the end, as the end of this one.
 
-A space may have ended a peer's replica: its member left or was removed, it is an AI agent's where the space allows none ([Identity](identity.md#9-members-and-invitations)), or its choice that stands does not hold the space ([Identity](identity.md#8-spaces-of-ones-own)). To such a peer, each side sends only the changes that ended it and what they build on, and no keys or blobs; the rest stays in the set, so neither side asks for what the other holds.
+A space may have ended a peer's replica: its member left or was removed, it is an AI agent's where the space allows none ([Identity](identity.md#9-members-and-invitations)), or its choice that stands does not hold the space ([Identity](identity.md#8-spaces-of-ones-own)). To such a peer, each side sends only the changes that ended it and what they build on, and no keys, recipes or blobs; the rest stays in the set, so neither side asks for what the other holds.
 
 Items are sent as:
 
 | Message | Item |
 | --- | --- |
-| `[4, space, 0, change, payload, keys]` | A change, with its sealed payload, or `null` if the sender lacks it, and its wrapped keys, an array |
+| `[4, space, 0, change, payload, keys, recipe]` | A change, with its sealed payload, or `null` if the sender lacks it, its wrapped keys, an array, and its sealed recipe, or `null` if the sender has none |
 | `[4, space, 1, statement, wrapped key]` | A wrapped record key |
 | `[4, space, 2, sealed hash, wrapped blob key]` | A wrapped blob key |
 | `[4, space, 3, sealed hash, size]` | A sealed blob of `size` bytes, which follows in messages `[7, bytes]`, each of at most 1 MiB, sent only when asked for |
@@ -106,7 +114,7 @@ Items are sent as:
 
 Changes come first, parents before the changes that build on them, then wrapped record keys, wrapped blob keys and pages of accounts. The receiver accepts each as the [log](log.md#2-accepting-changes) says, and drops what it rejects without ending the sync. From a peer whose replica the space ended, it also drops each of the peer's own changes that builds on one of the changes that ended it, or on a change it does not hold; what that peer passes on of others' changes it takes as from anyone.
 
-The receiver keeps a sealed blob only if it holds a wrapped key for its sealed hash, which comes before the blob, and the blob's BLAKE3 hash is the sealed hash. It records the blob as checked, as it read it whole, together with the others as the space's sync ends. Such a blob replaces a damaged copy kept aside ([Storage](storage.md#3-blobs)). Of a blob without a key, it writes nothing. It writes no blob, and no sealed payload of an ordinary change, after which its disk would have less than 1 GiB free. It still takes such a change's header, and the payload comes at a later sync. It reports how many blobs and payloads it refused, and goes on with the rest. It keeps a page of an account as the [log](log.md#11-accounts-of-copies) says. What it reports as received counts only the changes, keys and blobs it kept.
+The receiver keeps a sealed blob only if it holds a wrapped key for its sealed hash, which comes before the blob, and the blob's BLAKE3 hash is the sealed hash. It records the blob as checked, as it read it whole, together with the others as the space's sync ends. Such a blob replaces a damaged copy kept aside ([Storage](storage.md#3-blobs)). Of a blob without a key, it writes nothing. It writes no blob, and no sealed payload of an ordinary change, after which its disk would have less than 1 GiB free. It still takes such a change's header, and the payload comes at a later sync. It reports how many blobs and payloads it refused, and goes on with the rest. It keeps a page of an account as the [log](log.md#11-accounts-of-copies) says. It keeps a change's recipe if the change's payload names it, as the [log](log.md#5-payloads-and-secret-fields) says, and refuses one whose envelope is longer than 1 MiB and 64 bytes. What it reports as received counts only the changes, keys and blobs it kept.
 
 **Asking for blobs.** Once the initiator has received what it asked for, each side asks for the sealed blobs of the space that it keeps ([Storage policies](policies.md#6-what-a-replica-keeps)) and lacks, among those for which it holds a wrapped key in the space. It asks only for those that the other side's latest account lists, or for all of them if it keeps no account of the other side in the space ([Log](log.md#11-accounts-of-copies)); that side brought its account up to date as the space's sync began. Of the blobs of one content, it asks only for the one with the smallest sealed hash, and not even that one if it holds one with a smaller sealed hash still.
 
@@ -124,7 +132,7 @@ The responder answers `[12, space, answers]`, one for each challenge, in their o
 
 Before it answers for a blob, the responder records a hold of it in its sync records (section 5), and it removes no blob that it holds so. The remover counts an answer as proof only if its own copy gives the same, and for 8 minutes after it sent the challenge.
 
-**Ending.** After the last space, the initiator sends `[8]`, the responder answers `[8]`, and the connection closes. By then each side has saved what it received. Each side then gives the keys it holds to the replicas that lack them, and makes a new key if its newest is not safe ([Identity](identity.md#4-revoking-replicas)), for the next sync to carry. It also deletes the copies of its device's checkouts whose content a purge it received took away, and their records, where the copies are unchanged, as the hashes of the contents they held before the sync tell ([technical design](../Technical-design.md#92-checkouts)).
+**Ending.** After the last space, the initiator sends `[8]`, the responder answers `[8]`, and the connection closes. By then each side has saved what it received. Each side then finishes the purges that wait for another source of what they leave, reading back the packs that these need first ([Files and folders](files.md#7-purging-versions)). The program with the sync role reads back the other packs that came, afterwards and by itself ([Files and folders](files.md#6-packs)). It gives the keys it holds to the replicas that lack them, and makes a new key if its newest is not safe ([Identity](identity.md#4-revoking-replicas)), for the next sync to carry. It also deletes the copies of its device's checkouts whose content a purge it received took away, and their records, where the copies are unchanged, as the hashes of the contents they held before the sync tell ([technical design](../Technical-design.md#92-checkouts)).
 
 ## 4. Who syncs
 

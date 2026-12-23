@@ -239,13 +239,19 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Password records:** importers and exporters for CSV and KeePass's KDBX, perhaps as plugins; and an outside security review.
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
 - **Recovery** with no backup, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: with relays, or when there is a need.
-- **Thin clients,** and old versions thinned out by policy, when a phase needs them.
+- **Thin clients,** and policies that keep fewer versions, when a phase needs them.
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log is at version 4, the sync protocol at version 3, and the export, the key file, plugins' packages, identity, cryptography and storage at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log is at version 5, the sync protocol at version 4, storage, identity, cryptography and the export at version 3, and the data model, storage policies, the key file and plugins' packages at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
+
+**Files and folders** ([specification](spec/files.md)) changed several formats at once, in one release, so that no library goes through them twice: one home for each file and folder in place of trees; recipes, packs and compressed blobs; smaller records in the log and state files; and what a sync sends. Every engine reads what the versions before wrote, and writes a replica's files anew as it first opens it. A device with an older engine does not sync with a newer one, so a space's devices are updated together. It is built in this order, and reaches `main` as a whole:
+
+1. homes, names, deletions, and commits that name a state, in the engine and `nib`, with the migrations;
+2. the new layouts of the log and state files, recipes, small blobs in a database, packs, and purges of some versions;
+3. live places.
 
 What comes next is meant to add to the formats, never to change them:
 
