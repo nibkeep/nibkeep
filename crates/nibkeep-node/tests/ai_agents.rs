@@ -567,6 +567,7 @@ fn an_ai_agent_migrates_nothing() {
 		of_types: vec![book],
 		replaces: vec![fields::NAME],
 		reads: Vec::new(),
+		waits_for: None,
 		run: to_title,
 	}]);
 	let at = devices.tick();

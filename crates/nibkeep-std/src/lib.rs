@@ -635,6 +635,7 @@ pub fn migrations() -> Vec<Migration> {
 		of_types: vec![FOLDER, FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY],
 		replaces: vec![IN_FOLDER],
 		reads: vec![PARENT_FOLDER, ALSO_IN],
+		waits_for: None,
 		run: one_home,
 	}]
 }
