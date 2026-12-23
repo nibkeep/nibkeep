@@ -39,6 +39,47 @@ pub struct Contents {
 	pub taken: BTreeMap<String, AtPath>,
 	/// What has no path, and why: of a folder without one, the folder alone.
 	pub apart: Vec<(EntityId, NoPath)>,
+	/// The paths of the folders that hold something in `apart`.
+	pub holding_apart: BTreeSet<String>,
+}
+
+impl Contents {
+	/// The folders in which nothing is but folders, each without those that are in it, by path.
+	#[must_use]
+	pub fn empty_folders(&self) -> Vec<EntityId> {
+		let mut holds: BTreeSet<&str> = BTreeSet::new();
+		let files = (self.paths.iter())
+			.filter(|(_, at)| !at.files.is_empty())
+			.filter_map(|(path, _)| folder_of(path));
+		for folder in files.chain(self.holding_apart.iter().map(String::as_str)) {
+			let mut way = Some(folder);
+			while let Some(folder) = way
+				&& holds.insert(folder)
+			{
+				way = folder_of(folder);
+			}
+		}
+		let mut empty: Vec<(&str, &AtPath)> = Vec::new();
+		for (path, at) in &self.paths {
+			let within = |folder: &str| {
+				(path.strip_prefix(folder)).is_some_and(|rest| rest.starts_with('/'))
+			};
+			if !at.folders.is_empty()
+				&& !holds.contains(path.as_str())
+				&& !empty.iter().any(|(folder, _)| within(folder))
+			{
+				empty.push((path, at));
+			}
+		}
+		(empty.into_iter())
+			.flat_map(|(_, at)| at.folders.iter().copied())
+			.collect()
+	}
+}
+
+/// The path of the folder that a path is in, or none for one at the top.
+fn folder_of(path: &str) -> Option<&str> {
+	path.rsplit_once('/').map(|(folder, _)| folder)
 }
 
 /// What is at one path. A folder there goes before every file, and the first of several is
@@ -83,6 +124,15 @@ struct Child {
 	/// what is at one path.
 	made: (bool, Option<Timestamp>, EntityId),
 	taken: Taken,
+}
+
+impl Child {
+	/// Whether it is there by itself. No deletion takes it, and it is no folder that only paths
+	/// in a tree name, which is there while something in it is.
+	fn is_there(&self) -> bool {
+		let (unsaid, ..) = self.made;
+		self.taken.is_empty() && !(unsaid && self.kind == Kind::Folder)
+	}
 }
 
 /// Something found below the folder asked for.
@@ -136,14 +186,15 @@ where
 			}
 			at += 1;
 		}
-		// What no deletion takes is there, and so are the folders on the way to it.
-		let mut shown: Vec<bool> = found
-			.iter()
-			.map(|found| found.child.taken.is_empty())
-			.collect();
+		// So are the folders on the way to what is there.
+		let mut shown: Vec<bool> = found.iter().map(|found| found.child.is_there()).collect();
+		let mut holding_apart = BTreeSet::new();
 		for at in (0..found.len()).rev() {
 			if let (true, Some(within)) = (shown[at], found[at].within) {
 				shown[within] = true;
+				if let (Err(Some(_)), Ok(folder)) = (&found[at].path, &found[within].path) {
+					holding_apart.insert(folder.clone());
+				}
 			}
 		}
 		let mut all: Vec<(Found, bool)> = found.into_iter().zip(shown).collect();
@@ -151,6 +202,7 @@ where
 		let mut contents = Contents {
 			folders: shown_as.into_iter().map(|(folder, _)| folder).collect(),
 			deleted,
+			holding_apart,
 			..Contents::default()
 		};
 		for (Found { child, path, .. }, shown) in all {
@@ -219,15 +271,15 @@ where
 		Ok((level, deleted))
 	}
 
-	/// Whether a folder is there: no deletion takes it, or not all that is in it.
+	/// Whether a folder is there, by itself or as something in it is.
 	fn is_shown(&self, folder: &Child) -> Result<bool, C::Error> {
-		if folder.taken.is_empty() {
+		if folder.is_there() {
 			return Ok(true);
 		}
 		let mut unread = vec![(folder.entity, folder.taken.clone())];
 		while let Some((folder, taken)) = unread.pop() {
 			for child in self.children(folder, &taken)? {
-				if child.taken.is_empty() {
+				if child.is_there() {
 					return Ok(true);
 				}
 				if child.kind == Kind::Folder {

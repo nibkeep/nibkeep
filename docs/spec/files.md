@@ -288,7 +288,7 @@ Before this specification, a folder with history was a *tree*, whose files held 
 **A tree is read as the folder that it becomes**, as if it had been turned into one before anything was recorded in it:
 
 - it is a folder at the top of the space;
-- the folders that the paths of its files name are folders in it, with the IDs that turning it gives them (below);
+- the folders that the paths of its files name are folders in it, with the IDs that turning it gives them (below). Such a folder is there only while something in it is;
 - what has a current path is in the folder that its path names, by the last name in it. The tree is the one that its last statement of a tree names, current or not. Of several current paths, the one recorded last counts, then the one with the greatest ID. Its own `org.nibkeep.name` does not count;
 - a path with a name that is empty, `.` or `..`, or that holds a zero byte, or with more than 255 folders, puts its thing in the tree's own folder, by the last name in it;
 - what names a tree without a path is in no folder.
@@ -300,6 +300,8 @@ A commit to a tree that lacks some of its parts on a replica is cut short for go
 - the tree itself becomes a folder: it keeps its ID and name, and its type becomes `std.folder`;
 - each folder that a path names becomes an entity, whose ID the migration derives from the tree, with the folder's path in it as the label. Its type, name and home, in this order, are what the label says by itself;
 - each thing in the tree, deleted or not, gets its home and its name from its path, in place of `std.in-tree`, `std.tree-path` and `std.committed-in`.
+
+Then the device of the person who asked deletes each folder that the paths of the tree named and in which nothing is left but folders, unless it is in another such folder. That statement counts as the fourth that the label says, after its type, name and home. So no folder comes back whose files were all deleted.
 
 Once a tree is a folder, every device that may edit the space runs the migration by itself on what still has a path in it, such as a file that a device committed there before it knew.
 

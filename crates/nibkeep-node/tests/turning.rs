@@ -380,6 +380,79 @@ fn a_trees_folder_on_this_device_is_a_place_with_the_edits_it_had() {
 }
 
 #[test]
+fn folders_in_which_everything_was_deleted_do_not_come_back() {
+	let mut rng = TestRng::new("emptied folders");
+	let nothing_more = |_: &rusqlite::Connection, _: &OldTree| {};
+	let (_, mut library, mut old, root) =
+		with_copy("emptied folders", Some(&nothing_more), &mut rng);
+	let personal = library.personal_space();
+	let added = [
+		("old/first.md", Did::Wrote("First\n")),
+		("old/deep/second.md", Did::Wrote("Second\n")),
+	];
+	old.commit(&mut library, "Add", &added, &mut rng);
+	let first = old.files["old/first.md"];
+	let deleted = [
+		("old/first.md", Did::Deleted),
+		("old/deep/second.md", Did::Deleted),
+	];
+	old.commit(&mut library, "Delete", &deleted, &mut rng);
+	let held = paths(&library, old.tree);
+	let before = log(&library, old.tree);
+	turn(&mut library, now() + 10_000, &mut rng);
+	assert_eq!(paths(&library, old.tree), held);
+	assert_eq!(log(&library, old.tree), before);
+	let now_there = status(&library, old.tree);
+	assert_eq!((now_there.changes, now_there.behind), (vec![], vec![]));
+	library.update_tree(personal, old.tree).expect("pulls");
+	assert!(!root.join("old").exists());
+	// A file that is written there again is the one it was.
+	write(&root, "old/first.md", "First\n");
+	let commit = Commit::new(Some("Again"));
+	library
+		.commit_tree(personal, old.tree, &commit, now() + 20_000, &mut rng)
+		.expect("commits");
+	assert_eq!(status(&library, old.tree).changes, []);
+	let there = library.tree_entries(personal, old.tree).expect("reads");
+	let again = there.iter().find(|entry| entry.path == "old/first.md");
+	assert_eq!(again.map(|entry| entry.entity), Some(first));
+	assert!(!there.iter().any(|entry| entry.path.starts_with("old/deep")));
+}
+
+#[test]
+fn an_empty_folder_that_a_person_made_beside_a_tree_stays() {
+	let mut rng = TestRng::new("empty beside a tree");
+	let (_, mut library) = library("empty beside a tree", &mut rng);
+	let personal = library.personal_space();
+	let mut old = OldTree::new(&mut library, "Site", now() + 1_000, &mut rng);
+	let added = [
+		("readme.md", Did::Wrote("one\n")),
+		("photos/first.md", Did::Wrote("First\n")),
+	];
+	old.commit(&mut library, "Start", &added, &mut rng);
+	let deleted = [("photos/first.md", Did::Deleted)];
+	old.commit(&mut library, "Delete", &deleted, &mut rng);
+	// A folder of the tree's name, with an empty one in it: both show as one with the tree.
+	let mut made = |name: &str, home: Option<EntityId>| {
+		let mut values = vec![(fields::NAME, Value::Name(Name::new(name)))];
+		values.extend(home.map(|home| (PARENT_FOLDER, Value::Reference(home))));
+		library
+			.create_entity(personal, &[FOLDER], values, now() + 5_000, &mut rng)
+			.expect("makes a folder")
+	};
+	let beside = made("Site", None);
+	let photos = made("photos", Some(beside));
+	turn(&mut library, now() + 10_000, &mut rng);
+	let of_tree = folder_of_tree_path(personal, old.tree, "photos");
+	let is_deleted = |entity| {
+		let found = library.entity(personal, entity, this_day());
+		found.expect("reads").expect("the folder").deleted
+	};
+	assert!(is_deleted(of_tree));
+	assert!(!is_deleted(photos));
+}
+
+#[test]
 fn a_trees_folder_is_a_place_also_where_its_index_was_lost() {
 	let mut rng = TestRng::new("a place without an index");
 	let (_, mut library, old, root) = with_copy("a place without an index", None, &mut rng);

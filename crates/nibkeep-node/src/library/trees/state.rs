@@ -617,7 +617,7 @@ where
 /// is shown there, with all that was in it ([specification: deletions]).
 ///
 /// [specification: deletions]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
-fn leave_out_moved<S: Statements>(
+pub(super) fn leave_out_moved<S: Statements>(
 	state: &State<S>,
 	reading: &Reading<'_>,
 	contents: &mut Contents,

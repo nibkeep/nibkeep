@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{Operation, Qualifiers, Statement, Value, fields, migration};
+use nibkeep_files::Folders;
+use nibkeep_model::storage::{self, Statements as _};
+use nibkeep_model::{Operation, Qualifiers, State, Statement, Value, fields, migration};
 use nibkeep_std::{
 	COMMITTED_IN, FILE, FOLDER, GIT_REPOSITORY, IN_TREE, ON_DEVICE, PATH, ROOT_OF, SECRET_FILE,
 	SYMBOLIC_LINK, TREE, TREE_PATH, TREE_ROOT, TREES_TO_FOLDERS, folder_of_tree_path,
@@ -21,7 +22,7 @@ use nibkeep_std::{
 
 use super::earlier::{self, EarlierIndex};
 use super::index::{Index, Kept, Taken, Taking};
-use super::state::TreeState;
+use super::state::{TreeState, leave_out_moved};
 use super::{TREE_TYPES, resolved};
 use crate::library::Library;
 use crate::library::policies::assert;
@@ -166,12 +167,54 @@ impl Library {
 			if !operations.is_empty() {
 				library.commit(space, operations, wall_millis, rng)?;
 			}
-			library.migrate(space, wall_millis, rng)
+			library.migrate(space, wall_millis, rng)?;
+			let empty = library.empty_folders(space, &trees, rng)?;
+			if !empty.is_empty() {
+				library.commit(space, empty, wall_millis, rng)?;
+			}
+			Ok(())
 		});
 		self.migrating = was;
 		turned?;
 		self.take_over_roots(space, wall_millis, rng)?;
 		Ok(trees)
+	}
+
+	/// The operations that delete the folders of trees, folders themselves now, in which
+	/// everything is deleted: a tree held files alone, so that such a folder was no longer there.
+	/// A folder that a person made, shown as one with a tree or a folder of it, stays.
+	fn empty_folders(
+		&self,
+		space: SpaceId,
+		trees: &[EarlierTree],
+		rng: &mut impl CryptoRng,
+	) -> Result<Vec<Operation>, NodeError> {
+		let reading = self.reading_folders(space)?;
+		let state = State::in_storage(storage::Kept::of_all(
+			self.space(space)?.stored.log().state().storage(),
+		));
+		let folders = Folders::read(&state, space, &reading.changes)?;
+		let note = migration::note_of_label(&TREES_TO_FOLDERS);
+		let mut operations = Vec::new();
+		for tree in trees.iter().filter(|tree| !tree.deleted) {
+			let mut contents = folders.contents(tree.id)?;
+			leave_out_moved(&state, &reading, &mut contents)?;
+			for folder in contents.empty_folders() {
+				let types = state.current(folder, &fields::TYPE)?;
+				if !(types.iter())
+					.all(|said| said.qualifiers.get(&fields::MIGRATED_FROM) == Some(&note))
+				{
+					continue;
+				}
+				// After the three that the migration writes of a folder: its type, name and home.
+				let id = migration::labelled_statement_id(space, &TREES_TO_FOLDERS, folder, 3);
+				let id = self.unless_taken(space, id, rng)?;
+				let gone = Statement::new(id, folder, fields::DELETED, Value::Boolean(true))
+					.with_qualifiers(Qualifiers::new().with(fields::MIGRATED_FROM, note.clone()));
+				operations.push(Operation::assert(gone));
+			}
+		}
+		Ok(operations)
 	}
 
 	/// The operations by which a tree becomes a folder, as the first statement that the

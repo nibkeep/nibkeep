@@ -93,9 +93,28 @@ impl World {
 		self.record(on, operations)
 	}
 
-	/// Turns the trees that a device holds into folders, as a person asks for.
+	/// Turns the trees that a device holds into folders, as a person asks for, without those of
+	/// their folders in which everything is deleted.
 	fn turn_into_folders(&mut self, on: &mut Device) {
-		for tree in self.typed(on, &TREE) {
+		let trees = self.typed(on, &TREE);
+		self.make_folders(on, &trees);
+		for tree in trees {
+			let empty = self.contents(on, tree).empty_folders();
+			if !empty.is_empty() {
+				let mut operations = Vec::new();
+				for folder in empty {
+					let gone = self.statement(folder, fields::DELETED, Value::Boolean(true));
+					let note = migration::note_of_label(&TREES_TO_FOLDERS);
+					operations.push(Operation::assert(noted(gone, note)));
+				}
+				self.record(on, operations);
+			}
+		}
+	}
+
+	/// Turns these trees into folders, and runs the migration.
+	fn make_folders(&mut self, on: &mut Device, trees: &BTreeSet<EntityId>) {
+		for &tree in trees {
 			let types = self.current(on, tree, &fields::TYPE);
 			let value = Value::Text(FOLDER.to_string());
 			let id = migration::statement_id(self.space, &TREES_TO_FOLDERS, types.clone(), 0);
@@ -382,6 +401,78 @@ fn a_deletion_in_a_tree_takes_what_it_saw_before_and_after() {
 	assert_eq!(before.taken["old/gone.md"].files, [(gone, Kind::File)]);
 	world.turn_into_folders(&mut laptop);
 	assert_eq!(world.contents(&laptop, tree), before);
+}
+
+#[test]
+fn a_folder_of_a_tree_in_which_everything_was_deleted_is_not_there() {
+	let mut world = World::new("empty in a tree");
+	let (mut laptop, mut desktop) = (Device::of(0), Device::of(1));
+	let tree = world.tree(&mut laptop, "Site");
+	world.tree_file(&mut laptop, tree, "index.md");
+	let first = world.tree_file(&mut laptop, tree, "old/first.md");
+	let deep = world.tree_file(&mut laptop, tree, "old/deep/second.md");
+	let last = world.tree_file(&mut laptop, tree, "blog/last.md");
+	world.tree_file(&mut laptop, tree, "blog/2026/kept.md");
+	let gone = world.tree_file(&mut laptop, tree, "blog/2025/gone.md");
+	sync(&mut laptop, &mut desktop);
+	for file in [first, deep, last, gone] {
+		world.delete(&mut laptop, file);
+	}
+	let shown = ["blog/", "blog/2026/", "blog/2026/kept.md", "index.md"];
+	let before = world.contents(&laptop, tree);
+	assert_eq!(listed(&before), shown);
+	assert_eq!(before.empty_folders(), []);
+	assert_eq!(before.taken["old/first.md"].files, [(first, Kind::File)]);
+	world.turn_into_folders(&mut laptop);
+	assert_eq!(world.contents(&laptop, tree), before);
+	// What another device edited meanwhile comes back, with the folders on its way.
+	world.edit(&mut desktop, deep, "edited meanwhile");
+	sync(&mut laptop, &mut desktop);
+	let shown = [
+		"blog/",
+		"blog/2026/",
+		"blog/2026/kept.md",
+		"index.md",
+		"old/",
+		"old/deep/",
+		"old/deep/second.md",
+	];
+	for device in [&laptop, &desktop] {
+		assert_eq!(listed(&world.contents(device, tree)), shown);
+	}
+	// A folder that the person empties later stays, as every folder does.
+	let kept = world.contents(&laptop, tree).paths["blog/2026/kept.md"].files[0].0;
+	world.delete(&mut laptop, kept);
+	assert_eq!(
+		listed(&world.contents(&laptop, tree)),
+		[
+			"blog/",
+			"blog/2026/",
+			"index.md",
+			"old/",
+			"old/deep/",
+			"old/deep/second.md"
+		]
+	);
+	let year = folder_of_tree_path(world.space, tree, "blog/2026");
+	let blog = folder_of_tree_path(world.space, tree, "blog");
+	assert_eq!(world.contents(&laptop, tree).empty_folders(), [blog]);
+	assert_eq!(world.contents(&laptop, blog).empty_folders(), [year]);
+}
+
+#[test]
+fn a_folder_that_holds_a_file_without_a_path_is_not_empty() {
+	let mut world = World::new("no path in a folder");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let outer = world.folder(&mut laptop, "outer", top);
+	let inner = world.folder(&mut laptop, "inner", outer);
+	let beside = world.folder(&mut laptop, "beside", outer);
+	assert_eq!(world.contents(&laptop, top).empty_folders(), [outer]);
+	let nameless = world.file(&mut laptop, "..", inner);
+	let contents = world.contents(&laptop, top);
+	assert_eq!(contents.apart, [(nameless, NoPath::Name)]);
+	assert_eq!(contents.empty_folders(), [beside]);
 }
 
 #[test]
