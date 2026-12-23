@@ -23,7 +23,7 @@ use nibkeep_store::StateFile;
 use super::arrange::{Arranged, Holding, arrange, guarded_moves};
 use super::branches::{Clashed, Folded, Merge, Piece, VERSIONS, merge, whole};
 use super::commit::replacing;
-use super::compare::{is_executable, same_content};
+use super::compare::{Compared, is_executable, same_content};
 use super::history::READ_LIMIT;
 use super::index::{Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
 use super::layout::is_within;
@@ -110,6 +110,21 @@ struct Here<'a> {
 	/// any version of its file.
 	whole: bool,
 	read_at: i64,
+}
+
+impl Updated {
+	/// Puts the paths in order, each once.
+	fn sort(&mut self) {
+		for list in [
+			&mut self.written,
+			&mut self.merged,
+			&mut self.conflicts,
+			&mut self.unsettled,
+		] {
+			list.sort();
+			list.dedup();
+		}
+	}
 }
 
 /// What an update changes in the index as it goes, written once it is done.
@@ -300,24 +315,14 @@ impl Library {
 		let purged = self.learn_purges(space, &index)?;
 		let state = self.state_in_line(space, (tree, &root), &index, &purged)?;
 		let compared = self.compare(space, (tree, &root), &state, &index, (&purged, false))?;
-		let moved_here: BTreeMap<String, String> = (compared.pending.iter())
-			.filter_map(|pending| match &pending.change {
-				Change::Moved { from } => Some((from.clone(), pending.path.clone())),
-				_ => None,
-			})
-			.collect();
+		let moved_here = moves_here(&compared);
 		// A copy with none of its files is more likely a drive that is not there than one
 		// to write the whole folder into.
 		if compared.present == 0 && moved_here.is_empty() && !index.entries(tree)?.is_empty() {
 			return Err(NodeError::TreeEmptied(root));
 		}
 		self.take_compared(space, tree, &index, (&state, &compared))?;
-		let mut entries = index.entries(tree)?;
-		for entry in entries.values_mut() {
-			if entry.heads.is_empty() {
-				entry.heads = self.heads_holding(space, entry.entity, &entry.version)?;
-			}
-		}
+		let entries = self.entries_with_heads(space, tree, &index)?;
 		let conflicts = index.conflicts(tree)?;
 		let repositories = index.repositories(tree)?;
 		let marked = index.marked(tree)?;
@@ -375,12 +380,7 @@ impl Library {
 		if cut.is_some() {
 			return Ok(updated);
 		}
-		let held: BTreeSet<String> = (entries.keys())
-			.filter(|before| !gone.contains(*before))
-			.map(|before| arranged.held(before))
-			.filter(|held| !changes.removed.contains(held))
-			.chain(changes.set.iter().map(|(held, _)| held.clone()))
-			.collect();
+		let held = held_now(&entries, &gone, &arranged, &changes);
 		clear_folders(here.place, &arranged, &mut updated);
 		index.take(
 			tree,
@@ -402,7 +402,7 @@ impl Library {
 		index.forget_conflicts(tree, &changes.settled)?;
 		self.note_secrets(space, (tree, &index), &state, &changes.set)?;
 		self.note_secret_versions(space, (tree, &index), changes.sources)?;
-		self.settle_repositories(&here, (&repositories, &arranged), &mut updated)?;
+		settle_repositories(&here, (&repositories, &arranged), &mut updated)?;
 		// A lost index holds the whole copy again only once every copy was looked at.
 		if here.whole || (!changes.unknown && updated.skipped.is_empty()) {
 			index.know(tree)?;
@@ -410,16 +410,25 @@ impl Library {
 		if noted {
 			index.forget_writing(tree)?;
 		}
-		for list in [
-			&mut updated.written,
-			&mut updated.merged,
-			&mut updated.conflicts,
-			&mut updated.unsettled,
-		] {
-			list.sort();
-			list.dedup();
-		}
+		updated.sort();
 		Ok(updated)
+	}
+
+	/// The copies that a place holds, as its index has them, each with the statements it builds
+	/// on, looked for where the index does not say.
+	fn entries_with_heads(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		index: &Index,
+	) -> Result<BTreeMap<String, Entry>, NodeError> {
+		let mut entries = index.entries(tree)?;
+		for entry in entries.values_mut() {
+			if entry.heads.is_empty() {
+				entry.heads = self.heads_holding(space, entry.entity, &entry.version)?;
+			}
+		}
+		Ok(entries)
 	}
 
 	/// Deletes the copies of what was deleted elsewhere, or moved out of the folder, and takes
@@ -1220,40 +1229,6 @@ impl Library {
 		Ok(())
 	}
 
-	/// Settles the Git repositories that this copy holds, by their held paths before, and that
-	/// changed elsewhere: one deleted elsewhere keeps its folder, with the work it may hold,
-	/// marked so that commits leave it out until the person deletes it or renames it to keep
-	/// it; one moved elsewhere, but with a folder that it is in, stays, listed, for the person
-	/// to move.
-	fn settle_repositories(
-		&self,
-		here: &Here<'_>,
-		(repositories, arranged): (&BTreeMap<String, (EntityId, String)>, &Arranged),
-		updated: &mut Updated,
-	) -> Result<(), NodeError> {
-		let mut gone = Vec::new();
-		for (before, (entity, _)) in repositories {
-			let (held, at) = (arranged.held(before), arranged.disk(before));
-			let Some(recorded) = here.state.repositories.get(entity) else {
-				let why = "a Git repository deleted from the folder elsewhere, whose own folder \
-				           stays with its work until you delete it";
-				here.index.mark(here.tree, &held, why)?;
-				updated.kept.push((at, why.to_owned()));
-				gone.push(held);
-				continue;
-			};
-			let (folder, name) = split(&recorded.path);
-			let seat = arranged.seats.get(folder);
-			if seat.is_some_and(|seat| joined(&seat.held, name) != held) {
-				let now = &recorded.path;
-				let why =
-					format!("a Git repository moved elsewhere to {now}: move its folder there");
-				updated.kept.push((at, why));
-			}
-		}
-		here.index.forget_repositories(here.tree, &gone)
-	}
-
 	/// Holds back, until the person agrees, `.nibsecret` files that lose lines elsewhere, which
 	/// could make new files ordinary, and so expose a secret. Any replica of the space can make
 	/// such a change, an AI agent's too. What it holds back stays as the copy has it.
@@ -1583,6 +1558,86 @@ fn as_left(place: Place<'_>, at: &str, conflict: &Unsettled) -> bool {
 	}
 }
 
+/// Settles the Git repositories that this copy holds, by their held paths before, and that
+/// changed elsewhere: one deleted elsewhere keeps its folder, with the work it may hold,
+/// marked so that commits leave it out until the person deletes it or renames it to keep
+/// it; one moved elsewhere, but with a folder that it is in, stays, listed, for the person
+/// to move.
+fn settle_repositories(
+	here: &Here<'_>,
+	(repositories, arranged): (&BTreeMap<String, (EntityId, String)>, &Arranged),
+	updated: &mut Updated,
+) -> Result<(), NodeError> {
+	let mut gone = Vec::new();
+	for (before, (entity, _)) in repositories {
+		let (held, at) = (arranged.held(before), arranged.disk(before));
+		let Some(recorded) = here.state.repositories.get(entity) else {
+			let why = "a Git repository deleted from the folder elsewhere, whose own folder \
+			           stays with its work until you delete it";
+			here.index.mark(here.tree, &held, why)?;
+			updated.kept.push((at, why.to_owned()));
+			gone.push(held);
+			continue;
+		};
+		let (folder, name) = split(&recorded.path);
+		let seat = arranged.seats.get(folder);
+		if seat.is_some_and(|seat| joined(&seat.held, name) != held) {
+			let now = &recorded.path;
+			let why = format!("a Git repository moved elsewhere to {now}: move its folder there");
+			updated.kept.push((at, why));
+		}
+	}
+	here.index.forget_repositories(here.tree, &gone)
+}
+
+/// The moves that a person made in the copy: where each file was held, and where it is.
+fn moves_here(compared: &Compared) -> BTreeMap<String, String> {
+	(compared.pending.iter())
+		.filter_map(|pending| match &pending.change {
+			Change::Moved { from } => Some((from.clone(), pending.path.clone())),
+			_ => None,
+		})
+		.collect()
+}
+
+/// The held paths of the copies that the place holds, once it is brought up to date.
+fn held_now(
+	entries: &BTreeMap<String, Entry>,
+	gone: &BTreeSet<String>,
+	arranged: &Arranged,
+	changes: &Changes,
+) -> BTreeSet<String> {
+	(entries.keys())
+		.filter(|before| !gone.contains(*before))
+		.map(|before| arranged.held(before))
+		.filter(|held| !changes.removed.contains(held))
+		.chain(changes.set.iter().map(|(held, _)| held.clone()))
+		.collect()
+}
+
+/// The copies that the place holds, but those that are `gone`, by their entities, once the
+/// folders are where the space has them.
+fn copies_here(
+	holding: &Holding<'_>,
+	gone: &BTreeSet<String>,
+	arranged: &Arranged,
+) -> BTreeMap<EntityId, Copied> {
+	(holding.entries.iter())
+		.filter(|(before, _)| !gone.contains(*before))
+		.map(|(before, entry)| {
+			let at = arranged.disk(before);
+			let copied = Copied {
+				held: arranged.held(before),
+				shown: at.clone(),
+				at,
+				moved_here: holding.moved_here.contains_key(before),
+				entry: entry.clone(),
+			};
+			(entry.entity, copied)
+		})
+		.collect()
+}
+
 /// What changed elsewhere, file by file, once the folders are where the space has them: of
 /// the copies that the place holds, but those that are `gone`. A secret file moves only once
 /// the person agreed, and until then, what is new of it goes to its copy where it is; and so
@@ -1600,20 +1655,7 @@ fn plan_update(
 		Located::Absent => false,
 		Located::Unknown(_) => true,
 	};
-	let ours: BTreeMap<EntityId, Copied> = (holding.entries.iter())
-		.filter(|(before, _)| !gone.contains(*before))
-		.map(|(before, entry)| {
-			let at = arranged.disk(before);
-			let copied = Copied {
-				held: arranged.held(before),
-				shown: at.clone(),
-				at,
-				moved_here: holding.moved_here.contains_key(before),
-				entry: entry.clone(),
-			};
-			(entry.entity, copied)
-		})
-		.collect();
+	let ours = copies_here(holding, gone, arranged);
 	let conflicts: BTreeMap<String, &Unsettled> = (conflicts.iter())
 		.map(|(before, conflict)| (arranged.held(before), conflict))
 		.collect();
@@ -1669,19 +1711,19 @@ fn plan_update(
 		arrival.entry = Some(copy.entry.clone());
 		arrival.conflict = conflict_at(&copy.held);
 		let mut from = copy.clone();
-		let mut stays = copy.held == held;
-		if !stays {
+		let mut remains = copy.held == held;
+		if !remains {
 			// One that made way for a folder waits aside.
 			let aside = aside_path(&copy.at);
 			if is_there(&aside) {
 				from.at = aside;
 			}
-			let is_here = is_there(&from.at);
+			let present = is_there(&from.at);
 			let began = (arrival.conflict.as_ref())
 				.is_some_and(|(_, at)| !at.settled && !as_left(here.place, &copy.at, at));
 			if began {
-				stays = true;
-			} else if copy.moved_here || !is_here || copy.at == at {
+				remains = true;
+			} else if copy.moved_here || !present || copy.at == at {
 				let renamed = (copy.held.clone(), held.clone(), copy.entry.clone());
 				plan.renamed.push(renamed);
 				if copy.moved_here {
@@ -1689,7 +1731,7 @@ fn plan_update(
 				}
 			} else if !agreed && (arrival.secret || is_nibsecret(&copy.held)) {
 				updated.held.push(format!("{} -> {at}", copy.at));
-				stays = true;
+				remains = true;
 			} else {
 				plan.moves.push(Going {
 					file: entity,
@@ -1699,7 +1741,7 @@ fn plan_update(
 				});
 			}
 		}
-		if stays {
+		if remains {
 			arrival.path.clone_from(&copy.held);
 			arrival.at.clone_from(&copy.at);
 		}

@@ -978,6 +978,20 @@ impl Library {
 				(Some(_) | None, _) => {}
 			}
 		}
+		self.plan_new_repositories(space, (new, scope), &mut plan, rng)?;
+		plan.changes
+			.sort_by(|a, b| a.change.path.cmp(&b.change.path));
+		Ok(plan)
+	}
+
+	/// Adds to what a commit records the repositories that are `new` in the copy.
+	fn plan_new_repositories(
+		&self,
+		space: SpaceId,
+		(new, scope): (Vec<&GitRepository>, &Scope<'_>),
+		plan: &mut Plan,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
 		for repository in new {
 			if !within(&repository.path, scope.paths) {
 				continue;
@@ -995,9 +1009,7 @@ impl Library {
 			plan.changes
 				.push(RecordChange::new(&repository.path, Change::New, records));
 		}
-		plan.changes
-			.sort_by(|a, b| a.change.path.cmp(&b.change.path));
-		Ok(plan)
+		Ok(())
 	}
 
 	/// The operations that record a repository found new, but for its home and its name.

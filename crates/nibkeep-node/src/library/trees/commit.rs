@@ -48,10 +48,16 @@ pub(super) struct Founding {
 	pub(super) kept: Kept,
 }
 
+/// A change to a file or a link, with what sealing its copy found, if it was sealed.
+type ToRecord = (Pending, Option<Sealed>);
+
+/// What records a change to a file or a link: the entity it leaves at its path, if it leaves
+/// one, and the operations.
+type Records = (Option<EntityId>, Vec<Operation>);
+
 /// What a commit takes of what changed in a place.
 pub(super) struct Takes {
-	/// The files and links, each with what sealing its copy found, if it was sealed.
-	files: Vec<(Pending, Option<Sealed>)>,
+	files: Vec<ToRecord>,
 	folders: Vec<PendingFolder>,
 	repositories: Plan,
 }
@@ -393,17 +399,7 @@ impl Library {
 		for deleted in &recording.deleted {
 			after.forget(&held_now(deleted));
 		}
-		let recorded: Vec<PendingFolder> = (folders.iter())
-			.filter(|folder| match (&folder.held, &folder.change) {
-				(Some(held), Change::Moved { .. }) => recording.moved.contains(held),
-				(Some(held), _) => {
-					let gone = |deleted: &String| held == deleted || is_within(held, deleted);
-					recording.deleted.iter().any(gone)
-				}
-				(None, _) => recording.made.contains_key(&folder.path),
-			})
-			.cloned()
-			.collect();
+		let recorded = recorded_folders(&folders, &recording);
 		let listed = folder_changes(&recorded, &committed.changes);
 		committed.changes.extend(listed);
 		committed.changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -566,52 +562,14 @@ impl Library {
 	fn record_parts(
 		&self,
 		space: SpaceId,
-		(files, folders, repositories): (Vec<(Pending, Option<Sealed>)>, &[PendingFolder], &Plan),
+		(files, folders, repositories): (Vec<ToRecord>, &[PendingFolder], &Plan),
 		(state, layout): (&TreeState, &Layout),
 		rng: &mut impl CryptoRng,
 	) -> Result<Recording, NodeError> {
 		let space_state = self.space(space)?.stored.log().state();
 		let mut recording = Recording::default();
 		let deleted = whole_deletions((&files, folders, repositories), state);
-		let mut placed: Vec<&PendingFolder> = (folders.iter())
-			.filter(|folder| folder.change != Change::Deleted)
-			.collect();
-		placed.sort_by_key(|folder| (folder.path.matches('/').count(), &folder.path));
-		for folder in placed {
-			let homes = Homes {
-				layout,
-				state,
-				made: &recording.made,
-			};
-			let name = split(&folder.path).1;
-			if let Some(held) = &folder.held {
-				let home = homes.new_home(held, &folder.path);
-				// Every folder shown as this one moves with it.
-				let entities = layout.held.get(held).map(|folder| folder.entities.clone());
-				for entity in entities.unwrap_or_default() {
-					let operations = placing(space_state, entity, (home, name), rng)?;
-					if !operations.is_empty() {
-						recording.parts.push((entity, operations));
-					}
-				}
-				recording.moved.insert(held.clone());
-				continue;
-			}
-			let Some(home) = homes.of(split(&folder.path).0) else {
-				continue;
-			};
-			let values = vec![
-				NewValue::new(fields::NAME, Value::Name(Name::new(name))),
-				NewValue::new(PARENT_FOLDER, Value::Reference(home)),
-			];
-			let (entity, operations) = self.new_entity(space, &[FOLDER], values, rng)?;
-			recording.parts.push((entity, operations));
-			let made = HeldFolder {
-				entities: vec![entity],
-				number: folder.on_disk.as_deref().and_then(Number::of),
-			};
-			recording.made.insert(folder.path.clone(), made);
-		}
+		self.record_folders(space, folders, (state, layout), &mut recording, rng)?;
 		let homes = Homes {
 			layout,
 			state,
@@ -690,7 +648,7 @@ impl Library {
 		chosen: Vec<Pending>,
 		purged: &Purged,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
-	) -> Result<Vec<(Pending, Option<Sealed>)>, NodeError> {
+	) -> Result<Vec<ToRecord>, NodeError> {
 		let mut files = Vec::with_capacity(chosen.len());
 		for pending in chosen {
 			let seals = match &pending.change {
@@ -825,6 +783,58 @@ impl Library {
 		})
 	}
 
+	/// Adds to what a commit records its new and moved folders, each after the one it is in.
+	fn record_folders(
+		&self,
+		space: SpaceId,
+		folders: &[PendingFolder],
+		(state, layout): (&TreeState, &Layout),
+		recording: &mut Recording,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let space_state = self.space(space)?.stored.log().state();
+		let mut placed: Vec<&PendingFolder> = (folders.iter())
+			.filter(|folder| folder.change != Change::Deleted)
+			.collect();
+		placed.sort_by_key(|folder| (folder.path.matches('/').count(), &folder.path));
+		for folder in placed {
+			let homes = Homes {
+				layout,
+				state,
+				made: &recording.made,
+			};
+			let name = split(&folder.path).1;
+			if let Some(held) = &folder.held {
+				let home = homes.new_home(held, &folder.path);
+				// Every folder shown as this one moves with it.
+				let entities = layout.held.get(held).map(|folder| folder.entities.clone());
+				for entity in entities.unwrap_or_default() {
+					let operations = placing(space_state, entity, (home, name), rng)?;
+					if !operations.is_empty() {
+						recording.parts.push((entity, operations));
+					}
+				}
+				recording.moved.insert(held.clone());
+				continue;
+			}
+			let Some(home) = homes.of(split(&folder.path).0) else {
+				continue;
+			};
+			let values = vec![
+				NewValue::new(fields::NAME, Value::Name(Name::new(name))),
+				NewValue::new(PARENT_FOLDER, Value::Reference(home)),
+			];
+			let (entity, operations) = self.new_entity(space, &[FOLDER], values, rng)?;
+			recording.parts.push((entity, operations));
+			let made = HeldFolder {
+				entities: vec![entity],
+				number: folder.on_disk.as_deref().and_then(Number::of),
+			};
+			recording.made.insert(folder.path.clone(), made);
+		}
+		Ok(())
+	}
+
 	/// The entity that a change of a place's copy leaves at its path, and the operations that
 	/// record it, its content sealed already; `None` if its folder is not there to take it.
 	fn recording(
@@ -834,7 +844,7 @@ impl Library {
 		sealed: Option<&Sealed>,
 		(state, homes): (&TreeState, &Homes<'_>),
 		rng: &mut impl CryptoRng,
-	) -> Result<Option<(Option<EntityId>, Vec<Operation>)>, NodeError> {
+	) -> Result<Option<Records>, NodeError> {
 		let space_state = self.space(space)?.stored.log().state();
 		// The entity it changes, if it is still in the folder.
 		let existing = pending
@@ -974,11 +984,26 @@ fn by_entity(
 	parts
 }
 
+/// Of the changes to folders, those that a commit recorded.
+fn recorded_folders(folders: &[PendingFolder], recording: &Recording) -> Vec<PendingFolder> {
+	(folders.iter())
+		.filter(|folder| match (&folder.held, &folder.change) {
+			(Some(held), Change::Moved { .. }) => recording.moved.contains(held),
+			(Some(held), _) => {
+				let gone = |deleted: &String| held == deleted || is_within(held, deleted);
+				recording.deleted.iter().any(gone)
+			}
+			(None, _) => recording.made.contains_key(&folder.path),
+		})
+		.cloned()
+		.collect()
+}
+
 /// The held paths of the deleted folders that a commit deletes by one change each, with all
 /// that is in them: those in which the space holds nothing but what the commit deletes or
 /// moves elsewhere. Of a folder in another, only the outer one.
 fn whole_deletions(
-	(files, folders, repositories): (&[(Pending, Option<Sealed>)], &[PendingFolder], &Plan),
+	(files, folders, repositories): (&[ToRecord], &[PendingFolder], &Plan),
 	state: &TreeState,
 ) -> Vec<String> {
 	let mut gone: Vec<&String> = (folders.iter())
@@ -1056,7 +1081,7 @@ fn whole_deletions(
 /// The paths of what a commit takes to which something came since the copy was compared, where
 /// the space held `before` of the folder then, and holds `now`.
 fn came_to(
-	(files, folders): (&[(Pending, Option<Sealed>)], &[PendingFolder]),
+	(files, folders): (&[ToRecord], &[PendingFolder]),
 	(before, now): (&TreeState, &TreeState),
 	layout: &Layout,
 ) -> Vec<String> {

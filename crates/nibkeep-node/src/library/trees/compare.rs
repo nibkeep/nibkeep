@@ -144,6 +144,10 @@ fn show_marked(
 
 /// A change to a file or a link that a commit would record, with what it needs.
 #[derive(Clone, Debug)]
+#[expect(
+	clippy::struct_excessive_bools,
+	reason = "facts of a change, each by itself"
+)]
 pub(super) struct Pending {
 	/// Where it is on the disk, or would be, of one that is gone.
 	pub(super) path: String,
@@ -350,6 +354,86 @@ impl Compared {
 	}
 }
 
+/// Compares the copies that the index holds, where their folders are now, and says which are
+/// gone. Those in `seen` cannot be looked at, and the others looked at join them.
+fn compare_held(
+	entries: &BTreeMap<String, Entry>,
+	found: &BTreeMap<String, Found>,
+	against: &Against<'_>,
+	seen: &mut BTreeSet<String>,
+	compared: &mut Compared,
+) -> Vec<Gone> {
+	let unreachable = seen.clone();
+	let mut gone = Vec::new();
+	for (held, entry) in entries {
+		let path = compared.layout.disk(held);
+		if unreachable.contains(&path) {
+			continue;
+		}
+		let there = found
+			.get(&path)
+			.filter(|_| compared.layout.is_there(split(held).0));
+		if let Some(at) = there {
+			seen.insert(path.clone());
+			compare_indexed((held, entry), (path, at), against, compared);
+		} else {
+			gone.push(Gone {
+				held: held.clone(),
+				path,
+				entry: entry.clone(),
+			});
+		}
+	}
+	gone
+}
+
+/// Takes copies that are where the space has their files now, and which the index holds where
+/// they were, as after a pull that was cut short, out of those that are `gone`: they are held
+/// there from now on.
+fn take_moved(
+	(entries, found): (&BTreeMap<String, Entry>, &BTreeMap<String, Found>),
+	places: &BTreeMap<String, String>,
+	against: &Against<'_>,
+	seen: &mut BTreeSet<String>,
+	(gone, compared): (&mut Vec<Gone>, &mut Compared),
+) {
+	gone.retain(|gone| {
+		let now = against.state.by_entity.get(&gone.entry.entity);
+		let there = now.and_then(|path| {
+			let path = layout::on_disk(places, path);
+			let held = compared.layout.held_path(&path)?;
+			let at = found.get(&path)?;
+			let free = !seen.contains(&path) && !entries.contains_key(&held);
+			let is_copy = free && is_copy_of(&gone.entry, (&path, at), against.hashes);
+			is_copy.then_some((path, held, at))
+		});
+		let Some((path, held, at)) = there else {
+			return true;
+		};
+		seen.insert(path.clone());
+		compared.forgotten.push(gone.held.clone());
+		compared.refreshed.push((held.clone(), gone.entry.clone()));
+		compare_indexed((&held, &gone.entry), (path, at), against, compared);
+		false
+	});
+}
+
+/// Finds the path that the space has for each change, and whether a pull would bring something
+/// there: a file where another device made a folder; or one deleted of which another device's
+/// commit says something that has not all arrived.
+fn place_in_space(state: &TreeState, compared: &mut Compared) {
+	for pending in &mut compared.pending {
+		pending.in_space = compared.layout.space_path(state, &pending.path);
+		pending.stale |= match pending.change {
+			Change::New | Change::Moved { .. } => state.folders.contains_key(&pending.in_space),
+			Change::Deleted => {
+				(pending.entity).is_some_and(|entity| state.awaited.contains_key(&entity))
+			}
+			_ => false,
+		};
+	}
+}
+
 impl Library {
 	/// Compares the copy of a folder at `root` with the space's state of it and the index: what
 	/// a commit would record, what changed in the space meanwhile, and the index's entries to
@@ -421,11 +505,9 @@ impl Library {
 		let in_state: BTreeMap<String, &Current> = (state.by_path.iter())
 			.map(|(path, current)| (layout::on_disk(&places, path), current))
 			.collect();
-		let mut tracked: BTreeMap<String, Option<&Entry>> =
-			in_state.keys().map(|path| (path.clone(), None)).collect();
-		tracked.extend(
-			(entries.iter()).map(|(held, entry)| (compared.layout.disk(held), Some(entry))),
-		);
+		let held = (entries.iter()).map(|(held, entry)| (compared.layout.disk(held), Some(entry)));
+		let shown = in_state.keys().map(|path| (path.clone(), None));
+		let tracked: BTreeMap<String, Option<&Entry>> = shown.chain(held).collect();
 		let conflicts = index.conflicts(tree)?;
 		let unreachable = look_tracked(
 			&tracked,
@@ -444,49 +526,50 @@ impl Library {
 			hashes: &hashes,
 		};
 		// The copies that the index holds, where their folders are now.
-		let mut seen: BTreeSet<String> = unreachable.clone();
-		let mut gone = Vec::new();
-		for (held, entry) in &entries {
-			let path = compared.layout.disk(held);
-			if unreachable.contains(&path) {
-				continue;
-			}
-			let there = found
-				.get(&path)
-				.filter(|_| compared.layout.is_there(split(held).0));
-			if let Some(at) = there {
-				seen.insert(path.clone());
-				compare_indexed((held, entry), (path, at), &against, &mut compared);
-			} else {
-				gone.push(Gone {
-					held: held.clone(),
-					path,
-					entry: entry.clone(),
-				});
-			}
-		}
-		// Copies that are where the space has their files now, and which the index holds where
-		// they were, as after a pull that was cut short: they are held there from now on.
-		gone.retain(|gone: &Gone| {
-			let entity = gone.entry.entity;
-			let now = state.by_entity.get(&entity);
-			let there = now.and_then(|path| {
-				let path = layout::on_disk(&places, path);
-				let held = compared.layout.held_path(&path)?;
-				let at = found.get(&path)?;
-				let free = !seen.contains(&path) && !entries.contains_key(&held);
-				(free && is_copy_of(&gone.entry, (&path, at), &hashes)).then_some((path, held, at))
-			});
-			let Some((path, held, at)) = there else {
-				return true;
-			};
-			seen.insert(path.clone());
-			compared.forgotten.push(gone.held.clone());
-			compared.refreshed.push((held.clone(), gone.entry.clone()));
-			compare_indexed((&held, &gone.entry), (path, at), &against, &mut compared);
-			false
-		});
-		// What the space holds where the index has nothing.
+		let mut seen = unreachable;
+		let mut gone = compare_held(&entries, &found, &against, &mut seen, &mut compared);
+		take_moved(
+			(&entries, &found),
+			&places,
+			&against,
+			&mut seen,
+			(&mut gone, &mut compared),
+		);
+		self.compare_the_rest(
+			space,
+			(in_state, &gone),
+			(&entries, &found),
+			&conflicts,
+			&against,
+			(&mut seen, &mut compared),
+		)?;
+		let new: Vec<(String, Found)> = (found.iter())
+			.filter(|(path, _)| !seen.contains(*path))
+			.map(|(path, at)| (path.clone(), at.clone()))
+			.collect();
+		pair_moves((new, gone), &against, read_new, &mut compared);
+		place_in_space(state, &mut compared);
+		compare_folders(state, &mut compared);
+		apply_conflicts(&conflicts, state, &found, &mut compared);
+		settle_secrets_and_purges(state, purged, &mut compared);
+		// Moved, not copied: what a status lists of every file is told from it.
+		compared.found = found.into_keys().collect();
+		compared.left_out = left_out;
+		compared.read = hashes.read();
+		Ok(compared)
+	}
+
+	/// Compares what the space holds where the index has nothing: a copy there, which joins
+	/// those `seen`, or else what a pull is to write.
+	fn compare_the_rest(
+		&self,
+		space: SpaceId,
+		(in_state, gone): (BTreeMap<String, &Current>, &[Gone]),
+		(entries, found): (&BTreeMap<String, Entry>, &BTreeMap<String, Found>),
+		conflicts: &BTreeMap<String, Unsettled>,
+		against: &Against<'_>,
+		(seen, compared): (&mut BTreeSet<String>, &mut Compared),
+	) -> Result<(), NodeError> {
 		let missing: BTreeSet<&String> = gone.iter().map(|gone| &gone.path).collect();
 		for (path, current) in in_state {
 			let held = compared.layout.held_path(&path);
@@ -496,7 +579,7 @@ impl Library {
 			}
 			if let Some(at) = found.get(&path) {
 				seen.insert(path.clone());
-				self.compare_unindexed(space, current, (path, at), &against, &mut compared)?;
+				self.compare_unindexed(space, current, (path, at), against, compared)?;
 			} else if current.version.is_some()
 				&& !held.is_some_and(|held| conflicts.contains_key(&held))
 			{
@@ -504,31 +587,7 @@ impl Library {
 				compared.behind.insert(path);
 			}
 		}
-		let new: Vec<(String, Found)> = (found.iter())
-			.filter(|(path, _)| !seen.contains(*path))
-			.map(|(path, at)| (path.clone(), at.clone()))
-			.collect();
-		pair_moves((new, gone), &against, read_new, &mut compared);
-		for pending in &mut compared.pending {
-			pending.in_space = compared.layout.space_path(state, &pending.path);
-			// A file where another device made a folder; or one deleted of which another
-			// device's commit says something that has not all arrived.
-			pending.stale |= match pending.change {
-				Change::New | Change::Moved { .. } => state.folders.contains_key(&pending.in_space),
-				Change::Deleted => {
-					(pending.entity).is_some_and(|entity| state.awaited.contains_key(&entity))
-				}
-				_ => false,
-			};
-		}
-		compare_folders(state, &mut compared);
-		apply_conflicts(&conflicts, state, &found, &mut compared);
-		settle_secrets_and_purges(state, purged, &mut compared);
-		// Moved, not copied: what a status lists of every file is told from it.
-		compared.found = found.into_keys().collect();
-		compared.left_out = left_out;
-		compared.read = hashes.read();
-		Ok(compared)
+		Ok(())
 	}
 
 	/// Compares the copy at a path that the index does not hold, where the space holds
@@ -1296,16 +1355,14 @@ pub(super) fn secrecy(pending: &Pending, state: &TreeState, rules: &Rules) -> bo
 	{
 		return false;
 	}
-	match pending
+	if let Some(entity) = pending
 		.entity
 		.filter(|entity| state.by_entity.contains_key(entity))
 	{
-		Some(entity) => state.is_secret(entity),
-		None => {
-			let had = state.secret_paths.contains(&pending.in_space);
-			pending.change != Change::Deleted && (rules.is_secret(&pending.path) || had)
-		}
+		return state.is_secret(entity);
 	}
+	let had = state.secret_paths.contains(&pending.in_space);
+	pending.change != Change::Deleted && (rules.is_secret(&pending.path) || had)
 }
 
 /// Whether a version is that of an executable file.

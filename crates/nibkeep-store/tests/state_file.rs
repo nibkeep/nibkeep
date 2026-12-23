@@ -209,7 +209,32 @@ where
 			other.storage().typed(&name).infallible()
 		);
 	}
-	// Ranges of entities, of some fields and of all, and the parts read from them.
+	same_ranges(one, other)?;
+	for n in 0..10 {
+		let id = statement_id(n);
+		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
+		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
+		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
+		prop_assert_eq!(
+			read(one.storage().replaced(id)),
+			other.storage().replaced(id).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().replaced_by(id)),
+			other.storage().replaced_by(id).infallible()
+		);
+	}
+	Ok(())
+}
+
+/// Checks that two states answer alike about ranges of entities, of some fields and of all, and
+/// that the parts read from them are the same.
+fn same_ranges<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements,
+	A::Error: Debug,
+	B: Statements<Error = Infallible>,
+{
 	let all: Vec<FieldName> = FIELDS
 		.iter()
 		.map(|field| field.parse().expect("a field name"))
@@ -240,20 +265,6 @@ where
 				other_part.statements().infallible()
 			);
 		}
-	}
-	for n in 0..10 {
-		let id = statement_id(n);
-		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
-		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
-		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
-		prop_assert_eq!(
-			read(one.storage().replaced(id)),
-			other.storage().replaced(id).infallible()
-		);
-		prop_assert_eq!(
-			read(one.storage().replaced_by(id)),
-			other.storage().replaced_by(id).infallible()
-		);
 	}
 	Ok(())
 }

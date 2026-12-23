@@ -998,9 +998,8 @@ where
 	NodeError: From<S::Error>,
 {
 	let folders = Folders::read(state, reading.space, &reading.changes)?;
-	let kind = match folders.kind(entity)? {
-		Some(kind @ (Kind::File | Kind::SecretFile | Kind::Link)) => kind,
-		_ => return Ok(None),
+	let Some(kind @ (Kind::File | Kind::SecretFile | Kind::Link)) = folders.kind(entity)? else {
+		return Ok(None);
 	};
 	let mut read = TreeState::default();
 	if read_file(state, reading, (entity, kind), "", &mut read)? {

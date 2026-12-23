@@ -172,15 +172,15 @@ impl Library {
 		let Some(conflict) = held.and_then(|held| conflicts.remove(&held)) else {
 			return Ok(None);
 		};
-		let shown = |stage: &Option<Stage>| -> Result<Option<TreeStage>, NodeError> {
-			let Some(stage) = stage else {
+		let shown = |side: &Option<Stage>| -> Result<Option<TreeStage>, NodeError> {
+			let Some(side) = side else {
 				return Ok(None);
 			};
 			let piece = self
-				.stage_piece(space, stage, conflict.secret)?
+				.stage_piece(space, side, conflict.secret)?
 				.ok_or(NodeError::SecretsLocked)?;
 			Ok(Some(TreeStage {
-				executable: is_executable(Some(&stage.version)),
+				executable: is_executable(Some(&side.version)),
 				holds: match (piece.text, piece.version) {
 					(Some(text), _) => StageHolds::Text(text),
 					(None, Version::File { content, .. }) => StageHolds::Blob(content),
@@ -237,7 +237,7 @@ impl Library {
 		}
 		if let Resolution::TheirsAs(name) = how {
 			let holding = (tree, &index, &state, &layout);
-			self.check_name_for_theirs(space, place, (holding, &chosen), (path, name))?;
+			self.check_name_for_theirs(space, place, holding, &chosen, (path, name))?;
 		}
 		// Every one is looked at before any is written.
 		for (at, (_, conflict)) in &chosen {
@@ -296,10 +296,8 @@ impl Library {
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
-		((tree, index, state, layout), chosen): (
-			(EntityId, &Index, &TreeState, &Layout),
-			&BTreeMap<String, (String, Unsettled)>,
-		),
+		(tree, index, state, layout): (EntityId, &Index, &TreeState, &Layout),
+		chosen: &BTreeMap<String, (String, Unsettled)>,
 		(path, name): (&str, &str),
 	) -> Result<(), NodeError> {
 		let one = chosen.get(path).filter(|_| chosen.len() == 1);

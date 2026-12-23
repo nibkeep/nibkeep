@@ -388,19 +388,7 @@ impl Library {
 	) -> Result<Vec<BlameLine>, NodeError> {
 		let tree = self.check_tree(space, tree)?;
 		let state = self.tree_state(space, tree)?;
-		let entity = match (state.by_path.get(path), state.sealed.get(path)) {
-			(Some(current), _) => current.entity,
-			(None, Some(_)) if !secrets => return Err(NodeError::SecretLines(path.to_owned())),
-			(None, Some(_)) => return Err(NodeError::SecretsLocked),
-			(None, None) => return Err(NodeError::NotInTree(path.to_owned())),
-		};
-		let secret = state.is_secret(entity);
-		if secret && !secrets {
-			return Err(NodeError::SecretLines(path.to_owned()));
-		}
-		if secret && !self.secrets_unlocked(space) {
-			return Err(NodeError::SecretsLocked);
-		}
+		let (entity, secret) = self.blamed_file(space, &state, path, secrets)?;
 		let field = if secret { SECRET_CONTENT } else { CONTENT };
 		let shown = match state.own.get(&entity) {
 			Some(Some(super::index::Version::File { content, .. })) => Some(*content),
@@ -465,16 +453,9 @@ impl Library {
 			}
 		};
 		// A line names the commit that recorded its version, as one of its parts.
-		let revisions = open.stored.reading(|stored| {
-			let commits = Commits::read(stored.log().state(), &reading.changes)?;
-			let mut by_change: BTreeMap<Hash, EntityId> = BTreeMap::new();
-			for commit in commits.all() {
-				for part in commits.parts(commit)? {
-					by_change.insert(*part.hash(), commit.entity);
-				}
-			}
-			Ok::<_, NodeError>(by_change)
-		})?;
+		let revisions = open
+			.stored
+			.reading(|stored| revisions_by_part(stored.log().state(), &reading))?;
 		let mut authors: BTreeMap<Hash, Option<Author>> = BTreeMap::new();
 		let mut blamed = Vec::with_capacity(lines.len());
 		for (text, (change, at)) in lines {
@@ -500,6 +481,31 @@ impl Library {
 			});
 		}
 		Ok(blamed)
+	}
+
+	/// The file at `path` of a folder whose lines are asked for, and whether it is a secret one:
+	/// that only if `secrets` says so, with the secrets unlocked.
+	fn blamed_file(
+		&self,
+		space: SpaceId,
+		state: &TreeState,
+		path: &str,
+		secrets: bool,
+	) -> Result<(EntityId, bool), NodeError> {
+		let entity = match (state.by_path.get(path), state.sealed.get(path)) {
+			(Some(current), _) => current.entity,
+			(None, Some(_)) if !secrets => return Err(NodeError::SecretLines(path.to_owned())),
+			(None, Some(_)) => return Err(NodeError::SecretsLocked),
+			(None, None) => return Err(NodeError::NotInTree(path.to_owned())),
+		};
+		let secret = state.is_secret(entity);
+		if secret && !secrets {
+			return Err(NodeError::SecretLines(path.to_owned()));
+		}
+		if secret && !self.secrets_unlocked(space) {
+			return Err(NodeError::SecretsLocked);
+		}
+		Ok((entity, secret))
 	}
 
 	/// The lines of `text`, the merge of the branches whose versions are `heads`, each as the
@@ -1039,6 +1045,24 @@ const RECORD: [FieldName; 5] = [
 	GIT_UPSTREAM_BRANCH,
 	GIT_COMMIT,
 ];
+
+/// The revision of the commit that each change is a part of.
+fn revisions_by_part<S: Statements>(
+	state: &State<S>,
+	reading: &Reading<'_>,
+) -> Result<BTreeMap<Hash, EntityId>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let commits = Commits::read(state, &reading.changes)?;
+	let mut by_part = BTreeMap::new();
+	for commit in commits.all() {
+		for part in commits.parts(commit)? {
+			by_part.insert(*part.hash(), commit.entity);
+		}
+	}
+	Ok(by_part)
+}
 
 /// The types of what is kept in folders.
 const KEPT: [TypeName; 5] = [FILE, SECRET_FILE, SYMBOLIC_LINK, FOLDER, GIT_REPOSITORY];

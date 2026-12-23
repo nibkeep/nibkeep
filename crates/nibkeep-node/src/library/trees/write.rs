@@ -149,7 +149,7 @@ enum Taken {
 	/// Nothing is there that a copy could be, and the tree's file is written if it can be.
 	Nothing,
 	/// A copy is taken in as it is, with its entry in the index.
-	Copy(Kept, Entry),
+	Copy(Kept, Box<Entry>),
 	/// What is there stays, left out of commits, with why, until the person renames or
 	/// deletes it: one that cannot be read, and so cannot be told from the tree's file, or one
 	/// that would be secret by the tree's rules where the tree's file is not.
@@ -321,7 +321,7 @@ impl Library {
 						Kept::Older => written.older.push(path.clone()),
 						Kept::Differing => written.differing.push(path.clone()),
 					}
-					entries.push((path.clone(), entry));
+					entries.push((path.clone(), *entry));
 					continue;
 				}
 				Taken::Marked(why) => {
@@ -412,16 +412,17 @@ impl Library {
 		};
 		if &copy == version {
 			let same = entry(copy, found.modified, heads.clone());
-			return Ok(Taken::Copy(Kept::Same, same));
+			return Ok(Taken::Copy(Kept::Same, Box::new(same)));
 		}
 		if !same_content(&copy, version)
 			&& let Some(past) = self.past_version(space, entity, &copy)?
 		{
 			let heads = self.heads_holding(space, entity, &past)?;
-			return Ok(Taken::Copy(Kept::Older, entry(past, found.modified, heads)));
+			let older = entry(past, found.modified, heads);
+			return Ok(Taken::Copy(Kept::Older, Box::new(older)));
 		}
 		let edited = entry(version.clone(), None, heads.clone());
-		Ok(Taken::Copy(Kept::Differing, edited))
+		Ok(Taken::Copy(Kept::Differing, Box::new(edited)))
 	}
 
 	/// Refuses a folder to write a tree into where a checkout of this device, of any space,
@@ -529,28 +530,7 @@ impl Library {
 		// What is asked for by its path here is looked for by the one it has in the space.
 		let asked = layout.space_path(&now, path);
 		let under = |candidate: &str| path.is_empty() || is_at_or_within(candidate, &asked);
-		let take = |(candidate, current): (&String, &Current)| {
-			let secret = then.is_secret(current.entity);
-			(
-				on_disk(&folders, candidate),
-				current.version.clone(),
-				secret,
-			)
-		};
-		let mut chosen: Vec<(String, Option<Version>, bool)> = then
-			.by_path
-			.iter()
-			.filter(|(candidate, _)| under(candidate))
-			.map(take)
-			.collect();
-		if chosen.is_empty() && at == TreePoint::Now {
-			chosen = then
-				.deleted
-				.iter()
-				.filter(|(candidate, _)| under(candidate))
-				.map(take)
-				.collect();
-		}
+		let chosen = held_under(&then, &folders, under, at == TreePoint::Now);
 		let sealed: Vec<String> = then
 			.sealed
 			.keys()
@@ -1948,6 +1928,31 @@ pub(super) fn same_version(found: &Found, holds: &Version, recorded: &Version) -
 	} else {
 		same_content(holds, recorded)
 	}
+}
+
+/// The files and links that a folder's state holds at the paths that `under` tells, or, if it
+/// holds none and `deleted` says so, those deleted there: each at its path on the disk, with
+/// its version, if its content was not purged, and whether it is secret.
+fn held_under(
+	state: &TreeState,
+	folders: &BTreeMap<String, String>,
+	under: impl Fn(&str) -> bool,
+	deleted: bool,
+) -> Vec<(String, Option<Version>, bool)> {
+	let held = |at: &BTreeMap<String, Current>| -> Vec<(String, Option<Version>, bool)> {
+		(at.iter())
+			.filter(|(path, _)| under(path))
+			.map(|(path, current)| {
+				let secret = state.is_secret(current.entity);
+				(on_disk(folders, path), current.version.clone(), secret)
+			})
+			.collect()
+	};
+	let there = held(&state.by_path);
+	if there.is_empty() && deleted {
+		return held(&state.deleted);
+	}
+	there
 }
 
 /// Why a file that a folder held at a tree's path stays out of commits: it cannot be read.
