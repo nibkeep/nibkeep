@@ -4,6 +4,8 @@
 //!
 //! [technical design: the state file]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#75-the-state-file
 
+mod kept;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -12,6 +14,7 @@ use nibkeep_base::small::{SmallMap, SmallSet};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
+pub use self::kept::Kept;
 use crate::{FieldName, Statement, TypeName, fields};
 
 /// When a statement was first recorded, and by which change.
@@ -109,6 +112,20 @@ impl Recorded<'_> {
 			change: origin.change,
 		}
 	}
+}
+
+/// A statement that a storage holds, with all that tells whether it counts, as
+/// [`Statements::whole`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held<'a> {
+	/// The statement, with when and by which change it was recorded.
+	pub recorded: Recorded<'a>,
+	/// When it was first superseded, as [`Statements::superseded_at`] tells it.
+	pub superseded: Option<Timestamp>,
+	/// The other changes that asserted it, as [`Statements::asserted_again`] tells them.
+	pub asserted_again: Vec<Hash>,
+	/// Whether it is a secret one, as [`Statements::is_secret`] tells it.
+	pub is_secret: bool,
 }
 
 /// The storage of a state's statements. Reading and writing may fail where the storage is
@@ -249,6 +266,30 @@ pub trait Statements {
 		&self,
 		entity: EntityId,
 	) -> Result<Vec<(FieldName, Vec<StatementId>)>, Self::Error>;
+
+	/// Every statement of an entity, current or superseded, ordered by ID, with all that tells
+	/// whether it counts. A storage that can read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, Self::Error> {
+		let mut whole = Vec::new();
+		for (_, ids) in self.of_entity(entity)? {
+			for id in ids {
+				if let Some(recorded) = self.get(id)? {
+					whole.push(Held {
+						recorded,
+						superseded: self.superseded_at(id)?,
+						asserted_again: self.asserted_again(id)?,
+						is_secret: self.is_secret(id)?,
+					});
+				}
+			}
+		}
+		whole.sort_by_key(|held| held.recorded.statement.id);
+		Ok(whole)
+	}
 
 	/// The fields of an entity that have current statements, ordered by name. A storage that
 	/// can read them at once says so.
@@ -1278,6 +1319,27 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(fields)
 	}
 
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
+		let mut whole = self.ordinary.whole(entity)?;
+		let ordinary = whole.len();
+		let Ok(opened) = self.opened.whole(entity);
+		for held in opened {
+			let id = held.recorded.statement.id;
+			if !self.ordinary.contains(id)? {
+				whole.push(Held {
+					superseded: self.ordinary.superseded_at_of(id, entity, true)?,
+					asserted_again: self.ordinary.asserted_again(id)?,
+					is_secret: true,
+					..held
+				});
+			}
+		}
+		if whole.len() > ordinary {
+			whole.sort_by_key(|held| held.recorded.statement.id);
+		}
+		Ok(whole)
+	}
+
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {
 		let Ok(opened) = self.opened.referring_to(entity);
 		let opened = self.unshadowed(opened)?;
@@ -1923,6 +1985,17 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 			}
 		}
 		Ok(fields)
+	}
+
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
+		let mut whole = self.base.whole(entity)?;
+		whole.retain(|held| self.by_then(held.recorded.origin().shown()));
+		for held in &mut whole {
+			held.superseded = held.superseded.filter(|&at| self.by_then(at));
+			// As `asserted_again` answers, too.
+			held.asserted_again.clear();
+		}
+		Ok(whole)
 	}
 
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {

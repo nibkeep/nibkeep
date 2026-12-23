@@ -8,7 +8,7 @@ use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
 use nibkeep_base::StatementId;
-use nibkeep_model::storage::{AsOf, Infallibly, Layers, Memory, Origin, Overlay, Statements};
+use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements};
 use nibkeep_model::{Operation, State, Statement, Value};
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
@@ -279,6 +279,46 @@ where
 	Ok(())
 }
 
+/// Checks that a storage, read an entity at a time, tells of each statement what it tells of
+/// it by itself, and that one that keeps what it read answers every query alike.
+fn reads_entities_whole<S>(state: &State<S>) -> Result<(), TestCaseError>
+where
+	S: Statements<Error = Infallible>,
+{
+	let storage = state.storage();
+	for entity in (0..3).map(entity) {
+		let mut ids: Vec<StatementId> = Vec::new();
+		for (_, of_field) in storage.of_entity(entity).infallible() {
+			ids.extend(of_field);
+		}
+		ids.sort();
+		let whole = storage.whole(entity).infallible();
+		let held: Vec<StatementId> = whole
+			.iter()
+			.map(|held| held.recorded.statement.id)
+			.collect();
+		prop_assert_eq!(&held, &ids);
+		for held in whole {
+			let id = held.recorded.statement.id;
+			prop_assert_eq!(held.superseded, storage.superseded_at(id).infallible());
+			prop_assert_eq!(held.asserted_again, storage.asserted_again(id).infallible());
+			prop_assert_eq!(held.is_secret, storage.is_secret(id).infallible());
+			prop_assert_eq!(Some(held.recorded), storage.get(id).infallible());
+		}
+	}
+	for kept in [Kept::of_current(storage), Kept::of_all(storage)] {
+		let kept = State::in_storage(kept);
+		// The second time from what it read the first.
+		for _ in 0..2 {
+			same_answers(&kept, state)?;
+			same_history(&kept, state)?;
+			same_removals(&kept, state)?;
+			finds_removed_edited(&kept)?;
+		}
+	}
+	Ok(())
+}
+
 /// Checks that a storage says that a removal may have taken away a statement of a field that
 /// another replaced wherever one did.
 fn finds_removed_edited<S>(state: &State<S>) -> Result<(), TestCaseError>
@@ -376,6 +416,7 @@ proptest! {
 		}
 		same_removals(&layered, &written)?;
 		finds_removed_edited(&layered)?;
+		reads_entities_whole(&layered)?;
 
 		// Forgetting one, and then the rest, leaves what the ordinary statements alone say.
 		if let Some((first, _)) = secrets.first() {
@@ -570,6 +611,7 @@ proptest! {
 		same_history(&overlay, &together)?;
 		same_removals(&overlay, &together)?;
 		finds_removed_edited(&overlay)?;
+		reads_entities_whole(&overlay)?;
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}
@@ -617,6 +659,7 @@ proptest! {
 			}
 			let as_of = State::in_storage(AsOf::new(now.storage(), millis));
 			same_answers(&as_of, &then)?;
+			reads_entities_whole(&as_of)?;
 		}
 	}
 }

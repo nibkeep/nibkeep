@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{ChangeSet, Changes as _, Commit, Commits, View, top};
 use nibkeep_log::ChangeId;
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{Kept, Statements};
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields, migration};
 use nibkeep_std::{
 	CONTENT, EXECUTABLE, FILE, FOLDER, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
@@ -104,6 +104,9 @@ impl Said {
 	}
 }
 
+/// Reads a state of a folder.
+type ReadState<'a> = &'a dyn Fn() -> Result<TreeState, NodeError>;
+
 /// How long after another a save outside a commit still counts to the same entry of the log.
 const SOON: u64 = 60 * 60 * 1000;
 
@@ -130,6 +133,7 @@ impl Library {
 						Ok(at.is_some_and(|at| at.millis() <= millis))
 					})?;
 					let then = log.state_as_of(millis);
+					let then = State::in_storage(Kept::of_all(then.storage()));
 					if without.is_empty() {
 						return read_state(&then, tree, &reading);
 					}
@@ -138,8 +142,18 @@ impl Library {
 					read_state(&shown, tree, &reading)
 				})
 			}
-			TreePoint::Revision(revision) => Ok(self.states_of_commit(space, tree, revision)?.0),
+			TreePoint::Revision(revision) => self.state_of_commit(space, tree, revision),
 		}
+	}
+
+	/// The state of a folder that a revision's commit names.
+	fn state_of_commit(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		revision: EntityId,
+	) -> Result<TreeState, NodeError> {
+		self.reading_commit(space, tree, revision, |after, _| after())
 	}
 
 	/// The state of a folder that a revision's commit names, and what it is without the
@@ -150,6 +164,20 @@ impl Library {
 		tree: EntityId,
 		revision: EntityId,
 	) -> Result<(TreeState, TreeState), NodeError> {
+		self.reading_commit(space, tree, revision, |after, before| {
+			Ok((after()?, before()?))
+		})
+	}
+
+	/// What `read` makes of the state of a folder that a revision's commit names, and of what
+	/// it is without the commit's own parts, each of which it reads if it asks for it.
+	fn reading_commit<T>(
+		&self,
+		space: SpaceId,
+		tree: EntityId,
+		revision: EntityId,
+		read: impl FnOnce(ReadState<'_>, ReadState<'_>) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
 			let state = stored.log().state();
@@ -168,15 +196,16 @@ impl Library {
 			let commit = found.ok_or_else(|| NodeError::NoRevision(revision.to_string()))?;
 			let set = commits.state_of(commit.change)?;
 			let parts: BTreeSet<ChangeId> = commits.parts(commit)?.into_iter().collect();
+			// Both are read from what is kept of the first.
+			let state = State::in_storage(Kept::of_all(state.storage()));
 			let in_set = |change: ChangeId| set.contains(change, &reading.changes);
-			let after = State::in_storage(View::new(state, &reading.changes, in_set));
 			let but_parts =
 				|change: ChangeId| Ok::<_, NodeError>(!parts.contains(&change) && in_set(change)?);
-			let before = State::in_storage(View::new(state, &reading.changes, but_parts));
-			Ok((
-				read_state(&after, tree, &reading)?,
-				read_state(&before, tree, &reading)?,
-			))
+			let after = State::in_storage(View::new(&state, &reading.changes, in_set));
+			let before = State::in_storage(View::new(&state, &reading.changes, but_parts));
+			read(&|| read_state(&after, tree, &reading), &|| {
+				read_state(&before, tree, &reading)
+			})
 		})
 	}
 

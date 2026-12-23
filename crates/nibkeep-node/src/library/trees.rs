@@ -39,7 +39,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::{Commits, Folders, Kind, View, top};
 use nibkeep_log::ChangeId;
-use nibkeep_model::storage::Statements as _;
+use nibkeep_model::storage::{self, Statements as _};
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
 use nibkeep_std::{
 	CONTENT, EXECUTABLE, FILE, FOLDER, FOLDER_PLACE, GIT_REPOSITORY, IN_TREE, LINK_TARGET,
@@ -1729,12 +1729,14 @@ impl Library {
 			}
 			let without = unsettled(&reading.changes)?.not_shown()?;
 			let mut read = if without.is_empty() {
-				read_state(state, tree, &reading)?
+				let state = State::in_storage(storage::Kept::of_current(state.storage()));
+				read_state(&state, tree, &reading)?
 			} else {
 				// Nothing shows of a commit whose parts have not all arrived.
-				let whole = read_state(state, tree, &reading)?;
+				let state = State::in_storage(storage::Kept::of_all(state.storage()));
+				let whole = read_state(&state, tree, &reading)?;
 				let holds = |change: ChangeId| Ok(!without.contains(&change));
-				let shown = State::in_storage(View::new(state, &reading.changes, holds));
+				let shown = State::in_storage(View::new(&state, &reading.changes, holds));
 				let mut read = read_state(&shown, tree, &reading)?;
 				read.awaited = state::awaited(&whole, &read);
 				read

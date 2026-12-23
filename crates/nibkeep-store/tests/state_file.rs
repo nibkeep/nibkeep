@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
-use nibkeep_model::storage::{AsOf, Infallibly, Layers, Origin, Scope, Statements};
+use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
 use nibkeep_model::{FieldName, Operation, Qualifiers, State, Statement, Value, fields};
 use nibkeep_store::{EncryptedDatabase, StateFile, StoreError};
 use nibkeep_testkit::TestRng;
@@ -223,6 +223,34 @@ where
 			read(one.storage().replaced_by(id)),
 			other.storage().replaced_by(id).infallible()
 		);
+	}
+	Ok(())
+}
+
+/// Checks that a storage, read an entity at a time, tells of each statement what another tells
+/// of it by itself.
+fn same_entities<A, B>(one: &A, other: &B) -> Result<(), TestCaseError>
+where
+	A: Statements,
+	A::Error: Debug,
+	B: Statements<Error = Infallible>,
+{
+	for entity in (0..4).map(entity) {
+		let mut ids = Vec::new();
+		for held in read(one.whole(entity)) {
+			let id = held.recorded.statement.id;
+			ids.push(id);
+			prop_assert_eq!(held.superseded, other.superseded_at(id).infallible());
+			prop_assert_eq!(held.asserted_again, other.asserted_again(id).infallible());
+			prop_assert_eq!(Some(held.recorded), other.get(id).infallible());
+			prop_assert_eq!(held.is_secret, read(one.is_secret(id)));
+		}
+		let mut all: Vec<StatementId> = Vec::new();
+		for (_, of_field) in other.of_entity(entity).infallible() {
+			all.extend(of_field);
+		}
+		all.sort();
+		prop_assert_eq!(ids, all);
 	}
 	Ok(())
 }
@@ -458,6 +486,9 @@ proptest! {
 				.infallible();
 		}
 		same_answers(&on_disk, &in_memory)?;
+		same_entities(on_disk.storage(), in_memory.storage())?;
+		same_answers(&State::in_storage(Kept::of_current(on_disk.storage())), &in_memory)?;
+		same_answers(&State::in_storage(Kept::of_all(on_disk.storage())), &in_memory)?;
 		// Retractions are noted as they were written, of secret statements too.
 		let mut written = State::new();
 		for (operation, origin) in &operations {
@@ -496,6 +527,10 @@ proptest! {
 				&State::in_storage(AsOf::new(on_disk.storage(), millis)),
 				&State::in_storage(AsOf::new(in_memory.storage(), millis)),
 			)?;
+			same_entities(
+				&AsOf::new(on_disk.storage(), millis),
+				&AsOf::new(in_memory.storage(), millis),
+			)?;
 		}
 
 		// The secrets never reach the file.
@@ -507,6 +542,7 @@ proptest! {
 		let reopened = State::in_storage(open(&path, &key).expect("opens again"));
 		same_answers(&reopened, &ordinary)?;
 		same_unseen_removals(&reopened, &ordinary, builds_on)?;
+		same_entities(reopened.storage(), ordinary.storage())?;
 		for n in 0..13 {
 			prop_assert_eq!(
 				read(reopened.storage().asserted_again(statement_id(n))),

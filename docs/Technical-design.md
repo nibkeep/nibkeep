@@ -281,6 +281,7 @@ Nothing derived is authoritative. Derived data is stored only as a cache: checke
 - **Purging writes it anew,** under a new key, so nothing purged can be read from it.
 - **Stale pages.** Someone who can write to the disk without the keys can put back older pages of the state file, which still authenticate. That device then shows stale data until a check against the log finds it. Other devices are not affected, since only changes travel.
 - **Verifying a library** builds the state again from the log and compares. A property test checks that the state file always equals the state built again.
+- **What is asked of a folder's files is read once.** To show a folder, a program asks the same few things of each file in it several times. It keeps the answers while it reads the folder, and for a past state it reads all that is said of a file in one query. Showing a commit in a folder of 10,000 files then takes 1 s, rather than nearly 5 s with a query for each question.
 - **Memory:** SQLite keeps 32 MiB of the state file's pages, and up to 128 MiB while a transaction writes it, so a large batch does not read the same pages again and again. With SQLite's default of 2 MiB, building the index for 10,007 entities took three times as long. The larger cache raised a generator's peak memory from 17 to 60 MB.
 
 The format is in the [storage specification](spec/storage.md#5-the-state-file).

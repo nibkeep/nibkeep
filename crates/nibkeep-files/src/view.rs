@@ -9,7 +9,7 @@ use nibkeep_model::{FieldName, State, Statement, TypeName};
 use nibkeep_time::Timestamp;
 
 use crate::Changes;
-use crate::changes::stated_by;
+use crate::changes::recorded_by;
 
 /// The statements of a state as some of its changes leave them: those that these changes
 /// made, superseded only by what these changes say. It is read from the state itself, so
@@ -44,7 +44,15 @@ where
 
 	/// Whether one of the changes made a statement that the state holds.
 	fn made(&self, statement: StatementId) -> Result<bool, C::Error> {
-		let made_by = stated_by(self.state, self.changes, statement)?;
+		match self.state.storage().get(statement)? {
+			Some(recorded) => self.made_recorded(&recorded),
+			None => Ok(true),
+		}
+	}
+
+	/// Whether one of the changes made a statement that was read from the state.
+	fn made_recorded(&self, recorded: &Recorded<'_>) -> Result<bool, C::Error> {
+		let made_by = recorded_by(self.state, self.changes, recorded)?;
 		if made_by.is_empty() {
 			return Ok(true);
 		}
@@ -71,11 +79,66 @@ where
 	fn recorded<'r>(&self, all: Vec<Recorded<'r>>) -> Result<Vec<Recorded<'r>>, C::Error> {
 		let mut made = Vec::with_capacity(all.len());
 		for recorded in all {
-			if self.made(recorded.statement.id)? {
+			if self.made_recorded(&recorded)? {
 				made.push(recorded);
 			}
 		}
 		Ok(made)
+	}
+
+	/// Of these statements, which the state holds, those that one of the changes made and none
+	/// superseded.
+	fn current_of_recorded<'r>(
+		&self,
+		all: impl IntoIterator<Item = Recorded<'r>>,
+	) -> Result<Vec<Recorded<'r>>, C::Error> {
+		let mut current = Vec::new();
+		for recorded in all {
+			if self.made_recorded(&recorded)? && self.held_superseded_at(&recorded)?.is_none() {
+				current.push(recorded);
+			}
+		}
+		Ok(current)
+	}
+
+	/// When one of the changes first superseded a statement that the state holds, if one did.
+	fn held_superseded_at(&self, recorded: &Recorded<'_>) -> Result<Option<Timestamp>, C::Error> {
+		let (storage, statement) = (self.state.storage(), &recorded.statement);
+		// The storage knows it at once of the most, which nothing superseded.
+		if storage.superseded_at(statement.id)?.is_none() {
+			return Ok(None);
+		}
+		let secret = storage.is_secret(statement.id)?;
+		self.earliest_superseded(statement.id, statement.entity, secret)
+	}
+
+	/// When one of the changes first superseded a statement, by what the state notes of what
+	/// replaced it and what took it away.
+	fn earliest_superseded(
+		&self,
+		id: StatementId,
+		entity: EntityId,
+		secret: bool,
+	) -> Result<Option<Timestamp>, C::Error> {
+		let storage = self.state.storage();
+		let mut earliest: Option<Timestamp> = None;
+		let mut superseded = |at: Timestamp| {
+			earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
+		};
+		for later in storage.replaced_by(id)? {
+			if let Some(recorded) = storage.get(later)?
+				&& recorded.statement.entity == entity
+				&& self.made_recorded(&recorded)?
+			{
+				superseded(recorded.origin().shown());
+			}
+		}
+		for removal in storage.removals(id)? {
+			if removal.scope.covers(Some(entity), secret) && self.removed(id, &removal)? {
+				superseded(removal.at);
+			}
+		}
+		Ok(earliest)
 	}
 
 	/// Whether one of the changes made a retraction of a statement.
@@ -120,9 +183,8 @@ where
 
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, C::Error> {
 		let storage = self.state.storage();
-		let entity = storage.get(id)?.map(|recorded| recorded.statement.entity);
-		match entity {
-			Some(entity) => self.superseded_at_of(id, entity, storage.is_secret(id)?),
+		match storage.get(id)? {
+			Some(recorded) => self.held_superseded_at(&recorded),
 			// It has not arrived, so nothing of it counts.
 			None => Ok(storage.superseded_at(id)?),
 		}
@@ -141,24 +203,7 @@ where
 		{
 			return Ok(None);
 		}
-		let mut earliest: Option<Timestamp> = None;
-		let mut superseded = |at: Timestamp| {
-			earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
-		};
-		for later in storage.replaced_by(id)? {
-			if let Some(recorded) = storage.get(later)?
-				&& recorded.statement.entity == entity
-				&& self.made(later)?
-			{
-				superseded(recorded.origin().shown());
-			}
-		}
-		for removal in storage.removals(id)? {
-			if removal.scope.covers(Some(entity), secret) && self.removed(id, &removal)? {
-				superseded(removal.at);
-			}
-		}
-		Ok(earliest)
+		self.earliest_superseded(id, entity, secret)
 	}
 
 	fn is_secret(&self, id: StatementId) -> Result<bool, C::Error> {
@@ -180,6 +225,27 @@ where
 		Ok(fields)
 	}
 
+	fn current_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, C::Error> {
+		let storage = self.state.storage();
+		let mut held = Vec::new();
+		for id in storage.of_field(entity, field)? {
+			held.extend(storage.get(id)?);
+		}
+		self.current_of_recorded(held)
+	}
+
+	fn current_referring_to(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.current_of_recorded(self.state.storage().referring_in(entity, field)?)
+	}
+
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, C::Error> {
 		self.made_of(self.state.storage().referring_to(entity)?)
 	}
@@ -197,15 +263,7 @@ where
 	}
 
 	fn current_in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, C::Error> {
-		let mut current = Vec::new();
-		for recorded in self.in_field(field)? {
-			let (id, entity) = (recorded.statement.id, recorded.statement.entity);
-			let secret = self.state.storage().is_secret(id)?;
-			if self.superseded_at_of(id, entity, secret)?.is_none() {
-				current.push(recorded);
-			}
-		}
-		Ok(current)
+		self.current_of_recorded(self.state.storage().in_field(field)?)
 	}
 
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, C::Error> {

@@ -12,7 +12,7 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::{Origin, Recorded, Removal, Scope, Statements};
+use nibkeep_model::storage::{Held, Origin, Recorded, Removal, Scope, Statements};
 use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
@@ -1285,6 +1285,36 @@ impl Statements for StateFile {
 			}
 		}
 		Ok(fields)
+	}
+
+	/// In one query, and one more for each statement asserted again, which few are.
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, StoreError> {
+		let rows = self.query(
+			&format!(
+				"SELECT {RECORDED}, s.superseded_millis, s.superseded_counter,
+						EXISTS (SELECT 1 FROM asserted_again a WHERE a.id = s.id)
+					{FROM_RECORDED} WHERE s.entity = ?1 ORDER BY s.id"
+			),
+			[self.held_number(entity)?],
+			|row| {
+				let again: bool = row.get(11).map_err(database_error)?;
+				Ok((recorded(row, 0)?, superseded_time(row, 9)?, again))
+			},
+		)?;
+		let mut whole = Vec::with_capacity(rows.len());
+		for (recorded, superseded, again) in rows {
+			whole.push(Held {
+				asserted_again: if again {
+					self.asserted_again(recorded.statement.id)?
+				} else {
+					Vec::new()
+				},
+				recorded,
+				superseded,
+				is_secret: false,
+			});
+		}
+		Ok(whole)
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
