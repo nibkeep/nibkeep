@@ -197,7 +197,7 @@ Each accepted change has a *number*, `n`, given as it is accepted and never give
 CREATE TABLE changes (
     n INTEGER PRIMARY KEY AUTOINCREMENT,
     id BLOB NOT NULL,              -- the digest of the change's ID: 32 bytes
-    author INTEGER NOT NULL,       -- its author: a row of `authors`
+    line INTEGER NOT NULL,         -- its line, which tells its author: a row of `lines`
     epoch INTEGER NOT NULL,        -- its epoch: a row of `epochs`
     parents BLOB,                  -- the numbers of its parents, a CBOR array in ascending order; null if it is n - 1 alone
     millis INTEGER NOT NULL,       -- its timestamp's milliseconds
@@ -214,6 +214,7 @@ CREATE TABLE changes (
     key BLOB                       -- its change key, sealed as below: 48 bytes
 );
 CREATE INDEX changes_by_id ON changes (substr(id, 1, 8));
+CREATE INDEX changes_by_line ON changes (line);
 CREATE INDEX changes_pending ON changes (n) WHERE status = 0;
 CREATE INDEX changes_purging ON changes (n) WHERE status = 1 AND rest IS NOT NULL;
 CREATE INDEX changes_governing ON changes (n) WHERE kind = 1;
@@ -223,6 +224,20 @@ CREATE TABLE authors (
     a INTEGER PRIMARY KEY,
     key BLOB NOT NULL UNIQUE       -- an author's key as headers hold it: a verifying key or a short key
 );
+
+CREATE TABLE lines (
+    line INTEGER PRIMARY KEY,
+    author INTEGER NOT NULL        -- whose changes are in it: a row of `authors`
+);
+CREATE INDEX lines_by_author ON lines (author);
+
+CREATE TABLE seen (
+    line INTEGER NOT NULL,
+    other INTEGER NOT NULL,        -- another line
+    n INTEGER NOT NULL,            -- a change of `line` that had seen more of `other` than the one before it
+    up_to INTEGER NOT NULL,        -- the last change of `other` that it builds on
+    PRIMARY KEY (line, other, n)
+) WITHOUT ROWID;
 
 CREATE TABLE epochs (
     e INTEGER PRIMARY KEY,
@@ -358,6 +373,8 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **A change in its row.** The change is built again from its row: the parents' IDs from their rows, sorted; the hash of the sealed payload from `payload`, as the envelope `[1, nonce, ciphertext]`; and the hash of the change key from the key in `key`. A hash that can no longer be worked out so, as when a purge takes the payload or the key, is written into its column in the same transaction.
 
+**Lines.** Whether one change builds on another decides what a deletion takes and what a commit holds ([Files and folders](files.md)), so a replica tells it at once, however long the history is. The changes of an author are in a *line*, each building on the one before it. A change joins the first line of its author whose last change it builds on, and otherwise begins one, as happens where a copy of a device made changes beside it. A row of `seen` says how far a change had seen another line, if that is further than the change before it in its line had. So a change builds on another of its own line that has a smaller number, and on one of another line whose number is at most the `up_to` of the last row of `seen` for the two lines, up to the change's own number. The next changes of an author are those that follow in the change's line; of an author with several lines, those of all of them, ordered by time and then by ID.
+
 **The change key** is stored sealed with XChaCha20-Poly1305, without a nonce: under the key derived from the space key of the change's epoch with the context `nibkeep 2026-12 stored change keys`, with the first 24 bytes of the digest of the change's ID as the nonce, and no associated data. The key hash in the header lets a change have one key alone, so one nonce never seals two keys. A replica that passes the change on wraps the key anew as the [log](log.md#1-changes) says, in an envelope with a random nonce. While it lacks the space key, it keeps the wrapped keys as they came, in `change_keys`, and `key_hash` in its column.
 
 **Finding a change by its ID** goes through the index of the first 8 bytes, then compares the whole ID, so changes made to start alike cost time and nothing else.
@@ -378,7 +395,7 @@ Checking the library, as `nib verify` does, also checks every change's signature
 
 Tags vouch for each change alone, not for the log as a whole: someone who can write the file can still delete changes or put back an older copy of it, unnoticed on opening. Changes that build on a deleted one wait for it, and the replica gets it again, with every change it lacks, from the space's other replicas when it syncs.
 
-**Checking.** The holder of the sync role reads every log file in full once a round ([Sync](sync.md#5-the-sync-role)): SQLite's `PRAGMA integrity_check`; each change, built again from its row, against its tag and stored ID, which covers its payload and key where the row leaves out their hashes, and the payload and key against the hashes where it does not; a `status` from 0 to 3, `depth` one more than its deepest parent's, and every parent there with a smaller number; and every row of `waiting`, `recipes`, `change_keys`, `wrapped_keys`, `blob_keys`, `kept`, `accounts` and `backup_accounts`, which must decode. A read that finds damage, there or anywhere else, marks the space for a repair (below).
+**Checking.** The holder of the sync role reads every log file in full once a round ([Sync](sync.md#5-the-sync-role)): SQLite's `PRAGMA integrity_check`; each change, built again from its row, against its tag and stored ID, which covers its payload and key where the row leaves out their hashes, and the payload and key against the hashes where it does not; a `status` from 0 to 3, `depth` one more than its deepest parent's, and every parent there with a smaller number, among the changes that its line says it builds on; and every row of `waiting`, `recipes`, `change_keys`, `wrapped_keys`, `blob_keys`, `kept`, `accounts` and `backup_accounts`, which must decode. A read that finds damage, there or anywhere else, marks the space for a repair (below).
 
 **Marks.** A program that finds a space's log file or state file damaged writes the file `damage` in the space's folder, so that a program that has the space alone repairs it, whichever program found it: `log` in ASCII for the log file, or `state` for the state file, which it writes only where there is no mark. A mark that says anything else, as one cut short, asks for the repair of the log file. A repair of the log file deletes the mark, and a state file made anew deletes a mark that says `state`. Where it cannot write the mark, the program keeps it in memory, for a repair of its own.
 

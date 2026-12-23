@@ -18,7 +18,7 @@ pub use change::{
 	Change, ChangeId, Draft, Kind, Parcel, Purges, Restores, SealedPayload, WrappedChangeKey,
 };
 pub use error::LogError;
-pub use history::{Accepted, History, MemoryHistory, Status, Summary};
+pub use history::{Accepted, History, MemoryHistory, Status, Summary, next_of_author_one_by_one};
 pub use keys::{SpaceKeys, WrappedBlobKey, WrappedKey};
 pub use log::{Destroyed, Forged, Kept, Log, PurgedBy, Received, Review, SpaceState};
 pub use payload::{Payload, Restated};

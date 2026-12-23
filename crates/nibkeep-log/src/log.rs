@@ -1525,7 +1525,24 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn is_ancestor_of(&self, ancestor: ChangeId, of: ChangeId) -> Result<bool, LogError> {
-		self.had(ancestor, of)
+		match self.read(self.history.builds_on(of, ancestor))? {
+			Some(builds_on) => Ok(builds_on),
+			None => self.had(ancestor, of),
+		}
+	}
+
+	/// The accepted changes that the author of `change` made next, in the order of their times
+	/// and then of their IDs: at most `at_most`, and as many as are here.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn next_of_author(
+		&self,
+		change: ChangeId,
+		at_most: usize,
+	) -> Result<Vec<ChangeId>, LogError> {
+		self.read(self.history.next_of_author(change, at_most))
 	}
 
 	/// The wrapped record keys this replica has for a statement.

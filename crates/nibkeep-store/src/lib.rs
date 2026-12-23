@@ -12,6 +12,7 @@ mod encrypted;
 mod error;
 mod file;
 mod index;
+mod lines;
 mod lock;
 mod state_file;
 mod stored;

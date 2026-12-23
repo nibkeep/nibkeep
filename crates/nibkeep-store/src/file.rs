@@ -11,14 +11,14 @@ use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
 	Accepted, Change, ChangeId, History, Kept, Kind, Parcel, SealedPayload, Status, Summary,
-	WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	WrappedBlobKey, WrappedChangeKey, WrappedKey, next_of_author_one_by_one,
 };
 use nibkeep_time::Timestamp;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::damage::{self, Damage};
-use crate::{Mark, StoreError};
+use crate::{Mark, StoreError, lines};
 
 /// The application ID that marks a log file: `NIBK`.
 pub(crate) const APPLICATION_ID: i64 = 0x4E49_424B;
@@ -389,7 +389,8 @@ impl LogFile {
 		let mut connection = Connection::open(path).map_err(database)?;
 		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
 		steady_plans(&connection).map_err(database)?;
-		initialize(&mut connection)?;
+		let tags = storage.derive(TAG_CONTEXT);
+		initialize(&mut connection, &tags)?;
 		let mode: String = connection
 			.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
 			.map_err(database)?;
@@ -403,7 +404,7 @@ impl LogFile {
 		Ok(Self {
 			connection,
 			path: path.to_owned(),
-			tags: storage.derive(TAG_CONTEXT),
+			tags,
 			read: Cell::new(0),
 			wrote: Cell::new(false),
 		})
@@ -1342,7 +1343,7 @@ impl LogFile {
 	/// Reads the whole file and tells what it finds wrong, nothing if it is sound: SQLite's
 	/// own check of the database; each change against its tag and ID, its sealed payload
 	/// against the hash that its header holds, and the columns that its header tells: its
-	/// time, its kind, whether it purges changes, and its depth from its parents'; and every
+	/// time, its kind, whether it purges changes, and its depth and place from its parents'; and every
 	/// stored key, page of an account and part kept from a purge, which must decode. What
 	/// the file derives from the changes, such as their statuses and the heads, is not
 	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
@@ -1460,6 +1461,11 @@ impl LogFile {
 				Ok(None) => return Err(wrong("a parent of it is missing")),
 				Err(error) => return Err(wrong(&damage_text(error))),
 			}
+			match History::builds_on(self, id, *parent) {
+				Ok(Some(true)) => {}
+				Ok(_) => return Err(wrong("its place does not follow its parents'")),
+				Err(error) => return Err(wrong(&damage_text(error))),
+			}
 		}
 		if depth != i64::try_from(deepest + 1).ok() {
 			return Err(wrong("its stored depth does not follow from its parents'"));
@@ -1536,6 +1542,16 @@ impl LogFile {
 			.map_err(|error| self.failed(error))
 	}
 
+	/// Gives an accepted change its place among the lines ([`lines`]), with the places that
+	/// changes before it lack, as those that an earlier program kept.
+	fn place(&self, change: &Change) -> Result<(), StoreError> {
+		let placed = lines::add(&self.connection, change).map_err(|error| self.failed(error))?;
+		if !placed {
+			place_all(&self.connection, &self.tags).map_err(|error| self.failed(error))?;
+		}
+		Ok(())
+	}
+
 	/// Moves a change's row to the end of the file.
 	fn move_to_end(&self, id: &[u8]) -> Result<(), StoreError> {
 		self.write(
@@ -1598,6 +1614,23 @@ impl History for LogFile {
 			.map_err(|error| self.failed(error))?;
 		row.map(|(encoded, tag)| Ok(Cow::Owned(self.checked(&id, &encoded, &tag)?)))
 			.transpose()
+	}
+
+	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<Option<bool>, StoreError> {
+		lines::builds_on(&self.connection, later, earlier).map_err(|error| self.failed(error))
+	}
+
+	fn next_of_author(
+		&self,
+		change: ChangeId,
+		at_most: usize,
+	) -> Result<Vec<ChangeId>, StoreError> {
+		let next = lines::next_of_author(&self.connection, change, at_most)
+			.map_err(|error| self.failed(error))?;
+		let Some(next) = next else {
+			return next_of_author_one_by_one(self, change, at_most);
+		};
+		next.iter().map(|id| self.noted(change_id(id))).collect()
 	}
 
 	fn status(&self, id: ChangeId) -> Result<Option<Status>, StoreError> {
@@ -1864,7 +1897,7 @@ impl History for LogFile {
 			"INSERT OR IGNORE INTO heads (change) VALUES (?1)",
 			params![id],
 		)?;
-		Ok(())
+		self.place(change)
 	}
 
 	fn update(
@@ -2298,7 +2331,7 @@ fn status_from(status: i64) -> Result<Status, StoreError> {
 
 /// Checks that the file is a log file of this version, or makes an empty file one. Writes
 /// nothing to a file that is neither.
-fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
+fn initialize(connection: &mut Connection, tags: &Key) -> Result<(), StoreError> {
 	let transaction = connection
 		.transaction_with_behavior(TransactionBehavior::Immediate)
 		.map_err(database)?;
@@ -2327,7 +2360,26 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 		(APPLICATION_ID, version) if version > VERSION => return Err(StoreError::Newer),
 		_ => return Err(StoreError::NotALog),
 	}
+	transaction.execute_batch(lines::TABLES).map_err(database)?;
+	if !lines::has_last(&transaction).map_err(database)? {
+		place_all(&transaction, tags).map_err(database)?;
+	}
 	transaction.commit().map_err(database)
+}
+
+/// Gives every accepted change that has none its place among the lines ([`lines`]), in the
+/// transaction that has begun. In a damaged file, one that does not read, or whose parents have
+/// no place, gets none either: the log then goes from parent to parent.
+fn place_all(connection: &Connection, tags: &Key) -> rusqlite::Result<()> {
+	for id in lines::without(connection)? {
+		let (encoded, tag): (Vec<u8>, Vec<u8>) = connection
+			.prepare_cached("SELECT change, tag FROM changes WHERE id = ?1")?
+			.query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+		if let Ok(change) = decode_change(tags, &id, &encoded, &tag) {
+			lines::add(connection, &change)?;
+		}
+	}
+	Ok(())
 }
 
 /// Has every commit and checkpoint reach the disk before it returns: full synchronization,
