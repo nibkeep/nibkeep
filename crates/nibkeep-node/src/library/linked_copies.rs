@@ -323,7 +323,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut files = BTreeSet::new();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
 			if !gone(state, file)? && state.types(file)?.contains(&FILE) {
 				files.insert(file);

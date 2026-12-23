@@ -168,7 +168,7 @@ fn mistakes_are_explained() {
 		),
 		(
 			&["type", "add", "book", "title:words"][..],
-			"there is no kind of value called words; the kinds are text, integer, boolean, date, reference, blob, decimal, quantity and name",
+			"there is no kind of value called words; the kinds are text, integer, boolean, date, reference, blob, decimal, quantity, name and bytes",
 		),
 		(
 			&["type", "add", "book", "title:text:often"][..],

@@ -372,7 +372,7 @@ fn every_version_is_sealed_into_the_store() {
 	let (mut library, tree, root) = with_tree("tree store", &[("a.txt", "First\n")], &mut rng);
 	let personal = library.personal_space();
 	let a = at_path(&library, tree, "a.txt");
-	let Value::Blob(first) = values(&library, a, &CONTENT)[0] else {
+	let Value::Blob { hash: first, .. } = values(&library, a, &CONTENT)[0] else {
 		panic!("a blob");
 	};
 	write(&root, "a.txt", "Second\n");
@@ -386,7 +386,7 @@ fn every_version_is_sealed_into_the_store() {
 			.expect("reads"),
 		Some(b"First\n".to_vec())
 	);
-	let Value::Blob(second) = values(&library, a, &CONTENT)[0] else {
+	let Value::Blob { hash: second, .. } = values(&library, a, &CONTENT)[0] else {
 		panic!("a blob");
 	};
 	assert_eq!(

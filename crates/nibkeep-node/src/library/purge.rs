@@ -139,7 +139,7 @@ impl Library {
 				let Some(statement) = state.statement(id)? else {
 					continue;
 				};
-				if value.is_none_or(|value| statement.value == *value) {
+				if value.is_none_or(|value| statement.value.is_same(value)) {
 					statements.push(id);
 				}
 			}
@@ -225,7 +225,7 @@ impl Library {
 		let mut contents = BTreeSet::new();
 		for &id in statements.iter() {
 			if let Some(statement) = state.statement(id)?
-				&& let Value::Blob(content) = statement.value
+				&& let Value::Blob { hash: content, .. } = statement.value
 				&& !nibkeep_std::names_content_only(&statement.field)
 			{
 				contents.insert(content);
@@ -253,7 +253,7 @@ impl Library {
 					let Some(recorded) = storage.get(id)? else {
 						continue;
 					};
-					if let Value::Blob(content) = &recorded.statement.value
+					if let Value::Blob { hash: content, .. } = &recorded.statement.value
 						&& contents.contains(content)
 					{
 						if nibkeep_std::names_content_only(&field) {
@@ -285,7 +285,7 @@ impl Library {
 					}
 					if field == CONTENT
 						&& let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(picture) = recorded.statement.value
+						&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 					{
 						pictures.insert(picture);
 					}
@@ -301,7 +301,7 @@ impl Library {
 					for id in ids {
 						if !theirs.contains(&id)
 							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(held) = &recorded.statement.value
+							&& let Value::Blob { hash: held, .. } = &recorded.statement.value
 						{
 							pictures.remove(held);
 						}

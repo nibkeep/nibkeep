@@ -156,7 +156,7 @@ fn a_files_content_reads_from_its_copy_or_where_it_was_found() {
 		.entity(personal, file, common::this_day())
 		.expect("reads")
 		.expect("the file");
-	let nibkeep_model::Value::Blob(content) = view.values(&CONTENT)[0].value else {
+	let nibkeep_model::Value::Blob { hash: content, .. } = view.values(&CONTENT)[0].value else {
 		panic!("a blob");
 	};
 	let notes = b"Milk, eggs, bread.\n".to_vec();

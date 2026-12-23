@@ -265,7 +265,7 @@ impl Generator<'_> {
 			(field("local.read"), Value::Boolean(true)),
 		];
 		if let Some(scan) = scan {
-			values.push((field("local.scan"), Value::Blob(scan)));
+			values.push((field("local.scan"), Value::content(scan)));
 		}
 		self.create(&[BOOK], values, 6);
 		author

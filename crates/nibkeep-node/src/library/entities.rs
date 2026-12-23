@@ -1078,7 +1078,7 @@ where
 fn other_forms(groups: &[Vec<Cow<'_, Statement>>], shown: &Statement) -> Vec<OtherForm> {
 	let same =
 		|value: &Value, language: Option<&str>, other: &Value, other_language: Option<&str>| {
-			value == other
+			value.is_same(other)
 				&& language.map(str::to_lowercase) == other_language.map(str::to_lowercase)
 		};
 	let language = shown.qualifiers.language();
@@ -1881,7 +1881,7 @@ fn dated(valid_time: Option<Edtf>) -> Qualifiers {
 /// a language; numbers, dates and references cannot.
 fn in_language(mut qualifiers: Qualifiers, value: &Value, language: Option<&Tag>) -> Qualifiers {
 	if let Some(language) = language
-		&& matches!(value, Value::Text(_) | Value::Name(_) | Value::Blob(_))
+		&& matches!(value, Value::Text(_) | Value::Name(_) | Value::Blob { .. })
 	{
 		qualifiers.insert(fields::LANGUAGE, Value::Text(language.to_string()));
 	}
@@ -1912,7 +1912,7 @@ fn same_values(statements: &[Cow<'_, Statement>], values: &[Value]) -> bool {
 		.map(|statement| &statement.value)
 		.collect();
 	for value in values {
-		match left.iter().position(|held| *held == value) {
+		match left.iter().position(|held| held.is_same(value)) {
 			Some(index) => {
 				left.swap_remove(index);
 			}

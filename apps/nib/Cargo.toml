@@ -36,6 +36,7 @@ nibkeep-std = { workspace = true }
 nibkeep-thumbnails = { workspace = true }
 nibkeep-time = { workspace = true }
 anstyle-query = { workspace = true }
+base64ct = { workspace = true }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 directories = { workspace = true }

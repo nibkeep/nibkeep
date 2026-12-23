@@ -342,7 +342,7 @@ fn a_value_and_its_content_are_purged_by_one_change() {
 		&mut rng,
 		file,
 		"std.content",
-		nibkeep_model::Value::Blob(photo.content),
+		nibkeep_model::Value::content(photo.content),
 	);
 	let statement = match &content {
 		nibkeep_model::Operation::Assert { statement, .. } => statement.id,

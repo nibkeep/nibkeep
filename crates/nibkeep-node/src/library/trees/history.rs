@@ -588,7 +588,7 @@ impl Library {
 			let mut current = Vec::new();
 			for id in storage.of_field(entity, &field)? {
 				if let Some(recorded) = storage.get(id)?
-					&& let Value::Blob(content) = &recorded.statement.value
+					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 					&& state.is_current(id)?
 				{
 					current.push((Some(*content) != shown, recorded.at, id));
@@ -608,7 +608,7 @@ impl Library {
 			let mut versions = BTreeMap::new();
 			for &id in graph.keys() {
 				if let Some(recorded) = storage.get(id)?
-					&& let Value::Blob(content) = &recorded.statement.value
+					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 				{
 					versions.insert(id, (*content, recorded.change, recorded.at));
 				}

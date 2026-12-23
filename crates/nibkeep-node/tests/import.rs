@@ -101,7 +101,7 @@ fn with_data(test: &str, rng: &mut TestRng) -> Library {
 			&[NOTE],
 			vec![
 				(field("local.title"), Value::Text("Milk".to_owned())),
-				(field("local.scan"), Value::Blob(hash)),
+				(field("local.scan"), Value::content(hash)),
 			],
 			now(),
 			rng,

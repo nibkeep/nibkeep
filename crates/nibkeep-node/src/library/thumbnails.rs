@@ -381,8 +381,8 @@ impl Library {
 		}
 		let content = self.import_blob(space, thumbnail.jpeg.as_slice(), wall_millis, rng)?;
 		let mut values = vec![
-			NewValue::new(THUMBNAIL_OF, Value::Blob(of)),
-			NewValue::new(CONTENT, Value::Blob(content)),
+			NewValue::new(THUMBNAIL_OF, Value::content(of)),
+			NewValue::new(CONTENT, Value::content(content)),
 			NewValue::new(MEDIA_TYPE, Value::Text("image/jpeg".to_owned())),
 			NewValue::new(WIDTH, Value::Integer(i64::from(thumbnail.width))),
 			NewValue::new(HEIGHT, Value::Integer(i64::from(thumbnail.height))),
@@ -483,7 +483,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut made = Vec::new();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if gone(state, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
 				continue;
@@ -492,7 +492,7 @@ impl Library {
 				.current(thumbnail, &CONTENT)?
 				.into_iter()
 				.find_map(|ours| match ours.value {
-					Value::Blob(jpeg) => Some((jpeg, ours.id)),
+					Value::Blob { hash: jpeg, .. } => Some((jpeg, ours.id)),
 					_ => None,
 				})
 			else {
@@ -652,7 +652,7 @@ impl Library {
 					statements.push(id);
 					if field == CONTENT
 						&& let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(picture) = recorded.statement.value
+						&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 					{
 						pictures.insert(picture);
 					}
@@ -669,7 +669,7 @@ impl Library {
 					for id in ids {
 						if !theirs.contains(&id)
 							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(held) = &recorded.statement.value
+							&& let Value::Blob { hash: held, .. } = &recorded.statement.value
 						{
 							pictures.remove(held);
 						}
@@ -760,7 +760,7 @@ impl Library {
 	fn has_thumbnail(&self, space: SpaceId, content: &Hash) -> Result<bool, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if state.types(thumbnail)?.contains(&THUMBNAIL)
 				&& !gone(state, thumbnail)?
@@ -777,7 +777,7 @@ impl Library {
 	fn picture_type(&self, space: SpaceId, content: &Hash) -> Result<Option<String>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
 			if !state.types(file)?.contains(&FILE)
 				|| gone(state, file)?
@@ -830,7 +830,7 @@ impl Library {
 					.current(file, &CONTENT)?
 					.into_iter()
 					.find_map(|statement| match statement.value {
-						Value::Blob(content) => Some((content, statement.id)),
+						Value::Blob { hash: content, .. } => Some((content, statement.id)),
 						_ => None,
 					})
 			else {
@@ -912,7 +912,7 @@ where
 		.current(entity, field)?
 		.into_iter()
 		.find_map(|statement| match statement.value {
-			Value::Blob(content) => Some(content),
+			Value::Blob { hash: content, .. } => Some(content),
 			_ => None,
 		}))
 }

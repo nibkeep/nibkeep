@@ -279,7 +279,7 @@ impl Changes for World {
 
 /// The content that a text is.
 pub(crate) fn content(text: &str) -> Value {
-	Value::Blob(Hash::of(text.as_bytes()))
+	Value::content(Hash::of(text.as_bytes()))
 }
 
 /// Gives each of two devices what the other holds.

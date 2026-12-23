@@ -153,7 +153,7 @@ fn a_secret_file_is_read_only_while_the_secrets_are_unlocked() {
 	);
 	assert_eq!(
 		values(&library, added.file, &SECRET_CONTENT),
-		[Value::Blob(added.content)]
+		[Value::content(added.content)]
 	);
 	// Its name is ordinary, so that a search finds it without the secrets.
 	let found = library.search(personal, "passport").expect("searches");
@@ -282,7 +282,7 @@ fn content_in_a_secret_field_must_be_sealed_for_the_secrets() {
 	let created = library.create_entity(
 		personal,
 		&[SECRET_FILE],
-		vec![(SECRET_CONTENT, Value::Blob(plain))],
+		vec![(SECRET_CONTENT, Value::content(plain))],
 		now() + 2_000,
 		&mut rng,
 	);
@@ -294,7 +294,7 @@ fn content_in_a_secret_field_must_be_sealed_for_the_secrets() {
 	let edited = library.edit_entity(
 		personal,
 		added.file,
-		vec![Edit::Set(SECRET_CONTENT, vec![Value::Blob(plain)])],
+		vec![Edit::Set(SECRET_CONTENT, vec![Value::content(plain)])],
 		&today(),
 		now() + 4_000,
 		&mut rng,
@@ -601,7 +601,7 @@ fn an_infected_device_cannot_replace_a_secret_files_content() {
 					nibkeep_base::StatementId::random(&mut rng),
 					added.file,
 					SECRET_CONTENT,
-					Value::Blob(forged),
+					Value::content(forged),
 				),
 			)],
 		),
@@ -612,7 +612,7 @@ fn an_infected_device_cannot_replace_a_secret_files_content() {
 	synced(&mut desk, &mut laptop, now() + 4_000, (1, 2));
 	assert_eq!(
 		values(&laptop, added.file, &SECRET_CONTENT),
-		[Value::Blob(added.content)],
+		[Value::content(added.content)],
 		"the plain value does not count"
 	);
 	assert_eq!(read(&laptop, added.file).expect("reads"), scan());
@@ -780,7 +780,10 @@ fn content_sealed_for_the_secrets_is_taken_again_before_its_copy_is_here() {
 		.edit_entity(
 			personal,
 			added.file,
-			vec![Edit::Set(SECRET_CONTENT, vec![Value::Blob(added.content)])],
+			vec![Edit::Set(
+				SECRET_CONTENT,
+				vec![Value::content(added.content)],
+			)],
 			&today(),
 			now() + 2_000,
 			&mut rng,

@@ -240,7 +240,11 @@ fn value_text(value: &Value) -> String {
 		Value::Boolean(boolean) => boolean.to_string(),
 		Value::Date(date) => format!("date {date}"),
 		Value::Reference(entity) => format!("-> {entity}"),
-		Value::Blob(hash) => format!("blob {hash}"),
+		Value::Blob { hash, length: None } => format!("blob {hash}"),
+		Value::Blob {
+			hash,
+			length: Some(length),
+		} => format!("blob {hash} of {length} bytes"),
 		Value::Decimal(decimal) => format!("decimal {decimal}"),
 		Value::Quantity(quantity) => format!("quantity {quantity}"),
 		Value::Name(name) => {
@@ -251,6 +255,7 @@ fn value_text(value: &Value) -> String {
 			format!("name {{{}}}", parts.join(", "))
 		}
 		other @ Value::Unknown(_) => format!("unknown {other:?}"),
+		Value::Bytes(bytes) => format!("bytes {bytes:02x?}"),
 	}
 }
 

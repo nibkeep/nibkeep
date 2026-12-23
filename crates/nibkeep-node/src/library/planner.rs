@@ -239,7 +239,7 @@ impl Library {
 				.current(file, &CONTENT)?
 				.iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(content) => Some(content),
+					Value::Blob { hash: content, .. } => Some(content),
 					_ => None,
 				})
 		};
@@ -375,7 +375,7 @@ impl Library {
 			for &member in &members {
 				for id in storage.of_field(member, &CONTENT)? {
 					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(content) = recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = recorded.statement.value
 					{
 						files.all.insert(content);
 					}
@@ -389,7 +389,7 @@ impl Library {
 					.current(file, &CONTENT)?
 					.into_iter()
 					.find_map(|statement| match statement.value {
-						Value::Blob(content) => Some((content, statement.id)),
+						Value::Blob { hash: content, .. } => Some((content, statement.id)),
 						_ => None,
 					})
 			else {

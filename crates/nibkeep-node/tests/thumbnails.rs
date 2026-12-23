@@ -1119,7 +1119,7 @@ fn two_versions(
 			personal,
 			&[nibkeep_std::FILE],
 			vec![
-				(CONTENT, nibkeep_model::Value::Blob(versions[0])),
+				(CONTENT, nibkeep_model::Value::content(versions[0])),
 				(
 					nibkeep_std::MEDIA_TYPE,
 					nibkeep_model::Value::Text("image/png".to_owned()),
@@ -1142,7 +1142,7 @@ fn two_versions(
 			drawing,
 			vec![nibkeep_node::Edit::Set(
 				CONTENT,
-				vec![nibkeep_model::Value::Blob(versions[1])],
+				vec![nibkeep_model::Value::content(versions[1])],
 			)],
 			&common::today(),
 			at + 500,

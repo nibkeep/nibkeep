@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use nibkeep_base::EntityId;
 use nibkeep_model::{FieldName, Labels, Languages, Multiplicity, TypeDef, Types, Value};
 use nibkeep_node::{
@@ -5416,10 +5417,11 @@ pub(crate) fn value_text(value: &Value, name_of: &dyn Fn(EntityId) -> Option<Str
 		Value::Boolean(false) => "no".to_owned(),
 		Value::Date(date) => date.to_string(),
 		Value::Reference(entity) => name_of(*entity).unwrap_or_else(|| short(*entity)),
-		Value::Blob(hash) => hash.to_string(),
+		Value::Blob { hash, .. } => hash.to_string(),
 		Value::Decimal(decimal) => decimal.to_string(),
 		Value::Quantity(quantity) => quantity.to_string(),
 		Value::Name(name) => name.full().to_owned(),
+		Value::Bytes(bytes) => Base64UrlUnpadded::encode_string(bytes),
 		Value::Unknown(_) => "(unreadable)".to_owned(),
 	}
 }
@@ -5434,7 +5436,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 		Value::Boolean(boolean) => json!(boolean),
 		Value::Date(date) => json!(date.to_string()),
 		Value::Reference(entity) => json!(entity.to_string()),
-		Value::Blob(hash) => json!(hash.to_string()),
+		Value::Blob { hash, .. } => json!(hash.to_string()),
 		// Decimals are strings that keep their precision, as the encoding's JSON form says.
 		Value::Decimal(decimal) => json!(decimal.to_string()),
 		Value::Quantity(quantity) => json!({
@@ -5448,6 +5450,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 				.collect();
 			serde_json::Value::Object(parts)
 		}
+		Value::Bytes(bytes) => json!(Base64UrlUnpadded::encode_string(bytes)),
 		Value::Unknown(_) => serde_json::Value::Null,
 	}
 }

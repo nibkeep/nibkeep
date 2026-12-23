@@ -1162,7 +1162,7 @@ fn what_is_sealed_for_the_secrets_is_never_written_in_plain() {
 			a,
 			vec![Edit::Set(
 				nibkeep_std::CONTENT,
-				vec![Value::Blob(secret.content)],
+				vec![Value::content(secret.content)],
 			)],
 			&today(),
 			now() + 4_000,

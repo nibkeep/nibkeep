@@ -1776,7 +1776,7 @@ pub enum TypeCommand {
 		/// references `:stands-for`, `:search-through` and `:reverse=` and a field's name; and
 		/// for text `:code`, for values in no language, such as ISBNs, which a language
 		/// given with nib new or nib edit is not put on. The kinds are text, integer,
-		/// boolean, date, reference, blob, decimal, quantity and name.
+		/// boolean, date, reference, blob, decimal, quantity, name and bytes.
 		fields: Vec<String>,
 	},
 	/// Shows a type's fields.

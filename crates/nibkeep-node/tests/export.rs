@@ -81,7 +81,7 @@ fn with_a_note(test: &str, rng: &mut TestRng) -> (Library, EntityId, Vec<u8>) {
 							.expect("a quantity"),
 					),
 				),
-				(field("local.scan"), Value::Blob(hash)),
+				(field("local.scan"), Value::content(hash)),
 				(field("local.about"), Value::Reference(user)),
 				(
 					field("local.person"),
@@ -675,7 +675,7 @@ fn a_file_that_cannot_be_read_is_listed_as_missing() {
 		.create_entity(
 			personal,
 			&[NOTE],
-			vec![(field("local.scan"), Value::Blob(hash))],
+			vec![(field("local.scan"), Value::content(hash))],
 			now(),
 			&mut rng,
 		)

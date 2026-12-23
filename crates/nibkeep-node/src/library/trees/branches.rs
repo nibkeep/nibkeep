@@ -232,7 +232,7 @@ impl Branches<'_> {
 			.state
 			.statement(id)?
 			.and_then(|statement| match &statement.value {
-				Value::Blob(content) => Some(Version::File {
+				Value::Blob { hash: content, .. } => Some(Version::File {
 					content: *content,
 					executable: false,
 				}),

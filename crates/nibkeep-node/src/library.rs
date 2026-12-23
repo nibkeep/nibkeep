@@ -2040,7 +2040,7 @@ impl Space {
 	fn check_sealed_for_secrets(&self, operations: &[Operation]) -> Result<(), NodeError> {
 		for operation in operations {
 			if let Operation::Assert { statement, .. } = operation
-				&& let Value::Blob(content) = &statement.value
+				&& let Value::Blob { hash: content, .. } = &statement.value
 				&& self.stored.secret_fields().contains(&statement.field)
 				&& !self.stored.has_secret_blob_key(content)
 			{
@@ -2942,7 +2942,7 @@ mod tests {
 			nibkeep_base::StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let committed = library.commit(personal, operations, now + 1_000, &mut rng);
 		assert!(
@@ -2996,7 +2996,7 @@ mod tests {
 			StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let changes =
 			|library: &Library| library.status().expect("reads the status").spaces[0].changes;

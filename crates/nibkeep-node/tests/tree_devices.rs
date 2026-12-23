@@ -459,7 +459,7 @@ fn a_past_value_with_no_content_behind_it_makes_no_copy_an_older_version() {
 	// back, as any replica of the space may write, an AI agent's too.
 	let file = laptop.tree_entries(personal, tree).expect("lists")[0].entity;
 	for (content, at) in [(&b"the desk's\n"[..], 60_000), (b"the tree's\n", 61_000)] {
-		let value = nibkeep_model::Value::Blob(nibkeep_base::Hash::of(content));
+		let value = nibkeep_model::Value::content(nibkeep_base::Hash::of(content));
 		laptop
 			.edit_entity(
 				personal,

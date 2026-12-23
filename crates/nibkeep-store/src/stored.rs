@@ -1275,8 +1275,8 @@ impl StoredLog {
 		result
 	}
 
-	/// The entities whose field `field` has the current value `value`, exactly, ordered by
-	/// ID. Secret fields are never searched.
+	/// The entities whose field `field` has the current value `value`, a content whatever its
+	/// length, ordered by ID. Secret fields are never searched.
 	///
 	/// # Errors
 	///

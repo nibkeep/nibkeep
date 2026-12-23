@@ -365,7 +365,7 @@ fn blobs_of(statement: &Statement) -> Vec<Hash> {
 	std::iter::once(&statement.value)
 		.chain(statement.qualifiers.iter().map(|(_, qualifier)| qualifier))
 		.filter_map(|value| match value {
-			Value::Blob(hash) => Some(*hash),
+			Value::Blob { hash, .. } => Some(*hash),
 			_ => None,
 		})
 		.collect()
@@ -750,7 +750,7 @@ fn copy_in_place(
 	path: &Path,
 ) -> io::Result<Option<String>> {
 	let state = stored.log().state();
-	let Ok(files) = stored.find(&CONTENT, &Value::Blob(*hash)) else {
+	let Ok(files) = stored.find(&CONTENT, &Value::content(*hash)) else {
 		return Ok(None);
 	};
 	let mut places = Vec::new();

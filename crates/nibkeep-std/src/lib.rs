@@ -297,7 +297,7 @@ pub const CHECKED_OUT_ON: FieldName = FieldName::from_static("std.checked-out-on
 
 /// When a file was last changed where it was found, or a checkout's copy when it was
 /// written, as the file system said, in UTC.
-pub const MODIFIED: FieldName = FieldName::from_static("std.modified");
+pub const MODIFIED: FieldName = fields::MODIFIED;
 
 /// When a file was made where it was found, as the file system said, in UTC, where it says.
 pub const CREATED: FieldName = FieldName::from_static("std.created");

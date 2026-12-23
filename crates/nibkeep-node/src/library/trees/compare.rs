@@ -454,7 +454,7 @@ impl Library {
 			.fields
 			.iter()
 			.flat_map(|field| &field.values)
-			.any(|past| past.value == Value::Blob(*content));
+			.any(|past| past.value.as_content() == Some(*content));
 		let held = had && self.space(space)?.stored.holds_blob(content);
 		Ok(held.then(|| copy.clone()))
 	}
@@ -470,7 +470,9 @@ impl Library {
 		let state = self.space(space)?.stored.log().state();
 		let storage = state.storage();
 		let (fields, value) = match version {
-			Version::File { content, .. } => (vec![CONTENT, SECRET_CONTENT], Value::Blob(*content)),
+			Version::File { content, .. } => {
+				(vec![CONTENT, SECRET_CONTENT], Value::content(*content))
+			}
 			Version::Link { target } => (vec![LINK_TARGET], Value::Text(target.clone())),
 		};
 		let wanted = fields
@@ -482,7 +484,7 @@ impl Library {
 			for id in storage.of_field(entity, &field)? {
 				if storage
 					.get(id)?
-					.is_some_and(|recorded| recorded.statement.value == value)
+					.is_some_and(|recorded| recorded.statement.value.is_same(&value))
 				{
 					heads.insert(id);
 				}

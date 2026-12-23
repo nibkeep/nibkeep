@@ -1257,7 +1257,7 @@ impl Library {
 			}
 			for id in state.storage().of_field(file, &CONTENT)? {
 				if let Some(recorded) = state.storage().get(id)?
-					&& let Value::Blob(content) = recorded.statement.value
+					&& let Value::Blob { hash: content, .. } = recorded.statement.value
 					&& contents.iter().all(|(_, known)| *known != content)
 				{
 					contents.push((state.recorded(id)?, content));
@@ -1267,7 +1267,7 @@ impl Library {
 		contents.sort();
 		let mut made = MadeSecret::default();
 		for (_, content) in contents {
-			let purge = self.purgeable(space, file, &CONTENT, Some(&Value::Blob(content)))?;
+			let purge = self.purgeable(space, file, &CONTENT, Some(&Value::content(content)))?;
 			if purge.also.is_empty() {
 				made.purged.push(content);
 			} else {
@@ -1293,7 +1293,7 @@ impl Library {
 	) -> Result<MadeSecret, NodeError> {
 		let made = self.would_purge_made_secret(space, file)?;
 		for content in &made.purged {
-			let value = Value::Blob(*content);
+			let value = Value::content(*content);
 			self.purge(space, file, &CONTENT, Some(&value), wall_millis, rng)?;
 		}
 		Ok(made)
@@ -1953,7 +1953,7 @@ impl Library {
 			for id in state.storage().of_field(entity, &CONTENT)? {
 				if state
 					.statement(id)?
-					.is_some_and(|statement| statement.value == Value::Blob(content))
+					.is_some_and(|statement| statement.value.as_content() == Some(content))
 				{
 					return Ok(false);
 				}
@@ -2984,7 +2984,7 @@ where
 		.into_iter()
 		.filter_map(|(id, value)| match value {
 			Value::Text(target) if is_link => Some((id, Version::Link { target })),
-			Value::Blob(content) if !is_link => Some((
+			Value::Blob { hash: content, .. } if !is_link => Some((
 				id,
 				Version::File {
 					content,

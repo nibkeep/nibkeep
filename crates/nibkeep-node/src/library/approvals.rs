@@ -125,7 +125,7 @@ impl Library {
 				_ => None,
 			};
 			let package = match values[5].as_slice() {
-				[Value::Blob(hash)] => Some(*hash),
+				[Value::Blob { hash, .. }] => Some(*hash),
 				_ => None,
 			};
 			let author = one_text(&values[3]).and_then(|text| VerifyingKey::from_text(&text));
@@ -250,7 +250,7 @@ impl Library {
 			(PLUGIN_ID, vec![Value::Text(manifest.id.clone())]),
 			(AUTHOR_KEY, vec![Value::Text(read.author.to_text())]),
 			(VERSION, vec![Value::Text(manifest.version.clone())]),
-			(PACKAGE, vec![Value::Blob(read.hash)]),
+			(PACKAGE, vec![Value::content(read.hash)]),
 			(
 				GRANTED_SPACE,
 				spaces

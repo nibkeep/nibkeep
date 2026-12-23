@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_model::{
 	Decimal, FieldDef, FieldName, Multiplicity, Name, Quantity, TypeDef, TypeName, Types, Value,
@@ -18,7 +19,7 @@ use crate::CliError;
 const LOCAL: &str = "local";
 
 /// The kinds of values, by their names on the command line.
-const KINDS: [(&str, ValueKind); 9] = [
+const KINDS: [(&str, ValueKind); 10] = [
 	("text", ValueKind::Text),
 	("integer", ValueKind::Integer),
 	("boolean", ValueKind::Boolean),
@@ -28,6 +29,7 @@ const KINDS: [(&str, ValueKind); 9] = [
 	("decimal", ValueKind::Decimal),
 	("quantity", ValueKind::Quantity),
 	("name", ValueKind::Name),
+	("bytes", ValueKind::Bytes),
 ];
 
 /// A type or field name. A name without a dot is the person's own, in the namespace
@@ -422,7 +424,7 @@ pub(crate) fn value(
 				}
 				Err(error) => return Err(error.into()),
 			},
-			ValueKind::Blob => Value::Blob(
+			ValueKind::Blob => Value::content(
 				text.parse::<Hash>()
 					.map_err(|_| wrong("the hash of a blob, such as blake3:…"))?,
 			),
@@ -449,6 +451,10 @@ pub(crate) fn value(
 				}
 				Value::Name(Name::new(text))
 			}
+			ValueKind::Bytes => Value::Bytes(
+				Base64UrlUnpadded::decode_vec(text)
+					.map_err(|_| wrong("bytes in base64url, without padding"))?,
+			),
 			ValueKind::Other(_) => {
 				return Err(wrong("a kind of value that this version can write"));
 			}

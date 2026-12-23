@@ -65,7 +65,7 @@ fn write_seeds() {
 			cbor::to_vec(&Value::Date("2011-06~".parse().expect("a date"))),
 		),
 		(0, "reference", cbor::to_vec(&Value::Reference(entity))),
-		(0, "blob", cbor::to_vec(&Value::Blob(Hash::of(b"a scan")))),
+		(0, "blob", cbor::to_vec(&Value::content(Hash::of(b"a scan")))),
 		(1, "statement", cbor::to_vec(&statement)),
 		(
 			2,

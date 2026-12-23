@@ -384,6 +384,6 @@ where
 			display_name(state, types, languages, state.canonical(entity)?)?
 				.map(|name| SortKey::Text(name.to_lowercase()))
 		}
-		Value::Blob(_) | Value::Unknown(_) => None,
+		Value::Blob { .. } | Value::Bytes(_) | Value::Unknown(_) => None,
 	})
 }

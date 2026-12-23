@@ -1481,7 +1481,7 @@ fn purge_version(devices: &mut Devices, content: &[u8]) {
 		.find(|entry| entry.path == "notes.md")
 		.expect("the file")
 		.entity;
-	let value = nibkeep_model::Value::Blob(nibkeep_base::Hash::of(content));
+	let value = nibkeep_model::Value::content(nibkeep_base::Hash::of(content));
 	laptop
 		.purge(
 			personal,

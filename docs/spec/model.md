@@ -72,7 +72,7 @@ Any value can carry qualifiers. NibKeep defines the following; types can define 
 | `org.nibkeep.carried-replaced` | Integer | On such a value, if it is past: when the space it came from recorded that it was replaced, in milliseconds since 1970 |
 | `org.nibkeep.migrated-from` | Text | On a value that a migration wrote: the migration's name and the IDs of the statements it replaced (section 12) |
 
-The four qualifiers of a move are the mover's note about the value. They are not part of the value, and never proof ([technical design](../Technical-design.md#131-spaces-and-moves)). Values compare without them, as for repeats and competing values, so a carried value and the same value written again are one. A value that a later move carries on keeps the first move's note whole. An AI agent writes none ([Identity](identity.md#5-ai-agents)). The qualifier of a migration is a note too, the migrating replica's, and the same holds for it.
+The four qualifiers of a move are the mover's note about the value. They are not part of the value, and never proof ([technical design](../Technical-design.md#131-spaces-and-moves)). Values compare without them, as for repeats and competing values, so a carried value and the same value written again are one. A value that a later move carries on keeps the first move's note whole. An AI agent writes none ([Identity](identity.md#5-ai-agents)). The qualifier of a migration is a note too, the migrating replica's, and the same holds for it. When a file was modified ([Files and folders](files.md#4-versions)) is a note that every replica may write, and values compare without it.
 
 ## 5. Operations
 

@@ -477,7 +477,7 @@ impl Library {
 				.first()
 				.map(|statement| statement.value.clone()))
 		};
-		let (Some(Value::Blob(content)), Some(Value::Integer(known_size))) =
+		let (Some(Value::Blob { hash: content, .. }), Some(Value::Integer(known_size))) =
 			(first(&CONTENT)?, first(&SIZE)?)
 		else {
 			return Ok(None);
@@ -503,7 +503,7 @@ impl Library {
 	fn file_with(&self, space: SpaceId, content: &Hash) -> Result<Option<EntityId>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let holders = open.stored.find(&CONTENT, &Value::Blob(*content))?;
+		let holders = open.stored.find(&CONTENT, &Value::content(*content))?;
 		// A file of a tree is the file at its path, whatever its content (technical design:
 		// trees), never the file of content found elsewhere.
 		let is_file = |entity: EntityId| -> Result<bool, NodeError> {
@@ -644,7 +644,7 @@ impl Library {
 			(ORIGIN_OF, Value::Reference(file)),
 			(FOUND_ON, Value::Reference(self.info.device)),
 			(PATH, Value::Text(found.path.clone())),
-			(CONTENT, Value::Blob(content)),
+			(CONTENT, Value::content(content)),
 			(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
@@ -775,8 +775,12 @@ impl Library {
 			let replaceable = current.is_empty()
 				|| current
 					.iter()
-					.all(|statement| Some(&statement.value) == as_said);
-			if !replaceable || current.iter().any(|statement| statement.value == *value) {
+					.all(|statement| as_said.is_some_and(|said| statement.value.is_same(said)));
+			if !replaceable
+				|| current
+					.iter()
+					.any(|statement| statement.value.is_same(value))
+			{
 				continue;
 			}
 			operations.push(Operation::replace(
@@ -904,7 +908,7 @@ fn file_values(
 	if let Some(name) = &found.name {
 		values.push((fields::NAME, Value::Name(Name::new(name))));
 	}
-	values.push((CONTENT, Value::Blob(content)));
+	values.push((CONTENT, Value::content(content)));
 	if let Some(media_type) = media_type {
 		values.push((MEDIA_TYPE, Value::Text(media_type.to_owned())));
 	}

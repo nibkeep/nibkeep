@@ -142,7 +142,7 @@ impl Taken {
 			if statement.secret {
 				self.secret.insert(statement.statement.field.clone());
 			}
-			if let Value::Blob(content) = statement.statement.value
+			if let Value::Blob { hash: content, .. } = statement.statement.value
 				&& !nibkeep_std::names_content_only(&statement.statement.field)
 			{
 				let (holding, now) = self.contents.entry(content).or_default();
@@ -645,7 +645,7 @@ impl Library {
 				.current(record, &CONTENT)?
 				.into_iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(content) => Some(content),
+					Value::Blob { hash: content, .. } => Some(content),
 					_ => None,
 				});
 			if devices.contains(&personal.canonical(device)?)
@@ -709,12 +709,12 @@ impl Library {
 				continue;
 			}
 			let mut staying = false;
-			for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+			for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 				let file = state.canonical(file)?;
 				staying |=
 					!moving.contains(&file) && state.types(file)?.contains(&FILE) && !gone(file)?;
 			}
-			for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+			for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 				let thumbnail = state.canonical(thumbnail)?;
 				if !moving.contains(&thumbnail)
 					&& state.types(thumbnail)?.contains(&THUMBNAIL)

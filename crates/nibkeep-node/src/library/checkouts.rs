@@ -498,7 +498,7 @@ impl Library {
 		let mut operations = self.replacing(
 			space,
 			record.file,
-			vec![(CONTENT, Value::Blob(content)), (SIZE, size.clone())],
+			vec![(CONTENT, Value::content(content)), (SIZE, size.clone())],
 			rng,
 		)?;
 		operations.extend(self.replacing_or_clearing(
@@ -511,7 +511,7 @@ impl Library {
 		operations.extend(self.replacing(
 			space,
 			record.id,
-			vec![(CONTENT, Value::Blob(content)), (SIZE, size)],
+			vec![(CONTENT, Value::content(content)), (SIZE, size)],
 			rng,
 		)?);
 		operations.extend(self.replacing_or_clearing(space, record.id, MODIFIED, modified, rng)?);
@@ -778,10 +778,10 @@ impl Library {
 		Ok(state
 			.current(file, &CONTENT)?
 			.iter()
-			.filter(|statement| matches!(statement.value, Value::Blob(_)))
+			.filter(|statement| matches!(statement.value, Value::Blob { .. }))
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| match statement.value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			}))
 	}
@@ -849,7 +849,7 @@ impl Library {
 			NewValue::new(CHECKOUT_OF, Value::Reference(file)),
 			NewValue::new(CHECKED_OUT_ON, Value::Reference(self.info.device)),
 			NewValue::new(PATH, Value::Text(path.to_string_lossy().into_owned())),
-			NewValue::new(CONTENT, Value::Blob(content)),
+			NewValue::new(CONTENT, Value::content(content)),
 			NewValue::new(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
@@ -962,7 +962,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut places = BTreeSet::new();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			if !state.types(file)?.contains(&FILE) {
 				continue;
 			}
@@ -1047,7 +1047,7 @@ impl Library {
 			file: state.canonical(file)?,
 			path: PathBuf::from(path),
 			content: match first(&CONTENT)? {
-				Some(Value::Blob(content)) => Some(content),
+				Some(Value::Blob { hash: content, .. }) => Some(content),
 				_ => None,
 			},
 			size: match first(&SIZE)? {

@@ -499,7 +499,7 @@ impl Library {
 		let state = self.space(space)?.stored.log().state();
 		// The values that the tree's heads count, as the tree's state reads them.
 		let counted = |field: &FieldName, value: &Value| match value {
-			Value::Blob(_) => *field == CONTENT || *field == SECRET_CONTENT,
+			Value::Blob { .. } => *field == CONTENT || *field == SECRET_CONTENT,
 			Value::Text(_) => *field == LINK_TARGET || *field == TREE_PATH,
 			Value::Boolean(_) => *field == EXECUTABLE,
 			_ => false,
@@ -1239,7 +1239,7 @@ fn new_values(
 			values.push(NewValue::new(LINK_TARGET, Value::Text(target.clone())));
 		}
 		(FoundKind::File, Some(sealed)) => {
-			values.push(NewValue::new(content, Value::Blob(sealed.hash)));
+			values.push(NewValue::new(content, Value::content(sealed.hash)));
 			values.push(NewValue::new(SIZE, Value::Integer(integer(sealed.size))));
 			if let Some(media_type) = &sealed.media_type {
 				values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
@@ -1301,7 +1301,7 @@ where
 			operations.push(replacing_seen(state, entity, target, heads, rng)?);
 		}
 		(FoundKind::File, Some(sealed)) => {
-			let content = Value::Blob(sealed.hash);
+			let content = Value::content(sealed.hash);
 			if pending.secret {
 				let content = (SECRET_CONTENT, content);
 				operations.push(replacing_seen(state, entity, content, heads, rng)?);

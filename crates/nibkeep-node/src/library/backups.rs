@@ -1934,7 +1934,7 @@ impl Library {
 			for member in state.merged(file)? {
 				for id in storage.of_field(member, &CONTENT)? {
 					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(content) = recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = recorded.statement.value
 					{
 						contents.insert(content);
 						if taken.is_none() {
@@ -1946,7 +1946,7 @@ impl Library {
 			if !gone(state, file)?
 				&& let Some(current) = state.current(file, &CONTENT)?.iter().find_map(|statement| {
 					match statement.value {
-						Value::Blob(content) => Some(content),
+						Value::Blob { hash: content, .. } => Some(content),
 						_ => None,
 					}
 				}) {

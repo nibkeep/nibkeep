@@ -442,7 +442,7 @@ fn kept_in_place(
 			.current(file, &CONTENT)?
 			.iter()
 			.find_map(|statement| match statement.value {
-				Value::Blob(hash) => Some(hash),
+				Value::Blob { hash, .. } => Some(hash),
 				_ => None,
 			});
 	let Some(content) = content.filter(|content| !stored.holds_ordinary_blob(content)) else {
