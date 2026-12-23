@@ -14,6 +14,7 @@ publish.workspace = true
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
+nibkeep-files = { workspace = true }
 nibkeep-governance = { workspace = true }
 nibkeep-keys = { workspace = true }
 nibkeep-log = { workspace = true }

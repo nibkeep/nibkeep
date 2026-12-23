@@ -3591,6 +3591,7 @@ dependencies = [
  "nibkeep-base",
  "nibkeep-crypto",
  "nibkeep-drives",
+ "nibkeep-files",
  "nibkeep-governance",
  "nibkeep-keys",
  "nibkeep-log",
@@ -3661,6 +3662,7 @@ dependencies = [
 name = "nibkeep-std"
 version = "0.4.0"
 dependencies = [
+ "nibkeep-base",
  "nibkeep-governance",
  "nibkeep-model",
  "nibkeep-testkit",

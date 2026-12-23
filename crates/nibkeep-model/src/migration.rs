@@ -25,7 +25,7 @@ use crate::{FieldName, MigrationName, Qualifiers, Statement, TypeName, Value};
 /// named as a type is, and never changes once released: one that does something else takes
 /// another name.
 ///
-/// It runs on every entity of [`Migration::of_type`] that has current statements of the
+/// It runs on every entity of one of [`Migration::of_types`] that has current statements of the
 /// fields of the old shape, [`Migration::replaces`], wherever they are current, as when a
 /// device with an older program wrote them; it replaces every one of them, writing what
 /// [`Migration::run`] says and removing the rest.
@@ -33,12 +33,15 @@ use crate::{FieldName, MigrationName, Qualifiers, Statement, TypeName, Value};
 pub struct Migration {
 	/// Its name.
 	pub name: MigrationName,
-	/// The type whose entities it migrates.
-	pub of_type: TypeName,
+	/// The types whose entities it migrates, which share the shape it replaces.
+	pub of_types: Vec<TypeName>,
 	/// The fields of the old shape, every current statement of which it replaces. It never
-	/// writes to them on an entity of the type it migrates, so that what it wrote is never
+	/// writes to them on an entity of a type it migrates, so that what it wrote is never
 	/// migrated again.
 	pub replaces: Vec<FieldName>,
+	/// The fields it writes that say how it writes the rest, as a home that a file has
+	/// already makes another folder one that only shows it: see [`Migrating::kept`].
+	pub reads: Vec<FieldName>,
 	/// What it writes for an entity, from what [`Migrating`] gives it: what that depends on
 	/// alone, in an order of its own, so that devices that run it at once write the same.
 	pub run: fn(&Migrating<'_>) -> Vec<Write>,
@@ -49,38 +52,43 @@ impl fmt::Debug for Migration {
 		formatter
 			.debug_struct("Migration")
 			.field("name", &self.name)
-			.field("of_type", &self.of_type)
+			.field("of_types", &self.of_types)
 			.field("replaces", &self.replaces)
+			.field("reads", &self.reads)
 			.finish_non_exhaustive()
 	}
 }
 
 /// What a migration is given for one entity: the entity's current statements of the fields
-/// it replaces, ordered by ID, and the IDs of the entities it may make for it.
+/// it replaces, in the order they were recorded, what it keeps of the fields it reads, and
+/// the IDs of the entities it may make for it.
 #[derive(Clone, Debug)]
 pub struct Migrating<'a> {
 	space: SpaceId,
 	migration: &'a MigrationName,
 	entity: EntityId,
 	statements: &'a [Statement],
+	kept: &'a [Statement],
 }
 
 impl<'a> Migrating<'a> {
 	/// What `migration` is given for `entity` of `space`: its current `statements` of the
-	/// fields it replaces, ordered by ID. Of a field whose last writer wins, only the one it
-	/// shows.
+	/// fields it replaces, in the order they were recorded, then by ID; and `kept`, those of
+	/// the fields it reads that it writes nothing over, in that order too. Of a field whose
+	/// last writer wins, only the one it shows.
 	#[must_use]
 	pub const fn new(
 		space: SpaceId,
 		migration: &'a MigrationName,
 		entity: EntityId,
-		statements: &'a [Statement],
+		(statements, kept): (&'a [Statement], &'a [Statement]),
 	) -> Self {
 		Self {
 			space,
 			migration,
 			entity,
 			statements,
+			kept,
 		}
 	}
 
@@ -90,18 +98,29 @@ impl<'a> Migrating<'a> {
 		self.entity
 	}
 
-	/// The entity's current statements of the fields it replaces, ordered by ID.
+	/// The entity's current statements of the fields it replaces, in the order they were
+	/// recorded, then by ID.
 	#[must_use]
 	pub const fn statements(&self) -> &'a [Statement] {
 		self.statements
 	}
 
-	/// The current statements of `field`, ordered by ID.
+	/// The current statements of `field`, one it replaces, in the order they were recorded,
+	/// then by ID.
 	pub fn of_field<'b>(
 		&'b self,
 		field: &'b FieldName,
 	) -> impl Iterator<Item = &'a Statement> + 'b {
 		self.statements
+			.iter()
+			.filter(move |statement| statement.field == *field)
+	}
+
+	/// The current statements of `field`, one it reads, that stay beside what the migration
+	/// writes now, in the order they were recorded, then by ID: not those that it wrote before
+	/// and writes over, as after a correction made meanwhile.
+	pub fn kept<'b>(&'b self, field: &'b FieldName) -> impl Iterator<Item = &'a Statement> + 'b {
+		self.kept
 			.iter()
 			.filter(move |statement| statement.field == *field)
 	}

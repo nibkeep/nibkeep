@@ -169,7 +169,7 @@ fn a_folder_moves_with_what_it_holds_once_confirmed() {
 	let mut test = library("spaces, a folder moves");
 	test.nib(&["space", "new", "Household"]).expect("makes");
 	test.nib(&["new", "folder", "name=House"]).expect("adds");
-	test.nib(&["new", "folder", "name=Garden", "in-folder=House"])
+	test.nib(&["new", "folder", "name=Garden", "parent-folder=House"])
 		.expect("adds a folder in it");
 	let (said, refused) = test.nib_printing(&["move", "House", "--to", "Household"]);
 	assert!(refused.is_err(), "{said}");
@@ -200,7 +200,7 @@ Moving it takes 2 entities to Household:
 
 	// An entity that leaves a folder that stays is listed first too.
 	test.nib(&["new", "folder", "name=Errands"]).expect("adds");
-	test.nib(&["new", "folder", "name=Shops", "in-folder=Errands"])
+	test.nib(&["new", "folder", "name=Shops", "parent-folder=Errands"])
 		.expect("adds a folder in it");
 	let (said, refused) = test.nib_printing(&["move", "Shops", "--to", "Household"]);
 	assert!(refused.is_err(), "{said}");

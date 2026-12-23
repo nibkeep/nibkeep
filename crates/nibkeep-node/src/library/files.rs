@@ -2,6 +2,7 @@
 //! place it was found, and what a photo or a video says of itself (`docs/Design.md`,
 //! section 6.4).
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -11,9 +12,9 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Name, Operation, TypeName, Value, fields};
 use nibkeep_std::{
-	CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE, IN_FOLDER,
-	IN_TREE, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PATH, PHOTO, SIZE, SOURCE_NAME, SOURCE_PATH,
-	TAKEN, VIDEO,
+	ALSO_IN, CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE,
+	IN_FOLDER, IN_TREE, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SIZE,
+	SOURCE_NAME, SOURCE_PATH, TAKEN, VIDEO,
 };
 use nibkeep_time::{Day, Edtf};
 
@@ -805,23 +806,28 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<Vec<Operation>, NodeError> {
 		let state = self.space(space)?.stored.log().state();
-		let current = state.current(file, &IN_FOLDER)?;
-		let mut operations = Vec::new();
-		for folder in folders {
-			if current
-				.iter()
-				.any(|statement| statement.value == Value::Reference(*folder))
-			{
-				continue;
-			}
-			operations.push(Operation::assert(nibkeep_model::Statement::new(
-				nibkeep_base::StatementId::random(rng),
-				file,
-				IN_FOLDER,
-				Value::Reference(*folder),
-			)));
-		}
-		Ok(operations)
+		let mut homes = state.current(file, &PARENT_FOLDER)?;
+		homes.extend(state.current(file, &IN_FOLDER)?);
+		let mut in_them: BTreeSet<EntityId> = homes
+			.iter()
+			.chain(&state.current(file, &ALSO_IN)?)
+			.filter_map(|statement| statement.value.as_reference())
+			.collect();
+		let lacking: Vec<EntityId> = folders
+			.iter()
+			.copied()
+			.filter(|folder| in_them.insert(*folder))
+			.collect();
+		Ok(in_folders(!homes.is_empty(), &lacking)
+			.map(|(field, value)| {
+				Operation::assert(nibkeep_model::Statement::new(
+					nibkeep_base::StatementId::random(rng),
+					file,
+					field,
+					value,
+				))
+			})
+			.collect())
 	}
 
 	/// The types of an entity of a space, ordered by name.
@@ -917,12 +923,24 @@ fn file_values(
 		Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
 	));
 	values.extend(said.iter().cloned());
-	values.extend(
-		folders
-			.iter()
-			.map(|folder| (IN_FOLDER, Value::Reference(*folder))),
-	);
+	values.extend(in_folders(false, folders));
 	values
+}
+
+/// What puts a file into folders: the first is its home, unless it has one, and the others
+/// show it too.
+fn in_folders(
+	has_home: bool,
+	folders: &[EntityId],
+) -> impl Iterator<Item = (FieldName, Value)> + '_ {
+	folders.iter().enumerate().map(move |(number, folder)| {
+		let field = if number == 0 && !has_home {
+			PARENT_FOLDER
+		} else {
+			ALSO_IN
+		};
+		(field, Value::Reference(*folder))
+	})
 }
 
 /// What `from` gives of a file in place of what it says of itself, `recorded`, the time it

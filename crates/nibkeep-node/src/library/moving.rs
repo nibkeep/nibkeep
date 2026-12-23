@@ -19,8 +19,8 @@ use nibkeep_log::list::MEMBERSHIP;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
-	ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER, IN_TREE,
-	ORIGIN_OF, THUMBNAIL, THUMBNAIL_OF,
+	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER, IN_TREE,
+	ORIGIN_OF, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
 };
 use nibkeep_time::Timestamp;
 
@@ -923,6 +923,15 @@ impl Library {
 			}
 			held.push(each);
 			waiting.extend(naming(&IN_FOLDER, each)?);
+			for inside in naming(&PARENT_FOLDER, each)? {
+				// Of its homes given apart, the last counts.
+				let home = state
+					.last_written(inside, &PARENT_FOLDER)?
+					.and_then(|statement| statement.value.as_reference());
+				if home.map(|home| state.canonical(home)).transpose()? == Some(each) {
+					waiting.push_back(inside);
+				}
+			}
 			// A file attached to it, as an app shows it in it, unless attached to something
 			// else that stays too: one deleted, or moved already, stays nowhere.
 			for file in naming(&ATTACHED_TO, each)? {
@@ -992,7 +1001,8 @@ impl Library {
 	/// held, current or replaced, with when the space recorded each, by whom, and when it was
 	/// replaced; otherwise, its current ones. Either way, not whether it is deleted, merged or
 	/// moved; of a field whose last writer wins, only the value it shows; none that puts it
-	/// in a folder that stays, as that finds it through its mark; and, with
+	/// in a folder that stays, as that finds it through its mark, but its home is then the
+	/// top of `to`; and, with
 	/// [`MoveSecrets::Leave`], no secret value, sealed or of a field secret in `from`. Secret
 	/// values are carried as far as this replica opened them. References are to the entities
 	/// as merges make them canonical, so that those to what moves along lead to it, and those
@@ -1059,14 +1069,17 @@ impl Library {
 						}
 					}
 					if replaced.is_none()
-						&& statement.field == IN_FOLDER
 						&& !there
+						&& [IN_FOLDER, PARENT_FOLDER, ALSO_IN].contains(&statement.field)
 						&& statement
 							.value
 							.as_reference()
 							.is_some_and(|folder| !moving.contains(&folder))
 					{
-						continue;
+						if statement.field != PARENT_FOLDER {
+							continue;
+						}
+						statement.value = Value::Reference(nibkeep_files::top(to));
 					}
 					let (recorded, author) = match history {
 						MoveHistory::Bring => (Some(recorded.at), log.author_of(id)?),
@@ -1096,8 +1109,13 @@ impl Library {
 		let moving: BTreeSet<EntityId> = entities.iter().copied().collect();
 		let mut staying = BTreeSet::new();
 		for &entity in entities {
-			for statement in &state.current(entity, &IN_FOLDER)? {
-				if let Some(folder) = statement.value.as_reference() {
+			let mut folders = state.current(entity, &IN_FOLDER)?;
+			folders.extend(state.last_written(entity, &PARENT_FOLDER)?);
+			folders.extend(state.current(entity, &ALSO_IN)?);
+			for statement in &folders {
+				if let Some(folder) = statement.value.as_reference()
+					&& folder != nibkeep_files::top(from)
+				{
 					staying.insert(state.canonical(folder)?);
 				}
 			}

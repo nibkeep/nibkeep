@@ -355,8 +355,12 @@ impl<S: Statements> State<S> {
 	}
 
 	/// The current statements of an entity's field, as [`State::current`] finds them, with
-	/// when they were recorded.
-	fn current_recorded(
+	/// when they were recorded, ordered by ID.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn current_recorded(
 		&self,
 		entity: EntityId,
 		field: &FieldName,

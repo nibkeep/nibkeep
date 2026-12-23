@@ -773,7 +773,15 @@ impl Library {
 					Value::Reference(target) => match self.moved_into(space, *target)? {
 						Some((_, moved)) => Value::Reference(moved),
 						// A folder that stays holds what moved through its mark alone.
-						None if field == nibkeep_std::IN_FOLDER => continue,
+						None if [
+							nibkeep_std::IN_FOLDER,
+							nibkeep_std::PARENT_FOLDER,
+							nibkeep_std::ALSO_IN,
+						]
+						.contains(&field) =>
+						{
+							continue;
+						}
 						None => statement.value.clone(),
 					},
 					value => value.clone(),

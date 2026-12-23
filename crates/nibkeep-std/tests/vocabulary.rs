@@ -1,7 +1,7 @@
 //! The standard vocabulary: names under `std.`, links that follow the rules, and types that
 //! a space can install as they are.
 
-use nibkeep_model::{FieldName, Types, ValueKind, fields};
+use nibkeep_model::{FieldName, Multiplicity, Types, ValueKind, fields};
 use nibkeep_testkit::TestRng;
 
 /// The types that NibKeep defines in code, as a library knows them.
@@ -63,7 +63,16 @@ fn only_links_have_reverse_names_or_stand_for_what_they_refer_to() {
 		.collect::<std::collections::BTreeSet<_>>()
 		.into_iter()
 		.collect();
-	assert_eq!(searched, ["std.author", "std.in-folder", "std.translator"]);
+	assert_eq!(
+		searched,
+		[
+			"std.also-in",
+			"std.author",
+			"std.in-folder",
+			"std.parent-folder",
+			"std.translator"
+		]
+	);
 }
 
 #[test]
@@ -333,18 +342,32 @@ fn folders_hold_entities_and_other_folders() {
 			.find(|definition| *definition.name() == name)
 			.expect("defined")
 	};
-	for holder in [
-		nibkeep_std::LOGIN,
-		nibkeep_std::FOLDER,
-		nibkeep_std::SECRET_FILE,
-	] {
-		let in_folder = of(holder.clone())
-			.field(&nibkeep_std::IN_FOLDER)
-			.expect("in folders");
+	let holds = |holder: &nibkeep_model::TypeName, field, multiplicity| {
+		let in_folder = of(holder.clone()).field(&field).expect("in folders");
 		assert_eq!(in_folder.kind(), ValueKind::Reference);
-		assert_eq!(in_folder.multiplicity(), nibkeep_model::Multiplicity::Many);
+		assert_eq!(in_folder.multiplicity(), multiplicity);
 		// A search for a folder finds what is in it.
 		assert!(in_folder.is_search_through());
+	};
+	holds(
+		&nibkeep_std::LOGIN,
+		nibkeep_std::IN_FOLDER,
+		Multiplicity::Many,
+	);
+	// What has a home is in one folder, and others may show it too: of the types that the
+	// migration covers, each names both, and none the shape that it replaces.
+	for migration in nibkeep_std::migrations() {
+		for holder in &migration.of_types {
+			holds(
+				holder,
+				nibkeep_std::PARENT_FOLDER,
+				Multiplicity::LastWriterWins,
+			);
+			holds(holder, nibkeep_std::ALSO_IN, Multiplicity::Many);
+			for replaced in &migration.replaces {
+				assert!(of(holder.clone()).field(replaced).is_none(), "{holder}");
+			}
+		}
 	}
 	let folder = of(nibkeep_std::FOLDER);
 	assert!(folder.field(&fields::NAME).is_some());

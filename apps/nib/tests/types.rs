@@ -84,11 +84,12 @@ std.character                 9 fields   Character
 std.checkout                  6 fields   Checkout
 std.edition                   8 fields   Edition
 std.episode                   17 fields  Episode
-std.file                      13 fields  File
+std.file                      14 fields  File
 std.film                      16 fields  Film
-std.folder                    3 fields   Folder
+std.folder                    4 fields   Folder
+std.folder-place              4 fields   Place
 std.game                      16 fields  Game
-std.git-repository            9 fields   Git repository
+std.git-repository            11 fields  Git repository
 std.imported                  4 fields   Imported
 std.login                     13 fields  Login
 std.organization              5 fields   Organization
@@ -100,12 +101,12 @@ std.photo                     8 fields   Photo
 std.play                      8 fields   Play
 std.plugin-approval           7 fields   Plugin approval
 std.portrayal                 4 fields   Portrayal
-std.revision                  3 fields   Revision
+std.revision                  6 fields   Revision
 std.season                    7 fields   Season
-std.secret-file               10 fields  Secret file
+std.secret-file               11 fields  Secret file
 std.series                    16 fields  Series
 std.source                    2 fields   Source
-std.symbolic-link             5 fields   Symbolic link
+std.symbolic-link             7 fields   Symbolic link
 std.thumbnail                 7 fields   Thumbnail
 std.tree                      2 fields   Tree
 std.tree-root                 3 fields   Tree's folder
@@ -145,7 +146,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(46));
+	assert_eq!(listed.as_array().map(Vec::len), Some(47));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");

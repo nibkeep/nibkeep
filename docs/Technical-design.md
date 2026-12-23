@@ -138,6 +138,7 @@ The rules are in the [data model specification](spec/model.md#6-current-values).
 - **A correction made meanwhile follows the value.** A device with an older program may correct a value while another migrates it. Once the correction arrives, it is migrated in place of what the migration wrote from the value: each statement that a migration writes supersedes what it wrote before, on the same entity, from a statement that the value it comes from replaced.
 - **IDs derived from what it replaces,** so devices that run a migration at once write one statement, and make one edition, not two. An ID never hashes what a statement says: a secret statement's ID is in its change's header, which relays read, so a password hashed into it could be guessed offline.
 - **What it writes depends on its inputs alone,** so every device writes the same statement under each ID.
+- **The first one,** `std.one-home`, gives files and folders one home, in place of several folders ([Files and folders](spec/files.md#1-files-folders-and-what-else-is-in-them)).
 - **Two changes may assert one statement.** It counts from the earliest, and a purge takes both. So purging a value that two members' devices migrated at once needs an admin, as for a value another member wrote.
 - **A note, not proof.** Each value a migration writes names the migration and the statements it replaced, in `org.nibkeep.migrated-from`. Values compare without the note, so a migrated copy and the same value typed again stay one. An AI agent writes no note; this is the one rule of the log that migrations add. A purge of a migrated value follows the note, and the notes of what it names, so that a purged password stays in no history of its old field.
 - **Predictable IDs** let a device plant a statement where a migration will write. That gives it no more than editing the value would, and history shows it.
@@ -650,7 +651,7 @@ flowchart LR
 
   Failing that, it is matched by the JSON file's `title`, the name as uploaded, if only one file has it. A photo without a JSON file comes in with what it says of itself.
 - **What the JSON file says wins** where it and the photo disagree, as corrections made in Google Photos are there: when it was taken, where (except 0, 0, which means nowhere), and its description. A photo whose own time is the same moment, written in local time, keeps it, with the offset from UTC that the difference shows (`taken_of`). The JSON file never replaces a value that someone set in the library. Favorites and the names of people that Google recognized are left out for now: people come with faces, not as loose names.
-- **Albums become folders** (`std.folder`), inside a folder named after the source, and a photo in several albums is in each. Google's folders of years, such as `Photos from 2019`, become nothing.
+- **Albums become folders** (`std.folder`), inside a folder named after the source, and a photo in several albums has its home in the first, and the others also show it. Google's folders of years, such as `Photos from 2019`, become nothing.
 - **Copies and edits are linked, never merged.** A photo resized or saved again, as Google Photos keeps one in storage saver or as a phone sends one, is a file of its own that refers to the larger by `std.copy-of` (reverse name `std.copies`). An edit refers to its original by `std.edit-of` (reverse name `std.edits`). A person who wants one file merges them (`nib merge`). A link that a person removes stays removed.
 - **A copy is told by its thumbnail.** Each thumbnail records a picture hash: a difference hash of 64 bits, from the picture made grey and 9 by 8 parts small. Resizing and saving again flip a few bits; another picture differs in about half. Once a file's thumbnail is made, the engine looks for photos taken the same second, in any time zone, with thumbnails of the same proportions within one part in 50, and picture hashes at most 6 bits apart.
   - Photos found in one folder are never copies of each other, as photos of a burst are alike.
@@ -1035,6 +1036,7 @@ flowchart LR
 
 ## 15. Files and folders
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="15-trees"></a>A space holds files in folders, with every version, for a person's documents and photos as for their projects. Each device chooses which folders it keeps on its disk, and how: a *live* folder stays in step by itself, as a cloud drive's does, and a folder *by commits* changes when the person commits or pulls, as a Git working tree does. Both are the same files with the same history, so one device can keep a folder live while another commits to it. The [specification](spec/files.md) has the entities and the rules, and [Storage](spec/storage.md#15-places) what a device remembers of its folders.
 
 - **One shape.** Trees, whose files held their paths, and files in folders were two kinds of thing, so a program for one did not show the other's. Every file and folder now has one home, the folder it is in, and a name. A path is worked out, never stored, so renaming, moving or deleting a folder of any size is one change, where a tree wrote one for each file: 301 changes and 555 KB for a folder of 300.
@@ -1184,6 +1186,7 @@ A place by commits works as a Git working tree does: nothing on disk changes, an
   - `nib status` names repositories that hold work their remotes lack, as Git repositories, so their commits and pushes are not taken for the folder's.
 - **A live place never writes into a repository.** It records what the repository's remotes and branch are once they rest, and nothing inside it, and clones nothing by itself.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="151-secrets-in-trees"></a>
 
 ### 15.7 Secrets in folders
@@ -1204,6 +1207,7 @@ A project's `.env`, its keys and its other secrets go into its folder as secret 
 - **History.** `nib log`, `diff` and `show` show that a secret file changed. `nib diff` shows its lines only with `--secrets` and the secrets unlocked, and `nib blame` reads it only with `--secrets`; `nib mcp` offers neither. `nib clone --at` and `--as-of` write past secret files only with the secrets unlocked.
 - **Limits.** Where the user is an admin, as in the personal space, every replica of theirs may purge. So an infected one can purge the statement that made a file secret, and with it what makes its path secret, before the next commit. The built-in names and `.nibsecret` still hold.
 
+<!-- markdownlint-disable-next-line MD033 -->
 <a id="152-merging-text"></a>
 
 ### 15.8 Merging text

@@ -22,6 +22,7 @@ mod export;
 mod files;
 mod groups;
 mod history;
+mod homes;
 mod import;
 mod infected_in_groups;
 mod infected_simulation;

@@ -34,7 +34,7 @@ A folder, for these rules, is the top, or an entity that any statement, current 
 
 A file is known by its ID, never by its content. Two files with one content are two files, whose content is stored once.
 
-`std.in-folder` puts other records, such as logins, in folders, and may name several. On the types above it is an earlier shape of `std.parent-folder` and `std.also-in`, which the migration `std.one-home` replaces ([Data model](model.md#12-migrations)). Of an entity's current statements of it, the one recorded first, then with the smallest ID, becomes the home, and each other a folder that also shows it.
+`std.in-folder` puts other records, such as logins, in folders, and may name several. On the types above it is an earlier shape of `std.parent-folder` and `std.also-in`, which the migration `std.one-home` replaces ([Data model](model.md#12-migrations)). The home that an entity has already stays its home. If it has none, the statement recorded first, then the one with the smallest ID, names its home. Each other folder also shows it.
 
 ### Secret files
 
