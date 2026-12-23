@@ -60,6 +60,9 @@ fn refused_blobs(peer: [u8; 32]) {
 /// ([sync, section 1](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
 pub const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often a lookup of a host looks whether the endpoint was closed meanwhile.
+const CLOSED_CHECK: Duration = Duration::from_millis(100);
+
 /// How long a sponsor waits for the new replica's first sync, after pairing.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_mins(2);
 
@@ -1361,7 +1364,7 @@ pub(crate) fn connect_by(
 			.join(", "),
 		why,
 	};
-	let (sockets, why) = look_up(&addresses.direct);
+	let (sockets, why) = look_up(network, &addresses.direct);
 	let relay = addresses.relay.as_ref().map(ToString::to_string);
 	if sockets.is_empty() && relay.is_none() {
 		return Err(not_reached(why));
@@ -1377,13 +1380,30 @@ pub(crate) fn connect_by(
 
 /// The addresses that the entries' hosts give, each looked up on a thread of its own, as the
 /// system's resolver may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last
-/// entry that gave none failed.
-pub(crate) fn look_up(addresses: &[crate::Address]) -> (Vec<SocketAddr>, String) {
+/// entry that gave none failed. It gives none, at once, when `network` is closed, as a
+/// holder of the sync role does that lets go.
+pub(crate) fn look_up(
+	network: &Network,
+	addresses: &[crate::Address],
+) -> (Vec<SocketAddr>, String) {
+	look_up_until(addresses, crate::Address::resolve, &|| network.is_closed())
+}
+
+/// Looks the addresses up with `resolve`, as [`look_up`] does, until `closed` says so.
+fn look_up_until(
+	addresses: &[crate::Address],
+	resolve: fn(&crate::Address) -> std::io::Result<Vec<SocketAddr>>,
+	closed: &dyn Fn() -> bool,
+) -> (Vec<SocketAddr>, String) {
+	let ended = || (Vec::new(), "this device ended the sync".to_owned());
+	if closed() {
+		return ended();
+	}
 	let (send, receive) = mpsc::channel();
 	for (n, address) in addresses.iter().enumerate() {
 		let (send, address) = (send.clone(), address.clone());
 		std::thread::spawn(move || {
-			let _ = send.send((n, address.resolve()));
+			let _ = send.send((n, resolve(&address)));
 		});
 	}
 	drop(send);
@@ -1391,9 +1411,11 @@ pub(crate) fn look_up(addresses: &[crate::Address]) -> (Vec<SocketAddr>, String)
 		addresses.iter().map(|_| None).collect();
 	let until = Instant::now() + ADDRESS_TIMEOUT;
 	while let Some(left) = until.checked_duration_since(Instant::now()) {
-		match receive.recv_timeout(left) {
+		match receive.recv_timeout(left.min(CLOSED_CHECK)) {
 			Ok((n, result)) => resolved[n] = Some(result),
-			Err(_) => break,
+			Err(mpsc::RecvTimeoutError::Timeout) if closed() => return ended(),
+			Err(mpsc::RecvTimeoutError::Timeout) => {}
+			Err(mpsc::RecvTimeoutError::Disconnected) => break,
 		}
 	}
 	let mut sockets: Vec<SocketAddr> = Vec::new();
@@ -1897,5 +1919,33 @@ fn answer_blobs(
 		synced: synced.map_err(NodeError::from),
 		refused,
 		deleted,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use super::*;
+
+	/// A resolver that takes longer than a test waits.
+	fn slow(_: &crate::Address) -> std::io::Result<Vec<SocketAddr>> {
+		std::thread::sleep(ADDRESS_TIMEOUT);
+		Err(std::io::ErrorKind::TimedOut.into())
+	}
+
+	#[test]
+	fn a_lookup_ends_once_the_endpoint_is_closed() {
+		let addresses = ["nas.example.org:53300".parse().expect("an address")];
+		let started = Instant::now();
+		// Closed already, then while the lookup is under way.
+		let (sockets, _) = look_up_until(&addresses, slow, &|| true);
+		assert_eq!(sockets, []);
+		let looks = AtomicUsize::new(0);
+		let closed = || looks.fetch_add(1, Ordering::SeqCst) > 1;
+		let (sockets, why) = look_up_until(&addresses, slow, &closed);
+		assert_eq!(sockets, []);
+		assert_eq!(why, "this device ended the sync");
+		assert!(started.elapsed() < ADDRESS_TIMEOUT / 2);
 	}
 }

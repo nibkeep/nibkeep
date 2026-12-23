@@ -915,6 +915,13 @@ impl Network {
 		});
 	}
 
+	/// Whether the endpoint was closed ([`Self::close_connections`]): it connects to none
+	/// any more.
+	#[must_use]
+	pub fn is_closed(&self) -> bool {
+		self.endpoint.is_closed()
+	}
+
 	/// Waits for another endpoint to connect, for up to `timeout`, or for as long as it
 	/// takes; `None` if none did in time. Connections that fail before they speak a
 	/// protocol of NibKeep are passed by.
