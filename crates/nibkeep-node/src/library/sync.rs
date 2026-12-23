@@ -1397,6 +1397,9 @@ impl Holder for Syncing<'_> {
 			let now = (self.now)();
 			self.library.settle_commits(space);
 			self.library.migrate_quietly(space, now, &mut self.rng);
+			// A tree that another device turned into a folder has a place here from now on.
+			self.library
+				.take_over_roots_quietly(space, now, &mut self.rng);
 		}
 		Ok(())
 	}

@@ -12,6 +12,7 @@ mod branches;
 mod commit;
 mod compare;
 mod diff;
+mod earlier;
 mod git;
 mod history;
 mod index;
@@ -22,6 +23,7 @@ mod repositories;
 mod resolve;
 mod secrecy;
 mod state;
+mod turning;
 mod update;
 mod walk;
 mod write;
@@ -40,9 +42,9 @@ use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
 use nibkeep_std::{
-	CONTENT, EXECUTABLE, FILE, FOLDER, FOLDER_PLACE, GIT_REPOSITORY, LINK_TARGET, MEDIA_TYPE,
-	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_COMMITS, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF,
-	SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
+	CONTENT, EXECUTABLE, FILE, FOLDER, FOLDER_PLACE, GIT_REPOSITORY, IN_TREE, LINK_TARGET,
+	MEDIA_TYPE, ON_DEVICE, PARENT_FOLDER, PATH, PLACE_COMMITS, PLACE_MODE, PLACE_OF, REVISION,
+	REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, TREE,
 };
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -61,6 +63,7 @@ pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, TreeLogEntry, TreePoint};
 pub use self::paths::is_safe_tree_path;
 pub use self::resolve::{Resolution, Resolved, StageHolds, TreeStage, TreeStages};
+pub use self::turning::EarlierTree;
 pub use self::update::Updated;
 pub use self::write::{CopiesRemoved, Reverted, Written};
 
@@ -515,7 +518,8 @@ impl Library {
 		space: SpaceId,
 		folder: &Path,
 	) -> Result<StartPreview, NodeError> {
-		let root = self.checked_new_root(space, folder)?;
+		self.space(space)?;
+		let root = self.checked_new_root(folder)?;
 		let walked = walk::walk(&root, &BTreeSet::new(), &self.apart());
 		Ok(StartPreview {
 			files: walked.found.len(),
@@ -562,7 +566,7 @@ impl Library {
 	) -> Result<TreeStarted, NodeError> {
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_trees()?;
-		let root = self.checked_new_root(space, folder)?;
+		let root = self.checked_new_root(folder)?;
 		self.install_standard(space, &TREE_TYPES, wall_millis, rng)?;
 		let name = root
 			.file_name()
@@ -645,7 +649,8 @@ impl Library {
 				Err(error) => return Err(error),
 			};
 			for tree in candidates {
-				if !self.own_types(space, tree)?.contains(&FOLDER) {
+				let types = self.own_types(space, tree)?;
+				if !types.contains(&FOLDER) && !types.contains(&TREE) {
 					others = true;
 				} else if !found.contains(&(space, tree)) {
 					found.push((space, tree));
@@ -679,14 +684,19 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the library has no such space, or the space cannot be read.
+	/// Returns [`NodeError::EarlierTree`] if it is in the folder of a tree that no person turned
+	/// into a folder yet, and an error if the library has no such space, or the space cannot be
+	/// read.
 	pub fn tree_at(&self, space: SpaceId, folder: &Path) -> Result<Option<Tree>, NodeError> {
 		let Some(folder) = resolved(folder) else {
 			return Ok(None);
 		};
 		let roots = self.roots_here(space)?;
 		let Some((&tree, root)) = roots.iter().find(|(_, root)| folder.starts_with(root)) else {
-			return Ok(None);
+			return match self.earlier_tree_at(space, &folder)? {
+				Some(tree) => Err(NodeError::EarlierTree(tree)),
+				None => Ok(None),
+			};
 		};
 		Ok(Some(Tree {
 			id: tree,
@@ -1203,7 +1213,10 @@ impl KeptIn<'_> {
 		let state = self.open.stored.log().state();
 		for member in state.merged(folder)? {
 			let of = Value::Reference(member);
-			if !self.open.stored.find(&REVISION_OF, &of)?.is_empty() {
+			// The commits to a tree, the earlier shape of a folder, are in it.
+			if !self.open.stored.find(&REVISION_OF, &of)?.is_empty()
+				|| state.storage().is_referred_to_in(member, &IN_TREE)?
+			{
 				return Ok(true);
 			}
 		}
@@ -1296,7 +1309,7 @@ impl Library {
 	/// The folder `folder` as the file system resolves it, if a tree may start there: a
 	/// folder, in no tree's folder on this device and holding none, and holding no Git
 	/// repository.
-	fn checked_new_root(&self, space: SpaceId, folder: &Path) -> Result<PathBuf, NodeError> {
+	fn checked_new_root(&self, folder: &Path) -> Result<PathBuf, NodeError> {
 		let root = fs::canonicalize(folder).map_err(NodeError::file(folder))?;
 		let root = super::files::plain(root);
 		if !root.is_dir() {
@@ -1311,10 +1324,13 @@ impl Library {
 		if in_reserved || self.apart().iter().any(|apart| root.starts_with(apart)) {
 			return Err(NodeError::NotATreeFolder(root));
 		}
-		let _ = space;
 		for &any in self.spaces.keys() {
+			let overlaps = |other: &Path| root.starts_with(other) || other.starts_with(&root);
+			if let Some(tree) = self.earlier_tree_where(any, overlaps)? {
+				return Err(NodeError::EarlierTree(tree));
+			}
 			for other in self.roots_here(any)?.values() {
-				if root.starts_with(other) || other.starts_with(&root) {
+				if overlaps(other) {
 					return Err(NodeError::TreeInTree(root));
 				}
 			}
@@ -1358,13 +1374,19 @@ impl Library {
 		let state = self.space(space)?.stored.log().state();
 		let mut folders: BTreeSet<EntityId> = self.roots_here(space)?.into_keys().collect();
 		let mut named = BTreeSet::from([top(space)]);
-		for recorded in state.storage().typed(&FOLDER)? {
-			named.insert(recorded.statement.entity);
+		for kind in [&FOLDER, &TREE] {
+			for recorded in state.storage().typed(kind)? {
+				named.insert(recorded.statement.entity);
+			}
 		}
 		for folder in named {
-			if state.storage().is_referred_to_in(folder, &REVISION_OF)? {
+			// The commits to a tree, the earlier shape of a folder, are in it.
+			if state.storage().is_referred_to_in(folder, &REVISION_OF)?
+				|| state.storage().is_referred_to_in(folder, &IN_TREE)?
+			{
 				let folder = state.canonical(folder)?;
-				if folder == top(space) || state.types(folder)?.contains(&FOLDER) {
+				let types = state.types(folder)?;
+				if folder == top(space) || types.contains(&FOLDER) || types.contains(&TREE) {
 					folders.insert(folder);
 				}
 			}
@@ -1475,14 +1497,16 @@ impl Library {
 				return Ok(true);
 			}
 		}
-		Ok(false)
+		Ok(self.earlier_root_at(&folder)?.is_some())
 	}
 
-	/// A tree of a space, as the entity it is now; [`NodeError::NotATree`] if it is none.
+	/// A folder of a space to read, or a tree, its earlier shape, as the entity it is now;
+	/// [`NodeError::NotATree`] if it is neither.
 	pub(super) fn check_tree(&self, space: SpaceId, tree: EntityId) -> Result<EntityId, NodeError> {
 		let state = self.space(space)?.stored.log().state();
 		let tree = state.canonical(tree)?;
-		let is_folder = tree == top(space) || state.types(tree)?.contains(&FOLDER);
+		let types = state.types(tree)?;
+		let is_folder = tree == top(space) || types.contains(&FOLDER) || types.contains(&TREE);
 		if !is_folder || state.is_deleted(tree)? {
 			return Err(NodeError::NotATree(tree.to_string()));
 		}
@@ -1493,6 +1517,7 @@ impl Library {
 	/// when it moved, is never taken for one whose files were all deleted.
 	fn root_here(&self, space: SpaceId, tree: EntityId) -> Result<PathBuf, NodeError> {
 		let tree = self.space(space)?.stored.log().state().canonical(tree)?;
+		self.check_turned(space, tree)?;
 		let kept = self
 			.places_here(space)?
 			.remove(&tree)

@@ -415,6 +415,13 @@ pub enum NodeError {
 	/// An entity named as a tree that is none.
 	#[error("{0} is not a tree")]
 	NotATree(String),
+	/// A tree, the earlier shape of a folder with commits, that no person turned into a folder
+	/// yet: `Library::turn_trees_into_folders` does.
+	#[error(
+		"{0} is a tree, the earlier shape of a folder: turn the space's trees into folders first, \
+		 once every device that holds it runs this version"
+	)]
+	EarlierTree(String),
 	/// A revision that the tree does not have.
 	#[error("the tree has no revision {0}")]
 	NoRevision(String),

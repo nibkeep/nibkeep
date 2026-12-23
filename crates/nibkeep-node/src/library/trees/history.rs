@@ -5,22 +5,25 @@
 //!
 //! [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{ChangeSet, Changes as _, Commit, Commits, View, top};
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
+use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields, migration};
 use nibkeep_std::{
 	CONTENT, EXECUTABLE, FILE, FOLDER, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
 	GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE, LINK_TARGET, MESSAGE, PARENT_FOLDER, REVISION,
-	REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
+	REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, TREE, TREE_PATH,
+	TREES_TO_FOLDERS, split_tree_path,
 };
 use nibkeep_time::Timestamp;
 
 use super::index::Taken;
 use super::state::{LogChanges, Reading, TreeState, change_of, joined, read_state};
+use super::turning::way_in_tree;
 use super::{Change, TreeChange, is_safe_tree_path};
 use crate::NodeError;
 use crate::library::{Author, Library, Space};
@@ -95,7 +98,9 @@ impl Said {
 
 	/// Whether it said where the entity is, or that it is deleted.
 	fn is_of_place(&self) -> bool {
-		self.has(&fields::NAME) || self.has(&PARENT_FOLDER) || self.has(&fields::DELETED)
+		[&fields::NAME, &PARENT_FOLDER, &TREE_PATH, &fields::DELETED]
+			.iter()
+			.any(|field| self.has(field))
 	}
 }
 
@@ -192,7 +197,11 @@ impl Library {
 			if !state.types(revision)?.contains(&REVISION) {
 				return Ok(None);
 			}
-			let of = state.last_written(revision, &REVISION_OF)?;
+			// Of a tree, the earlier shape of a folder, the tree that it is in.
+			let of = match state.last_written(revision, &REVISION_OF)? {
+				Some(of) => Some(of),
+				None => state.last_written(revision, &IN_TREE)?,
+			};
 			let of = of.and_then(|of| of.value.as_reference());
 			Ok::<_, NodeError>(of.map(|of| state.canonical(of)).transpose()?)
 		})
@@ -773,6 +782,9 @@ struct Past {
 	kinds: BTreeMap<EntityId, Kind>,
 	names: OverTime<String>,
 	homes: OverTime<EntityId>,
+	/// What was in a tree, the earlier shape of a folder, whose path there said its name, with
+	/// when it first had a home, from when on its name counts.
+	in_trees: BTreeMap<EntityId, Option<Timestamp>>,
 	/// What each change said of each of them, by the change, or the one it came from if a purge
 	/// stated it again, and when it was recorded.
 	told: BTreeMap<(ChangeId, Timestamp), BTreeMap<EntityId, Said>>,
@@ -795,6 +807,7 @@ impl Past {
 			kinds: BTreeMap::new(),
 			names: BTreeMap::new(),
 			homes: BTreeMap::new(),
+			in_trees: BTreeMap::new(),
 			told: BTreeMap::new(),
 		};
 		// Everything that has ever had a home, by its homes.
@@ -808,8 +821,9 @@ impl Past {
 				past.homes.entry(entity).or_default().push((at, home));
 			}
 		}
+		past.read_trees(state, reading.space, &mut inside)?;
 		if roots.contains(&past.top) {
-			for kind in &KEPT {
+			for kind in KEPT.iter().chain([&TREE]) {
 				for recorded in storage.typed(kind)? {
 					let entity = state.canonical(recorded.statement.entity)?;
 					if !past.homes.contains_key(&entity)
@@ -841,6 +855,78 @@ impl Past {
 		Ok(past)
 	}
 
+	/// Reads where things were while they were in trees, the earlier shape of folders: their
+	/// paths told it, and the folders on them are those that the trees' folders have now, as if
+	/// they had always been there.
+	fn read_trees<S: Statements>(
+		&mut self,
+		state: &State<S>,
+		space: SpaceId,
+		inside: &mut BTreeMap<EntityId, BTreeSet<EntityId>>,
+	) -> Result<(), NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
+		let storage = state.storage();
+		let mut trees: OverTime<EntityId> = BTreeMap::new();
+		// The way to each folder that a path named, which many files share.
+		let mut ways: BTreeMap<(EntityId, String), Vec<EntityId>> = BTreeMap::new();
+		for recorded in storage.in_field(&TREE_PATH)? {
+			let Some(path) = recorded.statement.value.as_text() else {
+				continue;
+			};
+			let entity = state.canonical(recorded.statement.entity)?;
+			if let Entry::Vacant(vacant) = trees.entry(entity) {
+				let homes = self.homes.get(&entity).into_iter().flatten();
+				let first = homes.map(|((at, _), _)| *at).min();
+				self.in_trees.insert(entity, first);
+				let mut list = Vec::new();
+				for id in storage.of_field(entity, &IN_TREE)? {
+					if let Some(named) = storage.get(id)?
+						&& let Value::Reference(tree) = named.statement.value
+					{
+						list.push(((named.at, id), state.canonical(tree)?));
+					}
+				}
+				list.sort();
+				vacant.insert(list);
+			}
+			let at = (recorded.at, recorded.statement.id);
+			let Some(&tree) = last_by(&trees, entity, at.0, false)
+				.or_else(|| trees[&entity].first().map(|(_, tree)| tree))
+			else {
+				continue;
+			};
+			let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+			let key = (tree, folder.to_owned());
+			if !ways.contains_key(&key) {
+				let mut way = Vec::new();
+				for folder in way_in_tree(space, tree, path) {
+					way.push(state.canonical(folder)?);
+				}
+				let (folders, _) = split_tree_path(path);
+				for ((&folder, &home), path) in
+					(way.iter().zip(&way[1..])).zip(folders.iter().rev())
+				{
+					let name = path.rsplit_once('/').map_or(*path, |(_, name)| name);
+					let always = (Timestamp::new(0, 0), recorded.statement.id);
+					self.homes.entry(folder).or_default().push((always, home));
+					let names = self.names.entry(folder).or_default();
+					names.push((always, name.to_owned()));
+					self.kinds.insert(folder, Kind::Folder);
+					inside.entry(home).or_default().insert(folder);
+				}
+				ways.insert(key.clone(), way);
+			}
+			let home = ways[&key][0];
+			self.homes.entry(entity).or_default().push((at, home));
+			let names = self.names.entry(entity).or_default();
+			names.push((at, name.to_owned()));
+			inside.entry(home).or_default().insert(entity);
+		}
+		Ok(())
+	}
+
 	/// Reads what changes told of one thing.
 	fn read_one<S: Statements>(
 		&mut self,
@@ -865,19 +951,28 @@ impl Past {
 				{
 					kind = match name {
 						name if name == GIT_REPOSITORY.as_str() => Some(Kind::Repository),
-						name if name == FOLDER.as_str() => Some(Kind::Folder),
+						name if name == FOLDER.as_str() || name == TREE.as_str() => {
+							Some(Kind::Folder)
+						}
 						name if is_kept(name) => Some(Kind::File),
 						_ => kind,
 					};
 				}
+				let named_by_path = (self.in_trees.get(&entity))
+					.is_some_and(|first| first.is_none_or(|first| recorded.at < first));
 				if field == fields::NAME
+					&& !named_by_path
 					&& let Some(name) = value.as_name_text()
 				{
 					let at = (recorded.at, id);
 					let name = Name::new(name).full().to_owned();
 					self.names.entry(entity).or_default().push((at, name));
 				}
-				if let Some(change) = change_of(reading, &recorded)? {
+				// That a tree became folders is no change to what is in it.
+				let turned = (recorded.statement.qualifiers.get(&fields::MIGRATED_FROM))
+					.and_then(migration::read_note)
+					.is_some_and(|(migration, _)| migration == TREES_TO_FOLDERS);
+				if !turned && let Some(change) = change_of(reading, &recorded)? {
 					told.push(((change, recorded.at), field.clone(), Some(value.clone())));
 				}
 				// A record of a repository may only lose a value, such as a remote.

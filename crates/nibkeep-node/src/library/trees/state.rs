@@ -13,12 +13,16 @@ use nibkeep_files::{AtPath, Changes, Contents, Folders, Kind, NoPath};
 use nibkeep_log::{ChangeId, History as _, Log, Status};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Name, Operation, State, Value, fields};
-use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
+use nibkeep_std::{
+	CONTENT, EXECUTABLE, IN_TREE, LINK_TARGET, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE,
+	TREE_PATH,
+};
 use nibkeep_store::{LogFile, StateFile};
 use nibkeep_time::Timestamp;
 
 use super::compare::PendingFolder;
 use super::index::{Entry, Version};
+use super::turning::way_in_tree;
 use super::{Change, branches, compare, is_safe_tree_path, layout, repositories, write};
 use crate::NodeError;
 use crate::library::{Library, Space};
@@ -875,6 +879,35 @@ where
 			}
 		}
 		let mut homes = BTreeSet::from([folders.home(secret)?]);
+		// In a tree, the earlier shape of a folder, its path said where it was.
+		let mut trees = BTreeSet::new();
+		for id in state.storage().of_field(secret, &IN_TREE)? {
+			if let Some(recorded) = state.storage().get(id)?
+				&& let Value::Reference(tree) = recorded.statement.value
+			{
+				trees.insert(state.canonical(tree)?);
+			}
+		}
+		if !trees.is_empty() {
+			for id in state.storage().of_field(secret, &TREE_PATH)? {
+				let recorded = state.storage().get(id)?;
+				let Some(path) =
+					(recorded.as_ref()).and_then(|path| path.statement.value.as_text())
+				else {
+					continue;
+				};
+				let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+				names.insert(name.to_owned());
+				for &tree in &trees {
+					if let Some(at) = read.folder_at.get(&tree) {
+						read.secret_paths.insert(joined(at, path));
+					}
+					if let Some(&home) = way_in_tree(reading.space, tree, path).first() {
+						homes.insert(state.canonical(home)?);
+					}
+				}
+			}
+		}
 		for id in state.storage().of_field(secret, &PARENT_FOLDER)? {
 			if let Some(recorded) = state.storage().get(id)?
 				&& let Value::Reference(home) = recorded.statement.value
@@ -933,28 +966,62 @@ where
 		if at == top {
 			return Ok(false);
 		}
-		// The home it had then: the last that the change had seen.
-		let mut home = None;
-		for id in storage.of_field(at, &PARENT_FOLDER)? {
-			let Some(recorded) = storage.get(id)? else {
-				continue;
-			};
-			let Value::Reference(to) = recorded.statement.value else {
-				continue;
-			};
-			let seen = match (made, change_of(reading, &recorded)?) {
-				(Some(made), Some(change)) => reading.changes.builds_on(made, change)?,
-				(_, None) => true,
-				(None, Some(_)) => false,
-			};
-			let when = (recorded.at, id);
-			if seen && home.is_none_or(|(known, _)| when > known) {
-				home = Some((when, state.canonical(to)?));
+		// The home it had then, or in a tree, the earlier shape of a folder, those that its path
+		// went through: the last that the change had seen.
+		let home = last_seen(state, reading, (at, &PARENT_FOLDER), made)?;
+		let path = last_seen(state, reading, (at, &TREE_PATH), made)?;
+		let in_tree = path.filter(|(at, _)| home.as_ref().is_none_or(|(known, _)| at > known));
+		let way = if let Some((_, Value::Text(path))) = in_tree
+			&& let Some((_, Value::Reference(tree))) =
+				last_seen(state, reading, (at, &IN_TREE), made)?
+		{
+			way_in_tree(reading.space, state.canonical(tree)?, &path)
+		} else if let Some((_, Value::Reference(home))) = home {
+			vec![home]
+		} else {
+			vec![top]
+		};
+		for home in way {
+			at = state.canonical(home)?;
+			if at == folder || shown_as.contains(&at) {
+				return Ok(true);
 			}
 		}
-		at = home.map_or(top, |(_, home)| home);
 	}
 	Ok(false)
+}
+
+/// A value, with when it was recorded and in which statement.
+type Said = ((Timestamp, StatementId), Value);
+
+/// The last value of a field of `entity` that the change `made` had seen, with when it was
+/// recorded.
+fn last_seen<S: Statements>(
+	state: &State<S>,
+	reading: &Reading<'_>,
+	(entity, field): (EntityId, &FieldName),
+	made: Option<ChangeId>,
+) -> Result<Option<Said>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let storage = state.storage();
+	let mut last: Option<Said> = None;
+	for id in storage.of_field(entity, field)? {
+		let Some(recorded) = storage.get(id)? else {
+			continue;
+		};
+		let seen = match (made, change_of(reading, &recorded)?) {
+			(Some(made), Some(change)) => reading.changes.builds_on(made, change)?,
+			(_, None) => true,
+			(None, Some(_)) => false,
+		};
+		let when = (recorded.at, id);
+		if seen && last.as_ref().is_none_or(|(known, _)| when > *known) {
+			last = Some((when, recorded.statement.value.clone()));
+		}
+	}
+	Ok(last)
 }
 
 /// The change that a statement came in, or the one it came from if a purge states it again.

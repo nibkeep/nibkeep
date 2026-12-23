@@ -154,7 +154,7 @@ The paths in the index are those that the space had when the place last took som
 
 A look at a place reads only copies whose size, modification time or number differ from `entries`, or that changed within two seconds before being read. These tell what to read, never what to replace. A purge takes the purged content, and its rows of `shapes`, out of the index on every replica that accepts it: copies that hold it as written or recorded are deleted with their entries, and an edited copy loses its entry and stays. A merge goes with any content it merges, and a conflict's stages with any content they were made of. A copy that cannot be reached, read or deleted keeps its entry until it can be, so it is never taken for an edit. As the index held the text of a conflict's stages, it overwrites what is deleted, and its write-ahead log is checkpointed and truncated after a purge, as a log file's is. Whoever records, writes or looks at places holds `places.lock` exclusively.
 
-The index of the earlier shape, `trees.sqlite`, is read once, as the trees' roots become places ([Files and folders](files.md#10-trees-the-earlier-shape)): what a copy held and built on, what was purged, and its conflicts, which stay unsettled. Then it is deleted. Until then, a replica reads and writes its trees by it.
+The index of the earlier shape, `trees.sqlite`, is read once, as the trees' roots become places ([Files and folders](files.md#10-trees-the-earlier-shape)): what a copy held and built on, what was purged, and its conflicts, which stay unsettled. Then it is deleted. Until then, nothing is recorded in the trees that it knows.
 
 ### 1.6 Engines of different versions
 

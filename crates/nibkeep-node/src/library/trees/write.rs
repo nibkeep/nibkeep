@@ -192,6 +192,7 @@ impl Library {
 		// both make one.
 		let locked = if at == TreePoint::Now {
 			self.check_not_revoked(space)?;
+			self.check_turned(space, tree)?;
 			let locked = self.lock_trees()?;
 			if let Some(root) = self.roots_here(space)?.remove(&tree) {
 				return Err(NodeError::TreeHereAlready(root));
@@ -211,7 +212,7 @@ impl Library {
 		if held {
 			self.check_no_other_library(folder)?;
 		}
-		let root = self.checked_new_root(space, folder)?;
+		let root = self.checked_new_root(folder)?;
 		let state = self.tree_state_at(space, tree, at)?;
 		// Of an empty folder too, as a checkout whose copy was deleted is still recorded.
 		self.check_no_checkout_at(&root, &state)?;

@@ -268,7 +268,15 @@ pub fn check(
 	let folder = resolved_as_far_as_it_exists(file.parent().unwrap_or(file).to_owned());
 	let started_here = starting
 		.is_some_and(|starting| resolved_as_far_as_it_exists(starting.to_owned()) == folder);
-	if started_here || tree_rooted_at(library, &folder)?.is_some() {
+	if started_here {
+		return Ok(());
+	}
+	// A tree that no person turned into a folder yet is one that the library keeps too.
+	if let Some((_, root)) = library.earlier_root_at(&folder)? {
+		if root == folder {
+			return Ok(());
+		}
+	} else if tree_rooted_at(library, &folder)?.is_some() {
 		return Ok(());
 	}
 	Err(PointerError::Stray {
