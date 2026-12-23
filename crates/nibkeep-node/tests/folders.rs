@@ -5,7 +5,7 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
-use crate::common::{placed, values};
+use crate::common::{contents_with_length, placed, values};
 use nibkeep_model::Value;
 use nibkeep_node::{Behind, Change, MoveHistory, MoveSecrets, TreeChange, TreePoint};
 use nibkeep_std::PARENT_FOLDER;
@@ -43,6 +43,8 @@ fn an_empty_folder_is_committed_and_made_on_the_other_devices() {
 		[change("drafts/2026/", Change::New)]
 	);
 	assert_eq!(devices.commit(LAPTOP).parts, 2);
+	let library = &devices.libraries[LAPTOP];
+	assert_eq!(contents_with_length(library, &[nibkeep_std::FILE]), 1);
 	devices.assert_clean(LAPTOP);
 	devices.sync_all();
 	assert_eq!(devices.status(DESK).behind, ["drafts/2026/"]);

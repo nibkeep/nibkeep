@@ -235,9 +235,11 @@ impl Generator<'_> {
 						.expect("a byte")
 				})
 				.collect();
-			self.library
+			let hash = self
+				.library
 				.import_blob(personal, scan.as_slice(), self.at(4), self.rng)
-				.expect("imports the scan")
+				.expect("imports the scan");
+			Value::content_of(hash, 150_000)
 		});
 		let name = Name::new(self.text("Ursula K. Le Guin"))
 			.with_part("given", "Ursula")
@@ -265,7 +267,7 @@ impl Generator<'_> {
 			(field("local.read"), Value::Boolean(true)),
 		];
 		if let Some(scan) = scan {
-			values.push((field("local.scan"), Value::content(scan)));
+			values.push((field("local.scan"), scan));
 		}
 		self.create(&[BOOK], values, 6);
 		author

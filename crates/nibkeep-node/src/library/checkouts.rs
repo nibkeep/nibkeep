@@ -493,12 +493,13 @@ impl Library {
 				"it changed while it was read",
 			)));
 		}
+		let version = Value::content_of(content, reading.size);
 		let size = Value::Integer(i64::try_from(reading.size).unwrap_or(i64::MAX));
 		let modified = before.modified().ok().and_then(moment).map(Value::Date);
 		let mut operations = self.replacing(
 			space,
 			record.file,
-			vec![(CONTENT, Value::content(content)), (SIZE, size.clone())],
+			vec![(CONTENT, version.clone()), (SIZE, size.clone())],
 			rng,
 		)?;
 		operations.extend(self.replacing_or_clearing(
@@ -511,7 +512,7 @@ impl Library {
 		operations.extend(self.replacing(
 			space,
 			record.id,
-			vec![(CONTENT, Value::content(content)), (SIZE, size)],
+			vec![(CONTENT, version), (SIZE, size)],
 			rng,
 		)?);
 		operations.extend(self.replacing_or_clearing(space, record.id, MODIFIED, modified, rng)?);
@@ -849,7 +850,7 @@ impl Library {
 			NewValue::new(CHECKOUT_OF, Value::Reference(file)),
 			NewValue::new(CHECKED_OUT_ON, Value::Reference(self.info.device)),
 			NewValue::new(PATH, Value::Text(path.to_string_lossy().into_owned())),
-			NewValue::new(CONTENT, Value::content(content)),
+			NewValue::new(CONTENT, Value::content_of(content, size)),
 			NewValue::new(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),

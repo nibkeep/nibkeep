@@ -220,7 +220,7 @@ fn a_file_with_a_built_in_secret_name_goes_in_as_a_secret_file() {
 	let content = Hash::of(SENTINEL.as_bytes());
 	assert_eq!(
 		values(&library, env, &SECRET_CONTENT),
-		[Value::content(content)]
+		[Value::content_of(content, SENTINEL.len() as u64)]
 	);
 	let key = at_path(&library, tree, "deploy/id_ed25519");
 	assert_eq!(types(&library, key), [SECRET_FILE]);
@@ -522,7 +522,7 @@ fn a_file_once_secret_stays_secret_whatever_its_types_and_paths_say_later() {
 	let content = Hash::of(SENTINEL.as_bytes());
 	assert_eq!(
 		values(&library, env, &SECRET_CONTENT),
-		[Value::content(content)]
+		[Value::content_of(content, SENTINEL.len() as u64)]
 	);
 	nibkeep_testkit::assert_empty!(values(&library, env, &CONTENT));
 	assert!(!nibkeep_testkit::holds_anywhere(
@@ -854,11 +854,11 @@ fn making_a_committed_file_secret_purges_its_old_versions_but_what_other_files_h
 	let example_file = at_path(&library, tree, "config.example");
 	assert_eq!(
 		values(&library, example_file, &CONTENT),
-		[Value::content(example)]
+		[Value::content_of(example, 16)]
 	);
 	assert_eq!(
 		values(&library, new, &SECRET_CONTENT),
-		[Value::content(leaked)]
+		[Value::content_of(leaked, SENTINEL.len() as u64)]
 	);
 	assert_eq!(read(&root, "config.ini"), SENTINEL);
 }

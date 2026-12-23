@@ -110,7 +110,10 @@ impl Library {
 		if !name.trim().is_empty() {
 			values.push(NewValue::new(fields::NAME, Value::Name(Name::new(name))));
 		}
-		values.push(NewValue::new(SECRET_CONTENT, Value::content(content)));
+		values.push(NewValue::new(
+			SECRET_CONTENT,
+			Value::content_of(content, size),
+		));
 		if let Some(media_type) = &media_type {
 			values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 		}

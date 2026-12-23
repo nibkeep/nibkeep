@@ -73,7 +73,7 @@ fn a_file_is_added_with_its_name_content_and_origin() {
 	);
 	assert_eq!(
 		values(&library, added.file, &CONTENT),
-		[Value::content(added.content)]
+		[Value::content_of(added.content, 19)]
 	);
 	assert_eq!(values(&library, added.file, &SIZE), [Value::Integer(19)]);
 	assert_eq!(values(&library, added.file, &MEDIA_TYPE), []);

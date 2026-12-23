@@ -153,7 +153,7 @@ fn a_secret_file_is_read_only_while_the_secrets_are_unlocked() {
 	);
 	assert_eq!(
 		values(&library, added.file, &SECRET_CONTENT),
-		[Value::content(added.content)]
+		[Value::content_of(added.content, added.size)]
 	);
 	// Its name is ordinary, so that a search finds it without the secrets.
 	let found = library.search(personal, "passport").expect("searches");
@@ -612,7 +612,7 @@ fn an_infected_device_cannot_replace_a_secret_files_content() {
 	synced(&mut desk, &mut laptop, now() + 4_000, (1, 2));
 	assert_eq!(
 		values(&laptop, added.file, &SECRET_CONTENT),
-		[Value::content(added.content)],
+		[Value::content_of(added.content, added.size)],
 		"the plain value does not count"
 	);
 	assert_eq!(read(&laptop, added.file).expect("reads"), scan());

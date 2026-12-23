@@ -8,6 +8,7 @@ use std::path::Path;
 
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_files::{AtPath, Folders};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
 use nibkeep_std::CONTENT;
@@ -17,13 +18,14 @@ use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use super::entities::{display_name, knows};
+use super::trees::LogChanges;
 use super::{Author, Library, Space, json, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
 
 /// The version of the format of exports that this version writes; it reads every earlier
 /// one too.
-pub(crate) const VERSION: u64 = 2;
+pub(crate) const VERSION: u64 = 3;
 
 /// The types of NibKeep's own records of who uses a library, recovery codes among them: an
 /// export of current values leaves them out, a merge refuses them, and edits neither give
@@ -133,7 +135,7 @@ impl Library {
 		let path = directory.join("entities.jsonl");
 		let mut lines = Summed::create(&path).map_err(NodeError::file(&path))?;
 		let written = entities_of(
-			open,
+			(open, space),
 			stored,
 			stored.log().state(),
 			(kind, VERSION),
@@ -234,7 +236,7 @@ impl Library {
 /// each, in order, with the changes they name and who made them, as the state says. Names
 /// are in no reader's languages, so that every device writes the same.
 fn entities_of<S: Statements>(
-	open: &Space,
+	(open, space): (&Space, SpaceId),
 	stored: &StoredLog,
 	state: &State<S>,
 	form: (ExportKind, u64),
@@ -249,14 +251,53 @@ where
 		authors.of(open, stored, state, change, &languages)
 	};
 	let mut builds_on = |edit: Hash, removal: Hash| knows(stored.log(), edit, removal);
+	let whereabouts = if form.1 >= 3 {
+		whereabouts_of(open, state, space)?
+	} else {
+		BTreeMap::new()
+	};
 	write_entities(
 		state,
-		(&open.types, &languages),
+		(&open.types, &languages, &whereabouts),
 		form,
 		&mut author,
 		&mut builds_on,
 		line,
 	)
+}
+
+/// Where a file or a folder is.
+pub(crate) enum Whereabouts {
+	/// Its path from the top of the space.
+	At(String),
+	/// Nowhere: it is deleted, itself or with its folder.
+	Deleted,
+}
+
+/// Where each file and folder of a state is that has a path, or had one before it was deleted.
+fn whereabouts_of<S: Statements>(
+	open: &Space,
+	state: &State<S>,
+	space: SpaceId,
+) -> Result<BTreeMap<EntityId, Whereabouts>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let changes = LogChanges::of(open);
+	let folders = Folders::read(state, space, &changes)?;
+	let contents = folders.contents(folders.top())?;
+	let entities = |at: AtPath| {
+		let files = at.files.into_iter().map(|(file, _)| file);
+		at.folders.into_iter().chain(files)
+	};
+	let mut found = BTreeMap::new();
+	for at in contents.taken.into_values() {
+		found.extend(entities(at).map(|entity| (entity, Whereabouts::Deleted)));
+	}
+	for (path, at) in contents.paths {
+		found.extend(entities(at).map(|entity| (entity, Whereabouts::At(path.clone()))));
+	}
+	Ok(found)
 }
 
 /// What the lines of an export's entities hold, besides themselves.
@@ -417,7 +458,7 @@ fn replaced_of<S: Statements>(
 /// change builds on another, which says whether a value was edited apart from its removal.
 pub(crate) fn write_entities<S: Statements>(
 	state: &State<S>,
-	(types, languages): (&Types, &Languages),
+	(types, languages, whereabouts): (&Types, &Languages, &BTreeMap<EntityId, Whereabouts>),
 	(kind, version): (ExportKind, u64),
 	author: &mut dyn FnMut(Hash) -> Result<Option<Author>, NodeError>,
 	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
@@ -514,12 +555,17 @@ where
 			.collect();
 		// Changes are numbered as the line names them, once it is written.
 		let numbered = kind == ExportKind::Full;
-		let object = json!({
+		let mut object = json!({
 			"id": entity.to_string(),
 			"types": entity_types,
 			"name": display_name(state, types, languages, state.canonical(entity)?)?,
 			"fields": fields_of(fields, numbered.then_some(&mut changes), author)?,
 		});
+		match whereabouts.get(&entity) {
+			Some(Whereabouts::At(path)) => object["path"] = json!(path),
+			Some(Whereabouts::Deleted) => object["deleted"] = json!(true),
+			None => {}
+		}
 		line(&object.to_string()).map_err(|error| NodeError::Export(error.to_string()))?;
 		written.entities += 1;
 	}
@@ -892,7 +938,7 @@ fn readme(kind: ExportKind) -> String {
 It holds {holds}, as JSON that any program reads, and the files that its values refer to, as they were added.
 
   manifest.json    what the export holds
-  entities.jsonl   one entity per line, as JSON{changes}
+  entities.jsonl   one entity per line, as JSON, each file with its path{changes}
   files/           the files, named by their BLAKE3 hashes
   SHA256SUMS       the SHA-256 sum of every other file
 
@@ -993,7 +1039,7 @@ impl Library {
 			let then = stored.log().state_as_of(manifest.as_of);
 			let mut expected = Vec::new();
 			let written = entities_of(
-				open,
+				(open, manifest.space),
 				stored,
 				&then,
 				(manifest.kind, manifest.version),

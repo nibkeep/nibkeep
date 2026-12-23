@@ -138,6 +138,8 @@ fn a_content_is_what_its_hash_says_whatever_its_length() {
 	};
 	let earlier = Value::content(Hash::of(b"a photo"));
 	assert_eq!(earlier, of(b"a photo", None));
+	let stated = Value::content_of(Hash::of(b"a photo"), 7);
+	assert_eq!(stated, of(b"a photo", Some(7)));
 	for length in [None, Some(7), Some(8)] {
 		let value = of(b"a photo", length);
 		assert!(value.is_same(&earlier) && earlier.is_same(&value));

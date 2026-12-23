@@ -379,10 +379,12 @@ impl Library {
 				..ThumbnailsMade::default()
 			});
 		}
+		let picture = self.as_stated(space, &of)?;
 		let content = self.import_blob(space, thumbnail.jpeg.as_slice(), wall_millis, rng)?;
+		let length = u64::try_from(thumbnail.jpeg.len()).unwrap_or(u64::MAX);
 		let mut values = vec![
-			NewValue::new(THUMBNAIL_OF, Value::content(of)),
-			NewValue::new(CONTENT, Value::content(content)),
+			NewValue::new(THUMBNAIL_OF, picture),
+			NewValue::new(CONTENT, Value::content_of(content, length)),
 			NewValue::new(MEDIA_TYPE, Value::Text("image/jpeg".to_owned())),
 			NewValue::new(WIDTH, Value::Integer(i64::from(thumbnail.width))),
 			NewValue::new(HEIGHT, Value::Integer(i64::from(thumbnail.height))),
@@ -770,6 +772,26 @@ impl Library {
 			}
 		}
 		Ok(false)
+	}
+
+	/// A content of a space as a file states it now, so with its length, if the file does.
+	fn as_stated(&self, space: SpaceId, content: &Hash) -> Result<Value, NodeError> {
+		let open = self.space(space)?;
+		let hash_alone = Value::content(*content);
+		for file in open.stored.find(&CONTENT, &hash_alone)? {
+			let mut current = open
+				.stored
+				.log()
+				.state()
+				.current(file, &CONTENT)?
+				.into_iter();
+			if let Some(stated) = current.find(|stated| stated.value.is_same(&hash_alone))
+				&& stated.value != hash_alone
+			{
+				return Ok(stated.value.clone());
+			}
+		}
+		Ok(hash_alone)
 	}
 
 	/// The media type of a content of a space, if it is the current content of a file that is

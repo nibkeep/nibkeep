@@ -504,6 +504,30 @@ pub(crate) fn sync_rounds(a: &mut Library, b: &mut Library, at: u64, rounds: u64
 	at
 }
 
+/// Checks that every content that the entities of these types name in the personal space is
+/// recorded with its length, and returns how many those are.
+pub(crate) fn contents_with_length(library: &Library, types: &[nibkeep_model::TypeName]) -> usize {
+	let personal = library.personal_space();
+	let mut count = 0;
+	for of_type in types {
+		for listed in library.entities(personal, Some(of_type)).expect("lists") {
+			let view = library
+				.entity(personal, listed.id, this_day())
+				.expect("reads")
+				.expect("the entity");
+			for shown in view.fields.iter().flat_map(|field| &field.values) {
+				if let nibkeep_model::Value::Blob { hash, length } = &shown.value {
+					let content = library.file_content(personal, hash, u64::MAX);
+					let content = content.expect("reads").expect("held here");
+					assert_eq!(*length, Some(content.len() as u64), "{of_type}");
+					count += 1;
+				}
+			}
+		}
+	}
+	count
+}
+
 /// Writes the SHA-256 sum of a file of an export again, as someone who changed it might.
 pub(crate) fn sum_again(directory: &Path, path: &str) {
 	use sha2::Digest as _;

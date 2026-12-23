@@ -153,6 +153,15 @@ impl Value {
 		Self::Blob { hash, length: None }
 	}
 
+	/// The content with this hash, of so many bytes, as every new version states it.
+	#[must_use]
+	pub const fn content_of(hash: Hash, length: u64) -> Self {
+		Self::Blob {
+			hash,
+			length: Some(length),
+		}
+	}
+
 	/// The canonical encoding by which values are compared and found: the value's own, but
 	/// of a content the one without its length, as the hash alone says what it is.
 	#[must_use]

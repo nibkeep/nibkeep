@@ -655,7 +655,7 @@ impl Library {
 			(ORIGIN_OF, Value::Reference(file)),
 			(FOUND_ON, Value::Reference(self.info.device)),
 			(PATH, Value::Text(found.path.clone())),
-			(CONTENT, Value::content(content)),
+			(CONTENT, Value::content_of(content, size)),
 			(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
@@ -924,7 +924,7 @@ fn file_values(
 	if let Some(name) = &found.name {
 		values.push((fields::NAME, Value::Name(Name::new(name))));
 	}
-	values.push((CONTENT, Value::content(content)));
+	values.push((CONTENT, Value::content_of(content, size)));
 	if let Some(media_type) = media_type {
 		values.push((MEDIA_TYPE, Value::Text(media_type.to_owned())));
 	}

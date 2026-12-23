@@ -26,6 +26,8 @@ mod update;
 mod walk;
 mod write;
 
+pub(super) use state::LogChanges;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;

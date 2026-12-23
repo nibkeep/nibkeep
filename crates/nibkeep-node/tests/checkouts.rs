@@ -72,6 +72,10 @@ fn a_purge_deletes_the_unchanged_checkouts_of_other_devices_when_they_sync() {
 	assert_eq!(read(&checked_out.path), "Milk, eggs, bread.\n");
 	desk.checkout(personal, file, &kept, now() + 101_000, &mut rng)
 		.expect("checks out");
+	assert_eq!(
+		common::contents_with_length(&desk, &[nibkeep_std::FILE, nibkeep_std::CHECKOUT]),
+		3
+	);
 	fs::write(kept.join("notes.txt"), "Eggs.\n").expect("edits");
 	let (first, second) = sync_in_memory(&mut desk, &mut laptop, now() + 110_000, (1, 2));
 	first.expect("the desk synced");

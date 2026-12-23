@@ -172,6 +172,9 @@ fn a_picture_added_gets_a_thumbnail_that_every_replica_keeps() {
 		.expect("held");
 	let shown = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg).expect("a JPEG");
 	assert_eq!((shown.width(), shown.height()), (512, 384));
+	// The picture, and its thumbnail with the content it is of.
+	let types = [nibkeep_std::FILE, nibkeep_std::THUMBNAIL];
+	assert_eq!(common::contents_with_length(&laptop, &types), 3);
 	// Made once.
 	assert_eq!(
 		laptop

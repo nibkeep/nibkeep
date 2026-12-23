@@ -335,7 +335,7 @@ pub(super) fn folders_between(before: &TreeState, after: &TreeState) -> Vec<Pend
 
 /// What the log knows of the changes of a space, for the rules of `nibkeep-files`. What it
 /// tells is kept, as many statements came in one change.
-pub(super) struct LogChanges<'a> {
+pub(in crate::library) struct LogChanges<'a> {
 	open: &'a Space,
 	built_on: RefCell<BTreeMap<(ChangeId, ChangeId), bool>>,
 	purges: RefCell<BTreeMap<ChangeId, Again>>,
@@ -351,7 +351,7 @@ struct Again {
 
 impl<'a> LogChanges<'a> {
 	/// What the log of a space that is open tells of its changes.
-	pub(super) fn of(open: &'a Space) -> Self {
+	pub(in crate::library) fn of(open: &'a Space) -> Self {
 		Self {
 			open,
 			built_on: RefCell::default(),
