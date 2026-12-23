@@ -1155,6 +1155,10 @@ impl Library {
 			.into_values()
 			.map(|(entity, _)| entity)
 			.collect();
+		// Where they are takes reading the whole folder: only where one may be missing.
+		if self.records_no_others(space, &held)? {
+			return Ok(Vec::new());
+		}
 		let (recorded, marked, _) = self.repositories_here(space, (tree, &root, &index))?;
 		let mut to_clone = Vec::new();
 		for repository in &recorded {
@@ -1182,6 +1186,21 @@ impl Library {
 			to_clone.push(listed);
 		}
 		Ok(to_clone)
+	}
+
+	/// Whether a space records no Git repositories but these.
+	fn records_no_others(
+		&self,
+		space: SpaceId,
+		these: &BTreeSet<EntityId>,
+	) -> Result<bool, NodeError> {
+		let state = self.space(space)?.stored.log().state();
+		for recorded in state.storage().typed(&GIT_REPOSITORY)? {
+			if !these.contains(&state.canonical(recorded.statement.entity)?) {
+				return Ok(false);
+			}
+		}
+		Ok(true)
 	}
 
 	/// Whether a person's replica made a statement: one that the space lists and has not
