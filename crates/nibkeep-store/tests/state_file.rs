@@ -183,6 +183,10 @@ where
 			read(one.storage().current_in_field(&field)),
 			other.storage().current_in_field(&field).infallible()
 		);
+		prop_assert_eq!(
+			read(one.storage().in_field(&field)),
+			other.storage().in_field(&field).infallible()
+		);
 	}
 	// Ranges of entities, of some fields and of all, and the parts read from them.
 	let all: Vec<FieldName> = FIELDS

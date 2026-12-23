@@ -363,6 +363,19 @@ pub trait Statements {
 		}
 		Ok(current)
 	}
+
+	/// The statements of a field, of every entity, current or superseded, ordered by ID. A
+	/// storage that can read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut all = self.all()?;
+		all.retain(|recorded| recorded.statement.field == *field);
+		Ok(all)
+	}
+
 	/// The current statements of these fields of the entities from `first` to `last`, both
 	/// included, ordered by ID: what a part of a space says of them, read at once, so that a
 	/// space is read part by part, each small enough to sit in memory. A storage that can read
@@ -1230,6 +1243,21 @@ impl<S: Statements> Statements for Layers<S> {
 		let ordinary = self.ordinary.current_in_field(field)?;
 		self.with_opened(ordinary, opened, |_| true)
 	}
+
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let mut all = self.ordinary.in_field(field)?;
+		let ordinary = all.len();
+		for (statement, origin) in self.opened.statements.values() {
+			if statement.field == *field && !self.ordinary.contains(statement.id)? {
+				all.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
+			}
+		}
+		if all.len() > ordinary {
+			all.sort_by_key(|recorded| recorded.statement.id);
+		}
+		Ok(all)
+	}
+
 	fn current_in_range(
 		&self,
 		first: EntityId,

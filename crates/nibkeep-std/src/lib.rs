@@ -429,6 +429,13 @@ pub const SECRET_NOTES: FieldName = FieldName::from_static("std.secret-notes");
 /// The folders an entity or a folder is in. A search for a folder finds what is in it.
 pub const IN_FOLDER: FieldName = FieldName::from_static("std.in-folder");
 
+/// The one folder that a file, a folder, a symbolic link or a Git repository is in, its home:
+/// the last writer wins. The entity whose ID is the space's stands for the top of the space
+/// ([files and folders]).
+///
+/// [files and folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
+pub const PARENT_FOLDER: FieldName = FieldName::from_static("std.parent-folder");
+
 /// What a folder or a source is for, or what a photo or a video shows, as text.
 pub const DESCRIPTION: FieldName = FieldName::from_static("std.description");
 

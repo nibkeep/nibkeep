@@ -1,0 +1,30 @@
+[package]
+autotests = false
+name = "nibkeep-files"
+description = "Where the files and folders of a NibKeep space are, what a deletion takes, and what a commit names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[dependencies]
+nibkeep-base = { workspace = true }
+nibkeep-model = { workspace = true }
+nibkeep-std = { workspace = true }
+nibkeep-time = { workspace = true }
+unicode-normalization = { workspace = true }
+
+[dev-dependencies]
+nibkeep-testkit = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"

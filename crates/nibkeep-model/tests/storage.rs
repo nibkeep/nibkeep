@@ -125,6 +125,10 @@ where
 			one.storage().current_in_field(&field).infallible(),
 			other.storage().current_in_field(&field).infallible()
 		);
+		prop_assert_eq!(
+			one.storage().in_field(&field).infallible(),
+			other.storage().in_field(&field).infallible()
+		);
 	}
 	prop_assert_eq!(
 		one.storage().described().infallible(),

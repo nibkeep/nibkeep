@@ -1275,6 +1275,14 @@ impl Statements for StateFile {
 		)
 	}
 
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.query(
+			&format!("SELECT {RECORDED} {FROM_RECORDED} WHERE s.field = ?1 ORDER BY s.id"),
+			[field.as_str()],
+			|row| recorded(row, 0),
+		)
+	}
+
 	fn current_in_range(
 		&self,
 		first: EntityId,

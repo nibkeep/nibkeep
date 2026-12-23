@@ -21,14 +21,16 @@ They have these fields. How many values each has is its multiplicity ([Data mode
 | Field | Kind | Values | Shape | Meaning |
 | --- | --- | --- | --- | --- |
 | `org.nibkeep.name` | Name | One | Yes | Its name, such as `Letter.odt`. Its full form counts |
-| `std.parent-folder` | Reference | Last writer wins | Yes | The one folder it is in, its *home*. The space's own entity, the one whose ID is the space's, stands for the top of the space (reverse name `std.folder-files`) |
+| `std.parent-folder` | Reference | Last writer wins | Yes | The one folder it is in, its *home*, or the top of the space (reverse name `std.folder-files`) |
 | `std.also-in` | Reference | Many | No | Folders that show it besides its home, as albums show a photo (reverse name `std.also-shows`) |
 | `std.content` | Blob | One | Yes | Of a file: its content, with its length ([section 4](#4-versions)) |
 | `std.link-target` | Text | One | Yes | Of a symbolic link: its target |
 | `std.executable` | Boolean | One | Yes | Of a file: whether it is executable. Left out of a new file that is not |
 | `std.pack` | Blob | Many | No | Of a file: packs of its versions ([section 6](#6-packs)) |
 
-A folder, for these rules, is the space's own entity, or one that any statement, current or past, gave the type `std.folder`.
+**The top** of a space is named, wherever a folder may be, by a reference to the entity whose ID is the space's. That is only a name, and is not the space's own entity ([Identity](identity.md#2-a-new-library)). Nothing that a statement says of it counts, so nothing deletes, moves or merges the top, and nothing is merged into it.
+
+A folder, for these rules, is the top, or an entity that any statement, current or past, gave the type `std.folder`.
 
 A file is known by its ID, never by its content. Two files with one content are two files, whose content is stored once.
 
@@ -50,16 +52,16 @@ A file is known by its ID, never by its content. Two files with one content are 
 
 1. Everything starts at the top of the space.
 2. The statements are taken in the order they were recorded, and each moves its entity to the folder it names. Of those recorded at one time, as by an import, the one with the smallest ID goes first, but none before a statement that it replaced.
-3. One that would put a folder into itself, or into a folder that is inside it by then, is skipped.
+3. One that would put a folder into itself, into a folder that is inside it by then, or into one that is in more than 256 folders by then, is skipped.
 4. One that names an entity that is no folder moves its entity to the top.
 
 What still names a tree is in that tree, and not at the top ([section 10](#10-trees-the-earlier-shape)).
 
-So the move recorded last counts, two folders moved into each other apart make no loop, and every replica skips the same move. A retraction moves nothing: a program that moves something to the top names the space's own entity. References lead to the entity that another was merged into ([Data model](model.md#7-entities)).
+So the move recorded last counts, two folders moved into each other apart make no loop, and every replica skips the same move. A retraction moves nothing: a program that moves something to the top names the top. References lead to the entity that another was merged into ([Data model](model.md#7-entities)).
 
 **The name** is the current value of `org.nibkeep.name` recorded last, and of those recorded at once, the one with the greatest ID. Names of these types are never competing values nor conflicts ([Data model](model.md#6-current-values)): of two names given apart, the later one counts, and history keeps both.
 
-**The path** of a file in a folder is the names of the folders from there down, and its own, joined by `/`. It is stored nowhere. So one change renames, moves or deletes a folder, however much is in it. What is more than 256 folders deep has no path, and programs list it apart.
+**The path** of a file in a folder is the names of the folders from there down, and its own, joined by `/`. It is stored nowhere. So one change renames, moves or deletes a folder, however much is in it. What is in more than 256 folders has no path, nor has what has no name, or one that is empty, `.` or `..`, or that holds `/` or a zero byte. Programs list these apart, a folder without the things in it.
 
 **Folders of one name.** Folders that have the same name and the same home, made apart, are shown as one, with what all of them hold, and so are the folders in them. Names are compared in composed form (NFC). Nothing is written until a person changes something:
 
@@ -82,7 +84,7 @@ Something is deleted by the statement `org.nibkeep.deleted` on it, and restored 
 - that file or folder,
 - and each folder on the way from it up to the deleted entity, that one included.
 
-Here a change builds on itself too. In place of a statement that a migration wrote, or that settled versions apart ([section 4](#4-versions)), count the statements that its note names ([Data model](model.md#12-migrations)). What some deletion takes is deleted, and everything else stays, with the folders on its way, as if they were not deleted.
+Here a change builds on itself too. Of several changes that made one statement, one is enough. In place of a statement that a migration wrote, or that settled versions apart ([section 4](#4-versions)), count the statements that its note names ([Data model](model.md#12-migrations)), of which one that the replica does not hold, as one purged, counts as seen. What some deletion takes is deleted, and everything else stays, with the folders on its way, as if they were not deleted.
 
 So an edit, a move or a new file made apart from a deletion keeps its file, and a later change to something deleted brings it back. A deletion is therefore never in conflict with an edit.
 
@@ -215,7 +217,7 @@ A *commit* names the state of a folder. It is an entity of the type `std.revisio
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
-| `std.revision-of` | Reference | The folder, or the space's own entity for the whole space |
+| `std.revision-of` | Reference | The folder, or the top for the whole space |
 | `std.message` | Text | The message, if it has one |
 | `std.parts` | Integer | How many *parts* the commit has: the changes that its author made for it |
 | `std.builds-on` | References | Commits whose states it builds on. One counts only if the commit's change builds on it |
@@ -247,7 +249,7 @@ A *place* is where a device keeps a folder of a space, or the whole space, on it
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
-| `std.place-of` | Reference | The folder, or the space's own entity for the whole space |
+| `std.place-of` | Reference | The folder, or the top for the whole space |
 | `std.on-device` | Reference | The device |
 | `std.path` | Text | The full path of the folder on the device |
 | `std.place-mode` | Text | A code: `live` or `commits` |

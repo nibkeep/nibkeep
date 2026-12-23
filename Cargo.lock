@@ -3431,6 +3431,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nibkeep-files"
+version = "0.4.0"
+dependencies = [
+ "nibkeep-base",
+ "nibkeep-model",
+ "nibkeep-std",
+ "nibkeep-testkit",
+ "nibkeep-time",
+ "proptest",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "nibkeep-generate"
 version = "0.4.0"
 dependencies = [

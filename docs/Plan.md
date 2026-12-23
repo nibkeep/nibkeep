@@ -39,6 +39,7 @@
 | `nibkeep-keys` | Security | The key file, opened by a passphrase or the platform keystore; unlocking and fresh confirmation | Yes |
 | `nibkeep-sqlite-vfs` | Storage | The layer between SQLite and the file system that encrypts the state file, with `unsafe` code ([technical design](Technical-design.md#75-the-state-file)) | Yes |
 | `nibkeep-std` | Vocabulary | The standard vocabulary: types for everyday subjects, such as people, organizations, books, films, games, logins and folders, which the project curates and spaces install ([Data model](spec/model.md#1-names)) | No |
+| `nibkeep-files` | Data model | Where the files and folders of a space are, what a deletion takes, and what a commit names ([specification](spec/files.md)) | No |
 | `nibkeep-governance` | Security | Users, replicas, spaces, members, roles, groups, claims, invitations, revocation, key distribution and rotation; the rules of which changes count; each space's roster | No |
 | `nibkeep-node` | Engine | Everything an app needs behind one API: open a library, query, change, import, sync, manage devices, spaces and trees | Yes |
 | `nibkeep-cli` | App | The command-line tool, in `apps/nib`, with the binaries `nib` and `nibsync` | Yes |
@@ -102,6 +103,7 @@ flowchart TB
     governance --> model
     governance --> crypto
     std --> model
+    files["nibkeep-files"] --> std
     store --> log
     log --> governance
     store --> vfs

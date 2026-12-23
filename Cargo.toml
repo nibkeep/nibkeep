@@ -24,6 +24,7 @@ publish = true
 nibkeep-base = { path = "crates/nibkeep-base", version = "0.4.0" }
 nibkeep-crypto = { path = "crates/nibkeep-crypto", version = "0.4.0" }
 nibkeep-drives = { path = "crates/nibkeep-drives", version = "0.4.0" }
+nibkeep-files = { path = "crates/nibkeep-files", version = "0.4.0" }
 nibkeep-git = { path = "crates/nibkeep-git", version = "0.4.0" }
 nibkeep-governance = { path = "crates/nibkeep-governance", version = "0.4.0" }
 nibkeep-import = { path = "crates/nibkeep-import", version = "0.4.0" }
