@@ -229,6 +229,10 @@ where
 			read(one.storage().replaced(id)),
 			other.storage().replaced(id).infallible()
 		);
+		prop_assert_eq!(
+			read(one.storage().replaced_by(id)),
+			other.storage().replaced_by(id).infallible()
+		);
 	}
 	Ok(())
 }
@@ -261,6 +265,13 @@ where
 		prop_assert_eq!(
 			read(one.storage().has_history(entity, &field)),
 			other.storage().has_history(entity, &field).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().removed_of_field(entity, &field)),
+			other
+				.storage()
+				.removed_of_field(entity, &field)
+				.infallible()
 		);
 	}
 	Ok(())

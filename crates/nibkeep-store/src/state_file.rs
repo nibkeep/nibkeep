@@ -1494,6 +1494,14 @@ impl Statements for StateFile {
 		)
 	}
 
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT id FROM replaced WHERE replaced = ?1 ORDER BY id",
+			[id.as_bytes()],
+			|row| statement_id(row, 0),
+		)
+	}
+
 	fn note_replaced(
 		&mut self,
 		id: StatementId,
@@ -1574,6 +1582,22 @@ impl Statements for StateFile {
 			)?;
 		}
 		Ok(())
+	}
+
+	/// In one query, which looks at the retractions that named the entity, and at those of the
+	/// earlier form. One of secret statements takes away none that the file holds.
+	fn removed_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT DISTINCT s.id FROM removed r CROSS JOIN statements s ON s.id = r.id
+				WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
+				ORDER BY s.id",
+			params![entity.as_bytes(), self.held_number(entity)?, field.as_str()],
+			|row| statement_id(row, 0),
+		)
 	}
 
 	/// In one query, which looks at the retractions that named the entity, and at those of the

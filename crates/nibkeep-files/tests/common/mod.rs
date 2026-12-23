@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
-use nibkeep_files::{Changes, Contents, Folders, top};
-use nibkeep_model::storage::{Infallibly as _, Origin};
+use nibkeep_files::{Changes, Contents, Folders, View, top};
+use nibkeep_model::storage::{Infallibly as _, Origin, Statements};
 use nibkeep_model::{
 	FieldName, Name, Operation, Qualifiers, State, Statement, TypeName, Value, fields, migration,
 };
@@ -120,15 +120,30 @@ impl World {
 
 	/// The state of the changes that a device holds, as a log builds it.
 	pub(crate) fn state(&self, of: &Device) -> State {
-		self.state_in_order(&of.holds.difference(&of.awaits).copied().collect::<Vec<_>>())
+		let changes: Vec<usize> = of.holds.difference(&of.awaits).copied().collect();
+		self.state_in_order(of, &changes)
 	}
 
-	/// The state of these changes, applied in this order. What a purge states again counts
-	/// with the change it came from.
-	pub(crate) fn state_in_order(&self, changes: &[usize]) -> State {
+	/// The state of these changes of a device, applied in this order. What a purge that it
+	/// holds states again counts with the change it came from.
+	pub(crate) fn state_in_order(&self, of: &Device, changes: &[usize]) -> State {
 		let mut state = State::new();
-		let purged =
-			|n: usize| (0..self.changes.len()).find(|&p| self.changes[p].restates == Some(n));
+		self.apply_in_order(&mut state, of, changes).infallible();
+		state
+	}
+
+	/// Applies these changes of a device to a state, in this order, as
+	/// [`World::state_in_order`] says.
+	pub(crate) fn apply_in_order<S: Statements>(
+		&self,
+		state: &mut State<S>,
+		of: &Device,
+		changes: &[usize],
+	) -> Result<(), S::Error> {
+		let purged = |n: usize| {
+			let mut held = of.holds.iter().copied();
+			held.find(|&purge| self.changes[purge].restates == Some(n))
+		};
 		for &n in changes {
 			if self.changes[n].restates.is_some() {
 				continue;
@@ -141,10 +156,10 @@ impl World {
 				None => Origin::new(change.at, hash),
 			};
 			for operation in &change.operations {
-				state.apply_from(operation, origin).infallible();
+				state.apply_from(operation, origin)?;
 			}
 		}
-		state
+		Ok(())
 	}
 
 	/// What a folder holds, as a device has it.
@@ -159,11 +174,21 @@ impl World {
 		changes: &BTreeSet<usize>,
 		folder: EntityId,
 	) -> Contents {
-		let changes: Vec<usize> = changes.difference(&of.awaits).copied().collect();
-		let state = self.state_in_order(&changes);
+		let in_order: Vec<usize> = changes.difference(&of.awaits).copied().collect();
+		let state = self.state_in_order(of, &in_order);
 		let here = self.here(of);
 		let folders = Folders::read(&state, self.space, &here).infallible();
-		folders.contents(folder).infallible()
+		let contents = folders.contents(folder).infallible();
+		// The state of all that the device holds shows the same, seen as these changes leave it.
+		let all = self.state(of);
+		let holds = |change: ChangeId| {
+			let number = self.numbers.get(&change).copied();
+			Ok(number.is_some_and(|number| changes.contains(&number)))
+		};
+		let view = State::in_storage(View::new(&all, &here, holds));
+		let folders = Folders::read(&view, self.space, &here).infallible();
+		assert_eq!(folders.contents(folder).infallible(), contents);
+		contents
 	}
 
 	/// The paths of everything in the space that a device shows, folders with a `/` after.
@@ -322,6 +347,14 @@ impl Changes for Here<'_> {
 	) -> Result<Option<ChangeId>, Infallible> {
 		let purge = self.number(purge);
 		Ok(purge.and_then(|n| self.world.changes[n].restates.map(World::id)))
+	}
+
+	fn removal_restated_from(
+		&self,
+		purge: ChangeId,
+		statement: StatementId,
+	) -> Result<Option<ChangeId>, Infallible> {
+		self.restated_from(purge, statement)
 	}
 
 	fn next_of_author(

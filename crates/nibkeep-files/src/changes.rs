@@ -30,6 +30,18 @@ pub trait Changes {
 		statement: StatementId,
 	) -> Result<Option<ChangeId>, Self::Error>;
 
+	/// The change that a retraction of a statement came from, which the change `purge` took
+	/// away and stated again, if the log can tell; none if `purge` is no purge.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log cannot be read.
+	fn removal_restated_from(
+		&self,
+		purge: ChangeId,
+		statement: StatementId,
+	) -> Result<Option<ChangeId>, Self::Error>;
+
 	/// The changes that the author of `change` made next, in the order of their times: at most
 	/// `at_most`, and as many as are here, whether each counts or not.
 	///

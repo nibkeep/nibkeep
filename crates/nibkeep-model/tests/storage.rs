@@ -203,6 +203,15 @@ where
 			one.storage().replaced(id).infallible(),
 			other.storage().replaced(id).infallible()
 		);
+		// The same notes, from the other end.
+		let replaced_by = one.storage().replaced_by(id).infallible();
+		prop_assert_eq!(&replaced_by, &other.storage().replaced_by(id).infallible());
+		for later in (0..12).map(statement_id) {
+			if one.storage().contains(later).infallible() {
+				let replaced = one.storage().replaced(later).infallible();
+				prop_assert_eq!(replaced_by.contains(&later), replaced.contains(&id));
+			}
+		}
 	}
 	for n in 0..3 {
 		let entity = entity(n);
@@ -215,6 +224,21 @@ where
 			prop_assert_eq!(
 				one.storage().has_history(entity, &field).infallible(),
 				other.storage().has_history(entity, &field).infallible()
+			);
+			let removed: Vec<StatementId> = one
+				.storage()
+				.of_field(entity, &field)
+				.infallible()
+				.into_iter()
+				.filter(|&id| {
+					let secret = one.storage().is_secret(id).infallible();
+					let mut removals = one.storage().removals(id).infallible().into_iter();
+					removals.any(|removal| removal.scope.covers(Some(entity), secret))
+				})
+				.collect();
+			prop_assert_eq!(
+				&one.storage().removed_of_field(entity, &field).infallible(),
+				&removed
 			);
 		}
 	}

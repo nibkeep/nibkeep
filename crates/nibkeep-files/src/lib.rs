@@ -10,6 +10,7 @@ mod changes;
 mod commits;
 mod contents;
 mod folders;
+mod view;
 
 use nibkeep_base::{EntityId, SpaceId};
 
@@ -17,6 +18,7 @@ pub use changes::{ChangeSet, Changes};
 pub use commits::{Commit, Commits, name_of_change, named_change};
 pub use contents::{AtPath, Contents, NoPath};
 pub use folders::{Folders, Kind};
+pub use view::View;
 
 /// How many folders something may be in, one in another, and still have a path; and how many
 /// a folder may be in for another to move into it.

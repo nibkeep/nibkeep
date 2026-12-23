@@ -464,9 +464,10 @@ impl Histories {
 	/// Records an edit as the changes that a program writes, and says how many.
 	fn write(&mut self, who: usize, edit: Edit) -> usize {
 		let took_in = self.places[who].took_in.clone();
-		let state = self
-			.world
-			.state_in_order(&took_in.iter().copied().collect::<Vec<_>>());
+		let state = self.world.state_in_order(
+			&self.places[who].device,
+			&took_in.iter().copied().collect::<Vec<_>>(),
+		);
 		let replacing = |world: &mut World, entity, field: nibkeep_model::FieldName, value| {
 			let current = state.current(entity, &field).infallible();
 			let current: Vec<_> = current.iter().map(|statement| statement.id).collect();

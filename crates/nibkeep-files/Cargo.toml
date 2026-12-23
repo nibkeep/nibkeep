@@ -19,6 +19,7 @@ nibkeep-time = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
+nibkeep-store = { workspace = true }
 nibkeep-testkit = { workspace = true }
 proptest = { workspace = true }
 

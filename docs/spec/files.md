@@ -83,12 +83,12 @@ So the move recorded last counts, two folders moved into each other apart make n
 
 Something is deleted by the statement `org.nibkeep.deleted` on it, and restored by retracting the statement ([Data model](model.md#7-entities)). A folder's deletion takes what is in it too, but only what whoever deleted it could know of.
 
-**What a deletion takes.** A current deletion of an entity takes a file or folder, the entity itself or one inside it at any depth, if the deletion's change builds on every change that made a statement, current or replaced, of the shape of
+**What a deletion takes.** A current deletion of an entity takes a file or folder, the entity itself or one inside it at any depth, if the deletion's change builds on every change that made a statement of the shape of
 
 - that file or folder,
 - and each folder on the way from it up to the deleted entity, that one included.
 
-Here a change builds on itself too. Of several changes that made one statement, one is enough. In place of a statement that a migration wrote, or that settled versions apart ([section 4](#4-versions)), count the statements that its note names ([Data model](model.md#12-migrations)), of which one that the replica does not hold, as one purged, counts as seen. What some deletion takes is deleted, and everything else stays, with the folders on its way, as if they were not deleted.
+The statements that count are the current ones and those that a retraction took away. One that another replaced does not, as whoever replaced it had seen it. Here a change builds on itself too. Of several changes that made one statement, one is enough. In place of a statement that a migration wrote, or that settled versions apart ([section 4](#4-versions)), count the statements that its note names ([Data model](model.md#12-migrations)), of which one that the replica does not hold, as one purged, counts as seen. What some deletion takes is deleted, and everything else stays, with the folders on its way, as if they were not deleted.
 
 So an edit, a move or a new file made apart from a deletion keeps its file, and a later change to something deleted brings it back. A deletion is therefore never in conflict with an edit.
 

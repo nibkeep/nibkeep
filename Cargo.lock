@@ -3438,6 +3438,7 @@ dependencies = [
  "nibkeep-base",
  "nibkeep-model",
  "nibkeep-std",
+ "nibkeep-store",
  "nibkeep-testkit",
  "nibkeep-time",
  "proptest",

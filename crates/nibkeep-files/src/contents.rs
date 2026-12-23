@@ -329,7 +329,7 @@ where
 		// the secrets knows of the version.
 		let secret_size = (kind == Kind::SecretFile).then_some(SIZE);
 		for field in SHAPE.iter().chain(&secret_size) {
-			for id in self.said(entity, field)? {
+			for id in self.last_said(entity, field)? {
 				let mut kept = Taken::new();
 				for deletion in deletions {
 					let saw = match deletion {
@@ -347,6 +347,21 @@ where
 			}
 		}
 		Ok(deletions)
+	}
+
+	/// The statements of one field of an entity that a deletion has to have seen: the current
+	/// ones, and those that a retraction took away. Whoever replaced one had seen it, so a
+	/// deletion that saw what replaced it saw it too, and a file with many versions is looked
+	/// at as quickly as one with few.
+	fn last_said(&self, entity: EntityId, field: &FieldName) -> Result<Vec<StatementId>, C::Error> {
+		let storage = self.state.storage();
+		let mut last = Vec::new();
+		for member in self.members(entity)? {
+			let current = storage.current_of_field(member, field)?;
+			last.extend(current.into_iter().map(|recorded| recorded.statement.id));
+			last.extend(storage.removed_of_field(member, field)?);
+		}
+		Ok(last)
 	}
 
 	/// Whether a deletion's change saw a statement: whether it builds on a change that made

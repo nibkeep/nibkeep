@@ -475,7 +475,7 @@ fn check(world: &World, device: &Device, shuffle: u64) -> Result<(), TestCaseErr
 	let stays = by_the_book::stays(world, device);
 	let mut order: Vec<usize> = device.holds.iter().copied().collect();
 	order.sort_by_key(|&n| (n as u64 + 1).wrapping_mul(shuffle | 1));
-	let state = world.state_in_order(&order);
+	let state = world.state_in_order(device, &order);
 	prop_assert_eq!(&state, &world.state(device));
 	let here = world.here(device);
 	let folders = Folders::read(&state, world.space, &here).infallible();
