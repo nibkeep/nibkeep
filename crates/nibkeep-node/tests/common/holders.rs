@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nibkeep_net::Network;
-use nibkeep_node::{Closed, Held, Holding, Library, NetworkOptions, PairingCode, Role, Syncing};
+use nibkeep_node::{
+	Closed, Held, HeldUntil, Holding, Library, NetworkOptions, PairingCode, Role, Syncing, Until,
+};
 use nibkeep_sync::{SyncError, Synced};
 use nibkeep_testkit::TestRng;
 
@@ -136,24 +138,79 @@ fn hold_with(closed: &Closed, network: NetworkOptions, stop: &AtomicBool, told: 
 		role,
 		&holding,
 		&|| TestRng::new("a holder's thread"),
-		&mut |held| {
-			let line = match held {
-				Held::Started { .. } => "started".to_owned(),
-				Held::Failed(error) => format!("failed: {error}"),
-				Held::Answered(answered) => match answered.synced {
-					Ok(_) => "answered".to_owned(),
-					Err(error) => format!("refused: {error}"),
-				},
-				Held::Relay { relay, reached } => match reached {
-					Ok(()) => format!("relay {relay}: reached"),
-					Err(why) => format!("relay {relay}: {why}"),
-				},
-				other => format!("{other:?}"),
-			};
-			told.lock().expect("locks").push(line);
-		},
+		&mut |held| note(held, told),
 	)
 	.expect("holds");
+}
+
+/// Notes in `told` what a holder told, in short.
+fn note(held: Held, told: &Told) {
+	let line = match held {
+		Held::Started { .. } => "started".to_owned(),
+		Held::Failed(error) => format!("failed: {error}"),
+		Held::Answered(answered) => match answered.synced {
+			Ok(_) => "answered".to_owned(),
+			Err(error) => format!("refused: {error}"),
+		},
+		Held::Relay { relay, reached } => match reached {
+			Ok(()) => format!("relay {relay}: reached"),
+			Err(why) => format!("relay {relay}: {why}"),
+		},
+		other => format!("{other:?}"),
+	};
+	told.lock().expect("locks").push(line);
+}
+
+/// How long [`hold_for_a_while`] holds at most: longer than a test waits for anything.
+pub(crate) const A_WHILE: Duration = Duration::from_mins(1);
+
+/// Holds the role of `closed` for a while, `time` at most, on a port of its own, noting
+/// what it tells in `told`; `known` says where other replicas are on its network. It lets go
+/// after 200 ms once alone or settled, but only connects at addresses, and to mailboxes,
+/// 3 s after it takes the role: why it let go, and after how long.
+///
+/// # Panics
+///
+/// If the holder ends with an error.
+pub(crate) fn hold_for_a_while(
+	closed: &Closed,
+	known: Vec<([u8; 32], Vec<SocketAddr>)>,
+	time: Duration,
+	told: &Told,
+) -> (HeldUntil, Duration) {
+	let started = Instant::now();
+	let role = Role::take(closed).expect("takes").expect("free");
+	let stop = AtomicBool::new(false);
+	let holding = Holding {
+		program: "test for a while",
+		network: NetworkOptions {
+			discovery: false,
+			port: Some(free_port()),
+			accept: true,
+			direct: true,
+		},
+		known,
+		quiet: Duration::from_millis(200),
+		appear_wait: Duration::from_secs(3),
+		check: nibkeep_node::Pace::DEFAULT,
+		stop: &stop,
+		now: &clock,
+	};
+	let until = Until {
+		end: started + time,
+		alone: Duration::from_millis(200),
+		settle: Duration::from_millis(200),
+	};
+	let why = nibkeep_node::hold_until(
+		closed,
+		role,
+		&holding,
+		&until,
+		&|| TestRng::new("a holder's thread"),
+		&mut |held| note(held, told),
+	)
+	.expect("holds");
+	(why, started.elapsed())
 }
 
 /// A device that calls holders: a library of its own, and an endpoint that only connects.

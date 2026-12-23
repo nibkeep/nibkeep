@@ -1,10 +1,11 @@
 //! Syncing in the background, as a phone's system starts it now and then while the app is
 //! closed ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#105-the-sync-role)):
 //! a *run* opens the library by the keystore, takes the sync role if no other program holds
-//! it, syncs with the devices it finds for a while ([`nibkeep_node::hold_until`]), lets go,
-//! and records how it went. It asks the person nothing, and never opens the secrets. The
-//! platform's code starts it, as from Android's `WorkManager` or an iPhone's background task,
-//! and tells it to stop when the platform's time is up, or the app comes to the screen.
+//! it, syncs with the devices it finds and its mailboxes for a while
+//! ([`nibkeep_node::hold_until`]), lets go, and records how it went. It asks the person
+//! nothing, and never opens the secrets. The platform's code starts it, as from Android's
+//! `WorkManager` or an iPhone's background task, and tells it to stop when the platform's
+//! time is up, or the app comes to the screen.
 //!
 //! Beside the library's folder, in the app's own folder, are two files of the library's
 //! folder's name: `NAME.background.json`, which says whether the person turned syncing in
@@ -273,6 +274,11 @@ pub fn run(request: &mut Json) -> Json {
 	answer
 }
 
+/// Whether the library is on no other device, and uses no mailbox.
+fn nobody_to_sync_with(library: &Library) -> Result<bool, NodeError> {
+	Ok(library.peers()?.is_empty() && library.mailboxes_in_use()?.is_empty())
+}
+
 /// Opens the library in `folder` by the keystore, and holds its sync role until `end`, at
 /// the latest, unless another program holds it: how it went.
 fn sync_for_a_while(folder: &str, end: Instant) -> Outcome {
@@ -294,9 +300,9 @@ fn sync_for_a_while(folder: &str, end: Instant) -> Outcome {
 		Err(error) if error.in_use() => return Outcome::of("busy"),
 		Err(error) => return Outcome::failed(&error),
 	};
-	match library.peers() {
-		Ok(peers) if peers.is_empty() => return Outcome::of("no_devices"),
-		Ok(_) => {}
+	match nobody_to_sync_with(&library) {
+		Ok(true) => return Outcome::of("no_devices"),
+		Ok(false) => {}
 		Err(error) => return Outcome::failed(&error),
 	}
 	// Without the secrets, which syncing never needs.
