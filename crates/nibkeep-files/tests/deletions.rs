@@ -277,7 +277,7 @@ mod by_the_book {
 	/// were recorded, which in these tests no two share.
 	fn said(world: &World, of: &Device) -> Vec<(usize, Statement)> {
 		let mut said: Vec<(usize, Statement)> = Vec::new();
-		for &n in &of.0 {
+		for &n in &of.holds {
 			for operation in &world.changes[n].operations {
 				if let Operation::Assert { statement, .. } = operation {
 					said.push((n, statement.clone()));
@@ -473,11 +473,12 @@ fn check(world: &World, device: &Device, shuffle: u64) -> Result<(), TestCaseErr
 
 	let homes = by_the_book::homes(world, device);
 	let stays = by_the_book::stays(world, device);
-	let mut order: Vec<usize> = device.0.iter().copied().collect();
+	let mut order: Vec<usize> = device.holds.iter().copied().collect();
 	order.sort_by_key(|&n| (n as u64 + 1).wrapping_mul(shuffle | 1));
 	let state = world.state_in_order(&order);
 	prop_assert_eq!(&state, &world.state(device));
-	let folders = Folders::read(&state, world.space, world).infallible();
+	let here = world.here(device);
+	let folders = Folders::read(&state, world.space, &here).infallible();
 	let mut there = BTreeSet::new();
 	for (&entity, &home) in &homes {
 		// An entity that this device knows only by a change to it has no type here.

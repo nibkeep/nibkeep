@@ -1,6 +1,6 @@
 //! A space whose devices record changes about files and folders, apart or in step.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
@@ -18,6 +18,8 @@ pub(crate) const NOTHING: [&str; 0] = [];
 
 /// A change, with the operations of its payload.
 pub(crate) struct Change {
+	/// The device that made it.
+	pub(crate) who: usize,
 	pub(crate) at: Timestamp,
 	/// The changes it builds on, all the way down, by their numbers.
 	pub(crate) built_on: BTreeSet<usize>,
@@ -30,14 +32,37 @@ pub(crate) struct Change {
 pub(crate) struct World {
 	pub(crate) space: SpaceId,
 	pub(crate) changes: Vec<Change>,
+	/// The number of each change, by its ID.
+	numbers: BTreeMap<ChangeId, usize>,
 	rng: TestRng,
 	/// How far apart a device's changes are: 0 for all at one time.
 	pub(crate) tick: u64,
 }
 
-/// A device: the changes it holds, by their numbers.
+/// A device, with the changes it holds, by their numbers.
 #[derive(Clone, Default)]
-pub(crate) struct Device(pub(crate) BTreeSet<usize>);
+pub(crate) struct Device {
+	/// Its number, by which the changes it makes are its own.
+	pub(crate) who: usize,
+	pub(crate) holds: BTreeSet<usize>,
+	/// The changes it holds whose payloads have yet to arrive.
+	pub(crate) awaits: BTreeSet<usize>,
+}
+
+impl Device {
+	pub(crate) fn of(who: usize) -> Self {
+		Self {
+			who,
+			..Self::default()
+		}
+	}
+}
+
+/// What the log of a device answers.
+pub(crate) struct Here<'a> {
+	world: &'a World,
+	device: &'a Device,
+}
 
 impl World {
 	pub(crate) fn new(seed: &str) -> Self {
@@ -45,6 +70,7 @@ impl World {
 		Self {
 			space: rng.space_id(),
 			changes: Vec::new(),
+			numbers: BTreeMap::new(),
 			rng,
 			tick: 1,
 		}
@@ -61,7 +87,7 @@ impl World {
 
 	/// Records a change on a device, which builds on all that it holds.
 	pub(crate) fn record(&mut self, on: &mut Device, operations: Vec<Operation>) -> usize {
-		let latest = on.0.iter().map(|&n| self.changes[n].at.millis()).max();
+		let latest = on.holds.iter().map(|&n| self.changes[n].at.millis()).max();
 		self.record_at(on, latest.unwrap_or(1000) + self.tick, operations)
 	}
 
@@ -73,31 +99,41 @@ impl World {
 	) -> usize {
 		let number = self.changes.len();
 		self.changes.push(Change {
+			who: on.who,
 			at: Timestamp::new(millis, 0),
-			built_on: on.0.clone(),
+			built_on: on.holds.clone(),
 			operations,
 			restates: None,
 		});
-		on.0.insert(number);
+		self.numbers.insert(Self::id(number), number);
+		on.holds.insert(number);
 		number
+	}
+
+	/// What the log of a device answers.
+	pub(crate) fn here<'a>(&'a self, device: &'a Device) -> Here<'a> {
+		Here {
+			world: self,
+			device,
+		}
 	}
 
 	/// The state of the changes that a device holds, as a log builds it.
 	pub(crate) fn state(&self, of: &Device) -> State {
-		self.state_in_order(&of.0.iter().copied().collect::<Vec<_>>())
+		self.state_in_order(&of.holds.difference(&of.awaits).copied().collect::<Vec<_>>())
 	}
 
-	/// The state of these changes, applied in this order.
+	/// The state of these changes, applied in this order. What a purge states again counts
+	/// with the change it came from.
 	pub(crate) fn state_in_order(&self, changes: &[usize]) -> State {
 		let mut state = State::new();
-		let purged: BTreeSet<usize> = changes
-			.iter()
-			.filter_map(|&n| self.changes[n].restates)
-			.collect();
+		let purged =
+			|n: usize| (0..self.changes.len()).find(|&p| self.changes[p].restates == Some(n));
 		for &n in changes {
-			if purged.contains(&n) {
+			if self.changes[n].restates.is_some() {
 				continue;
 			}
+			let n = purged(n).unwrap_or(n);
 			let change = &self.changes[n];
 			let hash = Some(*Self::id(n).hash());
 			let origin = match change.restates {
@@ -113,8 +149,20 @@ impl World {
 
 	/// What a folder holds, as a device has it.
 	pub(crate) fn contents(&self, of: &Device, folder: EntityId) -> Contents {
-		let state = self.state(of);
-		let folders = Folders::read(&state, self.space, self).infallible();
+		self.contents_of(of, &of.holds, folder)
+	}
+
+	/// What a folder holds, as some of the changes of a device have it.
+	pub(crate) fn contents_of(
+		&self,
+		of: &Device,
+		changes: &BTreeSet<usize>,
+		folder: EntityId,
+	) -> Contents {
+		let changes: Vec<usize> = changes.difference(&of.awaits).copied().collect();
+		let state = self.state_in_order(&changes);
+		let here = self.here(of);
+		let folders = Folders::read(&state, self.space, &here).infallible();
 		folders.contents(folder).infallible()
 	}
 
@@ -126,7 +174,8 @@ impl World {
 	/// The home of something, as a device has it.
 	pub(crate) fn home(&self, of: &Device, entity: EntityId) -> EntityId {
 		let state = self.state(of);
-		let folders = Folders::read(&state, self.space, self).infallible();
+		let here = self.here(of);
+		let folders = Folders::read(&state, self.space, &here).infallible();
 		folders.home(entity).infallible()
 	}
 
@@ -254,14 +303,13 @@ impl World {
 	}
 }
 
-impl Changes for World {
+impl Changes for Here<'_> {
 	type Error = Infallible;
 
 	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<bool, Infallible> {
-		let number = |id| (0..self.changes.len()).find(|&n| Self::id(n) == id);
-		Ok(match (number(later), number(earlier)) {
+		Ok(match (self.number(later), self.number(earlier)) {
 			(Some(later), Some(earlier)) => {
-				later == earlier || self.changes[later].built_on.contains(&earlier)
+				later == earlier || self.world.changes[later].built_on.contains(&earlier)
 			}
 			_ => false,
 		})
@@ -272,8 +320,45 @@ impl Changes for World {
 		purge: ChangeId,
 		_: StatementId,
 	) -> Result<Option<ChangeId>, Infallible> {
-		let number = (0..self.changes.len()).find(|&n| Self::id(n) == purge);
-		Ok(number.and_then(|n| self.changes[n].restates.map(Self::id)))
+		let purge = self.number(purge);
+		Ok(purge.and_then(|n| self.world.changes[n].restates.map(World::id)))
+	}
+
+	fn next_of_author(
+		&self,
+		change: ChangeId,
+		at_most: usize,
+	) -> Result<Vec<ChangeId>, Infallible> {
+		let Some(change) = self.number(change) else {
+			return Ok(Vec::new());
+		};
+		// No two changes of one device share a time but where a test has them all at one.
+		let order = |n: usize| (self.world.changes[n].at, n);
+		let author = self.world.changes[change].who;
+		let mut next: Vec<usize> = self
+			.device
+			.holds
+			.iter()
+			.copied()
+			.filter(|&n| self.world.changes[n].who == author && order(n) > order(change))
+			.collect();
+		next.sort_by_key(|&n| order(n));
+		next.truncate(at_most);
+		Ok(next.into_iter().map(World::id).collect())
+	}
+
+	fn is_awaited(&self, change: ChangeId) -> Result<bool, Infallible> {
+		Ok(self
+			.number(change)
+			.is_none_or(|n| self.device.awaits.contains(&n)))
+	}
+}
+
+impl Here<'_> {
+	/// The number of a change that the device holds.
+	fn number(&self, id: ChangeId) -> Option<usize> {
+		let number = self.world.numbers.get(&id).copied();
+		number.filter(|n| self.device.holds.contains(n))
 	}
 }
 
@@ -284,8 +369,8 @@ pub(crate) fn content(text: &str) -> Value {
 
 /// Gives each of two devices what the other holds.
 pub(crate) fn sync(one: &mut Device, other: &mut Device) {
-	one.0.extend(&other.0);
-	other.0.clone_from(&one.0);
+	one.holds.extend(&other.holds);
+	other.holds.clone_from(&one.holds);
 }
 
 /// The paths of what a folder holds, once for all the folders shown as one, with a `/`

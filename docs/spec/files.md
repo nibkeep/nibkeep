@@ -36,7 +36,9 @@ A file is known by its ID, never by its content. Two files with one content are 
 
 `std.in-folder` puts other records, such as logins, in folders, and may name several. On the types above it is an earlier shape of `std.parent-folder` and `std.also-in`, which the migration `std.one-home` replaces ([Data model](model.md#12-migrations)). Of an entity's current statements of it, the one recorded first, then with the smallest ID, becomes the home, and each other a folder that also shows it.
 
-<a id="secret-files"></a>**Secret files.** A secret file's content is in `std.secret-content`, a secret field ([Data model](model.md#9-secret-fields)). Its name, home and executable bit are ordinary. So is its size, `std.size`, which each version states again and which is part of its shape, so that a replica without the secrets knows of the version.
+### Secret files
+
+A secret file's content is in `std.secret-content`, a secret field ([Data model](model.md#9-secret-fields)). Its name, home and executable bit are ordinary. So is its size, `std.size`, which each version states again and which is part of its shape, so that a replica without the secrets knows of the version.
 
 - An entity that any statement, current or past, gave the type `std.secret-file` is a secret file for good, whatever its types are now.
 - A new file is secret, unless the person names it as ordinary, if:
@@ -44,7 +46,9 @@ A file is known by its ID, never by its content. Two files with one content are 
   - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding;
   - or a secret file has or had its path.
 
-<a id="git-repositories"></a>**Git repositories.** A folder that holds a Git repository is recorded as a reference to it: its name and home, its remotes, its branch (`std.git-branch`), the remote its branch follows (`std.git-upstream`), the branch's name there (`std.git-upstream-branch`) only if it is another, and its commit (`std.git-commit`) only if the person pinned it. Each remote is one value of `std.git-remote`: the remote's name, a space and its address, with no credential. `std.git-upstream-branch` is the branch's own name, a space and its name on the remote, and counts only while the first is the branch recorded. Nothing inside the repository is recorded.
+### Git repositories
+
+A folder that holds a Git repository is recorded as a reference to it: its name and home, its remotes, its branch (`std.git-branch`), the remote its branch follows (`std.git-upstream`), the branch's name there (`std.git-upstream-branch`) only if it is another, and its commit (`std.git-commit`) only if the person pinned it. Each remote is one value of `std.git-remote`: the remote's name, a space and its address, with no credential. `std.git-upstream-branch` is the branch's own name, a space and its name on the remote, and counts only while the first is the branch recorded. Nothing inside the repository is recorded.
 
 ## 2. Where a file is
 
@@ -114,7 +118,7 @@ The merge is what every replica shows. It is not written until someone changes t
 **Settling apart.** Where the branches clash and nobody is asked, as in a live place ([section 9](#9-places)), a program keeps each as a file:
 
 - The version with the smallest ID stays the file's. It is stated again, in place of all the branches.
-- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with ` (edited on DEVICE)` before its extension, where `DEVICE` is the name of the device that made it.
+- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with a space and `(edited on DEVICE)` before its extension, where `DEVICE` is the name of the device that made it.
 
 Devices that settle at once write the same, as the IDs are derived. A program writes both as a migration of the name `std.settled-apart` does, with its rules for derived IDs, IDs taken already, and notes ([Data model](model.md#12-migrations)):
 
@@ -213,21 +217,21 @@ So no version is lost because the purging device disappeared before its pack was
 
 ## 8. Commits
 
-A *commit* names the state of a folder. It is an entity of the type `std.revision`, made by one change:
+A *commit* names the state of a folder. It is an entity of the type `std.revision`, made by one change, whose ID names the commit:
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
 | `std.revision-of` | Reference | The folder, or the top for the whole space |
 | `std.message` | Text | The message, if it has one |
 | `std.parts` | Integer | How many *parts* the commit has: the changes that its author made for it |
-| `std.builds-on` | References | Commits whose states it builds on. One counts only if the commit's change builds on it |
+| `std.builds-on` | Byte strings | The commits whose states it builds on, each by the ID of its change. One counts only if this commit's change builds on it |
 | `std.up-to` | Byte strings | The IDs of changes that it builds on. One counts only if the commit's change builds on it |
 
 Only what that change states counts, whatever is stated of the commit later, but for its message, and for `std.parts` as below.
 
 **Its parts** follow it: the next changes of the same author in the order of their times, as many as `std.parts` says, whether each counts or not. Each is an ordinary change about one entity, which records a new file or folder, a version, a move, a deletion or a repository, and says nothing of the commit. A replica saves a commit and its parts in one transaction, so nothing of its own comes between them. A replica's changes build on one another, so another replica that lacks some of the parts lacks the last ones.
 
-**Whole.** A commit is *whole* in a set of changes if all its parts are in it. What a set of changes *shows* is what all of them say but the parts of commits that are not whole in it. So a commit that a sync brought in part, or a moment between two of its parts ([Log](log.md#3-history)), shows nothing of it.
+**Whole.** A commit is *whole* in a set of changes if all its parts are in it. A change whose payload a replica still waits for counts as one that it lacks. What a set of changes *shows* is what all of them say but the parts of commits that are not whole in it. So a commit that a sync brought in part, or a moment between two of its parts ([Log](log.md#3-history)), shows nothing of it.
 
 A person may take what arrived of a commit whose rest does not come. The program then states on it, in `std.parts`, how many parts it has. In a set that lacks some of the commit's parts, the commit counts as whole if one such smaller number is stated there and at least as many parts are in the set. Once the rest arrives, the first number holds again, so nothing is lost by taking a commit too early.
 
@@ -235,7 +239,7 @@ A person may take what arrived of a commit whose rest does not come. The program
 
 - those that its `std.up-to` names and all that they build on, less the parts of commits that are not whole in those;
 - the states of the commits that its `std.builds-on` names;
-- its own parts.
+- its own change and its parts.
 
 If it names neither, it builds on all that its first change builds on, less the parts of commits that are not whole there. A program leaves both out where it can: they are needed only when the replica held changes that the committed folder did not show yet.
 
@@ -261,7 +265,7 @@ A place counts only on the replica that recorded it. Another replica's statement
 | A save on disk | Is recorded as a version by itself, once the file rests | Is recorded by a commit |
 | What other replicas recorded | Is written by itself | Is written when the person pulls |
 | Versions that clash | Are settled apart ([section 4](#4-versions)) | Are a conflict, for the person to settle |
-| Another file at the path | Is written beside it, with ` (2)` before its extension, or the first number that is free | Is a conflict |
+| Another file at the path | Is written beside it, with a space and `(2)` before its extension, or the first number that is free | Is a conflict |
 
 - Both modes write only what the replica's changes *show* ([section 8](#8-commits)), so never a part of a commit alone.
 - **What a place has taken in** is a set of changes: in a live place, all that the replica holds, once it is written; in a place by commits, those of its last pull and the commits made in it since. The place's next commit builds on these. What it has not taken in is what a deletion of a folder must not take unseen ([section 3](#3-deletions)).

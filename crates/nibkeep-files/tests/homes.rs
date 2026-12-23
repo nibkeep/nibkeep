@@ -230,7 +230,8 @@ fn a_folder_and_a_secret_file_stay_what_they_were() {
 	}
 	assert_eq!(world.home(&infected, file), a);
 	let state = world.state(&infected);
-	let folders = Folders::read(&state, world.space, &world).infallible();
+	let here = world.here(&infected);
+	let folders = Folders::read(&state, world.space, &here).infallible();
 	assert_eq!(folders.kind(a).infallible(), Some(Kind::Folder));
 	assert_eq!(folders.kind(secret).infallible(), Some(Kind::SecretFile));
 	assert_eq!(folders.kind(file).infallible(), Some(Kind::File));

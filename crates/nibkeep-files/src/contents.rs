@@ -10,7 +10,8 @@ use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SIZE};
 use nibkeep_time::Timestamp;
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::{Changes, DEEPEST, Folders, Kind};
+use crate::changes::{Changes, stated_by};
+use crate::{DEEPEST, Folders, Kind};
 
 /// The fields whose statements say what a file or folder is and where: what a deletion has
 /// to have seen of it to take it.
@@ -315,7 +316,7 @@ where
 			if recorded.statement.value != Value::Boolean(true) {
 				continue;
 			}
-			let changes = self.stated_by(recorded.statement.id)?;
+			let changes = stated_by(self.state, self.changes, recorded.statement.id)?;
 			if changes.is_empty() {
 				deletions.insert(None);
 			}
@@ -367,7 +368,7 @@ where
 				to_look_at.extend(named);
 				continue;
 			}
-			let changes = self.stated_by(id)?;
+			let changes = stated_by(self.state, self.changes, id)?;
 			let mut saw = changes.is_empty();
 			for change in changes {
 				if self.changes.builds_on(deletion, change)? {
@@ -380,28 +381,6 @@ where
 			}
 		}
 		Ok(true)
-	}
-
-	/// The changes that made a statement: none if it came in no change. What a purge states
-	/// again counts as the change it came from.
-	fn stated_by(&self, statement: StatementId) -> Result<Vec<ChangeId>, C::Error> {
-		let Some(recorded) = self.state.storage().get(statement)? else {
-			return Ok(Vec::new());
-		};
-		let Some(change) = recorded.change.map(ChangeId::from_hash) else {
-			return Ok(Vec::new());
-		};
-		let first = if recorded.restated.is_some() {
-			self.changes
-				.restated_from(change, statement)?
-				.unwrap_or(change)
-		} else {
-			change
-		};
-		let again = self.state.storage().asserted_again(statement)?;
-		Ok(std::iter::once(first)
-			.chain(again.into_iter().map(ChangeId::from_hash))
-			.collect())
 	}
 }
 

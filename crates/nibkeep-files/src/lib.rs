@@ -1,16 +1,20 @@
-//! Where the files and folders of a space are, and what deleting one takes, as a set of
-//! changes says (`docs/spec/files.md`): rules alone, which read the statements of a
+//! Where the files and folders of a space are, what deleting one takes, and what a commit
+//! names, as a set of changes says (`docs/spec/files.md`): rules alone, which read the statements of a
 //! [`State`](nibkeep_model::State) and ask of the log only which change builds on which.
 //!
 //! Every file and folder has one home, a folder or the top of its space, which a statement of
 //! [`PARENT_FOLDER`](nibkeep_std::PARENT_FOLDER) names. A path is stored nowhere, so one
 //! change renames, moves or deletes a folder, however much is in it.
 
+mod changes;
+mod commits;
 mod contents;
 mod folders;
 
-use nibkeep_base::{ChangeId, EntityId, SpaceId, StatementId};
+use nibkeep_base::{EntityId, SpaceId};
 
+pub use changes::{ChangeSet, Changes};
+pub use commits::{Commit, Commits, name_of_change, named_change};
 pub use contents::{AtPath, Contents, NoPath};
 pub use folders::{Folders, Kind};
 
@@ -24,29 +28,4 @@ pub const DEEPEST: usize = 256;
 #[must_use]
 pub fn top(space: SpaceId) -> EntityId {
 	EntityId::from_bytes(*space.as_bytes())
-}
-
-/// What the log knows of the changes that made the statements of a state.
-pub trait Changes {
-	/// Why reading failed.
-	type Error;
-
-	/// Whether the change `later` is `earlier`, or builds on it.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the log cannot be read.
-	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<bool, Self::Error>;
-
-	/// The change that a statement came from, which the change `purge` took away and stated
-	/// again, if the log can tell.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the log cannot be read.
-	fn restated_from(
-		&self,
-		purge: ChangeId,
-		statement: StatementId,
-	) -> Result<Option<ChangeId>, Self::Error>;
 }

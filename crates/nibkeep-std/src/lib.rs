@@ -549,6 +549,18 @@ pub const GIT_UPSTREAM: FieldName = FieldName::from_static("std.git-upstream");
 /// name there is another: the branch's own name, a space, and its name there, which counts
 /// only while the first is the branch recorded. A code.
 pub const GIT_UPSTREAM_BRANCH: FieldName = FieldName::from_static("std.git-upstream-branch");
+/// The folder whose state a commit names, or the top of the space, by the entity whose ID is
+/// the space's.
+pub const REVISION_OF: FieldName = FieldName::from_static("std.revision-of");
+
+/// The commits whose states a commit builds on: the IDs of the changes that made them, as
+/// byte strings.
+pub const BUILDS_ON: FieldName = FieldName::from_static("std.builds-on");
+
+/// The changes that a commit builds on with all that they build on: their IDs, as byte
+/// strings.
+pub const UP_TO: FieldName = FieldName::from_static("std.up-to");
+
 
 /// The commit that a Git repository is pinned at, in full, which commits of the tree then
 /// keep as Git says it is: only present if the person pinned it. A code.
