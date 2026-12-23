@@ -6,9 +6,7 @@ use nibkeep_base::{ChangeId, EntityId};
 use nibkeep_files::{ChangeSet, Commits, Folders, name_of_change};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{Name, Operation, Value, fields};
-use nibkeep_std::{
-	BUILDS_ON, CONTENT, FILE, IN_TREE, PARENT_FOLDER, PARTS, REVISION, REVISION_OF, UP_TO,
-};
+use nibkeep_std::{BUILDS_ON, CONTENT, FILE, PARENT_FOLDER, PARTS, REVISION, REVISION_OF, UP_TO};
 
 use crate::common::{Device, NOTHING, World, content, listed, sync};
 
@@ -427,28 +425,17 @@ fn a_purge_leaves_a_commit_what_it_was() {
 }
 
 #[test]
-fn a_revision_of_a_tree_is_none_of_these() {
-	let mut world = World::new("a tree's");
+fn what_only_says_what_it_is_a_revision_of_is_no_commit() {
+	let mut world = World::new("no commit");
 	let mut laptop = Device::of(0);
-	let tree = world.entity();
-	let revision = world.entity();
-	let operations = [
-		(fields::TYPE, Value::Text(REVISION.to_string())),
-		(IN_TREE, Value::Reference(tree)),
-		(PARTS, Value::Integer(5)),
-	]
-	.map(|(field, value)| Operation::assert(world.statement(revision, field, value)));
-	world.record(&mut laptop, operations.into());
 	let top = world.top();
-	world.file(&mut laptop, "file", top);
-	// Nor is another entity that only says what it is a revision of.
-	let file = world.file(&mut laptop, "another", top);
+	let file = world.file(&mut laptop, "file", top);
 	world.put(&mut laptop, file, REVISION_OF, Value::Reference(top));
 	let state = world.state(&laptop);
 	let here = world.here(&laptop);
 	let commits = Commits::read(&state, &here).infallible();
 	assert_eq!(commits.all(), []);
-	assert_eq!(world.paths_shown(&laptop), ["another", "file"]);
+	assert_eq!(world.paths_shown(&laptop), ["file"]);
 }
 
 /// Where a device keeps the space on its disk.

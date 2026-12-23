@@ -5,4 +5,5 @@ mod common;
 mod deletions;
 mod homes;
 mod paths;
+mod trees;
 mod views;

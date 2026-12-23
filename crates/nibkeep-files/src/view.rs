@@ -196,6 +196,18 @@ where
 		self.recorded(self.state.storage().in_field(field)?)
 	}
 
+	fn current_in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, C::Error> {
+		let mut current = Vec::new();
+		for recorded in self.in_field(field)? {
+			let (id, entity) = (recorded.statement.id, recorded.statement.entity);
+			let secret = self.state.storage().is_secret(id)?;
+			if self.superseded_at_of(id, entity, secret)?.is_none() {
+				current.push(recorded);
+			}
+		}
+		Ok(current)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, C::Error> {
 		self.recorded(self.state.storage().typed(name)?)
 	}

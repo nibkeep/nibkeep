@@ -3,9 +3,9 @@
 use nibkeep_files::{DEEPEST, Folders, Kind, NoPath};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{Name, Operation, Value, fields};
-use nibkeep_std::{BOOK, FILE, FOLDER, IN_TREE, PARENT_FOLDER, SECRET_FILE, TREE};
+use nibkeep_std::{BOOK, FILE, FOLDER, PARENT_FOLDER, SECRET_FILE};
 
-use crate::common::{Device, NOTHING, World, listed, sync};
+use crate::common::{Device, World, listed, sync};
 
 #[test]
 fn the_move_recorded_last_counts() {
@@ -155,35 +155,6 @@ fn a_folder_merged_into_another_leads_to_it() {
 	world.put(&mut laptop, a, fields::MERGED_INTO, Value::Reference(b));
 	assert_eq!(world.home(&laptop, in_a), b);
 	assert_eq!(world.paths(&laptop), ["both/", "both/in a", "both/in b"]);
-}
-
-#[test]
-fn what_is_in_a_tree_is_not_at_the_top() {
-	let mut world = World::new("in a tree");
-	let mut laptop = Device::default();
-	let top = world.top();
-	let tree = world.make(&mut laptop, &TREE, "tree", top);
-	let file = world.entity();
-	let operations = [
-		(fields::TYPE, Value::Text(FILE.to_string())),
-		(fields::NAME, Value::Name(Name::new("file"))),
-		(IN_TREE, Value::Reference(tree)),
-	]
-	.map(|(field, value)| Operation::assert(world.statement(file, field, value)));
-	world.record(&mut laptop, operations.into());
-	assert_eq!(world.paths(&laptop), NOTHING);
-	// Once the tree is a folder, and the file's home says so, it is in the folder.
-	world.put(
-		&mut laptop,
-		tree,
-		fields::TYPE,
-		Value::Text(FOLDER.to_string()),
-	);
-	assert_eq!(world.paths(&laptop), ["tree/"]);
-	let in_tree = world.current(&laptop, file, &IN_TREE);
-	let home = world.statement(file, PARENT_FOLDER, Value::Reference(tree));
-	world.record(&mut laptop, vec![Operation::replace(home, in_tree)]);
-	assert_eq!(world.paths(&laptop), ["tree/", "tree/file"]);
 }
 
 #[test]

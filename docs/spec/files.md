@@ -30,7 +30,7 @@ They have these fields. How many values each has is its multiplicity ([Data mode
 
 **The top** of a space is named, wherever a folder may be, by a reference to the entity whose ID is the space's. That is only a name, and is not the space's own entity ([Identity](identity.md#2-a-new-library)). Nothing that a statement says of it counts, so nothing deletes, moves or merges the top, and nothing is merged into it.
 
-A folder, for these rules, is the top, or an entity that any statement, current or past, gave the type `std.folder`.
+A folder, for these rules, is the top, or an entity that any statement, current or past, gave the type `std.folder`, or `std.tree`, its earlier shape ([section 10](#10-trees-the-earlier-shape)).
 
 A file is known by its ID, never by its content. Two files with one content are two files, whose content is stored once.
 
@@ -59,7 +59,7 @@ A folder that holds a Git repository is recorded as a reference to it: its name 
 3. One that would put a folder into itself, into a folder that is inside it by then, or into one that is in more than 256 folders by then, is skipped.
 4. One that names an entity that is no folder moves its entity to the top.
 
-What still names a tree is in that tree, and not at the top ([section 10](#10-trees-the-earlier-shape)).
+What still has a path in a tree is where that path says ([section 10](#10-trees-the-earlier-shape)).
 
 So the move recorded last counts, two folders moved into each other apart make no loop, and every replica skips the same move. A retraction moves nothing: a program that moves something to the top names the top. References lead to the entity that another was merged into ([Data model](model.md#7-entities)).
 
@@ -279,22 +279,33 @@ How a place is read and written safely is in the [technical design](../Technical
 
 ## 10. Trees, the earlier shape
 
-Before this specification, a folder with history was a *tree*, whose files held their paths. A replica still reads trees, and a person turns them into folders (below). No program makes one.
+Before this specification, a folder with history was a *tree*, whose files held their paths. A replica still reads trees, and a person turns them into folders (below). No program makes one, or records anything in one.
 
 - **A tree** is an entity of the type `std.tree`, with a name. Its folder on a device is a root (`std.tree-root`), with the tree (`std.root-of`), the device (`std.on-device`) and the path (`std.path`).
 - **What is in it** names it in `std.in-tree`, with its path from there in `std.tree-path`, with `/` between folders, in composed form: files, secret files, symbolic links and Git repositories.
-- **A secret file** belongs to the tree that the earliest statement of its `std.in-tree` names, and only if the change that made the entity stated that one too.
-- **A commit** is a `std.revision` that names its tree in `std.in-tree`, with `std.message` and `std.parts`, which counts the commit's first change. Every other part names the revision in `std.committed-in`, current or replaced. Its state is what its last part builds on, with that part.
+- **A commit** is a `std.revision` that names its tree in `std.in-tree`, with `std.message` and `std.parts`, which counts the commit's first change. Every other part names the revision in `std.committed-in`, current or replaced: the first that do, as many as `std.parts` says. Its state is what its last part builds on, with that part.
+
+**A tree is read as the folder that it becomes**, as if it had been turned into one before anything was recorded in it:
+
+- it is a folder at the top of the space;
+- the folders that the paths of its files name are folders in it, with the IDs that turning it gives them (below);
+- what has a current path is in the folder that its path names, by the last name in it. The tree is the one that its last statement of a tree names, current or not. Of several current paths, the one recorded last counts, then the one with the greatest ID. Its own `org.nibkeep.name` does not count;
+- a path with a name that is empty, `.` or `..`, or that holds a zero byte, or with more than 255 folders, puts its thing in the tree's own folder, by the last name in it;
+- what names a tree without a path is in no folder.
+
+A commit to a tree that lacks some of its parts on a replica is cut short for good, and hides nothing. Of one that has them all there, nothing shows in a set of changes that lacks some ([section 8](#8-commits)).
 
 **Turning a tree into a folder** is the migration `std.trees-to-folders` ([Data model](model.md#12-migrations)). It runs only when a person asks for it, once every device that holds the space reads this specification. In a change for each entity:
 
 - the tree itself becomes a folder: it keeps its ID and name, and its type becomes `std.folder`;
-- each folder that a path names becomes an entity, whose ID the migration derives from the tree, with the folder's path in it as the label;
+- each folder that a path names becomes an entity, whose ID the migration derives from the tree, with the folder's path in it as the label. Its type, name and home, in this order, are what the label says by itself;
 - each thing in the tree, deleted or not, gets its home and its name from its path, in place of `std.in-tree`, `std.tree-path` and `std.committed-in`.
 
-Once a tree is a folder, every device that may edit the space runs the migration by itself on what still names it, such as a file that a device committed there before it knew.
+Once a tree is a folder, every device that may edit the space runs the migration by itself on what still has a path in it, such as a file that a device committed there before it knew.
 
-Versions, deletions and commits stay as they are. As the tree keeps its ID, its earlier commits are listed with the folder's later ones, each read in the shape it was made in. Each replica that recorded a root records a place by commits in its stead.
+Versions, deletions and commits stay as they are. As the tree keeps its ID, its earlier commits are listed with the folder's later ones, each read in the shape it was made in. History takes the paths of the earlier shape for where things were, and leaves out what the migration wrote, as it moved nothing.
+
+Each replica that recorded a root records a place by commits in its stead, and deletes the root's record. What the replica knew of its copy, such as which version a file was written from and which conflicts are not settled, goes over to the place, so that edits not committed stay what they are ([Storage](storage.md#15-places)).
 
 ## 11. Test vectors
 

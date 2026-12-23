@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{ChangeId, EntityId, StatementId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Value, fields, migration};
-use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SIZE};
+use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SIZE, TREE_PATH};
 use nibkeep_time::Timestamp;
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -14,10 +14,11 @@ use crate::changes::{Changes, stated_by};
 use crate::{DEEPEST, Folders, Kind};
 
 /// The fields whose statements say what a file or folder is and where: what a deletion has
-/// to have seen of it to take it.
-const SHAPE: [FieldName; 5] = [
+/// to have seen of it to take it. A path in a tree says its name and where it is.
+const SHAPE: [FieldName; 6] = [
 	fields::NAME,
 	PARENT_FOLDER,
+	TREE_PATH,
 	CONTENT,
 	LINK_TARGET,
 	EXECUTABLE,
@@ -78,8 +79,9 @@ struct Child {
 	kind: Kind,
 	/// Its name in composed form, if a path can hold it.
 	name: Option<String>,
-	/// When it was first recorded, and its ID, which order what is at one path.
-	made: (Option<Timestamp>, EntityId),
+	/// Whether no statement recorded it, when it was first recorded, and its ID, which order
+	/// what is at one path.
+	made: (bool, Option<Timestamp>, EntityId),
 	taken: Taken,
 }
 
@@ -271,16 +273,18 @@ where
 				entities.insert(self.canonical(recorded.statement.entity)?);
 			}
 		}
+		entities.extend(self.trees.files_in.get(&folder).into_iter().flatten());
 		Ok(entities)
 	}
 
 	/// What a folder holds as `entity`, which the deletions `taken` take, if they saw it.
 	fn child(&self, entity: EntityId, kind: Kind, taken: &Taken) -> Result<Child, C::Error> {
-		let name = self
-			.state
-			.last_written(entity, &fields::NAME)?
-			.and_then(|statement| statement.value.as_name_text().map(composed))
-			.filter(|name| is_name(name));
+		let said = self.state.last_written(entity, &fields::NAME)?;
+		let name = match self.name_in_tree(entity, said.is_some()) {
+			Some(name) => Some(composed(name)),
+			None => said.and_then(|statement| statement.value.as_name_text().map(composed)),
+		};
+		let name = name.filter(|name| is_name(name));
 		let mut first = None;
 		for id in self.said(entity, &fields::TYPE)? {
 			if let Some(recorded) = self.state.storage().get(id)?
@@ -293,7 +297,8 @@ where
 			entity,
 			kind,
 			name,
-			made: (first, entity),
+			// A folder that a path in a tree names, and nothing else yet, is the newest.
+			made: (first.is_none(), first, entity),
 			taken: self.taken(entity, kind, taken)?,
 		})
 	}

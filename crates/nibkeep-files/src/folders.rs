@@ -7,10 +7,11 @@ use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, State, TypeName, Value, fields};
 use nibkeep_std::{
-	FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK,
+	FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK, TREE,
 };
 use nibkeep_time::Timestamp;
 
+use crate::trees::Trees;
 use crate::{Changes, DEEPEST, top};
 
 /// What an entity is, of what folders hold.
@@ -44,6 +45,8 @@ pub struct Folders<'a, S, C> {
 	homes: BTreeMap<EntityId, EntityId>,
 	/// The folders whose home each folder, or the top, is.
 	inside: BTreeMap<EntityId, Vec<EntityId>>,
+	/// What still is in trees.
+	pub(crate) trees: Trees,
 }
 
 /// A statement that moves an entity to a folder.
@@ -70,13 +73,22 @@ where
 			top: top(space),
 			homes: BTreeMap::new(),
 			inside: BTreeMap::new(),
+			trees: Trees::default(),
 		};
-		// Whatever once was a folder is one, so that nothing in it is left without a home.
-		for recorded in state.storage().typed(&FOLDER)? {
+		// Whatever once was a folder is one, so that nothing in it is left without a home. A
+		// tree is one too.
+		let trees = state.storage().typed(&TREE)?;
+		for recorded in state.storage().typed(&FOLDER)?.iter().chain(&trees) {
 			let folder = folders.canonical(recorded.statement.entity)?;
 			if folder != folders.top {
 				folders.homes.insert(folder, folders.top);
 			}
+		}
+		if !trees.is_empty() {
+			folders.trees = folders.read_trees(space)?;
+		}
+		for (&folder, placed) in &folders.trees.folders {
+			folders.homes.insert(folder, placed.home);
 		}
 		let mut moves = Vec::new();
 		for &folder in folders.homes.keys() {
@@ -84,6 +96,9 @@ where
 		}
 		// How many folders are in each, by then: one that holds none can be moved anywhere.
 		let mut held: BTreeMap<EntityId, usize> = BTreeMap::new();
+		for placed in folders.trees.folders.values() {
+			*held.entry(placed.home).or_default() += 1;
+		}
 		for moved in folders.in_order(moves)? {
 			let to = folders.folder_or_top(moved.to);
 			let holds = held.get(&moved.entity).copied().unwrap_or(0) > 0;
@@ -131,6 +146,9 @@ where
 		if let Some(home) = self.homes.get(&entity) {
 			return Ok(*home);
 		}
+		if let Some(placed) = self.trees.files.get(&entity) {
+			return Ok(placed.home);
+		}
 		let moves = self.moves_of(entity)?;
 		let last = self.in_order(moves)?.pop();
 		Ok(last.map_or(self.top, |last| self.folder_or_top(last.to)))
@@ -150,7 +168,7 @@ where
 	}
 
 	/// What an entity is, if folders hold such: whatever once was a folder or a secret file
-	/// stays one. What still names a tree is in that tree, and none here.
+	/// stays one. What names a tree but has no path there is in no folder.
 	///
 	/// # Errors
 	///
@@ -179,12 +197,24 @@ where
 		} else {
 			return Ok(None);
 		};
+		if self.trees.files.contains_key(&entity) {
+			return Ok(Some(kind));
+		}
 		let in_tree = self
 			.state
 			.current(entity, &IN_TREE)?
 			.iter()
 			.any(|statement| statement.value.as_reference().is_some());
 		Ok((!in_tree).then_some(kind))
+	}
+
+	/// The name that a path in a tree gives something, as [`Contents`](crate::Contents) reads
+	/// it: that of a file, whatever else was said of it, or that of a folder of which nothing
+	/// is said yet.
+	pub(crate) fn name_in_tree(&self, entity: EntityId, said: bool) -> Option<&str> {
+		let folder = || (self.trees.folders.get(&entity)).filter(|_| !said);
+		let placed = self.trees.files.get(&entity).or_else(folder)?;
+		Some(&placed.name)
 	}
 
 	/// The entity that references to `entity` lead to: the one it was merged into. The top is

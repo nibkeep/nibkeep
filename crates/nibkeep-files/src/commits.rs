@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{ChangeId, EntityId, Hash};
 use nibkeep_model::storage::{Recorded, Statements};
 use nibkeep_model::{FieldName, State, Value, fields};
-use nibkeep_std::{BUILDS_ON, PARTS, REVISION, REVISION_OF, UP_TO};
+use nibkeep_std::{BUILDS_ON, COMMITTED_IN, IN_TREE, PARTS, REVISION, REVISION_OF, TREE, UP_TO};
 use nibkeep_time::Timestamp;
 
 use crate::ChangeSet;
@@ -32,6 +32,9 @@ pub struct Commit {
 	up_to: BTreeSet<ChangeId>,
 	/// How many of its parts a person took for enough, each with the change that says so.
 	taken: Vec<(ChangeId, usize)>,
+	/// Of a commit to a tree, the earlier shape: those of its parts that are here, in order,
+	/// which name it themselves.
+	named_by: Option<Vec<ChangeId>>,
 }
 
 /// The commits of a space.
@@ -53,7 +56,17 @@ impl<'a, C: Changes> Commits<'a, C> {
 	where
 		C::Error: From<S::Error>,
 	{
-		Self::made_by(state, changes, state.storage().in_field(&REVISION_OF)?)
+		let mut values = state.storage().in_field(&REVISION_OF)?;
+		// Only a space that had trees has commits to them.
+		if !state.storage().typed(&TREE)?.is_empty() {
+			for recorded in state.storage().typed(&REVISION)? {
+				let entity = recorded.statement.entity;
+				for id in state.storage().of_field(entity, &IN_TREE)? {
+					values.extend(state.storage().get(id)?);
+				}
+			}
+		}
+		Self::made_by(state, changes, values)
 	}
 
 	/// The commits that `state` holds of these entities alone.
@@ -71,14 +84,17 @@ impl<'a, C: Changes> Commits<'a, C> {
 	{
 		let mut recorded = Vec::new();
 		for entity in entities {
-			for id in state.storage().of_field(entity, &REVISION_OF)? {
-				recorded.extend(state.storage().get(id)?);
+			for field in [&REVISION_OF, &IN_TREE] {
+				for id in state.storage().of_field(entity, field)? {
+					recorded.extend(state.storage().get(id)?);
+				}
 			}
 		}
 		Self::made_by(state, changes, recorded)
 	}
 
-	/// The commits that the changes behind these values of `std.revision-of` made.
+	/// The commits that the changes behind these values made, of `std.revision-of`, or of
+	/// `std.in-tree` for commits to trees.
 	fn made_by<S: Statements>(
 		state: &State<S>,
 		changes: &'a C,
@@ -93,14 +109,23 @@ impl<'a, C: Changes> Commits<'a, C> {
 				continue;
 			};
 			let entity = recorded.statement.entity;
+			let to_tree = recorded.statement.field == IN_TREE;
 			for change in recorded_by(state, changes, &recorded)? {
 				if made.contains_key(&change) {
 					continue;
 				}
 				let of = (of, recorded.at);
-				if let Some(commit) = read_commit(state, changes, (change, entity), of)? {
-					made.insert(change, commit);
+				let Some(mut commit) = read_commit(state, changes, (change, entity), of)? else {
+					continue;
+				};
+				if to_tree {
+					// It counts its first change too.
+					commit.parts = commit.parts.saturating_sub(1);
+					let mut parts = parts_naming(state, changes, (change, entity))?;
+					parts.truncate(commit.parts);
+					commit.named_by = Some(parts);
 				}
+				made.insert(change, commit);
 			}
 		}
 		let mut all: Vec<Commit> = made.into_values().collect();
@@ -135,6 +160,9 @@ impl<'a, C: Changes> Commits<'a, C> {
 	///
 	/// Returns an error if the log cannot be read.
 	pub fn parts(&self, commit: &Commit) -> Result<Vec<ChangeId>, C::Error> {
+		if let Some(parts) = &commit.named_by {
+			return Ok(parts.clone());
+		}
 		if commit.parts == 0 {
 			return Ok(Vec::new());
 		}
@@ -168,7 +196,7 @@ impl<'a, C: Changes> Commits<'a, C> {
 	/// Returns an error if the log cannot be read.
 	pub fn not_whole(&self) -> Result<Vec<(&Commit, usize)>, C::Error> {
 		let mut found = Vec::new();
-		for commit in &self.made {
+		for commit in self.made.iter().filter(|commit| commit.named_by.is_none()) {
 			let here = self.parts_in(commit, &|_| Ok(true))?;
 			if !Self::is_enough(commit, here.len(), &|_| Ok(true))? {
 				found.push((commit, here.len()));
@@ -212,6 +240,12 @@ impl<'a, C: Changes> Commits<'a, C> {
 			}
 			set.with.insert(change);
 			set.with.extend(self.parts(commit)?);
+			if let Some(parts) = &commit.named_by {
+				// Its state is what the last of its parts builds on.
+				let last = parts.last().copied().unwrap_or(change);
+				set.join(self.shown(BTreeSet::from([last]))?, self.changes)?;
+				continue;
+			}
 			let mut up_to = BTreeSet::new();
 			if commit.up_to.is_empty() && commit.builds_on.is_empty() {
 				up_to.insert(change);
@@ -251,6 +285,10 @@ impl<'a, C: Changes> Commits<'a, C> {
 		let mut without = BTreeSet::new();
 		for commit in &self.made {
 			if commit.parts == 0 || !holds(commit.change)? {
+				continue;
+			}
+			// A commit to a tree that lacks a part here lacks it for good, and hides nothing.
+			if (commit.named_by.as_ref()).is_some_and(|parts| parts.len() < commit.parts) {
 				continue;
 			}
 			let here = self.parts_in(commit, &holds)?;
@@ -353,7 +391,32 @@ where
 		builds_on: ids(&BUILDS_ON),
 		up_to: ids(&UP_TO),
 		taken,
+		named_by: None,
 	}))
+}
+
+/// The parts here of a commit to a tree but its first, `change`, which made it as `entity`: the
+/// changes whose statements name it, in order.
+fn parts_naming<S: Statements, C: Changes>(
+	state: &State<S>,
+	changes: &C,
+	(change, entity): (ChangeId, EntityId),
+) -> Result<Vec<ChangeId>, C::Error>
+where
+	C::Error: From<S::Error>,
+{
+	let mut parts: BTreeMap<ChangeId, Timestamp> = BTreeMap::new();
+	for recorded in state.storage().referring_in(entity, &COMMITTED_IN)? {
+		for part in recorded_by(state, changes, &recorded)? {
+			if part != change {
+				parts.entry(part).or_insert(recorded.at);
+			}
+		}
+	}
+	let mut parts: Vec<(Timestamp, ChangeId)> =
+		(parts.into_iter()).map(|(part, at)| (at, part)).collect();
+	parts.sort_unstable();
+	Ok(parts.into_iter().map(|(_, part)| part).collect())
 }
 
 /// How many parts a value says there are: none if it is no such number.
