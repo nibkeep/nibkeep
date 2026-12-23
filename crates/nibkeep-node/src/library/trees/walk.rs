@@ -56,18 +56,23 @@ pub(crate) struct Walked {
 	pub(crate) skipped: Vec<(String, String)>,
 	/// The folders that hold Git repositories, by path in the tree.
 	pub(crate) repositories: Vec<String>,
-	/// The folders it went into, by path in the tree, which [`ignored`] does not list.
-	pub(crate) folders: BTreeSet<String>,
+	/// The folders it went into, by path in the tree, each with its full path, which
+	/// [`ignored`] does not list.
+	pub(crate) folders: BTreeMap<String, PathBuf>,
 	/// The hidden folders that clones are made in, on the disk: of one that runs, or that was
 	/// stopped.
 	pub(crate) clones: Vec<PathBuf>,
+	/// The copies that NibKeep wrote or put beside their places, by path in the tree, which
+	/// only something that was cut short leaves.
+	pub(crate) aside: BTreeSet<String>,
 }
 
-/// The folders that a walk meets and does not go into, on the disk.
+/// What a walk meets and leaves out, on the disk.
 #[derive(Debug, Default)]
 struct Met {
 	repositories: Vec<PathBuf>,
 	clones: Vec<PathBuf>,
+	aside: Vec<PathBuf>,
 }
 
 /// What a walk of a tree's folder leaves out whatever `.nibignore` files say: the paths that
@@ -97,11 +102,13 @@ impl Apart {
 		let name = entry.file_name().to_string_lossy();
 		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
 		if is_reserved(&name) || is_temporary(&name) {
-			if is_folder
-				&& name.starts_with(".nib-clone-")
-				&& let Some(Ok(mut met)) = met.map(std::sync::Mutex::lock)
-			{
-				met.clones.push(entry.path().to_path_buf());
+			if let Some(Ok(mut met)) = met.map(std::sync::Mutex::lock) {
+				let path = entry.path().to_path_buf();
+				if is_folder && name.starts_with(".nib-clone-") {
+					met.clones.push(path);
+				} else if !is_folder && is_temporary(&name) {
+					met.aside.push(path);
+				}
 			}
 			return true;
 		}
@@ -185,7 +192,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
 		if kind.is_dir() {
 			if let Ok(path) = tree_path_of(relative) {
-				walked.folders.insert(path);
+				walked.folders.insert(path, entry.path().to_path_buf());
 			}
 			continue;
 		}
@@ -212,13 +219,10 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		.lock()
 		.map_or_default(|mut met| std::mem::take(&mut *met));
 	walked.clones = met.clones;
-	walked.repositories = met
-		.repositories
-		.iter()
-		.filter_map(|folder| folder.strip_prefix(root).ok())
-		.filter_map(|relative| tree_path_of(relative).ok())
-		.collect();
+	let in_tree = |met: &PathBuf| tree_path_of(met.strip_prefix(root).ok()?).ok();
+	walked.repositories = met.repositories.iter().filter_map(in_tree).collect();
 	walked.repositories.sort();
+	walked.aside = met.aside.iter().filter_map(in_tree).collect();
 	walked
 }
 
@@ -230,7 +234,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 pub(crate) fn ignored(
 	root: &Path,
 	(left_out, apart): (&BTreeSet<String>, &[PathBuf]),
-	folders: &BTreeSet<String>,
+	folders: &BTreeMap<String, PathBuf>,
 	taken: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
 	let filter = Apart::new(root, left_out, apart);
@@ -256,7 +260,7 @@ pub(crate) fn ignored(
 			else {
 				return false;
 			};
-			if entered.contains(&path) {
+			if entered.contains_key(&path) {
 				return true;
 			}
 			if let Ok(mut ignored) = filter_ignored.lock() {
@@ -295,7 +299,7 @@ pub(crate) fn is_bare(folder: &Path) -> bool {
 /// Whether a name is that of what NibKeep writes beside a copy or a clone before it puts it
 /// in place, as `.nib-tree-`, `.nib-checkout-` or `.nib-clone-` and sixteen hexadecimal
 /// digits, which a crash may leave behind.
-fn is_temporary(name: &str) -> bool {
+pub(super) fn is_temporary(name: &str) -> bool {
 	[".nib-tree-", ".nib-checkout-", ".nib-clone-"]
 		.iter()
 		.any(|start| {
@@ -396,6 +400,45 @@ fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
 	{
 		let _ = metadata;
 		None
+	}
+}
+
+/// The number that a file system knows a file, a link or a folder by, which stays with it
+/// through renames, with when it was made, as some file systems give the number of one that is
+/// gone to a new one. It tells a file that moved from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Number {
+	number: u128,
+	made: i64,
+}
+
+impl Number {
+	/// The number of what is at `on_disk`, if its file system gives a lasting one, and says
+	/// when it was made. Which disk it is on is no part of it, as disks' own numbers change.
+	pub(crate) fn of(on_disk: &Path) -> Option<Self> {
+		let metadata = fs::symlink_metadata(on_disk).ok()?;
+		let made = metadata.created().ok().and_then(nanos)?;
+		#[cfg(unix)]
+		let number = u128::from(std::os::unix::fs::MetadataExt::ino(&metadata));
+		#[cfg(windows)]
+		let number = nibkeep_drives::file_number(on_disk).ok()?;
+		Some(Self { number, made })
+	}
+
+	/// The number as the index keeps it.
+	pub(crate) fn to_bytes(self) -> Vec<u8> {
+		let mut bytes = self.number.to_be_bytes().to_vec();
+		bytes.extend(self.made.to_be_bytes());
+		bytes
+	}
+
+	/// The number that the index keeps, if it is one.
+	pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let (number, made) = bytes.split_first_chunk::<16>()?;
+		Some(Self {
+			number: u128::from_be_bytes(*number),
+			made: i64::from_be_bytes(made.try_into().ok()?),
+		})
 	}
 }
 

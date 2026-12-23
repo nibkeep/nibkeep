@@ -877,7 +877,11 @@ fn update_command<E: Environment>(
 	let (tree, _) = tree_here(library, environment)?;
 	secrets_if_asked(library, tree.id, (environment, timings))?;
 	let space = library.default_space();
-	let mut updated = library.update_tree(space, tree.id, partial)?;
+	if partial {
+		let now = environment.now();
+		library.take_commits_in_part(space, tree.id, now, environment.rng())?;
+	}
+	let mut updated = library.update_tree(space, tree.id)?;
 	if !updated.held.is_empty() && !json {
 		let question = format!(
 			"Changes from other devices that could expose secrets: {}. Write them? [y/N] ",
@@ -887,7 +891,7 @@ fn update_command<E: Environment>(
 			.ask(&question)?
 			.is_some_and(|answer| matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"));
 		if agreed {
-			let then = library.update_tree_agreeing(space, tree.id, partial)?;
+			let then = library.update_tree_agreeing(space, tree.id)?;
 			merge_updates(&mut updated, then);
 		}
 	}
@@ -1456,8 +1460,6 @@ fn conflicts_text(conflicts: &[TreeConflict], output: &mut dyn Write) -> Result<
 const fn clash_name(clash: TreeClash) -> &'static str {
 	match clash {
 		TreeClash::Content => "content",
-		TreeClash::Deletion => "deleted on one side",
-		TreeClash::Path => "moved apart",
 		TreeClash::Files => "added apart",
 		TreeClash::Revert => "reverted",
 	}
@@ -1849,13 +1851,6 @@ fn secret_text(committed: &Committed, output: &mut dyn Write) -> Result<(), CliE
 			shown(path)
 		)?;
 	}
-	for path in &committed.behind {
-		writeln!(
-			output,
-			"behind    {}: not deleted, as another device changed it meanwhile; nib pull brings that change",
-			shown(path)
-		)?;
-	}
 	Ok(())
 }
 
@@ -1990,7 +1985,6 @@ fn committed_output(
 				"repositories": changes_json(&committed.repositories),
 				"secret": committed.secret,
 				"left": committed.left,
-				"behind": committed.behind,
 				"unprotected": committed.unprotected,
 				"made_secret": committed
 					.made_secret

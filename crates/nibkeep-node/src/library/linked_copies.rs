@@ -230,8 +230,8 @@ impl Library {
 		Ok(alike)
 	}
 
-	/// The likeness of a file: none if it is gone, a tree's, or lacks a time taken or a
-	/// thumbnail with a picture hash.
+	/// The likeness of a file: none if it is gone, in a folder kept by commits, or lacks a time
+	/// taken or a thumbnail with a picture hash.
 	fn likeness(&self, space: SpaceId, file: EntityId) -> Result<Option<Likeness>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
@@ -239,6 +239,7 @@ impl Library {
 		if gone(state, file)?
 			|| !state.types(file)?.contains(&FILE)
 			|| !state.current(file, &IN_TREE)?.is_empty()
+			|| self.kept_by_commits(space)?.holds(file)?
 		{
 			return Ok(None);
 		}

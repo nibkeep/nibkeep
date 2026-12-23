@@ -606,8 +606,7 @@ fn status_and_commit_show_and_record_what_changed() {
 		"edited    notes.md\n"
 	);
 	let committed = test.json(&["commit"]);
-	// The commit's revision, then the part that records the file.
-	assert_eq!(committed["parts"], 2);
+	assert_eq!(committed["parts"], 1);
 	assert!(committed["revision"].is_string());
 	assert_eq!(committed["changes"][0]["path"], "notes.md");
 	assert_eq!(
@@ -870,15 +869,13 @@ fn files_outside_trees_leave_trees_alone() {
 		named.0
 	);
 	assert!(matches!(named.1, Err(CliError::FilesFailed(1))));
-	assert!(matches!(
-		test.nib(&[
-			"file",
-			"checkout",
-			"plan.md",
-			here.join("out.md").to_str().expect("UTF-8")
-		]),
-		Err(CliError::Node(NodeError::TreeFile(_)))
-	));
+	// A copy of one of them elsewhere is a checkout as any other, which no commit takes in.
+	let copy = here.join("out.md");
+	let copy = copy.to_str().expect("UTF-8");
+	test.nib(&["file", "checkout", "plan.md", copy])
+		.expect("checks it out");
+	let status = test.json(&["status"]);
+	assert_eq!(status["changes"], serde_json::json!([]));
 }
 
 /// A library whose folder is a tree, with a second commit that edits notes.md; the
@@ -1335,7 +1332,7 @@ fn pull_without_syncing_brings_the_copy_to_the_tree_as_it_is() {
 		"The copy here has the tree as it is\n"
 	);
 	// Elsewhere, as with nib edit on another device, a file moves.
-	test.nib(&["edit", "plan.md", "std.tree-path=docs/later.md"])
+	test.nib(&["edit", "plan.md", "org.nibkeep.name=later.md"])
 		.expect("moves it in the tree");
 	let updated = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert_eq!(updated, "moved     docs/later.md, from docs/plan.md\n");
@@ -1350,7 +1347,7 @@ fn pull_without_syncing_brings_the_copy_to_the_tree_as_it_is() {
 fn pull_syncs_then_updates_and_push_syncs() {
 	let mut test = with_tree("tree pull");
 	let here = test.here.clone();
-	test.nib(&["edit", "plan.md", "std.tree-path=docs/later.md"])
+	test.nib(&["edit", "plan.md", "org.nibkeep.name=later.md"])
 		.expect("moves it in the tree");
 	// A library on one device has nothing to sync with, which pull says once it updated.
 	let (pulled, result) = test.nib_printing(&["pull", "--wait", "0"]);
@@ -1609,7 +1606,7 @@ fn status_and_diff_tell_that_the_tree_s_only_repository_is_gone() {
 fn as_never_cloned(test: &Test) {
 	fs::remove_dir_all(test.here.join("proj")).expect("deletes");
 	for replica in fs::read_dir(test.here.join(".nib/replicas")).expect("lists") {
-		let index = replica.expect("reads").path().join("trees.sqlite");
+		let index = replica.expect("reads").path().join("places.sqlite");
 		if index.exists() {
 			fs::remove_file(index).expect("loses the index");
 		}
@@ -1942,21 +1939,18 @@ fn update_asks_before_it_moves_a_secret_file_where_another_device_moved_it() {
 	write(&here, ".env", "TOKEN=s3ntinel\n");
 	test.passphrases = ["secrets passphrase", "secrets passphrase"].into();
 	test.nib(&["init", "--yes"]).expect("starts");
-	test.nib(&["edit", ".env", "std.tree-path=public/env.txt"])
-		.expect("moves it, as another device may");
+	test.nib(&["edit", ".env", "org.nibkeep.name=env.txt"])
+		.expect("renames it, as another device may");
 	let held = test.nib(&["pull", "--no-sync"]).expect("updates");
-	assert!(held.contains("held      .env -> public/env.txt"), "{held}");
+	assert!(held.contains("held      .env -> env.txt"), "{held}");
 	assert!(here.join(".env").exists());
 	// At a terminal, it asks for the secrets, and whether to write the move.
 	test.answers = Some(["y"].into());
 	test.passphrases = ["secrets passphrase"].into();
 	let moved = test.nib(&["pull", "--no-sync"]).expect("updates");
 	assert_eq!(test.questions.len(), 1, "{:?}", test.questions);
-	assert!(
-		moved.contains("moved     public/env.txt, from .env"),
-		"{moved}"
-	);
-	assert!(here.join("public/env.txt").exists());
+	assert!(moved.contains("moved     env.txt, from .env"), "{moved}");
+	assert!(here.join("env.txt").exists());
 }
 
 #[test]

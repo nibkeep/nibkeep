@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::common::{library, now, sync_in_memory};
+use crate::common::{library, make_folder, now, placed, placing, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
@@ -609,9 +609,7 @@ fn a_clone_does_not_go_through_a_link_put_in_place_of_a_folder_around_it() {
 	let cloned = described("tools/proj", &[ORIGIN], 'a');
 	two.one.commit_with(std::slice::from_ref(&cloned));
 	two.sync();
-	two.desk
-		.update_tree(personal, tree, false)
-		.expect("updates");
+	two.desk.update_tree(personal, tree).expect("updates");
 	let proj = two.proj_to_clone();
 	let place = two
 		.desk
@@ -724,7 +722,7 @@ fn forget_index(one: One) -> One {
 		rng,
 	} = one;
 	let replica = library.close();
-	fs::remove_file(replica.directory().join("trees.sqlite")).expect("loses the index");
+	fs::remove_file(replica.directory().join("places.sqlite")).expect("loses the index");
 	let library = replica.open().expect("opens");
 	One {
 		library,
@@ -751,13 +749,14 @@ fn an_address_that_an_ai_agent_s_replica_recorded_is_never_cloned() {
 	let mut agent = joined.expect("the agent joined").library;
 	let personal = agent.personal_space();
 	// The agent's replica adds a repository to the tree.
+	let [home, name] = placed(one.tree, "helper");
 	agent
 		.create_entity(
 			personal,
 			&[nibkeep_std::GIT_REPOSITORY],
 			vec![
-				(nibkeep_std::IN_TREE, Value::Reference(one.tree)),
-				(nibkeep_std::TREE_PATH, Value::Text("helper".to_owned())),
+				home,
+				name,
 				(
 					nibkeep_std::GIT_REMOTE,
 					Value::Text("origin https://example.com/helper.git".to_owned()),
@@ -818,13 +817,27 @@ fn a_clone_is_never_made_through_a_link_nor_into_git_s_folders() {
 	let mut one = One::new("tree git clone place", &[ORIGIN]);
 	let personal = one.library.personal_space();
 	// What another replica might record: a path into `.git`, or out of the tree.
-	for path in [".git/hooks", "a/.GIT/x", "../outside"] {
+	let git = make_folder(
+		&mut one.library,
+		(one.tree, ".git"),
+		now() + 4_000,
+		&mut one.rng,
+	);
+	let a = make_folder(
+		&mut one.library,
+		(one.tree, "a"),
+		now() + 4_000,
+		&mut one.rng,
+	);
+	let in_a = make_folder(&mut one.library, (a, ".GIT"), now() + 4_000, &mut one.rng);
+	for (folder, name) in [(git, "hooks"), (in_a, "x"), (one.tree, "../outside")] {
+		let [home, name] = placed(folder, name);
 		let created = one.library.create_entity(
 			personal,
 			&[nibkeep_std::GIT_REPOSITORY],
 			vec![
-				(nibkeep_std::IN_TREE, Value::Reference(one.tree)),
-				(nibkeep_std::TREE_PATH, Value::Text(path.to_owned())),
+				home,
+				name,
 				(
 					nibkeep_std::GIT_REMOTE,
 					Value::Text("origin https://example.com/x.git".to_owned()),
@@ -834,43 +847,26 @@ fn a_clone_is_never_made_through_a_link_nor_into_git_s_folders() {
 			&mut one.rng,
 		);
 		created.expect("records");
-		let listed = one
-			.library
-			.repositories_to_clone(personal, one.tree)
-			.expect("lists");
-		let to = listed
-			.iter()
-			.find(|repository| repository.path == path)
-			.expect("listed");
-		assert!(
-			one.library.prepare_clone(personal, one.tree, to).is_err(),
-			"{path}"
-		);
 	}
 	let to_clone = one
 		.library
 		.repositories_to_clone(personal, one.tree)
 		.expect("lists");
-	assert!(
-		to_clone
-			.iter()
-			.all(|repository| repository.refused.is_some()),
-		"{to_clone:?}"
-	);
+	nibkeep_testkit::assert_empty!(to_clone);
 	// Through a link to another folder.
 	#[cfg(unix)]
 	{
 		let elsewhere = folder("tree git clone place, elsewhere");
 		std::os::unix::fs::symlink(&elsewhere, one.root.join("linked")).expect("links");
+		let linked = (one.tree, "linked");
+		let linked = make_folder(&mut one.library, linked, now() + 5_000, &mut one.rng);
+		let [home, name] = placed(linked, "proj");
 		let created = one.library.create_entity(
 			personal,
 			&[nibkeep_std::GIT_REPOSITORY],
 			vec![
-				(nibkeep_std::IN_TREE, Value::Reference(one.tree)),
-				(
-					nibkeep_std::TREE_PATH,
-					Value::Text("linked/proj".to_owned()),
-				),
+				home,
+				name,
 				(
 					nibkeep_std::GIT_REMOTE,
 					Value::Text("origin https://example.com/x.git".to_owned()),
@@ -909,9 +905,7 @@ fn a_repository_added_elsewhere_is_listed_after_an_update_and_one_deleted_elsewh
 		'e',
 	)]);
 	two.sync();
-	two.desk
-		.update_tree(personal, tree, false)
-		.expect("updates");
+	two.desk.update_tree(personal, tree).expect("updates");
 	let to_clone = two
 		.desk
 		.repositories_to_clone(personal, tree)
@@ -1021,39 +1015,7 @@ fn a_clone_comes_from_a_remote_it_may_take_and_never_goes_inside_another_reposit
 	odd.upstream = Some("backup".to_owned());
 	one.commit_with(&[odd]);
 	let personal = one.library.personal_space();
-	// Another repository, recorded inside proj.
-	one.library
-		.create_entity(
-			personal,
-			&[nibkeep_std::GIT_REPOSITORY],
-			vec![
-				(nibkeep_std::IN_TREE, Value::Reference(one.tree)),
-				(
-					nibkeep_std::TREE_PATH,
-					Value::Text("proj/vendor/x".to_owned()),
-				),
-				(
-					nibkeep_std::GIT_REMOTE,
-					Value::Text("origin https://example.com/x.git".to_owned()),
-				),
-			],
-			now() + 9_000,
-			&mut one.rng,
-		)
-		.expect("records");
 	let mut one = forget_index(one);
-	let to_clone = one
-		.library
-		.repositories_to_clone(personal, one.tree)
-		.expect("lists");
-	let inside = to_clone
-		.iter()
-		.find(|repository| repository.path == "proj/vendor/x")
-		.expect("listed");
-	assert_eq!(
-		inside.refused.as_deref(),
-		Some("it is inside another Git repository")
-	);
 	fs::remove_dir_all(one.root.join("proj")).expect("deletes");
 	let to_clone = one
 		.library
@@ -1068,6 +1030,55 @@ fn a_clone_comes_from_a_remote_it_may_take_and_never_goes_inside_another_reposit
 		("origin", None)
 	);
 	let _ = one.tick();
+}
+
+#[test]
+fn a_repository_recorded_inside_another_one_s_folder_is_never_cloned_there() {
+	let mut one = One::new("tree git nested", &[ORIGIN]);
+	let personal = one.library.personal_space();
+	// Another replica records a repository inside a folder where proj is.
+	let proj = make_folder(
+		&mut one.library,
+		(one.tree, "proj"),
+		now() + 8_000,
+		&mut one.rng,
+	);
+	let vendor = make_folder(
+		&mut one.library,
+		(proj, "vendor"),
+		now() + 8_000,
+		&mut one.rng,
+	);
+	let [home, name] = placed(vendor, "x");
+	one.library
+		.create_entity(
+			personal,
+			&[nibkeep_std::GIT_REPOSITORY],
+			vec![
+				home,
+				name,
+				(
+					nibkeep_std::GIT_REMOTE,
+					Value::Text("origin https://example.com/x.git".to_owned()),
+				),
+			],
+			now() + 9_000,
+			&mut one.rng,
+		)
+		.expect("records");
+	let one = forget_index(one);
+	let to_clone = one
+		.library
+		.repositories_to_clone(personal, one.tree)
+		.expect("lists");
+	let inside = to_clone
+		.iter()
+		.find(|repository| repository.path == "proj/vendor/x")
+		.expect("listed");
+	assert_eq!(
+		inside.refused.as_deref(),
+		Some("it is inside another Git repository")
+	);
 }
 
 #[test]
@@ -1197,27 +1208,26 @@ fn nothing_is_written_into_a_git_repository_s_folder() {
 	let personal = two.desk.personal_space();
 	let tree = two.one.tree;
 	two.clone_proj(&described("proj", &[ORIGIN], 'a'));
-	// Another replica records a file inside proj.
+	// Another replica records a file inside a folder where proj is.
+	let laptop = &mut two.one;
+	let proj = make_folder(
+		&mut laptop.library,
+		(tree, "proj"),
+		now() + 84_000,
+		&mut laptop.rng,
+	);
 	two.one
 		.library
 		.create_entity(
 			personal,
 			&[nibkeep_std::FILE],
-			vec![
-				(nibkeep_std::IN_TREE, Value::Reference(tree)),
-				(
-					nibkeep_std::TREE_PATH,
-					Value::Text("proj/.envrc".to_owned()),
-				),
-			],
+			placed(proj, ".envrc").into(),
 			now() + 85_000,
 			&mut two.one.rng,
 		)
 		.expect("records");
 	two.sync();
-	two.desk
-		.update_tree(personal, tree, false)
-		.expect("updates");
+	two.desk.update_tree(personal, tree).expect("updates");
 	assert!(!two.on_desk.join("proj/.envrc").exists());
 }
 
@@ -1238,7 +1248,7 @@ fn a_commit_cut_short_records_no_repository() {
 			personal,
 			one.tree,
 			&Commit::new(None)
-				.cut_after(2)
+				.cut_after(1)
 				.with_repositories(&repositories),
 			at,
 			&mut one.rng,
@@ -1256,18 +1266,14 @@ fn files_of_the_tree_in_a_folder_that_became_a_repository_are_left_to_git() {
 	two.sync();
 	let personal = two.desk.personal_space();
 	let tree = two.one.tree;
-	two.desk
-		.update_tree(personal, tree, false)
-		.expect("updates");
+	two.desk.update_tree(personal, tree).expect("updates");
 	// The person makes notes a repository on the desk; the laptop edits and deletes.
 	fs::create_dir(two.on_desk.join("notes/.git")).expect("makes a repository");
 	write(&two.one.root, "notes/todo.md", b"todo, edited\n");
 	fs::remove_file(two.one.root.join("notes/old.md")).expect("deletes");
 	two.one.commit_with(&[]);
 	two.sync();
-	two.desk
-		.update_tree(personal, tree, false)
-		.expect("updates");
+	two.desk.update_tree(personal, tree).expect("updates");
 	assert_eq!(
 		fs::read_to_string(two.on_desk.join("notes/todo.md")).expect("reads"),
 		"todo\n"
@@ -1873,24 +1879,27 @@ fn what_another_replica_records_of_a_repository_forges_no_line_and_no_path() {
 	assert!(!patch.contains("\nremote origin forged"), "{patch}");
 	assert!(!patch.contains("\n remote origin forged"), "{patch}");
 	assert!(!patch.contains('\u{1b}'), "{patch}");
-	// A path out of the tree is shown nowhere, as none is written there.
-	let mut edit = |field, value: &str| {
-		one.at += 1_000;
-		one.library
-			.edit_entity(
-				personal,
-				entity,
-				vec![Edit::Set(field, vec![Value::Text(value.to_owned())])],
-				&common::today(),
-				one.at,
-				&mut one.rng,
-			)
-			.expect("edits");
-	};
-	edit(nibkeep_std::TREE_PATH, "../elsewhere");
+	// At a path out of the folder it is nowhere, and no such path is shown.
+	one.at += 1_000;
+	one.library
+		.edit_entity(
+			personal,
+			entity,
+			placing(one.tree, "../elsewhere"),
+			&common::today(),
+			one.at,
+			&mut one.rng,
+		)
+		.expect("edits");
 	let log = one
 		.library
 		.tree_log(personal, one.tree, None)
 		.expect("reads");
-	nibkeep_testkit::assert_empty!(log[0].repositories.clone());
+	assert_eq!(
+		log[0].repositories,
+		[TreeChange {
+			path: "proj".to_owned(),
+			change: Change::Deleted
+		}]
+	);
 }

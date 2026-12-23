@@ -4,284 +4,11 @@
 //!
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
-use crate::common;
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-use crate::common::{library, now, sync_in_memory};
-use nibkeep_base::EntityId;
+use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
 use nibkeep_node::{
-	Change, Commit, Committed, Library, NodeError, PairingCode, Resolution, StageHolds, TreeChange,
-	TreeClash, TreePoint, TreeStages, TreeStatus, Unlocker, Updated, resolved_path,
+	Change, Commit, NodeError, Resolution, StageHolds, TreeChange, TreeClash, TreePoint, Updated,
 };
-use nibkeep_testkit::{TestRng, assert_empty};
-use std::cell::RefCell;
-
-const LAPTOP: usize = 0;
-const DESK: usize = 1;
-const THIRD: usize = 2;
-
-fn folder(name: &str) -> PathBuf {
-	let made = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
-	resolved_path(&made).expect("resolves")
-}
-
-fn new_folder(name: &str) -> PathBuf {
-	let made = folder(name);
-	fs::remove_dir(&made).expect("removes");
-	made
-}
-
-/// Devices with copies of one tree: the laptop, which started it, and those that joined the
-/// library and cloned it.
-struct Devices {
-	name: String,
-	libraries: Vec<Library>,
-	directories: Vec<PathBuf>,
-	roots: Vec<PathBuf>,
-	tree: EntityId,
-	at: u64,
-	rng: TestRng,
-}
-
-impl Devices {
-	fn new(name: &str, count: usize, files: &[(&str, &[u8])]) -> Self {
-		let name = format!("tree conflicts, {name}");
-		let mut rng = TestRng::new(&name);
-		let (directory, mut laptop) = library(&format!("{name}, laptop"), &mut rng);
-		let root = folder(&format!("{name}, on laptop"));
-		for (path, content) in files {
-			write_at(&root, path, content);
-		}
-		let personal = laptop.personal_space();
-		let tree = laptop
-			.start_tree(personal, &root, Some("Start"), now() + 1_000, &mut rng)
-			.expect("starts")
-			.tree;
-		let mut devices = Self {
-			name,
-			libraries: vec![laptop],
-			directories: vec![directory],
-			roots: vec![root],
-			tree,
-			at: now() + 80_000,
-			rng,
-		};
-		for number in 1..count {
-			devices.join(["laptop", "desk", "third", "fourth"][number]);
-		}
-		devices
-	}
-
-	/// A device that joins the library and clones the tree.
-	fn join(&mut self, device: &str) -> usize {
-		let directory = new_folder(&format!("{}, {device}", self.name));
-		let code = PairingCode::generate(&mut self.rng);
-		let (paired, joined) = common::pair_named(
-			&mut self.libraries[LAPTOP],
-			&directory,
-			device,
-			(&code, &code),
-			&mut self.rng,
-		);
-		paired.expect("the laptop paired");
-		let mut library = joined.expect("the device joined").library;
-		let root = new_folder(&format!("{}, on {device}", self.name));
-		let at = self.tick();
-		let personal = library.personal_space();
-		library
-			.write_tree(
-				personal,
-				self.tree,
-				&root,
-				TreePoint::Now,
-				at,
-				&mut self.rng,
-			)
-			.expect("clones");
-		self.libraries.push(library);
-		self.directories.push(directory);
-		self.roots.push(root);
-		self.libraries.len() - 1
-	}
-
-	fn tick(&mut self) -> u64 {
-		self.at += 1_000;
-		self.at
-	}
-
-	fn write(&self, device: usize, path: &str, content: &[u8]) {
-		write_at(&self.roots[device], path, content);
-	}
-
-	fn read(&self, device: usize, path: &str) -> String {
-		fs::read_to_string(self.roots[device].join(path)).expect("reads")
-	}
-
-	fn holds(&self, device: usize, path: &str) -> bool {
-		self.roots[device].join(path).exists()
-	}
-
-	fn delete(&self, device: usize, path: &str) {
-		fs::remove_file(self.roots[device].join(path)).expect("deletes");
-	}
-
-	fn rename(&self, device: usize, from: &str, to: &str) {
-		let to = self.roots[device].join(to);
-		fs::create_dir_all(to.parent().expect("a folder")).expect("makes folders");
-		fs::rename(self.roots[device].join(from), to).expect("moves");
-	}
-
-	/// The names of the files in a device's folder.
-	fn files(&self, device: usize) -> Vec<String> {
-		let mut names: Vec<String> = fs::read_dir(&self.roots[device])
-			.expect("lists")
-			.map(|entry| {
-				entry
-					.expect("an entry")
-					.file_name()
-					.to_string_lossy()
-					.into_owned()
-			})
-			.collect();
-		names.sort();
-		names
-	}
-
-	fn try_commit(&mut self, device: usize, commit: &Commit<'_>) -> Result<Committed, NodeError> {
-		let at = self.tick();
-		let library = &mut self.libraries[device];
-		let personal = library.personal_space();
-		library.commit_tree(personal, self.tree, commit, at, &mut self.rng)
-	}
-
-	fn commit(&mut self, device: usize) -> Committed {
-		self.try_commit(device, &Commit::new(None))
-			.expect("commits")
-	}
-
-	/// Writes a file and commits it.
-	fn edit(&mut self, device: usize, path: &str, content: &[u8]) {
-		self.write(device, path, content);
-		self.commit(device);
-	}
-
-	fn sync(&mut self, one: usize, other: usize) {
-		let at = self.tick();
-		let (first, last) = (one.min(other), one.max(other));
-		let (head, tail) = self.libraries.split_at_mut(last);
-		let (a, b) = sync_in_memory(&mut head[first], &mut tail[0], at, (first + 1, last + 1));
-		a.expect("the first synced");
-		b.expect("the second synced");
-	}
-
-	/// Syncs every device with every other, until each has what all have.
-	fn sync_all(&mut self) {
-		for _ in 0..2 {
-			for one in 0..self.libraries.len() {
-				for other in one + 1..self.libraries.len() {
-					self.sync(one, other);
-				}
-			}
-		}
-	}
-
-	fn update(&self, device: usize) -> Updated {
-		let library = &self.libraries[device];
-		library
-			.update_tree(library.personal_space(), self.tree, false)
-			.expect("updates")
-	}
-
-	fn status(&self, device: usize) -> TreeStatus {
-		let library = &self.libraries[device];
-		library
-			.tree_status(library.personal_space(), self.tree)
-			.expect("status")
-	}
-
-	/// Asserts that a device's copy has nothing to commit, to pull or to settle.
-	fn assert_clean(&self, device: usize) {
-		let status = self.status(device);
-		assert_empty!(status.changes);
-		assert_empty!(status.behind);
-		assert_empty!(status.conflicts);
-	}
-
-	/// The paths of a device's conflicts, each with what clashes, and whether it is settled.
-	/// The conflicts of the library as a whole, as a device lists them: each tree's file's
-	/// name, with the field that clashes.
-	fn listed(&self, device: usize) -> Vec<(String, String)> {
-		let library = &self.libraries[device];
-		let personal = library.personal_space();
-		library
-			.conflicts(personal, common::this_day())
-			.expect("lists")
-			.into_iter()
-			.map(|conflict| {
-				assert!(conflict.clash);
-				let name = library
-					.name(personal, conflict.entity)
-					.expect("reads")
-					.unwrap_or_default();
-				(name, conflict.field.to_string())
-			})
-			.collect()
-	}
-
-	fn conflicts(&self, device: usize) -> Vec<(String, Vec<TreeClash>, bool)> {
-		self.status(device)
-			.conflicts
-			.into_iter()
-			.map(|conflict| (conflict.path, conflict.clashes, conflict.settled))
-			.collect()
-	}
-
-	fn resolve(
-		&self,
-		device: usize,
-		path: &str,
-		how: Resolution<'_>,
-	) -> Result<Vec<String>, NodeError> {
-		let library = &self.libraries[device];
-		library
-			.resolve_in_tree(library.personal_space(), self.tree, path, how)
-			.map(|resolved| resolved.settled)
-	}
-
-	fn stages(&self, device: usize, path: &str) -> TreeStages {
-		let library = &self.libraries[device];
-		library
-			.tree_stages(library.personal_space(), self.tree, path)
-			.expect("reads")
-			.expect("a conflict")
-	}
-
-	/// The paths of the tree, as a device has it.
-	fn tree_paths(&self, device: usize) -> Vec<String> {
-		let library = &self.libraries[device];
-		library
-			.tree_entries(library.personal_space(), self.tree)
-			.expect("lists")
-			.into_iter()
-			.map(|entry| entry.path)
-			.collect()
-	}
-}
-
-/// Writes a file and makes it look written an hour ago.
-fn write_at(root: &Path, path: &str, content: &[u8]) {
-	let path = root.join(path);
-	fs::create_dir_all(path.parent().expect("a folder")).expect("makes folders");
-	fs::write(&path, content).expect("writes");
-	fs::File::options()
-		.write(true)
-		.open(&path)
-		.and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3_600)))
-		.expect("ages");
-}
+use nibkeep_testkit::assert_empty;
 
 fn one(path: &str, clash: TreeClash, settled: bool) -> Vec<(String, Vec<TreeClash>, bool)> {
 	vec![(path.to_owned(), vec![clash], settled)]
@@ -424,7 +151,8 @@ fn an_index_that_was_lost_finds_a_copy_of_a_merge_unchanged() {
 		b"one\n\ntwo\n\nthree, the desk's\n",
 	);
 	devices.update(DESK);
-	fs::remove_file(devices.libraries[DESK].directory().join("trees.sqlite")).expect("loses it");
+	std::fs::remove_file(devices.libraries[DESK].directory().join("places.sqlite"))
+		.expect("loses it");
 	devices.assert_clean(DESK);
 }
 
@@ -696,7 +424,7 @@ fn a_commit_names_the_versions_its_copy_builds_on() {
 	devices.write(LAPTOP, "notes.md", b"one, the laptop's\n\ntwo\n\nthree\n");
 	devices.write(LAPTOP, "z.txt", b"z\n");
 	devices
-		.try_commit(LAPTOP, &Commit::new(None).cut_after(3))
+		.try_commit(LAPTOP, &Commit::new(None).cut_after(2))
 		.expect("commits in part");
 	devices.sync_all();
 	devices.write(DESK, "notes.md", b"one\n\ntwo\n\nthree, the desk's\n");
@@ -761,46 +489,25 @@ fn a_move_not_committed_and_an_edit_from_elsewhere_both_count() {
 }
 
 #[test]
-fn two_moves_of_one_file_to_different_paths_clash() {
+fn of_two_moves_of_one_file_to_different_paths_the_last_counts() {
 	let mut devices = Devices::new("two moves", 2, &[("notes.md", THREE)]);
 	devices.rename(LAPTOP, "notes.md", "laptop.md");
 	devices.commit(LAPTOP);
 	devices.rename(DESK, "notes.md", "desk.md");
 	devices.commit(DESK);
-	devices.sync_all();
-	for (device, path) in [(LAPTOP, "laptop.md"), (DESK, "desk.md")] {
-		assert_eq!(devices.update(device).conflicts, [path]);
-		assert_eq!(devices.files(device), [path]);
-		assert_eq!(devices.conflicts(device), one(path, TreeClash::Path, false));
-		let listed = devices.listed(device);
-		assert_eq!(listed.len(), 1);
-		assert_eq!(listed[0].1, "std.tree-path");
-	}
-	let stages = devices.stages(DESK, "desk.md");
-	let path = |stage: Option<nibkeep_node::TreeStage>| stage.expect("a stage").path;
-	assert_eq!(path(stages.base), "notes.md");
-	assert_eq!(path(stages.ours), "desk.md");
-	assert_eq!(path(stages.theirs), "laptop.md");
 	devices.write(DESK, "desk.md", b"edited\n");
-	let refused = devices.try_commit(DESK, &Commit::new(None));
-	assert!(
-		matches!(refused, Err(NodeError::TreeUnsettled(_))),
-		"{refused:?}"
-	);
-	assert_eq!(
-		devices
-			.resolve(DESK, "desk.md", Resolution::Theirs)
-			.expect("settles"),
-		["laptop.md"]
-	);
-	assert_eq!(devices.files(DESK), ["laptop.md"]);
-	assert_eq!(devices.read(DESK, "laptop.md"), "edited\n");
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		assert_empty!(devices.update(device).conflicts);
+		assert_eq!(devices.files(device), ["desk.md"]);
+		assert_empty!(devices.listed(device));
+	}
+	assert_eq!(devices.read(DESK, "desk.md"), "edited\n");
 	devices.commit(DESK);
 	devices.assert_clean(DESK);
 	devices.sync_all();
 	devices.update(LAPTOP);
-	assert_eq!(devices.files(LAPTOP), ["laptop.md"]);
-	assert_eq!(devices.read(LAPTOP, "laptop.md"), "edited\n");
+	assert_eq!(devices.read(LAPTOP, "desk.md"), "edited\n");
 	devices.assert_clean(LAPTOP);
 }
 
@@ -819,185 +526,106 @@ fn two_moves_of_one_file_to_one_path_do_not_clash() {
 }
 
 #[test]
-fn an_edit_and_a_deletion_clash_and_each_copy_keeps_its_version() {
+fn a_file_edited_on_one_device_and_deleted_on_another_stays_with_the_edit() {
 	let mut devices = Devices::new("edit and deletion", 3, &[("notes.md", THREE), ("b", b"b")]);
 	devices.edit(LAPTOP, "notes.md", b"one, the laptop's\n\ntwo\n\nthree\n");
 	devices.delete(DESK, "notes.md");
 	devices.commit(DESK);
 	devices.sync_all();
 	for device in [LAPTOP, DESK, THIRD] {
-		assert_eq!(devices.update(device).conflicts, ["notes.md"]);
+		let updated = devices.update(device);
+		assert_empty!(updated.conflicts);
+		assert_empty!(updated.deleted);
 		assert_eq!(
-			devices.conflicts(device),
-			one("notes.md", TreeClash::Deletion, false)
+			devices.read(device, "notes.md"),
+			"one, the laptop's\n\ntwo\n\nthree\n"
 		);
-		assert_eq!(
-			devices.listed(device),
-			[("notes.md".to_owned(), "std.content".to_owned())]
-		);
-		// The copy that deleted it keeps it deleted; the third moves on to the edit.
-		assert_eq!(devices.holds(device, "notes.md"), device != DESK);
-		assert_empty!(devices.status(device).behind);
+		devices.assert_clean(device);
+		assert_empty!(devices.listed(device));
 	}
-	assert_eq!(
-		devices.read(THIRD, "notes.md"),
-		"one, the laptop's\n\ntwo\n\nthree\n"
+	// Deleted once more, with the edit seen, it goes everywhere.
+	devices.delete(DESK, "notes.md");
+	devices.commit(DESK);
+	devices.sync_all();
+	for device in [LAPTOP, DESK, THIRD] {
+		devices.update(device);
+		assert!(!devices.holds(device, "notes.md"));
+		assert_eq!(devices.tree_paths(device), ["b"]);
+		devices.assert_clean(device);
+	}
+}
+
+#[test]
+fn a_file_deleted_and_not_committed_comes_back_with_an_edit_from_elsewhere() {
+	let mut devices = Devices::new(
+		"deletion not committed",
+		2,
+		&[("notes.md", THREE), ("other.md", b"other\n"), ("b", b"b")],
 	);
-	assert!(devices.stages(DESK, "notes.md").ours.is_none());
-	assert!(devices.stages(LAPTOP, "notes.md").theirs.is_none());
-	// The desk takes the edit after all.
-	devices
-		.resolve(DESK, "notes.md", Resolution::Theirs)
-		.expect("settles");
+	devices.edit(LAPTOP, "notes.md", b"one, the laptop's\n\ntwo\n\nthree\n");
+	devices.sync_all();
+	devices.delete(DESK, "notes.md");
+	devices.delete(DESK, "other.md");
+	let refused = devices.try_commit(DESK, &Commit::new(None));
+	assert!(
+		matches!(&refused, Err(NodeError::TreeStale(paths)) if paths == &["notes.md"]),
+		"{refused:?}"
+	);
+	let updated = devices.update(DESK);
+	assert_empty!(updated.conflicts);
+	assert_eq!(updated.written, ["notes.md"]);
 	assert_eq!(
 		devices.read(DESK, "notes.md"),
 		"one, the laptop's\n\ntwo\n\nthree\n"
 	);
-	assert!(devices.commit(DESK).revision.is_some());
-	devices.sync_all();
-	for device in [LAPTOP, DESK, THIRD] {
-		assert_empty!(devices.update(device).conflicts);
-		assert!(devices.holds(device, "notes.md"));
-		devices.assert_clean(device);
-		assert_empty!(devices.listed(device));
-	}
-}
-
-#[test]
-fn a_deletion_chosen_over_an_edit_goes_everywhere() {
-	let mut devices = Devices::new("deletion chosen", 2, &[("notes.md", THREE), ("b", b"b")]);
-	devices.edit(LAPTOP, "notes.md", b"one, the laptop's\n\ntwo\n\nthree\n");
-	devices.delete(DESK, "notes.md");
-	devices.commit(DESK);
-	devices.sync_all();
-	devices.update(DESK);
-	devices
-		.resolve(DESK, "notes.md", Resolution::Mine)
-		.expect("settles");
+	// The deletion of what nobody edited stays, to commit.
+	assert!(!devices.holds(DESK, "other.md"));
 	assert_eq!(
 		devices.status(DESK).changes,
-		[change("notes.md", Change::Deleted)]
+		[change("other.md", Change::Deleted)]
 	);
-	assert!(devices.commit(DESK).revision.is_some());
-	devices.assert_clean(DESK);
-	devices.update(LAPTOP);
-	devices.sync_all();
-	devices.update(LAPTOP);
-	assert!(!devices.holds(LAPTOP, "notes.md"));
-	devices.assert_clean(LAPTOP);
-	assert_eq!(devices.tree_paths(LAPTOP), ["b"]);
-	// Deleted again on purpose, it is in conflict with nothing.
-	for device in [LAPTOP, DESK] {
-		assert_empty!(devices.listed(device));
-	}
 }
 
 #[test]
-fn a_deletion_not_committed_clashes_with_an_edit_from_elsewhere() {
-	let mut devices = Devices::new(
-		"deletion not committed",
-		2,
-		&[("notes.md", THREE), ("b", b"b")],
-	);
-	devices.edit(LAPTOP, "notes.md", b"one, the laptop's\n\ntwo\n\nthree\n");
-	devices.sync_all();
-	devices.delete(DESK, "notes.md");
-	assert_eq!(devices.update(DESK).conflicts, ["notes.md"]);
-	assert!(!devices.holds(DESK, "notes.md"));
-	assert_eq!(
-		devices.conflicts(DESK),
-		one("notes.md", TreeClash::Deletion, false)
-	);
-	devices
-		.resolve(DESK, "notes.md", Resolution::Copy { force: false })
-		.expect("settles");
-	let status = devices.status(DESK);
-	assert_empty!(status.conflicts);
-	assert_eq!(status.changes, [change("notes.md", Change::Deleted)]);
-	devices.commit(DESK);
-	devices.sync_all();
-	devices.update(LAPTOP);
-	assert!(!devices.holds(LAPTOP, "notes.md"));
-}
-
-#[test]
-fn a_deletion_whose_file_changed_while_it_was_saved_waits_for_a_pull() {
+fn a_commit_of_what_changed_while_it_was_saved_is_refused_whole() {
 	let mut devices = Devices::new(
 		"deletion while a sync arrives",
 		2,
 		&[("notes.md", THREE), ("b", b"b")],
 	);
-	devices.edit(
-		DESK,
-		"notes.md",
-		b"one, the desk's
-
-two
-
-three
-",
-	);
+	devices.edit(DESK, "notes.md", b"one, the desk's\n\ntwo\n\nthree\n");
 	devices.delete(LAPTOP, "notes.md");
-	// While the laptop commits, its nibsync takes in the desk's edit, through a handle of
-	// its own on the laptop's replica.
-	let syncing = RefCell::new(
-		Library::open(
-			&devices.directories[LAPTOP],
-			&Unlocker::Passphrase("correct horse"),
-		)
-		.expect("opens the laptop's replica again"),
-	);
-	let desk = RefCell::new(devices.libraries.remove(DESK));
-	let at = devices.tick();
-	let meanwhile = || {
-		let (a, b) = sync_in_memory(
-			&mut syncing.borrow_mut(),
-			&mut desk.borrow_mut(),
-			at,
-			(1, 2),
-		);
-		a.expect("the laptop synced");
-		b.expect("the desk synced");
-	};
-	let committed = devices
-		.try_commit(LAPTOP, &Commit::new(None).meanwhile(&meanwhile))
-		.expect("commits");
-	drop(syncing);
-	devices.libraries.insert(DESK, desk.into_inner());
-	assert_eq!(committed.behind, ["notes.md"]);
-	assert_empty!(committed.changes);
-	assert!(!devices.holds(LAPTOP, "notes.md"));
-	// The deletion waits for the edit, which a pull brings to clash with it.
-	let status = devices.status(LAPTOP);
-	assert_empty!(status.cut_short);
-	assert_eq!(status.changes, [change("notes.md", Change::Deleted)]);
-	let refused = devices.try_commit(LAPTOP, &Commit::new(None));
+	devices.write(LAPTOP, "b", b"b, edited");
+	let refused = devices.commit_while_syncing(LAPTOP, DESK);
 	assert!(
-		matches!(refused, Err(NodeError::TreeStale(_))),
+		matches!(&refused, Err(NodeError::TreeStale(paths)) if paths == &["notes.md"]),
 		"{refused:?}"
 	);
-	assert_eq!(devices.update(LAPTOP).conflicts, ["notes.md"]);
+	// Nothing of it was saved.
+	let status = devices.status(LAPTOP);
+	assert_empty!(status.cut_short);
 	assert_eq!(
-		devices.conflicts(LAPTOP),
-		one("notes.md", TreeClash::Deletion, false)
+		status.changes,
+		[
+			change("b", Change::Edited),
+			change("notes.md", Change::Deleted)
+		]
 	);
-	// The desk still holds its edit, and the commit, which counts every part, is whole there.
+	assert_eq!(devices.update(LAPTOP).written, ["notes.md"]);
+	assert_eq!(
+		devices.read(LAPTOP, "notes.md"),
+		"one, the desk's\n\ntwo\n\nthree\n"
+	);
+	devices.commit(LAPTOP);
 	devices.sync_all();
 	devices.update(DESK);
-	assert_eq!(
-		devices.read(DESK, "notes.md"),
-		"one, the desk's
-
-two
-
-three
-"
-	);
-	assert_empty!(devices.status(DESK).cut_short);
+	assert_eq!(devices.read(DESK, "b"), "b, edited");
+	devices.assert_clean(DESK);
+	devices.assert_clean(LAPTOP);
 }
 
 #[test]
-fn a_deletion_of_two_files_at_one_path_waits_whole_when_a_sync_changed_one() {
+fn a_deletion_of_two_files_at_one_path_is_refused_when_a_sync_changed_one() {
 	let mut devices = Devices::new(
 		"deletion of a double while a sync arrives",
 		3,
@@ -1013,45 +641,14 @@ fn a_deletion_of_two_files_at_one_path_waits_whole_when_a_sync_changed_one() {
 	assert_empty!(devices.update(LAPTOP).conflicts);
 	devices.edit(THIRD, "plan.md", b"the plan, edited\n");
 	devices.delete(LAPTOP, "plan.md");
-	// While the laptop commits, its nibsync takes in the third device's edit of one of the
-	// two files.
-	let syncing = RefCell::new(
-		Library::open(
-			&devices.directories[LAPTOP],
-			&Unlocker::Passphrase("correct horse"),
-		)
-		.expect("opens the laptop's replica again"),
+	let refused = devices.commit_while_syncing(LAPTOP, THIRD);
+	assert!(
+		matches!(&refused, Err(NodeError::TreeStale(paths)) if paths == &["plan.md"]),
+		"{refused:?}"
 	);
-	let third = RefCell::new(devices.libraries.remove(THIRD));
-	let at = devices.tick();
-	let meanwhile = || {
-		let (a, b) = sync_in_memory(
-			&mut syncing.borrow_mut(),
-			&mut third.borrow_mut(),
-			at,
-			(1, 3),
-		);
-		a.expect("the laptop synced");
-		b.expect("the third device synced");
-	};
-	let committed = devices
-		.try_commit(LAPTOP, &Commit::new(None).meanwhile(&meanwhile))
-		.expect("commits");
-	drop(syncing);
-	devices.libraries.insert(THIRD, third.into_inner());
-	assert_eq!(committed.behind, ["plan.md"]);
-	assert_empty!(committed.changes);
-	// Neither file is deleted: the path stays in the copy's index, and the deletion waits
-	// for the edit, which a pull brings to clash with it.
+	// Neither file is deleted.
 	assert_eq!(devices.tree_paths(LAPTOP), ["b", "plan.md"]);
-	let status = devices.status(LAPTOP);
-	assert_empty!(status.cut_short);
-	assert_eq!(status.changes, [change("plan.md", Change::Deleted)]);
-	assert_eq!(devices.update(LAPTOP).conflicts, ["plan.md"]);
-	assert_eq!(
-		devices.conflicts(LAPTOP),
-		one("plan.md", TreeClash::Deletion, false)
-	);
+	assert_empty!(devices.status(LAPTOP).cut_short);
 }
 
 #[test]
@@ -1071,28 +668,30 @@ fn a_copy_deleted_here_of_what_another_device_deleted_too_needs_no_commit() {
 }
 
 #[test]
-fn an_edit_not_committed_clashes_with_a_deletion_from_elsewhere() {
+fn a_file_edited_and_not_committed_stays_when_another_device_deletes_it() {
 	let mut devices = Devices::new(
 		"edit not committed, deleted",
 		2,
 		&[("notes.md", THREE), ("b", b"b")],
 	);
+	let was = devices.entity(DESK, "notes.md");
 	devices.delete(LAPTOP, "notes.md");
 	devices.commit(LAPTOP);
 	devices.sync_all();
 	devices.write(DESK, "notes.md", b"mine\n");
-	assert_eq!(devices.update(DESK).conflicts, ["notes.md"]);
+	let updated = devices.update(DESK);
+	assert_empty!(updated.conflicts);
+	assert_eq!(updated.kept.len(), 1);
+	assert_eq!(updated.kept[0].0, "notes.md");
 	assert_eq!(devices.read(DESK, "notes.md"), "mine\n");
-	let refused = devices.try_commit(DESK, &Commit::new(None));
-	assert!(
-		matches!(refused, Err(NodeError::TreeUnsettled(_))),
-		"{refused:?}"
+	assert_eq!(
+		devices.status(DESK).changes,
+		[change("notes.md", Change::New)]
 	);
-	devices
-		.resolve(DESK, "notes.md", Resolution::Mine)
-		.expect("settles");
 	devices.commit(DESK);
 	devices.assert_clean(DESK);
+	// It is the same file again, with its history.
+	assert_eq!(devices.entity(DESK, "notes.md"), was);
 	devices.sync_all();
 	devices.update(LAPTOP);
 	assert_eq!(devices.read(LAPTOP, "notes.md"), "mine\n");
@@ -1171,7 +770,7 @@ fn the_library_lists_files_added_at_one_path_apart_unless_alike() {
 	devices.edit(DESK, "same.md", b"same\n");
 	devices.sync_all();
 	// One conflict for the path, before a pull and after it, as the tree's own status has.
-	let wanted = [("plan.md".to_owned(), "std.tree-path".to_owned())];
+	let wanted = [("plan.md".to_owned(), "org.nibkeep.name".to_owned())];
 	for device in [LAPTOP, DESK] {
 		assert_eq!(devices.listed(device), wanted);
 	}
@@ -1251,7 +850,7 @@ fn an_executable_bit_set_on_one_device_and_an_edit_on_another_both_count() {
 			.mode()
 			& 0o111
 	};
-	fs::set_permissions(
+	std::fs::set_permissions(
 		devices.roots[LAPTOP].join("run.sh"),
 		fs::Permissions::from_mode(0o755),
 	)

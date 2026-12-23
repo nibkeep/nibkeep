@@ -1,27 +1,27 @@
-//! The history of a tree, read from the library's history and storing nothing: the log of
-//! its changes, newest first, with who made them and their revisions' messages; blame, line
-//! by line; and the tree as it is, as a revision's author had it, or as the library had
-//! recorded it by a moment ([technical design: trees]).
+//! The history of a folder, read from the library's history and storing nothing: the log of
+//! its changes, newest first, with who made them and their commits' messages; blame, line by
+//! line; and the folder as it is, as a commit's author had it, or as the library had recorded
+//! it by a moment ([technical design: places]).
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_files::{ChangeSet, Changes as _, Commit, Commits, View, top};
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Operation, State, Value, fields};
+use nibkeep_model::{FieldName, Name, State, Value, fields};
 use nibkeep_std::{
-	COMMITTED_IN, CONTENT, EXECUTABLE, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
-	GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE, LINK_TARGET, MESSAGE, PARTS, REVISION,
-	SECRET_CONTENT, SIZE, TREE_PATH,
+	CONTENT, EXECUTABLE, FILE, FOLDER, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
+	GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE, LINK_TARGET, MESSAGE, PARENT_FOLDER, REVISION,
+	REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
 };
 use nibkeep_time::Timestamp;
 
-use super::{
-	Change, Kind, TreeChange, TreeState, is_safe_tree_path, kind_in_tree, read_tree_state,
-	tree_entities,
-};
+use super::index::Taken;
+use super::state::{LogChanges, Reading, TreeState, change_of, joined, read_state};
+use super::{Change, TreeChange, is_safe_tree_path};
 use crate::NodeError;
 use crate::library::{Author, Library, Space};
 
@@ -33,19 +33,19 @@ pub(super) const READ_LIMIT: u64 = 64 * 1024 * 1024;
 pub enum TreePoint {
 	/// As the library has it now.
 	Now,
-	/// As a revision's author had it: the state of its commit's parts and of the changes
-	/// they build on, so that changes made meanwhile on other devices do not slip in.
+	/// As a revision's author had it: the state that its commit names, so that changes made
+	/// meanwhile on other devices do not slip in.
 	Revision(EntityId),
-	/// As the library had recorded it by a moment, in milliseconds since 1970; or, if a
-	/// commit's parts were recorded both by it and after it, as it had by the moment before
-	/// that commit, which a view of a moment never shows in part.
+	/// As the library had recorded it by a moment, in milliseconds since 1970, but for commits
+	/// whose parts were recorded both by it and after it, of which nothing shows.
 	AsOf(u64),
 }
 
-/// A change to a tree, as its log lists it.
+/// A change to a folder, as its log lists it: a commit; or what one device saved outside
+/// commits, one save soon after another, with nothing else between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeLogEntry {
-	/// The change, by its ID: of a commit, its first part's, which made its revision.
+	/// The change, by its ID: of a commit, the one that made it; of several saves, the last.
 	pub change: String,
 	/// When it was made, in milliseconds since 1970.
 	pub at: u64,
@@ -57,13 +57,13 @@ pub struct TreeLogEntry {
 	pub message: Option<String>,
 	/// Of a commit whose parts have not all arrived: how many have, and how many it has.
 	pub part: Option<(u64, u64)>,
-	/// What it did to the tree's files and links, by path.
+	/// What it did to the folder's files, links and folders, by path; a folder's ends in `/`.
 	pub changes: Vec<TreeChange>,
-	/// What it changed of what the tree records of its Git repositories, by path: never what
-	/// is in them, whose history is Git's.
+	/// What it changed of what the space records of the Git repositories there, by path: never
+	/// what is in them, whose history is Git's.
 	pub repositories: Vec<TreeChange>,
-	/// Whether the copy of the tree on this device builds on it: `false` if a pull would
-	/// bring what it did; `None` if the tree has no copy here.
+	/// Whether the place on this device has taken it in: `false` if a pull would bring what it
+	/// did; `None` if the folder has no place here, or what that took in is not known.
 	pub in_copy: Option<bool>,
 }
 
@@ -80,35 +80,31 @@ pub struct BlameLine {
 	pub at: u64,
 }
 
-/// What one change said of one entity of a tree.
+/// What one change said of one entity.
 #[derive(Clone, Debug, Default)]
 struct Said {
 	fields: BTreeMap<FieldName, Value>,
-	/// The statements it made.
-	statements: BTreeSet<StatementId>,
+	/// Whether it took a value away.
+	removed: bool,
 }
 
-/// A revision of a tree, as its statements say.
-#[derive(Clone, Debug)]
-struct Revision {
-	message: Option<String>,
-	/// How many parts its commit has, its first included.
-	parts: Option<u64>,
+impl Said {
+	fn has(&self, field: &FieldName) -> bool {
+		self.fields.contains_key(field)
+	}
+
+	/// Whether it said where the entity is, or that it is deleted.
+	fn is_of_place(&self) -> bool {
+		self.has(&fields::NAME) || self.has(&PARENT_FOLDER) || self.has(&fields::DELETED)
+	}
 }
 
-/// A part of a commit that is here, or its first part, by the statement that counts it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PartHere {
-	statement: StatementId,
-	at: Timestamp,
-	/// The change that made it, or the purge that stated it again.
-	change: Option<Hash>,
-	restated: bool,
-}
+/// How long after another a save outside a commit still counts to the same entry of the log.
+const SOON: u64 = 60 * 60 * 1000;
 
 impl Library {
-	/// The tree as it is at a point of its history: as the library has it now, as a
-	/// revision's author had it, or as the library had recorded it by a moment.
+	/// A folder as it is at a point of its history: as the library has it now, as a revision's
+	/// author had it, or as the library had recorded it by a moment.
 	pub(super) fn tree_state_at(
 		&self,
 		space: SpaceId,
@@ -121,136 +117,65 @@ impl Library {
 			TreePoint::AsOf(millis) => {
 				let open = self.space(space)?;
 				open.stored.reading(|stored| {
-					let state = stored.log().state();
-					let entities = tree_entities(state, tree)?;
-					let millis = before_commits_under_way(stored, state, tree, millis)?;
-					let then = stored.log().state_as_of(millis);
-					read_tree_state(&then, tree, &entities, &self.reading_trees(space)?)
+					let log = stored.log();
+					let reading = self.reading_folders(space)?;
+					let commits = Commits::read(log.state(), &reading.changes)?;
+					let without = commits.not_shown_in(|change| {
+						let at = log.change(change)?.map(|change| change.timestamp());
+						Ok(at.is_some_and(|at| at.millis() <= millis))
+					})?;
+					let then = log.state_as_of(millis);
+					if without.is_empty() {
+						return read_state(&then, tree, &reading);
+					}
+					let holds = |change: ChangeId| Ok(!without.contains(&change));
+					let shown = State::in_storage(View::new(&then, &reading.changes, holds));
+					read_state(&shown, tree, &reading)
 				})
 			}
-			TreePoint::Revision(revision) => {
-				let changes = self.revision_changes(space, tree, revision)?;
-				let last = *changes
-					.last()
-					.ok_or_else(|| NodeError::from(NoRevision(revision)))?;
-				Ok(self
-					.tree_states_of_changes(space, tree, last, &BTreeSet::new())?
-					.0)
-			}
+			TreePoint::Revision(revision) => Ok(self.states_of_commit(space, tree, revision)?.0),
 		}
 	}
 
-	/// The tree as the changes `last` builds on, and `last` itself, leave it, and as they
-	/// leave it without those of `without`: replayed from their payloads, in one pass, as the
-	/// author of `last` had it. Only what the space counts is replayed: changes it set aside,
-	/// as a revoked replica's, or whose payloads it cannot apply, add nothing, and of a purged
-	/// change, what its purge stated again.
-	pub(super) fn tree_states_of_changes(
+	/// The state of a folder that a revision's commit names, and what it is without the
+	/// commit's own parts: what its author had before.
+	pub(super) fn states_of_commit(
 		&self,
 		space: SpaceId,
 		tree: EntityId,
-		last: ChangeId,
-		without: &BTreeSet<ChangeId>,
-	) -> Result<(TreeState, TreeState), NodeError> {
-		self.tree_states_from(space, tree, &[last], without)
-	}
-
-	/// The tree as the changes that `heads` are or build on leave it, and as they leave it
-	/// without those of `without`, as [`Library::tree_states_of_changes`] replays them.
-	pub(super) fn tree_states_from(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-		heads: &[ChangeId],
-		without: &BTreeSet<ChangeId>,
+		revision: EntityId,
 	) -> Result<(TreeState, TreeState), NodeError> {
 		let open = self.space(space)?;
-		let log = open.stored.log();
-		let entities: BTreeSet<EntityId> = open
-			.stored
-			.reading(|stored| tree_entities(stored.log().state(), tree))?
-			.into_iter()
-			.collect();
-		// The changes it builds on, in the order of their times, which follow the order in
-		// which they build on each other.
-		let mut ancestors = Vec::new();
-		let mut seen = BTreeSet::new();
-		let mut waiting = heads.to_vec();
-		while let Some(id) = waiting.pop() {
-			if !seen.insert(id) {
-				continue;
-			}
-			let Some(change) = log.change(id)? else {
-				continue;
-			};
-			waiting.extend(change.parents().iter().copied());
-			ancestors.push((change.timestamp(), id));
-		}
-		ancestors.sort();
-		let mut restated: Option<BTreeMap<ChangeId, Vec<Operation>>> = None;
-		let mut with: State = State::new();
-		let mut apart: State = State::new();
-		for (at, id) in ancestors {
-			let status = nibkeep_log::History::status(log.history(), id)?;
-			let operations = match status {
-				Some(nibkeep_log::Status::Applied) => {
-					log.payload(id, &open.keys)?.map_or_default(|payload| {
-						let mut operations = payload.operations;
-						operations.extend(opened(log, payload.sealed.keys()));
-						operations
-					})
-				}
-				// A change that a purge took away: what the purge stated again of it.
-				Some(nibkeep_log::Status::Ignored) => {
-					let restated = match &mut restated {
-						Some(restated) => restated,
-						None => restated.insert(restated_by_purges(open)?),
-					};
-					restated.get(&id).cloned().unwrap_or_default()
-				}
-				_ => continue,
-			};
-			for operation in &operations {
-				let about_tree = match operation {
-					Operation::Assert { statement, .. } => entities.contains(&statement.entity),
-					Operation::Retract { .. } | Operation::RetractSecret { .. } => true,
-					Operation::Unknown(_) => false,
-				};
-				if about_tree {
-					let Ok(()) = with.apply_in(operation, at, Some(*id.hash()));
-					if !without.contains(&id) {
-						let Ok(()) = apart.apply_in(operation, at, Some(*id.hash()));
-					}
+		open.stored.reading(|stored| {
+			let state = stored.log().state();
+			let reading = self.reading_folders(space)?;
+			let commits = Commits::read(state, &reading.changes)?;
+			let revision = state.canonical(revision)?;
+			let mut found = None;
+			for commit in commits.all() {
+				if state.canonical(commit.entity)? == revision
+					&& state.canonical(commit.of)? == tree
+				{
+					found = Some(commit);
+					break;
 				}
 			}
-		}
-		let entities: Vec<EntityId> = entities.into_iter().collect();
-		let reading = self.reading_trees(space)?;
-		Ok((
-			read_tree_state(&with, tree, &entities, &reading)?,
-			read_tree_state(&apart, tree, &entities, &reading)?,
-		))
+			let commit = found.ok_or_else(|| NodeError::NoRevision(revision.to_string()))?;
+			let set = commits.state_of(commit.change)?;
+			let parts: BTreeSet<ChangeId> = commits.parts(commit)?.into_iter().collect();
+			let in_set = |change: ChangeId| set.contains(change, &reading.changes);
+			let after = State::in_storage(View::new(state, &reading.changes, in_set));
+			let but_parts =
+				|change: ChangeId| Ok::<_, NodeError>(!parts.contains(&change) && in_set(change)?);
+			let before = State::in_storage(View::new(state, &reading.changes, but_parts));
+			Ok((
+				read_state(&after, tree, &reading)?,
+				read_state(&before, tree, &reading)?,
+			))
+		})
 	}
 
-	/// The tree as the library has it now, without the changes of `without`, such as the
-	/// parts of a commit whose other parts have not arrived.
-	pub(super) fn tree_state_without(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-		without: &BTreeSet<ChangeId>,
-	) -> Result<TreeState, NodeError> {
-		let heads: Vec<ChangeId> = self
-			.space(space)?
-			.stored
-			.log()
-			.heads()?
-			.into_iter()
-			.collect();
-		Ok(self.tree_states_from(space, tree, &heads, without)?.1)
-	}
-
-	/// The tree that a revision is of, if `revision` is one.
+	/// The folder that a revision is of, or the top of the space, if `revision` is one.
 	///
 	/// # Errors
 	///
@@ -267,71 +192,22 @@ impl Library {
 			if !state.types(revision)?.contains(&REVISION) {
 				return Ok(None);
 			}
-			for statement in state.current(revision, &IN_TREE)? {
-				if let Value::Reference(tree) = statement.value {
-					return Ok::<_, NodeError>(Some(state.canonical(tree)?));
-				}
-			}
-			Ok(None)
+			let of = state.last_written(revision, &REVISION_OF)?;
+			let of = of.and_then(|of| of.value.as_reference());
+			Ok::<_, NodeError>(of.map(|of| state.canonical(of)).transpose()?)
 		})
 	}
 
-	/// The changes of a revision's commit that are here, in order: of its first part, which
-	/// made the revision, and of each other part. Of a part that a purge stated again, the
-	/// change it came from, which the purge took away.
-	pub(super) fn revision_changes(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-		revision: EntityId,
-	) -> Result<Vec<ChangeId>, NodeError> {
-		let open = self.space(space)?;
-		let parts = open.stored.reading(|stored| {
-			let state = stored.log().state();
-			let revision = state.canonical(revision)?;
-			if !is_revision_of(state, revision, tree)? {
-				return Err(NoRevision(revision).into());
-			}
-			let mut parts: Vec<PartHere> = first_part(state, revision)?.into_iter().collect();
-			parts.extend(parts_here(state, revision)?);
-			Ok::<_, NodeError>(parts)
-		})?;
-		let mut restated = None;
-		let mut changes = Vec::new();
-		for part in parts {
-			let change = if part.restated {
-				let restated = match &mut restated {
-					Some(restated) => restated,
-					None => restated.insert(restated_by_purges(open)?),
-				};
-				restated
-					.iter()
-					.find(|(_, operations)| {
-						operations.iter().any(|operation| {
-							matches!(operation, Operation::Assert { statement, .. }
-								if statement.id == part.statement)
-						})
-					})
-					.map(|(source, _)| *source)
-			} else {
-				part.change.map(ChangeId::from_hash)
-			};
-			changes.extend(change.map(|change| (part.at, change)));
-		}
-		changes.sort();
-		changes.dedup();
-		Ok(changes.into_iter().map(|(_, change)| change).collect())
-	}
-
-	/// The log of a tree, newest first: each change that touched its files and links, or
-	/// what it records of its Git repositories, with who made it, its revision and the
-	/// revision's message, and what it did, by path. With `path`, only the changes to the
-	/// file, link or repository there, also when it was elsewhere then.
+	/// The log of a folder, newest first: each commit, and each other change that touched what
+	/// is in it, or what the space records of its Git repositories, with who made it, its
+	/// revision and the revision's message, and what it did, by path. With `path`, only the
+	/// changes to what is there, a file, a link, a repository, or a folder with all in it, also
+	/// when it was elsewhere then.
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NotInTree`] if the tree holds nothing at `path`, and an error if
-	/// the space cannot be read.
+	/// Returns [`NodeError::NotInTree`] if the folder holds nothing at `path`, nor ever did,
+	/// and an error if the space cannot be read.
 	pub fn tree_log(
 		&self,
 		space: SpaceId,
@@ -339,135 +215,114 @@ impl Library {
 		path: Option<&str>,
 	) -> Result<Vec<TreeLogEntry>, NodeError> {
 		let tree = self.check_tree(space, tree)?;
-		let given = match path {
-			Some(path) => Some((path, self.tree_state(space, tree)?)),
-			None => None,
-		};
+		let now = self.tree_state(space, tree)?;
 		// What marks the changes a pull would bring, which leaves the log unmarked rather than
-		// failing it where the index or the tree as a pull brings it cannot be read.
-		let waiting = self.waiting_for_pull(space, tree).ok().flatten();
+		// failing it where the index cannot be read.
+		let taken = self.taken_by_place(space, tree).ok().flatten();
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
 			let state = stored.log().state();
-			let entities = tree_entities(state, tree)?;
-			let revisions = revisions_of(stored, state, tree)?;
-			let told = told_by_changes(state, tree, &entities, &revisions)?;
-			let chosen = match &given {
-				Some((path, now)) => Some(
-					told.held_at(path, now)
-						.ok_or_else(|| NodeError::NotInTree((*path).to_owned()))?,
+			let reading = self.reading_folders(space)?;
+			let commits = Commits::read(state, &reading.changes)?;
+			let roots: BTreeSet<EntityId> = now.folders[""].iter().copied().chain([tree]).collect();
+			let past = Past::read(state, &reading, &roots)?;
+			let chosen = match path {
+				Some(path) => Some(
+					past.held_at(path.trim_end_matches('/'), &now)
+						.ok_or_else(|| NodeError::NotInTree(path.to_owned()))?,
 				),
 				None => None,
 			};
-			let Commits {
-				by_change: by_change_revision,
-				made,
-			} = commits(state, &revisions, &told.parts)?;
-			let paths = &told.paths;
-			let what_changed = |about: &BTreeMap<EntityId, Said>, at: Timestamp, git: bool| {
-				about
-					.iter()
-					.filter(|(entity, _)| told.repositories.contains(entity) == git)
-					.filter_map(|(entity, said)| {
-						let path_then = |before: bool| {
-							paths.get(entity).and_then(|list| {
-								list.iter()
-									.rev()
-									.find(|(when, _)| if before { *when < at } else { *when <= at })
-									.map(|(_, path)| path.clone())
-							})
-						};
-						what_it_did((said, git), path_then(false), path_then(true))
-					})
-					.collect::<Vec<TreeChange>>()
+			let taken = match taken {
+				Some(taken) => Some(taken_in(&commits, taken, &reading.changes)?),
+				None => None,
 			};
-			// Each commit once, however many parts it has (technical design: one entity per change), and each other
-			// change once: what each part said goes into its commit's entry.
-			let mut grouped: Vec<Grouped> = Vec::new();
-			let mut at_entry: BTreeMap<Result<EntityId, Hash>, usize> = BTreeMap::new();
-			for (&(change, recorded), about) in &told.by_change {
-				let about_chosen = chosen.is_none_or(|chosen| about.contains_key(&chosen));
-				let commit = by_change_revision.get(&(change, recorded)).copied();
-				let changes = what_changed(about, recorded, false);
-				let repositories = what_changed(about, recorded, true);
-				// Whether the copy here builds on what it said, as far as a pull would bring
-				// something of it.
-				let in_copy = waiting.as_ref().map(|waiting| {
-					!about.iter().any(|(entity, said)| {
-						waiting
-							.get(entity)
-							.is_some_and(|waits| !waits.is_disjoint(&said.statements))
-					})
-				});
-				match at_entry.entry(commit.ok_or(change)) {
-					std::collections::btree_map::Entry::Occupied(entry) => {
-						let entry = &mut grouped[*entry.get()];
-						entry.changes.extend(changes);
-						entry.repositories.extend(repositories);
-						entry.chosen |= about_chosen;
-						entry.in_copy = entry.in_copy.zip(in_copy).map(|(one, other)| one && other);
-					}
-					std::collections::btree_map::Entry::Vacant(entry) => {
-						entry.insert(grouped.len());
-						grouped.push(Grouped {
-							change,
-							commit,
-							changes,
-							repositories,
-							chosen: about_chosen,
-							in_copy,
-						});
+			let in_copy = |change: ChangeId| match &taken {
+				Some(taken) => taken.contains(change, &reading.changes).map(Some),
+				None => Ok(None),
+			};
+			// The commit of each part.
+			let mut commit_of: BTreeMap<ChangeId, ChangeId> = BTreeMap::new();
+			let mut grouped: BTreeMap<ChangeId, Grouped> = BTreeMap::new();
+			for commit in commits.all() {
+				for part in commits.parts(commit)? {
+					commit_of.insert(part, commit.change);
+				}
+				if chosen.is_none() && roots.contains(&state.canonical(commit.of)?) {
+					let entry = Grouped::new(in_copy(commit.change)?);
+					grouped.insert(commit.change, entry);
+				}
+			}
+			for (&(change, at), about) in &past.told {
+				if chosen.is_some_and(|chosen| !past.is_about(about, chosen, at)) {
+					continue;
+				}
+				let mut told = Vec::new();
+				for (&entity, said) in about {
+					let did = past.what_it_did((entity, said), at);
+					told.extend(did.map(|did| (past.kinds[&entity] == Kind::Repository, did)));
+				}
+				if told.is_empty() {
+					continue;
+				}
+				let in_copy = in_copy(change)?;
+				let made_by = commit_of.get(&change).copied().unwrap_or(change);
+				let entry = grouped
+					.entry(made_by)
+					.or_insert_with(|| Grouped::new(in_copy));
+				entry.in_copy = entry.in_copy.zip(in_copy).map(|(one, other)| one && other);
+				for (repository, change) in told {
+					if repository {
+						entry.repositories.push(change);
+					} else {
+						entry.changes.push(change);
 					}
 				}
 			}
-			// Only the entries kept are read further: who made each, and when.
+			let not_whole: BTreeMap<ChangeId, usize> = (commits.not_whole()?.into_iter())
+				.map(|(commit, here)| (commit.change, here))
+				.collect();
 			let mut entries: Vec<(Timestamp, TreeLogEntry)> = Vec::new();
-			for grouped in grouped.into_iter().filter(|grouped| grouped.chosen) {
+			for (change, grouped) in grouped {
+				let commit = commits
+					.get(change)
+					.map(|commit| (commit, not_whole.get(&change)));
 				let reading = (open, stored, state);
-				if let Some(entry) = self.log_entry(reading, grouped, (&revisions, &made))? {
+				if let Some(entry) = self.log_entry(reading, (change, commit), grouped)? {
 					entries.push(entry);
 				}
 			}
 			// Newest first, by the changes' full times, which order changes made in one
 			// millisecond too.
 			entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.change.cmp(&a.1.change)));
-			Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+			Ok(saves_together(entries.into_iter().map(|(_, entry)| entry)))
 		})
 	}
 
-	/// The entry of the log for what `grouped` holds, named, of a commit, by its first part,
-	/// which made its revision with the message, and with how many of its parts are here if
-	/// not all are; `None` if its change is not in the log.
-	#[allow(clippy::type_complexity, reason = "what the log read, passed along")]
+	/// The entry of the log for what `grouped` holds, of a change, which made a commit if
+	/// `commit` says so, with how many of its parts are here if it is not whole; `None` if the
+	/// change is not in the log.
 	fn log_entry<S: Statements>(
 		&self,
 		(open, stored, state): (&Space, &nibkeep_store::StoredLog, &State<S>),
+		(change, commit): (ChangeId, Option<(&Commit, Option<&usize>)>),
 		grouped: Grouped,
-		(revisions, made): (&BTreeMap<EntityId, Revision>, &BTreeMap<EntityId, u64>),
 	) -> Result<Option<(Timestamp, TreeLogEntry)>, NodeError>
 	where
 		NodeError: From<S::Error>,
 	{
-		let in_order = |mut changes: Vec<TreeChange>| {
-			changes.sort_by(|a, b| a.path.cmp(&b.path));
-			changes.dedup();
-			changes
-		};
-		let first = match grouped.commit {
-			Some(commit) => type_change(state, commit)?,
-			None => None,
-		};
-		let change = first.unwrap_or_else(|| ChangeId::from_hash(grouped.change));
 		let Some(header) = stored.log().change(change)? else {
 			return Ok(None);
 		};
-		let revision = grouped.commit.and_then(|commit| revisions.get(&commit));
-		// Of a commit whose parts have not all arrived, how many have.
-		let part = grouped.commit.and_then(|commit| {
-			let made = made.get(&commit).copied().unwrap_or(0);
-			let of = revision.and_then(|revision| revision.parts).unwrap_or(made);
-			(made < of).then_some((made, of))
-		});
+		let (mut revision, mut message, mut part) = (None, None, None);
+		if let Some((commit, here)) = commit {
+			let entity = state.canonical(commit.entity)?;
+			let said = state.last_written(entity, &MESSAGE)?;
+			message = said.and_then(|said| said.value.as_text().map(str::to_owned));
+			revision = Some(entity);
+			let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+			part = here.map(|&here| (count(here), count(commit.parts)));
+		}
 		let at = header.timestamp();
 		Ok(Some((
 			at,
@@ -475,8 +330,8 @@ impl Library {
 				change: change.to_string(),
 				at: at.millis(),
 				author: self.author_with_key(open, stored, header.author())?,
-				revision: grouped.commit,
-				message: revision.and_then(|revision| revision.message.clone()),
+				revision,
+				message,
 				part,
 				changes: in_order(grouped.changes),
 				repositories: in_order(grouped.repositories),
@@ -485,45 +340,17 @@ impl Library {
 		)))
 	}
 
-	/// The statements of the tree's files and links that its copy here does not build on,
-	/// of each that a pull would bring something to: those the tree shows, and all they
-	/// replaced, but those the copy builds on and all they replaced. `None` if the tree has
-	/// no copy on this device.
-	fn waiting_for_pull(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-	) -> Result<Option<BTreeMap<EntityId, BTreeSet<StatementId>>>, NodeError> {
-		let tree = self.check_tree(space, tree)?;
+	/// What the place of a folder on this device has taken in; `None` if the folder has none
+	/// here, or that is not known.
+	fn taken_by_place(&self, space: SpaceId, tree: EntityId) -> Result<Option<Taken>, NodeError> {
 		if !self.roots_here(space)?.contains_key(&tree) {
 			return Ok(None);
 		}
 		let Some(index) = self.index_if_any()? else {
 			return Ok(None);
 		};
-		let entries = index.entries(tree)?;
-		let conflicts = index.conflicts(tree)?;
-		let now = self.tree_state_known(space, tree, &index)?;
-		// As a pull would bring it: without commits whose parts have not all arrived.
-		let now = self.state_to_pull(space, tree, now, &index)?.state;
-		let known = index.knows(tree)?;
-		let awaiting = self.awaiting_pull(space, &now, (&entries, &conflicts, known))?;
-		let state = self.space(space)?.stored.log().state();
-		let mut waiting = BTreeMap::new();
-		for (entity, built_on) in awaiting {
-			let shown = now
-				.heads
-				.get(&entity)
-				.map(super::Heads::all)
-				.into_iter()
-				.flatten();
-			let mut waits = with_replaced(state, shown)?;
-			for statement in with_replaced(state, built_on)? {
-				waits.remove(&statement);
-			}
-			waiting.insert(entity, waits);
-		}
-		Ok(Some(waiting))
+		let taken = self.taken_in(space, tree, &index)?;
+		Ok(Some(taken).filter(|taken| *taken != Taken::default()))
 	}
 
 	/// Blame for the file at `path` of a tree: for each line of its current version, the
@@ -580,6 +407,7 @@ impl Library {
 			_ => None,
 		};
 		let open = self.space(space)?;
+		let reading = self.reading_folders(space)?;
 		// The version shown, and the versions it builds on, each with the versions it
 		// replaced, and its content, the change that made it and when.
 		let Some((shown, heads, graph, versions)) = open.stored.reading(|stored| {
@@ -610,7 +438,11 @@ impl Library {
 				if let Some(recorded) = storage.get(id)?
 					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 				{
-					versions.insert(id, (*content, recorded.change, recorded.at));
+					let change = change_of(&reading, &recorded)?;
+					versions.insert(
+						id,
+						(*content, change.map(|change| *change.hash()), recorded.at),
+					);
 				}
 			}
 			Ok::<_, NodeError>(Some((shown, heads, graph, versions)))
@@ -632,10 +464,17 @@ impl Library {
 				self.blame_merged(space, (path, secret), &merged, blamed)?
 			}
 		};
-		// A line names the commit that recorded its version, as the part that did names it.
-		let revisions = open
-			.stored
-			.reading(|stored| revisions_by_change(stored.log().state(), entity))?;
+		// A line names the commit that recorded its version, as one of its parts.
+		let revisions = open.stored.reading(|stored| {
+			let commits = Commits::read(stored.log().state(), &reading.changes)?;
+			let mut by_change: BTreeMap<Hash, EntityId> = BTreeMap::new();
+			for commit in commits.all() {
+				for part in commits.parts(commit)? {
+					by_change.insert(*part.hash(), commit.entity);
+				}
+			}
+			Ok::<_, NodeError>(by_change)
+		})?;
 		let mut authors: BTreeMap<Hash, Option<Author>> = BTreeMap::new();
 		let mut blamed = Vec::with_capacity(lines.len());
 		for (text, (change, at)) in lines {
@@ -813,27 +652,6 @@ impl Library {
 	}
 }
 
-/// The revisions whose commits recorded a file, by the changes of their parts.
-fn revisions_by_change<S: Statements>(
-	state: &State<S>,
-	entity: EntityId,
-) -> Result<BTreeMap<Hash, EntityId>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let storage = state.storage();
-	let mut by_change = BTreeMap::new();
-	for id in storage.of_field(entity, &COMMITTED_IN)? {
-		if let Some(recorded) = storage.get(id)?
-			&& let (Value::Reference(revision), Some(change)) =
-				(&recorded.statement.value, recorded.change)
-		{
-			by_change.insert(change, *revision);
-		}
-	}
-	Ok(by_change)
-}
-
 /// What made a line: the change that recorded its version, if a change did, and when.
 type Made = (Option<Hash>, Timestamp);
 
@@ -842,97 +660,300 @@ const fn order((change, at): Made) -> (Timestamp, Option<Hash>) {
 	(at, change)
 }
 
-/// What the log lists as one entry: a commit, by its revision, or another change.
+/// What the log lists as one entry: a commit, or another change.
 struct Grouped {
-	/// The change it was first found by.
-	change: Hash,
-	commit: Option<EntityId>,
-	/// What it did to the tree's files and links, by path.
+	/// What it did to the folder's files, links and folders, by path.
 	changes: Vec<TreeChange>,
-	/// What it changed of what the tree records of its Git repositories, by path.
+	/// What it changed of what the space records of the Git repositories there, by path.
 	repositories: Vec<TreeChange>,
-	/// Whether it is about what is at the path that the log was asked for, if any.
-	chosen: bool,
-	/// Whether the copy here builds on it; `None` if the tree has no copy here.
+	/// Whether the place here has taken it in, if that is known.
 	in_copy: Option<bool>,
 }
 
-/// `heads` and every statement they replaced, through those this replica does not hold.
-fn with_replaced<S: Statements>(
-	state: &State<S>,
-	heads: impl IntoIterator<Item = StatementId>,
-) -> Result<BTreeSet<StatementId>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let mut reached = BTreeSet::new();
-	let mut waiting: Vec<StatementId> = heads.into_iter().collect();
-	while let Some(next) = waiting.pop() {
-		if reached.insert(next) {
-			waiting.extend(state.storage().replaced(next)?);
+impl Grouped {
+	const fn new(in_copy: Option<bool>) -> Self {
+		Self {
+			changes: Vec::new(),
+			repositories: Vec::new(),
+			in_copy,
 		}
 	}
-	Ok(reached)
 }
 
-/// The commits of a tree's changes, as its log groups them.
-struct Commits {
-	/// The commit of each change, by its revision: of each part of a change, as of a purge,
-	/// which states again parts of several changes, by the time each was recorded.
-	by_change: BTreeMap<(Hash, Timestamp), EntityId>,
-	/// How many parts of each commit are here.
-	made: BTreeMap<EntityId, u64>,
-}
-
-/// The commits of a tree's changes, of its `revisions`: each first part, which made its
-/// revision, and each of `parts`, which names it on what it recorded.
-fn commits<S: Statements>(
-	state: &State<S>,
-	revisions: &BTreeMap<EntityId, Revision>,
-	parts: &[(EntityId, Option<(Hash, Timestamp)>)],
-) -> Result<Commits, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let mut commits = Commits {
-		by_change: BTreeMap::new(),
-		made: BTreeMap::new(),
-	};
-	let mut first_parts = Vec::with_capacity(revisions.len());
-	for &revision in revisions.keys() {
-		if let Some(part) = first_part(state, revision)? {
-			first_parts.push((revision, part.change.map(|change| (change, part.at))));
-		}
+/// The changes that a place has taken in, as `taken` names them.
+fn taken_in(
+	commits: &Commits<'_, LogChanges<'_>>,
+	taken: Taken,
+	changes: &LogChanges<'_>,
+) -> Result<ChangeSet, NodeError> {
+	let mut set = commits.shown(taken.up_to)?;
+	for commit in taken.commits {
+		set.join(commits.state_of(commit)?, changes)?;
 	}
-	for &(revision, change) in first_parts.iter().chain(parts) {
-		*commits.made.entry(revision).or_default() += 1;
-		if let Some(change) = change {
-			commits.by_change.insert(change, revision);
+	Ok(set)
+}
+
+/// What one entry of the log did, by path, each once: a new folder only where nothing in it is
+/// listed, and what came to a path only as new.
+fn in_order(mut changes: Vec<TreeChange>) -> Vec<TreeChange> {
+	changes.sort_by(|a, b| a.path.cmp(&b.path));
+	changes.dedup();
+	let coming: BTreeSet<String> = (changes.iter())
+		.filter(|change| change.change != Change::Deleted)
+		.map(|change| change.path.clone())
+		.collect();
+	let new: BTreeSet<String> = (changes.iter())
+		.filter(|change| change.change == Change::New)
+		.map(|change| change.path.clone())
+		.collect();
+	changes.retain(|change| match change.change {
+		Change::New if change.path.ends_with('/') => {
+			let mut after = coming.range(change.path.clone()..).skip(1);
+			!after
+				.next()
+				.is_some_and(|path| path.starts_with(&change.path))
 		}
+		Change::Edited | Change::Executable(_) => !new.contains(&change.path),
+		_ => true,
+	});
+	changes
+}
+
+/// The entries of the log, newest first, with what one device saved outside commits, one save
+/// soon after another, as one entry.
+fn saves_together(entries: impl Iterator<Item = TreeLogEntry>) -> Vec<TreeLogEntry> {
+	let mut together: Vec<TreeLogEntry> = Vec::new();
+	// When the oldest save of the last entry was made.
+	let mut oldest = 0;
+	for entry in entries {
+		if let Some(last) = together.last_mut()
+			&& last.revision.is_none()
+			&& entry.revision.is_none()
+			&& last.author == entry.author
+			&& last.in_copy == entry.in_copy
+			&& oldest <= entry.at.saturating_add(SOON)
+		{
+			last.changes.extend(entry.changes);
+			last.changes = in_order(std::mem::take(&mut last.changes));
+			last.repositories.extend(entry.repositories);
+			last.repositories = in_order(std::mem::take(&mut last.repositories));
+			oldest = entry.at;
+			continue;
+		}
+		oldest = entry.at;
+		together.push(entry);
 	}
-	Ok(commits)
+	together
 }
 
-/// What the changes to a tree's files, links and Git repositories told, as its log reads
-/// them.
-struct Told {
-	/// What each change said of each of them, by change and when it was recorded: a purge
-	/// states parts of several changes again, each with the time of the change it came from.
-	by_change: BTreeMap<(Hash, Timestamp), BTreeMap<EntityId, Said>>,
-	/// The paths of each over time, in order.
-	paths: BTreeMap<EntityId, Vec<(Timestamp, String)>>,
-	/// Which of them are Git repositories.
-	repositories: BTreeSet<EntityId>,
-	/// The parts of commits that recorded them, or the tree, but their first parts: the
-	/// revision each names, and its change, with when it was recorded.
-	parts: Vec<(EntityId, Option<(Hash, Timestamp)>)>,
+/// What something in a folder is to the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+	Folder,
+	Repository,
+	/// A file or a link.
+	File,
 }
 
-impl Told {
-	/// What the tree holds at `path` as it is `now`, or else held there last: a file or a
-	/// link before a Git repository.
+/// Values of one field over time, in order.
+type OverTime<T> = BTreeMap<EntityId, Vec<((Timestamp, StatementId), T)>>;
+
+/// What changes told of all that is in a folder, or ever was.
+struct Past {
+	/// The folder, and those shown as one with it.
+	roots: BTreeSet<EntityId>,
+	/// The top of the space, where something without a home is.
+	top: EntityId,
+	kinds: BTreeMap<EntityId, Kind>,
+	names: OverTime<String>,
+	homes: OverTime<EntityId>,
+	/// What each change said of each of them, by the change, or the one it came from if a purge
+	/// stated it again, and when it was recorded.
+	told: BTreeMap<(ChangeId, Timestamp), BTreeMap<EntityId, Said>>,
+}
+
+impl Past {
+	/// Reads what changes told of all that is, or ever was, in the folders `roots`.
+	fn read<S: Statements>(
+		state: &State<S>,
+		reading: &Reading<'_>,
+		roots: &BTreeSet<EntityId>,
+	) -> Result<Self, NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
+		let storage = state.storage();
+		let mut past = Self {
+			roots: roots.clone(),
+			top: top(reading.space),
+			kinds: BTreeMap::new(),
+			names: BTreeMap::new(),
+			homes: BTreeMap::new(),
+			told: BTreeMap::new(),
+		};
+		// Everything that has ever had a home, by its homes.
+		let mut inside: BTreeMap<EntityId, BTreeSet<EntityId>> = BTreeMap::new();
+		for recorded in storage.in_field(&PARENT_FOLDER)? {
+			if let Value::Reference(home) = recorded.statement.value {
+				let entity = state.canonical(recorded.statement.entity)?;
+				let home = state.canonical(home)?;
+				inside.entry(home).or_default().insert(entity);
+				let at = (recorded.at, recorded.statement.id);
+				past.homes.entry(entity).or_default().push((at, home));
+			}
+		}
+		if roots.contains(&past.top) {
+			for recorded in storage.in_field(&fields::TYPE)? {
+				let entity = state.canonical(recorded.statement.entity)?;
+				if !past.homes.contains_key(&entity)
+					&& recorded.statement.value.as_text().is_some_and(is_kept)
+					&& storage.of_field(entity, &IN_TREE)?.is_empty()
+				{
+					inside.entry(past.top).or_default().insert(entity);
+				}
+			}
+		}
+		let mut found = BTreeSet::new();
+		let mut waiting: Vec<EntityId> = roots.iter().copied().collect();
+		while let Some(folder) = waiting.pop() {
+			for &entity in inside.get(&folder).into_iter().flatten() {
+				if !roots.contains(&entity) && found.insert(entity) {
+					waiting.push(entity);
+				}
+			}
+		}
+		for entity in found {
+			past.read_one(state, reading, entity)?;
+		}
+		for homes in past.homes.values_mut() {
+			homes.sort();
+		}
+		for names in past.names.values_mut() {
+			names.sort();
+		}
+		Ok(past)
+	}
+
+	/// Reads what changes told of one thing.
+	fn read_one<S: Statements>(
+		&mut self,
+		state: &State<S>,
+		reading: &Reading<'_>,
+		entity: EntityId,
+	) -> Result<(), NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
+		let storage = state.storage();
+		let mut kind = None;
+		let mut told: Vec<((ChangeId, Timestamp), FieldName, Option<Value>)> = Vec::new();
+		for (field, ids) in storage.of_entity(entity)? {
+			for id in ids {
+				let Some(recorded) = storage.get(id)? else {
+					continue;
+				};
+				let value = &recorded.statement.value;
+				if field == fields::TYPE
+					&& let Some(name) = value.as_text()
+				{
+					kind = match name {
+						name if name == GIT_REPOSITORY.as_str() => Some(Kind::Repository),
+						name if name == FOLDER.as_str() => Some(Kind::Folder),
+						name if is_kept(name) => Some(Kind::File),
+						_ => kind,
+					};
+				}
+				if field == fields::NAME
+					&& let Some(name) = value.as_name_text()
+				{
+					let at = (recorded.at, id);
+					let name = Name::new(name).full().to_owned();
+					self.names.entry(entity).or_default().push((at, name));
+				}
+				if let Some(change) = change_of(reading, &recorded)? {
+					told.push(((change, recorded.at), field.clone(), Some(value.clone())));
+				}
+				// A record of a repository may only lose a value, such as a remote.
+				if RECORD.contains(&field) {
+					for removal in storage.removals(id)? {
+						if let Some(change) = removal.change.map(ChangeId::from_hash) {
+							let from = reading.changes.removal_restated_from(change, id)?;
+							let made = (from.unwrap_or(change), removal.at);
+							told.push((made, field.clone(), None));
+						}
+					}
+				}
+			}
+		}
+		let Some(kind) = kind else {
+			return Ok(());
+		};
+		self.kinds.insert(entity, kind);
+		for (change, field, value) in told {
+			let about = self.told.entry(change).or_default();
+			let said = about.entry(entity).or_default();
+			match value {
+				Some(value) => drop(said.fields.insert(field, value)),
+				None => said.removed = true,
+			}
+		}
+		Ok(())
+	}
+
+	/// The path that something had at a moment, or before it, if it was in the folder then,
+	/// with the folders that it was in, the innermost first.
+	fn way_to(
+		&self,
+		entity: EntityId,
+		at: Timestamp,
+		before: bool,
+	) -> Option<(String, Vec<EntityId>)> {
+		let mut names = Vec::new();
+		let mut way = Vec::new();
+		let mut next = entity;
+		while !self.roots.contains(&next) {
+			if way.contains(&next) {
+				return None;
+			}
+			names.push(last_by(&self.names, next, at, before)?);
+			way.push(next);
+			let home = last_by(&self.homes, next, at, before);
+			next = home.copied().unwrap_or(self.top);
+			if next == self.top && !self.roots.contains(&self.top) {
+				return None;
+			}
+		}
+		let path = (names.iter().rev()).fold(String::new(), |path, name| joined(&path, name));
+		way.remove(0);
+		Some((path, way))
+	}
+
+	/// The path that something had at a moment, or before it, if it was in the folder then.
+	fn path(&self, entity: EntityId, at: Timestamp, before: bool) -> Option<String> {
+		self.way_to(entity, at, before).map(|(path, _)| path)
+	}
+
+	/// Whether what a change said at a moment is about `chosen`: about it, about something in
+	/// it, or about where a folder that it was in is.
+	fn is_about(&self, about: &BTreeMap<EntityId, Said>, chosen: EntityId, at: Timestamp) -> bool {
+		let within = |inner: EntityId, outer: EntityId| {
+			[true, false].into_iter().any(|before| {
+				self.way_to(inner, at, before)
+					.is_some_and(|(_, way)| way.contains(&outer))
+			})
+		};
+		about.iter().any(|(&entity, said)| {
+			entity == chosen
+				|| within(entity, chosen)
+				|| (said.is_of_place() && !said.has(&fields::TYPE) && within(chosen, entity))
+		})
+	}
+
+	/// What the folder holds at `path` as it is `now`, or else held there last: a file or a
+	/// link before a folder, and that before a Git repository.
 	fn held_at(&self, path: &str, now: &TreeState) -> Option<EntityId> {
 		let file = now.by_path.get(path).map(|current| current.entity);
+		let folder = || now.folders.get(path)?.first().copied();
 		let repository = || {
 			let mut recorded = now.repositories.values();
 			recorded
@@ -941,353 +962,96 @@ impl Told {
 		};
 		// Of what is gone, what came to the path last.
 		let gone = || {
-			let deleted_file = now.deleted.get(path).map(|current| current.entity);
-			let repositories = self.repositories.iter().copied().filter(|entity| {
-				let last = self.paths.get(entity).and_then(|list| list.last());
-				last.is_some_and(|(_, last)| last == path)
-			});
-			let came = |entity: &EntityId| {
-				let list = self.paths.get(entity).and_then(|list| list.last());
-				list.map(|(at, _)| *at)
+			let came = |entity: EntityId| {
+				let last = |at: Option<&(Timestamp, StatementId)>| at.map(|(at, _)| *at);
+				let name = self.names.get(&entity).and_then(|list| list.last());
+				let home = self.homes.get(&entity).and_then(|list| list.last());
+				last(name.map(|(at, _)| at)).max(last(home.map(|(at, _)| at)))
 			};
-			deleted_file
-				.into_iter()
-				.chain(repositories)
-				.max_by_key(came)
+			(self.kinds.keys().copied())
+				.filter(|&entity| {
+					let last = came(entity).and_then(|at| self.path(entity, at, false));
+					last.is_some_and(|last| last == path)
+				})
+				.max_by_key(|&entity| came(entity))
 		};
-		file.or_else(repository).or_else(gone)
+		file.or_else(folder).or_else(repository).or_else(gone)
 	}
-}
 
-/// What each change said of each entity among `entities`, revisions aside; each one's
-/// paths over time; and the parts of commits that recorded them or `tree`, which name their
-/// revisions on them.
-fn told_by_changes<S: Statements>(
-	state: &State<S>,
-	tree: EntityId,
-	entities: &[EntityId],
-	revisions: &BTreeMap<EntityId, Revision>,
-) -> Result<Told, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let storage = state.storage();
-	let mut told = Told {
-		by_change: BTreeMap::new(),
-		paths: BTreeMap::new(),
-		repositories: BTreeSet::new(),
-		parts: Vec::new(),
-	};
-	let mut part = |recorded: &nibkeep_model::storage::Recorded<'_>| {
-		if recorded.statement.field == COMMITTED_IN
-			&& let Value::Reference(revision) = recorded.statement.value
-		{
-			let change = recorded.change.map(|change| (change, recorded.at));
-			told.parts.push((revision, change));
+	/// What a change that said `said` of something did to it, at the path it had then, or
+	/// before for what it moved or took away.
+	fn what_it_did(&self, (entity, said): (EntityId, &Said), at: Timestamp) -> Option<TreeChange> {
+		let kind = self.kinds[&entity];
+		let shown = |path: String| match kind {
+			Kind::Folder => format!("{path}/"),
+			_ => path,
+		};
+		// Only a path that a folder on a disk may hold shows, as in a diff.
+		let safe = |path: Option<String>| path.filter(|path| is_safe_tree_path(path));
+		let now = safe(self.path(entity, at, false));
+		let before = safe(self.path(entity, at, true));
+		let change = |path: String, change: Change| Some(TreeChange { path, change });
+		if said.fields.get(&fields::DELETED) == Some(&Value::Boolean(true)) {
+			return change(shown(before.or(now)?), Change::Deleted);
 		}
-	};
-	for id in storage.of_field(tree, &COMMITTED_IN)? {
-		if let Some(recorded) = storage.get(id)? {
-			part(&recorded);
+		if said.has(&fields::TYPE) {
+			return change(shown(now?), Change::New);
 		}
-	}
-	for &entity in entities {
-		if revisions.contains_key(&entity) {
-			continue;
-		}
-		let mut repository = false;
-		for (field, ids) in storage.of_entity(entity)? {
-			for id in ids {
-				let Some(recorded) = storage.get(id)? else {
-					continue;
-				};
-				part(&recorded);
-				repository |= field == fields::TYPE
-					&& recorded.statement.value == Value::Text(GIT_REPOSITORY.to_string());
-				if field == TREE_PATH
-					&& let Value::Text(path) = &recorded.statement.value
-				{
-					told.paths
-						.entry(entity)
-						.or_default()
-						.push((recorded.at, path.clone()));
+		if said.is_of_place() {
+			match (before, &now) {
+				// Moved into the folder, or out of it.
+				(None, Some(now)) => return change(shown(now.clone()), Change::New),
+				(Some(before), None) => return change(shown(before), Change::Deleted),
+				(Some(before), Some(now)) if before != *now => {
+					let from = shown(before);
+					return change(shown(now.clone()), Change::Moved { from });
 				}
-				let Some(change) = recorded.change else {
-					continue;
-				};
-				let said = told
-					.by_change
-					.entry((change, recorded.at))
-					.or_default()
-					.entry(entity)
-					.or_default();
-				said.fields
-					.insert(field.clone(), recorded.statement.value.clone());
-				said.statements.insert(id);
+				_ => {}
 			}
 		}
-		// Only of those once said to be one is the kind read, as most are files.
-		if repository && kind_in_tree(state, entity, tree)? == Some(Kind::Repository) {
-			told.repositories.insert(entity);
-		}
-	}
-	for list in told.paths.values_mut() {
-		list.sort();
-	}
-	Ok(told)
-}
-
-/// A revision that the tree does not hold.
-struct NoRevision(EntityId);
-
-impl From<NoRevision> for NodeError {
-	fn from(NoRevision(revision): NoRevision) -> Self {
-		Self::NoRevision(revision.to_string())
-	}
-}
-
-/// What a change that said `said` of a file or link, or of a Git repository if `repository`,
-/// did to it, at the path it had then, or before it for a move.
-fn what_it_did(
-	(said, repository): (&Said, bool),
-	now: Option<String>,
-	before: Option<String>,
-) -> Option<TreeChange> {
-	let has = |field: &FieldName| said.fields.contains_key(field);
-	// A repository shows only at a path that a tree may hold, as in a diff.
-	let path = now.filter(|path| !repository || is_safe_tree_path(path))?;
-	let change = if has(&fields::TYPE) {
-		Change::New
-	} else if said.fields.get(&fields::DELETED) == Some(&Value::Boolean(true)) {
-		Change::Deleted
-	} else if has(&TREE_PATH) {
-		match before {
-			Some(from) if from != path => Change::Moved { from },
-			_ => Change::Edited,
-		}
-	} else if repository {
-		// A commit names its revision on each repository whose record it changed, also where
-		// it only took something away, such as a remote, and so stated nothing else.
-		let record = [
-			GIT_REMOTE,
-			GIT_BRANCH,
-			GIT_UPSTREAM,
-			GIT_UPSTREAM_BRANCH,
-			GIT_COMMIT,
-			COMMITTED_IN,
-		];
-		if !record.iter().any(has) {
-			return None;
-		}
-		Change::Edited
-	} else if has(&CONTENT) || has(&SECRET_CONTENT) || has(&SIZE) || has(&LINK_TARGET) {
-		// A secret file's new version is sealed, and shows by its size, which is ordinary.
-		Change::Edited
-	} else if let Some(Value::Boolean(executable)) = said.fields.get(&EXECUTABLE) {
-		Change::Executable(*executable)
-	} else {
-		return None;
-	};
-	Some(TreeChange { path, change })
-}
-
-/// The revisions of a tree, by ID.
-fn revisions_of<S: Statements>(
-	stored: &nibkeep_store::StoredLog,
-	state: &State<S>,
-	tree: EntityId,
-) -> Result<BTreeMap<EntityId, Revision>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let tree = state.canonical(tree)?;
-	let mut revisions = BTreeMap::new();
-	for entity in stored.find(&IN_TREE, &Value::Reference(tree))? {
-		let entity = state.canonical(entity)?;
-		if !state.types(entity)?.contains(&REVISION) {
-			continue;
-		}
-		let first_value = |field: &FieldName| -> Result<Option<Value>, NodeError> {
-			let mut current = state.current(entity, field)?;
-			current.sort_by_key(|statement| statement.id);
-			Ok(current.first().map(|statement| statement.value.clone()))
-		};
-		let message = match first_value(&MESSAGE)? {
-			Some(Value::Text(message)) => Some(message),
-			_ => None,
-		};
-		let parts = match first_value(&PARTS)? {
-			Some(Value::Integer(parts)) => u64::try_from(parts).ok(),
-			_ => None,
-		};
-		revisions.insert(entity, Revision { message, parts });
-	}
-	Ok(revisions)
-}
-
-/// The first part of a revision's commit, which made the revision: by the first statement
-/// of its type.
-fn first_part<S: Statements>(
-	state: &State<S>,
-	revision: EntityId,
-) -> Result<Option<PartHere>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let Some(id) = state
-		.storage()
-		.of_field(revision, &fields::TYPE)?
-		.into_iter()
-		.min()
-	else {
-		return Ok(None);
-	};
-	Ok(state.storage().get(id)?.map(|recorded| PartHere {
-		statement: id,
-		at: recorded.at,
-		change: recorded.change,
-		restated: recorded.restated.is_some(),
-	}))
-}
-
-/// The parts of a revision's commit that are here, but its first: each names the revision on
-/// the entity it recorded ([technical design: one entity per change]), a statement that history keeps when a later
-/// commit records the entity again, and that a purge of the entity's other values states
-/// again.
-///
-/// [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
-pub(super) fn parts_here<S: Statements>(
-	state: &State<S>,
-	revision: EntityId,
-) -> Result<Vec<PartHere>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let storage = state.storage();
-	let mut parts = Vec::new();
-	for id in storage.referring_to(revision)? {
-		if let Some(recorded) = storage.get(id)?
-			&& recorded.statement.field == COMMITTED_IN
-		{
-			parts.push(PartHere {
-				statement: id,
-				at: recorded.at,
-				change: recorded.change,
-				restated: recorded.restated.is_some(),
-			});
-		}
-	}
-	Ok(parts)
-}
-
-/// The moment to read a tree as of, for `millis`: that moment, or, if a commit's parts were
-/// recorded both by it and after it, the moment before the earliest such commit's first, so
-/// that a view of a moment never shows a commit in part ([technical design: one entity per change]). A commit's
-/// parts are made at its moment, but its device takes in what others wrote between batches
-/// of them, and its clock moves past any later change it takes in.
-///
-/// [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
-fn before_commits_under_way<S: Statements>(
-	stored: &nibkeep_store::StoredLog,
-	state: &State<S>,
-	tree: EntityId,
-	millis: u64,
-) -> Result<u64, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	// When each part of each commit was recorded.
-	let mut commits: Vec<Vec<u64>> = Vec::new();
-	for &revision in revisions_of(stored, state, tree)?.keys() {
-		let parts: Vec<u64> = first_part(state, revision)?
-			.into_iter()
-			.chain(parts_here(state, revision)?)
-			.map(|part| part.at.millis())
-			.collect();
-		commits.push(parts);
-	}
-	let mut moment = millis;
-	loop {
-		let under_way = commits
-			.iter()
-			.filter(|parts| {
-				parts.iter().any(|&at| at <= moment) && parts.iter().any(|&at| at > moment)
-			})
-			.filter_map(|parts| parts.iter().min().copied())
-			.min();
-		match under_way {
-			Some(first) if first > 0 => moment = first - 1,
-			Some(_) => return Ok(0),
-			None => return Ok(moment),
-		}
-	}
-}
-
-/// Whether `revision` is a revision of `tree`.
-fn is_revision_of<S: Statements>(
-	state: &State<S>,
-	revision: EntityId,
-	tree: EntityId,
-) -> Result<bool, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let tree = state.canonical(tree)?;
-	if !state.types(revision)?.contains(&REVISION) {
-		return Ok(false);
-	}
-	for statement in state.current(revision, &IN_TREE)? {
-		if let Value::Reference(of) = statement.value
-			&& state.canonical(of)? == tree
-		{
-			return Ok(true);
-		}
-	}
-	Ok(false)
-}
-
-/// The change that made an entity, by the first statement of its type.
-fn type_change<S: Statements>(
-	state: &State<S>,
-	entity: EntityId,
-) -> Result<Option<ChangeId>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	Ok(first_part(state, entity)?.and_then(|part| part.change.map(ChangeId::from_hash)))
-}
-
-/// What the purges of a space stated again of the changes they purged, by change.
-fn restated_by_purges(open: &Space) -> Result<BTreeMap<ChangeId, Vec<Operation>>, NodeError> {
-	let log = open.stored.log();
-	let mut restated: BTreeMap<ChangeId, Vec<Operation>> = BTreeMap::new();
-	for change in log.changes()? {
-		if change.purges().is_empty() {
-			continue;
-		}
-		if let Ok(Some(payload)) = log.payload(change.id(), &open.keys) {
-			for (of, again) in payload.restated {
-				let sealed = opened(log, again.sealed.keys());
-				let operations = restated.entry(of).or_default();
-				operations.extend(again.operations);
-				operations.extend(sealed);
+		let did = match kind {
+			Kind::Folder => return None,
+			Kind::Repository => (said.removed || RECORD.iter().any(|field| said.has(field)))
+				.then_some(Change::Edited),
+			// A secret file's new version is sealed, and shows by its size, which is ordinary.
+			Kind::File
+				if [CONTENT, SECRET_CONTENT, SIZE, LINK_TARGET]
+					.iter()
+					.any(|field| said.has(field)) =>
+			{
+				Some(Change::Edited)
 			}
-		}
+			Kind::File => match said.fields.get(&EXECUTABLE) {
+				Some(Value::Boolean(executable)) => Some(Change::Executable(*executable)),
+				_ => None,
+			},
+		};
+		change(now?, did?)
 	}
-	Ok(restated)
 }
 
-/// The secret statements of `sealed` that this replica opened, as its secrets are unlocked,
-/// asserted: what a replay of a change's payload adds to its operations.
-fn opened<'a>(
-	log: &nibkeep_log::Log<nibkeep_store::StateFile, nibkeep_store::LogFile>,
-	sealed: impl Iterator<Item = &'a StatementId>,
-) -> Vec<Operation> {
-	let storage = log.state().storage();
-	sealed
-		.filter_map(|id| storage.get(*id).ok().flatten())
-		.map(|recorded| Operation::assert(recorded.statement.into_owned()))
-		.collect()
+/// The fields that record a Git repository, but for where it is.
+const RECORD: [FieldName; 5] = [
+	GIT_REMOTE,
+	GIT_BRANCH,
+	GIT_UPSTREAM,
+	GIT_UPSTREAM_BRANCH,
+	GIT_COMMIT,
+];
+
+/// Whether something of the type `name` is kept in folders.
+fn is_kept(name: &str) -> bool {
+	[FILE, SECRET_FILE, SYMBOLIC_LINK, FOLDER, GIT_REPOSITORY]
+		.iter()
+		.any(|kind| kind.as_str() == name)
+}
+
+/// The last value of something by a moment, or before it.
+fn last_by<T>(over_time: &OverTime<T>, of: EntityId, at: Timestamp, before: bool) -> Option<&T> {
+	let list = over_time.get(&of)?;
+	(list.iter().rev())
+		.find(|((when, _), _)| if before { *when < at } else { *when <= at })
+		.map(|(_, value)| value)
 }
 
 /// The lines of a text, without their ends.

@@ -773,15 +773,18 @@ impl Library {
 	}
 
 	/// The media type of a content of a space, if it is the current content of a file that is
-	/// neither gone nor a tree's, and an image or a video, as the file's media type says.
+	/// neither gone nor in a folder kept by commits, and an image or a video, as the file's
+	/// media type says.
 	fn picture_type(&self, space: SpaceId, content: &Hash) -> Result<Option<String>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
+		let mut kept = self.kept_by_commits(space)?;
 		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
 			if !state.types(file)?.contains(&FILE)
 				|| gone(state, file)?
 				|| !state.current(file, &IN_TREE)?.is_empty()
+				|| kept.holds(file)?
 			{
 				continue;
 			}
@@ -812,17 +815,22 @@ impl Library {
 	}
 
 	/// The files of a space whose current content is an image or a video, as its media type
-	/// says, but those of trees and those deleted or moved away: each content once.
+	/// says, but those in folders kept by commits, and those deleted or moved away: each
+	/// content once.
 	fn pictures(&self, space: SpaceId) -> Result<BTreeMap<Hash, Picture>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
+		let mut kept = self.kept_by_commits(space)?;
 		let mut pictures = BTreeMap::new();
 		for file in open
 			.stored
 			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
 		{
 			let file = state.canonical(file)?;
-			if gone(state, file)? || !state.current(file, &IN_TREE)?.is_empty() {
+			if gone(state, file)?
+				|| !state.current(file, &IN_TREE)?.is_empty()
+				|| kept.holds(file)?
+			{
 				continue;
 			}
 			let Some((content, statement)) =

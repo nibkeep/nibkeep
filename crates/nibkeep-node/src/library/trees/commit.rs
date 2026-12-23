@@ -1,9 +1,9 @@
-//! Committing to a tree: what changed in its copy, sealed into the store and recorded in
-//! parts made one after another: a first that makes the commit's revision, with its message,
-//! then a part for each entity it records, which names the revision ([trees] and
-//! [one entity per change] in the technical design).
+//! Committing in a place: what changed in its copy, sealed into the store and recorded by one
+//! commit, saved all at once: the change that names the state of the folder, with the message,
+//! and then its parts, each about one entity: folders, files and links, Git repositories, and
+//! last the deletions ([places] and [one entity per change] in the technical design).
 //!
-//! [trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 //! [one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,64 +13,78 @@ use std::time::SystemTime;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_files::name_of_change;
+use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Name, Operation, State, Statement, Value, fields};
 use nibkeep_std::{
-	COMMITTED_IN, CONTENT, EXECUTABLE, FILE, IN_TREE, LINK_TARGET, MEDIA_TYPE, MESSAGE, PARTS,
-	REVISION, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, TREE_PATH,
+	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, PARENT_FOLDER,
+	PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, UP_TO,
 };
 
-use super::compare::{Pending, is_executable};
-use super::index::{Entry, Index, Version};
+use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
+use super::index::{Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
+use super::layout::{Layout, is_within, renamed};
 use super::locate::{Located, located};
 use super::repositories::{Plan, Scope};
-use super::walk::{Found, FoundKind, look, nanos, open_found};
-use super::{Change, Commit, Committed, Purged, TreeChange, TreeState};
+use super::state::{TreeState, split};
+use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
+use super::{Change, Commit, Committed, Purged, TreeChange};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
 use crate::library::files::HEAD;
 use crate::library::policies;
 
-/// How many parts of a commit go in one batch of changes, which holds up the space's other
-/// writers until it is saved.
-const PARTS_IN_A_BATCH: usize = 1_000;
-
-/// A part of a commit after its first, which makes the revision: what it records of one
-/// entity, and what the index takes in once it is saved.
-struct Part {
-	/// The entity it records, on which it names the commit's revision, which counts it; none
-	/// for a change saved with the commit that is no part of it, as the record of the tree's
-	/// folder on this device, which no other device waits for.
-	entity: Option<EntityId>,
-	/// What it records; nothing for a change that only the index takes in, as of a path
-	/// alone.
-	operations: Vec<Operation>,
-	indexing: Indexing,
-	/// Of a part that deletes a file, every file that the deletion of its path deletes, a
-	/// double at the path too, each with the statements behind it that the deletion builds
-	/// on, which must still be all once the parts are saved: if one file moved on, the
-	/// deletion of the path waits whole.
-	deleting: Vec<(EntityId, BTreeSet<StatementId>)>,
+/// What a commit records first where it makes a place, once the lock is held and the types are
+/// installed.
+pub(super) struct Founding {
+	/// What makes the folder, the commit's first part.
+	pub(super) folder: Vec<Operation>,
+	/// What records its place on this device, which is no part of the commit, and which no
+	/// other replica counts.
+	pub(super) place: Vec<Operation>,
+	/// The place, as the index keeps it.
+	pub(super) kept: Kept,
 }
 
-/// What the index takes in once a part is saved, and what the commit says it recorded.
-#[derive(Default)]
-struct Indexing {
-	removed: Vec<String>,
-	set: Vec<(String, Entry)>,
-	/// The paths of the conflicts whose settlement the part recorded.
-	settled: Vec<String>,
-	/// Whether the part ends what the commit records of Git repositories.
-	holds: bool,
-	/// What it recorded of a file or a link, by path.
-	change: Option<TreeChange>,
-	/// The version of a secret file it recorded, whose sealed hashes the index keeps.
-	secret: Option<(EntityId, Hash)>,
+/// What a commit takes of what changed in a place.
+pub(super) struct Takes {
+	/// The files and links, each with what sealing its copy found, if it was sealed.
+	files: Vec<(Pending, Option<Sealed>)>,
+	folders: Vec<PendingFolder>,
+	repositories: Plan,
 }
 
-/// A change to record, with its content sealed, the entity it leaves at its path, and its
-/// operations.
+impl Takes {
+	/// Moves alone.
+	pub(super) fn moving(files: Vec<Pending>, folders: Vec<PendingFolder>) -> Self {
+		Self {
+			files: files.into_iter().map(|pending| (pending, None)).collect(),
+			folders,
+			repositories: Plan::default(),
+		}
+	}
+}
+
+/// What a commit wrote into the space, for the index to take.
+pub(super) struct Written {
+	recording: Recording,
+	folders: Vec<PendingFolder>,
+	repositories: Plan,
+	/// The commit, unless nothing was left to record.
+	saved: Option<Saved>,
+}
+
+impl Written {
+	/// Whether it was cut short once it was saved, as [`Commit::cut_after`] asks.
+	fn is_cut_short(&self) -> bool {
+		self.saved.as_ref().is_some_and(|saved| saved.cut_short)
+	}
+}
+
+/// A change to a file or a link as a commit records it, with the entity it leaves at its path,
+/// and its operations.
 struct Recorded {
 	pending: Pending,
 	sealed: Option<Sealed>,
@@ -80,54 +94,108 @@ struct Recorded {
 	made_secret: Option<EntityId>,
 }
 
+/// What a commit records, and what that makes of the place.
+#[derive(Default)]
+struct Recording {
+	/// What each part says, of the entity it is about.
+	parts: Vec<(EntityId, Vec<Operation>)>,
+	files: Vec<Recorded>,
+	/// The held paths of the folders whose moves it records.
+	moved: BTreeSet<String>,
+	/// The new folders, by path on the disk.
+	made: BTreeMap<String, HeldFolder>,
+	/// The held paths of the folders it deletes, each with all that was in it.
+	deleted: Vec<String>,
+}
+
+/// A commit that was saved.
+pub(super) struct Saved {
+	/// Its entity.
+	pub(super) revision: EntityId,
+	/// The change that made it.
+	pub(super) change: ChangeId,
+	/// How many parts it has.
+	pub(super) parts: usize,
+	/// Whether it stops there, as [`Commit::cut_after`] asks.
+	cut_short: bool,
+}
+
+/// The entities of the folders that things go into, by path on the disk.
+struct Homes<'a> {
+	layout: &'a Layout,
+	state: &'a TreeState,
+	made: &'a BTreeMap<String, HeldFolder>,
+}
+
+impl Homes<'_> {
+	/// The folder at `at` on the disk where new things go; `None` if the space holds none
+	/// there, nor the commit makes one.
+	fn of(&self, at: &str) -> Option<EntityId> {
+		if let Some(made) = self.made.get(at) {
+			return made.entities.first().copied();
+		}
+		self.layout.entity_at(at).or_else(|| {
+			let path = self.layout.space_path(self.state, at);
+			self.state.folders.get(&path)?.first().copied()
+		})
+	}
+
+	/// The home that something at `at` on the disk gets, which is held at `held`: `None` if it
+	/// is in the folder that it was in, or one shown as it.
+	fn new_home(&self, held: &str, at: &str) -> Option<EntityId> {
+		let home = self.of(split(at).0)?;
+		let was = self.state.folders.get(split(held).0);
+		(!was.is_some_and(|was| was.contains(&home))).then_some(home)
+	}
+}
+
 impl Library {
-	/// Commits what changed in a tree's copy at `root`, as [`Library::commit_tree`] does,
-	/// with the records that start the tree in `founding`, an entity's in each, first after
-	/// the revision: as a part, with the entity it records, or as a change saved with the
-	/// commit, once the lock is held and the types installed.
+	/// Commits what changed in a place's copy at `root`, as [`Library::commit_tree`] does,
+	/// making the place first if `founding` says.
 	pub(super) fn commit_in(
 		&mut self,
 		space: SpaceId,
 		(tree, root): (EntityId, &Path),
 		commit: &Commit<'_>,
-		founding: Vec<(Option<EntityId>, Vec<Operation>)>,
+		founding: Option<Founding>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Committed, NodeError> {
-		let mut index = self.index()?;
+		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let whole_state = self.tree_state_known(space, tree, &index)?;
-		let apart = self.apart();
-		super::settle_tree((tree, root, &apart), &mut index, (&purged, &whole_state))?;
-		self.follow_cut_short(space, (tree, root, &apart), &mut index, &whole_state)?;
-		// What an update would bring: not the parts of another device's commit whose others
-		// have not arrived, but for deletions, which would take them too.
-		let heads_now = whole_state.heads.clone();
-		let state = self.state_to_pull(space, tree, whole_state, &index)?.state;
+		let state = if founding.is_some() {
+			TreeState::of_new_folder(tree)
+		} else {
+			self.state_in_line(space, (tree, root), &index, &purged)?
+		};
 		// Where content was purged, new files are read too, so that none holding it is
 		// sealed again.
 		let read_new = !purged.is_empty();
 		let mut compared =
 			self.compare(space, (tree, root), &state, &index, (&purged, read_new))?;
-		index.change(tree, &compared.forgotten, &compared.refreshed)?;
-		self.note_secrets(space, (tree, &index), &state, &compared.refreshed)?;
-		index.unmark(tree, &compared.unmarked)?;
-		let mut repositories = self.repositories_to_commit(
+		if founding.is_none() {
+			self.take_compared(space, tree, &index, (&state, &compared))?;
+		}
+		let repositories = self.repositories_to_commit(
 			space,
 			(tree, root, &index),
 			(&compared.repositories, commit),
+			(&state, &compared.layout),
 			rng,
 		)?;
-		// What a commit records of repositories goes in its last part, so that no device
-		// takes it before the commit is whole.
-		let recording_repositories = std::mem::take(&mut repositories.operations);
 		let whole = compared.known && commit.paths.is_empty();
 		if emptied(&compared, &repositories) && !commit.force {
 			return Err(NodeError::TreeEmptied(root.to_path_buf()));
 		}
+		// Whether the space holds what the copy lacks, which the commit then says.
+		let behind = compared.is_behind();
 		let mut pending = std::mem::take(&mut compared.pending);
-		deletions_behind(&mut pending, &state, &heads_now);
-		self.add_made_secret(root, (&state, commit), &mut pending);
-		let chosen = chosen(pending, commit)?;
+		let folders = std::mem::take(&mut compared.folders_pending);
+		self.add_made_secret(root, (&state, &compared.layout, commit), &mut pending);
+		let (chosen, folders) = chosen(
+			(pending, folders),
+			(commit, &repositories),
+			&compared.layout.new,
+		)?;
 		let unlocked =
 			self.secrets_for_commit(space, &chosen, (&state, commit), (wall_millis, rng))?;
 		let (chosen, left) = with_secrets(chosen, (&state, commit), unlocked)?;
@@ -135,72 +203,237 @@ impl Library {
 		// some paths leaves the rest as it found them.
 		let whole =
 			whole || (commit.paths.is_empty() && commit.force && compared.skipped.is_empty());
-		if chosen.is_empty() && founding.is_empty() && recording_repositories.is_empty() {
-			if whole {
-				index.know(tree)?;
-			}
-			// Repositories found where the tree records them, which this copy now holds.
-			hold(&index, tree, &repositories)?;
-			return Ok(Committed {
-				left,
-				..Committed::default()
-			});
-		}
 		// What each change records, sealed into the store first.
-		let recorded =
-			self.seal_and_record(space, tree, chosen, (&state, &purged), (wall_millis, rng))?;
-		let unprotected = unprotected(&recorded, &state, &purged);
-		let made_secret: Vec<EntityId> = recorded
-			.iter()
-			.filter_map(|recorded| recorded.made_secret)
-			.collect();
-		let records = (founding, recorded, recording_repositories);
-		let parts = self.commit_parts(space, tree, records, (&state, compared.read_at))?;
-		let count = parts
-			.iter()
-			.filter(|part| part.entity.is_some() && !part.operations.is_empty())
-			.count()
-			+ 1;
-		if count == 1 {
-			// Nothing to record: every copy changed while it was read, or what changed only
-			// the index takes in, as a path whose file the tree no longer holds.
-			let indexing = parts.into_iter().map(|part| part.indexing);
-			let mut nothing = Committed::default();
-			let secrets = take_in(&mut index, tree, indexing, &mut nothing)?.1;
-			self.note_secret_versions(space, (tree, &index), secrets)?;
-			hold(&index, tree, &repositories)?;
-			if whole {
-				index.know(tree)?;
-			}
-			return Ok(Committed {
-				left,
-				..Committed::default()
-			});
-		}
-		let mut committed = Committed {
-			repositories: repositories
-				.changes
-				.iter()
-				.map(|changed| changed.change.clone())
-				.collect(),
-			left,
-			unprotected,
-			made_secret,
-			..Committed::default()
+		let files = self.seal_copies(space, chosen, &purged, (wall_millis, rng))?;
+		let taking = Takes {
+			files,
+			folders,
+			repositories,
 		};
 		if let Some(meanwhile) = commit.meanwhile {
 			(meanwhile.0)();
 		}
-		let saving = (tree, commit, count);
-		let all = self.save_parts(
+		let place = Committing {
+			tree,
+			commit,
+			state: &state,
+			layout: &compared.layout,
+			purged: &purged,
+			read_at: compared.read_at,
+			behind,
+		};
+		let written = self.save_taken(
 			space,
-			saving,
-			parts,
-			(&mut index, &repositories, &mut committed),
+			&place,
+			(taking, founding),
+			&index,
 			(wall_millis, rng),
 		)?;
-		if all && whole {
+		if written.is_cut_short() {
+			return Ok(Committed::default());
+		}
+		let mut committed = self.take_written(space, &place, written, &index)?;
+		if whole {
 			index.know(tree)?;
+		}
+		committed.left = left;
+		Ok(committed)
+	}
+
+	/// Saves the commit of what `taking` holds, all of it or nothing, for
+	/// [`Library::take_written`] to take into the index.
+	///
+	/// What came into the space since the copy was compared, as by a sync, is looked at again
+	/// in the transaction that saves the commit: if some of it is to what the commit takes, it
+	/// is refused with [`NodeError::TreeStale`], and nothing is saved.
+	pub(super) fn save_taken(
+		&mut self,
+		space: SpaceId,
+		place: &Committing<'_>,
+		(taking, founding): (Takes, Option<Founding>),
+		index: &Index,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Written, NodeError> {
+		let tree = place.tree;
+		let Takes {
+			files,
+			folders,
+			repositories,
+		} = taking;
+		let seen = if founding.is_some() {
+			Taken::default()
+		} else {
+			self.taken_in(space, tree, index)?
+		};
+		let (folder, records, kept) = match founding {
+			Some(founding) => (Some(founding.folder), founding.place, Some(founding.kept)),
+			None => (None, Vec::new(), None),
+		};
+		let is_new = kept.is_some();
+		let (recording, saved) = self.batch_whole(space, |library| {
+			let now = if is_new {
+				None
+			} else {
+				library.state_now(space, tree, place.state, index)?
+			};
+			let state = now.as_ref().unwrap_or(place.state);
+			if let Some(now) = &now {
+				let behind = came_to((&files, &folders), (place.state, now), place.layout);
+				if !behind.is_empty() {
+					return Err(NodeError::TreeStale(behind));
+				}
+			}
+			let mut recording = library.record_parts(
+				space,
+				(files, &folders, &repositories),
+				(state, place.layout),
+				rng,
+			)?;
+			let mut parts = std::mem::take(&mut recording.parts);
+			if let Some(folder) = folder {
+				parts.insert(0, (tree, folder));
+			}
+			if !records.is_empty() {
+				library.commit(space, records, wall_millis, rng)?;
+			}
+			if parts.is_empty() {
+				return Ok((recording, None));
+			}
+			if !is_new {
+				index.about_to_record(tree)?;
+			}
+			// Named only where the space holds what the committed folder did not show.
+			let names = (place.behind || now.is_some()).then_some(&seen);
+			let saved = library.save_commit(
+				space,
+				(tree, place.commit.message, names),
+				(parts, place.commit.cut_after),
+				(wall_millis, rng),
+			)?;
+			Ok((recording, Some(saved)))
+		})?;
+		if let Some(kept) = kept {
+			index.keep_place(tree, &kept)?;
+		}
+		self.migrate_quietly(space, wall_millis, rng);
+		Ok(Written {
+			recording,
+			folders,
+			repositories,
+			saved,
+		})
+	}
+
+	/// Takes into the index what a commit recorded, and returns what that was.
+	pub(super) fn take_written(
+		&self,
+		space: SpaceId,
+		place: &Committing<'_>,
+		written: Written,
+		index: &Index,
+	) -> Result<Committed, NodeError> {
+		let (tree, state) = (place.tree, place.state);
+		let Written {
+			recording,
+			folders,
+			repositories,
+			saved,
+		} = written;
+		let mut committed = Committed {
+			unprotected: unprotected(&recording.files, state, place.purged),
+			made_secret: (recording.files.iter())
+				.filter_map(|recorded| recorded.made_secret)
+				.collect(),
+			..Committed::default()
+		};
+		let (mut after, moved) = place.layout.recorded(&recording.moved, &recording.made);
+		let held_now = |held: &str| renamed(held, &moved);
+		let (mut removed, mut set, mut settled) = (Vec::new(), BTreeMap::new(), Vec::new());
+		let mut secrets = Vec::new();
+		let entries = if recording.files.iter().any(|one| one.pending.alone) {
+			index.entries(tree)?
+		} else {
+			BTreeMap::new()
+		};
+		for one in &recording.files {
+			let pending = &one.pending;
+			let was = pending.held.as_deref().map(held_now);
+			let now = after.held_path(&pending.path);
+			if pending.settles.is_some() {
+				settled.extend(was.clone());
+				settled.extend(now.clone());
+			}
+			// Of a copy that was moved and edited, the place is recorded by itself. It still
+			// holds the version it was edited from, unless the commit records its edit too.
+			if pending.alone {
+				let entry = pending.held.as_ref().and_then(|held| entries.get(held));
+				if let (Some(entry), Some(now)) = (entry, &now) {
+					set.entry(now.clone()).or_insert_with(|| entry.clone());
+				}
+				removed.extend(was.filter(|was| Some(was) != now.as_ref()));
+				committed.changes.push(one.change());
+				continue;
+			}
+			match (index_entry(one, state, place.read_at), now) {
+				(Some(entry), Some(now)) => {
+					removed.extend(was.filter(|was| *was != now));
+					if pending.secret
+						&& let Version::File { content, .. } = entry.version
+					{
+						secrets.push((entry.entity, content));
+						committed.secret.push(pending.path.clone());
+					}
+					set.insert(now, entry);
+				}
+				_ => removed.extend(was),
+			}
+			committed.changes.push(one.change());
+		}
+		for deleted in &recording.deleted {
+			after.forget(&held_now(deleted));
+		}
+		let recorded: Vec<PendingFolder> = (folders.iter())
+			.filter(|folder| match (&folder.held, &folder.change) {
+				(Some(held), Change::Moved { .. }) => recording.moved.contains(held),
+				(Some(held), _) => {
+					let gone = |deleted: &String| held == deleted || is_within(held, deleted);
+					recording.deleted.iter().any(gone)
+				}
+				(None, _) => recording.made.contains_key(&folder.path),
+			})
+			.cloned()
+			.collect();
+		let listed = folder_changes(&recorded, &committed.changes);
+		committed.changes.extend(listed);
+		committed.changes.sort_by(|a, b| a.path.cmp(&b.path));
+		committed.changes.dedup();
+		committed.secret.sort();
+		committed.secret.dedup();
+		let taken = saved.as_ref().map(|saved| Taken {
+			up_to: BTreeSet::new(),
+			commits: BTreeSet::from([saved.change]),
+		});
+		let set: Vec<(String, Entry)> = set.into_iter().collect();
+		// The commit builds on all that the place had taken in, so it stands for that too.
+		index.take(
+			tree,
+			&Taking {
+				renamed: &moved,
+				removed: &removed,
+				set: &set,
+				folders: Some(&after.held),
+				taken: taken.as_ref(),
+			},
+		)?;
+		index.forget_conflicts(tree, &settled)?;
+		self.note_secret_versions(space, (tree, index), secrets)?;
+		hold(index, tree, &repositories, (&after, &moved))?;
+		if let Some(saved) = saved {
+			committed.revision = Some(saved.revision);
+			committed.parts = saved.parts;
+			committed.repositories = (repositories.changes.iter())
+				.map(|changed| changed.change.clone())
+				.collect();
 		}
 		Ok(committed)
 	}
@@ -238,325 +471,227 @@ impl Library {
 		}
 	}
 
-	/// The parts of a commit, but its first, which makes the revision: each about one entity
-	/// ([technical design: one entity per change]), the tree's founding first, when it starts, with its folder
-	/// here beside; then each file and link; and last what it records of Git repositories,
-	/// so that no device takes them before the commit is whole.
-	///
-	/// [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
-	#[allow(clippy::type_complexity, reason = "what a commit records, read once")]
-	fn commit_parts(
+	/// What a folder holds now, if the space changed since `state` was read of it.
+	fn state_now(
 		&self,
 		space: SpaceId,
 		tree: EntityId,
-		(founding, recorded, repositories): (
-			Vec<(Option<EntityId>, Vec<Operation>)>,
-			Vec<Recorded>,
-			Vec<(EntityId, Vec<Operation>)>,
-		),
-		(state, read_at): (&TreeState, i64),
-	) -> Result<Vec<Part>, NodeError> {
-		let mut parts: Vec<Part> = founding
-			.into_iter()
-			.map(|(entity, operations)| Part {
-				entity,
-				operations,
-				indexing: Indexing::default(),
-				deleting: Vec::new(),
-			})
-			.collect();
-		for one in recorded {
-			parts.extend(self.file_parts(space, tree, one, state, read_at)?);
+		state: &TreeState,
+		index: &Index,
+	) -> Result<Option<TreeState>, NodeError> {
+		if self.space(space)?.stored.log().heads()? == state.read_up_to {
+			return Ok(None);
 		}
-		let last = repositories.len();
-		for (number, (entity, operations)) in repositories.into_iter().enumerate() {
-			parts.push(Part {
-				entity: Some(entity),
-				operations,
-				indexing: Indexing {
-					holds: number + 1 == last,
-					..Indexing::default()
-				},
-				deleting: Vec::new(),
-			});
-		}
-		Ok(parts)
+		self.tree_state_known(space, tree, index).map(Some)
 	}
 
-	/// Saves a commit of `count` parts: its revision first, then `parts`, in batches of
-	/// [`PARTS_IN_A_BATCH`], the index taking in each batch once it is saved, and the Git
-	/// repositories this copy holds once the commit is whole. Returns whether every part was
-	/// saved, rather than cut short as [`Commit::cut_after`] asks.
+	/// Saves a commit of the folder `tree`: the change that names its state, with `message`
+	/// and, if the space holds what the folder did not show, what it had `seen`; and then its
+	/// `parts`, in their order. It runs in a batch of the caller's, so nothing of this
+	/// replica's comes between them, and all of it is saved or nothing. With `cut_after`, only
+	/// as many parts are made.
+	pub(super) fn save_commit(
+		&mut self,
+		space: SpaceId,
+		(tree, message, seen): (EntityId, Option<&str>, Option<&Taken>),
+		(parts, cut_after): (Vec<(EntityId, Vec<Operation>)>, Option<usize>),
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Saved, NodeError> {
+		// What another device wrote in a type's old shape is no part of the commit: it moves
+		// to the newer one once this is saved.
+		let was = std::mem::replace(&mut self.migrating, true);
+		let saved = self.save_parts(
+			space,
+			(tree, message, seen),
+			(parts, cut_after),
+			(wall_millis, rng),
+		);
+		self.migrating = was;
+		saved
+	}
+
 	fn save_parts(
 		&mut self,
 		space: SpaceId,
-		(tree, commit, count): (EntityId, &Commit<'_>, usize),
-		parts: Vec<Part>,
-		(index, repositories, committed): (&mut Index, &Plan, &mut Committed),
+		(tree, message, seen): (EntityId, Option<&str>, Option<&Taken>),
+		(parts, cut_after): (Vec<(EntityId, Vec<Operation>)>, Option<usize>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
-	) -> Result<bool, NodeError> {
-		let cut_here = |made: usize| commit.cut_after.is_some_and(|after| made >= after);
-		if cut_here(0) {
-			return Ok(false);
+	) -> Result<Saved, NodeError> {
+		let count = parts.len();
+		let mut values = vec![NewValue::new(REVISION_OF, Value::Reference(tree))];
+		if let Some(message) = message.filter(|message| !message.is_empty()) {
+			values.push(NewValue::new(MESSAGE, Value::Text(message.to_owned())));
 		}
-		let mut parts = parts.into_iter().peekable();
-		let mut revision = None;
-		let mut held = false;
-		// The first file of the deletion whose parts are being saved, and whether a file of
-		// it moved on.
-		let mut deletion: Option<(EntityId, bool)> = None;
-		while revision.is_none() || parts.peek().is_some() {
-			// What the index takes in once the batch is saved, and not before: an index ahead
-			// of the log would take a version that the log never got for the copy's.
-			let mut indexing: Vec<Indexing> = Vec::new();
-			let mut left_behind: Vec<String> = Vec::new();
-			let mut made = committed.parts;
-			let in_group = |part: &Part, waiting: &Option<(EntityId, bool)>| {
-				waiting.as_ref().is_some_and(|(first, _)| {
-					part.deleting.first().map(|(file, _)| file) == Some(first)
-				})
-			};
-			let cut = self.batch(space, |library| {
-				if revision.is_none() {
-					let (made_now, operations) =
-						library.revision_operations(space, tree, commit.message, count, rng)?;
-					library.commit(space, operations, wall_millis, rng)?;
-					revision = Some(made_now);
-					made = 1;
-				}
-				let Some(revision) = revision else {
-					return Ok(false);
-				};
-				// A batch takes the parts of one path's deletion together, so that they
-				// are judged together.
-				let mut taken = 0;
-				while let Some(part) =
-					parts.next_if(|next| taken < PARTS_IN_A_BATCH || in_group(next, &deletion))
-				{
-					taken += 1;
-					// A deletion of which a file changed since the copy was read, as by a sync
-					// that arrived meanwhile: each of the path's parts counts, deleting
-					// nothing, and the deletion waits for a pull. Judged at the path's first
-					// part, before any of its files is deleted.
-					if !part.deleting.is_empty() && !in_group(&part, &deletion) {
-						let mut moved = false;
-						for (file, known) in &part.deleting {
-							moved |= library.moved_on(space, *file, known)?;
-						}
-						deletion = part.deleting.first().map(|(file, _)| (*file, moved));
-					}
-					if let Some(entity) = part.entity
-						&& !part.operations.is_empty()
-						&& in_group(&part, &deletion)
-						&& deletion.is_some_and(|(_, moved)| moved)
-					{
-						if cut_here(made) {
-							return Ok(true);
-						}
-						let operations =
-							library.part_operations(space, revision, entity, Vec::new(), rng)?;
-						library.commit(space, operations, wall_millis, rng)?;
-						made += 1;
-						if let Some(change) = &part.indexing.change {
-							left_behind.push(change.path.clone());
-						}
-						continue;
-					}
-					match (part.entity, part.operations.is_empty()) {
-						(_, true) => {}
-						(Some(entity), false) => {
-							if cut_here(made) {
-								return Ok(true);
-							}
-							let operations = library.part_operations(
-								space,
-								revision,
-								entity,
-								part.operations,
-								rng,
-							)?;
-							library.commit(space, operations, wall_millis, rng)?;
-							made += 1;
-						}
-						(None, false) => {
-							library.commit(space, part.operations, wall_millis, rng)?;
-						}
-					}
-					indexing.push(part.indexing);
-				}
-				Ok(cut_here(made) && parts.peek().is_some())
-			})?;
-			committed.revision = revision;
-			committed.parts = made;
-			committed.behind.extend(left_behind);
-			let (holds, secrets) = take_in(index, tree, indexing, committed)?;
-			self.note_secret_versions(space, (tree, index), secrets)?;
-			if holds {
-				hold(index, tree, repositories)?;
-				held = true;
-			}
-			if cut {
-				return Ok(false);
-			}
-		}
-		if !held {
-			hold(index, tree, repositories)?;
-		}
-		Ok(true)
-	}
-
-	/// The parts that record a change of a file or a link: one for each entity it records,
-	/// as a file that became a link is another entity, with what the index takes in going
-	/// with the last; or a part that records nothing, with what the index takes in, if the
-	/// change records nothing in the tree.
-	fn file_parts(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-		mut one: Recorded,
-		state: &TreeState,
-		read_at: i64,
-	) -> Result<Vec<Part>, NodeError> {
-		let mut indexing = Indexing::default();
-		if one.pending.settles.is_some() {
-			indexing.settled.push(one.pending.path.clone());
-		}
-		if let Change::Moved { from } = &one.pending.change {
-			indexing.removed.push(from.clone());
-			if one.pending.settles.is_some() {
-				indexing.settled.push(from.clone());
-			}
-		}
-		match index_entry(&one, state, read_at) {
-			Some(entry) => {
-				if one.pending.secret
-					&& let Version::File { content, .. } = entry.version
-				{
-					indexing.secret = Some((entry.entity, content));
-				}
-				indexing.set.push((one.pending.path.clone(), entry));
-			}
-			None => indexing.removed.push(one.pending.path.clone()),
-		}
-		indexing.change = Some(TreeChange {
-			path: one.pending.path.clone(),
-			change: one.pending.change.clone(),
-		});
-		// What cannot be told of an entity, which tree's records never hold, goes with the
-		// one the change leaves at its path.
-		let fallback = one.entity.or(one.pending.entity).unwrap_or(tree);
-		// Each file a deletion deletes, as a double at its path too, with what the tree
-		// showed of it, where it shows it.
-		let deleted = one.pending.change == Change::Deleted;
-		let deleting = |file: EntityId| {
-			let heads = state.heads.get(&file).filter(|_| deleted)?;
-			Some((file, heads.all().collect::<BTreeSet<StatementId>>()))
-		};
-		let operations = std::mem::take(&mut one.operations);
-		let by_entity: Vec<(EntityId, Vec<Operation>)> = self
-			.space(space)?
-			.by_entity(operations)?
+		values.push(NewValue::new(PARTS, Value::Integer(integer(count))));
+		for (field, changes) in seen
 			.into_iter()
-			.map(|(entity, operations)| (entity.unwrap_or(fallback), operations))
-			.collect();
-		let group: Vec<(EntityId, BTreeSet<StatementId>)> = by_entity
-			.iter()
-			.filter_map(|(entity, _)| deleting(*entity))
-			.collect();
-		let mut parts: Vec<Part> = by_entity
-			.into_iter()
-			.map(|(entity, operations)| Part {
-				entity: Some(entity),
-				operations,
-				indexing: Indexing::default(),
-				deleting: if group.iter().any(|(file, _)| *file == entity) {
-					group.clone()
-				} else {
-					Vec::new()
-				},
-			})
-			.collect();
-		match parts.last_mut() {
-			Some(last) => last.indexing = indexing,
-			None => parts.push(Part {
-				entity: None,
-				operations: Vec::new(),
-				indexing,
-				deleting: Vec::new(),
-			}),
-		}
-		Ok(parts)
-	}
-
-	/// Whether a file of a tree has statements of its content, path, executable bit or
-	/// deletions now that are not among `known`, as one that another device changed since.
-	fn moved_on(
-		&self,
-		space: SpaceId,
-		file: EntityId,
-		known: &BTreeSet<StatementId>,
-	) -> Result<bool, NodeError> {
-		let state = self.space(space)?.stored.log().state();
-		// The values that the tree's heads count, as the tree's state reads them.
-		let counted = |field: &FieldName, value: &Value| match value {
-			Value::Blob { .. } => *field == CONTENT || *field == SECRET_CONTENT,
-			Value::Text(_) => *field == LINK_TARGET || *field == TREE_PATH,
-			Value::Boolean(_) => *field == EXECUTABLE,
-			_ => false,
-		} || *field == fields::DELETED;
-		for field in [
-			&CONTENT,
-			&SECRET_CONTENT,
-			&LINK_TARGET,
-			&TREE_PATH,
-			&EXECUTABLE,
-			&fields::DELETED,
-		] {
-			if state
-				.current(file, field)?
-				.iter()
-				.any(|statement| counted(field, &statement.value) && !known.contains(&statement.id))
-			{
-				return Ok(true);
+			.flat_map(|seen| [(UP_TO, &seen.up_to), (BUILDS_ON, &seen.commits)])
+		{
+			for &change in changes {
+				values.push(NewValue::new(field.clone(), name_of_change(change)));
 			}
 		}
-		Ok(false)
+		let (revision, operations) = self.new_entity(space, &[REVISION], values, rng)?;
+		self.commit(space, operations, wall_millis, rng)?;
+		// The change just made, which builds on all others.
+		let heads = self.space(space)?.stored.log().heads()?;
+		let change = heads.first().copied().ok_or(NodeError::NoSpace(space))?;
+		let made = cut_after.map_or(count, |after| count.min(after));
+		for (_, operations) in parts.into_iter().take(made) {
+			self.commit(space, operations, wall_millis, rng)?;
+		}
+		debug_assert_eq!(
+			self.space(space)?
+				.stored
+				.log()
+				.next_of_author(change, count + 1)
+				.map(|next| next.len())
+				.ok(),
+			Some(made),
+			"a commit's parts are the changes made after it"
+		);
+		Ok(Saved {
+			revision,
+			change,
+			parts: count,
+			cut_short: cut_after.is_some(),
+		})
 	}
 
-	/// What a part of the commit of `revision` saves: what it records of `entity`, and that
-	/// the commit recorded it, which counts the part.
-	pub(super) fn part_operations(
+	/// What a commit records of what it takes, where the space holds `state` of the folder: the
+	/// new and moved folders, each after the one it is in; the files, links and repositories;
+	/// and then the deletions, a folder with all that was in it by one change where the commit
+	/// deletes all that the space holds in it, so that no deletion takes what nobody saw.
+	fn record_parts(
 		&self,
 		space: SpaceId,
-		revision: EntityId,
-		entity: EntityId,
-		mut operations: Vec<Operation>,
+		(files, folders, repositories): (Vec<(Pending, Option<Sealed>)>, &[PendingFolder], &Plan),
+		(state, layout): (&TreeState, &Layout),
 		rng: &mut impl CryptoRng,
-	) -> Result<Vec<Operation>, NodeError> {
-		let state = self.space(space)?.stored.log().state();
-		let committed_in = Value::Reference(revision);
-		operations.push(replacing(state, entity, COMMITTED_IN, committed_in, rng)?);
-		Ok(operations)
+	) -> Result<Recording, NodeError> {
+		let space_state = self.space(space)?.stored.log().state();
+		let mut recording = Recording::default();
+		let deleted = whole_deletions((&files, folders, repositories), state);
+		let mut placed: Vec<&PendingFolder> = (folders.iter())
+			.filter(|folder| folder.change != Change::Deleted)
+			.collect();
+		placed.sort_by_key(|folder| (folder.path.matches('/').count(), &folder.path));
+		for folder in placed {
+			let homes = Homes {
+				layout,
+				state,
+				made: &recording.made,
+			};
+			let name = split(&folder.path).1;
+			if let Some(held) = &folder.held {
+				let home = homes.new_home(held, &folder.path);
+				// Every folder shown as this one moves with it.
+				let entities = layout.held.get(held).map(|folder| folder.entities.clone());
+				for entity in entities.unwrap_or_default() {
+					let operations = placing(space_state, entity, (home, name), rng)?;
+					if !operations.is_empty() {
+						recording.parts.push((entity, operations));
+					}
+				}
+				recording.moved.insert(held.clone());
+				continue;
+			}
+			let Some(home) = homes.of(split(&folder.path).0) else {
+				continue;
+			};
+			let values = vec![
+				NewValue::new(fields::NAME, Value::Name(Name::new(name))),
+				NewValue::new(PARENT_FOLDER, Value::Reference(home)),
+			];
+			let (entity, operations) = self.new_entity(space, &[FOLDER], values, rng)?;
+			recording.parts.push((entity, operations));
+			let made = HeldFolder {
+				entities: vec![entity],
+				number: folder.on_disk.as_deref().and_then(Number::of),
+			};
+			recording.made.insert(folder.path.clone(), made);
+		}
+		let homes = Homes {
+			layout,
+			state,
+			made: &recording.made,
+		};
+		let mut deletions = Vec::new();
+		for (pending, sealed) in files {
+			let Some((entity, operations)) =
+				self.recording(space, &pending, sealed.as_ref(), (state, &homes), rng)?
+			else {
+				continue;
+			};
+			// An ordinary file made secret is sealed anew, also where its copy is unchanged.
+			let made_secret = pending.entity.filter(|entity| {
+				pending.secret
+					&& pending.change != Change::Deleted
+					&& state.by_entity.contains_key(entity)
+					&& !state.is_secret(*entity)
+			});
+			let goes_with_folder = pending.change == Change::Deleted
+				&& (pending.held.as_ref())
+					.is_some_and(|held| deleted.iter().any(|folder| is_within(held, folder)));
+			if !goes_with_folder {
+				let parts = by_entity(&operations, pending.entity.or(entity));
+				if pending.change == Change::Deleted {
+					deletions.extend(parts);
+				} else {
+					recording.parts.extend(parts);
+				}
+			}
+			recording.files.push(Recorded {
+				pending,
+				sealed,
+				entity,
+				operations,
+				made_secret,
+			});
+		}
+		for part in &repositories.parts {
+			let mut operations = part.operations.clone();
+			if let Some((held, at)) = &part.placed {
+				let home = match held {
+					Some(held) => homes.new_home(held, at),
+					None => homes.of(split(at).0),
+				};
+				operations.extend(placing(space_state, part.entity, (home, split(at).1), rng)?);
+			}
+			let goes_with_folder = part
+				.deleted
+				.as_ref()
+				.is_some_and(|held| deleted.iter().any(|folder| is_within(held, folder)));
+			if operations.is_empty() || goes_with_folder {
+				continue;
+			}
+			if part.deleted.is_some() {
+				deletions.push((part.entity, operations));
+			} else {
+				recording.parts.push((part.entity, operations));
+			}
+		}
+		for held in deleted {
+			for &entity in state.folders.get(&held).into_iter().flatten() {
+				deletions.push((entity, vec![deleting(entity, rng)]));
+			}
+			recording.deleted.push(held);
+		}
+		recording.parts.extend(deletions);
+		Ok(recording)
 	}
 
-	/// Seals the copies of the changes chosen into the store, and returns what each records;
-	/// a copy that changed or went since it was looked at, or holds purged content, is left
-	/// for the next commit.
-	fn seal_and_record(
+	/// Seals the copies of the changes chosen into the store; a copy that changed or went since
+	/// it was looked at, or holds purged content, is left for the next commit.
+	fn seal_copies(
 		&mut self,
 		space: SpaceId,
-		tree: EntityId,
 		chosen: Vec<Pending>,
-		(state, purged): (&TreeState, &Purged),
+		purged: &Purged,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
-	) -> Result<Vec<Recorded>, NodeError> {
-		let mut recorded = Vec::with_capacity(chosen.len());
+	) -> Result<Vec<(Pending, Option<Sealed>)>, NodeError> {
+		let mut files = Vec::with_capacity(chosen.len());
 		for pending in chosen {
-			// An ordinary file made secret is sealed anew, also where its copy is unchanged.
-			let made_secret = pending.secret
-				&& pending.entity.is_some_and(|entity| {
-					state.by_entity.contains_key(&entity) && !state.is_secret(entity)
-				});
 			let seals = match &pending.change {
 				Change::New | Change::Edited | Change::Unknown => true,
 				// A move of a copy whose content settles a clash records that content too.
@@ -576,18 +711,9 @@ impl Library {
 				}
 				_ => None,
 			};
-			let (entity, operations) =
-				self.recording(space, tree, &pending, sealed.as_ref(), state, rng)?;
-			let made_secret = made_secret.then_some(pending.entity).flatten();
-			recorded.push(Recorded {
-				pending,
-				sealed,
-				entity,
-				operations,
-				made_secret,
-			});
+			files.push((pending, sealed));
 		}
-		Ok(recorded)
+		Ok(files)
 	}
 
 	/// Adds, for each path that the commit makes secret where the tree holds an ordinary file
@@ -596,12 +722,13 @@ impl Library {
 	fn add_made_secret(
 		&self,
 		root: &Path,
-		(state, commit): (&TreeState, &Commit<'_>),
+		(state, layout, commit): (&TreeState, &Layout, &Commit<'_>),
 		pending: &mut Vec<Pending>,
 	) {
 		let apart = self.apart();
 		for path in &commit.secret {
-			let Some(current) = state.by_path.get(path) else {
+			let in_space = layout.space_path(state, path);
+			let Some(current) = state.by_path.get(&in_space) else {
 				continue;
 			};
 			if state.is_secret(current.entity)
@@ -620,29 +747,27 @@ impl Library {
 				continue;
 			}
 			pending.push(Pending {
-				path: path.clone(),
-				change: Change::Edited,
+				held: layout.held_path(path),
+				in_space,
 				entity: Some(current.entity),
 				found: Some(at),
-				hash: None,
 				base: current.version.clone(),
-				stale: false,
-				unsettled: false,
 				heads: state.all_heads(current.entity),
-				settles: None,
 				secret: true,
+				..Pending::new(path.clone(), Change::Edited)
 			});
 		}
 		pending.sort_by(|a, b| a.path.cmp(&b.path));
 	}
 
-	/// What a commit records of the Git repositories `found` in a tree's copy, of those it
+	/// What a commit records of the Git repositories `found` in a place's copy, of those it
 	/// chose, if `nib` read what Git says of them; nothing otherwise.
 	fn repositories_to_commit(
 		&self,
 		space: SpaceId,
-		(tree, root, index): (EntityId, &Path, &super::index::Index),
+		(tree, root, index): (EntityId, &Path, &Index),
 		(found, commit): (&[String], &Commit<'_>),
+		(state, layout): (&TreeState, &Layout),
 		rng: &mut impl CryptoRng,
 	) -> Result<Plan, NodeError> {
 		let read;
@@ -659,6 +784,8 @@ impl Library {
 			root,
 			apart: &apart,
 			paths: &commit.paths,
+			state,
+			layout,
 		};
 		self.plan_repositories(space, (tree, index, &scope), (found, described), rng)
 	}
@@ -697,31 +824,29 @@ impl Library {
 		})
 	}
 
-	/// The operations that record a change of a tree's copy, its content sealed already,
-	/// and the entity it leaves at its path.
+	/// The entity that a change of a place's copy leaves at its path, and the operations that
+	/// record it, its content sealed already; `None` if its folder is not there to take it.
 	fn recording(
 		&self,
 		space: SpaceId,
-		tree: EntityId,
 		pending: &Pending,
 		sealed: Option<&Sealed>,
-		state: &TreeState,
+		(state, homes): (&TreeState, &Homes<'_>),
 		rng: &mut impl CryptoRng,
-	) -> Result<(Option<EntityId>, Vec<Operation>), NodeError> {
+	) -> Result<Option<(Option<EntityId>, Vec<Operation>)>, NodeError> {
 		let space_state = self.space(space)?.stored.log().state();
-		// The entity it changes, if it is still in the tree.
+		// The entity it changes, if it is still in the folder.
 		let existing = pending
 			.entity
 			.filter(|entity| state.by_entity.contains_key(entity));
-		let existing_is_link = existing
-			.map(|entity| -> Result<bool, NodeError> {
-				Ok(space_state.types(entity)?.contains(&SYMBOLIC_LINK))
-			})
-			.transpose()?;
+		let is_link = |entity: EntityId| -> Result<bool, NodeError> {
+			Ok(space_state.types(entity)?.contains(&SYMBOLIC_LINK))
+		};
 		let found_is_link = pending
 			.found
 			.as_ref()
 			.is_some_and(|at| matches!(at.kind, FoundKind::Link(_)));
+		let same_kind = existing.map(is_link).transpose()? == Some(found_is_link);
 		let secret = pending.secret;
 		let heads = &pending.heads;
 		let was = is_executable(
@@ -730,131 +855,242 @@ impl Library {
 				.as_ref()
 				.or_else(|| existing.and_then(|entity| state.own.get(&entity)?.as_ref())),
 		);
+		let name = split(&pending.path).1;
+		// A file deleted before at the path, of the kind that is there now: it is that file
+		// again, with its history.
+		let mut again = None;
+		if let Some(deleted) = state.deleted.get(&pending.in_space)
+			&& state.is_secret(deleted.entity) == secret
+			&& is_link(deleted.entity)? == found_is_link
+		{
+			again = Some(deleted);
+		}
 		let mut operations = Vec::new();
 		let mut left = existing;
 		match (&pending.change, &pending.found, existing) {
-			(Change::Deleted, _, Some(entity)) => operations.push(deleting(entity, rng)),
+			(Change::Deleted, _, Some(entity)) => {
+				operations.push(deleting(entity, rng));
+				left = None;
+			}
 			(Change::Moved { .. }, Some(at), Some(entity)) => {
-				let version = (at, sealed, pending);
-				operations.extend(moved(space_state, (entity, state), version, was, rng)?);
+				let held = pending.held.as_deref().unwrap_or(&pending.in_space);
+				let home = homes.new_home(held, &pending.path);
+				operations.extend(placing(space_state, entity, (home, name), rng)?);
+				if sealed.is_some() {
+					let version = (at, sealed, pending);
+					operations.extend(new_version(space_state, entity, version, was, rng)?);
+				} else if let Some(executable) = at.executable
+					&& executable != was
+					&& !pending.alone
+				{
+					let bit = set_executable(space_state, entity, executable, heads, rng)?;
+					operations.push(bit);
+				}
 			}
 			(Change::Executable(executable), _, Some(entity)) => {
-				operations.push(set_executable(
-					space_state,
-					entity,
-					*executable,
-					heads,
-					rng,
-				)?);
+				let bit = set_executable(space_state, entity, *executable, heads, rng)?;
+				operations.push(bit);
 			}
 			(Change::Deleted | Change::Moved { .. } | Change::Executable(_), _, _)
-			| (_, None, _) => {}
-			(_, Some(at), Some(entity))
-				if existing_is_link == Some(found_is_link) && state.is_secret(entity) == secret =>
-			{
+			| (_, None, _) => return Ok(None),
+			(_, Some(at), Some(entity)) if same_kind && state.is_secret(entity) == secret => {
 				let version = (at, sealed, pending);
 				operations.extend(new_version(space_state, entity, version, was, rng)?);
-				// Moved apart on two devices: the path of this copy, as the person chose.
-				if pending
-					.settles
-					.as_ref()
-					.is_some_and(|settles| settles.clashes.path)
-				{
-					let from = state.by_entity.get(&entity).map_or("", String::as_str);
-					let path = (from, pending.path.as_str());
-					operations.extend(moving(space_state, entity, path, Some(heads), rng)?);
-				}
-			}
-			(_, Some(at), existing)
-				if state.deleted.get(&pending.path).is_some_and(|deleted| {
-					state.is_secret(deleted.entity) == secret
-						&& space_state
-							.types(deleted.entity)
-							.is_ok_and(|types| types.contains(&SYMBOLIC_LINK) == found_is_link)
-				}) =>
-			{
-				// A file that became a link, or the other way round, where the file of that
-				// kind was deleted before: that file again, with its history.
-				if let Some(entity) = existing {
-					operations.push(deleting(entity, rng));
-				}
-				let deleted = &state.deleted[&pending.path];
-				let was = is_executable(deleted.version.as_ref());
-				let deleted = deleted.entity;
-				operations.extend(clearing(space_state, deleted, &fields::DELETED)?);
-				let version = (at, sealed, pending);
-				operations.extend(new_version(space_state, deleted, version, was, rng)?);
-				left = Some(deleted);
 			}
 			(_, Some(at), existing) => {
+				let Some(home) = homes.of(split(&pending.path).0) else {
+					return Ok(None);
+				};
 				// A file that became a link, or the other way round, is another entity; so is
-				// one whose entity is gone from the tree.
+				// one whose entity is gone from the folder.
 				if let Some(entity) = existing {
 					operations.push(deleting(entity, rng));
 				}
-				let kind = match at.kind {
-					FoundKind::Link(_) => SYMBOLIC_LINK,
-					FoundKind::File if secret => SECRET_FILE,
-					FoundKind::File => FILE,
-				};
-				let values = new_values(tree, pending, (at, sealed), state);
-				let (made_entity, made) = self.new_entity(space, &[kind], values, rng)?;
-				operations.extend(made);
-				left = Some(made_entity);
+				if let Some(deleted) = again {
+					let entity = deleted.entity;
+					let was = is_executable(deleted.version.as_ref());
+					operations.extend(clearing(space_state, entity, &fields::DELETED)?);
+					operations.extend(placing(space_state, entity, (Some(home), name), rng)?);
+					let version = (at, sealed, pending);
+					operations.extend(new_version(space_state, entity, version, was, rng)?);
+					left = Some(entity);
+				} else {
+					let kind = match at.kind {
+						FoundKind::Link(_) => SYMBOLIC_LINK,
+						FoundKind::File if secret => SECRET_FILE,
+						FoundKind::File => FILE,
+					};
+					let values = new_values(home, pending, (at, sealed), state);
+					let (made, new) = self.new_entity(space, &[kind], values, rng)?;
+					operations.extend(new);
+					left = Some(made);
+				}
 			}
 		}
-		if pending.change == Change::Deleted {
-			left = None;
-		}
-		operations.extend(settling(
-			space_state,
-			state,
-			pending,
-			(existing, left),
-			rng,
-		)?);
-		Ok((left, operations))
-	}
-
-	/// A new revision of a tree, for a commit's first part: with a message, and how many
-	/// parts the commit has, the first included.
-	pub(super) fn revision_operations(
-		&self,
-		space: SpaceId,
-		tree: EntityId,
-		message: Option<&str>,
-		parts: usize,
-		rng: &mut impl CryptoRng,
-	) -> Result<(EntityId, Vec<Operation>), NodeError> {
-		let mut values = vec![NewValue::new(IN_TREE, Value::Reference(tree))];
-		if let Some(message) = message.filter(|message| !message.is_empty()) {
-			values.push(NewValue::new(MESSAGE, Value::Text(message.to_owned())));
-		}
-		values.push(NewValue::new(PARTS, Value::Integer(integer(parts))));
-		self.new_entity(space, &[REVISION], values, rng)
+		operations.extend(settling(state, pending, (existing, left), rng));
+		Ok(Some((left, operations)))
 	}
 }
 
-/// Refuses the deletions of files that a pull leaves out something of, as the parts of
-/// another device's commit whose others have not arrived: a deletion builds on what the log
-/// holds, which would take them too, unseen.
-fn deletions_behind(
-	pending: &mut [Pending],
-	state: &TreeState,
-	heads_now: &BTreeMap<EntityId, super::Heads>,
-) {
-	for pending in pending {
-		let Some(entity) = pending.entity.filter(|_| pending.change == Change::Deleted) else {
+/// What a commit is made of, and how the place it is made in stood when it was compared.
+pub(super) struct Committing<'a> {
+	pub(super) tree: EntityId,
+	pub(super) commit: &'a Commit<'a>,
+	pub(super) state: &'a TreeState,
+	pub(super) layout: &'a Layout,
+	pub(super) purged: &'a Purged,
+	pub(super) read_at: i64,
+	/// Whether the space holds what the place has not taken in.
+	pub(super) behind: bool,
+}
+
+impl Recorded {
+	/// What it changed, by path.
+	fn change(&self) -> TreeChange {
+		TreeChange {
+			path: self.pending.path.clone(),
+			change: self.pending.change.clone(),
+		}
+	}
+}
+
+/// Operations by the entities they are about, in their order; one that names none is of
+/// `fallback`.
+fn by_entity(
+	operations: &[Operation],
+	fallback: Option<EntityId>,
+) -> Vec<(EntityId, Vec<Operation>)> {
+	let mut parts: Vec<(EntityId, Vec<Operation>)> = Vec::new();
+	for operation in operations {
+		let Some(entity) = operation.entity().or(fallback) else {
 			continue;
 		};
-		let known: BTreeSet<StatementId> = state
-			.heads
-			.get(&entity)
-			.map_or_default(|heads| heads.all().collect());
-		pending.stale |= heads_now
-			.get(&entity)
-			.is_some_and(|heads| !heads.all().all(|head| known.contains(&head)));
+		match parts.iter_mut().find(|(of, _)| *of == entity) {
+			Some((_, part)) => part.push(operation.clone()),
+			None => parts.push((entity, vec![operation.clone()])),
+		}
 	}
+	parts
+}
+
+/// The held paths of the deleted folders that a commit deletes by one change each, with all
+/// that is in them: those in which the space holds nothing but what the commit deletes or
+/// moves elsewhere. Of a folder in another, only the outer one.
+fn whole_deletions(
+	(files, folders, repositories): (&[(Pending, Option<Sealed>)], &[PendingFolder], &Plan),
+	state: &TreeState,
+) -> Vec<String> {
+	let mut gone: Vec<&String> = (folders.iter())
+		.filter(|folder| folder.change == Change::Deleted)
+		.filter_map(|folder| folder.held.as_ref())
+		.collect();
+	if gone.is_empty() {
+		return Vec::new();
+	}
+	gone.sort();
+	let deleted: BTreeSet<&str> = gone.iter().map(|path| path.as_str()).collect();
+	let moved: BTreeSet<&str> = (folders.iter())
+		.filter(|folder| matches!(folder.change, Change::Moved { .. }))
+		.filter_map(|folder| folder.held.as_deref())
+		.collect();
+	let going: BTreeSet<EntityId> = (files.iter())
+		.filter(|(pending, _)| matches!(pending.change, Change::Deleted | Change::Moved { .. }))
+		.filter_map(|(pending, _)| pending.entity)
+		.chain(
+			(repositories.parts.iter())
+				.filter(|part| part.deleted.is_some() || part.placed.is_some())
+				.map(|part| part.entity),
+		)
+		.collect();
+	// What stays in the space, or what this replica does not show.
+	let mut staying: BTreeSet<&str> = BTreeSet::new();
+	for (entity, path) in &state.by_entity {
+		let goes = going.contains(entity)
+			|| (state.beside(*entity).iter())
+				.any(|other| going.contains(other) && state.alike(*entity, *other));
+		// Of a file whose content a purge took away, nothing was left to show.
+		if !goes && state.own.get(entity).is_none_or(Option::is_some) {
+			staying.insert(path);
+		}
+	}
+	staying.extend(state.sealed.keys().map(String::as_str));
+	staying.extend(
+		(state.folders.keys())
+			.map(String::as_str)
+			.filter(|path| !deleted.contains(path) && !moved.contains(path)),
+	);
+	staying.extend(
+		(state.repositories.iter())
+			.filter(|(entity, _)| !going.contains(entity))
+			.map(|(_, recorded)| recorded.path.as_str()),
+	);
+	staying.extend(state.unshown.iter().map(|(path, _)| path.as_str()));
+	staying.extend(state.awaited.values().map(String::as_str));
+	let mut whole: Vec<String> = Vec::new();
+	for folder in gone {
+		if whole.iter().any(|outer| is_within(folder, outer)) {
+			continue;
+		}
+		let within = format!("{folder}/");
+		let stays = (staying.range(within.as_str()..))
+			.take_while(|path| path.starts_with(&within))
+			.any(|path| {
+				// What is in a folder that moved out goes along.
+				let mut at = split(path).0;
+				while is_within(at, folder) {
+					if moved.contains(at) {
+						return false;
+					}
+					at = split(at).0;
+				}
+				true
+			});
+		if !stays {
+			whole.push(folder.clone());
+		}
+	}
+	whole
+}
+
+/// The paths of what a commit takes to which something came since the copy was compared, where
+/// the space held `before` of the folder then, and holds `now`.
+fn came_to(
+	(files, folders): (&[(Pending, Option<Sealed>)], &[PendingFolder]),
+	(before, now): (&TreeState, &TreeState),
+	layout: &Layout,
+) -> Vec<String> {
+	let there = |state: &TreeState, path: &str| {
+		let file = state.by_path.get(path).map(|current| current.entity);
+		(file, state.folders.contains_key(path))
+	};
+	let mut behind = Vec::new();
+	for (pending, _) in files {
+		let of_file = pending.entity.is_some_and(|entity| {
+			before.all_heads(entity) != now.all_heads(entity)
+				|| before.by_entity.get(&entity) != now.by_entity.get(&entity)
+				|| (pending.change == Change::Deleted && now.awaited.contains_key(&entity))
+		});
+		if of_file || there(before, &pending.in_space) != there(now, &pending.in_space) {
+			behind.push(pending.path.clone());
+		}
+	}
+	for folder in folders {
+		let moved = (folder.held.as_ref())
+			.and_then(|held| layout.held.get(held))
+			.is_some_and(|held| {
+				let at = |state: &TreeState| {
+					(held.entities.iter()).find_map(|entity| state.folder_at.get(entity).cloned())
+				};
+				at(before) != at(now)
+			});
+		let path = layout.space_path(before, &folder.path);
+		if moved || there(before, &path) != there(now, &path) {
+			behind.push(format!("{}/", folder.path));
+		}
+	}
+	behind.sort();
+	behind.dedup();
+	behind
 }
 
 /// Whether a copy with none of the tree's files or repositories left is to delete some: more
@@ -871,36 +1107,6 @@ fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 				.changes
 				.iter()
 				.any(|changed| changed.change.change == Change::Deleted))
-}
-
-/// Takes into the index what parts saved record, in one transaction, as one for each part
-/// would synchronize the index's file as many times, and into `committed` what they recorded.
-/// Returns whether one of them ended what the commit records of Git repositories.
-fn take_in(
-	index: &mut Index,
-	tree: EntityId,
-	indexing: impl IntoIterator<Item = Indexing>,
-	committed: &mut Committed,
-) -> Result<(bool, Vec<(EntityId, Hash)>), NodeError> {
-	let (mut removed, mut set, mut settled) = (Vec::new(), Vec::new(), Vec::new());
-	let mut holds = false;
-	let mut secrets = Vec::new();
-	for indexed in indexing {
-		removed.extend(indexed.removed);
-		set.extend(indexed.set);
-		settled.extend(indexed.settled);
-		holds |= indexed.holds;
-		if let (Some(secret), Some(change)) = (indexed.secret, &indexed.change) {
-			secrets.push(secret);
-			committed.secret.push(change.path.clone());
-		}
-		committed.changes.extend(indexed.change);
-	}
-	index.change(tree, &removed, &set)?;
-	index.forget_conflicts(tree, &settled)?;
-	committed.secret.sort();
-	committed.secret.dedup();
-	Ok((holds, secrets))
 }
 
 /// The commit's changes with what is secret settled, as the tree's rules and the commit's
@@ -986,45 +1192,38 @@ fn unprotected(recorded: &[Recorded], state: &TreeState, purged: &Purged) -> Vec
 	paths
 }
 
-/// Records in the index which repositories this copy holds, as a commit's plan says.
-fn hold(index: &super::index::Index, tree: EntityId, plan: &Plan) -> Result<(), NodeError> {
-	index.forget_repositories(tree, &plan.forget)?;
+/// Records in the index which repositories this copy holds, as a commit's plan says, once the
+/// folders of the place are as `after` says, and those of `moved` have other held paths.
+fn hold(
+	index: &Index,
+	tree: EntityId,
+	plan: &Plan,
+	(after, moved): (&Layout, &[(String, String)]),
+) -> Result<(), NodeError> {
+	let forget: Vec<String> = plan
+		.forget
+		.iter()
+		.map(|held| renamed(held, moved))
+		.collect();
+	index.forget_repositories(tree, &forget)?;
 	for (path, entity, record) in &plan.hold {
-		index.hold_repository(tree, path, (*entity, record))?;
+		if let Some(held) = after.held_path(path) {
+			index.hold_repository(tree, &held, (*entity, record))?;
+		}
 	}
 	Ok(())
 }
 
-/// What a change of a copy records of what it settles, beside its own operations, where
-/// `existing` is the file it changes and `left` the one it leaves at its path: of a file
-/// deleted elsewhere that the person kept, the deletion goes; and the other files at the
-/// path that the settlement decided against, and those alike, which were one file to the
-/// person, are deleted.
-fn settling<S: Statements>(
-	space_state: &State<S>,
+/// What a change of a copy deletes beside its own operations, where `existing` is the file it
+/// changes and `left` the one it leaves at its path: the other files at the path that the
+/// settlement of a conflict decided against, and those alike, which were one file to the
+/// person.
+fn settling(
 	state: &TreeState,
 	pending: &Pending,
 	(existing, left): (Option<EntityId>, Option<EntityId>),
 	rng: &mut impl CryptoRng,
-) -> Result<Vec<Operation>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let heads = &pending.heads;
-	let mut operations = Vec::new();
-	// A file deleted elsewhere while this copy's version came, which the person kept: its
-	// deletion, which clashed with it, goes.
-	if let Some(entity) = left
-		&& let Some(settles) = &pending.settles
-		&& settles.clashes.deletion
-	{
-		let deletions = seen(space_state, entity, &fields::DELETED, heads)?;
-		if !deletions.is_empty() {
-			operations.push(Operation::retract(entity, deletions));
-		}
-	}
-	// The other files at the path that the settlement decided against, and those alike,
-	// which were one file to the person.
+) -> Vec<Operation> {
 	let others = pending.settles.iter().flat_map(|settles| &settles.others);
 	let alike = existing.into_iter().flat_map(|entity| {
 		state
@@ -1035,32 +1234,62 @@ where
 	let mut gone: Vec<EntityId> = others.copied().chain(alike).collect();
 	gone.sort();
 	gone.dedup();
-	for other in gone {
-		if Some(other) != left && state.by_entity.contains_key(&other) {
-			operations.push(deleting(other, rng));
-		}
-	}
-	Ok(operations)
+	gone.into_iter()
+		.filter(|other| Some(*other) != left && state.by_entity.contains_key(other))
+		.map(|other| deleting(other, rng))
+		.collect()
 }
 
-/// What a commit takes of what changed: everything, or what is at or under the paths it
-/// gives, a move counting if either of its ends is. It refuses paths with a conflict that
-/// waits for the person, and those to which an update would bring something; and unless it
-/// is forced, copies edited from a version this replica does not know.
-fn chosen(pending: Vec<Pending>, commit: &Commit<'_>) -> Result<Vec<Pending>, NodeError> {
+/// What a commit takes of what changed: everything, or what is at or under the paths it gives,
+/// a move counting if either of its ends is; and the `new` folders that hold what it takes. It
+/// refuses paths with a conflict that waits for the person, and those to which a pull would
+/// bring something; and unless it is forced, copies edited from a version this replica does
+/// not know.
+fn chosen(
+	(pending, folders): (Vec<Pending>, Vec<PendingFolder>),
+	(commit, repositories): (&Commit<'_>, &Plan),
+	new: &BTreeSet<String>,
+) -> Result<(Vec<Pending>, Vec<PendingFolder>), NodeError> {
+	let under = |path: &str| {
+		commit.paths.is_empty()
+			|| commit.paths.iter().any(|given| {
+				let given = given.trim_end_matches('/');
+				path == given || is_within(path, given)
+			})
+	};
+	let takes = |path: &str, change: &Change| {
+		under(path) || matches!(change, Change::Moved { from } if under(from.trim_end_matches('/')))
+	};
 	let chosen: Vec<Pending> = pending
 		.into_iter()
-		.filter(|pending| {
-			commit.paths.is_empty()
-				|| commit.paths.iter().any(|given| {
-					let given = given.trim_end_matches('/');
-					let under = |path: &str| {
-						given.is_empty() || path == given || path.starts_with(&format!("{given}/"))
-					};
-					under(&pending.path)
-						|| matches!(&pending.change, Change::Moved { from } if under(from))
-				})
-		})
+		.filter(|pending| takes(&pending.path, &pending.change))
+		.collect();
+	// The new folders on the way to what goes into them.
+	let mut on_the_way: BTreeSet<&str> = BTreeSet::new();
+	let going_in = (chosen.iter())
+		.filter(|pending| pending.found.is_some())
+		.map(|pending| pending.path.as_str())
+		.chain(
+			(repositories.parts.iter())
+				.filter_map(|part| part.placed.as_ref())
+				.map(|(_, at)| at.as_str()),
+		)
+		.chain(
+			(folders.iter())
+				.filter(|folder| folder.change != Change::Deleted)
+				.filter(|folder| takes(&folder.path, &folder.change))
+				.map(|folder| folder.path.as_str()),
+		);
+	for path in going_in {
+		let mut at = split(path).0;
+		while !at.is_empty() && on_the_way.insert(at) {
+			at = split(at).0;
+		}
+	}
+	let needed = |path: &str| new.contains(path) && on_the_way.contains(path);
+	let folders: Vec<PendingFolder> = (folders.iter())
+		.filter(|folder| takes(&folder.path, &folder.change) || needed(&folder.path))
+		.cloned()
 		.collect();
 	let paths_where = |refused: fn(&Pending) -> bool| -> Vec<String> {
 		chosen
@@ -1073,8 +1302,15 @@ fn chosen(pending: Vec<Pending>, commit: &Commit<'_>) -> Result<Vec<Pending>, No
 	if !unsettled.is_empty() {
 		return Err(NodeError::TreeUnsettled(unsettled));
 	}
-	let behind = paths_where(|pending| pending.stale);
+	let mut behind = paths_where(|pending| pending.stale);
+	behind.extend(
+		(folders.iter())
+			.filter(|folder| folder.stale)
+			.map(|folder| format!("{}/", folder.path)),
+	);
 	if !behind.is_empty() {
+		behind.sort();
+		behind.dedup();
 		return Err(NodeError::TreeStale(behind));
 	}
 	if !commit.force {
@@ -1083,7 +1319,7 @@ fn chosen(pending: Vec<Pending>, commit: &Commit<'_>) -> Result<Vec<Pending>, No
 			return Err(NodeError::UnknownVersion(unknown));
 		}
 	}
-	Ok(chosen)
+	Ok((chosen, folders))
 }
 
 /// What the index holds of a path once its change is recorded, or `None` if the path holds
@@ -1143,25 +1379,19 @@ fn index_entry(recorded: &Recorded, state: &TreeState, read_at: i64) -> Option<E
 		size,
 		modified,
 		read_at,
+		number: Number::of(&at.on_disk),
 		heads,
 		parts,
 	})
 }
 
 /// The statements among `operations` that a copy builds on: of a file's content or a link's
-/// target, its path, its executable bit and its deletion.
+/// target, and its executable bit.
 pub(super) fn asserted(operations: &[Operation]) -> impl Iterator<Item = StatementId> {
 	operations.iter().filter_map(|operation| match operation {
-		Operation::Assert { statement, .. } => [
-			CONTENT,
-			SECRET_CONTENT,
-			LINK_TARGET,
-			TREE_PATH,
-			EXECUTABLE,
-			fields::DELETED,
-		]
-		.contains(&statement.field)
-		.then_some(statement.id),
+		Operation::Assert { statement, .. } => [CONTENT, SECRET_CONTENT, LINK_TARGET, EXECUTABLE]
+			.contains(&statement.field)
+			.then_some(statement.id),
 		_ => None,
 	})
 }
@@ -1214,20 +1444,17 @@ where
 	Ok(Operation::replace(statement, replaced))
 }
 
-/// The values of a new file or link of a tree.
+/// The values of a new file or link in the folder `home`.
 fn new_values(
-	tree: EntityId,
+	home: EntityId,
 	pending: &Pending,
 	(at, sealed): (&Found, Option<&Sealed>),
 	state: &TreeState,
 ) -> Vec<NewValue> {
+	let name = split(&pending.path).1;
 	let mut values = vec![
-		NewValue::new(
-			fields::NAME,
-			Value::Name(Name::new(file_name(&pending.path))),
-		),
-		NewValue::new(IN_TREE, Value::Reference(tree)),
-		NewValue::new(TREE_PATH, Value::Text(pending.path.clone())),
+		NewValue::new(fields::NAME, Value::Name(Name::new(name))),
+		NewValue::new(PARENT_FOLDER, Value::Reference(home)),
 	];
 	let content = if pending.secret {
 		SECRET_CONTENT
@@ -1251,34 +1478,6 @@ fn new_values(
 		(FoundKind::File, None) => {}
 	}
 	values
-}
-
-/// The operations that record a move of a copy, from where the tree has its file: its path,
-/// and with it a new version, if the copy's content was sealed, as one that settles a clash,
-/// or else its executable bit, if this copy changed it from `was`.
-fn moved<S: Statements>(
-	space_state: &State<S>,
-	(entity, state): (EntityId, &TreeState),
-	(at, sealed, pending): (&Found, Option<&Sealed>, &Pending),
-	was: bool,
-	rng: &mut impl CryptoRng,
-) -> Result<Vec<Operation>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let heads = &pending.heads;
-	let from = state.by_entity.get(&entity).map_or("", String::as_str);
-	let path = (from, pending.path.as_str());
-	let mut operations = moving(space_state, entity, path, Some(heads), rng)?;
-	if sealed.is_some() {
-		let version = (at, sealed, pending);
-		operations.extend(new_version(space_state, entity, version, was, rng)?);
-	} else if let Some(executable) = at.executable
-		&& executable != was
-	{
-		operations.push(set_executable(space_state, entity, executable, heads, rng)?);
-	}
-	Ok(operations)
 }
 
 /// The operations that record a new version of what is at a path, on top of what the copy
@@ -1352,15 +1551,14 @@ struct Sealed {
 
 impl Sealed {
 	/// Whether the version is executable: as the copy is, or where the system keeps no
-	/// executable bit, as the tree has it.
+	/// executable bit, as the space has it.
 	fn executable(&self, at: &Found, state: &TreeState, pending: &Pending) -> bool {
 		self.executable_here.or(at.executable).unwrap_or_else(|| {
 			is_executable(
 				pending
 					.entity
-					.and_then(|entity| state.by_entity.get(&entity))
-					.and_then(|path| state.by_path.get(path))
-					.and_then(|current| current.version.as_ref()),
+					.and_then(|entity| state.own.get(&entity))
+					.and_then(Option::as_ref),
 			)
 		})
 	}
@@ -1388,34 +1586,47 @@ pub(super) fn deleting(entity: EntityId, rng: &mut impl CryptoRng) -> Operation 
 	policies::assert(entity, fields::DELETED, Value::Boolean(true), rng)
 }
 
-/// The operations that move a file or a link of a tree from `from` to `to`: its path, in
-/// place of what the copy builds on of it, if `heads` says, and its name if its file name
-/// changed.
-pub(super) fn moving<S: Statements>(
+/// The operations that give an entity the home `home`, if there is a new one, and the name
+/// `name`: only what differs from what the space says.
+pub(super) fn placing<S: Statements>(
 	state: &State<S>,
 	entity: EntityId,
-	(from, to): (&str, &str),
-	heads: Option<&BTreeSet<StatementId>>,
+	(home, name): (Option<EntityId>, &str),
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<Operation>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	let path = (TREE_PATH, Value::Text(to.to_owned()));
-	let unknown = BTreeSet::new();
-	let heads = heads.unwrap_or(&unknown);
-	let mut operations = vec![replacing_seen(state, entity, path, heads, rng)?];
-	if file_name(from) != file_name(to) {
-		let name = Value::Name(Name::new(file_name(to)));
-		operations.push(replacing(state, entity, fields::NAME, name, rng)?);
+	let mut operations = Vec::new();
+	if let Some(home) = home {
+		let now = state.last_written(entity, &PARENT_FOLDER)?;
+		let now = now.and_then(|now| now.value.as_reference());
+		if now.map(|now| state.canonical(now)).transpose()? != Some(home) {
+			let home = Value::Reference(home);
+			operations.push(replacing(state, entity, PARENT_FOLDER, home, rng)?);
+		}
+	}
+	let name = Name::new(name);
+	let now = state.last_written(entity, &fields::NAME)?;
+	let same = now
+		.as_ref()
+		.and_then(|now| now.value.as_name_text())
+		.is_some_and(|now| Name::new(now) == name);
+	if !same {
+		operations.push(replacing(
+			state,
+			entity,
+			fields::NAME,
+			Value::Name(name),
+			rng,
+		)?);
 	}
 	Ok(operations)
 }
 
 /// The operation that makes a file executable, or not, in place of what the copy builds on
 /// of its bit. A new file states its bit only if it is executable; a bit taken away is stated
-/// false, rather than retracted, so that the log shows it, and a deletion that did not see it
-/// clashes with it, as with a new version.
+/// false, rather than retracted, so that the log shows it.
 fn set_executable<S: Statements>(
 	state: &State<S>,
 	entity: EntityId,
@@ -1474,9 +1685,4 @@ where
 /// A count or a size as a value.
 fn integer(value: impl TryInto<i64>) -> i64 {
 	value.try_into().unwrap_or(i64::MAX)
-}
-
-/// The last name of a tree's path.
-fn file_name(path: &str) -> &str {
-	path.rsplit('/').next().unwrap_or(path)
 }

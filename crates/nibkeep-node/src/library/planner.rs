@@ -12,7 +12,7 @@ use nibkeep_governance::{DEVICE, PINNED};
 use nibkeep_log::DeviceRole;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Operation, State, Statement, Value, fields};
-use nibkeep_std::{CONTENT, FILE, IN_TREE, ON_DEVICE, ROOT_OF, TAKEN, TREE_ROOT};
+use nibkeep_std::{CONTENT, FILE, TAKEN};
 use nibkeep_time::{Day, Start};
 
 use super::Library;
@@ -357,7 +357,7 @@ impl Library {
 		let state = open.stored.log().state();
 		let storage = state.storage();
 		let opened = open.stored.opened()?;
-		let trees_here = self.trees_here(space)?;
+		let mut kept_here = self.kept_here(space)?;
 		let policies = self.read_policies(space)?;
 		let mut files = Files::default();
 		let (mut in_store, mut in_place) = (BTreeSet::new(), BTreeSet::new());
@@ -422,16 +422,11 @@ impl Library {
 					0,
 				));
 			let size = size_of(state, file)?.unwrap_or(0);
-			let mut in_tree_here = false;
-			for tree in state
-				.current(file, &IN_TREE)?
-				.iter()
-				.filter_map(|statement| statement.value.as_reference())
-			{
-				in_tree_here |= trees_here.contains(&state.canonical(tree)?);
-			}
 			let lately = opened_at.is_some_and(|at| wall_millis.saturating_sub(at) < OPENED_FOR);
-			if in_tree_here || lately || members.iter().any(|member| pinned.contains(member)) {
+			if lately
+				|| members.iter().any(|member| pinned.contains(member))
+				|| kept_here.holds(file)?
+			{
 				files.always.insert(content);
 			}
 			let entry = files.current.entry(content).or_insert((newest, size));
@@ -445,33 +440,6 @@ impl Library {
 			.current
 			.retain(|content, _| !in_place.contains(content) || always.contains(content));
 		Ok(files)
-	}
-
-	/// The trees of a space with a root on this device, not deleted.
-	fn trees_here(&self, space: SpaceId) -> Result<BTreeSet<EntityId>, NodeError> {
-		let open = self.space(space)?;
-		let state = open.stored.log().state();
-		let mut trees = BTreeSet::new();
-		for root in open
-			.stored
-			.find(&fields::TYPE, &Value::Text(TREE_ROOT.to_string()))?
-		{
-			let root = state.canonical(root)?;
-			if state.is_deleted(root)?
-				|| !state
-					.current(root, &ON_DEVICE)?
-					.iter()
-					.any(|statement| statement.value.as_reference() == Some(self.info.device))
-			{
-				continue;
-			}
-			for statement in state.current(root, &ROOT_OF)? {
-				if let Some(tree) = statement.value.as_reference() {
-					trees.insert(state.canonical(tree)?);
-				}
-			}
-		}
-		Ok(trees)
 	}
 }
 

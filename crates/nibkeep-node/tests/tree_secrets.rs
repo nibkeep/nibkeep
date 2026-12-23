@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::common::{library, now, this_day, today};
+use crate::common::{library, make_folder, now, placing, this_day, today};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldName, Value};
@@ -18,7 +18,7 @@ use nibkeep_node::{
 	Change, Commit, Committed, Edit, InTree, Joining, Library, MemberRole, NewProtection,
 	NodeError, TreePoint, TreeStarted, Unlocker, resolved_path,
 };
-use nibkeep_std::{CONTENT, FILE, IN_TREE, SECRET_CONTENT, SECRET_FILE, TREE_PATH};
+use nibkeep_std::{CONTENT, FILE, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
 use nibkeep_testkit::TestRng;
 
 /// What a secret file holds, which must never be stored or written in plain where it
@@ -213,10 +213,9 @@ fn a_file_with_a_built_in_secret_name_goes_in_as_a_secret_file() {
 	let env = at_path(&library, tree, ".env");
 	assert_eq!(types(&library, env), [SECRET_FILE]);
 	nibkeep_testkit::assert_empty!(values(&library, env, &CONTENT));
-	assert_eq!(values(&library, env, &IN_TREE), [Value::Reference(tree)]);
 	assert_eq!(
-		values(&library, env, &TREE_PATH),
-		[Value::Text(".env".to_owned())]
+		values(&library, env, &PARENT_FOLDER),
+		[Value::Reference(tree)]
 	);
 	let content = Hash::of(SENTINEL.as_bytes());
 	assert_eq!(
@@ -559,7 +558,7 @@ fn a_new_ordinary_file_with_a_secret_file_s_content_is_named() {
 }
 
 #[test]
-fn a_secret_file_taken_into_a_tree_by_another_change_is_never_written_as_the_tree_s() {
+fn a_secret_file_put_into_a_folder_by_another_change_is_written_only_once_agreed() {
 	let mut rng = TestRng::new("tree secret taken in");
 	let (_, mut library, tree, root) = with_tree(
 		"tree secret taken in",
@@ -577,33 +576,30 @@ fn a_secret_file_taken_into_a_tree_by_another_change_is_never_written_as_the_tre
 			&mut rng,
 		)
 		.expect("adds a secret file");
-	// As an AI agent's replica may, a change puts a password record's file into the tree.
+	// As an AI agent's replica may, a change puts a password record's file into the folder.
+	let public = make_folder(&mut library, (tree, "public"), now() + 2_500, &mut rng);
 	library
 		.edit_entity(
 			personal,
 			scan.file,
-			vec![
-				Edit::Set(IN_TREE, vec![Value::Reference(tree)]),
-				Edit::Set(
-					TREE_PATH,
-					vec![Value::Text("public/passport.pdf".to_owned())],
-				),
-			],
+			placing(public, "passport.pdf"),
 			&today(),
 			now() + 3_000,
 			&mut rng,
 		)
 		.expect("takes it in");
-	let entries = library.tree_entries(personal, tree).expect("reads");
-	assert!(
-		entries.iter().all(|entry| entry.entity != scan.file),
-		"{entries:?}"
-	);
+	let updated = library.update_tree(personal, tree).expect("updates");
+	assert_eq!(updated.held, ["public/passport.pdf"]);
+	assert_eq!(updated.written, ["public/"]);
+	assert!(!root.join("public/passport.pdf").exists());
+	let status = library.tree_status(personal, tree).expect("status");
+	nibkeep_testkit::assert_empty!(status.changes);
+	assert_eq!(status.behind, ["public/passport.pdf"]);
 	let updated = library
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates");
-	nibkeep_testkit::assert_empty!(updated.written);
-	assert!(!root.join("public").exists());
+	assert_eq!(updated.written, ["public/passport.pdf"]);
+	assert_eq!(read(&root, "public/passport.pdf"), SENTINEL);
 }
 
 #[test]
@@ -617,25 +613,23 @@ fn a_secret_file_moved_elsewhere_is_written_at_its_new_path_only_once_agreed() {
 	let personal = library.personal_space();
 	let env = at_path(&library, tree, ".env");
 	// As another device may, a change moves it where a web server publishes what it finds.
+	let public = make_folder(&mut library, (tree, "public"), now() + 1_500, &mut rng);
 	library
 		.edit_entity(
 			personal,
 			env,
-			vec![Edit::Set(
-				TREE_PATH,
-				vec![Value::Text("public/env.txt".to_owned())],
-			)],
+			placing(public, "env.txt"),
 			&today(),
 			now() + 2_000,
 			&mut rng,
 		)
 		.expect("moves it");
-	let updated = library.update_tree(personal, tree, false).expect("updates");
+	let updated = library.update_tree(personal, tree).expect("updates");
 	assert_eq!(updated.held, [".env -> public/env.txt"]);
 	assert_eq!(read(&root, ".env"), SENTINEL);
-	assert!(!root.join("public").exists());
+	assert!(!root.join("public/env.txt").exists());
 	let updated = library
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates");
 	assert_eq!(
 		updated.moved,
@@ -669,11 +663,11 @@ fn a_line_taken_out_of_nibsecret_elsewhere_is_written_only_once_agreed() {
 			&mut rng,
 		)
 		.expect("narrows it");
-	let updated = library.update_tree(personal, tree, false).expect("updates");
+	let updated = library.update_tree(personal, tree).expect("updates");
 	assert_eq!(updated.held, [".nibsecret"]);
 	assert_eq!(read(&root, ".nibsecret"), "*.tfvars\n*.secret\n");
 	let updated = library
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates");
 	assert_eq!(updated.written, [".nibsecret"]);
 	assert_eq!(read(&root, ".nibsecret"), "*.secret\n");
@@ -794,7 +788,7 @@ fn a_secret_copy_stays_while_the_secrets_are_locked_and_goes_with_a_purge_of_its
 	let status = desk.tree_status(personal, tree).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);
 	nibkeep_testkit::assert_empty!(status.behind);
-	let updated = desk.update_tree(personal, tree, false).expect("updates");
+	let updated = desk.update_tree(personal, tree).expect("updates");
 	nibkeep_testkit::assert_empty!(updated.deleted);
 	assert_eq!(read(&copy, ".env"), SENTINEL);
 	// The laptop purges the leaked token; the desk, its secrets locked, deletes its copy.
@@ -923,7 +917,7 @@ fn an_ordinary_file_that_a_change_made_secret_stays_in_its_tree_and_is_never_sea
 			&mut rng,
 		)
 		.expect("adds the type");
-	let updated = library.update_tree(personal, tree, false).expect("updates");
+	let updated = library.update_tree(personal, tree).expect("updates");
 	nibkeep_testkit::assert_empty!(updated.deleted);
 	assert_eq!(read(&root, "notes.md"), "# Notes\n");
 	assert_eq!(at_path(&library, tree, "notes.md"), notes);
@@ -1024,8 +1018,7 @@ fn a_secret_file_is_the_tree_s_whose_commit_made_it_at_its_path_there() {
 	let notes = at_path(&library, tree, "notes.md");
 	assert_eq!(in_tree(&library, notes), None);
 
-	// As an AI agent's replica may, a change names another tree for it, and puts the
-	// file of a password record into this tree, at a path a person would trust: neither counts.
+	// A file of a password record is in no folder until a change puts it into one.
 	let scan = library
 		.add_secret_file(
 			personal,
@@ -1036,22 +1029,12 @@ fn a_secret_file_is_the_tree_s_whose_commit_made_it_at_its_path_there() {
 			&mut rng,
 		)
 		.expect("adds a secret file");
-	for (entity, edits) in [
-		(env, vec![Edit::Set(IN_TREE, vec![Value::Reference(notes)])]),
-		(
-			scan.file,
-			vec![
-				Edit::Set(IN_TREE, vec![Value::Reference(tree)]),
-				Edit::Set(TREE_PATH, vec![Value::Text("config/.env".to_owned())]),
-			],
-		),
-	] {
-		library
-			.edit_entity(personal, entity, edits, &today(), now() + 4_000, &mut rng)
-			.expect("changes it");
-	}
-	assert_eq!(in_tree(&library, env), at("server/.env"));
 	assert_eq!(in_tree(&library, scan.file), None);
+	let into = placing(tree, "scan.pdf");
+	library
+		.edit_entity(personal, scan.file, into, &today(), now() + 4_000, &mut rng)
+		.expect("moves it");
+	assert_eq!(in_tree(&library, scan.file), at("scan.pdf"));
 }
 
 #[test]
@@ -1092,10 +1075,7 @@ fn a_secret_file_deleted_from_its_tree_is_still_the_tree_s() {
 		.edit_entity(
 			personal,
 			env,
-			vec![Edit::Set(
-				TREE_PATH,
-				vec![Value::Text("../outside/.env".to_owned())],
-			)],
+			placing(tree, "../outside"),
 			&today(),
 			now() + 3_000,
 			&mut rng,
@@ -1163,7 +1143,7 @@ C=30
 		&mut rng,
 	);
 	synced(&mut laptop, &mut desk, now() + 5_000, (1, 2));
-	let updated = laptop.update_tree(personal, tree, false).expect("updates");
+	let updated = laptop.update_tree(personal, tree).expect("updates");
 	nibkeep_testkit::assert_empty!(updated.conflicts);
 	assert_eq!(updated.merged, [".env"]);
 	assert_eq!(
@@ -1239,7 +1219,7 @@ fn nothing_to_commit_then_updated(
 	let committed = commit(laptop, tree, &Commit::new(None), now() + 6_000, rng);
 	assert_eq!(committed.revision, None, "{committed:?}");
 	let updated = laptop
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates");
 	assert_eq!(updated.written, behind, "{updated:?}");
 	assert_eq!(read(root, "deploy/keys/server.key"), new_key);
@@ -1316,7 +1296,7 @@ fn an_update_cut_short_while_moving_a_secret_file_puts_it_back_before_a_commit()
 	assert!(root.join("deploy/server.key").exists());
 	assert!(!root.join("deploy").join(&aside).exists());
 	let updated = laptop
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates");
 	assert_eq!(
 		updated.moved,
@@ -1331,25 +1311,6 @@ fn an_update_cut_short_while_moving_a_secret_file_puts_it_back_before_a_commit()
 	nibkeep_testkit::assert_empty!(status.behind);
 }
 
-/// The files of a replica's index of its copies of trees, by name.
-fn index_files(directory: &Path) -> Vec<(String, Vec<u8>)> {
-	let replica = common::replica_folder(directory);
-	fs::read_dir(&replica)
-		.expect("lists the replica")
-		.map(|entry| entry.expect("an entry"))
-		.filter(|entry| {
-			entry
-				.file_name()
-				.to_string_lossy()
-				.starts_with("trees.sqlite")
-		})
-		.map(|entry| {
-			let name = entry.file_name().to_string_lossy().into_owned();
-			(name, fs::read(entry.path()).expect("reads"))
-		})
-		.collect()
-}
-
 #[test]
 fn a_commit_cut_short_before_the_index_took_it_in_leaves_later_edits_to_commit() {
 	let mut rng = TestRng::new("tree commit before index");
@@ -1360,7 +1321,6 @@ fn a_commit_cut_short_before_the_index_took_it_in_leaves_later_edits_to_commit()
 	);
 	let personal = library.personal_space();
 	drop(library);
-	let before = index_files(&directory);
 	let reopen = || {
 		let mut library =
 			Library::open(&directory, &Unlocker::Passphrase("correct horse")).expect("opens");
@@ -1371,23 +1331,15 @@ fn a_commit_cut_short_before_the_index_took_it_in_leaves_later_edits_to_commit()
 	write(&root, ".env", "TOKEN=second\n");
 	write(&root, "notes.md", "# Notes, second\n");
 	write(&root, "deploy/server.key", "KEY second\n");
-	let committed = commit(
+	// As a crash after the commit was saved, before the index took it in.
+	commit(
 		&mut library,
 		tree,
-		&Commit::new(None),
+		&Commit::new(None).cut_after(usize::MAX),
 		now() + 2_000,
 		&mut rng,
 	);
-	assert_eq!(committed.changes.len(), 3, "{committed:?}");
 	drop(library);
-	// As a crash after the commit's parts were saved, before the index took them in.
-	let replica = common::replica_folder(&directory);
-	for (name, _) in index_files(&directory) {
-		fs::remove_file(replica.join(name)).expect("removes");
-	}
-	for (name, bytes) in &before {
-		fs::write(replica.join(name), bytes).expect("puts back");
-	}
 	let mut library = reopen();
 	// The person goes on editing.
 	write(&root, ".env", "TOKEN=third\n");

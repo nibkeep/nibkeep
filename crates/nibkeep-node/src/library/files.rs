@@ -505,12 +505,22 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let holders = open.stored.find(&CONTENT, &Value::content(*content))?;
-		// A file of a tree is the file at its path, whatever its content (technical design:
-		// trees), never the file of content found elsewhere.
-		let is_file = |entity: EntityId| -> Result<bool, NodeError> {
-			Ok(!state.is_deleted(entity)?
-				&& state.types(entity)?.contains(&FILE)
-				&& state.current(entity, &IN_TREE)?.is_empty())
+		// A file in a folder kept by commits, or of a tree, is the file at its path, whatever its
+		// content (technical design: files and folders), never the file of content found
+		// elsewhere.
+		let mut kept = None;
+		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
+			if state.is_deleted(entity)?
+				|| !state.types(entity)?.contains(&FILE)
+				|| !state.current(entity, &IN_TREE)?.is_empty()
+			{
+				return Ok(false);
+			}
+			let kept = match &mut kept {
+				Some(kept) => kept,
+				None => kept.insert(self.kept_by_commits(space)?),
+			};
+			Ok(!kept.holds(entity)?)
 		};
 		for &entity in &holders {
 			let entity = state.canonical(entity)?;

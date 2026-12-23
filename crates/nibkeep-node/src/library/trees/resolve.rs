@@ -15,11 +15,12 @@ use nibkeep_crypto::Envelope;
 use super::branches::Piece;
 use super::compare::{is_executable, same_content};
 use super::history::READ_LIMIT;
-use super::index::{Entry, Index, Stage, Unsettled, Version};
+use super::index::{Index, Stage, Unsettled, Version};
+use super::layout::{Layout, is_at_or_within};
 use super::locate::{Located, located};
 use super::secrecy::Rules;
 use super::walk::{look, open_found, walk};
-use super::write::{Content, Place, copy_version, set_executable, undo_moves_at};
+use super::write::{Content, Place, copy_version, set_executable};
 use super::{TreeState, is_safe_tree_path};
 use crate::NodeError;
 use crate::library::Library;
@@ -48,7 +49,7 @@ pub enum Resolution<'a> {
 /// What settling conflicts did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
-	/// The paths settled, where their copies are now.
+	/// The paths settled.
 	pub settled: Vec<String>,
 	/// Those among them that a commit has to record, as values of the tree clashed.
 	pub to_commit: Vec<String>,
@@ -69,8 +70,6 @@ pub struct TreeStages {
 /// keeps the other's clean changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeStage {
-	/// Its path in the tree.
-	pub path: String,
 	/// Whether it is executable.
 	pub executable: bool,
 	/// What it holds.
@@ -89,12 +88,12 @@ pub enum StageHolds {
 }
 
 impl Library {
-	/// A stage that holds `piece` at `path`, its text sealed for the space's secrets if it is
-	/// of a secret file.
+	/// A stage that holds `piece`, its text sealed for the space's secrets if it is of a secret
+	/// file.
 	pub(super) fn stage_of(
 		&self,
 		space: SpaceId,
-		(piece, path, executable): (Piece, &str, bool),
+		(piece, executable): (Piece, bool),
 		secret: bool,
 	) -> Result<Stage, NodeError> {
 		let text = match piece.text {
@@ -110,7 +109,6 @@ impl Library {
 			text => text,
 		};
 		Ok(Stage {
-			path: path.to_owned(),
 			version: piece.version.with_bit(executable),
 			text,
 		})
@@ -162,7 +160,16 @@ impl Library {
 		tree: EntityId,
 		path: &str,
 	) -> Result<Option<TreeStages>, NodeError> {
-		let Some(conflict) = self.index()?.conflicts(tree)?.remove(path) else {
+		let index = self.index()?;
+		let mut conflicts = index.conflicts(tree)?;
+		if conflicts.is_empty() {
+			return Ok(None);
+		}
+		let root = self.root_here(space, tree)?;
+		let state = self.tree_state_known(space, tree, &index)?;
+		let layout = self.layout_here(space, (tree, &root), &state, &index)?;
+		let held = layout.held_path(path);
+		let Some(conflict) = held.and_then(|held| conflicts.remove(&held)) else {
 			return Ok(None);
 		};
 		let shown = |stage: &Option<Stage>| -> Result<Option<TreeStage>, NodeError> {
@@ -173,7 +180,6 @@ impl Library {
 				.stage_piece(space, stage, conflict.secret)?
 				.ok_or(NodeError::SecretsLocked)?;
 			Ok(Some(TreeStage {
-				path: stage.path.clone(),
 				executable: is_executable(Some(&stage.version)),
 				holds: match (piece.text, piece.version) {
 					(Some(text), _) => StageHolds::Text(text),
@@ -213,28 +219,28 @@ impl Library {
 	) -> Result<Resolved, NodeError> {
 		let _locked = self.lock_trees()?;
 		let root = self.root_here(space, tree)?;
-		let mut index = self.index()?;
+		let index = self.index()?;
 		let apart = self.apart();
 		let place = Place {
 			root: &root,
 			apart: &apart,
 		};
-		let under = |candidate: &str| {
-			path.is_empty() || candidate == path || candidate.starts_with(&format!("{path}/"))
-		};
-		let chosen: BTreeMap<String, Unsettled> = index
-			.conflicts(tree)?
-			.into_iter()
-			.filter(|(candidate, _)| under(candidate))
+		let state = self.tree_state_known(space, tree, &index)?;
+		let layout = self.layout_here(space, (tree, &root), &state, &index)?;
+		// The conflicts, by where their copies are on the disk, each with its held path.
+		let chosen: BTreeMap<String, (String, Unsettled)> = (index.conflicts(tree)?.into_iter())
+			.map(|(held, conflict)| (layout.disk(&held), (held, conflict)))
+			.filter(|(at, _)| path.is_empty() || is_at_or_within(at, path))
 			.collect();
 		if chosen.is_empty() {
 			return Err(NodeError::NothingToSettle(path.to_owned()));
 		}
 		if let Resolution::TheirsAs(name) = how {
-			self.check_name_for_theirs((space, tree), place, (&index, &chosen), (path, name))?;
+			let holding = (tree, &index, &state, &layout);
+			self.check_name_for_theirs(space, place, (holding, &chosen), (path, name))?;
 		}
 		// Every one is looked at before any is written.
-		for (at, conflict) in &chosen {
+		for (at, (_, conflict)) in &chosen {
 			match how {
 				Resolution::Copy { force: true } => {}
 				Resolution::Copy { force: false } => {
@@ -250,16 +256,15 @@ impl Library {
 			}
 		}
 		let mut resolved = Resolved::default();
-		for (at, mut conflict) in chosen {
+		for (at, (held, mut conflict)) in chosen {
 			let side = match how {
 				Resolution::Copy { .. } => None,
 				Resolution::Mine | Resolution::TheirsAs(_) => Some(conflict.ours.clone()),
 				Resolution::Theirs => Some(conflict.theirs.clone()),
 			};
-			let now_at = match side {
-				None => at.clone(),
-				Some(side) => self.take_side(space, place, (&at, &conflict), side.as_ref())?,
-			};
+			if let Some(side) = side {
+				self.take_side(space, place, (&at, &conflict), side.as_ref())?;
+			}
 			// The other side under its own name, once this side is in place.
 			if let (Resolution::TheirsAs(name), Some(theirs)) = (how, &conflict.theirs) {
 				self.write_stage(space, place, (name, theirs, conflict.secret))?;
@@ -273,25 +278,14 @@ impl Library {
 				conflict.others.retain(|other| *other != theirs);
 				conflict.others.push(mine);
 			}
-			if now_at != at {
-				index.forget_conflicts(tree, std::slice::from_ref(&at))?;
-				move_entry(&mut index, tree, (&at, &now_at), &conflict)?;
-			}
 			if conflict.in_tree {
 				conflict.settled = true;
-				index.keep_conflict(tree, &now_at, &conflict)?;
-				resolved.to_commit.push(now_at.clone());
+				index.keep_conflict(tree, &held, &conflict)?;
+				resolved.to_commit.push(at.clone());
 			} else {
-				index.forget_conflicts(tree, std::slice::from_ref(&now_at))?;
-				// A deletion elsewhere that the person took: the tree holds nothing there.
-				if conflict.clashes.deletion
-					&& conflict.theirs.is_none()
-					&& located(place.root, &now_at, place.apart) == Located::Absent
-				{
-					index.change(tree, std::slice::from_ref(&now_at), &[])?;
-				}
+				index.forget_conflicts(tree, std::slice::from_ref(&held))?;
 			}
-			resolved.settled.push(now_at);
+			resolved.settled.push(at);
 		}
 		Ok(resolved)
 	}
@@ -300,12 +294,16 @@ impl Library {
 	/// path that a tree may hold, where a secret file's content stays secret.
 	fn check_name_for_theirs(
 		&self,
-		(space, tree): (SpaceId, EntityId),
+		space: SpaceId,
 		place: Place<'_>,
-		(index, chosen): (&Index, &BTreeMap<String, Unsettled>),
+		((tree, index, state, layout), chosen): (
+			(EntityId, &Index, &TreeState, &Layout),
+			&BTreeMap<String, (String, Unsettled)>,
+		),
 		(path, name): (&str, &str),
 	) -> Result<(), NodeError> {
-		let Some(conflict) = chosen.get(path).filter(|_| chosen.len() == 1) else {
+		let one = chosen.get(path).filter(|_| chosen.len() == 1);
+		let Some((_, conflict)) = one else {
 			return Err(NodeError::OneConflictOnly(path.to_owned()));
 		};
 		if !is_safe_tree_path(name) {
@@ -317,8 +315,9 @@ impl Library {
 		if conflict.theirs.is_none() {
 			return Err(NodeError::NothingOfTheirs(path.to_owned()));
 		}
-		let state: TreeState = self.tree_state_known(space, tree, index)?;
-		if state.by_path.contains_key(name)
+		let in_space = layout.space_path(state, name);
+		if state.by_path.contains_key(&in_space)
+			|| state.folders.contains_key(&in_space)
 			|| located(place.root, name, place.apart) != Located::Absent
 		{
 			return Err(NodeError::PlaceTaken(place.root.join(name)));
@@ -326,7 +325,7 @@ impl Library {
 		if conflict.secret {
 			let left_out = self.left_out(space, tree, place.root, index)?;
 			let rules = Rules::of_copy(&walk(place.root, &left_out, place.apart).found);
-			if !rules.is_secret(name) && !state.secret_paths.contains(name) {
+			if !rules.is_secret(name) && !state.secret_paths.contains(&in_space) {
 				return Err(NodeError::NotASecretName(name.to_owned()));
 			}
 		}
@@ -352,15 +351,15 @@ impl Library {
 			.map_err(|why| NodeError::NotWritten(path.to_owned(), why))
 	}
 
-	/// Makes the copy at `at` hold a side of its conflict, at that side's path, or deletes it
-	/// where the side deleted the file; returns where the copy is then.
+	/// Makes the copy at `at` hold a side of its conflict, or deletes it where the side has no
+	/// file.
 	fn take_side(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		(at, conflict): (&str, &Unsettled),
 		side: Option<&Stage>,
-	) -> Result<String, NodeError> {
+	) -> Result<(), NodeError> {
 		let not_written = |why: String| NodeError::NotWritten(at.to_owned(), why);
 		let found = match located(place.root, at, place.apart) {
 			Located::Here(on_disk) => Some(look(&on_disk).map_err(not_written)?),
@@ -372,70 +371,28 @@ impl Library {
 				fs::remove_file(&found.on_disk).map_err(|error| not_written(error.to_string()))?;
 				sync_folder_of(&found.on_disk);
 			}
-			return Ok(at.to_owned());
-		};
-		let goes = if conflict.clashes.path {
-			side.path.as_str()
-		} else {
-			at
+			return Ok(());
 		};
 		let Some(found) = found else {
-			self.write_stage(space, place, (goes, side, conflict.secret))?;
-			return Ok(goes.to_owned());
+			return self.write_stage(space, place, (at, side, conflict.secret));
 		};
-		// Where only the paths clash, the copy keeps what it holds.
-		let content_clashes = conflict.clashes.content
-			|| conflict.clashes.files
-			|| conflict.clashes.revert
-			|| conflict.clashes.deletion;
-		if content_clashes {
-			let piece = self
-				.stage_piece(space, side, conflict.secret)?
-				.ok_or(NodeError::SecretsLocked)?;
-			let bit = is_executable(Some(&side.version));
-			let holds =
-				copy_version(&found).ok_or_else(|| not_written("it cannot be read".into()))?;
-			if !same_content(&holds, &side.version) {
-				let content = match &piece.text {
-					Some(text) => Content::bytes(text, bit, conflict.secret),
-					None => Content::of(&side.version, conflict.secret),
-				};
-				self.write_over(space, &found, &content)
-					.map_err(not_written)?;
-			} else if found.executable.is_some_and(|executable| executable != bit) {
-				set_executable(&found.on_disk, bit).map_err(not_written)?;
-			}
+		let piece = self
+			.stage_piece(space, side, conflict.secret)?
+			.ok_or(NodeError::SecretsLocked)?;
+		let bit = is_executable(Some(&side.version));
+		let holds = copy_version(&found).ok_or_else(|| not_written("it cannot be read".into()))?;
+		if !same_content(&holds, &side.version) {
+			let content = match &piece.text {
+				Some(text) => Content::bytes(text, bit, conflict.secret),
+				None => Content::of(&side.version, conflict.secret),
+			};
+			self.write_over(space, &found, &content)
+				.map_err(not_written)?;
+		} else if found.executable.is_some_and(|executable| executable != bit) {
+			set_executable(&found.on_disk, bit).map_err(not_written)?;
 		}
-		if goes == at {
-			return Ok(at.to_owned());
-		}
-		let mut skipped = Vec::new();
-		let moves = [(at.to_owned(), goes.to_owned())];
-		if !undo_moves_at(place, &moves, &mut skipped).contains_key(at) {
-			let why = skipped.pop().map_or_else(String::new, |(_, why)| why);
-			return Err(NodeError::NotWritten(goes.to_owned(), why));
-		}
-		Ok(goes.to_owned())
+		Ok(())
 	}
-}
-
-/// Moves the index's entry of a copy that settling a clash of paths moved, if it has one
-/// where the copy was: with the paths of both sides seen, none is there to move elsewhere.
-fn move_entry(
-	index: &mut Index,
-	tree: EntityId,
-	(from, to): (&String, &String),
-	conflict: &Unsettled,
-) -> Result<(), NodeError> {
-	let entries = index.entries(tree)?;
-	let Some(entry) = entries
-		.get(from)
-		.filter(|entry| entry.entity == conflict.entity)
-	else {
-		return Ok(());
-	};
-	let entry: Entry = entry.clone();
-	index.change(tree, std::slice::from_ref(from), &[(to.clone(), entry)])
 }
 
 /// Whether the copy at a path is text that holds Git's conflict markers: a line that opens a

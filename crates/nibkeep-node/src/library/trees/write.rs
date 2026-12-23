@@ -15,32 +15,37 @@ use std::time::SystemTime;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::Value;
-use nibkeep_std::{ON_DEVICE, PATH, ROOT_OF, TREE_ROOT};
 
+use super::Change;
+use super::branches::{Clashed, Merge, Piece, merge};
 use super::history::{READ_LIMIT, TreePoint};
-use super::index::{Entry, Version};
+use super::index::{Entry, HeldFolder, Index, Taken as TakenIn, Taking, Unsettled, Version};
+use super::layout::{Layout, is_at_or_within, is_within, on_disk, renamed};
 use super::locate::{Blocked, Located, goes_through_folders, located, place_for_new};
 use super::paths::{fits_this_system, is_reserved};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
-use super::walk::{Found, FoundKind, hash_found, look, nanos, open_found, walk};
-use super::{TREE_TYPES, TreeState, version_of};
+use super::state::{Current, folders_between, joined, split, stayed};
+use super::walk::{
+	Found, FoundKind, Number, hash_found, is_temporary, look, nanos, open_found, walk,
+};
+use super::{MovedCopy, TREE_TYPES, TreeState};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::{
 	copy_checked, put_in_place, remove_leftover, sync_folder_of, temporary_for,
 };
-use crate::library::entities::NewValue;
 use crate::rename::{arrive, rename_new};
 
 /// What writing a tree, or part of one, wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
-	/// The paths written, in order.
+	/// The paths written, in order, and the folders made in which nothing is written, each with
+	/// a `/` after its path.
 	pub written: Vec<String>,
 	/// The paths not written, with why: a name that this system cannot write, something in
-	/// the way, or content that a purge took away.
+	/// the way, content that a purge took away, or a secret file that came into the folder from
+	/// outside, which a pull writes once the person agrees.
 	pub skipped: Vec<(String, String)>,
 	/// The secret files not written, as this replica cannot read them: its secrets are
 	/// locked, or not on this device
@@ -68,7 +73,8 @@ pub struct Written {
 /// next commit to record as deleted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopiesRemoved {
-	/// The paths whose copies it deleted, or that were gone already, in order.
+	/// The paths whose copies it deleted, or that were gone already, in order, and the folders
+	/// deleted that held nothing, each with a `/` after its path.
 	pub removed: Vec<String>,
 	/// The paths whose copies stay, with why: one that changed meanwhile, that cannot be
 	/// reached, or that was never written here.
@@ -82,7 +88,7 @@ pub struct Reverted {
 	pub written: Vec<String>,
 	/// The paths deleted: files and links that the revision added.
 	pub deleted: Vec<String>,
-	/// The moves undone, from where to where.
+	/// The moves undone, from where to where; of a folder, each with a `/` after its path.
 	pub moved: Vec<(String, String)>,
 	/// The paths where what came later clashes with undoing the revision: text with Git's
 	/// conflict markers, or another file with the version from before written beside it.
@@ -214,35 +220,31 @@ impl Library {
 			root: &root,
 			apart: &apart,
 		};
-		let (mut written, entries, marked) = self.write_files(space, place, &state, held)?;
-		if locked.is_some() {
+		let is_copy = locked.is_some();
+		let (mut written, taken) = self.write_files(space, place, &state, (held, is_copy))?;
+		if is_copy {
 			self.install_standard(space, &TREE_TYPES, wall_millis, rng)?;
-			let (root_entity, operations) = self.new_entity(
-				space,
-				&[TREE_ROOT],
-				vec![
-					NewValue::new(ROOT_OF, Value::Reference(tree)),
-					NewValue::new(ON_DEVICE, Value::Reference(self.info.device)),
-					NewValue::new(PATH, Value::Text(root.to_string_lossy().into_owned())),
-				],
-				rng,
-			)?;
+			let (kept, operations) = self.new_place(space, tree, &root, rng)?;
 			self.commit(space, operations, wall_millis, rng)?;
-			let mut index = self.index()?;
-			index.change(tree, &[], &entries)?;
-			for (path, why) in &marked {
+			let index = self.index()?;
+			index.take(
+				tree,
+				&Taking {
+					set: &taken.entries,
+					folders: Some(&taken.folders),
+					taken: Some(&TakenIn {
+						up_to: state.read_up_to.clone(),
+						commits: BTreeSet::new(),
+					}),
+					..Taking::default()
+				},
+			)?;
+			for (path, why) in &taken.marked {
 				index.mark(tree, path, why)?;
 			}
-			self.note_secrets(space, (tree, &index), &state, &entries)?;
-			index.set_root(tree, root_entity, &root)?;
+			self.note_secrets(space, (tree, &index), &state, &taken.entries)?;
+			index.keep_place(tree, &kept)?;
 			index.know(tree)?;
-			// The copy holds the parts of commits not yet whole, which updates then keep.
-			let cut: Vec<EntityId> = self
-				.cut_short(space, tree)?
-				.into_iter()
-				.map(|cut| cut.revision)
-				.collect();
-			index.take_parts(tree, &cut)?;
 			if held {
 				written.others = self.others_in(space, tree, &root, &state)?;
 			}
@@ -250,20 +252,17 @@ impl Library {
 		Ok(written)
 	}
 
-	/// Writes the files of a tree's `state` into its folder, as [`Library::write_tree`] says,
-	/// taking in what the folder held, if it `held` anything: what was written, the index's
-	/// entries of the copies, and the paths to mark, with why.
-	#[expect(
-		clippy::type_complexity,
-		reason = "three results that only write_tree takes"
-	)]
+	/// Writes the folders and files of a tree's `state` into its folder, as
+	/// [`Library::write_tree`] says, taking in what the folder held, if it `held` anything:
+	/// what was written, and what the index takes in of it. Into a copy, no secret file is
+	/// written that came into the folder from outside.
 	fn write_files(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		state: &TreeState,
-		held: bool,
-	) -> Result<(Written, Vec<(String, Entry)>, Vec<(String, String)>), NodeError> {
+		(held, is_copy): (bool, bool),
+	) -> Result<(Written, TakenFromSpace), NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let mut written = Written {
 			sealed: state.sealed.keys().cloned().collect(),
@@ -271,6 +270,7 @@ impl Library {
 		};
 		let mut entries = Vec::new();
 		let mut marked = Vec::new();
+		let folders = make_folders_of(place, state, &mut written);
 		// What makes a file secret in the folder as it was: the built-in names, and its own
 		// `.nibsecret` files.
 		let rules = if held {
@@ -279,6 +279,10 @@ impl Library {
 			Rules::built_in()
 		};
 		for (path, current) in &state.by_path {
+			// What is in a folder that could not be made is told by the folder.
+			if !folders.contains_key(split(path).0) {
+				continue;
+			}
 			// Of what clashes, the first, which an update then brings the rest to.
 			let (heads, version) = if state.clashes(current.entity) {
 				state.first_of(current.entity)
@@ -304,6 +308,12 @@ impl Library {
 				Taken::Nothing
 			};
 			match taken {
+				Taken::Nothing if is_copy && state.brought.contains(&current.entity) => {
+					let why = "a secret file that came into the folder from outside it, which a \
+					           pull writes once you agree";
+					written.skipped.push((path.clone(), why.to_owned()));
+					continue;
+				}
 				Taken::Nothing => {}
 				Taken::Copy(kept, entry) => {
 					match kept {
@@ -332,6 +342,7 @@ impl Library {
 							size: found.size,
 							modified: found.modified,
 							read_at,
+							number: Number::of(&found.on_disk),
 							heads,
 							parts,
 						},
@@ -340,7 +351,12 @@ impl Library {
 				Err(why) => written.skipped.push((path.clone(), why)),
 			}
 		}
-		Ok((written, entries, marked))
+		let taken = TakenFromSpace {
+			entries,
+			folders,
+			marked,
+		};
+		Ok((written, taken))
 	}
 
 	/// What a folder that held files before a tree was written into it holds at the tree's
@@ -390,6 +406,7 @@ impl Library {
 			size: found.size,
 			modified,
 			read_at,
+			number: Number::of(&found.on_disk),
 			heads,
 			parts: Vec::new(),
 		};
@@ -400,7 +417,7 @@ impl Library {
 		if !same_content(&copy, version)
 			&& let Some(past) = self.past_version(space, entity, &copy)?
 		{
-			let heads = self.heads_holding(space, entity, (path, &past))?;
+			let heads = self.heads_holding(space, entity, &past)?;
 			return Ok(Taken::Copy(Kept::Older, entry(past, found.modified, heads)));
 		}
 		let edited = entry(version.clone(), None, heads.clone());
@@ -502,17 +519,23 @@ impl Library {
 		let entries = index.entries(tree)?;
 		let now = self.tree_state(space, tree)?;
 		let then = self.tree_state_at(space, tree, at)?;
+		let layout = self.layout_here(space, (tree, &root), &now, &index)?;
+		let folders = layout.of_space(&now);
 		let apart = self.apart();
 		let place = Place {
 			root: &root,
 			apart: &apart,
 		};
-		let under = |candidate: &str| {
-			path.is_empty() || candidate == path || candidate.starts_with(&format!("{path}/"))
-		};
-		let take = |(candidate, current): (&String, &super::Current)| {
+		// What is asked for by its path here is looked for by the one it has in the space.
+		let asked = layout.space_path(&now, path);
+		let under = |candidate: &str| path.is_empty() || is_at_or_within(candidate, &asked);
+		let take = |(candidate, current): (&String, &Current)| {
 			let secret = then.is_secret(current.entity);
-			(candidate.clone(), current.version.clone(), secret)
+			(
+				on_disk(&folders, candidate),
+				current.version.clone(),
+				secret,
+			)
 		};
 		let mut chosen: Vec<(String, Option<Version>, bool)> = then
 			.by_path
@@ -532,9 +555,13 @@ impl Library {
 			.sealed
 			.keys()
 			.filter(|candidate| under(candidate))
-			.cloned()
+			.map(|candidate| on_disk(&folders, candidate))
 			.collect();
-		if chosen.is_empty() && sealed.is_empty() {
+		let made: Vec<String> = (then.folders.keys())
+			.filter(|folder| !folder.is_empty() && under(folder))
+			.map(|folder| on_disk(&folders, folder))
+			.collect();
+		if chosen.is_empty() && sealed.is_empty() && made.is_empty() {
 			return Err(NodeError::NotInTree(path.to_owned()));
 		}
 		// Every copy is looked at before anything is written.
@@ -563,7 +590,7 @@ impl Library {
 					if holds.as_ref() == Some(&version) {
 						continue;
 					}
-					let recorded = recorded_version(&entries, &now, &candidate);
+					let recorded = recorded_version((&entries, &now, &layout), &candidate);
 					let unedited = holds
 						.as_ref()
 						.zip(recorded)
@@ -581,9 +608,11 @@ impl Library {
 				Some((found, true)) => {
 					// Never beside it at a path of the tree's, then or now.
 					let held = |name: &str| {
-						now.by_path.contains_key(name)
-							|| then.by_path.contains_key(name)
-							|| entries.contains_key(name)
+						let in_space = layout.space_path(&now, name);
+						now.by_path.contains_key(&in_space)
+							|| then.by_path.contains_key(&in_space)
+							|| (layout.held_path(name))
+								.is_some_and(|held| entries.contains_key(&held))
 					};
 					let edited = (candidate.as_str(), found);
 					let at = (&index, tree, place);
@@ -596,6 +625,7 @@ impl Library {
 				Err(why) => written.skipped.push((candidate, why)),
 			}
 		}
+		make_missing(place, &made, (&mut written.written, &mut written.skipped));
 		Ok(written)
 	}
 
@@ -605,7 +635,7 @@ impl Library {
 	fn write_keeping_edits(
 		&self,
 		space: SpaceId,
-		(index, tree, place): (&super::index::Index, EntityId, Place<'_>),
+		(index, tree, place): (&Index, EntityId, Place<'_>),
 		((path, found), held): ((&str, &Found), Held<'_>),
 		content: &Content<'_>,
 	) -> Result<Result<String, String>, NodeError> {
@@ -649,28 +679,38 @@ impl Library {
 		}
 		let _locked = self.lock_trees()?;
 		let root = self.root_here(space, tree)?;
-		let entries = self.index()?.entries(tree)?;
+		let index = self.index()?;
+		let entries = index.entries(tree)?;
 		let now = self.tree_state(space, tree)?;
+		let layout = self.layout_here(space, (tree, &root), &now, &index)?;
+		let in_space = layout.of_space(&now);
 		let apart = self.apart();
-		let under = |path: &str, candidate: &str| {
-			path.is_empty() || candidate == path || candidate.starts_with(&format!("{path}/"))
+		let under =
+			|path: &str, candidate: &str| path.is_empty() || is_at_or_within(candidate, path);
+		let files: BTreeSet<String> = (now.by_path.keys())
+			.map(|path| on_disk(&in_space, path))
+			.collect();
+		let folders: BTreeSet<&String> = (in_space.values())
+			.filter(|folder| !folder.is_empty())
+			.collect();
+		let is_held = |path: &str| {
+			files.iter().any(|candidate| under(path, candidate))
+				|| folders.iter().any(|candidate| under(path, candidate))
 		};
-		if let Some(path) = paths
-			.iter()
-			.find(|path| !now.by_path.keys().any(|candidate| under(path, candidate)))
-		{
+		if let Some(path) = paths.iter().find(|path| !is_held(path)) {
 			return Err(NodeError::NotInTree(path.clone()));
 		}
-		let chosen: Vec<&String> = now
-			.by_path
-			.keys()
+		let chosen: Vec<&String> = (files.iter())
+			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
+			.collect();
+		let mut emptied: Vec<&String> = (folders.into_iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
 		let mut removed = CopiesRemoved::default();
 		let mut plan = Vec::new();
 		for candidate in chosen {
 			match located(&root, candidate, &apart) {
-				Located::Absent if entries.contains_key(candidate) => {
+				Located::Absent if written_at(&entries, &layout, candidate) => {
 					removed.removed.push(candidate.clone());
 				}
 				Located::Absent => {
@@ -682,7 +722,7 @@ impl Library {
 					let found =
 						look(&on_disk).map_err(|_| NodeError::EditedCopy(candidate.clone()))?;
 					let unedited = copy_version(&found)
-						.zip(recorded_version(&entries, &now, candidate))
+						.zip(recorded_version((&entries, &now, &layout), candidate))
 						.is_some_and(|(holds, recorded)| same_version(&found, &holds, recorded));
 					if !unedited && !force {
 						return Err(NodeError::EditedCopy(candidate.clone()));
@@ -707,6 +747,23 @@ impl Library {
 				Err(error) => removed.skipped.push((candidate, error.to_string())),
 			}
 		}
+		// The folders in what is deleted that are left empty, the innermost first.
+		emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
+		let mut cleared: Vec<&String> = Vec::new();
+		for folder in emptied {
+			if let Located::Here(on_disk) = located(&root, folder, &apart)
+				&& fs::remove_dir(&on_disk).is_ok()
+			{
+				sync_folder_of(&on_disk);
+				cleared.push(folder);
+			}
+		}
+		let told: Vec<String> = (cleared.iter())
+			.filter(|folder| !cleared.iter().any(|other| is_within(folder, other)))
+			.filter(|folder| !(removed.removed.iter()).any(|path| is_within(path, folder)))
+			.map(|folder| format!("{folder}/"))
+			.collect();
+		removed.removed.extend(told);
 		removed.removed.sort();
 		Ok(removed)
 	}
@@ -733,12 +790,7 @@ impl Library {
 		let root = self.root_here(space, tree)?;
 		let index = self.index()?;
 		let entries = index.entries(tree)?;
-		let changes = self.revision_changes(space, tree, revision)?;
-		let Some(&last) = changes.last() else {
-			return Err(NodeError::NoRevision(revision.to_string()));
-		};
-		let parts: BTreeSet<_> = changes.iter().copied().collect();
-		let (after, before) = self.tree_states_of_changes(space, tree, last, &parts)?;
+		let (after, before) = self.states_of_commit(space, tree, revision)?;
 		let now = self.tree_state(space, tree)?;
 		let apart = self.apart();
 		let place = Place {
@@ -746,112 +798,135 @@ impl Library {
 			apart: &apart,
 		};
 		let mut reverted = Reverted::default();
+		let layout = self.layout_here(space, (tree, &root), &now, &index)?;
+		let mut folders = layout.of_space(&now);
+		let entries: BTreeMap<EntityId, (String, Entry)> = (entries.into_iter())
+			.map(|(held, entry)| (entry.entity, (held, entry)))
+			.collect();
 		let plan = undoing(&before, &after, &now, &mut reverted);
 		// Every copy it changes holds what the tree holds now, edits committed, executable
 		// bits too: it never writes over edits, as `git revert` refuses to, nor undoes a
 		// revision on a copy that is behind, which would leave later revisions out.
 		let mut behind = Vec::new();
-		for path in plan.touched() {
-			let Located::Here(on_disk) = located(&root, path, &apart) else {
+		for (entity, path) in plan.touched() {
+			let at = on_disk(&folders, path);
+			let Located::Here(on_disk) = located(&root, &at, &apart) else {
 				continue;
 			};
 			let Ok(found) = look(&on_disk) else {
-				return Err(NodeError::EditedCopy(path.to_owned()));
+				return Err(NodeError::EditedCopy(at));
 			};
 			let holds = copy_version(&found);
-			let committed = holds
-				.as_ref()
-				.zip(entries.get(path).map(|entry| &entry.version))
-				.is_some_and(|(holds, entry)| same_version(&found, holds, entry));
-			let current = now
-				.by_path
-				.get(path)
-				.and_then(|current| current.version.as_ref());
-			let up_to_date = holds
-				.as_ref()
-				.zip(current)
-				.is_some_and(|(holds, current)| same_version(&found, holds, current));
+			let is = |version: Option<&Version>| {
+				(holds.as_ref().zip(version))
+					.is_some_and(|(holds, version)| same_version(&found, holds, version))
+			};
+			let committed = is(entries.get(&entity).map(|(_, entry)| &entry.version));
+			let current = now.by_path.get(path);
+			let up_to_date = is(current.and_then(|current| current.version.as_ref()));
 			if !up_to_date && committed {
-				behind.push(path.to_owned());
+				behind.push(at);
 			} else if !up_to_date {
-				return Err(NodeError::EditedCopy(path.to_owned()));
+				return Err(NodeError::EditedCopy(at));
 			}
 		}
 		if !behind.is_empty() {
 			return Err(NodeError::TreeStale(behind));
 		}
-		// First what is in the way goes, then what moved goes back, then what was deleted
-		// comes back, then edits are undone: the order in which no step meets another's.
-		self.undo_additions(
-			space,
-			(place, &index, tree),
-			(&plan, &now, &entries),
-			&mut reverted,
-		)?;
-		let at = undo_moves(place, &plan.moves, &mut reverted);
-		for (path, version) in &plan.deletions {
+		// First what is in the way goes, then the folders that moved go back, then the files,
+		// then what was deleted comes back, then edits are undone: the order in which no step
+		// meets another's.
+		let here = (place, &index, tree);
+		for (entity, path, added) in &plan.additions {
+			let at = on_disk(&folders, path);
+			let copy = (at.as_str(), *entity, entries.get(entity));
+			let secret = now.is_secret(*entity);
+			self.undo_addition(space, here, (copy, added.as_ref(), secret), &mut reverted)?;
+		}
+		undo_folders(place, (&before, &after, &now), &mut folders, &mut reverted);
+		let moves: Vec<(String, String)> = (plan.moves.iter())
+			.map(|(from, to)| {
+				(
+					on_disk(&folders, from),
+					home_before(&folders, &before, &now, to),
+				)
+			})
+			.collect();
+		let went = undo_moves(place, &moves, &mut reverted);
+		for (path, version, secret) in &plan.deletions {
+			let at = home_before(&folders, &before, &now, path);
 			let Some(version) = version else {
 				let why = "its content was purged".to_owned();
-				reverted.skipped.push((path.clone(), why));
+				reverted.skipped.push((at, why));
 				continue;
 			};
-			let content = before.content(version, plan.secret.contains(path));
-			match self.write_new(space, place, path, &content) {
-				Ok(_) => reverted.written.push(path.clone()),
-				Err(why) => reverted.skipped.push((path.clone(), why)),
+			let content = before.content(version, *secret);
+			match self.write_new(space, place, &at, &content) {
+				Ok(_) => reverted.written.push(at),
+				Err(why) => reverted.skipped.push((at, why)),
 			}
 		}
-		for (path, versions) in &plan.edits {
-			let secret = plan.secret.contains(path);
-			let entity = now.by_path.get(path).map(|current| current.entity);
-			let heads = entries
-				.get(path)
-				.map_or_default(|entry| entry.heads.clone());
-			let path = at.get(path).unwrap_or(path);
-			let Some(entity) = entity else {
-				continue;
-			};
-			let undoing = (path.as_str(), entity, secret, heads);
-			self.undo_edit(
-				space,
-				(place, &index, tree),
-				undoing,
-				versions,
-				&mut reverted,
-			)?;
+		for (entity, path, versions) in &plan.edits {
+			let at = on_disk(&folders, path);
+			let at = went.get(&at).unwrap_or(&at);
+			let copy = (at.as_str(), *entity, entries.get(entity));
+			let secret = after.is_secret(*entity);
+			self.undo_edit(space, here, (copy, secret), versions, &mut reverted)?;
 		}
+		let made: Vec<String> = (folders_between(&before, &after).into_iter())
+			.filter(|folder| folder.change == Change::Deleted)
+			.map(|folder| home_before(&folders, &before, &now, &folder.path))
+			.collect();
+		make_missing(place, &made, (&mut reverted.written, &mut reverted.skipped));
 		reverted.conflicts.sort();
 		Ok(reverted)
 	}
 
-	/// Undoes a revision's additions of files: deletes their copies, where they are as it left
-	/// them; one that later revisions changed stays, as a conflict.
-	fn undo_additions(
+	/// Undoes a revision's addition of the file `entity`, whose copy is at `at` on the disk:
+	/// deletes the copy, if it is as the revision left it, `added`; one that later revisions
+	/// changed stays, as a conflict, whose other side is no file.
+	fn undo_addition(
 		&self,
 		space: SpaceId,
-		(place, index, tree): (Place<'_>, &super::index::Index, EntityId),
-		(plan, now, entries): (&Undoing, &TreeState, &BTreeMap<String, Entry>),
+		(place, index, tree): (Place<'_>, &Index, EntityId),
+		((at, entity, entry), added, secret): (Copied<'_>, Option<&Version>, bool),
 		reverted: &mut Reverted,
 	) -> Result<(), NodeError> {
-		for (path, added) in &plan.additions {
-			let entity = now.by_path.get(path).map(|current| current.entity);
-			let entry = entries.get(path);
-			let row = undo_addition(place, (path, added.as_ref()), reverted);
-			if let (Some(row), Some(entity)) = (row, entity) {
-				let heads = entry.map_or_default(|entry| entry.heads.clone());
-				let piece = |version: &Version| super::branches::Piece::whole(version);
-				let clashed = super::branches::Clashed {
-					base: added.as_ref().map(piece),
-					ours: piece(&row),
-					theirs: piece(&row),
-					marked: None,
-				};
-				let secret = now.is_secret(entity);
-				let undoing = (path.as_str(), entity, secret, heads);
-				let mut conflict = self.revert_conflict(space, undoing, &clashed, &row)?;
-				(conflict.clashes.deletion, conflict.theirs) = (true, None);
-				index.keep_conflict(tree, path, &conflict)?;
+		let on_disk = match located(place.root, at, place.apart) {
+			Located::Here(on_disk) => on_disk,
+			Located::Absent => return Ok(()),
+			Located::Unknown(why) => {
+				reverted.skipped.push((at.to_owned(), why));
+				return Ok(());
 			}
+		};
+		let found = look(&on_disk).ok();
+		let holds = found.as_ref().and_then(copy_version);
+		let unchanged = (found.as_ref().zip(holds.as_ref()).zip(added))
+			.is_some_and(|((found, holds), added)| same_version(found, holds, added));
+		if unchanged {
+			match fs::remove_file(&on_disk) {
+				Ok(()) => {
+					sync_folder_of(&on_disk);
+					reverted.deleted.push(at.to_owned());
+				}
+				Err(error) => reverted.skipped.push((at.to_owned(), error.to_string())),
+			}
+			return Ok(());
+		}
+		reverted.conflicts.push(at.to_owned());
+		if let (Some(holds), Some((held, entry))) = (holds, entry) {
+			let piece = Piece::whole(&holds);
+			let clashed = Clashed {
+				base: added.map(Piece::whole),
+				ours: piece.clone(),
+				theirs: piece,
+				marked: None,
+			};
+			let undoing = (entity, secret, entry.heads.clone());
+			let mut conflict = self.revert_conflict(space, undoing, &clashed, &holds)?;
+			conflict.theirs = None;
+			index.keep_conflict(tree, held, &conflict)?;
 		}
 		Ok(())
 	}
@@ -893,28 +968,31 @@ impl Library {
 	}
 }
 
-/// What undoing a revision does, decided before anything is written: the copies of what it
-/// added to delete, with the versions it added; the moves to undo; the files it deleted to
-/// write back; and the edits to undo, each with its version before and after the revision,
-/// by the path where the copy is now.
+/// A copy that undoing a revision changes: where it is on the disk, what it is of, and its
+/// entry in the index by its held path, if there is one.
+type Copied<'a> = (&'a str, EntityId, Option<&'a (String, Entry)>);
+
+/// What undoing a revision does to files and links, decided before anything is written, by
+/// their paths in the space: what it added, to delete, with the versions it added; what moved,
+/// to move back; what it deleted, to write back, each with whether it is secret; and the edits
+/// to undo, each with the version before and after the revision.
 #[derive(Debug, Default)]
 struct Undoing {
-	additions: Vec<(String, Option<Version>)>,
+	additions: Vec<(EntityId, String, Option<Version>)>,
 	moves: Vec<(String, String)>,
-	deletions: Vec<(String, Option<Version>)>,
-	edits: Vec<(String, (Version, Version))>,
-	/// The paths of deletions and edits that are of secret files.
-	secret: BTreeSet<String>,
+	deletions: Vec<(String, Option<Version>, bool)>,
+	edits: Vec<(EntityId, String, (Version, Version))>,
+	/// The files moved back, by path.
+	moving: Vec<(EntityId, String)>,
 }
 
 impl Undoing {
-	/// The paths whose copies it changes, as they are now.
-	fn touched(&self) -> impl Iterator<Item = &String> {
-		self.additions
-			.iter()
-			.map(|(path, _)| path)
-			.chain(self.moves.iter().map(|(from, _)| from))
-			.chain(self.edits.iter().map(|(path, _)| path))
+	/// The files and links whose copies it changes, each with its path as it is now.
+	fn touched(&self) -> impl Iterator<Item = (EntityId, &String)> {
+		(self.additions.iter())
+			.map(|(entity, path, _)| (*entity, path))
+			.chain(self.moving.iter().map(|(entity, path)| (*entity, path)))
+			.chain(self.edits.iter().map(|(entity, path, _)| (*entity, path)))
 	}
 }
 
@@ -935,33 +1013,32 @@ fn undoing(
 		.copied()
 		.collect();
 	for entity in entities {
-		let is = version_of(now, entity);
-		if let Some((path, _)) = &is
-			&& now
-				.by_path
-				.get(path)
-				.is_some_and(|current| current.entity != entity)
-		{
+		let is = now.version_of(entity);
+		let own = |path: &String| {
+			let current = now.by_path.get(path);
+			current.is_none_or(|current| current.entity == entity)
+		};
+		if let Some((path, _)) = is.as_ref().filter(|(path, _)| !own(path)) {
 			let why = "another file competes for its path; update the copy first".to_owned();
 			reverted.skipped.push((path.clone(), why));
 			continue;
 		}
-		match (version_of(before, entity), version_of(after, entity)) {
+		match (before.version_of(entity), after.version_of(entity)) {
 			(None, Some((_, added))) => {
 				if let Some((path, _)) = is {
-					plan.additions.push((path, added));
+					plan.additions.push((entity, path, added));
 				}
 			}
 			(Some((path, version)), None) => {
 				if is.is_none() {
-					if before.is_secret(entity) {
-						plan.secret.insert(path.clone());
-					}
-					plan.deletions.push((path, version));
+					let secret = before.is_secret(entity);
+					plan.deletions.push((path, version, secret));
 				}
 			}
 			(Some((was_path, was)), Some((became_path, became))) => {
-				if was_path == became_path && was == became {
+				// One that went along in a folder goes back with the folder.
+				let moved = !stayed((before, &was_path), (after, &became_path));
+				if !moved && was == became {
 					// The revision did not change it.
 					continue;
 				}
@@ -970,16 +1047,14 @@ fn undoing(
 					reverted.skipped.push((became_path, why));
 					continue;
 				};
-				if was_path != became_path && path == became_path {
+				if moved && stayed((after, &became_path), (now, &path)) {
 					plan.moves.push((path.clone(), was_path));
+					plan.moving.push((entity, path.clone()));
 				}
 				if let (Some(was), Some(became)) = (was, became)
 					&& was != became
 				{
-					if after.is_secret(entity) {
-						plan.secret.insert(path.clone());
-					}
-					plan.edits.push((path, (was, became)));
+					plan.edits.push((entity, path, (was, became)));
 				}
 			}
 			(None, None) => {}
@@ -992,40 +1067,196 @@ fn undoing(
 	plan
 }
 
-/// Undoes a revision's addition of a file: deletes its copy, if it is as the revision left
-/// it; one that later revisions changed stays, as a conflict, and what it holds is returned.
-fn undo_addition(
-	place: Place<'_>,
-	(path, added): (&String, Option<&Version>),
-	reverted: &mut Reverted,
-) -> Option<Version> {
-	let on_disk = match located(place.root, path, place.apart) {
-		Located::Here(on_disk) => on_disk,
-		Located::Absent => return None,
-		Located::Unknown(why) => {
-			reverted.skipped.push((path.clone(), why));
-			return None;
-		}
+/// Where what had the path `path` before a revision goes on the disk: into the folder that
+/// held it then, wherever that is now, as `folders` tells of those of the space now, and of
+/// one that is deleted, where it was in the one above.
+fn home_before(
+	folders: &BTreeMap<String, String>,
+	before: &TreeState,
+	now: &TreeState,
+	path: &str,
+) -> String {
+	let (folder, name) = split(path);
+	if folder.is_empty() {
+		return name.to_owned();
+	}
+	let there = (before.folders.get(folder).into_iter().flatten())
+		.find_map(|entity| now.folder_at.get(entity));
+	let at = match there {
+		Some(there) => on_disk(folders, there),
+		None => home_before(folders, before, now, folder),
 	};
-	let found = look(&on_disk).ok();
-	let holds = found.as_ref().and_then(copy_version);
-	let unchanged = found
-		.as_ref()
-		.zip(holds.as_ref())
-		.zip(added)
-		.is_some_and(|((found, holds), added)| same_version(found, holds, added));
-	if !unchanged {
-		reverted.conflicts.push(path.clone());
-		return holds;
-	}
-	match fs::remove_file(&on_disk) {
-		Ok(()) => {
-			sync_folder_of(&on_disk);
-			reverted.deleted.push(path.clone());
+	joined(&at, name)
+}
+
+/// Moves the folders that a revision moved back, where nothing moved them since, each with
+/// all that is in it, and deletes those that it made, once they are empty; `folders` tells
+/// where those of the space are on the disk, and is kept true.
+fn undo_folders(
+	place: Place<'_>,
+	(before, after, now): (&TreeState, &TreeState, &TreeState),
+	folders: &mut BTreeMap<String, String>,
+	reverted: &mut Reverted,
+) {
+	// The path now of the folder at `path` after the revision, if it is where it left it.
+	let there = |path: &str| {
+		let now_at = (after.folders.get(path)?.iter()).find_map(|one| now.folder_at.get(one))?;
+		stayed((after, path), (now, now_at)).then_some(now_at)
+	};
+	let mut made = Vec::new();
+	let mut back = Vec::new();
+	for folder in folders_between(before, after) {
+		let Some(is) = there(&folder.path) else {
+			continue;
+		};
+		match folder.change {
+			Change::New => made.push(is),
+			Change::Moved { from } => back.push((from.trim_end_matches('/').to_owned(), is)),
+			_ => {}
 		}
-		Err(error) => reverted.skipped.push((path.clone(), error.to_string())),
 	}
-	None
+	// Each after the one that it was in.
+	back.sort();
+	for (was, is) in back {
+		let (from, to) = (
+			on_disk(folders, is),
+			home_before(folders, before, now, &was),
+		);
+		let source = match located(place.root, &from, place.apart) {
+			Located::Here(source) => source,
+			Located::Absent => continue,
+			Located::Unknown(why) => {
+				reverted.skipped.push((format!("{from}/"), why));
+				continue;
+			}
+		};
+		if from == to {
+			continue;
+		}
+		let moved = if is_at_or_within(&to, &from) {
+			Err("the folder that it goes into is in it now".to_owned())
+		} else {
+			MovedCopy::moved(place.root, source, (&from, &to), place.apart)
+				.map_err(|error| error.to_string())
+		};
+		match moved {
+			Ok(_) => {
+				let went = [(from.clone(), to.clone())];
+				for at in folders.values_mut() {
+					*at = renamed(at, &went);
+				}
+				reverted.moved.push((format!("{from}/"), format!("{to}/")));
+			}
+			Err(why) => reverted.skipped.push((format!("{from}/"), why)),
+		}
+	}
+	made.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+	for path in made {
+		let at = on_disk(folders, path);
+		if let Located::Here(on_disk) = located(place.root, &at, place.apart)
+			&& fs::remove_dir(&on_disk).is_ok()
+		{
+			sync_folder_of(&on_disk);
+			if !(reverted.deleted.iter()).any(|deleted| is_within(deleted, &at)) {
+				reverted.deleted.push(format!("{at}/"));
+			}
+		}
+	}
+}
+
+/// Makes the folders at `paths` on the disk that are not there, and lists those in which
+/// nothing is listed as written.
+fn make_missing(
+	place: Place<'_>,
+	paths: &[String],
+	(written, skipped): (&mut Vec<String>, &mut Vec<(String, String)>),
+) {
+	let mut made = Vec::new();
+	for path in paths {
+		if located(place.root, path, place.apart) != Located::Absent {
+			continue;
+		}
+		match make_folder(place, path) {
+			Ok(()) => made.push(path),
+			Err(why) => skipped.push((format!("{path}/"), why)),
+		}
+	}
+	let told: Vec<String> = (made.iter())
+		.filter(|path| !made.iter().any(|other| is_within(other, path)))
+		.map(|path| format!("{path}/"))
+		.collect();
+	written.extend(told);
+}
+
+/// Makes a folder at `path` of the tree at the place's folder, where nothing is, with those
+/// above it.
+pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
+	if !path.split('/').all(fits_this_system) {
+		return Err("this system cannot write its name".to_owned());
+	}
+	let target = place_for_new(place.root, path, place.apart).map_err(|why| match why {
+		Blocked::Taken => IN_ITS_PLACE.to_owned(),
+		Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
+	})?;
+	if let Some(above) = target.parent() {
+		make_folders(above).map_err(|error| error.to_string())?;
+	}
+	fs::create_dir(&target).map_err(|error| not_placed(&error))?;
+	if !goes_through_folders(place.root, &target) {
+		return Err("its way goes through a link".to_owned());
+	}
+	sync_folder_of(&target);
+	Ok(())
+}
+
+/// What writing a tree into its folder makes the index take in: the copies, the folders, and
+/// the paths to mark, with why.
+#[derive(Default)]
+struct TakenFromSpace {
+	entries: Vec<(String, Entry)>,
+	folders: BTreeMap<String, HeldFolder>,
+	marked: Vec<(String, String)>,
+}
+
+/// Makes the folders of a tree's `state` in its folder, but those that are there, and returns
+/// them by path, those left out that could not be made, which `written` tells with why.
+fn make_folders_of(
+	place: Place<'_>,
+	state: &TreeState,
+	written: &mut Written,
+) -> BTreeMap<String, HeldFolder> {
+	let mut folders = BTreeMap::new();
+	for (path, entities) in &state.folders {
+		let (above, _) = split(path);
+		if !path.is_empty() && !folders.contains_key(above) {
+			continue;
+		}
+		let there = match located(place.root, path, place.apart) {
+			_ if path.is_empty() => Ok(place.root.to_path_buf()),
+			Located::Here(there) if there.is_dir() => Ok(there),
+			Located::Here(_) => Err(IN_ITS_PLACE.to_owned()),
+			Located::Unknown(why) => Err(why),
+			Located::Absent => make_folder(place, path).map(|()| place.root.join(path)),
+		};
+		match there {
+			Ok(there) => {
+				let within = format!("{path}/");
+				let holds = |candidates: &mut dyn Iterator<Item = &String>| {
+					(candidates.next()).is_some_and(|next| next.starts_with(&within))
+				};
+				let empty = !holds(&mut state.by_path.range(within.clone()..).map(|(at, _)| at))
+					&& !holds(&mut state.folders.range(within.clone()..).map(|(at, _)| at))
+					&& !holds(&mut state.sealed.range(within.clone()..).map(|(at, _)| at));
+				if empty && !path.is_empty() {
+					written.written.push(within);
+				}
+				let (entities, number) = (entities.clone(), Number::of(&there));
+				folders.insert(path.clone(), HeldFolder { entities, number });
+			}
+			Err(why) => written.skipped.push((format!("{path}/"), why)),
+		}
+	}
+	folders
 }
 
 /// Undoes moves, all at once, as [`undo_moves_at`] does them.
@@ -1041,9 +1272,6 @@ fn undo_moves(
 	at
 }
 
-/// Moves copies, all at once: each goes to a name of its own beside it first, then to where
-/// it goes, so that swaps, chains and changes of case alone never meet each other. Returns
-/// where each copy went, by where it was; what could not move is in `skipped`, with why.
 /// Where a move puts a copy aside while the others are moved: a temporary name of its own,
 /// never one that writing a file at its path uses and clears.
 pub(super) fn aside_for(source: &Path) -> PathBuf {
@@ -1055,17 +1283,11 @@ pub(super) fn aside_for(source: &Path) -> PathBuf {
 	source.with_file_name(format!(".nib-tree-{}", &digest[..16]))
 }
 
-/// Puts back the copies that a move cut short left aside, where their paths are free.
-pub(super) fn bring_back_aside<'a>(place: Place<'_>, paths: impl Iterator<Item = &'a String>) {
-	for path in paths {
-		if located(place.root, path, place.apart) != Located::Absent {
-			continue;
-		}
-		let source = place.root.join(path);
-		if rename_new(&aside_for(&source), &source).is_ok() {
-			sync_folder_of(&source);
-		}
-	}
+/// Where, in a place's folder, the copy at the path `at` is while it is aside.
+pub(super) fn aside_path(at: &str) -> String {
+	let (folder, name) = split(at);
+	let aside = aside_for(Path::new(name));
+	joined(folder, &aside.to_string_lossy())
 }
 
 /// Removes the folders above `deleted`, below the tree's folder `root`, that its deletion
@@ -1096,7 +1318,7 @@ pub(super) fn still_the_copy(found: &Found) -> bool {
 /// it in, whatever stops the restore; and only if it is still the copy read. Returns where it
 /// is now, or why it stays.
 fn set_aside(
-	index: &super::index::Index,
+	index: &Index,
 	(tree, place): (EntityId, Place<'_>),
 	(path, held): (&str, Held<'_>),
 	found: &Found,
@@ -1132,7 +1354,7 @@ fn set_aside(
 /// Puts back at `path` the edits that [`set_aside`] moved to `beside`, where nothing came
 /// meanwhile, once writing the version there failed, and takes the mark away.
 fn bring_back(
-	index: &super::index::Index,
+	index: &Index,
 	(tree, place): (EntityId, Place<'_>),
 	(path, beside): (&str, &str),
 	found: &Found,
@@ -1146,6 +1368,9 @@ fn bring_back(
 	Ok(())
 }
 
+/// Moves copies, all at once: each goes to a name of its own beside it first, then to where
+/// it goes, so that swaps, chains and changes of case alone never meet each other. Returns
+/// where each copy went, by where it was; what could not move is in `skipped`, with why.
 pub(super) fn undo_moves_at(
 	place: Place<'_>,
 	moves: &[(String, String)],
@@ -1164,8 +1389,14 @@ pub(super) fn undo_moves_at(
 				continue;
 			}
 		};
-		let temporary = aside_for(&source);
-		if rename_new(&source, &temporary).is_err() {
+		// One that is aside already waits there.
+		let is_aside = is_temporary(split(from).1);
+		let temporary = if is_aside {
+			source.clone()
+		} else {
+			aside_for(&source)
+		};
+		if !is_aside && rename_new(&source, &temporary).is_err() {
 			skipped.push((from.clone(), "it could not be moved".to_owned()));
 			continue;
 		}
@@ -1205,8 +1436,8 @@ impl Library {
 	fn undo_edit(
 		&self,
 		space: SpaceId,
-		(place, index, tree): (Place<'_>, &super::index::Index, EntityId),
-		(path, entity, secret, heads): (&str, EntityId, bool, BTreeSet<StatementId>),
+		(place, index, tree): (Place<'_>, &Index, EntityId),
+		((path, entity, entry), secret): (Copied<'_>, bool),
 		(before, after): &(Version, Version),
 		reverted: &mut Reverted,
 	) -> Result<(), NodeError> {
@@ -1250,10 +1481,14 @@ impl Library {
 					},
 					None => clashed.ours.version.with_bit(executable),
 				};
-				let undoing = (path, entity, secret, heads);
+				let (held, heads) = match entry {
+					Some((held, entry)) => (held.clone(), entry.heads.clone()),
+					None => (path.to_owned(), BTreeSet::new()),
+				};
+				let undoing = (entity, secret, heads);
 				let conflict = self.revert_conflict(space, undoing, &clashed, &left)?;
 				// Kept first, so that no commit takes in its markers, whatever stops the revert.
-				index.keep_conflict(tree, path, &conflict)?;
+				index.keep_conflict(tree, &held, &conflict)?;
 				let written = match &clashed.marked {
 					Some(marked) => {
 						let content = Content::bytes(marked, executable, secret);
@@ -1264,7 +1499,7 @@ impl Library {
 				match written {
 					Ok(()) => reverted.conflicts.push(path.to_owned()),
 					Err(why) => {
-						index.forget_conflicts(tree, &[path.to_owned()])?;
+						index.forget_conflicts(tree, &[held])?;
 						reverted.skipped.push((path.to_owned(), why));
 					}
 				}
@@ -1274,20 +1509,18 @@ impl Library {
 		Ok(())
 	}
 
-	/// The conflict of undoing a revision at `path`: the version it made as the base, the
-	/// copy as this side, and the version from before as the other.
+	/// The conflict of undoing a revision of a file: the version it made as the base, the copy
+	/// as this side, and the version from before as the other.
 	fn revert_conflict(
 		&self,
 		space: SpaceId,
-		(path, entity, secret, heads): (&str, EntityId, bool, BTreeSet<StatementId>),
-		clashed: &super::branches::Clashed,
+		(entity, secret, heads): (EntityId, bool, BTreeSet<StatementId>),
+		clashed: &Clashed,
 		left: &Version,
-	) -> Result<super::index::Unsettled, NodeError> {
+	) -> Result<Unsettled, NodeError> {
 		let bit = super::compare::is_executable(Some(left));
-		let stage = |piece: &super::branches::Piece| {
-			self.stage_of(space, (piece.clone(), path, bit), secret)
-		};
-		let content = |piece: &super::branches::Piece| match piece.version {
+		let stage = |piece: &Piece| self.stage_of(space, (piece.clone(), bit), secret);
+		let content = |piece: &Piece| match piece.version {
 			Version::File { content, .. } => Some(content),
 			Version::Link { .. } => None,
 		};
@@ -1300,7 +1533,7 @@ impl Library {
 		.flatten()
 		.filter_map(content)
 		.collect();
-		Ok(super::index::Unsettled {
+		Ok(Unsettled {
 			entity,
 			clashes: super::index::Clashes {
 				revert: true,
@@ -1333,7 +1566,6 @@ impl Library {
 		(before, after): (&Version, &Version),
 		secret: bool,
 	) -> Result<Merged, String> {
-		use super::branches::{Clashed, Merge, Piece, merge};
 		let holds = copy_version(found).ok_or("it cannot be read")?;
 		let whole = |executable: bool| {
 			let found = Clashed {
@@ -1659,7 +1891,7 @@ enum Merged {
 	Clean(Owned),
 	/// A clash, with the executable bit that merged: text gets Git's conflict markers, and
 	/// anything else stays as the copy has it.
-	Clashed(Box<super::branches::Clashed>, bool),
+	Clashed(Box<Clashed>, bool),
 }
 
 /// Content to write that this module owns.
@@ -1677,17 +1909,22 @@ impl Owned {
 	}
 }
 
-/// The version that this copy last held as the index says, or else, as the tree holds it.
+/// The version that the copy at `path` on the disk last held as the index says, or else, as
+/// the tree holds it.
 fn recorded_version<'a>(
-	entries: &'a BTreeMap<String, Entry>,
-	now: &'a TreeState,
+	(entries, now, layout): (&'a BTreeMap<String, Entry>, &'a TreeState, &Layout),
 	path: &str,
 ) -> Option<&'a Version> {
-	entries.get(path).map(|entry| &entry.version).or_else(|| {
-		now.by_path
-			.get(path)
-			.and_then(|current| current.version.as_ref())
+	let entry = (layout.held_path(path)).and_then(|held| entries.get(&held));
+	entry.map(|entry| &entry.version).or_else(|| {
+		let current = now.by_path.get(&layout.space_path(now, path));
+		current.and_then(|current| current.version.as_ref())
 	})
+}
+
+/// Whether the index has an entry of a copy at `path` on the disk.
+fn written_at(entries: &BTreeMap<String, Entry>, layout: &Layout, path: &str) -> bool {
+	(layout.held_path(path)).is_some_and(|held| entries.contains_key(&held))
 }
 
 /// The version that a copy holds, as reading it tells; `None` if it cannot be read.

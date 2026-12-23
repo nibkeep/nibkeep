@@ -11,14 +11,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::common::{library, now, today};
+use crate::common::{library, now, placing, today, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
 	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, before_placing_at,
 	resolved_path,
 };
-use nibkeep_std::{COMMITTED_IN, TREE_PATH};
+use nibkeep_std::CONTENT;
 use nibkeep_testkit::TestRng;
 
 /// A folder of its own, as the file system resolves it.
@@ -127,10 +127,7 @@ fn the_log_lists_each_change_to_the_tree_newest_first_with_its_message() {
 		.edit_entity(
 			personal,
 			new,
-			vec![Edit::Set(
-				TREE_PATH,
-				vec![Value::Text("renamed.txt".to_owned())],
-			)],
+			placing(tree, "renamed.txt"),
 			&today(),
 			now() + 4_000,
 			&mut rng,
@@ -395,20 +392,26 @@ fn a_view_of_a_moment_between_a_commit_s_parts_shows_the_tree_before_it() {
 	for path in ["a.txt", "b.txt"] {
 		write(&root, path, "after\n");
 	}
-	// The commit's revision and a.txt's part at its moment, and b.txt's part later, as when
-	// its device took in a later change of another between batches of parts.
+	// The commit and a.txt's part at its moment, and b.txt's part later, as the parts of
+	// another device's commit may say.
 	let committed = library
 		.commit_tree(
 			personal,
 			started.tree,
-			&Commit::new(Some("Both")).cut_after(2),
+			&Commit::new(Some("Both")).cut_after(1),
 			now() + 2_000,
 			&mut rng,
 		)
 		.expect("commits");
-	assert_eq!(committed.changes.len(), 1);
-	assert_eq!(committed.changes[0].path, "a.txt");
-	let revision = committed.revision.expect("a revision");
+	assert_eq!(committed.revision, None, "it is not whole");
+	let a = library
+		.tree_entries(personal, started.tree)
+		.expect("reads")
+		.into_iter()
+		.find(|entry| entry.path == "a.txt")
+		.expect("a.txt")
+		.entity;
+	let after = values(&library, a, &CONTENT);
 	let b = library
 		.tree_entries(personal, started.tree)
 		.expect("reads")
@@ -420,7 +423,7 @@ fn a_view_of_a_moment_between_a_commit_s_parts_shows_the_tree_before_it() {
 		.edit_entity(
 			personal,
 			b,
-			vec![Edit::Set(COMMITTED_IN, vec![Value::Reference(revision)])],
+			vec![Edit::Set(CONTENT, after)],
 			&today(),
 			now() + 5_000,
 			&mut rng,
@@ -468,7 +471,7 @@ fn a_view_of_a_moment_shows_a_commit_in_parts_whole_or_not_at_all() {
 			&mut rng,
 		)
 		.expect("commits");
-	assert_eq!(committed.parts, 1 + files.len(), "a part for each file");
+	assert_eq!(committed.parts, files.len(), "a part for each file");
 	// The parts share the moment of the commit: a moment before it shows none of them,
 	// and its moment shows all.
 	for (moment, content) in [(now() + 1_999, "before\n"), (now() + 2_000, "after\n")] {
@@ -578,7 +581,7 @@ fn a_tree_written_at_a_revision_holds_what_its_author_had_and_nothing_concurrent
 	desk.edit_entity(
 		personal,
 		a,
-		vec![Edit::Set(TREE_PATH, vec![Value::Text("b.txt".to_owned())])],
+		placing(tree, "b.txt"),
 		&today(),
 		now() + 2_000,
 		&mut rng,
@@ -854,17 +857,19 @@ fn what_a_change_says_is_never_written_outside_the_tree_or_into_git_or_the_libra
 		.expect("starts")
 		.tree;
 	// As a hostile replica could, paths that leave the tree or name Git's folder.
-	for (path, to) in [
-		("a.txt", "../escaped.txt"),
-		("b.txt", ".git/hooks/post-checkout"),
-		("c.txt", ".nib/keys.cbor"),
+	let git = common::make_folder(&mut library, (tree, ".git"), now() + 2_000, &mut rng);
+	let nib = common::make_folder(&mut library, (tree, ".nib"), now() + 2_000, &mut rng);
+	for (path, folder, name) in [
+		("a.txt", tree, "../escaped.txt"),
+		("b.txt", git, "post-checkout"),
+		("c.txt", nib, "keys.cbor"),
 	] {
 		let entity = at_path(&library, tree, path);
 		library
 			.edit_entity(
 				personal,
 				entity,
-				vec![Edit::Set(TREE_PATH, vec![Value::Text(to.to_owned())])],
+				placing(folder, name),
 				&today(),
 				now() + 2_000,
 				&mut rng,
@@ -1186,24 +1191,14 @@ fn a_file_whose_tree_changed_is_the_other_tree_s_alone() {
 		&mut rng,
 	);
 	let personal = library.personal_space();
-	let other = library
-		.create_entity(
-			personal,
-			&[nibkeep_std::TREE],
-			vec![],
-			now() + 2_000,
-			&mut rng,
-		)
-		.expect("makes another tree");
+	let top = nibkeep_files::top(personal);
+	let other = common::make_folder(&mut library, (top, "other"), now() + 2_000, &mut rng);
 	let a = at_path(&library, tree, "a.txt");
 	library
 		.edit_entity(
 			personal,
 			a,
-			vec![Edit::Set(
-				nibkeep_std::IN_TREE,
-				vec![Value::Reference(other)],
-			)],
+			placing(other, "a.txt"),
 			&today(),
 			now() + 3_000,
 			&mut rng,

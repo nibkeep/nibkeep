@@ -11,7 +11,7 @@ use nibkeep_log::SpaceState;
 use nibkeep_merge::Side;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Graph, State, Value};
-use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, SECRET_CONTENT, TREE_PATH};
+use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, SECRET_CONTENT};
 use nibkeep_store::StateFile;
 
 use super::diff::{MARKERS, is_text};
@@ -439,18 +439,4 @@ pub(super) fn merged_bit(
 	};
 	let merged = whole_branches(state, (entity, &EXECUTABLE), heads, (value_of, Some(false)))?;
 	Ok(merged.is_some_and(|(set, _, _)| set))
-}
-
-/// The path that a file's branches of it merge to, whether two moved it apart, and if so,
-/// from where, if that is known.
-pub(super) fn merged_path(
-	state: &SpaceState<StateFile>,
-	entity: EntityId,
-	heads: &[(StatementId, String)],
-) -> Result<Option<(String, bool, Option<String>)>, NodeError> {
-	let value_of = |value: &Value| match value {
-		Value::Text(path) => Some(path.clone()),
-		_ => None,
-	};
-	whole_branches(state, (entity, &TREE_PATH), heads, (value_of, None))
 }

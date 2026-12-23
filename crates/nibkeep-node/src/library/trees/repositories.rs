@@ -20,21 +20,20 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Name, Operation, State, Value, fields};
+use nibkeep_model::{FieldName, Operation, State, Value, fields};
 use nibkeep_std::{
-	GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY, GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE,
-	TREE_PATH,
+	GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY, GIT_UPSTREAM, GIT_UPSTREAM_BRANCH,
+	PARENT_FOLDER,
 };
 
-use super::commit::{clearing, deleting, moving, replacing};
+use super::commit::{clearing, deleting, replacing};
 use super::git::{cloneable, is_commit, is_safe_name, recordable_address};
-use super::index::Index;
+use super::index::{Index, Taken, Taking};
+use super::layout::Layout;
 use super::locate::{Blocked, Listings, Located, holds_git, located, place_for_new};
+use super::state::{TreeState, split, stayed};
 use super::walk::walk;
-use super::{
-	Change, Committed, FileDiff, TREE_TYPES, TreeChange, TreeState, is_safe_tree_path,
-	tree_entities,
-};
+use super::{Change, Committed, FileDiff, TREE_TYPES, TreeChange, is_safe_tree_path};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::{sync_folder_of, temporary_for};
@@ -330,12 +329,23 @@ impl RecordChange {
 }
 
 /// What changed of a tree's repositories between two of its states.
-pub(super) fn repositories_between(before: &TreeState, after: &TreeState) -> Vec<RecordChange> {
-	let (before, after) = (&before.repositories, &after.repositories);
+pub(super) fn repositories_between(older: &TreeState, newer: &TreeState) -> Vec<RecordChange> {
+	let (before, after) = (&older.repositories, &newer.repositories);
 	let entities: BTreeSet<&EntityId> = before.keys().chain(after.keys()).collect();
 	entities
 		.into_iter()
-		.filter_map(|entity| RecordChange::between(before.get(entity), after.get(entity)))
+		.filter_map(|entity| {
+			let (was, now) = (before.get(entity), after.get(entity));
+			// One that went along in a folder is told by the folder.
+			if let (Some(was), Some(now)) = (was, now)
+				&& stayed((older, &was.path), (newer, &now.path))
+			{
+				let mut was = was.clone();
+				was.path.clone_from(&now.path);
+				return RecordChange::between(Some(&was), Some(now));
+			}
+			RecordChange::between(was, now)
+		})
 		.collect()
 }
 
@@ -418,66 +428,50 @@ impl Snapshot {
 	}
 }
 
-/// What a commit records of a tree's repositories, and what it changes in the index.
+/// What a commit records of one repository.
+pub(super) struct RepositoryPart {
+	pub(super) entity: EntityId,
+	pub(super) operations: Vec<Operation>,
+	/// Where it goes on the disk, of a new one, or of one that moved from the held path
+	/// given: its home and its name, which the commit adds.
+	pub(super) placed: Option<(Option<String>, String)>,
+	/// The held path of one that is deleted.
+	pub(super) deleted: Option<String>,
+}
+
+/// What a commit records of a place's repositories, and what it changes in the index.
 #[derive(Default)]
 pub(super) struct Plan {
-	/// What it records, by the repository each is about.
-	pub(super) operations: Vec<(EntityId, Vec<Operation>)>,
+	pub(super) parts: Vec<RepositoryPart>,
 	/// What that changes, by path.
 	pub(super) changes: Vec<RecordChange>,
-	/// The repositories this copy holds after it, by path, with what Git said of each.
+	/// The repositories this copy holds after it, by path on the disk, with what Git said of
+	/// each.
 	pub(super) hold: Vec<(String, EntityId, String)>,
-	/// The paths of repositories it no longer holds.
+	/// The held paths of repositories it no longer holds.
 	pub(super) forget: Vec<String>,
 }
 
-/// Where a commit's plan of repositories looks: the copy's folder, the folders apart, and
-/// the paths chosen, all of them if empty.
+/// Where a commit's plan of repositories looks: the copy's folder, the folders apart, the
+/// paths chosen, all of them if empty, what the space holds, and where its folders are on the
+/// disk.
 pub(super) struct Scope<'a> {
 	pub(super) root: &'a Path,
 	pub(super) apart: &'a [PathBuf],
 	pub(super) paths: &'a [String],
+	pub(super) state: &'a TreeState,
+	pub(super) layout: &'a Layout,
 }
 
-/// The repositories that a tree records, by their entities, in the order of their paths.
-pub(super) fn read_repositories<S: Statements>(
-	state: &State<S>,
-	tree: EntityId,
-	entities: &[EntityId],
-) -> Result<Vec<Recorded>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let tree = state.canonical(tree)?;
-	let mut recorded = Vec::new();
-	for &entity in entities {
-		recorded.extend(read_repository(state, entity, tree)?);
-	}
-	recorded.sort_by(|a, b| a.path.cmp(&b.path));
-	Ok(recorded)
-}
-
-/// What `state` records of an entity as a repository of `tree`, if it is one.
+/// What `state` records of the repository `entity`, which is at `path`.
 pub(super) fn read_repository<S: Statements>(
 	state: &State<S>,
 	entity: EntityId,
-	tree: EntityId,
-) -> Result<Option<Recorded>, NodeError>
+	path: &str,
+) -> Result<Recorded, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	if !state.types(entity)?.contains(&GIT_REPOSITORY) || state.is_deleted(entity)? {
-		return Ok(None);
-	}
-	let mut in_tree = false;
-	for statement in state.current(entity, &IN_TREE)? {
-		if let Value::Reference(of) = statement.value {
-			in_tree |= state.canonical(of)? == tree;
-		}
-	}
-	if !in_tree {
-		return Ok(None);
-	}
 	let first = |field: &FieldName| -> Result<Option<String>, NodeError> {
 		let mut statements = state.current(entity, field)?;
 		statements.sort_by_key(|statement| statement.id);
@@ -487,9 +481,6 @@ where
 				Value::Text(text) => Some(text.clone()),
 				_ => None,
 			}))
-	};
-	let Some(path) = first(&TREE_PATH)? else {
-		return Ok(None);
 	};
 	let mut remotes: BTreeMap<String, Vec<(String, StatementId)>> = BTreeMap::new();
 	let mut current = state.current(entity, &GIT_REMOTE)?;
@@ -505,9 +496,10 @@ where
 		}
 	}
 	let mut statements = Vec::new();
+	for field in [&fields::NAME, &PARENT_FOLDER] {
+		statements.extend(state.last_written(entity, field)?.map(|last| last.id));
+	}
 	for field in [
-		IN_TREE,
-		TREE_PATH,
 		GIT_REMOTE,
 		GIT_BRANCH,
 		GIT_UPSTREAM,
@@ -533,16 +525,16 @@ where
 			.map(|(_, there)| there.to_owned()),
 		_ => None,
 	});
-	Ok(Some(Recorded {
+	Ok(Recorded {
 		entity,
-		path,
+		path: path.to_owned(),
 		remotes,
 		branch,
 		upstream: first(&GIT_UPSTREAM)?,
 		upstream_branch,
 		pinned: first(&GIT_COMMIT)?,
 		statements,
-	}))
+	})
 }
 
 /// The name that a branch has on the remote it follows, as it is recorded: after the
@@ -658,7 +650,12 @@ where
 		after.pinned = Some(commit.clone());
 	}
 	if !operations.is_empty() {
-		plan.operations.push((entity, operations));
+		plan.parts.push(RepositoryPart {
+			entity,
+			operations,
+			placed: None,
+			deleted: None,
+		});
 		let records = (recorded.record(), after.clone());
 		plan.changes
 			.push(RecordChange::new(&repository.path, Change::Edited, records));
@@ -703,11 +700,6 @@ fn not_there(why: Blocked, (root, path): (&Path, &str)) -> NodeError {
 		Blocked::Taken => NodeError::PlaceTaken(root.join(path)),
 		Blocked::Unsafe => NodeError::UnsafePath(path.to_owned()),
 	}
-}
-
-/// The last name of a tree's path.
-fn last_name(path: &str) -> &str {
-	path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The folders that hold `path` in a tree, from the outermost.
@@ -787,18 +779,45 @@ impl Library {
 		Ok(walk(&root, &left_out, &self.apart()).repositories)
 	}
 
-	/// The repositories that a tree records, as the space says.
+	/// The repositories that a folder holds, as the space says, in the order of their paths.
 	pub(super) fn recorded_repositories(
 		&self,
 		space: SpaceId,
 		tree: EntityId,
 	) -> Result<Vec<Recorded>, NodeError> {
-		let open = self.space(space)?;
-		open.stored.reading(|stored| {
-			let state = stored.log().state();
-			let entities = tree_entities(state, tree)?;
-			read_repositories(state, tree, &entities)
-		})
+		let state = self.tree_state(space, tree)?;
+		let mut recorded: Vec<Recorded> = state.repositories.into_values().collect();
+		recorded.sort_by(|a, b| a.path.cmp(&b.path));
+		Ok(recorded)
+	}
+
+	/// The repositories that a folder holds, each with the path that it has in its place here,
+	/// or would have, rather than in the space; what the index marks there, by those paths too;
+	/// and where the place's folders are on the disk.
+	#[allow(clippy::type_complexity, reason = "three results, read once")]
+	fn repositories_here(
+		&self,
+		space: SpaceId,
+		(tree, root, index): (EntityId, &Path, &Index),
+	) -> Result<(Vec<Recorded>, BTreeMap<String, String>, Layout), NodeError> {
+		let state = self.tree_state(space, tree)?;
+		let layout = self.layout_here(space, (tree, root), &state, index)?;
+		let places = layout.of_space(&state);
+		let mut recorded: Vec<Recorded> = (state.repositories.into_values())
+			.map(|mut recorded| {
+				let (folder, name) = split(&recorded.path);
+				if let Some(folder) = places.get(folder) {
+					recorded.path = super::state::joined(folder, name);
+				}
+				recorded
+			})
+			.collect();
+		recorded.sort_by(|a, b| a.path.cmp(&b.path));
+		let marked = index.marked(tree)?.into_iter();
+		let marked = marked
+			.map(|(held, why)| (layout.disk(&held), why))
+			.collect();
+		Ok((recorded, marked, layout))
 	}
 
 	/// What a commit would record of a tree's repositories, for a status: of those `found`
@@ -833,10 +852,14 @@ impl Library {
 		if described.is_empty() && index.repositories(tree)?.is_empty() {
 			return Ok(Vec::new());
 		}
+		let state = self.tree_state(space, tree)?;
+		let layout = self.layout_here(space, (tree, &root), &state, &index)?;
 		let scope = Scope {
 			root: &root,
 			apart: &apart,
 			paths: &[],
+			state: &state,
+			layout: &layout,
 		};
 		// The statements it would make are thrown away: any randomness will do.
 		let mut rng = UnwrapErr(SysRng);
@@ -859,14 +882,11 @@ impl Library {
 		(found, described): (&[String], &[GitRepository]),
 		rng: &mut impl CryptoRng,
 	) -> Result<Plan, NodeError> {
-		let recorded = self.recorded_repositories(space, tree)?;
-		let by_path: BTreeMap<&str, &Recorded> = recorded
-			.iter()
+		let (space_holds, layout) = (scope.state, scope.layout);
+		let by_path: BTreeMap<&str, &Recorded> = space_holds
+			.repositories
+			.values()
 			.map(|recorded| (recorded.path.as_str(), recorded))
-			.collect();
-		let by_entity: BTreeMap<EntityId, &Recorded> = recorded
-			.iter()
-			.map(|recorded| (recorded.entity, recorded))
 			.collect();
 		let held = index.repositories(tree)?;
 		let found: BTreeSet<&str> = found.iter().map(String::as_str).collect();
@@ -874,17 +894,22 @@ impl Library {
 		let mut new = Vec::new();
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
+		// What the space holds of one that this copy holds, unless another device moved it.
+		let recorded_at = |held: &str, entity: &EntityId| {
+			(space_holds.repositories.get(entity)).filter(|recorded| recorded.path == held)
+		};
 		for repository in described {
 			let path = repository.path.as_str();
 			if !found.contains(path) || !is_safe_tree_path(path) {
 				continue;
 			}
 			let now = Snapshot::of(repository).to_record();
-			if let Some((entity, record)) = held.get(path) {
+			let here = layout.held_path(path);
+			if let Some(here) = here
+				&& let Some((entity, record)) = held.get(&here)
+			{
 				// Moved or deleted elsewhere: the person settles it, not a commit.
-				if let Some(recorded) = by_entity
-					.get(entity)
-					.filter(|recorded| recorded.path == path)
+				if let Some(recorded) = recorded_at(&here, entity)
 					&& within(path, scope.paths)
 				{
 					let before = Snapshot::from_record(record);
@@ -893,40 +918,42 @@ impl Library {
 				}
 				continue;
 			}
-			match by_path.get(path) {
-				// Where the tree records it, as a clone made outside NibKeep or a lost index
+			match by_path.get(layout.space_path(space_holds, path).as_str()) {
+				// Where the space records it, as a clone made outside NibKeep or a lost index
 				// leaves it: held from now on, and nothing recorded.
 				Some(recorded) => plan.hold.push((path.to_owned(), recorded.entity, now)),
 				None => new.push(repository),
 			}
 		}
-		for (path, (entity, record)) in &held {
-			if found.contains(path.as_str()) || !gone_here(scope, path) {
+		for (at, (entity, record)) in &held {
+			let path = layout.disk(at);
+			if found.contains(path.as_str()) || !gone_here(scope, &path) {
 				continue;
 			}
-			let recorded = by_entity
-				.get(entity)
-				.filter(|recorded| recorded.path == *path);
+			let recorded = recorded_at(at, entity);
 			let before = Snapshot::from_record(record);
 			let moved = recorded.and_then(|_| {
 				new.iter().position(|repository| {
 					!before.remotes.is_empty() && recordable_remotes(repository) == before.remotes
 				})
 			});
-			let chosen = |other: &str| within(path, scope.paths) || within(other, scope.paths);
+			let chosen = |other: &str| within(&path, scope.paths) || within(other, scope.paths);
 			match (recorded, moved) {
 				(Some(recorded), Some(position)) if chosen(&new[position].path) => {
 					let repository = new.remove(position);
-					plan.forget.push(path.clone());
-					let to = (path.as_str(), repository.path.as_str());
-					let mut operations = moving(state, *entity, to, None, rng)?;
+					plan.forget.push(at.clone());
 					let mut edits = Plan::default();
 					let after = changed(state, (recorded, repository, &before), &mut edits, rng)?;
-					operations.extend(edits.operations.into_iter().flat_map(|(_, edits)| edits));
-					plan.operations.push((*entity, operations));
+					let edits = edits.parts.into_iter().flat_map(|part| part.operations);
+					plan.parts.push(RepositoryPart {
+						entity: *entity,
+						operations: edits.collect(),
+						placed: Some((Some(at.clone()), repository.path.clone())),
+						deleted: None,
+					});
 					let now = Snapshot::of(repository).to_record();
 					plan.hold.push((repository.path.clone(), *entity, now));
-					let moved = Change::Moved { from: path.clone() };
+					let moved = Change::Moved { from: at.clone() };
 					let records = (recorded.record(), after);
 					plan.changes
 						.push(RecordChange::new(&repository.path, moved, records));
@@ -935,15 +962,19 @@ impl Library {
 				(Some(_), Some(position)) => {
 					new.remove(position);
 				}
-				(Some(recorded), None) if within(path, scope.paths) => {
-					plan.forget.push(path.clone());
-					plan.operations
-						.push((*entity, vec![deleting(*entity, rng)]));
+				(Some(recorded), None) if within(&path, scope.paths) => {
+					plan.forget.push(at.clone());
+					plan.parts.push(RepositoryPart {
+						entity: *entity,
+						operations: vec![deleting(*entity, rng)],
+						placed: None,
+						deleted: Some(at.clone()),
+					});
 					let records = (recorded.record(), Record::default());
 					plan.changes
-						.push(RecordChange::new(path, Change::Deleted, records));
+						.push(RecordChange::new(&path, Change::Deleted, records));
 				}
-				(None, _) if within(path, scope.paths) => plan.forget.push(path.clone()),
+				(None, _) if within(&path, scope.paths) => plan.forget.push(at.clone()),
 				(Some(_) | None, _) => {}
 			}
 		}
@@ -951,8 +982,13 @@ impl Library {
 			if !within(&repository.path, scope.paths) {
 				continue;
 			}
-			let (entity, operations) = self.new_repository(space, tree, repository, rng)?;
-			plan.operations.push((entity, operations));
+			let (entity, operations) = self.new_repository(space, repository, rng)?;
+			plan.parts.push(RepositoryPart {
+				entity,
+				operations,
+				placed: Some((None, repository.path.clone())),
+				deleted: None,
+			});
 			let now = Snapshot::of(repository).to_record();
 			plan.hold.push((repository.path.clone(), entity, now));
 			let records = (Record::default(), Record::new(repository));
@@ -964,22 +1000,14 @@ impl Library {
 		Ok(plan)
 	}
 
-	/// The operations that record a repository found new.
+	/// The operations that record a repository found new, but for its home and its name.
 	fn new_repository(
 		&self,
 		space: SpaceId,
-		tree: EntityId,
 		repository: &GitRepository,
 		rng: &mut impl CryptoRng,
 	) -> Result<(EntityId, Vec<Operation>), NodeError> {
-		let mut values = vec![
-			NewValue::new(
-				fields::NAME,
-				Value::Name(Name::new(last_name(&repository.path))),
-			),
-			NewValue::new(IN_TREE, Value::Reference(tree)),
-			NewValue::new(TREE_PATH, Value::Text(repository.path.clone())),
-		];
+		let mut values = Vec::new();
 		let said = Snapshot::of(repository);
 		for (name, address) in &said.remotes {
 			values.push(NewValue::new(
@@ -1048,20 +1076,40 @@ impl Library {
 			Some(commit) => format!("Pin {path} at {}", &commit[..12]),
 			None => format!("Unpin {path}"),
 		};
-		// A commit of two parts, saved all or none: its revision, and the pin (technical design:
-		// one entity per change).
-		let revision = self.batch_whole(space, |library| {
-			let (revision, made) =
-				library.revision_operations(space, tree, Some(&message), 2, rng)?;
-			library.commit(space, made, wall_millis, rng)?;
-			let entity = recorded.entity;
-			let operations = library.part_operations(space, revision, entity, operations, rng)?;
-			library.commit(space, operations, wall_millis, rng)?;
-			Ok(revision)
+		// A commit of one part, the pin. It takes nothing into the place here, so it says what
+		// the place had seen, if the space holds more.
+		let place = if self.roots_here(space)?.contains_key(&tree) {
+			let index = self.index()?;
+			let seen = self.taken_in(space, tree, &index)?;
+			Some((index, seen))
+		} else {
+			None
+		};
+		let seen = place.as_ref().map(|(_, seen)| seen);
+		let parts = vec![(recorded.entity, operations)];
+		let saved = self.batch_whole(space, |library| {
+			library.save_commit(
+				space,
+				(tree, Some(&message), seen),
+				(parts, None),
+				(wall_millis, rng),
+			)
 		})?;
+		self.migrate_quietly(space, wall_millis, rng);
+		if let Some((index, _)) = place {
+			let taken = Taken {
+				up_to: BTreeSet::new(),
+				commits: BTreeSet::from([saved.change]),
+			};
+			let taking = Taking {
+				taken: Some(&taken),
+				..Taking::default()
+			};
+			index.take(tree, &taking)?;
+		}
 		Ok(Committed {
-			revision: Some(revision),
-			parts: 2,
+			revision: Some(saved.revision),
+			parts: saved.parts,
 			changes: Vec::new(),
 			repositories: vec![TreeChange {
 				path: path.to_owned(),
@@ -1094,8 +1142,7 @@ impl Library {
 			.into_values()
 			.map(|(entity, _)| entity)
 			.collect();
-		let marked = index.marked(tree)?;
-		let recorded = self.recorded_repositories(space, tree)?;
+		let (recorded, marked, _) = self.repositories_here(space, (tree, &root, &index))?;
 		let mut to_clone = Vec::new();
 		for repository in &recorded {
 			if held.contains(&repository.entity) || marked.contains_key(&repository.path) {
@@ -1269,8 +1316,7 @@ impl Library {
 		let _locked = self.lock_trees()?;
 		let root = self.root_here(space, tree)?;
 		let apart = self.apart();
-		let all = self.recorded_repositories(space, tree)?;
-		let marked = self.index()?.marked(tree)?;
+		let (all, marked, _) = self.repositories_here(space, (tree, &root, &self.index()?))?;
 		let changed = || NodeError::RepositoryChanged(to.path.clone());
 		let recorded = all
 			.iter()
@@ -1351,15 +1397,15 @@ impl Library {
 		place: CloneFolder,
 	) -> Result<(), NodeError> {
 		let _locked = self.lock_trees()?;
-		let still = self
-			.recorded_repositories(space, tree)?
-			.into_iter()
+		let root = self.root_here(space, tree)?;
+		let index = self.index()?;
+		let (all, _, layout) = self.repositories_here(space, (tree, &root, &index))?;
+		let still = all
+			.iter()
 			.any(|recorded| recorded.entity == to.entity && recorded.path == to.path);
 		if !still {
 			return Err(NodeError::RepositoryChanged(to.path.clone()));
 		}
-		let root = self.root_here(space, tree)?;
-		let index = self.index()?;
 		let target = place_for_new(&root, &to.path, &self.apart())
 			.map_err(|why| not_there(why, (&root, &to.path)))?;
 		rename_new_folder(&place.folder, &target).map_err(|error| match error.kind() {
@@ -1368,7 +1414,9 @@ impl Library {
 		})?;
 		sync_folder_of(&target);
 		let record = Snapshot::of(described).to_record();
-		let held = index.hold_repository(tree, &to.path, (to.entity, &record));
+		let held_at = layout.held_path(&to.path);
+		let held_at = held_at.unwrap_or_else(|| to.path.clone());
+		let held = index.hold_repository(tree, &held_at, (to.entity, &record));
 		if held.is_err() {
 			// Back to where dropping `place` removes it.
 			let _ = rename_new(&target, &place.folder);

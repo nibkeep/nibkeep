@@ -5,7 +5,8 @@
 //! reads the same from udev's records, in `nibkeep-node`.
 //!
 //! And a rename that replaces nothing ([technical design: trees]), which Rust has not, and
-//! which on other systems `nibkeep-node` takes from `rustix`.
+//! which on other systems `nibkeep-node` takes from `rustix`; and the number by which a file
+//! system knows a file or a folder, which tells one that moved.
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
@@ -13,10 +14,14 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
 #[cfg(windows)]
+mod number;
+#[cfg(windows)]
 mod rename;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use number::file_number;
 #[cfg(windows)]
 pub use rename::rename_new;
 #[cfg(windows)]

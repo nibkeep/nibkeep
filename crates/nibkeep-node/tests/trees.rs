@@ -11,14 +11,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::common::{library, now, this_day, values};
+use crate::common::{library, now, placed, placing, this_day, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::{Value, fields};
 use nibkeep_node::{
 	Change, Commit, Edit, Library, NodeError, TreeChange, TreePoint, before_placing_at,
 	resolved_path,
 };
-use nibkeep_std::{COMMITTED_IN, CONTENT, FILE, IN_TREE, MESSAGE, PARTS, REVISION, TREE_PATH};
+use nibkeep_std::{CONTENT, FILE, MESSAGE, PARENT_FOLDER, PARTS, REVISION, REVISION_OF};
 use nibkeep_testkit::TestRng;
 
 /// A folder of its own, as the file system resolves it.
@@ -138,8 +138,8 @@ fn starting_a_tree_commits_its_files_in_parts_after_one_with_its_revision() {
 		expected.insert(2, ("latest.md".to_owned(), Change::New));
 	}
 	assert_eq!(changes(&started.committed.changes), expected);
-	// The revision, the tree, then a part for each file.
-	assert_eq!(started.committed.parts, 2 + expected.len());
+	// A part for the folder, for each of the three in it, and for each file.
+	assert_eq!(started.committed.parts, 4 + expected.len());
 
 	// The tree is named after its folder, and its root says where it is on this device.
 	let trees = library.trees(personal).expect("lists");
@@ -162,13 +162,12 @@ fn starting_a_tree_commits_its_files_in_parts_after_one_with_its_revision() {
 			.is_none()
 	);
 
-	// Each file is a file of its own, with its path, and its revision names the tree and
-	// holds the message.
+	// Each file is a file of its own, in its folder, and the revision names the folder it is
+	// of and holds the message.
 	let notes = at_path(&library, started.tree, "notes.md");
 	assert_eq!(types(&library, notes), [FILE]);
-	assert_eq!(values(&library, notes, &TREE_PATH), [text("notes.md")]);
 	assert_eq!(
-		values(&library, notes, &IN_TREE),
+		values(&library, notes, &PARENT_FOLDER),
 		[Value::Reference(started.tree)]
 	);
 	assert_eq!(
@@ -179,7 +178,7 @@ fn starting_a_tree_commits_its_files_in_parts_after_one_with_its_revision() {
 	assert_eq!(types(&library, revision), [REVISION]);
 	assert_eq!(values(&library, revision, &MESSAGE), [text("Start")]);
 	assert_eq!(
-		values(&library, revision, &IN_TREE),
+		values(&library, revision, &REVISION_OF),
 		[Value::Reference(started.tree)]
 	);
 	#[cfg(unix)]
@@ -196,12 +195,12 @@ fn starting_a_tree_commits_its_files_in_parts_after_one_with_its_revision() {
 		assert_eq!(values(&library, link, &LINK_TARGET), [text("notes.md")]);
 		assert_eq!(values(&library, link, &CONTENT), []);
 	}
-	// A change for each part of the first commit, as the space has the types already, and
-	// one that records the tree's folder on this device, which is no part of it.
+	// The change that makes the revision and one for each part, as the space has the types
+	// already, and one that records the folder's place on this device, which is no part of it.
 	let changes_after = library.status().expect("status").spaces[0].changes;
 	assert_eq!(
 		changes_after - changes_before,
-		started.committed.parts + 1,
+		started.committed.parts + 2,
 		"{changes_before} → {changes_after}"
 	);
 	let status = library.tree_status(personal, started.tree).expect("status");
@@ -276,11 +275,11 @@ fn a_commit_records_new_files_versions_moves_and_deletions_in_a_part_each() {
 		)
 		.expect("commits");
 	assert_eq!(committed.changes, status.changes);
-	assert_eq!(committed.parts, 5);
+	assert_eq!(committed.parts, 4);
 	assert_eq!(
 		library.status().expect("status").spaces[0].changes,
 		changes_before + 5,
-		"a part for each, after one with the revision"
+		"a part for each, after the one that makes the revision"
 	);
 
 	// A new version keeps the file; a move keeps it too, with its old path in history.
@@ -288,15 +287,16 @@ fn a_commit_records_new_files_versions_moves_and_deletions_in_a_part_each() {
 	assert_eq!(at_path(&library, tree, "docs/b.txt"), b);
 	assert_eq!(at_path(&library, tree, "docs/d.txt"), d);
 	let history = library
-		.history(personal, b, Some(&TREE_PATH))
+		.history(personal, b, Some(&PARENT_FOLDER))
 		.expect("reads")
 		.expect("a history");
-	let paths: Vec<&Value> = history.fields[0]
+	let homes: Vec<&Value> = history.fields[0]
 		.values
 		.iter()
 		.map(|past| &past.value)
 		.collect();
-	assert_eq!(paths, [&text("b.txt"), &text("docs/b.txt")]);
+	let docs = values(&library, d, &PARENT_FOLDER);
+	assert_eq!(homes, [&Value::Reference(tree), &docs[0]]);
 	let versions = library
 		.history(personal, a, Some(&CONTENT))
 		.expect("reads")
@@ -344,7 +344,7 @@ fn two_files_with_one_content_stay_two_files_and_adding_it_elsewhere_takes_neith
 }
 
 #[test]
-fn files_outside_trees_never_reach_into_them() {
+fn a_folder_s_files_are_added_by_its_commits_and_checked_out_like_any_other() {
 	let mut rng = TestRng::new("tree apart from files");
 	let (mut library, tree, root) = with_tree(
 		"tree apart from files",
@@ -357,13 +357,18 @@ fn files_outside_trees_never_reach_into_them() {
 		library.add_file(personal, &root.join("notes.md"), now() + 2_000, &mut rng),
 		Err(NodeError::InTree(_))
 	));
-	// And no checkout writes a tree's file, which the tree's own commands write.
+	// A file of it is checked out elsewhere as any file is.
 	let notes = at_path(&library, tree, "notes.md");
 	let out = folder("tree apart from files, out");
-	assert!(matches!(
-		library.checkout(personal, notes, &out, now() + 3_000, &mut rng),
-		Err(NodeError::TreeFile(_))
-	));
+	library
+		.checkout(personal, notes, &out, now() + 3_000, &mut rng)
+		.expect("checks it out");
+	assert_eq!(
+		fs::read_to_string(out.join("notes.md")).expect("reads"),
+		"# Notes\n"
+	);
+	let status = library.tree_status(personal, tree).expect("status");
+	nibkeep_testkit::assert_empty!(status.changes);
 }
 
 #[test]
@@ -441,7 +446,7 @@ fn status_reads_only_what_changed_and_finds_the_same_once_its_index_is_lost() {
 	write(&root, "file-05.txt", "Content 5, edited\n");
 	write(&root, "new.txt", "New\n");
 	let replica = library.close();
-	let index = replica.directory().join("trees.sqlite");
+	let index = replica.directory().join("places.sqlite");
 	assert!(index.exists(), "the index is in the replica's folder");
 	fs::remove_file(&index).expect("loses the index");
 	let library = replica.open().expect("opens");
@@ -466,7 +471,7 @@ fn a_copy_that_matches_no_version_is_committed_only_with_force() {
 	let (library, tree, root) = with_tree("tree unknown", &[("a.txt", "First\n")], &mut rng);
 	let personal = library.personal_space();
 	let replica = library.close();
-	fs::remove_file(replica.directory().join("trees.sqlite")).expect("loses the index");
+	fs::remove_file(replica.directory().join("places.sqlite")).expect("loses the index");
 	let mut library = replica.open().expect("opens");
 	write(&root, "a.txt", "Edited from what?\n");
 	let status = library.tree_status(personal, tree).expect("status");
@@ -501,7 +506,7 @@ fn edits_of_a_file_that_changed_elsewhere_are_committed_once_updated() {
 		.edit_entity(
 			personal,
 			a,
-			vec![Edit::Set(TREE_PATH, vec![text("b.txt")])],
+			placing(tree, "b.txt"),
 			&common::today(),
 			now() + 2_000,
 			&mut rng,
@@ -520,7 +525,7 @@ fn edits_of_a_file_that_changed_elsewhere_are_committed_once_updated() {
 		library.commit_tree(personal, tree, &forced, now() + 4_000, &mut rng),
 		Err(NodeError::TreeStale(_))
 	));
-	library.update_tree(personal, tree, false).expect("updates");
+	library.update_tree(personal, tree).expect("updates");
 	assert_eq!(
 		fs::read_to_string(root.join("b.txt")).expect("reads"),
 		"Second
@@ -591,47 +596,18 @@ fn a_commit_takes_a_part_for_each_file_after_one_with_its_revision() {
 			&mut rng,
 		)
 		.expect("commits");
-	assert_eq!(
-		committed.parts, 61,
-		"the revision, then a part for each file"
-	);
+	assert_eq!(committed.parts, 60, "a part for each file");
 	assert_eq!(committed.changes.len(), 60);
 	// One revision for the commit, with its message and how many parts it has.
 	let revision = committed.revision.expect("a revision");
-	assert_eq!(values(&library, revision, &PARTS), [Value::Integer(61)]);
+	assert_eq!(values(&library, revision, &PARTS), [Value::Integer(60)]);
 	assert_eq!(values(&library, revision, &MESSAGE), [text("Everything")]);
-	// Each part names it on the file it records, and history keeps the commit before,
-	// which named its own on the tree too.
 	let started_as = started.committed.revision.expect("a revision");
 	assert_eq!(
 		values(&library, started_as, &PARTS),
-		[Value::Integer(62)],
-		"the revision, the tree, and a part for each file"
+		[Value::Integer(61)],
+		"the folder, and a part for each file"
 	);
-	assert_eq!(
-		values(&library, started.tree, &COMMITTED_IN),
-		[Value::Reference(started_as)]
-	);
-	for n in 0..60 {
-		let file = at_path(&library, started.tree, &format!("file-{n:02}.txt"));
-		assert_eq!(
-			values(&library, file, &COMMITTED_IN),
-			[Value::Reference(revision)]
-		);
-		let history = library
-			.history(personal, file, Some(&COMMITTED_IN))
-			.expect("reads")
-			.expect("a history");
-		let commits: Vec<&Value> = history.fields[0]
-			.values
-			.iter()
-			.map(|past| &past.value)
-			.collect();
-		assert_eq!(
-			commits,
-			[&Value::Reference(started_as), &Value::Reference(revision)]
-		);
-	}
 	let status = library.tree_status(personal, started.tree).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);
 	nibkeep_testkit::assert_empty!(status.cut_short);
@@ -1588,36 +1564,42 @@ fn a_folder_replaced_by_a_file_deletes_what_was_in_it() {
 }
 
 #[test]
-fn a_commit_cut_short_is_listed_until_the_next_commit() {
+fn a_commit_whose_parts_have_not_come_is_listed_until_it_is_taken_as_it_is() {
 	let mut rng = TestRng::new("tree cut short");
 	let (mut library, tree, root) = with_tree("tree cut short", &[("a.txt", "a")], &mut rng);
 	let personal = library.personal_space();
-	// The first part of three, as a crash after it leaves it.
+	// A commit of three parts, none of which came, as a sync cut short after it leaves it.
 	let first = library
 		.create_entity(
 			personal,
 			&[REVISION],
 			vec![
-				(IN_TREE, Value::Reference(tree)),
+				(REVISION_OF, Value::Reference(tree)),
 				(PARTS, Value::Integer(3)),
 			],
 			now() + 2_000,
 			&mut rng,
 		)
-		.expect("records a first part");
+		.expect("records the commit");
 	let status = library.tree_status(personal, tree).expect("status");
 	assert_eq!(status.cut_short.len(), 1);
 	assert_eq!(status.cut_short[0].revision, first);
 	assert_eq!(
 		(status.cut_short[0].made, status.cut_short[0].parts),
-		(1, 3)
+		(0, 3)
 	);
+	let taken = library
+		.take_commits_in_part(personal, tree, now() + 3_000, &mut rng)
+		.expect("takes it as it is");
+	assert_eq!(taken, status.cut_short);
+	assert_eq!(values(&library, first, &PARTS), [Value::Integer(0)]);
 	write(&root, "a.txt", "aa");
 	library
-		.commit_tree(personal, tree, &Commit::new(None), now() + 3_000, &mut rng)
-		.expect("commits the rest");
+		.commit_tree(personal, tree, &Commit::new(None), now() + 4_000, &mut rng)
+		.expect("commits");
 	let status = library.tree_status(personal, tree).expect("status");
 	nibkeep_testkit::assert_empty!(status.cut_short);
+	nibkeep_testkit::assert_empty!(status.changes);
 }
 
 #[test]
@@ -1773,52 +1755,53 @@ fn a_folder_that_holds_a_checkout_does_not_move() {
 }
 
 #[test]
-fn a_tree_s_file_is_deleted_and_brought_back_only_by_a_commit() {
+fn a_file_deleted_and_restored_outside_a_commit_reaches_the_copy_with_a_pull() {
 	let mut rng = TestRng::new("tree file deleted apart");
 	let files = [("a.txt", "a"), ("b.txt", "b")];
 	let (mut library, tree, root) = with_tree("tree file deleted apart", &files, &mut rng);
 	let personal = library.personal_space();
 	let a = at_path(&library, tree, "a.txt");
-	for edit in [Edit::Delete, Edit::Restore] {
-		assert!(matches!(
-			library.edit_entity(
-				personal,
-				a,
-				vec![edit],
-				&common::today(),
-				now() + 2_000,
-				&mut rng,
-			),
-			Err(NodeError::TreeFileDeletion(_))
-		));
-	}
-	// A commit deletes it, and brings it back.
-	fs::remove_file(root.join("a.txt")).expect("deletes the copy");
-	library
-		.commit_tree(personal, tree, &Commit::new(None), now() + 3_000, &mut rng)
-		.expect("commits the deletion");
-	write(&root, "a.txt", "a");
-	library
-		.commit_tree(personal, tree, &Commit::new(None), now() + 4_000, &mut rng)
-		.expect("commits it again");
+	let edit = |library: &mut Library, edit: Edit, at: u64, rng: &mut TestRng| {
+		library
+			.edit_entity(personal, a, vec![edit], &common::today(), now() + at, rng)
+			.expect("edits");
+	};
+	edit(&mut library, Edit::Delete, 2_000, &mut rng);
+	let status = library.tree_status(personal, tree).expect("status");
+	assert_eq!(status.behind, ["a.txt"]);
+	nibkeep_testkit::assert_empty!(status.changes);
+	assert!(root.join("a.txt").exists());
+	let updated = library.update_tree(personal, tree).expect("pulls");
+	assert_eq!(updated.deleted, ["a.txt"]);
+	assert!(!root.join("a.txt").exists());
+	edit(&mut library, Edit::Restore, 3_000, &mut rng);
+	let updated = library.update_tree(personal, tree).expect("pulls");
+	assert_eq!(updated.written, ["a.txt"]);
 	assert_eq!(at_path(&library, tree, "a.txt"), a);
 }
 
 #[test]
 fn a_folder_moves_with_every_file_that_competes_for_a_path_in_it() {
 	let mut rng = TestRng::new("tree move competing");
-	let files = [("docs/a.txt", "a")];
+	let files = [("docs/a.txt", "a"), ("b.txt", "b")];
 	let (mut library, tree, root) = with_tree("tree move competing", &files, &mut rng);
 	let personal = library.personal_space();
+	let content = values(&library, at_path(&library, tree, "b.txt"), &CONTENT);
+	let docs = values(
+		&library,
+		at_path(&library, tree, "docs/a.txt"),
+		&PARENT_FOLDER,
+	);
+	let docs = docs[0].as_reference().expect("a folder");
 	// Another device added a file at the same path, offline.
 	let other = library
 		.create_entity(
 			personal,
 			&[FILE],
-			vec![
-				(IN_TREE, Value::Reference(tree)),
-				(TREE_PATH, text("docs/a.txt")),
-			],
+			placed(docs, "a.txt")
+				.into_iter()
+				.chain([(CONTENT, content[0].clone())])
+				.collect(),
 			now() + 2_000,
 			&mut rng,
 		)
@@ -1828,6 +1811,13 @@ fn a_folder_moves_with_every_file_that_competes_for_a_path_in_it() {
 	library
 		.move_in_tree(personal, tree, ("docs", "notes"), now() + 3_000, &mut rng)
 		.expect("moves");
-	assert_eq!(values(&library, other, &TREE_PATH), [text("notes/a.txt")]);
+	assert_eq!(
+		values(&library, other, &PARENT_FOLDER),
+		[Value::Reference(docs)]
+	);
+	assert_eq!(
+		values(&library, docs, &fields::NAME),
+		[Value::Name(nibkeep_model::Name::new("notes"))]
+	);
 	assert!(root.join("notes/a.txt").exists());
 }

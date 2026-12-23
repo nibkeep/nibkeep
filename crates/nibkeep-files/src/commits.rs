@@ -113,7 +113,24 @@ impl<'a, C: Changes> Commits<'a, C> {
 	///
 	/// Returns an error if the log cannot be read.
 	pub fn not_shown(&self) -> Result<BTreeSet<ChangeId>, C::Error> {
-		self.parts_not_whole(|_| Ok(true))
+		self.not_shown_in(|_| Ok(true))
+	}
+
+	/// The commits that are not whole here, each with how many of its parts are, in the order in
+	/// which they were made.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log cannot be read.
+	pub fn not_whole(&self) -> Result<Vec<(&Commit, usize)>, C::Error> {
+		let mut found = Vec::new();
+		for commit in &self.made {
+			let here = self.parts_in(commit, &|_| Ok(true))?;
+			if !Self::is_enough(commit, here.len(), &|_| Ok(true))? {
+				found.push((commit, here.len()));
+			}
+		}
+		Ok(found)
 	}
 
 	/// What some changes, with all that they build on, show: these changes, but for the parts
@@ -124,7 +141,7 @@ impl<'a, C: Changes> Commits<'a, C> {
 	/// Returns an error if the log cannot be read.
 	pub fn shown(&self, up_to: BTreeSet<ChangeId>) -> Result<ChangeSet, C::Error> {
 		let without =
-			self.parts_not_whole(|change| is_or_is_built_on(&up_to, change, self.changes))?;
+			self.not_shown_in(|change| is_or_is_built_on(&up_to, change, self.changes))?;
 		Ok(ChangeSet {
 			up_to,
 			without,
@@ -177,8 +194,13 @@ impl<'a, C: Changes> Commits<'a, C> {
 		Ok(earlier != change && self.changes.builds_on(change, earlier)?)
 	}
 
-	/// The parts, in a set of changes, of the commits in it that are not whole there.
-	fn parts_not_whole(
+	/// The parts, in a set of changes, of the commits in it that are not whole there: what the
+	/// set does not show.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log cannot be read.
+	pub fn not_shown_in(
 		&self,
 		holds: impl Fn(ChangeId) -> Result<bool, C::Error>,
 	) -> Result<BTreeSet<ChangeId>, C::Error> {
@@ -187,21 +209,45 @@ impl<'a, C: Changes> Commits<'a, C> {
 			if commit.parts == 0 || !holds(commit.change)? {
 				continue;
 			}
-			let mut here = Vec::new();
-			for part in self.parts(commit)? {
-				if holds(part)? && !self.changes.is_awaited(part)? {
-					here.push(part);
-				}
-			}
-			let mut enough = here.len() == commit.parts;
-			for &(by, parts) in &commit.taken {
-				enough = enough || (parts <= here.len() && holds(by)?);
-			}
-			if !enough {
+			let here = self.parts_in(commit, &holds)?;
+			if !Self::is_enough(commit, here.len(), &holds)? {
 				without.extend(here);
 			}
 		}
 		Ok(without)
+	}
+
+	/// The parts of a commit that a set of changes holds, with their payloads.
+	fn parts_in(
+		&self,
+		commit: &Commit,
+		holds: &impl Fn(ChangeId) -> Result<bool, C::Error>,
+	) -> Result<Vec<ChangeId>, C::Error> {
+		let mut here = Vec::new();
+		for part in self.parts(commit)? {
+			if holds(part)? && !self.changes.is_awaited(part)? {
+				here.push(part);
+			}
+		}
+		Ok(here)
+	}
+
+	/// Whether as many parts of a commit as a set of changes holds are all of them, or as many
+	/// as a person took for enough, as that set says.
+	fn is_enough(
+		commit: &Commit,
+		here: usize,
+		holds: &impl Fn(ChangeId) -> Result<bool, C::Error>,
+	) -> Result<bool, C::Error> {
+		if here == commit.parts {
+			return Ok(true);
+		}
+		for &(by, parts) in &commit.taken {
+			if parts <= here && holds(by)? {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 }
 

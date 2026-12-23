@@ -3,6 +3,7 @@
 // Each test file uses only some of the helpers.
 #![allow(dead_code)]
 
+pub(crate) mod copies;
 pub(crate) mod devices;
 pub(crate) mod in_process;
 pub(crate) mod tree_rounds;
@@ -212,6 +213,45 @@ pub(crate) fn today() -> nibkeep_node::Dating {
 /// The day of [`now`], two hours east of UTC.
 pub(crate) fn this_day() -> nibkeep_time::Day {
 	today().day
+}
+
+/// The folder and the name that make the place of something, as a new entity states them.
+pub(crate) fn placed(
+	folder: nibkeep_base::EntityId,
+	name: &str,
+) -> [(nibkeep_model::FieldName, nibkeep_model::Value); 2] {
+	use nibkeep_model::{Name, Value, fields};
+	[
+		(nibkeep_std::PARENT_FOLDER, Value::Reference(folder)),
+		(fields::NAME, Value::Name(Name::new(name))),
+	]
+}
+
+/// The edits that move something into a folder, by a name.
+pub(crate) fn placing(folder: nibkeep_base::EntityId, name: &str) -> Vec<nibkeep_node::Edit> {
+	placed(folder, name)
+		.into_iter()
+		.map(|(field, value)| nibkeep_node::Edit::Set(field, vec![value]))
+		.collect()
+}
+
+/// Makes a folder in the personal space, inside another, by a change of its own.
+pub(crate) fn make_folder(
+	library: &mut Library,
+	(inside, name): (nibkeep_base::EntityId, &str),
+	at: u64,
+	rng: &mut TestRng,
+) -> nibkeep_base::EntityId {
+	let personal = library.personal_space();
+	library
+		.create_entity(
+			personal,
+			&[nibkeep_std::FOLDER],
+			placed(inside, name).into(),
+			at,
+			rng,
+		)
+		.expect("makes a folder")
 }
 
 /// The values of a field of an entity of the personal space, as the library shows them on

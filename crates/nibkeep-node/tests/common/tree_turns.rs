@@ -308,7 +308,7 @@ pub(crate) fn take_turns(
 		// The tests cut every other round soon after this: in the update or the commit after it.
 		note([own, key, syncs]);
 		let updated = laptop
-			.update_tree_agreeing(personal, tree, false)
+			.update_tree_agreeing(personal, tree)
 			.expect("the laptop updates its copy");
 		assert!(
 			updated.skipped.is_empty() && updated.kept.is_empty(),
@@ -495,7 +495,7 @@ pub(crate) fn check_tree_after(
 	only_own(&status, "after the cut");
 
 	let updated = laptop
-		.update_tree_agreeing(personal, tree, false)
+		.update_tree_agreeing(personal, tree)
 		.expect("updates the copy");
 	// A sync cut short may have saved a commit and not yet its content, which the next sync
 	// brings.

@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Renames what is at `from` to `to`, on the same file system, if nothing is at `to`, not
 /// even a link to nowhere or an empty folder. A link is renamed, not its target. On a file
@@ -38,12 +39,28 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 ///
 /// As [`rename_new`].
 pub(crate) fn rename_new_folder(from: &Path, to: &Path) -> io::Result<()> {
+	rename_new_within(from, to, Duration::from_secs(10))
+}
+
+/// Renames a file, a link or a folder of a place, as [`rename_new`] does, and tries again as
+/// [`rename_new_folder`] does, for two seconds: a person who works in the folder waits for it.
+///
+/// # Errors
+///
+/// As [`rename_new`].
+pub(crate) fn rename_new_soon(from: &Path, to: &Path) -> io::Result<()> {
+	rename_new_within(from, to, Duration::from_secs(2))
+}
+
+/// Renames as [`rename_new`] does, and where Windows refuses because a program holds a file
+/// in a folder, tries again for as long as `within` says.
+fn rename_new_within(from: &Path, to: &Path, within: Duration) -> io::Result<()> {
 	#[cfg(windows)]
 	{
-		use std::time::{Duration, Instant};
+		use std::time::Instant;
 		// ERROR_ACCESS_DENIED, for a file held in the folder, and ERROR_SHARING_VIOLATION.
 		const HELD: [Option<i32>; 2] = [Some(5), Some(32)];
-		let until = Instant::now() + Duration::from_secs(10);
+		let until = Instant::now() + within;
 		loop {
 			match rename_new(from, to) {
 				Err(error) if HELD.contains(&error.raw_os_error()) && Instant::now() < until => {
@@ -54,7 +71,10 @@ pub(crate) fn rename_new_folder(from: &Path, to: &Path) -> io::Result<()> {
 		}
 	}
 	#[cfg(not(windows))]
-	rename_new(from, to)
+	{
+		let _ = within;
+		rename_new(from, to)
+	}
 }
 
 /// The system's own rename that replaces nothing; [`io::ErrorKind::Unsupported`] where the

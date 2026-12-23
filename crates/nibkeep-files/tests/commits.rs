@@ -174,6 +174,51 @@ fn a_commit_shows_nothing_until_all_of_it_is_here() {
 }
 
 #[test]
+fn a_device_names_the_commits_it_holds_in_part() {
+	let mut world = World::new("named in part");
+	let (mut laptop, mut desktop) = (Device::of(0), Device::of(1));
+	let top = world.top();
+	let whole = world.commit(&mut laptop, &On::default(), 1);
+	world.file(&mut laptop, "whole", top);
+	let cut_short = world.commit(&mut laptop, &On::default(), 3);
+	for name in ["one", "two", "three"] {
+		world.file(&mut laptop, name, top);
+	}
+	sync(&mut laptop, &mut desktop);
+	let not_whole = |world: &World, device: &Device| -> Vec<(ChangeId, usize)> {
+		let state = world.state(device);
+		let here = world.here(device);
+		let commits = Commits::read(&state, &here).infallible();
+		let found = commits.not_whole().infallible();
+		found
+			.into_iter()
+			.map(|(commit, here)| (commit.change, here))
+			.collect()
+	};
+	assert_eq!(not_whole(&world, &desktop), []);
+	desktop.holds.remove(&(cut_short + 3));
+	assert_eq!(not_whole(&world, &desktop), [(World::id(cut_short), 2)]);
+	// In a smaller set, a commit that is whole here may not be.
+	let state = world.state(&laptop);
+	let here = world.here(&laptop);
+	let commits = Commits::read(&state, &here).infallible();
+	let hidden = |without: usize| {
+		let holds = |change| Ok(change != World::id(without));
+		commits.not_shown_in(holds).infallible()
+	};
+	assert_eq!(
+		hidden(cut_short + 2),
+		[cut_short + 1, cut_short + 3].map(World::id).into()
+	);
+	assert_eq!(hidden(whole + 1), BTreeSet::new());
+	// Without the commit itself, its parts are changes as any other.
+	assert_eq!(hidden(cut_short), BTreeSet::new());
+	// Taken in part, it is whole.
+	world.take(&mut desktop, cut_short, 2);
+	assert_eq!(not_whole(&world, &desktop), []);
+}
+
+#[test]
 fn a_person_takes_a_commit_in_part() {
 	let mut world = World::new("in part");
 	let (mut laptop, mut desktop) = (Device::of(0), Device::of(1));

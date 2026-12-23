@@ -9,11 +9,13 @@ use std::io::Read;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 
+use super::compare::{PendingFolder, folder_changes};
 use super::history::{READ_LIMIT, TreePoint};
 use super::index::Version;
 use super::repositories::repositories_between;
+use super::state::{folders_between, stayed};
 use super::walk::open_found;
-use super::{Change, GitRepository, TreeState, version_of};
+use super::{Change, GitRepository, TreeChange, TreeState};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -24,10 +26,11 @@ const TEXT_HEAD: usize = 8_000;
 /// number: three, as Git and Mercurial show.
 pub const DIFF_CONTEXT: usize = 3;
 
-/// How one file, link or Git repository of a tree differs between two points.
+/// How one file, link, folder or Git repository of a tree differs between two points.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDiff {
-	/// Its path at the later point, or where it was, if it is gone then.
+	/// Its path at the later point, or where it was, if it is gone then; of a folder with a
+	/// `/` after it.
 	pub path: String,
 	/// What changed.
 	pub change: Change,
@@ -65,6 +68,25 @@ enum Side<'a> {
 	Text(&'a [u8]),
 	/// The copy on the disk, as it was found.
 	Copy(&'a super::walk::Found),
+}
+
+/// Adds what changed of folders to the diffs of what is in them, where these do not tell it.
+fn add_folders(folders: &[PendingFolder], diffs: &mut Vec<FileDiff>) {
+	let listed: Vec<TreeChange> = (diffs.iter())
+		.map(|diff| TreeChange {
+			path: diff.path.clone(),
+			change: diff.change.clone(),
+		})
+		.collect();
+	let changed = folder_changes(folders, &listed).into_iter();
+	diffs.extend(changed.map(|changed| FileDiff {
+		path: changed.path,
+		change: changed.change,
+		patch: None,
+		binary: false,
+		secret: false,
+		repository: false,
+	}));
 }
 
 impl Library {
@@ -185,12 +207,7 @@ impl Library {
 		let Some(tree) = self.tree_of_revision(space, revision)? else {
 			return Ok(None);
 		};
-		let changes = self.revision_changes(space, tree, revision)?;
-		let Some(&last) = changes.last() else {
-			return Ok(None);
-		};
-		let parts: BTreeSet<_> = changes.iter().copied().collect();
-		let (after, before) = self.tree_states_of_changes(space, tree, last, &parts)?;
+		let (after, before) = self.states_of_commit(space, tree, revision)?;
 		let shown = Shown { secrets, context };
 		let mut diffs = self.diff_states(space, (&before, &after), shown)?;
 		diffs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -213,11 +230,12 @@ impl Library {
 		let mut diffs = Vec::new();
 		for entity in entities {
 			let (path, change, old, new) =
-				match (version_of(before, entity), version_of(after, entity)) {
+				match (before.version_of(entity), after.version_of(entity)) {
 					(None, Some((path, new))) => (path, Change::New, None, new),
 					(Some((path, old)), None) => (path, Change::Deleted, old, None),
 					(Some((from, old)), Some((path, new))) => {
-						let change = if from != path {
+						// One that went along in a folder is told by the folder.
+						let change = if !stayed((before, &from), (after, &path)) {
 							Change::Moved { from }
 						} else if old == new {
 							continue;
@@ -244,6 +262,7 @@ impl Library {
 		}
 		let repositories = repositories_between(before, after).into_iter();
 		diffs.extend(repositories.map(|changed| changed.diff(shown.context)));
+		add_folders(&folders_between(before, after), &mut diffs);
 		Ok(diffs)
 	}
 
@@ -264,11 +283,8 @@ impl Library {
 		let mut diffs = Vec::new();
 		for pending in &compared.pending {
 			let base = pending.base.clone().or_else(|| {
-				pending
-					.entity
-					.and_then(|entity| state.by_entity.get(&entity))
-					.and_then(|path| state.by_path.get(path))
-					.and_then(|current| current.version.clone())
+				let entity = pending.entity?;
+				state.own.get(&entity).cloned().flatten()
 			});
 			let old = match (&pending.change, &base) {
 				(Change::New, _) | (_, None) => Side::Nothing,
@@ -282,6 +298,7 @@ impl Library {
 			let at = (path, pending.change.clone());
 			diffs.push(self.file_diff(space, at, (&old, &new), (pending.secret, shown))?);
 		}
+		add_folders(&compared.folders_pending, &mut diffs);
 		Ok((diffs, compared.repositories))
 	}
 

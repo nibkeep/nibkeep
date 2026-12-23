@@ -903,6 +903,7 @@ impl Library {
 			}
 			Ok(found)
 		};
+		let kept = self.kept_by_commits(from)?;
 		let mut held = Vec::new();
 		let mut seen = BTreeSet::new();
 		let mut waiting = VecDeque::from([given]);
@@ -918,7 +919,11 @@ impl Library {
 			{
 				continue;
 			}
-			if state.fields(each)?.contains(&IN_TREE) || !naming(&IN_TREE, each)?.is_empty() {
+			// The commits of a folder name it, and stay with it.
+			if state.fields(each)?.contains(&IN_TREE)
+				|| !naming(&IN_TREE, each)?.is_empty()
+				|| kept.is_one(each)?
+			{
 				return Err(NodeError::TreeStays(each.to_string()));
 			}
 			held.push(each);

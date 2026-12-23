@@ -1,10 +1,11 @@
-//! Each replica's index of its copies of trees ([technical design: trees]): for each path, the
-//! version that this replica wrote or committed last, and the copy's size and modification
-//! time then, which tell what to read, never what to replace. It is the replica's own, never
-//! synced, in `trees.sqlite` in its folder, a database encrypted under a key derived from
-//! its storage key. It is derived: a replica that loses it reads every file.
+//! Each replica's index of its places ([specification: places]): for each path, the version
+//! that this replica wrote or recorded last, and the copy's size and modification time then,
+//! which tell what to read, never what to replace; the folders there, and what each place has
+//! taken in. It is the replica's own, never synced, in `places.sqlite` in its folder, a
+//! database encrypted under a key derived from its storage key. It is derived: a replica that
+//! loses it reads every file.
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [specification: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#15-places
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,16 +13,18 @@ use std::path::{Path, PathBuf};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_log::ChangeId;
 use nibkeep_store::EncryptedDatabase;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::walk::Number;
 use crate::NodeError;
 
 /// The file of the index, in the replica's folder.
-pub(crate) const INDEX: &str = "trees.sqlite";
+pub(crate) const INDEX: &str = "places.sqlite";
 
 /// The context of the key that the index is encrypted under.
-pub(crate) const INDEX_CONTEXT: &str = "nibkeep 2026-11 tree index";
+pub(crate) const INDEX_CONTEXT: &str = "nibkeep 2026-12 places";
 
 /// The tables of the index.
 const TABLES: &str = "
@@ -35,14 +38,31 @@ const TABLES: &str = "
 		size INTEGER NOT NULL,
 		modified INTEGER,
 		read_at INTEGER NOT NULL,
-		heads BLOB,
-		parts BLOB,
+		number BLOB,
+		heads BLOB NOT NULL,
+		parts BLOB NOT NULL,
 		PRIMARY KEY (tree, path)
 	) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS roots (
+	CREATE TABLE IF NOT EXISTS folders (
+		tree BLOB NOT NULL,
+		path TEXT NOT NULL,
+		entities BLOB NOT NULL,
+		number BLOB,
+		PRIMARY KEY (tree, path)
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS places (
 		tree BLOB NOT NULL PRIMARY KEY,
-		root BLOB NOT NULL,
-		path TEXT NOT NULL
+		place BLOB NOT NULL,
+		path TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		whole INTEGER NOT NULL,
+		recording INTEGER NOT NULL
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS taken (
+		tree BLOB NOT NULL,
+		change BLOB NOT NULL,
+		is_commit INTEGER NOT NULL,
+		PRIMARY KEY (tree, change)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS purged (
 		content BLOB NOT NULL PRIMARY KEY
@@ -50,9 +70,6 @@ const TABLES: &str = "
 	CREATE TABLE IF NOT EXISTS settled (
 		space BLOB NOT NULL PRIMARY KEY,
 		purges INTEGER NOT NULL
-	) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS whole (
-		tree BLOB NOT NULL PRIMARY KEY
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS unsettled (
 		tree BLOB NOT NULL,
@@ -77,7 +94,6 @@ const TABLES: &str = "
 		tree BLOB NOT NULL,
 		path TEXT NOT NULL,
 		stage INTEGER NOT NULL,
-		at TEXT NOT NULL,
 		content BLOB,
 		target TEXT,
 		executable INTEGER NOT NULL,
@@ -90,11 +106,6 @@ const TABLES: &str = "
 		entity BLOB NOT NULL,
 		record TEXT NOT NULL,
 		PRIMARY KEY (tree, path)
-	) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS taken_parts (
-		tree BLOB NOT NULL,
-		revision BLOB NOT NULL,
-		PRIMARY KEY (tree, revision)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS marked (
 		tree BLOB NOT NULL,
@@ -123,26 +134,11 @@ const TABLES: &str = "
 	) WITHOUT ROWID;
 ";
 
-/// What an index made before conflicts had stages held, which goes: the copies it recorded as
-/// written beside paths stay marked.
-const FORMER: &str = "
-	DROP TABLE IF EXISTS conflicts;
-	DROP TABLE IF EXISTS written_out;
-	";
-
 /// What clashes in a conflict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(
-	clippy::struct_excessive_bools,
-	reason = "each clash is apart from the others"
-)]
 pub(crate) struct Clashes {
 	/// Versions of the content, or of a link's target.
 	pub(crate) content: bool,
-	/// A deletion and a change made apart from it.
-	pub(crate) deletion: bool,
-	/// Paths that the file was moved to apart.
-	pub(crate) path: bool,
 	/// Files added or moved to one path apart.
 	pub(crate) files: bool,
 	/// What a revert undoes and what later revisions changed.
@@ -151,20 +147,14 @@ pub(crate) struct Clashes {
 
 impl Clashes {
 	const fn bits(self) -> i64 {
-		self.content as i64
-			| (self.deletion as i64) << 1
-			| (self.path as i64) << 2
-			| (self.files as i64) << 3
-			| (self.revert as i64) << 4
+		self.content as i64 | (self.files as i64) << 1 | (self.revert as i64) << 2
 	}
 
 	const fn of_bits(bits: i64) -> Self {
 		Self {
 			content: bits & 1 != 0,
-			deletion: bits & 2 != 0,
-			path: bits & 4 != 0,
-			files: bits & 8 != 0,
-			revert: bits & 16 != 0,
+			files: bits & 2 != 0,
+			revert: bits & 4 != 0,
 		}
 	}
 
@@ -177,8 +167,6 @@ impl Clashes {
 /// One stage of a conflict: what the base, this copy or the other side holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stage {
-	/// Its path in the tree.
-	pub(crate) path: String,
 	/// Its version.
 	pub(crate) version: Version,
 	/// Its text, where no version of the tree holds it, as of edits not committed or of a
@@ -271,10 +259,11 @@ pub(crate) struct Entry {
 	/// When the copy was read, in nanoseconds since 1970, by the system's clock: a copy
 	/// changed within two seconds before is read again, as its time may not tell.
 	pub(crate) read_at: i64,
-	/// The statements that the copy builds on, of its content, path, executable bit and
-	/// deletions, which a commit replaces: those of the other files at its path that it
-	/// takes in too. Empty if they are not known, as of an entry that an index made before
-	/// this held.
+	/// The number that the file system knew the copy by, if it gives a lasting one.
+	pub(crate) number: Option<Number>,
+	/// The statements that the copy builds on, of its content and executable bit, which the
+	/// next version replaces, and those of the other files at its path that are one with it.
+	/// Empty if they are not known.
 	pub(crate) heads: BTreeSet<StatementId>,
 	/// The contents that its version merges, if it is the merge of branches, which no blob
 	/// holds.
@@ -299,7 +288,53 @@ impl Entry {
 	}
 }
 
-/// The index of a replica's copies of trees, open.
+/// A folder that a place holds, by its path there: the path that the space had for it when the
+/// place last took something in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldFolder {
+	/// The folders shown as one there, the one where new things go first.
+	pub(crate) entities: Vec<EntityId>,
+	/// The number that the file system knows it by, if it gives a lasting one.
+	pub(crate) number: Option<Number>,
+}
+
+/// What a place has taken in ([specification: places]).
+///
+/// [specification: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#9-places
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+	/// These changes and all that they build on: the last ones that its last pull saw.
+	pub(crate) up_to: BTreeSet<ChangeId>,
+	/// The states of these commits, made in it since.
+	pub(crate) commits: BTreeSet<ChangeId>,
+}
+
+/// The place of a folder, as this replica recorded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+	/// The record of the place.
+	pub(crate) place: EntityId,
+	/// Where it is on this device.
+	pub(crate) directory: PathBuf,
+}
+
+/// What a place takes in at once: what it holds from now on.
+#[derive(Debug, Default)]
+pub(crate) struct Taking<'a> {
+	/// The folders that it holds at another path from now on, with all that is in them, before
+	/// anything else is taken in.
+	pub(crate) renamed: &'a [(String, String)],
+	/// The paths whose entries go.
+	pub(crate) removed: &'a [String],
+	/// The entries to set.
+	pub(crate) set: &'a [(String, Entry)],
+	/// All its folders, in place of those it held.
+	pub(crate) folders: Option<&'a BTreeMap<String, HeldFolder>>,
+	/// What it has taken in, in place of what it had.
+	pub(crate) taken: Option<&'a Taken>,
+}
+
+/// The index of a replica's places, open.
 pub(crate) struct Index {
 	database: EncryptedDatabase,
 }
@@ -308,24 +343,10 @@ impl Index {
 	/// Opens the index in the replica's folder, under `key`, making it if it is not there.
 	pub(crate) fn open(folder: &Path, key: &nibkeep_crypto::Key) -> Result<Self, NodeError> {
 		let database = EncryptedDatabase::open(&folder.join(INDEX), key, UnwrapErr(SysRng))?;
-		let connection = database.connection();
-		connection.execute_batch(TABLES).map_err(database_error)?;
-		connection.execute_batch(FORMER).map_err(database_error)?;
-		// The entries of an index made before they named what their copies build on.
-		for column in ["heads", "parts"] {
-			let there: bool = connection
-				.query_row(
-					"SELECT EXISTS (SELECT 1 FROM pragma_table_info('entries') WHERE name = ?1)",
-					params![column],
-					|row| row.get(0),
-				)
-				.map_err(database_error)?;
-			if !there {
-				connection
-					.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} BLOB"))
-					.map_err(database_error)?;
-			}
-		}
+		database
+			.connection()
+			.execute_batch(TABLES)
+			.map_err(database_error)?;
 		Ok(Self { database })
 	}
 
@@ -334,8 +355,8 @@ impl Index {
 		let connection = self.database.connection();
 		let mut statement = connection
 			.prepare(
-				"SELECT path, entity, content, target, executable, size, modified, read_at, heads,
-				 parts FROM entries WHERE tree = ?1",
+				"SELECT path, entity, content, target, executable, size, modified, read_at, number,
+				 heads, parts FROM entries WHERE tree = ?1",
 			)
 			.map_err(database_error)?;
 		let rows = statement
@@ -350,13 +371,13 @@ impl Index {
 					row.get::<_, Option<i64>>(6)?,
 					row.get::<_, i64>(7)?,
 					row.get::<_, Option<Vec<u8>>>(8)?,
-					row.get::<_, Option<Vec<u8>>>(9)?,
+					(row.get::<_, Vec<u8>>(9)?, row.get::<_, Vec<u8>>(10)?),
 				))
 			})
 			.map_err(database_error)?;
 		let mut entries = BTreeMap::new();
 		for row in rows {
-			let (path, entity, content, target, executable, size, modified, read_at, heads, parts) =
+			let (path, entity, content, target, executable, size, modified, read_at, number, on) =
 				row.map_err(database_error)?;
 			let (Some(entity), Some(version)) = (
 				entity_of(&entity),
@@ -372,12 +393,106 @@ impl Index {
 					size: u64::try_from(size).unwrap_or(0),
 					modified,
 					read_at,
-					heads: ids_of(&heads.unwrap_or_default()),
-					parts: contents_of(&parts.unwrap_or_default()),
+					number: number.as_deref().and_then(Number::from_bytes),
+					heads: ids_of(&on.0),
+					parts: contents_of(&on.1),
 				},
 			);
 		}
 		Ok(entries)
+	}
+
+	/// The folders that a place holds, by path.
+	pub(crate) fn folders(
+		&self,
+		tree: EntityId,
+	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare("SELECT path, entities, number FROM folders WHERE tree = ?1")
+			.map_err(database_error)?;
+		let rows = statement
+			.query_map(params![tree.as_bytes().as_slice()], |row| {
+				let entities = entities_of(&row.get::<_, Vec<u8>>(1)?);
+				let number = row.get::<_, Option<Vec<u8>>>(2)?;
+				Ok((
+					row.get::<_, String>(0)?,
+					HeldFolder {
+						entities,
+						number: number.as_deref().and_then(Number::from_bytes),
+					},
+				))
+			})
+			.map_err(database_error)?;
+		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// Holds the folders of a place at the second path of each of `renamed`, with all that is
+	/// in them, which it held at the first: once they were renamed on the disk or recorded.
+	pub(crate) fn rename_folders(
+		&self,
+		tree: EntityId,
+		renamed: &[(String, String)],
+	) -> Result<(), NodeError> {
+		let transaction = self
+			.database
+			.connection()
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		renamed_in(&transaction, tree, renamed)?;
+		transaction.commit().map_err(database_error)
+	}
+
+	/// What a place has taken in: nothing, if its index was lost, until its next pull.
+	pub(crate) fn taken(&self, tree: EntityId) -> Result<Taken, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare("SELECT change, is_commit FROM taken WHERE tree = ?1")
+			.map_err(database_error)?;
+		let rows = statement
+			.query_map(params![tree.as_bytes().as_slice()], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?))
+			})
+			.map_err(database_error)?;
+		let mut taken = Taken::default();
+		for row in rows {
+			let (change, is_commit) = row.map_err(database_error)?;
+			let Ok(change) = Hash::from_multihash(&change).map(ChangeId::from_hash) else {
+				continue;
+			};
+			if is_commit {
+				taken.commits.insert(change);
+			} else {
+				taken.up_to.insert(change);
+			}
+		}
+		Ok(taken)
+	}
+
+	/// Says that a commit of a place is about to be saved: until the place takes it in, a
+	/// crash may have left it in the log alone.
+	pub(crate) fn about_to_record(&self, tree: EntityId) -> Result<(), NodeError> {
+		self.database
+			.connection()
+			.execute(
+				"UPDATE places SET recording = 1 WHERE tree = ?1",
+				params![tree.as_bytes().as_slice()],
+			)
+			.map(drop)
+			.map_err(database_error)
+	}
+
+	/// Whether a commit of a place may have been saved that the place has not taken in, as
+	/// after a crash.
+	pub(crate) fn was_recording(&self, tree: EntityId) -> Result<bool, NodeError> {
+		self.database
+			.connection()
+			.query_row(
+				"SELECT EXISTS (SELECT 1 FROM places WHERE tree = ?1 AND recording = 1)",
+				params![tree.as_bytes().as_slice()],
+				|row| row.get(0),
+			)
+			.map_err(database_error)
 	}
 
 	/// The paths of a tree that NibKeep wrote into its folder for other reasons, such as the
@@ -441,11 +556,7 @@ impl Index {
 					conflict.emptied,
 					ids_into(&conflict.heads),
 					ids_into(&conflict.before),
-					conflict
-						.others
-						.iter()
-						.flat_map(|other| *other.as_bytes())
-						.collect::<Vec<u8>>(),
+					entities_into(&conflict.others),
 					contents_into(&conflict.sources),
 					content,
 					target,
@@ -467,11 +578,9 @@ impl Index {
 			let (content, target, executable) = version_into(Some(&stage.version));
 			transaction
 				.execute(
-					"INSERT INTO stages (tree, path, stage, at, content, target, executable, text)
-					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-					params![
-						tree, path, number, stage.path, content, target, executable, stage.text
-					],
+					"INSERT INTO stages (tree, path, stage, content, target, executable, text)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+					params![tree, path, number, content, target, executable, stage.text],
 				)
 				.map_err(database_error)?;
 		}
@@ -519,7 +628,7 @@ impl Index {
 				let (secret, emptied) = (row.get(6)?, row.get(7)?);
 				let heads = ids_of(&row.get::<_, Vec<u8>>(8)?);
 				let before = ids_of(&row.get::<_, Vec<u8>>(9)?);
-				let others = row.get::<_, Vec<u8>>(10)?;
+				let others = entities_of(&row.get::<_, Vec<u8>>(10)?);
 				let sources = contents_of(&row.get::<_, Vec<u8>>(11)?);
 				let left = version_from(row.get(12)?, row.get(13)?, row.get(14)?);
 				let conflict = entity.map(|entity| Unsettled {
@@ -532,12 +641,7 @@ impl Index {
 					emptied,
 					heads,
 					before,
-					others: others
-						.as_chunks::<16>()
-						.0
-						.iter()
-						.map(|entity| EntityId::from_bytes(*entity))
-						.collect(),
+					others,
 					sources,
 					left,
 					base: None,
@@ -558,19 +662,15 @@ impl Index {
 		}
 		let mut statement = connection
 			.prepare(
-				"SELECT path, stage, at, content, target, executable, text FROM stages
+				"SELECT path, stage, content, target, executable, text FROM stages
 				 WHERE tree = ?1",
 			)
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![tree.as_bytes().as_slice()], |row| {
-				let version = version_from(row.get(3)?, row.get(4)?, row.get(5)?);
-				let (at, text): (String, Option<Vec<u8>>) = (row.get(2)?, row.get(6)?);
-				let stage = version.map(|version| Stage {
-					path: at,
-					version,
-					text,
-				});
+				let version = version_from(row.get(2)?, row.get(3)?, row.get(4)?);
+				let text: Option<Vec<u8>> = row.get(5)?;
+				let stage = version.map(|version| Stage { version, text });
 				Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, stage))
 			})
 			.map_err(database_error)?;
@@ -766,44 +866,6 @@ impl Index {
 		Ok(held)
 	}
 
-	/// Records that this copy took the parts that arrived of commits not yet whole.
-	pub(crate) fn take_parts(
-		&self,
-		tree: EntityId,
-		revisions: &[EntityId],
-	) -> Result<(), NodeError> {
-		let connection = self.database.connection();
-		for revision in revisions {
-			connection
-				.execute(
-					"INSERT OR IGNORE INTO taken_parts (tree, revision) VALUES (?1, ?2)",
-					params![tree.as_bytes().as_slice(), revision.as_bytes().as_slice()],
-				)
-				.map_err(database_error)?;
-		}
-		Ok(())
-	}
-
-	/// The commits not yet whole whose parts this copy took, by their revisions.
-	pub(crate) fn taken_parts(&self, tree: EntityId) -> Result<BTreeSet<EntityId>, NodeError> {
-		let connection = self.database.connection();
-		let mut statement = connection
-			.prepare("SELECT revision FROM taken_parts WHERE tree = ?1")
-			.map_err(database_error)?;
-		let rows = statement
-			.query_map(params![tree.as_bytes().as_slice()], |row| {
-				row.get::<_, Vec<u8>>(0)
-			})
-			.map_err(database_error)?;
-		let mut taken = BTreeSet::new();
-		for row in rows {
-			if let Some(revision) = entity_of(&row.map_err(database_error)?) {
-				taken.insert(revision);
-			}
-		}
-		Ok(taken)
-	}
-
 	/// Whether the index holds the whole copy of a tree, so that a path it lacks was never
 	/// written or committed here: not after the index was lost, until a status or a commit
 	/// finds every copy that the tree holds to be a version it knows.
@@ -811,7 +873,7 @@ impl Index {
 		self.database
 			.connection()
 			.query_row(
-				"SELECT EXISTS (SELECT 1 FROM whole WHERE tree = ?1)",
+				"SELECT EXISTS (SELECT 1 FROM places WHERE tree = ?1 AND whole = 1)",
 				params![tree.as_bytes().as_slice()],
 				|row| row.get(0),
 			)
@@ -823,19 +885,19 @@ impl Index {
 		self.database
 			.connection()
 			.execute(
-				"INSERT OR IGNORE INTO whole (tree) VALUES (?1)",
+				"UPDATE places SET whole = 1 WHERE tree = ?1",
 				params![tree.as_bytes().as_slice()],
 			)
 			.map(drop)
 			.map_err(database_error)
 	}
 
-	/// The roots that this replica recorded for its copies of trees, by tree, with their
-	/// folders: which folders are its trees' copies, which no other replica can say for it.
-	pub(crate) fn roots(&self) -> Result<BTreeMap<EntityId, (EntityId, PathBuf)>, NodeError> {
+	/// The places that this replica recorded, by the folder that each keeps: which folders of
+	/// this device are its places, which no other replica can say for it.
+	pub(crate) fn places(&self) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT tree, root, path FROM roots")
+			.prepare("SELECT tree, place, path FROM places")
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map([], |row| {
@@ -846,31 +908,30 @@ impl Index {
 				))
 			})
 			.map_err(database_error)?;
-		let mut roots = BTreeMap::new();
+		let mut places = BTreeMap::new();
 		for row in rows {
-			let (tree, root, path) = row.map_err(database_error)?;
-			if let (Some(tree), Some(root)) = (entity_of(&tree), entity_of(&root)) {
-				roots.insert(tree, (root, PathBuf::from(path)));
+			let (tree, place, path) = row.map_err(database_error)?;
+			if let (Some(tree), Some(place)) = (entity_of(&tree), entity_of(&place)) {
+				let directory = PathBuf::from(path);
+				places.insert(tree, Kept { place, directory });
 			}
 		}
-		Ok(roots)
+		Ok(places)
 	}
 
-	/// Records that this replica keeps a copy of a tree in `folder`, at a root it recorded.
-	pub(crate) fn set_root(
-		&self,
-		tree: EntityId,
-		root: EntityId,
-		folder: &Path,
-	) -> Result<(), NodeError> {
+	/// Records that this replica keeps the folder `tree` in the place `kept`, by commits, if
+	/// it does not say so already.
+	pub(crate) fn keep_place(&self, tree: EntityId, kept: &Kept) -> Result<(), NodeError> {
 		self.database
 			.connection()
 			.execute(
-				"INSERT OR REPLACE INTO roots (tree, root, path) VALUES (?1, ?2, ?3)",
+				"INSERT INTO places (tree, place, path, mode, whole, recording)
+				 VALUES (?1, ?2, ?3, 'commits', 0, 0)
+				 ON CONFLICT (tree) DO UPDATE SET place = ?2, path = ?3",
 				params![
 					tree.as_bytes().as_slice(),
-					root.as_bytes().as_slice(),
-					folder.to_string_lossy()
+					kept.place.as_bytes().as_slice(),
+					kept.directory.to_string_lossy()
 				],
 			)
 			.map(drop)
@@ -1064,22 +1125,163 @@ impl Index {
 	/// Changes what the index holds of a tree, at once: removes the entries of `removed`,
 	/// then sets those of `set`.
 	pub(crate) fn change(
-		&mut self,
+		&self,
 		tree: EntityId,
 		removed: &[String],
 		set: &[(String, Entry)],
 	) -> Result<(), NodeError> {
-		if removed.is_empty() && set.is_empty() {
+		self.take(
+			tree,
+			&Taking {
+				removed,
+				set,
+				..Taking::default()
+			},
+		)
+	}
+
+	/// Takes in what a place holds from now on, at once.
+	pub(crate) fn take(&self, tree: EntityId, taking: &Taking<'_>) -> Result<(), NodeError> {
+		if taking.renamed.is_empty()
+			&& taking.removed.is_empty()
+			&& taking.set.is_empty()
+			&& taking.folders.is_none()
+			&& taking.taken.is_none()
+		{
 			return Ok(());
 		}
 		let transaction = self
 			.database
-			.connection_mut()
-			.transaction()
+			.connection()
+			.unchecked_transaction()
 			.map_err(database_error)?;
-		change_in(&transaction, tree, removed, set)?;
+		renamed_in(&transaction, tree, taking.renamed)?;
+		change_in(&transaction, tree, taking.removed, taking.set)?;
+		if let Some(folders) = taking.folders {
+			folders_in(&transaction, tree, folders)?;
+		}
+		if let Some(taken) = taking.taken {
+			taken_in(&transaction, tree, taken)?;
+		}
 		transaction.commit().map_err(database_error)
 	}
+}
+
+/// Renames folders of a place in a transaction, as [`Index::rename_folders`] does: all at once,
+/// so that two may take each other's paths.
+fn renamed_in(
+	transaction: &Transaction<'_>,
+	tree: EntityId,
+	renamed: &[(String, String)],
+) -> Result<(), NodeError> {
+	if renamed.is_empty() {
+		return Ok(());
+	}
+	let rename = |from: &str, to: &str| -> Result<(), NodeError> {
+		for table in [
+			"entries",
+			"folders",
+			"unsettled",
+			"stages",
+			"repositories",
+			"marked",
+			"writing",
+		] {
+			transaction
+				.execute(
+					&format!(
+						"UPDATE OR REPLACE {table} SET path = ?3 || substr(path, length(?2) + 1)
+						 WHERE tree = ?1
+						 AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"
+					),
+					params![tree.as_bytes().as_slice(), from, to],
+				)
+				.map_err(database_error)?;
+		}
+		Ok(())
+	};
+	// First each aside, those inside others before them, to a path that no file can have.
+	let aside = |number: usize| format!("/{number}");
+	let mut order: Vec<usize> = (0..renamed.len()).collect();
+	order.sort_by_key(|&number| std::cmp::Reverse(renamed[number].0.len()));
+	for &number in &order {
+		rename(&renamed[number].0, &aside(number))?;
+	}
+	for (number, (_, to)) in renamed.iter().enumerate() {
+		rename(&aside(number), to)?;
+	}
+	Ok(())
+}
+
+/// Sets the folders of a place in a transaction, writing only those that differ.
+fn folders_in(
+	transaction: &Transaction<'_>,
+	tree: EntityId,
+	folders: &BTreeMap<String, HeldFolder>,
+) -> Result<(), NodeError> {
+	let tree = tree.as_bytes().as_slice();
+	let mut known: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)> = {
+		let mut reading = transaction
+			.prepare("SELECT path, entities, number FROM folders WHERE tree = ?1")
+			.map_err(database_error)?;
+		let rows = reading
+			.query_map(params![tree], |row| {
+				Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+			})
+			.map_err(database_error)?;
+		rows.collect::<Result<_, _>>().map_err(database_error)?
+	};
+	let mut setting = transaction
+		.prepare(
+			"INSERT OR REPLACE INTO folders (tree, path, entities, number) VALUES (?1, ?2, ?3, ?4)",
+		)
+		.map_err(database_error)?;
+	for (path, folder) in folders {
+		let row = (
+			entities_into(&folder.entities),
+			folder.number.map(Number::to_bytes),
+		);
+		if known.remove(path).as_ref() != Some(&row) {
+			setting
+				.execute(params![tree, path, row.0, row.1])
+				.map_err(database_error)?;
+		}
+	}
+	for path in known.keys() {
+		transaction
+			.execute(
+				"DELETE FROM folders WHERE tree = ?1 AND path = ?2",
+				params![tree, path],
+			)
+			.map_err(database_error)?;
+	}
+	Ok(())
+}
+
+/// Sets what a place has taken in, in a transaction: a commit of it that was about to be saved
+/// is among this, or was not saved.
+fn taken_in(transaction: &Transaction<'_>, tree: EntityId, taken: &Taken) -> Result<(), NodeError> {
+	let tree = tree.as_bytes().as_slice();
+	transaction
+		.execute("DELETE FROM taken WHERE tree = ?1", params![tree])
+		.map_err(database_error)?;
+	let changes = (taken.up_to.iter().map(|change| (change, false)))
+		.chain(taken.commits.iter().map(|change| (change, true)));
+	for (change, is_commit) in changes {
+		transaction
+			.execute(
+				"INSERT OR REPLACE INTO taken (tree, change, is_commit) VALUES (?1, ?2, ?3)",
+				params![tree, change.hash().to_multihash(), is_commit],
+			)
+			.map_err(database_error)?;
+	}
+	transaction
+		.execute(
+			"UPDATE places SET recording = 0 WHERE tree = ?1",
+			params![tree],
+		)
+		.map(drop)
+		.map_err(database_error)
 }
 
 /// Changes the entries of a tree in a transaction, as [`Index::change`] does.
@@ -1103,8 +1305,9 @@ fn change_in(
 	let mut setting = transaction
 		.prepare(
 			"INSERT OR REPLACE INTO entries
-			 (tree, path, entity, content, target, executable, size, modified, read_at, heads, parts)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+			 (tree, path, entity, content, target, executable, size, modified, read_at, number,
+			 heads, parts)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
 		)
 		.map_err(database_error)?;
 	for (path, entry) in set {
@@ -1120,6 +1323,7 @@ fn change_in(
 				i64::try_from(entry.size).unwrap_or(i64::MAX),
 				entry.modified,
 				entry.read_at,
+				entry.number.map(Number::to_bytes),
 				ids_into(&entry.heads),
 				contents_into(&entry.parts),
 			])
@@ -1168,6 +1372,24 @@ fn ids_of(bytes: &[u8]) -> BTreeSet<StatementId> {
 		.0
 		.iter()
 		.map(|id| StatementId::from_bytes(*id))
+		.collect()
+}
+
+/// Entities' IDs one after another.
+fn entities_into(entities: &[EntityId]) -> Vec<u8> {
+	entities
+		.iter()
+		.flat_map(|entity| *entity.as_bytes())
+		.collect()
+}
+
+/// The entities' IDs written one after another.
+fn entities_of(bytes: &[u8]) -> Vec<EntityId> {
+	bytes
+		.as_chunks::<16>()
+		.0
+		.iter()
+		.map(|entity| EntityId::from_bytes(*entity))
 		.collect()
 }
 
