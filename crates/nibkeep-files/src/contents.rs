@@ -259,25 +259,16 @@ where
 		let storage = self.state.storage();
 		let mut entities = BTreeSet::new();
 		if folder == self.top() {
-			for recorded in storage.in_field(&fields::TYPE)? {
-				if recorded
-					.statement
-					.value
-					.as_text()
-					.is_some_and(Kind::is_of_type)
-				{
+			for kind in &Kind::IN_FOLDERS {
+				for recorded in storage.typed(kind)? {
 					entities.insert(self.canonical(recorded.statement.entity)?);
 				}
 			}
 			return Ok(entities);
 		}
 		for member in self.members(folder)? {
-			for id in storage.referring_to(member)? {
-				if let Some(recorded) = storage.get(id)?
-					&& recorded.statement.field == PARENT_FOLDER
-				{
-					entities.insert(self.canonical(recorded.statement.entity)?);
-				}
+			for recorded in storage.referring_in(member, &PARENT_FOLDER)? {
+				entities.insert(self.canonical(recorded.statement.entity)?);
 			}
 		}
 		Ok(entities)

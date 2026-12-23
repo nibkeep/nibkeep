@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{ChangeId, EntityId, Hash};
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{Recorded, Statements};
 use nibkeep_model::{FieldName, State, Value, fields};
 use nibkeep_std::{BUILDS_ON, PARTS, REVISION, REVISION_OF, UP_TO};
 use nibkeep_time::Timestamp;
 
 use crate::ChangeSet;
-use crate::changes::{Changes, is_or_is_built_on, stated_by};
+use crate::changes::{Changes, is_or_is_built_on, recorded_by};
 
 /// A commit: a change that names the state of a folder. The changes that its author made
 /// next, as many as it says, are its parts.
@@ -53,13 +53,47 @@ impl<'a, C: Changes> Commits<'a, C> {
 	where
 		C::Error: From<S::Error>,
 	{
+		Self::made_by(state, changes, state.storage().in_field(&REVISION_OF)?)
+	}
+
+	/// The commits that `state` holds of these entities alone.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn of<S: Statements>(
+		state: &State<S>,
+		changes: &'a C,
+		entities: impl IntoIterator<Item = EntityId>,
+	) -> Result<Self, C::Error>
+	where
+		C::Error: From<S::Error>,
+	{
+		let mut recorded = Vec::new();
+		for entity in entities {
+			for id in state.storage().of_field(entity, &REVISION_OF)? {
+				recorded.extend(state.storage().get(id)?);
+			}
+		}
+		Self::made_by(state, changes, recorded)
+	}
+
+	/// The commits that the changes behind these values of `std.revision-of` made.
+	fn made_by<S: Statements>(
+		state: &State<S>,
+		changes: &'a C,
+		values: Vec<Recorded<'_>>,
+	) -> Result<Self, C::Error>
+	where
+		C::Error: From<S::Error>,
+	{
 		let mut made: BTreeMap<ChangeId, Commit> = BTreeMap::new();
-		for recorded in state.storage().in_field(&REVISION_OF)? {
+		for recorded in values {
 			let Value::Reference(of) = recorded.statement.value else {
 				continue;
 			};
 			let entity = recorded.statement.entity;
-			for change in stated_by(state, changes, recorded.statement.id)? {
+			for change in recorded_by(state, changes, &recorded)? {
 				if made.contains_key(&change) {
 					continue;
 				}
@@ -105,6 +139,16 @@ impl<'a, C: Changes> Commits<'a, C> {
 			return Ok(Vec::new());
 		}
 		self.changes.next_of_author(commit.change, commit.parts)
+	}
+
+	/// Whether every part that a commit says it has is here, which stays so: a commit of which
+	/// a person took fewer for enough has not all.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log cannot be read.
+	pub fn has_all_parts(&self, commit: &Commit) -> Result<bool, C::Error> {
+		Ok(self.parts_in(commit, &|_| Ok(true))?.len() == commit.parts)
 	}
 
 	/// The parts here of commits that are not whole here: what the space does not show yet.
@@ -262,39 +306,39 @@ fn read_commit<S: Statements, C: Changes>(
 where
 	C::Error: From<S::Error>,
 {
-	// The values of a field, each with the changes that stated it, ordered by statement.
-	let said = |field: &FieldName| {
-		let mut said = Vec::new();
-		for id in state.storage().of_field(entity, field)? {
+	// The values of the fields that a commit has, each with the changes that stated it, ordered
+	// by statement: found at once, as a history has many commits.
+	let mut said: BTreeMap<FieldName, Vec<(Value, Vec<ChangeId>)>> = BTreeMap::new();
+	for (field, ids) in state.storage().of_entity(entity)? {
+		if ![&fields::TYPE, &PARTS, &BUILDS_ON, &UP_TO].contains(&&field) {
+			continue;
+		}
+		let said = said.entry(field).or_default();
+		for id in ids {
 			if let Some(recorded) = state.storage().get(id)? {
-				let value = recorded.statement.value.clone();
-				said.push((value, stated_by(state, changes, id)?));
+				let by = recorded_by(state, changes, &recorded)?;
+				said.push((recorded.statement.value.clone(), by));
 			}
 		}
-		Ok::<_, C::Error>(said)
-	};
+	}
+	let said = |field: &FieldName| said.get(field).map_or(&[][..], Vec::as_slice);
 	let own = |field: &FieldName| {
-		let said = said(field)?.into_iter();
-		let own = said.filter(|(_, by)| by.contains(&change));
-		Ok::<Vec<Value>, C::Error>(own.map(|(value, _)| value).collect())
+		let own = said(field).iter().filter(|(_, by)| by.contains(&change));
+		own.map(|(value, _)| value)
 	};
-	let is_commit = own(&fields::TYPE)?
-		.iter()
-		.any(|value| value.as_text() == Some(REVISION.as_str()));
+	let is_commit = own(&fields::TYPE).any(|value| value.as_text() == Some(REVISION.as_str()));
 	if !is_commit {
 		return Ok(None);
 	}
-	let ids = |field| {
-		let named = own(field)?.into_iter();
-		Ok::<_, C::Error>(named.filter_map(|value| named_change(&value)).collect())
-	};
-	let parts = own(&PARTS)?.first().map_or(0, count);
+	let ids = |field| own(field).filter_map(named_change).collect();
+	let parts = own(&PARTS).next().map_or(0, count);
 	let mut taken = Vec::new();
-	for (value, by) in said(&PARTS)? {
-		let enough = count(&value);
+	for (value, by) in said(&PARTS) {
+		let enough = count(value);
 		if enough < parts {
 			taken.extend(
-				by.into_iter()
+				by.iter()
+					.copied()
 					.filter(|&by| by != change)
 					.map(|by| (by, enough)),
 			);
@@ -306,8 +350,8 @@ where
 		entity,
 		of,
 		parts,
-		builds_on: ids(&BUILDS_ON)?,
-		up_to: ids(&UP_TO)?,
+		builds_on: ids(&BUILDS_ON),
+		up_to: ids(&UP_TO),
 		taken,
 	}))
 }

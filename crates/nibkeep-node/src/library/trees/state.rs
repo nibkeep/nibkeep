@@ -359,7 +359,7 @@ impl<'a> LogChanges<'a> {
 		}
 	}
 
-	fn log(&self) -> &'a Log<StateFile, LogFile> {
+	pub(super) fn log(&self) -> &'a Log<StateFile, LogFile> {
 		self.open.stored.log()
 	}
 
@@ -862,10 +862,8 @@ where
 	NodeError: From<S::Error>,
 {
 	let mut found = BTreeSet::new();
-	for recorded in state.storage().in_field(&fields::TYPE)? {
-		if recorded.statement.value.as_text() == Some(SECRET_FILE.as_str()) {
-			found.insert(state.canonical(recorded.statement.entity)?);
-		}
+	for recorded in state.storage().typed(&SECRET_FILE)? {
+		found.insert(state.canonical(recorded.statement.entity)?);
 	}
 	for &secret in all.get_or_init(|| found) {
 		let mut names = BTreeSet::new();

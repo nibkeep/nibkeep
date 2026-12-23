@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, StatementId};
 use nibkeep_model::State;
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{Recorded, Statements};
 
 /// What the log knows of the changes that made the statements of a state.
 pub trait Changes {
@@ -135,9 +135,22 @@ pub(crate) fn stated_by<S: Statements, C: Changes>(
 where
 	C::Error: From<S::Error>,
 {
-	let Some(recorded) = state.storage().get(statement)? else {
-		return Ok(Vec::new());
-	};
+	match state.storage().get(statement)? {
+		Some(recorded) => recorded_by(state, changes, &recorded),
+		None => Ok(Vec::new()),
+	}
+}
+
+/// The changes that made a statement that was read already, as [`stated_by`] finds them.
+pub(crate) fn recorded_by<S: Statements, C: Changes>(
+	state: &State<S>,
+	changes: &C,
+	recorded: &Recorded<'_>,
+) -> Result<Vec<ChangeId>, C::Error>
+where
+	C::Error: From<S::Error>,
+{
+	let statement = recorded.statement.id;
 	let Some(change) = recorded.change.map(ChangeId::from_hash) else {
 		return Ok(Vec::new());
 	};

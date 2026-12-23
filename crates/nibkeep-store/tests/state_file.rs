@@ -18,13 +18,17 @@ use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
 
-const FIELDS: [&str; 5] = [
+const FIELDS: [&str; 6] = [
 	"org.nibkeep.name",
 	"org.example.x",
 	"org.example.y",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
+	"org.nibkeep.type",
 ];
+
+/// Types, one of whose names begins with another's.
+const TYPES: [&str; 3] = ["org.example.a", "org.example.ab", "org.example.b"];
 
 fn directory(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name)
@@ -72,6 +76,7 @@ fn value_for(field: &str, n: u16) -> Value {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
 		"org.example.y" => Value::Text(format!("value {n}")),
+		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
 }
@@ -171,6 +176,15 @@ where
 			read(one.storage().of_entity(entity)),
 			other.storage().of_entity(entity).infallible()
 		);
+		for field in ["org.nibkeep.merged-into", "org.example.x"] {
+			let field = field.parse().expect("a field name");
+			let referring = other.storage().referring_in(entity, &field).infallible();
+			prop_assert_eq!(
+				read(one.storage().is_referred_to_in(entity, &field)),
+				!referring.is_empty()
+			);
+			prop_assert_eq!(read(one.storage().referring_in(entity, &field)), referring);
+		}
 		same_fields(one, other, entity)?;
 	}
 	prop_assert_eq!(
@@ -186,6 +200,13 @@ where
 		prop_assert_eq!(
 			read(one.storage().in_field(&field)),
 			other.storage().in_field(&field).infallible()
+		);
+	}
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			read(one.storage().typed(&name)),
+			other.storage().typed(&name).infallible()
 		);
 	}
 	// Ranges of entities, of some fields and of all, and the parts read from them.

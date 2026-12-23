@@ -1758,6 +1758,31 @@ impl StoredLog {
 		self.postings().noted_conflicts()
 	}
 
+	/// Takes commits off the list of those not known to be whole yet, once all their parts are
+	/// here, which never changes again: what [`StateFile::unsettled`] lists.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be written.
+	pub fn settle_commits(&mut self, commits: &[EntityId]) -> Result<(), StoreError> {
+		if commits.is_empty() {
+			return Ok(());
+		}
+		// A burst's transaction, or a batch's, takes it along.
+		if self.postings().in_transaction() {
+			return self.postings().settle(commits);
+		}
+		self.log.storage_mut().begin_derived()?;
+		let settled = self.postings().settle(commits);
+		if settled.is_ok() {
+			return self.log.storage_mut().commit();
+		}
+		if self.postings().in_transaction() {
+			let _ = self.log.storage_mut().rollback();
+		}
+		settled
+	}
+
 	/// Brings the indexes up to date, if the fields that are secret or show the value written
 	/// last are not those they were built with: the fields that changed are indexed again,
 	/// or everything, if the indexes were never built. If that fails, they are not searched

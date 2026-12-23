@@ -1357,11 +1357,15 @@ impl Library {
 	) -> Result<BTreeSet<EntityId>, NodeError> {
 		let state = self.space(space)?.stored.log().state();
 		let mut folders: BTreeSet<EntityId> = self.roots_here(space)?.into_keys().collect();
-		for recorded in state.storage().in_field(&REVISION_OF)? {
-			if let Value::Reference(of) = recorded.statement.value {
-				let of = state.canonical(of)?;
-				if of == top(space) || state.types(of)?.contains(&FOLDER) {
-					folders.insert(of);
+		let mut named = BTreeSet::from([top(space)]);
+		for recorded in state.storage().typed(&FOLDER)? {
+			named.insert(recorded.statement.entity);
+		}
+		for folder in named {
+			if state.storage().is_referred_to_in(folder, &REVISION_OF)? {
+				let folder = state.canonical(folder)?;
+				if folder == top(space) || state.types(folder)?.contains(&FOLDER) {
+					folders.insert(folder);
 				}
 			}
 		}
@@ -1698,8 +1702,7 @@ impl Library {
 			if known {
 				reading = reading.knowing(entries);
 			}
-			let commits = Commits::read(state, &reading.changes)?;
-			let without = commits.not_shown()?;
+			let without = unsettled(&reading.changes)?.not_shown()?;
 			let mut read = if without.is_empty() {
 				read_state(state, tree, &reading)?
 			} else {
@@ -2105,13 +2108,40 @@ impl Library {
 		Ok(deleted)
 	}
 
+	/// Notes which commits of a space turned out to be whole, after a write or a sync, so that
+	/// no later reading looks at their parts again. What fails is noted the next time.
+	pub(crate) fn settle_commits(&mut self, space: SpaceId) {
+		let whole = || {
+			let open = self.space(space)?;
+			let state = open.stored.log().state();
+			let changes = LogChanges::of(open);
+			let mut whole = Vec::new();
+			for entity in state.storage().ordinary().unsettled()?.unwrap_or_default() {
+				let commits = Commits::of(state, &changes, [entity])?;
+				let mut all = true;
+				for commit in commits.all() {
+					all &= commits.has_all_parts(commit)?;
+				}
+				if all {
+					whole.push(entity);
+				}
+			}
+			Ok::<_, NodeError>(whole)
+		};
+		if let Ok(whole) = whole()
+			&& let Some(open) = self.spaces.get_mut(&space)
+		{
+			let _ = open.stored.settle_commits(&whole);
+		}
+	}
+
 	/// The commits of a folder that are not whole here: those with fewer parts here than they
 	/// have, of which nothing shows until the rest arrives, or the person takes what did.
 	fn cut_short(&self, space: SpaceId, tree: EntityId) -> Result<Vec<CutShort>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
 			let state = stored.log().state();
-			let commits = Commits::read(state, &reading.changes)?;
+			let commits = unsettled(&reading.changes)?;
 			let mut cut = Vec::new();
 			for (commit, here) in commits.not_whole()? {
 				if state.canonical(commit.of)? == tree {
@@ -2574,4 +2604,78 @@ pub fn tree_path_at(root: &Path, path: &Path) -> Result<String, NodeError> {
 		return Ok(String::new());
 	}
 	paths::tree_path_of(relative).map_err(|_| NodeError::UnsafePath(shown()))
+}
+
+/// The commits of a space that are not known to be whole, among them all that are not: every
+/// commit, where the state file could not be given its list of them.
+fn unsettled<'a>(changes: &'a LogChanges<'_>) -> Result<Commits<'a, LogChanges<'a>>, NodeError> {
+	let state = changes.log().state();
+	match state.storage().ordinary().unsettled()? {
+		Some(entities) => Commits::of(state, changes, entities),
+		None => Commits::read(state, changes),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::fs;
+
+	use nibkeep_crypto::PassphraseParams;
+	use nibkeep_testkit::TestRng;
+
+	use crate::{Commit, Library, NewLibrary, NewProtection};
+
+	const NOW: u64 = 1_790_000_000_000;
+
+	/// How much a status, a pull and a commit read of the state, in SQLite's steps, does not
+	/// depend on how many commits came before, nor on how many versions a file had.
+	#[test]
+	fn everyday_actions_read_none_of_the_commits_before() {
+		let mut rng = TestRng::new("many commits");
+		let directory = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-many-commits-{}", std::process::id()),
+		);
+		let passphrase = PassphraseParams::new(64, 1, 1).expect("valid");
+		let protection = NewProtection::Passphrase("correct horse", passphrase);
+		let new = NewLibrary::new("Ada", "laptop", "nib");
+		let library = directory.join("library");
+		let mut library =
+			Library::create(&library, &new, &protection, NOW, &mut rng).expect("creates");
+		let personal = library.personal_space();
+		let root = directory.join("folder");
+		fs::create_dir_all(root.join("docs")).expect("makes a folder");
+		fs::write(root.join("docs/notes.md"), "notes\n").expect("writes");
+		let tree = library
+			.start_tree(personal, &root, None, NOW, &mut rng)
+			.expect("starts")
+			.tree;
+		let steps = |library: &Library| {
+			let open = library.space(personal).expect("the space");
+			open.stored.log().state().storage().ordinary().steps()
+		};
+		let mut read = Vec::new();
+		for number in 1..=60_u64 {
+			fs::write(root.join("docs/notes.md"), format!("notes {number}\n")).expect("writes");
+			let mut counts = vec![steps(&library)];
+			let status = library.tree_status(personal, tree).expect("compares");
+			assert_eq!(status.changes.len(), 1);
+			counts.push(steps(&library));
+			let at = NOW + number * 60_000;
+			let committed = library
+				.commit_tree(personal, tree, &Commit::new(None), at, &mut rng)
+				.expect("commits");
+			assert_eq!(committed.parts, 1);
+			counts.push(steps(&library));
+			let pulled = library.update_tree(personal, tree).expect("pulls");
+			nibkeep_testkit::assert_empty!(pulled.written);
+			counts.push(steps(&library));
+			let took = |pair: &[u64]| pair[1] - pair[0];
+			read.push(counts.windows(2).map(took).collect::<Vec<u64>>());
+		}
+		assert!(read[9].iter().all(|&steps| steps > 0));
+		assert_eq!(read[59], read[9], "a status, a commit and a pull");
+		drop(library);
+		let _ = fs::remove_dir_all(&directory);
+	}
 }

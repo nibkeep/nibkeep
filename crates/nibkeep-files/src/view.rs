@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
 use nibkeep_model::storage::{Origin, Recorded, Removal, Scope, Statements};
-use nibkeep_model::{FieldName, State, Statement};
+use nibkeep_model::{FieldName, State, Statement, TypeName};
 use nibkeep_time::Timestamp;
 
 use crate::Changes;
@@ -184,8 +184,20 @@ where
 		self.made_of(self.state.storage().referring_to(entity)?)
 	}
 
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.recorded(self.state.storage().referring_in(entity, field)?)
+	}
+
 	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, C::Error> {
 		self.recorded(self.state.storage().in_field(field)?)
+	}
+
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.recorded(self.state.storage().typed(name)?)
 	}
 
 	fn entities(&self) -> Result<Vec<EntityId>, C::Error> {

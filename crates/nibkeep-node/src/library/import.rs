@@ -168,6 +168,7 @@ impl Library {
 		let was = std::mem::replace(&mut self.migrating, true);
 		let imported = self.import_all(space, directory, wall_millis, rng);
 		self.migrating = was;
+		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
 		imported
 	}

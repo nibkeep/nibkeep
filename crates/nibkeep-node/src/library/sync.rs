@@ -1395,6 +1395,7 @@ impl Holder for Syncing<'_> {
 		// its newer one.
 		if self.received.remove(&space) {
 			let now = (self.now)();
+			self.library.settle_commits(space);
 			self.library.migrate_quietly(space, now, &mut self.rng);
 		}
 		Ok(())

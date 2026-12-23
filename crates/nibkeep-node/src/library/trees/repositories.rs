@@ -1095,6 +1095,7 @@ impl Library {
 				(wall_millis, rng),
 			)
 		})?;
+		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
 		if let Some((index, _)) = place {
 			let taken = Taken {

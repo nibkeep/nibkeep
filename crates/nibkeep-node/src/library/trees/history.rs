@@ -11,7 +11,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{ChangeSet, Changes as _, Commit, Commits, View, top};
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Name, State, Value, fields};
+use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
 use nibkeep_std::{
 	CONTENT, EXECUTABLE, FILE, FOLDER, GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY,
 	GIT_UPSTREAM, GIT_UPSTREAM_BRANCH, IN_TREE, LINK_TARGET, MESSAGE, PARENT_FOLDER, REVISION,
@@ -803,13 +803,14 @@ impl Past {
 			}
 		}
 		if roots.contains(&past.top) {
-			for recorded in storage.in_field(&fields::TYPE)? {
-				let entity = state.canonical(recorded.statement.entity)?;
-				if !past.homes.contains_key(&entity)
-					&& recorded.statement.value.as_text().is_some_and(is_kept)
-					&& storage.of_field(entity, &IN_TREE)?.is_empty()
-				{
-					inside.entry(past.top).or_default().insert(entity);
+			for kind in &KEPT {
+				for recorded in storage.typed(kind)? {
+					let entity = state.canonical(recorded.statement.entity)?;
+					if !past.homes.contains_key(&entity)
+						&& storage.of_field(entity, &IN_TREE)?.is_empty()
+					{
+						inside.entry(past.top).or_default().insert(entity);
+					}
 				}
 			}
 		}
@@ -1039,11 +1040,12 @@ const RECORD: [FieldName; 5] = [
 	GIT_COMMIT,
 ];
 
+/// The types of what is kept in folders.
+const KEPT: [TypeName; 5] = [FILE, SECRET_FILE, SYMBOLIC_LINK, FOLDER, GIT_REPOSITORY];
+
 /// Whether something of the type `name` is kept in folders.
 fn is_kept(name: &str) -> bool {
-	[FILE, SECRET_FILE, SYMBOLIC_LINK, FOLDER, GIT_REPOSITORY]
-		.iter()
-		.any(|kind| kind.as_str() == name)
+	KEPT.iter().any(|kind| kind.as_str() == name)
 }
 
 /// The last value of something by a moment, or before it.

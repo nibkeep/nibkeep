@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, State, Value, fields};
+use nibkeep_model::{FieldName, State, TypeName, Value, fields};
 use nibkeep_std::{
 	FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK,
 };
@@ -29,12 +29,8 @@ pub enum Kind {
 }
 
 impl Kind {
-	/// Whether a type, by its name, is of one of these kinds but folders.
-	pub(crate) fn is_of_type(name: &str) -> bool {
-		[FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY]
-			.iter()
-			.any(|kind| kind.as_str() == name)
-	}
+	/// The types of these kinds but folders.
+	pub(crate) const IN_FOLDERS: [TypeName; 4] = [FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY];
 }
 
 /// The folders of a space, each with its home, as the statements of a state give them.
@@ -76,12 +72,10 @@ where
 			inside: BTreeMap::new(),
 		};
 		// Whatever once was a folder is one, so that nothing in it is left without a home.
-		for recorded in state.storage().in_field(&fields::TYPE)? {
-			if recorded.statement.value.as_text() == Some(FOLDER.as_str()) {
-				let folder = folders.canonical(recorded.statement.entity)?;
-				if folder != folders.top {
-					folders.homes.insert(folder, folders.top);
-				}
+		for recorded in state.storage().typed(&FOLDER)? {
+			let folder = folders.canonical(recorded.statement.entity)?;
+			if folder != folders.top {
+				folders.homes.insert(folder, folders.top);
 			}
 		}
 		let mut moves = Vec::new();

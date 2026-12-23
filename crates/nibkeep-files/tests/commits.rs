@@ -198,6 +198,21 @@ fn a_device_names_the_commits_it_holds_in_part() {
 	assert_eq!(not_whole(&world, &desktop), []);
 	desktop.holds.remove(&(cut_short + 3));
 	assert_eq!(not_whole(&world, &desktop), [(World::id(cut_short), 2)]);
+	// Whether a commit has all its parts, read of its entity alone.
+	let has_all = |world: &World, device: &Device, commit: usize| {
+		let state = world.state(device);
+		let here = world.here(device);
+		let commits = Commits::of(&state, &here, [world.made(commit)]).infallible();
+		assert_eq!(commits.all().len(), 1);
+		let commit = commits.get(World::id(commit)).expect("the commit");
+		commits.has_all_parts(commit).infallible()
+	};
+	assert!(has_all(&world, &desktop, whole));
+	assert!(!has_all(&world, &desktop, cut_short));
+	assert!(has_all(&world, &laptop, cut_short));
+	laptop.awaits.insert(cut_short + 1);
+	assert!(!has_all(&world, &laptop, cut_short));
+	laptop.awaits.clear();
 	// In a smaller set, a commit that is whole here may not be.
 	let state = world.state(&laptop);
 	let here = world.here(&laptop);
@@ -213,9 +228,10 @@ fn a_device_names_the_commits_it_holds_in_part() {
 	assert_eq!(hidden(whole + 1), BTreeSet::new());
 	// Without the commit itself, its parts are changes as any other.
 	assert_eq!(hidden(cut_short), BTreeSet::new());
-	// Taken in part, it is whole.
+	// Taken in part, it is whole, though the rest may still come.
 	world.take(&mut desktop, cut_short, 2);
 	assert_eq!(not_whole(&world, &desktop), []);
+	assert!(!has_all(&world, &desktop, cut_short));
 }
 
 #[test]
@@ -800,6 +816,9 @@ fn random_commits_name_what_their_folders_held() {
 		}
 		let world = &histories.world;
 		assert_eq!(world.shown(&all), all.holds, "every commit is whole");
+		for place in &histories.places {
+			check_the_rest_tells_as_much(world, &place.device);
+		}
 		for (commit, state, paths) in &histories.named {
 			let again = world.state_named(&all, *commit);
 			assert_eq!(again, *state, "seed {seed}, commit {commit}");
@@ -819,6 +838,20 @@ fn random_commits_name_what_their_folders_held() {
 		named > 200 && in_part > 20 && taken > 5 && refused > 2 && gone > 100,
 		"{done}"
 	);
+}
+
+/// Checks that the commits that have not all their parts tell alone what a device does not show.
+fn check_the_rest_tells_as_much(world: &World, device: &Device) {
+	let state = world.state(device);
+	let here = world.here(device);
+	let all = Commits::read(&state, &here).infallible();
+	let rest: Vec<EntityId> = (all.all().iter())
+		.filter(|commit| !all.has_all_parts(commit).infallible())
+		.map(|commit| commit.entity)
+		.collect();
+	let rest = Commits::of(&state, &here, rest).infallible();
+	assert_eq!(rest.not_shown().infallible(), all.not_shown().infallible());
+	assert_eq!(rest.not_whole().infallible(), all.not_whole().infallible());
 }
 
 /// Checks that whatever is gone, in the end, was deleted by someone whose folder showed every

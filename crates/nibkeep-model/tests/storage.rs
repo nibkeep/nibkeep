@@ -15,18 +15,22 @@ use proptest::prelude::*;
 
 const NAME: &str = "org.nibkeep.name";
 
-const FIELDS: [&str; 4] = [
+const FIELDS: [&str; 5] = [
 	NAME,
 	"org.example.x",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
+	"org.nibkeep.type",
 ];
+
+const TYPES: [&str; 3] = ["org.example.a", "org.example.b", "org.example.c"];
 
 /// A value that suits a field, for merges and deletion to happen.
 fn value_for(field_name: &str, n: u16) -> Value {
 	match field_name {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
+		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
 }
@@ -130,6 +134,13 @@ where
 			other.storage().in_field(&field).infallible()
 		);
 	}
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			one.storage().typed(&name).infallible(),
+			other.storage().typed(&name).infallible()
+		);
+	}
 	prop_assert_eq!(
 		one.storage().described().infallible(),
 		other.storage().described().infallible()
@@ -158,6 +169,13 @@ where
 		);
 		for name in FIELDS {
 			let field = field(name);
+			let referring = other.storage().referring_in(entity, &field).infallible();
+			let referred = one.storage().is_referred_to_in(entity, &field).infallible();
+			prop_assert_eq!(referred, !referring.is_empty());
+			prop_assert_eq!(
+				one.storage().referring_in(entity, &field).infallible(),
+				referring
+			);
 			prop_assert_eq!(
 				one.referrers_in(entity, &field).infallible(),
 				other.referrers_in(entity, &field).infallible()

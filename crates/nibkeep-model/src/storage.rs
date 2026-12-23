@@ -12,7 +12,7 @@ use nibkeep_base::small::{SmallMap, SmallSet};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
-use crate::{FieldName, Statement};
+use crate::{FieldName, Statement, TypeName, fields};
 
 /// When a statement was first recorded, and by which change.
 ///
@@ -277,6 +277,36 @@ pub trait Statements {
 	/// Returns an error if the storage cannot be read.
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, Self::Error>;
 
+	/// The statements of a field whose values refer to an entity, current or superseded,
+	/// ordered by ID. A storage that can find them without looking at those of other fields
+	/// says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut referring = Vec::new();
+		for id in self.referring_to(entity)? {
+			let recorded = self.get(id)?;
+			referring.extend(recorded.filter(|recorded| recorded.statement.field == *field));
+		}
+		Ok(referring)
+	}
+
+	/// Whether [`Statements::referring_in`] finds any. A storage that can tell without finding
+	/// them all says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, Self::Error> {
+		Ok(!self.referring_in(entity, field)?.is_empty())
+	}
+
 	/// The current statements of an entity's field, ordered by ID: those of
 	/// [`Statements::of_field`] that are not superseded. A storage that can read them at once
 	/// says so.
@@ -374,6 +404,18 @@ pub trait Statements {
 		let mut all = self.all()?;
 		all.retain(|recorded| recorded.statement.field == *field);
 		Ok(all)
+	}
+
+	/// The statements that give an entity this type, current or superseded, ordered by ID. A
+	/// storage that can find them without reading those of other types says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut typed = self.in_field(&fields::TYPE)?;
+		typed.retain(|recorded| is_typed(&recorded.statement, name));
+		Ok(typed)
 	}
 
 	/// The current statements of these fields of the entities from `first` to `last`, both
@@ -576,6 +618,11 @@ pub trait Statements {
 	) -> Result<bool, Self::Error> {
 		Ok(!self.removed_of_field(entity, field)?.is_empty())
 	}
+}
+
+/// Whether a statement gives its entity a type.
+fn is_typed(statement: &Statement, name: &TypeName) -> bool {
+	statement.field == fields::TYPE && statement.value.as_text() == Some(name.as_str())
 }
 
 /// [`Statements::count_current`], by looking at each statement of the field in turn.
@@ -1070,6 +1117,25 @@ impl<S: Statements> Layers<S> {
 		Ok(current)
 	}
 
+	/// Ordinary statements, current or superseded, with those opened that `wanted` keeps and
+	/// that no ordinary statement with their ID shadows, ordered by ID.
+	fn with_all_opened<'a>(
+		&'a self,
+		mut all: Vec<Recorded<'a>>,
+		wanted: impl Fn(&Statement) -> bool,
+	) -> Result<Vec<Recorded<'a>>, S::Error> {
+		let ordinary = all.len();
+		for (statement, origin) in self.opened.statements.values() {
+			if wanted(statement) && !self.ordinary.contains(statement.id)? {
+				all.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
+			}
+		}
+		if all.len() > ordinary {
+			all.sort_by_key(|recorded| recorded.statement.id);
+		}
+		Ok(all)
+	}
+
 	/// Opened secret statements, without those that an ordinary statement with their ID
 	/// shadows.
 	fn unshadowed(&self, ids: Vec<StatementId>) -> Result<Vec<StatementId>, S::Error> {
@@ -1218,6 +1284,25 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(merged(self.ordinary.referring_to(entity)?, opened))
 	}
 
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.referring_in(entity, field)?;
+		self.with_all_opened(ordinary, |statement| {
+			statement.field == *field && statement.value.as_reference() == Some(entity)
+		})
+	}
+
+	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, S::Error> {
+		if self.ordinary.is_referred_to_in(entity, field)? {
+			return Ok(true);
+		}
+		let Ok(opened) = self.opened.is_referred_to_in(entity, field);
+		Ok(opened && !self.referring_in(entity, field)?.is_empty())
+	}
+
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, S::Error> {
 		let mut fields = self.ordinary.current_fields(entity)?;
 		let Ok(opened) = self.opened.of_entity(entity);
@@ -1279,17 +1364,13 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
-		let mut all = self.ordinary.in_field(field)?;
-		let ordinary = all.len();
-		for (statement, origin) in self.opened.statements.values() {
-			if statement.field == *field && !self.ordinary.contains(statement.id)? {
-				all.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
-			}
-		}
-		if all.len() > ordinary {
-			all.sort_by_key(|recorded| recorded.statement.id);
-		}
-		Ok(all)
+		let ordinary = self.ordinary.in_field(field)?;
+		self.with_all_opened(ordinary, |statement| statement.field == *field)
+	}
+
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.typed(name)?;
+		self.with_all_opened(ordinary, |statement| is_typed(statement, name))
 	}
 
 	fn current_in_range(

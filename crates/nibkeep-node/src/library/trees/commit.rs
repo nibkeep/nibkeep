@@ -315,6 +315,7 @@ impl Library {
 		if let Some(kept) = kept {
 			index.keep_place(tree, &kept)?;
 		}
+		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
 		Ok(Written {
 			recording,
