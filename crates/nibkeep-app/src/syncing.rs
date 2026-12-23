@@ -65,7 +65,19 @@ pub fn serve() -> Result<Json, Failure> {
 		clock(),
 		|| UnwrapErr(SysRng),
 	));
+	// A run in the background lets go of the role, which the thread takes then; after the
+	// thread is here, so that a run that starts meanwhile sees it.
+	crate::background::stop();
 	Ok(json!({"serving": true}))
+}
+
+/// Whether the app holds the sync role here, or waits for it, as while it is on a phone's
+/// screen.
+#[must_use]
+pub fn serving_here() -> bool {
+	locked(&BACKGROUND)
+		.as_ref()
+		.is_some_and(|running| !running.ended())
 }
 
 /// Stops holding the sync role, as the library is locked, or the app leaves a phone's
