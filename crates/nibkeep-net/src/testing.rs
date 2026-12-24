@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use nibkeep_base::MailboxId;
 use nibkeep_crypto::Ed25519SigningKey;
@@ -17,6 +18,10 @@ use nibkeep_sync::mailbox::{MailboxLink, Mailboxes, MemoryMailboxes, Token};
 use tokio::runtime::Runtime;
 
 use crate::{MailboxServer, Network};
+
+/// How long a test's endpoint may take to reach its relay: iroh measures a relay for 3 seconds
+/// and, if it misses, as on a phone at work, again only after 20 to 26 seconds.
+pub const REACHES_RELAY: Duration = Duration::from_secs(40);
 
 /// A relay that runs in this process until it is dropped.
 pub struct TestRelay {

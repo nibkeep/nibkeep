@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::common::devices::Devices;
 use crate::common::holders::{RELAYED, Stops, Told, clock, hold_relayed, paired, told, wait_until};
 use crate::common::{TIMEOUT, library, protection, sync_in_memory, unique_folder, user_library};
-use nibkeep_net::testing::TestRelay;
+use nibkeep_net::testing::{REACHES_RELAY, TestRelay};
 use nibkeep_node::{
 	Addresses, Closed, Entry, Joining, Library, Link, LinkKind, MemberRole, NetworkOptions,
 	NodeError, PairingCode, Relay, keep_link_relay, sync_with_others,
@@ -232,7 +232,7 @@ fn pair_through(
 	let sponsor_network = sponsor.network(RELAYED).expect("starts");
 	keep_link_relay(&sponsor_network, &link).expect("takes the relay");
 	sponsor_network
-		.wait_for_relay(TIMEOUT)
+		.wait_for_relay(REACHES_RELAY)
 		.expect("reaches the relay");
 	let shown: Link = link.to_string().parse().expect("reads");
 	let joining = Joining::new("desk", "nib", rng).expect("names");
@@ -365,7 +365,7 @@ fn a_user_joins_a_space_through_the_relay_that_a_link_names() {
 	assert_eq!(link.addresses, addresses(relay.url()));
 	let admin_network = admin.network(RELAYED).expect("starts");
 	admin_network
-		.wait_for_relay(TIMEOUT)
+		.wait_for_relay(REACHES_RELAY)
 		.expect("reaches its relay");
 	let joiner_network = newcomer
 		.network(NetworkOptions {
