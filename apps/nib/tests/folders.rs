@@ -681,7 +681,7 @@ fn status_lists_the_files_that_did_not_change_and_what_is_ignored_when_asked() {
 	fs::remove_file(here.join("docs/plan.md")).expect("deletes");
 	assert_eq!(
 		test.nib(&["status", "--clean"]).expect("status"),
-		"deleted   docs/plan.md\nclean     .nibignore\nclean     keep.tmp\nclean     notes.md\n"
+		"deleted   docs/plan.md\nclean     .nibignore\nclean     docs/\nclean     keep.tmp\nclean     notes.md\n"
 	);
 
 	// A folder left out whole is listed though the space holds a file in it, which stays
@@ -713,7 +713,7 @@ fn status_lists_the_files_that_did_not_change_and_what_is_ignored_when_asked() {
 	);
 	assert_eq!(
 		shown["clean"],
-		serde_json::json!(["keep.tmp", "notes.md", "out/kept.txt"])
+		serde_json::json!(["docs/", "keep.tmp", "notes.md", "out/kept.txt"])
 	);
 	assert_eq!(shown["changes"][0]["path"], ".nibignore");
 	assert_eq!(shown["changes"][1]["path"], "cache/keep/two.bin");
@@ -1246,6 +1246,58 @@ fn restore_and_revert_write_the_copy_and_record_nothing() {
 	);
 	let said = refused.expect_err("refused").to_string();
 	assert!(said.contains("nib restore notes.md"), "{said}");
+}
+
+#[test]
+fn commit_takes_a_folder_alone() {
+	let (mut test, _) = with_two_commits("place commit alone");
+	let here = test.here.clone();
+	write(&here, "docs/plan.md", "plan\n");
+	test.nib(&["commit", "-m", "Docs"]).expect("commits");
+	fs::rename(here.join("docs"), here.join("papers")).expect("renames");
+	write(&here, "papers/plan.md", "plan, edited\n");
+	let committed = test.json(&["commit", "-m", "Rename", "--alone", "papers/"]);
+	assert_eq!(
+		committed["changes"],
+		serde_json::json!([{ "change": "moved", "from": "docs/", "path": "papers/" }])
+	);
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		"edited    papers/plan.md\n"
+	);
+	for other in ["--all", "--pin=papers"] {
+		let words = ["nib", "commit", "--alone", "papers", other];
+		assert!(Cli::try_parse_from(words).is_err(), "{other}");
+	}
+}
+
+#[test]
+fn restore_brings_back_a_folder_renamed_here_and_a_status_lists_empty_ones() {
+	let (mut test, _) = with_two_commits("place going back, folders");
+	let here = test.here.clone();
+	write(&here, "docs/plan.md", "plan\n");
+	fs::create_dir(here.join("empty")).expect("makes a folder");
+	test.nib(&["commit", "-m", "Folders"]).expect("commits");
+	assert_eq!(
+		test.json(&["status", "--clean"])["clean"],
+		serde_json::json!(["docs/plan.md", "empty/", "notes.md"])
+	);
+	fs::rename(here.join("docs"), here.join("papers")).expect("renames");
+	fs::rename(here.join("empty"), here.join("hollow")).expect("renames");
+	assert_eq!(
+		test.nib(&["restore", "docs"]).expect("restores"),
+		"moved     docs/, back from papers/\nNothing is recorded: nib commit records what you keep.\n"
+	);
+	let restored = test.json(&["restore", "."]);
+	assert_eq!(
+		restored["moved"],
+		serde_json::json!([{ "from": "hollow/", "to": "empty/" }])
+	);
+	assert_eq!(restored["written"], serde_json::json!([]));
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		"Nothing changed in the copy here\n"
+	);
 }
 
 #[test]

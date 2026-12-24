@@ -50,6 +50,10 @@ pub enum FolderCommand {
 		/// Commits everything that changed, as without paths: Git's -a.
 		#[arg(short, long, conflicts_with = "paths")]
 		all: bool,
+		/// Commits only the change of this folder itself, as its new name, and nothing of what
+		/// is in it.
+		#[arg(long, value_name = "FOLDER", conflicts_with = "all")]
+		alone: Vec<PathBuf>,
 		/// The revision's message.
 		#[arg(short, long)]
 		message: Option<String>,
@@ -75,7 +79,7 @@ pub enum FolderCommand {
 		#[arg(
 			long,
 			value_name = "FOLDER",
-			conflicts_with_all = ["all", "message", "force", "secret", "ordinary", "leave_secrets", "unpin"]
+			conflicts_with_all = ["all", "alone", "message", "force", "secret", "ordinary", "leave_secrets", "unpin"]
 		)]
 		pin: Option<PathBuf>,
 		/// Takes away the pin of the Git repository in this folder, as a revision of its own:
@@ -83,7 +87,7 @@ pub enum FolderCommand {
 		#[arg(
 			long,
 			value_name = "FOLDER",
-			conflicts_with_all = ["all", "message", "force", "secret", "ordinary", "leave_secrets"]
+			conflicts_with_all = ["all", "alone", "message", "force", "secret", "ordinary", "leave_secrets"]
 		)]
 		unpin: Option<PathBuf>,
 	},
@@ -197,8 +201,9 @@ pub enum FolderCommand {
 	/// It writes the file at the path given, or what is in the folder, as it was at a
 	/// revision or as of a moment; without either, as the space has it, a file deleted
 	/// from the space too. A copy with edits not committed is moved beside it first, as
-	/// NAME.orig, so that its edits are kept. It records nothing: commit what it wrote once
-	/// you checked it.
+	/// NAME.orig, so that its edits are kept. A folder that you moved or renamed here goes
+	/// back too, with what is in it, if you name it as the space does. It records nothing:
+	/// commit what it wrote once you checked it.
 	Restore {
 		/// The file or folder, as the space named it then.
 		path: PathBuf,
@@ -833,6 +838,7 @@ fn commit_command<E: Environment>(
 ) -> Result<(), CliError> {
 	let FolderCommand::Commit {
 		paths,
+		alone,
 		message,
 		force,
 		secret,
@@ -853,6 +859,7 @@ fn commit_command<E: Environment>(
 		Ok(in_folder)
 	};
 	let paths_in_folder = in_folder(paths, environment)?;
+	let alone = in_folder(alone, environment)?;
 	let secret = in_folder(secret, environment)?;
 	let ordinary = in_folder(ordinary, environment)?;
 	let space = library.default_space();
@@ -861,6 +868,7 @@ fn commit_command<E: Environment>(
 	let read = |found: &[String]| git.describe(&root, found);
 	let mut commit = Commit::new(message.as_deref())
 		.with_paths(paths_in_folder)
+		.with_folders_alone(alone)
 		.with_repositories_read_by(&read)
 		.with_secret(secret)
 		.with_ordinary(ordinary);
@@ -2438,15 +2446,24 @@ fn written_output(
 			.iter()
 			.map(|(path, to)| json!({ "path": path, "to": to }))
 			.collect();
+		let moved: Vec<serde_json::Value> = written
+			.moved
+			.iter()
+			.map(|(from, to)| json!({ "from": from, "to": to }))
+			.collect();
 		return print_json(
 			&json!({
 				"written": written.written,
+				"moved": moved,
 				"skipped": skipped,
 				"sealed": written.sealed,
 				"aside": aside,
 			}),
 			output,
 		);
+	}
+	for (from, to) in &written.moved {
+		writeln!(output, "moved     {to}, back from {from}")?;
 	}
 	for path in &written.written {
 		match written.aside.iter().find(|(at, _)| at == path) {
