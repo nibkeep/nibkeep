@@ -18,6 +18,8 @@ mod killed;
 mod links;
 mod lost_phone;
 mod mailbox;
+// SIGTERM ends the service there, which Windows lacks.
+#[cfg(unix)]
 mod nas;
 mod planner;
 mod recovered;

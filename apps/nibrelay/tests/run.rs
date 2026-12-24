@@ -77,7 +77,6 @@ async fn home_relay(endpoint: &Endpoint) -> Result<(), String> {
 	}
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn it_forwards_with_a_certificate_from_files_and_ends_on_sigterm() {
 	let folder = folder("run-files");
@@ -177,7 +176,6 @@ async fn it_forwards_with_a_certificate_from_files_and_ends_on_sigterm() {
 	assert_eq!(rest, ["Stopped."]);
 }
 
-#[cfg(unix)]
 #[test]
 fn sigint_and_sighup_end_it_with_status_0() {
 	let folder = folder("run-signals");
@@ -199,7 +197,6 @@ fn sigint_and_sighup_end_it_with_status_0() {
 	}
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listed_relay_takes_its_settings_from_the_environment_and_names_whom_it_refused() {
 	let folder = folder("run-listed");

@@ -2,6 +2,8 @@
 
 mod mailboxes;
 mod moves;
+// Its tests end the program with signals, which Windows lacks.
+#[cfg(unix)]
 mod run;
 mod settings;
 
@@ -9,7 +11,7 @@ use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for what should come within moments.
@@ -117,6 +119,7 @@ impl Running {
 	}
 
 	/// The address after `label` in its line of the ports, as `HTTPS at 127.0.0.1:41234`.
+	#[cfg(unix)]
 	fn address(line: &str, label: &str) -> std::net::SocketAddr {
 		let after = line
 			.split(&format!("{label} at "))
@@ -140,6 +143,7 @@ impl Running {
 	/// status, and the lines that it wrote after those seen.
 	#[cfg(unix)]
 	fn end(mut self, name: &str) -> (Option<i32>, Vec<String>) {
+		use std::sync::mpsc::RecvTimeoutError;
 		let status = Command::new("kill")
 			.args(["-s", name, &self.child.id().to_string()])
 			.status()
