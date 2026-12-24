@@ -3,6 +3,7 @@
 //! into a private folder and read there with SQLite's defensive settings, and its sealed
 //! blobs (technical design: copies of a replica). Nothing of the copy is written to.
 
+use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -13,8 +14,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::StoreError;
-use crate::blobs::{blob_directory, place_in, replica_of_log};
+use crate::blobs::{HeldBlob, blob_directory, place_in};
 use crate::file::{APPLICATION_ID, change_id, database, hash, payload_from, statement_id};
+use crate::small::DATABASE;
 
 /// The tables that a log file has, which a copy's must have, as tables.
 const TABLES: &[&str] = &["changes", "change_keys", "wrapped_keys", "blob_keys"];
@@ -32,14 +34,63 @@ pub enum CopiedItem {
 	RecordKey(StatementId, WrappedKey),
 	/// A wrapped key of a blob, by the blob's sealed hash.
 	BlobKey(Hash, WrappedBlobKey),
-	/// A sealed blob, by its sealed hash, in the copy's file, which is read and never
-	/// written.
-	Blob(Hash, PathBuf),
+	/// A sealed blob that the copy keeps a key for, and may hold ([`CopiedBlobs::open`]), by
+	/// its sealed hash.
+	Blob(Hash),
+}
+
+/// The sealed blobs of a copy of a replica, which its spaces share. The large ones are read
+/// from its files, and the small ones from a private copy of its database, made once one is
+/// asked for that is in no file.
+pub struct CopiedBlobs {
+	/// The copy's folder.
+	replica: PathBuf,
+	/// A folder of the caller's own, for the private copy.
+	private: PathBuf,
+	/// The private copy, once it was made: `None` if the copy has no such database, or one
+	/// that does not read.
+	small: OnceCell<Option<Connection>>,
+}
+
+impl CopiedBlobs {
+	/// Those of the copy in the folder `replica`. `private` is a folder of the caller's own,
+	/// for a private copy of the small ones, which the caller deletes after this is dropped.
+	#[must_use]
+	pub const fn of(replica: PathBuf, private: PathBuf) -> Self {
+		Self {
+			replica,
+			private,
+			small: OnceCell::new(),
+		}
+	}
+
+	/// Opens a sealed blob of the copy, if it holds it. Its bytes are as untrusted as the rest
+	/// of the copy, until they are checked against its sealed hash.
+	#[must_use]
+	pub fn open(&self, sealed: &Hash) -> Option<HeldBlob> {
+		if let Ok(file) = fs::File::open(place_in(&blob_directory(&self.replica), sealed)) {
+			return Some(HeldBlob::file(file));
+		}
+		let small = self.small.get_or_init(|| {
+			let database = self.replica.join(DATABASE);
+			if !database.is_file() {
+				return None;
+			}
+			let copied = snapshot(&database, &self.private).ok()?;
+			open_untrusted(&copied, &["blobs"]).ok()
+		});
+		small
+			.as_ref()?
+			.prepare_cached("SELECT bytes FROM blobs WHERE sealed = ?1")
+			.and_then(|mut find| find.query_row([sealed.to_multihash()], |row| row.get(0)))
+			.ok()
+			.map(HeldBlob::small)
+	}
 }
 
 /// Reads what a copy of a replica holds in one space, whose log file is `log`, item by item:
 /// the changes in the order the copy got them, which builds before what builds on it, then
-/// the keys of statements and blobs, then the sealed blobs. The log file and its write-ahead
+/// the keys of statements and blobs, then which sealed blobs it has keys for. The log file and its write-ahead
 /// log are copied together into `private`, a folder of the caller's own, again if they
 /// changed meanwhile, and read there, never trusting their schema. Neither the change's tags,
 /// which only the copy's keys check, nor anything else is trusted: `take` checks each item,
@@ -55,14 +106,13 @@ pub fn take_copied_log<E: From<StoreError>>(
 	take: &mut dyn FnMut(CopiedItem) -> Result<(), E>,
 ) -> Result<(), E> {
 	let copied = snapshot(log, private)?;
-	let connection = open_untrusted(&copied)?;
-	read_items(&connection, log, take)
+	let connection = open_untrusted(&copied, TABLES)?;
+	read_items(&connection, take)
 }
 
 /// Reads the items of a copy's log, opened as [`open_untrusted`] opens it.
 fn read_items<E: From<StoreError>>(
 	connection: &Connection,
-	log: &Path,
 	take: &mut dyn FnMut(CopiedItem) -> Result<(), E>,
 ) -> Result<(), E> {
 	let mut changes = connection
@@ -124,21 +174,15 @@ fn read_items<E: From<StoreError>>(
 		}
 	}
 	drop(rows);
-	// The copy's sealed blobs of the space: those it keeps keys for, in its replica's blob
-	// directory.
-	let directory = blob_directory(replica_of_log(log));
+	// The copy's sealed blobs of the space: those it keeps keys for.
 	let mut keyed = connection
 		.prepare("SELECT DISTINCT sealed FROM blob_keys ORDER BY sealed")
 		.map_err(database)?;
 	let mut rows = keyed.query([]).map_err(database)?;
 	while let Some(row) = rows.next().map_err(database)? {
 		let sealed: Vec<u8> = row.get(0).map_err(database)?;
-		let Ok(sealed) = hash(&sealed) else {
-			continue;
-		};
-		let path = place_in(&directory, &sealed);
-		if path.is_file() {
-			take(CopiedItem::Blob(sealed, path))?;
+		if let Ok(sealed) = hash(&sealed) {
+			take(CopiedItem::Blob(sealed))?;
 		}
 	}
 	Ok(())
@@ -150,24 +194,24 @@ fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
 	Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// Copies a log file with its write-ahead log into `private`, again while either changes
-/// meanwhile, a few times at most: a program that syncs the copy's folder may be writing
-/// them. Returns the private copy of the log file.
-fn snapshot(log: &Path, private: &Path) -> Result<PathBuf, StoreError> {
-	let wal = with_suffix(log, "-wal");
-	let copied = private.join("log.sqlite");
+/// Copies a database, a copy's log file or that of its small blobs, with its write-ahead log
+/// into `private`, again while either changes meanwhile, a few times at most: a program that
+/// syncs the copy's folder may be writing them. Returns the private copy.
+fn snapshot(file: &Path, private: &Path) -> Result<PathBuf, StoreError> {
+	let wal = with_suffix(file, "-wal");
+	let copied = private.join("copied.sqlite");
 	let copied_wal = with_suffix(&copied, "-wal");
 	fs::create_dir_all(private)?;
 	for _ in 0..TRIES {
-		let before = (stamp(log), stamp(&wal));
+		let before = (stamp(file), stamp(&wal));
 		for stale in [&copied, &copied_wal, &with_suffix(&copied, "-shm")] {
 			let _ = fs::remove_file(stale);
 		}
-		fs::copy(log, &copied)?;
+		fs::copy(file, &copied)?;
 		if wal.exists() {
 			fs::copy(&wal, &copied_wal)?;
 		}
-		if (stamp(log), stamp(&wal)) == before {
+		if (stamp(file), stamp(&wal)) == before {
 			break;
 		}
 	}
@@ -183,8 +227,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Opens a database that another computer may have written, so that nothing in it runs:
 /// SQLite's defensive mode, no triggers or views, a schema it does not trust, and a check
-/// of its integrity and of its tables before anything is read.
-fn open_untrusted(path: &Path) -> Result<Connection, StoreError> {
+/// of its integrity and of its `tables` before anything is read.
+fn open_untrusted(path: &Path, tables: &[&str]) -> Result<Connection, StoreError> {
 	let connection = Connection::open_with_flags(
 		path,
 		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -204,7 +248,7 @@ fn open_untrusted(path: &Path) -> Result<Connection, StoreError> {
 		.map_err(database)?;
 	if application_id != APPLICATION_ID {
 		return Err(StoreError::Damaged(
-			"the copy's log file is not a log file".to_owned(),
+			"the copy's file is no file of a replica".to_owned(),
 		));
 	}
 	let check: String = connection
@@ -212,10 +256,10 @@ fn open_untrusted(path: &Path) -> Result<Connection, StoreError> {
 		.map_err(database)?;
 	if check != "ok" {
 		return Err(StoreError::Damaged(format!(
-			"the copy's log file is damaged: {check}"
+			"the copy's file is damaged: {check}"
 		)));
 	}
-	for table in TABLES {
+	for table in tables {
 		let kind: Option<String> = connection
 			.query_row(
 				"SELECT type FROM sqlite_schema WHERE name = ?1",
@@ -225,12 +269,11 @@ fn open_untrusted(path: &Path) -> Result<Connection, StoreError> {
 			.ok();
 		if kind.as_deref() != Some("table") {
 			return Err(StoreError::Damaged(format!(
-				"the copy's log file has no table {table}"
+				"the copy's file has no table {table}"
 			)));
 		}
 	}
-	// A log file has tables and indexes only: a trigger or a view would run when the file
-	// is used.
+	// Such a file has tables and indexes only: a trigger or a view would run when it is used.
 	let others: i64 = connection
 		.query_row(
 			"SELECT count(*) FROM sqlite_schema WHERE type NOT IN ('table', 'index')",
@@ -240,7 +283,7 @@ fn open_untrusted(path: &Path) -> Result<Connection, StoreError> {
 		.map_err(database)?;
 	if others > 0 {
 		return Err(StoreError::Damaged(
-			"the copy's log file has triggers or views, which no log file has".to_owned(),
+			"the copy's file has triggers or views, which no file of a replica has".to_owned(),
 		));
 	}
 	Ok(connection)

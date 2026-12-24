@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_store::{PlaceCheck, SealedCheck, blobs_starting_with, hash_file};
+use nibkeep_store::{PlaceCheck, ReplicaBlobs, SealedCheck, hash_file};
 
 use super::Library;
 use crate::{NodeError, Records};
@@ -262,8 +262,8 @@ impl PlainState {
 /// The sealed blobs of a replica's blob directory in the order of their sealed hashes, read
 /// a directory at a time; a directory that cannot be read is passed over, and read again in
 /// the next round.
-struct SealedWalk<'a> {
-	replica: &'a Path,
+struct SealedWalk {
+	blobs: ReplicaBlobs,
 	/// A hash of the algorithm that names the blobs, for its directory.
 	like: Hash,
 	/// The blobs read from the current directory and not yet taken.
@@ -274,10 +274,10 @@ struct SealedWalk<'a> {
 	after: Option<Hash>,
 }
 
-impl<'a> SealedWalk<'a> {
-	fn new(replica: &'a Path, after: Option<Hash>) -> Self {
+impl SealedWalk {
+	fn new(replica: &Path, after: Option<Hash>) -> Self {
 		Self {
-			replica,
+			blobs: ReplicaBlobs::of(replica),
 			like: Hash::of(b""),
 			pending: VecDeque::new(),
 			next: Some(after.map_or(0, |after| after.digest()[0])),
@@ -294,7 +294,8 @@ impl<'a> SealedWalk<'a> {
 			let byte = self.next?;
 			self.next = byte.checked_add(1);
 			let after = self.after;
-			self.pending = blobs_starting_with(self.replica, &self.like, byte)
+			self.pending = (self.blobs)
+				.starting_with(&self.like, byte)
 				.unwrap_or_default()
 				.into_iter()
 				.filter(|(sealed, _)| after.is_none_or(|after| *sealed > after))
@@ -614,6 +615,8 @@ impl Library {
 		let stored = &self.space(first)?.stored;
 		match stored.check_sealed_blob(sealed, stop) {
 			Ok(SealedCheck::Intact(_)) => {
+				// One that cannot be moved now is read where it is.
+				let _ = stored.move_blob_to_row(sealed);
 				for space in keyed {
 					found.entry(space).or_default().intact.push((*sealed, now));
 				}
@@ -695,6 +698,8 @@ impl Library {
 	fn new_round(&self, now: u64) -> Result<Round, NodeError> {
 		let mut blobs = 0_u64;
 		let mut walk = SealedWalk::new(self.directory(), None);
+		// Those not settled now are settled as the next round begins.
+		let _ = walk.blobs.settle_unnamed(now);
 		while let Some((_, size)) = walk.next() {
 			blobs = blobs.saturating_add(size);
 		}

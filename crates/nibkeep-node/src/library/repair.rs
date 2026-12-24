@@ -1,13 +1,16 @@
 //! Repairing a space's log file or state file that a check, or a read, found damaged: a
 //! damaged log file is taken in again from what still reads of it, and a sync brings back
-//! what was lost; a damaged state file is made anew from the log file
+//! what was lost; a damaged state file is made anew from the log file. The database of small
+//! blobs that the spaces share is written anew with those that still read
 //! ([technical design: checking and repair]).
 //!
 //! [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 
 use nibkeep_base::SpaceId;
 use nibkeep_log::SpaceKeys;
-use nibkeep_store::{Damage, Repaired, StoredLog, found_damaged, log_path};
+use nibkeep_store::{
+	Damage, Repaired, RepairedBlobs, ReplicaBlobs, StoredLog, found_damaged, log_path,
+};
 
 use super::{Library, Space, repair_log};
 use crate::NodeError;
@@ -73,6 +76,28 @@ impl Library {
 			.into_iter()
 			.map(|(space, damage)| (space, self.repair_space(space, damage)))
 			.collect()
+	}
+
+	/// Whether this program or another found the database of the replica's small blobs
+	/// damaged, by checks or reads, and none repaired it yet.
+	#[must_use]
+	pub fn small_blobs_damaged(&self) -> bool {
+		ReplicaBlobs::of(&self.directory).found_damaged()
+	}
+
+	/// Writes the database of the replica's small blobs anew, with those that still read
+	/// ([`ReplicaBlobs::repair`]). What it lost, other replicas give again when the replica
+	/// syncs.
+	///
+	/// # Errors
+	///
+	/// Returns [`nibkeep_store::StoreError::InUse`] if another program has the database open,
+	/// and an error if the new one cannot be written, which leaves the old one as it was.
+	pub fn repair_small_blobs(&self) -> Result<RepairedBlobs, NodeError> {
+		for open in self.spaces.values() {
+			open.stored.close_small_blobs();
+		}
+		Ok(ReplicaBlobs::of(&self.directory).repair()?)
 	}
 
 	/// Opens a space again that a repair closed, with the keys it had, and keeping what

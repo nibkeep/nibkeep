@@ -644,7 +644,8 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 	let folder =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "moving files, the file");
 	let path = folder.join("manual.txt");
-	std::fs::write(&path, "Bleed the radiators in October.\n").expect("writes");
+	// Large enough for a file of its own in the store.
+	std::fs::write(&path, nibkeep_testkit::noise("a manual", 80_000)).expect("writes");
 	let added = laptop
 		.add_file(personal, &path, now() + 2_000, &mut rng)
 		.expect("adds");
@@ -731,7 +732,7 @@ fn content_added_to_two_spaces_is_stored_once() {
 	let household = laptop
 		.create_space("Household", now() + 1_000, &mut rng)
 		.expect("makes the space");
-	let photo = vec![7_u8; 100_000];
+	let photo = nibkeep_testkit::noise("a photo", 100_000);
 	let content = laptop
 		.import_blob(personal, photo.as_slice(), now() + 2_000, &mut rng)
 		.expect("imports");
@@ -781,7 +782,7 @@ fn a_copy_that_two_spaces_share_reaches_another_replica_once() {
 	let household = laptop
 		.create_space("Household", now() + 100_000, &mut rng)
 		.expect("makes the space");
-	let photo = vec![9_u8; 200_000];
+	let photo = nibkeep_testkit::noise("a photo", 200_000);
 	let personal = laptop.personal_space();
 	let content = laptop
 		.import_blob(personal, photo.as_slice(), now() + 101_000, &mut rng)

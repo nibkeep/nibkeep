@@ -18,7 +18,7 @@ use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
-use nibkeep_store::EncryptedDatabase;
+use nibkeep_store::{EncryptedDatabase, RepairedBlobs};
 use nibkeep_sync::{Reason, SyncError};
 use rusqlite::{OptionalExtension, params};
 
@@ -1440,6 +1440,10 @@ pub enum Held {
 		/// What the repair made good, or why it failed.
 		repaired: Result<Repair, NodeError>,
 	},
+	/// It repaired the database of small blobs, or tried to
+	/// ([`Library::repair_small_blobs`]): while another program has it open it waits, which is
+	/// told once.
+	RepairedSmallBlobs(Result<RepairedBlobs, NodeError>),
 	/// Something failed that passes, as when the process had no more files to open: the
 	/// holder refuses what it cannot do meanwhile, and goes on. The same failure is told
 	/// once, until the holder does all it does again. A pass that could sync with none of
@@ -1997,8 +2001,9 @@ struct State {
 	backups_present: BTreeSet<EntityId>,
 	/// When to try again to repair the spaces found damaged that another program had open.
 	repair_at: Instant,
-	/// The spaces whose repair waits for another program, which the program was told of.
-	repair_waits: BTreeSet<SpaceId>,
+	/// The spaces whose repair waits for another program, which the program was told of, and
+	/// `None` for the database of small blobs.
+	repair_waits: BTreeSet<Option<SpaceId>>,
 	/// Who may call the endpoint to sync, as the library last said.
 	callers: Callers,
 	/// How many syncs that other replicas started it answers, in all and by endpoint.
@@ -2146,44 +2151,55 @@ impl State {
 		}
 	}
 
-	/// Whether a repair is due: a check or a read, in this program or another, found a space
-	/// damaged, and the last try to repair it, if any, waited out its time. One that is due runs once the
-	/// holder is idle, and nothing new starts meanwhile.
+	/// Whether a repair is due: a check or a read, in this program or another, found a space or
+	/// the database of small blobs damaged, and the last try to repair it, if any, waited out its
+	/// time. One that is due runs once the holder is idle, and nothing new starts meanwhile.
 	fn repairing(
 		&mut self,
 		holding: &Holding<'_>,
 		told: &mut dyn FnMut(Held),
 	) -> Result<bool, NodeError> {
-		let due = Instant::now() >= self.repair_at && !self.watch.damage_found().is_empty();
+		let due = Instant::now() >= self.repair_at
+			&& (self.watch.small_blobs_damaged() || !self.watch.damage_found().is_empty());
 		if due && self.idle() {
 			self.repair(holding, told)?;
 		}
 		Ok(due)
 	}
 
-	/// Repairs the spaces found damaged, tells what each repair did, and asks for a sync
-	/// with every replica found after any that succeeded, which brings back what it lost.
-	/// Those that another program has open, or that failed, are tried again after a wait.
+	/// Repairs the spaces found damaged, and the database of small blobs, tells what each repair
+	/// did, and asks for a sync with every replica found after any that succeeded, which brings
+	/// back what it lost. What another program has open, or a repair that failed, is tried again
+	/// after a wait.
 	fn repair(
 		&mut self,
 		holding: &Holding<'_>,
 		told: &mut dyn FnMut(Held),
 	) -> Result<(), NodeError> {
+		let blobs = (self.watch.small_blobs_damaged()).then(|| self.watch.repair_small_blobs());
 		let repairs = self.watch.repair_found();
 		self.repair_at = Instant::now() + holding.check.wait;
-		if repairs.iter().any(|(_, repaired)| repaired.is_ok()) {
+		if repairs.iter().any(|(_, repaired)| repaired.is_ok())
+			|| blobs.as_ref().is_some_and(Result::is_ok)
+		{
 			self.records.ask(None, (holding.now)())?;
 		}
-		for (space, repaired) in repairs {
-			// A repair that waits for another program is told once, not at each try.
-			let waits = repaired.as_ref().is_err_and(NodeError::in_use);
-			let new = if waits {
-				self.repair_waits.insert(space)
+		// A repair that waits for another program is told once, not at each try.
+		let mut is_new = |of: Option<SpaceId>, waits: bool| {
+			if waits {
+				self.repair_waits.insert(of)
 			} else {
-				self.repair_waits.remove(&space);
+				self.repair_waits.remove(&of);
 				true
-			};
-			if new {
+			}
+		};
+		if let Some(repaired) = blobs
+			&& is_new(None, repaired.as_ref().is_err_and(NodeError::in_use))
+		{
+			told(Held::RepairedSmallBlobs(repaired));
+		}
+		for (space, repaired) in repairs {
+			if is_new(Some(space), repaired.as_ref().is_err_and(NodeError::in_use)) {
 				told(Held::Repaired { space, repaired });
 			}
 		}

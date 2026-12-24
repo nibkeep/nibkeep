@@ -47,7 +47,7 @@ The initiator then sends, for each blob taken, in the order of the offers, `[3, 
 
 A replica that receives a blob whole, from offset 0 or after a part it held, keeps it only if the bytes have its sealed hash. It then puts it in place as a blob that a sync brought, and records it as checked ([Sync](sync.md#3-syncing)).
 
-A replica writes the bytes of a blob that it receives from offset 0, or after a part it holds, to the part's file as they come ([Storage](storage.md#3-blobs)). If the transfer stops before the blob is whole, the part stays, and the next read or offer of that blob goes on from its end, from any replica that holds the blob. A blob that turns out not to have its sealed hash once whole is dropped, part included, and comes again from offset 0. So a replica that sends wrong bytes wastes the transfer, but no wrong blob is kept.
+A replica writes the bytes of a blob that it receives from offset 0, or after a part it holds, to the part's file as they come ([Storage](storage.md#3-blobs)), but may hold a blob of up to 64 KiB that comes from offset 0 in memory, without a part. If the transfer stops before the blob is whole, the part stays, and the next read or offer of that blob goes on from its end, from any replica that holds the blob. A blob that turns out not to have its sealed hash once whole is dropped, part included, and comes again from offset 0. So a replica that sends wrong bytes wastes the transfer, but no wrong blob is kept.
 
 A part is dropped when the replica holds the blob, when no space of the replica holds a wrapped key for it, and when nothing was written to it for 7 days.
 

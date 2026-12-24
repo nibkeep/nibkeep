@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use getrandom::SysRng;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
-use nibkeep_crypto::{BlobReader, Key, SigningKey, seal_blob};
+use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_compressed_blob};
 use nibkeep_log::{
 	ChangeId, History, Kept, Kind, Log, LogError, Parcel, Payload, Received, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -19,11 +19,12 @@ use nibkeep_log::{
 use nibkeep_model::{FieldName, Operation, Value, fields};
 use nibkeep_time::Clock;
 
-use crate::blobs::{BlobFiles, sync_directory};
+use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
 use crate::damage::{self, Damage};
 use crate::file::{KeptRow, LogFile, PlaceCheck, Salvage, StoredPage, StoredPageId, Writes};
 use crate::index::{self, Fields, Postings};
 use crate::lock::SpaceLock;
+use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError};
 
@@ -43,6 +44,9 @@ const STATE_CONTEXT: &str = "nibkeep 2026-10 state file";
 const BURST_GAP: Duration = Duration::from_millis(100);
 const PENDING_CHANGES: usize = 1_000;
 const PENDING_FOR: Duration = Duration::from_secs(1);
+
+/// How many bytes of small blobs are held in memory before they are saved.
+const MOST_GATHERED: usize = 8 << 20;
 
 /// The file in a space's folder that says that a program waits to make the state file anew
 /// alone, after a purge, until the other programs that have the space open close it
@@ -112,9 +116,7 @@ fn state_rng() -> UnwrapErr<SysRng> {
 /// The path of a space's log file in a replica's data directory.
 #[must_use]
 pub fn log_path(root: &Path, space: SpaceId) -> PathBuf {
-	root.join("spaces")
-		.join(space.to_string())
-		.join("log.sqlite")
+	root.join(SPACES).join(space.to_string()).join("log.sqlite")
 }
 
 /// A space's log, kept on disk: what changes the log is saved before the call returns,
@@ -122,7 +124,7 @@ pub fn log_path(root: &Path, space: SpaceId) -> PathBuf {
 /// replica's directory `blobs`, which its spaces share, and written through the directory
 /// `tmp` beside the log file.
 pub struct StoredLog {
-	blobs: BlobFiles,
+	blobs: Blobs,
 	/// The log, whose history is the log file, and whose state is kept in the state file
 	/// beside it.
 	log: Log<StateFile, LogFile>,
@@ -170,6 +172,8 @@ pub struct StoredLog {
 	seen: (i64, i64),
 	/// What the replica keeps apart of what purges destroy, if it waits before purging.
 	waiting: Waiting,
+	/// The small blobs sealed or received here that are not saved yet.
+	gathering: Gathering,
 	/// The lock on the space, held shared while the space is open here, and alone while
 	/// this stored log must run alone. It is the last field, so that it is released after
 	/// everything else is dropped, such as a damaged state file that is deleted then.
@@ -191,6 +195,17 @@ struct Waiting {
 	/// Whether a change that restores came to count since what this replica keeps apart was
 	/// last given back, so that [`StoredLog::take_back_kept`] has something to do.
 	restored: bool,
+}
+
+/// The small blobs that a stored log holds in memory, to save them together
+/// ([`StoredLog::gather_blobs`]).
+#[derive(Debug, Default)]
+struct Gathering {
+	/// Whether it goes on gathering, or saves each at once.
+	on: bool,
+	/// The keys of those sealed here, which are saved with them, each with when its blob was
+	/// sealed. The log has them already, and is given them again if it is built again.
+	keys: Vec<(Hash, WrappedBlobKey, u64)>,
 }
 
 /// Whether a stored log can be used.
@@ -351,7 +366,7 @@ impl StoredLog {
 			}
 		}
 		let file = LogFile::open(path, storage)?;
-		let blobs = BlobFiles::of_log(path, space);
+		let blobs = Blobs::of_log(path, space);
 		let secret_fields: BTreeSet<FieldName> = secret_fields.into_iter().collect();
 		let state_key = storage.derive(STATE_CONTEXT);
 		let state = open_state(&path.with_file_name("state.sqlite"), &state_key, alone)?;
@@ -399,6 +414,7 @@ impl StoredLog {
 			change_began: None,
 			ticks: Ticks::system(),
 			waiting: Waiting::default(),
+			gathering: Gathering::default(),
 		};
 		stored.note_index();
 		stored.recover_blobs(dropped)?;
@@ -1164,7 +1180,7 @@ impl StoredLog {
 		let purged: BTreeSet<Hash> = self.log.purged_blobs()?.into_iter().collect();
 		let mut inventory = BlobInventory::default();
 		let mut held = BTreeSet::new();
-		for file in self.blobs.files()? {
+		for file in self.blobs.all()? {
 			match file {
 				Ok(sealed) => match readable.get(&sealed) {
 					Some(content) => {
@@ -1935,6 +1951,8 @@ impl StoredLog {
 		if self.log.is_blob_purged(&sealed)? {
 			return Ok(false);
 		}
+		// Which takes the blob lock too.
+		self.save_gathered(keys)?;
 		// A copy that cannot be read whole, or does not hold the content, is not taken up.
 		let checked = self.blobs.open(&sealed).and_then(|file| {
 			BlobReader::new(key, *content, file)
@@ -2010,18 +2028,7 @@ impl StoredLog {
 	) -> Result<Hash, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
-		let (temporary, file) = self.blobs.temporary()?;
-		let imported = self.import_from(
-			&temporary,
-			file,
-			keys,
-			content,
-			elsewhere,
-			(wall_millis, rng),
-		);
-		// After a success the file is in place, or was not needed.
-		let _ = fs::remove_file(&temporary);
-		imported
+		self.import_from(keys, content, elsewhere, (wall_millis, rng))
 	}
 
 	/// Whether the replica holds a sealed copy of the content with the hash `content` that it
@@ -2063,7 +2070,7 @@ impl StoredLog {
 	/// # Errors
 	///
 	/// Returns an error if the replica holds no copy, or the copy is damaged.
-	pub fn open_blob(&self, content: &Hash) -> Result<BlobReader<File>, StoreError> {
+	pub fn open_blob(&self, content: &Hash) -> Result<BlobReader<HeldBlob>, StoreError> {
 		let copy = self.checked_last(content)?.ok_or(StoreError::MissingBlob)?;
 		BlobReader::new(copy.key, *content, self.blobs.open(copy.sealed)?).map_err(blob_error)
 	}
@@ -2247,18 +2254,17 @@ impl StoredLog {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the file cannot be opened.
-	pub fn open_sealed_blob(&self, sealed: &Hash) -> Result<Option<(u64, File)>, StoreError> {
+	/// Returns an error if the file or the database of small blobs cannot be opened.
+	pub fn open_sealed_blob(&self, sealed: &Hash) -> Result<Option<(u64, HeldBlob)>, StoreError> {
 		if self.log.wrapped_blob_keys_of(sealed).is_empty() {
 			return Ok(None);
 		}
-		let file = match self.blobs.open(sealed) {
-			Ok(file) => file,
+		let held = match self.blobs.open_saved(sealed) {
+			Ok(held) => held,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
 			Err(error) => return Err(error.into()),
 		};
-		let size = file.metadata()?.len();
-		Ok(Some((size, file)))
+		Ok(Some((held.size()?, held)))
 	}
 
 	/// Receives a sealed blob of `size` bytes from another replica, and keeps it if its
@@ -2274,20 +2280,17 @@ impl StoredLog {
 	/// is added.
 	pub fn receive_sealed_blob(
 		&mut self,
+		keys: &SpaceKeys,
 		sealed: Hash,
 		size: u64,
 		bytes: impl Read,
 	) -> Result<bool, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
-		if self.blobs.holds(&sealed) || self.log.is_blob_purged(&sealed)? {
+		if self.blobs.has(&sealed) || self.log.is_blob_purged(&sealed)? {
 			return Ok(false);
 		}
-		let (temporary, file) = self.blobs.temporary()?;
-		let received = self.receive_into(&temporary, file, &sealed, size, bytes);
-		// After a success the file is in place.
-		let _ = fs::remove_file(&temporary);
-		received
+		self.receive_into(keys, &sealed, size, bytes)
 	}
 
 	/// How many bytes of a sealed blob the replica holds as a part, which a transfer through
@@ -2311,9 +2314,10 @@ impl StoredLog {
 	/// that the replica holds, as they come, or from the start if `offset` is 0
 	/// ([storage: parts]). Once the blob is whole, keeps it as
 	/// [`StoredLog::receive_sealed_blob`] does, if its bytes have the sealed hash, and drops
-	/// the part either way. Writes nothing if the replica holds or purged the blob, if
-	/// another program writes its part, or if `offset` is neither 0 nor the part's length.
-	/// Returns whether the blob was kept.
+	/// the part either way. A small one that comes from its start is held in memory in place
+	/// of a part, and saved with others ([`StoredLog::gather_blobs`]). Writes nothing if the
+	/// replica holds or purged the blob, if another program writes its part, or if `offset` is
+	/// neither 0 nor the part's length. Returns whether the blob was kept.
 	///
 	/// [storage: parts]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#3-blobs
 	///
@@ -2323,6 +2327,7 @@ impl StoredLog {
 	/// part keeps what was written.
 	pub fn receive_sealed_blob_from(
 		&mut self,
+		keys: &SpaceKeys,
 		sealed: Hash,
 		(size, offset): (u64, u64),
 		bytes: impl Read,
@@ -2330,9 +2335,13 @@ impl StoredLog {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
 		let replica = self.blobs.replica().to_owned();
-		if self.blobs.holds(&sealed) || self.log.is_blob_purged(&sealed)? {
+		if self.blobs.has(&sealed) || self.log.is_blob_purged(&sealed)? {
 			crate::parts::drop_part(&replica, &sealed)?;
 			return Ok(false);
+		}
+		if offset == 0 && size <= crate::small::LARGEST as u64 {
+			crate::parts::drop_part(&replica, &sealed)?;
+			return self.receive_into(keys, &sealed, size, bytes);
 		}
 		let Some(part) = crate::parts::Part::open(&replica, &sealed)? else {
 			return Ok(false);
@@ -2362,7 +2371,7 @@ impl StoredLog {
 		stop: &dyn Fn() -> bool,
 	) -> Result<SealedCheck, StoreError> {
 		for _ in 0..2 {
-			match self.blobs.hash_file(sealed, stop) {
+			match self.blobs.hash_held(sealed, stop) {
 				Ok(None) => return Ok(SealedCheck::Stopped),
 				Ok(Some((found, size))) if found == *sealed => {
 					return Ok(SealedCheck::Intact(size));
@@ -2375,6 +2384,16 @@ impl StoredLog {
 			}
 		}
 		Ok(SealedCheck::Damaged)
+	}
+
+	/// Moves a small sealed blob that is in a file of its own, as earlier versions kept each,
+	/// into the database of small blobs, if it is intact.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the file cannot be read, or the database cannot be written.
+	pub fn move_blob_to_row(&self, sealed: &Hash) -> Result<(), StoreError> {
+		Ok(self.blobs.move_to_row(sealed)?)
 	}
 
 	/// Moves the replica's damaged copy of a sealed blob aside, out of the blob directory, so
@@ -2578,18 +2597,16 @@ impl StoredLog {
 		self.file().opened()
 	}
 
-	/// Writes a received sealed blob into a temporary file, and puts it in place if it has
-	/// its sealed hash.
+	/// Writes a received sealed blob, and puts it in place if it has its sealed hash.
 	fn receive_into(
-		&self,
-		temporary: &Path,
-		file: File,
+		&mut self,
+		keys: &SpaceKeys,
 		sealed: &Hash,
 		size: u64,
 		bytes: impl Read,
 	) -> Result<bool, StoreError> {
 		let mut hasher = nibkeep_base::Hasher::new();
-		let mut output = BufWriter::new(file);
+		let mut output = self.blobs.writing();
 		let mut buffer = vec![0; 64 * 1024];
 		let mut bytes = bytes.take(size);
 		let mut written = 0_u64;
@@ -2605,12 +2622,20 @@ impl StoredLog {
 		if written != size || hasher.finalize() != *sealed {
 			return Ok(false);
 		}
-		output
-			.into_inner()
-			.map_err(io::IntoInnerError::into_error)?
-			.sync_all()?;
-		let staged = self.blobs.stage(temporary, sealed)?;
-		self.blobs.place(&staged, sealed)?;
+		match output.end()? {
+			Written::File(file) => {
+				let staged = self.blobs.stage(file.path(), sealed)?;
+				self.blobs.place(&staged, sealed)?;
+			}
+			Written::Small(bytes) => {
+				self.blobs.gather(SmallBlob {
+					sealed: *sealed,
+					bytes,
+					unnamed: None,
+				});
+				self.save_if_due(keys)?;
+			}
+		}
 		Ok(true)
 	}
 
@@ -2670,7 +2695,8 @@ impl StoredLog {
 	) -> Result<(), StoreError> {
 		// Under the blob lock, so that another space that purges the blob either sees this
 		// key, or deletes the file before it, which the sealed blob that comes after the key
-		// then brings back.
+		// then brings back. What is gathered is saved first, which takes that lock too.
+		self.save_gathered(keys)?;
 		let _lock = self.blobs.lock()?;
 		self.apart(keys, |stored| {
 			let before = stored.log.wrapped_blob_keys_of(&sealed).to_vec();
@@ -2721,12 +2747,10 @@ impl StoredLog {
 		})
 	}
 
-	/// Seals content into a temporary file, and puts it in place unless the space holds the
-	/// content already, or takes up a copy that another of the replica's spaces holds.
+	/// Seals content, and puts it in place unless the space holds the content already, or takes
+	/// up a copy that another of the replica's spaces holds.
 	fn import_from(
 		&mut self,
-		temporary: &Path,
-		file: File,
 		keys: &SpaceKeys,
 		(content, secret): (impl Read, bool),
 		elsewhere: &dyn Fn(&Hash) -> Vec<(Hash, Key)>,
@@ -2735,8 +2759,13 @@ impl StoredLog {
 		// A new key for every sealing: a key that another replica sent may not belong to the
 		// content it claims.
 		let key = Key::generate(rng);
-		let mut output = BufWriter::new(file);
-		let sealed = seal_blob(&key, content, &mut output, rng)?;
+		let mut output = self.blobs.writing();
+		// How well a secret content shrinks would tell something of it.
+		let sealed = if secret {
+			seal_blob(&key, content, &mut output, rng)?
+		} else {
+			seal_compressed_blob(&key, BlobBlocks::Contents, content, &mut output, rng)?
+		};
 		if self.held_as(&sealed.content, secret) {
 			return Ok(sealed.content);
 		}
@@ -2753,13 +2782,13 @@ impl StoredLog {
 				return Ok(sealed.content);
 			}
 		}
-		output
-			.into_inner()
-			.map_err(io::IntoInnerError::into_error)?
-			.sync_all()?;
-		// Named after its sealed hash, the file is put in place when the space is opened
-		// again if a crash comes after its key is saved.
-		let staged = self.blobs.stage(temporary, &sealed.sealed)?;
+		let written = output.end()?;
+		let staged = match &written {
+			// Named after its sealed hash, the file is put in place when the space is opened
+			// again if a crash comes after its key is saved.
+			Written::File(file) => Some(self.blobs.stage(file.path(), &sealed.sealed)?),
+			Written::Small(_) => None,
+		};
 		let added = if secret {
 			self.log
 				.add_secret_blob_key(sealed.content, sealed.sealed, key, keys, rng)
@@ -2768,20 +2797,113 @@ impl StoredLog {
 				.add_blob_key(sealed.content, sealed.sealed, key, keys, rng)
 		};
 		if let Err(error) = logged(&mut self.log, added) {
-			let _ = fs::remove_file(&staged);
+			if let Some(staged) = &staged {
+				let _ = fs::remove_file(staged);
+			}
 			return Err(error);
+		}
+		if let Written::Small(bytes) = written {
+			let wrapped = self.log.wrapped_blob_keys_of(&sealed.sealed).iter();
+			(self.gathering.keys)
+				.extend(wrapped.map(|key| (sealed.sealed, key.clone(), wall_millis)));
+			self.blobs.gather(SmallBlob {
+				sealed: sealed.sealed,
+				bytes,
+				unnamed: Some(wall_millis),
+			});
+			self.save_if_due(keys)?;
+			return Ok(sealed.content);
 		}
 		let writes = Writes {
 			blob_keys: self.blob_key_sets([sealed.sealed]),
 			verified: vec![(sealed.sealed, wall_millis)],
 			..Writes::default()
 		};
-		if let Err(error) = self.save(&writes, false, keys) {
-			let _ = fs::remove_file(&staged);
-			return Err(error);
+		let saved = self.save(&writes, false, keys);
+		if let Some(staged) = &staged {
+			if let Err(error) = saved {
+				let _ = fs::remove_file(staged);
+				return Err(error);
+			}
+			self.blobs.place(staged, &sealed.sealed)?;
 		}
-		self.blobs.place(&staged, &sealed.sealed)?;
 		Ok(sealed.content)
+	}
+
+	/// Closes the database of small blobs that the replica's spaces share, until this space
+	/// needs it again, so that a repair can replace it ([`crate::ReplicaBlobs::repair`]).
+	pub fn close_small_blobs(&self) {
+		self.blobs.close_small();
+	}
+
+	/// Holds in memory the small blobs that are sealed and received from now on, a few
+	/// mebibytes at most, to save them together, as each save waits for the disk: until
+	/// [`StoredLog::save_blobs`], or the next change, which may name them. What the space holds
+	/// in memory alone it gives to no other replica, and loses if the program ends.
+	pub const fn gather_blobs(&mut self) {
+		self.gathering.on = true;
+	}
+
+	/// Saves the small blobs that are held in memory, and holds no more
+	/// ([`StoredLog::gather_blobs`]).
+	///
+	/// # Errors
+	///
+	/// Returns an error if saving fails, in which case none of them is added.
+	pub fn save_blobs(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		self.gathering.on = false;
+		self.save_gathered(keys)
+	}
+
+	/// Saves the blobs that are held in memory, unless more are to be saved with them.
+	fn save_if_due(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		if self.gathering.on && self.blobs.gathered_bytes() < MOST_GATHERED {
+			return Ok(());
+		}
+		self.save_gathered(keys)
+	}
+
+	/// Saves the blobs that are held in memory, and then the keys of those sealed here, under
+	/// the blob lock, so that a crash between the two leaves blobs noted as without a key.
+	fn save_gathered(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		if !self.blobs.gathers_any() {
+			return Ok(());
+		}
+		let lock = self.blobs.lock()?;
+		// Taken first: if saving fails, the log is built again without them.
+		let own = std::mem::take(&mut self.gathering.keys);
+		if let Err(error) = self.blobs.save_gathered(&lock) {
+			if !own.is_empty() {
+				self.reload(keys);
+			}
+			return Err(error.into());
+		}
+		if own.is_empty() {
+			return Ok(());
+		}
+		let sealed: BTreeSet<Hash> = own.iter().map(|(sealed, ..)| *sealed).collect();
+		let reloads = self.reloads;
+		self.apart(keys, |stored| {
+			if stored.reloads > reloads {
+				stored.give_keys(&own, keys);
+			}
+			let writes = Writes {
+				blob_keys: stored.blob_key_sets(sealed.iter().copied()),
+				verified: own.iter().map(|(sealed, _, at)| (*sealed, *at)).collect(),
+				..Writes::default()
+			};
+			stored.save(&writes, false, keys)
+		})?;
+		self.blobs.note_named(sealed);
+		Ok(())
+	}
+
+	/// Gives the log the keys of blobs that are held in memory again, once it was built again
+	/// from the files, which do not have them.
+	fn give_keys(&mut self, own: &[(Hash, WrappedBlobKey, u64)], keys: &SpaceKeys) {
+		for (sealed, wrapped, _) in own {
+			let _ = self.log.receive_blob_key(*sealed, wrapped.clone(), keys);
+		}
 	}
 
 	/// The sealed copy of some content that the replica found intact most recently, or else
@@ -2805,7 +2927,7 @@ impl StoredLog {
 	fn held<'a>(&'a self, content: &Hash) -> impl Iterator<Item = (&'a Hash, &'a Key)> {
 		self.log
 			.blob_keys(content)
-			.filter(|(sealed, _)| self.blobs.holds(sealed))
+			.filter(|(sealed, _)| self.blobs.has(sealed))
 	}
 
 	/// Deletes the files of purged blobs that no other space of the replica keeps a key for,
@@ -2987,6 +3109,8 @@ impl StoredLog {
 	///
 	/// [technical design: several programs on one replica]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#78-several-programs-on-one-replica
 	fn begin_writing(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		// What is written may name them.
+		self.save_gathered(keys)?;
 		for _ in 0..CATCH_UP_TRIES {
 			let began = self.postings().in_transaction() && self.file_mut().begin_now()?;
 			if !began {
@@ -3507,6 +3631,9 @@ impl StoredLog {
 				if self.standing == Standing::Behind {
 					self.standing = Standing::Usable;
 				}
+				let own = std::mem::take(&mut self.gathering.keys);
+				self.give_keys(&own, &keys);
+				self.gathering.keys = own;
 				// The state file is in step with the log file now: a mark that waits for it to
 				// be made anew goes, once no other program has the space open.
 				if self.remake.exists() && self.lock.alone() {

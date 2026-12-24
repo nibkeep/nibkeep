@@ -68,7 +68,9 @@ fn fetching_a_file_that_is_here_writes_it_and_one_that_no_device_holds_is_not_he
 	let library = made("fetches alone");
 	let files = folder("fetches alone, its files");
 	std::fs::write(files.join("notes.txt"), "Plant the tulips.").expect("writes");
-	std::fs::write(files.join("draft.txt"), "Dear Sam,").expect("writes");
+	// Large enough for a file of its own in the store.
+	let long = nibkeep_testkit::noise("draft", 80_000);
+	std::fs::write(files.join("draft.txt"), long).expect("writes");
 	let notes = add(&files, "notes.txt");
 	let draft = add(&files, "draft.txt");
 	let views = folder("fetches alone, opened");
@@ -282,7 +284,7 @@ fn fetching_a_file_that_is_not_here_brings_it_from_the_device_that_holds_it() {
 	// The NAS adds files after the laptop joined, which the laptop then keeps none of.
 	let files = root.join("to add");
 	std::fs::create_dir_all(&files).expect("makes");
-	let will = vec![7; 200_000];
+	let will = nibkeep_testkit::noise("will", 200_000);
 	let ids = add_to(
 		&nas,
 		&files,

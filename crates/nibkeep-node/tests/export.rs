@@ -742,9 +742,7 @@ fn a_file_that_cannot_be_read_is_listed_as_missing() {
 	library
 		.define_type(personal, &note, now(), &mut rng)
 		.expect("defines");
-	let content: Vec<u8> = (0..100_000_u32)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect();
+	let content = nibkeep_testkit::noise("a scan", 100_000);
 	let hash = library
 		.import_blob(personal, content.as_slice(), now(), &mut rng)
 		.expect("imports");

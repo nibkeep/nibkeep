@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::common::{library, now};
 use nibkeep_base::Hash;
 use nibkeep_node::{Library, Problem, Unlocker};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, noise};
 
 /// The files under a directory, recursively.
 fn files(directory: &Path) -> Vec<PathBuf> {
@@ -51,9 +51,7 @@ fn a_damaged_blob_is_reported() {
 	let mut rng = TestRng::new("damaged blob");
 	let (directory, mut library) = library("damaged blob", &mut rng);
 	let personal = library.personal_space();
-	let content: Vec<u8> = (0..200_000_u32)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect();
+	let content = noise("a scan", 200_000);
 	let hash = library
 		.import_blob(personal, content.as_slice(), now(), &mut rng)
 		.expect("imports");
@@ -86,10 +84,20 @@ fn files_that_cannot_be_read_are_reported_and_the_rest_checked() {
 	let (directory, mut library) = library("unreadable", &mut rng);
 	let personal = library.personal_space();
 	let first = library
-		.import_blob(personal, b"a first scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a first scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let second = library
-		.import_blob(personal, b"a second scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a second scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let sealed = files(&nibkeep_store::blob_directory(&common::replica_folder(
 		&directory,
@@ -119,7 +127,12 @@ fn a_sealed_file_without_a_key_is_reported() {
 	let (directory, mut library) = library("keyless", &mut rng);
 	let personal = library.personal_space();
 	library
-		.import_blob(personal, b"a scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let sealed = files(&nibkeep_store::blob_directory(&common::replica_folder(
 		&directory,

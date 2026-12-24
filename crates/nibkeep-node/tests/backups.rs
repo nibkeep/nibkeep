@@ -93,9 +93,12 @@ fn holds(bytes: &[u8], part: &[u8]) -> bool {
 	bytes.windows(part.len()).any(|window| window == part)
 }
 
-/// A file's bytes that are easy to find: a phrase repeated.
+/// A file's bytes that are easy to find: a phrase, and then bytes that no compression makes
+/// shorter.
 fn findable(phrase: &str, len: usize) -> Vec<u8> {
-	phrase.bytes().cycle().take(len).collect()
+	let mut bytes = nibkeep_testkit::noise(phrase, len);
+	bytes[..phrase.len()].copy_from_slice(phrase.as_bytes());
+	bytes
 }
 
 #[test]

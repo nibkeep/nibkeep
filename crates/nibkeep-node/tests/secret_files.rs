@@ -16,8 +16,11 @@ use nibkeep_testkit::TestRng;
 
 /// A scan, as a PDF's first bytes tell it, with a sentinel that no file may hold in plain.
 fn scan() -> Vec<u8> {
+	let text = b"a scan of a passport, s3ntinel-scan ".repeat(100);
 	let mut scan = b"%PDF-1.7\n".to_vec();
-	scan.extend(b"a scan of a passport, s3ntinel-scan ".repeat(3_000));
+	scan.extend(&text);
+	scan.extend(nibkeep_testkit::noise("a scan", 100_000));
+	scan.extend(&text);
 	scan
 }
 

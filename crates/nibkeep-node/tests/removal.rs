@@ -54,8 +54,8 @@ fn three_just_marked(name: &str) -> (Devices, usize, usize, (EntityId, Hash), Ha
 	let desk = devices.pair("desk", None);
 	let laptop = devices.pair("laptop", None);
 	devices.record_endpoints();
-	let (file, older) = devices.add(0, "older.bin", &bytes(1, 30_000));
-	let (_, newer) = devices.add(0, "newer.bin", &bytes(2, 30_000));
+	let (file, older) = devices.add(0, "older.bin", &bytes(1, 90_000));
+	let (_, newer) = devices.add(0, "newer.bin", &bytes(2, 90_000));
 	devices.sync(laptop, 0);
 	devices.sync(desk, 0);
 	// Their accounts list what came, and travel through the NAS.
@@ -72,7 +72,7 @@ fn three_just_marked(name: &str) -> (Devices, usize, usize, (EntityId, Hash), Ha
 
 /// Gives a device room for one of the files, the newer.
 fn keeps_one(devices: &mut Devices, device: usize) {
-	devices.mark(device, DeviceRole::Everyday, Some(35_000));
+	devices.mark(device, DeviceRole::Everyday, Some(105_000));
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn a_device_removes_a_file_it_no_longer_keeps_once_other_disks_prove_theirs() {
 	keeps_one(&mut devices, laptop);
 	let removed = devices.remove(laptop);
 	assert_eq!(removed.copies, 1, "{removed:?}");
-	assert!(removed.bytes > 30_000);
+	assert!(removed.bytes > 90_000);
 	assert_eq!(removed.waiting, 0);
 	assert!(!devices.holds(laptop, &older));
 	assert!(devices.holds(laptop, &newer));
@@ -217,7 +217,7 @@ fn a_file_whose_policy_needs_a_copy_away_from_home_stays_while_no_disk_away_hold
 }
 
 /// A NAS that is an archive node, a desk, a laptop and a phone, each on a disk of its own,
-/// which all hold an older file of 30,000 bytes, Critical, and a newer one, Standard, that
+/// which all hold an older file of 90,000 bytes, Critical, and a newer one, Standard, that
 /// the NAS added, and know of each other's copies. Returns the devices, the desk, the laptop,
 /// the phone, and the older file's content.
 fn four_with_a_critical_file(name: &str) -> (Devices, usize, usize, usize, Hash) {
@@ -226,8 +226,8 @@ fn four_with_a_critical_file(name: &str) -> (Devices, usize, usize, usize, Hash)
 	let laptop = devices.pair("laptop", None);
 	let phone = devices.pair("phone", None);
 	devices.record_endpoints();
-	let (file, older) = devices.add(0, "older.bin", &bytes(15, 30_000));
-	devices.add(0, "newer.bin", &bytes(16, 30_000));
+	let (file, older) = devices.add(0, "older.bin", &bytes(15, 90_000));
+	devices.add(0, "newer.bin", &bytes(16, 90_000));
 	let space = devices.personal();
 	let critical = devices.libraries[0]
 		.find_policy(space, "Critical")
@@ -459,10 +459,10 @@ fn a_pass_reaches_the_devices_that_prove_at_the_addresses_they_state() {
 #[test]
 fn nothing_is_removed_while_no_device_is_an_archive_node() {
 	let mut devices = Devices::new("removal, no archive node", false);
-	let laptop = devices.pair("laptop", Some(35_000));
+	let laptop = devices.pair("laptop", Some(105_000));
 	devices.record_endpoints();
-	let (_, older) = devices.add(laptop, "older.bin", &bytes(3, 30_000));
-	devices.add(laptop, "newer.bin", &bytes(4, 30_000));
+	let (_, older) = devices.add(laptop, "older.bin", &bytes(3, 90_000));
+	devices.add(laptop, "newer.bin", &bytes(4, 90_000));
 	devices.sync(laptop, 0);
 	let removed = devices.remove(laptop);
 	assert_eq!(removed, nibkeep_node::Removed::default());
@@ -621,8 +621,8 @@ fn every_device_settles_on_the_smaller_of_two_sealed_copies_of_a_content() {
 	let desk = devices.pair("desk", None);
 	devices.record_endpoints();
 	// Both add the same content before they sync: two sealed copies of it.
-	devices.add(laptop, "same.txt", &bytes(7, 3_000));
-	devices.add(desk, "same again.txt", &bytes(7, 3_000));
+	devices.add(laptop, "same.txt", &bytes(7, 73_000));
+	devices.add(desk, "same again.txt", &bytes(7, 73_000));
 	let blobs = |devices: &Devices, device: usize| -> Vec<std::ffi::OsString> {
 		blob_files(&replica_folder(&devices.folders[device]).join("blobs"))
 			.into_iter()
@@ -681,7 +681,7 @@ fn moved_secret_file(name: &str) -> (Devices, usize, SpaceId, (EntityId, EntityI
 		.add_secret_file(
 			personal,
 			"passport.pdf",
-			bytes(5, 20_000).as_slice(),
+			bytes(5, 80_000).as_slice(),
 			&[],
 			at,
 			&mut devices.rng,
@@ -765,7 +765,7 @@ fn film_kept_in_place(name: &str) -> (Devices, usize, usize, std::path::PathBuf)
 	let desk = devices.pair("desk", None);
 	let laptop = devices.pair("laptop", None);
 	devices.record_endpoints();
-	let (file, _) = devices.add(laptop, "film.mkv", &bytes(9, 40_000));
+	let (file, _) = devices.add(laptop, "film.mkv", &bytes(9, 100_000));
 	devices.sync(laptop, 0);
 	devices.sync(desk, 0);
 	let space = devices.personal();
@@ -834,7 +834,7 @@ fn a_file_whose_policy_turns_to_in_place_leaves_the_store_once_its_original_is_p
 	for device in [0, desk, laptop] {
 		assert_eq!(sealed_here(&devices, device), 0, "device {device}");
 	}
-	assert_eq!(fs::read(&original).expect("reads"), bytes(9, 40_000));
+	assert_eq!(fs::read(&original).expect("reads"), bytes(9, 100_000));
 }
 
 #[test]
@@ -844,7 +844,7 @@ fn the_last_sealed_copy_of_a_file_kept_in_place_stays_while_its_original_is_chan
 	nas_waits_out(&mut devices, desk, laptop);
 	// The original is edited: the laptop no longer holds the content there, and proves
 	// nothing, as its account, which the others have, still says it does.
-	fs::write(&original, bytes(10, 41_000)).expect("writes");
+	fs::write(&original, bytes(10, 101_000)).expect("writes");
 	// The NAS lets its copy go on the desk's, which proves; the desk's is then the last,
 	// which neither the laptop's original nor the NAS's copy, gone, stands for.
 	assert_eq!(devices.remove(0).copies, 1);
@@ -880,7 +880,7 @@ fn a_moved_file_takes_its_original_along_and_its_content_leaves_the_old_space() 
 		.create_space("Archive", at, &mut devices.rng)
 		.expect("makes the space");
 	// The laptop adds a letter: its original stays where it was found there.
-	let (file, content) = devices.add(laptop, "letter.pdf", &bytes(11, 20_000));
+	let (file, content) = devices.add(laptop, "letter.pdf", &bytes(11, 80_000));
 	for _ in 0..2 {
 		devices.sync(laptop, 0);
 	}
@@ -939,7 +939,7 @@ fn an_original_on_another_device_stays_out_of_the_new_space_and_is_purged() {
 		.expect("makes the space");
 	// The laptop adds a letter, whose origin then says it was found on another member's
 	// device, which no replica of the user's is on.
-	let (file, content) = devices.add(laptop, "letter.pdf", &bytes(12, 20_000));
+	let (file, content) = devices.add(laptop, "letter.pdf", &bytes(12, 80_000));
 	let origin = devices.libraries[laptop]
 		.entities(personal, Some(&nibkeep_std::ORIGIN))
 		.expect("lists")
@@ -1015,7 +1015,7 @@ fn a_move_without_history_leaves_an_origin_of_an_older_version_behind() {
 		.expect("makes the space");
 	// The laptop adds a letter, whose origin records the first version, then edits it
 	// through a checkout into a second.
-	let (file, first) = devices.add(laptop, "letter.txt", &bytes(13, 20_000));
+	let (file, first) = devices.add(laptop, "letter.txt", &bytes(13, 80_000));
 	let folder = nibkeep_testkit::empty_directory(
 		env!("CARGO_TARGET_TMPDIR"),
 		"removal, origin of an older version, checkouts",
@@ -1024,7 +1024,7 @@ fn a_move_without_history_leaves_an_origin_of_an_older_version_behind() {
 	let checked_out = devices.libraries[laptop]
 		.checkout(personal, file, &folder, at, &mut devices.rng)
 		.expect("checks out");
-	fs::write(&checked_out.path, bytes(14, 21_000)).expect("writes");
+	fs::write(&checked_out.path, bytes(14, 81_000)).expect("writes");
 	let at = devices.tick();
 	let edits = devices.libraries[laptop]
 		.record_edits(personal, checked_out.checkout, false, at, &mut devices.rng)

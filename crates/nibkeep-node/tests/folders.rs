@@ -124,6 +124,10 @@ fn renaming_a_folder_is_one_change_whatever_is_in_it() {
 }
 
 #[test]
+#[cfg_attr(
+	target_os = "android",
+	ignore = "F2FS on phones gives a folder no number to know it by after such a move"
+)]
 fn a_folder_is_committed_alone_and_what_is_in_it_waits() {
 	let mut devices = Devices::new("alone", 2, &DOCS);
 	devices.make(LAPTOP, "drafts");
@@ -178,6 +182,10 @@ fn a_folder_is_committed_alone_and_what_is_in_it_waits() {
 }
 
 #[test]
+#[cfg_attr(
+	target_os = "android",
+	ignore = "F2FS on phones gives a folder no number to know it by after such a move"
+)]
 fn what_is_in_a_renamed_folder_is_committed_and_the_new_name_waits() {
 	let mut devices = Devices::new("name waits", 2, &DOCS);
 	devices.rename(LAPTOP, "docs", "papers");
@@ -751,6 +759,10 @@ fn restored(devices: &Devices, path: &str) -> Written {
 }
 
 #[test]
+#[cfg_attr(
+	target_os = "android",
+	ignore = "F2FS on phones gives a folder no number to know it by after such a move"
+)]
 fn restoring_a_folder_renamed_here_brings_it_back_with_what_is_in_it() {
 	let mut devices = Devices::new("restore renamed", 1, &DOCS);
 	devices.rename(LAPTOP, "docs", "papers");
@@ -812,6 +824,10 @@ fn a_renamed_folder_stays_where_something_took_its_place() {
 }
 
 #[test]
+#[cfg_attr(
+	target_os = "android",
+	ignore = "F2FS on phones gives a folder no number to know it by after such a move"
+)]
 fn a_status_lists_the_folders_that_are_empty_and_did_not_change() {
 	let mut devices = Devices::new("empty and clean", 1, &DOCS);
 	for folder in ["empty/inner", "left", "docs/none"] {
