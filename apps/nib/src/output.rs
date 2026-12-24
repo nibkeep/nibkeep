@@ -2827,7 +2827,7 @@ pub(crate) fn entity(
 			.values
 			.iter()
 			.map(|shown| {
-				let text = value_text(&shown.value, name_of);
+				let text = value_line(&shown.value, name_of);
 				// "Date unknown" matters where the field's other values have dates.
 				let dated = field.values.iter().any(|other| other.valid_time.is_some());
 				let mut notes = Vec::new();
@@ -2919,6 +2919,7 @@ pub(crate) fn secret_values(
 					"statement": shown.statement.to_string(),
 					"kind": kind_json(shown.value.kind()),
 					"value": value_json(&shown.value),
+					"length": length_json(&shown.value),
 				})
 			})
 			.collect();
@@ -3235,6 +3236,7 @@ fn entity_json(
 						"conflict": value_conflict_json(shown.conflict.as_ref()),
 						"kind": kind_json(shown.value.kind()),
 						"value": value_json(&shown.value),
+						"length": length_json(&shown.value),
 						"valid_time": shown.valid_time.as_ref().map(ToString::to_string),
 						"presence": presence_json(shown),
 						"language": shown.language,
@@ -5056,6 +5058,7 @@ pub(crate) fn history(
 							"statement": value.statement.to_string(),
 							"kind": kind_json(value.value.kind()),
 							"value": value_json(&value.value),
+							"length": length_json(&value.value),
 							"valid_time": value.valid_time.as_ref().map(ToString::to_string),
 							"language": value.language,
 							"recorded": moment_json(value.recorded.millis()),
@@ -5108,7 +5111,7 @@ pub(crate) fn history(
 				"    {}  {:<width$}  {}{notes}",
 				moment_text(value.recorded.millis(), zone),
 				who(value),
-				value_text(&value.value, name_of),
+				value_line(&value.value, name_of),
 			)?;
 		}
 	}
@@ -5454,6 +5457,26 @@ pub(crate) fn value_text(value: &Value, name_of: &dyn Fn(EntityId) -> Option<Str
 		Value::Name(name) => name.full().to_owned(),
 		Value::Bytes(bytes) => Base64UrlUnpadded::encode_string(bytes),
 		Value::Unknown(_) => "(unreadable)".to_owned(),
+	}
+}
+
+/// A value among others of its entity: as [`value_text`] writes it, and of a content its length.
+fn value_line(value: &Value, name_of: &dyn Fn(EntityId) -> Option<String>) -> String {
+	let text = value_text(value, name_of);
+	match value {
+		Value::Blob {
+			length: Some(length),
+			..
+		} => format!("{text} ({})", rough_size(*length)),
+		_ => text,
+	}
+}
+
+/// How many bytes a value that is a content has, in JSON; null for any other value.
+fn length_json(value: &Value) -> serde_json::Value {
+	match value {
+		Value::Blob { length, .. } => json!(length),
+		_ => serde_json::Value::Null,
 	}
 }
 

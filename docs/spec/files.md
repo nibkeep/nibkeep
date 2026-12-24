@@ -103,7 +103,7 @@ So an edit, a move or a new file made apart from a deletion keeps its file, and 
 
 A *version* of a file is one statement of its `std.content`. Recording a version is one change that holds that statement alone, which supersedes the versions it was made from. The change that makes the file also states its type, name, home and media type.
 
-**The value** is a blob with its length, `[5, [hash, length]]` ([Data model](model.md#2-values)): the BLAKE3 hash of the whole content, and how many bytes it has. The hash alone says what the content is. How its bytes are stored is no part of the statement, and may change at any time ([section 5](#5-where-a-content-comes-from)). A version from before gives the hash alone, and the file's `std.size` its length.
+**The value** is a blob with its length, `[5, [hash, length]]` ([Data model](model.md#2-values)): the BLAKE3 hash of the whole content, and how many bytes it has. The hash alone says what the content is. How its bytes are stored is no part of the statement, and may change at any time ([section 5](#5-where-a-content-comes-from)). A version from before gives the hash alone, and the file's `std.size` its length, which the next version takes away. An origin states the content that was found the same way. So does a checkout, which keeps the size of the copy apart in `std.size` too: once a purge took the content away, a copy that comes back with its drive is told by its size and time.
 
 **When it was modified.** If the file was last modified more than a minute before the version is recorded, as its file system says, the statement says when in the qualifier `std.modified`, a date and time. Otherwise the version's own time counts. It is a note like that of a migration: values compare without it.
 

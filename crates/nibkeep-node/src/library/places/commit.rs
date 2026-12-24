@@ -1513,7 +1513,10 @@ fn new_values(
 				content,
 				Value::content_of(sealed.hash, sealed.size),
 			));
-			values.push(NewValue::new(SIZE, Value::Integer(integer(sealed.size))));
+			// An ordinary content says its length itself.
+			if pending.secret {
+				values.push(NewValue::new(SIZE, Value::Integer(integer(sealed.size))));
+			}
 			if let Some(media_type) = &sealed.media_type {
 				values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 			}
@@ -1552,6 +1555,8 @@ where
 				operations.push(replacing_seen(state, entity, content, heads, rng)?);
 				// Nothing ordinary stands for a secret file's content, whatever a change said.
 				operations.extend(clearing(state, entity, &CONTENT)?);
+				let size = Value::Integer(integer(sealed.size));
+				operations.push(replacing(state, entity, SIZE, size, rng)?);
 			} else {
 				operations.push(replacing_seen(
 					state,
@@ -1560,12 +1565,15 @@ where
 					heads,
 					rng,
 				)?);
+				// The content says its length itself, which a file from before has apart.
+				operations.extend(clearing(state, entity, &SIZE)?);
 			}
-			let size = Value::Integer(integer(sealed.size));
-			operations.push(replacing(state, entity, SIZE, size, rng)?);
-			match &sealed.media_type {
+			let media_type = sealed.media_type.clone().map(Value::Text);
+			let known = state.current(entity, &MEDIA_TYPE)?;
+			let is_known = (known.iter().map(|known| Some(&known.value))).eq([media_type.as_ref()]);
+			match media_type {
+				Some(_) if is_known => {}
 				Some(media_type) => {
-					let media_type = Value::Text(media_type.clone());
 					operations.push(replacing(state, entity, MEDIA_TYPE, media_type, rng)?);
 				}
 				None => operations.extend(clearing(state, entity, &MEDIA_TYPE)?),

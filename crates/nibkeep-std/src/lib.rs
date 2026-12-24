@@ -243,8 +243,9 @@ pub const CONTENT: FieldName = FieldName::from_static("std.content");
 /// code.
 pub const MEDIA_TYPE: FieldName = FieldName::from_static("std.media-type");
 
-/// The size of a file's content, in bytes; of an origin, the size of the content found
-/// there; of a checkout, its copy's size when it was written.
+/// How many bytes a content has, where the content itself does not say: that of a secret file;
+/// a checkout's copy when it was written; and a file or an origin recorded before contents
+/// held their lengths.
 pub const SIZE: FieldName = FieldName::from_static("std.size");
 
 /// When a photo or a video was taken, by the camera's clock, with its offset from UTC if

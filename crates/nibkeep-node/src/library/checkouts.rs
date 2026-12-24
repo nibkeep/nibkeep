@@ -21,6 +21,7 @@ use nibkeep_std::{
 use super::entities::NewValue;
 use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
+use super::policies::size_of;
 use super::{Library, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
@@ -496,12 +497,8 @@ impl Library {
 		let version = Value::content_of(content, reading.size);
 		let size = Value::Integer(i64::try_from(reading.size).unwrap_or(i64::MAX));
 		let modified = before.modified().ok().and_then(moment).map(Value::Date);
-		let mut operations = self.replacing(
-			space,
-			record.file,
-			vec![(CONTENT, version.clone()), (SIZE, size.clone())],
-			rng,
-		)?;
+		let mut operations =
+			self.replacing(space, record.file, vec![(CONTENT, version.clone())], rng)?;
 		operations.extend(self.replacing_or_clearing(
 			space,
 			record.file,
@@ -515,6 +512,8 @@ impl Library {
 			vec![(CONTENT, version), (SIZE, size)],
 			rng,
 		)?);
+		// The file's content says its length itself, which a file from before has apart.
+		operations.extend(self.replacing_or_clearing(space, record.file, SIZE, None, rng)?);
 		operations.extend(self.replacing_or_clearing(space, record.id, MODIFIED, modified, rng)?);
 		self.commit(space, operations, wall_millis, rng)?;
 		Ok(EditsRecorded {
@@ -833,6 +832,7 @@ impl Library {
 			NewValue::new(CHECKED_OUT_ON, Value::Reference(self.info.device)),
 			NewValue::new(PATH, Value::Text(path.to_string_lossy().into_owned())),
 			NewValue::new(CONTENT, Value::content_of(content, size)),
+			// Apart too: once the content is purged, the copy is told by its size and time.
 			NewValue::new(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
@@ -1033,10 +1033,7 @@ impl Library {
 				Some(Value::Blob { hash: content, .. }) => Some(content),
 				_ => None,
 			},
-			size: match first(&SIZE)? {
-				Some(Value::Integer(size)) => u64::try_from(size).ok(),
-				_ => None,
-			},
+			size: size_of(state, checkout)?,
 			modified: first(&MODIFIED)?,
 		}))
 	}

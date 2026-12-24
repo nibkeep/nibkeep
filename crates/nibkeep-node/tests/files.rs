@@ -75,7 +75,8 @@ fn a_file_is_added_with_its_name_content_and_origin() {
 		values(&library, added.file, &CONTENT),
 		[Value::content_of(added.content, 19)]
 	);
-	assert_eq!(values(&library, added.file, &SIZE), [Value::Integer(19)]);
+	// The content says its length itself.
+	assert_eq!(values(&library, added.file, &SIZE), []);
 	assert_eq!(values(&library, added.file, &MEDIA_TYPE), []);
 	let origin = added.origin.expect("an origin");
 	assert_eq!(
