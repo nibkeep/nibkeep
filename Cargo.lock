@@ -3385,6 +3385,7 @@ dependencies = [
  "nibkeep-node",
  "nibkeep-passwords",
  "nibkeep-std",
+ "nibkeep-store",
  "nibkeep-testkit",
  "nibkeep-thumbnails",
  "nibkeep-time",

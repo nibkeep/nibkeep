@@ -17,6 +17,7 @@ use nibkeep_crypto::{BlobReader, KeyId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
+use nibkeep_store::HeldBlob;
 use nibkeep_sync::Challenge;
 
 use super::Library;
@@ -235,7 +236,7 @@ impl Removals {
 		{
 			let answered = File::open(folder.join(crate::backup::blob_path(&challenge.sealed)))
 				.ok()
-				.and_then(|mut file| answer_from_file(&challenge, &mut file).ok());
+				.and_then(|mut file| answer_from(&challenge, &mut file).ok());
 			if answered == Some(expected) {
 				asking.asked.get_or_insert_with(Instant::now);
 				asking.proven.insert((space, challenge.sealed, false));
@@ -417,12 +418,12 @@ struct Chosen {
 type Put = ([u8; 32], Challenge, [u8; 32]);
 
 /// The challenges to put to `provers` of a sealed blob of `size` bytes, each with the answer
-/// that this replica's copy, `file`, gives, or, to a replica that proves an original, the
+/// that this replica's copy, `blob`, gives, or, to a replica that proves an original, the
 /// answer that the content gives, as `plain` reads it opened from that copy; `None` if that
 /// copy cannot be read, which is no copy to check others against.
 fn challenges_for(
-	(sealed, size, file): (Hash, u64, &mut File),
-	plain: Option<(Hash, &mut BlobReader<File>)>,
+	(sealed, size, blob): (Hash, u64, &mut HeldBlob),
+	plain: Option<(Hash, &mut BlobReader<HeldBlob>)>,
 	provers: &[(Prover, bool)],
 	rng: &mut impl CryptoRng,
 ) -> Option<Vec<Put>> {
@@ -442,7 +443,7 @@ fn challenges_for(
 			(challenge, expected)
 		} else {
 			let challenge = Challenge::random(sealed, size, rng);
-			let expected = answer_from_file(&challenge, file).ok()?;
+			let expected = answer_from(&challenge, blob).ok()?;
 			(challenge, expected)
 		};
 		put.push((*prover, challenge, expected));
@@ -450,11 +451,14 @@ fn challenges_for(
 	Some(put)
 }
 
-/// The answer to a challenge from the bytes of a sealed blob's file.
-pub(crate) fn answer_from_file(challenge: &Challenge, file: &mut File) -> io::Result<[u8; 32]> {
+/// The answer to a challenge from the bytes of a sealed blob, or of a file.
+pub(crate) fn answer_from(
+	challenge: &Challenge,
+	bytes: &mut (impl Read + Seek),
+) -> io::Result<[u8; 32]> {
 	challenge.answer(|offset, out| {
-		file.seek(SeekFrom::Start(offset))?;
-		file.read_exact(out)
+		bytes.seek(SeekFrom::Start(offset))?;
+		bytes.read_exact(out)
 	})
 }
 

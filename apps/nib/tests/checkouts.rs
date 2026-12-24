@@ -81,28 +81,18 @@ fn names_in(folder: &Path) -> Vec<String> {
 	names
 }
 
-/// The sealed blobs that a library's store holds: the files in its spaces' `blobs`, but
-/// those being written.
+/// How many sealed blobs a library's store holds.
 fn sealed_blobs(library: &Path) -> usize {
-	fn count(folder: &Path, in_blobs: bool) -> usize {
-		let Ok(entries) = fs::read_dir(folder) else {
-			return 0;
-		};
-		entries
-			.map(|entry| entry.expect("an entry").path())
-			.map(|path| {
-				let name = path
-					.file_name()
-					.map(|name| name.to_string_lossy().into_owned());
-				match (path.is_dir(), name.as_deref()) {
-					(true, Some("tmp")) if in_blobs => 0,
-					(true, name) => count(&path, in_blobs || name == Some("blobs")),
-					(false, _) => usize::from(in_blobs),
-				}
-			})
-			.sum()
-	}
-	count(&library.join(".nib"), false)
+	let replica = nibkeep_node::Library::replica_folder(&library.join(".nib")).expect("a replica");
+	let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
+	(0..=u8::MAX)
+		.map(|byte| {
+			blobs
+				.starting_with(&nibkeep_base::Hash::of(b""), byte)
+				.expect("lists")
+				.len()
+		})
+		.sum()
 }
 
 #[test]

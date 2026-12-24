@@ -181,7 +181,6 @@ Each of these reads more as the library grows. Most can keep what they compute i
 
 ### Writing and locks
 
-- **The first commit of many files is slow:** each file is sealed into the store and saved on its own, in batches of 1,000, so 10,000 files take some 40 seconds on a Windows computer ([technical design](Technical-design.md#62-one-entity-per-change)). Sealing many blobs and saving their keys at once, in the store, would cut it.
 - **A move of many files is one batch,** saved all or none, which holds up the space's other writers until it is saved. *Mitigation:* batches recorded as a commit's parts are, so a crash leaves the rest to take in.
 - **A sync beside another program saves item by item,** each item synchronizing the log file, so that the other program can write; on a computer, that is whenever an app is open beside the holder of the sync role. Short pauses between batches would let the other program in, at some cost to both.
 - **A burst left open by an idle program:** a program that made a burst while alone, then keeps the space open unused, holds the state file's write lock, so another program's change or opening waits five seconds and fails. `nib` closes the library after each operation, the holder of the sync role only reads, and `nib mcp` keeps an AI agent's replica, which no other program shares. *Mitigation:* a burst that commits by itself after a moment of no use.

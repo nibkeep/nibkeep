@@ -14,11 +14,12 @@ mod file;
 mod index;
 mod lines;
 mod lock;
+mod small;
 mod state_file;
 mod stored;
 
-pub use blobs::{blob_directory, blobs_starting_with, hash_file, place_in};
-pub use copy::{CopiedItem, take_copied_log};
+pub use blobs::{HeldBlob, ReplicaBlobs, blob_directory, hash_file, place_in};
+pub use copy::{CopiedBlobs, CopiedItem, take_copied_log};
 pub use damage::{Damage, found_damaged};
 pub use encrypted::EncryptedDatabase;
 pub use error::StoreError;

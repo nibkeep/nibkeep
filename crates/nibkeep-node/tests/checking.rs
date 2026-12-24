@@ -190,10 +190,9 @@ impl Devices {
 		let mut files = Vec::new();
 		let replica = replica_folder(&self.directories[device]);
 		let root = nibkeep_store::blob_directory(&replica);
+		let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
 		for byte in 0..=255_u8 {
-			for (sealed, _) in
-				nibkeep_store::blobs_starting_with(&replica, &Hash::of(b""), byte).expect("lists")
-			{
+			for (sealed, _) in blobs.starting_with(&Hash::of(b""), byte).expect("lists") {
 				let digest = sealed.digest().iter().fold(String::new(), |mut hex, byte| {
 					let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
 					hex
@@ -417,6 +416,46 @@ fn a_round_reads_a_share_at_a_time_in_the_order_of_sealed_hashes() {
 	let round = devices.records(0).round().expect("reads").expect("a round");
 	assert_eq!(round.began, late);
 	assert!(!round.blobs.done);
+}
+
+#[test]
+fn a_small_blob_that_is_a_file_becomes_a_row_as_a_round_reads_it() {
+	let mut devices = Devices::new("checking, small files");
+	let (_, path) = devices.add_file(0, "recipe.txt", b"Two eggs, and flour.");
+	let replica = replica_folder(&devices.directories[0]);
+	let blobs = || {
+		let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
+		(0..=255_u8)
+			.flat_map(|byte| blobs.starting_with(&Hash::of(b""), byte).expect("lists"))
+			.collect::<Vec<_>>()
+	};
+	let before = blobs();
+	let [(sealed, _)] = before.as_slice() else {
+		panic!("one blob: {before:?}");
+	};
+	// As a version that kept each blob in a file had it.
+	let (_, file) = devices.blob_files(0)[0].clone();
+	{
+		let rows = rusqlite::Connection::open(replica.join("blobs.sqlite")).expect("opens");
+		let bytes: Vec<u8> = rows
+			.query_row("SELECT bytes FROM blobs", [], |row| row.get(0))
+			.expect("reads");
+		fs::create_dir_all(file.parent().expect("a folder")).expect("makes the folder");
+		fs::write(&file, bytes).expect("writes");
+		rows.execute("DELETE FROM blobs", []).expect("deletes");
+	}
+	assert_eq!(blobs(), before, "a file is as good");
+	let run = devices.check_all(0);
+	assert_eq!((run.blobs, run.damaged), (1, 0));
+	assert!(!file.exists(), "no file any more");
+	assert_eq!(blobs(), before, "a row: {sealed}");
+	let content = Hash::of(&fs::read(path).expect("reads"));
+	assert!(
+		devices.libraries[0]
+			.file_content(devices.personal(), &content, u64::MAX)
+			.expect("reads")
+			.is_some()
+	);
 }
 
 #[test]

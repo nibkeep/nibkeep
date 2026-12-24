@@ -220,7 +220,9 @@ impl Library {
 				"its manifest counts another number of entities".to_owned(),
 			));
 		}
-		let (files, lengths) = self.import_files(space, directory, &manifest, wall_millis, rng)?;
+		let (files, lengths) = self.sealing_together(space, |library| {
+			library.import_files(space, directory, &manifest, wall_millis, rng)
+		})?;
 		let mut imported = Imported {
 			files,
 			..Imported::default()

@@ -1115,6 +1115,24 @@ impl Library {
 		Ok(sealed?)
 	}
 
+	/// Runs `seal`, which seals many contents as blobs of a space, and saves the small ones
+	/// together, as each save waits for the disk
+	/// ([`nibkeep_store::StoredLog::gather_blobs`]), also those sealed before it fails.
+	pub(crate) fn sealing_together<T>(
+		&mut self,
+		space: SpaceId,
+		seal: impl FnOnce(&mut Self) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.gather_blobs();
+		}
+		let sealed = seal(self);
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.save_blobs(&open.keys)?;
+		}
+		sealed
+	}
+
 	/// The spaces of the replica besides `space` that keep any of these contents, ordered by
 	/// ID: those that keep a key, open or not, for a sealed copy that `space` keeps of it
 	/// with a key of the kind given, secret or ordinary, and those that can read another

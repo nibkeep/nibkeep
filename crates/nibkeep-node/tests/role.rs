@@ -173,9 +173,11 @@ fn a_holder_checks_the_copies_and_brings_a_damaged_one_again() {
 	let replica = common::replica_folder(
 		&nibkeep_testkit::test_directory(env!("CARGO_TARGET_TMPDIR")).join("holders check desk"),
 	);
+	let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
 	let (sealed, _) = (0..=255_u8)
 		.flat_map(|byte| {
-			nibkeep_store::blobs_starting_with(&replica, &nibkeep_base::Hash::of(b""), byte)
+			blobs
+				.starting_with(&nibkeep_base::Hash::of(b""), byte)
 				.expect("lists")
 		})
 		.next()

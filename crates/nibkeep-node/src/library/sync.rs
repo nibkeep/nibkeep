@@ -31,7 +31,7 @@ use nibkeep_store::{StoreError, log_path};
 use nibkeep_sync::{Challenge, Holder, Holding, Sponsoring};
 
 use super::planner::Keeps;
-use super::removal::{Removals, answer_from_file};
+use super::removal::{Removals, answer_from};
 use super::secrets::SecretsState;
 use super::taking::NewDevice;
 use super::{INFO, KEYS, Library, Space, code_types, new_replica_folder};
@@ -488,6 +488,8 @@ pub struct Syncing<'a> {
 	/// The sealed blobs received, each read whole as it came, with when: checks, recorded
 	/// together as the space's sync ends.
 	received_checks: Vec<(SpaceId, Hash, u64)>,
+	/// The spaces that received blobs since the last were saved.
+	gathering: BTreeSet<SpaceId>,
 	/// What the replica keeps of each space's blobs, as worked out for this sync: again only
 	/// once changes or keys came since, which may change what its files are.
 	plan: Option<BTreeMap<SpaceId, Keeps>>,
@@ -585,6 +587,7 @@ impl<'a> Syncing<'a> {
 			rng: UnwrapErr(SysRng),
 			pages: Vec::new(),
 			received_checks: Vec::new(),
+			gathering: BTreeSet::new(),
 			plan: None,
 			records: None,
 			removals: None,
@@ -757,6 +760,7 @@ impl<'a> Syncing<'a> {
 	/// Records the checks of the sealed blobs received: a check that cannot be recorded
 	/// waits for the regular check, and the sync goes on.
 	fn save_received_checks(&mut self) {
+		let _ = self.save_blobs();
 		let mut by_space: BTreeMap<SpaceId, Vec<(Hash, u64)>> = BTreeMap::new();
 		for (space, sealed, at) in std::mem::take(&mut self.received_checks) {
 			by_space.entry(space).or_default().push((sealed, at));
@@ -770,6 +774,22 @@ impl<'a> Syncing<'a> {
 }
 
 impl Syncing<'_> {
+	/// Whether the replica holds a sealed blob of a space.
+	pub(crate) fn holds_blob(&self, space: SpaceId, sealed: &Hash) -> bool {
+		(self.library.spaces.get(&space)).is_some_and(|open| open.stored.holds_sealed(sealed))
+	}
+
+	/// Saves the small blobs received since the last were saved, which are saved together
+	/// ([`nibkeep_store::StoredLog::gather_blobs`]).
+	fn save_blobs(&mut self) -> Result<(), NodeError> {
+		for space in std::mem::take(&mut self.gathering) {
+			if let Some(open) = self.library.spaces.get_mut(&space) {
+				open.stored.save_blobs(&open.keys)?;
+			}
+		}
+		Ok(())
+	}
+
 	/// The sealed blobs of a space that the replica keeps and lacks, of those that `lists`
 	/// says another holds, at most `most` of them, none of `asked`: of two of one content,
 	/// the one with the smallest sealed hash of those, unless one held here is smaller.
@@ -784,6 +804,7 @@ impl Syncing<'_> {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
+		self.save_blobs()?;
 		if self.plan.is_none() {
 			self.plan = Some(self.library.plan((self.now)())?);
 		}
@@ -1175,7 +1196,7 @@ impl Holder for Syncing<'_> {
 					&& let Some(path) = originals.get(&challenge.sealed)
 					&& let Ok(mut file) = fs::File::open(path)
 				{
-					*answer = answer_from_file(challenge, &mut file).ok();
+					*answer = answer_from(challenge, &mut file).ok();
 				}
 			}
 		}
@@ -1210,7 +1231,7 @@ impl Holder for Syncing<'_> {
 				continue;
 			}
 			if let Some((_, mut file)) = stored.open_sealed_blob(&challenge.sealed)? {
-				*answer = answer_from_file(challenge, &mut file).ok();
+				*answer = answer_from(challenge, &mut file).ok();
 			}
 		}
 		Ok(answers)
@@ -1378,8 +1399,11 @@ impl Holder for Syncing<'_> {
 			return Ok(false);
 		}
 		let now = (self.now)();
-		let stored = &mut self.space(space)?.stored;
-		let kept = stored.receive_sealed_blob(sealed, size, bytes)?;
+		let open = self.space(space)?;
+		open.stored.gather_blobs();
+		let kept = (open.stored).receive_sealed_blob(&open.keys, sealed, size, bytes);
+		self.gathering.insert(space);
+		let kept = kept?;
 		if kept {
 			self.received_checks.push((space, sealed, now));
 		}
@@ -1388,6 +1412,7 @@ impl Holder for Syncing<'_> {
 
 	fn finish_space(&mut self, space: SpaceId) -> Result<(), NodeError> {
 		self.end_batch()?;
+		self.save_blobs()?;
 		self.save_received_checks();
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
@@ -1402,7 +1427,8 @@ impl Holder for Syncing<'_> {
 	}
 
 	fn pause(&mut self) -> Result<(), NodeError> {
-		self.end_batch()
+		self.end_batch()?;
+		self.save_blobs()
 	}
 }
 

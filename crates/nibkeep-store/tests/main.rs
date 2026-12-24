@@ -11,6 +11,7 @@ mod power_loss;
 mod repair;
 mod search;
 mod several;
+mod small_blobs;
 mod state;
 mod state_file;
 mod store;

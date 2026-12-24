@@ -644,7 +644,8 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 	let folder =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "moving files, the file");
 	let path = folder.join("manual.txt");
-	std::fs::write(&path, "Bleed the radiators in October.\n").expect("writes");
+	// Large enough for a file of its own in the store.
+	std::fs::write(&path, nibkeep_testkit::noise("a manual", 80_000)).expect("writes");
 	let added = laptop
 		.add_file(personal, &path, now() + 2_000, &mut rng)
 		.expect("adds");
