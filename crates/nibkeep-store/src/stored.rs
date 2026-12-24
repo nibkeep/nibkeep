@@ -20,6 +20,7 @@ use nibkeep_model::{FieldName, Operation, Value, fields};
 use nibkeep_time::Clock;
 
 use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
+use crate::changes::Changes;
 use crate::damage::{self, Damage};
 use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes};
 use crate::index::{self, Fields, Postings};
@@ -376,7 +377,12 @@ impl StoredLog {
 		let blobs = Blobs::of_log(path, space);
 		let secret_fields: BTreeSet<FieldName> = secret_fields.into_iter().collect();
 		let state_key = storage.derive(STATE_CONTEXT);
-		let state = open_state(&path.with_file_name("state.sqlite"), &state_key, alone)?;
+		let state = open_state(
+			&path.with_file_name("state.sqlite"),
+			&state_key,
+			file.rows(),
+			alone,
+		)?;
 		if alone && let Ok(Some(mark)) = state.mark() {
 			file.forget_later(&mark)?;
 		}
@@ -2972,6 +2978,7 @@ impl StoredLog {
 		keys: &SpaceKeys,
 		mut change: impl FnMut(&mut Self) -> Result<T, StoreError>,
 	) -> Result<T, StoreError> {
+		self.file().learn(keys);
 		if self.batch.is_some() {
 			return self.change_in_batch(change);
 		}
@@ -3039,6 +3046,7 @@ impl StoredLog {
 	///
 	/// [technical design: several programs on one replica]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#78-several-programs-on-one-replica
 	fn begin_writing(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		self.file().learn(keys);
 		// What is written may name them.
 		self.save_gathered(keys)?;
 		for _ in 0..CATCH_UP_TRIES {
@@ -3448,10 +3456,7 @@ impl StoredLog {
 	/// Notes in the state file's transaction how far into the log file it goes now: to its
 	/// last row, after the log file committed.
 	fn mark_state(&mut self) -> Result<(), StoreError> {
-		if let Some(mark) = self.file().last()? {
-			self.log.storage_mut().set_mark(&mark)?;
-		}
-		Ok(())
+		mark_state(&mut self.log, Vec::new())
 	}
 
 	/// Commits the transaction of the state file, with the changes it holds and how far
@@ -3524,6 +3529,7 @@ impl StoredLog {
 			keys.forget_secrets();
 		}
 		self.roll_back();
+		self.file().forget_read();
 		self.log.reset(Clock::new(self.max_drift_millis));
 		self.adopt_indexed_fields();
 		let was_alone = self.lock.is_alone();
@@ -3756,11 +3762,16 @@ fn build(
 /// Opens a space's state file, or makes it anew if it cannot be used, as
 /// [`StateFile::open_or_make`] does, but only `alone`: while others have the space open, it
 /// is made anew by the first that opens the space alone.
-fn open_state(path: &Path, key: &Key, alone: bool) -> Result<StateFile, StoreError> {
+fn open_state(
+	path: &Path,
+	key: &Key,
+	changes: Arc<dyn Changes>,
+	alone: bool,
+) -> Result<StateFile, StoreError> {
 	if alone {
-		return StateFile::open_or_make(path, key, state_rng);
+		return StateFile::open_or_make(path, key, &changes, state_rng);
 	}
-	match StateFile::open(path, key, state_rng()) {
+	match StateFile::open(path, key, changes, state_rng()) {
 		Err(StoreError::State(_)) => Err(StoreError::InUse),
 		opened => opened,
 	}
@@ -3824,6 +3835,7 @@ fn load(
 	keys: &SpaceKeys,
 	fields: Fields<'_>,
 ) -> Result<Vec<Hash>, StoreError> {
+	log.history().learn(keys);
 	if let Some(latest) = log.history().latest()? {
 		log.resume_clock(latest);
 	}
@@ -3887,42 +3899,22 @@ fn catch_up(
 			"it is ahead of the log file, or does not match it".to_owned(),
 		));
 	}
-	for purged in log.purged_changes()? {
-		if log
-			.state()
-			.storage()
-			.ordinary()
-			.has_applied(purged.hash())?
-		{
-			return Err(StoreError::State(
-				"it holds what a purge took away".to_owned(),
-			));
-		}
-	}
-	for set_aside in log.set_aside_changes()? {
-		if log
-			.state()
-			.storage()
-			.ordinary()
-			.has_applied(set_aside.hash())?
-		{
-			return Err(StoreError::State(
-				"it holds a change that was set aside".to_owned(),
-			));
-		}
-	}
-	// Nor one that came to add nothing since, as one that writes a secret in plain does once
-	// its field is known to be secret.
+	// Nor may it hold a change that a purge took away or that was set aside since, or one that
+	// came to add nothing, as one that writes a secret in plain does once its field is known to
+	// be secret.
 	let since = mark.as_ref();
-	for ignored in log.history().ignored_since(since)? {
+	let taken_back = (log.history().ignored_since(since)?)
+		.into_iter()
+		.chain(log.history().set_aside_since(since)?);
+	for change in taken_back {
 		if log
 			.state()
 			.storage()
 			.ordinary()
-			.has_applied(ignored.hash())?
+			.has_applied(change.hash())?
 		{
 			return Err(StoreError::State(
-				"it holds a change that adds nothing".to_owned(),
+				"it holds a change that was purged, was set aside or adds nothing now".to_owned(),
 			));
 		}
 	}
@@ -3942,17 +3934,24 @@ fn catch_up(
 	// Each change goes into the indexes right after it goes into the state, as the indexes
 	// follow the state change by change.
 	let mut wrote = false;
-	for parcel in log.history().waiting()? {
-		let restored = log.restore(parcel, keys, false);
-		logged(log, restored)?;
-		wrote |= take_in_indexes(log, fields, indexed)?;
-	}
+	// Those that the log file says are applied come first, before the waiting ones, some of
+	// which it may accept now.
+	let mut unread = Vec::new();
 	for id in log.history().applied_since(since)? {
 		if !log.state().storage().ordinary().has_applied(id.hash())? {
 			let reapplied = log.reapply(id, keys);
 			logged(log, reapplied)?;
-			wrote |= take_in_indexes(log, fields, indexed)?;
+			if take_in_indexes(log, fields, indexed)? {
+				wrote = true;
+			} else {
+				unread.extend(log.history().number_of(id)?);
+			}
 		}
+	}
+	for parcel in log.history().waiting()? {
+		let restored = log.restore(parcel, keys, false);
+		logged(log, restored)?;
+		wrote |= take_in_indexes(log, fields, indexed)?;
 	}
 	// Pending changes that changed since may be readable now; the others were not when
 	// the state file last caught up, and [`StoredLog::open_changes`] tries them again when
@@ -3969,10 +3968,21 @@ fn catch_up(
 	if !indexed {
 		log.state().storage().ordinary().forget_indexed_fields()?;
 	}
-	if let Some(last) = last {
-		log.storage_mut().set_mark(&last)?;
-	}
+	mark_state(log, unread)?;
 	Ok(true)
+}
+
+/// Notes in the state file's transaction how far into the log file it goes now, to its last
+/// row, and which of the changes up to there it does not hold: those that are not applied,
+/// and those in `unread`, by their numbers, whose payloads the replica can no longer read.
+fn mark_state(log: &mut Log<StateFile, LogFile>, unread: Vec<i64>) -> Result<(), StoreError> {
+	let Some(last) = log.history().last()? else {
+		return Ok(());
+	};
+	let covered = (log.state().storage().ordinary().mark()?).map_or(0, |mark| mark.change);
+	let mut unapplied = log.history().unapplied_after(covered)?;
+	unapplied.extend(unread);
+	log.storage_mut().set_mark(&last, unapplied)
 }
 
 /// Takes the changes whose operations the log just applied into the indexes, unless they

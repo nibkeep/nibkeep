@@ -8,7 +8,9 @@ use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
 use nibkeep_base::StatementId;
-use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements};
+use nibkeep_model::storage::{
+	About, AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements,
+};
 use nibkeep_model::{Operation, State, Statement, Value};
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
@@ -293,17 +295,18 @@ where
 		}
 		ids.sort();
 		let whole = storage.whole(entity).infallible();
-		let held: Vec<StatementId> = whole
-			.iter()
-			.map(|held| held.recorded.statement.id)
-			.collect();
+		let held: Vec<StatementId> = whole.iter().map(|held| held.id).collect();
 		prop_assert_eq!(&held, &ids);
 		for held in whole {
-			let id = held.recorded.statement.id;
+			let id = held.id;
 			prop_assert_eq!(held.superseded, storage.superseded_at(id).infallible());
 			prop_assert_eq!(held.asserted_again, storage.asserted_again(id).infallible());
 			prop_assert_eq!(held.is_secret, storage.is_secret(id).infallible());
-			prop_assert_eq!(Some(held.recorded), storage.get(id).infallible());
+			let recorded = storage.get(id).infallible().expect("a statement");
+			prop_assert_eq!(held.about, About::from(&recorded));
+			if let Some(statement) = held.statement {
+				prop_assert_eq!(statement, recorded.statement);
+			}
 		}
 	}
 	for kept in [Kept::of_current(storage), Kept::of_all(storage)] {

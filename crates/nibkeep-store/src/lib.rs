@@ -6,6 +6,7 @@
 //! The format is specified in `docs/spec/storage.md`.
 
 mod blobs;
+mod changes;
 mod copy;
 mod damage;
 mod encrypted;
@@ -22,6 +23,7 @@ mod stored;
 mod version1;
 
 pub use blobs::{HeldBlob, ReplicaBlobs, blob_directory, hash_file, place_in};
+pub use changes::{Changes, MemoryChanges, Of};
 pub use copy::{CopiedBlobs, CopiedItem, take_copied_log};
 pub use damage::{Damage, found_damaged};
 pub use encrypted::EncryptedDatabase;

@@ -277,14 +277,7 @@ fn read_payload(accepted: &Accepted, keys: &SpaceKeys) -> Result<Option<Payload>
 	let Some(payload) = &accepted.payload else {
 		return Ok(None);
 	};
-	let mut last = None;
-	for key in &accepted.keys {
-		match accepted.change.open_checked(payload, key, keys) {
-			Ok(opened) => return Ok(Some(opened)),
-			Err(error) => last = Some(error),
-		}
-	}
-	last.map_or(Ok(None), Err)
+	accepted.change.open_with_any(payload, &accepted.keys, keys)
 }
 
 /// What opening a change's payload gives.

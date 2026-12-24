@@ -34,6 +34,9 @@ pub enum StoreError {
 	/// begin within another.
 	#[error("the state file is written only in a transaction, one at a time")]
 	Transaction,
+	/// The state file was given what no change of its log file made, or not at the change's time.
+	#[error("the state file holds only what the changes of its log file made")]
+	NoChange,
 	/// The file system or SQLite lacks something the store needs.
 	#[error("the file system does not support {0}")]
 	Unsupported(&'static str),

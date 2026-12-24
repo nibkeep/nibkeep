@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, StatementId};
 use nibkeep_model::State;
-use nibkeep_model::storage::{Recorded, Statements};
+use nibkeep_model::storage::{Origin, Statements};
 
 /// What the log knows of the changes that made the statements of a state.
 pub trait Changes {
@@ -135,26 +135,26 @@ pub(crate) fn stated_by<S: Statements, C: Changes>(
 where
 	C::Error: From<S::Error>,
 {
-	match state.storage().get(statement)? {
-		Some(recorded) => recorded_by(state, changes, &recorded),
+	match state.storage().about(statement)? {
+		Some(about) => recorded_by(state, changes, (statement, about.origin)),
 		None => Ok(Vec::new()),
 	}
 }
 
-/// The changes that made a statement that was read already, as [`stated_by`] finds them.
+/// The changes that made a statement whose origin was read already, as [`stated_by`] finds
+/// them.
 pub(crate) fn recorded_by<S: Statements, C: Changes>(
 	state: &State<S>,
 	changes: &C,
-	recorded: &Recorded<'_>,
+	(statement, origin): (StatementId, Origin),
 ) -> Result<Vec<ChangeId>, C::Error>
 where
 	C::Error: From<S::Error>,
 {
-	let statement = recorded.statement.id;
-	let Some(change) = recorded.change.map(ChangeId::from_hash) else {
+	let Some(change) = origin.change.map(ChangeId::from_hash) else {
 		return Ok(Vec::new());
 	};
-	let first = if recorded.restated.is_some() {
+	let first = if origin.restated.is_some() {
 		changes.restated_from(change, statement)?.unwrap_or(change)
 	} else {
 		change

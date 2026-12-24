@@ -2285,7 +2285,7 @@ impl Library {
 			let state = open.stored.log().state();
 			let changes = LogChanges::of(open);
 			let mut whole = Vec::new();
-			for entity in state.storage().ordinary().unsettled()?.unwrap_or_default() {
+			for entity in state.storage().ordinary().unsettled()? {
 				let commits = Commits::of(state, &changes, [entity])?;
 				let mut all = true;
 				for commit in commits.all() {
@@ -2775,14 +2775,10 @@ pub fn path_in_place(root: &Path, path: &Path) -> Result<String, NodeError> {
 	paths::relative_path(relative).map_err(|_| NodeError::UnsafePath(shown()))
 }
 
-/// The commits of a space that are not known to be whole, among them all that are not: every
-/// commit, where the state file could not be given its list of them.
+/// The commits of a space that are not known to be whole, among them all that are not.
 fn unsettled<'a>(changes: &'a LogChanges<'_>) -> Result<Commits<'a, LogChanges<'a>>, NodeError> {
 	let state = changes.log().state();
-	match state.storage().ordinary().unsettled()? {
-		Some(entities) => Commits::of(state, changes, entities),
-		None => Commits::read(state, changes),
-	}
+	Commits::of(state, changes, state.storage().ordinary().unsettled()?)
 }
 
 #[cfg(test)]

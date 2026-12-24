@@ -533,26 +533,28 @@ CREATE TABLE fields (
     n INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE
 );
+CREATE TABLE types (
+    n INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
 CREATE TABLE statements (
     n INTEGER PRIMARY KEY,
-    id BLOB NOT NULL,
+    id BLOB NOT NULL UNIQUE,
     entity INTEGER NOT NULL,
     field INTEGER NOT NULL,
     reference INTEGER,
-    millis INTEGER NOT NULL,
-    counter INTEGER NOT NULL,
+    type INTEGER,
     change INTEGER NOT NULL,
-    restated INTEGER,
-    superseded_millis INTEGER,
-    superseded_counter INTEGER,
+    millis INTEGER,
+    counter INTEGER,
+    superseded INTEGER,
     replaced_by INTEGER
 );
-CREATE INDEX statements_by_id ON statements (id);
-CREATE INDEX statements_of_field ON statements (entity, field, superseded_millis);
-CREATE INDEX statements_by_reference ON statements (reference, field)
+CREATE INDEX statements_of_field ON statements (entity, field, superseded);
+CREATE INDEX statements_by_reference ON statements (field, reference)
     WHERE reference IS NOT NULL;
-CREATE INDEX statements_in_field ON statements (field, entity)
-    WHERE superseded_millis IS NULL;
+CREATE INDEX statements_in_field ON statements (field) WHERE superseded IS NULL;
+CREATE INDEX statements_of_type ON statements (type) WHERE type IS NOT NULL;
 CREATE INDEX statements_replaced_by ON statements (replaced_by)
     WHERE replaced_by IS NOT NULL;
 CREATE TABLE contents (
@@ -577,23 +579,20 @@ CREATE TABLE asserted_again (
 CREATE TABLE supersessions (
     id BLOB NOT NULL,
     entity BLOB NOT NULL,
-    superseded_millis INTEGER NOT NULL,
-    superseded_counter INTEGER NOT NULL,
+    change INTEGER NOT NULL,
     PRIMARY KEY (id, entity)
 ) WITHOUT ROWID;
 CREATE TABLE replaced (
-    id BLOB NOT NULL,
+    statement INTEGER NOT NULL,
     replaced BLOB NOT NULL,
-    PRIMARY KEY (id, replaced)
+    PRIMARY KEY (statement, replaced)
 ) WITHOUT ROWID;
 CREATE INDEX replaced_by ON replaced (replaced);
 CREATE TABLE removed (
     id BLOB NOT NULL,
     entity BLOB NOT NULL,
     change INTEGER NOT NULL,
-    removed_millis INTEGER NOT NULL,
-    removed_counter INTEGER NOT NULL,
-    PRIMARY KEY (id, entity, change, removed_millis, removed_counter)
+    PRIMARY KEY (id, entity, change)
 ) WITHOUT ROWID;
 CREATE INDEX removed_of_entity ON removed (entity);
 CREATE TABLE mark (
@@ -643,22 +642,30 @@ CREATE TABLE noted_values (
 CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 ```
 
-Changes are named by their numbers in the log file ([section 2](#2-the-log-file)), and entities, fields and statements by numbers of the state file's own, given as it first took each in.
+Changes are named by their numbers in the log file ([section 2](#2-the-log-file)), whose rows there tell their times. Entities, fields, types and statements have numbers of the state file's own, given as it first took each in.
 
-- `entities` holds each entity the file holds anything of, with its ID, and `fields` each field, by name. Lists of entities are ordered by ID, through this table's index of IDs.
-- `statements` holds each statement in a row numbered as it came: its ID; its entity, its field and, for a reference, the entity it refers to, by number; the system time it was first recorded, as milliseconds and counter; the change that first asserted it, whose author wrote it ([Log](log.md)); `restated`, null, or 1 if that change is a purge that stated it again, from whose time on it shows ([Log](log.md#7-purging-values)); the system time of the earliest operation about its entity, or retraction of the earlier form, that superseded it, if any ([Data model](model.md#5-operations)), with the milliseconds' highest bit flipped so SQLite's signed integers order them, and null while it is current; and the statement that replaced it, by number, if exactly one did and the file holds it. Of changes that asserted it at the same time, the one with the smallest ID counts. Of two different statements with one ID, the one that counts is kept, under the first one's number ([Data model](model.md#6-current-values)). With the recorded and superseded times, the table gives the state at any time: the statements recorded by then, less those superseded by then. The indexes find a statement by its ID, whole, as whoever makes a statement chooses its ID; an entity's statements of a field, the current ones first, so that reading them passes over none of the field's earlier values; those that refer to an entity; and a field's current statements in every entity, or in a range of entities.
-- `contents` holds the value and qualifiers of each current statement, as the canonical CBOR array `[value, qualifiers]` ([Encoding](encoding.md)). When a statement is superseded, its row goes: its content is read from the payload of its change, in the log file, when a history or a past day shows it. So a file saved a thousand times takes a short row here for each version, and only one content. A statement whose row is there again, as when what superseded it was purged, takes its content back.
+- `entities` holds each entity the file holds anything of, with its ID; `fields` each field, and `types` each type that a statement gave an entity, by name. Lists of entities are ordered by ID, through this table's index of IDs.
+- `statements` holds each statement in a row numbered as it came:
+  - its ID, its entity and its field;
+  - for a reference, the entity it refers to, and for a value of `org.nibkeep.type`, the type;
+  - the change that first asserted it, whose author wrote it ([Log](log.md)). It was recorded at that change's time;
+  - `millis` and `counter`, null but for a statement that a purge stated again ([Log](log.md#7-purging-values)). Its change is then the purge, from whose time on it shows, and these are the system time it was first recorded at;
+  - `superseded`, null while it is current, or the change of the earliest operation about its entity, or retraction of the earlier form, that superseded it ([Data model](model.md#5-operations));
+  - `replaced_by`, the statement that replaced it, by number: the first that the file took in.
+
+  Of changes that asserted it at the same time, the one with the smallest ID counts. Of two different statements with one ID, the one that counts is kept, under the first one's number ([Data model](model.md#6-current-values)). With the times of the changes, the table gives the state at any time: the statements recorded by then, less those superseded by then. The indexes find a statement by its ID, whole, as whoever makes a statement chooses its ID; an entity's statements of a field, the current ones first, so that reading them passes over none of the field's earlier values; the references of a field, and those to one entity; a field's current statements in every entity; what is of a type; and what a statement replaced.
+- `contents` holds the value and qualifiers of each current statement, as the canonical CBOR array `[value, qualifiers]` ([Encoding](encoding.md)). When a statement is superseded, its row goes: its content is read from the payload of its change, in the log file, when a history or a past day shows it. So a file saved a thousand times takes a short row in `statements` for each version, and only one content. A reference, or a type, without qualifiers has no row here, as its row in `statements` says it all. With qualifiers it has one, and keeps it when it is superseded. A statement whose content a purge took from the log file since is left out of what is read.
 - `blobs` finds the statements, current or not, whose value is a blob, by the first 8 bytes of `BLAKE3-keyed-hash(key, content hash)`, as a signed big-endian integer, under the key derived from the replica's storage key with the context `nibkeep 2026-12 contents`. What it finds is compared with the statement's own content. As nobody else knows the key, nobody can state many hashes that all lead here to one number.
 - `homes` holds what is in each folder, deleted or not: each file and folder with the folder that it is in, as the order of moves gives it ([Files and folders](files.md#2-where-a-file-is)), and the entity whose ID is the space's for the top. A change to a folder's home works out again the homes of the folders whose moves were or are skipped.
 - `asserted_again` holds the other changes that asserted a statement under an ID, besides the one in `statements`: the same statement, as devices running one migration at once do ([Data model](model.md#12-migrations)), or another, which only a faulty replica writes. A purge of the statement takes them all, so nothing asserted under its ID comes back ([Log](log.md#7-purging-values)).
-- `supersessions` holds supersessions of statements that the file did not hold under the entity the operation named: those that had not arrived; those held under another entity; all by an operation of the earlier form, which names none; and all by a retraction of secret statements, which supersedes none of the file's statements, all ordinary, only the secret ones opened beside it. Each row holds the statement's ID; the entity the operation named, as its ID's bytes, an empty byte string for the earlier form, or the single byte 1 for a retraction of secret statements; and the earliest such operation's time, kept as in `statements`. When a statement arrives, or arrives again with another entity (which only a faulty replica writes), its row takes the earliest time of those about its entity or of the earlier form; one asserted again with the same entity keeps its time ([Data model](model.md#5-operations)).
-- `replaced` holds what ordinary statements replaced where `replaced_by` in `statements` cannot, as when a statement was replaced by several or has not arrived. Together they are the edges of the statements' history ([Data model](model.md#5-operations)): a row here is a statement that an assertion superseded, with the ID of the statement that replaced it. Both are kept by their IDs, as either may not have arrived. What a secret statement replaced is sealed with it ([Log](log.md#5-payloads-and-secret-fields)), and kept in memory with it once it is opened, never in the file. Rows only add up, whatever order operations arrive in.
-- `removed` holds each retraction that named a statement, by which a value edited apart from its removal is found ([Data model](model.md#6-current-values)): the statement's ID; the entity the retraction named, kept as in `supersessions`; the change it came in, or 0 if it came in none; and the time it shows from, kept as in `statements`. Rows only add up, whatever order operations arrive in. With their indexes, `replaced` and `removed` tell whether a retraction took away a statement of an entity's field that another replaced. Only then may a value of the field be in conflict with a removal, and only then is its history read to find it.
+- `supersessions` holds supersessions of statements that the file did not hold under the entity the operation named: those that had not arrived; those held under another entity; all by an operation of the earlier form, which names none; and all by a retraction of secret statements, which supersedes none of the file's statements, all ordinary, only the secret ones opened beside it. Each row holds the statement's ID; the entity the operation named, as its ID's bytes, an empty byte string for the earlier form, or the single byte 1 for a retraction of secret statements; and the change of the earliest such operation. When a statement arrives, or arrives again with another entity (which only a faulty replica writes), its row takes the earliest change of those about its entity or of the earlier form; one asserted again with the same entity keeps its own ([Data model](model.md#5-operations)).
+- `replaced` holds what ordinary statements replaced where `replaced_by` in `statements` cannot, as when a statement was replaced by several or has not arrived: the statement that replaced another, by number, with the ID of the one it replaced. Together they are the edges of the statements' history ([Data model](model.md#5-operations)). What a secret statement replaced is sealed with it ([Log](log.md#5-payloads-and-secret-fields)), and kept in memory with it once it is opened, never in the file. Edges only add up, whatever order operations arrive in.
+- `removed` holds each retraction that named a statement, by which a value edited apart from its removal is found ([Data model](model.md#6-current-values)): the statement's ID; the entity the retraction named, kept as in `supersessions`; and the change it came in, from whose time on it shows. Rows only add up, whatever order operations arrive in. With their indexes, `replaced` and `removed` tell whether a retraction took away a statement of an entity's field that another replaced. Only then may a value of the field be in conflict with a removal, and only then is its history read to find it.
 - `mark` holds, in one row, how far into the log file the state file goes: the number of the last change it covers, with that row's `tag`, which tells whether it is the same log file; and the last row of `later` that it covers.
 - `indexed` holds each statement that search finds, by number: its entity, by number; the entity it shows under, by number, its own or, for merged entities, the one they were merged into ([Data model](model.md)); whether that entity is deleted, 1 or 0; its field, by number; the first 16 bytes of the digest of the BLAKE3 hash of its value in canonical CBOR ([Encoding](encoding.md)), which finds entities by value, and which a value that is a blob does not need, as `blobs` finds it; the words of its text, separated by spaces; and, for a field that can name an entity, the name it holds, lowercased, which finds entities by name. Words are compared ignoring case and accents, and split at every character that is not a letter or digit, so none holds a space. So search reads the entities its words find, and whether they are deleted, from the index alone. A merge, or a merge undone, moves the statements of the merged entities, and of those whose statements showed under them, to the entity they now show under, and looks again at the last-writer-wins fields of the merged entities, as which value was written last among them may change; other statements stay. Deleting or restoring an entity marks its rows.
 - `words` holds each word of each statement in `indexed`, by the statement's number, to find statements by a whole word, or by a word's beginning through the range of words that start with it.
-- `unapplied` holds the changes up to the mark whose operations the state file does not hold. A change is accepted on its header and its operations applied once its payload and key are there ([Log](log.md#2-accepting-changes)), so a change the state file covers may still be waiting for them.
-- `unsettled` holds the commits, by the numbers of their entities, that are not known to be whole ([Files and folders](files.md#8-commits)), so that finding those that are not reads no other. A commit gets its row with its `std.revision-of`, and again whenever another change asserts one of its statements under the same ID. It loses the row once all the parts it counts are here. One that a person takes in part keeps its row, as more of its parts may come. As with the indexes, a program that opens a file without this table makes it, with a row for every commit, and goes on without it if it cannot.
+- `unapplied` holds the changes up to the mark whose operations the state file does not hold: those that wait for their payload or key, those that add nothing and those that were set aside ([Log](log.md#2-accepting-changes)). A change leaves it once its operations are applied.
+- `unsettled` holds the commits, by the numbers of their entities, that are not known to be whole ([Files and folders](files.md#8-commits)), so that finding those that are not reads no other. A commit gets its row with its `std.revision-of`, and again whenever another change asserts one of its statements under the same ID. It loses the row once all the parts it counts are here. One that a person takes in part keeps its row, as more of its parts may come.
 - `indexed_fields` holds, in one row, the fields that were secret, those whose last writer won, those that held codes and those that took one value when the indexes were built, one field name per line. Indexes built with other special fields than the current ones are not searched. When the fields change, the statements of each field that became or stopped being one of these are taken out and, unless the field is secret, indexed again under the current rules, with what `noted_values` holds of it; other fields stay as they are. If that failed, they are brought up to date before the next change.
 - `noted_values` holds, of an entity's ordinary fields, by the entity their statements show under, those whose current statements hold a value that is the merge of edits made apart, or one that may be in conflict ([Data model](model.md#6-current-values)): edits of it that clash, an edit made apart from its removal, or several values of a field that takes one. Each row holds the entity and the field, by number, and whether either holds, 1 or 0; a field with neither has no row. A change updates the rows of the fields it touches, and of every field of entities that a merge, or a merge undone, moves; whether an edit was made apart from a removal is told by the log, and where it cannot tell, the value is noted as perhaps in conflict. A merged value is indexed in `indexed` as it shows, under its edit with the smallest ID, in place of the edits behind it. So search finds a merge's words, and a list of conflicts reads only the fields noted, with the secret values opened, which never reach the file. Secret fields, those whose last writer wins and an entity's types, deletion and merge are not noted.
 
@@ -678,8 +685,8 @@ SQLite keeps up to 32 MiB of the file in its page cache, taken as used, and up t
 - it has an earlier format version; one of a later version is never made anew, and the space does not open (section 1.6);
 - its mark's tag is not that of the change with the mark's number, or its mark is past the last number that the log file gave to a row of `later`, as SQLite's table `sqlite_sequence` keeps it after the rows are gone: it is ahead of the log file, or does not belong to it;
 - the row of `later` after the mark was deleted, as when a power cut took the state file's last commits after a program had let go of the rows that they covered: the log file no longer tells what the state file lacks;
-- it holds the operations of a change that was purged, as its statements' changes say, such as when a crash kept it from being written anew after the purge;
-- it is damaged: a statement that does not decode, or whose ID is not its row's, or anything that SQLite or the VFS finds damaged.
+- it holds, by its mark and `unapplied`, the operations of a change that was purged, was set aside or came to add nothing since the mark, such as when a crash kept it from being written anew after a purge;
+- it is damaged: a statement that does not decode or that its change did not make, a number that names nothing, or anything that SQLite or the VFS finds damaged.
 
 Damage found after opening fails what was reading, and the file is made again before the next change is applied, or when the space closes, by a program that has the space alone; any other marks the space (section 2).
 

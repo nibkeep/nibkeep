@@ -3696,6 +3696,7 @@ dependencies = [
  "nibkeep-sqlite-vfs",
  "nibkeep-testkit",
  "nibkeep-time",
+ "parking_lot",
  "proptest",
  "rusqlite",
  "thiserror 2.0.21",

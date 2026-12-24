@@ -592,6 +592,28 @@ impl Change {
 		self.open_checked(payload, key, keys)
 	}
 
+	/// Decrypts the change's payload, already known to be the change's, with the first of its
+	/// wrapped keys that opens it; `None` without any key.
+	///
+	/// # Errors
+	///
+	/// Returns the error of the last key if none opens the payload, as [`Change::open`] says.
+	pub fn open_with_any(
+		&self,
+		payload: &SealedPayload,
+		candidates: &[WrappedChangeKey],
+		keys: &SpaceKeys,
+	) -> Result<Option<Payload>, LogError> {
+		let mut last = None;
+		for key in candidates {
+			match self.open_checked(payload, key, keys) {
+				Ok(opened) => return Ok(Some(opened)),
+				Err(error) => last = Some(error),
+			}
+		}
+		last.map_or(Ok(None), Err)
+	}
+
 	/// Decrypts the change's payload, as [`Change::open`] does, for a payload already known
 	/// to be the change's.
 	pub(crate) fn open_checked(
