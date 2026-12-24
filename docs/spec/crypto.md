@@ -23,12 +23,12 @@ An envelope holds data encrypted with a key. It is the CBOR array `[1, nonce, ci
 | Item | Content |
 | --- | --- |
 | `1` | Suite 1: XChaCha20-Poly1305 ([draft-irtf-cfrg-xchacha-03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03)) |
-| `nonce` | A byte string of 24 random bytes, new for every envelope |
+| `nonce` | A byte string of 24 random bytes, new for every envelope, but for the wrapped key of a change (below) |
 | `ciphertext` | A byte string: the encrypted data followed by the 16-byte authentication tag |
 
 The *associated data* is authenticated but not stored in the envelope: opening fails unless the same bytes are given again. Formats use it to tie an envelope to its place, such as the ID of the record it belongs to, so an envelope copied elsewhere does not open.
 
-Every device chooses its nonces at random, without coordination.
+Every device chooses its nonces at random, without coordination. The key of a change is the one exception: every device wraps it under a nonce that the change's ID gives, which can never be used for two keys ([Log](log.md#1-changes)).
 
 **Wrapped keys.** A key encrypted with another key is an envelope whose plaintext is the 32 bytes of the key.
 

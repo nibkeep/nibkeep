@@ -9,7 +9,8 @@ use nibkeep_base::small::SmallSet;
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{
-	Ed25519Signature, Envelope, Key, KeyId, ShortKey, Signature, SigningKey, VerifyingKey, key_hash,
+	Ed25519Signature, Envelope, Key, KeyId, NONCE_LEN, ShortKey, Signature, SigningKey,
+	VerifyingKey, key_hash,
 };
 use nibkeep_time::Timestamp;
 
@@ -147,6 +148,21 @@ impl SealedPayload {
 	pub fn byte_len(&self) -> usize {
 		self.0.byte_len()
 	}
+
+	/// Its bytes, for a storage that keeps it in a column of its own: its envelope's nonce, then
+	/// its ciphertext.
+	#[must_use]
+	pub fn to_bytes(&self) -> Vec<u8> {
+		[self.0.nonce(), self.0.ciphertext()].concat()
+	}
+
+	/// The sealed payload with these bytes, as [`SealedPayload::to_bytes`] gives them; `None` if
+	/// they are too few.
+	#[must_use]
+	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let (nonce, ciphertext) = bytes.split_first_chunk()?;
+		Envelope::from_parts(*nonce, ciphertext.to_vec()).map(Self)
+	}
 }
 
 impl ToCbor for SealedPayload {
@@ -165,25 +181,58 @@ impl FromCbor for SealedPayload {
 /// and tied to the change's ID. It is stored and travels beside its change, so that
 /// purging can delete it while the change stays.
 ///
+/// Every replica wraps a change's key alike, under a nonce that the change's ID gives, so that
+/// one that stores it can leave the nonce out. The change's header holds the hash of the key,
+/// and the ID covers the header, so no nonce is ever used for two keys. A key that was wrapped
+/// under another nonce, as every one was before, opens all the same, and a replica that can
+/// open it keeps it wrapped as the others do.
+///
 /// In CBOR, a wrapped change key is an envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrappedChangeKey(Envelope);
 
+/// The nonce under which every replica wraps the key of a change.
+fn change_key_nonce(change: ChangeId) -> [u8; NONCE_LEN] {
+	let mut nonce = [0; NONCE_LEN];
+	nonce.copy_from_slice(&change.hash().digest()[..NONCE_LEN]);
+	nonce
+}
+
 impl WrappedChangeKey {
 	/// Wraps the key of a change with the space key of its epoch.
-	fn wrap(
-		space: SpaceId,
-		change: ChangeId,
-		change_key: &Key,
-		space_key: &Key,
-		rng: &mut impl CryptoRng,
-	) -> Self {
-		Self(Envelope::seal_key(
+	fn wrap(space: SpaceId, change: ChangeId, change_key: &Key, space_key: &Key) -> Self {
+		Self(Envelope::seal_key_at(
 			&change_keys_key(space_key),
 			change_key,
 			&associated_data(space, &change),
-			rng,
+			change_key_nonce(change),
 		))
+	}
+
+	/// The key as every replica wraps it, if it is the key of `change`, and `keys` hold the
+	/// space key of its epoch.
+	#[must_use]
+	pub fn rewrapped(&self, change: &Change, keys: &SpaceKeys) -> Option<Self> {
+		let key = self.unwrap(change, keys)?;
+		if self.to_stored(change.id()).is_some() {
+			return Some(self.clone());
+		}
+		let space_key = keys.get(change.epoch())?;
+		Some(Self::wrap(change.space(), change.id(), &key, space_key))
+	}
+
+	/// Its bytes without its nonce, for a storage that keeps them beside the change whose ID
+	/// gives the nonce; `None` if it was wrapped under another.
+	#[must_use]
+	pub fn to_stored(&self, change: ChangeId) -> Option<&[u8]> {
+		(*self.0.nonce() == change_key_nonce(change)).then(|| self.0.ciphertext())
+	}
+
+	/// The wrapped key of a change with these bytes, as [`WrappedChangeKey::to_stored`] gives
+	/// them; `None` if they are too few.
+	#[must_use]
+	pub fn from_stored(change: ChangeId, stored: &[u8]) -> Option<Self> {
+		Envelope::from_parts(change_key_nonce(change), stored.to_vec()).map(Self)
 	}
 
 	/// Unwraps the key of `change`, if `keys` hold the space key of its epoch and the key
@@ -392,8 +441,8 @@ impl Change {
 			}
 			Kind::Governing => ChangeSignature::Hybrid(author.sign(SIGNATURE_CONTEXT, &signed)),
 		};
-		let change = Self::from_parts(header, signature);
-		let key = WrappedChangeKey::wrap(space, change.id(), &change_key, space_key, rng);
+		let change = Self::signed(header, signature);
+		let key = WrappedChangeKey::wrap(space, change.id(), &change_key, space_key);
 		Parcel {
 			change,
 			payload: Some(payload),
@@ -402,7 +451,7 @@ impl Change {
 	}
 
 	/// Puts a change together, with its ID: the hash of its encoding.
-	fn from_parts(header: Header, signature: ChangeSignature) -> Self {
+	fn signed(header: Header, signature: ChangeSignature) -> Self {
 		let mut change = Self {
 			header,
 			signature,
@@ -749,6 +798,145 @@ impl FromCbor for Change {
 			Kind::Ordinary => ChangeSignature::Ed25519(Ed25519Signature::from_cbor(signature)?),
 			Kind::Governing => ChangeSignature::Hybrid(Signature::from_cbor(signature)?),
 		};
-		Ok(Self::from_parts(header, signature))
+		Ok(Self::signed(header, signature))
+	}
+}
+
+/// A change taken apart, for a storage that keeps the parts in columns of their own, and leaves
+/// out those that the rest of what it holds tells. Put together again, they are the same
+/// change, to the byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeParts {
+	/// The number of the space key that wraps the change's key.
+	pub epoch: u64,
+	/// The author's key as the header holds it, in canonical CBOR: the short key of an ordinary
+	/// change, the full key of a governing one.
+	pub author: Vec<u8>,
+	/// The changes that it builds on.
+	pub parents: SmallSet<ChangeId>,
+	/// The change's system time.
+	pub timestamp: Timestamp,
+	/// What the change is for.
+	pub kind: Kind,
+	/// The hash of its sealed payload.
+	pub payload_hash: Hash,
+	/// The hash of its key.
+	pub key_hash: Hash,
+	/// What it seals, purges and restores, in canonical CBOR: the header's items `[sealed,
+	/// purges]`, followed by `restores` if it restores anything; `None` if it does none of these,
+	/// as most changes.
+	pub rest: Option<Vec<u8>>,
+	/// The signature: the 64 bytes of an ordinary change's, or those of the two halves of a
+	/// governing change's, one after the other.
+	pub signature: Vec<u8>,
+}
+
+impl ChangeParts {
+	/// What the change with these parts purges.
+	///
+	/// # Errors
+	///
+	/// Returns an error if [`ChangeParts::rest`] does not have its form.
+	pub fn purges_in(rest: &[u8]) -> Result<Purges, cbor::Error> {
+		read_rest(Some(rest)).map(|(_, purges, _)| purges)
+	}
+}
+
+/// What a header holds besides what every change has: the statements it seals, what it purges,
+/// and what it restores.
+type Rest = (BTreeMap<StatementId, Hash>, Purges, Restores);
+
+/// Reads [`ChangeParts::rest`].
+fn read_rest(rest: Option<&[u8]>) -> Result<Rest, cbor::Error> {
+	const EXPECTED: &str = "the rest of a header: [sealed, purges], and restores if any";
+	let Some(rest) = rest else {
+		return Ok(Rest::default());
+	};
+	let Cbor::Array(items) = cbor::decode(rest)? else {
+		return Err(cbor::Error::Expected(EXPECTED));
+	};
+	let (sealed, purges, restores) = match items.as_slice() {
+		[sealed, purges] => (sealed, purges, Restores::default()),
+		[sealed, purges, restores] => (sealed, purges, Restores::from_cbor(restores)?),
+		_ => return Err(cbor::Error::Expected(EXPECTED)),
+	};
+	Ok((
+		read_by_statement(sealed, EXPECTED)?,
+		Purges::from_cbor(purges)?,
+		restores,
+	))
+}
+
+impl Change {
+	/// Takes the change apart, for a storage that keeps its parts.
+	#[must_use]
+	pub fn to_parts(&self) -> ChangeParts {
+		let header = &self.header;
+		let mut rest = vec![write_by_statement(&header.sealed), header.purges.to_cbor()];
+		if !header.restores.is_empty() {
+			rest.push(header.restores.to_cbor());
+		}
+		let any =
+			!(header.sealed.is_empty() && header.purges.is_empty() && header.restores.is_empty());
+		ChangeParts {
+			epoch: header.epoch,
+			author: cbor::to_vec(&header.author),
+			parents: header.parents.clone(),
+			timestamp: header.timestamp,
+			kind: header.kind,
+			payload_hash: header.payload_hash,
+			key_hash: header.key_hash,
+			rest: any.then(|| cbor::encode(&Cbor::Array(rest))),
+			signature: match &self.signature {
+				ChangeSignature::Ed25519(signature) => signature.as_bytes().to_vec(),
+				ChangeSignature::Hybrid(signature) => {
+					[&signature.ed25519_bytes()[..], signature.ml_dsa_bytes()].concat()
+				}
+			},
+		}
+	}
+
+	/// Puts together again a change of `space` that [`Change::to_parts`] took apart. Its
+	/// signature is not checked: a storage tells its own changes by other means.
+	///
+	/// # Errors
+	///
+	/// Returns an error if a part does not have its form.
+	pub fn from_parts(space: SpaceId, parts: ChangeParts) -> Result<Self, cbor::Error> {
+		const SIGNATURE: cbor::Error = cbor::Error::Expected("a signature of the change's kind");
+		let author = cbor::decode(&parts.author)?;
+		let (author, signature) = match parts.kind {
+			Kind::Ordinary => (
+				Author::Short(ShortKey::from_cbor(&author)?),
+				ChangeSignature::Ed25519(Ed25519Signature::from_bytes(
+					parts
+						.signature
+						.as_slice()
+						.try_into()
+						.map_err(|_| SIGNATURE)?,
+				)),
+			),
+			Kind::Governing => (
+				Author::Full(VerifyingKey::from_cbor(&author)?),
+				ChangeSignature::Hybrid(Signature::from_bytes(&parts.signature).ok_or(SIGNATURE)?),
+			),
+		};
+		let (sealed, purges, restores) = read_rest(parts.rest.as_deref())?;
+		Ok(Self::signed(
+			Header {
+				space,
+				epoch: parts.epoch,
+				author,
+				parents: parts.parents,
+				timestamp: parts.timestamp,
+				kind: parts.kind,
+				payload_hash: parts.payload_hash,
+				key_hash: parts.key_hash,
+				sealed,
+				purges,
+				restores,
+			},
+			signature,
+		))
 	}
 }
