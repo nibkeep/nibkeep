@@ -114,32 +114,32 @@ fn found(library: &Library, word: &str) -> usize {
 		.len()
 }
 
-/// The sequence of the last change stored in the log file at `log`.
+/// The number of the last change stored in the log file at `log`.
 fn last_row(log: &Path) -> i64 {
 	rusqlite::Connection::open(log)
 		.expect("opens")
-		.query_row("SELECT max(sequence) FROM changes", [], |row| row.get(0))
+		.query_row("SELECT max(n) FROM changes", [], |row| row.get(0))
 		.expect("reads")
 }
 
-/// Flips a bit in each change stored after the row `after`, up to the row `last`, in the
-/// closed log file at `log`. Returns how many it damaged.
+/// Flips a bit in the signature of each change stored after the row `after`, up to the row
+/// `last`, in the closed log file at `log`. Returns how many it damaged.
 fn damage_rows(log: &Path, after: i64, last: i64) -> usize {
 	let connection = rusqlite::Connection::open(log).expect("opens");
 	let rows: Vec<(i64, Vec<u8>)> = connection
-		.prepare("SELECT sequence, change FROM changes WHERE sequence > ?1 AND sequence <= ?2")
+		.prepare("SELECT n, signature FROM changes WHERE n > ?1 AND n <= ?2")
 		.expect("prepares")
 		.query_map([after, last], |row| Ok((row.get(0)?, row.get(1)?)))
 		.expect("reads")
 		.collect::<Result<_, _>>()
 		.expect("reads");
-	for (sequence, mut change) in rows.iter().cloned() {
-		let middle = change.len() / 2;
-		change[middle] ^= 0x08;
+	for (n, mut signature) in rows.iter().cloned() {
+		let middle = signature.len() / 2;
+		signature[middle] ^= 0x08;
 		connection
 			.execute(
-				"UPDATE changes SET change = ?1 WHERE sequence = ?2",
-				rusqlite::params![change, sequence],
+				"UPDATE changes SET signature = ?1 WHERE n = ?2",
+				rusqlite::params![signature, n],
 			)
 			.expect("writes");
 	}

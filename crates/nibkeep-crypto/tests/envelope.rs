@@ -2,7 +2,7 @@
 
 use crate::common::{FixedBytes, hex, rng};
 use nibkeep_base::cbor::{self, ToCbor, Value};
-use nibkeep_crypto::{CryptoError, Envelope, Key};
+use nibkeep_crypto::{CryptoError, Envelope, Key, NONCE_LEN};
 
 /// The test vector for XChaCha20-Poly1305 in draft-irtf-cfrg-xchacha-03, appendix A.3.1.
 mod vector {
@@ -61,6 +61,25 @@ fn every_envelope_gets_a_new_nonce() {
 	assert_ne!(first, second);
 	assert_eq!(*first.open(&key, b"").expect("opens"), b"same");
 	assert_eq!(*second.open(&key, b"").expect("opens"), b"same");
+}
+
+#[test]
+fn a_key_wrapped_at_a_given_nonce_is_wrapped_alike_by_all() {
+	let (wrapping, wrapped) = (key("wrapping"), key("wrapped"));
+	let nonce = [7; NONCE_LEN];
+	let envelope = Envelope::seal_key_at(&wrapping, &wrapped, b"record 1", nonce);
+	assert_eq!(
+		Envelope::seal_key_at(&wrapping, &wrapped, b"record 1", nonce),
+		envelope
+	);
+	assert_eq!(*envelope.nonce(), nonce);
+	// What a storage that knows the nonce keeps.
+	let stored = envelope.ciphertext().to_vec();
+	assert_eq!(stored.len(), 48);
+	let again = Envelope::from_parts(nonce, stored).expect("an envelope");
+	let opened = again.open_key(&wrapping, b"record 1").expect("opens");
+	assert!(opened.same_as(&wrapped));
+	assert_eq!(Envelope::from_parts(nonce, vec![0; 15]), None);
 }
 
 #[test]

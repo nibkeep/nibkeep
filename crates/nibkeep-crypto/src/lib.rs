@@ -21,7 +21,7 @@ mod signature;
 pub use blob::{
 	BLOB_CHUNK_LEN, BlobBlocks, BlobReader, SealedBlob, seal_blob, seal_compressed_blob,
 };
-pub use envelope::Envelope;
+pub use envelope::{Envelope, NONCE_LEN};
 pub use error::CryptoError;
 pub use key::{Key, key_hash};
 pub use page::{PAGE_NONCE_LEN, PAGE_TAG_LEN, PageCipher, RECORD_OVERHEAD};

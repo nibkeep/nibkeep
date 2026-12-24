@@ -14,7 +14,7 @@ A key is 32 bytes from a cryptographically secure random number generator. Space
 
 **Derived keys.** A key that serves more than one purpose is never used directly. Each purpose uses its own key, derived with BLAKE3 in key derivation mode: `BLAKE3-derive-key(context, key)`. The context is a text string that names the purpose. Context strings start with `nibkeep`, contain the month they were defined in, and name the purpose, such as `nibkeep 2026-10 record keys`. The specification of the format that uses each one fixes it.
 
-**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)).
+**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)), and keeps the first 16 bytes of each tag: a guess can only be tried on the replica itself, and one in 2¹²⁸ is right.
 
 ## 2. Envelopes
 
@@ -23,12 +23,12 @@ An envelope holds data encrypted with a key. It is the CBOR array `[1, nonce, ci
 | Item | Content |
 | --- | --- |
 | `1` | Suite 1: XChaCha20-Poly1305 ([draft-irtf-cfrg-xchacha-03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03)) |
-| `nonce` | A byte string of 24 random bytes, new for every envelope |
+| `nonce` | A byte string of 24 random bytes, new for every envelope, but for the wrapped key of a change (below) |
 | `ciphertext` | A byte string: the encrypted data followed by the 16-byte authentication tag |
 
 The *associated data* is authenticated but not stored in the envelope: opening fails unless the same bytes are given again. Formats use it to tie an envelope to its place, such as the ID of the record it belongs to, so an envelope copied elsewhere does not open.
 
-Every device chooses its nonces at random, without coordination.
+Every device chooses its nonces at random, without coordination. The key of a change is the one exception: every device wraps it under a nonce that the change's ID gives, which can never be used for two keys ([Log](log.md#1-changes)).
 
 **Wrapped keys.** A key encrypted with another key is an envelope whose plaintext is the 32 bytes of the key.
 
@@ -203,10 +203,10 @@ With the same blob key and nonce, the 82 bytes of this compressed blob hold 100 
 02202122232425262728292a2b2c2d2e2fa45e61074f53b148374b4c723f836390854afb09dae6b6e213c94ea1016c4d632026d00b776b857caf75807fa1253df3ae597fad3396fd6deb69a50ca30000001c
 ```
 
-For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the tag of `nibkeep` is, in hexadecimal:
+For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the first 16 bytes of the tag of `nibkeep` are, in hexadecimal:
 
 ```text
-8f044fed0112e471ec8c97afe530b2244760017541aeec81e9976ccc89b2dae0
+8f044fed0112e471ec8c97afe530b224
 ```
 
 For sealed records (section 7): take the key whose bytes are 0, 1, …, 31, the associated data of page 5 of a database ([Storage](storage.md#4-encrypted-databases)), which is the byte `D` followed by 5 as 8 bytes little-endian, and the nonce whose bytes are 32, 33, …, 55. The record `nibkeep` seals to these 47 bytes, in hexadecimal:

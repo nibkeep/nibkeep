@@ -7,67 +7,120 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
-use nibkeep_base::{EntityId, Hash, StatementId};
+use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, History, Kept, Kind, Parcel, SealedPayload, Status, Summary,
-	WrappedBlobKey, WrappedChangeKey, WrappedKey, next_of_author_one_by_one,
+	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload, Status,
+	Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_time::Timestamp;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::damage::{self, Damage};
+use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED};
 use crate::{Mark, StoreError, lines};
 
 /// The application ID that marks a log file: `NIBK`.
 pub(crate) const APPLICATION_ID: i64 = 0x4E49_424B;
 
 /// The version of the file format.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+
+/// The version before it, whose files are written anew ([`crate::version1`]).
+pub(crate) const VERSION_1: i64 = 1;
 
 /// The tables of a log file.
 ///
-/// A change's row holds the change and the tag this replica stored it with, its sealed
-/// payload as far as the replica has it, and, once it is accepted, its depth, what became of
-/// its payload (`status`: 0 pending, 1 applied, 2 adding nothing, 3 set aside), its time,
-/// whether it purges changes, and its kind (0 ordinary, 1 governing the space). A waiting
-/// change has no status. A row that changes moves to the end, so that the rows after a state
-/// file's mark are those that changed since.
+/// A row of `changes` is an accepted change, taken apart ([`crate::rows`]), with the tag this
+/// replica stored it with, its sealed payload and its key as far as the replica has them, its
+/// depth and what became of its payload (`status`: 0 pending, 1 applied, 2 adding nothing, 3 set
+/// aside). Its number is never given again, and one whose row changes later gets a row of
+/// `later`, so that a state file finds what changed since it last looked.
 ///
 /// The replicas' accounts of what they hold are indexed by the hash of each page, by which a
 /// sync asks for it.
+///
+/// The recipes and packs, and the purges that wait for another source of what they leave, are
+/// written by nothing yet.
 const TABLES: &str = "
 	CREATE TABLE changes (
-		sequence INTEGER PRIMARY KEY,
-		id BLOB NOT NULL UNIQUE,
-		change BLOB NOT NULL,
-		tag BLOB NOT NULL UNIQUE,
-		payload BLOB,
-		depth INTEGER,
-		status INTEGER,
-		millis INTEGER,
-		counter INTEGER,
-		purging INTEGER,
-		kind INTEGER
+		n INTEGER PRIMARY KEY AUTOINCREMENT,
+		id BLOB NOT NULL,
+		line INTEGER NOT NULL,
+		epoch INTEGER NOT NULL,
+		parents BLOB,
+		millis INTEGER NOT NULL,
+		counter INTEGER NOT NULL,
+		depth INTEGER NOT NULL,
+		status INTEGER NOT NULL,
+		kind INTEGER NOT NULL,
+		signature BLOB NOT NULL,
+		tag BLOB NOT NULL,
+		rest BLOB,
+		payload_hash BLOB,
+		key_hash BLOB NOT NULL,
+		recipe_hash BLOB,
+		key BLOB,
+		payload BLOB
 	);
-	CREATE INDEX changes_pending ON changes (id) WHERE status = 0;
-	CREATE INDEX changes_purging ON changes (id) WHERE status = 1 AND purging = 1;
-	CREATE INDEX changes_waiting ON changes (sequence) WHERE status IS NULL;
-	CREATE INDEX changes_by_time ON changes (millis, counter) WHERE status IS NOT NULL;
-	CREATE INDEX changes_governing ON changes (id) WHERE kind = 1 AND status IS NOT NULL;
-	CREATE INDEX changes_set_aside ON changes (id) WHERE status = 3;
+	CREATE INDEX changes_by_id ON changes (substr(id, 1, 8));
+	CREATE INDEX changes_by_line ON changes (line);
+	CREATE INDEX changes_pending ON changes (n) WHERE status = 0;
+	CREATE INDEX changes_purging ON changes (n) WHERE status = 1 AND rest IS NOT NULL;
+	CREATE INDEX changes_governing ON changes (n) WHERE kind = 1;
+	CREATE INDEX changes_set_aside ON changes (n) WHERE status = 3;
+	CREATE TABLE authors (
+		a INTEGER PRIMARY KEY,
+		id BLOB NOT NULL,
+		key BLOB NOT NULL UNIQUE
+	);
+	CREATE TABLE lines (
+		line INTEGER PRIMARY KEY,
+		author INTEGER NOT NULL
+	);
+	CREATE INDEX lines_by_author ON lines (author);
+	CREATE TABLE seen (
+		line INTEGER NOT NULL,
+		other INTEGER NOT NULL,
+		n INTEGER NOT NULL,
+		up_to INTEGER NOT NULL,
+		PRIMARY KEY (line, other, n)
+	) WITHOUT ROWID;
+	CREATE TABLE epochs (
+		e INTEGER PRIMARY KEY,
+		epoch BLOB NOT NULL UNIQUE
+	);
+	CREATE TABLE waiting (
+		id BLOB PRIMARY KEY NOT NULL,
+		change BLOB NOT NULL,
+		tag BLOB NOT NULL,
+		payload BLOB,
+		recipe BLOB
+	) WITHOUT ROWID;
 	CREATE TABLE change_keys (
 		change BLOB NOT NULL,
 		wrapped_key BLOB NOT NULL,
 		PRIMARY KEY (change, wrapped_key)
 	) WITHOUT ROWID;
+	CREATE TABLE recipes (
+		n INTEGER PRIMARY KEY,
+		sealed BLOB NOT NULL
+	);
+	CREATE TABLE packs (
+		n INTEGER PRIMARY KEY,
+		missing BLOB
+	);
+	CREATE TABLE later (
+		s INTEGER PRIMARY KEY AUTOINCREMENT,
+		n INTEGER NOT NULL
+	);
 	CREATE TABLE heads (
-		change BLOB PRIMARY KEY NOT NULL
-	) WITHOUT ROWID;
+		n INTEGER PRIMARY KEY
+	);
 	CREATE TABLE holders (
 		statement BLOB PRIMARY KEY NOT NULL,
-		change BLOB NOT NULL
+		n INTEGER NOT NULL
 	) WITHOUT ROWID;
 	CREATE TABLE purged (
 		kind INTEGER NOT NULL,
@@ -131,6 +184,9 @@ const TABLES: &str = "
 		PRIMARY KEY (kind, id)
 	) WITHOUT ROWID;
 	CREATE INDEX kept_by_purge ON kept (purge);
+	CREATE TABLE unfinished (
+		n INTEGER PRIMARY KEY
+	);
 	CREATE TABLE waits (
 		since INTEGER PRIMARY KEY,
 		wait INTEGER NOT NULL
@@ -197,22 +253,17 @@ const PURGED_STATEMENT: i64 = 1;
 const PURGED_BLOB: i64 = 2;
 
 /// The context of the key that tags stored changes, derived from the replica's storage key.
-const TAG_CONTEXT: &str = "nibkeep 2026-10 stored changes";
+pub(crate) const TAG_CONTEXT: &str = "nibkeep 2026-10 stored changes";
 
 /// How long to wait for another connection that holds the database.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many rows the check of a log file reads between two looks at whether to stop.
 const CHECK_STEP: usize = 256;
 
-/// How many times in a row the search for the next row of changes may fail before a repair
-/// gives up the rest ([`Salvage::sequences`]): enough to pass any sequence, as each failure
-/// doubles how far the next search starts.
-const SALVAGE_MISSES: u32 = 64;
-
 /// The tables of what this device alone knows, which no other replica could give back: a
-/// repair takes over what still reads of them.
-const DEVICE_TABLES: [&str; 8] = [
+/// repair takes over what still reads of them, and a file of version 1 written anew all.
+pub(crate) const DEVICE_TABLES: [&str; 8] = [
 	"verified_blobs",
 	"accounts",
 	"backup_accounts",
@@ -226,8 +277,8 @@ const DEVICE_TABLES: [&str; 8] = [
 /// What one save writes to the log file, besides what the log writes to it as its history.
 #[derive(Default)]
 pub(crate) struct Writes {
-	/// Waiting changes to add, with their sealed payloads and wrapped keys as far as the
-	/// log has them. Accepted changes are in the file already.
+	/// Changes to add if they wait for their parents, with their sealed payloads and wrapped
+	/// keys as far as the log has them: the accepted ones are in the file already.
 	pub(crate) changes: Vec<Parcel>,
 	/// Waiting changes whose sealed payloads or wrapped keys changed; the log saves what it
 	/// has of accepted ones itself.
@@ -284,14 +335,15 @@ fn kept_key(part: &Kept) -> (i64, Vec<u8>) {
 	}
 }
 
-/// A kept part in CBOR: a change as `[change, sealed payload or null, wrapped keys]`, and
-/// keys as the array of the wrapped keys.
+/// A kept part in CBOR: a change as `[change, sealed payload or null, wrapped keys, sealed
+/// recipe or null]`, and keys as the array of the wrapped keys. No change has a recipe yet.
 fn kept_part(part: &Kept) -> Vec<u8> {
 	let value = match part {
 		Kept::Change(parcel) => Cbor::Array(vec![
 			parcel.change.to_cbor(),
 			parcel.payload.as_ref().map_or(Cbor::Null, ToCbor::to_cbor),
 			Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
+			Cbor::Null,
 		]),
 		Kept::RecordKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
 		Kept::BlobKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
@@ -308,11 +360,11 @@ fn read_kept(kind: i64, id: &[u8], part: &[u8]) -> Result<Kept, StoreError> {
 			let Cbor::Array(items) = &value else {
 				return Err(damaged());
 			};
-			let [change, payload, keys] = items.as_slice() else {
+			let [change, payload, keys, Cbor::Null] = items.as_slice() else {
 				return Err(damaged());
 			};
 			let change = Change::from_cbor(change).map_err(|_| damaged())?;
-			if change.id() != change_id(id)? {
+			if *change.id().hash() != hash(id)? {
 				return Err(damaged());
 			}
 			let payload = match payload {
@@ -366,6 +418,8 @@ pub struct LogFile {
 	connection: Connection,
 	/// Where it is, beside which what a program found damaged in it is marked.
 	path: PathBuf,
+	/// The space, which each change names and no row does.
+	space: SpaceId,
 	/// The key that tags the changes this replica stores, so that it knows on reading them
 	/// that it wrote them, and need not check their signatures again.
 	tags: Key,
@@ -373,6 +427,9 @@ pub struct LogFile {
 	read: Cell<usize>,
 	/// Whether the transaction that has begun wrote anything.
 	wrote: Cell<bool>,
+	/// The number of the first change that the transaction that has begun accepted: what
+	/// changes of the rows from there on needs no row of `later`, as nobody has seen them.
+	first_new: Cell<Option<i64>>,
 }
 
 impl std::fmt::Debug for LogFile {
@@ -385,12 +442,11 @@ impl LogFile {
 	/// Opens the log file, creating it if it does not exist, with the replica's storage key.
 	/// A file that is not a log file of this version is refused before anything is written
 	/// to it.
-	pub(crate) fn open(path: &Path, storage: &Key) -> Result<Self, StoreError> {
+	pub(crate) fn open(path: &Path, space: SpaceId, storage: &Key) -> Result<Self, StoreError> {
 		let mut connection = Connection::open(path).map_err(database)?;
 		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
 		steady_plans(&connection).map_err(database)?;
-		let tags = storage.derive(TAG_CONTEXT);
-		initialize(&mut connection, &tags)?;
+		initialize(&mut connection)?;
 		let mode: String = connection
 			.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
 			.map_err(database)?;
@@ -404,9 +460,11 @@ impl LogFile {
 		Ok(Self {
 			connection,
 			path: path.to_owned(),
-			tags,
+			space,
+			tags: storage.derive(TAG_CONTEXT),
 			read: Cell::new(0),
 			wrote: Cell::new(false),
+			first_new: Cell::new(None),
 		})
 	}
 
@@ -448,6 +506,7 @@ impl LogFile {
 			return Err(StoreError::Transaction);
 		}
 		self.wrote.set(false);
+		self.first_new.set(None);
 		self.connection
 			.execute_batch("BEGIN IMMEDIATE")
 			.map_err(|error| self.failed(error))
@@ -546,13 +605,45 @@ impl LogFile {
 		self.read.get()
 	}
 
-	/// Reads a change from its columns `change` and `tag`, checked against them and its ID.
-	fn checked(&self, id: &[u8], encoded: &[u8], tag: &[u8]) -> Result<Change, StoreError> {
+	/// Puts a change together from its row, checked against its tag and its ID, with its sealed
+	/// payload if the replica has it.
+	fn change_in(&self, row: &ChangeRow) -> Result<(Change, Option<SealedPayload>), StoreError> {
 		self.read.set(self.read.get() + 1);
-		self.noted(decode_change(&self.tags, id, encoded, tag))
+		self.noted(
+			row.change(&self.connection, self.space)
+				.and_then(|(change, payload)| {
+					check_change(&self.tags, &cbor::to_vec(&change), &row.tag)?;
+					if change.id().hash().digest() != row.id {
+						return Err(StoreError::Damaged(
+							"a stored change does not have its ID".to_owned(),
+						));
+					}
+					Ok((change, payload))
+				}),
+		)
 	}
 
-	/// The wrapped keys stored for a change, known by the bytes of its ID.
+	/// The row of an accepted change.
+	fn row_of(&self, id: ChangeId) -> Result<Option<ChangeRow>, StoreError> {
+		rows::find(&self.connection, id).map_err(|error| self.failed(error))
+	}
+
+	/// The number of an accepted change.
+	fn number_of(&self, id: ChangeId) -> Result<Option<i64>, StoreError> {
+		rows::number_of(&self.connection, id).map_err(|error| self.failed(error))
+	}
+
+	/// The wrapped keys of an accepted change: the one in its row, or else those stored beside
+	/// it.
+	fn keys_in(&self, id: ChangeId, row: &ChangeRow) -> Result<Vec<WrappedChangeKey>, StoreError> {
+		match self.noted(row.key(id))? {
+			Some(key) => Ok(vec![key]),
+			None => self.keys_of(&id.hash().to_multihash()),
+		}
+	}
+
+	/// The wrapped keys stored beside a change, known by the bytes of its ID: those of a change
+	/// that waits, and of an accepted one whose row does not hold its one key.
 	fn keys_of(&self, change: &[u8]) -> Result<Vec<WrappedChangeKey>, StoreError> {
 		let mut query = self
 			.connection
@@ -573,15 +664,11 @@ impl LogFile {
 		Ok(keys)
 	}
 
-	/// The changes waiting for their parents, in the order the replica got them, with their
-	/// sealed payloads and wrapped keys.
+	/// The changes waiting for their parents, with their sealed payloads and wrapped keys.
 	pub(crate) fn waiting(&self) -> Result<Vec<Parcel>, StoreError> {
 		let mut query = self
 			.connection
-			.prepare(
-				"SELECT id, change, tag, payload FROM changes WHERE status IS NULL
-					ORDER BY sequence",
-			)
+			.prepare("SELECT id, change, tag, payload FROM waiting")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
@@ -596,8 +683,9 @@ impl LogFile {
 		let mut waiting = Vec::new();
 		for row in rows {
 			let (id, encoded, tag, payload) = row.map_err(|error| self.failed(error))?;
+			self.read.set(self.read.get() + 1);
 			waiting.push(Parcel {
-				change: self.checked(&id, &encoded, &tag)?,
+				change: self.noted(decode_waiting(&self.tags, &id, &encoded, &tag))?,
 				payload: self.noted(payload_from(payload))?,
 				keys: self.keys_of(&id)?,
 			});
@@ -605,49 +693,86 @@ impl LogFile {
 		Ok(waiting)
 	}
 
-	/// The applied changes in the rows after `sequence`, in their order.
-	pub(crate) fn applied_since(&self, sequence: i64) -> Result<Vec<ChangeId>, StoreError> {
-		self.ids(
-			"SELECT id FROM changes WHERE sequence > ?1 AND status = 1 ORDER BY sequence",
-			[sequence],
-		)
-	}
-
-	/// The pending changes in the rows after `sequence`, in their order.
-	pub(crate) fn pending_since(&self, sequence: i64) -> Result<Vec<ChangeId>, StoreError> {
-		self.ids(
-			"SELECT id FROM changes WHERE sequence > ?1 AND status = 0 ORDER BY sequence",
-			[sequence],
-		)
-	}
-
-	/// The changes that add nothing in the rows after `sequence`, in their order.
-	pub(crate) fn ignored_since(&self, sequence: i64) -> Result<Vec<ChangeId>, StoreError> {
-		self.ids(
-			"SELECT id FROM changes WHERE sequence > ?1 AND status = 2 ORDER BY sequence",
-			[sequence],
-		)
-	}
-
-	/// The sequence of the row with this tag, if one has it.
-	pub(crate) fn sequence_of(&self, tag: &[u8]) -> Result<Option<i64>, StoreError> {
-		self.connection
-			.query_row(
-				"SELECT sequence FROM changes WHERE tag = ?1",
-				[tag],
-				|row| row.get(0),
+	/// The changes with this status that a state file that goes as far as `mark` has not seen
+	/// so: those accepted after it, and those whose rows changed after it, in the order of
+	/// their numbers.
+	fn since(&self, mark: Option<&Mark>, status: Status) -> Result<Vec<ChangeId>, StoreError> {
+		let (change, later) = mark.map_or((0, 0), |mark| (mark.change, mark.later));
+		let mut query = self
+			.connection
+			.prepare_cached(
+				"SELECT n, id FROM changes WHERE n > ?1 AND status = ?3
+				UNION SELECT c.n, c.id FROM later l JOIN changes c ON c.n = l.n
+					WHERE l.s > ?2 AND c.status = ?3
+				ORDER BY 1",
 			)
-			.optional()
-			.map_err(|error| self.failed(error))
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([change, later, status_to(status)], |row| {
+				row.get::<_, Vec<u8>>(1)
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut ids = Vec::new();
+		for row in rows {
+			ids.push(self.noted(rows::change_id(&row.map_err(|error| self.failed(error))?))?);
+		}
+		Ok(ids)
 	}
 
-	/// The latest time of an accepted change, from which the space's clock resumes.
+	/// The changes applied after `mark`, as [`LogFile::since`] finds them.
+	pub(crate) fn applied_since(&self, mark: Option<&Mark>) -> Result<Vec<ChangeId>, StoreError> {
+		self.since(mark, Status::Applied)
+	}
+
+	/// The changes pending after `mark`, as [`LogFile::since`] finds them.
+	pub(crate) fn pending_since(&self, mark: Option<&Mark>) -> Result<Vec<ChangeId>, StoreError> {
+		self.since(mark, Status::Pending)
+	}
+
+	/// The changes that came to add nothing after `mark`, as [`LogFile::since`] finds them.
+	pub(crate) fn ignored_since(&self, mark: Option<&Mark>) -> Result<Vec<ChangeId>, StoreError> {
+		self.since(mark, Status::Ignored)
+	}
+
+	/// The last number that the file gave to a row of a table that never gives one again, or
+	/// 0, also after the row is gone.
+	fn last_number(&self, table: &str) -> Result<i64, StoreError> {
+		let last: Option<i64> = self
+			.connection
+			.prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = ?1")
+			.and_then(|mut query| query.query_row([table], |row| row.get(0)).optional())
+			.map_err(|error| self.failed(error))?;
+		Ok(last.unwrap_or(0))
+	}
+
+	/// Whether the file is the one that a state file with this mark goes with, and tells all
+	/// that changed in it since: the change with the mark's number has its tag; the file gave a
+	/// row of `later` the mark's number; and the next such row is still there, if one was given
+	/// a number. A power cut may take the last commits of a state file, but none of the log
+	/// file's, which may have let go of rows that the state file then lacks again.
+	pub(crate) fn goes_with(&self, mark: &Mark) -> Result<bool, StoreError> {
+		let tag: Option<Vec<u8>> = self
+			.connection
+			.prepare_cached("SELECT tag FROM changes WHERE n = ?1")
+			.and_then(|mut query| query.query_row([mark.change], |row| row.get(0)).optional())
+			.map_err(|error| self.failed(error))?;
+		if tag.as_ref() != Some(&mark.tag) {
+			return Ok(false);
+		}
+		let last = self.last_number("later")?;
+		Ok(last == mark.later
+			|| last > mark.later
+				&& self.exists("SELECT 1 FROM later WHERE s = ?1", mark.later + 1)?)
+	}
+
+	/// The latest time of an accepted change, from which the space's clock resumes: that of a
+	/// head, as a change is later than those it builds on.
 	pub(crate) fn latest(&self) -> Result<Option<Timestamp>, StoreError> {
 		let latest: Option<(i64, u32)> = self
 			.connection
 			.query_row(
-				"SELECT millis, counter FROM changes WHERE status IS NOT NULL
-					ORDER BY millis DESC, counter DESC LIMIT 1",
+				"SELECT c.millis, c.counter FROM heads h JOIN changes c ON c.n = h.n
+					ORDER BY c.millis DESC, c.counter DESC LIMIT 1",
 				[],
 				|row| Ok((row.get(0)?, row.get(1)?)),
 			)
@@ -656,21 +781,37 @@ impl LogFile {
 		Ok(latest.map(|(millis, counter)| Timestamp::new(millis.cast_unsigned(), counter)))
 	}
 
-	/// Where the last change in the file is, if it holds any.
+	/// How far the file goes, if it holds an accepted change.
 	pub(crate) fn last(&self) -> Result<Option<Mark>, StoreError> {
-		self.connection
-			.query_row(
-				"SELECT sequence, tag FROM changes ORDER BY sequence DESC LIMIT 1",
-				[],
-				|row| {
-					Ok(Mark {
-						sequence: row.get(0)?,
-						tag: row.get(1)?,
-					})
-				},
-			)
-			.optional()
-			.map_err(|error| self.failed(error))
+		let last: Option<(i64, Vec<u8>)> = self
+			.connection
+			.prepare_cached("SELECT n, tag FROM changes ORDER BY n DESC LIMIT 1")
+			.and_then(|mut query| {
+				query
+					.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+					.optional()
+			})
+			.map_err(|error| self.failed(error))?;
+		last.map(|(change, tag)| {
+			Ok(Mark {
+				change,
+				tag,
+				later: self.last_number("later")?,
+			})
+		})
+		.transpose()
+	}
+
+	/// Lets go of the rows of `later` that the state file covered as it was last closed, which
+	/// `mark` tells: for a program that has the space alone, so that no other state file asks
+	/// for them.
+	pub(crate) fn forget_later(&mut self, mark: &Mark) -> Result<(), StoreError> {
+		if !self.exists("SELECT 1 FROM later WHERE s <= ?1", mark.later)? {
+			return Ok(());
+		}
+		self.begin()?;
+		self.write("DELETE FROM later WHERE s <= ?1", [mark.later])?;
+		self.commit()
 	}
 
 	/// The wrapped keys.
@@ -1068,11 +1209,15 @@ impl LogFile {
 
 	fn save_in_transaction(&self, writes: &Writes) -> Result<(), StoreError> {
 		for parcel in &writes.changes {
+			// One that was accepted has its row already.
+			if self.number_of(parcel.id())?.is_some() {
+				continue;
+			}
 			let encoded = cbor::to_vec(&parcel.change);
-			let tag = self.tags.tag(&encoded);
+			let tag = self.tags.short_tag(&encoded);
 			let id = parcel.id().hash().to_multihash();
 			let inserted = self.write(
-				"INSERT OR IGNORE INTO changes (id, change, tag, payload) VALUES (?1, ?2, ?3, ?4)",
+				"INSERT OR IGNORE INTO waiting (id, change, tag, payload) VALUES (?1, ?2, ?3, ?4)",
 				params![
 					id,
 					encoded,
@@ -1087,16 +1232,14 @@ impl LogFile {
 		for parcel in &writes.completed {
 			let id = parcel.id().hash().to_multihash();
 			self.write(
-				"UPDATE changes SET payload = ?2,
-					sequence = (SELECT max(sequence) + 1 FROM changes)
-					WHERE id = ?1",
+				"UPDATE waiting SET payload = ?2 WHERE id = ?1",
 				params![id, parcel.payload.as_ref().map(cbor::to_vec)],
 			)?;
 			self.replace_change_keys(&id, &parcel.keys)?;
 		}
 		for id in &writes.rejected {
 			let id = id.hash().to_multihash();
-			self.write("DELETE FROM changes WHERE id = ?1", params![id])?;
+			self.write("DELETE FROM waiting WHERE id = ?1", params![id])?;
 			self.replace_change_keys(&id, &[])?;
 		}
 		for (statement, wrapped_keys) in &writes.wrapped_keys {
@@ -1250,7 +1393,7 @@ impl LogFile {
 		for row in rows {
 			let (kind, id, purge, part, received) = row.map_err(|error| self.failed(error))?;
 			kept.push(KeptRow {
-				purge: self.noted(change_id(&purge))?,
+				purge: ChangeId::from_hash(self.noted(hash(&purge))?),
 				part: self.noted(read_kept(kind, &id, &part))?,
 				received: u64::try_from(received).unwrap_or(0),
 			});
@@ -1294,7 +1437,7 @@ impl LogFile {
 		Ok(())
 	}
 
-	/// Replaces the wrapped keys stored for a change, known by the bytes of its ID.
+	/// Replaces the wrapped keys stored beside a change, known by the bytes of its ID.
 	fn replace_change_keys(
 		&self,
 		change: &[u8],
@@ -1341,11 +1484,10 @@ impl LogFile {
 	}
 
 	/// Reads the whole file and tells what it finds wrong, nothing if it is sound: SQLite's
-	/// own check of the database; each change against its tag and ID, its sealed payload
-	/// against the hash that its header holds, and the columns that its header tells: its
-	/// time, its kind, whether it purges changes, and its depth and place from its parents'; and every
-	/// stored key, page of an account and part kept from a purge, which must decode. What
-	/// the file derives from the changes, such as their statuses and the heads, is not
+	/// own check of the database; each change, put together again, against its tag and ID, which
+	/// covers its sealed payload, and its status, its depth and its place from its parents'; and
+	/// every waiting change, stored key, author, page of an account and part kept from a purge,
+	/// which must decode. What the file derives from the changes, such as the heads, is not
 	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
 	/// repair ([`crate::damage`]).
 	pub(crate) fn check(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
@@ -1361,6 +1503,8 @@ impl LogFile {
 			Err(error) => problems.push(damage_text(error)),
 		}
 		let decoded = [
+			self.check_waiting(),
+			self.check_authors(),
 			self.decodes::<WrappedChangeKey>("SELECT wrapped_key FROM change_keys", "change key"),
 			self.decodes::<WrappedKey>("SELECT wrapped_key FROM wrapped_keys", "key"),
 			self.decodes::<WrappedBlobKey>("SELECT wrapped_key FROM blob_keys", "blob key"),
@@ -1375,14 +1519,11 @@ impl LogFile {
 		Some(problems)
 	}
 
-	/// Checks every change, as [`LogFile::check`] says.
+	/// Checks every accepted change, as [`LogFile::check`] says.
 	fn check_changes(&self, stop: &dyn Fn() -> bool) -> Result<Option<Vec<String>>, StoreError> {
 		let mut query = self
 			.connection
-			.prepare(
-				"SELECT id, change, tag, payload, depth, status, millis, counter, purging, kind
-					FROM changes ORDER BY sequence",
-			)
+			.prepare(&format!("SELECT {COLUMNS} FROM {JOINED} ORDER BY c.n"))
 			.map_err(|error| self.failed(error))?;
 		let mut rows = query.query([]).map_err(|error| self.failed(error))?;
 		let mut problems = Vec::new();
@@ -1392,24 +1533,8 @@ impl LogFile {
 			if read.is_multiple_of(CHECK_STEP) && stop() {
 				return Ok(None);
 			}
-			let columns = (|| -> rusqlite::Result<StoredRow> {
-				Ok(StoredRow {
-					id: row.get(0)?,
-					change: row.get(1)?,
-					tag: row.get(2)?,
-					payload: row.get(3)?,
-					numbers: [
-						row.get(4)?,
-						row.get(5)?,
-						row.get(6)?,
-						row.get(7)?,
-						row.get(8)?,
-						row.get(9)?,
-					],
-				})
-			})();
-			let checked = match columns {
-				Ok(columns) => self.check_row(&columns),
+			let checked = match ChangeRow::read(row) {
+				Ok(row) => self.check_row(&row),
 				Err(error) => Err(format!("a stored change does not read: {error}")),
 			};
 			if let Err(problem) = checked {
@@ -1420,40 +1545,14 @@ impl LogFile {
 	}
 
 	/// Checks a change's row, as [`LogFile::check`] says: what is wrong with it, if anything.
-	fn check_row(&self, row: &StoredRow) -> Result<(), String> {
-		let change =
-			decode_change(&self.tags, &row.id, &row.change, &row.tag).map_err(damage_text)?;
+	fn check_row(&self, row: &ChangeRow) -> Result<(), String> {
+		let (change, _) = self.change_in(row).map_err(damage_text)?;
 		let id = change.id();
 		let wrong = |what: &str| format!("the stored change {id}: {what}");
-		if let Some(payload) = &row.payload {
-			match payload_from(Some(payload.clone())) {
-				Ok(Some(payload)) if payload.hash() == *change.payload_hash() => {}
-				Ok(_) => return Err(wrong("its sealed payload is not its own")),
-				Err(error) => return Err(wrong(&damage_text(error))),
-			}
-		}
-		let [depth, status, millis, counter, purging, kind] = row.numbers;
-		let Some(status) = status else {
-			// A change that waits for its parents has none of the columns of an accepted
-			// one.
-			if row.numbers.iter().any(Option::is_some) {
-				return Err(wrong("it waits, but has the columns of an accepted change"));
-			}
-			return Ok(());
-		};
-		status_from(status).map_err(|error| wrong(&damage_text(error)))?;
-		let timestamp = change.timestamp();
-		if millis != Some(timestamp.millis().cast_signed())
-			|| counter != Some(i64::from(timestamp.counter()))
-		{
-			return Err(wrong("its stored time is not its own"));
-		}
-		if purging != Some(i64::from(!change.purges().changes.is_empty())) {
-			return Err(wrong("whether it purges changes is stored wrong"));
-		}
-		if kind != Some(kind_to(change.kind())) {
-			return Err(wrong("its stored kind is not its own"));
-		}
+		let sound =
+			|checked: Result<(), StoreError>| checked.map_err(|error| wrong(&damage_text(error)));
+		sound(status_from(row.status).map(drop))?;
+		sound(row.key(id).map(drop))?;
 		let mut deepest = 0_u64;
 		for parent in change.parents() {
 			match History::depth(self, *parent) {
@@ -1467,8 +1566,42 @@ impl LogFile {
 				Err(error) => return Err(wrong(&damage_text(error))),
 			}
 		}
-		if depth != i64::try_from(deepest + 1).ok() {
+		if i64::try_from(deepest + 1) != Ok(row.depth) {
 			return Err(wrong("its stored depth does not follow from its parents'"));
+		}
+		Ok(())
+	}
+
+	/// Checks the changes that wait for their parents, each against its tag and ID, and its
+	/// sealed payload against the hash that its header holds.
+	fn check_waiting(&self) -> Result<(), StoreError> {
+		for parcel in self.waiting()? {
+			if let Some(payload) = &parcel.payload
+				&& payload.hash() != *parcel.change.payload_hash()
+			{
+				return Err(self.damaged(format!(
+					"the stored change {}: its sealed payload is not its own",
+					parcel.id()
+				)));
+			}
+		}
+		Ok(())
+	}
+
+	/// Checks the ID of each author's key.
+	fn check_authors(&self) -> Result<(), StoreError> {
+		let mut query = self
+			.connection
+			.prepare("SELECT id, key FROM authors")
+			.map_err(|error| self.failed(error))?;
+		let mut authors = query.query([]).map_err(|error| self.failed(error))?;
+		while let Some(row) = authors.next().map_err(|error| self.failed(error))? {
+			let read =
+				(|| -> rusqlite::Result<(Vec<u8>, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) })();
+			let (id, key) = read.map_err(|error| self.failed(error))?;
+			if rows::author_id(&key).is_none_or(|of_key| of_key.as_bytes().as_slice() != id) {
+				return Err(self.damaged("a stored author's key"));
+			}
 		}
 		Ok(())
 	}
@@ -1490,7 +1623,7 @@ impl LogFile {
 	}
 
 	/// Takes in the rows of what this device alone knows, as a repair read them from the
-	/// damaged file ([`Salvage::device_rows`]), in a transaction of its own: a row that does
+	/// damaged file ([`crate::salvage::Salvage::device_rows`]), in a transaction of its own: a row that does
 	/// not go in is left out, and the others go in all the same.
 	pub(crate) fn take_device_rows(
 		&mut self,
@@ -1514,24 +1647,55 @@ impl LogFile {
 		self.commit()
 	}
 
-	/// The changes that a query of their IDs finds.
-	fn ids(
+	/// Takes in the rows of a table that a file of version 1 held as this one does, in the
+	/// transaction that has begun ([`crate::version1`]).
+	pub(crate) fn take_rows(
 		&self,
-		sql: &str,
-		parameters: impl rusqlite::Params,
-	) -> Result<Vec<ChangeId>, StoreError> {
+		table: &str,
+		rows: &[Vec<rusqlite::types::Value>],
+	) -> Result<(), StoreError> {
+		let Some(first) = rows.first() else {
+			return Ok(());
+		};
+		let marks = vec!["?"; first.len()].join(", ");
+		let sql = format!("INSERT INTO {table} VALUES ({marks})");
+		for row in rows {
+			self.write(&sql, rusqlite::params_from_iter(row.iter()))?;
+		}
+		Ok(())
+	}
+
+	/// The accepted changes whose digests a query finds, ordered by their IDs.
+	fn ids(&self, sql: &str) -> Result<Vec<ChangeId>, StoreError> {
 		let mut query = self
 			.connection
 			.prepare_cached(sql)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
-			.query_map(parameters, |row| row.get::<_, Vec<u8>>(0))
+			.query_map([], |row| row.get::<_, Vec<u8>>(0))
 			.map_err(|error| self.failed(error))?;
 		let mut ids = Vec::new();
 		for row in rows {
-			ids.push(self.noted(change_id(&row.map_err(|error| self.failed(error))?))?);
+			ids.push(self.noted(rows::change_id(&row.map_err(|error| self.failed(error))?))?);
 		}
+		ids.sort_unstable();
 		Ok(ids)
+	}
+
+	/// The hashes that the table `purged` holds of a kind, in their order.
+	fn purged_hashes(&self, kind: i64) -> Result<Vec<Hash>, StoreError> {
+		let mut query = self
+			.connection
+			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([kind], |row| row.get::<_, Vec<u8>>(0))
+			.map_err(|error| self.failed(error))?;
+		let mut hashes = Vec::new();
+		for row in rows {
+			hashes.push(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
+		}
+		Ok(hashes)
 	}
 
 	/// Whether a query with one parameter finds a row.
@@ -1542,23 +1706,66 @@ impl LogFile {
 			.map_err(|error| self.failed(error))
 	}
 
-	/// Gives an accepted change its place among the lines ([`lines`]), with the places that
-	/// changes before it lack, as those that an earlier program kept.
-	fn place(&self, change: &Change) -> Result<(), StoreError> {
-		let placed = lines::add(&self.connection, change).map_err(|error| self.failed(error))?;
-		if !placed {
-			place_all(&self.connection, &self.tags).map_err(|error| self.failed(error))?;
+	/// The number of the row of a small table whose column holds `value`, or that of a new row,
+	/// which `insert` writes.
+	fn numbered(
+		&self,
+		find: &str,
+		insert: &str,
+		value: &[u8],
+		parameters: impl rusqlite::Params,
+	) -> Result<i64, StoreError> {
+		let found: Option<i64> = self
+			.connection
+			.prepare_cached(find)
+			.and_then(|mut query| query.query_row([value], |row| row.get(0)).optional())
+			.map_err(|error| self.failed(error))?;
+		if let Some(found) = found {
+			return Ok(found);
+		}
+		self.write(insert, parameters)?;
+		Ok(self.connection.last_insert_rowid())
+	}
+
+	/// Keeps beside an accepted change the wrapped keys that its row does not hold, in place of
+	/// those kept there before.
+	fn keep_beside(&self, id: ChangeId, keys: &[WrappedChangeKey]) -> Result<(), StoreError> {
+		let beside = if key_in_row(id, keys).is_some() {
+			&[]
+		} else {
+			keys
+		};
+		self.replace_change_keys(&id.hash().to_multihash(), beside)
+	}
+
+	/// Notes that the row of the change with the number `n` changed, for a state file that
+	/// covers it: not if this very transaction accepted it.
+	fn note_later(&self, n: i64) -> Result<(), StoreError> {
+		if self.first_new.get().is_none_or(|first| n < first) {
+			self.write("INSERT INTO later (n) VALUES (?1)", [n])?;
 		}
 		Ok(())
 	}
 
-	/// Moves a change's row to the end of the file.
-	fn move_to_end(&self, id: &[u8]) -> Result<(), StoreError> {
-		self.write(
-			"UPDATE changes SET sequence = (SELECT max(sequence) + 1 FROM changes) WHERE id = ?1",
-			params![id],
-		)?;
-		Ok(())
+	/// The hash of the sealed payload in the row of the change with the number `n`, which its
+	/// row is to hold in its place once the payload goes; or the one that it holds already.
+	fn payload_hash_of(&self, n: i64) -> Result<Vec<u8>, StoreError> {
+		let row = rows::at(&self.connection, n)
+			.map_err(|error| self.failed(error))?
+			.ok_or_else(|| self.damaged("a stored change is gone"))?;
+		let hash = row
+			.payload()
+			.and_then(|payload| row.payload_hash(payload.as_ref()));
+		Ok(self.noted(hash)?.digest().to_vec())
+	}
+}
+
+/// The wrapped key that the row of a change holds, if that is all that the replica has of its
+/// keys, as mostly; the others are stored beside it.
+fn key_in_row(id: ChangeId, keys: &[WrappedChangeKey]) -> Option<&[u8]> {
+	match keys {
+		[key] => key.to_stored(id),
+		_ => None,
 	}
 }
 
@@ -1566,58 +1773,37 @@ impl History for LogFile {
 	type Error = StoreError;
 
 	fn get(&self, id: ChangeId) -> Result<Option<Cow<'_, Accepted>>, StoreError> {
-		let id = id.hash().to_multihash();
-		let row = self
-			.connection
-			.prepare_cached(
-				"SELECT change, tag, payload, depth, status FROM changes
-					WHERE id = ?1 AND status IS NOT NULL",
-			)
-			.and_then(|mut statement| {
-				statement
-					.query_row([&id], |row| {
-						Ok((
-							row.get::<_, Vec<u8>>(0)?,
-							row.get::<_, Vec<u8>>(1)?,
-							row.get::<_, Option<Vec<u8>>>(2)?,
-							row.get::<_, i64>(3)?,
-							row.get::<_, i64>(4)?,
-						))
-					})
-					.optional()
-			})
-			.map_err(|error| self.failed(error))?;
-		let Some((encoded, tag, payload, depth, status)) = row else {
+		let Some(row) = self.row_of(id)? else {
 			return Ok(None);
 		};
+		let (change, payload) = self.change_in(&row)?;
 		Ok(Some(Cow::Owned(Accepted {
-			change: self.checked(&id, &encoded, &tag)?,
-			depth: u64::try_from(depth).map_err(|_| self.damaged("a stored depth is negative"))?,
-			payload: self.noted(payload_from(payload))?,
-			keys: self.keys_of(&id)?,
-			status: self.noted(status_from(status))?,
+			change,
+			depth: u64::try_from(row.depth)
+				.map_err(|_| self.damaged("a stored depth is negative"))?,
+			payload,
+			keys: self.keys_in(id, &row)?,
+			status: self.noted(status_from(row.status))?,
 		})))
 	}
 
 	fn change(&self, id: ChangeId) -> Result<Option<Cow<'_, Change>>, StoreError> {
-		let id = id.hash().to_multihash();
-		let row = self
-			.connection
-			.prepare_cached("SELECT change, tag FROM changes WHERE id = ?1 AND status IS NOT NULL")
-			.and_then(|mut statement| {
-				statement
-					.query_row([&id], |row| {
-						Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-					})
-					.optional()
-			})
-			.map_err(|error| self.failed(error))?;
-		row.map(|(encoded, tag)| Ok(Cow::Owned(self.checked(&id, &encoded, &tag)?)))
+		self.row_of(id)?
+			.map(|row| Ok(Cow::Owned(self.change_in(&row)?.0)))
 			.transpose()
 	}
 
 	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<Option<bool>, StoreError> {
-		lines::builds_on(&self.connection, later, earlier).map_err(|error| self.failed(error))
+		let told = (|| {
+			let Some(later) = lines::placed(&self.connection, later)? else {
+				return Ok(None);
+			};
+			let Some(earlier) = lines::placed(&self.connection, earlier)? else {
+				return Ok(None);
+			};
+			lines::follows(&self.connection, later, earlier).map(Some)
+		})();
+		told.map_err(|error| self.failed(error))
 	}
 
 	fn next_of_author(
@@ -1625,21 +1811,20 @@ impl History for LogFile {
 		change: ChangeId,
 		at_most: usize,
 	) -> Result<Vec<ChangeId>, StoreError> {
-		let next = lines::next_of_author(&self.connection, change, at_most)
-			.map_err(|error| self.failed(error))?;
-		let Some(next) = next else {
-			return next_of_author_one_by_one(self, change, at_most);
-		};
-		next.iter().map(|id| self.noted(change_id(id))).collect()
+		lines::next_of_author(&self.connection, change, at_most)
+			.map_err(|error| self.failed(error))?
+			.iter()
+			.map(|id| self.noted(rows::change_id(id)))
+			.collect()
 	}
 
 	fn status(&self, id: ChangeId) -> Result<Option<Status>, StoreError> {
 		let status: Option<i64> = self
 			.connection
-			.prepare_cached("SELECT status FROM changes WHERE id = ?1 AND status IS NOT NULL")
+			.prepare_cached(&format!("SELECT c.status FROM changes c WHERE {BY_ID}"))
 			.and_then(|mut query| {
 				query
-					.query_row([id.hash().to_multihash()], |row| row.get(0))
+					.query_row([id.hash().digest()], |row| row.get(0))
 					.optional()
 			})
 			.map_err(|error| self.failed(error))?;
@@ -1649,10 +1834,10 @@ impl History for LogFile {
 	fn depth(&self, id: ChangeId) -> Result<Option<u64>, StoreError> {
 		let depth: Option<i64> = self
 			.connection
-			.prepare_cached("SELECT depth FROM changes WHERE id = ?1 AND status IS NOT NULL")
+			.prepare_cached(&format!("SELECT c.depth FROM changes c WHERE {BY_ID}"))
 			.and_then(|mut statement| {
 				statement
-					.query_row([id.hash().to_multihash()], |row| row.get(0))
+					.query_row([id.hash().digest()], |row| row.get(0))
 					.optional()
 			})
 			.map_err(|error| self.failed(error))?;
@@ -1664,27 +1849,32 @@ impl History for LogFile {
 	}
 
 	fn contains(&self, id: ChangeId) -> Result<bool, StoreError> {
-		self.exists(
-			"SELECT 1 FROM changes WHERE id = ?1 AND status IS NOT NULL",
-			id.hash().to_multihash(),
-		)
+		Ok(self.number_of(id)?.is_some())
 	}
 
 	fn ids(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM changes WHERE status IS NOT NULL ORDER BY id",
-			[],
-		)
+		LogFile::ids(self, "SELECT id FROM changes")
 	}
 
 	fn summaries(&self) -> Result<Vec<Summary>, StoreError> {
+		// The changes whose keys are not in their rows: few, or none.
+		let mut beside = BTreeSet::new();
+		{
+			let mut query = self
+				.connection
+				.prepare_cached("SELECT DISTINCT change FROM change_keys")
+				.map_err(|error| self.failed(error))?;
+			let rows = query
+				.query_map([], |row| row.get::<_, Vec<u8>>(0))
+				.map_err(|error| self.failed(error))?;
+			for row in rows {
+				beside.insert(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
+			}
+		}
 		let mut query = self
 			.connection
 			.prepare_cached(
-				"SELECT id, millis, depth, payload IS NOT NULL,
-					EXISTS (SELECT 1 FROM change_keys WHERE change_keys.change = changes.id)
-				FROM changes WHERE status IS NOT NULL ORDER BY id",
+				"SELECT id, millis, depth, payload IS NOT NULL, key IS NOT NULL FROM changes",
 			)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1704,77 +1894,87 @@ impl History for LogFile {
 			let number = |value: i64| {
 				u64::try_from(value).map_err(|_| self.damaged("a stored change's numbers"))
 			};
+			let id = self.noted(rows::change_id(&id))?;
 			summaries.push(Summary {
-				id: self.noted(change_id(&id))?,
+				id,
 				millis: number(millis)?,
 				depth: number(depth)?,
-				complete: payload && key,
+				complete: payload && (key || beside.contains(id.hash())),
 			});
 		}
+		summaries.sort_unstable_by_key(|summary| summary.id);
 		Ok(summaries)
 	}
 
 	fn count(&self) -> Result<usize, StoreError> {
 		let count: i64 = self
 			.connection
-			.query_row(
-				"SELECT count(*) FROM changes WHERE status IS NOT NULL",
-				[],
-				|row| row.get(0),
-			)
+			.query_row("SELECT count(*) FROM changes", [], |row| row.get(0))
 			.map_err(|error| self.failed(error))?;
 		usize::try_from(count).map_err(|_| self.damaged("a count"))
 	}
 
 	fn heads(&self) -> Result<BTreeSet<ChangeId>, StoreError> {
-		Ok(LogFile::ids(self, "SELECT change FROM heads", [])?
-			.into_iter()
-			.collect())
+		// A head whose row is gone is damage, which fails here rather than going unseen.
+		Ok(LogFile::ids(
+			self,
+			"SELECT coalesce(c.id, x'') FROM heads h LEFT JOIN changes c ON c.n = h.n",
+		)?
+		.into_iter()
+		.collect())
 	}
 
 	fn pending(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM changes WHERE status = 0 ORDER BY id",
-			[],
-		)
+		LogFile::ids(self, "SELECT id FROM changes WHERE status = 0")
 	}
 
 	fn governing(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM changes WHERE kind = 1 AND status IS NOT NULL ORDER BY id",
-			[],
-		)
+		LogFile::ids(self, "SELECT id FROM changes WHERE kind = 1")
 	}
 
 	fn set_aside(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM changes WHERE status = 3 ORDER BY id",
-			[],
-		)
+		LogFile::ids(self, "SELECT id FROM changes WHERE status = 3")
 	}
 
 	fn purging(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM changes WHERE status = 1 AND purging = 1 ORDER BY id",
-			[],
-		)
+		let mut query = self
+			.connection
+			.prepare_cached("SELECT id, rest FROM changes WHERE status = 1 AND rest IS NOT NULL")
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut purging = Vec::new();
+		for row in rows {
+			let (id, rest) = row.map_err(|error| self.failed(error))?;
+			let purges = ChangeParts::purges_in(&rest)
+				.map_err(|error| self.damaged(format!("a stored change: {error}")))?;
+			if !purges.changes.is_empty() {
+				purging.push(self.noted(rows::change_id(&id))?);
+			}
+		}
+		purging.sort_unstable();
+		Ok(purging)
 	}
 
 	fn holder(&self, statement: StatementId) -> Result<Option<ChangeId>, StoreError> {
 		let holder: Option<Vec<u8>> = self
 			.connection
-			.prepare_cached("SELECT change FROM holders WHERE statement = ?1")
+			.prepare_cached(
+				"SELECT coalesce(c.id, x'') FROM holders h LEFT JOIN changes c ON c.n = h.n
+					WHERE h.statement = ?1",
+			)
 			.and_then(|mut query| {
 				query
 					.query_row([statement.as_bytes().as_slice()], |row| row.get(0))
 					.optional()
 			})
 			.map_err(|error| self.failed(error))?;
-		holder.map(|holder| change_id(&holder)).transpose()
+		holder
+			.map(|holder| self.noted(rows::change_id(&holder)))
+			.transpose()
 	}
 
 	fn sealed(&self) -> Result<Vec<StatementId>, StoreError> {
@@ -1793,11 +1993,11 @@ impl History for LogFile {
 	}
 
 	fn purged_changes(&self) -> Result<Vec<ChangeId>, StoreError> {
-		LogFile::ids(
-			self,
-			"SELECT id FROM purged WHERE kind = ?1 ORDER BY id",
-			[PURGED_CHANGE],
-		)
+		Ok(self
+			.purged_hashes(PURGED_CHANGE)?
+			.into_iter()
+			.map(ChangeId::from_hash)
+			.collect())
 	}
 
 	fn is_change_purged(&self, id: ChangeId) -> Result<bool, StoreError> {
@@ -1830,18 +2030,7 @@ impl History for LogFile {
 	}
 
 	fn purged_blobs(&self) -> Result<Vec<Hash>, StoreError> {
-		let mut query = self
-			.connection
-			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
-			.map_err(|error| self.failed(error))?;
-		let rows = query
-			.query_map([PURGED_BLOB], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(|error| self.failed(error))?;
-		let mut blobs = Vec::new();
-		for row in rows {
-			blobs.push(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
-		}
-		Ok(blobs)
+		self.purged_hashes(PURGED_BLOB)
 	}
 
 	fn is_blob_purged(&self, sealed: &Hash) -> Result<bool, StoreError> {
@@ -1853,51 +2042,72 @@ impl History for LogFile {
 
 	fn add(&mut self, accepted: &Accepted) -> Result<(), StoreError> {
 		let change = &accepted.change;
-		let encoded = cbor::to_vec(change);
-		let tag = self.tags.tag(&encoded);
-		let id = change.id().hash().to_multihash();
-		let timestamp = change.timestamp();
-		let columns = params![
-			id,
-			encoded,
-			tag.as_slice(),
-			accepted.payload.as_ref().map(cbor::to_vec),
-			i64::try_from(accepted.depth).unwrap_or(i64::MAX),
-			status_to(accepted.status),
-			timestamp.millis().cast_signed(),
-			timestamp.counter(),
-			!change.purges().changes.is_empty(),
-			kind_to(change.kind()),
-		];
-		// A change that waited is in the file already, without a status: it moves to the
-		// end, never taking a sequence that a state file's mark may name.
-		let updated = self.write(
-			"UPDATE changes SET change = ?2, tag = ?3, payload = ?4, depth = ?5, status = ?6,
-				millis = ?7, counter = ?8, purging = ?9, kind = ?10,
-				sequence = (SELECT max(sequence) + 1 FROM changes)
-				WHERE id = ?1",
-			columns,
-		)?;
-		if updated == 0 {
-			self.write(
-				"INSERT INTO changes
-					(id, change, tag, payload, depth, status, millis, counter, purging, kind)
-					VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-				columns,
-			)?;
-		}
-		self.replace_change_keys(&id, &accepted.keys)?;
+		let id = change.id();
+		let parts = change.to_parts();
+		let mut parents = Vec::new();
 		for parent in change.parents() {
-			self.write(
-				"DELETE FROM heads WHERE change = ?1",
-				params![parent.hash().to_multihash()],
-			)?;
+			let placed =
+				lines::placed(&self.connection, *parent).map_err(|error| self.failed(error))?;
+			parents.push(placed.ok_or_else(|| self.damaged("a parent of a change is missing"))?);
 		}
-		self.write(
-			"INSERT OR IGNORE INTO heads (change) VALUES (?1)",
-			params![id],
+		let author = change.author();
+		let author = self.numbered(
+			"SELECT a FROM authors WHERE key = ?1",
+			"INSERT INTO authors (id, key) VALUES (?1, ?2)",
+			&parts.author,
+			params![author.as_bytes().as_slice(), parts.author],
 		)?;
-		self.place(change)
+		let epoch = cbor::to_vec(&parts.epoch);
+		let epoch = self.numbered(
+			"SELECT e FROM epochs WHERE epoch = ?1",
+			"INSERT INTO epochs (epoch) VALUES (?1)",
+			&epoch,
+			[&epoch],
+		)?;
+		let joined =
+			lines::join(&self.connection, author, &parents).map_err(|error| self.failed(error))?;
+		let n = self.last_number("changes")? + 1;
+		let mut numbers: Vec<i64> = parents.iter().map(|parent| parent.n).collect();
+		numbers.sort_unstable();
+		// The log keeps no payload that is not the change's.
+		let payload = accepted.payload.as_ref().map(SealedPayload::to_bytes);
+		let payload_hash = payload.is_none().then(|| parts.payload_hash.digest());
+		self.write(
+			"INSERT INTO changes (n, id, line, epoch, parents, millis, counter, depth, status, kind,
+					signature, tag, rest, payload_hash, key_hash, key, payload)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+			params![
+				n,
+				id.hash().digest(),
+				joined.line,
+				epoch,
+				rows::parents_column(n, &numbers),
+				parts.timestamp.millis().cast_signed(),
+				parts.timestamp.counter(),
+				i64::try_from(accepted.depth).unwrap_or(i64::MAX),
+				status_to(accepted.status),
+				kind_to(parts.kind),
+				parts.signature,
+				self.tags.short_tag(&cbor::to_vec(change)).as_slice(),
+				parts.rest,
+				payload_hash,
+				parts.key_hash.digest(),
+				key_in_row(id, &accepted.keys),
+				payload,
+			],
+		)?;
+		if self.first_new.get().is_none_or(|first| n < first) {
+			self.first_new.set(Some(n));
+		}
+		lines::note_seen(&self.connection, n, &joined).map_err(|error| self.failed(error))?;
+		for parent in numbers {
+			self.write("DELETE FROM heads WHERE n = ?1", [parent])?;
+		}
+		self.write("INSERT INTO heads (n) VALUES (?1)", [n])?;
+		// It waits no longer, if it did.
+		let encoded = id.hash().to_multihash();
+		self.write("DELETE FROM waiting WHERE id = ?1", [&encoded])?;
+		self.keep_beside(id, &accepted.keys)
 	}
 
 	fn update(
@@ -1907,39 +2117,54 @@ impl History for LogFile {
 		keys: &[WrappedChangeKey],
 		status: Status,
 	) -> Result<(), StoreError> {
-		let id = id.hash().to_multihash();
+		let Some(n) = self.number_of(id)? else {
+			return Ok(());
+		};
+		let payload_hash = match payload {
+			Some(_) => None,
+			None => Some(self.payload_hash_of(n)?),
+		};
 		self.write(
-			"UPDATE changes SET payload = ?2, status = ?3 WHERE id = ?1",
-			params![id, payload.map(cbor::to_vec), status_to(status)],
+			"UPDATE changes SET payload = ?2, payload_hash = ?3, key = ?4, status = ?5
+				WHERE n = ?1",
+			params![
+				n,
+				payload.map(SealedPayload::to_bytes),
+				payload_hash,
+				key_in_row(id, keys),
+				status_to(status)
+			],
 		)?;
-		self.replace_change_keys(&id, keys)?;
-		self.move_to_end(&id)
+		self.keep_beside(id, keys)?;
+		self.note_later(n)
 	}
 
 	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), StoreError> {
+		let Some(n) = self.number_of(change)? else {
+			return Err(self.damaged("the change that holds a sealed statement is missing"));
+		};
 		self.write(
-			"INSERT OR REPLACE INTO holders (statement, change) VALUES (?1, ?2)",
-			params![
-				statement.as_bytes().as_slice(),
-				change.hash().to_multihash()
-			],
+			"INSERT OR REPLACE INTO holders (statement, n) VALUES (?1, ?2)",
+			params![statement.as_bytes().as_slice(), n],
 		)?;
 		Ok(())
 	}
 
 	fn purge_change(&mut self, id: ChangeId) -> Result<(), StoreError> {
-		let id = id.hash().to_multihash();
 		self.write(
 			"INSERT OR IGNORE INTO purged (kind, id) VALUES (?1, ?2)",
-			params![PURGED_CHANGE, id],
+			params![PURGED_CHANGE, id.hash().to_multihash()],
 		)?;
+		let Some(n) = self.number_of(id)? else {
+			return Ok(());
+		};
 		self.write(
-			"UPDATE changes SET payload = NULL, status = CASE status WHEN 3 THEN 3 ELSE 2 END
-				WHERE id = ?1",
-			params![id],
+			"UPDATE changes SET payload = NULL, payload_hash = ?2, key = NULL,
+				status = CASE status WHEN 3 THEN 3 ELSE 2 END WHERE n = ?1",
+			params![n, self.payload_hash_of(n)?],
 		)?;
-		self.replace_change_keys(&id, &[])?;
-		self.move_to_end(&id)
+		self.keep_beside(id, &[])?;
+		self.note_later(n)
 	}
 
 	fn purge_statement(&mut self, statement: StatementId) -> Result<(), StoreError> {
@@ -1959,16 +2184,18 @@ impl History for LogFile {
 	}
 
 	fn unpurge_change(&mut self, id: ChangeId) -> Result<(), StoreError> {
-		let id = id.hash().to_multihash();
 		self.write(
 			"DELETE FROM purged WHERE kind = ?1 AND id = ?2",
-			params![PURGED_CHANGE, id],
+			params![PURGED_CHANGE, id.hash().to_multihash()],
 		)?;
+		let Some(n) = self.number_of(id)? else {
+			return Ok(());
+		};
 		self.write(
-			"UPDATE changes SET status = 0 WHERE id = ?1 AND status = 2",
-			params![id],
+			"UPDATE changes SET status = 0 WHERE n = ?1 AND status = 2",
+			[n],
 		)?;
-		self.move_to_end(&id)
+		self.note_later(n)
 	}
 
 	fn unpurge_statement(&mut self, statement: StatementId) -> Result<(), StoreError> {
@@ -2009,14 +2236,21 @@ pub(crate) fn payload_from(payload: Option<Vec<u8>>) -> Result<Option<SealedPayl
 		.map_err(|error| StoreError::Damaged(format!("a stored payload: {error}")))
 }
 
-/// Reads a change from its columns `change` and `tag`, checked against them and its ID, with
-/// `tags`, the key that tags the changes that the replica stores.
-fn decode_change(tags: &Key, id: &[u8], encoded: &[u8], tag: &[u8]) -> Result<Change, StoreError> {
-	if !tags.verify_tag(encoded, tag) {
-		return Err(StoreError::Damaged(
+/// Checks that a change that the replica stored, whose encoding is `encoded`, has the tag it was
+/// stored with, with `tags`, the key that tags the changes that the replica stores.
+fn check_change(tags: &Key, encoded: &[u8], tag: &[u8]) -> Result<(), StoreError> {
+	if tags.verify_short_tag(encoded, tag) {
+		Ok(())
+	} else {
+		Err(StoreError::Damaged(
 			"a stored change was not stored by this device".to_owned(),
-		));
+		))
 	}
+}
+
+/// Reads a change that waits for its parents from its row, checked against its tag and its ID.
+fn decode_waiting(tags: &Key, id: &[u8], encoded: &[u8], tag: &[u8]) -> Result<Change, StoreError> {
+	check_change(tags, encoded, tag)?;
 	let change: Change = cbor::from_slice(encoded)
 		.map_err(|error| StoreError::Damaged(format!("a stored change: {error}")))?;
 	if change.id().hash().to_multihash() != id {
@@ -2034,219 +2268,6 @@ fn damage_text(error: StoreError) -> String {
 		StoreError::Damaged(what) => what,
 		error => error.to_string(),
 	}
-}
-
-/// A change's row, as the check of a log file reads it: its ID, change, tag and sealed
-/// payload, and its depth, status, time's milliseconds and counter, whether it purges, and
-/// its kind.
-struct StoredRow {
-	id: Vec<u8>,
-	change: Vec<u8>,
-	tag: Vec<u8>,
-	payload: Option<Vec<u8>>,
-	numbers: [Option<i64>; 6],
-}
-
-/// What still reads of a damaged log file, read through a connection of its own, which only
-/// reads, for a repair ([`crate::StoredLog::repair`]): each row of a change is read alone, by
-/// its sequence, so that damage in one part of the file leaves the others readable.
-pub(crate) struct Salvage {
-	connection: Connection,
-}
-
-impl Salvage {
-	/// Opens the log file at `path` without checking that it is a log file. Opening may move
-	/// what its write-ahead log holds into it, as [`Salvage::empty_wal`] does before it is
-	/// replaced.
-	pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
-		let connection = Connection::open_with_flags(
-			path,
-			rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-		)
-		.map_err(database)?;
-		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
-		Ok(Self { connection })
-	}
-
-	/// The sequences of the rows of changes, in the order that the file says their changes
-	/// were made in, those that wait for their parents last, so that parents come before
-	/// their children, unless the file is wrong there too. Each row is found as the first
-	/// after the one before. Where that search fails, it goes on from further along, twice
-	/// as far each time, and gives up after [`SALVAGE_MISSES`] failures in a row: the rows
-	/// it passes over come again from other replicas, and no damaged sequence, however
-	/// large, keeps it going.
-	pub(crate) fn sequences(&self) -> Vec<i64> {
-		let mut found: Vec<(bool, i64, i64, i64)> = Vec::new();
-		let Ok(mut query) = self.connection.prepare(
-			"SELECT sequence, millis, counter FROM changes WHERE sequence > ?1
-				ORDER BY sequence LIMIT 1",
-		) else {
-			return Vec::new();
-		};
-		let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(bool, i64, i64, i64)> {
-			let millis: Option<i64> = row.get(1)?;
-			Ok((
-				millis.is_none(),
-				millis.unwrap_or(0),
-				row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-				row.get(0)?,
-			))
-		};
-		let mut after = 0_i64;
-		let mut misses = 0;
-		while misses < SALVAGE_MISSES {
-			match query.query_row([after], read).optional() {
-				// A row whose sequence is not past the last ends it, as it would loop.
-				Ok(Some(row)) if row.3 > after => {
-					after = row.3;
-					misses = 0;
-					found.push(row);
-				}
-				Ok(_) => break,
-				Err(_) => {
-					let Some(next) = after.checked_add(1_i64 << misses.min(62)) else {
-						break;
-					};
-					after = next;
-					misses += 1;
-				}
-			}
-		}
-		found.sort_unstable();
-		found
-			.into_iter()
-			.map(|(_, _, _, sequence)| sequence)
-			.collect()
-	}
-
-	/// The change in the row with this sequence, with its sealed payload and wrapped keys as
-	/// far as they read, if it decodes. Neither its tag nor its ID need check out, as the
-	/// repair takes it in again as a sync takes in a change from another replica, checking
-	/// all of it: one whose tag alone was damaged is taken in again.
-	pub(crate) fn change(&self, sequence: i64) -> Option<Parcel> {
-		let (id, encoded, payload) = self
-			.connection
-			.prepare_cached("SELECT id, change, payload FROM changes WHERE sequence = ?1")
-			.and_then(|mut query| {
-				query.query_row([sequence], |row| {
-					Ok((
-						row.get::<_, Vec<u8>>(0)?,
-						row.get::<_, Vec<u8>>(1)?,
-						row.get::<_, Option<Vec<u8>>>(2)?,
-					))
-				})
-			})
-			.ok()?;
-		let change: Change = cbor::from_slice(&encoded).ok()?;
-		// Its keys are stored by its ID, which the column may have lost.
-		let id = if change.id().hash().to_multihash() == id {
-			id
-		} else {
-			change.id().hash().to_multihash()
-		};
-		// A payload that does not read, or is not its change's, comes again from another
-		// replica.
-		let payload = payload_from(payload)
-			.ok()
-			.flatten()
-			.filter(|payload| payload.hash() == *change.payload_hash());
-		let keys = self
-			.decoded::<WrappedChangeKey>(
-				"SELECT wrapped_key FROM change_keys WHERE change = ?1",
-				&id,
-			)
-			.into_iter()
-			.map(|(_, key)| key)
-			.collect();
-		Some(Parcel {
-			change,
-			payload,
-			keys,
-		})
-	}
-
-	/// The wrapped keys of secret statements that read.
-	pub(crate) fn wrapped_keys(&self) -> Vec<(StatementId, WrappedKey)> {
-		self.decoded::<WrappedKey>("SELECT wrapped_key, statement FROM wrapped_keys", &[])
-			.into_iter()
-			.filter_map(|(statement, key)| Some((statement_id(&statement?).ok()?, key)))
-			.collect()
-	}
-
-	/// The wrapped keys of sealed blobs that read.
-	pub(crate) fn blob_keys(&self) -> Vec<(Hash, WrappedBlobKey)> {
-		self.decoded::<WrappedBlobKey>("SELECT wrapped_key, sealed FROM blob_keys", &[])
-			.into_iter()
-			.filter_map(|(sealed, key)| Some((hash(&sealed?).ok()?, key)))
-			.collect()
-	}
-
-	/// The values of the first column that a query gives that decode as a `T`, with its
-	/// second column, if it has one: with `parameter` for its parameter, unless that is
-	/// empty. It reads in order up to the first row that fails.
-	fn decoded<T: FromCbor>(&self, sql: &str, parameter: &[u8]) -> Vec<(Option<Vec<u8>>, T)> {
-		let Ok(mut query) = self.connection.prepare(sql) else {
-			return Vec::new();
-		};
-		let columns = query.column_count();
-		let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Vec<u8>, Option<Vec<u8>>)> {
-			Ok((
-				row.get(0)?,
-				if columns > 1 { Some(row.get(1)?) } else { None },
-			))
-		};
-		let rows = if parameter.is_empty() {
-			query.query_map([], read)
-		} else {
-			query.query_map([parameter], read)
-		};
-		let Ok(rows) = rows else {
-			return Vec::new();
-		};
-		rows.map_while(Result::ok)
-			.filter_map(|(encoded, other)| Some((other, cbor::from_slice(&encoded).ok()?)))
-			.collect()
-	}
-
-	/// The rows of what this device alone knows that read, table by table, each read in
-	/// order up to the first that fails.
-	pub(crate) fn device_rows(&self) -> Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)> {
-		DEVICE_TABLES
-			.iter()
-			.map(|&table| (table, self.rows_of(table)))
-			.collect()
-	}
-
-	/// The rows of a table that read, in order up to the first that fails.
-	fn rows_of(&self, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
-		let Ok(mut query) = self.connection.prepare(&format!("SELECT * FROM {table}")) else {
-			return Vec::new();
-		};
-		let columns = query.column_count();
-		query
-			.query_map([], |row| {
-				(0..columns)
-					.map(|column| row.get::<_, rusqlite::types::Value>(column))
-					.collect::<rusqlite::Result<Vec<_>>>()
-			})
-			.map_or_else(|_| Vec::new(), |rows| rows.map_while(Result::ok).collect())
-	}
-
-	/// Moves what the write-ahead log holds into the database file, and empties it, before
-	/// the file is replaced: whether it did.
-	pub(crate) fn empty_wal(&self) -> bool {
-		self.connection
-			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-				row.get::<_, i64>(0)
-			})
-			.is_ok_and(|busy| busy == 0)
-	}
-}
-
-/// A change's ID from its bytes, a multihash.
-pub(crate) fn change_id(bytes: &[u8]) -> Result<ChangeId, StoreError> {
-	ChangeId::from_cbor(&cbor::Value::Bytes(bytes.to_vec()))
-		.map_err(|error| StoreError::Damaged(format!("a stored change ID: {error}")))
 }
 
 /// Of these sealed blobs, those that the log file `log`, of another space of the replica,
@@ -2319,7 +2340,7 @@ const fn status_to(status: Status) -> i64 {
 	}
 }
 
-fn status_from(status: i64) -> Result<Status, StoreError> {
+pub(crate) fn status_from(status: i64) -> Result<Status, StoreError> {
 	match status {
 		0 => Ok(Status::Pending),
 		1 => Ok(Status::Applied),
@@ -2331,7 +2352,7 @@ fn status_from(status: i64) -> Result<Status, StoreError> {
 
 /// Checks that the file is a log file of this version, or makes an empty file one. Writes
 /// nothing to a file that is neither.
-fn initialize(connection: &mut Connection, tags: &Key) -> Result<(), StoreError> {
+fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 	let transaction = connection
 		.transaction_with_behavior(TransactionBehavior::Immediate)
 		.map_err(database)?;
@@ -2358,28 +2379,11 @@ fn initialize(connection: &mut Connection, tags: &Key) -> Result<(), StoreError>
 		}
 		// Only a newer program reads it, and nothing is written to it.
 		(APPLICATION_ID, version) if version > VERSION => return Err(StoreError::Newer),
+		// A program that has the space alone writes it anew first ([`crate::version1`]).
+		(APPLICATION_ID, VERSION_1) => return Err(StoreError::InUse),
 		_ => return Err(StoreError::NotALog),
 	}
-	transaction.execute_batch(lines::TABLES).map_err(database)?;
-	if !lines::has_last(&transaction).map_err(database)? {
-		place_all(&transaction, tags).map_err(database)?;
-	}
 	transaction.commit().map_err(database)
-}
-
-/// Gives every accepted change that has none its place among the lines ([`lines`]), in the
-/// transaction that has begun. In a damaged file, one that does not read, or whose parents have
-/// no place, gets none either: the log then goes from parent to parent.
-fn place_all(connection: &Connection, tags: &Key) -> rusqlite::Result<()> {
-	for id in lines::without(connection)? {
-		let (encoded, tag): (Vec<u8>, Vec<u8>) = connection
-			.prepare_cached("SELECT change, tag FROM changes WHERE id = ?1")?
-			.query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-		if let Ok(change) = decode_change(tags, &id, &encoded, &tag) {
-			lines::add(connection, &change)?;
-		}
-	}
-	Ok(())
 }
 
 /// Has every commit and checkpoint reach the disk before it returns: full synchronization,

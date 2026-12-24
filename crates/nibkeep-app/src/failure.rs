@@ -124,6 +124,7 @@ fn of_engine(error: &NodeError) -> (&'static str, String) {
 			("key_lost", "the keystore no longer has the key".to_owned())
 		}
 		NodeError::UncleanRemoval => ("removed", NodeError::UncleanRemoval.to_string()),
+		error @ NodeError::OlderPrograms(_) => ("older_programs", error.to_string()),
 		NodeError::NoPhoneId => ("no_phone_id", NodeError::NoPhoneId.to_string()),
 		NodeError::Exists => ("exists", NodeError::Exists.to_string()),
 		NodeError::NotInKeystore => ("needs_keystore", NodeError::NotInKeystore.to_string()),

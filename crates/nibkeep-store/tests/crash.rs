@@ -625,14 +625,16 @@ fn a_crash_while_purging_leaves_nothing_purged_in_either_file() {
 		let connection = rusqlite::Connection::open(&path).expect("opens the log file");
 		for change in &purged {
 			let id = change.to_multihash();
-			let payload: Option<Vec<u8>> = connection
-				.query_row("SELECT payload FROM changes WHERE id = ?1", [&id], |row| {
-					row.get(0)
-				})
+			let (payload, key): (Option<Vec<u8>>, Option<Vec<u8>>) = connection
+				.query_row(
+					"SELECT payload, key FROM changes WHERE id = ?1",
+					[change.digest()],
+					|row| Ok((row.get(0)?, row.get(1)?)),
+				)
 				.expect("the change's row");
 			assert!(
-				payload.is_none(),
-				"round {round}: a purged payload is stored"
+				payload.is_none() && key.is_none(),
+				"round {round}: a purged payload or its key is stored"
 			);
 			let keys: i64 = connection
 				.query_row(

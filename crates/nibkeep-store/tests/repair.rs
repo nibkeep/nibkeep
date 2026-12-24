@@ -118,12 +118,12 @@ fn mark(setup: &Setup) -> Option<String> {
 	fs::read_to_string(setup.path.with_file_name("damage")).ok()
 }
 
-/// Flips a bit in the stored bytes of a change, in the closed log file at `path`.
+/// Flips a bit in the stored signature of a change, in the closed log file at `path`.
 fn damage_change(path: &Path, id: ChangeId) {
-	let id = id.hash().to_multihash();
+	let id = id.hash().digest();
 	let connection = rusqlite::Connection::open(path).expect("opens");
 	let mut bytes: Vec<u8> = connection
-		.query_row("SELECT change FROM changes WHERE id = ?1", [&id], |row| {
+		.query_row("SELECT signature FROM changes WHERE id = ?1", [id], |row| {
 			row.get(0)
 		})
 		.expect("reads");
@@ -131,7 +131,7 @@ fn damage_change(path: &Path, id: ChangeId) {
 	bytes[middle] ^= 0x04;
 	connection
 		.execute(
-			"UPDATE changes SET change = ?1 WHERE id = ?2",
+			"UPDATE changes SET signature = ?1 WHERE id = ?2",
 			rusqlite::params![bytes, id],
 		)
 		.expect("writes");
@@ -217,7 +217,7 @@ fn a_column_damaged_without_a_trace_is_found_and_decided_again_by_a_repair() {
 	write_to_log(
 		&setup.path,
 		"UPDATE changes SET depth = 7 WHERE id = ?1",
-		[second.id().hash().to_multihash()],
+		[second.id().hash().digest()],
 	);
 	let stored = open(&setup).expect("opens");
 	let problems = stored.check_log_file(&|| false).expect("not stopped");
@@ -319,7 +319,7 @@ fn a_change_whose_tag_alone_is_damaged_is_taken_in_again() {
 	write_to_log(
 		&setup.path,
 		"UPDATE changes SET tag = zeroblob(length(tag)) WHERE id = ?1",
-		[parcel.id().hash().to_multihash()],
+		[parcel.id().hash().digest()],
 	);
 	let stored = open(&setup).expect("opens");
 	let problems = stored.check_log_file(&|| false).expect("not stopped");
@@ -336,24 +336,26 @@ fn a_change_whose_tag_alone_is_damaged_is_taken_in_again() {
 }
 
 #[test]
-fn a_repair_passes_a_sequence_far_beyond_the_others() {
-	let mut setup = setup("repair, far sequence");
+fn a_repair_passes_a_number_far_beyond_the_others() {
+	let mut setup = setup("repair, far number");
 	let mut stored = open(&setup).expect("opens");
-	commit(&mut setup, &mut stored, "Ada", start());
-	let (second, parcel) = commit(&mut setup, &mut stored, "Grace", start() + 1_000);
+	let (first, _) = commit(&mut setup, &mut stored, "Ada", start());
+	let (_, parcel) = commit(&mut setup, &mut stored, "Grace", start() + 1_000);
 	commit(&mut setup, &mut stored, "Hedy", start() + 2_000);
 	drop(stored);
 	write_to_log(
 		&setup.path,
-		"UPDATE changes SET sequence = 4611686018427387904 WHERE id = ?1",
-		[parcel.id().hash().to_multihash()],
+		"UPDATE changes SET n = 4611686018427387904 WHERE id = ?1",
+		[parcel.id().hash().digest()],
 	);
+	// A row says its parent by how far before it that is: neither the row nor its child tells
+	// its parent any longer.
 	assert_eq!(
 		repair(&setup).expect("repairs"),
-		Repaired { kept: 3, lost: 0 }
+		Repaired { kept: 1, lost: 2 }
 	);
 	let stored = open(&setup).expect("opens");
-	assert_eq!(named(&stored, second).as_deref(), Some("Grace"));
+	assert_eq!(named(&stored, first).as_deref(), Some("Ada"));
 }
 
 #[test]

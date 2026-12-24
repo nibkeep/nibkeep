@@ -508,6 +508,7 @@ fn what_concerns_the_librarys_place_does_not_follow_a_nib_file() {
 	test.here.clone_from(&project);
 	for arguments in [
 		&["verify", "--drive-checked"][..],
+		&["verify", "--gone", "Passwords"],
 		&["sync", "--at-login", "on"],
 	] {
 		let refused = test.nib(arguments);

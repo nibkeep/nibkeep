@@ -21,12 +21,13 @@ use nibkeep_time::Clock;
 
 use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
 use crate::damage::{self, Damage};
-use crate::file::{KeptRow, LogFile, PlaceCheck, Salvage, StoredPage, StoredPageId, Writes};
+use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes};
 use crate::index::{self, Fields, Postings};
 use crate::lock::SpaceLock;
+use crate::salvage::Salvage;
 use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
-use crate::{Found, StateFile, StoreError};
+use crate::{Found, StateFile, StoreError, version1};
 
 /// The context of the key that seals the state file's own key, derived from the replica's
 /// storage key.
@@ -365,11 +366,20 @@ impl StoredLog {
 				damage::forget(path, Damage::State);
 			}
 		}
-		let file = LogFile::open(path, storage)?;
+		if version1::is_one(path) {
+			if !alone {
+				return Err(StoreError::InUse);
+			}
+			write_log_anew(path, space, keys, storage)?;
+		}
+		let mut file = LogFile::open(path, space, storage)?;
 		let blobs = Blobs::of_log(path, space);
 		let secret_fields: BTreeSet<FieldName> = secret_fields.into_iter().collect();
 		let state_key = storage.derive(STATE_CONTEXT);
 		let state = open_state(&path.with_file_name("state.sqlite"), &state_key, alone)?;
+		if alone && let Ok(Some(mark)) = state.mark() {
+			file.forget_later(&mark)?;
+		}
 		// Before the log is built, so that what others write meanwhile is caught up with
 		// later.
 		let seen = (file.data_version()?, state.data_version()?);
@@ -1022,29 +1032,14 @@ impl StoredLog {
 		}
 		let new_log = log_path(&scratch, space);
 		let repaired = (|| {
-			let salvage = Salvage::open(path)?;
+			let salvage = Salvage::open(path, space)?;
 			let repaired = Self::take_in_again(
 				&salvage,
 				&new_log,
 				(space, keys, storage),
 				(max_drift_millis, secret_fields, governed),
 			)?;
-			// The old file holds nothing in its write-ahead log, which would otherwise be
-			// read into the new one in its place, before it is replaced.
-			if !salvage.empty_wal() {
-				return Err(StoreError::Damaged(
-					"the write-ahead log of the damaged log file could not be emptied".to_owned(),
-				));
-			}
-			drop(salvage);
-			let mut wal = path.as_os_str().to_owned();
-			wal.push("-wal");
-			if fs::metadata(PathBuf::from(wal)).is_ok_and(|wal| wal.len() > 0) {
-				return Err(StoreError::Damaged(
-					"the write-ahead log of the damaged log file could not be emptied".to_owned(),
-				));
-			}
-			put_in_place(&new_log, path)?;
+			replace(salvage, &new_log, path)?;
 			Ok(repaired)
 		})();
 		let _ = fs::remove_dir_all(&scratch);
@@ -1100,8 +1095,8 @@ impl StoredLog {
 		let wall = wall_now();
 		new.begin_batch(keys)?;
 		let mut in_batch = 0;
-		for sequence in salvage.sequences() {
-			let Some(parcel) = salvage.change(sequence) else {
+		for place in salvage.places() {
+			let Some(parcel) = salvage.change(&place) else {
 				repaired.lost += 1;
 				continue;
 			};
@@ -3698,6 +3693,53 @@ fn repair_folder(log: &Path) -> PathBuf {
 	log.with_file_name(TEMPORARY).join(REPAIRING)
 }
 
+/// Writes the log file of `space` at `path`, which is of version 1, anew in the layout of today,
+/// for a program that has the space alone, and puts the new file in its place, without a state
+/// file, which is made anew as the space opens ([`version1`]). If a row does not read, the space
+/// is marked for a repair, which writes the file anew too.
+fn write_log_anew(
+	path: &Path,
+	space: SpaceId,
+	keys: &SpaceKeys,
+	storage: &Key,
+) -> Result<(), StoreError> {
+	let scratch = repair_folder(path);
+	let new_log = log_path(&scratch, space);
+	if let Some(folder) = new_log.parent() {
+		fs::create_dir_all(folder)?;
+	}
+	let written = (|| {
+		let old = Salvage::open(path, space)?;
+		let mut new = LogFile::open(&new_log, space, storage)?;
+		version1::write_anew(&old, &mut new, keys, storage)?;
+		drop(new);
+		replace(old, &new_log, path)
+	})();
+	let _ = fs::remove_dir_all(&scratch);
+	if let Err(error) = &written
+		&& error.is_log_damage()
+	{
+		damage::note(path, Damage::Log);
+	}
+	written
+}
+
+/// Puts the log file at `new_log` in place of the one at `log`, which `old` reads, as
+/// [`put_in_place`] does, once the old one holds nothing in its write-ahead log, which would
+/// otherwise be read into the new one in its place.
+fn replace(old: Salvage, new_log: &Path, log: &Path) -> Result<(), StoreError> {
+	let emptied = old.empty_wal();
+	drop(old);
+	let mut wal = log.as_os_str().to_owned();
+	wal.push("-wal");
+	if !emptied || fs::metadata(PathBuf::from(wal)).is_ok_and(|wal| wal.len() > 0) {
+		return Err(StoreError::Damaged(
+			"the write-ahead log of the log file to replace could not be emptied".to_owned(),
+		));
+	}
+	put_in_place(new_log, log)
+}
+
 /// Puts a log file that a repair made, at `new_log`, in place of the damaged one at `log`,
 /// with the state file built beside it, once both are closed: the old state file is deleted,
 /// the new log file renamed over the old one, and the new state file renamed into place.
@@ -3889,11 +3931,11 @@ fn load(
 }
 
 /// Has the state file catch up with the log file, in transactions of both that have
-/// begun: takes the waiting changes back, applies the changes after the state file's mark
-/// that the log file says are applied and the state file lacks, and those that `keys` let
+/// begun: takes the waiting changes back, applies those after the state file's mark that
+/// the log file says are applied and the state file lacks, and those that `keys` let
 /// the log read now, takes them into the indexes, and moves the mark. Returns whether it
-/// wrote anything. Returns [`StoreError::State`] if the mark's tag is no change's in the log
-/// file at the mark's sequence or later, or the state file holds a change that was purged,
+/// wrote anything. Returns [`StoreError::State`] if the log file does not go with the mark
+/// ([`LogFile::goes_with`]), or the state file holds a change that was purged,
 /// set aside, or came to add nothing since: the state file is then ahead of the log file,
 /// does not belong to it, or holds what the log file took away, such as when a crash kept
 /// it from being written anew.
@@ -3903,15 +3945,12 @@ fn catch_up(
 	fields: Fields<'_>,
 ) -> Result<bool, StoreError> {
 	let mark = log.state().storage().ordinary().mark()?;
-	if let Some(mark) = &mark {
-		// A row moves only to the end, so one before the mark's sequence is from an older
-		// log file.
-		let at = log.history().sequence_of(&mark.tag)?;
-		if at.is_none_or(|at| at < mark.sequence) {
-			return Err(StoreError::State(
-				"it is ahead of the log file, or does not match it".to_owned(),
-			));
-		}
+	if let Some(mark) = &mark
+		&& !log.history().goes_with(mark)?
+	{
+		return Err(StoreError::State(
+			"it is ahead of the log file, or does not match it".to_owned(),
+		));
 	}
 	for purged in log.purged_changes()? {
 		if log
@@ -3939,7 +3978,7 @@ fn catch_up(
 	}
 	// Nor one that came to add nothing since, as one that writes a secret in plain does once
 	// its field is known to be secret.
-	let since = mark.as_ref().map_or(0, |mark| mark.sequence);
+	let since = mark.as_ref();
 	for ignored in log.history().ignored_since(since)? {
 		if log
 			.state()
@@ -3988,7 +4027,7 @@ fn catch_up(
 	logged(log, opened)?;
 	wrote |= take_in_indexes(log, fields, indexed)?;
 	let last = log.history().last()?;
-	if !wrote && last == mark {
+	if !wrote && last.as_ref() == since {
 		return Ok(false);
 	}
 	// The indexes, which do not take these changes in, are to be built again.

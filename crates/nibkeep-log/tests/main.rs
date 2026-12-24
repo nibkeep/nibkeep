@@ -10,6 +10,7 @@ mod header_log;
 mod list;
 mod log;
 mod nested_groups;
+mod parts;
 mod purge;
 mod recovery;
 mod recovery_with_members;

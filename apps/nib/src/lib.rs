@@ -498,6 +498,11 @@ pub enum Command {
 		/// library was open; then verifies the whole library.
 		#[arg(long, conflicts_with = "export")]
 		drive_checked: bool,
+		/// Says that a program which opened the library here is gone from this device, by the
+		/// name that nib says it waits for, so that the library takes its new form without
+		/// it; then verifies the whole library.
+		#[arg(long, value_name = "PROGRAM", conflicts_with = "export")]
+		gone: Vec<String>,
 	},
 	/// Shows or moves the values left in an older shape of their type.
 	///
@@ -2465,6 +2470,18 @@ pub enum CliError {
 		.0.display()
 	)]
 	UncleanRemoval(PathBuf),
+	/// Programs that opened the library here read only the form of its files that an earlier
+	/// version of NibKeep wrote.
+	#[error(
+		"this version of nib keeps the library in {} in a new form, which these programs that opened it on this device cannot read yet: {}; update each, open the library with it, and run nib again, or if one is gone from this device, say so with nib verify --gone {}",
+		.0.display(),
+		.1.join(", "),
+		argument(.1.first().map_or("PROGRAM", String::as_str))
+	)]
+	OlderPrograms(PathBuf, Vec<String>),
+	/// A program said to be gone that the library does not list.
+	#[error("no program named {0} opened the library on this device")]
+	NoSuchProgram(String),
 	/// A library would be started in what another library keeps.
 	#[error("{} is in a library's own folder .nib; start the library elsewhere", .0.display())]
 	InLibraryData(PathBuf),
@@ -3325,13 +3342,7 @@ fn run_command<E: Environment>(
 		);
 		return output::made(status, checks, joined.as_ref(), &folder, cli.json, output);
 	}
-	if let Command::Verify {
-		drive_checked: true,
-		..
-	} = &cli.command
-	{
-		Library::drive_checked(&directory)?;
-	}
+	take_word_on_place(&directory, &cli.command)?;
 	if let Command::Sync {
 		at_login: Some(switch),
 		..
@@ -3391,6 +3402,28 @@ fn run_command<E: Environment>(
 	ran.map_err(|error| candidates_named(&library, error, environment))
 }
 
+/// Takes the person's word, before the library in `directory` opens, that its drive was checked,
+/// and that programs that opened it are gone from this device.
+fn take_word_on_place(directory: &Path, command: &Command) -> Result<(), CliError> {
+	let Command::Verify {
+		drive_checked,
+		gone,
+		..
+	} = command
+	else {
+		return Ok(());
+	};
+	if *drive_checked {
+		Library::drive_checked(directory)?;
+	}
+	for program in gone {
+		if !Library::program_gone(directory, program)? {
+			return Err(CliError::NoSuchProgram(program.clone()));
+		}
+	}
+	Ok(())
+}
+
 /// Refuses what concerns the library's place where only a folder's `.nib` file names the
 /// library: it runs before the library opens, so before the file could be checked, and
 /// belongs to no folder.
@@ -3404,7 +3437,7 @@ fn place_not_through_pointer(cli: &Cli, found: &Found) -> Result<(), CliError> {
 			at_login: Some(_),
 			..
 		}
-	);
+	) || matches!(&cli.command, Command::Verify { gone, .. } if !gone.is_empty());
 	match &found.named_in {
 		Some(file) if place => Err(CliError::ThroughPointer(file.clone())),
 		_ => Ok(()),
@@ -4751,6 +4784,16 @@ fn own_replica(library: &Library) -> Result<EntityId, CliError> {
 		})
 }
 
+/// A name as an argument of a command that the person is told to run: in quotes if it has a
+/// space.
+fn argument(name: &str) -> String {
+	if name.contains(' ') {
+		format!("\"{name}\"")
+	} else {
+		name.to_owned()
+	}
+}
+
 /// The error of a library that could not be opened, as the person is told it: where its
 /// start was cut short, it holds only copies, or its drive must be checked, with what to do.
 fn opening(error: NodeError, directory: &Path) -> CliError {
@@ -4758,6 +4801,9 @@ fn opening(error: NodeError, directory: &Path) -> CliError {
 		NodeError::Unfinished => unfinished(directory),
 		NodeError::Copied => CliError::IsCopy(directory.to_owned()),
 		NodeError::UncleanRemoval => CliError::UncleanRemoval(directory.to_owned()),
+		NodeError::OlderPrograms(programs) => {
+			CliError::OlderPrograms(directory.to_owned(), programs)
+		}
 		other => CliError::Node(other),
 	}
 }

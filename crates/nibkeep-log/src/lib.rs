@@ -16,7 +16,8 @@ mod payload;
 
 pub use account::{AccountPage, BackupHead, DeviceRole, Head, MAX_PAGE_LEN, PageBody, PageKind};
 pub use change::{
-	Change, ChangeId, Draft, Kind, Parcel, Purges, Restores, SealedPayload, WrappedChangeKey,
+	Change, ChangeId, ChangeParts, Draft, Kind, Parcel, Purges, Restores, SealedPayload,
+	WrappedChangeKey,
 };
 pub use error::LogError;
 pub use header::{

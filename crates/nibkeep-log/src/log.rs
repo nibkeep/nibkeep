@@ -248,7 +248,8 @@ fn parcel_of(accepted: &Accepted) -> Parcel {
 }
 
 /// Opens an accepted change's payload, if it is there with a good key, and keeps that key
-/// alone. Candidate keys that are not the change's are dropped.
+/// alone, wrapped as every replica wraps it. Candidate keys that are not the change's are
+/// dropped.
 fn open_payload(accepted: &mut Accepted, keys: &SpaceKeys) -> Opened {
 	let Some(payload) = &accepted.payload else {
 		return Opened::NotYet;
@@ -257,26 +258,18 @@ fn open_payload(accepted: &mut Accepted, keys: &SpaceKeys) -> Opened {
 		return Opened::NotYet;
 	}
 	let change = &accepted.change;
-	let mut opened = Opened::NotYet;
-	accepted.keys.retain(|key| {
-		if !matches!(opened, Opened::NotYet) {
-			return false;
-		}
-		match change.open_checked(payload, key, keys) {
-			Ok(payload) => {
-				opened = Opened::Payload(payload);
-				true
-			}
+	for key in std::mem::take(&mut accepted.keys) {
+		let opened = match change.open_checked(payload, &key, keys) {
+			Ok(payload) => Opened::Payload(payload),
 			// Not the change's key.
-			Err(LogError::OtherKey) => false,
+			Err(LogError::OtherKey) => continue,
 			// The change's key, but a payload that adds nothing.
-			Err(_) => {
-				opened = Opened::Nothing;
-				true
-			}
-		}
-	});
-	opened
+			Err(_) => Opened::Nothing,
+		};
+		accepted.keys.extend(key.rewrapped(change, keys));
+		return opened;
+	}
+	Opened::NotYet
 }
 
 /// Opens an accepted change's payload with the first of its candidate keys that opens it.
@@ -1031,9 +1024,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			held.payload = None;
 		}
 		if keys.get(held.change.epoch()).is_some() {
-			let change = &held.change;
-			held.keys.retain(|key| key.unwrap(change, keys).is_some());
-			held.keys.truncate(1);
+			let good = held
+				.keys
+				.iter()
+				.find_map(|key| key.rewrapped(&held.change, keys));
+			held.keys = good.into_iter().collect();
 		} else {
 			let mut distinct = Vec::new();
 			for key in held.keys.drain(..) {
@@ -3373,9 +3368,7 @@ fn keep_key(
 		return Ok(false);
 	}
 	if keys.get(change.epoch()).is_some() {
-		if key.unwrap(change, keys).is_none() {
-			return Err(LogError::OtherKey);
-		}
+		let key = key.rewrapped(change, keys).ok_or(LogError::OtherKey)?;
 		if candidates
 			.iter()
 			.any(|known| known.unwrap(change, keys).is_some())
