@@ -33,7 +33,8 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `in-use`, `in-use.lock`, `in-use.gate` | On a drive without a journal, the guard against its removal while the replica is open (section 1.3) |
 | `places.sqlite`, `places.lock` | The index of the replica's places, and the lock that recording and writing them take (section 1.5) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
-| `blobs.lock` | Empty; locked to delete a sealed blob, to save a received wrapped key for one, to take up one that another space holds, to move one aside after a check, and to open, move or delete a part ([section 3](#3-blobs)) |
+| `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, to move one aside after a check, and to open, move or delete a part ([section 3](#3-blobs)) |
+| `blobs.damaged`, `blobs.repaired` | There from when a program found `blobs.sqlite` damaged until it is repaired, empty; and the new one that a repair writes ([section 3](#3-blobs)) |
 | `damaged/` | Sealed blobs that checks found damaged, moved aside until an intact copy takes their place ([section 3](#3-blobs)) |
 | `partial/` | Parts of sealed blobs that the replica is receiving, until they are whole ([section 3](#3-blobs)) |
 | `kept/` | On a device that waits before purging, sealed blobs whose keys a purge destroyed, kept apart until the wait ends ([section 3](#3-blobs)) |
@@ -103,7 +104,7 @@ A replica takes in what copies beside it hold as a sync takes in what another re
 
 - **A copy's log file** is read from a private copy, made with its write-ahead log in a new folder of the replica's own that only its owner reaches, and made again if either file changed meanwhile. Its application ID, SQLite's quick check and its schema, which must hold the log file's tables and no trigger or view, are checked first. It is then opened in SQLite's defensive mode, trusting no trigger, view or schema.
 - **A copy's tags** are not checked, as only its keys could check them, and its keys are not needed: changes are signed, and their payloads open with the space keys.
-- **Sealed blobs** are read from the copy's files, for each space those it keeps keys for, and written anew, never linked.
+- **Sealed blobs** are read from the copy, for each space those it keeps keys for, and written anew, never linked. Its `blobs.sqlite` is read as its log files are, from a private copy checked first, made once a blob is not found as a file.
 
 A copy that does not read is passed over; what the replica cannot save of it is an error.
 
@@ -425,11 +426,11 @@ Either way a replica can check it against its hash without any key. The content 
 CREATE TABLE blobs (
     n INTEGER PRIMARY KEY,
     sealed BLOB NOT NULL UNIQUE,   -- the sealed hash, as a multihash
-    saved INTEGER NOT NULL,        -- when it was saved: milliseconds since 1970 (UTC)
     bytes BLOB NOT NULL            -- the sealed blob
 );
 CREATE TABLE unnamed (
-    n INTEGER PRIMARY KEY          -- a blob whose key its writer has not saved yet
+    n INTEGER PRIMARY KEY,         -- a blob whose key its writer has not saved yet
+    saved INTEGER NOT NULL         -- when it was sealed: milliseconds since 1970 (UTC)
 );
 ```
 
@@ -437,11 +438,19 @@ The blobs in it are the only copies the replica has, as those in files are. It i
 
 The replica's spaces share both: it keeps one sealed copy of a content that several of its spaces hold, and each space keeps its own wrapped key for it ([technical design](../Technical-design.md#79-blobs)). A space's sealed blobs are those it keeps wrapped keys for, and it passes only those to other replicas. A blob whose key has not come yet is no space's, and none passes it on.
 
-**Writing.** A space writes a large sealed blob to a new file in its own `tmp/`, syncs it, and renames it there to `<algorithm>-<digest>` after its sealed hash. It then saves the blob's wrapped key in its log file, and only then renames the file into place in `blobs/`. Opening a space finishes what a crash interrupted: a file in its `tmp/` named after a sealed hash whose wrapped key it saved goes in place, and every other file there is deleted. A small blob's row is committed to `blobs.sqlite` before its key is saved, with a row of `unnamed`, holding `blobs.lock` until then. The next program that writes there takes the row of `unnamed` out once it finds the key saved. A crash between the two leaves both rows, which the next round of checks deletes under `blobs.lock` if no space keeps a key for the blob and it is a day old. A blob without a key that is not in `unnamed` stays, as its key may have been lost with a damaged log file, and come back with a sync. So every key a space saved for a blob it wrote has its blob in place once the space is open again.
+**Writing.** A space writes a large sealed blob to a new file in its own `tmp/`, syncs it, and renames it there to `<algorithm>-<digest>` after its sealed hash. It then saves the blob's wrapped key in its log file, and only then renames the file into place in `blobs/`. Opening a space finishes what a crash interrupted: a file in its `tmp/` named after a sealed hash whose wrapped key it saved goes in place, and every other file there is deleted. So every key a space saved for a blob it wrote has its blob in place once the space is open again.
+
+A small blob's row is committed to `blobs.sqlite` before its key is saved, with a row of `unnamed`, both under one hold of `blobs.lock`. Small blobs written one after another, as in a commit or a sync, may be held in memory and saved in one transaction, and their keys in the next; until then the space offers them to no other replica, and no change that names them is saved. The program that wrote a blob takes its row of `unnamed` out as it next writes there. A round of checks settles, as it begins and under `blobs.lock`, the rows that this left:
+
+- A blob that a space keeps a key for loses its row of `unnamed`.
+- One that no space keeps a key for was left by a crash between the two, and is deleted once it is a day old.
+- If a space's log file cannot be read, nothing is settled.
+
+A received blob, whose key came before it, gets no row of `unnamed`. So a blob without a key that is not there stays: its key may have been lost with a damaged log file, and come back with a sync.
 
 **Sharing.** A space adding content that another space of the replica holds with a key of the same kind, secret or ordinary, reads that copy whole, checks its content hash, and saves that copy's blob key wrapped with its own keys instead of sealing the content anew ([Log](log.md#6-blob-keys)). Of several such copies, it tries the one with the smallest sealed hash first. It never takes up a copy whose sealed hash it purged, or that does not hold the content; it seals the content anew instead. It saves the key holding `blobs.lock`, after finding the blob still there, so no other space deletes it meanwhile, and, like any key saved apart from a change, after catching up with other programs' writes to the space (section 1.4). A space also saves a wrapped blob key it receives under `blobs.lock`, so a space that purges the blob either sees the key and keeps the blob, or deletes the blob first, and the sealed blob that follows the key brings it back.
 
-**Parts.** A replica writes a blob that it receives through `nibkeep/blob/1` ([Blobs](blob.md)) to `partial/<algorithm>-<digest>`, from its first byte, as the bytes come, holding an exclusive lock on the file while it writes; a program that finds the lock taken writes nothing to it. It opens the file, and moves or deletes it, holding `blobs.lock`, so that no program writes to a part that was moved meanwhile. A transfer that stops leaves the file, and the next goes on from its end; a write to the file that fails, as on a full disk, deletes it, so that it holds no room. Once the file holds the blob's size, the replica checks it: if the BLAKE3 hash of what the file held before, read again, and of the bytes that came is the sealed hash, the replica puts the blob in place as one that it wrote (above): it syncs a large one's file and moves it through the receiving space's `tmp/`, and saves a smaller one as a row, then deletes the part. If not, it deletes the part. A part is deleted when the replica holds the blob, when no space of the replica holds a wrapped key for it, and when it was last written 7 days ago or more. Nothing reads a part as a blob: the replica does not hold the blob until it is in place.
+**Parts.** A replica writes a blob that it receives through `nibkeep/blob/1` ([Blobs](blob.md)) to `partial/<algorithm>-<digest>`, from its first byte, as the bytes come, holding an exclusive lock on the file while it writes; a program that finds the lock taken writes nothing to it. It opens the file, and moves or deletes it, holding `blobs.lock`, so that no program writes to a part that was moved meanwhile. A transfer that stops leaves the file, and the next goes on from its end; a write to the file that fails, as on a full disk, deletes it, so that it holds no room. Once the file holds the blob's size, the replica checks it: if the BLAKE3 hash of what the file held before, read again, and of the bytes that came is the sealed hash, the replica puts the blob in place as one that it wrote (above): it syncs a large one's file and moves it through the receiving space's `tmp/`, and saves a smaller one as a row, then deletes the part. If not, it deletes the part. A blob of up to 64 KiB that comes from its first byte needs no part: the replica may hold its bytes in memory, and save it with others once they are whole and have its sealed hash; if the transfer stops first, it comes again from its start. A part is deleted when the replica holds the blob, when no space of the replica holds a wrapped key for it, and when it was last written 7 days ago or more. Nothing reads a part as a blob: the replica does not hold the blob until it is in place.
 
 **Holding.** A replica holds a blob while its file is in place, or its row there. It deletes that when it no longer needs a copy, keeping the key, unless another of its spaces keeps a key for it. Each space's `verified_blobs` records when the replica last read a blob in full and found it intact: when it sealed, received or checked it. A row there without the blob means nothing. After a pass that deleted small blobs, `blobs.sqlite` gives the pages it freed back to the disk.
 
@@ -451,7 +460,15 @@ The replica's spaces share both: it keeps one sealed copy of a content that seve
 - `nib verify`, which opens each blob with its key, moves a copy aside only if its bytes differ from its sealed hash: intact bytes that do not open to the content mean a wrong key.
 - Checks of plain copies on the device, originals kept where found and checkouts' copies, are in their space's `place_checks`. A copy is read in full only while its size and modification time are as recorded, before and after the read; one that then does not hold its content is damaged, and never written over.
 
-- If SQLite finds `blobs.sqlite` damaged, a program that holds the sync role writes a new one under `blobs.lock`, with the rows that read and have their sealed hashes, and puts it in place. The others are blobs that the replica lacks. Whoever takes `blobs.lock` looks whether the database it has open is still the one in place, and opens it again if not, so nothing is written to the old one. Each program holds the file `blobs.open` shared while it has the database open, and the repair takes it exclusively before it puts the new one in place, so it waits until no program has the old one open. Before that, it deletes the old one's `-wal` and `-shm`, once it has read what they hold.
+- If SQLite finds `blobs.sqlite` damaged, the program that met the damage closes it and makes the empty file `blobs.damaged`. What still reads there is read until the repair.
+
+**Repairing `blobs.sqlite`.** While `blobs.damaged` is there, a program that opens the replica, the holder of the sync role once no sync is under way ([Sync](sync.md#5-the-sync-role)), and `nib verify`, which reads the whole database first, write it anew. Each program holds the file `blobs.open` shared while it has the database open. The repair takes `blobs.lock` and then `blobs.open` exclusively, or leaves the repair for later if another program holds that; a program that opens the database meanwhile waits up to five seconds.
+
+1. It writes a new database, `blobs.repaired`, in place of any that a crash left, with each blob whose row reads and whose bytes have its sealed hash, and with their rows of `unnamed`. Rows are read one by one, each found by its number, so that damage in one part of the file leaves the others readable.
+2. It moves the new one's write-ahead log into it, and deletes the old one's `-wal` and `-shm`, which would count as the new one's.
+3. It renames the new one over the old one, and deletes `blobs.damaged`.
+
+The blobs it could not keep are ones that the replica lacks, which a sync brings again.
 
 **Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, unless another space of the replica keeps a key for it ([Storage policies](policies.md#7-removing-copies)).
 

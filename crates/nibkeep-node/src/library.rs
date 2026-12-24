@@ -18,7 +18,9 @@ use nibkeep_model::storage::Overlay;
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
-use nibkeep_store::{Damage, Repaired, StoreError, StoredLog, Ticks, found_damaged, log_path};
+use nibkeep_store::{
+	Damage, Repaired, ReplicaBlobs, StoreError, StoredLog, Ticks, found_damaged, log_path,
+};
 use nibkeep_time::Timestamp;
 
 use crate::engines;
@@ -625,6 +627,11 @@ impl Library {
 		let info = Info::read(&directory.join(INFO))?;
 		let replica = key_file.replica(&compartment)?;
 		let code_types = code_types();
+		let blobs = ReplicaBlobs::of(directory);
+		if blobs.found_damaged() {
+			// A database of small blobs that another program has open is used as it is.
+			let _ = blobs.repair();
+		}
 		let mut spaces = BTreeMap::new();
 		for (&id, epochs) in &replica.spaces {
 			let log = log_path(directory, id);
@@ -1130,6 +1137,24 @@ impl Library {
 		);
 		self.spaces.insert(space, target);
 		Ok(sealed?)
+	}
+
+	/// Runs `seal`, which seals many contents as blobs of a space, and saves the small ones
+	/// together, as each save waits for the disk
+	/// ([`nibkeep_store::StoredLog::gather_blobs`]), also those sealed before it fails.
+	pub(crate) fn sealing_together<T>(
+		&mut self,
+		space: SpaceId,
+		seal: impl FnOnce(&mut Self) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.gather_blobs();
+		}
+		let sealed = seal(self);
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.save_blobs(&open.keys)?;
+		}
+		sealed
 	}
 
 	/// The spaces of the replica besides `space` that keep any of these contents, ordered by

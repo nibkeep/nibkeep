@@ -65,6 +65,8 @@ zbus-secret-service-keyring-store = { workspace = true }
 secret-service = { workspace = true }
 
 [dev-dependencies]
+# The sealed blobs that a store holds, for the tests of checkouts.
+nibkeep-store = { workspace = true }
 nibkeep-testkit = { workspace = true }
 # A relay's mailboxes on localhost, for the tests of nib mailbox.
 nibkeep-net = { workspace = true, features = ["testing"] }

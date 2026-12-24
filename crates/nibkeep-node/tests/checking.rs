@@ -14,7 +14,7 @@ use nibkeep_node::{
 	COUNTS_FOR_MILLIS, CheckRun, CopyHeld, Damaged, Drive, Library, NewLibrary, NewProtection,
 	NewRule, Pace, PairingCode, PassphraseParams, Place, ROUND_MILLIS, Records, declare_drive,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, noise};
 
 /// A pace that never rests, for tests.
 const QUICK: Pace = Pace {
@@ -190,10 +190,9 @@ impl Devices {
 		let mut files = Vec::new();
 		let replica = replica_folder(&self.directories[device]);
 		let root = nibkeep_store::blob_directory(&replica);
+		let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
 		for byte in 0..=255_u8 {
-			for (sealed, _) in
-				nibkeep_store::blobs_starting_with(&replica, &Hash::of(b""), byte).expect("lists")
-			{
+			for (sealed, _) in blobs.starting_with(&Hash::of(b""), byte).expect("lists") {
 				let digest = sealed.digest().iter().fold(String::new(), |mut hex, byte| {
 					let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
 					hex
@@ -238,7 +237,7 @@ fn damage(path: &Path) {
 #[test]
 fn a_damaged_blob_is_moved_aside_and_comes_again_checked_from_another_replica() {
 	let mut devices = Devices::new("checking, comes again");
-	let (file, _) = devices.add_file(0, "first steps.mp4", &vec![7; 70_000]);
+	let (file, _) = devices.add_file(0, "first steps.mp4", &noise("film", 70_000));
 	let desk = devices.pair("desk");
 	devices.sync(desk, 0);
 	let blobs = devices.blob_files(desk);
@@ -304,7 +303,7 @@ fn a_damaged_blob_is_moved_aside_and_comes_again_checked_from_another_replica() 
 #[test]
 fn a_copy_damaged_on_another_replica_too_is_refused_and_an_intact_one_taken() {
 	let mut devices = Devices::new("checking, damaged twice");
-	devices.add_file(0, "wedding.mov", &vec![3; 90_000]);
+	devices.add_file(0, "wedding.mov", &noise("wedding", 90_000));
 	let desk = devices.pair("desk");
 	let nas = devices.pair("nas");
 	devices.sync(desk, 0);
@@ -376,7 +375,7 @@ fn a_round_reads_a_share_at_a_time_in_the_order_of_sealed_hashes() {
 	for n in 0..8_u8 {
 		files.push(
 			devices
-				.add_file(0, &format!("scan {n}.png"), &[n; 10_000])
+				.add_file(0, &format!("scan {n}.png"), &noise(&n.to_string(), 70_000))
 				.0,
 		);
 	}
@@ -420,6 +419,46 @@ fn a_round_reads_a_share_at_a_time_in_the_order_of_sealed_hashes() {
 }
 
 #[test]
+fn a_small_blob_that_is_a_file_becomes_a_row_as_a_round_reads_it() {
+	let mut devices = Devices::new("checking, small files");
+	let (_, path) = devices.add_file(0, "recipe.txt", b"Two eggs, and flour.");
+	let replica = replica_folder(&devices.directories[0]);
+	let blobs = || {
+		let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
+		(0..=255_u8)
+			.flat_map(|byte| blobs.starting_with(&Hash::of(b""), byte).expect("lists"))
+			.collect::<Vec<_>>()
+	};
+	let before = blobs();
+	let [(sealed, _)] = before.as_slice() else {
+		panic!("one blob: {before:?}");
+	};
+	// As a version that kept each blob in a file had it.
+	let (_, file) = devices.blob_files(0)[0].clone();
+	{
+		let rows = rusqlite::Connection::open(replica.join("blobs.sqlite")).expect("opens");
+		let bytes: Vec<u8> = rows
+			.query_row("SELECT bytes FROM blobs", [], |row| row.get(0))
+			.expect("reads");
+		fs::create_dir_all(file.parent().expect("a folder")).expect("makes the folder");
+		fs::write(&file, bytes).expect("writes");
+		rows.execute("DELETE FROM blobs", []).expect("deletes");
+	}
+	assert_eq!(blobs(), before, "a file is as good");
+	let run = devices.check_all(0);
+	assert_eq!((run.blobs, run.damaged), (1, 0));
+	assert!(!file.exists(), "no file any more");
+	assert_eq!(blobs(), before, "a row: {sealed}");
+	let content = Hash::of(&fs::read(path).expect("reads"));
+	assert!(
+		devices.libraries[0]
+			.file_content(devices.personal(), &content, u64::MAX)
+			.expect("reads")
+			.is_some()
+	);
+}
+
+#[test]
 fn copies_not_checked_in_eight_weeks_do_not_count() {
 	let mut devices = Devices::new("checking, eight weeks");
 	let (file, _) = devices.add_file(0, "letters.pdf", &vec![2; 15_000]);
@@ -458,7 +497,7 @@ fn copies_not_checked_in_eight_weeks_do_not_count() {
 #[test]
 fn a_copy_moved_aside_without_a_record_is_recorded_at_the_next_check() {
 	let mut devices = Devices::new("checking, moved without a record");
-	let (file, _) = devices.add_file(0, "map.tif", &vec![1; 25_000]);
+	let (file, _) = devices.add_file(0, "map.tif", &noise("map", 75_000));
 	let (sealed, path) = devices.blob_files(0)[0].clone();
 	// As if a crash came between moving the copy aside and recording it.
 	let digest = path.file_name().expect("a name").to_owned();

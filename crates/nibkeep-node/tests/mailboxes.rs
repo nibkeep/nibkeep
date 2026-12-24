@@ -99,26 +99,11 @@ fn state(library: &mut Library) -> MailboxState {
 
 /// The sealed blobs that a replica holds, of every space.
 fn sealed_blobs(library: &Library) -> Vec<Hash> {
-	let blobs = library.directory().join("blobs");
-	let mut found = Vec::new();
-	for algorithm in fs::read_dir(&blobs).expect("lists") {
-		let algorithm = algorithm.expect("lists");
-		let name = algorithm.file_name().to_string_lossy().into_owned();
-		if ["tmp", "kept", "damaged"].contains(&name.as_str()) || !algorithm.path().is_dir() {
-			continue;
-		}
-		for prefix in fs::read_dir(algorithm.path()).expect("lists") {
-			for file in fs::read_dir(prefix.expect("lists").path()).expect("lists") {
-				let digest = file
-					.expect("lists")
-					.file_name()
-					.to_string_lossy()
-					.into_owned();
-				found.push(format!("{name}:{digest}").parse().expect("a hash"));
-			}
-		}
-	}
-	found
+	let blobs = nibkeep_store::ReplicaBlobs::of(library.directory());
+	(0..=u8::MAX)
+		.flat_map(|byte| blobs.starting_with(&Hash::of(b"any"), byte).expect("lists"))
+		.map(|(sealed, _)| sealed)
+		.collect()
 }
 
 /// Adds a file of `size` bytes, made from `seed`, to a space; returns its content's hash.

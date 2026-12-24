@@ -18,7 +18,9 @@ mod recovery;
 mod sealed;
 mod signature;
 
-pub use blob::{BLOB_CHUNK_LEN, BlobReader, SealedBlob, seal_blob};
+pub use blob::{
+	BLOB_CHUNK_LEN, BlobBlocks, BlobReader, SealedBlob, seal_blob, seal_compressed_blob,
+};
 pub use envelope::Envelope;
 pub use error::CryptoError;
 pub use key::{Key, key_hash};

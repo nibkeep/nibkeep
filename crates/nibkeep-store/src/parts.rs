@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use nibkeep_base::Hash;
 
-use crate::blobs::{BlobFiles, lock_replica, make_directory, staged_name};
+use crate::blobs::{Blobs, lock_in, make_directory, staged_name};
 
 /// The directory of the parts, in a replica's folder.
 const PARTIAL: &str = "partial";
@@ -41,7 +41,7 @@ pub fn part_len(replica: &Path, sealed: &Hash) -> u64 {
 ///
 /// Returns an error if the blob lock or the part cannot be opened.
 pub fn part_in_use(replica: &Path, sealed: &Hash) -> io::Result<bool> {
-	let _lock = lock_replica(replica)?;
+	let _lock = lock_in(replica)?;
 	let file = match File::open(path_of(replica, sealed)) {
 		Ok(file) => file,
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -87,7 +87,7 @@ pub fn parts(replica: &Path) -> io::Result<Vec<(Hash, SystemTime)>> {
 ///
 /// Returns an error if the blob lock cannot be taken, or the part cannot be deleted.
 pub fn drop_part(replica: &Path, sealed: &Hash) -> io::Result<bool> {
-	let _lock = lock_replica(replica)?;
+	let _lock = lock_in(replica)?;
 	let path = path_of(replica, sealed);
 	let file = match File::open(&path) {
 		Ok(file) => file,
@@ -129,7 +129,7 @@ impl Part {
 	/// Opens the part of a sealed blob to write it, making it if there is none; `None` if
 	/// another program writes it.
 	pub(crate) fn open(replica: &Path, sealed: &Hash) -> io::Result<Option<Self>> {
-		let _lock = lock_replica(replica)?;
+		let _lock = lock_in(replica)?;
 		make_directory(&replica.join(PARTIAL))?;
 		let file = OpenOptions::new()
 			.read(true)
@@ -219,9 +219,9 @@ impl Part {
 	}
 
 	/// Moves the part, whole and checked, among the files that the space of `blobs` writes,
-	/// under the blob lock, staged to go in place ([`BlobFiles::stage`]). Returns its path.
-	pub(crate) fn stage(self, blobs: &BlobFiles) -> io::Result<PathBuf> {
-		let _lock = lock_replica(&self.replica)?;
+	/// under the blob lock, staged to go in place ([`Blobs::stage`]). Returns its path.
+	pub(crate) fn stage(self, blobs: &Blobs) -> io::Result<PathBuf> {
+		let _lock = lock_in(&self.replica)?;
 		let from = path_of(&self.replica, &self.sealed);
 		drop(self.file);
 		blobs.stage(&from, &self.sealed)
@@ -229,7 +229,7 @@ impl Part {
 
 	/// Deletes the part, under the blob lock.
 	fn delete(self) -> io::Result<()> {
-		let _lock = lock_replica(&self.replica)?;
+		let _lock = lock_in(&self.replica)?;
 		let path = path_of(&self.replica, &self.sealed);
 		drop(self.file);
 		match fs::remove_file(path) {

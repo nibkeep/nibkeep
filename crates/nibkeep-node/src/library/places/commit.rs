@@ -209,7 +209,9 @@ impl Library {
 		// some paths leaves the rest as it found them.
 		let whole = whole || (commit.takes_all() && commit.force && compared.skipped.is_empty());
 		// What each change records, sealed into the store first.
-		let files = self.seal_copies(space, chosen, &purged, (wall_millis, rng))?;
+		let files = self.sealing_together(space, |library| {
+			library.seal_copies(space, chosen, &purged, (wall_millis, rng))
+		})?;
 		let taking = Takes {
 			files,
 			folders,

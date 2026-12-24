@@ -190,11 +190,9 @@ impl Devices {
 	}
 }
 
-/// A file of `len` bytes, different for each `seed`.
+/// A file of `len` bytes, different for each `seed`, that no compression makes shorter.
 pub(crate) fn bytes(seed: u8, len: usize) -> Vec<u8> {
-	(0..len)
-		.map(|index| seed.wrapping_add(u8::try_from(index % 241).expect("small")))
-		.collect()
+	nibkeep_testkit::noise(&format!("file {seed}"), len)
 }
 
 impl Devices {

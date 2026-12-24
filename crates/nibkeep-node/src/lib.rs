@@ -154,5 +154,5 @@ pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
 	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
-pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
+pub use nibkeep_store::{Damage, Repaired, RepairedBlobs, Ticks, holds_words};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};
