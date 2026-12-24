@@ -20,6 +20,7 @@ nibkeep-log = { workspace = true }
 nibkeep-model = { workspace = true }
 nibkeep-sqlite-vfs = { workspace = true }
 nibkeep-time = { workspace = true }
+nibkeep-versions = { workspace = true }
 parking_lot = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }

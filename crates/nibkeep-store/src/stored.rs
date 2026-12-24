@@ -30,6 +30,11 @@ use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
 
+pub use versions::{Before, ContentReader};
+use versions::{Prepared, Text, Version, With};
+
+mod versions;
+
 /// The context of the key that seals the state file's own key, derived from the replica's
 /// storage key.
 const STATE_CONTEXT: &str = "nibkeep 2026-10 state file";
@@ -176,6 +181,9 @@ pub struct StoredLog {
 	waiting: Waiting,
 	/// The small blobs sealed or received here that are not saved yet.
 	gathering: Gathering,
+	/// How the contents of new versions are put together, each until the change that states it
+	/// is committed.
+	prepared: BTreeMap<Version, Prepared>,
 	/// The lock on the space, held shared while the space is open here, and alone while
 	/// this stored log must run alone. It is the last field, so that it is released after
 	/// everything else is dropped, such as a damaged state file that is deleted then.
@@ -241,6 +249,7 @@ struct Pending {
 
 impl Drop for StoredLog {
 	fn drop(&mut self) {
+		self.forget_all_prepared();
 		self.commit_pending();
 		// A damaged state file is deleted as it goes, but only by a program that has the
 		// space alone; otherwise it is marked, for the first that has it alone.
@@ -282,6 +291,8 @@ struct Batch {
 	/// The sealed hashes of the blobs whose files are to go once the batch is saved, as its
 	/// purges destroyed their keys.
 	released: Vec<Hash>,
+	/// New texts of versions whose changes are in the batch, to put in place once it is saved.
+	texts: Vec<Text>,
 }
 
 /// What reading a sealed blob's file in full against its sealed hash found.
@@ -301,7 +312,7 @@ pub enum SealedCheck {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlobInventory {
 	/// The content hashes of the space's blobs that the replica holds a copy of and can
-	/// read.
+	/// read, new text of versions that was sealed apart included.
 	pub held: Vec<Hash>,
 	/// How many of the space's sealed files have keys that the replica cannot open yet,
 	/// such as keys of a space key it has not received.
@@ -432,6 +443,7 @@ impl StoredLog {
 			ticks: Ticks::system(),
 			waiting: Waiting::default(),
 			gathering: Gathering::default(),
+			prepared: BTreeMap::new(),
 		};
 		stored.note_index();
 		stored.recover_blobs(dropped)?;
@@ -584,7 +596,8 @@ impl StoredLog {
 		}
 	}
 
-	/// Commits a change, as [`Log::commit`] does, and saves it.
+	/// Commits a change, as [`Log::commit`] does, and saves it. If it states a version of a
+	/// file that [`StoredLog::import_version`] kept as a recipe, the recipe goes with it.
 	///
 	/// # Errors
 	///
@@ -598,7 +611,24 @@ impl StoredLog {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
-		self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng)
+		let Some((of, prepared)) = self.take_prepared(&operations)? else {
+			return self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng);
+		};
+		let with = With {
+			recipe: Some(prepared.encoded()),
+			text: prepared.text(),
+		};
+		let committed = self.commit_version(author, keys, (operations, with), wall_millis, rng);
+		match prepared.text() {
+			Some(text) if committed.is_err() && self.saved_text(text) => self.settle_text(text),
+			_ if committed.is_err() => self.keep_prepared(of, prepared),
+			_ => match (prepared.into_text(), &mut self.batch) {
+				(Some(text), Some(batch)) => batch.texts.push(text),
+				(Some(text), None) => self.settle_text(&text),
+				(None, _) => {}
+			},
+		}
+		committed
 	}
 
 	/// Commits a change, as [`Log::commit_with_recipe`] does, and saves it with its recipe.
@@ -611,6 +641,19 @@ impl StoredLog {
 		author: &SigningKey,
 		keys: &SpaceKeys,
 		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, StoreError> {
+		let with = With { recipe, text: None };
+		self.commit_version(author, keys, (operations, with), wall_millis, rng)
+	}
+
+	/// Commits a change with what comes with the version of a file that it states.
+	fn commit_version(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, With { recipe, text }): (Vec<Operation>, With<'_>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
@@ -637,9 +680,14 @@ impl StoredLog {
 				rng,
 			)?;
 			let applied = stored.log.take_applied();
+			if let Some(text) = text {
+				stored.add_text(text, keys, rng)?;
+			}
 			let sealed: Vec<StatementId> = parcel.change.sealed().keys().copied().collect();
 			let mut writes = Writes {
 				wrapped_keys: stored.key_sets(sealed),
+				blob_keys: stored.blob_key_sets(text.map(Text::sealed)),
+				verified: Vec::from_iter(text.map(|text| (text.sealed(), text.sealed_at()))),
 				changes: vec![parcel.clone()],
 				..Writes::default()
 			};
@@ -687,6 +735,7 @@ impl StoredLog {
 			lost: false,
 			purged: false,
 			released: Vec::new(),
+			texts: Vec::new(),
 		});
 		Ok(())
 	}
@@ -725,6 +774,15 @@ impl StoredLog {
 	/// changes is saved.
 	pub fn end_batch(&mut self) -> Result<(), StoreError> {
 		let batch = self.batch.take().ok_or(StoreError::NoBatch)?;
+		let ended = self.save_batch(&batch);
+		for text in &batch.texts {
+			self.settle_text(text);
+		}
+		ended
+	}
+
+	/// Saves the changes of a batch, as [`StoredLog::end_batch`] says.
+	fn save_batch(&mut self, batch: &Batch) -> Result<(), StoreError> {
 		if batch.lost {
 			return Err(StoreError::BatchLost);
 		}
@@ -768,6 +826,9 @@ impl StoredLog {
 			&& !batch.lost
 		{
 			self.reload(&batch.keys);
+			for text in &batch.texts {
+				self.settle_text(text);
+			}
 		}
 	}
 
@@ -1193,6 +1254,9 @@ impl StoredLog {
 			for (sealed, _) in self.log.blob_keys(content) {
 				readable.insert(*sealed, *content);
 			}
+		}
+		for (sealed, _) in self.log.texts() {
+			readable.extend((self.log.content_of_sealed(sealed)).map(|text| (*sealed, text)));
 		}
 		let wrapped: BTreeSet<Hash> = self
 			.log
@@ -2123,8 +2187,8 @@ impl StoredLog {
 		BlobReader::new(copy.key, *content, self.blobs.open(copy.sealed)?).map_err(blob_error)
 	}
 
-	/// Reads every sealed copy of the content that the replica holds in full, checking the
-	/// content hash, and records `wall_millis` as the time each intact copy was last
+	/// Reads every sealed copy of the content that the replica holds in full, also if it is
+	/// new text of a version, checking the content hash, and records `wall_millis` as the time each intact copy was last
 	/// checked. A replica normally holds one copy of a content, and more only when replicas
 	/// sealed it before they learned of each other's keys.
 	///
@@ -2138,7 +2202,8 @@ impl StoredLog {
 		let mut held = false;
 		let mut damaged = false;
 		let mut verified = Vec::new();
-		for (sealed, key) in self.held(content) {
+		let texts = (self.log.text_keys(content)).filter(|(sealed, _)| self.blobs.has(sealed));
+		for (sealed, key) in self.held(content).chain(texts) {
 			held = true;
 			let checked = BlobReader::new(key, *content, self.blobs.open(sealed)?)
 				.and_then(|mut reader| io::copy(&mut reader, &mut io::sink()));

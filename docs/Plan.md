@@ -108,7 +108,8 @@ flowchart TB
     store --> log
     log --> governance
     store --> vfs
-    versions["nibkeep-versions"] --> base
+    store --> versions["nibkeep-versions"]
+    versions --> base
     keys --> crypto
     log --> model
     log --> crypto

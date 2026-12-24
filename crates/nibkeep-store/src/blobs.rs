@@ -126,6 +126,13 @@ pub(crate) enum Written {
 /// A file being written, deleted as this goes unless it was renamed.
 pub(crate) struct TemporaryFile(PathBuf);
 
+impl TemporaryFile {
+	/// Opens it to read what was written.
+	pub(crate) fn open(&self) -> io::Result<File> {
+		File::open(&self.0)
+	}
+}
+
 impl Drop for TemporaryFile {
 	fn drop(&mut self) {
 		let _ = fs::remove_file(&self.0);

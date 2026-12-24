@@ -32,4 +32,6 @@ pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use index::{Found, holds_words};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
-pub use stored::{BlobInventory, Repaired, SealedCheck, StoredLog, Ticks, log_path};
+pub use stored::{
+	Before, BlobInventory, ContentReader, Repaired, SealedCheck, StoredLog, Ticks, log_path,
+};

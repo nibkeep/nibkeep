@@ -1098,6 +1098,45 @@ impl StateFile {
 		Ok(contents)
 	}
 
+	/// Gives `see` the number of the change that made each value of an entity's field, the
+	/// current ones first, and then the others, the one replaced last before those replaced
+	/// earlier, until it returns `false`: however many values there are, no more is read.
+	pub(crate) fn changes_back(
+		&self,
+		(entity, field): (EntityId, &FieldName),
+		see: &mut dyn FnMut(i64) -> Result<bool, StoreError>,
+	) -> Result<(), StoreError> {
+		let Some(entity) = self.held_number(entity)? else {
+			return Ok(());
+		};
+		let field = self.held_field(field)?;
+		for sql in [
+			"SELECT change FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NULL",
+			"SELECT change FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NOT NULL
+				ORDER BY superseded DESC",
+		] {
+			let mut statement = (self.connection()?.prepare_cached(sql))
+				.map_err(|error| self.ending(database_error(error)))?;
+			let mut rows = statement
+				.query(params![entity, field])
+				.map_err(|error| self.ending(database_error(error)))?;
+			while let Some(row) = rows
+				.next()
+				.map_err(|error| self.ending(database_error(error)))?
+			{
+				let change = row
+					.get(0)
+					.map_err(|error| self.ending(database_error(error)))?;
+				if !see(change)? {
+					return Ok(());
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// The statements that rows keep, ordered by ID.
 	fn recorded_of(&self, mut kept: Vec<Kept>) -> Result<Vec<Recorded<'static>>, StoreError> {
 		kept.sort_unstable_by_key(|kept| kept.id);

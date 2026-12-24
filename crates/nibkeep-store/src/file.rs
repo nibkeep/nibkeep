@@ -1792,6 +1792,16 @@ impl LogFile {
 		Ok(self.noted(name)?.map(|name| name.as_bytes().to_vec()))
 	}
 
+	/// How many bytes the sealed recipe takes of the change with this number, if the file has
+	/// one.
+	pub(crate) fn recipe_len(&self, n: i64) -> Result<Option<u64>, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT length(sealed) FROM recipes WHERE n = ?1")
+			.and_then(|mut query| query.query_row([n], |row| row.get::<_, i64>(0)).optional())
+			.map(|length| length.map(i64::unsigned_abs))
+			.map_err(|error| self.failed(error))
+	}
+
 	/// Writes the recipe of the change with this number.
 	fn write_recipe(&self, n: i64, recipe: &SealedRecipe) -> Result<(), StoreError> {
 		self.write(
