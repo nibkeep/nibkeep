@@ -1834,13 +1834,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.payload
 			.restated
 			.retain(|_, part| !part.is_empty());
-		let blobs = contents
-			.iter()
-			.filter_map(|content| self.sealed_blobs.get(content))
-			.flatten()
-			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
-			.copied()
-			.collect();
+		let blobs = self.sealed_of(contents, of_secrets);
 		let purges = Purges {
 			changes,
 			statements: secret,
@@ -2261,8 +2255,33 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.texts.get(sealed).copied()
 	}
 
+	/// The sealed blobs that go with a purge of these contents: those whose keys this replica
+	/// has opened for one of them, secret or ordinary as `of_secrets` says, and beside
+	/// ordinary ones, those of new text made for a version with one of the contents.
+	#[must_use]
+	pub fn sealed_of<'a>(
+		&self,
+		contents: impl IntoIterator<Item = &'a Hash>,
+		of_secrets: bool,
+	) -> BTreeSet<Hash> {
+		let contents: BTreeSet<&Hash> = contents.into_iter().collect();
+		let mut sealed: BTreeSet<Hash> = (contents.iter())
+			.filter_map(|content| self.sealed_blobs.get(*content))
+			.flatten()
+			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
+			.copied()
+			.collect();
+		if !of_secrets {
+			let texts = self.texts.iter();
+			let made_for = texts.filter(|(_, version)| contents.contains(version));
+			sealed.extend(made_for.map(|(sealed, _)| *sealed));
+		}
+		sealed
+	}
+
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
-	/// has opened for the content with the hash `content`.
+	/// has opened for the content with the hash `content`, and for new text made for a version
+	/// with it.
 	///
 	/// # Errors
 	///
@@ -2276,13 +2295,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
-		let sealed = self
-			.sealed_blobs
-			.get(content)
-			.filter(|sealed| !sealed.is_empty())
-			.ok_or(LogError::UnknownBlob)?;
+		let mut blobs = self.sealed_of([content], false);
+		blobs.extend(self.sealed_of([content], true));
+		if blobs.is_empty() {
+			return Err(LogError::UnknownBlob);
+		}
 		let purges = Purges {
-			blobs: sealed.clone(),
+			blobs,
 			..Purges::default()
 		};
 		self.commit_purges(author, keys, purges, Restating::default(), wall_millis, rng)

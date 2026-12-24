@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-use nibkeep_base::{EntityId, Hash, StatementId};
+use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_store::{Before, ContentReader, StoreError, StoredLog};
 use nibkeep_testkit::noise;
+use nibkeep_versions::{Piece, Recipe};
 use proptest::prelude::*;
 
 use crate::blobs::{Device, start};
@@ -42,7 +43,12 @@ impl Device {
 					content: before,
 				};
 				let version = (&mut reading, before);
-				stored.import_version(&self.keys, version, &|_| vec![], start(), &mut self.rng)
+				let kept =
+					stored.import_version(&self.keys, version, &|_| vec![], start(), &mut self.rng);
+				kept.map(|(kept, length)| {
+					assert_eq!(length, content.len() as u64);
+					kept
+				})
 			}
 		};
 		assert_eq!(*kept.as_ref().expect("keeps it"), Hash::of(content));
@@ -459,6 +465,182 @@ fn a_version_whose_source_was_purged_meanwhile_is_not_committed() {
 		phone.save(&mut stored, &mut file, second.as_bytes()).recipe,
 		None
 	);
+	phone.read(&stored, second.as_bytes()).expect("opens");
+}
+
+#[test]
+fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
+	let mut phone = Device::new("versions purge");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = noise("first", 50_000);
+	let second = [&first[..], &noise("second", 10_000)].concat();
+	let third = [&second[..], b"third"].concat();
+	let mut statements = Vec::new();
+	for content in [&first, &second, &third] {
+		phone.save(&mut stored, &mut file, content);
+		statements.push(file.newest.expect("has a version").1);
+	}
+	let [one, two, three] = [&first, &second, &third].map(|content| Hash::of(content));
+	let left = |purged: &[usize], contents: &[Hash]| {
+		let purged: Vec<StatementId> = purged.iter().map(|index| statements[*index]).collect();
+		let contents = contents.iter().copied().collect();
+		(stored.left_without_source(&purged, &contents, &phone.keys)).expect("reads")
+	};
+	assert_eq!(left(&[0], &[one]), BTreeSet::from([two, three]));
+	// The third takes the second's new text too, which goes with the second.
+	assert_eq!(left(&[1], &[two]), BTreeSet::from([three]));
+	assert_eq!(left(&[2], &[three]), BTreeSet::new());
+	assert_eq!(left(&[0, 1, 2], &[one, two, three]), BTreeSet::new());
+	// Where another value holds the first's content, that content stays.
+	assert_eq!(left(&[0], &[]), BTreeSet::new());
+	let texts = |contents: &[Hash]| stored.log().sealed_of(contents, false).len();
+	assert_eq!([texts(&[one]), texts(&[two]), texts(&[three])], [1, 1, 0]);
+	assert_eq!(
+		(stored.named_by_versions((file.entity, &CONTENT), &phone.keys))
+			.expect("reads")
+			.len(),
+		2
+	);
+
+	// A version sealed whole has a source of its own, and the purge leaves it.
+	let sealed = stored.open_content(&three, &phone.keys).expect("opens");
+	stored
+		.import_blob(&phone.keys, sealed, start(), &mut phone.rng)
+		.expect("seals it whole");
+	let purge = (&[one, two][..], false);
+	stored
+		.purge_with_blobs(
+			&phone.author,
+			&phone.keys,
+			&statements[..2],
+			purge,
+			start(),
+			&mut phone.rng,
+		)
+		.expect("purges");
+	assert_eq!(stored.log().texts().count(), 0);
+	assert!(!is_recipe(&phone.read(&stored, &third).expect("opens")));
+	for gone in [&first, &second] {
+		assert!(matches!(
+			phone.read(&stored, gone),
+			Err(StoreError::MissingBlob)
+		));
+	}
+	assert_eq!(stored.sealed_blobs().expect("lists").len(), 1);
+}
+
+#[test]
+fn a_version_stated_beside_a_purged_value_loses_its_recipe() {
+	let mut phone = Device::new("versions purge beside");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = page(400);
+	phone.save(&mut stored, &mut file, first.as_bytes());
+	let second = first.replace("Line 7 of", "Line seven of");
+	let hash = phone.keep(&mut stored, &file, second.as_bytes());
+	let name = "org.nibkeep.name".parse().expect("a field name");
+	let named = Statement::new(
+		phone.rng.statement_id(),
+		file.entity,
+		name,
+		Value::Text("a password".into()),
+	);
+	let purged = named.id;
+	let value = Value::content_of(hash, second.len() as u64);
+	let version = Statement::new(phone.rng.statement_id(), file.entity, CONTENT, value);
+	let before = file.newest.expect("has a version").1;
+	let operations = vec![
+		Operation::assert(named),
+		Operation::replace(version, [before]),
+	];
+	let parcel = stored
+		.commit(
+			&phone.author,
+			&phone.keys,
+			operations,
+			start(),
+			&mut phone.rng,
+		)
+		.expect("commits");
+	assert!(parcel.recipe.is_some());
+	assert_eq!(
+		stored
+			.left_without_source(&[purged], &BTreeSet::new(), &phone.keys)
+			.expect("reads"),
+		BTreeSet::from([hash])
+	);
+	// Another change of the same file takes nothing with it.
+	assert_eq!(
+		stored
+			.left_without_source(&[before], &BTreeSet::new(), &phone.keys)
+			.expect("reads"),
+		BTreeSet::new()
+	);
+}
+
+#[test]
+fn a_version_of_a_wrong_length_is_not_committed_with_its_recipe() {
+	let mut phone = Device::new("versions wrong length");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = page(400);
+	phone.save(&mut stored, &mut file, first.as_bytes());
+	let second = first.replace("Line 200 of", "The best line of");
+	let hash = phone.keep(&mut stored, &file, second.as_bytes());
+	let refused = phone.state(&mut stored, &mut file, (hash, second.len() + 1));
+	assert!(matches!(refused, Err(StoreError::MissingBlob)));
+	phone.save(&mut stored, &mut file, second.as_bytes());
+	phone.read(&stored, second.as_bytes()).expect("opens");
+}
+
+#[test]
+fn a_recipe_gives_only_a_version_of_its_length() {
+	let mut phone = Device::new("versions other length");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = noise("first", 10_000);
+	phone.save(&mut stored, &mut file, &first);
+	let part = &first[..5_000];
+	let from = Piece::Taken {
+		content: 0,
+		start: 0,
+		length: 5_000,
+	};
+	let recipe = Recipe::new(&[Hash::of(&first)], [from]).expect("is one");
+	// As a program that does not check it would record it.
+	for (length, reads) in [(5_001, false), (5_000, true)] {
+		let value = Value::content_of(Hash::of(part), length);
+		let id = phone.rng.statement_id();
+		let statement = Statement::new(id, phone.rng.entity_id(), CONTENT, value);
+		let operations = vec![Operation::assert(statement)];
+		let with = (operations, Some(cbor::to_vec(&recipe)));
+		stored
+			.commit_with_recipe(&phone.author, &phone.keys, with, start(), &mut phone.rng)
+			.expect("commits");
+		assert_eq!(phone.read(&stored, part).is_ok(), reads);
+	}
+}
+
+#[test]
+fn a_content_kept_for_one_file_is_not_committed_for_another() {
+	let mut phone = Device::new("versions of another");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = page(400);
+	phone.save(&mut stored, &mut file, first.as_bytes());
+	let second = first.replace("Line 7 of", "Line seven of");
+	let hash = phone.keep(&mut stored, &file, second.as_bytes());
+	let mut other = phone.file();
+	let refused = phone.state(&mut stored, &mut other, (hash, second.len()));
+	assert!(
+		matches!(refused, Err(StoreError::MissingBlob)),
+		"{refused:?}"
+	);
+	// Its own file's change still takes it.
+	phone
+		.state(&mut stored, &mut file, (hash, second.len()))
+		.expect("commits");
 	phone.read(&stored, second.as_bytes()).expect("opens");
 }
 

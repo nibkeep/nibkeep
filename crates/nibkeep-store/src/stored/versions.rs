@@ -4,16 +4,16 @@
 //!
 //! [technical design: versions]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#152-versions
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use nibkeep_base::{EntityId, Hash, cbor};
+use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
 use nibkeep_log::{ChangeId, SpaceKeys};
-use nibkeep_model::storage::Statements as _;
+use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
@@ -35,6 +35,10 @@ const RECIPE_TAKES: u64 = 60;
 
 /// The most contents that a new version is compared with.
 const MOST_BASES: usize = 16;
+
+/// A content longer than this is sealed whole as soon as half of it is found to be new, so that
+/// one with nothing in common with the version before is not read twice to its end.
+const LARGE: u64 = 16 << 20;
 
 /// The version that a new one of a file comes after.
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +143,28 @@ struct Compare {
 	is_text: bool,
 }
 
+/// Counts the bytes that it reads.
+struct Counted<R> {
+	inner: R,
+	length: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		let read = self.inner.read(buffer)?;
+		self.length += read as u64;
+		Ok(read)
+	}
+}
+
+/// How long a value says the content is that it states, if it says so.
+fn stated_length(value: &Value) -> Option<u64> {
+	match value {
+		Value::Blob { length, .. } => *length,
+		_ => None,
+	}
+}
+
 /// `amount` of what goes by `of`, where that is `part`.
 fn scaled(amount: u64, part: u64, of: u64) -> u64 {
 	let scaled = u128::from(amount) * u128::from(part) / u128::from(of.max(1));
@@ -157,8 +183,8 @@ impl StoredLog {
 		if self.held_as(content, false) {
 			return Ok(true);
 		}
-		let recipes = self.recipes(content, None, keys)?;
-		Ok(recipes.iter().any(|(recipe, _)| self.can_follow(recipe)))
+		let recipes = self.stated_recipes(content, None, keys)?;
+		Ok(recipes.iter().any(|(_, recipe)| self.can_follow(recipe)))
 	}
 
 	/// The contents with sealed blobs that a content is read from: itself, if the replica has
@@ -173,21 +199,134 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<BTreeSet<Hash>, StoreError> {
-		let log = self.log();
-		let mut own = log.blob_keys(content);
-		if own.any(|(sealed, _)| !log.is_secret_blob(sealed)) {
+		if self.has_ordinary_key(content) {
 			return Ok(BTreeSet::from([*content]));
 		}
-		let recipes = self.recipes(content, None, keys)?;
+		let recipes = self.stated_recipes(content, None, keys)?;
 		Ok(recipes
 			.iter()
-			.flat_map(|(recipe, _)| recipe.contents().iter().copied())
+			.flat_map(|(_, recipe)| recipe.contents().iter().copied())
 			.collect())
 	}
 
-	/// Opens the content with the hash `content` for reading, from a sealed copy that the
-	/// replica holds, or by a recipe. The reader can start anywhere, and checks the content
-	/// hash when it reads all of the content in order.
+	/// The contents that the recipes of a file's versions name, `field` being the one that
+	/// holds its content: those that must keep a sealed blob while the versions are kept.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn named_by_versions(
+		&self,
+		(entity, field): (EntityId, &FieldName),
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let mut named = BTreeSet::new();
+		let storage = self.postings();
+		for id in storage.of_field(entity, field)? {
+			let Some(change) = storage.get(id)?.and_then(|stated| stated.change) else {
+				continue;
+			};
+			if let Some(recipe) = self.recipe_with(change, keys)? {
+				named.extend(recipe.contents().iter().copied());
+			}
+		}
+		Ok(named)
+	}
+
+	/// The contents of versions that a purge would leave without a source, of those that stay:
+	/// the purge of these statements and, of the ordinary kind, of the contents `contents`.
+	/// Such a version is read by a recipe that goes with its change, as the change states
+	/// something that is purged, or by one that names a purged content, or new text made for
+	/// one. Each is to be sealed whole before the purge.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Log::changes_to_purge`], or an error if the files cannot be
+	/// read.
+	///
+	/// [`Log::changes_to_purge`]: nibkeep_log::Log::changes_to_purge
+	pub fn left_without_source(
+		&self,
+		statements: &[StatementId],
+		contents: &BTreeSet<Hash>,
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let log = self.log();
+		let going: BTreeSet<StatementId> = statements.iter().copied().collect();
+		let purged: BTreeSet<Hash> = (log.changes_to_purge(going.iter().copied(), keys)?)
+			.into_iter()
+			.map(|change| *change.hash())
+			.collect();
+		let mut staying = BTreeSet::new();
+		// The versions stated beside something that is purged.
+		for change in &purged {
+			if self.recipe_with(*change, keys)?.is_none() {
+				continue;
+			}
+			let payload = log.payload(ChangeId::from_hash(*change), keys)?;
+			for operation in payload.into_iter().flat_map(|payload| payload.operations) {
+				if let Operation::Assert { statement, .. } = operation
+					&& !going.contains(&statement.id)
+				{
+					staying.extend(statement.value.as_content());
+				}
+			}
+		}
+		// The other versions of the files that a purged version is of.
+		let storage = self.postings();
+		let mut files = BTreeSet::new();
+		for id in &going {
+			if let Some(stated) = storage.get(*id)?
+				&& (stated.statement.value.as_content()).is_some_and(|of| contents.contains(&of))
+			{
+				let statement = stated.statement.into_owned();
+				files.insert((statement.entity, statement.field));
+			}
+		}
+		for (entity, field) in &files {
+			for id in storage.of_field(*entity, field)? {
+				if !going.contains(&id)
+					&& let Some(stated) = storage.get(id)?
+				{
+					staying.extend(stated.statement.value.as_content());
+				}
+			}
+		}
+		let keeps_blob = |content: &Hash| {
+			let mut texts = log.text_keys(content);
+			(!contents.contains(content) && self.has_ordinary_key(content))
+				|| texts.any(|(sealed, _)| {
+					(log.version_of_text(sealed))
+						.is_some_and(|version| !contents.contains(&version))
+				})
+		};
+		let mut without = BTreeSet::new();
+		for content in staying {
+			if contents.contains(&content) || self.has_ordinary_key(&content) {
+				continue;
+			}
+			let recipes = self.stated_recipes(&content, None, keys)?;
+			let keeps = recipes.iter().any(|(change, recipe)| {
+				!purged.contains(change) && recipe.contents().iter().all(keeps_blob)
+			});
+			// One that no recipe gives has no source to lose.
+			if !keeps && !recipes.is_empty() {
+				without.insert(content);
+			}
+		}
+		Ok(without)
+	}
+
+	/// Whether the replica has an ordinary blob key for a content, whether or not it holds the
+	/// sealed blob.
+	fn has_ordinary_key(&self, content: &Hash) -> bool {
+		(self.log.blob_keys(content)).any(|(sealed, _)| !self.log.is_secret_blob(sealed))
+	}
+
+	/// Opens the content with the hash `content` for reading, as every replica of the space can
+	/// that holds as much: from a sealed copy with an ordinary key, or by a recipe. The reader
+	/// can start anywhere, and checks the content hash when it reads all of the content in
+	/// order.
 	///
 	/// # Errors
 	///
@@ -198,26 +337,39 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<ContentReader, StoreError> {
-		let own = self.open_blob(content);
-		if let Ok(reader) = own {
+		let own = (self.held(content)).filter(|(sealed, _)| !self.log.is_secret_blob(sealed));
+		if let Some((reader, _)) = self.open_copy(content, own)? {
 			return Ok(ContentReader::Blob(Box::new(reader)));
 		}
-		for (recipe, length) in self.recipes(content, None, keys)? {
+		for (_, recipe) in self.stated_recipes(content, None, keys)? {
+			let length = recipe.length();
 			if let Some(reader) = self.put_together(recipe, (*content, length), None)? {
 				return Ok(ContentReader::Recipe(Box::new(reader)));
 			}
 		}
-		own.map(|reader| ContentReader::Blob(Box::new(reader)))
+		Err(if self.held_as(content, false) {
+			StoreError::DamagedBlob
+		} else {
+			StoreError::MissingBlob
+		})
+	}
+
+	/// The recipe that a change has, if the replica can open it and it has the form of one: one
+	/// without it holds nothing.
+	fn recipe_with(&self, change: Hash, keys: &SpaceKeys) -> Result<Option<Recipe>, StoreError> {
+		let encoded = self.log.recipe(ChangeId::from_hash(change), keys)?;
+		Ok(encoded.and_then(|encoded| cbor::from_slice(&encoded).ok()))
 	}
 
 	/// The recipes that the changes that state a content have, or those of them about the
-	/// entity `of`, each with the length that the change states.
-	fn recipes(
+	/// entity `of`, each with its change: only those that give the length that the change
+	/// states.
+	fn stated_recipes(
 		&self,
 		content: &Hash,
 		of: Option<EntityId>,
 		keys: &SpaceKeys,
-	) -> Result<Vec<(Recipe, u64)>, StoreError> {
+	) -> Result<Vec<(Hash, Recipe)>, StoreError> {
 		let mut recipes = Vec::new();
 		let mut changes = BTreeSet::new();
 		for stated in self.postings().holding(content)? {
@@ -227,20 +379,12 @@ impl StoredLog {
 			if of.is_some_and(|of| stated.statement.entity != of) || !changes.insert(change) {
 				continue;
 			}
-			let Some(encoded) = self.log.recipe(ChangeId::from_hash(change), keys)? else {
+			let Some(recipe) = self.recipe_with(change, keys)? else {
 				continue;
 			};
-			// One that does not have the form of a recipe, or gives another length than the
-			// version states, holds nothing.
-			if let Ok(recipe) = cbor::from_slice::<Recipe>(&encoded) {
-				let length = recipe.length();
-				let stated = match stated.statement.value {
-					Value::Blob { length, .. } => length,
-					_ => None,
-				};
-				if stated.is_none_or(|stated| stated == length) {
-					recipes.push((recipe, length));
-				}
+			let length = stated_length(&stated.statement.value);
+			if length.is_none_or(|length| length == recipe.length()) {
+				recipes.push((change, recipe));
 			}
 		}
 		Ok(recipes)
@@ -261,18 +405,22 @@ impl StoredLog {
 			.filter(|(sealed, _)| self.blobs.has(sealed))
 	}
 
-	/// Opens a content that a recipe names, with the size of its sealed copy: the copy found
+	/// Opens one of these sealed copies of a content, with the size of the copy: the one found
 	/// intact last of those that open. `None` if none does.
-	fn open_source(
+	fn open_copy<'k>(
 		&self,
 		content: &Hash,
+		copies: impl Iterator<Item = (&'k Hash, &'k Key)>,
 	) -> Result<Option<(BlobReader<HeldBlob>, u64)>, StoreError> {
-		let mut copies = Vec::new();
-		for (sealed, key) in self.sources(content) {
-			copies.push((self.file().verified(sealed)?, sealed, key));
+		let mut copies: Vec<(&Hash, &Key)> = copies.collect();
+		if copies.len() > 1 {
+			let mut checked = BTreeMap::new();
+			for (sealed, _) in &copies {
+				checked.insert(**sealed, self.file().verified(sealed)?);
+			}
+			copies.sort_by_key(|(sealed, _)| std::cmp::Reverse(checked.get(*sealed).copied()));
 		}
-		copies.sort_by_key(|(verified, ..)| std::cmp::Reverse(*verified));
-		Ok(copies.into_iter().find_map(|(_, sealed, key)| {
+		Ok(copies.into_iter().find_map(|(sealed, key)| {
 			let blob = self.blobs.open(sealed).ok()?;
 			let size = blob.size().ok()?;
 			Some((BlobReader::new(key, *content, blob).ok()?, size))
@@ -293,7 +441,7 @@ impl StoredLog {
 		for named in recipe.contents() {
 			let source = match text.take_if(|(text, _)| text.content == *named) {
 				Some((text, blob)) => BlobReader::new(&text.key, text.content, blob).ok(),
-				None => self.open_source(named)?.map(|(reader, _)| reader),
+				None => (self.open_copy(named, self.sources(named))?).map(|(reader, _)| reader),
 			};
 			let Some(source) = source else {
 				return Ok(None);
@@ -304,7 +452,7 @@ impl StoredLog {
 	}
 
 	/// Keeps the content of a new version of a file, which comes after `before`, and returns
-	/// its content hash. What it has in common with that version is stored once: it is kept as
+	/// its content hash and its length. What it has in common with that version is stored once: it is kept as
 	/// a recipe, which the change that states the version saves with it, unless a blob of its
 	/// own would take less ([technical design: versions]). It is then sealed whole, as
 	/// [`StoredLog::import_blob_sharing`] seals a content.
@@ -324,14 +472,20 @@ impl StoredLog {
 		elsewhere: &dyn Fn(&Hash) -> Vec<(Hash, Key)>,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<Hash, StoreError> {
+	) -> Result<(Hash, u64), StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
 		if let Some(kept) = self.prepare(keys, content, before, wall_millis, rng)? {
 			return Ok(kept);
 		}
 		content.rewind()?;
-		self.import_from(keys, (content, false), elsewhere, (wall_millis, rng))
+		let mut counted = Counted {
+			inner: content,
+			length: 0,
+		};
+		let whole = (&mut counted, false);
+		let kept = self.import_from(keys, whole, elsewhere, (wall_millis, rng))?;
+		Ok((kept, counted.length))
 	}
 
 	/// Finds how a new version is put together from the one before it, and prepares its recipe.
@@ -344,7 +498,7 @@ impl StoredLog {
 		before: Before<'_>,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<Option<Hash>, StoreError> {
+	) -> Result<Option<(Hash, u64)>, StoreError> {
 		let Some(bases) = self.bases(&before, keys)? else {
 			return Ok(None);
 		};
@@ -361,7 +515,10 @@ impl StoredLog {
 		}
 		// What is new takes as much either way, so what is not is to make up for the rest.
 		let made_up = (spent + RECIPE_TAKES).saturating_sub(BLOB_TAKES);
-		let most_new = length.saturating_sub(scaled(made_up, plain, sealed));
+		let mut most_new = length.saturating_sub(scaled(made_up, plain, sealed));
+		if length > LARGE {
+			most_new = most_new.min(length / 2);
+		}
 		let lengths: Vec<(Hash, u64)> = (bases.iter())
 			.map(|base| (base.content, base.reader.len()))
 			.collect();
@@ -376,11 +533,11 @@ impl StoredLog {
 			return Ok(None);
 		};
 		if self.held_as(&found.content, false) {
-			return Ok(Some(found.content));
+			return Ok(Some((found.content, found.length)));
 		}
-		let known = self.recipes(&found.content, Some(before.entity), keys)?;
-		if known.iter().any(|(recipe, _)| self.can_follow(recipe)) {
-			return Ok(Some(found.content));
+		let known = self.stated_recipes(&found.content, Some(before.entity), keys)?;
+		if known.iter().any(|(_, recipe)| self.can_follow(recipe)) {
+			return Ok(Some((found.content, found.length)));
 		}
 		let Some((prepared, blob)) = self.recipe_of(&found, content, wall_millis, rng)? else {
 			return Ok(None);
@@ -409,7 +566,7 @@ impl StoredLog {
 		let recipe = prepared.recipe;
 		self.forget_prepared((before.entity, found.content));
 		(self.prepared).insert((before.entity, found.content), Prepared { recipe, text });
-		Ok(Some(found.content))
+		Ok(Some((found.content, found.length)))
 	}
 
 	/// The contents that a new version is compared with, those that the version before it is
@@ -419,11 +576,19 @@ impl StoredLog {
 		before: &Before<'_>,
 		keys: &SpaceKeys,
 	) -> Result<Option<Vec<Compare>>, StoreError> {
+		// Only a version of this very file, whose purge looks at this file's other versions.
+		let stated = self.postings().holding(&before.content)?;
+		let is_of = |stated: &Recorded<'_>| {
+			stated.statement.entity == before.entity && stated.statement.field == *before.field
+		};
+		if !stated.iter().any(is_of) {
+			return Ok(None);
+		}
 		let contents = if self.held_as(&before.content, false) {
 			vec![before.content]
 		} else {
-			let recipes = self.recipes(&before.content, Some(before.entity), keys)?;
-			let Some((recipe, _)) = (recipes.into_iter()).find(|(recipe, _)| {
+			let recipes = self.stated_recipes(&before.content, Some(before.entity), keys)?;
+			let Some((_, recipe)) = (recipes.into_iter()).find(|(_, recipe)| {
 				recipe.contents().len() <= MOST_BASES && self.can_follow(recipe)
 			}) else {
 				return Ok(None);
@@ -432,7 +597,7 @@ impl StoredLog {
 		};
 		let mut bases = Vec::with_capacity(contents.len());
 		for content in contents {
-			let Some((reader, sealed)) = self.open_source(&content)? else {
+			let Some((reader, sealed)) = self.open_copy(&content, self.sources(&content))? else {
 				return Ok(None);
 			};
 			bases.push(Compare {
@@ -544,7 +709,8 @@ impl StoredLog {
 	/// # Errors
 	///
 	/// Returns [`StoreError::MissingBlob`] if the replica no longer holds what the recipe takes
-	/// from, as when another program purged it: nobody could read the version.
+	/// from, as when another program purged it, or if the change states a content prepared as
+	/// a version of another file: nobody could read the version.
 	pub(super) fn take_prepared(
 		&mut self,
 		operations: &[Operation],
@@ -552,23 +718,45 @@ impl StoredLog {
 		if self.prepared.is_empty() {
 			return Ok(None);
 		}
-		let stated = operations.iter().find_map(|operation| match operation {
+		let found = operations.iter().find_map(|operation| match operation {
 			Operation::Assert { statement, .. } => {
 				let of = (statement.entity, statement.value.as_content()?);
-				self.prepared.contains_key(&of).then_some(of)
+				let length = stated_length(&statement.value);
+				self.prepared.contains_key(&of).then_some((of, length))
 			}
 			_ => None,
 		});
-		let Some(of) = stated else {
-			return Ok(None);
+		let Some((of, length)) = found else {
+			let of_another = operations.iter().any(|operation| match operation {
+				Operation::Assert { statement, .. } => {
+					(statement.value.as_content()).is_some_and(|content| {
+						(self.prepared.keys()).any(|(_, prepared)| *prepared == content)
+							&& !self.held_as(&content, false)
+					})
+				}
+				_ => false,
+			});
+			return if of_another {
+				Err(StoreError::MissingBlob)
+			} else {
+				Ok(None)
+			};
 		};
 		let Some(prepared) = self.prepared.remove(&of) else {
 			return Ok(None);
 		};
-		let text = prepared.text.as_ref().map(|text| text.content);
-		let lacks = (prepared.recipe.contents().iter())
-			.any(|content| text != Some(*content) && self.sources(content).next().is_none());
-		if lacks {
+		let text = prepared.text.as_ref();
+		let has_text = text.is_none_or(|text| match &text.staged {
+			Some(staged) => staged.exists(),
+			None => self.blobs.has(&text.sealed),
+		});
+		let lacks = (prepared.recipe.contents().iter()).any(|content| {
+			text.is_none_or(|text| text.content != *content)
+				&& self.sources(content).next().is_none()
+		});
+		// Nobody takes a recipe for a version of another length.
+		let differs = length.is_some_and(|length| length != prepared.recipe.length());
+		if lacks || !has_text || differs {
 			prepared.forget();
 			return Err(StoreError::MissingBlob);
 		}
