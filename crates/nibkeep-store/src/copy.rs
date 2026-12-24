@@ -8,18 +8,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use nibkeep_base::{Hash, StatementId};
+use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::StoreError;
 use crate::blobs::{HeldBlob, blob_directory, place_in};
-use crate::file::{APPLICATION_ID, change_id, database, hash, payload_from, statement_id};
+use crate::file::{APPLICATION_ID, database, hash, statement_id};
+use crate::salvage::{Layout, Place, change_at};
 use crate::small::DATABASE;
 
 /// The tables that a log file has, which a copy's must have, as tables.
 const TABLES: &[&str] = &["changes", "change_keys", "wrapped_keys", "blob_keys"];
+
+/// Those that a log file has besides, since each accepted change is taken apart in it.
+const TABLES_APART: &[&str] = &["authors", "lines", "epochs", "waiting"];
 
 /// How many times the copy's files are copied again while they keep changing.
 const TRIES: usize = 5;
@@ -89,7 +93,7 @@ impl CopiedBlobs {
 }
 
 /// Reads what a copy of a replica holds in one space, whose log file is `log`, item by item:
-/// the changes in the order the copy got them, which builds before what builds on it, then
+/// the changes in the order the copy got them, which gives each before what builds on it, then
 /// the keys of statements and blobs, then which sealed blobs it has keys for. The log file and its write-ahead
 /// log are copied together into `private`, a folder of the caller's own, again if they
 /// changed meanwhile, and read there, never trusting their schema. Neither the change's tags,
@@ -102,51 +106,74 @@ impl CopiedBlobs {
 /// check of its integrity; or what `take` returns.
 pub fn take_copied_log<E: From<StoreError>>(
 	log: &Path,
+	space: SpaceId,
 	private: &Path,
 	take: &mut dyn FnMut(CopiedItem) -> Result<(), E>,
 ) -> Result<(), E> {
 	let copied = snapshot(log, private)?;
 	let connection = open_untrusted(&copied, TABLES)?;
+	let layout = Layout::of(&connection).map_err(database)?;
+	if layout == Layout::Apart {
+		has_tables(&connection, TABLES_APART)?;
+	}
+	read_changes(&connection, layout, space, take)?;
 	read_items(&connection, take)
 }
 
-/// Reads the items of a copy's log, opened as [`open_untrusted`] opens it.
+/// Reads the changes of a copy's log, opened as [`open_untrusted`] opens it: those that it
+/// accepted, in the order it did, then those that wait for their parents. A row that does not go
+/// together, or not to the change whose ID it has, gives nothing.
+fn read_changes<E: From<StoreError>>(
+	connection: &Connection,
+	layout: Layout,
+	space: SpaceId,
+	take: &mut dyn FnMut(CopiedItem) -> Result<(), E>,
+) -> Result<(), E> {
+	let sql = match layout {
+		Layout::Whole => "SELECT sequence, id FROM changes ORDER BY sequence",
+		Layout::Apart => "SELECT n, id FROM changes ORDER BY n",
+	};
+	let mut changes = connection.prepare(sql).map_err(database)?;
+	let mut rows = changes.query([]).map_err(database)?;
+	while let Some(row) = rows.next().map_err(database)? {
+		let n: i64 = row.get(0).map_err(database)?;
+		let id: Vec<u8> = row.get(1).map_err(database)?;
+		// In what order they were made does not matter here.
+		let Some(parcel) = change_at(connection, layout, space, &Place::Accepted(0, 0, n)) else {
+			continue;
+		};
+		let own = match layout {
+			Layout::Whole => parcel.id().hash().to_multihash(),
+			Layout::Apart => parcel.id().hash().digest().to_vec(),
+		};
+		if own == id {
+			take(CopiedItem::Change(Box::new(parcel)))?;
+		}
+	}
+	if layout == Layout::Whole {
+		return Ok(());
+	}
+	let mut waiting = connection
+		.prepare("SELECT id FROM waiting")
+		.map_err(database)?;
+	let mut rows = waiting.query([]).map_err(database)?;
+	while let Some(row) = rows.next().map_err(database)? {
+		let id: Vec<u8> = row.get(0).map_err(database)?;
+		let place = Place::Beside(id.clone());
+		if let Some(parcel) = change_at(connection, layout, space, &place)
+			&& parcel.id().hash().to_multihash() == id
+		{
+			take(CopiedItem::Change(Box::new(parcel)))?;
+		}
+	}
+	Ok(())
+}
+
+/// Reads what a copy's log holds besides its changes.
 fn read_items<E: From<StoreError>>(
 	connection: &Connection,
 	take: &mut dyn FnMut(CopiedItem) -> Result<(), E>,
 ) -> Result<(), E> {
-	let mut changes = connection
-		.prepare("SELECT id, change, payload FROM changes ORDER BY sequence")
-		.map_err(database)?;
-	let mut keys = connection
-		.prepare("SELECT wrapped_key FROM change_keys WHERE change = ?1")
-		.map_err(database)?;
-	let mut rows = changes.query([]).map_err(database)?;
-	while let Some(row) = rows.next().map_err(database)? {
-		let id: Vec<u8> = row.get(0).map_err(database)?;
-		let encoded: Vec<u8> = row.get(1).map_err(database)?;
-		let payload: Option<Vec<u8>> = row.get(2).map_err(database)?;
-		let Ok(change) = nibkeep_base::cbor::from_slice::<nibkeep_log::Change>(&encoded) else {
-			continue;
-		};
-		if change_id(&id).ok() != Some(change.id()) {
-			continue;
-		}
-		let wrapped: Vec<Vec<u8>> = keys
-			.query_map([&id], |row| row.get(0))
-			.map_err(database)?
-			.collect::<Result<_, _>>()
-			.map_err(database)?;
-		take(CopiedItem::Change(Box::new(Parcel {
-			change,
-			payload: payload_from(payload).ok().flatten(),
-			keys: wrapped
-				.iter()
-				.filter_map(|key| nibkeep_base::cbor::from_slice(key).ok())
-				.collect(),
-		})))?;
-	}
-	drop(rows);
 	let mut statements = connection
 		.prepare("SELECT statement, wrapped_key FROM wrapped_keys")
 		.map_err(database)?;
@@ -259,20 +286,7 @@ fn open_untrusted(path: &Path, tables: &[&str]) -> Result<Connection, StoreError
 			"the copy's file is damaged: {check}"
 		)));
 	}
-	for table in tables {
-		let kind: Option<String> = connection
-			.query_row(
-				"SELECT type FROM sqlite_schema WHERE name = ?1",
-				[table],
-				|row| row.get(0),
-			)
-			.ok();
-		if kind.as_deref() != Some("table") {
-			return Err(StoreError::Damaged(format!(
-				"the copy's file has no table {table}"
-			)));
-		}
-	}
+	has_tables(&connection, tables)?;
 	// Such a file has tables and indexes only: a trigger or a view would run when it is used.
 	let others: i64 = connection
 		.query_row(
@@ -287,4 +301,23 @@ fn open_untrusted(path: &Path, tables: &[&str]) -> Result<Connection, StoreError
 		));
 	}
 	Ok(connection)
+}
+
+/// Checks that a database that another computer may have written has these tables, as tables.
+fn has_tables(connection: &Connection, tables: &[&str]) -> Result<(), StoreError> {
+	for table in tables {
+		let kind: Option<String> = connection
+			.query_row(
+				"SELECT type FROM sqlite_schema WHERE name = ?1",
+				[table],
+				|row| row.get(0),
+			)
+			.ok();
+		if kind.as_deref() != Some("table") {
+			return Err(StoreError::Damaged(format!(
+				"the copy's file has no table {table}"
+			)));
+		}
+	}
+	Ok(())
 }

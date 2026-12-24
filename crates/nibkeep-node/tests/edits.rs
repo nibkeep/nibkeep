@@ -613,6 +613,7 @@ fn an_edit_replaces_what_its_app_showed_and_no_more() {
 			vec![text("Leviathan Wakes (2011)")],
 		)],
 	);
+	let corrected = statements(&shown(&library, book, "local.title"));
 	edit(
 		&mut library,
 		vec![Edit::Replace {
@@ -621,20 +622,22 @@ fn an_edit_replaces_what_its_app_showed_and_no_more() {
 			values: vec![text("Caliban's War")],
 		}],
 	);
-	// Neither replaces the other: they are edits of one title, which clash at its end, for a
-	// person to settle; there it shows the side of the edit with the smaller ID meanwhile.
+	// Neither replaces the other: they are edits of one title, which clash, for a person to
+	// settle. Where they clash, the title shows the edit with the smaller ID meanwhile, and
+	// the first word is of the only edit that changed it.
 	let view = library
 		.entity(personal, book, this_day())
 		.expect("a space")
 		.expect("the book");
 	let titles = view.values(&name("local.title"));
 	assert_eq!(titles.len(), 1);
-	assert!(
-		["Caliban's Wakes (2011)", "Caliban's War"]
-			.map(text)
-			.contains(&titles[0].value)
-	);
 	assert_eq!(titles[0].statements.len(), 2);
+	let shows = if titles[0].statements.iter().min() == corrected.first() {
+		"Caliban's Wakes (2011)"
+	} else {
+		"Caliban's War"
+	};
+	assert_eq!(titles[0].value, text(shows));
 	assert!(
 		titles[0]
 			.conflict
@@ -787,14 +790,24 @@ fn a_replacement_corrects_the_form_it_showed() {
 	let [value] = view.values(&name("local.title")) else {
 		panic!("one value");
 	};
-	// Which form shows depends on their IDs, as the library names no languages.
-	let forms: Vec<Value> = std::iter::once(value.value.clone())
-		.chain(value.forms.iter().map(|form| form.value.clone()))
+	// The first form is gone, so the one with the smaller ID shows to a reader who names no
+	// language, and the other stays beside it.
+	let history = library
+		.history(personal, book, Some(&name("local.title")))
+		.expect("reads")
+		.expect("the entity");
+	let mut forms: Vec<_> = history.fields[0]
+		.values
+		.iter()
+		.filter(|past| past.replaced.is_none())
+		.map(|past| (past.statement, past.value.clone()))
 		.collect();
-	assert!(
-		are(&forms, &["Leviathan wakes", "Пробуждение Левиафана"]),
-		"{forms:?}"
-	);
+	forms.sort_by_key(|(statement, _)| *statement);
+	let forms: Vec<Value> = forms.into_iter().map(|(_, form)| form).collect();
+	assert!(are(&forms, &["Leviathan wakes", "Пробуждение Левиафана"]));
+	assert_eq!(value.value, forms[0]);
+	let others: Vec<&Value> = value.forms.iter().map(|form| &form.value).collect();
+	assert_eq!(others, [&forms[1]]);
 }
 
 #[test]

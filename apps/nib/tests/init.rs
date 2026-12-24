@@ -777,3 +777,55 @@ fn nib_records_itself_in_the_replica_and_asks_to_be_updated_for_a_later_one() {
 	assert!(error.to_string().contains("update"), "{error}");
 	assert_eq!(test.asked, 2, "no passphrase was asked for in vain");
 }
+
+#[test]
+fn nib_waits_for_the_programs_that_read_only_the_old_form_or_for_word_that_they_are_gone() {
+	use nibkeep_base::cbor::{Integer, Value};
+	let mut test = Test::new("init waits for programs");
+	test.answer(&["correct horse", "correct horse"]);
+	test.nib(&["init", "--name", "Ada"]).expect("starts");
+	let directory = test.here.join(".nib");
+	let folder = nibkeep_node::Library::replica_folder(&directory).expect("a replica");
+	let number = |number: u64| Value::Integer(Integer::from(number));
+	let program =
+		|name: &str| Value::Array(vec![name.into(), number(1), "0.4.0".into(), number(5)]);
+	std::fs::write(
+		folder.join("engines.cbor"),
+		nibkeep_base::cbor::encode(&Value::Array(vec![
+			number(1),
+			Value::Array(vec![
+				program("My Passwords"),
+				program("nib"),
+				program("nibsync"),
+			]),
+		])),
+	)
+	.expect("writes");
+	let error = test.nib(&["status"]).expect_err("waits").to_string();
+	assert!(error.contains("My Passwords, nibsync;"), "{error}");
+	assert!(
+		error.contains("nib verify --gone \"My Passwords\""),
+		"{error}"
+	);
+	assert_eq!(test.asked, 2, "no passphrase was asked for in vain");
+	assert_eq!(engines(&directory).0, 1);
+	// The library lists no such program.
+	let error = test
+		.nib(&["verify", "--gone", "Passwords"])
+		.expect_err("refuses");
+	assert!(
+		error.to_string().contains("no program named Passwords"),
+		"{error}"
+	);
+	// Another still holds it back.
+	let error = test
+		.nib(&["verify", "--gone", "My Passwords"])
+		.expect_err("waits");
+	assert!(error.to_string().contains(": nibsync;"), "{error}");
+	test.answer(&["correct horse"]);
+	test.nib(&["verify", "--gone", "nibsync"])
+		.expect("verifies");
+	let (version, programs) = engines(&directory);
+	assert_eq!(version, 2);
+	assert_eq!(programs.len(), 1, "{programs:?}");
+}

@@ -22,7 +22,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 5;
+const FORMAT: i64 = 6;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -136,8 +136,9 @@ const TABLES: &str = "
 	) WITHOUT ROWID;
 	CREATE TABLE mark (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
-		sequence INTEGER NOT NULL,
-		tag BLOB NOT NULL
+		change INTEGER NOT NULL,
+		tag BLOB NOT NULL,
+		later INTEGER NOT NULL
 	) WITHOUT ROWID;
 	CREATE TABLE indexed (
 		statement INTEGER PRIMARY KEY,
@@ -240,15 +241,17 @@ const FROM_INDEXED: &str = "FROM indexed i JOIN statements s ON s.n = i.statemen
 /// fields, which search asks for each entity it finds, a quarter slower.
 const NUMBERS_KEPT: usize = 1 << 16;
 
-/// How far into the log file a state file goes: the sequence of the last row of the log
-/// file that it covers, and that row's tag, which tells it from a later row that took its
-/// sequence after it was deleted.
+/// How far into the log file a state file goes: the last change that it covers, with that
+/// change's tag, which tells whether it is the same log file, and the last note that it covers
+/// of a change whose row changed later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
-	/// The row's sequence.
-	pub sequence: i64,
-	/// The row's tag.
+	/// The change's number.
+	pub change: i64,
+	/// The tag that the log file stored it with.
 	pub tag: Vec<u8>,
+	/// The number of the last row of `later`, or 0.
+	pub later: i64,
 }
 
 /// A space's state on disk: the storage of a [`State`](nibkeep_model::State) in an
@@ -496,10 +499,11 @@ impl StateFile {
 	/// Returns an error if the database fails, or is damaged.
 	pub fn mark(&self) -> Result<Option<Mark>, StoreError> {
 		Ok(self
-			.query("SELECT sequence, tag FROM mark", [], |row| {
+			.query("SELECT change, tag, later FROM mark", [], |row| {
 				Ok(Mark {
-					sequence: row.get(0).map_err(database_error)?,
+					change: row.get(0).map_err(database_error)?,
 					tag: row.get(1).map_err(database_error)?,
+					later: row.get(2).map_err(database_error)?,
 				})
 			})?
 			.pop())
@@ -514,8 +518,8 @@ impl StateFile {
 	/// database fails.
 	pub fn set_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
 		self.write(
-			"INSERT OR REPLACE INTO mark (only, sequence, tag) VALUES (0, ?1, ?2)",
-			params![mark.sequence, mark.tag],
+			"INSERT OR REPLACE INTO mark (only, change, tag, later) VALUES (0, ?1, ?2, ?3)",
+			params![mark.change, mark.tag, mark.later],
 		)
 	}
 
@@ -2632,8 +2636,9 @@ mod tests {
 		let (directory, mut state) = opened("ended by sqlite");
 		state.begin().expect("begins");
 		let mark = Mark {
-			sequence: 1,
+			change: 1,
 			tag: vec![0; 16],
+			later: 0,
 		};
 		state.set_mark(&mark).expect("marks");
 		// As SQLite rolls back on its own after some errors, such as a full disk.

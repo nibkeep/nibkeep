@@ -496,6 +496,8 @@ fn fixtures_read_as_described_and_the_draft_is_what_the_code_writes() {
 /// by the earlier shape gets one home, in a space that learns of the newer types first.
 #[test]
 fn what_an_earlier_release_put_in_folders_gets_one_home() {
+	// The program that the engines file of the fixture lists.
+	nibkeep_node::name_program("nibkeep-generate");
 	let released = nibkeep_testkit::fixtures_directory()
 		.join("libraries")
 		.join("v1")

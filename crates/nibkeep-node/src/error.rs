@@ -47,6 +47,16 @@ pub enum NodeError {
 	/// written ([storage](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#16-engines-of-different-versions)).
 	#[error("a newer version of NibKeep changed this library; update this program to open it")]
 	NewerFormats,
+	/// The library's replica is of an earlier version than this program's engine writes, and
+	/// these programs, by the names they gave themselves, opened it and read only that one:
+	/// nothing was opened or written until each is updated and opened the library since, or
+	/// the person says that it is gone, as [`Library::program_gone`](crate::Library::program_gone)
+	/// does ([storage](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#16-engines-of-different-versions)).
+	#[error(
+		"this version of NibKeep keeps the library in a new form, which programs on this device that opened it before cannot read yet: {}; update each and open the library with it, or say that it is gone",
+		.0.join(", ")
+	)]
+	OlderPrograms(Vec<String>),
 	/// A drive whose file system keeps no journal, as FAT and exFAT, where a removal without
 	/// unmounting can damage a library later (technical design: drives without a journal).
 	#[error(

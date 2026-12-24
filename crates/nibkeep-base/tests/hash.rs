@@ -49,6 +49,8 @@ fn binary_form_is_a_multihash() {
 	assert_eq!(multihash.len(), 34);
 	assert_eq!(&multihash[..2], &[0x1e, 0x20]);
 	assert_eq!(Hash::from_multihash(&multihash), Ok(hash));
+	let digest = multihash[2..].try_into().expect("32 bytes");
+	assert_eq!(Hash::from_blake3_digest(digest), hash);
 }
 
 #[test]

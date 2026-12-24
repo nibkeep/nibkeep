@@ -15,3 +15,4 @@ mod small_blobs;
 mod state;
 mod state_file;
 mod store;
+mod version1;

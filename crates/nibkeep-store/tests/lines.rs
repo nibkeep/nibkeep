@@ -1,14 +1,14 @@
 //! Which change builds on which, and which changes an author made next, as the log file tells
-//! at once: always what going from parent to parent tells, whatever the devices did apart, in
-//! whatever order their changes came, and for a file that an earlier program wrote.
+//! at once: always what going from parent to parent tells, whatever the devices did apart, and
+//! in whatever order their changes came.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::SigningKey;
-use nibkeep_log::{Change, ChangeId, History as _, Log, Parcel, SpaceKeys};
-use nibkeep_model::{Operation, Statement, Value};
+use nibkeep_log::{Change, ChangeId, History as _, Kind, Log, Parcel, SpaceKeys};
+use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_store::{StoredLog, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Clock;
@@ -53,11 +53,20 @@ impl Space {
 		}
 	}
 
-	fn change(&mut self, device: usize) {
+	/// Has a device make a change, one that sets a field that governs a space if told to, which
+	/// names the device by its full key rather than its short one. The first of a device never
+	/// does, as the space would be governed from then on, and take changes of listed keys only.
+	fn change(&mut self, device: usize, governs: bool) {
+		let governs = governs && !self.devices[device].1.heads().expect("reads").is_empty();
+		let field = if governs {
+			fields::OWNER.clone()
+		} else {
+			"org.example.note".parse().expect("a field")
+		};
 		let statement = Statement::new(
 			self.rng.statement_id(),
 			self.entity,
-			"org.example.note".parse().expect("a field"),
+			field,
 			Value::Text(self.made.len().to_string()),
 		);
 		self.wall += 1;
@@ -71,6 +80,7 @@ impl Space {
 				&mut self.rng,
 			)
 			.expect("commits");
+		assert_eq!(parcel.change.kind() == Kind::Governing, governs);
 		self.made.push(parcel);
 	}
 
@@ -154,7 +164,7 @@ fn ids(log: &Log) -> BTreeSet<ChangeId> {
 /// What the devices do.
 #[derive(Clone, Debug)]
 enum Step {
-	Change(usize),
+	Change(usize, bool),
 	Give(usize, usize, usize),
 }
 
@@ -162,31 +172,13 @@ fn steps(devices: usize) -> impl Strategy<Value = Vec<Step>> {
 	let device = 0..devices;
 	prop::collection::vec(
 		prop_oneof![
-			3 => device.clone().prop_map(Step::Change),
+			3 => (device.clone(), prop::bool::weighted(0.2))
+				.prop_map(|(device, governs)| Step::Change(device, governs)),
 			1 => (device.clone(), device, 1..40_usize)
 				.prop_map(|(from, to, count)| Step::Give(from, to, count)),
 		],
 		1..40,
 	)
-}
-
-/// Takes the tables of the lines out of the log file, as a program from before them left it.
-fn forget_lines(space: &Space, last: i64) {
-	let file = rusqlite::Connection::open(&space.path).expect("opens");
-	if last == 0 {
-		file.execute_batch("DROP TABLE lines; DROP TABLE lineage; DROP TABLE seen")
-			.expect("drops");
-	} else {
-		// Only the last changes lack places, as when an earlier program wrote after a later one.
-		file.execute_batch(&format!(
-			"DELETE FROM lineage WHERE change IN (
-				SELECT id FROM changes ORDER BY sequence DESC LIMIT {last});
-			DELETE FROM seen WHERE place > coalesce(
-				(SELECT max(place) FROM lineage WHERE line = seen.line), 0);
-			DELETE FROM lines WHERE line NOT IN (SELECT line FROM lineage)"
-		))
-		.expect("deletes");
-	}
 }
 
 proptest! {
@@ -200,7 +192,7 @@ proptest! {
 		let mut space = Space::new("lines", 3);
 		for step in steps {
 			match step {
-				Step::Change(device) => space.change(device),
+				Step::Change(device, governs) => space.change(device, governs),
 				Step::Give(from, to, count) => space.give(from, to, count),
 			}
 		}
@@ -212,9 +204,6 @@ proptest! {
 		}
 		space.check(&stored);
 		drop(stored);
-		space.check(&space.open());
-		// An earlier program left no lines.
-		forget_lines(&space, 0);
 		space.check(&space.open());
 	}
 }
@@ -230,39 +219,15 @@ fn blake(seed: u64, id: ChangeId) -> nibkeep_base::Hash {
 fn a_copy_of_a_device_goes_on_with_a_line_of_its_own() {
 	let mut space = Space::new("a copy's line", 1);
 	for device in [0, 0, 1, 0, 1] {
-		space.change(device);
+		space.change(device, false);
 	}
 	space.give(0, 1, 9);
-	space.change(1);
+	space.change(1, false);
 	let mut stored = space.open();
 	for parcel in &space.made {
 		stored
 			.receive(parcel, &space.keys, space.wall)
 			.expect("receives");
 	}
-	space.check(&stored);
-}
-
-#[test]
-fn changes_that_an_earlier_program_wrote_get_their_places_with_the_next() {
-	let mut space = Space::new("lines filled in", 2);
-	for device in [0, 1, 0] {
-		space.change(device);
-	}
-	space.give(0, 1, 9);
-	for device in [1, 0, 1] {
-		space.change(device);
-	}
-	let mut stored = space.open();
-	for parcel in &space.made[..5] {
-		stored
-			.receive(parcel, &space.keys, space.wall)
-			.expect("receives");
-	}
-	// While the file is open, as when two programs of different versions share the space.
-	forget_lines(&space, 3);
-	stored
-		.receive(&space.made[5], &space.keys, space.wall)
-		.expect("receives");
 	space.check(&stored);
 }

@@ -345,7 +345,7 @@ impl Library {
 					continue;
 				}
 				let private = private_folder(&own, "taking-in", &mut rng)?;
-				let took = take_copied_log(&log, &private, &mut |item| {
+				let took = take_copied_log(&log, space, &private, &mut |item| {
 					let new = take(&mut syncing, space, (item, &blobs), taken_as)
 						.map_err(Taking::Here)?;
 					taken.items += usize::from(new);

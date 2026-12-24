@@ -9,7 +9,7 @@ use std::time::Duration;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
 
-use nibkeep_net::testing::TestRelay;
+use nibkeep_net::testing::{REACHES_RELAY, TestRelay};
 use nibkeep_net::{NetError, Network, Options, Protocol};
 use nibkeep_sync::Transport;
 
@@ -58,7 +58,9 @@ fn an_endpoint_is_reached_through_its_relay_alone() {
 	server
 		.set_relay(Some(relay.url()))
 		.expect("takes the relay");
-	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches its relay");
 	assert_eq!(server.relay().as_deref(), Some(relay.url()));
 	assert!(server.local_addresses().is_empty(), "no socket of its own");
 	// The client has no relay of its own, and knows no address of the server's.
@@ -82,7 +84,9 @@ fn an_endpoint_follows_a_change_of_its_relay() {
 	server
 		.set_relay(Some(first.url()))
 		.expect("takes the relay");
-	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches its relay");
 	exchange(&server, &client, || {
 		client.connect_through(
 			server.endpoint(),
@@ -95,7 +99,9 @@ fn an_endpoint_follows_a_change_of_its_relay() {
 	server
 		.set_relay(Some(second.url()))
 		.expect("takes the other");
-	server.wait_for_relay(TIMEOUT).expect("reaches the other");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches the other");
 	assert_eq!(server.relay().as_deref(), Some(second.url()));
 	exchange(&server, &client, || {
 		client.connect_through(
@@ -134,7 +140,9 @@ fn an_endpoint_with_addresses_is_reached_through_its_relay_too() {
 	server
 		.set_relay(Some(relay.url()))
 		.expect("takes the relay");
-	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches its relay");
 	let client = Network::start(&[27; 32], Options::LOCAL).expect("starts");
 	// An address where nothing answers, and the relay.
 	let nowhere = "127.0.0.1:9".parse().expect("an address");
@@ -192,7 +200,7 @@ fn a_test_relay_is_trusted_as_given_with_its_certificate_file() {
 	server
 		.set_relay(Some(relay.url()))
 		.expect("takes the relay");
-	server.wait_for_relay(TIMEOUT).expect("reaches it");
+	server.wait_for_relay(REACHES_RELAY).expect("reaches it");
 	let client = Network::start(&[30; 32], RELAYED).expect("starts");
 	exchange(&server, &client, || {
 		client.connect_through(
@@ -265,7 +273,9 @@ fn a_relay_that_refuses_the_caller_does_not_reach_the_peer() {
 	server
 		.set_relay(Some(relay.url()))
 		.expect("takes the relay");
-	server.wait_for_relay(TIMEOUT).expect("reaches its relay");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches its relay");
 	assert!(
 		client
 			.connect_through(

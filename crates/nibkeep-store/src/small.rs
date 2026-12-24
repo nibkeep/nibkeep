@@ -24,6 +24,7 @@ use rusqlite::{
 
 use crate::blobs::{BlobLock, ignore_missing, sync_directory};
 use crate::file::{APPLICATION_ID, steady_plans, synchronize_fully};
+use crate::salvage::past_damage;
 
 /// The most bytes that a sealed blob kept as a row has.
 pub(crate) const LARGEST: usize = 64 * 1024;
@@ -64,10 +65,6 @@ const REPAIR_STEP: Duration = Duration::from_millis(50);
 
 /// How many blobs are looked for one by one at most: past them, listing all is quicker.
 const ASKED: usize = 64;
-
-/// How many rows in a row that do not read a repair passes over one by one, before it searches
-/// for the next that reads twice as far each time.
-const PASSED_OVER: u32 = 10_000;
 
 /// How many bytes of blobs a repair writes in one transaction, about.
 const TOGETHER: usize = 8 * 1024 * 1024;
@@ -591,45 +588,29 @@ fn salvage(damaged: &Path, new: &mut Connection) -> io::Result<RepairedBlobs> {
 	if let Ok(mut next) =
 		old.prepare("SELECT n, sealed, bytes FROM blobs WHERE n >= ?1 ORDER BY n LIMIT 1")
 	{
-		// The search starts at the next number: one for what comes after the last would read
-		// the last again, which may be on a damaged page.
-		let (mut from, mut misses) = (1_i64, 0_u32);
-		loop {
-			let found = next
-				.query_row([from], |row| {
-					Ok((
-						row.get::<_, i64>(0)?,
+		let rows = past_damage(|from| {
+			next.query_row([from], |row| {
+				Ok((
+					row.get(0)?,
+					(
 						row.get::<_, Option<Vec<u8>>>(1)?,
 						row.get::<_, Option<Vec<u8>>>(2)?,
-					))
-				})
-				.optional();
-			match found {
-				// A row that is not past the last ends it, as it would loop, and so does the
-				// largest number.
-				Ok(Some((n, sealed, bytes))) if n >= from && n < i64::MAX => {
-					(from, misses) = (n + 1, 0);
-					let sealed = sealed.and_then(|sealed| Hash::from_multihash(&sealed).ok());
-					if let (Some(sealed), Some(bytes)) = (sealed, bytes)
-						&& Hash::of(&bytes) == sealed
-					{
-						bytes_of_blobs += bytes.len();
-						blobs.push(SmallBlob {
-							sealed,
-							bytes,
-							unnamed: unnamed.get(&n).and_then(|saved| u64::try_from(*saved).ok()),
-						});
-					}
-				}
-				Ok(_) => break,
-				Err(_) => {
-					let step = 1_i64 << misses.saturating_sub(PASSED_OVER).min(62);
-					misses += 1;
-					match from.checked_add(step) {
-						Some(further) => from = further,
-						None => break,
-					}
-				}
+					),
+				))
+			})
+			.optional()
+		});
+		for (n, (sealed, bytes)) in rows {
+			let sealed = sealed.and_then(|sealed| Hash::from_multihash(&sealed).ok());
+			if let (Some(sealed), Some(bytes)) = (sealed, bytes)
+				&& Hash::of(&bytes) == sealed
+			{
+				bytes_of_blobs += bytes.len();
+				blobs.push(SmallBlob {
+					sealed,
+					bytes,
+					unnamed: unnamed.get(&n).and_then(|saved| u64::try_from(*saved).ok()),
+				});
 			}
 			if bytes_of_blobs >= TOGETHER {
 				save(&mut blobs)?;
