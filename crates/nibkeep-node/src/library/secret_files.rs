@@ -100,7 +100,7 @@ impl Library {
 		let unprotected_copy = open.stored.holds_ordinary_blob(&content)
 			|| !open
 				.stored
-				.find(&CONTENT, &Value::Blob(content))?
+				.find(&CONTENT, &Value::content(content))?
 				.is_empty();
 		let media_type = infer::get(&reading.head).map(|kind| kind.mime_type().to_owned());
 		let size = reading.size;
@@ -110,7 +110,10 @@ impl Library {
 		if !name.trim().is_empty() {
 			values.push(NewValue::new(fields::NAME, Value::Name(Name::new(name))));
 		}
-		values.push(NewValue::new(SECRET_CONTENT, Value::Blob(content)));
+		values.push(NewValue::new(
+			SECRET_CONTENT,
+			Value::content_of(content, size),
+		));
 		if let Some(media_type) = &media_type {
 			values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 		}
@@ -242,10 +245,10 @@ impl Library {
 		let content = state
 			.current(file, &SECRET_CONTENT)?
 			.iter()
-			.filter(|statement| matches!(statement.value, Value::Blob(_)))
+			.filter(|statement| matches!(statement.value, Value::Blob { .. }))
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| match statement.value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			})
 			.ok_or_else(|| NodeError::NoContent(described()))?;

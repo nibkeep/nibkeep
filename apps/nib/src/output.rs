@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use nibkeep_base::EntityId;
 use nibkeep_model::{FieldName, Labels, Languages, Multiplicity, TypeDef, Types, Value};
 use nibkeep_node::{
@@ -2247,7 +2248,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		"also": also,
 		"thumbnails": thumbnails,
 		"checkouts": copies(&purge.checkouts),
-		"tree_copies": copies(&purge.tree_copies),
+		"place_copies": copies(&purge.place_copies),
 		"originals": originals,
 		"waiting": waiting_copies_json(&purge.waiting),
 		"purged": done,
@@ -2487,7 +2488,7 @@ fn waiting_copies(
 
 /// Prints what a purge takes away, or would: how many values of the field, of them how many
 /// secret, from how many changes, and how many stored copies of the content they hold; then
-/// the thumbnails made of that content, this device's checkouts of it and copies of trees'
+/// the thumbnails made of that content, this device's checkouts of it and copies of folders'
 /// files that hold it, deleted unless edited, and the originals that stay where they are.
 pub(crate) fn purge(
 	purge: &Purge,
@@ -2552,8 +2553,8 @@ pub(crate) fn purge(
 		)?;
 	}
 	let checkouts = purge.checkouts.iter().map(|copy| ("checkout", copy));
-	let tree_copies = purge.tree_copies.iter().map(|copy| ("in tree ", copy));
-	for (kind, copy) in checkouts.chain(tree_copies) {
+	let place_copies = purge.place_copies.iter().map(|copy| ("in place", copy));
+	for (kind, copy) in checkouts.chain(place_copies) {
 		let what = match (copy.edited, done, copy.deleted) {
 			(true, _, _) => format!("edited, {kept}"),
 			(false, false, _) => "would be deleted".to_owned(),
@@ -5422,10 +5423,11 @@ pub(crate) fn value_text(value: &Value, name_of: &dyn Fn(EntityId) -> Option<Str
 		Value::Boolean(false) => "no".to_owned(),
 		Value::Date(date) => date.to_string(),
 		Value::Reference(entity) => name_of(*entity).unwrap_or_else(|| short(*entity)),
-		Value::Blob(hash) => hash.to_string(),
+		Value::Blob { hash, .. } => hash.to_string(),
 		Value::Decimal(decimal) => decimal.to_string(),
 		Value::Quantity(quantity) => quantity.to_string(),
 		Value::Name(name) => name.full().to_owned(),
+		Value::Bytes(bytes) => Base64UrlUnpadded::encode_string(bytes),
 		Value::Unknown(_) => "(unreadable)".to_owned(),
 	}
 }
@@ -5440,7 +5442,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 		Value::Boolean(boolean) => json!(boolean),
 		Value::Date(date) => json!(date.to_string()),
 		Value::Reference(entity) => json!(entity.to_string()),
-		Value::Blob(hash) => json!(hash.to_string()),
+		Value::Blob { hash, .. } => json!(hash.to_string()),
 		// Decimals are strings that keep their precision, as the encoding's JSON form says.
 		Value::Decimal(decimal) => json!(decimal.to_string()),
 		Value::Quantity(quantity) => json!({
@@ -5454,6 +5456,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 				.collect();
 			serde_json::Value::Object(parts)
 		}
+		Value::Bytes(bytes) => json!(Base64UrlUnpadded::encode_string(bytes)),
 		Value::Unknown(_) => serde_json::Value::Null,
 	}
 }
@@ -7057,7 +7060,7 @@ fn paths_json(paths: &[std::path::PathBuf]) -> serde_json::Value {
 		.collect()
 }
 
-/// Says which copies of checkouts and of trees' files a sync deleted, as it brought purges
+/// Says which copies of checkouts and of folders' files a sync deleted, as it brought purges
 /// of their content.
 fn deleted_text(deleted: &[std::path::PathBuf], output: &mut dyn Write) -> Result<(), CliError> {
 	for path in deleted {
@@ -8369,10 +8372,11 @@ fn copies_text(copies: &Copies, output: &mut dyn Write) -> Result<(), CliError> 
 	Ok(())
 }
 
-/// What `nib migrate` found left in an older shape, or moved, with `moved`.
+/// What `nib migrate` found left in an older shape, or moved, with `moved`, and how many folders
+/// wait for the person's word.
 pub(crate) fn migrations(
 	migrated: &[nibkeep_node::Migrated],
-	moved: bool,
+	(moved, trees): (bool, usize),
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -8387,9 +8391,17 @@ pub(crate) fn migrations(
 				})
 			})
 			.collect();
-		return print_json(&json!({ "moved": moved, "migrations": migrations }), output);
+		let report = json!({ "moved": moved, "migrations": migrations, "trees": trees });
+		return print_json(&report, output);
 	}
-	if migrated.is_empty() {
+	if trees > 0 {
+		writeln!(
+			output,
+			"{} in the earlier shape of folders: nib migrate --trees shows them.",
+			count(trees, "tree is", "trees are"),
+		)?;
+	}
+	if migrated.is_empty() && trees == 0 {
 		writeln!(
 			output,
 			"Every value here is in its type's newest shape: nothing to migrate."
@@ -8406,7 +8418,7 @@ pub(crate) fn migrations(
 			count(migrated.entities, "entity", "entities"),
 		)?;
 	}
-	if !moved {
+	if !moved && !migrated.is_empty() {
 		writeln!(
 			output,
 			"nib migrate --yes moves them now; any write or sync here does too."
@@ -9269,6 +9281,63 @@ fn listed_text(
 			"  Order {}: to {}, {when}",
 			open.number,
 			order_text(&open.order)
+		)?;
+	}
+	Ok(())
+}
+
+/// The trees that `nib migrate --trees` found, or turned into folders, with `turned`.
+pub(crate) fn earlier_trees(
+	trees: &[nibkeep_node::EarlierTree],
+	turned: bool,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let trees: Vec<serde_json::Value> = trees
+			.iter()
+			.map(|tree| {
+				json!({
+					"id": tree.id.to_string(),
+					"name": tree.name,
+					"files": tree.files,
+					"folder": tree.folder.as_ref().map(|folder| folder.display().to_string()),
+					"deleted": tree.deleted,
+				})
+			})
+			.collect();
+		return print_json(&json!({ "turned": turned, "trees": trees }), output);
+	}
+	if trees.is_empty() {
+		writeln!(
+			output,
+			"This space has no trees left: its folders are folders."
+		)?;
+		return Ok(());
+	}
+	for tree in trees {
+		let name = tree.name.clone().unwrap_or_else(|| tree.id.to_string());
+		let verb = if turned {
+			"is a folder now"
+		} else {
+			"is a tree"
+		};
+		let folder = (tree.folder.as_ref()).map_or_else(String::new, |folder| {
+			format!(", in {} here", folder.display())
+		});
+		let deleted = if tree.deleted { ", deleted" } else { "" };
+		writeln!(
+			output,
+			"{name} {verb}, with {}{folder}{deleted}.",
+			count(tree.files, "file", "files"),
+		)?;
+	}
+	if !turned {
+		writeln!(
+			output,
+			"nib migrate --trees --yes turns them into folders. Do it once every device that holds \
+			 this space has a version of NibKeep that knows folders: an older one no longer finds \
+			 them. Files, versions, commits and edits not committed stay as they are."
 		)?;
 	}
 	Ok(())

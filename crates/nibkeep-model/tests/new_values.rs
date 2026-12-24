@@ -153,7 +153,8 @@ fn the_new_kinds_have_their_numbers() {
 	assert_eq!(ValueKind::Decimal.code(), 6);
 	assert_eq!(ValueKind::Quantity.code(), 7);
 	assert_eq!(ValueKind::from_code(8), ValueKind::Name);
-	assert!(matches!(ValueKind::from_code(9), ValueKind::Other(_)));
+	assert_eq!(ValueKind::from_code(9), ValueKind::Bytes);
+	assert!(matches!(ValueKind::from_code(10), ValueKind::Other(_)));
 }
 
 #[test]

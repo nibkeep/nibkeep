@@ -140,7 +140,7 @@ pub struct ThumbnailOf {
 /// many of those have a thumbnail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThumbnailCounts {
-	/// The files whose current content is an image or a video, but those of trees.
+	/// The files whose current content is an image or a video, but those of folders.
 	pub pictures: usize,
 	/// How many of them have a thumbnail.
 	pub with: usize,
@@ -171,7 +171,7 @@ impl Library {
 
 	/// Makes the thumbnails of these contents of files of a space, those that lack one, as
 	/// the device that adds a file does: each that is the current content of a file that is
-	/// not a tree's, of a media type that the thumbnailer reads, that this device holds, in
+	/// not a folder's, of a media type that the thumbnailer reads, that this device holds, in
 	/// the store or where it was found, unchanged, and no larger than [`MOST_PICTURE_BYTES`].
 	/// Pictures are read here and made into thumbnails on the computer's other cores, and
 	/// each thumbnail is recorded as it comes: sealed as a blob, in a change of its own. A
@@ -264,7 +264,7 @@ impl Library {
 	/// Records thumbnails that the program made itself, each of a content of a space, as a
 	/// phone's app does, which reads the files it adds with the phone's own decoders: each
 	/// of a content that lacks one and is the current content of a picture or a video that
-	/// is not a tree's, recorded as made with `made_with`, such as `android 1`. The others
+	/// is not a folder's, recorded as made with `made_with`, such as `android 1`. The others
 	/// are left out. Nothing is recorded by an AI agent's replica, or where files' content
 	/// is secret.
 	///
@@ -379,10 +379,12 @@ impl Library {
 				..ThumbnailsMade::default()
 			});
 		}
+		let picture = self.as_stated(space, &of)?;
 		let content = self.import_blob(space, thumbnail.jpeg.as_slice(), wall_millis, rng)?;
+		let length = u64::try_from(thumbnail.jpeg.len()).unwrap_or(u64::MAX);
 		let mut values = vec![
-			NewValue::new(THUMBNAIL_OF, Value::Blob(of)),
-			NewValue::new(CONTENT, Value::Blob(content)),
+			NewValue::new(THUMBNAIL_OF, picture),
+			NewValue::new(CONTENT, Value::content_of(content, length)),
 			NewValue::new(MEDIA_TYPE, Value::Text("image/jpeg".to_owned())),
 			NewValue::new(WIDTH, Value::Integer(i64::from(thumbnail.width))),
 			NewValue::new(HEIGHT, Value::Integer(i64::from(thumbnail.height))),
@@ -483,7 +485,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut made = Vec::new();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if gone(state, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
 				continue;
@@ -492,7 +494,7 @@ impl Library {
 				.current(thumbnail, &CONTENT)?
 				.into_iter()
 				.find_map(|ours| match ours.value {
-					Value::Blob(jpeg) => Some((jpeg, ours.id)),
+					Value::Blob { hash: jpeg, .. } => Some((jpeg, ours.id)),
 					_ => None,
 				})
 			else {
@@ -652,7 +654,7 @@ impl Library {
 					statements.push(id);
 					if field == CONTENT
 						&& let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(picture) = recorded.statement.value
+						&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 					{
 						pictures.insert(picture);
 					}
@@ -669,7 +671,7 @@ impl Library {
 					for id in ids {
 						if !theirs.contains(&id)
 							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(held) = &recorded.statement.value
+							&& let Value::Blob { hash: held, .. } = &recorded.statement.value
 						{
 							pictures.remove(held);
 						}
@@ -760,7 +762,7 @@ impl Library {
 	fn has_thumbnail(&self, space: SpaceId, content: &Hash) -> Result<bool, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if state.types(thumbnail)?.contains(&THUMBNAIL)
 				&& !gone(state, thumbnail)?
@@ -772,16 +774,39 @@ impl Library {
 		Ok(false)
 	}
 
+	/// A content of a space as a file states it now, so with its length, if the file does.
+	fn as_stated(&self, space: SpaceId, content: &Hash) -> Result<Value, NodeError> {
+		let open = self.space(space)?;
+		let hash_alone = Value::content(*content);
+		for file in open.stored.find(&CONTENT, &hash_alone)? {
+			let mut current = open
+				.stored
+				.log()
+				.state()
+				.current(file, &CONTENT)?
+				.into_iter();
+			if let Some(stated) = current.find(|stated| stated.value.is_same(&hash_alone))
+				&& stated.value != hash_alone
+			{
+				return Ok(stated.value.clone());
+			}
+		}
+		Ok(hash_alone)
+	}
+
 	/// The media type of a content of a space, if it is the current content of a file that is
-	/// neither gone nor a tree's, and an image or a video, as the file's media type says.
+	/// neither gone nor in a folder kept by commits, and an image or a video, as the file's
+	/// media type says.
 	fn picture_type(&self, space: SpaceId, content: &Hash) -> Result<Option<String>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		let mut kept = self.kept_by_commits(space)?;
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
 			if !state.types(file)?.contains(&FILE)
 				|| gone(state, file)?
 				|| !state.current(file, &IN_TREE)?.is_empty()
+				|| kept.holds(file)?
 			{
 				continue;
 			}
@@ -812,17 +837,22 @@ impl Library {
 	}
 
 	/// The files of a space whose current content is an image or a video, as its media type
-	/// says, but those of trees and those deleted or moved away: each content once.
+	/// says, but those in folders kept by commits, and those deleted or moved away: each
+	/// content once.
 	fn pictures(&self, space: SpaceId) -> Result<BTreeMap<Hash, Picture>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
+		let mut kept = self.kept_by_commits(space)?;
 		let mut pictures = BTreeMap::new();
 		for file in open
 			.stored
 			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
 		{
 			let file = state.canonical(file)?;
-			if gone(state, file)? || !state.current(file, &IN_TREE)?.is_empty() {
+			if gone(state, file)?
+				|| !state.current(file, &IN_TREE)?.is_empty()
+				|| kept.holds(file)?
+			{
 				continue;
 			}
 			let Some((content, statement)) =
@@ -830,7 +860,7 @@ impl Library {
 					.current(file, &CONTENT)?
 					.into_iter()
 					.find_map(|statement| match statement.value {
-						Value::Blob(content) => Some((content, statement.id)),
+						Value::Blob { hash: content, .. } => Some((content, statement.id)),
 						_ => None,
 					})
 			else {
@@ -912,7 +942,7 @@ where
 		.current(entity, field)?
 		.into_iter()
 		.find_map(|statement| match statement.value {
-			Value::Blob(content) => Some(content),
+			Value::Blob { hash: content, .. } => Some(content),
 			_ => None,
 		}))
 }

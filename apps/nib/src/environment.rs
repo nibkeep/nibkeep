@@ -187,7 +187,7 @@ pub trait Environment {
 	}
 
 	/// The person's own Git, with their settings and credentials, as a command to give
-	/// arguments to ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees)).
+	/// arguments to ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits)).
 	fn git(&self) -> std::process::Command {
 		let mut git = std::process::Command::new("git");
 		clear_git_variables(&mut git);

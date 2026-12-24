@@ -14,6 +14,7 @@
   - [Cryptography](spec/crypto.md)
   - [Data model](spec/model.md)
   - [Log](spec/log.md)
+  - [Files and folders](spec/files.md)
   - [Merging text](spec/merge.md)
   - [Storage](spec/storage.md)
   - [Key file](spec/keys.md)

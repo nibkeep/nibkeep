@@ -143,6 +143,32 @@ pub trait History {
 		Ok(summaries)
 	}
 
+	/// Whether the accepted change `later` is `earlier` or builds on it, if the storage can tell
+	/// at once; otherwise `None`, and the log goes from parent to parent.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<Option<bool>, Self::Error> {
+		let _ = (later, earlier);
+		Ok(None)
+	}
+
+	/// The accepted changes that the author of an accepted change made next, in the order of
+	/// their times and then of their IDs: at most `at_most`. A storage that can find them at
+	/// once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn next_of_author(
+		&self,
+		change: ChangeId,
+		at_most: usize,
+	) -> Result<Vec<ChangeId>, Self::Error> {
+		next_of_author_one_by_one(self, change, at_most)
+	}
+
 	/// How many changes are accepted.
 	///
 	/// # Errors
@@ -345,6 +371,34 @@ pub trait History {
 	///
 	/// Returns an error if the storage cannot be written.
 	fn clear(&mut self) -> Result<(), Self::Error>;
+}
+
+/// What [`History::next_of_author`] answers, by a look at every accepted change.
+///
+/// # Errors
+///
+/// Returns an error if the storage cannot be read.
+pub fn next_of_author_one_by_one<H: History + ?Sized>(
+	history: &H,
+	change: ChangeId,
+	at_most: usize,
+) -> Result<Vec<ChangeId>, H::Error> {
+	let Some(change) = history.change(change)?.map(Cow::into_owned) else {
+		return Ok(Vec::new());
+	};
+	let after = (change.timestamp(), change.id());
+	let mut next = Vec::new();
+	for id in history.ids()? {
+		if let Some(other) = history.change(id)?
+			&& other.author() == change.author()
+			&& (other.timestamp(), id) > after
+		{
+			next.push((other.timestamp(), id));
+		}
+	}
+	next.sort_unstable();
+	next.truncate(at_most);
+	Ok(next.into_iter().map(|(_, id)| id).collect())
 }
 
 /// A log's history in memory. It never fails, so it takes the error type of the storage of

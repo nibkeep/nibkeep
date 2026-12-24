@@ -14,7 +14,9 @@ use nibkeep_node::plugins::{
 use nibkeep_node::{Edit, NodeError, PairingCode, PluginApproval};
 use nibkeep_testkit::TestRng;
 
-use crate::common::{library, now, pair_ai_agent_named, pair_device, sync_rounds, today};
+use crate::common::{
+	contents_with_length, library, now, pair_ai_agent_named, pair_device, sync_rounds, today,
+};
 
 /// A manifest that asks for a little of everything.
 fn manifest() -> Manifest {
@@ -343,6 +345,8 @@ fn plugins_an_approval_pins_a_package_and_runs_where_it_was_made() {
 	assert_eq!(approval.package, Hash::of(&package));
 	assert_eq!(approval.spaces, [personal]);
 	assert!(approval.here && !approval.by_ai_agent);
+	let types = [nibkeep_std::PLUGIN_APPROVAL];
+	assert_eq!(contents_with_length(&laptop, &types), 1);
 	assert_eq!(
 		laptop.plugin_approvals(None).expect("lists"),
 		std::slice::from_ref(&approval)

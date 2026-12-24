@@ -39,8 +39,9 @@
 | `nibkeep-keys` | Security | The key file, opened by a passphrase or the platform keystore; unlocking and fresh confirmation | Yes |
 | `nibkeep-sqlite-vfs` | Storage | The layer between SQLite and the file system that encrypts the state file, with `unsafe` code ([technical design](Technical-design.md#75-the-state-file)) | Yes |
 | `nibkeep-std` | Vocabulary | The standard vocabulary: types for everyday subjects, such as people, organizations, books, films, games, logins and folders, which the project curates and spaces install ([Data model](spec/model.md#1-names)) | No |
+| `nibkeep-files` | Data model | Where the files and folders of a space are, what a deletion takes, and what a commit names ([specification](spec/files.md)) | No |
 | `nibkeep-governance` | Security | Users, replicas, spaces, members, roles, groups, claims, invitations, revocation, key distribution and rotation; the rules of which changes count; each space's roster | No |
-| `nibkeep-node` | Engine | Everything an app needs behind one API: open a library, query, change, import, sync, manage devices, spaces and trees | Yes |
+| `nibkeep-node` | Engine | Everything an app needs behind one API: open a library, query, change, import, sync, manage devices, spaces, and folders on the disk | Yes |
 | `nibkeep-cli` | App | The command-line tool, in `apps/nib`, with the binaries `nib` and `nibsync` | Yes |
 | `nibkeep-app` | App | What the core of every app answers alike, as JSON: the library held between the app's calls, set up, unlocked and locked, synced, with devices added and spaces joined, the spaces on a device, recovery codes, syncing from login, fetching a file that other devices hold, the person's devices, the copies of files and backups ([technical design](Technical-design.md#17-apps)) | Yes |
 | `nibkeep-generate` | Tests | The library generator behind the compatibility fixtures and the benchmarks, and `nibkeep-bench` | Yes |
@@ -52,9 +53,9 @@
 | `nibkeep-bonjour` | Transports | Apple's DNS-SD, by which replicas find each other on macOS and iOS, with `unsafe` code for its C interface | Yes |
 | `nibkeep-passwords` | Domain | Password records: the password generator, one-time codes, clipboard handling; importers and exporters later | Partly |
 | `nibkeep-end-to-end` | Tests | The end-to-end tests of `nib`, which reach it only as a program ([technical design](Technical-design.md#18-end-to-end-tests)) | – |
-| `nibkeep-drives` | Storage | What is asked of Windows with `unsafe` code for its calls: the physical drives under a volume and their partition tables ([technical design](Technical-design.md#96-where-the-copies-are)), and a rename that replaces nothing ([technical design](Technical-design.md#15-trees)) | Yes |
+| `nibkeep-drives` | Storage | What is asked of Windows with `unsafe` code for its calls: the physical drives under a volume and their partition tables ([technical design](Technical-design.md#96-where-the-copies-are)), and a rename that replaces nothing ([technical design](Technical-design.md#151-places)) | Yes |
 | `nibkeep-thumbnails` | Storage | Thumbnails of pictures, decoded in memory-safe Rust ([technical design](Technical-design.md#98-thumbnails)) | No |
-| `nibkeep-git` | Engine | Runs the person's own Git for the repositories in trees, shielded from variables that point it elsewhere. `nib` uses it; the engine knows nothing of it ([technical design](Technical-design.md#15-trees)) | Yes |
+| `nibkeep-git` | Engine | Runs the person's own Git for the repositories in the folders that NibKeep keeps, shielded from variables that point it elsewhere. `nib` uses it; the engine knows nothing of it ([technical design](Technical-design.md#156-git-repositories)) | Yes |
 | `nibkeep-import` | Engine | Importers on the engine's public API, such as for Google Takeout archives, read in place ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) | Yes |
 | `nibkeep` | Engine | NibKeep under one name: the API of `nibkeep-node` at its root, and as modules the crates whose types that API uses: `base`, `model`, `time`, `vocabulary` (`nibkeep-std`) and `crypto` | Yes |
 | `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call, and those that read secrets in memory that is overwritten and in a helper process ([technical design](Technical-design.md#171-plugins)); their packages and approvals are `nibkeep-node`'s | Yes |
@@ -106,6 +107,7 @@ flowchart TB
     governance --> model
     governance --> crypto
     std --> model
+    files["nibkeep-files"] --> std
     store --> log
     log --> governance
     store --> vfs
@@ -164,7 +166,7 @@ nibkeep/
 | **Property tests** with `proptest` | Model, log, sync, time, encodings, indexes | Replicas that receive the same changes in any order end up equal; every value survives encoding and decoding; the search index finds what a scan of every statement finds |
 | **Test vectors** | Crypto, encodings, formats | Published vectors for XChaCha20-Poly1305, ChaCha20-Poly1305, XAES-256-GCM, Argon2id, Ed25519, ML-DSA-65 and HPKE with X-Wing ([list](spec/crypto.md#9-test-vectors)); NibKeep's own vectors once a format is specified |
 | **Compatibility fixtures** | Every format that is stored or sent | `nibkeep-generate` builds, from a fixed seed, a library that uses every feature of the engine, and grows with it. Its files are committed in `fixtures/` for every version of every format and never deleted. Every later version must read them to the same state and, once exports and history are compared, to the same export and hashes |
-| **Crash and power-loss tests** | Storage, trees | A child process killed while it writes changes, imports blobs, commits a tree's secret files or updates a tree's copy. Power cuts with [LazyFS](https://github.com/dsrhaslab/lazyfs), a file system that drops, on command, data written but not synced: the library must then open, hold everything committed and be sound, and a tree's copy must hold whole versions. LazyFS creates, renames and deletes files at once, so real power cuts on a Raspberry Pi test the syncing of directories. Later: torn writes and a full disk |
+| **Crash and power-loss tests** | Storage, places | A child process killed while it writes changes, imports blobs, commits a folder's secret files or updates its copy. Power cuts with [LazyFS](https://github.com/dsrhaslab/lazyfs), a file system that drops, on command, data written but not synced: the library must then open, hold everything committed and be sound, and a folder's copy must hold whole versions. LazyFS creates, renames and deletes files at once, so real power cuts on a Raspberry Pi test the syncing of directories. Later: torn writes and a full disk |
 | **Fuzzing** with `cargo-fuzz` | Everything that reads untrusted input | Stored records first: canonical CBOR, changes and payloads, wrapped keys, the key file, values, statements and types, envelopes, sealed blobs, and the text of dates, names and identifiers. What is read must write back as it was read, and nothing sealed opens with the wrong key. Also the messages of pairing, sync and invitations, and the packs of backups. Later, the importers for CSV, KDBX and Google Takeout. Every input that once failed stays in the seeds, which every push replays |
 | **Deterministic simulation** | Engine, then sync | Random sequences of commands, replayable from a seed, checked after every step against a model of what the library should show, also after restarts that rebuild the search index. Each run counts the situations worth testing, such as competing values and refused edits, and fails if one never comes up. Replicas that sync in pairs over connections that break off converge (`nibkeep-sync`). A simulation of its own has an infected replica: a device or an AI agent's replica that writes whatever its key can sign, and does whatever a replica may at the person's mailbox, the relay's own store on a test clock, through which the honest devices sync too, while they keep the guarantees below. A relay that lies is tested apart, in each way that a relay can. It covers the personal space, and is to cover spaces with members ([Known limits](Known-limits.md#what-no-test-covers)). Later: several devices in the engine's simulation, crashes and reordering |
 | **Scenario tests** | Engine | Each scenario in the [design guidelines](Design.md#5-scenarios) becomes a test named after it, such as `s09_shopping_history`, as soon as its pieces exist |
@@ -189,7 +191,7 @@ The scenario tests double as a progress report: the scenarios that pass show wha
 - Secret fields never enter the search index or the state file unsealed. A sentinel password never shows up in logs, panic messages or crash reports. Copying marks the clipboard as sensitive and clears it.
 - A pairing or invitation code allows three tries and expires, and a wrong one shows on both sides. A new device tries each device that announces its code's first two digits. Changes from a revoked device that the revoker had not received are set aside.
 - An AI agent's replica gets no secrets key, no tool result holds anything secret, and every replica refuses the agent's purges and its changes that govern a space.
-- A tree's path that leaves its folder, names `.nib` or a `.git`, or goes through a link is never written or cloned into. An edited copy never loses its edits. `.nibignore` leaves out what `git check-ignore` would for the same rules. No credential in a remote's address is recorded.
+- A path that leaves its place, names `.nib` or a `.git`, or goes through a link is never written or cloned into. An edited copy never loses its edits. `.nibignore` leaves out what `git check-ignore` would for the same rules. No credential in a remote's address is recorded.
 - Nobody acts on a role they did not know they had. Only admins accept set-aside changes, and accepting never lifts a role's limits. No change leaves a space without a direct admin.
 
 ### Benchmarks
@@ -229,8 +231,8 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 | 3. The engine and `nib` | Types, entities, search, history and time travel, values that change, languages, users, relationships and the standard vocabulary, files and checkouts, storage policies, purging any value, export and import; the state file on disk, encrypted, shared by several programs; batches; the fixtures, simulation, fuzzing, power-loss tests and `nib verify`; S6, S9, S12, S13, S15, S16 and S17 |
 | 4. Your own devices | Pairing and sync over the home network, revocation and new keys (S7), AI agents' replicas and `nib mcp` |
 | 5. Password records | Password records, the password generator and one-time codes, secret files, copies of a replica, drives without a journal; the sync role and syncing from login; S11 |
-| Trees | Folders with history on several computers, with their Git repositories ([technical design](Technical-design.md#15-trees)) |
-| Secrets in trees | A project's `.env` and keys kept in its tree as sealed secret files, read and written only where the space's secrets are ([technical design](Technical-design.md#151-secrets-in-trees)) |
+| Places by commits | Folders with history on several computers, with their Git repositories ([technical design](Technical-design.md#155-places-by-commits)) |
+| Secrets in folders | A project's `.env` and keys kept in its folder as sealed secret files, read and written only where the space's secrets are ([technical design](Technical-design.md#157-secrets-in-folders)) |
 | 6. Sharing, steps 1 to 5 | Spaces of one's own and moves; members, roles and invitations; leaving, removal and new keys; one entity per change; one sealed copy per replica; groups in spaces and inside groups, through every level, with direct members and keeping out; claims to the admin role |
 | 7. Files and photos across devices | Where the copies are, counted by disk; regular checks and repair; thumbnails; the planner, which keeps on each device what its role wants, fetches a file on opening it, and removes copies once other disks prove theirs; backups on drives and shares, without keys; archive nodes and backups that wait before purging; importers for folders and Google Takeout, recording where each file came from; S3 and S14 |
 | Recovery codes | A printed code that brings back a user's spaces, roles and secrets from a backup, or from a library that no longer unlocks, and revokes the lost devices ([technical design](Technical-design.md#111-recovery-codes)) |
@@ -244,13 +246,19 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Password records:** importers and exporters for CSV and KeePass's KDBX, perhaps as plugins; and an outside security review.
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
 - **Recovery** with no backup and no mailbox, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: when there is a need.
-- **Thin clients,** and old versions thinned out by policy, when a phase needs them.
+- **Thin clients,** and policies that keep fewer versions, when a phase needs them.
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the sync protocol is at version 9, identity at version 5, the log at version 4, mailboxes and storage at version 3, and the export, the key file, plugins' packages, cryptography and policies at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the sync protocol are at version 5, identity and storage at version 4, storage policies, mailboxes, cryptography and the export at version 3, and the data model, the key file and plugins' packages at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
+
+**Files and folders** ([specification](spec/files.md)) changed several formats at once, in one release, so that no library goes through them twice: one home for each file and folder in place of trees; recipes, packs and compressed blobs; smaller records in the log and state files; and what a sync sends. Every engine reads what the versions before wrote, and writes a replica's files anew as it first opens it. A device with an older engine does not sync with a newer one, so a space's devices are updated together. It is built in this order, and reaches `main` as a whole:
+
+1. homes, names, deletions, and commits that name a state, in the engine and `nib`, with the migrations;
+2. the new layouts of the log and state files, recipes, small blobs in a database, packs, and purges of some versions;
+3. live places.
 
 What comes next is meant to add to the formats, never to change them:
 

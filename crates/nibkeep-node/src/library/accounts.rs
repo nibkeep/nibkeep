@@ -1296,7 +1296,7 @@ impl Library {
 			.current(file, &nibkeep_std::CONTENT)?
 			.iter()
 			.find_map(|statement| match statement.value {
-				Value::Blob(hash) => Some(hash),
+				Value::Blob { hash, .. } => Some(hash),
 				_ => None,
 			});
 		let members: Vec<EntityId> = state.merged(file)?.into_iter().collect();

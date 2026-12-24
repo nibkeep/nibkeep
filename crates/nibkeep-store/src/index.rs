@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 use nibkeep_base::SpaceId;
-use nibkeep_base::cbor;
 #[cfg(test)]
 use nibkeep_base::small::SmallSet;
 use nibkeep_base::{EntityId, Hash, StatementId};
@@ -827,7 +826,8 @@ pub(crate) fn search<P: Postings>(postings: &P, query: &str) -> Result<Vec<Found
 	Ok(found)
 }
 
-/// The entities whose field `field` has the current value `value`, exactly, ordered by ID.
+/// The entities whose field `field` has the current value `value`, a content whatever its
+/// length, ordered by ID.
 /// Of entities merged together, the one they were merged into is given, and deleted ones
 /// not at all.
 pub(crate) fn find<P: Postings>(
@@ -836,7 +836,7 @@ pub(crate) fn find<P: Postings>(
 	value: &Value,
 ) -> Result<Vec<EntityId>, P::Error> {
 	let entities: BTreeSet<EntityId> = postings
-		.with_value(field, &Hash::of(&cbor::to_vec(value)))?
+		.with_value(field, &Hash::of(&value.to_compare()))?
 		.into_iter()
 		.collect();
 	Ok(entities.into_iter().collect())
@@ -894,7 +894,7 @@ where
 			name,
 			value: (
 				statement.field.clone(),
-				Hash::of(&cbor::to_vec(&statement.value)),
+				Hash::of(&statement.value.to_compare()),
 			),
 		},
 	)

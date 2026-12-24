@@ -19,8 +19,8 @@ use nibkeep_log::list::MEMBERSHIP;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
-	ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER, IN_TREE,
-	ORIGIN_OF, THUMBNAIL, THUMBNAIL_OF,
+	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER, IN_TREE,
+	ORIGIN_OF, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
 };
 use nibkeep_time::Timestamp;
 
@@ -142,7 +142,7 @@ impl Taken {
 			if statement.secret {
 				self.secret.insert(statement.statement.field.clone());
 			}
-			if let Value::Blob(content) = statement.statement.value
+			if let Value::Blob { hash: content, .. } = statement.statement.value
 				&& !nibkeep_std::names_content_only(&statement.statement.field)
 			{
 				let (holding, now) = self.contents.entry(content).or_default();
@@ -175,8 +175,8 @@ impl Library {
 	///
 	/// Returns an error if the spaces are one, this library lacks either, this replica is an
 	/// AI agent's or revoked there, the entity is not in `from`, was moved already, or what
-	/// would move holds one of the library's own records, a definition or a tree, or is in a
-	/// tree; with [`MoveSecrets::Bring`], [`NodeError::MoveNeedsSecrets`] if any of it may
+	/// would move holds one of the library's own records, a definition or a folder, or is in a
+	/// folder; with [`MoveSecrets::Bring`], [`NodeError::MoveNeedsSecrets`] if any of it may
 	/// hold secret values while the secrets of `from` are locked, or those of `to`, the
 	/// personal space, are; [`NodeError::NotSecretThere`] if a field of its secret values is
 	/// secret in `from` and would be plain in `to`, whose admins alone make it secret; the
@@ -645,7 +645,7 @@ impl Library {
 				.current(record, &CONTENT)?
 				.into_iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(content) => Some(content),
+					Value::Blob { hash: content, .. } => Some(content),
 					_ => None,
 				});
 			if devices.contains(&personal.canonical(device)?)
@@ -709,12 +709,12 @@ impl Library {
 				continue;
 			}
 			let mut staying = false;
-			for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+			for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 				let file = state.canonical(file)?;
 				staying |=
 					!moving.contains(&file) && state.types(file)?.contains(&FILE) && !gone(file)?;
 			}
-			for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+			for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 				let thumbnail = state.canonical(thumbnail)?;
 				if !moving.contains(&thumbnail)
 					&& state.types(thumbnail)?.contains(&THUMBNAIL)
@@ -881,8 +881,9 @@ impl Library {
 	/// The entity, as merges make it canonical, and the folders, lists, memberships and
 	/// members that it holds, and the files attached to it and to nothing else that stays,
 	/// through every level, each once, but those deleted or moved already, the entity first.
-	/// What names an entity merged into a folder or a list is in it too. A tree, or what is in one, moves only whole, which waits until trees are
-	/// shared, so it is refused; and a membership moves only with its list.
+	/// What names an entity merged into a folder or a list is in it too. A folder kept by
+	/// commits, or what is in one, moves only whole, which waits until such folders are shared,
+	/// so it is refused; and a membership moves only with its list.
 	fn held_with(&self, from: SpaceId, entity: EntityId) -> Result<Vec<EntityId>, NodeError> {
 		let open = self.space(from)?;
 		let state = open.stored.log().state();
@@ -903,6 +904,7 @@ impl Library {
 			}
 			Ok(found)
 		};
+		let kept = self.kept_by_commits(from)?;
 		let mut held = Vec::new();
 		let mut seen = BTreeSet::new();
 		let mut waiting = VecDeque::from([given]);
@@ -918,11 +920,24 @@ impl Library {
 			{
 				continue;
 			}
-			if state.fields(each)?.contains(&IN_TREE) || !naming(&IN_TREE, each)?.is_empty() {
-				return Err(NodeError::TreeStays(each.to_string()));
+			// The commits of a folder name it, and stay with it.
+			if state.fields(each)?.contains(&IN_TREE)
+				|| !naming(&IN_TREE, each)?.is_empty()
+				|| kept.is_one(each)?
+			{
+				return Err(NodeError::FolderStays(each.to_string()));
 			}
 			held.push(each);
 			waiting.extend(naming(&IN_FOLDER, each)?);
+			for inside in naming(&PARENT_FOLDER, each)? {
+				// Of its homes given apart, the last counts.
+				let home = state
+					.last_written(inside, &PARENT_FOLDER)?
+					.and_then(|statement| statement.value.as_reference());
+				if home.map(|home| state.canonical(home)).transpose()? == Some(each) {
+					waiting.push_back(inside);
+				}
+			}
 			// A file attached to it, as an app shows it in it, unless attached to something
 			// else that stays too: one deleted, or moved already, stays nowhere.
 			for file in naming(&ATTACHED_TO, each)? {
@@ -992,7 +1007,8 @@ impl Library {
 	/// held, current or replaced, with when the space recorded each, by whom, and when it was
 	/// replaced; otherwise, its current ones. Either way, not whether it is deleted, merged or
 	/// moved; of a field whose last writer wins, only the value it shows; none that puts it
-	/// in a folder that stays, as that finds it through its mark; and, with
+	/// in a folder that stays, as that finds it through its mark, but its home is then the
+	/// top of `to`; and, with
 	/// [`MoveSecrets::Leave`], no secret value, sealed or of a field secret in `from`. Secret
 	/// values are carried as far as this replica opened them. References are to the entities
 	/// as merges make them canonical, so that those to what moves along lead to it, and those
@@ -1059,14 +1075,17 @@ impl Library {
 						}
 					}
 					if replaced.is_none()
-						&& statement.field == IN_FOLDER
 						&& !there
+						&& [IN_FOLDER, PARENT_FOLDER, ALSO_IN].contains(&statement.field)
 						&& statement
 							.value
 							.as_reference()
 							.is_some_and(|folder| !moving.contains(&folder))
 					{
-						continue;
+						if statement.field != PARENT_FOLDER {
+							continue;
+						}
+						statement.value = Value::Reference(nibkeep_files::top(to));
 					}
 					let (recorded, author) = match history {
 						MoveHistory::Bring => (Some(recorded.at), log.author_of(id)?),
@@ -1096,8 +1115,13 @@ impl Library {
 		let moving: BTreeSet<EntityId> = entities.iter().copied().collect();
 		let mut staying = BTreeSet::new();
 		for &entity in entities {
-			for statement in &state.current(entity, &IN_FOLDER)? {
-				if let Some(folder) = statement.value.as_reference() {
+			let mut folders = state.current(entity, &IN_FOLDER)?;
+			folders.extend(state.last_written(entity, &PARENT_FOLDER)?);
+			folders.extend(state.current(entity, &ALSO_IN)?);
+			for statement in &folders {
+				if let Some(folder) = statement.value.as_reference()
+					&& folder != nibkeep_files::top(from)
+				{
 					staying.insert(state.canonical(folder)?);
 				}
 			}

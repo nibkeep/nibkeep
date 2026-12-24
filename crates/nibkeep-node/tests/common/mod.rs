@@ -3,12 +3,14 @@
 // Each test file uses only some of the helpers.
 #![allow(dead_code)]
 
+pub(crate) mod copies;
 pub(crate) mod devices;
 pub(crate) mod holders;
 pub(crate) mod in_process;
 pub(crate) mod mailboxes;
-pub(crate) mod tree_rounds;
-pub(crate) mod tree_turns;
+pub(crate) mod old_trees;
+pub(crate) mod place_rounds;
+pub(crate) mod place_turns;
 
 use std::path::{Path, PathBuf};
 
@@ -214,6 +216,45 @@ pub(crate) fn today() -> nibkeep_node::Dating {
 /// The day of [`now`], two hours east of UTC.
 pub(crate) fn this_day() -> nibkeep_time::Day {
 	today().day
+}
+
+/// The folder and the name that make the place of something, as a new entity states them.
+pub(crate) fn placed(
+	folder: nibkeep_base::EntityId,
+	name: &str,
+) -> [(nibkeep_model::FieldName, nibkeep_model::Value); 2] {
+	use nibkeep_model::{Name, Value, fields};
+	[
+		(nibkeep_std::PARENT_FOLDER, Value::Reference(folder)),
+		(fields::NAME, Value::Name(Name::new(name))),
+	]
+}
+
+/// The edits that move something into a folder, by a name.
+pub(crate) fn placing(folder: nibkeep_base::EntityId, name: &str) -> Vec<nibkeep_node::Edit> {
+	placed(folder, name)
+		.into_iter()
+		.map(|(field, value)| nibkeep_node::Edit::Set(field, vec![value]))
+		.collect()
+}
+
+/// Makes a folder in the personal space, inside another, by a change of its own.
+pub(crate) fn make_folder(
+	library: &mut Library,
+	(inside, name): (nibkeep_base::EntityId, &str),
+	at: u64,
+	rng: &mut TestRng,
+) -> nibkeep_base::EntityId {
+	let personal = library.personal_space();
+	library
+		.create_entity(
+			personal,
+			&[nibkeep_std::FOLDER],
+			placed(inside, name).into(),
+			at,
+			rng,
+		)
+		.expect("makes a folder")
 }
 
 /// The values of a field of an entity of the personal space, as the library shows them on
@@ -464,6 +505,30 @@ pub(crate) fn sync_rounds(a: &mut Library, b: &mut Library, at: u64, rounds: u64
 		second.unwrap_or_else(|error| panic!("round {round}: the second side syncs: {error}"));
 	}
 	at
+}
+
+/// Checks that every content that the entities of these types name in the personal space is
+/// recorded with its length, and returns how many those are.
+pub(crate) fn contents_with_length(library: &Library, types: &[nibkeep_model::TypeName]) -> usize {
+	let personal = library.personal_space();
+	let mut count = 0;
+	for of_type in types {
+		for listed in library.entities(personal, Some(of_type)).expect("lists") {
+			let view = library
+				.entity(personal, listed.id, this_day())
+				.expect("reads")
+				.expect("the entity");
+			for shown in view.fields.iter().flat_map(|field| &field.values) {
+				if let nibkeep_model::Value::Blob { hash, length } = &shown.value {
+					let content = library.file_content(personal, hash, u64::MAX);
+					let content = content.expect("reads").expect("held here");
+					assert_eq!(*length, Some(content.len() as u64), "{of_type}");
+					count += 1;
+				}
+			}
+		}
+	}
+	count
 }
 
 /// Writes the SHA-256 sum of a file of an export again, as someone who changed it might.

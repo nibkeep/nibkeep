@@ -4,7 +4,7 @@
 
 This specification describes `nibkeep/blob/1`, the protocol through which replicas move the sealed blobs of their spaces ([Cryptography](crypto.md#6-sealed-blobs)) apart from a sync: a replica reads a blob, or a part of it, from another, and gives another the blobs that it asked for. A transfer that stops, as when the connection is lost, goes on later from where it stopped. The [technical design](../Technical-design.md#108-files-between-replicas) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)).
 
-A replica speaks it on the endpoint where it syncs, beside `nibkeep/sync/2`, and with the same connections, waits and limits ([Sync](sync.md#1-connections)). Replicas use it after a sync, to move the blobs that the sync left out ([Sync](sync.md#3-syncing)).
+A replica speaks it on the endpoint where it syncs, beside `nibkeep/sync/3`, and with the same connections, waits and limits ([Sync](sync.md#1-connections)). Replicas use it after a sync, to move the blobs that the sync left out ([Sync](sync.md#3-syncing)).
 
 ## 1. Messages
 

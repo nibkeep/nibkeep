@@ -25,6 +25,7 @@ publish = true
 nibkeep-base = { path = "crates/nibkeep-base", version = "0.4.0" }
 nibkeep-crypto = { path = "crates/nibkeep-crypto", version = "0.4.0" }
 nibkeep-drives = { path = "crates/nibkeep-drives", version = "0.4.0" }
+nibkeep-files = { path = "crates/nibkeep-files", version = "0.4.0" }
 nibkeep-git = { path = "crates/nibkeep-git", version = "0.4.0" }
 nibkeep-governance = { path = "crates/nibkeep-governance", version = "0.4.0" }
 nibkeep-import = { path = "crates/nibkeep-import", version = "0.4.0" }
@@ -97,9 +98,9 @@ infer = { version = "0.22", default-features = false }
 # Thumbnails on computers (technical design: thumbnails): decoders in memory-safe Rust for
 # the formats every system reads alike, and a JPEG encoder; no C, and nothing else.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-# What the commits of a tree leave out: `.nibignore` files in Git's syntax for `.gitignore`,
+# What a place leaves out: `.nibignore` files in Git's syntax for `.gitignore`,
 # with negation and nested files, read under a file name of NibKeep's own, and nothing else
-# (technical design: trees).
+# (technical design: places).
 ignore = "0.4.25"
 keyring-core = "1.0"
 # libc 0.2.190 keeps routing constants and in6_ifreq to macOS, while netdev 0.46, which
@@ -151,7 +152,7 @@ unicode-normalization = "0.1.25"
 # What the engine asks Windows and macOS of the drive that holds a library, and of the
 # computer (technical design: copies of a replica), through safe interfaces: the ID of a folder and the serial of
 # its volume, the registry, the mounted drives, and on macOS the volume that holds a folder.
-# rustix also has Linux's and Apple's renames that replace nothing (technical design: trees).
+# rustix also has Linux's and Apple's renames that replace nothing (technical design: places).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }

@@ -641,6 +641,10 @@ impl Statements for Opaque {
 		self.0.replaced(id)
 	}
 
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		self.0.replaced_by(id)
+	}
+
 	fn note_replaced(
 		&mut self,
 		id: StatementId,

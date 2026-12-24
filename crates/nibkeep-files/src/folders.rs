@@ -1,0 +1,371 @@
+//! The homes of files and folders: which folder each is in, as the moves recorded so far give
+//! it, whatever order they arrived in (`docs/spec/files.md`, section 2).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nibkeep_base::{EntityId, SpaceId, StatementId};
+use nibkeep_model::storage::Statements;
+use nibkeep_model::{FieldName, State, TypeName, Value, fields};
+use nibkeep_std::{
+	ATTACHED_TO, FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK,
+	TREE,
+};
+use nibkeep_time::Timestamp;
+
+use crate::trees::Trees;
+use crate::{Changes, DEEPEST, top};
+
+/// What an entity is, of what folders hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+	/// A folder.
+	Folder,
+	/// A file whose content only the space's secrets open.
+	SecretFile,
+	/// A symbolic link.
+	Link,
+	/// A file.
+	File,
+	/// A Git repository, as a reference.
+	Repository,
+}
+
+impl Kind {
+	/// The types of these kinds but folders.
+	pub(crate) const IN_FOLDERS: [TypeName; 4] = [FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY];
+}
+
+/// The folders of a space, each with its home, as the statements of a state give them.
+///
+/// Reading them costs a few lookups for each folder of the space, and none for its files.
+pub struct Folders<'a, S, C> {
+	pub(crate) state: &'a State<S>,
+	pub(crate) changes: &'a C,
+	top: EntityId,
+	/// The home of each folder.
+	homes: BTreeMap<EntityId, EntityId>,
+	/// The folders whose home each folder, or the top, is.
+	inside: BTreeMap<EntityId, Vec<EntityId>>,
+	/// What still is in trees.
+	pub(crate) trees: Trees,
+}
+
+/// A statement that moves an entity to a folder.
+struct Move {
+	at: Timestamp,
+	statement: StatementId,
+	entity: EntityId,
+	to: EntityId,
+}
+
+impl<'a, S: Statements, C: Changes> Folders<'a, S, C>
+where
+	C::Error: From<S::Error>,
+{
+	/// The folders of `space` that `state` holds, deleted ones too.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state cannot be read.
+	pub fn read(state: &'a State<S>, space: SpaceId, changes: &'a C) -> Result<Self, C::Error> {
+		let mut folders = Self {
+			state,
+			changes,
+			top: top(space),
+			homes: BTreeMap::new(),
+			inside: BTreeMap::new(),
+			trees: Trees::default(),
+		};
+		// Whatever once was a folder is one, so that nothing in it is left without a home. A
+		// tree is one too.
+		let trees = state.storage().typed(&TREE)?;
+		for recorded in state.storage().typed(&FOLDER)?.iter().chain(&trees) {
+			let folder = folders.canonical(recorded.statement.entity)?;
+			if folder != folders.top {
+				folders.homes.insert(folder, folders.top);
+			}
+		}
+		if !trees.is_empty() {
+			folders.trees = folders.read_trees(space)?;
+		}
+		for (&folder, placed) in &folders.trees.folders {
+			folders.homes.insert(folder, placed.home);
+		}
+		let mut moves = Vec::new();
+		for &folder in folders.homes.keys() {
+			moves.extend(folders.moves_of(folder)?);
+		}
+		// How many folders are in each, by then: one that holds none can be moved anywhere.
+		let mut held: BTreeMap<EntityId, usize> = BTreeMap::new();
+		for placed in folders.trees.folders.values() {
+			*held.entry(placed.home).or_default() += 1;
+		}
+		for moved in folders.in_order(moves)? {
+			let to = folders.folder_or_top(moved.to);
+			let holds = held.get(&moved.entity).copied().unwrap_or(0) > 0;
+			if !folders.may_move(moved.entity, to, holds) {
+				continue;
+			}
+			if let Some(from) = folders.homes.insert(moved.entity, to)
+				&& let Some(count) = held.get_mut(&from)
+			{
+				*count = count.saturating_sub(1);
+			}
+			*held.entry(to).or_default() += 1;
+		}
+		for (&folder, &home) in &folders.homes {
+			folders.inside.entry(home).or_default().push(folder);
+		}
+		Ok(folders)
+	}
+
+	/// The top of the space.
+	#[must_use]
+	pub const fn top(&self) -> EntityId {
+		self.top
+	}
+
+	/// Whether an entity is a folder, or the top of the space.
+	#[must_use]
+	pub fn is_folder(&self, entity: EntityId) -> bool {
+		entity == self.top || self.homes.contains_key(&entity)
+	}
+
+	/// The folders whose home `folder` is, ordered by ID.
+	pub(crate) fn folders_in(&self, folder: EntityId) -> &[EntityId] {
+		self.inside.get(&folder).map_or(&[], Vec::as_slice)
+	}
+
+	/// The folder that a file, link or repository, or a folder, is in: the top of the space
+	/// for what no statement puts elsewhere.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state cannot be read.
+	pub fn home(&self, entity: EntityId) -> Result<EntityId, C::Error> {
+		let entity = self.canonical(entity)?;
+		if let Some(home) = self.homes.get(&entity) {
+			return Ok(*home);
+		}
+		if let Some(placed) = self.trees.files.get(&entity) {
+			return Ok(placed.home);
+		}
+		let moves = self.moves_of(entity)?;
+		let last = self.in_order(moves)?.pop();
+		Ok(last.map_or(self.top, |last| self.folder_or_top(last.to)))
+	}
+
+	/// The folders that something in `folder` is in, from the topmost down to `folder`, and
+	/// none for the top of the space.
+	pub(crate) fn way_to(&self, folder: EntityId) -> Vec<EntityId> {
+		let mut way = Vec::new();
+		let mut at = folder;
+		while let Some(&home) = self.homes.get(&at) {
+			way.push(at);
+			at = home;
+		}
+		way.reverse();
+		way
+	}
+
+	/// What an entity is, if folders hold such: whatever once was a folder or a secret file
+	/// stays one. What names a tree but has no path there is in no folder, nor is what is
+	/// attached to a record and was never put in one.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state cannot be read.
+	pub fn kind(&self, entity: EntityId) -> Result<Option<Kind>, C::Error> {
+		if self.homes.contains_key(&entity) {
+			return Ok(Some(Kind::Folder));
+		}
+		let mut secret = false;
+		for member in self.members(entity)? {
+			for id in self.state.storage().of_field(member, &fields::TYPE)? {
+				secret |= self.state.storage().get(id)?.is_some_and(|recorded| {
+					recorded.statement.value.as_text() == Some(SECRET_FILE.as_str())
+				});
+			}
+		}
+		let types = self.state.types(entity)?;
+		let kind = if secret {
+			Kind::SecretFile
+		} else if types.contains(&SYMBOLIC_LINK) {
+			Kind::Link
+		} else if types.contains(&FILE) {
+			Kind::File
+		} else if types.contains(&GIT_REPOSITORY) {
+			Kind::Repository
+		} else {
+			return Ok(None);
+		};
+		if self.trees.files.contains_key(&entity) {
+			return Ok(Some(kind));
+		}
+		if self.names(entity, &IN_TREE)? {
+			return Ok(None);
+		}
+		let attached =
+			self.names(entity, &ATTACHED_TO)? && self.said(entity, &PARENT_FOLDER)?.is_empty();
+		Ok((!attached).then_some(kind))
+	}
+
+	/// Whether a current value of a field of an entity names another.
+	fn names(&self, entity: EntityId, field: &FieldName) -> Result<bool, C::Error> {
+		let current = self.state.current(entity, field)?;
+		Ok((current.iter()).any(|statement| statement.value.as_reference().is_some()))
+	}
+
+	/// The name that a path in a tree gives something, as [`Contents`](crate::Contents) reads
+	/// it: that of a file, whatever else was said of it, or that of a folder of which nothing
+	/// is said yet.
+	pub(crate) fn name_in_tree(&self, entity: EntityId, said: bool) -> Option<&str> {
+		let folder = || (self.trees.folders.get(&entity)).filter(|_| !said);
+		let placed = self.trees.files.get(&entity).or_else(folder)?;
+		Some(&placed.name)
+	}
+
+	/// The entity that references to `entity` lead to: the one it was merged into. The top is
+	/// merged into nothing, and nothing into it.
+	pub(crate) fn canonical(&self, entity: EntityId) -> Result<EntityId, C::Error> {
+		if entity == self.top {
+			return Ok(entity);
+		}
+		let canonical = self.state.canonical(entity)?;
+		Ok(if canonical == self.top {
+			entity
+		} else {
+			canonical
+		})
+	}
+
+	/// The entities that are one with `entity`, which is canonical.
+	pub(crate) fn members(&self, entity: EntityId) -> Result<BTreeSet<EntityId>, C::Error> {
+		if entity == self.top || self.state.canonical(entity)? != entity {
+			return Ok(BTreeSet::from([entity]));
+		}
+		Ok(self.state.merged(entity)?)
+	}
+
+	/// The statements of one field of an entity, current or replaced.
+	pub(crate) fn said(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, C::Error> {
+		let mut said = Vec::new();
+		for member in self.members(entity)? {
+			said.extend(self.state.storage().of_field(member, field)?);
+		}
+		Ok(said)
+	}
+
+	/// Where a statement that names `entity` moves something: there, or to the top if it is
+	/// no folder.
+	fn folder_or_top(&self, entity: EntityId) -> EntityId {
+		if self.homes.contains_key(&entity) {
+			entity
+		} else {
+			self.top
+		}
+	}
+
+	/// The moves of an entity, in no order.
+	fn moves_of(&self, entity: EntityId) -> Result<Vec<Move>, C::Error> {
+		let mut moves = Vec::new();
+		for id in self.said(entity, &PARENT_FOLDER)? {
+			if let Some(recorded) = self.state.storage().get(id)?
+				&& let Value::Reference(to) = recorded.statement.value
+			{
+				moves.push(Move {
+					at: recorded.at,
+					statement: id,
+					entity,
+					to: self.canonical(to)?,
+				});
+			}
+		}
+		Ok(moves)
+	}
+
+	/// Moves in the order they were recorded: of those recorded at one time, the one with the
+	/// smallest ID first, but none before a statement that it replaced.
+	fn in_order(&self, mut moves: Vec<Move>) -> Result<Vec<Move>, C::Error> {
+		moves.sort_by_key(|moved| (moved.at, moved.statement));
+		let mut ordered = Vec::with_capacity(moves.len());
+		let mut moves = moves.into_iter().peekable();
+		while let Some(first) = moves.next() {
+			let at = first.at;
+			let mut at_once = BTreeMap::from([(first.statement, first)]);
+			while let Some(next) = moves.next_if(|next| next.at == at) {
+				at_once.insert(next.statement, next);
+			}
+			if at_once.len() > 1 {
+				self.after_replaced(at_once, &mut ordered)?;
+			} else {
+				ordered.extend(at_once.into_values());
+			}
+		}
+		Ok(ordered)
+	}
+
+	/// Adds moves recorded at one time to `ordered`, each after those that it replaced.
+	fn after_replaced(
+		&self,
+		mut at_once: BTreeMap<StatementId, Move>,
+		ordered: &mut Vec<Move>,
+	) -> Result<(), C::Error> {
+		// How many of the others each still waits for, and which wait for it.
+		let mut waits: BTreeMap<StatementId, usize> = BTreeMap::new();
+		let mut waited_for: BTreeMap<StatementId, Vec<StatementId>> = BTreeMap::new();
+		for &id in at_once.keys() {
+			let mut waiting = 0;
+			for replaced in self.state.storage().replaced(id)? {
+				if replaced != id && at_once.contains_key(&replaced) {
+					waited_for.entry(replaced).or_default().push(id);
+					waiting += 1;
+				}
+			}
+			waits.insert(id, waiting);
+		}
+		let mut ready: BTreeSet<StatementId> = waits
+			.iter()
+			.filter(|(_, waiting)| **waiting == 0)
+			.map(|(id, _)| *id)
+			.collect();
+		// Of statements that say they replaced each other, which only a faulty replica makes,
+		// the one with the smallest ID goes first.
+		while let Some(next) = ready.pop_first().or_else(|| at_once.keys().next().copied()) {
+			ordered.extend(at_once.remove(&next));
+			for waiting in waited_for.remove(&next).unwrap_or_default() {
+				if let Some(count) = waits.get_mut(&waiting) {
+					*count = count.saturating_sub(1);
+					if *count == 0 && at_once.contains_key(&waiting) {
+						ready.insert(waiting);
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Whether a folder, which holds folders if `holds`, may move to the folder `to`: not into
+	/// itself or into one inside it, nor into one that is too deep.
+	fn may_move(&self, folder: EntityId, to: EntityId, holds: bool) -> bool {
+		if to == folder {
+			return false;
+		}
+		let mut at = to;
+		let mut deep = 0;
+		while let Some(&home) = self.homes.get(&at) {
+			if home != self.top {
+				deep += 1;
+			}
+			if (holds && home == folder) || deep > DEEPEST {
+				return false;
+			}
+			at = home;
+		}
+		true
+	}
+}

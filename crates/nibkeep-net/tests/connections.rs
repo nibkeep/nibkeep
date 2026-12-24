@@ -74,7 +74,7 @@ fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 			id,
 			addresses.iter().copied().map(iroh::TransportAddr::Ip),
 		);
-		tokio::time::timeout(TIMEOUT, classical.connect(address, b"nibkeep/sync/2"))
+		tokio::time::timeout(TIMEOUT, classical.connect(address, b"nibkeep/sync/3"))
 			.await
 			.expect("the handshake ends in time")
 	});
@@ -342,7 +342,7 @@ fn a_peer_that_does_not_speak_a_protocol_says_so() {
 		iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
 			.crypto_provider(nibkeep_tls::provider())
 			.secret_key(iroh::SecretKey::from_bytes(&[7; 32]))
-			.alpns(vec![b"nibkeep/sync/2".to_vec()])
+			.alpns(vec![b"nibkeep/sync/3".to_vec()])
 			.bind()
 			.await
 			.expect("binds")

@@ -564,8 +564,10 @@ fn an_ai_agent_migrates_nothing() {
 	let book = devices.book.clone();
 	devices.libraries[AGENT].set_migrations(vec![nibkeep_model::migration::Migration {
 		name: "local.titles".parse().expect("a name"),
-		of_type: book,
+		of_types: vec![book],
 		replaces: vec![fields::NAME],
+		reads: Vec::new(),
+		waits_for: None,
 		run: to_title,
 	}]);
 	let at = devices.tick();

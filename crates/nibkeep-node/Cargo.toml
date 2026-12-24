@@ -14,10 +14,11 @@ publish.workspace = true
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
+nibkeep-files = { workspace = true }
 nibkeep-governance = { workspace = true }
 nibkeep-keys = { workspace = true }
 nibkeep-log = { workspace = true }
-# Diffs, blame and three-way merges of trees' files.
+# Diffs, blame and three-way merges of folders' files.
 nibkeep-merge = { workspace = true }
 nibkeep-model = { workspace = true }
 nibkeep-net = { workspace = true }
@@ -28,9 +29,9 @@ nibkeep-time = { workspace = true }
 base64ct = { workspace = true }
 blake3 = { workspace = true }
 fs4 = { workspace = true }
-# The random numbers of the encrypted index of each replica's copies of trees.
+# The random numbers of the encrypted index of each replica's copies of folders.
 getrandom = { workspace = true }
-# What the commits of trees leave out, as `.nibignore` files say.
+# What the commits leave out, as `.nibignore` files say.
 ignore = { workspace = true }
 infer = { workspace = true }
 jiff = { workspace = true }
@@ -49,7 +50,7 @@ unicode-normalization = { workspace = true }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 directories = { workspace = true }
 
-# Opening the copies of trees' files without following a link or waiting on a pipe; how
+# Opening the copies of folders' files without following a link or waiting on a pipe; how
 # many files the process may open, which bounds the syncs it answers at once; renames that
 # replace nothing, and the volume that holds a folder on Apple's systems.
 [target.'cfg(unix)'.dependencies]

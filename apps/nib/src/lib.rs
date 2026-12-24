@@ -8,15 +8,15 @@
 mod clients;
 mod environment;
 mod escapes;
+mod folders;
 mod mailboxes;
 mod mcp;
 mod output;
 mod plugins;
 pub mod service;
-mod trees;
 mod types;
 
-pub use trees::TreeCommand;
+pub use folders::FolderCommand;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -80,10 +80,11 @@ impl From<PointerError> for CliError {
 // The name, not the program's file, in usage lines: `nib.exe` on Windows.
 #[command(name = "nib", bin_name = "nib", version = env!("NIB_VERSION"), about)]
 pub struct Cli {
-	/// The library to work in: a folder that holds one in its folder `.nib`. Without it,
-	/// the library whose folder the current folder is, or is in; or that the `.nib` file of
-	/// the tree whose folder it is, or is in, names; or else, outside every library's folder,
-	/// the one that the environment variable `NIBKEEP_LIBRARY` names.
+	/// The library to work in: a folder that holds one in its folder `.nib`. Without it, the
+	/// library whose folder the current folder is, or is in; or that the `.nib` file of a
+	/// folder it keeps elsewhere, which the current folder is, or is in, names; or else,
+	/// outside every library's folder, the one that the environment variable `NIBKEEP_LIBRARY`
+	/// names.
 	#[arg(long, global = true, value_name = "FOLDER")]
 	pub library: Option<PathBuf>,
 	/// The space to add to, and to look for entities in: by its name or the start of its ID,
@@ -237,7 +238,7 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 		],
 	),
 	(
-		"Trees",
+		"Folders",
 		&[
 			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "pull",
 			"clone",
@@ -339,7 +340,7 @@ fn clock<E: Environment>(environment: &E) -> impl Fn() -> u64 + use<E> {
 /// What `nib` can do.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-	/// Makes a library, once on each computer, or a folder in one a tree.
+	/// Makes a library, once on each computer, or keeps a folder in one.
 	///
 	/// Where no library is found, in the folders it is in, or named by --library or
 	/// `NIBKEEP_LIBRARY`, makes the current folder, or the one --library names, a library: you
@@ -351,32 +352,40 @@ pub enum Command {
 	/// brought back with nib recovery restore.
 	///
 	/// In a library's folder, or with the library that --library or `NIBKEEP_LIBRARY` names,
-	/// makes the current folder, or the one given, a tree, as `git init` does: NibKeep keeps
-	/// every version of its files, by their paths, and nib commit records them. The folder
-	/// given may be anywhere: its own library, if it is in one, or else the current folder's,
-	/// keeps it. A tree's folder outside the library's gets a file `.nib` that names the
-	/// library, by which nib finds it there; for a tree that lost the file, init writes it
-	/// again. Its files
-	/// become the tree's copies, committed as its first revision: a purge of a file's content
-	/// deletes its copy where it was not edited, so it asks first. What `.nibignore` files
-	/// name is left out, in Git's syntax for `.gitignore`, and always `.nib`, every `.git`,
-	/// and the inside of folders that hold Git repositories. A tree is never inside another,
-	/// nor started in a folder that holds a Git repository. Files such as `.env` and private
-	/// keys, and what `.nibsecret` files name, go in as secret files, sealed for the secrets,
-	/// whose passphrase it asks for, or sets up.
+	/// makes the current folder, or the one given, a folder of the space that this device
+	/// keeps by commits, as `git init` does: NibKeep keeps every version of its files, and nib
+	/// commit records them. It may be anywhere: its own library, if it is in one, or else the
+	/// current folder's, keeps it. One outside the library's folder gets a file `.nib` that
+	/// names the library, by which nib finds it there; where that file is lost, init writes it
+	/// again. The files become the space's copies, committed as the first revision: a purge of
+	/// a file's content deletes its copy where it was not edited, so it asks first. What
+	/// `.nibignore` files name is left out, in Git's syntax for `.gitignore`, and always
+	/// `.nib`, every `.git`, and the inside of folders that hold Git repositories. Such a
+	/// folder is never inside another, nor one that holds a Git repository itself. Files such
+	/// as `.env` and private keys, and what `.nibsecret` files name, go in as secret files,
+	/// sealed for the secrets, whose passphrase it asks for, or sets up.
 	#[command(group(
 		clap::ArgGroup::new("making")
 			.args(["name", "join", "device", "passphrase", "languages", "allow_fat"])
 			.multiple(true)
 	))]
 	Init {
-		/// The folder to make a tree; without it, the current one.
+		/// The folder to keep; without it, the current one.
 		#[arg(conflicts_with = "making")]
 		folder: Option<PathBuf>,
-		/// The message of the tree's first revision.
+		/// The folder of a space to put it in, by its path there, its name or its ID; without
+		/// it, the top of the space chosen.
+		#[arg(
+			long = "in",
+			id = "in",
+			value_name = "FOLDER",
+			conflicts_with = "making"
+		)]
+		within: Option<String>,
+		/// The message of its first revision.
 		#[arg(short, long, conflicts_with = "making")]
 		message: Option<String>,
-		/// Makes the folder a tree without asking.
+		/// Keeps the folder without asking.
 		#[arg(long, conflicts_with = "making")]
 		yes: bool,
 		/// Your own name, such as `Ada Lovelace`, not the library's, which is its folder's: you
@@ -443,19 +452,19 @@ pub enum Command {
 		#[arg(long, conflicts_with = "ranges")]
 		clear: bool,
 	},
-	/// Shows what changed in the tree here, or what the library holds.
+	/// Shows what changed in the copy here, or what the library holds.
 	///
-	/// In a tree's folder, shows what changed in the tree's copy here since it was written or
-	/// committed: new, edited, moved and deleted files, and executable bits, and the Git
-	/// repositories found, with the work they hold that their remotes lack; and what changed
-	/// in the tree elsewhere. Only the files whose size or modification time changed are read.
-	/// Elsewhere, or with --library-wide, shows what the library holds.
+	/// In a folder that this device keeps by commits, shows what changed in the copy here
+	/// since it was written or committed: new, edited, moved and deleted files, and executable
+	/// bits, and the Git repositories found, with the work they hold that their remotes lack;
+	/// and what changed in the space elsewhere. Only the files whose size or modification time
+	/// changed are read. Elsewhere, or with --library-wide, shows what the library holds.
 	#[command(visible_alias = "st")]
 	Status {
-		/// Shows what the library holds, in a tree's folder too.
+		/// Shows what the library holds, in such a folder too.
 		#[arg(long)]
 		library_wide: bool,
-		/// Lists the tree's secret files instead, which only devices that hold the secrets
+		/// Lists the folder's secret files instead, which only devices that hold the secrets
 		/// read or write, and its ordinary files that look secret, as files committed before
 		/// a rule named them, or taken in as ordinary.
 		#[arg(long, conflicts_with = "library_wide")]
@@ -464,12 +473,12 @@ pub enum Command {
 		/// --clean and --ignored do together.
 		#[arg(short = 'A', long, conflicts_with_all = ["library_wide", "secrets"])]
 		all: bool,
-		/// Lists the tree's files that did not change too.
+		/// Lists the folder's files that did not change too.
 		#[arg(short, long, conflicts_with_all = ["library_wide", "secrets"])]
 		clean: bool,
 		/// Lists what `.nibignore` files leave out too: a folder left out whole as one path
-		/// ending in `/`. A file the tree holds stays the tree's, though a `.nibignore` names
-		/// it, or the folder it is in.
+		/// ending in `/`. A file the space holds stays in it, though a `.nibignore` names it,
+		/// or the folder it is in.
 		#[arg(short, long, conflicts_with_all = ["library_wide", "secrets"])]
 		ignored: bool,
 	},
@@ -496,10 +505,19 @@ pub enum Command {
 	/// runs it by itself, so this shows what it has left, as on a device that may not edit
 	/// the space, or says why it failed. With --yes, moves them now. In the space chosen, or
 	/// the one --space names.
+	///
+	/// With --trees, shows the space's trees, the earlier shape of folders with commits, which
+	/// wait for your word, and with --yes turns them into folders. Their files, versions and
+	/// commits stay, and so does all that is on the disk, with edits not committed. Do it once
+	/// every device that holds the space has a version of NibKeep that knows folders: an older
+	/// one no longer finds the trees.
 	Migrate {
 		/// Moves them now.
 		#[arg(long)]
 		yes: bool,
+		/// The trees, the earlier shape of folders with commits.
+		#[arg(long)]
+		trees: bool,
 	},
 	/// Adds an entity of a type, with its values.
 	///
@@ -531,11 +549,11 @@ pub enum Command {
 		/// --on, as it was on that day.
 		#[arg(long, value_name = "WHEN", value_parser = parse_moment)]
 		as_of: Option<Moment>,
-		/// Of a tree's revision, how many unchanged lines to show around each change it
+		/// Of a folder's revision, how many unchanged lines to show around each change it
 		/// made, as nib diff takes it: 3 unless given.
 		#[arg(short = 'U', long, value_name = "LINES")]
 		unified: Option<usize>,
-		/// Of a tree's revision, when to color what it changed, as nib diff takes it.
+		/// Of a folder's revision, when to color what it changed, as nib diff takes it.
 		#[arg(
 			long,
 			value_name = "WHEN",
@@ -725,9 +743,9 @@ pub enum Command {
 		#[command(subcommand)]
 		command: FileCommand,
 	},
-	/// The commands of trees, named as other version control systems name theirs.
+	/// The commands of folders, named as other version control systems name theirs.
 	#[command(flatten)]
-	Trees(TreeCommand),
+	Folders(FolderCommand),
 	/// Protects the library's keys, or its secrets, anew.
 	///
 	/// The keys go to the platform's keystore, or with --passphrase, under a new passphrase;
@@ -863,11 +881,11 @@ pub enum Command {
 		)]
 		port: u16,
 	},
-	/// Syncs, then rebases the copy of the tree here on what arrived.
+	/// Syncs, then rebases the copy of the folder here on what arrived.
 	///
-	/// It syncs as nib sync does, then brings the copy of the tree here to the tree as your
+	/// It syncs as nib sync does, then brings the copy of the folder here to the space as your
 	/// other devices left it, even if the sync fails, which it says after. A file you did not
-	/// edit moves forward to what the tree has, and what devices committed apart is merged,
+	/// edit moves forward to what the space has, and what devices committed apart is merged,
 	/// with nothing left to commit. Your edits not committed go on top of what arrived, and
 	/// stay to commit. Where changes clash, the copy gets a conflict, which nib status lists
 	/// and nib resolve settles: text with Git's conflict markers, the base shown; anything
@@ -1009,7 +1027,7 @@ impl Absent {
 	/// The command's name, and what to do instead.
 	const fn instead(&self) -> (&'static str, &'static str) {
 		const NO_BRANCHES: &str =
-			"a tree has no branches or tags: what devices commit apart merges when you pull";
+			"a folder has no branches or tags: what devices commit apart merges when you pull";
 		match self {
 			Self::Add(_) => (
 				"add",
@@ -1017,14 +1035,14 @@ impl Absent {
 			),
 			Self::Checkout(_) => (
 				"checkout",
-				"nib clone writes a tree into a folder, and nib restore writes a file as it was",
+				"nib clone writes a folder of a space here, and nib restore writes a file as it was",
 			),
 			Self::Branch(_) => ("branch", NO_BRANCHES),
 			Self::Tag(_) => ("tag", NO_BRANCHES),
 			Self::Rebase(_) => ("rebase", NO_BRANCHES),
 			Self::Stash(_) => (
 				"stash",
-				"a tree has no stash: nib restore writes a file as it was, and keeps your edits beside it",
+				"a folder has no stash: nib restore writes a file as it was, and keeps your edits beside it",
 			),
 			Self::Reset(_) => (
 				"reset",
@@ -1181,7 +1199,7 @@ pub enum SpaceCommand {
 	/// Drops a space from this device, which your other devices keep.
 	///
 	/// Refused while, without this device, the space would be below its storage policies
-	/// or on no other device of yours, and while a tree's folder or an edited checkout of it
+	/// or on no other device of yours, and while a place or an edited checkout of it
 	/// is here: it says what is missing. Otherwise it waits until your changes there, and
 	/// the copies of its files, are on other disks as its policies ask, which the holder of
 	/// the sync role, such as nib sync --serve, proves, removing this device's copies a
@@ -1887,7 +1905,7 @@ pub enum TypeCommand {
 		/// references `:stands-for`, `:search-through` and `:reverse=` and a field's name; and
 		/// for text `:code`, for values in no language, such as ISBNs, which a language
 		/// given with nib new or nib edit is not put on. The kinds are text, integer,
-		/// boolean, date, reference, blob, decimal, quantity and name.
+		/// boolean, date, reference, blob, decimal, quantity, name and bytes.
 		fields: Vec<String>,
 	},
 	/// Shows a type's fields.
@@ -2392,7 +2410,7 @@ pub enum CliError {
 	Exists(PathBuf),
 	/// No library was given, and the current folder is in none.
 	#[error(
-		"this folder is not in a library; if it is a tree's folder that lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
+		"this folder is not in a library; if a library keeps it, and it lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
 	)]
 	NotInLibrary,
 	/// The folder given as the library holds none.
@@ -2795,47 +2813,58 @@ pub enum CliError {
 	/// A move of a folder or a list, with all it holds, was not confirmed.
 	#[error("nothing was moved; add --yes to move them all")]
 	UnconfirmedMove,
-	/// Starting a tree was not confirmed.
-	#[error("no tree was started; add --yes to start it")]
+	/// Starting a folder was not confirmed.
+	#[error("no folder was added; add --yes to add it")]
 	UnconfirmedStart,
+	/// Deleting a folder that holds something, which the command does not show.
+	#[error(
+		"{name} holds {}, which would be deleted with it unseen; delete them first, one by one or in a copy of the folder, which nib clone writes",
+		output::count(*held, "file or folder", "files and folders")
+	)]
+	FolderHolds {
+		/// The folder, as the command named it.
+		name: String,
+		/// How many files and folders are in it.
+		held: usize,
+	},
 	/// Pinning a folder that holds no Git repository with a commit.
 	#[error("{} holds no Git repository with a commit to pin", .0.display())]
 	NoGitCommit(PathBuf),
-	/// A tree's command run outside every tree's folder on this device.
-	#[error("{} is in no tree's folder on this device; nib init makes it one", .0.display())]
-	NotInTree(PathBuf),
-	/// A command that reads a tree's history run outside every tree's folder on this device,
-	/// with no tree named.
+	/// A folder's command run outside every place on this device.
+	#[error("{} is in no folder that this device keeps by commits; nib init keeps it so", .0.display())]
+	NotInFolder(PathBuf),
+	/// A command that reads a folder's history run outside every place on this device,
+	/// with no folder named.
 	#[error(
-		"{} is in no tree's folder on this device: name a tree with --tree, or see an entity's values with nib history",
+		"{} is in no folder that this device keeps by commits: name one of the space with --folder, or see an entity's values with nib history",
 		.0.display()
 	)]
-	NoTreeHere(PathBuf),
-	/// `nib clone` given a tree that no space here holds, while a space of the person's has
+	NoPlaceHere(PathBuf),
+	/// `nib clone` given a folder that no space here holds, while a space of the person's has
 	/// not arrived yet, as on a device that joined their library and has not synced since.
 	#[error(
-		"there is no tree {0} here yet: a space of yours has not arrived from your other devices; nib sync brings it once one of them is on the network"
+		"there is no folder {0} here yet: a space of yours has not arrived from your other devices; nib sync brings it once one of them is on the network"
 	)]
 	SpaceNotArrived(String),
-	/// `nib init` given a folder, a message or --yes, to make a tree, where neither that folder
-	/// nor the current one is in a library.
+	/// `nib init` given a folder, a message or --yes, to keep a folder, where neither that
+	/// folder nor the current one is in a library.
 	#[error(
 		"neither {} nor the current folder is in a library: run nib init FOLDER in your library's folder, nib init alone to make a library here, or nib init --join CODE to join yours from another device",
 		.0.display()
 	)]
-	NoLibraryForTree(PathBuf),
+	NoLibraryForFolder(PathBuf),
 	/// A `.nib` file in a folder that names no library nib may open.
-	#[error("{} should name the library of the tree in its folder, but {why}", .file.display())]
+	#[error("{} should name the library that keeps its folder, but {why}", .file.display())]
 	BadPointer {
 		/// The file.
 		file: PathBuf,
 		/// What is wrong with it.
 		why: String,
 	},
-	/// A `.nib` file that names a library which keeps no tree in that folder on this device, as
-	/// a copy of a tree's folder would.
+	/// A `.nib` file that names a library which keeps no folder in that folder on this device, as
+	/// a copy of a place would.
 	#[error(
-		"{} names the library in {}, which keeps no tree in that folder on this device: nib init there makes the folder a tree, and deleting the file leaves the folder out of the library",
+		"{} names the library in {}, which keeps no copy in that folder on this device: nib init there adds the folder to it, and deleting the file leaves the folder out of the library",
 		.file.display(),
 		.library.display()
 	)]
@@ -2845,23 +2874,23 @@ pub enum CliError {
 		/// The library's folder.
 		library: PathBuf,
 	},
-	/// A command about the library's place, run where only a tree's `.nib` file names the
+	/// A command about the library's place, run where only a folder's `.nib` file names the
 	/// library.
 	#[error(
-		"{} names the library for the commands of the tree in its folder; run this in the library's folder, or name the library with --library",
+		"{} names the library only for the commands of the folder it is in; run this in the library's folder, or name the library with --library",
 		.0.display()
 	)]
 	ThroughPointer(PathBuf),
-	/// Something other than a file where the `.nib` file of a tree outside the library's
+	/// Something other than a file where the `.nib` file of a place outside the library's
 	/// folder goes.
 	#[error(
-		"{} is no file: nib keeps a file there that names the library of a tree outside the library's folder",
+		"{} is no file: nib keeps a file there that names the library that keeps a folder outside its own",
 		.0.display()
 	)]
 	PointerInTheWay(PathBuf),
-	/// The `.nib` file of a tree outside the library's folder could not be written.
+	/// The `.nib` file of a place outside the library's folder could not be written.
 	#[error(
-		"{} could not be written: {error}; the tree is there, and nib init {} in the library's folder writes the file again",
+		"{} could not be written: {error}; the copy is there, and nib init {} in the library's folder writes the file again",
 		.file.display(),
 		pointer::folder_of(.file)
 	)]
@@ -2871,10 +2900,10 @@ pub enum CliError {
 		/// Why not.
 		error: io::Error,
 	},
-	/// The `.nib` file of a tree inside the library's folder, which would take over the
+	/// The `.nib` file of a place inside the library's folder, which would take over the
 	/// commands there, could not be deleted.
 	#[error(
-		"{} could not be deleted: {error}; the tree is there, and once the file is gone, commands in {} find the library",
+		"{} could not be deleted: {error}; the copy is there, and once the file is gone, commands in {} find the library",
 		.file.display(),
 		pointer::folder_of(.file)
 	)]
@@ -2900,8 +2929,8 @@ pub enum CliError {
 		"{0} is no revision: nib revert undoes a revision, and nib restore {0} writes a file as it was"
 	)]
 	RevertTakesRevision(String),
-	/// An argument of `nib diff` that is neither a revision of the tree nor a path in it.
-	#[error("{0} is no revision of the tree, nor a path in it")]
+	/// An argument of `nib diff` that is neither a revision of the folder nor a path in it.
+	#[error("{0} is no revision of the folder, nor a path in it")]
 	NoRevisionOrPath(String),
 	/// `nib diff` given more than two revisions.
 	#[error("nib diff compares two revisions at most, then takes paths")]
@@ -3002,12 +3031,28 @@ pub enum CliError {
 		/// Some of them, one per line, by short ID, name and types.
 		candidates: String,
 	},
+	/// A command that records or writes files, in a tree that no person turned into a folder
+	/// yet.
+	#[error(
+		"{0} is a tree, the earlier shape of a folder, and nothing is recorded in one: \
+		 nib migrate --trees tells how to turn this space's trees into folders"
+	)]
+	EarlierTree(String),
 	/// The engine failed.
 	#[error(transparent)]
-	Node(#[from] NodeError),
+	Node(NodeError),
 	/// Reading or writing failed.
 	#[error(transparent)]
 	Io(#[from] std::io::Error),
+}
+
+impl From<NodeError> for CliError {
+	fn from(error: NodeError) -> Self {
+		match error {
+			NodeError::EarlierTree(name) => Self::EarlierTree(name),
+			error => Self::Node(error),
+		}
+	}
 }
 
 /// How long the parts of a command took. A part that the command had no need of is `None`:
@@ -3359,7 +3404,10 @@ fn run_command<E: Environment>(
 			environment,
 			output,
 		),
-		Command::Migrate { yes } => {
+		Command::Migrate { yes, trees: true } => {
+			turn_trees_command(&mut library, *yes, cli.json, environment, output)
+		}
+		Command::Migrate { yes, trees: false } => {
 			migrate_command(&mut library, *yes, cli.json, environment, output)
 		}
 		Command::Mailbox { command } => {
@@ -3371,9 +3419,9 @@ fn run_command<E: Environment>(
 	ran.map_err(|error| candidates_named(&library, error, environment))
 }
 
-/// Refuses what concerns the library's place where only a tree's `.nib` file names the
+/// Refuses what concerns the library's place where only a folder's `.nib` file names the
 /// library: it runs before the library opens, so before the file could be checked, and
-/// belongs to no tree.
+/// belongs to no folder.
 fn place_not_through_pointer(cli: &Cli, found: &Found) -> Result<(), CliError> {
 	let place = matches!(
 		&cli.command,
@@ -3391,9 +3439,9 @@ fn place_not_through_pointer(cli: &Cli, found: &Found) -> Result<(), CliError> {
 	}
 }
 
-/// Refuses a library that a tree's `.nib` file named, unless it keeps that tree
-/// ([`pointer::check`]). `nib init` takes the file in the folder it makes a tree, which it
-/// then writes anew, as in a copy of a tree's folder.
+/// Refuses a library that a folder's `.nib` file named, unless it keeps that folder
+/// ([`pointer::check`]). `nib init` takes the file in the folder it makes a folder, which it
+/// then writes anew, as in a copy of a place.
 fn check_found<E: Environment>(
 	library: &Library,
 	found: &Found,
@@ -3411,7 +3459,7 @@ fn check_found<E: Environment>(
 }
 
 /// The folder of the library that a command works in, and whether the command makes it: for
-/// `nib init` that makes a library, where it goes; for one that makes a tree, the library it
+/// `nib init` that makes a library, where it goes; for one that keeps a folder, the library it
 /// goes into, as for the other commands. `nib init` alone, where it finds no library, makes
 /// one, as `git init` makes a repository.
 fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, bool), CliError> {
@@ -3423,13 +3471,14 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 	}
 	if let Command::Init {
 		folder,
+		within,
 		message,
 		yes,
 		..
 	} = &cli.command
 	{
-		// The library that holds the folder to make a tree, as Git finds a repository, or else
-		// that of the current folder, as git worktree add takes it.
+		// The library that holds the folder to keep, as Git finds a repository, or else that
+		// of the current folder, as git worktree add takes it.
 		let from = match folder {
 			Some(folder) => absolute(folder, environment)?,
 			None => current_dir(environment)?,
@@ -3439,7 +3488,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 			.chain(here.as_deref())
 			.collect();
 		let given = cli.library.as_deref();
-		let alone = folder.is_none() && message.is_none() && !yes;
+		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes;
 		let found = match library_folder_from(given, &places, environment) {
 			// A file there that names no library, as after the library's folder moved, is
 			// written again, in the current folder's library.
@@ -3454,7 +3503,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 				Found::library(new_library_folder(given, environment)?),
 				true,
 			)),
-			Err(CliError::NotInLibrary) => Err(CliError::NoLibraryForTree(from)),
+			Err(CliError::NotInLibrary) => Err(CliError::NoLibraryForFolder(from)),
 			Err(error) => Err(error),
 		};
 	}
@@ -3476,17 +3525,17 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 }
 
 impl Command {
-	/// Whether it is a command of trees, `nib init` among them where it makes no library, or
-	/// `nib status`, which shows a tree's status in its folder.
-	const fn is_of_trees(&self) -> bool {
+	/// Whether it is a command of places by commits, `nib init` among them where it makes no
+	/// library, or `nib status`, which shows a place's status in it.
+	const fn is_of_folders(&self) -> bool {
 		matches!(
 			self,
-			Self::Init { .. } | Self::Status { .. } | Self::Trees(_) | Self::Pull { .. }
+			Self::Init { .. } | Self::Status { .. } | Self::Folders(_) | Self::Pull { .. }
 		)
 	}
 
 	/// Whether it makes a library on this computer: `nib init` told to make one or join one,
-	/// rather than a tree in a library, by any of the arguments that only a new library takes,
+	/// rather than a folder in a library, by any of the arguments that only a new library takes,
 	/// or `nib recovery` that brings one back. Without them, `nib init` makes a library only
 	/// where none is found.
 	const fn makes_library(&self) -> bool {
@@ -3517,7 +3566,7 @@ impl Command {
 
 /// The library that a command other than `nib init` works in, as Git finds a repository:
 /// the one given; or else the nearest of the current folder and those it is in, below the
-/// environment's ceiling, whose `.nib` holds a library, or is a file in a tree's folder that
+/// environment's ceiling, whose `.nib` holds a library, or is a file in a place that
 /// names one; or else the one that the environment names.
 fn library_folder<E: Environment>(
 	given: Option<&Path>,
@@ -3730,8 +3779,8 @@ fn library_command<E: Environment>(
 			action: McpAction::Serve { .. },
 		} => unreachable!("nib mcp serve opens the library itself"),
 		Command::Mcp { action } => mcp::manage(library, action, folder, cli, environment, output),
-		command if command.is_of_trees() => {
-			tree_command(library, cli, folder, environment, timings, output)
+		command if command.is_of_folders() => {
+			folder_command(library, cli, folder, environment, timings, output)
 		}
 		// What makes a library, and safekeeping, purges and commands nib does not have, which
 		// run_command runs.
@@ -3739,8 +3788,9 @@ fn library_command<E: Environment>(
 	}
 }
 
-/// Runs the commands of trees, and `nib status`, which shows a tree's status in its folder.
-fn tree_command<E: Environment>(
+/// Runs the commands of places by commits, and `nib status`, which shows a place's status in
+/// it.
+fn folder_command<E: Environment>(
 	library: &mut Library,
 	cli: &Cli,
 	folder: &Path,
@@ -3752,12 +3802,18 @@ fn tree_command<E: Environment>(
 	match &cli.command {
 		Command::Init {
 			folder: target,
+			within,
 			message,
 			yes,
 			..
 		} => {
-			let start = (target.as_deref(), message.as_deref(), *yes);
-			trees::init_command(
+			let start = folders::Start {
+				at: target.as_deref(),
+				home: within.as_deref(),
+				message: message.as_deref(),
+				yes: *yes,
+			};
+			folders::init_command(
 				library,
 				(folder, start),
 				json,
@@ -3766,7 +3822,7 @@ fn tree_command<E: Environment>(
 			)
 		}
 		Command::Status { secrets: true, .. } => {
-			trees::secrets_command(library, json, environment, output)
+			folders::secrets_command(library, json, environment, output)
 		}
 		Command::Status {
 			library_wide,
@@ -3775,22 +3831,22 @@ fn tree_command<E: Environment>(
 			ignored,
 			..
 		} => {
-			let listing = trees::Listing {
+			let listing = folders::Listing {
 				clean: *all || *clean,
 				ignored: *all || *ignored,
 			};
-			// Only a tree has files to list, so a listing outside one says so.
+			// Only a folder has files to list, so a listing outside one says so.
 			let listed = listing.clean || listing.ignored;
-			if !*library_wide && (listed || trees::in_tree_here(library, environment)?) {
-				return trees::status_command(library, listing, json, environment, output);
+			if !*library_wide && (listed || folders::in_place_here(library, environment)?) {
+				return folders::status_command(library, listing, json, environment, output);
 			}
 			reading_command(library, cli, folder, environment, output)
 		}
-		Command::Trees(command) => {
-			if let trees::TreeCommand::Clone { tree, .. } = command {
-				sync_for_clone(library, cli, tree, environment, output)?;
+		Command::Folders(command) => {
+			if let folders::FolderCommand::Clone { folder, .. } = command {
+				sync_for_clone(library, cli, folder, environment, output)?;
 			}
-			trees::tree_command(
+			folders::folder_command(
 				library,
 				(folder, command),
 				json,
@@ -3809,7 +3865,7 @@ fn tree_command<E: Environment>(
 			let update = (*partial, *clone, *no_clone);
 			pull_command(library, cli, (wait, update), environment, timings, output)
 		}
-		_ => unreachable!("only the commands of trees come here"),
+		_ => unreachable!("only the commands of places come here"),
 	}
 }
 
@@ -3817,21 +3873,21 @@ fn tree_command<E: Environment>(
 /// first: as long as `nib pull` does.
 const CLONE_SYNC_WAIT: Duration = Duration::from_secs(10);
 
-/// Before `nib clone`: where no space here holds the tree, and a space of the person's has
+/// Before `nib clone`: where no space here holds the folder, and a space of the person's has
 /// not arrived yet, as on a device that has just joined their library, syncs first, as
-/// `nib pull` does, so that the tree is there to write. A sync that fails is noted; if the
-/// space has still not arrived, says so, rather than that there is no such tree.
+/// `nib pull` does, so that the folder is there to write. A sync that fails is noted; if the
+/// space has still not arrived, says so, rather than that there is no such folder.
 fn sync_for_clone<E: Environment>(
 	library: &mut Library,
 	cli: &Cli,
-	tree: &str,
+	folder: &str,
 	environment: &mut E,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let not_found = |library: &Library| {
 		matches!(
-			library.locate_tree(tree),
-			Err(NodeError::NoEntity(_) | NodeError::NotATree(_))
+			library.locate_folder(folder),
+			Err(NodeError::NoEntity(_) | NodeError::NotAFolder(_))
 		)
 	};
 	if !not_found(library) || !library.space_waiting()? || library.peers()?.is_empty() {
@@ -3846,7 +3902,7 @@ fn sync_for_clone<E: Environment>(
 		environment.note(&format!("the sync failed: {error}"));
 	}
 	if not_found(library) && library.space_waiting()? {
-		return Err(CliError::SpaceNotArrived(tree.to_owned()));
+		return Err(CliError::SpaceNotArrived(folder.to_owned()));
 	}
 	Ok(())
 }
@@ -4411,7 +4467,7 @@ fn sync_command<E: Environment>(
 }
 
 /// Runs `nib pull`: syncs, unless it is to wait for nothing, then rebases the copy of the
-/// tree here on the tree, whatever the sync did, and then says how the sync failed, if it
+/// folder here on the space, whatever the sync did, and then says how the sync failed, if it
 /// did. With --json, one object holds what each printed: `sync`, `null` where it did not
 /// sync or failed before it synced, and `update`.
 fn pull_command<E: Environment>(
@@ -4431,7 +4487,7 @@ fn pull_command<E: Environment>(
 	};
 	let mut updated = Vec::new();
 	if let Err(error) =
-		trees::update_here(library, update, json, (environment, timings), &mut updated)
+		folders::update_here(library, update, json, (environment, timings), &mut updated)
 	{
 		if let Err(failed) = &sync {
 			environment.note(&format!("the sync failed too: {failed}"));
@@ -6022,7 +6078,7 @@ fn init_command<E: Environment>(
 }
 
 /// Runs `nib show`, in the personal space: an entity on a day, today unless another is
-/// given, as recorded now or by a moment; a tree's revision with what it changed, as
+/// given, as recorded now or by a moment; a folder's revision with what it changed, as
 /// `git show` shows a commit.
 fn show_command<E: Environment>(
 	library: &Library,
@@ -6056,12 +6112,12 @@ fn show_command<E: Environment>(
 		)?;
 		let mut value: serde_json::Value = serde_json::from_slice(&shown)
 			.map_err(|error| CliError::Io(io::Error::other(error)))?;
-		value["diff"] = trees::diff_json(&diff);
+		value["diff"] = folders::diff_json(&diff);
 		return output::print_json(&value, output);
 	}
 	show_entity(library, (space, entity), what, json, environment, output)?;
 	writeln!(output)?;
-	trees::diff_text(&diff, colors, output)
+	folders::diff_text(&diff, colors, output)
 }
 
 /// Prints an entity for `nib show`, on a day, as recorded now or by a moment.
@@ -6541,7 +6597,32 @@ fn migrate_command<E: Environment>(
 	} else {
 		library.pending_migrations(space)?
 	};
-	output::migrations(&migrated, yes, json, output)
+	let trees = library.earlier_trees(space)?.len();
+	output::migrations(&migrated, (yes, trees), json, output)
+}
+
+/// `nib migrate --trees`: the trees of the space, the earlier shape of folders with commits,
+/// and with `yes`, turning them into folders. In the space chosen, or else that of the tree
+/// whose folder the current folder is in.
+fn turn_trees_command<E: Environment>(
+	library: &mut Library,
+	yes: bool,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let here = match library.chosen_space() {
+		Some(chosen) => Some(chosen),
+		None => (library.earlier_root_at(&current_dir(environment)?)?).map(|(space, _)| space),
+	};
+	let space = here.unwrap_or_else(|| library.default_space());
+	let trees = if yes {
+		let now = environment.now();
+		library.turn_trees_into_folders(space, now, environment.rng())?
+	} else {
+		library.earlier_trees(space)?
+	};
+	output::earlier_trees(&trees, yes, json, output)
 }
 
 /// Runs `nib new`, in the personal space: adds an entity of a type, with values as
@@ -6676,6 +6757,15 @@ fn edit_command<E: Environment>(
 	};
 	let mut edits = edits(changes, (forms, replacing), &view, library, space)?;
 	if *delete {
+		// A deletion of a folder takes all that the library holds in it, and a program deletes
+		// only what it showed.
+		let held = library.held_in_folder(space, id)?;
+		if held > 0 {
+			return Err(CliError::FolderHolds {
+				name: entity.clone(),
+				held,
+			});
+		}
 		edits.push(Edit::Delete);
 	}
 	if *restore {
@@ -7194,13 +7284,13 @@ fn file_add_command<E: Environment>(
 				}
 				found.failed.push((path, reason));
 			}
-			// In a folder, a checkout or a tree's file is left out, as hidden files are.
-			Err(NodeError::CheckedOut(_) | NodeError::InTree(_)) if !paths.contains(&path) => {
+			// In a folder, a checkout or a file of a place is left out, as hidden files are.
+			Err(NodeError::CheckedOut(_) | NodeError::InFolder(_)) if !paths.contains(&path) => {
 				found.left_out += 1;
 			}
-			Err(error @ (NodeError::CheckedOut(_) | NodeError::InTree(_))) => {
-				let reason = if matches!(error, NodeError::InTree(_)) {
-					"in a tree; nib commit records it"
+			Err(error @ (NodeError::CheckedOut(_) | NodeError::InFolder(_))) => {
+				let reason = if matches!(error, NodeError::InFolder(_)) {
+					"in a folder kept by commits; nib commit records it"
 				} else {
 					"a checkout; nib file checkin records its edits"
 				};

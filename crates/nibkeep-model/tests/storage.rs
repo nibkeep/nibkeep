@@ -8,25 +8,29 @@ use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
 use nibkeep_base::StatementId;
-use nibkeep_model::storage::{AsOf, Infallibly, Layers, Memory, Origin, Overlay, Statements};
+use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements};
 use nibkeep_model::{Operation, State, Statement, Value};
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
 
 const NAME: &str = "org.nibkeep.name";
 
-const FIELDS: [&str; 4] = [
+const FIELDS: [&str; 5] = [
 	NAME,
 	"org.example.x",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
+	"org.nibkeep.type",
 ];
+
+const TYPES: [&str; 3] = ["org.example.a", "org.example.b", "org.example.c"];
 
 /// A value that suits a field, for merges and deletion to happen.
 fn value_for(field_name: &str, n: u16) -> Value {
 	match field_name {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
+		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
 }
@@ -125,6 +129,17 @@ where
 			one.storage().current_in_field(&field).infallible(),
 			other.storage().current_in_field(&field).infallible()
 		);
+		prop_assert_eq!(
+			one.storage().in_field(&field).infallible(),
+			other.storage().in_field(&field).infallible()
+		);
+	}
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			one.storage().typed(&name).infallible(),
+			other.storage().typed(&name).infallible()
+		);
 	}
 	prop_assert_eq!(
 		one.storage().described().infallible(),
@@ -154,6 +169,13 @@ where
 		);
 		for name in FIELDS {
 			let field = field(name);
+			let referring = other.storage().referring_in(entity, &field).infallible();
+			let referred = one.storage().is_referred_to_in(entity, &field).infallible();
+			prop_assert_eq!(referred, !referring.is_empty());
+			prop_assert_eq!(
+				one.storage().referring_in(entity, &field).infallible(),
+				referring
+			);
 			prop_assert_eq!(
 				one.referrers_in(entity, &field).infallible(),
 				other.referrers_in(entity, &field).infallible()
@@ -199,6 +221,15 @@ where
 			one.storage().replaced(id).infallible(),
 			other.storage().replaced(id).infallible()
 		);
+		// The same notes, from the other end.
+		let replaced_by = one.storage().replaced_by(id).infallible();
+		prop_assert_eq!(&replaced_by, &other.storage().replaced_by(id).infallible());
+		for later in (0..12).map(statement_id) {
+			if one.storage().contains(later).infallible() {
+				let replaced = one.storage().replaced(later).infallible();
+				prop_assert_eq!(replaced_by.contains(&later), replaced.contains(&id));
+			}
+		}
 	}
 	for n in 0..3 {
 		let entity = entity(n);
@@ -211,6 +242,21 @@ where
 			prop_assert_eq!(
 				one.storage().has_history(entity, &field).infallible(),
 				other.storage().has_history(entity, &field).infallible()
+			);
+			let removed: Vec<StatementId> = one
+				.storage()
+				.of_field(entity, &field)
+				.infallible()
+				.into_iter()
+				.filter(|&id| {
+					let secret = one.storage().is_secret(id).infallible();
+					let mut removals = one.storage().removals(id).infallible().into_iter();
+					removals.any(|removal| removal.scope.covers(Some(entity), secret))
+				})
+				.collect();
+			prop_assert_eq!(
+				&one.storage().removed_of_field(entity, &field).infallible(),
+				&removed
 			);
 		}
 	}
@@ -229,6 +275,46 @@ where
 			one.storage().removals(id).infallible(),
 			other.storage().removals(id).infallible()
 		);
+	}
+	Ok(())
+}
+
+/// Checks that a storage, read an entity at a time, tells of each statement what it tells of
+/// it by itself, and that one that keeps what it read answers every query alike.
+fn reads_entities_whole<S>(state: &State<S>) -> Result<(), TestCaseError>
+where
+	S: Statements<Error = Infallible>,
+{
+	let storage = state.storage();
+	for entity in (0..3).map(entity) {
+		let mut ids: Vec<StatementId> = Vec::new();
+		for (_, of_field) in storage.of_entity(entity).infallible() {
+			ids.extend(of_field);
+		}
+		ids.sort();
+		let whole = storage.whole(entity).infallible();
+		let held: Vec<StatementId> = whole
+			.iter()
+			.map(|held| held.recorded.statement.id)
+			.collect();
+		prop_assert_eq!(&held, &ids);
+		for held in whole {
+			let id = held.recorded.statement.id;
+			prop_assert_eq!(held.superseded, storage.superseded_at(id).infallible());
+			prop_assert_eq!(held.asserted_again, storage.asserted_again(id).infallible());
+			prop_assert_eq!(held.is_secret, storage.is_secret(id).infallible());
+			prop_assert_eq!(Some(held.recorded), storage.get(id).infallible());
+		}
+	}
+	for kept in [Kept::of_current(storage), Kept::of_all(storage)] {
+		let kept = State::in_storage(kept);
+		// The second time from what it read the first.
+		for _ in 0..2 {
+			same_answers(&kept, state)?;
+			same_history(&kept, state)?;
+			same_removals(&kept, state)?;
+			finds_removed_edited(&kept)?;
+		}
 	}
 	Ok(())
 }
@@ -330,6 +416,7 @@ proptest! {
 		}
 		same_removals(&layered, &written)?;
 		finds_removed_edited(&layered)?;
+		reads_entities_whole(&layered)?;
 
 		// Forgetting one, and then the rest, leaves what the ordinary statements alone say.
 		if let Some((first, _)) = secrets.first() {
@@ -524,6 +611,7 @@ proptest! {
 		same_history(&overlay, &together)?;
 		same_removals(&overlay, &together)?;
 		finds_removed_edited(&overlay)?;
+		reads_entities_whole(&overlay)?;
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}
@@ -571,6 +659,7 @@ proptest! {
 			}
 			let as_of = State::in_storage(AsOf::new(now.storage(), millis));
 			same_answers(&as_of, &then)?;
+			reads_entities_whole(&as_of)?;
 		}
 	}
 }

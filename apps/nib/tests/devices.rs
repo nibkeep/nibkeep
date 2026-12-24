@@ -131,7 +131,7 @@ fn a_pairing_code_is_eight_digits() {
 	}
 	// Joining makes a copy of a library, which has its user already.
 	assert!(Cli::try_parse_from(["nib", "init", "--join", "12345678", "--name", "Ada"]).is_err());
-	// Without a name or a code, init makes a tree in a library, as the tests of trees show.
+	// Without a name or a code, init makes a folder in a library, as the tests of folders show.
 	assert!(Cli::try_parse_from(["nib", "init"]).is_ok());
 }
 

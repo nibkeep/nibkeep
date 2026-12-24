@@ -1,0 +1,369 @@
+//! A storage that keeps what it read, for a reader that asks much of each of many entities.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use nibkeep_base::{EntityId, Hash, StatementId};
+use nibkeep_time::Timestamp;
+
+use super::{Held, Origin, Recorded, Removal, Scope, Statements};
+use crate::{FieldName, Statement, TypeName};
+
+/// How many statements and answers are kept: some 60 MB. Once there are more, all are
+/// forgotten, and read again if they are asked for again.
+const KEPT: usize = 1 << 17;
+
+/// A storage that keeps what it read of another. A reader that asks much of each of many
+/// entities, such as where every file of a folder is and what it is called, asks the same
+/// things of an entity again and again, and this way the other storage answers each but once.
+///
+/// It takes no writes, which it leaves out, and what is written to the other storage meanwhile
+/// it may not see.
+#[derive(Debug)]
+pub struct Kept<'a, S> {
+	base: &'a S,
+	/// Whether entities are read whole.
+	whole: bool,
+	read: RefCell<Read<'a>>,
+}
+
+/// Answers to questions of one kind about a field of an entity.
+type Answers<T> = HashMap<(EntityId, FieldName), Rc<[T]>>;
+
+/// What was read, and is kept.
+#[derive(Debug, Default)]
+struct Read<'a> {
+	/// The statements of each entity read whole, ordered by ID.
+	entities: HashMap<EntityId, Rc<[Held<'a>]>>,
+	/// Where each of these statements is among those of its entity.
+	statements: HashMap<StatementId, (Rc<[Held<'a>]>, usize)>,
+	/// What [`Statements::of_field`] answered.
+	of_field: Answers<StatementId>,
+	/// What [`Statements::current_of_field`] answered.
+	current: Answers<Recorded<'a>>,
+	/// What [`Statements::referring_in`] answered.
+	referring: Answers<Recorded<'a>>,
+	/// What [`Statements::current_referring_to`] answered.
+	referring_now: Answers<Recorded<'a>>,
+}
+
+impl Read<'_> {
+	/// Forgets everything if that is much.
+	fn make_room(&mut self) {
+		let answers = self.of_field.len()
+			+ self.current.len()
+			+ self.referring.len()
+			+ self.referring_now.len();
+		if self.statements.len() + answers > KEPT {
+			*self = Self::default();
+		}
+	}
+}
+
+impl<'a, S: Statements> Kept<'a, S> {
+	/// What `base` holds, for a reader of what is current: nothing that another statement
+	/// replaced is read unless it is asked for, so that an entity with a long history is read
+	/// as quickly as one with none.
+	#[must_use]
+	pub fn of_current(base: &'a S) -> Self {
+		Self {
+			base,
+			whole: false,
+			read: RefCell::default(),
+		}
+	}
+
+	/// What `base` holds, for a reader of the past too: all that it holds of an entity is read
+	/// at once, when something is first asked of the entity. So are the entities whose
+	/// statements it lists, such as those that refer to a folder, as they are asked about next.
+	#[must_use]
+	pub fn of_all(base: &'a S) -> Self {
+		Self {
+			base,
+			whole: true,
+			read: RefCell::default(),
+		}
+	}
+
+	/// The statements of an entity, ordered by ID, if entities are read whole.
+	fn entity(&self, entity: EntityId) -> Result<Option<Rc<[Held<'a>]>>, S::Error> {
+		if !self.whole {
+			return Ok(None);
+		}
+		if let Some(whole) = self.read.borrow().entities.get(&entity) {
+			return Ok(Some(Rc::clone(whole)));
+		}
+		let whole: Rc<[Held<'a>]> = self.base.whole(entity)?.into();
+		let mut read = self.read.borrow_mut();
+		read.make_room();
+		for (place, held) in whole.iter().enumerate() {
+			let id = held.recorded.statement.id;
+			read.statements.insert(id, (Rc::clone(&whole), place));
+		}
+		read.entities.insert(entity, Rc::clone(&whole));
+		Ok(Some(whole))
+	}
+
+	/// What `of` tells of a statement, if its entity was read whole.
+	fn known<T>(&self, id: StatementId, of: impl FnOnce(&Held<'a>) -> T) -> Option<T> {
+		let read = self.read.borrow();
+		let (whole, place) = read.statements.get(&id)?;
+		whole.get(*place).map(of)
+	}
+
+	/// The answer to a question of the kind that `kind` keeps, which `ask` finds the first time.
+	fn once<T: Clone>(
+		&self,
+		kind: impl for<'r> Fn(&'r mut Read<'a>) -> &'r mut Answers<T>,
+		(entity, field): (EntityId, &FieldName),
+		ask: impl FnOnce() -> Result<Vec<T>, S::Error>,
+	) -> Result<Vec<T>, S::Error> {
+		let question = (entity, field.clone());
+		if let Some(answer) = kind(&mut self.read.borrow_mut()).get(&question) {
+			return Ok(answer.to_vec());
+		}
+		let answer = ask()?;
+		let mut read = self.read.borrow_mut();
+		read.make_room();
+		kind(&mut read).insert(question, answer.clone().into());
+		Ok(answer)
+	}
+
+	/// Statements that were listed, once their entities are read, if entities are read whole.
+	fn listed(&self, all: Vec<Recorded<'a>>) -> Result<Vec<Recorded<'a>>, S::Error> {
+		for recorded in &all {
+			self.entity(recorded.statement.entity)?;
+		}
+		Ok(all)
+	}
+}
+
+impl<S: Statements> Statements for Kept<'_, S> {
+	type Error = S::Error;
+
+	fn get(&self, id: StatementId) -> Result<Option<Recorded<'_>>, S::Error> {
+		match self.known(id, |held| held.recorded.clone()) {
+			Some(recorded) => Ok(Some(recorded)),
+			None => self.base.get(id),
+		}
+	}
+
+	fn contains(&self, id: StatementId) -> Result<bool, S::Error> {
+		Ok(self.known(id, |_| ()).is_some() || self.base.contains(id)?)
+	}
+
+	fn written(&self, id: StatementId) -> Result<Option<Recorded<'_>>, S::Error> {
+		self.base.written(id)
+	}
+
+	fn all(&self) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.base.all()
+	}
+
+	fn asserted_again(&self, id: StatementId) -> Result<Vec<Hash>, S::Error> {
+		match self.known(id, |held| held.asserted_again.clone()) {
+			Some(again) => Ok(again),
+			None => self.base.asserted_again(id),
+		}
+	}
+
+	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, S::Error> {
+		match self.known(id, |held| held.superseded) {
+			Some(superseded) => Ok(superseded),
+			None => self.base.superseded_at(id),
+		}
+	}
+
+	fn superseded_at_of(
+		&self,
+		id: StatementId,
+		entity: EntityId,
+		secret: bool,
+	) -> Result<Option<Timestamp>, S::Error> {
+		self.base.superseded_at_of(id, entity, secret)
+	}
+
+	fn is_secret(&self, id: StatementId) -> Result<bool, S::Error> {
+		match self.known(id, |held| held.is_secret) {
+			Some(is_secret) => Ok(is_secret),
+			None => self.base.is_secret(id),
+		}
+	}
+
+	fn of_field(&self, entity: EntityId, field: &FieldName) -> Result<Vec<StatementId>, S::Error> {
+		let Some(whole) = self.entity(entity)? else {
+			let ask = || self.base.of_field(entity, field);
+			return self.once(|read| &mut read.of_field, (entity, field), ask);
+		};
+		let statements = whole.iter().map(|held| &held.recorded.statement);
+		Ok(statements
+			.filter(|statement| statement.field == *field)
+			.map(|statement| statement.id)
+			.collect())
+	}
+
+	fn of_entity(&self, entity: EntityId) -> Result<Vec<(FieldName, Vec<StatementId>)>, S::Error> {
+		let Some(whole) = self.entity(entity)? else {
+			return self.base.of_entity(entity);
+		};
+		let mut fields: BTreeMap<FieldName, Vec<StatementId>> = BTreeMap::new();
+		for held in whole.iter() {
+			let statement = &held.recorded.statement;
+			let ids = fields.entry(statement.field.clone()).or_default();
+			ids.push(statement.id);
+		}
+		Ok(fields.into_iter().collect())
+	}
+
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
+		match self.entity(entity)? {
+			Some(whole) => Ok(whole.to_vec()),
+			None => self.base.whole(entity),
+		}
+	}
+
+	fn current_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let Some(whole) = self.entity(entity)? else {
+			let ask = || self.base.current_of_field(entity, field);
+			return self.once(|read| &mut read.current, (entity, field), ask);
+		};
+		let current = whole
+			.iter()
+			.filter(|held| held.superseded.is_none() && held.recorded.statement.field == *field);
+		Ok(current.map(|held| held.recorded.clone()).collect())
+	}
+
+	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.referring_to(entity)
+	}
+
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ask = || self.listed(self.base.referring_in(entity, field)?);
+		self.once(|read| &mut read.referring, (entity, field), ask)
+	}
+
+	fn current_referring_to(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		if !self.whole {
+			let ask = || self.base.current_referring_to(entity, field);
+			return self.once(|read| &mut read.referring_now, (entity, field), ask);
+		}
+		let mut current = Vec::new();
+		for recorded in self.referring_in(entity, field)? {
+			if self.superseded_at(recorded.statement.id)?.is_none() {
+				current.push(recorded);
+			}
+		}
+		Ok(current)
+	}
+
+	fn current_statements(&self) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.base.current_statements()
+	}
+
+	fn current_in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.current_in_field(field)?)
+	}
+
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.in_field(field)?)
+	}
+
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.typed(name)?)
+	}
+
+	fn current_in_range(
+		&self,
+		first: EntityId,
+		last: EntityId,
+		fields: &[FieldName],
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.base.current_in_range(first, last, fields)
+	}
+
+	fn entities(&self) -> Result<Vec<EntityId>, S::Error> {
+		self.base.entities()
+	}
+
+	fn described(&self) -> Result<Vec<EntityId>, S::Error> {
+		self.base.described()
+	}
+
+	fn field_names(&self) -> Result<Vec<FieldName>, S::Error> {
+		self.base.field_names()
+	}
+
+	fn put(&mut self, _: &Statement, _: Origin) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	fn assert_again(&mut self, _: StatementId, _: Hash) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	fn supersede(
+		&mut self,
+		_: Scope,
+		_: impl IntoIterator<Item = StatementId>,
+		_: Timestamp,
+	) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.replaced(id)
+	}
+
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.replaced_by(id)
+	}
+
+	fn note_replaced(
+		&mut self,
+		_: StatementId,
+		_: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
+		self.base.removals(id)
+	}
+
+	fn note_removed(
+		&mut self,
+		_: impl IntoIterator<Item = StatementId>,
+		_: Removal,
+	) -> Result<(), S::Error> {
+		Ok(())
+	}
+
+	fn removed_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, S::Error> {
+		self.base.removed_of_field(entity, field)
+	}
+
+	fn may_have_removed_edited(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<bool, S::Error> {
+		self.base.may_have_removed_edited(entity, field)
+	}
+}

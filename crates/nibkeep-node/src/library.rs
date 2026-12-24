@@ -62,6 +62,7 @@ pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
 pub(crate) mod parts;
+pub(crate) mod places;
 pub(crate) mod planner;
 pub(crate) mod policies;
 pub(crate) mod protection;
@@ -79,7 +80,6 @@ pub(crate) mod spaces;
 pub(crate) mod sync;
 pub(crate) mod taking;
 pub(crate) mod thumbnails;
-pub(crate) mod trees;
 pub(crate) mod verify;
 pub(crate) mod waiting;
 
@@ -1182,7 +1182,7 @@ impl Library {
 
 	/// Runs `run` as a batch of changes to a space, as [`Library::batch`] does, but saves
 	/// none of them if `run` fails: for what must be all or nothing, such as a move of files
-	/// in a tree, whose copies are moved already.
+	/// in a folder, whose copies are moved already.
 	pub(crate) fn batch_whole<T>(
 		&mut self,
 		space: SpaceId,
@@ -2044,7 +2044,7 @@ impl Space {
 	fn check_sealed_for_secrets(&self, operations: &[Operation]) -> Result<(), NodeError> {
 		for operation in operations {
 			if let Operation::Assert { statement, .. } = operation
-				&& let Value::Blob(content) = &statement.value
+				&& let Value::Blob { hash: content, .. } = &statement.value
 				&& self.stored.secret_fields().contains(&statement.field)
 				&& !self.stored.has_secret_blob_key(content)
 			{
@@ -2946,7 +2946,7 @@ mod tests {
 			nibkeep_base::StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let committed = library.commit(personal, operations, now + 1_000, &mut rng);
 		assert!(
@@ -3000,7 +3000,7 @@ mod tests {
 			StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let changes =
 			|library: &Library| library.status().expect("reads the status").spaces[0].changes;

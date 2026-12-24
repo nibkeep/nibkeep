@@ -1,7 +1,7 @@
 //! The standard vocabulary: names under `std.`, links that follow the rules, and types that
 //! a space can install as they are.
 
-use nibkeep_model::{FieldName, Types, ValueKind, fields};
+use nibkeep_model::{FieldName, Multiplicity, Types, ValueKind, fields};
 use nibkeep_testkit::TestRng;
 
 /// The types that NibKeep defines in code, as a library knows them.
@@ -63,7 +63,16 @@ fn only_links_have_reverse_names_or_stand_for_what_they_refer_to() {
 		.collect::<std::collections::BTreeSet<_>>()
 		.into_iter()
 		.collect();
-	assert_eq!(searched, ["std.author", "std.in-folder", "std.translator"]);
+	assert_eq!(
+		searched,
+		[
+			"std.also-in",
+			"std.author",
+			"std.in-folder",
+			"std.parent-folder",
+			"std.translator"
+		]
+	);
 }
 
 #[test]
@@ -289,39 +298,23 @@ fn a_secret_file_keeps_its_content_secret_and_what_finds_it_searchable() {
 }
 
 #[test]
-fn a_secret_file_can_be_a_tree_s_with_its_path_in_the_open() {
+fn only_the_content_of_a_secret_file_in_a_folder_is_secret() {
 	let types = nibkeep_std::types();
 	let secret_file = types
 		.iter()
 		.find(|definition| *definition.name() == nibkeep_std::SECRET_FILE)
 		.expect("a type of secret files");
-	assert!(
-		secret_file.version() >= 2,
-		"the fields of trees came in version 2"
-	);
 	let field = |name| secret_file.field(&name).cloned().expect("listed");
-	let in_tree = field(nibkeep_std::IN_TREE);
-	assert_eq!(in_tree.kind(), ValueKind::Reference);
-	assert_eq!(
-		in_tree.reverse().map(FieldName::as_str),
-		Some("std.tree-contents")
-	);
-	let path = field(nibkeep_std::TREE_PATH);
-	assert!(path.is_code());
 	assert_eq!(field(nibkeep_std::EXECUTABLE).kind(), ValueKind::Boolean);
-	assert_eq!(
-		field(nibkeep_std::COMMITTED_IN).kind(),
-		ValueKind::Reference
-	);
-	// Where it is and when it changed are ordinary; only its content is secret.
 	for open in [
-		nibkeep_std::IN_TREE,
-		nibkeep_std::TREE_PATH,
+		fields::NAME,
+		nibkeep_std::PARENT_FOLDER,
+		nibkeep_std::SIZE,
 		nibkeep_std::EXECUTABLE,
-		nibkeep_std::COMMITTED_IN,
 	] {
 		assert!(!field(open.clone()).is_secret(), "{open}");
 	}
+	assert!(field(nibkeep_std::SECRET_CONTENT).is_secret());
 }
 
 #[test]
@@ -333,18 +326,32 @@ fn folders_hold_entities_and_other_folders() {
 			.find(|definition| *definition.name() == name)
 			.expect("defined")
 	};
-	for holder in [
-		nibkeep_std::LOGIN,
-		nibkeep_std::FOLDER,
-		nibkeep_std::SECRET_FILE,
-	] {
-		let in_folder = of(holder.clone())
-			.field(&nibkeep_std::IN_FOLDER)
-			.expect("in folders");
+	let holds = |holder: &nibkeep_model::TypeName, field, multiplicity| {
+		let in_folder = of(holder.clone()).field(&field).expect("in folders");
 		assert_eq!(in_folder.kind(), ValueKind::Reference);
-		assert_eq!(in_folder.multiplicity(), nibkeep_model::Multiplicity::Many);
+		assert_eq!(in_folder.multiplicity(), multiplicity);
 		// A search for a folder finds what is in it.
 		assert!(in_folder.is_search_through());
+	};
+	holds(
+		&nibkeep_std::LOGIN,
+		nibkeep_std::IN_FOLDER,
+		Multiplicity::Many,
+	);
+	// What has a home is in one folder, and others may show it too: of the types that the
+	// migrations cover, each names both, and none a shape that they replace.
+	for migration in nibkeep_std::migrations() {
+		for holder in &migration.of_types {
+			holds(
+				holder,
+				nibkeep_std::PARENT_FOLDER,
+				Multiplicity::LastWriterWins,
+			);
+			holds(holder, nibkeep_std::ALSO_IN, Multiplicity::Many);
+			for replaced in &migration.replaces {
+				assert!(of(holder.clone()).field(replaced).is_none(), "{holder}");
+			}
+		}
 	}
 	let folder = of(nibkeep_std::FOLDER);
 	assert!(folder.field(&fields::NAME).is_some());
@@ -352,7 +359,22 @@ fn folders_hold_entities_and_other_folders() {
 }
 
 #[test]
-fn a_tree_holds_files_and_links_by_their_paths_and_revisions_by_their_messages() {
+fn a_path_in_a_tree_names_the_folders_that_something_can_be_in() {
+	let split = nibkeep_std::split_tree_path;
+	assert_eq!(split("a.md"), (vec![], "a.md"));
+	assert_eq!(split("a/b/c.md"), (vec!["a", "a/b"], "c.md"));
+	// A path that no folder can hold names none.
+	for path in ["/a.md", "a//a.md", "../a.md", "a/./a.md", "a\0/a.md"] {
+		assert_eq!(split(path), (vec![], "a.md"), "{path:?}");
+	}
+	assert_eq!(split(".."), (vec![], ".."));
+	let deep = |folders: usize| format!("{}a.md", "a/".repeat(folders));
+	assert_eq!(split(&deep(255)).0.len(), 255);
+	assert_eq!(split(&deep(256)), (vec![], "a.md"));
+}
+
+#[test]
+fn files_and_links_have_versions_and_commits_have_messages() {
 	let types = nibkeep_std::types();
 	let of = |name| {
 		types
@@ -361,23 +383,8 @@ fn a_tree_holds_files_and_links_by_their_paths_and_revisions_by_their_messages()
 			.expect("defined")
 	};
 	assert!(of(nibkeep_std::TREE).field(&fields::NAME).is_some());
-	// A file of a tree is a file, with its tree, its path and its executable bit, so that
-	// it keeps its versions as any file does; a link has its target as text instead.
 	let file = of(nibkeep_std::FILE);
 	let link = of(nibkeep_std::SYMBOLIC_LINK);
-	for holder in [file, link] {
-		let in_tree = holder.field(&nibkeep_std::IN_TREE).expect("in a tree");
-		assert_eq!(in_tree.kind(), ValueKind::Reference);
-		assert_eq!(in_tree.multiplicity(), nibkeep_model::Multiplicity::One);
-		assert_eq!(
-			in_tree.reverse().map(FieldName::as_str),
-			Some("std.tree-contents")
-		);
-		let path = holder.field(&nibkeep_std::TREE_PATH).expect("a path");
-		assert!(path.is_code(), "a path is in no language");
-		assert_eq!(path.multiplicity(), nibkeep_model::Multiplicity::One);
-	}
-	assert!(file.version() >= 2, "the fields of trees came in version 2");
 	assert_eq!(
 		file.field(&nibkeep_std::EXECUTABLE)
 			.map(nibkeep_model::FieldDef::kind),
@@ -412,22 +419,6 @@ fn a_tree_holds_files_and_links_by_their_paths_and_revisions_by_their_messages()
 			.map(nibkeep_model::FieldDef::kind),
 		Some(ValueKind::Integer)
 	);
-	// Each part of a commit names its revision on the entity it records.
-	for recorded in [
-		nibkeep_std::TREE,
-		nibkeep_std::FILE,
-		nibkeep_std::SYMBOLIC_LINK,
-		nibkeep_std::GIT_REPOSITORY,
-	] {
-		let committed_in = of(recorded)
-			.field(&nibkeep_std::COMMITTED_IN)
-			.expect("the commit that recorded it");
-		assert_eq!(committed_in.kind(), ValueKind::Reference);
-		assert_eq!(
-			committed_in.reverse().map(FieldName::as_str),
-			Some("std.recorded")
-		);
-	}
 	for tree_type in [
 		nibkeep_std::TREE,
 		nibkeep_std::TREE_ROOT,

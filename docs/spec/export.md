@@ -1,6 +1,6 @@
 # Export
 
-- **Version:** 2
+- **Version:** 3
 
 An export holds the data of a space in ordinary files that stay useful without NibKeep ([P3](../Design.md#p3-your-data-outlives-nibkeep)): JSON that any program reads, the files a person added, unchanged, and SHA-256 sums that standard tools check. It is a way out, a second picture of the data to check the library against, and a way to carry data across a change of format by importing it again. Data is changed in NibKeep, not in an export: an edited export does not import as an edit.
 
@@ -28,7 +28,7 @@ Text files are UTF-8, and every line ends with a line feed, the last included. P
 | Key | Value |
 | --- | --- |
 | `"format"` | `"nibkeep-export"` |
-| `"version"` | `2` |
+| `"version"` | `3` |
 | `"space"` | An object: the space's `"id"`, and its `"name"`, or `null` |
 | `"as_of"` | When the space's last change was recorded, changes to secret values aside, as a moment (section 5); `null` for a space without changes |
 | `"history"` | `true` for a full export, `false` for one of current values (section 3) |
@@ -39,7 +39,7 @@ Text files are UTF-8, and every line ends with a line feed, the last included. P
 
 The export describes the space as recorded at `"as_of"`. So exporting a space that has not changed since gives the same files, byte for byte.
 
-An export of version 1 has none of the keys `"replaces"`, `"removed_apart"` and `"edits"` (section 3), and writes edits made apart each as the statement it is. An engine reads exports of its own version and every earlier one; one that reads only version 1 refuses an export of version 2.
+An export of version 1 has none of the keys `"replaces"`, `"removed_apart"` and `"edits"` (section 3), and writes edits made apart each as the statement it is. Version 3 adds the kind `"bytes"`, and says where each file is (section 3). An engine reads exports of its own version and every earlier one, and refuses one of a later version.
 
 ## 3. Entities
 
@@ -65,6 +65,8 @@ The values of a field are the entity's own statements. Entities merged into it h
 | `"replaces"` | The IDs of the statements of the line that it replaced ([Data model](model.md#5-operations)), sorted: those its assertion superseded, and through a statement that the replica does not hold, such as a purged one, what that one replaced, as a history passes through it. Left out if there are none |
 | `"removed_apart"` | `true` if a retraction took the statement away while an edit of its value, still current, was made apart from it, as on another device offline: the value is in conflict with its removal ([Data model](model.md#6-current-values)). Left out otherwise |
 | `"edits"` | Of a merge of edits made apart, in an export of current values, the IDs of the edits, sorted (below). Left out otherwise |
+
+A file or folder also has the key `"path"`, its path from the top of the space ([Files and folders](files.md#2-where-a-file-is)), left out while it has none. One that is deleted, itself or with its folder, has the key `"deleted"`, `true`. A convenience for readers, as its names and homes give it too. A file's `std.pack` values are left out, as `files/` holds the contents themselves.
 
 Statements are sorted by when they were recorded, then by ID. Who recorded a value, and when, is given once per change, not per value.
 
@@ -103,7 +105,8 @@ A value is written as two keys:
 | Boolean | `"boolean"` | `true` or `false` |
 | Date | `"date"` | The EDTF text ([Time](time.md)) |
 | Reference | `"reference"` | The ID of the entity |
-| Blob | `"blob"` | The hash in its text form, such as `"blake3:…"`; the file is in `files/` |
+| Blob | `"blob"` | The hash in its text form, such as `"blake3:…"`; the file is in `files/`, and its length is the file's |
+| Bytes | `"bytes"` | The bytes in base64url without padding |
 | Decimal | `"decimal"` | Its text form, such as `"12.99"` or `"15e2"` ([Encoding](encoding.md#4-json)) |
 | Quantity | `"quantity"` | An object of its `"number"`, a decimal's text form, and its `"unit"` in UCUM |
 | Name | `"name"` | An object from part names to strings, `"full"` among them |
@@ -140,6 +143,8 @@ Importing an export into a space adds what the export holds and the space lacks.
 - A definition of a type that the space already defines with entities of its own ([Data model](model.md#8-types)), as in a library whose definitions took random IDs, is not imported with its IDs. The space adds to its own definition what the export's holds and its own lacks, as defining the type again does. It leaves out a type it cannot take as it is, such as one with a field that the space defines with another kind. The definitions of the type's fields go with it.
 - NibKeep's own records of users, devices, replicas and spaces are left out, with every statement of their entities. So are the fields that govern a space, its replicas' signing keys and their owners. So an import never lets another library's replica write to the space.
 - In an export of one user, the person linked to the export's user becomes the importing user's own in the personal space, as a library made anew from its export needs. The user is linked to that person instead, and the person the user was linked to is deleted. That person must hold only a name, never changed, as a new library makes it, and nothing but the user's link may refer to it. A person whom the user described, or whom the data refers to, stays the user's, beside the export's.
+- What a folder's deletion takes depends on what it was made after ([Files and folders](files.md#3-deletions)), and an import writes everything after what the space holds. So it leaves out the statements that delete files and folders, and deletes, after all else, what has the key `"deleted"` in the export and is not deleted in the space, in changes of their own. It leaves out what the space holds the export's statement of deletion of, as it was restored there, and what has a statement of its shape in the space that the export lacks, as it was edited there. It deletes a folder, if everything that the space then holds in it is to be deleted too, and otherwise each thing in it that is.
+- Commits ([Files and folders](files.md#8-commits)) are left out, as they name changes of the library that the export came from, and the import says how many it left.
 - The statements are recorded as imported, at the time of the import and by the importing replica. The export keeps when and by whom they were first recorded.
 
 An export of current values imports its values as they are. A full export also imports the replaced values, as replaced.

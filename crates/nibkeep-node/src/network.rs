@@ -1373,6 +1373,7 @@ pub(crate) fn connect_by(
 		Ok(connection) => Ok(connection),
 		Err(NetError::Refused) => Err(NetError::Refused.into()),
 		Err(NetError::Unsupported) => Err(NetError::Unsupported.into()),
+		Err(error @ (NetError::Older | NetError::Newer)) => Err(error.into()),
 		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),
 		Err(error) => Err(not_reached(error.to_string())),
 	}

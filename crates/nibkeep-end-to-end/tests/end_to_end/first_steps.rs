@@ -129,7 +129,7 @@ nib: the passphrase is wrong, or the key file was changed
 		.fails()
 		.stdout_eq("")
 		.stderr_eq(str![[r#"
-nib: this folder is not in a library; if it is a tree's folder that lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY
+nib: this folder is not in a library; if a library keeps it, and it lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY
 
 "#]]);
 	// A command that nib does not have, which the parser of its arguments refuses with exit

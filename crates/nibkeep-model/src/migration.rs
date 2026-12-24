@@ -25,7 +25,7 @@ use crate::{FieldName, MigrationName, Qualifiers, Statement, TypeName, Value};
 /// named as a type is, and never changes once released: one that does something else takes
 /// another name.
 ///
-/// It runs on every entity of [`Migration::of_type`] that has current statements of the
+/// It runs on every entity of one of [`Migration::of_types`] that has current statements of the
 /// fields of the old shape, [`Migration::replaces`], wherever they are current, as when a
 /// device with an older program wrote them; it replaces every one of them, writing what
 /// [`Migration::run`] says and removing the rest.
@@ -33,15 +33,35 @@ use crate::{FieldName, MigrationName, Qualifiers, Statement, TypeName, Value};
 pub struct Migration {
 	/// Its name.
 	pub name: MigrationName,
-	/// The type whose entities it migrates.
-	pub of_type: TypeName,
+	/// The types whose entities it migrates, which share the shape it replaces.
+	pub of_types: Vec<TypeName>,
 	/// The fields of the old shape, every current statement of which it replaces. It never
-	/// writes to them on an entity of the type it migrates, so that what it wrote is never
+	/// writes to them on an entity of a type it migrates, so that what it wrote is never
 	/// migrated again.
 	pub replaces: Vec<FieldName>,
+	/// The fields it writes that say how it writes the rest, as a home that a file has
+	/// already makes another folder one that only shows it: see [`Migrating::kept`].
+	pub reads: Vec<FieldName>,
+	/// What it waits for a person to do, or `None` if every device runs it by itself.
+	pub waits_for: Option<Turned>,
 	/// What it writes for an entity, from what [`Migrating`] gives it: what that depends on
 	/// alone, in an order of its own, so that devices that run it at once write the same.
 	pub run: fn(&Migrating<'_>) -> Vec<Write>,
+}
+
+/// What a migration waits for: that a person turned what an entity names, such as the tree
+/// that a file is in, from one type into another. From then on every device runs it by itself
+/// on what still names that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turned {
+	/// The field by which an entity names what is turned, one of those that the migration
+	/// replaces: its last value counts, current or not. An entity that has only this field left
+	/// of the older shape is not migrated.
+	pub named_by: FieldName,
+	/// The type that is turned.
+	pub from: TypeName,
+	/// The type that it is turned into.
+	pub into: TypeName,
 }
 
 impl fmt::Debug for Migration {
@@ -49,39 +69,67 @@ impl fmt::Debug for Migration {
 		formatter
 			.debug_struct("Migration")
 			.field("name", &self.name)
-			.field("of_type", &self.of_type)
+			.field("of_types", &self.of_types)
 			.field("replaces", &self.replaces)
+			.field("reads", &self.reads)
+			.field("waits_for", &self.waits_for)
 			.finish_non_exhaustive()
 	}
 }
 
 /// What a migration is given for one entity: the entity's current statements of the fields
-/// it replaces, ordered by ID, and the IDs of the entities it may make for it.
+/// it replaces, in the order they were recorded, what it keeps of the fields it reads, and
+/// the IDs of the entities it may make for it.
 #[derive(Clone, Debug)]
 pub struct Migrating<'a> {
 	space: SpaceId,
 	migration: &'a MigrationName,
 	entity: EntityId,
 	statements: &'a [Statement],
+	kept: &'a [Statement],
+	turned: Option<EntityId>,
 }
 
 impl<'a> Migrating<'a> {
 	/// What `migration` is given for `entity` of `space`: its current `statements` of the
-	/// fields it replaces, ordered by ID. Of a field whose last writer wins, only the one it
-	/// shows.
+	/// fields it replaces, in the order they were recorded, then by ID; and `kept`, those of
+	/// the fields it reads that it writes nothing over, in that order too. Of a field whose
+	/// last writer wins, only the one it shows.
 	#[must_use]
 	pub const fn new(
 		space: SpaceId,
 		migration: &'a MigrationName,
 		entity: EntityId,
-		statements: &'a [Statement],
+		(statements, kept): (&'a [Statement], &'a [Statement]),
 	) -> Self {
 		Self {
 			space,
 			migration,
 			entity,
 			statements,
+			kept,
+			turned: None,
 		}
+	}
+
+	/// The same, of an entity that names `turned`, what a person turned as the migration
+	/// waited for ([`Migration::waits_for`]).
+	#[must_use]
+	pub const fn naming(mut self, turned: EntityId) -> Self {
+		self.turned = Some(turned);
+		self
+	}
+
+	/// What a person turned as the migration waited for, by which the entity names it.
+	#[must_use]
+	pub const fn turned(&self) -> Option<EntityId> {
+		self.turned
+	}
+
+	/// The space it migrates in.
+	#[must_use]
+	pub const fn space(&self) -> SpaceId {
+		self.space
 	}
 
 	/// The entity it migrates.
@@ -90,18 +138,29 @@ impl<'a> Migrating<'a> {
 		self.entity
 	}
 
-	/// The entity's current statements of the fields it replaces, ordered by ID.
+	/// The entity's current statements of the fields it replaces, in the order they were
+	/// recorded, then by ID.
 	#[must_use]
 	pub const fn statements(&self) -> &'a [Statement] {
 		self.statements
 	}
 
-	/// The current statements of `field`, ordered by ID.
+	/// The current statements of `field`, one it replaces, in the order they were recorded,
+	/// then by ID.
 	pub fn of_field<'b>(
 		&'b self,
 		field: &'b FieldName,
 	) -> impl Iterator<Item = &'a Statement> + 'b {
 		self.statements
+			.iter()
+			.filter(move |statement| statement.field == *field)
+	}
+
+	/// The current statements of `field`, one it reads, that stay beside what the migration
+	/// writes now, in the order they were recorded, then by ID: not those that it wrote before
+	/// and writes over, as after a correction made meanwhile.
+	pub fn kept<'b>(&'b self, field: &'b FieldName) -> impl Iterator<Item = &'a Statement> + 'b {
+		self.kept
 			.iter()
 			.filter(move |statement| statement.field == *field)
 	}
@@ -117,17 +176,27 @@ impl<'a> Migrating<'a> {
 /// A statement that a migration writes, from statements it replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
-	/// Where it goes: `None` for the entity migrated, or the label of an entity that the
-	/// migration makes for it ([`Migrating::made`]).
-	pub made: Option<String>,
+	/// Where it goes: `None` for the entity migrated, or an entity that the migration makes.
+	pub made: Option<Made>,
 	/// The field.
 	pub field: FieldName,
 	/// The value.
 	pub value: Value,
 	/// Its qualifiers, to which the migration's note is added.
 	pub qualifiers: Qualifiers,
-	/// The statements it comes from, of those the migration was given: at least one.
+	/// The statements it comes from, of those the migration was given: at least one, but none
+	/// for what the label of an entity that the migration makes says by itself
+	/// ([`Write::of_label`]).
 	pub replaces: BTreeSet<StatementId>,
+}
+
+/// An entity that a migration makes, whose ID it derives ([`entity_id`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Made {
+	/// The entity it is made for: `None` for the one migrated, or one that this refers to.
+	pub of: Option<EntityId>,
+	/// What tells it apart from others made for the same entity.
+	pub label: String,
 }
 
 impl Write {
@@ -151,8 +220,29 @@ impl Write {
 	/// The statement, of the entity that the migration makes under `label` instead.
 	#[must_use]
 	pub fn of_made(mut self, label: &str) -> Self {
-		self.made = Some(label.to_owned());
+		self.made = Some(Made {
+			of: None,
+			label: label.to_owned(),
+		});
 		self
+	}
+
+	/// A statement that `field` has `value`, of the entity that the migration makes for `of`
+	/// under `label`, such as a folder for a path in a tree: one that the label says by
+	/// itself, and which comes from no statement. It is written only where that entity has no
+	/// value of the field yet.
+	#[must_use]
+	pub fn of_label(of: EntityId, label: &str, field: FieldName, value: Value) -> Self {
+		Self {
+			made: Some(Made {
+				of: Some(of),
+				label: label.to_owned(),
+			}),
+			field,
+			value,
+			qualifiers: Qualifiers::new(),
+			replaces: BTreeSet::new(),
+		}
 	}
 
 	/// The statement, with these qualifiers.
@@ -189,6 +279,26 @@ pub fn statement_id(
 		space.to_cbor(),
 		migration.to_cbor(),
 		Cbor::Array(replaced.iter().map(ToCbor::to_cbor).collect()),
+		n.to_cbor(),
+	]);
+	StatementId::derived(STATEMENTS, &cbor::to_vec(&material))
+}
+
+/// The ID of a statement of `made`, an entity that a migration makes, which its label says by
+/// itself ([`Write::of_label`]), as the `n`th such statement of it, counting from 0: derived as
+/// [`statement_id`] derives one, with the ID of the entity in place of the statements replaced.
+/// So devices that make the entity at once write the same, whatever each made it for.
+#[must_use]
+pub fn labelled_statement_id(
+	space: SpaceId,
+	migration: &MigrationName,
+	made: EntityId,
+	n: u64,
+) -> StatementId {
+	let material = Cbor::Array(vec![
+		space.to_cbor(),
+		migration.to_cbor(),
+		made.to_cbor(),
 		n.to_cbor(),
 	]);
 	StatementId::derived(STATEMENTS, &cbor::to_vec(&material))
@@ -238,8 +348,15 @@ pub fn note(
 	Some(Value::Text(text))
 }
 
+/// The note on a statement that the label of an entity which a migration makes says by itself
+/// ([`Write::of_label`]): the migration's name alone, as it comes from no statement.
+#[must_use]
+pub fn note_of_label(migration: &MigrationName) -> Value {
+	Value::Text(migration.as_str().to_owned())
+}
+
 /// The migration and the statements it replaced that a note names, if the value is a note
-/// in the form that [`note`] writes, with at least one statement; `None` otherwise.
+/// in the form that [`note`] or [`note_of_label`] writes; `None` otherwise.
 #[must_use]
 pub fn read_note(value: &Value) -> Option<(MigrationName, Vec<StatementId>)> {
 	let mut parts = value.as_text()?.split(' ');
@@ -248,5 +365,5 @@ pub fn read_note(value: &Value) -> Option<(MigrationName, Vec<StatementId>)> {
 		.map(|part| part.parse().ok())
 		.collect::<Option<Vec<StatementId>>>()?;
 	let in_order = replaced.windows(2).all(|pair| pair[0] < pair[1]);
-	(!replaced.is_empty() && in_order).then_some((migration, replaced))
+	in_order.then_some((migration, replaced))
 }

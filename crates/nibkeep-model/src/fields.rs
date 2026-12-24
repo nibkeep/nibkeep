@@ -347,7 +347,7 @@ pub fn ai_agent_may_write(statement: &crate::Statement) -> bool {
 	if statement
 		.qualifiers
 		.iter()
-		.any(|(qualifier, _)| is_note(qualifier))
+		.any(|(qualifier, _)| NOTES_OF_THE_ENGINE.contains(qualifier))
 	{
 		return false;
 	}
@@ -495,9 +495,12 @@ pub const CARRIED_REPLACED: FieldName = FieldName::from_static("org.nibkeep.carr
 /// [technical design: migrations]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#57-migrations
 pub const MIGRATED_FROM: FieldName = FieldName::from_static("org.nibkeep.migrated-from");
 
-/// The qualifiers that are notes about a value rather than part of it: those of a move, and
-/// a migration's.
-const NOTES: [FieldName; 5] = [
+/// Qualifier of a version of a file: when the file was last modified, a date and time, if
+/// that was well before the version was recorded.
+pub const MODIFIED: FieldName = FieldName::from_static("std.modified");
+
+/// The notes about a value that only the engine writes: those of a move, and a migration's.
+const NOTES_OF_THE_ENGINE: [FieldName; 5] = [
 	CARRIED_FROM,
 	CARRIED_BY,
 	CARRIED_AT,
@@ -506,11 +509,11 @@ const NOTES: [FieldName; 5] = [
 ];
 
 /// Whether a qualifier is a note about a value rather than part of it, which values that
-/// are compared, as for repeats and competing values, leave out: a move's notes, and a
-/// migration's.
+/// are compared, as for repeats and competing values, leave out: a move's notes, a
+/// migration's, and when a file was modified.
 #[must_use]
 pub fn is_note(field: &FieldName) -> bool {
-	NOTES.contains(field)
+	*field == MODIFIED || NOTES_OF_THE_ENGINE.contains(field)
 }
 
 /// The name of the type that a type definition defines, as text.

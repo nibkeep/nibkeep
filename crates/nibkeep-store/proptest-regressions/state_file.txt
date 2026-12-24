@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d5a6bf448f0092f48472ac5ebb6962b6c8192a913de084f08080aa44a1b61f67 # shrinks to operations = [(Retract { entity: Some(EntityId(00010000-0000-4000-8000-000000000000)), statements: {StatementId(00070000-0000-4000-8000-000000000000)} }, Origin { at: Timestamp { millis: 0, counter: 0 }, restated: None, change: None }), (Assert { statement: Statement { id: StatementId(00070000-0000-4000-8000-000000000000), entity: EntityId(00020000-0000-4000-8000-000000000000), field: FieldName("org.nibkeep.name"), value: Integer(0), qualifiers: Qualifiers({}) }, supersedes: {}, any_entity: false }, Origin { at: Timestamp { millis: 0, counter: 0 }, restated: None, change: None })], secrets = [], seals = [{}, {}, {}], batch = 1, opened_after = 0, builds_on = false

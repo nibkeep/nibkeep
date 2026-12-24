@@ -11,20 +11,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
-use nibkeep_model::storage::{AsOf, Infallibly, Layers, Origin, Scope, Statements};
+use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
 use nibkeep_model::{FieldName, Operation, Qualifiers, State, Statement, Value, fields};
 use nibkeep_store::{EncryptedDatabase, StateFile, StoreError};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
 
-const FIELDS: [&str; 5] = [
+const FIELDS: [&str; 6] = [
 	"org.nibkeep.name",
 	"org.example.x",
 	"org.example.y",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
+	"org.nibkeep.type",
 ];
+
+/// Types, one of whose names begins with another's.
+const TYPES: [&str; 3] = ["org.example.a", "org.example.ab", "org.example.b"];
 
 fn directory(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name)
@@ -72,6 +76,7 @@ fn value_for(field: &str, n: u16) -> Value {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
 		"org.example.y" => Value::Text(format!("value {n}")),
+		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
 }
@@ -171,6 +176,15 @@ where
 			read(one.storage().of_entity(entity)),
 			other.storage().of_entity(entity).infallible()
 		);
+		for field in ["org.nibkeep.merged-into", "org.example.x"] {
+			let field = field.parse().expect("a field name");
+			let referring = other.storage().referring_in(entity, &field).infallible();
+			prop_assert_eq!(
+				read(one.storage().is_referred_to_in(entity, &field)),
+				!referring.is_empty()
+			);
+			prop_assert_eq!(read(one.storage().referring_in(entity, &field)), referring);
+		}
 		same_fields(one, other, entity)?;
 	}
 	prop_assert_eq!(
@@ -183,8 +197,72 @@ where
 			read(one.storage().current_in_field(&field)),
 			other.storage().current_in_field(&field).infallible()
 		);
+		prop_assert_eq!(
+			read(one.storage().in_field(&field)),
+			other.storage().in_field(&field).infallible()
+		);
 	}
-	// Ranges of entities, of some fields and of all, and the parts read from them.
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			read(one.storage().typed(&name)),
+			other.storage().typed(&name).infallible()
+		);
+	}
+	same_ranges(one, other)?;
+	for n in 0..10 {
+		let id = statement_id(n);
+		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
+		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
+		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
+		prop_assert_eq!(
+			read(one.storage().replaced(id)),
+			other.storage().replaced(id).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().replaced_by(id)),
+			other.storage().replaced_by(id).infallible()
+		);
+	}
+	Ok(())
+}
+
+/// Checks that a storage, read an entity at a time, tells of each statement what another tells
+/// of it by itself.
+fn same_entities<A, B>(one: &A, other: &B) -> Result<(), TestCaseError>
+where
+	A: Statements,
+	A::Error: Debug,
+	B: Statements<Error = Infallible>,
+{
+	for entity in (0..4).map(entity) {
+		let mut ids = Vec::new();
+		for held in read(one.whole(entity)) {
+			let id = held.recorded.statement.id;
+			ids.push(id);
+			prop_assert_eq!(held.superseded, other.superseded_at(id).infallible());
+			prop_assert_eq!(held.asserted_again, other.asserted_again(id).infallible());
+			prop_assert_eq!(Some(held.recorded), other.get(id).infallible());
+			prop_assert_eq!(held.is_secret, read(one.is_secret(id)));
+		}
+		let mut all: Vec<StatementId> = Vec::new();
+		for (_, of_field) in other.of_entity(entity).infallible() {
+			all.extend(of_field);
+		}
+		all.sort();
+		prop_assert_eq!(ids, all);
+	}
+	Ok(())
+}
+
+/// Checks that two states answer alike about ranges of entities, of some fields and of all, and
+/// that the parts read from them are the same.
+fn same_ranges<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements,
+	A::Error: Debug,
+	B: Statements<Error = Infallible>,
+{
 	let all: Vec<FieldName> = FIELDS
 		.iter()
 		.map(|field| field.parse().expect("a field name"))
@@ -215,16 +293,6 @@ where
 				other_part.statements().infallible()
 			);
 		}
-	}
-	for n in 0..10 {
-		let id = statement_id(n);
-		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
-		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
-		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
-		prop_assert_eq!(
-			read(one.storage().replaced(id)),
-			other.storage().replaced(id).infallible()
-		);
 	}
 	Ok(())
 }
@@ -257,6 +325,13 @@ where
 		prop_assert_eq!(
 			read(one.storage().has_history(entity, &field)),
 			other.storage().has_history(entity, &field).infallible()
+		);
+		prop_assert_eq!(
+			read(one.storage().removed_of_field(entity, &field)),
+			other
+				.storage()
+				.removed_of_field(entity, &field)
+				.infallible()
 		);
 	}
 	Ok(())
@@ -411,6 +486,9 @@ proptest! {
 				.infallible();
 		}
 		same_answers(&on_disk, &in_memory)?;
+		same_entities(on_disk.storage(), in_memory.storage())?;
+		same_answers(&State::in_storage(Kept::of_current(on_disk.storage())), &in_memory)?;
+		same_answers(&State::in_storage(Kept::of_all(on_disk.storage())), &in_memory)?;
 		// Retractions are noted as they were written, of secret statements too.
 		let mut written = State::new();
 		for (operation, origin) in &operations {
@@ -449,6 +527,10 @@ proptest! {
 				&State::in_storage(AsOf::new(on_disk.storage(), millis)),
 				&State::in_storage(AsOf::new(in_memory.storage(), millis)),
 			)?;
+			same_entities(
+				&AsOf::new(on_disk.storage(), millis),
+				&AsOf::new(in_memory.storage(), millis),
+			)?;
 		}
 
 		// The secrets never reach the file.
@@ -460,6 +542,7 @@ proptest! {
 		let reopened = State::in_storage(open(&path, &key).expect("opens again"));
 		same_answers(&reopened, &ordinary)?;
 		same_unseen_removals(&reopened, &ordinary, builds_on)?;
+		same_entities(reopened.storage(), ordinary.storage())?;
 		for n in 0..13 {
 			prop_assert_eq!(
 				read(reopened.storage().asserted_again(statement_id(n))),

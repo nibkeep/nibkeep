@@ -20,6 +20,7 @@ use nibkeep_generate::PASSPHRASE;
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
 use nibkeep_model::{FieldDef, Multiplicity, Value};
 use nibkeep_node::{Drive, Library, Unlocker, declare_drive};
+use nibkeep_std::{FOLDER, IN_FOLDER, PARENT_FOLDER};
 use nibkeep_time::Day;
 
 const DRAFT: &str = "draft";
@@ -240,7 +241,11 @@ fn value_text(value: &Value) -> String {
 		Value::Boolean(boolean) => boolean.to_string(),
 		Value::Date(date) => format!("date {date}"),
 		Value::Reference(entity) => format!("-> {entity}"),
-		Value::Blob(hash) => format!("blob {hash}"),
+		Value::Blob { hash, length: None } => format!("blob {hash}"),
+		Value::Blob {
+			hash,
+			length: Some(length),
+		} => format!("blob {hash} of {length} bytes"),
 		Value::Decimal(decimal) => format!("decimal {decimal}"),
 		Value::Quantity(quantity) => format!("quantity {quantity}"),
 		Value::Name(name) => {
@@ -250,6 +255,7 @@ fn value_text(value: &Value) -> String {
 				.collect();
 			format!("name {{{}}}", parts.join(", "))
 		}
+		Value::Bytes(bytes) => format!("bytes {bytes:02x?}"),
 		other @ Value::Unknown(_) => format!("unknown {other:?}"),
 	}
 }
@@ -484,6 +490,60 @@ fn fixtures_read_as_described_and_the_draft_is_what_the_code_writes() {
 			difference(&expected, &described)
 		);
 	}
+}
+
+/// A library that a release from before files had homes wrote: what is put in folders there
+/// by the earlier shape gets one home, in a space that learns of the newer types first.
+#[test]
+fn what_an_earlier_release_put_in_folders_gets_one_home() {
+	let released = nibkeep_testkit::fixtures_directory()
+		.join("libraries")
+		.join("v1")
+		.join(LIBRARY);
+	let copied = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "v1, homes");
+	copy(&released, &copied);
+	by_path(&copied);
+	let mut library =
+		Library::open(&copied, &Unlocker::Passphrase(PASSPHRASE)).expect("opens the library");
+	let mut rng = nibkeep_testkit::TestRng::new("v1, homes");
+	let space = library.personal_space();
+	let folder_type = |library: &Library| {
+		library
+			.types(space)
+			.expect("reads")
+			.get(&FOLDER)
+			.expect("folders")
+			.clone()
+	};
+	assert!(folder_type(&library).field(&PARENT_FOLDER).is_none());
+	library.set_migrations(Vec::new());
+	let mut folder = |library: &mut Library, folders: &[EntityId]| {
+		let folders = folders
+			.iter()
+			.map(|folder| (IN_FOLDER, Value::Reference(*folder)))
+			.collect();
+		library
+			.create_entity(space, &[FOLDER], folders, at(1000), &mut rng)
+			.expect("makes a folder")
+	};
+	let house = folder(&mut library, &[]);
+	let garden = folder(&mut library, &[house]);
+
+	library.set_migrations(nibkeep_std::migrations());
+	library
+		.migrate(space, at(1001), &mut rng)
+		.expect("migrates");
+	let home = folder_type(&library);
+	let home = home.field(&PARENT_FOLDER).expect("the space learned of it");
+	assert_eq!(home.multiplicity(), Multiplicity::LastWriterWins);
+	let garden = library
+		.entity(space, garden, today())
+		.expect("reads")
+		.expect("the garden");
+	assert_eq!(garden.values(&IN_FOLDER).len(), 0);
+	let homes = garden.values(&PARENT_FOLDER);
+	assert_eq!(homes.len(), 1);
+	assert_eq!(homes[0].value, Value::Reference(house));
 }
 
 /// Where two descriptions part: the first line that differs, with the lines after it.
