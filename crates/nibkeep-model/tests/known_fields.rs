@@ -42,6 +42,10 @@ fn defined(source: &str) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(
+	any(target_os = "android", target_os = "ios"),
+	ignore = "reads the sources, which a phone does not have"
+)]
 fn every_field_of_nibkeep_own_is_known() {
 	let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 	let mut files = Vec::new();
