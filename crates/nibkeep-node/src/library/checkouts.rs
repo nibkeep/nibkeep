@@ -14,8 +14,8 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Operation, Value, fields};
 use nibkeep_std::{
-	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, IN_TREE, MEDIA_TYPE, MODIFIED, PATH,
-	SECRET_FILE, SIZE,
+	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, MEDIA_TYPE, MODIFIED, PATH, SECRET_FILE,
+	SIZE,
 };
 
 use super::entities::NewValue;
@@ -209,7 +209,7 @@ impl Library {
 	) -> Result<CheckedOut, NodeError> {
 		// Before a copy is written that could not be recorded.
 		self.check_not_revoked(space)?;
-		let (file, name, content) = self.content_of(space, file)?;
+		let (file, name, content) = self.content_to_view(space, file)?;
 		let path = place_for(place, name.as_deref())?;
 		let mut replaced = None;
 		if let Some(record) = self.record_at(space, &path)? {
@@ -372,8 +372,8 @@ impl Library {
 			.any(|original| original.is_file()))
 	}
 
-	/// The file of a space to view, as the entity it is now, its name, and its current
-	/// content: any file but a secret one, a folder's too.
+	/// The file of a space to view or check out, as the entity it is now, its name, and its
+	/// current content: any file but a secret one.
 	fn content_to_view(
 		&self,
 		space: SpaceId,
@@ -751,24 +751,6 @@ impl Library {
 			}
 		}
 		Ok(false)
-	}
-
-	/// The file of a space to check out, as the entity it is now, its name, and its current
-	/// content.
-	fn content_of(
-		&self,
-		space: SpaceId,
-		file: EntityId,
-	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
-		let found = self.content_to_view(space, file)?;
-		// A folder's own commands write the copies of its files (technical design: places by commits).
-		let state = self.space(space)?.stored.log().state();
-		if !state.current(found.0, &IN_TREE)?.is_empty() {
-			return Err(NodeError::FolderFile(
-				found.1.unwrap_or_else(|| found.0.to_string()),
-			));
-		}
-		Ok(found)
 	}
 
 	/// The current content of a file of a space: of competing values, the one in the

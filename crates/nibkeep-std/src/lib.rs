@@ -15,11 +15,10 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_model::migration::{self, Migrating, Migration, Turned, Write};
+use nibkeep_base::EntityId;
+use nibkeep_model::migration::{Migrating, Migration, Write};
 use nibkeep_model::{
-	FieldDef, FieldName, MigrationName, Name, Statement, Tag, TypeDef, TypeName, Value, ValueKind,
-	fields,
+	FieldDef, FieldName, MigrationName, Statement, Tag, TypeDef, TypeName, Value, ValueKind, fields,
 };
 
 /// A book: a work, whatever its editions and translations.
@@ -484,18 +483,7 @@ pub const SECRET_CONTENT: FieldName = FieldName::from_static("std.secret-content
 /// The records that a secret file is attached to, which they show it among.
 pub const ATTACHED_TO: FieldName = FieldName::from_static("std.attached-to");
 
-/// A tree: a folder whose files NibKeep tracks by their paths in it, with every version, as
-/// Git tracks a working tree ([technical design: trees]). It is named after its folder, and has a
-/// root on each device that holds a copy of it. Its files are files whose tree it is, and
-/// its links are symbolic links.
-///
-/// [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
-pub const TREE: TypeName = TypeName::from_static("std.tree");
-
-/// Where a tree's folder is on a device: the tree, the device, and the folder's full path.
-pub const TREE_ROOT: TypeName = TypeName::from_static("std.tree-root");
-
-/// A symbolic link in a tree, with its target as text, which NibKeep never follows.
+/// A symbolic link in a folder, with its target as text, which NibKeep never follows.
 pub const SYMBOLIC_LINK: TypeName = TypeName::from_static("std.symbolic-link");
 
 /// A place: where a device keeps a folder of a space, or the whole space, on its disk
@@ -519,29 +507,18 @@ pub const PLACE_LIVE: &str = "live";
 /// The mode of a place that records what a person commits, and takes in what they pull.
 pub const PLACE_COMMITS: &str = "commits";
 
-/// A revision: one commit to a tree, with its message and how many parts it has. Its first
-/// part makes it, and each further part records one entity, which names it as the commit
-/// that recorded it ([technical design: one entity per change]).
+/// A revision: one commit of a folder, with its message, how many parts it has and the state
+/// it names. The change that makes it comes first, and each of its parts, the changes that its
+/// author made next, records one entity ([technical design: one entity per change]).
 ///
 /// [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 pub const REVISION: TypeName = TypeName::from_static("std.revision");
 
-/// The tree of a root.
-pub const ROOT_OF: FieldName = FieldName::from_static("std.root-of");
-
-/// The device that a place, or a tree's root, is on.
+/// The device that a place is on.
 pub const ON_DEVICE: FieldName = FieldName::from_static("std.on-device");
 
-/// The tree that a file, a symbolic link or a revision is in.
-pub const IN_TREE: FieldName = FieldName::from_static("std.in-tree");
-
-/// The path of a file or a symbolic link in its tree: relative to the tree's folder, with
-/// `/` between folders, in Unicode's composed form (NFC). A code, whatever the language of
-/// its folders' names. A move sets it, and history keeps the old one.
-pub const TREE_PATH: FieldName = FieldName::from_static("std.tree-path");
-
-/// Whether a file of a tree is executable, as a script is: true if it is, and false once a
-/// commit took its bit away; a new file that is not leaves it out.
+/// Whether a file is executable, as a script is: true if it is, and false once a commit took
+/// its bit away; a new file that is not leaves it out.
 pub const EXECUTABLE: FieldName = FieldName::from_static("std.executable");
 
 /// What a symbolic link points to, as it was written: a code.
@@ -562,20 +539,14 @@ pub const BUILDS_ON: FieldName = FieldName::from_static("std.builds-on");
 /// strings.
 pub const UP_TO: FieldName = FieldName::from_static("std.up-to");
 
-/// How many parts a revision's commit has: its first, which makes the revision, and one for
-/// each entity it records.
+/// How many parts a revision's commit has: one for each entity it records.
 pub const PARTS: FieldName = FieldName::from_static("std.parts");
 
-/// The revision of the commit that last recorded a tree, or one of its files, links or Git
-/// repositories, which each part of a commit states of the entity it records. History keeps
-/// the earlier ones, which count a commit's parts.
-pub const COMMITTED_IN: FieldName = FieldName::from_static("std.committed-in");
-
-/// A Git repository in a tree: a folder of the tree that holds one, recorded by its remotes,
+/// A Git repository in a folder: a folder on the disk that holds one, recorded by its remotes,
 /// its branch, and its commit only if the person pinned it, as a reference that writing the
-/// tree clones, never file by file ([technical design: trees]).
+/// folder clones, never file by file ([technical design: files and folders]).
 ///
-/// [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+/// [technical design: files and folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-files-and-folders
 pub const GIT_REPOSITORY: TypeName = TypeName::from_static("std.git-repository");
 
 /// A remote of a Git repository, one value for each, as its name, a space, and its address,
@@ -594,7 +565,7 @@ pub const GIT_UPSTREAM: FieldName = FieldName::from_static("std.git-upstream");
 /// only while the first is the branch recorded. A code.
 pub const GIT_UPSTREAM_BRANCH: FieldName = FieldName::from_static("std.git-upstream-branch");
 
-/// The commit that a Git repository is pinned at, in full, which commits of the tree then
+/// The commit that a Git repository is pinned at, in full, which commits of its folder then
 /// keep as Git says it is: only present if the person pinned it. A code.
 pub const GIT_COMMIT: FieldName = FieldName::from_static("std.git-commit");
 
@@ -627,108 +598,17 @@ pub const GRANTED_SPACE: FieldName = FieldName::from_static("std.granted-space")
 /// `std.one-home` gives what was in folders by [`IN_FOLDER`] one home, by [`PARENT_FOLDER`],
 /// and shows it in the other folders by [`ALSO_IN`] ([files and folders]).
 ///
-/// `std.trees-to-folders` puts what is in a tree, by [`IN_TREE`] and [`TREE_PATH`], in folders,
-/// once a person turned the tree into a folder ([files and folders]).
-///
 /// [files and folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
 /// [technical design: migrations]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#57-migrations
 #[must_use]
 pub fn migrations() -> Vec<Migration> {
-	let kept_in_folders = vec![FOLDER, FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY];
-	vec![
-		Migration {
-			name: MigrationName::from_static("std.one-home"),
-			of_types: kept_in_folders.clone(),
-			replaces: vec![IN_FOLDER],
-			reads: vec![PARENT_FOLDER, ALSO_IN],
-			waits_for: None,
-			run: one_home,
-		},
-		Migration {
-			name: TREES_TO_FOLDERS,
-			of_types: kept_in_folders,
-			replaces: vec![TREE_PATH, COMMITTED_IN, IN_TREE],
-			reads: vec![fields::NAME],
-			waits_for: Some(Turned {
-				named_by: IN_TREE,
-				from: TREE,
-				into: FOLDER,
-			}),
-			run: tree_to_folder,
-		},
-	]
-}
-
-/// The migration that puts what is in a tree in folders, once a person turned the tree into
-/// one.
-pub const TREES_TO_FOLDERS: MigrationName = MigrationName::from_static("std.trees-to-folders");
-
-/// The home and the name of what was in a tree, from its path there, and the folders on the
-/// way, which the migration makes for the tree.
-fn tree_to_folder(migrating: &Migrating<'_>) -> Vec<Write> {
-	let (Some(tree), Some((statement, path))) = (
-		migrating.turned(),
-		(migrating.of_field(&TREE_PATH).last())
-			.and_then(|statement| Some((statement.id, statement.value.as_text()?))),
-	) else {
-		return Vec::new();
-	};
-	let space = migrating.space();
-	let (folders, name) = split_tree_path(path);
-	let name_of = |name: &str| Value::Name(Name::new(name));
-	let mut home = tree;
-	let mut writes = Vec::new();
-	for folder in folders {
-		let (_, name) = folder.rsplit_once('/').unwrap_or(("", folder));
-		for (field, value) in [
-			(fields::TYPE, Value::Text(FOLDER.as_str().to_owned())),
-			(fields::NAME, name_of(name)),
-			(PARENT_FOLDER, Value::Reference(home)),
-		] {
-			writes.push(Write::of_label(tree, folder, field, value));
-		}
-		home = folder_of_tree_path(space, tree, folder);
-	}
-	writes.push(Write::new(
-		PARENT_FOLDER,
-		Value::Reference(home),
-		[statement],
-	));
-	// Its name was that of its path already, but where another program said otherwise.
-	let named = (migrating.kept(&fields::NAME).last())
-		.is_some_and(|named| named.value.as_name_text() == Some(name));
-	if !named {
-		writes.push(Write::new(fields::NAME, name_of(name), [statement]));
-	}
-	writes
-}
-
-/// How many folders a path in a tree may name, and what is there still be put in them: with
-/// the tree's own folder, as many as something may be in and have a path ([files and
-/// folders]).
-///
-/// [files and folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
-const DEEPEST_IN_TREE: usize = 255;
-
-/// The folders that a path in a tree names, by their paths in it, the outermost first, and the
-/// name it gives to what is there. A path that no folder can hold, as only a faulty or hostile
-/// replica writes, names none, so that its last name alone counts.
-#[must_use]
-pub fn split_tree_path(path: &str) -> (Vec<&str>, &str) {
-	let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-	let is_name = |name: &str| !matches!(name, "" | "." | "..") && !name.contains('\0');
-	let folders: Vec<&str> = path.match_indices('/').map(|(at, _)| &path[..at]).collect();
-	if folders.len() > DEEPEST_IN_TREE || !path.split('/').all(is_name) {
-		return (Vec::new(), name);
-	}
-	(folders, name)
-}
-
-/// The folder that the migration of trees makes in `space` for the folder at `path` of `tree`,
-/// so that every device makes the same one.
-#[must_use]
-pub fn folder_of_tree_path(space: SpaceId, tree: EntityId, path: &str) -> EntityId {
-	migration::entity_id(space, &TREES_TO_FOLDERS, tree, path)
+	vec![Migration {
+		name: MigrationName::from_static("std.one-home"),
+		of_types: vec![FOLDER, FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY],
+		replaces: vec![IN_FOLDER],
+		reads: vec![PARENT_FOLDER, ALSO_IN],
+		run: one_home,
+	}]
 }
 
 /// The home of what was in folders: the one it has already, or else the folder it was put in
@@ -773,12 +653,12 @@ fn also_in() -> FieldDef {
 
 /// The standard types, as a space installs them.
 #[must_use]
-pub fn types() -> [TypeDef; 34] {
+pub fn types() -> [TypeDef; 32] {
 	TYPES.clone()
 }
 
 /// The standard types, built once.
-static TYPES: LazyLock<[TypeDef; 34]> = LazyLock::new(build);
+static TYPES: LazyLock<[TypeDef; 32]> = LazyLock::new(build);
 
 /// The fields that the standard types make secret, found once.
 static SECRET: LazyLock<Vec<FieldName>> = LazyLock::new(|| {
@@ -826,12 +706,11 @@ fn file_types() -> [TypeDef; 7] {
 	let integer = || FieldDef::new(ValueKind::Integer);
 	let date = || FieldDef::new(ValueKind::Date);
 	[
-		// Versions 2 and 3 added a tree's files' fields (the technical design's sections on
-		// trees and one entity per change), version 4 the folders it is in, as an importer
-		// puts files in albums' folders, version 5 the files it is a copy or an edit of,
-		// version 6 the editions it is the cover of, version 7 the part of its original that a
-		// crop shows, and version 8 its home and the folders that also show it, in place of
-		// the folders it is in and of its tree.
+		// Version 2 added whether it is executable, version 4 the folders it is in, as an
+		// importer puts files in albums' folders, version 5 the files it is a copy or an edit
+		// of, version 6 the editions it is the cover of, version 7 the part of its original
+		// that a crop shows, and version 8 its home and the folders that also show it, in
+		// place of the folders it is in.
 		TypeDef::new(FILE, 8)
 			.with_field(fields::NAME, name())
 			.with_field(CONTENT, FieldDef::new(ValueKind::Blob))
@@ -944,7 +823,7 @@ fn accounts() -> [TypeDef; 3] {
 }
 
 /// Builds the standard types.
-fn build() -> [TypeDef; 34] {
+fn build() -> [TypeDef; 32] {
 	let name = || FieldDef::new(ValueKind::Name);
 	let links = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference)
@@ -1113,26 +992,17 @@ fn works() -> [TypeDef; 8] {
 	]
 }
 
-/// The types of places, commits and trees, beside the fields of a tree's files that files have
-/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees)).
-fn tree_types() -> [TypeDef; 6] {
+/// The types of places and commits, and of what folders hold beside files
+/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-files-and-folders)).
+fn place_types() -> [TypeDef; 4] {
 	let link = |reverse: &'static str| {
 		FieldDef::new(ValueKind::Reference).with_reverse(FieldName::from_static(reverse))
 	};
 	let code = || FieldDef::new(ValueKind::Text).code();
 	let integer = || FieldDef::new(ValueKind::Integer);
-	// Version 2 of each type that a commit records added the commit that last recorded it
-	// (technical design: one entity per change). Version 3 of a Git repository added the
-	// name of the branch that its branch follows. Version 3 of a symbolic link and version 4
-	// of a Git repository have a home, in place of a tree and a path in it.
+	// Version 3 of a Git repository added the name of the branch that its branch follows.
+	// Version 3 of a symbolic link and version 4 of a Git repository have a home.
 	[
-		TypeDef::new(TREE, 2)
-			.with_field(fields::NAME, FieldDef::new(ValueKind::Name))
-			.with_field(COMMITTED_IN, link("std.recorded")),
-		TypeDef::new(TREE_ROOT, 1)
-			.with_field(ROOT_OF, link("std.roots"))
-			.with_field(ON_DEVICE, link("std.roots-here"))
-			.with_field(PATH, code()),
 		TypeDef::new(FOLDER_PLACE, 1)
 			.with_field(PLACE_OF, link("std.places"))
 			.with_field(ON_DEVICE, link("std.roots-here"))
@@ -1158,7 +1028,6 @@ fn tree_types() -> [TypeDef; 6] {
 			.with_field(REVISION_OF, link("std.revisions"))
 			.with_field(BUILDS_ON, FieldDef::new(ValueKind::Bytes).many())
 			.with_field(UP_TO, FieldDef::new(ValueKind::Bytes).many())
-			.with_field(IN_TREE, link("std.tree-contents"))
 			.with_field(MESSAGE, FieldDef::new(ValueKind::Text))
 			.with_field(PARTS, integer()),
 	]
@@ -1174,9 +1043,8 @@ fn secret_file_type() -> TypeDef {
 			.with_reverse(FieldName::from_static(reverse))
 	};
 	let integer = || FieldDef::new(ValueKind::Integer);
-	// Version 2 added a tree's files' fields, for the secret files of trees (the technical
-	// design's section on secrets in trees), and version 3 its home and the folders that also
-	// show it, in place of the folders it is in and of its tree.
+	// Version 2 added whether it is executable, and version 3 its home and the folders that
+	// also show it, in place of the folders it is in.
 	TypeDef::new(SECRET_FILE, 3)
 		.with_field(fields::NAME, name())
 		.with_field(SECRET_CONTENT, FieldDef::new(ValueKind::Blob).secret())
@@ -1199,9 +1067,9 @@ fn imported_type() -> TypeDef {
 		.with_field(IMPORTED_ORDER, code())
 }
 
-/// The types of trees, then of plugins.
+/// The types of places and commits, then of plugins.
 fn folders_and_plugins() -> impl Iterator<Item = TypeDef> {
-	tree_types().into_iter().chain(plugin_types())
+	place_types().into_iter().chain(plugin_types())
 }
 
 /// The types of plugins: a person's approval of one.
@@ -1226,7 +1094,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 187] = [
+const LABELS: [(&str, &str); 181] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1381,8 +1249,6 @@ const LABELS: [(&str, &str); 187] = [
 	("std.description", "Description"),
 	("std.secret-content", "Content"),
 	("std.attached-to", "Attached to"),
-	("std.tree", "Tree"),
-	("std.tree-root", "Tree's folder"),
 	("std.symbolic-link", "Symbolic link"),
 	("std.folder-place", "Place"),
 	("std.place-of", "Place of"),
@@ -1391,15 +1257,11 @@ const LABELS: [(&str, &str); 187] = [
 	("std.revision-of", "Revision of"),
 	("std.builds-on", "Builds on"),
 	("std.up-to", "Up to"),
-	("std.root-of", "Folder of"),
 	("std.on-device", "On device"),
-	("std.in-tree", "In tree"),
-	("std.tree-path", "Path in tree"),
 	("std.executable", "Executable"),
 	("std.link-target", "Link target"),
 	("std.message", "Message"),
 	("std.parts", "Parts"),
-	("std.committed-in", "Committed in"),
 	("std.git-repository", "Git repository"),
 	("std.git-remote", "Remote"),
 	("std.git-branch", "Branch"),

@@ -97,7 +97,7 @@ pub(crate) fn fits_this_system(name: &str) -> bool {
 
 /// The path in a place of what is at `relative` in it, if its names are Unicode: in composed
 /// form, with `/` between folders. `Err` says why it cannot be.
-pub(crate) fn tree_path_of(relative: &Path) -> Result<String, &'static str> {
+pub(crate) fn relative_path(relative: &Path) -> Result<String, &'static str> {
 	let mut names = Vec::new();
 	for component in relative.components() {
 		let Component::Normal(name) = component else {
@@ -166,21 +166,21 @@ mod tests {
 	#[test]
 	fn a_path_on_disk_becomes_a_tree_path_in_composed_form() {
 		assert_eq!(
-			tree_path_of(Path::new("docs/cafe\u{301}.md")),
+			relative_path(Path::new("docs/cafe\u{301}.md")),
 			Ok("docs/caf\u{e9}.md".to_owned())
 		);
-		assert!(tree_path_of(Path::new("../a")).is_err());
-		assert!(tree_path_of(Path::new("")).is_err());
-		assert!(tree_path_of(Path::new("x/.git/config")).is_err());
+		assert!(relative_path(Path::new("../a")).is_err());
+		assert!(relative_path(Path::new("")).is_err());
+		assert!(relative_path(Path::new("x/.git/config")).is_err());
 		#[cfg(unix)]
 		{
 			use std::os::unix::ffi::OsStrExt;
 			let not_unicode = std::ffi::OsStr::from_bytes(b"a\xff.txt");
 			assert_eq!(
-				tree_path_of(Path::new(not_unicode)),
+				relative_path(Path::new(not_unicode)),
 				Err("its name is not Unicode")
 			);
-			assert!(tree_path_of(Path::new("a\\b.txt")).is_err());
+			assert!(relative_path(Path::new("a\\b.txt")).is_err());
 		}
 	}
 

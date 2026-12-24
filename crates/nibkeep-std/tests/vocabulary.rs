@@ -359,21 +359,6 @@ fn folders_hold_entities_and_other_folders() {
 }
 
 #[test]
-fn a_path_in_a_tree_names_the_folders_that_something_can_be_in() {
-	let split = nibkeep_std::split_tree_path;
-	assert_eq!(split("a.md"), (vec![], "a.md"));
-	assert_eq!(split("a/b/c.md"), (vec!["a", "a/b"], "c.md"));
-	// A path that no folder can hold names none.
-	for path in ["/a.md", "a//a.md", "../a.md", "a/./a.md", "a\0/a.md"] {
-		assert_eq!(split(path), (vec![], "a.md"), "{path:?}");
-	}
-	assert_eq!(split(".."), (vec![], ".."));
-	let deep = |folders: usize| format!("{}a.md", "a/".repeat(folders));
-	assert_eq!(split(&deep(255)).0.len(), 255);
-	assert_eq!(split(&deep(256)), (vec![], "a.md"));
-}
-
-#[test]
 fn files_and_links_have_versions_and_commits_have_messages() {
 	let types = nibkeep_std::types();
 	let of = |name| {
@@ -382,7 +367,6 @@ fn files_and_links_have_versions_and_commits_have_messages() {
 			.find(|definition| *definition.name() == name)
 			.expect("defined")
 	};
-	assert!(of(nibkeep_std::TREE).field(&fields::NAME).is_some());
 	let file = of(nibkeep_std::FILE);
 	let link = of(nibkeep_std::SYMBOLIC_LINK);
 	assert_eq!(
@@ -395,20 +379,21 @@ fn files_and_links_have_versions_and_commits_have_messages() {
 			.is_some_and(nibkeep_model::FieldDef::is_code)
 	);
 	assert!(link.field(&nibkeep_std::CONTENT).is_none());
-	// A root says where the tree's folder is on a device.
-	let root = of(nibkeep_std::TREE_ROOT);
+	// A place says where a device keeps a folder.
+	let place = of(nibkeep_std::FOLDER_PLACE);
 	for (field, reverse) in [
-		(nibkeep_std::ROOT_OF, "std.roots"),
+		(nibkeep_std::PLACE_OF, "std.places"),
 		(nibkeep_std::ON_DEVICE, "std.roots-here"),
 	] {
-		let link = root.field(&field).expect("a link");
+		let link = place.field(&field).expect("a link");
 		assert_eq!(link.reverse().map(FieldName::as_str), Some(reverse));
 	}
 	assert!(
-		root.field(&nibkeep_std::PATH)
+		place
+			.field(&nibkeep_std::PATH)
 			.is_some_and(nibkeep_model::FieldDef::is_code)
 	);
-	// A revision's message is text, which a search finds; nothing of a tree is secret.
+	// A revision's message is text, which a search finds; nothing of these is secret.
 	let revision = of(nibkeep_std::REVISION);
 	let message = revision.field(&nibkeep_std::MESSAGE).expect("a message");
 	assert_eq!(message.kind(), ValueKind::Text);
@@ -419,12 +404,8 @@ fn files_and_links_have_versions_and_commits_have_messages() {
 			.map(nibkeep_model::FieldDef::kind),
 		Some(ValueKind::Integer)
 	);
-	for tree_type in [
-		nibkeep_std::TREE,
-		nibkeep_std::TREE_ROOT,
-		nibkeep_std::REVISION,
-	] {
-		assert!(of(tree_type).fields().all(|(_, field)| !field.is_secret()));
+	for name in [nibkeep_std::FOLDER_PLACE, nibkeep_std::REVISION] {
+		assert!(of(name).fields().all(|(_, field)| !field.is_secret()));
 	}
 }
 

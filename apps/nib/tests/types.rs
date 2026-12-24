@@ -101,15 +101,13 @@ std.photo                     8 fields   Photo
 std.play                      8 fields   Play
 std.plugin-approval           7 fields   Plugin approval
 std.portrayal                 4 fields   Portrayal
-std.revision                  6 fields   Revision
+std.revision                  5 fields   Revision
 std.season                    7 fields   Season
 std.secret-file               8 fields   Secret file
 std.series                    16 fields  Series
 std.source                    2 fields   Source
 std.symbolic-link             4 fields   Symbolic link
 std.thumbnail                 7 fields   Thumbnail
-std.tree                      2 fields   Tree
-std.tree-root                 3 fields   Tree's folder
 std.video                     9 fields   Video
 std.wifi-network              6 fields   Wi-Fi network
 "
@@ -146,7 +144,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(47));
+	assert_eq!(listed.as_array().map(Vec::len), Some(45));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");
@@ -366,58 +364,6 @@ fn nothing_is_left_to_migrate_while_no_standard_type_changed_its_shape() {
 	);
 	assert_eq!(
 		test.json(&["migrate", "--yes"]),
-		serde_json::json!({ "moved": true, "migrations": [], "trees": 0 })
+		serde_json::json!({ "moved": true, "migrations": [] })
 	);
-}
-
-#[test]
-fn trees_become_folders_once_the_person_says_so() {
-	let mut test = library("types, trees");
-	let new = |test: &mut Test, values: &[&str]| {
-		let made = test.json(&[&["new"], values].concat());
-		made["id"].as_str().expect("an ID").to_owned()
-	};
-	// As NibKeep 0.4.0 recorded them.
-	let folder = new(&mut test, &["std.tree", "name=Site"]);
-	let in_folder = format!("std.in-tree={folder}");
-	for (name, path) in [("start.md", "pages/start.md"), ("readme.md", "readme.md")] {
-		let (name, path) = (format!("name={name}"), format!("std.tree-path={path}"));
-		new(&mut test, &["std.file", &name, &in_folder, &path]);
-	}
-	assert_eq!(
-		test.nib(&["migrate"]).expect("shows"),
-		"1 tree is in the earlier shape of folders: nib migrate --trees shows them.\n"
-	);
-	// Nothing moves them by itself.
-	assert_eq!(
-		test.json(&["migrate", "--yes"]),
-		json!({ "moved": true, "migrations": [], "trees": 1 })
-	);
-	assert_eq!(
-		test.nib(&["migrate", "--trees"]).expect("shows"),
-		"\
-Site is a tree, with 2 files.
-nib migrate --trees --yes turns them into folders. Do it once every device that holds this space \
-		 has a version of NibKeep that knows folders: an older one no longer finds them. Files, \
-		 versions, commits and edits not committed stay as they are.
-"
-	);
-	let shown = json!({
-		"id": folder, "name": "Site", "files": 2, "folder": null, "deleted": false,
-	});
-	assert_eq!(
-		test.json(&["migrate", "--trees"]),
-		json!({ "turned": false, "trees": [shown] })
-	);
-	assert_eq!(
-		test.nib(&["migrate", "--trees", "--yes"]).expect("turns"),
-		"Site is a folder now, with 2 files.\n"
-	);
-	assert_eq!(
-		test.nib(&["migrate", "--trees"]).expect("shows"),
-		"This space has no trees left: its folders are folders.\n"
-	);
-	let start = test.json(&["show", "start.md"]);
-	assert!(start.to_string().contains("std.parent-folder"), "{start}");
-	assert!(!start.to_string().contains("std.tree-path"), "{start}");
 }

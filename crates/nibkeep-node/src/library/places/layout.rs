@@ -1,7 +1,7 @@
 //! Where the folders that a place holds are on the disk, whatever the person did to them
 //! there: which stayed, which were moved or renamed, which are gone, and which are new
 //! ([technical design: places]). A folder that moved is told by the number that its file
-//! system knows it by, or by its files, which all turn up elsewhere under the same names. So a
+//! system knows it by, or by its files, which turn up elsewhere under the same names. So a
 //! renamed folder is one change, however much is in it.
 //!
 //! Three paths are told apart. The *held* path of something is the one that the space had for
@@ -11,7 +11,8 @@
 //!
 //! [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -56,6 +57,84 @@ pub(super) struct OnDisk<'a> {
 	pub(super) hashes: &'a Hashes,
 }
 
+/// Files on the disk of one name, each with its path, by size, and the links of that name.
+type Alike<'a> = BTreeMap<Option<u64>, Vec<(&'a str, &'a Found)>>;
+
+/// What a held folder that is gone from its place is looked for by, if its number does not
+/// tell: the files that it held.
+struct ByFiles<'a> {
+	entries: &'a BTreeMap<String, Entry>,
+	there: OnDisk<'a>,
+	/// The folders on the disk that the number of a held one tells.
+	of_others: &'a BTreeSet<&'a str>,
+	/// The files and links on the disk, each with its path, by name, then by a file's size;
+	/// listed once a folder is looked for.
+	alike: OnceCell<BTreeMap<&'a str, Alike<'a>>>,
+}
+
+impl<'a> ByFiles<'a> {
+	/// The folder of `new` that the held one at `path` is now: one that has every file that it
+	/// held, by the same names and with the same content. Where its file system gave it no
+	/// number, half of them do, if they are half of what is there too: some files are often
+	/// edited, added or deleted before the move is recorded. The one that has most of them
+	/// goes first, then one of the same name.
+	fn find(&self, (path, folder): (&str, &HeldFolder), new: &BTreeSet<String>) -> Option<String> {
+		let within = format!("{path}/");
+		let files: Vec<(&str, &Entry)> = (self.entries)
+			.range(within.clone()..)
+			.map_while(|(file, entry)| Some((file.strip_prefix(&within)?, entry)))
+			.collect();
+		if files.is_empty() {
+			return None;
+		}
+		// How many of the files each new folder has.
+		let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+		for (file, entry) in &files {
+			let size = matches!(entry.version, Version::File { .. }).then_some(entry.size);
+			for &(there, found) in self.alike(split(file).1, size) {
+				let folder = (there.strip_suffix(file)).and_then(|at| at.strip_suffix('/'));
+				if let Some(at) = folder
+					&& new.contains(at)
+					&& !self.of_others.contains(at)
+					&& holds_version(there, found, entry, self.there.hashes)
+				{
+					*kept.entry(at).or_default() += 1;
+				}
+			}
+		}
+		let name = split(path).1;
+		kept.into_iter()
+			.filter(|&(at, kept)| {
+				let half = || kept * 2 >= files.len() && kept * 2 >= self.files_in(at);
+				kept == files.len() || folder.number.is_none() && half()
+			})
+			.max_by_key(|&(at, kept)| (kept, split(at).1 == name, Reverse(at)))
+			.map(|(at, _)| at.to_owned())
+	}
+
+	/// The files on the disk with a name and a size, or the links with a name.
+	fn alike(&self, name: &str, size: Option<u64>) -> &[(&'a str, &'a Found)] {
+		let alike = self.alike.get_or_init(|| {
+			let mut alike: BTreeMap<&str, Alike<'_>> = BTreeMap::new();
+			for (path, found) in self.there.found {
+				let size = matches!(found.kind, FoundKind::File).then_some(found.size);
+				let named = alike.entry(split(path).1).or_default();
+				named.entry(size).or_default().push((path, found));
+			}
+			alike
+		});
+		(alike.get(name).and_then(|named| named.get(&size))).map_or(&[], Vec::as_slice)
+	}
+
+	/// How many files are in the folder at `at` on the disk, at any depth.
+	fn files_in(&self, at: &str) -> usize {
+		let within = format!("{at}/");
+		(self.there.found.range(within.clone()..))
+			.take_while(|(path, _)| path.starts_with(&within))
+			.count()
+	}
+}
+
 /// Where the folders that a place holds are on the disk.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Layout {
@@ -98,18 +177,25 @@ impl Layout {
 				Some((path, *at))
 			})
 			.collect();
-		let of_others: BTreeSet<&String> = numbered.values().copied().collect();
+		let of_others: BTreeSet<&str> = numbered.values().map(|at| at.as_str()).collect();
+		let by_files = ByFiles {
+			entries,
+			there,
+			of_others: &of_others,
+			alike: OnceCell::new(),
+		};
 		// Each folder comes after the one it is in, and so is looked for where that one is.
-		for path in held.keys().filter(|path| !path.is_empty()) {
+		for (path, folder) in held.iter().filter(|(path, _)| !path.is_empty()) {
 			let free = |at: &String| !layout.held_at.contains_key(at);
 			let (parent, name) = split(path);
 			let expected = layout.on_disk.get(parent).map(|at| joined(at, name));
 			let at = (numbered.get(path).map(|at| (*at).clone()))
 				.filter(free)
 				.or_else(|| {
-					expected.filter(|at| free(at) && !of_others.contains(at) && is_there(at))
+					expected
+						.filter(|at| free(at) && !of_others.contains(at.as_str()) && is_there(at))
 				})
-				.or_else(|| layout.with_files_of(path, entries, (&of_others, there)));
+				.or_else(|| by_files.find((path, folder), &layout.new));
 			if let Some(at) = at {
 				layout.new.remove(&at);
 				layout.held_at.insert(at.clone(), path.clone());
@@ -118,42 +204,6 @@ impl Layout {
 		}
 		layout.held = held;
 		layout
-	}
-
-	/// The new folder, none of `of_others`, that holds every file that the held folder at
-	/// `path` did, by the same names and with the same content, if there is one: first one of
-	/// the same name.
-	fn with_files_of(
-		&self,
-		path: &str,
-		entries: &BTreeMap<String, Entry>,
-		(of_others, there): (&BTreeSet<&String>, OnDisk<'_>),
-	) -> Option<String> {
-		let within = format!("{path}/");
-		let files: Vec<(&str, &Entry)> = entries
-			.range(within.clone()..)
-			.map_while(|(file, entry)| Some((file.strip_prefix(&within)?, entry)))
-			.collect();
-		if files.is_empty() {
-			return None;
-		}
-		let holds = |at: &str| {
-			files.iter().all(|(file, entry)| {
-				let file = joined(at, file);
-				there
-					.found
-					.get(&file)
-					.is_some_and(|found| holds_version(&file, found, entry, there.hashes))
-			})
-		};
-		let name = split(path).1;
-		let same_name = |at: &&String| split(at).1 == name;
-		let new = || self.new.iter().filter(|at| !of_others.contains(at));
-		new()
-			.filter(same_name)
-			.chain(new().filter(|at| !same_name(at)))
-			.find(|at| holds(at))
-			.cloned()
 	}
 
 	/// Takes the new folders where the space has one too as held, as another device made it

@@ -1721,7 +1721,7 @@ fn a_commit_whose_parts_have_not_come_is_listed_until_it_is_taken_as_it_is() {
 }
 
 #[test]
-fn a_root_counts_only_on_the_replica_that_recorded_it() {
+fn a_place_counts_only_on_the_replica_that_recorded_it() {
 	let mut rng = TestRng::new("place root elsewhere");
 	let (_, mut laptop) = library("place root elsewhere, laptop", &mut rng);
 	let desk_directory =
@@ -1739,7 +1739,7 @@ fn a_root_counts_only_on_the_replica_that_recorded_it() {
 	write(&home, "secret.txt", "keys");
 	desk.install_standard(
 		personal,
-		&[nibkeep_std::TREE, nibkeep_std::TREE_ROOT],
+		&[nibkeep_std::FOLDER, nibkeep_std::FOLDER_PLACE],
 		now() + 1_000,
 		&mut rng,
 	)
@@ -1747,7 +1747,7 @@ fn a_root_counts_only_on_the_replica_that_recorded_it() {
 	let folder = desk
 		.create_entity(
 			personal,
-			&[nibkeep_std::TREE],
+			&[nibkeep_std::FOLDER],
 			vec![],
 			now() + 2_000,
 			&mut rng,
@@ -1755,16 +1755,17 @@ fn a_root_counts_only_on_the_replica_that_recorded_it() {
 		.expect("makes a folder");
 	desk.create_entity(
 		personal,
-		&[nibkeep_std::TREE_ROOT],
+		&[nibkeep_std::FOLDER_PLACE],
 		vec![
-			(nibkeep_std::ROOT_OF, Value::Reference(folder)),
+			(nibkeep_std::PLACE_OF, Value::Reference(folder)),
 			(nibkeep_std::ON_DEVICE, Value::Reference(laptop_device)),
 			(nibkeep_std::PATH, Value::Text(home.display().to_string())),
+			(nibkeep_std::PLACE_MODE, Value::Text("commits".to_owned())),
 		],
 		now() + 3_000,
 		&mut rng,
 	)
-	.expect("records the root");
+	.expect("records the place");
 	let (first, second) = common::sync_in_memory(&mut desk, &mut laptop, now() + 4_000, (1, 2));
 	first.expect("the desk synced");
 	second.expect("the laptop synced");

@@ -21,8 +21,8 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, State, Value, fields};
 use nibkeep_std::{
-	CONTENT, FILE, HEIGHT, IN_TREE, MADE_WITH, MEDIA_TYPE, PICTURE_HASH, TAKEN, THUMBNAIL,
-	THUMBNAIL_OF, WIDTH,
+	CONTENT, FILE, HEIGHT, MADE_WITH, MEDIA_TYPE, PICTURE_HASH, TAKEN, THUMBNAIL, THUMBNAIL_OF,
+	WIDTH,
 };
 use nibkeep_time::{Day, Start};
 
@@ -803,11 +803,7 @@ impl Library {
 		let mut kept = self.kept_by_commits(space)?;
 		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
-			if !state.types(file)?.contains(&FILE)
-				|| gone(state, file)?
-				|| !state.current(file, &IN_TREE)?.is_empty()
-				|| kept.holds(file)?
-			{
+			if !state.types(file)?.contains(&FILE) || gone(state, file)? || kept.holds(file)? {
 				continue;
 			}
 			if let Some(media_type) = media_type_of(state, file)? {
@@ -849,10 +845,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
 		{
 			let file = state.canonical(file)?;
-			if gone(state, file)?
-				|| !state.current(file, &IN_TREE)?.is_empty()
-				|| kept.holds(file)?
-			{
+			if gone(state, file)? || kept.holds(file)? {
 				continue;
 			}
 			let Some((content, statement)) =
