@@ -203,7 +203,12 @@ impl Holder for Infected<'_> {
 		Ok(Vec::new())
 	}
 
-	fn parcel(&self, _: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
+	fn parcel(
+		&self,
+		_: SpaceId,
+		_: &nibkeep_crypto::ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
 		let sends = id == self.forged.id();
 		self.sent.set(self.sent.get() || sends);
 		Ok(sends.then(|| self.forged.clone()))

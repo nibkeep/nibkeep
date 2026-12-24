@@ -1237,8 +1237,21 @@ impl Holder for Syncing<'_> {
 		Ok(answers)
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
-		Ok(self.library.space(space)?.stored.log().parcel(id)?)
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
+		let mut parcel = self.library.space(space)?.stored.log().parcel(id)?;
+		// One that the space ended learns of the changes that did, and no content.
+		if let Some(parcel) = &mut parcel
+			&& parcel.recipe.is_some()
+			&& self.ended(space, peer)?.is_some()
+		{
+			parcel.recipe = None;
+		}
+		Ok(parcel)
 	}
 
 	fn blob(
@@ -1291,9 +1304,11 @@ impl Holder for Syncing<'_> {
 		if parcel.change.kind() == nibkeep_log::Kind::Ordinary
 			&& let Some(payload) = &parcel.payload
 		{
-			let size = u64::try_from(payload.byte_len()).unwrap_or(u64::MAX);
+			let recipe = (parcel.recipe.as_ref()).map_or(0, nibkeep_log::SealedRecipe::byte_len);
+			let size = u64::try_from(payload.byte_len() + recipe).unwrap_or(u64::MAX);
 			if !self.has_room(size)? {
 				parcel.payload = None;
+				parcel.recipe = None;
 				// A payload held already is no loss, as when a copy offers it again.
 				let log = self.library.space(space)?.stored.log();
 				if log.sealed_payload(parcel.id())?.is_none() {

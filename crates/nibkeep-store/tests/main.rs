@@ -8,6 +8,7 @@ mod encrypted;
 mod lines;
 mod pending;
 mod power_loss;
+mod recipes;
 mod repair;
 mod search;
 mod several;

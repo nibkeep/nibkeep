@@ -19,7 +19,8 @@ mod sealed;
 mod signature;
 
 pub use blob::{
-	BLOB_CHUNK_LEN, BlobBlocks, BlobReader, SealedBlob, seal_blob, seal_compressed_blob,
+	BLOB_CHUNK_LEN, BlobBlocks, BlobReader, SealedBlob, compress, decompress, seal_blob,
+	seal_compressed_blob,
 };
 pub use envelope::{Envelope, NONCE_LEN};
 pub use error::CryptoError;

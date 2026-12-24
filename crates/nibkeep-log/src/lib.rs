@@ -12,6 +12,7 @@ mod keys;
 pub mod list;
 mod log;
 mod payload;
+mod recipe;
 
 pub use account::{AccountPage, BackupHead, DeviceRole, Head, MAX_PAGE_LEN, PageBody, PageKind};
 pub use change::{
@@ -23,3 +24,4 @@ pub use history::{Accepted, History, MemoryHistory, Status, Summary, next_of_aut
 pub use keys::{SpaceKeys, WrappedBlobKey, WrappedKey};
 pub use log::{Destroyed, Forged, Kept, Log, PurgedBy, Received, Review, SpaceState};
 pub use payload::{Payload, Restated};
+pub use recipe::{MAX_RECIPE_LEN, RecipeName, SealedRecipe};

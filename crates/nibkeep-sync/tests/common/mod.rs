@@ -261,7 +261,7 @@ impl Holder for Replica {
 			.collect())
 	}
 
-	fn parcel(&self, _: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
+	fn parcel(&self, _: SpaceId, _: &ShortKey, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
 		Ok(self.log.parcel(id).infallible())
 	}
 

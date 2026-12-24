@@ -15,7 +15,7 @@ use nibkeep_crypto::{
 use nibkeep_time::Timestamp;
 
 use crate::keys::{associated_data, change_keys_key};
-use crate::{LogError, Payload, SpaceKeys};
+use crate::{LogError, MAX_RECIPE_LEN, Payload, RecipeName, SealedRecipe, SpaceKeys};
 
 /// The suite of the change format in version 3 of the specification, whose changes name their
 /// authors by hybrid keys.
@@ -262,8 +262,8 @@ impl FromCbor for WrappedChangeKey {
 	}
 }
 
-/// A change with its sealed payload and wrapped key, as far as a replica has them: the
-/// three travel together, but may arrive apart, and the payload and key are deleted when
+/// A change with its sealed payload, its recipe and its wrapped key, as far as a replica has
+/// them: they travel together, but may arrive apart, and all but the change are deleted when
 /// the change is purged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parcel {
@@ -271,6 +271,8 @@ pub struct Parcel {
 	pub change: Change,
 	/// Its sealed payload.
 	pub payload: Option<SealedPayload>,
+	/// Its sealed recipe, if it made a version of a file that has one.
+	pub recipe: Option<SealedRecipe>,
 	/// Its wrapped key: one, or a few on a replica that cannot tell yet which is good.
 	pub keys: Vec<WrappedChangeKey>,
 }
@@ -300,6 +302,9 @@ pub struct Draft {
 	pub record_keys: BTreeMap<StatementId, Hash>,
 	/// The payload.
 	pub payload: Payload,
+	/// The encoding of the recipe of the version of a file that it makes, if that has one: only
+	/// for an ordinary change that restores nothing, at most [`crate::MAX_RECIPE_LEN`] bytes.
+	pub recipe: Option<Vec<u8>>,
 }
 
 impl Draft {
@@ -318,6 +323,7 @@ impl Draft {
 			restores: Restores::default(),
 			record_keys: BTreeMap::new(),
 			payload,
+			recipe: None,
 		}
 	}
 }
@@ -395,12 +401,16 @@ struct Header {
 	purges: Purges,
 	/// What it restores: in CBOR, an item after `purges` only if it restores anything.
 	restores: Restores,
+	/// What names its recipe, in an ordinary change that restores nothing: in CBOR, an item
+	/// after `purges` only if it has one.
+	recipe: Option<RecipeName>,
 }
 
 impl Change {
-	/// Makes a change: seals the draft's payload with a new change key, wraps that key
-	/// with the space's newest key, and signs the change as `author`: with both halves of
-	/// its key if it governs the space, and with the Ed25519 half alone if not.
+	/// Makes a change: seals the draft's payload with a new change key, and its recipe with
+	/// a key from that one, wraps the change key with the space's newest key, and signs the
+	/// change as `author`: with both halves of its key if it governs the space, and with the
+	/// Ed25519 half alone if not.
 	#[must_use]
 	pub fn create(
 		space: SpaceId,
@@ -418,6 +428,14 @@ impl Change {
 			&associated_data(space, &key_hash),
 			rng,
 		));
+		// Only a change of this form may name one, and a longer one is none.
+		let recipe = (draft.recipe.as_ref())
+			.filter(|recipe| {
+				draft.kind == Kind::Ordinary
+					&& draft.restores.is_empty()
+					&& recipe.len() <= MAX_RECIPE_LEN
+			})
+			.map(|recipe| SealedRecipe::seal(space, (&change_key, &key_hash), recipe, rng));
 		let header = Header {
 			space,
 			epoch,
@@ -433,6 +451,7 @@ impl Change {
 			sealed: draft.record_keys.clone(),
 			purges: draft.purges.clone(),
 			restores: draft.restores.clone(),
+			recipe: recipe.as_ref().map(SealedRecipe::name),
 		};
 		let signed = cbor::to_vec(&header);
 		let signature = match draft.kind {
@@ -446,6 +465,7 @@ impl Change {
 		Parcel {
 			change,
 			payload: Some(payload),
+			recipe,
 			keys: vec![key],
 		}
 	}
@@ -614,6 +634,29 @@ impl Change {
 		last.map_or(Ok(None), Err)
 	}
 
+	/// What the change's header names its recipe by, if it has one.
+	#[must_use]
+	pub const fn recipe(&self) -> Option<RecipeName> {
+		self.header.recipe
+	}
+
+	/// Decrypts the change's recipe with the first of the wrapped keys that is the change's, and
+	/// returns its encoding; `None` if `recipe` is not the one that the header names, if none
+	/// is, or if it does not open.
+	#[must_use]
+	pub fn open_recipe(
+		&self,
+		recipe: &SealedRecipe,
+		candidates: &[WrappedChangeKey],
+		keys: &SpaceKeys,
+	) -> Option<Vec<u8>> {
+		if !recipe.is_named(self.header.recipe) {
+			return None;
+		}
+		let change_key = candidates.iter().find_map(|key| key.unwrap(self, keys))?;
+		recipe.open(self.header.space, &change_key, &self.header.key_hash)
+	}
+
 	/// Decrypts the change's payload, as [`Change::open`] does, for a payload already known
 	/// to be the change's.
 	pub(crate) fn open_checked(
@@ -671,6 +714,8 @@ impl ToCbor for Header {
 		];
 		if !self.restores.is_empty() {
 			items.push(self.restores.to_cbor());
+		} else if let Some(recipe) = &self.recipe {
+			items.push(recipe.to_cbor());
 		}
 		Cbor::Array(items)
 	}
@@ -678,21 +723,25 @@ impl ToCbor for Header {
 
 impl FromCbor for Header {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		const EXPECTED: &str = "a change header: [space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges], and restores if it restores anything, with a short author key in an ordinary change and a full one in a governing change";
+		const EXPECTED: &str = "a change header: [space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges], and restores if it restores anything, or recipe if an ordinary change has one, with a short author key in an ordinary change and a full one in a governing change";
 		let Cbor::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
-		// What it restores comes last, and only if it restores anything, so that a change
-		// that does not has the form changes had before.
-		let (items, restores) = match items.as_slice() {
+		// What it restores comes last, or its recipe's name, and only if there is one of them,
+		// so that a change without them has the form changes had before.
+		let (items, restores, recipe) = match items.as_slice() {
+			[header @ .., recipe @ Cbor::Bytes(_)] if header.len() == 10 => {
+				let recipe = RecipeName::from_cbor(recipe)?;
+				(header, Restores::default(), Some(recipe))
+			}
 			[header @ .., restores] if header.len() == 10 => {
 				let restores = Restores::from_cbor(restores)?;
 				if restores.is_empty() {
 					return Err(cbor::Error::Expected(EXPECTED));
 				}
-				(header, restores)
+				(header, restores, None)
 			}
-			items => (items, Restores::default()),
+			items => (items, Restores::default(), None),
 		};
 		let [
 			space,
@@ -710,6 +759,9 @@ impl FromCbor for Header {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
 		let kind = Kind::from_cbor(kind)?;
+		if recipe.is_some() && kind != Kind::Ordinary {
+			return Err(cbor::Error::Expected(EXPECTED));
+		}
 		let author = match kind {
 			Kind::Ordinary => Author::Short(ShortKey::from_cbor(author)?),
 			Kind::Governing => Author::Full(VerifyingKey::from_cbor(author)?),
@@ -729,6 +781,7 @@ impl FromCbor for Header {
 			)?,
 			purges: Purges::from_cbor(purges)?,
 			restores,
+			recipe,
 		})
 	}
 }
@@ -848,6 +901,8 @@ pub struct ChangeParts {
 	/// purges]`, followed by `restores` if it restores anything; `None` if it does none of these,
 	/// as most changes.
 	pub rest: Option<Vec<u8>>,
+	/// What names its recipe, if it has one.
+	pub recipe: Option<RecipeName>,
 	/// The signature: the 64 bytes of an ordinary change's, or those of the two halves of a
 	/// governing change's, one after the other.
 	pub signature: Vec<u8>,
@@ -909,6 +964,7 @@ impl Change {
 			payload_hash: header.payload_hash,
 			key_hash: header.key_hash,
 			rest: any.then(|| cbor::encode(&Cbor::Array(rest))),
+			recipe: header.recipe,
 			signature: match &self.signature {
 				ChangeSignature::Ed25519(signature) => signature.as_bytes().to_vec(),
 				ChangeSignature::Hybrid(signature) => {
@@ -944,6 +1000,9 @@ impl Change {
 			),
 		};
 		let (sealed, purges, restores) = read_rest(parts.rest.as_deref())?;
+		if parts.recipe.is_some() && (parts.kind != Kind::Ordinary || !restores.is_empty()) {
+			return Err(cbor::Error::Expected("no recipe in a change of this kind"));
+		}
 		Ok(Self::signed(
 			Header {
 				space,
@@ -957,6 +1016,7 @@ impl Change {
 				sealed,
 				purges,
 				restores,
+				recipe: parts.recipe,
 			},
 			signature,
 		))

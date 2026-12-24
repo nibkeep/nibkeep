@@ -18,7 +18,7 @@ use crate::keys::Unwrapped;
 use crate::payload::{Unsealed, open_sealed, seal};
 use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restores, SealedPayload,
-	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	SealedRecipe, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 pub use governance::Review;
 
@@ -195,6 +195,7 @@ pub enum Kept {
 struct Held {
 	change: Change,
 	payload: Option<SealedPayload>,
+	recipe: Option<SealedRecipe>,
 	/// A few candidates for the change's wrapped key, until one of them is known to be
 	/// good, and then that one alone.
 	keys: Vec<WrappedChangeKey>,
@@ -205,6 +206,7 @@ impl Held {
 		Parcel {
 			change: self.change.clone(),
 			payload: self.payload.clone(),
+			recipe: self.recipe.clone(),
 			keys: self.keys.clone(),
 		}
 	}
@@ -243,6 +245,7 @@ fn parcel_of(accepted: &Accepted) -> Parcel {
 	Parcel {
 		change: accepted.change.clone(),
 		payload: accepted.payload.clone(),
+		recipe: accepted.recipe.clone(),
 		keys: accepted.keys.clone(),
 	}
 }
@@ -560,20 +563,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
+		self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng)
+	}
+
+	/// Makes a change as [`Log::commit`] does, with a recipe beside it, if there is one: the
+	/// encoding of how the content of the version that the operations state is put together. A
+	/// change that governs the space, or states a secret value, keeps none.
+	///
+	/// # Errors
+	///
+	/// As [`Log::commit`].
+	pub fn commit_with_recipe(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, LogError> {
 		self.check_storage()?;
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
-		let mut governing = 0;
-		for operation in &operations {
-			if self.read(self.governs(operation))? {
-				governing += 1;
-			}
-		}
-		let kind = match governing {
-			0 => Kind::Ordinary,
-			all if all == operations.len() => Kind::Governing,
-			_ => return Err(LogError::MixedGoverning),
-		};
+		let kind = self.kind_of(&operations)?;
 		let defends = kind == Kind::Governing && defends(&operations);
 		let first_key;
 		let keys = if kind == Kind::Governing {
@@ -657,6 +668,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		};
 		let timestamp = self.clock.now(wall_millis)?;
 		let mut draft = Draft::new(heads, timestamp, payload);
+		draft.recipe = recipe.filter(|_| wrapped.is_empty());
 		draft.kind = kind;
 		draft.record_keys = record_keys;
 		let parcel = Change::create(self.space, keys, author, &draft, rng);
@@ -667,6 +679,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.accept(held(parcel.clone()), keys)?;
 		self.check_storage()?;
 		Ok(parcel)
+	}
+
+	/// The kind of the change that these operations make: a governing one if they set fields
+	/// that govern the space, which come alone.
+	fn kind_of(&self, operations: &[Operation]) -> Result<Kind, LogError> {
+		let mut governing = 0;
+		for operation in operations {
+			if self.read(self.governs(operation))? {
+				governing += 1;
+			}
+		}
+		match governing {
+			0 => Ok(Kind::Ordinary),
+			all if all == operations.len() => Ok(Kind::Governing),
+			_ => Err(LogError::MixedGoverning),
+		}
 	}
 
 	/// Of statements that an operation about `entity` takes away, moves the secret ones of
@@ -834,6 +862,31 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.store(&accepted)?;
 		self.complete(id, keys)?;
 		Ok(true)
+	}
+
+	/// Keeps the sealed recipe of a change that the log holds, if the change's header names it,
+	/// its payload is there, and the log has no recipe of it yet. Returns whether it did.
+	fn add_recipe(&mut self, id: ChangeId, recipe: SealedRecipe) -> Result<bool, LogError> {
+		if let Some(held) = self.waiting.get_mut(&id) {
+			let keeps = held.payload.is_some()
+				&& held.recipe.is_none()
+				&& recipe.is_named(held.change.recipe());
+			if keeps {
+				held.recipe = Some(recipe);
+			}
+			return Ok(keeps);
+		}
+		let Some(accepted) = self.read(self.history.get(id))? else {
+			return Ok(false);
+		};
+		let keeps = accepted.payload.is_some()
+			&& accepted.recipe.is_none()
+			&& recipe.is_named(accepted.change.recipe());
+		if keeps {
+			let kept = self.history.keep_recipe(id, &recipe);
+			self.read(kept)?;
+		}
+		Ok(keeps)
 	}
 
 	/// Receives a wrapped key of a change that the log holds, and applies the change's
@@ -1015,6 +1068,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		{
 			held.payload = None;
 		}
+		// So is a recipe that its header does not name, and one without the payload, with
+		// which it comes again.
+		let named = held.change.recipe();
+		held.recipe =
+			(held.recipe).filter(|recipe| held.payload.is_some() && recipe.is_named(named));
 		if keys.get(held.change.epoch()).is_some() {
 			let good = held
 				.keys
@@ -1167,6 +1225,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				Err(_) => {}
 			}
 		}
+		if let Some(recipe) = parcel.recipe {
+			kept |= self.add_recipe(id, recipe)?;
+		}
 		for key in parcel.keys {
 			match self.add_change_key(id, key, keys) {
 				Ok(added) => kept |= added,
@@ -1209,6 +1270,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Some(accepted) => read_payload(&accepted, keys),
 			None => Ok(None),
 		}
+	}
+
+	/// The encoding of the recipe of an accepted change, decrypted with `keys`, if the change
+	/// has one and the log has it and a key for it: how the content of the version that the
+	/// change made is put together.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn recipe(&self, id: ChangeId, keys: &SpaceKeys) -> Result<Option<Vec<u8>>, S::Error> {
+		Ok(self.history.get(id)?.and_then(|accepted| {
+			let recipe = accepted.recipe.as_ref()?;
+			accepted.change.open_recipe(recipe, &accepted.keys, keys)
+		}))
 	}
 
 	/// The sealed payload that the log has for a change, accepted or waiting.
@@ -2639,6 +2714,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			change: held.change,
 			depth,
 			payload: held.payload,
+			recipe: held.recipe,
 			keys: held.keys,
 			status: if counts {
 				Status::Pending
@@ -3387,6 +3463,7 @@ fn held(parcel: Parcel) -> Held {
 	Held {
 		change: parcel.change,
 		payload: parcel.payload,
+		recipe: parcel.recipe,
 		keys: parcel.keys,
 	}
 }

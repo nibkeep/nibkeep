@@ -23,7 +23,7 @@ use crate::small::DATABASE;
 const TABLES: &[&str] = &["changes", "change_keys", "wrapped_keys", "blob_keys"];
 
 /// Those that a log file has besides, since each accepted change is taken apart in it.
-const TABLES_APART: &[&str] = &["authors", "lines", "epochs", "waiting"];
+const TABLES_APART: &[&str] = &["authors", "lines", "epochs", "waiting", "recipes"];
 
 /// How many times the copy's files are copied again while they keep changing.
 const TRIES: usize = 5;

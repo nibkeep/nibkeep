@@ -1898,11 +1898,12 @@ fn ordinary_of(library: &mut Library, ids: &BTreeSet<ChangeId>) -> BTreeSet<Chan
 	let personal = library.personal_space();
 	let now = || 0;
 	let syncing = Syncing::new(library, &now);
+	let own = syncing.short_key();
 	ids.iter()
 		.copied()
 		.filter(|id| {
 			syncing
-				.parcel(personal, *id)
+				.parcel(personal, &own, *id)
 				.expect("reads")
 				.is_some_and(|parcel| parcel.change.kind() == Kind::Ordinary)
 		})
@@ -2081,11 +2082,16 @@ impl Holder for Infected<'_> {
 		self.syncing.prove(space, peer, challenges)
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
 		if let Some(forged) = self.forged.iter().find(|forged| forged.parcel.id() == id) {
 			return Ok(Some(forged.parcel.clone()));
 		}
-		let mut parcel = self.syncing.parcel(space, id)?;
+		let mut parcel = self.syncing.parcel(space, peer, id)?;
 		if self.withholding.contains(&id)
 			&& let Some(parcel) = &mut parcel
 		{

@@ -7,7 +7,9 @@ use nibkeep_crypto::{Ed25519Signature, ShortKey};
 use nibkeep_governance::{
 	Grant, InvitationGrant, InvitationRequest, JoinRequest, Offer, RecoveryListing,
 };
-use nibkeep_log::{Change, Parcel, SealedPayload, WrappedBlobKey, WrappedChangeKey, WrappedKey};
+use nibkeep_log::{
+	Change, Parcel, SealedPayload, SealedRecipe, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+};
 
 use crate::{
 	CHALLENGES_AT_ONCE, Challenge, MOST_INTRODUCTIONS, MOST_RANGES, Range, Reason, SyncError,
@@ -54,7 +56,7 @@ pub(crate) enum InviteMessage {
 /// A thing a space holds, as it travels.
 #[derive(Debug)]
 pub(crate) enum Item {
-	/// `[4, space, 0, change, payload, keys]`.
+	/// `[4, space, 0, change, payload, keys, recipe]`.
 	Change(Box<Parcel>),
 	/// `[4, space, 1, statement, wrapped key]`.
 	RecordKey(StatementId, WrappedKey),
@@ -329,6 +331,7 @@ impl SyncMessage {
 						parcel.change.to_cbor(),
 						parcel.payload.as_ref().map_or(Value::Null, ToCbor::to_cbor),
 						Value::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
+						parcel.recipe.as_ref().map_or(Value::Null, ToCbor::to_cbor),
 					]),
 					Item::RecordKey(statement, key) => {
 						items.extend([1_u8.to_cbor(), statement.to_cbor(), key.to_cbor()]);
@@ -554,17 +557,24 @@ fn item_of(items: &[Value]) -> Result<Item, SyncError> {
 		return Err(wrong_form(4));
 	};
 	Ok(match (u8::from_cbor(kind).map_err(protocol)?, rest) {
-		(0, [change, payload, Value::Array(keys)]) => Item::Change(Box::new(Parcel {
-			change: Change::from_cbor(change).map_err(protocol)?,
-			payload: match payload {
-				Value::Null => None,
-				payload => Some(SealedPayload::from_cbor(payload).map_err(protocol)?),
-			},
-			keys: keys
-				.iter()
-				.map(|key| WrappedChangeKey::from_cbor(key).map_err(protocol))
-				.collect::<Result<Vec<_>, SyncError>>()?,
-		})),
+		// A change in a backup of an earlier version comes without the last item.
+		(0, [change, payload, Value::Array(keys), recipe @ ..]) if recipe.len() <= 1 => {
+			Item::Change(Box::new(Parcel {
+				change: Change::from_cbor(change).map_err(protocol)?,
+				payload: match payload {
+					Value::Null => None,
+					payload => Some(SealedPayload::from_cbor(payload).map_err(protocol)?),
+				},
+				recipe: match recipe {
+					[] | [Value::Null] => None,
+					[recipe, ..] => Some(SealedRecipe::from_cbor(recipe).map_err(protocol)?),
+				},
+				keys: keys
+					.iter()
+					.map(|key| WrappedChangeKey::from_cbor(key).map_err(protocol))
+					.collect::<Result<Vec<_>, SyncError>>()?,
+			}))
+		}
 		(1, [statement, key]) => Item::RecordKey(
 			StatementId::from_cbor(statement).map_err(protocol)?,
 			WrappedKey::from_cbor(key).map_err(protocol)?,
@@ -618,6 +628,45 @@ mod tests {
 			vec![listing; count],
 		)
 		.encode()
+	}
+
+	#[test]
+	fn a_change_travels_with_its_recipe_and_one_of_an_earlier_backup_reads_without() {
+		let mut rng = nibkeep_testkit::TestRng::new("a change with its recipe");
+		let (space, author) = (rng.space_id(), rng.signing_key());
+		let keys = nibkeep_log::SpaceKeys::new(0, rng.key());
+		let mut draft = nibkeep_log::Draft::new(
+			[],
+			nibkeep_time::Timestamp::new(1, 0),
+			nibkeep_log::Payload::default(),
+		);
+		draft.recipe = Some(b"pieces".to_vec());
+		let parcel = Change::create(space, &keys, &author, &draft, &mut rng);
+		assert!(parcel.recipe.is_some());
+		let without = Parcel {
+			recipe: None,
+			..parcel.clone()
+		};
+		for parcel in [parcel, without.clone()] {
+			let encoded = SyncMessage::Item(space, Item::Change(Box::new(parcel.clone()))).encode();
+			let Ok(SyncMessage::Item(_, Item::Change(read))) = SyncMessage::decode(&encoded) else {
+				panic!("a change");
+			};
+			assert_eq!(*read, parcel);
+		}
+		// Before version 4, an item ended with the keys.
+		let encoded = SyncMessage::Item(space, Item::Change(Box::new(without.clone()))).encode();
+		let Ok(Value::Array(mut items)) = cbor::decode(&encoded) else {
+			panic!("an array");
+		};
+		assert_eq!(items.pop(), Some(Value::Null));
+		let earlier = cbor::encode(&Value::Array(items.clone()));
+		let Ok(SyncMessage::Item(_, Item::Change(read))) = SyncMessage::decode(&earlier) else {
+			panic!("a change");
+		};
+		assert_eq!(*read, without);
+		items.extend([Value::Null, Value::Null]);
+		assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
 	}
 
 	#[test]

@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nibkeep_base::cbor;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
-use nibkeep_log::{Change, ChangeId, LogError, SealedPayload, SpaceKeys, WrappedChangeKey};
+use nibkeep_log::{ChangeId, LogError, SpaceKeys, WrappedChangeKey};
 use nibkeep_model::{FieldName, Operation, Statement};
 use nibkeep_time::Timestamp;
 use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::damage::{self, Damage};
-use crate::rows::{self, ChangeRow};
+use crate::rows::{self, ChangeRow, RowChange};
 use crate::{StoreError, file};
 
 /// How many changes' IDs and times are kept in memory once they were read: some 8 MB. Every
@@ -328,24 +328,18 @@ impl LogRows {
 	}
 
 	/// Puts a change together from its row, checked against its tag and its ID, with its sealed
-	/// payload if the replica has it.
-	pub(crate) fn change_in(
-		&self,
-		row: &ChangeRow,
-	) -> Result<(Change, Option<SealedPayload>), StoreError> {
+	/// payload and recipe if the replica has them.
+	pub(crate) fn change_in(&self, row: &ChangeRow) -> Result<RowChange, StoreError> {
 		self.count_read();
-		self.noted(
-			row.change(&self.connection(), self.space)
-				.and_then(|(change, payload)| {
-					file::check_change(&self.tags, &cbor::to_vec(&change), &row.tag)?;
-					if change.id().hash().digest() != row.id {
-						return Err(StoreError::Damaged(
-							"a stored change does not have its ID".to_owned(),
-						));
-					}
-					Ok((change, payload))
-				}),
-		)
+		self.noted(row.change(&self.connection(), self.space).and_then(|read| {
+			file::check_change(&self.tags, &cbor::to_vec(&read.change), &row.tag)?;
+			if read.change.id().hash().digest() != row.id {
+				return Err(StoreError::Damaged(
+					"a stored change does not have its ID".to_owned(),
+				));
+			}
+			Ok(read)
+		}))
 	}
 
 	/// The number of an accepted change.
@@ -400,7 +394,9 @@ impl LogRows {
 				"it names a change that the log file does not hold".to_owned(),
 			));
 		};
-		let (change, payload) = self.change_in(&row)?;
+		let RowChange {
+			change, payload, ..
+		} = self.change_in(&row)?;
 		let Some(payload) = payload else {
 			return Ok(None);
 		};

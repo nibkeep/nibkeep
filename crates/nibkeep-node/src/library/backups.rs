@@ -281,10 +281,45 @@ impl<'a> Waits<'a> {
 	}
 }
 
+/// What packs hold beside a change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+	/// Its sealed payload and a wrapped key.
+	payload: bool,
+	/// Its sealed recipe, or its header names none.
+	recipe: bool,
+}
+
+impl Held {
+	/// Whether they hold all that a change may have.
+	const fn all(self) -> bool {
+		self.payload && self.recipe
+	}
+}
+
+/// The changes that a backup lacks, or lacks something of that the replica has, of those of a
+/// space, with what the backup's packs hold of them: parents before the changes that build on
+/// them.
+fn changes_lacking(
+	summaries: Vec<nibkeep_log::Summary>,
+	on_backup: &BTreeMap<ChangeId, Held>,
+) -> Vec<ChangeId> {
+	let mut lacking: Vec<(u64, ChangeId)> = summaries
+		.into_iter()
+		.filter(|summary| match on_backup.get(&summary.id) {
+			None => true,
+			Some(held) => !held.all() && summary.complete,
+		})
+		.map(|summary| (summary.depth, summary.id))
+		.collect();
+	lacking.sort_unstable();
+	lacking.into_iter().map(|(_, id)| id).collect()
+}
+
 /// What an entry of a pack is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum What {
-	Change { id: ChangeId, complete: bool },
+	Change { id: ChangeId, held: Held },
 	RecordKey(StatementId),
 	BlobKey(Hash),
 	Blob(Hash),
@@ -378,15 +413,18 @@ fn read_entries(space: SpaceId, path: &str, bytes: &[u8]) -> Option<PackFile> {
 		};
 		let (what, id) = match item {
 			PackItem::Change(parcel) => {
-				let complete = parcel.payload.is_some() && !parcel.keys.is_empty();
+				let held = Held {
+					payload: parcel.payload.is_some() && !parcel.keys.is_empty(),
+					recipe: parcel.recipe.is_some() || parcel.change.recipe().is_none(),
+				};
 				let id = parcel.id();
 				let holding = Holding::Change {
 					id,
 					millis: 0,
 					depth: 0,
-					complete,
+					complete: held.all(),
 				};
-				(What::Change { id, complete }, item_id(&holding))
+				(What::Change { id, held }, item_id(&holding))
 			}
 			PackItem::RecordKey(statement, key) => (
 				What::RecordKey(statement),
@@ -474,14 +512,15 @@ impl Packs {
 			.collect()
 	}
 
-	/// The changes that the packs of a space hold, each with whether one holds it with its
-	/// payload and a key.
-	fn changes(&self, space: SpaceId) -> BTreeMap<ChangeId, bool> {
-		let mut changes = BTreeMap::new();
+	/// The changes that the packs of a space hold, each with what they hold beside it.
+	fn changes(&self, space: SpaceId) -> BTreeMap<ChangeId, Held> {
+		let mut changes: BTreeMap<ChangeId, Held> = BTreeMap::new();
 		for file in self.of_space(space) {
 			for entry in &file.entries {
-				if let What::Change { id, complete } = entry.what {
-					*changes.entry(id).or_insert(false) |= complete;
+				if let What::Change { id, held } = entry.what {
+					let all = changes.entry(id).or_default();
+					all.payload |= held.payload;
+					all.recipe |= held.recipe;
 				}
 			}
 		}
@@ -1323,7 +1362,9 @@ impl Library {
 		for file in packs.of_space(space) {
 			for entry in &file.entries {
 				match &entry.what {
-					What::Change { id, complete: true } if by.changes.get(id) == Some(&purge) => {
+					What::Change { id, held }
+						if held.payload && by.changes.get(id) == Some(&purge) =>
+					{
 						restores.changes.insert(*id);
 					}
 					What::RecordKey(statement) if by.statements.get(statement) == Some(&purge) => {
@@ -1677,8 +1718,9 @@ impl Library {
 			let mut verdicts = Vec::with_capacity(file.entries.len());
 			for entry in &file.entries {
 				verdicts.push(match &entry.what {
-					What::Change { id, complete: true }
-						if log.is_change_purged(*id)?
+					What::Change { id, held }
+						if held.payload
+							&& log.is_change_purged(*id)?
 							&& waits.due(by.changes.get(id), entry.id) =>
 					{
 						Verdict::Strip
@@ -1717,6 +1759,7 @@ impl Library {
 							PackReader::item_at(file.space, encoded)
 						{
 							parcel.payload = None;
+							parcel.recipe = None;
 							parcel.keys.clear();
 							writer.push(updating, &PackItem::Change(parcel))?;
 						}
@@ -1813,18 +1856,12 @@ impl Library {
 			let on_backup = packs.ids(space);
 			let changes_on = packs.changes(space);
 			let mut writer = PackWriter::new(space, update);
-			let mut changes: Vec<(u64, ChangeId)> = log
-				.summaries()?
-				.into_iter()
-				.filter(|summary| match changes_on.get(&summary.id) {
-					None => true,
-					Some(complete) => !complete && summary.complete,
-				})
-				.map(|summary| (summary.depth, summary.id))
-				.collect();
-			changes.sort();
-			for (_, id) in changes {
-				if let Some(parcel) = log.parcel(id)? {
+			for id in changes_lacking(log.summaries()?, &changes_on) {
+				// One whose recipe is gone here for good adds nothing to what they hold.
+				let held = changes_on.get(&id).is_some_and(|held| held.payload);
+				if let Some(parcel) = log.parcel(id)?
+					&& (parcel.recipe.is_some() || !held)
+				{
 					writer.push(updating, &PackItem::Change(Box::new(parcel)))?;
 					done.written.changes += 1;
 				}
@@ -2102,11 +2139,13 @@ fn merge(
 			.flat_map(|(_, file)| file.entries.iter().map(|entry| entry.id))
 			.collect();
 		seen.extend(packs.blob_files.keys().map(blob_id));
-		let complete: BTreeSet<ChangeId> = packs
-			.changes(space)
-			.into_iter()
-			.filter(|(_, complete)| *complete)
-			.map(|(id, _)| id)
+		let whole: BTreeSet<ChangeId> = packs
+			.of_space(space)
+			.flat_map(|file| &file.entries)
+			.filter_map(|entry| match entry.what {
+				What::Change { id, held } if held.all() => Some(id),
+				_ => None,
+			})
 			.collect();
 		let mut writer = PackWriter::new(space, update);
 		let mut merged = Vec::new();
@@ -2117,11 +2156,9 @@ fn merge(
 				continue;
 			};
 			for entry in &file.entries {
-				if let What::Change {
-					id,
-					complete: false,
-				} = entry.what
-					&& complete.contains(&id)
+				if let What::Change { id, held } = entry.what
+					&& !held.all()
+					&& whole.contains(&id)
 				{
 					continue;
 				}

@@ -3,6 +3,7 @@
 //! suite 2 holds it compressed, in blocks.
 
 mod blocks;
+mod frame;
 
 use std::convert::Infallible;
 use std::fmt;
@@ -12,6 +13,7 @@ use blocks::Blocks;
 pub use blocks::{BlobBlocks, seal_compressed_blob};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
+pub use frame::{compress, decompress};
 use nibkeep_base::{Hash, Hasher};
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;

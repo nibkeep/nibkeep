@@ -598,6 +598,22 @@ impl StoredLog {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
+		self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng)
+	}
+
+	/// Commits a change, as [`Log::commit_with_recipe`] does, and saves it with its recipe.
+	///
+	/// # Errors
+	///
+	/// As [`StoredLog::commit`].
+	pub fn commit_with_recipe(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, StoreError> {
 		// A change that governs may set aside or bring back purges, which delete files at
 		// once, so it is made outside a batch.
 		if self.batch.is_some() {
@@ -613,9 +629,13 @@ impl StoredLog {
 		self.changing(keys, |stored| {
 			let operations = first.take().unwrap_or_else(|| again.clone());
 			stored.waiting.last_wall = Some(wall_millis);
-			let parcel = stored
-				.log
-				.commit(author, keys, operations, wall_millis, rng)?;
+			let parcel = stored.log.commit_with_recipe(
+				author,
+				keys,
+				(operations, recipe.clone()),
+				wall_millis,
+				rng,
+			)?;
 			let applied = stored.log.take_applied();
 			let sealed: Vec<StatementId> = parcel.change.sealed().keys().copied().collect();
 			let mut writes = Writes {

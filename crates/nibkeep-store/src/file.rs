@@ -11,8 +11,8 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload, SpaceKeys,
-	Status, Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload,
+	SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_time::Timestamp;
 use parking_lot::ReentrantMutexGuard;
@@ -21,7 +21,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 
 use crate::changes::LogRows;
 use crate::damage::{self, Damage};
-use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED};
+use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED, RowChange};
 use crate::{Mark, StoreError, lines};
 
 /// The application ID that marks a log file: `NIBK`.
@@ -44,8 +44,8 @@ pub(crate) const VERSION_1: i64 = 1;
 /// The replicas' accounts of what they hold are indexed by the hash of each page, by which a
 /// sync asks for it.
 ///
-/// The recipes and packs, and the purges that wait for another source of what they leave, are
-/// written by nothing yet.
+/// The packs, and the purges that wait for another source of what they leave, are written by
+/// nothing yet.
 const TABLES: &str = "
 	CREATE TABLE changes (
 		n INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -351,7 +351,7 @@ fn kept_part(part: &Kept) -> Vec<u8> {
 			parcel.change.to_cbor(),
 			parcel.payload.as_ref().map_or(Cbor::Null, ToCbor::to_cbor),
 			Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
-			Cbor::Null,
+			parcel.recipe.as_ref().map_or(Cbor::Null, ToCbor::to_cbor),
 		]),
 		Kept::RecordKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
 		Kept::BlobKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
@@ -368,7 +368,7 @@ fn read_kept(kind: i64, id: &[u8], part: &[u8]) -> Result<Kept, StoreError> {
 			let Cbor::Array(items) = &value else {
 				return Err(damaged());
 			};
-			let [change, payload, keys, Cbor::Null] = items.as_slice() else {
+			let [change, payload, keys, recipe] = items.as_slice() else {
 				return Err(damaged());
 			};
 			let change = Change::from_cbor(change).map_err(|_| damaged())?;
@@ -379,10 +379,15 @@ fn read_kept(kind: i64, id: &[u8], part: &[u8]) -> Result<Kept, StoreError> {
 				Cbor::Null => None,
 				payload => Some(SealedPayload::from_cbor(payload).map_err(|_| damaged())?),
 			};
+			let recipe = match recipe {
+				Cbor::Null => None,
+				recipe => Some(SealedRecipe::from_cbor(recipe).map_err(|_| damaged())?),
+			};
 			let keys = Vec::<WrappedChangeKey>::from_cbor(keys).map_err(|_| damaged())?;
 			Kept::Change(Box::new(Parcel {
 				change,
 				payload,
+				recipe,
 				keys,
 			}))
 		}
@@ -630,7 +635,7 @@ impl LogFile {
 	pub(crate) fn waiting(&self) -> Result<Vec<Parcel>, StoreError> {
 		let connection = self.connection();
 		let mut query = connection
-			.prepare("SELECT id, change, tag, payload FROM waiting")
+			.prepare("SELECT id, change, tag, payload, recipe FROM waiting")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
@@ -639,16 +644,18 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(1)?,
 					row.get::<_, Vec<u8>>(2)?,
 					row.get::<_, Option<Vec<u8>>>(3)?,
+					row.get::<_, Option<Vec<u8>>>(4)?,
 				))
 			})
 			.map_err(|error| self.failed(error))?;
 		let mut waiting = Vec::new();
 		for row in rows {
-			let (id, encoded, tag, payload) = row.map_err(|error| self.failed(error))?;
+			let (id, encoded, tag, payload, recipe) = row.map_err(|error| self.failed(error))?;
 			self.rows.count_read();
 			waiting.push(Parcel {
 				change: self.noted(decode_waiting(&self.rows.tags, &id, &encoded, &tag))?,
 				payload: self.noted(payload_from(payload))?,
+				recipe: self.noted(recipe_from(recipe))?,
 				keys: self.rows.keys_of(&id)?,
 			});
 		}
@@ -1198,12 +1205,14 @@ impl LogFile {
 			let tag = self.rows.tags.short_tag(&encoded);
 			let id = parcel.id().hash().to_multihash();
 			let inserted = self.write(
-				"INSERT OR IGNORE INTO waiting (id, change, tag, payload) VALUES (?1, ?2, ?3, ?4)",
+				"INSERT OR IGNORE INTO waiting (id, change, tag, payload, recipe)
+					VALUES (?1, ?2, ?3, ?4, ?5)",
 				params![
 					id,
 					encoded,
 					tag.as_slice(),
-					parcel.payload.as_ref().map(cbor::to_vec)
+					parcel.payload.as_ref().map(cbor::to_vec),
+					parcel.recipe.as_ref().map(cbor::to_vec)
 				],
 			)?;
 			if inserted > 0 {
@@ -1213,8 +1222,12 @@ impl LogFile {
 		for parcel in &writes.completed {
 			let id = parcel.id().hash().to_multihash();
 			self.write(
-				"UPDATE waiting SET payload = ?2 WHERE id = ?1",
-				params![id, parcel.payload.as_ref().map(cbor::to_vec)],
+				"UPDATE waiting SET payload = ?2, recipe = ?3 WHERE id = ?1",
+				params![
+					id,
+					parcel.payload.as_ref().map(cbor::to_vec),
+					parcel.recipe.as_ref().map(cbor::to_vec)
+				],
 			)?;
 			self.replace_change_keys(&id, &parcel.keys)?;
 		}
@@ -1466,9 +1479,9 @@ impl LogFile {
 
 	/// Reads the whole file and tells what it finds wrong, nothing if it is sound: SQLite's
 	/// own check of the database; each change, put together again, against its tag and ID, which
-	/// covers its sealed payload, and its status, its depth and its place from its parents'; and
-	/// every waiting change, stored key, author, page of an account and part kept from a purge,
-	/// which must decode. What the file derives from the changes, such as the heads, is not
+	/// covers its sealed payload and recipe, and its status, its depth and its place from its
+	/// parents'; that each recipe is a change's; and every waiting change, stored key, author,
+	/// page of an account and part kept from a purge, which must decode. What the file derives from the changes, such as the heads, is not
 	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
 	/// repair ([`crate::damage`]).
 	pub(crate) fn check(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
@@ -1485,6 +1498,7 @@ impl LogFile {
 		}
 		let decoded = [
 			self.check_waiting(),
+			self.check_recipes(),
 			self.check_authors(),
 			self.decodes::<WrappedChangeKey>("SELECT wrapped_key FROM change_keys", "change key"),
 			self.decodes::<WrappedKey>("SELECT wrapped_key FROM wrapped_keys", "key"),
@@ -1527,7 +1541,7 @@ impl LogFile {
 
 	/// Checks a change's row, as [`LogFile::check`] says: what is wrong with it, if anything.
 	fn check_row(&self, row: &ChangeRow) -> Result<(), String> {
-		let (change, _) = self.rows.change_in(row).map_err(damage_text)?;
+		let change = self.rows.change_in(row).map_err(damage_text)?.change;
 		let id = change.id();
 		let wrong = |what: &str| format!("the stored change {id}: {what}");
 		let sound =
@@ -1554,7 +1568,7 @@ impl LogFile {
 	}
 
 	/// Checks the changes that wait for their parents, each against its tag and ID, and its
-	/// sealed payload against the hash that its header holds.
+	/// sealed payload and recipe against what its header names them by.
 	fn check_waiting(&self) -> Result<(), StoreError> {
 		for parcel in self.waiting()? {
 			if let Some(payload) = &parcel.payload
@@ -1565,6 +1579,32 @@ impl LogFile {
 					parcel.id()
 				)));
 			}
+			if let Some(recipe) = &parcel.recipe
+				&& Some(recipe.name()) != parcel.change.recipe()
+			{
+				return Err(self.damaged(format!(
+					"the stored change {}: its sealed recipe is not its own",
+					parcel.id()
+				)));
+			}
+		}
+		Ok(())
+	}
+
+	/// Checks that each recipe is that of a change whose payload is there; that it is the one
+	/// its change names, the change's tag tells.
+	fn check_recipes(&self) -> Result<(), StoreError> {
+		let astray: bool = self
+			.connection()
+			.query_row(
+				"SELECT EXISTS (SELECT 1 FROM recipes r LEFT JOIN changes c ON c.n = r.n
+					WHERE c.payload IS NULL)",
+				[],
+				|row| row.get(0),
+			)
+			.map_err(|error| self.failed(error))?;
+		if astray {
+			return Err(self.damaged("a stored recipe has no change"));
 		}
 		Ok(())
 	}
@@ -1739,6 +1779,27 @@ impl LogFile {
 			.and_then(|payload| row.payload_hash(payload.as_ref()));
 		Ok(self.noted(hash)?.digest().to_vec())
 	}
+
+	/// What the header of the change with this number names its recipe by, if it has one, for
+	/// the row to say once the recipe goes.
+	fn recipe_name_of(&self, n: i64) -> Result<Option<Vec<u8>>, StoreError> {
+		let row = rows::at(&self.connection(), n)
+			.map_err(|error| self.failed(error))?
+			.ok_or_else(|| self.damaged("a stored change is gone"))?;
+		let name = row
+			.recipe()
+			.and_then(|recipe| row.recipe_name(recipe.as_ref()));
+		Ok(self.noted(name)?.map(|name| name.as_bytes().to_vec()))
+	}
+
+	/// Writes the recipe of the change with this number.
+	fn write_recipe(&self, n: i64, recipe: &SealedRecipe) -> Result<(), StoreError> {
+		self.write(
+			"INSERT OR REPLACE INTO recipes (n, sealed) VALUES (?1, ?2)",
+			params![n, recipe.to_bytes()],
+		)?;
+		Ok(())
+	}
 }
 
 /// The wrapped key that the row of a change holds, if that is all that the replica has of its
@@ -1757,12 +1818,17 @@ impl History for LogFile {
 		let Some(row) = self.row_of(id)? else {
 			return Ok(None);
 		};
-		let (change, payload) = self.rows.change_in(&row)?;
+		let RowChange {
+			change,
+			payload,
+			recipe,
+		} = self.rows.change_in(&row)?;
 		Ok(Some(Cow::Owned(Accepted {
 			change,
 			depth: u64::try_from(row.depth)
 				.map_err(|_| self.damaged("a stored depth is negative"))?,
 			payload,
+			recipe,
 			keys: self.rows.keys_in(id, &row)?,
 			status: self.noted(status_from(row.status))?,
 		})))
@@ -1770,7 +1836,7 @@ impl History for LogFile {
 
 	fn change(&self, id: ChangeId) -> Result<Option<Cow<'_, Change>>, StoreError> {
 		self.row_of(id)?
-			.map(|row| Ok(Cow::Owned(self.rows.change_in(&row)?.0)))
+			.map(|row| Ok(Cow::Owned(self.rows.change_in(&row)?.change)))
 			.transpose()
 	}
 
@@ -1855,7 +1921,10 @@ impl History for LogFile {
 		let connection = self.connection();
 		let mut query = connection
 			.prepare_cached(
-				"SELECT id, millis, depth, payload IS NOT NULL, key IS NOT NULL FROM changes",
+				"SELECT id, millis, depth, payload IS NOT NULL AND (recipe_hash IS NULL
+						OR status NOT IN (1, 2)
+						OR EXISTS (SELECT 1 FROM recipes WHERE recipes.n = changes.n)),
+					key IS NOT NULL FROM changes",
 			)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1871,7 +1940,7 @@ impl History for LogFile {
 			.map_err(|error| self.failed(error))?;
 		let mut summaries = Vec::new();
 		for row in rows {
-			let (id, millis, depth, payload, key) = row.map_err(|error| self.failed(error))?;
+			let (id, millis, depth, all, key) = row.map_err(|error| self.failed(error))?;
 			let number = |value: i64| {
 				u64::try_from(value).map_err(|_| self.damaged("a stored change's numbers"))
 			};
@@ -1880,7 +1949,7 @@ impl History for LogFile {
 				id,
 				millis: number(millis)?,
 				depth: number(depth)?,
-				complete: payload && (key || beside.contains(id.hash())),
+				complete: all && (key || beside.contains(id.hash())),
 			});
 		}
 		summaries.sort_unstable_by_key(|summary| summary.id);
@@ -2053,10 +2122,14 @@ impl History for LogFile {
 		// The log keeps no payload that is not the change's.
 		let payload = accepted.payload.as_ref().map(SealedPayload::to_bytes);
 		let payload_hash = payload.is_none().then(|| parts.payload_hash.digest());
+		let recipe_hash = (parts.recipe.as_ref())
+			.filter(|_| accepted.recipe.is_none())
+			.map(|name| name.as_bytes().as_slice());
 		self.write(
 			"INSERT INTO changes (n, id, line, epoch, parents, millis, counter, depth, status, kind,
-					signature, tag, rest, payload_hash, key_hash, key, payload)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+					signature, tag, rest, payload_hash, key_hash, key, payload, recipe_hash)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+					?18)",
 			params![
 				n,
 				id.hash().digest(),
@@ -2075,8 +2148,12 @@ impl History for LogFile {
 				parts.key_hash.digest(),
 				key_in_row(id, &accepted.keys),
 				payload,
+				recipe_hash,
 			],
 		)?;
+		if let Some(recipe) = &accepted.recipe {
+			self.write_recipe(n, recipe)?;
+		}
 		if self.first_new.get().is_none_or(|first| n < first) {
 			self.first_new.set(Some(n));
 		}
@@ -2120,6 +2197,15 @@ impl History for LogFile {
 		self.note_later(n)
 	}
 
+	fn keep_recipe(&mut self, id: ChangeId, recipe: &SealedRecipe) -> Result<(), StoreError> {
+		let Some(n) = self.number_of(id)? else {
+			return Ok(());
+		};
+		self.write_recipe(n, recipe)?;
+		self.write("UPDATE changes SET recipe_hash = NULL WHERE n = ?1", [n])?;
+		self.note_later(n)
+	}
+
 	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), StoreError> {
 		let Some(n) = self.number_of(change)? else {
 			return Err(self.damaged("the change that holds a sealed statement is missing"));
@@ -2141,10 +2227,11 @@ impl History for LogFile {
 		};
 		self.rows.forget();
 		self.write(
-			"UPDATE changes SET payload = NULL, payload_hash = ?2, key = NULL,
+			"UPDATE changes SET payload = NULL, payload_hash = ?2, recipe_hash = ?3, key = NULL,
 				status = CASE status WHEN 3 THEN 3 ELSE 2 END WHERE n = ?1",
-			params![n, self.payload_hash_of(n)?],
+			params![n, self.payload_hash_of(n)?, self.recipe_name_of(n)?],
 		)?;
+		self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
 		self.keep_beside(id, &[])?;
 		self.note_later(n)
 	}
@@ -2216,6 +2303,14 @@ pub(crate) fn payload_from(payload: Option<Vec<u8>>) -> Result<Option<SealedPayl
 		.map(|payload| cbor::from_slice(&payload))
 		.transpose()
 		.map_err(|error| StoreError::Damaged(format!("a stored payload: {error}")))
+}
+
+/// A sealed recipe from its column.
+pub(crate) fn recipe_from(recipe: Option<Vec<u8>>) -> Result<Option<SealedRecipe>, StoreError> {
+	recipe
+		.map(|recipe| cbor::from_slice(&recipe))
+		.transpose()
+		.map_err(|error| StoreError::Damaged(format!("a stored recipe: {error}")))
 }
 
 /// Checks that a change that the replica stored, whose encoding is `encoded`, has the tag it was

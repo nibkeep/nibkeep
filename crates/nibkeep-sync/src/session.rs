@@ -192,13 +192,18 @@ pub trait Holder {
 		Ok(vec![None; challenges.len()])
 	}
 
-	/// An accepted change with its sealed payload and wrapped keys, as far as the replica
-	/// has them.
+	/// An accepted change with its sealed payload, its recipe and its wrapped keys, as far as
+	/// the replica has them and sends them to `peer`.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Self::Error>;
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Self::Error>;
 
 	/// A sealed blob that the replica holds, with its size in bytes.
 	///
@@ -931,7 +936,7 @@ fn send_item<T: Transport, H: Holder>(
 	}
 	match holding {
 		Holding::Change { id, .. } => {
-			if let Some(parcel) = holder.parcel(space, *id).map_err(SyncError::holder)? {
+			if let Some(parcel) = (holder.parcel(space, peer, *id)).map_err(SyncError::holder)? {
 				SyncMessage::Item(space, Item::Change(Box::new(parcel))).send(transport)?;
 				sent.changes += 1;
 			}
