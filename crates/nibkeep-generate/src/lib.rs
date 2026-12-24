@@ -81,13 +81,14 @@ pub fn generate(directory: &Path, rounds: u64) -> Library {
 
 /// Makes the library that generated and imported data go into: Ada's, on her laptop, who
 /// reads English, then anything in the Latin script, then Russian, with the passphrase of
-/// every generated library, at the start of the first round.
+/// every generated library, at the start of the first round; the same on a phone.
 fn create_library(directory: &Path, rng: &mut TestRng) -> Library {
 	let protection = NewProtection::Passphrase(PASSPHRASE, passphrase_params());
 	Library::create(
 		directory,
 		&NewLibrary::new("Ada", "laptop", "nib")
-			.with_languages("en, *-Latn, ru".parse().expect("ranges")),
+			.with_languages("en, *-Latn, ru".parse().expect("ranges"))
+			.with_asks_first(false),
 		&protection,
 		at(0, 0),
 		rng,

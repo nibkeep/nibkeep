@@ -176,10 +176,14 @@ pub struct NewLibrary<'a> {
 	pub app: &'a str,
 	/// The languages the user reads, ranked; none if empty.
 	pub languages: Languages,
+	/// Whether this device asks before it takes a space given to it later, as a phone does,
+	/// where a computer takes it at once.
+	pub asks_first: bool,
 }
 
 impl<'a> NewLibrary<'a> {
-	/// A new library for a user on a device, kept by an app, without languages.
+	/// A new library for a user on a device, kept by an app, without languages, which asks
+	/// before it takes a space given to it later if this is a phone.
 	#[must_use]
 	pub fn new(user: &'a str, device: &'a str, app: &'a str) -> Self {
 		Self {
@@ -188,6 +192,7 @@ impl<'a> NewLibrary<'a> {
 			device,
 			app,
 			languages: Languages::default(),
+			asks_first: cfg!(any(target_os = "android", target_os = "ios")),
 		}
 	}
 
@@ -202,6 +207,14 @@ impl<'a> NewLibrary<'a> {
 	#[must_use]
 	pub fn with_languages(mut self, languages: Languages) -> Self {
 		self.languages = languages;
+		self
+	}
+
+	/// The same, asking before it takes a space given to it later, or taking it at once,
+	/// whatever device this is.
+	#[must_use]
+	pub fn with_asks_first(mut self, asks_first: bool) -> Self {
+		self.asks_first = asks_first;
 		self
 	}
 }
@@ -395,7 +408,7 @@ impl Library {
 				// A phone asks before it takes a space given to it later, as the person may
 				// change there; if saying so fails, it takes them, as a computer does
 				// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1310-devices-that-choose-their-spaces)).
-				if cfg!(any(target_os = "android", target_os = "ios")) {
+				if new.asks_first {
 					let _ = library.set_takes_new_spaces(false, wall_millis, rng);
 					library.end_bursts();
 				}

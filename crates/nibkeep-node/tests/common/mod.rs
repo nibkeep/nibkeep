@@ -190,6 +190,12 @@ pub(crate) fn replica_keys(
 	(replica, keys)
 }
 
+/// A new library of a computer, also where the tests run on a phone: it takes a space given
+/// to it later at once.
+pub(crate) fn computer<'a>(user: &'a str, device: &'a str) -> NewLibrary<'a> {
+	NewLibrary::new(user, device, "nib").with_asks_first(false)
+}
+
 /// A new library, in a directory of its own, protected by a quick passphrase.
 pub(crate) fn library(name: &str, rng: &mut TestRng) -> (PathBuf, Library) {
 	let directory = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
@@ -199,7 +205,7 @@ pub(crate) fn library(name: &str, rng: &mut TestRng) -> (PathBuf, Library) {
 	);
 	let library = Library::create(
 		&directory,
-		&NewLibrary::new("Ada", "laptop", "nib"),
+		&computer("Ada", "laptop"),
 		&protection,
 		now(),
 		rng,
@@ -353,7 +359,7 @@ pub(crate) fn user_library(user: &str, device: &str, rng: &mut TestRng) -> Libra
 	);
 	Library::create(
 		&directory,
-		&NewLibrary::new(user, device, "nib"),
+		&computer(user, device),
 		&protection(),
 		now(),
 		rng,

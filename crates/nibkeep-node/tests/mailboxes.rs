@@ -27,7 +27,7 @@ use nibkeep_testkit::TestRng;
 use crate::common::copies::{DESK, Devices, LAPTOP};
 use crate::common::devices::bytes;
 use crate::common::holders::{
-	A_WHILE, PATIENCE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
+	A_WHILE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
 	wait_until,
 };
 use crate::common::{
@@ -1301,7 +1301,7 @@ fn a_holder_for_a_while_that_finds_nobody_syncs_with_its_mailboxes_and_lets_go()
 	let (why, took) = hold_for_a_while(&devices.desk, Vec::new(), A_WHILE, &on_desk);
 	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
 	assert_eq!(why, HeldUntil::Settled, "it was not alone");
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE, "let go once settled, after {took:?}");
 	assert!(desk_holds(&devices, &content), "the file came");
 }
 
@@ -1326,7 +1326,7 @@ fn a_holder_for_a_while_that_finds_a_device_syncs_with_its_mailboxes_too() {
 	assert!(told(&on_desk, "Synced(", "synced: Ok("), "{on_desk:?}");
 	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
 	assert_eq!(why, HeldUntil::Settled);
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE, "let go once settled, after {took:?}");
 }
 
 #[test]
