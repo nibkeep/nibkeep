@@ -19,7 +19,7 @@ use nibkeep_log::list::MEMBERSHIP;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
-	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER, IN_TREE,
+	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER,
 	ORIGIN_OF, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
 };
 use nibkeep_time::Timestamp;
@@ -921,10 +921,7 @@ impl Library {
 				continue;
 			}
 			// The commits of a folder name it, and stay with it.
-			if state.fields(each)?.contains(&IN_TREE)
-				|| !naming(&IN_TREE, each)?.is_empty()
-				|| kept.is_one(each)?
-			{
+			if kept.is_one(each)? {
 				return Err(NodeError::FolderStays(each.to_string()));
 			}
 			held.push(each);

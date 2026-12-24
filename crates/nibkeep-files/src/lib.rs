@@ -10,7 +10,6 @@ mod changes;
 mod commits;
 mod contents;
 mod folders;
-mod trees;
 mod view;
 
 use nibkeep_base::{EntityId, SpaceId};

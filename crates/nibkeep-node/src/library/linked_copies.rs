@@ -17,9 +17,8 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_std::{
-	CONTENT, COPY_OF, EDIT_OF, FILE, FOUND_ON, FROM_SOURCE, HEIGHT, IN_TREE,
-	MOST_PICTURE_BITS_APART, ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SIZE, SOURCE_PATH, TAKEN,
-	WIDTH,
+	CONTENT, COPY_OF, EDIT_OF, FILE, FOUND_ON, FROM_SOURCE, HEIGHT, MOST_PICTURE_BITS_APART,
+	ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SIZE, SOURCE_PATH, TAKEN, WIDTH,
 };
 use nibkeep_time::Edtf;
 
@@ -238,7 +237,6 @@ impl Library {
 		let file = state.canonical(file)?;
 		if gone(state, file)?
 			|| !state.types(file)?.contains(&FILE)
-			|| !state.current(file, &IN_TREE)?.is_empty()
 			|| self.kept_by_commits(space)?.holds(file)?
 		{
 			return Ok(None);

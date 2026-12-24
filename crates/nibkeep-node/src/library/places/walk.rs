@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use nibkeep_base::{Hash, Hasher};
 
-use super::paths::{is_reserved, tree_path_of};
+use super::paths::{is_reserved, relative_path};
 
 /// The name of the files that say what commits leave out.
 pub(crate) const NIBIGNORE: &str = ".nibignore";
@@ -119,7 +119,7 @@ impl Apart {
 			.path()
 			.strip_prefix(&self.root)
 			.ok()
-			.and_then(|relative| tree_path_of(relative).ok())
+			.and_then(|relative| relative_path(relative).ok())
 			.is_some_and(|path| self.left_out.contains(&path));
 		if left_out {
 			return true;
@@ -191,12 +191,12 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		};
 		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
 		if kind.is_dir() {
-			if let Ok(path) = tree_path_of(relative) {
+			if let Ok(path) = relative_path(relative) {
 				walked.folders.insert(path, entry.path().to_path_buf());
 			}
 			continue;
 		}
-		let path = match tree_path_of(relative) {
+		let path = match relative_path(relative) {
 			Ok(path) => path,
 			Err(why) => {
 				let shown = relative.to_string_lossy().into_owned();
@@ -219,7 +219,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 		.lock()
 		.map_or_default(|mut met| std::mem::take(&mut *met));
 	walked.clones = met.clones;
-	let in_folder = |met: &PathBuf| tree_path_of(met.strip_prefix(root).ok()?).ok();
+	let in_folder = |met: &PathBuf| relative_path(met.strip_prefix(root).ok()?).ok();
 	walked.repositories = met.repositories.iter().filter_map(in_folder).collect();
 	walked.repositories.sort();
 	walked.aside = met.aside.iter().filter_map(in_folder).collect();
@@ -255,7 +255,7 @@ pub(crate) fn ignored(
 				.path()
 				.strip_prefix(&filter.root)
 				.ok()
-				.and_then(|relative| tree_path_of(relative).ok())
+				.and_then(|relative| relative_path(relative).ok())
 			else {
 				return false;
 			};
@@ -274,7 +274,7 @@ pub(crate) fn ignored(
 			continue;
 		}
 		let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
-		if let Ok(path) = tree_path_of(relative)
+		if let Ok(path) = relative_path(relative)
 			&& !taken(&path)
 		{
 			files.push(path);

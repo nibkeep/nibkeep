@@ -6,7 +6,6 @@
 pub(crate) mod copies;
 pub(crate) mod devices;
 pub(crate) mod in_process;
-pub(crate) mod old_trees;
 pub(crate) mod place_rounds;
 pub(crate) mod place_turns;
 

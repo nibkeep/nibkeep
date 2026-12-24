@@ -1,7 +1,7 @@
 //! What a deletion takes: only what whoever deleted could know of.
 
 use nibkeep_model::{Name, Operation, Value, fields};
-use nibkeep_std::{CONTENT, EXECUTABLE, FILE, PARENT_FOLDER, SECRET_FILE, SIZE, TREE_PATH};
+use nibkeep_std::{CONTENT, EXECUTABLE, FILE, IN_FOLDER, PARENT_FOLDER, SECRET_FILE, SIZE};
 use proptest::prelude::*;
 
 use crate::common::{Device, NOTHING, World, listed, sync};
@@ -170,15 +170,14 @@ fn a_migration_running_late_brings_nothing_back() {
 	let top = world.top();
 	let a = world.folder(&mut laptop, "a", top);
 	let file = world.file(&mut laptop, "file", a);
-	world.put(&mut laptop, file, TREE_PATH, Value::Text("file".to_owned()));
-	let path = world.current(&laptop, file, &TREE_PATH);
+	world.put(&mut laptop, file, IN_FOLDER, Value::Reference(a));
+	let earlier = world.current(&laptop, file, &IN_FOLDER);
 	let mut desktop = laptop.clone();
 	world.delete(&mut laptop, a);
 	// A device that had not seen the deletion moves the file to its newer shape.
-	let name = Value::Name(Name::new("file"));
-	let written = world.migrated(file, fields::NAME, name, &path);
-	let names = world.current(&desktop, file, &fields::NAME);
-	let operation = Operation::replace(written, path.into_iter().chain(names));
+	let written = world.migrated(file, PARENT_FOLDER, Value::Reference(a), &earlier);
+	let homes = world.current(&desktop, file, &PARENT_FOLDER);
+	let operation = Operation::replace(written, earlier.into_iter().chain(homes));
 	world.record(&mut desktop, vec![operation]);
 	sync(&mut laptop, &mut desktop);
 	assert_eq!(world.paths(&laptop), NOTHING);

@@ -195,7 +195,6 @@ impl Library {
 		// both make one.
 		let locked = if at == FolderPoint::Now {
 			self.check_not_revoked(space)?;
-			self.check_turned(space, folder)?;
 			let locked = self.lock_places()?;
 			if let Some(root) = self.roots_here(space)?.remove(&folder) {
 				return Err(NodeError::PlaceHereAlready(root));
@@ -440,7 +439,7 @@ impl Library {
 					.path
 					.strip_prefix(root)
 					.ok()
-					.and_then(|relative| super::paths::tree_path_of(relative).ok())
+					.and_then(|relative| super::paths::relative_path(relative).ok())
 					.is_some_and(|path| {
 						state.by_path.contains_key(&path) || state.sealed.contains_key(&path)
 					});

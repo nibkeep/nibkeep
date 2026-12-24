@@ -249,9 +249,13 @@ Every format has reached version 1, and changes only by a new version, which eve
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 
-**Files and folders** ([specification](spec/files.md)) changed several formats at once, in one release, so that no library goes through them twice: one home for each file and folder in place of trees; recipes, packs and compressed blobs; smaller records in the log and state files; and what a sync sends. Every engine reads what the versions before wrote, and writes a replica's files anew as it first opens it. A device with an older engine does not sync with a newer one, so a space's devices are updated together. It is built in this order, and reaches `main` as a whole:
+**Files and folders** ([specification](spec/files.md)) changed several formats at once, in one release, so that no library goes through them twice: one home for each file and folder; recipes, packs and compressed blobs; smaller records in the log and state files; and what a sync sends. Every engine reads what the versions before wrote, and writes a replica's files anew as it first opens it. A device with an older engine does not sync with a newer one, so a space's devices are updated together.
 
-1. homes, names, deletions, and commits that name a state, in the engine and `nib`, with the migrations;
+The folders with commits that 0.4.0 made, called trees, are the one exception: nothing turns them into folders of the new shape. A tree's files show at the top of the space, without its folders and commits, and 0.4.0 still reads them. So a library with trees is made anew, from the folders on the disk.
+
+The new version is built in this order, and reaches `main` as a whole:
+
+1. homes, names, deletions, and commits that name a state, in the engine and `nib`, with the migration to one home;
 2. the new layouts of the log and state files, recipes, small blobs in a database, packs, and purges of some versions;
 3. live places.
 

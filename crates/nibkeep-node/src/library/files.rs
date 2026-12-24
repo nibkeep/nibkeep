@@ -13,7 +13,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Name, Operation, TypeName, Value, fields};
 use nibkeep_std::{
 	ALSO_IN, CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE,
-	IN_FOLDER, IN_TREE, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SIZE,
+	IN_FOLDER, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SIZE,
 	SOURCE_NAME, SOURCE_PATH, TAKEN, VIDEO,
 };
 use nibkeep_time::{Day, Edtf};
@@ -510,10 +510,7 @@ impl Library {
 		// elsewhere.
 		let mut kept = None;
 		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
-			if state.is_deleted(entity)?
-				|| !state.types(entity)?.contains(&FILE)
-				|| !state.current(entity, &IN_TREE)?.is_empty()
-			{
+			if state.is_deleted(entity)? || !state.types(entity)?.contains(&FILE) {
 				return Ok(false);
 			}
 			let kept = match &mut kept {

@@ -287,9 +287,6 @@ pub enum NodeError {
 	/// (technical design: places by commits).
 	#[error("{} is in a folder kept by commits, which record it", .0.display())]
 	InFolder(PathBuf),
-	/// A file to check out that is a folder's, whose own commands write its copies.
-	#[error("{0} is in a folder that this device keeps by commits, whose commands write its copy")]
-	FolderFile(String),
 	/// A folder that this device keeps no copy of.
 	#[error("this device keeps no copy of the folder {0}")]
 	NoPlaceHere(String),
@@ -423,13 +420,6 @@ pub enum NodeError {
 	/// An entity named as a folder that is none.
 	#[error("{0} is not a folder of the space")]
 	NotAFolder(String),
-	/// A tree, the earlier shape of a folder with commits, that no person turned into a folder
-	/// yet: `Library::turn_trees_into_folders` does.
-	#[error(
-		"{0} is a tree, the earlier shape of a folder: turn the space's trees into folders first, \
-		 once every device that holds it runs this version"
-	)]
-	EarlierTree(String),
 	/// A revision that the space does not have.
 	#[error("the folder has no revision {0}")]
 	NoRevision(String),

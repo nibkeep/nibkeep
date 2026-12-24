@@ -58,7 +58,6 @@ fn split_names() -> Migration {
 		of_types: vec![PERSON],
 		replaces: vec![FULL_NAME],
 		reads: Vec::new(),
-		waits_for: None,
 		run: split,
 	}
 }
@@ -96,7 +95,6 @@ fn editions() -> Migration {
 		of_types: vec![BOOK],
 		replaces: vec![PUBLISHED],
 		reads: Vec::new(),
-		waits_for: None,
 		run: to_edition,
 	}
 }
@@ -114,7 +112,6 @@ fn faulty() -> Migration {
 		of_types: vec![PERSON],
 		replaces: vec![FULL_NAME],
 		reads: Vec::new(),
-		waits_for: None,
 		run: again,
 	}
 }
@@ -477,7 +474,6 @@ fn passwords(to: &FieldName) -> Migration {
 		of_types: vec![LOGIN],
 		replaces: vec![OLD_PASSWORD],
 		reads: Vec::new(),
-		waits_for: None,
 		run,
 	}
 }

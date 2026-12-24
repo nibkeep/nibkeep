@@ -329,7 +329,7 @@ impl World {
 		value: Value,
 		from: &[StatementId],
 	) -> Statement {
-		let name = "std.trees-to-folders".parse().expect("a migration's name");
+		let name = "std.one-home".parse().expect("a migration's name");
 		let note = migration::note(&name, from.iter().copied()).expect("replaces some");
 		self.statement(entity, field, value)
 			.with_qualifiers(Qualifiers::new().with(fields::MIGRATED_FROM, note))

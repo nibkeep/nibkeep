@@ -144,38 +144,9 @@ fn a_migrated_entity_has_the_id_that_its_inputs_derive() {
 }
 
 #[test]
-fn what_a_label_says_has_the_id_that_the_entity_it_makes_derives() {
-	let edition = EntityId::from_bytes(counting(16));
-	// `[space, name, edition, 1]` in canonical CBOR, written out by hand.
-	let mut material = vec![0x84];
-	material.extend(uuid(counting(0)));
-	material.push(0x60 + u8::try_from(SPLIT.len()).expect("short"));
-	material.extend(SPLIT.as_bytes());
-	material.extend(uuid(counting(16)));
-	material.push(0x01);
-	let expected =
-		StatementId::from_bytes(derived("nibkeep 2026-11 migrated statements", &material));
-	let id = |space, name: &str, made, n| {
-		migration::labelled_statement_id(space, &name.parse().expect("a name"), made, n)
-	};
-	assert_eq!(id(space(), SPLIT, edition, 1), expected);
-	// The test vector in the data model's specification.
-	assert_eq!(expected.to_string(), "6ebe0310-055e-4ad5-844e-69e932e4c8df");
-	for other in [
-		id(SpaceId::from_bytes(counting(1)), SPLIT, edition, 1),
-		id(space(), "org.example.editions", edition, 1),
-		id(space(), SPLIT, entity(2), 1),
-		id(space(), SPLIT, edition, 0),
-	] {
-		assert_ne!(other, expected);
-	}
-}
-
-#[test]
 fn derived_ids_are_version_4_uuids() {
 	let migration = name(SPLIT);
 	for bytes in [
-		*migration::labelled_statement_id(space(), &migration, entity(1), 0).as_bytes(),
 		*migration::statement_id(space(), &migration, [statement_id(1)], 0).as_bytes(),
 		*migration::entity_id(space(), &migration, entity(1), "edition").as_bytes(),
 	] {
@@ -197,15 +168,8 @@ fn the_note_names_the_migration_and_what_it_replaced() {
 }
 
 #[test]
-fn a_note_names_a_statement_or_says_that_there_is_none() {
-	let migration = name(SPLIT);
-	assert_eq!(migration::note(&migration, []), None);
-	let of_label = migration::note_of_label(&migration);
-	assert_eq!(of_label, text(SPLIT));
-	assert_eq!(
-		migration::read_note(&of_label),
-		Some((migration, Vec::new()))
-	);
+fn a_note_names_at_least_one_statement() {
+	assert_eq!(migration::note(&name(SPLIT), []), None);
 }
 
 #[test]
@@ -214,6 +178,7 @@ fn a_note_in_another_form_reads_as_none() {
 	let lettered = StatementId::from_bytes([0xab; 16]);
 	for note in [
 		text(""),
+		text(SPLIT),
 		text(&format!("{SPLIT} ")),
 		text(&format!("{SPLIT}  {first}")),
 		text(&format!("{SPLIT} {first} ")),

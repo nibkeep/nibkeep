@@ -350,20 +350,6 @@ impl Index {
 		Ok(Self { database })
 	}
 
-	/// Runs `run` in a transaction, which is kept if it succeeds.
-	pub(super) fn in_transaction(
-		&self,
-		run: impl FnOnce(&Transaction<'_>) -> Result<(), NodeError>,
-	) -> Result<(), NodeError> {
-		let transaction = self
-			.database
-			.connection()
-			.unchecked_transaction()
-			.map_err(database_error)?;
-		run(&transaction)?;
-		transaction.commit().map_err(database_error)
-	}
-
 	/// What the index holds of a folder, by path.
 	pub(crate) fn entries(&self, folder: EntityId) -> Result<BTreeMap<String, Entry>, NodeError> {
 		let connection = self.database.connection();
@@ -1381,12 +1367,12 @@ fn version_from(
 }
 
 /// Statements' IDs one after another.
-pub(super) fn ids_into(ids: &BTreeSet<StatementId>) -> Vec<u8> {
+fn ids_into(ids: &BTreeSet<StatementId>) -> Vec<u8> {
 	ids.iter().flat_map(|id| *id.as_bytes()).collect()
 }
 
 /// The statements' IDs written one after another.
-pub(super) fn ids_of(bytes: &[u8]) -> BTreeSet<StatementId> {
+fn ids_of(bytes: &[u8]) -> BTreeSet<StatementId> {
 	bytes
 		.as_chunks::<16>()
 		.0
@@ -1433,11 +1419,11 @@ fn hashes_of(text: &str) -> BTreeSet<Hash> {
 }
 
 /// An entity's ID from its bytes, if they are one.
-pub(super) fn entity_of(bytes: &[u8]) -> Option<EntityId> {
+fn entity_of(bytes: &[u8]) -> Option<EntityId> {
 	<[u8; 16]>::try_from(bytes).ok().map(EntityId::from_bytes)
 }
 
 /// The error of a database that fails.
-pub(super) fn database_error(error: rusqlite::Error) -> NodeError {
+fn database_error(error: rusqlite::Error) -> NodeError {
 	NodeError::Store(nibkeep_store::StoreError::Database(error))
 }
