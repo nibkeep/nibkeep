@@ -708,7 +708,7 @@ fn competing_versions_are_listed_as_competing_alone_on_both_devices() {
 
 #[cfg(unix)]
 #[test]
-fn an_executable_bit_taken_away_while_another_device_deleted_the_file_competes() {
+fn an_executable_bit_taken_away_while_another_device_deleted_the_file_keeps_it() {
 	use std::os::unix::fs::PermissionsExt as _;
 	let mut two = Two::new("place deleted apart, bit taken away", &[("a.txt", b"a\n")]);
 	write(&two.on_laptop, "run.sh", b"echo run\n");
@@ -733,39 +733,12 @@ fn an_executable_bit_taken_away_while_another_device_deleted_the_file_competes()
 	fs::remove_file(two.on_desk.join("run.sh")).expect("deletes");
 	two.commit_on_desk("Desk deletes");
 	two.sync();
-	// The deletion did not see the bit taken away, so the two clash, as for a new version.
-	for library in [&two.laptop, &two.desk] {
+	// The deletion did not see the bit taken away, so the file stays, and nothing clashes.
+	for (library, behind) in [(&two.laptop, &[][..]), (&two.desk, &["run.sh"][..])] {
 		let status = library.place_status(personal, two.folder).expect("status");
-		assert_eq!(status.behind, ["run.sh"]);
+		assert_eq!(status.behind, behind);
+		nibkeep_testkit::assert_empty!(status.conflicts);
 	}
-	let updated = two
-		.laptop
-		.update_place(personal, two.folder)
-		.expect("updates");
-	assert_eq!(updated.conflicts, ["run.sh"]);
-	assert!(two.on_laptop.join("run.sh").exists());
-	// The desk keeps it deleted, until it takes the other side.
-	let updated = two
-		.desk
-		.update_place(personal, two.folder)
-		.expect("updates");
-	assert_eq!(updated.conflicts, ["run.sh"]);
-	assert!(!two.on_desk.join("run.sh").exists());
-	two.desk
-		.resolve_in_folder(
-			personal,
-			two.folder,
-			"run.sh",
-			nibkeep_node::Resolution::Theirs,
-		)
-		.expect("settles");
-	let mode = fs::metadata(two.on_desk.join("run.sh"))
-		.expect("written back")
-		.permissions()
-		.mode();
-	assert_eq!(mode & 0o111, 0, "{mode:o}");
-	two.commit_on_desk("Desk keeps it");
-	two.sync();
 	for (library, root) in [(&two.laptop, &two.on_laptop), (&two.desk, &two.on_desk)] {
 		library.update_place(personal, two.folder).expect("updates");
 		let status = library.place_status(personal, two.folder).expect("status");

@@ -845,7 +845,7 @@ fn an_executable_bit_set_on_one_device_and_an_edit_on_another_both_count() {
 	use std::os::unix::fs::PermissionsExt;
 	let mut devices = Devices::new("bit and edit", 3, &[("run.sh", b"echo\n")]);
 	let mode = |devices: &Devices, device: usize| {
-		fs::metadata(devices.roots[device].join("run.sh"))
+		std::fs::metadata(devices.roots[device].join("run.sh"))
 			.expect("looks")
 			.permissions()
 			.mode()
@@ -853,7 +853,7 @@ fn an_executable_bit_set_on_one_device_and_an_edit_on_another_both_count() {
 	};
 	std::fs::set_permissions(
 		devices.roots[LAPTOP].join("run.sh"),
-		fs::Permissions::from_mode(0o755),
+		std::fs::Permissions::from_mode(0o755),
 	)
 	.expect("sets the bit");
 	devices.commit(LAPTOP);
