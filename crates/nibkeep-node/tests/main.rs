@@ -43,6 +43,7 @@ mod place_crashes;
 mod place_devices;
 mod place_git;
 mod place_history;
+mod place_homes;
 mod place_secrets;
 mod places;
 mod planner;

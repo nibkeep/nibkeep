@@ -256,8 +256,12 @@ fn nothing_is_recorded_in_a_tree_before_it_is_turned() {
 	refused(copy.map(drop));
 	// Its folder is found, and starts no other.
 	refused(library.place_at(personal, &root).map(drop));
-	refused(library.would_start_place(personal, &root).map(drop));
-	refused(library.would_start_place(personal, &around).map(drop));
+	refused(library.would_start_place((personal, None), &root).map(drop));
+	refused(
+		library
+			.would_start_place((personal, None), &around)
+			.map(drop),
+	);
 	// Only a person's word turns it: not what moves other values by itself.
 	assert_eq!(
 		library

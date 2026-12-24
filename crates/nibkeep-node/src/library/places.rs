@@ -507,16 +507,20 @@ pub struct PlaceStarted {
 }
 
 impl Library {
-	/// Whether a folder of the space could start at `at`, and how much it would take in: for
-	/// asking the person first, as [`Library::start_place`] makes the files there the space's
-	/// copies.
+	/// Whether [`Library::start_place_with`] could make the folder at `at` a place, in the
+	/// folder `home` of the space, or at its top, and how much it would take in: for asking the
+	/// person first, as it makes the files there the space's copies.
 	///
 	/// # Errors
 	///
-	/// As [`Library::start_place`], before it writes anything.
-	pub fn would_start_place(&self, space: SpaceId, at: &Path) -> Result<StartPreview, NodeError> {
-		self.space(space)?;
+	/// As [`Library::start_place_with`], before it writes anything.
+	pub fn would_start_place(
+		&self,
+		(space, home): (SpaceId, Option<EntityId>),
+		at: &Path,
+	) -> Result<StartPreview, NodeError> {
 		let root = self.checked_new_root(at)?;
+		self.home_for_new(space, home)?;
 		let walked = walk::walk(&root, &BTreeSet::new(), &self.apart());
 		Ok(StartPreview {
 			files: walked.found.len(),
@@ -544,18 +548,20 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<PlaceStarted, NodeError> {
-		self.start_place_with(space, at, &Commit::new(message), wall_millis, rng)
+		self.start_place_with((space, None), at, &Commit::new(message), wall_millis, rng)
 	}
 
-	/// Makes the folder at `at` a place, as [`Library::start_place`] does, with the first
-	/// commit's message and the Git repositories in it, as Git describes them, from `commit`.
+	/// Makes the folder at `at` a place, as [`Library::start_place`] does, in the folder `home`
+	/// of the space, or at its top, with the first commit's message and the Git repositories in
+	/// it, as Git describes them, from `commit`.
 	///
 	/// # Errors
 	///
-	/// As [`Library::start_place`].
+	/// As [`Library::start_place`]; [`NodeError::NotAFolder`] if `home` is none, and
+	/// [`NodeError::OnceHere`] if this device keeps `home`, or a folder it is in, already.
 	pub fn start_place_with(
 		&mut self,
-		space: SpaceId,
+		(space, home): (SpaceId, Option<EntityId>),
 		at: &Path,
 		commit: &Commit<'_>,
 		wall_millis: u64,
@@ -564,19 +570,20 @@ impl Library {
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
 		let root = self.checked_new_root(at)?;
+		let home = self.home_for_new(space, home)?;
 		self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
 		let name = root
 			.file_name()
 			.map(|name| name.to_string_lossy().into_owned())
 			.filter(|name| !name.is_empty())
 			.unwrap_or_else(|| "Folder".to_owned());
-		// The commit's first part makes the folder, at the top of the space.
+		// The commit's first part makes the folder.
 		let (folder, making) = self.new_entity(
 			space,
 			&[FOLDER],
 			vec![
 				NewValue::new(fields::NAME, Value::Name(Name::new(&name))),
-				NewValue::new(PARENT_FOLDER, Value::Reference(top(space))),
+				NewValue::new(PARENT_FOLDER, Value::Reference(home)),
 			],
 			rng,
 		)?;
@@ -613,7 +620,7 @@ impl Library {
 			}
 			folders.push(CommittedFolder {
 				id: folder,
-				name: self.name(space, folder)?,
+				name: self.folder_name(space, folder)?,
 				root: roots.get(&folder).cloned(),
 			});
 		}
@@ -621,10 +628,28 @@ impl Library {
 		Ok(folders)
 	}
 
-	/// Finds a folder in whichever space holds it, or in the space chosen, if one is, by its
-	/// ID, the start of its ID, or its name, in any case, as [`Library::locate`] finds an
-	/// entity, but among folders alone: a space, a Git repository or a file that has the
-	/// folder's name is never taken for it.
+	/// The name of a folder of a space, or of the space for its top, if it has one.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library has no such space, or the space cannot be read.
+	pub fn folder_name(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+	) -> Result<Option<String>, NodeError> {
+		if folder == top(space) {
+			self.space_name(space)
+		} else {
+			self.name(space, folder)
+		}
+	}
+
+	/// Finds a folder in whichever space holds it, or in the space chosen, if one is: by its
+	/// ID; by its path in the space, with `/` between names; or by the start of its ID, or its
+	/// name, in any case, as [`Library::locate`] finds an entity, but among folders alone, so
+	/// that a file or a Git repository of the name is never taken for it. Where no folder is
+	/// found, a space's name or ID finds the whole space, by its top, once the space arrived.
 	///
 	/// # Errors
 	///
@@ -636,9 +661,25 @@ impl Library {
 			Some(chosen) => vec![chosen],
 			None => self.spaces(),
 		};
+		let id = reference.parse::<EntityId>().ok();
+		if let Some(&space) = spaces.iter().find(|space| Some(top(**space)) == id) {
+			return Ok((space, top(space)));
+		}
 		let mut found = Vec::new();
+		if id.is_none() {
+			for &space in &spaces {
+				let at = self.folder_at_path(space, reference)?;
+				found.extend(at.map(|folder| (space, folder)));
+			}
+		}
+		if let [only] = found.as_slice() {
+			return Ok(*only);
+		}
 		let mut others = false;
-		for space in spaces {
+		for &space in &spaces {
+			if !found.is_empty() {
+				break;
+			}
 			let candidates = match self.find_entity(space, reference) {
 				Ok(entity) => vec![entity],
 				Err(NodeError::Ambiguous { candidates, .. }) => candidates,
@@ -666,6 +707,15 @@ impl Library {
 				found = kept;
 			}
 		}
+		if found.is_empty() {
+			match self.find_space(reference) {
+				Ok(space) if spaces.contains(&space) && self.has_arrived(space)? => {
+					return Ok((space, top(space)));
+				}
+				Err(error @ NodeError::SpacesNamed(_)) => return Err(error),
+				_ => {}
+			}
+		}
 		match found.as_slice() {
 			[only] => Ok(*only),
 			[] if others => Err(NodeError::NotAFolder(reference.to_owned())),
@@ -675,6 +725,15 @@ impl Library {
 				candidates: found.iter().map(|&(_, folder)| folder).collect(),
 			}),
 		}
+	}
+
+	/// The folder at a path from the top of a space, with `/` between names, if one is there.
+	fn folder_at_path(&self, space: SpaceId, path: &str) -> Result<Option<EntityId>, NodeError> {
+		let reading = self.reading_folders(space)?;
+		self.space(space)?.stored.reading(|stored| {
+			let folders = Folders::read(stored.log().state(), space, &reading.changes)?;
+			folders.folder_at(path)
+		})
 	}
 
 	/// The folder of a space whose place on this device holds `at`, or is it, if there is one.
@@ -701,9 +760,33 @@ impl Library {
 		};
 		Ok(Some(CommittedFolder {
 			id: folder,
-			name: self.name(space, folder)?,
+			name: self.folder_name(space, folder)?,
 			root: Some(root.clone()),
 		}))
+	}
+
+	/// How many files, links, repositories and folders an entity holds, at any depth: none if
+	/// it is no folder. A deletion of the folder would take them all, so a program that shows
+	/// none of them asks this first ([files: deletions]).
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library has no such space, or the space cannot be read.
+	///
+	/// [files: deletions]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#3-deletions
+	pub fn held_in_folder(&self, space: SpaceId, folder: EntityId) -> Result<usize, NodeError> {
+		let reading = self.reading_folders(space)?;
+		self.space(space)?.stored.reading(|stored| {
+			let state = stored.log().state();
+			let folder = state.canonical(folder)?;
+			let folders = Folders::read(state, space, &reading.changes)?;
+			if !folders.is_folder(folder) {
+				return Ok(0);
+			}
+			let contents = folders.contents(folder)?;
+			let at_paths = (contents.paths.values()).map(|at| at.folders.len() + at.files.len());
+			Ok(at_paths.sum::<usize>() + contents.apart.len())
+		})
 	}
 
 	/// The files and links of a folder, as the library has them now, ordered by path. Of
@@ -1343,6 +1426,65 @@ impl Library {
 			return Err(NodeError::GitRepositoryHere(root));
 		}
 		Ok(root)
+	}
+
+	/// The folder of a space that a new place is made in, `home` or the top, checked.
+	fn home_for_new(&self, space: SpaceId, home: Option<EntityId>) -> Result<EntityId, NodeError> {
+		let home = self.check_folder(space, home.unwrap_or(top(space)))?;
+		if home != top(space) {
+			self.check_turned(space, home)?;
+		}
+		self.check_once_here(space, home)?;
+		Ok(home)
+	}
+
+	/// Refuses a folder of a space that is on this device with one it is in, or is itself.
+	fn check_once_here(&self, space: SpaceId, folder: EntityId) -> Result<(), NodeError> {
+		let on_the_way = self.with_its_homes(space, [folder])?.remove(&folder);
+		let here = self.roots_here(space)?;
+		match (on_the_way.iter().flatten()).find_map(|folder| here.get(folder)) {
+			Some(root) => Err(NodeError::OnceHere(root.clone())),
+			None => Ok(()),
+		}
+	}
+
+	/// Refuses a folder of a space to write here that is on this device with one it is in, or
+	/// that one kept here is in.
+	pub(super) fn check_apart_here(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+	) -> Result<(), NodeError> {
+		self.check_once_here(space, folder)?;
+		let here = self.roots_here(space)?;
+		let ways = self.with_its_homes(space, here.keys().copied())?;
+		match here.iter().find(|(kept, _)| ways[kept].contains(&folder)) {
+			Some((_, root)) => Err(NodeError::OnceHere(root.clone())),
+			None => Ok(()),
+		}
+	}
+
+	/// Each folder of a space with the folders it is in, itself first and the top last.
+	fn with_its_homes(
+		&self,
+		space: SpaceId,
+		folders: impl IntoIterator<Item = EntityId>,
+	) -> Result<BTreeMap<EntityId, Vec<EntityId>>, NodeError> {
+		let reading = self.reading_folders(space)?;
+		self.space(space)?.stored.reading(|stored| {
+			let read = Folders::read(stored.log().state(), space, &reading.changes)?;
+			let mut ways = BTreeMap::new();
+			for folder in folders {
+				let mut way = vec![folder];
+				let mut at = folder;
+				while at != read.top() {
+					at = read.home(at)?;
+					way.push(at);
+				}
+				ways.insert(folder, way);
+			}
+			Ok(ways)
+		})
 	}
 
 	/// The record of a new place of the folder `folder`, at `root` on this device, by commits,

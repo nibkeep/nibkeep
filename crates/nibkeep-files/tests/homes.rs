@@ -3,7 +3,7 @@
 use nibkeep_files::{DEEPEST, Folders, Kind, NoPath};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{Name, Operation, Value, fields};
-use nibkeep_std::{BOOK, FILE, FOLDER, PARENT_FOLDER, SECRET_FILE};
+use nibkeep_std::{ATTACHED_TO, BOOK, FILE, FOLDER, PARENT_FOLDER, SECRET_FILE};
 
 use crate::common::{Device, World, listed, sync};
 
@@ -24,6 +24,37 @@ fn the_move_recorded_last_counts() {
 	assert_eq!(world.current(&laptop, file, &PARENT_FOLDER).len(), 2);
 	assert_eq!(world.home(&laptop, file), a);
 	assert_eq!(world.paths(&desktop), ["a/", "a/file", "b/"]);
+}
+
+#[test]
+fn a_file_attached_to_a_record_is_in_a_folder_only_once_put_in_one() {
+	let mut world = World::new("attached");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let folder = world.folder(&mut laptop, "Papers", top);
+	let record = world.entity();
+	let is_book = world.statement(record, fields::TYPE, Value::Text(BOOK.to_string()));
+	world.record(&mut laptop, vec![Operation::assert(is_book)]);
+	let scan = world.entity();
+	let said = [
+		(fields::TYPE, Value::Text(SECRET_FILE.to_string())),
+		(fields::NAME, Value::Name(Name::new("passport.pdf"))),
+		(ATTACHED_TO, Value::Reference(record)),
+	]
+	.map(|(field, value)| Operation::assert(world.statement(scan, field, value)));
+	world.record(&mut laptop, said.to_vec());
+	// A place of the whole space writes no copy of it.
+	assert_eq!(world.paths(&laptop), ["Papers/"]);
+	nibkeep_testkit::assert_empty!(world.contents(&laptop, top).apart);
+	let mut desktop = laptop.clone();
+	world.move_to(&mut laptop, scan, folder);
+	assert_eq!(world.paths(&laptop), ["Papers/", "Papers/passport.pdf"]);
+	world.move_to(&mut laptop, scan, top);
+	assert_eq!(world.paths(&laptop), ["Papers/", "passport.pdf"]);
+	// Attached to nothing any more, it is a file as any other.
+	let attached = world.current(&desktop, scan, &ATTACHED_TO);
+	world.record(&mut desktop, vec![Operation::retract(scan, attached)]);
+	assert_eq!(world.paths(&desktop), ["Papers/", "passport.pdf"]);
 }
 
 #[test]

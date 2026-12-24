@@ -125,8 +125,8 @@ pub enum FolderCommand {
 	Log {
 		/// The file, link or Git repository, as the space names it now.
 		path: Option<PathBuf>,
-		/// The folder of the space, by its name or ID, instead of the one here; the path is
-		/// then the folder's.
+		/// The folder of the space, by its path there, its name or its ID, instead of the one
+		/// here; the path is then the folder's.
 		#[arg(long, value_name = "FOLDER")]
 		folder: Option<String>,
 	},
@@ -153,7 +153,8 @@ pub enum FolderCommand {
 		/// The revision to compare to, with --from.
 		#[arg(long = "to", id = "until", value_name = "REVISION", requires = "since")]
 		until: Option<String>,
-		/// The folder of the space, by its name or ID, instead of the one here.
+		/// The folder of the space, by its path there, its name or its ID, instead of the one
+		/// here.
 		#[arg(long, value_name = "FOLDER")]
 		folder: Option<String>,
 		/// Shows the lines of secret files too, asking for the secrets' passphrase.
@@ -183,8 +184,8 @@ pub enum FolderCommand {
 	Blame {
 		/// The file, as the space names it now.
 		path: PathBuf,
-		/// The folder of the space, by its name or ID, instead of the one here; the path is
-		/// then the folder's.
+		/// The folder of the space, by its path there, its name or its ID, instead of the one
+		/// here; the path is then the folder's.
 		#[arg(long, value_name = "FOLDER")]
 		folder: Option<String>,
 		/// Blames a secret file too, asking for the secrets' passphrase.
@@ -264,7 +265,8 @@ pub enum FolderCommand {
 	/// repositories there stay as they are, and what the space does not have, the next commit
 	/// takes in, unless a `.nibignore` file leaves it out.
 	Clone {
-		/// The folder of the space, by its name or ID.
+		/// The folder of the space, by its path there, such as `Work/Site`, its name or its ID;
+		/// or a whole space, by its name or its ID.
 		folder: String,
 		/// Where to: without it, a folder of its name in the current folder.
 		#[arg(value_name = "PATH")]
@@ -554,16 +556,29 @@ pub(crate) fn secrets_command<E: Environment>(
 	secrets_output(&listed, json, output)
 }
 
+/// What `nib init` in a library is given.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Start<'a> {
+	/// The folder on the disk; without it, the current one.
+	pub(crate) at: Option<&'a Path>,
+	/// The folder of a space to put it in; without it, the top of the space chosen.
+	pub(crate) home: Option<&'a str>,
+	/// The first revision's message.
+	pub(crate) message: Option<&'a str>,
+	/// Whether not to ask.
+	pub(crate) yes: bool,
+}
+
 /// Runs `nib init` in the library in `library_folder`: makes the folder given, or the current
 /// one, a place by commits, once the person agrees, unless `yes`.
 pub(crate) fn init_command<E: Environment>(
 	library: &mut Library,
-	(library_folder, (folder, message, yes)): (&Path, (Option<&Path>, Option<&str>, bool)),
+	(library_folder, start): (&Path, Start<'_>),
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
-	let folder = match folder {
+	let folder = match start.at {
 		Some(folder) => absolute(folder, environment)?,
 		None => current_dir(environment)?,
 	};
@@ -576,10 +591,9 @@ pub(crate) fn init_command<E: Environment>(
 	)? {
 		return Ok(());
 	}
-	let start = (folder.as_path(), message, yes);
 	start_command(
 		library,
-		(library_folder, start),
+		(library_folder, &folder, start),
 		json,
 		(environment, timings),
 		output,
@@ -634,7 +648,7 @@ fn rewrite_pointer<E: Environment>(
 		return Ok(true);
 	}
 	let name = library
-		.name(space, folder.id)?
+		.folder_name(space, folder.id)?
 		.unwrap_or_else(|| short(folder.id));
 	if matches!(settled, Settled::Written(_)) {
 		writeln!(
@@ -1380,7 +1394,7 @@ fn folder_named_after(
 	space: nibkeep_base::SpaceId,
 	folder: EntityId,
 ) -> Result<String, CliError> {
-	let named = library.name(space, folder)?.filter(|name| {
+	let named = library.folder_name(space, folder)?.filter(|name| {
 		!name.is_empty()
 			&& name != "."
 			&& name != ".."
@@ -1731,27 +1745,35 @@ fn point_given<E: Environment>(
 	Ok(FolderPoint::Now)
 }
 
-/// Makes `at` a place, as `nib init` in a library does: asks the person first, unless `yes`,
-/// then starts the folder, and names the library in `library_folder` there, where commands in
-/// the place would not find it otherwise.
+/// Makes `at` a place, as `nib init` in a library does: asks the person first, unless told
+/// not to, then starts the folder, and names the library in `library_folder` there, where
+/// commands in the place would not find it otherwise.
 fn start_command<E: Environment>(
 	library: &mut Library,
-	(library_folder, (folder, message, yes)): (&Path, (&Path, Option<&str>, bool)),
+	(library_folder, at, start): (&Path, &Path, Start<'_>),
 	json: bool,
 	(environment, timings): (&mut E, &mut Timings),
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
+	let home = match start.home {
+		Some(named) => {
+			let (space, folder) = library.locate_folder(named)?;
+			library.choose_space(Some(space))?;
+			Some(folder)
+		}
+		None => None,
+	};
 	let space = library.default_space();
-	let preview = library.would_start_place(space, folder)?;
+	let preview = library.would_start_place((space, home), at)?;
 	// Nothing starts where the file that names the library could not go.
 	let ceiling = environment.ceiling();
-	if let Ok(root) = nibkeep_node::resolved_path(folder)
+	if let Ok(root) = nibkeep_node::resolved_path(at)
 		&& pointer::needed(&root, library_folder, ceiling.as_deref())
 	{
 		pointer::check_place(&root)?;
 	}
 	// With --json, nib runs for a program, which is not asked.
-	if !yes {
+	if !start.yes {
 		let repositories = if preview.repositories.is_empty() {
 			String::new()
 		} else {
@@ -1767,7 +1789,7 @@ fn start_command<E: Environment>(
 		let question = format!(
 			"{} in {} ({}) become copies of a new folder of the space{repositories}: a purge of a file's content deletes its copy where it was not edited. Add the folder? [y/N] ",
 			count(preview.files, "file", "files"),
-			folder.display(),
+			at.display(),
 			bytes(preview.bytes),
 		);
 		let answer = if json {
@@ -1781,10 +1803,11 @@ fn start_command<E: Environment>(
 			return Err(CliError::UnconfirmedStart);
 		}
 	}
-	let described = Git::from_template(&environment.git()).describe(folder, &preview.repositories);
-	let commit = Commit::new(message).with_repositories(&described);
+	let described = Git::from_template(&environment.git()).describe(at, &preview.repositories);
+	let commit = Commit::new(start.message).with_repositories(&described);
 	let now = environment.now();
-	let started = match library.start_place_with(space, folder, &commit, now, environment.rng()) {
+	let started = match library.start_place_with((space, home), at, &commit, now, environment.rng())
+	{
 		Err(NodeError::SecretsNeeded(paths)) => {
 			secrets_for(
 				library,
@@ -1792,7 +1815,7 @@ fn start_command<E: Environment>(
 				NodeError::SecretsNeeded(paths),
 			)?;
 			let now = environment.now();
-			library.start_place_with(space, folder, &commit, now, environment.rng())?
+			library.start_place_with((space, home), at, &commit, now, environment.rng())?
 		}
 		started => started?,
 	};
@@ -1815,7 +1838,7 @@ fn start_command<E: Environment>(
 		);
 	}
 	let name = library
-		.name(space, started.folder)?
+		.folder_name(space, started.folder)?
 		.unwrap_or_else(|| short(started.folder));
 	let as_revision = started
 		.committed

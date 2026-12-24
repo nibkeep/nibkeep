@@ -471,7 +471,7 @@ fn only_an_admin_s_folder_sets_up_a_space_s_secrets_and_another_member_leaves_it
 	);
 	let started = bea
 		.start_place_with(
-			space,
+			(space, None),
 			&root,
 			&Commit::new(Some("Start")).leaving_secrets(),
 			at + 4_000,

@@ -61,6 +61,8 @@ A folder that holds a Git repository is recorded as a reference to it: its name 
 
 What still has a path in a tree is where that path says ([section 10](#10-trees-the-earlier-shape)).
 
+What is attached to a record, by a current value of `std.attached-to`, is in no folder, not even at the top, unless some statement, current or past, named a home for it. So a place of a whole space writes no plain copy of a scan that belongs to a login, unless the person put it in a folder.
+
 So the move recorded last counts, two folders moved into each other apart make no loop, and every replica skips the same move. A retraction moves nothing: a program that moves something to the top names the top. References lead to the entity that another was merged into ([Data model](model.md#7-entities)).
 
 **The name** is the current value of `org.nibkeep.name` recorded last, and of those recorded at once, the one with the greatest ID. Names of these types are never competing values nor conflicts ([Data model](model.md#6-current-values)): of two names given apart, the later one counts, and history keeps both.

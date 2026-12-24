@@ -196,6 +196,14 @@ impl World {
 		listed(&self.contents(of, self.top()))
 	}
 
+	/// The folder at a path from the top, as a device has it.
+	pub(crate) fn folder_at(&self, of: &Device, path: &str) -> Option<EntityId> {
+		let state = self.state(of);
+		let here = self.here(of);
+		let folders = Folders::read(&state, self.space, &here).infallible();
+		folders.folder_at(path).infallible()
+	}
+
 	/// The home of something, as a device has it.
 	pub(crate) fn home(&self, of: &Device, entity: EntityId) -> EntityId {
 		let state = self.state(of);

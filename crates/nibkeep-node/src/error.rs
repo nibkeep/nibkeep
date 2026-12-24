@@ -297,6 +297,13 @@ pub enum NodeError {
 	/// inside another.
 	#[error("{} is in a folder kept by commits, or holds one, and one is never inside another", .0.display())]
 	PlaceInPlace(PathBuf),
+	/// A folder to keep on this device that is in one it keeps already, here, or holds it: a
+	/// folder is on a device once.
+	#[error(
+		"this device keeps {} by commits already, which holds the folder or is in it, and a folder is on a device once",
+		.0.display()
+	)]
+	OnceHere(PathBuf),
 	/// A folder to make a place that holds a Git repository, which commits record as a
 	/// reference to its remotes rather than file by file.
 	#[error(

@@ -229,6 +229,34 @@ where
 		Ok(contents)
 	}
 
+	/// The folder at a path from the top of the space, with `/` between names: of several of
+	/// one name and place, shown as one, the one made first. `None` if no folder is there, or
+	/// none that is not deleted.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn folder_at(&self, path: &str) -> Result<Option<EntityId>, C::Error> {
+		let mut level = vec![(self.top(), Taken::new())];
+		for name in path.split('/') {
+			let name = Some(composed(name)).filter(|name| is_name(name));
+			let mut next = Vec::new();
+			for (folder, taken) in &level {
+				for &inside in self.folders_in(*folder) {
+					let child = self.child(inside, Kind::Folder, taken)?;
+					if name.is_some() && child.name == name && self.is_shown(&child)? {
+						next.push(child);
+					}
+				}
+			}
+			next.sort_by_key(|child| child.made);
+			level = (next.into_iter())
+				.map(|child| (child.entity, child.taken))
+				.collect();
+		}
+		Ok(level.first().map(|(folder, _)| *folder))
+	}
+
 	/// The folders shown as one with `folder`, each with the deletions that take it, in the
 	/// order they were made; and whether `folder` is deleted, with all it holds. A folder that
 	/// is deleted, or whose name no path can hold, is shown with no other.

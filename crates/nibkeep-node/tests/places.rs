@@ -119,7 +119,7 @@ fn starting_a_folder_commits_its_files_in_parts_after_one_with_its_revision() {
 	}
 	let personal = library.personal_space();
 	let preview = library
-		.would_start_place(personal, &root)
+		.would_start_place((personal, None), &root)
 		.expect("would start");
 	assert_eq!(preview.files, if cfg!(unix) { 5 } else { 4 });
 	assert_eq!(preview.bytes, 8 + 10 + 9 + 7);
@@ -221,13 +221,13 @@ fn a_place_is_never_inside_another_nor_a_git_repository() {
 		Err(NodeError::PlaceInPlace(_))
 	));
 	assert!(matches!(
-		library.would_start_place(personal, root.parent().expect("a parent")),
+		library.would_start_place((personal, None), root.parent().expect("a parent")),
 		Err(NodeError::PlaceInPlace(_))
 	));
 	let repository = scratch("places apart, repository");
 	fs::create_dir(repository.join(".git")).expect("makes a repository");
 	assert!(matches!(
-		library.would_start_place(personal, &repository),
+		library.would_start_place((personal, None), &repository),
 		Err(NodeError::GitRepositoryHere(_))
 	));
 }
@@ -1564,13 +1564,13 @@ fn no_place_is_in_the_library_s_own_folder_or_in_git_s() {
 	let inside = directory.join("inside");
 	fs::create_dir_all(&inside).expect("makes a folder");
 	assert!(matches!(
-		library.would_start_place(personal, &inside),
+		library.would_start_place((personal, None), &inside),
 		Err(NodeError::NoPlaceAllowed(_))
 	));
 	let hooks = scratch("place reserved folders, repository").join(".git/hooks");
 	fs::create_dir_all(&hooks).expect("makes a repository");
 	assert!(matches!(
-		library.would_start_place(personal, &hooks),
+		library.would_start_place((personal, None), &hooks),
 		Err(NodeError::NoPlaceAllowed(_))
 	));
 	// A place that holds the library leaves the library out, whatever its name.

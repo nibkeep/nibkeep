@@ -197,6 +197,7 @@ impl Library {
 			if let Some(root) = self.roots_here(space)?.remove(&folder) {
 				return Err(NodeError::PlaceHereAlready(root));
 			}
+			self.check_apart_here(space, folder)?;
 			Some(locked)
 		} else {
 			None

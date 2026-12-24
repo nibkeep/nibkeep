@@ -61,6 +61,38 @@ fn folders_of_one_name_made_apart_are_shown_as_one() {
 }
 
 #[test]
+fn a_path_leads_to_the_folder_that_is_there() {
+	let mut world = World::new("folder at");
+	let (mut laptop, mut desktop) = (Device::default(), Device::default());
+	let top = world.top();
+	let work = world.folder(&mut laptop, "Work", top);
+	let site = world.folder(&mut laptop, "Se\u{301}rie", work);
+	world.file(&mut laptop, "notes", work);
+	let old = world.folder(&mut laptop, "Old", work);
+	world.record_at(&mut desktop, 5000, vec![]);
+	let other = world.folder(&mut desktop, "Work", top);
+	let only_there = world.folder(&mut desktop, "Desktop", other);
+	sync(&mut laptop, &mut desktop);
+	world.delete(&mut laptop, old);
+	for (path, folder) in [
+		("Work", Some(work)),
+		("Work/S\u{e9}rie", Some(site)),
+		("Work/Se\u{301}rie", Some(site)),
+		// Two folders of one name are one, with what both hold.
+		("Work/Desktop", Some(only_there)),
+		("Work/Old", None),
+		("Work/notes", None),
+		("work", None),
+		("S\u{e9}rie", None),
+		("Work//Desktop", None),
+		("Work/../Work", None),
+		("", None),
+	] {
+		assert_eq!(world.folder_at(&laptop, path), folder, "{path}");
+	}
+}
+
+#[test]
 fn a_deleted_folder_is_shown_with_no_other_of_its_name() {
 	let mut world = World::new("a deleted one");
 	let mut laptop = Device::default();

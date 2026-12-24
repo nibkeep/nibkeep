@@ -292,7 +292,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 ### Places by commits
 
-- **A place inside another place is refused.** The outer one is to have a link to the folder's own place instead ([places](Technical-design.md#151-places)), which is not built yet.
+- **A place inside another place is refused,** and so is a place of a folder that holds one kept on the device, or lies in one. The outer one is to have a link to the folder's own place instead ([places](Technical-design.md#151-places)), which is not built yet. Until then, a folder kept on the device that moves into another one kept there is written in both, and each copy commits for itself.
 - **A revision has no name,** so lists show it by its type; `nib log` and `nib show` show its message.
 - **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
 - **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#155-places-by-commits)).

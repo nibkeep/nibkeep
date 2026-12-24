@@ -301,6 +301,15 @@ pub enum Command {
 		/// The folder to keep; without it, the current one.
 		#[arg(conflicts_with = "making")]
 		folder: Option<PathBuf>,
+		/// The folder of a space to put it in, by its path there, its name or its ID; without
+		/// it, the top of the space chosen.
+		#[arg(
+			long = "in",
+			id = "in",
+			value_name = "FOLDER",
+			conflicts_with = "making"
+		)]
+		within: Option<String>,
 		/// The message of its first revision.
 		#[arg(short, long, conflicts_with = "making")]
 		message: Option<String>,
@@ -2660,6 +2669,17 @@ pub enum CliError {
 	/// Starting a folder was not confirmed.
 	#[error("no folder was added; add --yes to add it")]
 	UnconfirmedStart,
+	/// Deleting a folder that holds something, which the command does not show.
+	#[error(
+		"{name} holds {}, which would be deleted with it unseen; delete them first, one by one or in a copy of the folder, which nib clone writes",
+		output::count(*held, "file or folder", "files and folders")
+	)]
+	FolderHolds {
+		/// The folder, as the command named it.
+		name: String,
+		/// How many files and folders are in it.
+		held: usize,
+	},
 	/// Pinning a folder that holds no Git repository with a commit.
 	#[error("{} holds no Git repository with a commit to pin", .0.display())]
 	NoGitCommit(PathBuf),
@@ -3236,10 +3256,9 @@ fn run_command<E: Environment>(
 		Command::Migrate { yes, trees: true } => {
 			turn_trees_command(&mut library, *yes, cli.json, environment, output)
 		}
-		Command::Migrate {
-			yes,
-			trees: false,
-		} => migrate_command(&mut library, *yes, cli.json, environment, output),
+		Command::Migrate { yes, trees: false } => {
+			migrate_command(&mut library, *yes, cli.json, environment, output)
+		}
 		_ => library_command(&mut library, cli, &folder, environment, timings, output),
 	};
 	// An entity named ambiguously is told apart by what the library knows of each.
@@ -3298,6 +3317,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 	}
 	if let Command::Init {
 		folder,
+		within,
 		message,
 		yes,
 		..
@@ -3314,7 +3334,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 			.chain(here.as_deref())
 			.collect();
 		let given = cli.library.as_deref();
-		let alone = folder.is_none() && message.is_none() && !yes;
+		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes;
 		let found = match library_folder_from(given, &places, environment) {
 			// A file there that names no library, as after the library's folder moved, is
 			// written again, in the current folder's library.
@@ -3628,11 +3648,17 @@ fn folder_command<E: Environment>(
 	match &cli.command {
 		Command::Init {
 			folder: target,
+			within,
 			message,
 			yes,
 			..
 		} => {
-			let start = (target.as_deref(), message.as_deref(), *yes);
+			let start = folders::Start {
+				at: target.as_deref(),
+				home: within.as_deref(),
+				message: message.as_deref(),
+				yes: *yes,
+			};
 			folders::init_command(
 				library,
 				(folder, start),
@@ -6377,6 +6403,15 @@ fn edit_command<E: Environment>(
 	};
 	let mut edits = edits(changes, (forms, replacing), &view, library, space)?;
 	if *delete {
+		// A deletion of a folder takes all that the library holds in it, and a program deletes
+		// only what it showed.
+		let held = library.held_in_folder(space, id)?;
+		if held > 0 {
+			return Err(CliError::FolderHolds {
+				name: entity.clone(),
+				held,
+			});
+		}
 		edits.push(Edit::Delete);
 	}
 	if *restore {

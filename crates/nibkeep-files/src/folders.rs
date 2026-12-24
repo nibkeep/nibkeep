@@ -7,7 +7,8 @@ use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, State, TypeName, Value, fields};
 use nibkeep_std::{
-	FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK, TREE,
+	ATTACHED_TO, FILE, FOLDER, GIT_REPOSITORY, IN_TREE, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK,
+	TREE,
 };
 use nibkeep_time::Timestamp;
 
@@ -168,7 +169,8 @@ where
 	}
 
 	/// What an entity is, if folders hold such: whatever once was a folder or a secret file
-	/// stays one. What names a tree but has no path there is in no folder.
+	/// stays one. What names a tree but has no path there is in no folder, nor is what is
+	/// attached to a record and was never put in one.
 	///
 	/// # Errors
 	///
@@ -200,12 +202,18 @@ where
 		if self.trees.files.contains_key(&entity) {
 			return Ok(Some(kind));
 		}
-		let in_tree = self
-			.state
-			.current(entity, &IN_TREE)?
-			.iter()
-			.any(|statement| statement.value.as_reference().is_some());
-		Ok((!in_tree).then_some(kind))
+		if self.names(entity, &IN_TREE)? {
+			return Ok(None);
+		}
+		let attached =
+			self.names(entity, &ATTACHED_TO)? && self.said(entity, &PARENT_FOLDER)?.is_empty();
+		Ok((!attached).then_some(kind))
+	}
+
+	/// Whether a current value of a field of an entity names another.
+	fn names(&self, entity: EntityId, field: &FieldName) -> Result<bool, C::Error> {
+		let current = self.state.current(entity, field)?;
+		Ok((current.iter()).any(|statement| statement.value.as_reference().is_some()))
 	}
 
 	/// The name that a path in a tree gives something, as [`Contents`](crate::Contents) reads

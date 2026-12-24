@@ -1278,6 +1278,93 @@ fn a_status_says_when_nothing_waits_to_be_committed_whatever_else_it_lists() {
 }
 
 #[test]
+fn a_folder_goes_into_another_of_the_space_and_is_found_by_its_path() {
+	let mut test = library("place in another");
+	let here = test.here.clone();
+	test.nib(&["space", "new", "Household"]).expect("makes");
+	test.nib(&["--space", "Household", "new", "std.folder", "name=Work"])
+		.expect("makes a folder");
+	write(&here, "site/index.html", "<h1>\n");
+	assert!(matches!(
+		test.nib(&["init", "site", "--in", "Nowhere", "--yes"]),
+		Err(CliError::Node(NodeError::NoEntity(_)))
+	));
+	// The folder named says which space it goes into.
+	test.nib(&["init", "site", "--in", "work", "--yes", "-m", "Start"])
+		.expect("adds it");
+	let log = test.nib(&["log", "--folder", "Work/site"]).expect("log");
+	assert!(log.contains("Start"), "{log}");
+	// What holds it is not kept here too, which would write it twice.
+	let refused = test.nib(&["clone", "Work"]).expect_err("refuses");
+	assert_eq!(
+		refused.to_string(),
+		format!(
+			"this device keeps {} by commits already, which holds the folder or is in it, and a \
+			 folder is on a device once",
+			here.join("site").display()
+		)
+	);
+	assert!(!here.join("Work").exists());
+}
+
+#[test]
+fn a_folder_that_holds_something_is_not_deleted_unseen() {
+	let mut test = library("place deleted unseen");
+	let here = test.here.clone();
+	test.nib(&["new", "std.folder", "name=Work"])
+		.expect("makes");
+	write(&here, "site/index.html", "<h1>\n");
+	test.nib(&["init", "site", "--in", "Work", "--yes"])
+		.expect("adds it");
+	let refused = test
+		.nib(&["edit", "Work", "--delete"])
+		.expect_err("refuses");
+	assert_eq!(
+		refused.to_string(),
+		"Work holds 2 files and folders, which would be deleted with it unseen; delete them \
+		 first, one by one or in a copy of the folder, which nib clone writes"
+	);
+	test.nib(&["edit", "index.html", "--delete"])
+		.expect("deletes a file");
+	test.nib(&["edit", "site", "--delete"])
+		.expect("deletes a folder that holds nothing");
+	test.nib(&["edit", "Work", "--delete"])
+		.expect("deletes the other");
+}
+
+#[test]
+fn a_whole_space_is_cloned_by_its_name() {
+	let mut test = library("place of a space");
+	let here = test.here.clone();
+	test.nib(&["space", "new", "Household"]).expect("makes");
+	test.nib(&["--space", "Household", "new", "std.folder", "name=Work"])
+		.expect("makes a folder");
+	let written = test.nib(&["clone", "household"]).expect("clones it");
+	let household = here.join("Household");
+	assert!(
+		written.contains(&household.display().to_string()),
+		"{written}"
+	);
+	assert!(household.join("Work").is_dir());
+	test.here.clone_from(&household);
+	write(&household, "Work/plan.md", "Plan\n");
+	test.nib(&["commit", "-m", "Plan"]).expect("commits");
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		"Nothing changed in the copy here\n"
+	);
+	let log = test.nib(&["log", "--folder", "Household"]).expect("log");
+	assert!(log.contains("Plan"), "{log}");
+	// Nothing new goes into the space beside its copy here.
+	test.here.clone_from(&here);
+	write(&here, "site/index.html", "<h1>\n");
+	assert!(matches!(
+		test.nib(&["--space", "Household", "init", "site", "--yes"]),
+		Err(CliError::Node(NodeError::OnceHere(_)))
+	));
+}
+
+#[test]
 fn a_folder_is_cloned_into_a_new_folder_at_a_revision() {
 	let (mut test, revisions) = with_two_commits("place cloned");
 	let here = test.here.clone();

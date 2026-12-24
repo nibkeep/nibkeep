@@ -296,6 +296,76 @@ edited    plan.md
 	);
 }
 
+#[test]
+#[ignore = "end-to-end: cargo end-to-end"]
+fn a_folder_inside_another_and_a_whole_space_are_written_on_the_other_computer() {
+	let test = EndToEnd::new("place inside a folder");
+	let (laptop, desktop) = paired(&test);
+
+	// The laptop puts its notes into a folder of a shared household, which it does not keep.
+	laptop.nib(&["space", "new", "Household"]).ok();
+	laptop
+		.nib(&["--space", "Household", "new", "std.folder", "name=Work"])
+		.ok();
+	let notes = laptop.library().join("notes");
+	write(&notes, "notes.md", b"# Notes\n");
+	laptop
+		.nib(&["init", "notes", "--in", "Work", "--yes"])
+		.ok()
+		.stdout_eq(str![[r#"
+Added the folder notes, kept in [ROOT]/laptop/library/notes: 1 file, committed as revision [SHORT_ID]
+
+"#]]);
+	// The desktop learns of the new space, takes it, and then gets what is in it.
+	for _ in 0..3 {
+		synced(&laptop, &desktop).ok();
+	}
+	desktop
+		.nib(&["log", "--folder", "Work/notes"])
+		.ok()
+		.stdout_eq(str![[r#"
+revision [SHORT_ID]  [TIME]  Ada
+  new       notes.md
+
+"#]]);
+
+	// The desktop writes the whole space, with the folders on the way, and adds to it.
+	desktop
+		.nib(&["clone", "Household"])
+		.ok()
+		.stdout_eq(str![[r#"
+Wrote 1 file into [ROOT]/desktop/library/Household, which is this device's copy of it
+
+"#]]);
+	let household = desktop.library().join("Household");
+	write(&household, "Work/notes/plan.md", b"Plan\n");
+	write(&household, "list.txt", b"milk\n");
+	in_folder(&desktop, &household, &["commit", "--message", "Plan"])
+		.ok()
+		.stdout_eq(str![[r#"
+Committed 2 changes as revision [SHORT_ID]
+  new       Work/notes/plan.md
+  new       list.txt
+
+"#]]);
+
+	// The laptop's copy of the folder takes what is in it, and nothing else of the space.
+	synced(&laptop, &desktop).ok();
+	in_folder(&laptop, &notes, &["pull", "--no-sync"])
+		.ok()
+		.stdout_eq(str![[r#"
+written   plan.md
+
+"#]]);
+	assert_eq!(files(&notes), files(&household.join("Work").join("notes")));
+	in_folder(&laptop, &notes, &["status"])
+		.ok()
+		.stdout_eq(str![[r#"
+Nothing changed in the copy here
+
+"#]]);
+}
+
 /// Both computers edit apart, and commit: other lines of one file, one line of another, and
 /// a photo; the laptop adds a file, and edits one that the desktop deletes.
 fn commit_apart(laptop: &Device, notes: &Path, desktop: &Device, on_desktop: &Path) {
