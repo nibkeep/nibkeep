@@ -14,7 +14,7 @@ use nibkeep_node::{
 	COUNTS_FOR_MILLIS, CheckRun, CopyHeld, Damaged, Drive, Library, NewLibrary, NewProtection,
 	NewRule, Pace, PairingCode, PassphraseParams, Place, ROUND_MILLIS, Records, declare_drive,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, noise};
 
 /// A pace that never rests, for tests.
 const QUICK: Pace = Pace {
@@ -238,7 +238,7 @@ fn damage(path: &Path) {
 #[test]
 fn a_damaged_blob_is_moved_aside_and_comes_again_checked_from_another_replica() {
 	let mut devices = Devices::new("checking, comes again");
-	let (file, _) = devices.add_file(0, "first steps.mp4", &vec![7; 70_000]);
+	let (file, _) = devices.add_file(0, "first steps.mp4", &noise("film", 70_000));
 	let desk = devices.pair("desk");
 	devices.sync(desk, 0);
 	let blobs = devices.blob_files(desk);
@@ -304,7 +304,7 @@ fn a_damaged_blob_is_moved_aside_and_comes_again_checked_from_another_replica() 
 #[test]
 fn a_copy_damaged_on_another_replica_too_is_refused_and_an_intact_one_taken() {
 	let mut devices = Devices::new("checking, damaged twice");
-	devices.add_file(0, "wedding.mov", &vec![3; 90_000]);
+	devices.add_file(0, "wedding.mov", &noise("wedding", 90_000));
 	let desk = devices.pair("desk");
 	let nas = devices.pair("nas");
 	devices.sync(desk, 0);
@@ -376,7 +376,7 @@ fn a_round_reads_a_share_at_a_time_in_the_order_of_sealed_hashes() {
 	for n in 0..8_u8 {
 		files.push(
 			devices
-				.add_file(0, &format!("scan {n}.png"), &[n; 10_000])
+				.add_file(0, &format!("scan {n}.png"), &noise(&n.to_string(), 70_000))
 				.0,
 		);
 	}
@@ -458,7 +458,7 @@ fn copies_not_checked_in_eight_weeks_do_not_count() {
 #[test]
 fn a_copy_moved_aside_without_a_record_is_recorded_at_the_next_check() {
 	let mut devices = Devices::new("checking, moved without a record");
-	let (file, _) = devices.add_file(0, "map.tif", &vec![1; 25_000]);
+	let (file, _) = devices.add_file(0, "map.tif", &noise("map", 75_000));
 	let (sealed, path) = devices.blob_files(0)[0].clone();
 	// As if a crash came between moving the copy aside and recording it.
 	let digest = path.file_name().expect("a name").to_owned();

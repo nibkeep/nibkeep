@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use nibkeep_base::cbor;
 use nibkeep_base::{Hash, SpaceId};
+use nibkeep_crypto::rand_core::Rng as _;
 use nibkeep_crypto::{BLOB_CHUNK_LEN, SigningKey};
 use nibkeep_log::{Log, LogError, SpaceKeys, WrappedBlobKey};
 use nibkeep_store::{SealedCheck, StoreError, StoredLog, blob_directory, log_path};
@@ -188,11 +189,11 @@ impl Device {
 	}
 }
 
-/// Content whose bytes differ from chunk to chunk.
+/// Content that gets no shorter, as a photo's.
 fn content(len: usize) -> Vec<u8> {
-	(0..len)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect()
+	let mut content = vec![0; len];
+	TestRng::new("content").fill_bytes(&mut content);
+	content
 }
 
 fn read(stored: &StoredLog, content: &Hash) -> Vec<u8> {
@@ -250,6 +251,37 @@ fn blobs_survive_a_restart() {
 		stored.open_blob(&unknown),
 		Err(StoreError::MissingBlob)
 	));
+}
+
+#[test]
+fn ordinary_content_is_compressed_and_secret_content_is_not() {
+	let mut device = Device::new("ordinary content is compressed");
+	let mut stored = device.open();
+	let text = "a line of a text\n".repeat(10_000).into_bytes();
+	let hash = device.import(&mut stored, &text);
+	let files = |device: &Device| -> Vec<(PathBuf, u64)> {
+		let len = |file| {
+			fs::metadata(device.blobs().join(file))
+				.expect("is there")
+				.len()
+		};
+		let files = device.blob_files().into_iter();
+		files.map(|file| (file.clone(), len(file))).collect()
+	};
+	let ordinary = files(&device);
+	let long = u64::try_from(text.len()).expect("fits");
+	assert!(
+		ordinary[0].1 < long / 20,
+		"{} of {long} bytes",
+		ordinary[0].1
+	);
+	assert_eq!(read(&stored, &hash), text);
+	// How well a secret file shrinks would tell something of it.
+	stored.unlock_secrets(&device.secrets()).expect("unlocks");
+	device.import_secret(&mut stored, &text);
+	let secret = (files(&device).into_iter()).find(|file| !ordinary.contains(file));
+	let (_, len) = secret.expect("a second sealed copy");
+	assert_eq!(len, long + 17 + 3 * 16, "its content as it is");
 }
 
 #[test]

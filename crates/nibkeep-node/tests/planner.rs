@@ -204,7 +204,7 @@ fn every_replica_receives_every_change_and_key_whatever_files_it_keeps() {
 fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 	let mut devices = Devices::new("planner, opened", true);
 	let phone = devices.pair("phone", Some(0));
-	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 20_000));
+	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 80_000));
 	devices.sync(phone, 0);
 	let space = devices.personal();
 	let folder =
@@ -233,7 +233,7 @@ fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 	let checked_out = devices.libraries[phone]
 		.checkout(space, file, &folder, at, &mut devices.rng)
 		.expect("checks out");
-	assert_eq!(fs::read(checked_out.path).expect("reads"), bytes(6, 20_000));
+	assert_eq!(fs::read(checked_out.path).expect("reads"), bytes(6, 80_000));
 }
 
 #[test]
@@ -242,8 +242,8 @@ fn a_replica_keeps_one_sealed_copy_of_a_content() {
 	let laptop = devices.pair("laptop", None);
 	let desk = devices.pair("desk", None);
 	// Both add the same content before they sync: two sealed copies of it.
-	let (_, content) = devices.add(laptop, "same.txt", &bytes(7, 3_000));
-	let (_, again) = devices.add(desk, "same again.txt", &bytes(7, 3_000));
+	let (_, content) = devices.add(laptop, "same.txt", &bytes(7, 73_000));
+	let (_, again) = devices.add(desk, "same again.txt", &bytes(7, 73_000));
 	assert_eq!(content, again);
 	devices.sync(laptop, 0);
 	devices.sync(desk, 0);
@@ -381,7 +381,7 @@ fn of_two_thumbnails_of_a_photo_the_one_not_shown_is_purged_by_its_maker() {
 fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	let mut devices = Devices::new("planner, viewed", true);
 	let phone = devices.pair("phone", Some(0));
-	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 20_000));
+	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 80_000));
 	devices.sync(phone, 0);
 	let space = devices.personal();
 	let views =
@@ -414,7 +414,7 @@ fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	let copy = devices.libraries[phone]
 		.view_copy(space, file, &views, at)
 		.expect("writes");
-	assert_eq!(fs::read(&copy).expect("reads"), bytes(6, 20_000));
+	assert_eq!(fs::read(&copy).expect("reads"), bytes(6, 80_000));
 	assert_eq!(copy.file_name().expect("a name"), "contract.pdf");
 	let within = copy
 		.parent()

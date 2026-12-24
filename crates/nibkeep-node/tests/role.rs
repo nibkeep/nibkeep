@@ -155,7 +155,7 @@ fn a_holder_checks_the_copies_and_brings_a_damaged_one_again() {
 	let folder =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "holders check film");
 	let film = folder.join("film.mp4");
-	std::fs::write(&film, vec![4; 60_000]).expect("writes");
+	std::fs::write(&film, nibkeep_testkit::noise("film", 90_000)).expect("writes");
 	{
 		let mut laptops = laptop.open().expect("opens");
 		let mut desks = desk.open().expect("opens");

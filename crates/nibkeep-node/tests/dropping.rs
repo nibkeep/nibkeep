@@ -56,7 +56,7 @@ impl Ada {
 		let project = devices.libraries[LAPTOP]
 			.create_space("Project", at, &mut devices.rng)
 			.expect("makes it");
-		let plan = add_file(&mut devices, LAPTOP, project, "plan.bin", &bytes(3, 30_000));
+		let plan = add_file(&mut devices, LAPTOP, project, "plan.bin", &bytes(3, 90_000));
 		let mut ada = Self {
 			devices,
 			project,
@@ -230,7 +230,7 @@ fn a_drop_waits_for_the_changes_and_the_proven_copies_then_deletes_once_another_
 	// A file that the personal space holds too, whose blob stays; and a checkout of the plan,
 	// unedited, which goes with the space.
 	let personal = ada.devices.personal();
-	let shared = bytes(5, 20_000);
+	let shared = bytes(5, 80_000);
 	let (_, shared_content) = add_file(&mut ada.devices, LAPTOP, personal, "copy.bin", &shared);
 	add_file(&mut ada.devices, LAPTOP, project, "shared.bin", &shared);
 	ada.sync_all();
@@ -387,7 +387,7 @@ fn a_drop_is_refused_below_the_policies_and_says_what_is_missing() {
 		LAPTOP,
 		project,
 		"late.bin",
-		&bytes(9, 10_000),
+		&bytes(9, 70_000),
 	);
 	let refused = refusals(ada.drop_on(LAPTOP));
 	assert!(

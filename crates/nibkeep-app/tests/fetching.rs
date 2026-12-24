@@ -281,7 +281,7 @@ fn fetching_a_file_that_is_not_here_brings_it_from_the_device_that_holds_it() {
 	// The NAS adds files after the laptop joined, which the laptop then keeps none of.
 	let files = root.join("to add");
 	std::fs::create_dir_all(&files).expect("makes");
-	let will = vec![7; 200_000];
+	let will = nibkeep_testkit::noise("will", 200_000);
 	let ids = add_to(
 		&nas,
 		&files,

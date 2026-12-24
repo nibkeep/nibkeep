@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use getrandom::SysRng;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
-use nibkeep_crypto::{BlobReader, Key, SigningKey, seal_blob};
+use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_compressed_blob};
 use nibkeep_log::{
 	ChangeId, History, Kept, Kind, Log, LogError, Parcel, Payload, Received, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -2677,7 +2677,12 @@ impl StoredLog {
 		// content it claims.
 		let key = Key::generate(rng);
 		let mut output = BufWriter::new(file);
-		let sealed = seal_blob(&key, content, &mut output, rng)?;
+		// How well a secret content shrinks would tell something of it.
+		let sealed = if secret {
+			seal_blob(&key, content, &mut output, rng)?
+		} else {
+			seal_compressed_blob(&key, BlobBlocks::Contents, content, &mut output, rng)?
+		};
 		if self.held_as(&sealed.content, secret) {
 			return Ok(sealed.content);
 		}

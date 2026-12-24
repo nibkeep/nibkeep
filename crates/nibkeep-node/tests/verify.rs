@@ -51,9 +51,7 @@ fn a_damaged_blob_is_reported() {
 	let mut rng = TestRng::new("damaged blob");
 	let (directory, mut library) = library("damaged blob", &mut rng);
 	let personal = library.personal_space();
-	let content: Vec<u8> = (0..200_000_u32)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect();
+	let content = nibkeep_testkit::noise("a scan", 200_000);
 	let hash = library
 		.import_blob(personal, content.as_slice(), now(), &mut rng)
 		.expect("imports");

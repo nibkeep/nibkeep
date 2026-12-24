@@ -131,9 +131,9 @@ This is the payload format of [age](https://age-encryption.org/v1), with BLAKE3 
 
 A reader finds the table from the end, and then any block. A blob whose table does not open, whose blocks and table do not fill it exactly, or whose block does not give exactly its share of the content does not open. A reader never takes more than a block's length out of a frame, whatever the frame says. It learns the content's length from the table alone, so where a statement gives a length too, it reads nothing of a blob whose table gives another.
 
-A writer seals a content in suite 1 if none of its blocks gets shorter. Content of a secret field ([Log](log.md#6-blob-keys)) is always sealed in suite 1, as how well a content shrinks tells something of it, which its length alone does not.
+A writer seals a content in suite 1 if it finds that none of its blocks gets shorter. A writer that reads a long content once need not find out: it may begin in suite 2 and store every block as it is. Content of a secret field ([Log](log.md#6-blob-keys)) is always sealed in suite 1, as how well a content shrinks tells something of it, which its length alone does not.
 
-The *content hash* of a blob is the BLAKE3 hash of its content ([Encoding](encoding.md#3-hashes)), and its *sealed hash* is the BLAKE3 hash of the sealed blob. A reader that reads a whole blob checks its content hash. One that reads only a part relies on the tags of the chunks it reads.
+The *content hash* of a blob is the BLAKE3 hash of its content ([Encoding](encoding.md#3-hashes)), and its *sealed hash* is the BLAKE3 hash of the sealed blob. A reader that reads a whole blob checks its content hash. One that reads only a part relies on the tags of the chunks or blocks it reads.
 
 ## 7. Sealed records
 
@@ -195,6 +195,12 @@ NibKeep's tests also check this specification's formats: envelopes built from th
 
 ```text
 01202122232425262728292a2b2c2d2e2facbab6d359b5578295540cc903d79f19081e602f479509
+```
+
+With the same blob key and nonce, the 82 bytes of this compressed blob hold 100 times the letter `a`, as one frame:
+
+```text
+02202122232425262728292a2b2c2d2e2fa45e61074f53b148374b4c723f836390854afb09dae6b6e213c94ea1016c4d632026d00b776b857caf75807fa1253df3ae597fad3396fd6deb69a50ca30000001c
 ```
 
 For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the tag of `nibkeep` is, in hexadecimal:

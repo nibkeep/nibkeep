@@ -41,7 +41,12 @@ fn with_books(name: &str, rng: &mut TestRng) -> (std::path::PathBuf, Library, Fi
 			.expect("adds");
 	}
 	library
-		.import_blob(personal, &vec![42_u8; 200_000][..], now() + 5_000, rng)
+		.import_blob(
+			personal,
+			nibkeep_testkit::noise("a photo", 200_000).as_slice(),
+			now() + 5_000,
+			rng,
+		)
 		.expect("imports a blob");
 	(directory, library, title)
 }

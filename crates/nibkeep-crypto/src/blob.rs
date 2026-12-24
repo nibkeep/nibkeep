@@ -1,10 +1,15 @@
-//! Sealed blobs: content encrypted in chunks with a key of its own, so that a reader can
-//! start anywhere, and purging can destroy the key.
+//! Sealed blobs: content encrypted in parts with a key of its own, so that a reader can start
+//! anywhere, and purging can destroy the key. Suite 1 holds the content as it is, in chunks;
+//! suite 2 holds it compressed, in blocks.
+
+mod blocks;
 
 use std::convert::Infallible;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use blocks::Blocks;
+pub use blocks::{BlobBlocks, seal_compressed_blob};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use nibkeep_base::{Hash, Hasher};
@@ -13,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{CryptoError, Key};
 
-/// The suite of sealed blobs in version 1 of the specification.
+/// The suite of sealed blobs that hold their content as it is.
 const SUITE: u8 = 1;
 
 /// The context of the key, derived from a blob key and a sealed blob's nonce, that
@@ -67,7 +72,7 @@ pub fn seal_blob(
 ) -> io::Result<SealedBlob> {
 	let mut nonce = [0; NONCE_LEN];
 	rng.fill_bytes(&mut nonce);
-	let cipher = cipher(key, &nonce);
+	let cipher = cipher(CHUNKS_CONTEXT, key, &nonce);
 	let mut content_hash = Hasher::new();
 	let mut sealed_hash = Hasher::new();
 	let mut write = |bytes: &[u8]| {
@@ -91,9 +96,7 @@ pub fn seal_blob(
 		let last = next_len == 0;
 		let chunk = &mut current[..current_len];
 		content_hash.update(chunk);
-		let tag = cipher
-			.encrypt_inout_detached(&chunk_nonce(index, last), &[], (&mut *chunk).into())
-			.map_err(|_| io::Error::other("a chunk is too long to encrypt"))?;
+		let tag = encrypt(&cipher, &chunk_nonce(index, last), chunk)?;
 		write(chunk)?;
 		write(&tag)?;
 		len += current_len as u64;
@@ -114,25 +117,23 @@ pub fn seal_blob(
 ///
 /// A reader that reads the whole content in order, possibly reading some parts again,
 /// checks the content hash as it reaches the end, and the read that reaches it fails if
-/// the hash differs. A reader that reads only a part relies on the tags of the chunks it
-/// reads. Damage, and a wrong key or content hash, are errors of the kind
+/// the hash differs. A reader that reads only a part relies on the tags of the chunks or
+/// blocks it reads. Damage, and a wrong key or content hash, are errors of the kind
 /// [`io::ErrorKind::InvalidData`].
 pub struct BlobReader<R> {
 	sealed: R,
-	cipher: ChaCha20Poly1305,
+	parts: Parts,
 	content: Hash,
 	/// The length of the content.
 	len: u64,
-	/// The length of the sealed blob.
-	sealed_len: u64,
-	/// The number of chunks.
-	chunks: u64,
+	/// The length of a part of the content that is not the last.
+	part_len: u64,
 	position: u64,
-	/// Room for one encrypted chunk.
+	/// Room for one part.
 	buffer: Zeroizing<Vec<u8>>,
-	/// The chunk decrypted last: its index, and the length of its content, which is at the
-	/// start of `buffer`.
-	chunk: Option<(u64, usize)>,
+	/// The part read last: its index, and the length of its content, which is at the start
+	/// of `buffer`.
+	part: Option<(u64, usize)>,
 	/// The hash of the content read in order from the start, and how much of it that is.
 	hasher: Hasher,
 	hashed: u64,
@@ -140,43 +141,56 @@ pub struct BlobReader<R> {
 	checked: bool,
 }
 
+/// The parts that a sealed blob holds its content in, by its suite.
+enum Parts {
+	/// The content as it is, in chunks.
+	Chunks(Chunks),
+	/// Compressed, in blocks.
+	Blocks(Box<Blocks>),
+}
+
 impl<R: Read + Seek> BlobReader<R> {
-	/// Prepares to read a sealed blob with its blob key and content hash. Checks the suite
-	/// and the length of the sealed blob, but no chunk yet.
+	/// Prepares to read a sealed blob with its blob key and content hash. Checks the suite,
+	/// the length of the sealed blob and, in a compressed one, the table of its blocks, but
+	/// no chunk or block yet.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the sealed blob cannot be read, or its suite or length is not
-	/// that of a sealed blob.
+	/// Returns an error if the sealed blob cannot be read, or its suite, length or table is
+	/// not that of a sealed blob.
 	pub fn new(key: &Key, content: Hash, mut sealed: R) -> io::Result<Self> {
 		let sealed_len = sealed.seek(SeekFrom::End(0))?;
-		// The header, then whole chunks, then a last chunk that holds at least its tag,
-		// and more unless it is the only one.
-		let body = sealed_len.checked_sub(HEADER_LEN).ok_or_else(damaged)?;
-		let chunks = body.div_ceil(SEALED_CHUNK_LEN);
-		let last = body - chunks.saturating_sub(1) * SEALED_CHUNK_LEN;
-		if chunks == 0 || last < TAG_LEN || (chunks > 1 && last == TAG_LEN) {
-			return Err(damaged());
-		}
 		let mut suite = [0];
 		let mut nonce = [0; NONCE_LEN];
 		sealed.seek(SeekFrom::Start(0))?;
-		sealed.read_exact(&mut suite)?;
-		sealed.read_exact(&mut nonce)?;
-		if suite != [SUITE] {
-			return Err(damaged());
-		}
-		let room = usize::try_from(body.min(SEALED_CHUNK_LEN)).map_err(|_| damaged())?;
+		read_exact(&mut sealed, &mut suite)?;
+		read_exact(&mut sealed, &mut nonce)?;
+		// Room for a part of the content, and for the tag of a chunk, decrypted in place.
+		let (parts, len, part_len, room) = match suite {
+			[SUITE] => {
+				let chunks = Chunks::new(key, &nonce, sealed_len)?;
+				let room = chunks.sealed_len.min(SEALED_CHUNK_LEN);
+				let len = chunks.len();
+				(Parts::Chunks(chunks), len, CHUNK_LEN, room)
+			}
+			[blocks::SUITE] => {
+				let blocks = Blocks::open(key, &nonce, &mut sealed, sealed_len)?;
+				let (len, part_len) = (blocks.len(), blocks.block_len());
+				let parts = Parts::Blocks(Box::new(blocks));
+				(parts, len, part_len, part_len.min(len))
+			}
+			_ => return Err(damaged()),
+		};
+		let room = usize::try_from(room).map_err(|_| damaged())?;
 		Ok(Self {
 			sealed,
-			cipher: cipher(key, &nonce),
+			parts,
 			content,
-			len: body - chunks * TAG_LEN,
-			sealed_len,
-			chunks,
+			len,
+			part_len,
 			position: 0,
 			buffer: Zeroizing::new(vec![0; room]),
-			chunk: None,
+			part: None,
 			hasher: Hasher::new(),
 			hashed: 0,
 			checked: false,
@@ -195,35 +209,21 @@ impl<R: Read + Seek> BlobReader<R> {
 		self.len == 0
 	}
 
-	/// Decrypts a chunk into the buffer, unless it is there already.
-	fn decrypt(&mut self, index: u64) -> io::Result<()> {
-		if self.chunk.is_some_and(|(decrypted, _)| decrypted == index) {
-			return Ok(());
+	/// Reads a part into the buffer, unless it is there already, and returns the length of
+	/// its content.
+	fn load(&mut self, index: u64) -> io::Result<usize> {
+		if let Some((loaded, len)) = self.part
+			&& loaded == index
+		{
+			return Ok(len);
 		}
-		self.chunk = None;
-		let start = HEADER_LEN + index * SEALED_CHUNK_LEN;
-		let last = index + 1 == self.chunks;
-		let len = if last {
-			self.sealed_len - start
-		} else {
-			SEALED_CHUNK_LEN
+		self.part = None;
+		let len = match &mut self.parts {
+			Parts::Chunks(chunks) => chunks.read(&mut self.sealed, index, &mut self.buffer)?,
+			Parts::Blocks(blocks) => blocks.read(&mut self.sealed, index, &mut self.buffer)?,
 		};
-		let encrypted = &mut self.buffer[..usize::try_from(len).map_err(|_| damaged())?];
-		self.sealed.seek(SeekFrom::Start(start))?;
-		self.sealed.read_exact(encrypted).map_err(|error| {
-			if error.kind() == io::ErrorKind::UnexpectedEof {
-				damaged()
-			} else {
-				error
-			}
-		})?;
-		let (chunk, tag) = encrypted.split_at_mut(encrypted.len() - TAG_BYTES);
-		let tag = Tag::try_from(&*tag).map_err(|_| damaged())?;
-		self.cipher
-			.decrypt_inout_detached(&chunk_nonce(index, last), &[], (&mut *chunk).into(), &tag)
-			.map_err(|_| damaged())?;
-		self.chunk = Some((index, chunk.len()));
-		Ok(())
+		self.part = Some((index, len));
+		Ok(len)
 	}
 
 	/// Checks the content hash, once all of the content was read in order.
@@ -231,9 +231,9 @@ impl<R: Read + Seek> BlobReader<R> {
 		if self.checked {
 			return Ok(());
 		}
-		if self.len == 0 {
+		if self.len == 0 && matches!(self.parts, Parts::Chunks(_)) {
 			// No chunk was read, so the empty chunk's tag is checked here.
-			self.decrypt(0)?;
+			self.load(0)?;
 		}
 		if self.hasher.finalize() != self.content {
 			return Err(damaged());
@@ -252,18 +252,15 @@ impl<R: Read + Seek> Read for BlobReader<R> {
 			return Ok(0);
 		}
 		let start = self.position;
-		self.decrypt(start / CHUNK_LEN)?;
-		let Some((_, chunk_len)) = self.chunk else {
-			unreachable!("the chunk was just decrypted");
-		};
-		let offset = usize::try_from(start % CHUNK_LEN).expect("below the chunk length");
-		let read = buffer.len().min(chunk_len - offset);
+		let part_len = self.load(start / self.part_len)?;
+		let offset = usize::try_from(start % self.part_len).expect("below a part's length");
+		let read = buffer.len().min(part_len - offset);
 		buffer[..read].copy_from_slice(&self.buffer[offset..offset + read]);
 		self.position += read as u64;
 		// The hash covers the content read in order from the start, so it takes the part of
 		// this read that lies beyond what it covers, if this read reaches that far.
 		if start <= self.hashed && self.hashed < self.position {
-			let new = usize::try_from(self.hashed - start).expect("below the chunk length");
+			let new = usize::try_from(self.hashed - start).expect("below a part's length");
 			self.hasher.update(&buffer[new..read]);
 			self.hashed = self.position;
 			if self.hashed == self.len {
@@ -301,22 +298,93 @@ impl<R> fmt::Debug for BlobReader<R> {
 	}
 }
 
-/// The cipher of the chunks: ChaCha20-Poly1305, under the key derived from the blob key
-/// followed by the nonce.
-fn cipher(key: &Key, nonce: &[u8; NONCE_LEN]) -> ChaCha20Poly1305 {
-	let Ok(chunks_key) = Key::fill_with(|bytes| {
-		blake3::Hasher::new_derive_key(CHUNKS_CONTEXT)
+/// The chunks of a sealed blob that holds its content as it is.
+struct Chunks {
+	cipher: ChaCha20Poly1305,
+	/// How many there are.
+	count: u64,
+	/// Their length together, with their tags.
+	sealed_len: u64,
+}
+
+impl Chunks {
+	fn new(key: &Key, nonce: &[u8; NONCE_LEN], sealed_len: u64) -> io::Result<Self> {
+		// The header, then whole chunks, then a last chunk that holds at least its tag,
+		// and more unless it is the only one.
+		let sealed_len = sealed_len.checked_sub(HEADER_LEN).ok_or_else(damaged)?;
+		let count = sealed_len.div_ceil(SEALED_CHUNK_LEN);
+		let last = sealed_len - count.saturating_sub(1) * SEALED_CHUNK_LEN;
+		if count == 0 || last < TAG_LEN || (count > 1 && last == TAG_LEN) {
+			return Err(damaged());
+		}
+		Ok(Self {
+			cipher: cipher(CHUNKS_CONTEXT, key, nonce),
+			count,
+			sealed_len,
+		})
+	}
+
+	/// The length of the content.
+	const fn len(&self) -> u64 {
+		self.sealed_len - self.count * TAG_LEN
+	}
+
+	/// Reads a chunk to the start of `buffer`, and returns the length of its content. Its tag
+	/// follows it there.
+	fn read<R: Read + Seek>(
+		&self,
+		sealed: &mut R,
+		index: u64,
+		buffer: &mut [u8],
+	) -> io::Result<usize> {
+		let start = index * SEALED_CHUNK_LEN;
+		let len = SEALED_CHUNK_LEN.min(self.sealed_len - start);
+		let chunk = &mut buffer[..usize::try_from(len).map_err(|_| damaged())?];
+		sealed.seek(SeekFrom::Start(HEADER_LEN + start))?;
+		read_exact(sealed, chunk)?;
+		decrypt(
+			&self.cipher,
+			&chunk_nonce(index, index + 1 == self.count),
+			chunk,
+		)
+	}
+}
+
+/// The cipher of a sealed blob: ChaCha20-Poly1305, under the key derived with the context of
+/// its suite from the blob key followed by the nonce.
+fn cipher(context: &str, key: &Key, nonce: &[u8; NONCE_LEN]) -> ChaCha20Poly1305 {
+	let Ok(derived) = Key::fill_with(|bytes| {
+		blake3::Hasher::new_derive_key(context)
 			.update(key.expose_bytes())
 			.update(nonce)
 			.finalize_xof()
 			.fill(bytes);
 		Ok::<(), Infallible>(())
 	});
-	ChaCha20Poly1305::new(chunks_key.expose_bytes().into())
+	ChaCha20Poly1305::new(derived.expose_bytes().into())
+}
+
+/// Encrypts bytes in place, and returns their tag.
+fn encrypt(cipher: &ChaCha20Poly1305, nonce: &Nonce, bytes: &mut [u8]) -> io::Result<Tag> {
+	cipher
+		.encrypt_inout_detached(nonce, &[], bytes.into())
+		.map_err(|_| io::Error::other("a part of a blob is too long to encrypt"))
+}
+
+/// Decrypts in place bytes that their tag follows, and returns how many there are without it.
+fn decrypt(cipher: &ChaCha20Poly1305, nonce: &Nonce, bytes: &mut [u8]) -> io::Result<usize> {
+	let len = bytes.len().checked_sub(TAG_BYTES).ok_or_else(damaged)?;
+	let (bytes, tag) = bytes.split_at_mut(len);
+	let tag = Tag::try_from(&*tag).map_err(|_| damaged())?;
+	cipher
+		.decrypt_inout_detached(nonce, &[], bytes.into(), &tag)
+		.map_err(|_| damaged())?;
+	Ok(len)
 }
 
 /// The nonce of a chunk: its index as an 11-byte big-endian number, then whether it is the
-/// last chunk.
+/// last chunk. A block's is made as a chunk's that is not the last, and the table's as that of
+/// a last one after them.
 fn chunk_nonce(index: u64, last: bool) -> Nonce {
 	let mut nonce = [0; 12];
 	nonce[3..11].copy_from_slice(&index.to_be_bytes());
@@ -336,6 +404,17 @@ fn fill(content: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 		}
 	}
 	Ok(filled)
+}
+
+/// Fills `buffer` from a sealed blob, which is damaged if it ends before.
+fn read_exact(sealed: &mut impl Read, buffer: &mut [u8]) -> io::Result<()> {
+	sealed.read_exact(buffer).map_err(|error| {
+		if error.kind() == io::ErrorKind::UnexpectedEof {
+			damaged()
+		} else {
+			error
+		}
+	})
 }
 
 fn damaged() -> io::Error {
