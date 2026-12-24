@@ -3749,6 +3749,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nibkeep-versions"
+version = "0.4.0"
+dependencies = [
+ "nibkeep-base",
+ "proptest",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

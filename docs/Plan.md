@@ -33,6 +33,7 @@
 | `nibkeep-crypto` | Security | Versioned envelopes, keys that can be destroyed, signatures, Argon2id, keys sealed with HPKE and X-Wing, sealed blobs | No |
 | `nibkeep-model` | Data model | Entities, types as data, fields and qualifiers, relationship entities, secret fields, concurrent values, merging and splitting entities | No |
 | `nibkeep-merge` | Data model | Three-way merges of text, by lines and then by words, alike on every replica, and the diffs they are made of ([specification](spec/merge.md)) | No |
+| `nibkeep-versions` | Data model | How the content of a file's version is put together from older ones, and finding what changed between them ([specification](spec/files.md#5-where-a-content-comes-from)) | No |
 | `nibkeep-log` | Data model | Each space's log of signed, hash-linked changes; applying what `nibkeep-governance` decides counts; history and "as of" queries; ordered lists, and long text later | No |
 | `nibkeep-testkit` | Tests | Repeatable randomness, a clock set by hand, test folders, child processes for crash tests, LazyFS mounts, test pictures | – |
 | `nibkeep-store` | Storage | The log file, the state file and search, the blob store, records of which device holds what | Yes |
@@ -107,6 +108,7 @@ flowchart TB
     store --> log
     log --> governance
     store --> vfs
+    versions["nibkeep-versions"] --> base
     keys --> crypto
     log --> model
     log --> crypto
