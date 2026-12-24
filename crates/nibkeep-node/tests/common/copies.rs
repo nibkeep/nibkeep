@@ -197,6 +197,15 @@ impl Devices {
 		fs::rename(self.roots[device].join(from), to).expect("moves");
 	}
 
+	/// Forgets the numbers of the files and folders of a device's copy, as on a file system
+	/// that gives none.
+	pub(crate) fn forget_numbers(&self, device: usize) {
+		let library = &self.libraries[device];
+		library
+			.forget_file_numbers(library.personal_space(), self.folder)
+			.expect("forgets");
+	}
+
 	/// The names of the files in a device's folder.
 	pub(crate) fn files(&self, device: usize) -> Vec<String> {
 		let mut names: Vec<String> = fs::read_dir(&self.roots[device])

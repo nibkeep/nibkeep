@@ -427,6 +427,20 @@ impl Index {
 		rows.collect::<Result<_, _>>().map_err(database_error)
 	}
 
+	/// Forgets the numbers that the file system knows the files and folders of a place by.
+	pub(crate) fn forget_numbers(&self, folder: EntityId) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		for table in ["entries", "folders"] {
+			connection
+				.execute(
+					&format!("UPDATE {table} SET number = NULL WHERE folder = ?1"),
+					params![folder.as_bytes().as_slice()],
+				)
+				.map_err(database_error)?;
+		}
+		Ok(())
+	}
+
 	/// Holds the folders of a place at the second path of each of `renamed`, with all that is
 	/// in them, which it held at the first: once they were renamed on the disk or recorded.
 	pub(crate) fn rename_folders(

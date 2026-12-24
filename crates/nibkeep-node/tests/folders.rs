@@ -246,7 +246,19 @@ fn a_folder_renamed_on_one_device_takes_in_what_another_puts_into_it() {
 
 #[test]
 fn a_folder_moves_into_a_new_one_and_loses_and_gains_files_on_the_way() {
-	let mut devices = Devices::new("moved into a new one", 2, &DOCS);
+	moves_with_edits(&mut Devices::new("moved into a new one", 2, &DOCS));
+}
+
+#[test]
+fn a_folder_that_moved_with_edits_is_told_where_the_disk_gives_no_numbers() {
+	let mut devices = Devices::new("moved without numbers", 2, &DOCS);
+	devices.forget_numbers(LAPTOP);
+	moves_with_edits(&mut devices);
+}
+
+/// Moves a folder into a new one on the laptop, deletes a file of it and adds one, and commits
+/// that as a move, which the desk follows.
+fn moves_with_edits(devices: &mut Devices) {
 	devices.rename(LAPTOP, "docs", "archive/2026/docs");
 	devices.delete(LAPTOP, "archive/2026/docs/b.md");
 	devices.write(LAPTOP, "archive/2026/docs/d.md", b"d\n");
@@ -276,6 +288,36 @@ fn a_folder_moves_into_a_new_one_and_loses_and_gains_files_on_the_way() {
 	assert!(!devices.holds(DESK, "archive/2026/docs/b.md"));
 	assert_eq!(devices.read(DESK, "archive/2026/docs/d.md"), "d\n");
 	devices.assert_clean(DESK);
+}
+
+#[test]
+fn a_folder_with_little_of_another_is_no_move_of_it_where_the_disk_gives_no_numbers() {
+	let devices = Devices::new("little of another", 1, &DOCS);
+	devices.forget_numbers(LAPTOP);
+	// A third of what was in the folder is in a new one.
+	devices.rename(LAPTOP, "docs/a.md", "papers/a.md");
+	devices.remove(LAPTOP, "docs");
+	assert_eq!(
+		devices.status(LAPTOP).changes,
+		[
+			change("docs/b.md", Change::Deleted),
+			change("docs/old/c.md", Change::Deleted),
+			moved("docs/a.md", "papers/a.md"),
+		]
+	);
+	// Most of it is, among much that is new.
+	devices.write(LAPTOP, "papers/b.md", b"b\n");
+	for name in ["d.md", "e.md", "f.md"] {
+		devices.write(LAPTOP, &format!("papers/{name}"), name.as_bytes());
+	}
+	let changes = devices.status(LAPTOP).changes;
+	assert!(!changes.contains(&moved("docs/", "papers/")), "{changes:?}");
+	assert!(changes.contains(&moved("docs/b.md", "papers/b.md")));
+	// With two new files less, most of it is what the other held.
+	devices.delete(LAPTOP, "papers/f.md");
+	devices.delete(LAPTOP, "papers/e.md");
+	let changes = devices.status(LAPTOP).changes;
+	assert!(changes.contains(&moved("docs/", "papers/")), "{changes:?}");
 }
 
 #[test]
@@ -494,7 +536,19 @@ fn a_folder_with_an_open_file_moves_once_it_can() {
 
 #[test]
 fn a_folder_moved_here_and_not_committed_stays_where_the_person_put_it() {
-	let mut devices = Devices::new("moved on both", 2, &DOCS);
+	moves_on_both(&mut Devices::new("moved on both", 2, &DOCS));
+}
+
+#[test]
+fn a_folder_moved_on_both_stays_where_it_was_put_where_the_disks_give_no_numbers() {
+	let mut devices = Devices::new("moved on both without numbers", 2, &DOCS);
+	devices.forget_numbers(LAPTOP);
+	devices.forget_numbers(DESK);
+	moves_on_both(&mut devices);
+}
+
+/// Moves a folder on the laptop, with an edit, and elsewhere on the desk, whose move stays.
+fn moves_on_both(devices: &mut Devices) {
 	devices.rename(LAPTOP, "docs", "papers");
 	devices.edit(LAPTOP, "papers/a.md", b"a, edited\n");
 	devices.sync_all();

@@ -268,6 +268,18 @@ impl Library {
 		self.update_place_with(space, folder, true, Some(written))
 	}
 
+	/// Forgets the numbers that the file system knows the files and folders of a place by, as
+	/// if it gave none: for trying how moves are told on one that does not.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the index of the places cannot be read or written.
+	pub fn forget_file_numbers(&self, space: SpaceId, folder: EntityId) -> Result<(), NodeError> {
+		let _locked = self.lock_places()?;
+		self.root_here(space, folder)?;
+		self.index()?.forget_numbers(folder)
+	}
+
 	/// Takes the commits of a folder that are not whole here as they are, with the parts that
 	/// arrived: it records of each how many those are, so that every device shows them, and
 	/// what comes of it later is a change like any other. Returns the commits, as they were.
