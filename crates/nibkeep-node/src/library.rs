@@ -335,7 +335,7 @@ impl Library {
 		}
 		// Copies of another library's replicas are left alone, and no library is started
 		// among them.
-		if found(directory) == Found::Copies {
+		if found(directory)? == Found::Copies {
 			return Err(NodeError::Copied);
 		}
 		let folder = new_replica_folder(directory, wall_millis, rng)?;
@@ -414,7 +414,7 @@ impl Library {
 	/// starting one, or copies of replicas made elsewhere.
 	#[must_use]
 	pub fn exists(directory: &Path) -> bool {
-		found(directory) != Found::Nothing
+		!matches!(found(directory), Ok(Found::Nothing))
 	}
 
 	/// Deletes a library's directory from this device, with the keys of its replicas that
@@ -449,9 +449,9 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns an error if the directory holds no library, only copies, or several
-	/// replicas that are here.
+	/// replicas that are here, or if the system does not let the file be read that tells.
 	pub fn replica_folder(directory: &Path) -> Result<PathBuf, NodeError> {
-		match found(directory) {
+		match found(directory)? {
 			Found::Nothing => Err(NodeError::NoLibrary),
 			Found::Here { folder, .. } => Ok(folder),
 			Found::Copies => Err(NodeError::Copied),
@@ -2434,14 +2434,19 @@ fn code_types() -> Types {
 /// with a dot are new replicas' that are not finished, or replicas set aside. A replica that
 /// a recovery brings back in place of the one here, until it is done, hides that one, so
 /// that the two count as one library.
-fn found(directory: &Path) -> Found {
-	let Some(folders) = replica_folders(directory) else {
-		return Found::Nothing;
+///
+/// # Errors
+///
+/// Returns an error if no replica is known to be here, and the system did not let the place
+/// file of one be read, as while another program holds it: that one may be here.
+fn found(directory: &Path) -> Result<Found, NodeError> {
+	let Some((folders, unread)) = judged_folders(directory) else {
+		return Ok(Found::Nothing);
 	};
 	// Not taken for copies, which an app offers to make a device from, revoking the phone's
 	// own: the phone may give its ID again.
 	if !folders.is_empty() && place::phone_without_id(&directory.join(REPLICAS)) {
-		return Found::NoPhoneId;
+		return Ok(Found::NoPhoneId);
 	}
 	let copies = folders.iter().any(|(_, here)| !here);
 	let mut here: Vec<PathBuf> = folders
@@ -2453,8 +2458,11 @@ fn found(directory: &Path) -> Found {
 		.filter_map(|folder| recovering::replaced_by(folder))
 		.collect();
 	here.retain(|folder| !replaced.contains(folder));
-	match here.len() {
-		0 if copies => Found::Copies,
+	Ok(match here.len() {
+		0 if copies => match unread {
+			Some(error) => return Err(error),
+			None => Found::Copies,
+		},
 		0 => Found::Nothing,
 		1 => {
 			let folder = here.remove(0);
@@ -2462,33 +2470,46 @@ fn found(directory: &Path) -> Found {
 			Found::Here { folder, whole }
 		}
 		_ => Found::Several(here),
-	}
+	})
 }
+
+/// The folders of replicas, each with whether the replica is here.
+type ReplicaFolders = Vec<(PathBuf, bool)>;
 
 /// The folders of the replicas in a library's directory, each with whether it is here, as
 /// its place file says, but those whose names start with a dot: `None` if the directory has
 /// no folder of replicas.
-pub(crate) fn replica_folders(directory: &Path) -> Option<Vec<(PathBuf, bool)>> {
+pub(crate) fn replica_folders(directory: &Path) -> Option<ReplicaFolders> {
+	judged_folders(directory).map(|(folders, _)| folders)
+}
+
+/// The folders of the replicas as [`replica_folders`] gives them, and the error of a place
+/// file that is there and that the system did not let be read, if any.
+fn judged_folders(directory: &Path) -> Option<(ReplicaFolders, Option<NodeError>)> {
 	let entries = fs::read_dir(directory.join(REPLICAS)).ok()?;
 	let mut folders = Vec::new();
+	let mut unread = None;
 	for entry in entries.flatten() {
 		let folder = entry.path();
 		if entry.file_name().to_string_lossy().starts_with('.') || !folder.is_dir() {
 			continue;
 		}
-		let verdict = PlaceFile::read(&folder.join(PLACE))
-			.ok()
-			.flatten()
-			.map(|place| place.verdict(&place::whereabouts(&folder), &folder));
+		let place = PlaceFile::read(&folder.join(PLACE)).unwrap_or_else(|error| {
+			if matches!(error, NodeError::File { .. }) {
+				unread = Some(error);
+			}
+			None
+		});
+		let verdict = place.map(|place| place.verdict(&place::whereabouts(&folder), &folder));
 		folders.push((folder, verdict == Some(Verdict::Here)));
 	}
 	folders.sort();
-	Some(folders)
+	Some((folders, unread))
 }
 
 /// Reads the key file of a library's replica that is here, and tells its folder.
 fn read_key_file(directory: &Path) -> Result<(PathBuf, KeyFile), NodeError> {
-	match found(directory) {
+	match found(directory)? {
 		Found::Nothing => Err(NodeError::NoLibrary),
 		Found::Here { folder, whole } => {
 			// Before any other file of the replica, which a later version may have changed:
@@ -2604,7 +2625,7 @@ fn new_replica_folder_at(
 	wall_millis: u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<PathBuf, NodeError> {
-	match found(directory) {
+	match found(directory)? {
 		Found::Here { folder, .. } if Some(folder.as_path()) == replacing => {}
 		Found::Here { .. } | Found::Several(_) => return Err(NodeError::Exists),
 		Found::NoPhoneId => return Err(NodeError::NoPhoneId),
@@ -2643,7 +2664,7 @@ fn new_replica_folder_at(
 	let _ = fs::File::open(&replicas).and_then(|replicas| replicas.sync_all());
 	// Another replica made at the same time makes two here: this one gives way. One that
 	// it replaces counts as none, as its mark names it.
-	if let Found::Several(_) = found(directory) {
+	if let Ok(Found::Several(_)) = found(directory) {
 		let _ = fs::remove_dir_all(&folder);
 		return Err(NodeError::Exists);
 	}

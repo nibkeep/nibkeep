@@ -88,7 +88,7 @@ What either side could not read is not compared, except on a phone: no replica i
 
 A file system on several drives is named by all of them, sorted, joined by zero bytes. On a phone, the name is the one that one developer's apps share for the phone, if the app gives one, such as Android's ID for them, else the phone's ID. Each name starts with its kind and a zero byte: `drive`, `file system`, `volume`, `computer`, `phone apps` or `phone`.
 
-**Opening** uses the replica that is here. If none is, the directory holds only copies; if several are, opening opens none and names them. A copy, with its databases, key file and folder, is never opened, written to, deleted, moved or renamed. A replica's folder without a readable place file counts as a copy that a program may still be bringing in. A new replica's folder that a crash left under its temporary name, whose place file says it is here, is removed before another is made.
+**Opening** uses the replica that is here. If none is, the directory holds only copies; if several are, opening opens none and names them. A copy, with its databases, key file and folder, is never opened, written to, deleted, moved or renamed. A replica's folder whose place file is missing or not whole counts as a copy that a program may still be bringing in. If the system does not let one be read, and no replica is known to be here, opening fails with that error, as that replica may be here. A new replica's folder that a crash left under its temporary name, whose place file says it is here, is removed before another is made.
 
 A library is neither made nor opened, and nothing is written to its folder ([technical design](../Technical-design.md#73-where-a-replica-may-live)):
 
