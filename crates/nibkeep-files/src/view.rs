@@ -291,6 +291,10 @@ where
 		self.recorded(self.state.storage().references_in(field)?)
 	}
 
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.recorded(self.state.storage().holding(content)?)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, C::Error> {
 		self.recorded(self.state.storage().typed(name)?)
 	}

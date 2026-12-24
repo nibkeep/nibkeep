@@ -5,6 +5,7 @@
 //!
 //! [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -15,7 +16,6 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobReader, KeyId};
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::HeldBlob;
 use nibkeep_sync::Challenge;
@@ -640,7 +640,8 @@ impl Library {
 		if unkept.is_empty() {
 			return Ok(Vec::new());
 		}
-		let needs = self.needs_of_contents(space)?;
+		let contents = unkept.iter().map(|(_, content)| *content);
+		let needs = self.needs_of_contents(space, contents)?;
 		let since = wall_millis.saturating_sub(COUNTS_FOR_MILLIS);
 		// Originals stand for copies of a content only where its policy keeps it in place:
 		// read only if such a content is to go.
@@ -1014,7 +1015,8 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		let new_space = waiting.now_in;
-		let needs = self.needs_of_contents(new_space)?;
+		let contents = waiting.contents.iter().map(|(content, _)| *content);
+		let needs = self.needs_of_contents(new_space, contents)?;
 		let archive_counts = self.has_archive_node(new_space)?;
 		let own_archive = self.device_marks(self.info.device)?.role == DeviceRole::Archive;
 		let disks = self.disks_of(new_space, (found, local), false)?;
@@ -1121,9 +1123,13 @@ impl Library {
 			{
 				continue;
 			}
-			if let std::collections::btree_map::Entry::Vacant(entry) = needs.entry(candidate.space)
-			{
-				entry.insert(self.needs_of_contents(candidate.space)?);
+			if let Entry::Vacant(entry) = needs.entry(candidate.space) {
+				let of_space = removals
+					.candidates
+					.iter()
+					.filter(|of| of.space == candidate.space && of.twin_of.is_none())
+					.map(|of| of.content);
+				entry.insert(self.needs_of_contents(candidate.space, of_space)?);
 			}
 			let keeps = plan.get(&candidate.space).unwrap_or(&Keeps::All);
 			let now_needs = needs
@@ -1135,9 +1141,7 @@ impl Library {
 			// An original here counts while the policy keeps the content in place, and it is
 			// unchanged and checked still.
 			let own = if in_place && candidate.own > 0 {
-				if let std::collections::btree_map::Entry::Vacant(entry) =
-					originals.entry(candidate.space)
-				{
+				if let Entry::Vacant(entry) = originals.entry(candidate.space) {
 					entry.insert(self.own_originals(candidate.space, since)?);
 				}
 				usize::from(
@@ -1246,7 +1250,8 @@ impl Library {
 		if unkept.is_empty() {
 			return Ok(0);
 		}
-		let needs = self.needs_of_contents(space)?;
+		let contents = unkept.iter().map(|(_, content)| *content);
+		let needs = self.needs_of_contents(space, contents)?;
 		let mut short = 0;
 		for (sealed, content) in unkept {
 			let needs = needs_of(&needs, &content, &Keeps::Nothing);
@@ -1261,36 +1266,46 @@ impl Library {
 		Ok(short)
 	}
 
-	/// What the copies of each content that a file of a space holds or held need: the
-	/// strictest of the policies chosen for those files.
-	fn needs_of_contents(&self, space: SpaceId) -> Result<BTreeMap<Hash, Needs>, NodeError> {
+	/// What the copies of each of these contents of a space need, of those that a file holds or
+	/// held, deleted or not: the strictest of the policies chosen for those files.
+	fn needs_of_contents(
+		&self,
+		space: SpaceId,
+		contents: impl IntoIterator<Item = Hash>,
+	) -> Result<BTreeMap<Hash, Needs>, NodeError> {
 		let policies = self.read_policies(space)?;
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let storage = state.storage();
 		let mut needs: BTreeMap<Hash, Needs> = BTreeMap::new();
-		let mut seen = BTreeSet::new();
-		for file in open
-			.stored
-			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
-		{
-			let file = state.canonical(file)?;
-			if !seen.insert(file) {
+		let mut files: BTreeMap<EntityId, Option<Needs>> = BTreeMap::new();
+		for content in contents {
+			if needs.contains_key(&content) {
 				continue;
 			}
-			let chosen = policies
-				.choose(&own_choices(state, file)?, &facts_of(state, file)?)
-				.needs;
-			for member in state.merged(file)? {
-				for id in storage.of_field(member, &CONTENT)? {
-					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob { hash: content, .. } = recorded.statement.value
-					{
-						let entry = needs.entry(content).or_insert(chosen);
-						*entry = entry.strictest(chosen);
-					}
+			let mut strictest: Option<Needs> = None;
+			for recorded in state.storage().holding(&content)? {
+				if recorded.statement.field != CONTENT {
+					continue;
 				}
+				let file = state.canonical(recorded.statement.entity)?;
+				let chosen = match files.entry(file) {
+					Entry::Occupied(known) => *known.get(),
+					Entry::Vacant(entry) => {
+						let is_file = state.types(file)?.contains(&FILE);
+						*entry.insert(if is_file {
+							let own = own_choices(state, file)?;
+							Some(policies.choose(&own, &facts_of(state, file)?).needs)
+						} else {
+							None
+						})
+					}
+				};
+				strictest = match (strictest, chosen) {
+					(Some(one), Some(other)) => Some(one.strictest(other)),
+					(one, other) => one.or(other),
+				};
 			}
+			needs.extend(strictest.map(|strictest| (content, strictest)));
 		}
 		Ok(needs)
 	}

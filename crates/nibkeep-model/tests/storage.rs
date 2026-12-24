@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
-use nibkeep_base::StatementId;
+use nibkeep_base::{Hash, StatementId};
 use nibkeep_model::storage::{
 	About, AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements,
 };
@@ -17,9 +17,10 @@ use proptest::prelude::*;
 
 const NAME: &str = "org.nibkeep.name";
 
-const FIELDS: [&str; 5] = [
+const FIELDS: [&str; 6] = [
 	NAME,
 	"org.example.x",
+	"org.example.photo",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
 	"org.nibkeep.type",
@@ -27,11 +28,21 @@ const FIELDS: [&str; 5] = [
 
 const TYPES: [&str; 3] = ["org.example.a", "org.example.b", "org.example.c"];
 
+/// One of a few contents.
+fn content(n: u16) -> Hash {
+	Hash::of(&n.to_be_bytes())
+}
+
 /// A value that suits a field, for merges and deletion to happen.
 fn value_for(field_name: &str, n: u16) -> Value {
 	match field_name {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
+		// Two of the three name one content, with its length and without.
+		"org.example.photo" => Value::Blob {
+			hash: content(n / 2),
+			length: (n > 0).then_some(10),
+		},
 		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
@@ -141,6 +152,12 @@ where
 		prop_assert_eq!(
 			one.storage().typed(&name).infallible(),
 			other.storage().typed(&name).infallible()
+		);
+	}
+	for n in 0..2 {
+		prop_assert_eq!(
+			one.storage().holding(&content(n)).infallible(),
+			other.storage().holding(&content(n)).infallible()
 		);
 	}
 	prop_assert_eq!(

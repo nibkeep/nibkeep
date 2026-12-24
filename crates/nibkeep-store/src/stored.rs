@@ -16,7 +16,7 @@ use nibkeep_log::{
 	ChangeId, History, Kept, Kind, Log, LogError, Parcel, Payload, Received, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
-use nibkeep_model::{FieldName, Operation, Value, fields};
+use nibkeep_model::{FieldName, Operation, TypeName, Value, fields};
 use nibkeep_time::Clock;
 
 use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
@@ -1304,6 +1304,27 @@ impl StoredLog {
 		}
 		self.check_index()?;
 		index::find(self.postings(), field, value)
+	}
+
+	/// The contents that this replica opened an ordinary blob key for and that an entity of a
+	/// type holds, or held, in a field, deleted or not. However many versions there are, none
+	/// is read, so it takes a microsecond or two for each.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be read.
+	pub fn contents_held_in(
+		&self,
+		of_type: &TypeName,
+		field: &FieldName,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let log = self.log();
+		let contents = log
+			.wrapped_blob_keys()
+			.filter(|(sealed, _)| !log.is_secret_blob(sealed))
+			.filter_map(|(sealed, _)| log.content_of_sealed(sealed))
+			.collect();
+		self.postings().held_in(contents, (of_type, field))
 	}
 
 	/// Receives a wrapped record key, as [`Log::receive_wrapped_key`] does, and saves the

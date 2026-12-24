@@ -15,7 +15,7 @@ use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
 pub use self::kept::Kept;
-use crate::{FieldName, Statement, TypeName, fields};
+use crate::{FieldName, Statement, TypeName, Value, fields};
 
 /// When a statement was first recorded, and by which change.
 ///
@@ -511,6 +511,19 @@ pub trait Statements {
 		Ok(references)
 	}
 
+	/// The statements whose value is this content, whatever length they give it, of every entity
+	/// and field, current or superseded, ordered by ID. A storage that can find them without
+	/// reading the others says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut holding = self.all()?;
+		holding.retain(|recorded| is_content(&recorded.statement, content));
+		Ok(holding)
+	}
+
 	/// The statements that give an entity this type, current or superseded, ordered by ID. A
 	/// storage that can find them without reading those of other types says so.
 	///
@@ -729,6 +742,11 @@ pub trait Statements {
 /// Whether a statement gives its entity a type.
 fn is_typed(statement: &Statement, name: &TypeName) -> bool {
 	statement.field == fields::TYPE && statement.value.as_text() == Some(name.as_str())
+}
+
+/// Whether the value of a statement is this content, whatever length it gives it.
+fn is_content(statement: &Statement, content: &Hash) -> bool {
+	matches!(&statement.value, Value::Blob { hash, .. } if hash == content)
 }
 
 /// [`Statements::count_current`], by looking at each statement of the field in turn.
@@ -1511,6 +1529,11 @@ impl<S: Statements> Statements for Layers<S> {
 		})
 	}
 
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.holding(content)?;
+		self.with_all_opened(ordinary, |statement| is_content(statement, content))
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
 		let ordinary = self.ordinary.typed(name)?;
 		self.with_all_opened(ordinary, |statement| is_typed(statement, name))
@@ -1869,6 +1892,15 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		let Ok(top) = self.top.referring_to(entity);
 		let base = self.base.current_referring_to(entity, field)?;
 		self.with_written(base, top, |statement| statement.field == *field)
+	}
+
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let mut holding = self.base.holding(content)?;
+		holding.retain(|recorded| !self.top.statements.contains_key(&recorded.statement.id));
+		let Ok(top) = self.top.holding(content);
+		holding.extend(top);
+		holding.sort_by_key(|recorded| recorded.statement.id);
+		Ok(holding)
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, S::Error> {

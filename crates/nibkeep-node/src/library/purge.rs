@@ -243,28 +243,21 @@ impl Library {
 		let storage = state.storage();
 		let mut seen: BTreeSet<StatementId> = statements.iter().copied().collect();
 		let mut made_of = BTreeSet::new();
-		for entity in storage.described()? {
-			for (field, ids) in storage.of_entity(entity)? {
+		for content in &contents {
+			for recorded in storage.holding(content)? {
+				let (id, field) = (recorded.statement.id, &recorded.statement.field);
 				// Content in a field of the other kind is sealed apart, and stays.
-				if secret_fields.contains(&field) != of_secrets {
+				if secret_fields.contains(field) != of_secrets {
 					continue;
 				}
-				for id in ids {
-					let Some(recorded) = storage.get(id)? else {
-						continue;
-					};
-					if let Value::Blob { hash: content, .. } = &recorded.statement.value
-						&& contents.contains(content)
-					{
-						if nibkeep_std::names_content_only(&field) {
-							made_of.insert(entity);
-						} else {
-							holders.insert(state.canonical(entity)?);
-						}
-						if seen.insert(id) {
-							statements.push(id);
-						}
-					}
+				let entity = recorded.statement.entity;
+				if nibkeep_std::names_content_only(field) {
+					made_of.insert(entity);
+				} else {
+					holders.insert(state.canonical(entity)?);
+				}
+				if seen.insert(id) {
+					statements.push(id);
 				}
 			}
 		}
@@ -292,23 +285,10 @@ impl Library {
 				}
 			}
 		}
-		if !pictures.is_empty() {
-			for entity in storage.described()? {
-				for (field, ids) in storage.of_entity(entity)? {
-					if secret_fields.contains(&field) {
-						continue;
-					}
-					for id in ids {
-						if !theirs.contains(&id)
-							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob { hash: held, .. } = &recorded.statement.value
-						{
-							pictures.remove(held);
-						}
-					}
-				}
+		for picture in pictures {
+			if !super::behind::is_held(storage, &picture, secret_fields, &theirs)? {
+				contents.insert(picture);
 			}
-			contents.extend(pictures);
 		}
 		Ok(ContentsPurged {
 			contents,

@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -73,7 +73,8 @@ const STATEMENTS_KEPT: usize = 128;
 /// `contents` keeps while it is current: once another statement replaced it, they are read
 /// from the payload of its change. A value that is a reference, or an entity's type, its row
 /// tells by itself, so that `contents` holds it only if it is qualified, and then for good:
-/// where files were, and what is a folder, is read without a payload.
+/// where files were, and what is a folder, is read without a payload. `blobs` finds the
+/// statements, current or not, that hold a content, by a number made of its hash.
 ///
 /// An operation that superseded a statement that had not arrived, or that was held of another
 /// entity, or one of the earlier form, which names no entity, is noted apart, with the entity
@@ -124,6 +125,11 @@ const TABLES: &str = "
 		n INTEGER PRIMARY KEY,
 		content BLOB NOT NULL
 	);
+	CREATE TABLE blobs (
+		hash INTEGER NOT NULL,
+		n INTEGER NOT NULL,
+		PRIMARY KEY (hash, n)
+	) WITHOUT ROWID;
 	CREATE TABLE asserted_again (
 		id BLOB NOT NULL,
 		change INTEGER NOT NULL,
@@ -219,6 +225,10 @@ const INDEXES: &str = "
 /// (`docs/spec/files.md`, section 8).
 const COMMIT_OF: FieldName = FieldName::from_static("std.revision-of");
 
+/// What the key is derived for that the numbers in `blobs` are made with, from the key that the
+/// file's own is sealed under.
+const CONTENTS_CONTEXT: &str = "nibkeep 2026-12 contents";
+
 /// The columns that a statement is read from, in the order [`Kept::from_row`] reads them, from
 /// the tables of [`FROM_KEPT`].
 const KEPT: &str = "s.id, e.id, s.field, r.id, t.name, s.change, s.millis, s.counter,
@@ -297,6 +307,8 @@ pub struct StateFile {
 	/// The database, unless it was closed to be made again, and could not be.
 	database: Option<EncryptedDatabase>,
 	path: PathBuf,
+	/// The key of the numbers that `blobs` finds contents by.
+	contents_key: Key,
 	/// The changes that made its statements.
 	changes: Arc<dyn Changes>,
 	/// Whether the file turned out damaged: it is then deleted when it is dropped, so that
@@ -352,6 +364,7 @@ impl StateFile {
 		Ok(Self {
 			database: Some(open_database(path, key, rng)?),
 			path: path.to_owned(),
+			contents_key: key.derive(CONTENTS_CONTEXT),
 			changes,
 			damaged: Cell::new(false),
 			wrote: Cell::new(false),
@@ -409,6 +422,7 @@ impl StateFile {
 		self.lost.set(false);
 		self.forget_numbers();
 		self.database = Some(open_database(&self.path, key, rng)?);
+		self.contents_key = key.derive(CONTENTS_CONTEXT);
 		Ok(())
 	}
 
@@ -1040,6 +1054,37 @@ impl StateFile {
 		let sql = format!("SELECT {KEPT} {FROM_KEPT} {found}");
 		let kept = self.query(&sql, parameters, Kept::from_row)?;
 		self.recorded_of(kept)
+	}
+
+	/// The number that `blobs` finds a content by, which nobody without the key foretells: so
+	/// nobody can state many contents that share one.
+	fn number_of_content(&self, content: &Hash) -> i64 {
+		let mut first = [0; 8];
+		first.copy_from_slice(&self.contents_key.tag(content.digest())[..8]);
+		i64::from_be_bytes(first)
+	}
+
+	/// Those of `contents` that an entity of this type holds, or held, in a field, deleted or
+	/// not: told without reading what the statements say, however many versions there are.
+	pub(crate) fn held_in(
+		&self,
+		contents: BTreeSet<Hash>,
+		(of_type, field): (&TypeName, &FieldName),
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let held: HashSet<i64> = self
+			.query(
+				"SELECT b.hash FROM blobs b JOIN statements s ON s.n = b.n
+					WHERE s.field = ?1 AND s.entity IN (SELECT entity FROM statements
+						WHERE type = (SELECT n FROM types WHERE name = ?2)
+							AND superseded IS NULL)",
+				params![self.held_field(field)?, of_type.as_str()],
+				|row| row.get(0).map_err(database_error),
+			)?
+			.into_iter()
+			.collect();
+		let mut contents = contents;
+		contents.retain(|content| held.contains(&self.number_of_content(content)));
+		Ok(contents)
 	}
 
 	/// The statements that rows keep, ordered by ID.
@@ -1770,6 +1815,17 @@ impl Statements for StateFile {
 		)
 	}
 
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, StoreError> {
+		let mut holding = self.recorded_in(
+			"WHERE s.n IN (SELECT n FROM blobs WHERE hash = ?1)",
+			[self.number_of_content(content)],
+		)?;
+		holding.retain(
+			|recorded| matches!(&recorded.statement.value, Value::Blob { hash, .. } if hash == content),
+		);
+		Ok(holding)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, StoreError> {
 		self.recorded_in(
 			"WHERE s.type = (SELECT n FROM types WHERE name = ?1)",
@@ -1930,6 +1986,14 @@ impl Statements for StateFile {
 			self.write(
 				"INSERT INTO contents (n, content) VALUES (?1, ?2)",
 				params![number, content(statement)],
+			)?;
+		}
+		// One that the statement had before another with its ID took its place, as only a faulty
+		// replica makes, stays: what it finds is compared.
+		if let Value::Blob { hash, .. } = &statement.value {
+			self.write(
+				"INSERT OR IGNORE INTO blobs (hash, n) VALUES (?1, ?2)",
+				[self.number_of_content(hash), number],
 			)?;
 		}
 		if statement.field == COMMIT_OF {
@@ -2769,6 +2833,55 @@ mod tests {
 		assert_eq!(read(&state), few);
 		drop(state);
 		let _ = fs::remove_dir_all(directory);
+	}
+
+	/// Which contents files hold is told by one look at each content and each file, however
+	/// many there are of both, with no word of what each version said.
+	#[test]
+	fn the_contents_of_files_are_told_at_once() {
+		let content = |n: u8, version: u8| Hash::of(&[n, version]);
+		let file: TypeName = "std.file".parse().expect("a type name");
+		let field = FieldName::from_static("std.content");
+		let steps = |name: &str, files: u8| {
+			let (_, mut state) = opened(name);
+			let mut next = 0_u16;
+			let mut put = |state: &mut StateFile, entity, field: &FieldName, value| {
+				let mut id = [0; 16];
+				id[..2].copy_from_slice(&next.to_be_bytes());
+				next += 1;
+				let id = StatementId::from_random_bytes(id);
+				let statement = Statement::new(id, entity, field.clone(), value);
+				state.put(&statement, made(1)).expect("puts");
+				id
+			};
+			state.begin().expect("begins");
+			for n in 0..files {
+				let of_type = Value::Text(file.to_string());
+				put(&mut state, entity(n), &fields::TYPE, of_type);
+				let old = put(&mut state, entity(n), &field, Value::content(content(n, 0)));
+				put(&mut state, entity(n), &field, Value::content(content(n, 1)));
+				let scope = Scope::Entity(entity(n));
+				state.supersede(scope, [old], made(2)).expect("supersedes");
+			}
+			// Something else holds one more, as a thumbnail does.
+			put(
+				&mut state,
+				entity(255),
+				&field,
+				Value::content(content(255, 0)),
+			);
+			state.commit().expect("commits");
+			let asked: BTreeSet<Hash> =
+				[content(0, 0), content(0, 1), content(255, 0), content(9, 9)]
+					.into_iter()
+					.collect();
+			let before = state.steps();
+			let held = state.held_in(asked, (&file, &field)).expect("tells");
+			assert_eq!(held, BTreeSet::from([content(0, 0), content(0, 1)]));
+			state.steps() - before
+		};
+		let (few, many) = (steps("contents, few", 20), steps("contents, many", 200));
+		assert!(many < few * 15, "{few} steps, then {many}");
 	}
 
 	#[test]

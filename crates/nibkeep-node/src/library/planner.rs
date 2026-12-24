@@ -73,7 +73,8 @@ impl Keeps {
 /// What a space's files tell the plan.
 #[derive(Default)]
 struct Files {
-	/// Every content that a file of the space holds or held.
+	/// On an everyday device, every content that a file of the space holds or held, deleted
+	/// or not.
 	all: BTreeSet<Hash>,
 	/// The current content of each file that is neither deleted nor moved away, with its
 	/// size and the newest moment of the files that hold it.
@@ -360,6 +361,9 @@ impl Library {
 		let mut kept_here = self.kept_here(space)?;
 		let policies = self.read_policies(space)?;
 		let mut files = Files::default();
+		if !archive {
+			files.all = open.stored.contents_held_in(&FILE, &CONTENT)?;
+		}
 		let (mut in_store, mut in_place) = (BTreeSet::new(), BTreeSet::new());
 		let mut seen = BTreeSet::new();
 		for file in open
@@ -371,16 +375,6 @@ impl Library {
 				continue;
 			}
 			let members = state.merged(file)?;
-			// Every content that it, or a file merged into it, holds or held.
-			for &member in &members {
-				for id in storage.of_field(member, &CONTENT)? {
-					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob { hash: content, .. } = recorded.statement.value
-					{
-						files.all.insert(content);
-					}
-				}
-			}
 			if gone(state, file)? || !state.types(file)?.contains(&FILE) {
 				continue;
 			}

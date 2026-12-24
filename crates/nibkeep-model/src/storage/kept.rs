@@ -307,6 +307,10 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		self.listed(self.base.references_in(field)?)
 	}
 
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.holding(content)?)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
 		self.listed(self.base.typed(name)?)
 	}

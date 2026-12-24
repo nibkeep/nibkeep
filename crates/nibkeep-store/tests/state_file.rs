@@ -121,8 +121,19 @@ fn value_for(field: &str, n: u16) -> Value {
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
 		"org.example.y" => Value::Text(format!("value {n}")),
 		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
-		_ => Value::Integer(i64::from(n)),
+		// Values of three kinds, two of them one content, with its length and without.
+		_ => match n {
+			1 => Value::content_of(content(1), 10),
+			2 => Value::content_of(content(2), 20),
+			3 => Value::content(content(1)),
+			_ => Value::Integer(i64::from(n)),
+		},
 	}
+}
+
+/// One of a few contents.
+fn content(n: u16) -> Hash {
+	Hash::of(&n.to_be_bytes())
 }
 
 /// When each of a few changes was made, some at once, by their numbers.
@@ -283,6 +294,12 @@ where
 		);
 	}
 	same_ranges(one, other)?;
+	for n in 0..3 {
+		prop_assert_eq!(
+			read(one.storage().holding(&content(n))),
+			other.storage().holding(&content(n)).infallible()
+		);
+	}
 	for n in 0..10 {
 		let id = statement_id(n);
 		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
