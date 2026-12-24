@@ -243,6 +243,8 @@ fn find<R: Read + Seek>(
 			Some(hash) => hash,
 			None => Rolling::of(&bytes[passed..passed + window], table.drop),
 		};
+		let (hash, on) = table.next_seen(hash, &bytes[passed..]);
+		passed += on;
 		if let Some(found) = table.longest(hash.value, &bytes[passed..], old)? {
 			// What comes before it may be the same too, up to the part before.
 			let before = old.same_before(found, &bytes[..passed])?;
@@ -530,6 +532,11 @@ struct Table {
 	shift: u32,
 	/// Each window's hash, where it starts, and the number of the one before it in its slot.
 	windows: Vec<(u64, u64, u32)>,
+	/// Three bits for the hash of each window, all in one word. Nearly every hash that no
+	/// window has is told by them alone, and they are few enough to stay close to the
+	/// processor.
+	seen: Vec<u64>,
+	seen_shift: u32,
 }
 
 impl Table {
@@ -540,6 +547,7 @@ impl Table {
 		}
 		let count = usize::try_from(old.length / window).expect("at most a million");
 		let bits = (count.max(8) * 2).next_power_of_two().trailing_zeros();
+		let seen_bits = bits.saturating_sub(3).max(1);
 		let window = usize::try_from(window).expect("a window's length");
 		let mut table = Self {
 			window,
@@ -547,6 +555,8 @@ impl Table {
 			slots: vec![0; 1 << bits],
 			shift: 64 - bits,
 			windows: Vec::with_capacity(count),
+			seen: vec![0; 1 << seen_bits],
+			seen_shift: 64 - seen_bits,
 		};
 		let room = old.length.min(PART_LEN.max(window as u64));
 		let mut bytes = vec![0; usize::try_from(room).expect("a part's length")];
@@ -583,6 +593,33 @@ impl Table {
 		let slot = self.slot(hash);
 		self.windows.push((hash, at, self.slots[slot]));
 		self.slots[slot] = u32::try_from(self.windows.len()).expect("at most a million");
+		let (word, bits) = self.seen_at(hash);
+		self.seen[word] |= bits;
+	}
+
+	/// The word of [`Table::seen`] that a hash belongs to, and its bits there.
+	fn seen_at(&self, hash: u64) -> (usize, u64) {
+		let spread = hash.wrapping_mul(FACTOR);
+		let word = usize::try_from(spread >> self.seen_shift).expect("a word's number");
+		let bit = |from: u32| 1 << ((spread >> from) % 64);
+		(word, bit(24) | bit(30) | bit(36))
+	}
+
+	/// Moves a window on over `bytes`, which it is at the start of, to the next one that the
+	/// older contents may hold, or else to the last in `bytes`. Returns its hash, and how far
+	/// it moved.
+	fn next_seen(&self, mut hash: Rolling, bytes: &[u8]) -> (Rolling, usize) {
+		let nexts = bytes.iter().zip(&bytes[self.window..]);
+		let mut on = 0;
+		for (&out, &next) in nexts {
+			let (word, bits) = self.seen_at(hash.value);
+			if self.seen[word] & bits == bits {
+				break;
+			}
+			hash = hash.next(out, next);
+			on += 1;
+		}
+		(hash, on)
 	}
 
 	/// Where the older contents hold the most of what `bytes` begins with, from the start of
