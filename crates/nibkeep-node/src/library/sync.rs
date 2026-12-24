@@ -833,6 +833,14 @@ impl Syncing<'_> {
 				if !keeps.keeps(&content) && !aside.contains(&sealed) {
 					continue;
 				}
+				// Each copy of new text is one version's own.
+				if log.version_of_text(&sealed).is_some() {
+					wanted.push(sealed);
+					if wanted.len() >= most {
+						break;
+					}
+					continue;
+				}
 				// Of sealed copies of one content, the one with the smallest sealed hash of those
 				// that the other replica holds, unless one held here is smaller: a replica
 				// settles on the smallest, and lets a larger one that it holds go once the

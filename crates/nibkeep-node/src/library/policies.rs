@@ -1565,10 +1565,11 @@ impl Library {
 								Value::Blob { hash, .. } => Some(hash),
 								_ => None,
 							});
-					let stored = content.is_some_and(|hash| open.stored.holds_ordinary_blob(&hash));
+					let stored = content.map(|content| open.holds_ordinary(&content));
+					let stored = stored.transpose()?.unwrap_or(false);
 					let members: Vec<EntityId> = files.merged(file)?.into_iter().collect();
 					let in_place = copies.plain_here(&members, content);
-					let sealed = self.ordinary_sealed(space, content)?;
+					let sealed = self.sealed_sources(space, content)?;
 					let (mut disks, old) = copies.holding(&sealed, (&members, content));
 					if without_own && !disks.remove(&Copies::OWN) {
 						continue;

@@ -182,13 +182,14 @@ impl Library {
 		let Version::File { content, .. } = version else {
 			return Ok(Some(Piece::whole(version)));
 		};
-		let stored = &self.space(space)?.stored;
+		let open = self.space(space)?;
+		let stored = &open.stored;
 		let held = if secret {
 			self.secrets_unlocked(space)
 				&& stored.has_secret_blob_key(content)
 				&& stored.holds_blob(content)
 		} else {
-			stored.holds_ordinary_blob(content)
+			open.holds_ordinary(content)?
 		};
 		if !held {
 			return Ok(None);

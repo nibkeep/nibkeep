@@ -2122,11 +2122,12 @@ impl Library {
 		Ok(true)
 	}
 
-	/// How many blobs of a space were purged, for telling whether a purge came since its
-	/// folders' copies were last settled.
+	/// How many changes and blobs of a space were purged, for telling whether a purge came
+	/// since its folders' copies were last settled. A version that a recipe gave had no blob.
 	fn purges_of(&self, space: SpaceId) -> Result<usize, NodeError> {
-		let log = self.space(space)?.stored.log();
-		Ok(nibkeep_log::History::purged_blobs(log.history())?.len())
+		let history = self.space(space)?.stored.log().history();
+		let blobs = nibkeep_log::History::purged_blobs(history)?.len();
+		Ok(blobs + nibkeep_log::History::purged_changes(history)?.len())
 	}
 
 	/// The contents that this replica learned were purged, having learned first, if a purge
@@ -2799,7 +2800,9 @@ mod tests {
 	const NOW: u64 = 1_790_000_000_000;
 
 	/// How much a status, a pull and a commit read of the state, in SQLite's steps, does not
-	/// depend on how many commits came before, nor on how many versions a file had.
+	/// depend on how many commits came before, nor on how many versions a file had. A commit
+	/// reads the recipes since a version was sealed whole last, so the most of 20 commits
+	/// counts.
 	#[test]
 	fn everyday_actions_read_none_of_the_commits_before() {
 		let mut rng = TestRng::new("many commits");
@@ -2845,7 +2848,10 @@ mod tests {
 			read.push(counts.windows(2).map(took).collect::<Vec<u64>>());
 		}
 		assert!(read[9].iter().all(|&steps| steps > 0));
-		assert_eq!(read[59], read[9], "a status, a commit and a pull");
+		let most =
+			|of: &[Vec<u64>]| [0, 1, 2].map(|action| of.iter().map(|took| took[action]).max());
+		let (early, late) = (most(&read[9..29]), most(&read[39..59]));
+		assert_eq!(late, early, "a status, a commit and a pull");
 		drop(library);
 		let _ = fs::remove_dir_all(&directory);
 	}

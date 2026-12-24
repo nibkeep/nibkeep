@@ -163,14 +163,7 @@ impl Library {
 		let changes = log
 			.changes_to_purge(statements.iter().copied(), &open.keys)?
 			.len();
-		let blobs = contents
-			.iter()
-			.map(|content| {
-				log.blob_keys(content)
-					.filter(|(sealed, _)| log.is_secret_blob(sealed) == of_secrets)
-					.count()
-			})
-			.sum();
+		let blobs = log.sealed_of(&contents, of_secrets).len();
 		// Secret files have no checkouts; one of the same content is a file's, which stays.
 		let holding = if of_secrets {
 			Vec::new()
@@ -335,9 +328,38 @@ impl Library {
 		Ok(purge)
 	}
 
+	/// Seals whole, before a purge of statements and contents of a space, each version of a file
+	/// that stays and that nothing could read after it, as its recipe goes with a change that
+	/// is purged, or names what is. Refuses, before anything is sealed, a purge that would
+	/// lose a version that this device cannot read.
+	fn keep_readable(
+		&mut self,
+		space: SpaceId,
+		statements: &[StatementId],
+		(contents, of_secrets): (&[Hash], bool),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let open = self.space(space)?;
+		// A purge of a content sealed for the secrets destroys keys of that kind alone.
+		let going = contents.iter().copied().filter(|_| !of_secrets).collect();
+		let left = (open.stored).left_without_source(statements, &going, &open.keys)?;
+		for content in &left {
+			if !open.holds_ordinary(content)? {
+				return Err(NodeError::NotHere(content.to_string()));
+			}
+		}
+		for content in left {
+			let reader = self.space(space)?.open_ordinary(&content)?;
+			self.import_blob(space, reader, wall_millis, rng)?;
+		}
+		Ok(())
+	}
+
 	/// Purges statements of a space, and the sealed copies of `contents` of the kind that
 	/// `of_secrets` says, as [`Library::purge`] does once it found them, and returns the
-	/// copies of this device's checkouts that it deleted.
+	/// copies of this device's checkouts that it deleted. What stays is readable after it
+	/// ([`Library::keep_readable`]).
 	pub(crate) fn purge_statements(
 		&mut self,
 		space: SpaceId,
@@ -349,6 +371,8 @@ impl Library {
 		// What the checkouts held before, by which their hashes tell what the purge leaves
 		// unchanged.
 		let known = self.checkout_contents_in(space)?;
+		let purging = (contents, of_secrets);
+		self.keep_readable(space, statements, purging, wall_millis, rng)?;
 		let signing = &self.replica.signing;
 		let code_types = &self.code_types;
 		let open = self

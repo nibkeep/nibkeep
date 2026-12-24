@@ -237,7 +237,13 @@ impl Library {
 				&& !remains.is_empty()
 				&& self.moved_contents(now_in, &remains).is_empty()
 			{
-				deleted.extend(self.purge_remains(space, &remains, wall_millis, rng)?);
+				match self.purge_remains(space, &remains, wall_millis, rng) {
+					Ok(purged) => deleted.extend(purged),
+					// Another version, which stays, is read from what would go, and is not on this
+					// device to be sealed whole: a later sync may bring it.
+					Err(NodeError::NotHere(_)) => {}
+					Err(error) => return Err(error),
+				}
 			}
 		}
 		Ok(deleted)

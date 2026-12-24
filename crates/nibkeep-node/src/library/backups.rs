@@ -15,12 +15,13 @@ use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{AWAY, WAITS};
-use nibkeep_log::BackupHead;
+use nibkeep_log::{BackupHead, Log};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{
 	FieldDef, FieldName, Name, Operation, Statement, TypeDef, TypeName, Value, ValueKind, fields,
 };
 use nibkeep_std::{CONTENT, FILE};
+use nibkeep_store::{LogFile, StateFile};
 use nibkeep_sync::{
 	Holder, Holding, MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, item_id, pack_header,
 	pack_item,
@@ -639,6 +640,12 @@ type Rank = (
 	std::cmp::Reverse<u32>,
 	std::cmp::Reverse<Option<Moment>>,
 );
+
+/// The content that a file states of what a sealed blob holds: for new text of a version, the
+/// version's, by which its file's policy is found.
+fn content_stated(log: &Log<StateFile, LogFile>, sealed: &Hash) -> Option<Hash> {
+	(log.version_of_text(sealed)).or_else(|| log.content_of_sealed(sealed))
+}
 
 /// What a backup keeps of a space's sealed blobs, and in which order an update writes them.
 struct BackupPlan {
@@ -1894,7 +1901,7 @@ impl Library {
 					continue;
 				}
 				if let Some(rank) =
-					plan.rank(log.is_secret_blob(&sealed), log.content_of_sealed(&sealed))
+					plan.rank(log.is_secret_blob(&sealed), content_stated(log, &sealed))
 				{
 					blobs.push((rank, sealed));
 				}
@@ -1987,7 +1994,13 @@ impl Library {
 						_ => None,
 					}
 				}) {
-				if choice.needs.kept == Kept::Store {
+				// As the planner keeps one that another version is read from.
+				if choice.needs.kept == Kept::Store
+					|| (open.stored.log().blob_keys(&current).next().is_some()
+						&& self
+							.named_by_file(space, &state.merged(file)?)?
+							.contains(&current))
+				{
 					in_store.insert(current);
 				} else {
 					in_place.insert(current);

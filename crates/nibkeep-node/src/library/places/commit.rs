@@ -7,7 +7,7 @@
 //! [one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -21,6 +21,7 @@ use nibkeep_std::{
 	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, PARENT_FOLDER,
 	PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, UP_TO,
 };
+use nibkeep_store::Before;
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
 use super::index::{Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
@@ -661,7 +662,17 @@ impl Library {
 			let sealed = match &pending.found {
 				Some(at) if seals && at.kind == FoundKind::File => {
 					let secret = pending.secret;
-					match self.seal_copy(space, at, secret, (wall_millis, rng)) {
+					let before = match (pending.entity, &pending.base) {
+						(Some(entity), Some(Version::File { content, .. })) if !secret => {
+							Some(Before {
+								entity,
+								field: &CONTENT,
+								content: *content,
+							})
+						}
+						_ => None,
+					};
+					match self.seal_copy(space, at, (secret, before), (wall_millis, rng)) {
 						Ok(sealed) if !purged.contains(&sealed.hash, secret) => Some(sealed),
 						// A copy that changed or went since it was looked at, as an editor's
 						// files do, is left for the next commit, and so is purged content.
@@ -751,14 +762,15 @@ impl Library {
 	}
 
 	/// Seals the copy that `at` found into the store, opened as it was found, never through
-	/// a link, and returns what it held: its hash, size, time and media type, as read. Its
-	/// time, and when it was read, are taken before it is read, so that a change made while
-	/// it is read shows in the next status.
+	/// a link, and returns what it held: its hash, size, time and media type, as read. A later
+	/// version of a file, which comes after `before`, may be kept as a recipe. Its time, and
+	/// when it was read, are taken before it is read, so that a change made while it is read
+	/// shows in the next status.
 	fn seal_copy(
 		&mut self,
 		space: SpaceId,
 		at: &Found,
-		secret: bool,
+		(secret, before): (bool, Option<Before<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Sealed, NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
@@ -767,16 +779,17 @@ impl Library {
 		let mut reading = Headed {
 			inner: file,
 			head: Vec::new(),
-			size: 0,
+			position: 0,
 		};
-		let hash = if secret {
-			self.seal_blob(space, (&mut reading, true), wall_millis, rng)?
+		let (hash, size) = if let Some(before) = before {
+			self.keep_version(space, (&mut reading, before), wall_millis, rng)?
 		} else {
-			self.import_blob(space, &mut reading, wall_millis, rng)?
+			let hash = self.seal_blob(space, (&mut reading, secret), wall_millis, rng)?;
+			(hash, reading.position)
 		};
 		Ok(Sealed {
 			hash,
-			size: reading.size,
+			size,
 			modified: metadata.modified().ok().and_then(nanos),
 			read_at,
 			media_type: infer::get(&reading.head).map(|kind| kind.mime_type().to_owned()),
@@ -1622,16 +1635,26 @@ impl Sealed {
 struct Headed<R> {
 	inner: R,
 	head: Vec<u8>,
-	size: u64,
+	/// Where it reads next.
+	position: u64,
 }
 
 impl<R: Read> Read for Headed<R> {
 	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
 		let read = self.inner.read(buffer)?;
-		let room = HEAD.saturating_sub(self.head.len());
-		self.head.extend_from_slice(&buffer[..read.min(room)]);
-		self.size += read as u64;
+		if self.position == self.head.len() as u64 {
+			let room = HEAD.saturating_sub(self.head.len());
+			self.head.extend_from_slice(&buffer[..read.min(room)]);
+		}
+		self.position += read as u64;
 		Ok(read)
+	}
+}
+
+impl<R: Seek> Seek for Headed<R> {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		self.position = self.inner.seek(position)?;
+		Ok(self.position)
 	}
 }
 

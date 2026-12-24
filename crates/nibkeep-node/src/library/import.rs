@@ -312,7 +312,7 @@ impl Library {
 			let path = directory.join("files").join(&relative);
 			let length = fs::metadata(&path).map_err(NodeError::file(&path))?.len();
 			lengths.insert(hash, length);
-			if self.space(space)?.stored.holds_ordinary_blob(&hash) {
+			if self.space(space)?.holds_ordinary(&hash)? {
 				continue;
 			}
 			if blake3_of(&path).map_err(NodeError::file(&path))? != hash {

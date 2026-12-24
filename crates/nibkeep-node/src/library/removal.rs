@@ -1213,6 +1213,11 @@ impl Library {
 			.collect();
 		let mut twins = Vec::new();
 		for sealed in &held {
+			// A purge of one version destroys the keys of its new text alone, so each copy of
+			// new text is a version's own.
+			if log.version_of_text(sealed).is_some() {
+				continue;
+			}
 			let Some(content) = log.content_of_sealed(sealed) else {
 				continue;
 			};
@@ -1258,7 +1263,7 @@ impl Library {
 			if needs.kept == Kept::InPlace {
 				continue;
 			}
-			let (mut disks, _) = copies.holding(&[sealed], (&[], None));
+			let (mut disks, _) = copies.holding(&[vec![sealed]], (&[], None));
 			disks.remove(&super::accounts::Copies::OWN);
 			let (away, archived) = copies.marked(&disks);
 			short += usize::from(needs.lacks(disks.len(), away, archived).any());
@@ -1267,7 +1272,9 @@ impl Library {
 	}
 
 	/// What the copies of each of these contents of a space need, of those that a file holds or
-	/// held, deleted or not: the strictest of the policies chosen for those files.
+	/// held, deleted or not, or that are new text of a version that one does: the strictest of
+	/// the policies chosen for those files. A sealed copy that another version of the file is
+	/// read from is kept in the store, as no original stands for it.
 	fn needs_of_contents(
 		&self,
 		space: SpaceId,
@@ -1278,12 +1285,21 @@ impl Library {
 		let state = open.stored.log().state();
 		let mut needs: BTreeMap<Hash, Needs> = BTreeMap::new();
 		let mut files: BTreeMap<EntityId, Option<Needs>> = BTreeMap::new();
+		let log = open.stored.log();
 		for content in contents {
 			if needs.contains_key(&content) {
 				continue;
 			}
 			let mut strictest: Option<Needs> = None;
-			for recorded in state.storage().holding(&content)? {
+			let mut stating = state.storage().holding(&content)?;
+			let mut is_read_from = false;
+			for (sealed, _) in log.text_keys(&content) {
+				if let Some(version) = log.version_of_text(sealed) {
+					is_read_from = true;
+					stating.extend(state.storage().holding(&version)?);
+				}
+			}
+			for recorded in stating {
 				if recorded.statement.field != CONTENT {
 					continue;
 				}
@@ -1300,10 +1316,18 @@ impl Library {
 						})
 					}
 				};
+				is_read_from = is_read_from
+					|| (chosen.is_some_and(|needs| needs.kept == Kept::InPlace)
+						&& self
+							.named_by_file(space, &state.merged(file)?)?
+							.contains(&content));
 				strictest = match (strictest, chosen) {
 					(Some(one), Some(other)) => Some(one.strictest(other)),
 					(one, other) => one.or(other),
 				};
+			}
+			if let Some(strictest) = strictest.as_mut().filter(|_| is_read_from) {
+				strictest.kept = Kept::Store;
 			}
 			needs.extend(strictest.map(|strictest| (content, strictest)));
 		}

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -182,7 +182,7 @@ impl Library {
 		let (content, size) =
 			self.read_content(space, (path, &resolved), kept, wall_millis, rng)?;
 		let existing = self.file_with(space, &content)?;
-		let mut stored = self.space(space)?.stored.holds_ordinary_blob(&content);
+		let mut stored = self.space(space)?.holds_ordinary(&content)?;
 		// The file it turns out to be may have a policy of its own, or be found elsewhere,
 		// so that its policy keeps it in the store after all.
 		if let Some(file) = existing
@@ -484,7 +484,7 @@ impl Library {
 		if size_of(state, origin)? != Some(size) {
 			return Ok(None);
 		}
-		let stored = self.space(space)?.stored.holds_ordinary_blob(&content);
+		let stored = self.space(space)?.holds_ordinary(&content)?;
 		Ok(Some(AddedFile {
 			file,
 			known: true,
@@ -1109,7 +1109,7 @@ pub(crate) fn plain(path: PathBuf) -> PathBuf {
 	path
 }
 
-/// A reader that counts the bytes it reads, and remembers why reading failed, so that an
+/// A reader that counts the bytes it reads, again those it reads again, and remembers why reading failed, so that an
 /// error of the file is told from one of the library.
 pub(crate) struct Sniffing<R> {
 	pub(crate) inner: R,
@@ -1124,6 +1124,12 @@ impl<R: Read> Read for Sniffing<R> {
 		})?;
 		self.size += read as u64;
 		Ok(read)
+	}
+}
+
+impl<R: Seek> Seek for Sniffing<R> {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		self.inner.seek(position)
 	}
 }
 

@@ -18,6 +18,8 @@ use nibkeep_std::{
 	SIZE,
 };
 
+use nibkeep_store::Before;
+
 use super::entities::NewValue;
 use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
@@ -364,7 +366,7 @@ impl Library {
 			Err(NodeError::NoContent(_) | NodeError::SecretFile(_)) => return Ok(false),
 			Err(error) => return Err(error),
 		};
-		if self.space(space)?.stored.holds_ordinary_blob(&content) {
+		if self.space(space)?.holds_ordinary(&content)? {
 			return Ok(true);
 		}
 		Ok(self
@@ -484,18 +486,28 @@ impl Library {
 			size: 0,
 			failed: None,
 		};
-		let content = self.import_blob(space, &mut reading, wall_millis, rng)?;
+		let (content, length) = if let Some(current) = current {
+			let before = Before {
+				entity: record.file,
+				field: &CONTENT,
+				content: current,
+			};
+			self.keep_version(space, (&mut reading, before), wall_millis, rng)?
+		} else {
+			let content = self.import_blob(space, &mut reading, wall_millis, rng)?;
+			(content, reading.size)
+		};
 		let after = fs::metadata(path).map_err(NodeError::file(path))?;
-		if after.len() != reading.size
-			|| before.len() != reading.size
+		if after.len() != length
+			|| before.len() != length
 			|| after.modified().ok() != before.modified().ok()
 		{
 			return Err(NodeError::file(path)(io::Error::other(
 				"it changed while it was read",
 			)));
 		}
-		let version = Value::content_of(content, reading.size);
-		let size = Value::Integer(i64::try_from(reading.size).unwrap_or(i64::MAX));
+		let version = Value::content_of(content, length);
+		let size = Value::Integer(i64::try_from(length).unwrap_or(i64::MAX));
 		let modified = before.modified().ok().and_then(moment).map(Value::Date);
 		let mut operations =
 			self.replacing(space, record.file, vec![(CONTENT, version.clone())], rng)?;
@@ -783,9 +795,7 @@ impl Library {
 		let mut written = false;
 		// A sealed copy that does not open leaves the originals to try; a secret file's copy
 		// of the same content is no file's.
-		if open.stored.holds_ordinary_blob(content)
-			&& let Ok(mut reader) = open.stored.open_blob(content)
-		{
+		if let Ok(mut reader) = open.open_ordinary(content) {
 			written = copy_checked(&mut reader, &mut copy, content)
 				.map_err(NodeError::file(temporary))?;
 		}
@@ -887,7 +897,7 @@ impl Library {
 		content: &Hash,
 		record: &Record,
 	) -> Result<bool, NodeError> {
-		if self.space(space)?.stored.holds_ordinary_blob(content) {
+		if self.space(space)?.holds_ordinary(content)? {
 			return Ok(true);
 		}
 		for original in self.originals_here(space, content)? {
@@ -919,8 +929,7 @@ impl Library {
 		limit: u64,
 	) -> Result<Option<Vec<u8>>, NodeError> {
 		let open = self.space(space)?;
-		if open.stored.holds_ordinary_blob(content)
-			&& let Ok(reader) = open.stored.open_blob(content)
+		if let Ok(reader) = open.open_ordinary(content)
 			&& let Some(bytes) = read_checked(reader, content, limit)
 		{
 			return Ok(Some(bytes));

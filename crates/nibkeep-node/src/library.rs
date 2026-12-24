@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,7 +19,8 @@ use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
 use nibkeep_store::{
-	Damage, Repaired, ReplicaBlobs, StoreError, StoredLog, Ticks, found_damaged, log_path,
+	Before, ContentReader, Damage, Repaired, ReplicaBlobs, StoreError, StoredLog, Ticks,
+	found_damaged, log_path,
 };
 use nibkeep_time::Timestamp;
 
@@ -1117,6 +1118,38 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Hash, NodeError> {
+		self.importing(space, secret, |target, elsewhere| {
+			let content = (content, secret);
+			let stored = &mut target.stored;
+			stored.import_blob_sharing(&target.keys, content, elsewhere, wall_millis, rng)
+		})
+	}
+
+	/// Keeps the content of a new version of a file of a space, which comes after `before`, as
+	/// a recipe or whole ([`nibkeep_store::StoredLog::import_version`]), and returns its hash
+	/// and its length. The change that states it must come next, of the same file: until then
+	/// the content cannot be read.
+	pub(crate) fn keep_version(
+		&mut self,
+		space: SpaceId,
+		version: (&mut (impl Read + Seek), Before<'_>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(Hash, u64), NodeError> {
+		self.importing(space, false, |target, elsewhere| {
+			let stored = &mut target.stored;
+			stored.import_version(&target.keys, version, elsewhere, wall_millis, rng)
+		})
+	}
+
+	/// Runs `import`, which seals content for a space with a secret key if `secret` says so,
+	/// with what finds the copies with keys of that kind that the replica's other spaces hold.
+	fn importing<T>(
+		&mut self,
+		space: SpaceId,
+		secret: bool,
+		import: impl FnOnce(&mut Space, &dyn Fn(&Hash) -> Vec<(Hash, Key)>) -> Result<T, StoreError>,
+	) -> Result<T, NodeError> {
 		// Only with another space is there a copy to take up.
 		let shares = self.spaces.len() > 1 && !self.is_ai_agent()?;
 		let mut target = self
@@ -1131,15 +1164,9 @@ impl Library {
 				Vec::new()
 			}
 		};
-		let sealed = target.stored.import_blob_sharing(
-			&target.keys,
-			(content, secret),
-			&elsewhere,
-			wall_millis,
-			rng,
-		);
+		let imported = import(&mut target, &elsewhere);
 		self.spaces.insert(space, target);
-		Ok(sealed?)
+		Ok(imported?)
 	}
 
 	/// Runs `seal`, which seals many contents as blobs of a space, and saves the small ones
@@ -1172,27 +1199,25 @@ impl Library {
 		secret: bool,
 	) -> Result<Vec<SpaceId>, NodeError> {
 		let log = self.space(space)?.stored.log();
-		let sealed: Vec<Hash> = contents
-			.iter()
-			.flat_map(|content| log.blob_keys(content))
-			.filter(|(sealed, _)| log.is_secret_blob(sealed) == secret)
-			.map(|(sealed, _)| *sealed)
-			.collect();
-		Ok(self
-			.spaces
-			.iter()
-			.filter(|(id, open)| {
-				let other = open.stored.log();
-				**id != space
-					&& (sealed
-						.iter()
-						.any(|sealed| !other.wrapped_blob_keys_of(sealed).is_empty())
-						|| contents
-							.iter()
-							.any(|content| !open.stored.held_copies(content, secret).is_empty()))
-			})
-			.map(|(id, _)| *id)
-			.collect())
+		let sealed = log.sealed_of(contents, secret);
+		let mut holding = Vec::new();
+		for (&id, open) in &self.spaces {
+			if id == space {
+				continue;
+			}
+			let other = open.stored.log();
+			let mut holds = (sealed.iter())
+				.any(|sealed| !other.wrapped_blob_keys_of(sealed).is_empty())
+				|| (contents.iter())
+					.any(|content| !open.stored.held_copies(content, secret).is_empty());
+			for content in contents {
+				holds = holds || (!secret && open.holds_ordinary(content)?);
+			}
+			if holds {
+				holding.push(id);
+			}
+		}
+		Ok(holding)
 	}
 
 	/// Runs `run` as a batch of changes to a space, saved together when it returns, which
@@ -1767,6 +1792,31 @@ fn repair_log(
 }
 
 impl Space {
+	/// Whether this replica can read a content now as every replica of the space can, from a
+	/// sealed copy or by a recipe.
+	pub(crate) fn holds_ordinary(&self, content: &Hash) -> Result<bool, NodeError> {
+		Ok(self.stored.holds_content(content, &self.keys)?)
+	}
+
+	/// Whether this replica can read a content now, whether it is sealed for every replica or
+	/// for the secrets.
+	pub(crate) fn holds(&self, content: &Hash) -> Result<bool, NodeError> {
+		Ok(self.stored.holds_blob(content) || self.holds_ordinary(content)?)
+	}
+
+	/// Opens a content for reading, as every replica of the space can.
+	pub(crate) fn open_ordinary(&self, content: &Hash) -> Result<ContentReader, StoreError> {
+		self.stored.open_content(content, &self.keys)
+	}
+
+	/// Opens a content for reading, whether it is sealed for every replica or for the secrets.
+	pub(crate) fn open_any(&self, content: &Hash) -> Result<ContentReader, StoreError> {
+		(self.open_ordinary(content)).or_else(|_| {
+			let reader = self.stored.open_blob(content)?;
+			Ok(ContentReader::Blob(Box::new(reader)))
+		})
+	}
+
 	/// Opens a space of the library with its keys, and the types that NibKeep defines in
 	/// code; the space's own types then decide which fields are secret.
 	fn open(

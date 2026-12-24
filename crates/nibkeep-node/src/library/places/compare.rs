@@ -708,7 +708,7 @@ impl Library {
 			.iter()
 			.flat_map(|field| &field.values)
 			.any(|past| past.value.as_content() == Some(*content));
-		let held = had && self.space(space)?.stored.holds_blob(content);
+		let held = had && self.space(space)?.holds(content)?;
 		Ok(held.then(|| copy.clone()))
 	}
 

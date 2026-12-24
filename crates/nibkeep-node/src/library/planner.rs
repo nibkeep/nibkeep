@@ -244,7 +244,7 @@ impl Library {
 					_ => None,
 				})
 		};
-		let sealed: BTreeSet<Hash> = self.ordinary_sealed(space, content)?.into_iter().collect();
+		let sealed = self.sealed_sources(space, content)?;
 		let mut holders = Vec::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
 			let Some(key) = replica
@@ -264,10 +264,11 @@ impl Library {
 			}) {
 				continue;
 			}
-			if self
-				.listed_blobs(space, key)?
-				.is_some_and(|listed| !listed.is_disjoint(&sealed))
-			{
+			// One that holds all that the content is read from.
+			if !sealed.is_empty()
+				&& self.listed_blobs(space, key)?.is_some_and(|listed| {
+					(sealed.iter()).all(|copies| copies.iter().any(|copy| listed.contains(copy)))
+				}) {
 				holders.push(replica);
 			}
 		}
@@ -314,11 +315,15 @@ impl Library {
 						size: *size,
 					}),
 			);
+			let mut kept = BTreeSet::new();
+			for content in &files.always {
+				kept.extend(self.kept_for_content(space, content)?);
+			}
 			plan.insert(
 				space,
 				Keeps::Some {
 					files: files.all,
-					kept: files.always,
+					kept,
 				},
 			);
 		}
@@ -337,12 +342,44 @@ impl Library {
 					continue;
 				};
 				used = after;
+				let keeping = self.kept_for_content(each.space, &each.content)?;
 				if let Some(Keeps::Some { kept, .. }) = plan.get_mut(&each.space) {
-					kept.insert(each.content);
+					kept.extend(keeping);
 				}
 			}
 		}
 		Ok(plan)
+	}
+
+	/// The contents whose sealed blobs a replica keeps so that it can read `content`: itself,
+	/// and those that its recipe names.
+	fn kept_for_content(
+		&self,
+		space: SpaceId,
+		content: &Hash,
+	) -> Result<BTreeSet<Hash>, NodeError> {
+		let open = self.space(space)?;
+		let mut kept = open.stored.sources_of(content, &open.keys)?;
+		kept.insert(*content);
+		Ok(kept)
+	}
+
+	/// The contents that the recipes of a file's versions name, those of the files merged into
+	/// it included.
+	pub(super) fn named_by_file(
+		&self,
+		space: SpaceId,
+		members: &BTreeSet<EntityId>,
+	) -> Result<BTreeSet<Hash>, NodeError> {
+		let open = self.space(space)?;
+		let mut named = BTreeSet::new();
+		for member in members {
+			named.extend(
+				open.stored
+					.named_by_versions((*member, &CONTENT), &open.keys)?,
+			);
+		}
+		Ok(named)
 	}
 
 	/// What a space's files tell the plan: which contents only files kept in place hold; and
@@ -363,6 +400,12 @@ impl Library {
 		let mut files = Files::default();
 		if !archive {
 			files.all = open.stored.contents_held_in(&FILE, &CONTENT)?;
+			// New text of a version, which only files have, is no file's content itself.
+			let log = open.stored.log();
+			(files.all).extend(
+				log.texts()
+					.filter_map(|(sealed, _)| log.content_of_sealed(sealed)),
+			);
 		}
 		let (mut in_store, mut in_place) = (BTreeSet::new(), BTreeSet::new());
 		let mut seen = BTreeSet::new();
@@ -390,7 +433,12 @@ impl Library {
 				continue;
 			};
 			let choice = policies.choose(&own_choices(state, file)?, &facts_of(state, file)?);
-			if choice.needs.kept == Kept::Store {
+			// The original stands for a content's copy only where no other version is read from
+			// that. One without a sealed copy anywhere, as most, is named by no recipe.
+			if choice.needs.kept == Kept::Store
+				|| (open.stored.log().blob_keys(&content).next().is_some()
+					&& self.named_by_file(space, &members)?.contains(&content))
+			{
 				in_store.insert(content);
 			} else {
 				in_place.insert(content);
