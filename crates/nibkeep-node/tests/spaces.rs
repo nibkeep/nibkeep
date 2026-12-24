@@ -670,7 +670,7 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 			household,
 			moved,
 			&nibkeep_std::CONTENT,
-			Some(&Value::Blob(content)),
+			Some(&Value::content(content)),
 		)
 		.expect("says what goes");
 	assert_eq!(purgeable.elsewhere, [personal]);
@@ -679,7 +679,7 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 			household,
 			moved,
 			&nibkeep_std::CONTENT,
-			Some(&Value::Blob(content)),
+			Some(&Value::content(content)),
 			now() + 4_000,
 			&mut rng,
 		)
@@ -706,7 +706,7 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 			personal,
 			added.file,
 			&nibkeep_std::CONTENT,
-			Some(&Value::Blob(content)),
+			Some(&Value::content(content)),
 		)
 		.expect("says what goes");
 	nibkeep_testkit::assert_empty!(purgeable.elsewhere);
@@ -715,7 +715,7 @@ fn a_moved_files_content_is_one_sealed_copy_that_a_purge_in_one_space_leaves_to_
 			personal,
 			added.file,
 			&nibkeep_std::CONTENT,
-			Some(&Value::Blob(content)),
+			Some(&Value::content(content)),
 			now() + 6_000,
 			&mut rng,
 		)

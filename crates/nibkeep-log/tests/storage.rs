@@ -202,6 +202,13 @@ impl Statements for Failing {
 			.unwrap_or_else(|never| match never {}))
 	}
 
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		Ok(self
+			.memory
+			.replaced_by(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
 	fn note_replaced(
 		&mut self,
 		id: StatementId,

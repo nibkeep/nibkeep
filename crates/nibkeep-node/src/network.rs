@@ -2,12 +2,12 @@
 //! ([Sync](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md)): a [`Network`] runs this replica's endpoint, and
 //! the functions here run one exchange each over it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, SpaceId};
@@ -31,30 +31,6 @@ type AiAgent<'a> = (&'a str, &'a [SpaceId]);
 
 /// How long connecting to a replica found on the network may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// How long a sync carries the blobs with a replica that refused `nibkeep/blob/1`, as an
-/// older program does, before it tries that protocol again: an hour.
-const BLOBS_REFUSED_FOR: Duration = Duration::from_hours(1);
-
-/// The endpoints that refused `nibkeep/blob/1` in this process, with when they last did.
-static REFUSED_BLOBS: Mutex<BTreeMap<[u8; 32], Instant>> = Mutex::new(BTreeMap::new());
-
-/// Whether a sync with the endpoint `peer` leaves its blobs to `nibkeep/blob/1`: unless it
-/// refused that protocol in the last hour.
-fn blobs_apart(peer: &[u8; 32]) -> bool {
-	REFUSED_BLOBS
-		.lock()
-		.unwrap_or_else(PoisonError::into_inner)
-		.get(peer)
-		.is_none_or(|when| when.elapsed() >= BLOBS_REFUSED_FOR)
-}
-
-/// Notes that the endpoint `peer` refused `nibkeep/blob/1` now.
-fn refused_blobs(peer: [u8; 32]) {
-	let mut refused = REFUSED_BLOBS.lock().unwrap_or_else(PoisonError::into_inner);
-	refused.retain(|_, when| when.elapsed() < BLOBS_REFUSED_FOR);
-	refused.insert(peer, Instant::now());
-}
 
 /// How long a replica gives each address that a peer states, when it connects to it there
 /// ([sync, section 1](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
@@ -1372,7 +1348,9 @@ pub(crate) fn connect_by(
 	match network.connect_through(peer, &sockets, relay.as_deref(), protocol, ADDRESS_TIMEOUT) {
 		Ok(connection) => Ok(connection),
 		Err(NetError::Refused) => Err(NetError::Refused.into()),
-		Err(NetError::Unsupported) => Err(NetError::Unsupported.into()),
+		Err(error @ (NetError::Older | NetError::Newer | NetError::Unsupported)) => {
+			Err(error.into())
+		}
 		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),
 		Err(error) => Err(not_reached(error.to_string())),
 	}
@@ -1464,17 +1442,12 @@ fn sync_one(
 		// What the checkouts held before, to tell whether purges that arrive leave
 		// their copies unchanged.
 		let known = library.checkout_contents().unwrap_or_default();
-		// The blobs move apart, through blob/1, which goes on from where a transfer stopped.
-		let apart = blobs_apart(&endpoint);
 		let mut syncing = Syncing::new(library, now);
 		if let Some(removals) = removals {
 			syncing = syncing.proving(removals);
 		}
-		let synced = if apart {
-			nibkeep_sync::initiate_apart(&mut connection, &mut syncing)
-		} else {
-			nibkeep_sync::initiate(&mut connection, &mut syncing)
-		};
+		// The blobs move apart, through blob/1, which goes on from where a transfer stopped.
+		let synced = nibkeep_sync::initiate_apart(&mut connection, &mut syncing);
 		refused = syncing.refused();
 		// Saves what a sync that failed received.
 		drop(syncing);
@@ -1483,8 +1456,7 @@ fn sync_one(
 		library.settle_keys(now(), rng)?;
 		// The files that the sync left apart move now, so that what follows finds them; if
 		// that fails, what came is settled all the same.
-		let follows = apart && synced.blobs_follow;
-		let moved = if follows {
+		let moved = if synced.blobs_follow {
 			move_blobs(
 				library,
 				network,
@@ -1495,10 +1467,6 @@ fn sync_one(
 		} else {
 			Ok(0)
 		};
-		// A sync that took the place of blob/1, with an older peer, may have brought keys.
-		if follows {
-			library.settle_keys(now(), rng)?;
-		}
 		// What a restore that came brought back, and a wait that the marks changed.
 		let _ = library.settle_waiting(now());
 		// The sync is done; a later one settles what this one could not.
@@ -1542,11 +1510,9 @@ fn connect_replica(
 }
 
 /// Moves the sealed blobs that `synced`, a sync with `replica` that left them apart, left,
-/// through `nibkeep/blob/1`, and adds what moved to `synced`; or, if the
-/// replica speaks no `nibkeep/blob/1`, as an older program, syncs with it again at once with
-/// the blobs in the sync, as it does for an hour ([Sync: blobs apart]). First, it deletes the
-/// parts of blobs that are of no more use. Returns how many blobs it refused, as the disk
-/// would have had less than 1 GiB free.
+/// through `nibkeep/blob/1`, and adds what moved to `synced` ([Sync: blobs apart]). First, it
+/// deletes the parts of blobs that are of no more use. Returns how many blobs it refused, as
+/// the disk would have had less than 1 GiB free.
 ///
 /// [Sync: blobs apart]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#3-syncing
 ///
@@ -1562,23 +1528,10 @@ fn move_blobs(
 	now: &dyn Fn() -> u64,
 ) -> Result<usize, NodeError> {
 	let _ = library.drop_stale_parts(now());
+	let mut connection = connect_replica(network, (replica, endpoint), found, Protocol::Blob)?;
 	let mut syncing = Syncing::new(library, now);
-	let moved = match connect_replica(network, (replica, endpoint), found, Protocol::Blob) {
-		Ok(mut connection) => {
-			let moved = nibkeep_sync::initiate_blobs(&mut connection, &mut syncing, synced);
-			connection.close();
-			moved
-		}
-		Err(NodeError::Network(NetError::Unsupported)) => {
-			refused_blobs(endpoint);
-			let mut connection =
-				connect_replica(network, (replica, endpoint), found, Protocol::Sync)?;
-			let moved = nibkeep_sync::initiate(&mut connection, &mut syncing);
-			connection.close();
-			moved
-		}
-		Err(error) => return Err(error),
-	};
+	let moved = nibkeep_sync::initiate_blobs(&mut connection, &mut syncing, synced);
+	connection.close();
 	let refused = syncing.refused();
 	// Saves what came, also of an exchange that failed.
 	drop(syncing);
@@ -1755,9 +1708,8 @@ const BLOBS_FOLLOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Answers the exchange of blobs through `nibkeep/blob/1` that follows `answered`, a sync
 /// that left them apart, from the same replica, if it comes within [`BLOBS_FOLLOW_WAIT`], and
-/// adds what moved to it: or the sync that it makes instead, with the blobs in it, if this
-/// endpoint refused `nibkeep/blob/1`. Another connection meanwhile is told to try again
-/// later. If none can be taken, the sync stands as it was.
+/// adds what moved to it. Another connection meanwhile is told to try again later. If none
+/// can be taken, the sync stands as it was.
 fn answer_blobs_after(
 	closed: &Closed,
 	network: &Network,

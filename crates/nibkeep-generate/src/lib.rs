@@ -81,13 +81,14 @@ pub fn generate(directory: &Path, rounds: u64) -> Library {
 
 /// Makes the library that generated and imported data go into: Ada's, on her laptop, who
 /// reads English, then anything in the Latin script, then Russian, with the passphrase of
-/// every generated library, at the start of the first round.
+/// every generated library, at the start of the first round; the same on a phone.
 fn create_library(directory: &Path, rng: &mut TestRng) -> Library {
 	let protection = NewProtection::Passphrase(PASSPHRASE, passphrase_params());
 	Library::create(
 		directory,
 		&NewLibrary::new("Ada", "laptop", "nib")
-			.with_languages("en, *-Latn, ru".parse().expect("ranges")),
+			.with_languages("en, *-Latn, ru".parse().expect("ranges"))
+			.with_asks_first(false),
 		&protection,
 		at(0, 0),
 		rng,
@@ -235,9 +236,11 @@ impl Generator<'_> {
 						.expect("a byte")
 				})
 				.collect();
-			self.library
+			let hash = self
+				.library
 				.import_blob(personal, scan.as_slice(), self.at(4), self.rng)
-				.expect("imports the scan")
+				.expect("imports the scan");
+			Value::content_of(hash, 150_000)
 		});
 		let name = Name::new(self.text("Ursula K. Le Guin"))
 			.with_part("given", "Ursula")
@@ -265,7 +268,7 @@ impl Generator<'_> {
 			(field("local.read"), Value::Boolean(true)),
 		];
 		if let Some(scan) = scan {
-			values.push((field("local.scan"), Value::Blob(scan)));
+			values.push((field("local.scan"), scan));
 		}
 		self.create(&[BOOK], values, 6);
 		author

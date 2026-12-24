@@ -91,10 +91,10 @@ python3 scripts/power-cut.py pi@raspberrypi.local --rounds 3
 python3 scripts/power-cut.py pi@raspberrypi.local --rounds 200 --switch auto
 ```
 
-With `--tree`, it cuts the power under a tree with secret files instead: a laptop's library and copy, and a desk's, which edits, moves, deletes and adds secret files that the laptop takes in a sync, writes to its copy, and answers with commits of its own, as in the power-cut test with LazyFS below. A real cut there also tests the saving of folders, which LazyFS does not, and cuts the desk too:
+With `--place`, it cuts the power under a place with secret files instead: a laptop's library and copy, and a desk's, which edits, moves, deletes and adds secret files that the laptop takes in a sync, writes to its copy, and answers with commits of its own, as in the power-cut test with LazyFS below. A real cut there also tests the saving of folders, which LazyFS does not, and cuts the desk too:
 
 ```sh
-python3 scripts/power-cut.py pi@raspberrypi.local --rounds 60 --switch auto --tree
+python3 scripts/power-cut.py pi@raspberrypi.local --rounds 60 --switch auto --place
 ```
 
 It does not watch for undervoltage: on a Raspberry Pi, follow `journalctl -k -b 0 -f -n all` and `vcgencmd get_throttled` on the device over a second SSH connection. With `--library` on a USB stick that the device mounts as it starts, and `--fsck`, the command that checks a drive without a journal after each cut, it tries a stick; its `sudoers` must then let the user run those commands without a password:
@@ -104,7 +104,7 @@ python3 scripts/power-cut.py pi@raspberrypi.local --switch auto --library /mnt/s
   --fsck 'sudo -n umount /mnt/stick && sudo -n fsck.exfat -y /dev/disk/by-uuid/UUID; s=$?; sudo -n mount /mnt/stick; exit $s'
 ```
 
-With `--tree` and `--library /mnt/stick/power/tree`, the same tries a tree there. exFAT holds no Unix modes, so mount the stick with `fmask=0177,dmask=0077` and its owner's `uid` and `gid`, which give its files the private modes that the tree's check expects.
+With `--place` and `--library /mnt/stick/power/place`, the same tries a place there. exFAT holds no Unix modes, so mount the stick with `fmask=0177,dmask=0077` and its owner's `uid` and `gid`, which give its files the private modes that the place's check expects.
 
 ## Power cuts
 
@@ -120,14 +120,14 @@ for part in libs/libpcache lazyfs; do
 done
 ```
 
-Then name its program when running the tests; without it, each test says so and passes. One cuts the power under a library that one program writes to, under one that two programs write to at once, under one that receives a sync, under a library and its copy of a tree with secret files, which commits its own and updates its copy with another device's, and under one that deletes a space it dropped, made on the real disk and copied to LazyFS for each cut, as LazyFS tells no free space, without which a library takes no other replica's account; the other under an encrypted database. The last of the library's runs without LazyFS too, with crashes alone, in the usual tests on every system but iOS (`tree_crashes::`):
+Then name its program when running the tests; without it, each test says so and passes. One cuts the power under a library that one program writes to, under one that two programs write to at once, under one that receives a sync, under a library and its place with secret files, which commits its own and updates its copy with another device's, and under one that deletes a space it dropped, made on the real disk and copied to LazyFS for each cut, as LazyFS tells no free space, without which a library takes no other replica's account; the other under an encrypted database. The last of the library's runs without LazyFS too, with crashes alone, in the usual tests on every system but iOS (`place_crashes::`):
 
 ```sh
 NIBKEEP_LAZYFS=~/Work/lazyfs/lazyfs/build/lazyfs cargo test -p nibkeep-node --test tests -- power_loss::
 NIBKEEP_LAZYFS=~/Work/lazyfs/lazyfs/build/lazyfs cargo test -p nibkeep-store --test tests -- power_loss::
 ```
 
-`NIBKEEP_POWER_LOSS_ROUNDS` sets how many power cuts each makes, and how many crashes `tree_crashes` makes; the long tests make 200. The encrypted database's test fails when LazyFS keeps its files on a btrfs disk, and passes with `CARGO_TARGET_DIR` on tmpfs; the library's passes on both.
+`NIBKEEP_POWER_LOSS_ROUNDS` sets how many power cuts each makes, and how many crashes `place_crashes` makes; the long tests make 200. The encrypted database's test fails when LazyFS keeps its files on a btrfs disk, and passes with `CARGO_TARGET_DIR` on tmpfs; the library's passes on both.
 
 ## Fuzzing
 
@@ -150,7 +150,7 @@ cargo llvm-cov --workspace --no-fail-fast --no-report -- --include-ignored
 cargo llvm-cov report --summary-only
 ```
 
-The first command builds the workspace again with counters, in `target/llvm-cov-target`, and runs every test, the end-to-end tests too. Those run `nib` with an environment of their own, without the variable that says where its counts go, so that it writes them into the test's folders, which two tree tests then find, and fail. To count what `nib` does there, give them a script as `NIBKEEP_NIB` that runs `target/llvm-cov-target/debug/nib` with `LLVM_PROFILE_FILE` set to a file of your own, then merge those counts with `llvm-profdata merge` and read them with `llvm-cov export` on that `nib`. A command that the test kills at once, such as `nib sync --serve`, writes no counts.
+The first command builds the workspace again with counters, in `target/llvm-cov-target`, and runs every test, the end-to-end tests too. Those run `nib` with an environment of their own, without the variable that says where its counts go, so that it writes them into the test's folders, which two tests of places then find, and fail. To count what `nib` does there, give them a script as `NIBKEEP_NIB` that runs `target/llvm-cov-target/debug/nib` with `LLVM_PROFILE_FILE` set to a file of your own, then merge those counts with `llvm-profdata merge` and read them with `llvm-cov export` on that `nib`. A command that the test kills at once, such as `nib sync --serve`, writes no counts.
 
 ## Benchmarks
 

@@ -1344,7 +1344,7 @@ impl Library {
 			for member in state.merged(file)? {
 				for id in storage.of_field(member, &CONTENT)? {
 					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(content) = recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = recorded.statement.value
 					{
 						let entry = needs.entry(content).or_insert(chosen);
 						*entry = entry.strictest(chosen);

@@ -645,6 +645,10 @@ fn imported_as_text() -> String {
 /// A new recipe starts a new series of the benchmarks, and a change to what the importer
 /// imports must start one. `NIBKEEP_BLESS=1` writes the file again, once `RECIPE` is raised.
 #[test]
+#[cfg_attr(
+	any(target_os = "android", target_os = "ios"),
+	ignore = "reads tests/recipe.txt, which a phone does not have"
+)]
 fn a_change_to_what_the_importer_imports_comes_with_a_new_recipe() {
 	let now = imported_as_text();
 	// Git may have given the file Windows' line endings.

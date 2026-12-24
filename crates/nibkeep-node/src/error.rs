@@ -114,10 +114,12 @@ pub enum NodeError {
 		 it secret: leave the secret values behind, or ask an admin to move it"
 	)]
 	NotSecretThere(FieldName),
-	/// A tree, or what is in one, which moves only whole, once trees are shared: an entity of
-	/// a move, or of a folder or a list that a move takes.
-	#[error("{0} is a tree or in one, which moves only whole, once trees are shared")]
-	TreeStays(String),
+	/// A folder kept by commits, or what is in one, which moves only whole, once such folders
+	/// are shared: an entity of a move, or of a folder or a list that a move takes.
+	#[error(
+		"{0} is a folder kept by commits, or in one, which moves only whole, once such folders are shared"
+	)]
+	FolderStays(String),
 	/// Content that this device does not hold yet.
 	#[error("the content {0} is neither held on this device nor where it was found here")]
 	NotHere(String),
@@ -183,12 +185,6 @@ pub enum NodeError {
 	/// The field is one that NibKeep reserves for its own structure.
 	#[error("{0} is one of NibKeep's own fields, which only its own commands set")]
 	OwnField(FieldName),
-	/// The entity is a file or link of a tree, which only a commit of a copy of the tree
-	/// deletes or brings back, so that every copy and the tree's history see it.
-	#[error(
-		"{0} is a file of a tree, which only a commit deletes or brings back: do it in a copy of the tree, and commit"
-	)]
-	TreeFileDeletion(String),
 	/// A field with one value was given several.
 	#[error("{0} takes one value")]
 	OneValue(FieldName),
@@ -287,39 +283,43 @@ pub enum NodeError {
 	/// A file to add that is a checkout's copy, whose edits checking in records.
 	#[error("{} is a checkout", .0.display())]
 	CheckedOut(PathBuf),
-	/// A file to add that is in a tree's folder on this device, whose commits record it
-	/// (technical design: trees).
-	#[error("{} is in a tree, whose commits record it", .0.display())]
-	InTree(PathBuf),
-	/// A file to check out that is a tree's, whose own commands write its copies.
-	#[error("{0} is a file of a tree, whose copy the tree's commands write")]
-	TreeFile(String),
-	/// A tree with no folder on this device.
-	#[error("the tree {0} has no folder on this device")]
-	NoTreeHere(String),
-	/// A tree to start in a tree's folder on this device, or in a folder that holds one: a
-	/// tree is never inside another.
-	#[error("{} is in a tree's folder, or holds one, and a tree is never inside another", .0.display())]
-	TreeInTree(PathBuf),
-	/// A tree to start in a folder that holds a Git repository, which a tree records as a
+	/// A file to add that is in a place on this device, whose commits record it
+	/// (technical design: places by commits).
+	#[error("{} is in a folder kept by commits, which record it", .0.display())]
+	InFolder(PathBuf),
+	/// A folder that this device keeps no copy of.
+	#[error("this device keeps no copy of the folder {0}")]
+	NoPlaceHere(String),
+	/// A folder to make a place that is in one on this device, or holds one: a place is never
+	/// inside another.
+	#[error("{} is in a folder kept by commits, or holds one, and one is never inside another", .0.display())]
+	PlaceInPlace(PathBuf),
+	/// A folder to keep on this device that is in one it keeps already, here, or holds it: a
+	/// folder is on a device once.
+	#[error(
+		"this device keeps {} by commits already, which holds the folder or is in it, and a folder is on a device once",
+		.0.display()
+	)]
+	OnceHere(PathBuf),
+	/// A folder to make a place that holds a Git repository, which commits record as a
 	/// reference to its remotes rather than file by file.
 	#[error(
-		"{} holds a Git repository, which a tree records by its remotes, not file by file; start the tree in the folder above it, or move .git away to keep its files in the tree",
+		"{} holds a Git repository, which commits record by its remotes, not file by file; name the folder above it, or move .git away to keep its files",
 		.0.display()
 	)]
 	GitRepositoryHere(PathBuf),
-	/// A tree to start in the library's own folder, or in a folder that a system reads as
-	/// `.git` or `.nib`.
-	#[error("{} is in the library's own folder or in Git's, where no tree can be", .0.display())]
-	NotATreeFolder(PathBuf),
-	/// Paths of a tree that changed in the copy and in the tree since the copy was written,
+	/// A folder to make a place that is the library's own, or that a system reads as `.git` or
+	/// `.nib`.
+	#[error("{} is in the library's own folder or in Git's, which holds no files of a space", .0.display())]
+	NoPlaceAllowed(PathBuf),
+	/// Paths of a folder that changed in the copy and in the space since the copy was written,
 	/// as by another device.
 	#[error(
-		"the tree changed elsewhere at {} since this copy was written; pull first",
+		"the space changed elsewhere at {} since this copy was written; pull first",
 		.0.join(", ")
 	)]
-	TreeStale(Vec<String>),
-	/// Paths of a tree whose conflicts wait for the person, which no commit records until
+	PlaceStale(Vec<String>),
+	/// Paths of a folder whose conflicts wait for the person, which no commit records until
 	/// they are settled.
 	#[error(
 		"{} {} in conflict; settle {} first",
@@ -327,112 +327,112 @@ pub enum NodeError {
 		if .0.len() == 1 { "is" } else { "are" },
 		if .0.len() == 1 { "it" } else { "them" }
 	)]
-	TreeUnsettled(Vec<String>),
-	/// A path of a tree to settle where its copy has no conflict.
+	PlaceUnsettled(Vec<String>),
+	/// A path of a folder to settle where its copy has no conflict.
 	#[error("{0} has no conflict to settle")]
 	NothingToSettle(String),
-	/// A path of a tree to settle as its copy has it, which still holds conflict markers.
+	/// A path of a folder to settle as its copy has it, which still holds conflict markers.
 	#[error("{0} still holds conflict markers")]
 	MarkersLeft(String),
 	/// A folder, or a path with several conflicts, where one conflict's other side is to go
 	/// under a name of its own.
 	#[error("the other side goes under a name of its own for one file in conflict, not all at {0}")]
 	OneConflictOnly(String),
-	/// A side of a conflict of a tree's copy whose content a purge took.
+	/// A side of a conflict of a folder's copy whose content a purge took.
 	#[error("what the sides of the conflict at {0} held was purged; settle it as the copy has it")]
 	StagesPurged(String),
-	/// The other side of a conflict of a tree's copy, asked for under a name, where that side
+	/// The other side of a conflict of a folder's copy, asked for under a name, where that side
 	/// deleted the file.
 	#[error("the other side deleted {0}, so there is nothing to write")]
 	NothingOfTheirs(String),
 	/// The name under which to write the other side of a conflict of a secret file, where the
-	/// tree's rules would make no secret file.
+	/// folder's rules would make no secret file.
 	#[error("{0} would not be a secret file, which the other side's content is")]
 	NotASecretName(String),
-	/// A side of a conflict of a tree's copy that could not be written, with why.
+	/// A side of a conflict of a folder's copy that could not be written, with why.
 	#[error("{0} could not be written: {1}")]
 	NotWritten(String, String),
-	/// Paths of a tree whose copies were edited from a version this replica does not know,
+	/// Paths of a folder whose copies were edited from a version this replica does not know,
 	/// as after its index was lost.
 	#[error(
 		"{} were edited from a version this device does not know; commit with force to record them on top",
 		.0.join(", ")
 	)]
 	UnknownVersion(Vec<String>),
-	/// Paths of a tree whose changes are of secret files, or take in new ones, which a commit
+	/// Paths of a folder whose changes are of secret files, or take in new ones, which a commit
 	/// seals only with the space's secrets unlocked
-	/// ([technical design: secrets in trees](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-secrets-in-trees)).
+	/// ([technical design: secrets in folders](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders)).
 	#[error("{}", secrets_needed(.0))]
 	SecretsNeeded(Vec<String>),
-	/// A secret file of a tree whose lines were asked for without asking to show secrets.
+	/// A secret file of a folder whose lines were asked for without asking to show secrets.
 	#[error("{0} is a secret file, whose lines are shown only when asked for")]
 	SecretLines(String),
-	/// A tree's folder on this device that is gone, as when it moved: naming its new place
-	/// records it.
-	#[error("the tree's folder {} is gone; if it moved, record its new place", .0.display())]
-	TreeFolderGone(PathBuf),
-	/// A commit that would delete every file of a tree, which a drive that is not there, or a
-	/// folder emptied by mistake, would look like.
+	/// A place that is gone from the disk, as when it moved: naming its new one records it.
+	#[error("{} is gone, which holds this device's copy; if it moved, record its new place", .0.display())]
+	PlaceGone(PathBuf),
+	/// A commit that would delete every file of a folder, which a drive that is not there, or
+	/// a place emptied by mistake, would look like.
 	#[error(
-		"every file of the tree is gone from {}; if its drive is there and they were deleted on purpose, commit with force",
+		"every file of the folder is gone from {}; if its drive is there and they were deleted on purpose, commit with force",
 		.0.display()
 	)]
-	TreeEmptied(PathBuf),
-	/// What a tree records of a Git repository changed while it was cloned.
-	#[error("the tree's record of the Git repository at {0} changed meanwhile; update again")]
+	PlaceEmptied(PathBuf),
+	/// What a folder records of a Git repository changed while it was cloned.
+	#[error("what the space records of the Git repository at {0} changed meanwhile; update again")]
 	RepositoryChanged(String),
-	/// Another program clones a Git repository of a tree, or a stopped one left its hidden
+	/// Another program clones a Git repository of a folder, or a stopped one left its hidden
 	/// folder, which cannot be told on this file system, or cannot be removed.
 	#[error(
 		"the Git repository at {path} is being cloned already; if no program clones it, delete {}",
 		.hidden.display()
 	)]
 	CloneRuns {
-		/// The repository's path in the tree.
+		/// The repository's path in the folder.
 		path: String,
 		/// The folder that the clone is made in.
 		hidden: PathBuf,
 	},
-	/// A tree records no Git repository at a path.
-	#[error("the tree records no Git repository at {0}")]
+	/// A folder records no Git repository at a path.
+	#[error("the space records no Git repository at {0}")]
 	NoRepository(String),
 	/// What was to name a commit is no full commit as Git names one.
 	#[error("{0} is no full commit, 40 or 64 hexadecimal digits in lower case")]
 	NotACommit(String),
-	/// A folder of a tree to move that holds copies NibKeep wrote for other reasons, such as
-	/// checkouts, which are recorded by their paths.
+	/// A folder to move that holds copies NibKeep wrote for other reasons, such as checkouts,
+	/// which are recorded by their paths.
 	#[error(
 		"{0} holds copies that NibKeep wrote for other reasons, such as checkouts; end them or move them out first"
 	)]
 	HoldsOtherCopies(String),
-	/// A folder to write a tree into that holds another library, whose `.nib` folder would
-	/// take the commands there over.
+	/// A place for a copy that holds another library, whose `.nib` folder would take the
+	/// commands there over.
 	#[error("{} holds another library, which commands there would use instead of this one", .0.display())]
 	OtherLibraryHere(PathBuf),
-	/// A folder to write a picture of a tree's past into that holds something already.
+	/// A folder on the disk to write a picture of the past into that holds something already.
 	#[error("{} is not empty, and a picture of the past is written only into an empty folder or a new one", .0.display())]
 	FolderNotEmpty(PathBuf),
-	/// A tree to write as it is on a device that has a copy of it already.
-	#[error("this device has the tree in {} already", .0.display())]
-	TreeHereAlready(PathBuf),
-	/// A copy of a tree's file to write over that has edits not committed.
+	/// A folder to write as it is on a device that has a copy of it already.
+	#[error("this device keeps a copy of the folder in {} already", .0.display())]
+	PlaceHereAlready(PathBuf),
+	/// A copy of a folder's file to write over that has edits not committed.
 	#[error("{0} has edits that are not committed; commit them or put them aside first")]
 	EditedCopy(String),
-	/// An entity named as a tree that is none.
-	#[error("{0} is not a tree")]
-	NotATree(String),
-	/// A revision that the tree does not have.
-	#[error("the tree has no revision {0}")]
+	/// An entity named as a folder that is none.
+	#[error("{0} is not a folder of the space")]
+	NotAFolder(String),
+	/// A revision that the space does not have.
+	#[error("the folder has no revision {0}")]
 	NoRevision(String),
-	/// A file of a tree whose version is no text, for what reads lines.
+	/// A file of a folder whose version is no text, for what reads lines.
 	#[error("{0} is not text")]
 	NotText(String),
-	/// A path that a tree holds nothing at or under.
-	#[error("the tree holds nothing at {0}")]
-	NotInTree(String),
-	/// A path that a tree may not hold or write: one that leaves its folder, goes through a
-	/// link, names the library's folder or Git's, or that this system cannot write.
-	#[error("{0:?} is not a path that a tree can hold here")]
+	/// A path that a folder holds nothing at or under.
+	#[error("the folder holds nothing at {0}")]
+	NotInFolder(String),
+	/// A path that no folder of a space may hold, or a place write: one that leaves the place,
+	/// goes through a link, names the library's folder or Git's, or that this system cannot
+	/// write.
+	#[error("{0:?} is not a path that a folder can hold here")]
 	UnsafePath(String),
 	/// The library's own passphrase, given to protect its secrets, or the secrets' to
 	/// protect the library.

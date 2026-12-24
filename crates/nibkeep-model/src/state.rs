@@ -355,8 +355,12 @@ impl<S: Statements> State<S> {
 	}
 
 	/// The current statements of an entity's field, as [`State::current`] finds them, with
-	/// when they were recorded.
-	fn current_recorded(
+	/// when they were recorded, ordered by ID.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn current_recorded(
 		&self,
 		entity: EntityId,
 		field: &FieldName,
@@ -869,8 +873,9 @@ fn place(statement: &Statement) -> Option<Place> {
 	}
 }
 
-/// The canonical encodings of a statement's value and qualifiers, without the notes about
-/// the value ([`fields::is_note`]): equal for statements that say the same.
+/// The canonical encodings of a statement's value, as [`Value::to_compare`] gives it, and of
+/// its qualifiers, without the notes about the value ([`fields::is_note`]): equal for
+/// statements that say the same.
 #[must_use]
 pub fn content(statement: &Statement) -> (Vec<u8>, Vec<u8>) {
 	let noted = statement
@@ -882,7 +887,7 @@ pub fn content(statement: &Statement) -> (Vec<u8>, Vec<u8>) {
 	} else {
 		cbor::to_vec(&statement.qualifiers)
 	};
-	(cbor::to_vec(&statement.value), qualifiers)
+	(statement.value.to_compare(), qualifiers)
 }
 
 /// Forms of one value, in several languages or scripts.

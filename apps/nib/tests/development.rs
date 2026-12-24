@@ -95,6 +95,6 @@ fn a_build_under_development_finds_a_scratch_library_below_its_ceiling_and_none_
 	assert!(!status.status.success(), "{status:?}");
 	assert_eq!(
 		String::from_utf8(status.stderr).expect("UTF-8").trim(),
-		"nib: this folder is not in a library; if it is a tree's folder that lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
+		"nib: this folder is not in a library; if a library keeps it, and it lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
 	);
 }

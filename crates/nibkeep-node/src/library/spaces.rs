@@ -155,12 +155,17 @@ impl Library {
 	///
 	/// Returns an error if a space cannot be read.
 	pub fn space_waiting(&self) -> Result<bool, NodeError> {
-		for space in self.spaces.values() {
-			if space.stored.log().kept()? == 0 {
+		for &space in self.spaces.keys() {
+			if !self.has_arrived(space)? {
 				return Ok(true);
 			}
 		}
 		Ok(false)
+	}
+
+	/// Whether a space that this device holds has arrived: it keeps a change.
+	pub(super) fn has_arrived(&self, space: SpaceId) -> Result<bool, NodeError> {
+		Ok(self.space(space)?.stored.log().kept()? > 0)
 	}
 
 	/// Finds a space by its name, in any case, by its ID, or by the start of its ID.

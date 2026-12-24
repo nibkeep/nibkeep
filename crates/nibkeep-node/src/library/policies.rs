@@ -1555,7 +1555,7 @@ impl Library {
 							.current(file, &CONTENT)?
 							.iter()
 							.find_map(|statement| match statement.value {
-								Value::Blob(hash) => Some(hash),
+								Value::Blob { hash, .. } => Some(hash),
 								_ => None,
 							});
 					let stored = content.is_some_and(|hash| open.stored.holds_ordinary_blob(&hash));
@@ -1919,7 +1919,7 @@ where
 			};
 			let modified = values(&MODIFIED)?.into_iter().next();
 			let content = values(&CONTENT)?.into_iter().find_map(|value| match value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			});
 			let size = values(&SIZE)?.into_iter().find_map(|value| match value {
@@ -2337,7 +2337,7 @@ mod tests {
 				.expect("reads")
 				.iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(hash) => Some(hash),
+					Value::Blob { hash, .. } => Some(hash),
 					_ => None,
 				});
 			let stored = content.is_some_and(|content| open.stored.holds_ordinary_blob(&content));
@@ -2355,7 +2355,7 @@ mod tests {
 					path,
 					modified: first(&MODIFIED),
 					content: match first(&CONTENT) {
-						Some(Value::Blob(content)) => Some(content),
+						Some(Value::Blob { hash: content, .. }) => Some(content),
 						_ => None,
 					},
 					size: match first(&SIZE) {

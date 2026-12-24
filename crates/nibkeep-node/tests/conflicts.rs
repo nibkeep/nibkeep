@@ -1077,7 +1077,7 @@ fn an_export_of_version_1_still_imports_and_checks() {
 		.conflict(personal, recipe, &method(), statements[0], this_day())
 		.expect("reads")
 		.expect("the value");
-	let edits: Vec<(StatementId, &str)> = view
+	let mut edits: Vec<(StatementId, &str)> = view
 		.edits
 		.iter()
 		.map(|side| {
@@ -1089,6 +1089,8 @@ fn an_export_of_version_1_still_imports_and_checks() {
 			(side.statement, written)
 		})
 		.collect();
+	// An export writes them in the order they were recorded in, not that of their IDs.
+	edits.sort_by_key(|(_, written)| *written != one);
 	for kind in [ExportKind::Full, ExportKind::Current] {
 		let name = format!("{test} {kind:?}");
 		let directory = exported(&from, &name, kind);

@@ -621,8 +621,8 @@ fn an_edit_replaces_what_its_app_showed_and_no_more() {
 			values: vec![text("Caliban's War")],
 		}],
 	);
-	// Neither replaces the other: they are edits of one title, which clash, for a person to
-	// settle; the title shows the edit with the smaller ID meanwhile.
+	// Neither replaces the other: they are edits of one title, which clash at its end, for a
+	// person to settle; there it shows the side of the edit with the smaller ID meanwhile.
 	let view = library
 		.entity(personal, book, this_day())
 		.expect("a space")
@@ -630,7 +630,7 @@ fn an_edit_replaces_what_its_app_showed_and_no_more() {
 	let titles = view.values(&name("local.title"));
 	assert_eq!(titles.len(), 1);
 	assert!(
-		["Leviathan Wakes (2011)", "Caliban's War"]
+		["Caliban's Wakes (2011)", "Caliban's War"]
 			.map(text)
 			.contains(&titles[0].value)
 	);
@@ -787,14 +787,13 @@ fn a_replacement_corrects_the_form_it_showed() {
 	let [value] = view.values(&name("local.title")) else {
 		panic!("one value");
 	};
-	assert_eq!(value.value, text("Leviathan wakes"));
-	assert_eq!(
-		value
-			.forms
-			.iter()
-			.map(|form| form.value.clone())
-			.collect::<Vec<_>>(),
-		[text("Пробуждение Левиафана")]
+	// Which form shows depends on their IDs, as the library names no languages.
+	let forms: Vec<Value> = std::iter::once(value.value.clone())
+		.chain(value.forms.iter().map(|form| form.value.clone()))
+		.collect();
+	assert!(
+		are(&forms, &["Leviathan wakes", "Пробуждение Левиафана"]),
+		"{forms:?}"
 	);
 }
 

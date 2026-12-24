@@ -34,21 +34,21 @@ use std::time::{Duration, Instant};
 
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-	ConnectError, ConnectingError, Connection as Quic, ConnectionError, QuicTransportConfig,
-	RecvStream, SendStream, TransportErrorCode, presets,
+	ConnectError, ConnectOptions, ConnectingError, Connection as Quic, ConnectionError,
+	QuicTransportConfig, RecvStream, SendStream, TransportErrorCode, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
 use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
 use tokio::runtime::Runtime;
 
 /// The ALPN of pairing.
-const PAIR: &[u8] = b"nibkeep/pair/2";
+const PAIR: &[u8] = b"nibkeep/pair/3";
 
 /// The ALPN of syncing.
-const SYNC: &[u8] = b"nibkeep/sync/2";
+const SYNC: &[u8] = b"nibkeep/sync/3";
 
 /// The ALPN of invitations to a space.
-const INVITE: &[u8] = b"nibkeep/invite/2";
+const INVITE: &[u8] = b"nibkeep/invite/3";
 
 /// The ALPN of moving sealed blobs apart from a sync.
 const BLOB: &[u8] = b"nibkeep/blob/1";
@@ -62,6 +62,10 @@ const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 /// The label of the bytes exported from TLS that bind what is signed to one connection.
 const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
+
+/// The code that the newer of two programs closes a connection with that they agreed on an
+/// earlier name for.
+const NEWER: u32 = 1;
 
 /// How long a side waits for the next message to begin: long enough for the other to save
 /// what it received before it answers.
@@ -88,7 +92,7 @@ const _: () = assert!(MAX_MESSAGE_LEN <= FIRST_ROOM as usize);
 
 /// The code with which a side closes a connection that sent no first message in time, or
 /// that came while too many others waited for theirs.
-const NOT_TAKEN: u32 = 1;
+const NOT_TAKEN: u32 = 2;
 
 /// How long closing waits for the other side to read what was sent.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -113,6 +117,25 @@ pub enum Protocol {
 }
 
 impl Protocol {
+	const ALL: [Self; 5] = [
+		Self::Pair,
+		Self::Sync,
+		Self::Invite,
+		Self::Blob,
+		Self::Mailbox,
+	];
+
+	/// The protocol's earlier names, by which programs of different versions find out which
+	/// of them needs an update.
+	const fn earlier_alpns(self) -> &'static [&'static [u8]] {
+		match self {
+			Self::Pair => &[b"nibkeep/pair/2"],
+			Self::Sync => &[b"nibkeep/sync/2"],
+			Self::Invite => &[b"nibkeep/invite/2"],
+			Self::Blob | Self::Mailbox => &[],
+		}
+	}
+
 	const fn alpn(self) -> &'static [u8] {
 		match self {
 			Self::Pair => PAIR,
@@ -157,15 +180,6 @@ enum Role {
 	Mailboxes,
 }
 
-/// The protocols that an endpoint speaks; `blobs`, with `nibkeep/blob/1`.
-fn alpns(blobs: bool) -> Vec<Vec<u8>> {
-	let mut alpns = vec![PAIR.to_vec(), SYNC.to_vec(), INVITE.to_vec()];
-	if blobs {
-		alpns.push(BLOB.to_vec());
-	}
-	alpns
-}
-
 impl Options {
 	/// On the home network, at the default port, taking connections.
 	pub const HOME: Self = Self {
@@ -201,11 +215,18 @@ pub enum NetError {
 	/// a program there syncs once, or does something else that needs no connection.
 	#[error("the other device takes no connections now, as while it syncs by itself")]
 	Refused,
+	/// The program on the other device speaks an earlier version of the protocol.
+	#[error("the program on the other device is older than this one, and needs an update")]
+	Older,
+	/// The program on the other device speaks a later version of the protocol.
+	#[error("the program on the other device is newer than this one, which needs an update")]
+	Newer,
 	/// Nothing came in time.
 	#[error("no device answered in time")]
 	Timeout,
-	/// The other endpoint does not speak the protocol, as one with an older program does.
-	#[error("the other device does not speak this protocol, as with an older program")]
+	/// The other endpoint does not speak the protocol, as a relay's mailbox endpoint speaks
+	/// its own alone.
+	#[error("the other device does not speak this protocol")]
 	Unsupported,
 }
 
@@ -232,6 +253,8 @@ fn connecting_error(error: ConnectError) -> NetError {
 		NetError::Refused
 	} else if closed.is_some_and(unsupported) {
 		NetError::Unsupported
+	} else if closed.is_some_and(newer) {
+		NetError::Newer
 	} else {
 		connect_error(error)
 	}
@@ -241,6 +264,12 @@ fn connecting_error(error: ConnectError) -> NetError {
 fn unsupported(error: &ConnectionError) -> bool {
 	matches!(error, ConnectionError::ConnectionClosed(close)
 		if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL))
+}
+
+/// Whether a connection ended as the program at its other end is newer.
+fn newer(error: &ConnectionError) -> bool {
+	matches!(error, ConnectionError::ApplicationClosed(close)
+		if close.error_code == NEWER.into())
 }
 
 /// Whether a connection ended as the other endpoint refused it.
@@ -291,6 +320,26 @@ pub struct Network {
 	home: Mutex<Option<(String, iroh::RelayUrl)>>,
 }
 
+/// The names of the protocols that a replica's endpoint takes connections by, the earlier
+/// ones last, so that two programs of this version never agree on one of those.
+fn alpns() -> Vec<Vec<u8>> {
+	let protocols = [
+		Protocol::Pair,
+		Protocol::Sync,
+		Protocol::Invite,
+		Protocol::Blob,
+	];
+	let current = protocols.iter().map(|protocol| protocol.alpn().to_vec());
+	let earlier = protocols.iter().copied().flat_map(earlier_alpns);
+	current.chain(earlier).collect()
+}
+
+/// The earlier names of a protocol.
+fn earlier_alpns(protocol: Protocol) -> Vec<Vec<u8>> {
+	let names = protocol.earlier_alpns().iter();
+	names.map(|name| name.to_vec()).collect()
+}
+
 /// How many connections that others opened wait to be taken.
 const WAITING_CONNECTIONS: usize = 16;
 
@@ -318,13 +367,13 @@ async fn take_in(
 			let Ok(quic) = accepting.await else {
 				return;
 			};
-			let protocol = match quic.alpn() {
-				PAIR => Protocol::Pair,
-				SYNC => Protocol::Sync,
-				INVITE => Protocol::Invite,
-				BLOB => Protocol::Blob,
-				MAILBOX => Protocol::Mailbox,
-				_ => return,
+			let named = Protocol::ALL
+				.into_iter()
+				.find(|protocol| protocol.alpn() == quic.alpn());
+			let Some(protocol) = named else {
+				// An older program, which knows an earlier name alone.
+				quic.close(NEWER.into(), b"a newer version");
+				return;
 			};
 			let peer = *quic.remote_id().as_bytes();
 			let is_known = known
@@ -489,7 +538,7 @@ impl Network {
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(match role {
-						Role::Replica => alpns(true),
+						Role::Replica => alpns(),
 						Role::Mailboxes => vec![MAILBOX.to_vec()],
 					})
 					.address_lookup(known.clone())
@@ -692,14 +741,6 @@ impl Network {
 			.insert(peer, announced.map(str::to_owned));
 	}
 
-	/// Stops speaking `nibkeep/blob/1`, as an endpoint of an older version, so that a peer
-	/// that connects with it is refused: for tests that show that peers then sync with the
-	/// blobs in the sync. Never in a build that people use.
-	#[cfg(feature = "testing")]
-	pub fn speak_no_blobs(&self) {
-		self.endpoint.set_alpns(alpns(false));
-	}
-
 	/// This endpoint's ID: the public half of its key.
 	#[must_use]
 	pub fn endpoint(&self) -> [u8; 32] {
@@ -865,14 +906,23 @@ impl Network {
 	) -> Result<Connection, NetError> {
 		let (quic, send, receive) = self.runtime.block_on(async {
 			tokio::time::timeout(timeout, async {
+				let earlier = ConnectOptions::new().with_additional_alpns(earlier_alpns(protocol));
 				let quic = self
 					.endpoint
-					.connect(address, protocol.alpn())
+					.connect_with_opts(address, protocol.alpn(), earlier)
 					.await
-					.map_err(connecting_error)?;
+					.map_err(|error| connecting_error(error.into()))?
+					.await
+					.map_err(|error| connecting_error(error.into()))?;
+				if quic.alpn() != protocol.alpn() {
+					quic.close(NEWER.into(), b"a newer version");
+					return Err(NetError::Older);
+				}
 				let (send, receive) = quic.open_bi().await.map_err(|error| {
 					if refused(&error) {
 						NetError::Refused
+					} else if newer(&error) {
+						NetError::Newer
 					} else {
 						connect_error(error)
 					}
@@ -1119,6 +1169,9 @@ impl Connection {
 	fn failed(&self, error: impl std::fmt::Display) -> TransportError {
 		let mut text = error.to_string();
 		if let Some(reason) = self.quic.close_reason() {
+			if newer(&reason) {
+				return TransportError(NetError::Newer.to_string());
+			}
 			let _ = write!(text, " ({reason})");
 		}
 		if !self.paths.is_empty() {
@@ -1283,4 +1336,100 @@ pub fn endpoint_from_text(text: &str) -> Option<[u8; 32]> {
 	EndpointId::from_z32(&text.to_ascii_lowercase())
 		.ok()
 		.map(|endpoint| *endpoint.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use iroh::endpoint::ConnectionError;
+	use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+	use nibkeep_sync::Transport as _;
+
+	use super::{NEWER, NetError, Network, Options, Protocol, alpns, newer, presets};
+
+	const TIMEOUT: Duration = Duration::from_secs(20);
+
+	fn network(secret: u8) -> Network {
+		Network::start(&[secret; 32], Options::LOCAL).expect("starts")
+	}
+
+	/// Where to reach an endpoint on this computer.
+	fn address(of: &Network) -> EndpointAddr {
+		let id = EndpointId::from_bytes(&of.endpoint()).expect("an ID");
+		let addresses = of.local_addresses().into_iter().map(TransportAddr::Ip);
+		EndpointAddr::from_parts(id, addresses)
+	}
+
+	#[test]
+	fn an_older_program_is_told_and_known_by_its_earlier_name() {
+		let (this, older) = (network(40), network(41));
+		older.endpoint.set_alpns(vec![b"nibkeep/sync/2".to_vec()]);
+		let to_older = this.connect_at(
+			older.endpoint(),
+			&older.local_addresses(),
+			Protocol::Sync,
+			TIMEOUT,
+		);
+		assert!(matches!(to_older, Err(NetError::Older)));
+		// And the older one, which offers its own name alone, hears at once why not.
+		let closed = older.runtime.block_on(async {
+			let quic = older
+				.endpoint
+				.connect(address(&this), b"nibkeep/sync/2")
+				.await
+				.expect("connects");
+			tokio::time::timeout(TIMEOUT, quic.closed()).await
+		});
+		assert!(newer(&closed.expect("in time")));
+	}
+
+	#[test]
+	fn a_newer_program_is_told_by_how_it_closes() {
+		let this = network(42);
+		let runtime = &this.runtime;
+		let later = runtime
+			.block_on(
+				iroh::Endpoint::builder(presets::Minimal)
+					.crypto_provider(nibkeep_tls::provider())
+					.secret_key(SecretKey::from_bytes(&[43; 32]))
+					.alpns(vec![b"nibkeep/sync/4".to_vec(), b"nibkeep/sync/3".to_vec()])
+					.bind(),
+			)
+			.expect("binds");
+		let addresses: Vec<_> = later
+			.bound_sockets()
+			.into_iter()
+			.filter(std::net::SocketAddr::is_ipv4)
+			.map(|bound| (std::net::Ipv4Addr::LOCALHOST, bound.port()).into())
+			.collect();
+		let peer = *later.id().as_bytes();
+		let answers = runtime.spawn(async move {
+			let incoming = later.accept().await.expect("a connection");
+			let quic = incoming.accept().expect("accepts").await.expect("connects");
+			assert_eq!(quic.alpn(), b"nibkeep/sync/3");
+			quic.close(NEWER.into(), b"a newer version");
+			later.close().await;
+		});
+		// It closes at once, or once the first message is awaited.
+		let error = match this.connect_at(peer, &addresses, Protocol::Sync, TIMEOUT) {
+			Err(error) => error.to_string(),
+			Ok(mut connection) => connection.receive().expect_err("no message").to_string(),
+		};
+		assert_eq!(error, NetError::Newer.to_string());
+		runtime.block_on(answers).expect("ends");
+	}
+
+	#[test]
+	fn the_names_of_this_version_come_first() {
+		let names = alpns();
+		assert_eq!(names.len(), 7);
+		let replicas = Protocol::ALL
+			.into_iter()
+			.filter(|protocol| *protocol != Protocol::Mailbox);
+		for (name, protocol) in names.iter().zip(replicas) {
+			assert_eq!(name, protocol.alpn());
+		}
+		assert!(!newer(&ConnectionError::LocallyClosed));
+	}
 }

@@ -12,8 +12,8 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::{Origin, Recorded, Removal, Scope, Statements};
-use nibkeep_model::{FieldName, Qualifiers, Statement, Value};
+use nibkeep_model::storage::{Held, Origin, Recorded, Removal, Scope, Statements};
+use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
 
@@ -184,14 +184,34 @@ const TABLES: &str = "
 ///
 /// Of an entity's field, the current statements stand together before those superseded, as
 /// null sorts first. This index takes the place of one without the time of supersession, with
-/// which reading the current statements passed over the earlier ones. The other two tell at
-/// once whether a retraction took away a statement of an entity that another replaced.
+/// which reading the current statements passed over the earlier ones. Two others tell at once
+/// whether a retraction took away a statement of an entity that another replaced. The last
+/// finds what is of a type, as a content begins with its value: a space holds a commit for
+/// each time its folders were committed, which reading its files and folders passes over.
 const INDEXES: &str = "
 	DROP INDEX IF EXISTS statements_by_field;
 	CREATE INDEX IF NOT EXISTS statements_of_field
 		ON statements (entity, field, superseded_millis, id);
 	CREATE INDEX IF NOT EXISTS replaced_by ON replaced (replaced);
 	CREATE INDEX IF NOT EXISTS removed_of_entity ON removed (entity);
+	CREATE INDEX IF NOT EXISTS statements_of_type ON statements (content)
+		WHERE field = 'org.nibkeep.type';
+";
+
+/// The field of a commit's folder, which every commit has a value of
+/// (`docs/spec/files.md`, section 8).
+const COMMIT_OF: &str = "std.revision-of";
+
+/// The commits not known to be whole yet, by the numbers of their entities, so that finding
+/// those that are not reads no other: each commit is listed as the file takes it in, and
+/// leaves the list for good once all its parts are here. This came after the tables of this
+/// format version too: a file that lacks it gets it, with every commit it holds.
+const UNSETTLED: &str = "
+	CREATE TABLE unsettled (
+		entity INTEGER PRIMARY KEY
+	);
+	INSERT OR IGNORE INTO unsettled
+		SELECT entity FROM statements WHERE field = 'std.revision-of';
 ";
 
 /// The columns that a recorded statement is read from, in the order [`recorded`] reads
@@ -428,6 +448,45 @@ impl StateFile {
 			.as_ref()
 			.map(EncryptedDatabase::connection)
 			.ok_or(StoreError::Broken)
+	}
+
+	/// The entities of the commits not known to be whole yet; `None` if the file could not
+	/// be given the list, so that every commit has to be looked at.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database fails, or is damaged.
+	pub fn unsettled(&self) -> Result<Option<Vec<EntityId>>, StoreError> {
+		if !has_unsettled(self.connection()?).map_err(database_error)? {
+			return Ok(None);
+		}
+		let sql =
+			"SELECT e.id FROM unsettled u JOIN entities e ON e.n = u.entity ORDER BY u.entity";
+		self.query(sql, [], |row| entity_id(row, 0)).map(Some)
+	}
+
+	/// Lists the entity that a statement is of, if it is a commit's, and the file has the list.
+	fn unsettle(&self, statement: StatementId) -> Result<(), StoreError> {
+		if !has_unsettled(self.connection()?).map_err(database_error)? {
+			return Ok(());
+		}
+		self.write(
+			"INSERT OR IGNORE INTO unsettled (entity)
+				SELECT entity FROM statements s WHERE id = ?1 AND EXISTS (
+					SELECT 1 FROM statements WHERE entity = s.entity AND field = ?2
+				)",
+			params![statement.as_bytes(), COMMIT_OF],
+		)
+	}
+
+	/// Takes commits off the list of those not known to be whole, in a transaction.
+	pub(crate) fn settle(&self, commits: &[EntityId]) -> Result<(), StoreError> {
+		for commit in commits {
+			if let Some(number) = self.held_number(*commit)? {
+				self.write("DELETE FROM unsettled WHERE entity = ?1", [number])?;
+			}
+		}
+		Ok(())
 	}
 
 	/// How far into the log file the state file goes, if it covers any of it.
@@ -857,6 +916,21 @@ fn database_error(error: rusqlite::Error) -> StoreError {
 	}
 }
 
+/// Adds what came after the tables of the format version, where a file lacks it.
+fn add_later(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+	connection.execute_batch(INDEXES)?;
+	if !has_unsettled(connection)? {
+		connection.execute_batch(UNSETTLED)?;
+	}
+	Ok(())
+}
+
+/// Whether a state file lists the commits not known to be whole.
+fn has_unsettled(connection: &rusqlite::Connection) -> rusqlite::Result<bool> {
+	let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'unsettled')";
+	connection.query_row(sql, [], |row| row.get(0))
+}
+
 /// Opens the encrypted database of a state file, making its tables if it is new.
 fn open_database(
 	path: &Path,
@@ -899,7 +973,7 @@ fn open_database(
 	match version {
 		// The file answers without them too, only slower: where they cannot be made now, as on
 		// a full disk, the next opening tries again.
-		FORMAT => match transaction.execute_batch(INDEXES).map_err(database_error) {
+		FORMAT => match add_later(&transaction).map_err(database_error) {
 			Err(StoreError::Database(_)) => made = false,
 			result => result?,
 		},
@@ -911,7 +985,7 @@ fn open_database(
 				return Err(damaged("it has tables but no format version"));
 			}
 			transaction.execute_batch(TABLES).map_err(database_error)?;
-			transaction.execute_batch(INDEXES).map_err(database_error)?;
+			add_later(&transaction).map_err(database_error)?;
 			transaction
 				.pragma_update(None, "user_version", FORMAT)
 				.map_err(database_error)?;
@@ -994,6 +1068,17 @@ fn content(statement: &Statement) -> Vec<u8> {
 		statement.value.to_cbor(),
 		statement.qualifiers.to_cbor(),
 	]))
+}
+
+/// Between which bytes the contents of statements with this value are, whatever qualifies
+/// them: from the first, included, to the second, not included. Qualifiers follow the value,
+/// and begin with a byte below 255.
+fn contents_of(value: &Value) -> (Vec<u8>, Vec<u8>) {
+	let mut from = vec![0x82];
+	from.extend(cbor::to_vec(&value.to_cbor()));
+	let mut to = from.clone();
+	to.push(u8::MAX);
+	(from, to)
 }
 
 /// A recorded statement from the columns [`RECORDED`], starting at `column`.
@@ -1210,6 +1295,36 @@ impl Statements for StateFile {
 		Ok(fields)
 	}
 
+	/// In one query, and one more for each statement asserted again, which few are.
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, StoreError> {
+		let rows = self.query(
+			&format!(
+				"SELECT {RECORDED}, s.superseded_millis, s.superseded_counter,
+						EXISTS (SELECT 1 FROM asserted_again a WHERE a.id = s.id)
+					{FROM_RECORDED} WHERE s.entity = ?1 ORDER BY s.id"
+			),
+			[self.held_number(entity)?],
+			|row| {
+				let again: bool = row.get(11).map_err(database_error)?;
+				Ok((recorded(row, 0)?, superseded_time(row, 9)?, again))
+			},
+		)?;
+		let mut whole = Vec::with_capacity(rows.len());
+		for (recorded, superseded, again) in rows {
+			whole.push(Held {
+				asserted_again: if again {
+					self.asserted_again(recorded.statement.id)?
+				} else {
+					Vec::new()
+				},
+				recorded,
+				superseded,
+				is_secret: false,
+			});
+		}
+		Ok(whole)
+	}
+
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
 		// Each field after the last by one look into the index of fields, and whether it has a
 		// current statement by another, rather than a walk through every statement.
@@ -1236,6 +1351,28 @@ impl Statements for StateFile {
 			"SELECT id FROM statements WHERE reference = ?1 ORDER BY id",
 			[self.held_number(entity)?],
 			|row| statement_id(row, 0),
+		)
+	}
+
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.query(
+			&format!(
+				"SELECT {RECORDED} {FROM_RECORDED}
+					WHERE s.reference = ?1 AND s.field = ?2 ORDER BY s.id"
+			),
+			params![self.held_number(entity)?, field.as_str()],
+			|row| recorded(row, 0),
+		)
+	}
+
+	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
+		self.exists(
+			"SELECT 1 FROM statements WHERE reference = ?1 AND field = ?2",
+			params![self.held_number(entity)?, field.as_str()],
 		)
 	}
 
@@ -1279,6 +1416,31 @@ impl Statements for StateFile {
 					ORDER BY s.id"
 			),
 			[field.as_str()],
+			|row| recorded(row, 0),
+		)
+	}
+
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.query(
+			&format!("SELECT {RECORDED} {FROM_RECORDED} WHERE s.field = ?1 ORDER BY s.id"),
+			[field.as_str()],
+			|row| recorded(row, 0),
+		)
+	}
+
+	/// By the first bytes of their contents, which are the value's: every value of one type
+	/// is written alike, whatever qualifies it. SQLite would look through every type in the
+	/// index of fields, unless told that the field alone tells little.
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, StoreError> {
+		let (from, to) = contents_of(&Value::Text(name.as_str().to_owned()));
+		self.query(
+			&format!(
+				"SELECT {RECORDED} {FROM_RECORDED}
+					WHERE likely(s.field = 'org.nibkeep.type')
+						AND s.content >= ?1 AND s.content < ?2
+					ORDER BY s.id"
+			),
+			[from, to],
 			|row| recorded(row, 0),
 		)
 	}
@@ -1417,14 +1579,21 @@ impl Statements for StateFile {
 				content(statement),
 				statement.entity.as_bytes(),
 			],
-		)
+		)?;
+		if statement.field.as_str() == COMMIT_OF {
+			self.unsettle(statement.id)?;
+		}
+		Ok(())
 	}
 
 	fn assert_again(&mut self, id: StatementId, change: Hash) -> Result<(), StoreError> {
 		self.write(
 			"INSERT OR IGNORE INTO asserted_again (id, change) VALUES (?1, ?2)",
 			params![id.as_bytes(), change.to_multihash()],
-		)
+		)?;
+		// Another change may have made a commit of the same statements, or, on a faulty
+		// replica, have stated under the ID of one of a commit's that it has more parts.
+		self.unsettle(id)
 	}
 
 	fn supersede(
@@ -1489,6 +1658,14 @@ impl Statements for StateFile {
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
 			"SELECT replaced FROM replaced WHERE id = ?1 ORDER BY replaced",
+			[id.as_bytes()],
+			|row| statement_id(row, 0),
+		)
+	}
+
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT id FROM replaced WHERE replaced = ?1 ORDER BY id",
 			[id.as_bytes()],
 			|row| statement_id(row, 0),
 		)
@@ -1574,6 +1751,22 @@ impl Statements for StateFile {
 			)?;
 		}
 		Ok(())
+	}
+
+	/// In one query, which looks at the retractions that named the entity, and at those of the
+	/// earlier form. One of secret statements takes away none that the file holds.
+	fn removed_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT DISTINCT s.id FROM removed r CROSS JOIN statements s ON s.id = r.id
+				WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
+				ORDER BY s.id",
+			params![entity.as_bytes(), self.held_number(entity)?, field.as_str()],
+			|row| statement_id(row, 0),
+		)
 	}
 
 	/// In one query, which looks at the retractions that named the entity, and at those of the
@@ -2037,6 +2230,7 @@ mod tests {
 				"DROP INDEX statements_of_field;
 				DROP INDEX replaced_by;
 				DROP INDEX removed_of_entity;
+				DROP INDEX statements_of_type;
 				CREATE INDEX statements_by_field ON statements (entity, field, id);",
 			)
 			.expect("goes back");
@@ -2087,6 +2281,113 @@ mod tests {
 			state.integrity_problems().expect("checks"),
 			Vec::<String>::new()
 		);
+		drop(state);
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	/// Finding what is of a type reads nothing of the rest, and finds a type that is qualified.
+	#[test]
+	fn what_is_of_a_type_is_found_without_the_rest() {
+		let (directory, mut state) = opened("typed");
+		let field: FieldName = "org.nibkeep.type".parse().expect("a field name");
+		let [folder, other]: [TypeName; 2] =
+			["std.folder", "std.revision"].map(|name| name.parse().expect("a type name"));
+		let put = |state: &mut StateFile, n: u8, name: &TypeName, qualified: bool| {
+			let id = StatementId::from_random_bytes([n; 16]);
+			let value = Value::Text(name.as_str().to_owned());
+			let mut statement = Statement::new(id, entity(n), field.clone(), value);
+			if qualified {
+				let note: FieldName = "org.example.note".parse().expect("a field name");
+				statement.qualifiers.insert(note, Value::Integer(1));
+			}
+			state
+				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
+				.expect("puts");
+			id
+		};
+		state.begin().expect("begins");
+		let folders = [
+			put(&mut state, 1, &folder, false),
+			put(&mut state, 2, &folder, true),
+		];
+		put(&mut state, 3, &other, false);
+		state.commit().expect("commits");
+		let read = |state: &StateFile| {
+			let before = state.steps();
+			let found = state.typed(&folder).expect("reads");
+			let found: Vec<StatementId> = found.iter().map(|each| each.statement.id).collect();
+			assert_eq!(found, folders);
+			state.steps() - before
+		};
+		let few = read(&state);
+		state.begin().expect("begins");
+		for n in 4..200 {
+			put(&mut state, n, &other, n % 2 == 0);
+		}
+		state.commit().expect("commits");
+		assert_eq!(read(&state), few);
+		drop(state);
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	#[test]
+	fn commits_are_listed_until_they_are_settled() {
+		let (directory, mut state) = opened("unsettled");
+		let of: FieldName = COMMIT_OF.parse().expect("a field name");
+		let other: FieldName = "std.message".parse().expect("a field name");
+		let put = |state: &mut StateFile, n: u8, field: &FieldName| {
+			let id = StatementId::from_random_bytes([n; 16]);
+			let statement = Statement::new(id, entity(n), field.clone(), Value::Integer(1));
+			state
+				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
+				.expect("puts");
+			id
+		};
+		let listed = |state: &StateFile| state.unsettled().expect("reads").expect("a list");
+		state.begin().expect("begins");
+		put(&mut state, 1, &other);
+		let first = put(&mut state, 2, &other);
+		let of_second = StatementId::from_random_bytes([22; 16]);
+		let statement = Statement::new(of_second, entity(2), of.clone(), Value::Integer(1));
+		state
+			.put(&statement, Origin::new(Timestamp::new(1, 0), None))
+			.expect("puts");
+		put(&mut state, 3, &of);
+		state.commit().expect("commits");
+		assert_eq!(listed(&state), [entity(2), entity(3)]);
+		state.begin_derived().expect("begins");
+		state.settle(&[entity(2), entity(9)]).expect("settles");
+		state.commit().expect("commits");
+		assert_eq!(listed(&state), [entity(3)]);
+		// Another change that asserts any of a commit's statements again may have made one of
+		// its own, or say something else of this one.
+		state.begin().expect("begins");
+		state
+			.assert_again(first, Hash::of(b"another"))
+			.expect("notes");
+		state.commit().expect("commits");
+		assert_eq!(listed(&state), [entity(2), entity(3)]);
+		// What a transaction left out took off the list, or put on it, is as it was.
+		state.begin().expect("begins");
+		put(&mut state, 4, &of);
+		state.settle(&[entity(3)]).expect("settles");
+		state.rollback().expect("rolls back");
+		assert_eq!(listed(&state), [entity(2), entity(3)]);
+		// A file without the list gets it, with every commit.
+		state.begin_derived().expect("begins");
+		state.settle(&[entity(2), entity(3)]).expect("settles");
+		state.commit().expect("commits");
+		assert_eq!(listed(&state), []);
+		let connection = state.connection().expect("open");
+		connection
+			.execute_batch("DROP TABLE unsettled")
+			.expect("drops");
+		assert_eq!(state.unsettled().expect("reads"), None);
+		drop(state);
+		let key = TestRng::new("unsettled").key();
+		let path = directory.join("state.sqlite");
+		let state = StateFile::open(&path, &key, TestRng::new("again")).expect("opens again");
+		assert_eq!(listed(&state), [entity(2), entity(3)]);
 		drop(state);
 		let _ = fs::remove_dir_all(directory);
 	}

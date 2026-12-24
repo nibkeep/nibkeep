@@ -891,10 +891,10 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut files = Vec::new();
-		for entity in open
-			.stored
-			.find(&nibkeep_std::CONTENT, &nibkeep_model::Value::Blob(*content))?
-		{
+		for entity in open.stored.find(
+			&nibkeep_std::CONTENT,
+			&nibkeep_model::Value::content(*content),
+		)? {
 			let entity = state.canonical(entity)?;
 			if !state.is_deleted(entity)?
 				&& state.types(entity)?.contains(&nibkeep_std::FILE)

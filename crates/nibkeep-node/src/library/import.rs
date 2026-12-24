@@ -2,7 +2,7 @@
 //! (`docs/spec/export.md`, section 7).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -81,6 +81,16 @@ enum Definition {
 }
 
 impl Line {
+	/// Gives each content of the line the length of its file, which its hash alone does not
+	/// tell; one whose file the export lacks stays without.
+	fn give_lengths(&mut self, lengths: &BTreeMap<Hash, u64>) {
+		for held in &mut self.held {
+			if let Value::Blob { hash, length } = &mut held.statement.value {
+				*length = lengths.get(hash).copied();
+			}
+		}
+	}
+
 	/// The statements of the line that the export shows current.
 	fn current(&self) -> impl Iterator<Item = &Statement> {
 		self.held
@@ -158,6 +168,7 @@ impl Library {
 		let was = std::mem::replace(&mut self.migrating, true);
 		let imported = self.import_all(space, directory, wall_millis, rng);
 		self.migrating = was;
+		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
 		imported
 	}
@@ -209,8 +220,9 @@ impl Library {
 				"its manifest counts another number of entities".to_owned(),
 			));
 		}
+		let (files, lengths) = self.import_files(space, directory, &manifest, wall_millis, rng)?;
 		let mut imported = Imported {
-			files: self.import_files(space, directory, &manifest, wall_millis, rng)?,
+			files,
 			..Imported::default()
 		};
 		let mut ended =
@@ -218,7 +230,8 @@ impl Library {
 		if ended.is_ok() {
 			let mut batch = Vec::with_capacity(BATCH);
 			let read = for_lines(&path, &mut |number, line| {
-				let line = read_line(line).map_err(|why| damaged_line(number, &why))?;
+				let mut line = read_line(line).map_err(|why| damaged_line(number, &why))?;
+				line.give_lengths(&lengths);
 				if line.definition().is_some() {
 					return Ok(());
 				}
@@ -269,7 +282,8 @@ impl Library {
 	}
 
 	/// Imports the files of an export that the space does not hold, each checked against
-	/// the hash it is named by, and returns how many it imported.
+	/// the hash it is named by, and returns how many it imported, with how long each of the
+	/// export's files is.
 	fn import_files(
 		&mut self,
 		space: SpaceId,
@@ -277,7 +291,7 @@ impl Library {
 		manifest: &Manifest,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<usize, NodeError> {
+	) -> Result<(usize, BTreeMap<Hash, u64>), NodeError> {
 		let names = files_of(&directory.join("files"))?;
 		if manifest.files != Some(names.len()) {
 			return Err(NodeError::ExportDamaged(
@@ -285,6 +299,7 @@ impl Library {
 			));
 		}
 		let mut imported = 0;
+		let mut lengths = BTreeMap::new();
 		for relative in names {
 			let damaged =
 				|| NodeError::ExportDamaged(format!("files/{relative} is named by no hash"));
@@ -292,10 +307,12 @@ impl Library {
 			let hash: Hash = format!("{algorithm}:{digest}")
 				.parse()
 				.map_err(|_| damaged())?;
+			let path = directory.join("files").join(&relative);
+			let length = fs::metadata(&path).map_err(NodeError::file(&path))?.len();
+			lengths.insert(hash, length);
 			if self.space(space)?.stored.holds_ordinary_blob(&hash) {
 				continue;
 			}
-			let path = directory.join("files").join(&relative);
 			if blake3_of(&path).map_err(NodeError::file(&path))? != hash {
 				return Err(NodeError::ExportDamaged(format!(
 					"files/{relative} does not have the hash it is named by"
@@ -305,7 +322,7 @@ impl Library {
 			self.import_blob(space, file, wall_millis, rng)?;
 			imported += 1;
 		}
-		Ok(imported)
+		Ok((imported, lengths))
 	}
 
 	/// Imports the definitions of types and fields of an export (`docs/spec/export.md`,

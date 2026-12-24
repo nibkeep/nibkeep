@@ -4,6 +4,8 @@
 //!
 //! [technical design: the state file]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#75-the-state-file
 
+mod kept;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -12,7 +14,8 @@ use nibkeep_base::small::{SmallMap, SmallSet};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
-use crate::{FieldName, Statement};
+pub use self::kept::Kept;
+use crate::{FieldName, Statement, TypeName, fields};
 
 /// When a statement was first recorded, and by which change.
 ///
@@ -109,6 +112,20 @@ impl Recorded<'_> {
 			change: origin.change,
 		}
 	}
+}
+
+/// A statement that a storage holds, with all that tells whether it counts, as
+/// [`Statements::whole`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held<'a> {
+	/// The statement, with when and by which change it was recorded.
+	pub recorded: Recorded<'a>,
+	/// When it was first superseded, as [`Statements::superseded_at`] tells it.
+	pub superseded: Option<Timestamp>,
+	/// The other changes that asserted it, as [`Statements::asserted_again`] tells them.
+	pub asserted_again: Vec<Hash>,
+	/// Whether it is a secret one, as [`Statements::is_secret`] tells it.
+	pub is_secret: bool,
 }
 
 /// The storage of a state's statements. Reading and writing may fail where the storage is
@@ -250,6 +267,30 @@ pub trait Statements {
 		entity: EntityId,
 	) -> Result<Vec<(FieldName, Vec<StatementId>)>, Self::Error>;
 
+	/// Every statement of an entity, current or superseded, ordered by ID, with all that tells
+	/// whether it counts. A storage that can read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, Self::Error> {
+		let mut whole = Vec::new();
+		for (_, ids) in self.of_entity(entity)? {
+			for id in ids {
+				if let Some(recorded) = self.get(id)? {
+					whole.push(Held {
+						recorded,
+						superseded: self.superseded_at(id)?,
+						asserted_again: self.asserted_again(id)?,
+						is_secret: self.is_secret(id)?,
+					});
+				}
+			}
+		}
+		whole.sort_by_key(|held| held.recorded.statement.id);
+		Ok(whole)
+	}
+
 	/// The fields of an entity that have current statements, ordered by name. A storage that
 	/// can read them at once says so.
 	///
@@ -276,6 +317,36 @@ pub trait Statements {
 	///
 	/// Returns an error if the storage cannot be read.
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, Self::Error>;
+
+	/// The statements of a field whose values refer to an entity, current or superseded,
+	/// ordered by ID. A storage that can find them without looking at those of other fields
+	/// says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut referring = Vec::new();
+		for id in self.referring_to(entity)? {
+			let recorded = self.get(id)?;
+			referring.extend(recorded.filter(|recorded| recorded.statement.field == *field));
+		}
+		Ok(referring)
+	}
+
+	/// Whether [`Statements::referring_in`] finds any. A storage that can tell without finding
+	/// them all says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, Self::Error> {
+		Ok(!self.referring_in(entity, field)?.is_empty())
+	}
 
 	/// The current statements of an entity's field, ordered by ID: those of
 	/// [`Statements::of_field`] that are not superseded. A storage that can read them at once
@@ -363,6 +434,31 @@ pub trait Statements {
 		}
 		Ok(current)
 	}
+
+	/// The statements of a field, of every entity, current or superseded, ordered by ID. A
+	/// storage that can read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut all = self.all()?;
+		all.retain(|recorded| recorded.statement.field == *field);
+		Ok(all)
+	}
+
+	/// The statements that give an entity this type, current or superseded, ordered by ID. A
+	/// storage that can find them without reading those of other types says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut typed = self.in_field(&fields::TYPE)?;
+		typed.retain(|recorded| is_typed(&recorded.statement, name));
+		Ok(typed)
+	}
+
 	/// The current statements of these fields of the entities from `first` to `last`, both
 	/// included, ordered by ID: what a part of a space says of them, read at once, so that a
 	/// space is read part by part, each small enough to sit in memory. A storage that can read
@@ -483,6 +579,14 @@ pub trait Statements {
 	/// Returns an error if the storage cannot be read.
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error>;
 
+	/// The statements that replaced the statement with this ID, whether or not they have
+	/// arrived, ordered by ID: those whose [`Statements::replaced`] name it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error>;
+
 	/// Notes that the statement with this ID replaced the statements `replaced`, whether or
 	/// not either has arrived: those its assertion superseded, or, of a secret statement,
 	/// those that its seal names. Notes add up, whatever order they come in.
@@ -516,6 +620,30 @@ pub trait Statements {
 		removal: Removal,
 	) -> Result<(), Self::Error>;
 
+	/// The statements of an entity's field that a retraction took away, whether another
+	/// replaced them too or not, ordered by ID: those of which one of the
+	/// [`Statements::removals`] can supersede them. A storage that can find them at once says
+	/// so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn removed_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, Self::Error> {
+		let mut removed = Vec::new();
+		for id in self.of_field(entity, field)? {
+			let secret = self.is_secret(id)?;
+			let mut removals = self.removals(id)?.into_iter();
+			if removals.any(|removal| removal.scope.covers(Some(entity), secret)) {
+				removed.push(id);
+			}
+		}
+		Ok(removed)
+	}
+
 	/// Whether a retraction may have taken away a statement of an entity's field that another
 	/// statement replaced: `false` only if none did, and then no value of the field was edited
 	/// apart from its removal, which is told without reading the field's history. A storage
@@ -529,8 +657,13 @@ pub trait Statements {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<bool, Self::Error> {
-		has_removal_one_by_one(self, entity, field)
+		Ok(!self.removed_of_field(entity, field)?.is_empty())
 	}
+}
+
+/// Whether a statement gives its entity a type.
+fn is_typed(statement: &Statement, name: &TypeName) -> bool {
+	statement.field == fields::TYPE && statement.value.as_text() == Some(name.as_str())
 }
 
 /// [`Statements::count_current`], by looking at each statement of the field in turn.
@@ -557,21 +690,6 @@ fn has_history_one_by_one<S: Statements + ?Sized>(
 ) -> Result<bool, S::Error> {
 	for id in storage.of_field(entity, field)? {
 		if !storage.replaced(id)?.is_empty() && !storage.is_superseded(id)? {
-			return Ok(true);
-		}
-	}
-	Ok(false)
-}
-
-/// [`Statements::may_have_removed_edited`], by looking at each statement of the field in turn:
-/// whether a retraction named any, replaced or not.
-fn has_removal_one_by_one<S: Statements + ?Sized>(
-	storage: &S,
-	entity: EntityId,
-	field: &FieldName,
-) -> Result<bool, S::Error> {
-	for id in storage.of_field(entity, field)? {
-		if !storage.removals(id)?.is_empty() {
 			return Ok(true);
 		}
 	}
@@ -648,6 +766,9 @@ pub struct Memory {
 	again: BTreeMap<StatementId, BTreeSet<Hash>>,
 	/// The statements that each statement replaced, of those that replaced any.
 	replaced: BTreeMap<StatementId, BTreeSet<StatementId>>,
+	/// The statements that replaced each statement, of those that any replaced: the same
+	/// notes, from the other end.
+	replaced_by: BTreeMap<StatementId, BTreeSet<StatementId>>,
 	/// The retractions that named each statement, of those that any named.
 	removals: BTreeMap<StatementId, BTreeSet<Removal>>,
 }
@@ -888,15 +1009,22 @@ impl Statements for Memory {
 			.map_or_else(Vec::new, |replaced| replaced.iter().copied().collect()))
 	}
 
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Infallible> {
+		Ok(self
+			.replaced_by
+			.get(&id)
+			.map_or_else(Vec::new, |later| later.iter().copied().collect()))
+	}
+
 	fn note_replaced(
 		&mut self,
 		id: StatementId,
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), Infallible> {
 		// Nothing is kept for a note of none, so that the storage does not depend on it.
-		let mut replaced = replaced.into_iter().peekable();
-		if replaced.peek().is_some() {
-			self.replaced.entry(id).or_default().extend(replaced);
+		for before in replaced {
+			self.replaced.entry(id).or_default().insert(before);
+			self.replaced_by.entry(before).or_default().insert(id);
 		}
 		Ok(())
 	}
@@ -973,7 +1101,14 @@ impl<S> Layers<S> {
 		if let Some((statement, _)) = self.opened.statements.remove(&id) {
 			self.opened.unindex(&statement);
 		}
-		self.opened.replaced.remove(&id);
+		for before in self.opened.replaced.remove(&id).into_iter().flatten() {
+			if let Some(later) = self.opened.replaced_by.get_mut(&before) {
+				later.remove(&id);
+				if later.is_empty() {
+					self.opened.replaced_by.remove(&before);
+				}
+			}
+		}
 	}
 
 	/// Forgets every opened secret statement.
@@ -1021,6 +1156,25 @@ impl<S: Statements> Layers<S> {
 		}
 		current.sort_by_key(|recorded| recorded.statement.id);
 		Ok(current)
+	}
+
+	/// Ordinary statements, current or superseded, with those opened that `wanted` keeps and
+	/// that no ordinary statement with their ID shadows, ordered by ID.
+	fn with_all_opened<'a>(
+		&'a self,
+		mut all: Vec<Recorded<'a>>,
+		wanted: impl Fn(&Statement) -> bool,
+	) -> Result<Vec<Recorded<'a>>, S::Error> {
+		let ordinary = all.len();
+		for (statement, origin) in self.opened.statements.values() {
+			if wanted(statement) && !self.ordinary.contains(statement.id)? {
+				all.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
+			}
+		}
+		if all.len() > ordinary {
+			all.sort_by_key(|recorded| recorded.statement.id);
+		}
+		Ok(all)
 	}
 
 	/// Opened secret statements, without those that an ordinary statement with their ID
@@ -1165,10 +1319,50 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(fields)
 	}
 
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
+		let mut whole = self.ordinary.whole(entity)?;
+		let ordinary = whole.len();
+		let Ok(opened) = self.opened.whole(entity);
+		for held in opened {
+			let id = held.recorded.statement.id;
+			if !self.ordinary.contains(id)? {
+				whole.push(Held {
+					superseded: self.ordinary.superseded_at_of(id, entity, true)?,
+					asserted_again: self.ordinary.asserted_again(id)?,
+					is_secret: true,
+					..held
+				});
+			}
+		}
+		if whole.len() > ordinary {
+			whole.sort_by_key(|held| held.recorded.statement.id);
+		}
+		Ok(whole)
+	}
+
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {
 		let Ok(opened) = self.opened.referring_to(entity);
 		let opened = self.unshadowed(opened)?;
 		Ok(merged(self.ordinary.referring_to(entity)?, opened))
+	}
+
+	fn referring_in(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.referring_in(entity, field)?;
+		self.with_all_opened(ordinary, |statement| {
+			statement.field == *field && statement.value.as_reference() == Some(entity)
+		})
+	}
+
+	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, S::Error> {
+		if self.ordinary.is_referred_to_in(entity, field)? {
+			return Ok(true);
+		}
+		let Ok(opened) = self.opened.is_referred_to_in(entity, field);
+		Ok(opened && !self.referring_in(entity, field)?.is_empty())
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, S::Error> {
@@ -1230,6 +1424,17 @@ impl<S: Statements> Statements for Layers<S> {
 		let ordinary = self.ordinary.current_in_field(field)?;
 		self.with_opened(ordinary, opened, |_| true)
 	}
+
+	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.in_field(field)?;
+		self.with_all_opened(ordinary, |statement| statement.field == *field)
+	}
+
+	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.typed(name)?;
+		self.with_all_opened(ordinary, |statement| is_typed(statement, name))
+	}
+
 	fn current_in_range(
 		&self,
 		first: EntityId,
@@ -1314,6 +1519,20 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(merged(ordinary, opened))
 	}
 
+	/// What the ordinary statements' notes say, with the opened secret statements whose seals
+	/// say that they replaced it, but for those whose ID an ordinary statement has.
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		let ordinary = self.ordinary.replaced_by(id)?;
+		let Ok(opened) = self.opened.replaced_by(id);
+		let mut counting = Vec::with_capacity(opened.len());
+		for later in opened {
+			if !self.ordinary.contains(later)? {
+				counting.push(later);
+			}
+		}
+		Ok(merged(ordinary, counting))
+	}
+
 	/// Notes it with the ordinary statements: what an assertion superseded, which a change's
 	/// payload shows to everyone who reads it.
 	fn note_replaced(
@@ -1337,6 +1556,29 @@ impl<S: Statements> Statements for Layers<S> {
 		self.ordinary.note_removed(ids, removal)
 	}
 
+	/// Asks the ordinary storage of those that it holds, and looks at each opened one.
+	fn removed_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<StatementId>, S::Error> {
+		let Ok(opened) = self.opened.of_field(entity, field);
+		let mut removed = Vec::new();
+		for id in opened {
+			if self.ordinary.contains(id)? {
+				continue;
+			}
+			let mut removals = self.ordinary.removals(id)?.into_iter();
+			if removals.any(|removal| removal.scope.covers(Some(entity), true)) {
+				removed.push(id);
+			}
+		}
+		Ok(merged(
+			self.ordinary.removed_of_field(entity, field)?,
+			removed,
+		))
+	}
+
 	/// Asks the ordinary storage, which holds all of them when no secret statement of the
 	/// field is opened: what an opened one replaced only its seal says.
 	fn may_have_removed_edited(
@@ -1348,7 +1590,7 @@ impl<S: Statements> Statements for Layers<S> {
 		if opened.is_empty() {
 			self.ordinary.may_have_removed_edited(entity, field)
 		} else {
-			has_removal_one_by_one(self, entity, field)
+			Ok(!self.removed_of_field(entity, field)?.is_empty())
 		}
 	}
 }
@@ -1618,6 +1860,11 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		Ok(merged(self.base.replaced(id)?, top))
 	}
 
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		let Ok(top) = self.top.replaced_by(id);
+		Ok(merged(self.base.replaced_by(id)?, top))
+	}
+
 	fn note_replaced(
 		&mut self,
 		id: StatementId,
@@ -1740,6 +1987,17 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 		Ok(fields)
 	}
 
+	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
+		let mut whole = self.base.whole(entity)?;
+		whole.retain(|held| self.by_then(held.recorded.origin().shown()));
+		for held in &mut whole {
+			held.superseded = held.superseded.filter(|&at| self.by_then(at));
+			// As `asserted_again` answers, too.
+			held.asserted_again.clear();
+		}
+		Ok(whole)
+	}
+
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {
 		self.recorded(self.base.referring_to(entity)?)
 	}
@@ -1776,6 +2034,11 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 	/// time, though a statement asserted again later may have noted more.
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
 		self.base.replaced(id)
+	}
+
+	/// The statements recorded by then that replaced it, as noted now.
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.recorded(self.base.replaced_by(id)?)
 	}
 
 	fn note_replaced(

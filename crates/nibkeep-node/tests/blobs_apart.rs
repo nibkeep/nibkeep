@@ -1,9 +1,7 @@
 //! Files move apart from a sync, through `nibkeep/blob/1`, between two libraries on this
 //! computer over connections on localhost: a replica that answers one sync answers the
 //! exchange that follows it; a transfer goes on from the part that one before left, and a
-//! part that turns out wrong goes, and the file comes again; parts of no more use go; and a
-//! replica that refuses the protocol, as one of an older version does, gets the files in a
-//! sync again.
+//! part that turns out wrong goes, and the file comes again; and parts of no more use go.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,18 +24,15 @@ fn paired(name: &str, rng: &mut TestRng) -> (Library, Library) {
 }
 
 /// Has `desk` sync with `laptop`, which answers that one sync and what follows it, at
-/// `at`; `old`, with a laptop that speaks no `nibkeep/blob/1`. Returns how the desk synced,
-/// how the laptop answered, and the laptop's library, open again.
+/// `at`. Returns how the desk synced, how the laptop answered, and the laptop's library, open
+/// again.
 fn sync(
 	desk: &mut Library,
 	laptop: Library,
-	(at, old): (u64, bool),
+	at: u64,
 	rng: &mut TestRng,
 ) -> (SyncedWith, Answered, Library) {
 	let laptop_network = laptop.network(NetworkOptions::LOCAL).expect("starts");
-	if old {
-		laptop_network.speak_no_blobs();
-	}
 	let desk_network = desk.network(NetworkOptions::LOCAL).expect("starts");
 	desk_network.remember(
 		laptop_network.endpoint(),
@@ -154,7 +149,7 @@ fn files_move_both_ways_apart_from_a_sync() {
 		.expect("imports a blob");
 	desk.import_blob(personal, &vec![2_u8; 200_000][..], now() + 11_000, &mut rng)
 		.expect("imports a blob");
-	let (synced, answered, mut laptop) = sync(&mut desk, laptop, (now() + 20_000, false), &mut rng);
+	let (synced, answered, mut laptop) = sync(&mut desk, laptop, now() + 20_000, &mut rng);
 	let synced = synced.synced.expect("the desk synced");
 	let answered = answered.synced.expect("the laptop answered");
 	// One file each way, counted on both sides, as one sync with what followed it.
@@ -166,7 +161,7 @@ fn files_move_both_ways_apart_from_a_sync() {
 	assert_eq!(files(&mut desk, now() + 30_000), 2);
 	assert_eq!(files(&mut laptop, now() + 30_000), 2);
 	// Nothing more to move: the next sync moves no file, and connects for none.
-	let (synced, answered, _) = sync(&mut desk, laptop, (now() + 40_000, false), &mut rng);
+	let (synced, answered, _) = sync(&mut desk, laptop, now() + 40_000, &mut rng);
 	let synced = synced.synced.expect("the desk synced");
 	assert!(!synced.blobs_follow);
 	let (sent, received) = counts(&synced);
@@ -182,7 +177,7 @@ fn a_file_comes_on_from_the_part_that_a_transfer_left_and_a_wrong_part_goes() {
 	// A part of wrong bytes, as a disk that damaged it leaves, is taken for what it is,
 	// found wrong once the rest came, and dropped; the file is not there yet.
 	leave_part(&replica, &sealed, &vec![0xee; 1024 * 1024]);
-	let (synced, _, laptop) = sync(&mut desk, laptop, (now() + 20_000, false), &mut rng);
+	let (synced, _, laptop) = sync(&mut desk, laptop, now() + 20_000, &mut rng);
 	let (_, received) = counts(&synced.synced.expect("the desk synced"));
 	assert_eq!(received.blobs, 0);
 	assert!(!part(&replica, &sealed).exists(), "the wrong part goes");
@@ -191,7 +186,7 @@ fn a_file_comes_on_from_the_part_that_a_transfer_left_and_a_wrong_part_goes() {
 	// only the rest.
 	let kept = 1024 * 1024 + 5;
 	leave_part(&replica, &sealed, &bytes[..kept]);
-	let (synced, answered, mut laptop) = sync(&mut desk, laptop, (now() + 40_000, false), &mut rng);
+	let (synced, answered, mut laptop) = sync(&mut desk, laptop, now() + 40_000, &mut rng);
 	let (_, received) = counts(&synced.synced.expect("the desk synced"));
 	assert_eq!(received.blobs, 1);
 	assert_eq!(received.blob_bytes, (bytes.len() - kept) as u64);
@@ -218,7 +213,7 @@ fn parts_go_once_of_no_more_use() {
 	// A sync that leaves the file behind, as one whose part turned out wrong does, leaves the
 	// desk its key: a part of it stays, until nothing wrote to it for 7 days.
 	leave_part(&replica, &sealed, &vec![0xee; 1_000]);
-	let (_, _, laptop) = sync(&mut desk, laptop, (now() + 20_000, false), &mut rng);
+	let (_, _, laptop) = sync(&mut desk, laptop, now() + 20_000, &mut rng);
 	assert_eq!(files(&mut desk, now() + 30_000), 0);
 	leave_part(&replica, &sealed, &bytes[..1_000]);
 	assert_eq!(desk.drop_stale_parts(now()).expect("drops"), 0);
@@ -231,40 +226,9 @@ fn parts_go_once_of_no_more_use() {
 	assert_eq!(desk.drop_stale_parts(in_a_week).expect("drops"), 1);
 	assert!(!part(&replica, &sealed).exists());
 	// Once the file is here, a part of it is of no use either.
-	let _ = sync(&mut desk, laptop, (now() + 40_000, false), &mut rng);
+	let _ = sync(&mut desk, laptop, now() + 40_000, &mut rng);
 	assert_eq!(files(&mut desk, now() + 50_000), 1);
 	leave_part(&replica, &sealed, &bytes[..1_000]);
 	assert_eq!(desk.drop_stale_parts(now()).expect("drops"), 1);
 	assert!(!part(&replica, &sealed).exists());
-}
-
-#[test]
-fn a_replica_that_refuses_the_protocol_gets_the_files_in_a_sync() {
-	let mut rng = TestRng::new("apart refused");
-	let (mut laptop, mut desk) = paired("apart refused", &mut rng);
-	let personal = laptop.personal_space();
-	laptop
-		.import_blob(personal, &vec![3_u8; 300_000][..], now() + 10_000, &mut rng)
-		.expect("imports a blob");
-	desk.import_blob(personal, &vec![4_u8; 200_000][..], now() + 11_000, &mut rng)
-		.expect("imports a blob");
-	// The laptop answers as one of an older version: it refuses nibkeep/blob/1, so the desk
-	// syncs with it again at once, with the files in the sync.
-	let (synced, answered, mut laptop) = sync(&mut desk, laptop, (now() + 20_000, true), &mut rng);
-	let synced = synced.synced.expect("the desk synced");
-	let (sent, received) = counts(&synced);
-	assert_eq!((sent.blobs, received.blobs), (1, 1), "{synced:?}");
-	let (sent, received) = counts(&answered.synced.expect("the laptop answered"));
-	assert_eq!((sent.blobs, received.blobs), (1, 1));
-	assert_eq!(files(&mut desk, now() + 30_000), 2);
-	assert_eq!(files(&mut laptop, now() + 30_000), 2);
-	// For an hour, it no longer tries: the next sync carries the files at once, so the laptop
-	// answers one connection alone.
-	laptop
-		.import_blob(personal, &vec![5_u8; 100_000][..], now() + 40_000, &mut rng)
-		.expect("imports a blob");
-	let (synced, answered, _) = sync(&mut desk, laptop, (now() + 50_000, true), &mut rng);
-	let (_, received) = counts(&synced.synced.expect("the desk synced"));
-	assert_eq!(received.blobs, 1);
-	assert!(answered.synced.is_ok_and(|answered| !answered.blobs_follow));
 }

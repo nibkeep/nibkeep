@@ -9,7 +9,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_log::list::MEMBERSHIP;
 use nibkeep_model::{FieldDef, FieldName, Name, TypeDef, TypeName, Value, ValueKind, fields};
 use nibkeep_node::{Edit, Library, MoveHistory, NodeError};
-use nibkeep_std::{FOLDER, IN_FOLDER};
+use nibkeep_std::{FOLDER, IN_FOLDER, LOGIN, PARENT_FOLDER};
 use nibkeep_testkit::TestRng;
 
 const NOTE: TypeName = TypeName::from_static("local.note");
@@ -38,8 +38,8 @@ fn with_notes(test: &str, rng: &mut TestRng) -> (Library, SpaceId, SpaceId) {
 	// In folders as the standard vocabulary has it.
 	let in_folder = nibkeep_std::types()
 		.into_iter()
-		.find(|definition| *definition.name() == FOLDER)
-		.and_then(|folder| folder.field(&IN_FOLDER).cloned())
+		.find(|definition| *definition.name() == LOGIN)
+		.and_then(|login| login.field(&IN_FOLDER).cloned())
 		.expect("the standard folder field");
 	let note = TypeDef::new(NOTE, 1)
 		.with_field(field("local.title"), FieldDef::new(ValueKind::Text))
@@ -71,7 +71,7 @@ fn note(
 		.expect("creates")
 }
 
-/// A folder of a space, named `name`, in the folders given.
+/// A folder of a space, named `name`, in the folder given, if any.
 fn folder(
 	library: &mut Library,
 	space: SpaceId,
@@ -84,7 +84,7 @@ fn folder(
 	values.extend(
 		folders
 			.iter()
-			.map(|folder| (IN_FOLDER, Value::Reference(*folder))),
+			.map(|folder| (PARENT_FOLDER, Value::Reference(*folder))),
 	);
 	library
 		.create_entity(space, &[FOLDER], values, at, rng)
@@ -416,7 +416,7 @@ fn a_folder_moves_with_what_it_holds_through_every_level() {
 		now_in(&laptop, personal, hedge, household),
 	);
 	assert_eq!(
-		values(&laptop, household, garden_now, &IN_FOLDER),
+		values(&laptop, household, garden_now, &PARENT_FOLDER),
 		[Value::Reference(moved)]
 	);
 	assert_eq!(
@@ -440,7 +440,9 @@ fn a_folder_moves_with_what_it_holds_through_every_level() {
 		.links_to_anywhere(household, hedge_now, this_day(), 10)
 		.expect("reads");
 	assert!(
-		links.iter().all(|links| links.field != IN_FOLDER),
+		links
+			.iter()
+			.all(|links| ![IN_FOLDER, PARENT_FOLDER].contains(&links.field)),
 		"no folder there holds it but the garden, which it names"
 	);
 }

@@ -13,6 +13,7 @@ mod common;
 #[cfg(windows)]
 mod copied;
 mod first_steps;
+mod folders;
 mod interrupted;
 mod killed;
 mod links;
@@ -25,5 +26,4 @@ mod planner;
 mod recovered;
 mod restored;
 mod shared_space;
-mod trees;
 mod two_devices;

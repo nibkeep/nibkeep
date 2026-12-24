@@ -388,7 +388,7 @@ fn content_on(devices: &Devices, device: usize, file: EntityId) -> Option<Vec<u8
 		.entity(personal, file, this_day())
 		.expect("reads")
 		.expect("the file");
-	let Value::Blob(content) = view.values(&CONTENT).first()?.value else {
+	let Value::Blob { hash: content, .. } = view.values(&CONTENT).first()?.value else {
 		panic!("a blob");
 	};
 	library

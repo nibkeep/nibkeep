@@ -55,8 +55,9 @@ fn split(migrating: &Migrating<'_>) -> Vec<Write> {
 fn split_names() -> Migration {
 	Migration {
 		name: split_name(),
-		of_type: PERSON,
+		of_types: vec![PERSON],
 		replaces: vec![FULL_NAME],
+		reads: Vec::new(),
 		run: split,
 	}
 }
@@ -91,8 +92,9 @@ fn to_edition(migrating: &Migrating<'_>) -> Vec<Write> {
 fn editions() -> Migration {
 	Migration {
 		name: "local.editions".parse().expect("a name"),
-		of_type: BOOK,
+		of_types: vec![BOOK],
 		replaces: vec![PUBLISHED],
+		reads: Vec::new(),
 		run: to_edition,
 	}
 }
@@ -107,8 +109,9 @@ fn faulty() -> Migration {
 	}
 	Migration {
 		name: "local.again".parse().expect("a name"),
-		of_type: PERSON,
+		of_types: vec![PERSON],
 		replaces: vec![FULL_NAME],
+		reads: Vec::new(),
 		run: again,
 	}
 }
@@ -468,8 +471,9 @@ fn passwords(to: &FieldName) -> Migration {
 	};
 	Migration {
 		name: name.parse().expect("a name"),
-		of_type: LOGIN,
+		of_types: vec![LOGIN],
 		replaces: vec![OLD_PASSWORD],
+		reads: Vec::new(),
 		run,
 	}
 }

@@ -93,7 +93,7 @@ fn keep_held<S: Statements>(
 				}
 				// What a thumbnail was made of, it names without holding it.
 				if let Some(recorded) = storage.get(id)?
-					&& let Value::Blob(content) = &recorded.statement.value
+					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 					&& !nibkeep_std::names_content_only(&field)
 				{
 					let kind = secret_here.contains(&field) || storage.is_secret(id)?;
@@ -614,7 +614,7 @@ impl Library {
 					}
 					// What a thumbnail was made of, it names without holding it.
 					if matches!(purger, Purger::All)
-						&& let Value::Blob(content) = &recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 						&& !nibkeep_std::names_content_only(&field)
 					{
 						contents[kind].insert(*content);
@@ -657,7 +657,7 @@ impl Library {
 		for content in &contents[0] {
 			for thumbnail in open
 				.stored
-				.find(&nibkeep_std::THUMBNAIL_OF, &Value::Blob(*content))?
+				.find(&nibkeep_std::THUMBNAIL_OF, &Value::content(*content))?
 			{
 				if !state.current(thumbnail, &fields::MOVED_INTO)?.is_empty() {
 					continue;
@@ -669,7 +669,7 @@ impl Library {
 					for id in ids {
 						if field == nibkeep_std::CONTENT
 							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(picture) = recorded.statement.value
+							&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 						{
 							pictures.insert(picture);
 						}
@@ -718,7 +718,8 @@ impl Library {
 			.unwrap_or_default()
 			.iter()
 			.any(|(moved_field, moved_value)| {
-				moved_field == field && (*moved_value == carried || moved_value == value)
+				moved_field == field
+					&& (moved_value.is_same(&carried) || moved_value.is_same(value))
 			}))
 	}
 
@@ -772,13 +773,21 @@ impl Library {
 					Value::Reference(target) => match self.moved_into(space, *target)? {
 						Some((_, moved)) => Value::Reference(moved),
 						// A folder that stays holds what moved through its mark alone.
-						None if field == nibkeep_std::IN_FOLDER => continue,
+						None if [
+							nibkeep_std::IN_FOLDER,
+							nibkeep_std::PARENT_FOLDER,
+							nibkeep_std::ALSO_IN,
+						]
+						.contains(&field) =>
+						{
+							continue;
+						}
 						None => statement.value.clone(),
 					},
 					value => value.clone(),
 				};
 				carried = true;
-				matched |= theirs.iter().any(|their| their.value == value);
+				matched |= theirs.iter().any(|their| their.value.is_same(&value));
 			}
 			if carried && !matched {
 				return Ok(false);

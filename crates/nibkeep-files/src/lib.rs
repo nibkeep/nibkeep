@@ -1,0 +1,33 @@
+//! Where the files and folders of a space are, what deleting one takes, and what a commit
+//! names, as a set of changes says (`docs/spec/files.md`): rules alone, which read the statements of a
+//! [`State`](nibkeep_model::State) and ask of the log only which change builds on which.
+//!
+//! Every file and folder has one home, a folder or the top of its space, which a statement of
+//! [`PARENT_FOLDER`](nibkeep_std::PARENT_FOLDER) names. A path is stored nowhere, so one
+//! change renames, moves or deletes a folder, however much is in it.
+
+mod changes;
+mod commits;
+mod contents;
+mod folders;
+mod view;
+
+use nibkeep_base::{EntityId, SpaceId};
+
+pub use changes::{ChangeSet, Changes};
+pub use commits::{Commit, Commits, name_of_change, named_change};
+pub use contents::{AtPath, Contents, NoPath};
+pub use folders::{Folders, Kind};
+pub use view::View;
+
+/// How many folders something may be in, one in another, and still have a path; and how many
+/// a folder may be in for another to move into it.
+pub const DEEPEST: usize = 256;
+
+/// The top of a space, as a home or a place names it: the entity whose ID is the space's own.
+/// It is only a name. Nothing that a statement says of it counts, so nothing moves, deletes or
+/// merges the top.
+#[must_use]
+pub fn top(space: SpaceId) -> EntityId {
+	EntityId::from_bytes(*space.as_bytes())
+}

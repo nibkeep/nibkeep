@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{
-	DeviceMarks, DeviceRole, Drive, Library, NewLibrary, NewProtection, PairingCode,
-	PassphraseParams, Removals, Removed, declare_drive,
+	DeviceMarks, DeviceRole, Drive, Library, NewProtection, PairingCode, PassphraseParams,
+	Removals, Removed, declare_drive,
 };
 use nibkeep_testkit::TestRng;
 
@@ -53,7 +53,7 @@ impl Devices {
 		on_disk(&directory, &format!("{name} nas"));
 		let library = Library::create(
 			&directory,
-			&NewLibrary::new("Ada", "nas", "nib"),
+			&super::computer("Ada", "nas"),
 			&NewProtection::Passphrase(
 				"correct horse",
 				PassphraseParams::new(64, 1, 1).expect("valid"),

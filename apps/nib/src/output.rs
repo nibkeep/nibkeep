@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use nibkeep_base::EntityId;
 use nibkeep_model::{FieldName, Labels, Languages, Multiplicity, TypeDef, Types, Value};
 use nibkeep_node::{
@@ -2247,7 +2248,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		"also": also,
 		"thumbnails": thumbnails,
 		"checkouts": copies(&purge.checkouts),
-		"tree_copies": copies(&purge.tree_copies),
+		"place_copies": copies(&purge.place_copies),
 		"originals": originals,
 		"waiting": waiting_copies_json(&purge.waiting),
 		"purged": done,
@@ -2487,7 +2488,7 @@ fn waiting_copies(
 
 /// Prints what a purge takes away, or would: how many values of the field, of them how many
 /// secret, from how many changes, and how many stored copies of the content they hold; then
-/// the thumbnails made of that content, this device's checkouts of it and copies of trees'
+/// the thumbnails made of that content, this device's checkouts of it and copies of folders'
 /// files that hold it, deleted unless edited, and the originals that stay where they are.
 pub(crate) fn purge(
 	purge: &Purge,
@@ -2552,8 +2553,8 @@ pub(crate) fn purge(
 		)?;
 	}
 	let checkouts = purge.checkouts.iter().map(|copy| ("checkout", copy));
-	let tree_copies = purge.tree_copies.iter().map(|copy| ("in tree ", copy));
-	for (kind, copy) in checkouts.chain(tree_copies) {
+	let place_copies = purge.place_copies.iter().map(|copy| ("in place", copy));
+	for (kind, copy) in checkouts.chain(place_copies) {
 		let what = match (copy.edited, done, copy.deleted) {
 			(true, _, _) => format!("edited, {kept}"),
 			(false, false, _) => "would be deleted".to_owned(),
@@ -5422,10 +5423,11 @@ pub(crate) fn value_text(value: &Value, name_of: &dyn Fn(EntityId) -> Option<Str
 		Value::Boolean(false) => "no".to_owned(),
 		Value::Date(date) => date.to_string(),
 		Value::Reference(entity) => name_of(*entity).unwrap_or_else(|| short(*entity)),
-		Value::Blob(hash) => hash.to_string(),
+		Value::Blob { hash, .. } => hash.to_string(),
 		Value::Decimal(decimal) => decimal.to_string(),
 		Value::Quantity(quantity) => quantity.to_string(),
 		Value::Name(name) => name.full().to_owned(),
+		Value::Bytes(bytes) => Base64UrlUnpadded::encode_string(bytes),
 		Value::Unknown(_) => "(unreadable)".to_owned(),
 	}
 }
@@ -5440,7 +5442,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 		Value::Boolean(boolean) => json!(boolean),
 		Value::Date(date) => json!(date.to_string()),
 		Value::Reference(entity) => json!(entity.to_string()),
-		Value::Blob(hash) => json!(hash.to_string()),
+		Value::Blob { hash, .. } => json!(hash.to_string()),
 		// Decimals are strings that keep their precision, as the encoding's JSON form says.
 		Value::Decimal(decimal) => json!(decimal.to_string()),
 		Value::Quantity(quantity) => json!({
@@ -5454,6 +5456,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 				.collect();
 			serde_json::Value::Object(parts)
 		}
+		Value::Bytes(bytes) => json!(Base64UrlUnpadded::encode_string(bytes)),
 		Value::Unknown(_) => serde_json::Value::Null,
 	}
 }
@@ -7057,7 +7060,7 @@ fn paths_json(paths: &[std::path::PathBuf]) -> serde_json::Value {
 		.collect()
 }
 
-/// Says which copies of checkouts and of trees' files a sync deleted, as it brought purges
+/// Says which copies of checkouts and of folders' files a sync deleted, as it brought purges
 /// of their content.
 fn deleted_text(deleted: &[std::path::PathBuf], output: &mut dyn Write) -> Result<(), CliError> {
 	for path in deleted {

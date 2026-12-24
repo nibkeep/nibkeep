@@ -24,9 +24,10 @@ use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_testkit::TestRng;
 
+use crate::common::copies::{DESK, Devices, LAPTOP};
 use crate::common::devices::bytes;
 use crate::common::holders::{
-	A_WHILE, PATIENCE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
+	A_WHILE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
 	wait_until,
 };
 use crate::common::{
@@ -179,6 +180,51 @@ fn two_devices_never_online_together_sync_a_change_and_files_through_a_relays_st
 	for (counted, recounted) in store.counted_and_recounted().expect("counts").into_values() {
 		assert_eq!(counted, recounted);
 	}
+}
+
+/// A folder that two devices commit to, never online together, syncs whole through a mailbox:
+/// each pulls what the other committed, and edits made apart merge.
+#[test]
+fn a_folders_commits_reach_the_other_device_through_a_mailbox() {
+	let relay = TestMailbox::start(&[26; 32]);
+	let (_, link) = mailbox_link(&relay, 1);
+	let files: [(&str, &[u8]); 2] = [
+		("list.md", b"one\ntwo\nthree\nfour\nfive\n"),
+		("src/main.rs", b"fn main() {}\n"),
+	];
+	let mut devices = Devices::new("through a mailbox", 2, &files);
+	let mut rng = TestRng::new("a folder through a mailbox");
+	open(&mut devices.libraries[LAPTOP], &link, 1_000, &mut rng);
+	// The desk learns of the mailbox in the last sync that the two have with each other.
+	devices.sync(LAPTOP, DESK);
+	let sync = |devices: &mut Devices, device: usize| {
+		let at = devices.tick();
+		through_mailboxes(&mut devices.libraries[device], at);
+	};
+
+	devices.write(LAPTOP, "src/lib.rs", b"//! New.\n");
+	devices.rename(LAPTOP, "src/main.rs", "src/bin.rs");
+	devices.edit(LAPTOP, "list.md", b"ONE\ntwo\nthree\nfour\nfive\n");
+	sync(&mut devices, LAPTOP);
+	// The desk edits the same file before it hears of that.
+	devices.write(DESK, "list.md", b"one\ntwo\nthree\nfour\nFIVE\n");
+	sync(&mut devices, DESK);
+	devices.update(DESK);
+	let merged = "ONE\ntwo\nthree\nfour\nFIVE\n";
+	assert_eq!(devices.read(DESK, "list.md"), merged);
+	assert_eq!(devices.read(DESK, "src/lib.rs"), "//! New.\n");
+	assert_eq!(devices.read(DESK, "src/bin.rs"), "fn main() {}\n");
+	assert!(!devices.holds(DESK, "src/main.rs"));
+	devices.commit(DESK);
+	sync(&mut devices, DESK);
+
+	sync(&mut devices, LAPTOP);
+	devices.update(LAPTOP);
+	assert_eq!(devices.read(LAPTOP, "list.md"), merged);
+	for device in [LAPTOP, DESK] {
+		devices.assert_clean(device);
+	}
+	assert_eq!(devices.tree_paths(LAPTOP), devices.tree_paths(DESK));
 }
 
 /// Two replicas of one user, never online at the same time once the second has learnt of
@@ -1255,7 +1301,7 @@ fn a_holder_for_a_while_that_finds_nobody_syncs_with_its_mailboxes_and_lets_go()
 	let (why, took) = hold_for_a_while(&devices.desk, Vec::new(), A_WHILE, &on_desk);
 	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
 	assert_eq!(why, HeldUntil::Settled, "it was not alone");
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE, "let go once settled, after {took:?}");
 	assert!(desk_holds(&devices, &content), "the file came");
 }
 
@@ -1280,7 +1326,7 @@ fn a_holder_for_a_while_that_finds_a_device_syncs_with_its_mailboxes_too() {
 	assert!(told(&on_desk, "Synced(", "synced: Ok("), "{on_desk:?}");
 	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
 	assert_eq!(why, HeldUntil::Settled);
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE, "let go once settled, after {took:?}");
 }
 
 #[test]

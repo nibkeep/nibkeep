@@ -15,7 +15,8 @@ use nibkeep_import::{GOOGLE_PHOTOS, Takeout};
 use nibkeep_model::{FieldName, Value, fields};
 use nibkeep_node::{Dating, FileFrom, Library, NewLibrary, NewProtection, PassphraseParams};
 use nibkeep_std::{
-	DESCRIPTION, EDIT_OF, FOLDER, FROM_SOURCE, IN_FOLDER, LATITUDE, ORIGIN_OF, SOURCE_NAME, TAKEN,
+	DESCRIPTION, EDIT_OF, FOLDER, FROM_SOURCE, LATITUDE, ORIGIN_OF, PARENT_FOLDER, SOURCE_NAME,
+	TAKEN,
 };
 use nibkeep_testkit::media::Photo;
 use nibkeep_testkit::{TestRng, millis_at};
@@ -297,7 +298,7 @@ fn checks_the_import(name: &str, parts: &dyn Fn(&Path) -> Vec<PathBuf>) {
 		[Value::Reference(christmas)]
 	);
 	// In the album's folder, inside the source's folder.
-	let [Value::Reference(album)] = values(&library, christmas, &IN_FOLDER)[..] else {
+	let [Value::Reference(album)] = values(&library, christmas, &PARENT_FOLDER)[..] else {
 		panic!("in one folder");
 	};
 	assert_eq!(
@@ -308,7 +309,7 @@ fn checks_the_import(name: &str, parts: &dyn Fn(&Path) -> Vec<PathBuf>) {
 		values(&library, album, &DESCRIPTION),
 		[Value::Text("At Grandma's".to_owned())]
 	);
-	let [Value::Reference(google)] = values(&library, album, &IN_FOLDER)[..] else {
+	let [Value::Reference(google)] = values(&library, album, &PARENT_FOLDER)[..] else {
 		panic!("inside the source's folder");
 	};
 	assert_eq!(

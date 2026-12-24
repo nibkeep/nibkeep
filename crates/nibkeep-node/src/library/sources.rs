@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Name, Operation, Statement, Value, fields};
-use nibkeep_std::{DESCRIPTION, FOLDER, FROM_SOURCE, IN_FOLDER, SOURCE};
+use nibkeep_std::{DESCRIPTION, FOLDER, FROM_SOURCE, PARENT_FOLDER, SOURCE};
 use nibkeep_time::Edtf;
 
 use super::Library;
@@ -146,16 +146,11 @@ impl Library {
 			{
 				continue;
 			}
-			let parents: Vec<EntityId> = state
-				.current(entity, &IN_FOLDER)?
-				.iter()
-				.filter_map(|statement| statement.value.as_reference())
-				.collect();
-			let same = match parent {
-				Some(parent) => parents.contains(&parent),
-				None => parents.is_empty(),
-			};
-			if !same {
+			let home = state
+				.last_written(entity, &PARENT_FOLDER)?
+				.and_then(|statement| statement.value.as_reference())
+				.filter(|folder| *folder != nibkeep_files::top(space));
+			if home.map(|folder| state.canonical(folder)).transpose()? != parent {
 				continue;
 			}
 			// One that has no description gets this one.
@@ -174,7 +169,7 @@ impl Library {
 		}
 		let mut values = vec![NewValue::new(fields::NAME, Value::Name(Name::new(name)))];
 		if let Some(parent) = parent {
-			values.push(NewValue::new(IN_FOLDER, Value::Reference(parent)));
+			values.push(NewValue::new(PARENT_FOLDER, Value::Reference(parent)));
 		}
 		if let Some(description) = description {
 			values.push(NewValue::new(

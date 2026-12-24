@@ -13,6 +13,7 @@ use nibkeep_model::{
 use nibkeep_node::{
 	Edit, ExportKind, ExportProblem, Library, NodeError, Unlocker, before_placing_at,
 };
+use nibkeep_std::{CONTENT, FILE};
 use nibkeep_testkit::TestRng;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -81,7 +82,7 @@ fn with_a_note(test: &str, rng: &mut TestRng) -> (Library, EntityId, Vec<u8>) {
 							.expect("a quantity"),
 					),
 				),
-				(field("local.scan"), Value::Blob(hash)),
+				(field("local.scan"), Value::content(hash)),
 				(field("local.about"), Value::Reference(user)),
 				(
 					field("local.person"),
@@ -203,7 +204,7 @@ fn a_full_export_holds_every_statement_with_its_history() {
 		serde_json::from_slice(&fs::read(directory.join("manifest.json")).expect("a manifest"))
 			.expect("JSON");
 	assert_eq!(manifest["format"], "nibkeep-export");
-	assert_eq!(manifest["version"], 2);
+	assert_eq!(manifest["version"], 3);
 	assert_eq!(manifest["history"], true);
 	assert_eq!(
 		manifest["space"]["id"],
@@ -589,6 +590,82 @@ fn values_of_every_kind_are_written_in_their_json_forms() {
 }
 
 #[test]
+fn an_export_says_where_each_file_is() {
+	let mut rng = TestRng::new("paths in an export");
+	let (_, mut library) = library("paths in an export", &mut rng);
+	let personal = library.personal_space();
+	let top = nibkeep_files::top(personal);
+	let photos = common::make_folder(&mut library, (top, "Photos"), now(), &mut rng);
+	let old = common::make_folder(&mut library, (photos, "old"), now(), &mut rng);
+	let mut add = |library: &mut Library, folder, name: &str| {
+		let hash = library
+			.import_blob(personal, name.as_bytes(), now(), &mut rng)
+			.expect("imports");
+		let mut values = common::placed(folder, name).to_vec();
+		values.push((CONTENT, Value::content_of(hash, name.len() as u64)));
+		library
+			.create_entity(personal, &[FILE], values, now(), &mut rng)
+			.expect("makes a file")
+	};
+	let hut = add(&mut library, photos, "hut.jpg");
+	let boat = add(&mut library, old, "boat.jpg");
+	let plan = add(&mut library, top, "plan.md");
+	library
+		.edit_entity(
+			personal,
+			old,
+			vec![Edit::Delete],
+			&today(),
+			now() + 60_000,
+			&mut rng,
+		)
+		.expect("deletes the folder");
+	let whereabouts = |directory: &Path, entity: EntityId| -> Option<(Json, Json)> {
+		let lines = entities(directory);
+		let line = lines.iter().find(|line| line["id"] == entity.to_string())?;
+		Some((line["path"].clone(), line["deleted"].clone()))
+	};
+	let directory = fresh("paths in an export");
+	library
+		.export(personal, &directory, ExportKind::Full)
+		.expect("exports");
+	let at = |path: &str| Some((json!(path), Json::Null));
+	let deleted = Some((Json::Null, json!(true)));
+	assert_eq!(whereabouts(&directory, photos), at("Photos"));
+	assert_eq!(whereabouts(&directory, hut), at("Photos/hut.jpg"));
+	assert_eq!(whereabouts(&directory, plan), at("plan.md"));
+	assert_eq!(whereabouts(&directory, old), deleted);
+	assert_eq!(whereabouts(&directory, boat), deleted);
+	// What is no file has neither.
+	let user = library.status().expect("a status").user.id;
+	assert_eq!(
+		whereabouts(&directory, user),
+		Some((Json::Null, Json::Null))
+	);
+	let check = library.verify_export(&directory).expect("checks");
+	nibkeep_testkit::assert_empty!(check.problems);
+}
+
+#[test]
+fn an_export_of_an_earlier_version_is_checked_as_that_version_was() {
+	let mut rng = TestRng::new("earlier export");
+	let (library, _, _) = with_a_note("earlier export", &mut rng);
+	let directory = fresh("earlier export");
+	library
+		.export(library.personal_space(), &directory, ExportKind::Full)
+		.expect("exports");
+	// Version 2 had no paths, and the note has none.
+	let manifest = directory.join("manifest.json");
+	let text = fs::read_to_string(&manifest).expect("a manifest");
+	let earlier = text.replace("\"version\": 3", "\"version\": 2");
+	assert_ne!(text, earlier);
+	fs::write(&manifest, earlier).expect("writes");
+	sum_again(&directory, "manifest.json");
+	let check = library.verify_export(&directory).expect("checks");
+	nibkeep_testkit::assert_empty!(check.problems);
+}
+
+#[test]
 fn an_export_holds_its_files_and_their_sums() {
 	let mut rng = TestRng::new("files and sums");
 	let (library, note, content) = with_a_note("files and sums", &mut rng);
@@ -675,7 +752,7 @@ fn a_file_that_cannot_be_read_is_listed_as_missing() {
 		.create_entity(
 			personal,
 			&[NOTE],
-			vec![(field("local.scan"), Value::Blob(hash))],
+			vec![(field("local.scan"), Value::content(hash))],
 			now(),
 			&mut rng,
 		)

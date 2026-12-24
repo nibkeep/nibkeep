@@ -1,10 +1,10 @@
-//! The `.nib` file in the folder of a tree outside its library's folder, which names the
+//! The `.nib` file in a place outside its library's folder, which names the
 //! library, as a worktree's `.git` file names its repository, so that commands run there find
-//! it; and none in the folder of a tree inside it, where the commands find the library
+//! it; and none in a place inside it, where the commands find the library
 //! without one, and a file left there would take them over. `nib` and apps that start
-//! trees settle it alike ([technical design: trees]).
+//! folders settle it alike ([technical design: places by commits]).
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -12,10 +12,10 @@ use std::path::{Component, Display, Path, PathBuf};
 
 use nibkeep_base::SpaceId;
 
-use crate::{Library, NodeError, Tree, resolved_path};
+use crate::{CommittedFolder, Library, NodeError, resolved_path};
 
-/// The folder in a library's folder that holds the library, and the file in a tree's folder
-/// that names it.
+/// The folder in a library's folder that holds the library, and the file in a place that names
+/// it.
 pub const LIBRARY_DATA: &str = ".nib";
 
 /// What the file's one line says before the library's folder.
@@ -28,17 +28,17 @@ const MOST: u64 = 64 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum PointerError {
 	/// A `.nib` file in a folder that names no library that may be opened.
-	#[error("{} should name the library of the tree in its folder, but {why}", .file.display())]
+	#[error("{} should name the library that keeps its folder, but {why}", .file.display())]
 	Bad {
 		/// The file.
 		file: PathBuf,
 		/// What is wrong with it.
 		why: String,
 	},
-	/// A `.nib` file that names a library which keeps no tree in that folder on this device,
-	/// as a copy of a tree's folder would.
+	/// A `.nib` file that names a library which keeps no folder in that folder on this device,
+	/// as a copy of a place would.
 	#[error(
-		"{} names the library in {}, which keeps no tree in that folder on this device",
+		"{} names the library in {}, which keeps no copy in that folder on this device",
 		.file.display(),
 		.library.display()
 	)]
@@ -48,16 +48,16 @@ pub enum PointerError {
 		/// The library's folder.
 		library: PathBuf,
 	},
-	/// Something other than a file where the `.nib` file of a tree outside the library's
+	/// Something other than a file where the `.nib` file of a place outside the library's
 	/// folder goes.
 	#[error(
-		"{} is no file: the file there names the library of a tree outside the library's folder",
+		"{} is no file: the file there names the library that keeps a folder outside its own",
 		.0.display()
 	)]
 	InTheWay(PathBuf),
-	/// The `.nib` file of a tree outside the library's folder could not be written.
+	/// The `.nib` file of a place outside the library's folder could not be written.
 	#[error(
-		"{} could not be written: {error}; the tree is there, and nib init {} in the library's folder writes the file again",
+		"{} could not be written: {error}; the copy is there, and nib init {} in the library's folder writes the file again",
 		.file.display(),
 		folder_of(.file)
 	)]
@@ -67,10 +67,10 @@ pub enum PointerError {
 		/// Why not.
 		error: io::Error,
 	},
-	/// The `.nib` file of a tree inside the library's folder, which would take over the
+	/// The `.nib` file of a place inside the library's folder, which would take over the
 	/// commands there, could not be deleted.
 	#[error(
-		"{} could not be deleted: {error}; the tree is there, and once the file is gone, commands in {} find the library",
+		"{} could not be deleted: {error}; the copy is there, and once the file is gone, commands in {} find the library",
 		.file.display(),
 		folder_of(.file)
 	)]
@@ -90,7 +90,7 @@ pub enum PointerError {
 pub struct Found {
 	/// The library's folder, as the file system resolves it.
 	pub folder: PathBuf,
-	/// The `.nib` file in a tree's folder that named the library, if one did.
+	/// The `.nib` file in a place that named the library, if one did.
 	pub named_in: Option<PathBuf>,
 }
 
@@ -228,30 +228,30 @@ fn named(file: &Path, ceiling: Option<&Path>) -> Result<PathBuf, PointerError> {
 	Ok(resolved_as_far_as_it_exists(named))
 }
 
-/// The tree whose folder on this device is `folder` itself, in any space of the library,
-/// with its space.
+/// The folder whose place on this device is `folder` itself, in any space of the library, with
+/// its space.
 ///
 /// # Errors
 ///
 /// Returns an error if a space cannot be read.
-pub fn tree_rooted_at(
+pub fn place_rooted_at(
 	library: &Library,
-	folder: &Path,
-) -> Result<Option<(SpaceId, Tree)>, NodeError> {
+	at: &Path,
+) -> Result<Option<(SpaceId, CommittedFolder)>, NodeError> {
 	for space in library.spaces() {
-		if let Some(tree) = library.tree_at(space, folder)?
-			&& tree.root.as_deref() == Some(folder)
+		if let Some(folder) = library.place_at(space, at)?
+			&& folder.root.as_deref() == Some(at)
 		{
-			return Ok(Some((space, tree)));
+			return Ok(Some((space, folder)));
 		}
 	}
 	Ok(None)
 }
 
-/// Refuses a library that a `.nib` file named, unless the library keeps a tree in that very
-/// folder on this device: a `.nib` file from elsewhere, such as in an archive, must not point
-/// commands at the person's library. A file in `starting`, the folder that `nib init` makes
-/// a tree, counts all the same, as init writes it anew.
+/// Refuses a library that a `.nib` file named, unless the library keeps a folder of a space in
+/// that very place on this device: a `.nib` file from elsewhere, such as in an archive, must
+/// not point commands at the person's library. A file in `starting`, the folder that `nib
+/// init` makes a place, counts all the same, as init writes it anew.
 ///
 /// # Errors
 ///
@@ -268,7 +268,7 @@ pub fn check(
 	let folder = resolved_as_far_as_it_exists(file.parent().unwrap_or(file).to_owned());
 	let started_here = starting
 		.is_some_and(|starting| resolved_as_far_as_it_exists(starting.to_owned()) == folder);
-	if started_here || tree_rooted_at(library, &folder)?.is_some() {
+	if started_here || place_rooted_at(library, &folder)?.is_some() {
 		return Ok(());
 	}
 	Err(PointerError::Stray {
@@ -277,9 +277,9 @@ pub fn check(
 	})
 }
 
-/// Whether commands run in the tree's folder `root` need a `.nib` file there to find the
-/// library in `library`: unless the nearest library of the folder and those it is in, below
-/// `ceiling`, is that one, in its own folder. Another tree's `.nib` file above it would name
+/// Whether commands run in the place `root` need a `.nib` file there to find the library in
+/// `library`: unless the nearest library of the place and the folders it is in, below
+/// `ceiling`, is that one, in its own folder. Another place's `.nib` file above it would name
 /// another library, or none.
 #[must_use]
 pub fn needed(root: &Path, library: &Path, ceiling: Option<&Path>) -> bool {
@@ -300,13 +300,13 @@ pub fn needed(root: &Path, library: &Path, ceiling: Option<&Path>) -> bool {
 	true
 }
 
-/// Whether the tree's folder `root` holds a `.nib` file that names the library in `library`.
+/// Whether the place's folder `root` holds a `.nib` file that names the library in `library`.
 #[must_use]
 pub fn names(root: &Path, library: &Path) -> bool {
 	named(&root.join(LIBRARY_DATA), None).is_ok_and(|named| named == library)
 }
 
-/// Refuses where something other than a file is in the place of the tree's `.nib` file,
+/// Refuses where something other than a file is in the place of the folder's `.nib` file,
 /// which writing must neither follow nor replace.
 ///
 /// # Errors
@@ -320,8 +320,8 @@ pub fn check_place(root: &Path) -> Result<(), PointerError> {
 	}
 }
 
-/// Writes into the tree's folder `root` the `.nib` file that names the library in `library`,
-/// over one that is there, and saves it, and the folder where the system allows.
+/// Writes into the place `root` the `.nib` file that names the library in `library`, over one
+/// that is there, and saves it, and the folder where the system allows.
 ///
 /// # Errors
 ///
@@ -345,7 +345,7 @@ pub fn write(root: &Path, library: &Path) -> Result<PathBuf, PointerError> {
 	Ok(file)
 }
 
-/// What [`settle`] did in a tree's folder.
+/// What [`settle`] did in a place.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Settled {
 	/// It wrote the file that names the library, over one that was there.
@@ -356,12 +356,12 @@ pub enum Settled {
 	Nothing,
 }
 
-/// Settles the `.nib` file in the tree's folder `root`, as commands there need it to find the
-/// library in `library`: writes the file that names it where they would not find it
-/// otherwise, as [`needed`] says, and else takes away what they would read as one, such as a
-/// file copied with the folder, which would take them over; of a link to a file, the link
-/// goes, not what it links to. A folder in its place stays, such as the library's own where
-/// the tree's folder is the library's.
+/// Settles the `.nib` file in the place `root`, as commands there need it to find the library
+/// in `library`: writes the file that names it where they would not find it otherwise, as
+/// [`needed`] says, and else takes away what they would read as one, such as a file copied
+/// with the folder, which would take them over; of a link to a file, the link goes, not what
+/// it links to. A folder of that name stays, such as the library's own where the place is the
+/// library's folder.
 ///
 /// # Errors
 ///

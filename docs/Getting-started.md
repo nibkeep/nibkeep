@@ -81,14 +81,14 @@ Grace Brewster Hopper
 
 ## Keep a folder's history
 
-A folder inside the library can be a tree, which works much as a Git repository does. Put some files into a folder `recipes`, then:
+NibKeep can keep a folder by commits, much as Git keeps a repository. Put some files into a folder `recipes`, then:
 
 ```sh
 nib init recipes -m "Start the recipes"
 cd recipes
 ```
 
-It asks before it makes the folder a tree. Change a file, see what you changed, and commit it:
+It asks before it adds the folder to your library. Change a file, see what you changed, and commit it:
 
 ```console
 $ nib status
@@ -139,6 +139,12 @@ Then, on the other:
 $ nib sync
 Looking for your other devices…
 Synced with nib on laptop: sent 1 change, received nothing.
+```
+
+A folder that you keep by commits is written where you ask for it, with its history:
+
+```sh
+nib clone recipes
 ```
 
 `nib sync --at-login on` syncs a computer whenever you are logged in, so that you need neither command. It needs the library's key in the keystore, not a passphrase, and on macOS it works only while its Terminal is open so far. `nib device list` shows your devices, and `nib device revoke` shuts out a lost one.
