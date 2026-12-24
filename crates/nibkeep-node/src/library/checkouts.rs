@@ -373,7 +373,7 @@ impl Library {
 	}
 
 	/// The file of a space to view, as the entity it is now, its name, and its current
-	/// content: any file but a secret one, a tree's too.
+	/// content: any file but a secret one, a folder's too.
 	fn content_to_view(
 		&self,
 		space: SpaceId,
@@ -667,9 +667,9 @@ impl Library {
 		if !operations.is_empty() {
 			let _ = self.commit(space, operations, wall_millis, rng);
 		}
-		// The copies of trees' files are settled the same way (technical design: trees); a later
+		// The copies of folders' files are settled the same way (technical design: places by commits); a later
 		// settling ends what this one could not.
-		deleted.extend(self.settle_trees_in(space).unwrap_or_default());
+		deleted.extend(self.settle_places_in(space).unwrap_or_default());
 		Ok(deleted)
 	}
 
@@ -761,10 +761,10 @@ impl Library {
 		file: EntityId,
 	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
 		let found = self.content_to_view(space, file)?;
-		// A tree's own commands write the copies of its files (technical design: trees).
+		// A folder's own commands write the copies of its files (technical design: places by commits).
 		let state = self.space(space)?.stored.log().state();
 		if !state.current(found.0, &IN_TREE)?.is_empty() {
-			return Err(NodeError::TreeFile(
+			return Err(NodeError::FolderFile(
 				found.1.unwrap_or_else(|| found.0.to_string()),
 			));
 		}

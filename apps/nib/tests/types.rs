@@ -378,11 +378,11 @@ fn trees_become_folders_once_the_person_says_so() {
 		made["id"].as_str().expect("an ID").to_owned()
 	};
 	// As NibKeep 0.4.0 recorded them.
-	let tree = new(&mut test, &["std.tree", "name=Site"]);
-	let in_tree = format!("std.in-tree={tree}");
+	let folder = new(&mut test, &["std.tree", "name=Site"]);
+	let in_folder = format!("std.in-tree={folder}");
 	for (name, path) in [("start.md", "pages/start.md"), ("readme.md", "readme.md")] {
 		let (name, path) = (format!("name={name}"), format!("std.tree-path={path}"));
-		new(&mut test, &["std.file", &name, &in_tree, &path]);
+		new(&mut test, &["std.file", &name, &in_folder, &path]);
 	}
 	assert_eq!(
 		test.nib(&["migrate"]).expect("shows"),
@@ -403,7 +403,7 @@ nib migrate --trees --yes turns them into folders. Do it once every device that 
 "
 	);
 	let shown = json!({
-		"id": tree, "name": "Site", "files": 2, "folder": null, "deleted": false,
+		"id": folder, "name": "Site", "files": 2, "folder": null, "deleted": false,
 	});
 	assert_eq!(
 		test.json(&["migrate", "--trees"]),

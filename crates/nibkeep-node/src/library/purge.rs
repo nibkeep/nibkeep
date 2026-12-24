@@ -62,11 +62,11 @@ pub struct Purge {
 	pub thumbnails: Vec<EntityId>,
 	/// The checkouts on this device of that content, ordered by path.
 	pub checkouts: Vec<PurgedCheckout>,
-	/// The copies on this device of trees' files whose version holds that content, ordered by
-	/// path ([technical design: trees]).
+	/// The copies on this device of folders' files whose version holds that content, ordered by
+	/// path ([technical design: places by commits]).
 	///
-	/// [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
-	pub tree_copies: Vec<PurgedCheckout>,
+	/// [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
+	pub place_copies: Vec<PurgedCheckout>,
 	/// Where files with that content were found, on which device, ordered by device and
 	/// path: their originals, which a purge leaves where they are.
 	pub originals: Vec<(EntityId, String)>,
@@ -86,7 +86,7 @@ struct ContentsPurged {
 	thumbnails: BTreeSet<EntityId>,
 }
 
-/// A copy on this device of content that a purge takes away: a checkout's, or a tree's file's.
+/// A copy on this device of content that a purge takes away: a checkout's, or a folder's file's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PurgedCheckout {
 	/// Where its copy is.
@@ -183,8 +183,8 @@ impl Library {
 			deleted: false,
 		};
 		let checkouts = holding.into_iter().map(purged_copy).collect();
-		let tree_copies = self.tree_copies_holding(space, &contents, of_secrets)?;
-		let tree_copies = tree_copies.into_iter().map(purged_copy).collect();
+		let place_copies = self.place_copies_holding(space, &contents, of_secrets)?;
+		let place_copies = place_copies.into_iter().map(purged_copy).collect();
 		let purged = state.canonical(entity)?;
 		let (also, originals) = also_and_originals(state, (purged, &holders), &thumbnails)?;
 		let elsewhere = self.spaces_holding(space, &contents, of_secrets)?;
@@ -199,7 +199,7 @@ impl Library {
 			also,
 			thumbnails: thumbnails.into_iter().collect(),
 			checkouts,
-			tree_copies,
+			place_copies,
 			originals: originals.into_iter().collect(),
 			waiting: self.waiting_copies(space)?,
 		})
@@ -349,7 +349,7 @@ impl Library {
 			wall_millis,
 			rng,
 		)?;
-		for copy in purge.checkouts.iter_mut().chain(&mut purge.tree_copies) {
+		for copy in purge.checkouts.iter_mut().chain(&mut purge.place_copies) {
 			copy.deleted = deleted.contains(&copy.path);
 		}
 		Ok(purge)
@@ -388,7 +388,7 @@ impl Library {
 		if space == self.info.personal {
 			self.refresh_languages()?;
 		}
-		// The purge is done; a later settling ends what this one could not. Trees learn the
+		// The purge is done; a later settling ends what this one could not. Folders learn the
 		// content first, so that no copy of it anywhere in them is committed again.
 		let contents: BTreeSet<Hash> = contents.iter().copied().collect();
 		let _ = self.note_purged(space, (&contents, of_secrets));

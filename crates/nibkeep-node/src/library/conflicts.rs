@@ -134,7 +134,7 @@ impl Library {
 					if is_own(&field) {
 						continue;
 					}
-					if Library::is_tree_file_value(state, entity, &field)? {
+					if Library::is_file_value(state, entity, &field)? {
 						if !tree_files.contains(&entity) {
 							tree_files.push(entity);
 						}
@@ -171,7 +171,7 @@ impl Library {
 				Ok((conflicts, tree_files))
 			})
 			.and_then(|(mut conflicts, tree_files)| {
-				for (entity, field, statement) in self.tree_clashes(space, &tree_files)? {
+				for (entity, field, statement) in self.place_clashes(space, &tree_files)? {
 					conflicts.push(Conflict {
 						entity,
 						field,

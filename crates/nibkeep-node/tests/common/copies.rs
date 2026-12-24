@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 use nibkeep_base::EntityId;
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_node::{
-	Commit, Committed, Joining, Library, NewProtection, NodeError, PairingCode, Resolution,
-	TreeClash, TreePoint, TreeStages, TreeStatus, Unlocker, Updated, resolved_path,
+	Commit, Committed, FolderPoint, Joining, Library, NewProtection, NodeError, PairingCode,
+	PlaceClash, PlaceStages, PlaceStatus, Resolution, Unlocker, Updated, resolved_path,
 };
 use nibkeep_testkit::{TestRng, assert_empty};
 
@@ -21,18 +21,18 @@ pub(crate) const LAPTOP: usize = 0;
 pub(crate) const DESK: usize = 1;
 pub(crate) const THIRD: usize = 2;
 
-pub(crate) fn folder(name: &str) -> PathBuf {
+pub(crate) fn scratch(name: &str) -> PathBuf {
 	let made = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
 	resolved_path(&made).expect("resolves")
 }
 
 pub(crate) fn new_folder(name: &str) -> PathBuf {
-	let made = folder(name);
+	let made = scratch(name);
 	fs::remove_dir(&made).expect("removes");
 	made
 }
 
-/// Devices with copies of one tree: the laptop, which started it, and those that joined the
+/// Devices with copies of one folder: the laptop, which started it, and those that joined the
 /// library and cloned it.
 pub(crate) struct Devices {
 	pub(crate) name: String,
@@ -40,7 +40,7 @@ pub(crate) struct Devices {
 	pub(crate) libraries: Vec<Library>,
 	pub(crate) directories: Vec<PathBuf>,
 	pub(crate) roots: Vec<PathBuf>,
-	pub(crate) tree: EntityId,
+	pub(crate) folder: EntityId,
 	pub(crate) at: u64,
 	pub(crate) rng: TestRng,
 }
@@ -64,22 +64,22 @@ impl Devices {
 				.set_up_secrets(&secrets_protection(), now() + 500, &mut rng)
 				.expect("sets up the secrets");
 		}
-		let root = folder(&format!("{name}, on laptop"));
+		let root = scratch(&format!("{name}, on laptop"));
 		for (path, content) in files {
 			write_at(&root, path, content);
 		}
 		let personal = laptop.personal_space();
-		let tree = laptop
-			.start_tree(personal, &root, Some("Start"), now() + 1_000, &mut rng)
+		let folder = laptop
+			.start_place(personal, &root, Some("Start"), now() + 1_000, &mut rng)
 			.expect("starts")
-			.tree;
+			.folder;
 		let mut devices = Self {
 			name,
 			secrets,
 			libraries: vec![laptop],
 			directories: vec![directory],
 			roots: vec![root],
-			tree,
+			folder,
 			at: now() + 80_000,
 			rng,
 		};
@@ -89,7 +89,7 @@ impl Devices {
 		devices
 	}
 
-	/// A device that joins the library and clones the tree.
+	/// A device that joins the library and clones the folder.
 	pub(crate) fn join(&mut self, device: &str) -> usize {
 		let directory = new_folder(&format!("{}, {device}", self.name));
 		let code = PairingCode::generate(&mut self.rng);
@@ -110,11 +110,11 @@ impl Devices {
 		let at = self.tick();
 		let personal = library.personal_space();
 		library
-			.write_tree(
+			.write_folder(
 				personal,
-				self.tree,
+				self.folder,
 				&root,
-				TreePoint::Now,
+				FolderPoint::Now,
 				at,
 				&mut self.rng,
 			)
@@ -172,7 +172,7 @@ impl Devices {
 	/// The folder's first commit.
 	pub(crate) fn first_commit(&self) -> EntityId {
 		let library = &self.libraries[LAPTOP];
-		let log = library.tree_log(library.personal_space(), self.tree, None);
+		let log = library.folder_log(library.personal_space(), self.folder, None);
 		let log = log.expect("reads");
 		log.last()
 			.and_then(|entry| entry.revision)
@@ -180,10 +180,10 @@ impl Devices {
 	}
 
 	/// Writes what was at a path at a point of the folder's history into a device's copy.
-	pub(crate) fn restore(&self, device: usize, path: &str, at: TreePoint) {
+	pub(crate) fn restore(&self, device: usize, path: &str, at: FolderPoint) {
 		let library = &self.libraries[device];
 		library
-			.restore_in_tree(library.personal_space(), self.tree, path, at)
+			.restore_in_folder(library.personal_space(), self.folder, path, at)
 			.expect("restores");
 	}
 
@@ -221,7 +221,7 @@ impl Devices {
 		let at = self.tick();
 		let library = &mut self.libraries[device];
 		let personal = library.personal_space();
-		library.commit_tree(personal, self.tree, commit, at, &mut self.rng)
+		library.commit_place(personal, self.folder, commit, at, &mut self.rng)
 	}
 
 	/// Commits what a device's copy holds, while a program of its own, as `nibsync`, takes in
@@ -255,13 +255,13 @@ impl Devices {
 		committed
 	}
 
-	/// The file at a path of the tree, as a device has it.
+	/// The file at a path of the folder, as a device has it.
 	pub(crate) fn entity(&self, device: usize, path: &str) -> EntityId {
 		let library = &self.libraries[device];
-		let entries = library.tree_entries(library.personal_space(), self.tree);
+		let entries = library.folder_entries(library.personal_space(), self.folder);
 		(entries.expect("lists").into_iter())
 			.find(|entry| entry.path == path)
-			.expect("it is in the tree")
+			.expect("it is in the space")
 			.entity
 	}
 
@@ -299,14 +299,14 @@ impl Devices {
 	pub(crate) fn update(&self, device: usize) -> Updated {
 		let library = &self.libraries[device];
 		library
-			.update_tree(library.personal_space(), self.tree)
+			.update_place(library.personal_space(), self.folder)
 			.expect("updates")
 	}
 
-	pub(crate) fn status(&self, device: usize) -> TreeStatus {
+	pub(crate) fn status(&self, device: usize) -> PlaceStatus {
 		let library = &self.libraries[device];
 		library
-			.tree_status(library.personal_space(), self.tree)
+			.place_status(library.personal_space(), self.folder)
 			.expect("status")
 	}
 
@@ -319,7 +319,7 @@ impl Devices {
 	}
 
 	/// The paths of a device's conflicts, each with what clashes, and whether it is settled.
-	/// The conflicts of the library as a whole, as a device lists them: each tree's file's
+	/// The conflicts of the library as a whole, as a device lists them: each folder's file's
 	/// name, with the field that clashes.
 	pub(crate) fn listed(&self, device: usize) -> Vec<(String, String)> {
 		let library = &self.libraries[device];
@@ -339,7 +339,7 @@ impl Devices {
 			.collect()
 	}
 
-	pub(crate) fn conflicts(&self, device: usize) -> Vec<(String, Vec<TreeClash>, bool)> {
+	pub(crate) fn conflicts(&self, device: usize) -> Vec<(String, Vec<PlaceClash>, bool)> {
 		self.status(device)
 			.conflicts
 			.into_iter()
@@ -355,23 +355,23 @@ impl Devices {
 	) -> Result<Vec<String>, NodeError> {
 		let library = &self.libraries[device];
 		library
-			.resolve_in_tree(library.personal_space(), self.tree, path, how)
+			.resolve_in_folder(library.personal_space(), self.folder, path, how)
 			.map(|resolved| resolved.settled)
 	}
 
-	pub(crate) fn stages(&self, device: usize, path: &str) -> TreeStages {
+	pub(crate) fn stages(&self, device: usize, path: &str) -> PlaceStages {
 		let library = &self.libraries[device];
 		library
-			.tree_stages(library.personal_space(), self.tree, path)
+			.place_stages(library.personal_space(), self.folder, path)
 			.expect("reads")
 			.expect("a conflict")
 	}
 
-	/// The paths of the tree, as a device has it.
+	/// The paths of the folder, as a device has it.
 	pub(crate) fn tree_paths(&self, device: usize) -> Vec<String> {
 		let library = &self.libraries[device];
 		library
-			.tree_entries(library.personal_space(), self.tree)
+			.folder_entries(library.personal_space(), self.folder)
 			.expect("lists")
 			.into_iter()
 			.map(|entry| entry.path)

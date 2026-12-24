@@ -79,7 +79,7 @@ struct Files {
 	/// size and the newest moment of the files that hold it.
 	current: BTreeMap<Hash, (Moment, u64)>,
 	/// The current contents kept whatever the size: those of files pinned to this device,
-	/// of trees with a root on it, and opened on it lately.
+	/// of folders with a root on it, and opened on it lately.
 	always: BTreeSet<Hash>,
 	/// The current contents that only files kept in place hold, whose originals stand for
 	/// them: no device keeps them sealed, but an everyday device those it keeps whatever the

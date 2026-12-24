@@ -1,8 +1,8 @@
 //! Renaming a file, a link or a folder to a place that must be free, in one step of the
 //! system's, so that what another program puts there after NibKeep looked is never replaced
-//! ([technical design: trees]).
+//! ([technical design: places by commits]).
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
 use std::fs;
 use std::io;

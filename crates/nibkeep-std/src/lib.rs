@@ -1022,7 +1022,7 @@ fn build() -> [TypeDef; 34] {
 		.chain(file_types())
 		.chain(accounts())
 		.chain(others)
-		.chain(trees_and_plugins())
+		.chain(folders_and_plugins())
 		.map(|definition| labelled(&definition))
 		.collect();
 	types.try_into().expect("as many types as declared")
@@ -1200,7 +1200,7 @@ fn imported_type() -> TypeDef {
 }
 
 /// The types of trees, then of plugins.
-fn trees_and_plugins() -> impl Iterator<Item = TypeDef> {
+fn folders_and_plugins() -> impl Iterator<Item = TypeDef> {
 	tree_types().into_iter().chain(plugin_types())
 }
 

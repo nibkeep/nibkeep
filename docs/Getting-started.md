@@ -81,14 +81,14 @@ Grace Brewster Hopper
 
 ## Keep a folder's history
 
-A folder inside the library can be a tree, which works much as a Git repository does. Put some files into a folder `recipes`, then:
+NibKeep can keep a folder by commits, much as Git keeps a repository. Put some files into a folder `recipes`, then:
 
 ```sh
 nib init recipes -m "Start the recipes"
 cd recipes
 ```
 
-It asks before it makes the folder a tree. Change a file, see what you changed, and commit it:
+It asks before it adds the folder to your library. Change a file, see what you changed, and commit it:
 
 ```console
 $ nib status

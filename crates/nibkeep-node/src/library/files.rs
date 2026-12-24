@@ -505,8 +505,8 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let holders = open.stored.find(&CONTENT, &Value::content(*content))?;
-		// A file in a folder kept by commits, or of a tree, is the file at its path, whatever its
-		// content (technical design: files and folders), never the file of content found
+		// A file in a place, or of a folder kept by commits, is the file at its path, whatever
+		// its content (technical design: files and folders), never the file of content found
 		// elsewhere.
 		let mut kept = None;
 		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
@@ -605,7 +605,7 @@ impl Library {
 	}
 
 	/// Where the file at `path` is, as the file system resolves it, and where it was found,
-	/// as `from` says, or where it is, if it is no other's file, as a checkout or a tree's.
+	/// as `from` says, or where it is, if it is no other's file, as a checkout or a folder's.
 	fn found_where(
 		&self,
 		space: SpaceId,
@@ -847,8 +847,8 @@ impl Library {
 	}
 
 	/// Refuses a file to add that is another's: a checkout's copy, which is the file it is a
-	/// copy of, whose edits checking in records; or a file in a tree's folder, whose commits
-	/// record it (technical design: trees). `resolved` is its path as the file system resolves it,
+	/// copy of, whose edits checking in records; or a file in a place, whose commits
+	/// record it (technical design: places by commits). `resolved` is its path as the file system resolves it,
 	/// and `text` that path as text.
 	fn check_not_others(
 		&self,
@@ -859,8 +859,8 @@ impl Library {
 		if self.is_checkout(space, text)? {
 			return Err(NodeError::CheckedOut(path.to_owned()));
 		}
-		if self.in_any_tree(resolved)? {
-			return Err(NodeError::InTree(path.to_owned()));
+		if self.in_any_place(resolved)? {
+			return Err(NodeError::InFolder(path.to_owned()));
 		}
 		Ok(())
 	}

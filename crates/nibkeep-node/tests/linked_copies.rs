@@ -43,7 +43,7 @@ impl Thumbnailer for Decoders {
 	}
 }
 
-fn folder(name: &str) -> PathBuf {
+fn scratch(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, files"))
 }
 
@@ -140,8 +140,8 @@ fn setup(test: &str, rng: &mut TestRng) -> Library {
 fn a_resized_copy_is_linked_to_its_original_whichever_comes_first_and_never_merged() {
 	let mut rng = TestRng::new("resized copy");
 	let mut library = setup("resized copy", &mut rng);
-	let phone = folder("resized copy, phone");
-	let takeout = folder("resized copy, takeout");
+	let phone = scratch("resized copy, phone");
+	let takeout = scratch("resized copy, takeout");
 
 	// The original first, then Google's copy, taken the same second, written in UTC.
 	let first = add(
@@ -192,8 +192,8 @@ fn a_resized_copy_is_linked_to_its_original_whichever_comes_first_and_never_merg
 fn photos_of_one_folder_another_second_or_another_scene_are_not_copies() {
 	let mut rng = TestRng::new("not copies");
 	let mut library = setup("not copies", &mut rng);
-	let phone = folder("not copies, phone");
-	let elsewhere = folder("not copies, elsewhere");
+	let phone = scratch("not copies, phone");
+	let elsewhere = scratch("not copies, elsewhere");
 	let one = add(
 		&mut library,
 		&write(&phone, "IMG_1.JPG", &original(1, "2019:12:24 18:30:00")),
@@ -235,8 +235,8 @@ fn an_edit_is_linked_as_an_edit_and_never_as_a_copy() {
 	let mut rng = TestRng::new("edit");
 	let mut library = setup("edit", &mut rng);
 	let space = library.personal_space();
-	let phone = folder("edit, phone");
-	let edited = folder("edit, edited");
+	let phone = scratch("edit, phone");
+	let edited = scratch("edit, edited");
 	let original = add(
 		&mut library,
 		&write(&phone, "IMG_1.JPG", &original(1, "2019:12:24 18:30:00")),
@@ -276,9 +276,9 @@ fn a_link_that_a_person_removed_stays_removed() {
 	let mut rng = TestRng::new("removed link");
 	let mut library = setup("removed link", &mut rng);
 	let space = library.personal_space();
-	let phone = folder("removed link, phone");
-	let takeout = folder("removed link, takeout");
-	let drive = folder("removed link, drive");
+	let phone = scratch("removed link, phone");
+	let takeout = scratch("removed link, takeout");
+	let drive = scratch("removed link, drive");
 	let large = add(
 		&mut library,
 		&write(&phone, "IMG_1.JPG", &original(1, "2019:12:24 18:30:00")),
@@ -326,8 +326,8 @@ fn a_picture_without_a_picture_hash_is_linked_to_nothing() {
 	let mut rng = TestRng::new("no hash");
 	let (_, mut library) = library("no hash", &mut rng);
 	library.make_thumbnails_with(Arc::new(NoHash));
-	let phone = folder("no hash, phone");
-	let takeout = folder("no hash, takeout");
+	let phone = scratch("no hash, phone");
+	let takeout = scratch("no hash, takeout");
 	let large = add(
 		&mut library,
 		&write(&phone, "IMG_1.JPG", &original(1, "2019:12:24 18:30:00")),

@@ -175,8 +175,8 @@ impl Library {
 	///
 	/// Returns an error if the spaces are one, this library lacks either, this replica is an
 	/// AI agent's or revoked there, the entity is not in `from`, was moved already, or what
-	/// would move holds one of the library's own records, a definition or a tree, or is in a
-	/// tree; with [`MoveSecrets::Bring`], [`NodeError::MoveNeedsSecrets`] if any of it may
+	/// would move holds one of the library's own records, a definition or a folder, or is in a
+	/// folder; with [`MoveSecrets::Bring`], [`NodeError::MoveNeedsSecrets`] if any of it may
 	/// hold secret values while the secrets of `from` are locked, or those of `to`, the
 	/// personal space, are; [`NodeError::NotSecretThere`] if a field of its secret values is
 	/// secret in `from` and would be plain in `to`, whose admins alone make it secret; the
@@ -881,8 +881,9 @@ impl Library {
 	/// The entity, as merges make it canonical, and the folders, lists, memberships and
 	/// members that it holds, and the files attached to it and to nothing else that stays,
 	/// through every level, each once, but those deleted or moved already, the entity first.
-	/// What names an entity merged into a folder or a list is in it too. A tree, or what is in one, moves only whole, which waits until trees are
-	/// shared, so it is refused; and a membership moves only with its list.
+	/// What names an entity merged into a folder or a list is in it too. A folder kept by
+	/// commits, or what is in one, moves only whole, which waits until such folders are shared,
+	/// so it is refused; and a membership moves only with its list.
 	fn held_with(&self, from: SpaceId, entity: EntityId) -> Result<Vec<EntityId>, NodeError> {
 		let open = self.space(from)?;
 		let state = open.stored.log().state();
@@ -924,7 +925,7 @@ impl Library {
 				|| !naming(&IN_TREE, each)?.is_empty()
 				|| kept.is_one(each)?
 			{
-				return Err(NodeError::TreeStays(each.to_string()));
+				return Err(NodeError::FolderStays(each.to_string()));
 			}
 			held.push(each);
 			waiting.extend(naming(&IN_FOLDER, each)?);

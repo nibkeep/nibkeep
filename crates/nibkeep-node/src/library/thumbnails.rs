@@ -140,7 +140,7 @@ pub struct ThumbnailOf {
 /// many of those have a thumbnail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThumbnailCounts {
-	/// The files whose current content is an image or a video, but those of trees.
+	/// The files whose current content is an image or a video, but those of folders.
 	pub pictures: usize,
 	/// How many of them have a thumbnail.
 	pub with: usize,
@@ -171,7 +171,7 @@ impl Library {
 
 	/// Makes the thumbnails of these contents of files of a space, those that lack one, as
 	/// the device that adds a file does: each that is the current content of a file that is
-	/// not a tree's, of a media type that the thumbnailer reads, that this device holds, in
+	/// not a folder's, of a media type that the thumbnailer reads, that this device holds, in
 	/// the store or where it was found, unchanged, and no larger than [`MOST_PICTURE_BYTES`].
 	/// Pictures are read here and made into thumbnails on the computer's other cores, and
 	/// each thumbnail is recorded as it comes: sealed as a blob, in a change of its own. A
@@ -264,7 +264,7 @@ impl Library {
 	/// Records thumbnails that the program made itself, each of a content of a space, as a
 	/// phone's app does, which reads the files it adds with the phone's own decoders: each
 	/// of a content that lacks one and is the current content of a picture or a video that
-	/// is not a tree's, recorded as made with `made_with`, such as `android 1`. The others
+	/// is not a folder's, recorded as made with `made_with`, such as `android 1`. The others
 	/// are left out. Nothing is recorded by an AI agent's replica, or where files' content
 	/// is secret.
 	///

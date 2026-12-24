@@ -68,7 +68,7 @@ fn decoders() -> Arc<dyn Thumbnailer> {
 }
 
 /// A folder of files to add, apart from the library's.
-fn folder(name: &str) -> PathBuf {
+fn scratch(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, files"))
 }
 
@@ -152,7 +152,7 @@ fn a_picture_added_gets_a_thumbnail_that_every_replica_keeps() {
 	let (_, mut laptop) = library(test, &mut rng);
 	laptop.make_thumbnails_with(decoders());
 	let space = laptop.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let sea = picture(2000, 1500, [220, 30, 30], ImageFormat::Png);
 	let (file, content) = add(&mut laptop, &files, ("sea.png", &sea), now(), &mut rng);
 	let making = laptop
@@ -220,7 +220,7 @@ fn formats_the_thumbnailer_does_not_read_get_none() {
 	let (_, mut library) = library(test, &mut rng);
 	library.make_thumbnails_with(decoders());
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	// The start of a HEIC photo, as an iPhone writes it, which the iPhone reads.
 	let mut heic = vec![0, 0, 0, 24];
 	heic.extend_from_slice(b"ftypheic\0\0\0\0mif1heic");
@@ -264,7 +264,7 @@ fn thumbnails_that_the_program_made_itself_are_recorded() {
 	let mut rng = TestRng::new(test);
 	let (_, mut library) = library(test, &mut rng);
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let mut heic = vec![0, 0, 0, 24];
 	heic.extend_from_slice(b"ftypheic\0\0\0\0mif1heic");
 	heic.resize(4096, 7);
@@ -334,7 +334,7 @@ fn a_picture_that_cannot_be_read_gets_none_and_the_others_do() {
 	let (_, mut library) = library(test, &mut rng);
 	library.make_thumbnails_with(decoders());
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let whole = picture(800, 600, [220, 30, 30], ImageFormat::Png);
 	let (_, cut) = add(
 		&mut library,
@@ -391,12 +391,12 @@ fn a_picture_that_cannot_be_read_gets_none_and_the_others_do() {
 }
 
 #[test]
-fn neither_secret_files_nor_trees_files_get_one_nor_without_a_thumbnailer() {
+fn neither_secret_files_nor_those_kept_by_commits_get_one_nor_without_a_thumbnailer() {
 	let test = "thumbnail never";
 	let mut rng = TestRng::new(test);
 	let (_, mut library) = library(test, &mut rng);
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let scan = picture(800, 600, [220, 30, 30], ImageFormat::Png);
 	// Without a thumbnailer.
 	let (_, content) = add(&mut library, &files, ("scan.png", &scan), now(), &mut rng);
@@ -439,16 +439,16 @@ fn neither_secret_files_nor_trees_files_get_one_nor_without_a_thumbnailer() {
 		ThumbnailsMade::default()
 	);
 
-	// A tree's picture.
+	// A folder's picture.
 	let root =
-		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{test}, tree"));
+		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{test}, place"));
 	write(
 		&root,
 		"diagram.png",
 		&picture(640, 480, [9, 9, 220], ImageFormat::Png),
 	);
 	library
-		.start_tree(space, &root, Some("Start"), now() + 5_000, &mut rng)
+		.start_place(space, &root, Some("Start"), now() + 5_000, &mut rng)
 		.expect("starts");
 	assert_eq!(library.missing_thumbnails(space).expect("lists"), [content]);
 	assert_eq!(
@@ -467,7 +467,7 @@ fn a_purge_of_the_content_purges_its_thumbnail_on_every_replica() {
 	let (_, mut laptop) = library(test, &mut rng);
 	laptop.make_thumbnails_with(decoders());
 	let space = laptop.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let beach = picture(1200, 900, [220, 30, 30], ImageFormat::Jpeg);
 	let (file, content) = add(&mut laptop, &files, ("beach.jpg", &beach), now(), &mut rng);
 	laptop
@@ -521,7 +521,7 @@ fn a_move_takes_the_thumbnail_along() {
 	let household = library
 		.create_space("Household", now(), &mut rng)
 		.expect("makes the space");
-	let files = folder(test);
+	let files = scratch(test);
 	let garden = picture(1000, 800, [30, 220, 30], ImageFormat::Jpeg);
 	let (file, content) = add(
 		&mut library,
@@ -585,7 +585,7 @@ fn missing_thumbnails_are_made_newest_first() {
 	let mut rng = TestRng::new(test);
 	let (_, mut library) = library(test, &mut rng);
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let jpeg = |top| picture(800, 600, top, ImageFormat::Jpeg);
 	// Added before thumbnails were made: two photos, and a picture that says nothing of
 	// when it was taken, which counts from when it was added.
@@ -650,8 +650,8 @@ fn of_two_thumbnails_of_one_content_every_device_shows_the_same() {
 	let space = laptop.personal_space();
 	let mut desk = desk(&mut laptop, test, &mut rng);
 	sync(&mut desk, &mut laptop, now() + 100_000);
-	let files = folder(test);
-	let desk_files = folder(&format!("{test}, desk"));
+	let files = scratch(test);
+	let desk_files = scratch(&format!("{test}, desk"));
 	// Both add the same pictures before they sync, and each makes thumbnails: the desk a
 	// newer way for the first, the same way for the second, after the laptop.
 	let first = picture(900, 600, [200, 0, 0], ImageFormat::Png);
@@ -706,7 +706,7 @@ fn exports_leave_thumbnails_out() {
 	let (_, mut library) = library(test, &mut rng);
 	library.make_thumbnails_with(decoders());
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let (_, content) = add(
 		&mut library,
 		&files,
@@ -748,7 +748,7 @@ fn purging_a_thumbnails_link_alone_leaves_the_photo() {
 	let (_, mut library) = library(test, &mut rng);
 	library.make_thumbnails_with(decoders());
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	let (file, content) = add(
 		&mut library,
 		&files,
@@ -796,7 +796,7 @@ fn a_purge_keeps_the_picture_that_another_thumbnail_holds_too() {
 	let (_, mut library) = library(test, &mut rng);
 	library.make_thumbnails_with(decoders());
 	let space = library.personal_space();
-	let files = folder(test);
+	let files = scratch(test);
 	// One picture in two files that differ, whose thumbnails are one JPEG.
 	let pixels = |format| picture(900, 600, [200, 100, 0], format);
 	let (first, first_content) = add(
@@ -854,14 +854,14 @@ fn a_thumbnail_that_a_file_staying_behind_shows_is_copied_by_a_move() {
 	let bytes = picture(900, 600, [0, 150, 0], ImageFormat::Png);
 	let (moving, content) = add(
 		&mut laptop,
-		&folder(test),
+		&scratch(test),
 		("field.png", &bytes),
 		now() + 200_000,
 		&mut rng,
 	);
 	let (staying, _) = add(
 		&mut desk,
-		&folder(&format!("{test}, desk")),
+		&scratch(&format!("{test}, desk")),
 		("field.png", &bytes),
 		now() + 200_000,
 		&mut rng,
@@ -929,7 +929,7 @@ fn a_secret_files_move_takes_no_thumbnail_of_its_content() {
 	let scan = picture(800, 600, [120, 0, 120], ImageFormat::Png);
 	let (_, content) = add(
 		&mut library,
-		&folder(test),
+		&scratch(test),
 		("scan.png", &scan),
 		now() + 2_000,
 		&mut rng,
@@ -995,7 +995,7 @@ fn searches_never_find_thumbnails() {
 	let space = library.personal_space();
 	let (_, content) = add(
 		&mut library,
-		&folder(test),
+		&scratch(test),
 		(
 			"sunset.png",
 			&picture(900, 600, [250, 120, 0], ImageFormat::Png),

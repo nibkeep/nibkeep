@@ -11,8 +11,8 @@ use nibkeep_base::{EntityId, StatementId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{Name, Value, fields};
 use nibkeep_node::{
-	Change, Commit, Edit, InTree, Library, MemberRole, NewProtection, NodeError, PairingCode,
-	TreeChange, TreeLogEntry, TreePoint, TreeStatus, Unlocker, resolved_path,
+	Change, Commit, Edit, FolderLogEntry, FolderPoint, InFolder, Library, MemberRole,
+	NewProtection, NodeError, PairingCode, PlaceChange, PlaceStatus, Unlocker, resolved_path,
 };
 use nibkeep_std::{
 	COMMITTED_IN, CONTENT, FILE, FOLDER, IN_TREE, PARENT_FOLDER, TREE, TREE_PATH,
@@ -29,7 +29,7 @@ use crate::common::{
 
 const PASSPHRASE: Unlocker<'static> = Unlocker::Passphrase("correct horse");
 
-fn folder(name: &str) -> PathBuf {
+fn scratch(name: &str) -> PathBuf {
 	let made = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
 	resolved_path(&made).expect("resolves")
 }
@@ -48,16 +48,16 @@ fn write(root: &Path, path: &str, content: &str) {
 }
 
 fn paths(library: &Library, tree: EntityId) -> Vec<String> {
-	let entries = library.tree_entries(library.personal_space(), tree);
+	let entries = library.folder_entries(library.personal_space(), tree);
 	(entries.expect("reads").into_iter())
 		.map(|entry| entry.path)
 		.collect()
 }
 
-fn log(library: &Library, tree: EntityId) -> Vec<TreeLogEntry> {
-	let log = library.tree_log(library.personal_space(), tree, None);
+fn log(library: &Library, tree: EntityId) -> Vec<FolderLogEntry> {
+	let log = library.folder_log(library.personal_space(), tree, None);
 	(log.expect("reads").into_iter())
-		.map(|entry| TreeLogEntry {
+		.map(|entry| FolderLogEntry {
 			// Known only where the folder has a place.
 			in_copy: None,
 			..entry
@@ -65,13 +65,13 @@ fn log(library: &Library, tree: EntityId) -> Vec<TreeLogEntry> {
 		.collect()
 }
 
-fn status(library: &Library, tree: EntityId) -> TreeStatus {
+fn status(library: &Library, tree: EntityId) -> PlaceStatus {
 	library
-		.tree_status(library.personal_space(), tree)
+		.place_status(library.personal_space(), tree)
 		.expect("reads")
 }
 
-fn changes(changes: &[TreeChange]) -> Vec<(&str, Change)> {
+fn changes(changes: &[PlaceChange]) -> Vec<(&str, Change)> {
 	(changes.iter())
 		.map(|change| (change.path.as_str(), change.change.clone()))
 		.collect()
@@ -134,24 +134,24 @@ fn a_tree_turned_into_a_folder_holds_what_it_held_with_its_history() {
 	// what it holds now.
 	let states = |library: &Library| -> Vec<Vec<nibkeep_node::FileDiff>> {
 		(old.revisions.iter())
-			.map(|&revision| TreePoint::Revision(revision))
-			.chain([TreePoint::AsOf(now() + 2_500)])
+			.map(|&revision| FolderPoint::Revision(revision))
+			.chain([FolderPoint::AsOf(now() + 2_500)])
 			.map(|point| {
-				let between = Some((point, TreePoint::Now));
+				let between = Some((point, FolderPoint::Now));
 				library
-					.tree_diff(personal, old.tree, between)
+					.folder_diff(personal, old.tree, between)
 					.expect("reads")
 			})
 			.collect()
 	};
 	let blame = |library: &Library| {
 		library
-			.tree_blame(personal, old.tree, "readme.md")
+			.folder_blame(personal, old.tree, "readme.md")
 			.expect("reads")
 	};
 	let of_file = |library: &Library, path: &str| {
 		library
-			.tree_log(personal, old.tree, Some(path))
+			.folder_log(personal, old.tree, Some(path))
 			.expect("reads")
 	};
 	let before = (
@@ -224,7 +224,7 @@ fn nothing_is_recorded_in_a_tree_before_it_is_turned() {
 	let mut rng = TestRng::new("not turned");
 	let (_, mut library, mut old) = with_history("not turned", &mut rng);
 	let personal = library.personal_space();
-	let around = folder("not turned, folder");
+	let around = scratch("not turned, folder");
 	let root = around.join("site");
 	write(&root, "readme.md", "Mine\n");
 	old.root(&mut library, &root, &mut rng);
@@ -236,28 +236,28 @@ fn nothing_is_recorded_in_a_tree_before_it_is_turned() {
 	};
 	let top = nibkeep_files::top(personal);
 	for of in [old.tree, top] {
-		refused(library.tree_status(personal, of).map(drop));
+		refused(library.place_status(personal, of).map(drop));
 	}
 	let commit = Commit::new(Some("Mine"));
 	refused(
 		library
-			.commit_tree(personal, old.tree, &commit, now() + 9_000, &mut rng)
+			.commit_place(personal, old.tree, &commit, now() + 9_000, &mut rng)
 			.map(drop),
 	);
-	let elsewhere = folder("not turned, elsewhere");
-	let copy = library.write_tree(
+	let elsewhere = scratch("not turned, elsewhere");
+	let copy = library.write_folder(
 		personal,
 		old.tree,
 		&elsewhere,
-		TreePoint::Now,
+		FolderPoint::Now,
 		now() + 9_000,
 		&mut rng,
 	);
 	refused(copy.map(drop));
 	// Its folder is found, and starts no other.
-	refused(library.tree_at(personal, &root).map(drop));
-	refused(library.would_start_tree(personal, &root).map(drop));
-	refused(library.would_start_tree(personal, &around).map(drop));
+	refused(library.place_at(personal, &root).map(drop));
+	refused(library.would_start_place(personal, &root).map(drop));
+	refused(library.would_start_place(personal, &around).map(drop));
 	// Only a person's word turns it: not what moves other values by itself.
 	assert_eq!(
 		library
@@ -298,7 +298,7 @@ fn with_copy(
 		&FILES.map(|(path, text)| (path, Did::Wrote(text))),
 		rng,
 	);
-	let root = folder(&format!("{name}, folder"));
+	let root = scratch(&format!("{name}, folder"));
 	for (path, text) in FILES {
 		write(&root, path, text);
 	}
@@ -348,7 +348,7 @@ fn a_trees_folder_on_this_device_is_a_place_with_the_edits_it_had() {
 	assert_eq!(turned[0].folder.as_ref(), Some(&root));
 	assert!(!has_old_index(&directory));
 	let found = library
-		.tree_at(personal, &root)
+		.place_at(personal, &root)
 		.expect("reads")
 		.expect("a place");
 	assert_eq!((found.id, found.root.as_ref()), (old.tree, Some(&root)));
@@ -364,7 +364,7 @@ fn a_trees_folder_on_this_device_is_a_place_with_the_edits_it_had() {
 	assert_eq!(changes(&now_there.changes), expected);
 	let commit = Commit::new(Some("Mine"));
 	let committed = library
-		.commit_tree(personal, old.tree, &commit, now() + 20_000, &mut rng)
+		.commit_place(personal, old.tree, &commit, now() + 20_000, &mut rng)
 		.expect("commits");
 	assert_eq!(changes(&committed.changes), expected);
 	assert_eq!(status(&library, old.tree).changes, []);
@@ -404,16 +404,16 @@ fn folders_in_which_everything_was_deleted_do_not_come_back() {
 	assert_eq!(log(&library, old.tree), before);
 	let now_there = status(&library, old.tree);
 	assert_eq!((now_there.changes, now_there.behind), (vec![], vec![]));
-	library.update_tree(personal, old.tree).expect("pulls");
+	library.update_place(personal, old.tree).expect("pulls");
 	assert!(!root.join("old").exists());
 	// A file that is written there again is the one it was.
 	write(&root, "old/first.md", "First\n");
 	let commit = Commit::new(Some("Again"));
 	library
-		.commit_tree(personal, old.tree, &commit, now() + 20_000, &mut rng)
+		.commit_place(personal, old.tree, &commit, now() + 20_000, &mut rng)
 		.expect("commits");
 	assert_eq!(status(&library, old.tree).changes, []);
-	let there = library.tree_entries(personal, old.tree).expect("reads");
+	let there = library.folder_entries(personal, old.tree).expect("reads");
 	let again = there.iter().find(|entry| entry.path == "old/first.md");
 	assert_eq!(again.map(|entry| entry.entity), Some(first));
 	assert!(!there.iter().any(|entry| entry.path.starts_with("old/deep")));
@@ -459,7 +459,7 @@ fn a_trees_folder_is_a_place_also_where_its_index_was_lost() {
 	let personal = library.personal_space();
 	write(&root, "readme.md", "one\nMINE\n");
 	turn(&mut library, now() + 10_000, &mut rng);
-	let trees = library.trees(personal).expect("reads");
+	let trees = library.folders_with_commits(personal).expect("reads");
 	assert_eq!(trees[0].root.as_ref(), Some(&root));
 	// Nobody knows which version the copy was edited from, so nothing is written over it.
 	assert_eq!(
@@ -514,11 +514,11 @@ fn what_a_copy_had_in_conflict_stays_so() {
 	let conflicts = status(&library, old.tree).conflicts;
 	let paths: Vec<&str> = (conflicts.iter()).map(|one| one.path.as_str()).collect();
 	assert_eq!(paths, ["readme.md"]);
-	assert_eq!(conflicts[0].clashes, [nibkeep_node::TreeClash::Content]);
+	assert_eq!(conflicts[0].clashes, [nibkeep_node::PlaceClash::Content]);
 	let commit = Commit::new(Some("Too soon"));
-	let refused = library.commit_tree(personal, old.tree, &commit, now() + 20_000, &mut rng);
+	let refused = library.commit_place(personal, old.tree, &commit, now() + 20_000, &mut rng);
 	assert!(
-		matches!(refused, Err(NodeError::TreeUnsettled(_))),
+		matches!(refused, Err(NodeError::PlaceUnsettled(_))),
 		"{refused:?}"
 	);
 }
@@ -543,17 +543,17 @@ fn a_secret_file_of_a_tree_stays_secret_and_one_that_was_made_there() {
 	old.commit(&mut library, "Move", &did, &mut rng);
 	turn(&mut library, now() + 10_000, &mut rng);
 	let file = old.files["deploy/server.key"];
-	let secret = library.tree_secrets(personal, old.tree).expect("reads");
+	let secret = library.folder_secrets(personal, old.tree).expect("reads");
 	assert_eq!(secret.secret, ["deploy/server.key"]);
 	// A clone writes it, as it was made in the tree, and asks nobody.
-	let root = folder("secrets of a tree, clone");
+	let root = scratch("secrets of a tree, clone");
 	fs::remove_dir(&root).expect("removes");
 	let written = library
-		.write_tree(
+		.write_folder(
 			personal,
 			old.tree,
 			&root,
-			TreePoint::Now,
+			FolderPoint::Now,
 			now() + 20_000,
 			&mut rng,
 		)
@@ -562,9 +562,11 @@ fn a_secret_file_of_a_tree_stays_secret_and_one_that_was_made_there() {
 	let copy = fs::read_to_string(root.join("deploy/server.key")).expect("reads");
 	assert_eq!(copy, "s3ntinel");
 	assert_eq!(
-		library.secret_file_in_tree(personal, file).expect("reads"),
-		Some(InTree {
-			tree: old.tree,
+		library
+			.secret_file_in_folder(personal, file)
+			.expect("reads"),
+		Some(InFolder {
+			folder: old.tree,
 			path: Some("deploy/server.key".to_owned())
 		})
 	);
@@ -580,7 +582,7 @@ fn another_device_makes_its_place_once_the_tree_it_had_is_a_folder() {
 	let mut rng = TestRng::new("two devices");
 	let (_, mut laptop, mut old, on_laptop) = with_copy("two devices", None, &mut rng);
 	let personal = laptop.personal_space();
-	let desk_directory = folder("two devices, desk");
+	let desk_directory = scratch("two devices, desk");
 	fs::remove_dir(&desk_directory).expect("removes");
 	let code = PairingCode::generate(&mut rng);
 	let (paired, joined) = pair_with(&mut laptop, &desk_directory, &code, &code, &mut rng);
@@ -594,7 +596,7 @@ fn another_device_makes_its_place_once_the_tree_it_had_is_a_folder() {
 		second.expect("the desk synced");
 		at
 	};
-	let on_desk = folder("two devices, on desk");
+	let on_desk = scratch("two devices, on desk");
 	for (path, text) in FILES {
 		write(&on_desk, path, text);
 	}
@@ -630,10 +632,14 @@ fn another_device_makes_its_place_once_the_tree_it_had_is_a_folder() {
 		assert_eq!(library.earlier_trees(personal).expect("reads"), []);
 		let late = old.files["pages/late.md"];
 		assert_eq!(said(library, late, &TREE_PATH), []);
-		let trees = library.trees(personal).expect("reads");
+		let trees = library.folders_with_commits(personal).expect("reads");
 		assert_eq!(trees.len(), 1);
 	}
-	let root = |library: &Library| library.trees(personal).expect("reads")[0].root.clone();
+	let root = |library: &Library| {
+		library.folders_with_commits(personal).expect("reads")[0]
+			.root
+			.clone()
+	};
 	assert_eq!(root(&laptop).as_ref(), Some(&on_laptop));
 	assert_eq!(root(&desk).as_ref(), Some(&on_desk));
 	let on_desk_now = status(&desk, old.tree);
@@ -663,7 +669,7 @@ fn a_deleted_tree_is_a_deleted_folder() {
 	let earlier = library.earlier_trees(personal).expect("reads");
 	assert!(earlier[0].deleted);
 	turn(&mut library, now() + 10_000, &mut rng);
-	assert_eq!(library.trees(personal).expect("reads"), []);
+	assert_eq!(library.folders_with_commits(personal).expect("reads"), []);
 	assert!(
 		library
 			.deleted(personal)
@@ -704,7 +710,7 @@ fn only_a_person_who_may_edit_the_space_turns_its_trees() {
 		"{refused:?}"
 	);
 	// Nor does an AI agent, whose replica writes no notes.
-	let directory = folder("who may turn trees, agent");
+	let directory = scratch("who may turn trees, agent");
 	fs::remove_dir(&directory).expect("removes");
 	let code = PairingCode::generate(&mut rng);
 	let names = ("laptop", "Claude");
@@ -724,7 +730,7 @@ fn only_a_person_who_may_edit_the_space_turns_its_trees() {
 	sync_rounds(&mut ada, &mut ben, at + 1_000, 1);
 	assert_eq!((earlier(&ada), earlier(&ben)), (0, 0));
 	for library in [&ada, &ben] {
-		let entries = library.tree_entries(shared, tree).expect("reads");
+		let entries = library.folder_entries(shared, tree).expect("reads");
 		let held: Vec<_> = (entries.iter())
 			.map(|entry| (entry.path.as_str(), entry.entity))
 			.collect();

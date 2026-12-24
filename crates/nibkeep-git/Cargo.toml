@@ -1,6 +1,6 @@
 [package]
 name = "nibkeep-git"
-description = "The person's own Git, run for the repositories in NibKeep's trees, which the engine knows nothing of"
+description = "The person's own Git, run for the repositories in the folders that NibKeep keeps, which the engine knows nothing of"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

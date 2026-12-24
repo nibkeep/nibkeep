@@ -18,7 +18,7 @@ use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use super::entities::{display_name, knows};
-use super::trees::LogChanges;
+use super::places::LogChanges;
 use super::{Author, Library, Space, json, policies};
 use crate::NodeError;
 use crate::rename::rename_new;

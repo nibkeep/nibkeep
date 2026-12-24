@@ -62,7 +62,7 @@ impl World {
 	}
 
 	/// Moves something to a path in its tree, as a commit to it did.
-	fn move_in_tree(&mut self, on: &mut Device, entity: EntityId, path: &str) {
+	fn move_in_folder(&mut self, on: &mut Device, entity: EntityId, path: &str) {
 		self.put(on, entity, TREE_PATH, Value::Text(path.to_owned()));
 	}
 
@@ -346,7 +346,7 @@ fn what_a_device_put_in_a_tree_later_goes_where_the_folder_is_now() {
 	world.record_at(&mut desktop, 5000, vec![]);
 	world.tree_file(&mut desktop, tree, "blog/second.md");
 	world.tree_file(&mut desktop, tree, "drafts/third.md");
-	world.move_in_tree(&mut desktop, first, "drafts/first.md");
+	world.move_in_folder(&mut desktop, first, "drafts/first.md");
 	sync(&mut laptop, &mut desktop);
 	let shown = [
 		"Site/",
@@ -370,9 +370,9 @@ fn the_path_given_last_counts() {
 	let tree = world.tree(&mut laptop, "Site");
 	let file = world.tree_file(&mut laptop, tree, "page.md");
 	sync(&mut laptop, &mut desktop);
-	world.move_in_tree(&mut laptop, file, "one/page.md");
+	world.move_in_folder(&mut laptop, file, "one/page.md");
 	world.record_at(&mut desktop, 5000, vec![]);
-	world.move_in_tree(&mut desktop, file, "two/other.md");
+	world.move_in_folder(&mut desktop, file, "two/other.md");
 	sync(&mut laptop, &mut desktop);
 	let shown = ["two/", "two/other.md"];
 	assert_eq!(listed(&world.contents(&laptop, tree)), shown);
@@ -393,7 +393,7 @@ fn a_deletion_in_a_tree_takes_what_it_saw_before_and_after() {
 		world.delete(&mut laptop, file);
 	}
 	world.edit(&mut desktop, kept, "edited meanwhile");
-	world.move_in_tree(&mut desktop, moved, "new/moved.md");
+	world.move_in_folder(&mut desktop, moved, "new/moved.md");
 	sync(&mut laptop, &mut desktop);
 	let shown = ["new/", "new/moved.md", "old/", "old/kept.md"];
 	let before = world.contents(&laptop, tree);

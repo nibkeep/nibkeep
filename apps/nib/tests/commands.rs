@@ -86,7 +86,7 @@ fn the_overview_lists_every_command_once_by_what_it_works_on() {
 	visible.sort();
 	assert_eq!(shown, visible, "{help}");
 	// By what they work on, under headings.
-	for heading in ["Library:", "Entities:", "Trees:", "Safekeeping:"] {
+	for heading in ["Library:", "Entities:", "Folders:", "Safekeeping:"] {
 		assert!(
 			help.lines().any(|line| line == heading),
 			"{heading}: {help}"
@@ -124,9 +124,9 @@ fn the_overview_is_what_nib_help_prints() {
 	assert!(!help.contains("\nCommands:\n"), "{help}");
 }
 
-/// What only trees have went into the commands that do the like: nib tree is gone.
+/// What only folders have went into the commands that do the like: nib folder is gone.
 #[test]
-fn trees_have_no_commands_of_their_own() {
+fn folders_have_no_commands_of_their_own() {
 	assert_eq!(
 		parsed(&["tree", "secrets"]).expect_err("gone"),
 		ErrorKind::InvalidSubcommand

@@ -2242,7 +2242,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		"also": also,
 		"thumbnails": thumbnails,
 		"checkouts": copies(&purge.checkouts),
-		"tree_copies": copies(&purge.tree_copies),
+		"place_copies": copies(&purge.place_copies),
 		"originals": originals,
 		"waiting": waiting_copies_json(&purge.waiting),
 		"purged": done,
@@ -2482,7 +2482,7 @@ fn waiting_copies(
 
 /// Prints what a purge takes away, or would: how many values of the field, of them how many
 /// secret, from how many changes, and how many stored copies of the content they hold; then
-/// the thumbnails made of that content, this device's checkouts of it and copies of trees'
+/// the thumbnails made of that content, this device's checkouts of it and copies of folders'
 /// files that hold it, deleted unless edited, and the originals that stay where they are.
 pub(crate) fn purge(
 	purge: &Purge,
@@ -2547,8 +2547,8 @@ pub(crate) fn purge(
 		)?;
 	}
 	let checkouts = purge.checkouts.iter().map(|copy| ("checkout", copy));
-	let tree_copies = purge.tree_copies.iter().map(|copy| ("in tree ", copy));
-	for (kind, copy) in checkouts.chain(tree_copies) {
+	let place_copies = purge.place_copies.iter().map(|copy| ("in place", copy));
+	for (kind, copy) in checkouts.chain(place_copies) {
 		let what = match (copy.edited, done, copy.deleted) {
 			(true, _, _) => format!("edited, {kept}"),
 			(false, false, _) => "would be deleted".to_owned(),
@@ -6898,7 +6898,7 @@ fn paths_json(paths: &[std::path::PathBuf]) -> serde_json::Value {
 		.collect()
 }
 
-/// Says which copies of checkouts and of trees' files a sync deleted, as it brought purges
+/// Says which copies of checkouts and of folders' files a sync deleted, as it brought purges
 /// of their content.
 fn deleted_text(deleted: &[std::path::PathBuf], output: &mut dyn Write) -> Result<(), CliError> {
 	for path in deleted {
@@ -8019,7 +8019,7 @@ fn copies_text(copies: &Copies, output: &mut dyn Write) -> Result<(), CliError> 
 	Ok(())
 }
 
-/// What `nib migrate` found left in an older shape, or moved, with `moved`, and how many trees
+/// What `nib migrate` found left in an older shape, or moved, with `moved`, and how many folders
 /// wait for the person's word.
 pub(crate) fn migrations(
 	migrated: &[nibkeep_node::Migrated],

@@ -58,6 +58,7 @@ pub(crate) mod members;
 pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
+pub(crate) mod places;
 pub(crate) mod planner;
 pub(crate) mod policies;
 pub(crate) mod protection;
@@ -75,7 +76,6 @@ pub(crate) mod spaces;
 pub(crate) mod sync;
 pub(crate) mod taking;
 pub(crate) mod thumbnails;
-pub(crate) mod trees;
 pub(crate) mod verify;
 pub(crate) mod waiting;
 
@@ -1178,7 +1178,7 @@ impl Library {
 
 	/// Runs `run` as a batch of changes to a space, as [`Library::batch`] does, but saves
 	/// none of them if `run` fails: for what must be all or nothing, such as a move of files
-	/// in a tree, whose copies are moved already.
+	/// in a folder, whose copies are moved already.
 	pub(crate) fn batch_whole<T>(
 		&mut self,
 		space: SpaceId,

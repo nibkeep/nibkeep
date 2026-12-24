@@ -63,6 +63,13 @@ pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
+pub use library::places::{
+	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
+	DIFF_CONTEXT, EarlierTree, FileDiff, FolderEntry, FolderEntryKind, FolderLogEntry, FolderPoint,
+	FolderSecrets, GitRepository, InFolder, MadeSecret, PlaceChange, PlaceClash, PlaceConflict,
+	PlaceStage, PlaceStages, PlaceStarted, PlaceStatus, RecordedRepository, Resolution, Resolved,
+	Reverted, StageHolds, StartPreview, ToClone, Updated, Written, is_safe_path, path_in_place,
+};
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
 	Policy, PolicyCheck, PolicyCount, PolicyEdit, Rule, STORAGE_POLICY, STORAGE_RULE,
@@ -80,13 +87,6 @@ pub use library::sync::{AskedFor, Joining, Replica, Sponsor, Syncing};
 pub use library::taking::{Here, KnownSpace, NewDevice, SpaceHolder, SpaceRequest, Taking};
 pub use library::thumbnails::{
 	MOST_PICTURE_BYTES, Thumbnail, ThumbnailCounts, ThumbnailOf, Thumbnailer, ThumbnailsMade,
-};
-pub use library::trees::{
-	BlameLine, Change, CloneFolder, Commit, Committed, CopiesRemoved, CutShort, DIFF_CONTEXT,
-	EarlierTree, FileDiff, GitRepository, InTree, MadeSecret, RecordedRepository, Resolution,
-	Resolved, Reverted, StageHolds, StartPreview, ToClone, Tree, TreeChange, TreeClash,
-	TreeConflict, TreeEntry, TreeEntryKind, TreeLogEntry, TreePoint, TreeSecrets, TreeStage,
-	TreeStages, TreeStarted, TreeStatus, Updated, Written, is_safe_tree_path, tree_path_at,
 };
 pub use library::verify::{Problem, Report, SpaceReport};
 pub use library::waiting::{

@@ -3,7 +3,7 @@
 //!
 //! A device drops a space as the person asks there. A drop that would leave the space below
 //! its policies, or on no other device of the person's that remains, is refused, and says
-//! what is missing; so is one while a tree's copy, or an edited checkout, of the space is on
+//! what is missing; so is one while a folder's copy, or an edited checkout, of the space is on
 //! the device. Otherwise the space's folder takes a mark, `dropping`, and the drop waits:
 //! for the device's own changes there to be on other disks, for as many disks as the
 //! space's Critical policy asks for to hold all of the space's changes, for the copies
@@ -100,8 +100,8 @@ pub enum DropWait {
 /// Why a drop of a space is refused now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropRefusal {
-	/// A tree of the space has its folder on this device, which the person deals with first.
-	Tree(PathBuf),
+	/// A folder of the space has a place on this device, which the person deals with first.
+	Place(PathBuf),
 	/// A checkout of the space was edited since it was written, which the person deals with
 	/// first.
 	EditedCheckout(PathBuf),
@@ -150,8 +150,8 @@ impl std::fmt::Display for DropRefusals {
 			}
 			first = false;
 			match refusal {
-				DropRefusal::Tree(path) => {
-					write!(f, "a tree's folder is here, at {}", path.display())?;
+				DropRefusal::Place(path) => {
+					write!(f, "a copy of a folder of it is here, at {}", path.display())?;
 				}
 				DropRefusal::EditedCheckout(path) => {
 					write!(f, "a checkout was edited, at {}", path.display())?;
@@ -406,7 +406,7 @@ impl Library {
 	}
 
 	/// Why a drop of a space would be refused now, as [`DropRefusal`] says; a space that
-	/// the person left, `left`, is refused only for its trees and edited checkouts.
+	/// the person left, `left`, is refused only for its folders and edited checkouts.
 	fn drop_refusals(
 		&self,
 		space: SpaceId,
@@ -414,9 +414,9 @@ impl Library {
 		wall_millis: u64,
 	) -> Result<Vec<DropRefusal>, NodeError> {
 		let mut refused = Vec::new();
-		for tree in self.trees(space)? {
-			if let Some(root) = tree.root {
-				refused.push(DropRefusal::Tree(root));
+		for folder in self.folders_with_commits(space)? {
+			if let Some(root) = folder.root {
+				refused.push(DropRefusal::Place(root));
 			}
 		}
 		for checkout in self.checkouts(space)? {

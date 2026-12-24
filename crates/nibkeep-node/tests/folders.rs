@@ -1,13 +1,13 @@
 //! Folders kept by commits, on devices that commit apart: each is a thing of its own, so an
 //! empty one is kept, renaming one is a single change whatever is in it, and a pull moves the
-//! copy with all that is in it ([technical design: trees]).
+//! copy with all that is in it ([technical design: places by commits]).
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
 use crate::common::{contents_with_length, placed, values};
 use nibkeep_model::Value;
-use nibkeep_node::{Behind, Change, MoveHistory, MoveSecrets, TreeChange, TreePoint};
+use nibkeep_node::{Behind, Change, FolderPoint, MoveHistory, MoveSecrets, PlaceChange};
 use nibkeep_std::PARENT_FOLDER;
 use nibkeep_testkit::assert_empty;
 
@@ -18,14 +18,14 @@ const DOCS: [(&str, &[u8]); 4] = [
 	("notes.md", b"notes\n"),
 ];
 
-fn change(path: &str, change: Change) -> TreeChange {
-	TreeChange {
+fn change(path: &str, change: Change) -> PlaceChange {
+	PlaceChange {
 		path: path.to_owned(),
 		change,
 	}
 }
 
-fn moved(from: &str, to: &str) -> TreeChange {
+fn moved(from: &str, to: &str) -> PlaceChange {
 	let from = from.to_owned();
 	change(to, Change::Moved { from })
 }
@@ -416,7 +416,7 @@ fn a_pull_cut_short_among_folders_leaves_nothing_that_looks_changed_here() {
 	for (written, copy) in [DESK, THIRD, 3].into_iter().enumerate() {
 		let library = &devices.libraries[copy];
 		library
-			.update_tree_cut_after(library.personal_space(), devices.tree, written)
+			.update_place_cut_after(library.personal_space(), devices.folder, written)
 			.expect("pulls in part");
 		devices.reopen(copy);
 		assert_empty!(devices.status(copy).changes);
@@ -489,7 +489,7 @@ fn a_folder_with_a_secret_file_moves_only_once_agreed() {
 	assert_empty!(devices.status(DESK).changes);
 	let library = &devices.libraries[DESK];
 	let updated = library
-		.update_tree_agreeing(library.personal_space(), devices.tree)
+		.update_place_agreeing(library.personal_space(), devices.folder)
 		.expect("pulls");
 	assert_eq!(updated.moved, [pair("deploy/", "public/")]);
 	assert_eq!(devices.read(DESK, "public/.env"), "TOKEN=1\n");
@@ -506,7 +506,7 @@ fn the_log_and_the_diff_tell_of_a_folder_once() {
 	let library = &devices.libraries[LAPTOP];
 	let personal = library.personal_space();
 	let log = library
-		.tree_log(personal, devices.tree, None)
+		.folder_log(personal, devices.folder, None)
 		.expect("reads");
 	let expected = [change("empty/", Change::New), moved("docs/", "papers/")];
 	assert_eq!(log[0].changes, expected);
@@ -515,14 +515,14 @@ fn the_log_and_the_diff_tell_of_a_folder_once() {
 		.revision_diff(personal, revision, false)
 		.expect("diffs")
 		.expect("a revision");
-	let told: Vec<TreeChange> = diffs
+	let told: Vec<PlaceChange> = diffs
 		.into_iter()
 		.map(|diff| change(&diff.path, diff.change))
 		.collect();
 	assert_eq!(told, expected);
 	// The log of a file follows it through the folder's move.
 	let of_file = library
-		.tree_log(personal, devices.tree, Some("papers/a.md"))
+		.folder_log(personal, devices.folder, Some("papers/a.md"))
 		.expect("reads");
 	assert_eq!(of_file.len(), 2);
 }
@@ -536,7 +536,7 @@ fn reverting_a_folder_s_move_puts_it_back_with_what_is_in_it_now() {
 	devices.edit(LAPTOP, "papers/a.md", b"a, edited\n");
 	let library = &devices.libraries[LAPTOP];
 	let reverted = library
-		.revert_in_tree(library.personal_space(), devices.tree, revision)
+		.revert_in_folder(library.personal_space(), devices.folder, revision)
 		.expect("reverts");
 	assert_eq!(reverted.moved, [pair("papers/", "docs/")]);
 	assert_empty!(reverted.conflicts);
@@ -557,7 +557,7 @@ fn removing_and_restoring_files_takes_away_and_makes_their_folders() {
 	let library = &devices.libraries[LAPTOP];
 	let personal = library.personal_space();
 	library
-		.remove_in_tree(personal, devices.tree, &["docs/old".to_owned()], false)
+		.remove_in_folder(personal, devices.folder, &["docs/old".to_owned()], false)
 		.expect("removes");
 	assert!(!devices.holds(LAPTOP, "docs/old"));
 	assert_eq!(
@@ -566,7 +566,7 @@ fn removing_and_restoring_files_takes_away_and_makes_their_folders() {
 	);
 	devices.commit(LAPTOP);
 	devices.assert_clean(LAPTOP);
-	devices.restore(LAPTOP, "docs/old", TreePoint::Revision(before));
+	devices.restore(LAPTOP, "docs/old", FolderPoint::Revision(before));
 	assert_eq!(devices.read(LAPTOP, "docs/old/c.md"), "c\n");
 	devices.commit(LAPTOP);
 	devices.assert_clean(LAPTOP);
@@ -631,7 +631,7 @@ fn what_moved_to_another_space_is_no_longer_in_its_folder() {
 		.expect("makes a space");
 	let paths = |devices: &Devices, folder| -> Vec<String> {
 		let library = &devices.libraries[LAPTOP];
-		let entries = library.tree_entries(personal, folder).expect("reads");
+		let entries = library.folder_entries(personal, folder).expect("reads");
 		entries.into_iter().map(|entry| entry.path).collect()
 	};
 	assert_eq!(paths(&devices, folder), ["hut.txt"]);

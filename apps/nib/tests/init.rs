@@ -202,7 +202,7 @@ fn outside_a_library_commands_say_so() {
 	let mut test = Test::with_keystore("outside a library");
 	assert_eq!(
 		test.nib(&["status"]).expect_err("in none").to_string(),
-		"this folder is not in a library; if it is a tree's folder that lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
+		"this folder is not in a library; if a library keeps it, and it lost its .nib file, run nib init FOLDER in your library's folder; otherwise make a library with nib init, or give one with --library or NIBKEEP_LIBRARY"
 	);
 	// --library names the library's folder, wherever the current folder is, relative to it
 	// or not.
