@@ -12,6 +12,7 @@ mod error;
 mod info;
 mod library;
 mod link;
+mod locks;
 mod mailboxes;
 mod network;
 mod place;

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId};
 
+use crate::locks::take_alone;
 use crate::recovery_file::{RECOVERY_FILE, RecoveryFile};
 use crate::{NodeError, place};
 
@@ -852,12 +853,8 @@ impl<'a> Updating<'a> {
 		let lock = files
 			.open_lock(LOCK)
 			.map_err(NodeError::file(&files.shown(LOCK)))?;
-		match lock.try_lock() {
-			Ok(()) => {}
-			Err(fs::TryLockError::WouldBlock) => return Ok(None),
-			Err(fs::TryLockError::Error(error)) => {
-				return Err(NodeError::file(&files.shown(LOCK))(error));
-			}
+		if !take_alone(&lock).map_err(NodeError::file(&files.shown(LOCK)))? {
+			return Ok(None);
 		}
 		let unclean = files.exists(IN_USE);
 		if !unclean {

@@ -22,6 +22,7 @@ use serde_json::{Value as Json, json};
 pub mod app;
 
 use crate::info::write_file;
+use crate::locks::take_alone;
 use crate::{Background, BackgroundOptions, Closed, Library, NodeError};
 
 /// The list of libraries that the service syncs from login, and the copy that serves them.
@@ -40,10 +41,6 @@ pub use crate::engines::ENGINE_VERSION;
 
 /// What the service names itself in a replica's records, and the name of its program.
 pub const SERVICE_PROGRAM: &str = "nibsync";
-
-/// How long a look at whether the service runs may hold its lock, which the service then
-/// waits out.
-const LOOKING: Duration = Duration::from_millis(50);
 
 /// How long a copy of `nibsync` may take to tell its version.
 const VERSION_WAIT: Duration = Duration::from_secs(5);
@@ -844,7 +841,8 @@ pub fn serve_at_login<R: CryptoRng + Send + 'static>(
 	loop {
 		let running = open_lock(&path)?;
 		loop {
-			if take_alone(&running, &path)? {
+			// Another program may hold it for a moment only to see whether the service runs.
+			if take_alone(&running).map_err(NodeError::file(&path))? {
 				break;
 			}
 			if !names(&AtLogin::read(settings)?, &options.program) {
@@ -1156,21 +1154,6 @@ fn try_alone(file: &File, path: &Path) -> Result<bool, NodeError> {
 		Ok(()) => Ok(true),
 		Err(TryLockError::WouldBlock) => Ok(false),
 		Err(TryLockError::Error(error)) => Err(NodeError::file(path)(error)),
-	}
-}
-
-/// Takes the lock on a file alone, trying for a while, as another program may hold it for
-/// a moment only to see whether the service runs: whether it did.
-fn take_alone(file: &File, path: &Path) -> Result<bool, NodeError> {
-	let tried = Instant::now();
-	loop {
-		if try_alone(file, path)? {
-			return Ok(true);
-		}
-		if tried.elapsed() >= LOOKING {
-			return Ok(false);
-		}
-		std::thread::sleep(Duration::from_millis(5));
 	}
 }
 

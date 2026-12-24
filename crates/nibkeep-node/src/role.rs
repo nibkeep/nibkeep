@@ -27,6 +27,7 @@ use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::repair::Repair;
+use crate::locks::take_alone;
 use crate::mailboxes::{MailboxNotices, MailboxSyncedWith, sync_mailboxes_in};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
@@ -48,10 +49,6 @@ const RECORDS_CONTEXT: &str = "nibkeep 2026-10 sync records";
 
 /// How long a step of the holder waits for a connection, between looking at the rest.
 const STEP: Duration = Duration::from_millis(250);
-
-/// How long a program that takes the sync role tries, as another may hold its lock for a
-/// moment only to see whether a program holds the role.
-const LOOKING: Duration = Duration::from_millis(50);
 
 /// How long a program waits to open the library, for a program that has it to itself.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
@@ -172,16 +169,9 @@ impl Role {
 	fn take_at(directory: &Path) -> Result<Option<Self>, NodeError> {
 		let path = directory.join(ROLE);
 		let file = open_lock(&path)?;
-		let tried = Instant::now();
-		loop {
-			if try_alone(&file, &path)? {
-				return Ok(Some(Self { _lock: file }));
-			}
-			if tried.elapsed() >= LOOKING {
-				return Ok(None);
-			}
-			std::thread::sleep(Duration::from_millis(5));
-		}
+		// Another may hold it for a moment only to see whether a program holds the role.
+		let taken = take_alone(&file).map_err(NodeError::file(&path))?;
+		Ok(taken.then_some(Self { _lock: file }))
 	}
 
 	/// Whether a program holds the sync role of the replica in `directory`: its lock, taken
