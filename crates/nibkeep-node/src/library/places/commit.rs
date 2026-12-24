@@ -24,7 +24,7 @@ use nibkeep_std::{
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
 use super::index::{Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
-use super::layout::{Layout, is_within, renamed};
+use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
 use super::repositories::{Plan, Scope};
 use super::state::{FolderState, split};
@@ -188,7 +188,7 @@ impl Library {
 			(&state, &compared.layout),
 			rng,
 		)?;
-		let whole = compared.known && commit.paths.is_empty();
+		let whole = compared.known && commit.takes_all();
 		if emptied(&compared, &repositories) && !commit.force {
 			return Err(NodeError::PlaceEmptied(root.to_path_buf()));
 		}
@@ -207,8 +207,7 @@ impl Library {
 		let (chosen, left) = with_secrets(chosen, (&state, commit), unlocked)?;
 		// The index holds the whole copy once nothing of it was left unknown: a commit of
 		// some paths leaves the rest as it found them.
-		let whole =
-			whole || (commit.paths.is_empty() && commit.force && compared.skipped.is_empty());
+		let whole = whole || (commit.takes_all() && commit.force && compared.skipped.is_empty());
 		// What each change records, sealed into the store first.
 		let files = self.seal_copies(space, chosen, &purged, (wall_millis, rng))?;
 		let taking = Takes {
@@ -742,7 +741,7 @@ impl Library {
 		let scope = Scope {
 			root,
 			apart: &apart,
-			paths: &commit.paths,
+			commit,
 			state,
 			layout,
 		};
@@ -1267,24 +1266,22 @@ fn settling(
 }
 
 /// What a commit takes of what changed: everything, or what is at or under the paths it gives,
-/// a move counting if either of its ends is; and the `new` folders that hold what it takes. It
-/// refuses paths with a conflict that waits for the person, and those to which a pull would
-/// bring something; and unless it is forced, copies edited from a version this replica does
-/// not know.
+/// a move counting if either of its ends is; the folders it takes alone; the `new` folders that
+/// hold what it takes; and the deleted folders that its deletions empty, for
+/// [`whole_deletions`] to choose from. It refuses paths with a conflict that waits for the
+/// person, and those to which a pull would bring something; and unless it is forced, copies
+/// edited from a version this replica does not know.
 fn chosen(
 	(pending, folders): (Vec<Pending>, Vec<PendingFolder>),
 	(commit, repositories): (&Commit<'_>, &Plan),
 	new: &BTreeSet<String>,
 ) -> Result<(Vec<Pending>, Vec<PendingFolder>), NodeError> {
-	let under = |path: &str| {
-		commit.paths.is_empty()
-			|| commit.paths.iter().any(|given| {
-				let given = given.trim_end_matches('/');
-				path == given || is_within(path, given)
-			})
-	};
 	let takes = |path: &str, change: &Change| {
-		under(path) || matches!(change, Change::Moved { from } if under(from.trim_end_matches('/')))
+		commit.takes(path)
+			|| matches!(change, Change::Moved { from } if commit.takes(from.trim_end_matches('/')))
+	};
+	let takes_folder = |folder: &PendingFolder| {
+		takes(&folder.path, &folder.change) || commit.takes_alone(&folder.path)
 	};
 	let chosen: Vec<Pending> = pending
 		.into_iter()
@@ -1303,7 +1300,7 @@ fn chosen(
 		.chain(
 			(folders.iter())
 				.filter(|folder| folder.change != Change::Deleted)
-				.filter(|folder| takes(&folder.path, &folder.change))
+				.filter(|folder| takes_folder(folder))
 				.map(|folder| folder.path.as_str()),
 		);
 	for path in going_in {
@@ -1313,8 +1310,26 @@ fn chosen(
 		}
 	}
 	let needed = |path: &str| new.contains(path) && on_the_way.contains(path);
+	// The deleted folders that lose something to the commit, or that it takes alone, with those
+	// in them; one that waits for a pull waits by itself.
+	let going: Vec<&str> = (chosen.iter())
+		.filter(|pending| pending.change == Change::Deleted)
+		.map(|pending| pending.path.as_str())
+		.collect();
+	let emptied: Vec<&str> = (folders.iter())
+		.filter(|folder| folder.change == Change::Deleted)
+		.map(|folder| folder.path.as_str())
+		.filter(|folder| {
+			commit.takes_alone(folder) || going.iter().any(|path| is_within(path, folder))
+		})
+		.collect();
+	let goes = |folder: &PendingFolder| {
+		folder.change == Change::Deleted
+			&& !folder.stale
+			&& (emptied.iter()).any(|outer| is_at_or_within(&folder.path, outer))
+	};
 	let folders: Vec<PendingFolder> = (folders.iter())
-		.filter(|folder| takes(&folder.path, &folder.change) || needed(&folder.path))
+		.filter(|folder| takes_folder(folder) || needed(&folder.path) || goes(folder))
 		.cloned()
 		.collect();
 	let paths_where = |refused: fn(&Pending) -> bool| -> Vec<String> {

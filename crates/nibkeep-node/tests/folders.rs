@@ -4,10 +4,14 @@
 //!
 //! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
+use std::fs;
+
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
 use crate::common::{contents_with_length, placed, values};
 use nibkeep_model::Value;
-use nibkeep_node::{Behind, Change, FolderPoint, MoveHistory, MoveSecrets, PlaceChange};
+use nibkeep_node::{
+	Behind, Change, Commit, FolderPoint, MoveHistory, MoveSecrets, PlaceChange, Written,
+};
 use nibkeep_std::PARENT_FOLDER;
 use nibkeep_testkit::assert_empty;
 
@@ -116,6 +120,109 @@ fn renaming_a_folder_is_one_change_whatever_is_in_it() {
 		devices.update(LAPTOP).written,
 		["papers/a.md", "papers/new.md"]
 	);
+	devices.assert_clean(LAPTOP);
+}
+
+#[test]
+fn a_folder_is_committed_alone_and_what_is_in_it_waits() {
+	let mut devices = Devices::new("alone", 2, &DOCS);
+	devices.make(LAPTOP, "drafts");
+	devices.commit(LAPTOP);
+	devices.sync_all();
+	devices.update(DESK);
+	devices.rename(LAPTOP, "docs", "papers");
+	devices.rename(LAPTOP, "papers/old", "papers/older");
+	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	devices.write(LAPTOP, "papers/new.md", b"new\n");
+	devices.remove(LAPTOP, "drafts");
+	devices.make(LAPTOP, "empty");
+	let alone = |folder: &str| Commit::new(None).with_folders_alone(vec![folder.to_owned()]);
+	let committed = devices.try_commit(LAPTOP, &alone("papers/"));
+	assert_eq!(
+		committed.expect("commits").changes,
+		[moved("docs/", "papers/")]
+	);
+	assert_eq!(
+		devices.status(LAPTOP).changes,
+		[
+			change("drafts/", Change::Deleted),
+			change("empty/", Change::New),
+			change("papers/a.md", Change::Edited),
+			change("papers/new.md", Change::New),
+			moved("papers/old/", "papers/older/"),
+		]
+	);
+	// Beside paths, and of a new and of a deleted folder.
+	for (folder, expected) in [
+		("drafts", change("drafts/", Change::Deleted)),
+		("empty", change("empty/", Change::New)),
+	] {
+		let committed = devices.try_commit(LAPTOP, &alone(folder));
+		assert_eq!(committed.expect("commits").changes, [expected]);
+	}
+	let beside = alone("papers/older").with_paths(vec!["papers/new.md".to_owned()]);
+	let committed = devices.try_commit(LAPTOP, &beside).expect("commits");
+	assert_eq!(
+		committed.changes,
+		[
+			change("papers/new.md", Change::New),
+			moved("papers/old/", "papers/older/"),
+		]
+	);
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(devices.read(DESK, "papers/a.md"), "a\n");
+	assert_eq!(devices.read(DESK, "papers/older/c.md"), "c\n");
+	devices.commit(LAPTOP);
+	devices.assert_clean(LAPTOP);
+}
+
+#[test]
+fn what_is_in_a_renamed_folder_is_committed_and_the_new_name_waits() {
+	let mut devices = Devices::new("name waits", 2, &DOCS);
+	devices.rename(LAPTOP, "docs", "papers");
+	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	devices.write(LAPTOP, "papers/new.md", b"new\n");
+	devices.remove(LAPTOP, "papers/old");
+	let within = ["papers/a.md", "papers/new.md", "papers/old/c.md"].map(str::to_owned);
+	devices
+		.try_commit(LAPTOP, &Commit::new(None).with_paths(within.to_vec()))
+		.expect("commits");
+	assert_eq!(devices.status(LAPTOP).changes, [moved("docs/", "papers/")]);
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(
+		devices.tree_paths(DESK),
+		["docs/a.md", "docs/b.md", "docs/new.md", "notes.md"]
+	);
+	assert_eq!(devices.read(DESK, "docs/a.md"), "a, edited\n");
+	assert!(devices.is_file(DESK, "docs/new.md"));
+	assert!(!devices.holds(DESK, "docs/old"));
+}
+
+#[test]
+fn a_deleted_folder_goes_with_the_last_file_committed_of_it() {
+	let mut devices = Devices::new("last file", 1, &DOCS);
+	devices.make(LAPTOP, "docs/empty");
+	devices.commit(LAPTOP);
+	devices.remove(LAPTOP, "docs");
+	let mut deletes = |path: &str| {
+		let commit = Commit::new(None).with_paths(vec![path.to_owned()]);
+		devices.try_commit(LAPTOP, &commit).expect("commits");
+		devices.status(LAPTOP).changes
+	};
+	assert_eq!(
+		deletes("docs/a.md"),
+		[
+			change("docs/b.md", Change::Deleted),
+			change("docs/old/c.md", Change::Deleted)
+		]
+	);
+	assert_eq!(
+		deletes("docs/old/c.md"),
+		[change("docs/b.md", Change::Deleted)]
+	);
+	assert_empty!(deletes("docs/b.md"));
 	devices.assert_clean(LAPTOP);
 }
 
@@ -574,6 +681,118 @@ fn removing_and_restoring_files_takes_away_and_makes_their_folders() {
 		devices.tree_paths(LAPTOP),
 		["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"]
 	);
+}
+
+/// What a restore of a path as the space has it did on the laptop.
+fn restored(devices: &Devices, path: &str) -> Written {
+	let library = &devices.libraries[LAPTOP];
+	library
+		.restore_in_folder(
+			library.personal_space(),
+			devices.folder,
+			path,
+			FolderPoint::Now,
+		)
+		.expect("restores")
+}
+
+#[test]
+fn restoring_a_folder_renamed_here_brings_it_back_with_what_is_in_it() {
+	let mut devices = Devices::new("restore renamed", 1, &DOCS);
+	devices.rename(LAPTOP, "docs", "papers");
+	devices.rename(LAPTOP, "papers/old", "papers/older");
+	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	devices.write(LAPTOP, "papers/new.md", b"new\n");
+	let back = restored(&devices, "docs");
+	assert_eq!(
+		back.moved,
+		[pair("papers/", "docs/"), pair("docs/older/", "docs/old/")]
+	);
+	// Its files are as the space has them, with the edits beside, and what is new stays.
+	assert_eq!(back.written, ["docs/a.md"]);
+	assert_eq!(devices.read(LAPTOP, "docs/a.md"), "a\n");
+	assert_eq!(devices.read(LAPTOP, "docs/a.md.orig"), "a, edited\n");
+	assert!(!devices.holds(LAPTOP, "papers"));
+	assert_eq!(
+		devices.status(LAPTOP).changes,
+		[change("docs/new.md", Change::New)]
+	);
+	devices.commit(LAPTOP);
+	devices.assert_clean(LAPTOP);
+}
+
+#[test]
+fn restoring_a_renamed_folder_by_its_name_here_leaves_it_there() {
+	let devices = Devices::new("restore by name here", 1, &DOCS);
+	devices.rename(LAPTOP, "docs", "papers");
+	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	let written = restored(&devices, "papers");
+	assert_eq!(written.written, ["papers/a.md"]);
+	assert_empty!(written.moved);
+	assert_eq!(devices.status(LAPTOP).changes, [moved("docs/", "papers/")]);
+	// The edits set aside go along with the folder, and stay out of commits.
+	devices.rename(LAPTOP, "papers", "articles");
+	assert_eq!(
+		devices.status(LAPTOP).changes,
+		[moved("docs/", "articles/")]
+	);
+	// The whole copy, as the space has it, has the folder back.
+	assert_eq!(restored(&devices, "").moved, [pair("articles/", "docs/")]);
+	assert_empty!(devices.status(LAPTOP).changes);
+	assert_eq!(devices.read(LAPTOP, "docs/a.md.orig"), "a, edited\n");
+}
+
+#[test]
+fn a_renamed_folder_stays_where_something_took_its_place() {
+	let devices = Devices::new("restore, taken", 1, &DOCS);
+	devices.rename(LAPTOP, "docs", "papers");
+	devices.write(LAPTOP, "docs", b"a file\n");
+	let written = restored(&devices, "docs");
+	assert_empty!(written.moved);
+	assert!(
+		written.skipped.iter().any(|(path, _)| path == "papers/"),
+		"{written:?}"
+	);
+	assert_eq!(devices.read(LAPTOP, "docs"), "a file\n");
+	assert_eq!(devices.read(LAPTOP, "papers/a.md"), "a\n");
+}
+
+#[test]
+fn a_status_lists_the_folders_that_are_empty_and_did_not_change() {
+	let mut devices = Devices::new("empty and clean", 1, &DOCS);
+	for folder in ["empty/inner", "left", "docs/none"] {
+		fs::create_dir_all(devices.roots[LAPTOP].join(folder)).expect("makes a folder");
+	}
+	devices.commit(LAPTOP);
+	devices.write(LAPTOP, "left/build.log", b"log\n");
+	devices.write(LAPTOP, ".nibignore", b"*.log\n");
+	fs::create_dir(devices.roots[LAPTOP].join("new")).expect("makes a folder");
+	let status = devices.status(LAPTOP);
+	assert_eq!(
+		status.clean,
+		[
+			"docs/a.md",
+			"docs/b.md",
+			"docs/none/",
+			"docs/old/c.md",
+			"empty/inner/",
+			"left/",
+			"notes.md"
+		]
+	);
+	assert_eq!(
+		status.changes,
+		[
+			change(".nibignore", Change::New),
+			change("new/", Change::New)
+		]
+	);
+	// One that moved is a change, and those in it went along.
+	devices.rename(LAPTOP, "empty", "hollow");
+	devices.rename(LAPTOP, "left", "right");
+	let clean = devices.status(LAPTOP).clean;
+	assert!(clean.contains(&"hollow/inner/".to_owned()), "{clean:?}");
+	assert!(!clean.contains(&"right/".to_owned()), "{clean:?}");
 }
 
 #[test]

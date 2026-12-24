@@ -55,6 +55,9 @@ pub struct Written {
 	/// wrote there, each path with where its edits are now, as Mercurial's revert keeps them:
 	/// `NAME.orig`, or the first free of `NAME.orig-2` and on.
 	pub aside: Vec<(String, String)>,
+	/// The folders that the person moved or renamed here and a restore moved back, each with
+	/// where it was and where it is now, with a `/` after each.
+	pub moved: Vec<(String, String)>,
 	/// Of a folder written as it is into a folder that held files: the paths where a copy held
 	/// the space's version already, which counts as written.
 	pub found: Vec<String>,
@@ -497,12 +500,38 @@ impl Library {
 		Ok(others)
 	}
 
+	/// Moves the folders that the person moved from `path` of a folder's copy, or from within it,
+	/// back to where the space has them, and returns where the copy's folders are then.
+	fn move_back(
+		&self,
+		(space, folder, path): (SpaceId, EntityId, &str),
+		place: Place<'_>,
+		(now, index): (&FolderState, &Index),
+		(mut layout, written): (Layout, &mut Written),
+	) -> Result<Layout, NodeError> {
+		let mut tried = BTreeSet::new();
+		while let Some((held, from, to)) = layout.moved_from(path, &tried) {
+			tried.insert(held);
+			match move_folder(place, (&from, &to)) {
+				Ok(true) => {
+					written.moved.push((format!("{from}/"), format!("{to}/")));
+					layout = self.layout_here(space, (folder, place.root), now, index)?;
+				}
+				Ok(false) => {}
+				Err(why) => written.skipped.push((format!("{from}/"), why)),
+			}
+		}
+		Ok(layout)
+	}
+
 	/// Writes into the copy of a folder on this device the file or link at `path`, or what is
 	/// in the folder at `path`, as it was at a point of the folder's history; as it is, a file
 	/// deleted from the space comes back too. It records nothing: committing it does, after
 	/// the person checked it. A copy with edits that are not committed, its executable bit
 	/// too, is moved beside its path first, and marked, so that no commit takes it in
-	/// ([`Written::aside`]).
+	/// ([`Written::aside`]). As the folder is, one that the person moved from `path` or from
+	/// within it goes back first, with what is in it ([`Written::moved`]); one asked for by its
+	/// path here stays there.
 	///
 	/// # Errors
 	///
@@ -522,15 +551,20 @@ impl Library {
 		let entries = index.entries(folder)?;
 		let now = self.folder_state(space, folder)?;
 		let then = self.folder_state_at(space, folder, at)?;
-		let layout = self.layout_here(space, (folder, &root), &now, &index)?;
-		let folders = layout.of_space(&now);
+		let mut layout = self.layout_here(space, (folder, &root), &now, &index)?;
 		let apart = self.apart();
 		let place = Place {
 			root: &root,
 			apart: &apart,
 		};
+		let mut written = Written::default();
+		if at == FolderPoint::Now {
+			let asked = (space, folder, path);
+			layout = self.move_back(asked, place, (&now, &index), (layout, &mut written))?;
+		}
+		let folders = layout.of_space(&now);
 		// What is asked for by its path here is looked for by the one it has in the space.
-		let asked = layout.space_path(&now, path);
+		let asked = layout.folder_in_space(&now, path);
 		let under = |candidate: &str| path.is_empty() || is_at_or_within(candidate, &asked);
 		let chosen = held_under(&then, &folders, under, at == FolderPoint::Now);
 		let sealed: Vec<String> = then
@@ -548,10 +582,7 @@ impl Library {
 		}
 		// Every copy is looked at before anything is written.
 		let mut plan = Vec::new();
-		let mut written = Written {
-			sealed,
-			..Written::default()
-		};
+		written.sealed = sealed;
 		for (candidate, version, secret) in chosen {
 			let Some(version) = version else {
 				let why = "its content was purged".to_owned();
@@ -597,7 +628,7 @@ impl Library {
 								.is_some_and(|held| entries.contains_key(&held))
 					};
 					let edited = (candidate.as_str(), found);
-					let at = (&index, folder, place);
+					let at = (&index, folder, place, &layout);
 					self.write_keeping_edits(space, at, (edited, &held), &content)?
 						.map(|beside| written.aside.push((candidate.clone(), beside)))
 				}
@@ -617,18 +648,18 @@ impl Library {
 	fn write_keeping_edits(
 		&self,
 		space: SpaceId,
-		(index, folder, place): (&Index, EntityId, Place<'_>),
+		(index, folder, place, layout): (&Index, EntityId, Place<'_>, &Layout),
 		((path, found), held): ((&str, &Found), Held<'_>),
 		content: &Content<'_>,
 	) -> Result<Result<String, String>, NodeError> {
-		let beside = match set_aside(index, (folder, place), (path, held), found)? {
+		let beside = match set_aside((index, layout), (folder, place), (path, held), found)? {
 			Ok(beside) => beside,
 			Err(why) => return Ok(Err(why)),
 		};
 		match self.write_new(space, place, path, content) {
 			Ok(_) => Ok(Ok(beside)),
 			Err(why) => {
-				bring_back(index, (folder, place), (path, &beside), found)?;
+				bring_back((index, layout), (folder, place), (path, &beside), found)?;
 				Ok(Err(why))
 			}
 		}
@@ -1104,25 +1135,9 @@ fn undo_folders(
 			on_disk(folders, is),
 			home_before(folders, before, now, &was),
 		);
-		let source = match located(place.root, &from, place.apart) {
-			Located::Here(source) => source,
-			Located::Absent => continue,
-			Located::Unknown(why) => {
-				reverted.skipped.push((format!("{from}/"), why));
-				continue;
-			}
-		};
-		if from == to {
-			continue;
-		}
-		let moved = if is_at_or_within(&to, &from) {
-			Err("the folder that it goes into is in it now".to_owned())
-		} else {
-			MovedCopy::moved(place.root, source, (&from, &to), place.apart)
-				.map_err(|error| error.to_string())
-		};
-		match moved {
-			Ok(_) => {
+		match move_folder(place, (&from, &to)) {
+			Ok(false) => {}
+			Ok(true) => {
 				let went = [(from.clone(), to.clone())];
 				for at in folders.values_mut() {
 					*at = renamed(at, &went);
@@ -1144,6 +1159,25 @@ fn undo_folders(
 			}
 		}
 	}
+}
+
+/// Moves the folder at the path `from` of the place to `to`, where nothing is: whether it was
+/// there to move, or why it stays.
+fn move_folder(place: Place<'_>, (from, to): (&str, &str)) -> Result<bool, String> {
+	let source = match located(place.root, from, place.apart) {
+		Located::Here(source) => source,
+		Located::Absent => return Ok(false),
+		Located::Unknown(why) => return Err(why),
+	};
+	if from == to {
+		return Ok(false);
+	}
+	if is_at_or_within(to, from) {
+		return Err("the folder that it goes into is in it now".to_owned());
+	}
+	MovedCopy::moved(place.root, source, (from, to), place.apart)
+		.map(|_| true)
+		.map_err(|error| error.to_string())
 }
 
 /// Makes the folders at `paths` on the disk that are not there, and lists those in which
@@ -1299,7 +1333,7 @@ pub(super) fn still_the_copy(found: &Found) -> bool {
 /// it in, whatever stops the restore; and only if it is still the copy read. Returns where it
 /// is now, or why it stays.
 fn set_aside(
-	index: &Index,
+	(index, layout): (&Index, &Layout),
 	(folder, place): (EntityId, Place<'_>),
 	(path, held): (&str, Held<'_>),
 	found: &Found,
@@ -1315,9 +1349,10 @@ fn set_aside(
 			"{path}.orig and the names after it are taken, so its edits stay"
 		)));
 	};
+	let mark = marked_at(layout, &beside);
 	index.mark(
 		folder,
-		&beside,
+		&mark,
 		"NibKeep wrote it, the edits a restore took from the copy",
 	)?;
 	let moved = if still_the_copy(found) {
@@ -1326,16 +1361,22 @@ fn set_aside(
 		Err("it changed meanwhile".to_owned())
 	};
 	if let Err(why) = moved {
-		index.unmark(folder, std::slice::from_ref(&beside))?;
+		index.unmark(folder, &[mark])?;
 		return Ok(Err(why));
 	}
 	Ok(Ok(beside))
 }
 
+/// The path by which the index marks what is at `at` on the disk: the held one, so that the
+/// mark goes along with a folder that the person moves.
+fn marked_at(layout: &Layout, at: &str) -> String {
+	layout.held_path(at).unwrap_or_else(|| at.to_owned())
+}
+
 /// Puts back at `path` the edits that [`set_aside`] moved to `beside`, where nothing came
 /// meanwhile, once writing the version there failed, and takes the mark away.
 fn bring_back(
-	index: &Index,
+	(index, layout): (&Index, &Layout),
 	(folder, place): (EntityId, Place<'_>),
 	(path, beside): (&str, &str),
 	found: &Found,
@@ -1344,7 +1385,7 @@ fn bring_back(
 		&& rename_new(&place.root.join(beside), &found.on_disk).is_ok()
 	{
 		sync_folder_of(&found.on_disk);
-		index.unmark(folder, &[beside.to_owned()])?;
+		index.unmark(folder, &[marked_at(layout, beside)])?;
 	}
 	Ok(())
 }

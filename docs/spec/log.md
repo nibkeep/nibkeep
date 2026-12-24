@@ -2,7 +2,7 @@
 
 - **Version:** 5
 
-Version 5 adds recipes, which travel beside changes and which the payload names (section 5), and wrapped keys for new text of a version (section 6), with what a replica does so that a purge of some versions of a file leaves the others readable (section 7). It changes neither the header nor which changes count. Engines of version 4 keep a change whose recipe they pass over, but could not read its content or pass the recipe on, so no replica syncs with them ([Sync](sync.md)).
+Version 5 adds recipes, which travel beside changes and which the header names (sections 1 and 5), and wrapped keys for new text of a version (section 6), with what a replica does so that a purge of some versions of a file leaves the others readable (section 7). The header of a change without a recipe keeps its form, and which changes count stays as it was. Engines of version 4 do not read a header that names a recipe, so no replica syncs with them ([Sync](sync.md)).
 
 Version 4 changes one rule of which changes count: an ordinary change that writes a secret in plain counts by its header, and only its payload adds nothing, where version 3 set the whole change aside (section 8, secret fields). It stores nothing new, so engines of version 3 read and write what version 4 stores. They still set such a change aside whole, so devices decide it alike only once all of them run version 4. A replica decides again the changes it set aside whenever the counting governing changes change, so one that version 3 set aside for this counts from then on.
 
@@ -20,7 +20,7 @@ A change is the CBOR array `[2, header, signature]`:
 | `header` | The array described below |
 | `signature` | The author's signature ([Cryptography](crypto.md#4-signatures)) of the canonical encoding of the header, with the context `nibkeep change`: in a change that governs the space, a signature of both halves of the author's key; in an ordinary change, an Ed25519 signature, of its Ed25519 half alone ([technical design](../Technical-design.md#41-hybrid-signatures)) |
 
-The header is the array `[space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges]`, followed by `restores` in a change that restores anything (section 7):
+The header is the array `[space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges]`, followed by `restores` in a change that restores anything (section 7), or by `recipe` in an ordinary change that has a recipe (section 5), never by both:
 
 | Item | Content |
 | --- | --- |
@@ -35,6 +35,7 @@ The header is the array `[space, epoch, author, parents, timestamp, kind, payloa
 | `sealed` | The secret statements the payload seals: an array of `[id, record key hash]`, sorted by ID, without duplicates, where `record key hash` is the hash of the statement's record key (section 5) |
 | `purges` | What the change purges: the array `[changes, statements, blobs]` of the IDs of changes, the IDs of secret statements and the sealed hashes of blobs, each sorted by its bytes, without duplicates |
 | `restores` | Only in a change that restores: what it restores of what purges destroyed, an array of the same form as `purges` whose three parts are not all empty. A header with an empty `restores` is not a change's |
+| `recipe` | Only in a change that has a recipe: a byte string, the first 16 bytes of the BLAKE3 digest of the sealed recipe's canonical encoding |
 
 **Change IDs.** A change's ID is the BLAKE3 hash of its canonical encoding, written as a hash ([Encoding](encoding.md)).
 
@@ -102,14 +103,13 @@ If two replicas move the same item at once, the key recorded last counts, so the
 
 The values of secret fields are encrypted twice ([6.9](../Design.md#69-secrets)): with their change's key, as part of its payload, and with a key of their own, the *record key*, which only the space's secrets key opens. A field is secret when a type of the space marks it so ([Data model](model.md#9-secret-fields)).
 
-**Payload.** The payload of a change holds the array `[operations, sealed, restated]`, followed by `recipe` in a change that records a version by a recipe (below):
+**Payload.** The payload of a change holds the array `[operations, sealed, restated]`:
 
 | Item | Content |
 | --- | --- |
 | `operations` | The operations that everyone with the space key can read |
 | `sealed` | Secret statements: an array of `[id, envelope]`, where `id` is the statement's ID and `envelope` holds `[statement, superseded]`, the statement and the IDs of the statements it supersedes in ascending order, encrypted with its record key with the associated data `[space, id]`; sorted by ID, without duplicates |
 | `restated` | What a purge states again (section 7): an array of `[change, operations, sealed]`, sorted by the changes' IDs, without duplicates, where `change` is the ID of the change that these operations and sealed statements came from |
-| `recipe` | The first 16 bytes of the BLAKE3 digest of the recipe's canonical encoding |
 
 The IDs of the statements sealed in `sealed` and `restated` together are those of the header's `sealed`, each once.
 
@@ -126,9 +126,10 @@ A sealed statement is asserted, and what it supersedes is retracted in `operatio
 
 A replica locks its secrets by forgetting the statements it opened, and the secrets key.
 
-**Recipes.** A change that records a version of a file may have a *recipe* beside it, which says how to put the version's content together ([Files and folders](files.md#5-where-a-content-comes-from)). The sealed recipe is an envelope ([Cryptography](crypto.md#2-envelopes)) under the key derived from the change key with the context `nibkeep 2026-12 recipes`, and the associated data `[space, change ID]`. It holds one byte, then the recipe's canonical encoding: `0` before the encoding as it is, or `1` before the encoding compressed, as one Zstandard frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) that states its content's size, at most 1 MiB, and names no dictionary.
+**Recipes.** A change that records a version of a file may have a *recipe* beside it, which says how to put the version's content together ([Files and folders](files.md#5-where-a-content-comes-from)). The sealed recipe is an envelope ([Cryptography](crypto.md#2-envelopes)) under the key derived from the change key with the context `nibkeep 2026-12 recipes`, and the associated data `[space, key hash]`, as the payload has. It holds one byte, then the recipe's canonical encoding: `0` before the encoding as it is, or `1` before the encoding compressed, as one Zstandard frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) that states its content's size, at most 1 MiB, and names no dictionary.
 
-- A change is accepted, counts and applies without its recipe. A replica that has opened the payload keeps only the recipe that the payload names, and drops any other. One that cannot open it yet keeps the first that came, and checks it once it can.
+- A change is accepted, counts and applies without its recipe. A replica keeps only the recipe that the header names, and drops any other. The header names the recipe as it is sealed, so also a replica without the space key tells the right one.
+- A header still names a recipe that is gone. That confirms no guess of what was in it, as the envelope's random nonce went with it.
 - A replica passes on the recipe it keeps, and may drop it once it is spare ([Files and folders](files.md#6-packs)). A change has a recipe only while its sealed payload is there.
 - A purge of the change destroys the recipe with the change key, and every replica that accepts the purge deletes it with the payload.
 

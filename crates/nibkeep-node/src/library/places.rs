@@ -209,7 +209,9 @@ pub struct PlaceStatus {
 	/// its secrets are locked, or not on this device.
 	pub sealed: Vec<String>,
 	/// The paths of the folder that the copy holds as they were written or committed, sorted:
-	/// neither changes nor conflicts, and nothing that a commit cannot take.
+	/// neither changes nor conflicts, and nothing that a commit cannot take. A folder is among
+	/// them, with a `/` after its path, only where the copy has nothing in it that a commit
+	/// takes.
 	pub clean: Vec<String>,
 	/// What `.nibignore` files leave out of the copy, sorted, as
 	/// [`Library::place_status_ignored`] lists it, and empty from [`Library::place_status`]: a
@@ -298,6 +300,7 @@ pub struct CutShort {
 pub struct Commit<'a> {
 	message: Option<&'a str>,
 	paths: Vec<String>,
+	alone: Vec<String>,
 	force: bool,
 	cut_after: Option<usize>,
 	repositories: Option<Repositories<'a>>,
@@ -364,6 +367,7 @@ impl<'a> Commit<'a> {
 		Self {
 			message,
 			paths: Vec::new(),
+			alone: Vec::new(),
 			force: false,
 			cut_after: None,
 			repositories: None,
@@ -400,6 +404,15 @@ impl<'a> Commit<'a> {
 	#[must_use]
 	pub fn with_paths(mut self, paths: Vec<String>) -> Self {
 		self.paths = paths;
+		self
+	}
+
+	/// Of these folders, only the change of the folder itself, that it is new, moved or
+	/// deleted, and nothing of what is in it; beside what is at the paths of
+	/// [`Commit::with_paths`], if it gives any.
+	#[must_use]
+	pub fn with_folders_alone(mut self, folders: Vec<String>) -> Self {
+		self.alone = folders;
 		self
 	}
 
@@ -453,6 +466,24 @@ impl<'a> Commit<'a> {
 	pub fn meanwhile(mut self, during: &'a dyn Fn()) -> Self {
 		self.meanwhile = Some(Meanwhile(during));
 		self
+	}
+
+	/// Whether it takes everything that changed.
+	fn takes_all(&self) -> bool {
+		self.paths.is_empty() && self.alone.is_empty()
+	}
+
+	/// Whether it takes what changed at `path`, which is one it names, or in a folder it
+	/// names.
+	fn takes(&self, path: &str) -> bool {
+		self.takes_all()
+			|| (self.paths.iter())
+				.any(|given| layout::is_at_or_within(path, given.trim_end_matches('/')))
+	}
+
+	/// Whether it takes the change of the folder at `path` alone.
+	fn takes_alone(&self, path: &str) -> bool {
+		(self.alone.iter()).any(|given| path == given.trim_end_matches('/'))
 	}
 }
 
@@ -882,24 +913,7 @@ impl Library {
 		if compared.known {
 			index.know(folder)?;
 		}
-		// A file found is clean unless it is a change, a conflict, or what a commit cannot
-		// take: a file the space does not hold is a new one, a change.
-		let clean = {
-			let changed: BTreeSet<&str> = (compared.pending.iter())
-				.map(|pending| pending.path.as_str())
-				.chain(
-					compared
-						.conflicts
-						.iter()
-						.map(|conflict| conflict.path.as_str()),
-				)
-				.chain(compared.skipped.iter().map(|(path, _)| path.as_str()))
-				.collect();
-			(compared.found.iter())
-				.filter(|path| !changed.contains(path.as_str()))
-				.cloned()
-				.collect()
-		};
+		let clean = compared.clean();
 		let ignored = if ignored {
 			let skipped: BTreeSet<&str> = (compared.skipped.iter())
 				.map(|(path, _)| path.as_str())

@@ -33,7 +33,7 @@ use super::layout::Layout;
 use super::locate::{Blocked, Listings, Located, holds_git, located, place_for_new};
 use super::state::{FolderState, split, stayed};
 use super::walk::walk;
-use super::{Change, Committed, FileDiff, PLACE_TYPES, PlaceChange, is_safe_path};
+use super::{Change, Commit, Committed, FileDiff, PLACE_TYPES, PlaceChange, is_safe_path};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::{sync_folder_of, temporary_for};
@@ -453,12 +453,12 @@ pub(super) struct Plan {
 }
 
 /// Where a commit's plan of repositories looks: the copy's folder, the folders apart, the
-/// paths chosen, all of them if empty, what the space holds, and where its folders are on the
+/// commit, which chooses the paths, what the space holds, and where its folders are on the
 /// disk.
 pub(super) struct Scope<'a> {
 	pub(super) root: &'a Path,
 	pub(super) apart: &'a [PathBuf],
-	pub(super) paths: &'a [String],
+	pub(super) commit: &'a Commit<'a>,
 	pub(super) state: &'a FolderState,
 	pub(super) layout: &'a Layout,
 }
@@ -707,14 +707,6 @@ fn folders_of(path: &str) -> impl Iterator<Item = &str> {
 	path.match_indices('/').map(move |(at, _)| &path[..at])
 }
 
-/// Whether `path` is one of `paths`, or in a folder that one of them names.
-fn within(path: &str, paths: &[String]) -> bool {
-	paths.is_empty()
-		|| paths.iter().any(|given| {
-			given.is_empty() || path == given || path.starts_with(&format!("{given}/"))
-		})
-}
-
 impl Library {
 	/// The repositories that a folder records, in the order of their paths, each with whether
 	/// this device's copy holds it.
@@ -856,7 +848,7 @@ impl Library {
 		let scope = Scope {
 			root: &root,
 			apart: &apart,
-			paths: &[],
+			commit: &Commit::new(None),
 			state: &state,
 			layout: &layout,
 		};
@@ -913,7 +905,7 @@ impl Library {
 			{
 				// Moved or deleted elsewhere: the person settles it, not a commit.
 				if let Some(recorded) = recorded_at(&here, entity)
-					&& within(path, scope.paths)
+					&& scope.commit.takes(path)
 				{
 					let before = Snapshot::from_record(record);
 					changed(state, (recorded, repository, &before), &mut plan, rng)?;
@@ -940,7 +932,7 @@ impl Library {
 					!before.remotes.is_empty() && recordable_remotes(repository) == before.remotes
 				})
 			});
-			let chosen = |other: &str| within(&path, scope.paths) || within(other, scope.paths);
+			let chosen = |other: &str| scope.commit.takes(&path) || scope.commit.takes(other);
 			match (recorded, moved) {
 				(Some(recorded), Some(position)) if chosen(&new[position].path) => {
 					let repository = new.remove(position);
@@ -965,7 +957,7 @@ impl Library {
 				(Some(_), Some(position)) => {
 					new.remove(position);
 				}
-				(Some(recorded), None) if within(&path, scope.paths) => {
+				(Some(recorded), None) if scope.commit.takes(&path) => {
 					plan.forget.push(at.clone());
 					plan.parts.push(RepositoryPart {
 						entity: *entity,
@@ -977,7 +969,7 @@ impl Library {
 					plan.changes
 						.push(RecordChange::new(&path, Change::Deleted, records));
 				}
-				(None, _) if within(&path, scope.paths) => plan.forget.push(at.clone()),
+				(None, _) if scope.commit.takes(&path) => plan.forget.push(at.clone()),
 				(Some(_) | None, _) => {}
 			}
 		}
@@ -996,7 +988,7 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		for repository in new {
-			if !within(&repository.path, scope.paths) {
+			if !scope.commit.takes(&repository.path) {
 				continue;
 			}
 			let (entity, operations) = self.new_repository(space, repository, rng)?;

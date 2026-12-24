@@ -708,7 +708,7 @@ fn competing_versions_are_listed_as_competing_alone_on_both_devices() {
 
 #[cfg(unix)]
 #[test]
-fn a_file_whose_executable_bit_was_taken_away_stays_when_another_device_deletes_it() {
+fn an_executable_bit_taken_away_while_another_device_deleted_the_file_keeps_it() {
 	use std::os::unix::fs::PermissionsExt as _;
 	let mut two = Two::new("place deleted apart, bit taken away", &[("a.txt", b"a\n")]);
 	write(&two.on_laptop, "run.sh", b"echo run\n");
@@ -733,8 +733,7 @@ fn a_file_whose_executable_bit_was_taken_away_stays_when_another_device_deletes_
 	fs::remove_file(two.on_desk.join("run.sh")).expect("deletes");
 	two.commit_on_desk("Desk deletes");
 	two.sync();
-	// The deletion did not see the bit taken away, so the file stays, as with a new version:
-	// the laptop has it, and the desk's next pull writes it back.
+	// The deletion did not see the bit taken away, so the file stays, and nothing clashes.
 	for (library, behind) in [(&two.laptop, &[][..]), (&two.desk, &["run.sh"][..])] {
 		let status = library.place_status(personal, two.folder).expect("status");
 		assert_eq!(status.behind, behind);

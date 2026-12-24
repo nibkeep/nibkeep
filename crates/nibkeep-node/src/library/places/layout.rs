@@ -246,8 +246,9 @@ impl Layout {
 		joined(&self.folder_in_space(state, parent), name)
 	}
 
-	/// The path in the space of the folder at `at` on the disk, or the one it would have.
-	fn folder_in_space(&self, state: &FolderState, at: &str) -> String {
+	/// The path in the space of what is at `at` on the disk, as [`Self::space_path`] tells it,
+	/// but of a folder that the person moved, the one that the space has it at still.
+	pub(super) fn folder_in_space(&self, state: &FolderState, at: &str) -> String {
 		let there = self.held_at.get(at).and_then(|path| {
 			let entities = &self.held.get(path)?.entities;
 			entities
@@ -347,6 +348,21 @@ impl Layout {
 			})
 			.map(|(path, at)| (path.as_str(), at.as_str()))
 			.collect()
+	}
+
+	/// The first folder that the person moved from a path at or in the one at `path`, and none
+	/// of the held paths `tried`: its held path, and where it is on the disk and was.
+	pub(super) fn moved_from(
+		&self,
+		path: &str,
+		tried: &BTreeSet<String>,
+	) -> Option<(String, String, String)> {
+		(self.moved().into_iter()).find_map(|(held, at)| {
+			let (parent, name) = split(held);
+			let was = joined(&self.disk(parent), name);
+			let asked = path.is_empty() || is_at_or_within(&was, path);
+			(asked && !tried.contains(held)).then(|| (held.to_owned(), at.to_owned(), was))
+		})
 	}
 
 	/// The held paths of the folders that are gone from the disk.

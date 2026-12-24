@@ -141,15 +141,14 @@ A replica reads a content from any of these that it holds:
 
 Whichever it reads, it checks the whole content against the hash that the version states. Only a reader that reads a part of a blob relies on the blob's own tags ([Cryptography](crypto.md#6-sealed-blobs)). A source that does not give the content counts as holding nothing.
 
-**Recipes.** A recipe says how a content is put together. It is the CBOR array `[salt, contents, pieces]`:
+**Recipes.** A recipe says how a content is put together. It is the CBOR array `[contents, pieces]`:
 
 | Item | Content |
 | --- | --- |
-| `salt` | 16 random bytes, new for every recipe |
 | `contents` | The hashes of the contents that pieces are taken from, in the order in which the pieces first name them, without duplicates |
 | `pieces` | An array of the pieces, in order. A piece is a byte string, which is new text itself, or `[content, start, length]`: a number of bytes from a place in a content of `contents`, given by its position there from 0. No piece is empty |
 
-For example, a line added in the middle of a file is `[h'…', [H], [[0, 0, 5000], h'…', [0, 5000, 7000]]]`, where `H` is the hash of the content that the blob holds.
+For example, a line added in the middle of a file is `[[H], [[0, 0, 5000], h'…', [0, 5000, 7000]]]`, where `H` is the hash of the content that the blob holds.
 
 - **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
 - **The program that records the version holds those contents,** in blobs or packs, and reads the content back from the recipe before it saves it. It may lack one only if it left that out because a place on the device held the file, once other disks had proven their copies ([Storage policies](policies.md#6-what-a-replica-keeps)). Otherwise it seals the version whole.
@@ -157,7 +156,7 @@ For example, a line added in the middle of a file is `[h'…', [H], [[0, 0, 5000
 - **Much new text.** A program that would write a recipe of more than 4 KiB seals its new text as a blob, one for the whole recipe, and names that among the contents.
 - **Secret files have none.** Each version of one is a blob of its own.
 
-A recipe is sealed under a key that comes from its change's key, and travels with the change ([Log](log.md#5-payloads-and-secret-fields)). The change's payload names it by a digest. So its author vouches for it, a replica tells another recipe from it even while it holds none of the contents, and both sides of a sync know whether one is lacking. It can be dropped once a pack holds the content. The digest then tells nothing about the content, as the salt went with the recipe.
+A recipe is sealed under a key that comes from its change's key, and travels with the change ([Log](log.md#5-payloads-and-secret-fields)). The change's header names it, as it is sealed, by a digest. So its author vouches for it, a replica tells another recipe from it even while it holds none of the contents or no key of the space, and both sides of a sync know whether one is lacking. It can be dropped once a pack holds the content. The digest then tells nothing about the content.
 
 **New text in a blob of its own** is sealed as any content, and its wrapped key names the version it was made for ([Log](log.md#6-blob-keys)). The key is saved in the transaction that saves the version's change, so none is left without one.
 
@@ -313,4 +312,4 @@ Each replica that recorded a root records a place by commits in its stead, and d
 
 ## 11. Test vectors
 
-To be added with the first implementation: a recipe, what a payload says of it and its sealed form, a pack of three versions, the IDs of two versions settled apart, and that of a folder made from a tree's path.
+To be added with the first implementation: a recipe, its sealed form and the header that names it, a pack of three versions, the IDs of two versions settled apart, and that of a folder made from a tree's path.

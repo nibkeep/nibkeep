@@ -352,6 +352,44 @@ impl Compared {
 			|| self.pending.iter().any(|pending| pending.stale)
 			|| self.folders_pending.iter().any(|folder| folder.stale)
 	}
+
+	/// The files that did not change, and [`Compared::empty_folders`], in order. A file found is
+	/// clean unless it is a change, a conflict, or what a commit cannot take: a file the space
+	/// does not hold is a new one, a change.
+	pub(super) fn clean(&self) -> Vec<String> {
+		let changed: BTreeSet<&str> = (self.pending.iter())
+			.map(|pending| pending.path.as_str())
+			.chain((self.conflicts.iter()).map(|conflict| conflict.path.as_str()))
+			.chain(self.skipped.iter().map(|(path, _)| path.as_str()))
+			.collect();
+		let mut clean: Vec<String> = (self.found.iter())
+			.filter(|path| !changed.contains(path.as_str()))
+			.cloned()
+			.chain(self.empty_folders())
+			.collect();
+		clean.sort();
+		clean
+	}
+
+	/// The folders of the space that are here where the space has them, and in which the copy
+	/// has nothing that a commit takes, each with a `/` after its path.
+	fn empty_folders(&self) -> impl Iterator<Item = String> {
+		let changed: BTreeSet<&String> = (self.folders_pending.iter())
+			.map(|folder| &folder.path)
+			.collect();
+		(self.folders.keys())
+			.filter(move |at| {
+				let within = format!("{at}/");
+				let first = |path: Option<&String>| path.is_some_and(|it| it.starts_with(&within));
+				!at.is_empty()
+					&& self.layout.folder_at(at).is_some()
+					&& !changed.contains(at)
+					&& !first(self.found.range(within.clone()..).next())
+					&& !self.repositories.iter().any(|path| first(Some(path)))
+					&& !first((self.folders.range(within.clone()..).next()).map(|(path, _)| path))
+			})
+			.map(|at| format!("{at}/"))
+	}
 }
 
 /// Compares the copies that the index holds, where their folders are now, and says which are
