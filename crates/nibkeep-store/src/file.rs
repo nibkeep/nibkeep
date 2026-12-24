@@ -196,6 +196,11 @@ const TABLES: &str = "
 	);
 ";
 
+/// Numbers the rows of `later` from a random number on, below 2^40, so that a state file from
+/// before the log file was written anew, as by a repair, is told not to go with it.
+const LATER_FROM: &str = "INSERT INTO sqlite_sequence (name, seq)
+	VALUES ('later', abs(random() % 1099511627776));";
+
 /// A check of a plain copy on this device, an original kept where it was found or the copy of
 /// a checkout, read in full against the content it should hold ([technical design: checking
 /// and repair]).
@@ -724,7 +729,8 @@ impl LogFile {
 	/// that changed in it since: the change with the mark's number has its tag; the file gave a
 	/// row of `later` the mark's number; and the next such row is still there, if one was given
 	/// a number. A power cut may take the last commits of a state file, but none of the log
-	/// file's, which may have let go of rows that the state file then lacks again.
+	/// file's, which may have let go of rows that the state file then lacks again. A file
+	/// written anew gives its changes the tags they had, but numbers `later` from another start.
 	pub(crate) fn goes_with(&self, mark: &Mark) -> Result<bool, StoreError> {
 		let tag: Option<Vec<u8>> = self
 			.connection()
@@ -2349,7 +2355,7 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 			}
 			transaction
 				.execute_batch(&format!(
-					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES}"
+					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {LATER_FROM}"
 				))
 				.map_err(database)?;
 		}
