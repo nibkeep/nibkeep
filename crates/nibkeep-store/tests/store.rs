@@ -351,13 +351,12 @@ fn a_tampered_change_is_detected() {
 	drop(stored);
 
 	let connection = rusqlite::Connection::open(&setup.path).expect("opens");
-	let mut change: Vec<u8> = connection
-		.query_row("SELECT change FROM changes", [], |row| row.get(0))
+	let mut signature: Vec<u8> = connection
+		.query_row("SELECT signature FROM changes", [], |row| row.get(0))
 		.expect("a change");
-	let middle = change.len() / 2;
-	change[middle] ^= 1;
+	signature[7] ^= 1;
 	connection
-		.execute("UPDATE changes SET change = ?1", [change])
+		.execute("UPDATE changes SET signature = ?1", [signature])
 		.expect("changes the change");
 	drop(connection);
 	assert!(matches!(open(&setup), Err(StoreError::Damaged(_))));

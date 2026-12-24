@@ -94,6 +94,29 @@ impl Key {
 		blake3::keyed_hash(&self.0, message) == blake3::Hash::from_bytes(tag)
 	}
 
+	/// The first 16 bytes of the [`Key::tag`] of `message`, for a tag kept beside each of many
+	/// small records: nobody without the key guesses it, as each guess has to be tried on the
+	/// device that keeps it.
+	#[must_use]
+	pub fn short_tag(&self, message: &[u8]) -> [u8; 16] {
+		let mut short = [0; 16];
+		short.copy_from_slice(&self.tag(message)[..16]);
+		short
+	}
+
+	/// Whether `tag` is this key's [`Key::short_tag`] of `message`, compared in constant time.
+	#[must_use]
+	pub fn verify_short_tag(&self, message: &[u8], tag: &[u8]) -> bool {
+		if tag.len() != 16 {
+			return false;
+		}
+		let whole = blake3::keyed_hash(&self.0, message);
+		let mut given = *whole.as_bytes();
+		given[..16].copy_from_slice(tag);
+		// blake3::Hash compares in constant time.
+		whole == blake3::Hash::from_bytes(given)
+	}
+
 	/// Returns a key whose bytes `fill` writes in place, so that no copy of them is left
 	/// behind. If `fill` fails, the partly written key is wiped.
 	pub(crate) fn fill_with<E>(

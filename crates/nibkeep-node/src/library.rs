@@ -235,9 +235,10 @@ pub struct Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateMark {
 	space: SpaceId,
-	/// The space's mark and the personal space's: the sequence and tag of the last row of
-	/// the log file that each state file covers.
-	marks: [Option<(i64, Vec<u8>)>; 2],
+	/// The space's mark and the personal space's: the number and tag of the last change of the
+	/// log file that each state file covers, and between them the number of the last note that
+	/// it covers of a change that something came to later.
+	marks: [Option<(i64, i64, Vec<u8>)>; 2],
 }
 
 /// An entity and its name.
@@ -513,14 +514,29 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns an error if the directory holds no library, one whose start was cut short,
-	/// or only copies, or its key file is damaged, and [`NodeError::UncleanRemoval`] if its
-	/// drive must be checked before it opens, so that nothing is asked for in vain.
+	/// or only copies, or its key file is damaged; and [`NodeError::UncleanRemoval`] if its
+	/// drive must be checked before it opens, or [`NodeError::OlderPrograms`] if it waits for
+	/// other programs to be updated, so that nothing is asked for in vain.
 	pub fn protection(directory: &Path) -> Result<Protection, NodeError> {
 		let (folder, key_file) = read_key_file(directory)?;
 		if in_use::removed(&folder)? {
 			return Err(NodeError::UncleanRemoval);
 		}
+		engines::admit(&folder, wall_clock())?;
 		Ok(key_file.replica_protection().clone())
+	}
+
+	/// Says that a program that opened the library in `directory` on this device is gone from
+	/// it, by the name that [`NodeError::OlderPrograms`] tells: the library no longer waits
+	/// for it to be updated. Returns whether the program was listed. If it is there after all,
+	/// it opens the library again once it is updated.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the directory holds no replica here, or the replica's engines file
+	/// does not read or cannot be written.
+	pub fn program_gone(directory: &Path, program: &str) -> Result<bool, NodeError> {
+		engines::gone(&Self::replica_folder(directory)?, program)
 	}
 
 	/// Opens a library: unlocks the replica's keys, and opens every space.
@@ -607,6 +623,10 @@ impl Library {
 		empty: bool,
 	) -> Result<Self, NodeError> {
 		let in_use = in_use::InUse::take(directory)?;
+		if !empty {
+			// Before a file of this engine's version is written.
+			engines::raise(directory, wall_clock())?;
+		}
 		let info = Info::read(&directory.join(INFO))?;
 		let replica = key_file.replica(&compartment)?;
 		let code_types = code_types();
@@ -901,7 +921,7 @@ impl Library {
 				.storage()
 				.ordinary()
 				.mark()?
-				.map(|mark| (mark.sequence, mark.tag)))
+				.map(|mark| (mark.change, mark.later, mark.tag)))
 		};
 		Ok(StateMark {
 			space,

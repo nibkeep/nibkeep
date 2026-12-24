@@ -21,6 +21,8 @@ use nibkeep_testkit::{ManualClock, TestRng, millis_at};
 use nibkeep_time::Clock;
 use proptest::prelude::*;
 
+use crate::version1::write_as_version_1;
+
 const DRIFT: u64 = 3_600_000;
 
 fn start() -> u64 {
@@ -546,6 +548,8 @@ enum Step {
 	StateBehind,
 	/// Puts back the log file that was kept: the state file is ahead of it.
 	LogBehind,
+	/// Has the log file as an earlier program wrote it, in the layout of version 1.
+	Earlier,
 	/// Deletes the state file.
 	Delete,
 	/// Cuts the state file short.
@@ -577,6 +581,7 @@ fn step() -> impl Strategy<Value = Step> {
 		1 => Just(Step::Keep),
 		1 => Just(Step::StateBehind),
 		1 => Just(Step::LogBehind),
+		1 => Just(Step::Earlier),
 		1 => Just(Step::Delete),
 		1 => (0..20_000_usize).prop_map(Step::Cut),
 		1 => any::<usize>().prop_map(Step::Flip),
@@ -674,6 +679,11 @@ proptest! {
 					if kept_log.exists() {
 						copy(&kept_log, &space.path);
 					}
+				}
+				Step::Earlier => {
+					write_as_version_1(&space.path, space.id, &space.keys);
+					// The state file is made anew with the log file.
+					space.tampered.set(false);
 				}
 				Step::Delete => {
 					let _ = fs::remove_file(&state);
@@ -784,7 +794,7 @@ fn a_state_file_of_another_history_of_the_same_length_is_made_again() {
 	let mut stored = space.open().expect("opens");
 	space.commit(&mut stored, 2, 3, false);
 	drop(stored);
-	// The state file of the other history ends at a row of the same sequence.
+	// The state file of the other history ends at a change of the same number.
 	fs::copy(&other_state, &state).expect("copies");
 	check(&space, space.open().expect("opens")).expect("answers as the log");
 }
@@ -807,14 +817,17 @@ fn a_state_file_that_holds_a_change_which_came_to_add_nothing_is_made_again() {
 	// nothing, as one that writes a secret in plain does once its field is known to be
 	// secret, and the state file was not built again without it.
 	let connection = rusqlite::Connection::open(&space.path).expect("opens the log file");
-	let moved = connection
+	let id = first.hash().digest();
+	let noted = connection
 		.execute(
-			"UPDATE changes SET status = 2, sequence = (SELECT max(sequence) + 1 FROM changes) \
-			 WHERE id = ?1",
-			[first.hash().to_multihash()],
+			"INSERT INTO later (n) SELECT n FROM changes WHERE id = ?1",
+			[id],
 		)
+		.expect("notes the row");
+	assert_eq!(noted, 1);
+	connection
+		.execute("UPDATE changes SET status = 2 WHERE id = ?1", [id])
 		.expect("updates the row");
-	assert_eq!(moved, 1);
 	drop(connection);
 	let stored = space.open().expect("opens");
 	let shown = current(stored.log()).expect("reads");
@@ -873,8 +886,8 @@ fn a_part_that_arrives_late_needs_no_new_state_file_when_the_last_commit_is_lost
 	fs::copy(&state, &kept).expect("copies");
 	let made = header(&space);
 
-	// Its payload and key arrive, which moves it to the end of the log file, and the state
-	// file's commit is lost, as a power cut can lose it.
+	// Its payload and key arrive, which the log file notes, and the state file's commit is
+	// lost, as a power cut can lose it.
 	let mut stored = space.open().expect("opens");
 	space.deliver(&mut stored, 0);
 	space.deliver(&mut stored, 0);
@@ -886,6 +899,52 @@ fn a_part_that_arrives_late_needs_no_new_state_file_when_the_last_commit_is_lost
 	assert_eq!(current(stored.log()).expect("reads").len(), 2);
 	drop(stored);
 	assert_eq!(header(&space), made, "the same state file");
+}
+
+/// The notes of the closed log file of changes whose rows changed after others came.
+fn later(space: &Space) -> Vec<(i64, i64)> {
+	rusqlite::Connection::open(&space.path)
+		.expect("opens the log file")
+		.prepare("SELECT s, n FROM later ORDER BY s")
+		.expect("prepares")
+		.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+		.expect("reads")
+		.collect::<Result<_, _>>()
+		.expect("reads")
+}
+
+#[test]
+fn a_state_file_that_lacks_what_the_log_file_no_longer_notes_is_made_anew() {
+	let mut space = Space::new("notes gone");
+	let mut stored = space.open().expect("opens");
+	space.commit(&mut stored, 0, 1, false);
+	space.arrive(&mut stored, 1, 2);
+	drop(stored);
+	assert_eq!(later(&space), []);
+	let state = space.state_file();
+	let kept = state.with_file_name("kept-state");
+	fs::copy(&state, &kept).expect("copies");
+	let made = header(&space);
+
+	// The payload and key of the other device's change arrive, which the log file notes until
+	// the space opens alone with a state file that has taken them in.
+	let mut stored = space.open().expect("opens");
+	space.deliver(&mut stored, 0);
+	space.deliver(&mut stored, 0);
+	drop(stored);
+	let noted = later(&space);
+	assert!(matches!(noted[..], [_, ..]));
+	assert!(noted.iter().all(|&(_, n)| n == 2), "{noted:?}");
+	drop(space.open().expect("opens"));
+	assert_eq!(later(&space), []);
+	assert_eq!(header(&space), made, "the same state file");
+
+	// A state file from before, as from a copy, cannot tell what it lacks.
+	fs::copy(&kept, &state).expect("copies");
+	let stored = check(&space, space.open().expect("opens")).expect("answers as the log");
+	assert_eq!(current(stored.log()).expect("reads").len(), 2);
+	drop(stored);
+	assert_ne!(header(&space), made, "made anew");
 }
 
 #[test]
@@ -971,9 +1030,12 @@ fn after_a_purge_neither_file_holds_what_was_purged() {
 		)
 		.expect("commits");
 	space.commit(&mut stored, 1, 2, false);
-	let sealed = nibkeep_base::cbor::to_vec(first.payload.as_ref().expect("a payload"));
+	let sealed = first.payload.as_ref().expect("a payload").to_bytes();
+	// The end of a wrapped key is its ciphertext, which the file holds alone.
 	let wrapped = nibkeep_base::cbor::to_vec(&first.keys[0]);
+	let wrapped = &wrapped[wrapped.len() - 48..];
 	assert!(on_disk(&space.path, &sealed), "the payload is stored");
+	assert!(on_disk(&space.path, wrapped), "the key is stored");
 	let made = header(&space);
 
 	space.wall += 1_000;
@@ -989,7 +1051,7 @@ fn after_a_purge_neither_file_holds_what_was_purged() {
 	assert!(purge.change.purges().changes.contains(&first.id()));
 	assert!(stored.is_shredded());
 	assert!(!on_disk(&space.path, &sealed), "the payload is gone");
-	assert!(!on_disk(&space.path, &wrapped), "the key is gone");
+	assert!(!on_disk(&space.path, wrapped), "the key is gone");
 	assert_ne!(header(&space), made, "the state file is written anew");
 	assert_eq!(
 		stored.log().state().statement(address.id).expect("reads"),
@@ -1041,7 +1103,7 @@ fn a_purge_from_another_device_rewrites_both_files() {
 	let purge = other
 		.purge(author, &space.keys, [statement], space.wall, &mut space.rng)
 		.expect("purges");
-	let sealed = nibkeep_base::cbor::to_vec(first.payload.as_ref().expect("a payload"));
+	let sealed = first.payload.as_ref().expect("a payload").to_bytes();
 	assert!(on_disk(&space.path, &sealed));
 	let made = header(&space);
 	stored
@@ -1092,7 +1154,7 @@ fn a_purge_received_in_a_batch_rewrites_both_files_once_the_batch_ends() {
 			&mut space.rng,
 		)
 		.expect("commits");
-	let sealed = nibkeep_base::cbor::to_vec(first.payload.as_ref().expect("a payload"));
+	let sealed = first.payload.as_ref().expect("a payload").to_bytes();
 	let made = header(&space);
 	stored.begin_batch(&space.keys).expect("begins a batch");
 	stored

@@ -14,7 +14,7 @@ A key is 32 bytes from a cryptographically secure random number generator. Space
 
 **Derived keys.** A key that serves more than one purpose is never used directly. Each purpose uses its own key, derived with BLAKE3 in key derivation mode: `BLAKE3-derive-key(context, key)`. The context is a text string that names the purpose. Context strings start with `nibkeep`, contain the month they were defined in, and name the purpose, such as `nibkeep 2026-10 record keys`. The specification of the format that uses each one fixes it.
 
-**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)).
+**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)), and keeps the first 16 bytes of each tag: a guess can only be tried on the replica itself, and one in 2¹²⁸ is right.
 
 ## 2. Envelopes
 
@@ -203,10 +203,10 @@ With the same blob key and nonce, the 82 bytes of this compressed blob hold 100 
 02202122232425262728292a2b2c2d2e2fa45e61074f53b148374b4c723f836390854afb09dae6b6e213c94ea1016c4d632026d00b776b857caf75807fa1253df3ae597fad3396fd6deb69a50ca30000001c
 ```
 
-For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the tag of `nibkeep` is, in hexadecimal:
+For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the first 16 bytes of the tag of `nibkeep` are, in hexadecimal:
 
 ```text
-8f044fed0112e471ec8c97afe530b2244760017541aeec81e9976ccc89b2dae0
+8f044fed0112e471ec8c97afe530b224
 ```
 
 For sealed records (section 7): take the key whose bytes are 0, 1, …, 31, the associated data of page 5 of a database ([Storage](storage.md#4-encrypted-databases)), which is the byte `D` followed by 5 as 8 bytes little-endian, and the nonce whose bytes are 32, 33, …, 55. The record `nibkeep` seals to these 47 bytes, in hexadecimal:

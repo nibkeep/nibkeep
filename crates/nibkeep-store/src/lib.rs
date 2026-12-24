@@ -14,9 +14,12 @@ mod file;
 mod index;
 mod lines;
 mod lock;
+mod rows;
+mod salvage;
 mod small;
 mod state_file;
 mod stored;
+mod version1;
 
 pub use blobs::{HeldBlob, ReplicaBlobs, blob_directory, hash_file, place_in};
 pub use copy::{CopiedBlobs, CopiedItem, take_copied_log};
