@@ -284,7 +284,8 @@ where
 	NodeError: From<S::Error>,
 {
 	let changes = LogChanges::of(open);
-	let folders = Folders::read(state, space, &changes)?;
+	let state = super::places::read_once(state);
+	let folders = Folders::read(&state, space, &changes)?;
 	let contents = folders.contents(folders.top())?;
 	let entities = |at: AtPath| {
 		let files = at.files.into_iter().map(|(file, _)| file);

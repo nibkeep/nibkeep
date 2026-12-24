@@ -246,6 +246,17 @@ const FROM_KEPT: &str = "FROM statements s LEFT JOIN entities e ON e.n = s.entit
 /// [`IndexedRow::from_row`] reads them, from the tables of [`FROM_INDEXED`].
 const INDEXED: &str = "e.id, shown.id, i.deleted, i.field, i.value, i.words, i.name";
 
+/// The fields of an entity, `?1`, by number, as the table `held`, whose last row is null: each
+/// after the last by one look into the index of fields, rather than a walk through every
+/// statement of the entity.
+const FIELDS_OF: &str = "WITH RECURSIVE held(field) AS (
+		SELECT min(field) FROM statements WHERE entity = ?1
+		UNION ALL
+		SELECT (SELECT min(s.field) FROM statements s
+				WHERE s.entity = ?1 AND s.field > held.field)
+			FROM held WHERE held.field IS NOT NULL
+	)";
+
 /// The tables that what is indexed of a statement is read from, named as [`INDEXED`] names
 /// them, with the statement as `s`, and the entities it is of and shows under looked up by
 /// number for each row found, as [`FROM_KEPT`] looks them up.
@@ -1724,21 +1735,15 @@ impl Statements for StateFile {
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
-		// Each field after the last by one look into the index of fields, and whether it has a
-		// current statement by another, rather than a walk through every statement.
+		// Whether each has a current statement is told by one look into the index of fields.
 		let numbers = self.query(
-			"WITH RECURSIVE held(field) AS (
-				SELECT min(field) FROM statements WHERE entity = ?1
-				UNION ALL
-				SELECT (SELECT min(s.field) FROM statements s
-						WHERE s.entity = ?1 AND s.field > held.field)
-					FROM held WHERE held.field IS NOT NULL
-			)
-			SELECT field FROM held
-				WHERE field IS NOT NULL AND EXISTS (
-					SELECT 1 FROM statements s
-						WHERE s.entity = ?1 AND s.field = held.field AND s.superseded IS NULL
-				)",
+			&format!(
+				"{FIELDS_OF} SELECT field FROM held
+					WHERE field IS NOT NULL AND EXISTS (
+						SELECT 1 FROM statements s WHERE s.entity = ?1
+							AND s.field = held.field AND s.superseded IS NULL
+					)"
+			),
 			[self.held_number(entity)?],
 			|row| row.get(0).map_err(database_error),
 		)?;
@@ -1782,6 +1787,15 @@ impl Statements for StateFile {
 			"WHERE s.entity = ?1 AND s.field = ?2 AND s.superseded IS NULL",
 			params![self.held_number(entity)?, self.held_field(field)?],
 		)
+	}
+
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, StoreError> {
+		// Field by field, so that no superseded statement is walked past.
+		let found = format!(
+			"WHERE s.entity = ?1 AND s.superseded IS NULL
+				AND s.field IN ({FIELDS_OF} SELECT field FROM held WHERE field IS NOT NULL)"
+		);
+		self.recorded_in(&found, [self.held_number(entity)?])
 	}
 
 	fn current_referring_to(
@@ -1830,6 +1844,18 @@ impl Statements for StateFile {
 		self.recorded_in(
 			"WHERE s.type = (SELECT n FROM types WHERE name = ?1)",
 			[name.as_str()],
+		)
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.recorded_in(
+			"WHERE s.field = ?1 AND s.entity IN (SELECT entity FROM statements
+				WHERE type = (SELECT n FROM types WHERE name = ?2))",
+			params![self.held_field(field)?, name.as_str()],
 		)
 	}
 

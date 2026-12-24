@@ -122,6 +122,35 @@ fn as_if_ordinary(operation: &Operation, secrets: &BTreeSet<StatementId>) -> Ope
 	}
 }
 
+/// Checks that two states find the same by type and by content.
+fn same_finds<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements<Error = Infallible>,
+	B: Statements<Error = Infallible>,
+{
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			one.storage().typed(&name).infallible(),
+			other.storage().typed(&name).infallible()
+		);
+		for field in FIELDS {
+			let field = field.parse().expect("a field name");
+			prop_assert_eq!(
+				one.storage().said_of_typed(&name, &field).infallible(),
+				other.storage().said_of_typed(&name, &field).infallible()
+			);
+		}
+	}
+	for n in 0..2 {
+		prop_assert_eq!(
+			one.storage().holding(&content(n)).infallible(),
+			other.storage().holding(&content(n)).infallible()
+		);
+	}
+	Ok(())
+}
+
 /// Checks that two states answer every query alike.
 fn same_answers<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
 where
@@ -147,19 +176,7 @@ where
 			other.storage().in_field(&field).infallible()
 		);
 	}
-	for name in TYPES {
-		let name = name.parse().expect("a type name");
-		prop_assert_eq!(
-			one.storage().typed(&name).infallible(),
-			other.storage().typed(&name).infallible()
-		);
-	}
-	for n in 0..2 {
-		prop_assert_eq!(
-			one.storage().holding(&content(n)).infallible(),
-			other.storage().holding(&content(n)).infallible()
-		);
-	}
+	same_finds(one, other)?;
 	prop_assert_eq!(
 		one.storage().described().infallible(),
 		other.storage().described().infallible()
@@ -185,6 +202,10 @@ where
 		prop_assert_eq!(
 			one.referrers(entity).infallible(),
 			other.referrers(entity).infallible()
+		);
+		prop_assert_eq!(
+			one.storage().current_of_entity(entity).infallible(),
+			other.storage().current_of_entity(entity).infallible()
 		);
 		for name in FIELDS {
 			let field = field(name);

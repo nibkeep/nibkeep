@@ -299,6 +299,18 @@ where
 		self.recorded(self.state.storage().typed(name)?)
 	}
 
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, C::Error> {
+		let typed = self.typed(name)?;
+		let entities: BTreeSet<EntityId> = typed.iter().map(|of| of.statement.entity).collect();
+		let mut said = self.state.storage().said_of_typed(name, field)?;
+		said.retain(|recorded| entities.contains(&recorded.statement.entity));
+		self.recorded(said)
+	}
+
 	fn entities(&self) -> Result<Vec<EntityId>, C::Error> {
 		let mut entities = BTreeSet::new();
 		for recorded in self.current_statements()? {

@@ -758,8 +758,8 @@ impl Library {
 	fn folder_at_path(&self, space: SpaceId, path: &str) -> Result<Option<EntityId>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let folders = Folders::read(stored.log().state(), space, &reading.changes)?;
-			folders.folder_at(path)
+			let state = read_once(stored.log().state());
+			Folders::read(&state, space, &reading.changes)?.folder_at(path)
 		})
 	}
 
@@ -799,9 +799,9 @@ impl Library {
 	pub fn held_in_folder(&self, space: SpaceId, folder: EntityId) -> Result<usize, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let state = stored.log().state();
+			let state = read_once(stored.log().state());
 			let folder = state.canonical(folder)?;
-			let folders = Folders::read(state, space, &reading.changes)?;
+			let folders = Folders::read(&state, space, &reading.changes)?;
 			if !folders.is_folder(folder) {
 				return Ok(0);
 			}
@@ -1072,9 +1072,9 @@ impl Library {
 	) -> Result<Option<InFolder>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let state = stored.log().state();
+			let state = read_once(stored.log().state());
 			let file = state.canonical(file)?;
-			let folders = Folders::read(state, space, &reading.changes)?;
+			let folders = Folders::read(&state, space, &reading.changes)?;
 			if folders.kind(file)? != Some(Kind::SecretFile) {
 				return Ok(None);
 			}
@@ -1347,6 +1347,12 @@ impl KeptIn<'_> {
 	}
 }
 
+/// A state, for a reader of what is current in many folders, that asks the state file each
+/// thing but once.
+pub(super) fn read_once<S: storage::Statements>(state: &State<S>) -> State<storage::Kept<'_, S>> {
+	State::in_storage(storage::Kept::of_current(state.storage()))
+}
+
 /// Checks that nothing of a place, or of the space, is at the path `to` on the disk, or in the
 /// way there, even where its copy is gone: one path holds one thing.
 fn check_free(
@@ -1467,7 +1473,8 @@ impl Library {
 	) -> Result<BTreeMap<EntityId, Vec<EntityId>>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let read = Folders::read(stored.log().state(), space, &reading.changes)?;
+			let state = read_once(stored.log().state());
+			let read = Folders::read(&state, space, &reading.changes)?;
 			let mut ways = BTreeMap::new();
 			for folder in folders {
 				let mut way = vec![folder];
@@ -1865,8 +1872,7 @@ impl Library {
 			}
 			let without = unsettled(&reading.changes)?.not_shown()?;
 			let mut read = if without.is_empty() {
-				let state = State::in_storage(storage::Kept::of_current(state.storage()));
-				read_state(&state, folder, &reading)?
+				read_state(&read_once(state), folder, &reading)?
 			} else {
 				// Nothing shows of a commit whose parts have not all arrived.
 				let state = State::in_storage(storage::Kept::of_all(state.storage()));

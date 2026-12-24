@@ -259,6 +259,10 @@ where
 			read(one.storage().of_entity(entity)),
 			other.storage().of_entity(entity).infallible()
 		);
+		prop_assert_eq!(
+			read(one.storage().current_of_entity(entity)),
+			other.storage().current_of_entity(entity).infallible()
+		);
 		for field in ["org.nibkeep.merged-into", "org.example.x"] {
 			let field = field.parse().expect("a field name");
 			let referring = other.storage().referring_in(entity, &field).infallible();
@@ -292,6 +296,13 @@ where
 			read(one.storage().typed(&name)),
 			other.storage().typed(&name).infallible()
 		);
+		for field in FIELDS {
+			let field = field.parse().expect("a field name");
+			prop_assert_eq!(
+				read(one.storage().said_of_typed(&name, &field)),
+				other.storage().said_of_typed(&name, &field).infallible()
+			);
+		}
 	}
 	same_ranges(one, other)?;
 	for n in 0..3 {

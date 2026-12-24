@@ -415,6 +415,21 @@ pub trait Statements {
 		self.current_of(ids, |_| true)
 	}
 
+	/// The current statements of an entity, of every field, ordered by ID. A storage that can
+	/// read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut current = Vec::new();
+		for (field, _) in self.of_entity(entity)? {
+			current.extend(self.current_of_field(entity, &field)?);
+		}
+		current.sort_by_key(|recorded| recorded.statement.id);
+		Ok(current)
+	}
+
 	/// The current statements of a field whose values refer to an entity, ordered by ID:
 	/// those of [`Statements::referring_to`] of the field that are not superseded. A storage
 	/// that can read them at once says so.
@@ -534,6 +549,21 @@ pub trait Statements {
 		let mut typed = self.in_field(&fields::TYPE)?;
 		typed.retain(|recorded| is_typed(&recorded.statement, name));
 		Ok(typed)
+	}
+
+	/// The statements of a field, current or superseded, of every entity that a statement,
+	/// current or superseded, gives this type, ordered by ID. A storage that can read them at
+	/// once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		said_of_typed_one_by_one(self, name, field)
 	}
 
 	/// The current statements of these fields of the entities from `first` to `last`, both
@@ -742,6 +772,24 @@ pub trait Statements {
 /// Whether a statement gives its entity a type.
 fn is_typed(statement: &Statement, name: &TypeName) -> bool {
 	statement.field == fields::TYPE && statement.value.as_text() == Some(name.as_str())
+}
+
+/// [`Statements::said_of_typed`], by looking at each entity of the type in turn.
+fn said_of_typed_one_by_one<'a, S: Statements + ?Sized>(
+	storage: &'a S,
+	name: &TypeName,
+	field: &FieldName,
+) -> Result<Vec<Recorded<'a>>, S::Error> {
+	let typed = storage.typed(name)?;
+	let entities: BTreeSet<EntityId> = typed.iter().map(|of| of.statement.entity).collect();
+	let mut said = Vec::new();
+	for entity in entities {
+		for id in storage.of_field(entity, field)? {
+			said.extend(storage.get(id)?);
+		}
+	}
+	said.sort_by_key(|recorded| recorded.statement.id);
+	Ok(said)
 }
 
 /// Whether the value of a statement is this content, whatever length it gives it.
@@ -1486,6 +1534,13 @@ impl<S: Statements> Statements for Layers<S> {
 		self.with_opened(ordinary, opened, |_| true)
 	}
 
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let Ok(opened) = self.opened.of_entity(entity);
+		let opened = self.unshadowed(opened.into_iter().flat_map(|(_, ids)| ids).collect())?;
+		let ordinary = self.ordinary.current_of_entity(entity)?;
+		self.with_opened(ordinary, opened, |_| true)
+	}
+
 	fn current_referring_to(
 		&self,
 		entity: EntityId,
@@ -1537,6 +1592,18 @@ impl<S: Statements> Statements for Layers<S> {
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
 		let ordinary = self.ordinary.typed(name)?;
 		self.with_all_opened(ordinary, |statement| is_typed(statement, name))
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let mut opened = self.opened.statements.values();
+		if opened.any(|(statement, _)| statement.field == *field || is_typed(statement, name)) {
+			return said_of_typed_one_by_one(self, name, field);
+		}
+		self.ordinary.said_of_typed(name, field)
 	}
 
 	fn current_in_range(
