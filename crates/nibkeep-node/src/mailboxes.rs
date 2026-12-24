@@ -361,7 +361,7 @@ pub(crate) fn connect_mailbox(
 		addresses: at.to_string(),
 		why,
 	};
-	let (sockets, why) = look_up(std::slice::from_ref(at));
+	let (sockets, why) = look_up(network, std::slice::from_ref(at));
 	if sockets.is_empty() {
 		return Err(not_reached(why));
 	}

@@ -22,7 +22,6 @@ fn people(device: &Device) -> Vec<String> {
 		.collect()
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "end-to-end: cargo end-to-end"]
 fn a_nas_joins_with_a_key_file_and_serves_the_library_as_a_service() {

@@ -1348,6 +1348,55 @@ impl Holding<'_> {
 	pub const APPEAR_WAIT: Duration = Duration::from_secs(5);
 }
 
+/// When a holder of the sync role lets go of it by itself, as a phone's app that syncs in
+/// the background does ([`hold_until`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Until {
+	/// When it lets go at the latest: then it starts no sync, and those under way end at
+	/// their next message, as its endpoint closes their connections. Stopped before, it
+	/// lets go so too.
+	pub end: Instant,
+	/// How long it waits for another replica, if it finds none and reaches no mailbox: it
+	/// lets go then, once it tried each mailbox, and each replica that states addresses.
+	pub alone: Duration,
+	/// How long it waits, once it synced with each replica it found, and tried those that
+	/// state addresses and its mailboxes, for another to appear or a change to come: it
+	/// lets go then.
+	pub settle: Duration,
+}
+
+impl Until {
+	/// How long it waits for another replica, by default.
+	pub const ALONE: Duration = Duration::from_secs(15);
+
+	/// How long it waits once it synced with each, by default.
+	pub const SETTLE: Duration = Duration::from_secs(5);
+
+	/// At `end` at the latest, with the waits of [`Until::ALONE`] and [`Until::SETTLE`].
+	#[must_use]
+	pub const fn at(end: Instant) -> Self {
+		Self {
+			end,
+			alone: Self::ALONE,
+			settle: Self::SETTLE,
+		}
+	}
+}
+
+/// Why a holder that [`hold_until`] runs let go of the sync role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldUntil {
+	/// It synced with each replica it found and each mailbox it reached, and nothing came
+	/// for a while.
+	Settled,
+	/// It found no other replica, and reached no mailbox, in time.
+	Alone,
+	/// Its time ended.
+	Ended,
+	/// It was stopped.
+	Stopped,
+}
+
 /// What the holder of the sync role did, for the program to show.
 #[derive(Debug)]
 pub enum Held {
@@ -1493,27 +1542,61 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(), NodeError> {
-	// Closed at once, so that what it records commits now: the library kept open only reads,
-	// and never holds a burst of changes, which would hold up the other programs' changes.
-	retry_in_use(OPEN_WAIT, || closed.open())?.record_own_endpoint((holding.now)(), &mut rng())?;
-	let watch = retry_in_use(OPEN_WAIT, || closed.open())?;
-	let records = watch.sync_records(rng())?;
-	let since = (holding.now)();
-	let mut state = Holding::state(watch, records, holding, since)?;
-	state.records.clear_holder()?;
-	state.records.set_holder(holding.program, None, since)?;
+	held(closed, role, holding, None, rng, told).map(|_| ())
+}
+
+/// Holds the sync role as [`hold`] does, but for a while, as `until` says, as a phone's app
+/// does in the background, where it has little time: it only syncs, and never checks,
+/// removes or backs up the replica's copies, nor repairs a space, which take long and are
+/// left to the programs that hold the role for long. It lets go of the role by itself once
+/// it synced with each replica it found, tried those that state addresses and its
+/// mailboxes, and nothing came for [`Until::settle`]; once it found none and reached no
+/// mailbox for [`Until::alone`]; or at [`Until::end`], or once `holding.stop` is set,
+/// when the syncs under way end at their next message, as its endpoint closes their
+/// connections. What those syncs received stays, as each change is kept as it comes.
+/// Returns why it let go.
+///
+/// # Errors
+///
+/// As [`hold`].
+pub fn hold_until<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	role: Role,
+	holding: &Holding<'_>,
+	until: &Until,
+	rng: &(dyn Fn() -> R + Sync),
+	told: &mut dyn FnMut(Held),
+) -> Result<HeldUntil, NodeError> {
+	held(closed, role, holding, Some(until), rng, told)
+}
+
+/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`.
+fn held<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	role: Role,
+	holding: &Holding<'_>,
+	until: Option<&Until>,
+	rng: &(dyn Fn() -> R + Sync),
+	told: &mut dyn FnMut(Held),
+) -> Result<HeldUntil, NodeError> {
+	// Holding for a while, it only syncs.
+	let upkeep = until.is_none();
+	let mut state = holding.begin(closed, rng)?;
 	// Set as the holder ends, even by an error, so that a check under way ends too.
 	let ending_flag = AtomicBool::new(false);
 	let ending = &ending_flag;
 	let held = std::thread::scope(|scope| {
-		let held = (|| -> Result<(), NodeError> {
+		let held = (|| -> Result<HeldUntil, NodeError> {
 			let (finished, done) = mpsc::channel::<Finished>();
 			// The failure that passes told last, until a step succeeds.
 			let mut failing: Option<String> = None;
 			loop {
-				let stopping = holding.stop.load(Ordering::SeqCst);
-				if stopping && state.idle() {
-					return Ok(());
+				let why = state.letting_go(holding, until);
+				let stopping = why.is_some();
+				if let Some(why) = why
+					&& state.idle()
+				{
+					return Ok(why);
 				}
 				// What the holder starts, then the syncs that others start. A failure that
 				// passes in the first leaves the endpoint as it was, which goes on answering
@@ -1522,7 +1605,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 					&mut state,
 					(scope, &finished),
 					(closed, holding, rng, ending),
-					stopping,
+					(stopping, upkeep),
 					told,
 				);
 				let whole = started.is_ok();
@@ -1565,13 +1648,15 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	});
 	let cleared = state.records.clear_holder();
 	drop(role);
-	held.and(cleared)
+	let why = held?;
+	cleared.map(|()| why)
 }
 
 /// Starts what the holder starts, between the syncs that others start: repairs, a look for
 /// backups, a share of checks, the endpoint, a sync with a replica due one, and a pass of
 /// removals, each but repairs on a thread of the scope, which tells `finished` once it ends.
-/// Whether it starts new work, and whether the network is lent.
+/// Whether it starts new work, and whether the network is lent. Without `upkeep`, as a
+/// holder for a while, it only syncs.
 fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 	state: &mut State,
 	(scope, finished): (
@@ -1584,12 +1669,12 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		&'env (dyn Fn() -> R + Sync),
 		&'env AtomicBool,
 	),
-	stopping: bool,
+	(stopping, upkeep): (bool, bool),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(bool, bool), NodeError> {
-	let starting = !stopping && !state.repairing(holding, told)?;
+	let starting = !stopping && (!upkeep || !state.repairing(holding, told)?);
 	// A look for the person's backups, which updates those found.
-	if let Some(present) = state.backups_due(!starting) {
+	if upkeep && let Some(present) = state.backups_due(!starting) {
 		let finished = finished.clone();
 		scope.spawn(move || {
 			let look = run_backups(closed, holding, ending, &present, rng);
@@ -1597,7 +1682,7 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		});
 	}
 	// A share of the replica's copies to check, when one is due.
-	if starting && !state.checking && Instant::now() >= state.check_at {
+	if upkeep && starting && !state.checking && Instant::now() >= state.check_at {
 		state.checking = true;
 		let finished = finished.clone();
 		scope.spawn(move || {
@@ -1647,10 +1732,11 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 	}
 	// A pass of removals, when one is due and no sync to start is, as a sync of
 	// its own: the replicas asked to prove their copies are connected to.
-	if let Some(network) = state
-		.network
-		.clone()
-		.filter(|_| !lend && starting && !state.connecting)
+	if upkeep
+		&& let Some(network) = state
+			.network
+			.clone()
+			.filter(|_| !lend && starting && !state.connecting)
 		&& Instant::now() >= state.remove_at
 	{
 		state.connecting = true;
@@ -1920,6 +2006,18 @@ struct State {
 	answers_by: BTreeMap<[u8; 32], usize>,
 	/// How its endpoint stands with the relay that the replica states.
 	relay: RelayWatch,
+	/// When it took the role.
+	began: Instant,
+	/// The replicas, by endpoint, that a sync with ended since it took the role, whatever
+	/// it did, but for those not reached at the addresses that they state.
+	tried: BTreeSet<[u8; 32]>,
+	/// When it last reached a replica or a mailbox, if it did since it took the role.
+	reached: Option<Instant>,
+	/// When the last sync ended, or the role was taken.
+	last: Instant,
+	/// When it closed its endpoint's connections, as a holder for a while does as it lets
+	/// go.
+	cut: Option<Instant>,
 }
 
 /// How the holder's endpoint stands with the relay that the replica states, and what the
@@ -1935,6 +2033,25 @@ struct RelayWatch {
 }
 
 impl Holding<'_> {
+	/// The holder as it begins, once it recorded its endpoint, and itself as the holder.
+	fn begin<R: CryptoRng + Send + 'static>(
+		&self,
+		closed: &Closed,
+		rng: &(dyn Fn() -> R + Sync),
+	) -> Result<State, NodeError> {
+		// Closed at once, so that what it records commits now: the library kept open only
+		// reads, and never holds a burst of changes, which would hold up the other programs'
+		// changes.
+		retry_in_use(OPEN_WAIT, || closed.open())?.record_own_endpoint((self.now)(), &mut rng())?;
+		let watch = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let records = watch.sync_records(rng())?;
+		let since = (self.now)();
+		let state = Self::state(watch, records, self, since)?;
+		state.records.clear_holder()?;
+		state.records.set_holder(self.program, None, since)?;
+		Ok(state)
+	}
+
 	fn state(
 		watch: Library,
 		records: Records,
@@ -1964,6 +2081,11 @@ impl Holding<'_> {
 			answers: 0,
 			answers_by: BTreeMap::new(),
 			relay: RelayWatch::default(),
+			began: Instant::now(),
+			tried: BTreeSet::new(),
+			reached: None,
+			last: Instant::now(),
+			cut: None,
 		})
 	}
 }
@@ -1972,6 +2094,56 @@ impl State {
 	/// Whether no sync, check or look for backups runs.
 	const fn idle(&self) -> bool {
 		self.running == 0 && !self.checking && !self.backing_up
+	}
+
+	/// Why the holder lets go of the role now, if it does: once stopped, or for a holder for
+	/// a while, as `until` says. Holding for a while, the syncs under way end at once then.
+	fn letting_go(&mut self, holding: &Holding<'_>, until: Option<&Until>) -> Option<HeldUntil> {
+		let why = if holding.stop.load(Ordering::SeqCst) {
+			Some(HeldUntil::Stopped)
+		} else {
+			until.and_then(|until| self.until(until, Instant::now()))
+		};
+		if why.is_some() && until.is_some() {
+			self.cut();
+		}
+		why
+	}
+
+	/// Why a holder for a while, as `until` says, lets go now, if it does: at its end; or,
+	/// with no sync under way, asked for or still to start by itself, once it found no other
+	/// replica and reached no mailbox in time, or synced with each it found and nothing came
+	/// for a while.
+	fn until(&self, until: &Until, now: Instant) -> Option<HeldUntil> {
+		if now >= until.end {
+			return Some(HeldUntil::Ended);
+		}
+		if !self.idle() || self.connecting || !self.asks.is_empty() || self.holder.awaits() {
+			return None;
+		}
+		if self.holder.present.is_empty() && self.reached.is_none() {
+			return (now >= self.began + until.alone).then_some(HeldUntil::Alone);
+		}
+		// One that appeared is connected to after its wait, and a change that came is
+		// passed on once the changes are quiet.
+		let synced = self
+			.holder
+			.present
+			.keys()
+			.all(|endpoint| self.tried.contains(endpoint));
+		(synced && self.holder.grew.is_none() && now >= self.last + until.settle)
+			.then_some(HeldUntil::Settled)
+	}
+
+	/// Closes the connections of its endpoint, once, so that the syncs under way end at
+	/// their next message.
+	fn cut(&mut self) {
+		if self.cut.is_none()
+			&& let Some(network) = &self.network
+		{
+			network.close_connections();
+			self.cut = Some(Instant::now());
+		}
 	}
 
 	/// Whether a repair is due: a check or a read, in this program or another, found a space
@@ -2322,6 +2494,7 @@ impl State {
 			return self.pass_ended((pass, kept), holding, told);
 		}
 		self.no_longer_waits(&ended);
+		self.last = Instant::now();
 		// What the sync brought counts as having come before its end, and what another
 		// program changed meanwhile, such as the relay that the replica states, is followed.
 		if self.watch.catch_up()? {
@@ -2335,6 +2508,8 @@ impl State {
 			| Finished::Removed(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept, _) => {
+				self.tried.insert(answered.endpoint);
+				self.reached = Some(self.last);
 				if let (Some(replica), Some(kept)) = (&answered.replica, kept) {
 					let synced = counts(&answered.synced);
 					self.holder.synced(answered.endpoint, &synced, kept);
@@ -2349,6 +2524,11 @@ impl State {
 			}
 			Finished::Synced(Ok((synced, through)), kept, asked) => {
 				for with in synced {
+					if let Some(endpoint) = with.replica.endpoint
+						&& !matches!(with.synced, Err(NodeError::NotReached { .. }))
+					{
+						self.tried.insert(endpoint);
+					}
 					if !tried(&with) {
 						continue;
 					}
@@ -2361,6 +2541,7 @@ impl State {
 						told(Held::Synced(with));
 						continue;
 					}
+					self.reached = Some(self.last);
 					if let Some(endpoint) = with.replica.endpoint {
 						let counted = counts(&with.synced);
 						self.holder.synced(endpoint, &counted, kept);
@@ -2373,6 +2554,9 @@ impl State {
 					Ok(through) => {
 						for with in through {
 							self.holder.mailbox_synced(&with, kept);
+							if !matches!(with.synced, Err(NodeError::NotReached { .. })) {
+								self.reached = Some(self.last);
+							}
 							told(Held::Mailbox(with));
 						}
 					}
@@ -2514,6 +2698,29 @@ impl Holder {
 		self.seen
 			.retain(|mailbox, _| self.mailboxes.contains(mailbox));
 		due
+	}
+
+	/// Whether a sync that it starts by itself is still to come: with a mailbox, or with a
+	/// replica at the addresses that it states, that it did not begin since the while after
+	/// the role is taken; or with a mailbox that has not seen a change that came since.
+	fn awaits(&self) -> bool {
+		let Some(from) = self.taken.map(|taken| taken + self.appear_wait) else {
+			return false;
+		};
+		let mailbox = self.mailboxes.iter().any(|mailbox| {
+			let behind = self.seen.get(mailbox).is_none_or(|seen| *seen < self.kept);
+			self.began.get(mailbox).is_none_or(|began| {
+				*began < from || (behind && self.changed.is_some_and(|changed| *began < changed))
+			})
+		});
+		mailbox
+			|| self.peers.iter().any(|peer| {
+				!peer.addresses.is_empty()
+					&& peer.endpoint.is_some_and(|endpoint| {
+						!self.present.contains_key(&endpoint)
+							&& self.tried.get(&endpoint).is_none_or(|tried| *tried < from)
+					})
+			})
 	}
 
 	/// Notes a sync with a mailbox, which began when the replica kept `kept` changes: once

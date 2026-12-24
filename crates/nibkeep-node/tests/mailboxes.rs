@@ -4,6 +4,7 @@
 //! computer, and the libraries connect to it over localhost.
 
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use nibkeep_model::{
 use nibkeep_net::testing::TestMailbox;
 use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order, Plan};
 use nibkeep_node::{
-	Address, DEFAULT_KEPT, ForwardsAlone, Library, LinkKind, MailboxAsk, MailboxRecord,
+	Address, DEFAULT_KEPT, ForwardsAlone, HeldUntil, Library, LinkKind, MailboxAsk, MailboxRecord,
 	MailboxSyncedWith, MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker,
 	UsedMailbox, ask_mailbox, join_by_link, link_with_guest, mailbox_state, move_mailbox,
 	open_mailbox, renew_mailbox, sync_with_mailboxes,
@@ -24,7 +25,10 @@ use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_testkit::TestRng;
 
 use crate::common::devices::bytes;
-use crate::common::holders::{Stops, Told, clock, free_port, hold, paired, told, wait_until};
+use crate::common::holders::{
+	A_WHILE, PATIENCE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
+	wait_until,
+};
 use crate::common::{
 	forge, invite_member, now, own_key, own_record, pair_device, protection, sync_in_memory,
 	unique_folder, user_library,
@@ -1211,6 +1215,91 @@ fn the_holder_of_the_sync_role_syncs_with_the_mailboxes() {
 	);
 	let recorded = records.mailboxes().expect("reads");
 	assert!(recorded.values().all(|record| record.error.is_some()));
+}
+
+/// A laptop and a desk that use one mailbox on `relay`, in which the laptop left a file that
+/// the desk has not seen: the devices, and the file's content.
+fn a_file_left_in_a_mailbox(name: &str, relay: &TestMailbox) -> (Paired, Hash) {
+	let devices = paired(name);
+	let mut rng = TestRng::new(name);
+	let (_, link) = mailbox_link(relay, 5);
+	let mut laptop = devices.laptop.open().expect("opens");
+	{
+		let mut desk = devices.desk.open().expect("opens");
+		open(&mut laptop, &link, DEFAULT_KEPT, &mut rng);
+		let (first, second) = sync_in_memory(&mut laptop, &mut desk, clock(), (0, 1));
+		first.expect("syncs");
+		second.expect("syncs");
+	}
+	let personal = laptop.personal_space();
+	let content = add_file(&mut laptop, personal, (6, 800), clock());
+	through_mailboxes(&mut laptop, clock());
+	(devices, content)
+}
+
+/// Whether the desk of `devices` holds the file `content`, as [`a_file_left_in_a_mailbox`]
+/// made it.
+fn desk_holds(devices: &Paired, content: &Hash) -> bool {
+	let desk = devices.desk.open().expect("opens");
+	let read = desk
+		.file_content(desk.personal_space(), content, 1 << 20)
+		.expect("reads");
+	read == Some(bytes(6, 800))
+}
+
+#[test]
+fn a_holder_for_a_while_that_finds_nobody_syncs_with_its_mailboxes_and_lets_go() {
+	let relay = TestMailbox::start(&[6; 32]);
+	let (devices, content) = a_file_left_in_a_mailbox("for a while, a mailbox", &relay);
+	let on_desk = Told::default();
+	let (why, took) = hold_for_a_while(&devices.desk, Vec::new(), A_WHILE, &on_desk);
+	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
+	assert_eq!(why, HeldUntil::Settled, "it was not alone");
+	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(desk_holds(&devices, &content), "the file came");
+}
+
+#[test]
+fn a_holder_for_a_while_that_finds_a_device_syncs_with_its_mailboxes_too() {
+	let relay = TestMailbox::start(&[7; 32]);
+	let name = "for a while, a device and a mailbox";
+	let (devices, _) = a_file_left_in_a_mailbox(name, &relay);
+	let laptop = devices.laptop.open().expect("opens").endpoint();
+	let port = free_port();
+	let known = vec![(laptop, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))])];
+	let stop = AtomicBool::new(false);
+	let (on_laptop, on_desk) = (Told::default(), Told::default());
+	let (why, took) = std::thread::scope(|scope| {
+		scope.spawn(|| hold(&devices.laptop, port, &stop, &on_laptop));
+		let _stops = Stops(&stop);
+		wait_until("the laptop's holder starts", || {
+			told(&on_laptop, "started", "")
+		});
+		hold_for_a_while(&devices.desk, known, A_WHILE, &on_desk)
+	});
+	assert!(told(&on_desk, "Synced(", "synced: Ok("), "{on_desk:?}");
+	assert!(told(&on_desk, "Mailbox(", "synced: Ok("), "{on_desk:?}");
+	assert_eq!(why, HeldUntil::Settled);
+	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+}
+
+#[test]
+fn a_holder_for_a_while_ends_a_call_to_a_mailbox_at_its_end() {
+	let relay = TestMailbox::start(&[8; 32]);
+	let (devices, _) = a_file_left_in_a_mailbox("for a while, a silent relay", &relay);
+	// At the relay's address, nothing answers any more, so that the call waits for seconds.
+	let at: SocketAddr = relay.at().parse().expect("an address");
+	drop(relay);
+	let silent = UdpSocket::bind(at).expect("binds");
+	let on_desk = Told::default();
+	let time = Duration::from_secs(5);
+	let (why, took) = hold_for_a_while(&devices.desk, Vec::new(), time, &on_desk);
+	drop(silent);
+	assert_eq!(why, HeldUntil::Ended);
+	assert!(
+		took < time + Duration::from_secs(5),
+		"the call ended at the end, after {took:?}"
+	);
 }
 
 /// A day, in milliseconds.

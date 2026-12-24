@@ -255,6 +255,7 @@ pub fn lock_secrets() {
 /// itself ([`crate::App::let_go`]).
 pub fn let_go() {
 	syncing::stop_serving();
+	crate::background::stop();
 	pairing::stop_adding();
 	joining::stop();
 	copies::forget();

@@ -71,7 +71,7 @@ fn recovery_leaves_the_library_locked_if_locked_as_it_comes_back() {
 }
 
 /// Syncs the library held with its mailboxes, after opening the one that `open` gives.
-fn synced_with_mailboxes(relay: &TestMailbox, open: Option<MailboxId>) {
+pub(crate) fn synced_with_mailboxes(relay: &TestMailbox, open: Option<MailboxId>) {
 	with_open(|library| {
 		let network = library.network(NetworkOptions {
 			discovery: false,

@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use crate::common::devices::Devices;
 use crate::common::holders::{
-	Stops, Told, caller, clock, free_port, hold, paired, told, wait_until,
+	A_WHILE, PATIENCE, Stops, Told, caller, clock, free_port, hold, hold_for_a_while, paired, told,
+	wait_until,
 };
 use crate::common::{invite_member, now, sync_in_memory, today, user_library};
 use nibkeep_model::{Value, fields};
 use nibkeep_net::{Network, Options};
 use nibkeep_node::{
-	Address, Addresses, Closed, Edit, Library, MemberRole, NodeError, sync_with_others,
+	Address, Addresses, Closed, Edit, HeldUntil, Library, MemberRole, NodeError, sync_with_others,
 };
 use nibkeep_testkit::TestRng;
 
@@ -352,6 +353,44 @@ fn an_address_where_another_endpoint_answers_is_not_reached() {
 			.expect("accepts")
 			.is_none()
 	);
+}
+
+#[test]
+fn a_holder_for_a_while_connects_to_a_device_at_its_address_before_it_lets_go() {
+	let devices = paired("for a while, an address");
+	let port = free_port();
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&[&format!("127.0.0.1:{port}")],
+	);
+	let stop = AtomicBool::new(false);
+	let (on_laptop, on_desk) = (Told::default(), Told::default());
+	let (why, took) = std::thread::scope(|scope| {
+		scope.spawn(|| hold(&devices.desk, port, &stop, &on_desk));
+		let _stops = Stops(&stop);
+		wait_until("the desk's holder starts", || told(&on_desk, "started", ""));
+		hold_for_a_while(&devices.laptop, Vec::new(), A_WHILE, &on_laptop)
+	});
+	assert!(told(&on_laptop, "Synced(", "synced: Ok("), "{on_laptop:?}");
+	assert_eq!(why, HeldUntil::Settled, "it was not alone");
+	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+}
+
+#[test]
+fn a_holder_for_a_while_that_reaches_nobody_at_an_address_was_alone() {
+	let devices = paired("for a while, nobody at an address");
+	// A name that does not resolve fails at once.
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&["unresolvable.invalid:53300"],
+	);
+	let on_laptop = Told::default();
+	let (why, took) = hold_for_a_while(&devices.laptop, Vec::new(), A_WHILE, &on_laptop);
+	assert!(told(&on_laptop, "Synced(", "NotReached"), "{on_laptop:?}");
+	assert_eq!(why, HeldUntil::Alone);
+	assert!(took < PATIENCE, "let go after {took:?}");
 }
 
 #[test]
