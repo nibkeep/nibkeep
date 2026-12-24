@@ -18,7 +18,9 @@ use nibkeep_model::storage::Overlay;
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
-use nibkeep_store::{Damage, Repaired, StoreError, StoredLog, Ticks, found_damaged, log_path};
+use nibkeep_store::{
+	Damage, Repaired, ReplicaBlobs, StoreError, StoredLog, Ticks, found_damaged, log_path,
+};
 use nibkeep_time::Timestamp;
 
 use crate::engines;
@@ -608,6 +610,11 @@ impl Library {
 		let info = Info::read(&directory.join(INFO))?;
 		let replica = key_file.replica(&compartment)?;
 		let code_types = code_types();
+		let blobs = ReplicaBlobs::of(directory);
+		if blobs.found_damaged() {
+			// A database of small blobs that another program has open is used as it is.
+			let _ = blobs.repair();
+		}
 		let mut spaces = BTreeMap::new();
 		for (&id, epochs) in &replica.spaces {
 			let log = log_path(directory, id);

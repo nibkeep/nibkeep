@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nibkeep_base::{Hash, SpaceId};
 
+use crate::error::StoreError;
 use crate::file::{blob_keys_in, kept_blobs_in};
-use crate::small::{self, SmallBlob, SmallBlobs};
+use crate::small::{self, RepairedBlobs, SmallBlob, SmallBlobs};
 
 /// The name of the directory of a replica's sealed blobs.
 const BLOBS: &str = "blobs";
@@ -309,6 +310,11 @@ impl Blobs {
 			let _ = fs::remove_file(self.aside(&sealed));
 		}
 		Ok(())
+	}
+
+	/// Closes the database of small blobs, until it is needed again.
+	pub(crate) fn close_small(&self) {
+		self.small.close();
 	}
 
 	/// Notes that the keys of these blobs, which this space wrote, are saved now.
@@ -850,6 +856,37 @@ impl ReplicaBlobs {
 		Ok(found)
 	}
 
+	/// Whether this program or another found the database of small blobs damaged, by checks or
+	/// reads, and none repaired it yet.
+	#[must_use]
+	pub fn found_damaged(&self) -> bool {
+		small::found_damaged(&self.replica)
+	}
+
+	/// What SQLite finds wrong in the database of small blobs, which it reads in full; anything
+	/// is noted for a repair.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read, but for its damage.
+	pub fn check_database(&self) -> io::Result<Vec<String>> {
+		small::check(&self.replica)
+	}
+
+	/// Writes the database of small blobs anew, with those that still read and have their
+	/// sealed hashes, and puts it in the damaged one's place.
+	///
+	/// # Errors
+	///
+	/// Returns [`StoreError::InUse`] if a program has the database open, this one too
+	/// ([`crate::StoredLog::close_small_blobs`]), and an error if the new one cannot be written,
+	/// which leaves the old one as it was.
+	pub fn repair(&self) -> Result<RepairedBlobs, StoreError> {
+		self.small.close();
+		let lock = lock_in(&self.replica)?;
+		small::repair(&self.replica, &lock)?.ok_or(StoreError::InUse)
+	}
+
 	/// Settles the small blobs whose writers have not said that they saved their keys, as after
 	/// a crash, at `wall_millis`: one that a space keeps a key for is like any other, and one
 	/// without a key goes once it is a day old. Does nothing while a space's log file cannot be
@@ -1050,7 +1087,7 @@ fn files_up_to(directory: &Path, most: usize) -> Option<BTreeSet<String>> {
 	Some(names)
 }
 
-fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+pub(crate) fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 	match result {
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
 		other => other,

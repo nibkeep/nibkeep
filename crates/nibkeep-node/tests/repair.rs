@@ -1,7 +1,7 @@
 //! Repairing a damaged log file: the regular check finds the damage, the library takes in
 //! again what still reads, alone, and a sync brings back what was lost; opening and
-//! verifying repair too, and the holder of the sync role repairs between syncs
-//! ([technical design: checking and repair]).
+//! verifying repair too, and the holder of the sync role repairs between syncs. A damaged
+//! database of small blobs likewise ([technical design: checking and repair]).
 //!
 //! [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 
@@ -260,7 +260,7 @@ fn hold(
 	(port, other): (u16, ([u8; 32], u16)),
 	check: Pace,
 	stop: &AtomicBool,
-	repairs: &Mutex<Vec<(SpaceId, Result<Repair, String>)>>,
+	repairs: &Mutex<Vec<Held>>,
 ) {
 	let role = Role::take(closed).expect("takes").expect("free");
 	let clock = || now() + 200_000;
@@ -287,11 +287,8 @@ fn hold(
 		&holding,
 		&|| TestRng::new("a holder's thread"),
 		&mut |held| {
-			if let Held::Repaired { space, repaired } = held {
-				repairs
-					.lock()
-					.expect("locks")
-					.push((space, repaired.map_err(|error| error.to_string())));
+			if matches!(held, Held::Repaired { .. } | Held::RepairedSmallBlobs(_)) {
+				repairs.lock().expect("locks").push(held);
 			}
 		},
 	)
@@ -357,9 +354,12 @@ fn the_holder_repairs_a_log_file_that_its_check_finds_damaged_and_syncs() {
 		});
 		{
 			let repairs = repairs.lock().expect("locks");
-			assert_eq!(repairs[0].0, damaged.space);
 			assert!(
-				matches!(&repairs[0].1, Ok(Repair::Log(Repaired { lost, .. })) if *lost == damaged.changes),
+				matches!(
+					&repairs[0],
+					Held::Repaired { space, repaired: Ok(Repair::Log(Repaired { lost, .. })) }
+						if *space == damaged.space && *lost == damaged.changes
+				),
 				"{repairs:?}"
 			);
 		}
@@ -425,4 +425,146 @@ fn damage_that_another_program_found_is_repaired_by_this_one() {
 	sync(&mut laptop, &mut desk, now() + 110_000);
 	assert_eq!(found(&desk, "Grace"), 1);
 	assert_eq!(found(&desk, "Hedy"), 1);
+}
+
+/// How many small files the laptop adds for the tests of their blobs' database.
+const SMALL: usize = 60;
+
+/// A laptop's library and a desk's, paired, which both hold [`SMALL`] small files, closed, with
+/// the desk's folder. A round of checks began on the desk so long ago that all of it is due.
+fn with_small_files(name: &str, rng: &mut TestRng) -> (Closed, Closed, PathBuf) {
+	let (_, mut laptop) = library(&format!("{name} laptop"), rng);
+	let directory =
+		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name} desk"));
+	fs::remove_dir(&directory).expect("removes");
+	let code = PairingCode::generate(rng);
+	let (paired, joined) = pair_with(&mut laptop, &directory, &code, &code, rng);
+	paired.expect("paired");
+	let mut desk = joined.expect("joined").library;
+	let space = laptop.personal_space();
+	let folder =
+		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name} files"));
+	for n in 0..SMALL {
+		let path = folder.join(format!("note {n}.txt"));
+		fs::write(&path, nibkeep_testkit::noise(&n.to_string(), 3_000)).expect("writes");
+		laptop
+			.add_file(space, &path, now() + 50_000, rng)
+			.expect("adds");
+	}
+	sync(&mut laptop, &mut desk, now() + 55_000);
+	let records = desk.sync_records(TestRng::new("records")).expect("records");
+	desk.check_copies(
+		&records,
+		&|| now() - nibkeep_node::ROUND_MILLIS,
+		QUICK,
+		&|| false,
+	)
+	.expect("begins a round");
+	let desk = desk.close();
+	assert_eq!(small_blobs(&directory), SMALL);
+	(laptop.close(), desk, directory)
+}
+
+/// How many small blobs the database of a replica holds, read past the store.
+fn small_blobs(directory: &Path) -> usize {
+	let count: i64 = rusqlite::Connection::open(blob_database(directory))
+		.expect("opens")
+		.query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
+		.expect("reads");
+	usize::try_from(count).expect("a count")
+}
+
+fn blob_database(directory: &Path) -> PathBuf {
+	Library::replica_folder(directory)
+		.expect("a replica")
+		.join("blobs.sqlite")
+}
+
+/// Writes over some pages of the rows of the closed database of a replica's small blobs.
+fn damage_small_blobs(directory: &Path) {
+	let path = blob_database(directory);
+	let mut bytes = fs::read(&path).expect("reads");
+	bytes[30 * 4096..40 * 4096].fill(0xa5);
+	fs::write(path, bytes).expect("writes");
+}
+
+#[test]
+fn verifying_repairs_a_damaged_database_of_small_blobs() {
+	let mut rng = TestRng::new("small blobs verified");
+	let (laptop, desk, directory) = with_small_files("small blobs verified", &mut rng);
+	let (mut laptop, mut desk) = (laptop.open().expect("opens"), desk.open().expect("opens"));
+	damage_small_blobs(&directory);
+	let report = desk.verify(now() + 60_000).expect("verifies");
+	assert!(
+		matches!(report.small_blobs.as_slice(), [Problem::SmallBlobs(_), ..]),
+		"{report:?}"
+	);
+	let repaired = report.repaired_blobs.expect("repaired");
+	assert_eq!(repaired.kept + repaired.lost, SMALL);
+	assert!((5..=10).contains(&repaired.lost), "{repaired:?}");
+	assert!(!desk.small_blobs_damaged());
+	assert_eq!(small_blobs(&directory), repaired.kept);
+	// The next sync brings back what was lost.
+	sync(&mut laptop, &mut desk, now() + 70_000);
+	assert_eq!(small_blobs(&directory), SMALL);
+	assert!(desk.verify(now() + 80_000).expect("verifies").is_sound());
+}
+
+#[test]
+fn a_library_that_opens_repairs_small_blobs_found_damaged_before() {
+	let mut rng = TestRng::new("small blobs opened");
+	let (laptop, desk, directory) = with_small_files("small blobs opened", &mut rng);
+	{
+		let desk = desk.open().expect("opens");
+		damage_small_blobs(&directory);
+		for n in 0..SMALL {
+			let content = nibkeep_base::Hash::of(&nibkeep_testkit::noise(&n.to_string(), 3_000));
+			let _ = desk.file_content(desk.personal_space(), &content, u64::MAX);
+		}
+		assert!(desk.small_blobs_damaged(), "a read met the damage");
+	}
+	let mut desk = desk.open().expect("opens");
+	assert!(!desk.small_blobs_damaged());
+	let kept = small_blobs(&directory);
+	assert!((SMALL - 10..SMALL).contains(&kept), "{kept} kept");
+	sync(
+		&mut laptop.open().expect("opens"),
+		&mut desk,
+		now() + 70_000,
+	);
+	assert_eq!(small_blobs(&directory), SMALL);
+}
+
+#[test]
+fn the_holder_repairs_small_blobs_that_its_check_finds_damaged_and_syncs() {
+	let mut rng = TestRng::new("the holder repairs small blobs");
+	let (laptop, desk, directory) = with_small_files("the holder repairs small blobs", &mut rng);
+	let endpoints = [
+		laptop.open().expect("opens").endpoint(),
+		desk.open().expect("opens").endpoint(),
+	];
+	damage_small_blobs(&directory);
+	let ports = [free_port(), free_port()];
+	let stop = AtomicBool::new(false);
+	let (repairs, ignored) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+	std::thread::scope(|scope| {
+		scope.spawn(|| {
+			let other = (endpoints[1], ports[1]);
+			hold(&laptop, (ports[0], other), Pace::DEFAULT, &stop, &ignored);
+		});
+		scope.spawn(|| {
+			let other = (endpoints[0], ports[0]);
+			hold(&desk, (ports[1], other), QUICK, &stop, &repairs);
+		});
+		let _stops = Stops(&stop);
+		wait_until("the desk's holder repairs its small blobs", || {
+			(repairs.lock().expect("locks").iter()).any(
+				|held| matches!(held, Held::RepairedSmallBlobs(Ok(repaired)) if repaired.lost > 0),
+			)
+		});
+		wait_until("the desk holds all again", || {
+			small_blobs(&directory) == SMALL
+		});
+		stop.store(true, Ordering::SeqCst);
+	});
 }

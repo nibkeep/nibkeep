@@ -32,6 +32,7 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `places.sqlite`, `places.lock` | The index of the replica's places, and the lock that recording and writing them take (section 1.5) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
 | `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, and to move one aside after a check ([section 3](#3-blobs)) |
+| `blobs.damaged`, `blobs.repaired` | There from when a program found `blobs.sqlite` damaged until it is repaired, empty; and the new one that a repair writes ([section 3](#3-blobs)) |
 | `damaged/` | Sealed blobs that checks found damaged, moved aside until an intact copy takes their place ([section 3](#3-blobs)) |
 | `kept/` | On a device that waits before purging, sealed blobs whose keys a purge destroyed, kept apart until the wait ends ([section 3](#3-blobs)) |
 | `spaces/` | The spaces |
@@ -454,7 +455,15 @@ A received blob, whose key came before it, gets no row of `unnamed`. So a blob w
 - `nib verify`, which opens each blob with its key, moves a copy aside only if its bytes differ from its sealed hash: intact bytes that do not open to the content mean a wrong key.
 - Checks of plain copies on the device, originals kept where found and checkouts' copies, are in their space's `place_checks`. A copy is read in full only while its size and modification time are as recorded, before and after the read; one that then does not hold its content is damaged, and never written over.
 
-- If SQLite finds `blobs.sqlite` damaged, a program that holds the sync role writes a new one under `blobs.lock`, with the rows that read and have their sealed hashes, and puts it in place. The others are blobs that the replica lacks. Whoever takes `blobs.lock` looks whether the database it has open is still the one in place, and opens it again if not, so nothing is written to the old one. Each program holds the file `blobs.open` shared while it has the database open, and the repair takes it exclusively before it puts the new one in place, so it waits until no program has the old one open. Before that, it deletes the old one's `-wal` and `-shm`, once it has read what they hold.
+- If SQLite finds `blobs.sqlite` damaged, the program that met the damage closes it and makes the empty file `blobs.damaged`. What still reads there is read until the repair.
+
+**Repairing `blobs.sqlite`.** While `blobs.damaged` is there, a program that opens the replica, the holder of the sync role once no sync is under way ([Sync](sync.md#5-the-sync-role)), and `nib verify`, which reads the whole database first, write it anew. Each program holds the file `blobs.open` shared while it has the database open. The repair takes `blobs.lock` and then `blobs.open` exclusively, or leaves the repair for later if another program holds that; a program that opens the database meanwhile waits up to five seconds.
+
+1. It writes a new database, `blobs.repaired`, in place of any that a crash left, with each blob whose row reads and whose bytes have its sealed hash, and with their rows of `unnamed`. Rows are read one by one, each found by its number, so that damage in one part of the file leaves the others readable.
+2. It moves the new one's write-ahead log into it, and deletes the old one's `-wal` and `-shm`, which would count as the new one's.
+3. It renames the new one over the old one, and deletes `blobs.damaged`.
+
+The blobs it could not keep are ones that the replica lacks, which a sync brings again.
 
 **Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, unless another space of the replica keeps a key for it ([Storage policies](policies.md#7-removing-copies)).
 

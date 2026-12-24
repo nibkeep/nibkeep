@@ -2089,9 +2089,27 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 			})
 			.collect();
 		return print_json(
-			&json!({ "sound": report.is_sound(), "spaces": spaces }),
+			&json!({
+				"sound": report.is_sound(),
+				"spaces": spaces,
+				"small_blobs": {
+					"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
+					"repaired": report.repaired_blobs.map(|repaired| {
+						json!({ "kept": repaired.kept, "lost": repaired.lost })
+					}),
+				},
+			}),
 			output,
 		);
+	}
+	if !report.small_blobs.is_empty() || report.repaired_blobs.is_some() {
+		writeln!(output, "Small blobs, which the spaces share: damaged")?;
+		for found in &report.small_blobs {
+			writeln!(output, "  {}", problem(found))?;
+		}
+		if let Some(repaired) = &report.repaired_blobs {
+			writeln!(output, "  {}", blobs_repair_text(repaired))?;
+		}
 	}
 	for space in &report.spaces {
 		let waiting = if space.waiting == 0 {
@@ -2165,6 +2183,18 @@ fn repair_text(repair: &nibkeep_node::Repair) -> String {
 	}
 }
 
+/// What a repair of the database of small blobs made good, in words.
+fn blobs_repair_text(repaired: &nibkeep_node::RepairedBlobs) -> String {
+	let kept = count(repaired.kept, "blob", "blobs");
+	match repaired.lost {
+		0 => format!("their database was repaired, with {kept} kept"),
+		lost => format!(
+			"their database was repaired: {kept} kept and {lost} lost, which the next sync brings again from other devices that hold {}",
+			if lost == 1 { "it" } else { "them" }
+		),
+	}
+}
+
 /// What a repair made good, in JSON.
 fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
 	match repair {
@@ -2204,7 +2234,8 @@ fn problem(problem: &Problem) -> String {
 		Problem::UnknownFile(path) => format!("{} is not a sealed blob", path.display()),
 		Problem::Unchecked(error) => format!("the checks could not finish: {error}"),
 		Problem::StateFile(found) => format!("the state file is damaged: {found}"),
-		Problem::RepairWaits => "another program has the space open, so the damage waits for its repair: run `nib verify` again once none has, or the program that syncs this device repairs it when its checks find it".to_owned(),
+		Problem::SmallBlobs(found) => format!("their database is damaged: {found}"),
+		Problem::RepairWaits => "another program has it open, so the damage waits for its repair: run `nib verify` again once none has, or the program that syncs this device repairs it when its checks find it".to_owned(),
 		Problem::NotRepaired(error) => format!("repairing the damage failed: {error}"),
 		_ => "something else is wrong".to_owned(),
 	}
@@ -7241,6 +7272,16 @@ pub(crate) fn held(
 			};
 			progress(&text, json, output)
 		}
+		nibkeep_node::Held::RepairedSmallBlobs(repaired) => {
+			let text = match repaired {
+				Ok(repaired) => blobs_repair_text(repaired),
+				Err(error) if error.in_use() => {
+					"their database is damaged, and waits for its repair until no other program has it open".to_owned()
+				}
+				Err(error) => format!("repairing their database failed: {error}"),
+			};
+			progress(&format!("Small blobs: {text}."), json, output)
+		}
 		nibkeep_node::Held::Removed(pass) => removal_pass(pass, json, output),
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
@@ -8390,6 +8431,8 @@ mod tests {
 					),
 				],
 			}],
+			small_blobs: vec![Problem::SmallBlobs("page 4 is never used".to_owned())],
+			repaired_blobs: Some(nibkeep_node::RepairedBlobs { kept: 9, lost: 2 }),
 		};
 		let mut output = Vec::new();
 		report(&found, false, &mut output).expect("prints");
@@ -8397,6 +8440,9 @@ mod tests {
 			String::from_utf8(output).expect("UTF-8"),
 			format!(
 				"\
+Small blobs, which the spaces share: damaged
+  their database is damaged: page 4 is never used
+  their database was repaired: 9 blobs kept and 2 lost, which the next sync brings again from other devices that hold them
 Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index

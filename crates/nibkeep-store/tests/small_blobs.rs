@@ -1,13 +1,16 @@
 //! Small sealed blobs, which are rows of one database that a replica's spaces share: saved
 //! together, noted until their keys are saved, moved there from files, set aside and kept
-//! apart as files, deleted without a trace, and read from a copy of the replica.
+//! apart as files, deleted without a trace, read from a copy of the replica, and saved from a
+//! database that was damaged.
 
 use std::fs;
 use std::path::PathBuf;
 
 use nibkeep_base::Hash;
 use nibkeep_log::WrappedBlobKey;
-use nibkeep_store::{CopiedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog, place_in};
+use nibkeep_store::{
+	CopiedBlobs, RepairedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog, place_in,
+};
 use rusqlite::Connection;
 
 use crate::blobs::{Device, contains, hex, large, read, rows, start};
@@ -497,4 +500,168 @@ fn a_database_of_a_later_version_is_refused_and_not_written() {
 		.query_row("PRAGMA user_version", [], |row| row.get(0))
 		.expect("reads");
 	assert_eq!(version, 2);
+}
+
+/// A device that holds `count` small blobs, closed, with their sealed hashes, and their bytes.
+fn with_small(name: &str, count: usize) -> (Device, Vec<(Hash, Vec<u8>)>) {
+	let mut device = Device::new(name);
+	let mut stored = device.open();
+	stored.gather_blobs();
+	let contents: Vec<Hash> = (0..count)
+		.map(|n| {
+			let content = nibkeep_testkit::noise(&format!("{name} {n}"), 3_000);
+			device.import(&mut stored, &content)
+		})
+		.collect();
+	stored.save_blobs(&device.keys).expect("saves");
+	let blobs = contents
+		.iter()
+		.map(|content| {
+			let sealed = sealed_of(&stored, content);
+			(sealed, sealed_bytes(&stored, &sealed))
+		})
+		.collect();
+	(device, blobs)
+}
+
+/// Writes over pages of the closed database of small blobs, by their numbers.
+fn write_over(device: &Device, pages: std::ops::Range<usize>) {
+	const PAGE: usize = 4096;
+	let path = device.root.join("blobs.sqlite");
+	let mut bytes = fs::read(&path).expect("reads");
+	bytes[(pages.start - 1) * PAGE..(pages.end - 1) * PAGE].fill(0xa5);
+	fs::write(path, bytes).expect("writes");
+}
+
+#[test]
+fn a_damaged_database_is_written_anew_with_what_still_reads() {
+	let (device, blobs) = with_small("small, damaged", 200);
+	// Fifteen pages in the middle of the rows.
+	write_over(&device, 60..75);
+	let mut stored = device.open();
+	let replica = ReplicaBlobs::of(&device.root);
+	assert!(!replica.found_damaged(), "nobody read it yet");
+	let unread = blobs
+		.iter()
+		.filter(|(sealed, _)| stored.open_sealed_blob(sealed).is_err())
+		.count();
+	assert_eq!(unread, 15, "a row on each page");
+	assert!(replica.found_damaged(), "the reads marked it");
+
+	// It waits for every program that has the database open, and then is made good.
+	let other = device.open();
+	let kept_open = blobs
+		.iter()
+		.find(|(sealed, _)| matches!(other.open_sealed_blob(sealed), Ok(Some(_))))
+		.expect("one that reads");
+	stored.close_small_blobs();
+	assert!(matches!(replica.repair(), Err(StoreError::InUse)));
+	assert_eq!(&sealed_bytes(&other, &kept_open.0), &kept_open.1);
+	drop(other);
+	let repaired = replica.repair().expect("repairs");
+	assert_eq!(
+		repaired,
+		RepairedBlobs {
+			kept: 200 - unread,
+			lost: unread
+		}
+	);
+	assert!(!replica.found_damaged());
+	assert_eq!(
+		replica.check_database().expect("reads"),
+		Vec::<String>::new()
+	);
+	assert!(!device.root.join("blobs.repaired").exists());
+
+	// The others are blobs that the replica lacks, and come again as any.
+	for (sealed, bytes) in &blobs {
+		if stored.holds_sealed(sealed) {
+			assert_eq!(&sealed_bytes(&stored, sealed), bytes);
+			continue;
+		}
+		assert!(
+			stored
+				.receive_sealed_blob(&device.keys, *sealed, bytes.len() as u64, bytes.as_slice())
+				.expect("keeps it")
+		);
+	}
+	assert_eq!(rows(&device.root).len(), 200);
+}
+
+#[test]
+fn a_database_that_does_not_open_is_replaced_by_an_empty_one() {
+	let (device, blobs) = with_small("small, unreadable", 3);
+	write_over(&device, 1..2);
+	// What a repair that a crash cut short left counts for nothing.
+	fs::write(device.root.join("blobs.repaired"), "half a file").expect("writes");
+	let mut stored = device.open();
+	assert!(stored.open_sealed_blob(&blobs[0].0).is_err());
+	let replica = ReplicaBlobs::of(&device.root);
+	assert!(replica.found_damaged());
+	assert_eq!(replica.repair().expect("repairs"), RepairedBlobs::default());
+	let (sealed, bytes) = &blobs[0];
+	assert!(!stored.holds_sealed(sealed));
+	assert!(
+		stored
+			.receive_sealed_blob(&device.keys, *sealed, bytes.len() as u64, bytes.as_slice())
+			.expect("keeps it")
+	);
+	assert_eq!(rows(&device.root).len(), 1);
+}
+
+#[test]
+fn a_repair_drops_a_blob_whose_bytes_changed_and_keeps_the_notes() {
+	let (device, blobs) = with_small("small, changed", 4);
+	{
+		let database = database(&device);
+		database
+			.execute(
+				"UPDATE blobs SET bytes = zeroblob(length(bytes)) WHERE sealed = ?1",
+				[blobs[0].0.to_multihash()],
+			)
+			.expect("damages");
+		database
+			.execute(
+				"INSERT OR REPLACE INTO unnamed SELECT n, 5 FROM blobs WHERE sealed = ?1",
+				[blobs[1].0.to_multihash()],
+			)
+			.expect("notes");
+		database
+			.execute(
+				"DELETE FROM unnamed WHERE n <> (SELECT n FROM blobs WHERE sealed = ?1)",
+				[blobs[1].0.to_multihash()],
+			)
+			.expect("takes the others out");
+	}
+	let replica = ReplicaBlobs::of(&device.root);
+	assert_eq!(
+		replica.check_database().expect("reads"),
+		Vec::<String>::new()
+	);
+	assert_eq!(
+		replica.repair().expect("repairs"),
+		RepairedBlobs { kept: 3, lost: 1 }
+	);
+	assert_eq!(unnamed(&device), [blobs[1].0]);
+}
+
+#[test]
+fn a_damaged_index_loses_no_blob() {
+	let (device, blobs) = with_small("small, index", 200);
+	let root: isize = database(&device)
+		.query_row(
+			"SELECT rootpage FROM sqlite_schema WHERE type = 'index'",
+			[],
+			|row| row.get(0),
+		)
+		.expect("reads");
+	let root = root.unsigned_abs();
+	write_over(&device, root..root + 1);
+	let replica = ReplicaBlobs::of(&device.root);
+	let found = replica.check_database().expect("reads");
+	assert!(matches!(found.as_slice(), [_, ..]), "nothing found");
+	assert!(replica.found_damaged(), "the check marked it");
+	assert_eq!(replica.repair().expect("repairs").kept, 200);
+	let stored = device.open();
+	assert!(blobs.iter().all(|(sealed, _)| stored.holds_sealed(sealed)));
 }

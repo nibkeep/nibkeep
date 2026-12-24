@@ -1,5 +1,5 @@
 //! Checking a library: its log files, state files and blobs, and the files kept where they
-//! are; and repairing a damaged log file or state file.
+//! are; and repairing a damaged log file, state file or database of small blobs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,10 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_log::ChangeId;
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
-use nibkeep_store::{Damage, SealedCheck, StoreError, StoredLog, found_damaged, log_path};
+use nibkeep_store::{
+	Damage, RepairedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog, found_damaged,
+	log_path,
+};
 
 use super::export::blake3_of;
 use super::repair::Repair;
@@ -20,6 +23,10 @@ use crate::NodeError;
 pub struct Report {
 	/// Each space, the personal space first.
 	pub spaces: Vec<SpaceReport>,
+	/// What is wrong with the database of small blobs, which the spaces share, if anything.
+	pub small_blobs: Vec<Problem>,
+	/// What a repair of that database, found damaged, made good, if one ran and succeeded.
+	pub repaired_blobs: Option<RepairedBlobs>,
 }
 
 /// What checking a space found.
@@ -88,10 +95,13 @@ pub enum Problem {
 	/// SQLite's check of the state file, which authenticates every page, found it damaged,
 	/// or could not run. The state file holds only what is derived from the log file.
 	StateFile(String),
-	/// The log file or the state file is damaged, but another program has the space open,
-	/// and only one that has it alone repairs it.
+	/// SQLite found the database of small blobs, which the spaces share, damaged.
+	SmallBlobs(String),
+	/// The log file, the state file or the database of small blobs is damaged, but another
+	/// program has it open, and only one that has it alone repairs it.
 	RepairWaits,
-	/// The log file or the state file is damaged, and repairing it failed, as the error says.
+	/// The log file, the state file or the database of small blobs is damaged, and repairing
+	/// it failed, as the error says.
 	NotRepaired(String),
 }
 
@@ -99,7 +109,8 @@ impl Report {
 	/// How many problems checking found.
 	#[must_use]
 	pub fn problems(&self) -> usize {
-		self.spaces.iter().map(|space| space.problems.len()).sum()
+		let spaces: usize = self.spaces.iter().map(|space| space.problems.len()).sum();
+		spaces + self.small_blobs.len()
 	}
 
 	/// Whether nothing is wrong.
@@ -117,7 +128,8 @@ impl Library {
 	/// and bad stored keys removed, when the library was opened; the report names the keys
 	/// removed. A damaged log file or state file is repaired, if this program has the space
 	/// alone ([`Library::repair_space`]); what a repair of a log file lost, the next sync
-	/// brings again from other replicas. Blobs found intact are
+	/// brings again from other replicas. The database of small blobs is read in full first,
+	/// and repaired so too ([`Library::repair_small_blobs`]). Blobs found intact are
 	/// recorded as checked at `wall_millis`; a damaged copy is moved aside, so that a sync
 	/// brings it again, as the regular check does ([technical design: checking and repair]).
 	/// Files that this device keeps where they were found are read there and checked against
@@ -142,6 +154,7 @@ impl Library {
 		for (&id, open) in &self.spaces {
 			known.insert(id, open.stored.known_blobs());
 		}
+		let (small_blobs, repaired_blobs) = self.check_small_blobs();
 		let mut spaces = Vec::new();
 		for id in ids {
 			let (name, unnamed) = match self.space(id)?.name(&self.languages) {
@@ -197,7 +210,29 @@ impl Library {
 		}
 		// What was moved aside is recorded in every space that keeps a key for it.
 		self.note_aside(wall_millis);
-		Ok(Report { spaces })
+		Ok(Report {
+			spaces,
+			small_blobs,
+			repaired_blobs,
+		})
+	}
+
+	/// Reads the database of small blobs in full, and repairs it if it is damaged. Returns what
+	/// is wrong with it, and what the repair made good.
+	fn check_small_blobs(&self) -> (Vec<Problem>, Option<RepairedBlobs>) {
+		let mut problems = match ReplicaBlobs::of(self.directory()).check_database() {
+			Ok(found) => found.into_iter().map(Problem::SmallBlobs).collect(),
+			Err(error) => vec![Problem::Unchecked(error.to_string())],
+		};
+		if !self.small_blobs_damaged() {
+			return (problems, None);
+		}
+		match self.repair_small_blobs() {
+			Ok(repaired) => return (problems, Some(repaired)),
+			Err(error) if error.in_use() => problems.push(Problem::RepairWaits),
+			Err(error) => problems.push(Problem::NotRepaired(error.to_string())),
+		}
+		(problems, None)
 	}
 
 	/// Repairs a space whose log file or state file the checks found damaged, as its report

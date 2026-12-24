@@ -131,5 +131,5 @@ pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unl
 pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
 };
-pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
+pub use nibkeep_store::{Damage, Repaired, RepairedBlobs, Ticks, holds_words};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

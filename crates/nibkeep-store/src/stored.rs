@@ -2765,6 +2765,12 @@ impl StoredLog {
 		Ok(sealed.content)
 	}
 
+	/// Closes the database of small blobs that the replica's spaces share, until this space
+	/// needs it again, so that a repair can replace it ([`crate::ReplicaBlobs::repair`]).
+	pub fn close_small_blobs(&self) {
+		self.blobs.close_small();
+	}
+
 	/// Holds in memory the small blobs that are sealed and received from now on, a few
 	/// mebibytes at most, to save them together, as each save waits for the disk: until
 	/// [`StoredLog::save_blobs`], or the next change, which may name them. What the space holds
