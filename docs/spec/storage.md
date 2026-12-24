@@ -448,7 +448,7 @@ The replica's spaces share both: it keeps one sealed copy of a content that seve
 A small blob's row is committed to `blobs.sqlite` before its key is saved, with a row of `unnamed`, both under one hold of `blobs.lock`. Small blobs written one after another, as in a commit or a sync, may be held in memory and saved in one transaction, and their keys in the next; until then the space offers them to no other replica, and no change that names them is saved. The program that wrote a blob takes its row of `unnamed` out as it next writes there. A round of checks settles, as it begins and under `blobs.lock`, the rows that this left:
 
 - A blob that a space keeps a key for loses its row of `unnamed`.
-- One that no space keeps a key for was left by a crash between the two, and is deleted once it is a day old.
+- One that no space keeps a key for was left by a crash between the two, and is deleted once it is a day old. Nothing names it, so until then a check of the replica reports no loss.
 - If a space's log file cannot be read, nothing is settled.
 
 A received blob, whose key came before it, gets no row of `unnamed`. So a blob without a key that is not there stays: its key may have been lost with a damaged log file, and come back with a sync.

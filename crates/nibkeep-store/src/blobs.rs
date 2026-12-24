@@ -654,6 +654,13 @@ impl Blobs {
 		Ok(all)
 	}
 
+	/// The small blobs that their writers have not said they saved the keys of: one without a
+	/// key was being written as a crash came, and nothing names it.
+	pub(crate) fn unnamed(&self) -> io::Result<BTreeSet<Hash>> {
+		let unnamed = self.small.unnamed()?;
+		Ok(unnamed.into_iter().map(|(sealed, _)| sealed).collect())
+	}
+
 	/// Takes the replica's blob lock, waiting for another stored log, in this program or
 	/// another, that holds it.
 	pub(crate) fn lock(&self) -> io::Result<BlobLock> {

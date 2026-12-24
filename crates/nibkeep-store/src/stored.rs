@@ -307,7 +307,8 @@ pub struct BlobInventory {
 	/// such as keys of a space key it has not received.
 	pub waiting: usize,
 	/// The sealed hashes of the files that no key of the space or of the replica's other
-	/// spaces opens, and no purge explains: unless a key arrives, their content is lost.
+	/// spaces opens, and that neither a purge explains nor a crash that cut their writing
+	/// short: unless a key arrives, their content is lost.
 	pub keyless: Vec<Hash>,
 	/// Files that are not sealed blobs at all.
 	pub unknown: Vec<PathBuf>,
@@ -1181,14 +1182,19 @@ impl StoredLog {
 		let purged: BTreeSet<Hash> = self.log.purged_blobs()?.into_iter().collect();
 		let mut inventory = BlobInventory::default();
 		let mut held = BTreeSet::new();
-		for file in self.blobs.all()? {
+		let all = self.blobs.all()?;
+		// Read after the blobs, as a program that writes one notes it first.
+		let unnamed = self.blobs.unnamed()?;
+		for file in all {
 			match file {
 				Ok(sealed) => match readable.get(&sealed) {
 					Some(content) => {
 						held.insert(*content);
 					}
 					None if wrapped.contains(&sealed) => inventory.waiting += 1,
-					None if purged.contains(&sealed) || elsewhere.contains(&sealed) => {}
+					None if purged.contains(&sealed)
+						|| elsewhere.contains(&sealed)
+						|| unnamed.contains(&sealed) => {}
 					None => inventory.keyless.push(sealed),
 				},
 				Err(path) => inventory.unknown.push(path),

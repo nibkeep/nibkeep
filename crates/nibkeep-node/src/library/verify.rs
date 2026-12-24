@@ -83,9 +83,10 @@ pub enum Problem {
 	UnreadableBlob(Hash, String),
 	/// Some stored keys of a sealed blob were bad, and opening the library removed them.
 	BadBlobKeys(Hash),
-	/// No key of any space of the replica opens a sealed blob, and no purge explains why:
-	/// unless another replica sends one, its content is lost. The replica's spaces share
-	/// their blob directory, so the personal space's report names these.
+	/// No key of any space of the replica opens a sealed blob, and neither a purge explains
+	/// why nor a crash as it was written: unless another replica sends one, its content is
+	/// lost. The replica's spaces share their blob directory, so the personal space's report
+	/// names these.
 	KeylessBlob(Hash),
 	/// A file in the replica's blob directory is not a sealed blob, which the personal
 	/// space's report names.
