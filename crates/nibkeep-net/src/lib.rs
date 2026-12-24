@@ -224,8 +224,9 @@ pub enum NetError {
 	/// Nothing came in time.
 	#[error("no device answered in time")]
 	Timeout,
-	/// The other endpoint does not speak the protocol, as one with an older program does.
-	#[error("the other device does not speak this protocol, as with an older program")]
+	/// The other endpoint does not speak the protocol, as a relay's mailbox endpoint speaks
+	/// its own alone.
+	#[error("the other device does not speak this protocol")]
 	Unsupported,
 }
 
@@ -320,13 +321,14 @@ pub struct Network {
 }
 
 /// The names of the protocols that a replica's endpoint takes connections by, the earlier
-/// ones last, so that two programs of this version never agree on one of those; `blobs`,
-/// with `nibkeep/blob/1`.
-fn alpns(blobs: bool) -> Vec<Vec<u8>> {
-	let mut protocols = vec![Protocol::Pair, Protocol::Sync, Protocol::Invite];
-	if blobs {
-		protocols.push(Protocol::Blob);
-	}
+/// ones last, so that two programs of this version never agree on one of those.
+fn alpns() -> Vec<Vec<u8>> {
+	let protocols = [
+		Protocol::Pair,
+		Protocol::Sync,
+		Protocol::Invite,
+		Protocol::Blob,
+	];
 	let current = protocols.iter().map(|protocol| protocol.alpn().to_vec());
 	let earlier = protocols.iter().copied().flat_map(earlier_alpns);
 	current.chain(earlier).collect()
@@ -536,7 +538,7 @@ impl Network {
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(match role {
-						Role::Replica => alpns(true),
+						Role::Replica => alpns(),
 						Role::Mailboxes => vec![MAILBOX.to_vec()],
 					})
 					.address_lookup(known.clone())
@@ -737,14 +739,6 @@ impl Network {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.insert(peer, announced.map(str::to_owned));
-	}
-
-	/// Stops speaking `nibkeep/blob/1`, as an endpoint of an older version, so that a peer
-	/// that connects with it is refused: for tests that show that peers then sync with the
-	/// blobs in the sync. Never in a build that people use.
-	#[cfg(feature = "testing")]
-	pub fn speak_no_blobs(&self) {
-		self.endpoint.set_alpns(alpns(false));
 	}
 
 	/// This endpoint's ID: the public half of its key.
@@ -1428,7 +1422,7 @@ mod tests {
 
 	#[test]
 	fn the_names_of_this_version_come_first() {
-		let names = alpns(true);
+		let names = alpns();
 		assert_eq!(names.len(), 7);
 		let replicas = Protocol::ALL
 			.into_iter()
