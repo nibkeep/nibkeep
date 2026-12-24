@@ -59,8 +59,11 @@ fn a_library_starts_with_a_user_a_device_a_replica_and_a_personal_space() {
 		personal.entities, 5,
 		"the user, the person, the device, the replica and the space"
 	);
+	// A phone also states that it asks before it takes a new space.
+	let phone = usize::from(cfg!(any(target_os = "android", target_os = "ios")));
 	assert_eq!(
-		personal.changes, 7,
+		personal.changes,
+		7 + phone,
 		"what governs the space, the standard vocabulary, and a change for each of the five, as every change is about one entity"
 	);
 	drop(library);
