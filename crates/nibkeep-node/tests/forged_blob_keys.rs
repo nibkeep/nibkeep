@@ -8,13 +8,10 @@ use crate::common;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::devices::{Devices, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, bytes};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{Behind, Commit, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError};
 use nibkeep_std::CONTENT;
-
-/// After how long a device's account is issued again.
-const ACCOUNTS_AGAIN: u64 = 61_000;
 
 /// For how long a device that proved a copy holds it for the one that asked, and a little.
 const HELD: u64 = 660_000;

@@ -28,6 +28,10 @@ pub(crate) fn on_disk(folder: &Path, disk: &str) {
 	);
 }
 
+/// How long a replica waits before it issues its account again while its state stays the
+/// same, in milliseconds, and a little more.
+pub(crate) const ACCOUNTS_AGAIN: u64 = 61_000;
+
 /// A user's devices, each with a library on a disk of its own.
 pub(crate) struct Devices {
 	pub(crate) libraries: Vec<Library>,

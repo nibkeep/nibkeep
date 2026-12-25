@@ -148,9 +148,9 @@ pub struct Removals {
 }
 
 /// A move of this replica's whose leftovers a pass purges once the copies in the new space
-/// of the content they hold are proven: the old space and entity, and for each content, the
-/// new space, the sealed copy there that this replica holds, and the replicas chosen to
-/// prove theirs.
+/// of the content they hold are proven: the old space and entity, and for each content, or
+/// pack that gives some of them, the new space, the sealed copy there that this replica holds,
+/// its content, and the replicas chosen to prove theirs.
 struct MovePurge {
 	space: SpaceId,
 	entity: EntityId,
@@ -1232,12 +1232,13 @@ impl Library {
 	}
 
 	/// Adds to a pass a move of this replica's whose leftovers hold content: for each
-	/// content, the sealed copy in the new space that this replica holds, and replicas on
-	/// other disks found on the network whose accounts there list it, as many as make, with
-	/// this replica's disk, the copies that the new entity's policy asks for, archive nodes'
-	/// among them only once the new space has an archive node, and none away from home until
-	/// relays; with challenges for them. A move with a content that this replica holds no
-	/// sealed copy of in the new space, or that too few disks hold, waits.
+	/// content, a sealed copy in the new space that this replica holds, or one of a pack that
+	/// it reads the content from there, and replicas on other disks found on the network whose
+	/// accounts there list it, as many as make, with this replica's disk, the copies that the
+	/// new entity's policy asks for, archive nodes' among them only once the new space has an
+	/// archive node, and none away from home until relays; with challenges for them. A move
+	/// with a content that this replica holds in neither way in the new space, or that too few
+	/// disks hold, waits.
 	fn plan_move_purge(
 		&self,
 		removals: &mut Removals,
@@ -1257,15 +1258,18 @@ impl Library {
 		let log = stored.log();
 		let mut proofs = Vec::new();
 		let mut put = Vec::new();
+		let mut asked = BTreeSet::new();
 		for (content, secret) in waiting.contents {
-			let Some(sealed) = log
+			// Each with the content that it is to hold when opened: this one, or the pack.
+			let mut copies: Vec<(Hash, Hash)> = log
 				.blob_keys(&content)
-				.map(|(copy, _)| *copy)
-				.filter(|copy| log.is_secret_blob(copy) == secret && stored.holds_sealed(copy))
-				.min()
-			else {
-				return Ok(());
-			};
+				.map(|(copy, _)| (*copy, content))
+				.filter(|(copy, _)| log.is_secret_blob(copy) == secret && stored.holds_sealed(copy))
+				.collect();
+			copies.sort_unstable();
+			if !secret {
+				copies.extend(stored.packs_giving(&content)?);
+			}
 			let policy = needs.get(&content).copied().unwrap_or(Needs::FALLBACK);
 			// This replica's copy is one of them; at least one other, so that another device
 			// holds the new entity, as the purge always waited for.
@@ -1284,10 +1288,16 @@ impl Library {
 				kept: Kept::Store,
 				..others
 			};
-			let Some(chosen) = choose_disks((&sealed, &content), (sealed_only, 0), &disks, since)
-			else {
+			let Some((sealed, holds, chosen)) = copies.iter().find_map(|(sealed, holds)| {
+				let chosen = choose_disks((sealed, holds), (sealed_only, 0), &disks, since)?;
+				Some((*sealed, *holds, chosen))
+			}) else {
 				return Ok(());
 			};
+			// One pack gives many versions, and proves as much for each as they need alike.
+			if !asked.insert((sealed, sealed_only)) {
+				continue;
+			}
 			let Some((size, mut file)) = stored.open_sealed_blob(&sealed)? else {
 				return Ok(());
 			};
@@ -1302,7 +1312,7 @@ impl Library {
 			proofs.push((
 				new_space,
 				sealed,
-				content,
+				holds,
 				provers.into_iter().map(|(prover, _)| prover).collect(),
 			));
 		}

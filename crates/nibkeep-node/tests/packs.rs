@@ -16,7 +16,7 @@ use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::Damage;
 use nibkeep_testkit::{TestRng, noise};
 
-use crate::common::devices::{Devices, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, bytes};
 use crate::common::{replica_folder, this_day};
 use crate::versions::File;
 
@@ -310,6 +310,74 @@ fn a_move_and_an_export_leave_packs_behind_and_carry_every_version() {
 			.expect("purges");
 	}
 	assert_eq!(file.held_on(&devices, 0), Vec::<usize>::new());
+}
+
+#[test]
+fn what_a_move_left_goes_once_a_pack_gives_it_where_it_went() {
+	// No archive node: each version needs two copies, on the NAS and the laptop.
+	let mut devices = Devices::new("packs of what moved", false);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	let mut file = File::new(
+		&mut devices,
+		laptop,
+		"moved and packed.bin",
+		bytes(1, LENGTH),
+	);
+	edit(&mut devices, &mut file, 40);
+	let shared: usize = file.blobs(&devices, laptop)[..39].iter().sum();
+	let (personal, at) = (devices.personal(), devices.tick());
+	let household = devices.libraries[laptop]
+		.create_space("Household", at, &mut devices.rng)
+		.expect("creates");
+	let sync = |devices: &mut Devices| {
+		devices.advance(ACCOUNTS_AGAIN);
+		devices.sync(laptop, 0);
+		devices.sync(laptop, 0);
+	};
+	sync(&mut devices);
+	let at = devices.tick();
+	devices.libraries[laptop]
+		.move_entity(
+			personal,
+			file.entity,
+			household,
+			MoveHistory::Bring,
+			Behind::Purge,
+			MoveSecrets::Bring,
+			at,
+			&mut devices.rng,
+		)
+		.expect("moves");
+	sync(&mut devices);
+	// The NAS packs the old versions there before the laptop's next pass, and lets go of the
+	// blobs that the move brought.
+	let at = devices.tick();
+	let packed = devices.libraries[0]
+		.pack_space(household, (&|| at, &|| false), &mut devices.rng)
+		.expect("packs")
+		.expect("nobody else does");
+	let [made] = &packed.made[..] else {
+		panic!("the moved file's: {packed:?}");
+	};
+	// The move states every version in one change, and each is packed after the one before it.
+	assert!(made.length < 25_000, "each passage once: {made:?}");
+	// The old space still has keys for the blobs that it held whole, so those wait for it.
+	assert_eq!(devices.remove(0).packed, made.versions - shared);
+	sync(&mut devices);
+	let removed = devices.remove(laptop);
+	assert!(removed.moves > 0, "{removed:?}");
+	assert_eq!(file.held_on(&devices, laptop), Vec::<usize>::new());
+	for content in &file.versions {
+		let read = devices.libraries[laptop]
+			.file_content(household, &Hash::of(content), u64::MAX)
+			.expect("reads");
+		assert_eq!(read.as_ref(), Some(content));
+	}
+	sync(&mut devices);
+	// The NAS holds the copies that it proved for ten minutes.
+	devices.advance(600_000);
+	assert_eq!(devices.remove(0).packed, shared);
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::common::devices::{Devices, blob_files, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, blob_files, bytes};
 use crate::common::replica_folder;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::Key;
@@ -28,10 +28,6 @@ const HOLD_FOR: u64 = 600_000;
 /// How often the holder of the sync role runs a pass of removals, in milliseconds: every
 /// 5 minutes.
 const PASSES_EVERY: u64 = 300_000;
-
-/// How long a replica waits before it issues its account again while its state stays the
-/// same, in milliseconds, and a little more.
-const ACCOUNTS_AGAIN: u64 = 61_000;
 
 /// A NAS that is an archive node, a desk and a laptop, each on a disk of its own, which all
 /// hold an older and a newer file of 30,000 bytes that the NAS added, so that the others hold

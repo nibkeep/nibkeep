@@ -12,7 +12,7 @@ use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_compressed_bl
 use nibkeep_files::{PackOf, holding, packs_of, stated_by};
 use nibkeep_log::SpaceKeys;
 use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{Operation, Qualifiers, Statement, Value};
+use nibkeep_model::{Operation, Qualifiers, Statement, Value, fields};
 use nibkeep_std::{CHECKOUT, CONTENT, HOLDS, ORIGIN, PACK};
 use nibkeep_versions::{Added, Base, Pack, Packing, RecipeReader};
 
@@ -652,7 +652,9 @@ impl StoredLog {
 		Ok(packs)
 	}
 
-	/// The versions of a file, in the order in which this replica took their changes in.
+	/// The versions of a file, in the order in which this replica took their changes in. Those
+	/// that one change states, as a move's does, are in the order in which the space that they
+	/// came from recorded them, so that each follows the one it was made from.
 	fn versions_of(&self, file: EntityId) -> Result<Vec<Version>, StoreError> {
 		let mut versions = Vec::new();
 		for (recorded, is_current) in self.postings().all_of_field(file, &CONTENT)? {
@@ -664,17 +666,24 @@ impl StoredLog {
 			let Some(number) = self.file().number_of(ChangeId::from_hash(change))? else {
 				continue;
 			};
-			versions.push(Version {
+			let qualifiers = &recorded.statement.qualifiers;
+			let carried_at = match qualifiers.get(&fields::CARRIED_AT) {
+				Some(Value::Integer(at)) => Some(*at),
+				_ => None,
+			};
+			let order = (number, carried_at, recorded.statement.id);
+			let version = Version {
 				statement: recorded.statement.id,
 				change,
 				number,
 				content,
 				length: stated_length(&recorded.statement.value),
 				is_current,
-			});
+			};
+			versions.push((order, version));
 		}
-		versions.sort_unstable_by_key(|version| (version.number, version.statement));
-		Ok(versions)
+		versions.sort_unstable_by_key(|(order, _)| *order);
+		Ok(versions.into_iter().map(|(_, version)| version).collect())
 	}
 
 	/// The contents that a change states, each with the statement, in fields of any kind: none
@@ -857,6 +866,32 @@ impl StoredLog {
 		}
 		reads.extend(said);
 		Ok(reads)
+	}
+
+	/// The packs that this replica reads an ordinary content from, each by the sealed copy that
+	/// it read back and still holds, with the hash of the pack's content.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn packs_giving(&self, content: &Hash) -> Result<Vec<(Hash, Hash)>, StoreError> {
+		let mut giving = Vec::new();
+		for stated in self.postings().holding(content)? {
+			let statement = &stated.statement;
+			if statement.field != CONTENT {
+				continue;
+			}
+			for known in self.packs_known(statement.entity)? {
+				if let Some(sealed) = known.held
+					&& known.gives(statement.id)
+					&& self.holds_sealed(&sealed)
+					&& !giving.contains(&(sealed, known.content))
+				{
+					giving.push((sealed, known.content));
+				}
+			}
+		}
+		Ok(giving)
 	}
 
 	/// Takes in the packs that came, and those that went: finds which versions come back from
