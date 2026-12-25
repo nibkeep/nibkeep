@@ -33,9 +33,11 @@ use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
 
+pub use packs::{Made, Packs, Spare};
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 
+mod packs;
 mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's
@@ -187,6 +189,9 @@ pub struct StoredLog {
 	/// How the contents of new versions are put together, each until the change that states it
 	/// is committed.
 	prepared: BTreeMap<Version, Prepared>,
+	/// The contents that were to be imported and that the replica held already, until a change
+	/// states them: another program may find one that a pack gives, and delete it.
+	relied: BTreeSet<Hash>,
 	/// The lock on the space, held shared while the space is open here, and alone while
 	/// this stored log must run alone. It is the last field, so that it is released after
 	/// everything else is dropped, such as a damaged state file that is deleted then.
@@ -447,6 +452,7 @@ impl StoredLog {
 			waiting: Waiting::default(),
 			gathering: Gathering::default(),
 			prepared: BTreeMap::new(),
+			relied: BTreeSet::new(),
 		};
 		stored.note_index();
 		stored.recover_blobs(dropped)?;
@@ -620,6 +626,7 @@ impl StoredLog {
 		let with = With {
 			recipe: Some(prepared.encoded()),
 			text: prepared.text(),
+			needs: Vec::new(),
 		};
 		let committed = self.commit_version(author, keys, (operations, with), wall_millis, rng);
 		match prepared.text() {
@@ -647,7 +654,11 @@ impl StoredLog {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
-		let with = With { recipe, text: None };
+		let with = With {
+			recipe,
+			text: None,
+			needs: Vec::new(),
+		};
 		self.commit_version(author, keys, (operations, with), wall_millis, rng)
 	}
 
@@ -656,7 +667,7 @@ impl StoredLog {
 		&mut self,
 		author: &SigningKey,
 		keys: &SpaceKeys,
-		(operations, With { recipe, text }): (Vec<Operation>, With<'_>),
+		(operations, with): (Vec<Operation>, With<'_>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
@@ -669,11 +680,17 @@ impl StoredLog {
 				}
 			}
 		}
+		let With {
+			recipe,
+			text,
+			needs,
+		} = with;
 		// A copy for a second try, if the first finds the state file damaged.
 		let again = operations.clone();
 		let mut first = Some(operations);
 		self.changing(keys, |stored| {
 			let operations = first.take().unwrap_or_else(|| again.clone());
+			stored.check_needs(&operations, &needs, keys)?;
 			stored.waiting.last_wall = Some(wall_millis);
 			let parcel = stored.log.commit_with_recipe(
 				author,
@@ -2868,6 +2885,9 @@ impl StoredLog {
 			seal_compressed_blob(&key, BlobBlocks::Contents, content, &mut output, rng)?
 		};
 		if self.held_as(&sealed.content, secret) {
+			if !secret {
+				self.relied.insert(sealed.content);
+			}
 			return Ok(sealed.content);
 		}
 		for (copy, copy_key) in elsewhere(&sealed.content) {

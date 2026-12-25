@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use nibkeep_base::{EntityId, StatementId};
-use nibkeep_files::{Changes, Notes, Touched};
+use nibkeep_files::{Changes, Notes, Start, Touched};
 use nibkeep_log::{ChangeId, History as _, Log, Status};
 use nibkeep_model::Operation;
 
@@ -134,6 +134,10 @@ impl<E: From<StoreError>> Changes for LogChanges<'_, E> {
 	fn next_of_author(&self, change: ChangeId, at_most: usize) -> Result<Vec<ChangeId>, E> {
 		let next = self.log.next_of_author(change, at_most);
 		Ok(next.map_err(StoreError::from)?)
+	}
+
+	fn starting(&self, start: Start) -> Result<Vec<ChangeId>, E> {
+		Ok(self.log.history().starting(start)?)
 	}
 
 	fn is_awaited(&self, change: ChangeId) -> Result<bool, E> {

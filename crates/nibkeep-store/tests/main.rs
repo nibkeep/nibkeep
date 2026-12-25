@@ -7,6 +7,7 @@ mod crash;
 mod encrypted;
 mod gone;
 mod lines;
+mod packs;
 mod pending;
 mod power_loss;
 mod recipes;

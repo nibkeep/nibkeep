@@ -269,12 +269,20 @@ CREATE TABLE recipes (
                                    -- it named a purged content and was deleted for that
 );
 
-CREATE TABLE packs (
-    n INTEGER PRIMARY KEY,         -- the change that states a pack that the replica holds and read back
-    missing BLOB                   -- the numbers of the changes that it covers and whose versions did not come
-                                   -- back, or were not looked at, as while a payload is not there: a CBOR
-                                   -- array in ascending order; null if there are none
-);
+CREATE TABLE packs (                       -- packs that the replica read back, or does not keep
+    statement BLOB PRIMARY KEY NOT NULL,   -- the statement that refers to the pack: 16 bytes
+    sealed BLOB,                           -- the sealed copy that was read back, a multihash; null if the
+                                           -- replica keeps no pack of this length
+    held INTEGER NOT NULL,                 -- 1 if the replica held that copy when it looked last, otherwise 0
+    whole INTEGER NOT NULL,                -- 1 if it knew a version by each change that the pack names then;
+                                           -- if 0, the pack may cover more by now
+    versions BLOB NOT NULL,                -- the statements of the versions that came back, 16 bytes each, in
+                                           -- ascending order
+    rest BLOB NOT NULL,                    -- likewise, the other versions that the pack covers
+    changes BLOB NOT NULL                  -- the numbers of the changes whose recipes the replica needs from
+                                           -- nobody, as the pack gives every version that they state: a CBOR
+                                           -- array in ascending order
+) WITHOUT ROWID;
 
 CREATE TABLE later (
     s INTEGER PRIMARY KEY AUTOINCREMENT,

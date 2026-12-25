@@ -20,6 +20,7 @@ nibkeep-governance = { workspace = true }
 nibkeep-log = { workspace = true }
 nibkeep-model = { workspace = true }
 nibkeep-sqlite-vfs = { workspace = true }
+nibkeep-std = { workspace = true }
 nibkeep-time = { workspace = true }
 nibkeep-versions = { workspace = true }
 parking_lot = { workspace = true }
@@ -29,7 +30,6 @@ unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-nibkeep-std = { workspace = true }
 nibkeep-testkit = { workspace = true }
 proptest = { workspace = true }
 
