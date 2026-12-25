@@ -652,11 +652,10 @@ impl Library {
 	/// Returns an error if the library has no such space, or the space cannot be read.
 	pub fn folders_with_commits(&self, space: SpaceId) -> Result<Vec<CommittedFolder>, NodeError> {
 		let open = self.space(space)?;
-		let state = open.stored.log().state();
 		let roots = self.roots_here(space)?;
 		let mut folders = Vec::new();
 		for folder in self.committed_folders(space)? {
-			if state.is_deleted(folder)? {
+			if open.stored.is_gone(folder)? {
 				continue;
 			}
 			folders.push(CommittedFolder {
@@ -1170,8 +1169,9 @@ impl Library {
 	) -> Result<MadeSecret, NodeError> {
 		let mut contents: Vec<(Option<nibkeep_time::Timestamp>, Hash)> = Vec::new();
 		{
-			let state = self.space(space)?.stored.log().state();
-			if !state.is_deleted(state.canonical(file)?)? {
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
+			if !stored.is_gone(file)? {
 				return Ok(MadeSecret::default());
 			}
 			for id in state.storage().of_field(file, &CONTENT)? {
@@ -1628,9 +1628,8 @@ impl Library {
 	fn places_here(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let alive = |entity: EntityId| -> Result<bool, NodeError> {
-			Ok(!state.is_deleted(state.canonical(entity)?)?)
-		};
+		let alive =
+			|entity: EntityId| -> Result<bool, NodeError> { Ok(!open.stored.is_gone(entity)?) };
 		let mut places = BTreeMap::new();
 		let recorded = match self.index_if_any()? {
 			Some(index) => index.places()?,
@@ -1701,10 +1700,11 @@ impl Library {
 		space: SpaceId,
 		folder: EntityId,
 	) -> Result<EntityId, NodeError> {
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let folder = state.canonical(folder)?;
 		let is_folder = folder == top(space) || state.types(folder)?.contains(&FOLDER);
-		if !is_folder || state.is_deleted(folder)? {
+		if !is_folder || stored.is_gone(folder)? {
 			return Err(NodeError::NotAFolder(folder.to_string()));
 		}
 		Ok(folder)
@@ -1798,7 +1798,7 @@ impl Library {
 			}
 			for &entity in candidates {
 				let entity = state.canonical(entity)?;
-				if state.is_deleted(entity)? {
+				if open.stored.is_gone(entity)? {
 					continue;
 				}
 				let entries = (known.get(&entity).cloned())
@@ -2343,7 +2343,7 @@ impl Library {
 		let whole = || {
 			let open = self.space(space)?;
 			let state = open.stored.log().state();
-			let changes = LogChanges::of(open);
+			let changes: LogChanges<'_> = open.stored.changes();
 			let mut whole = Vec::new();
 			for entity in state.storage().ordinary().unsettled()? {
 				let commits = Commits::of(state, &changes, [entity])?;

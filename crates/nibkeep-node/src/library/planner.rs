@@ -13,6 +13,7 @@ use nibkeep_log::DeviceRole;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Operation, State, Statement, Value, fields};
 use nibkeep_std::{CONTENT, FILE, TAKEN};
+use nibkeep_store::StoredLog;
 use nibkeep_time::{Day, Start};
 
 use super::Library;
@@ -157,9 +158,10 @@ impl Library {
 	) -> Result<(), NodeError> {
 		// The file, and those merged into it, any of which a pin made before may name.
 		let (file, members) = {
-			let state = self.space(space)?.stored.log().state();
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
 			let file = state.canonical(file)?;
-			if pinned && (state.is_deleted(file)? || !state.types(file)?.contains(&FILE)) {
+			if pinned && (stored.is_gone(file)? || !state.types(file)?.contains(&FILE)) {
 				return Err(NodeError::NotAFile(file.to_string()));
 			}
 			(file, state.merged(file)?)
@@ -418,7 +420,7 @@ impl Library {
 				continue;
 			}
 			let members = state.merged(file)?;
-			if gone(state, file)? || !state.types(file)?.contains(&FILE) {
+			if gone(&open.stored, file)? || !state.types(file)?.contains(&FILE) {
 				continue;
 			}
 			let Some((content, statement)) =
@@ -505,10 +507,9 @@ where
 		}))
 }
 
-/// Whether an entity is gone from its space: deleted, or moved to another.
-pub(super) fn gone<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	Ok(state.is_deleted(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
+/// Whether an entity is gone from its space: deleted, itself or with a folder, or moved to
+/// another space.
+pub(super) fn gone(stored: &StoredLog, entity: EntityId) -> Result<bool, NodeError> {
+	let state = stored.log().state();
+	Ok(stored.is_gone(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
 }

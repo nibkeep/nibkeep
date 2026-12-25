@@ -257,8 +257,9 @@ fn a_damaged_state_file_is_found_by_its_check_and_made_anew() {
 	drop(stored);
 	let state = setup.path.with_file_name("state.sqlite");
 	let mut bytes = fs::read(&state).expect("reads");
-	let middle = bytes.len() / 2;
-	bytes[middle] ^= 0x10;
+	// Among the rows, which opening the file does not read, as it does the tables' own pages.
+	let rows = bytes.len() / 4 * 3;
+	bytes[rows] ^= 0x10;
 	fs::write(&state, &bytes).expect("writes");
 
 	// A program that shares the space finds it, and leaves it for one that has it alone.

@@ -5,6 +5,7 @@ mod blobs;
 mod common;
 mod crash;
 mod encrypted;
+mod gone;
 mod lines;
 mod pending;
 mod power_loss;

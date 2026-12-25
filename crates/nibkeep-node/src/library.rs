@@ -2284,11 +2284,10 @@ impl Space {
 		languages: &Languages,
 		own: &VerifyingKey,
 	) -> Result<SpaceStatus, NodeError> {
-		let state = self.stored.log().state();
 		Ok(SpaceStatus {
 			id,
 			name: self.name(languages)?,
-			entities: entities::things(state)?.len(),
+			entities: entities::things(&self.stored)?.len(),
 			changes: self.stored.log().kept()?,
 			left: self.stored.log().is_removed(own, &self.keys)?,
 		})

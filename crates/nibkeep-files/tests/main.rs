@@ -3,6 +3,7 @@
 mod commits;
 mod common;
 mod deletions;
+mod gone;
 mod homes;
 mod paths;
 mod views;

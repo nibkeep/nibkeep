@@ -1518,7 +1518,6 @@ impl Library {
 		let places = places_by_file(state, &of_type(&ORIGIN)?, (&devices_needed, part))?;
 		let mut asked: Vec<FieldName> = vec![
 			fields::TYPE,
-			fields::DELETED,
 			fields::MERGED_INTO,
 			POLICY,
 			CONTENT,
@@ -1530,6 +1529,7 @@ impl Library {
 				asked.push(field);
 			}
 		}
+		let gone = open.stored.gone()?;
 		let mut seen = BTreeSet::new();
 		let mut counts: BTreeMap<Option<EntityId>, PolicyCount> = BTreeMap::new();
 		let mut checked_files = Vec::new();
@@ -1541,7 +1541,7 @@ impl Library {
 				for &file in ids {
 					let file = files.canonical(file)?;
 					if !seen.insert(file)
-						|| files.is_deleted(file)?
+						|| gone.contains(&file)
 						|| !files.types(file)?.contains(&FILE)
 					{
 						continue;

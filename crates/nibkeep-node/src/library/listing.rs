@@ -11,7 +11,8 @@ use nibkeep_time::{Day, Start};
 
 use super::Library;
 use super::entities::{
-	Listed, PART, display_name, kept_apart, listed_from, name_on, things, with_type,
+	IsGone, Listed, PART, display_name, kept_apart, listed_from, name_on, sort_listed, things,
+	with_type,
 };
 use super::links::may_link;
 use super::places::FolderHere;
@@ -113,8 +114,9 @@ impl Library {
 						Some(folders) => folders.keys().copied().collect(),
 						None => with_type(stored, of_type)?,
 					},
-					(None, None) => things(state)?,
+					(None, None) => things(stored)?,
 				};
+				let is_gone: &IsGone<'_> = &|entity| Ok(stored.is_gone(entity)?);
 				let mut kept = BTreeSet::new();
 				for entity in candidates {
 					let entity = state.canonical(entity)?;
@@ -123,7 +125,7 @@ impl Library {
 					}
 					let fits = match (&folders, &listing.of_type) {
 						(Some(folders), _) => folders.contains_key(&entity),
-						(None, _) if state.is_deleted(entity)? => false,
+						(None, _) if stored.is_gone(entity)? => false,
 						(None, Some(of_type)) => state.types(entity)?.contains(of_type),
 						(None, None) => true,
 					};
@@ -132,7 +134,7 @@ impl Library {
 					}
 					let mut holds = true;
 					for (field, value) in &listing.conditions {
-						if !shows(state, known, (entity, day), field, value)? {
+						if !shows((state, is_gone), known, (entity, day), field, value)? {
 							holds = false;
 							break;
 						}
@@ -152,10 +154,7 @@ impl Library {
 				}
 				Ok::<_, NodeError>(())
 			})?;
-			listed.sort_by_cached_key(|entity| {
-				let name = entity.name.as_deref().map(str::to_lowercase);
-				(name.is_none(), name, entity.id)
-			});
+			sort_listed(&mut listed);
 		} else if let Some(folders) = folders {
 			say_where(&mut listed, folders);
 		}
@@ -263,7 +262,7 @@ where
 /// one merged with it, unless the entity is merged with it itself; a name with the same
 /// full text; and a number of the same size, a quantity in the same unit too.
 fn shows<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	known: (&Types, &Languages),
 	at: (EntityId, Day),
 	field: &FieldName,
@@ -279,7 +278,7 @@ where
 				// As links are counted: an entity merged into the one it refers to does not
 				// link to itself.
 				let wanted = state.canonical(*wanted)?;
-				state.canonical(*shown)? == wanted && may_link(state, entity, wanted)?
+				state.canonical(*shown)? == wanted && may_link((state, is_gone), entity, wanted)?
 			}
 			(Value::Name(shown), Value::Name(wanted)) => shown.full() == wanted.full(),
 			(Value::Quantity(shown), Value::Quantity(wanted)) => {

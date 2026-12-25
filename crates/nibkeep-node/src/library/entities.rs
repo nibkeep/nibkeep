@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_files::Gone;
 use nibkeep_governance::{LINKED_PERSON, NAME, USER};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
 use nibkeep_model::storage::{Layers, Memory, Overlay, Recorded, Statements};
@@ -13,6 +14,7 @@ use nibkeep_model::{
 	Statement, Tag, TypeName, Types, Value, content, fields, presence_on,
 };
 
+use nibkeep_std::PARENT_FOLDER;
 use nibkeep_store::{StateFile, StoredLog};
 use nibkeep_time::{Day, Edtf, Presence, Timestamp};
 
@@ -594,6 +596,7 @@ impl Library {
 			// Each edit sees the ones before it, written over the state in memory: a copy of the
 			// entity's part would read every value it ever had.
 			let mut working = State::in_storage(Overlay::new(state.storage()));
+			let mut deletion = self.deletion_of(space, entity, &edits)?;
 			let at = Timestamp::new(wall_millis, 0);
 			let mut operations = Vec::new();
 			for edit in edits {
@@ -602,7 +605,7 @@ impl Library {
 					(types, &self.languages),
 					entity,
 					edit,
-					(dating, &unsettled),
+					(dating, &unsettled, &mut deletion),
 					rng,
 				)?;
 				// Each changes only the entity it names, so that what an edit replaced of an
@@ -621,6 +624,27 @@ impl Library {
 			return Ok(());
 		}
 		self.commit(space, operations, wall_millis, rng)
+	}
+
+	/// How an entity is deleted, as far as `edits` ask.
+	fn deletion_of(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		edits: &[Edit],
+	) -> Result<Deletion, NodeError> {
+		let mut deletion = Deletion::default();
+		if !(edits.iter()).any(|edit| matches!(edit, Edit::Delete | Edit::Restore)) {
+			return Ok(deletion);
+		}
+		let stored = &self.space(space)?.stored;
+		deletion.gone = stored.is_gone(entity)?;
+		if deletion.gone && edits.contains(&Edit::Restore) {
+			let changes = stored.changes::<NodeError>();
+			let gone = Gone::from(stored.log().state(), space, &changes);
+			deletion.went_with = gone.went_with(entity)?;
+		}
+		Ok(deletion)
 	}
 
 	/// Finds the entities of a space that are not deleted and whose values shown hold every
@@ -679,7 +703,7 @@ impl Library {
 				.map(|found| found.entity)
 				.collect();
 			super::links::searched_through(
-				state,
+				(state, &|entity| Ok(stored.is_gone(entity)?)),
 				(&open.types, &self.languages),
 				(&hits, first),
 				&mut keep,
@@ -707,7 +731,10 @@ impl Library {
 				(&open.types, &self.languages),
 				entity,
 				day,
-				&mut |edit, removal| knows(log, edit, removal),
+				(
+					&|entity| Ok(stored.is_gone(entity)?),
+					&mut |edit, removal| knows(log, edit, removal),
+				),
 			)
 		})
 	}
@@ -745,14 +772,16 @@ impl Library {
 		let state = open.stored.log().state();
 		let Some(name) = of_type else {
 			// Every thing of the space, told apart and named part by part.
-			return listing(state, &open.types, &self.languages, PART);
+			let gone = open.stored.gone()?;
+			return listing(state, &gone, (&open.types, &self.languages), PART);
 		};
 		let ids = with_type(&open.stored, name)?;
 		listed_from(state, &open.types, &self.languages, (ids, PART))
 	}
 
 	/// The deleted entities of a space, without those that define types, ordered by name
-	/// without regard to case, unnamed ones last: those that can be restored.
+	/// without regard to case, unnamed ones last: those that can be restored. What went with
+	/// a deleted folder is not listed beside it, as restoring the folder brings that back.
 	///
 	/// # Errors
 	///
@@ -760,7 +789,7 @@ impl Library {
 	pub fn deleted(&self, space: SpaceId) -> Result<Vec<Listed>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let ids = entities_where(state, true, PART)?;
+		let ids = entities_where(state, (&open.stored.gone()?, true), PART)?;
 		listed_from(state, &open.types, &self.languages, (ids, PART))
 	}
 
@@ -776,7 +805,7 @@ impl Library {
 		// In one reading, so that the counts are of one state, whatever another program
 		// writes meanwhile.
 		open.stored
-			.reading(|stored| census(stored.log().state(), PART))
+			.reading(|stored| census(stored.log().state(), &stored.gone()?, PART))
 	}
 
 	/// The current values of a field of an entity that have a valid time, with it, ordered
@@ -916,7 +945,7 @@ fn lookup(
 	for entity in named.unwrap_or_else(|| entities.iter().copied().collect()) {
 		if names_now(state, types, entity)?.contains(&lowered) {
 			with_name.push(entity);
-			if !state.is_deleted(entity)? {
+			if !stored.is_gone(entity)? {
 				live.push(entity);
 			}
 		}
@@ -962,14 +991,20 @@ pub(crate) fn knows<S: Statements, H: nibkeep_log::History<Error = S::Error>>(
 	Ok(log.is_ancestor_of(ChangeId::from_hash(removal), ChangeId::from_hash(edit))?)
 }
 
-/// An entity of a state, as a person sees it on `day`, as [`Library::entity`] says; `knows`
-/// tells whether one change builds on another, as [`knows`] does.
+/// Tells whether an entity is gone from the state that something reads: deleted, itself or with
+/// a folder it is in.
+pub(crate) type IsGone<'a> = dyn Fn(EntityId) -> Result<bool, NodeError> + 'a;
+
+/// Tells whether one change builds on another, as [`knows`] does.
+pub(crate) type Knows<'a> = dyn FnMut(Hash, Hash) -> Result<bool, NodeError> + 'a;
+
+/// An entity of a state, as a person sees it on `day`, as [`Library::entity`] says.
 pub(crate) fn entity_view<S: Statements>(
 	state: &State<S>,
 	(types, languages): (&Types, &Languages),
 	entity: EntityId,
 	day: Day,
-	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
+	(is_gone, knows): (&IsGone<'_>, &mut Knows<'_>),
 ) -> Result<Option<EntityView>, NodeError>
 where
 	NodeError: From<S::Error>,
@@ -1035,7 +1070,7 @@ where
 		id: entity,
 		name: name_on(state, types, languages, entity, day)?,
 		types: state.types(entity)?.into_iter().collect(),
-		deleted: state.is_deleted(entity)?,
+		deleted: is_gone(entity)?,
 		fields,
 	}))
 }
@@ -1122,13 +1157,10 @@ pub(crate) fn with_type(
 		.collect())
 }
 
-/// The entities of a state that a person counts as things: not deleted, and not defining
-/// types.
-pub(crate) fn things<S: Statements>(state: &State<S>) -> Result<BTreeSet<EntityId>, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	entities_where(state, false, PART)
+/// The entities of a stored space that a person counts as things: not deleted, and not
+/// defining types.
+pub(crate) fn things(stored: &StoredLog) -> Result<BTreeSet<EntityId>, NodeError> {
+	entities_where(stored.log().state(), (&stored.gone()?, false), PART)
 }
 
 /// How many entities a part holds when a whole space is read part by part: few enough for
@@ -1251,10 +1283,11 @@ impl<'a> MergeGroups<'a> {
 
 /// The canonical entities that current statements describe, as [`State::entities`] finds
 /// them, that do not define types and are deleted or not, as `deleted` says: the things of
-/// the space, or those that can be restored. They are told apart part by part.
+/// the space, or those that can be restored. They are told apart part by part, `gone` naming
+/// what is gone.
 fn entities_where<S: Statements>(
 	state: &State<S>,
-	deleted: bool,
+	(gone, deleted): (&BTreeSet<EntityId>, bool),
 	part: usize,
 ) -> Result<BTreeSet<EntityId>, NodeError>
 where
@@ -1265,7 +1298,7 @@ where
 	by_parts(state, &entities, (&KINDS, part), &mut |kinds, entities| {
 		for &entity in entities {
 			let entity = kinds.canonical(entity)?;
-			if is_listed(kinds, entity, deleted)? {
+			if is_listed(kinds, entity, (gone, deleted))? {
 				kept.insert(entity);
 			}
 		}
@@ -1276,7 +1309,11 @@ where
 
 /// What a space holds, counted as [`listing`] and [`entities_where`] tell its entities
 /// apart, in one pass over the space, `part` entities at a time.
-fn census<S: Statements>(state: &State<S>, part: usize) -> Result<Census, NodeError>
+fn census<S: Statements>(
+	state: &State<S>,
+	gone: &BTreeSet<EntityId>,
+	part: usize,
+) -> Result<Census, NodeError>
 where
 	NodeError: From<S::Error>,
 {
@@ -1291,8 +1328,9 @@ where
 			if !seen.insert(entity) || kept_apart::<Memory>(kinds, entity)? {
 				continue;
 			}
-			if kinds.is_deleted(entity)? {
-				census.deleted += 1;
+			if gone.contains(&entity) {
+				// What went with a folder is back with it.
+				census.deleted += usize::from(kinds.is_deleted(entity)?);
 			} else {
 				census.things += 1;
 				for name in kinds.types(entity)? {
@@ -1306,9 +1344,16 @@ where
 }
 
 /// Whether an entity is listed among the deleted or the others, as `deleted` says, by what
-/// a part of the state says: never one that defines types.
-fn is_listed(kinds: &State, entity: EntityId, deleted: bool) -> Result<bool, NodeError> {
-	Ok(kinds.is_deleted(entity)? == deleted && !kept_apart(kinds, entity)?)
+/// a part of the state says and whether it is among those `gone`: never one that defines
+/// types, nor one that is gone only because a folder is, which is back with that one.
+fn is_listed(
+	kinds: &State,
+	entity: EntityId,
+	(gone, deleted): (&BTreeSet<EntityId>, bool),
+) -> Result<bool, NodeError> {
+	Ok(gone.contains(&entity) == deleted
+		&& (!deleted || kinds.is_deleted(entity)?)
+		&& !kept_apart(kinds, entity)?)
 }
 
 /// Whether an entity is kept apart from those listed and counted: one that defines types,
@@ -1356,8 +1401,8 @@ pub(crate) fn listed_from(
 /// part, `part` entities at a time, in one pass over the space.
 fn listing<S: Statements>(
 	state: &State<S>,
-	types: &Types,
-	languages: &Languages,
+	gone: &BTreeSet<EntityId>,
+	(types, languages): (&Types, &Languages),
 	part: usize,
 ) -> Result<Vec<Listed>, NodeError>
 where
@@ -1371,7 +1416,7 @@ where
 		let mut new = Vec::new();
 		for &entity in entities {
 			let entity = part.canonical(entity)?;
-			if !seen.contains(&entity) && is_listed(part, entity, false)? {
+			if !seen.contains(&entity) && is_listed(part, entity, (gone, false))? {
 				seen.insert(entity);
 				new.push(entity);
 			}
@@ -1446,22 +1491,31 @@ where
 }
 
 /// Orders a list by name without regard to case, unnamed entities last.
-fn sort_listed(listed: &mut [Listed]) {
+pub(super) fn sort_listed(listed: &mut [Listed]) {
 	listed.sort_by_cached_key(|entity| {
 		let name = entity.name.as_deref().map(str::to_lowercase);
 		(name.is_none(), name, entity.id)
 	});
 }
 
+/// How an entity is deleted, for the edits that delete or restore it.
+#[derive(Default)]
+struct Deletion {
+	/// Whether it is gone.
+	gone: bool,
+	/// The folder it is in, if it went with that one, or one that holds it.
+	went_with: Option<EntityId>,
+}
+
 /// The operations of one edit of an entity, as the state stands after the edits before it.
 /// `unsettled` holds the edits of values edited apart from their removal, which setting the
-/// field settles.
+/// field settles, and `deletion` how the entity is deleted.
 fn edit_operations<S: Statements>(
 	state: &State<S>,
 	(types, languages): (&Types, &Languages),
 	entity: EntityId,
 	edit: Edit,
-	(dating, unsettled): (&Dating, &BTreeSet<StatementId>),
+	(dating, unsettled, deletion): (&Dating, &BTreeSet<StatementId>, &mut Deletion),
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<Operation>, NodeError>
 where
@@ -1549,23 +1603,51 @@ where
 		Edit::Remove(..) | Edit::RemoveForm(..) | Edit::RemoveFormIn { .. } => {
 			removal_of(state, types, languages, at, edit)?
 		}
-		Edit::Delete if state.is_deleted(entity)? => Vec::new(),
-		Edit::Delete => vec![assert(
-			fields::DELETED,
-			Value::Boolean(true),
-			Qualifiers::new(),
-			Vec::new(),
-		)],
+		Edit::Delete if deletion.gone => Vec::new(),
+		Edit::Delete => {
+			deletion.gone = true;
+			// Also of one that was deleted and changed apart from that: one that saw all.
+			vec![assert(
+				fields::DELETED,
+				Value::Boolean(true),
+				Qualifiers::new(),
+				ids(&state.current(entity, &fields::DELETED)?),
+			)]
+		}
 		Edit::Restore => {
-			let deletions = ids(&state.current(entity, &fields::DELETED)?);
-			if deletions.is_empty() {
-				Vec::new()
-			} else {
-				vec![Operation::retract(entity, deletions)]
-			}
+			let went_with = std::mem::take(deletion).went_with;
+			restoring(state, entity, went_with, &mut assert)?
 		}
 		Edit::AddType(_) | Edit::RemoveType(_) => type_operations(state, entity, edit, rng)?,
 	})
+}
+
+/// The operations that restore an entity, which went with the folder `went_with` if it is
+/// given; none if it was not deleted. `assert` makes an assertion that supersedes statements.
+fn restoring<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	went_with: Option<EntityId>,
+	assert: &mut impl FnMut(FieldName, Value, Qualifiers, Vec<StatementId>) -> Operation,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut operations = Vec::new();
+	let deletions = ids(&state.current(entity, &fields::DELETED)?);
+	if !deletions.is_empty() {
+		operations.push(Operation::retract(entity, deletions));
+	}
+	// Said again to be in its folder, it is newer than the deletion it went with.
+	if let Some(folder) = went_with {
+		operations.push(assert(
+			PARENT_FOLDER,
+			Value::Reference(folder),
+			Qualifiers::new(),
+			ids(&state.current(entity, &PARENT_FOLDER)?),
+		));
+	}
+	Ok(operations)
 }
 
 /// The operations that set an entity's field to `values`, in place of what it shows now,
@@ -2496,22 +2578,24 @@ mod tests {
 		}
 		let open = library.space(space).expect("a space");
 		let state = open.stored.log().state();
-		let at_once = |part| listing(state, &open.types, &library.languages, part).expect("lists");
+		let known = (&open.types, &library.languages);
+		let gone = open.stored.gone().expect("reads");
+		let at_once = |part| listing(state, &gone, known, part).expect("lists");
 		assert_eq!(at_once(2), at_once(100_000));
 		for deleted in [false, true] {
 			assert_eq!(
-				entities_where(state, deleted, 3).expect("tells apart"),
-				entities_where(state, deleted, 100_000).expect("tells apart"),
+				entities_where(state, (&gone, deleted), 3).expect("tells apart"),
+				entities_where(state, (&gone, deleted), 100_000).expect("tells apart"),
 			);
 		}
 		assert!(
-			entities_where(state, true, 3)
+			entities_where(state, (&gone, true), 3)
 				.expect("tells apart")
 				.contains(&state.canonical(sorted[0]).expect("reads")),
 			"deleted through the entity it is merged into"
 		);
 		// More than a few chosen ones, spread over the space, listed part by part as each alone.
-		let chosen: BTreeSet<EntityId> = entities_where(state, false, 100_000)
+		let chosen: BTreeSet<EntityId> = entities_where(state, (&gone, false), 100_000)
 			.expect("tells apart")
 			.into_iter()
 			.enumerate()

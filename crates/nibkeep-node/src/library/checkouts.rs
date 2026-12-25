@@ -382,7 +382,8 @@ impl Library {
 		space: SpaceId,
 		file: EntityId,
 	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let file = state.canonical(file)?;
 		let name = state
 			.current(file, &fields::NAME)?
@@ -390,10 +391,11 @@ impl Library {
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| statement.value.as_name_text().map(str::to_owned));
 		let described = || name.clone().unwrap_or_else(|| file.to_string());
-		if !state.is_deleted(file)? && state.types(file)?.contains(&SECRET_FILE) {
+		let gone = stored.is_gone(file)?;
+		if !gone && state.types(file)?.contains(&SECRET_FILE) {
 			return Err(NodeError::SecretFile(described()));
 		}
-		if state.is_deleted(file)? || !state.types(file)?.contains(&FILE) {
+		if gone || !state.types(file)?.contains(&FILE) {
 			return Err(NodeError::NoContent(described()));
 		}
 		let content = self

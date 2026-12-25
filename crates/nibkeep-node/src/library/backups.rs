@@ -1987,7 +1987,7 @@ impl Library {
 					}
 				}
 			}
-			if !gone(state, file)?
+			if !gone(&open.stored, file)?
 				&& let Some(current) = state.current(file, &CONTENT)?.iter().find_map(|statement| {
 					match statement.value {
 						Value::Blob { hash: content, .. } => Some(content),

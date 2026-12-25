@@ -508,7 +508,7 @@ impl Library {
 		// elsewhere.
 		let mut kept = None;
 		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
-			if state.is_deleted(entity)? || !state.types(entity)?.contains(&FILE) {
+			if open.stored.is_gone(entity)? || !state.types(entity)?.contains(&FILE) {
 				return Ok(false);
 			}
 			let kept = match &mut kept {
@@ -592,7 +592,7 @@ impl Library {
 				continue;
 			};
 			let file = state.canonical(file)?;
-			if !state.is_deleted(file)? && state.types(file)?.contains(&FILE) {
+			if !open.stored.is_gone(file)? && state.types(file)?.contains(&FILE) {
 				return Ok(Some((origin, file)));
 			}
 		}

@@ -1,0 +1,181 @@
+//! What is gone from a space, as its indexes mark it: what was deleted, and what the deletion
+//! of a folder took with it (`docs/spec/files.md`, section 3), kept up in the transaction that
+//! takes the changes in.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+
+use nibkeep_base::{EntityId, StatementId};
+use nibkeep_files::{Changes, Notes, Touched};
+use nibkeep_log::{ChangeId, History as _, Log, Status};
+use nibkeep_model::Operation;
+
+use crate::StoreError;
+use crate::file::LogFile;
+use crate::index::Postings as _;
+use crate::state_file::StateFile;
+
+/// What a space's log knows of its changes, for the rules of `nibkeep-files`. What it tells
+/// is kept, as many statements came in one change. `E` is the error of who asks.
+pub struct LogChanges<'a, E = StoreError> {
+	log: &'a Log<StateFile, LogFile>,
+	error: PhantomData<fn() -> E>,
+	built_on: RefCell<BTreeMap<(ChangeId, ChangeId), bool>>,
+	purges: RefCell<BTreeMap<ChangeId, Again>>,
+}
+
+/// What a purge states again, by the change that each came from: nothing for a change that is
+/// no purge, or whose payload this replica lacks.
+#[derive(Default)]
+struct Again {
+	statements: BTreeMap<StatementId, ChangeId>,
+	retractions: BTreeMap<StatementId, ChangeId>,
+}
+
+impl<E> std::fmt::Debug for LogChanges<'_, E> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LogChanges").finish_non_exhaustive()
+	}
+}
+
+impl<'a, E: From<StoreError>> LogChanges<'a, E> {
+	/// What a log tells of its changes.
+	pub(crate) const fn of(log: &'a Log<StateFile, LogFile>) -> Self {
+		Self {
+			log,
+			error: PhantomData,
+			built_on: RefCell::new(BTreeMap::new()),
+			purges: RefCell::new(BTreeMap::new()),
+		}
+	}
+
+	/// The log.
+	#[must_use]
+	pub const fn log(&self) -> &'a Log<StateFile, LogFile> {
+		self.log
+	}
+
+	/// What `of` finds in what a change states again.
+	fn again(
+		&self,
+		purge: ChangeId,
+		of: impl Fn(&Again) -> Option<ChangeId>,
+	) -> Result<Option<ChangeId>, StoreError> {
+		if let Some(again) = self.purges.borrow().get(&purge) {
+			return Ok(of(again));
+		}
+		let mut again = Again::default();
+		let is_purge = (self.log.change(purge)?).is_some_and(|change| !change.purges().is_empty());
+		if is_purge
+			&& let Some(keys) = self.log.history().known_keys()
+			&& let Some(payload) = self.log.payload(purge, &keys)?
+		{
+			for (from, restated) in payload.restated {
+				again
+					.statements
+					.extend(restated.sealed.keys().map(|&id| (id, from)));
+				for operation in &restated.operations {
+					match operation {
+						Operation::Assert { statement, .. } => {
+							again.statements.insert(statement.id, from);
+						}
+						Operation::Retract { statements, .. }
+						| Operation::RetractSecret { statements } => {
+							again
+								.retractions
+								.extend(statements.iter().map(|&id| (id, from)));
+						}
+						Operation::Unknown(_) => {}
+					}
+				}
+			}
+		}
+		let found = of(&again);
+		self.purges.borrow_mut().insert(purge, again);
+		Ok(found)
+	}
+}
+
+impl<E: From<StoreError>> Changes for LogChanges<'_, E> {
+	type Error = E;
+
+	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<bool, E> {
+		if later == earlier {
+			return Ok(true);
+		}
+		if let Some(&known) = self.built_on.borrow().get(&(later, earlier)) {
+			return Ok(known);
+		}
+		let builds_on = self.log.is_ancestor_of(earlier, later);
+		let builds_on = builds_on.map_err(StoreError::from)?;
+		self.built_on
+			.borrow_mut()
+			.insert((later, earlier), builds_on);
+		Ok(builds_on)
+	}
+
+	fn restated_from(
+		&self,
+		purge: ChangeId,
+		statement: StatementId,
+	) -> Result<Option<ChangeId>, E> {
+		Ok(self.again(purge, |again| again.statements.get(&statement).copied())?)
+	}
+
+	fn removal_restated_from(
+		&self,
+		purge: ChangeId,
+		statement: StatementId,
+	) -> Result<Option<ChangeId>, E> {
+		Ok(self.again(purge, |again| again.retractions.get(&statement).copied())?)
+	}
+
+	fn next_of_author(&self, change: ChangeId, at_most: usize) -> Result<Vec<ChangeId>, E> {
+		let next = self.log.next_of_author(change, at_most);
+		Ok(next.map_err(StoreError::from)?)
+	}
+
+	fn is_awaited(&self, change: ChangeId) -> Result<bool, E> {
+		Ok(self.log.history().status(change)? == Some(Status::Pending))
+	}
+}
+
+/// What is noted beside the indexes, so that a change that touches nothing deleted reads no
+/// folder of the space.
+impl Notes for StateFile {
+	type Error = StoreError;
+
+	fn noted(&self, entity: EntityId) -> Result<Option<bool>, StoreError> {
+		self.under_deletion(entity)
+	}
+
+	fn any(&self) -> Result<bool, StoreError> {
+		self.has_under_deletions()
+	}
+
+	fn all(&self) -> Result<Vec<EntityId>, StoreError> {
+		self.under_deletions()
+	}
+}
+
+/// Marks in the indexes what is gone once changes that touched `touched` are in the state and
+/// the indexes, or all that is, if the indexes were built anew.
+pub(crate) fn mark(
+	log: &Log<StateFile, LogFile>,
+	touched: Option<&Touched>,
+) -> Result<(), StoreError> {
+	if touched.is_some_and(Touched::is_empty) {
+		return Ok(());
+	}
+	let file = log.state().storage().ordinary();
+	let changes: LogChanges<'_> = LogChanges::of(log);
+	let standing = nibkeep_files::reconsider((log.state(), log.space()), &changes, file, touched)?;
+	for (entity, gone) in standing.gone {
+		file.set_deleted(entity, gone)?;
+	}
+	for (entity, note) in standing.notes {
+		file.note_under_deletion(entity, note)?;
+	}
+	Ok(())
+}

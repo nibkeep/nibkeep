@@ -476,6 +476,11 @@ impl LogFile {
 		self.rows.learn(keys);
 	}
 
+	/// The keys that [`LogFile::learn`] took, without any key of secrets.
+	pub(crate) fn known_keys(&self) -> Option<SpaceKeys> {
+		self.rows.known_keys()
+	}
+
 	/// Forgets what was kept of the changes that were read, which another program may have
 	/// purged since.
 	pub(crate) fn forget_read(&self) {

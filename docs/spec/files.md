@@ -92,6 +92,10 @@ The statements that count are the current ones and those that a retraction took 
 
 So an edit, a move or a new file made apart from a deletion keeps its file, and a later change to something deleted brings it back. A deletion is therefore never in conflict with an edit.
 
+What a deletion takes is hidden wherever the space's entities are listed, searched or counted, as if it were deleted itself, and what stays is not. A list of what can be restored may show the deleted folder alone, for all that went with it.
+
+**Restoring one of them.** Something that went with a folder has no deletion of its own to retract. To bring it back alone, a program states again the folder it is in, `std.parent-folder`: this is newer than the deletion, so it stays, with what is in it and the folders on its way.
+
 **A program deletes only what it showed.** A deletion builds on all that the replica holds, also on what the person has not seen, such as an edit that a place has not taken in yet ([section 9](#9-places)) or a part of a commit that is not whole. So before it deletes something, the program looks for changes to its shape that it did not show:
 
 - a file or link with such a change is not deleted, but shown or written as it is now;

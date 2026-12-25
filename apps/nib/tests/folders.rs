@@ -1472,6 +1472,38 @@ fn a_folder_in_a_deleted_one_is_not_listed() {
 }
 
 #[test]
+fn a_file_in_a_deleted_folder_is_listed_and_found_no_more_and_can_be_restored() {
+	let mut test = library("files gone with a folder");
+	let here = test.here.clone();
+	write(&here, "Work/plan/ideas.md", "Ideas\n");
+	write(&here, "Work/plan/steps.md", "Steps\n");
+	write(&here, "Work/notes.md", "Notes\n");
+	test.nib(&["init", "Work", "--yes"]).expect("starts");
+	let work = here.join("Work");
+	test.here.clone_from(&work);
+	fs::remove_dir_all(work.join("plan")).expect("deletes");
+	test.nib(&["commit", "-m", "No plan"]).expect("commits");
+	let only_notes = "<id>  notes.md  std.file\n";
+	let mut lists = |arguments: &[&str]| ids_hidden(&test.nib(arguments).expect("lists"));
+	assert_eq!(lists(&["list", "std.file"]), only_notes);
+	assert_eq!(lists(&["list", "--where", "name=ideas.md"]), "");
+	assert_eq!(lists(&["find", "md"]), only_notes);
+	assert_eq!(lists(&["find", "ideas"]), "");
+	let shown = test.json(&["show", "ideas.md"]);
+	assert_eq!(shown["deleted"], true, "{shown}");
+	test.nib(&["edit", "ideas.md", "--restore"])
+		.expect("restores it");
+	test.nib(&["pull", "--no-sync"]).expect("writes it");
+	assert!(work.join("plan/ideas.md").is_file());
+	assert!(!work.join("plan/steps.md").exists());
+	let listed = ids_hidden(&test.nib(&["list", "std.file"]).expect("lists"));
+	assert_eq!(
+		listed,
+		"<id>  ideas.md  std.file\n<id>  notes.md  std.file\n"
+	);
+}
+
+#[test]
 fn a_whole_space_is_cloned_by_its_name() {
 	let mut test = library("place of a space");
 	let here = test.here.clone();
