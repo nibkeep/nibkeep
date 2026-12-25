@@ -27,9 +27,24 @@ pub(crate) trait Side {
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError>;
 	fn holdings(&mut self, space: SpaceId) -> Result<Vec<Holding>, SyncError>;
 	fn sends(&mut self, space: SpaceId, holding: &Holding) -> Result<bool, SyncError>;
-	fn parcel(&mut self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, SyncError>;
+	/// A change to send: one that this side listed as `complete`, or as not.
+	fn parcel(
+		&mut self,
+		space: SpaceId,
+		id: ChangeId,
+		complete: bool,
+	) -> Result<Option<Parcel>, SyncError>;
+	/// The changes that this side is about to send a mailbox.
+	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError>;
 	fn account(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError>;
-	fn receive_change(&mut self, space: SpaceId, parcel: Parcel) -> Result<bool, SyncError>;
+	/// A change that came, with whether its sender says that it does without the recipe that
+	/// the header names, as a replica says to a mailbox alone.
+	fn receive_change(
+		&mut self,
+		space: SpaceId,
+		parcel: Parcel,
+		does_without: bool,
+	) -> Result<bool, SyncError>;
 	fn receive_record_key(
 		&mut self,
 		space: SpaceId,
@@ -58,6 +73,10 @@ pub(crate) trait Side {
 		most: usize,
 	) -> Result<Vec<Hash>, SyncError>;
 	fn sends_blobs(&mut self, space: SpaceId) -> Result<bool, SyncError>;
+	/// The blobs that this side offers a mailbox besides those that it asks for.
+	fn offers(&mut self, space: SpaceId) -> Result<Vec<Hash>, SyncError>;
+	/// The blobs whose offer to a mailbox is settled.
+	fn settled(&mut self, space: SpaceId, blobs: &[Hash]) -> Result<(), SyncError>;
 	fn blob(
 		&mut self,
 		space: SpaceId,
@@ -119,9 +138,23 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 			.map_err(SyncError::holder)
 	}
 
-	fn parcel(&mut self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, SyncError> {
+	fn parcel(
+		&mut self,
+		space: SpaceId,
+		id: ChangeId,
+		_: bool,
+	) -> Result<Option<Parcel>, SyncError> {
 		self.holder
 			.parcel(space, &self.peer, id)
+			.map_err(SyncError::holder)
+	}
+
+	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError> {
+		let Peer::Mailbox(mailbox) = self.peer else {
+			return Ok(());
+		};
+		self.holder
+			.sends_changes(space, mailbox, changes)
 			.map_err(SyncError::holder)
 	}
 
@@ -129,7 +162,17 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		self.holder.account(space, id).map_err(SyncError::holder)
 	}
 
-	fn receive_change(&mut self, space: SpaceId, parcel: Parcel) -> Result<bool, SyncError> {
+	fn receive_change(
+		&mut self,
+		space: SpaceId,
+		parcel: Parcel,
+		does_without: bool,
+	) -> Result<bool, SyncError> {
+		if does_without {
+			return Err(SyncError::protocol(
+				"a replica told that its peer does without a recipe",
+			));
+		}
 		self.holder
 			.receive_change(space, &self.peer, parcel)
 			.map_err(SyncError::holder)
@@ -189,6 +232,24 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 	fn sends_blobs(&mut self, space: SpaceId) -> Result<bool, SyncError> {
 		self.holder
 			.sends_blobs(space, &self.peer)
+			.map_err(SyncError::holder)
+	}
+
+	fn offers(&mut self, space: SpaceId) -> Result<Vec<Hash>, SyncError> {
+		let Peer::Mailbox(mailbox) = self.peer else {
+			return Ok(Vec::new());
+		};
+		self.holder
+			.offers(space, mailbox)
+			.map_err(SyncError::holder)
+	}
+
+	fn settled(&mut self, space: SpaceId, blobs: &[Hash]) -> Result<(), SyncError> {
+		let Peer::Mailbox(mailbox) = self.peer else {
+			return Ok(());
+		};
+		self.holder
+			.settled(space, mailbox, blobs)
 			.map_err(SyncError::holder)
 	}
 

@@ -66,8 +66,9 @@ impl HeaderStore for SqlHeaderStore<'_> {
 		let inserted = self
 			.db
 			.prepare_cached(
-				"INSERT OR IGNORE INTO accepted (log, id, header, depth, millis, author)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+				"INSERT OR IGNORE INTO accepted
+				(log, id, header, depth, millis, author, names_recipe)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
 			)?
 			.execute(params![
 				self.log,
@@ -76,6 +77,7 @@ impl HeaderStore for SqlHeaderStore<'_> {
 				depth,
 				change.timestamp().millis(),
 				change.author().as_bytes(),
+				change.recipe().is_some(),
 			])?;
 		if inserted == 0 {
 			return Ok(());
@@ -153,8 +155,8 @@ impl HeaderStore for SqlHeaderStore<'_> {
 			.db
 			.prepare_cached(
 				"INSERT OR IGNORE INTO waiting
-				(log, id, header, depth, millis, author, uploader, since)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+				(log, id, header, depth, millis, author, uploader, since, names_recipe)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
 			)?
 			.execute(params![
 				self.log,
@@ -165,6 +167,7 @@ impl HeaderStore for SqlHeaderStore<'_> {
 				change.author().as_bytes(),
 				waiting.uploader.0,
 				waiting.since,
+				change.recipe().is_some(),
 			])?;
 		if inserted == 0 {
 			return Ok(());

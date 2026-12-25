@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey, SigningKey};
 use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
+use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
 	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MailboxLink, MailboxSession,
@@ -266,6 +267,10 @@ fn first(space: SpaceId) -> ChangeId {
 struct Device {
 	replicas: Vec<Replica>,
 	unsaved: Arc<AtomicUsize>,
+	/// The changes that it said it was about to send a mailbox, by space.
+	sending: BTreeMap<SpaceId, Vec<ChangeId>>,
+	/// The blobs that it offers a mailbox by itself, until it answers.
+	offering: BTreeSet<Hash>,
 }
 
 impl Device {
@@ -284,7 +289,12 @@ impl Device {
 				replica
 			})
 			.collect();
-		Self { replicas, unsaved }
+		Self {
+			replicas,
+			unsaved,
+			sending: BTreeMap::new(),
+			offering: BTreeSet::new(),
+		}
 	}
 
 	fn endpoint(&self) -> [u8; 32] {
@@ -315,6 +325,17 @@ impl Device {
 
 	/// Writes a note in a space; returns the change.
 	fn write(&mut self, rng: &mut TestRng, space: SpaceId, wall: u64) -> ChangeId {
+		self.write_with(rng, space, wall, None)
+	}
+
+	/// The same, with a recipe beside the change, if there is one.
+	fn write_with(
+		&mut self,
+		rng: &mut TestRng,
+		space: SpaceId,
+		wall: u64,
+		recipe: Option<Vec<u8>>,
+	) -> ChangeId {
 		let replica = self.of_mut(space);
 		let field: FieldName = "org.example.note".parse().expect("a field name");
 		let statement = Statement::new(
@@ -326,10 +347,10 @@ impl Device {
 		let key = replica.key.clone();
 		replica
 			.log
-			.commit(
+			.commit_with_recipe(
 				&key,
 				&replica.keys,
-				vec![Operation::assert(statement)],
+				(vec![Operation::assert(statement)], recipe),
 				wall,
 				rng,
 			)
@@ -401,6 +422,28 @@ impl Holder for Device {
 		id: ChangeId,
 	) -> Result<Option<Parcel>, Infallible> {
 		self.of(space).parcel(space, peer, id)
+	}
+
+	fn sends_changes(
+		&mut self,
+		space: SpaceId,
+		_: MailboxId,
+		changes: &[ChangeId],
+	) -> Result<(), Infallible> {
+		self.sending.entry(space).or_default().extend(changes);
+		Ok(())
+	}
+
+	fn offers(&mut self, space: SpaceId, _: MailboxId) -> Result<Vec<Hash>, Infallible> {
+		let log = &self.of(space).log;
+		Ok((self.offering.iter().copied())
+			.filter(|sealed| !log.wrapped_blob_keys_of(sealed).is_empty())
+			.collect())
+	}
+
+	fn settled(&mut self, _: SpaceId, _: MailboxId, blobs: &[Hash]) -> Result<(), Infallible> {
+		self.offering.retain(|sealed| !blobs.contains(sealed));
+		Ok(())
 	}
 
 	fn blob(
@@ -1061,6 +1104,171 @@ fn blobs_go_to_a_mailbox_labelled_and_come_from_it() {
 	assert!(kept());
 	relay.mailboxes.set_now(start + 62 * DAY);
 	assert!(!kept(), "temporary once the wait time passed");
+}
+
+#[test]
+fn a_recipe_goes_through_a_mailbox_with_its_change() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("recipes");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let space = owner.spaces()[0];
+	let change = owner.write_with(&mut rng, space, 1000, Some(b"pieces".to_vec()));
+	let bare = owner.write(&mut rng, space, 2000);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	// It is told of the changes before the first goes, and of none that the mailbox has.
+	assert_eq!(owner.sending[&space], [change, bare]);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(owner.sending[&space].len(), 2);
+	relay.sync(&mut rng, &mut other, mailbox);
+	assert_eq!(other.held(), owner.held());
+	let log = &other.of(space).log;
+	let read = |id| log.recipe(id, &other.of(space).keys).infallible();
+	assert_eq!(read(change), Some(b"pieces".to_vec()));
+	assert_eq!(read(bare), None);
+}
+
+#[test]
+fn a_mailbox_notes_for_each_replica_that_it_does_without_a_recipe() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("does without");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let space = other.spaces()[0];
+	let change = other.write_with(&mut rng, space, 1000, Some(b"pieces".to_vec()));
+	// The owner device holds the change without its recipe, and lacks it not: a pack replaced
+	// it, or as here, it has not opened the change.
+	let bare = Parcel {
+		recipe: None,
+		..(other.of(space).log.parcel(change))
+			.infallible()
+			.expect("held")
+	};
+	let keys = owner.of(space).keys.clone();
+	let strangers = SpaceKeys::new(1, rng.key());
+	owner.of_mut(space).keys = strangers.clone();
+	(owner.of_mut(space).log)
+		.receive(bare, &strangers, WALL)
+		.expect("accepts it");
+	let complete = |held: &[Holding]| {
+		held.iter()
+			.any(|holding| matches!(holding, Holding::Change { complete: true, .. }))
+	};
+	assert!(complete(&owner.holdings(space).infallible()));
+	// It sends the change once, and not again at each sync.
+	let synced = relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(totals(&synced).0, (1, 0, 0));
+	for _ in 0..2 {
+		let synced = relay.sync(&mut rng, &mut owner, mailbox);
+		assert_eq!(totals(&synced), ((0, 0, 0), (0, 0, 0)));
+	}
+	// To a replica that has the recipe, the mailbox's change is not complete, so it sends it.
+	let synced = relay.sync(&mut rng, &mut other, mailbox);
+	assert_eq!(totals(&synced).0, (1, 0, 0));
+	for device in [&mut other, &mut owner] {
+		let synced = relay.sync(&mut rng, device, mailbox);
+		assert_eq!(totals(&synced), ((0, 0, 0), (0, 0, 0)));
+	}
+	// Once the owner device opens the change, it lacks the recipe, and takes it from there.
+	owner.of_mut(space).keys = keys.clone();
+	(owner.of_mut(space).log)
+		.open_changes(&keys)
+		.expect("opens it");
+	assert!(!complete(&owner.holdings(space).infallible()));
+	let synced = relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(totals(&synced).1, (1, 0, 0));
+	assert_eq!(owner.held(), other.held());
+	assert_eq!(
+		owner.of(space).log.recipe(change, &keys).infallible(),
+		Some(b"pieces".to_vec())
+	);
+}
+
+#[test]
+fn a_mailbox_forgets_that_a_replica_did_without_a_recipe_once_it_lacks_it() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("no longer without");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let space = other.spaces()[0];
+	let change = other.write_with(&mut rng, space, 1000, Some(b"pieces".to_vec()));
+	let bare = Parcel {
+		recipe: None,
+		..(other.of(space).log.parcel(change))
+			.infallible()
+			.expect("held")
+	};
+	let keys = owner.of(space).keys.clone();
+	let strangers = SpaceKeys::new(1, rng.key());
+	(owner.of_mut(space).log)
+		.receive(bare, &strangers, WALL)
+		.expect("accepts it");
+	relay.sync(&mut rng, &mut owner, mailbox);
+	// It lacks the recipe from now on, which the mailbox does not have: it asks for the change
+	// once, and from then on, the two list it alike.
+	(owner.of_mut(space).log)
+		.open_changes(&keys)
+		.expect("opens it");
+	relay.sync(&mut rng, &mut owner, mailbox);
+	let synced = relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(totals(&synced), ((0, 0, 0), (0, 0, 0)));
+	assert!(!owner.of(space).log.summaries().infallible()[0].complete);
+	// So it gets the recipe once another replica leaves it there.
+	relay.sync(&mut rng, &mut other, mailbox);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(owner.held(), other.held());
+}
+
+#[test]
+fn a_replica_offers_a_mailbox_blobs_that_it_did_not_ask_for() {
+	let (mut rng, relay, mut owner, _) = two_devices("offers");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let space = owner.spaces()[0];
+	owner.write(&mut rng, space, 1000);
+	let large = owner.of_mut(space).add_blob(&mut rng, MIB);
+	let small = owner.of_mut(space).add_blob(&mut rng, 3_000);
+	relay.sync(&mut rng, &mut owner, mailbox);
+	let kept = |sealed: &Hash| {
+		let held = relay.mailboxes.blob(mailbox, space, sealed);
+		held.expect("held").1
+	};
+	assert_eq!((kept(&large), kept(&small)), (false, true));
+	// A replica over its limit for the day makes no temporary file a kept one, and offers it
+	// again later.
+	owner.offering = [large].into();
+	relay.mailboxes.set_upload(1 << 20);
+	let (synced, _) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
+		let logs = device.spaces();
+		session.sync(device, logs, &mut |_, _, _| true)
+	});
+	synced.expect("synced");
+	assert!(!kept(&large));
+	assert_eq!(owner.offering, [large].into(), "still to offer");
+	relay.mailboxes.set_upload(1 << 30);
+	// Both are there whole: only their labels go. A temporary file is kept from then on, and
+	// a kept file stays one.
+	owner.offering = [large, small].into();
+	let (synced, served) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
+		let logs = device.spaces();
+		session.sync(device, logs, &mut |_, sealed, _| *sealed == large)
+	});
+	assert_eq!(
+		totals(&synced.expect("synced")),
+		((0, 0, 0), (0, 0, 0)),
+		"no blob went"
+	);
+	let Ok(Served::Mailbox { logs, .. }) = served else {
+		panic!("the relay did not sync: {served:?}");
+	};
+	assert!(
+		logs.iter().all(|log| log.received.blobs == 0),
+		"nor came one"
+	);
+	assert_eq!((kept(&large), kept(&small)), (true, true));
+	assert_eq!(owner.offering, BTreeSet::new(), "the mailbox holds both");
+	// One that the replica lost meanwhile is offered no more.
+	owner.of_mut(space).blobs.remove(&small);
+	owner.of_mut(space).declines.insert(small);
+	owner.offering = [small].into();
+	relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(owner.offering, BTreeSet::new());
 }
 
 #[test]

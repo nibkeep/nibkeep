@@ -623,6 +623,49 @@ fn a_recipe_gives_only_a_version_of_its_length() {
 }
 
 #[test]
+fn the_sources_of_current_versions_pass_over_a_payload_that_does_not_read() {
+	let mut phone = Device::new("versions unread payload");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = page(400);
+	let mut changes = vec![phone.save(&mut stored, &mut file, first.as_bytes()).id()];
+	// A device that turned against its user signs a change with a good key and a recipe that
+	// opens, whose header names a sealed statement that the payload does not hold.
+	let timestamp = nibkeep_time::Timestamp::new(start() + 1, 0);
+	let mut draft =
+		nibkeep_log::Draft::new([changes[0]], timestamp, nibkeep_log::Payload::default());
+	let recipe = Recipe::new(
+		&[Hash::of(first.as_bytes())],
+		[Piece::Taken {
+			content: 0,
+			start: 0,
+			length: 100,
+		}],
+	);
+	draft.recipe = Some(cbor::to_vec(&recipe.expect("is one")));
+	draft.record_keys = [(phone.rng.statement_id(), Hash::of(b"no key"))].into();
+	let space = stored.log().space();
+	let forged =
+		nibkeep_log::Change::create(space, &phone.keys, &phone.author, &draft, &mut phone.rng);
+	stored
+		.receive(&forged, &phone.keys, start())
+		.expect("takes it, and its payload adds nothing");
+	assert!(
+		stored.log().payload(forged.id(), &phone.keys).is_err(),
+		"it does not read"
+	);
+	changes.push(forged.id());
+	let second = first.replace("Line 200 of", "The best line of");
+	changes.push(phone.save(&mut stored, &mut file, second.as_bytes()).id());
+	let held: BTreeSet<Hash> = (stored.sealed_blobs().expect("lists"))
+		.into_iter()
+		.collect();
+	assert_eq!(held.len(), 1);
+	let sources = stored.sources_of_current(&changes, &phone.keys);
+	assert_eq!(sources.expect("passes over it"), held);
+}
+
+#[test]
 fn a_content_kept_for_one_file_is_not_committed_for_another() {
 	let mut phone = Device::new("versions of another");
 	let mut stored = phone.open();

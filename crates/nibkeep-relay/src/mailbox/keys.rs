@@ -173,6 +173,25 @@ pub(super) fn takes_from(
 	Ok(plans::takes(db, mailbox, now)? && stands(db, mailbox, log, key)?)
 }
 
+/// Forgets the endpoints that keys proved which no mailbox names any more, and the recipes that
+/// their replicas did without.
+pub(super) fn forget_unused(db: &Connection) -> rusqlite::Result<()> {
+	let gone: Vec<Value> = {
+		let mut delete = db.prepare_cached(
+			"DELETE FROM endpoints WHERE key NOT IN (SELECT key FROM owners)
+			AND key NOT IN (SELECT key FROM listed) AND key NOT IN (SELECT key FROM added)
+			RETURNING key",
+		)?;
+		let keys = delete.query_map([], |row| Ok(Value::Blob(row.get(0)?)))?;
+		keys.collect::<rusqlite::Result<_>>()?
+	};
+	if !gone.is_empty() {
+		db.prepare_cached("DELETE FROM does_without WHERE key IN rarray(?1)")?
+			.execute([Rc::new(gone)])?;
+	}
+	Ok(())
+}
+
 /// Forgets every removed key whose time came by `now`, and sets the shorter wait times whose
 /// time came.
 pub(super) fn forget(db: &Connection, now: u64) -> rusqlite::Result<()> {

@@ -51,7 +51,14 @@ pub fn pack_header(space: SpaceId, update: u64) -> Vec<u8> {
 #[must_use]
 pub fn pack_item(space: SpaceId, item: &PackItem) -> Vec<u8> {
 	match item {
-		PackItem::Change(parcel) => SyncMessage::Item(space, Item::Change(parcel.clone())).encode(),
+		PackItem::Change(parcel) => SyncMessage::Item(
+			space,
+			Item::Change {
+				parcel: parcel.clone(),
+				does_without: false,
+			},
+		)
+		.encode(),
 		PackItem::RecordKey(statement, key) => {
 			SyncMessage::Item(space, Item::RecordKey(*statement, key.clone())).encode()
 		}
@@ -153,7 +160,14 @@ impl<'a> PackReader<'a> {
 			return Err(SyncError::protocol("an item of another space in a pack"));
 		}
 		let item = match item {
-			Item::Change(parcel) => PackItem::Change(parcel),
+			Item::Change {
+				does_without: true, ..
+			} => {
+				return Err(SyncError::protocol(
+					"a change for a mailbox without its recipe in a pack",
+				));
+			}
+			Item::Change { parcel, .. } => PackItem::Change(parcel),
 			Item::RecordKey(statement, key) => PackItem::RecordKey(statement, key),
 			Item::BlobKey(sealed, key) => PackItem::BlobKey(sealed, key),
 			Item::Blob(sealed, size) => {

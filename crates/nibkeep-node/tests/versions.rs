@@ -10,15 +10,20 @@ use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, Hash};
 use nibkeep_model::Value;
+use nibkeep_net::testing::TestMailbox;
 use nibkeep_node::{
 	Behind, DeviceRole, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NewBackup, NodeError,
 	Purge,
 };
+use nibkeep_relay::mailbox::{MailboxStore, Settings};
+use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_std::CONTENT;
-use nibkeep_testkit::noise;
+use nibkeep_testkit::{TestRng, noise};
 
 use crate::common::copies::{self, DESK, LAPTOP};
 use crate::common::devices::{Devices, bytes};
+use crate::common::now;
+use crate::mailboxes::{mailbox_link, open, sealed_blobs, through_mailboxes};
 
 /// A day, in milliseconds.
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -153,7 +158,11 @@ fn an_everyday_device_keeps_what_the_current_version_is_read_from() {
 	let mut devices = Devices::new("versions everyday", true);
 	let laptop = devices.pair("laptop", Some(10_000_000));
 	let phone = devices.pair("phone", Some(0));
+	// An archive node too, which gets the file only later, once its marks stand.
+	let desk = devices.pair("desk", None);
+	devices.mark(desk, DeviceRole::Archive, None);
 	devices.record_endpoints();
+	devices.sync(desk, 0);
 	let mut file = File::new(&mut devices, 0, "everyday.bin", bytes(1, 100_000));
 	file.insert(&mut devices, &noise("a chapter", 20_000));
 	file.insert(&mut devices, b"a line\n");
@@ -161,6 +170,7 @@ fn an_everyday_device_keeps_what_the_current_version_is_read_from() {
 	devices.sync(phone, 0);
 	assert_eq!(file.held_on(&devices, laptop), [0, 1, 2]);
 	assert_eq!(file.held_on(&devices, phone), Vec::<usize>::new());
+	devices.marks_stand(&[laptop, phone]);
 	// Nothing of it goes while the newest version is read from it.
 	assert_eq!(devices.remove(laptop).copies, 0);
 	assert_eq!(file.held_on(&devices, laptop), [0, 1, 2]);
@@ -193,10 +203,7 @@ fn an_everyday_device_keeps_what_the_current_version_is_read_from() {
 		removed.copies, 0,
 		"no other device than the NAS has them: {removed:?}"
 	);
-	let desk = devices.pair("desk", None);
 	devices.sync(desk, 0);
-	devices.mark(desk, DeviceRole::Archive, None);
-	devices.record_endpoints();
 	// The desk's account lists what came once it is issued again, and travels by the NAS.
 	devices.advance(DAY);
 	devices.sync(desk, 0);
@@ -414,4 +421,125 @@ fn commits_make_recipes_that_other_copies_pull_and_merge() {
 	let start = devices.first_commit();
 	devices.restore(DESK, "note.md", FolderPoint::Revision(start));
 	assert_eq!(devices.read(DESK, "note.md"), first.concat());
+}
+
+/// A device that syncs only through a mailbox reads the later versions of a file, which come as
+/// recipes, though the content that they are made from was a temporary file there, and went:
+/// the device that records a version offers the mailbox that content again.
+#[test]
+fn what_a_mailbox_refuses_for_a_day_is_offered_again() {
+	let name = "versions refused by a mailbox";
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+	let clock = TestClock::at(now());
+	let settings = Settings {
+		upload: 180_000,
+		..Settings::default()
+	};
+	let store = mailboxes(&folder, settings, &clock).expect("opens");
+	let relay = TestMailbox::serve(&[13; 32], store.clone());
+	let (_, link) = mailbox_link(&relay, 1);
+	let mut devices = Devices::new(name, true);
+	let laptop = devices.pair("laptop", None);
+	let phone = devices.pair("phone", None);
+	let mut rng = TestRng::new(name);
+	open(&mut devices.libraries[laptop], &link, 1_000, &mut rng);
+	devices.sync(laptop, 0);
+	devices.sync(phone, 0);
+	let sync = |devices: &mut Devices, device: usize| {
+		let at = devices.tick();
+		clock.set(at);
+		let synced = through_mailboxes(&mut devices.libraries[device], at);
+		let logs = &synced[0].synced.as_ref().expect("synced").logs;
+		logs.iter().map(|log| log.sent.blobs).sum::<usize>()
+	};
+	// What the library holds already takes much of the first day's uploads.
+	sync(&mut devices, laptop);
+	devices.advance(DAY);
+	let first = bytes(1, 100_000);
+	let mut file = File::new(&mut devices, laptop, "refused.bin", first);
+	assert_eq!(sync(&mut devices, laptop), 1);
+	devices.advance(40 * DAY);
+	store.tick(devices.tick()).expect("ticks");
+	// The temporary file went. On the day of an edit, another file takes what the laptop may
+	// upload, so the mailbox refuses what the edit's version is read from, that day alone.
+	File::new(&mut devices, laptop, "another.bin", bytes(2, 100_000));
+	file.insert(&mut devices, b"a line\n");
+	assert_eq!(sync(&mut devices, laptop), 1);
+	devices.advance(DAY);
+	assert_eq!(sync(&mut devices, laptop), 1, "offered again");
+	assert_eq!(sync(&mut devices, laptop), 0);
+	sync(&mut devices, phone);
+	assert_eq!(file.held_on(&devices, phone), [0, 1]);
+}
+
+#[test]
+fn later_versions_reach_a_device_that_syncs_only_through_a_mailbox() {
+	let name = "versions through a mailbox";
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+	let clock = TestClock::at(now());
+	let store = mailboxes(&folder, Settings::default(), &clock).expect("opens");
+	let relay = TestMailbox::serve(&[12; 32], store.clone());
+	let (mailbox, link) = mailbox_link(&relay, 1);
+	let mut devices = Devices::new(name, true);
+	let laptop = devices.pair("laptop", None);
+	let phone = devices.pair("phone", None);
+	let space = devices.personal();
+	open(
+		&mut devices.libraries[laptop],
+		&link,
+		1_000,
+		&mut TestRng::new(name),
+	);
+	devices.sync(laptop, 0);
+	devices.sync(phone, 0);
+	// The laptop syncs with the mailbox: how many blobs, and bytes of them, it sent.
+	let sync = |devices: &mut Devices, device: usize| {
+		let at = devices.tick();
+		clock.set(at);
+		let synced = through_mailboxes(&mut devices.libraries[device], at);
+		let logs = &synced[0].synced.as_ref().expect("synced").logs;
+		let sent = logs.iter().map(|log| log.sent);
+		sent.fold((0, 0), |(blobs, bytes), sent| {
+			(blobs + sent.blobs, bytes + sent.blob_bytes)
+		})
+	};
+	let mut file = File::new(
+		&mut devices,
+		laptop,
+		"through a mailbox.bin",
+		bytes(1, 100_000),
+	);
+	assert_eq!(sync(&mut devices, laptop).0, 1);
+	let held = |store: &MailboxStore, devices: &Devices| {
+		let blobs = sealed_blobs(&devices.libraries[laptop]);
+		let held =
+			(blobs.iter()).filter_map(|sealed| store.blob(mailbox, space, sealed).expect("reads"));
+		held.map(|(bytes, kept)| (bytes.len() > 50_000, kept))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(held(&store, &devices), [(true, false)], "a temporary file");
+	// An edit within the 30 days sends no content again: the mailbox holds it whole.
+	devices.advance(20 * DAY);
+	file.insert(&mut devices, b"a line\n");
+	assert_eq!(sync(&mut devices, laptop), (0, 0));
+	// But the file is there for 30 days from then on, which a later sync does not change.
+	devices.advance(20 * DAY);
+	store.tick(devices.tick()).expect("ticks");
+	assert_eq!(held(&store, &devices), [(true, false)]);
+	assert_eq!(sync(&mut devices, laptop), (0, 0));
+	devices.advance(10 * DAY);
+	store.tick(devices.tick()).expect("ticks");
+	assert_eq!(held(&store, &devices), []);
+	assert_eq!(sync(&mut devices, laptop), (0, 0), "nothing changed");
+	// The next edit brings it back, with new text of a size that is sealed apart, once.
+	file.insert(&mut devices, &noise("a chapter", 20_000));
+	let (blobs, sent) = sync(&mut devices, laptop);
+	assert_eq!(blobs, 2);
+	assert!((120_000..140_000).contains(&sent), "{sent}");
+	assert_eq!(sync(&mut devices, laptop), (0, 0));
+	sync(&mut devices, phone);
+	assert_eq!(file.held_on(&devices, phone), [0, 1, 2]);
+	for (counted, recounted) in store.counted_and_recounted().expect("counts").into_values() {
+		assert_eq!(counted, recounted);
+	}
 }

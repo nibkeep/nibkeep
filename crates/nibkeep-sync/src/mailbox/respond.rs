@@ -1,7 +1,7 @@
 //! The relay's side of `nibkeep/mailbox/1`: a store of mailboxes, [`Mailboxes`], and the
 //! function that answers one connection over it, [`respond_mailbox`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use nibkeep_base::cbor::{self, ToCbor, Value};
@@ -353,25 +353,30 @@ pub trait Mailboxes {
 
 	/// What a log holds, for reconciling, as section 4 of the specification says: the changes
 	/// accepted or waiting, but none that an order hides, each complete if the mailbox holds
-	/// its sealed payload and a wrapped key of its author's or an owner device's; the wrapped
-	/// keys; and the pages of accounts that replicas gave it.
+	/// its sealed payload, a wrapped key of its author's or an owner device's, and the recipe
+	/// that its header names, if it names one, or a note that `caller` does without that; the
+	/// wrapped keys; and the pages of accounts that replicas gave it.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the store cannot be read.
 	fn holdings(&mut self, caller: &Caller, log: SpaceId) -> Result<Vec<Holding>, Self::Error>;
 
-	/// A change that the log holds, with its sealed payload if the mailbox holds it, and every
-	/// wrapped key that it holds for it.
+	/// A change that the log holds and `caller` asks for, with its sealed payload and its
+	/// recipe if the mailbox holds them, and every wrapped key that it holds for it.
+	/// `complete`: whether [`Mailboxes::holdings`] listed it so; a caller that asks for one
+	/// listed as complete does without its recipe no longer, so the mailbox forgets its note
+	/// that it does.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the store cannot be read.
+	/// Returns an error if the store cannot be read or written.
 	fn parcel(
 		&mut self,
 		caller: &Caller,
 		log: SpaceId,
 		id: ChangeId,
+		complete: bool,
 	) -> Result<Option<Parcel>, Self::Error>;
 
 	/// A page of an account that the log holds, by its item's ID.
@@ -386,8 +391,10 @@ pub trait Mailboxes {
 		id: &Hash,
 	) -> Result<Option<Vec<u8>>, Self::Error>;
 
-	/// Takes a change that `caller` sent, with its sealed payload and wrapped keys, as section
-	/// 5 says; whether it took anything new.
+	/// Takes a change that `caller` sent, with its sealed payload, recipe and wrapped keys, as
+	/// section 5 says; whether it took anything new. `does_without`: the caller neither holds
+	/// the recipe that the header names nor lacks it, which the mailbox notes for it alone,
+	/// until it holds the recipe.
 	///
 	/// # Errors
 	///
@@ -397,6 +404,7 @@ pub trait Mailboxes {
 		caller: &Caller,
 		log: SpaceId,
 		parcel: Parcel,
+		does_without: bool,
 	) -> Result<bool, Self::Error>;
 
 	/// Takes a wrapped record key that `caller` sent; whether it was new.
@@ -438,8 +446,9 @@ pub trait Mailboxes {
 	) -> Result<bool, Self::Error>;
 
 	/// The sealed blobs of the log that the mailbox asks for, at most `most`: those for which
-	/// it holds a wrapped key and that it lacks, none of `asked`, which it asked for before in
-	/// this sync of the log. It takes them in the blobs' phase.
+	/// it holds a wrapped key and that it lacks, but no temporary file that went; none of
+	/// `asked`, which it asked for before in this sync of the log. It takes them in the blobs'
+	/// phase.
 	///
 	/// # Errors
 	///
@@ -486,9 +495,10 @@ pub trait Mailboxes {
 		offset: u64,
 	) -> Result<Option<(u64, BlobBytes<'_>)>, Self::Error>;
 
-	/// For each blob that `caller` offers, of those that the mailbox asked for in this
-	/// connection's sync, the offset from which it takes it: the end of the part of it that it
-	/// holds, or 0; `None` for one that it does not take, as one that does not fit.
+	/// For each blob that `caller` offers, whether the mailbox asked for it or not, the offset
+	/// from which it takes it: the end of the part of it that it holds, or 0, also for a
+	/// temporary file that went; the blob's size if it holds it whole; `None` for one that it
+	/// does not take, as one that does not fit, or for which it holds no wrapped key.
 	///
 	/// # Errors
 	///
@@ -502,8 +512,12 @@ pub trait Mailboxes {
 
 	/// Takes the bytes of an offered blob from `offset` on, which it took, as a part while they
 	/// come; whether it holds the blob whole now, its bytes of its sealed hash, labelled as
-	/// the replica that offered it first labelled it. What `bytes` does not give is not to be
-	/// waited for: the connection failed, and the part waits for another.
+	/// the replica whose transfer completed it labelled it. What `bytes` does not give is not
+	/// to be waited for: the connection failed, and the part waits for another. Of a blob that
+	/// it holds whole it takes the label alone: offered as a kept file, a temporary one is a
+	/// kept one from then on, and counts as if `caller` uploaded it, so that no replica fills
+	/// the mailbox for good by labels alone; offered as a temporary one, it counts as having
+	/// come now.
 	///
 	/// # Errors
 	///
@@ -864,8 +878,7 @@ fn sync<T: Transport, M: Mailboxes>(
 	SyncMessage::Spaces(agreed.iter().copied().collect()).send(transport)?;
 	let mut side = MailboxSide { mailboxes, caller };
 	let answered = answer_spaces(transport, &mut side, &agreed, true)?;
-	let asked: BTreeMap<SpaceId, BTreeSet<Hash>> = answered.asked.into_iter().collect();
-	let moved = answer_blobs(transport, &mut side, &agreed, Some(&asked))?;
+	let moved = answer_blobs(transport, &mut side, &agreed, true)?;
 	Ok(merged(answered.spaces, moved))
 }
 
@@ -912,10 +925,19 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 		Ok(true)
 	}
 
-	fn parcel(&mut self, log: SpaceId, id: ChangeId) -> Result<Option<Parcel>, SyncError> {
+	fn parcel(
+		&mut self,
+		log: SpaceId,
+		id: ChangeId,
+		complete: bool,
+	) -> Result<Option<Parcel>, SyncError> {
 		self.mailboxes
-			.parcel(self.caller, log, id)
+			.parcel(self.caller, log, id, complete)
 			.map_err(SyncError::holder)
+	}
+
+	fn sends_changes(&mut self, _: SpaceId, _: &[ChangeId]) -> Result<(), SyncError> {
+		Ok(())
 	}
 
 	fn account(&mut self, log: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError> {
@@ -924,9 +946,14 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 			.map_err(SyncError::holder)
 	}
 
-	fn receive_change(&mut self, log: SpaceId, parcel: Parcel) -> Result<bool, SyncError> {
+	fn receive_change(
+		&mut self,
+		log: SpaceId,
+		parcel: Parcel,
+		does_without: bool,
+	) -> Result<bool, SyncError> {
 		self.mailboxes
-			.receive_change(self.caller, log, parcel)
+			.receive_change(self.caller, log, parcel, does_without)
 			.map_err(SyncError::holder)
 	}
 
@@ -981,6 +1008,15 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 
 	fn sends_blobs(&mut self, _: SpaceId) -> Result<bool, SyncError> {
 		Ok(true)
+	}
+
+	fn offers(&mut self, _: SpaceId) -> Result<Vec<Hash>, SyncError> {
+		// A mailbox only answers.
+		Ok(Vec::new())
+	}
+
+	fn settled(&mut self, _: SpaceId, _: &[Hash]) -> Result<(), SyncError> {
+		Ok(())
 	}
 
 	fn blob(

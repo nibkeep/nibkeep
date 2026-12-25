@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
-use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{
 	DecryptionKey, Ed25519Signature, Key, KeyId, ShortKey, SigningKey, VerifyingKey,
@@ -528,8 +528,11 @@ pub struct Syncing<'a> {
 	/// once changes or keys came since, which may change what its files are.
 	plan: Option<BTreeMap<SpaceId, Keeps>>,
 	/// The records of the sync role, opened once the other replica asks for proofs, which
-	/// hold what was proved.
+	/// hold what was proved, or once this one syncs with a mailbox, which hold what it is
+	/// still to offer that.
 	records: Option<Records>,
+	/// The blobs that it is to offer the mailbox that it syncs with, by space, as it read them.
+	offers: BTreeMap<SpaceId, BTreeSet<Hash>>,
 	/// The pass of removals whose challenges this sync puts to the other replica, if one is.
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
@@ -628,6 +631,7 @@ impl<'a> Syncing<'a> {
 			gathering: BTreeSet::new(),
 			plan: None,
 			records: None,
+			offers: BTreeMap::new(),
 			removals: None,
 			received: BTreeSet::new(),
 			room_taken: BTreeSet::new(),
@@ -820,6 +824,14 @@ impl<'a> Syncing<'a> {
 }
 
 impl Syncing<'_> {
+	/// The records of the replica's sync role, opened once it needs them.
+	fn records(&mut self) -> Result<&Records, NodeError> {
+		if self.records.is_none() {
+			self.records = Some(self.library.sync_records(UnwrapErr(SysRng))?);
+		}
+		Ok((self.records.as_ref()).unwrap_or_else(|| unreachable!("set above")))
+	}
+
 	/// Whether the replica holds a sealed blob of a space.
 	pub(crate) fn holds_blob(&self, space: SpaceId, sealed: &Hash) -> bool {
 		(self.library.spaces.get(&space)).is_some_and(|open| open.stored.holds_sealed(sealed))
@@ -1280,16 +1292,10 @@ impl Holder for Syncing<'_> {
 		if held.is_empty() {
 			return Ok(answers);
 		}
-		if self.records.is_none() {
-			self.records = Some(self.library.sync_records(UnwrapErr(SysRng))?);
-		}
-		let records = self
-			.records
-			.as_ref()
-			.unwrap_or_else(|| unreachable!("set above"));
 		// Held before it answers, so that it removes none of them while the other replica
 		// counts on them; none that it is removing itself.
-		let holding = records.hold(&held, (self.now)())?;
+		let now = (self.now)();
+		let holding = self.records()?.hold(&held, now)?;
 		let stored = &self.library.space(space)?.stored;
 		for (challenge, answer) in challenges.iter().zip(answers.iter_mut()) {
 			if challenge.plain || !holding.contains(&challenge.sealed) {
@@ -1320,6 +1326,50 @@ impl Holder for Syncing<'_> {
 		Ok(parcel)
 	}
 
+	fn sends_changes(
+		&mut self,
+		space: SpaceId,
+		mailbox: MailboxId,
+		changes: &[ChangeId],
+	) -> Result<(), NodeError> {
+		// A device that syncs only with the mailbox reads a current version by its recipe, so
+		// the mailbox is to have what that names, also where it was a temporary file and went.
+		let open = self.library.space(space)?;
+		let blobs = open.stored.sources_of_current(changes, &open.keys)?;
+		if blobs.is_empty() {
+			return Ok(());
+		}
+		// Recorded before the first change goes: the mailbox lacks it no more then, whatever
+		// comes of the connection.
+		let now = (self.now)();
+		self.records()?.record_offers(mailbox, space, &blobs, now)
+	}
+
+	fn offers(&mut self, space: SpaceId, mailbox: MailboxId) -> Result<Vec<Hash>, NodeError> {
+		let offers = self.records()?.offers(mailbox, space)?;
+		self.offers.insert(space, offers.iter().copied().collect());
+		Ok(offers)
+	}
+
+	fn settled(
+		&mut self,
+		space: SpaceId,
+		mailbox: MailboxId,
+		blobs: &[Hash],
+	) -> Result<(), NodeError> {
+		// Of the blobs settled, most are those that the mailbox asked for itself.
+		let Some(offers) = self.offers.get_mut(&space) else {
+			return Ok(());
+		};
+		let settled: Vec<Hash> = (blobs.iter().copied())
+			.filter(|sealed| offers.remove(sealed))
+			.collect();
+		if settled.is_empty() {
+			return Ok(());
+		}
+		self.records()?.forget_offers(mailbox, space, &settled)
+	}
+
 	fn blob(
 		&self,
 		space: SpaceId,
@@ -1342,9 +1392,9 @@ impl Holder for Syncing<'_> {
 		peer: &Peer,
 		mut parcel: Parcel,
 	) -> Result<bool, NodeError> {
-		// A relay takes into a log no change of another space, and drops a payload that is
-		// not its change's: a mailbox that sends one lies, and the sync with it ends, keeping
-		// what came before.
+		// A relay takes into a log no change of another space, and drops a payload or a recipe
+		// that is not its change's: a mailbox that sends one lies, and the sync with it ends,
+		// keeping what came before.
 		if matches!(peer, Peer::Mailbox(_)) {
 			if parcel.change.space() != space {
 				return Err(NodeError::MailboxLied("a change of another log"));
@@ -1355,6 +1405,11 @@ impl Holder for Syncing<'_> {
 				.is_some_and(|payload| payload.hash() != *parcel.change.payload_hash())
 			{
 				return Err(NodeError::MailboxLied("a payload that is not its change's"));
+			}
+			if (parcel.recipe.as_ref())
+				.is_some_and(|recipe| !recipe.is_named(parcel.change.recipe()))
+			{
+				return Err(NodeError::MailboxLied("a recipe that is not its change's"));
 			}
 		}
 		let wall_millis = (self.now)();

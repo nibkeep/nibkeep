@@ -43,6 +43,8 @@ struct Fixture {
 	outsider: SigningKey,
 	root: Parcel,
 	child: Parcel,
+	/// A change with a recipe.
+	version: Parcel,
 	waiting: Parcel,
 	statement: StatementId,
 	record_key: WrappedKey,
@@ -82,6 +84,13 @@ impl Fixture {
 			Payload::default(),
 		);
 		let child = Change::create(space, &keys, &listed, &draft, &mut rng);
+		let mut draft = Draft::new(
+			[root.id()],
+			Timestamp::new(at + 1_500, 0),
+			Payload::default(),
+		);
+		draft.recipe = Some(b"how it is put together".to_vec());
+		let version = Change::create(space, &keys, &listed, &draft, &mut rng);
 		let missing = ChangeId::from_hash(Hash::of(b"missing"));
 		let draft = Draft::new([missing], Timestamp::new(at + 2_000, 0), Payload::default());
 		let waiting = Change::create(space, &keys, &listed, &draft, &mut rng);
@@ -97,6 +106,7 @@ impl Fixture {
 			outsider: rng.signing_key(),
 			root,
 			child,
+			version,
 			waiting,
 			statement: StatementId::from_bytes(rng.bytes()),
 			record_key: wrapped(&mut rng),
@@ -221,6 +231,43 @@ where
 	note("state", state(mailboxes, &listed_one));
 }
 
+/// Replicas leave a change without its recipe, which one does without, and then the recipe.
+fn recipes<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let without = Parcel {
+		recipe: None,
+		..f.version.clone()
+	};
+	let mut show = |mailboxes: &mut M, name: &str| {
+		for caller in [&owner, &listed_one] {
+			note(name, format!("{:?}", listed(mailboxes, caller, f.space)));
+		}
+	};
+	let mut answers = Vec::new();
+	answers.push(mailboxes.receive_change(&owner, f.space, f.child.clone(), true));
+	show(mailboxes, "none to do without");
+	answers.push(mailboxes.receive_change(&listed_one, f.space, without.clone(), true));
+	show(mailboxes, "does without");
+	for complete in [false, true] {
+		let parcel = mailboxes
+			.parcel(&listed_one, f.space, f.version.id(), complete)
+			.expect("reads")
+			.expect("holds it");
+		assert_eq!(parcel.recipe, None);
+		show(mailboxes, "asked for");
+	}
+	answers.push(mailboxes.receive_change(&listed_one, f.space, without.clone(), true));
+	show(mailboxes, "does without again");
+	answers.push(mailboxes.receive_change(&owner, f.space, f.version.clone(), false));
+	show(mailboxes, "came");
+	answers.push(mailboxes.receive_change(&listed_one, f.space, without, true));
+	show(mailboxes, "held");
+	note("recipes", format!("{answers:?}"));
+}
+
 /// Replicas leave changes and keys.
 fn uploading<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
 where
@@ -237,12 +284,12 @@ where
 			name,
 			format!(
 				"{:?}",
-				mailboxes.receive_change(from, f.space, parcel.clone())
+				mailboxes.receive_change(from, f.space, parcel.clone(), false)
 			),
 		);
 	}
 	let parcel = mailboxes
-		.parcel(&owner, f.space, f.child.id())
+		.parcel(&owner, f.space, f.child.id(), true)
 		.expect("reads")
 		.expect("holds it");
 	note(
@@ -337,6 +384,45 @@ where
 			(size, bytes == f.blob)
 		});
 	note("sent", format!("{sent:?}"));
+	// Held whole, it is taken for its label alone.
+	for (size, kept) in [(offer.size, false), (offer.size, true), (1, true)] {
+		let offer = MailboxOffer {
+			size,
+			kept,
+			..offer
+		};
+		note(
+			"takes the label",
+			format!(
+				"{:?}",
+				mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&offer))
+			),
+		);
+	}
+	note(
+		"label",
+		format!(
+			"{:?}",
+			mailboxes.receive_blob_from(
+				&listed_one,
+				f.space,
+				&offer,
+				offer.size,
+				&mut std::io::empty()
+			)
+		),
+	);
+	let keyless = MailboxOffer {
+		sealed: Hash::of(b"no key"),
+		..offer
+	};
+	note(
+		"without a key",
+		format!(
+			"{:?}",
+			mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&keyless))
+		),
+	);
 }
 
 /// An order of bad items hides the bad key; an objection stops it, a lift opens it, and a
@@ -438,7 +524,7 @@ where
 		"ended takes a change",
 		format!(
 			"{:?}",
-			mailboxes.receive_change(&listed_one, f.space, f.waiting.clone())
+			mailboxes.receive_change(&listed_one, f.space, f.waiting.clone(), false)
 		),
 	);
 	let offer = MailboxOffer {
@@ -516,7 +602,7 @@ where
 		"removed",
 		format!(
 			"{:?}",
-			mailboxes.receive_change(&owner, f.space, f.root.clone())
+			mailboxes.receive_change(&owner, f.space, f.root.clone(), false)
 		),
 	);
 	note("the owner again", set(mailboxes, &owner, &[&f.owner]));
@@ -640,7 +726,7 @@ where
 		"takes",
 		format!(
 			"{:?}",
-			mailboxes.receive_change(&owner, f.space, f.waiting.clone())
+			mailboxes.receive_change(&owner, f.space, f.waiting.clone(), false)
 		),
 	);
 	at(from + 30 * DAY);
@@ -659,7 +745,7 @@ where
 		"takes again",
 		format!(
 			"{:?}",
-			mailboxes.receive_change(&owner, f.space, f.root.clone())
+			mailboxes.receive_change(&owner, f.space, f.root.clone(), false)
 		),
 	);
 	note("holds", holds(mailboxes));
@@ -734,7 +820,7 @@ where
 		"closing takes",
 		format!(
 			"{:?}",
-			mailboxes.receive_change(&owner, f.space, f.root.clone())
+			mailboxes.receive_change(&owner, f.space, f.root.clone(), false)
 		),
 	);
 }
@@ -749,6 +835,7 @@ where
 	at(start());
 	opening(mailboxes, f, &mut note);
 	uploading(mailboxes, f, &mut note);
+	recipes(mailboxes, f, &mut note);
 	blob(mailboxes, f, &mut note);
 	ordering(mailboxes, at, f, &mut note);
 	ending(mailboxes, at, f, &mut note);

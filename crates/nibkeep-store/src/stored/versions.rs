@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
-use nibkeep_log::{ChangeId, SpaceKeys};
+use nibkeep_log::{ChangeId, LogError, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
@@ -231,6 +231,45 @@ impl StoredLog {
 			}
 		}
 		Ok(named)
+	}
+
+	/// The sealed blobs that the replica holds of the contents that the recipes of these changes
+	/// name, of the changes whose version is current: what a replica that has such a change
+	/// needs beside it to read the version. A change without a recipe gives none, nor does one
+	/// whose payload does not read, which states no version.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn sources_of_current(
+		&self,
+		changes: &[ChangeId],
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let mut sealed = BTreeSet::new();
+		for &change in changes {
+			let Some(recipe) = self.recipe_with(*change.hash(), keys)? else {
+				continue;
+			};
+			let payload = match self.log.payload(change, keys) {
+				Ok(Some(payload)) => payload,
+				Err(LogError::Storage) => return Err(LogError::Storage.into()),
+				Ok(None) | Err(_) => continue,
+			};
+			let mut current = false;
+			for operation in &payload.operations {
+				if let Operation::Assert { statement, .. } = operation
+					&& matches!(statement.value, Value::Blob { .. })
+				{
+					current |= self.log.state().is_current(statement.id)?;
+				}
+			}
+			if current {
+				let copies = (recipe.contents().iter()).flat_map(|content| self.sources(content));
+				sealed.extend(copies.map(|(copy, _)| *copy));
+			}
+		}
+		Ok(sealed)
 	}
 
 	/// The contents of versions that a purge would leave without a source, of those that stay:

@@ -502,12 +502,7 @@ impl MailboxStore {
 				"DELETE FROM usage WHERE day < ?1",
 				[(now / DAY).saturating_sub(USAGE_DAYS)],
 			)?;
-			db.execute(
-				"DELETE FROM endpoints WHERE key NOT IN (SELECT key FROM owners)
-				AND key NOT IN (SELECT key FROM listed) AND key NOT IN (SELECT key FROM added)",
-				[],
-			)?;
-			Ok(())
+			Ok(keys::forget_unused(db)?)
 		})?;
 		Ok(ticked)
 	}
@@ -748,8 +743,10 @@ fn recount(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<()> {
 				used += size;
 			}
 		}
-		for (id, _, size) in sizes("SELECT id, x'', LENGTH(payload) FROM payloads WHERE log = ?1")?
-		{
+		for (id, _, size) in sizes(
+			"SELECT id, x'', LENGTH(payload) FROM payloads WHERE log = ?1
+			UNION ALL SELECT id, x'', LENGTH(recipe) FROM recipes WHERE log = ?1",
+		)? {
 			if !hides.changes.contains(&id) && !hides.content.contains(&id) {
 				used += size;
 			}

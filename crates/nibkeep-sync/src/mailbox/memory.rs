@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::KeyId;
 use nibkeep_log::{
-	AccountPage, Change, Parcel, SealedPayload, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	AccountPage, Change, Parcel, SealedPayload, SealedRecipe, WrappedBlobKey, WrappedChangeKey,
+	WrappedKey,
 };
 
 use super::{
@@ -118,6 +119,10 @@ struct Log {
 struct Stored {
 	change: Change,
 	payload: Option<SealedPayload>,
+	/// The recipe that its header names.
+	recipe: Option<SealedRecipe>,
+	/// The replicas that said that they do without its recipe, while it is not held.
+	without: BTreeSet<KeyId>,
 	/// The first wrapped key that each replica gave.
 	keys: BTreeMap<KeyId, WrappedChangeKey>,
 	depth: u64,
@@ -209,6 +214,11 @@ impl Log {
 		self.parts.clear();
 	}
 
+	/// Whether it holds a wrapped key for a sealed blob.
+	fn keyed(&self, sealed: &Hash) -> bool {
+		self.blob_keys.values().any(|(of, _)| of == sealed)
+	}
+
 	/// Whether a key stands on its list, or was added to it.
 	fn lists(&self, key: &KeyId) -> bool {
 		self.list.contains(key) || self.added.values().any(|added| added == key)
@@ -283,8 +293,11 @@ impl Mailbox {
 				let payloads: u64 = log
 					.changes
 					.values()
-					.filter_map(|stored| stored.payload.as_ref())
-					.map(|payload| payload.byte_len() as u64)
+					.map(|stored| {
+						let payload = stored.payload.as_ref().map_or(0, SealedPayload::byte_len);
+						let recipe = stored.recipe.as_ref().map_or(0, SealedRecipe::byte_len);
+						(payload + recipe) as u64
+					})
 					.sum();
 				let blobs: u64 = log
 					.blobs
@@ -334,10 +347,14 @@ impl Mailbox {
 	}
 }
 
-/// Whether the mailbox holds a change's sealed payload and a wrapped key that its author or
-/// an owner device that stands gave.
-fn complete(stored: &Stored, owners: &OwnerDevices) -> bool {
+/// Whether the mailbox holds a change's sealed payload, a wrapped key that its author or an
+/// owner device that stands gave, and the recipe that its header names, if it names one, or
+/// `caller` does without that.
+fn complete(stored: &Stored, owners: &OwnerDevices, caller: &KeyId) -> bool {
 	stored.payload.is_some()
+		&& (stored.change.recipe().is_none()
+			|| stored.recipe.is_some()
+			|| stored.without.contains(caller))
 		&& stored
 			.keys
 			.keys()
@@ -876,7 +893,7 @@ impl Mailboxes for MemoryMailboxes {
 				.and_then(|held| held.changes.get(change))
 				.is_some_and(|stored| !stored.change.purges().is_empty()),
 			Order::BadItems { log, items } => mailbox.logs.get(log).is_some_and(|held| {
-				let ids = holding_ids(held, &mailbox.owners);
+				let ids = holding_ids(held, &mailbox.owners, &caller.key.id());
 				items.iter().any(|item| ids.contains(item))
 			}),
 			Order::Release { log, blobs } => mailbox
@@ -1004,7 +1021,7 @@ impl Mailboxes for MemoryMailboxes {
 			.logs
 			.get(&log)
 			.ok_or_else(|| MemoryError("no such log".to_owned()))?;
-		Ok(holdings(held, &owners)
+		Ok(holdings(held, &owners, &caller.key.id())
 			.into_iter()
 			.filter(|holding| !hidden(holding, &bad))
 			.collect())
@@ -1015,6 +1032,7 @@ impl Mailboxes for MemoryMailboxes {
 		caller: &Caller,
 		log: SpaceId,
 		id: ChangeId,
+		complete: bool,
 	) -> Result<Option<Parcel>, MemoryError> {
 		if self.hidden(caller, log) {
 			return Ok(None);
@@ -1023,8 +1041,11 @@ impl Mailboxes for MemoryMailboxes {
 			.lock()
 			.log(caller, log)?
 			.changes
-			.get(&id)
+			.get_mut(&id)
 			.map(|stored| {
+				if complete {
+					stored.without.remove(&caller.key.id());
+				}
 				let mut keys: Vec<WrappedChangeKey> = Vec::new();
 				for key in stored.keys.values() {
 					if !keys.contains(key) {
@@ -1034,7 +1055,7 @@ impl Mailboxes for MemoryMailboxes {
 				Parcel {
 					change: stored.change.clone(),
 					payload: stored.payload.clone(),
-					recipe: None,
+					recipe: stored.recipe.clone(),
 					keys,
 				}
 			}))
@@ -1062,6 +1083,7 @@ impl Mailboxes for MemoryMailboxes {
 		caller: &Caller,
 		log: SpaceId,
 		parcel: Parcel,
+		does_without: bool,
 	) -> Result<bool, MemoryError> {
 		if self.refuses(caller, log) {
 			return Ok(false);
@@ -1076,18 +1098,28 @@ impl Mailboxes for MemoryMailboxes {
 		let mut payload = parcel
 			.payload
 			.filter(|payload| payload.hash() == *parcel.change.payload_hash());
-		let holds_payload = mailbox
+		let mut recipe = parcel
+			.recipe
+			.filter(|recipe| recipe.is_named(parcel.change.recipe()));
+		if let Some(held) = mailbox
 			.logs
 			.get(&log)
 			.and_then(|held| held.changes.get(&id))
-			.is_some_and(|stored| stored.payload.is_some());
-		if holds_payload {
-			payload = None;
+		{
+			payload = payload.filter(|_| held.payload.is_none());
+			recipe = recipe.filter(|_| held.recipe.is_none());
 		}
 		if let Some(sealed) = &payload {
 			let bytes = sealed.byte_len() as u64;
 			if !mailbox.room_for(bytes, now) || !mailbox.uploads(caller, bytes, limit) {
 				payload = None;
+			}
+		}
+		if let Some(sealed) = &recipe {
+			let bytes = sealed.byte_len() as u64;
+			let with_payload = bytes + payload.as_ref().map_or(0, |held| held.byte_len() as u64);
+			if !mailbox.room_for(with_payload, now) || !mailbox.uploads(caller, bytes, limit) {
+				recipe = None;
 			}
 		}
 		let held = mailbox
@@ -1108,6 +1140,8 @@ impl Mailboxes for MemoryMailboxes {
 			Stored {
 				change: parcel.change,
 				payload: None,
+				recipe: None,
+				without: BTreeSet::new(),
 				keys: BTreeMap::new(),
 				depth,
 			}
@@ -1115,6 +1149,14 @@ impl Mailboxes for MemoryMailboxes {
 		if let Some(payload) = payload {
 			stored.payload = Some(payload);
 			new = true;
+		}
+		if let Some(recipe) = recipe {
+			stored.recipe = Some(recipe);
+			stored.without.clear();
+			new = true;
+		}
+		if does_without && stored.recipe.is_none() && stored.change.recipe().is_some() {
+			stored.without.insert(by);
 		}
 		// The first key that each replica gives is kept, and none of its later ones.
 		if let Some(key) = parcel.keys.into_iter().next()
@@ -1279,8 +1321,16 @@ impl Mailboxes for MemoryMailboxes {
 				.logs
 				.get(&log)
 				.ok_or_else(|| MemoryError("no such log".to_owned()))?;
-			if held.blobs.contains_key(&offer.sealed) {
+			if !held.keyed(&offer.sealed) {
 				taken.push(None);
+				continue;
+			}
+			if let Some(blob) = held.blobs.get(&offer.sealed) {
+				let size = blob.bytes.len() as u64;
+				let counts = if offer.kept && !blob.kept { size } else { 0 };
+				let used = mailbox.uploaded.get(&caller.key.id()).copied().unwrap_or(0);
+				let fits = size == offer.size && used.saturating_add(counts) <= limit;
+				taken.push(fits.then_some(size));
 				continue;
 			}
 			let part = held
@@ -1310,12 +1360,31 @@ impl Mailboxes for MemoryMailboxes {
 			return Ok(false);
 		}
 		let mut inner = self.lock();
-		let (now, stop_after) = (inner.now, inner.stop_after);
+		let (now, stop_after, limit) = (inner.now, inner.stop_after, inner.upload);
 		let mailbox = inner.mailbox(caller.mailbox)?;
+		// A temporary file that becomes a kept one counts as an upload of it.
+		let becomes_kept = (mailbox.logs.get(&log))
+			.and_then(|held| held.blobs.get(&offer.sealed))
+			.filter(|blob| offer.kept && !blob.kept)
+			.map(|blob| blob.bytes.len() as u64);
+		if becomes_kept.is_some_and(|size| !mailbox.uploads(caller, size, limit)) {
+			return Ok(false);
+		}
 		let held = mailbox
 			.logs
 			.get_mut(&log)
 			.ok_or_else(|| MemoryError("no such log".to_owned()))?;
+		if let Some(blob) = held.blobs.get_mut(&offer.sealed) {
+			if offer.kept {
+				blob.kept = true;
+			} else if !blob.kept {
+				blob.came = now;
+			}
+			return Ok(true);
+		}
+		if !held.keyed(&offer.sealed) {
+			return Ok(false);
+		}
 		// The label is the first offer's.
 		let part = held.parts.entry(offer.sealed).or_insert(Blob {
 			bytes: Vec::new(),
@@ -1373,8 +1442,8 @@ impl Mailboxes for MemoryMailboxes {
 	}
 }
 
-/// What a log holds, for reconciling.
-fn holdings(held: &Log, owners: &OwnerDevices) -> Vec<Holding> {
+/// What a log holds, for reconciling with `caller`.
+fn holdings(held: &Log, owners: &OwnerDevices, caller: &KeyId) -> Vec<Holding> {
 	let mut holdings: Vec<Holding> = held
 		.changes
 		.iter()
@@ -1382,7 +1451,7 @@ fn holdings(held: &Log, owners: &OwnerDevices) -> Vec<Holding> {
 			id: *id,
 			millis: stored.change.timestamp().millis(),
 			depth: stored.depth,
-			complete: complete(stored, owners),
+			complete: complete(stored, owners, caller),
 		})
 		.collect();
 	holdings.extend(
@@ -1409,9 +1478,9 @@ fn holdings(held: &Log, owners: &OwnerDevices) -> Vec<Holding> {
 }
 
 /// The item IDs of what a log holds, a change's both complete and not.
-fn holding_ids(held: &Log, owners: &OwnerDevices) -> BTreeSet<[u8; 32]> {
+fn holding_ids(held: &Log, owners: &OwnerDevices, caller: &KeyId) -> BTreeSet<[u8; 32]> {
 	let mut ids = BTreeSet::new();
-	for holding in holdings(held, owners) {
+	for holding in holdings(held, owners, caller) {
 		if let Holding::Change {
 			id,
 			millis,

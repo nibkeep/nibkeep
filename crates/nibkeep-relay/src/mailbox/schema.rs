@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 3;
+pub(super) const VERSION: i64 = 4;
 
 /// The tables, as one script.
 const TABLES: &str = "
@@ -101,6 +101,8 @@ CREATE TABLE accepted (
 	depth INTEGER NOT NULL,
 	millis INTEGER NOT NULL,
 	author BLOB NOT NULL,
+	-- Whether the header names a recipe.
+	names_recipe INTEGER NOT NULL,
 	PRIMARY KEY (log, id)
 ) WITHOUT ROWID;
 CREATE TABLE parents (log INTEGER, child BLOB, parent BLOB, PRIMARY KEY (log, child, parent)) WITHOUT ROWID;
@@ -113,6 +115,7 @@ CREATE TABLE waiting (
 	depth INTEGER NOT NULL,
 	millis INTEGER NOT NULL,
 	author BLOB NOT NULL,
+	names_recipe INTEGER NOT NULL,
 	uploader BLOB NOT NULL,
 	since INTEGER NOT NULL,
 	PRIMARY KEY (log, id)
@@ -122,6 +125,10 @@ CREATE INDEX waiting_since ON waiting (since);
 CREATE TABLE waiting_on (log INTEGER, parent BLOB, child BLOB, PRIMARY KEY (log, parent, child)) WITHOUT ROWID;
 CREATE INDEX waiting_on_child ON waiting_on (log, child);
 CREATE TABLE payloads (log INTEGER, id BLOB, payload BLOB NOT NULL, PRIMARY KEY (log, id)) WITHOUT ROWID;
+-- The sealed recipes that the headers name, each beside its change, accepted or waiting; and
+-- the replicas that said that they do without one that the mailbox does not hold.
+CREATE TABLE recipes (log INTEGER, id BLOB, recipe BLOB NOT NULL, PRIMARY KEY (log, id)) WITHOUT ROWID;
+CREATE TABLE does_without (log INTEGER, change BLOB, key BLOB, PRIMARY KEY (log, change, key)) WITHOUT ROWID;
 
 -- The first wrapped key of a change that each replica, `by`, gave.
 CREATE TABLE change_keys (log INTEGER, change BLOB, by BLOB, key BLOB NOT NULL, PRIMARY KEY (log, change, by)) WITHOUT ROWID;
@@ -157,7 +164,8 @@ CREATE TABLE blobs (
 CREATE INDEX blobs_came ON blobs (whole, kept, came);
 CREATE INDEX blobs_touched ON blobs (whole, touched);
 
--- Temporary files that went, by time or for room, which the mailbox asks for no more.
+-- Temporary files that went, by time or for room, which the mailbox asks for no more, and
+-- takes again only as a replica offers them.
 CREATE TABLE gone (log INTEGER, sealed BLOB, PRIMARY KEY (log, sealed)) WITHOUT ROWID;
 
 -- Destroy orders, open or stopped: stopped while `due` is NULL.
@@ -174,7 +182,7 @@ CREATE INDEX orders_due ON orders (due);
 CREATE TABLE objections (mailbox BLOB, number INTEGER, key BLOB, PRIMARY KEY (mailbox, number, key)) WITHOUT ROWID;
 -- What orders hide, by the order's number, and what they destroyed, by 0, which the
 -- mailbox takes from no replica again: of the whole mailbox (kind 0), a log (1), a change's
--- payload and keys (2), a statement's record keys (3), a blob and its keys (4), a change
+-- payload, recipe and keys (2), a statement's record keys (3), a blob and its keys (4), a change
 -- (5), or an item (6). `log` is the space's ID, empty for kind 0.
 CREATE TABLE hidden (
 	mailbox BLOB,

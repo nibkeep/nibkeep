@@ -113,7 +113,8 @@ impl SealedRecipe {
 	}
 
 	/// Whether it is the recipe that a change names so, and no longer than one may be.
-	pub(crate) fn is_named(&self, name: Option<RecipeName>) -> bool {
+	#[must_use]
+	pub fn is_named(&self, name: Option<RecipeName>) -> bool {
 		self.byte_len() <= MAX_SEALED_LEN && Some(self.name()) == name
 	}
 

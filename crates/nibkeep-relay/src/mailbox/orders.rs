@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{bytes, decoded};
 use super::keys;
-use super::store::{change_item, decode_order, drop_keys, encode_order, wait_days};
+use super::store::{change_item, decode_order, drop_beside, encode_order, wait_days};
 use super::{
 	DAY, Hide, LogRow, MailboxError, MailboxStore, Work, add_used, key_id, log_row, recount,
 	space_id,
@@ -435,7 +435,7 @@ fn destroy_hidden(
 		match kind {
 			2 => {
 				freed += drop_payload(db, row, &id)?;
-				freed += drop_keys(db, row, decoded(&id)?)?;
+				freed += drop_beside(db, row, decoded(&id)?)?;
 				hide(db, mailbox, space, Hide::Content, &id, 0)?;
 			}
 			3 => {
@@ -511,11 +511,11 @@ fn drop_payload(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 	delete(db, "payloads", "id", log, id)
 }
 
-/// Deletes a change whole: its header, payload and keys, accepted or waiting; the bytes they
-/// took.
+/// Deletes a change whole: its header, payload, recipe and keys, accepted or waiting; the
+/// bytes they took.
 fn drop_change(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 	let mut freed = drop_payload(db, log, id)?;
-	freed += drop_keys(db, log, decoded(id)?)?;
+	freed += drop_beside(db, log, decoded(id)?)?;
 	for table in ["accepted", "waiting"] {
 		freed += db
 			.prepare_cached(&format!(
@@ -533,12 +533,14 @@ fn drop_change(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 }
 
 /// The tables of what a log holds, by its row number.
-const CONTENT_TABLES: [&str; 10] = [
+const CONTENT_TABLES: [&str; 12] = [
 	"accepted",
 	"parents",
 	"waiting",
 	"waiting_on",
 	"payloads",
+	"recipes",
+	"does_without",
 	"change_keys",
 	"record_keys",
 	"blob_keys",
