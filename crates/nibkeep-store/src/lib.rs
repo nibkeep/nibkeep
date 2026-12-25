@@ -37,6 +37,6 @@ pub use parts::{drop_part, part_in_use, part_len, parts};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{
-	Before, BlobInventory, ContentReader, Counts, Loose, Made, Packed, Packs, Repaired,
-	SealedCheck, Spare, StoredLog, Ticks, log_path,
+	Before, BlobInventory, By, ContentReader, Counts, Going, Left, Loose, Made, OpenedCheck,
+	Packed, Packs, Repaired, SealedCheck, Spare, StalePack, StoredLog, Ticks, log_path,
 };

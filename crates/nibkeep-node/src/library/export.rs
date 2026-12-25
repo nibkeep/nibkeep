@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -803,6 +803,22 @@ fn copy_blob(
 	file.finish().map(Some)
 }
 
+/// Where files that have or had a content were found on `device`: what is there now may be
+/// another content.
+pub(super) fn places_of(stored: &StoredLog, device: EntityId, content: &Hash) -> Vec<PathBuf> {
+	let state = stored.log().state();
+	let holding = state.storage().holding(content).unwrap_or_default();
+	let files: BTreeSet<EntityId> = (holding.into_iter())
+		.filter(|recorded| recorded.statement.field == CONTENT)
+		.map(|recorded| recorded.statement.entity)
+		.collect();
+	let origins = (files.into_iter()).filter_map(|file| policies::origins_of(state, file).ok());
+	(origins.flatten())
+		.filter(|(_, on, _)| *on == device)
+		.map(|(_, _, place)| PathBuf::from(place))
+		.collect()
+}
+
 /// Copies into an export a file that this device holds only where it was found: from the
 /// first place on `device` that holds its content, as its hash tells while it is copied.
 /// Returns its SHA-256 sum, or `None`, leaving nothing behind, if no place does.
@@ -812,23 +828,7 @@ fn copy_in_place(
 	hash: &Hash,
 	path: &Path,
 ) -> io::Result<Option<String>> {
-	let state = stored.log().state();
-	let Ok(files) = stored.find(&CONTENT, &Value::content(*hash)) else {
-		return Ok(None);
-	};
-	let mut places = Vec::new();
-	for file in files {
-		let Ok(origins) = policies::origins_of(state, file) else {
-			continue;
-		};
-		places.extend(
-			origins
-				.into_iter()
-				.filter(|(_, on, _)| *on == device)
-				.map(|(_, _, place)| place),
-		);
-	}
-	for place in places {
+	for place in places_of(stored, device, hash) {
 		let Ok(mut original) = File::open(&place) else {
 			continue;
 		};

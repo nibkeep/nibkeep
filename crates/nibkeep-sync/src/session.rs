@@ -468,12 +468,15 @@ pub trait Holder {
 		Ok(false)
 	}
 
-	/// Saves what was received of a space, after its last item.
+	/// Saves what was received of a space, after its last item. With `blobs_follow`, blobs of
+	/// the space are still to come, through `nibkeep/blob/1` or in a mailbox's next phase:
+	/// what the replica does as a space's sync ends then waits for them, and this is called
+	/// again after them, also where none came.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be written.
-	fn finish_space(&mut self, space: SpaceId) -> Result<(), Self::Error>;
+	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), Self::Error>;
 
 	/// Saves what it holds unsaved of what it received, as the sync is about to wait for the
 	/// other replica, or to send it items: a replica that saves received items together
@@ -895,7 +898,7 @@ fn sync_space<T: Transport, S: Side>(
 		}
 		holder.proved(space, &challenges, &answers)?;
 	}
-	holder.finish_space(space)?;
+	holder.finish_space(space, follows || mailbox)?;
 	Ok((synced, left, follows))
 }
 
@@ -1073,7 +1076,7 @@ fn respond_with<T: Transport, H: Holder>(
 		peer,
 		spaces: answered.spaces,
 		left: Vec::new(),
-		blobs_follow: answered.blobs_follow,
+		blobs_follow: !answered.blobs_follow.is_empty(),
 	})
 }
 
@@ -1081,8 +1084,8 @@ fn respond_with<T: Transport, H: Holder>(
 pub(crate) struct Answered {
 	/// What each space's sync did, in order.
 	pub(crate) spaces: Vec<SpaceSynced>,
-	/// Whether the initiator said that blobs follow through `nibkeep/blob/1`.
-	pub(crate) blobs_follow: bool,
+	/// The spaces whose blobs follow through `nibkeep/blob/1`, as the initiator said.
+	pub(crate) blobs_follow: BTreeSet<SpaceId>,
 }
 
 /// Answers, as the responder, the sync of the spaces `agreed` on, until the initiator ends
@@ -1096,7 +1099,7 @@ pub(crate) fn answer_spaces<T: Transport, S: Side>(
 ) -> Result<Answered, SyncError> {
 	let mut answered = Answered {
 		spaces: Vec::new(),
-		blobs_follow: false,
+		blobs_follow: BTreeSet::new(),
 	};
 	let mut current: Option<Current> = None;
 	let mut started: BTreeSet<SpaceId> = BTreeSet::new();
@@ -1141,7 +1144,9 @@ pub(crate) fn answer_spaces<T: Transport, S: Side>(
 				)?;
 				// An initiator that leaves the blobs to blob/1 says so with an empty ask, and
 				// connects with it once the sync has ended.
-				answered.blobs_follow |= wanted.is_empty();
+				if wanted.is_empty() {
+					answered.blobs_follow.insert(space);
+				}
 				answer_asked(transport, holder, now, &wanted)?;
 			}
 			SyncMessage::YourAsks(space) => {
@@ -1304,7 +1309,8 @@ fn finish<S: Side>(
 	answered: &mut Answered,
 ) -> Result<(), SyncError> {
 	if let Some(current) = current {
-		holder.finish_space(current.synced.space)?;
+		let space = current.synced.space;
+		holder.finish_space(space, answered.blobs_follow.contains(&space))?;
 		answered.spaces.push(current.synced);
 	}
 	Ok(())

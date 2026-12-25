@@ -64,6 +64,7 @@ pub(crate) mod members;
 pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
+pub(crate) mod opening;
 pub(crate) mod packs;
 pub(crate) mod parts;
 pub(crate) mod places;
@@ -71,6 +72,7 @@ pub(crate) mod planner;
 pub(crate) mod policies;
 pub(crate) mod protection;
 pub(crate) mod purge;
+pub(crate) mod readable;
 pub(crate) mod recovering;
 pub(crate) mod recovery;
 pub(crate) mod removal;
@@ -1236,8 +1238,8 @@ impl Library {
 		contents: &BTreeSet<Hash>,
 		secret: bool,
 	) -> Result<Vec<SpaceId>, NodeError> {
-		let log = self.space(space)?.stored.log();
-		let sealed = log.sealed_of(contents, secret);
+		let here = self.space(space)?;
+		let sealed = (here.stored.log()).sealed_of(contents, secret, &here.keys)?;
 		let mut holding = Vec::new();
 		for (&id, open) in &self.spaces {
 			if id == space {
@@ -1552,6 +1554,14 @@ impl Library {
 		// away or delete the library's own records, which every replica would take.
 		if self.is_ai_agent()? {
 			self.check_ai_agents_operations(space, &operations)?;
+		}
+		let log = self.space(space)?.stored.log();
+		let mut governs = false;
+		for operation in &operations {
+			governs = governs || log.governs(operation)?;
+		}
+		if governs {
+			self.ready_for_set_aside_purges(space, wall_millis, rng);
 		}
 		let open = self
 			.spaces

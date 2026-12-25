@@ -360,7 +360,7 @@ impl Library {
 					// What this replica cannot save is an error of its own.
 					Err(Taking::Here(error)) => return Err(error),
 				}
-				syncing.finish_space(space)?;
+				syncing.finish_space(space, false)?;
 			}
 			drop(blobs);
 			let _ = fs::remove_dir_all(&private_blobs);

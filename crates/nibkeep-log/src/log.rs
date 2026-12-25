@@ -23,6 +23,7 @@ use crate::{
 pub use governance::Review;
 
 mod governance;
+mod purging;
 
 /// How many changes may wait for their parents unless [`Log::limit_waiting`] says
 /// otherwise.
@@ -1789,7 +1790,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Purges statements as [`Log::purge`] does, and in the same change the blobs with the
 	/// content hashes `contents`: every key of the kind `secret` says that this replica has
 	/// opened for them, secret blob keys or ordinary ones, as [`Log::purge_blob`] destroys
-	/// them. Content that the replica has no such key for adds nothing.
+	/// them, whose claims the caller checked. Content that the replica has no such key for
+	/// adds nothing.
 	///
 	/// # Errors
 	///
@@ -1850,7 +1852,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.payload
 			.restated
 			.retain(|_, part| !part.is_empty());
-		let blobs = self.sealed_of(contents, of_secrets);
+		let blobs = self.sealed_of(contents, of_secrets, keys)?;
 		let purges = Purges {
 			changes,
 			statements: secret,
@@ -2184,15 +2186,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(())
 	}
 
-	/// Keeps a blob key opened for a sealed blob that has none opened yet, or, for a secret
-	/// blob key, in place of an ordinary one.
+	/// Keeps a blob key opened for a sealed blob that has none opened yet, or in place of one
+	/// that counts for less ([`KeyOf::rank`]).
 	fn prefer_blob_key(&mut self, sealed: Hash, opened: (Hash, Key), of: KeyOf) {
-		if !self.blob_keys.contains_key(&sealed) {
-			self.keep_blob_key(sealed, opened, of);
-		} else if of == KeyOf::Secret && !self.secret_blobs.contains(&sealed) {
+		if self.blob_keys.contains_key(&sealed) {
+			let kept = match self.texts.get(&sealed) {
+				_ if self.secret_blobs.contains(&sealed) => KeyOf::Secret,
+				Some(&version) => KeyOf::Text(version),
+				None => KeyOf::Content,
+			};
+			if of.rank() <= kept.rank() {
+				return;
+			}
 			self.forget_blob_key(&sealed);
-			self.keep_blob_key(sealed, opened, of);
 		}
+		self.keep_blob_key(sealed, opened, of);
 	}
 
 	/// Opens the wrapped blob keys that `keys` allow, for example after the replica received
@@ -2227,6 +2235,57 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	#[must_use]
 	pub fn content_of_sealed(&self, sealed: &Hash) -> Option<Hash> {
 		self.blob_keys.get(sealed).map(|(content, _)| *content)
+	}
+
+	/// The key that this replica opened for a sealed blob, with the content that it says the
+	/// blob seals, if it opened one. Both are what whoever wrapped the key claims, until the
+	/// whole blob was read with them.
+	#[must_use]
+	pub fn opened_blob_key(&self, sealed: &Hash) -> Option<(&Hash, &Key)> {
+		self.blob_keys
+			.get(sealed)
+			.map(|(content, key)| (content, key))
+	}
+
+	/// Drops the wrapped keys of a sealed blob that open to `key` and say that it seals
+	/// `content`, as reading the blob showed that it does not, and opens another of its
+	/// wrapped keys in their place, if one opens. Returns those dropped.
+	pub fn drop_blob_key(
+		&mut self,
+		sealed: &Hash,
+		(content, key): (&Hash, &Key),
+		keys: &SpaceKeys,
+	) -> Vec<WrappedBlobKey> {
+		let space = self.space;
+		let is_it = |claimed: &Hash, opened: &Key| {
+			claimed == content && opened.expose_bytes() == key.expose_bytes()
+		};
+		let mut dropped = Vec::new();
+		if let Some(candidates) = self.wrapped_blob_keys.get_mut(sealed) {
+			candidates.retain(|candidate| {
+				let wrong = matches!(
+					candidate.unwrap(space, sealed, keys),
+					Some(Unwrapped::Key { content, key, .. }) if is_it(&content, &key)
+				);
+				if wrong {
+					dropped.push(candidate.clone());
+				}
+				!wrong
+			});
+			if candidates.is_empty() {
+				self.wrapped_blob_keys.remove(sealed);
+				self.secret_candidates.remove(sealed);
+			}
+		}
+		if self
+			.blob_keys
+			.get(sealed)
+			.is_some_and(|(claimed, opened)| is_it(claimed, opened))
+		{
+			self.forget_blob_key(sealed);
+			self.open_blob_key(*sealed, keys);
+		}
+		dropped
 	}
 
 	/// The wrapped blob keys this replica has, by sealed hash, for other replicas.
@@ -2273,13 +2332,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// The sealed blobs that go with a purge of these contents: those whose keys this replica
 	/// has opened for one of them, secret or ordinary as `of_secrets` says, and beside
-	/// ordinary ones, those of new text made for a version with one of the contents.
-	#[must_use]
+	/// ordinary ones, those that any of their keys calls new text made for a version with one
+	/// of the contents. But which version a text was made for is only what whoever wrapped its
+	/// key claims, and reading it does not tell. So one whose content a statement states too,
+	/// as a document's, stays.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state cannot be read.
 	pub fn sealed_of<'a>(
 		&self,
 		contents: impl IntoIterator<Item = &'a Hash>,
 		of_secrets: bool,
-	) -> BTreeSet<Hash> {
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, LogError> {
 		let contents: BTreeSet<&Hash> = contents.into_iter().collect();
 		let mut sealed: BTreeSet<Hash> = (contents.iter())
 			.filter_map(|content| self.sealed_blobs.get(*content))
@@ -2287,17 +2353,95 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
 			.copied()
 			.collect();
-		if !of_secrets {
-			let texts = self.texts.iter();
-			let made_for = texts.filter(|(_, version)| contents.contains(version));
-			sealed.extend(made_for.map(|(sealed, _)| *sealed));
+		if of_secrets {
+			return Ok(sealed);
 		}
-		sealed
+		let mut texts: BTreeSet<Hash> = (self.texts.iter())
+			.filter(|(_, version)| contents.contains(version))
+			.map(|(sealed, _)| *sealed)
+			.collect();
+		for (sealed, candidates) in &self.wrapped_blob_keys {
+			// The only key of a blob is the one opened.
+			let Some((held, _)) = self.blob_keys.get(sealed).filter(|_| candidates.len() > 1)
+			else {
+				continue;
+			};
+			let calls_it_text = |candidate: &WrappedBlobKey| {
+				matches!(
+					candidate.unwrap(self.space, sealed, keys),
+					Some(Unwrapped::Key { content, of: KeyOf::Text(version), .. })
+						if content == *held && contents.contains(&version)
+				)
+			};
+			if candidates.iter().any(calls_it_text) {
+				texts.insert(*sealed);
+			}
+		}
+		for text in texts {
+			if let Some((held, _)) = self.blob_keys.get(&text)
+				&& (contents.contains(held)
+					|| self.read(self.state.storage().holding(held))?.is_empty())
+			{
+				sealed.insert(text);
+			}
+		}
+		Ok(sealed)
+	}
+
+	/// The sealed blobs that a key here says to seal one of `contents`, a secret blob key if
+	/// `secret` says so and an ordinary one otherwise, or new text made for a version with one
+	/// of them, whether or not that is the key opened for the blob; each with whether its keys disagree on what it seals, so that only
+	/// reading the blob tells. A blob with a secret blob key that waits for the secrets is
+	/// one too, as that key may say something else than its ordinary ones.
+	#[must_use]
+	pub fn claimed_blobs(
+		&self,
+		contents: &[Hash],
+		secret: bool,
+		keys: &SpaceKeys,
+	) -> BTreeMap<Hash, bool> {
+		let mut claimed: BTreeMap<Hash, bool> = contents
+			.iter()
+			.filter_map(|content| self.sealed_blobs.get(content))
+			.flatten()
+			.filter(|sealed| self.secret_blobs.contains(sealed) == secret)
+			.chain(
+				(self.texts.iter())
+					.filter(|(_, version)| !secret && contents.contains(version))
+					.map(|(sealed, _)| sealed),
+			)
+			.map(|sealed| (*sealed, !secret && self.secret_candidates.contains(sealed)))
+			.collect();
+		for (sealed, candidates) in &self.wrapped_blob_keys {
+			// The only key of a blob is the one opened.
+			if candidates.len() < 2 {
+				continue;
+			}
+			let mut said = BTreeSet::new();
+			let mut says_so = false;
+			for candidate in candidates {
+				if let Some(Unwrapped::Key { content, of, .. }) =
+					candidate.unwrap(self.space, sealed, keys)
+				{
+					says_so |= match of {
+						KeyOf::Text(version) => !secret && contents.contains(&version),
+						KeyOf::Content => !secret && contents.contains(&content),
+						KeyOf::Secret => secret && contents.contains(&content),
+					};
+					said.insert(content);
+				}
+			}
+			if says_so {
+				*claimed.entry(*sealed).or_default() |= said.len() > 1;
+			}
+		}
+		claimed
 	}
 
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
 	/// has opened for the content with the hash `content`, and for new text made for a version
-	/// with it.
+	/// with it. Those keys only claim to be of that content, so whoever has the blobs opens
+	/// them first ([`Log::claimed_blobs`]).
 	///
 	/// # Errors
 	///
@@ -2311,8 +2455,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
-		let mut blobs = self.sealed_of([content], false);
-		blobs.extend(self.sealed_of([content], true));
+		let mut blobs = self.sealed_of([content], false, keys)?;
+		blobs.extend(self.sealed_of([content], true, keys)?);
 		if blobs.is_empty() {
 			return Err(LogError::UnknownBlob);
 		}
@@ -3330,8 +3474,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut opened: Option<((Hash, Key), KeyOf)> = None;
 		for result in results {
 			if let Some(Some(Unwrapped::Key { content, key, of })) = result
-				&& (opened.as_ref())
-					.is_none_or(|(_, taken)| of == KeyOf::Secret && *taken != KeyOf::Secret)
+				&& (opened.as_ref()).is_none_or(|(_, taken)| of.rank() > taken.rank())
 			{
 				opened = Some(((content, key), of));
 			}

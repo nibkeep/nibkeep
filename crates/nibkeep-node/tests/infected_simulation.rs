@@ -3498,8 +3498,8 @@ impl Holder for Infected<'_> {
 		self.syncing.receive_account(space, page)
 	}
 
-	fn finish_space(&mut self, space: SpaceId) -> Result<(), NodeError> {
-		self.syncing.finish_space(space)
+	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), NodeError> {
+		self.syncing.finish_space(space, blobs_follow)
 	}
 
 	fn pause(&mut self) -> Result<(), NodeError> {

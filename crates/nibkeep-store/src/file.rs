@@ -194,9 +194,6 @@ const TABLES: &str = "
 		PRIMARY KEY (kind, id)
 	) WITHOUT ROWID;
 	CREATE INDEX kept_by_purge ON kept (purge);
-	CREATE TABLE unfinished (
-		n INTEGER PRIMARY KEY
-	);
 	CREATE TABLE waits (
 		since INTEGER PRIMARY KEY,
 		wait INTEGER NOT NULL
@@ -330,6 +327,11 @@ pub(crate) struct Writes {
 	pub(crate) unknown_packs: Vec<StatementId>,
 	/// The changes whose recipes go, as a pack gives what they give.
 	pub(crate) spare_recipes: Vec<ChangeId>,
+	/// The changes whose recipes go for good, as they name what a purge takes.
+	pub(crate) purged_recipes: Vec<ChangeId>,
+	/// The changes whose recipes went for good by a purge that counts no more, so that the
+	/// replica takes them again.
+	pub(crate) wanted_recipes: Vec<ChangeId>,
 	/// The packs of files that nothing is spare of any more, with how many versions each has.
 	pub(crate) settled_packs: Vec<(StatementId, u64)>,
 }
@@ -463,6 +465,8 @@ impl Writes {
 			&& self.packs.is_empty()
 			&& self.unknown_packs.is_empty()
 			&& self.spare_recipes.is_empty()
+			&& self.purged_recipes.is_empty()
+			&& self.wanted_recipes.is_empty()
 			&& self.settled_packs.is_empty()
 	}
 }
@@ -1434,20 +1438,38 @@ impl LogFile {
 				],
 			)?;
 		}
-		for &change in &writes.spare_recipes {
+		let spare = writes.spare_recipes.iter().map(|change| (change, false));
+		let purged = writes.purged_recipes.iter().map(|change| (change, true));
+		for (&change, for_good) in spare.chain(purged) {
 			let Some(n) = self.number_of(change)? else {
 				continue;
 			};
-			if self.recipe_len(n)?.is_none() {
+			let is_here = self.recipe_len(n)?.is_some();
+			if !is_here && !for_good {
 				continue;
 			}
 			self.rows.forget();
-			self.write(
-				"UPDATE changes SET recipe_hash = ?2 WHERE n = ?1",
-				params![n, self.recipe_name_of(n)?],
-			)?;
-			self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
+			if is_here {
+				self.write(
+					"UPDATE changes SET recipe_hash = ?2 WHERE n = ?1",
+					params![n, self.recipe_name_of(n)?],
+				)?;
+			}
+			if for_good {
+				self.write(
+					"INSERT OR REPLACE INTO recipes (n, sealed) VALUES (?1, x'')",
+					[n],
+				)?;
+			} else {
+				self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
+			}
 			self.note_later(n)?;
+		}
+		for &change in &writes.wanted_recipes {
+			if let Some(n) = self.number_of(change)? {
+				self.write("DELETE FROM recipes WHERE n = ?1 AND sealed = x''", [n])?;
+				self.note_later(n)?;
+			}
 		}
 		Ok(())
 	}
@@ -1682,9 +1704,9 @@ impl LogFile {
 	/// own check of the database; each change, put together again, against its tag and ID, which
 	/// covers its sealed payload and recipe, and its status, its depth and its place from its
 	/// parents'; that each recipe is a change's; and every waiting change, stored key, author,
-	/// page of an account and part kept from a purge, which must decode. What the file derives from the changes, such as the heads, is not
-	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
-	/// repair ([`crate::damage`]).
+	/// page of an account and part kept from a purge, which must decode. What the file derives
+	/// from the changes, such as the heads, is not checked. Returns `None` if `stop` said to
+	/// stop first. Damage it finds is noted for a repair ([`crate::damage`]).
 	pub(crate) fn check(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
 		let mut problems = self
 			.integrity_problems()
@@ -2013,10 +2035,27 @@ impl LogFile {
 	/// one.
 	pub(crate) fn recipe_len(&self, n: i64) -> Result<Option<u64>, StoreError> {
 		self.connection()
-			.prepare_cached("SELECT length(sealed) FROM recipes WHERE n = ?1")
+			.prepare_cached("SELECT length(sealed) FROM recipes WHERE n = ?1 AND sealed != x''")
 			.and_then(|mut query| query.query_row([n], |row| row.get::<_, i64>(0)).optional())
 			.map(|length| length.map(i64::unsigned_abs))
 			.map_err(|error| self.failed(error))
+	}
+
+	/// Whether the recipe of the change with this number went for good, so that this replica
+	/// needs it from nobody.
+	pub(crate) fn is_recipe_gone(&self, n: i64) -> Result<bool, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT 1 FROM recipes WHERE n = ?1 AND sealed = x''")
+			.and_then(|mut query| query.exists([n]))
+			.map_err(|error| self.failed(error))
+	}
+
+	/// The changes whose recipes went for good.
+	pub(crate) fn gone_recipes(&self) -> Result<Vec<ChangeId>, StoreError> {
+		LogFile::ids(
+			self,
+			"SELECT id FROM changes WHERE n IN (SELECT n FROM recipes WHERE sealed = x'')",
+		)
 	}
 
 	/// Writes the recipe of the change with this number.
@@ -2437,6 +2476,10 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
+		// One that went for good never comes back.
+		if self.is_recipe_gone(n)? {
+			return Ok(());
+		}
 		self.write_recipe(n, recipe)?;
 		self.write("UPDATE changes SET recipe_hash = NULL WHERE n = ?1", [n])?;
 		self.note_later(n)

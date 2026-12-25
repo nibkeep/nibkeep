@@ -204,21 +204,38 @@ Purging a file, or all of its content, purges the changes that made its versions
 
 A person may also purge some versions of a file and keep the others, as after a password was pasted into a long note. What is purged may then be in blobs that other versions are read from.
 
-**The purge** is one change, which names in its header
+**The purge** is one change, however many versions it takes, which names in its header
 
 - the changes that made the purged versions, whose recipes go with their keys;
-- the sealed hashes of every blob key that the replica opened for a purged version's content, or for new text made for one, unless a value that stays states that content;
+- the sealed hashes of every blob key that the replica opened for a purged version's content, or for new text made for one, unless a value that stays states the content that the blob holds;
 - those of every pack that a statement of the file, current or replaced, says holds a purged version, by any change that asserted it, whether the version came back from it or not. But if a statement of another field than `std.pack` states the same content, it is something else, and stays.
 
-**What stays readable.** Before the purge, the program makes a new source for every other version that would lose its own: a blob for a current version, and one pack for the rest. The purging change states that pack in place of those it destroys. Text that another version also holds is not only in what was purged, so it stays.
+**What stays readable.** A replica takes no source of a version away before it gave the version another. So before a purge, whether it makes the purge or received it, it makes a source for each version that stays and would lose its own:
 
-**On other replicas.** A replica that accepts such a purge may hold versions that would lose their source, of this file or of another. Some may be versions that the purging replica did not know, as one recorded offline. Until each of them has another source that the replica holds and read back, for which it takes a new pack of any length, it keeps what the purge destroys apart, readable for this alone ([Storage](storage.md#2-the-log-file)). As the sync that brought the purge ends, it makes a source itself, as the purging replica did, for each version that still has none, and then destroys what the purge names. It destroys nothing while a version lacks a source that it cannot make, as on a full disk: it says so, and tries again at each opening and each sync. A version counts for this only if the replica could read it before the purge, from a source or from an unchanged copy in a place. One that only such a copy gives, it seals whole. A replica that can make no source, as a viewer's or an AI agent's, takes the new pack if it comes, and destroys what the purge names as the sync ends, as the other replicas make the sources.
+- one pack for the old versions of a file, in a change that comes before the purge. It may hold versions that another pack covers too;
+- a blob for a version that is current or the only one, or whose content something else than a file's version states.
+
+Text that another version also holds is not only in what was purged, so it stays.
+
+**The replica that purges** refuses to, before it makes anything, if it can no longer read one of these versions. Another replica that can read it makes the purge.
+
+**A replica that receives the purge** may read versions from what the purge destroys that the purging replica did not know, as one recorded offline. So it takes such a purge in last, as the sync of the space ends, when the sources that the purging replica made have usually come. Where the space's blobs move over a connection of their own ([Synchronization](sync.md#3-syncing)), it holds the purge back until that connection ends, and notes it, so that a purge waits once: at the next sync it takes the purge in, whatever came. It reads the packs back, and makes a source itself for each version that still has none and that it could read before. One that only an unchanged copy in a place gives, it seals whole. A replica that may make no pack, as a viewer's or an AI agent's, seals each version whole. If it cannot make a source, as on a full disk, it does not take the purge, which comes again at the next sync.
+
+A purge that was set aside may come to count by a change that governs the space, which cannot wait. The replica makes the sources before it takes that change in, or makes it.
 
 The same holds for every purge after which a version would lose a source, such as one that takes away only the statement of a pack.
 
-So no version is lost because the purging device disappeared before its pack was passed on. A recipe that names a purged content is deleted once its version has another source, as the hash in it would confirm a guess of that content. The replica notes that it deleted it ([Storage](storage.md#2-the-log-file)), and never takes it again.
+So no version is lost because the purging device disappeared before its pack was passed on.
 
-**Purges made apart.** A pack that covers a version which another purge took away, stated in a change that does not build on that purge, still holds what was purged. A replica that finds one, and may purge it, purges it as above, with a pack of the versions left. It finds one by the pack's `std.holds`, as a purged change's ID stays known. The same content made again by a version from a replica that had not seen the purge needs a purge of its own, as for any value.
+**Recipes that name a purged content** give nothing any more, and the hash in one would confirm a guess of that content. So a replica deletes them in the transaction that takes the purge in, as their versions have other sources by then. A recipe that comes later goes as the sync ends, if it names a content that no blob key and no pack gives, once each version that its change states has a blob key. The replica notes both ([Storage](storage.md#2-the-log-file)), and takes no such recipe again while the purge counts. If the purge is set aside later, the replica needs the recipes again of the versions without a blob key, as the pack made with the purge may be set aside too.
+
+**Purges made apart.** A pack that was made apart from a purge may still hold what that took. A replica that holds a pack finds this out by three things:
+
+- its `std.holds` names a change that was purged;
+- no change that states the pack builds on that purge, nor the purge on it;
+- it holds a content that is neither one of a version that it covers, nor new text made for one.
+
+A replica that finds such a pack, and may purge what others stated, purges it as above, with a pack of the versions left. The same content made again by a version from a replica that had not seen the purge needs a purge of its own, as for any value.
 
 ## 8. Commits
 

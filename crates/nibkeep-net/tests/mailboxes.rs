@@ -91,7 +91,7 @@ impl Holder for Empty {
 		Ok(false)
 	}
 
-	fn finish_space(&mut self, _: SpaceId) -> Result<(), Infallible> {
+	fn finish_space(&mut self, _: SpaceId, _: bool) -> Result<(), Infallible> {
 		Ok(())
 	}
 }

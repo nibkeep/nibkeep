@@ -407,7 +407,7 @@ impl Holder for Replica {
 		Ok(false)
 	}
 
-	fn finish_space(&mut self, _: SpaceId) -> Result<(), Infallible> {
+	fn finish_space(&mut self, _: SpaceId, _: bool) -> Result<(), Infallible> {
 		self.unsaved.store(0, Ordering::Relaxed);
 		Ok(())
 	}

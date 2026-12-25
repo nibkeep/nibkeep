@@ -1688,7 +1688,7 @@ impl Library {
 					done.taken.bytes += size;
 				}
 			}
-			syncing.finish_space(space)?;
+			syncing.finish_space(space, false)?;
 		}
 		done.refused += syncing.refused();
 		Ok(())

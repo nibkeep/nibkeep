@@ -123,7 +123,7 @@ A replica *lacks the recipe* of a change if it opened the payload, and the heade
 
 - the version came back from a pack that the replica holds ([Files and folders](files.md#6-packs));
 - a pack covers the version, and the replica keeps no pack of the length that its statement gives ([Storage policies](policies.md#6-what-a-replica-keeps));
-- or the replica deleted the recipe because it named a purged content ([Files and folders](files.md#7-purging-versions)).
+- or a purge left the recipe of no use ([Files and folders](files.md#7-purging-versions)).
 
 So no replica goes without a recipe because of a pack that nobody can give it, and two that need nothing of each other agree, whether one holds the recipe and the other a pack or not.
 
@@ -163,7 +163,7 @@ The responder answers `[12, space, answers]`, one for each challenge, in their o
 
 Before it answers for a blob, the responder records a hold of it in its sync records (section 5), and it removes no blob that it holds so. The remover counts an answer as proof only if its own copy gives the same, and for 8 minutes after it sent the challenge.
 
-**Ending.** After the last space, the initiator sends `[8]`, the responder answers `[8]`, and the connection closes. By then each side has saved what it received. Each side then finishes the purges that wait for another source of what they leave, reading back the packs that these need first ([Files and folders](files.md#7-purging-versions)). It may read back other packs that came, if they are small; the program with the sync role reads back the rest, afterwards and by itself ([Files and folders](files.md#6-packs)). It gives the keys it holds to the replicas that lack them, and makes a new key if its newest is not safe ([Identity](identity.md#4-revoking-replicas)), for the next sync to carry. It also deletes the copies of its device's checkouts whose content a purge it received took away, and their records, where the copies are unchanged, as the hashes of the contents they held before the sync tell ([technical design](../Technical-design.md#92-checkouts)).
+**Ending.** After the last space, the initiator sends `[8]`, the responder answers `[8]`, and the connection closes. By then each side has saved what it received. As each space ended, it also took in the purges that it had left for last, reading back the packs that these need first ([Files and folders](files.md#7-purging-versions)); where blobs of the space are still to move over a connection of their own, it holds them back until that ends. Each side may then read back other packs that came, if they are small; the program with the sync role reads back the rest, afterwards and by itself ([Files and folders](files.md#6-packs)). It gives the keys it holds to the replicas that lack them, and makes a new key if its newest is not safe ([Identity](identity.md#4-revoking-replicas)), for the next sync to carry. It also deletes the copies of its device's checkouts whose content a purge it received took away, and their records, where the copies are unchanged, as the hashes of the contents they held before the sync tell ([technical design](../Technical-design.md#92-checkouts)).
 
 ## 4. Who syncs
 

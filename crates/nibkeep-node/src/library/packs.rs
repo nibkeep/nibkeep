@@ -14,8 +14,8 @@ use nibkeep_store::{Counts, Loose, Made, Packed};
 use super::Library;
 use super::entities::display_name;
 use super::planner::SMALL_PACK;
-use crate::NodeError;
 use crate::role::{PackingLook, Records};
+use crate::{MemberRole, NodeError};
 
 /// A file has a pack due once its old versions take this many times as much, sealed whole, as
 /// what its newest is read from. Sooner costs more, as each pack holds the whole file once.
@@ -163,7 +163,7 @@ impl Library {
 		self.take_in_packs(space, (u64::MAX, stop))?;
 		if let Some(most) = making
 			&& self.keeps_every_version(space)?
-			&& self.check_not_revoked(space).is_ok()
+			&& self.may_pack(space)?
 		{
 			let before = tended.made.len();
 			let due = self.due_packs(space, (records, now()), (most, tended))?;
@@ -191,8 +191,53 @@ impl Library {
 			if tended.made.len() > before {
 				self.take_in_packs(space, (u64::MAX, stop))?;
 			}
+			self.purge_stale_packs((space, records), (now, stop), (tended, rng))?;
 		}
 		tended.recipes += self.drop_spare_recipes(space)?;
+		Ok(())
+	}
+
+	/// Purges the packs of a space that hold what a purge took, as whoever made them did not know
+	/// of it, and makes ones of the versions left; in the turn of this replica, as with packing,
+	/// and only where it may purge what others made.
+	fn purge_stale_packs(
+		&mut self,
+		(space, records): (SpaceId, &Records),
+		(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
+		(tended, rng): (&mut PacksTended, &mut impl CryptoRng),
+	) -> Result<(), NodeError> {
+		if self.own_role(space)? != MemberRole::Admin {
+			return Ok(());
+		}
+		let stale = self.space(space)?.stored.stale_packs()?;
+		if stale.is_empty() {
+			return Ok(());
+		}
+		let others = self.able_to_pack(space, now())?;
+		for pack in stale {
+			if stop() {
+				break;
+			}
+			let before = self.turns_before((pack.file, pack.sealed), &others);
+			let since = records.pack_due_since(pack.file, now())?;
+			if now() < since.saturating_add(before.saturating_mul(TURN)) {
+				tended.wait(AGAIN_FOR_OTHERS);
+				continue;
+			}
+			let contents: &[Hash] = if pack.only_packs {
+				&[pack.content]
+			} else {
+				&[]
+			};
+			match self.purge_statements(space, &pack.statements, (contents, false), now(), rng) {
+				Ok(_) => records.forget_packing(pack.file)?,
+				// Another replica may read what this one cannot.
+				Err(NodeError::NotHere(_) | NodeError::BlobKeysDisagree(_)) => {
+					tended.wait(AGAIN_FOR_OTHERS);
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		Ok(())
 	}
 
@@ -237,7 +282,7 @@ impl Library {
 				Some(others) => others,
 				None => others.insert(self.able_to_pack(space, wall_millis)?),
 			};
-			let before = self.turns_before(&loose, others);
+			let before = self.turns_before((file, loose.last), others);
 			let since = records.pack_due_since(file, wall_millis)?;
 			if wall_millis < since.saturating_add(before.saturating_mul(TURN)) {
 				tended.wait(AGAIN_FOR_OTHERS);
@@ -264,13 +309,17 @@ impl Library {
 	}
 
 	/// How many of `others` can pack a file and have their turn before this replica: those that
-	/// hold its last loose version, in an order that each replica finds alike, and that differs
-	/// from file to file.
-	fn turns_before(&self, loose: &Loose, others: &BTreeMap<[u8; 32], Vec<Hash>>) -> u64 {
-		let place = |key: &[u8]| Hash::of(&[key, loose.file.as_bytes()].concat());
+	/// hold the sealed blob `last`, as that of its last loose version, in an order that each
+	/// replica finds alike, and that differs from file to file.
+	fn turns_before(
+		&self,
+		(file, last): (EntityId, Option<Hash>),
+		others: &BTreeMap<[u8; 32], Vec<Hash>>,
+	) -> u64 {
+		let place = |key: &[u8]| Hash::of(&[key, file.as_bytes()].concat());
 		let own = place(self.replica.signing.id().as_bytes());
 		let before = (others.iter()).filter(|(key, holds)| {
-			(loose.last).is_some_and(|last| holds.binary_search(&last).is_ok())
+			last.is_some_and(|last| holds.binary_search(&last).is_ok())
 				&& place(key.as_slice()) < own
 		});
 		before.count() as u64

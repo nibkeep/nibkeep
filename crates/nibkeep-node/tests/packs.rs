@@ -16,7 +16,7 @@ use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::Damage;
 use nibkeep_testkit::{TestRng, noise};
 
-use crate::common::devices::{Devices, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, bytes};
 use crate::common::{replica_folder, this_day};
 use crate::versions::File;
 
@@ -38,7 +38,7 @@ fn edited(devices: &mut Devices, on: usize, name: &str) -> File {
 
 /// Edits a file until it has this many versions, each with a passage of its own anew: so it is
 /// sealed whole again every few versions, though most of it was there before.
-fn edit(devices: &mut Devices, file: &mut File, versions: usize) {
+pub(crate) fn edit(devices: &mut Devices, file: &mut File, versions: usize) {
 	for version in file.versions.len()..versions {
 		let mut content = file.versions.last().expect("has one").clone();
 		let passage = noise(&format!("passage {version}"), 400);
@@ -58,7 +58,7 @@ fn sealed_whole(devices: &Devices, device: usize, file: &File) -> usize {
 
 impl Devices {
 	/// Does the work on packs that is due on a device.
-	fn tend(&mut self, device: usize) -> PacksTended {
+	pub(crate) fn tend(&mut self, device: usize) -> PacksTended {
 		self.tend_up_to(device, Some(u64::MAX))
 	}
 
@@ -75,15 +75,25 @@ impl Devices {
 	}
 
 	/// Packs the old versions of the personal space on a device, as its person asks.
-	fn pack(&mut self, device: usize) -> Option<PacksTended> {
+	pub(crate) fn pack(&mut self, device: usize) -> Option<PacksTended> {
 		let (space, at) = (self.personal(), self.tick());
 		self.libraries[device]
 			.pack_space(space, (&|| at, &|| false), &mut self.rng)
 			.expect("packs")
 	}
 
+	/// How many packs a file has, as a device knows it.
+	pub(crate) fn packs_of(&self, device: usize, file: &File) -> usize {
+		let history = self.libraries[device]
+			.history(self.personal(), file.entity, None)
+			.expect("reads")
+			.expect("is there");
+		let packs = history.fields.iter().filter(|of| of.field == PACK);
+		packs.map(|of| of.values.len()).sum()
+	}
+
 	/// How many sealed blobs a device holds, each found intact, with nothing else wrong.
-	fn blobs(&mut self, device: usize) -> usize {
+	pub(crate) fn blobs(&mut self, device: usize) -> usize {
 		let at = self.tick();
 		let report = self.libraries[device].verify(at).expect("reads");
 		(report.spaces.iter())
@@ -219,18 +229,16 @@ fn a_purge_of_a_packed_version_takes_the_pack_and_leaves_the_others() {
 	assert_eq!(file.held_on(&devices, laptop), left);
 	devices.sync(0, laptop);
 	assert_eq!(file.held_on(&devices, 0), left);
+	// The laptop put them into another, which the NAS took.
 	for device in [0, laptop] {
-		let history = devices.libraries[device]
-			.history(devices.personal(), file.entity, None)
-			.expect("reads")
-			.expect("is there");
-		let packs = history.fields.iter().filter(|of| of.field == PACK);
-		assert_eq!(packs.map(|of| of.values.len()).sum::<usize>(), 0);
-		devices.blobs(device);
+		assert_eq!(devices.packs_of(device, &file), 1);
+		devices.remove(device);
+		assert_eq!(devices.blobs(device), 2);
+		assert_eq!(file.held_on(&devices, device), left);
 	}
-	// All of the file goes, with a pack made anew.
 	devices.advance(DAY);
-	assert_eq!(devices.tend(0).made.len(), 1);
+	assert_eq!(devices.tend(0), PacksTended::default());
+	// All of the file goes, with that pack.
 	let (space, at) = (devices.personal(), devices.tick());
 	devices.libraries[0]
 		.purge(space, file.entity, &CONTENT, None, at, &mut devices.rng)
@@ -310,6 +318,74 @@ fn a_move_and_an_export_leave_packs_behind_and_carry_every_version() {
 			.expect("purges");
 	}
 	assert_eq!(file.held_on(&devices, 0), Vec::<usize>::new());
+}
+
+#[test]
+fn what_a_move_left_goes_once_a_pack_gives_it_where_it_went() {
+	// No archive node: each version needs two copies, on the NAS and the laptop.
+	let mut devices = Devices::new("packs of what moved", false);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	let mut file = File::new(
+		&mut devices,
+		laptop,
+		"moved and packed.bin",
+		bytes(1, LENGTH),
+	);
+	edit(&mut devices, &mut file, 40);
+	let shared: usize = file.blobs(&devices, laptop)[..39].iter().sum();
+	let (personal, at) = (devices.personal(), devices.tick());
+	let household = devices.libraries[laptop]
+		.create_space("Household", at, &mut devices.rng)
+		.expect("creates");
+	let sync = |devices: &mut Devices| {
+		devices.advance(ACCOUNTS_AGAIN);
+		devices.sync(laptop, 0);
+		devices.sync(laptop, 0);
+	};
+	sync(&mut devices);
+	let at = devices.tick();
+	devices.libraries[laptop]
+		.move_entity(
+			personal,
+			file.entity,
+			household,
+			MoveHistory::Bring,
+			Behind::Purge,
+			MoveSecrets::Bring,
+			at,
+			&mut devices.rng,
+		)
+		.expect("moves");
+	sync(&mut devices);
+	// The NAS packs the old versions there before the laptop's next pass, and lets go of the
+	// blobs that the move brought.
+	let at = devices.tick();
+	let packed = devices.libraries[0]
+		.pack_space(household, (&|| at, &|| false), &mut devices.rng)
+		.expect("packs")
+		.expect("nobody else does");
+	let [made] = &packed.made[..] else {
+		panic!("the moved file's: {packed:?}");
+	};
+	// The move states every version in one change, and each is packed after the one before it.
+	assert!(made.length < 25_000, "each passage once: {made:?}");
+	// The old space still has keys for the blobs that it held whole, so those wait for it.
+	assert_eq!(devices.remove(0).packed, made.versions - shared);
+	sync(&mut devices);
+	let removed = devices.remove(laptop);
+	assert!(removed.moves > 0, "{removed:?}");
+	assert_eq!(file.held_on(&devices, laptop), Vec::<usize>::new());
+	for content in &file.versions {
+		let read = devices.libraries[laptop]
+			.file_content(household, &Hash::of(content), u64::MAX)
+			.expect("reads");
+		assert_eq!(read.as_ref(), Some(content));
+	}
+	sync(&mut devices);
+	// The NAS holds the copies that it proved for ten minutes.
+	devices.advance(600_000);
+	assert_eq!(devices.remove(0).packed, shared);
 }
 
 #[test]

@@ -5,9 +5,9 @@
 //! [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::{fs, io};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::Value;
@@ -689,8 +689,8 @@ impl Library {
 	/// The version of a file of a space that a copy holds, if it is one the file had, and
 	/// one whose content the store holds: its content then, with the copy's executable bit.
 	/// A value with no content behind it, as any replica of the space may state, an AI
-	/// agent's too, makes no copy an older version, which an update would write over beyond
-	/// recall.
+	/// agent's too, or none but by a key's word, which reading the store's copy tells, makes
+	/// no copy an older version, which an update would write over beyond recall.
 	pub(super) fn past_version(
 		&self,
 		space: SpaceId,
@@ -708,7 +708,8 @@ impl Library {
 			.iter()
 			.flat_map(|field| &field.values)
 			.any(|past| past.value.as_content() == Some(*content));
-		let held = had && self.space(space)?.holds(content)?;
+		let reads = |mut reader| io::copy(&mut reader, &mut io::sink()).is_ok();
+		let held = had && self.space(space)?.open_any(content).is_ok_and(reads);
 		Ok(held.then(|| copy.clone()))
 	}
 

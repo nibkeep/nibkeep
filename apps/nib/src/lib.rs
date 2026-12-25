@@ -665,21 +665,22 @@ pub enum Command {
 	/// Purges values for good, everywhere, with their history.
 	///
 	/// `field=value` purges that value of an entity, current or past, and `field=` every
-	/// value the field has held. What else the changes that held them held stays, and what
-	/// they replaced stays replaced. Without --yes, it says what it would purge, and purges
-	/// nothing. With --behind and no entity, lists what moves left behind and asked you to
-	/// purge, as an admin of its space.
+	/// value the field has held. Several values of one field go together, such as some
+	/// versions of a file by their hashes; its other versions stay. What else their changes
+	/// held stays, and what they replaced stays replaced. Without --yes, it says what it would
+	/// purge, and purges nothing. With --behind and no entity, lists what moves left behind and
+	/// asked you to purge, as an admin of its space.
 	Purge {
 		/// The entity.
 		#[arg(required_unless_present = "behind")]
 		entity: Option<String>,
 		/// What to purge, as `field=value` or `field=`.
 		#[arg(required_unless_present = "behind")]
-		value: Option<String>,
+		values: Vec<String>,
 		/// Purges what a move left behind of the entity, as its mover asked: as an admin of
 		/// its space, all but the marks that lead to where it is now; as an editor, the
 		/// changes you signed.
-		#[arg(long, conflicts_with = "value")]
+		#[arg(long, conflicts_with = "values")]
 		behind: bool,
 		/// Purges for good, which cannot be undone.
 		#[arg(long)]
@@ -2625,6 +2626,9 @@ pub enum CliError {
 		"{0} is secret, and its values are not given on the command line: nib secret purge asks for one without showing it, and {0}= purges every value it has had"
 	)]
 	SecretGiven(nibkeep_model::FieldName),
+	/// Values of two fields given to one purge.
+	#[error("{0} and {1} are two fields: purge the values of each by themselves")]
+	PurgeOfFields(nibkeep_model::FieldName, nibkeep_model::FieldName),
 	/// The history of a secret field, which `nib history` leaves out.
 	#[error("{0} is secret: nib secret history shows the values it has had")]
 	SecretHistory(nibkeep_model::FieldName),
@@ -6803,10 +6807,10 @@ fn edit_command<E: Environment>(
 
 /// Runs `nib purge`, in the personal space. The values of a secret field are purged all
 /// at once, after the secrets are unlocked, since none is given on the command line; `nib
-/// secret purge` purges one.
+/// secret purge` purges one. Several values are of one field, and go in one purge.
 fn purge_command<E: Environment>(
 	library: &mut Library,
-	(entity, assignment, confirmed): (&str, &str, bool),
+	(entity, assignments, confirmed): (&str, &[String], bool),
 	json: bool,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -6818,27 +6822,38 @@ fn purge_command<E: Environment>(
 	let view = library
 		.entity(space, id, dating(environment, environment.now(), None).day)?
 		.ok_or_else(|| NodeError::NoEntity(entity.to_owned()))?;
-	let (field, text) = assignment
-		.split_once('=')
-		.ok_or_else(|| CliError::Assignment(assignment.to_owned()))?;
 	let types = library.types(space)?;
-	let field = types::field_named(field, &types, &view.types)?;
+	let mut named = Vec::with_capacity(assignments.len());
+	for assignment in assignments {
+		let (field, text) = assignment
+			.split_once('=')
+			.ok_or_else(|| CliError::Assignment(assignment.clone()))?;
+		named.push((types::field_named(field, &types, &view.types)?, text));
+	}
+	let Some((field, _)) = named.first().cloned() else {
+		unreachable!("a purge without a value is of what a move left behind");
+	};
+	if let Some((other, _)) = named.iter().find(|(other, _)| *other != field) {
+		return Err(CliError::PurgeOfFields(field, other.clone()));
+	}
 	let secret = is_secret(library, space, &field);
-	if secret && !text.is_empty() {
+	let every = named.iter().any(|(_, text)| text.is_empty());
+	if secret && named.iter().any(|(_, text)| !text.is_empty()) {
 		return Err(CliError::SecretGiven(field));
 	}
-	let value = if text.is_empty() {
-		None
-	} else {
-		Some(types::value(text, &field, &types, library, space)?)
-	};
+	let mut values = Vec::new();
+	if !every {
+		for (_, text) in &named {
+			values.push(types::value(text, &field, &types, library, space)?);
+		}
+	}
 	// Values written before the field was secret are plain, and show without secrets.
 	if secret && library.secrets_protection()?.is_some() {
 		unlock_secrets(library, false, environment, timings)?;
 	}
 	let purged = purge_values(
 		library,
-		(id, &field, value.as_ref()),
+		(id, &field, (!every).then_some(values.as_slice())),
 		confirmed,
 		environment,
 	);
@@ -6999,33 +7014,33 @@ fn move_command<E: Environment>(
 	Ok(())
 }
 
-/// Runs `nib purge`: of a value, or with no value, as with --behind, of what a move left
-/// behind.
+/// Runs `nib purge`: of values, or with none, as with --behind, of what a move left behind.
 fn purge_either<E: Environment>(
 	library: &mut Library,
-	(entity, value, confirmed): (&str, Option<&str>, bool),
+	(entity, values, confirmed): (&str, &[String], bool),
 	json: bool,
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
-	match value {
-		Some(value) => purge_command(
-			library,
-			(entity, value, confirmed),
-			json,
-			environment,
-			timings,
-			output,
-		),
-		None => purge_behind_command(
+	if values.is_empty() {
+		purge_behind_command(
 			library,
 			(entity, confirmed),
 			json,
 			environment,
 			timings,
 			output,
-		),
+		)
+	} else {
+		purge_command(
+			library,
+			(entity, values, confirmed),
+			json,
+			environment,
+			timings,
+			output,
+		)
 	}
 }
 
@@ -7114,24 +7129,30 @@ fn sorted_space_names(library: &Library, spaces: &[nibkeep_base::SpaceId]) -> Ve
 	names
 }
 
-/// Purges values of an entity of the personal space, or with `confirmed` false, says what
-/// purging them would take away.
+/// Purges values of an entity of the personal space, or every one its field has held, or with
+/// `confirmed` false, says what purging them would take away.
 fn purge_values<E: Environment>(
 	library: &mut Library,
-	(entity, field, value): (
+	(entity, field, values): (
 		nibkeep_base::EntityId,
 		&FieldName,
-		Option<&nibkeep_model::Value>,
+		Option<&[nibkeep_model::Value]>,
 	),
 	confirmed: bool,
 	environment: &mut E,
 ) -> Result<nibkeep_node::Purge, NodeError> {
 	let space = library.default_space();
-	if confirmed {
-		let now = environment.now();
-		library.purge(space, entity, field, value, now, environment.rng())
-	} else {
-		library.purgeable(space, entity, field, value)
+	if !confirmed {
+		return match values {
+			Some(values) => library.purgeable_values(space, entity, field, values),
+			None => library.purgeable(space, entity, field, None),
+		};
+	}
+	let now = environment.now();
+	let rng = environment.rng();
+	match values {
+		Some(values) => library.purge_values(space, (entity, field), values, now, rng),
+		None => library.purge(space, entity, field, None, now, rng),
 	}
 }
 
@@ -8758,7 +8779,8 @@ fn secret_command<E: Environment>(
 				return Err(CliError::EmptyValue);
 			}
 			let value = types::value(&text, &field, &types, library, space)?;
-			let purged = purge_values(library, (id, &field, Some(&value)), *yes, environment)?;
+			let values = Some(std::slice::from_ref(&value));
+			let purged = purge_values(library, (id, &field, values), *yes, environment)?;
 			let name_of = |entity| library.name(space, entity).ok().flatten();
 			let elsewhere = space_names(library, &purged.elsewhere);
 			output::purge(&purged, (&field, &name_of), &elsewhere, *yes, json, output)
@@ -9979,7 +10001,10 @@ fn purge_or_list<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let Command::Purge {
-		entity, value, yes, ..
+		entity,
+		values,
+		yes,
+		..
 	} = &cli.command
 	else {
 		unreachable!("nib purge is the command");
@@ -9987,7 +10012,7 @@ fn purge_or_list<E: Environment>(
 	let Some(entity) = entity else {
 		return behind_command(library, cli, output);
 	};
-	let purge = (entity.as_str(), value.as_deref(), *yes);
+	let purge = (entity.as_str(), values.as_slice(), *yes);
 	purge_either(library, purge, cli.json, environment, timings, output)
 }
 

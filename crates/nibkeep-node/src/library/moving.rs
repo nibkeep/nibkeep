@@ -232,7 +232,11 @@ impl Library {
 				.map(|field| secret_there.contains(field))
 				.collect();
 			for secret in kinds {
-				self.copy_blob(from, content, (to, secret), wall_millis, rng)?;
+				match self.copy_blob(from, content, (to, secret), wall_millis, rng) {
+					// Older content that this replica held only by a key's word.
+					Err(NodeError::NotHere(_)) if !now => {}
+					copied => copied?,
+				}
 			}
 		}
 		let new: BTreeMap<EntityId, EntityId> = taken
@@ -1146,10 +1150,12 @@ impl Library {
 	}
 
 	/// Gives a blob of one space to another, with a key of the kind given, secret or
-	/// ordinary, unless that one holds it so already: the copy that the first holds with a key
-	/// of that kind, whose key is wrapped for the second once the copy was read whole, as a
-	/// replica keeps one sealed copy of each content, reusing keys only within their kind
-	/// ([technical design: spaces and moves]); or else, as where the second purged that copy, or the first
+	/// ordinary, unless that one holds it so already, as opening its copy shows: a key alone
+	/// may call anything that content, and what a move leaves behind is purged on the strength
+	/// of the copy there. What it gives is the copy that the first holds with a key of that
+	/// kind, whose key is wrapped for the second once the copy was read whole, as a replica
+	/// keeps one sealed copy of each content, reusing keys only within their kind ([technical
+	/// design: spaces and moves]); or else, as where the second purged that copy, or the first
 	/// holds none of that kind, sealed anew for the second from a copy that the first holds,
 	/// or from where it was found on this device, unless a third space holds a copy of that
 	/// kind that the second takes up.
@@ -1163,15 +1169,27 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		if !self
-			.space(to)?
-			.stored
-			.held_copies(content, secret)
-			.is_empty()
-		{
+		if self.holds_opened(to, (content, secret), wall_millis)? {
 			return Ok(());
 		}
-		let held = self.space(from)?.holds(content)?;
+		let sources = self.space(from)?.stored.held_copies(content, secret);
+		let target = self.spaces.get_mut(&to).ok_or(NodeError::NoSpace(to))?;
+		for (sealed, key) in sources {
+			let shared = target.stored.share_blob(
+				&target.keys,
+				content,
+				(sealed, &key),
+				secret,
+				wall_millis,
+				rng,
+			)?;
+			if shared {
+				return Ok(());
+			}
+		}
+		// Both kinds are opened, so that no copy with a wrong key is left to read from.
+		let ordinary = self.holds_opened(from, (content, false), wall_millis)?;
+		let held = self.holds_opened(from, (content, true), wall_millis)? || ordinary;
 		let originals = if held {
 			Vec::new()
 		} else {
@@ -1180,19 +1198,6 @@ impl Library {
 		let mut target = self.spaces.remove(&to).ok_or(NodeError::NoSpace(to))?;
 		let copied = (|| {
 			let source = self.space(from)?;
-			for (sealed, key) in source.stored.held_copies(content, secret) {
-				let shared = target.stored.share_blob(
-					&target.keys,
-					content,
-					(sealed, &key),
-					secret,
-					wall_millis,
-					rng,
-				)?;
-				if shared {
-					return Ok(());
-				}
-			}
 			// A copy of a third space, as those of the first were tried already.
 			let others = &self.spaces;
 			let elsewhere = |content: &Hash| {

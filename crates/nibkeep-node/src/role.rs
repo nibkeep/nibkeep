@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_log::Parcel;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
 use nibkeep_store::{Counts, EncryptedDatabase, RepairedBlobs};
-use nibkeep_sync::{Reason, SyncError};
+use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
 use crate::library::accounts::DiskMarks;
@@ -343,6 +344,12 @@ CREATE TABLE IF NOT EXISTS ordered (
 	change BLOB NOT NULL,
 	PRIMARY KEY (mailbox, log, change)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS held_back (
+	space BLOB NOT NULL,
+	change BLOB NOT NULL,
+	item BLOB NOT NULL,
+	PRIMARY KEY (space, change)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS offers (
 	mailbox BLOB NOT NULL,
 	log BLOB NOT NULL,
@@ -409,6 +416,11 @@ impl Library {
 	/// Returns an error if the lock's file cannot be opened or locked.
 	pub fn take_role(&self) -> Result<Option<Role>, NodeError> {
 		Role::take_at(self.directory())
+	}
+
+	/// Whether the replica has records of its sync role yet.
+	pub(crate) fn has_sync_records(&self) -> bool {
+		self.directory().join(RECORDS).exists()
 	}
 
 	/// The records of the replica's sync role, which programs read and write through an
@@ -1425,6 +1437,87 @@ impl Records {
 		transaction.commit().map_err(database)
 	}
 
+	/// Holds back purges of a space until its blobs came, as sealed as they came.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn hold_back(&self, space: SpaceId, purges: &[Parcel]) -> Result<(), NodeError> {
+		let transaction = rusqlite::Transaction::new_unchecked(
+			self.database.connection(),
+			rusqlite::TransactionBehavior::Immediate,
+		)
+		.map_err(database)?;
+		{
+			let mut insert = transaction
+				.prepare_cached(
+					"INSERT INTO held_back (space, change, item) VALUES (?1, ?2, ?3)
+					 ON CONFLICT DO NOTHING",
+				)
+				.map_err(database)?;
+			for purge in purges {
+				let item = PackItem::Change(Box::new(purge.clone()));
+				insert
+					.execute(params![
+						space.as_bytes().as_slice(),
+						purge.id().hash().to_multihash(),
+						pack_item(space, &item)
+					])
+					.map_err(database)?;
+			}
+		}
+		transaction.commit().map_err(database)
+	}
+
+	/// The purges of a space that wait for its blobs, or that no sync took in since. One that
+	/// does not read is left out: it comes again.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub(crate) fn held_back(&self, space: SpaceId) -> Result<Vec<Parcel>, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare_cached("SELECT item FROM held_back WHERE space = ?1")
+			.map_err(database)?;
+		let rows = statement
+			.query_map(params![space.as_bytes().as_slice()], |row| {
+				row.get::<_, Vec<u8>>(0)
+			})
+			.map_err(database)?;
+		let mut purges = Vec::new();
+		for item in rows {
+			if let Ok(PackItem::Change(purge)) =
+				PackReader::item_at(space, &item.map_err(database)?)
+			{
+				purges.push(*purge);
+			}
+		}
+		Ok(purges)
+	}
+
+	/// Holds these purges of a space back no more, as the replica took them in, or could not.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn hold_back_no_more(
+		&self,
+		space: SpaceId,
+		purges: &[ChangeId],
+	) -> Result<(), NodeError> {
+		for purge in purges {
+			self.database
+				.connection()
+				.execute(
+					"DELETE FROM held_back WHERE space = ?1 AND change = ?2",
+					params![space.as_bytes().as_slice(), purge.hash().to_multihash()],
+				)
+				.map_err(database)?;
+		}
+		Ok(())
+	}
+
 	/// SQLite's count of what other connections committed, which moves when a program asks.
 	fn version(&self) -> Result<i64, NodeError> {
 		self.database
@@ -1956,7 +2049,8 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 		let unreached = state.holder.unreached.clone();
 		let (finished, kept) = (finished.clone(), state.holder.kept);
 		scope.spawn(move || {
-			let pass = run_removals(closed, &network, (&found, &unreached), holding.now, rng);
+			let reach = (&found, &unreached);
+			let pass = run_removals(closed, &network, reach, (holding, ending), rng);
 			let _ = finished.send(Finished::Removed(pass, kept));
 		});
 	}
@@ -2159,18 +2253,27 @@ fn run_backups<R: CryptoRng + Send + 'static>(
 
 /// Runs a pass of removals of the copies that the replica no longer keeps, on a library of
 /// its own, with the replicas `found` on the network and those at their addresses but the
-/// `unreached` ([`remove_unkept`]).
+/// `unreached`, reading no copy any further once the holder stops or `ending` is set
+/// ([`remove_unkept`]).
 fn run_removals<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	network: &Network,
 	reach: (&BTreeSet<[u8; 32]>, &BTreeSet<[u8; 32]>),
-	now: &(dyn Fn() -> u64 + Sync),
+	(holding, ending): (&Holding<'_>, &AtomicBool),
 	rng: &(dyn Fn() -> R + Sync),
 ) -> Result<RemovalPass, NodeError> {
 	catch_unwind(AssertUnwindSafe(|| {
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
 		let records = library.sync_records(rng())?;
-		remove_unkept(&mut library, network, &records, reach, now, &mut rng())
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		remove_unkept(
+			&mut library,
+			network,
+			&records,
+			reach,
+			(holding.now, &stop),
+			&mut rng(),
+		)
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
 }

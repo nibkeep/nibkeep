@@ -250,7 +250,7 @@ impl Holder for Infected<'_> {
 		Ok(false)
 	}
 
-	fn finish_space(&mut self, _: SpaceId) -> Result<(), NodeError> {
+	fn finish_space(&mut self, _: SpaceId, _: bool) -> Result<(), NodeError> {
 		Ok(())
 	}
 }

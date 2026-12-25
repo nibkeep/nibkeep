@@ -269,7 +269,7 @@ CREATE TABLE change_keys (
 CREATE TABLE recipes (
     n INTEGER PRIMARY KEY,         -- a change
     sealed BLOB NOT NULL           -- its sealed recipe: the envelope's nonce, then its ciphertext; empty if
-                                   -- it named a purged content and was deleted for that
+                                   -- a purge that counts left it of no use, so that none is taken
 );
 
 CREATE TABLE packs (                       -- packs that the replica read back, or does not keep
@@ -376,15 +376,13 @@ CREATE TABLE kept (
 ) WITHOUT ROWID;
 CREATE INDEX kept_by_purge ON kept (purge);
 
-CREATE TABLE unfinished (
-    n INTEGER PRIMARY KEY          -- a purge that waits for another source of what it leaves ([Files and folders](files.md#7-purging-versions))
-);
-
 CREATE TABLE waits (
     since INTEGER PRIMARY KEY,     -- from when: milliseconds since 1970 (UTC)
     wait INTEGER NOT NULL          -- how long the device waits before purging from then on: milliseconds
 );
 ```
+
+A purge leaves a recipe of no use as [Files and folders](files.md#7-purging-versions) says.
 
 When a file was last opened decides, with the device's size, which files an everyday device keeps ([Storage policies](policies.md#6-what-a-replica-keeps)); it is never synced.
 
@@ -402,7 +400,7 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **Purging.** When a change that purges changes, statements or blobs is accepted, the sealed payloads, recipes and wrapped keys it destroys are deleted in the same transaction, and the write-ahead log is then checkpointed and truncated, so no copy remains in the files. If another program reading the database holds this up, the replica retries at each later save, and tells whether copies may remain.
 
-**Kept apart.** On a device that waits before purging ([technical design](../Technical-design.md#911-copies-that-wait)), what a purge destroys is moved into `kept` instead, in the transaction that would delete it, by the first purge that destroys it: a change as `[change, sealed payload or null, wrapped keys, sealed recipe or null]`, a secret statement or sealed blob as the array of its wrapped keys. It is read only to give it back or to destroy it. Given back, after a change that restores it came to count, it is taken in as if from another replica, and its row deleted. Destroyed, once the wait from `received` is over, its row is deleted and the write-ahead log checkpointed and truncated, as after a purge. A purge that must first find another source for versions it leaves moves what it destroys into `kept` too, on any device, with a row of `unfinished`, until that is done ([Files and folders](files.md#7-purging-versions)). Meanwhile the replica reads those versions from `kept`, and nothing else. The `waits` table, in the personal space's log file, holds the device's waits, outside the history, each from when the replica saw it: the wait in force at a time is that of the latest row at or before it, and none before the first.
+**Kept apart.** On a device that waits before purging ([technical design](../Technical-design.md#911-copies-that-wait)), what a purge destroys is moved into `kept` instead, in the transaction that would delete it, by the first purge that destroys it: a change as `[change, sealed payload or null, wrapped keys, sealed recipe or null]`, a secret statement or sealed blob as the array of its wrapped keys. It is read only to give it back or to destroy it. Given back, after a change that restores it came to count, it is taken in as if from another replica, and its row deleted. Destroyed, once the wait from `received` is over, its row is deleted and the write-ahead log checkpointed and truncated, as after a purge. The `waits` table, in the personal space's log file, holds the device's waits, outside the history, each from when the replica saw it: the wait in force at a time is that of the latest row at or before it, and none before the first.
 
 **Tags.** Each change is stored with a tag, the first 16 bytes of `BLAKE3-keyed-hash(key, change)` of its canonical encoding, under the key derived from the replica's storage key ([Keys](keys.md#2-contents)) with the context `nibkeep 2026-10 stored changes`. As the storage key never leaves the replica, the tag shows that the replica stored the change itself, after checking it.
 
@@ -476,7 +474,7 @@ A received blob, whose key came before it, gets no row of `unnamed`. So a blob w
 **Damage** ([technical design](../Technical-design.md#97-checking-and-repair)). If a check reads a blob in full and finds other bytes than its sealed hash twice, it moves it under `blobs.lock` to `damaged/<algorithm>/<digest>`, replacing any file there, and records when in the `damaged_blobs` of each space that keeps a key for the blob. The replica then no longer holds the blob, and a sync brings it again as any blob it lacks; one that comes is put in place only once its bytes have its sealed hash, and the damaged copy is then deleted.
 
 - As each round of checks begins, a copy aside that reads intact after all goes back in place, under the same lock, unless the replica holds the blob again. One that no space recorded, as after a crash between moving and recording it, is recorded at the next check.
-- `nib verify`, which opens each blob with its key, moves a copy aside only if its bytes differ from its sealed hash: intact bytes that do not open to the content mean a wrong key.
+- `nib verify`, which opens each blob with its key, moves a copy aside only if its bytes differ from its sealed hash: intact bytes that do not open to the content mean a wrong key, which it drops, keeping the file ([Log](log.md#6-blob-keys)).
 - Checks of plain copies on the device, originals kept where found and checkouts' copies, are in their space's `place_checks`. A copy is read in full only while its size and modification time are as recorded, before and after the read; one that then does not hold its content is damaged, and never written over.
 
 - If SQLite finds `blobs.sqlite` damaged, the program that met the damage closes it and makes the empty file `blobs.damaged`. What still reads there is read until the repair.
@@ -489,7 +487,7 @@ A received blob, whose key came before it, gets no row of `unnamed`. So a blob w
 
 The blobs it could not keep are ones that the replica lacks, which a sync brings again. So the program that repaired asks the holder of the sync role for a sync with every replica it finds ([Sync](sync.md#5-the-sync-role)), as it does after the repair of a log file (section 2).
 
-**Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, unless another space of the replica keeps a key for it ([Storage policies](policies.md#7-removing-copies)).
+**Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, once it has opened both, unless another space of the replica keeps a key for the larger ([Storage policies](policies.md#7-removing-copies)).
 
 **Purging.** When a change that purges blobs is accepted, their wrapped keys and their rows in the space's `verified_blobs` and `damaged_blobs` are deleted in the transaction that saves it. Right after, under `blobs.lock`, the blobs and their damaged copies in `damaged/` are deleted, unless another space's log file, read then, holds a wrapped key for them or cannot be read; then the blob stays, readable through that space. `blobs.sqlite` overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is. On a device that waits, or for a purge that is unfinished (section 2), the blob is moved to a file `kept/<algorithm>/<digest>` instead, and its damaged copy deleted. Given back, it goes back in place; destroyed, it is deleted, unless another space's `kept` table holds its keys or cannot be read. Destroying also deletes the files in `kept/` that no space's `kept` table holds keys for. Opening a space deletes, the same way, the blobs it purged that a crash left behind.
 

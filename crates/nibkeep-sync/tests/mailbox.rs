@@ -524,8 +524,8 @@ impl Holder for Device {
 			.receive_blob_from(space, sealed, sizes, bytes)
 	}
 
-	fn finish_space(&mut self, space: SpaceId) -> Result<(), Infallible> {
-		self.of_mut(space).finish_space(space)
+	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), Infallible> {
+		self.of_mut(space).finish_space(space, blobs_follow)
 	}
 
 	fn pause(&mut self) -> Result<(), Infallible> {

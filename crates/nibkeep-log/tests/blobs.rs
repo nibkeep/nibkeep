@@ -5,13 +5,14 @@ use crate::common;
 
 use nibkeep_model::storage::Infallibly;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::Device;
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey};
+use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_testkit::{TestRng, millis_at};
 
 fn start() -> u64 {
@@ -759,6 +760,67 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 }
 
 #[test]
+fn claimed_blobs_are_those_that_any_key_calls_the_content() {
+	let Space {
+		mut rng,
+		keys,
+		mut phone,
+		mut laptop,
+		mut newcomer,
+		..
+	} = space("claimed blobs");
+	let photo = add_blob(&mut phone, &keys, &mut rng, b"a photo");
+	let document = add_blob(&mut phone, &keys, &mut rng, b"a document");
+	let other = add_blob(&mut phone, &keys, &mut rng, b"another");
+	// An infected device calls the document the photo.
+	newcomer
+		.log
+		.add_blob_key(photo.content, document.sealed, rng.key(), &keys, &mut rng)
+		.expect("adds the key");
+	// Whichever key came first, and so is the one opened, the document is claimed to be both.
+	receive_blob_keys(&mut phone, &newcomer, &keys);
+	receive_blob_keys(&mut laptop, &newcomer, &keys);
+	let own = phone.log.wrapped_blob_keys_of(&document.sealed).to_vec();
+	for wrapped in own {
+		laptop
+			.log
+			.receive_blob_key(document.sealed, wrapped, &keys)
+			.expect("takes the key");
+	}
+	let of_photo = |device: &Device| device.log.claimed_blobs(&[photo.content], false, &keys);
+	assert_eq!(
+		of_photo(&phone),
+		BTreeMap::from([(photo.sealed, false), (document.sealed, true)])
+	);
+	assert_eq!(of_photo(&laptop), BTreeMap::from([(document.sealed, true)]));
+	assert_eq!(
+		laptop.log.claimed_blobs(&[document.content], false, &keys),
+		BTreeMap::from([(document.sealed, true)])
+	);
+	assert_eq!(
+		phone.log.claimed_blobs(&[other.content], false, &keys),
+		BTreeMap::from([(other.sealed, false)])
+	);
+
+	// Only keys of the kind asked for count, and a secret one that waits for the secrets may
+	// say anything.
+	nibkeep_testkit::assert_empty!(phone.log.claimed_blobs(&[photo.content], true, &keys));
+	let secrets = with_secrets(&keys, &rng.key());
+	add_secret_blob(
+		&mut newcomer,
+		&secrets,
+		&mut rng,
+		b"a scan",
+		Some(other.sealed),
+	);
+	receive_blob_keys(&mut phone, &newcomer, &keys);
+	assert_eq!(
+		phone.log.claimed_blobs(&[other.content], false, &keys),
+		BTreeMap::from([(other.sealed, true)])
+	);
+}
+
+#[test]
 fn a_secret_blob_key_that_opens_drops_the_ordinary_keys_forged_for_its_blob() {
 	let Space {
 		mut rng,
@@ -929,4 +991,131 @@ fn a_key_of_new_text_names_its_version_and_is_never_taken_for_a_contents() {
 		.expect("purges the content");
 	assert_eq!(opened(&laptop, &text), []);
 	assert_eq!(laptop.log.text_keys(&text).count(), 1, "the text stays");
+}
+
+/// The wrapped key that an infected device makes of a sealed blob, whose key it can open as
+/// any device of the space can: as `of` says, of a content, or of new text made for a version.
+fn made_by_infected(
+	(id, keys): (SpaceId, &SpaceKeys),
+	(content, version): (Hash, Option<Hash>),
+	(sealed, key): (Hash, &Key),
+	rng: &mut TestRng,
+) -> WrappedBlobKey {
+	let mut infected = Device::new(rng, id);
+	match version {
+		Some(version) => {
+			(infected.log).add_text_key((content, version), sealed, key.clone(), keys, rng)
+		}
+		None => (infected.log).add_blob_key(content, sealed, key.clone(), keys, rng),
+	}
+	.expect("wraps the key");
+	infected.log.wrapped_blob_keys_of(&sealed)[0].clone()
+}
+
+#[test]
+fn a_purge_leaves_a_document_that_a_key_calls_new_text_of_what_it_purges() {
+	// Whichever of the document's two keys came first, both give its true content and key, so
+	// that reading the blob shows nothing wrong.
+	for forged_first in [true, false] {
+		let Space {
+			mut rng,
+			id,
+			keys,
+			mut phone,
+			mut laptop,
+			..
+		} = space(&format!("a document called text {forged_first}"));
+		let note = add_blob(&mut phone, &keys, &mut rng, b"a note with a password");
+		let will = add_blob(&mut laptop, &keys, &mut rng, b"a will");
+		let states = |content: Hash, rng: &mut TestRng| {
+			let content = Value::content_of(content, 10);
+			let file = FieldName::from_static("std.content");
+			Statement::new(rng.statement_id(), rng.entity_id(), file, content)
+		};
+		let (noted, willed) = (
+			states(note.content, &mut rng),
+			states(will.content, &mut rng),
+		);
+		for statement in [&noted, &willed] {
+			let operations = vec![Operation::assert(statement.clone())];
+			phone
+				.log
+				.commit(&phone.key, &keys, operations, start(), &mut rng)
+				.expect("commits");
+		}
+		let forged = made_by_infected(
+			(id, &keys),
+			(will.content, Some(note.content)),
+			(will.sealed, &will.key),
+			&mut rng,
+		);
+		let own = laptop.log.wrapped_blob_keys_of(&will.sealed)[0].clone();
+		let mut both = [forged, own];
+		if !forged_first {
+			both.reverse();
+		}
+		for wrapped in both {
+			phone
+				.log
+				.receive_blob_key(will.sealed, wrapped, &keys)
+				.expect("takes the key");
+		}
+		let read = opened(&phone, &will.content);
+		assert_eq!(read, [(will.sealed, *will.key.expose_bytes())], "it reads");
+		let purge = phone
+			.log
+			.purge_with_blobs(
+				&phone.key,
+				&keys,
+				[noted.id],
+				(&[note.content], false),
+				start(),
+				&mut rng,
+			)
+			.expect("purges the note");
+		assert_eq!(purge.change.purges().blobs, [note.sealed].into());
+		assert_eq!(opened(&phone, &will.content), read);
+	}
+}
+
+#[test]
+fn a_purge_takes_new_text_that_a_key_calls_a_content() {
+	for forged_first in [true, false] {
+		let Space {
+			mut rng,
+			id,
+			keys,
+			mut phone,
+			mut laptop,
+			..
+		} = space(&format!("text called a content {forged_first}"));
+		let note = add_blob(&mut phone, &keys, &mut rng, b"a note with a password");
+		let (text, sealed, key) = (
+			Hash::of(b"a password"),
+			Hash::of(b"the sealed text"),
+			rng.key(),
+		);
+		laptop
+			.log
+			.add_text_key((text, note.content), sealed, key.clone(), &keys, &mut rng)
+			.expect("adds the key");
+		let forged = made_by_infected((id, &keys), (text, None), (sealed, &key), &mut rng);
+		let own = laptop.log.wrapped_blob_keys_of(&sealed)[0].clone();
+		let mut both = [forged, own];
+		if !forged_first {
+			both.reverse();
+		}
+		for wrapped in both {
+			phone
+				.log
+				.receive_blob_key(sealed, wrapped, &keys)
+				.expect("takes the key");
+		}
+		let purge = phone
+			.log
+			.purge_blob(&phone.key, &keys, &note.content, start(), &mut rng)
+			.expect("purges the note");
+		assert_eq!(purge.change.purges().blobs, [note.sealed, sealed].into());
+		assert_eq!(phone.log.wrapped_blob_keys_of(&sealed), []);
+	}
 }

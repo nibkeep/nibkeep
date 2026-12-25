@@ -1587,7 +1587,8 @@ pub struct RemovalPass {
 /// network and those that state addresses, syncs with each that is to prove its copies, one
 /// after the other, on the network or at its addresses, putting the challenges to it, and
 /// removes the copies whose proofs came in time ([`Library::remove_proven`]), marked in
-/// `records` while they go; then purges the thumbnails that it made twice
+/// `records` while they go, and of two copies of one content that it holds the larger, which it
+/// reads until `stop` says to stop; then purges the thumbnails that it made twice
 /// ([`Library::purge_thumbnails_made_twice`]). A replica not found whose endpoint is among
 /// those `unreached` at their addresses at the last try is not connected to, and proves
 /// nothing in this pass. First, it destroys what purges destroyed whose wait has ended
@@ -1605,7 +1606,7 @@ pub fn remove_unkept(
 	network: &Network,
 	records: &Records,
 	(found, unreached): (&BTreeSet<[u8; 32]>, &BTreeSet<[u8; 32]>),
-	now: &dyn Fn() -> u64,
+	(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
 	rng: &mut impl CryptoRng,
 ) -> Result<RemovalPass, NodeError> {
 	// What purges destroyed goes for good once the wait for it ends, network or not.
@@ -1633,7 +1634,7 @@ pub fn remove_unkept(
 			Some(&mut removals),
 		));
 	}
-	let mut removed = library.remove_proven(&removals, records, now(), rng)?;
+	let mut removed = library.remove_proven(&removals, records, (now(), stop), rng)?;
 	// A purge that fails waits for the next pass, and what the pass did stands.
 	let thumbnails = library
 		.purge_thumbnails_made_twice(now(), rng)

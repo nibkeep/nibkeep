@@ -15,10 +15,10 @@ use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob
 use nibkeep_log::{ChangeId, LogError, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
-use nibkeep_std::{CONTENT, PACK};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
 use super::StoredLog;
+use super::packs::reads_whole;
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::small::SmallBlob;
@@ -363,109 +363,6 @@ impl StoredLog {
 		Ok(sealed)
 	}
 
-	/// The contents of versions that a purge would leave without a source, of those that stay:
-	/// the purge of these statements and, of the ordinary kind, of the contents `contents`.
-	/// Such a version is read by a recipe that goes with its change, as the change states
-	/// something that is purged, or by one that names a purged content, or new text made for
-	/// one; or it is read from a pack that is purged. Each is to be sealed whole before the
-	/// purge.
-	///
-	/// # Errors
-	///
-	/// Returns the errors of [`Log::changes_to_purge`], or an error if the files cannot be
-	/// read.
-	///
-	/// [`Log::changes_to_purge`]: nibkeep_log::Log::changes_to_purge
-	pub fn left_without_source(
-		&self,
-		statements: &[StatementId],
-		contents: &BTreeSet<Hash>,
-		keys: &SpaceKeys,
-	) -> Result<BTreeSet<Hash>, StoreError> {
-		let log = self.log();
-		let going: BTreeSet<StatementId> = statements.iter().copied().collect();
-		let purged: BTreeSet<Hash> = (log.changes_to_purge(going.iter().copied(), keys)?)
-			.into_iter()
-			.map(|change| *change.hash())
-			.collect();
-		let mut staying = BTreeSet::new();
-		// The versions stated beside something that is purged.
-		for change in &purged {
-			if self.recipe_with(*change, keys)?.is_none() {
-				continue;
-			}
-			let payload = log.payload(ChangeId::from_hash(*change), keys)?;
-			for operation in payload.into_iter().flat_map(|payload| payload.operations) {
-				if let Operation::Assert { statement, .. } = operation
-					&& !going.contains(&statement.id)
-				{
-					staying.extend(statement.value.as_content());
-				}
-			}
-		}
-		// The other versions of the files that a purged version is of, or a purged pack.
-		let storage = self.postings();
-		let mut files = BTreeSet::new();
-		for id in &going {
-			if let Some(stated) = storage.get(*id)?
-				&& (stated.statement.value.as_content()).is_some_and(|of| contents.contains(&of))
-			{
-				let statement = stated.statement.into_owned();
-				// A pack holds what the file states in another field.
-				let field = if statement.field == PACK {
-					CONTENT
-				} else {
-					statement.field
-				};
-				files.insert((statement.entity, field));
-			}
-		}
-		for (entity, field) in &files {
-			for id in storage.of_field(*entity, field)? {
-				if !going.contains(&id)
-					&& let Some(stated) = storage.get(id)?
-				{
-					staying.extend(stated.statement.value.as_content());
-				}
-			}
-		}
-		// The blob of one that a purged pack holds is gone from other replicas, or goes, so one
-		// that this replica holds none of may be gone from all.
-		let mut packed = BTreeSet::new();
-		for (entity, _) in &files {
-			packed.extend(self.versions_packed_in(*entity, contents)?);
-		}
-		let has_blob = |content: &Hash| {
-			self.has_ordinary_key(content)
-				&& (!packed.contains(content) || self.held_as(content, false))
-		};
-		let keeps_blob = |content: &Hash| {
-			let mut texts = log.text_keys(content);
-			(!contents.contains(content) && has_blob(content))
-				|| texts.any(|(sealed, _)| {
-					(log.version_of_text(sealed))
-						.is_some_and(|version| !contents.contains(&version))
-				})
-		};
-		let mut without = BTreeSet::new();
-		for content in staying {
-			if contents.contains(&content) || has_blob(&content) {
-				continue;
-			}
-			let recipes = self.stated_recipes(&content, None, keys)?;
-			let packs = self.packs_with(&content)?;
-			let keeps = recipes.iter().any(|(change, recipe)| {
-				!purged.contains(change) && recipe.contents().iter().all(keeps_blob)
-			}) || packs.iter().any(|pack| !contents.contains(pack));
-			// One that no recipe and no pack gives has no source to lose.
-			let had_one = !recipes.is_empty() || !packs.is_empty();
-			if had_one && !keeps {
-				without.insert(content);
-			}
-		}
-		Ok(without)
-	}
-
 	/// Whether the replica has an ordinary blob key for a content, whether or not it holds the
 	/// sealed blob.
 	fn has_ordinary_key(&self, content: &Hash) -> bool {
@@ -520,7 +417,7 @@ impl StoredLog {
 	/// The recipes that the changes that state a content have, or those of them about the
 	/// entity `of`, each with its change: only those that give the length that the change
 	/// states, and name contents of the same file's versions alone.
-	fn stated_recipes(
+	pub(super) fn stated_recipes(
 		&self,
 		content: &Hash,
 		of: Option<EntityId>,
@@ -719,13 +616,19 @@ impl StoredLog {
 		let Ok(Some(found)) = compare(&mut *content, bases, most_new) else {
 			return Ok(None);
 		};
-		if self.held_as(&found.content, false) {
+		if self.holds_opened(keys, &found.content, false)? {
 			self.relied.insert(found.content);
 			return Ok(Some((found.content, found.length)));
 		}
 		for (change, recipe) in self.stated_recipes(&found.content, Some(before.entity), keys)? {
-			// One that a pack stands for is gone elsewhere, or goes: a new one is made.
-			if self.can_follow(&recipe) && !self.is_packed(before.entity, change)? {
+			// One that a pack stands for is gone elsewhere, or goes: a new one is made. So is one
+			// that names what only a key's word calls a content of the file.
+			let of = (found.content, found.length);
+			if self.can_follow(&recipe)
+				&& !self.is_packed(before.entity, change)?
+				&& (self.put_together(recipe, of, None)?)
+					.is_some_and(|reader| reads_whole(reader, &|| false) == Some(true))
+			{
 				self.relied.insert(found.content);
 				return Ok(Some((found.content, found.length)));
 			}
