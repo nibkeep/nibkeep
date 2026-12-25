@@ -1320,7 +1320,7 @@ fn held<R: CryptoRng + Send + 'static>(
 					let found: BTreeSet<[u8; 32]> = state.holder.present.keys().copied().collect();
 					let (finished, kept) = (finished.clone(), state.holder.kept);
 					scope.spawn(move || {
-						let pass = run_removals(closed, &network, &found, holding.now, rng);
+						let pass = run_removals(closed, &network, &found, (holding, ending), rng);
 						let _ = finished.send(Finished::Removed(pass, kept));
 					});
 				}
@@ -1472,18 +1472,27 @@ fn run_backups<R: CryptoRng + Send + 'static>(
 }
 
 /// Runs a pass of removals of the copies that the replica no longer keeps, on a library of
-/// its own, with the replicas `found` on the network ([`remove_unkept`]).
+/// its own, with the replicas `found` on the network, reading no copy any further once the
+/// holder stops or `ending` is set ([`remove_unkept`]).
 fn run_removals<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	network: &Network,
 	found: &BTreeSet<[u8; 32]>,
-	now: &(dyn Fn() -> u64 + Sync),
+	(holding, ending): (&Holding<'_>, &AtomicBool),
 	rng: &(dyn Fn() -> R + Sync),
 ) -> Result<RemovalPass, NodeError> {
 	catch_unwind(AssertUnwindSafe(|| {
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
 		let records = library.sync_records(rng())?;
-		remove_unkept(&mut library, network, &records, found, now, &mut rng())
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		remove_unkept(
+			&mut library,
+			network,
+			&records,
+			found,
+			(holding.now, &stop),
+			&mut rng(),
+		)
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
 }

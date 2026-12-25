@@ -21,6 +21,7 @@ mod entities;
 mod export;
 mod files;
 mod folders;
+mod forged_blob_keys;
 mod groups;
 mod history;
 mod homes;

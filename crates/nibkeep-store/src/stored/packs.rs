@@ -569,7 +569,7 @@ impl Seek for Opened<'_> {
 }
 
 /// Whether a reader gives all that it is to, unless it is to stop.
-fn reads_whole(mut reader: impl Read, stop: &dyn Fn() -> bool) -> Option<bool> {
+pub(super) fn reads_whole(mut reader: impl Read, stop: &dyn Fn() -> bool) -> Option<bool> {
 	let mut buffer = vec![0; READ_LEN];
 	loop {
 		if stop() {
@@ -1098,35 +1098,10 @@ impl StoredLog {
 		})
 	}
 
-	/// Whether the replica's copy of a sealed blob holds the content that its key says, as
-	/// reading it whole tells: only a claim until then. `None` if it was stopped.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the copy cannot be opened.
-	pub fn holds_what_it_says(
-		&self,
-		sealed: &Hash,
-		stop: &dyn Fn() -> bool,
-	) -> Result<Option<bool>, StoreError> {
-		let Some(content) = self.log.content_of_sealed(sealed) else {
-			return Ok(Some(false));
-		};
-		let copies = (self
-			.log
-			.blob_keys(&content)
-			.chain(self.log.text_keys(&content)))
-		.filter(|(copy, _)| *copy == sealed && self.blobs.has(copy));
-		Ok(match self.open_copy(&content, copies)? {
-			Some((reader, _)) => reads_whole(reader, stop),
-			None => Some(false),
-		})
-	}
-
 	/// Deletes the replica's copies of these sealed blobs, but those that something needs by
 	/// now, or that another space of the replica keeps a key for: as the replica reads what
 	/// they held from packs. The caller found each to hold what its key says
-	/// ([`StoredLog::holds_what_it_says`]). Returns those that went.
+	/// ([`StoredLog::check_opened_blob`]). Returns those that went.
 	///
 	/// # Errors
 	///

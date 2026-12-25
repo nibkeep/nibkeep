@@ -61,6 +61,7 @@ pub(crate) mod members;
 pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
+pub(crate) mod opening;
 pub(crate) mod packs;
 pub(crate) mod places;
 pub(crate) mod planner;

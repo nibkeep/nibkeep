@@ -35,6 +35,6 @@ pub use index::{Found, holds_words};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{
-	Before, BlobInventory, ContentReader, Counts, Loose, Made, Packed, Packs, Repaired,
-	SealedCheck, Spare, StoredLog, Ticks, log_path,
+	Before, BlobInventory, ContentReader, Counts, Loose, Made, OpenedCheck, Packed, Packs,
+	Repaired, SealedCheck, Spare, StoredLog, Ticks, log_path,
 };

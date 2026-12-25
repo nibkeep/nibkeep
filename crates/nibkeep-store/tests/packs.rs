@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
 use nibkeep_model::{Operation, Qualifiers, Statement, Value};
 use nibkeep_std::{HOLDS, PACK};
-use nibkeep_store::{Made, Packed, Spare, StoreError, StoredLog};
+use nibkeep_store::{Made, OpenedCheck, Packed, Spare, StoreError, StoredLog};
 use nibkeep_testkit::noise;
 use nibkeep_versions::Packing;
 use proptest::prelude::*;
@@ -45,8 +45,8 @@ impl Device {
 		assert_eq!(recipes, spare.recipes.len());
 		let sealed: Vec<Hash> = spare.blobs.into_keys().collect();
 		for sealed in &sealed {
-			let holds = stored.holds_what_it_says(sealed, ON).expect("reads");
-			assert_eq!(holds, Some(true));
+			let holds = stored.check_opened_blob(sealed, &self.keys, ON);
+			assert!(matches!(holds.expect("reads"), OpenedCheck::Holds(_)));
 		}
 		let gone = stored.remove_spare_blobs(&self.keys, &sealed);
 		assert_eq!(gone.expect("removes"), sealed);

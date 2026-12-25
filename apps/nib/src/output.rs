@@ -2220,7 +2220,9 @@ fn problem(problem: &Problem) -> String {
 			"the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact"
 		),
 		Problem::WrongBlobKey(content) => {
-			format!("the copy of blob {content} is intact, but its key does not open it")
+			format!(
+				"the copy of blob {content} is intact, but its key does not open it: the key is dropped, and the next sync brings the right one, or another copy, from a device that has it"
+			)
 		}
 		Problem::UnreadableBlob(content, error) => {
 			format!("the copy of blob {content} cannot be read: {error}")

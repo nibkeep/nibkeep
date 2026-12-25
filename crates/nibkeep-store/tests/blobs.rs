@@ -12,7 +12,7 @@ use nibkeep_base::cbor;
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::{BLOB_CHUNK_LEN, SigningKey};
 use nibkeep_log::{Log, LogError, SpaceKeys, WrappedBlobKey};
-use nibkeep_store::{SealedCheck, StoreError, StoredLog, blob_directory, log_path};
+use nibkeep_store::{OpenedCheck, SealedCheck, StoreError, StoredLog, blob_directory, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Clock;
 
@@ -807,6 +807,195 @@ fn a_copy_moved_aside_after_a_bad_read_goes_back_once_it_reads_intact() {
 	assert!(stored.holds_sealed(&sealed));
 	assert!(!stored.is_blob_aside(&sealed));
 	assert!(stored.holds_blob(&hash));
+}
+
+/// A wrapped key, as an infected replica makes one, that says that `key` opens the sealed
+/// blob `sealed` of the device's space to `content`.
+fn forged_key(
+	device: &Device,
+	(sealed, content): (Hash, Hash),
+	key: nibkeep_crypto::Key,
+	rng: &mut TestRng,
+) -> WrappedBlobKey {
+	let mut infected = Log::new(device.space, Clock::new(DRIFT));
+	infected
+		.add_blob_key(content, sealed, key, &device.keys, rng)
+		.expect("adds the key");
+	infected.wrapped_blob_keys_of(&sealed)[0].clone()
+}
+
+#[test]
+fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
+	let phone = Device::new("a wrong blob key");
+	let mut laptop = phone.another("a wrong blob key on the laptop");
+	let mut on_laptop = laptop.open();
+	let hash = laptop.import(&mut on_laptop, &content(BLOB_CHUNK_LEN + 10));
+	let (sealed, own) = {
+		let (sealed, own) = on_laptop.log().wrapped_blob_keys().next().expect("a key");
+		(*sealed, own.clone())
+	};
+	let bytes = fs::read(laptop.blobs().join(&laptop.blob_files()[0])).expect("reads");
+	let go_on = || false;
+	// Its own key opens it to what it claims, unless the check is told to stop.
+	assert_eq!(
+		on_laptop
+			.check_opened_blob(&sealed, &laptop.keys, &go_on)
+			.expect("reads"),
+		OpenedCheck::Holds(hash)
+	);
+	assert_eq!(
+		on_laptop
+			.check_opened_blob(&sealed, &laptop.keys, &|| true)
+			.expect("reads"),
+		OpenedCheck::Unread
+	);
+
+	// The phone gets the blob with a key that an infected replica made, which calls it
+	// something else.
+	let claimed = Hash::of(b"somebody's photo");
+	let mut rng = TestRng::new("wrong blob keys");
+	let key = rng.key();
+	let forged = forged_key(&phone, (sealed, claimed), key, &mut rng);
+	let mut on_phone = phone.open();
+	on_phone
+		.receive_blob_key(sealed, forged.clone(), &phone.keys)
+		.expect("keeps the key");
+	on_phone
+		.receive_sealed_blob(&phone.keys, sealed, bytes.len() as u64, bytes.as_slice())
+		.expect("keeps the blob");
+	assert!(on_phone.holds_blob(&claimed), "by the key's word");
+	assert_eq!(
+		on_phone
+			.check_opened_blob(&sealed, &phone.keys, &go_on)
+			.expect("reads"),
+		OpenedCheck::WrongKey(vec![forged.clone()])
+	);
+	// It holds nothing by that key any more, also once opened again, but keeps the file, as
+	// the blob is a good one, which its own key opens once it comes.
+	drop(on_phone);
+	let mut on_phone = phone.open();
+	assert!(!on_phone.holds_blob(&claimed));
+	assert_eq!(on_phone.log().wrapped_blob_keys_of(&sealed), []);
+	assert_eq!(on_phone.sealed_blobs().expect("lists"), []);
+	assert_eq!(phone.blob_files().len(), 1);
+	on_phone
+		.receive_blob_key(sealed, own.clone(), &phone.keys)
+		.expect("keeps the key");
+	assert_eq!(read(&on_phone, &hash), content(BLOB_CHUNK_LEN + 10));
+
+	// With both keys, the forged one first, dropping it opens the blob's own.
+	let mut tablet = phone.another("a wrong blob key on the tablet");
+	let mut on_tablet = tablet.open();
+	for wrapped in [&forged, &own] {
+		on_tablet
+			.receive_blob_key(sealed, wrapped.clone(), &tablet.keys)
+			.expect("keeps the key");
+	}
+	on_tablet
+		.receive_sealed_blob(&tablet.keys, sealed, bytes.len() as u64, bytes.as_slice())
+		.expect("keeps the blob");
+	assert!(!on_tablet.holds_blob(&hash));
+	assert_eq!(
+		on_tablet
+			.check_opened_blob(&sealed, &tablet.keys, &go_on)
+			.expect("reads"),
+		OpenedCheck::WrongKey(vec![forged])
+	);
+	assert!(!on_tablet.holds_blob(&claimed));
+	assert_eq!(read(&on_tablet, &hash), content(BLOB_CHUNK_LEN + 10));
+	assert_eq!(on_tablet.log().wrapped_blob_keys_of(&sealed), [own]);
+
+	// Bytes that differ from the sealed hash say nothing of the key.
+	let file = tablet.blobs().join(&tablet.blob_files()[0]);
+	let mut damaged = bytes;
+	damaged[BLOB_CHUNK_LEN / 2] ^= 1;
+	fs::write(&file, damaged).expect("damages");
+	assert_eq!(
+		on_tablet
+			.check_opened_blob(&sealed, &tablet.keys, &go_on)
+			.expect("reads"),
+		OpenedCheck::Damaged
+	);
+	assert_eq!(on_tablet.log().wrapped_blob_keys_of(&sealed).len(), 1);
+	tablet.import(&mut on_tablet, b"another");
+}
+
+/// Has the space of `device` hold garbage with a forged key that calls it `claimed`.
+fn plant_garbage(device: &Device, stored: &mut StoredLog, claimed: Hash, rng: &mut TestRng) {
+	let (key, mut garbage) = (rng.key(), Vec::new());
+	let sealed = nibkeep_crypto::seal_blob(&key, &b"garbage"[..], &mut garbage, rng)
+		.expect("seals")
+		.sealed;
+	let forged = forged_key(device, (sealed, claimed), key, rng);
+	stored
+		.receive_blob_key(sealed, forged, &device.keys)
+		.expect("keeps the key");
+	stored
+		.receive_sealed_blob(
+			&device.keys,
+			sealed,
+			garbage.len() as u64,
+			garbage.as_slice(),
+		)
+		.expect("keeps the blob");
+	assert!(stored.holds_blob(&claimed), "by the key's word");
+}
+
+#[test]
+fn content_is_sealed_though_a_key_calls_garbage_that_content() {
+	let mut personal = Device::new("garbage called a photo");
+	let mut family = personal.other_space("garbage called a photo, the family's");
+	let mut in_personal = personal.open();
+	let mut in_family = family.open();
+	let photo = content(BLOB_CHUNK_LEN + 10);
+	let hash = Hash::of(&photo);
+	let mut rng = TestRng::new("garbage called a photo, the keys");
+	plant_garbage(&personal, &mut in_personal, hash, &mut rng);
+	assert_eq!(personal.import(&mut in_personal, &photo), hash);
+	assert_eq!(read(&in_personal, &hash), photo);
+	assert_eq!(in_personal.held_copies(&hash, false).len(), 1);
+
+	// Another space takes up the good copy, whatever it holds itself by a key's word.
+	plant_garbage(&family, &mut in_family, hash, &mut rng);
+	let (sealed, key) = in_personal.held_copies(&hash, false).remove(0);
+	assert!(
+		in_family
+			.share_blob(
+				&family.keys,
+				&hash,
+				(sealed, &key),
+				false,
+				start(),
+				&mut family.rng
+			)
+			.expect("shares")
+	);
+	assert_eq!(read(&in_family, &hash), photo);
+
+	// But not under a key that calls the good copy something else, which was opened before.
+	let mut friends = personal.other_space("garbage called a photo, the friends'");
+	let mut in_friends = friends.open();
+	let forged = forged_key(&friends, (sealed, Hash::of(b"not it")), rng.key(), &mut rng);
+	in_friends
+		.receive_blob_key(sealed, forged, &friends.keys)
+		.expect("keeps the key");
+	assert!(
+		!in_friends
+			.share_blob(
+				&friends.keys,
+				&hash,
+				(sealed, &key),
+				false,
+				start(),
+				&mut friends.rng
+			)
+			.expect("does not share")
+	);
+	assert_eq!(
+		friends.import_sharing(&mut in_friends, &in_personal, &photo),
+		hash
+	);
+	assert_eq!(read(&in_friends, &hash), photo);
 }
 
 #[test]

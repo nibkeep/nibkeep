@@ -182,7 +182,8 @@ impl Library {
 		let (content, size) =
 			self.read_content(space, (path, &resolved), kept, wall_millis, rng)?;
 		let existing = self.file_with(space, &content)?;
-		let mut stored = self.space(space)?.holds_ordinary(&content)?;
+		let mut stored =
+			kept == Kept::Store || self.holds_opened(space, (&content, false), wall_millis)?;
 		// The file it turns out to be may have a policy of its own, or be found elsewhere,
 		// so that its policy keeps it in the store after all.
 		if let Some(file) = existing

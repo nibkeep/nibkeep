@@ -137,6 +137,68 @@ pub(crate) fn forge(
 		.expect("commits");
 }
 
+/// Puts a wrapped blob key of its own making into the closed library in `directory`, which
+/// `unlocker` opens, as an infected device could write its own files, or as a sync with one
+/// brings it: for the sealed blob `sealed` of `space`, claiming that `key` opens it to
+/// `claimed`; and the sealed blob's bytes too, if `bytes` gives them.
+pub(crate) fn plant_blob_key(
+	directory: &Path,
+	unlocker: &nibkeep_node::Unlocker<'_>,
+	space: nibkeep_base::SpaceId,
+	(sealed, bytes): (nibkeep_base::Hash, Option<&[u8]>),
+	(claimed, key): (nibkeep_base::Hash, nibkeep_crypto::Key),
+	rng: &mut TestRng,
+) {
+	let (replica, keys) = replica_keys(directory, unlocker, space);
+	let mut stored = nibkeep_store::StoredLog::open(
+		&nibkeep_store::log_path(&replica_folder(directory), space),
+		space,
+		&keys,
+		&replica.storage,
+		600_000,
+		[],
+	)
+	.expect("opens the log");
+	let mut infected = nibkeep_log::Log::new(space, nibkeep_time::Clock::new(600_000));
+	infected
+		.add_blob_key(claimed, sealed, key, &keys, rng)
+		.expect("wraps the key");
+	let wrapped = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+	stored
+		.receive_blob_key(sealed, wrapped, &keys)
+		.expect("keeps the key");
+	if let Some(bytes) = bytes {
+		let kept = stored
+			.receive_sealed_blob(&keys, sealed, bytes.len() as u64, bytes)
+			.expect("keeps the blob");
+		assert!(kept, "the bytes have the sealed hash");
+	}
+}
+
+/// Purges the ordinary sealed copies of `content` in `space` with the closed library in
+/// `directory`, which `unlocker` opens, as an infected device could: without the values that
+/// name the content.
+pub(crate) fn purge_content(
+	directory: &Path,
+	unlocker: &nibkeep_node::Unlocker<'_>,
+	(space, content): (nibkeep_base::SpaceId, nibkeep_base::Hash),
+	at: u64,
+	rng: &mut TestRng,
+) {
+	let (replica, keys) = replica_keys(directory, unlocker, space);
+	nibkeep_store::StoredLog::open(
+		&nibkeep_store::log_path(&replica_folder(directory), space),
+		space,
+		&keys,
+		&replica.storage,
+		600_000,
+		[],
+	)
+	.expect("opens the log")
+	.purge_with_blobs(&replica.signing, &keys, &[], (&[content], false), at, rng)
+	.expect("purges");
+}
+
 /// The current statements of `field` on `entity` in `space`, as the closed library in
 /// `directory`, which `unlocker` opens, holds them: read from its files, as an infected
 /// device reads them, also those that the engine shows nowhere, such as types.
@@ -295,7 +357,7 @@ pub(crate) fn remove_in_memory(
 		second.expect("syncs");
 	}
 	remover
-		.remove_proven(&removals, &records, at, &mut rng)
+		.remove_proven(&removals, &records, (at, &|| false), &mut rng)
 		.expect("removes")
 }
 

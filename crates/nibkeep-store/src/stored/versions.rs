@@ -19,6 +19,7 @@ use nibkeep_std::{CONTENT, PACK};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
 use super::StoredLog;
+use super::packs::reads_whole;
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::small::SmallBlob;
@@ -680,13 +681,19 @@ impl StoredLog {
 		let Ok(Some(found)) = compare(&mut *content, bases, most_new) else {
 			return Ok(None);
 		};
-		if self.held_as(&found.content, false) {
+		if self.holds_opened(keys, &found.content, false)? {
 			self.relied.insert(found.content);
 			return Ok(Some((found.content, found.length)));
 		}
 		for (change, recipe) in self.stated_recipes(&found.content, Some(before.entity), keys)? {
-			// One that a pack stands for is gone elsewhere, or goes: a new one is made.
-			if self.can_follow(&recipe) && !self.is_packed(before.entity, change)? {
+			// One that a pack stands for is gone elsewhere, or goes: a new one is made. So is one
+			// that names what only a key's word calls a content of the file.
+			let of = (found.content, found.length);
+			if self.can_follow(&recipe)
+				&& !self.is_packed(before.entity, change)?
+				&& (self.put_together(recipe, of, None)?)
+					.is_some_and(|reader| reads_whole(reader, &|| false) == Some(true))
+			{
 				self.relied.insert(found.content);
 				return Ok(Some((found.content, found.length)));
 			}
