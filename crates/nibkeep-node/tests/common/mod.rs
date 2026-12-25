@@ -174,6 +174,30 @@ pub(crate) fn plant_blob_key(
 	}
 }
 
+/// Purges the ordinary sealed copies of `content` in `space` with the closed library in
+/// `directory`, which `unlocker` opens, as an infected device could: without the values that
+/// name the content.
+pub(crate) fn purge_content(
+	directory: &Path,
+	unlocker: &nibkeep_node::Unlocker<'_>,
+	(space, content): (nibkeep_base::SpaceId, nibkeep_base::Hash),
+	at: u64,
+	rng: &mut TestRng,
+) {
+	let (replica, keys) = replica_keys(directory, unlocker, space);
+	nibkeep_store::StoredLog::open(
+		&nibkeep_store::log_path(&replica_folder(directory), space),
+		space,
+		&keys,
+		&replica.storage,
+		600_000,
+		[],
+	)
+	.expect("opens the log")
+	.purge_with_blobs(&replica.signing, &keys, &[], (&[content], false), at, rng)
+	.expect("purges");
+}
+
 /// The current statements of `field` on `entity` in `space`, as the closed library in
 /// `directory`, which `unlocker` opens, holds them: read from its files, as an infected
 /// device reads them, also those that the engine shows nowhere, such as types.

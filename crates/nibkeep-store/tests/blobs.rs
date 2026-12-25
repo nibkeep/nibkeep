@@ -871,6 +871,79 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	tablet.import(&mut on_tablet, b"another");
 }
 
+/// Has the space of `device` hold garbage with a forged key that calls it `claimed`.
+fn plant_garbage(device: &Device, stored: &mut StoredLog, claimed: Hash, rng: &mut TestRng) {
+	let (key, mut garbage) = (rng.key(), Vec::new());
+	let sealed = nibkeep_crypto::seal_blob(&key, &b"garbage"[..], &mut garbage, rng)
+		.expect("seals")
+		.sealed;
+	let forged = forged_key(device, (sealed, claimed), key, rng);
+	stored
+		.receive_blob_key(sealed, forged, &device.keys)
+		.expect("keeps the key");
+	stored
+		.receive_sealed_blob(sealed, garbage.len() as u64, garbage.as_slice())
+		.expect("keeps the blob");
+	assert!(stored.holds_blob(&claimed), "by the key's word");
+}
+
+#[test]
+fn content_is_sealed_though_a_key_calls_garbage_that_content() {
+	let mut personal = Device::new("garbage called a photo");
+	let mut family = personal.other_space("garbage called a photo, the family's");
+	let mut in_personal = personal.open();
+	let mut in_family = family.open();
+	let photo = content(BLOB_CHUNK_LEN + 10);
+	let hash = Hash::of(&photo);
+	let mut rng = TestRng::new("garbage called a photo, the keys");
+	plant_garbage(&personal, &mut in_personal, hash, &mut rng);
+	assert_eq!(personal.import(&mut in_personal, &photo), hash);
+	assert_eq!(read(&in_personal, &hash), photo);
+	assert_eq!(in_personal.held_copies(&hash, false).len(), 1);
+
+	// Another space takes up the good copy, whatever it holds itself by a key's word.
+	plant_garbage(&family, &mut in_family, hash, &mut rng);
+	let (sealed, key) = in_personal.held_copies(&hash, false).remove(0);
+	assert!(
+		in_family
+			.share_blob(
+				&family.keys,
+				&hash,
+				(sealed, &key),
+				false,
+				start(),
+				&mut family.rng
+			)
+			.expect("shares")
+	);
+	assert_eq!(read(&in_family, &hash), photo);
+
+	// But not under a key that calls the good copy something else, which was opened before.
+	let mut friends = personal.other_space("garbage called a photo, the friends'");
+	let mut in_friends = friends.open();
+	let forged = forged_key(&friends, (sealed, Hash::of(b"not it")), rng.key(), &mut rng);
+	in_friends
+		.receive_blob_key(sealed, forged, &friends.keys)
+		.expect("keeps the key");
+	assert!(
+		!in_friends
+			.share_blob(
+				&friends.keys,
+				&hash,
+				(sealed, &key),
+				false,
+				start(),
+				&mut friends.rng
+			)
+			.expect("does not share")
+	);
+	assert_eq!(
+		friends.import_sharing(&mut in_friends, &in_personal, &photo),
+		hash
+	);
+	assert_eq!(read(&in_friends, &hash), photo);
+}
+
 #[test]
 fn a_purge_deletes_a_damaged_copy_kept_aside() {
 	let mut phone = Device::new("aside purged");

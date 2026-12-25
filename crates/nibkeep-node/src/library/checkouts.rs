@@ -552,7 +552,7 @@ impl Library {
 			CopyState::Gone => {}
 			CopyState::Unchanged => {
 				if let Some(content) = record.content
-					&& !self.held_elsewhere(space, &content, &record)?
+					&& !self.held_elsewhere(space, (&content, &record), wall_millis)?
 				{
 					let copy = File::open(&path).map_err(NodeError::file(&path))?;
 					let sealed = self.import_blob(space, copy, wall_millis, rng)?;
@@ -896,15 +896,15 @@ impl Library {
 		})
 	}
 
-	/// Whether a copy on this device other than the checkout's holds `content`: the store,
-	/// or an original whose hash still matches.
+	/// Whether a copy on this device other than the checkout's holds `content`: the store, as
+	/// opening its copy shows, or an original whose hash still matches.
 	fn held_elsewhere(
-		&self,
+		&mut self,
 		space: SpaceId,
-		content: &Hash,
-		record: &Record,
+		(content, record): (&Hash, &Record),
+		wall_millis: u64,
 	) -> Result<bool, NodeError> {
-		if self.space(space)?.stored.holds_ordinary_blob(content) {
+		if self.holds_opened(space, (content, false), wall_millis)? {
 			return Ok(true);
 		}
 		for original in self.originals_here(space, content)? {

@@ -20,6 +20,7 @@ mod edits;
 mod entities;
 mod export;
 mod files;
+mod forged_blob_keys;
 mod groups;
 mod history;
 mod import;

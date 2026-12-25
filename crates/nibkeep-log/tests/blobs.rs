@@ -5,7 +5,7 @@ use crate::common;
 
 use nibkeep_model::storage::Infallibly;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::Device;
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
@@ -756,6 +756,67 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 		.expect("purges");
 	assert_eq!(secret.change.purges().blobs, BTreeSet::from([scan.sealed]));
 	assert_eq!(phone.log.blob_keys(&scan.content).count(), 0);
+}
+
+#[test]
+fn claimed_blobs_are_those_that_any_key_calls_the_content() {
+	let Space {
+		mut rng,
+		keys,
+		mut phone,
+		mut laptop,
+		mut newcomer,
+		..
+	} = space("claimed blobs");
+	let photo = add_blob(&mut phone, &keys, &mut rng, b"a photo");
+	let document = add_blob(&mut phone, &keys, &mut rng, b"a document");
+	let other = add_blob(&mut phone, &keys, &mut rng, b"another");
+	// An infected device calls the document the photo.
+	newcomer
+		.log
+		.add_blob_key(photo.content, document.sealed, rng.key(), &keys, &mut rng)
+		.expect("adds the key");
+	// Whichever key came first, and so is the one opened, the document is claimed to be both.
+	receive_blob_keys(&mut phone, &newcomer, &keys);
+	receive_blob_keys(&mut laptop, &newcomer, &keys);
+	let own = phone.log.wrapped_blob_keys_of(&document.sealed).to_vec();
+	for wrapped in own {
+		laptop
+			.log
+			.receive_blob_key(document.sealed, wrapped, &keys)
+			.expect("takes the key");
+	}
+	let of_photo = |device: &Device| device.log.claimed_blobs(&[photo.content], false, &keys);
+	assert_eq!(
+		of_photo(&phone),
+		BTreeMap::from([(photo.sealed, false), (document.sealed, true)])
+	);
+	assert_eq!(of_photo(&laptop), BTreeMap::from([(document.sealed, true)]));
+	assert_eq!(
+		laptop.log.claimed_blobs(&[document.content], false, &keys),
+		BTreeMap::from([(document.sealed, true)])
+	);
+	assert_eq!(
+		phone.log.claimed_blobs(&[other.content], false, &keys),
+		BTreeMap::from([(other.sealed, false)])
+	);
+
+	// Only keys of the kind asked for count, and a secret one that waits for the secrets may
+	// say anything.
+	nibkeep_testkit::assert_empty!(phone.log.claimed_blobs(&[photo.content], true, &keys));
+	let secrets = with_secrets(&keys, &rng.key());
+	add_secret_blob(
+		&mut newcomer,
+		&secrets,
+		&mut rng,
+		b"a scan",
+		Some(other.sealed),
+	);
+	receive_blob_keys(&mut phone, &newcomer, &keys);
+	assert_eq!(
+		phone.log.claimed_blobs(&[other.content], false, &keys),
+		BTreeMap::from([(other.sealed, true)])
+	);
 }
 
 #[test]

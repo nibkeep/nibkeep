@@ -573,7 +573,7 @@ fn a_damaged_copy_takes_no_intact_one() {
 		.expect("one holds both");
 	let sealed = devices.sealed(both);
 	let (smaller, larger) = (*sealed.first().expect("one"), *sealed.last().expect("two"));
-	let file = file_of(&devices, both, &smaller);
+	let file = devices.sealed_file(both, &smaller);
 	let mut data = fs::read(&file).expect("reads");
 	data[1_000] ^= 1;
 	fs::write(&file, data).expect("damages");
@@ -587,17 +587,6 @@ fn a_damaged_copy_takes_no_intact_one() {
 	assert_eq!(devices.remove(both).copies, 1);
 	assert_eq!(devices.sealed(both), [smaller].into());
 	assert!(devices.holds(both, &content));
-}
-
-/// The file of the sealed blob `sealed` in the store of `device`.
-fn file_of(devices: &Devices, device: usize, sealed: &Hash) -> std::path::PathBuf {
-	blob_files(&replica_folder(&devices.folders[device]).join("blobs"))
-		.into_iter()
-		.find(|file| {
-			let name = file.file_name().and_then(std::ffi::OsStr::to_str);
-			sealed.to_string().ends_with(name.expect("a digest"))
-		})
-		.expect("its file")
 }
 
 /// A NAS with a photo, and a laptop with a document whose sealed hash is smaller than the
@@ -614,7 +603,7 @@ fn document_called_a_photo(
 	let (_, photo) = devices.add(0, "photo.jpg", &bytes(7, 3_000));
 	let photos = *devices.sealed(0).first().expect("the photo");
 	let (document, documents) = add_beside(&mut devices, laptop, (photos, smaller));
-	let sealed = fs::read(file_of(&devices, laptop, &documents)).expect("reads");
+	let sealed = fs::read(devices.sealed_file(laptop, &documents)).expect("reads");
 	let personal = devices.personal();
 	let key = devices.rng.key();
 	devices.while_closed(0, |folder, unlocker, rng| {
@@ -655,7 +644,7 @@ fn a_good_copy_whose_only_key_here_is_forged_waits_for_its_own() {
 		let (mut devices, laptop, (photo, photos), (document, documents)) =
 			document_called_a_photo(&format!("removal, forged key alone {smaller}"), smaller);
 		// The laptop let its own copy go, as the NAS proved those bytes.
-		fs::remove_file(file_of(&devices, laptop, &documents)).expect("removes");
+		fs::remove_file(devices.sealed_file(laptop, &documents)).expect("removes");
 		devices.remove(0);
 		assert!(devices.sealed(0).contains(&photos), "the photo went");
 		assert!(devices.holds(0, &photo));
@@ -802,9 +791,7 @@ fn film_kept_in_place(name: &str) -> (Devices, usize, usize, std::path::PathBuf)
 		devices.sync(laptop, 0);
 		devices.sync(desk, 0);
 	}
-	let original = nibkeep_testkit::test_directory(env!("CARGO_TARGET_TMPDIR"))
-		.join(format!("{name}, files {laptop} film.mkv"))
-		.join("film.mkv");
+	let original = devices.original(laptop, "film.mkv");
 	assert!(original.is_file());
 	(devices, desk, laptop, original)
 }

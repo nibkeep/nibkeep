@@ -1363,7 +1363,8 @@ impl StoredLog {
 
 	/// Purges values as [`StoredLog::purge`] does, and in the same change the blobs with
 	/// the content hashes `contents`, as [`Log::purge_with_blobs`] does: deletes their
-	/// wrapped keys from the disk, then the files of their sealed copies.
+	/// wrapped keys from the disk, then the files of their sealed copies, which the caller
+	/// opened first ([`StoredLog::check_opened_blob`]).
 	///
 	/// # Errors
 	///
@@ -1832,10 +1833,10 @@ impl StoredLog {
 	}
 
 	/// Seals content as a blob of the space, unless the replica holds it already with an
-	/// ordinary key, and returns its content hash. Reads `content` to its end and seals it
-	/// with a new blob key into a new file. Saves the key, wrapped with the newest space key,
-	/// before the file takes its place, so that every blob in place has its key. Records
-	/// `wall_millis` as the time the blob was last checked.
+	/// ordinary key, as reading the copy it holds shows, and returns its content hash. Reads
+	/// `content` to its end and seals it with a new blob key into a new file. Saves the key,
+	/// wrapped with the newest space key, before the file takes its place, so that every blob
+	/// in place has its key. Records `wall_millis` as the time the blob was last checked.
 	///
 	/// # Errors
 	///
@@ -1919,9 +1920,23 @@ impl StoredLog {
 		if secret && keys.newest_secrets().is_none() {
 			return Err(StoreError::Log(LogError::SecretsLocked));
 		}
-		if self.held_as(content, secret) {
+		if self.holds_opened(keys, content, secret)? {
 			return Ok(true);
 		}
+		self.take_up(keys, content, (sealed, key), secret, wall_millis, rng)
+	}
+
+	/// Takes up a sealed copy that the replica holds for another of its spaces, as
+	/// [`StoredLog::share_blob`] does, once the space was found to hold none of its own.
+	fn take_up(
+		&mut self,
+		keys: &SpaceKeys,
+		content: &Hash,
+		(sealed, key): (Hash, &Key),
+		secret: bool,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<bool, StoreError> {
 		if self.log.is_blob_purged(&sealed)? {
 			return Ok(false);
 		}
@@ -1951,7 +1966,15 @@ impl StoredLog {
 					.add_blob_key(*content, sealed, key.clone(), keys, rng)
 			};
 			logged(&mut stored.log, added)?;
-			if !stored.held_as(content, secret) {
+			// Not if another key was opened for the blob before, which claims something else.
+			let taken = stored
+				.log
+				.opened_blob_key(&sealed)
+				.is_some_and(|(claimed, opened)| {
+					claimed == content && opened.expose_bytes() == key.expose_bytes()
+				})
+				&& stored.log.is_secret_blob(&sealed) == secret;
+			if !taken {
 				return Ok(false);
 			}
 			let writes = Writes {
@@ -2044,6 +2067,26 @@ impl StoredLog {
 	fn held_as(&self, content: &Hash, secret: bool) -> bool {
 		self.held(content)
 			.any(|(sealed, _)| self.log.is_secret_blob(sealed) == secret)
+	}
+
+	/// Whether a sealed copy that the replica holds, with a key of the kind given, holds the
+	/// content, as reading it whole shows: its key only claims so. A key found wrong is
+	/// dropped, as [`StoredLog::check_opened_blob`] says; a copy that cannot be read whole is
+	/// no copy to count on.
+	fn holds_opened(
+		&mut self,
+		keys: &SpaceKeys,
+		content: &Hash,
+		secret: bool,
+	) -> Result<bool, StoreError> {
+		for (sealed, _) in self.held_copies(content, secret) {
+			match self.check_opened_blob(&sealed, keys, &|| false) {
+				Ok(OpenedCheck::Holds(held)) if held == *content => return Ok(true),
+				Ok(_) | Err(StoreError::Io(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(false)
 	}
 
 	/// Opens the content with the hash `content` for reading, from a sealed copy that the
@@ -2702,9 +2745,10 @@ impl StoredLog {
 	}
 
 	/// Purges a blob, as [`Log::purge_blob`] does: deletes its wrapped keys from the disk,
-	/// then the files of its sealed copies. [`StoredLog::is_shredded`] tells whether no copy
-	/// of the keys is left. Without its keys a sealed copy is unreadable, so a file that
-	/// cannot be deleted now is deleted when the space is opened again.
+	/// then the files of its sealed copies, which the caller opened first
+	/// ([`StoredLog::check_opened_blob`]). [`StoredLog::is_shredded`] tells whether no copy of
+	/// the keys is left. Without its keys a sealed copy is unreadable, so a file that cannot
+	/// be deleted now is deleted when the space is opened again.
 	///
 	/// # Errors
 	///
@@ -2751,11 +2795,11 @@ impl StoredLog {
 		let key = Key::generate(rng);
 		let mut output = BufWriter::new(file);
 		let sealed = seal_blob(&key, content, &mut output, rng)?;
-		if self.held_as(&sealed.content, secret) {
+		if self.holds_opened(keys, &sealed.content, secret)? {
 			return Ok(sealed.content);
 		}
 		for (copy, copy_key) in elsewhere(&sealed.content) {
-			let shared = self.share_blob(
+			let shared = self.take_up(
 				keys,
 				&sealed.content,
 				(copy, &copy_key),

@@ -121,6 +121,16 @@ pub enum NodeError {
 	/// Content that this device does not hold yet.
 	#[error("the content {0} is neither held on this device nor where it was found here")]
 	NotHere(String),
+	/// A purge of content whose sealed copies this device cannot tell from those of other
+	/// content, as the keys of one say that it holds this and that, and only reading it on a
+	/// device that has it tells ([log: blob keys]).
+	///
+	/// [log: blob keys]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#6-blob-keys
+	#[error(
+		"the keys of a sealed copy disagree on whether it holds the content {0}, and this \
+		 device has no copy to read: purge it on a device that has one"
+	)]
+	BlobKeysDisagree(String),
 	/// What the personal space does not do, as being renamed.
 	#[error("the personal space keeps its name")]
 	PersonalSpace,

@@ -1676,7 +1676,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Purges statements as [`Log::purge`] does, and in the same change the blobs with the
 	/// content hashes `contents`: every key of the kind `secret` says that this replica has
 	/// opened for them, secret blob keys or ordinary ones, as [`Log::purge_blob`] destroys
-	/// them. Content that the replica has no such key for adds nothing.
+	/// them, whose claims the caller checked. Content that the replica has no such key for
+	/// adds nothing.
 	///
 	/// # Errors
 	///
@@ -2161,8 +2162,53 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.filter_map(|sealed| self.blob_keys.get(sealed).map(|(_, key)| (sealed, key)))
 	}
 
+	/// The sealed blobs that a key here says to seal one of `contents`, a secret blob key if
+	/// `secret` says so and an ordinary one otherwise, whether or not that is the key opened
+	/// for the blob; each with whether its keys disagree on what it seals, so that only
+	/// reading the blob tells. A blob with a secret blob key that waits for the secrets is
+	/// one too, as that key may say something else than its ordinary ones.
+	#[must_use]
+	pub fn claimed_blobs(
+		&self,
+		contents: &[Hash],
+		secret: bool,
+		keys: &SpaceKeys,
+	) -> BTreeMap<Hash, bool> {
+		let mut claimed: BTreeMap<Hash, bool> = contents
+			.iter()
+			.filter_map(|content| self.sealed_blobs.get(content))
+			.flatten()
+			.filter(|sealed| self.secret_blobs.contains(sealed) == secret)
+			.map(|sealed| (*sealed, !secret && self.secret_candidates.contains(sealed)))
+			.collect();
+		for (sealed, candidates) in &self.wrapped_blob_keys {
+			// The only key of a blob is the one opened.
+			if candidates.len() < 2 {
+				continue;
+			}
+			let mut said = BTreeSet::new();
+			let mut says_so = false;
+			for candidate in candidates {
+				if let Some(Unwrapped::Key {
+					content,
+					secret: kind,
+					..
+				}) = candidate.unwrap(self.space, sealed, keys)
+				{
+					says_so |= kind == secret && contents.contains(&content);
+					said.insert(content);
+				}
+			}
+			if says_so {
+				*claimed.entry(*sealed).or_default() |= said.len() > 1;
+			}
+		}
+		claimed
+	}
+
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
-	/// has opened for the content with the hash `content`.
+	/// has opened for the content with the hash `content`. Those keys only claim to be of
+	/// that content, so whoever has the blobs opens them first ([`Log::claimed_blobs`]).
 	///
 	/// # Errors
 	///

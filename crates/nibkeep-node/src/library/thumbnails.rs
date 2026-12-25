@@ -604,8 +604,14 @@ impl Library {
 				continue;
 			}
 			let contents: Vec<Hash> = contents.into_iter().collect();
-			self.purge_statements(space, &statements, (&contents, false), wall_millis, rng)?;
-			purged += made_twice.len();
+			match self.purge_statements(space, &statements, (&contents, false), wall_millis, rng) {
+				// Not while a key calls another copy one of them, which is not here to read.
+				Err(NodeError::BlobKeysDisagree(_)) => {}
+				done => {
+					done?;
+					purged += made_twice.len();
+				}
+			}
 		}
 		Ok(purged)
 	}
