@@ -419,7 +419,7 @@ The rules are in the [storage policies specification](spec/policies.md).
 ### 9.4 Purging a file's content
 
 - **One change purges a file's content,** every version of it, on every device. The same change destroys the keys of every sealed copy that the replica knows. Where another file or a value elsewhere holds the same content, `nib purge` names it and asks whether to purge it there too. If the person says no, the content's sealed copy stays for that one, as a value left behind would otherwise refer to content nothing can read.
-- **Some versions of a file** can be purged and the others kept, by packing those anew ([15.3](#153-packing)).
+- **Some versions of a file** can be purged and the others kept, by packing those anew ([15.3](#153-packing)). `nib purge` takes several versions in one purge, so the others are packed once.
 - **Checkouts follow.** An unchanged checkout of purged content is deleted with its record: at once on the purging device, after the next sync elsewhere, and on a drive once it is plugged in. An edited one holds the person's work, so it stays, and `nib status` lists it.
 - **Originals are listed, never deleted.**
 - **Reach.** A sealed copy made where the purging replica has not synced since keeps its key until the purge is made again. Plain copies outside NibKeep's control stay.
