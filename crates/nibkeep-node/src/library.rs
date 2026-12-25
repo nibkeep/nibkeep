@@ -215,6 +215,22 @@ pub(crate) struct Space {
 	/// Read when the space is opened, and again whenever a change touches what defines
 	/// them, as reading them goes through every definition.
 	types: Types,
+	/// Whether opening it repaired its log file, which may have lost changes.
+	repaired: bool,
+}
+
+/// What [`Library::open_spaces`] opens a replica's spaces for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenFor {
+	/// For use: it repairs first what a program found damaged, if no other program has it open,
+	/// and asks for the sync that brings back what a repair lost.
+	Use,
+	/// For a thread of the holder of the sync role: it leaves a damaged database of small blobs
+	/// to the holder, which repairs it once none of its threads runs.
+	Holder,
+	/// For the private copy of a copy of a replica, before it takes in what the copy holds: it
+	/// makes the spaces whose logs are missing.
+	TakingIn,
 }
 
 /// What a library holds, as a person would want to know.
@@ -566,7 +582,7 @@ impl Library {
 		// What a recovery in place that is done left: the old replica to set aside.
 		recovering::tidy(&folder);
 		let keys_unlocked = Instant::now();
-		let library = Self::open_unlocked(&folder, key_file, compartment)?;
+		let library = Self::open_unlocked(&folder, key_file, compartment, OpenFor::Use)?;
 		Ok((
 			library,
 			Opening {
@@ -590,6 +606,7 @@ impl Library {
 	#[must_use]
 	pub fn close(self) -> Closed {
 		Closed {
+			leaves_repairs: false,
 			directory: self.directory,
 			compartment: self.compartment,
 			secrets: self.secrets_compartment,
@@ -601,8 +618,9 @@ impl Library {
 		directory: &Path,
 		key_file: KeyFile,
 		compartment: CompartmentKey,
+		open_for: OpenFor,
 	) -> Result<Self, NodeError> {
-		let mut library = Self::open_spaces(directory, key_file, compartment, false)?;
+		let mut library = Self::open_spaces(directory, key_file, compartment, open_for)?;
 		// Once the replica is marked open, on a drive without a journal. A program that cannot
 		// write the file, as while another program holds it for a moment, opens all the same,
 		// and records itself the next time; a later version or a damaged file do not open.
@@ -614,15 +632,15 @@ impl Library {
 		Ok(library)
 	}
 
-	/// Opens a library's spaces, and with `empty`, makes those whose logs are missing, as
-	/// the private copy of a copy of a replica does before it takes in what the copy holds.
-	/// [`Library::finish_opening`] comes next, once the spaces hold their changes.
+	/// Opens a library's spaces, as `open_for` says. [`Library::finish_opening`] comes next,
+	/// once the spaces hold their changes.
 	pub(crate) fn open_spaces(
 		directory: &Path,
 		key_file: KeyFile,
 		compartment: CompartmentKey,
-		empty: bool,
+		open_for: OpenFor,
 	) -> Result<Self, NodeError> {
+		let empty = open_for == OpenFor::TakingIn;
 		let in_use = in_use::InUse::take(directory)?;
 		if !empty {
 			// Before a file of this engine's version is written.
@@ -632,10 +650,9 @@ impl Library {
 		let replica = key_file.replica(&compartment)?;
 		let code_types = code_types();
 		let blobs = ReplicaBlobs::of(directory);
-		if blobs.found_damaged() {
-			// A database of small blobs that another program has open is used as it is.
-			let _ = blobs.repair();
-		}
+		// A database of small blobs that another program has open is used as it is.
+		let mut repaired =
+			open_for == OpenFor::Use && blobs.found_damaged() && blobs.repair().is_ok();
 		let mut spaces = BTreeMap::new();
 		for (&id, epochs) in &replica.spaces {
 			let log = log_path(directory, id);
@@ -644,17 +661,16 @@ impl Library {
 					"the log of the space {id} is missing"
 				)));
 			}
-			spaces.insert(
-				id,
-				Space::open(&log, id, epochs, &replica.storage, &code_types)?,
-			);
+			let space = Space::open(&log, id, epochs, &replica.storage, &code_types)?;
+			repaired |= space.repaired;
+			spaces.insert(id, space);
 		}
 		if !spaces.contains_key(&info.personal) {
 			return Err(NodeError::Damaged(
 				"the keys of the personal space are missing".to_owned(),
 			));
 		}
-		Ok(Self {
+		let library = Self {
 			directory: directory.to_owned(),
 			key_file,
 			compartment,
@@ -673,7 +689,11 @@ impl Library {
 			migrations: nibkeep_std::migrations(),
 			migrating: false,
 			thumbnailer: None,
-		})
+		};
+		if repaired {
+			library.ask_for_lost();
+		}
+		Ok(library)
 	}
 
 	/// Reads what opening reads once the spaces hold their changes: the lists of languages,
@@ -1634,6 +1654,8 @@ pub struct Closed {
 	directory: PathBuf,
 	compartment: CompartmentKey,
 	secrets: Option<CompartmentKey>,
+	/// Whether opening it leaves damage that a program found to the one that repairs it.
+	leaves_repairs: bool,
 }
 
 impl Closed {
@@ -1649,8 +1671,13 @@ impl Closed {
 		// A program of a later version may have opened the library since.
 		engines::check(&self.directory)?;
 		let key_file = KeyFile::read(&self.directory.join(KEYS))?;
-		let mut library =
-			Library::open_unlocked(&self.directory, key_file, self.compartment.clone())?;
+		let open_for = if self.leaves_repairs {
+			OpenFor::Holder
+		} else {
+			OpenFor::Use
+		};
+		let compartment = self.compartment.clone();
+		let mut library = Library::open_unlocked(&self.directory, key_file, compartment, open_for)?;
 		library.secrets_compartment.clone_from(&self.secrets);
 		Ok(library)
 	}
@@ -1675,6 +1702,19 @@ impl Closed {
 			directory: self.directory.clone(),
 			compartment: self.compartment.clone(),
 			secrets: None,
+			leaves_repairs: self.leaves_repairs,
+		}
+	}
+
+	/// The library, closed, for the holder of the sync role, which opens it again and again
+	/// beside its own repairs: opening it so leaves a damaged database of small blobs to those,
+	/// so that the holder tells what they did and syncs after them.
+	pub(crate) fn leaving_repairs(&self) -> Self {
+		Self {
+			directory: self.directory.clone(),
+			compartment: self.compartment.clone(),
+			secrets: self.secrets.clone(),
+			leaves_repairs: true,
 		}
 	}
 
@@ -1847,10 +1887,9 @@ impl Space {
 		storage: &Key,
 		code_types: &Types,
 	) -> Result<Self, NodeError> {
-		if found_damaged(log) == Some(Damage::Log) {
+		let mut repaired = found_damaged(log) == Some(Damage::Log)
 			// One that another program has open is opened as it is.
-			let _ = repair_log(log, id, &keys, storage, code_types);
-		}
+			&& repair_log(log, id, &keys, storage, code_types).is_ok();
 		let open = || {
 			StoredLog::open(
 				log,
@@ -1866,6 +1905,7 @@ impl Space {
 				if repair_log(log, id, &keys, storage, code_types).is_err() {
 					return Err(error.into());
 				}
+				repaired = true;
 				open()?
 			}
 			opened => opened?,
@@ -1877,6 +1917,7 @@ impl Space {
 			keys,
 			group: std::cell::Cell::new(None),
 			types: Types::new(),
+			repaired,
 		};
 		space.read_types(code_types)?;
 		Ok(space)

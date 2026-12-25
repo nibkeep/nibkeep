@@ -413,12 +413,14 @@ fn damage_that_another_program_found_is_repaired_by_this_one() {
 	let marked = damaged.log.with_file_name("damage");
 	assert_eq!(fs::read_to_string(&marked).ok().as_deref(), Some("log"));
 	assert_eq!(desk.damage_found(), [(damaged.space, Damage::Log)]);
+	let before = ask(&desk);
 	let repairs = desk.repair_found();
 	assert!(
 		matches!(&repairs[..], [(space, repaired)] if *space == damaged.space && lost(repaired, damaged.changes)),
 		"{repairs:?}"
 	);
 	assert!(!marked.exists(), "the mark goes with the repair");
+	assert_eq!(ask(&desk), before + 2, "it asked for a sync");
 	assert_eq!(desk.damage_found(), Vec::new());
 
 	let mut laptop = damaged.laptop.open().expect("opens");
@@ -465,6 +467,14 @@ fn with_small_files(name: &str, rng: &mut TestRng) -> (Closed, Closed, PathBuf) 
 	(laptop.close(), desk, directory)
 }
 
+/// Asks the holder of a library's sync role for a sync, and returns the ask's number, which
+/// tells how many came before.
+fn ask(library: &Library) -> i64 {
+	let records = library.sync_records(TestRng::new("asks"));
+	let asked = records.expect("records").ask(None, now());
+	asked.expect("asks")
+}
+
 /// How many small blobs the database of a replica holds, read past the store.
 fn small_blobs(directory: &Path) -> usize {
 	let count: i64 = rusqlite::Connection::open(blob_database(directory))
@@ -494,6 +504,7 @@ fn verifying_repairs_a_damaged_database_of_small_blobs() {
 	let (laptop, desk, directory) = with_small_files("small blobs verified", &mut rng);
 	let (mut laptop, mut desk) = (laptop.open().expect("opens"), desk.open().expect("opens"));
 	damage_small_blobs(&directory);
+	let before = ask(&desk);
 	let report = desk.verify(now() + 60_000).expect("verifies");
 	assert!(
 		matches!(report.small_blobs.as_slice(), [Problem::SmallBlobs(_), ..]),
@@ -504,7 +515,8 @@ fn verifying_repairs_a_damaged_database_of_small_blobs() {
 	assert!((5..=10).contains(&repaired.lost), "{repaired:?}");
 	assert!(!desk.small_blobs_damaged());
 	assert_eq!(small_blobs(&directory), repaired.kept);
-	// The next sync brings back what was lost.
+	// It asked for a sync, and the next one brings back what was lost.
+	assert_eq!(ask(&desk), before + 2);
 	sync(&mut laptop, &mut desk, now() + 70_000);
 	assert_eq!(small_blobs(&directory), SMALL);
 	assert!(desk.verify(now() + 80_000).expect("verifies").is_sound());
@@ -514,7 +526,7 @@ fn verifying_repairs_a_damaged_database_of_small_blobs() {
 fn a_library_that_opens_repairs_small_blobs_found_damaged_before() {
 	let mut rng = TestRng::new("small blobs opened");
 	let (laptop, desk, directory) = with_small_files("small blobs opened", &mut rng);
-	{
+	let before = {
 		let desk = desk.open().expect("opens");
 		damage_small_blobs(&directory);
 		for n in 0..SMALL {
@@ -522,9 +534,11 @@ fn a_library_that_opens_repairs_small_blobs_found_damaged_before() {
 			let _ = desk.file_content(desk.personal_space(), &content, u64::MAX);
 		}
 		assert!(desk.small_blobs_damaged(), "a read met the damage");
-	}
+		ask(&desk)
+	};
 	let mut desk = desk.open().expect("opens");
 	assert!(!desk.small_blobs_damaged());
+	assert_eq!(ask(&desk), before + 2, "it asked for a sync");
 	let kept = small_blobs(&directory);
 	assert!((SMALL - 10..SMALL).contains(&kept), "{kept} kept");
 	sync(
@@ -537,13 +551,28 @@ fn a_library_that_opens_repairs_small_blobs_found_damaged_before() {
 
 #[test]
 fn the_holder_repairs_small_blobs_that_its_check_finds_damaged_and_syncs() {
-	let mut rng = TestRng::new("the holder repairs small blobs");
-	let (laptop, desk, directory) = with_small_files("the holder repairs small blobs", &mut rng);
+	holder_repairs_small_blobs("the holder repairs small blobs", false);
+}
+
+#[test]
+fn the_holder_repairs_small_blobs_found_damaged_before_it_opened_the_library_and_syncs() {
+	holder_repairs_small_blobs("the holder repairs small blobs found before", true);
+}
+
+/// Has the desk's holder repair its database of small blobs, which a program found damaged
+/// before the holder began if `found_before`, and then hold them all again.
+fn holder_repairs_small_blobs(name: &str, found_before: bool) {
+	let mut rng = TestRng::new(name);
+	let (laptop, desk, directory) = with_small_files(name, &mut rng);
 	let endpoints = [
 		laptop.open().expect("opens").endpoint(),
 		desk.open().expect("opens").endpoint(),
 	];
 	damage_small_blobs(&directory);
+	if found_before {
+		let mark = blob_database(&directory).with_file_name("blobs.damaged");
+		fs::write(mark, []).expect("writes");
+	}
 	let ports = [free_port(), free_port()];
 	let stop = AtomicBool::new(false);
 	let (repairs, ignored) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));

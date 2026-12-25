@@ -1109,7 +1109,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(), NodeError> {
-	held(closed, role, holding, None, rng, told).map(|_| ())
+	held(&closed.leaving_repairs(), role, holding, None, rng, told).map(|_| ())
 }
 
 /// Holds the sync role as [`hold`] does, but for a while, as `until` says, as a phone's app
@@ -1133,10 +1133,18 @@ pub fn hold_until<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<HeldUntil, NodeError> {
-	held(closed, role, holding, Some(until), rng, told)
+	held(
+		&closed.leaving_repairs(),
+		role,
+		holding,
+		Some(until),
+		rng,
+		told,
+	)
 }
 
-/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`.
+/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`. `closed` leaves
+/// repairs to it ([`Closed::leaving_repairs`]).
 fn held<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	role: Role,
@@ -1162,7 +1170,7 @@ fn held<R: CryptoRng + Send + 'static>(
 				{
 					return Ok(why);
 				}
-				let starting = !stopping && (!upkeep || !state.repairing(holding, told)?);
+				let starting = !stopping && (!upkeep || !state.repairing(holding, told));
 				// A look for the person's backups, which updates those found.
 				if upkeep && let Some(present) = state.backups_due(!starting) {
 					let finished = finished.clone();
@@ -1540,36 +1548,23 @@ impl State {
 	/// Whether a repair is due: a check or a read, in this program or another, found a space or
 	/// the database of small blobs damaged, and the last try to repair it, if any, waited out its
 	/// time. One that is due runs once the holder is idle, and nothing new starts meanwhile.
-	fn repairing(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<bool, NodeError> {
+	fn repairing(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) -> bool {
 		let due = Instant::now() >= self.repair_at
 			&& (self.watch.small_blobs_damaged() || !self.watch.damage_found().is_empty());
 		if due && self.idle() {
-			self.repair(holding, told)?;
+			self.repair(holding, told);
 		}
-		Ok(due)
+		due
 	}
 
-	/// Repairs the spaces found damaged, and the database of small blobs, tells what each repair
-	/// did, and asks for a sync with every replica found after any that succeeded, which brings
-	/// back what it lost. What another program has open, or a repair that failed, is tried again
-	/// after a wait.
-	fn repair(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<(), NodeError> {
+	/// Repairs the spaces found damaged, and the database of small blobs, and tells what each
+	/// repair did. A repair asks for a sync with every replica found, which brings back what it
+	/// lost, as another program's does. What another program has open, or a repair that failed,
+	/// is tried again after a wait.
+	fn repair(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) {
 		let blobs = (self.watch.small_blobs_damaged()).then(|| self.watch.repair_small_blobs());
 		let repairs = self.watch.repair_found();
 		self.repair_at = Instant::now() + holding.check.wait;
-		if repairs.iter().any(|(_, repaired)| repaired.is_ok())
-			|| blobs.as_ref().is_some_and(Result::is_ok)
-		{
-			self.records.ask(None, (holding.now)())?;
-		}
 		// A repair that waits for another program is told once, not at each try.
 		let mut is_new = |of: Option<SpaceId>, waits: bool| {
 			if waits {
@@ -1589,7 +1584,6 @@ impl State {
 				told(Held::Repaired { space, repaired });
 			}
 		}
-		Ok(())
 	}
 
 	/// Whether a look for the person's backups is due, not while the holder stops: if it

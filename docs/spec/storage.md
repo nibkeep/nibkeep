@@ -471,7 +471,7 @@ A received blob, whose key came before it, gets no row of `unnamed`. So a blob w
 2. It moves the new one's write-ahead log into it, and deletes the old one's `-wal` and `-shm`, which would count as the new one's.
 3. It renames the new one over the old one, and deletes `blobs.damaged`.
 
-The blobs it could not keep are ones that the replica lacks, which a sync brings again.
+The blobs it could not keep are ones that the replica lacks, which a sync brings again. So the program that repaired asks the holder of the sync role for a sync with every replica it finds ([Sync](sync.md#5-the-sync-role)), as it does after the repair of a log file (section 2).
 
 **Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, unless another space of the replica keeps a key for it ([Storage policies](policies.md#7-removing-copies)).
 

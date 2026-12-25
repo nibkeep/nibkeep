@@ -1834,6 +1834,9 @@ impl Library {
 				continue;
 			}
 			let open = Space::open(&log, space, epochs, &replica.storage, &self.code_types)?;
+			if open.repaired {
+				self.ask_for_lost();
+			}
 			self.spaces.insert(space, open);
 			self.keep_in(space);
 			opened = true;
