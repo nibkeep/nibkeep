@@ -155,20 +155,29 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.filter(|followed| followed.group() != self.space)
 			.map(|followed| (followed.group(), followed))
 			.collect();
-		let same = following.len() == self.following.len()
-			&& following
-				.iter()
-				.zip(&self.following)
-				.all(|((group, new), (old_group, old))| {
-					group == old_group && new.same_changes(old)
-				});
-		if same {
+		if self.follows(following.values()) {
 			return Ok(());
 		}
 		// What it decided before, by the groups it followed then.
 		self.governance(keys)?;
 		self.following = following;
 		self.govern(keys)
+	}
+
+	/// Whether the groups followed are these, each with the same changes.
+	fn follows<'a>(&self, groups: impl ExactSizeIterator<Item = &'a Followed>) -> bool {
+		groups.len() == self.following.len()
+			&& groups.into_iter().all(|new| {
+				(self.following.get(&new.group())).is_some_and(|old| new.same_changes(old))
+			})
+	}
+
+	/// Whether following these groups instead of those followed now would have the log decide
+	/// again which changes count: not so before it follows any, as when a program opens the
+	/// space, whose changes count as they did when it was closed.
+	#[must_use]
+	pub fn would_decide_again(&self, groups: &[Followed]) -> bool {
+		!self.following.is_empty() && !self.follows(groups.iter())
 	}
 
 	/// For each of `facts`, in their order, the facts it builds on, by index, if the space
@@ -261,11 +270,23 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	) -> Result<BTreeSet<ChangeId>, LogError> {
 		let mut known = BTreeSet::new();
 		for parent in change.parents() {
-			for fact in self.frontier(*parent, view)? {
-				known.insert(fact);
-				if let Some(ancestors) = view.ancestors_of(&fact) {
-					known.extend(ancestors.iter().copied());
-				}
+			known.extend(self.known_by_parent(*parent, view)?);
+		}
+		Ok(known)
+	}
+
+	/// The governing changes, of those that `view` knows, that an accepted change is or builds
+	/// on.
+	pub(super) fn known_by_parent(
+		&self,
+		parent: ChangeId,
+		view: &View,
+	) -> Result<BTreeSet<ChangeId>, LogError> {
+		let mut known = BTreeSet::new();
+		for fact in self.frontier(parent, view)? {
+			known.insert(fact);
+			if let Some(ancestors) = view.ancestors_of(&fact) {
+				known.extend(ancestors.iter().copied());
 			}
 		}
 		Ok(known)
@@ -369,6 +390,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		change: &Change,
 		payload: Option<&Payload>,
 		(governance, view): (&Governance, &View),
+		had: impl FnMut(ChangeId) -> bool,
+	) -> Result<bool, LogError> {
+		let known = self.known_by(change, view)?;
+		self.counts_knowing(change, payload, (governance, view), &known, had)
+	}
+
+	/// As [`Log::counts_by_role`] says, `known` being the governing changes that the change
+	/// builds on.
+	pub(super) fn counts_knowing(
+		&self,
+		change: &Change,
+		payload: Option<&Payload>,
+		(governance, view): (&Governance, &View),
+		known: &BTreeSet<ChangeId>,
 		mut had: impl FnMut(ChangeId) -> bool,
 	) -> Result<bool, LogError> {
 		let author = change.author();
@@ -377,23 +412,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		if governance.is_ai_agent(author) && change.purges_or_seals() {
 			return Ok(false);
 		}
-		let known = self.known_by(change, view)?;
 		let moment = (change.timestamp(), change.purges_or_restores());
-		let Some(standing) = view.standing(author, &known, moment, &mut had) else {
+		let Some(standing) = view.standing(author, known, moment, &mut had) else {
 			return Ok(false);
 		};
-		let need = self.need_of(change, payload, &standing, (view, &known))?;
+		let need = self.need_of(change, payload, &standing, (view, known))?;
 		let (by_ancestors, lowered) = (standing.by_ancestors, standing.lowered);
 		// An AI agent's change counts only where the space allows AI agents at it, and stops
 		// counting as a removal does once the admins stop allowing them.
 		let (ai_by_ancestors, ai_lowered) = if governance.is_ai_agent(author) {
-			view.ai_allowed(&known, |sayer| !had(sayer))
+			view.ai_allowed(known, |sayer| !had(sayer))
 		} else {
 			(true, true)
 		};
 		// A device's change counts only where it holds the space at it, and stops counting
 		// as a removal does once a choice to drop it outranks the one it knew.
-		let (holds_by_ancestors, holds_lowered) = view.holds(author, &known, |sayer| !had(sayer));
+		let (holds_by_ancestors, holds_lowered) = view.holds(author, known, |sayer| !had(sayer));
 		if governance.is_accepted(change, &mut had)
 			&& need <= by_ancestors
 			&& ai_by_ancestors

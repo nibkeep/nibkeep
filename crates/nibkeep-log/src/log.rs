@@ -23,6 +23,7 @@ use crate::{
 pub use governance::Review;
 
 mod governance;
+mod purging;
 
 /// How many changes may wait for their parents unless [`Log::limit_waiting`] says
 /// otherwise.
