@@ -33,11 +33,14 @@ use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
 
-pub use packs::{Counts, Loose, Made, Packed, Packs, Spare};
+pub use packs::{By, Counts, Loose, Made, Packed, Packs, Spare};
+use purges::Naming;
+pub use purges::{Going, Left, StalePack};
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 
 mod packs;
+mod purges;
 mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's
@@ -1013,6 +1016,10 @@ impl StoredLog {
 		let rejected_before: BTreeSet<ChangeId> = self.log.rejected().keys().copied().collect();
 		let id = parcel.id();
 		self.waiting.last_wall = Some(wall_millis);
+		let naming = match self.going_with(parcel, keys)? {
+			Some(going) => self.recipes_naming(&going, keys)?,
+			None => Naming::new(),
+		};
 		let received = self.log.receive(parcel.clone(), keys, wall_millis);
 		let applied = self.log.take_applied();
 		if received == Err(LogError::Storage) {
@@ -1028,6 +1035,7 @@ impl StoredLog {
 			.collect();
 		let mut writes = Writes {
 			rejected,
+			purged_recipes: self.naming_gone(naming),
 			..Writes::default()
 		};
 		match &received {
@@ -1065,6 +1073,9 @@ impl StoredLog {
 			});
 		}
 		self.waiting.restored |= !destroyed.restored.is_empty();
+		if !destroyed.restored.blobs.is_empty() {
+			writes.wanted_recipes = self.recipes_wanted_again(keys)?;
+		}
 		for statement in &destroyed.statements {
 			writes.wrapped_keys.push((*statement, Vec::new()));
 		}
@@ -1579,6 +1590,10 @@ impl StoredLog {
 		self.check_not_in_batch()?;
 		self.changing(keys, |stored| {
 			stored.waiting.last_wall = Some(wall_millis);
+			let (named, of_secrets) = contents;
+			let ordinary = named.iter().copied().filter(|_| !of_secrets).collect();
+			let going = stored.going(statements, &ordinary, keys)?;
+			let naming = stored.recipes_naming(&going, keys)?;
 			let parcel = stored.log.purge_with_blobs(
 				author,
 				keys,
@@ -1590,6 +1605,7 @@ impl StoredLog {
 			let applied = stored.log.take_applied();
 			let mut writes = Writes {
 				changes: vec![parcel.clone()],
+				purged_recipes: stored.naming_gone(naming),
 				..Writes::default()
 			};
 			let purged_blobs = stored.save_destroyed(&mut writes, &applied, keys)?;

@@ -488,8 +488,7 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 	let [one, two, three] = [&first, &second, &third].map(|content| Hash::of(content));
 	let left = |purged: &[usize], contents: &[Hash]| {
 		let purged: Vec<StatementId> = purged.iter().map(|index| statements[*index]).collect();
-		let contents = contents.iter().copied().collect();
-		(stored.left_without_source(&purged, &contents, &phone.keys)).expect("reads")
+		phone.left_without(&stored, &purged, contents)
 	};
 	assert_eq!(left(&[0], &[one]), BTreeSet::from([two, three]));
 	// The third takes the second's new text too, which goes with the second.
@@ -572,18 +571,11 @@ fn a_version_stated_beside_a_purged_value_loses_its_recipe() {
 		.expect("commits");
 	assert!(parcel.recipe.is_some());
 	assert_eq!(
-		stored
-			.left_without_source(&[purged], &BTreeSet::new(), &phone.keys)
-			.expect("reads"),
+		phone.left_without(&stored, &[purged], &[]),
 		BTreeSet::from([hash])
 	);
 	// Another change of the same file takes nothing with it.
-	assert_eq!(
-		stored
-			.left_without_source(&[before], &BTreeSet::new(), &phone.keys)
-			.expect("reads"),
-		BTreeSet::new()
-	);
+	assert_eq!(phone.left_without(&stored, &[before], &[]), BTreeSet::new());
 }
 
 #[test]

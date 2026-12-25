@@ -54,6 +54,7 @@ mod policies;
 mod power_loss;
 mod purge;
 mod purge_behind;
+mod purging_versions;
 mod receiving;
 mod recovering;
 mod recovering_here;

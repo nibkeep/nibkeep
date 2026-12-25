@@ -18,9 +18,9 @@ use nibkeep_sync::{Transport, TransportError};
 use nibkeep_testkit::TestRng;
 
 /// One end of a connection in memory that sends only so many messages, and then closes.
-struct Cut {
-	pipe: Pipe,
-	budget: usize,
+pub(crate) struct Cut {
+	pub(crate) pipe: Pipe,
+	pub(crate) budget: usize,
 }
 
 impl Transport for Cut {

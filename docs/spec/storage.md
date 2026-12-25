@@ -266,7 +266,7 @@ CREATE TABLE change_keys (
 CREATE TABLE recipes (
     n INTEGER PRIMARY KEY,         -- a change
     sealed BLOB NOT NULL           -- its sealed recipe: the envelope's nonce, then its ciphertext; empty if
-                                   -- it named a purged content and was deleted for that
+                                   -- a purge that counts left it of no use, so that none is taken
 );
 
 CREATE TABLE packs (                       -- packs that the replica read back, or does not keep
@@ -373,15 +373,13 @@ CREATE TABLE kept (
 ) WITHOUT ROWID;
 CREATE INDEX kept_by_purge ON kept (purge);
 
-CREATE TABLE unfinished (
-    n INTEGER PRIMARY KEY          -- a purge that waits for another source of what it leaves ([Files and folders](files.md#7-purging-versions))
-);
-
 CREATE TABLE waits (
     since INTEGER PRIMARY KEY,     -- from when: milliseconds since 1970 (UTC)
     wait INTEGER NOT NULL          -- how long the device waits before purging from then on: milliseconds
 );
 ```
+
+A purge leaves a recipe of no use as [Files and folders](files.md#7-purging-versions) says.
 
 When a file was last opened decides, with the device's size, which files an everyday device keeps ([Storage policies](policies.md#6-what-a-replica-keeps)); it is never synced.
 
@@ -399,7 +397,7 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **Purging.** When a change that purges changes, statements or blobs is accepted, the sealed payloads, recipes and wrapped keys it destroys are deleted in the same transaction, and the write-ahead log is then checkpointed and truncated, so no copy remains in the files. If another program reading the database holds this up, the replica retries at each later save, and tells whether copies may remain.
 
-**Kept apart.** On a device that waits before purging ([technical design](../Technical-design.md#911-copies-that-wait)), what a purge destroys is moved into `kept` instead, in the transaction that would delete it, by the first purge that destroys it: a change as `[change, sealed payload or null, wrapped keys, sealed recipe or null]`, a secret statement or sealed blob as the array of its wrapped keys. It is read only to give it back or to destroy it. Given back, after a change that restores it came to count, it is taken in as if from another replica, and its row deleted. Destroyed, once the wait from `received` is over, its row is deleted and the write-ahead log checkpointed and truncated, as after a purge. A purge that must first find another source for versions it leaves moves what it destroys into `kept` too, on any device, with a row of `unfinished`, until that is done ([Files and folders](files.md#7-purging-versions)). Meanwhile the replica reads those versions from `kept`, and nothing else. The `waits` table, in the personal space's log file, holds the device's waits, outside the history, each from when the replica saw it: the wait in force at a time is that of the latest row at or before it, and none before the first.
+**Kept apart.** On a device that waits before purging ([technical design](../Technical-design.md#911-copies-that-wait)), what a purge destroys is moved into `kept` instead, in the transaction that would delete it, by the first purge that destroys it: a change as `[change, sealed payload or null, wrapped keys, sealed recipe or null]`, a secret statement or sealed blob as the array of its wrapped keys. It is read only to give it back or to destroy it. Given back, after a change that restores it came to count, it is taken in as if from another replica, and its row deleted. Destroyed, once the wait from `received` is over, its row is deleted and the write-ahead log checkpointed and truncated, as after a purge. The `waits` table, in the personal space's log file, holds the device's waits, outside the history, each from when the replica saw it: the wait in force at a time is that of the latest row at or before it, and none before the first.
 
 **Tags.** Each change is stored with a tag, the first 16 bytes of `BLAKE3-keyed-hash(key, change)` of its canonical encoding, under the key derived from the replica's storage key ([Keys](keys.md#2-contents)) with the context `nibkeep 2026-10 stored changes`. As the storage key never leaves the replica, the tag shows that the replica stored the change itself, after checking it.
 

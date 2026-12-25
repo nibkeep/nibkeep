@@ -423,7 +423,7 @@ impl Devices {
 	}
 
 	/// The libraries of two devices, at once.
-	fn two(&mut self, a: usize, b: usize) -> (&mut Library, &mut Library) {
+	pub(crate) fn two(&mut self, a: usize, b: usize) -> (&mut Library, &mut Library) {
 		if a < b {
 			let (left, right) = self.libraries.split_at_mut(b);
 			(&mut left[a], &mut right[0])

@@ -12,6 +12,7 @@ use nibkeep_log::ChangeId;
 use nibkeep_time::Timestamp;
 
 use super::Library;
+use super::readable::Unreadable;
 use super::sync::Replica;
 use crate::NodeError;
 
@@ -369,14 +370,16 @@ impl Library {
 	/// members, as an admin of it. Only those that accepting makes count are accepted, as
 	/// [`SetAside::acceptable`] says: never one that governs the space, nor one of a key that
 	/// no replica of the space has. Returns how many were accepted. The person confirms
-	/// before the call, having seen what they do.
+	/// before the call, having seen what they do. An accepted purge leaves every other version
+	/// of a file readable, as one made here does.
 	///
 	/// # Errors
 	///
 	/// Returns [`NodeError::AiAgentMayNot`] for an AI agent's replica,
 	/// [`NodeError::Revoked`] if this replica was revoked, [`NodeError::AdminsOnly`] in a
-	/// space with members if its member is no admin there, and an error if the space cannot
-	/// be read or the change saved.
+	/// space with members if its member is no admin there, [`NodeError::NotHere`] if one of the
+	/// changes purges what a version is read from that this device does not hold, and an error
+	/// if the space cannot be read or the change saved.
 	pub fn accept_set_aside_in(
 		&mut self,
 		space: SpaceId,
@@ -405,6 +408,13 @@ impl Library {
 			.collect();
 		let accepted = operations.len();
 		if accepted > 0 {
+			self.take_in_packs(space, (u64::MAX, &|| false))?;
+			let open = self.space(space)?;
+			let purges = open.stored.log().purges_among(changes)?;
+			if !purges.is_empty() {
+				let going = open.stored.going_by(&purges, &open.keys)?;
+				self.give_sources(space, (&going, Unreadable::Refuse), wall_millis, rng)?;
+			}
 			self.commit(space, operations, wall_millis, rng)?;
 			// What the accepted changes held may define types, or change the languages.
 			self.read_again(space)?;

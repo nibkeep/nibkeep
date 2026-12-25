@@ -17,6 +17,7 @@ use nibkeep_std::{CHECKOUT, CONTENT, HOLDS, ORIGIN, PACK};
 use nibkeep_versions::{Added, Base, Pack, Packing, RecipeReader};
 
 use super::StoredLog;
+use super::purges::Going;
 use super::versions::{ContentReader, Text, With, stated_length};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
@@ -31,12 +32,12 @@ const READ_LEN: usize = 256 * 1024;
 
 /// A version of a file, as a statement about it says.
 #[derive(Clone, Copy, Debug)]
-struct Version {
+pub(super) struct Version {
 	statement: StatementId,
 	/// The change that the statement is recorded by, and its number.
 	change: Hash,
 	number: i64,
-	content: Hash,
+	pub(super) content: Hash,
 	length: Option<u64>,
 	is_current: bool,
 }
@@ -66,6 +67,31 @@ pub enum Packed {
 	Not,
 	/// The pack would not be so much smaller than what it replaces as it was to be.
 	TooLittle,
+}
+
+/// Who makes a pack: the signing key, and the space's keys.
+pub type By<'a> = (&'a SigningKey, &'a SpaceKeys);
+
+/// Which versions of a file go into a pack.
+#[derive(Clone, Copy)]
+pub(super) struct Which<'a> {
+	pub(super) file: EntityId,
+	/// How many times less than what it replaces it is to take, or 0 for any room.
+	pub(super) shrinks_by: u64,
+	/// These alone, whatever else gives them, or else the file's old ones that no pack covers
+	/// and its current ones are not read from.
+	pub(super) these: Option<&'a BTreeSet<StatementId>>,
+	/// What the pack is not to be, as a purge takes a content everywhere.
+	pub(super) not: Option<&'a BTreeSet<Hash>>,
+}
+
+/// A pack that a statement about a file says to give a content.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct About {
+	pub(super) statement: StatementId,
+	pub(super) content: Hash,
+	/// Whether the replica holds it, and the content came back from it.
+	pub(super) gives: bool,
 }
 
 /// How much the log knows of a file ([`StoredLog::with_versions`]).
@@ -139,6 +165,8 @@ pub struct Packs<'a> {
 	texts: BTreeMap<Hash, Vec<Hash>>,
 	/// Whether each entity only records where a copy of a file is.
 	of_copies: RefCell<BTreeMap<EntityId, bool>>,
+	/// What a purge is about to take, packs among it, if one is.
+	going: Option<&'a Going>,
 }
 
 /// A pack of a file, with what the replica knows of it.
@@ -176,6 +204,19 @@ impl std::fmt::Debug for Packs<'_> {
 	}
 }
 
+impl<'a> Packs<'a> {
+	/// The same, as they are once a purge took what it takes: none that it takes is there.
+	#[must_use]
+	pub fn once_purged(self, going: Option<&'a Going>) -> Self {
+		Self {
+			of_files: RefCell::default(),
+			named: RefCell::default(),
+			going,
+			..self
+		}
+	}
+}
+
 impl Packs<'_> {
 	/// The packs of a file.
 	fn of(&self, file: EntityId) -> Result<Rc<[Known]>, StoreError> {
@@ -183,6 +224,12 @@ impl Packs<'_> {
 			return Ok(Rc::clone(known));
 		}
 		let mut known = self.stored.packs_known(file)?;
+		if let Some(going) = self.going {
+			known.retain(|pack| {
+				self.stored
+					.is_pack_left(pack.statement, &pack.content, going)
+			});
+		}
 		match self.view {
 			View::Here => {}
 			View::Elsewhere(is_there) => {
@@ -622,6 +669,7 @@ impl StoredLog {
 			of_files: RefCell::default(),
 			named: RefCell::default(),
 			of_copies: RefCell::default(),
+			going: None,
 			texts,
 		}
 	}
@@ -688,7 +736,7 @@ impl StoredLog {
 
 	/// The contents that a change states, each with the statement, in fields of any kind: none
 	/// if the replica cannot read what it says.
-	fn contents_stated_by(
+	pub(super) fn contents_stated_by(
 		&self,
 		change: Hash,
 		keys: &SpaceKeys,
@@ -706,7 +754,7 @@ impl StoredLog {
 	}
 
 	/// The versions that a pack covers, and whether each change that it names made one of them.
-	fn covered(&self, pack: &PackOf) -> Result<(Vec<Version>, bool), StoreError> {
+	pub(super) fn covered(&self, pack: &PackOf) -> Result<(Vec<Version>, bool), StoreError> {
 		let changes: LogChanges<'_> = LogChanges::of(&self.log);
 		let (mut covered, mut named) = (Vec::new(), BTreeSet::new());
 		for version in self.versions_of(pack.file)? {
@@ -775,7 +823,7 @@ impl StoredLog {
 
 	/// The sealed copies of a pack that the replica holds, with their keys: the one that was
 	/// read back alone, if the replica holds that.
-	fn copies_of_pack(
+	pub(super) fn copies_of_pack(
 		&self,
 		pack: &Hash,
 		read_back: Option<Hash>,
@@ -787,7 +835,7 @@ impl StoredLog {
 
 	/// Opens a content of this length, if the statement gives one, from a pack: `None` if the
 	/// pack does not read, or says that it holds none such.
-	fn open_packed(
+	pub(super) fn open_packed(
 		&self,
 		(pack, read_back): (&Hash, Option<Hash>),
 		(content, length): (&Hash, Option<u64>),
@@ -842,6 +890,12 @@ impl StoredLog {
 	/// The packs that give a content, by the hashes of their contents: those that the replica
 	/// reads it from, and those that say they hold it and that the replica holds no copy of.
 	pub(super) fn packs_with(&self, content: &Hash) -> Result<Vec<Hash>, StoreError> {
+		let about = self.packs_about(content)?;
+		Ok(about.into_iter().map(|pack| pack.content).collect())
+	}
+
+	/// As [`StoredLog::packs_with`] says, each with the statement that refers to it.
+	pub(super) fn packs_about(&self, content: &Hash) -> Result<Vec<About>, StoreError> {
 		let (mut reads, mut said) = (Vec::new(), Vec::new());
 		for stated in self.postings().holding(content)? {
 			let statement = &stated.statement;
@@ -855,12 +909,17 @@ impl StoredLog {
 			}
 			for pack in packs_of(self.log.state(), &changes, statement.entity)? {
 				let known = (known.iter()).find(|known| known.statement == pack.statement);
+				let about = |gives| About {
+					statement: pack.statement,
+					content: pack.content,
+					gives,
+				};
 				if known.is_some_and(|known| known.gives(statement.id)) {
-					reads.push(pack.content);
+					reads.push(about(true));
 				} else if known.is_none_or(|known| known.held.is_none())
 					&& (pack.covers(statement.id, self.log.state(), &changes)?).is_some()
 				{
-					said.push(pack.content);
+					said.push(about(false));
 				}
 			}
 		}
@@ -1255,7 +1314,7 @@ impl StoredLog {
 	}
 
 	/// Whether an entity only records where a plain copy of a file is, or was found.
-	fn is_of_a_copy(&self, entity: EntityId) -> Result<bool, StoreError> {
+	pub(super) fn is_of_a_copy(&self, entity: EntityId) -> Result<bool, StoreError> {
 		let types = self.log.state().types(entity)?;
 		Ok(types.contains(&CHECKOUT) || types.contains(&ORIGIN))
 	}
@@ -1304,17 +1363,39 @@ impl StoredLog {
 	/// Returns an error if a blob cannot be read, or the pack cannot be written.
 	pub fn pack_versions(
 		&mut self,
-		(author, keys): (&SigningKey, &SpaceKeys),
+		by: By<'_>,
 		(file, shrinks_by): (EntityId, u64),
-		(wall_millis, stop): (u64, &dyn Fn() -> bool),
+		clock: (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
 	) -> Result<Packed, StoreError> {
+		let which = Which {
+			file,
+			shrinks_by,
+			these: None,
+			not: None,
+		};
+		Ok(match self.pack(by, which, clock, rng)? {
+			Ok((made, _)) => Packed::Made(made),
+			Err(why) => why,
+		})
+	}
+
+	/// Seals a pack of these versions of a file, and states it: what was made, with the hash of
+	/// the pack's content, or why none was.
+	pub(super) fn pack(
+		&mut self,
+		(author, keys): By<'_>,
+		which: Which<'_>,
+		(wall_millis, stop): (u64, &dyn Fn() -> bool),
+		rng: &mut impl CryptoRng,
+	) -> Result<Result<(Made, Hash), Packed>, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
-		let sealed = match self.seal_pack((file, shrinks_by), keys, (wall_millis, stop), rng) {
+		let file = which.file;
+		let sealed = match self.seal_pack(which, keys, (wall_millis, stop), rng) {
 			Ok(Ok(sealed)) => sealed,
-			Ok(Err(why)) => return Ok(why),
-			Err(_) if stop() => return Ok(Packed::Not),
+			Ok(Err(why)) => return Ok(Err(why)),
+			Err(_) if stop() => return Ok(Err(Packed::Not)),
 			Err(error) => return Err(error),
 		};
 		let SealedPack {
@@ -1331,7 +1412,8 @@ impl StoredLog {
 			let made_by = stated_by(self.log.state(), &changes, version.statement)?;
 			names.extend(made_by.first().copied());
 		}
-		let value = Value::content_of(text.content(), length);
+		let pack = text.content();
+		let value = Value::content_of(pack, length);
 		let statement = Statement::new(StatementId::random(rng), file, PACK, value)
 			.with_qualifiers(Qualifiers::new().with(HOLDS, holding(names)));
 		let blob = self.keep_text(text, written, keys)?;
@@ -1345,19 +1427,20 @@ impl StoredLog {
 		let operations = vec![Operation::assert(statement)];
 		let committed = self.commit_version(author, keys, (operations, with), wall_millis, rng);
 		self.settle_text(&blob);
-		Ok(Packed::Made(Made {
+		let made = Made {
 			change: committed?.id(),
 			versions: versions.len(),
 			length,
 			sealed: size,
 			replaces,
-		}))
+		};
+		Ok(Ok((made, pack)))
 	}
 
 	/// Seals a pack of old versions of a file, once all come back from it, or says why not.
 	fn seal_pack(
 		&self,
-		(file, shrinks_by): (EntityId, u64),
+		which: Which<'_>,
 		keys: &SpaceKeys,
 		(wall_millis, stop): (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
@@ -1366,7 +1449,7 @@ impl StoredLog {
 			packing,
 			versions,
 			replaces,
-		} = self.packing((file, shrinks_by), keys, stop)?;
+		} = self.packing(which, keys, stop)?;
 		if versions.len() < 2 {
 			return Ok(Err(Packed::Not));
 		}
@@ -1398,8 +1481,11 @@ impl StoredLog {
 		// Only as it is sealed: the lists of pieces are much longer than the text in a pack of
 		// many versions, and shrink to little, as each is nearly the one before.
 		let size = written.size()?;
-		if size.saturating_mul(shrinks_by) > replaces {
+		if size.saturating_mul(which.shrinks_by) > replaces {
 			return Ok(Err(Packed::TooLittle));
+		}
+		if which.not.is_some_and(|not| not.contains(&sealed.content)) {
+			return Ok(Err(Packed::Not));
 		}
 		let read = || -> io::Result<BlobReader<HeldBlob>> {
 			BlobReader::new(&key, sealed.content, written.open()?)
@@ -1423,13 +1509,25 @@ impl StoredLog {
 	/// that are sealed whole, if what they have in common is far too little.
 	fn packing(
 		&self,
-		(file, shrinks_by): (EntityId, u64),
+		which: Which<'_>,
 		keys: &SpaceKeys,
 		stop: &dyn Fn() -> bool,
 	) -> Result<PutTogether, StoreError> {
+		let Which {
+			file,
+			shrinks_by,
+			these,
+			..
+		} = which;
 		let versions = self.versions_of(file)?;
-		let kept = self.kept_for_current(&versions, keys)?;
-		let covered = self.covered_by_any(file)?;
+		let (kept, covered) = if these.is_some() {
+			(BTreeSet::new(), BTreeSet::new())
+		} else {
+			(
+				self.kept_for_current(&versions, keys)?,
+				self.covered_by_any(file)?,
+			)
+		};
 		let mut packing = Packing::default();
 		let mut held = Vec::new();
 		// What it replaces, sealed; and of that, the whole versions and new texts as they are.
@@ -1440,10 +1538,12 @@ impl StoredLog {
 			if version.is_current
 				|| kept.contains(&version.content)
 				|| covered.contains(&version.statement)
+				|| these.is_some_and(|these| !these.contains(&version.statement))
 			{
 				continue;
 			}
-			let recipe = if self.held_as(&version.content, false) {
+			// A recipe may name the new text of a version that is left out.
+			let recipe = if these.is_some() || self.held_as(&version.content, false) {
 				None
 			} else {
 				self.recipe_with(version.change, keys)?

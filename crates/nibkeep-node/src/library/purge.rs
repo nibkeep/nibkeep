@@ -16,6 +16,7 @@ use nibkeep_model::{FieldName, Value, fields};
 use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PACK, PATH};
 
 use super::Library;
+use super::readable::Unreadable;
 use crate::NodeError;
 
 /// What a purge takes away: the statements of the values, current or past, and how many
@@ -124,6 +125,34 @@ impl Library {
 		field: &FieldName,
 		value: Option<&Value>,
 	) -> Result<Purge, NodeError> {
+		self.find_purge(space, entity, field, value.map(std::slice::from_ref))
+	}
+
+	/// What purging these values of an entity's field together would take away, such as some
+	/// versions of a file, as [`Library::purgeable`] says for one.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Library::purgeable`]: [`NodeError::NoValue`] too if the entity
+	/// lacks one of the values, or none is given.
+	pub fn purgeable_values(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		field: &FieldName,
+		values: &[Value],
+	) -> Result<Purge, NodeError> {
+		self.find_purge(space, entity, field, Some(values))
+	}
+
+	/// What purging these values of a field would take away, or every value.
+	fn find_purge(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		field: &FieldName,
+		values: Option<&[Value]>,
+	) -> Result<Purge, NodeError> {
 		let open = self.space(space)?;
 		// Values written before their field was secret are plain, and show; sealed ones
 		// show only once they are unlocked.
@@ -136,17 +165,20 @@ impl Library {
 		let log = open.stored.log();
 		let state = log.state();
 		let mut statements = Vec::new();
+		let mut lacking: Vec<&Value> = values.unwrap_or_default().iter().collect();
 		for entity in state.merged(state.canonical(entity)?)? {
 			for id in state.storage().of_field(entity, field)? {
 				let Some(statement) = state.statement(id)? else {
 					continue;
 				};
-				if value.is_none_or(|value| statement.value.is_same(value)) {
+				let is_named = |value: &Value| statement.value.is_same(value);
+				if values.is_none_or(|values| values.iter().any(is_named)) {
 					statements.push(id);
+					lacking.retain(|value| !is_named(value));
 				}
 			}
 		}
-		if statements.is_empty() {
+		if statements.is_empty() || !lacking.is_empty() {
 			return Err(NodeError::NoValue(field.clone()));
 		}
 		with_migrated_from(state, &mut statements)?;
@@ -327,7 +359,37 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Purge, NodeError> {
-		let mut purge = self.purgeable(space, entity, field, value)?;
+		let purge = self.purgeable(space, entity, field, value)?;
+		self.purge_found(space, purge, wall_millis, rng)
+	}
+
+	/// Purges these values of an entity's field for good, in one change, as [`Library::purge`]
+	/// does with one: where they are versions of a file, those that stay get another source
+	/// once, not after each.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Library::purgeable_values`] and [`Library::purge`].
+	pub fn purge_values(
+		&mut self,
+		space: SpaceId,
+		(entity, field): (EntityId, &FieldName),
+		values: &[Value],
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Purge, NodeError> {
+		let purge = self.purgeable_values(space, entity, field, values)?;
+		self.purge_found(space, purge, wall_millis, rng)
+	}
+
+	/// Purges what was found to go with the values that a person named.
+	fn purge_found(
+		&mut self,
+		space: SpaceId,
+		mut purge: Purge,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Purge, NodeError> {
 		self.check_not_revoked(space)?;
 		self.check_not_ai_agent("purge")?;
 		let (deleted, blobs) = self.purge_statements(
@@ -344,10 +406,9 @@ impl Library {
 		Ok(purge)
 	}
 
-	/// Seals whole, before a purge of statements and contents of a space, each version of a file
-	/// that stays and that nothing could read after it, as its recipe goes with a change that
-	/// is purged, or names what is. Refuses, before anything is sealed, a purge that would
-	/// lose a version that this device cannot read.
+	/// Gives each version of a file that stays another source, before a purge of statements and
+	/// contents of a space takes the one it is read from ([`Library::give_sources`]). Refuses,
+	/// before anything is sealed, a purge that would lose a version that this device cannot read.
 	fn keep_readable(
 		&mut self,
 		space: SpaceId,
@@ -356,20 +417,13 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
+		// What the packs give that came tells what the purge leaves without a source.
+		self.take_in_packs(space, (u64::MAX, &|| false))?;
 		let open = self.space(space)?;
 		// A purge of a content sealed for the secrets destroys keys of that kind alone.
-		let going = contents.iter().copied().filter(|_| !of_secrets).collect();
-		let left = (open.stored).left_without_source(statements, &going, &open.keys)?;
-		for content in &left {
-			if !open.holds_ordinary(content)? {
-				return Err(NodeError::NotHere(content.to_string()));
-			}
-		}
-		for content in left {
-			let reader = self.space(space)?.open_ordinary(&content)?;
-			self.import_blob(space, reader, wall_millis, rng)?;
-		}
-		Ok(())
+		let contents = contents.iter().copied().filter(|_| !of_secrets).collect();
+		let going = open.stored.going(statements, &contents, &open.keys)?;
+		self.give_sources(space, (&going, Unreadable::Refuse), wall_millis, rng)
 	}
 
 	/// Purges statements of a space, and the sealed copies of `contents` of the kind that

@@ -193,7 +193,7 @@ The keys only claim to be of that content (section 6), so a replica first reads 
 - A blob that it does not hold, it purges by its key's word, as it can read nothing else.
 - It refuses the purge if the keys of a blob that it cannot read disagree on the content, and it has the blob's file, or the latest account of another replica or of a backup lists the blob (section 11). A replica that can read it purges the content.
 
-**Purging some versions of a file** may destroy what its other versions are read from. A replica that accepts such a purge first makes sure that they stay readable, as [Files and folders](files.md#7-purging-versions) says.
+**Purging some versions of a file** may destroy what its other versions are read from. So a replica gives those another source first, whether it makes the purge or receives it, and may take in one that it received only as the sync ends ([Files and folders](files.md#7-purging-versions)).
 
 **Purging a value** means purging every change that asserted it: a text edited five times was asserted five times. A replica finds the changes it can see:
 

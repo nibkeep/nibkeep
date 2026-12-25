@@ -68,6 +68,7 @@ pub(crate) mod planner;
 pub(crate) mod policies;
 pub(crate) mod protection;
 pub(crate) mod purge;
+pub(crate) mod readable;
 pub(crate) mod recovering;
 pub(crate) mod recovery;
 pub(crate) mod removal;
@@ -1536,6 +1537,14 @@ impl Library {
 		// away or delete the library's own records, which every replica would take.
 		if self.is_ai_agent()? {
 			self.check_ai_agents_operations(space, &operations)?;
+		}
+		let log = self.space(space)?.stored.log();
+		let mut governs = false;
+		for operation in &operations {
+			governs = governs || log.governs(operation)?;
+		}
+		if governs {
+			self.ready_for_set_aside_purges(space, wall_millis, rng);
 		}
 		let open = self
 			.spaces

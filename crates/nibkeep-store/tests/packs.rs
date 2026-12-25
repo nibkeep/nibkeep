@@ -19,7 +19,7 @@ const KEEPS: &dyn Fn(Option<u64>) -> bool = &|_| true;
 const ON: &dyn Fn() -> bool = &|| false;
 
 impl Device {
-	fn pack(&mut self, stored: &mut StoredLog, file: &File) -> Option<Made> {
+	pub(crate) fn pack(&mut self, stored: &mut StoredLog, file: &File) -> Option<Made> {
 		let by = (&self.author, &self.keys);
 		let packed = stored.pack_versions(by, (file.entity, 0), (start(), ON), &mut self.rng);
 		match packed.expect("packs") {
@@ -29,7 +29,7 @@ impl Device {
 		}
 	}
 
-	fn take_in(&self, stored: &mut StoredLog) -> usize {
+	pub(crate) fn take_in(&self, stored: &mut StoredLog) -> usize {
 		(stored
 			.take_in_packs(&self.keys, KEEPS, (u64::MAX, ON))
 			.expect("reads"))
@@ -37,7 +37,7 @@ impl Device {
 	}
 
 	/// Lets go of all that packs make spare: how many recipes and blobs went.
-	fn spare(&self, stored: &mut StoredLog) -> (usize, usize) {
+	pub(crate) fn spare(&self, stored: &mut StoredLog) -> (usize, usize) {
 		let spare = stored.packs(&self.keys).spare().expect("reads");
 		let recipes = stored
 			.drop_spare_recipes(&self.keys, &spare)
@@ -80,7 +80,7 @@ fn contents_of(spare: &Spare) -> Vec<Hash> {
 
 /// Sends another device of the space what it lacks: the changes with their recipes, and the
 /// blobs' keys and those blobs that `sends` picks by their contents.
-fn hand_over(
+pub(crate) fn hand_over(
 	from: &StoredLog,
 	(to, stored): (&Device, &mut StoredLog),
 	sends: impl Fn(&Hash) -> bool,
@@ -125,7 +125,7 @@ fn incomplete(stored: &StoredLog) -> usize {
 }
 
 /// The contents of the packs that statements refer to.
-fn packs(stored: &StoredLog) -> BTreeSet<Hash> {
+pub(crate) fn packs(stored: &StoredLog) -> BTreeSet<Hash> {
 	use nibkeep_model::storage::Statements as _;
 	(stored
 		.log()
@@ -406,20 +406,12 @@ fn a_purge_takes_the_packs_of_a_version_and_leaves_the_others_without_them() {
 	let [(_, pack)] = packs[..] else {
 		panic!("one covers it: {packs:?}");
 	};
-	let left = stored
-		.left_without_source(
-			&[statements[3], packs[0].0],
-			&BTreeSet::from([versions[3], pack]),
-			&phone.keys,
-		)
-		.expect("reads");
+	let left = phone.left_without(&stored, &[statements[3], packs[0].0], &[versions[3], pack]);
 	let packed: BTreeSet<Hash> = versions[..made.versions].iter().copied().collect();
 	assert_eq!(left.len(), made.versions - 1);
 	assert!(left.is_subset(&packed) && !left.contains(&versions[3]));
 	// A purge of the pack alone leaves every version that it held.
-	let left = stored
-		.left_without_source(&[packs[0].0], &BTreeSet::from([pack]), &phone.keys)
-		.expect("reads");
+	let left = phone.left_without(&stored, &[packs[0].0], &[pack]);
 	assert_eq!(left, packed);
 }
 

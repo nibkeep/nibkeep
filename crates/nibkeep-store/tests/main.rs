@@ -10,6 +10,7 @@ mod lines;
 mod packs;
 mod pending;
 mod power_loss;
+mod purges;
 mod recipes;
 mod repair;
 mod search;
