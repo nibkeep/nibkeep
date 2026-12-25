@@ -15,6 +15,7 @@ use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::{About, Held, Origin, Recorded, Removal, Scope, Statements};
 use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value, fields};
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
 
@@ -24,7 +25,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 7;
+const FORMAT: i64 = 8;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -206,7 +207,9 @@ const TABLES: &str = "
 /// null sorts first, so that reading them passes over none of the earlier ones. References are
 /// found by their field, then by what they refer to, so that where everything was is read
 /// without the rest. What is of a type is found so too: a space holds a commit for each time
-/// its folders were committed, which reading its files and folders passes over.
+/// its folders were committed, which reading its files and folders passes over. The packs and
+/// the versions of files, current or not, stand apart by their entities ([`Listed`]), so that
+/// looking for old versions to pack passes over nothing else.
 const INDEXES: &str = "
 	CREATE INDEX IF NOT EXISTS statements_of_field ON statements (entity, field, superseded);
 	CREATE INDEX IF NOT EXISTS statements_by_reference ON statements (field, reference)
@@ -214,6 +217,8 @@ const INDEXES: &str = "
 	CREATE INDEX IF NOT EXISTS statements_in_field ON statements (field)
 		WHERE superseded IS NULL;
 	CREATE INDEX IF NOT EXISTS statements_of_type ON statements (type) WHERE type IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS packs_of ON statements (entity) WHERE field = 1;
+	CREATE INDEX IF NOT EXISTS versions_of ON statements (entity) WHERE field = 2;
 	CREATE INDEX IF NOT EXISTS statements_replaced_by ON statements (replaced_by)
 		WHERE replaced_by IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS replaced_by ON replaced (replaced);
@@ -225,6 +230,20 @@ const INDEXES: &str = "
 	CREATE INDEX IF NOT EXISTS noted_conflicts ON noted_values (entity, field)
 		WHERE conflict = 1;
 ";
+
+/// A field that has the same number in every state file, so that an index of [`INDEXES`] holds
+/// its statements alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+	/// The packs of files' versions.
+	Packs = 1,
+	/// The contents of files.
+	Versions = 2,
+}
+
+impl Listed {
+	const ALL: [(Self, FieldName); 2] = [(Self::Packs, PACK), (Self::Versions, CONTENT)];
+}
 
 /// The field of a commit's folder, which every commit has a value of
 /// (`docs/spec/files.md`, section 8).
@@ -962,34 +981,23 @@ impl StateFile {
 		Ok(all)
 	}
 
-	/// How many statements the file holds of an entity's field, current or replaced.
-	pub(crate) fn count_held(
-		&self,
-		entity: EntityId,
-		field: &FieldName,
-	) -> Result<usize, StoreError> {
-		self.count(
-			"SELECT count(*) FROM statements WHERE entity = ?1 AND field = ?2",
-			params![self.held_number(entity)?, self.held_field(field)?],
-		)
-	}
-
 	/// The entities with more than `least` statements of a field, current or replaced, with how
-	/// many each has: by going through an index alone, but all of it.
+	/// many each has: by going through the index of that field alone.
 	pub(crate) fn with_more_than(
 		&self,
 		least: usize,
-		field: &FieldName,
+		field: Listed,
 	) -> Result<Vec<(EntityId, usize)>, StoreError> {
+		// The number stands in the query itself, as SQLite takes such an index for no other.
+		let field = field as i64;
 		self.query(
-			"SELECT id, statements FROM
-				(SELECT entity, count(*) AS statements FROM statements WHERE field = ?1
-					GROUP BY entity HAVING statements > ?2)
-				JOIN entities ON n = entity ORDER BY id",
-			params![
-				self.held_field(field)?,
-				i64::try_from(least).unwrap_or(i64::MAX)
-			],
+			&format!(
+				"SELECT id, statements FROM
+					(SELECT entity, count(*) AS statements FROM statements WHERE field = {field}
+						GROUP BY entity HAVING statements > ?1)
+					JOIN entities ON n = entity ORDER BY id"
+			),
+			[i64::try_from(least).unwrap_or(i64::MAX)],
 			|row| {
 				let count: i64 = row.get(1).map_err(database_error)?;
 				Ok((entity_id(row, 0)?, usize::try_from(count).unwrap_or(0)))
@@ -1476,6 +1484,14 @@ fn open_database(
 				return Err(damaged("it has tables but no format version"));
 			}
 			transaction.execute_batch(TABLES).map_err(database_error)?;
+			for (listed, field) in Listed::ALL {
+				transaction
+					.execute(
+						"INSERT INTO fields (n, name) VALUES (?1, ?2)",
+						params![listed as i64, field.as_str()],
+					)
+					.map_err(database_error)?;
+			}
 			transaction.execute_batch(INDEXES).map_err(database_error)?;
 			transaction
 				.pragma_update(None, "user_version", FORMAT)
@@ -2070,8 +2086,9 @@ impl Statements for StateFile {
 		)
 	}
 
-	/// Every field that the file numbered. That may be one more than its statements have, if a
-	/// faulty replica gave the ID of one to a statement of another field.
+	/// Every field that the file numbered. That is more than its statements have where it lacks
+	/// one of those numbered beforehand, or a faulty replica gave the ID of a statement to one
+	/// of another field.
 	fn field_names(&self) -> Result<Vec<FieldName>, StoreError> {
 		self.query("SELECT name FROM fields ORDER BY name", [], |row| {
 			field_name(row, 0)

@@ -1135,7 +1135,7 @@ A version is saved fast rather than small: a text of 55 KB is sealed whole again
 - **Comparing, not hashing.** Hashing each version of a large file would take minutes: 9,000 versions of 100 MB are 900 GB. A device that holds the old pieces compares them with the pack's, each range of text once, which takes about as long as reading both.
 - **Small packs go to every device,** those of at most 3 MiB before they are compressed, some 1 MiB after, as they take less than the records of the versions they hold.
 - **What is spare goes soon.** The device needs no other's proof, as it read the pack itself, so it does not wait before that either, as it does before a purge. Only the wrapped keys of the old blobs stay, some 150 bytes each.
-- **Looking costs little.** Finding what a pack makes spare reads every version of the file, 10,000 in half a second. So a device notes when nothing was left to do for a file, and reads it again only once it has another version or pack. It also notes at how many versions a pack can be due.
+- **Looking costs little.** Finding what a pack makes spare reads every version of the file, 10,000 in half a second. So a device notes when nothing was left to do for a file, and reads it again only once it has another pack, or a purge took something. It also notes at how many versions a pack can be due.
 - **A pack is not made again,** as a new one would travel to every device each time.
 
 **Purging some versions of a file** is packing the others ([specification](spec/files.md#7-purging-versions)). The device that purges first seals a pack of the versions left. Then it destroys every blob, recipe and pack that holds a purged one.

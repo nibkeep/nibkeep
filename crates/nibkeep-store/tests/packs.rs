@@ -39,9 +39,7 @@ impl Device {
 	/// Lets go of all that packs make spare: how many recipes and blobs went.
 	pub(crate) fn spare(&self, stored: &mut StoredLog) -> (usize, usize) {
 		let spare = stored.packs(&self.keys).spare().expect("reads");
-		let recipes = stored
-			.drop_spare_recipes(&self.keys, &spare)
-			.expect("drops");
+		let recipes = stored.drop_spare_recipes(&self.keys).expect("drops");
 		assert_eq!(recipes, spare.recipes.len());
 		let sealed: Vec<Hash> = spare.blobs.into_keys().collect();
 		for sealed in &sealed {
@@ -618,6 +616,43 @@ fn what_becomes_spare_later_is_found() {
 	assert_eq!(phone.spare(&mut stored), (0, 0));
 	for version in &versions {
 		phone.read(&stored, version).expect("opens");
+	}
+}
+
+/// How much a look at the packs reads of the state, in SQLite's steps, once a version was saved
+/// since the last: after `edits` versions, with the blobs that the pack made spare there still
+/// or not.
+fn read_by_a_look(edits: usize, blobs_wait: bool) -> u64 {
+	let mut phone = Device::new(&format!("packs look {edits} {blobs_wait}"));
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	phone.edit(&mut stored, &mut file, ("the page", edits));
+	phone.pack(&mut stored, &file).expect("makes one");
+	let steps = |stored: &StoredLog| stored.log().state().storage().ordinary().steps();
+	let look = |phone: &Device, stored: &mut StoredLog| {
+		let before = steps(stored);
+		phone.take_in(stored);
+		let dropped = stored.drop_spare_recipes(&phone.keys).expect("drops");
+		(dropped, steps(stored) - before)
+	};
+	assert!(look(&phone, &mut stored).0 > 0);
+	if !blobs_wait {
+		assert!(phone.spare(&mut stored).1 > 0);
+	}
+	assert_eq!(look(&phone, &mut stored).0, 0);
+	assert_eq!(blobs_wait, phone.spare(&mut stored).1 > 0);
+	look(&phone, &mut stored);
+	phone.edit(&mut stored, &mut file, ("another page", 1));
+	let (dropped, read) = look(&phone, &mut stored);
+	assert_eq!(dropped, 0);
+	read
+}
+
+#[test]
+fn a_look_at_the_packs_reads_no_old_version_again() {
+	for blobs_wait in [false, true] {
+		let [few, many] = [70, 210].map(|edits| read_by_a_look(edits, blobs_wait));
+		assert_eq!(few, many, "blobs wait: {blobs_wait}");
 	}
 }
 
