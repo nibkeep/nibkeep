@@ -629,6 +629,9 @@ pub enum Command {
 	/// one of the type's, or else of the other types that its entities have, as an audiobook
 	/// can be an edition too; which one a short name finds can change with the entities, so
 	/// scripts give full names, such as `std.published`.
+	///
+	/// `nib list folder` lists the folders by their paths in the space, as nib clone takes
+	/// them, and says where this device keeps each that has a copy here.
 	List {
 		/// The type.
 		#[arg(value_name = "TYPE")]
@@ -5279,6 +5282,7 @@ fn candidates_named<E: Environment>(
 			name,
 			types,
 			via: None,
+			whereabouts: None,
 		});
 	}
 	CliError::Ambiguous {

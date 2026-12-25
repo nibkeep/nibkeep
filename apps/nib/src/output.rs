@@ -5224,7 +5224,8 @@ pub(crate) fn languages(
 }
 
 /// Prints a list of entities: a short ID, the name and the types of each, and of those
-/// that a search found through a link, the entity it went through, which the list holds.
+/// that a search found through a link, the entity it went through, which the list holds. A
+/// folder in a list of folders goes by its path, with where this device keeps it.
 pub(crate) fn entities(
 	listed: &[Listed],
 	json: bool,
@@ -5243,7 +5244,10 @@ pub(crate) fn entities(
 	};
 	let names: Vec<_> = listed
 		.iter()
-		.map(|entity| in_row(entity.name.as_deref().unwrap_or("(no name)")))
+		.map(|entity| {
+			let path = (entity.whereabouts.as_ref()).and_then(|at| at.path.as_deref());
+			in_row(path.or(entity.name.as_deref()).unwrap_or("(no name)"))
+		})
 		.collect();
 	let width = names.iter().map(|name| name.len()).max().unwrap_or(0);
 	for (entity, name) in listed.iter().zip(&names) {
@@ -5251,9 +5255,12 @@ pub(crate) fn entities(
 		let via = entity
 			.via
 			.map_or_default(|via| format!("  (via {})", name_of(via)));
+		let here = (entity.whereabouts.as_ref())
+			.and_then(|at| at.root.as_ref())
+			.map_or_default(|root| format!("  (here in {})", root.display()));
 		writeln!(
 			output,
-			"{}  {name:<width$}  {}{via}",
+			"{}  {name:<width$}  {}{via}{here}",
 			short(entity.id),
 			types.join(", ")
 		)?;
@@ -5320,14 +5327,25 @@ fn not_looked_in(missed: &[String], output: &mut dyn Write) -> Result<(), CliErr
 }
 
 /// An entity listed, in JSON: its ID, name, types, and the entity it was found through.
+/// In a list of folders, also where each is: its path in the space, its own folder on this
+/// device, and that of the nearest folder it is in, or of the whole space.
 fn listed_json(entity: &Listed) -> serde_json::Value {
 	let types: Vec<String> = entity.types.iter().map(ToString::to_string).collect();
-	json!({
+	let mut value = json!({
 		"id": entity.id.to_string(),
 		"name": entity.name,
 		"types": types,
 		"via": entity.via.map(|via| via.to_string()),
-	})
+	});
+	if let Some(at) = &entity.whereabouts {
+		let shown = |path: &Option<std::path::PathBuf>| {
+			path.as_ref().map(|path| path.display().to_string())
+		};
+		value["path"] = json!(at.path);
+		value["root"] = json!(shown(&at.root));
+		value["within"] = json!(shown(&at.within));
+	}
+	value
 }
 
 /// Prints what `nib find` found in each space: the first entities, as [`entities_in_spaces`]
@@ -8148,6 +8166,7 @@ mod tests {
 			name: Some(name.to_owned()),
 			types: Vec::new(),
 			via: None,
+			whereabouts: None,
 		});
 		let rows = candidates(&listed, 3);
 		let rows: Vec<&str> = rows.lines().map(str::trim_end).collect();

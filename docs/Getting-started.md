@@ -147,6 +147,8 @@ A folder that you keep by commits is written where you ask for it, with its hist
 nib clone recipes
 ```
 
+`nib list folder` lists the folders there are, by their paths.
+
 `nib sync --at-login on` syncs a computer whenever you are logged in, so that you need neither command. It needs the library's key in the keystore, not a passphrase, and on macOS it works only while its Terminal is open so far. `nib device list` shows your devices, and `nib device revoke` shuts out a lost one.
 
 If the devices do not find each other, a firewall or the network may keep them apart. NibKeep uses UDP ports 53300 to 53309, and 5353 for finding devices. Guest networks often keep their devices apart.

@@ -194,6 +194,7 @@ where
 			name: own_name(state, member)?,
 			types: Vec::new(),
 			via: None,
+			whereabouts: None,
 		});
 	}
 	merged.sort_by_cached_key(|listed| {
