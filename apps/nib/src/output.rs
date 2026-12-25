@@ -7324,6 +7324,15 @@ pub(crate) fn held(
 			progress(&format!("Small blobs: {text}."), json, output)
 		}
 		nibkeep_node::Held::Removed(pass) => removal_pass(pass, json, output),
+		nibkeep_node::Held::Packed(tended) => match tended {
+			Ok(tended) => packs_tended(tended, json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(
+				&format!("Packing old versions failed: {error}."),
+				json,
+				output,
+			),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7332,6 +7341,67 @@ pub(crate) fn held(
 			backup_update_text(&update.backup, &update.folder, updated, json, output)
 		}
 	}
+}
+
+/// Prints what a run of the work on packs did, if it made one or failed at something.
+pub(crate) fn packs_tended(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	for failed in &tended.failed {
+		let line = format!("Packing old versions failed: {failed}.");
+		progress(&line, json, output)?;
+	}
+	if tended.made.is_empty() {
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+/// Prints what `nib space pack` did.
+pub(crate) fn space_packed(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if tended.made.is_empty() && !json {
+		writeln!(output, "Nothing to pack: no pack would save enough.")?;
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+fn packs_made(
+	packs: &[nibkeep_node::PackMade],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let made = |pack: &nibkeep_node::PackMade| {
+			json!({
+				"space": pack.space.to_string(),
+				"file": pack.file.to_string(),
+				"name": pack.name,
+				"versions": pack.versions,
+				"replaces_bytes": pack.replaces,
+				"bytes": pack.sealed,
+			})
+		};
+		let made: Vec<_> = packs.iter().map(made).collect();
+		return print_json(&json!({ "packs": made }), output);
+	}
+	for pack in packs {
+		writeln!(
+			output,
+			"Packed {} of {}: {} instead of {}.",
+			count(pack.versions, "old version", "old versions"),
+			(pack.name.clone()).unwrap_or_else(|| pack.file.to_string()),
+			amount_text(pack.sealed),
+			amount_text(pack.replaces),
+		)?;
+	}
+	Ok(())
 }
 
 /// Prints a pass of removals, when it removed something or failed: the copies of files that
@@ -7368,7 +7438,7 @@ fn removal_pass(
 			output,
 		)?;
 	}
-	if removed.copies == 0 && pass.thumbnails == 0 && removed.moves == 0 {
+	if removed.copies == 0 && removed.packed == 0 && pass.thumbnails == 0 && removed.moves == 0 {
 		return Ok(());
 	}
 	if json {
@@ -7376,6 +7446,8 @@ fn removal_pass(
 			&json!({
 				"removed": removed.copies,
 				"removed_bytes": removed.bytes,
+				"packed": removed.packed,
+				"packed_bytes": removed.packed_bytes,
 				"waiting": removed.waiting,
 				"thumbnails_purged": pass.thumbnails,
 				"moves_purged": removed.moves,
@@ -7390,6 +7462,14 @@ fn removal_pass(
 			"Removed {} ({}) of files that this device no longer keeps: other devices proved they hold them.",
 			count(removed.copies, "copy", "copies"),
 			amount_text(removed.bytes)
+		)?;
+	}
+	if removed.packed > 0 {
+		writeln!(
+			output,
+			"Removed {} ({}) of old versions that packs hold now.",
+			count(removed.packed, "copy", "copies"),
+			amount_text(removed.packed_bytes)
 		)?;
 	}
 	if pass.thumbnails > 0 {
