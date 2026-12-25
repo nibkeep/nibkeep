@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{
 	DeviceMarks, DeviceRole, Drive, Library, NewLibrary, NewProtection, PairingCode,
-	PassphraseParams, Removals, Removed, declare_drive,
+	PassphraseParams, Removals, Removed, Unlocker, declare_drive,
 };
 use nibkeep_testkit::TestRng;
 
@@ -257,7 +257,7 @@ impl Devices {
 			.sync_records(TestRng::new(&format!("records of {device} at {at}")))
 			.expect("opens");
 		self.libraries[device]
-			.remove_proven(removals, &records, at, &mut self.rng)
+			.remove_proven(removals, &records, (at, &|| false), &mut self.rng)
 			.expect("removes")
 	}
 
@@ -276,6 +276,58 @@ impl Devices {
 			.expect("opens")
 			.holds(self.at)
 			.expect("reads")
+	}
+
+	/// Closes the library of `device` while `act` works on its files, given its folder and
+	/// what unlocks it, and opens it again.
+	pub(crate) fn while_closed(
+		&mut self,
+		device: usize,
+		act: impl FnOnce(&Path, &Unlocker<'_>, &mut TestRng),
+	) {
+		self.reopened(device, |folder, unlocker, rng| {
+			act(folder, unlocker, rng);
+			folder.to_owned()
+		});
+	}
+
+	/// Closes the library of `device` and opens it again as another program would, which
+	/// knows nothing of what this one found: it remembers that by the library's folder as
+	/// named, so the folder is named another way.
+	pub(crate) fn open_as_another_program(&mut self, device: usize) {
+		self.reopened(device, |folder, _, _| {
+			folder.join("..").join(folder.file_name().expect("a name"))
+		});
+	}
+
+	/// Closes the library of `device`, and opens it again from the folder that `act` returns.
+	fn reopened(
+		&mut self,
+		device: usize,
+		act: impl FnOnce(&Path, &Unlocker<'_>, &mut TestRng) -> PathBuf,
+	) {
+		let unlocker = Unlocker::Passphrase(if device == 0 {
+			"correct horse"
+		} else {
+			"battery staple"
+		});
+		let nobody = super::user_library("Nobody", "nothing", &mut self.rng);
+		drop(std::mem::replace(&mut self.libraries[device], nobody));
+		self.folders[device] = act(&self.folders[device], &unlocker, &mut self.rng);
+		self.libraries[device] = Library::open(&self.folders[device], &unlocker).expect("opens");
+	}
+
+	/// The sealed hashes of the sealed blobs in the store of `device`.
+	pub(crate) fn sealed(&self, device: usize) -> BTreeSet<Hash> {
+		blob_files(&super::replica_folder(&self.folders[device]).join("blobs"))
+			.iter()
+			.map(|file| {
+				let digest = file.file_name().and_then(|name| name.to_str());
+				format!("blake3:{}", digest.expect("a digest"))
+					.parse()
+					.expect("a sealed hash")
+			})
+			.collect()
 	}
 
 	/// The libraries of two devices, at once.

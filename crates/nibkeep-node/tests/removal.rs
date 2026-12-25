@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use crate::common::devices::{Devices, blob_files, bytes};
 use crate::common::replica_folder;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_node::{Behind, DeviceRole, MoveHistory, MoveSecrets, NewProtection};
+use nibkeep_crypto::Key;
+use nibkeep_node::{Behind, DeviceRole, MoveHistory, MoveSecrets, NewProtection, Problem};
+use nibkeep_testkit::TestRng;
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -388,6 +390,281 @@ fn every_device_settles_on_the_smaller_of_two_sealed_copies_of_a_content() {
 	devices.sync(desk, 0);
 	for device in [0, laptop, desk] {
 		assert_eq!(blobs(&devices, device), smaller, "device {device}");
+	}
+}
+
+/// A sealed blob of `content` under a key of its own, whose sealed hash is smaller than
+/// `than`, as whoever seals can seal again until it is.
+fn sealed_smaller(content: &[u8], than: &Hash, rng: &mut TestRng) -> (Hash, Vec<u8>, Key) {
+	loop {
+		let (key, mut bytes) = (rng.key(), Vec::new());
+		let sealed = nibkeep_crypto::seal_blob(&key, content, &mut bytes, rng)
+			.expect("seals")
+			.sealed;
+		if sealed < *than {
+			return (sealed, bytes, key);
+		}
+	}
+}
+
+/// Adds files of 3,000 bytes on `device` until one's sealed hash is on the side of `other`
+/// that `smaller` says; returns its content and its sealed hash.
+fn add_beside(
+	devices: &mut Devices,
+	device: usize,
+	(other, smaller): (Hash, bool),
+) -> (Hash, Hash) {
+	for seed in 100.. {
+		let before = devices.sealed(device);
+		let (_, content) = devices.add(device, &format!("{seed}.bin"), &bytes(seed, 3_000));
+		let sealed = *devices
+			.sealed(device)
+			.difference(&before)
+			.next()
+			.expect("one more");
+		if (sealed < other) == smaller {
+			return (content, sealed);
+		}
+	}
+	unreachable!("a sealed hash falls on either side soon");
+}
+
+#[test]
+fn garbage_that_a_key_claims_to_be_a_photo_takes_no_good_copy() {
+	// No archive node: every device keeps every file.
+	let mut devices = Devices::new("removal, garbage", false);
+	let laptop = devices.pair("laptop", None);
+	let desk = devices.pair("desk", None);
+	devices.record_endpoints();
+	let (_, photo) = devices.add(laptop, "photo.jpg", &bytes(7, 3_000));
+	let good = *devices.sealed(laptop).first().expect("the photo");
+	for _ in 0..2 {
+		devices.sync(laptop, 0);
+		devices.sync(desk, 0);
+	}
+	// The desk turns against its person: it seals garbage until the sealed hash is smaller
+	// than the photo's, and wraps its key as one of the photo.
+	let personal = devices.personal();
+	let (garbage, sealed, key) = sealed_smaller(b"garbage", &good, &mut devices.rng);
+	devices.while_closed(desk, |folder, unlocker, rng| {
+		common::plant_blob_key(
+			folder,
+			unlocker,
+			personal,
+			(garbage, Some(&sealed)),
+			(photo, key),
+			rng,
+		);
+	});
+	for device in [desk, laptop] {
+		devices.advance(ACCOUNTS_AGAIN);
+		devices.sync(device, 0);
+	}
+	for device in [0, laptop] {
+		assert!(
+			devices.sealed(device).contains(&garbage),
+			"it came to device {device}"
+		);
+	}
+	for device in [0, laptop] {
+		devices.remove(device);
+		assert!(
+			devices.sealed(device).contains(&good),
+			"the photo's only good copy on device {device} went"
+		);
+		assert!(devices.holds(device, &photo));
+	}
+	// The garbage counts as no copy of the photo from then on, though the desk offers it
+	// again, and a device that lacks the photo gets the good copy.
+	devices.advance(ACCOUNTS_AGAIN);
+	devices.sync(desk, 0);
+	devices.sync(laptop, 0);
+	for device in [0, laptop] {
+		assert_eq!(devices.remove(device).copies, 0);
+		assert!(devices.holds(device, &photo));
+		// Its key is not taken again, so no pass reads it again.
+		let at = devices.tick();
+		let report = devices.libraries[device].verify(at).expect("verifies");
+		assert_eq!(
+			report.spaces[0].problems,
+			[Problem::KeylessBlob(garbage)],
+			"device {device}"
+		);
+	}
+	let phone = devices.pair("phone", None);
+	devices.sync(phone, 0);
+	assert!(devices.holds(phone, &photo));
+}
+
+#[test]
+fn a_check_by_hand_drops_the_key_of_garbage_and_a_sync_brings_the_photo() {
+	let mut devices = Devices::new("removal, garbage alone", false);
+	let desk = devices.pair("desk", None);
+	let (_, photo) = devices.add(desk, "photo.jpg", &bytes(7, 3_000));
+	let good = *devices.sealed(desk).first().expect("the photo");
+	let personal = devices.personal();
+	let (garbage, sealed, key) = sealed_smaller(b"garbage", &good, &mut devices.rng);
+	devices.while_closed(desk, |folder, unlocker, rng| {
+		common::plant_blob_key(
+			folder,
+			unlocker,
+			personal,
+			(garbage, Some(&sealed)),
+			(photo, key),
+			rng,
+		);
+	});
+	// Of two copies of one content, the NAS asks only for the one with the smaller hash.
+	devices.record_endpoints();
+	assert_eq!(devices.sealed(0), [garbage].into());
+	assert!(!devices.holds(0, &photo));
+	let at = devices.tick();
+	let report = devices.libraries[0].verify(at).expect("verifies");
+	assert_eq!(report.spaces[0].problems, [Problem::WrongBlobKey(photo)]);
+	// Another program syncs, which knows nothing of the check, and is offered the key again.
+	devices.open_as_another_program(0);
+	devices.sync(desk, 0);
+	assert!(devices.holds(0, &photo));
+}
+
+#[test]
+fn a_pass_told_to_stop_reads_no_copies_and_leaves_them_to_the_next() {
+	let mut devices = Devices::new("removal, twins stopped", false);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	devices.add(0, "same.txt", &bytes(7, 3_000));
+	devices.add(laptop, "same again.txt", &bytes(7, 3_000));
+	for _ in 0..2 {
+		devices.sync(laptop, 0);
+	}
+	// Whichever of the two holds the copy with the larger sealed hash was sent the smaller.
+	let both = [0, laptop]
+		.into_iter()
+		.find(|device| devices.sealed(*device).len() == 2)
+		.expect("one holds both");
+	let removals = devices.plan_removals(both);
+	let at = devices.tick();
+	let records = devices.libraries[both]
+		.sync_records(TestRng::new("records of a pass told to stop"))
+		.expect("opens");
+	let removed = devices.libraries[both]
+		.remove_proven(&removals, &records, (at, &|| true), &mut devices.rng)
+		.expect("removes");
+	assert_eq!((removed.copies, removed.waiting), (0, 1), "{removed:?}");
+	assert!(removed.more);
+	assert_eq!(devices.sealed(both).len(), 2);
+	assert_eq!(devices.remove(both).copies, 1);
+	assert_eq!(devices.sealed(both).len(), 1);
+}
+
+#[test]
+fn a_damaged_copy_takes_no_intact_one() {
+	let mut devices = Devices::new("removal, damaged twin", false);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	let (_, content) = devices.add(0, "same.txt", &bytes(7, 3_000));
+	devices.add(laptop, "same again.txt", &bytes(7, 3_000));
+	for _ in 0..2 {
+		devices.sync(laptop, 0);
+	}
+	let both = [0, laptop]
+		.into_iter()
+		.find(|device| devices.sealed(*device).len() == 2)
+		.expect("one holds both");
+	let sealed = devices.sealed(both);
+	let (smaller, larger) = (*sealed.first().expect("one"), *sealed.last().expect("two"));
+	let file = file_of(&devices, both, &smaller);
+	let mut data = fs::read(&file).expect("reads");
+	data[1_000] ^= 1;
+	fs::write(&file, data).expect("damages");
+	// It is moved aside, and the larger stays until a sync brought it again.
+	let removed = devices.remove(both);
+	assert_eq!((removed.copies, removed.waiting), (0, 1), "{removed:?}");
+	assert_eq!(devices.sealed(both), [larger].into());
+	assert!(devices.holds(both, &content));
+	devices.sync(laptop, 0);
+	assert_eq!(devices.sealed(both), sealed);
+	assert_eq!(devices.remove(both).copies, 1);
+	assert_eq!(devices.sealed(both), [smaller].into());
+	assert!(devices.holds(both, &content));
+}
+
+/// The file of the sealed blob `sealed` in the store of `device`.
+fn file_of(devices: &Devices, device: usize, sealed: &Hash) -> std::path::PathBuf {
+	blob_files(&replica_folder(&devices.folders[device]).join("blobs"))
+		.into_iter()
+		.find(|file| {
+			let name = file.file_name().and_then(std::ffi::OsStr::to_str);
+			sealed.to_string().ends_with(name.expect("a digest"))
+		})
+		.expect("its file")
+}
+
+/// A NAS with a photo, and a laptop with a document whose sealed hash is smaller than the
+/// photo's, or larger, as `smaller` says. An infected device sent the NAS the document's
+/// sealed blob with a key of its making, which calls it the photo. Returns the devices, the
+/// laptop, and the content and the sealed hash of the photo and of the document.
+fn document_called_a_photo(
+	name: &str,
+	smaller: bool,
+) -> (Devices, usize, (Hash, Hash), (Hash, Hash)) {
+	let mut devices = Devices::new(name, false);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	let (_, photo) = devices.add(0, "photo.jpg", &bytes(7, 3_000));
+	let photos = *devices.sealed(0).first().expect("the photo");
+	let (document, documents) = add_beside(&mut devices, laptop, (photos, smaller));
+	let sealed = fs::read(file_of(&devices, laptop, &documents)).expect("reads");
+	let personal = devices.personal();
+	let key = devices.rng.key();
+	devices.while_closed(0, |folder, unlocker, rng| {
+		common::plant_blob_key(
+			folder,
+			unlocker,
+			personal,
+			(documents, Some(&sealed)),
+			(photo, key),
+			rng,
+		);
+	});
+	(devices, laptop, (photo, photos), (document, documents))
+}
+
+#[test]
+fn a_forged_key_of_a_good_copy_takes_neither_it_nor_another() {
+	for smaller in [true, false] {
+		let (mut devices, laptop, (photo, photos), (document, documents)) =
+			document_called_a_photo(&format!("removal, forged key {smaller}"), smaller);
+		// The laptop brings the document's own key, beside the forged one.
+		devices.sync(laptop, 0);
+		for _ in 0..2 {
+			assert_eq!(devices.remove(0).copies, 0);
+			let sealed = devices.sealed(0);
+			assert!(sealed.contains(&photos), "the photo went");
+			assert!(sealed.contains(&documents), "the document went");
+		}
+		// The forged key is gone, so the document opens with its own.
+		assert!(devices.holds(0, &photo));
+		assert!(devices.holds(0, &document));
+	}
+}
+
+#[test]
+fn a_good_copy_whose_only_key_here_is_forged_waits_for_its_own() {
+	for smaller in [true, false] {
+		let (mut devices, laptop, (photo, photos), (document, documents)) =
+			document_called_a_photo(&format!("removal, forged key alone {smaller}"), smaller);
+		// The laptop let its own copy go, as the NAS proved those bytes.
+		fs::remove_file(file_of(&devices, laptop, &documents)).expect("removes");
+		devices.remove(0);
+		assert!(devices.sealed(0).contains(&photos), "the photo went");
+		assert!(devices.holds(0, &photo));
+		// The document's last copy is there still, and opens once its own key comes.
+		devices.sync(laptop, 0);
+		assert!(devices.holds(0, &document));
+		devices.advance(ACCOUNTS_AGAIN);
+		devices.sync(laptop, 0);
+		assert!(devices.sealed(laptop).contains(&documents));
 	}
 }
 

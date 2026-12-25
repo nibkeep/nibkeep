@@ -30,6 +30,7 @@ use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_store::{StoreError, log_path};
 use nibkeep_sync::{Challenge, Holder, Holding, Sponsoring};
 
+use super::opening::Holds;
 use super::planner::Keeps;
 use super::removal::{Removals, answer_from_file};
 use super::secrets::SecretsState;
@@ -1333,14 +1334,36 @@ impl Holder for Syncing<'_> {
 		sealed: Hash,
 		key: WrappedBlobKey,
 	) -> Result<bool, NodeError> {
+		// One found wrong here is not taken again from a device that still has it.
+		if self.library.found_wrong(&key) {
+			return Ok(false);
+		}
 		// Saved at once, under the replica's blob lock, which a batch would hold too long.
 		self.end_batch()?;
 		let open = self.space(space)?;
 		let before = open.stored.log().wrapped_blob_keys_of(&sealed).to_vec();
-		let kept = match open.stored.receive_blob_key(sealed, key, &open.keys) {
+		let mut kept = match open.stored.receive_blob_key(sealed, key, &open.keys) {
 			Err(error) if !refused(&error) => return Err(error.into()),
 			_ => open.stored.log().wrapped_blob_keys_of(&sealed) != before.as_slice(),
 		};
+		// A file in place that had no key may have lost it as a wrong one, which this may be
+		// again: another program found it, or this one before it started anew. So the blob is
+		// opened before the key counts, as a copy would else be taken for held, and none asked
+		// for.
+		let unchecked = (kept
+			&& before.is_empty()
+			&& open.stored.holds_sealed(&sealed)
+			&& open.stored.keyed_elsewhere(&[sealed]).is_empty())
+		.then(|| open.stored.log().content_of_sealed(&sealed))
+		.flatten();
+		if let Some(content) = unchecked {
+			let now = (self.now)();
+			let (holds, _) = self
+				.library
+				.blob_holds(space, (&sealed, &content), now, &|| false)?;
+			kept = holds != Holds::No;
+			self.library.forget_read(space, &[sealed]);
+		}
 		if kept {
 			self.plan = None;
 		}

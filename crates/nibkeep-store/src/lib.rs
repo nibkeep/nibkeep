@@ -24,4 +24,4 @@ pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use index::{Found, holds_words};
 pub use state_file::{Mark, SpecialFields, StateFile};
-pub use stored::{BlobInventory, Repaired, SealedCheck, StoredLog, Ticks, log_path};
+pub use stored::{BlobInventory, OpenedCheck, Repaired, SealedCheck, StoredLog, Ticks, log_path};
