@@ -207,7 +207,7 @@ A person may also purge some versions of a file and keep the others, as after a 
 **The purge** is one change, which names in its header
 
 - the changes that made the purged versions, whose recipes go with their keys;
-- the sealed hashes of every blob key that the replica opened for a purged version's content, or for new text made for one, unless a value that stays states that content;
+- the sealed hashes of every blob key that the replica opened for a purged version's content, or for new text made for one, unless a value that stays states the content that the blob holds;
 - those of every pack that a statement of the file, current or replaced, says holds a purged version, by any change that asserted it, whether the version came back from it or not. But if a statement of another field than `std.pack` states the same content, it is something else, and stays.
 
 **What stays readable.** Before the purge, the program makes a new source for every other version that would lose its own: a blob for a current version, and one pack for the rest. The purging change states that pack in place of those it destroys. Text that another version also holds is not only in what was purged, so it stays.

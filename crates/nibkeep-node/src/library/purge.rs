@@ -170,7 +170,7 @@ impl Library {
 		let changes = log
 			.changes_to_purge(statements.iter().copied(), &open.keys)?
 			.len();
-		let blobs = log.sealed_of(&contents, of_secrets).len();
+		let blobs = log.sealed_of(&contents, of_secrets, &open.keys)?.len();
 		// Secret files have no checkouts; one of the same content is a file's, which stays.
 		let holding = if of_secrets {
 			Vec::new()

@@ -498,7 +498,10 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 	assert_eq!(left(&[0, 1, 2], &[one, two, three]), BTreeSet::new());
 	// Where another value holds the first's content, that content stays.
 	assert_eq!(left(&[0], &[]), BTreeSet::new());
-	let texts = |contents: &[Hash]| stored.log().sealed_of(contents, false).len();
+	let texts = |contents: &[Hash]| {
+		let sealed = stored.log().sealed_of(contents, false, &phone.keys);
+		sealed.expect("reads").len()
+	};
 	assert_eq!([texts(&[one]), texts(&[two]), texts(&[three])], [1, 1, 0]);
 	assert_eq!(
 		(stored.named_by_versions((file.entity, &CONTENT), &phone.keys))

@@ -1220,8 +1220,8 @@ impl Library {
 		contents: &BTreeSet<Hash>,
 		secret: bool,
 	) -> Result<Vec<SpaceId>, NodeError> {
-		let log = self.space(space)?.stored.log();
-		let sealed = log.sealed_of(contents, secret);
+		let here = self.space(space)?;
+		let sealed = (here.stored.log()).sealed_of(contents, secret, &here.keys)?;
 		let mut holding = Vec::new();
 		for (&id, open) in &self.spaces {
 			if id == space {

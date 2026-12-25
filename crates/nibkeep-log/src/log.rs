@@ -1835,7 +1835,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.payload
 			.restated
 			.retain(|_, part| !part.is_empty());
-		let blobs = self.sealed_of(contents, of_secrets);
+		let blobs = self.sealed_of(contents, of_secrets, keys)?;
 		let purges = Purges {
 			changes,
 			statements: secret,
@@ -2169,15 +2169,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(())
 	}
 
-	/// Keeps a blob key opened for a sealed blob that has none opened yet, or, for a secret
-	/// blob key, in place of an ordinary one.
+	/// Keeps a blob key opened for a sealed blob that has none opened yet, or in place of one
+	/// that counts for less ([`KeyOf::rank`]).
 	fn prefer_blob_key(&mut self, sealed: Hash, opened: (Hash, Key), of: KeyOf) {
-		if !self.blob_keys.contains_key(&sealed) {
-			self.keep_blob_key(sealed, opened, of);
-		} else if of == KeyOf::Secret && !self.secret_blobs.contains(&sealed) {
+		if self.blob_keys.contains_key(&sealed) {
+			let kept = match self.texts.get(&sealed) {
+				_ if self.secret_blobs.contains(&sealed) => KeyOf::Secret,
+				Some(&version) => KeyOf::Text(version),
+				None => KeyOf::Content,
+			};
+			if of.rank() <= kept.rank() {
+				return;
+			}
 			self.forget_blob_key(&sealed);
-			self.keep_blob_key(sealed, opened, of);
 		}
+		self.keep_blob_key(sealed, opened, of);
 	}
 
 	/// Opens the wrapped blob keys that `keys` allow, for example after the replica received
@@ -2309,13 +2315,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// The sealed blobs that go with a purge of these contents: those whose keys this replica
 	/// has opened for one of them, secret or ordinary as `of_secrets` says, and beside
-	/// ordinary ones, those of new text made for a version with one of the contents.
-	#[must_use]
+	/// ordinary ones, those that any of their keys calls new text made for a version with one
+	/// of the contents. But which version a text was made for is only what whoever wrapped its
+	/// key claims, and reading it does not tell. So one whose content a statement states too,
+	/// as a document's, stays.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state cannot be read.
 	pub fn sealed_of<'a>(
 		&self,
 		contents: impl IntoIterator<Item = &'a Hash>,
 		of_secrets: bool,
-	) -> BTreeSet<Hash> {
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, LogError> {
 		let contents: BTreeSet<&Hash> = contents.into_iter().collect();
 		let mut sealed: BTreeSet<Hash> = (contents.iter())
 			.filter_map(|content| self.sealed_blobs.get(*content))
@@ -2323,12 +2336,39 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
 			.copied()
 			.collect();
-		if !of_secrets {
-			let texts = self.texts.iter();
-			let made_for = texts.filter(|(_, version)| contents.contains(version));
-			sealed.extend(made_for.map(|(sealed, _)| *sealed));
+		if of_secrets {
+			return Ok(sealed);
 		}
-		sealed
+		let mut texts: BTreeSet<Hash> = (self.texts.iter())
+			.filter(|(_, version)| contents.contains(version))
+			.map(|(sealed, _)| *sealed)
+			.collect();
+		for (sealed, candidates) in &self.wrapped_blob_keys {
+			// The only key of a blob is the one opened.
+			let Some((held, _)) = self.blob_keys.get(sealed).filter(|_| candidates.len() > 1)
+			else {
+				continue;
+			};
+			let calls_it_text = |candidate: &WrappedBlobKey| {
+				matches!(
+					candidate.unwrap(self.space, sealed, keys),
+					Some(Unwrapped::Key { content, of: KeyOf::Text(version), .. })
+						if content == *held && contents.contains(&version)
+				)
+			};
+			if candidates.iter().any(calls_it_text) {
+				texts.insert(*sealed);
+			}
+		}
+		for text in texts {
+			if let Some((held, _)) = self.blob_keys.get(&text)
+				&& (contents.contains(held)
+					|| self.read(self.state.storage().holding(held))?.is_empty())
+			{
+				sealed.insert(text);
+			}
+		}
+		Ok(sealed)
 	}
 
 	/// The sealed blobs that a key here says to seal one of `contents`, a secret blob key if
@@ -2398,8 +2438,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
-		let mut blobs = self.sealed_of([content], false);
-		blobs.extend(self.sealed_of([content], true));
+		let mut blobs = self.sealed_of([content], false, keys)?;
+		blobs.extend(self.sealed_of([content], true, keys)?);
 		if blobs.is_empty() {
 			return Err(LogError::UnknownBlob);
 		}
@@ -3407,8 +3447,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut opened: Option<((Hash, Key), KeyOf)> = None;
 		for result in results {
 			if let Some(Some(Unwrapped::Key { content, key, of })) = result
-				&& (opened.as_ref())
-					.is_none_or(|(_, taken)| of == KeyOf::Secret && *taken != KeyOf::Secret)
+				&& (opened.as_ref()).is_none_or(|(_, taken)| of.rank() > taken.rank())
 			{
 				opened = Some(((content, key), of));
 			}
