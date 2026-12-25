@@ -6,6 +6,8 @@ use nibkeep_base::{ChangeId, StatementId};
 use nibkeep_model::State;
 use nibkeep_model::storage::{Origin, Statements};
 
+use crate::Start;
+
 /// What the log knows of the changes that made the statements of a state.
 pub trait Changes {
 	/// Why reading failed.
@@ -53,6 +55,14 @@ pub trait Changes {
 		change: ChangeId,
 		at_most: usize,
 	) -> Result<Vec<ChangeId>, Self::Error>;
+
+	/// The changes whose IDs start with these bytes, as [`start_of`](crate::start_of) gives
+	/// them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log cannot be read.
+	fn starting(&self, start: Start) -> Result<Vec<ChangeId>, Self::Error>;
 
 	/// Whether what a change says is not known yet, as its payload or the key of that has not
 	/// arrived. Not so if it never counts, or a purge took it away.
@@ -127,7 +137,11 @@ pub(crate) fn is_or_is_built_on<C: Changes>(
 
 /// The changes that made a statement: none if it came in no change. What a purge states again
 /// counts as the change it came from.
-pub(crate) fn stated_by<S: Statements, C: Changes>(
+///
+/// # Errors
+///
+/// Returns an error if the state or the log cannot be read.
+pub fn stated_by<S: Statements, C: Changes>(
 	state: &State<S>,
 	changes: &C,
 	statement: StatementId,

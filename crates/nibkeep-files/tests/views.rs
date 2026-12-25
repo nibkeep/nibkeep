@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nibkeep_base::{ChangeId, EntityId, StatementId};
-use nibkeep_files::{Changes, View};
+use nibkeep_files::{Changes, Start, View};
 use nibkeep_model::storage::{Infallibly as _, Statements};
 use nibkeep_model::{FieldName, State, fields};
 use nibkeep_std::{CONTENT, PARENT_FOLDER};
@@ -42,6 +42,10 @@ impl Changes for Stored<'_> {
 
 	fn next_of_author(&self, of: ChangeId, at_most: usize) -> Result<Vec<ChangeId>, StoreError> {
 		Ok(self.0.next_of_author(of, at_most).infallible())
+	}
+
+	fn starting(&self, start: Start) -> Result<Vec<ChangeId>, StoreError> {
+		Ok(self.0.starting(start).infallible())
 	}
 
 	fn is_awaited(&self, change: ChangeId) -> Result<bool, StoreError> {

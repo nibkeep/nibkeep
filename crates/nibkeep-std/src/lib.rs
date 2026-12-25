@@ -239,6 +239,17 @@ pub const CHECKOUT: TypeName = TypeName::from_static("std.checkout");
 /// wrote it, or as its edits were recorded.
 pub const CONTENT: FieldName = FieldName::from_static("std.content");
 
+/// A pack of a file's versions, one value for each, as a blob with its length: it holds the
+/// contents of old versions together, each piece of their text once ([technical design:
+/// packing]).
+///
+/// [technical design: packing]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#153-packing
+pub const PACK: FieldName = FieldName::from_static("std.pack");
+
+/// A qualifier of [`PACK`]: which versions the pack holds, as a byte string of the starts of the
+/// IDs of the changes that made them.
+pub const HOLDS: FieldName = FieldName::from_static("std.holds");
+
 /// The media type of a file's content, such as `image/jpeg`, as its first bytes tell it: a
 /// code.
 pub const MEDIA_TYPE: FieldName = FieldName::from_static("std.media-type");
@@ -711,10 +722,11 @@ fn file_types() -> [TypeDef; 7] {
 		// importer puts files in albums' folders, version 5 the files it is a copy or an edit
 		// of, version 6 the editions it is the cover of, version 7 the part of its original
 		// that a crop shows, and version 8 its home and the folders that also show it, in
-		// place of the folders it is in.
+		// place of the folders it is in, and the packs of its versions.
 		TypeDef::new(FILE, 8)
 			.with_field(fields::NAME, name())
 			.with_field(CONTENT, FieldDef::new(ValueKind::Blob))
+			.with_field(PACK, FieldDef::new(ValueKind::Blob).many())
 			.with_field(MEDIA_TYPE, code())
 			.with_field(SIZE, integer())
 			.with_field(EXECUTABLE, FieldDef::new(ValueKind::Boolean))
@@ -1095,7 +1107,7 @@ pub fn secret_fields() -> &'static [FieldName] {
 
 /// The labels of the standard types and fields, in English. A field that several types list
 /// has one label, and the name of entities is labelled by NibKeep.
-const LABELS: [(&str, &str); 181] = [
+const LABELS: [(&str, &str); 183] = [
 	("std.publications", "Published"),
 	("std.film", "Film"),
 	("std.series", "Series"),
@@ -1165,6 +1177,8 @@ const LABELS: [(&str, &str); 181] = [
 	("std.character", "Character"),
 	("std.portrayal", "Portrayal"),
 	("std.file", "File"),
+	("std.pack", "Packed versions"),
+	("std.holds", "Holds"),
 	("std.photo", "Photo"),
 	("std.video", "Video"),
 	("std.origin", "Where it was found"),
