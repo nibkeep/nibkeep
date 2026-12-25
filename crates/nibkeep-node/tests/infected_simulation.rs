@@ -2619,24 +2619,24 @@ impl Run {
 
 	/// Once a run, a quarter in: the infected device orders the person's mailbox to carry out
 	/// a purge that counts, of a note that it made and purged by the engine, which the
-	/// honest devices let stand; or else, as an AI agent's replica may not purge, to destroy
-	/// as bad items a change of its own that no honest device holds, which they cancel, as
-	/// NibKeep orders no bad items. Ten days pass, with the honest devices' syncs before, so
-	/// that the mailbox carries out what is left.
+	/// honest devices let stand, unless it is an AI agent's replica, which may not purge; and
+	/// to destroy as bad items a change of its own that no honest device holds, if there is
+	/// one, which the mailbox hides until they cancel that, as NibKeep orders no bad items. Ten
+	/// days pass, with the honest devices' syncs before, so that the mailbox carries out what
+	/// is left.
 	fn infected_cleans_up(&mut self) {
 		let log = self.personal();
 		let purged = self.infected_purges();
 		// It sends what it made first, so that the mailbox holds what it names.
 		self.infected_mailbox_asking(Some(Request::None));
-		let order = if let Some(change) = purged {
-			Order::Purge { log, change }
-		} else {
-			let Some(items) = self.bad_items() else {
-				return;
-			};
-			Order::BadItems { log, items }
-		};
-		self.infected_mailbox_asking(Some(Request::Order(order)));
+		let purge = purged.map(|change| Order::Purge { log, change });
+		let bad = (self.bad_items()).map(|items| Order::BadItems { log, items });
+		if purge.is_none() && bad.is_none() {
+			return;
+		}
+		for order in purge.into_iter().chain(bad) {
+			self.infected_mailbox_asking(Some(Request::Order(order)));
+		}
 		self.time_passes_by(240);
 	}
 
