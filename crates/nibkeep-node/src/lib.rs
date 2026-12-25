@@ -15,6 +15,7 @@ mod network;
 mod place;
 pub mod plugins;
 pub mod pointer;
+mod power;
 mod recovery_file;
 mod rename;
 mod role;
@@ -63,6 +64,7 @@ pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
+pub use library::packs::{PackMade, PacksTended};
 pub use library::places::{
 	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
 	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,

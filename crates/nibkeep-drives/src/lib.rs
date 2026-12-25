@@ -6,7 +6,8 @@
 //!
 //! And a rename that replaces nothing ([technical design: places by commits]), which Rust has not, and
 //! which on other systems `nibkeep-node` takes from `rustix`; and the number by which a file
-//! system knows a file or a folder, which tells one that moved.
+//! system knows a file or a folder, which tells one that moved. And whether the computer runs
+//! on its battery.
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
@@ -16,12 +17,16 @@
 #[cfg(windows)]
 mod number;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod rename;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
 pub use number::file_number;
+#[cfg(windows)]
+pub use power::on_battery;
 #[cfg(windows)]
 pub use rename::rename_new;
 #[cfg(windows)]

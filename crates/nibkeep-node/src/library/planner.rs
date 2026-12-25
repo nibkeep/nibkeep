@@ -24,6 +24,10 @@ use crate::{NodeError, place};
 /// tenth.
 const SHARE_OF_DISK: u64 = 10;
 
+/// The longest pack of a file's versions that every replica keeps, by the length that its
+/// statement gives: 3 MiB, some 1 MiB sealed.
+pub(crate) const SMALL_PACK: u64 = 3 << 20;
+
 /// How long a file opened on this device is kept whatever the size: 10 minutes, so that
 /// opening it fetches it.
 pub(crate) const OPENED_FOR: u64 = 600_000;
@@ -48,9 +52,9 @@ pub(crate) enum Keeps {
 	/// On an everyday device: the blobs of contents that no file of the space holds or held,
 	/// which every replica keeps, and those of the files' contents that it keeps.
 	Some {
-		/// Every content that a file of the space holds or held.
+		/// Every content that a file of the space holds or held, and its long packs.
 		files: BTreeSet<Hash>,
-		/// The files' contents that it keeps.
+		/// Those of them that it keeps.
 		kept: BTreeSet<Hash>,
 	},
 	/// No blob: on a device that drops the space, whose copies go as the copies elsewhere
@@ -75,8 +79,11 @@ impl Keeps {
 #[derive(Default)]
 struct Files {
 	/// On an everyday device, every content that a file of the space holds or held, deleted
-	/// or not.
+	/// or not, and the packs longer than every replica keeps.
 	all: BTreeSet<Hash>,
+	/// Of those packs, the ones that could make a blob spare that this replica holds, which it
+	/// keeps until they did.
+	packs: BTreeSet<Hash>,
 	/// The current content of each file that is neither deleted nor moved away, with its
 	/// size and the newest moment of the files that hold it.
 	current: BTreeMap<Hash, (Moment, u64)>,
@@ -317,7 +324,7 @@ impl Library {
 						size: *size,
 					}),
 			);
-			let mut kept = BTreeSet::new();
+			let mut kept = files.packs;
 			for content in &files.always {
 				kept.extend(self.kept_for_content(space, content)?);
 			}
@@ -351,6 +358,14 @@ impl Library {
 			}
 		}
 		Ok(plan)
+	}
+
+	/// Whether this replica keeps every pack of a space's files, however long, as it keeps every
+	/// version: on an archive node, or while no device of the space is one.
+	pub(super) fn keeps_every_version(&self, space: SpaceId) -> Result<bool, NodeError> {
+		let marks = self.device_marks(self.info.device)?;
+		Ok(!self.is_dropping(space)
+			&& (marks.role == DeviceRole::Archive || !self.has_archive_node(space)?))
 	}
 
 	/// The contents whose sealed blobs a replica keeps so that it can read `content`: itself,
@@ -408,6 +423,13 @@ impl Library {
 				log.texts()
 					.filter_map(|(sealed, _)| log.content_of_sealed(sealed)),
 			);
+			let packs = open.stored.packs_if_fetched(&open.keys);
+			for (pack, is_wanted) in packs.longer_than(SMALL_PACK)? {
+				files.all.insert(pack);
+				if is_wanted {
+					files.packs.insert(pack);
+				}
+			}
 		}
 		let (mut in_store, mut in_place) = (BTreeSet::new(), BTreeSet::new());
 		let mut seen = BTreeSet::new();

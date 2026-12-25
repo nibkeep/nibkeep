@@ -24,17 +24,17 @@ use crate::common::devices::{Devices, bytes};
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// A file on a device, checked out there for its edits, with the contents of its versions.
-struct File {
-	entity: EntityId,
-	on: usize,
-	checkout: EntityId,
-	path: PathBuf,
-	versions: Vec<Vec<u8>>,
+pub(crate) struct File {
+	pub(crate) entity: EntityId,
+	pub(crate) on: usize,
+	pub(crate) checkout: EntityId,
+	pub(crate) path: PathBuf,
+	pub(crate) versions: Vec<Vec<u8>>,
 }
 
 impl File {
 	/// Adds a file on device `on`, and checks it out there.
-	fn new(devices: &mut Devices, on: usize, name: &str, first: Vec<u8>) -> Self {
+	pub(crate) fn new(devices: &mut Devices, on: usize, name: &str, first: Vec<u8>) -> Self {
 		let (entity, _) = devices.add(on, name, &first);
 		let out = nibkeep_testkit::empty_directory(
 			env!("CARGO_TARGET_TMPDIR"),
@@ -54,7 +54,7 @@ impl File {
 	}
 
 	/// Records a new version of it.
-	fn edit(&mut self, devices: &mut Devices, version: Vec<u8>) {
+	pub(crate) fn edit(&mut self, devices: &mut Devices, version: Vec<u8>) {
 		fs::write(&self.path, &version).expect("edits");
 		let (space, at) = (devices.personal(), devices.tick());
 		let recorded = devices.libraries[self.on]
@@ -65,7 +65,7 @@ impl File {
 	}
 
 	/// Adds bytes in the middle of its newest version, as a new one.
-	fn insert(&mut self, devices: &mut Devices, new: &[u8]) {
+	pub(crate) fn insert(&mut self, devices: &mut Devices, new: &[u8]) {
 		let mut version = self.versions.last().expect("has a version").clone();
 		let middle = version.len() / 2;
 		version.splice(middle..middle, new.iter().copied());
@@ -73,7 +73,7 @@ impl File {
 	}
 
 	/// The versions that a device holds, by their numbers.
-	fn held_on(&self, devices: &Devices, device: usize) -> Vec<usize> {
+	pub(crate) fn held_on(&self, devices: &Devices, device: usize) -> Vec<usize> {
 		let holds = |content: &Vec<u8>| devices.holds(device, &Hash::of(content));
 		(self.versions.iter().enumerate())
 			.filter(|(_, content)| holds(content))
@@ -82,7 +82,7 @@ impl File {
 	}
 
 	/// What a purge of a version on a device would take away.
-	fn purgeable(&self, devices: &Devices, device: usize, version: usize) -> Purge {
+	pub(crate) fn purgeable(&self, devices: &Devices, device: usize, version: usize) -> Purge {
 		let value = Value::content(Hash::of(&self.versions[version]));
 		devices.libraries[device]
 			.purgeable(devices.personal(), self.entity, &CONTENT, Some(&value))
@@ -90,14 +90,14 @@ impl File {
 	}
 
 	/// How many sealed blobs each version has of its own, new text of it included.
-	fn blobs(&self, devices: &Devices, device: usize) -> Vec<usize> {
+	pub(crate) fn blobs(&self, devices: &Devices, device: usize) -> Vec<usize> {
 		(0..self.versions.len())
 			.map(|version| self.purgeable(devices, device, version).blobs)
 			.collect()
 	}
 
 	/// Purges a version on a device.
-	fn purge(
+	pub(crate) fn purge(
 		&self,
 		devices: &mut Devices,
 		device: usize,

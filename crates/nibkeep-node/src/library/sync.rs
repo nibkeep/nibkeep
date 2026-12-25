@@ -490,6 +490,8 @@ pub struct Syncing<'a> {
 	received_checks: Vec<(SpaceId, Hash, u64)>,
 	/// The spaces that received blobs since the last were saved.
 	gathering: BTreeSet<SpaceId>,
+	/// The spaces that sealed blobs came into, and that were not finished since.
+	blobs_came: BTreeSet<SpaceId>,
 	/// What the replica keeps of each space's blobs, as worked out for this sync: again only
 	/// once changes or keys came since, which may change what its files are.
 	plan: Option<BTreeMap<SpaceId, Keeps>>,
@@ -588,6 +590,7 @@ impl<'a> Syncing<'a> {
 			pages: Vec::new(),
 			received_checks: Vec::new(),
 			gathering: BTreeSet::new(),
+			blobs_came: BTreeSet::new(),
 			plan: None,
 			records: None,
 			removals: None,
@@ -819,6 +822,7 @@ impl Syncing<'_> {
 		let held: BTreeSet<Hash> = open.stored.sealed_blobs()?.into_iter().collect();
 		let aside: BTreeSet<Hash> = open.stored.aside_blobs().into_iter().collect();
 		let sealed: BTreeSet<Hash> = log.wrapped_blob_keys().map(|(sealed, _)| *sealed).collect();
+		let packs = open.stored.packs(&open.keys);
 		let mut wanted = Vec::new();
 		for sealed in sealed {
 			if held.contains(&sealed) || asked.contains(&sealed) || !lists(&sealed) {
@@ -835,7 +839,9 @@ impl Syncing<'_> {
 				}
 				// Each copy of new text is one version's own.
 				if log.version_of_text(&sealed).is_some() {
-					wanted.push(sealed);
+					if aside.contains(&sealed) || !packs.is_spare(&content)? {
+						wanted.push(sealed);
+					}
 					if wanted.len() >= most {
 						break;
 					}
@@ -854,6 +860,10 @@ impl Syncing<'_> {
 				let first_held = copies.iter().filter(|copy| held.contains(copy)).min();
 				if first_listed != Some(&sealed) || first_held.is_some_and(|first| *first < sealed)
 				{
+					continue;
+				}
+				// Nor one that only versions need which this replica reads from a pack.
+				if !aside.contains(&sealed) && packs.is_spare(&content)? {
 					continue;
 				}
 			}
@@ -882,6 +892,13 @@ impl Drop for Syncing<'_> {
 		}
 	}
 }
+
+/// The most bytes that a sealed pack takes which a sync reads back as it ends: 4 MiB, more
+/// than the packs that every replica keeps.
+const READ_BACK_AT_ONCE: u64 = 4 << 20;
+
+/// How long a sync reads packs back as it ends with a space: 5 seconds.
+const READ_BACK_FOR: Duration = Duration::from_secs(5);
 
 /// How much of its disk a replica keeps free when it receives blobs: 1 GiB.
 pub(crate) const MIN_FREE_BYTES: u64 = 1 << 30;
@@ -1429,6 +1446,7 @@ impl Holder for Syncing<'_> {
 		let kept = kept?;
 		if kept {
 			self.received_checks.push((space, sealed, now));
+			self.blobs_came.insert(space);
 		}
 		Ok(kept)
 	}
@@ -1439,6 +1457,15 @@ impl Holder for Syncing<'_> {
 		self.save_received_checks();
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
+		// Packs that came, or what tells of them, say which recipes this replica needs from
+		// nobody. One that cannot be read back now is by the holder of the sync role.
+		if self.blobs_came.remove(&space) || self.received.contains(&space) {
+			let began = Instant::now();
+			let stop = || began.elapsed() > READ_BACK_FOR;
+			let _ = self
+				.library
+				.take_in_packs(space, (READ_BACK_AT_ONCE, &stop));
+		}
 		// What came in a type's old shape, as from a device with an older program, moves to
 		// its newer one.
 		if self.received.remove(&space) {

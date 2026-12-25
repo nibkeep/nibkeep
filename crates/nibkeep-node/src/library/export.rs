@@ -12,7 +12,7 @@ use nibkeep_files::{AtPath, Folders};
 use nibkeep_log::SpaceKeys;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
-use nibkeep_std::CONTENT;
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::StoredLog;
 use nibkeep_time::Timestamp;
 use serde_json::{Map, Value as Json, json};
@@ -503,7 +503,8 @@ where
 				{
 					written.as_of = written.as_of.max(Some(at));
 				}
-				if kind == ExportKind::Current && replaced.is_some() {
+				// What packs hold, the export holds as files of their own.
+				if field == PACK || (kind == ExportKind::Current && replaced.is_some()) {
 					continue;
 				}
 				let statement = recorded.statement;

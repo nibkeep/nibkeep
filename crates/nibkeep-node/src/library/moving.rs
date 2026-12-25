@@ -20,7 +20,7 @@ use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
 	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER,
-	ORIGIN_OF, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
+	ORIGIN_OF, PACK, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
 };
 use nibkeep_time::Timestamp;
 
@@ -1028,6 +1028,8 @@ impl Library {
 					fields::MERGED_INTO,
 					fields::MOVED_INTO,
 					fields::PURGE_ASKED,
+					// It covers versions by the changes that made them here.
+					PACK,
 				]
 				.contains(&field)
 				{
