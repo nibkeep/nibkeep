@@ -152,7 +152,7 @@ Whichever it reads, it checks the whole content against the hash that the versio
 
 For example, a line added in the middle of a file is `[[H], [[0, 0, 5000], h'…', [0, 5000, 7000]]]`, where `H` is the hash of the content that the blob holds.
 
-- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
+- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). One that names a content which only something else in the space holds, as another file, gives nothing. It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
 - **The program that records the version holds those contents,** in blobs or packs, and reads the content back from the recipe before it saves it. It may lack one only if it left that out because a place on the device held the file, once other disks had proven their copies ([Storage policies](policies.md#6-what-a-replica-keeps)). Otherwise it seals the version whole.
 - **Bounds.** The pieces' lengths add up to the length that the version states. A recipe is at most 1 MiB, holds at most 65,536 pieces, and takes no piece from past the end of a content. One that breaks these rules holds nothing.
 - **Much new text.** A program whose recipe would hold more than 4 KiB of new text seals that text as a blob, one for the whole recipe, and names that among the contents.
@@ -178,7 +178,9 @@ A *pack* holds versions of one file together, each piece of text once. Making on
 
 The contents are those of the versions that the pack covers, and the new texts that were sealed for these versions, which the recipe of a version made apart may name.
 
-A list of pieces is a sequence of pairs of numbers, the start of a piece in the text and its length, each an unsigned LEB128. The content is its pieces, joined. The lists take at most 64 MiB together. A pack of another number than `1`, or that does not read so, holds nothing.
+A list of pieces is a sequence of pairs of numbers, the start of a piece in the text and its length, each an unsigned LEB128 in its shortest form. No piece is empty. The content is its pieces, joined. A content has at most 1,048,576 pieces. A pack holds at most 262,144 contents, and their lists take at most 64 MiB together.
+
+A pack of another number than `1`, or whose array or lists do not read so, holds nothing. A pack does not hold a content whose list does not read so, gives another length, or takes a piece from past the end of the text.
 
 A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](crypto.md#6-sealed-blobs)). Its wrapped key is saved in the transaction that saves the change that states it.
 
@@ -188,7 +190,7 @@ A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](cryp
 
 - the recipe of a version that came back;
 - a blob that was there for such versions alone: it holds the content of one, or new text made for one;
-- a pack, if each version that came back from it, of whichever file states it, also came back from a pack that goes before it. Packs go in the order of how many versions they cover, most first, then of their content hashes, smallest first.
+- a pack, if some versions came back from it, and each of them also came back from a pack that goes before it, for every file that states it. Packs of a file go in the order of how many versions they cover, most first, then of their content hashes, smallest first.
 
 But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
 

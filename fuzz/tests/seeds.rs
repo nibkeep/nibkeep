@@ -9,7 +9,7 @@ type Target = (&'static str, fn(&[u8]));
 
 #[test]
 fn every_seed_passes() {
-	let targets: [Target; 9] = [
+	let targets: [Target; 10] = [
 		("cbor", nibkeep_fuzz::cbor),
 		("log", nibkeep_fuzz::log),
 		("model", nibkeep_fuzz::model),
@@ -19,6 +19,7 @@ fn every_seed_passes() {
 		("merge", nibkeep_fuzz::merge),
 		("encrypted", nibkeep_fuzz::encrypted),
 		("sync", nibkeep_fuzz::sync),
+		("pack", nibkeep_fuzz::pack),
 	];
 	let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
 	for (name, target) in targets {
@@ -635,4 +636,39 @@ fn write_restore_seeds() {
 	let mut parcel = vec![4];
 	parcel.extend(nibkeep_fuzz::write_parcel(&restore));
 	fs::write(directory.join("restore-parcel"), parcel).expect("writes the seed");
+}
+
+/// Writes the packs of the seeds: the versions of a text, one added whole and one by its
+/// recipe, and another pack that says it holds what it does not: `cargo test -- --ignored`.
+#[test]
+#[ignore = "writes seeds once"]
+fn write_pack_seeds() {
+	use std::io::{Cursor, Read};
+
+	use nibkeep_base::Hash;
+	use nibkeep_versions::{Added, Packing, Piece, Recipe};
+
+	let first = b"The first line of a file, which stays as it was.\n".repeat(3);
+	let line = b"And one that came with the next version.\n";
+	let second = [&first[..], line].concat();
+	let whole = Piece::Taken {
+		content: 0,
+		start: 0,
+		length: first.len() as u64,
+	};
+	let recipe = Recipe::new(&[Hash::of(&first)], [whole, Piece::New(line.to_vec())]);
+	let mut packing = Packing::default();
+	let reader = Cursor::new(first.clone());
+	let added = packing.add(Hash::of(&first), reader.clone(), None);
+	assert_eq!(added.expect("reads"), Added::Held);
+	let added = packing.add_by_recipe(Hash::of(&second), &recipe.expect("a recipe"));
+	assert_eq!(added, Added::Held);
+	let mut pack = Vec::new();
+	let mut packed = packing.finish().reader(vec![reader]).expect("its source");
+	packed.read_to_end(&mut pack).expect("reads");
+	let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/pack");
+	fs::create_dir_all(&directory).expect("makes the directory");
+	fs::write(directory.join("two-versions"), &pack).expect("writes the seed");
+	*pack.last_mut().expect("a text") ^= 1;
+	fs::write(directory.join("wrong-text"), &pack).expect("writes the seed");
 }

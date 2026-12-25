@@ -64,7 +64,7 @@ pub struct Compared {
 
 /// A part of the new content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
 	/// New text, which starts there in the new content.
 	New { start: u64, length: u64 },
 	/// A range of an older content.
@@ -76,6 +76,11 @@ enum Part {
 }
 
 impl Compared {
+	/// The parts of the new content, in order.
+	pub(crate) fn into_parts(self) -> Vec<Part> {
+		self.parts
+	}
+
 	/// How many bytes of the new content no older one holds.
 	#[must_use]
 	pub fn new_text_len(&self) -> u64 {
