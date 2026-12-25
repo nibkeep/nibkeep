@@ -294,7 +294,9 @@ fn serve(shared: &Shared, stream: TcpStream) -> io::Result<()> {
 		}
 		head.push_str("\r\n");
 		writer.write_all(head.as_bytes())?;
-		if answer.head.is_none() {
+		// The answer to a HEAD has no body, a refusal's either: a client that sends its next
+		// request on the connection would read those bytes as the start of that one's answer.
+		if answer.head.is_none() && request.method != "HEAD" {
 			match answer.cut {
 				Some(cut) if cut < answer.body.len() => {
 					writer.write_all(&answer.body[..cut])?;
