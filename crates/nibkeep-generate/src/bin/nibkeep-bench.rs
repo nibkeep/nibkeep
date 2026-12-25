@@ -8,6 +8,7 @@
 //!     nibkeep-bench --generate ROUNDS DIRECTORY
 //!     nibkeep-bench --real DATA [--languages first|all] DIRECTORY
 //!     nibkeep-bench --import DATA DIRECTORY
+//!     nibkeep-bench --versions COUNT DIRECTORY
 //!     nibkeep-bench --calibrate DIRECTORY
 //!
 //! With `--generate`, it only makes the library, for `scripts/bench-nib.py` to measure
@@ -15,7 +16,9 @@
 //! `scripts/fetch-real-data.py` fetched it, instead of generating: with one name for each
 //! entity, or with `--languages all`, every name and text in every language; the results
 //! name the data, the importer's recipe and the choice of languages. With `--import`, it
-//! only imports the real data, with one name for each entity. With `--calibrate`, it
+//! only imports the real data, with one name for each entity. With `--versions`, it makes a
+//! file with that many versions on two devices, and measures what people do with it every day,
+//! which is to take as long after 20,000 versions as after 100. With `--calibrate`, it
 //! measures the machine rather than NibKeep, on the disk that holds `DIRECTORY`: how long
 //! one core takes for a fixed piece of work, how long writing a page and syncing it take,
 //! and how fast the disk takes a large file. The program calls itself with `--measure` to
@@ -35,7 +38,8 @@ use std::time::{Duration, Instant};
 use std::{env, fs, hint, process};
 
 use nibkeep_generate::{
-	ENTITIES_PER_ROUND, Languages, PASSPHRASE, RECIPE, RealData, at, generate, passphrase_params,
+	ENTITIES_PER_ROUND, Languages, ManyVersions, PASSPHRASE, RECIPE, RealData, at, generate,
+	passphrase_params,
 };
 use nibkeep_node::{Joining, Library, NewProtection, Unlocker};
 use nibkeep_testkit::TestRng;
@@ -87,6 +91,12 @@ const LANGUAGES: &str = "--languages";
 /// The argument that makes the program only import real data.
 const IMPORT: &str = "--import";
 
+/// The argument that makes the program measure a file with many versions.
+const VERSIONS: &str = "--versions";
+
+/// How many times each action on a file with many versions is timed.
+const ACTIONS: usize = 20;
+
 /// The argument that makes the program measure the machine.
 const CALIBRATE: &str = "--calibrate";
 
@@ -120,6 +130,13 @@ fn main() {
 			println!("{}", measure_library(Path::new(directory), now, queries));
 		}
 		[flag, directory] if flag == CALIBRATE => calibrate(Path::new(directory)),
+		[flag, count, directory] if flag == VERSIONS => {
+			let count = count.parse().unwrap_or_else(|_| {
+				eprintln!("COUNT is a whole number, not {count}");
+				process::exit(2);
+			});
+			measure_versions(count, Path::new(directory));
+		}
 		[flag, data, directory] if flag == IMPORT => {
 			let directory = Path::new(directory);
 			fresh(directory);
@@ -145,6 +162,7 @@ fn main() {
 			eprintln!("usage: nibkeep-bench [--generate] ROUNDS DIRECTORY");
 			eprintln!("       nibkeep-bench --real DATA [--languages first|all] DIRECTORY");
 			eprintln!("       nibkeep-bench --import DATA DIRECTORY");
+			eprintln!("       nibkeep-bench --versions COUNT DIRECTORY");
 			eprintln!("       nibkeep-bench --calibrate DIRECTORY");
 			process::exit(2);
 		}
@@ -274,6 +292,73 @@ fn calibrate(directory: &Path) {
 	results.decimal("core_ms", millis(percentile(&core, 50)));
 	results.decimal("sync_ms", millis(sync));
 	results.decimal("write_mb_per_second", rate);
+	println!("{}", results.finish());
+}
+
+/// Makes a file with this many versions on two devices, times what people do with it every
+/// day, and prints the medians.
+fn measure_versions(count: u64, directory: &Path) {
+	fresh(directory);
+	let started = Instant::now();
+	let mut file = ManyVersions::make(directory, count);
+	let made = started.elapsed();
+	let started = Instant::now();
+	file.sync();
+	assert!(file.pull(), "the other device holds the newest version");
+	let first_sync = started.elapsed();
+	let started = Instant::now();
+	let packs = file.tend_packs();
+	let packed = started.elapsed();
+	// The other device takes the pack.
+	file.sync();
+	let mut file = file.reopened();
+	let opens = measure(ACTIONS, |_| file.open());
+	let statuses = measure(ACTIONS, |_| file.status());
+	let still_syncs = measure(ACTIONS, |_| file.sync());
+	let looks = measure(ACTIONS, |_| {
+		file.tend_packs();
+	});
+	let mut taken: [Vec<Duration>; 4] = Default::default();
+	for _ in 0..ACTIONS {
+		file.save();
+		let mut take = |times: &mut Vec<Duration>, work: &mut dyn FnMut(&mut ManyVersions)| {
+			let started = Instant::now();
+			work(&mut file);
+			times.push(started.elapsed());
+		};
+		let [diffs, commits, syncs, pulls] = &mut taken;
+		take(diffs, &mut |file| file.diff());
+		take(commits, &mut ManyVersions::commit);
+		take(syncs, &mut ManyVersions::sync);
+		take(pulls, &mut |file| {
+			assert!(file.pull(), "the other device holds the newest version");
+		});
+	}
+	for times in &mut taken {
+		times.sort_unstable();
+	}
+	let [diffs, commits, syncs, pulls] = &taken;
+	let mut results = Json::new();
+	results.number("versions", count);
+	results.decimal("make_seconds", made.as_secs_f64());
+	results.decimal("first_sync_seconds", first_sync.as_secs_f64());
+	results.number("packs", u64::try_from(packs).expect("a count"));
+	results.decimal("pack_seconds", packed.as_secs_f64());
+	for (key, times) in [
+		("open_median_ms", &opens),
+		("status_median_ms", &statuses),
+		("diff_median_ms", diffs),
+		("commit_median_ms", commits),
+		("sync_nothing_median_ms", &still_syncs),
+		("sync_version_median_ms", syncs),
+		("pull_median_ms", pulls),
+		("look_for_packs_median_ms", &looks),
+	] {
+		results.decimal(key, millis(percentile(times, 50)));
+	}
+	// Once both libraries are closed, which empties their write-ahead logs.
+	drop(file);
+	results.number("disk_bytes", size(directory));
 	println!("{}", results.finish());
 }
 
