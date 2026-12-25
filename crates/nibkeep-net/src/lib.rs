@@ -42,13 +42,13 @@ use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
 use tokio::runtime::Runtime;
 
 /// The ALPN of pairing.
-const PAIR: &[u8] = b"nibkeep/pair/3";
+const PAIR: &[u8] = b"nibkeep/pair/4";
 
 /// The ALPN of syncing.
-const SYNC: &[u8] = b"nibkeep/sync/3";
+const SYNC: &[u8] = b"nibkeep/sync/4";
 
 /// The ALPN of invitations to a space.
-const INVITE: &[u8] = b"nibkeep/invite/3";
+const INVITE: &[u8] = b"nibkeep/invite/4";
 
 /// The ALPN of moving sealed blobs apart from a sync.
 const BLOB: &[u8] = b"nibkeep/blob/1";
@@ -129,9 +129,9 @@ impl Protocol {
 	/// of them needs an update.
 	const fn earlier_alpns(self) -> &'static [&'static [u8]] {
 		match self {
-			Self::Pair => &[b"nibkeep/pair/2"],
-			Self::Sync => &[b"nibkeep/sync/2"],
-			Self::Invite => &[b"nibkeep/invite/2"],
+			Self::Pair => &[b"nibkeep/pair/3", b"nibkeep/pair/2"],
+			Self::Sync => &[b"nibkeep/sync/3", b"nibkeep/sync/2"],
+			Self::Invite => &[b"nibkeep/invite/3", b"nibkeep/invite/2"],
 			Self::Blob | Self::Mailbox => &[],
 		}
 	}
@@ -1364,24 +1364,26 @@ mod tests {
 	#[test]
 	fn an_older_program_is_told_and_known_by_its_earlier_name() {
 		let (this, older) = (network(40), network(41));
-		older.endpoint.set_alpns(vec![b"nibkeep/sync/2".to_vec()]);
-		let to_older = this.connect_at(
-			older.endpoint(),
-			&older.local_addresses(),
-			Protocol::Sync,
-			TIMEOUT,
-		);
-		assert!(matches!(to_older, Err(NetError::Older)));
-		// And the older one, which offers its own name alone, hears at once why not.
-		let closed = older.runtime.block_on(async {
-			let quic = older
-				.endpoint
-				.connect(address(&this), b"nibkeep/sync/2")
-				.await
-				.expect("connects");
-			tokio::time::timeout(TIMEOUT, quic.closed()).await
-		});
-		assert!(newer(&closed.expect("in time")));
+		for name in [b"nibkeep/sync/2", b"nibkeep/sync/3"] {
+			older.endpoint.set_alpns(vec![name.to_vec()]);
+			let to_older = this.connect_at(
+				older.endpoint(),
+				&older.local_addresses(),
+				Protocol::Sync,
+				TIMEOUT,
+			);
+			assert!(matches!(to_older, Err(NetError::Older)));
+			// And the older one, which offers its own name alone, hears at once why not.
+			let closed = older.runtime.block_on(async {
+				let quic = older
+					.endpoint
+					.connect(address(&this), name)
+					.await
+					.expect("connects");
+				tokio::time::timeout(TIMEOUT, quic.closed()).await
+			});
+			assert!(newer(&closed.expect("in time")));
+		}
 	}
 
 	#[test]
@@ -1393,7 +1395,7 @@ mod tests {
 				iroh::Endpoint::builder(presets::Minimal)
 					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(&[43; 32]))
-					.alpns(vec![b"nibkeep/sync/4".to_vec(), b"nibkeep/sync/3".to_vec()])
+					.alpns(vec![b"nibkeep/sync/5".to_vec(), b"nibkeep/sync/4".to_vec()])
 					.bind(),
 			)
 			.expect("binds");
@@ -1407,7 +1409,7 @@ mod tests {
 		let answers = runtime.spawn(async move {
 			let incoming = later.accept().await.expect("a connection");
 			let quic = incoming.accept().expect("accepts").await.expect("connects");
-			assert_eq!(quic.alpn(), b"nibkeep/sync/3");
+			assert_eq!(quic.alpn(), b"nibkeep/sync/4");
 			quic.close(NEWER.into(), b"a newer version");
 			later.close().await;
 		});
@@ -1423,7 +1425,7 @@ mod tests {
 	#[test]
 	fn the_names_of_this_version_come_first() {
 		let names = alpns();
-		assert_eq!(names.len(), 7);
+		assert_eq!(names.len(), 10);
 		let replicas = Protocol::ALL
 			.into_iter()
 			.filter(|protocol| *protocol != Protocol::Mailbox);

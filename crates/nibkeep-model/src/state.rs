@@ -116,7 +116,7 @@ impl<S: Statements> State<S> {
 				self.storage.supersede(
 					Scope::named((!any_entity).then_some(statement.entity)),
 					supersedes.iter().copied(),
-					origin.shown(),
+					origin,
 				)
 			}
 			Operation::Retract { entity, statements } => {
@@ -138,17 +138,16 @@ impl<S: Statements> State<S> {
 		statements: &BTreeSet<StatementId>,
 		origin: Origin,
 	) -> Result<(), S::Error> {
-		let at = origin.shown();
 		self.storage.note_removed(
 			statements.iter().copied(),
 			Removal {
-				at,
+				at: origin.shown(),
 				scope,
 				change: origin.change,
 			},
 		)?;
 		self.storage
-			.supersede(scope, statements.iter().copied(), at)
+			.supersede(scope, statements.iter().copied(), origin)
 	}
 
 	/// The current statements of some fields, of every entity, as a state of their own in
@@ -250,7 +249,8 @@ impl<S: Statements> State<S> {
 					let origin = recorded.origin();
 					excerpt.insert(recorded.statement.into_owned(), origin);
 					if let Some(at) = self.storage.superseded_at(id)? {
-						let Ok(()) = excerpt.supersede(Scope::Entity(entity), [id], at);
+						let Ok(()) =
+							excerpt.supersede(Scope::Entity(entity), [id], Origin::new(at, None));
 					}
 				}
 				let Ok(()) = excerpt.note_replaced(id, parents);

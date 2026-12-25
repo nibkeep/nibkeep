@@ -8,8 +8,8 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor as _, Value};
 use nibkeep_base::{ChangeId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::KeyId;
 use nibkeep_log::{
-	AccountPage, HeaderLog, HeaderStore as _, HeaderVerdict, Parcel, PayloadFate, Uploader,
-	WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	AccountPage, Change, HeaderLog, HeaderStore as _, HeaderVerdict, Parcel, PayloadFate,
+	SealedRecipe, Uploader, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_sync::mailbox::{
 	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, LeavingOwner, LogState, MOST_LOGS,
@@ -82,7 +82,7 @@ pub(super) fn uploaded(
 }
 
 /// Whether `key` may upload `bytes` more to a mailbox today.
-fn may_upload(
+pub(super) fn may_upload(
 	db: &Connection,
 	mailbox: &[u8],
 	key: KeyId,
@@ -197,7 +197,7 @@ pub(super) fn decode_order(bytes: &[u8]) -> rusqlite::Result<Order> {
 type Logs = Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)>;
 
 /// Drops, from every log, the changes that waited 30 days for their parents, with their
-/// payloads and keys; returns how many.
+/// payloads, recipes and keys; returns how many.
 pub(super) fn drop_expired(db: &Connection, now: u64) -> Result<usize, MailboxError> {
 	let Some(until) = now.checked_sub(nibkeep_log::MAX_WAIT_MILLIS) else {
 		return Ok(0);
@@ -223,7 +223,7 @@ pub(super) fn drop_expired(db: &Connection, now: u64) -> Result<usize, MailboxEr
 		let gone = header_log.drop_expired(now)?;
 		let mut delta = header_log.into_store().delta;
 		for id in &gone {
-			delta -= drop_keys(db, row, *id)?;
+			delta -= drop_beside(db, row, *id)?;
 		}
 		dropped += gone.len();
 		// What an order hides is not counted, so the mailbox is counted anew where one
@@ -238,24 +238,53 @@ pub(super) fn drop_expired(db: &Connection, now: u64) -> Result<usize, MailboxEr
 	Ok(dropped)
 }
 
-/// Deletes the wrapped keys of a change; the bytes they took.
-pub(super) fn drop_keys(db: &Connection, log: i64, id: ChangeId) -> rusqlite::Result<i64> {
+/// Deletes what the mailbox keeps of a change beside its header and payload: its wrapped keys
+/// and its recipe, or the notes of who does without that; the bytes they took.
+pub(super) fn drop_beside(db: &Connection, log: i64, id: ChangeId) -> rusqlite::Result<i64> {
 	let id = bytes(&id);
 	let size: i64 = db
 		.prepare_cached(
-			"SELECT IFNULL(SUM(LENGTH(key)), 0) FROM change_keys WHERE log = ?1 AND change = ?2",
+			"SELECT (SELECT IFNULL(SUM(LENGTH(key)), 0) FROM change_keys
+					WHERE log = ?1 AND change = ?2)
+				+ (SELECT IFNULL(SUM(LENGTH(recipe)), 0) FROM recipes WHERE log = ?1 AND id = ?2)",
 		)?
 		.query_row(params![log, id], |row| row.get(0))?;
 	db.prepare_cached("DELETE FROM change_keys WHERE log = ?1 AND change = ?2")?
 		.execute(params![log, id])?;
+	db.prepare_cached("DELETE FROM recipes WHERE log = ?1 AND id = ?2")?
+		.execute(params![log, id])?;
+	forget_does_without(db, log, &id)?;
 	Ok(size)
 }
 
-/// The changes of a log as it lists them: those that no order hides, each complete once the
-/// mailbox holds its sealed payload and a key from its author or an owner device that stands.
+/// Forgets who does without a change's recipe.
+fn forget_does_without(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<()> {
+	db.prepare_cached("DELETE FROM does_without WHERE log = ?1 AND change = ?2")?
+		.execute(params![log, id])?;
+	Ok(())
+}
+
+/// Whether the mailbox holds a change's recipe.
+fn has_recipe(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<bool> {
+	db.prepare_cached("SELECT EXISTS (SELECT 1 FROM recipes WHERE log = ?1 AND id = ?2)")?
+		.query_row(params![log, id], |row| row.get(0))
+}
+
+/// Whether `key` said that it does without a change's recipe.
+fn does_without(db: &Connection, log: i64, id: &[u8], key: KeyId) -> rusqlite::Result<bool> {
+	db.prepare_cached(
+		"SELECT EXISTS (SELECT 1 FROM does_without WHERE log = ?1 AND change = ?2 AND key = ?3)",
+	)?
+	.query_row(params![log, id, key.as_bytes()], |row| row.get(0))
+}
+
+/// The changes of a log as it lists them to `caller`: those that no order hides, each complete
+/// once the mailbox holds its sealed payload, a key from its author or an owner device that
+/// stands, and the recipe that its header names, if it names one, or `caller` does without
+/// that.
 fn change_holdings(
 	db: &Connection,
-	mailbox: &[u8],
+	(mailbox, caller): (&[u8], KeyId),
 	log: i64,
 	hides: &Hides,
 ) -> rusqlite::Result<Vec<Holding>> {
@@ -263,6 +292,14 @@ fn change_holdings(
 	let with_payload: BTreeSet<Vec<u8>> = {
 		let mut query = db.prepare_cached("SELECT id FROM payloads WHERE log = ?1")?;
 		let ids = query.query_map([log], |row| row.get(0))?;
+		ids.collect::<rusqlite::Result<_>>()?
+	};
+	let recipe_settled: BTreeSet<Vec<u8>> = {
+		let mut query = db.prepare_cached(
+			"SELECT id FROM recipes WHERE log = ?1
+			UNION ALL SELECT change FROM does_without WHERE log = ?1 AND key = ?2",
+		)?;
+		let ids = query.query_map(params![log, caller.as_bytes()], |row| row.get(0))?;
 		ids.collect::<rusqlite::Result<_>>()?
 	};
 	let mut keyed: HashMap<Vec<u8>, Vec<KeyId>> = HashMap::new();
@@ -278,8 +315,8 @@ fn change_holdings(
 	}
 	let mut holdings = Vec::new();
 	let mut query = db.prepare_cached(
-		"SELECT id, millis, depth, author FROM accepted WHERE log = ?1
-		UNION ALL SELECT id, millis, depth, author FROM waiting WHERE log = ?1",
+		"SELECT id, millis, depth, author, names_recipe FROM accepted WHERE log = ?1
+		UNION ALL SELECT id, millis, depth, author, names_recipe FROM waiting WHERE log = ?1",
 	)?;
 	let changes = query.query_map([log], |row| {
 		Ok((
@@ -287,16 +324,18 @@ fn change_holdings(
 			row.get::<_, u64>(1)?,
 			row.get::<_, u64>(2)?,
 			row.get::<_, Vec<u8>>(3)?,
+			row.get::<_, bool>(4)?,
 		))
 	})?;
 	for change in changes {
-		let (id, millis, depth, author) = change?;
+		let (id, millis, depth, author, names_recipe) = change?;
 		if hides.changes.contains(&id) {
 			continue;
 		}
 		let author = key_id(&author)?;
 		let complete = !hides.content.contains(&id)
 			&& with_payload.contains(&id)
+			&& (!names_recipe || recipe_settled.contains(&id))
 			&& keyed
 				.get(&id)
 				.is_some_and(|keys| keys.iter().any(|by| *by == author || owners.contains(by)));
@@ -356,6 +395,46 @@ impl MailboxStore {
 				Ok(Err(Refusal::NotAllowed))
 			}
 		})
+	}
+
+	/// Keeps the recipe that `came` with a change that the log holds, if it holds none yet and
+	/// the header names this one, and the limits of `payer` and of the mailbox allow it; else
+	/// notes that `caller` does without it, if it said so. Whether it kept a recipe.
+	fn keep_recipe(
+		&self,
+		(db, work): (&Connection, &mut Work),
+		caller: &Caller,
+		(log, change): (i64, &Change),
+		(came, does_without): (Option<SealedRecipe>, bool),
+		(payer, limit, now): (KeyId, u64, u64),
+	) -> Result<bool, MailboxError> {
+		let id = bytes(&change.id());
+		if change.recipe().is_none() || has_recipe(db, log, &id)? {
+			return Ok(false);
+		}
+		let mailbox = caller.mailbox.as_bytes();
+		if let Some(recipe) = came.filter(|recipe| recipe.is_named(change.recipe())) {
+			let encoded = cbor::to_vec(&recipe);
+			let length = size(&encoded);
+			if !may_upload(db, mailbox, payer, length, (limit, now))?
+				|| !super::blobs::room_for(self, db, work, mailbox, length)?
+			{
+				return Ok(false);
+			}
+			db.prepare_cached("INSERT INTO recipes (log, id, recipe) VALUES (?1, ?2, ?3)")?
+				.execute(params![log, id, encoded])?;
+			forget_does_without(db, log, &id)?;
+			add_used(db, mailbox, signed(length))?;
+			count_upload(db, mailbox, payer, length, now)?;
+			return Ok(true);
+		}
+		if does_without {
+			db.prepare_cached(
+				"INSERT OR IGNORE INTO does_without (log, change, key) VALUES (?1, ?2, ?3)",
+			)?
+			.execute(params![log, id, caller.key.id().as_bytes()])?;
+		}
+		Ok(false)
 	}
 }
 
@@ -774,7 +853,7 @@ impl Mailboxes for MailboxStore {
 				return Ok(Vec::new());
 			};
 			let hides = Hides::of(db, mailbox, log)?;
-			let mut holdings = change_holdings(db, mailbox, row.id, &hides)?;
+			let mut holdings = change_holdings(db, (mailbox, caller.key.id()), row.id, &hides)?;
 			let mut query =
 				db.prepare_cached("SELECT item, statement, key FROM record_keys WHERE log = ?1")?;
 			let keys = query.query_map([row.id], |row| {
@@ -846,7 +925,9 @@ impl Mailboxes for MailboxStore {
 		caller: &Caller,
 		log: SpaceId,
 		id: ChangeId,
+		complete: bool,
 	) -> Result<Option<Parcel>, MailboxError> {
+		let mut noted = None;
 		let parcel = self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
 			let Some(row) = Self::open_log(db, caller, log)? else {
@@ -865,10 +946,19 @@ impl Mailboxes for MailboxStore {
 				return Ok(Some(Parcel {
 					change,
 					payload: None,
+					recipe: None,
 					keys: Vec::new(),
 				}));
 			}
 			let payload = header_log.payload(id)?;
+			let recipe: Option<Vec<u8>> = db
+				.prepare_cached("SELECT recipe FROM recipes WHERE log = ?1 AND id = ?2")?
+				.query_row(params![row.id, key], |row| row.get(0))
+				.optional()?;
+			let recipe: Option<SealedRecipe> = recipe.map(|recipe| decoded(&recipe)).transpose()?;
+			if complete && does_without(db, row.id, &key, caller.key.id())? {
+				noted = Some(row.id);
+			}
 			let mut keys: Vec<WrappedChangeKey> = Vec::new();
 			let mut query = db.prepare_cached(
 				"SELECT key FROM change_keys WHERE log = ?1 AND change = ?2 ORDER BY by",
@@ -883,17 +973,29 @@ impl Mailboxes for MailboxStore {
 			Ok(Some(Parcel {
 				change,
 				payload,
+				recipe,
 				keys,
 			}))
 		})?;
+		// It asks for what the mailbox called complete for it, so it lacks the recipe now.
+		if let Some(log) = noted {
+			self.write(|db, _| {
+				db.prepare_cached(
+					"DELETE FROM does_without WHERE log = ?1 AND change = ?2 AND key = ?3",
+				)?
+				.execute(params![log, bytes(&id), caller.key.id().as_bytes()])?;
+				Ok(())
+			})?;
+		}
 		if let Some(parcel) = &parcel {
 			let payload = parcel
 				.payload
 				.as_ref()
 				.map_or(0, |sealed| size(&cbor::to_vec(sealed)));
+			let recipe = (parcel.recipe.as_ref()).map_or(0, |sealed| size(&cbor::to_vec(sealed)));
 			let keys: u64 = parcel.keys.iter().map(|key| size(&cbor::to_vec(key))).sum();
 			let header = size(&cbor::to_vec(&parcel.change));
-			self.note_given(caller.mailbox.as_bytes(), header + payload + keys);
+			self.note_given(caller.mailbox.as_bytes(), header + payload + recipe + keys);
 		}
 		Ok(parcel)
 	}
@@ -934,6 +1036,7 @@ impl Mailboxes for MailboxStore {
 		caller: &Caller,
 		log: SpaceId,
 		parcel: Parcel,
+		does_without: bool,
 	) -> Result<bool, MailboxError> {
 		let now = self.time();
 		let limit = self.settings().upload;
@@ -1028,12 +1131,19 @@ impl Mailboxes for MailboxStore {
 					kept_key = true;
 				}
 			}
-			// What the log rejected with it goes, keys too.
+			// What the log rejected with it goes, keys and recipes too.
 			for (rejected, _) in &received.rejected {
-				delta -= drop_keys(db, row.id, *rejected)?;
+				delta -= drop_beside(db, row.id, *rejected)?;
 			}
 			add_used(db, mailbox, delta)?;
-			Ok(taken || kept_payload || kept_key)
+			let recipe = if holds && !content_hidden {
+				let change = (row.id, &parcel.change);
+				let recipe = (parcel.recipe, does_without);
+				self.keep_recipe((db, work), caller, change, recipe, (payer, limit, now))?
+			} else {
+				false
+			};
+			Ok(taken || kept_payload || kept_key || recipe)
 		})
 	}
 

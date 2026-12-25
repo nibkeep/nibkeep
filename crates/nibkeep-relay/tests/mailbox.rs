@@ -186,11 +186,52 @@ impl World {
 		Change::create(self.space, &self.keys, &author.key, &draft, &mut self.rng)
 	}
 
+	/// A change by `author` on `parents`, a second after the last, with a recipe of `len` bytes
+	/// at least.
+	fn version(&mut self, author: &Device, parents: &[ChangeId], len: usize) -> Parcel {
+		self.millis += 1_000;
+		let mut draft = Draft::new(
+			parents.iter().copied(),
+			Timestamp::new(self.millis, 0),
+			Payload::default(),
+		);
+		let (bytes, _) = self.blob(len);
+		draft.recipe = Some(bytes);
+		Change::create(self.space, &self.keys, &author.key, &draft, &mut self.rng)
+	}
+
 	fn send(&mut self, from: &Device, parcel: Parcel) -> bool {
 		let caller = self.caller(from);
 		self.store
-			.receive_change(&caller, self.space, parcel)
+			.receive_change(&caller, self.space, parcel, false)
 			.expect("receives")
+	}
+
+	/// Sends a change without its recipe, as `from`, which says that it does without that.
+	fn send_without(&mut self, from: &Device, parcel: &Parcel) -> bool {
+		let caller = self.caller(from);
+		let parcel = Parcel {
+			recipe: None,
+			..parcel.clone()
+		};
+		self.store
+			.receive_change(&caller, self.space, parcel, true)
+			.expect("receives")
+	}
+
+	/// The change as the mailbox sends it to `to`, which it listed it to as `complete`.
+	fn parcel(&mut self, to: &Device, id: ChangeId, complete: bool) -> Option<Parcel> {
+		let caller = self.caller(to);
+		self.store
+			.parcel(&caller, self.space, id, complete)
+			.expect("reads")
+	}
+
+	/// Whether the mailbox lists a change to `to` as complete.
+	fn complete_to(&mut self, to: &Device, id: ChangeId) -> bool {
+		self.holdings(to).iter().any(
+			|holding| matches!(holding, Holding::Change { id: listed, complete: true, .. } if *listed == id),
+		)
 	}
 
 	fn holdings(&mut self, of: &Device) -> Vec<Holding> {
@@ -344,9 +385,13 @@ impl World {
 		Some(bytes)
 	}
 
+	/// From which offset the mailbox takes a new blob that `from` offers, and of which an owner
+	/// device gave the key.
 	fn takes(&mut self, from: &Device, size: u64, kept: bool) -> Option<u64> {
 		let caller = self.caller(from);
 		let (_, sealed) = self.blob(16);
+		let owner = self.owner.clone();
+		self.blob_key(&owner, sealed);
 		self.store
 			.takes_blobs(&caller, self.space, &[MailboxOffer { sealed, size, kept }])
 			.expect("answers")[0]
@@ -478,7 +523,7 @@ fn a_change_is_complete_once_its_author_or_an_owner_gave_a_key() {
 	assert_eq!(world.listed(change.id()), Some((2, true)));
 	let parcel = world
 		.store
-		.parcel(&world.caller(&other), world.space, change.id())
+		.parcel(&world.caller(&other), world.space, change.id(), true)
 		.expect("reads")
 		.expect("holds it");
 	assert_eq!(parcel.keys.len(), 2);
@@ -509,13 +554,192 @@ fn a_payload_with_another_hash_is_dropped() {
 	assert_eq!(world.listed(change.id()), Some((2, false)));
 	let parcel = world
 		.store
-		.parcel(&world.caller(&owner), world.space, change.id())
+		.parcel(&world.caller(&owner), world.space, change.id(), true)
 		.expect("reads")
 		.expect("holds it");
 	assert_eq!(parcel.payload, None);
 	// The right payload completes it.
 	assert!(world.send(&owner, change.clone()));
 	assert_eq!(world.listed(change.id()), Some((2, true)));
+	world.assert_counted();
+}
+
+#[test]
+fn a_change_is_complete_once_the_mailbox_holds_the_recipe_that_its_header_names() {
+	let mut world = World::new("mailbox recipes", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let version = world.version(&owner, &[root.id()], 500);
+	let other = world.version(&owner, &[root.id()], 500);
+	// Without its recipe, and with another's, which is dropped.
+	let mut wrong = version.clone();
+	wrong.recipe = None;
+	assert!(world.send(&owner, wrong.clone()));
+	assert_eq!(world.listed(version.id()), Some((2, false)));
+	wrong.recipe.clone_from(&other.recipe);
+	assert!(!world.send(&owner, wrong));
+	assert_eq!(world.listed(version.id()), Some((2, false)));
+	let held = world.parcel(&owner, version.id(), false);
+	assert_eq!(held.expect("holds it").recipe, None);
+	world.assert_counted();
+	// Its own completes it, and goes with it, after a restart too.
+	let used = world.state(&owner).used;
+	assert!(world.send(&owner, version.clone()));
+	assert_eq!(world.listed(version.id()), Some((2, true)));
+	assert!(world.state(&owner).used > used + 500);
+	world.reopen();
+	assert_eq!(world.listed(version.id()), Some((2, true)));
+	let held = world.parcel(&owner, version.id(), true);
+	assert_eq!(held.expect("holds it"), version);
+	assert!(!world.send(&owner, version.clone()), "nothing new");
+	world.assert_counted();
+	// A change that waits for its parent keeps its recipe too.
+	let later = world.version(&owner, &[other.id()], 500);
+	assert!(world.send(&owner, later.clone()));
+	assert!(world.complete_to(&owner, later.id()));
+	assert!(world.send(&owner, other.clone()));
+	assert_eq!(world.listed(later.id()), Some((3, true)));
+	let held = world.parcel(&owner, later.id(), true);
+	assert_eq!(held.expect("holds it"), later);
+	world.assert_counted();
+}
+
+#[test]
+fn a_recipe_goes_with_the_change_that_a_purge_names_or_that_waited_too_long() {
+	let mut world = World::new("mailbox recipes purged", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let empty = world.state(&owner).used;
+	// One that waits for a change that never comes goes after 30 days, with its recipe.
+	let missing = world.version(&owner, &[root.id()], 500);
+	let waiting = world.version(&owner, &[missing.id()], 500);
+	assert!(world.send(&owner, waiting));
+	assert!(world.state(&owner).used > empty + 500);
+	world.clock.set(start() + 30 * DAY);
+	world.tick();
+	assert_eq!(world.state(&owner).used, empty);
+	world.assert_counted();
+	// What a purge names is hidden at once, and taken no more.
+	let version = world.version(&owner, &[root.id()], 500);
+	assert!(world.send(&owner, version.clone()));
+	let purges = Purges {
+		changes: [version.id()].into(),
+		..Purges::default()
+	};
+	let purge = world.change(&owner, &[version.id()], purges);
+	assert!(world.send(&owner, purge.clone()));
+	let order = Order::Purge {
+		log: world.space,
+		change: purge.id(),
+	};
+	world.order(&order).expect("an order");
+	for passed in [false, true] {
+		if passed {
+			world.clock.set(start() + 60 * DAY);
+			assert_eq!(world.tick().orders, 1);
+		}
+		assert_eq!(world.listed(version.id()), Some((2, false)));
+		let held = world.parcel(&owner, version.id(), false);
+		let held = held.expect("holds the header");
+		assert_eq!((held.payload, held.recipe), (None, None));
+		assert!(!world.send(&owner, version.clone()));
+		assert!(!world.send_without(&owner, &version));
+		assert!(!world.complete_to(&owner, version.id()));
+		world.assert_counted();
+	}
+}
+
+#[test]
+fn a_mailbox_notes_who_does_without_a_recipe_for_that_replica_alone() {
+	let mut world = World::new("mailbox without recipes", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let author = world.device();
+	let other = world.device();
+	world.set_list(&[&author, &other]);
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let version = world.version(&author, &[root.id()], 500);
+	let to = |world: &mut World| {
+		[&owner, &author, &other].map(|device| world.complete_to(device, version.id()))
+	};
+	assert!(world.send_without(&author, &version));
+	assert_eq!(to(&mut world), [false, true, false]);
+	// It is told again, and so are others, of whose keys none completes the change.
+	assert!(!world.send_without(&author, &version));
+	assert!(world.send_without(&other, &version) || version.keys.is_empty());
+	world.reopen();
+	assert_eq!(to(&mut world), [false, true, true]);
+	world.assert_counted();
+	// To ask for the change that it listed as not complete says nothing of the recipe, as a
+	// replica does in the same sync as it says that it does without it. To ask for the one
+	// that it listed as complete says that the replica lacks the recipe now.
+	for (complete, listed) in [(false, true), (true, false)] {
+		let held = world.parcel(&other, version.id(), complete);
+		assert_eq!(held.expect("holds it").recipe, None);
+		assert_eq!(world.complete_to(&other, version.id()), listed);
+	}
+	assert_eq!(to(&mut world), [false, true, false]);
+	// A replica whose key the relay forgot is known no more.
+	let caller = world.caller(&author);
+	let welcomed = world.store.welcome(&caller).expect("reads");
+	assert!(welcomed.is_some());
+	world.set_list(&[&other]);
+	world.clock.advance(30 * DAY);
+	world.tick();
+	world.set_list(&[&author, &other]);
+	assert_eq!(to(&mut world), [false; 3]);
+	assert!(!world.send_without(&author, &version));
+	assert_eq!(to(&mut world), [false, true, false]);
+	// Once the recipe comes, the change is complete to all, and the notes go.
+	assert!(world.send(&owner, version.clone()));
+	assert_eq!(to(&mut world), [true; 3]);
+	assert!(!world.send_without(&author, &version), "nothing to note");
+	let held = world.parcel(&author, version.id(), true);
+	assert_eq!(held.expect("holds it").recipe, version.recipe);
+	assert_eq!(to(&mut world), [true; 3]);
+	world.assert_counted();
+}
+
+#[test]
+fn a_recipe_that_does_not_fit_leaves_its_change_not_complete() {
+	let mut world = World::new("mailbox recipes room", Settings::default(), 4_000);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	// A temporary file goes for it.
+	let (temporary, temporary_hash) = world.blob(1_000);
+	assert!(world.upload(&owner, &temporary, temporary_hash, false));
+	let fits = world.version(&owner, &[root.id()], 1_200);
+	assert!(world.send(&owner, fits.clone()));
+	assert!(world.complete_to(&owner, fits.id()));
+	let larger = world.version(&owner, &[root.id()], 2_500);
+	assert!(world.send(&owner, larger.clone()));
+	assert!(!world.complete_to(&owner, larger.id()));
+	assert_eq!(world.download(&owner, &temporary_hash), Some(temporary));
+	let small = world.version(&owner, &[root.id()], 600);
+	assert!(world.send(&owner, small.clone()));
+	assert!(world.complete_to(&owner, small.id()));
+	assert_eq!(world.download(&owner, &temporary_hash), None);
+	world.assert_counted();
+	// Nor is one kept past what its sender may upload in a day.
+	let settings = Settings {
+		upload: 16_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox recipes uploads", settings, GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let [first, version] = [6_000; 2].map(|len| world.version(&owner, &[root.id()], len));
+	assert!(world.send(&owner, first.clone()));
+	assert!(world.complete_to(&owner, first.id()));
+	assert!(world.send(&owner, version.clone()));
+	assert!(!world.complete_to(&owner, version.id()));
+	world.clock.advance(DAY);
+	assert!(world.send(&owner, version.clone()));
+	assert!(world.complete_to(&owner, version.id()));
 	world.assert_counted();
 }
 
@@ -558,7 +782,7 @@ fn the_storage_limit_takes_temporary_files_first_then_only_headers_and_keys() {
 			over += 1;
 			let parcel = world
 				.store
-				.parcel(&world.caller(&owner), world.space, change.id())
+				.parcel(&world.caller(&owner), world.space, change.id(), true)
 				.expect("reads")
 				.expect("holds the header");
 			assert_eq!(parcel.payload, None);
@@ -694,6 +918,112 @@ fn temporary_files_go_after_thirty_days_and_parts_after_a_week() {
 	assert!(!wanted.contains(&temporary_hash), "{wanted:?}");
 	assert!(wanted.contains(&part_hash));
 	world.assert_counted();
+	// But it takes it as a replica offers it, for 30 days again.
+	assert!(world.upload(&owner, &temporary, temporary_hash, false));
+	assert_eq!(world.download(&owner, &temporary_hash), Some(temporary));
+	world.clock.advance(30 * DAY - 1);
+	assert_eq!(world.tick().files, 0);
+	world.clock.advance(1);
+	assert_eq!(world.tick().files, 1, "the temporary file again");
+	let wanted = world
+		.store
+		.wanted_blobs(&caller, world.space, &BTreeSet::new(), 10)
+		.expect("lists");
+	assert!(!wanted.contains(&temporary_hash), "{wanted:?}");
+	world.assert_counted();
+}
+
+#[test]
+fn a_blob_that_the_mailbox_holds_takes_the_label_that_it_is_offered_with() {
+	let mut world = World::new("mailbox labels", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let blobs: Vec<(Vec<u8>, Hash)> = (0..3).map(|_| world.blob(1000)).collect();
+	for (bytes, sealed) in &blobs {
+		assert!(world.upload(&owner, bytes, *sealed, false));
+	}
+	let used = world.state(&owner).used;
+	let offer = |sealed: Hash, size: u64, kept: bool| MailboxOffer { sealed, size, kept };
+	world.clock.advance(20 * DAY);
+	// Offered as temporary, it counts as having come now; as kept, it stays for good, also as
+	// a replica offers it as temporary later.
+	for (at, kept) in [(0, false), (1, true), (1, false)] {
+		let offer = offer(blobs[at].1, 1000, kept);
+		assert_eq!(world.takes_offer(&owner, &offer), Some(1000), "its size");
+		assert!(world.receive(&owner, &offer, 1000, &[]));
+	}
+	// One of another size is not that blob, and one without a key is of no log.
+	assert_eq!(
+		world.takes_offer(&owner, &offer(blobs[0].1, 999, true)),
+		None
+	);
+	assert_eq!(
+		world.takes_offer(&owner, &offer(blobs[0].1, 1001, true)),
+		None
+	);
+	let (_, keyless) = world.blob(16);
+	assert_eq!(world.takes_offer(&owner, &offer(keyless, 16, true)), None);
+	assert_eq!(world.state(&owner).used, used);
+	world.assert_counted();
+	world.clock.advance(10 * DAY);
+	assert_eq!(world.tick().files, 1, "the one not offered again");
+	assert_eq!(world.download(&owner, &blobs[2].1), None);
+	world.clock.advance(20 * DAY);
+	assert_eq!(world.tick().files, 1, "the one offered as temporary");
+	assert_eq!(world.download(&owner, &blobs[0].1), None);
+	world.clock.advance(100 * DAY);
+	world.tick();
+	assert_eq!(
+		world.download(&owner, &blobs[1].1),
+		Some(blobs[1].0.clone())
+	);
+	world.assert_counted();
+}
+
+#[test]
+fn a_temporary_file_that_becomes_a_kept_one_counts_as_uploaded() {
+	let settings = Settings {
+		upload: 20_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox label limit", settings, GIB);
+	let owner = world.owner.clone();
+	let infected = world.device();
+	world.set_list(&[&infected]);
+	let mut offers = Vec::new();
+	for _ in 0..2 {
+		let (bytes, sealed) = world.blob(9_000);
+		assert!(world.upload(&owner, &bytes, sealed, false));
+		offers.push(MailboxOffer {
+			sealed,
+			size: 9_000,
+			kept: true,
+		});
+	}
+	// A day later, a replica of the log makes them kept files, as far as its limit goes.
+	world.clock.advance(DAY);
+	let (spare, sealed) = world.blob(5_000);
+	assert!(world.upload(&infected, &spare, sealed, false));
+	let before = world.state(&infected).uploaded;
+	let caller = world.caller(&infected);
+	let taken = world.store.takes_blobs(&caller, world.space, &offers);
+	assert_eq!(taken.expect("answers"), [Some(9_000), None]);
+	assert!(world.receive(&infected, &offers[0], 9_000, &[]));
+	assert_eq!(world.state(&infected).uploaded, before + 9_000);
+	assert!(!world.receive(&infected, &offers[1], 9_000, &[]));
+	// Of a kept file, or offered as a temporary one, a label costs nothing.
+	assert!(world.receive(&infected, &offers[0], 9_000, &[]));
+	let temporary = MailboxOffer {
+		kept: false,
+		..offers[1]
+	};
+	assert_eq!(world.takes_offer(&infected, &temporary), Some(9_000));
+	assert!(world.receive(&infected, &temporary, 9_000, &[]));
+	assert_eq!(world.state(&infected).uploaded, before + 9_000);
+	world.assert_counted();
+	world.clock.advance(30 * DAY);
+	assert_eq!(world.tick().files, 2, "the one refused, and the spare one");
+	assert!(world.download(&owner, &offers[0].sealed).is_some());
+	assert_eq!(world.download(&owner, &offers[1].sealed), None);
 }
 
 /// A log with a caption and a purge of it, both accepted: the purge's parcel.
@@ -736,7 +1066,7 @@ fn a_purge_hides_at_once_and_destroys_after_the_wait_for_good() {
 	assert_eq!(world.listed(caption.id()), Some((2, false)));
 	let parcel = world
 		.store
-		.parcel(&world.caller(&owner), world.space, caption.id())
+		.parcel(&world.caller(&owner), world.space, caption.id(), true)
 		.expect("reads")
 		.expect("holds the header");
 	assert_eq!((parcel.payload, parcel.keys.len()), (None, 0));
@@ -2725,7 +3055,7 @@ fn the_relay_counts_what_each_mailbox_took_gave_and_answered_by_day() {
 	assert_eq!(world.download(&replica, &sealed), Some(bytes));
 	let parcel = world
 		.store
-		.parcel(&caller, world.space, root.id())
+		.parcel(&caller, world.space, root.id(), true)
 		.expect("reads")
 		.expect("holds it");
 	let parcel_bytes = cbor::to_vec(&parcel.change).len()
@@ -2846,6 +3176,9 @@ mod with_a_bucket {
 		the_storage_limit_takes_temporary_files_first_then_only_headers_and_keys,
 		the_upload_limit_resets_at_midnight_in_utc_and_counts_an_added_key_against_its_adder,
 		temporary_files_go_after_thirty_days_and_parts_after_a_week,
+		a_blob_that_the_mailbox_holds_takes_the_label_that_it_is_offered_with,
+		a_temporary_file_that_becomes_a_kept_one_counts_as_uploaded,
+		a_recipe_that_does_not_fit_leaves_its_change_not_complete,
 		a_released_kept_file_becomes_temporary_once_the_wait_time_ends,
 		a_removed_log_and_a_closed_mailbox_hold_nothing_and_the_token_opens_it_no_more,
 		blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connection,

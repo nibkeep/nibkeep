@@ -15,7 +15,7 @@ use nibkeep_store::{
 
 use super::export::blake3_of;
 use super::repair::Repair;
-use super::{Library, policies};
+use super::{Library, Space, policies};
 use crate::NodeError;
 
 /// What checking a library found.
@@ -83,9 +83,10 @@ pub enum Problem {
 	UnreadableBlob(Hash, String),
 	/// Some stored keys of a sealed blob were bad, and opening the library removed them.
 	BadBlobKeys(Hash),
-	/// No key of any space of the replica opens a sealed blob, and no purge explains why:
-	/// unless another replica sends one, its content is lost. The replica's spaces share
-	/// their blob directory, so the personal space's report names these.
+	/// No key of any space of the replica opens a sealed blob, and neither a purge explains
+	/// why nor a crash as it was written: unless another replica sends one, its content is
+	/// lost. The replica's spaces share their blob directory, so the personal space's report
+	/// names these.
 	KeylessBlob(Hash),
 	/// A file in the replica's blob directory is not a sealed blob, which the personal
 	/// space's report names.
@@ -200,7 +201,7 @@ impl Library {
 				spaces.push(report);
 				continue;
 			};
-			let read = check_in_place(&open.stored, self.info.device, &mut report);
+			let read = check_in_place(open, self.info.device, &mut report);
 			// Every unchanged plain copy is recorded as checked, held or not, those read
 			// above without reading them again.
 			if let Err(error) = self.check_plain_now(id, &read, wall_millis) {
@@ -389,6 +390,7 @@ fn damaged_or_wrong_key(stored: &StoredLog, content: &Hash) -> Problem {
 	let sealed: Vec<Hash> = stored
 		.log()
 		.blob_keys(content)
+		.chain(stored.log().text_keys(content))
 		.map(|(sealed, _)| *sealed)
 		.filter(|sealed| stored.holds_sealed(sealed))
 		.collect();
@@ -418,12 +420,12 @@ fn damaged_or_wrong_key(stored: &StoredLog, content: &Hash) -> Problem {
 /// place on `device` that an origin names, and tells whether it still holds the content.
 /// Returns the hash of each place it read.
 fn check_in_place(
-	stored: &StoredLog,
+	open: &Space,
 	device: EntityId,
 	report: &mut SpaceReport,
 ) -> BTreeMap<String, Hash> {
 	let mut read = BTreeMap::new();
-	let files = match stored.find(&fields::TYPE, &Value::Text(FILE.to_string())) {
+	let files = match (open.stored).find(&fields::TYPE, &Value::Text(FILE.to_string())) {
 		Ok(files) => files,
 		Err(error) => {
 			report.problems.push(Problem::Unchecked(error.to_string()));
@@ -432,7 +434,7 @@ fn check_in_place(
 	};
 	let mut checked = BTreeSet::new();
 	for file in files {
-		match kept_in_place(stored, device, file, &mut checked) {
+		match kept_in_place(open, device, file, &mut checked) {
 			Ok(Some((content, places))) => {
 				let mut held = false;
 				for place in places {
@@ -462,12 +464,12 @@ fn check_in_place(
 /// places there, unless the file is deleted, its content is in the store, or it was checked
 /// already, as `checked` notes.
 fn kept_in_place(
-	stored: &StoredLog,
+	open: &Space,
 	device: EntityId,
 	file: EntityId,
 	checked: &mut BTreeSet<EntityId>,
 ) -> Result<Option<(Hash, Vec<String>)>, NodeError> {
-	let state = stored.log().state();
+	let state = open.stored.log().state();
 	let file = state.canonical(file)?;
 	if !checked.insert(file) || state.is_deleted(file)? {
 		return Ok(None);
@@ -480,9 +482,12 @@ fn kept_in_place(
 				Value::Blob { hash, .. } => Some(hash),
 				_ => None,
 			});
-	let Some(content) = content.filter(|content| !stored.holds_ordinary_blob(content)) else {
+	let Some(content) = content else {
 		return Ok(None);
 	};
+	if open.holds_ordinary(&content)? {
+		return Ok(None);
+	}
 	let places = policies::origins_of(state, file)?
 		.into_iter()
 		.filter(|(_, on, _)| *on == device)

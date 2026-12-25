@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 74baef12e8d55b2d01883a136dd26e5135d00977f3bfd5cea1345f69cbc8ae4d # shrinks to steps = [Batch([(0, 49078, true), (0, 10769, true), (0, 56330, true), (2, 45534, false)], false), Arrive(2, 42404), Keep, Deliver(17253004994405759113), Deliver(8737054346007540634), Flip(11613082151724545004), Arrive(1, 38247), Reopen, Receive([(2, 11511), (0, 19130)], Some(10740009591995279874), false), Earlier, Wait(10), Deliver(10303425234712484037), Arrive(1, 32463), Deliver(14879569129947472891), Arrive(0, 12193), Wait(1200), StateBehind]

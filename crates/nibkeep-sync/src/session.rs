@@ -241,13 +241,66 @@ pub trait Holder {
 		Ok(vec![None; challenges.len()])
 	}
 
-	/// An accepted change with its sealed payload and wrapped keys, as far as the replica
-	/// has them.
+	/// An accepted change with its sealed payload, its recipe and its wrapped keys, as far as
+	/// the replica has them and sends them to `peer`.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Self::Error>;
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &Peer,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Self::Error>;
+
+	/// Notes that these changes of a space are about to go to a mailbox: those that it lacks,
+	/// before the first is sent. A replica remembers here the sealed blobs that it is to offer
+	/// the mailbox besides those that the mailbox asks for ([`Holder::offers`]), as it does not
+	/// send the changes again. Nothing to do by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read or written.
+	fn sends_changes(
+		&mut self,
+		space: SpaceId,
+		mailbox: MailboxId,
+		changes: &[ChangeId],
+	) -> Result<(), Self::Error> {
+		let _ = (space, mailbox, changes);
+		Ok(())
+	}
+
+	/// The sealed blobs of a space that the replica offers a mailbox besides those that the
+	/// mailbox asked for, until [`Holder::settled`] names them: such as those that the recipe
+	/// of a version names, which went from the mailbox as temporary files. None by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn offers(&mut self, space: SpaceId, mailbox: MailboxId) -> Result<Vec<Hash>, Self::Error> {
+		let _ = (space, mailbox);
+		Ok(Vec::new())
+	}
+
+	/// Notes the sealed blobs of a space whose offer to a mailbox is settled: the mailbox holds
+	/// each now, or this replica holds it no longer. One that the mailbox did not take is not
+	/// among them, as it may take it later: once it has room, or the replica may upload again.
+	/// Nothing to do by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be written.
+	fn settled(
+		&mut self,
+		space: SpaceId,
+		mailbox: MailboxId,
+		blobs: &[Hash],
+	) -> Result<(), Self::Error> {
+		let _ = (space, mailbox, blobs);
+		Ok(())
+	}
 
 	/// A sealed blob that the replica holds, with its size in bytes.
 	///
@@ -758,13 +811,18 @@ fn sync_space<T: Transport, S: Side>(
 		sent: Counts::default(),
 		received: Counts::default(),
 	};
+	let mailbox = matches!(mode, Mode::Mailbox | Mode::Taking);
 	if mode != Mode::Taking {
-		for holding in reconciling.in_order(&have) {
-			send_item(transport, holder, space, &holding, &mut synced.sent)?;
-		}
+		let lacked = reconciling.in_order(&have);
+		send_lacked(
+			transport,
+			holder,
+			(space, mailbox),
+			lacked,
+			&mut synced.sent,
+		)?;
 	}
 	let none = BTreeSet::new();
-	let mailbox = matches!(mode, Mode::Mailbox | Mode::Taking);
 	for wanted in need.chunks(WANTED_AT_ONCE) {
 		// What came of the chunk before is saved before the other holder sends more.
 		holder.pause()?;
@@ -1025,9 +1083,6 @@ pub(crate) struct Answered {
 	pub(crate) spaces: Vec<SpaceSynced>,
 	/// Whether the initiator said that blobs follow through `nibkeep/blob/1`.
 	pub(crate) blobs_follow: bool,
-	/// The sealed blobs that the responder asked for in each space, which a mailbox takes
-	/// in the next phase.
-	pub(crate) asked: Vec<(SpaceId, BTreeSet<Hash>)>,
 }
 
 /// Answers, as the responder, the sync of the spaces `agreed` on, until the initiator ends
@@ -1042,7 +1097,6 @@ pub(crate) fn answer_spaces<T: Transport, S: Side>(
 	let mut answered = Answered {
 		spaces: Vec::new(),
 		blobs_follow: false,
-		asked: Vec::new(),
 	};
 	let mut current: Option<Current> = None;
 	let mut started: BTreeSet<SpaceId> = BTreeSet::new();
@@ -1169,7 +1223,13 @@ fn send_wanted<T: Transport, S: Side>(
 	// Sending may take long, and what came before is not to wait meanwhile.
 	holder.pause()?;
 	for holding in now.reconciling.in_order(ids) {
-		send_item(transport, holder, space, &holding, &mut now.synced.sent)?;
+		send_item(
+			transport,
+			holder,
+			(space, false),
+			&holding,
+			&mut now.synced.sent,
+		)?;
 	}
 	SyncMessage::Sent(space).send(transport)
 }
@@ -1246,17 +1306,39 @@ fn finish<S: Side>(
 	if let Some(current) = current {
 		holder.finish_space(current.synced.space)?;
 		answered.spaces.push(current.synced);
-		answered.asked.push((current.synced.space, current.asked));
 	}
 	Ok(())
 }
 
-/// Sends an item that the other side lacks. One that this side no longer has, or does not
-/// send that peer, is left out.
+/// Sends, as the initiator, the items that the other side, a mailbox if `mailbox`, lacks.
+fn send_lacked<T: Transport, S: Side>(
+	transport: &mut T,
+	holder: &mut S,
+	(space, mailbox): (SpaceId, bool),
+	lacked: Vec<Holding>,
+	sent: &mut Counts,
+) -> Result<(), SyncError> {
+	if mailbox {
+		let changes: Vec<ChangeId> = (lacked.iter())
+			.filter_map(|holding| match holding {
+				Holding::Change { id, .. } => Some(*id),
+				_ => None,
+			})
+			.collect();
+		holder.sends_changes(space, &changes)?;
+	}
+	for holding in lacked {
+		send_item(transport, holder, (space, mailbox), &holding, sent)?;
+	}
+	Ok(())
+}
+
+/// Sends an item that the other side, a mailbox if `mailbox`, lacks. One that this side no
+/// longer has, or does not send that peer, is left out.
 fn send_item<T: Transport, S: Side>(
 	transport: &mut T,
 	holder: &mut S,
-	space: SpaceId,
+	(space, mailbox): (SpaceId, bool),
 	holding: &Holding,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
@@ -1264,9 +1346,20 @@ fn send_item<T: Transport, S: Side>(
 		return Ok(());
 	}
 	match holding {
-		Holding::Change { id, .. } => {
-			if let Some(parcel) = holder.parcel(space, *id)? {
-				SyncMessage::Item(space, Item::Change(Box::new(parcel))).send(transport)?;
+		Holding::Change { id, complete, .. } => {
+			if let Some(parcel) = holder.parcel(space, *id, *complete)? {
+				// One that is complete here without the recipe that its header names, as a pack
+				// replaced that, is complete for this replica in the mailbox too, which it tells
+				// so: else the two would list the change differently at each sync.
+				let does_without = mailbox
+					&& *complete
+					&& parcel.recipe.is_none()
+					&& parcel.change.recipe().is_some();
+				let item = Item::Change {
+					parcel: Box::new(parcel),
+					does_without,
+				};
+				SyncMessage::Item(space, item).send(transport)?;
 				sent.changes += 1;
 			}
 		}
@@ -1299,8 +1392,11 @@ fn receive_item<T: Transport, S: Side>(
 	received: &mut Counts,
 ) -> Result<(), SyncError> {
 	match item {
-		Item::Change(parcel) => {
-			if holder.receive_change(space, *parcel)? {
+		Item::Change {
+			parcel,
+			does_without,
+		} => {
+			if holder.receive_change(space, *parcel, does_without)? {
 				received.changes += 1;
 			}
 		}

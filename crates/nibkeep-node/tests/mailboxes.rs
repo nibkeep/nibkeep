@@ -47,7 +47,10 @@ fn text(text: &str) -> Value {
 }
 
 /// The mailbox `n` of a relay, and the link that opens it, of 1 GiB.
-fn mailbox_link<M>(relay: &TestMailbox<M>, n: u8) -> (MailboxId, nibkeep_node::mailbox::MailboxLink)
+pub(crate) fn mailbox_link<M>(
+	relay: &TestMailbox<M>,
+	n: u8,
+) -> (MailboxId, nibkeep_node::mailbox::MailboxLink)
 where
 	M: nibkeep_node::mailbox::Mailboxes + Clone + Send + 'static,
 {
@@ -56,7 +59,7 @@ where
 }
 
 /// Opens the mailbox of `link` from `library`, keeping files of up to `kept` bytes for good.
-fn open(
+pub(crate) fn open(
 	library: &mut Library,
 	link: &nibkeep_node::mailbox::MailboxLink,
 	kept: u64,
@@ -67,7 +70,7 @@ fn open(
 }
 
 /// Syncs `library` with every mailbox that it uses, at `at`; each sync must succeed.
-fn through_mailboxes(library: &mut Library, at: u64) -> Vec<MailboxSyncedWith> {
+pub(crate) fn through_mailboxes(library: &mut Library, at: u64) -> Vec<MailboxSyncedWith> {
 	let network = library.network(NetworkOptions::LOCAL).expect("starts");
 	let records = library
 		.sync_records(TestRng::new(&format!("records at {at}")))
@@ -98,7 +101,7 @@ fn state(library: &mut Library) -> MailboxState {
 }
 
 /// The sealed blobs that a replica holds, of every space.
-fn sealed_blobs(library: &Library) -> Vec<Hash> {
+pub(crate) fn sealed_blobs(library: &Library) -> Vec<Hash> {
 	let blobs = nibkeep_store::ReplicaBlobs::of(library.directory());
 	(0..=u8::MAX)
 		.flat_map(|byte| blobs.starting_with(&Hash::of(b"any"), byte).expect("lists"))

@@ -5,19 +5,21 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::{Held, Origin, Recorded, Removal, Scope, Statements};
-use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value};
+use nibkeep_model::storage::{About, Held, Origin, Recorded, Removal, Scope, Statements};
+use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value, fields};
 use nibkeep_time::Timestamp;
 use rusqlite::{Row, params};
 
-use crate::index::{Fields, Indexed, Noted, Postings};
+use crate::changes::{Changes, Of};
+use crate::index::{Fields, Indexed, Noted, Postings, ValueKey};
 use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
@@ -58,81 +60,97 @@ const CHECKPOINT_PAGES: i64 = 10_000;
 /// are run, so room left unused costs nothing.
 const STATEMENTS_KEPT: usize = 128;
 
-/// The tables and indexes of the state file.
+/// The tables of the state file.
 ///
-/// Statements are numbered as they come, and the indexes of the search refer to them by
-/// those numbers, which are small and in the order of writing, where IDs are 16 random
-/// bytes: rows go to the end of their tables rather than to random places, and the indexes
-/// stay small; a statement's ID finds its number through one index. Entities are numbered
-/// as the file first holds anything of them, and statements and indexes refer to them by
-/// those numbers, so that the statements of entities written together are kept together in
-/// the indexes too, rather than each in a random place. A statement's value and
-/// qualifiers are kept in canonical CBOR, beside the columns that find it: its entity and
-/// field, the entity its value refers to, if any, and when an operation about its entity
-/// first superseded it, if one did. An operation that superseded a statement that had not
-/// arrived, or that was held of another entity, or one of the earlier form, which names no
-/// entity, is noted apart too, with the entity it named, so that a statement that arrives
-/// later, or again with another entity, is superseded as the operations about its entity
-/// say. So is every retraction of secret statements, which supersedes none of the
-/// statements the file holds, all ordinary ones, and only secret statements opened beside
-/// it: its entity is the single byte 1, which no entity's 16 bytes are. A change that
-/// asserted a statement besides the one it is recorded by, as two devices that run one
-/// migration at once both do, is noted too, by the statement's ID and the change's
-/// multihash, so that a purge of the statement takes it as well. What each ordinary
-/// statement replaced is kept by both statements' IDs, as either may not have arrived; a
-/// secret one's is sealed with it, and kept in memory once it is opened. So is each
-/// retraction that named a statement, with the entity it named, as `supersessions` keeps
-/// it, its change and its time, by which a value edited apart from its removal is found.
+/// Statements are numbered as they come, and so are entities, fields and types as the file
+/// first holds anything of them; rows and indexes refer to them by those numbers, which are
+/// small and in the order of writing, where IDs are 16 random bytes: rows go to the end of
+/// their tables rather than to random places, what is written together is kept together, and
+/// the indexes stay small. Changes go by their numbers in the log file ([`Changes`]), whose
+/// row there tells their time.
+///
+/// A row of `statements` tells everything of a statement but its value and qualifiers, which
+/// `contents` keeps while it is current: once another statement replaced it, they are read
+/// from the payload of its change. A value that is a reference, or an entity's type, its row
+/// tells by itself, so that `contents` holds it only if it is qualified, and then for good:
+/// where files were, and what is a folder, is read without a payload. `blobs` finds the
+/// statements, current or not, that hold a content, by a number made of its hash.
+///
+/// An operation that superseded a statement that had not arrived, or that was held of another
+/// entity, or one of the earlier form, which names no entity, is noted apart, with the entity
+/// it named, so that a statement that arrives later, or again with another entity, is
+/// superseded as the operations about its entity say. So is every retraction of secret
+/// statements, which supersedes none of the statements the file holds, all ordinary ones, and
+/// only secret statements opened beside it: its entity is the single byte 1, which no entity's
+/// 16 bytes are. A change that asserted a statement besides the one it is recorded by, as two
+/// devices that run one migration at once both do, is noted too, so that a purge of the
+/// statement takes it as well.
+///
+/// The one statement that replaced another is in the other's row; what else an ordinary
+/// statement replaced, such as one that has not arrived, is in `replaced`. A secret one's is
+/// sealed with it, and kept in memory once it is opened. Each retraction that named a statement
+/// is kept with the entity it named, by which a value edited apart from its removal is found.
 /// Of the fields of entities, by the entity their statements show under, those whose value
 /// is a merge of edits made apart, or may be in conflict, are noted, so that neither a
-/// search nor a list of conflicts reads every statement.
+/// search nor a list of conflicts reads every statement. The commits not known to be whole yet
+/// are listed, so that finding those that are not reads no other: each is listed as the file
+/// takes it in, and leaves the list for good once all its parts are here.
 const TABLES: &str = "
 	CREATE TABLE entities (
 		n INTEGER PRIMARY KEY,
 		id BLOB NOT NULL UNIQUE
 	);
+	CREATE TABLE fields (
+		n INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE
+	);
+	CREATE TABLE types (
+		n INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE
+	);
 	CREATE TABLE statements (
 		n INTEGER PRIMARY KEY,
 		id BLOB NOT NULL UNIQUE,
 		entity INTEGER NOT NULL,
-		field TEXT NOT NULL,
+		field INTEGER NOT NULL,
 		reference INTEGER,
-		recorded_millis INTEGER NOT NULL,
-		recorded_counter INTEGER NOT NULL,
-		restated_millis INTEGER,
-		restated_counter INTEGER,
-		origin BLOB,
-		superseded_millis INTEGER,
-		superseded_counter INTEGER,
+		type INTEGER,
+		change INTEGER NOT NULL,
+		millis INTEGER,
+		counter INTEGER,
+		superseded INTEGER,
+		replaced_by INTEGER
+	);
+	CREATE TABLE contents (
+		n INTEGER PRIMARY KEY,
 		content BLOB NOT NULL
 	);
-	CREATE INDEX statements_by_reference ON statements (reference, field, id)
-		WHERE reference IS NOT NULL;
-	CREATE INDEX statements_in_field ON statements (field, entity, id);
+	CREATE TABLE blobs (
+		hash INTEGER NOT NULL,
+		n INTEGER NOT NULL,
+		PRIMARY KEY (hash, n)
+	) WITHOUT ROWID;
 	CREATE TABLE asserted_again (
 		id BLOB NOT NULL,
-		change BLOB NOT NULL,
+		change INTEGER NOT NULL,
 		PRIMARY KEY (id, change)
 	) WITHOUT ROWID;
 	CREATE TABLE supersessions (
 		id BLOB NOT NULL,
 		entity BLOB NOT NULL,
-		superseded_millis INTEGER NOT NULL,
-		superseded_counter INTEGER NOT NULL,
+		change INTEGER NOT NULL,
 		PRIMARY KEY (id, entity)
 	) WITHOUT ROWID;
 	CREATE TABLE replaced (
-		id BLOB NOT NULL,
+		statement INTEGER NOT NULL,
 		replaced BLOB NOT NULL,
-		PRIMARY KEY (id, replaced)
+		PRIMARY KEY (statement, replaced)
 	) WITHOUT ROWID;
 	CREATE TABLE removed (
 		id BLOB NOT NULL,
 		entity BLOB NOT NULL,
-		change BLOB NOT NULL,
-		removed_millis INTEGER NOT NULL,
-		removed_counter INTEGER NOT NULL,
-		PRIMARY KEY (id, entity, change, removed_millis, removed_counter)
+		change INTEGER NOT NULL,
+		PRIMARY KEY (id, entity, change)
 	) WITHOUT ROWID;
 	CREATE TABLE mark (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
@@ -140,26 +158,26 @@ const TABLES: &str = "
 		tag BLOB NOT NULL,
 		later INTEGER NOT NULL
 	) WITHOUT ROWID;
+	CREATE TABLE unapplied (
+		change INTEGER PRIMARY KEY
+	);
+	CREATE TABLE unsettled (
+		entity INTEGER PRIMARY KEY
+	);
 	CREATE TABLE indexed (
 		statement INTEGER PRIMARY KEY,
 		entity INTEGER NOT NULL,
 		shown INTEGER NOT NULL,
 		deleted INTEGER NOT NULL,
-		field TEXT NOT NULL,
+		field INTEGER NOT NULL,
 		value BLOB NOT NULL,
 		words TEXT NOT NULL,
 		name TEXT
 	);
-	CREATE INDEX indexed_by_value ON indexed (field, value);
-	CREATE INDEX indexed_by_shown ON indexed (shown);
-	CREATE INDEX indexed_by_name ON indexed (name) WHERE name IS NOT NULL;
 	CREATE TABLE words (
 		word TEXT NOT NULL,
 		statement INTEGER NOT NULL,
 		PRIMARY KEY (word, statement)
-	) WITHOUT ROWID;
-	CREATE TABLE applied (
-		change BLOB PRIMARY KEY NOT NULL
 	) WITHOUT ROWID;
 	CREATE TABLE indexed_fields (
 		only INTEGER PRIMARY KEY NOT NULL CHECK (only = 0),
@@ -169,69 +187,79 @@ const TABLES: &str = "
 		one_value TEXT NOT NULL
 	) WITHOUT ROWID;
 	CREATE TABLE noted_values (
-		entity BLOB NOT NULL,
-		field TEXT NOT NULL,
+		entity INTEGER NOT NULL,
+		field INTEGER NOT NULL,
 		merged INTEGER NOT NULL,
 		conflict INTEGER NOT NULL,
 		PRIMARY KEY (entity, field)
 	) WITHOUT ROWID;
-	CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 ";
 
-/// The indexes that keep reading a field from depending on how many values it had, which came
-/// after the tables of this format version: an opened file that lacks them gets them, and
-/// keeps its version, as SQLite keeps every index a file has in step whichever program writes,
-/// so that programs without them share it.
+/// The indexes of the state file, which are not part of its version: an opened file that lacks
+/// one gets it, as SQLite keeps every index a file has in step whichever program writes.
 ///
 /// Of an entity's field, the current statements stand together before those superseded, as
-/// null sorts first. This index takes the place of one without the time of supersession, with
-/// which reading the current statements passed over the earlier ones. Two others tell at once
-/// whether a retraction took away a statement of an entity that another replaced. The last
-/// finds what is of a type, as a content begins with its value: a space holds a commit for
-/// each time its folders were committed, which reading its files and folders passes over.
+/// null sorts first, so that reading them passes over none of the earlier ones. References are
+/// found by their field, then by what they refer to, so that where everything was is read
+/// without the rest. What is of a type is found so too: a space holds a commit for each time
+/// its folders were committed, which reading its files and folders passes over.
 const INDEXES: &str = "
-	DROP INDEX IF EXISTS statements_by_field;
-	CREATE INDEX IF NOT EXISTS statements_of_field
-		ON statements (entity, field, superseded_millis, id);
+	CREATE INDEX IF NOT EXISTS statements_of_field ON statements (entity, field, superseded);
+	CREATE INDEX IF NOT EXISTS statements_by_reference ON statements (field, reference)
+		WHERE reference IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS statements_in_field ON statements (field)
+		WHERE superseded IS NULL;
+	CREATE INDEX IF NOT EXISTS statements_of_type ON statements (type) WHERE type IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS statements_replaced_by ON statements (replaced_by)
+		WHERE replaced_by IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS replaced_by ON replaced (replaced);
 	CREATE INDEX IF NOT EXISTS removed_of_entity ON removed (entity);
-	CREATE INDEX IF NOT EXISTS statements_of_type ON statements (content)
-		WHERE field = 'org.nibkeep.type';
+	CREATE INDEX IF NOT EXISTS indexed_by_value ON indexed (field, value);
+	CREATE INDEX IF NOT EXISTS indexed_by_shown ON indexed (shown);
+	CREATE INDEX IF NOT EXISTS indexed_by_name ON indexed (name) WHERE name IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS noted_conflicts ON noted_values (entity, field)
+		WHERE conflict = 1;
 ";
 
 /// The field of a commit's folder, which every commit has a value of
 /// (`docs/spec/files.md`, section 8).
-const COMMIT_OF: &str = "std.revision-of";
+const COMMIT_OF: FieldName = FieldName::from_static("std.revision-of");
 
-/// The commits not known to be whole yet, by the numbers of their entities, so that finding
-/// those that are not reads no other: each commit is listed as the file takes it in, and
-/// leaves the list for good once all its parts are here. This came after the tables of this
-/// format version too: a file that lacks it gets it, with every commit it holds.
-const UNSETTLED: &str = "
-	CREATE TABLE unsettled (
-		entity INTEGER PRIMARY KEY
-	);
-	INSERT OR IGNORE INTO unsettled
-		SELECT entity FROM statements WHERE field = 'std.revision-of';
-";
+/// What the key is derived for that the numbers in `blobs` are made with, from the key that the
+/// file's own is sealed under.
+const CONTENTS_CONTEXT: &str = "nibkeep 2026-12 contents";
 
-/// The columns that a recorded statement is read from, in the order [`recorded`] reads
-/// them, from the tables of [`FROM_RECORDED`].
-const RECORDED: &str = "s.id, e.id, s.field, s.content, s.recorded_millis, s.recorded_counter,
-	s.restated_millis, s.restated_counter, s.origin";
+/// The columns that a statement is read from, in the order [`Kept::from_row`] reads them, from
+/// the tables of [`FROM_KEPT`].
+const KEPT: &str = "s.id, e.id, s.field, r.id, t.name, s.change, s.millis, s.counter,
+	s.superseded, c.content";
 
-/// The tables that a recorded statement is read from: the statements as `s`, and their
-/// entities as `e`, looked up by number for each statement found. A number that no entity
-/// has reads as null, which is damage, rather than leaving the statement out.
-const FROM_RECORDED: &str = "FROM statements s LEFT JOIN entities e ON e.n = s.entity";
+/// The tables that a statement is read from: the statements as `s`, and the entities, the types
+/// and the contents that go with each statement found, looked up by number. A number that no
+/// entity has reads as null, which is damage, rather than leaving the statement out.
+const FROM_KEPT: &str = "FROM statements s LEFT JOIN entities e ON e.n = s.entity
+	LEFT JOIN entities r ON r.n = s.reference
+	LEFT JOIN types t ON t.n = s.type
+	LEFT JOIN contents c ON c.n = s.n";
 
 /// The columns that what is indexed of a statement is read from, in the order
-/// [`indexed_row`] reads them, from the tables of [`FROM_INDEXED`].
+/// [`IndexedRow::from_row`] reads them, from the tables of [`FROM_INDEXED`].
 const INDEXED: &str = "e.id, shown.id, i.deleted, i.field, i.value, i.words, i.name";
+
+/// The fields of an entity, `?1`, by number, as the table `held`, whose last row is null: each
+/// after the last by one look into the index of fields, rather than a walk through every
+/// statement of the entity.
+const FIELDS_OF: &str = "WITH RECURSIVE held(field) AS (
+		SELECT min(field) FROM statements WHERE entity = ?1
+		UNION ALL
+		SELECT (SELECT min(s.field) FROM statements s
+				WHERE s.entity = ?1 AND s.field > held.field)
+			FROM held WHERE held.field IS NOT NULL
+	)";
 
 /// The tables that what is indexed of a statement is read from, named as [`INDEXED`] names
 /// them, with the statement as `s`, and the entities it is of and shows under looked up by
-/// number for each row found, as [`FROM_RECORDED`] looks them up.
+/// number for each row found, as [`FROM_KEPT`] looks them up.
 const FROM_INDEXED: &str = "FROM indexed i JOIN statements s ON s.n = i.statement
 	LEFT JOIN entities e ON e.n = i.entity
 	LEFT JOIN entities shown ON shown.n = i.shown";
@@ -254,6 +282,26 @@ pub struct Mark {
 	pub later: i64,
 }
 
+/// The names of fields that were looked up, by number and the other way round: a space uses a
+/// few hundred.
+#[derive(Debug, Default)]
+struct FieldNames {
+	numbers: HashMap<FieldName, i64>,
+	names: HashMap<i64, FieldName>,
+}
+
+impl FieldNames {
+	fn keep(&mut self, field: &FieldName, number: i64) {
+		self.numbers.insert(field.clone(), number);
+		self.names.insert(number, field.clone());
+	}
+
+	fn clear(&mut self) {
+		self.numbers.clear();
+		self.names.clear();
+	}
+}
+
 /// A space's state on disk: the storage of a [`State`](nibkeep_model::State) in an
 /// encrypted database of its own.
 ///
@@ -262,11 +310,18 @@ pub struct Mark {
 /// the operations of many changes, are synchronized together. The first error in a
 /// transaction ends it, leaving out what it wrote, so that no failure keeps the database's
 /// write lock from other processes.
+///
+/// It goes with a log file, whose changes it names by number, and which holds the contents of
+/// the statements that others replaced ([`Changes`]).
 #[derive(Debug)]
 pub struct StateFile {
 	/// The database, unless it was closed to be made again, and could not be.
 	database: Option<EncryptedDatabase>,
 	path: PathBuf,
+	/// The key of the numbers that `blobs` finds contents by.
+	contents_key: Key,
+	/// The changes that made its statements.
+	changes: Arc<dyn Changes>,
 	/// Whether the file turned out damaged: it is then deleted when it is dropped, so that
 	/// it is made again, unless it is made again before.
 	damaged: Cell<bool>,
@@ -285,6 +340,8 @@ pub struct StateFile {
 	/// a transaction, or a part of one, that is left out are forgotten with it, as it may
 	/// have numbered them; and all of them once there are [`NUMBERS_KEPT`].
 	numbers: RefCell<HashMap<EntityId, i64>>,
+	/// The names and numbers of fields looked up lately, forgotten as those of entities are.
+	fields: RefCell<FieldNames>,
 	/// How many steps SQLite took in the file's queries, as [`StateFile::steps`] says.
 	steps: Cell<u64>,
 }
@@ -299,9 +356,10 @@ impl Drop for StateFile {
 }
 
 impl StateFile {
-	/// Opens the state file at `path` with `key`, making it if it does not exist. `rng`
-	/// makes the file's own key and the nonces of what is written, so it must be a
-	/// cryptographically secure generator, such as the operating system's.
+	/// Opens the state file at `path` with `key`, making it if it does not exist. `changes` are
+	/// those of the log file that it goes with. `rng` makes the file's own key and the nonces
+	/// of what is written, so it must be a cryptographically secure generator, such as the
+	/// operating system's.
 	///
 	/// # Errors
 	///
@@ -311,16 +369,20 @@ impl StateFile {
 	pub fn open(
 		path: &Path,
 		key: &Key,
+		changes: Arc<dyn Changes>,
 		rng: impl CryptoRng + Send + 'static,
 	) -> Result<Self, StoreError> {
 		Ok(Self {
 			database: Some(open_database(path, key, rng)?),
 			path: path.to_owned(),
+			contents_key: key.derive(CONTENTS_CONTEXT),
+			changes,
 			damaged: Cell::new(false),
 			wrote: Cell::new(false),
 			derived: Cell::new(false),
 			lost: Cell::new(false),
 			numbers: RefCell::default(),
+			fields: RefCell::default(),
 			steps: Cell::new(0),
 		})
 	}
@@ -337,12 +399,13 @@ impl StateFile {
 	pub fn open_or_make<R: CryptoRng + Send + 'static>(
 		path: &Path,
 		key: &Key,
+		changes: &Arc<dyn Changes>,
 		rng: impl Fn() -> R,
 	) -> Result<Self, StoreError> {
-		match Self::open(path, key, rng()) {
+		match Self::open(path, key, Arc::clone(changes), rng()) {
 			Err(StoreError::State(_)) => {
 				remove_files(path)?;
-				Self::open(path, key, rng())
+				Self::open(path, key, Arc::clone(changes), rng())
 			}
 			opened => opened,
 		}
@@ -368,8 +431,9 @@ impl StateFile {
 		self.wrote.set(false);
 		self.derived.set(false);
 		self.lost.set(false);
-		self.numbers.borrow_mut().clear();
+		self.forget_numbers();
 		self.database = Some(open_database(&self.path, key, rng)?);
+		self.contents_key = key.derive(CONTENTS_CONTEXT);
 		Ok(())
 	}
 
@@ -453,32 +517,29 @@ impl StateFile {
 			.ok_or(StoreError::Broken)
 	}
 
-	/// The entities of the commits not known to be whole yet; `None` if the file could not
-	/// be given the list, so that every commit has to be looked at.
+	/// The entities of the commits not known to be whole yet, in the order in which the file
+	/// first held anything of them.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the database fails, or is damaged.
-	pub fn unsettled(&self) -> Result<Option<Vec<EntityId>>, StoreError> {
-		if !has_unsettled(self.connection()?).map_err(database_error)? {
-			return Ok(None);
-		}
-		let sql =
-			"SELECT e.id FROM unsettled u JOIN entities e ON e.n = u.entity ORDER BY u.entity";
-		self.query(sql, [], |row| entity_id(row, 0)).map(Some)
+	pub fn unsettled(&self) -> Result<Vec<EntityId>, StoreError> {
+		let sql = "SELECT e.id FROM unsettled u LEFT JOIN entities e ON e.n = u.entity
+				ORDER BY u.entity";
+		self.query(sql, [], |row| entity_id(row, 0))
 	}
 
-	/// Lists the entity that a statement is of, if it is a commit's, and the file has the list.
+	/// Lists the entity that a statement is of, if it is a commit's.
 	fn unsettle(&self, statement: StatementId) -> Result<(), StoreError> {
-		if !has_unsettled(self.connection()?).map_err(database_error)? {
+		let Some(commit_of) = self.held_field(&COMMIT_OF)? else {
 			return Ok(());
-		}
+		};
 		self.write(
 			"INSERT OR IGNORE INTO unsettled (entity)
 				SELECT entity FROM statements s WHERE id = ?1 AND EXISTS (
 					SELECT 1 FROM statements WHERE entity = s.entity AND field = ?2
 				)",
-			params![statement.as_bytes(), COMMIT_OF],
+			params![statement.as_bytes(), commit_of],
 		)
 	}
 
@@ -510,58 +571,60 @@ impl StateFile {
 	}
 
 	/// Records how far into the log file the state file goes, in the transaction that
-	/// takes in the changes up to there.
+	/// takes in the changes up to there. `unapplied` are the numbers of the changes, of those
+	/// after the last mark, whose operations it does not hold: those of a change that waits for
+	/// its payload, or adds nothing.
 	///
 	/// # Errors
 	///
 	/// Returns [`StoreError::Transaction`] outside a transaction, and an error if the
 	/// database fails.
-	pub fn set_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
+	pub fn set_mark(
+		&mut self,
+		mark: &Mark,
+		unapplied: impl IntoIterator<Item = i64>,
+	) -> Result<(), StoreError> {
+		for change in unapplied {
+			self.write(
+				"INSERT OR IGNORE INTO unapplied (change) VALUES (?1)",
+				[change],
+			)?;
+		}
 		self.write(
 			"INSERT OR REPLACE INTO mark (only, change, tag, later) VALUES (0, ?1, ?2, ?3)",
 			params![mark.change, mark.tag, mark.later],
 		)
 	}
 
-	/// The hashes of the changes whose operations the state file holds.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the database fails, or is damaged.
-	pub fn applied(&self) -> Result<BTreeSet<Hash>, StoreError> {
-		Ok(self
-			.query("SELECT change FROM applied", [], |row| {
-				let bytes: Vec<u8> = row.get(0).map_err(database_error)?;
-				Hash::from_multihash(&bytes).map_err(|_| damaged("a change hash"))
-			})?
-			.into_iter()
-			.collect())
-	}
-
-	/// Whether the state file holds the operations of the change whose hash is `change`.
+	/// Whether the state file holds the operations of the change whose hash is `change`, as its
+	/// mark says: what the transaction that has begun takes in counts once the mark covers it.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the database fails, or is damaged.
 	pub fn has_applied(&self, change: &Hash) -> Result<bool, StoreError> {
-		Ok(self.count(
-			"SELECT count(*) FROM applied WHERE change = ?1",
-			params![change.to_multihash()],
-		)? > 0)
+		let Some(number) = self.number_of_change(change)? else {
+			return Ok(false);
+		};
+		self.exists(
+			"SELECT 1 FROM mark WHERE change >= ?1
+				AND NOT EXISTS (SELECT 1 FROM unapplied WHERE change = ?1)",
+			[number],
+		)
 	}
 
 	/// Records that the state file holds the operations of the change whose hash is
-	/// `change`, in the transaction that applies them.
+	/// `change`, in the transaction that applies them, if its mark covers the change already.
 	///
 	/// # Errors
 	///
 	/// Returns [`StoreError::Transaction`] outside a transaction, and an error if the
 	/// database fails.
 	pub fn note_applied(&self, change: &Hash) -> Result<(), StoreError> {
-		self.write(
-			"INSERT OR IGNORE INTO applied (change) VALUES (?1)",
-			params![change.to_multihash()],
-		)
+		match self.number_of_change(change)? {
+			Some(number) => self.write("DELETE FROM unapplied WHERE change = ?1", [number]),
+			None => Ok(()),
+		}
 	}
 
 	/// Begins a transaction, which holds the database's write lock until it ends, so that
@@ -683,7 +746,7 @@ impl StateFile {
 	pub fn rollback(&mut self) -> Result<(), StoreError> {
 		self.wrote.set(false);
 		self.derived.set(false);
-		self.numbers.borrow_mut().clear();
+		self.forget_numbers();
 		let rolled_back = self.execute("ROLLBACK");
 		self.cache(CACHE_KIB);
 		rolled_back
@@ -703,7 +766,7 @@ impl StateFile {
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self, which: Savepoint) -> Result<(), StoreError> {
-		self.numbers.borrow_mut().clear();
+		self.forget_numbers();
 		self.execute(which.rollback())
 	}
 
@@ -730,7 +793,7 @@ impl StateFile {
 		// Before the file may be noted as lacking what it took in, which keeps it from being
 		// used.
 		self.cache(CACHE_KIB);
-		self.numbers.borrow_mut().clear();
+		self.forget_numbers();
 		// Whether the transaction ended here or SQLite ended it.
 		self.note_ended();
 		error
@@ -852,6 +915,334 @@ impl StateFile {
 		numbers.insert(entity, number);
 	}
 
+	/// Forgets the numbers of entities and fields looked up, as the transaction that may have
+	/// given them, or a part of it, is left out.
+	fn forget_numbers(&self) {
+		self.numbers.borrow_mut().clear();
+		self.fields.borrow_mut().clear();
+	}
+
+	/// The number of a field, which it gets when the file first holds anything of it, in a
+	/// transaction that writes.
+	fn field_number(&self, field: &FieldName) -> Result<i64, StoreError> {
+		if let Some(number) = self.held_field(field)? {
+			return Ok(number);
+		}
+		self.write("INSERT INTO fields (name) VALUES (?1)", [field.as_str()])?;
+		let number = self.connection()?.last_insert_rowid();
+		self.fields.borrow_mut().keep(field, number);
+		Ok(number)
+	}
+
+	/// The number of a field, if the file holds anything of it; `None` as a parameter finds
+	/// nothing, as [`StateFile::held_number`] says.
+	fn held_field(&self, field: &FieldName) -> Result<Option<i64>, StoreError> {
+		if let Some(&number) = self.fields.borrow().numbers.get(field) {
+			return Ok(Some(number));
+		}
+		let held = self
+			.query(
+				"SELECT n FROM fields WHERE name = ?1",
+				[field.as_str()],
+				|row| row.get(0).map_err(database_error),
+			)?
+			.pop();
+		if let Some(number) = held {
+			self.fields.borrow_mut().keep(field, number);
+		}
+		Ok(held)
+	}
+
+	/// The name of the field with this number.
+	fn field_name(&self, number: i64) -> Result<FieldName, StoreError> {
+		if let Some(name) = self.fields.borrow().names.get(&number) {
+			return Ok(name.clone());
+		}
+		let name = self
+			.query("SELECT name FROM fields WHERE n = ?1", [number], |row| {
+				field_name(row, 0)
+			})?
+			.pop()
+			.ok_or_else(|| self.ending(damaged("a field has no name")))?;
+		self.fields.borrow_mut().keep(&name, number);
+		Ok(name)
+	}
+
+	/// The names of the fields with these numbers, ordered.
+	fn names_of(&self, numbers: Vec<i64>) -> Result<Vec<FieldName>, StoreError> {
+		let mut names = numbers
+			.into_iter()
+			.map(|number| self.field_name(number))
+			.collect::<Result<Vec<_>, _>>()?;
+		names.sort();
+		Ok(names)
+	}
+
+	/// The number of a type, which it gets when the file first holds an entity of it, in a
+	/// transaction that writes.
+	fn type_number(&self, name: &str) -> Result<i64, StoreError> {
+		if let Some(number) = self
+			.query("SELECT n FROM types WHERE name = ?1", [name], |row| {
+				row.get(0).map_err(database_error)
+			})?
+			.pop()
+		{
+			return Ok(number);
+		}
+		self.write("INSERT INTO types (name) VALUES (?1)", [name])?;
+		Ok(self.connection()?.last_insert_rowid())
+	}
+
+	/// The number of a change in the log file, if that holds it.
+	fn number_of_change(&self, change: &Hash) -> Result<Option<i64>, StoreError> {
+		(self.changes.number(change)).map_err(|error| self.ending(error))
+	}
+
+	/// The hash and the time of the change with this number, which a row names.
+	fn change(&self, number: i64) -> Result<(Hash, Timestamp), StoreError> {
+		let found = self.changes.change(number);
+		found
+			.and_then(|found| {
+				found.ok_or_else(|| damaged("it names a change that the log file does not hold"))
+			})
+			.map_err(|error| self.ending(error))
+	}
+
+	/// The number of the change that an operation came in, which shows from `shown`, the time
+	/// of the change, on.
+	fn made_in(&self, change: Option<Hash>, shown: Timestamp) -> Result<i64, StoreError> {
+		let number = match change {
+			Some(change) => self.number_of_change(&change)?,
+			None => None,
+		};
+		match number {
+			Some(number) if self.change(number)?.1 == shown => Ok(number),
+			_ => Err(self.ending(StoreError::NoChange)),
+		}
+	}
+
+	/// The change made first of these, by their numbers, with its time.
+	fn first_of(
+		&self,
+		changes: impl IntoIterator<Item = i64>,
+	) -> Result<Option<(Timestamp, i64)>, StoreError> {
+		let mut first = None;
+		for number in changes {
+			let made = (self.change(number)?.1, number);
+			if first.is_none_or(|first| made < first) {
+				first = Some(made);
+			}
+		}
+		Ok(first)
+	}
+
+	/// What the rows of a statement hold, but for its content, if the file holds it.
+	fn held(&self, id: StatementId) -> Result<Option<HeldRow>, StoreError> {
+		Ok(self
+			.query(
+				"SELECT n, entity, superseded, reference IS NOT NULL OR type IS NOT NULL
+					FROM statements WHERE id = ?1",
+				[id.as_bytes()],
+				|row| {
+					Ok(HeldRow {
+						number: row.get(0).map_err(database_error)?,
+						entity: row.get(1).map_err(database_error)?,
+						superseded: row.get(2).map_err(database_error)?,
+						told: row.get(3).map_err(database_error)?,
+					})
+				},
+			)?
+			.pop())
+	}
+
+	/// The statements that `found`, which follows the tables of [`FROM_KEPT`], finds with
+	/// `parameters`, ordered by ID.
+	fn recorded_in(
+		&self,
+		found: &str,
+		parameters: impl rusqlite::Params,
+	) -> Result<Vec<Recorded<'static>>, StoreError> {
+		let sql = format!("SELECT {KEPT} {FROM_KEPT} {found}");
+		let kept = self.query(&sql, parameters, Kept::from_row)?;
+		self.recorded_of(kept)
+	}
+
+	/// The number that `blobs` finds a content by, which nobody without the key foretells: so
+	/// nobody can state many contents that share one.
+	fn number_of_content(&self, content: &Hash) -> i64 {
+		let mut first = [0; 8];
+		first.copy_from_slice(&self.contents_key.tag(content.digest())[..8]);
+		i64::from_be_bytes(first)
+	}
+
+	/// Those of `contents` that an entity of this type holds, or held, in a field, deleted or
+	/// not: told without reading what the statements say, however many versions there are.
+	pub(crate) fn held_in(
+		&self,
+		contents: BTreeSet<Hash>,
+		(of_type, field): (&TypeName, &FieldName),
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let held: HashSet<i64> = self
+			.query(
+				"SELECT b.hash FROM blobs b JOIN statements s ON s.n = b.n
+					WHERE s.field = ?1 AND s.entity IN (SELECT entity FROM statements
+						WHERE type = (SELECT n FROM types WHERE name = ?2)
+							AND superseded IS NULL)",
+				params![self.held_field(field)?, of_type.as_str()],
+				|row| row.get(0).map_err(database_error),
+			)?
+			.into_iter()
+			.collect();
+		let mut contents = contents;
+		contents.retain(|content| held.contains(&self.number_of_content(content)));
+		Ok(contents)
+	}
+
+	/// Gives `see` the number of the change that made each value of an entity's field, the
+	/// current ones first, and then the others, the one replaced last before those replaced
+	/// earlier, until it returns `false`: however many values there are, no more is read.
+	pub(crate) fn changes_back(
+		&self,
+		(entity, field): (EntityId, &FieldName),
+		see: &mut dyn FnMut(i64) -> Result<bool, StoreError>,
+	) -> Result<(), StoreError> {
+		let Some(entity) = self.held_number(entity)? else {
+			return Ok(());
+		};
+		let field = self.held_field(field)?;
+		for sql in [
+			"SELECT change FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NULL",
+			"SELECT change FROM statements
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NOT NULL
+				ORDER BY superseded DESC",
+		] {
+			let mut statement = (self.connection()?.prepare_cached(sql))
+				.map_err(|error| self.ending(database_error(error)))?;
+			let mut rows = statement
+				.query(params![entity, field])
+				.map_err(|error| self.ending(database_error(error)))?;
+			while let Some(row) = rows
+				.next()
+				.map_err(|error| self.ending(database_error(error)))?
+			{
+				let change = row
+					.get(0)
+					.map_err(|error| self.ending(database_error(error)))?;
+				if !see(change)? {
+					return Ok(());
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// The statements that rows keep, ordered by ID.
+	fn recorded_of(&self, mut kept: Vec<Kept>) -> Result<Vec<Recorded<'static>>, StoreError> {
+		kept.sort_unstable_by_key(|kept| kept.id);
+		let mut all = Vec::with_capacity(kept.len());
+		for kept in kept {
+			all.extend(self.recorded(&kept)?);
+		}
+		Ok(all)
+	}
+
+	/// The statement that its rows keep, with its content from the change that made it if
+	/// another statement replaced it; `None` if a purge took that from the log file, for which
+	/// the state file is about to be made anew.
+	fn recorded(&self, kept: &Kept) -> Result<Option<Recorded<'static>>, StoreError> {
+		let field = self.field_name(kept.field)?;
+		let origin = self.origin(kept.change, kept.at)?;
+		let statement = if let Some(statement) = self.told_by(kept, &field)? {
+			statement
+		} else if kept.superseded.is_some() {
+			let of = Of {
+				id: kept.id,
+				entity: kept.entity,
+				field: &field,
+				from: kept.at,
+			};
+			let made = self.changes.statement(kept.change, of);
+			let Some(made) = made.map_err(|error| self.ending(error))? else {
+				return Ok(None);
+			};
+			made
+		} else {
+			return Err(self.ending(damaged("a statement has no content")));
+		};
+		Ok(Some(Recorded {
+			statement: Cow::Owned(statement),
+			at: origin.at,
+			restated: origin.restated,
+			change: origin.change,
+		}))
+	}
+
+	/// The statement as the file itself tells it, if it holds what the statement says.
+	fn told_by(&self, kept: &Kept, field: &FieldName) -> Result<Option<Statement>, StoreError> {
+		let statement = |value| Statement::new(kept.id, kept.entity, field.clone(), value);
+		let Some(content) = &kept.content else {
+			return Ok(kept.told.clone().map(statement));
+		};
+		let (value, qualifiers) = read_content(content).map_err(|error| self.ending(error))?;
+		Ok(Some(statement(value).with_qualifiers(qualifiers)))
+	}
+
+	/// When and by which change a statement was recorded, by what its row keeps: the number of
+	/// the change, and the time of the change it came from, if that one is a purge that stated
+	/// it again.
+	fn origin(&self, change: i64, from: Option<Timestamp>) -> Result<Origin, StoreError> {
+		let (change, made) = self.change(change)?;
+		Ok(match from {
+			Some(at) => Origin::restated(at, made, Some(change)),
+			None => Origin::new(made, Some(change)),
+		})
+	}
+
+	/// Notes that the change with the number `by`, made at `at`, superseded a statement that
+	/// the file holds, unless one made earlier did. Its content is then read from its change.
+	fn supersede_held(&self, held: &HeldRow, (at, by): (Timestamp, i64)) -> Result<(), StoreError> {
+		if let Some(earlier) = held.superseded
+			&& self.change(earlier)?.1 <= at
+		{
+			return Ok(());
+		}
+		self.write(
+			"UPDATE statements SET superseded = ?2 WHERE n = ?1",
+			[held.number, by],
+		)?;
+		if held.superseded.is_none() && !held.told {
+			self.write("DELETE FROM contents WHERE n = ?1", [held.number])?;
+		}
+		Ok(())
+	}
+
+	/// Keeps apart that the change with the number `by`, made at `at`, superseded the
+	/// statement with this ID, if it is of the entity `named`, unless one made earlier did.
+	fn supersede_apart(
+		&self,
+		id: StatementId,
+		named: &[u8],
+		(at, by): (Timestamp, i64),
+	) -> Result<(), StoreError> {
+		let earlier = self
+			.query(
+				"SELECT change FROM supersessions WHERE id = ?1 AND entity = ?2",
+				params![id.as_bytes(), named],
+				|row| row.get(0).map_err(database_error),
+			)?
+			.pop();
+		if let Some(earlier) = earlier
+			&& self.change(earlier)?.1 <= at
+		{
+			return Ok(());
+		}
+		self.write(
+			"INSERT OR REPLACE INTO supersessions (id, entity, change) VALUES (?1, ?2, ?3)",
+			params![id.as_bytes(), named, by],
+		)
+	}
+
 	/// The number of the statement with this ID, if the state file holds one.
 	pub(crate) fn statement_number(&self, id: StatementId) -> Result<Option<i64>, StoreError> {
 		Ok(self
@@ -920,21 +1311,6 @@ fn database_error(error: rusqlite::Error) -> StoreError {
 	}
 }
 
-/// Adds what came after the tables of the format version, where a file lacks it.
-fn add_later(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
-	connection.execute_batch(INDEXES)?;
-	if !has_unsettled(connection)? {
-		connection.execute_batch(UNSETTLED)?;
-	}
-	Ok(())
-}
-
-/// Whether a state file lists the commits not known to be whole.
-fn has_unsettled(connection: &rusqlite::Connection) -> rusqlite::Result<bool> {
-	let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'unsettled')";
-	connection.query_row(sql, [], |row| row.get(0))
-}
-
 /// Opens the encrypted database of a state file, making its tables if it is new.
 fn open_database(
 	path: &Path,
@@ -977,7 +1353,7 @@ fn open_database(
 	match version {
 		// The file answers without them too, only slower: where they cannot be made now, as on
 		// a full disk, the next opening tries again.
-		FORMAT => match add_later(&transaction).map_err(database_error) {
+		FORMAT => match transaction.execute_batch(INDEXES).map_err(database_error) {
 			Err(StoreError::Database(_)) => made = false,
 			result => result?,
 		},
@@ -989,7 +1365,7 @@ fn open_database(
 				return Err(damaged("it has tables but no format version"));
 			}
 			transaction.execute_batch(TABLES).map_err(database_error)?;
-			add_later(&transaction).map_err(database_error)?;
+			transaction.execute_batch(INDEXES).map_err(database_error)?;
 			transaction
 				.pragma_update(None, "user_version", FORMAT)
 				.map_err(database_error)?;
@@ -1053,10 +1429,25 @@ fn entity_id(row: &Row<'_>, column: usize) -> Result<EntityId, StoreError> {
 }
 
 fn sixteen(row: &Row<'_>, column: usize) -> Result<[u8; 16], StoreError> {
-	let bytes: Vec<u8> = row.get(column).map_err(database_error)?;
+	id_from(row.get(column).map_err(database_error)?)
+}
+
+fn id_from(bytes: Vec<u8>) -> Result<[u8; 16], StoreError> {
 	bytes
 		.try_into()
 		.map_err(|_| damaged("an ID is not 16 bytes"))
+}
+
+/// The time in a column, whose milliseconds are kept as the bits of a signed number, which
+/// `SQLite`'s integers are, and the next, its counter; `None` if both are null.
+fn time_from(row: &Row<'_>, column: usize) -> Result<Option<Timestamp>, StoreError> {
+	let millis: Option<i64> = row.get(column).map_err(database_error)?;
+	let counter: Option<u32> = row.get(column + 1).map_err(database_error)?;
+	match (millis, counter) {
+		(Some(millis), Some(counter)) => Ok(Some(Timestamp::new(millis.cast_unsigned(), counter))),
+		(None, None) => Ok(None),
+		_ => Err(damaged("a statement is recorded at half a time")),
+	}
 }
 
 /// A field name from a column.
@@ -1074,76 +1465,105 @@ fn content(statement: &Statement) -> Vec<u8> {
 	]))
 }
 
-/// Between which bytes the contents of statements with this value are, whatever qualifies
-/// them: from the first, included, to the second, not included. Qualifiers follow the value,
-/// and begin with a byte below 255.
-fn contents_of(value: &Value) -> (Vec<u8>, Vec<u8>) {
-	let mut from = vec![0x82];
-	from.extend(cbor::to_vec(&value.to_cbor()));
-	let mut to = from.clone();
-	to.push(u8::MAX);
-	(from, to)
-}
-
-/// A recorded statement from the columns [`RECORDED`], starting at `column`.
-fn recorded(row: &Row<'_>, column: usize) -> Result<Recorded<'static>, StoreError> {
-	let id = statement_id(row, column)?;
-	let entity = entity_id(row, column + 1)?;
-	let field = field_name(row, column + 2)?;
-	let bytes: Vec<u8> = row.get(column + 3).map_err(database_error)?;
+/// The value and the qualifiers that [`content`] stored.
+fn read_content(bytes: &[u8]) -> Result<(Value, Qualifiers), StoreError> {
 	let unreadable = || damaged("a statement cannot be read");
-	let Cbor::Array(items) = cbor::from_slice::<Cbor>(&bytes).map_err(|_| unreadable())? else {
+	let Cbor::Array(items) = cbor::from_slice::<Cbor>(bytes).map_err(|_| unreadable())? else {
 		return Err(unreadable());
 	};
 	let [value, qualifiers] = items.as_slice() else {
 		return Err(unreadable());
 	};
-	let value = Value::from_cbor(value).map_err(|_| unreadable())?;
-	let qualifiers = Qualifiers::from_cbor(qualifiers).map_err(|_| unreadable())?;
-	// The milliseconds are kept as the bits of a signed number, which SQLite's integers are.
-	let millis: i64 = row.get(column + 4).map_err(database_error)?;
-	let counter: u32 = row.get(column + 5).map_err(database_error)?;
-	let restated_millis: Option<i64> = row.get(column + 6).map_err(database_error)?;
-	let restated_counter: Option<u32> = row.get(column + 7).map_err(database_error)?;
-	let restated = match (restated_millis, restated_counter) {
-		(Some(millis), Some(counter)) => Some(Timestamp::new(millis.cast_unsigned(), counter)),
-		(None, None) => None,
-		_ => return Err(damaged("a statement is restated at half a time")),
-	};
-	let origin: Option<Vec<u8>> = row.get(column + 8).map_err(database_error)?;
-	let change = match origin {
-		Some(bytes) => {
-			Some(Hash::from_multihash(&bytes).map_err(|_| damaged("a hash is not valid"))?)
+	Ok((
+		Value::from_cbor(value).map_err(|_| unreadable())?,
+		Qualifiers::from_cbor(qualifiers).map_err(|_| unreadable())?,
+	))
+}
+
+/// The name of the type that a statement gives its entity, if it gives one.
+fn type_in(statement: &Statement) -> Option<&str> {
+	if statement.field == fields::TYPE {
+		statement.value.as_text()
+	} else {
+		None
+	}
+}
+
+/// A statement as its rows keep it, from the columns [`KEPT`].
+struct Kept {
+	id: StatementId,
+	entity: EntityId,
+	/// The number of its field.
+	field: i64,
+	/// The reference or the type that its row tells, which is its whole content if `content` is
+	/// not there.
+	told: Option<Value>,
+	/// The number of the change that it is recorded by.
+	change: i64,
+	/// The time of the change it came from, if that change is a purge that stated it again.
+	at: Option<Timestamp>,
+	/// The number of the change that superseded it first, if one did.
+	superseded: Option<i64>,
+	/// Its value and qualifiers, if the file keeps them.
+	content: Option<Vec<u8>>,
+}
+
+impl Kept {
+	fn from_row(row: &Row<'_>) -> Result<Self, StoreError> {
+		let reference: Option<Vec<u8>> = row.get(3).map_err(database_error)?;
+		let of_type: Option<String> = row.get(4).map_err(database_error)?;
+		let told = match (reference, of_type) {
+			(Some(bytes), _) => Some(Value::Reference(EntityId::from_bytes(id_from(bytes)?))),
+			(None, Some(name)) => Some(Value::Text(name)),
+			(None, None) => None,
+		};
+		Ok(Self {
+			id: statement_id(row, 0)?,
+			entity: entity_id(row, 1)?,
+			field: row.get(2).map_err(database_error)?,
+			told,
+			change: row.get(5).map_err(database_error)?,
+			at: time_from(row, 6)?,
+			superseded: row.get(8).map_err(database_error)?,
+			content: row.get(9).map_err(database_error)?,
+		})
+	}
+}
+
+/// What the row of a statement tells that a write needs.
+struct HeldRow {
+	/// The statement's number.
+	number: i64,
+	/// The number of its entity.
+	entity: i64,
+	/// The number of the change that superseded it first, if one did.
+	superseded: Option<i64>,
+	/// Whether the row tells its value: a reference, or a type.
+	told: bool,
+}
+
+/// The bytes that stand for what an operation names, in `supersessions` and `removed`: an
+/// entity's, none for one of the earlier form, which names no entity, and one byte for a
+/// retraction of secret statements.
+fn named(scope: &Scope) -> &[u8] {
+	match scope {
+		Scope::Entity(entity) => entity.as_bytes(),
+		Scope::Any => &[],
+		Scope::Secret => SECRET_SCOPE,
+	}
+}
+
+/// What an operation named, from the bytes that [`named`] gave.
+fn scope_from(bytes: &[u8]) -> Result<Scope, StoreError> {
+	match bytes {
+		[] => Ok(Scope::Any),
+		SECRET_SCOPE => Ok(Scope::Secret),
+		bytes => {
+			let bytes = bytes
+				.try_into()
+				.map_err(|_| damaged("a removal names no entity"))?;
+			Ok(Scope::Entity(EntityId::from_bytes(bytes)))
 		}
-		None => None,
-	};
-	Ok(Recorded {
-		statement: Cow::Owned(Statement::new(id, entity, field, value).with_qualifiers(qualifiers)),
-		at: Timestamp::new(millis.cast_unsigned(), counter),
-		restated,
-		change,
-	})
-}
-
-/// Milliseconds as SQLite keeps them where it compares them: their bits with the highest
-/// flipped, so that SQLite's signed integers order as the milliseconds do.
-const fn ordered(millis: u64) -> i64 {
-	(millis ^ (1 << 63)).cast_signed()
-}
-
-/// The milliseconds that [`ordered`] made.
-const fn from_ordered(stored: i64) -> u64 {
-	stored.cast_unsigned() ^ (1 << 63)
-}
-
-/// A time an operation superseded a statement at, from two columns, if they are not null.
-fn superseded_time(row: &Row<'_>, column: usize) -> Result<Option<Timestamp>, StoreError> {
-	let millis: Option<i64> = row.get(column).map_err(database_error)?;
-	let counter: Option<u32> = row.get(column + 1).map_err(database_error)?;
-	match (millis, counter) {
-		(Some(millis), Some(counter)) => Ok(Some(Timestamp::new(from_ordered(millis), counter))),
-		(None, None) => Ok(None),
-		_ => Err(damaged("a statement is superseded at half a time")),
 	}
 }
 
@@ -1155,13 +1575,41 @@ impl Statements for StateFile {
 	type Error = StoreError;
 
 	fn get(&self, id: StatementId) -> Result<Option<Recorded<'_>>, StoreError> {
-		Ok(self
+		Ok(self.recorded_in("WHERE s.id = ?1", [id.as_bytes()])?.pop())
+	}
+
+	/// From its row, which tells it without its content.
+	fn about(&self, id: StatementId) -> Result<Option<About>, StoreError> {
+		let row = self
 			.query(
-				&format!("SELECT {RECORDED} {FROM_RECORDED} WHERE s.id = ?1"),
+				"SELECT e.id, s.field, r.id, s.change, s.millis, s.counter FROM statements s
+					LEFT JOIN entities e ON e.n = s.entity
+					LEFT JOIN entities r ON r.n = s.reference
+					WHERE s.id = ?1",
 				[id.as_bytes()],
-				|row| recorded(row, 0),
+				|row| {
+					let reference: Option<Vec<u8>> = row.get(2).map_err(database_error)?;
+					Ok((
+						entity_id(row, 0)?,
+						row.get(1).map_err(database_error)?,
+						reference
+							.map(|bytes| id_from(bytes).map(EntityId::from_bytes))
+							.transpose()?,
+						row.get(3).map_err(database_error)?,
+						time_from(row, 4)?,
+					))
+				},
 			)?
-			.pop())
+			.pop();
+		row.map(|(entity, field, reference, change, from)| {
+			Ok(About {
+				entity,
+				field: self.field_name(field)?,
+				reference,
+				origin: self.origin(change, from)?,
+			})
+		})
+		.transpose()
 	}
 
 	fn contains(&self, id: StatementId) -> Result<bool, StoreError> {
@@ -1169,30 +1617,27 @@ impl Statements for StateFile {
 	}
 
 	fn asserted_again(&self, id: StatementId) -> Result<Vec<Hash>, StoreError> {
-		let mut changes = self.query(
+		let numbers: Vec<i64> = self.query(
 			"SELECT change FROM asserted_again WHERE id = ?1",
 			[id.as_bytes()],
-			|row| {
-				let bytes: Vec<u8> = row.get(0).map_err(database_error)?;
-				Hash::from_multihash(&bytes).map_err(|_| damaged("a hash is not valid"))
-			},
+			|row| row.get(0).map_err(database_error),
 		)?;
+		let mut changes = numbers
+			.into_iter()
+			.map(|number| Ok(self.change(number)?.0))
+			.collect::<Result<Vec<_>, StoreError>>()?;
 		changes.sort();
 		Ok(changes)
 	}
 
 	fn all(&self) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!("SELECT {RECORDED} {FROM_RECORDED} ORDER BY s.id"),
-			[],
-			|row| recorded(row, 0),
-		)
+		self.recorded_in("", [])
 	}
 
 	fn is_superseded(&self, id: StatementId) -> Result<bool, StoreError> {
 		// One query, for a statement held or one superseded before it arrived.
 		self.exists(
-			"SELECT 1 FROM statements WHERE id = ?1 AND superseded_millis IS NOT NULL
+			"SELECT 1 FROM statements WHERE id = ?1 AND superseded IS NOT NULL
 				UNION ALL
 				SELECT 1 FROM supersessions WHERE id = ?1
 					AND NOT EXISTS (SELECT 1 FROM statements WHERE id = ?1)",
@@ -1201,24 +1646,23 @@ impl Statements for StateFile {
 	}
 
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, StoreError> {
-		let held = self.query(
-			"SELECT superseded_millis, superseded_counter FROM statements WHERE id = ?1",
-			[id.as_bytes()],
-			|row| superseded_time(row, 0),
-		)?;
-		if let Some(superseded) = held.into_iter().next() {
-			return Ok(superseded);
-		}
-		// Not arrived yet: superseded by any operation, if at all.
-		Ok(self
+		let held = self
 			.query(
-				"SELECT superseded_millis, superseded_counter FROM supersessions WHERE id = ?1
-					ORDER BY superseded_millis, superseded_counter LIMIT 1",
+				"SELECT superseded FROM statements WHERE id = ?1",
 				[id.as_bytes()],
-				|row| superseded_time(row, 0),
+				|row| row.get(0).map_err(database_error),
 			)?
-			.pop()
-			.flatten())
+			.pop();
+		let by: Vec<i64> = match held {
+			Some(superseded) => Option::into_iter(superseded).collect(),
+			// Not arrived yet: superseded by any operation, if at all.
+			None => self.query(
+				"SELECT change FROM supersessions WHERE id = ?1",
+				[id.as_bytes()],
+				|row| row.get(0).map_err(database_error),
+			)?,
+		};
+		Ok(self.first_of(by)?.map(|(at, _)| at))
 	}
 
 	fn superseded_at_of(
@@ -1227,16 +1671,13 @@ impl Statements for StateFile {
 		entity: EntityId,
 		secret: bool,
 	) -> Result<Option<Timestamp>, StoreError> {
-		Ok(self
-			.query(
-				"SELECT superseded_millis, superseded_counter FROM supersessions
-					WHERE id = ?1 AND (entity = X'' OR entity = ?2 OR (?3 AND entity = ?4))
-					ORDER BY superseded_millis, superseded_counter LIMIT 1",
-				params![id.as_bytes(), entity.as_bytes(), secret, SECRET_SCOPE],
-				|row| superseded_time(row, 0),
-			)?
-			.pop()
-			.flatten())
+		let by: Vec<i64> = self.query(
+			"SELECT change FROM supersessions
+				WHERE id = ?1 AND (entity = X'' OR entity = ?2 OR (?3 AND entity = ?4))",
+			params![id.as_bytes(), entity.as_bytes(), secret, SECRET_SCOPE],
+			|row| row.get(0).map_err(database_error),
+		)?;
+		Ok(self.first_of(by)?.map(|(at, _)| at))
 	}
 
 	fn of_field(
@@ -1246,17 +1687,18 @@ impl Statements for StateFile {
 	) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
 			"SELECT id FROM statements WHERE entity = ?1 AND field = ?2 ORDER BY id",
-			params![self.held_number(entity)?, field.as_str()],
+			params![self.held_number(entity)?, self.held_field(field)?],
 			|row| statement_id(row, 0),
 		)
 	}
 
-	/// In one query: a statement held is current while its row has no time of supersession.
+	/// In one query: a statement held is current while its row names no change that superseded
+	/// it.
 	fn count_current(&self, entity: EntityId, field: &FieldName) -> Result<usize, StoreError> {
 		self.count(
 			"SELECT count(*) FROM statements
-				WHERE entity = ?1 AND field = ?2 AND superseded_millis IS NULL",
-			params![self.held_number(entity)?, field.as_str()],
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NULL",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
 	}
 
@@ -1265,10 +1707,11 @@ impl Statements for StateFile {
 	/// of values, such as the cast of a film, is looked at each time one is added.
 	fn has_history(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
 		self.exists(
-			"SELECT 1 FROM statements
-				WHERE entity = ?1 AND field = ?2 AND superseded_millis IS NULL
-					AND EXISTS (SELECT 1 FROM replaced WHERE replaced.id = statements.id)",
-			params![self.held_number(entity)?, field.as_str()],
+			"SELECT 1 FROM statements s
+				WHERE entity = ?1 AND field = ?2 AND superseded IS NULL
+					AND (EXISTS (SELECT 1 FROM statements WHERE replaced_by = s.n)
+						OR EXISTS (SELECT 1 FROM replaced WHERE statement = s.n))",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
 	}
 
@@ -1276,26 +1719,21 @@ impl Statements for StateFile {
 		&self,
 		entity: EntityId,
 	) -> Result<Vec<(FieldName, Vec<StatementId>)>, StoreError> {
-		let rows = self.query(
+		let rows: Vec<(i64, StatementId)> = self.query(
 			"SELECT field, id FROM statements WHERE entity = ?1 ORDER BY field, id",
 			[self.held_number(entity)?],
-			|row| {
-				let field: String = row.get(0).map_err(database_error)?;
-				Ok((field, statement_id(row, 1)?))
-			},
+			|row| Ok((row.get(0).map_err(database_error)?, statement_id(row, 1)?)),
 		)?;
 		let mut fields: Vec<(FieldName, Vec<StatementId>)> = Vec::new();
+		let mut last = None;
 		for (field, id) in rows {
 			match fields.last_mut() {
-				Some((last, ids)) if last.as_str() == field => ids.push(id),
-				_ => {
-					let name = field
-						.parse()
-						.map_err(|_| self.ending(damaged("a field name is not valid")))?;
-					fields.push((name, vec![id]));
-				}
+				Some((_, ids)) if last == Some(field) => ids.push(id),
+				_ => fields.push((self.field_name(field)?, vec![id])),
 			}
+			last = Some(field);
 		}
+		fields.sort_by(|(one, _), (other, _)| one.cmp(other));
 		Ok(fields)
 	}
 
@@ -1303,26 +1741,40 @@ impl Statements for StateFile {
 	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, StoreError> {
 		let rows = self.query(
 			&format!(
-				"SELECT {RECORDED}, s.superseded_millis, s.superseded_counter,
-						EXISTS (SELECT 1 FROM asserted_again a WHERE a.id = s.id)
-					{FROM_RECORDED} WHERE s.entity = ?1 ORDER BY s.id"
+				"SELECT {KEPT}, EXISTS (SELECT 1 FROM asserted_again a WHERE a.id = s.id)
+					{FROM_KEPT} WHERE s.entity = ?1 ORDER BY s.id"
 			),
 			[self.held_number(entity)?],
 			|row| {
-				let again: bool = row.get(11).map_err(database_error)?;
-				Ok((recorded(row, 0)?, superseded_time(row, 9)?, again))
+				let again: bool = row.get(10).map_err(database_error)?;
+				Ok((Kept::from_row(row)?, again))
 			},
 		)?;
 		let mut whole = Vec::with_capacity(rows.len());
-		for (recorded, superseded, again) in rows {
+		for (kept, again) in rows {
+			let id = kept.id;
+			let superseded = self.first_of(kept.superseded)?.map(|(at, _)| at);
+			let field = self.field_name(kept.field)?;
+			let origin = self.origin(kept.change, kept.at)?;
+			let statement = self.told_by(&kept, &field)?;
+			if statement.is_none() && superseded.is_none() {
+				return Err(self.ending(damaged("a statement has no content")));
+			}
 			whole.push(Held {
+				id,
+				about: About {
+					entity: kept.entity,
+					field,
+					reference: kept.told.as_ref().and_then(Value::as_reference),
+					origin,
+				},
+				statement: statement.map(Cow::Owned),
+				superseded,
 				asserted_again: if again {
-					self.asserted_again(recorded.statement.id)?
+					self.asserted_again(id)?
 				} else {
 					Vec::new()
 				},
-				recorded,
-				superseded,
 				is_secret: false,
 			});
 		}
@@ -1330,29 +1782,26 @@ impl Statements for StateFile {
 	}
 
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
-		// Each field after the last by one look into the index of fields, and whether it has a
-		// current statement by another, rather than a walk through every statement.
-		self.query(
-			"WITH RECURSIVE fields(name) AS (
-				SELECT min(field) FROM statements WHERE entity = ?1
-				UNION ALL
-				SELECT (SELECT min(field) FROM statements WHERE entity = ?1 AND field > name)
-					FROM fields WHERE name IS NOT NULL
-			)
-			SELECT name FROM fields
-				WHERE name IS NOT NULL AND EXISTS (
-					SELECT 1 FROM statements
-						WHERE entity = ?1 AND field = name AND superseded_millis IS NULL
-				)
-				ORDER BY name",
+		// Whether each has a current statement is told by one look into the index of fields.
+		let numbers = self.query(
+			&format!(
+				"{FIELDS_OF} SELECT field FROM held
+					WHERE field IS NOT NULL AND EXISTS (
+						SELECT 1 FROM statements s WHERE s.entity = ?1
+							AND s.field = held.field AND s.superseded IS NULL
+					)"
+			),
 			[self.held_number(entity)?],
-			|row| field_name(row, 0),
-		)
+			|row| row.get(0).map_err(database_error),
+		)?;
+		self.names_of(numbers)
 	}
 
+	/// By a look for each field into the index of references, which begins with the field.
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
-			"SELECT id FROM statements WHERE reference = ?1 ORDER BY id",
+			"SELECT id FROM statements
+				WHERE field IN (SELECT n FROM fields) AND reference = ?1 ORDER BY id",
 			[self.held_number(entity)?],
 			|row| statement_id(row, 0),
 		)
@@ -1363,20 +1812,16 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED}
-					WHERE s.reference = ?1 AND s.field = ?2 ORDER BY s.id"
-			),
-			params![self.held_number(entity)?, field.as_str()],
-			|row| recorded(row, 0),
+		self.recorded_in(
+			"WHERE s.field = ?2 AND s.reference = ?1",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
 	}
 
 	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
 		self.exists(
-			"SELECT 1 FROM statements WHERE reference = ?1 AND field = ?2",
-			params![self.held_number(entity)?, field.as_str()],
+			"SELECT 1 FROM statements WHERE field = ?2 AND reference = ?1",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
 	}
 
@@ -1385,15 +1830,19 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED}
-					WHERE s.entity = ?1 AND s.field = ?2 AND s.superseded_millis IS NULL
-					ORDER BY s.id"
-			),
-			params![self.held_number(entity)?, field.as_str()],
-			|row| recorded(row, 0),
+		self.recorded_in(
+			"WHERE s.entity = ?1 AND s.field = ?2 AND s.superseded IS NULL",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
+	}
+
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, StoreError> {
+		// Field by field, so that no superseded statement is walked past.
+		let found = format!(
+			"WHERE s.entity = ?1 AND s.superseded IS NULL
+				AND s.field IN ({FIELDS_OF} SELECT field FROM held WHERE field IS NOT NULL)"
+		);
+		self.recorded_in(&found, [self.held_number(entity)?])
 	}
 
 	fn current_referring_to(
@@ -1401,51 +1850,59 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED}
-					WHERE s.reference = ?1 AND s.field = ?2 AND s.superseded_millis IS NULL
-					ORDER BY s.id"
-			),
-			params![self.held_number(entity)?, field.as_str()],
-			|row| recorded(row, 0),
+		self.recorded_in(
+			"WHERE s.field = ?2 AND s.reference = ?1 AND s.superseded IS NULL",
+			params![self.held_number(entity)?, self.held_field(field)?],
 		)
 	}
 
 	fn current_in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED}
-					WHERE s.field = ?1 AND s.superseded_millis IS NULL
-					ORDER BY s.id"
-			),
-			[field.as_str()],
-			|row| recorded(row, 0),
+		self.recorded_in(
+			"WHERE s.field = ?1 AND s.superseded IS NULL",
+			[self.held_field(field)?],
 		)
 	}
 
+	/// By looking through every statement: no index holds the replaced ones of a field, as few
+	/// readers ask for them all, and each would take its place in it for good.
 	fn in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!("SELECT {RECORDED} {FROM_RECORDED} WHERE s.field = ?1 ORDER BY s.id"),
-			[field.as_str()],
-			|row| recorded(row, 0),
+		self.recorded_in("WHERE s.field = ?1", [self.held_field(field)?])
+	}
+
+	fn references_in(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.recorded_in(
+			"WHERE s.field = ?1 AND s.reference IS NOT NULL",
+			[self.held_field(field)?],
 		)
 	}
 
-	/// By the first bytes of their contents, which are the value's: every value of one type
-	/// is written alike, whatever qualifies it. SQLite would look through every type in the
-	/// index of fields, unless told that the field alone tells little.
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, StoreError> {
+		let mut holding = self.recorded_in(
+			"WHERE s.n IN (SELECT n FROM blobs WHERE hash = ?1)",
+			[self.number_of_content(content)],
+		)?;
+		holding.retain(
+			|recorded| matches!(&recorded.statement.value, Value::Blob { hash, .. } if hash == content),
+		);
+		Ok(holding)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, StoreError> {
-		let (from, to) = contents_of(&Value::Text(name.as_str().to_owned()));
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED}
-					WHERE likely(s.field = 'org.nibkeep.type')
-						AND s.content >= ?1 AND s.content < ?2
-					ORDER BY s.id"
-			),
-			[from, to],
-			|row| recorded(row, 0),
+		self.recorded_in(
+			"WHERE s.type = (SELECT n FROM types WHERE name = ?1)",
+			[name.as_str()],
+		)
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, StoreError> {
+		self.recorded_in(
+			"WHERE s.field = ?1 AND s.entity IN (SELECT entity FROM statements
+				WHERE type = (SELECT n FROM types WHERE name = ?2))",
+			params![self.held_field(field)?, name.as_str()],
 		)
 	}
 
@@ -1455,45 +1912,46 @@ impl Statements for StateFile {
 		last: EntityId,
 		fields: &[FieldName],
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		if fields.is_empty() {
+		let mut numbers = Vec::with_capacity(fields.len());
+		for field in fields {
+			numbers.extend(self.held_field(field)?);
+		}
+		if numbers.is_empty() {
 			return Ok(Vec::new());
 		}
 		// The entities, found by the index of their IDs, then their rows, found by the index
 		// of entities and fields, and of them those of the fields asked for.
-		let asked: Vec<String> = (3..fields.len() + 3).map(|n| format!("?{n}")).collect();
+		let asked: Vec<String> = (3..numbers.len() + 3).map(|n| format!("?{n}")).collect();
 		let mut parameters: Vec<rusqlite::types::Value> = vec![
 			first.as_bytes().to_vec().into(),
 			last.as_bytes().to_vec().into(),
 		];
-		parameters.extend(fields.iter().map(|field| field.as_str().to_owned().into()));
-		self.query(
+		parameters.extend(numbers.into_iter().map(rusqlite::types::Value::from));
+		let kept = self.query(
 			&format!(
-				"SELECT {RECORDED} FROM entities e CROSS JOIN statements s ON s.entity = e.n
+				"SELECT {KEPT} FROM entities e CROSS JOIN statements s ON s.entity = e.n
+					LEFT JOIN entities r ON r.n = s.reference
+					LEFT JOIN types t ON t.n = s.type
+					LEFT JOIN contents c ON c.n = s.n
 					WHERE e.id BETWEEN ?1 AND ?2 AND s.field IN ({})
-						AND s.superseded_millis IS NULL
-					ORDER BY s.id",
+						AND s.superseded IS NULL",
 				asked.join(", ")
 			),
 			rusqlite::params_from_iter(parameters),
-			|row| recorded(row, 0),
-		)
+			Kept::from_row,
+		)?;
+		self.recorded_of(kept)
 	}
 
 	fn current_statements(&self) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.query(
-			&format!(
-				"SELECT {RECORDED} {FROM_RECORDED} WHERE s.superseded_millis IS NULL ORDER BY s.id"
-			),
-			[],
-			|row| recorded(row, 0),
-		)
+		self.recorded_in("WHERE s.superseded IS NULL", [])
 	}
 
 	fn entities(&self) -> Result<Vec<EntityId>, StoreError> {
 		self.query(
 			"SELECT id FROM entities e
 				WHERE EXISTS (
-					SELECT 1 FROM statements WHERE entity = e.n AND superseded_millis IS NULL
+					SELECT 1 FROM statements WHERE entity = e.n AND superseded IS NULL
 				)
 				ORDER BY id",
 			[],
@@ -1501,20 +1959,12 @@ impl Statements for StateFile {
 		)
 	}
 
+	/// Every field that the file numbered. That may be one more than its statements have, if a
+	/// faulty replica gave the ID of one to a statement of another field.
 	fn field_names(&self) -> Result<Vec<FieldName>, StoreError> {
-		// Each field after the last by one look into the index of fields, rather than a
-		// walk through every statement.
-		self.query(
-			"WITH RECURSIVE fields(name) AS (
-				SELECT min(field) FROM statements
-				UNION ALL
-				SELECT (SELECT min(field) FROM statements WHERE field > name) FROM fields
-					WHERE name IS NOT NULL
-			)
-			SELECT name FROM fields WHERE name IS NOT NULL ORDER BY name",
-			[],
-			|row| field_name(row, 0),
-		)
+		self.query("SELECT name FROM fields ORDER BY name", [], |row| {
+			field_name(row, 0)
+		})
 	}
 
 	fn described(&self) -> Result<Vec<EntityId>, StoreError> {
@@ -1529,71 +1979,109 @@ impl Statements for StateFile {
 
 	fn put(&mut self, statement: &Statement, origin: Origin) -> Result<(), StoreError> {
 		self.writing()?;
+		let change = self.made_in(origin.change, origin.shown())?;
 		let entity = self.entity_number(statement.entity)?;
+		let field = self.field_number(&statement.field)?;
 		let reference = match statement.value.as_reference() {
 			Some(reference) => Some(self.entity_number(reference)?),
 			None => None,
 		};
-		let Origin {
-			at,
-			restated,
-			change,
-		} = origin;
+		let of_type = match type_in(statement) {
+			Some(name) => Some(self.type_number(name)?),
+			None => None,
+		};
+		// Its change tells when it was recorded, unless that is a purge that stated it again.
+		let at = origin.restated.map(|_| origin.at);
+		let (millis, counter) = (
+			at.map(|at| at.millis().cast_signed()),
+			at.map(Timestamp::counter),
+		);
 		// A statement is superseded from the earliest operation about its entity, or of the
 		// earlier form, that superseded it, before or after it arrived; one asserted anew
 		// keeps the time it has, and one that comes again with another entity takes the time
 		// of the operations kept apart about that one.
-		self.write(
-			"INSERT INTO statements
-				(id, entity, field, reference, recorded_millis, recorded_counter,
-					restated_millis, restated_counter, origin,
-					superseded_millis, superseded_counter, content)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-					(SELECT superseded_millis FROM supersessions
-						WHERE id = ?1 AND (entity = X'' OR entity = ?11)
-						ORDER BY superseded_millis, superseded_counter LIMIT 1),
-					(SELECT superseded_counter FROM supersessions
-						WHERE id = ?1 AND (entity = X'' OR entity = ?11)
-						ORDER BY superseded_millis, superseded_counter LIMIT 1),
-					?10)
-				ON CONFLICT (id) DO UPDATE SET
-					entity = excluded.entity,
-					field = excluded.field,
-					reference = excluded.reference,
-					recorded_millis = excluded.recorded_millis,
-					recorded_counter = excluded.recorded_counter,
-					restated_millis = excluded.restated_millis,
-					restated_counter = excluded.restated_counter,
-					origin = excluded.origin,
-					superseded_millis = CASE WHEN entity = excluded.entity
-						THEN superseded_millis ELSE excluded.superseded_millis END,
-					superseded_counter = CASE WHEN entity = excluded.entity
-						THEN superseded_counter ELSE excluded.superseded_counter END,
-					content = excluded.content",
-			params![
-				statement.id.as_bytes(),
-				entity,
-				statement.field.as_str(),
-				reference,
-				at.millis().cast_signed(),
-				at.counter(),
-				restated.map(|restated| restated.millis().cast_signed()),
-				restated.map(Timestamp::counter),
-				change.map(|change| change.to_multihash()),
-				content(statement),
-				statement.entity.as_bytes(),
-			],
-		)?;
-		if statement.field.as_str() == COMMIT_OF {
+		let held = self.held(statement.id)?;
+		let superseded = match &held {
+			Some(held) if held.entity == entity => held.superseded,
+			_ => {
+				let apart: Vec<i64> = self.query(
+					"SELECT change FROM supersessions WHERE id = ?1 AND entity IN (X'', ?2)",
+					params![statement.id.as_bytes(), statement.entity.as_bytes()],
+					|row| row.get(0).map_err(database_error),
+				)?;
+				self.first_of(apart)?.map(|(_, by)| by)
+			}
+		};
+		let number = if let Some(held) = held {
+			self.write(
+				"UPDATE statements SET entity = ?2, field = ?3, reference = ?4, type = ?5,
+						change = ?6, millis = ?7, counter = ?8, superseded = ?9
+					WHERE n = ?1",
+				params![
+					held.number,
+					entity,
+					field,
+					reference,
+					of_type,
+					change,
+					millis,
+					counter,
+					superseded
+				],
+			)?;
+			self.write("DELETE FROM contents WHERE n = ?1", [held.number])?;
+			held.number
+		} else {
+			self.write(
+				"INSERT INTO statements
+					(id, entity, field, reference, type, change, millis, counter, superseded)
+					VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+				params![
+					statement.id.as_bytes(),
+					entity,
+					field,
+					reference,
+					of_type,
+					change,
+					millis,
+					counter,
+					superseded
+				],
+			)?;
+			self.connection()?.last_insert_rowid()
+		};
+		let kept = if reference.is_some() || of_type.is_some() {
+			!statement.qualifiers.is_empty()
+		} else {
+			superseded.is_none()
+		};
+		if kept {
+			self.write(
+				"INSERT INTO contents (n, content) VALUES (?1, ?2)",
+				params![number, content(statement)],
+			)?;
+		}
+		// One that the statement had before another with its ID took its place, as only a faulty
+		// replica makes, stays: what it finds is compared.
+		if let Value::Blob { hash, .. } = &statement.value {
+			self.write(
+				"INSERT OR IGNORE INTO blobs (hash, n) VALUES (?1, ?2)",
+				[self.number_of_content(hash), number],
+			)?;
+		}
+		if statement.field == COMMIT_OF {
 			self.unsettle(statement.id)?;
 		}
 		Ok(())
 	}
 
 	fn assert_again(&mut self, id: StatementId, change: Hash) -> Result<(), StoreError> {
+		let Some(number) = self.number_of_change(&change)? else {
+			return Err(self.ending(StoreError::NoChange));
+		};
 		self.write(
 			"INSERT OR IGNORE INTO asserted_again (id, change) VALUES (?1, ?2)",
-			params![id.as_bytes(), change.to_multihash()],
+			params![id.as_bytes(), number],
 		)?;
 		// Another change may have made a commit of the same statements, or, on a faulty
 		// replica, have stated under the ID of one of a commit's that it has more parts.
@@ -1604,56 +2092,31 @@ impl Statements for StateFile {
 		&mut self,
 		scope: Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), StoreError> {
 		self.writing()?;
-		// An empty blob stands for an operation of the earlier form, which names no entity.
-		let named: &[u8] = match &scope {
-			Scope::Entity(entity) => entity.as_bytes(),
-			Scope::Any => &[],
-			Scope::Secret => SECRET_SCOPE,
+		let at = by.shown();
+		let by = (at, self.made_in(by.change, at)?);
+		let entity = match &scope {
+			Scope::Entity(entity) => self.held_number(*entity)?,
+			Scope::Any | Scope::Secret => None,
 		};
-		// Kept apart whatever the file holds: one of the earlier form, which holds for any
-		// statement, and a retraction of secret statements, which holds for none it holds.
-		let apart = !matches!(scope, Scope::Entity(_));
 		for id in ids {
-			// A statement held of that entity is superseded from the earliest time.
-			let updated = if scope == Scope::Secret {
-				0
-			} else {
-				self.write_counting(
-					"UPDATE statements SET superseded_millis = ?2, superseded_counter = ?3
-						WHERE id = ?1
-							AND (?4 = X'' OR entity = (SELECT n FROM entities WHERE id = ?4))
-							AND (superseded_millis IS NULL
-								OR (superseded_millis, superseded_counter) > (?2, ?3))",
-					params![id.as_bytes(), ordered(at.millis()), at.counter(), named],
-				)?
-			};
+			let held = self.held(id)?.filter(|held| match &scope {
+				Scope::Entity(_) => Some(held.entity) == entity,
+				Scope::Any => true,
+				Scope::Secret => false,
+			});
+			if let Some(held) = &held {
+				self.supersede_held(held, by)?;
+			}
 			// Kept apart, with the earliest time of each scope, unless it holds for a
 			// statement held of that entity alone: one that has not arrived, and one held of
-			// another entity, which a statement of this one with its ID may replace.
-			if updated == 0 || apart {
-				self.write(
-					"INSERT INTO supersessions (id, entity, superseded_millis, superseded_counter)
-						SELECT ?1, ?4, ?2, ?3
-							WHERE ?5 OR NOT EXISTS (
-								SELECT 1 FROM statements
-									WHERE id = ?1
-										AND entity = (SELECT n FROM entities WHERE id = ?4))
-						ON CONFLICT (id, entity) DO UPDATE SET
-							superseded_millis = excluded.superseded_millis,
-							superseded_counter = excluded.superseded_counter
-						WHERE (excluded.superseded_millis, excluded.superseded_counter)
-							< (superseded_millis, superseded_counter)",
-					params![
-						id.as_bytes(),
-						ordered(at.millis()),
-						at.counter(),
-						named,
-						apart
-					],
-				)?;
+			// another entity, which a statement of this one with its ID may replace; and,
+			// whatever the file holds, one of the earlier form, which holds for any statement,
+			// and a retraction of secret statements, which holds for none it holds.
+			if held.is_none() || !matches!(scope, Scope::Entity(_)) {
+				self.supersede_apart(id, named(&scope), by)?;
 			}
 		}
 		Ok(())
@@ -1661,7 +2124,12 @@ impl Statements for StateFile {
 
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
-			"SELECT replaced FROM replaced WHERE id = ?1 ORDER BY replaced",
+			"SELECT before.id FROM statements s JOIN statements before
+					ON before.replaced_by = s.n
+					WHERE s.id = ?1
+				UNION SELECT r.replaced FROM statements s JOIN replaced r ON r.statement = s.n
+					WHERE s.id = ?1
+				ORDER BY 1",
 			[id.as_bytes()],
 			|row| statement_id(row, 0),
 		)
@@ -1669,59 +2137,69 @@ impl Statements for StateFile {
 
 	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
-			"SELECT id FROM replaced WHERE replaced = ?1 ORDER BY id",
+			"SELECT later.id FROM statements s JOIN statements later ON later.n = s.replaced_by
+					WHERE s.id = ?1
+				UNION SELECT later.id FROM replaced r JOIN statements later
+					ON later.n = r.statement
+					WHERE r.replaced = ?1
+				ORDER BY 1",
 			[id.as_bytes()],
 			|row| statement_id(row, 0),
 		)
 	}
 
+	/// Of a statement that the file holds, as it is noted once the statement is recorded.
 	fn note_replaced(
 		&mut self,
 		id: StatementId,
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), StoreError> {
+		let mut number = None;
 		for before in replaced {
-			self.write(
-				"INSERT OR IGNORE INTO replaced (id, replaced) VALUES (?1, ?2)",
-				params![id.as_bytes(), before.as_bytes()],
+			let number = match number {
+				Some(number) => number,
+				None => *number.insert(
+					self.statement_number(id)?
+						.ok_or_else(|| self.ending(StoreError::NoChange))?,
+				),
+			};
+			let noted = self.write_counting(
+				"UPDATE statements SET replaced_by = ?2 WHERE id = ?1 AND replaced_by IS NULL",
+				params![before.as_bytes(), number],
 			)?;
+			// Replaced by another too, or not arrived.
+			if noted == 0
+				&& !self.exists(
+					"SELECT 1 FROM statements WHERE id = ?1 AND replaced_by = ?2",
+					params![before.as_bytes(), number],
+				)? {
+				self.write(
+					"INSERT OR IGNORE INTO replaced (statement, replaced) VALUES (?1, ?2)",
+					params![number, before.as_bytes()],
+				)?;
+			}
 		}
 		Ok(())
 	}
 
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, StoreError> {
-		let mut removals = self.query(
-			"SELECT entity, change, removed_millis, removed_counter FROM removed WHERE id = ?1",
+		let rows: Vec<(Scope, i64)> = self.query(
+			"SELECT entity, change FROM removed WHERE id = ?1",
 			[id.as_bytes()],
 			|row| {
 				let named: Vec<u8> = row.get(0).map_err(database_error)?;
-				let scope = match named.as_slice() {
-					[] => Scope::Any,
-					SECRET_SCOPE => Scope::Secret,
-					bytes => Scope::Entity(EntityId::from_bytes(
-						bytes
-							.try_into()
-							.map_err(|_| damaged("a removal names no entity"))?,
-					)),
-				};
-				let change: Vec<u8> = row.get(1).map_err(database_error)?;
-				let change = if change.is_empty() {
-					None
-				} else {
-					Some(
-						Hash::from_multihash(&change)
-							.map_err(|_| damaged("a hash is not valid"))?,
-					)
-				};
-				let millis: i64 = row.get(2).map_err(database_error)?;
-				let counter: u32 = row.get(3).map_err(database_error)?;
-				Ok(Removal {
-					at: Timestamp::new(from_ordered(millis), counter),
-					scope,
-					change,
-				})
+				Ok((scope_from(&named)?, row.get(1).map_err(database_error)?))
 			},
 		)?;
+		let mut removals = Vec::with_capacity(rows.len());
+		for (scope, number) in rows {
+			let (change, at) = self.change(number)?;
+			removals.push(Removal {
+				at,
+				scope,
+				change: Some(change),
+			});
+		}
 		removals.sort();
 		Ok(removals)
 	}
@@ -1731,27 +2209,12 @@ impl Statements for StateFile {
 		ids: impl IntoIterator<Item = StatementId>,
 		removal: Removal,
 	) -> Result<(), StoreError> {
-		// As `supersessions` keeps the entity that an operation named.
-		let named: &[u8] = match &removal.scope {
-			Scope::Entity(entity) => entity.as_bytes(),
-			Scope::Any => &[],
-			Scope::Secret => SECRET_SCOPE,
-		};
-		let change = removal
-			.change
-			.map_or_else(Vec::new, |change| change.to_multihash());
+		self.writing()?;
+		let change = self.made_in(removal.change, removal.at)?;
 		for id in ids {
 			self.write(
-				"INSERT OR IGNORE INTO removed
-					(id, entity, change, removed_millis, removed_counter)
-					VALUES (?1, ?2, ?3, ?4, ?5)",
-				params![
-					id.as_bytes(),
-					named,
-					change,
-					ordered(removal.at.millis()),
-					removal.at.counter()
-				],
+				"INSERT OR IGNORE INTO removed (id, entity, change) VALUES (?1, ?2, ?3)",
+				params![id.as_bytes(), named(&removal.scope), change],
 			)?;
 		}
 		Ok(())
@@ -1768,7 +2231,11 @@ impl Statements for StateFile {
 			"SELECT DISTINCT s.id FROM removed r CROSS JOIN statements s ON s.id = r.id
 				WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
 				ORDER BY s.id",
-			params![entity.as_bytes(), self.held_number(entity)?, field.as_str()],
+			params![
+				entity.as_bytes(),
+				self.held_number(entity)?,
+				self.held_field(field)?
+			],
 			|row| statement_id(row, 0),
 		)
 	}
@@ -1784,9 +2251,14 @@ impl Statements for StateFile {
 		self.exists(
 			"SELECT 1 FROM removed r CROSS JOIN statements s ON s.id = r.id
 				WHERE r.entity IN (?1, X'')
-					AND EXISTS (SELECT 1 FROM replaced WHERE replaced.replaced = r.id)
+					AND (s.replaced_by IS NOT NULL
+						OR EXISTS (SELECT 1 FROM replaced WHERE replaced.replaced = r.id))
 					AND s.entity = ?2 AND s.field = ?3",
-			params![entity.as_bytes(), self.held_number(entity)?, field.as_str()],
+			params![
+				entity.as_bytes(),
+				self.held_number(entity)?,
+				self.held_field(field)?
+			],
 		)
 	}
 }
@@ -1857,26 +2329,47 @@ fn after_prefix(prefix: &str) -> String {
 	format!("{prefix}\u{10FFFF}")
 }
 
-/// What is indexed of a statement, from the columns [`INDEXED`], starting at `column`.
-fn indexed_row(row: &Row<'_>, column: usize) -> Result<Indexed, StoreError> {
-	let deleted: bool = row.get(column + 2).map_err(database_error)?;
-	let value: Vec<u8> = row.get(column + 4).map_err(database_error)?;
-	let words: String = row.get(column + 5).map_err(database_error)?;
-	let name: Option<String> = row.get(column + 6).map_err(database_error)?;
-	Ok(Indexed {
-		entity: entity_id(row, column)?,
-		shown: entity_id(row, column + 1)?,
-		deleted,
-		words: parse_words(&words),
-		name,
-		value: (
-			field_name(row, column + 3)?,
-			Hash::from_multihash(&value).map_err(|_| damaged("a hash is not valid"))?,
-		),
-	})
+/// What is indexed of a statement, as its row keeps it, from the columns [`INDEXED`].
+struct IndexedRow {
+	entity: EntityId,
+	shown: EntityId,
+	deleted: bool,
+	/// The number of its field.
+	field: i64,
+	value: ValueKey,
+	words: Vec<String>,
+	name: Option<String>,
+}
+
+impl IndexedRow {
+	/// From the columns that start at `column`.
+	fn from_row(row: &Row<'_>, column: usize) -> Result<Self, StoreError> {
+		let words: String = row.get(column + 5).map_err(database_error)?;
+		Ok(Self {
+			entity: entity_id(row, column)?,
+			shown: entity_id(row, column + 1)?,
+			deleted: row.get(column + 2).map_err(database_error)?,
+			field: row.get(column + 3).map_err(database_error)?,
+			value: ValueKey(sixteen(row, column + 4)?),
+			words: parse_words(&words),
+			name: row.get(column + 6).map_err(database_error)?,
+		})
+	}
 }
 
 impl StateFile {
+	/// What a row says is indexed of a statement.
+	fn indexed_in(&self, row: IndexedRow) -> Result<Indexed, StoreError> {
+		Ok(Indexed {
+			entity: row.entity,
+			shown: row.shown,
+			deleted: row.deleted,
+			words: row.words,
+			name: row.name,
+			value: (self.field_name(row.field)?, row.value),
+		})
+	}
+
 	/// The special fields that the indexes were built with, if they were built.
 	///
 	/// # Errors
@@ -1944,13 +2437,14 @@ impl Postings for StateFile {
 	type Key = i64;
 
 	fn indexed(&self, id: StatementId) -> Result<Option<Indexed>, StoreError> {
-		Ok(self
-			.query(
-				&format!("SELECT {INDEXED} {FROM_INDEXED} WHERE s.id = ?1"),
-				[id.as_bytes()],
-				|row| indexed_row(row, 0),
-			)?
-			.pop())
+		self.query(
+			&format!("SELECT {INDEXED} {FROM_INDEXED} WHERE s.id = ?1"),
+			[id.as_bytes()],
+			|row| IndexedRow::from_row(row, 0),
+		)?
+		.pop()
+		.map(|row| self.indexed_in(row))
+		.transpose()
 	}
 
 	fn insert(&self, id: StatementId, indexed: &Indexed) -> Result<(), StoreError> {
@@ -1962,9 +2456,10 @@ impl Postings for StateFile {
 		// A statement indexed already is indexed anew, its old words gone with its old row: a
 		// faulty replica may give an ID to another text.
 		self.remove_number(statement)?;
-		let (entity, shown) = (
+		let (entity, shown, field) = (
 			self.entity_number(indexed.entity)?,
 			self.entity_number(indexed.shown)?,
+			self.field_number(&indexed.value.0)?,
 		);
 		self.write(
 			"INSERT INTO indexed
@@ -1975,8 +2470,8 @@ impl Postings for StateFile {
 				entity,
 				shown,
 				indexed.deleted,
-				indexed.value.0.as_str(),
-				indexed.value.1.to_multihash(),
+				field,
+				indexed.value.1.0,
 				indexed.words.join(" "),
 				indexed.name,
 			],
@@ -2059,11 +2554,11 @@ impl Postings for StateFile {
 			.collect())
 	}
 
-	fn with_value(&self, field: &FieldName, value: &Hash) -> Result<Vec<EntityId>, StoreError> {
+	fn with_value(&self, field: &FieldName, value: &ValueKey) -> Result<Vec<EntityId>, StoreError> {
 		self.query(
 			"SELECT shown.id FROM indexed i LEFT JOIN entities shown ON shown.n = i.shown
 				WHERE i.field = ?1 AND i.value = ?2 AND i.deleted = 0",
-			params![field.as_str(), value.to_multihash()],
+			params![self.held_field(field)?, value.0],
 			|row| entity_id(row, 0),
 		)
 	}
@@ -2082,8 +2577,11 @@ impl Postings for StateFile {
 		self.query(
 			&format!("SELECT s.id, {INDEXED} {FROM_INDEXED} WHERE i.shown = ?1"),
 			[self.held_number(entity)?],
-			|row| Ok((statement_id(row, 0)?, indexed_row(row, 1)?)),
-		)
+			|row| Ok((statement_id(row, 0)?, IndexedRow::from_row(row, 1)?)),
+		)?
+		.into_iter()
+		.map(|(id, row)| Ok((id, self.indexed_in(row)?)))
+		.collect()
 	}
 
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), StoreError> {
@@ -2094,22 +2592,20 @@ impl Postings for StateFile {
 	}
 
 	fn remove_field(&self, field: &FieldName) -> Result<(), StoreError> {
+		let field = self.held_field(field)?;
 		self.write(
 			"DELETE FROM words
 				WHERE statement IN (SELECT statement FROM indexed WHERE field = ?1)",
-			[field.as_str()],
+			[field],
 		)?;
-		self.write(
-			"DELETE FROM noted_values WHERE field = ?1",
-			[field.as_str()],
-		)?;
-		self.write("DELETE FROM indexed WHERE field = ?1", [field.as_str()])
+		self.write("DELETE FROM noted_values WHERE field = ?1", [field])?;
+		self.write("DELETE FROM indexed WHERE field = ?1", [field])
 	}
 
 	fn noted(&self, entity: EntityId, field: &FieldName) -> Result<Noted, StoreError> {
 		let noted = self.query(
 			"SELECT merged, conflict FROM noted_values WHERE entity = ?1 AND field = ?2",
-			params![entity.as_bytes(), field.as_str()],
+			params![self.held_number(entity)?, self.held_field(field)?],
 			|row| {
 				Ok(Noted {
 					merged: row.get(0).map_err(database_error)?,
@@ -2122,38 +2618,42 @@ impl Postings for StateFile {
 
 	fn note(&self, entity: EntityId, field: &FieldName, noted: Noted) -> Result<(), StoreError> {
 		if noted.any() {
+			let (entity, field) = (self.entity_number(entity)?, self.field_number(field)?);
 			self.write(
 				"INSERT OR REPLACE INTO noted_values (entity, field, merged, conflict)
 					VALUES (?1, ?2, ?3, ?4)",
-				params![
-					entity.as_bytes(),
-					field.as_str(),
-					noted.merged,
-					noted.conflict
-				],
+				params![entity, field, noted.merged, noted.conflict],
 			)
 		} else {
 			self.write(
 				"DELETE FROM noted_values WHERE entity = ?1 AND field = ?2",
-				params![entity.as_bytes(), field.as_str()],
+				params![self.held_number(entity)?, self.held_field(field)?],
 			)
 		}
 	}
 
 	fn noted_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, StoreError> {
-		self.query(
-			"SELECT field FROM noted_values WHERE entity = ?1 ORDER BY field",
-			[entity.as_bytes()],
-			|row| field_name(row, 0),
-		)
+		let numbers = self.query(
+			"SELECT field FROM noted_values WHERE entity = ?1",
+			[self.held_number(entity)?],
+			|row| row.get(0).map_err(database_error),
+		)?;
+		self.names_of(numbers)
 	}
 
 	fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, StoreError> {
-		self.query(
-			"SELECT entity, field FROM noted_values WHERE conflict = 1 ORDER BY entity, field",
+		let rows: Vec<(EntityId, i64)> = self.query(
+			"SELECT e.id, v.field FROM noted_values v LEFT JOIN entities e ON e.n = v.entity
+				WHERE v.conflict = 1",
 			[],
-			|row| Ok((entity_id(row, 0)?, field_name(row, 1)?)),
-		)
+			|row| Ok((entity_id(row, 0)?, row.get(1).map_err(database_error)?)),
+		)?;
+		let mut conflicts = rows
+			.into_iter()
+			.map(|(entity, field)| Ok((entity, self.field_name(field)?)))
+			.collect::<Result<Vec<_>, StoreError>>()?;
+		conflicts.sort();
+		Ok(conflicts)
 	}
 }
 
@@ -2185,9 +2685,11 @@ impl StateFile {
 mod tests {
 	use std::fs;
 
+	use nibkeep_model::Operation;
 	use nibkeep_testkit::TestRng;
 
 	use super::*;
+	use crate::MemoryChanges;
 
 	/// A state file in a directory of its own, and the directory.
 	fn opened(name: &str) -> (PathBuf, StateFile) {
@@ -2196,9 +2698,25 @@ mod tests {
 			&format!("nibkeep-state-file-{name}-{}", std::process::id()),
 		);
 		let key = TestRng::new(name).key();
-		let state = StateFile::open(&directory.join("state.sqlite"), &key, TestRng::new(name))
-			.expect("opens");
+		let state = open(&directory, &key, name);
 		(directory, state)
+	}
+
+	/// Opens the state file in a directory, of a log whose changes [`made`] tells.
+	fn open(directory: &Path, key: &Key, seed: &str) -> StateFile {
+		let changes = MemoryChanges::default();
+		for millis in 1..4 {
+			let origin = made(millis);
+			changes.add(origin.change.expect("a change"), origin.at, []);
+		}
+		let path = directory.join("state.sqlite");
+		StateFile::open(&path, key, Arc::new(changes), TestRng::new(seed)).expect("opens")
+	}
+
+	/// The origin of what the change made at 1, 2 or 3 asserted.
+	fn made(millis: u64) -> Origin {
+		let change = Hash::of(&millis.to_be_bytes());
+		Origin::new(Timestamp::new(millis, 0), Some(change))
 	}
 
 	/// An entity ID that starts with `first`.
@@ -2208,8 +2726,8 @@ mod tests {
 		EntityId::from_random_bytes(bytes)
 	}
 
-	/// A file that a program without the indexes of [`INDEXES`] made, or wrote to since, gets
-	/// them when it is opened, keeps its version for that program, and answers as before.
+	/// A file that a program without some of the indexes of [`INDEXES`] made, or wrote to since,
+	/// gets them when it is opened, keeps its version for that program, and answers as before.
 	#[test]
 	fn a_file_without_the_later_indexes_gets_them() {
 		let (directory, mut state) = opened("later-indexes");
@@ -2226,32 +2744,27 @@ mod tests {
 				)
 				.expect("lists")
 		};
-		let made = indexes(&state);
+		let whole = indexes(&state);
 		state
 			.connection()
 			.expect("open")
 			.execute_batch(
 				"DROP INDEX statements_of_field;
 				DROP INDEX replaced_by;
-				DROP INDEX removed_of_entity;
-				DROP INDEX statements_of_type;
-				CREATE INDEX statements_by_field ON statements (entity, field, id);",
+				DROP INDEX statements_of_type;",
 			)
 			.expect("goes back");
 		let before = indexes(&state);
-		assert_ne!(before, made);
+		assert_ne!(before, whole);
 		let field: FieldName = "org.example.x".parse().expect("a field name");
 		let ids = [1, 2].map(|n| StatementId::from_random_bytes([n; 16]));
 		state.begin().expect("begins");
 		for id in ids {
 			let statement = Statement::new(id, entity(1), field.clone(), Value::Integer(1));
-			state
-				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-				.expect("puts");
+			state.put(&statement, made(1)).expect("puts");
 		}
-		let at = Timestamp::new(2, 0);
 		state
-			.supersede(Scope::Entity(entity(1)), [ids[0]], at)
+			.supersede(Scope::Entity(entity(1)), [ids[0]], made(2))
 			.expect("supersedes");
 		state.commit().expect("commits");
 		let answers = |state: &StateFile| {
@@ -2264,9 +2777,7 @@ mod tests {
 		};
 		let again = |state: StateFile| {
 			drop(state);
-			let key = TestRng::new("later-indexes").key();
-			let path = directory.join("state.sqlite");
-			StateFile::open(&path, &key, TestRng::new("again")).expect("opens again")
+			open(&directory, &TestRng::new("later-indexes").key(), "again")
 		};
 		let run = |state: &StateFile, sql: &str| {
 			let connection = state.connection().expect("open");
@@ -2279,7 +2790,7 @@ mod tests {
 		answers(&state);
 		run(&state, "DROP TABLE replaced_by");
 		let state = again(state);
-		assert_eq!(indexes(&state), made);
+		assert_eq!(indexes(&state), whole);
 		answers(&state);
 		assert_eq!(
 			state.integrity_problems().expect("checks"),
@@ -2287,6 +2798,71 @@ mod tests {
 		);
 		drop(state);
 		let _ = fs::remove_dir_all(directory);
+	}
+
+	/// What another statement replaced takes a row of its numbers and no content, which is read
+	/// from its change; a reference or a type keeps none at all, as its row tells it, unless it
+	/// is qualified.
+	#[test]
+	fn a_replaced_statement_keeps_its_row_alone() {
+		let (directory, state) = opened("replaced");
+		drop(state);
+		let id = |n: u8| StatementId::from_random_bytes([n; 16]);
+		let since: FieldName = "org.example.since".parse().expect("a field name");
+		let said = |n, field: FieldName, value| Statement::new(id(n), entity(1), field, value);
+		let home: FieldName = "org.example.in".parse().expect("a field name");
+		let qualified = said(4, home.clone(), Value::Reference(entity(3)))
+			.with_qualifiers(Qualifiers::new().with(since, Value::Integer(7)));
+		let first = [
+			said(1, fields::NAME, Value::Text("Ada".to_owned())),
+			said(
+				2,
+				fields::TYPE,
+				Value::Text("org.example.person".to_owned()),
+			),
+			said(3, home, Value::Reference(entity(2))),
+			qualified,
+		];
+		let last = said(5, fields::NAME, Value::Text("Ada Lovelace".to_owned()));
+		let asserted = first.clone().map(Operation::assert);
+		let (one, two) = (made(1), made(2));
+		let changes = MemoryChanges::default();
+		changes.add(one.change.expect("a change"), one.at, &asserted);
+		changes.add(two.change.expect("a change"), two.at, []);
+		let path = directory.join("state.sqlite");
+		let key = TestRng::new("replaced").key();
+		let state = StateFile::open(&path, &key, Arc::new(changes), TestRng::new("again"));
+		let mut state = state.expect("opens again");
+		let contents = |state: &StateFile| {
+			state
+				.query("SELECT n FROM contents ORDER BY n", [], |row| {
+					row.get::<_, i64>(0).map_err(database_error)
+				})
+				.expect("lists")
+		};
+		state.begin().expect("begins");
+		for statement in &first {
+			state.put(statement, one).expect("puts");
+		}
+		state.put(&last, two).expect("puts");
+		assert_eq!(contents(&state), [1, 4, 5]);
+		let ids = first.iter().map(|statement| statement.id);
+		state
+			.supersede(Scope::Entity(entity(1)), ids, two)
+			.expect("supersedes");
+		state.commit().expect("commits");
+		assert_eq!(contents(&state), [4, 5]);
+		for statement in &first {
+			let read = state
+				.get(statement.id)
+				.expect("reads")
+				.expect("a statement");
+			assert_eq!((read.statement.as_ref(), read.at), (statement, one.at));
+			let at = state.superseded_at(statement.id).expect("reads");
+			assert_eq!(at, Some(two.at));
+		}
+		drop(state);
+		fs::remove_dir_all(&directory).expect("removes");
 	}
 
 	/// Finding what is of a type reads nothing of the rest, and finds a type that is qualified.
@@ -2304,9 +2880,7 @@ mod tests {
 				let note: FieldName = "org.example.note".parse().expect("a field name");
 				statement.qualifiers.insert(note, Value::Integer(1));
 			}
-			state
-				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-				.expect("puts");
+			state.put(&statement, made(1)).expect("puts");
 			id
 		};
 		state.begin().expect("begins");
@@ -2334,28 +2908,73 @@ mod tests {
 		let _ = fs::remove_dir_all(directory);
 	}
 
+	/// Which contents files hold is told by one look at each content and each file, however
+	/// many there are of both, with no word of what each version said.
+	#[test]
+	fn the_contents_of_files_are_told_at_once() {
+		let content = |n: u8, version: u8| Hash::of(&[n, version]);
+		let file: TypeName = "std.file".parse().expect("a type name");
+		let field = FieldName::from_static("std.content");
+		let steps = |name: &str, files: u8| {
+			let (_, mut state) = opened(name);
+			let mut next = 0_u16;
+			let mut put = |state: &mut StateFile, entity, field: &FieldName, value| {
+				let mut id = [0; 16];
+				id[..2].copy_from_slice(&next.to_be_bytes());
+				next += 1;
+				let id = StatementId::from_random_bytes(id);
+				let statement = Statement::new(id, entity, field.clone(), value);
+				state.put(&statement, made(1)).expect("puts");
+				id
+			};
+			state.begin().expect("begins");
+			for n in 0..files {
+				let of_type = Value::Text(file.to_string());
+				put(&mut state, entity(n), &fields::TYPE, of_type);
+				let old = put(&mut state, entity(n), &field, Value::content(content(n, 0)));
+				put(&mut state, entity(n), &field, Value::content(content(n, 1)));
+				let scope = Scope::Entity(entity(n));
+				state.supersede(scope, [old], made(2)).expect("supersedes");
+			}
+			// Something else holds one more, as a thumbnail does.
+			put(
+				&mut state,
+				entity(255),
+				&field,
+				Value::content(content(255, 0)),
+			);
+			state.commit().expect("commits");
+			let asked: BTreeSet<Hash> =
+				[content(0, 0), content(0, 1), content(255, 0), content(9, 9)]
+					.into_iter()
+					.collect();
+			let before = state.steps();
+			let held = state.held_in(asked, (&file, &field)).expect("tells");
+			assert_eq!(held, BTreeSet::from([content(0, 0), content(0, 1)]));
+			state.steps() - before
+		};
+		let (few, many) = (steps("contents, few", 20), steps("contents, many", 200));
+		assert!(many < few * 15, "{few} steps, then {many}");
+	}
+
 	#[test]
 	fn commits_are_listed_until_they_are_settled() {
 		let (directory, mut state) = opened("unsettled");
-		let of: FieldName = COMMIT_OF.parse().expect("a field name");
+		let of = COMMIT_OF;
 		let other: FieldName = "std.message".parse().expect("a field name");
 		let put = |state: &mut StateFile, n: u8, field: &FieldName| {
 			let id = StatementId::from_random_bytes([n; 16]);
 			let statement = Statement::new(id, entity(n), field.clone(), Value::Integer(1));
-			state
-				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-				.expect("puts");
+			state.put(&statement, made(1)).expect("puts");
 			id
 		};
-		let listed = |state: &StateFile| state.unsettled().expect("reads").expect("a list");
+		let listed = |state: &StateFile| state.unsettled().expect("reads");
 		state.begin().expect("begins");
 		put(&mut state, 1, &other);
 		let first = put(&mut state, 2, &other);
 		let of_second = StatementId::from_random_bytes([22; 16]);
 		let statement = Statement::new(of_second, entity(2), of.clone(), Value::Integer(1));
-		state
-			.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-			.expect("puts");
+		state.put(&statement, made(1)).expect("puts");
 		put(&mut state, 3, &of);
 		state.commit().expect("commits");
 		assert_eq!(listed(&state), [entity(2), entity(3)]);
@@ -2367,7 +2986,7 @@ mod tests {
 		// its own, or say something else of this one.
 		state.begin().expect("begins");
 		state
-			.assert_again(first, Hash::of(b"another"))
+			.assert_again(first, made(3).change.expect("a change"))
 			.expect("notes");
 		state.commit().expect("commits");
 		assert_eq!(listed(&state), [entity(2), entity(3)]);
@@ -2376,21 +2995,6 @@ mod tests {
 		put(&mut state, 4, &of);
 		state.settle(&[entity(3)]).expect("settles");
 		state.rollback().expect("rolls back");
-		assert_eq!(listed(&state), [entity(2), entity(3)]);
-		// A file without the list gets it, with every commit.
-		state.begin_derived().expect("begins");
-		state.settle(&[entity(2), entity(3)]).expect("settles");
-		state.commit().expect("commits");
-		assert_eq!(listed(&state), []);
-		let connection = state.connection().expect("open");
-		connection
-			.execute_batch("DROP TABLE unsettled")
-			.expect("drops");
-		assert_eq!(state.unsettled().expect("reads"), None);
-		drop(state);
-		let key = TestRng::new("unsettled").key();
-		let path = directory.join("state.sqlite");
-		let state = StateFile::open(&path, &key, TestRng::new("again")).expect("opens again");
 		assert_eq!(listed(&state), [entity(2), entity(3)]);
 		drop(state);
 		let _ = fs::remove_dir_all(directory);
@@ -2405,9 +3009,7 @@ mod tests {
 		for (n, first) in [0xc0_u8, 0x80, 0x40].into_iter().enumerate() {
 			let id = StatementId::from_random_bytes([u8::try_from(n).expect("small"); 16]);
 			let statement = Statement::new(id, entity(first), name.clone(), Value::Integer(1));
-			state
-				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-				.expect("puts");
+			state.put(&statement, made(1)).expect("puts");
 		}
 		// A reference numbers the entity it refers to too.
 		let referring = Statement::new(
@@ -2416,9 +3018,7 @@ mod tests {
 			"org.example.link".parse().expect("a field name"),
 			Value::Reference(entity(0x20)),
 		);
-		state
-			.put(&referring, Origin::new(Timestamp::new(2, 0), None))
-			.expect("puts");
+		state.put(&referring, made(2)).expect("puts");
 		state.commit().expect("commits");
 		let numbered = state
 			.query("SELECT id FROM entities ORDER BY n", [], |row| {
@@ -2457,7 +3057,7 @@ mod tests {
 	fn a_number_left_out_with_a_change_is_forgotten() {
 		let (directory, mut state) = opened("forgotten");
 		let name: FieldName = "org.nibkeep.name".parse().expect("a field name");
-		let at = Origin::new(Timestamp::new(1, 0), None);
+		let at = made(1);
 		state.begin().expect("begins");
 		state
 			.savepoint(Savepoint::Change)
@@ -2501,7 +3101,7 @@ mod tests {
 	fn entities_found_by_name_are_listed_by_id() {
 		let (directory, mut state) = opened("names");
 		let title: FieldName = "org.nibkeep.title".parse().expect("a field name");
-		let value = Hash::of(b"ada");
+		let value = ValueKey([7; 16]);
 		state.begin().expect("begins");
 		// They come in descending order, and show under themselves or another.
 		for (n, (first, shown)) in [(0xc0_u8, 0xc0_u8), (0x80, 0x10), (0x40, 0x40)]
@@ -2515,9 +3115,7 @@ mod tests {
 				title.clone(),
 				Value::Text("Ada".to_owned()),
 			);
-			state
-				.put(&statement, Origin::new(Timestamp::new(1, 0), None))
-				.expect("puts");
+			state.put(&statement, made(1)).expect("puts");
 			let indexed = Indexed {
 				entity: entity(first),
 				shown: entity(shown),
@@ -2558,9 +3156,7 @@ mod tests {
 			.expect("prepares");
 		for entity in [1_i64, 5, 0, 7, 1, 2] {
 			query
-				.query_map(params![entity, "org.example.note"], |row| {
-					row.get::<_, Vec<u8>>(0)
-				})
+				.query_map(params![entity, 1_i64], |row| row.get::<_, Vec<u8>>(0))
 				.expect("reads")
 				.for_each(drop);
 		}
@@ -2640,7 +3236,7 @@ mod tests {
 			tag: vec![0; 16],
 			later: 0,
 		};
-		state.set_mark(&mark).expect("marks");
+		state.set_mark(&mark, []).expect("marks");
 		// As SQLite rolls back on its own after some errors, such as a full disk.
 		state
 			.connection()

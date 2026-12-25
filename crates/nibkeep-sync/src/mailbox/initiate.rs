@@ -2,9 +2,9 @@
 //! guest pass presented, [`present_guest`], and the mailboxes that a recovery code opens,
 //! [`find_mailboxes`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nibkeep_base::{ChangeId, MailboxId, SpaceId};
+use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{KeyId, SigningKey};
 
 use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
@@ -12,7 +12,7 @@ use super::respond::{RECOVERY_HELLO, RECOVERY_JOIN, merged, recovery_join_messag
 use super::{FoundMailbox, GuestPass, MailboxState, Order, RecoveryCopy, Token, Welcome};
 use crate::blob::{BlobMessage, move_blobs};
 use crate::session::{HELLO, Mode, agree_on_spaces, end, hello_message, sync_spaces};
-use crate::side::WithPeer;
+use crate::side::{Side as _, WithPeer};
 use crate::{Holder, Keeps, Peer, SpaceSynced, SyncError, Transport};
 
 /// What a sync with a mailbox did.
@@ -343,12 +343,13 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	}
 
 	/// Syncs `logs` with the mailbox, as the initiator of a sync with blobs apart, then moves
-	/// their blobs: it offers those that the mailbox asked for and that `holder` holds, each a
-	/// kept file if `keeps` says so of its log, sealed hash and size, and reads those that
+	/// their blobs: it offers those that the mailbox asked for, and those that `holder` offers
+	/// by itself ([`Holder::offers`]), of those that it holds, each a kept file if `keeps` says
+	/// so of its log, sealed hash and size, and reads those that
 	/// `holder` keeps and lacks ([`Holder::wanted_blobs`], with [`Peer::Mailbox`]). Of `logs`,
 	/// the relay syncs those that the replica may use. In those in which the mailbox takes
 	/// nothing that the replica sends, as the answer to its hello says, it only takes: it sends
-	/// no item, and as the mailbox asks for no blob there, offers none
+	/// no item, and offers no blob
 	/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
 	/// The connection then ends.
 	///
@@ -405,8 +406,14 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 				holder,
 				peer: Peer::Mailbox(mailbox),
 			};
-			let synced = sync_spaces(transport, &mut side, agreed.clone(), mode)?;
-			let moved = move_blobs(transport, &mut side, agreed, &synced.left, Some(keeps))?;
+			let synced = sync_spaces(transport, &mut side, agreed.clone(), &mode)?;
+			let mut asked: BTreeMap<SpaceId, Vec<Hash>> = synced.left.into_iter().collect();
+			for &log in agreed.iter().filter(|log| mode(**log) == Mode::Mailbox) {
+				let offers = side.offers(log)?;
+				asked.entry(log).or_default().extend(offers);
+			}
+			let asked: Vec<(SpaceId, Vec<Hash>)> = asked.into_iter().collect();
+			let moved = move_blobs(transport, &mut side, agreed, &asked, Some(keeps))?;
 			BlobMessage::Done.send(transport)?;
 			match BlobMessage::receive(transport)? {
 				BlobMessage::Done => Ok(MailboxSynced {

@@ -7,17 +7,20 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
-use nibkeep_base::StatementId;
-use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements};
+use nibkeep_base::{Hash, StatementId};
+use nibkeep_model::storage::{
+	About, AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements,
+};
 use nibkeep_model::{Operation, State, Statement, Value};
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
 
 const NAME: &str = "org.nibkeep.name";
 
-const FIELDS: [&str; 5] = [
+const FIELDS: [&str; 6] = [
 	NAME,
 	"org.example.x",
+	"org.example.photo",
 	"org.nibkeep.merged-into",
 	"org.nibkeep.deleted",
 	"org.nibkeep.type",
@@ -25,11 +28,21 @@ const FIELDS: [&str; 5] = [
 
 const TYPES: [&str; 3] = ["org.example.a", "org.example.b", "org.example.c"];
 
+/// One of a few contents.
+fn content(n: u16) -> Hash {
+	Hash::of(&n.to_be_bytes())
+}
+
 /// A value that suits a field, for merges and deletion to happen.
 fn value_for(field_name: &str, n: u16) -> Value {
 	match field_name {
 		"org.nibkeep.merged-into" => Value::Reference(entity(n)),
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
+		// Two of the three name one content, with its length and without.
+		"org.example.photo" => Value::Blob {
+			hash: content(n / 2),
+			length: (n > 0).then_some(10),
+		},
 		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
 		_ => Value::Integer(i64::from(n)),
 	}
@@ -109,6 +122,35 @@ fn as_if_ordinary(operation: &Operation, secrets: &BTreeSet<StatementId>) -> Ope
 	}
 }
 
+/// Checks that two states find the same by type and by content.
+fn same_finds<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
+where
+	A: Statements<Error = Infallible>,
+	B: Statements<Error = Infallible>,
+{
+	for name in TYPES {
+		let name = name.parse().expect("a type name");
+		prop_assert_eq!(
+			one.storage().typed(&name).infallible(),
+			other.storage().typed(&name).infallible()
+		);
+		for field in FIELDS {
+			let field = field.parse().expect("a field name");
+			prop_assert_eq!(
+				one.storage().said_of_typed(&name, &field).infallible(),
+				other.storage().said_of_typed(&name, &field).infallible()
+			);
+		}
+	}
+	for n in 0..2 {
+		prop_assert_eq!(
+			one.storage().holding(&content(n)).infallible(),
+			other.storage().holding(&content(n)).infallible()
+		);
+	}
+	Ok(())
+}
+
 /// Checks that two states answer every query alike.
 fn same_answers<A, B>(one: &State<A>, other: &State<B>) -> Result<(), TestCaseError>
 where
@@ -134,13 +176,7 @@ where
 			other.storage().in_field(&field).infallible()
 		);
 	}
-	for name in TYPES {
-		let name = name.parse().expect("a type name");
-		prop_assert_eq!(
-			one.storage().typed(&name).infallible(),
-			other.storage().typed(&name).infallible()
-		);
-	}
+	same_finds(one, other)?;
 	prop_assert_eq!(
 		one.storage().described().infallible(),
 		other.storage().described().infallible()
@@ -166,6 +202,10 @@ where
 		prop_assert_eq!(
 			one.referrers(entity).infallible(),
 			other.referrers(entity).infallible()
+		);
+		prop_assert_eq!(
+			one.storage().current_of_entity(entity).infallible(),
+			other.storage().current_of_entity(entity).infallible()
 		);
 		for name in FIELDS {
 			let field = field(name);
@@ -293,17 +333,18 @@ where
 		}
 		ids.sort();
 		let whole = storage.whole(entity).infallible();
-		let held: Vec<StatementId> = whole
-			.iter()
-			.map(|held| held.recorded.statement.id)
-			.collect();
+		let held: Vec<StatementId> = whole.iter().map(|held| held.id).collect();
 		prop_assert_eq!(&held, &ids);
 		for held in whole {
-			let id = held.recorded.statement.id;
+			let id = held.id;
 			prop_assert_eq!(held.superseded, storage.superseded_at(id).infallible());
 			prop_assert_eq!(held.asserted_again, storage.asserted_again(id).infallible());
 			prop_assert_eq!(held.is_secret, storage.is_secret(id).infallible());
-			prop_assert_eq!(Some(held.recorded), storage.get(id).infallible());
+			let recorded = storage.get(id).infallible().expect("a statement");
+			prop_assert_eq!(held.about, About::from(&recorded));
+			if let Some(statement) = held.statement {
+				prop_assert_eq!(statement, recorded.statement);
+			}
 		}
 	}
 	for kept in [Kept::of_current(storage), Kept::of_all(storage)] {

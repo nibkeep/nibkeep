@@ -666,7 +666,7 @@ impl Holder for Shelf {
 		Ok(Vec::new())
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
+	fn parcel(&self, space: SpaceId, _: &Peer, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
 		Ok(self
 			.spaces
 			.get(&space)

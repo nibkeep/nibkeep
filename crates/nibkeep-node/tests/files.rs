@@ -75,7 +75,8 @@ fn a_file_is_added_with_its_name_content_and_origin() {
 		values(&library, added.file, &CONTENT),
 		[Value::content_of(added.content, 19)]
 	);
-	assert_eq!(values(&library, added.file, &SIZE), [Value::Integer(19)]);
+	// The content says its length itself.
+	assert_eq!(values(&library, added.file, &SIZE), []);
 	assert_eq!(values(&library, added.file, &MEDIA_TYPE), []);
 	let origin = added.origin.expect("an origin");
 	assert_eq!(
@@ -485,10 +486,10 @@ fn a_file_in_a_temporary_folder_goes_into_the_store_and_records_no_origin() {
 	}
 	let personal = library.personal_space();
 	// As an AI agent's scratch folder, which is gone once its session ends.
-	let files = nibkeep_testkit::empty_directory(
-		temporary.join("nibkeep-node-tests"),
-		&format!("file in temp, scratch {}", std::process::id()),
-	);
+	let files = temporary
+		.join("nibkeep-node-tests")
+		.join(format!("file in temp, scratch {}", std::process::id()));
+	fs::create_dir_all(&files).expect("makes the scratch folder");
 	let path = write(&files, "cover.jpg", &christmas().jpeg());
 	let added = library
 		.add_file(personal, &path, now(), &mut rng)

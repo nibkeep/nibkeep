@@ -7,7 +7,9 @@ use nibkeep_crypto::{Ed25519Signature, ShortKey};
 use nibkeep_governance::{
 	Grant, InvitationGrant, InvitationRequest, JoinRequest, Offer, RecoveryListing,
 };
-use nibkeep_log::{Change, Parcel, SealedPayload, WrappedBlobKey, WrappedChangeKey, WrappedKey};
+use nibkeep_log::{
+	Change, Parcel, SealedPayload, SealedRecipe, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+};
 
 use crate::{
 	CHALLENGES_AT_ONCE, Challenge, MOST_INTRODUCTIONS, MOST_RANGES, Range, Reason, SyncError,
@@ -54,8 +56,13 @@ pub(crate) enum InviteMessage {
 /// A thing a space holds, as it travels.
 #[derive(Debug)]
 pub(crate) enum Item {
-	/// `[4, space, 0, change, payload, keys]`.
-	Change(Box<Parcel>),
+	/// `[4, space, 0, change, payload, keys, recipe]`. To a mailbox alone, `true` in place of
+	/// the recipe says that the sender does without it: it neither holds the recipe that the
+	/// header names nor lacks it.
+	Change {
+		parcel: Box<Parcel>,
+		does_without: bool,
+	},
 	/// `[4, space, 1, statement, wrapped key]`.
 	RecordKey(StatementId, WrappedKey),
 	/// `[4, space, 2, sealed hash, wrapped blob key]`.
@@ -326,11 +333,19 @@ impl SyncMessage {
 			Self::Item(space, item) => {
 				let mut items = vec![space.to_cbor()];
 				match item {
-					Item::Change(parcel) => items.extend([
+					Item::Change {
+						parcel,
+						does_without,
+					} => items.extend([
 						0_u8.to_cbor(),
 						parcel.change.to_cbor(),
 						parcel.payload.as_ref().map_or(Value::Null, ToCbor::to_cbor),
 						Value::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
+						match &parcel.recipe {
+							Some(recipe) => recipe.to_cbor(),
+							None if *does_without => Value::Bool(true),
+							None => Value::Null,
+						},
 					]),
 					Item::RecordKey(statement, key) => {
 						items.extend([1_u8.to_cbor(), statement.to_cbor(), key.to_cbor()]);
@@ -556,17 +571,28 @@ fn item_of(items: &[Value]) -> Result<Item, SyncError> {
 		return Err(wrong_form(4));
 	};
 	Ok(match (u8::from_cbor(kind).map_err(protocol)?, rest) {
-		(0, [change, payload, Value::Array(keys)]) => Item::Change(Box::new(Parcel {
-			change: Change::from_cbor(change).map_err(protocol)?,
-			payload: match payload {
-				Value::Null => None,
-				payload => Some(SealedPayload::from_cbor(payload).map_err(protocol)?),
-			},
-			keys: keys
-				.iter()
-				.map(|key| WrappedChangeKey::from_cbor(key).map_err(protocol))
-				.collect::<Result<Vec<_>, SyncError>>()?,
-		})),
+		// A change in a backup of an earlier version comes without the last item.
+		(0, [change, payload, Value::Array(keys), recipe @ ..]) if recipe.len() <= 1 => {
+			let parcel = Parcel {
+				change: Change::from_cbor(change).map_err(protocol)?,
+				payload: match payload {
+					Value::Null => None,
+					payload => Some(SealedPayload::from_cbor(payload).map_err(protocol)?),
+				},
+				recipe: match recipe {
+					[] | [Value::Null | Value::Bool(true)] => None,
+					[recipe, ..] => Some(SealedRecipe::from_cbor(recipe).map_err(protocol)?),
+				},
+				keys: keys
+					.iter()
+					.map(|key| WrappedChangeKey::from_cbor(key).map_err(protocol))
+					.collect::<Result<Vec<_>, SyncError>>()?,
+			};
+			Item::Change {
+				parcel: Box::new(parcel),
+				does_without: matches!(recipe, [Value::Bool(true)]),
+			}
+		}
 		(1, [statement, key]) => Item::RecordKey(
 			StatementId::from_cbor(statement).map_err(protocol)?,
 			WrappedKey::from_cbor(key).map_err(protocol)?,
@@ -620,6 +646,62 @@ mod tests {
 			vec![listing; count],
 		)
 		.encode()
+	}
+
+	#[test]
+	fn a_change_travels_with_its_recipe_or_says_why_not_and_one_of_an_earlier_backup_reads() {
+		let mut rng = nibkeep_testkit::TestRng::new("a change with its recipe");
+		let (space, author) = (rng.space_id(), rng.signing_key());
+		let keys = nibkeep_log::SpaceKeys::new(0, rng.key());
+		let mut draft = nibkeep_log::Draft::new(
+			[],
+			nibkeep_time::Timestamp::new(1, 0),
+			nibkeep_log::Payload::default(),
+		);
+		draft.recipe = Some(b"pieces".to_vec());
+		let parcel = Change::create(space, &keys, &author, &draft, &mut rng);
+		assert!(parcel.recipe.is_some());
+		let without = Parcel {
+			recipe: None,
+			..parcel.clone()
+		};
+		let item = |parcel: &Parcel, does_without| {
+			let parcel = Box::new(parcel.clone());
+			SyncMessage::Item(
+				space,
+				Item::Change {
+					parcel,
+					does_without,
+				},
+			)
+			.encode()
+		};
+		let read = |encoded: &[u8]| match SyncMessage::decode(encoded) {
+			Ok(SyncMessage::Item(
+				_,
+				Item::Change {
+					parcel,
+					does_without,
+				},
+			)) => (*parcel, does_without),
+			_ => panic!("a change"),
+		};
+		for (parcel, does_without) in [(&parcel, false), (&without, false), (&without, true)] {
+			let encoded = item(parcel, does_without);
+			assert_eq!(read(&encoded), (parcel.clone(), does_without));
+		}
+		// Before version 4, an item ended with the keys.
+		let encoded = item(&without, false);
+		let Ok(Value::Array(mut items)) = cbor::decode(&encoded) else {
+			panic!("an array");
+		};
+		assert_eq!(items.pop(), Some(Value::Null));
+		let earlier = cbor::encode(&Value::Array(items.clone()));
+		assert_eq!(read(&earlier), (without, false));
+		for wrong in [vec![Value::Null, Value::Null], vec![Value::Bool(false)]] {
+			let items = [items.clone(), wrong].concat();
+			assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
+		}
 	}
 
 	#[test]

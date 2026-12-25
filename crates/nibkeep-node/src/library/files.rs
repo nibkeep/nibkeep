@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,13 +13,13 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Name, Operation, TypeName, Value, fields};
 use nibkeep_std::{
 	ALSO_IN, CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE,
-	IN_FOLDER, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SIZE,
-	SOURCE_NAME, SOURCE_PATH, TAKEN, VIDEO,
+	IN_FOLDER, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SOURCE_NAME,
+	SOURCE_PATH, TAKEN, VIDEO,
 };
 use nibkeep_time::{Day, Edtf};
 
 use super::entities::NewValue;
-use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place};
+use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place, size_of};
 use super::sources::{FileFrom, FoundElsewhere};
 use super::{Library, media};
 use crate::NodeError;
@@ -182,7 +182,7 @@ impl Library {
 		let (content, size) =
 			self.read_content(space, (path, &resolved), kept, wall_millis, rng)?;
 		let existing = self.file_with(space, &content)?;
-		let mut stored = self.space(space)?.stored.holds_ordinary_blob(&content);
+		let mut stored = self.space(space)?.holds_ordinary(&content)?;
 		// The file it turns out to be may have a policy of its own, or be found elsewhere,
 		// so that its policy keeps it in the store after all.
 		if let Some(file) = existing
@@ -433,7 +433,7 @@ impl Library {
 		types.extend(recorded.kind.clone());
 		let mut facts = Facts {
 			types: types.iter().cloned().collect(),
-			fields: [CONTENT, SIZE].into_iter().collect(),
+			fields: [CONTENT].into_iter().collect(),
 			media_type: media_type.clone(),
 			size: Some(metadata.len()),
 			places: vec![(self.info.device, found.path.clone())],
@@ -478,15 +478,13 @@ impl Library {
 				.first()
 				.map(|statement| statement.value.clone()))
 		};
-		let (Some(Value::Blob { hash: content, .. }), Some(Value::Integer(known_size))) =
-			(first(&CONTENT)?, first(&SIZE)?)
-		else {
+		let Some(Value::Blob { hash: content, .. }) = first(&CONTENT)? else {
 			return Ok(None);
 		};
-		if u64::try_from(known_size).ok() != Some(size) {
+		if size_of(state, origin)? != Some(size) {
 			return Ok(None);
 		}
-		let stored = self.space(space)?.stored.holds_ordinary_blob(&content);
+		let stored = self.space(space)?.holds_ordinary(&content)?;
 		Ok(Some(AddedFile {
 			file,
 			known: true,
@@ -640,7 +638,7 @@ impl Library {
 	}
 
 	/// What an origin records of where a file was found: the file, this device, the path,
-	/// the content and size found there, when it was changed and made there, and the source
+	/// the content found there with its size, when it was changed and made there, and the source
 	/// it came from, with its path and name there.
 	fn origin_values(
 		&self,
@@ -653,10 +651,6 @@ impl Library {
 			(FOUND_ON, Value::Reference(self.info.device)),
 			(PATH, Value::Text(found.path.clone())),
 			(CONTENT, Value::content_of(content, size)),
-			(
-				SIZE,
-				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
-			),
 		];
 		values.extend(found.modified.clone().map(|at| (MODIFIED, Value::Date(at))));
 		values.extend(found.created.clone().map(|at| (CREATED, Value::Date(at))));
@@ -925,10 +919,6 @@ fn file_values(
 	if let Some(media_type) = media_type {
 		values.push((MEDIA_TYPE, Value::Text(media_type.to_owned())));
 	}
-	values.push((
-		SIZE,
-		Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
-	));
 	values.extend(said.iter().cloned());
 	values.extend(in_folders(false, folders));
 	values
@@ -1119,7 +1109,7 @@ pub(crate) fn plain(path: PathBuf) -> PathBuf {
 	path
 }
 
-/// A reader that counts the bytes it reads, and remembers why reading failed, so that an
+/// A reader that counts the bytes it reads, again those it reads again, and remembers why reading failed, so that an
 /// error of the file is told from one of the library.
 pub(crate) struct Sniffing<R> {
 	pub(crate) inner: R,
@@ -1134,6 +1124,12 @@ impl<R: Read> Read for Sniffing<R> {
 		})?;
 		self.size += read as u64;
 		Ok(read)
+	}
+}
+
+impl<R: Seek> Seek for Sniffing<R> {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		self.inner.seek(position)
 	}
 }
 

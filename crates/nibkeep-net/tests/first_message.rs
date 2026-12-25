@@ -34,7 +34,7 @@ async fn stall(
 	let address =
 		iroh::EndpointAddr::from_parts(id, addresses.iter().copied().map(iroh::TransportAddr::Ip));
 	let connection = client
-		.connect(address, b"nibkeep/sync/3")
+		.connect(address, b"nibkeep/sync/4")
 		.await
 		.expect("connects");
 	let stream = async {

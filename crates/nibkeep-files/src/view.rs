@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
-use nibkeep_model::storage::{Origin, Recorded, Removal, Scope, Statements};
+use nibkeep_model::storage::{About, Origin, Recorded, Removal, Scope, Statements};
 use nibkeep_model::{FieldName, State, Statement, TypeName};
 use nibkeep_time::Timestamp;
 
@@ -44,15 +44,15 @@ where
 
 	/// Whether one of the changes made a statement that the state holds.
 	fn made(&self, statement: StatementId) -> Result<bool, C::Error> {
-		match self.state.storage().get(statement)? {
-			Some(recorded) => self.made_recorded(&recorded),
+		match self.state.storage().about(statement)? {
+			Some(about) => self.made_at(statement, about.origin),
 			None => Ok(true),
 		}
 	}
 
-	/// Whether one of the changes made a statement that was read from the state.
-	fn made_recorded(&self, recorded: &Recorded<'_>) -> Result<bool, C::Error> {
-		let made_by = recorded_by(self.state, self.changes, recorded)?;
+	/// Whether one of the changes made a statement that the state holds, by its origin.
+	fn made_at(&self, statement: StatementId, origin: Origin) -> Result<bool, C::Error> {
+		let made_by = recorded_by(self.state, self.changes, (statement, origin))?;
 		if made_by.is_empty() {
 			return Ok(true);
 		}
@@ -79,7 +79,7 @@ where
 	fn recorded<'r>(&self, all: Vec<Recorded<'r>>) -> Result<Vec<Recorded<'r>>, C::Error> {
 		let mut made = Vec::with_capacity(all.len());
 		for recorded in all {
-			if self.made_recorded(&recorded)? {
+			if self.made_at(recorded.statement.id, recorded.origin())? {
 				made.push(recorded);
 			}
 		}
@@ -94,7 +94,10 @@ where
 	) -> Result<Vec<Recorded<'r>>, C::Error> {
 		let mut current = Vec::new();
 		for recorded in all {
-			if self.made_recorded(&recorded)? && self.held_superseded_at(&recorded)?.is_none() {
+			let (id, entity) = (recorded.statement.id, recorded.statement.entity);
+			if self.made_at(id, recorded.origin())?
+				&& self.held_superseded_at(id, entity)?.is_none()
+			{
 				current.push(recorded);
 			}
 		}
@@ -102,14 +105,17 @@ where
 	}
 
 	/// When one of the changes first superseded a statement that the state holds, if one did.
-	fn held_superseded_at(&self, recorded: &Recorded<'_>) -> Result<Option<Timestamp>, C::Error> {
-		let (storage, statement) = (self.state.storage(), &recorded.statement);
+	fn held_superseded_at(
+		&self,
+		id: StatementId,
+		entity: EntityId,
+	) -> Result<Option<Timestamp>, C::Error> {
+		let storage = self.state.storage();
 		// The storage knows it at once of the most, which nothing superseded.
-		if storage.superseded_at(statement.id)?.is_none() {
+		if storage.superseded_at(id)?.is_none() {
 			return Ok(None);
 		}
-		let secret = storage.is_secret(statement.id)?;
-		self.earliest_superseded(statement.id, statement.entity, secret)
+		self.earliest_superseded(id, entity, storage.is_secret(id)?)
 	}
 
 	/// When one of the changes first superseded a statement, by what the state notes of what
@@ -126,11 +132,11 @@ where
 			earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
 		};
 		for later in storage.replaced_by(id)? {
-			if let Some(recorded) = storage.get(later)?
-				&& recorded.statement.entity == entity
-				&& self.made_recorded(&recorded)?
+			if let Some(about) = storage.about(later)?
+				&& about.entity == entity
+				&& self.made_at(later, about.origin)?
 			{
-				superseded(recorded.origin().shown());
+				superseded(about.origin.shown());
 			}
 		}
 		for removal in storage.removals(id)? {
@@ -161,10 +167,23 @@ where
 	type Error = C::Error;
 
 	fn get(&self, id: StatementId) -> Result<Option<Recorded<'_>>, C::Error> {
-		let Some(recorded) = self.state.storage().get(id)? else {
+		// First whether it counts, as what a replaced one says may take longer to read.
+		if self.made(id)? {
+			Ok(self.state.storage().get(id)?)
+		} else {
+			Ok(None)
+		}
+	}
+
+	fn contains(&self, id: StatementId) -> Result<bool, C::Error> {
+		Ok(self.state.storage().contains(id)? && self.made(id)?)
+	}
+
+	fn about(&self, id: StatementId) -> Result<Option<About>, C::Error> {
+		let Some(about) = self.state.storage().about(id)? else {
 			return Ok(None);
 		};
-		Ok(self.made(id)?.then_some(recorded))
+		Ok(self.made_at(id, about.origin)?.then_some(about))
 	}
 
 	fn all(&self) -> Result<Vec<Recorded<'_>>, C::Error> {
@@ -183,8 +202,8 @@ where
 
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, C::Error> {
 		let storage = self.state.storage();
-		match storage.get(id)? {
-			Some(recorded) => self.held_superseded_at(&recorded),
+		match storage.about(id)? {
+			Some(about) => self.held_superseded_at(id, about.entity),
 			// It has not arrived, so nothing of it counts.
 			None => Ok(storage.superseded_at(id)?),
 		}
@@ -231,11 +250,13 @@ where
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, C::Error> {
 		let storage = self.state.storage();
-		let mut held = Vec::new();
+		let mut current = Vec::new();
 		for id in storage.of_field(entity, field)? {
-			held.extend(storage.get(id)?);
+			if self.made(id)? && self.held_superseded_at(id, entity)?.is_none() {
+				current.extend(storage.get(id)?);
+			}
 		}
-		self.current_of_recorded(held)
+		Ok(current)
 	}
 
 	fn current_referring_to(
@@ -266,8 +287,28 @@ where
 		self.current_of_recorded(self.state.storage().in_field(field)?)
 	}
 
+	fn references_in(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.recorded(self.state.storage().references_in(field)?)
+	}
+
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, C::Error> {
+		self.recorded(self.state.storage().holding(content)?)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, C::Error> {
 		self.recorded(self.state.storage().typed(name)?)
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, C::Error> {
+		let typed = self.typed(name)?;
+		let entities: BTreeSet<EntityId> = typed.iter().map(|of| of.statement.entity).collect();
+		let mut said = self.state.storage().said_of_typed(name, field)?;
+		said.retain(|recorded| entities.contains(&recorded.statement.entity));
+		self.recorded(said)
 	}
 
 	fn entities(&self) -> Result<Vec<EntityId>, C::Error> {
@@ -290,7 +331,7 @@ where
 		&mut self,
 		_: Scope,
 		_: impl IntoIterator<Item = StatementId>,
-		_: Timestamp,
+		_: Origin,
 	) -> Result<(), C::Error> {
 		Ok(())
 	}

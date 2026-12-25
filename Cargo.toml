@@ -46,6 +46,7 @@ nibkeep-testkit = { path = "crates/nibkeep-testkit" }
 nibkeep-thumbnails = { path = "crates/nibkeep-thumbnails", version = "0.4.0" }
 nibkeep-time = { path = "crates/nibkeep-time", version = "0.4.0" }
 nibkeep-tls = { path = "crates/nibkeep-tls", version = "0.4.0" }
+nibkeep-versions = { path = "crates/nibkeep-versions", version = "0.4.0" }
 
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 # Whether a terminal takes colors, by NO_COLOR and TERM, and Windows' console made to take
@@ -123,6 +124,9 @@ netdev = { version = "0.46.3", default-features = false, features = ["gateway"] 
 negentropy = { version = "0.5.2", default-features = false }
 libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 nom-exif = "3.8"
+# The lock on a log file's connection, which the state file beside it reads through too, and
+# which a thread that holds it may take again (technical design: the state file).
+parking_lot = "0.12.5"
 rand_core = "0.10"
 rpassword = "7.5"
 rusqlite = { version = "0.41", features = ["bundled"] }

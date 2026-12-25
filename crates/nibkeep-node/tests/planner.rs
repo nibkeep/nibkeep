@@ -9,9 +9,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::common::devices::{Devices, blob_files, bytes, damage_blobs};
-use crate::common::replica_folder;
+use crate::common::{replica_folder, today};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-use nibkeep_node::{DeviceRole, NodeError, Thumbnail, Thumbnailer};
+use nibkeep_node::{DeviceRole, Edit, NodeError, Thumbnail, Thumbnailer};
 use nibkeep_testkit::media::Photo;
 
 /// What nib makes thumbnails with.
@@ -234,6 +234,28 @@ fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 		.checkout(space, file, &folder, at, &mut devices.rng)
 		.expect("checks out");
 	assert_eq!(fs::read(checked_out.path).expect("reads"), bytes(6, 80_000));
+}
+
+#[test]
+fn an_everyday_device_asks_for_no_content_of_a_deleted_file() {
+	let mut devices = Devices::new("planner, deleted", true);
+	let phone = devices.pair("phone", Some(0));
+	let (file, content) = devices.add(0, "old plan.pdf", &bytes(8, 9_000));
+	let space = devices.personal();
+	let at = devices.tick();
+	devices.libraries[0]
+		.edit_entity(
+			space,
+			file,
+			vec![Edit::Delete],
+			&today(),
+			at,
+			&mut devices.rng,
+		)
+		.expect("deletes");
+	devices.sync(phone, 0);
+	assert!(!devices.holds(phone, &content));
+	assert!(devices.holds(0, &content));
 }
 
 #[test]

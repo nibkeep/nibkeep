@@ -646,3 +646,68 @@ fn write_restore_seeds() {
 	parcel.extend(nibkeep_fuzz::write_parcel(&restore));
 	fs::write(directory.join("restore-parcel"), parcel).expect("writes the seed");
 }
+
+/// Writes the seeds of a change that names a recipe: alone and with its parts for the log
+/// target, and as an item of the sync target with the recipe, without it, and with word that
+/// the sender does without it: `cargo test write_recipe_seeds -- --ignored`.
+#[test]
+#[ignore = "writes seeds once"]
+fn write_recipe_seeds() {
+	use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
+	use nibkeep_base::{EntityId, StatementId};
+	use nibkeep_log::Log;
+	use nibkeep_model::{Operation, Statement, Value};
+	use nibkeep_testkit::TestRng;
+	use nibkeep_time::Clock;
+
+	let mut rng = TestRng::new("recipe seeds");
+	let keys = nibkeep_fuzz::space_keys();
+	let space = rng.space_id();
+	let author = rng.signing_key();
+	let title = Operation::assert(Statement::new(
+		StatementId::random(&mut rng),
+		EntityId::from_bytes([3; 16]),
+		"local.title".parse().expect("a field name"),
+		Value::Text("Leviathan Wakes".to_owned()),
+	));
+	let parcel = Log::new(space, Clock::new(3_600_000))
+		.commit_with_recipe(
+			&author,
+			&keys,
+			(vec![title], Some(b"a recipe".to_vec())),
+			LOG_SEEDS_WALL,
+			&mut rng,
+		)
+		.expect("commits");
+	let recipe = parcel.recipe.as_ref().expect("keeps the recipe").to_cbor();
+	let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
+	let write = |name: &str, choice: u8, bytes: Vec<u8>| {
+		let mut seed = vec![choice];
+		seed.extend(bytes);
+		fs::write(seeds.join(name), seed).expect("writes the seed");
+	};
+	write("log/recipe", 0, cbor::to_vec(&parcel.change));
+	write("log/recipe-parcel", 4, nibkeep_fuzz::write_parcel(&parcel));
+	let payload = parcel.payload.as_ref().expect("a payload").to_cbor();
+	let wrapped = Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect());
+	for (name, recipe) in [
+		("sync/sync-change-recipe", recipe),
+		("sync/sync-change-without-recipe", Cbor::Null),
+		("sync/sync-change-does-without", Cbor::Bool(true)),
+	] {
+		let message = cbor::encode(&Cbor::Array(vec![
+			Cbor::Integer(4_u8.into()),
+			space.to_cbor(),
+			Cbor::Integer(0_u8.into()),
+			parcel.change.to_cbor(),
+			payload.clone(),
+			wrapped.clone(),
+			recipe,
+		]));
+		assert!(
+			nibkeep_sync::fuzzing::sync_message(&message).is_some(),
+			"{name} reads"
+		);
+		write(name, 1, message);
+	}
+}

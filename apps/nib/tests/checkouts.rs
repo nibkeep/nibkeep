@@ -55,13 +55,23 @@ fn short_ids_hidden(output: &str) -> String {
 
 /// The values of a field, from the JSON of `nib show` or `nib history`.
 fn values_of(shown: &serde_json::Value, field: &str) -> Vec<serde_json::Value> {
+	of_values(shown, field, "value")
+}
+
+/// How many bytes each content that an entity shows has.
+fn lengths_of(shown: &serde_json::Value) -> Vec<serde_json::Value> {
+	of_values(shown, "std.content", "length")
+}
+
+/// What an entity as JSON says of each value of a field under a key.
+fn of_values(shown: &serde_json::Value, field: &str, key: &str) -> Vec<serde_json::Value> {
 	shown["fields"]
 		.as_array()
 		.expect("fields")
 		.iter()
 		.filter(|shown| shown["name"] == field)
 		.flat_map(|shown| shown["values"].as_array().cloned().unwrap_or_default())
-		.map(|value| value["value"].clone())
+		.map(|value| value[key].clone())
 		.collect()
 }
 
@@ -229,7 +239,7 @@ fn an_edited_copy_checks_in_as_a_new_version() {
 	);
 	assert!(!copy.exists());
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [27]);
+	assert_eq!(lengths_of(&shown), [27]);
 	let history = test.json(&["history", "notes.txt", "std.content"]);
 	assert_eq!(values_of(&history, "std.content").len(), 2, "{history}");
 
@@ -296,7 +306,7 @@ fn an_edit_of_an_older_version_is_refused_unless_forced() {
 	.expect("checks in");
 	assert!(!second.join("notes.txt").exists());
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [6]);
+	assert_eq!(lengths_of(&shown), [6]);
 	let history = test.json(&["history", "notes.txt", "std.content"]);
 	assert_eq!(values_of(&history, "std.content").len(), 3, "{history}");
 }
@@ -435,7 +445,7 @@ fn purging_a_files_content_destroys_it_and_deletes_its_unchanged_checkouts() {
 	test.nib(&["file", "checkin", text(&second.join("notes.txt"))])
 		.expect("checks in");
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [6]);
+	assert_eq!(lengths_of(&shown), [6]);
 }
 
 #[test]

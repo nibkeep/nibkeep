@@ -632,9 +632,9 @@ impl Statements for Opaque {
 		&mut self,
 		scope: nibkeep_model::storage::Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: nibkeep_time::Timestamp,
+		by: nibkeep_model::storage::Origin,
 	) -> Result<(), Self::Error> {
-		self.0.supersede(scope, ids, at)
+		self.0.supersede(scope, ids, by)
 	}
 
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {

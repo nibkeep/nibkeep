@@ -335,6 +335,12 @@ CREATE TABLE IF NOT EXISTS ordered (
 	change BLOB NOT NULL,
 	PRIMARY KEY (mailbox, log, change)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS offers (
+	mailbox BLOB NOT NULL,
+	log BLOB NOT NULL,
+	sealed BLOB NOT NULL,
+	PRIMARY KEY (mailbox, log, sealed)
+) WITHOUT ROWID;
 ";
 
 /// The columns `archive` and `away` of a row of `marks`, as SQLite holds them.
@@ -1126,7 +1132,7 @@ impl Records {
 	}
 
 	/// Forgets the mailboxes that the replica no longer uses, but those in `used`, with the
-	/// purges that it ordered them.
+	/// purges that it ordered them and the blobs that it was to offer them.
 	///
 	/// # Errors
 	///
@@ -1137,7 +1143,7 @@ impl Records {
 				continue;
 			}
 			let connection = self.database.connection();
-			for table in ["mailboxes", "ordered"] {
+			for table in ["mailboxes", "ordered", "offers"] {
 				connection
 					.execute(
 						&format!("DELETE FROM {table} WHERE mailbox = ?1"),
@@ -1213,6 +1219,110 @@ impl Records {
 			)
 			.map(drop)
 			.map_err(database)
+	}
+
+	/// Records that the replica is to offer a mailbox these sealed blobs of `log`, and a row for
+	/// the mailbox if it has none yet, which theirs go with.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn record_offers(
+		&self,
+		mailbox: MailboxId,
+		log: SpaceId,
+		blobs: &BTreeSet<Hash>,
+		at: u64,
+	) -> Result<(), NodeError> {
+		let transaction = rusqlite::Transaction::new_unchecked(
+			self.database.connection(),
+			rusqlite::TransactionBehavior::Immediate,
+		)
+		.map_err(database)?;
+		transaction
+			.execute(
+				"INSERT INTO mailboxes (mailbox, synced) VALUES (?1, ?2)
+				 ON CONFLICT (mailbox) DO NOTHING",
+				params![mailbox.as_bytes().as_slice(), millis(at)],
+			)
+			.map_err(database)?;
+		{
+			let mut insert = transaction
+				.prepare_cached(
+					"INSERT INTO offers (mailbox, log, sealed) VALUES (?1, ?2, ?3)
+					 ON CONFLICT DO NOTHING",
+				)
+				.map_err(database)?;
+			for sealed in blobs {
+				insert
+					.execute(params![
+						mailbox.as_bytes().as_slice(),
+						log.as_bytes().as_slice(),
+						sealed.to_multihash()
+					])
+					.map_err(database)?;
+			}
+		}
+		transaction.commit().map_err(database)
+	}
+
+	/// The sealed blobs of `log` that the replica is still to offer a mailbox.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be read.
+	pub(crate) fn offers(&self, mailbox: MailboxId, log: SpaceId) -> Result<Vec<Hash>, NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare_cached("SELECT sealed FROM offers WHERE mailbox = ?1 AND log = ?2")
+			.map_err(database)?;
+		let rows = statement
+			.query_map(
+				params![mailbox.as_bytes().as_slice(), log.as_bytes().as_slice()],
+				|row| row.get::<_, Vec<u8>>(0),
+			)
+			.map_err(database)?;
+		let mut offers = Vec::new();
+		for sealed in rows {
+			offers.extend(Hash::from_multihash(&sealed.map_err(database)?).ok());
+		}
+		Ok(offers)
+	}
+
+	/// Forgets sealed blobs of `log` that the replica was to offer a mailbox, once that holds
+	/// them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub(crate) fn forget_offers(
+		&self,
+		mailbox: MailboxId,
+		log: SpaceId,
+		blobs: &[Hash],
+	) -> Result<(), NodeError> {
+		let transaction = rusqlite::Transaction::new_unchecked(
+			self.database.connection(),
+			rusqlite::TransactionBehavior::Immediate,
+		)
+		.map_err(database)?;
+		{
+			let mut delete = transaction
+				.prepare_cached(
+					"DELETE FROM offers WHERE mailbox = ?1 AND log = ?2 AND sealed = ?3",
+				)
+				.map_err(database)?;
+			for sealed in blobs {
+				delete
+					.execute(params![
+						mailbox.as_bytes().as_slice(),
+						log.as_bytes().as_slice(),
+						sealed.to_multihash()
+					])
+					.map_err(database)?;
+			}
+		}
+		transaction.commit().map_err(database)
 	}
 
 	/// SQLite's count of what other connections committed, which moves when a program asks.

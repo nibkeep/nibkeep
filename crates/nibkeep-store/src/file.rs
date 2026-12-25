@@ -3,22 +3,25 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload, Status,
-	Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload,
+	SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_time::Timestamp;
+use parking_lot::ReentrantMutexGuard;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
+use crate::changes::LogRows;
 use crate::damage::{self, Damage};
-use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED};
+use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED, RowChange};
 use crate::{Mark, StoreError, lines};
 
 /// The application ID that marks a log file: `NIBK`.
@@ -41,8 +44,8 @@ pub(crate) const VERSION_1: i64 = 1;
 /// The replicas' accounts of what they hold are indexed by the hash of each page, by which a
 /// sync asks for it.
 ///
-/// The recipes and packs, and the purges that wait for another source of what they leave, are
-/// written by nothing yet.
+/// The packs, and the purges that wait for another source of what they leave, are written by
+/// nothing yet.
 const TABLES: &str = "
 	CREATE TABLE changes (
 		n INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -192,6 +195,11 @@ const TABLES: &str = "
 		wait INTEGER NOT NULL
 	);
 ";
+
+/// Numbers the rows of `later` from a random number on, below 2^40, so that a state file from
+/// before the log file was written anew, as by a repair, is told not to go with it.
+const LATER_FROM: &str = "INSERT INTO sqlite_sequence (name, seq)
+	VALUES ('later', abs(random() % 1099511627776));";
 
 /// A check of a plain copy on this device, an original kept where it was found or the copy of
 /// a checkout, read in full against the content it should hold ([technical design: checking
@@ -343,7 +351,7 @@ fn kept_part(part: &Kept) -> Vec<u8> {
 			parcel.change.to_cbor(),
 			parcel.payload.as_ref().map_or(Cbor::Null, ToCbor::to_cbor),
 			Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
-			Cbor::Null,
+			parcel.recipe.as_ref().map_or(Cbor::Null, ToCbor::to_cbor),
 		]),
 		Kept::RecordKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
 		Kept::BlobKeys(_, keys) => Cbor::Array(keys.iter().map(ToCbor::to_cbor).collect()),
@@ -360,7 +368,7 @@ fn read_kept(kind: i64, id: &[u8], part: &[u8]) -> Result<Kept, StoreError> {
 			let Cbor::Array(items) = &value else {
 				return Err(damaged());
 			};
-			let [change, payload, keys, Cbor::Null] = items.as_slice() else {
+			let [change, payload, keys, recipe] = items.as_slice() else {
 				return Err(damaged());
 			};
 			let change = Change::from_cbor(change).map_err(|_| damaged())?;
@@ -371,10 +379,15 @@ fn read_kept(kind: i64, id: &[u8], part: &[u8]) -> Result<Kept, StoreError> {
 				Cbor::Null => None,
 				payload => Some(SealedPayload::from_cbor(payload).map_err(|_| damaged())?),
 			};
+			let recipe = match recipe {
+				Cbor::Null => None,
+				recipe => Some(SealedRecipe::from_cbor(recipe).map_err(|_| damaged())?),
+			};
 			let keys = Vec::<WrappedChangeKey>::from_cbor(keys).map_err(|_| damaged())?;
 			Kept::Change(Box::new(Parcel {
 				change,
 				payload,
+				recipe,
 				keys,
 			}))
 		}
@@ -415,16 +428,8 @@ impl Writes {
 /// so that what one call to the log changes is saved whole. Every change read from it is
 /// checked against its stored ID and the tag this replica stored it with.
 pub struct LogFile {
-	connection: Connection,
-	/// Where it is, beside which what a program found damaged in it is marked.
-	path: PathBuf,
-	/// The space, which each change names and no row does.
-	space: SpaceId,
-	/// The key that tags the changes this replica stores, so that it knows on reading them
-	/// that it wrote them, and need not check their signatures again.
-	tags: Key,
-	/// How many changes were read, and checked, since the file was opened.
-	read: Cell<usize>,
+	/// Its rows, which the state file beside it reads too.
+	rows: Arc<LogRows>,
 	/// Whether the transaction that has begun wrote anything.
 	wrote: Cell<bool>,
 	/// The number of the first change that the transaction that has begun accepted: what
@@ -457,46 +462,54 @@ impl LogFile {
 		connection
 			.pragma_update(None, "secure_delete", true)
 			.map_err(database)?;
+		let tags = storage.derive(TAG_CONTEXT);
 		Ok(Self {
-			connection,
-			path: path.to_owned(),
-			space,
-			tags: storage.derive(TAG_CONTEXT),
-			read: Cell::new(0),
+			rows: Arc::new(LogRows::new(connection, path, space, tags)),
 			wrote: Cell::new(false),
 			first_new: Cell::new(None),
 		})
 	}
 
+	/// Takes the space keys that a call gave, by which the state file reads the contents of
+	/// replaced statements.
+	pub(crate) fn learn(&self, keys: &SpaceKeys) {
+		self.rows.learn(keys);
+	}
+
+	/// Forgets what was kept of the changes that were read, which another program may have
+	/// purged since.
+	pub(crate) fn forget_read(&self) {
+		self.rows.forget();
+	}
+
+	/// Its rows, for the state file beside it.
+	pub(crate) fn rows(&self) -> Arc<LogRows> {
+		Arc::clone(&self.rows)
+	}
+
+	/// The connection to the file.
+	fn connection(&self) -> ReentrantMutexGuard<'_, Connection> {
+		self.rows.connection()
+	}
+
 	/// Where the file is.
 	pub(crate) fn path(&self) -> &Path {
-		&self.path
+		self.rows.path()
 	}
 
-	/// Turns a database error into a store error, as [`database`] does, and notes damage
-	/// that it tells of, for a repair ([`crate::damage`]).
+	/// The store error for a database error, as [`LogRows::failed`] says.
 	fn failed(&self, error: rusqlite::Error) -> StoreError {
-		let error = database(error);
-		if error.is_log_damage() {
-			damage::note(&self.path, Damage::Log);
-		}
-		error
+		self.rows.failed(error)
 	}
 
-	/// The error for damage that a read found in the file, noted for a repair.
+	/// The error for damage that a read found, as [`LogRows::damaged`] says.
 	fn damaged(&self, what: impl Into<String>) -> StoreError {
-		damage::note(&self.path, Damage::Log);
-		StoreError::Damaged(what.into())
+		self.rows.damaged(what)
 	}
 
-	/// What a read gave, with damage that it found noted for a repair.
+	/// What a read gave, as [`LogRows::noted`] says.
 	fn noted<T>(&self, read: Result<T, StoreError>) -> Result<T, StoreError> {
-		if let Err(error) = &read
-			&& error.is_log_damage()
-		{
-			damage::note(&self.path, Damage::Log);
-		}
-		read
+		self.rows.noted(read)
 	}
 
 	/// Begins a transaction, which holds the database's write lock until it ends, waiting
@@ -507,7 +520,7 @@ impl LogFile {
 		}
 		self.wrote.set(false);
 		self.first_new.set(None);
-		self.connection
+		self.connection()
 			.execute_batch("BEGIN IMMEDIATE")
 			.map_err(|error| self.failed(error))
 	}
@@ -515,11 +528,12 @@ impl LogFile {
 	/// Begins a transaction as [`LogFile::begin`] does, unless another program holds the
 	/// write lock: whether it began.
 	pub(crate) fn begin_now(&mut self) -> Result<bool, StoreError> {
-		self.connection
+		self.connection()
 			.busy_timeout(Duration::ZERO)
 			.map_err(|error| self.failed(error))?;
 		let began = self.begin();
-		if let Err(error) = self.connection.busy_timeout(BUSY_TIMEOUT) {
+		let waits = self.connection().busy_timeout(BUSY_TIMEOUT);
+		if let Err(error) = waits {
 			if began.is_ok() {
 				let _ = self.rollback();
 			}
@@ -535,7 +549,7 @@ impl LogFile {
 	/// A number that changes whenever another connection, of this program or another, commits
 	/// a change to the file, as [`data_version`] reads it.
 	pub(crate) fn data_version(&self) -> Result<i64, StoreError> {
-		data_version(&self.connection).map_err(|error| self.failed(error))
+		data_version(&self.connection()).map_err(|error| self.failed(error))
 	}
 
 	/// Whether the transaction that has begun wrote anything.
@@ -545,19 +559,20 @@ impl LogFile {
 
 	/// Whether a transaction has begun and not ended.
 	pub(crate) fn in_transaction(&self) -> bool {
-		!self.connection.is_autocommit()
+		!self.connection().is_autocommit()
 	}
 
 	/// Commits the transaction.
 	pub(crate) fn commit(&mut self) -> Result<(), StoreError> {
-		self.connection
+		self.connection()
 			.execute_batch("COMMIT")
 			.map_err(|error| self.failed(error))
 	}
 
 	/// Leaves out what was written since the transaction began, and ends it.
 	pub(crate) fn rollback(&mut self) -> Result<(), StoreError> {
-		self.connection
+		self.rows.forget();
+		self.connection()
 			.execute_batch("ROLLBACK")
 			.map_err(|error| self.failed(error))
 	}
@@ -566,21 +581,22 @@ impl LogFile {
 	/// change that is refused can be left out alone.
 	pub(crate) fn savepoint(&mut self) -> Result<(), StoreError> {
 		self.wrote.set(false);
-		self.connection
+		self.connection()
 			.execute_batch("SAVEPOINT change")
 			.map_err(|error| self.failed(error))
 	}
 
 	/// Keeps what was written since the savepoint, in the transaction.
 	pub(crate) fn release(&mut self) -> Result<(), StoreError> {
-		self.connection
+		self.connection()
 			.execute_batch("RELEASE change")
 			.map_err(|error| self.failed(error))
 	}
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self) -> Result<(), StoreError> {
-		self.connection
+		self.rows.forget();
+		self.connection()
 			.execute_batch("ROLLBACK TO change; RELEASE change")
 			.map_err(|error| self.failed(error))
 	}
@@ -591,7 +607,7 @@ impl LogFile {
 			return Err(StoreError::Transaction);
 		}
 		self.wrote.set(true);
-		self.connection
+		self.connection()
 			.prepare_cached(sql)
 			.and_then(|mut statement| statement.execute(parameters))
 			.map_err(|error| self.failed(error))
@@ -602,73 +618,24 @@ impl LogFile {
 	/// caught up.
 	#[must_use]
 	pub fn changes_read(&self) -> usize {
-		self.read.get()
-	}
-
-	/// Puts a change together from its row, checked against its tag and its ID, with its sealed
-	/// payload if the replica has it.
-	fn change_in(&self, row: &ChangeRow) -> Result<(Change, Option<SealedPayload>), StoreError> {
-		self.read.set(self.read.get() + 1);
-		self.noted(
-			row.change(&self.connection, self.space)
-				.and_then(|(change, payload)| {
-					check_change(&self.tags, &cbor::to_vec(&change), &row.tag)?;
-					if change.id().hash().digest() != row.id {
-						return Err(StoreError::Damaged(
-							"a stored change does not have its ID".to_owned(),
-						));
-					}
-					Ok((change, payload))
-				}),
-		)
+		self.rows.changes_read()
 	}
 
 	/// The row of an accepted change.
 	fn row_of(&self, id: ChangeId) -> Result<Option<ChangeRow>, StoreError> {
-		rows::find(&self.connection, id).map_err(|error| self.failed(error))
+		rows::find(&self.connection(), id).map_err(|error| self.failed(error))
 	}
 
 	/// The number of an accepted change.
-	fn number_of(&self, id: ChangeId) -> Result<Option<i64>, StoreError> {
-		rows::number_of(&self.connection, id).map_err(|error| self.failed(error))
-	}
-
-	/// The wrapped keys of an accepted change: the one in its row, or else those stored beside
-	/// it.
-	fn keys_in(&self, id: ChangeId, row: &ChangeRow) -> Result<Vec<WrappedChangeKey>, StoreError> {
-		match self.noted(row.key(id))? {
-			Some(key) => Ok(vec![key]),
-			None => self.keys_of(&id.hash().to_multihash()),
-		}
-	}
-
-	/// The wrapped keys stored beside a change, known by the bytes of its ID: those of a change
-	/// that waits, and of an accepted one whose row does not hold its one key.
-	fn keys_of(&self, change: &[u8]) -> Result<Vec<WrappedChangeKey>, StoreError> {
-		let mut query = self
-			.connection
-			.prepare_cached("SELECT wrapped_key FROM change_keys WHERE change = ?1")
-			.map_err(|error| self.failed(error))?;
-		let rows = query
-			.query_map([change], |row| row.get::<_, Vec<u8>>(0))
-			.map_err(|error| self.failed(error))?;
-		let mut keys = Vec::new();
-		for row in rows {
-			let encoded = row.map_err(|error| self.failed(error))?;
-			keys.push(
-				self.noted(cbor::from_slice(&encoded).map_err(|error| {
-					StoreError::Damaged(format!("a stored change key: {error}"))
-				}))?,
-			);
-		}
-		Ok(keys)
+	pub(crate) fn number_of(&self, id: ChangeId) -> Result<Option<i64>, StoreError> {
+		self.rows.number_of(id)
 	}
 
 	/// The changes waiting for their parents, with their sealed payloads and wrapped keys.
 	pub(crate) fn waiting(&self) -> Result<Vec<Parcel>, StoreError> {
-		let mut query = self
-			.connection
-			.prepare("SELECT id, change, tag, payload FROM waiting")
+		let connection = self.connection();
+		let mut query = connection
+			.prepare("SELECT id, change, tag, payload, recipe FROM waiting")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| {
@@ -677,17 +644,19 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(1)?,
 					row.get::<_, Vec<u8>>(2)?,
 					row.get::<_, Option<Vec<u8>>>(3)?,
+					row.get::<_, Option<Vec<u8>>>(4)?,
 				))
 			})
 			.map_err(|error| self.failed(error))?;
 		let mut waiting = Vec::new();
 		for row in rows {
-			let (id, encoded, tag, payload) = row.map_err(|error| self.failed(error))?;
-			self.read.set(self.read.get() + 1);
+			let (id, encoded, tag, payload, recipe) = row.map_err(|error| self.failed(error))?;
+			self.rows.count_read();
 			waiting.push(Parcel {
-				change: self.noted(decode_waiting(&self.tags, &id, &encoded, &tag))?,
+				change: self.noted(decode_waiting(&self.rows.tags, &id, &encoded, &tag))?,
 				payload: self.noted(payload_from(payload))?,
-				keys: self.keys_of(&id)?,
+				recipe: self.noted(recipe_from(recipe))?,
+				keys: self.rows.keys_of(&id)?,
 			});
 		}
 		Ok(waiting)
@@ -698,8 +667,8 @@ impl LogFile {
 	/// their numbers.
 	fn since(&self, mark: Option<&Mark>, status: Status) -> Result<Vec<ChangeId>, StoreError> {
 		let (change, later) = mark.map_or((0, 0), |mark| (mark.change, mark.later));
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached(
 				"SELECT n, id FROM changes WHERE n > ?1 AND status = ?3
 				UNION SELECT c.n, c.id FROM later l JOIN changes c ON c.n = l.n
@@ -734,11 +703,29 @@ impl LogFile {
 		self.since(mark, Status::Ignored)
 	}
 
+	/// The changes that came not to count, for now, after `mark`, as [`LogFile::since`] finds
+	/// them.
+	pub(crate) fn set_aside_since(&self, mark: Option<&Mark>) -> Result<Vec<ChangeId>, StoreError> {
+		self.since(mark, Status::SetAside)
+	}
+
+	/// The numbers of the changes accepted after the one with the number `mark` whose
+	/// operations no state holds, as they are not applied.
+	pub(crate) fn unapplied_after(&self, mark: i64) -> Result<Vec<i64>, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT n FROM changes WHERE n > ?1 AND status <> 1")
+			.and_then(|mut query| {
+				let rows = query.query_map([mark], |row| row.get(0))?;
+				rows.collect()
+			})
+			.map_err(|error| self.failed(error))
+	}
+
 	/// The last number that the file gave to a row of a table that never gives one again, or
 	/// 0, also after the row is gone.
 	fn last_number(&self, table: &str) -> Result<i64, StoreError> {
 		let last: Option<i64> = self
-			.connection
+			.connection()
 			.prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = ?1")
 			.and_then(|mut query| query.query_row([table], |row| row.get(0)).optional())
 			.map_err(|error| self.failed(error))?;
@@ -749,10 +736,11 @@ impl LogFile {
 	/// that changed in it since: the change with the mark's number has its tag; the file gave a
 	/// row of `later` the mark's number; and the next such row is still there, if one was given
 	/// a number. A power cut may take the last commits of a state file, but none of the log
-	/// file's, which may have let go of rows that the state file then lacks again.
+	/// file's, which may have let go of rows that the state file then lacks again. A file
+	/// written anew gives its changes the tags they had, but numbers `later` from another start.
 	pub(crate) fn goes_with(&self, mark: &Mark) -> Result<bool, StoreError> {
 		let tag: Option<Vec<u8>> = self
-			.connection
+			.connection()
 			.prepare_cached("SELECT tag FROM changes WHERE n = ?1")
 			.and_then(|mut query| query.query_row([mark.change], |row| row.get(0)).optional())
 			.map_err(|error| self.failed(error))?;
@@ -769,7 +757,7 @@ impl LogFile {
 	/// head, as a change is later than those it builds on.
 	pub(crate) fn latest(&self) -> Result<Option<Timestamp>, StoreError> {
 		let latest: Option<(i64, u32)> = self
-			.connection
+			.connection()
 			.query_row(
 				"SELECT c.millis, c.counter FROM heads h JOIN changes c ON c.n = h.n
 					ORDER BY c.millis DESC, c.counter DESC LIMIT 1",
@@ -784,7 +772,7 @@ impl LogFile {
 	/// How far the file goes, if it holds an accepted change.
 	pub(crate) fn last(&self) -> Result<Option<Mark>, StoreError> {
 		let last: Option<(i64, Vec<u8>)> = self
-			.connection
+			.connection()
 			.prepare_cached("SELECT n, tag FROM changes ORDER BY n DESC LIMIT 1")
 			.and_then(|mut query| {
 				query
@@ -816,8 +804,8 @@ impl LogFile {
 
 	/// The wrapped keys.
 	pub(crate) fn wrapped_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare("SELECT statement, wrapped_key FROM wrapped_keys")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -837,8 +825,8 @@ impl LogFile {
 
 	/// The wrapped blob keys, by sealed hash.
 	pub(crate) fn blob_keys(&self) -> Result<Vec<(Hash, WrappedBlobKey)>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare("SELECT sealed, wrapped_key FROM blob_keys")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -859,7 +847,7 @@ impl LogFile {
 	/// When the replica last checked a sealed blob, in milliseconds since 1970.
 	pub(crate) fn verified(&self, sealed: &Hash) -> Result<Option<u64>, StoreError> {
 		let verified: Option<i64> = self
-			.connection
+			.connection()
 			.query_row(
 				"SELECT verified FROM verified_blobs WHERE sealed = ?1",
 				params![sealed.to_multihash()],
@@ -873,8 +861,8 @@ impl LogFile {
 	/// When the replica last checked each sealed blob that it checked, in milliseconds since
 	/// 1970.
 	pub(crate) fn checks(&self) -> Result<BTreeMap<Hash, u64>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT sealed, verified FROM verified_blobs")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -896,8 +884,8 @@ impl LogFile {
 	/// The sealed blobs that the replica's checks found damaged, with when each was last
 	/// found so, in milliseconds since 1970.
 	pub(crate) fn damaged_blobs(&self) -> Result<BTreeMap<Hash, u64>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT sealed, found FROM damaged_blobs")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -919,8 +907,8 @@ impl LogFile {
 	/// The latest check of each plain copy on this device, by its path and the content it
 	/// should hold.
 	pub(crate) fn place_checks(&self) -> Result<Vec<PlaceCheck>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT path, content, checked, held FROM place_checks")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -948,8 +936,8 @@ impl LogFile {
 
 	/// When each file was last opened on this device, by its ID, in milliseconds since 1970.
 	pub(crate) fn opened(&self) -> Result<BTreeMap<EntityId, u64>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT file, opened FROM opened")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -969,8 +957,8 @@ impl LogFile {
 
 	/// The pages of the replicas' accounts that the log file keeps: the latest of each.
 	pub(crate) fn account_pages(&self) -> Result<Vec<StoredPage>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT author, page, issued, id, bytes FROM accounts")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1003,8 +991,8 @@ impl LogFile {
 	/// The pages of the replicas' accounts that the log file keeps, without their
 	/// encodings.
 	pub(crate) fn account_page_ids(&self) -> Result<Vec<StoredPageId>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT author, page, issued, id FROM accounts")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1035,7 +1023,7 @@ impl LogFile {
 	/// The encoding of the page of an account whose hash is `id`, if the log file keeps it.
 	pub(crate) fn account_page(&self, id: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
 		let own = self
-			.connection
+			.connection()
 			.query_row(
 				"SELECT bytes FROM accounts WHERE id = ?1",
 				params![id.to_multihash()],
@@ -1046,7 +1034,7 @@ impl LogFile {
 		if own.is_some() {
 			return Ok(own);
 		}
-		self.connection
+		self.connection()
 			.query_row(
 				"SELECT bytes FROM backup_accounts WHERE id = ?1",
 				params![id.to_multihash()],
@@ -1059,8 +1047,8 @@ impl LogFile {
 	/// The pages of the accounts of backups that the log file keeps: the latest of each page
 	/// of each backup that each replica issued.
 	pub(crate) fn backup_account_pages(&self) -> Result<Vec<StoredPage>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT author, backup, page, issued, id, bytes FROM backup_accounts")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1095,8 +1083,8 @@ impl LogFile {
 	/// The pages of the accounts of backups that the log file keeps, without their
 	/// encodings.
 	pub(crate) fn backup_account_page_ids(&self) -> Result<Vec<StoredPageId>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT author, backup, page, issued, id FROM backup_accounts")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1214,15 +1202,17 @@ impl LogFile {
 				continue;
 			}
 			let encoded = cbor::to_vec(&parcel.change);
-			let tag = self.tags.short_tag(&encoded);
+			let tag = self.rows.tags.short_tag(&encoded);
 			let id = parcel.id().hash().to_multihash();
 			let inserted = self.write(
-				"INSERT OR IGNORE INTO waiting (id, change, tag, payload) VALUES (?1, ?2, ?3, ?4)",
+				"INSERT OR IGNORE INTO waiting (id, change, tag, payload, recipe)
+					VALUES (?1, ?2, ?3, ?4, ?5)",
 				params![
 					id,
 					encoded,
 					tag.as_slice(),
-					parcel.payload.as_ref().map(cbor::to_vec)
+					parcel.payload.as_ref().map(cbor::to_vec),
+					parcel.recipe.as_ref().map(cbor::to_vec)
 				],
 			)?;
 			if inserted > 0 {
@@ -1232,8 +1222,12 @@ impl LogFile {
 		for parcel in &writes.completed {
 			let id = parcel.id().hash().to_multihash();
 			self.write(
-				"UPDATE waiting SET payload = ?2 WHERE id = ?1",
-				params![id, parcel.payload.as_ref().map(cbor::to_vec)],
+				"UPDATE waiting SET payload = ?2, recipe = ?3 WHERE id = ?1",
+				params![
+					id,
+					parcel.payload.as_ref().map(cbor::to_vec),
+					parcel.recipe.as_ref().map(cbor::to_vec)
+				],
 			)?;
 			self.replace_change_keys(&id, &parcel.keys)?;
 		}
@@ -1353,8 +1347,8 @@ impl LogFile {
 	/// How long this device waits before purging, from each time on, in milliseconds, in the
 	/// order of those times.
 	pub(crate) fn waits(&self) -> Result<Vec<(u64, u64)>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT since, wait FROM waits ORDER BY since")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1374,8 +1368,8 @@ impl LogFile {
 	/// What this replica keeps apart of what purges destroyed, as it waits, with when it took
 	/// each purge in.
 	pub(crate) fn kept(&self) -> Result<Vec<KeptRow>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT kind, id, purge, part, received FROM kept")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1403,8 +1397,8 @@ impl LogFile {
 
 	/// The sealed hashes of the blobs whose keys this replica keeps apart.
 	pub(crate) fn kept_blobs(&self) -> Result<BTreeSet<Hash>, StoreError> {
-		let mut statement = self
-			.connection
+		let connection = self.connection();
+		let mut statement = connection
 			.prepare_cached("SELECT id FROM kept WHERE kind = 2")
 			.map_err(|error| self.failed(error))?;
 		let rows = statement
@@ -1419,7 +1413,7 @@ impl LogFile {
 
 	/// Whether this replica keeps anything apart of what purges destroyed.
 	pub(crate) fn keeps_any(&self) -> Result<bool, StoreError> {
-		self.connection
+		self.connection()
 			.prepare_cached("SELECT 1 FROM kept LIMIT 1")
 			.and_then(|mut statement| statement.exists([]))
 			.map_err(|error| self.failed(error))
@@ -1455,8 +1449,8 @@ impl LogFile {
 
 	/// What SQLite's own check of the database finds wrong: nothing if it is sound.
 	pub(crate) fn integrity_problems(&self) -> Result<Vec<String>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare("PRAGMA integrity_check")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1477,7 +1471,7 @@ impl LogFile {
 	/// far; another connection that reads the database can hold it up.
 	pub(crate) fn truncate_wal(&self) -> Result<bool, StoreError> {
 		let busy: i64 = self
-			.connection
+			.connection()
 			.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
 			.map_err(|error| self.failed(error))?;
 		Ok(busy == 0)
@@ -1485,9 +1479,9 @@ impl LogFile {
 
 	/// Reads the whole file and tells what it finds wrong, nothing if it is sound: SQLite's
 	/// own check of the database; each change, put together again, against its tag and ID, which
-	/// covers its sealed payload, and its status, its depth and its place from its parents'; and
-	/// every waiting change, stored key, author, page of an account and part kept from a purge,
-	/// which must decode. What the file derives from the changes, such as the heads, is not
+	/// covers its sealed payload and recipe, and its status, its depth and its place from its
+	/// parents'; that each recipe is a change's; and every waiting change, stored key, author,
+	/// page of an account and part kept from a purge, which must decode. What the file derives from the changes, such as the heads, is not
 	/// checked. Returns `None` if `stop` said to stop first. Damage it finds is noted for a
 	/// repair ([`crate::damage`]).
 	pub(crate) fn check(&self, stop: &dyn Fn() -> bool) -> Option<Vec<String>> {
@@ -1504,6 +1498,7 @@ impl LogFile {
 		}
 		let decoded = [
 			self.check_waiting(),
+			self.check_recipes(),
 			self.check_authors(),
 			self.decodes::<WrappedChangeKey>("SELECT wrapped_key FROM change_keys", "change key"),
 			self.decodes::<WrappedKey>("SELECT wrapped_key FROM wrapped_keys", "key"),
@@ -1514,15 +1509,15 @@ impl LogFile {
 		];
 		problems.extend(decoded.into_iter().filter_map(Result::err).map(damage_text));
 		if !problems.is_empty() {
-			damage::note(&self.path, Damage::Log);
+			damage::note(self.path(), Damage::Log);
 		}
 		Some(problems)
 	}
 
 	/// Checks every accepted change, as [`LogFile::check`] says.
 	fn check_changes(&self, stop: &dyn Fn() -> bool) -> Result<Option<Vec<String>>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare(&format!("SELECT {COLUMNS} FROM {JOINED} ORDER BY c.n"))
 			.map_err(|error| self.failed(error))?;
 		let mut rows = query.query([]).map_err(|error| self.failed(error))?;
@@ -1546,7 +1541,7 @@ impl LogFile {
 
 	/// Checks a change's row, as [`LogFile::check`] says: what is wrong with it, if anything.
 	fn check_row(&self, row: &ChangeRow) -> Result<(), String> {
-		let (change, _) = self.change_in(row).map_err(damage_text)?;
+		let change = self.rows.change_in(row).map_err(damage_text)?.change;
 		let id = change.id();
 		let wrong = |what: &str| format!("the stored change {id}: {what}");
 		let sound =
@@ -1573,7 +1568,7 @@ impl LogFile {
 	}
 
 	/// Checks the changes that wait for their parents, each against its tag and ID, and its
-	/// sealed payload against the hash that its header holds.
+	/// sealed payload and recipe against what its header names them by.
 	fn check_waiting(&self) -> Result<(), StoreError> {
 		for parcel in self.waiting()? {
 			if let Some(payload) = &parcel.payload
@@ -1584,14 +1579,40 @@ impl LogFile {
 					parcel.id()
 				)));
 			}
+			if let Some(recipe) = &parcel.recipe
+				&& Some(recipe.name()) != parcel.change.recipe()
+			{
+				return Err(self.damaged(format!(
+					"the stored change {}: its sealed recipe is not its own",
+					parcel.id()
+				)));
+			}
+		}
+		Ok(())
+	}
+
+	/// Checks that each recipe is that of a change whose payload is there; that it is the one
+	/// its change names, the change's tag tells.
+	fn check_recipes(&self) -> Result<(), StoreError> {
+		let astray: bool = self
+			.connection()
+			.query_row(
+				"SELECT EXISTS (SELECT 1 FROM recipes r LEFT JOIN changes c ON c.n = r.n
+					WHERE c.payload IS NULL)",
+				[],
+				|row| row.get(0),
+			)
+			.map_err(|error| self.failed(error))?;
+		if astray {
+			return Err(self.damaged("a stored recipe has no change"));
 		}
 		Ok(())
 	}
 
 	/// Checks the ID of each author's key.
 	fn check_authors(&self) -> Result<(), StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare("SELECT id, key FROM authors")
 			.map_err(|error| self.failed(error))?;
 		let mut authors = query.query([]).map_err(|error| self.failed(error))?;
@@ -1609,8 +1630,8 @@ impl LogFile {
 	/// Reads the column that a query gives, and tells whether each of its values decodes as
 	/// a `T`, the `what` that it holds.
 	fn decodes<T: FromCbor>(&self, sql: &str, what: &str) -> Result<(), StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare(sql)
 			.map_err(|error| self.failed(error))?;
 		let mut rows = query.query([]).map_err(|error| self.failed(error))?;
@@ -1667,8 +1688,8 @@ impl LogFile {
 
 	/// The accepted changes whose digests a query finds, ordered by their IDs.
 	fn ids(&self, sql: &str) -> Result<Vec<ChangeId>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached(sql)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1684,8 +1705,8 @@ impl LogFile {
 
 	/// The hashes that the table `purged` holds of a kind, in their order.
 	fn purged_hashes(&self, kind: i64) -> Result<Vec<Hash>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1700,7 +1721,7 @@ impl LogFile {
 
 	/// Whether a query with one parameter finds a row.
 	fn exists(&self, sql: &str, parameter: impl rusqlite::ToSql) -> Result<bool, StoreError> {
-		self.connection
+		self.connection()
 			.prepare_cached(sql)
 			.and_then(|mut statement| statement.exists([parameter]))
 			.map_err(|error| self.failed(error))
@@ -1716,7 +1737,7 @@ impl LogFile {
 		parameters: impl rusqlite::Params,
 	) -> Result<i64, StoreError> {
 		let found: Option<i64> = self
-			.connection
+			.connection()
 			.prepare_cached(find)
 			.and_then(|mut query| query.query_row([value], |row| row.get(0)).optional())
 			.map_err(|error| self.failed(error))?;
@@ -1724,7 +1745,7 @@ impl LogFile {
 			return Ok(found);
 		}
 		self.write(insert, parameters)?;
-		Ok(self.connection.last_insert_rowid())
+		Ok(self.connection().last_insert_rowid())
 	}
 
 	/// Keeps beside an accepted change the wrapped keys that its row does not hold, in place of
@@ -1750,13 +1771,44 @@ impl LogFile {
 	/// The hash of the sealed payload in the row of the change with the number `n`, which its
 	/// row is to hold in its place once the payload goes; or the one that it holds already.
 	fn payload_hash_of(&self, n: i64) -> Result<Vec<u8>, StoreError> {
-		let row = rows::at(&self.connection, n)
+		let row = rows::at(&self.connection(), n)
 			.map_err(|error| self.failed(error))?
 			.ok_or_else(|| self.damaged("a stored change is gone"))?;
 		let hash = row
 			.payload()
 			.and_then(|payload| row.payload_hash(payload.as_ref()));
 		Ok(self.noted(hash)?.digest().to_vec())
+	}
+
+	/// What the header of the change with this number names its recipe by, if it has one, for
+	/// the row to say once the recipe goes.
+	fn recipe_name_of(&self, n: i64) -> Result<Option<Vec<u8>>, StoreError> {
+		let row = rows::at(&self.connection(), n)
+			.map_err(|error| self.failed(error))?
+			.ok_or_else(|| self.damaged("a stored change is gone"))?;
+		let name = row
+			.recipe()
+			.and_then(|recipe| row.recipe_name(recipe.as_ref()));
+		Ok(self.noted(name)?.map(|name| name.as_bytes().to_vec()))
+	}
+
+	/// How many bytes the sealed recipe takes of the change with this number, if the file has
+	/// one.
+	pub(crate) fn recipe_len(&self, n: i64) -> Result<Option<u64>, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT length(sealed) FROM recipes WHERE n = ?1")
+			.and_then(|mut query| query.query_row([n], |row| row.get::<_, i64>(0)).optional())
+			.map(|length| length.map(i64::unsigned_abs))
+			.map_err(|error| self.failed(error))
+	}
+
+	/// Writes the recipe of the change with this number.
+	fn write_recipe(&self, n: i64, recipe: &SealedRecipe) -> Result<(), StoreError> {
+		self.write(
+			"INSERT OR REPLACE INTO recipes (n, sealed) VALUES (?1, ?2)",
+			params![n, recipe.to_bytes()],
+		)?;
+		Ok(())
 	}
 }
 
@@ -1776,32 +1828,37 @@ impl History for LogFile {
 		let Some(row) = self.row_of(id)? else {
 			return Ok(None);
 		};
-		let (change, payload) = self.change_in(&row)?;
+		let RowChange {
+			change,
+			payload,
+			recipe,
+		} = self.rows.change_in(&row)?;
 		Ok(Some(Cow::Owned(Accepted {
 			change,
 			depth: u64::try_from(row.depth)
 				.map_err(|_| self.damaged("a stored depth is negative"))?,
 			payload,
-			keys: self.keys_in(id, &row)?,
+			recipe,
+			keys: self.rows.keys_in(id, &row)?,
 			status: self.noted(status_from(row.status))?,
 		})))
 	}
 
 	fn change(&self, id: ChangeId) -> Result<Option<Cow<'_, Change>>, StoreError> {
 		self.row_of(id)?
-			.map(|row| Ok(Cow::Owned(self.change_in(&row)?.0)))
+			.map(|row| Ok(Cow::Owned(self.rows.change_in(&row)?.change)))
 			.transpose()
 	}
 
 	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<Option<bool>, StoreError> {
 		let told = (|| {
-			let Some(later) = lines::placed(&self.connection, later)? else {
+			let Some(later) = lines::placed(&self.connection(), later)? else {
 				return Ok(None);
 			};
-			let Some(earlier) = lines::placed(&self.connection, earlier)? else {
+			let Some(earlier) = lines::placed(&self.connection(), earlier)? else {
 				return Ok(None);
 			};
-			lines::follows(&self.connection, later, earlier).map(Some)
+			lines::follows(&self.connection(), later, earlier).map(Some)
 		})();
 		told.map_err(|error| self.failed(error))
 	}
@@ -1811,7 +1868,7 @@ impl History for LogFile {
 		change: ChangeId,
 		at_most: usize,
 	) -> Result<Vec<ChangeId>, StoreError> {
-		lines::next_of_author(&self.connection, change, at_most)
+		lines::next_of_author(&self.connection(), change, at_most)
 			.map_err(|error| self.failed(error))?
 			.iter()
 			.map(|id| self.noted(rows::change_id(id)))
@@ -1820,7 +1877,7 @@ impl History for LogFile {
 
 	fn status(&self, id: ChangeId) -> Result<Option<Status>, StoreError> {
 		let status: Option<i64> = self
-			.connection
+			.connection()
 			.prepare_cached(&format!("SELECT c.status FROM changes c WHERE {BY_ID}"))
 			.and_then(|mut query| {
 				query
@@ -1833,7 +1890,7 @@ impl History for LogFile {
 
 	fn depth(&self, id: ChangeId) -> Result<Option<u64>, StoreError> {
 		let depth: Option<i64> = self
-			.connection
+			.connection()
 			.prepare_cached(&format!("SELECT c.depth FROM changes c WHERE {BY_ID}"))
 			.and_then(|mut statement| {
 				statement
@@ -1860,8 +1917,8 @@ impl History for LogFile {
 		// The changes whose keys are not in their rows: few, or none.
 		let mut beside = BTreeSet::new();
 		{
-			let mut query = self
-				.connection
+			let connection = self.connection();
+			let mut query = connection
 				.prepare_cached("SELECT DISTINCT change FROM change_keys")
 				.map_err(|error| self.failed(error))?;
 			let rows = query
@@ -1871,10 +1928,13 @@ impl History for LogFile {
 				beside.insert(self.noted(hash(&row.map_err(|error| self.failed(error))?))?);
 			}
 		}
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached(
-				"SELECT id, millis, depth, payload IS NOT NULL, key IS NOT NULL FROM changes",
+				"SELECT id, millis, depth, payload IS NOT NULL AND (recipe_hash IS NULL
+						OR status NOT IN (1, 2)
+						OR EXISTS (SELECT 1 FROM recipes WHERE recipes.n = changes.n)),
+					key IS NOT NULL FROM changes",
 			)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1890,7 +1950,7 @@ impl History for LogFile {
 			.map_err(|error| self.failed(error))?;
 		let mut summaries = Vec::new();
 		for row in rows {
-			let (id, millis, depth, payload, key) = row.map_err(|error| self.failed(error))?;
+			let (id, millis, depth, all, key) = row.map_err(|error| self.failed(error))?;
 			let number = |value: i64| {
 				u64::try_from(value).map_err(|_| self.damaged("a stored change's numbers"))
 			};
@@ -1899,7 +1959,7 @@ impl History for LogFile {
 				id,
 				millis: number(millis)?,
 				depth: number(depth)?,
-				complete: payload && (key || beside.contains(id.hash())),
+				complete: all && (key || beside.contains(id.hash())),
 			});
 		}
 		summaries.sort_unstable_by_key(|summary| summary.id);
@@ -1908,7 +1968,7 @@ impl History for LogFile {
 
 	fn count(&self) -> Result<usize, StoreError> {
 		let count: i64 = self
-			.connection
+			.connection()
 			.query_row("SELECT count(*) FROM changes", [], |row| row.get(0))
 			.map_err(|error| self.failed(error))?;
 		usize::try_from(count).map_err(|_| self.damaged("a count"))
@@ -1937,8 +1997,8 @@ impl History for LogFile {
 	}
 
 	fn purging(&self) -> Result<Vec<ChangeId>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached("SELECT id, rest FROM changes WHERE status = 1 AND rest IS NOT NULL")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1961,7 +2021,7 @@ impl History for LogFile {
 
 	fn holder(&self, statement: StatementId) -> Result<Option<ChangeId>, StoreError> {
 		let holder: Option<Vec<u8>> = self
-			.connection
+			.connection()
 			.prepare_cached(
 				"SELECT coalesce(c.id, x'') FROM holders h LEFT JOIN changes c ON c.n = h.n
 					WHERE h.statement = ?1",
@@ -1978,8 +2038,8 @@ impl History for LogFile {
 	}
 
 	fn sealed(&self) -> Result<Vec<StatementId>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached("SELECT statement FROM holders ORDER BY statement")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -2015,8 +2075,8 @@ impl History for LogFile {
 	}
 
 	fn purged_statements(&self) -> Result<Vec<StatementId>, StoreError> {
-		let mut query = self
-			.connection
+		let connection = self.connection();
+		let mut query = connection
 			.prepare_cached("SELECT id FROM purged WHERE kind = ?1 ORDER BY id")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -2047,7 +2107,7 @@ impl History for LogFile {
 		let mut parents = Vec::new();
 		for parent in change.parents() {
 			let placed =
-				lines::placed(&self.connection, *parent).map_err(|error| self.failed(error))?;
+				lines::placed(&self.connection(), *parent).map_err(|error| self.failed(error))?;
 			parents.push(placed.ok_or_else(|| self.damaged("a parent of a change is missing"))?);
 		}
 		let author = change.author();
@@ -2064,18 +2124,22 @@ impl History for LogFile {
 			&epoch,
 			[&epoch],
 		)?;
-		let joined =
-			lines::join(&self.connection, author, &parents).map_err(|error| self.failed(error))?;
+		let joined = lines::join(&self.connection(), author, &parents)
+			.map_err(|error| self.failed(error))?;
 		let n = self.last_number("changes")? + 1;
 		let mut numbers: Vec<i64> = parents.iter().map(|parent| parent.n).collect();
 		numbers.sort_unstable();
 		// The log keeps no payload that is not the change's.
 		let payload = accepted.payload.as_ref().map(SealedPayload::to_bytes);
 		let payload_hash = payload.is_none().then(|| parts.payload_hash.digest());
+		let recipe_hash = (parts.recipe.as_ref())
+			.filter(|_| accepted.recipe.is_none())
+			.map(|name| name.as_bytes().as_slice());
 		self.write(
 			"INSERT INTO changes (n, id, line, epoch, parents, millis, counter, depth, status, kind,
-					signature, tag, rest, payload_hash, key_hash, key, payload)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+					signature, tag, rest, payload_hash, key_hash, key, payload, recipe_hash)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+					?18)",
 			params![
 				n,
 				id.hash().digest(),
@@ -2088,18 +2152,22 @@ impl History for LogFile {
 				status_to(accepted.status),
 				kind_to(parts.kind),
 				parts.signature,
-				self.tags.short_tag(&cbor::to_vec(change)).as_slice(),
+				self.rows.tags.short_tag(&cbor::to_vec(change)).as_slice(),
 				parts.rest,
 				payload_hash,
 				parts.key_hash.digest(),
 				key_in_row(id, &accepted.keys),
 				payload,
+				recipe_hash,
 			],
 		)?;
+		if let Some(recipe) = &accepted.recipe {
+			self.write_recipe(n, recipe)?;
+		}
 		if self.first_new.get().is_none_or(|first| n < first) {
 			self.first_new.set(Some(n));
 		}
-		lines::note_seen(&self.connection, n, &joined).map_err(|error| self.failed(error))?;
+		lines::note_seen(&self.connection(), n, &joined).map_err(|error| self.failed(error))?;
 		for parent in numbers {
 			self.write("DELETE FROM heads WHERE n = ?1", [parent])?;
 		}
@@ -2139,6 +2207,15 @@ impl History for LogFile {
 		self.note_later(n)
 	}
 
+	fn keep_recipe(&mut self, id: ChangeId, recipe: &SealedRecipe) -> Result<(), StoreError> {
+		let Some(n) = self.number_of(id)? else {
+			return Ok(());
+		};
+		self.write_recipe(n, recipe)?;
+		self.write("UPDATE changes SET recipe_hash = NULL WHERE n = ?1", [n])?;
+		self.note_later(n)
+	}
+
 	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), StoreError> {
 		let Some(n) = self.number_of(change)? else {
 			return Err(self.damaged("the change that holds a sealed statement is missing"));
@@ -2158,11 +2235,13 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
+		self.rows.forget();
 		self.write(
-			"UPDATE changes SET payload = NULL, payload_hash = ?2, key = NULL,
+			"UPDATE changes SET payload = NULL, payload_hash = ?2, recipe_hash = ?3, key = NULL,
 				status = CASE status WHEN 3 THEN 3 ELSE 2 END WHERE n = ?1",
-			params![n, self.payload_hash_of(n)?],
+			params![n, self.payload_hash_of(n)?, self.recipe_name_of(n)?],
 		)?;
+		self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
 		self.keep_beside(id, &[])?;
 		self.note_later(n)
 	}
@@ -2236,9 +2315,17 @@ pub(crate) fn payload_from(payload: Option<Vec<u8>>) -> Result<Option<SealedPayl
 		.map_err(|error| StoreError::Damaged(format!("a stored payload: {error}")))
 }
 
+/// A sealed recipe from its column.
+pub(crate) fn recipe_from(recipe: Option<Vec<u8>>) -> Result<Option<SealedRecipe>, StoreError> {
+	recipe
+		.map(|recipe| cbor::from_slice(&recipe))
+		.transpose()
+		.map_err(|error| StoreError::Damaged(format!("a stored recipe: {error}")))
+}
+
 /// Checks that a change that the replica stored, whose encoding is `encoded`, has the tag it was
 /// stored with, with `tags`, the key that tags the changes that the replica stores.
-fn check_change(tags: &Key, encoded: &[u8], tag: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn check_change(tags: &Key, encoded: &[u8], tag: &[u8]) -> Result<(), StoreError> {
 	if tags.verify_short_tag(encoded, tag) {
 		Ok(())
 	} else {
@@ -2373,7 +2460,7 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 			}
 			transaction
 				.execute_batch(&format!(
-					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES}"
+					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {LATER_FROM}"
 				))
 				.map_err(database)?;
 		}

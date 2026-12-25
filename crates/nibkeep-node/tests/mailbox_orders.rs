@@ -123,7 +123,7 @@ fn an_owner_device_cancels_an_order_of_a_purge_that_it_rejected() {
 		relay
 			.mailboxes()
 			.clone()
-			.receive_change(&caller, personal, purge.clone())
+			.receive_change(&caller, personal, purge.clone(), false)
 			.expect("receives")
 	);
 	let mut laptop = Library::open(&directory, &Unlocker::Passphrase(PASSPHRASE)).expect("opens");

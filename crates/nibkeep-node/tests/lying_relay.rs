@@ -25,7 +25,7 @@ use crate::common::mailboxes::{InProcess, Lie, Lying, Relay, settings};
 use crate::common::{now, own_key, pair_device, this_day, unique_folder, user_library};
 
 /// Every way in which the relay lies.
-const LIES: [Lie; 14] = [
+const LIES: [Lie; 15] = [
 	Lie::DropChanges,
 	Lie::DropKeys,
 	Lie::DropBlobs,
@@ -33,6 +33,7 @@ const LIES: [Lie; 14] = [
 	Lie::OtherLog,
 	Lie::ForgedChange,
 	Lie::TamperedPayload,
+	Lie::TamperedRecipe,
 	Lie::WrongBlob,
 	Lie::OldState,
 	Lie::OldWelcome,
@@ -47,7 +48,13 @@ const LIES: [Lie; 14] = [
 /// out what it holds, or serves an old state, says what may be so; a change that no space's
 /// key signed is one that a relay keeps, as an outsider may send it; and a blob with wrong
 /// bytes is refused silently, as from a replica (`docs/Known-limits.md`, Relays).
-const TOLD: [Lie; 4] = [Lie::OtherLog, Lie::TamperedPayload, Lie::Refuses, Lie::Ends];
+const TOLD: [Lie; 5] = [
+	Lie::OtherLog,
+	Lie::TamperedPayload,
+	Lie::TamperedRecipe,
+	Lie::Refuses,
+	Lie::Ends,
+];
 
 /// The laptop, which opened the person's mailbox and syncs with the relay as it is, and the
 /// phone, which syncs with it as it lies; and a stranger's laptop, whose log at another
@@ -405,6 +412,7 @@ fn devices_take_nothing_forged_from_a_relay_that_lies_over_localhost() {
 	let mut files = Vec::new();
 	for (n, lie) in [
 		Lie::TamperedPayload,
+		Lie::TamperedRecipe,
 		Lie::WrongBlob,
 		Lie::ForgedChange,
 		Lie::Ends,

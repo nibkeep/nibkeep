@@ -48,31 +48,56 @@ impl Drop for Claim<'_> {
 	}
 }
 
-/// A blob's row: its whole size, the bytes written, and whether they are whole.
+/// A blob's row: its whole size, the bytes written, whether they are whole, and whether it is a
+/// kept file.
 #[derive(Clone, Copy)]
 struct Row {
 	size: u64,
 	written: u64,
 	whole: bool,
+	kept: bool,
+}
+
+impl Row {
+	/// What a blob that is whole counts of the sender's upload limit once it is labelled
+	/// `kept`: its size if that makes a temporary file a kept one, which no longer goes by
+	/// itself, so that labels fill a mailbox no faster than uploads do.
+	const fn label_counts(&self, kept: bool) -> u64 {
+		if kept && !self.kept { self.size } else { 0 }
+	}
 }
 
 fn row(db: &Connection, log: i64, sealed: &[u8]) -> rusqlite::Result<Option<Row>> {
-	db.prepare_cached("SELECT size, written, whole FROM blobs WHERE log = ?1 AND sealed = ?2")?
-		.query_row(params![log, sealed], |row| {
-			Ok(Row {
-				size: row.get(0)?,
-				written: row.get(1)?,
-				whole: row.get(2)?,
-			})
+	db.prepare_cached(
+		"SELECT size, written, whole, kept FROM blobs WHERE log = ?1 AND sealed = ?2",
+	)?
+	.query_row(params![log, sealed], |row| {
+		Ok(Row {
+			size: row.get(0)?,
+			written: row.get(1)?,
+			whole: row.get(2)?,
+			kept: row.get(3)?,
 		})
-		.optional()
+	})
+	.optional()
 }
 
-/// Whether a temporary file went from the log before, by time or for room: the mailbox asks
-/// for it no more, and takes it again only as a kept file.
-fn gone(db: &Connection, log: i64, sealed: &[u8]) -> rusqlite::Result<bool> {
-	db.prepare_cached("SELECT EXISTS (SELECT 1 FROM gone WHERE log = ?1 AND sealed = ?2)")?
-		.query_row(params![log, sealed], |row| row.get(0))
+/// Whether the mailbox holds a wrapped key for a blob that no order hides.
+fn keyed(
+	db: &Connection,
+	mailbox: &[u8],
+	(space, log): (SpaceId, i64),
+	sealed: &[u8],
+) -> rusqlite::Result<bool> {
+	let mut keys =
+		db.prepare_cached("SELECT item FROM blob_keys WHERE log = ?1 AND sealed = ?2")?;
+	let items = keys.query_map(params![log, sealed], |row| row.get::<_, Vec<u8>>(0))?;
+	for item in items {
+		if !hidden(db, mailbox, space, Hide::Item, &item?)? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Deletes a blob, whole or a part, and its file once the transaction is committed; the
@@ -271,17 +296,12 @@ pub(super) fn read<'a>(
 			return Ok(None);
 		};
 		// Sent only while a key that no order hides opens it.
-		let mut keys =
-			db.prepare_cached("SELECT item FROM blob_keys WHERE log = ?1 AND sealed = ?2")?;
-		let items = keys.query_map(params![row.id, key], |row| row.get::<_, Vec<u8>>(0))?;
-		for item in items {
-			if !hidden(db, mailbox, log, Hide::Item, &item?)? {
-				let place = super::objects::object_of(db, row.id, &key)?
-					.map_or(super::objects::Place::Folder, super::objects::Place::Bucket);
-				return Ok(Some((row.id, held.size, place)));
-			}
+		if !keyed(db, mailbox, (log, row.id), &key)? {
+			return Ok(None);
 		}
-		Ok(None)
+		let place = super::objects::object_of(db, row.id, &key)?
+			.map_or(super::objects::Place::Folder, super::objects::Place::Bucket);
+		Ok(Some((row.id, held.size, place)))
 	})?;
 	let Some((row, size, place)) = found else {
 		return Ok(None);
@@ -301,7 +321,8 @@ pub(super) fn read<'a>(
 }
 
 /// For each offer, the offset from which the mailbox takes the blob, as
-/// [`Mailboxes::takes_blobs`] says: the end of the part that it holds. It plans within the
+/// [`Mailboxes::takes_blobs`] says: the end of the part that it holds, or of a blob that it
+/// holds whole, whose label it takes alone. It plans within the
 /// sender's upload limit and the room that the mailbox has or can make, but sets nothing
 /// aside and deletes nothing: the bytes count, and make room, as they come.
 ///
@@ -326,28 +347,32 @@ pub(super) fn takes(
 		}
 		let payer = super::store::payer(db, mailbox, caller.key.id())?;
 		let allowed = limit.saturating_sub(super::store::uploaded(db, mailbox, payer, now)?);
-		let mut planned: u64 = 0;
+		// What the offers taken so far count of the sender's limit, and the room they take.
+		let (mut planned, mut room) = (0_u64, 0_u64);
 		let mut taken = Vec::with_capacity(offers.len());
 		for offer in offers {
 			let key = bytes(&offer.sealed);
 			let held = self::row(db, row.id, &key)?;
 			let part = held.map_or(0, |held| held.written);
-			if held.is_some_and(|held| held.whole)
-				|| part > offer.size
+			if part > offer.size
+				|| held.is_some_and(|held| held.whole && held.size != offer.size)
 				|| hidden(db, mailbox, log, Hide::Blob, &key)?
-				|| (!offer.kept && gone(db, row.id, &key)?)
+				|| !keyed(db, mailbox, (log, row.id), &key)?
 			{
 				taken.push(None);
 				continue;
 			}
 			let rest = offer.size - part;
-			let fits = planned.saturating_add(rest) <= allowed
-				&& fits(db, mailbox, planned.saturating_add(rest))?;
+			let whole = held.filter(|held| held.whole);
+			let counts = whole.map_or(rest, |held| held.label_counts(offer.kept));
+			let fits = planned.saturating_add(counts) <= allowed
+				&& (whole.is_some() || fits(db, mailbox, room.saturating_add(rest))?);
 			if !fits {
 				taken.push(None);
 				continue;
 			}
-			planned += rest;
+			planned += counts;
+			room += rest;
 			taken.push(Some(part));
 		}
 		Ok(taken)
@@ -394,21 +419,25 @@ impl Transfer<'_> {
 			&& !hidden(db, self.mailbox(), self.log, Hide::Blob, &self.key)?)
 	}
 
-	/// Whether the mailbox still takes the blob from the replica: as [`Self::counted`], and
-	/// its plan and the replica's key let it.
+	/// Whether the mailbox still takes the blob from the replica: as [`Self::counted`], with a
+	/// wrapped key for it, and as its plan and the replica's key let it.
 	fn taken(&self, db: &Connection, now: u64) -> rusqlite::Result<bool> {
 		Ok(self.counted(db)?
+			&& keyed(db, self.mailbox(), (self.log, self.row), &self.key)?
 			&& keys::takes_from(db, self.mailbox(), self.row, self.caller.key.id(), now)?)
 	}
 
 	/// Begins: the part must end where the replica begins, so that no transfer cuts what
-	/// another wrote, nor gives the blob a size or a label.
+	/// another wrote, nor gives the blob a size or a label. Of a blob that is whole, it takes
+	/// the label.
 	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
-		if !self.taken(db, now)? || (!self.offer.kept && gone(db, self.row, &self.key)?) {
+		if !self.taken(db, now)? {
 			return Ok(Some(Step::Stop(false)));
 		}
 		match self::row(db, self.row, &self.key)? {
-			Some(held) if held.whole => return Ok(Some(Step::Stop(true))),
+			Some(held) if held.whole => {
+				return Ok(Some(Step::Stop(self.label(db, held, now)?)));
+			}
 			Some(held) if held.written != self.at || held.written > self.offer.size => {
 				return Ok(Some(Step::Stop(false)));
 			}
@@ -429,6 +458,24 @@ impl Transfer<'_> {
 			}
 		}
 		Ok(None)
+	}
+
+	/// Labels a blob that is whole as it is offered: a kept file from now on, or a temporary
+	/// one that came now. A kept file stays one. Whether the sender's upload limit allows it.
+	fn label(&self, db: &Connection, held: Row, now: u64) -> rusqlite::Result<bool> {
+		let payer = super::store::payer(db, self.mailbox(), self.caller.key.id())?;
+		let counts = held.label_counts(self.offer.kept);
+		let limit = self.store.settings().upload;
+		if !super::store::may_upload(db, self.mailbox(), payer, counts, (limit, now))? {
+			return Ok(false);
+		}
+		count_upload(db, self.mailbox(), payer, counts, now)?;
+		db.prepare_cached(
+			"UPDATE blobs SET came = IIF(kept OR ?3, came, ?4), kept = kept OR ?3
+			WHERE log = ?1 AND sealed = ?2",
+		)?
+		.execute(params![self.row, self.key, self.offer.kept, now])?;
+		Ok(true)
 	}
 
 	/// Settles the bytes that came, `came` of those set aside, and sets the next aside.
@@ -501,10 +548,9 @@ impl Transfer<'_> {
 				WHERE log = ?1 AND sealed = ?2",
 			)?
 			.execute(params![self.row, self.key, self.at, self.offer.kept, now])?;
-			if self.offer.kept {
-				db.prepare_cached("DELETE FROM gone WHERE log = ?1 AND sealed = ?2")?
-					.execute(params![self.row, self.key])?;
-			}
+			// Held again: it goes anew as temporary files do.
+			db.prepare_cached("DELETE FROM gone WHERE log = ?1 AND sealed = ?2")?
+				.execute(params![self.row, self.key])?;
 			return Ok(true);
 		}
 		// Bytes that are not the blob's: none of them is kept.

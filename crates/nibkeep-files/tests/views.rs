@@ -2,13 +2,14 @@
 //! which tells of the statements it holds in ways of its own.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use nibkeep_base::{ChangeId, EntityId, StatementId};
 use nibkeep_files::{Changes, View};
 use nibkeep_model::storage::{Infallibly as _, Statements};
 use nibkeep_model::{FieldName, State, fields};
 use nibkeep_std::{CONTENT, PARENT_FOLDER};
-use nibkeep_store::{StateFile, StoreError};
+use nibkeep_store::{MemoryChanges, StateFile, StoreError};
 use nibkeep_testkit::{TestRng, empty_directory};
 
 use crate::common::{Device, Here, World, sync};
@@ -75,7 +76,19 @@ fn a_view_of_a_state_file_shows_what_each_set_of_changes_left() {
 
 	let directory = empty_directory(env!("CARGO_TARGET_TMPDIR"), "view of a state file");
 	let mut rng = TestRng::new("view of a state file, its key");
-	let file = StateFile::open(&directory.join("state.sqlite"), &rng.key(), rng);
+	let made = MemoryChanges::default();
+	for (number, change) in world.changes.iter().enumerate() {
+		let id = *World::id(number).hash();
+		match change.restates {
+			None => made.add(id, change.at, &change.operations),
+			Some(source) => {
+				made.add(id, change.at, []);
+				made.state_again(id, world.changes[source].at, &change.operations);
+			}
+		}
+	}
+	let path = directory.join("state.sqlite");
+	let file = StateFile::open(&path, &rng.key(), Arc::new(made), rng);
 	let mut stored = State::in_storage(file.expect("makes a state file"));
 	let every: Vec<usize> = (0..world.changes.len()).collect();
 	stored.storage_mut().begin().expect("begins");

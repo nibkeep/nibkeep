@@ -8,7 +8,7 @@ use nibkeep_model::storage::Infallibly;
 use std::collections::BTreeSet;
 
 use crate::common::Device;
-use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
+use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey};
@@ -851,4 +851,82 @@ fn a_secret_blob_key_of_a_space_key_received_later_takes_the_place_of_a_forged_o
 		newcomer.log.wrapped_blob_keys_of(&scan.sealed),
 		phone.log.wrapped_blob_keys_of(&scan.sealed)
 	);
+}
+
+#[test]
+fn a_key_of_new_text_names_its_version_and_is_never_taken_for_a_contents() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		newest_keys,
+		mut phone,
+		mut laptop,
+		mut newcomer,
+	} = space("texts");
+	let first_key_only = SpaceKeys::new(0, keys.get(0).expect("the first key").clone());
+	let (text, version) = (Hash::of(b"a new page"), Hash::of(b"a file with a new page"));
+	let (sealed, key) = (Hash::of(b"the sealed text"), rng.key());
+	phone
+		.log
+		.add_text_key(
+			(text, version),
+			sealed,
+			key.clone(),
+			&first_key_only,
+			&mut rng,
+		)
+		.expect("adds the key");
+	// The envelope holds the text's hash, the key, and the version's hash.
+	let wrapped = phone.log.wrapped_blob_keys_of(&sealed)[0].clone();
+	let Cbor::Array(items) = wrapped.to_cbor() else {
+		panic!("an array");
+	};
+	let envelope = nibkeep_crypto::Envelope::from_cbor(&items[1]).expect("an envelope");
+	let space_key = first_key_only.get(0).expect("the first key");
+	let held = envelope
+		.open(
+			&space_key.derive("nibkeep 2026-10 blob keys"),
+			&cbor::encode(&Cbor::Array(vec![id.to_cbor(), sealed.to_cbor()])),
+		)
+		.expect("opens");
+	let expected = Cbor::Array(vec![
+		text.to_cbor(),
+		Cbor::Bytes(key.expose_bytes().to_vec()),
+		version.to_cbor(),
+	]);
+	assert_eq!(*held, cbor::encode(&expected));
+
+	receive_blob_keys(&mut laptop, &phone, &keys);
+	// One that lacks the space key keeps the key, and opens it later.
+	receive_blob_keys(&mut newcomer, &phone, &newest_keys);
+	assert_eq!(newcomer.log.texts().count(), 0);
+	newcomer.log.open_blob_keys(&keys);
+	for device in [&phone, &laptop, &newcomer] {
+		let log = &device.log;
+		assert_eq!(log.texts().collect::<Vec<_>>(), [(&sealed, &version)]);
+		assert_eq!(log.version_of_text(&sealed), Some(version));
+		let held: Vec<_> = (log.text_keys(&text))
+			.map(|(sealed, key)| (*sealed, *key.expose_bytes()))
+			.collect();
+		assert_eq!(held, [(sealed, *key.expose_bytes())]);
+		assert_eq!(log.blob_keys(&text).count(), 0, "it is no content's key");
+		assert_eq!(log.blobs().count(), 0);
+	}
+
+	// The same bytes sealed as a content of their own are another blob, with a key apart.
+	let blob = add_blob(&mut laptop, &keys, &mut rng, b"a new page");
+	assert_eq!(blob.content, text);
+	assert_eq!(
+		opened(&laptop, &text),
+		[(blob.sealed, *blob.key.expose_bytes())]
+	);
+	assert_eq!(laptop.log.text_keys(&text).count(), 1);
+	assert_eq!(laptop.log.version_of_text(&blob.sealed), None);
+	laptop
+		.log
+		.purge_blob(&laptop.key, &keys, &text, start(), &mut rng)
+		.expect("purges the content");
+	assert_eq!(opened(&laptop, &text), []);
+	assert_eq!(laptop.log.text_keys(&text).count(), 1, "the text stays");
 }

@@ -155,6 +155,8 @@ pub(crate) enum Lie {
 	ForgedChange,
 	/// It sends each change with the sealed payload of another.
 	TamperedPayload,
+	/// A recipe that a change's header does not name.
+	TamperedRecipe,
 	/// It sends each blob with one byte changed.
 	WrongBlob,
 	/// It lists and sends what it held when the lie began, and takes nothing.
@@ -235,7 +237,9 @@ impl Lying {
 			.into_iter()
 			.map(|holding| {
 				let parcel = match &holding {
-					Holding::Change { id, .. } => store.parcel(caller, log, *id).expect("reads"),
+					Holding::Change { id, .. } => {
+						store.parcel(caller, log, *id, false).expect("reads")
+					}
 					_ => None,
 				};
 				(holding, parcel)
@@ -250,6 +254,7 @@ impl Lying {
 	}
 
 	/// A change of the relay's own making, signed by a key that no space lists, on `parent`.
+	/// It has a recipe.
 	fn forged(&self, log: SpaceId, parent: Option<(ChangeId, u64)>) -> Parcel {
 		let mut lies = self.lies();
 		let rng = lies.rng.as_mut().expect("random numbers");
@@ -257,7 +262,8 @@ impl Lying {
 		let signing = rng.signing_key();
 		let (parents, millis) =
 			parent.map_or((Vec::new(), 1), |(id, millis)| (vec![id], millis + 1));
-		let draft = Draft::new(parents, Timestamp::new(millis, 0), Payload::default());
+		let mut draft = Draft::new(parents, Timestamp::new(millis, 0), Payload::default());
+		draft.recipe = Some(b"a recipe of the relay's own".to_vec());
 		Change::create(log, &keys, &signing, &draft, rng)
 	}
 }
@@ -521,6 +527,7 @@ impl Mailboxes for Lying {
 		caller: &Caller,
 		log: SpaceId,
 		id: ChangeId,
+		complete: bool,
 	) -> Result<Option<Parcel>, LyingError> {
 		if self.lying(Lie::OldState)
 			&& let Some(old) = self.lies().snapshot.get(&(caller.mailbox, log))
@@ -536,9 +543,9 @@ impl Mailboxes for Lying {
 		let other = self.lies().other;
 		let mut parcel = match other {
 			Some((other, other_log)) if self.lying(Lie::OtherLog) => {
-				self.store.parcel(&other, other_log, id)?
+				self.store.parcel(&other, other_log, id, complete)?
 			}
-			_ => self.store.parcel(caller, log, id)?,
+			_ => self.store.parcel(caller, log, id, complete)?,
 		};
 		if parcel.is_none() && self.lying(Lie::ForgedChange) {
 			// The change of its own making that it listed.
@@ -548,11 +555,14 @@ impl Mailboxes for Lying {
 			if self.lying(Lie::DropKeys) {
 				parcel.keys.clear();
 			}
+			if self.lying(Lie::TamperedRecipe) {
+				parcel.recipe = self.forged(log, None).recipe;
+			}
 			if self.lying(Lie::TamperedPayload) {
 				let held = self.store.holdings(caller, log)?;
 				let other = held.iter().find_map(|holding| match holding {
 					Holding::Change { id: other, .. } if *other != id => {
-						self.store.parcel(caller, log, *other).ok().flatten()
+						self.store.parcel(caller, log, *other, false).ok().flatten()
 					}
 					_ => None,
 				});
@@ -578,11 +588,14 @@ impl Mailboxes for Lying {
 		caller: &Caller,
 		log: SpaceId,
 		parcel: Parcel,
+		does_without: bool,
 	) -> Result<bool, LyingError> {
 		if self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(false);
 		}
-		Ok(self.store.receive_change(caller, log, parcel)?)
+		Ok(self
+			.store
+			.receive_change(caller, log, parcel, does_without)?)
 	}
 
 	fn receive_record_key(
