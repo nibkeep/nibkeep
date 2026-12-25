@@ -39,6 +39,7 @@ mod linked_copies;
 mod logins;
 mod lying_relay;
 mod mailbox_orders;
+mod mailbox_releases;
 mod mailboxes;
 mod merges;
 mod migrations;

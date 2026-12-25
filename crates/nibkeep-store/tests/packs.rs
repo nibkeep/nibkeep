@@ -172,6 +172,98 @@ fn old_versions_are_read_from_a_pack_and_what_held_them_goes() {
 	}
 }
 
+/// What a mailbox lets go of as it holds a pack is told on a replica that did without it since,
+/// and nothing of it once the mailbox holds no pack.
+#[test]
+fn what_the_packs_in_a_mailbox_replaced_there_is_known_after_it_went_here() {
+	let mut phone = Device::new("packs in a mailbox");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	phone.edit(&mut stored, &mut file, ("the page", 150));
+	phone.pack(&mut stored, &file).expect("makes one");
+	assert_eq!(stored.packs_read_back().expect("reads"), []);
+	phone.take_in(&mut stored);
+	let here = stored.packs(&phone.keys).spare().expect("reads");
+	phone.spare(&mut stored);
+	for stored in phone.now_and_later(stored) {
+		let there = |is_there: &dyn Fn(&Hash) -> bool| {
+			let packs = stored.packs_in_mailbox(is_there, &phone.keys);
+			packs.spare_in(file.entity).expect("reads")
+		};
+		let spare = there(&|_| true);
+		assert_eq!(spare.recipes, here.recipes);
+		assert_eq!(spare.blobs, here.blobs);
+		let none = there(&|_| false);
+		assert!(none.recipes.is_empty() && none.blobs.is_empty(), "{none:?}");
+
+		let [pack] = stored.packs_read_back().expect("reads")[..] else {
+			panic!("one was read back");
+		};
+		assert!(pack.is_held);
+		assert_eq!((pack.file, pack.versions), (file.entity, 150));
+		assert!((stored.is_of_short_versions(pack.statement, 1 << 20)).expect("reads"));
+		assert!(!(stored.is_of_short_versions(pack.statement, 1_000)).expect("reads"));
+
+		// It agrees that all this goes, and neither the pack nor what the newest version is
+		// read from.
+		let packs = stored.packs_supposing(&|_| false, &phone.keys);
+		for change in &here.recipes {
+			assert!(packs.lets_recipe_go(*change).expect("reads"));
+		}
+		for sealed in here.blobs.keys() {
+			assert!(packs.lets_blob_go(sealed).expect("reads"));
+		}
+		for sealed in stored.sealed_blobs().expect("lists") {
+			assert!(!packs.lets_blob_go(&sealed).expect("reads"));
+		}
+		let kept = (stored.log().summaries().expect("reads").iter())
+			.filter(|summary| !packs.lets_recipe_go(summary.id).expect("reads"))
+			.count();
+		let whole = here.blobs.len();
+		assert_eq!(
+			kept,
+			150 - whole - 1 - here.recipes.len(),
+			"the newest ones"
+		);
+	}
+}
+
+/// A replica that lacks a pack says nothing against what it replaced only where it may lack it.
+#[test]
+fn a_replica_judges_what_goes_by_the_packs_that_it_may_lack() {
+	let mut phone = Device::new("packs judged");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	phone.edit(&mut stored, &mut file, ("the page", 150));
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	let spare = stored.packs(&phone.keys).spare().expect("reads");
+	let pack = packs(&stored);
+	let laptop = phone.another("packs judged, laptop");
+	let mut there = laptop.open();
+	hand_over(&stored, (&laptop, &mut there), |content| {
+		!pack.contains(content)
+	});
+	let agrees = |there: &StoredLog, may_lack: bool| {
+		let supposed = move |_: Option<u64>| may_lack;
+		let packs = there.packs_supposing(&supposed, &laptop.keys);
+		let recipes = spare.recipes.iter().map(|it| packs.lets_recipe_go(*it));
+		let blobs = spare.blobs.keys().map(|it| packs.lets_blob_go(it));
+		let agreed: BTreeSet<bool> = (recipes.chain(blobs))
+			.map(|agreed| agreed.expect("reads"))
+			.collect();
+		agreed.into_iter().collect::<Vec<bool>>()
+	};
+	assert_eq!(agrees(&there, false), [false], "the pack should have come");
+	assert_eq!(agrees(&there, true), [true]);
+	// It came, and is to be read back first.
+	hand_over(&stored, (&laptop, &mut there), |content| {
+		pack.contains(content)
+	});
+	laptop.take_in(&mut there);
+	assert_eq!(agrees(&there, false), [true]);
+}
+
 #[test]
 fn later_versions_get_a_pack_of_their_own() {
 	let mut phone = Device::new("packs several");

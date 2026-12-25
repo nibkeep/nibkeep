@@ -483,6 +483,34 @@ where
 	);
 }
 
+/// An order releases a recipe, which hides nothing, and a cancel takes it back.
+fn releasing<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let releases = |changes: &[&Parcel]| Order::ReleaseRecipes {
+		log: f.space,
+		changes: changes.iter().map(|change| change.id()).collect(),
+	};
+	let refused = mailboxes.order(&owner, &releases(&[&f.child]));
+	note("release no recipe", format!("{refused:?}"));
+	let number = mailboxes.order(&owner, &releases(&[&f.version]));
+	note("release a recipe", format!("{number:?}"));
+	let number = number.expect("orders").expect("takes").expect("a number");
+	let mut show = |mailboxes: &mut M, name: &str| {
+		note(name, state(mailboxes, &owner));
+		let parcel = mailboxes.parcel(&listed_one, f.space, f.version.id(), true);
+		note(name, format!("{parcel:?}"));
+		let again = mailboxes.receive_change(&owner, f.space, f.version.clone(), false);
+		note(name, format!("{again:?}"));
+		note(name, format!("{:?}", listed(mailboxes, &owner, f.space)));
+	};
+	show(mailboxes, "to be released");
+	(mailboxes.cancel(&owner, number).expect("cancels")).expect("takes");
+	show(mailboxes, "not released");
+}
+
 /// The plan ends: the mailbox takes nothing and gives what it holds, until a later token
 /// renews the plan.
 fn ending<M: Mailboxes>(mailboxes: &mut M, at: &dyn Fn(u64), f: &Fixture, note: Note<'_>)
@@ -838,6 +866,7 @@ where
 	recipes(mailboxes, f, &mut note);
 	blob(mailboxes, f, &mut note);
 	ordering(mailboxes, at, f, &mut note);
+	releasing(mailboxes, f, &mut note);
 	ending(mailboxes, at, f, &mut note);
 	removing(mailboxes, at, f, &mut note);
 	recovering(mailboxes, at, f, &mut note);

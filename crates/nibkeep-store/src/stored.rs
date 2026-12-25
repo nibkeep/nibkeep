@@ -36,11 +36,13 @@ use crate::{Found, StateFile, StoreError, version1};
 pub use packs::{By, Counts, Loose, Made, Packed, Packs, Spare};
 use purges::Naming;
 pub use purges::{Going, Left, StalePack};
+pub use releases::PackReadBack;
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 
 mod packs;
 mod purges;
+mod releases;
 mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's

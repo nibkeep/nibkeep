@@ -5,6 +5,8 @@
 //! through `sync.sqlite`, an encrypted database beside it, where it records what it does.
 //! A program that pairs borrows the network, by locking `sync.lent`.
 
+mod releases;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::net::SocketAddr;
@@ -22,6 +24,8 @@ use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
 use nibkeep_store::{Counts, EncryptedDatabase, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
+
+pub(crate) use releases::{Judged, PackThere};
 
 use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
@@ -343,6 +347,28 @@ CREATE TABLE IF NOT EXISTS ordered (
 	log BLOB NOT NULL,
 	change BLOB NOT NULL,
 	PRIMARY KEY (mailbox, log, change)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS packs_there (
+	mailbox BLOB NOT NULL,
+	log BLOB NOT NULL,
+	statement BLOB NOT NULL,
+	sealed BLOB NOT NULL,
+	versions INTEGER NOT NULL,
+	PRIMARY KEY (mailbox, log, statement)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS released (
+	mailbox BLOB NOT NULL,
+	log BLOB NOT NULL,
+	named BLOB NOT NULL,
+	again INTEGER NOT NULL,
+	PRIMARY KEY (mailbox, log, named)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS judged (
+	mailbox BLOB NOT NULL,
+	number INTEGER NOT NULL,
+	progress INTEGER NOT NULL,
+	at INTEGER NOT NULL,
+	PRIMARY KEY (mailbox, number)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS held_back (
 	space BLOB NOT NULL,
@@ -1243,8 +1269,8 @@ impl Records {
 			.map_err(database)
 	}
 
-	/// Forgets the mailboxes that the replica no longer uses, but those in `used`, with the
-	/// purges that it ordered them and the blobs that it was to offer them.
+	/// Forgets the mailboxes that the replica no longer uses, but those in `used`, with all that
+	/// it recorded of them.
 	///
 	/// # Errors
 	///
@@ -1255,7 +1281,14 @@ impl Records {
 				continue;
 			}
 			let connection = self.database.connection();
-			for table in ["mailboxes", "ordered", "offers"] {
+			for table in [
+				"mailboxes",
+				"ordered",
+				"offers",
+				"packs_there",
+				"released",
+				"judged",
+			] {
 				connection
 					.execute(
 						&format!("DELETE FROM {table} WHERE mailbox = ?1"),

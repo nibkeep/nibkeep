@@ -9113,6 +9113,10 @@ fn order_text(order: &nibkeep_node::mailbox::Order) -> String {
 			"release {} kept in {log}",
 			count(blobs.len(), "file", "files")
 		),
+		Order::ReleaseRecipes { log, changes } => format!(
+			"release the {} in {log}, which a pack replaced",
+			count(changes.len(), "recipe", "recipes")
+		),
 		Order::RemoveLog { log } => format!("destroy what it holds of {log}"),
 		Order::Close => "close, destroying all it holds".to_owned(),
 	}
@@ -9133,6 +9137,11 @@ fn order_json(order: &nibkeep_node::mailbox::Order) -> serde_json::Value {
 			"kind": "release",
 			"log": log.to_string(),
 			"files": blobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		}),
+		Order::ReleaseRecipes { log, changes } => json!({
+			"kind": "release_recipes",
+			"log": log.to_string(),
+			"changes": changes.iter().map(ToString::to_string).collect::<Vec<_>>(),
 		}),
 		Order::RemoveLog { log } => json!({"kind": "remove_log", "log": log.to_string()}),
 		Order::Close => json!({"kind": "close"}),

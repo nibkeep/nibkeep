@@ -49,6 +49,14 @@ pub enum Order {
 	},
 	/// `[5]`: destroy all that the mailbox holds, and the mailbox.
 	Close,
+	/// `[6, log, changes]`: destroy the sealed recipes of these changes of the log, sorted, 1
+	/// to [`MOST_IN_ORDER`] of them, and keep the rest of each, which is complete without.
+	ReleaseRecipes {
+		/// The log.
+		log: SpaceId,
+		/// The changes' IDs, sorted.
+		changes: Vec<ChangeId>,
+	},
 }
 
 impl Order {
@@ -59,6 +67,7 @@ impl Order {
 			Self::Purge { log, .. }
 			| Self::BadItems { log, .. }
 			| Self::Release { log, .. }
+			| Self::ReleaseRecipes { log, .. }
 			| Self::RemoveLog { log } => Some(*log),
 			Self::Close => None,
 		}
@@ -81,6 +90,11 @@ impl Order {
 			]),
 			Self::RemoveLog { log } => Value::Array(vec![4_u8.to_cbor(), log.to_cbor()]),
 			Self::Close => Value::Array(vec![5_u8.to_cbor()]),
+			Self::ReleaseRecipes { log, changes } => Value::Array(vec![
+				6_u8.to_cbor(),
+				log.to_cbor(),
+				Value::Array(changes.iter().map(ToCbor::to_cbor).collect()),
+			]),
 		}
 	}
 
@@ -110,6 +124,12 @@ impl Order {
 			},
 			(4, [id]) => Self::RemoveLog { log: log(id)? },
 			(5, []) => Self::Close,
+			(6, [id, changes]) => Self::ReleaseRecipes {
+				log: log(id)?,
+				changes: sorted(changes, 1, MOST_IN_ORDER, "changes", |value| {
+					ChangeId::from_cbor(value).map_err(protocol)
+				})?,
+			},
 			_ => return Err(wrong()),
 		})
 	}

@@ -75,6 +75,7 @@ pub(crate) mod purge;
 pub(crate) mod readable;
 pub(crate) mod recovering;
 pub(crate) mod recovery;
+pub(crate) mod releases;
 pub(crate) mod removal;
 pub(crate) mod repair;
 pub(crate) mod revocation;

@@ -58,6 +58,26 @@ impl File {
 		}
 	}
 
+	/// The same file, checked out on another device, which edits it apart.
+	pub(crate) fn elsewhere(&self, devices: &mut Devices, on: usize) -> Self {
+		let name = self.path.file_name().expect("has a name").display();
+		let out = nibkeep_testkit::empty_directory(
+			env!("CARGO_TARGET_TMPDIR"),
+			&format!("{name}, checked out on {on}"),
+		);
+		let (space, at) = (devices.personal(), devices.tick());
+		let checked_out = devices.libraries[on]
+			.checkout(space, self.entity, &out, at, &mut devices.rng)
+			.expect("checks out");
+		Self {
+			entity: self.entity,
+			on,
+			checkout: checked_out.checkout,
+			path: checked_out.path,
+			versions: self.versions.clone(),
+		}
+	}
+
 	/// Records a new version of it.
 	pub(crate) fn edit(&mut self, devices: &mut Devices, version: Vec<u8>) {
 		fs::write(&self.path, &version).expect("edits");

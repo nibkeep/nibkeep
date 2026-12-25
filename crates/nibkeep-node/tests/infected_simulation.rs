@@ -61,8 +61,8 @@ use nibkeep_log::{
 };
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
-	Access, Caller, MailboxSession, MailboxState, Mailboxes, Order, OrderState, Plan, RecoveryCopy,
-	Token,
+	Access, Caller, MOST_IN_ORDER, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
+	Plan, RecoveryCopy, Token,
 };
 use nibkeep_node::{
 	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
@@ -2682,7 +2682,7 @@ impl Run {
 		(known, honest, purges, refused): (&[Known], &[ChangeId], &[ChangeId], &[Known]),
 	) -> Order {
 		let personal = self.personal();
-		match self.draw(8) {
+		match self.draw(9) {
 			0 | 1 if !purges.is_empty() => Order::Purge {
 				log: personal,
 				change: purges[self.draw(purges.len())],
@@ -2731,7 +2731,14 @@ impl Run {
 					blobs,
 				}
 			}
-			6 => Order::RemoveLog { log: personal },
+			6 => Order::ReleaseRecipes {
+				log: personal,
+				changes: (known.iter())
+					.map(|(id, _, _)| *id)
+					.take(MOST_IN_ORDER)
+					.collect(),
+			},
+			7 => Order::RemoveLog { log: personal },
 			_ => Order::Close,
 		}
 	}

@@ -97,6 +97,7 @@ const fn log_of(order: &Order) -> Option<SpaceId> {
 		Order::Purge { log, .. }
 		| Order::BadItems { log, .. }
 		| Order::Release { log, .. }
+		| Order::ReleaseRecipes { log, .. }
 		| Order::RemoveLog { log } => Some(*log),
 		Order::Close => None,
 	}
@@ -240,6 +241,18 @@ fn hide_named(
 			for sealed in blobs {
 				holds |=
 					query.query_row(params![row.id, bytes(sealed)], |row| row.get::<_, bool>(0))?;
+			}
+			return Ok(holds);
+		}
+		Order::ReleaseRecipes { changes, .. } => {
+			// Nor does it hide these: they are sent until the wait time has passed.
+			let mut query = db.prepare_cached(
+				"SELECT EXISTS (SELECT 1 FROM recipes WHERE log = ?1 AND id = ?2 AND recipe != x'')",
+			)?;
+			let mut holds = false;
+			for change in changes {
+				holds |=
+					query.query_row(params![row.id, bytes(change)], |row| row.get::<_, bool>(0))?;
 			}
 			return Ok(holds);
 		}
@@ -397,6 +410,14 @@ pub(super) fn carry_out(
 				db.prepare_cached("UPDATE blobs SET kept = 0 WHERE log = ?1 AND sealed = ?2")?;
 			for sealed in blobs {
 				temporary.execute(params![row.id, bytes(sealed)])?;
+			}
+		}
+		(Order::ReleaseRecipes { changes, .. }, Some((_, row))) => {
+			// Of those that the mailbox holds: it is asked for none that it never had.
+			let mut release =
+				db.prepare_cached("UPDATE recipes SET recipe = x'' WHERE log = ?1 AND id = ?2")?;
+			for change in changes {
+				release.execute(params![row.id, bytes(change)])?;
 			}
 		}
 		// The log is gone already.

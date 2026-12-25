@@ -37,6 +37,8 @@ Your devices then still tell the relay who they are, so that it forwards for the
 
 A mailbox keeps the changes of each space in it, and its files up to a size: 1 MiB unless you give another with `--keep`, such as `--keep 10MiB`. Documents, notes and small pictures so stay there until you release them, for any device that comes later. A larger file, as most photos and videos are, is temporary: the mailbox keeps it 30 days at most, long enough for your other devices to take it, and lets it go first when it is full.
 
+Once a file has many versions, one of your devices puts the old ones together into one smaller file, a pack. The mailbox then lets go of what the pack replaced, 30 days after one of your devices tells it to; `nib mailbox list` shows such orders. A new device still gets every version from it.
+
 ## Share a space through it
 
 Put a shared space in your mailbox, so that its members' devices sync through it too:

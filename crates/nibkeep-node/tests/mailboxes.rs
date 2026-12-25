@@ -695,6 +695,68 @@ fn two_people_share_a_space_through_a_mailbox_that_one_owns() {
 	);
 }
 
+/// Orders a mailbox something as `library`, an owner device; the order's number.
+fn order_as(library: &mut Library, relay: &TestMailbox, mailbox: MailboxId, order: Order) -> u64 {
+	let network = library.network(NetworkOptions::LOCAL).expect("starts");
+	let mut connection = network
+		.connect_mailbox(
+			relay.endpoint(),
+			&relay.addresses(),
+			Duration::from_secs(10),
+		)
+		.expect("connects");
+	let syncing = Syncing::new(library, &now);
+	let mut session = MailboxSession::hello(&mut connection, &syncing, mailbox).expect("hello");
+	let number = session.order(order).expect("orders").expect("taken");
+	session.end().expect("ends");
+	drop(syncing);
+	connection.close();
+	number
+}
+
+#[test]
+fn a_member_objects_to_the_release_of_a_file_that_nothing_replaced() {
+	let Shared {
+		mut ada,
+		mut bo,
+		space,
+		relay,
+		mailbox,
+		mut at,
+		..
+	} = shared("an objection to a release", MemberRole::Viewer);
+	let before = sealed_blobs(&ada);
+	add_file(&mut ada, space, (6, 800), at);
+	for library in [&mut ada, &mut bo] {
+		at += 1_000;
+		through_mailboxes(library, at);
+	}
+	let blobs: Vec<Hash> = (sealed_blobs(&ada).into_iter())
+		.filter(|sealed| !before.contains(sealed))
+		.collect();
+	assert_eq!(blobs.len(), 1);
+	// An infected device of Ada's, an owner device, has the mailbox release it.
+	let order = Order::Release { log: space, blobs };
+	let number = order_as(&mut ada, &relay, mailbox, order);
+	for objected in [vec![number], Vec::new()] {
+		at += 1_000;
+		assert_eq!(
+			through_mailboxes(&mut bo, at)[0].upkeep.objected,
+			objected,
+			"once"
+		);
+	}
+	let read = state(&mut ada);
+	assert_eq!(read.orders[0].due, None);
+	// Ada's own device cancels it.
+	at += 1_000;
+	assert_eq!(
+		through_mailboxes(&mut ada, at)[0].upkeep.cancelled,
+		[number]
+	);
+	assert_eq!(state(&mut ada).orders, []);
+}
+
 #[test]
 fn a_replica_objects_to_an_order_of_a_purge_that_does_not_count() {
 	let Shared {
@@ -732,27 +794,11 @@ fn a_replica_objects_to_an_order_of_a_purge_that_does_not_count() {
 		.find(|change| !before.contains(change))
 		.expect("the purge came");
 	// An infected device of Ada's, an owner device, orders the mailbox to carry it out.
-	let network = ada.network(NetworkOptions::LOCAL).expect("starts");
-	let mut connection = network
-		.connect_mailbox(
-			relay.endpoint(),
-			&relay.addresses(),
-			Duration::from_secs(10),
-		)
-		.expect("connects");
-	let syncing = Syncing::new(&mut ada, &now);
-	let mut session = MailboxSession::hello(&mut connection, &syncing, mailbox).expect("hello");
-	let number = session
-		.order(Order::Purge {
-			log: space,
-			change: purge,
-		})
-		.expect("orders")
-		.expect("taken");
-	session.end().expect("ends");
-	drop(syncing);
-	connection.close();
-	drop(network);
+	let order = Order::Purge {
+		log: space,
+		change: purge,
+	};
+	let number = order_as(&mut ada, &relay, mailbox, order);
 	// Bo objects as it syncs, once, which stops the order.
 	at += 1_000;
 	assert_eq!(

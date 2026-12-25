@@ -537,6 +537,10 @@ pub struct Syncing<'a> {
 	records: Option<Records>,
 	/// The blobs that it is to offer the mailbox that it syncs with, by space, as it read them.
 	offers: BTreeMap<SpaceId, BTreeSet<Hash>>,
+	/// The packs that it offers the mailbox besides, by space, to learn whether it holds them,
+	/// and those of them that it does.
+	packs: BTreeMap<SpaceId, BTreeSet<Hash>>,
+	packs_there: BTreeMap<SpaceId, BTreeSet<Hash>>,
 	/// The pass of removals whose challenges this sync puts to the other replica, if one is.
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
@@ -654,6 +658,8 @@ impl<'a> Syncing<'a> {
 			plan: None,
 			records: None,
 			offers: BTreeMap::new(),
+			packs: BTreeMap::new(),
+			packs_there: BTreeMap::new(),
 			removals: None,
 			received: BTreeSet::new(),
 			room_taken: BTreeSet::new(),
@@ -854,6 +860,18 @@ impl Syncing<'_> {
 			self.records = Some(self.library.sync_records(UnwrapErr(SysRng))?);
 		}
 		Ok((self.records.as_ref()).unwrap_or_else(|| unreachable!("set above")))
+	}
+
+	/// Has it offer the mailbox that it syncs with these packs of each space, whether or not
+	/// that asks for them.
+	pub(crate) fn offer_packs(&mut self, packs: BTreeMap<SpaceId, BTreeSet<Hash>>) {
+		self.packs = packs;
+	}
+
+	/// The packs of each space that it offered ([`Syncing::offer_packs`]) and that the mailbox
+	/// holds.
+	pub(crate) fn packs_there(&mut self) -> BTreeMap<SpaceId, BTreeSet<Hash>> {
+		std::mem::take(&mut self.packs_there)
 	}
 
 	/// Whether the replica holds a sealed blob of a space.
@@ -1549,8 +1567,9 @@ impl Holder for Syncing<'_> {
 	}
 
 	fn offers(&mut self, space: SpaceId, mailbox: MailboxId) -> Result<Vec<Hash>, NodeError> {
-		let offers = self.records()?.offers(mailbox, space)?;
+		let mut offers = self.records()?.offers(mailbox, space)?;
 		self.offers.insert(space, offers.iter().copied().collect());
+		offers.extend(self.packs.get(&space).into_iter().flatten());
 		Ok(offers)
 	}
 
@@ -1560,6 +1579,12 @@ impl Holder for Syncing<'_> {
 		mailbox: MailboxId,
 		blobs: &[Hash],
 	) -> Result<(), NodeError> {
+		if let Some(packs) = self.packs.get(&space) {
+			let there: Vec<Hash> = (blobs.iter().copied())
+				.filter(|sealed| packs.contains(sealed) && self.holds_blob(space, sealed))
+				.collect();
+			self.packs_there.entry(space).or_default().extend(there);
+		}
 		// Of the blobs settled, most are those that the mailbox asked for itself.
 		let Some(offers) = self.offers.get_mut(&space) else {
 			return Ok(());

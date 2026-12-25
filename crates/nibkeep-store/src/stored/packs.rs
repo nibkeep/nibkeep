@@ -141,26 +141,47 @@ pub struct Spare {
 	pub(crate) settled: BTreeMap<StatementId, u64>,
 }
 
+/// Tells of sealed blobs whether something else holds them.
+type IsThere<'a> = &'a dyn Fn(&Hash) -> bool;
+
 /// Which packs are taken to be there, and which other sealed blobs.
 #[derive(Clone, Copy)]
 enum View<'a> {
 	/// Those that the replica holds.
 	Here,
-	/// Those of these that the replica read back.
-	Elsewhere(&'a dyn Fn(&Hash) -> bool),
-	/// The blobs that the replica holds, with every pack that it could fetch, each taken to
-	/// give what it covers.
-	Fetched,
+	/// Those of these packs that the replica read back, and these blobs.
+	Elsewhere {
+		packs: IsThere<'a>,
+		blobs: IsThere<'a>,
+	},
+	/// The blobs that the replica holds, with the packs that it did not read back: each that it
+	/// holds, or may be without, as this says by the pack's length, is taken to give what it
+	/// covers.
+	Supposing(&'a dyn Fn(Option<u64>) -> bool),
+}
+
+/// The contents that recipes name.
+#[derive(Default)]
+struct Named {
+	contents: BTreeSet<Hash>,
+	/// Whether there are recipes that this replica cannot read, which may name any other.
+	and_more: bool,
+}
+
+impl Named {
+	fn may_name(&self, content: &Hash) -> bool {
+		self.and_more || self.contents.contains(content)
+	}
 }
 
 /// The packs of a space's files, and what this replica knows of them. It keeps what it looked
 /// up, so each is for one thing to be done.
 pub struct Packs<'a> {
-	stored: &'a StoredLog,
+	pub(super) stored: &'a StoredLog,
 	keys: &'a SpaceKeys,
 	view: View<'a>,
 	of_files: RefCell<BTreeMap<EntityId, Rc<[Known]>>>,
-	named: RefCell<BTreeMap<EntityId, Rc<BTreeSet<Hash>>>>,
+	named: RefCell<BTreeMap<EntityId, Rc<Named>>>,
 	/// New texts that were sealed apart, by the content of the version that each is of.
 	texts: BTreeMap<Hash, Vec<Hash>>,
 	/// Whether each entity only records where a copy of a file is.
@@ -193,7 +214,11 @@ impl Known {
 
 	/// Its place among the packs of its file: the one that covers most versions goes first.
 	fn place(&self) -> (std::cmp::Reverse<usize>, Hash) {
-		let covers = (self.found.as_ref()).map_or(0, |row| row.versions.len() + row.rest.len());
+		let covers = match (&self.found, &self.supposed) {
+			(Some(row), _) => row.versions.len() + row.rest.len(),
+			(None, Some(supposed)) => supposed.len(),
+			(None, None) => 0,
+		};
 		(std::cmp::Reverse(covers), self.content)
 	}
 }
@@ -232,22 +257,27 @@ impl Packs<'_> {
 		}
 		match self.view {
 			View::Here => {}
-			View::Elsewhere(is_there) => {
+			View::Elsewhere { packs, .. } => {
 				for pack in &mut known {
 					let read_back = (pack.found.as_ref()).and_then(|found| found.sealed);
-					pack.held = read_back.filter(is_there);
+					pack.held = read_back.filter(packs);
 				}
 			}
-			View::Fetched => self.suppose(file, &mut known)?,
+			View::Supposing(may_lack) => self.suppose((file, &mut known), may_lack)?,
 		}
 		let known: Rc<[Known]> = known.into();
 		self.of_files.borrow_mut().insert(file, Rc::clone(&known));
 		Ok(known)
 	}
 
-	/// Takes the packs of a file that the replica does not hold to be there: each gives what
-	/// came back from it once, or what it covers.
-	fn suppose(&self, file: EntityId, known: &mut [Known]) -> Result<(), StoreError> {
+	/// Takes the packs of a file that the replica did not read back to be there, those that it
+	/// holds and those that it may lack: each gives what came back from it once, or what it
+	/// covers.
+	fn suppose(
+		&self,
+		(file, known): (EntityId, &mut [Known]),
+		may_lack: &dyn Fn(Option<u64>) -> bool,
+	) -> Result<(), StoreError> {
 		if known.iter().all(|pack| pack.held.is_some()) {
 			return Ok(());
 		}
@@ -258,6 +288,10 @@ impl Packs<'_> {
 			else {
 				continue;
 			};
+			let mut copies = self.stored.copies_of_pack(&of.content, None);
+			if !may_lack(of.length) && copies.next().is_none() {
+				continue;
+			}
 			let read_back = (pack.found.as_ref()).filter(|found| found.sealed.is_some());
 			pack.supposed = Some(if let Some(found) = read_back {
 				found.versions.clone()
@@ -277,8 +311,8 @@ impl Packs<'_> {
 			.map(|(sealed, _)| *sealed)
 			.filter(|sealed| !log.is_secret_blob(sealed))
 			.filter(|sealed| match self.view {
-				View::Elsewhere(is_there) => is_there(sealed),
-				View::Here | View::Fetched => self.stored.blobs.has(sealed),
+				View::Elsewhere { blobs, .. } => blobs(sealed),
+				View::Here | View::Supposing(_) => self.stored.blobs.has(sealed),
 			})
 	}
 
@@ -313,7 +347,7 @@ impl Packs<'_> {
 	}
 
 	/// As [`Packs::needs_no_recipe`] says.
-	fn is_recipe_spare(&self, change: Hash) -> Result<bool, StoreError> {
+	pub(super) fn is_recipe_spare(&self, change: Hash) -> Result<bool, StoreError> {
 		let stated = self.stored.contents_stated_by(change, self.keys)?;
 		for (_, content) in &stated {
 			if !self.is_given_wherever_stated(content)? {
@@ -323,18 +357,28 @@ impl Packs<'_> {
 		Ok(!stated.is_empty())
 	}
 
+	/// Whether the recipe of a version may be there: something else may hold one that this
+	/// replica let go of, or that did not come here yet.
+	fn may_have_recipe(&self, version: &Version) -> Result<bool, StoreError> {
+		let is_here = self.stored.file().recipe_len(version.number)?.is_some();
+		let elsewhere = matches!(self.view, View::Elsewhere { .. });
+		Ok(is_here || (elsewhere && self.stored.file().is_recipe_elsewhere(version.number)?))
+	}
+
 	/// The contents that the recipes of a file's versions name, those that something needs.
-	fn named(&self, file: EntityId) -> Result<Rc<BTreeSet<Hash>>, StoreError> {
+	fn named(&self, file: EntityId) -> Result<Rc<Named>, StoreError> {
 		if let Some(named) = self.named.borrow().get(&file) {
 			return Ok(Rc::clone(named));
 		}
-		let mut named = BTreeSet::new();
+		let mut named = Named::default();
 		for version in self.stored.versions_of(file)? {
-			if self.stored.file().recipe_len(version.number)?.is_some()
-				&& !self.is_recipe_spare(version.change)?
-				&& let Some(recipe) = self.stored.recipe_with(version.change, self.keys)?
-			{
-				named.extend(recipe.contents().iter().copied());
+			if !self.may_have_recipe(&version)? || self.is_recipe_spare(version.change)? {
+				continue;
+			}
+			if let Some(recipe) = self.stored.recipe_with(version.change, self.keys)? {
+				(named.contents).extend(recipe.contents().iter().copied());
+			} else if self.stored.file().recipe_len(version.number)?.is_none() {
+				named.and_more = true;
 			}
 		}
 		let named = Rc::new(named);
@@ -379,7 +423,7 @@ impl Packs<'_> {
 			return Ok(false);
 		}
 		for file in files {
-			if self.named(file)?.contains(content) {
+			if self.named(file)?.may_name(content) {
 				return Ok(false);
 			}
 		}
@@ -415,7 +459,8 @@ impl Packs<'_> {
 		let Some(this) = packs.iter().find(|known| known.statement == statement) else {
 			return Ok(false);
 		};
-		let came_back = (this.found.as_ref()).map(|found| &found.versions);
+		let found = (this.found.as_ref()).map(|found| &found.versions);
+		let came_back = this.supposed.as_ref().or(found);
 		let place = this.place();
 		Ok(came_back.is_some_and(|versions| {
 			!versions.is_empty()
@@ -494,9 +539,7 @@ impl Packs<'_> {
 			if !self.is_given(file, version.statement)? {
 				continue;
 			}
-			if self.stored.file().recipe_len(version.number)?.is_some()
-				&& self.is_recipe_spare(version.change)?
-			{
+			if self.may_have_recipe(&version)? && self.is_recipe_spare(version.change)? {
 				spare.recipes.insert(ChangeId::from_hash(version.change));
 			}
 			candidates.insert(version.content);
@@ -642,7 +685,19 @@ impl StoredLog {
 	/// if all that a pack covers came back from it.
 	#[must_use]
 	pub fn packs_if_fetched<'a>(&'a self, keys: &'a SpaceKeys) -> Packs<'a> {
-		self.packs_as(View::Fetched, keys)
+		self.packs_as(View::Supposing(&|_| true), keys)
+	}
+
+	/// The packs of the space's files, with those that this replica did not read back: each that
+	/// it holds, or may be without, as `may_lack` says by a pack's length, if the statement gives
+	/// it, is taken to give all that it covers.
+	#[must_use]
+	pub fn packs_supposing<'a>(
+		&'a self,
+		may_lack: &'a dyn Fn(Option<u64>) -> bool,
+		keys: &'a SpaceKeys,
+	) -> Packs<'a> {
+		self.packs_as(View::Supposing(may_lack), keys)
 	}
 
 	/// The packs of the space's files that something else holds, such as a backup, whose sealed
@@ -653,7 +708,20 @@ impl StoredLog {
 		is_there: &'a dyn Fn(&Hash) -> bool,
 		keys: &'a SpaceKeys,
 	) -> Packs<'a> {
-		self.packs_as(View::Elsewhere(is_there), keys)
+		let (packs, blobs) = (is_there, is_there);
+		self.packs_as(View::Elsewhere { packs, blobs }, keys)
+	}
+
+	/// The packs of the space's files that a mailbox holds, whose sealed blobs `is_there` tells:
+	/// only those that this replica read back count. It may hold any other blob, and any recipe.
+	#[must_use]
+	pub fn packs_in_mailbox<'a>(
+		&'a self,
+		is_there: &'a dyn Fn(&Hash) -> bool,
+		keys: &'a SpaceKeys,
+	) -> Packs<'a> {
+		let (packs, blobs): (_, IsThere<'_>) = (is_there, &|_| true);
+		self.packs_as(View::Elsewhere { packs, blobs }, keys)
 	}
 
 	fn packs_as<'a>(&'a self, view: View<'a>, keys: &'a SpaceKeys) -> Packs<'a> {
