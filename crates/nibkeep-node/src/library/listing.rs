@@ -1,11 +1,12 @@
 //! Listing the things of a space that meet conditions, in the order of a field.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Decimal, FieldName, Languages, State, TypeName, Types, Value};
+use nibkeep_std::FOLDER;
 use nibkeep_time::{Day, Start};
 
 use super::Library;
@@ -13,6 +14,7 @@ use super::entities::{
 	Listed, PART, display_name, kept_apart, listed_from, name_on, things, with_type,
 };
 use super::links::may_link;
+use super::places::FolderHere;
 use crate::NodeError;
 
 /// What [`Library::list`] lists: the things of a space, or of a type, that meet every
@@ -57,6 +59,10 @@ impl Library {
 	/// listing asks for, as they are on its day, or else `today`, ordered by name without
 	/// regard to case, unnamed ones last, unless the listing orders them by a field.
 	///
+	/// Folders are listed as a place shows them: not those in a deleted folder, and a deleted
+	/// one while something that came later is in it. Unless the listing is of another day,
+	/// each says where it is, and they are ordered by their paths.
+	///
 	/// # Errors
 	///
 	/// Returns an error if the library has no such space, or the space cannot be read.
@@ -70,7 +76,14 @@ impl Library {
 		let state = open.stored.log().state();
 		let known = (&open.types, &self.languages);
 		let day = listing.on.unwrap_or(today);
-		let mut listed = if listing.conditions.is_empty() {
+		let folders = match &listing.of_type {
+			Some(of_type) if *of_type == FOLDER => Some(self.whereabouts(space)?),
+			_ => None,
+		};
+		let mut listed = if let (Some(folders), true) = (&folders, listing.conditions.is_empty()) {
+			let ids = folders.keys().copied().collect();
+			listed_from(state, known.0, known.1, (ids, PART))?
+		} else if listing.conditions.is_empty() {
 			self.entities(space, listing.of_type.as_ref())?
 		} else {
 			open.stored.reading(|stored| {
@@ -96,21 +109,25 @@ impl Library {
 				}
 				let candidates = match (candidates, &listing.of_type) {
 					(Some(candidates), _) => candidates,
-					(None, Some(of_type)) => with_type(stored, of_type)?,
+					(None, Some(of_type)) => match &folders {
+						Some(folders) => folders.keys().copied().collect(),
+						None => with_type(stored, of_type)?,
+					},
 					(None, None) => things(state)?,
 				};
 				let mut kept = BTreeSet::new();
 				for entity in candidates {
 					let entity = state.canonical(entity)?;
-					if kept.contains(&entity)
-						|| state.is_deleted(entity)?
-						|| kept_apart(state, entity)?
-					{
+					if kept.contains(&entity) || kept_apart(state, entity)? {
 						continue;
 					}
-					if let Some(of_type) = &listing.of_type
-						&& !state.types(entity)?.contains(of_type)
-					{
+					let fits = match (&folders, &listing.of_type) {
+						(Some(folders), _) => folders.contains_key(&entity),
+						(None, _) if state.is_deleted(entity)? => false,
+						(None, Some(of_type)) => state.types(entity)?.contains(of_type),
+						(None, None) => true,
+					};
+					if !fits {
 						continue;
 					}
 					let mut holds = true;
@@ -139,6 +156,8 @@ impl Library {
 				let name = entity.name.as_deref().map(str::to_lowercase);
 				(name.is_none(), name, entity.id)
 			});
+		} else if let Some(folders) = folders {
+			say_where(&mut listed, folders);
 		}
 		let Some(field) = &listing.order_by else {
 			return Ok(listed);
@@ -159,6 +178,20 @@ impl Library {
 			Ok(keyed.into_iter().map(|(_, entity)| entity).collect())
 		})
 	}
+}
+
+/// Says of each folder listed where it is, and orders them by their paths, name by name
+/// without regard to case, those without one last.
+fn say_where(listed: &mut [Listed], mut folders: BTreeMap<EntityId, FolderHere>) {
+	for entity in &mut *listed {
+		entity.whereabouts = folders.remove(&entity.id);
+	}
+	listed.sort_by_cached_key(|entity| {
+		let path = (entity.whereabouts.as_ref()).and_then(|at| at.path.as_deref());
+		let names: Option<Vec<_>> =
+			path.map(|path| path.split('/').map(str::to_lowercase).collect());
+		(names.is_none(), names, entity.id)
+	});
 }
 
 impl Library {

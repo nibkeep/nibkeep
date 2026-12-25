@@ -16,6 +16,7 @@ use nibkeep_model::{
 use nibkeep_store::{StateFile, StoredLog};
 use nibkeep_time::{Day, Edtf, Presence, Timestamp};
 
+use super::places::FolderHere;
 use super::{Library, policies};
 use crate::NodeError;
 
@@ -339,6 +340,8 @@ pub struct Listed {
 	/// Of an entity that a search found through a link, rather than by its own words, the
 	/// entity that it was found through.
 	pub via: Option<EntityId>,
+	/// Of a folder in a list of folders as they are today, where it is.
+	pub whereabouts: Option<FolderHere>,
 }
 
 /// The first entities that a search finds, and how many more there are, as
@@ -1435,6 +1438,7 @@ where
 			name: display_name(state, types, languages, id)?,
 			types: state.types(id)?.into_iter().collect(),
 			via: None,
+			whereabouts: None,
 		});
 	}
 	sort_listed(&mut listed);

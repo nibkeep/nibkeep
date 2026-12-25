@@ -203,6 +203,33 @@ where
 		Ok(level.first().map(|(folder, _)| *folder))
 	}
 
+	/// Every folder of the space that is there, with its path from the top, or none if it has
+	/// none ([`NoPath`]) or is in a folder that has none. Folders of one path are shown as one.
+	///
+	/// It reads no file, but those in a deleted folder, which stays while something in it does.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn folder_paths(&self) -> Result<BTreeMap<EntityId, Option<String>>, C::Error> {
+		let mut paths = BTreeMap::new();
+		let mut unread = vec![(self.top(), Taken::new(), Some(String::new()), 0)];
+		while let Some((folder, taken, path, depth)) = unread.pop() {
+			for &inside in self.folders_in(folder) {
+				let child = self.child(inside, Kind::Folder, &taken)?;
+				if !self.is_shown(&child)? {
+					continue;
+				}
+				let taken = child.taken.clone();
+				let path = (path.as_deref())
+					.and_then(|path| Found::in_folder(child, None, path, depth).path.ok());
+				paths.insert(inside, path.clone());
+				unread.push((inside, taken, path, depth + 1));
+			}
+		}
+		Ok(paths)
+	}
+
 	/// The folders shown as one with `folder`, each with the deletions that take it, in the
 	/// order they were made; and whether `folder` is deleted, with all it holds. A folder that
 	/// is deleted, or whose name no path can hold, is shown with no other.

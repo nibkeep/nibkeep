@@ -213,6 +213,14 @@ impl World {
 		folders.folder_at(path).infallible()
 	}
 
+	/// The folders that a device shows, with their paths from the top.
+	pub(crate) fn folder_paths(&self, of: &Device) -> BTreeMap<EntityId, Option<String>> {
+		let state = self.state(of);
+		let here = self.here(of);
+		let folders = Folders::read(&state, self.space, &here).infallible();
+		folders.folder_paths().infallible()
+	}
+
 	/// The home of something, as a device has it.
 	pub(crate) fn home(&self, of: &Device, entity: EntityId) -> EntityId {
 		let state = self.state(of);

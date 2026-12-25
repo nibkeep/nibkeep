@@ -1385,6 +1385,92 @@ fn a_folder_that_holds_something_is_not_deleted_unseen() {
 		.expect("deletes the other");
 }
 
+/// The path, the folder on this device, and the one it lies in, of every folder that
+/// `nib --json list` lists with these arguments.
+fn whereabouts(test: &mut Test, arguments: &[&str]) -> Vec<[Option<String>; 3]> {
+	let listed = test.json(&[&["list", "folder"], arguments].concat());
+	(listed.as_array().expect("a list").iter())
+		.map(|folder| ["path", "root", "within"].map(|key| folder[key].as_str().map(str::to_owned)))
+		.collect()
+}
+
+#[test]
+fn folders_are_listed_by_their_paths_with_where_this_device_keeps_them() {
+	let mut test = library("folders listed");
+	let here = test.here.clone();
+	write(&here, "Work/src/main.rs", "fn main() {}\n");
+	test.nib(&["init", "Work", "--yes"]).expect("starts");
+	test.nib(&["new", "std.folder", "name=Home"])
+		.expect("makes a folder");
+	write(&here, "elsewhere/src/index.html", "<h1>\n");
+	test.nib(&["init", "elsewhere", "--in", "Home", "--yes"])
+		.expect("adds it");
+	let at = |folder: &str| here.join(folder).display().to_string();
+	let (work, elsewhere) = (at("Work"), at("elsewhere"));
+	assert_eq!(
+		ids_hidden(&test.nib(&["list", "folder"]).expect("lists")),
+		format!(
+			"<id>  Home                std.folder\n\
+			 <id>  Home/elsewhere      std.folder  (here in {elsewhere})\n\
+			 <id>  Home/elsewhere/src  std.folder\n\
+			 <id>  Work                std.folder  (here in {work})\n\
+			 <id>  Work/src            std.folder\n"
+		)
+	);
+	let some = |text: &str| Some(text.to_owned());
+	assert_eq!(
+		whereabouts(&mut test, &[]),
+		[
+			[some("Home"), None, None],
+			[some("Home/elsewhere"), some(&elsewhere), None],
+			[some("Home/elsewhere/src"), None, some(&elsewhere)],
+			[some("Work"), some(&work), None],
+			[some("Work/src"), None, some(&work)],
+		]
+	);
+	// Those that meet a condition say it too.
+	assert_eq!(
+		whereabouts(&mut test, &["--where", "name=src"]),
+		[
+			[some("Home/elsewhere/src"), None, some(&elsewhere)],
+			[some("Work/src"), None, some(&work)],
+		]
+	);
+	// As they were on a day, folders go by their names then, and say nothing of today.
+	let then = test.json(&["list", "folder", "--on", "2100-01-01"]);
+	assert_eq!(then.as_array().expect("a list").len(), 5);
+	assert!(then[0].get("path").is_none(), "{then}");
+	// So do lists of anything else.
+	let all = test.json(&["list"]);
+	let files = test.json(&["list", "std.file"]);
+	assert!(all[0].get("path").is_none(), "{all}");
+	assert!(files[0].get("path").is_none(), "{files}");
+}
+
+#[test]
+fn a_folder_in_a_deleted_one_is_not_listed() {
+	let mut test = library("folders listed, deleted");
+	let here = test.here.clone();
+	test.nib(&["space", "new", "Household"]).expect("makes");
+	test.nib(&["clone", "Household"]).expect("clones it");
+	let household = here.join("Household");
+	test.here.clone_from(&household);
+	write(&household, "Trips/2025/plan.md", "Plan\n");
+	write(&household, "Trips/2026/plan.md", "Another\n");
+	write(&household, "Recipes/soup.md", "Soup\n");
+	test.nib(&["commit", "-m", "Start"]).expect("commits");
+	let within = Some(household.display().to_string());
+	let folder = |path: &str| [Some(path.to_owned()), None, within.clone()];
+	let listed = ["Recipes", "Trips", "Trips/2025", "Trips/2026"].map(folder);
+	assert_eq!(whereabouts(&mut test, &["--space", "Household"]), listed);
+	fs::remove_dir_all(household.join("Trips")).expect("deletes");
+	test.nib(&["commit", "-m", "No trips"]).expect("commits");
+	assert_eq!(
+		whereabouts(&mut test, &["--space", "Household"]),
+		[folder("Recipes")]
+	);
+}
+
 #[test]
 fn a_whole_space_is_cloned_by_its_name() {
 	let mut test = library("place of a space");

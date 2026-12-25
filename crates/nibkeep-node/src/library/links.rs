@@ -267,6 +267,7 @@ where
 			name: display_name(state, types, languages, id)?,
 			types: kinds.into_iter().collect(),
 			via,
+			whereabouts: None,
 		})
 	};
 	// Every hit is seen, so that an origin or a checkout is never found, through links
