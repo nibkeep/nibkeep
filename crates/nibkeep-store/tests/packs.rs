@@ -1,12 +1,12 @@
 //! Packs of a file's versions: that every version comes back from one, what a replica then does
 //! without, and that it does without nothing that something still needs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nibkeep_base::{ChangeId, Hash, StatementId};
+use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
 use nibkeep_model::{Operation, Qualifiers, Statement, Value};
 use nibkeep_std::{HOLDS, PACK};
-use nibkeep_store::{Made, StoreError, StoredLog};
+use nibkeep_store::{Made, Packed, Spare, StoreError, StoredLog};
 use nibkeep_testkit::noise;
 use nibkeep_versions::Packing;
 use proptest::prelude::*;
@@ -21,28 +21,29 @@ const ON: &dyn Fn() -> bool = &|| false;
 impl Device {
 	fn pack(&mut self, stored: &mut StoredLog, file: &File) -> Option<Made> {
 		let by = (&self.author, &self.keys);
-		stored
-			.pack_versions(by, file.entity, (start(), ON), &mut self.rng)
-			.expect("packs")
+		let packed = stored.pack_versions(by, (file.entity, 0), (start(), ON), &mut self.rng);
+		match packed.expect("packs") {
+			Packed::Made(made) => Some(made),
+			Packed::Not => None,
+			Packed::TooLittle => panic!("no length was asked for"),
+		}
 	}
 
 	fn take_in(&self, stored: &mut StoredLog) -> usize {
-		(stored.take_in_packs(&self.keys, KEEPS, ON).expect("reads")).len()
+		(stored
+			.take_in_packs(&self.keys, KEEPS, (u64::MAX, ON))
+			.expect("reads"))
+		.len()
 	}
 
 	/// Lets go of all that packs make spare: how many recipes and blobs went.
 	fn spare(&self, stored: &mut StoredLog) -> (usize, usize) {
 		let spare = stored.packs(&self.keys).spare().expect("reads");
 		let recipes = stored
-			.drop_spare_recipes(&self.keys, &spare.recipes)
+			.drop_spare_recipes(&self.keys, &spare)
 			.expect("drops");
 		assert_eq!(recipes, spare.recipes.len());
-		let sealed: Vec<Hash> = (stored.sealed_blobs().expect("lists").into_iter())
-			.filter(|sealed| {
-				let content = stored.log().content_of_sealed(sealed).expect("is known");
-				spare.contents.contains(&content)
-			})
-			.collect();
+		let sealed: Vec<Hash> = spare.blobs.into_keys().collect();
 		for sealed in &sealed {
 			let holds = stored.holds_what_it_says(sealed, ON).expect("reads");
 			assert_eq!(holds, Some(true));
@@ -70,6 +71,11 @@ impl Device {
 		}
 		versions
 	}
+}
+
+/// The contents of the sealed blobs that are spare.
+fn contents_of(spare: &Spare) -> Vec<Hash> {
+	spare.blobs.values().copied().collect()
 }
 
 /// Sends another device of the space what it lacks: the changes with their recipes, and the
@@ -101,6 +107,14 @@ fn hand_over(
 				.expect("keeps it");
 		}
 	}
+}
+
+/// The statements of a file's versions.
+fn contents_stated(stored: &StoredLog, file: EntityId) -> Vec<StatementId> {
+	use nibkeep_model::storage::Statements as _;
+	(stored.log().state().storage())
+		.of_field(file, &CONTENT)
+		.expect("reads")
 }
 
 /// The changes that the replica says it lacks something of.
@@ -224,13 +238,189 @@ fn a_replica_that_comes_later_needs_no_recipes_once_it_has_the_pack() {
 		!packs.contains(content)
 	});
 	let short = |length: Option<u64>| length.is_some_and(|length| length < made.length);
-	let read = received.take_in_packs(&tablet.keys, &short, ON);
+	let read = received.take_in_packs(&tablet.keys, &short, (u64::MAX, ON));
 	assert_eq!(read.expect("reads").len(), 0);
 	assert_eq!(incomplete(&received), 0, "it asks nobody for the recipes");
 	assert_eq!(tablet.spare(&mut received), (0, 0));
 	// Until it is to keep it.
 	assert_eq!(tablet.take_in(&mut received), 0);
 	assert_eq!(incomplete(&received), recipes);
+}
+
+#[test]
+fn a_long_pack_is_fetched_while_it_could_make_a_blob_spare() {
+	let mut phone = Device::new("packs long");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	phone.edit(&mut stored, &mut file, ("the page", 60));
+	let laptop = phone.another("packs long, received");
+	let mut received = laptop.open();
+	hand_over(&stored, (&laptop, &mut received), |_| true);
+	let longer = |stored: &StoredLog, most: u64| {
+		let packs = stored.packs_if_fetched(&laptop.keys);
+		packs.longer_than(most).expect("reads")
+	};
+	assert_eq!(longer(&received, 0).len(), 0);
+	let made = phone.pack(&mut stored, &file).expect("makes one");
+	let pack = *packs(&stored).first().expect("it is stated");
+	// The laptop holds the old blobs, and only hears of the pack.
+	hand_over(&stored, (&laptop, &mut received), |content| {
+		*content != pack
+	});
+	assert_eq!(longer(&received, made.length), [].into());
+	assert_eq!(longer(&received, made.length - 1), [(pack, true)].into());
+	assert_eq!(laptop.spare(&mut received), (0, 0), "it has none yet");
+	hand_over(&stored, (&laptop, &mut received), |_| true);
+	let whole = received.take_in_packs(&laptop.keys, KEEPS, (made.length / 100, ON));
+	assert_eq!(whole.expect("reads").len(), 0, "it is left for later");
+	assert_eq!(longer(&received, 0), [(pack, true)].into());
+	assert_eq!(laptop.take_in(&mut received), 1);
+	assert_eq!(longer(&received, 0), [(pack, true)].into());
+	let (_, gone) = laptop.spare(&mut received);
+	assert!(gone > 1, "{gone}");
+	// Nothing keeps it now but the versions themselves.
+	assert_eq!(longer(&received, 0), [(pack, false)].into());
+}
+
+#[test]
+fn something_else_does_without_what_its_own_packs_give() {
+	let mut phone = Device::new("packs elsewhere");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	phone.edit(&mut stored, &mut file, ("the page", 60));
+	let mut there: BTreeSet<Hash> = stored.sealed_blobs().expect("lists").into_iter().collect();
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	let here = stored.packs(&phone.keys).spare().expect("reads");
+	assert!(here.blobs.len() > 1);
+	let elsewhere = |there: &BTreeSet<Hash>| {
+		let is_there = |sealed: &Hash| there.contains(sealed);
+		let packs = stored.packs_elsewhere(&is_there, &phone.keys);
+		let change = here.recipes.first().expect("one is spare");
+		(
+			packs.spare().expect("reads").blobs,
+			packs.needs_no_recipe(*change).expect("reads"),
+		)
+	};
+	assert_eq!(elsewhere(&there), ([].into(), false), "it has no pack");
+	let pack = *packs(&stored).first().expect("it is stated");
+	there.extend((stored.log().blob_keys(&pack)).map(|(sealed, _)| *sealed));
+	assert_eq!(elsewhere(&there), (here.blobs.clone(), true));
+	let one = *here.blobs.first_key_value().expect("one is spare").0;
+	there.remove(&one);
+	assert_eq!(elsewhere(&there).0.len(), here.blobs.len() - 1);
+}
+
+#[test]
+fn files_with_many_loose_versions_are_found_until_they_are_packed() {
+	let mut phone = Device::new("packs loose");
+	let mut stored = phone.open();
+	let mut page = phone.file();
+	phone.edit(&mut stored, &mut page, ("the page", 80));
+	// One that is another content each time.
+	let mut video = phone.file();
+	for take in 0..8 {
+		phone.save(
+			&mut stored,
+			&mut video,
+			&noise(&format!("take {take}"), 30_000),
+		);
+	}
+	let blobs = stored.sealed_blobs().expect("lists").len();
+	let mut small = phone.file();
+	phone.save(&mut stored, &mut small, b"once");
+	phone.save(&mut stored, &mut small, b"twice");
+	let with = |stored: &StoredLog, least| {
+		let found: BTreeMap<_, _> = (stored.with_versions(least).expect("reads"))
+			.into_iter()
+			.map(|(file, counts)| (file, (counts.versions, counts.packs)))
+			.collect();
+		found
+	};
+	let mut all = [
+		(page.entity, (80, 0)),
+		(video.entity, (8, 0)),
+		(small.entity, (2, 0)),
+	];
+	assert_eq!(with(&stored, 1), all.into());
+	assert_eq!(with(&stored, 2), all[..2].iter().copied().collect());
+	assert_eq!(with(&stored, 80), [].into());
+	let loose = |stored: &StoredLog, file: &File| {
+		let loose = stored.loose_versions(file.entity, &phone.keys);
+		loose.expect("reads").expect("is a file")
+	};
+	let found = [loose(&stored, &page), loose(&stored, &video)];
+	assert_eq!(found[0].blobs + found[1].blobs, blobs - 2, "not the newest");
+	assert!(found[0].versions > found[0].blobs, "{found:?}");
+	assert_eq!((found[1].versions, found[1].blobs), (7, 7));
+	for found in &found {
+		let times = found.sealed / found.newest;
+		assert!((1..=found.blobs as u64).contains(&times), "{found:?}");
+		assert!(found.length > found.sealed / 2, "{found:?}");
+		assert!(found.is_all && found.last.is_some(), "{found:?}");
+	}
+	let by = (&phone.author, &phone.keys);
+	let mut pack = |stored: &mut StoredLog, file: &File, shrinks_by| {
+		let packed =
+			stored.pack_versions(by, (file.entity, shrinks_by), (start(), ON), &mut phone.rng);
+		packed.expect("packs")
+	};
+	assert_eq!(pack(&mut stored, &video, 2), Packed::TooLittle);
+	assert_eq!(pack(&mut stored, &video, 1), Packed::TooLittle);
+	assert_eq!(pack(&mut stored, &small, 1), Packed::Not);
+	let Packed::Made(made) = pack(&mut stored, &page, 2) else {
+		panic!("is not packed");
+	};
+	assert!(made.sealed <= made.replaces / 2, "{made:?}");
+	let packed = loose(&stored, &page);
+	assert_eq!((packed.blobs, packed.sealed), (0, 0));
+	assert!(
+		packed.versions < 5,
+		"recipes over what the newest is read from: {packed:?}"
+	);
+	all[0].1 = (80, 1);
+	assert_eq!(with(&stored, 1), all.into(), "a packed version stays one");
+}
+
+#[test]
+fn a_purge_takes_the_packs_of_a_version_and_leaves_the_others_without_them() {
+	let mut phone = Device::new("packs purged");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let (mut versions, mut statements) = (Vec::new(), Vec::new());
+	let mut content = page(300);
+	for edit in 0..60 {
+		content = content.replace(&format!("Line {edit} of"), &format!("Row {edit} of"));
+		phone.save(&mut stored, &mut file, content.as_bytes());
+		versions.push(Hash::of(content.as_bytes()));
+		statements.push(file.newest.expect("it was saved").1);
+	}
+	let made = phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	phone.spare(&mut stored);
+	let covering = |purged: &[StatementId]| stored.packs_covering(purged).expect("reads");
+	let newest = *statements.last().expect("there are some");
+	assert_eq!(covering(&[newest]), []);
+	assert_eq!(covering(&statements).len(), 1);
+	let packs = covering(&statements[3..4]);
+	let [(_, pack)] = packs[..] else {
+		panic!("one covers it: {packs:?}");
+	};
+	let left = stored
+		.left_without_source(
+			&[statements[3], packs[0].0],
+			&BTreeSet::from([versions[3], pack]),
+			&phone.keys,
+		)
+		.expect("reads");
+	let packed: BTreeSet<Hash> = versions[..made.versions].iter().copied().collect();
+	assert_eq!(left.len(), made.versions - 1);
+	assert!(left.is_subset(&packed) && !left.contains(&versions[3]));
+	// A purge of the pack alone leaves every version that it held.
+	let left = stored
+		.left_without_source(&[packs[0].0], &BTreeSet::from([pack]), &phone.keys)
+		.expect("reads");
+	assert_eq!(left, packed);
 }
 
 #[test]
@@ -328,7 +518,7 @@ fn a_pack_that_does_not_give_a_version_makes_nothing_of_it_spare() {
 		.expect("commits");
 	assert_eq!(phone.take_in(&mut stored), 1);
 	let spare = stored.packs(&phone.keys).spare().expect("reads");
-	assert_eq!(spare.contents, BTreeSet::from([Hash::of(&versions[0])]));
+	assert_eq!(contents_of(&spare), [Hash::of(&versions[0])]);
 	assert_eq!(phone.spare(&mut stored), (0, 1));
 	for version in &versions {
 		phone.read(&stored, version).expect("opens");
@@ -349,17 +539,34 @@ fn what_something_else_needs_stays() {
 		phone.save(&mut stored, &mut file, version);
 	}
 	// Another file holds the first, an album's cover is the second, and the file goes back to
-	// the third.
+	// the third. A checkout once held the fourth, of which a thumbnail was made, and neither
+	// needs it.
 	let hash = |n: usize| Hash::of(&versions[n]);
 	let mut other = phone.file();
 	phone.save(&mut stored, &mut other, &versions[0]);
-	let cover = Statement::new(
-		phone.rng.statement_id(),
-		phone.rng.entity_id(),
-		nibkeep_model::FieldName::from_static("app.example.cover"),
-		Value::content_of(hash(1), 5_000),
-	);
-	let operations = vec![Operation::assert(cover)];
+	let checkout = phone.rng.entity_id();
+	let mut operations = Vec::new();
+	for (entity, field, value) in [
+		(
+			phone.rng.entity_id(),
+			nibkeep_model::FieldName::from_static("app.example.cover"),
+			Value::content_of(hash(1), 5_000),
+		),
+		(
+			checkout,
+			nibkeep_model::fields::TYPE,
+			Value::Text(nibkeep_std::CHECKOUT.to_string()),
+		),
+		(checkout, CONTENT, Value::content_of(hash(3), 5_000)),
+		(
+			phone.rng.entity_id(),
+			nibkeep_std::THUMBNAIL_OF,
+			Value::content(hash(3)),
+		),
+	] {
+		let statement = Statement::new(phone.rng.statement_id(), entity, field, value);
+		operations.push(Operation::assert(statement));
+	}
 	stored
 		.commit(
 			&phone.author,
@@ -374,8 +581,49 @@ fn what_something_else_needs_stays() {
 	phone.take_in(&mut stored);
 	phone.save(&mut stored, &mut file, &versions[2]);
 	let spare = stored.packs(&phone.keys).spare().expect("reads");
-	assert_eq!(spare.contents, BTreeSet::from([hash(3)]));
+	assert_eq!(contents_of(&spare), [hash(3)]);
 	assert_eq!(phone.spare(&mut stored), (0, 1));
+	for version in &versions {
+		phone.read(&stored, version).expect("opens");
+	}
+}
+
+#[test]
+fn what_becomes_spare_later_is_found() {
+	let mut phone = Device::new("packs later");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let versions: Vec<Vec<u8>> = (0..5)
+		.map(|n| noise(&format!("version {n}"), 5_000))
+		.collect();
+	for version in &versions {
+		phone.save(&mut stored, &mut file, version);
+	}
+	let mut other = phone.file();
+	phone.save(&mut stored, &mut other, &versions[0]);
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	assert_eq!(phone.spare(&mut stored), (0, 3));
+	// Noted, so that it is not looked at again.
+	assert_eq!(phone.spare(&mut stored), (0, 0));
+	assert_eq!(phone.spare(&mut stored), (0, 0));
+	// An old version is the newest once more, then is not, and is packed again.
+	phone.save(&mut stored, &mut file, &versions[2]);
+	phone.save(&mut stored, &mut file, &noise("another", 5_000));
+	assert_eq!(phone.spare(&mut stored), (0, 0));
+	assert_eq!(phone.spare(&mut stored), (0, 0));
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	assert_eq!(phone.spare(&mut stored), (0, 2));
+	assert_eq!(phone.spare(&mut stored), (0, 0));
+	// The other file is purged, which alone held the first version's blob.
+	let needed = contents_stated(&stored, other.entity);
+	assert_eq!(needed.len(), 1);
+	stored
+		.purge(&phone.author, &phone.keys, &needed, start(), &mut phone.rng)
+		.expect("purges");
+	assert_eq!(phone.spare(&mut stored), (0, 1));
+	assert_eq!(phone.spare(&mut stored), (0, 0));
 	for version in &versions {
 		phone.read(&stored, version).expect("opens");
 	}
@@ -428,14 +676,14 @@ fn a_pack_that_is_stopped_leaves_nothing() {
 			asked.get() > after
 		};
 		let by = (&phone.author, &phone.keys);
-		let made = stored.pack_versions(by, file.entity, (start(), &stop), &mut phone.rng);
-		assert_eq!(made.expect("stops"), None, "after {after}");
+		let made = stored.pack_versions(by, (file.entity, 1), (start(), &stop), &mut phone.rng);
+		assert_eq!(made.expect("stops"), Packed::Not, "after {after}");
 	}
 	assert_eq!(stored.sealed_blobs().expect("lists"), blobs);
 	assert_eq!(stored.log().summaries().expect("reads").len(), changes);
 	phone.pack(&mut stored, &file).expect("makes one");
 	let stop = || true;
-	let read = stored.take_in_packs(&phone.keys, KEEPS, &stop);
+	let read = stored.take_in_packs(&phone.keys, KEEPS, (u64::MAX, &stop));
 	assert_eq!(read.expect("stops").len(), 0);
 	assert_eq!(phone.take_in(&mut stored), 1);
 	phone.spare(&mut stored);

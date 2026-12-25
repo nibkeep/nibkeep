@@ -192,7 +192,7 @@ A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](cryp
 - a blob that was there for such versions alone: it holds the content of one, or new text made for one;
 - a pack, if some versions came back from it, and each of them also came back from a pack that goes before it, for every file that states it. Packs of a file go in the order of how many versions they cover, most first, then of their content hashes, smallest first.
 
-But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
+But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. What an origin or a checkout says that a plain copy held, or a thumbnail that it was made of, only names a content, and needs none. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
 
 A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back.
 

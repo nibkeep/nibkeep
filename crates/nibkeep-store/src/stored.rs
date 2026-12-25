@@ -33,7 +33,7 @@ use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
 
-pub use packs::{Made, Packs, Spare};
+pub use packs::{Counts, Loose, Made, Packed, Packs, Spare};
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 

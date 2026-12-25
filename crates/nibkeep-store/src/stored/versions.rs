@@ -15,6 +15,7 @@ use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob
 use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
 use super::StoredLog;
@@ -371,7 +372,13 @@ impl StoredLog {
 				&& (stated.statement.value.as_content()).is_some_and(|of| contents.contains(&of))
 			{
 				let statement = stated.statement.into_owned();
-				files.insert((statement.entity, statement.field));
+				// A pack holds what the file states in another field.
+				let field = if statement.field == PACK {
+					CONTENT
+				} else {
+					statement.field
+				};
+				files.insert((statement.entity, field));
 			}
 		}
 		for (entity, field) in &files {

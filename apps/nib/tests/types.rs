@@ -84,7 +84,7 @@ std.character                 9 fields   Character
 std.checkout                  6 fields   Checkout
 std.edition                   8 fields   Edition
 std.episode                   17 fields  Episode
-std.file                      11 fields  File
+std.file                      12 fields  File
 std.film                      16 fields  Film
 std.folder                    4 fields   Folder
 std.folder-place              4 fields   Place

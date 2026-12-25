@@ -116,6 +116,7 @@ const TABLES: &str = "
 		sealed BLOB,
 		held INTEGER NOT NULL,
 		whole INTEGER NOT NULL,
+		settled INTEGER,
 		versions BLOB NOT NULL,
 		rest BLOB NOT NULL,
 		changes BLOB NOT NULL
@@ -329,6 +330,8 @@ pub(crate) struct Writes {
 	pub(crate) unknown_packs: Vec<StatementId>,
 	/// The changes whose recipes go, as a pack gives what they give.
 	pub(crate) spare_recipes: Vec<ChangeId>,
+	/// The packs of files that nothing is spare of any more, with how many versions each has.
+	pub(crate) settled_packs: Vec<(StatementId, u64)>,
 }
 
 /// What the replica found of a pack of a file's versions, by the statement that refers to it
@@ -345,6 +348,9 @@ pub(crate) struct PackRow {
 	/// Whether the replica knew what each change says that the pack names. If not, the pack may
 	/// cover more versions by now.
 	pub(crate) whole: bool,
+	/// How many versions the file had when its packs made nothing spare any more, if the replica
+	/// looked since it read this one back.
+	pub(crate) settled: Option<u64>,
 	/// The versions that came back, in ascending order.
 	pub(crate) versions: BTreeSet<StatementId>,
 	/// The other versions that the pack covers.
@@ -457,6 +463,7 @@ impl Writes {
 			&& self.packs.is_empty()
 			&& self.unknown_packs.is_empty()
 			&& self.spare_recipes.is_empty()
+			&& self.settled_packs.is_empty()
 	}
 }
 
@@ -1399,13 +1406,15 @@ impl LogFile {
 		for row in &writes.packs {
 			self.write(
 				"INSERT OR REPLACE INTO packs
-					(statement, sealed, held, whole, versions, rest, changes)
-					VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+					(statement, sealed, held, whole, settled, versions, rest, changes)
+					VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
 				params![
 					row.statement.as_bytes().as_slice(),
 					row.sealed.map(|sealed| sealed.to_multihash()),
 					row.held,
 					row.whole,
+					row.settled
+						.map(|versions| i64::try_from(versions).unwrap_or(i64::MAX)),
 					joined(&row.versions),
 					joined(&row.rest),
 					cbor::encode(&Cbor::Array(
@@ -1413,6 +1422,15 @@ impl LogFile {
 							.map(|n| n.unsigned_abs().to_cbor())
 							.collect()
 					)),
+				],
+			)?;
+		}
+		for (statement, versions) in &writes.settled_packs {
+			self.write(
+				"UPDATE packs SET settled = ?2 WHERE statement = ?1 AND held = 1",
+				params![
+					statement.as_bytes().as_slice(),
+					i64::try_from(*versions).unwrap_or(i64::MAX)
 				],
 			)?;
 		}
@@ -1453,7 +1471,7 @@ impl LogFile {
 		let connection = self.connection();
 		let mut query = connection
 			.prepare_cached(&format!(
-				"SELECT statement, sealed, held, whole, versions, rest, changes FROM packs {which}
+				"SELECT statement, sealed, held, whole, versions, rest, changes, settled FROM packs {which}
 					ORDER BY statement"
 			))
 			.map_err(|error| self.failed(error))?;
@@ -1467,12 +1485,13 @@ impl LogFile {
 					row.get::<_, Vec<u8>>(4)?,
 					row.get::<_, Vec<u8>>(5)?,
 					row.get::<_, Vec<u8>>(6)?,
+					row.get::<_, Option<i64>>(7)?,
 				))
 			})
 			.map_err(|error| self.failed(error))?;
 		let mut packs = Vec::new();
 		for row in rows {
-			let (statement, sealed, held, whole, versions, rest, changes) =
+			let (statement, sealed, held, whole, versions, rest, changes, settled) =
 				row.map_err(|error| self.failed(error))?;
 			let changes: Vec<u64> = cbor::from_slice(&changes)
 				.map_err(|_| self.damaged("the changes of a pack do not read"))?;
@@ -1481,12 +1500,47 @@ impl LogFile {
 				sealed: (sealed.map(|sealed| self.noted(hash(&sealed)))).transpose()?,
 				held,
 				whole,
+				settled: settled.map(i64::unsigned_abs),
 				versions: self.noted(parted(&versions))?,
 				rest: self.noted(parted(&rest))?,
 				changes: (changes.into_iter())
 					.filter_map(|n| i64::try_from(n).ok())
 					.collect(),
 			});
+		}
+		Ok(packs)
+	}
+
+	/// Has every file with a pack looked at again for what is spare of it: what a purge took away
+	/// may have been the last that needed a content which a pack gives too.
+	fn unsettle_packs(&self) -> Result<(), StoreError> {
+		self.write(
+			"UPDATE packs SET settled = NULL WHERE settled IS NOT NULL",
+			[],
+		)?;
+		Ok(())
+	}
+
+	/// The packs that the replica holds and read back, by the statements that refer to them, each
+	/// with how many versions its file had when nothing was spare any more, if that is known: as
+	/// [`PackRow`] says, without what it holds of each version.
+	pub(crate) fn settled_packs(&self) -> Result<Vec<(StatementId, Option<u64>)>, StoreError> {
+		let connection = self.connection();
+		let mut query = connection
+			.prepare_cached("SELECT statement, settled FROM packs WHERE held = 1")
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut packs = Vec::new();
+		for row in rows {
+			let (statement, settled) = row.map_err(|error| self.failed(error))?;
+			packs.push((
+				self.noted(statement_id(&statement))?,
+				settled.map(i64::unsigned_abs),
+			));
 		}
 		Ok(packs)
 	}
@@ -2415,6 +2469,7 @@ impl History for LogFile {
 		)?;
 		self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
 		self.keep_beside(id, &[])?;
+		self.unsettle_packs()?;
 		self.note_later(n)
 	}
 
@@ -2423,7 +2478,7 @@ impl History for LogFile {
 			"INSERT OR IGNORE INTO purged (kind, id) VALUES (?1, ?2)",
 			params![PURGED_STATEMENT, statement.as_bytes().as_slice()],
 		)?;
-		Ok(())
+		self.unsettle_packs()
 	}
 
 	fn purge_blob(&mut self, sealed: Hash) -> Result<(), StoreError> {

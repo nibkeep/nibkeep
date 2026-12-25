@@ -941,6 +941,62 @@ impl StateFile {
 
 	/// The number of a field, if the file holds anything of it; `None` as a parameter finds
 	/// nothing, as [`StateFile::held_number`] says.
+	/// The statements of an entity's field, current or replaced, ordered by ID, each with
+	/// whether it is current: with one query, and a look at the change that made each.
+	pub(crate) fn all_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<(Recorded<'static>, bool)>, StoreError> {
+		let mut kept = self.query(
+			&format!("SELECT {KEPT} {FROM_KEPT} WHERE s.entity = ?1 AND s.field = ?2"),
+			params![self.held_number(entity)?, self.held_field(field)?],
+			Kept::from_row,
+		)?;
+		kept.sort_unstable_by_key(|kept| kept.id);
+		let mut all = Vec::with_capacity(kept.len());
+		for kept in kept {
+			let is_current = kept.superseded.is_none();
+			all.extend(self.recorded(&kept)?.map(|recorded| (recorded, is_current)));
+		}
+		Ok(all)
+	}
+
+	/// How many statements the file holds of an entity's field, current or replaced.
+	pub(crate) fn count_held(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<usize, StoreError> {
+		self.count(
+			"SELECT count(*) FROM statements WHERE entity = ?1 AND field = ?2",
+			params![self.held_number(entity)?, self.held_field(field)?],
+		)
+	}
+
+	/// The entities with more than `least` statements of a field, current or replaced, with how
+	/// many each has: by going through an index alone, but all of it.
+	pub(crate) fn with_more_than(
+		&self,
+		least: usize,
+		field: &FieldName,
+	) -> Result<Vec<(EntityId, usize)>, StoreError> {
+		self.query(
+			"SELECT id, statements FROM
+				(SELECT entity, count(*) AS statements FROM statements WHERE field = ?1
+					GROUP BY entity HAVING statements > ?2)
+				JOIN entities ON n = entity ORDER BY id",
+			params![
+				self.held_field(field)?,
+				i64::try_from(least).unwrap_or(i64::MAX)
+			],
+			|row| {
+				let count: i64 = row.get(1).map_err(database_error)?;
+				Ok((entity_id(row, 0)?, usize::try_from(count).unwrap_or(0)))
+			},
+		)
+	}
+
 	fn held_field(&self, field: &FieldName) -> Result<Option<i64>, StoreError> {
 		if let Some(&number) = self.fields.borrow().numbers.get(field) {
 			return Ok(Some(number));
