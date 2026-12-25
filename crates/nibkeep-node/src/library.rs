@@ -14,7 +14,7 @@ use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
 use nibkeep_log::SpaceKeys;
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::Overlay;
+use nibkeep_model::storage::{Kept, Overlay};
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
@@ -2176,6 +2176,7 @@ impl Space {
 			}
 		}
 		let mut types = code_types.clone();
+		let state = State::in_storage(Kept::of_current(state.storage()));
 		types.read_entities(&state, definitions)?;
 		types.mark_secret(self.secret_for_good()?);
 		Ok(types)
@@ -2199,16 +2200,16 @@ impl Space {
 
 	/// Reads the types of the space again: those in code, combined with those that the space
 	/// defines. The fields that they make secret become the secret ones. The definitions are
-	/// read in one transaction: with a transaction for each query, the 2,400 queries of the
-	/// 11 types of generated data took the state file's lock 2,400 times, which made opening
-	/// a library on a Windows laptop take twice as long, 22 ms rather than 10.
+	/// read in one transaction, and each entity at once: with a query for each property of each
+	/// field, reading them was two thirds of what opening a library took.
 	fn read_types(&mut self, code_types: &Types) -> Result<(), NodeError> {
 		let marked = self.secret_for_good()?;
 		let types = self.stored.reading(|stored| -> Result<Types, NodeError> {
 			let mut types = code_types.clone();
 			let definitions =
 				stored.find(&fields::TYPE, &Value::Text(TYPE_DEFINITION.to_string()))?;
-			types.read_entities(stored.log().state(), definitions.iter().copied())?;
+			let state = State::in_storage(Kept::of_current(stored.log().state().storage()));
+			types.read_entities(&state, definitions.iter().copied())?;
 			types.mark_secret(marked);
 			Ok(types)
 		})?;

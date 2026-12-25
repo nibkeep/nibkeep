@@ -4194,6 +4194,18 @@ fn load(
 		let _ = log.history_mut().rollback();
 	}
 	committed?;
+	log.history().begin_reading()?;
+	let bad = take_in_keys(log, keys);
+	log.history().end_reading();
+	bad
+}
+
+/// Takes the wrapped keys of statements and blobs that the log file holds into memory. Returns
+/// the sealed hashes of the blobs some of whose keys turned out to be bad.
+fn take_in_keys(
+	log: &mut Log<StateFile, LogFile>,
+	keys: &SpaceKeys,
+) -> Result<Vec<Hash>, StoreError> {
 	for (statement, wrapped) in log.history().wrapped_keys()? {
 		let received = log.receive_wrapped_key(statement, wrapped, keys);
 		logged(log, received)?;

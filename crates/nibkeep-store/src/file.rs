@@ -639,6 +639,21 @@ impl LogFile {
 		self.in_transaction() && self.wrote.get()
 	}
 
+	/// Begins a transaction for many small reads, which ends with [`LogFile::end_reading`]: with
+	/// one for each, the locks take longer than the reads.
+	pub(crate) fn begin_reading(&self) -> Result<(), StoreError> {
+		self.connection()
+			.execute_batch("BEGIN DEFERRED")
+			.map_err(|error| self.failed(error))
+	}
+
+	/// Ends what [`LogFile::begin_reading`] began, if an error did not end it already.
+	pub(crate) fn end_reading(&self) {
+		if self.in_transaction() {
+			let _ = self.connection().execute_batch("COMMIT");
+		}
+	}
+
 	/// Whether a transaction has begun and not ended.
 	pub(crate) fn in_transaction(&self) -> bool {
 		!self.connection().is_autocommit()

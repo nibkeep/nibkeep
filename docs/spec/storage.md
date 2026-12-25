@@ -404,7 +404,7 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **Reading.** A replica reads a change from the log file as needed, checking its tag and stored ID each time. It trusts what it decided on accepting the change, which the row records, and never rechecks that or the signature; checking the library does. A change whose tag fails means the file was damaged or tampered with, and whatever was reading it fails rather than guess. So without the replica's unlocked keys, someone who can write the file cannot add or change a change, whatever space keys they hold, even keys of earlier epochs kept by a replica removed from the space.
 
-**Opening.** Opening the log file takes the waiting changes into memory, with the wrapped keys of statements and blobs, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. The rest is read as needed, so opening takes a time that depends on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on the space's size.
+**Opening.** Opening the log file takes the waiting changes into memory, with the wrapped keys of statements and blobs, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. The rest is read as needed, so opening takes a time that depends on how many wrapped keys the space has and on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on how many changes it has.
 
 Checking the library, as `nib verify` does, also checks every change's signature, which finds even a forged one under a valid tag.
 
