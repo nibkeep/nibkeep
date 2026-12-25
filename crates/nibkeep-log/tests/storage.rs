@@ -188,10 +188,10 @@ impl Statements for Failing {
 		&mut self,
 		scope: nibkeep_model::storage::Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), Self::Error> {
 		self.write()?;
-		let Ok(()) = self.memory.supersede(scope, ids, at);
+		let Ok(()) = self.memory.supersede(scope, ids, by);
 		Ok(())
 	}
 

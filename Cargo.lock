@@ -3758,6 +3758,8 @@ dependencies = [
  "nibkeep-sqlite-vfs",
  "nibkeep-testkit",
  "nibkeep-time",
+ "nibkeep-versions",
+ "parking_lot",
  "proptest",
  "rusqlite",
  "thiserror 2.0.21",
@@ -3820,6 +3822,14 @@ dependencies = [
  "rustls",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "nibkeep-versions"
+version = "0.4.0"
+dependencies = [
+ "nibkeep-base",
+ "proptest",
 ]
 
 [[package]]

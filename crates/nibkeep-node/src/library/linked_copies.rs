@@ -18,11 +18,12 @@ use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_std::{
 	CONTENT, COPY_OF, EDIT_OF, FILE, FOUND_ON, FROM_SOURCE, HEIGHT, MOST_PICTURE_BITS_APART,
-	ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SIZE, SOURCE_PATH, TAKEN, WIDTH,
+	ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SOURCE_PATH, TAKEN, WIDTH,
 };
 use nibkeep_time::Edtf;
 
 use super::Library;
+use super::policies::size_of;
 use super::thumbnails::{blob_of, gone};
 use crate::NodeError;
 
@@ -282,7 +283,7 @@ impl Library {
 		let pixels = positive(integer(file, &WIDTH)?)
 			.zip(positive(integer(file, &HEIGHT)?))
 			.map(|(width, height)| width.saturating_mul(height));
-		let bytes = positive(integer(file, &SIZE)?);
+		let bytes = size_of(state, file)?.filter(|bytes| *bytes > 0);
 		let mut folders = BTreeSet::new();
 		for origin in open.stored.find(&ORIGIN_OF, &Value::Reference(file))? {
 			let origin = state.canonical(origin)?;

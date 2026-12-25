@@ -758,8 +758,8 @@ impl Library {
 	fn folder_at_path(&self, space: SpaceId, path: &str) -> Result<Option<EntityId>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let folders = Folders::read(stored.log().state(), space, &reading.changes)?;
-			folders.folder_at(path)
+			let state = read_once(stored.log().state());
+			Folders::read(&state, space, &reading.changes)?.folder_at(path)
 		})
 	}
 
@@ -799,9 +799,9 @@ impl Library {
 	pub fn held_in_folder(&self, space: SpaceId, folder: EntityId) -> Result<usize, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let state = stored.log().state();
+			let state = read_once(stored.log().state());
 			let folder = state.canonical(folder)?;
-			let folders = Folders::read(state, space, &reading.changes)?;
+			let folders = Folders::read(&state, space, &reading.changes)?;
 			if !folders.is_folder(folder) {
 				return Ok(0);
 			}
@@ -1072,9 +1072,9 @@ impl Library {
 	) -> Result<Option<InFolder>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let state = stored.log().state();
+			let state = read_once(stored.log().state());
 			let file = state.canonical(file)?;
-			let folders = Folders::read(state, space, &reading.changes)?;
+			let folders = Folders::read(&state, space, &reading.changes)?;
 			if folders.kind(file)? != Some(Kind::SecretFile) {
 				return Ok(None);
 			}
@@ -1347,6 +1347,12 @@ impl KeptIn<'_> {
 	}
 }
 
+/// A state, for a reader of what is current in many folders, that asks the state file each
+/// thing but once.
+pub(super) fn read_once<S: storage::Statements>(state: &State<S>) -> State<storage::Kept<'_, S>> {
+	State::in_storage(storage::Kept::of_current(state.storage()))
+}
+
 /// Checks that nothing of a place, or of the space, is at the path `to` on the disk, or in the
 /// way there, even where its copy is gone: one path holds one thing.
 fn check_free(
@@ -1467,7 +1473,8 @@ impl Library {
 	) -> Result<BTreeMap<EntityId, Vec<EntityId>>, NodeError> {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
-			let read = Folders::read(stored.log().state(), space, &reading.changes)?;
+			let state = read_once(stored.log().state());
+			let read = Folders::read(&state, space, &reading.changes)?;
 			let mut ways = BTreeMap::new();
 			for folder in folders {
 				let mut way = vec![folder];
@@ -1865,8 +1872,7 @@ impl Library {
 			}
 			let without = unsettled(&reading.changes)?.not_shown()?;
 			let mut read = if without.is_empty() {
-				let state = State::in_storage(storage::Kept::of_current(state.storage()));
-				read_state(&state, folder, &reading)?
+				read_state(&read_once(state), folder, &reading)?
 			} else {
 				// Nothing shows of a commit whose parts have not all arrived.
 				let state = State::in_storage(storage::Kept::of_all(state.storage()));
@@ -2116,11 +2122,12 @@ impl Library {
 		Ok(true)
 	}
 
-	/// How many blobs of a space were purged, for telling whether a purge came since its
-	/// folders' copies were last settled.
+	/// How many changes and blobs of a space were purged, for telling whether a purge came
+	/// since its folders' copies were last settled. A version that a recipe gave had no blob.
 	fn purges_of(&self, space: SpaceId) -> Result<usize, NodeError> {
-		let log = self.space(space)?.stored.log();
-		Ok(nibkeep_log::History::purged_blobs(log.history())?.len())
+		let history = self.space(space)?.stored.log().history();
+		let blobs = nibkeep_log::History::purged_blobs(history)?.len();
+		Ok(blobs + nibkeep_log::History::purged_changes(history)?.len())
 	}
 
 	/// The contents that this replica learned were purged, having learned first, if a purge
@@ -2285,7 +2292,7 @@ impl Library {
 			let state = open.stored.log().state();
 			let changes = LogChanges::of(open);
 			let mut whole = Vec::new();
-			for entity in state.storage().ordinary().unsettled()?.unwrap_or_default() {
+			for entity in state.storage().ordinary().unsettled()? {
 				let commits = Commits::of(state, &changes, [entity])?;
 				let mut all = true;
 				for commit in commits.all() {
@@ -2775,14 +2782,10 @@ pub fn path_in_place(root: &Path, path: &Path) -> Result<String, NodeError> {
 	paths::relative_path(relative).map_err(|_| NodeError::UnsafePath(shown()))
 }
 
-/// The commits of a space that are not known to be whole, among them all that are not: every
-/// commit, where the state file could not be given its list of them.
+/// The commits of a space that are not known to be whole, among them all that are not.
 fn unsettled<'a>(changes: &'a LogChanges<'_>) -> Result<Commits<'a, LogChanges<'a>>, NodeError> {
 	let state = changes.log().state();
-	match state.storage().ordinary().unsettled()? {
-		Some(entities) => Commits::of(state, changes, entities),
-		None => Commits::read(state, changes),
-	}
+	Commits::of(state, changes, state.storage().ordinary().unsettled()?)
 }
 
 #[cfg(test)]
@@ -2797,7 +2800,9 @@ mod tests {
 	const NOW: u64 = 1_790_000_000_000;
 
 	/// How much a status, a pull and a commit read of the state, in SQLite's steps, does not
-	/// depend on how many commits came before, nor on how many versions a file had.
+	/// depend on how many commits came before, nor on how many versions a file had. A commit
+	/// reads the recipes since a version was sealed whole last, so the most of 20 commits
+	/// counts.
 	#[test]
 	fn everyday_actions_read_none_of_the_commits_before() {
 		let mut rng = TestRng::new("many commits");
@@ -2843,7 +2848,10 @@ mod tests {
 			read.push(counts.windows(2).map(took).collect::<Vec<u64>>());
 		}
 		assert!(read[9].iter().all(|&steps| steps > 0));
-		assert_eq!(read[59], read[9], "a status, a commit and a pull");
+		let most =
+			|of: &[Vec<u64>]| [0, 1, 2].map(|action| of.iter().map(|took| took[action]).max());
+		let (early, late) = (most(&read[9..29]), most(&read[39..59]));
+		assert_eq!(late, early, "a status, a commit and a pull");
 		drop(library);
 		let _ = fs::remove_dir_all(&directory);
 	}

@@ -5,7 +5,7 @@ use std::convert::Infallible;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{Changes, Contents, Folders, View, top};
-use nibkeep_model::storage::{Infallibly as _, Origin, Statements};
+use nibkeep_model::storage::{Infallibly as _, Kept, Origin, Statements};
 use nibkeep_model::{
 	FieldName, Name, Operation, Qualifiers, State, Statement, TypeName, Value, fields, migration,
 };
@@ -179,6 +179,15 @@ impl World {
 		let here = self.here(of);
 		let folders = Folders::read(&state, self.space, &here).infallible();
 		let contents = folders.contents(folder).infallible();
+		// So does a reader that keeps what it reads, as the library's does.
+		for kept in [
+			Kept::of_current(state.storage()),
+			Kept::of_all(state.storage()),
+		] {
+			let state = State::in_storage(kept);
+			let folders = Folders::read(&state, self.space, &here).infallible();
+			assert_eq!(folders.contents(folder).infallible(), contents);
+		}
 		// The state of all that the device holds shows the same, seen as these changes leave it.
 		let all = self.state(of);
 		let holds = |change: ChangeId| {

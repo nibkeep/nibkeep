@@ -39,6 +39,7 @@ fn create(
 fn alone(parcel: &Parcel) -> Parcel {
 	Parcel {
 		payload: None,
+		recipe: None,
 		keys: Vec::new(),
 		..parcel.clone()
 	}
@@ -403,6 +404,7 @@ fn a_payload_or_key_that_is_not_the_changes_is_dropped_without_hiding_the_change
 	let mixed = Parcel {
 		change: first.change.clone(),
 		payload: second.payload.clone(),
+		recipe: None,
 		keys: second.keys.clone(),
 	};
 	assert_eq!(

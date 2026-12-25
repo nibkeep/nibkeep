@@ -40,7 +40,7 @@ const TABLE_LEN: u64 = 4;
 const MARKED: usize = 256;
 
 /// How hard blocks are compressed. A higher level takes several times as long, for little.
-const LEVEL: i32 = 3;
+pub(super) const LEVEL: i32 = 3;
 
 /// How many blocks are tried, one after another, before most are taken to get no shorter.
 const TRIES: u64 = 16;
@@ -52,7 +52,7 @@ const TRIED: u64 = 16;
 const HELD: usize = 1 << 20;
 
 /// What a Zstandard frame starts with.
-const FRAME: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+pub(super) const FRAME: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// The blocks that a compressed blob holds its content in, each of which is read whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

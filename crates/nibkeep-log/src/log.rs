@@ -14,11 +14,11 @@ use nibkeep_model::{FieldName, Operation, State, Statement, fields};
 use nibkeep_time::{Clock, Timestamp};
 
 use crate::history::{Accepted, History, MemoryHistory, Status, Summary};
-use crate::keys::Unwrapped;
+use crate::keys::{KeyOf, Unwrapped};
 use crate::payload::{Unsealed, open_sealed, seal};
 use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restores, SealedPayload,
-	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	SealedRecipe, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 pub use governance::Review;
 
@@ -93,8 +93,15 @@ pub struct Log<S: Statements = Memory, H: History = MemoryHistory<<S as Statemen
 	wrapped_blob_keys: BTreeMap<Hash, Vec<WrappedBlobKey>>,
 	/// The blob keys this replica has opened: by sealed hash, the content hash and the key.
 	blob_keys: BTreeMap<Hash, (Hash, Key)>,
-	/// For each content hash, the sealed hashes of the blob keys opened for it.
+	/// For each content hash, the sealed hashes of the blob keys opened for it, but those of
+	/// new text.
 	sealed_blobs: BTreeMap<Hash, BTreeSet<Hash>>,
+	/// For each content hash of new text, sealed apart for the recipe of a version, the sealed
+	/// hashes of the blob keys opened for it.
+	sealed_texts: BTreeMap<Hash, BTreeSet<Hash>>,
+	/// The sealed hashes of the opened blob keys of new text, each with the content hash of the
+	/// version that it says to be made for.
+	texts: BTreeMap<Hash, Hash>,
 	/// The sealed hashes of the opened blob keys that are secret blob keys, which the
 	/// replica forgets when it locks its secrets.
 	secret_blobs: BTreeSet<Hash>,
@@ -195,6 +202,7 @@ pub enum Kept {
 struct Held {
 	change: Change,
 	payload: Option<SealedPayload>,
+	recipe: Option<SealedRecipe>,
 	/// A few candidates for the change's wrapped key, until one of them is known to be
 	/// good, and then that one alone.
 	keys: Vec<WrappedChangeKey>,
@@ -205,6 +213,7 @@ impl Held {
 		Parcel {
 			change: self.change.clone(),
 			payload: self.payload.clone(),
+			recipe: self.recipe.clone(),
 			keys: self.keys.clone(),
 		}
 	}
@@ -243,6 +252,7 @@ fn parcel_of(accepted: &Accepted) -> Parcel {
 	Parcel {
 		change: accepted.change.clone(),
 		payload: accepted.payload.clone(),
+		recipe: accepted.recipe.clone(),
 		keys: accepted.keys.clone(),
 	}
 }
@@ -277,14 +287,7 @@ fn read_payload(accepted: &Accepted, keys: &SpaceKeys) -> Result<Option<Payload>
 	let Some(payload) = &accepted.payload else {
 		return Ok(None);
 	};
-	let mut last = None;
-	for key in &accepted.keys {
-		match accepted.change.open_checked(payload, key, keys) {
-			Ok(opened) => return Ok(Some(opened)),
-			Err(error) => last = Some(error),
-		}
-	}
-	last.map_or(Ok(None), Err)
+	accepted.change.open_with_any(payload, &accepted.keys, keys)
 }
 
 /// What opening a change's payload gives.
@@ -369,6 +372,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			wrapped_blob_keys: BTreeMap::new(),
 			blob_keys: BTreeMap::new(),
 			sealed_blobs: BTreeMap::new(),
+			sealed_texts: BTreeMap::new(),
+			texts: BTreeMap::new(),
 			secret_blobs: BTreeSet::new(),
 			secret_candidates: BTreeSet::new(),
 			stale: false,
@@ -409,6 +414,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			wrapped_blob_keys,
 			blob_keys,
 			sealed_blobs,
+			sealed_texts,
+			texts,
 			secret_blobs,
 			secret_candidates,
 			stale,
@@ -435,6 +442,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wrapped_blob_keys.clear();
 		blob_keys.clear();
 		sealed_blobs.clear();
+		sealed_texts.clear();
+		texts.clear();
 		secret_blobs.clear();
 		secret_candidates.clear();
 		*stale = false;
@@ -567,20 +576,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
+		self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng)
+	}
+
+	/// Makes a change as [`Log::commit`] does, with a recipe beside it, if there is one: the
+	/// encoding of how the content of the version that the operations state is put together. A
+	/// change that governs the space, or states a content as a secret value, keeps none.
+	///
+	/// # Errors
+	///
+	/// As [`Log::commit`].
+	pub fn commit_with_recipe(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, LogError> {
 		self.check_storage()?;
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
-		let mut governing = 0;
-		for operation in &operations {
-			if self.read(self.governs(operation))? {
-				governing += 1;
-			}
-		}
-		let kind = match governing {
-			0 => Kind::Ordinary,
-			all if all == operations.len() => Kind::Governing,
-			_ => return Err(LogError::MixedGoverning),
-		};
+		let kind = self.kind_of(&operations)?;
 		let defends = kind == Kind::Governing && defends(&operations);
 		let first_key;
 		let keys = if kind == Kind::Governing {
@@ -643,6 +660,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		let mut record_keys = BTreeMap::new();
 		let mut wrapped = Vec::new();
+		// It would tell of a secret content to whoever can read the change.
+		let recipe = recipe.filter(|_| {
+			!(secret.iter()).any(|(statement, _)| statement.value.as_content().is_some())
+		});
 		if !secret.is_empty() {
 			let secrets_key = keys.newest_secrets().ok_or(LogError::SecretsLocked)?;
 			for (statement, superseded) in secret {
@@ -664,6 +685,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		};
 		let timestamp = self.clock.now(wall_millis)?;
 		let mut draft = Draft::new(heads, timestamp, payload);
+		draft.recipe = recipe;
 		draft.kind = kind;
 		draft.record_keys = record_keys;
 		let parcel = Change::create(self.space, keys, author, &draft, rng);
@@ -674,6 +696,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.accept(held(parcel.clone()), keys)?;
 		self.check_storage()?;
 		Ok(parcel)
+	}
+
+	/// The kind of the change that these operations make: a governing one if they set fields
+	/// that govern the space, which come alone.
+	fn kind_of(&self, operations: &[Operation]) -> Result<Kind, LogError> {
+		let mut governing = 0;
+		for operation in operations {
+			if self.read(self.governs(operation))? {
+				governing += 1;
+			}
+		}
+		match governing {
+			0 => Ok(Kind::Ordinary),
+			all if all == operations.len() => Ok(Kind::Governing),
+			_ => Err(LogError::MixedGoverning),
+		}
 	}
 
 	/// Of statements that an operation about `entity` takes away, moves the secret ones of
@@ -842,6 +880,31 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.store(&accepted)?;
 		self.complete(id, keys)?;
 		Ok(true)
+	}
+
+	/// Keeps the sealed recipe of a change that the log holds, if the change's header names it,
+	/// its payload is there, and the log has no recipe of it yet. Returns whether it did.
+	fn add_recipe(&mut self, id: ChangeId, recipe: SealedRecipe) -> Result<bool, LogError> {
+		if let Some(held) = self.waiting.get_mut(&id) {
+			let keeps = held.payload.is_some()
+				&& held.recipe.is_none()
+				&& recipe.is_named(held.change.recipe());
+			if keeps {
+				held.recipe = Some(recipe);
+			}
+			return Ok(keeps);
+		}
+		let Some(accepted) = self.read(self.history.get(id))? else {
+			return Ok(false);
+		};
+		let keeps = accepted.payload.is_some()
+			&& accepted.recipe.is_none()
+			&& recipe.is_named(accepted.change.recipe());
+		if keeps {
+			let kept = self.history.keep_recipe(id, &recipe);
+			self.read(kept)?;
+		}
+		Ok(keeps)
 	}
 
 	/// Receives a wrapped key of a change that the log holds, and applies the change's
@@ -1023,6 +1086,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		{
 			held.payload = None;
 		}
+		// So is a recipe that its header does not name, and one without the payload, with
+		// which it comes again.
+		let named = held.change.recipe();
+		held.recipe =
+			(held.recipe).filter(|recipe| held.payload.is_some() && recipe.is_named(named));
 		if keys.get(held.change.epoch()).is_some() {
 			let good = held
 				.keys
@@ -1175,6 +1243,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				Err(_) => {}
 			}
 		}
+		if let Some(recipe) = parcel.recipe {
+			kept |= self.add_recipe(id, recipe)?;
+		}
 		for key in parcel.keys {
 			match self.add_change_key(id, key, keys) {
 				Ok(added) => kept |= added,
@@ -1217,6 +1288,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Some(accepted) => read_payload(&accepted, keys),
 			None => Ok(None),
 		}
+	}
+
+	/// The encoding of the recipe of an accepted change, decrypted with `keys`, if the change
+	/// has one and the log has it and a key for it: how the content of the version that the
+	/// change made is put together.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn recipe(&self, id: ChangeId, keys: &SpaceKeys) -> Result<Option<Vec<u8>>, S::Error> {
+		Ok(self.history.get(id)?.and_then(|accepted| {
+			let recipe = accepted.recipe.as_ref()?;
+			accepted.change.open_recipe(recipe, &accepted.keys, keys)
+		}))
 	}
 
 	/// The sealed payload that the log has for a change, accepted or waiting.
@@ -1765,13 +1850,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.payload
 			.restated
 			.retain(|_, part| !part.is_empty());
-		let blobs = contents
-			.iter()
-			.filter_map(|content| self.sealed_blobs.get(content))
-			.flatten()
-			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
-			.copied()
-			.collect();
+		let blobs = self.sealed_of(contents, of_secrets);
 		let purges = Purges {
 			changes,
 			statements: secret,
@@ -1909,8 +1988,33 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		if self.blob_keys.contains_key(&sealed) || self.is_blob_purged_reading(&sealed)? {
 			return Ok(());
 		}
-		let wrapped = WrappedBlobKey::wrap(self.space, &sealed, &content, &key, keys, rng);
-		self.add_wrapped_blob_key(sealed, wrapped, (content, key), false);
+		let opened = (&content, &key, None);
+		let wrapped = WrappedBlobKey::wrap(self.space, &sealed, opened, keys, rng);
+		self.add_wrapped_blob_key(sealed, wrapped, (content, key), KeyOf::Content);
+		Ok(())
+	}
+
+	/// Adds the key of new text that this replica sealed apart for the recipe of a version, as
+	/// [`Log::add_blob_key`] adds that of a content: the wrapped key names `version`, the
+	/// version's content hash, so that every replica knows whose text it is said to be.
+	///
+	/// # Errors
+	///
+	/// As [`Log::add_blob_key`].
+	pub fn add_text_key(
+		&mut self,
+		(text, version): (Hash, Hash),
+		sealed: Hash,
+		key: Key,
+		keys: &SpaceKeys,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), LogError> {
+		if self.blob_keys.contains_key(&sealed) || self.is_blob_purged_reading(&sealed)? {
+			return Ok(());
+		}
+		let opened = (&text, &key, Some(&version));
+		let wrapped = WrappedBlobKey::wrap(self.space, &sealed, opened, keys, rng);
+		self.add_wrapped_blob_key(sealed, wrapped, (text, key), KeyOf::Text(version));
 		Ok(())
 	}
 
@@ -1940,7 +2044,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let wrapped = WrappedBlobKey::wrap_secret(self.space, &sealed, &content, &key, keys, rng)
 			.ok_or(LogError::SecretsLocked)?;
 		self.secret_candidates.insert(sealed);
-		self.add_wrapped_blob_key(sealed, wrapped, (content, key), true);
+		self.add_wrapped_blob_key(sealed, wrapped, (content, key), KeyOf::Secret);
 		Ok(())
 	}
 
@@ -1951,32 +2055,44 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		sealed: Hash,
 		wrapped: WrappedBlobKey,
 		opened: (Hash, Key),
-		secret: bool,
+		of: KeyOf,
 	) {
 		let candidates = self.wrapped_blob_keys.entry(sealed).or_default();
 		candidates.insert(0, wrapped);
 		candidates.truncate(WRAPPED_KEYS_PER_BLOB);
-		self.keep_blob_key(sealed, opened, secret);
+		self.keep_blob_key(sealed, opened, of);
 	}
 
 	/// Keeps a blob key opened, with the content hash it claims.
-	fn keep_blob_key(&mut self, sealed: Hash, (content, key): (Hash, Key), secret: bool) {
-		self.sealed_blobs.entry(content).or_default().insert(sealed);
+	fn keep_blob_key(&mut self, sealed: Hash, (content, key): (Hash, Key), of: KeyOf) {
+		let by_content = match of {
+			KeyOf::Text(version) => {
+				self.texts.insert(sealed, version);
+				&mut self.sealed_texts
+			}
+			KeyOf::Content => &mut self.sealed_blobs,
+			KeyOf::Secret => {
+				self.secret_blobs.insert(sealed);
+				&mut self.sealed_blobs
+			}
+		};
+		by_content.entry(content).or_default().insert(sealed);
 		self.blob_keys.insert(sealed, (content, key));
-		if secret {
-			self.secret_blobs.insert(sealed);
-		}
 	}
 
 	/// Forgets an opened blob key, and keeps its wrapped keys.
 	fn forget_blob_key(&mut self, sealed: &Hash) {
 		self.secret_blobs.remove(sealed);
+		let by_content = match self.texts.remove(sealed) {
+			Some(_) => &mut self.sealed_texts,
+			None => &mut self.sealed_blobs,
+		};
 		if let Some((content, _)) = self.blob_keys.remove(sealed)
-			&& let Some(sealed_blobs) = self.sealed_blobs.get_mut(&content)
+			&& let Some(sealed_blobs) = by_content.get_mut(&content)
 		{
 			sealed_blobs.remove(sealed);
 			if sealed_blobs.is_empty() {
-				self.sealed_blobs.remove(&content);
+				by_content.remove(&content);
 			}
 		}
 	}
@@ -2029,15 +2145,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					self.secret_candidates.insert(sealed);
 					None
 				}
-				Some(Unwrapped::Key {
-					content,
-					key,
-					secret,
-				}) => {
-					if secret {
+				Some(Unwrapped::Key { content, key, of }) => {
+					if of == KeyOf::Secret {
 						self.secret_candidates.insert(sealed);
 					}
-					Some(((content, key), secret))
+					Some(((content, key), of))
 				}
 			}
 		} else {
@@ -2047,11 +2159,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let candidates = self.wrapped_blob_keys.entry(sealed).or_default();
 		// A secret blob key that opens shows the sealed blob to be a secret one, sealed by a
 		// replica that holds the secrets: its ordinary keys are forged.
-		if matches!(opened, Some((_, true))) {
+		if matches!(opened, Some((_, KeyOf::Secret))) {
 			candidates.retain(|candidate| {
 				!matches!(
 					candidate.unwrap(space, &sealed, keys),
-					Some(Unwrapped::Key { secret: false, .. })
+					Some(Unwrapped::Key { of, .. }) if of != KeyOf::Secret
 				)
 			});
 		}
@@ -2066,20 +2178,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				candidates[unchecked] = wrapped;
 			}
 		}
-		if let Some((opened, secret)) = opened {
-			self.prefer_blob_key(sealed, opened, secret);
+		if let Some((opened, of)) = opened {
+			self.prefer_blob_key(sealed, opened, of);
 		}
 		Ok(())
 	}
 
 	/// Keeps a blob key opened for a sealed blob that has none opened yet, or, for a secret
 	/// blob key, in place of an ordinary one.
-	fn prefer_blob_key(&mut self, sealed: Hash, opened: (Hash, Key), secret: bool) {
+	fn prefer_blob_key(&mut self, sealed: Hash, opened: (Hash, Key), of: KeyOf) {
 		if !self.blob_keys.contains_key(&sealed) {
-			self.keep_blob_key(sealed, opened, secret);
-		} else if secret && !self.secret_blobs.contains(&sealed) {
+			self.keep_blob_key(sealed, opened, of);
+		} else if of == KeyOf::Secret && !self.secret_blobs.contains(&sealed) {
 			self.forget_blob_key(&sealed);
-			self.keep_blob_key(sealed, opened, secret);
+			self.keep_blob_key(sealed, opened, of);
 		}
 	}
 
@@ -2138,8 +2250,54 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.filter_map(|sealed| self.blob_keys.get(sealed).map(|(_, key)| (sealed, key)))
 	}
 
+	/// The keys this replica has opened for new text with the content hash `text`, sealed
+	/// apart for the recipe of a version, by the sealed hash of the blob each key seals.
+	pub fn text_keys(&self, text: &Hash) -> impl Iterator<Item = (&Hash, &Key)> {
+		(self.sealed_texts.get(text).into_iter().flatten())
+			.filter_map(|sealed| self.blob_keys.get(sealed).map(|(_, key)| (sealed, key)))
+	}
+
+	/// The sealed blobs of new text whose keys this replica has opened, each with the content
+	/// hash of the version that its key says it was made for. As with a content hash, that is
+	/// only a claim.
+	pub fn texts(&self) -> impl Iterator<Item = (&Hash, &Hash)> {
+		self.texts.iter()
+	}
+
+	/// The version that a sealed blob holds new text of, by its content hash, as its key says;
+	/// `None` if it says that it holds a content.
+	#[must_use]
+	pub fn version_of_text(&self, sealed: &Hash) -> Option<Hash> {
+		self.texts.get(sealed).copied()
+	}
+
+	/// The sealed blobs that go with a purge of these contents: those whose keys this replica
+	/// has opened for one of them, secret or ordinary as `of_secrets` says, and beside
+	/// ordinary ones, those of new text made for a version with one of the contents.
+	#[must_use]
+	pub fn sealed_of<'a>(
+		&self,
+		contents: impl IntoIterator<Item = &'a Hash>,
+		of_secrets: bool,
+	) -> BTreeSet<Hash> {
+		let contents: BTreeSet<&Hash> = contents.into_iter().collect();
+		let mut sealed: BTreeSet<Hash> = (contents.iter())
+			.filter_map(|content| self.sealed_blobs.get(*content))
+			.flatten()
+			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
+			.copied()
+			.collect();
+		if !of_secrets {
+			let texts = self.texts.iter();
+			let made_for = texts.filter(|(_, version)| contents.contains(version));
+			sealed.extend(made_for.map(|(sealed, _)| *sealed));
+		}
+		sealed
+	}
+
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
-	/// has opened for the content with the hash `content`.
+	/// has opened for the content with the hash `content`, and for new text made for a version
+	/// with it.
 	///
 	/// # Errors
 	///
@@ -2153,13 +2311,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
-		let sealed = self
-			.sealed_blobs
-			.get(content)
-			.filter(|sealed| !sealed.is_empty())
-			.ok_or(LogError::UnknownBlob)?;
+		let mut blobs = self.sealed_of([content], false);
+		blobs.extend(self.sealed_of([content], true));
+		if blobs.is_empty() {
+			return Err(LogError::UnknownBlob);
+		}
 		let purges = Purges {
-			blobs: sealed.clone(),
+			blobs,
 			..Purges::default()
 		};
 		self.commit_purges(author, keys, purges, Restating::default(), wall_millis, rng)
@@ -2183,7 +2341,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.history.purged_blobs()
 	}
 
-	/// The content hashes of the blobs whose keys this replica has opened.
+	/// The content hashes of the blobs whose keys this replica has opened, but those of new
+	/// text ([`Log::texts`]).
 	pub fn blobs(&self) -> impl Iterator<Item = &Hash> {
 		self.sealed_blobs.keys()
 	}
@@ -2672,6 +2831,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			change: held.change,
 			depth,
 			payload: held.payload,
+			recipe: held.recipe,
 			keys: held.keys,
 			status: if counts {
 				Status::Pending
@@ -3151,9 +3311,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					.map(|_| candidate.unwrap(space, &sealed, keys))
 			})
 			.collect();
-		let secret_opened = results
-			.iter()
-			.any(|result| matches!(result, Some(Some(Unwrapped::Key { secret: true, .. }))));
+		let secret_opened = results.iter().any(
+			|result| matches!(result, Some(Some(Unwrapped::Key { of, .. })) if *of == KeyOf::Secret),
+		);
 		// Those that do not open go; so do ordinary ones once a secret one opens, as only a
 		// replica that holds the secrets can make one, and the blob is a secret one.
 		let keep: Vec<bool> = results
@@ -3161,28 +3321,19 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.map(|result| match result {
 				None | Some(Some(Unwrapped::Secret)) => true,
 				Some(None) => false,
-				Some(Some(Unwrapped::Key { secret, .. })) => *secret || !secret_opened,
+				Some(Some(Unwrapped::Key { of, .. })) => *of == KeyOf::Secret || !secret_opened,
 			})
 			.collect();
-		let secret_form = results.iter().any(|result| {
-			matches!(
-				result,
-				Some(Some(
-					Unwrapped::Secret | Unwrapped::Key { secret: true, .. }
-				))
-			)
-		});
+		let secret_form = secret_opened
+			|| (results.iter()).any(|result| matches!(result, Some(Some(Unwrapped::Secret))));
 		let unchecked = results.iter().any(Option::is_none);
-		let mut opened: Option<((Hash, Key), bool)> = None;
+		let mut opened: Option<((Hash, Key), KeyOf)> = None;
 		for result in results {
-			if let Some(Some(Unwrapped::Key {
-				content,
-				key,
-				secret,
-			})) = result
-				&& opened.as_ref().is_none_or(|(_, taken)| secret && !taken)
+			if let Some(Some(Unwrapped::Key { content, key, of })) = result
+				&& (opened.as_ref())
+					.is_none_or(|(_, taken)| of == KeyOf::Secret && *taken != KeyOf::Secret)
 			{
-				opened = Some(((content, key), secret));
+				opened = Some(((content, key), of));
 			}
 		}
 		let candidates = self
@@ -3203,8 +3354,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		} else if !unchecked {
 			self.secret_candidates.remove(&sealed);
 		}
-		if let Some((opened, secret)) = opened {
-			self.prefer_blob_key(sealed, opened, secret);
+		if let Some((opened, of)) = opened {
+			self.prefer_blob_key(sealed, opened, of);
 		}
 	}
 
@@ -3420,6 +3571,7 @@ fn held(parcel: Parcel) -> Held {
 	Held {
 		change: parcel.change,
 		payload: parcel.payload,
+		recipe: parcel.recipe,
 		keys: parcel.keys,
 	}
 }

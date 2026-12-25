@@ -97,7 +97,7 @@ impl Library {
 		};
 		// An ordinary copy here, or a file anywhere that holds the content, as the space says.
 		let open = self.space(space)?;
-		let unprotected_copy = open.stored.holds_ordinary_blob(&content)
+		let unprotected_copy = open.holds_ordinary(&content)?
 			|| !open
 				.stored
 				.find(&CONTENT, &Value::content(content))?

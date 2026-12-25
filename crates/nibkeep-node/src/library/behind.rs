@@ -82,27 +82,43 @@ fn keep_held<S: Statements>(
 	statements: &[BTreeSet<StatementId>; 2],
 	contents: &mut [BTreeSet<Hash>; 2],
 ) -> Result<(), S::Error> {
-	if contents.iter().all(BTreeSet::is_empty) {
-		return Ok(());
-	}
-	for other in storage.described()? {
-		for (field, ids) in storage.of_entity(other)? {
-			for id in ids {
-				if statements.iter().any(|kind| kind.contains(&id)) {
+	for (kind, contents) in contents.iter_mut().enumerate() {
+		let mut held = Vec::new();
+		for &content in contents.iter() {
+			for recorded in storage.holding(&content)? {
+				let (id, field) = (recorded.statement.id, &recorded.statement.field);
+				// What a thumbnail was made of, it names without holding it.
+				if statements.iter().any(|kind| kind.contains(&id))
+					|| nibkeep_std::names_content_only(field)
+				{
 					continue;
 				}
-				// What a thumbnail was made of, it names without holding it.
-				if let Some(recorded) = storage.get(id)?
-					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
-					&& !nibkeep_std::names_content_only(&field)
-				{
-					let kind = secret_here.contains(&field) || storage.is_secret(id)?;
-					contents[usize::from(kind)].remove(content);
+				let is_secret = secret_here.contains(field) || storage.is_secret(id)?;
+				if usize::from(is_secret) == kind {
+					held.push(content);
+					break;
 				}
 			}
 		}
+		for content in held {
+			contents.remove(&content);
+		}
 	}
 	Ok(())
+}
+
+/// Whether a statement in an ordinary field that is none of `going` holds a content, or names
+/// it.
+pub(super) fn is_held<S: Statements>(
+	storage: &S,
+	content: &Hash,
+	secret_fields: &BTreeSet<FieldName>,
+	going: &BTreeSet<StatementId>,
+) -> Result<bool, S::Error> {
+	Ok(storage.holding(content)?.iter().any(|recorded| {
+		!going.contains(&recorded.statement.id)
+			&& !secret_fields.contains(&recorded.statement.field)
+	}))
 }
 
 /// The fields whose statements a purge of what stays behind leaves: the marks.
@@ -221,7 +237,13 @@ impl Library {
 				&& !remains.is_empty()
 				&& self.moved_contents(now_in, &remains).is_empty()
 			{
-				deleted.extend(self.purge_remains(space, &remains, wall_millis, rng)?);
+				match self.purge_remains(space, &remains, wall_millis, rng) {
+					Ok(purged) => deleted.extend(purged),
+					// Another version, which stays, is read from what would go, and is not on this
+					// device to be sealed whole: a later sync may bring it.
+					Err(NodeError::NotHere(_)) => {}
+					Err(error) => return Err(error),
+				}
 			}
 		}
 		Ok(deleted)

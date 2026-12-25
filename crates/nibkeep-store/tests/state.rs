@@ -141,10 +141,10 @@ impl Space {
 		);
 		self.wall += 1_000;
 		stored
-			.commit(
+			.commit_with_recipe(
 				&self.author,
 				&self.keys,
-				vec![Operation::replace(statement, current)],
+				(vec![Operation::replace(statement, current)], recipe(value)),
 				self.wall,
 				&mut self.rng,
 			)
@@ -203,6 +203,11 @@ impl Space {
 	}
 }
 
+/// The recipe that comes with a value: with every second one, none.
+fn recipe(value: u16) -> Option<Vec<u8>> {
+	(value % 2 == 1).then(|| format!("how value {value} is put together").into_bytes())
+}
+
 impl Space {
 	/// The other device writes a value, and this device receives the change alone; its
 	/// payload and key wait to be delivered.
@@ -217,10 +222,10 @@ impl Space {
 		self.wall += 1_000;
 		let (author, log) = &mut self.other;
 		let parcel = log
-			.commit(
+			.commit_with_recipe(
 				author,
 				&self.keys,
-				vec![Operation::assert(statement)],
+				(vec![Operation::assert(statement)], recipe(value)),
 				self.wall,
 				&mut self.rng,
 			)
@@ -315,10 +320,10 @@ impl Space {
 			self.wall += 1_000;
 			let (author, log) = &mut self.other;
 			parcels.push(
-				log.commit(
+				log.commit_with_recipe(
 					author,
 					&self.keys,
-					vec![Operation::assert(statement)],
+					(vec![Operation::assert(statement)], recipe(value)),
 					self.wall,
 					&mut self.rng,
 				)

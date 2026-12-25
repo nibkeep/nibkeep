@@ -8,7 +8,9 @@ use nibkeep_base::cbor::{self, FromCbor as _};
 use nibkeep_base::small::SmallSet;
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::{KeyId, ShortKey, VerifyingKey};
-use nibkeep_log::{Change, ChangeId, ChangeParts, Kind, SealedPayload, WrappedChangeKey};
+use nibkeep_log::{
+	Change, ChangeId, ChangeParts, Kind, RecipeName, SealedPayload, SealedRecipe, WrappedChangeKey,
+};
 use nibkeep_time::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 
@@ -17,12 +19,13 @@ use crate::StoreError;
 /// The columns that [`ChangeRow::read`] reads, in its order, of [`JOINED`].
 pub(crate) const COLUMNS: &str = "c.n, c.id, c.tag, c.parents, c.millis, c.counter, c.depth,
 	c.status, c.kind, c.signature, c.rest, c.payload_hash, c.key_hash, c.key, c.payload,
-	a.key, e.epoch";
+	a.key, e.epoch, c.recipe_hash, r.sealed";
 
 /// The changes with what their rows refer to. A row that refers to nothing is found all the
 /// same, and does not go together, rather than taken for a change that is not there.
 pub(crate) const JOINED: &str = "changes c LEFT JOIN lines l ON l.line = c.line
-	LEFT JOIN authors a ON a.a = l.author LEFT JOIN epochs e ON e.e = c.epoch";
+	LEFT JOIN authors a ON a.a = l.author LEFT JOIN epochs e ON e.e = c.epoch
+	LEFT JOIN recipes r ON r.n = c.n";
 
 /// The condition that a row of `changes`, as `c`, is that of the change whose ID has the digest
 /// `?1`: found by the first 8 bytes, which are indexed, and then told by all of them.
@@ -55,6 +58,17 @@ pub(crate) struct ChangeRow {
 	payload: Option<Vec<u8>>,
 	author: Option<Vec<u8>>,
 	epoch: Option<Vec<u8>>,
+	/// What names its recipe, if it has one that is not there.
+	recipe_hash: Option<Vec<u8>>,
+	/// Its sealed recipe; empty if the replica deleted it for good.
+	recipe: Option<Vec<u8>>,
+}
+
+/// A change, put together from its row, with what the replica has of what is sealed beside it.
+pub(crate) struct RowChange {
+	pub(crate) change: Change,
+	pub(crate) payload: Option<SealedPayload>,
+	pub(crate) recipe: Option<SealedRecipe>,
 }
 
 /// The error for a row that is not as a replica writes it.
@@ -83,6 +97,8 @@ impl ChangeRow {
 			payload: row.get(14)?,
 			author: row.get(15)?,
 			epoch: row.get(16)?,
+			recipe_hash: row.get(17)?,
+			recipe: row.get(18)?,
 		})
 	}
 
@@ -119,6 +135,30 @@ impl ChangeRow {
 		}
 	}
 
+	/// Its sealed recipe, if it is there.
+	pub(crate) fn recipe(&self) -> Result<Option<SealedRecipe>, StoreError> {
+		self.recipe
+			.as_deref()
+			.filter(|recipe| !recipe.is_empty())
+			.map(|recipe| SealedRecipe::from_bytes(recipe).ok_or_else(|| damaged("its recipe")))
+			.transpose()
+	}
+
+	/// What names its recipe, if it has one: `recipe`, the one that is there, or else as the
+	/// row says.
+	pub(crate) fn recipe_name(
+		&self,
+		recipe: Option<&SealedRecipe>,
+	) -> Result<Option<RecipeName>, StoreError> {
+		let wrong = || damaged("its recipe and what names it");
+		match (recipe, &self.recipe_hash) {
+			(Some(recipe), None) => Ok(Some(recipe.name())),
+			(None, Some(name)) => RecipeName::from_bytes(name).map(Some).ok_or_else(wrong),
+			(None, None) if self.recipe.is_none() => Ok(None),
+			_ => Err(wrong()),
+		}
+	}
+
 	/// Its wrapped key, if the row holds it.
 	pub(crate) fn key(&self, id: ChangeId) -> Result<Option<WrappedChangeKey>, StoreError> {
 		self.key
@@ -127,14 +167,14 @@ impl ChangeRow {
 			.transpose()
 	}
 
-	/// Puts the change together, with its sealed payload if that is there, in its `space`. The
-	/// IDs of its parents come from their rows, through `connection`. Whether it is the change
-	/// that was stored, its tag and its ID tell.
+	/// Puts the change together, with its sealed payload and recipe if they are there, in its
+	/// `space`. The IDs of its parents come from their rows, through `connection`. Whether it
+	/// is the change that was stored, its tag and its ID tell.
 	pub(crate) fn change(
 		&self,
 		connection: &Connection,
 		space: SpaceId,
-	) -> Result<(Change, Option<SealedPayload>), StoreError> {
+	) -> Result<RowChange, StoreError> {
 		let mut parents = Vec::new();
 		for parent in self.parents()? {
 			let id = id_of(connection, parent).map_err(crate::file::database)?;
@@ -142,6 +182,7 @@ impl ChangeRow {
 		}
 		let payload = self.payload()?;
 		let payload_hash = self.payload_hash(payload.as_ref())?;
+		let recipe = self.recipe()?;
 		let (Some(author), Some(epoch)) = (&self.author, &self.epoch) else {
 			return Err(damaged("its author or its epoch is missing"));
 		};
@@ -158,11 +199,16 @@ impl ChangeRow {
 			payload_hash,
 			key_hash: digest(&self.key_hash)?,
 			rest: self.rest.clone(),
+			recipe: self.recipe_name(recipe.as_ref())?,
 			signature: self.signature.clone(),
 		};
 		let change = Change::from_parts(space, parts)
 			.map_err(|error| StoreError::Damaged(format!("a stored change: {error}")))?;
-		Ok((change, payload))
+		Ok(RowChange {
+			change,
+			payload,
+			recipe,
+		})
 	}
 }
 

@@ -223,7 +223,7 @@ impl Library {
 		// the content they had before, which their history names.
 		let secret_there = self.space(to)?.stored.secret_fields().clone();
 		for (content, (holding, now)) in &taken.contents {
-			if !now && !self.space(from)?.stored.holds_blob(content) {
+			if !now && !self.space(from)?.holds(content)? {
 				continue;
 			}
 			let kinds: BTreeSet<bool> = holding
@@ -789,11 +789,11 @@ impl Library {
 		(from, to): (SpaceId, SpaceId),
 		taken: &Taken,
 	) -> Result<(), NodeError> {
-		let (source, target) = (&self.space(from)?.stored, &self.space(to)?.stored);
+		let (source, target) = (self.space(from)?, self.space(to)?);
 		for (content, (_, now)) in &taken.contents {
 			if *now
-				&& !source.holds_blob(content)
-				&& !target.holds_blob(content)
+				&& !source.holds(content)?
+				&& !target.holds(content)?
 				&& self.originals_here(from, content)?.is_empty()
 			{
 				return Err(NodeError::NotHere(content.to_string()));
@@ -1172,7 +1172,7 @@ impl Library {
 		{
 			return Ok(());
 		}
-		let held = self.space(from)?.stored.holds_blob(content);
+		let held = self.space(from)?.holds(content)?;
 		let originals = if held {
 			Vec::new()
 		} else {
@@ -1207,7 +1207,7 @@ impl Library {
 				)
 			};
 			let sealed = if held {
-				let reader = source.stored.open_blob(content)?;
+				let reader = source.open_any(content)?;
 				target.stored.import_blob_sharing(
 					&target.keys,
 					(reader, secret),

@@ -661,25 +661,14 @@ impl Library {
 				}
 			}
 		}
-		if !pictures.is_empty() {
-			let theirs: BTreeSet<StatementId> = statements.iter().copied().collect();
-			for entity in storage.described()? {
-				for (field, ids) in storage.of_entity(entity)? {
-					if secret_fields.contains(&field) {
-						continue;
-					}
-					for id in ids {
-						if !theirs.contains(&id)
-							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob { hash: held, .. } = &recorded.statement.value
-						{
-							pictures.remove(held);
-						}
-					}
-				}
+		let theirs: BTreeSet<StatementId> = statements.iter().copied().collect();
+		let mut going = BTreeSet::new();
+		for picture in pictures {
+			if !super::behind::is_held(storage, &picture, secret_fields, &theirs)? {
+				going.insert(picture);
 			}
 		}
-		Ok((statements, pictures))
+		Ok((statements, going))
 	}
 
 	/// The JPEG of a thumbnail, from the copy this replica holds, or `None` if it holds none.

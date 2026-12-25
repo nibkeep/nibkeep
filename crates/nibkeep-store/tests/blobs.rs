@@ -1095,7 +1095,7 @@ fn spaces_of_a_replica_keep_one_sealed_copy_of_a_content() {
 	);
 
 	// Each space lists for other replicas only the copies it keeps keys for.
-	let scan = personal.import(&mut in_personal, b"a scan of the personal space");
+	let scan = personal.import(&mut in_personal, &content(BLOB_CHUNK_LEN + 20));
 	assert_eq!(in_personal.sealed_blobs().expect("lists").len(), 2);
 	assert_eq!(in_family.sealed_blobs().expect("lists").len(), 1);
 	let personal_only = in_personal

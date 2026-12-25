@@ -263,19 +263,19 @@ pub struct WrappedBlobKey {
 }
 
 impl WrappedBlobKey {
-	/// Wraps the key of the blob with the newest space key.
+	/// Wraps the key of the blob with the newest space key; the key of new text sealed apart
+	/// names `version`, the content hash of the version that it was made for.
 	pub(crate) fn wrap(
 		space: SpaceId,
 		sealed: &Hash,
-		content: &Hash,
-		blob_key: &Key,
+		(content, blob_key, version): (&Hash, &Key, Option<&Hash>),
 		keys: &SpaceKeys,
 		rng: &mut impl CryptoRng,
 	) -> Self {
 		Self::wrap_plaintext(
 			space,
 			sealed,
-			&blob_key_plaintext(content, blob_key),
+			&blob_key_plaintext(content, blob_key, version),
 			keys,
 			rng,
 		)
@@ -294,7 +294,7 @@ impl WrappedBlobKey {
 		let (secrets_epoch, secrets_key) = keys.newest_secrets()?;
 		let inner = Envelope::seal(
 			&secrets_key.derive(SECRET_BLOB_KEYS_CONTEXT),
-			&blob_key_plaintext(content, blob_key),
+			&blob_key_plaintext(content, blob_key, None),
 			&associated_data(space, sealed),
 			rng,
 		);
@@ -340,11 +340,11 @@ impl WrappedBlobKey {
 			)
 			.ok()?;
 		let (secrets_epoch, inner) = match read_outer_plaintext(&plaintext)? {
-			Outer::Ordinary(content, key) => {
+			Outer::Ordinary(content, key, version) => {
 				return Some(Unwrapped::Key {
 					content,
 					key,
-					secret: false,
+					of: version.map_or(KeyOf::Content, KeyOf::Text),
 				});
 			}
 			Outer::Secret(secrets_epoch, inner) => (secrets_epoch, inner),
@@ -362,7 +362,7 @@ impl WrappedBlobKey {
 		Some(Unwrapped::Key {
 			content,
 			key,
-			secret: true,
+			of: KeyOf::Secret,
 		})
 	}
 
@@ -386,27 +386,40 @@ impl FromCbor for WrappedBlobKey {
 	}
 }
 
+/// What an opened blob key says to be of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyOf {
+	/// New text, sealed apart for the recipe of the version with this content hash.
+	Text(Hash),
+	/// A content that statements name.
+	Content,
+	/// The content of a secret field, with a secret blob key, which the replica forgets when
+	/// it locks its secrets.
+	Secret,
+}
+
 /// What a wrapped blob key gave when it was opened.
 pub(crate) enum Unwrapped {
-	/// The content hash of the blob and its key, and whether the key is a secret blob key,
-	/// which the replica forgets when it locks its secrets.
-	Key {
-		content: Hash,
-		key: Key,
-		secret: bool,
-	},
+	/// The content hash of the blob, its key, and what the key says to be of.
+	Key { content: Hash, key: Key, of: KeyOf },
 	/// A secret blob key, whose inner envelope needs a secrets key that the replica lacks,
 	/// so that it can be neither opened nor checked yet.
 	Secret,
 }
 
-/// What a wrapped blob key holds: `[content hash, blob key]` in CBOR, encoded without
-/// leaving copies of the key behind.
-fn blob_key_plaintext(content: &Hash, blob_key: &Key) -> Zeroizing<Vec<u8>> {
-	let mut value = Cbor::Array(vec![
+/// What a wrapped blob key holds: `[content hash, blob key]` in CBOR, or `[content hash, blob
+/// key, version]` for new text, encoded without leaving copies of the key behind.
+fn blob_key_plaintext(
+	content: &Hash,
+	blob_key: &Key,
+	version: Option<&Hash>,
+) -> Zeroizing<Vec<u8>> {
+	let mut items = vec![
 		content.to_cbor(),
 		Cbor::Bytes(blob_key.expose_bytes().to_vec()),
-	]);
+	];
+	items.extend(version.map(ToCbor::to_cbor));
+	let mut value = Cbor::Array(items);
 	let mut plaintext = Zeroizing::new(Vec::with_capacity(cbor::encoded_len(&value)));
 	cbor::encode_into(&value, &mut plaintext);
 	wipe(&mut value);
@@ -415,14 +428,16 @@ fn blob_key_plaintext(content: &Hash, blob_key: &Key) -> Zeroizing<Vec<u8>> {
 
 /// What the outer envelope of a wrapped blob key holds.
 enum Outer {
-	/// The content hash and the key of a blob.
-	Ordinary(Hash, Key),
+	/// The content hash and the key of a blob, and for new text the content hash of the
+	/// version that it was made for.
+	Ordinary(Hash, Key, Option<Hash>),
 	/// The number of a secrets key, and the envelope it opens.
 	Secret(u64, Envelope),
 }
 
 /// Reads what the outer envelope of a wrapped blob key holds, decoded once, and wipes the
-/// copies of the key it made: `[content hash, blob key]`, or `[secrets epoch, envelope]`.
+/// copies of the key it made: `[content hash, blob key]`, with or without a version, or
+/// `[secrets epoch, envelope]`.
 fn read_outer_plaintext(plaintext: &[u8]) -> Option<Outer> {
 	let mut value = cbor::decode(plaintext).ok()?;
 	let read = match &value {
@@ -430,12 +445,16 @@ fn read_outer_plaintext(plaintext: &[u8]) -> Option<Outer> {
 			[content, Cbor::Bytes(key)] => Hash::from_cbor(content)
 				.ok()
 				.zip(Key::from_slice(key))
-				.map(|(content, key)| Outer::Ordinary(content, key))
+				.map(|(content, key)| Outer::Ordinary(content, key, None))
 				.or_else(|| {
 					wrapped_from_cbor(&value, "a secret blob key: [secrets epoch, envelope]")
 						.ok()
 						.map(|(epoch, inner)| Outer::Secret(epoch, inner))
 				}),
+			[content, Cbor::Bytes(key), version] => (Hash::from_cbor(content).ok())
+				.zip(Key::from_slice(key))
+				.zip(Hash::from_cbor(version).ok())
+				.map(|((content, key), version)| Outer::Ordinary(content, key, Some(version))),
 			_ => wrapped_from_cbor(&value, "a secret blob key: [secrets epoch, envelope]")
 				.ok()
 				.map(|(epoch, inner)| Outer::Secret(epoch, inner)),

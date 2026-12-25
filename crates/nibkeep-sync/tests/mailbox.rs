@@ -394,8 +394,13 @@ impl Holder for Device {
 		self.of(space).sends_blobs(space, peer)
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
-		self.of(space).parcel(space, id)
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &Peer,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Infallible> {
+		self.of(space).parcel(space, peer, id)
 	}
 
 	fn blob(

@@ -243,6 +243,7 @@ fn write_changes(
 				.and_then(|depth| u64::try_from(depth).ok())
 				.ok_or_else(|| damaged("a change's depth"))?,
 			payload,
+			recipe: None,
 			keys: keys_of(&change)?,
 			status: status_from(row.status.unwrap_or(-1))?,
 			change,
@@ -266,6 +267,7 @@ fn write_changes(
 		let change = row.change(tags)?;
 		waiting.push(Parcel {
 			payload: payload_from(row.payload)?,
+			recipe: None,
 			keys: keys_of(&change)?,
 			change,
 		});

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row};
 
 use crate::StoreError;
 use crate::file::{
-	BUSY_TIMEOUT, DEVICE_TABLES, VERSION_1, database, hash, payload_from, statement_id,
+	BUSY_TIMEOUT, DEVICE_TABLES, VERSION_1, database, hash, payload_from, recipe_from, statement_id,
 };
 use crate::{rows, version1};
 
@@ -97,34 +97,45 @@ pub(crate) fn change_at(
 	space: SpaceId,
 	place: &Place,
 ) -> Option<Parcel> {
-	let (change, payload) = match (layout, place) {
+	let (change, payload, recipe) = match (layout, place) {
 		(Layout::Whole, Place::Accepted(.., n) | Place::Waiting(n)) => {
-			version1::change(connection, *n)?
+			let (change, payload) = version1::change(connection, *n)?;
+			(change, payload, None)
 		}
 		(Layout::Apart, Place::Accepted(.., n)) => {
 			let row = rows::at(connection, *n).ok()??;
-			let (change, payload) = row.change(connection, space).ok()?;
+			let rows::RowChange {
+				change,
+				payload,
+				recipe,
+			} = row.change(connection, space).ok()?;
 			if let Ok(Some(key)) = row.key(change.id()) {
 				return Some(Parcel {
 					change,
 					payload,
+					recipe,
 					keys: vec![key],
 				});
 			}
-			(change, payload)
+			(change, payload, recipe)
 		}
 		(Layout::Apart, Place::Beside(id)) => {
-			let (encoded, payload): (Vec<u8>, Option<Vec<u8>>) = connection
-				.prepare_cached("SELECT change, payload FROM waiting WHERE id = ?1")
-				.and_then(|mut query| query.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))))
+			let (encoded, payload, recipe): (Vec<u8>, _, _) = connection
+				.prepare_cached("SELECT change, payload, recipe FROM waiting WHERE id = ?1")
+				.and_then(|mut query| {
+					query.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+				})
 				.ok()?;
 			let change: Change = cbor::from_slice(&encoded).ok()?;
-			(change, payload_from(payload).ok().flatten())
+			let payload = payload_from(payload).ok().flatten();
+			(change, payload, recipe_from(recipe).ok().flatten())
 		}
 		_ => return None,
 	};
-	// A payload that is not its change's comes again from another replica.
+	// A payload that is not its change's comes again from another replica, and so does a
+	// recipe.
 	let payload = payload.filter(|payload| payload.hash() == *change.payload_hash());
+	let recipe = recipe.filter(|recipe| Some(recipe.name()) == change.recipe());
 	let keys = decoded::<WrappedChangeKey>(
 		connection,
 		"SELECT wrapped_key FROM change_keys WHERE change = ?1",
@@ -133,6 +144,7 @@ pub(crate) fn change_at(
 	Some(Parcel {
 		change,
 		payload,
+		recipe,
 		keys: keys.into_iter().map(|(_, key)| key).collect(),
 	})
 }

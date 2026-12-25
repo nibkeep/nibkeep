@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 
 use nibkeep_base::{Hash, StatementId};
 
-use crate::{Change, ChangeId, SealedPayload, WrappedChangeKey};
+use crate::{Change, ChangeId, SealedPayload, SealedRecipe, WrappedChangeKey};
 
 /// What became of an accepted change's payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,10 +43,31 @@ pub struct Accepted {
 	pub depth: u64,
 	/// Its sealed payload, if the log has it.
 	pub payload: Option<SealedPayload>,
+	/// Its sealed recipe, if its header names one and the log has it: only beside its payload.
+	pub recipe: Option<SealedRecipe>,
 	/// Its wrapped key: one that the log knows to be good, or a few that it cannot check yet.
 	pub keys: Vec<WrappedChangeKey>,
 	/// What became of its payload.
 	pub status: Status,
+}
+
+impl Accepted {
+	/// Whether it lacks its recipe: its payload was opened, its header names a recipe, and the
+	/// log has none.
+	#[must_use]
+	pub fn lacks_recipe(&self) -> bool {
+		matches!(self.status, Status::Applied | Status::Ignored)
+			&& self.payload.is_some()
+			&& self.recipe.is_none()
+			&& self.change.recipe().is_some()
+	}
+
+	/// Whether the log holds its sealed payload and a wrapped key, and lacks no recipe of it,
+	/// as [`Summary::complete`] says.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		self.payload.is_some() && !self.keys.is_empty() && !self.lacks_recipe()
+	}
 }
 
 /// What another replica needs to know of an accepted change to tell whether it holds the
@@ -60,7 +81,8 @@ pub struct Summary {
 	pub millis: u64,
 	/// Its depth, as [`Accepted::depth`] says.
 	pub depth: u64,
-	/// Whether the log holds its sealed payload and a wrapped key.
+	/// Whether the log holds its sealed payload and a wrapped key, and lacks no recipe of it:
+	/// it lacks one that the header names, once it opened the payload, unless it deleted it.
 	pub complete: bool,
 }
 
@@ -136,7 +158,7 @@ pub trait History {
 					id,
 					millis: accepted.change.timestamp().millis(),
 					depth: accepted.depth,
-					complete: accepted.payload.is_some() && !accepted.keys.is_empty(),
+					complete: accepted.is_complete(),
 				});
 			}
 		}
@@ -313,6 +335,14 @@ pub trait History {
 		status: Status,
 	) -> Result<(), Self::Error>;
 
+	/// Keeps the sealed recipe of an accepted change whose payload is there: the one that its
+	/// header names.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be written.
+	fn keep_recipe(&mut self, id: ChangeId, recipe: &SealedRecipe) -> Result<(), Self::Error>;
+
 	/// Records the change that holds a sealed statement.
 	///
 	/// # Errors
@@ -320,8 +350,8 @@ pub trait History {
 	/// Returns an error if the storage cannot be written.
 	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), Self::Error>;
 
-	/// Records that a change's key and payload were destroyed, and drops them. The change
-	/// then adds nothing, unless it is set aside, which it stays.
+	/// Records that a change's key and payload were destroyed, and drops them, with its recipe.
+	/// The change then adds nothing, unless it is set aside, which it stays.
 	///
 	/// # Errors
 	///
@@ -537,6 +567,13 @@ impl<E: Debug> History for MemoryHistory<E> {
 		Ok(())
 	}
 
+	fn keep_recipe(&mut self, id: ChangeId, recipe: &SealedRecipe) -> Result<(), E> {
+		if let Some(accepted) = self.accepted.get_mut(&id) {
+			accepted.recipe = Some(recipe.clone());
+		}
+		Ok(())
+	}
+
 	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), E> {
 		self.holders.insert(statement, change);
 		Ok(())
@@ -546,6 +583,7 @@ impl<E: Debug> History for MemoryHistory<E> {
 		self.purged_changes.insert(id);
 		if let Some(accepted) = self.accepted.get_mut(&id) {
 			accepted.payload = None;
+			accepted.recipe = None;
 			accepted.keys.clear();
 			// A change set aside stays so, to be decided on again.
 			if accepted.status != Status::SetAside {

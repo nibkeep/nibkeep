@@ -13,12 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use crate::common::{library, now, placing, today, values};
 use nibkeep_base::EntityId;
-use nibkeep_model::Value;
+use nibkeep_model::{FieldName, Value, fields};
 use nibkeep_node::{
 	Change, Commit, Edit, FolderPoint, Library, NodeError, PlaceChange, before_placing_at,
 	resolved_path,
 };
-use nibkeep_std::CONTENT;
+use nibkeep_std::{CONTENT, MEDIA_TYPE, PARENT_FOLDER, SIZE};
 use nibkeep_testkit::TestRng;
 
 /// A folder of its own, as the file system resolves it.
@@ -114,6 +114,66 @@ fn with_history(name: &str, rng: &mut TestRng) -> (Library, EntityId, PathBuf, V
 		.expect("commits");
 	revisions.extend(third.revision);
 	(library, folder, root, revisions)
+}
+
+/// A version of a file is one statement, of its content, which says how many bytes it has: its
+/// size, which files had apart before, is taken away, and its media type stays while it is the
+/// same.
+#[test]
+fn a_version_records_its_content_and_nothing_else() {
+	let mut rng = TestRng::new("one statement");
+	let (_, mut library) = library("one statement", &mut rng);
+	let root = scratch("one statement, place");
+	write(&root, "page.pdf", "%PDF-1.7 one\n");
+	let personal = library.personal_space();
+	let started = library
+		.start_place(personal, &root, Some("Start"), now() + 1_000, &mut rng)
+		.expect("starts");
+	let folder = started.folder;
+	let page = at_path(&library, folder, "page.pdf");
+	let recorded = |library: &Library| -> Vec<(FieldName, usize)> {
+		let history = library.history(personal, page, None).expect("reads");
+		let fields = history.expect("the file").fields.into_iter();
+		fields
+			.map(|field| (field.field, field.values.len()))
+			.collect()
+	};
+	let times = |count| {
+		let mut all = vec![
+			(fields::NAME, 1),
+			(fields::TYPE, 1),
+			(CONTENT, count),
+			(MEDIA_TYPE, 1),
+			(PARENT_FOLDER, 1),
+		];
+		all.sort();
+		all
+	};
+	assert_eq!(recorded(&library), times(1));
+	write(&root, "page.pdf", "%PDF-1.7 two, longer\n");
+	commit(&mut library, folder, now() + 2_000, &mut rng);
+	assert_eq!(recorded(&library), times(2));
+
+	// As a program from before recorded it.
+	let apart = Edit::Set(SIZE, vec![Value::Integer(21)]);
+	library
+		.edit_entity(
+			personal,
+			page,
+			vec![apart],
+			&today(),
+			now() + 3_000,
+			&mut rng,
+		)
+		.expect("edits");
+	write(&root, "page.pdf", "%PDF-1.7 three\n");
+	commit(&mut library, folder, now() + 4_000, &mut rng);
+	assert_eq!(values(&library, page, &SIZE), []);
+	let content = nibkeep_base::Hash::of(b"%PDF-1.7 three\n");
+	assert_eq!(
+		values(&library, page, &CONTENT),
+		[Value::content_of(content, 15)]
+	);
 }
 
 #[test]

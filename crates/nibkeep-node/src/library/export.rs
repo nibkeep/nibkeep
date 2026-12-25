@@ -9,6 +9,7 @@ use std::path::Path;
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{AtPath, Folders};
+use nibkeep_log::SpaceKeys;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
 use nibkeep_std::CONTENT;
@@ -167,10 +168,11 @@ impl Library {
 		for hash in &written.blobs {
 			let relative = blob_path(hash);
 			let path = directory.join(&relative);
-			let copied = copy_blob(stored, hash, &path).and_then(|copied| match copied {
-				Some(sum) => Ok(Some(sum)),
-				None => copy_in_place(stored, device, hash, &path),
-			});
+			let copied =
+				copy_blob((stored, &open.keys), hash, &path).and_then(|copied| match copied {
+					Some(sum) => Ok(Some(sum)),
+					None => copy_in_place(stored, device, hash, &path),
+				});
 			match copied {
 				Ok(Some(sum)) => {
 					sums.push((relative, sum));
@@ -284,7 +286,8 @@ where
 	NodeError: From<S::Error>,
 {
 	let changes = LogChanges::of(open);
-	let folders = Folders::read(state, space, &changes)?;
+	let state = super::places::read_once(state);
+	let folders = Folders::read(&state, space, &changes)?;
 	let contents = folders.contents(folders.top())?;
 	let entities = |at: AtPath| {
 		let files = at.files.into_iter().map(|(file, _)| file);
@@ -767,11 +770,12 @@ impl Authors {
 
 /// Copies a file that the replica holds into an export, and returns its SHA-256 sum, or
 /// `None`, leaving nothing behind, if the replica does not hold it or cannot read it.
-fn copy_blob(stored: &StoredLog, hash: &Hash, path: &Path) -> io::Result<Option<String>> {
-	if !stored.holds_ordinary_blob(hash) {
-		return Ok(None);
-	}
-	let Ok(mut reader) = stored.open_blob(hash) else {
+fn copy_blob(
+	(stored, keys): (&StoredLog, &SpaceKeys),
+	hash: &Hash,
+	path: &Path,
+) -> io::Result<Option<String>> {
+	let Ok(mut reader) = stored.open_content(hash, keys) else {
 		return Ok(None);
 	};
 	if let Some(parent) = path.parent() {
@@ -1084,7 +1088,7 @@ impl Library {
 					}
 					// A file the export says it could not hold, the library may hold since.
 					Err(_) if manifest.missing_files.contains(hash) => {}
-					Err(_) if stored.holds_ordinary_blob(hash) => {
+					Err(_) if stored.holds_content(hash, &open.keys)? => {
 						check.problems.push(ExportProblem::MissingFile(*hash));
 					}
 					Err(_) => {}

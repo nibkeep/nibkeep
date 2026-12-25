@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{Recorded, Statements};
 use nibkeep_model::{FieldName, State, TypeName, Value, fields};
 use nibkeep_std::{
 	ATTACHED_TO, FILE, FOLDER, GIT_REPOSITORY, PARENT_FOLDER, SECRET_FILE, SYMBOLIC_LINK,
@@ -35,7 +35,7 @@ impl Kind {
 
 /// The folders of a space, each with its home, as the statements of a state give them.
 ///
-/// Reading them costs a few lookups for each folder of the space, and none for its files.
+/// Reading them takes one look at each folder of the space, and none at its files.
 pub struct Folders<'a, S, C> {
 	pub(crate) state: &'a State<S>,
 	pub(crate) changes: &'a C,
@@ -72,15 +72,30 @@ where
 			inside: BTreeMap::new(),
 		};
 		// Whatever once was a folder is one, so that nothing in it is left without a home.
+		let mut made = BTreeSet::new();
 		for recorded in state.storage().typed(&FOLDER)? {
-			let folder = folders.canonical(recorded.statement.entity)?;
-			if folder != folders.top {
-				folders.homes.insert(folder, folders.top);
+			let entity = recorded.statement.entity;
+			if made.insert(entity) {
+				let folder = folders.canonical(entity)?;
+				if folder != folders.top {
+					folders.homes.insert(folder, folders.top);
+				}
 			}
 		}
+		// Their moves are read at once, but those of what was merged into one and was none.
 		let mut moves = Vec::new();
+		for recorded in state.storage().said_of_typed(&FOLDER, &PARENT_FOLDER)? {
+			let folder = folders.canonical(recorded.statement.entity)?;
+			if folder != folders.top {
+				moves.extend(folders.to_move(folder, &recorded)?);
+			}
+		}
 		for &folder in folders.homes.keys() {
-			moves.extend(folders.moves_of(folder)?);
+			for member in folders.members(folder)? {
+				if !made.contains(&member) {
+					moves.extend(folders.moves_of_member(folder, member)?);
+				}
+			}
 		}
 		// How many folders are in each, by then: one that holds none can be moved anywhere.
 		let mut held: BTreeMap<EntityId, usize> = BTreeMap::new();
@@ -238,19 +253,35 @@ where
 	/// The moves of an entity, in no order.
 	fn moves_of(&self, entity: EntityId) -> Result<Vec<Move>, C::Error> {
 		let mut moves = Vec::new();
-		for id in self.said(entity, &PARENT_FOLDER)? {
-			if let Some(recorded) = self.state.storage().get(id)?
-				&& let Value::Reference(to) = recorded.statement.value
-			{
-				moves.push(Move {
-					at: recorded.at,
-					statement: id,
-					entity,
-					to: self.canonical(to)?,
-				});
+		for member in self.members(entity)? {
+			moves.extend(self.moves_of_member(entity, member)?);
+		}
+		Ok(moves)
+	}
+
+	/// The moves of `entity` that one of the entities that are one with it states.
+	fn moves_of_member(&self, entity: EntityId, member: EntityId) -> Result<Vec<Move>, C::Error> {
+		let storage = self.state.storage();
+		let mut moves = Vec::new();
+		for id in storage.of_field(member, &PARENT_FOLDER)? {
+			if let Some(recorded) = storage.get(id)? {
+				moves.extend(self.to_move(entity, &recorded)?);
 			}
 		}
 		Ok(moves)
+	}
+
+	/// The move of `entity` that a statement of its folder is, if it names one.
+	fn to_move(&self, entity: EntityId, recorded: &Recorded<'_>) -> Result<Option<Move>, C::Error> {
+		let Value::Reference(to) = recorded.statement.value else {
+			return Ok(None);
+		};
+		Ok(Some(Move {
+			at: recorded.at,
+			statement: recorded.statement.id,
+			entity,
+			to: self.canonical(to)?,
+		}))
 	}
 
 	/// Moves in the order they were recorded: of those recorded at one time, the one with the

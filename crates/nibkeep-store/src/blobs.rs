@@ -131,6 +131,11 @@ impl TemporaryFile {
 	pub(crate) fn path(&self) -> &Path {
 		&self.0
 	}
+
+	/// Opens it to read what was written.
+	pub(crate) fn open(&self) -> io::Result<File> {
+		File::open(&self.0)
+	}
 }
 
 impl Drop for TemporaryFile {
@@ -668,6 +673,13 @@ impl Blobs {
 		all.retain(|file| file.as_ref().map_or(true, |sealed| !small.contains(sealed)));
 		all.extend(small.into_iter().map(Ok));
 		Ok(all)
+	}
+
+	/// The small blobs that their writers have not said they saved the keys of: one without a
+	/// key was being written as a crash came, and nothing names it.
+	pub(crate) fn unnamed(&self) -> io::Result<BTreeSet<Hash>> {
+		let unnamed = self.small.unnamed()?;
+		Ok(unnamed.into_iter().map(|(sealed, _)| sealed).collect())
 	}
 
 	/// Takes the replica's blob lock, waiting for another stored log, in this program or

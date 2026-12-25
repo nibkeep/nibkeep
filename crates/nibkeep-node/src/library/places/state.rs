@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{AtPath, Changes, Contents, Folders, Kind, NoPath};
 use nibkeep_log::{ChangeId, History as _, Log, Status};
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{About, Origin, Statements};
 use nibkeep_model::{FieldName, Name, Operation, State, Value, fields};
 use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
 use nibkeep_store::{LogFile, StateFile};
@@ -625,7 +625,7 @@ where
 	NodeError: From<S::Error>,
 {
 	let mut moved = BTreeSet::new();
-	for recorded in state.storage().in_field(&fields::MOVED_INTO)? {
+	for recorded in state.storage().references_in(&fields::MOVED_INTO)? {
 		let entity = state.canonical(recorded.statement.entity)?;
 		if !state.current(entity, &fields::MOVED_INTO)?.is_empty()
 			&& reading.library.moved_into(reading.space, entity)?.is_some()
@@ -918,10 +918,10 @@ where
 	let storage = state.storage();
 	let mut made = None;
 	for id in storage.of_field(file, &fields::TYPE)? {
-		if let Some(recorded) = storage.get(id)? {
-			let at = (recorded.at, id);
+		if let Some(About { origin, .. }) = storage.about(id)? {
+			let at = (origin.at, id);
 			if made.is_none_or(|(known, _)| at < known) {
-				made = Some((at, change_of(reading, &recorded)?));
+				made = Some((at, change_of(reading, (id, origin))?));
 			}
 		}
 	}
@@ -939,18 +939,20 @@ where
 		// The home it had then: the last that the change had seen.
 		let mut home = None;
 		for id in storage.of_field(at, &PARENT_FOLDER)? {
-			let Some(recorded) = storage.get(id)? else {
+			let Some(About {
+				reference: Some(to),
+				origin,
+				..
+			}) = storage.about(id)?
+			else {
 				continue;
 			};
-			let Value::Reference(to) = recorded.statement.value else {
-				continue;
-			};
-			let seen = match (made, change_of(reading, &recorded)?) {
+			let seen = match (made, change_of(reading, (id, origin))?) {
 				(Some(made), Some(change)) => reading.changes.builds_on(made, change)?,
 				(_, None) => true,
 				(None, Some(_)) => false,
 			};
-			let when = (recorded.at, id);
+			let when = (origin.at, id);
 			if seen && home.is_none_or(|(known, _)| when > known) {
 				home = Some((when, state.canonical(to)?));
 			}
@@ -963,17 +965,15 @@ where
 /// The change that a statement came in, or the one it came from if a purge states it again.
 pub(super) fn change_of(
 	reading: &Reading<'_>,
-	recorded: &nibkeep_model::storage::Recorded<'_>,
+	(statement, origin): (StatementId, Origin),
 ) -> Result<Option<ChangeId>, NodeError> {
-	let Some(change) = recorded.change.map(ChangeId::from_hash) else {
+	let Some(change) = origin.change.map(ChangeId::from_hash) else {
 		return Ok(None);
 	};
-	if recorded.restated.is_none() {
+	if origin.restated.is_none() {
 		return Ok(Some(change));
 	}
-	let from = reading
-		.changes
-		.restated_from(change, recorded.statement.id)?;
+	let from = reading.changes.restated_from(change, statement)?;
 	Ok(Some(from.unwrap_or(change)))
 }
 

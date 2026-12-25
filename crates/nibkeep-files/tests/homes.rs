@@ -173,6 +173,20 @@ fn of_moves_at_one_time_none_goes_before_one_that_it_replaced() {
 }
 
 #[test]
+fn what_is_merged_into_a_folder_moves_it() {
+	let mut world = World::new("merged, moved");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let a = world.folder(&mut laptop, "a", top);
+	let b = world.folder(&mut laptop, "b", top);
+	// No folder, but put into one after the folder it is merged into was made.
+	let book = world.make(&mut laptop, &BOOK, "a book", b);
+	world.put(&mut laptop, book, fields::MERGED_INTO, Value::Reference(a));
+	assert_eq!(world.home(&laptop, a), b);
+	assert_eq!(world.contents(&laptop, b).paths.len(), 1);
+}
+
+#[test]
 fn a_folder_merged_into_another_leads_to_it() {
 	let mut world = World::new("merged");
 	let mut laptop = Device::default();

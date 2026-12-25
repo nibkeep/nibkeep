@@ -312,7 +312,8 @@ fn contents(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 	contents
 }
 
-/// The schema of a SQLite database and the rows of its tables, as text.
+/// The schema of a SQLite database and the rows of its tables, as text, but for the numbers
+/// that `later` gives, which start from a random one in every log file.
 fn rows(path: &Path) -> String {
 	use rusqlite::types::ValueRef;
 
@@ -342,7 +343,13 @@ fn rows(path: &Path) -> String {
 	for (table, schema) in tables {
 		let _ = writeln!(text, "{schema}");
 		let mut query = connection
-			.prepare(&format!("SELECT * FROM \"{table}\""))
+			.prepare(&match table.as_str() {
+				"later" => "SELECT n FROM later ORDER BY s".to_owned(),
+				"sqlite_sequence" => {
+					"SELECT * FROM sqlite_sequence WHERE name <> 'later'".to_owned()
+				}
+				_ => format!("SELECT * FROM \"{table}\""),
+			})
 			.expect("reads the table");
 		let columns = query.column_count();
 		let mut lines: Vec<String> = query

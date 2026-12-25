@@ -3,17 +3,18 @@
 //!
 //! [technical design: the state file]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#75-the-state-file
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
-use nibkeep_model::storage::{AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
+use nibkeep_model::storage::{About, AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
 use nibkeep_model::{FieldName, Operation, Qualifiers, State, Statement, Value, fields};
-use nibkeep_store::{EncryptedDatabase, StateFile, StoreError};
+use nibkeep_store::{Changes, EncryptedDatabase, MemoryChanges, StateFile, StoreError};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 use proptest::prelude::*;
@@ -38,8 +39,51 @@ fn key(seed: &str) -> Key {
 	TestRng::new(seed).key()
 }
 
+/// Opens a state file of a log that holds a change made at each of the times that [`made`]
+/// gives.
 fn open(path: &Path, key: &Key) -> Result<StateFile, StoreError> {
-	StateFile::open(path, key, TestRng::new(&format!("{}", path.display())))
+	open_with(path, key, changes())
+}
+
+fn open_with(path: &Path, key: &Key, changes: Arc<dyn Changes>) -> Result<StateFile, StoreError> {
+	let rng = TestRng::new(&format!("{}", path.display()));
+	StateFile::open(path, key, changes, rng)
+}
+
+/// The times of changes that [`made`] tells: small ones, those whose milliseconds SQLite's
+/// integers cannot hold, and the last.
+const TIMES: [Timestamp; 8] = [
+	at(1),
+	at(2),
+	at(3),
+	at(4),
+	at(5),
+	Timestamp::new(7, 3),
+	at(1 << 63),
+	Timestamp::new(u64::MAX, u32::MAX),
+];
+
+/// Changes made at [`TIMES`], which tell nothing of what they made.
+fn changes() -> Arc<dyn Changes> {
+	let changes = MemoryChanges::default();
+	for time in TIMES {
+		changes.add(change_at(time), time, []);
+	}
+	Arc::new(changes)
+}
+
+/// The hash of the change made at this time.
+fn change_at(time: Timestamp) -> Hash {
+	Hash::of(format!("{} {}", time.millis(), time.counter()).as_bytes())
+}
+
+/// The origin of what the change made at this time asserted.
+fn made_at(time: Timestamp) -> Origin {
+	Origin::new(time, Some(change_at(time)))
+}
+
+fn made(millis: u64) -> Origin {
+	made_at(at(millis))
 }
 
 /// Stand-in for random bytes: different for every `n`, and ordered like `n`.
@@ -57,7 +101,7 @@ fn entity(n: u16) -> EntityId {
 	EntityId::from_random_bytes(bytes(n))
 }
 
-fn at(millis: u64) -> Timestamp {
+const fn at(millis: u64) -> Timestamp {
 	Timestamp::new(millis, 0)
 }
 
@@ -77,13 +121,27 @@ fn value_for(field: &str, n: u16) -> Value {
 		"org.nibkeep.deleted" => Value::Boolean(n > 0),
 		"org.example.y" => Value::Text(format!("value {n}")),
 		"org.nibkeep.type" => Value::Text(TYPES[usize::from(n) % 3].to_owned()),
-		_ => Value::Integer(i64::from(n)),
+		// Values of three kinds, two of them one content, with its length and without.
+		_ => match n {
+			1 => Value::content_of(content(1), 10),
+			2 => Value::content_of(content(2), 20),
+			3 => Value::content(content(1)),
+			_ => Value::Integer(i64::from(n)),
+		},
 	}
 }
 
-/// A random operation on a few statements, entities and fields, with a system time, and
-/// sometimes a later one, as a purge states it again. Retractions of secret statements name
-/// the secret ones too, 10 to 12.
+/// One of a few contents.
+fn content(n: u16) -> Hash {
+	Hash::of(&n.to_be_bytes())
+}
+
+/// When each of a few changes was made, some at once, by their numbers.
+const MADE: [u64; 8] = [3, 1, 4, 1, 5, 7, 2, 5];
+
+/// A random operation on a few statements, entities and fields, in one of a few changes, which
+/// sometimes states it again from an earlier time, as a purge does. Retractions of secret
+/// statements name the secret ones too, 10 to 12.
 fn operation() -> impl Strategy<Value = (Operation, Origin)> {
 	(
 		any::<bool>(),
@@ -92,12 +150,11 @@ fn operation() -> impl Strategy<Value = (Operation, Origin)> {
 		prop::sample::select(FIELDS.to_vec()),
 		0..4_u16,
 		prop::collection::btree_set(0..10_u16, 0..3),
-		0..6_u64,
+		0..MADE.len(),
 		prop::option::weighted(0.2, 0..3_u64),
-		prop::option::of(0..3_u8),
 	)
 		.prop_map(
-			|(assert, id, entity_n, field, value, superseded, millis, later, change)| {
+			|(assert, id, entity_n, field, value, superseded, change, earlier)| {
 				let ids = |shift: u16| superseded.iter().map(move |n| statement_id(n + shift));
 				let operation = if assert {
 					Operation::replace(
@@ -115,14 +172,40 @@ fn operation() -> impl Strategy<Value = (Operation, Origin)> {
 				} else {
 					Operation::retract(entity(entity_n), ids(0))
 				};
-				let origin = Origin {
-					at: at(millis),
-					restated: later.map(|later| at(millis + later)),
-					change: change.map(|change| Hash::of(&[change])),
+				let time = MADE[change];
+				let hash = Some(Hash::of(&change.to_be_bytes()));
+				let origin = match earlier {
+					Some(earlier) => {
+						Origin::restated(at(time.saturating_sub(earlier)), at(time), hash)
+					}
+					None => Origin::new(at(time), hash),
 				};
 				(operation, origin)
 			},
 		)
+}
+
+/// The changes that these operations came in, which tell what each made.
+fn changes_of(operations: &[(Operation, Origin)]) -> Arc<dyn Changes> {
+	let changes = MemoryChanges::default();
+	let mut made: BTreeMap<Hash, (Timestamp, Vec<&Operation>)> = BTreeMap::new();
+	for (operation, origin) in operations {
+		let change = origin.change.expect("a change");
+		let made = made.entry(change);
+		let (_, own) = made.or_insert_with(|| (origin.shown(), Vec::new()));
+		if origin.restated.is_none() {
+			own.push(operation);
+		}
+	}
+	for (change, (at, own)) in made {
+		changes.add(change, at, own);
+	}
+	for (operation, origin) in operations {
+		if let (Some(_), Some(change)) = (origin.restated, origin.change) {
+			changes.state_again(change, origin.at, [operation]);
+		}
+	}
+	Arc::new(changes)
 }
 
 /// An operation as it acts where the secret statements `secrets` are kept with the
@@ -176,6 +259,10 @@ where
 			read(one.storage().of_entity(entity)),
 			other.storage().of_entity(entity).infallible()
 		);
+		prop_assert_eq!(
+			read(one.storage().current_of_entity(entity)),
+			other.storage().current_of_entity(entity).infallible()
+		);
 		for field in ["org.nibkeep.merged-into", "org.example.x"] {
 			let field = field.parse().expect("a field name");
 			let referring = other.storage().referring_in(entity, &field).infallible();
@@ -187,10 +274,11 @@ where
 		}
 		same_fields(one, other, entity)?;
 	}
-	prop_assert_eq!(
-		read(one.storage().field_names()),
-		other.storage().field_names().infallible()
-	);
+	let names = read(one.storage().field_names());
+	prop_assert!(names.is_sorted());
+	for name in other.storage().field_names().infallible() {
+		prop_assert!(names.contains(&name), "{}", name);
+	}
 	for field in FIELDS {
 		let field = field.parse().expect("a field name");
 		prop_assert_eq!(
@@ -208,8 +296,21 @@ where
 			read(one.storage().typed(&name)),
 			other.storage().typed(&name).infallible()
 		);
+		for field in FIELDS {
+			let field = field.parse().expect("a field name");
+			prop_assert_eq!(
+				read(one.storage().said_of_typed(&name, &field)),
+				other.storage().said_of_typed(&name, &field).infallible()
+			);
+		}
 	}
 	same_ranges(one, other)?;
+	for n in 0..3 {
+		prop_assert_eq!(
+			read(one.storage().holding(&content(n))),
+			other.storage().holding(&content(n)).infallible()
+		);
+	}
 	for n in 0..10 {
 		let id = statement_id(n);
 		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
@@ -238,11 +339,17 @@ where
 	for entity in (0..4).map(entity) {
 		let mut ids = Vec::new();
 		for held in read(one.whole(entity)) {
-			let id = held.recorded.statement.id;
+			let id = held.id;
 			ids.push(id);
 			prop_assert_eq!(held.superseded, other.superseded_at(id).infallible());
 			prop_assert_eq!(held.asserted_again, other.asserted_again(id).infallible());
-			prop_assert_eq!(Some(held.recorded), other.get(id).infallible());
+			let recorded = other.get(id).infallible().expect("a statement");
+			prop_assert_eq!(&held.about, &About::from(&recorded));
+			prop_assert_eq!(read(one.about(id)), Some(held.about));
+			if let Some(statement) = held.statement {
+				prop_assert_eq!(statement, recorded.statement.clone());
+			}
+			prop_assert_eq!(read(one.get(id)), Some(recorded));
 			prop_assert_eq!(held.is_secret, read(one.is_secret(id)));
 		}
 		let mut all: Vec<StatementId> = Vec::new();
@@ -471,7 +578,9 @@ proptest! {
 		let case = CASES.fetch_add(1, Ordering::Relaxed);
 		let path = directory(&format!("answers-{case}")).join("state");
 		let key = key("answers");
-		let mut on_disk = State::in_storage(Layers::new(open(&path, &key).expect("opens")));
+		let changes = changes_of(&operations);
+		let file = open_with(&path, &key, Arc::clone(&changes)).expect("opens");
+		let mut on_disk = State::in_storage(Layers::new(file));
 		apply_all(&mut on_disk, &operations, &secrets, &seals, batch, opened_after);
 		let mut in_memory = State::new();
 		let secret_ids: BTreeSet<StatementId> = secrets.iter().map(|(secret, _)| secret.id).collect();
@@ -487,6 +596,17 @@ proptest! {
 		}
 		same_answers(&on_disk, &in_memory)?;
 		same_entities(on_disk.storage(), in_memory.storage())?;
+		// The file may name a field that only a statement had whose ID another has now.
+		let given: BTreeSet<&FieldName> = operations
+			.iter()
+			.filter_map(|(operation, _)| match operation {
+				Operation::Assert { statement, .. } => Some(&statement.field),
+				_ => None,
+			})
+			.collect();
+		for name in read(on_disk.storage().ordinary().field_names()) {
+			prop_assert!(given.contains(&name), "{}", name);
+		}
 		same_answers(&State::in_storage(Kept::of_current(on_disk.storage())), &in_memory)?;
 		same_answers(&State::in_storage(Kept::of_all(on_disk.storage())), &in_memory)?;
 		// Retractions are noted as they were written, of secret statements too.
@@ -522,7 +642,7 @@ proptest! {
 		}
 		// So do they as they stood at each time, which the state file knows from when each
 		// statement was recorded and first superseded.
-		for millis in 0..7 {
+		for millis in 0..8 {
 			same_answers(
 				&State::in_storage(AsOf::new(on_disk.storage(), millis)),
 				&State::in_storage(AsOf::new(in_memory.storage(), millis)),
@@ -539,7 +659,7 @@ proptest! {
 		for (operation, origin) in &operations {
 			ordinary.apply_from(operation, *origin).infallible();
 		}
-		let reopened = State::in_storage(open(&path, &key).expect("opens again"));
+		let reopened = State::in_storage(open_with(&path, &key, changes).expect("opens again"));
 		same_answers(&reopened, &ordinary)?;
 		same_unseen_removals(&reopened, &ordinary, builds_on)?;
 		same_entities(reopened.storage(), ordinary.storage())?;
@@ -555,7 +675,9 @@ proptest! {
 /// Applies one operation in a transaction of its own.
 fn apply_one(state: &mut State<StateFile>, operation: &Operation, recorded: Timestamp) {
 	state.storage_mut().begin().expect("begins");
-	state.apply(operation, recorded).expect("applies");
+	state
+		.apply_from(operation, made_at(recorded))
+		.expect("applies");
 	state.storage_mut().commit().expect("commits");
 }
 
@@ -600,7 +722,7 @@ fn the_state_file_is_written_only_in_a_transaction() {
 	let mut state = State::in_storage(open(&path, &key("outside")).expect("opens"));
 	let operation = Operation::assert(statement(1, 1, "org.example.x", Value::Integer(1)));
 	assert!(matches!(
-		state.apply(&operation, at(1)),
+		state.apply_from(&operation, made(1)),
 		Err(StoreError::Transaction)
 	));
 	assert_eq!(state.statement(statement_id(1)).expect("reads"), None);
@@ -629,26 +751,29 @@ fn an_error_in_a_transaction_ends_it() {
 		database
 			.connection()
 			.execute(
-				"INSERT INTO statements
-					(id, entity, field, reference, recorded_millis, recorded_counter,
-						restated_millis, restated_counter, origin,
-						superseded_millis, superseded_counter, content)
-					VALUES (?1, 1, 'org.example.x', NULL, 1, 0, NULL, NULL, NULL, NULL, NULL, x'ff')",
+				"INSERT INTO statements (id, entity, field, change) VALUES (?1, 1, 1, 1)",
 				[statement_id(1).as_bytes()],
 			)
 			.expect("inserts");
+		database
+			.connection()
+			.execute_batch(
+				"INSERT INTO fields (n, name) VALUES (1, 'org.example.x');
+				INSERT INTO contents (n, content) VALUES (1, x'ff');",
+			)
+			.expect("inserts what it says");
 	}
 	let mut state = State::in_storage(open(&path, &key).expect("opens again"));
 	state.storage_mut().begin().expect("begins");
 	state
-		.apply(
+		.apply_from(
 			&Operation::assert(statement(2, 1, "org.example.x", Value::Integer(2))),
-			at(2),
+			made(2),
 		)
 		.expect("applies");
 	let again = Operation::assert(statement(1, 1, "org.example.x", Value::Integer(1)));
 	assert!(matches!(
-		state.apply(&again, at(3)),
+		state.apply_from(&again, made(3)),
 		Err(StoreError::State(_))
 	));
 	// What the transaction wrote is left out, and the write lock is free; the file is not
@@ -675,12 +800,12 @@ fn a_transaction_rolled_back_leaves_nothing() {
 	);
 	state.storage_mut().begin().expect("begins");
 	state
-		.apply(
+		.apply_from(
 			&Operation::replace(
 				statement(2, 1, "org.example.x", Value::Integer(2)),
 				[statement_id(1)],
 			),
-			at(2),
+			made(2),
 		)
 		.expect("applies");
 	state.storage_mut().rollback().expect("rolls back");
@@ -706,7 +831,7 @@ fn a_state_file_of_an_earlier_format_is_made_anew_and_of_a_later_one_left_as_it_
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.expect("reads the version")
 	};
-	let remake = || StateFile::open_or_make(&path, &key, || TestRng::new("remade"));
+	let remake = || StateFile::open_or_make(&path, &key, &changes(), || TestRng::new("remade"));
 	drop(open(&path, &key).expect("opens"));
 	let current = version(None);
 	// An earlier format, while there is one, is of no use: it is made anew.
@@ -735,7 +860,7 @@ fn a_state_file_whose_header_is_of_a_later_version_is_left_as_it_is() {
 	std::fs::write(&path, &bytes).expect("writes");
 	assert!(matches!(open(&path, &key), Err(StoreError::Newer)));
 	assert!(matches!(
-		StateFile::open_or_make(&path, &key, || TestRng::new("remade")),
+		StateFile::open_or_make(&path, &key, &changes(), || TestRng::new("remade")),
 		Err(StoreError::Newer)
 	));
 	assert_eq!(std::fs::read(&path).expect("reads"), bytes, "left as it is");
@@ -750,7 +875,7 @@ fn a_statement_whose_entity_has_no_number_is_damage() {
 	state
 		.put(
 			&statement(1, 1, "org.example.x", Value::Integer(1)),
-			Origin::new(at(1), None),
+			made(1),
 		)
 		.expect("puts");
 	state.commit().expect("commits");
@@ -806,8 +931,8 @@ fn the_earliest_time_a_statement_was_superseded_counts() {
 	let mut file = open(&path, &key("earliest")).expect("opens");
 	file.begin().expect("begins");
 	let id = statement_id(1);
-	for millis in [u64::MAX, 5, 1 << 63, 7] {
-		file.supersede(Scope::Any, [id], Timestamp::new(millis, 0))
+	for time in [TIMES[7], at(5), at(1 << 63), Timestamp::new(7, 3)] {
+		file.supersede(Scope::Any, [id], made_at(time))
 			.expect("supersedes");
 	}
 	file.commit().expect("commits");
@@ -823,9 +948,9 @@ fn a_statement_is_superseded_only_by_operations_about_its_entity() {
 	let mut file = open(&path, &key).expect("opens");
 	let ada = statement(1, 1, "org.nibkeep.name", Value::Text("Ada".into()));
 	file.begin().expect("begins");
-	file.supersede(Scope::Entity(entity(2)), [ada.id], at(2))
+	file.supersede(Scope::Entity(entity(2)), [ada.id], made(2))
 		.expect("supersedes");
-	file.put(&ada, Origin::new(at(1), None)).expect("puts");
+	file.put(&ada, made(1)).expect("puts");
 	file.commit().expect("commits");
 	assert_eq!(file.superseded_at(ada.id).expect("reads"), None);
 	assert_eq!(
@@ -838,7 +963,7 @@ fn a_statement_is_superseded_only_by_operations_about_its_entity() {
 	let mut file = open(&path, &key).expect("opens again");
 	assert_eq!(file.superseded_at(ada.id).expect("reads"), None);
 	file.begin().expect("begins");
-	file.supersede(Scope::Entity(entity(1)), [ada.id], at(3))
+	file.supersede(Scope::Entity(entity(1)), [ada.id], made(3))
 		.expect("supersedes");
 	file.commit().expect("commits");
 	assert_eq!(file.superseded_at(ada.id).expect("reads"), Some(at(3)));
@@ -855,12 +980,12 @@ fn a_retraction_of_secret_statements_supersedes_only_secret_ones() {
 	let ada = statement(1, 1, "org.nibkeep.name", Value::Text("Ada".into()));
 	let grace = statement(2, 1, "org.nibkeep.name", Value::Text("Grace".into()));
 	file.begin().expect("begins");
-	file.put(&ada, Origin::new(at(1), None)).expect("puts");
-	file.supersede(Scope::Secret, [ada.id, grace.id], at(4))
+	file.put(&ada, made(1)).expect("puts");
+	file.supersede(Scope::Secret, [ada.id, grace.id], made(4))
 		.expect("supersedes");
-	file.supersede(Scope::Secret, [ada.id], at(2))
+	file.supersede(Scope::Secret, [ada.id], made(2))
 		.expect("supersedes");
-	file.put(&grace, Origin::new(at(1), None)).expect("puts");
+	file.put(&grace, made(1)).expect("puts");
 	file.commit().expect("commits");
 	drop(file);
 	let file = open(&path, &key).expect("opens again");
@@ -882,7 +1007,7 @@ fn a_retraction_of_secret_statements_supersedes_only_secret_ones() {
 	let unopened = statement_id(3);
 	let mut file = file;
 	file.begin().expect("begins");
-	file.supersede(Scope::Secret, [unopened], at(5))
+	file.supersede(Scope::Secret, [unopened], made(5))
 		.expect("supersedes");
 	file.commit().expect("commits");
 	assert_eq!(file.superseded_at(unopened).expect("reads"), Some(at(5)));

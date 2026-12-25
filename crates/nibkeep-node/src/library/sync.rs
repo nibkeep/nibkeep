@@ -879,6 +879,14 @@ impl Syncing<'_> {
 				if !keeps.keeps(&content) && !aside.contains(&sealed) {
 					continue;
 				}
+				// Each copy of new text is one version's own.
+				if log.version_of_text(&sealed).is_some() {
+					wanted.push(sealed);
+					if wanted.len() >= most {
+						break;
+					}
+					continue;
+				}
 				// Of sealed copies of one content, the one with the smallest sealed hash of those
 				// that the other replica holds, unless one held here is smaller: a replica
 				// settles on the smallest, and lets a larger one that it holds go once the
@@ -1294,8 +1302,22 @@ impl Holder for Syncing<'_> {
 		Ok(answers)
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
-		Ok(self.library.space(space)?.stored.log().parcel(id)?)
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &Peer,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
+		let mut parcel = self.library.space(space)?.stored.log().parcel(id)?;
+		// One that the space ended learns of the changes that did, and no content.
+		if let Some(parcel) = &mut parcel
+			&& parcel.recipe.is_some()
+			&& let Peer::Replica(peer) = peer
+			&& self.ended(space, peer)?.is_some()
+		{
+			parcel.recipe = None;
+		}
+		Ok(parcel)
 	}
 
 	fn blob(
@@ -1365,9 +1387,11 @@ impl Holder for Syncing<'_> {
 		if parcel.change.kind() == nibkeep_log::Kind::Ordinary
 			&& let Some(payload) = &parcel.payload
 		{
-			let size = u64::try_from(payload.byte_len()).unwrap_or(u64::MAX);
+			let recipe = (parcel.recipe.as_ref()).map_or(0, nibkeep_log::SealedRecipe::byte_len);
+			let size = u64::try_from(payload.byte_len() + recipe).unwrap_or(u64::MAX);
 			if !self.has_room(size)? {
 				parcel.payload = None;
+				parcel.recipe = None;
 				// A payload held already is no loss, as when a copy offers it again.
 				let log = self.library.space(space)?.stored.log();
 				if log.sealed_payload(parcel.id())?.is_none() {

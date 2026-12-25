@@ -3,6 +3,7 @@
 //! apart as files, deleted without a trace, read from a copy of the replica, and saved from a
 //! database that was damaged.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -218,6 +219,9 @@ fn a_row_is_noted_until_its_key_is_saved() {
 			rusqlite::params![lost.to_multihash(), saved],
 		)
 		.expect("notes the lost one");
+	// Nothing is lost with what a crash cut short, so only the other counts as keyless.
+	let inventory = stored.blob_inventory(&BTreeSet::new()).expect("lists");
+	assert_eq!(inventory.keyless, [late]);
 	let replica = ReplicaBlobs::of(&device.root);
 	replica.settle_unnamed(start() + DAY - 1).expect("settles");
 	assert_eq!(unnamed(&device), [lost], "one that a key names is settled");

@@ -8,7 +8,7 @@ use nibkeep_base::SpaceId;
 use nibkeep_base::small::SmallSet;
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_log::{ChangeId, History, Log, SpaceState};
-use nibkeep_model::storage::Statements;
+use nibkeep_model::storage::{About, Statements};
 use nibkeep_model::{
 	FieldDef, FieldName, FieldValue, Operation, Statement, Value, ValueKind, fields,
 };
@@ -90,8 +90,9 @@ pub(crate) trait Postings {
 	) -> Result<Vec<Self::Key>, Self::Error>;
 
 	/// The entities that the statements of a field with a value show under, of those that
-	/// are not deleted, by the hash of the value's canonical CBOR.
-	fn with_value(&self, field: &FieldName, value: &Hash) -> Result<Vec<EntityId>, Self::Error>;
+	/// are not deleted.
+	fn with_value(&self, field: &FieldName, value: &ValueKey)
+	-> Result<Vec<EntityId>, Self::Error>;
 
 	/// The entities that the statements of fields that name entities, with a name that is
 	/// `lowered` once lowercased, show under, deleted ones included.
@@ -175,6 +176,20 @@ impl Noted {
 	}
 }
 
+/// What finds a value: the first 16 bytes of the digest of the hash of its canonical CBOR, as
+/// many as make it as good as impossible that two values have the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ValueKey(pub(crate) [u8; 16]);
+
+impl ValueKey {
+	fn of(value: &Value) -> Self {
+		let mut key = [0; 16];
+		let hash = Hash::of(&value.to_compare());
+		key.copy_from_slice(&hash.digest()[..16]);
+		Self(key)
+	}
+}
+
 /// What is indexed of a statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Indexed {
@@ -187,7 +202,7 @@ pub(crate) struct Indexed {
 	pub(crate) words: Vec<String>,
 	/// Of a field that names entities, the name it holds, lowercased.
 	pub(crate) name: Option<String>,
-	pub(crate) value: (FieldName, Hash),
+	pub(crate) value: (FieldName, ValueKey),
 }
 
 /// Of each field whose last writer wins, the value written last, worked out once for every
@@ -348,15 +363,10 @@ impl Touched {
 		}
 	}
 
-	/// Notes a statement that an operation asserts, supersedes or retracts, or that the state
-	/// holds under its ID.
-	fn statement(&mut self, fields: Fields<'_>, statement: &Statement) {
-		self.field(
-			fields,
-			statement.entity,
-			&statement.field,
-			statement.value.as_reference(),
-		);
+	/// Notes a statement that an operation supersedes or retracts, or that the state holds under
+	/// the ID of one asserted, by what it is about.
+	fn statement(&mut self, fields: Fields<'_>, about: &About) {
+		self.field(fields, about.entity, &about.field, about.reference);
 	}
 
 	/// Notes a statement taken out of the indexes, as it was indexed.
@@ -397,11 +407,12 @@ where
 				supersedes,
 				..
 			} => {
-				touched.statement(fields, statement);
+				let reference = statement.value.as_reference();
+				touched.field(fields, statement.entity, &statement.field, reference);
 				// The state keeps one statement of an ID that was asserted twice: the one it
 				// had, perhaps recorded anew, or this one, which may replace the one indexed,
 				// of another entity or field. The fields of all three are looked at again.
-				if let Some(kept) = state.statement(statement.id)? {
+				if let Some(kept) = state.storage().about(statement.id)? {
 					touched.statement(fields, &kept);
 				}
 				if let Some(indexed) = take_out(postings, statement.id)? {
@@ -419,7 +430,7 @@ where
 					if state.is_current(*id)? {
 						continue;
 					}
-					if let Some(superseded) = state.statement(*id)? {
+					if let Some(superseded) = state.storage().about(*id)? {
 						touched.statement(fields, &superseded);
 					}
 					if let Some(indexed) = take_out(postings, *id)? {
@@ -434,7 +445,7 @@ where
 					if state.is_current(*id)? {
 						continue;
 					}
-					if let Some(retracted) = state.statement(*id)? {
+					if let Some(retracted) = state.storage().about(*id)? {
 						touched.statement(fields, &retracted);
 					}
 					if let Some(indexed) = take_out(postings, *id)? {
@@ -836,7 +847,7 @@ pub(crate) fn find<P: Postings>(
 	value: &Value,
 ) -> Result<Vec<EntityId>, P::Error> {
 	let entities: BTreeSet<EntityId> = postings
-		.with_value(field, &Hash::of(&value.to_compare()))?
+		.with_value(field, &ValueKey::of(value))?
 		.into_iter()
 		.collect();
 	Ok(entities.into_iter().collect())
@@ -892,10 +903,7 @@ where
 			deleted,
 			words,
 			name,
-			value: (
-				statement.field.clone(),
-				Hash::of(&statement.value.to_compare()),
-			),
+			value: (statement.field.clone(), ValueKey::of(&statement.value)),
 		},
 	)
 }
@@ -911,8 +919,8 @@ pub(crate) struct MemoryPostings(std::cell::RefCell<Maps>);
 struct Maps {
 	/// For each word, the statements whose text holds it.
 	words: BTreeMap<String, SmallSet<StatementId>>,
-	/// For each field and hash of a value in canonical CBOR, the statements that hold it.
-	values: BTreeMap<(FieldName, Hash), SmallSet<StatementId>>,
+	/// For each field and value, the statements that hold it.
+	values: BTreeMap<(FieldName, ValueKey), SmallSet<StatementId>>,
 	/// The indexed statements that show under each entity.
 	shown: BTreeMap<EntityId, SmallSet<StatementId>>,
 	/// For each name, lowercased, the statements that hold it.
@@ -1062,7 +1070,11 @@ impl Postings for MemoryPostings {
 			.collect())
 	}
 
-	fn with_value(&self, field: &FieldName, value: &Hash) -> Result<Vec<EntityId>, Self::Error> {
+	fn with_value(
+		&self,
+		field: &FieldName,
+		value: &ValueKey,
+	) -> Result<Vec<EntityId>, Self::Error> {
 		let maps = self.0.borrow();
 		Ok(maps
 			.values
@@ -1222,6 +1234,7 @@ fn words(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
 	use std::fs;
+	use std::sync::Arc;
 
 	use nibkeep_crypto::SigningKey;
 	use nibkeep_log::{Log, Parcel, Received, SpaceKeys};
@@ -1231,7 +1244,7 @@ mod tests {
 	use proptest::prelude::*;
 
 	use super::*;
-	use crate::StateFile;
+	use crate::{MemoryChanges, StateFile};
 
 	const DRIFT: u64 = 3_600_000;
 
@@ -1644,7 +1657,7 @@ mod tests {
 		fn with_value(
 			&self,
 			field: &FieldName,
-			value: &Hash,
+			value: &ValueKey,
 		) -> Result<Vec<EntityId>, Self::Error> {
 			self.postings.with_value(field, value)
 		}
@@ -2013,7 +2026,20 @@ mod tests {
 			&format!("nibkeep-index-state-file-{}-{case}", std::process::id()),
 		);
 		let mut rng = TestRng::new("an index in a state file");
-		let state = StateFile::open(&directory.join("state"), &rng.key(), rng).expect("opens");
+		// The log is in memory, so the state file is told apart what its changes made.
+		let made = MemoryChanges::default();
+		for parcel in &changes {
+			let payload = (parcel.payload.as_ref())
+				.and_then(|payload| {
+					let opened = parcel.change.open_with_any(payload, &parcel.keys, keys);
+					opened.expect("opens")
+				})
+				.expect("a payload that opens");
+			let (id, at) = (parcel.change.id(), parcel.change.timestamp());
+			made.add(*id.hash(), at, payload.all_operations());
+		}
+		let path = directory.join("state");
+		let state = StateFile::open(&path, &rng.key(), Arc::new(made), rng).expect("opens");
 		let mut log = Log::with_storage(space, Clock::new(DRIFT), state);
 		log.storage_mut().begin().expect("begins");
 		for change in changes {

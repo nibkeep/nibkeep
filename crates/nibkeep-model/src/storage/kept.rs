@@ -7,8 +7,8 @@ use std::rc::Rc;
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
-use super::{Held, Origin, Recorded, Removal, Scope, Statements};
-use crate::{FieldName, Statement, TypeName};
+use super::{About, Held, Origin, Recorded, Removal, Scope, Statements};
+use crate::{FieldName, Statement, TypeName, fields};
 
 /// How many statements and answers are kept: some 60 MB. Once there are more, all are
 /// forgotten, and read again if they are asked for again.
@@ -38,21 +38,39 @@ struct Read<'a> {
 	entities: HashMap<EntityId, Rc<[Held<'a>]>>,
 	/// Where each of these statements is among those of its entity.
 	statements: HashMap<StatementId, (Rc<[Held<'a>]>, usize)>,
+	/// What [`Statements::get`] answered of superseded ones whose content is kept elsewhere.
+	said: HashMap<StatementId, Option<Recorded<'a>>>,
 	/// What [`Statements::of_field`] answered.
 	of_field: Answers<StatementId>,
-	/// What [`Statements::current_of_field`] answered.
-	current: Answers<Recorded<'a>>,
+	/// The current statements of each entity, ordered by ID.
+	current: HashMap<EntityId, Rc<[Recorded<'a>]>>,
+	/// Where each of these statements is among those of its entity.
+	now: HashMap<StatementId, (Rc<[Recorded<'a>]>, usize)>,
 	/// What [`Statements::referring_in`] answered.
 	referring: Answers<Recorded<'a>>,
 	/// What [`Statements::current_referring_to`] answered.
 	referring_now: Answers<Recorded<'a>>,
+	/// The merges, once something was asked of one.
+	merges: Option<Merges<'a>>,
+}
+
+/// The statements that merge entities, which every reader asks of every entity, and few
+/// entities have: so they are read at once. Those that count alone, unless entities are read
+/// whole.
+#[derive(Debug, Default)]
+struct Merges<'a> {
+	/// By the entity that is merged into another.
+	of: HashMap<EntityId, Vec<Recorded<'a>>>,
+	/// By the entity that another is merged into.
+	into: HashMap<EntityId, Vec<Recorded<'a>>>,
 }
 
 impl Read<'_> {
 	/// Forgets everything if that is much.
 	fn make_room(&mut self) {
-		let answers = self.of_field.len()
-			+ self.current.len()
+		let answers = self.said.len()
+			+ self.of_field.len()
+			+ self.now.len()
 			+ self.referring.len()
 			+ self.referring_now.len();
 		if self.statements.len() + answers > KEPT {
@@ -98,11 +116,26 @@ impl<'a, S: Statements> Kept<'a, S> {
 		let mut read = self.read.borrow_mut();
 		read.make_room();
 		for (place, held) in whole.iter().enumerate() {
-			let id = held.recorded.statement.id;
-			read.statements.insert(id, (Rc::clone(&whole), place));
+			read.statements.insert(held.id, (Rc::clone(&whole), place));
 		}
 		read.entities.insert(entity, Rc::clone(&whole));
 		Ok(Some(whole))
+	}
+
+	/// The current statements of an entity, which are read at once: few entities have many.
+	fn current(&self, entity: EntityId) -> Result<Rc<[Recorded<'a>]>, S::Error> {
+		if let Some(current) = self.read.borrow().current.get(&entity) {
+			return Ok(Rc::clone(current));
+		}
+		let current: Rc<[Recorded<'a>]> = self.base.current_of_entity(entity)?.into();
+		let mut read = self.read.borrow_mut();
+		read.make_room();
+		for (place, recorded) in current.iter().enumerate() {
+			let there = (Rc::clone(&current), place);
+			read.now.insert(recorded.statement.id, there);
+		}
+		read.current.insert(entity, Rc::clone(&current));
+		Ok(current)
 	}
 
 	/// What `of` tells of a statement, if its entity was read whole.
@@ -110,6 +143,20 @@ impl<'a, S: Statements> Kept<'a, S> {
 		let read = self.read.borrow();
 		let (whole, place) = read.statements.get(&id)?;
 		whole.get(*place).map(of)
+	}
+
+	/// A statement of an entity that was read whole, with what it says, which is asked for the
+	/// first time that a superseded one is, if the storage keeps that elsewhere.
+	fn said(&self, held: Held<'a>) -> Result<Option<Recorded<'a>>, S::Error> {
+		if let Some(statement) = held.statement {
+			return Ok(Some(Recorded::from_origin(statement, held.about.origin)));
+		}
+		if let Some(said) = self.read.borrow().said.get(&held.id) {
+			return Ok(said.clone());
+		}
+		let said = self.base.get(held.id)?;
+		self.read.borrow_mut().said.insert(held.id, said.clone());
+		Ok(said)
 	}
 
 	/// The answer to a question of the kind that `kind` keeps, which `ask` finds the first time.
@@ -130,6 +177,34 @@ impl<'a, S: Statements> Kept<'a, S> {
 		Ok(answer)
 	}
 
+	/// The merges that `of` finds, of an entity or into it.
+	fn merges(
+		&self,
+		of: impl for<'r> Fn(&'r Merges<'a>) -> Option<&'r Vec<Recorded<'a>>>,
+	) -> Result<Vec<Recorded<'a>>, S::Error> {
+		if let Some(merges) = &self.read.borrow().merges {
+			return Ok(of(merges).cloned().unwrap_or_default());
+		}
+		let all = if self.whole {
+			self.base.references_in(&fields::MERGED_INTO)?
+		} else {
+			self.base.current_in_field(&fields::MERGED_INTO)?
+		};
+		let mut merges = Merges::default();
+		for recorded in all {
+			let statement = &recorded.statement;
+			if let Some(into) = statement.value.as_reference() {
+				let into = merges.into.entry(into).or_default();
+				into.push(recorded.clone());
+			}
+			let of = merges.of.entry(statement.entity).or_default();
+			of.push(recorded);
+		}
+		let found = of(&merges).cloned().unwrap_or_default();
+		self.read.borrow_mut().merges = Some(merges);
+		Ok(found)
+	}
+
 	/// Statements that were listed, once their entities are read, if entities are read whole.
 	fn listed(&self, all: Vec<Recorded<'a>>) -> Result<Vec<Recorded<'a>>, S::Error> {
 		for recorded in &all {
@@ -143,14 +218,24 @@ impl<S: Statements> Statements for Kept<'_, S> {
 	type Error = S::Error;
 
 	fn get(&self, id: StatementId) -> Result<Option<Recorded<'_>>, S::Error> {
-		match self.known(id, |held| held.recorded.clone()) {
-			Some(recorded) => Ok(Some(recorded)),
-			None => self.base.get(id),
+		if let Some(held) = self.known(id, Held::clone) {
+			return self.said(held);
 		}
+		if let Some((current, place)) = self.read.borrow().now.get(&id) {
+			return Ok(current.get(*place).cloned());
+		}
+		self.base.get(id)
 	}
 
 	fn contains(&self, id: StatementId) -> Result<bool, S::Error> {
 		Ok(self.known(id, |_| ()).is_some() || self.base.contains(id)?)
+	}
+
+	fn about(&self, id: StatementId) -> Result<Option<About>, S::Error> {
+		match self.known(id, |held| held.about.clone()) {
+			Some(about) => Ok(Some(about)),
+			None => self.base.about(id),
+		}
 	}
 
 	fn written(&self, id: StatementId) -> Result<Option<Recorded<'_>>, S::Error> {
@@ -196,11 +281,8 @@ impl<S: Statements> Statements for Kept<'_, S> {
 			let ask = || self.base.of_field(entity, field);
 			return self.once(|read| &mut read.of_field, (entity, field), ask);
 		};
-		let statements = whole.iter().map(|held| &held.recorded.statement);
-		Ok(statements
-			.filter(|statement| statement.field == *field)
-			.map(|statement| statement.id)
-			.collect())
+		let of_field = whole.iter().filter(|held| held.about.field == *field);
+		Ok(of_field.map(|held| held.id).collect())
 	}
 
 	fn of_entity(&self, entity: EntityId) -> Result<Vec<(FieldName, Vec<StatementId>)>, S::Error> {
@@ -209,9 +291,8 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		};
 		let mut fields: BTreeMap<FieldName, Vec<StatementId>> = BTreeMap::new();
 		for held in whole.iter() {
-			let statement = &held.recorded.statement;
-			let ids = fields.entry(statement.field.clone()).or_default();
-			ids.push(statement.id);
+			let ids = fields.entry(held.about.field.clone()).or_default();
+			ids.push(held.id);
 		}
 		Ok(fields.into_iter().collect())
 	}
@@ -229,13 +310,27 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, S::Error> {
 		let Some(whole) = self.entity(entity)? else {
-			let ask = || self.base.current_of_field(entity, field);
-			return self.once(|read| &mut read.current, (entity, field), ask);
+			if *field == fields::MERGED_INTO {
+				return self.merges(|merges| merges.of.get(&entity));
+			}
+			let mut current = self.current(entity)?.to_vec();
+			current.retain(|recorded| recorded.statement.field == *field);
+			return Ok(current);
 		};
-		let current = whole
-			.iter()
-			.filter(|held| held.superseded.is_none() && held.recorded.statement.field == *field);
-		Ok(current.map(|held| held.recorded.clone()).collect())
+		let mut current = Vec::new();
+		for held in whole.iter() {
+			if held.superseded.is_none() && held.about.field == *field {
+				current.extend(self.said(held.clone())?);
+			}
+		}
+		Ok(current)
+	}
+
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, S::Error> {
+		if !self.whole {
+			return Ok(self.current(entity)?.to_vec());
+		}
+		self.base.current_of_entity(entity)
 	}
 
 	fn referring_to(&self, entity: EntityId) -> Result<Vec<StatementId>, S::Error> {
@@ -247,6 +342,9 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		if self.whole && *field == fields::MERGED_INTO {
+			return self.merges(|merges| merges.into.get(&entity));
+		}
 		let ask = || self.listed(self.base.referring_in(entity, field)?);
 		self.once(|read| &mut read.referring, (entity, field), ask)
 	}
@@ -257,6 +355,9 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, S::Error> {
 		if !self.whole {
+			if *field == fields::MERGED_INTO {
+				return self.merges(|merges| merges.into.get(&entity));
+			}
 			let ask = || self.base.current_referring_to(entity, field);
 			return self.once(|read| &mut read.referring_now, (entity, field), ask);
 		}
@@ -281,8 +382,24 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		self.listed(self.base.in_field(field)?)
 	}
 
+	fn references_in(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.references_in(field)?)
+	}
+
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.listed(self.base.holding(content)?)
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
-		self.listed(self.base.typed(name)?)
+		self.base.typed(name)
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		self.base.said_of_typed(name, field)
 	}
 
 	fn current_in_range(
@@ -318,7 +435,7 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		&mut self,
 		_: Scope,
 		_: impl IntoIterator<Item = StatementId>,
-		_: Timestamp,
+		_: Origin,
 	) -> Result<(), S::Error> {
 		Ok(())
 	}

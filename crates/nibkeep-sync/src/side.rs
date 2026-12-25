@@ -120,7 +120,9 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 	}
 
 	fn parcel(&mut self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, SyncError> {
-		self.holder.parcel(space, id).map_err(SyncError::holder)
+		self.holder
+			.parcel(space, &self.peer, id)
+			.map_err(SyncError::holder)
 	}
 
 	fn account(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError> {

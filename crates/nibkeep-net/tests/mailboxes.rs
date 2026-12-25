@@ -51,7 +51,7 @@ impl Holder for Empty {
 		Ok(Vec::new())
 	}
 
-	fn parcel(&self, _: SpaceId, _: ChangeId) -> Result<Option<Parcel>, Infallible> {
+	fn parcel(&self, _: SpaceId, _: &Peer, _: ChangeId) -> Result<Option<Parcel>, Infallible> {
 		Ok(None)
 	}
 

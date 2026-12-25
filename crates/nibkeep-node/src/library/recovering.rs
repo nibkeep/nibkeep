@@ -1301,9 +1301,9 @@ pub(crate) fn tidy(folder: &Path) {
 ///
 /// # Errors
 ///
-/// Returns an error if the folder cannot be removed.
+/// Returns an error if what is here cannot be told, or the folder cannot be removed.
 fn remove_cut_short(directory: &Path) -> Result<Option<EntityId>, NodeError> {
-	let Found::Here { folder, .. } = found(directory) else {
+	let Found::Here { folder, .. } = found(directory)? else {
 		return Ok(None);
 	};
 	if !unfinished(&folder) {

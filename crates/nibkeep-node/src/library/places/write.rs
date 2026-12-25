@@ -1840,12 +1840,8 @@ impl Library {
 		let open = self.space(space).map_err(|error| error.to_string())?;
 		// Only content sealed for every replica: a secret file's copy of the same content is
 		// sealed for the secrets, and never written in plain.
-		if !open.stored.holds_ordinary_blob(content) {
-			return Err("this device holds no copy of its content".to_owned());
-		}
 		let mut reader = open
-			.stored
-			.open_blob(content)
+			.open_ordinary(content)
 			.map_err(|_| "this device holds no copy of its content".to_owned())?;
 		let mut file = File::create_new(temporary).map_err(|error| error.to_string())?;
 		let matches =

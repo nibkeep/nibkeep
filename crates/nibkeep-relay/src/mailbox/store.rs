@@ -865,6 +865,7 @@ impl Mailboxes for MailboxStore {
 				return Ok(Some(Parcel {
 					change,
 					payload: None,
+					recipe: None,
 					keys: Vec::new(),
 				}));
 			}
@@ -883,6 +884,7 @@ impl Mailboxes for MailboxStore {
 			Ok(Some(Parcel {
 				change,
 				payload,
+				recipe: None,
 				keys,
 			}))
 		})?;

@@ -83,7 +83,9 @@ pub struct BlameLine {
 /// What one change said of one entity.
 #[derive(Clone, Debug, Default)]
 struct Said {
-	fields: BTreeMap<FieldName, Value>,
+	/// The fields it gave values, with those that the log tells apart by them: whether the
+	/// entity is deleted, and whether a file is executable.
+	fields: BTreeMap<FieldName, Option<Value>>,
 	/// Whether it took a value away.
 	removed: bool,
 }
@@ -91,6 +93,10 @@ struct Said {
 impl Said {
 	fn has(&self, field: &FieldName) -> bool {
 		self.fields.contains_key(field)
+	}
+
+	fn value(&self, field: &FieldName) -> Option<&Value> {
+		self.fields.get(field)?.as_ref()
 	}
 
 	/// Whether it said where the entity is, or that it is deleted.
@@ -456,7 +462,7 @@ impl Library {
 				if let Some(recorded) = storage.get(id)?
 					&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 				{
-					let change = change_of(&reading, &recorded)?;
+					let change = change_of(&reading, (id, recorded.origin()))?;
 					versions.insert(
 						id,
 						(*content, change.map(|change| *change.hash()), recorded.at),
@@ -829,7 +835,7 @@ impl Past {
 		};
 		// Everything that has ever had a home, by its homes.
 		let mut inside: BTreeMap<EntityId, BTreeSet<EntityId>> = BTreeMap::new();
-		for recorded in storage.in_field(&PARENT_FOLDER)? {
+		for recorded in storage.references_in(&PARENT_FOLDER)? {
 			if let Value::Reference(home) = recorded.statement.value {
 				let entity = state.canonical(recorded.statement.entity)?;
 				let home = state.canonical(home)?;
@@ -882,14 +888,27 @@ impl Past {
 		let storage = state.storage();
 		let mut kind = None;
 		let mut told: Vec<((ChangeId, Timestamp), FieldName, Option<Value>)> = Vec::new();
+		let mut removed = Vec::new();
 		for (field, ids) in storage.of_entity(entity)? {
+			// Of the other fields, such as a file's versions, it counts only that a change gave
+			// them a value, which the storage tells without reading the value.
+			let by_value = [fields::TYPE, fields::NAME, fields::DELETED, EXECUTABLE];
+			let by_value = by_value.contains(&field);
 			for id in ids {
-				let Some(recorded) = storage.get(id)? else {
-					continue;
+				let (origin, value) = if by_value {
+					let Some(recorded) = storage.get(id)? else {
+						continue;
+					};
+					let origin = recorded.origin();
+					(origin, Some(recorded.statement.into_owned().value))
+				} else {
+					let Some(about) = storage.about(id)? else {
+						continue;
+					};
+					(about.origin, None)
 				};
-				let value = &recorded.statement.value;
 				if field == fields::TYPE
-					&& let Some(name) = value.as_text()
+					&& let Some(name) = value.as_ref().and_then(Value::as_text)
 				{
 					kind = match name {
 						name if name == GIT_REPOSITORY.as_str() => Some(Kind::Repository),
@@ -899,22 +918,21 @@ impl Past {
 					};
 				}
 				if field == fields::NAME
-					&& let Some(name) = value.as_name_text()
+					&& let Some(name) = value.as_ref().and_then(Value::as_name_text)
 				{
-					let at = (recorded.at, id);
+					let at = (origin.at, id);
 					let name = Name::new(name).full().to_owned();
 					self.names.entry(entity).or_default().push((at, name));
 				}
-				if let Some(change) = change_of(reading, &recorded)? {
-					told.push(((change, recorded.at), field.clone(), Some(value.clone())));
+				if let Some(change) = change_of(reading, (id, origin))? {
+					told.push(((change, origin.at), field.clone(), value));
 				}
 				// A record of a repository may only lose a value, such as a remote.
 				if RECORD.contains(&field) {
 					for removal in storage.removals(id)? {
 						if let Some(change) = removal.change.map(ChangeId::from_hash) {
 							let from = reading.changes.removal_restated_from(change, id)?;
-							let made = (from.unwrap_or(change), removal.at);
-							told.push((made, field.clone(), None));
+							removed.push((from.unwrap_or(change), removal.at));
 						}
 					}
 				}
@@ -927,10 +945,11 @@ impl Past {
 		for (change, field, value) in told {
 			let about = self.told.entry(change).or_default();
 			let said = about.entry(entity).or_default();
-			match value {
-				Some(value) => drop(said.fields.insert(field, value)),
-				None => said.removed = true,
-			}
+			said.fields.insert(field, value);
+		}
+		for change in removed {
+			let about = self.told.entry(change).or_default();
+			about.entry(entity).or_default().removed = true;
 		}
 		Ok(())
 	}
@@ -1026,7 +1045,7 @@ impl Past {
 		let now = safe(self.path(entity, at, false));
 		let before = safe(self.path(entity, at, true));
 		let change = |path: String, change: Change| Some(PlaceChange { path, change });
-		if said.fields.get(&fields::DELETED) == Some(&Value::Boolean(true)) {
+		if said.value(&fields::DELETED) == Some(&Value::Boolean(true)) {
 			return change(shown(before.or(now)?), Change::Deleted);
 		}
 		if said.has(&fields::TYPE) {
@@ -1056,7 +1075,7 @@ impl Past {
 			{
 				Some(Change::Edited)
 			}
-			Kind::File => match said.fields.get(&EXECUTABLE) {
+			Kind::File => match said.value(&EXECUTABLE) {
 				Some(Value::Boolean(executable)) => Some(Change::Executable(*executable)),
 				_ => None,
 			},

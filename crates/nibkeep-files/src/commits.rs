@@ -53,7 +53,7 @@ impl<'a, C: Changes> Commits<'a, C> {
 	where
 		C::Error: From<S::Error>,
 	{
-		Self::made_by(state, changes, state.storage().in_field(&REVISION_OF)?)
+		Self::made_by(state, changes, state.storage().references_in(&REVISION_OF)?)
 	}
 
 	/// The commits that `state` holds of these entities alone.
@@ -93,7 +93,8 @@ impl<'a, C: Changes> Commits<'a, C> {
 				continue;
 			};
 			let entity = recorded.statement.entity;
-			for change in recorded_by(state, changes, &recorded)? {
+			let by = (recorded.statement.id, recorded.origin());
+			for change in recorded_by(state, changes, by)? {
 				if made.contains_key(&change) {
 					continue;
 				}
@@ -316,7 +317,7 @@ where
 		let said = said.entry(field).or_default();
 		for id in ids {
 			if let Some(recorded) = state.storage().get(id)? {
-				let by = recorded_by(state, changes, &recorded)?;
+				let by = recorded_by(state, changes, (id, recorded.origin()))?;
 				said.push((recorded.statement.value.clone(), by));
 			}
 		}

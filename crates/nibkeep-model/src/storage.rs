@@ -15,7 +15,7 @@ use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::Timestamp;
 
 pub use self::kept::Kept;
-use crate::{FieldName, Statement, TypeName, fields};
+use crate::{FieldName, Statement, TypeName, Value, fields};
 
 /// When a statement was first recorded, and by which change.
 ///
@@ -104,7 +104,7 @@ impl Recorded<'_> {
 		}
 	}
 
-	fn from_origin(statement: Cow<'_, Statement>, origin: Origin) -> Recorded<'_> {
+	const fn from_origin(statement: Cow<'_, Statement>, origin: Origin) -> Recorded<'_> {
 		Recorded {
 			statement,
 			at: origin.at,
@@ -114,12 +114,44 @@ impl Recorded<'_> {
 	}
 }
 
+/// What a statement is about and where it came from, without what it says: what a storage
+/// tells of a statement that was replaced without reading its content, which it may keep
+/// elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct About {
+	/// The entity that the statement describes.
+	pub entity: EntityId,
+	/// The field that it gives a value of.
+	pub field: FieldName,
+	/// The entity that its value refers to, if it refers to one.
+	pub reference: Option<EntityId>,
+	/// When and by which change it was recorded.
+	pub origin: Origin,
+}
+
+impl From<&Recorded<'_>> for About {
+	fn from(recorded: &Recorded<'_>) -> Self {
+		let statement = &recorded.statement;
+		Self {
+			entity: statement.entity,
+			field: statement.field.clone(),
+			reference: statement.value.as_reference(),
+			origin: recorded.origin(),
+		}
+	}
+}
+
 /// A statement that a storage holds, with all that tells whether it counts, as
 /// [`Statements::whole`] reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held<'a> {
-	/// The statement, with when and by which change it was recorded.
-	pub recorded: Recorded<'a>,
+	/// Its ID.
+	pub id: StatementId,
+	/// What it is about, with when and by which change it was recorded.
+	pub about: About,
+	/// The statement itself, unless something superseded it, be it later than the day that is
+	/// looked at, and its content is kept elsewhere: then [`Statements::get`] reads it.
+	pub statement: Option<Cow<'a, Statement>>,
 	/// When it was first superseded, as [`Statements::superseded_at`] tells it.
 	pub superseded: Option<Timestamp>,
 	/// The other changes that asserted it, as [`Statements::asserted_again`] tells them.
@@ -148,6 +180,16 @@ pub trait Statements {
 	/// Returns an error if the storage cannot be read.
 	fn contains(&self, id: StatementId) -> Result<bool, Self::Error> {
 		Ok(self.get(id)?.is_some())
+	}
+
+	/// What the statement with this ID is about and where it came from, current or superseded.
+	/// A storage that can tell it without reading the statement's value says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn about(&self, id: StatementId) -> Result<Option<About>, Self::Error> {
+		Ok(self.get(id)?.as_ref().map(About::from))
 	}
 
 	/// The statement with this ID that [`Statements::put`] wrote, which a statement asserted
@@ -268,7 +310,8 @@ pub trait Statements {
 	) -> Result<Vec<(FieldName, Vec<StatementId>)>, Self::Error>;
 
 	/// Every statement of an entity, current or superseded, ordered by ID, with all that tells
-	/// whether it counts. A storage that can read them at once says so.
+	/// whether it counts, but not always what a superseded one says ([`Held::statement`]). A
+	/// storage that can read them at once says so.
 	///
 	/// # Errors
 	///
@@ -277,17 +320,25 @@ pub trait Statements {
 		let mut whole = Vec::new();
 		for (_, ids) in self.of_entity(entity)? {
 			for id in ids {
-				if let Some(recorded) = self.get(id)? {
-					whole.push(Held {
-						recorded,
-						superseded: self.superseded_at(id)?,
-						asserted_again: self.asserted_again(id)?,
-						is_secret: self.is_secret(id)?,
-					});
-				}
+				let Some(about) = self.about(id)? else {
+					continue;
+				};
+				let superseded = self.superseded_at(id)?;
+				let statement = match superseded {
+					None => self.get(id)?.map(|recorded| recorded.statement),
+					Some(_) => None,
+				};
+				whole.push(Held {
+					id,
+					about,
+					statement,
+					superseded,
+					asserted_again: self.asserted_again(id)?,
+					is_secret: self.is_secret(id)?,
+				});
 			}
 		}
-		whole.sort_by_key(|held| held.recorded.statement.id);
+		whole.sort_by_key(|held| held.id);
 		Ok(whole)
 	}
 
@@ -362,6 +413,21 @@ pub trait Statements {
 	) -> Result<Vec<Recorded<'_>>, Self::Error> {
 		let ids = self.of_field(entity, field)?;
 		self.current_of(ids, |_| true)
+	}
+
+	/// The current statements of an entity, of every field, ordered by ID. A storage that can
+	/// read them at once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut current = Vec::new();
+		for (field, _) in self.of_entity(entity)? {
+			current.extend(self.current_of_field(entity, &field)?);
+		}
+		current.sort_by_key(|recorded| recorded.statement.id);
+		Ok(current)
 	}
 
 	/// The current statements of a field whose values refer to an entity, ordered by ID:
@@ -447,6 +513,32 @@ pub trait Statements {
 		Ok(all)
 	}
 
+	/// The statements of a field whose values refer to an entity, of every entity, current or
+	/// superseded, ordered by ID. A storage that can find them without looking at the other
+	/// statements says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn references_in(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut references = self.in_field(field)?;
+		references.retain(|recorded| recorded.statement.value.as_reference().is_some());
+		Ok(references)
+	}
+
+	/// The statements whose value is this content, whatever length they give it, of every entity
+	/// and field, current or superseded, ordered by ID. A storage that can find them without
+	/// reading the others says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		let mut holding = self.all()?;
+		holding.retain(|recorded| is_content(&recorded.statement, content));
+		Ok(holding)
+	}
+
 	/// The statements that give an entity this type, current or superseded, ordered by ID. A
 	/// storage that can find them without reading those of other types says so.
 	///
@@ -457,6 +549,21 @@ pub trait Statements {
 		let mut typed = self.in_field(&fields::TYPE)?;
 		typed.retain(|recorded| is_typed(&recorded.statement, name));
 		Ok(typed)
+	}
+
+	/// The statements of a field, current or superseded, of every entity that a statement,
+	/// current or superseded, gives this type, ordered by ID. A storage that can read them at
+	/// once says so.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, Self::Error> {
+		said_of_typed_one_by_one(self, name, field)
 	}
 
 	/// The current statements of these fields of the entities from `first` to `last`, both
@@ -510,7 +617,8 @@ pub trait Statements {
 	}
 
 	/// The names of the fields that any statement has, current or superseded, ordered. A
-	/// storage that can read them at once says so.
+	/// storage that can read them at once says so: it may then name one more that a statement
+	/// had before another with its ID took its place, which only a faulty replica makes.
 	///
 	/// # Errors
 	///
@@ -556,9 +664,9 @@ pub trait Statements {
 		None
 	}
 
-	/// Notes that an operation, at `at`, superseded statements, whether or not they have
-	/// arrived: those that `scope` covers are superseded from then, unless an operation
-	/// superseded them earlier.
+	/// Notes that an operation superseded statements, whether or not they have arrived: those
+	/// that `scope` covers are superseded from when the operation shows, as its origin `by`
+	/// says ([`Origin::shown`]), unless an operation superseded them earlier.
 	///
 	/// # Errors
 	///
@@ -567,7 +675,7 @@ pub trait Statements {
 		&mut self,
 		scope: Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), Self::Error>;
 
 	/// The statements that the statement with this ID replaced, of any entity, whether or not
@@ -664,6 +772,29 @@ pub trait Statements {
 /// Whether a statement gives its entity a type.
 fn is_typed(statement: &Statement, name: &TypeName) -> bool {
 	statement.field == fields::TYPE && statement.value.as_text() == Some(name.as_str())
+}
+
+/// [`Statements::said_of_typed`], by looking at each entity of the type in turn.
+fn said_of_typed_one_by_one<'a, S: Statements + ?Sized>(
+	storage: &'a S,
+	name: &TypeName,
+	field: &FieldName,
+) -> Result<Vec<Recorded<'a>>, S::Error> {
+	let typed = storage.typed(name)?;
+	let entities: BTreeSet<EntityId> = typed.iter().map(|of| of.statement.entity).collect();
+	let mut said = Vec::new();
+	for entity in entities {
+		for id in storage.of_field(entity, field)? {
+			said.extend(storage.get(id)?);
+		}
+	}
+	said.sort_by_key(|recorded| recorded.statement.id);
+	Ok(said)
+}
+
+/// Whether the value of a statement is this content, whatever length it gives it.
+fn is_content(statement: &Statement, content: &Hash) -> bool {
+	matches!(&statement.value, Value::Blob { hash, .. } if hash == content)
 }
 
 /// [`Statements::count_current`], by looking at each statement of the field in turn.
@@ -988,8 +1119,9 @@ impl Statements for Memory {
 		&mut self,
 		scope: Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), Infallible> {
+		let at = by.shown();
 		for id in ids {
 			let supersessions = self.superseded.entry(id).or_default();
 			match supersessions.get_mut(&scope) {
@@ -1216,6 +1348,14 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(self.ordinary.contains(id)? || self.opened.statements.contains_key(&id))
 	}
 
+	fn about(&self, id: StatementId) -> Result<Option<About>, S::Error> {
+		if let Some(about) = self.ordinary.about(id)? {
+			return Ok(Some(about));
+		}
+		let Ok(opened) = self.opened.about(id);
+		Ok(opened)
+	}
+
 	fn written(&self, id: StatementId) -> Result<Option<Recorded<'_>>, S::Error> {
 		self.ordinary.written(id)
 	}
@@ -1324,7 +1464,7 @@ impl<S: Statements> Statements for Layers<S> {
 		let ordinary = whole.len();
 		let Ok(opened) = self.opened.whole(entity);
 		for held in opened {
-			let id = held.recorded.statement.id;
+			let id = held.id;
 			if !self.ordinary.contains(id)? {
 				whole.push(Held {
 					superseded: self.ordinary.superseded_at_of(id, entity, true)?,
@@ -1335,7 +1475,7 @@ impl<S: Statements> Statements for Layers<S> {
 			}
 		}
 		if whole.len() > ordinary {
-			whole.sort_by_key(|held| held.recorded.statement.id);
+			whole.sort_by_key(|held| held.id);
 		}
 		Ok(whole)
 	}
@@ -1394,6 +1534,13 @@ impl<S: Statements> Statements for Layers<S> {
 		self.with_opened(ordinary, opened, |_| true)
 	}
 
+	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let Ok(opened) = self.opened.of_entity(entity);
+		let opened = self.unshadowed(opened.into_iter().flat_map(|(_, ids)| ids).collect())?;
+		let ordinary = self.ordinary.current_of_entity(entity)?;
+		self.with_opened(ordinary, opened, |_| true)
+	}
+
 	fn current_referring_to(
 		&self,
 		entity: EntityId,
@@ -1430,9 +1577,33 @@ impl<S: Statements> Statements for Layers<S> {
 		self.with_all_opened(ordinary, |statement| statement.field == *field)
 	}
 
+	fn references_in(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.references_in(field)?;
+		self.with_all_opened(ordinary, |statement| {
+			statement.field == *field && statement.value.as_reference().is_some()
+		})
+	}
+
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let ordinary = self.ordinary.holding(content)?;
+		self.with_all_opened(ordinary, |statement| is_content(statement, content))
+	}
+
 	fn typed(&self, name: &TypeName) -> Result<Vec<Recorded<'_>>, S::Error> {
 		let ordinary = self.ordinary.typed(name)?;
 		self.with_all_opened(ordinary, |statement| is_typed(statement, name))
+	}
+
+	fn said_of_typed(
+		&self,
+		name: &TypeName,
+		field: &FieldName,
+	) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let mut opened = self.opened.statements.values();
+		if opened.any(|(statement, _)| statement.field == *field || is_typed(statement, name)) {
+			return said_of_typed_one_by_one(self, name, field);
+		}
+		self.ordinary.said_of_typed(name, field)
 	}
 
 	fn current_in_range(
@@ -1502,9 +1673,9 @@ impl<S: Statements> Statements for Layers<S> {
 		&mut self,
 		scope: Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), S::Error> {
-		self.ordinary.supersede(scope, ids, at)
+		self.ordinary.supersede(scope, ids, by)
 	}
 
 	/// What the ordinary statements' notes say, with what an opened secret statement's seal
@@ -1790,6 +1961,15 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		self.with_written(base, top, |statement| statement.field == *field)
 	}
 
+	fn holding(&self, content: &Hash) -> Result<Vec<Recorded<'_>>, S::Error> {
+		let mut holding = self.base.holding(content)?;
+		holding.retain(|recorded| !self.top.statements.contains_key(&recorded.statement.id));
+		let Ok(top) = self.top.holding(content);
+		holding.extend(top);
+		holding.sort_by_key(|recorded| recorded.statement.id);
+		Ok(holding)
+	}
+
 	fn current_fields(&self, entity: EntityId) -> Result<Vec<FieldName>, S::Error> {
 		let base = self.base.current_fields(entity)?;
 		if self.top.statements.is_empty() && self.top.superseded.is_empty() {
@@ -1849,9 +2029,9 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		&mut self,
 		scope: Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), S::Error> {
-		let Ok(()) = self.top.supersede(scope, ids, at);
+		let Ok(()) = self.top.supersede(scope, ids, by);
 		Ok(())
 	}
 
@@ -1989,7 +2169,7 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 
 	fn whole(&self, entity: EntityId) -> Result<Vec<Held<'_>>, S::Error> {
 		let mut whole = self.base.whole(entity)?;
-		whole.retain(|held| self.by_then(held.recorded.origin().shown()));
+		whole.retain(|held| self.by_then(held.about.origin.shown()));
 		for held in &mut whole {
 			held.superseded = held.superseded.filter(|&at| self.by_then(at));
 			// As `asserted_again` answers, too.
@@ -2025,7 +2205,7 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 		&mut self,
 		_: Scope,
 		_: impl IntoIterator<Item = StatementId>,
-		_: Timestamp,
+		_: Origin,
 	) -> Result<(), S::Error> {
 		Ok(())
 	}

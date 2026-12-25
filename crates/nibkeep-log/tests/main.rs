@@ -12,6 +12,7 @@ mod log;
 mod nested_groups;
 mod parts;
 mod purge;
+mod recipes;
 mod recovery;
 mod recovery_with_members;
 mod restore;

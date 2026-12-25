@@ -16,10 +16,11 @@ use nibkeep_log::{
 	ChangeId, History, Kept, Kind, Log, LogError, Parcel, Payload, Received, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
-use nibkeep_model::{FieldName, Operation, Value, fields};
+use nibkeep_model::{FieldName, Operation, TypeName, Value, fields};
 use nibkeep_time::Clock;
 
 use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
+use crate::changes::Changes;
 use crate::damage::{self, Damage};
 use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes};
 use crate::index::{self, Fields, Postings};
@@ -28,6 +29,11 @@ use crate::salvage::Salvage;
 use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
+
+pub use versions::{Before, ContentReader};
+use versions::{Prepared, Text, Version, With};
+
+mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's
 /// storage key.
@@ -175,6 +181,9 @@ pub struct StoredLog {
 	waiting: Waiting,
 	/// The small blobs sealed or received here that are not saved yet.
 	gathering: Gathering,
+	/// How the contents of new versions are put together, each until the change that states it
+	/// is committed.
+	prepared: BTreeMap<Version, Prepared>,
 	/// The lock on the space, held shared while the space is open here, and alone while
 	/// this stored log must run alone. It is the last field, so that it is released after
 	/// everything else is dropped, such as a damaged state file that is deleted then.
@@ -240,6 +249,7 @@ struct Pending {
 
 impl Drop for StoredLog {
 	fn drop(&mut self) {
+		self.forget_all_prepared();
 		self.commit_pending();
 		// A damaged state file is deleted as it goes, but only by a program that has the
 		// space alone; otherwise it is marked, for the first that has it alone.
@@ -281,6 +291,8 @@ struct Batch {
 	/// The sealed hashes of the blobs whose files are to go once the batch is saved, as its
 	/// purges destroyed their keys.
 	released: Vec<Hash>,
+	/// New texts of versions whose changes are in the batch, to put in place once it is saved.
+	texts: Vec<Text>,
 }
 
 /// What reading a sealed blob's file in full against its sealed hash found.
@@ -300,13 +312,14 @@ pub enum SealedCheck {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlobInventory {
 	/// The content hashes of the space's blobs that the replica holds a copy of and can
-	/// read.
+	/// read, new text of versions that was sealed apart included.
 	pub held: Vec<Hash>,
 	/// How many of the space's sealed files have keys that the replica cannot open yet,
 	/// such as keys of a space key it has not received.
 	pub waiting: usize,
 	/// The sealed hashes of the files that no key of the space or of the replica's other
-	/// spaces opens, and no purge explains: unless a key arrives, their content is lost.
+	/// spaces opens, and that neither a purge explains nor a crash that cut their writing
+	/// short: unless a key arrives, their content is lost.
 	pub keyless: Vec<Hash>,
 	/// Files that are not sealed blobs at all.
 	pub unknown: Vec<PathBuf>,
@@ -376,7 +389,12 @@ impl StoredLog {
 		let blobs = Blobs::of_log(path, space);
 		let secret_fields: BTreeSet<FieldName> = secret_fields.into_iter().collect();
 		let state_key = storage.derive(STATE_CONTEXT);
-		let state = open_state(&path.with_file_name("state.sqlite"), &state_key, alone)?;
+		let state = open_state(
+			&path.with_file_name("state.sqlite"),
+			&state_key,
+			file.rows(),
+			alone,
+		)?;
 		if alone && let Ok(Some(mark)) = state.mark() {
 			file.forget_later(&mark)?;
 		}
@@ -425,6 +443,7 @@ impl StoredLog {
 			ticks: Ticks::system(),
 			waiting: Waiting::default(),
 			gathering: Gathering::default(),
+			prepared: BTreeMap::new(),
 		};
 		stored.note_index();
 		stored.recover_blobs(dropped)?;
@@ -577,7 +596,8 @@ impl StoredLog {
 		}
 	}
 
-	/// Commits a change, as [`Log::commit`] does, and saves it.
+	/// Commits a change, as [`Log::commit`] does, and saves it. If it states a version of a
+	/// file that [`StoredLog::import_version`] kept as a recipe, the recipe goes with it.
 	///
 	/// # Errors
 	///
@@ -588,6 +608,52 @@ impl StoredLog {
 		author: &SigningKey,
 		keys: &SpaceKeys,
 		operations: Vec<Operation>,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, StoreError> {
+		let Some((of, prepared)) = self.take_prepared(&operations)? else {
+			return self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng);
+		};
+		let with = With {
+			recipe: Some(prepared.encoded()),
+			text: prepared.text(),
+		};
+		let committed = self.commit_version(author, keys, (operations, with), wall_millis, rng);
+		match prepared.text() {
+			Some(text) if committed.is_err() && self.saved_text(text) => self.settle_text(text),
+			_ if committed.is_err() => self.keep_prepared(of, prepared),
+			_ => match (prepared.into_text(), &mut self.batch) {
+				(Some(text), Some(batch)) => batch.texts.push(text),
+				(Some(text), None) => self.settle_text(&text),
+				(None, _) => {}
+			},
+		}
+		committed
+	}
+
+	/// Commits a change, as [`Log::commit_with_recipe`] does, and saves it with its recipe.
+	///
+	/// # Errors
+	///
+	/// As [`StoredLog::commit`].
+	pub fn commit_with_recipe(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, StoreError> {
+		let with = With { recipe, text: None };
+		self.commit_version(author, keys, (operations, with), wall_millis, rng)
+	}
+
+	/// Commits a change with what comes with the version of a file that it states.
+	fn commit_version(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, With { recipe, text }): (Vec<Operation>, With<'_>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
@@ -606,13 +672,22 @@ impl StoredLog {
 		self.changing(keys, |stored| {
 			let operations = first.take().unwrap_or_else(|| again.clone());
 			stored.waiting.last_wall = Some(wall_millis);
-			let parcel = stored
-				.log
-				.commit(author, keys, operations, wall_millis, rng)?;
+			let parcel = stored.log.commit_with_recipe(
+				author,
+				keys,
+				(operations, recipe.clone()),
+				wall_millis,
+				rng,
+			)?;
 			let applied = stored.log.take_applied();
+			if let Some(text) = text {
+				stored.add_text(text, keys, rng)?;
+			}
 			let sealed: Vec<StatementId> = parcel.change.sealed().keys().copied().collect();
 			let mut writes = Writes {
 				wrapped_keys: stored.key_sets(sealed),
+				blob_keys: stored.blob_key_sets(text.map(Text::sealed)),
+				verified: Vec::from_iter(text.map(|text| (text.sealed(), text.sealed_at()))),
 				changes: vec![parcel.clone()],
 				..Writes::default()
 			};
@@ -660,6 +735,7 @@ impl StoredLog {
 			lost: false,
 			purged: false,
 			released: Vec::new(),
+			texts: Vec::new(),
 		});
 		Ok(())
 	}
@@ -698,6 +774,15 @@ impl StoredLog {
 	/// changes is saved.
 	pub fn end_batch(&mut self) -> Result<(), StoreError> {
 		let batch = self.batch.take().ok_or(StoreError::NoBatch)?;
+		let ended = self.save_batch(&batch);
+		for text in &batch.texts {
+			self.settle_text(text);
+		}
+		ended
+	}
+
+	/// Saves the changes of a batch, as [`StoredLog::end_batch`] says.
+	fn save_batch(&mut self, batch: &Batch) -> Result<(), StoreError> {
 		if batch.lost {
 			return Err(StoreError::BatchLost);
 		}
@@ -741,6 +826,9 @@ impl StoredLog {
 			&& !batch.lost
 		{
 			self.reload(&batch.keys);
+			for text in &batch.texts {
+				self.settle_text(text);
+			}
 		}
 	}
 
@@ -1167,6 +1255,9 @@ impl StoredLog {
 				readable.insert(*sealed, *content);
 			}
 		}
+		for (sealed, _) in self.log.texts() {
+			readable.extend((self.log.content_of_sealed(sealed)).map(|text| (*sealed, text)));
+		}
 		let wrapped: BTreeSet<Hash> = self
 			.log
 			.wrapped_blob_keys()
@@ -1175,14 +1266,19 @@ impl StoredLog {
 		let purged: BTreeSet<Hash> = self.log.purged_blobs()?.into_iter().collect();
 		let mut inventory = BlobInventory::default();
 		let mut held = BTreeSet::new();
-		for file in self.blobs.all()? {
+		let all = self.blobs.all()?;
+		// Read after the blobs, as a program that writes one notes it first.
+		let unnamed = self.blobs.unnamed()?;
+		for file in all {
 			match file {
 				Ok(sealed) => match readable.get(&sealed) {
 					Some(content) => {
 						held.insert(*content);
 					}
 					None if wrapped.contains(&sealed) => inventory.waiting += 1,
-					None if purged.contains(&sealed) || elsewhere.contains(&sealed) => {}
+					None if purged.contains(&sealed)
+						|| elsewhere.contains(&sealed)
+						|| unnamed.contains(&sealed) => {}
 					None => inventory.keyless.push(sealed),
 				},
 				Err(path) => inventory.unknown.push(path),
@@ -1298,6 +1394,27 @@ impl StoredLog {
 		}
 		self.check_index()?;
 		index::find(self.postings(), field, value)
+	}
+
+	/// The contents that this replica opened an ordinary blob key for and that an entity of a
+	/// type holds, or held, in a field, deleted or not. However many versions there are, none
+	/// is read, so it takes a microsecond or two for each.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be read.
+	pub fn contents_held_in(
+		&self,
+		of_type: &TypeName,
+		field: &FieldName,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let log = self.log();
+		let contents = log
+			.wrapped_blob_keys()
+			.filter(|(sealed, _)| !log.is_secret_blob(sealed))
+			.filter_map(|(sealed, _)| log.content_of_sealed(sealed))
+			.collect();
+		self.postings().held_in(contents, (of_type, field))
 	}
 
 	/// Receives a wrapped record key, as [`Log::receive_wrapped_key`] does, and saves the
@@ -2070,8 +2187,8 @@ impl StoredLog {
 		BlobReader::new(copy.key, *content, self.blobs.open(copy.sealed)?).map_err(blob_error)
 	}
 
-	/// Reads every sealed copy of the content that the replica holds in full, checking the
-	/// content hash, and records `wall_millis` as the time each intact copy was last
+	/// Reads every sealed copy of the content that the replica holds in full, also if it is
+	/// new text of a version, checking the content hash, and records `wall_millis` as the time each intact copy was last
 	/// checked. A replica normally holds one copy of a content, and more only when replicas
 	/// sealed it before they learned of each other's keys.
 	///
@@ -2085,7 +2202,8 @@ impl StoredLog {
 		let mut held = false;
 		let mut damaged = false;
 		let mut verified = Vec::new();
-		for (sealed, key) in self.held(content) {
+		let texts = (self.log.text_keys(content)).filter(|(sealed, _)| self.blobs.has(sealed));
+		for (sealed, key) in self.held(content).chain(texts) {
 			held = true;
 			let checked = BlobReader::new(key, *content, self.blobs.open(sealed)?)
 				.and_then(|mut reader| io::copy(&mut reader, &mut io::sink()));
@@ -3037,6 +3155,7 @@ impl StoredLog {
 		keys: &SpaceKeys,
 		mut change: impl FnMut(&mut Self) -> Result<T, StoreError>,
 	) -> Result<T, StoreError> {
+		self.file().learn(keys);
 		if self.batch.is_some() {
 			return self.change_in_batch(change);
 		}
@@ -3104,6 +3223,7 @@ impl StoredLog {
 	///
 	/// [technical design: several programs on one replica]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#78-several-programs-on-one-replica
 	fn begin_writing(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		self.file().learn(keys);
 		// What is written may name them.
 		self.save_gathered(keys)?;
 		for _ in 0..CATCH_UP_TRIES {
@@ -3513,10 +3633,7 @@ impl StoredLog {
 	/// Notes in the state file's transaction how far into the log file it goes now: to its
 	/// last row, after the log file committed.
 	fn mark_state(&mut self) -> Result<(), StoreError> {
-		if let Some(mark) = self.file().last()? {
-			self.log.storage_mut().set_mark(&mark)?;
-		}
-		Ok(())
+		mark_state(&mut self.log, Vec::new())
 	}
 
 	/// Commits the transaction of the state file, with the changes it holds and how far
@@ -3589,6 +3706,7 @@ impl StoredLog {
 			keys.forget_secrets();
 		}
 		self.roll_back();
+		self.file().forget_read();
 		self.log.reset(Clock::new(self.max_drift_millis));
 		self.adopt_indexed_fields();
 		let was_alone = self.lock.is_alone();
@@ -3821,11 +3939,16 @@ fn build(
 /// Opens a space's state file, or makes it anew if it cannot be used, as
 /// [`StateFile::open_or_make`] does, but only `alone`: while others have the space open, it
 /// is made anew by the first that opens the space alone.
-fn open_state(path: &Path, key: &Key, alone: bool) -> Result<StateFile, StoreError> {
+fn open_state(
+	path: &Path,
+	key: &Key,
+	changes: Arc<dyn Changes>,
+	alone: bool,
+) -> Result<StateFile, StoreError> {
 	if alone {
-		return StateFile::open_or_make(path, key, state_rng);
+		return StateFile::open_or_make(path, key, &changes, state_rng);
 	}
-	match StateFile::open(path, key, state_rng()) {
+	match StateFile::open(path, key, changes, state_rng()) {
 		Err(StoreError::State(_)) => Err(StoreError::InUse),
 		opened => opened,
 	}
@@ -3889,6 +4012,7 @@ fn load(
 	keys: &SpaceKeys,
 	fields: Fields<'_>,
 ) -> Result<Vec<Hash>, StoreError> {
+	log.history().learn(keys);
 	if let Some(latest) = log.history().latest()? {
 		log.resume_clock(latest);
 	}
@@ -3952,42 +4076,22 @@ fn catch_up(
 			"it is ahead of the log file, or does not match it".to_owned(),
 		));
 	}
-	for purged in log.purged_changes()? {
-		if log
-			.state()
-			.storage()
-			.ordinary()
-			.has_applied(purged.hash())?
-		{
-			return Err(StoreError::State(
-				"it holds what a purge took away".to_owned(),
-			));
-		}
-	}
-	for set_aside in log.set_aside_changes()? {
-		if log
-			.state()
-			.storage()
-			.ordinary()
-			.has_applied(set_aside.hash())?
-		{
-			return Err(StoreError::State(
-				"it holds a change that was set aside".to_owned(),
-			));
-		}
-	}
-	// Nor one that came to add nothing since, as one that writes a secret in plain does once
-	// its field is known to be secret.
+	// Nor may it hold a change that a purge took away or that was set aside since, or one that
+	// came to add nothing, as one that writes a secret in plain does once its field is known to
+	// be secret.
 	let since = mark.as_ref();
-	for ignored in log.history().ignored_since(since)? {
+	let taken_back = (log.history().ignored_since(since)?)
+		.into_iter()
+		.chain(log.history().set_aside_since(since)?);
+	for change in taken_back {
 		if log
 			.state()
 			.storage()
 			.ordinary()
-			.has_applied(ignored.hash())?
+			.has_applied(change.hash())?
 		{
 			return Err(StoreError::State(
-				"it holds a change that adds nothing".to_owned(),
+				"it holds a change that was purged, was set aside or adds nothing now".to_owned(),
 			));
 		}
 	}
@@ -4007,17 +4111,24 @@ fn catch_up(
 	// Each change goes into the indexes right after it goes into the state, as the indexes
 	// follow the state change by change.
 	let mut wrote = false;
-	for parcel in log.history().waiting()? {
-		let restored = log.restore(parcel, keys, false);
-		logged(log, restored)?;
-		wrote |= take_in_indexes(log, fields, indexed)?;
-	}
+	// Those that the log file says are applied come first, before the waiting ones, some of
+	// which it may accept now.
+	let mut unread = Vec::new();
 	for id in log.history().applied_since(since)? {
 		if !log.state().storage().ordinary().has_applied(id.hash())? {
 			let reapplied = log.reapply(id, keys);
 			logged(log, reapplied)?;
-			wrote |= take_in_indexes(log, fields, indexed)?;
+			if take_in_indexes(log, fields, indexed)? {
+				wrote = true;
+			} else {
+				unread.extend(log.history().number_of(id)?);
+			}
 		}
+	}
+	for parcel in log.history().waiting()? {
+		let restored = log.restore(parcel, keys, false);
+		logged(log, restored)?;
+		wrote |= take_in_indexes(log, fields, indexed)?;
 	}
 	// Pending changes that changed since may be readable now; the others were not when
 	// the state file last caught up, and [`StoredLog::open_changes`] tries them again when
@@ -4034,10 +4145,21 @@ fn catch_up(
 	if !indexed {
 		log.state().storage().ordinary().forget_indexed_fields()?;
 	}
-	if let Some(last) = last {
-		log.storage_mut().set_mark(&last)?;
-	}
+	mark_state(log, unread)?;
 	Ok(true)
+}
+
+/// Notes in the state file's transaction how far into the log file it goes now, to its last
+/// row, and which of the changes up to there it does not hold: those that are not applied,
+/// and those in `unread`, by their numbers, whose payloads the replica can no longer read.
+fn mark_state(log: &mut Log<StateFile, LogFile>, unread: Vec<i64>) -> Result<(), StoreError> {
+	let Some(last) = log.history().last()? else {
+		return Ok(());
+	};
+	let covered = (log.state().storage().ordinary().mark()?).map_or(0, |mark| mark.change);
+	let mut unapplied = log.history().unapplied_after(covered)?;
+	unapplied.extend(unread);
+	log.storage_mut().set_mark(&last, unapplied)
 }
 
 /// Takes the changes whose operations the log just applied into the indexes, unless they

@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_model::storage::Statements as _;
+use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::{PlaceCheck, ReplicaBlobs, SealedCheck, hash_file};
 
 use super::Library;
@@ -867,9 +869,10 @@ impl Library {
 			if replaced && found < wall.saturating_sub(ROUND_MILLIS) {
 				continue;
 			}
-			let files = match log.content_of_sealed(&sealed).filter(|_| named) {
-				Some(content) => self.files_with(space, &content)?,
-				None => Vec::new(),
+			let files = if named {
+				self.files_reading(space, &sealed)?
+			} else {
+				Vec::new()
 			};
 			damaged.push(DamagedCopy {
 				space,
@@ -891,18 +894,56 @@ impl Library {
 		Ok(damaged)
 	}
 
+	/// The files of a space whose current content is read from a sealed blob, deleted ones
+	/// aside: as it is that content, or its recipe names it.
+	fn files_reading(&self, space: SpaceId, sealed: &Hash) -> Result<Vec<EntityId>, NodeError> {
+		let open = self.space(space)?;
+		let log = open.stored.log();
+		let Some(content) = log.content_of_sealed(sealed) else {
+			return Ok(Vec::new());
+		};
+		let mut files = self.files_with(space, &content)?;
+		let state = log.state();
+		let version = log.version_of_text(sealed).unwrap_or(content);
+		let held: BTreeSet<EntityId> = (state.storage().holding(&version)?.iter())
+			.filter(|recorded| recorded.statement.field == CONTENT)
+			.map(|recorded| recorded.statement.entity)
+			.collect();
+		for entity in held {
+			let file = state.canonical(entity)?;
+			if files.contains(&file)
+				|| state.is_deleted(file)?
+				|| !state.types(file)?.contains(&FILE)
+			{
+				continue;
+			}
+			for statement in &state.current(file, &CONTENT)? {
+				if let Some(current) = statement.value.as_content()
+					&& open
+						.stored
+						.sources_of(&current, &open.keys)?
+						.contains(&content)
+				{
+					files.push(file);
+					break;
+				}
+			}
+		}
+		Ok(files)
+	}
+
 	/// The files of a space whose current content is `content`, deleted ones aside.
 	fn files_with(&self, space: SpaceId, content: &Hash) -> Result<Vec<EntityId>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut files = Vec::new();
-		for entity in open.stored.find(
-			&nibkeep_std::CONTENT,
-			&nibkeep_model::Value::content(*content),
-		)? {
+		for entity in open
+			.stored
+			.find(&CONTENT, &nibkeep_model::Value::content(*content))?
+		{
 			let entity = state.canonical(entity)?;
 			if !state.is_deleted(entity)?
-				&& state.types(entity)?.contains(&nibkeep_std::FILE)
+				&& state.types(entity)?.contains(&FILE)
 				&& !files.contains(&entity)
 			{
 				files.push(entity);

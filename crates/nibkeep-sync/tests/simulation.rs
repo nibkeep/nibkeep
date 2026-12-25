@@ -36,6 +36,8 @@ struct Held {
 	heads: Vec<String>,
 	holdings: Vec<[u8; 32]>,
 	values: BTreeMap<(EntityId, String), Vec<String>>,
+	/// The recipes, opened, by their changes.
+	recipes: BTreeMap<String, Vec<u8>>,
 }
 
 fn held(replica: &Replica, entities: &[EntityId]) -> Held {
@@ -59,7 +61,14 @@ fn held(replica: &Replica, entities: &[EntityId]) -> Held {
 			values.insert((entity, name.to_owned()), current);
 		}
 	}
+	let mut recipes = BTreeMap::new();
+	for summary in replica.log.summaries().infallible() {
+		if let Some(recipe) = replica.log.recipe(summary.id, &replica.keys).infallible() {
+			recipes.insert(summary.id.to_string(), recipe);
+		}
+	}
 	Held {
+		recipes,
 		heads: replica
 			.log
 			.heads()
@@ -92,9 +101,11 @@ fn write(rng: &mut TestRng, replica: &mut Replica, entities: &[EntityId], wall: 
 		Operation::assert(statement)
 	};
 	let key = replica.key.clone();
+	// Some come with a recipe, which a secret one never keeps.
+	let recipe = (below(rng, 2) == 0).then(|| format!("how {wall} is put together").into_bytes());
 	replica
 		.log
-		.commit(&key, &replica.keys, vec![operation], wall, rng)
+		.commit_with_recipe(&key, &replica.keys, (vec![operation], recipe), wall, rng)
 		.expect("commits");
 }
 

@@ -241,13 +241,18 @@ pub trait Holder {
 		Ok(vec![None; challenges.len()])
 	}
 
-	/// An accepted change with its sealed payload and wrapped keys, as far as the replica
-	/// has them.
+	/// An accepted change with its sealed payload, its recipe and its wrapped keys, as far as
+	/// the replica has them and sends them to `peer`.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Self::Error>;
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &Peer,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Self::Error>;
 
 	/// A sealed blob that the replica holds, with its size in bytes.
 	///
