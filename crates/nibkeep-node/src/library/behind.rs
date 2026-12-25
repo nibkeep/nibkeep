@@ -219,9 +219,16 @@ impl Library {
 			// once the copies of that content in the new space are proven.
 			if let Some(remains) = self.remains(space, entity)?
 				&& !remains.is_empty()
-				&& self.moved_contents(now_in, &remains).is_empty()
+				&& self
+					.moved_contents((space, entity), now_in, &remains)?
+					.is_empty()
 			{
-				deleted.extend(self.purge_remains(space, &remains, wall_millis, rng)?);
+				match self.purge_remains(space, &remains, wall_millis, rng) {
+					// Those of one move wait, for a device that can tell its content apart, and
+					// hold up no other.
+					Err(NodeError::BlobKeysDisagree(_)) => {}
+					purged => deleted.extend(purged?),
+				}
 			}
 		}
 		Ok(deleted)
@@ -258,7 +265,7 @@ impl Library {
 				if remains.is_empty() {
 					continue;
 				}
-				let contents = self.moved_contents(now_in, &remains);
+				let contents = self.moved_contents((space, entity), now_in, &remains)?;
 				if contents.is_empty() {
 					continue;
 				}
@@ -291,32 +298,50 @@ impl Library {
 		Ok(())
 	}
 
-	/// The contents that leftovers hold which moved into `now_in`, as a key of a sealed copy
-	/// there says, each with whether it is secret: those whose copies there are to be proven
-	/// before the leftovers go. What did not move, as the old versions that a move without
-	/// history leaves, goes as the mover chose.
-	fn moved_contents(&self, now_in: SpaceId, remains: &Remains) -> Vec<(Hash, bool)> {
+	/// The contents that the leftovers of an entity hold which moved into `now_in`, each with
+	/// whether it is secret: those whose copies there are to be proven before the leftovers
+	/// go. A key of a sealed copy there says so, or the new entity, which holds them now: its
+	/// keys may be gone, dropped as wrong or purged, and the leftovers be the last copy. What
+	/// did not move, as the old versions that a move without history leaves, goes as the mover
+	/// chose.
+	fn moved_contents(
+		&self,
+		(space, entity): (SpaceId, EntityId),
+		now_in: SpaceId,
+		remains: &Remains,
+	) -> Result<Vec<(Hash, bool)>, NodeError> {
 		let Some(there) = self.spaces.get(&now_in) else {
-			return Vec::new();
+			return Ok(Vec::new());
 		};
 		let log = there.stored.log();
-		remains
-			.ordinary
-			.contents
-			.iter()
-			.map(|content| (*content, false))
-			.chain(
-				remains
-					.secret
-					.contents
-					.iter()
-					.map(|content| (*content, true)),
-			)
+		let state = log.state();
+		let storage = state.storage();
+		// What the new entity holds now, by whether it is secret there.
+		let mut held_now = BTreeSet::new();
+		if let Some((_, new)) = self.moved_into(space, entity)? {
+			for field in storage.current_fields(new)? {
+				for statement in state.current(new, &field)? {
+					if let Value::Blob(content) = statement.value
+						&& !nibkeep_std::names_content_only(&field)
+					{
+						let secret = there.stored.secret_fields().contains(&field)
+							|| storage.is_secret(statement.id)?;
+						held_now.insert((content, secret));
+					}
+				}
+			}
+		}
+		let ordinary = remains.ordinary.contents.iter().map(|each| (*each, false));
+		let secret = remains.secret.contents.iter().map(|each| (*each, true));
+		Ok(ordinary
+			.chain(secret)
 			.filter(|(content, secret)| {
-				log.blob_keys(content)
-					.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
+				held_now.contains(&(*content, *secret))
+					|| log
+						.blob_keys(content)
+						.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
 			})
-			.collect()
+			.collect())
 	}
 
 	/// Purges what this replica's move of an entity left behind, as [`Library::settle_moves`]
@@ -354,13 +379,16 @@ impl Library {
 			if part.statements.is_empty() {
 				continue;
 			}
-			deleted.extend(self.purge_statements(
-				space,
-				&part.statements,
-				(&part.contents, of_secrets),
-				wall_millis,
-				rng,
-			)?);
+			deleted.extend(
+				self.purge_statements(
+					space,
+					&part.statements,
+					(&part.contents, of_secrets),
+					wall_millis,
+					rng,
+				)?
+				.0,
+			);
 		}
 		Ok(deleted)
 	}

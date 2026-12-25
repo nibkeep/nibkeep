@@ -292,7 +292,7 @@ impl Library {
 			let hash: Hash = format!("{algorithm}:{digest}")
 				.parse()
 				.map_err(|_| damaged())?;
-			if self.space(space)?.stored.holds_ordinary_blob(&hash) {
+			if self.holds_opened(space, (&hash, false), wall_millis)? {
 				continue;
 			}
 			let path = directory.join("files").join(&relative);

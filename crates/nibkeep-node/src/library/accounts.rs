@@ -1117,6 +1117,19 @@ impl Library {
 			.map(|account| account.blobs.iter().map(|(sealed, _)| *sealed).collect()))
 	}
 
+	/// The sealed blobs of a space that the latest account of any other replica, or of a
+	/// backup, lists.
+	pub(crate) fn listed_anywhere(&self, space: SpaceId) -> Result<BTreeSet<Hash>, NodeError> {
+		let replicas = self.other_accounts(space)?.into_values();
+		let backups = self.backup_accounts(space)?.into_values();
+		Ok(replicas
+			.map(|account| account.blobs)
+			.chain(backups.map(|account| account.blobs))
+			.flatten()
+			.map(|(sealed, _)| sealed)
+			.collect())
+	}
+
 	/// Whether each disk of the space's other replicas is an archive node's, by its ID, as the
 	/// heads of their latest accounts say: only if every replica on it says that its device is
 	/// one.

@@ -37,9 +37,22 @@ const PROOFS_STAND: Duration = Duration::from_secs(480);
 /// How many copies a pass removes at most, so that a device removes a little at a time.
 pub const REMOVALS_AT_ONCE: usize = 1024;
 
-/// How many bytes of twins, and of the copies that stand for them, a pass reads at most, but
-/// for the last one it began, so that a pass, which no sync runs beside, ends soon: 1 GiB.
-const TWIN_BYTES_AT_ONCE: u64 = 1 << 30;
+/// How many bytes of sealed blobs a pass reads at most to tell what they hold, but for the
+/// last one it began, so that a pass, which no sync runs beside, ends soon: 1 GiB.
+const OPENED_AT_ONCE: u64 = 1 << 30;
+
+/// What a pass opened of the sealed blobs whose content only their keys claimed.
+struct Opened<'a> {
+	/// How many bytes it read.
+	bytes: u64,
+	/// The time to note, and whether to stop reading.
+	now: u64,
+	stop: &'a dyn Fn() -> bool,
+	/// Whether it left some to the next pass.
+	more: bool,
+	/// The spaces where a wrong key was dropped.
+	dropped: BTreeSet<SpaceId>,
+}
 
 /// A copy that a pass is to remove: a sealed blob of a space that this replica holds and no
 /// longer keeps.
@@ -734,10 +747,10 @@ impl Library {
 	/// them to another meanwhile, and none that it holds for another, which it proved. Its
 	/// account then says that it no longer holds them. Then it purges what this replica's
 	/// moves left behind, of those whose content's copies in the new space were proven while
-	/// they stand, and this replica holds still; removes the twins that it opened and found to
-	/// hold the content of a smaller copy that it opened too, until `stop` says to stop
-	/// reading them; and moves on the drops of spaces that this replica makes
-	/// ([`Library::drop_space`]).
+	/// they stand, and this replica holds still and opened; and removes the twins that it
+	/// opened and found to hold the content of a smaller copy that it opened too. It opens
+	/// no more once `stop` says so. Last, it moves on the drops of spaces that this replica
+	/// makes ([`Library::drop_space`]).
 	///
 	/// # Errors
 	///
@@ -750,8 +763,24 @@ impl Library {
 		(wall_millis, stop): (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
 	) -> Result<Removed, NodeError> {
-		let mut removed = self.remove_copies(removals, records, wall_millis, rng)?;
+		let mut opened = Opened {
+			bytes: 0,
+			now: wall_millis,
+			stop,
+			more: false,
+			dropped: BTreeSet::new(),
+		};
+		let mut removed = self.remove_copies((removals, records), &mut opened, rng)?;
 		for purge in &removals.moves {
+			// Before it asks whether the proofs stand, as reading may take longer than that.
+			match self.open_moved(purge, &mut opened) {
+				Ok(true) => {}
+				Ok(false) => continue,
+				Err(error) => {
+					removed.failed.push(error.to_string());
+					continue;
+				}
+			}
 			let proved = purge
 				.proofs
 				.iter()
@@ -777,6 +806,8 @@ impl Library {
 				Ok(Some(deleted)) => {
 					removed.moves += 1;
 					removed.deleted.extend(deleted);
+					let copies: Vec<Hash> = purge.proofs.iter().map(|proof| proof.1).collect();
+					self.forget_read(&copies);
 				}
 				Ok(None) => {}
 				Err(error) => removed.failed.push(error.to_string()),
@@ -784,10 +815,14 @@ impl Library {
 		}
 		// The twins come after all that needs proofs, as reading them may take longer than
 		// proofs stand. One that fails waits for the next pass.
-		if let Err(error) =
-			self.remove_twins((removals, records), (wall_millis, stop), &mut removed, rng)
-		{
+		if let Err(error) = self.remove_twins((removals, records), &mut opened, &mut removed, rng) {
 			removed.failed.push(error.to_string());
+		}
+		removed.more |= opened.more;
+		// What a wrong key claimed is no longer held, as the account says from now on.
+		for space in opened.dropped {
+			self.accounts_refreshed.borrow_mut().remove(&space);
+			let _ = self.refresh_account(space, wall_millis, rng);
 		}
 		// The drops whose last copies went now state their choices, to sync next.
 		if let Err(error) = self.settle_drops(wall_millis, rng) {
@@ -797,14 +832,17 @@ impl Library {
 	}
 
 	/// Removes the copies of a pass whose proofs came while they stand, as
-	/// [`Library::remove_proven`] says.
+	/// [`Library::remove_proven`] says: those that sealed copies elsewhere stand for, then
+	/// those that need an original's content to stand for them, once this replica opened them
+	/// and found that content, as an original proves nothing of a copy that a key alone calls
+	/// the same.
 	fn remove_copies(
 		&mut self,
-		removals: &Removals,
-		records: &Records,
-		wall_millis: u64,
+		(removals, records): (&Removals, &Records),
+		opened: &mut Opened<'_>,
 		rng: &mut impl CryptoRng,
 	) -> Result<Removed, NodeError> {
+		let wall_millis = opened.now;
 		let mut removed = Removed {
 			waiting: removals.waiting,
 			more: removals.more,
@@ -814,63 +852,112 @@ impl Library {
 			return Ok(removed);
 		}
 		let due = self.still_due(removals, wall_millis, &mut removed.waiting)?;
+		let (by_original, due): (Vec<_>, Vec<_>) =
+			due.into_iter().partition(|(candidate, in_place)| {
+				*in_place
+					&& removals.proven(candidate, true)
+					&& (candidate.own > 0 || !removals.proven(candidate, false))
+			});
 		self.remove_due((removals, records), due, wall_millis, &mut removed, rng)?;
+		let mut due = Vec::new();
+		for (candidate, in_place) in by_original {
+			let copy = [candidate.sealed];
+			match self.open_all(candidate.space, (&copy, &candidate.content), opened)? {
+				Holds::Yes => due.push((candidate, in_place)),
+				Holds::No => {}
+				Holds::Untold => removed.waiting += 1,
+			}
+		}
+		let read: Vec<(&Candidate, bool)> = due.clone();
+		self.remove_due((removals, records), due, wall_millis, &mut removed, rng)?;
+		for (candidate, _) in read {
+			self.forget_removed(candidate, &[candidate.sealed])?;
+		}
 		Ok(removed)
+	}
+
+	/// Opens sealed blobs of a space that their keys say to hold `content`, each unless this
+	/// program read it before, until one does not: whether all hold it. A wrong key is
+	/// dropped. A pass reads at most [`OPENED_AT_ONCE`], and none once it is told to stop.
+	fn open_all(
+		&mut self,
+		space: SpaceId,
+		(copies, content): (&[Hash], &Hash),
+		opened: &mut Opened<'_>,
+	) -> Result<Holds, NodeError> {
+		if opened.bytes >= OPENED_AT_ONCE || (opened.stop)() {
+			opened.more = true;
+			return Ok(Holds::Untold);
+		}
+		for sealed in copies {
+			let (holds, bytes) =
+				self.blob_holds(space, (sealed, content), opened.now, opened.stop)?;
+			opened.bytes = opened.bytes.saturating_add(bytes);
+			if holds == Holds::No {
+				opened.dropped.insert(space);
+			}
+			if holds != Holds::Yes {
+				return Ok(holds);
+			}
+		}
+		Ok(Holds::Yes)
+	}
+
+	/// Whether this replica's copies in the new space of the content that a move of its own
+	/// left behind, to be purged there, hold that content: the others prove the same bytes,
+	/// whatever they are.
+	fn open_moved(
+		&mut self,
+		purge: &MovePurge,
+		opened: &mut Opened<'_>,
+	) -> Result<bool, NodeError> {
+		for (space, sealed, content, _) in &purge.proofs {
+			if self.open_all(*space, (&[*sealed], content), opened)? != Holds::Yes {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
+	/// Forgets what this program read of a candidate for removal, once it is gone.
+	fn forget_removed(&self, candidate: &Candidate, read: &[Hash]) -> Result<(), NodeError> {
+		let stored = &self.space(candidate.space)?.stored;
+		if !stored.holds_sealed(&candidate.sealed) {
+			self.forget_read(read);
+		}
+		Ok(())
 	}
 
 	/// Removes the twins of a pass: each whose smaller copy, which stays, this replica opened
 	/// and found to hold the content that its key claims, and the twin too, as both claims may
 	/// come from an infected device, and the twin be the only copy of something else. A claim
-	/// found wrong goes with its key, so the other copy is no twin any more. A pass reads at
-	/// most [`TWIN_BYTES_AT_ONCE`], and none after `stop` says to stop; the other twins wait.
+	/// found wrong goes with its key, so the other copy is no twin any more.
 	fn remove_twins(
 		&mut self,
 		(removals, records): (&Removals, &Records),
-		(wall_millis, stop): (u64, &dyn Fn() -> bool),
+		opened: &mut Opened<'_>,
 		removed: &mut Removed,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let mut read = 0_u64;
-		let mut opened = Vec::new();
-		let mut dropped = BTreeSet::new();
+		let mut read = Vec::new();
 		for candidate in &removals.candidates {
 			let Some(smaller) = candidate.twin_of else {
 				continue;
 			};
-			if read >= TWIN_BYTES_AT_ONCE || stop() {
-				removed.waiting += 1;
-				removed.more = true;
-				continue;
-			}
-			let mut both = Holds::Yes;
-			for sealed in [&smaller, &candidate.sealed] {
-				let (holds, bytes) = self.blob_holds(
-					candidate.space,
-					(sealed, &candidate.content),
-					wall_millis,
-					stop,
-				)?;
-				read = read.saturating_add(bytes);
-				both = holds;
-				if holds != Holds::Yes {
-					break;
-				}
-			}
-			match both {
-				Holds::Yes => opened.push((candidate, smaller)),
-				Holds::No => {
-					dropped.insert(candidate.space);
-				}
+			let both = [smaller, candidate.sealed];
+			match self.open_all(candidate.space, (&both, &candidate.content), opened)? {
+				Holds::Yes => read.push((candidate, both)),
+				Holds::No => {}
 				Holds::Untold => removed.waiting += 1,
 			}
 		}
 		// Reading took a while, in which another program may have purged a copy, or moved it
 		// aside.
 		let mut due = Vec::new();
-		for &(candidate, smaller) in &opened {
+		for &(candidate, both) in &read {
 			let stored = &self.space(candidate.space)?.stored;
 			let log = stored.log();
-			if [smaller, candidate.sealed].iter().all(|sealed| {
+			if both.iter().all(|sealed| {
 				stored.holds_sealed(sealed)
 					&& !log.is_secret_blob(sealed)
 					&& log.content_of_sealed(sealed) == Some(candidate.content)
@@ -880,20 +967,9 @@ impl Library {
 				removed.waiting += 1;
 			}
 		}
-		let result = self.remove_due((removals, records), due, wall_millis, removed, rng);
-		for (candidate, smaller) in opened {
-			if !self
-				.space(candidate.space)?
-				.stored
-				.holds_sealed(&candidate.sealed)
-			{
-				self.forget_read(candidate.space, &[candidate.sealed, smaller]);
-			}
-		}
-		// What a wrong key claimed is no longer held, as the account says from now on.
-		for space in dropped {
-			self.accounts_refreshed.borrow_mut().remove(&space);
-			let _ = self.refresh_account(space, wall_millis, rng);
+		let result = self.remove_due((removals, records), due, opened.now, removed, rng);
+		for (candidate, both) in read {
+			self.forget_removed(candidate, &both)?;
 		}
 		result
 	}

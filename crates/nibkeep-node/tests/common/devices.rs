@@ -330,6 +330,24 @@ impl Devices {
 			.collect()
 	}
 
+	/// The file of the sealed blob `sealed` in the store of `device`.
+	pub(crate) fn sealed_file(&self, device: usize, sealed: &Hash) -> PathBuf {
+		blob_files(&super::replica_folder(&self.folders[device]).join("blobs"))
+			.into_iter()
+			.find(|file| {
+				let name = file.file_name().and_then(std::ffi::OsStr::to_str);
+				sealed.to_string().ends_with(name.expect("a digest"))
+			})
+			.expect("its file")
+	}
+
+	/// Where the file that [`Devices::add`] added on `device` as `name` was found.
+	pub(crate) fn original(&self, device: usize, name: &str) -> PathBuf {
+		nibkeep_testkit::test_directory(env!("CARGO_TARGET_TMPDIR"))
+			.join(format!("{}, files {device} {name}", self.name))
+			.join(name)
+	}
+
 	/// The libraries of two devices, at once.
 	fn two(&mut self, a: usize, b: usize) -> (&mut Library, &mut Library) {
 		if a < b {

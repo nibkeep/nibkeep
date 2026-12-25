@@ -5,6 +5,7 @@
 //! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -436,8 +437,8 @@ impl Library {
 	/// The version of a file of a space that a copy holds, if it is one the file had, and
 	/// one whose content the store holds: its content then, with the copy's executable bit.
 	/// A value with no content behind it, as any replica of the space may state, an AI
-	/// agent's too, makes no copy an older version, which an update would write over beyond
-	/// recall.
+	/// agent's too, or none but by a key's word, which reading the store's copy tells, makes
+	/// no copy an older version, which an update would write over beyond recall.
 	pub(super) fn past_version(
 		&self,
 		space: SpaceId,
@@ -455,7 +456,13 @@ impl Library {
 			.iter()
 			.flat_map(|field| &field.values)
 			.any(|past| past.value == Value::Blob(*content));
-		let held = had && self.space(space)?.stored.holds_blob(content);
+		let reads = |mut reader| io::copy(&mut reader, &mut io::sink()).is_ok();
+		let held = had
+			&& self
+				.space(space)?
+				.stored
+				.open_blob(content)
+				.is_ok_and(reads);
 		Ok(held.then(|| copy.clone()))
 	}
 

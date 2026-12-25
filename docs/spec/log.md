@@ -140,14 +140,20 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 - A secret blob key that opens takes the place of an ordinary one opened for the same sealed hash, as only a replica that holds the secrets can make one.
 - When it locks its secrets, it forgets the secret blob keys it opened.
 
-**What a key claims.** Wrapped blob keys are not signed, and any device that holds the space key can make one for any sealed blob. So the content hash in a wrapped blob key is only a claim until the replica has read the whole sealed blob with the key and hashed its content. A replica checks the claims of two sealed blobs of one content so before it removes either ([Storage policies](policies.md#7-removing-copies)).
+**What a key claims.** Wrapped blob keys are not signed, and any device that holds the space key can make one for any sealed blob. So the content hash in a wrapped blob key is only a claim until the replica has read the whole sealed blob with the key and hashed its content. A replica checks a claim so before it deletes, purges or leaves unsealed anything on the strength of it:
+
+- before it removes one of two sealed blobs of one content, one that an original stands for, or what a move left behind ([Storage policies](policies.md#7-removing-copies));
+- before it leaves out a content that it is to seal, as one it holds already, in an import, a move or as a checkout ends;
+- before it purges the content (*Purging content*, section 7).
+
+What a check finds:
 
 - When a sealed blob whose bytes have its sealed hash does not open with the key to the content claimed, the replica drops that wrapped key. It opens another that it has for the sealed hash, if one opens.
 - Without another, it counts the blob as no copy of the content, and asks for another sealed blob of it.
 - It keeps the blob's file: the false key may have been made for a good blob, whose own key is still to come.
 - It may refuse the dropped key when another replica offers it again. A key that comes for a blob whose file is in place, but which no space of the replica has a key for, counts only once the blob was opened with it.
 
-**Sealing.** A replica seals content only with a new blob key made for that content, never with a blob key it received, whose content hash is only a claim. Content in a secret field is sealed with a secret blob key, other content with an ordinary one. Content that a replica already holds with a key of the same kind is not sealed again, so it is stored at most once for each kind.
+**Sealing.** A replica seals content only with a new blob key made for that content, never with a blob key it received, whose content hash is only a claim. Content in a secret field is sealed with a secret blob key, other content with an ordinary one. Content that a replica already holds with a key of the same kind, as reading that sealed blob shows, is not sealed again, so it is stored at most once for each kind.
 
 That holds across the replica's spaces too ([technical design](../Technical-design.md#79-blobs)). When an import or a move adds content to a space, and another space of the replica holds that content with a key of the same kind, the replica first reads that sealed blob whole, which checks the content hash its key claims. It then wraps the blob key for the space, as a key of the same kind, with the space's own keys. A space that purged that sealed hash seals the content anew. Keys are wrapped this way only within their kind, and an AI agent's replica, which seals nothing, wraps none ([technical design](../Technical-design.md#14-ai-agents)).
 
@@ -167,6 +173,12 @@ Any value can be purged through the key of the change that asserted it ([technic
 - As of a time between a change and its purge, the space shows neither what was purged nor the rest of that change.
 
 **Purging content.** A value that refers to a blob, such as a file's content, is purged with the blob. The change that purges every value holding the content hash in a field of one kind, secret or ordinary, also names in its purges the sealed hashes of every blob key of that kind the replica has opened for it (section 6; [technical design](../Technical-design.md#92-checkouts) and [secret files](../Technical-design.md#95-secret-files)). So what a purge takes away does not depend on whether the secrets are unlocked.
+
+The keys only claim to be of that content (section 6), so a replica first reads each sealed blob it holds that any of its keys, opened or not, says to hold the content:
+
+- It drops the keys that are wrong. So a purge leaves a blob that holds something else, and takes one that a wrong key called something else.
+- A blob that it does not hold, it purges by its key's word, as it can read nothing else.
+- It refuses the purge if the keys of a blob that it cannot read disagree on the content, and it has the blob's file, or the latest account of another replica or of a backup lists the blob (section 11). A replica that can read it purges the content.
 
 **Purging a value** means purging every change that asserted it: a text edited five times was asserted five times. A replica finds the changes it can see:
 

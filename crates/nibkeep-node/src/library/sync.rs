@@ -1362,7 +1362,7 @@ impl Holder for Syncing<'_> {
 				.library
 				.blob_holds(space, (&sealed, &content), now, &|| false)?;
 			kept = holds != Holds::No;
-			self.library.forget_read(space, &[sealed]);
+			self.library.forget_read(&[sealed]);
 		}
 		if kept {
 			self.plan = None;
