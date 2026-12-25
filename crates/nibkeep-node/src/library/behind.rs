@@ -71,6 +71,21 @@ impl Remains {
 	}
 }
 
+/// Adds to the `statements` that go, and to their `contents`, the packs that hold what goes,
+/// also one made since the move.
+fn take_packs(
+	stored: &nibkeep_store::StoredLog,
+	statements: &mut BTreeSet<StatementId>,
+	contents: &mut BTreeSet<Hash>,
+) -> Result<(), NodeError> {
+	let going: Vec<StatementId> = statements.iter().copied().collect();
+	for (statement, pack) in super::purge::packs_going(stored, &going)? {
+		statements.insert(statement);
+		contents.extend(pack);
+	}
+	Ok(())
+}
+
 /// Leaves out of `contents`, ordinary and secret, what a statement that stays holds in a
 /// field of the same kind, of the entity left behind or another: one that none of
 /// `statements` is. A purge of content destroys only the keys of its kind, so a secret
@@ -647,6 +662,9 @@ impl Library {
 		}
 		keep_held(storage, secret_here, &statements, &mut contents)?;
 		self.take_thumbnails_staying(space, &mut statements, &mut contents)?;
+		if matches!(purger, Purger::All) {
+			take_packs(&open.stored, &mut statements[0], &mut contents[0])?;
+		}
 		let [ordinary, secret] = statements;
 		let [ordinary_contents, secret_contents] = contents;
 		Ok(Some(Remains {
@@ -785,7 +803,8 @@ impl Library {
 		let new_state = self.space(now_in)?.stored.log().state();
 		let entity = old_state.canonical(entity)?;
 		for field in old_state.storage().current_fields(entity)? {
-			if is_mark(&field) || field == fields::DELETED {
+			// A move leaves packs behind, and carries what they hold.
+			if is_mark(&field) || [fields::DELETED, nibkeep_std::PACK].contains(&field) {
 				continue;
 			}
 			let theirs = new_state.current(new, &field)?;

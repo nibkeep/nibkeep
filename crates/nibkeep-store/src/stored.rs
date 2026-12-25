@@ -12,10 +12,12 @@ use getrandom::SysRng;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_compressed_blob};
+use nibkeep_files::Touched;
 use nibkeep_log::{
 	ChangeId, History, Kept, Kind, Log, LogError, Parcel, Payload, Received, SealedPayload,
 	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
+use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, TypeName, Value, fields};
 use nibkeep_time::Clock;
 
@@ -23,6 +25,7 @@ use crate::blobs::{Blobs, HeldBlob, SPACES, Written, sync_directory};
 use crate::changes::Changes;
 use crate::damage::{self, Damage};
 use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes};
+use crate::gone::{self, LogChanges};
 use crate::index::{self, Fields, Postings};
 use crate::lock::SpaceLock;
 use crate::salvage::Salvage;
@@ -30,9 +33,11 @@ use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
 use crate::{Found, StateFile, StoreError, version1};
 
+pub use packs::{Counts, Loose, Made, Packed, Packs, Spare};
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 
+mod packs;
 mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's
@@ -184,6 +189,9 @@ pub struct StoredLog {
 	/// How the contents of new versions are put together, each until the change that states it
 	/// is committed.
 	prepared: BTreeMap<Version, Prepared>,
+	/// The contents that were to be imported and that the replica held already, until a change
+	/// states them: another program may find one that a pack gives, and delete it.
+	relied: BTreeSet<Hash>,
 	/// The lock on the space, held shared while the space is open here, and alone while
 	/// this stored log must run alone. It is the last field, so that it is released after
 	/// everything else is dropped, such as a damaged state file that is deleted then.
@@ -444,6 +452,7 @@ impl StoredLog {
 			waiting: Waiting::default(),
 			gathering: Gathering::default(),
 			prepared: BTreeMap::new(),
+			relied: BTreeSet::new(),
 		};
 		stored.note_index();
 		stored.recover_blobs(dropped)?;
@@ -617,6 +626,7 @@ impl StoredLog {
 		let with = With {
 			recipe: Some(prepared.encoded()),
 			text: prepared.text(),
+			needs: Vec::new(),
 		};
 		let committed = self.commit_version(author, keys, (operations, with), wall_millis, rng);
 		match prepared.text() {
@@ -644,7 +654,11 @@ impl StoredLog {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
-		let with = With { recipe, text: None };
+		let with = With {
+			recipe,
+			text: None,
+			needs: Vec::new(),
+		};
 		self.commit_version(author, keys, (operations, with), wall_millis, rng)
 	}
 
@@ -653,7 +667,7 @@ impl StoredLog {
 		&mut self,
 		author: &SigningKey,
 		keys: &SpaceKeys,
-		(operations, With { recipe, text }): (Vec<Operation>, With<'_>),
+		(operations, with): (Vec<Operation>, With<'_>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, StoreError> {
@@ -666,11 +680,17 @@ impl StoredLog {
 				}
 			}
 		}
+		let With {
+			recipe,
+			text,
+			needs,
+		} = with;
 		// A copy for a second try, if the first finds the state file damaged.
 		let again = operations.clone();
 		let mut first = Some(operations);
 		self.changing(keys, |stored| {
 			let operations = first.take().unwrap_or_else(|| again.clone());
+			stored.check_needs(&operations, &needs, keys)?;
 			stored.waiting.last_wall = Some(wall_millis);
 			let parcel = stored.log.commit_with_recipe(
 				author,
@@ -1394,6 +1414,56 @@ impl StoredLog {
 		}
 		self.check_index()?;
 		index::find(self.postings(), field, value)
+	}
+
+	/// Whether an entity is gone from the space: deleted, itself or with a folder it is in,
+	/// and nothing newer of it came since (`docs/spec/files.md`, section 3). Of entities merged
+	/// together, whether the one they were merged into is.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be read.
+	pub fn is_gone(&self, entity: EntityId) -> Result<bool, StoreError> {
+		let state = self.log.state();
+		let entity = state.canonical(entity)?;
+		let marked = if self.standing == Standing::Broken {
+			None
+		} else {
+			self.check_index()?;
+			self.postings().marked(entity)?
+		};
+		match marked {
+			Some(gone) => Ok(gone),
+			None => state.is_deleted(entity),
+		}
+	}
+
+	/// Every entity that is gone from the space, as [`StoredLog::is_gone`] tells.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state file cannot be read.
+	pub fn gone(&self) -> Result<BTreeSet<EntityId>, StoreError> {
+		if self.standing == Standing::Broken {
+			return Ok(BTreeSet::new());
+		}
+		self.check_index()?;
+		let mut gone = self.postings().gone()?;
+		// What the indexes hold nothing of has its own deletion alone.
+		let state = self.log.state();
+		for recorded in state.storage().current_in_field(&fields::DELETED)? {
+			let entity = state.canonical(recorded.statement.entity)?;
+			if !gone.contains(&entity) && self.is_gone(entity)? {
+				gone.insert(entity);
+			}
+		}
+		Ok(gone)
+	}
+
+	/// What the log knows of the space's changes, for the rules of `nibkeep-files`.
+	#[must_use]
+	pub fn changes<E: From<StoreError>>(&self) -> LogChanges<'_, E> {
+		LogChanges::of(self.log())
 	}
 
 	/// The contents that this replica opened an ordinary blob key for and that an entity of a
@@ -2880,6 +2950,9 @@ impl StoredLog {
 			seal_compressed_blob(&key, BlobBlocks::Contents, content, &mut output, rng)?
 		};
 		if self.held_as(&sealed.content, secret) {
+			if !secret {
+				self.relied.insert(sealed.content);
+			}
 			return Ok(sealed.content);
 		}
 		for (copy, copy_key) in elsewhere(&sealed.content) {
@@ -3126,16 +3199,7 @@ impl StoredLog {
 		if self.log.is_stale() {
 			return Ok(());
 		}
-		let taken = applied.iter().try_for_each(|(id, payload)| {
-			index::apply(
-				&self.log,
-				self.postings(),
-				self.fields(),
-				payload.all_operations(),
-			)?;
-			self.postings().note_applied(id.hash())
-		});
-		if let Err(error) = taken {
+		if let Err(error) = into_indexes(&self.log, self.fields(), applied, true) {
 			self.reload(keys);
 			return Err(error);
 		}
@@ -3984,7 +4048,7 @@ fn ensure_index(
 	let postings = log.state().storage().ordinary();
 	let brought = match was {
 		Some(was) => index::rebuild_fields(log, postings, was.fields(), fields),
-		None => index::build(log, postings, fields),
+		None => index::build(log, postings, fields).and_then(|()| gone::mark(log, None)),
 	};
 	let built = brought.and_then(|()| postings.set_indexed_fields(special));
 	match built {
@@ -4171,18 +4235,34 @@ fn take_in_indexes(
 	indexed: bool,
 ) -> Result<bool, StoreError> {
 	let applied = log.take_applied();
-	for (id, payload) in &applied {
-		if indexed {
-			index::apply(
-				log,
-				log.state().storage().ordinary(),
-				fields,
-				payload.all_operations(),
-			)?;
-		}
-		log.state().storage().ordinary().note_applied(id.hash())?;
-	}
+	into_indexes(log, fields, &applied, indexed)?;
 	Ok(!applied.is_empty())
+}
+
+/// Takes the operations of changes that the log applied into the indexes, if `indexed`, and
+/// notes that the state file holds them.
+fn into_indexes(
+	log: &Log<StateFile, LogFile>,
+	fields: Fields<'_>,
+	applied: &[(ChangeId, Payload)],
+	indexed: bool,
+) -> Result<(), StoreError> {
+	let postings = log.state().storage().ordinary();
+	let mut touched = Some(Touched::default());
+	for (id, payload) in applied {
+		if indexed {
+			let of_change = index::apply(log, postings, fields, payload.all_operations())?;
+			match (&mut touched, of_change) {
+				(Some(touched), Some(of_change)) => touched.join(of_change),
+				_ => touched = None,
+			}
+		}
+		postings.note_applied(id.hash())?;
+	}
+	if indexed {
+		gone::mark(log, touched.as_ref())?;
+	}
+	Ok(())
 }
 
 /// What the log did, with its failure to read or write the storage told as the storage's

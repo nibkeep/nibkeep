@@ -698,3 +698,43 @@ fn a_file_is_pinned_to_a_device_and_unpinned() {
 		Err(CliError::Node(NodeError::WhichDevice(_)))
 	));
 }
+
+#[test]
+fn old_versions_of_a_file_are_packed_when_asked() {
+	let mut test = library("packs when asked");
+	let files = folder("packs when asked, files");
+	let mut content = nibkeep_testkit::noise("a file", 4_500);
+	fs::write(files.join("log.bin"), &content).expect("writes");
+	test.nib(&["file", "add", text(&files.join("log.bin"))])
+		.expect("adds");
+	let personal = test.json(&["space", "list"])["spaces"][0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let pack = ["space", "pack", personal.as_str()];
+	assert_eq!(
+		test.nib(&pack).expect("packs"),
+		"Nothing to pack: no pack would save enough.\n"
+	);
+	let out = folder("packs when asked, out");
+	test.nib(&["file", "checkout", "log.bin", text(&out)])
+		.expect("checks out");
+	for version in 0..30 {
+		let at = version * 900 % 4_000;
+		let new = nibkeep_testkit::noise(&format!("version {version}"), 400);
+		content[at..at + new.len()].copy_from_slice(&new);
+		fs::write(out.join("log.bin"), &content).expect("edits");
+		test.nib(&["file", "checkin", "log.bin", "--keep"])
+			.expect("checks in");
+	}
+	let said = test.nib(&pack).expect("packs");
+	assert!(
+		said.starts_with("Packed 30 old versions of log.bin: "),
+		"{said}"
+	);
+	assert_eq!(said.lines().count(), 1, "{said}");
+	// What is packed is not packed again.
+	assert_eq!(test.json(&pack)["packs"], serde_json::json!([]));
+	let verified = test.nib(&["verify"]).expect("verifies");
+	assert!(verified.contains("sound"), "{verified}");
+}

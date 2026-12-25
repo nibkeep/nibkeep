@@ -24,7 +24,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 6;
+const FORMAT: i64 = 7;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -174,6 +174,10 @@ const TABLES: &str = "
 		words TEXT NOT NULL,
 		name TEXT
 	);
+	CREATE TABLE under_deletions (
+		entity INTEGER PRIMARY KEY,
+		there INTEGER NOT NULL
+	);
 	CREATE TABLE words (
 		word TEXT NOT NULL,
 		statement INTEGER NOT NULL,
@@ -217,6 +221,7 @@ const INDEXES: &str = "
 	CREATE INDEX IF NOT EXISTS indexed_by_value ON indexed (field, value);
 	CREATE INDEX IF NOT EXISTS indexed_by_shown ON indexed (shown);
 	CREATE INDEX IF NOT EXISTS indexed_by_name ON indexed (name) WHERE name IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS indexed_gone ON indexed (shown) WHERE deleted = 1;
 	CREATE INDEX IF NOT EXISTS noted_conflicts ON noted_values (entity, field)
 		WHERE conflict = 1;
 ";
@@ -936,6 +941,62 @@ impl StateFile {
 
 	/// The number of a field, if the file holds anything of it; `None` as a parameter finds
 	/// nothing, as [`StateFile::held_number`] says.
+	/// The statements of an entity's field, current or replaced, ordered by ID, each with
+	/// whether it is current: with one query, and a look at the change that made each.
+	pub(crate) fn all_of_field(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Vec<(Recorded<'static>, bool)>, StoreError> {
+		let mut kept = self.query(
+			&format!("SELECT {KEPT} {FROM_KEPT} WHERE s.entity = ?1 AND s.field = ?2"),
+			params![self.held_number(entity)?, self.held_field(field)?],
+			Kept::from_row,
+		)?;
+		kept.sort_unstable_by_key(|kept| kept.id);
+		let mut all = Vec::with_capacity(kept.len());
+		for kept in kept {
+			let is_current = kept.superseded.is_none();
+			all.extend(self.recorded(&kept)?.map(|recorded| (recorded, is_current)));
+		}
+		Ok(all)
+	}
+
+	/// How many statements the file holds of an entity's field, current or replaced.
+	pub(crate) fn count_held(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<usize, StoreError> {
+		self.count(
+			"SELECT count(*) FROM statements WHERE entity = ?1 AND field = ?2",
+			params![self.held_number(entity)?, self.held_field(field)?],
+		)
+	}
+
+	/// The entities with more than `least` statements of a field, current or replaced, with how
+	/// many each has: by going through an index alone, but all of it.
+	pub(crate) fn with_more_than(
+		&self,
+		least: usize,
+		field: &FieldName,
+	) -> Result<Vec<(EntityId, usize)>, StoreError> {
+		self.query(
+			"SELECT id, statements FROM
+				(SELECT entity, count(*) AS statements FROM statements WHERE field = ?1
+					GROUP BY entity HAVING statements > ?2)
+				JOIN entities ON n = entity ORDER BY id",
+			params![
+				self.held_field(field)?,
+				i64::try_from(least).unwrap_or(i64::MAX)
+			],
+			|row| {
+				let count: i64 = row.get(1).map_err(database_error)?;
+				Ok((entity_id(row, 0)?, usize::try_from(count).unwrap_or(0)))
+			},
+		)
+	}
+
 	fn held_field(&self, field: &FieldName) -> Result<Option<i64>, StoreError> {
 		if let Some(&number) = self.fields.borrow().numbers.get(field) {
 			return Ok(Some(number));
@@ -1096,6 +1157,64 @@ impl StateFile {
 		let mut contents = contents;
 		contents.retain(|content| held.contains(&self.number_of_content(content)));
 		Ok(contents)
+	}
+
+	/// Every entity that the indexes mark as gone: deleted, itself or with a folder it is in.
+	pub(crate) fn gone(&self) -> Result<BTreeSet<EntityId>, StoreError> {
+		let gone = self.query(
+			"SELECT id FROM entities WHERE n IN (SELECT shown FROM indexed WHERE deleted = 1)",
+			[],
+			|row| entity_id(row, 0),
+		)?;
+		Ok(gone.into_iter().collect())
+	}
+
+	/// Whether a deletion takes a folder, or a deletion of a folder what is in it, and then
+	/// whether it is there all the same, as a folder is while something in it stays.
+	pub(crate) fn under_deletion(&self, entity: EntityId) -> Result<Option<bool>, StoreError> {
+		let there = self.query(
+			"SELECT there FROM under_deletions WHERE entity = ?1",
+			[self.held_number(entity)?],
+			|row| row.get(0).map_err(database_error),
+		)?;
+		Ok(there.first().copied())
+	}
+
+	/// Whether [`StateFile::under_deletions`] lists anything.
+	pub(crate) fn has_under_deletions(&self) -> Result<bool, StoreError> {
+		let any = self.count(
+			"SELECT count(*) FROM (SELECT 1 FROM under_deletions LIMIT 1)",
+			[],
+		)?;
+		Ok(any > 0)
+	}
+
+	/// Everything that [`StateFile::under_deletion`] tells something of.
+	pub(crate) fn under_deletions(&self) -> Result<Vec<EntityId>, StoreError> {
+		self.query(
+			"SELECT e.id FROM under_deletions u LEFT JOIN entities e ON e.n = u.entity",
+			[],
+			|row| entity_id(row, 0),
+		)
+	}
+
+	/// Notes what [`StateFile::under_deletion`] tells of an entity.
+	pub(crate) fn note_under_deletion(
+		&self,
+		entity: EntityId,
+		there: Option<bool>,
+	) -> Result<(), StoreError> {
+		if self.under_deletion(entity)? == there {
+			return Ok(());
+		}
+		let entity = self.entity_number(entity)?;
+		match there {
+			Some(there) => self.write(
+				"INSERT OR REPLACE INTO under_deletions (entity, there) VALUES (?1, ?2)",
+				params![entity, there],
+			),
+			None => self.write("DELETE FROM under_deletions WHERE entity = ?1", [entity]),
+		}
 	}
 
 	/// Gives `see` the number of the change that made each value of an entity's field, the
@@ -2494,6 +2613,7 @@ impl Postings for StateFile {
 	fn clear(&self) -> Result<(), StoreError> {
 		self.write("DELETE FROM words", [])?;
 		self.write("DELETE FROM noted_values", [])?;
+		self.write("DELETE FROM under_deletions", [])?;
 		self.write("DELETE FROM indexed", [])
 	}
 	fn with_word(&self, word: &str) -> Result<Vec<(i64, EntityId)>, StoreError> {
@@ -2584,9 +2704,23 @@ impl Postings for StateFile {
 		.collect()
 	}
 
+	fn marked(&self, entity: EntityId) -> Result<Option<bool>, StoreError> {
+		let number = self.held_number(entity)?;
+		let marked = self.query(
+			"SELECT deleted FROM indexed WHERE shown = ?1 LIMIT 1",
+			[number],
+			|row| row.get(0).map_err(database_error),
+		)?;
+		// Something of which nothing is indexed for now, as its last value was replaced.
+		Ok(match marked.first() {
+			Some(&marked) => Some(marked),
+			None => self.under_deletion(entity)?.map(|there| !there),
+		})
+	}
+
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), StoreError> {
 		self.write(
-			"UPDATE indexed SET deleted = ?2 WHERE shown = ?1",
+			"UPDATE indexed SET deleted = ?2 WHERE shown = ?1 AND deleted <> ?2",
 			params![self.held_number(entity)?, deleted],
 		)
 	}

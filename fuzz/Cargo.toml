@@ -24,6 +24,7 @@ nibkeep-model = { path = "../crates/nibkeep-model" }
 nibkeep-store = { path = "../crates/nibkeep-store" }
 nibkeep-sync = { path = "../crates/nibkeep-sync" }
 nibkeep-time = { path = "../crates/nibkeep-time" }
+nibkeep-versions = { path = "../crates/nibkeep-versions" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -83,6 +84,13 @@ bench = false
 [[bin]]
 name = "encrypted"
 path = "fuzz_targets/encrypted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
 test = false
 doc = false
 bench = false

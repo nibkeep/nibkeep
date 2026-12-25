@@ -912,7 +912,7 @@ impl Library {
 		for entity in held {
 			let file = state.canonical(entity)?;
 			if files.contains(&file)
-				|| state.is_deleted(file)?
+				|| open.stored.is_gone(file)?
 				|| !state.types(file)?.contains(&FILE)
 			{
 				continue;
@@ -942,7 +942,7 @@ impl Library {
 			.find(&CONTENT, &nibkeep_model::Value::content(*content))?
 		{
 			let entity = state.canonical(entity)?;
-			if !state.is_deleted(entity)?
+			if !open.stored.is_gone(entity)?
 				&& state.types(entity)?.contains(&FILE)
 				&& !files.contains(&entity)
 			{

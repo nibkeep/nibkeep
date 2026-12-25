@@ -272,12 +272,23 @@ CREATE TABLE recipes (
                                    -- it named a purged content and was deleted for that
 );
 
-CREATE TABLE packs (
-    n INTEGER PRIMARY KEY,         -- the change that states a pack that the replica holds and read back
-    missing BLOB                   -- the numbers of the changes that it covers and whose versions did not come
-                                   -- back, or were not looked at, as while a payload is not there: a CBOR
-                                   -- array in ascending order; null if there are none
-);
+CREATE TABLE packs (                       -- packs that the replica read back, or does not keep
+    statement BLOB PRIMARY KEY NOT NULL,   -- the statement that refers to the pack: 16 bytes
+    sealed BLOB,                           -- the sealed copy that was read back, a multihash; null if the
+                                           -- replica keeps no pack of this length
+    held INTEGER NOT NULL,                 -- 1 if the replica held that copy when it looked last, otherwise 0
+    whole INTEGER NOT NULL,                -- 1 if it knew a version by each change that the pack names then;
+                                           -- if 0, the pack may cover more by now
+    settled INTEGER,                       -- how many versions the file had when the replica found nothing
+                                           -- spare of it; null if it did not since it read the pack back, or
+                                           -- since a purge
+    versions BLOB NOT NULL,                -- the statements of the versions that came back, 16 bytes each, in
+                                           -- ascending order
+    rest BLOB NOT NULL,                    -- likewise, the other versions that the pack covers
+    changes BLOB NOT NULL                  -- the numbers of the changes whose recipes the replica needs from
+                                           -- nobody, as the pack gives every version that they state: a CBOR
+                                           -- array in ascending order
+) WITHOUT ROWID;
 
 CREATE TABLE later (
     s INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -476,7 +487,7 @@ A received blob, whose key came before it, gets no row of `unnamed`. So a blob w
 2. It moves the new one's write-ahead log into it, and deletes the old one's `-wal` and `-shm`, which would count as the new one's.
 3. It renames the new one over the old one, and deletes `blobs.damaged`.
 
-The blobs it could not keep are ones that the replica lacks, which a sync brings again.
+The blobs it could not keep are ones that the replica lacks, which a sync brings again. So the program that repaired asks the holder of the sync role for a sync with every replica it finds ([Sync](sync.md#5-the-sync-role)), as it does after the repair of a log file (section 2).
 
 **Copies of one content.** A replica normally holds one sealed blob of each content, or two when it holds the content in both a secret and an ordinary field ([Log](log.md#6-blob-keys)). It holds more only when replicas sealed the same content before learning of each other's keys, and then reads the one it last found intact. It settles on the one with the smallest sealed hash: a sync asks for it ([Sync](sync.md#3-syncing)), and a pass of removals lets the larger go without proofs, unless another space of the replica keeps a key for it ([Storage policies](policies.md#7-removing-copies)).
 
@@ -527,7 +538,7 @@ Sealed records keep a database from being read without its key, or changed or mo
 
 The state file keeps a space's state and search index on disk, read as needed ([technical design](../Technical-design.md#75-the-state-file)): every ordinary statement that operations asserted, which are superseded, and the indexes of the current ones, which search reads ([technical design](../Technical-design.md#76-search) says what they hold). It is an encrypted database (section 4), and nothing in it is authoritative: it can always be rebuilt from the log. Secret statements never reach it opened; a replica that opens them keeps them in memory.
 
-SQLite's `user_version` holds its format version, 6. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6). The indexes are not part of the version, as SQLite keeps every index of a file in step, whichever program writes: a program that opens a file without one of those below makes it. If it cannot, as on a full disk, it goes on without it, and the next opening tries again.
+SQLite's `user_version` holds its format version, 7. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6). The indexes are not part of the version, as SQLite keeps every index of a file in step, whichever program writes: a program that opens a file without one of those below makes it. If it cannot, as on a full disk, it goes on without it, and the next opening tries again.
 
 ```sql
 CREATE TABLE entities (
@@ -620,6 +631,11 @@ CREATE TABLE indexed (
 CREATE INDEX indexed_by_value ON indexed (field, value);
 CREATE INDEX indexed_by_shown ON indexed (shown);
 CREATE INDEX indexed_by_name ON indexed (name) WHERE name IS NOT NULL;
+CREATE INDEX indexed_gone ON indexed (shown) WHERE deleted = 1;
+CREATE TABLE under_deletions (
+    entity INTEGER PRIMARY KEY,
+    there INTEGER NOT NULL
+);
 CREATE TABLE words (
     word TEXT NOT NULL,
     statement INTEGER NOT NULL,
@@ -661,7 +677,8 @@ Changes are named by their numbers in the log file ([section 2](#2-the-log-file)
 - `replaced` holds what ordinary statements replaced where `replaced_by` in `statements` cannot, as when a statement was replaced by several or has not arrived: the statement that replaced another, by number, with the ID of the one it replaced. Together they are the edges of the statements' history ([Data model](model.md#5-operations)). What a secret statement replaced is sealed with it ([Log](log.md#5-payloads-and-secret-fields)), and kept in memory with it once it is opened, never in the file. Edges only add up, whatever order operations arrive in.
 - `removed` holds each retraction that named a statement, by which a value edited apart from its removal is found ([Data model](model.md#6-current-values)): the statement's ID; the entity the retraction named, kept as in `supersessions`; and the change it came in, from whose time on it shows. Rows only add up, whatever order operations arrive in. With their indexes, `replaced` and `removed` tell whether a retraction took away a statement of an entity's field that another replaced. Only then may a value of the field be in conflict with a removal, and only then is its history read to find it.
 - `mark` holds, in one row, how far into the log file the state file goes: the number of the last change it covers, with that row's `tag`, which tells whether it is the same log file; and the last row of `later` that it covers.
-- `indexed` holds each statement that search finds, by number: its entity, by number; the entity it shows under, by number, its own or, for merged entities, the one they were merged into ([Data model](model.md)); whether that entity is deleted, 1 or 0; its field, by number; the first 16 bytes of the digest of the BLAKE3 hash of its value in canonical CBOR ([Encoding](encoding.md)), which finds entities by value; the words of its text, separated by spaces; and, for a field that can name an entity, the name it holds, lowercased, which finds entities by name. Words are compared ignoring case and accents, and split at every character that is not a letter or digit, so none holds a space. So search reads the entities its words find, and whether they are deleted, from the index alone. A merge, or a merge undone, moves the statements of the merged entities, and of those whose statements showed under them, to the entity they now show under, and looks again at the last-writer-wins fields of the merged entities, as which value was written last among them may change; other statements stay. Deleting or restoring an entity marks its rows.
+- `indexed` holds each statement that search finds, by number: its entity, by number; the entity it shows under, by number, its own or, for merged entities, the one they were merged into ([Data model](model.md)); whether that entity is gone, 1 or 0: deleted, itself or with a folder it is in ([Files and folders](files.md#3-deletions)); its field, by number; the first 16 bytes of the digest of the BLAKE3 hash of its value in canonical CBOR ([Encoding](encoding.md)), which finds entities by value; the words of its text, separated by spaces; and, for a field that can name an entity, the name it holds, lowercased, which finds entities by name. Words are compared ignoring case and accents, and split at every character that is not a letter or digit, so none holds a space. So search reads the entities its words find, and whether they are gone, from the index alone. A merge, or a merge undone, moves the statements of the merged entities, and of those whose statements showed under them, to the entity they now show under, and looks again at the last-writer-wins fields of the merged entities, as which value was written last among them may change; other statements stay. Deleting or restoring an entity marks its rows, and those of what goes or comes back with it.
+- `under_deletions` holds what deletions of folders reach, by number: each folder that a deletion takes, and each file, link or repository that the deletion of a folder takes. `there` is 1 for a folder that is there all the same, as something in it stays, and 0 for all else. A change that touches nothing in this table, and no folder that is or was in one of its folders, changes only what its own statements say. So it is told from them alone, without reading the folders of the space.
 - `words` holds each word of each statement in `indexed`, by the statement's number, to find statements by a whole word, or by a word's beginning through the range of words that start with it.
 - `unapplied` holds the changes up to the mark whose operations the state file does not hold: those that wait for their payload or key, those that add nothing and those that were set aside ([Log](log.md#2-accepting-changes)). A change leaves it once its operations are applied.
 - `unsettled` holds the commits, by the numbers of their entities, that are not known to be whole ([Files and folders](files.md#8-commits)), so that finding those that are not reads no other. A commit gets its row with its `std.revision-of`, and again whenever another change asserts one of its statements under the same ID. It loses the row once all the parts it counts are here. One that a person takes in part keeps its row, as more of its parts may come.
@@ -738,7 +755,7 @@ A folder found is the backup only if its `backup.cbor` names it. A look waits at
 3. applies the replica's purges whose wait on the backup is over: purges the replica holds that keep an item purged by the [Log](log.md#7-purging-values), and that an update first brought to the backup as long ago as the backup's wait then, or whose wait their owner ended. What they took away (a purged change's sealed payload, recipe and keys, a purged statement's record key, a purged blob's key) is left out, and a pack that held one is written anew without it. A purged blob, in a pack or a file, goes, unless a pack of another space holds a key for it;
 4. writes, for each such space and group, a pack of the changes, ordered by depth, wrapped record keys and wrapped blob keys that the replica holds and the backup's packs lack, or hold of a change without the payload or the recipe that the replica holds; then the sealed blobs that the backup keeps ([Storage policies](policies.md#6-what-a-replica-keeps)) and lacks and the replica holds, while its drive keeps 1 GiB free after each;
 5. writes the recovery file anew, whole, where a replica would write its own anew ([Identity](identity.md#11-recovery-codes)), and deletes it where no code stands;
-6. in a space whose folder has more than 16 packs smaller than 16 MiB, merges those packs into new ones, written before the old ones are deleted, leaving out items another pack holds, changes another pack holds with their payload, and the recipes of versions that came back on this replica from a pack of the file ([Files and folders](files.md#6-packs)) that the backup holds, checked;
+6. in a space whose folder has more than 16 packs smaller than 16 MiB, merges those packs into new ones, written before the old ones are deleted, leaving out items another pack holds, changes another pack holds with their payload, and what is spare on the backup: the recipes and sealed blobs that a pack of a file's versions makes spare ([Files and folders](files.md#6-packs)) which this replica read back, and which the backup holds in a copy that was checked. It deletes the files of sealed blobs that are spare so, in any space. A blob that a pack of another space holds a key for is never spare;
 7. checks each blob in a file of its own last read in full 4 weeks before or more, oldest first: read in full against its sealed hash, and again before it counts as damaged. A damaged one is written again from the replica's copy, or moved to `damaged/` if the replica holds none. Each blob in a pack read in step 1 counts as checked then, as does each blob written in step 4 or written again.
 
 While a recovery code stands, or a pack read in step 1 holds the personal space, steps 2 and 4 take it as a space the record names, but write none of its sealed blobs unless the record names it. So a computer that has not yet heard of a code another put on the backup takes the code in and keeps it there.

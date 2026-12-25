@@ -471,7 +471,7 @@ fn kept_in_place(
 ) -> Result<Option<(Hash, Vec<String>)>, NodeError> {
 	let state = open.stored.log().state();
 	let file = state.canonical(file)?;
-	if !checked.insert(file) || state.is_deleted(file)? {
+	if !checked.insert(file) || open.stored.is_gone(file)? {
 		return Ok(None);
 	}
 	let content =

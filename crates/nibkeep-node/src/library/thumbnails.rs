@@ -29,6 +29,7 @@ use nibkeep_time::{Day, Start};
 use super::Library;
 use super::checkouts::{put_in_place, remove_leftover, temporary_for};
 use super::entities::NewValue;
+use super::planner::gone;
 use crate::NodeError;
 
 /// The most bytes of a picture read to make its thumbnail: larger pictures get none.
@@ -487,7 +488,7 @@ impl Library {
 		let mut made = Vec::new();
 		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
-			if gone(state, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
+			if gone(&open.stored, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
 				continue;
 			}
 			let Some(jpeg) = state
@@ -572,7 +573,9 @@ impl Library {
 					.find(&fields::TYPE, &Value::Text(THUMBNAIL.to_string()))?
 				{
 					let thumbnail = state.canonical(thumbnail)?;
-					if gone(state, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
+					if gone(&open.stored, thumbnail)?
+						|| blob_of(state, thumbnail, &CONTENT)?.is_none()
+					{
 						continue;
 					}
 					if let Some(of) = blob_of(state, thumbnail, &THUMBNAIL_OF)? {
@@ -754,7 +757,7 @@ impl Library {
 		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if state.types(thumbnail)?.contains(&THUMBNAIL)
-				&& !gone(state, thumbnail)?
+				&& !gone(&open.stored, thumbnail)?
 				&& blob_of(state, thumbnail, &CONTENT)?.is_some()
 			{
 				return Ok(true);
@@ -792,7 +795,10 @@ impl Library {
 		let mut kept = self.kept_by_commits(space)?;
 		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
-			if !state.types(file)?.contains(&FILE) || gone(state, file)? || kept.holds(file)? {
+			if !state.types(file)?.contains(&FILE)
+				|| gone(&open.stored, file)?
+				|| kept.holds(file)?
+			{
 				continue;
 			}
 			if let Some(media_type) = media_type_of(state, file)? {
@@ -813,7 +819,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(THUMBNAIL.to_string()))?
 		{
 			let thumbnail = state.canonical(thumbnail)?;
-			if gone(state, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
+			if gone(&open.stored, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
 				continue;
 			}
 			with.extend(blob_of(state, thumbnail, &THUMBNAIL_OF)?);
@@ -834,7 +840,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
 		{
 			let file = state.canonical(file)?;
-			if gone(state, file)? || kept.holds(file)? {
+			if gone(&open.stored, file)? || kept.holds(file)? {
 				continue;
 			}
 			let Some((content, statement)) =
@@ -886,14 +892,6 @@ fn way_of(made_with: &str) -> u64 {
 		.next()
 		.and_then(|version| version.parse().ok())
 		.unwrap_or(0)
-}
-
-/// Whether an entity is gone from its space: deleted, or moved to another.
-pub(super) fn gone<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	Ok(state.is_deleted(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
 }
 
 /// A file's media type, if it is an image's or a video's.

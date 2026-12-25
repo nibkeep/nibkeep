@@ -18,7 +18,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobReader, KeyId};
 use nibkeep_model::storage::Statements;
-use nibkeep_std::{CONTENT, FILE};
+use nibkeep_std::{CONTENT, FILE, PACK};
 use nibkeep_store::HeldBlob;
 use nibkeep_sync::Challenge;
 
@@ -35,6 +35,10 @@ use crate::{DeviceRole, Needs, NodeError, Replica};
 /// the 10 for which it holds what it proved, so that it holds them still when the copies
 /// here go, even if the clocks of the two run a little apart.
 const PROOFS_STAND: Duration = Duration::from_secs(480);
+
+/// How long a pass reads blobs that packs stand for, before it leaves the rest for the next:
+/// 20 seconds.
+const SPARE_READ_FOR: Duration = Duration::from_secs(20);
 
 /// How many copies a pass removes at most, so that a device removes a little at a time.
 pub const REMOVALS_AT_ONCE: usize = 1024;
@@ -66,10 +70,39 @@ struct Candidate {
 	/// How many copies this replica's own disk keeps besides: one where it holds an
 	/// unchanged original of a content that its policy keeps in place.
 	own: usize,
-	/// The sealed copy of its content with a smaller sealed hash that this replica holds,
-	/// if it is that copy's twin: one that goes without proofs, as the disk keeps the
-	/// content in the other.
-	twin_of: Option<Hash>,
+	/// What stands for it.
+	instead: Instead,
+}
+
+impl Candidate {
+	/// One that goes without proofs, as this replica holds what stands for it.
+	const fn unproven(space: SpaceId, (sealed, content): (Hash, Hash), instead: Instead) -> Self {
+		Self {
+			space,
+			sealed,
+			content,
+			size: 0,
+			provers: Vec::new(),
+			needed: 0,
+			archived: 0,
+			away: 0,
+			own: 0,
+			instead,
+		}
+	}
+}
+
+/// What stands for a copy that is to go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Instead {
+	/// The copies on other disks, once they prove theirs.
+	Others,
+	/// The sealed copy of its content with a smaller sealed hash that this replica holds: it is
+	/// that copy's twin, and goes without proofs, as the disk keeps the content in the other.
+	Twin(Hash),
+	/// Packs that this replica holds and read back: only versions that they give need it, so it
+	/// goes without proofs too.
+	Packs,
 }
 
 /// The challenges put to a replica in a space, by the hash each names and whether it is
@@ -263,6 +296,10 @@ pub struct Removed {
 	pub copies: usize,
 	/// Their bytes.
 	pub bytes: u64,
+	/// How many copies it removed besides whose versions this replica reads from packs.
+	pub packed: usize,
+	/// Their bytes.
+	pub packed_bytes: u64,
 	/// How many copies that this replica no longer keeps stay for now: too few of their
 	/// copies elsewhere were reached and proven, on disks that stand as their policy asks,
 	/// another replica holds them for its own removal, or the pass had room for no more.
@@ -543,6 +580,17 @@ impl Library {
 		let mut unkept_now = BTreeSet::new();
 		for (&space, keeps) in &plan {
 			let twins = self.twins(space)?;
+			// What only versions need that packs give goes as this replica read those packs back,
+			// on no other device's word, so also on a device that waits. In a space that this
+			// device drops, every blob goes as others prove theirs.
+			let spare = if *keeps == Keeps::Nothing {
+				Vec::new()
+			} else {
+				self.spare_blobs(space, &twins)?
+			};
+			let apart: BTreeSet<Hash> = (twins.iter().map(|(sealed, _, _)| *sealed))
+				.chain(spare.iter().map(|(sealed, _)| *sealed))
+				.collect();
 			if *keeps != Keeps::All {
 				let waits = waiting.then_some((records, waits.as_slice()));
 				let standing = (
@@ -551,29 +599,22 @@ impl Library {
 					marks.get(&space).unwrap_or(&unmarked),
 				);
 				eligible.extend(self.eligible_in(
-					(space, keeps, &twins),
+					(space, keeps, &apart),
 					(standing, &held, moving.get(&space)),
 					(wall_millis, waits, &mut unkept_now),
 					&mut removals.waiting,
 				)?);
 			}
-			for &(sealed, content, smaller) in &twins {
+			let spare =
+				(spare.into_iter()).map(|(sealed, content)| (sealed, content, Instead::Packs));
+			let twins = (twins.into_iter())
+				.map(|(sealed, content, smaller)| (sealed, content, Instead::Twin(smaller)));
+			for (sealed, content, instead) in twins.chain(spare) {
 				if held.contains(&sealed) {
 					removals.waiting += 1;
 					continue;
 				}
-				eligible.push(Candidate {
-					space,
-					sealed,
-					content,
-					size: 0,
-					provers: Vec::new(),
-					needed: 0,
-					archived: 0,
-					away: 0,
-					own: 0,
-					twin_of: Some(smaller),
-				});
+				eligible.push(Candidate::unproven(space, (sealed, content), instead));
 			}
 		}
 		records.forget_unkept_but(&unkept_now)?;
@@ -589,7 +630,22 @@ impl Library {
 			eligible.truncate(REMOVALS_AT_ONCE);
 			removals.more = true;
 		}
+		let began = Instant::now();
 		for candidate in eligible {
+			if candidate.instead == Instead::Packs {
+				// A blob's key only claims what it holds: one goes as spare once this replica
+				// read that it does.
+				let stop = || began.elapsed() > SPARE_READ_FOR;
+				let stored = &self.space(candidate.space)?.stored;
+				match stored.holds_what_it_says(&candidate.sealed, &stop)? {
+					Some(true) => {}
+					holds => {
+						removals.waiting += 1;
+						removals.more = removals.more || holds.is_none();
+						continue;
+					}
+				}
+			}
 			self.put_challenges(&mut removals, candidate, rng)?;
 		}
 		for waiting in self.moves_waiting_for_copies()? {
@@ -671,12 +727,12 @@ impl Library {
 	/// [`Library::plan_removals`] says; `waiting` counts those that cannot go yet.
 	fn eligible_in(
 		&self,
-		(space, keeps, twins): (SpaceId, &Keeps, &[(Hash, Hash, Hash)]),
+		(space, keeps, apart): (SpaceId, &Keeps, &BTreeSet<Hash>),
 		(standing, held, moving): (Standing<'_>, &BTreeSet<Hash>, Option<&BTreeSet<Hash>>),
 		(wall_millis, waits, unkept_now): (u64, DeviceWaits<'_>, &mut BTreeSet<Hash>),
 		waiting: &mut usize,
 	) -> Result<Vec<Candidate>, NodeError> {
-		let mut unkept = self.unkept(space, keeps, twins)?;
+		let mut unkept = self.unkept(space, keeps, apart)?;
 		// A copy that this replica's own move waits for stays until the move's leftovers go,
 		// as the replica checks the others' proofs against it.
 		if let Some(moving) = moving {
@@ -742,7 +798,7 @@ impl Library {
 				archived: chosen.archived,
 				away: chosen.away,
 				own,
-				twin_of: None,
+				instead: Instead::Others,
 			});
 		}
 		Ok(eligible)
@@ -887,29 +943,39 @@ impl Library {
 		let mut failed = None;
 		let mut touched = Vec::new();
 		for (space, candidates) in by_space {
-			let picked: Vec<Hash> = candidates
-				.iter()
-				.map(|candidate| candidate.sealed)
-				.collect();
-			let gone = match self.spaces.get(&space) {
-				Some(open) => open.stored.remove_sealed_blobs(&picked),
-				None => Err(nibkeep_store::StoreError::Io(io::Error::from(
-					io::ErrorKind::NotFound,
-				))),
+			let picked = |spare: bool| -> Vec<Hash> {
+				(candidates.iter())
+					.filter(|candidate| (candidate.instead == Instead::Packs) == spare)
+					.map(|candidate| candidate.sealed)
+					.collect()
 			};
-			let gone: BTreeSet<Hash> = match gone {
-				Ok(gone) => gone.into_iter().collect(),
-				Err(error) => {
-					failed.get_or_insert(error);
-					BTreeSet::new()
+			let mut gone = BTreeSet::new();
+			for spare in [false, true] {
+				let went = match self.spaces.get_mut(&space) {
+					Some(open) if spare => {
+						(open.stored).remove_spare_blobs(&open.keys, &picked(true))
+					}
+					Some(open) => open.stored.remove_sealed_blobs(&picked(false)),
+					None => Err(nibkeep_store::StoreError::Io(io::Error::from(
+						io::ErrorKind::NotFound,
+					))),
+				};
+				match went {
+					Ok(went) => gone.extend(went),
+					Err(error) => {
+						failed.get_or_insert(error);
+					}
 				}
-			};
+			}
 			for candidate in candidates {
-				if gone.contains(&candidate.sealed) {
+				if !gone.contains(&candidate.sealed) {
+					removed.waiting += 1;
+				} else if candidate.instead == Instead::Packs {
+					removed.packed += 1;
+					removed.packed_bytes = removed.packed_bytes.saturating_add(candidate.size);
+				} else {
 					removed.copies += 1;
 					removed.bytes = removed.bytes.saturating_add(candidate.size);
-				} else {
-					removed.waiting += 1;
 				}
 			}
 			if !gone.is_empty() {
@@ -1151,7 +1217,8 @@ impl Library {
 	}
 
 	/// The copies of a pass that are still to go, as of `wall_millis`: twins whose smaller
-	/// copy is here still, and copies that this replica still does not keep and whose policy
+	/// copy is here still, those that packs stand for, which the store looks at again as it
+	/// deletes them, and copies that this replica still does not keep and whose policy
 	/// the disks chosen, with this replica's original where it counts, still meet, each with
 	/// whether the policy keeps it in place, so that originals proved count; `waiting` counts
 	/// the others but those kept now.
@@ -1167,8 +1234,12 @@ impl Library {
 		let mut originals: BTreeMap<SpaceId, BTreeSet<Hash>> = BTreeMap::new();
 		let mut kept_back = Vec::new();
 		for candidate in &removals.candidates {
+			if candidate.instead == Instead::Packs {
+				kept_back.push((candidate, false));
+				continue;
+			}
 			// A twin goes while its smaller copy is here, whatever the replica keeps.
-			if let Some(smaller) = candidate.twin_of {
+			if let Instead::Twin(smaller) = candidate.instead {
 				let open = self.space(candidate.space)?;
 				if open.stored.holds_sealed(&smaller)
 					&& !open.stored.log().wrapped_blob_keys_of(&smaller).is_empty()
@@ -1191,7 +1262,7 @@ impl Library {
 				let of_space = removals
 					.candidates
 					.iter()
-					.filter(|of| of.space == candidate.space && of.twin_of.is_none())
+					.filter(|of| of.space == candidate.space && of.instead == Instead::Others)
 					.map(|of| of.content);
 				entry.insert(self.needs_of_contents(candidate.space, of_space)?);
 			}
@@ -1229,12 +1300,13 @@ impl Library {
 
 	/// The sealed blobs of a space that this replica holds and does not keep, with their
 	/// contents: ordinary ones, whose contents it can tell, or any where it keeps nothing of
-	/// the space, and that no other space of the replica keeps a key for.
+	/// the space, and that no other space of the replica keeps a key for. Those of `apart` go
+	/// another way.
 	fn unkept(
 		&self,
 		space: SpaceId,
 		keeps: &Keeps,
-		twins: &[(Hash, Hash, Hash)],
+		apart: &BTreeSet<Hash>,
 	) -> Result<Vec<(Hash, Hash)>, NodeError> {
 		let stored = &self.space(space)?.stored;
 		let log = stored.log();
@@ -1256,11 +1328,29 @@ impl Library {
 		}
 		let sealed: Vec<Hash> = unkept.iter().map(|(sealed, _)| *sealed).collect();
 		let elsewhere = stored.keyed_elsewhere(&sealed);
-		let twins: BTreeSet<Hash> = twins.iter().map(|(sealed, _, _)| *sealed).collect();
 		Ok(unkept
 			.into_iter()
-			.filter(|(sealed, _)| !elsewhere.contains(sealed) && !twins.contains(sealed))
+			.filter(|(sealed, _)| !elsewhere.contains(sealed) && !apart.contains(sealed))
 			.collect())
+	}
+
+	/// The sealed blobs of a space that this replica holds and that only versions need which it
+	/// reads from packs, with their contents: none of its twins, nor one that another space of
+	/// the replica keeps a key for.
+	fn spare_blobs(
+		&self,
+		space: SpaceId,
+		twins: &[(Hash, Hash, Hash)],
+	) -> Result<Vec<(Hash, Hash)>, NodeError> {
+		let open = self.space(space)?;
+		let mut blobs = open.stored.packs(&open.keys).spare()?.blobs;
+		for (sealed, _, _) in twins {
+			blobs.remove(sealed);
+		}
+		let sealed: Vec<Hash> = blobs.keys().copied().collect();
+		let elsewhere = open.stored.keyed_elsewhere(&sealed);
+		blobs.retain(|sealed, _| !elsewhere.contains(sealed));
+		Ok(blobs.into_iter().collect())
 	}
 
 	/// The sealed blobs of a space that this replica holds beside another ordinary sealed
@@ -1315,7 +1405,7 @@ impl Library {
 		space: SpaceId,
 		copies: &super::accounts::Copies,
 	) -> Result<usize, NodeError> {
-		let unkept = self.unkept(space, &Keeps::Nothing, &[])?;
+		let unkept = self.unkept(space, &Keeps::Nothing, &BTreeSet::new())?;
 		if unkept.is_empty() {
 			return Ok(0);
 		}
@@ -1336,9 +1426,9 @@ impl Library {
 	}
 
 	/// What the copies of each of these contents of a space need, of those that a file holds or
-	/// held, deleted or not, or that are new text of a version that one does: the strictest of
-	/// the policies chosen for those files. A sealed copy that another version of the file is
-	/// read from is kept in the store, as no original stands for it.
+	/// held, deleted or not, that are new text of a version that one does, or a pack of its
+	/// versions: the strictest of the policies chosen for those files. A sealed copy that another
+	/// version of the file is read from is kept in the store, as no original stands for it.
 	fn needs_of_contents(
 		&self,
 		space: SpaceId,
@@ -1364,7 +1454,9 @@ impl Library {
 				}
 			}
 			for recorded in stating {
-				if recorded.statement.field != CONTENT {
+				if recorded.statement.field == PACK {
+					is_read_from = true;
+				} else if recorded.statement.field != CONTENT {
 					continue;
 				}
 				let file = state.canonical(recorded.statement.entity)?;

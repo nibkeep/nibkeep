@@ -31,7 +31,9 @@ use nibkeep_log::ChangeId;
 use super::holding::HeldElsewhere;
 use super::secrets::Compartment;
 use super::sync::{Joining, Replica, endpoint_of};
-use super::{Found, INFO, KEYS, Library, found, new_replica_folder_marked, replica_folders};
+use super::{
+	Found, INFO, KEYS, Library, OpenFor, found, new_replica_folder_marked, replica_folders,
+};
 use crate::info::Info;
 use crate::mailboxes::recovering::{RecoveryRelay, RecoverySource};
 use crate::place::same_folder;
@@ -559,7 +561,9 @@ impl Library {
 			.write(&folder.join(KEYS))
 			.map_err(NodeError::from)
 			.and_then(|()| info.write(&folder.join(INFO)))
-			.and_then(|()| Self::open_spaces(&folder, key_file.clone(), compartment, true));
+			.and_then(|()| {
+				Self::open_spaces(&folder, key_file.clone(), compartment, OpenFor::TakingIn)
+			});
 		match made {
 			Ok(mut library) => {
 				// The space takes the first change that the backup's file names as its first.

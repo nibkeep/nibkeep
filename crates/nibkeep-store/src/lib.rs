@@ -12,6 +12,7 @@ mod damage;
 mod encrypted;
 mod error;
 mod file;
+mod gone;
 mod index;
 mod lines;
 mod lock;
@@ -30,10 +31,12 @@ pub use damage::{Damage, found_damaged};
 pub use encrypted::EncryptedDatabase;
 pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
+pub use gone::LogChanges;
 pub use index::{Found, holds_words};
 pub use parts::{drop_part, part_in_use, part_len, parts};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{
-	Before, BlobInventory, ContentReader, Repaired, SealedCheck, StoredLog, Ticks, log_path,
+	Before, BlobInventory, ContentReader, Counts, Loose, Made, Packed, Packs, Repaired,
+	SealedCheck, Spare, StoredLog, Ticks, log_path,
 };

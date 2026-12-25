@@ -20,12 +20,13 @@ use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
 	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER,
-	ORIGIN_OF, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
+	ORIGIN_OF, PACK, PARENT_FOLDER, THUMBNAIL, THUMBNAIL_OF,
 };
 use nibkeep_time::Timestamp;
 
 use super::export::OWN_RECORDS;
 use super::links::Links;
+use super::planner::gone;
 use super::{Library, held_copies_in};
 use crate::NodeError;
 
@@ -698,11 +699,7 @@ impl Library {
 	) -> Result<Vec<(EntityId, bool)>, NodeError> {
 		let open = self.space(from)?;
 		let state = open.stored.log().state();
-		let gone =
-			|entity: EntityId| -> Result<bool, NodeError> {
-				Ok(state.is_deleted(entity)?
-					|| !state.current(entity, &fields::MOVED_INTO)?.is_empty())
-			};
+		let gone = |entity: EntityId| gone(&open.stored, entity);
 		let mut thumbnails = BTreeMap::new();
 		for (content, (holding, _)) in &taken.contents {
 			if !holding.contains(&CONTENT) || open.stored.secret_fields().contains(&CONTENT) {
@@ -888,7 +885,7 @@ impl Library {
 		let open = self.space(from)?;
 		let state = open.stored.log().state();
 		let given = state.canonical(entity)?;
-		if state.fields(given)?.is_empty() || state.is_deleted(given)? {
+		if state.fields(given)?.is_empty() || open.stored.is_gone(given)? {
 			return Err(NodeError::NoEntity(given.to_string()));
 		}
 		if state.types(given)?.contains(&MEMBERSHIP) {
@@ -915,7 +912,7 @@ impl Library {
 			}
 			if each != given
 				&& (state.fields(each)?.is_empty()
-					|| state.is_deleted(each)?
+					|| open.stored.is_gone(each)?
 					|| self.moved_into(from, each)?.is_some())
 			{
 				continue;
@@ -949,7 +946,7 @@ impl Library {
 						&& !held.contains(&other)
 						&& !waiting.contains(&other)
 						&& !state.fields(other)?.is_empty()
-						&& !state.is_deleted(other)?
+						&& !open.stored.is_gone(other)?
 						&& self.moved_into(from, other)?.is_none()
 					{
 						alone = false;
@@ -1031,6 +1028,8 @@ impl Library {
 					fields::MERGED_INTO,
 					fields::MOVED_INTO,
 					fields::PURGE_ASKED,
+					// It covers versions by the changes that made them here.
+					PACK,
 				]
 				.contains(&field)
 				{

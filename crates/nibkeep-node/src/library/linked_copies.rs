@@ -23,8 +23,9 @@ use nibkeep_std::{
 use nibkeep_time::Edtf;
 
 use super::Library;
+use super::planner::gone;
 use super::policies::size_of;
-use super::thumbnails::{blob_of, gone};
+use super::thumbnails::blob_of;
 use crate::NodeError;
 
 /// The offsets from UTC, in minutes, that places use or used since cameras were digital,
@@ -153,7 +154,7 @@ impl Library {
 		let state = open.stored.log().state();
 		let (edit, original) = (state.canonical(edit)?, state.canonical(original)?);
 		for file in [edit, original] {
-			if gone(state, file)? || !state.types(file)?.contains(&FILE) {
+			if gone(&open.stored, file)? || !state.types(file)?.contains(&FILE) {
 				return Ok(false);
 			}
 		}
@@ -236,7 +237,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let file = state.canonical(file)?;
-		if gone(state, file)?
+		if gone(&open.stored, file)?
 			|| !state.types(file)?.contains(&FILE)
 			|| self.kept_by_commits(space)?.holds(file)?
 		{
@@ -287,7 +288,7 @@ impl Library {
 		let mut folders = BTreeSet::new();
 		for origin in open.stored.find(&ORIGIN_OF, &Value::Reference(file))? {
 			let origin = state.canonical(origin)?;
-			if gone(state, origin)? || !state.types(origin)?.contains(&ORIGIN) {
+			if gone(&open.stored, origin)? || !state.types(origin)?.contains(&ORIGIN) {
 				continue;
 			}
 			let reference = |field: &FieldName| -> Result<Option<EntityId>, NodeError> {
@@ -325,7 +326,7 @@ impl Library {
 		let mut files = BTreeSet::new();
 		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
-			if !gone(state, file)? && state.types(file)?.contains(&FILE) {
+			if !gone(&open.stored, file)? && state.types(file)?.contains(&FILE) {
 				files.insert(file);
 			}
 		}

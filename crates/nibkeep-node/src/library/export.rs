@@ -12,7 +12,7 @@ use nibkeep_files::{AtPath, Folders};
 use nibkeep_log::SpaceKeys;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
-use nibkeep_std::CONTENT;
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::StoredLog;
 use nibkeep_time::Timestamp;
 use serde_json::{Map, Value as Json, json};
@@ -285,7 +285,7 @@ fn whereabouts_of<S: Statements>(
 where
 	NodeError: From<S::Error>,
 {
-	let changes = LogChanges::of(open);
+	let changes: LogChanges<'_> = open.stored.changes();
 	let state = super::places::read_once(state);
 	let folders = Folders::read(&state, space, &changes)?;
 	let contents = folders.contents(folders.top())?;
@@ -503,7 +503,8 @@ where
 				{
 					written.as_of = written.as_of.max(Some(at));
 				}
-				if kind == ExportKind::Current && replaced.is_some() {
+				// What packs hold, the export holds as files of their own.
+				if field == PACK || (kind == ExportKind::Current && replaced.is_some()) {
 					continue;
 				}
 				let statement = recorded.statement;
@@ -536,7 +537,9 @@ where
 				fields.insert(field, values);
 			}
 		}
-		if fields.is_empty() || (kind == ExportKind::Current && !is_given(state, entity)?) {
+		if fields.is_empty()
+			|| (kind == ExportKind::Current && !is_given(state, whereabouts, entity)?)
+		{
 			continue;
 		}
 		if version >= 2 {
@@ -721,13 +724,23 @@ fn fields_of(
 	Ok(written)
 }
 
-/// Whether an export of current values holds an entity: one that is not deleted, and not
-/// one of NibKeep's own records.
-fn is_given<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
+/// Whether an export of current values holds an entity: one that is not deleted, as its path
+/// says of a file or a folder, which goes with the folder it is in; and not one of NibKeep's
+/// own records.
+fn is_given<S: Statements>(
+	state: &State<S>,
+	whereabouts: &BTreeMap<EntityId, Whereabouts>,
+	entity: EntityId,
+) -> Result<bool, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	if state.is_deleted(entity)? {
+	let deleted = match whereabouts.get(&entity) {
+		Some(Whereabouts::Deleted) => true,
+		Some(Whereabouts::At(_)) => false,
+		None => state.is_deleted(entity)?,
+	};
+	if deleted {
 		return Ok(false);
 	}
 	let held = state.types(entity)?;

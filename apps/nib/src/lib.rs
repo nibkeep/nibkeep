@@ -1235,6 +1235,18 @@ pub enum SpaceCommand {
 		/// The space or the group, by its name or the start of its ID.
 		space: String,
 	},
+	/// Packs the old versions of a space's files now.
+	///
+	/// Old versions of a file that were stored whole, each nearly the same as the one before,
+	/// go into one pack, with each piece of text once. nibsync does this by itself for a file
+	/// once it saves enough, on a device that keeps every version, as an archive node does.
+	/// This does it at once, for every file whose versions then take at most half as much.
+	/// Every version stays, and opens as before. nibsync removes what a pack replaces within
+	/// some minutes.
+	Pack {
+		/// The space, by its name or the start of its ID.
+		space: String,
+	},
 	/// Renames a space; your personal space keeps its name.
 	Rename {
 		/// The space, by its name or the start of its ID.
@@ -2996,6 +3008,11 @@ pub enum CliError {
 	/// The recovery code typed is none that the library names.
 	#[error("the library names no such recovery code")]
 	UnknownRecoveryCode,
+	/// Packing old versions on a device that does not keep them all.
+	#[error(
+		"this device keeps only some versions of the space's files; run it on an archive node, which keeps them all"
+	)]
+	KeepsSomeVersions,
 	/// Accepting changes that were set aside was not confirmed.
 	#[error("nothing was accepted; add --yes to accept them")]
 	UnconfirmedAccept,
@@ -9569,6 +9586,22 @@ fn type_command<E: Environment>(
 	output::type_definition(definition, (library.languages(), &secret), json, output)
 }
 
+/// Runs `nib space pack`: packs the old versions of a space's files.
+fn pack_command<E: Environment>(
+	library: &mut Library,
+	space: &str,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let space = library.find_space(space)?;
+	let now = environment.now();
+	let tended = library
+		.pack_space(space, (&|| now, &|| false), environment.rng())?
+		.ok_or(CliError::KeepsSomeVersions)?;
+	output::space_packed(&tended, json, output)
+}
+
 /// Runs `nib space`: makes, lists or renames spaces, invites to them, joins them, and lists
 /// their members and gives them roles.
 fn space_command<E: Environment>(
@@ -9602,6 +9635,7 @@ fn space_command<E: Environment>(
 		SpaceCommand::Show { space } => {
 			show_space_command(library, space, json, environment, output)
 		}
+		SpaceCommand::Pack { space } => pack_command(library, space, json, environment, output),
 		SpaceCommand::Rename { space, name } => {
 			let space = library.find_space(space)?;
 			let now = environment.now();

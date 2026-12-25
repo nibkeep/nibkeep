@@ -7,12 +7,14 @@
 use std::fs;
 
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
-use crate::common::{contents_with_length, placed, values};
+use crate::common::{contents_with_length, placed, this_day, values};
+use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Behind, Change, Commit, FolderPoint, MoveHistory, MoveSecrets, PlaceChange, Written,
+	Behind, Change, Commit, Dating, Edit, FolderPoint, Listed, MoveHistory, MoveSecrets,
+	PlaceChange, Written,
 };
-use nibkeep_std::PARENT_FOLDER;
+use nibkeep_std::{FILE, PARENT_FOLDER};
 use nibkeep_testkit::assert_empty;
 
 const DOCS: [(&str, &[u8]); 4] = [
@@ -407,6 +409,188 @@ fn a_folder_deleted_on_one_device_stays_with_what_another_changed_in_it() {
 		assert_eq!(devices.tree_paths(device), ["docs/old/c.md", "notes.md"]);
 		devices.assert_clean(device);
 	}
+}
+
+/// The names of what a library lists.
+fn names(listed: Vec<Listed>) -> Vec<String> {
+	(listed.into_iter())
+		.map(|listed| listed.name.expect("a name"))
+		.collect()
+}
+
+impl Devices {
+	/// Asserts that a device lists these files, finds them by a word of their names, and
+	/// counts them and the copies they need, and no others.
+	fn assert_lists(&mut self, device: usize, files: &[&str]) {
+		let at = self.tick();
+		let library = &self.libraries[device];
+		let personal = library.personal_space();
+		let listed = library.entities(personal, Some(&FILE)).expect("lists");
+		assert_eq!(names(listed), files);
+		let mut found = library.search_first(personal, "md", 10, |_, _| Ok(true));
+		let found = std::mem::take(&mut found.as_mut().expect("finds").listed);
+		let mut found = names(found);
+		found.sort();
+		assert_eq!(found, files);
+		let everything = library.entities(personal, None).expect("lists");
+		let census = library.census(personal).expect("counts");
+		assert_eq!(census.things, everything.len());
+		assert_eq!(census.types[&FILE], files.len());
+		let policies = library.check_policies(personal, at).expect("checks");
+		let counted: usize = policies.policies.iter().map(|count| count.files).sum();
+		assert_eq!(counted, files.len());
+	}
+
+	/// Deletes or restores something of a device's library, as an app does, outside a commit.
+	fn change(&mut self, device: usize, entity: EntityId, edit: Edit) {
+		let at = self.tick();
+		let dating = Dating::today(at, 0).expect("a day");
+		let library = &mut self.libraries[device];
+		let personal = library.personal_space();
+		library
+			.edit_entity(personal, entity, vec![edit], &dating, at, &mut self.rng)
+			.expect("edits");
+	}
+
+	fn is_deleted(&self, device: usize, entity: EntityId) -> bool {
+		let library = &self.libraries[device];
+		let view = library.entity(library.personal_space(), entity, this_day());
+		view.expect("reads").expect("it is known").deleted
+	}
+}
+
+#[test]
+fn what_went_with_a_deleted_folder_is_in_no_list() {
+	let mut devices = Devices::new("gone from lists", 2, &DOCS);
+	devices.assert_lists(LAPTOP, &["a.md", "b.md", "c.md", "notes.md"]);
+	let file = devices.entity(LAPTOP, "docs/old/c.md");
+	devices.remove(LAPTOP, "docs");
+	devices.commit(LAPTOP);
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		devices.assert_lists(device, &["notes.md"]);
+		assert!(devices.is_deleted(device, file));
+		// The folder stands for all that went with it, among what can be restored.
+		let library = &devices.libraries[device];
+		let personal = library.personal_space();
+		assert_eq!(names(library.deleted(personal).expect("lists")), ["docs"]);
+		assert_eq!(library.census(personal).expect("counts").deleted, 1);
+	}
+	// It stays so for a library opened again, and until the folder is back.
+	devices.reopen(LAPTOP);
+	devices.assert_lists(LAPTOP, &["notes.md"]);
+	let library = &devices.libraries[LAPTOP];
+	let docs = library.deleted(library.personal_space()).expect("lists")[0].id;
+	devices.change(LAPTOP, docs, Edit::Restore);
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		devices.assert_lists(device, &["a.md", "b.md", "c.md", "notes.md"]);
+		assert!(!devices.is_deleted(device, file));
+		assert_eq!(devices.tree_paths(device).len(), DOCS.len());
+	}
+}
+
+#[test]
+fn a_file_changed_apart_from_its_deletion_is_listed_until_it_is_deleted_again() {
+	let files = [&DOCS[..], &[("kept.md", b"kept\n")]].concat();
+	let mut devices = Devices::new("listed, changed apart", 2, &files);
+	let (notes, a) = (
+		devices.entity(LAPTOP, "notes.md"),
+		devices.entity(LAPTOP, "docs/a.md"),
+	);
+	devices.remove(LAPTOP, "docs");
+	devices.delete(LAPTOP, "notes.md");
+	devices.commit(LAPTOP);
+	devices.write(DESK, "docs/a.md", b"a, edited\n");
+	devices.edit(DESK, "notes.md", b"notes, edited\n");
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		devices.assert_lists(device, &["a.md", "kept.md", "notes.md"]);
+		assert!(!devices.is_deleted(device, notes));
+		assert!(!devices.is_deleted(device, a));
+	}
+	devices.change(LAPTOP, notes, Edit::Delete);
+	devices.change(DESK, a, Edit::Delete);
+	devices.sync_all();
+	for device in [LAPTOP, DESK] {
+		devices.assert_lists(device, &["kept.md"]);
+		devices.update(device);
+		assert_eq!(devices.tree_paths(device), ["kept.md"]);
+		assert_eq!(devices.files(device), ["kept.md"]);
+		devices.assert_clean(device);
+	}
+}
+
+#[test]
+fn what_went_with_a_folder_is_restored_by_itself() {
+	let mut devices = Devices::new("restored by itself", 2, &DOCS);
+	let (a, b) = (
+		devices.entity(LAPTOP, "docs/a.md"),
+		devices.entity(LAPTOP, "docs/b.md"),
+	);
+	let c = devices.entity(LAPTOP, "docs/old/c.md");
+	let library = &devices.libraries[LAPTOP];
+	let held = values(library, c, &PARENT_FOLDER);
+	let old = held[0].as_reference().expect("a folder");
+	// One is deleted by itself before the folder is.
+	devices.delete(LAPTOP, "docs/b.md");
+	devices.commit(LAPTOP);
+	devices.remove(LAPTOP, "docs");
+	devices.commit(LAPTOP);
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(devices.files(DESK), ["notes.md"]);
+	// The folders on its way are back with it, and nothing else that was in them.
+	for (entity, paths) in [
+		(b, &["docs/b.md", "notes.md"][..]),
+		(old, &["docs/b.md", "docs/old/c.md", "notes.md"]),
+		(a, &["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"]),
+	] {
+		devices.change(LAPTOP, entity, Edit::Restore);
+		devices.sync_all();
+		for device in [LAPTOP, DESK] {
+			assert!(!devices.is_deleted(device, entity));
+			devices.update(device);
+			assert_eq!(devices.tree_paths(device), paths);
+			for path in paths {
+				assert!(devices.is_file(device, path), "{path}");
+			}
+			devices.assert_clean(device);
+		}
+	}
+	devices.assert_lists(DESK, &["a.md", "b.md", "c.md", "notes.md"]);
+}
+
+#[test]
+fn a_file_added_again_after_its_folder_went_is_a_new_one() {
+	let mut rng = nibkeep_testkit::TestRng::new("added again");
+	let (_, mut library) = crate::common::library("added again", &mut rng);
+	let personal = library.personal_space();
+	let files = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "added again, files");
+	let path = files.join("ticket.txt");
+	fs::write(&path, b"seat 12\n").expect("writes");
+	let now = crate::common::now();
+	let added = library.add_file(personal, &path, now, &mut rng);
+	let ticket = added.expect("adds").file;
+	let (trips, _) = library
+		.folder_named(personal, ("Trips", None), None, now, &mut rng)
+		.expect("makes a folder");
+	let dating = Dating::today(now, 0).expect("a day");
+	let home = Edit::Set(PARENT_FOLDER, vec![Value::Reference(trips)]);
+	for (entity, edit) in [(ticket, home), (trips, Edit::Delete)] {
+		library
+			.edit_entity(personal, entity, vec![edit], &dating, now, &mut rng)
+			.expect("edits");
+	}
+	let again = library.add_file(personal, &path, now + 1_000, &mut rng);
+	let again = again.expect("adds");
+	assert!(!again.known);
+	assert_ne!(again.file, ticket);
+	let (made, new) = library
+		.folder_named(personal, ("Trips", None), None, now, &mut rng)
+		.expect("makes another");
+	assert!(new);
+	assert_ne!(made, trips);
 }
 
 #[test]

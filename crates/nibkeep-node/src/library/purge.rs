@@ -13,7 +13,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Value, fields};
-use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PATH};
+use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PACK, PATH};
 
 use super::Library;
 use crate::NodeError;
@@ -283,6 +283,14 @@ impl Library {
 				contents.insert(picture);
 			}
 		}
+		if !of_secrets {
+			for (statement, pack) in packs_going(&open.stored, statements)? {
+				if seen.insert(statement) {
+					statements.push(statement);
+				}
+				contents.extend(pack);
+			}
+		}
 		Ok(ContentsPurged {
 			contents,
 			holders,
@@ -402,6 +410,22 @@ impl Library {
 			.settle_checkouts_in(space, &known, wall_millis, rng)
 			.unwrap_or_default())
 	}
+}
+
+/// The packs that go with a purge of these statements, as each holds a version that one of them
+/// states: their statements, with a pack's content unless something else states it too, which
+/// stays.
+pub(super) fn packs_going(
+	stored: &nibkeep_store::StoredLog,
+	statements: &[StatementId],
+) -> Result<Vec<(StatementId, Option<Hash>)>, NodeError> {
+	let storage = stored.log().state().storage();
+	let mut going = Vec::new();
+	for (statement, pack) in stored.packs_covering(statements)? {
+		let is_else = (storage.holding(&pack)?.iter()).any(|other| other.statement.field != PACK);
+		going.push((statement, (!is_else).then_some(pack)));
+	}
+	Ok(going)
 }
 
 /// A place where a file was found: its device, and its path there.

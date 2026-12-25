@@ -18,7 +18,7 @@ use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
-use nibkeep_store::{EncryptedDatabase, RepairedBlobs};
+use nibkeep_store::{Counts, EncryptedDatabase, RepairedBlobs};
 use nibkeep_sync::{Reason, SyncError};
 use rusqlite::{OptionalExtension, params};
 
@@ -26,6 +26,7 @@ use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
+use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
 use crate::locks::take_alone;
 use crate::mailboxes::{MailboxNotices, MailboxSyncedWith, sync_mailboxes_in};
@@ -313,6 +314,13 @@ CREATE TABLE IF NOT EXISTS marks (
 	away INTEGER,
 	PRIMARY KEY (space, disk)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS packing (
+	file BLOB PRIMARY KEY,
+	since INTEGER,
+	versions INTEGER,
+	packs INTEGER,
+	until INTEGER
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS backups (
 	backup BLOB PRIMARY KEY,
 	folder TEXT NOT NULL,
@@ -353,6 +361,24 @@ type MarkRow = (Option<i64>, Option<i64>);
 pub(crate) struct MarkedSince {
 	pub(crate) archive: Option<u64>,
 	pub(crate) away: Option<u64>,
+}
+
+/// What a replica found of a file's old versions when no pack of them was due, so that it reads
+/// them again only once one can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackingLook {
+	/// How many versions and packs the file had.
+	pub(crate) counts: Counts,
+	/// How many versions it has at least once a pack can be due, if its packs stay as they are.
+	pub(crate) until: usize,
+}
+
+impl PackingLook {
+	/// Whether no pack can be due of the file as it is now: not told if it has fewer versions
+	/// or other packs, as after a purge, which may leave versions out of every pack.
+	pub(crate) fn stands(&self, now: Counts) -> bool {
+		now.packs == self.counts.packs && (self.counts.versions..self.until).contains(&now.versions)
+	}
 }
 
 /// How long a replica holds a sealed blob that it proved to another, so that it does not
@@ -881,6 +907,80 @@ impl Records {
 		}
 		transaction.commit().map_err(database)?;
 		Ok(since)
+	}
+
+	/// What was found of the old versions of files, by the file, where no pack of them was due.
+	pub(crate) fn packing_looks(&self) -> Result<BTreeMap<EntityId, PackingLook>, NodeError> {
+		let connection = self.database.connection();
+		let mut select = connection
+			.prepare_cached(
+				"SELECT file, versions, packs, until FROM packing WHERE until IS NOT NULL",
+			)
+			.map_err(database)?;
+		let rows = select
+			.query_map([], |row| {
+				Ok((
+					row.get::<_, [u8; 16]>(0)?,
+					[row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?],
+				))
+			})
+			.map_err(database)?;
+		let mut looks = BTreeMap::new();
+		for row in rows {
+			let (file, counts) = row.map_err(database)?;
+			let [versions, packs, until] = counts.map(|count| usize::try_from(count).unwrap_or(0));
+			let look = PackingLook {
+				counts: Counts { versions, packs },
+				until,
+			};
+			looks.insert(EntityId::from_bytes(file), look);
+		}
+		Ok(looks)
+	}
+
+	/// Notes what was found of a file's old versions, where no pack of them is due.
+	pub(crate) fn note_packing_look(
+		&self,
+		file: EntityId,
+		look: PackingLook,
+	) -> Result<(), NodeError> {
+		let [versions, packs, until] = [look.counts.versions, look.counts.packs, look.until]
+			.map(|count| i64::try_from(count).unwrap_or(i64::MAX));
+		(self.database.connection())
+			.prepare_cached(
+				"INSERT OR REPLACE INTO packing (file, versions, packs, until)
+					VALUES (?1, ?2, ?3, ?4)",
+			)
+			.and_then(|mut insert| {
+				insert.execute(rusqlite::params![file.as_bytes(), versions, packs, until])
+			})
+			.map_err(database)?;
+		Ok(())
+	}
+
+	/// Forgets what is known of packing a file, as a pack of it was made.
+	pub(crate) fn forget_packing(&self, file: EntityId) -> Result<(), NodeError> {
+		(self.database.connection())
+			.execute("DELETE FROM packing WHERE file = ?1", [file.as_bytes()])
+			.map_err(database)?;
+		Ok(())
+	}
+
+	/// Since when a pack of a file is due, which it is at `at`.
+	pub(crate) fn pack_due_since(&self, file: EntityId, at: u64) -> Result<u64, NodeError> {
+		let since: i64 = (self.database.connection())
+			.prepare_cached(
+				"INSERT INTO packing (file, since) VALUES (?1, ?2)
+					ON CONFLICT (file) DO UPDATE SET since = ifnull(since, excluded.since)
+					RETURNING since",
+			)
+			.and_then(|mut insert| {
+				insert.query_row(rusqlite::params![file.as_bytes(), millis(at)], |row| {
+					row.get(0)
+				})
+			})
+			.map_err(database)?;
+		Ok(u64::try_from(since).unwrap_or(0))
 	}
 
 	/// The sealed blobs that this replica holds for others at `at`, as it proved them.
@@ -1531,6 +1631,9 @@ pub enum Held {
 	Removed(Result<RemovalPass, NodeError>),
 	/// It updated one of the person's backups that it found, or tried to.
 	BackedUp(BackedUp),
+	/// It made packs of files' old versions, or let go of what packs make spare, or why it could
+	/// not ([`Library::tend_packs`]).
+	Packed(Result<PacksTended, NodeError>),
 	/// It repaired a space's log file or state file that a check or a read found damaged,
 	/// or tried to ([`Library::repair_space`]): one that another program has open waits
 	/// until none does, which is told once.
@@ -1572,6 +1675,14 @@ const BACKUP_AGAIN: u64 = 3_600_000;
 /// How long after its last update here the holder updates a backup that stays found, if no
 /// new change came, so that its checks go on: a day.
 const BACKUP_IDLE: u64 = 86_400_000;
+
+/// The most bytes of old versions that the holder packs for one file while the computer runs on
+/// its battery: 64 MiB, a few seconds of work.
+const PACK_ON_BATTERY: u64 = 64 << 20;
+
+/// How many times as long as it waits for changes to end the holder tends packs all the same,
+/// once they came: with a check's wait of 5 minutes, an hour.
+const PACKS_WAIT_TIMES: u32 = 12;
 
 /// Where the holder of the sync role found one of the person's backups on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1617,6 +1728,8 @@ enum Finished {
 	Removed(Result<RemovalPass, NodeError>, usize),
 	/// A look for the person's backups, with the updates it ran, or why it could not run.
 	BackedUp(Result<BackupLook, NodeError>),
+	/// A run of the work on packs.
+	Packed(Result<PacksTended, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -1646,7 +1759,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(), NodeError> {
-	held(closed, role, holding, None, rng, told).map(|_| ())
+	held(&closed.leaving_repairs(), role, holding, None, rng, told).map(|_| ())
 }
 
 /// Holds the sync role as [`hold`] does, but for a while, as `until` says, as a phone's app
@@ -1671,10 +1784,18 @@ pub fn hold_until<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<HeldUntil, NodeError> {
-	held(closed, role, holding, Some(until), rng, told)
+	held(
+		&closed.leaving_repairs(),
+		role,
+		holding,
+		Some(until),
+		rng,
+		told,
+	)
 }
 
-/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`.
+/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`. `closed` leaves
+/// repairs to it ([`Closed::leaving_repairs`]).
 fn held<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	role: Role,
@@ -1757,9 +1878,9 @@ fn held<R: CryptoRng + Send + 'static>(
 }
 
 /// Starts what the holder starts, between the syncs that others start: repairs, a look for
-/// backups, a share of checks, the endpoint, a sync with a replica due one, and a pass of
-/// removals, each but repairs on a thread of the scope, which tells `finished` once it ends.
-/// Whether it starts new work, and whether the network is lent. Without `upkeep`, as a
+/// backups, work on packs, a share of checks, the endpoint, a sync with a replica due one, and
+/// a pass of removals, each but repairs on a thread of the scope, which tells `finished` once
+/// it ends. Whether it starts new work, and whether the network is lent. Without `upkeep`, as a
 /// holder for a while, it only syncs.
 fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 	state: &mut State,
@@ -1776,23 +1897,9 @@ fn start_work<'scope, 'env, R: CryptoRng + Send + 'static>(
 	(stopping, upkeep): (bool, bool),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(bool, bool), NodeError> {
-	let starting = !stopping && (!upkeep || !state.repairing(holding, told)?);
-	// A look for the person's backups, which updates those found.
-	if upkeep && let Some(present) = state.backups_due(!starting) {
-		let finished = finished.clone();
-		scope.spawn(move || {
-			let look = run_backups(closed, holding, ending, &present, rng);
-			let _ = finished.send(Finished::BackedUp(look));
-		});
-	}
-	// A share of the replica's copies to check, when one is due.
-	if upkeep && starting && !state.checking && Instant::now() >= state.check_at {
-		state.checking = true;
-		let finished = finished.clone();
-		scope.spawn(move || {
-			let checked = run_checks(closed, holding, ending, rng);
-			let _ = finished.send(Finished::Checked(checked));
-		});
+	let starting = !stopping && (!upkeep || !state.repairing(holding, told));
+	if upkeep {
+		state.keep_up(scope, (closed, holding, ending, rng), starting, finished);
 	}
 	let lend = state.tend_network(closed, holding, stopping, told)?;
 	state.look(holding)?;
@@ -2068,6 +2175,39 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
+/// Tends the packs of the replica's files, on a library of its own ([`Library::tend_packs`]),
+/// until the holder stops: a phone makes none, and a computer on its battery no large ones.
+fn run_packs<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	holding: &Holding<'_>,
+	ending: &AtomicBool,
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<PacksTended, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let records = library.sync_records(rng())?;
+		let making = if crate::place::whereabouts(&records.directory).phone {
+			None
+		} else if crate::power::on_battery() {
+			Some(PACK_ON_BATTERY)
+		} else {
+			Some(u64::MAX)
+		};
+		library.tend_packs(&records, making, (holding.now, &stop), &mut rng())
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
+/// What the holder's threads work with: the library, how the role is held, whether the holder
+/// ends, and what makes their random numbers.
+type Working<'a, R> = (
+	&'a Closed,
+	&'a Holding<'a>,
+	&'a AtomicBool,
+	&'a (dyn Fn() -> R + Sync),
+);
+
 /// The holder of the sync role as it runs.
 struct State {
 	/// A library of the replica's own, which tells when changes come into it.
@@ -2095,6 +2235,8 @@ struct State {
 	remove_at: Instant,
 	/// Whether a look for the person's backups runs, on a thread of its own.
 	backing_up: bool,
+	/// When packs are to be tended.
+	packs: PacksDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -2135,6 +2277,63 @@ struct RelayWatch {
 	away_since: Option<Instant>,
 	/// What the holder told last: that it reached it, or that it did not.
 	told: Option<bool>,
+}
+
+/// When the holder tends packs: once what came is quiet.
+struct PacksDue {
+	/// Whether they are tended now, on a thread of its own.
+	running: bool,
+	/// Since when what came waits for that, if anything did, and when it came last.
+	since: Option<Instant>,
+	last: Instant,
+	/// When to tend them though nothing comes, as the last run left something for later.
+	again: Option<Instant>,
+}
+
+impl PacksDue {
+	/// As the holder begins, which looks once for what came before.
+	fn new() -> Self {
+		let now = Instant::now();
+		Self {
+			running: false,
+			since: Some(now),
+			last: now,
+			again: None,
+		}
+	}
+
+	/// Notes that something came that packs may be made of, or that one may be.
+	fn came(&mut self) {
+		self.last = Instant::now();
+		self.since.get_or_insert(self.last);
+	}
+
+	/// Whether they are to be tended now: once nothing came for `wait`, or for some times that
+	/// long after the first of what did. If they are, it begins.
+	fn begins(&mut self, wait: Duration) -> bool {
+		if self.running {
+			return false;
+		}
+		let now = Instant::now();
+		let due = self.again.is_some_and(|at| now >= at)
+			|| self.since.is_some_and(|since| {
+				now >= self.last + wait || now >= since + wait * PACKS_WAIT_TIMES
+			});
+		if due {
+			self.running = true;
+			self.since = None;
+			self.again = None;
+		}
+		due
+	}
+
+	/// Notes that a run ended. One that failed, as another program had the library, is tried
+	/// again after `wait`.
+	fn ended(&mut self, tended: &Result<PacksTended, NodeError>, wait: Duration) {
+		self.running = false;
+		let again = (tended.as_ref()).map_or(Some(wait), |tended| tended.again);
+		self.again = again.map(|again| Instant::now() + again);
+	}
 }
 
 impl Holding<'_> {
@@ -2179,6 +2378,7 @@ impl Holding<'_> {
 			check_at: Instant::now() + holding.check.wait,
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
+			packs: PacksDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -2196,9 +2396,45 @@ impl Holding<'_> {
 }
 
 impl State {
-	/// Whether no sync, check or look for backups runs.
+	/// Whether no sync, check, look for backups or work on packs runs.
 	const fn idle(&self) -> bool {
-		self.running == 0 && !self.checking && !self.backing_up
+		self.running == 0 && !self.checking && !self.backing_up && !self.packs.running
+	}
+
+	/// Starts what the holder does besides syncing and is due, each on a thread of its own,
+	/// which says through `finished` what it did: nothing unless it is `starting` things.
+	fn keep_up<'scope, R: CryptoRng + Send + 'static>(
+		&mut self,
+		scope: &'scope std::thread::Scope<'scope, '_>,
+		(closed, holding, ending, rng): Working<'scope, R>,
+		starting: bool,
+		finished: &mpsc::Sender<Finished>,
+	) {
+		// A look for the person's backups, which updates those found.
+		if let Some(present) = self.backups_due(!starting) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let look = run_backups(closed, holding, ending, &present, rng);
+				let _ = finished.send(Finished::BackedUp(look));
+			});
+		}
+		// Packs to read back and to make, once what came is quiet.
+		if starting && self.packs.begins(holding.check.wait) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let tended = run_packs(closed, holding, ending, rng);
+				let _ = finished.send(Finished::Packed(tended));
+			});
+		}
+		// A share of the replica's copies to check, when one is due.
+		if starting && !self.checking && Instant::now() >= self.check_at {
+			self.checking = true;
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let checked = run_checks(closed, holding, ending, rng);
+				let _ = finished.send(Finished::Checked(checked));
+			});
+		}
 	}
 
 	/// Why the holder lets go of the role now, if it does: once stopped, or for a holder for
@@ -2254,36 +2490,23 @@ impl State {
 	/// Whether a repair is due: a check or a read, in this program or another, found a space or
 	/// the database of small blobs damaged, and the last try to repair it, if any, waited out its
 	/// time. One that is due runs once the holder is idle, and nothing new starts meanwhile.
-	fn repairing(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<bool, NodeError> {
+	fn repairing(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) -> bool {
 		let due = Instant::now() >= self.repair_at
 			&& (self.watch.small_blobs_damaged() || !self.watch.damage_found().is_empty());
 		if due && self.idle() {
-			self.repair(holding, told)?;
+			self.repair(holding, told);
 		}
-		Ok(due)
+		due
 	}
 
-	/// Repairs the spaces found damaged, and the database of small blobs, tells what each repair
-	/// did, and asks for a sync with every replica found after any that succeeded, which brings
-	/// back what it lost. What another program has open, or a repair that failed, is tried again
-	/// after a wait.
-	fn repair(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<(), NodeError> {
+	/// Repairs the spaces found damaged, and the database of small blobs, and tells what each
+	/// repair did. A repair asks for a sync with every replica found, which brings back what it
+	/// lost, as another program's does. What another program has open, or a repair that failed,
+	/// is tried again after a wait.
+	fn repair(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) {
 		let blobs = (self.watch.small_blobs_damaged()).then(|| self.watch.repair_small_blobs());
 		let repairs = self.watch.repair_found();
 		self.repair_at = Instant::now() + holding.check.wait;
-		if repairs.iter().any(|(_, repaired)| repaired.is_ok())
-			|| blobs.as_ref().is_some_and(Result::is_ok)
-		{
-			self.records.ask(None, (holding.now)())?;
-		}
 		// A repair that waits for another program is told once, not at each try.
 		let mut is_new = |of: Option<SpaceId>, waits: bool| {
 			if waits {
@@ -2303,7 +2526,6 @@ impl State {
 				told(Held::Repaired { space, repaired });
 			}
 		}
-		Ok(())
 	}
 
 	/// Whether a look for the person's backups is due, not while the holder stops: if it
@@ -2375,6 +2597,7 @@ impl State {
 			self.took_in()?;
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
+			self.packs.came();
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -2535,8 +2758,6 @@ impl State {
 		}
 	}
 
-	/// Notes a sync that ended: records it, tells the program, and answers the asks it
-	/// answers.
 	/// Takes in the end of a pass of removals: records the syncs that it ran, and when the
 	/// next is due.
 	fn pass_ended(
@@ -2548,7 +2769,7 @@ impl State {
 		let now = (holding.now)();
 		self.connecting = false;
 		// A pass that had room for no more is followed by another soon.
-		let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies > 0);
+		let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies + pass.removed.packed > 0);
 		self.remove_at = Instant::now()
 			+ if soon {
 				REMOVE_SOON
@@ -2574,6 +2795,24 @@ impl State {
 		Ok(())
 	}
 
+	/// Notes a look for the person's backups that ended, and tells of those it updated.
+	fn looked_for_backups(
+		&mut self,
+		look: Result<BackupLook, NodeError>,
+		told: &mut dyn FnMut(Held),
+	) {
+		self.backing_up = false;
+		self.backups_at = Instant::now() + BACKUPS_LOOK;
+		if let Ok(look) = look {
+			self.backups_present = look.present;
+			for update in look.updates {
+				told(Held::BackedUp(update));
+			}
+		}
+	}
+
+	/// Notes a sync that ended: records it, tells the program, and answers the asks it
+	/// answers.
 	fn ended(
 		&mut self,
 		ended: Finished,
@@ -2581,14 +2820,12 @@ impl State {
 		told: &mut dyn FnMut(Held),
 	) -> Result<(), NodeError> {
 		if let Finished::BackedUp(look) = ended {
-			self.backing_up = false;
-			self.backups_at = Instant::now() + BACKUPS_LOOK;
-			if let Ok(look) = look {
-				self.backups_present = look.present;
-				for update in look.updates {
-					told(Held::BackedUp(update));
-				}
-			}
+			self.looked_for_backups(look, told);
+			return Ok(());
+		}
+		if let Finished::Packed(tended) = ended {
+			self.packs.ended(&tended, holding.check.wait);
+			told(Held::Packed(tended));
 			return Ok(());
 		}
 		if let Finished::Checked(checked) = ended {
@@ -2611,6 +2848,8 @@ impl State {
 		}
 		self.no_longer_waits(&ended);
 		self.last = Instant::now();
+		// Blobs came too, maybe, which tell nothing to the watch.
+		self.packs.came();
 		// What the sync brought counts as having come before its end, and what another
 		// program changed meanwhile, such as the relay that the replica states, is followed.
 		if self.watch.catch_up()? {
@@ -2622,6 +2861,7 @@ impl State {
 			Finished::Answered(None, ..)
 			| Finished::Checked(_)
 			| Finished::Removed(..)
+			| Finished::Packed(_)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept, _) => {
 				self.tried.insert(answered.endpoint);

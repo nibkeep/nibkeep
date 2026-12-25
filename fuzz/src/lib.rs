@@ -252,6 +252,41 @@ pub fn crypto(data: &[u8]) {
 	}
 }
 
+/// A pack of old versions: what it gives for a content is as long as it says, and has the
+/// content's hash or is an error. It gives each content as a recipe of its own pieces does.
+pub fn pack(data: &[u8]) {
+	use nibkeep_versions::{Pack, Piece, Recipe};
+
+	let Ok(Some(pack)) = Pack::read(Cursor::new(data)) else {
+		return;
+	};
+	let mut comparing = pack.comparing(Cursor::new(data));
+	for (content, length) in pack.contents() {
+		let Ok(Some(reader)) = pack.reader(content, Cursor::new(data)) else {
+			continue;
+		};
+		assert_eq!(reader.len(), length);
+		// One that repeats its text may be far longer than the pack.
+		if length > 1 << 20 {
+			continue;
+		}
+		let mut bytes = Vec::new();
+		if { reader }.read_to_end(&mut bytes).is_ok() {
+			assert_eq!(bytes.len() as u64, length);
+			assert!(Hash::of(&bytes) == *content, "it was checked");
+		}
+		let itself = (length > 0).then_some(Piece::Taken {
+			content: 0,
+			start: 0,
+			length,
+		});
+		let named = itself.is_some().then_some(*content);
+		let recipe = Recipe::new(named.as_slice(), itself).expect("a recipe");
+		let same = comparing.gives(content, &recipe).expect("reads");
+		assert_eq!(same, Some(true), "it is the same as itself");
+	}
+}
+
 /// Texts that other devices wrote, merged three ways: the base, ours and theirs, split at
 /// the bytes 0xFF, which UTF-8 never holds. A merge treats both sides alike, gives the
 /// other side where one side is unchanged, takes a change made alike once, and writes its

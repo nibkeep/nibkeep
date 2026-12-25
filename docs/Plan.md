@@ -110,6 +110,7 @@ flowchart TB
     std --> model
     files["nibkeep-files"] --> std
     store --> log
+    store --> files
     log --> governance
     store --> vfs
     store --> versions["nibkeep-versions"]

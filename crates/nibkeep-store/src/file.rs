@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
+use nibkeep_files::Start;
 use nibkeep_log::{
 	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload,
 	SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -44,8 +45,8 @@ pub(crate) const VERSION_1: i64 = 1;
 /// The replicas' accounts of what they hold are indexed by the hash of each page, by which a
 /// sync asks for it.
 ///
-/// The packs, and the purges that wait for another source of what they leave, are written by
-/// nothing yet.
+/// A row of `packs` is what the replica found of a pack ([`PackRow`]). The purges that wait for
+/// another source of what they leave are written by nothing yet.
 const TABLES: &str = "
 	CREATE TABLE changes (
 		n INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,9 +112,15 @@ const TABLES: &str = "
 		sealed BLOB NOT NULL
 	);
 	CREATE TABLE packs (
-		n INTEGER PRIMARY KEY,
-		missing BLOB
-	);
+		statement BLOB PRIMARY KEY NOT NULL,
+		sealed BLOB,
+		held INTEGER NOT NULL,
+		whole INTEGER NOT NULL,
+		settled INTEGER,
+		versions BLOB NOT NULL,
+		rest BLOB NOT NULL,
+		changes BLOB NOT NULL
+	) WITHOUT ROWID;
 	CREATE TABLE later (
 		s INTEGER PRIMARY KEY AUTOINCREMENT,
 		n INTEGER NOT NULL
@@ -317,6 +324,40 @@ pub(crate) struct Writes {
 	/// How long this device waits before purging, from each time on, in milliseconds,
 	/// replacing what was stored: kept in the personal space's log file.
 	pub(crate) waits: Option<Vec<(u64, u64)>>,
+	/// What the replica found of packs, replacing what was stored.
+	pub(crate) packs: Vec<PackRow>,
+	/// The statements of packs of which it is to know nothing any more.
+	pub(crate) unknown_packs: Vec<StatementId>,
+	/// The changes whose recipes go, as a pack gives what they give.
+	pub(crate) spare_recipes: Vec<ChangeId>,
+	/// The packs of files that nothing is spare of any more, with how many versions each has.
+	pub(crate) settled_packs: Vec<(StatementId, u64)>,
+}
+
+/// What the replica found of a pack of a file's versions, by the statement that refers to it
+/// (`docs/spec/files.md`, section 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackRow {
+	/// The statement.
+	pub(crate) statement: StatementId,
+	/// The sealed copy of the pack that was read back; none for a pack that the replica does
+	/// not keep.
+	pub(crate) sealed: Option<Hash>,
+	/// Whether the replica held the copy when it looked last.
+	pub(crate) held: bool,
+	/// Whether the replica knew what each change says that the pack names. If not, the pack may
+	/// cover more versions by now.
+	pub(crate) whole: bool,
+	/// How many versions the file had when its packs made nothing spare any more, if the replica
+	/// looked since it read this one back.
+	pub(crate) settled: Option<u64>,
+	/// The versions that came back, in ascending order.
+	pub(crate) versions: BTreeSet<StatementId>,
+	/// The other versions that the pack covers.
+	pub(crate) rest: BTreeSet<StatementId>,
+	/// The numbers of the changes whose recipes the replica needs no more, as each version that
+	/// they state came back, or is in the pack that the replica does not keep.
+	pub(crate) changes: BTreeSet<i64>,
 }
 
 /// A part of what a purge destroyed, which a replica that waits keeps apart in its log file
@@ -419,6 +460,10 @@ impl Writes {
 			&& self.kept.is_empty()
 			&& self.unkept.is_empty()
 			&& self.waits.is_none()
+			&& self.packs.is_empty()
+			&& self.unknown_packs.is_empty()
+			&& self.spare_recipes.is_empty()
+			&& self.settled_packs.is_empty()
 	}
 }
 
@@ -474,6 +519,11 @@ impl LogFile {
 	/// replaced statements.
 	pub(crate) fn learn(&self, keys: &SpaceKeys) {
 		self.rows.learn(keys);
+	}
+
+	/// The keys that [`LogFile::learn`] took, without any key of secrets.
+	pub(crate) fn known_keys(&self) -> Option<SpaceKeys> {
+		self.rows.known_keys()
 	}
 
 	/// Forgets what was kept of the changes that were read, which another program may have
@@ -1329,6 +1379,7 @@ impl LogFile {
 			)?;
 		}
 		self.forget_kept(&writes.unkept)?;
+		self.save_packs(writes)?;
 		if let Some(waits) = &writes.waits {
 			self.write("DELETE FROM waits", [])?;
 			for (since, wait) in waits {
@@ -1342,6 +1393,156 @@ impl LogFile {
 			}
 		}
 		Ok(())
+	}
+
+	/// Saves what the replica found of packs, and deletes the recipes that nothing needs.
+	fn save_packs(&self, writes: &Writes) -> Result<(), StoreError> {
+		for statement in &writes.unknown_packs {
+			self.write(
+				"DELETE FROM packs WHERE statement = ?1",
+				[statement.as_bytes().as_slice()],
+			)?;
+		}
+		for row in &writes.packs {
+			self.write(
+				"INSERT OR REPLACE INTO packs
+					(statement, sealed, held, whole, settled, versions, rest, changes)
+					VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+				params![
+					row.statement.as_bytes().as_slice(),
+					row.sealed.map(|sealed| sealed.to_multihash()),
+					row.held,
+					row.whole,
+					row.settled
+						.map(|versions| i64::try_from(versions).unwrap_or(i64::MAX)),
+					joined(&row.versions),
+					joined(&row.rest),
+					cbor::encode(&Cbor::Array(
+						(row.changes.iter())
+							.map(|n| n.unsigned_abs().to_cbor())
+							.collect()
+					)),
+				],
+			)?;
+		}
+		for (statement, versions) in &writes.settled_packs {
+			self.write(
+				"UPDATE packs SET settled = ?2 WHERE statement = ?1 AND held = 1",
+				params![
+					statement.as_bytes().as_slice(),
+					i64::try_from(*versions).unwrap_or(i64::MAX)
+				],
+			)?;
+		}
+		for &change in &writes.spare_recipes {
+			let Some(n) = self.number_of(change)? else {
+				continue;
+			};
+			if self.recipe_len(n)?.is_none() {
+				continue;
+			}
+			self.rows.forget();
+			self.write(
+				"UPDATE changes SET recipe_hash = ?2 WHERE n = ?1",
+				params![n, self.recipe_name_of(n)?],
+			)?;
+			self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
+			self.note_later(n)?;
+		}
+		Ok(())
+	}
+
+	/// What the replica found of the pack that a statement refers to.
+	pub(crate) fn pack_row(&self, statement: StatementId) -> Result<Option<PackRow>, StoreError> {
+		let found = self.pack_rows_where("WHERE statement = ?1", [statement.as_bytes().as_slice()]);
+		Ok(found?.pop())
+	}
+
+	/// What the replica found of the packs, in the order of the statements that refer to them.
+	pub(crate) fn pack_rows(&self) -> Result<Vec<PackRow>, StoreError> {
+		self.pack_rows_where("", [])
+	}
+
+	fn pack_rows_where(
+		&self,
+		which: &str,
+		parameters: impl rusqlite::Params,
+	) -> Result<Vec<PackRow>, StoreError> {
+		let connection = self.connection();
+		let mut query = connection
+			.prepare_cached(&format!(
+				"SELECT statement, sealed, held, whole, versions, rest, changes, settled FROM packs {which}
+					ORDER BY statement"
+			))
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map(parameters, |row| {
+				Ok((
+					row.get::<_, Vec<u8>>(0)?,
+					row.get::<_, Option<Vec<u8>>>(1)?,
+					row.get::<_, bool>(2)?,
+					row.get::<_, bool>(3)?,
+					row.get::<_, Vec<u8>>(4)?,
+					row.get::<_, Vec<u8>>(5)?,
+					row.get::<_, Vec<u8>>(6)?,
+					row.get::<_, Option<i64>>(7)?,
+				))
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut packs = Vec::new();
+		for row in rows {
+			let (statement, sealed, held, whole, versions, rest, changes, settled) =
+				row.map_err(|error| self.failed(error))?;
+			let changes: Vec<u64> = cbor::from_slice(&changes)
+				.map_err(|_| self.damaged("the changes of a pack do not read"))?;
+			packs.push(PackRow {
+				statement: self.noted(statement_id(&statement))?,
+				sealed: (sealed.map(|sealed| self.noted(hash(&sealed)))).transpose()?,
+				held,
+				whole,
+				settled: settled.map(i64::unsigned_abs),
+				versions: self.noted(parted(&versions))?,
+				rest: self.noted(parted(&rest))?,
+				changes: (changes.into_iter())
+					.filter_map(|n| i64::try_from(n).ok())
+					.collect(),
+			});
+		}
+		Ok(packs)
+	}
+
+	/// Has every file with a pack looked at again for what is spare of it: what a purge took away
+	/// may have been the last that needed a content which a pack gives too.
+	fn unsettle_packs(&self) -> Result<(), StoreError> {
+		self.write(
+			"UPDATE packs SET settled = NULL WHERE settled IS NOT NULL",
+			[],
+		)?;
+		Ok(())
+	}
+
+	/// The packs that the replica holds and read back, by the statements that refer to them, each
+	/// with how many versions its file had when nothing was spare any more, if that is known: as
+	/// [`PackRow`] says, without what it holds of each version.
+	pub(crate) fn settled_packs(&self) -> Result<Vec<(StatementId, Option<u64>)>, StoreError> {
+		let connection = self.connection();
+		let mut query = connection
+			.prepare_cached("SELECT statement, settled FROM packs WHERE held = 1")
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([], |row| {
+				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut packs = Vec::new();
+		for row in rows {
+			let (statement, settled) = row.map_err(|error| self.failed(error))?;
+			packs.push((
+				self.noted(statement_id(&statement))?,
+				settled.map(i64::unsigned_abs),
+			));
+		}
+		Ok(packs)
 	}
 
 	/// How long this device waits before purging, from each time on, in milliseconds, in the
@@ -1703,6 +1904,22 @@ impl LogFile {
 		Ok(ids)
 	}
 
+	/// The accepted changes whose IDs start with these bytes, ordered by their IDs.
+	pub(crate) fn starting(&self, start: Start) -> Result<Vec<ChangeId>, StoreError> {
+		let connection = self.connection();
+		let mut query = connection
+			.prepare_cached("SELECT id FROM changes WHERE substr(id, 1, 8) = ?1 ORDER BY id")
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([start.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+			.map_err(|error| self.failed(error))?;
+		rows.map(|row| {
+			let id = row.map_err(|error| self.failed(error))?;
+			self.noted(rows::change_id(&id))
+		})
+		.collect()
+	}
+
 	/// The hashes that the table `purged` holds of a kind, in their order.
 	fn purged_hashes(&self, kind: i64) -> Result<Vec<Hash>, StoreError> {
 		let connection = self.connection();
@@ -1914,6 +2131,10 @@ impl History for LogFile {
 	}
 
 	fn summaries(&self) -> Result<Vec<Summary>, StoreError> {
+		// The changes whose recipes a pack stands for.
+		let packed: HashSet<i64> = (self.pack_rows()?.into_iter())
+			.flat_map(|row| row.changes)
+			.collect();
 		// The changes whose keys are not in their rows: few, or none.
 		let mut beside = BTreeSet::new();
 		{
@@ -1931,10 +2152,10 @@ impl History for LogFile {
 		let connection = self.connection();
 		let mut query = connection
 			.prepare_cached(
-				"SELECT id, millis, depth, payload IS NOT NULL AND (recipe_hash IS NULL
-						OR status NOT IN (1, 2)
-						OR EXISTS (SELECT 1 FROM recipes WHERE recipes.n = changes.n)),
-					key IS NOT NULL FROM changes",
+				"SELECT id, millis, depth, payload IS NOT NULL, key IS NOT NULL, n,
+					recipe_hash IS NULL OR status NOT IN (1, 2)
+						OR EXISTS (SELECT 1 FROM recipes WHERE recipes.n = changes.n)
+					FROM changes",
 			)
 			.map_err(|error| self.failed(error))?;
 		let rows = query
@@ -1945,12 +2166,15 @@ impl History for LogFile {
 					row.get::<_, i64>(2)?,
 					row.get::<_, bool>(3)?,
 					row.get::<_, bool>(4)?,
+					row.get::<_, i64>(5)?,
+					row.get::<_, bool>(6)?,
 				))
 			})
 			.map_err(|error| self.failed(error))?;
 		let mut summaries = Vec::new();
 		for row in rows {
-			let (id, millis, depth, all, key) = row.map_err(|error| self.failed(error))?;
+			let (id, millis, depth, payload, key, n, recipe) =
+				row.map_err(|error| self.failed(error))?;
 			let number = |value: i64| {
 				u64::try_from(value).map_err(|_| self.damaged("a stored change's numbers"))
 			};
@@ -1959,7 +2183,9 @@ impl History for LogFile {
 				id,
 				millis: number(millis)?,
 				depth: number(depth)?,
-				complete: all && (key || beside.contains(id.hash())),
+				complete: payload
+					&& (recipe || packed.contains(&n))
+					&& (key || beside.contains(id.hash())),
 			});
 		}
 		summaries.sort_unstable_by_key(|summary| summary.id);
@@ -2243,6 +2469,7 @@ impl History for LogFile {
 		)?;
 		self.write("DELETE FROM recipes WHERE n = ?1", [n])?;
 		self.keep_beside(id, &[])?;
+		self.unsettle_packs()?;
 		self.note_later(n)
 	}
 
@@ -2251,7 +2478,7 @@ impl History for LogFile {
 			"INSERT OR IGNORE INTO purged (kind, id) VALUES (?1, ?2)",
 			params![PURGED_STATEMENT, statement.as_bytes().as_slice()],
 		)?;
-		Ok(())
+		self.unsettle_packs()
 	}
 
 	fn purge_blob(&mut self, sealed: Hash) -> Result<(), StoreError> {
@@ -2409,6 +2636,18 @@ pub(crate) fn statement_id(bytes: &[u8]) -> Result<StatementId, StoreError> {
 		StoreError::Damaged("a stored statement ID has the wrong length".to_owned())
 	})?;
 	Ok(StatementId::from_bytes(bytes))
+}
+
+/// Statements' IDs one after another, as a row holds several.
+fn joined(statements: &BTreeSet<StatementId>) -> Vec<u8> {
+	(statements.iter())
+		.flat_map(|statement| *statement.as_bytes())
+		.collect()
+}
+
+/// The statements' IDs that a row holds one after another.
+fn parted(bytes: &[u8]) -> Result<BTreeSet<StatementId>, StoreError> {
+	bytes.chunks(16).map(statement_id).collect()
 }
 
 /// A hash from its bytes, a multihash.

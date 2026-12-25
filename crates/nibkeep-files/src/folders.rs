@@ -39,6 +39,7 @@ impl Kind {
 pub struct Folders<'a, S, C> {
 	pub(crate) state: &'a State<S>,
 	pub(crate) changes: &'a C,
+	pub(crate) space: SpaceId,
 	top: EntityId,
 	/// The home of each folder.
 	homes: BTreeMap<EntityId, EntityId>,
@@ -64,13 +65,7 @@ where
 	///
 	/// Returns an error if the state cannot be read.
 	pub fn read(state: &'a State<S>, space: SpaceId, changes: &'a C) -> Result<Self, C::Error> {
-		let mut folders = Self {
-			state,
-			changes,
-			top: top(space),
-			homes: BTreeMap::new(),
-			inside: BTreeMap::new(),
-		};
+		let mut folders = Self::unread(state, space, changes);
 		// Whatever once was a folder is one, so that nothing in it is left without a home.
 		let mut made = BTreeSet::new();
 		for recorded in state.storage().typed(&FOLDER)? {
@@ -116,6 +111,18 @@ where
 			folders.inside.entry(home).or_default().push(folder);
 		}
 		Ok(folders)
+	}
+
+	/// The space without its folders read, for what the statements of one thing tell of it.
+	pub(crate) fn unread(state: &'a State<S>, space: SpaceId, changes: &'a C) -> Self {
+		Self {
+			state,
+			changes,
+			space,
+			top: top(space),
+			homes: BTreeMap::new(),
+			inside: BTreeMap::new(),
+		}
 	}
 
 	/// The top of the space.
@@ -177,9 +184,13 @@ where
 		let mut secret = false;
 		for member in self.members(entity)? {
 			for id in self.state.storage().of_field(member, &fields::TYPE)? {
-				secret |= self.state.storage().get(id)?.is_some_and(|recorded| {
-					recorded.statement.value.as_text() == Some(SECRET_FILE.as_str())
-				});
+				let recorded = self.state.storage().get(id)?;
+				let name =
+					(recorded.as_ref()).and_then(|recorded| recorded.statement.value.as_text());
+				if name == Some(FOLDER.as_str()) && entity != self.top {
+					return Ok(Some(Kind::Folder));
+				}
+				secret |= name == Some(SECRET_FILE.as_str());
 			}
 		}
 		let types = self.state.types(entity)?;
