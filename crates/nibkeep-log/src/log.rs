@@ -2089,6 +2089,57 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.blob_keys.get(sealed).map(|(content, _)| *content)
 	}
 
+	/// The key that this replica opened for a sealed blob, with the content that it says the
+	/// blob seals, if it opened one. Both are what whoever wrapped the key claims, until the
+	/// whole blob was read with them.
+	#[must_use]
+	pub fn opened_blob_key(&self, sealed: &Hash) -> Option<(&Hash, &Key)> {
+		self.blob_keys
+			.get(sealed)
+			.map(|(content, key)| (content, key))
+	}
+
+	/// Drops the wrapped keys of a sealed blob that open to `key` and say that it seals
+	/// `content`, as reading the blob showed that it does not, and opens another of its
+	/// wrapped keys in their place, if one opens. Returns those dropped.
+	pub fn drop_blob_key(
+		&mut self,
+		sealed: &Hash,
+		(content, key): (&Hash, &Key),
+		keys: &SpaceKeys,
+	) -> Vec<WrappedBlobKey> {
+		let space = self.space;
+		let is_it = |claimed: &Hash, opened: &Key| {
+			claimed == content && opened.expose_bytes() == key.expose_bytes()
+		};
+		let mut dropped = Vec::new();
+		if let Some(candidates) = self.wrapped_blob_keys.get_mut(sealed) {
+			candidates.retain(|candidate| {
+				let wrong = matches!(
+					candidate.unwrap(space, sealed, keys),
+					Some(Unwrapped::Key { content, key, .. }) if is_it(&content, &key)
+				);
+				if wrong {
+					dropped.push(candidate.clone());
+				}
+				!wrong
+			});
+			if candidates.is_empty() {
+				self.wrapped_blob_keys.remove(sealed);
+				self.secret_candidates.remove(sealed);
+			}
+		}
+		if self
+			.blob_keys
+			.get(sealed)
+			.is_some_and(|(claimed, opened)| is_it(claimed, opened))
+		{
+			self.forget_blob_key(sealed);
+			self.open_blob_key(*sealed, keys);
+		}
+		dropped
+	}
+
 	/// The wrapped blob keys this replica has, by sealed hash, for other replicas.
 	pub fn wrapped_blob_keys(&self) -> impl Iterator<Item = (&Hash, &WrappedBlobKey)> {
 		self.wrapped_blob_keys

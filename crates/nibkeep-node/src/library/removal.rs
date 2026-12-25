@@ -23,6 +23,7 @@ use super::Library;
 use super::accounts::{Checked, disk_id};
 use super::behind::WaitingMove;
 use super::checking::COUNTS_FOR_MILLIS;
+use super::opening::Holds;
 use super::planner::Keeps;
 use super::policies::{Kept, facts_of, own_choices};
 use crate::role::Records;
@@ -35,6 +36,10 @@ const PROOFS_STAND: Duration = Duration::from_secs(480);
 
 /// How many copies a pass removes at most, so that a device removes a little at a time.
 pub const REMOVALS_AT_ONCE: usize = 1024;
+
+/// How many bytes of twins, and of the copies that stand for them, a pass reads at most, but
+/// for the last one it began, so that a pass, which no sync runs beside, ends soon: 1 GiB.
+const TWIN_BYTES_AT_ONCE: u64 = 1 << 30;
 
 /// A copy that a pass is to remove: a sealed blob of a space that this replica holds and no
 /// longer keeps.
@@ -56,8 +61,8 @@ struct Candidate {
 	/// unchanged original of a content that its policy keeps in place.
 	own: usize,
 	/// The sealed copy of its content with a smaller sealed hash that this replica holds,
-	/// if it is that copy's twin: one that goes without proofs, as the disk keeps the
-	/// content in the other.
+	/// if it is that copy's twin, as their keys claim: one that goes without proofs, as the
+	/// disk keeps the content in the other, once this replica opened both and found it there.
 	twin_of: Option<Hash>,
 }
 
@@ -729,8 +734,10 @@ impl Library {
 	/// them to another meanwhile, and none that it holds for another, which it proved. Its
 	/// account then says that it no longer holds them. Then it purges what this replica's
 	/// moves left behind, of those whose content's copies in the new space were proven while
-	/// they stand, and this replica holds still; and moves on the drops of spaces that this
-	/// replica makes ([`Library::drop_space`]).
+	/// they stand, and this replica holds still; removes the twins that it opened and found to
+	/// hold the content of a smaller copy that it opened too, until `stop` says to stop
+	/// reading them; and moves on the drops of spaces that this replica makes
+	/// ([`Library::drop_space`]).
 	///
 	/// # Errors
 	///
@@ -740,7 +747,7 @@ impl Library {
 		&mut self,
 		removals: &Removals,
 		records: &Records,
-		wall_millis: u64,
+		(wall_millis, stop): (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
 	) -> Result<Removed, NodeError> {
 		let mut removed = self.remove_copies(removals, records, wall_millis, rng)?;
@@ -775,6 +782,13 @@ impl Library {
 				Err(error) => removed.failed.push(error.to_string()),
 			}
 		}
+		// The twins come after all that needs proofs, as reading them may take longer than
+		// proofs stand. One that fails waits for the next pass.
+		if let Err(error) =
+			self.remove_twins((removals, records), (wall_millis, stop), &mut removed, rng)
+		{
+			removed.failed.push(error.to_string());
+		}
 		// The drops whose last copies went now state their choices, to sync next.
 		if let Err(error) = self.settle_drops(wall_millis, rng) {
 			removed.failed.push(error.to_string());
@@ -799,19 +813,110 @@ impl Library {
 		if removals.candidates.is_empty() {
 			return Ok(removed);
 		}
-		let kept_back = self.still_due(removals, wall_millis, &mut removed.waiting)?;
-		let all: Vec<Hash> = kept_back
-			.iter()
-			.map(|(candidate, _)| candidate.sealed)
-			.collect();
+		let due = self.still_due(removals, wall_millis, &mut removed.waiting)?;
+		self.remove_due((removals, records), due, wall_millis, &mut removed, rng)?;
+		Ok(removed)
+	}
+
+	/// Removes the twins of a pass: each whose smaller copy, which stays, this replica opened
+	/// and found to hold the content that its key claims, and the twin too, as both claims may
+	/// come from an infected device, and the twin be the only copy of something else. A claim
+	/// found wrong goes with its key, so the other copy is no twin any more. A pass reads at
+	/// most [`TWIN_BYTES_AT_ONCE`], and none after `stop` says to stop; the other twins wait.
+	fn remove_twins(
+		&mut self,
+		(removals, records): (&Removals, &Records),
+		(wall_millis, stop): (u64, &dyn Fn() -> bool),
+		removed: &mut Removed,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let mut read = 0_u64;
+		let mut opened = Vec::new();
+		let mut dropped = BTreeSet::new();
+		for candidate in &removals.candidates {
+			let Some(smaller) = candidate.twin_of else {
+				continue;
+			};
+			if read >= TWIN_BYTES_AT_ONCE || stop() {
+				removed.waiting += 1;
+				removed.more = true;
+				continue;
+			}
+			let mut both = Holds::Yes;
+			for sealed in [&smaller, &candidate.sealed] {
+				let (holds, bytes) = self.blob_holds(
+					candidate.space,
+					(sealed, &candidate.content),
+					wall_millis,
+					stop,
+				)?;
+				read = read.saturating_add(bytes);
+				both = holds;
+				if holds != Holds::Yes {
+					break;
+				}
+			}
+			match both {
+				Holds::Yes => opened.push((candidate, smaller)),
+				Holds::No => {
+					dropped.insert(candidate.space);
+				}
+				Holds::Untold => removed.waiting += 1,
+			}
+		}
+		// Reading took a while, in which another program may have purged a copy, or moved it
+		// aside.
+		let mut due = Vec::new();
+		for &(candidate, smaller) in &opened {
+			let stored = &self.space(candidate.space)?.stored;
+			let log = stored.log();
+			if [smaller, candidate.sealed].iter().all(|sealed| {
+				stored.holds_sealed(sealed)
+					&& !log.is_secret_blob(sealed)
+					&& log.content_of_sealed(sealed) == Some(candidate.content)
+			}) {
+				due.push((candidate, false));
+			} else {
+				removed.waiting += 1;
+			}
+		}
+		let result = self.remove_due((removals, records), due, wall_millis, removed, rng);
+		for (candidate, smaller) in opened {
+			if !self
+				.space(candidate.space)?
+				.stored
+				.holds_sealed(&candidate.sealed)
+			{
+				self.forget_read(candidate.space, &[candidate.sealed, smaller]);
+			}
+		}
+		// What a wrong key claimed is no longer held, as the account says from now on.
+		for space in dropped {
+			self.accounts_refreshed.borrow_mut().remove(&space);
+			let _ = self.refresh_account(space, wall_millis, rng);
+		}
+		result
+	}
+
+	/// Removes the copies of a pass that are due, each with whether its policy keeps it in
+	/// place, whose proofs, if they need any, stand: marked in `records` meanwhile.
+	fn remove_due(
+		&mut self,
+		(removals, records): (&Removals, &Records),
+		due: Vec<(&Candidate, bool)>,
+		wall_millis: u64,
+		removed: &mut Removed,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let all: Vec<Hash> = due.iter().map(|(candidate, _)| candidate.sealed).collect();
 		if all.is_empty() {
-			return Ok(removed);
+			return Ok(());
 		}
 		let marked = records.begin_removing(&all, wall_millis)?;
 		// Whether the proofs stand is asked last, just before the copies go, so that the
 		// provers hold theirs still.
 		let mut by_space: BTreeMap<SpaceId, Vec<&Candidate>> = BTreeMap::new();
-		for (candidate, in_place) in kept_back {
+		for (candidate, in_place) in due {
 			if marked.contains(&candidate.sealed) && removals.proven(candidate, in_place) {
 				by_space.entry(candidate.space).or_default().push(candidate);
 			} else {
@@ -860,7 +965,7 @@ impl Library {
 		ended?;
 		match failed {
 			Some(error) => Err(error.into()),
-			None => Ok(removed),
+			None => Ok(()),
 		}
 	}
 
@@ -1080,11 +1185,11 @@ impl Library {
 		Ok(())
 	}
 
-	/// The copies of a pass that are still to go, as of `wall_millis`: twins whose smaller
-	/// copy is here still, and copies that this replica still does not keep and whose policy
-	/// the disks chosen, with this replica's original where it counts, still meet, each with
-	/// whether the policy keeps it in place, so that originals proved count; `waiting` counts
-	/// the others but those kept now.
+	/// The copies of a pass that are still to go, as of `wall_millis`, but its twins: those
+	/// that this replica still does not keep and whose policy the disks chosen, with this
+	/// replica's original where it counts, still meet, each with whether the policy keeps it
+	/// in place, so that originals proved count; `waiting` counts the others but those kept
+	/// now.
 	fn still_due<'r>(
 		&self,
 		removals: &'r Removals,
@@ -1097,16 +1202,8 @@ impl Library {
 		let mut originals: BTreeMap<SpaceId, BTreeSet<Hash>> = BTreeMap::new();
 		let mut kept_back = Vec::new();
 		for candidate in &removals.candidates {
-			// A twin goes while its smaller copy is here, whatever the replica keeps.
-			if let Some(smaller) = candidate.twin_of {
-				let open = self.space(candidate.space)?;
-				if open.stored.holds_sealed(&smaller)
-					&& !open.stored.log().wrapped_blob_keys_of(&smaller).is_empty()
-				{
-					kept_back.push((candidate, false));
-				} else {
-					*waiting += 1;
-				}
+			// A twin goes whatever the replica keeps, once both copies were opened.
+			if candidate.twin_of.is_some() {
 				continue;
 			}
 			// One that the replica keeps now, as a sync brought a pin, stays and waits for
@@ -1193,7 +1290,8 @@ impl Library {
 
 	/// The sealed blobs of a space that this replica holds beside another ordinary sealed
 	/// copy of the same content, of the space too, with a smaller sealed hash: each with its
-	/// content and the smallest such copy. One that another space of the replica keeps a key
+	/// content and the smallest such copy, as their keys claim, which only opening them
+	/// shows ([`Library::remove_proven`]). One that another space of the replica keeps a key
 	/// for is left out, as that space may lack the smaller copy's key.
 	fn twins(&self, space: SpaceId) -> Result<Vec<(Hash, Hash, Hash)>, NodeError> {
 		let stored = &self.space(space)?.stored;

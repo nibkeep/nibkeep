@@ -280,6 +280,21 @@ pub enum SealedCheck {
 	Stopped,
 }
 
+/// What reading a sealed blob in full with its key found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenedCheck {
+	/// It holds the content that its key claims, which this is.
+	Holds(Hash),
+	/// Its bytes are intact, and hold another content than its key claims, or none: these
+	/// wrapped keys, which say so, were dropped.
+	WrongKey(Vec<WrappedBlobKey>),
+	/// It holds other bytes than its sealed hash says, read twice.
+	Damaged,
+	/// It was not read whole: the replica does not hold it, or opened no key for it, or the
+	/// check stopped before the end, as asked.
+	Unread,
+}
+
 /// The files in a replica's blob directory, by what a space's log knows of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlobInventory {
@@ -2291,6 +2306,89 @@ impl StoredLog {
 			}
 		}
 		Ok(SealedCheck::Damaged)
+	}
+
+	/// Reads the replica's copy of a sealed blob in full with the key that it opened for it,
+	/// and tells whether it holds the content that the key claims, as nothing else shows it
+	/// ([log: blob keys]). A key found wrong is dropped, and another of the blob's keys opened
+	/// in its place, if one opens. Without another, the blob is none of the space's any more,
+	/// but its file stays: the key may have come from an infected device, and the blob be a
+	/// good one, whose own key is still to come. The blob is read again before its key is
+	/// taken for wrong, and against its sealed hash in between, so that neither one bad read
+	/// nor damage is. `stop` is asked between chunks.
+	///
+	/// [log: blob keys]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#6-blob-keys
+	///
+	/// # Errors
+	///
+	/// Returns an error if a batch is open, if the file cannot be read, which tells nothing of
+	/// the key, or if saving fails.
+	pub fn check_opened_blob(
+		&mut self,
+		sealed: &Hash,
+		keys: &SpaceKeys,
+		stop: &dyn Fn() -> bool,
+	) -> Result<OpenedCheck, StoreError> {
+		self.check_usable()?;
+		self.check_not_in_batch()?;
+		let Some((content, key)) = self
+			.log
+			.opened_blob_key(sealed)
+			.map(|(content, key)| (*content, key.clone()))
+		else {
+			return Ok(OpenedCheck::Unread);
+		};
+		for last in [false, true] {
+			match self.read_opened(sealed, (content, &key), stop) {
+				Ok(true) => return Ok(OpenedCheck::Holds(content)),
+				Ok(false) => return Ok(OpenedCheck::Unread),
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {
+					return Ok(OpenedCheck::Unread);
+				}
+				Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+				Err(error) => return Err(error.into()),
+			}
+			if !last {
+				match self.check_sealed_blob(sealed, stop)? {
+					SealedCheck::Intact(_) => {}
+					SealedCheck::Damaged => return Ok(OpenedCheck::Damaged),
+					SealedCheck::Gone | SealedCheck::Stopped => return Ok(OpenedCheck::Unread),
+				}
+			}
+		}
+		let dropped = self.apart(keys, |stored| {
+			let dropped = stored.log.drop_blob_key(sealed, (&content, &key), keys);
+			let writes = Writes {
+				blob_keys: stored.blob_key_sets([*sealed]),
+				unheld: if stored.log.wrapped_blob_keys_of(sealed).is_empty() {
+					vec![*sealed]
+				} else {
+					Vec::new()
+				},
+				..Writes::default()
+			};
+			stored.save(&writes, false, keys)?;
+			Ok(dropped)
+		})?;
+		Ok(OpenedCheck::WrongKey(dropped))
+	}
+
+	/// Reads a sealed blob to its end with a key, which checks that it holds `content`:
+	/// whether it did, rather than stop first, as `stop` said.
+	fn read_opened(
+		&self,
+		sealed: &Hash,
+		(content, key): (Hash, &Key),
+		stop: &dyn Fn() -> bool,
+	) -> io::Result<bool> {
+		let mut reader = BlobReader::new(key, content, self.blobs.open(sealed)?)?;
+		let mut buffer = vec![0; 64 * 1024];
+		while !stop() {
+			if reader.read(&mut buffer)? == 0 {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// Moves the replica's damaged copy of a sealed blob aside, out of the blob directory, so
