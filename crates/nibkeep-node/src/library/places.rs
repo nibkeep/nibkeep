@@ -7,6 +7,7 @@
 //!
 //! [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 
+mod apart;
 mod arrange;
 mod branches;
 mod commit;
@@ -58,6 +59,7 @@ use super::entities::NewValue;
 use crate::NodeError;
 use crate::rename::{rename_new, rename_new_soon};
 
+pub use self::apart::SettledClash;
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
 pub use self::live::PlaceMode;
@@ -1853,26 +1855,32 @@ impl Library {
 
 	/// The name of the device whose replica made a statement, as the personal space names
 	/// it, if it says.
-	fn device_name_of(
+	fn device_name_of(&self, space: SpaceId, statement: StatementId) -> Option<String> {
+		self.device_name_in(space, self.personal_space(), statement)
+	}
+
+	/// The name of the device whose replica made a statement of `space`, as the space `roster`
+	/// names it, if it says. Each space records a replica and its device apart, under IDs
+	/// derived for it: the personal space every replica of the user's, a shared space those
+	/// of its members.
+	fn device_name_in(
 		&self,
 		space: SpaceId,
-		statement: nibkeep_base::StatementId,
+		roster: SpaceId,
+		statement: StatementId,
 	) -> Option<String> {
 		let named = || -> Result<Option<String>, NodeError> {
 			let Some(key) = self.space(space)?.stored.log().author_of(statement)? else {
 				return Ok(None);
 			};
-			// The personal space records the device of every replica of the user's, each
-			// space its own record of the replica, under an ID derived for that space.
-			let personal = self.personal_space();
-			let replica = nibkeep_governance::replica_record(personal, key);
-			let roster = self.space(personal)?.stored.log().state();
-			let device = roster
+			let replica = nibkeep_governance::replica_record(roster, key);
+			let state = self.space(roster)?.stored.log().state();
+			let device = state
 				.current(replica, &nibkeep_governance::ON_DEVICE)?
 				.into_iter()
 				.find_map(|statement| statement.value.as_reference());
 			match device {
-				Some(device) => self.name(personal, device),
+				Some(device) => self.name(roster, device),
 				None => Ok(None),
 			}
 		};

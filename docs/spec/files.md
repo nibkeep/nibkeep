@@ -122,14 +122,19 @@ The merge is what every replica shows. It is not written until someone changes t
 **Settling apart.** Where the branches clash and nobody is asked, as in a live place ([section 9](#9-places)), a program keeps each as a file:
 
 - The version with the smallest ID stays the file's. It is stated again, in place of all the branches.
-- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with a space and `(edited on DEVICE)` before its extension, where `DEVICE` is the name of the device that made it.
+- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with a space and `(edited on DEVICE)` before its extension.
+
+Versions of one content or target are one version here, the one with the smallest ID.
+
+**The name.** `DEVICE` is the name, in this space, of the device that made the version. Of a version that settling stated again, it is the device that made it first, which the note leads to. In it, control characters and `/ \ : * ? " < > |` become `-`, and it is cut to 64 bytes; a device without a name is `another device`. The extension is what follows the last dot, with the dot, if something other than dots comes before it, and if it has at most 16 bytes and no space. What comes before the extension is cut so that the whole name has at most 255 bytes.
 
 Devices that settle at once write the same, as the IDs are derived. A program writes both as a migration of the name `std.settled-apart` does, with its rules for derived IDs, IDs taken already, and notes ([Data model](model.md#12-migrations)):
 
-- The statement that the file keeps comes from all the branches: they are what it replaces, and it is the first statement written from them.
+- The statement that the file keeps comes from all the branches: they are what it replaces, and it is the first statement written from them. The second, of a secret file, is its `std.size`, that of the version it keeps. Any other file's `std.size` is taken away, as by every new version.
+- Both this statement and that of a version in another file keep the version's `std.modified`.
 - The entity of another file is made for the file, with the ID of the version it holds, in text form, as its label. Its statements come from that version alone, in this order, leaving out what the file has none of: type, name, home, media type, size, content, executable bit. They supersede nothing.
 
-The changes of the other files come before the file's own, so that a sync cut short between them leaves the clash, and not one version alone.
+The changes of the other files come before the file's own, so that a sync cut short between them leaves the clash, and not one version alone. A replica that settles such a clash writes no statement of another file again that the space holds already under its derived ID, with the same entity, field and value.
 
 An AI agent's replica settles nothing apart, as it may write no note.
 
@@ -301,4 +306,10 @@ How a place is read and written safely is in the [technical design](../Technical
 
 ## 10. Test vectors
 
-To be added with the first implementation: a recipe, its sealed form and the header that names it, a pack of three versions and the IDs of two versions settled apart.
+**Settling apart** ([section 4](#4-versions)). In the space whose ID's 16 bytes are 0, 1, …, 15, the file whose ID's bytes are 16, 17, …, 31 has two versions that clash, whose statements' IDs' bytes are 32, 33, …, 47 and 48, 49, …, 63. Settling them apart:
+
+- writes the file's version again as the statement `2ce6ce65-60c9-4888-949d-94e7d17ae2d8`;
+- makes the entity `81d61228-ecc9-47da-889d-6b6237c0559a` for the second version;
+- writes that entity's type as the statement `4923edd3-bc33-44bf-85f1-3449488a733d`.
+
+To be added: a recipe, its sealed form and the header that names it, and a pack of three versions.

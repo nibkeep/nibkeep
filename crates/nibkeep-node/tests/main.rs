@@ -40,6 +40,7 @@ mod moving_secrets;
 mod nested_groups;
 mod new_secrets_keys;
 mod packs;
+mod place_apart;
 mod place_conflicts;
 mod place_crashes;
 mod place_devices;

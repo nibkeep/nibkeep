@@ -104,10 +104,7 @@ impl Library {
 				"move values to their type's newer shape, which writes a migration's notes",
 			));
 		}
-		if !matches!(
-			self.own_role(space)?,
-			MemberRole::Admin | MemberRole::Editor
-		) {
+		if !self.may_write_notes(space)? {
 			return Err(NodeError::MayNotMigrate);
 		}
 		// The changes it commits do not migrate again.
@@ -128,14 +125,46 @@ impl Library {
 		if self.migrations.is_empty() || self.migrating {
 			return;
 		}
-		let may = matches!(self.is_ai_agent(), Ok(false))
-			&& matches!(
-				self.own_role(space),
-				Ok(MemberRole::Admin | MemberRole::Editor)
-			);
-		if may {
+		if matches!(self.may_write_notes(space), Ok(true)) {
 			let _ = self.migrate(space, wall_millis, rng);
 		}
+	}
+
+	/// Whether this replica may write the notes of a migration in `space`: an editor's or an
+	/// admin's, and no AI agent's.
+	pub(super) fn may_write_notes(&self, space: SpaceId) -> Result<bool, NodeError> {
+		let edits = matches!(
+			self.own_role(space)?,
+			MemberRole::Admin | MemberRole::Editor
+		);
+		Ok(edits && !self.is_ai_agent()?)
+	}
+
+	/// The statement of `entity` that a migration writes, the `n`th from the same statements:
+	/// with the ID derived from them, or a random one where a replica that may write planted
+	/// something under that, and with the migration's note.
+	pub(super) fn migrated(
+		&self,
+		space: SpaceId,
+		migration: &MigrationName,
+		(entity, write, n): (EntityId, &Write, u64),
+		rng: &mut impl CryptoRng,
+	) -> Result<Statement, NodeError> {
+		let storage = self.space(space)?.stored.log().state().storage();
+		let from = || write.replaces.iter().copied();
+		let mut id = migration::statement_id(space, migration, from(), n);
+		if storage.contains(id)?
+			|| storage.superseded_at(id)?.is_some()
+			|| !storage.removals(id)?.is_empty()
+		{
+			id = StatementId::random(rng);
+		}
+		let mut qualifiers = write.qualifiers.clone();
+		if let Some(note) = migration::note(migration, from()) {
+			qualifiers.insert(fields::MIGRATED_FROM, note);
+		}
+		let statement = Statement::new(id, entity, write.field.clone(), write.value.clone());
+		Ok(statement.with_qualifiers(qualifiers))
 	}
 
 	fn migrate_all(
@@ -309,26 +338,10 @@ impl Library {
 		let storage = open.stored.log().state().storage();
 
 		let mut operations = Vec::new();
-		let mut counts: BTreeMap<&BTreeSet<StatementId>, u64> = BTreeMap::new();
 		let mut written_over = BTreeSet::new();
 		let mut followed = BTreeSet::new();
-		for write in &writes {
-			let n = counts.entry(&write.replaces).or_insert(0);
-			let mut id =
-				migration::statement_id(space, &migration.name, write.replaces.iter().copied(), *n);
-			*n += 1;
-			// Planted under the ID it would take, as a replica that may write can.
-			if storage.contains(id)?
-				|| storage.superseded_at(id)?.is_some()
-				|| !storage.removals(id)?.is_empty()
-			{
-				id = StatementId::random(rng);
-			}
+		for (n, write) in numbered(&writes) {
 			let entity = target(write);
-			let mut qualifiers = write.qualifiers.clone();
-			if let Some(note) = migration::note(&migration.name, write.replaces.iter().copied()) {
-				qualifiers.insert(fields::MIGRATED_FROM, note);
-			}
 			let mut supersedes = BTreeSet::new();
 			if entity == old.entity {
 				supersedes.extend(write.replaces.iter().copied());
@@ -342,8 +355,7 @@ impl Library {
 					}
 				}
 			}
-			let statement = Statement::new(id, entity, write.field.clone(), write.value.clone())
-				.with_qualifiers(qualifiers);
+			let statement = self.migrated(space, &migration.name, (entity, write, n), rng)?;
 			operations.push(Operation::replace(statement, supersedes));
 		}
 		// What it replaced and wrote nothing over on the entity, and what it wrote before from
@@ -496,6 +508,17 @@ impl Library {
 		}
 		Ok(follows)
 	}
+}
+
+/// What a migration writes, each with how many it wrote before from the same statements.
+pub(super) fn numbered(writes: &[Write]) -> impl Iterator<Item = (u64, &Write)> {
+	let mut counts: BTreeMap<&BTreeSet<StatementId>, u64> = BTreeMap::new();
+	writes.iter().map(move |write| {
+		let count = counts.entry(&write.replaces).or_insert(0);
+		let n = *count;
+		*count += 1;
+		(n, write)
+	})
 }
 
 /// Statements in the order they were recorded, then by ID.
