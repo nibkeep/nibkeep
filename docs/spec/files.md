@@ -303,6 +303,13 @@ A place counts only on the replica that recorded it. Another replica's statement
   - A link that is gone, alone or with the folder it was in, deletes nothing. The replica makes it again. The person deletes the folder in its own place, or in the space.
   - A place that held a copy of the folder before it got a place of its own goes on recording what was saved in the copy. Once nothing in the copy is left to record, the link takes its place.
 - A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax.
+- **A live place leaves out what programs write for a while,** as nobody there says what to record: a file that is not recorded yet and whose name, in any case,
+  - starts with `~$`, `.~lock.` or `.#`, as the lock files of office programs and editors do;
+  - ends in `.tmp`, `.part`, `.partial` or `.crdownload`, as temporary files and unfinished downloads do;
+  - starts with a full stop and ends in `.swp` or `.swo`, as Vim's do;
+  - is `desktop.ini`, `Thumbs.db` or `.DS_Store`.
+
+  A recorded file that is renamed to such a name stays recorded. A commit in a place by commits takes such files.
 - **A folder of other records alone** is not written. Such a folder holds a record of another type, such as a login, by `std.in-folder`, or another such folder, and nothing else that is there. Of folders shown as one, each is such a folder. An empty folder is written.
 - A name that is empty, `.` or `..`, or that holds `/` or a zero byte, is never written, nor is one that the device's file system cannot hold or takes for another's. The replica lists these.
 - A place never destroys the last copy of a version. Before it overwrites or deletes a copy of whose content the replica keeps no sealed copy ([Storage policies](policies.md#6-what-a-replica-keeps)), other disks prove theirs as for a removal ([Storage policies](policies.md#7-removing-copies)), or the replica seals it first.

@@ -462,6 +462,57 @@ fn a_commit_in_a_live_place_names_what_it_holds_and_records_nothing_again() {
 }
 
 #[test]
+fn what_programs_write_for_a_while_is_not_recorded() {
+	let files: [(&str, &[u8]); 2] = [("notes.md", b"one\n"), ("kept.tmp", b"kept\n")];
+	let mut devices = live("in step, passing", 2, &[LAPTOP], &files);
+	let passing = [
+		".DS_Store",
+		".notes.md.swp",
+		".~lock.Report.odt#",
+		"Desktop.ini",
+		"Film.mkv.crdownload",
+		"~$Report.docx",
+	];
+	for path in passing {
+		devices.write(LAPTOP, path, path.as_bytes());
+	}
+	devices.write(LAPTOP, "real.txt", b"real\n");
+	// One that a commit took stays recorded, and so do its edits.
+	devices.write(LAPTOP, "kept.tmp", b"edited\n");
+	let recorded = pass(&mut devices, LAPTOP).recorded;
+	let paths: Vec<&str> = recorded.iter().map(|change| change.path.as_str()).collect();
+	assert_eq!(paths, ["kept.tmp", "real.txt"]);
+	devices.assert_clean(LAPTOP);
+	let library = &devices.libraries[LAPTOP];
+	let status = library
+		.place_status_ignored(library.personal_space(), devices.folder)
+		.expect("status");
+	assert_eq!(status.ignored, passing);
+	// It is recorded once it has its own name, and one that is renamed to such a name stays.
+	devices.rename(LAPTOP, "Film.mkv.crdownload", "Film.mkv");
+	devices.rename(LAPTOP, "notes.md", "notes.md.tmp");
+	let recorded = pass(&mut devices, LAPTOP).recorded;
+	let from = "notes.md".to_owned();
+	let change = |path: &str, change| nibkeep_node::PlaceChange {
+		path: path.to_owned(),
+		change,
+	};
+	assert_eq!(
+		recorded,
+		[
+			change("Film.mkv", Change::New),
+			change("notes.md.tmp", Change::Moved { from }),
+		]
+	);
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(
+		devices.files(DESK),
+		["Film.mkv", "kept.tmp", "notes.md.tmp", "real.txt"]
+	);
+}
+
+#[test]
 fn a_pull_in_a_live_place_leaves_no_conflict() {
 	let mut devices = live("in step, pull", 2, &[LAPTOP], &[("notes.md", b"one\n")]);
 	devices.edit(DESK, "notes.md", b"the desk's\n");

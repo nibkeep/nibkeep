@@ -350,6 +350,24 @@ pub(super) fn is_temporary(name: &str) -> bool {
 		})
 }
 
+/// Whether a file's name says that a program keeps it only for a while, or for itself: an
+/// editor's lock or swap file, a download that is not finished, a program's temporary file, and
+/// what Windows and macOS write into folders. A live place records none of these, as nobody
+/// there says what to record ([specification: places]).
+///
+/// [specification: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#9-places
+pub(super) fn is_passing(name: &str) -> bool {
+	let name = name.to_lowercase();
+	["~$", ".~lock.", ".#"]
+		.iter()
+		.any(|start| name.starts_with(start))
+		|| [".tmp", ".crdownload", ".part", ".partial"]
+			.iter()
+			.any(|end| name.ends_with(end))
+		|| (name.starts_with('.') && [".swp", ".swo"].iter().any(|end| name.ends_with(end)))
+		|| ["desktop.ini", "thumbs.db", ".ds_store"].contains(&name.as_str())
+}
+
 /// What is at `on_disk`, without following a link: a file or a link, with its size, time
 /// and executable bit, or why it is neither.
 pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {

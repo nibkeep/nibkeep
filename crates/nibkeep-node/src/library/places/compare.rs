@@ -22,7 +22,7 @@ use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
-use super::walk::{Found, FoundKind, Number, Walked, glance, look, nanos, walk};
+use super::walk::{Found, FoundKind, Number, Walked, glance, is_passing, look, nanos, walk};
 use super::write::{Place, aside_path};
 use super::{Change, PlaceChange, PlaceClash, PlaceConflict, Purged, layout};
 use crate::NodeError;
@@ -86,6 +86,9 @@ fn bring_back_aside(
 	(entries, found): (&mut BTreeMap<String, Entry>, &mut BTreeMap<String, Found>),
 	compared: &mut Compared,
 ) {
+	if aside.is_empty() {
+		return;
+	}
 	let waiting: Vec<(String, String, String)> = (entries.keys())
 		.filter_map(|held| {
 			let at = compared.layout.disk(held);
@@ -414,6 +417,19 @@ impl Compared {
 	}
 }
 
+/// Walks the place at `root`, by a glance where a pacing says that this will do.
+fn walk_paced(
+	pacing: Option<&Pacing<'_>>,
+	entries: &BTreeMap<String, Entry>,
+	(root, left_out, apart): (&Path, &BTreeSet<String>, &[PathBuf]),
+) -> Walked {
+	if pacing.is_some_and(Pacing::glances) {
+		glance_beside(entries, root, left_out, apart)
+	} else {
+		walk(root, left_out, apart)
+	}
+}
+
 /// Walks the place at `root` by what its folders list of the files, and looks at each file itself
 /// that is not as the index has it by that.
 fn glance_beside(
@@ -502,6 +518,30 @@ fn hold_back(
 	resting.extend(moving);
 	seen.extend(resting.iter().cloned());
 	compared.resting = resting;
+}
+
+/// Leaves out of what a live place holds the files that programs write for a while, as their
+/// names say, but for those that the place holds or `tracked` has, by path on the disk, and one
+/// that such a file was renamed to.
+fn leave_out_passing(
+	tracked: &BTreeMap<String, Option<&Entry>>,
+	found: &mut BTreeMap<String, Found>,
+	compared: &mut Compared,
+) {
+	let is_new = |path: &str| is_passing(split(path).1) && !tracked.contains_key(path);
+	compared.skipped.retain(|(path, _)| !is_new(path));
+	if !found.keys().any(|path| is_new(path)) {
+		return;
+	}
+	let renamed: BTreeSet<Number> = (tracked.iter())
+		.filter(|(path, _)| !found.contains_key(*path))
+		.filter_map(|(_, entry)| entry.as_ref()?.number)
+		.collect();
+	found.retain(|path, at| {
+		!is_new(path)
+			|| (!renamed.is_empty()
+				&& Number::of(&at.on_disk).is_some_and(|number| renamed.contains(&number)))
+	});
 }
 
 /// The paths on the disk of the files that the index holds and that are neither there nor,
@@ -705,11 +745,7 @@ impl Library {
 			mut folders,
 			clones,
 			aside,
-		} = if pacing.is_some_and(Pacing::glances) {
-			glance_beside(&entries, root, &left_out, &self.apart())
-		} else {
-			walk(root, &left_out, &self.apart())
-		};
+		} = walk_paced(pacing, &entries, (root, &left_out, &self.apart()));
 		for hidden in clones {
 			remove_stopped_clone(&hidden);
 		}
@@ -741,20 +777,22 @@ impl Library {
 		// at where the walk did not go: name by name, as its folders list them.
 		let places = compared.layout.of_space(state);
 		own::leave_out_beside_links((state, &links), &places, &mut found, &mut compared);
-		if !aside.is_empty() {
-			let place = Place {
-				root,
-				apart: &self.apart(),
-			};
-			let aside = (&aside, &places, state);
-			bring_back_aside(place, aside, (&mut entries, &mut found), &mut compared);
-		}
+		let apart = self.apart();
+		let place = Place {
+			root,
+			apart: &apart,
+		};
+		let aside = (&aside, &places, state);
+		bring_back_aside(place, aside, (&mut entries, &mut found), &mut compared);
 		let in_state: BTreeMap<String, &Current> = (state.by_path.iter())
 			.map(|(path, current)| (layout::on_disk(&places, path), current))
 			.collect();
 		let held = (entries.iter()).map(|(held, entry)| (compared.layout.disk(held), Some(entry)));
 		let shown = in_state.keys().map(|path| (path.clone(), None));
 		let tracked: BTreeMap<String, Option<&Entry>> = shown.chain(held).collect();
+		if (index.places(space)?.get(&folder)).is_some_and(|kept| kept.mode.is_live()) {
+			leave_out_passing(&tracked, &mut found, &mut compared);
+		}
 		let conflicts = index.conflicts(folder)?;
 		// What was looked at, first what cannot be reached.
 		let mut seen = look_tracked(
