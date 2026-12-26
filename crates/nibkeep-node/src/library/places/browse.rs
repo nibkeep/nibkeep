@@ -28,7 +28,8 @@ pub struct OpenFolder {
 	/// The folders shown as this one: those of its name in its folder, made apart. What is new
 	/// goes into the first.
 	pub folders: Vec<EntityId>,
-	/// Whether it is deleted, with all it holds. What went with it is listed then.
+	/// Whether it is deleted, with all it holds. What went with it is listed then, not what was
+	/// deleted by itself.
 	pub deleted: bool,
 	/// What is in it, by name, folders first at each name.
 	pub things: Vec<InOpenFolder>,

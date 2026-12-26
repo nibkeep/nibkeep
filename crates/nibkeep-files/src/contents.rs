@@ -280,7 +280,7 @@ where
 
 	/// What a folder, or the top of the space, holds itself, and how much is in the folders
 	/// there. It reads nothing of what is deeper. Of a deleted folder, it lists what went with
-	/// it.
+	/// it, and so comes back with it, but not what was deleted by itself.
 	///
 	/// # Errors
 	///
@@ -292,7 +292,7 @@ where
 		let mut children = Vec::new();
 		for (folder, taken) in &shown_as {
 			for child in self.children(*folder, taken)? {
-				if deleted || self.is_there(child.entity, child.kind, &child.taken)? {
+				if self.is_listed(child.entity, child.kind, (&child.taken, deleted))? {
 					children.push(child);
 				}
 			}
@@ -310,7 +310,7 @@ where
 				let mut inside = BTreeMap::new();
 				for (entity, kind) in self.held_in(entity)? {
 					let taken = self.taken(entity, kind, &child.taken)?;
-					if deleted || self.is_there(entity, kind, &taken)? {
+					if self.is_listed(entity, kind, (&taken, deleted))? {
 						*inside.entry(kind).or_default() += 1;
 					}
 				}
@@ -363,6 +363,21 @@ where
 			}
 		}
 		Ok(also.into_iter().collect())
+	}
+
+	/// Whether a listing of a folder has something in it that the deletions `taken` take: if it
+	/// is there, or where the folder is deleted, if it went with the folder.
+	fn is_listed(
+		&self,
+		entity: EntityId,
+		kind: Kind,
+		(taken, deleted): (&Taken, bool),
+	) -> Result<bool, C::Error> {
+		if deleted {
+			Ok(self.own_deletions(entity)?.is_disjoint(taken))
+		} else {
+			self.is_there(entity, kind, taken)
+		}
 	}
 
 	/// Whether something is deleted, itself or with a folder that it is in.
@@ -578,18 +593,8 @@ where
 		kind: Kind,
 		inherited: &Taken,
 	) -> Result<Taken, C::Error> {
-		let storage = self.state.storage();
-		let mut deletions = inherited.clone();
-		for recorded in storage.current_of_field(entity, &fields::DELETED)? {
-			if recorded.statement.value != Value::Boolean(true) {
-				continue;
-			}
-			let changes = stated_by(self.state, self.changes, recorded.statement.id)?;
-			if changes.is_empty() {
-				deletions.insert(None);
-			}
-			deletions.extend(changes.into_iter().map(Some));
-		}
+		let mut deletions = self.own_deletions(entity)?;
+		deletions.extend(inherited);
 		if deletions.is_empty() {
 			return Ok(deletions);
 		}
@@ -613,6 +618,23 @@ where
 					return Ok(deletions);
 				}
 			}
+		}
+		Ok(deletions)
+	}
+
+	/// The deletions of something itself, whatever they saw of it.
+	fn own_deletions(&self, entity: EntityId) -> Result<Taken, C::Error> {
+		let mut deletions = Taken::new();
+		let storage = self.state.storage();
+		for recorded in storage.current_of_field(entity, &fields::DELETED)? {
+			if recorded.statement.value != Value::Boolean(true) {
+				continue;
+			}
+			let changes = stated_by(self.state, self.changes, recorded.statement.id)?;
+			if changes.is_empty() {
+				deletions.insert(None);
+			}
+			deletions.extend(changes.into_iter().map(Some));
 		}
 		Ok(deletions)
 	}

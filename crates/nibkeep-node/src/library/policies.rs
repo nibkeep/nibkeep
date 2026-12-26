@@ -802,7 +802,7 @@ where
 }
 
 /// The size among the values of `std.content` and then of `std.size`, as [`size_of`] tells it.
-fn size_among<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<u64> {
+pub(super) fn size_among<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<u64> {
 	values.into_iter().find_map(|value| match value {
 		Value::Blob { length, .. } => *length,
 		Value::Integer(size) => u64::try_from(*size).ok(),

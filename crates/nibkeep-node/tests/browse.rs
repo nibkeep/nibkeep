@@ -175,6 +175,39 @@ fn a_folder_opens_with_what_its_place_holds() {
 }
 
 #[test]
+fn a_deleted_folder_opens_with_what_comes_back_with_it() {
+	let files: [(&str, &[u8]); 4] = [
+		("trip/map.png", b"map"),
+		("trip/notes.md", b"notes"),
+		("trip/day 1/one.jpg", b"one"),
+		("trip/day 1/two.jpg", b"two"),
+	];
+	let mut devices = Devices::new("deleted, opened", 1, &files);
+	let notes = devices.entity(LAPTOP, "trip/notes.md");
+	let two = devices.entity(LAPTOP, "trip/day 1/two.jpg");
+	let library = &devices.libraries[LAPTOP];
+	let above = library.folders_above(library.personal_space(), notes);
+	let above = above.expect("reads").expect("a file");
+	let trip = above.last().expect("its folder").0;
+	for entity in [notes, two, trip] {
+		edit(&mut devices, LAPTOP, entity, vec![Edit::Delete]);
+	}
+	let open = |devices: &Devices| {
+		let library = &devices.libraries[LAPTOP];
+		let open = library.open_folder(library.personal_space(), trip);
+		let open = open.expect("opens");
+		let things: Vec<_> = (open.things.iter())
+			.map(|thing| (thing.name.clone(), thing.inside.values().sum::<usize>()))
+			.collect();
+		(open.deleted, things)
+	};
+	let went = vec![("day 1".to_owned(), 1), ("map.png".to_owned(), 0)];
+	assert_eq!(open(&devices), (true, went.clone()));
+	edit(&mut devices, LAPTOP, trip, vec![Edit::Restore]);
+	assert_eq!(open(&devices), (false, went));
+}
+
+#[test]
 fn an_album_shows_files_that_a_place_has_in_their_home_alone() {
 	let mut devices = Devices::new("album", 1, &[("photos/one.jpg", b"one"), ("album/x", b"x")]);
 	let one = devices.entity(LAPTOP, "photos/one.jpg");

@@ -92,7 +92,7 @@ The statements that count are the current ones and those that a retraction took 
 
 So an edit, a move or a new file made apart from a deletion keeps its file, and a later change to something deleted brings it back. A deletion is therefore never in conflict with an edit.
 
-What a deletion takes is hidden wherever the space's entities are listed, searched or counted, as if it were deleted itself, and what stays is not. A list of what can be restored may show the deleted folder alone, for all that went with it.
+What a deletion takes is hidden wherever the space's entities are listed, searched or counted, as if it were deleted itself, and what stays is not. A list of what can be restored may show the deleted folder alone, for all that went with it. What went with a folder that stays is listed by itself, or nobody would find it.
 
 **Restoring one of them.** Something that went with a folder has no deletion of its own to retract. To bring it back alone, a program states again the folder it is in, `std.parent-folder`: this is newer than the deletion, so it stays, with what is in it and the folders on its way.
 
