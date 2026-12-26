@@ -53,7 +53,7 @@ pub trait Notes {
 pub struct Touched {
 	/// The entities one of whose fields that [`concerns`] tells changed.
 	pub entities: BTreeSet<EntityId>,
-	/// The entities whose merges changed, and those they were, or are, merged into.
+	/// The entities whose merges changed, and those that the merges which came or went are into.
 	pub merged: BTreeSet<EntityId>,
 }
 
@@ -125,15 +125,23 @@ where
 		}
 		return looking.everywhere(&deleted);
 	};
+	let mut merged = touched.merged.clone();
+	for entity in &touched.merged {
+		// Of several merges of one entity, only that into the smallest ID counts, so one that came
+		// or went may have ended another, or brought it back, whose target no change touched.
+		for recorded in (state.storage()).current_of_field(*entity, &fields::MERGED_INTO)? {
+			merged.extend(recorded.statement.value.as_reference());
+		}
+	}
 	let mut asked = BTreeSet::new();
 	let mut everywhere = false;
-	for &entity in touched.entities.iter().chain(&touched.merged) {
+	for &entity in touched.entities.iter().chain(&merged) {
 		let canonical = looking.alone.canonical(entity)?;
 		// What is shown as another has nothing of its own.
 		if canonical != entity && notes.noted(entity)?.is_some() {
 			looking.standing.notes.insert(entity, None);
 		}
-		if touched.merged.contains(&entity) {
+		if merged.contains(&entity) {
 			let alone = &looking.alone;
 			everywhere =
 				everywhere || alone.kind(entity)?.is_some() || alone.kind(canonical)?.is_some();

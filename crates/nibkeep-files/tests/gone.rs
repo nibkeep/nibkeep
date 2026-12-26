@@ -283,6 +283,34 @@ fn a_late_move_that_undoes_another_tells_anew_what_is_gone() {
 }
 
 #[test]
+fn a_merge_that_another_takes_the_place_of_leaves_a_deleted_file_gone() {
+	let mut world = World::new("two merges");
+	let mut laptop = Device::default();
+	let mut reader = Reader::new();
+	let top = world.top();
+	let mut files = ["a", "b", "c"].map(|name| world.file(&mut laptop, name, top));
+	files.sort_unstable();
+	let [least, edited, deleted] = files;
+	let merge = |world: &mut World, device: &mut Device, into: EntityId| {
+		let into = Value::Reference(into);
+		world.put(device, edited, fields::MERGED_INTO, into);
+	};
+	let (mut desktop, mut phone) = (laptop.clone(), laptop.clone());
+	world.delete(&mut laptop, deleted);
+	reader.catch_up(&world, &laptop);
+	reader.assert(&world, &[deleted]);
+	// What was edited apart from the deletion keeps the file that it is merged into.
+	world.edit(&mut desktop, edited, "a new version");
+	merge(&mut world, &mut desktop, deleted);
+	reader.catch_up(&world, &desktop);
+	reader.assert(&world, &[]);
+	// Of two merges of one file, the one into the smaller ID counts.
+	merge(&mut world, &mut phone, least);
+	reader.catch_up(&world, &phone);
+	reader.assert(&world, &[deleted]);
+}
+
+#[test]
 fn a_thing_that_no_folder_holds_is_gone_as_its_own_deletion_says() {
 	let mut world = World::new("no file");
 	let mut laptop = Device::default();
