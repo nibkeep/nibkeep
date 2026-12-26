@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroI64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ use crate::damage::{self, Damage};
 use crate::rows::{self, ChangeRow, RowChange};
 use crate::{StoreError, file};
 
-/// How many changes' IDs and times are kept in memory once they were read: some 8 MB. Every
+/// How many changes' IDs and times are kept in memory once they were read: some 4 MB. Every
 /// statement read from a state file needs those of its change.
 const CHANGES_KEPT: usize = 1 << 16;
 
@@ -186,27 +187,79 @@ impl Changes for MemoryChanges {
 	}
 }
 
-/// What was read of changes lately, and is kept: which change has which number, which does not
-/// change once it is committed, and the statements that changes made.
+/// The IDs and times of changes read lately, which do not change once they are committed. Each
+/// has a place that its number gives, and takes it from the change that was there: numbers
+/// follow one another, so few that are read together share one. Hash maps took five times the
+/// memory, and grew by copying themselves whole.
+#[derive(Debug, Default)]
+struct Read {
+	/// As many places as the numbers read so far need, up to [`CHANGES_KEPT`].
+	places: Vec<Option<ReadChange>>,
+	/// For the first two bytes of an ID, the place of the change read last whose ID begins so,
+	/// from 1 on, or 0: none before a change is read, and then one for each two bytes.
+	by_id: Vec<u32>,
+}
+
+/// A change in its place, with the digest of its ID.
+#[derive(Clone, Copy, Debug)]
+struct ReadChange {
+	number: NonZeroI64,
+	id: [u8; 32],
+	at: Timestamp,
+}
+
+impl Read {
+	fn place(number: i64) -> usize {
+		usize::try_from(number).unwrap_or(0) % CHANGES_KEPT
+	}
+
+	fn first_bytes(id: &[u8; 32]) -> usize {
+		usize::from(u16::from_le_bytes([id[0], id[1]]))
+	}
+
+	/// The hash and the time of the change with this number, if they are kept.
+	fn change(&self, number: i64) -> Option<(Hash, Timestamp)> {
+		let read = (*self.places.get(Self::place(number))?)?;
+		(read.number.get() == number).then(|| (Hash::from_blake3_digest(&read.id), read.at))
+	}
+
+	/// The number of a change, if it is kept.
+	fn number(&self, change: &Hash) -> Option<i64> {
+		let id = change.digest().try_into().ok()?;
+		let place = *self.by_id.get(Self::first_bytes(id))?;
+		let read = (*self
+			.places
+			.get(usize::try_from(place).ok()?.checked_sub(1)?)?)?;
+		(Hash::from_blake3_digest(&read.id) == *change).then(|| read.number.get())
+	}
+
+	fn keep(&mut self, number: i64, change: &Hash, at: Timestamp) {
+		let (Some(number), Ok(id)) = (NonZeroI64::new(number), change.digest().try_into()) else {
+			return;
+		};
+		let place = Self::place(number.get());
+		if place >= self.places.len() {
+			(self.places).resize((place + 1).next_power_of_two(), None);
+		}
+		self.places[place] = Some(ReadChange { number, id, at });
+		if self.by_id.is_empty() {
+			self.by_id = vec![0; 1 << 16];
+		}
+		self.by_id[Self::first_bytes(&id)] = u32::try_from(place + 1).unwrap_or(0);
+	}
+}
+
+/// What was read of changes lately, and is kept: their numbers, IDs and times, and the
+/// statements that they made.
 #[derive(Debug, Default)]
 struct Known {
-	numbers: HashMap<Hash, i64>,
-	changes: HashMap<i64, (Hash, Timestamp)>,
+	read: Read,
 	/// The changes whose payloads were opened, each with how many bytes its payload has, the
 	/// one asked for last at the end.
 	made: VecDeque<(i64, usize, Arc<Made>)>,
 }
 
 impl Known {
-	fn keep(&mut self, number: i64, change: Hash, at: Timestamp) {
-		if self.changes.len() >= CHANGES_KEPT {
-			self.changes.clear();
-			self.numbers.clear();
-		}
-		self.changes.insert(number, (change, at));
-		self.numbers.insert(change, number);
-	}
-
 	fn made_by(&mut self, number: i64) -> Option<Arc<Made>> {
 		let place = self.made.iter().position(|(known, ..)| *known == number)?;
 		let found = self.made.remove(place)?;
@@ -433,7 +486,7 @@ impl LogRows {
 
 impl Changes for LogRows {
 	fn number(&self, change: &Hash) -> Result<Option<i64>, StoreError> {
-		if let Some(&number) = self.known.lock().numbers.get(change) {
+		if let Some(number) = self.known.lock().read.number(change) {
 			return Ok(Some(number));
 		}
 		let Some(number) = self.number_of(ChangeId::from_hash(*change))? else {
@@ -445,7 +498,7 @@ impl Changes for LogRows {
 	}
 
 	fn change(&self, number: i64) -> Result<Option<(Hash, Timestamp)>, StoreError> {
-		if let Some(&known) = self.known.lock().changes.get(&number) {
+		if let Some(known) = self.known.lock().read.change(number) {
 			return Ok(Some(known));
 		}
 		let found: Option<(Vec<u8>, i64, u32)> = self
@@ -462,7 +515,7 @@ impl Changes for LogRows {
 		};
 		let change = self.noted(rows::digest(&id))?;
 		let at = Timestamp::new(millis.cast_unsigned(), counter);
-		self.known.lock().keep(number, change, at);
+		self.known.lock().read.keep(number, &change, at);
 		Ok(Some((change, at)))
 	}
 
@@ -470,5 +523,48 @@ impl Changes for LogRows {
 		self.made_by(number)?
 			.map(|made| made.statement(of))
 			.transpose()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn changes_read_are_kept_until_others_take_their_places() {
+		let id = |number: i64| Hash::of(&number.to_be_bytes());
+		let at = |number: i64| Timestamp::new(number.unsigned_abs(), 7);
+		let mut read = Read::default();
+		assert_eq!((read.change(1), read.number(&id(1))), (None, None));
+		let kept = i64::try_from(CHANGES_KEPT).expect("a small number");
+		for number in [1, 2, 3, 1_000, kept - 1] {
+			read.keep(number, &id(number), at(number));
+		}
+		for number in [1, 2, 3, 1_000, kept - 1] {
+			assert_eq!(read.change(number), Some((id(number), at(number))));
+			assert_eq!(read.number(&id(number)), Some(number));
+		}
+		assert_eq!((read.change(4), read.number(&id(4))), (None, None));
+		// The place of the second goes to another, by its number and by its ID.
+		read.keep(kept + 2, &id(kept + 2), at(kept + 2));
+		assert_eq!((read.change(2), read.number(&id(2))), (None, None));
+		assert_eq!(read.number(&id(kept + 2)), Some(kept + 2));
+		assert_eq!(read.places.len(), CHANGES_KEPT);
+		assert!(size_of::<Option<ReadChange>>() <= 56);
+	}
+
+	#[test]
+	fn two_changes_whose_ids_begin_alike_are_told_apart() {
+		let id = |last: u8| {
+			let mut digest = [5; 32];
+			digest[31] = last;
+			Hash::from_blake3_digest(&digest)
+		};
+		let mut read = Read::default();
+		read.keep(1, &id(1), Timestamp::new(1, 0));
+		read.keep(2, &id(2), Timestamp::new(2, 0));
+		assert_eq!(read.number(&id(2)), Some(2));
+		assert_eq!(read.number(&id(1)), None, "it is looked up again");
+		assert_eq!(read.change(1), Some((id(1), Timestamp::new(1, 0))));
 	}
 }

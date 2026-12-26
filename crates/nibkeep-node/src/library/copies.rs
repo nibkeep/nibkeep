@@ -282,6 +282,21 @@ impl Library {
 		)
 	}
 
+	/// Syncs this replica with another in this process, without a network, as `nib sync` does
+	/// with one that it found: this one connects. Benchmarks time a sync with it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the sync fails.
+	pub fn sync_in_process(
+		&mut self,
+		other: &mut Self,
+		now: &dyn Fn() -> u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		sync_in_process(self, other, now, rng)
+	}
+
 	/// What a device made from this replica, a copy's, is to take: the spaces that it holds,
 	/// but those whose drop it stated, and, as it says, the spaces given to it later or not. A
 	/// space that it was dropping, and still holds, it takes, as its blobs whose copies

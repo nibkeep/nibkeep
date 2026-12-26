@@ -617,8 +617,9 @@ pub trait Statements {
 	}
 
 	/// The names of the fields that any statement has, current or superseded, ordered. A
-	/// storage that can read them at once says so: it may then name one more that a statement
-	/// had before another with its ID took its place, which only a faulty replica makes.
+	/// storage that can read them at once says so: it may then name others too, such as one that
+	/// a statement had before another with its ID took its place, which only a faulty replica
+	/// makes.
 	///
 	/// # Errors
 	///

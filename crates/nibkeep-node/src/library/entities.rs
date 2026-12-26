@@ -342,8 +342,9 @@ pub struct Listed {
 	/// Of an entity that a search found through a link, rather than by its own words, the
 	/// entity that it was found through.
 	pub via: Option<EntityId>,
-	/// Of a folder in a list of folders as they are today, where it is.
-	pub whereabouts: Option<FolderHere>,
+	/// Of a folder in a list of folders as they are today, where it is: apart from the rest, as a
+	/// list may be of every entity of a space.
+	pub whereabouts: Option<Box<FolderHere>>,
 }
 
 /// The first entities that a search finds, and how many more there are, as
@@ -1388,7 +1389,7 @@ pub(crate) fn listed_from(
 	}
 	let ids: Vec<EntityId> = ids.into_iter().collect();
 	let fields = naming_fields(state)?;
-	let mut all = Vec::new();
+	let mut all = Vec::with_capacity(ids.len());
 	by_parts(state, &ids, (&fields, part), &mut |part, ids| {
 		all.extend(listed_in(part, types, languages, ids.iter().copied())?);
 		Ok(())
@@ -1411,7 +1412,7 @@ where
 	let entities = state.storage().entities()?;
 	let fields = naming_fields(state)?;
 	let mut seen = BTreeSet::new();
-	let mut all = Vec::new();
+	let mut all = Vec::with_capacity(entities.len());
 	by_parts(state, &entities, (&fields, part), &mut |part, entities| {
 		let mut new = Vec::new();
 		for &entity in entities {

@@ -14,6 +14,7 @@ use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_model::storage::{About, AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
 use nibkeep_model::{FieldName, Operation, Qualifiers, State, Statement, Value, fields};
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::{Changes, EncryptedDatabase, MemoryChanges, StateFile, StoreError};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
@@ -596,13 +597,16 @@ proptest! {
 		}
 		same_answers(&on_disk, &in_memory)?;
 		same_entities(on_disk.storage(), in_memory.storage())?;
-		// The file may name a field that only a statement had whose ID another has now.
+		// The file may name a field that only a statement had whose ID another has now, and names
+		// those that it numbers beforehand.
+		let numbered = [PACK, CONTENT];
 		let given: BTreeSet<&FieldName> = operations
 			.iter()
 			.filter_map(|(operation, _)| match operation {
 				Operation::Assert { statement, .. } => Some(&statement.field),
 				_ => None,
 			})
+			.chain(&numbered)
 			.collect();
 		for name in read(on_disk.storage().ordinary().field_names()) {
 			prop_assert!(given.contains(&name), "{}", name);
@@ -751,14 +755,14 @@ fn an_error_in_a_transaction_ends_it() {
 		database
 			.connection()
 			.execute(
-				"INSERT INTO statements (id, entity, field, change) VALUES (?1, 1, 1, 1)",
+				"INSERT INTO statements (id, entity, field, change) VALUES (?1, 1, 3, 1)",
 				[statement_id(1).as_bytes()],
 			)
 			.expect("inserts");
 		database
 			.connection()
 			.execute_batch(
-				"INSERT INTO fields (n, name) VALUES (1, 'org.example.x');
+				"INSERT INTO fields (n, name) VALUES (3, 'org.example.x');
 				INSERT INTO contents (n, content) VALUES (1, x'ff');",
 			)
 			.expect("inserts what it says");
