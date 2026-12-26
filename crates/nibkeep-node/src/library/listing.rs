@@ -183,7 +183,7 @@ impl Library {
 /// without regard to case, those without one last.
 fn say_where(listed: &mut [Listed], mut folders: BTreeMap<EntityId, FolderHere>) {
 	for entity in &mut *listed {
-		entity.whereabouts = folders.remove(&entity.id);
+		entity.whereabouts = folders.remove(&entity.id).map(Box::new);
 	}
 	listed.sort_by_cached_key(|entity| {
 		let path = (entity.whereabouts.as_ref()).and_then(|at| at.path.as_deref());
