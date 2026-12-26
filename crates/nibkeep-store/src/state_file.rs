@@ -253,18 +253,21 @@ const COMMIT_OF: FieldName = FieldName::from_static("std.revision-of");
 /// file's own is sealed under.
 const CONTENTS_CONTEXT: &str = "nibkeep 2026-12 contents";
 
-/// The columns that a statement is read from, in the order [`Kept::from_row`] reads them, from
-/// the tables of [`FROM_KEPT`].
-const KEPT: &str = "s.id, e.id, s.field, r.id, t.name, s.change, s.millis, s.counter,
-	s.superseded, c.content";
+/// The columns that a statement of a known entity is read from, in the order [`Kept::of`]
+/// reads them, from the tables of [`FROM_KEPT`]. Where the entity is not known, `e.id` comes
+/// after them, from [`OF_ENTITY`], as [`Kept::from_row`] reads it.
+const KEPT: &str = "s.id, s.field, r.id, t.name, s.change, s.millis, s.counter, s.superseded,
+	c.content";
 
-/// The tables that a statement is read from: the statements as `s`, and the entities, the types
-/// and the contents that go with each statement found, looked up by number. A number that no
-/// entity has reads as null, which is damage, rather than leaving the statement out.
-const FROM_KEPT: &str = "FROM statements s LEFT JOIN entities e ON e.n = s.entity
-	LEFT JOIN entities r ON r.n = s.reference
+/// The tables that a statement is read from: the statements as `s`, and the entities referred
+/// to, the types and the contents that go with each statement found, looked up by number.
+const FROM_KEPT: &str = "FROM statements s LEFT JOIN entities r ON r.n = s.reference
 	LEFT JOIN types t ON t.n = s.type
 	LEFT JOIN contents c ON c.n = s.n";
+
+/// The entity of each statement found, looked up by number. A number that no entity has reads
+/// as null, which is damage, rather than leaving the statement out.
+const OF_ENTITY: &str = "LEFT JOIN entities e ON e.n = s.entity";
 
 /// The columns that what is indexed of a statement is read from, in the order
 /// [`IndexedRow::from_row`] reads them, from the tables of [`FROM_INDEXED`].
@@ -312,10 +315,15 @@ pub struct Mark {
 struct FieldNames {
 	numbers: HashMap<FieldName, i64>,
 	names: HashMap<i64, FieldName>,
+	/// Those that the file holds nothing of, as the transaction that has begun sees it: most
+	/// of the fields that a search asks each entity for are ones that the space does not use.
+	/// Another program may add one once the transaction ended, so the next forgets them.
+	missing: HashSet<FieldName>,
 }
 
 impl FieldNames {
 	fn keep(&mut self, field: &FieldName, number: i64) {
+		self.missing.remove(field);
 		self.numbers.insert(field.clone(), number);
 		self.names.insert(number, field.clone());
 	}
@@ -323,6 +331,7 @@ impl FieldNames {
 	fn clear(&mut self) {
 		self.numbers.clear();
 		self.names.clear();
+		self.missing.clear();
 	}
 }
 
@@ -685,6 +694,7 @@ impl StateFile {
 		}
 		self.wrote.set(false);
 		self.derived.set(derived);
+		self.fields.borrow_mut().missing.clear();
 		self.cache(WRITING_CACHE_KIB);
 		let begun = self.execute("BEGIN IMMEDIATE");
 		if begun.is_err() {
@@ -750,6 +760,7 @@ impl StateFile {
 		if self.in_transaction() {
 			return read();
 		}
+		self.fields.borrow_mut().missing.clear();
 		self.execute("BEGIN DEFERRED")?;
 		let result = read();
 		// An error of the database may have ended the transaction already.
@@ -958,8 +969,6 @@ impl StateFile {
 		Ok(number)
 	}
 
-	/// The number of a field, if the file holds anything of it; `None` as a parameter finds
-	/// nothing, as [`StateFile::held_number`] says.
 	/// The statements of an entity's field, current or replaced, ordered by ID, each with
 	/// whether it is current: with one query, and a look at the change that made each.
 	pub(crate) fn all_of_field(
@@ -967,10 +976,13 @@ impl StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<(Recorded<'static>, bool)>, StoreError> {
+		let Some(held) = self.held_both(entity, field)? else {
+			return Ok(Vec::new());
+		};
 		let mut kept = self.query(
 			&format!("SELECT {KEPT} {FROM_KEPT} WHERE s.entity = ?1 AND s.field = ?2"),
-			params![self.held_number(entity)?, self.held_field(field)?],
-			Kept::from_row,
+			held,
+			|row| Kept::of(entity, row),
 		)?;
 		kept.sort_unstable_by_key(|kept| kept.id);
 		let mut all = Vec::with_capacity(kept.len());
@@ -1005,9 +1017,18 @@ impl StateFile {
 		)
 	}
 
+	/// The number of a field, if the file holds anything of it; `None` as a parameter finds
+	/// nothing, as [`StateFile::held_number`] says.
 	fn held_field(&self, field: &FieldName) -> Result<Option<i64>, StoreError> {
-		if let Some(&number) = self.fields.borrow().numbers.get(field) {
-			return Ok(Some(number));
+		let reads_one_state = self.in_transaction();
+		{
+			let known = self.fields.borrow();
+			if let Some(&number) = known.numbers.get(field) {
+				return Ok(Some(number));
+			}
+			if reads_one_state && known.missing.contains(field) {
+				return Ok(None);
+			}
 		}
 		let held = self
 			.query(
@@ -1016,10 +1037,27 @@ impl StateFile {
 				|row| row.get(0).map_err(database_error),
 			)?
 			.pop();
-		if let Some(number) = held {
-			self.fields.borrow_mut().keep(field, number);
+		match held {
+			Some(number) => self.fields.borrow_mut().keep(field, number),
+			None if reads_one_state => {
+				self.fields.borrow_mut().missing.insert(field.clone());
+			}
+			None => {}
 		}
 		Ok(held)
+	}
+
+	/// The numbers of an entity and of a field, if the file holds anything of both: if not, it
+	/// holds nothing of that entity's field, nor of what refers to the entity through it.
+	fn held_both(
+		&self,
+		entity: EntityId,
+		field: &FieldName,
+	) -> Result<Option<[i64; 2]>, StoreError> {
+		let Some(field) = self.held_field(field)? else {
+			return Ok(None);
+		};
+		Ok(self.held_number(entity)?.map(|entity| [entity, field]))
 	}
 
 	/// The name of the field with this number.
@@ -1124,15 +1162,28 @@ impl StateFile {
 			.pop())
 	}
 
-	/// The statements that `found`, which follows the tables of [`FROM_KEPT`], finds with
-	/// `parameters`, ordered by ID.
+	/// The statements that `found`, which follows the tables of [`FROM_KEPT`] and
+	/// [`OF_ENTITY`], finds with `parameters`, ordered by ID.
 	fn recorded_in(
 		&self,
 		found: &str,
 		parameters: impl rusqlite::Params,
 	) -> Result<Vec<Recorded<'static>>, StoreError> {
-		let sql = format!("SELECT {KEPT} {FROM_KEPT} {found}");
+		let sql = format!("SELECT {KEPT}, e.id {FROM_KEPT} {OF_ENTITY} {found}");
 		let kept = self.query(&sql, parameters, Kept::from_row)?;
+		self.recorded_of(kept)
+	}
+
+	/// The statements of an entity that `found`, which follows the tables of [`FROM_KEPT`],
+	/// finds with `parameters`, ordered by ID.
+	fn recorded_for(
+		&self,
+		entity: EntityId,
+		found: &str,
+		parameters: impl rusqlite::Params,
+	) -> Result<Vec<Recorded<'static>>, StoreError> {
+		let sql = format!("SELECT {KEPT} {FROM_KEPT} {found}");
+		let kept = self.query(&sql, parameters, |row| Kept::of(entity, row))?;
 		self.recorded_of(kept)
 	}
 
@@ -1616,7 +1667,7 @@ fn type_in(statement: &Statement) -> Option<&str> {
 	}
 }
 
-/// A statement as its rows keep it, from the columns [`KEPT`].
+/// A statement as its rows keep it.
 struct Kept {
 	id: StatementId,
 	entity: EntityId,
@@ -1636,9 +1687,15 @@ struct Kept {
 }
 
 impl Kept {
+	/// From the columns [`KEPT`], and the ID of its entity after them.
 	fn from_row(row: &Row<'_>) -> Result<Self, StoreError> {
-		let reference: Option<Vec<u8>> = row.get(3).map_err(database_error)?;
-		let of_type: Option<String> = row.get(4).map_err(database_error)?;
+		Self::of(entity_id(row, 9)?, row)
+	}
+
+	/// The statement of an entity, from the columns [`KEPT`].
+	fn of(entity: EntityId, row: &Row<'_>) -> Result<Self, StoreError> {
+		let reference: Option<Vec<u8>> = row.get(2).map_err(database_error)?;
+		let of_type: Option<String> = row.get(3).map_err(database_error)?;
 		let told = match (reference, of_type) {
 			(Some(bytes), _) => Some(Value::Reference(EntityId::from_bytes(id_from(bytes)?))),
 			(None, Some(name)) => Some(Value::Text(name)),
@@ -1646,13 +1703,13 @@ impl Kept {
 		};
 		Ok(Self {
 			id: statement_id(row, 0)?,
-			entity: entity_id(row, 1)?,
-			field: row.get(2).map_err(database_error)?,
+			entity,
+			field: row.get(1).map_err(database_error)?,
 			told,
-			change: row.get(5).map_err(database_error)?,
-			at: time_from(row, 6)?,
-			superseded: row.get(8).map_err(database_error)?,
-			content: row.get(9).map_err(database_error)?,
+			change: row.get(4).map_err(database_error)?,
+			at: time_from(row, 5)?,
+			superseded: row.get(7).map_err(database_error)?,
+			content: row.get(8).map_err(database_error)?,
 		})
 	}
 }
@@ -1812,9 +1869,12 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<StatementId>, StoreError> {
+		let Some(held) = self.held_both(entity, field)? else {
+			return Ok(Vec::new());
+		};
 		self.query(
 			"SELECT id FROM statements WHERE entity = ?1 AND field = ?2 ORDER BY id",
-			params![self.held_number(entity)?, self.held_field(field)?],
+			held,
 			|row| statement_id(row, 0),
 		)
 	}
@@ -1873,8 +1933,8 @@ impl Statements for StateFile {
 			),
 			[self.held_number(entity)?],
 			|row| {
-				let again: bool = row.get(10).map_err(database_error)?;
-				Ok((Kept::from_row(row)?, again))
+				let again: bool = row.get(9).map_err(database_error)?;
+				Ok((Kept::of(entity, row)?, again))
 			},
 		)?;
 		let mut whole = Vec::with_capacity(rows.len());
@@ -1939,10 +1999,10 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.recorded_in(
-			"WHERE s.field = ?2 AND s.reference = ?1",
-			params![self.held_number(entity)?, self.held_field(field)?],
-		)
+		let Some(held) = self.held_both(entity, field)? else {
+			return Ok(Vec::new());
+		};
+		self.recorded_in("WHERE s.field = ?2 AND s.reference = ?1", held)
 	}
 
 	fn is_referred_to_in(&self, entity: EntityId, field: &FieldName) -> Result<bool, StoreError> {
@@ -1957,10 +2017,11 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.recorded_in(
-			"WHERE s.entity = ?1 AND s.field = ?2 AND s.superseded IS NULL",
-			params![self.held_number(entity)?, self.held_field(field)?],
-		)
+		let Some(held) = self.held_both(entity, field)? else {
+			return Ok(Vec::new());
+		};
+		let found = "WHERE s.entity = ?1 AND s.field = ?2 AND s.superseded IS NULL";
+		self.recorded_for(entity, found, held)
 	}
 
 	fn current_of_entity(&self, entity: EntityId) -> Result<Vec<Recorded<'_>>, StoreError> {
@@ -1969,7 +2030,7 @@ impl Statements for StateFile {
 			"WHERE s.entity = ?1 AND s.superseded IS NULL
 				AND s.field IN ({FIELDS_OF} SELECT field FROM held WHERE field IS NOT NULL)"
 		);
-		self.recorded_in(&found, [self.held_number(entity)?])
+		self.recorded_for(entity, &found, [self.held_number(entity)?])
 	}
 
 	fn current_referring_to(
@@ -1977,10 +2038,11 @@ impl Statements for StateFile {
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<Recorded<'_>>, StoreError> {
-		self.recorded_in(
-			"WHERE s.field = ?2 AND s.reference = ?1 AND s.superseded IS NULL",
-			params![self.held_number(entity)?, self.held_field(field)?],
-		)
+		let Some(held) = self.held_both(entity, field)? else {
+			return Ok(Vec::new());
+		};
+		let found = "WHERE s.field = ?2 AND s.reference = ?1 AND s.superseded IS NULL";
+		self.recorded_in(found, held)
 	}
 
 	fn current_in_field(&self, field: &FieldName) -> Result<Vec<Recorded<'_>>, StoreError> {
@@ -2056,7 +2118,7 @@ impl Statements for StateFile {
 		parameters.extend(numbers.into_iter().map(rusqlite::types::Value::from));
 		let kept = self.query(
 			&format!(
-				"SELECT {KEPT} FROM entities e CROSS JOIN statements s ON s.entity = e.n
+				"SELECT {KEPT}, e.id FROM entities e CROSS JOIN statements s ON s.entity = e.n
 					LEFT JOIN entities r ON r.n = s.reference
 					LEFT JOIN types t ON t.n = s.type
 					LEFT JOIN contents c ON c.n = s.n
@@ -3237,6 +3299,62 @@ mod tests {
 			[kept.id]
 		);
 		drop(state);
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	/// A field that the file does not know is looked for once in a transaction, however many
+	/// entities are asked for it, and again in the next, as another program may add it.
+	#[test]
+	fn a_missing_field_is_looked_for_once_in_each_transaction() {
+		let (directory, mut state) = opened("missing-field");
+		let mut other = open(&directory, &TestRng::new("missing-field").key(), "other");
+		let [known, missing]: [FieldName; 2] =
+			["org.nibkeep.known", "org.nibkeep.missing"].map(|name| name.parse().expect("a name"));
+		let put = |state: &mut StateFile, id: u8, of: EntityId, field: &FieldName| {
+			let id = StatementId::from_random_bytes([id; 16]);
+			let statement = Statement::new(id, of, field.clone(), Value::Integer(1));
+			state.begin().expect("begins");
+			state.put(&statement, made(1)).expect("puts");
+			state.commit().expect("commits");
+			id
+		};
+		for n in 0..9 {
+			put(&mut state, n, entity(n), &known);
+		}
+		let found = |state: &StateFile, of: EntityId| -> Vec<StatementId> {
+			let found = state.current_of_field(of, &missing).expect("reads");
+			found.iter().map(|each| each.statement.id).collect()
+		};
+		let read = |entities: u8| {
+			let before = state.steps();
+			let read: Result<(), StoreError> = state.reading(|| {
+				for n in 0..entities {
+					assert_eq!(found(&state, entity(n)), []);
+					assert_eq!(state.referring_in(entity(n), &missing)?, []);
+				}
+				Ok(())
+			});
+			read.expect("reads");
+			state.steps() - before
+		};
+		assert_eq!(read(9), read(1));
+
+		let added = put(&mut other, 10, entity(0), &missing);
+		let read: Result<_, StoreError> = state.reading(|| Ok(found(&state, entity(0))));
+		assert_eq!(read.expect("reads"), [added]);
+		assert_eq!(found(&state, entity(0)), [added]);
+
+		// One that the transaction adds itself is no longer missing in it.
+		let own: FieldName = "org.nibkeep.own".parse().expect("a name");
+		state.begin().expect("begins");
+		let of_own = |state: &StateFile| state.of_field(entity(1), &own).expect("reads");
+		assert_eq!(of_own(&state), []);
+		let id = StatementId::from_random_bytes([11; 16]);
+		let statement = Statement::new(id, entity(1), own.clone(), Value::Integer(1));
+		state.put(&statement, made(1)).expect("puts");
+		assert_eq!(of_own(&state), [id]);
+		state.commit().expect("commits");
+		drop((state, other));
 		let _ = fs::remove_dir_all(directory);
 	}
 
