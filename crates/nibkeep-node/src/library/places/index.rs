@@ -1270,6 +1270,21 @@ impl Index {
 		)
 	}
 
+	/// Takes in the folders of a place that were renamed.
+	pub(crate) fn take_renamed(
+		&self,
+		folder: EntityId,
+		renamed: &[(String, String)],
+	) -> Result<(), NodeError> {
+		self.take(
+			folder,
+			&Taking {
+				renamed,
+				..Taking::default()
+			},
+		)
+	}
+
 	/// Takes in what a place holds from now on, at once.
 	pub(crate) fn take(&self, folder: EntityId, taking: &Taking<'_>) -> Result<(), NodeError> {
 		if taking.renamed.is_empty()

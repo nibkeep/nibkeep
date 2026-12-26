@@ -29,6 +29,7 @@ use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
 use super::index::{Arrivals, Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
 use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
+use super::pace::Turn;
 use super::repositories::{Plan, Scope};
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
@@ -220,7 +221,7 @@ impl Library {
 		let whole = whole || (commit.takes_all() && commit.force && compared.skipped.is_empty());
 		// What each change records, sealed into the store first.
 		let files = self.sealing_together(space, |library| {
-			library.seal_copies(space, chosen, (&purged, false), (wall_millis, rng))
+			library.seal_copies(space, chosen, (&purged, None), (wall_millis, rng))
 		})?;
 		let taking = Takes {
 			files,
@@ -663,17 +664,21 @@ impl Library {
 	}
 
 	/// Seals the copies of the changes chosen into the store; a copy that changed or went since
-	/// it was looked at, or holds purged content, is left for the next commit. In a `live`
-	/// place, each is read as [`SavedFile`] does.
+	/// it was looked at, or holds purged content, is left for the next commit. In a live
+	/// place, each is read as [`SavedFile`] does, and once the `turn` is over, the rest is left
+	/// too, but for the first.
 	pub(super) fn seal_copies(
 		&mut self,
 		space: SpaceId,
 		chosen: Vec<Pending>,
-		(purged, live): (&Purged, bool),
+		(purged, turn): (&Purged, Option<Turn<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Vec<ToRecord>, NodeError> {
 		let mut files = Vec::with_capacity(chosen.len());
 		for pending in chosen {
+			if !files.is_empty() && turn.is_some_and(|turn| turn.is_over()) {
+				break;
+			}
 			let seals = match &pending.change {
 				Change::New | Change::Edited | Change::Unknown => true,
 				// A move of a copy whose content settles a clash records that content too.
@@ -693,7 +698,7 @@ impl Library {
 						}
 						_ => None,
 					};
-					match self.seal_copy(space, at, (secret, before, live), (wall_millis, rng)) {
+					match self.seal_copy(space, at, (secret, before, turn), (wall_millis, rng)) {
 						Ok(sealed) if !purged.contains(&sealed.hash, secret) => Some(sealed),
 						// A copy that changed or went since it was looked at, as an editor's
 						// files do, is left for the next commit, and so is purged content.
@@ -791,16 +796,15 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		at: &Found,
-		(secret, before, live): (bool, Option<Before<'_>>, bool),
+		(secret, before, turn): (bool, Option<Before<'_>>, Option<Turn<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Sealed, NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let file = open_found(at).map_err(NodeError::file(&at.on_disk))?;
 		let metadata = file.metadata().map_err(NodeError::file(&at.on_disk))?;
-		let file = if live {
-			SavedFile::new(at, file).map_err(NodeError::file(&at.on_disk))?
-		} else {
-			SavedFile::Plain(file, None)
+		let file = match turn {
+			Some(turn) => SavedFile::new(at, file, turn).map_err(NodeError::file(&at.on_disk))?,
+			None => SavedFile::as_it_is(file),
 		};
 		let mut reading = Headed {
 			inner: file,

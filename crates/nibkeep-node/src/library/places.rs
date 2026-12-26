@@ -56,6 +56,7 @@ use self::index::{
 use self::locate::{
 	Blocked, Listings, Located, goes_through_folders, located, located_in, place_for_new, respelled,
 };
+use self::pace::{Basis, Pacing};
 pub use self::repositories::{CloneFolder, GitRepository, RecordedRepository, ToClone};
 use self::state::{FolderState, clash_of, joined, read_state, split};
 use super::Library;
@@ -2008,7 +2009,18 @@ impl Library {
 		index: &Index,
 		purged: &Purged,
 	) -> Result<FolderState, NodeError> {
-		let state = self.folder_state_known(space, folder, index)?;
+		self.state_in_line_from(space, (folder, root), index, (purged, None))
+	}
+
+	/// The state that [`Library::state_in_line`] returns, for a pass of a live place.
+	fn state_in_line_from(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		index: &Index,
+		(purged, pacing): (&Purged, Option<&Pacing<'_>>),
+	) -> Result<FolderState, NodeError> {
+		let state = self.recalled_state(space, folder, index, pacing)?;
 		if state.gone {
 			return Err(NodeError::NoPlaceHere(folder.to_string()));
 		}
@@ -2018,6 +2030,51 @@ impl Library {
 			return Ok(state);
 		}
 		self.folder_state_known(space, folder, index)
+	}
+
+	/// The state that [`Library::folder_state_known`] reads, but the one that the paces of a live
+	/// place remember, if the library holds just what it held when that was read.
+	fn recalled_state(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		index: &Index,
+		pacing: Option<&Pacing<'_>>,
+	) -> Result<FolderState, NodeError> {
+		if let Some(pacing) = pacing
+			&& let Some(state) = pacing.recall(&self.basis(space, folder)?)
+		{
+			return Ok(state);
+		}
+		self.folder_state_known(space, folder, index)
+	}
+
+	/// Has the paces of a live place remember the state of its folder, for the next pass, or
+	/// the next part of this one.
+	fn remember_state(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		state: FolderState,
+		pacing: &Pacing<'_>,
+	) -> Result<(), NodeError> {
+		let basis = self.basis(space, folder)?;
+		if basis.heads.get(&space) == Some(&state.read_up_to) {
+			pacing.remember(basis, state);
+		}
+		Ok(())
+	}
+
+	/// What the state of a folder is read from, as the library has it now.
+	fn basis(&self, space: SpaceId, folder: EntityId) -> Result<Basis, NodeError> {
+		let heads = (self.spaces.keys())
+			.map(|&held| Ok((held, self.heads_of(held)?)))
+			.collect::<Result<_, NodeError>>()?;
+		Ok(Basis {
+			folder,
+			heads,
+			unlocked: self.secrets_unlocked(space),
+		})
 	}
 
 	/// Takes into the index what comparing a place's copy found: copies that hold a version of

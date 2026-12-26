@@ -6,10 +6,14 @@
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_log::ChangeId;
+
+use super::state::FolderState;
 use super::walk::Found;
 
 /// How long a file rests before its first save is recorded, so that a program that saves in
@@ -43,10 +47,25 @@ const TELLS_WRITERS: bool = cfg!(windows);
 /// How the files of a live place are being saved, which tells when each is due to be recorded:
 /// whoever keeps the place in step holds it from one pass to the next. It knows only what it
 /// saw, so with a new one the first save of each file is due once the file has rested.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Paces {
 	/// The files and folders with changes not recorded yet, or recorded just now, by path.
 	files: BTreeMap<String, Pace>,
+	/// The files that programs have open for writing, by path, where whoever keeps the place in
+	/// step was told so.
+	open: Option<BTreeSet<String>>,
+	/// What the folder held at the last pass, with what that was read from.
+	state: Option<(Basis, FolderState)>,
+}
+
+/// What tells whether a folder's state is still as it was read: the changes that the library
+/// holds, told by the last ones of every space, as what moved to another is shown there.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Basis {
+	pub(super) folder: EntityId,
+	pub(super) heads: BTreeMap<SpaceId, BTreeSet<ChangeId>>,
+	/// Whether the space's secrets were unlocked.
+	pub(super) unlocked: bool,
 }
 
 impl Paces {
@@ -65,6 +84,18 @@ impl Paces {
 			.map(Pace::next_look)
 			.min()
 	}
+
+	/// Takes in which files programs have open for writing, by path in the place, as the system
+	/// told; `None` if it did not tell, when each file is asked about where that can be done.
+	pub fn set_open(&mut self, open: Option<BTreeSet<String>>) {
+		self.open = open;
+	}
+
+	/// Forgets what the folder held at the last pass, which takes memory. The next pass reads it
+	/// anew.
+	pub(crate) fn forget_state(&mut self) {
+		self.state = None;
+	}
 }
 
 /// What the file system says of a file, by which a save is told from the one before: its
@@ -75,6 +106,8 @@ type Facts = Option<(u64, Option<i64>)>;
 #[derive(Clone, Debug)]
 struct Pace {
 	facts: Facts,
+	/// The least rest before it is recorded at all.
+	least_rest: Duration,
 	/// Since when it is as `facts` say.
 	since: Instant,
 	/// When the first change was seen that is not recorded.
@@ -96,6 +129,7 @@ impl Pace {
 	fn new(facts: Facts, now: Instant) -> Self {
 		Self {
 			facts,
+			least_rest: FIRST_REST,
 			since: now,
 			begun: now,
 			free: now,
@@ -108,9 +142,16 @@ impl Pace {
 	}
 
 	/// Takes in how the file is at `now`, with a change that is not recorded, and returns
-	/// whether it was saved since the last look.
-	fn look(&mut self, facts: Facts, now: Instant) -> bool {
+	/// whether it was saved since the last look. `tells` says whether the system tells that a
+	/// program has it open for writing.
+	fn look(&mut self, facts: Facts, tells: bool, now: Instant) -> bool {
 		self.seen = true;
+		let is_large = facts.is_some_and(|(length, _)| length > LARGE);
+		self.least_rest = if is_large && !tells {
+			LARGE_REST
+		} else {
+			FIRST_REST
+		};
 		if !self.unrecorded {
 			self.unrecorded = true;
 			self.begun = now;
@@ -125,25 +166,15 @@ impl Pace {
 		is_saved
 	}
 
-	/// The least rest before the file is recorded at all.
-	fn least_rest(&self) -> Duration {
-		let is_large = self.facts.is_some_and(|(length, _)| length > LARGE);
-		if is_large && !TELLS_WRITERS {
-			LARGE_REST
-		} else {
-			FIRST_REST
-		}
-	}
-
 	/// When the file is due, if it stays as it is, and no program has it open for writing.
 	fn due_at(&self) -> Instant {
-		let rested = self.since + self.least_rest();
+		let rested = self.since + self.least_rest;
 		match self.recorded {
 			// One that never rests is due all the same.
 			None => rested.min(self.free + 2 * GAPS[0]),
 			Some((last, times)) => {
 				let gap = GAPS[times.clamp(1, GAPS.len()) - 1];
-				let stopped = self.since + LAST_REST.max(self.least_rest());
+				let stopped = self.since + LAST_REST.max(self.least_rest);
 				let never_rests = self.free.max(last) + 2 * gap;
 				(last + gap).max(rested).min(stopped).min(never_rests)
 			}
@@ -175,36 +206,114 @@ impl Pace {
 	}
 }
 
-/// The paces of a place's files during one pass.
-#[derive(Debug)]
+/// How long a pass may take over each of its long parts, and what stops it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Limits<'a> {
+	/// How long it records what was saved, and how long it writes what arrived, at most, but for
+	/// the first file.
+	pub(super) share: Option<Duration>,
+	/// Whether the program that runs it ends.
+	pub(super) stop: Option<&'a dyn Fn() -> bool>,
+	/// Whether it takes what the folders list of the files, rather than look at each.
+	pub(super) glances: bool,
+}
+
+impl<'a> Limits<'a> {
+	/// Begins a part of the pass.
+	fn turn(self) -> Turn<'a> {
+		Turn {
+			ends: self.share.map(|share| Instant::now() + share),
+			stop: self.stop,
+		}
+	}
+}
+
+/// A part of a pass under way.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Turn<'a> {
+	ends: Option<Instant>,
+	stop: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Turn<'_> {
+	/// Whether the program that runs the pass ends, so that not even a file is read to its end.
+	pub(crate) fn is_stopped(&self) -> bool {
+		self.stop.is_some_and(|stop| stop())
+	}
+
+	/// Whether the rest is left for the next pass.
+	pub(super) fn is_over(&self) -> bool {
+		self.ends.is_some_and(|ends| Instant::now() >= ends) || self.is_stopped()
+	}
+}
+
+/// How one pass of a live place goes about the programs that save its files.
 pub(super) struct Pacing<'a> {
-	paces: RefCell<&'a mut Paces>,
+	/// The paces of the files, unless all that was saved is recorded at once.
+	paces: Option<RefCell<&'a mut Paces>>,
 	now: Instant,
+	limits: Limits<'a>,
 }
 
 impl<'a> Pacing<'a> {
-	/// Begins a pass at `now`.
-	pub(super) fn begin(paces: &'a mut Paces, now: Instant) -> Self {
-		for pace in paces.files.values_mut() {
-			pace.seen = false;
+	/// Begins a pass within `limits`, with the paces of the files and what time it is, unless
+	/// all that was saved is recorded at once.
+	pub(super) fn begin(paces: Option<(&'a mut Paces, Instant)>, limits: Limits<'a>) -> Self {
+		let now = (paces.as_ref()).map_or_else(Instant::now, |(_, now)| *now);
+		let paces = paces.map(|(paces, _)| {
+			for pace in paces.files.values_mut() {
+				pace.seen = false;
+			}
+			RefCell::new(paces)
+		});
+		Self { paces, now, limits }
+	}
+
+	/// Whether it takes what the folders list of the files, rather than look at each.
+	pub(super) const fn glances(&self) -> bool {
+		self.limits.glances
+	}
+
+	/// Takes what the folder held when it was read last, by this pass or by the one before, if
+	/// it was read from what is there now, `basis`.
+	pub(super) fn recall(&self, basis: &Basis) -> Option<FolderState> {
+		let (read_from, state) = self.paces.as_ref()?.borrow_mut().state.take()?;
+		(read_from == *basis).then_some(state)
+	}
+
+	/// Keeps what the folder holds, read from `basis`. The merges of branches, and what is
+	/// sealed, depend on the place's copy too, so those are read anew.
+	pub(super) fn remember(&self, basis: Basis, state: FolderState) {
+		if let Some(paces) = &self.paces
+			&& state.branched.is_empty()
+			&& state.sealed.is_empty()
+		{
+			paces.borrow_mut().state = Some((basis, state));
 		}
-		Self {
-			paces: RefCell::new(paces),
-			now,
-		}
+	}
+
+	/// Begins one of the long parts of the pass.
+	pub(super) fn turn(&self) -> Turn<'a> {
+		self.limits.turn()
 	}
 
 	/// Whether the change of a file is due to be recorded: `found` is what is there now,
 	/// if it is not gone.
 	pub(super) fn is_due(&self, path: &str, found: Option<&Found>) -> bool {
+		let Some(paces) = &self.paces else {
+			return true;
+		};
 		let facts = found.map(|found| (found.size, found.modified));
-		let mut paces = self.paces.borrow_mut();
-		let pace =
-			(paces.files.entry(path.to_owned())).or_insert_with(|| Pace::new(facts, self.now));
-		let is_saved = pace.look(facts, self.now);
+		let mut paces = paces.borrow_mut();
+		let Paces { files, open, .. } = &mut **paces;
+		let pace = (files.entry(path.to_owned())).or_insert_with(|| Pace::new(facts, self.now));
+		let is_saved = pace.look(facts, TELLS_WRITERS || open.is_some(), self.now);
 		let is_due = self.now >= pace.due_at();
 		if is_due || (is_saved && pace.open.is_some()) {
-			let is_open = found.is_some_and(|found| is_open_for_writing(&found.on_disk));
+			let is_open = found.is_some_and(|found| match open {
+				Some(open) => open.contains(path),
+				None => is_open_for_writing(&found.on_disk),
+			});
 			if !is_open && pace.open.is_some() {
 				pace.free = self.now;
 			}
@@ -225,11 +334,14 @@ impl<'a> Pacing<'a> {
 
 	/// Whether the change of a folder is due: that it `is_there` now, or gone.
 	pub(super) fn is_folder_due(&self, path: &str, is_there: bool) -> bool {
+		let Some(paces) = &self.paces else {
+			return true;
+		};
 		let facts = is_there.then_some((0, None));
-		let mut paces = self.paces.borrow_mut();
+		let mut paces = paces.borrow_mut();
 		let pace =
 			(paces.files.entry(format!("{path}/"))).or_insert_with(|| Pace::new(facts, self.now));
-		pace.look(facts, self.now);
+		pace.look(facts, true, self.now);
 		let is_due = self.now >= pace.due_at();
 		// Nothing keeps a folder's change from being recorded.
 		pace.unrecorded &= !is_due;
@@ -238,8 +350,10 @@ impl<'a> Pacing<'a> {
 
 	/// Notes that the change at a path was recorded, whose path ends in `/` if it is a folder.
 	pub(super) fn recorded(&self, path: &str) {
-		let mut paces = self.paces.borrow_mut();
-		if let Some(pace) = paces.files.get_mut(path) {
+		let Some(paces) = &self.paces else {
+			return;
+		};
+		if let Some(pace) = paces.borrow_mut().files.get_mut(path) {
 			let times = pace.recorded.map_or(0, |(_, times)| times);
 			pace.recorded = Some((self.now, times.saturating_add(1)));
 			pace.unrecorded = false;
@@ -251,7 +365,10 @@ impl<'a> Pacing<'a> {
 	/// left, as one put back as it was.
 	pub(super) fn end(self) {
 		let now = self.now;
-		self.paces.into_inner().files.retain(|_, pace| {
+		let Some(paces) = self.paces else {
+			return;
+		};
+		paces.into_inner().files.retain(|_, pace| {
 			if pace.unrecorded && pace.seen {
 				return true;
 			}
@@ -278,6 +395,10 @@ fn is_open_for_writing(path: &Path) -> bool {
 mod tests {
 	use super::*;
 
+	fn paced(paces: &mut Paces, now: Instant) -> Pacing<'_> {
+		Pacing::begin(Some((paces, now)), Limits::default())
+	}
+
 	/// When, in seconds from the start, a file is recorded that is saved at these seconds, by
 	/// a program that closes it each time.
 	fn recorded_at(saves: &[u64]) -> Vec<u64> {
@@ -292,7 +413,7 @@ mod tests {
 				last_save = Some(second);
 				clean = false;
 			}
-			let pacing = Pacing::begin(&mut paces, start + Duration::from_secs(second));
+			let pacing = paced(&mut paces, start + Duration::from_secs(second));
 			let found = Found {
 				size: 1,
 				modified: last_save.and_then(|second| i64::try_from(second).ok()),
@@ -342,7 +463,7 @@ mod tests {
 		let mut now = start;
 		let mut waits = Vec::new();
 		for _ in 0..9 {
-			let pacing = Pacing::begin(&mut paces, now);
+			let pacing = paced(&mut paces, now);
 			pacing.is_due("secret.env", None);
 			pacing.end();
 			let next = paces.next_look().expect("still to record");
@@ -366,12 +487,12 @@ mod tests {
 	fn a_change_that_was_undone_is_forgotten() {
 		let mut paces = Paces::new();
 		let now = Instant::now();
-		let pacing = Pacing::begin(&mut paces, now);
+		let pacing = paced(&mut paces, now);
 		assert!(!pacing.is_due("gone.txt", None));
 		assert!(!pacing.is_folder_due("gone", false));
 		pacing.end();
 		assert_eq!(paces.next_look(), Some(now + FIRST_REST));
-		Pacing::begin(&mut paces, now + Duration::from_secs(1)).end();
+		paced(&mut paces, now + Duration::from_secs(1)).end();
 		assert_eq!(paces.next_look(), None);
 	}
 

@@ -21,20 +21,22 @@ use nibkeep_base::{EntityId, Hash};
 use super::Change;
 use super::compare::PendingFolder;
 use super::index::{Entry, HeldFolder, Version};
+use super::pace::Turn;
 use super::state::{FolderState, joined, split};
 use super::walk::{Found, FoundKind, Number, hash_found, hash_saved};
 
 /// The hashes of files that were read, each once.
-#[derive(Debug, Default)]
-pub(super) struct Hashes {
+#[derive(Default)]
+pub(super) struct Hashes<'a> {
 	read: RefCell<BTreeMap<String, Result<Hash, String>>>,
-	/// Whether they are read as [`walk::SavedFile`](super::walk::SavedFile) does.
-	saved: bool,
+	/// Whose turn they are read in, as [`walk::SavedFile`](super::walk::SavedFile) does, where
+	/// programs save them meanwhile.
+	saved: Option<Turn<'a>>,
 }
 
-impl Hashes {
-	/// With none read yet: of files that programs save meanwhile, if `saved`.
-	pub(super) fn new(saved: bool) -> Self {
+impl<'a> Hashes<'a> {
+	/// With none read yet: in the turn `saved`, of files that programs save meanwhile.
+	pub(super) fn new(saved: Option<Turn<'a>>) -> Self {
 		Self {
 			read: RefCell::default(),
 			saved,
@@ -46,10 +48,9 @@ impl Hashes {
 		if let Some(known) = self.read.borrow().get(path) {
 			return known.clone();
 		}
-		let hash = if self.saved {
-			hash_saved(at)
-		} else {
-			hash_found(at)
+		let hash = match self.saved {
+			Some(turn) => hash_saved(at, turn),
+			None => hash_found(at),
 		};
 		let hash = hash.map_err(|error| error.to_string());
 		self.read.borrow_mut().insert(path.to_owned(), hash.clone());
@@ -71,7 +72,7 @@ pub(super) struct OnDisk<'a> {
 	/// Whether there is a folder at a path that the walk did not go into, as `.nibignore`
 	/// names it or it cannot be read.
 	pub(super) is_there: &'a dyn Fn(&str) -> bool,
-	pub(super) hashes: &'a Hashes,
+	pub(super) hashes: &'a Hashes<'a>,
 }
 
 /// Files on the disk of one name, each with its path, by size, and the links of that name.
@@ -528,7 +529,7 @@ impl Recorded<'_> {
 
 /// Whether the file found at a path holds the version of an entry, reading it only if it has
 /// the same size.
-fn holds_version(path: &str, found: &Found, entry: &Entry, hashes: &Hashes) -> bool {
+fn holds_version(path: &str, found: &Found, entry: &Entry, hashes: &Hashes<'_>) -> bool {
 	match (&entry.version, &found.kind) {
 		(Version::Link { target }, FoundKind::Link(there)) => target == there,
 		(Version::File { content, .. }, FoundKind::File) => {

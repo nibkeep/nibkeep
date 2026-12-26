@@ -813,10 +813,19 @@ fn after(start: Instant, seconds: u64) -> Instant {
 
 /// One pass of a device's live place at a moment, which records only what is due.
 fn paced(devices: &mut Devices, device: usize, paces: &mut Paces, now: Instant) -> KeptInStep {
+	keep(devices, device, Keeping::new().paced(paces, now))
+}
+
+/// A paced pass that takes what the folders list of the files, where they do.
+fn glance(devices: &mut Devices, device: usize, paces: &mut Paces, now: Instant) -> KeptInStep {
+	keep(devices, device, Keeping::new().paced(paces, now).glancing())
+}
+
+/// A pass of a device's live place that leaves nothing waiting.
+fn keep(devices: &mut Devices, device: usize, keeping: Keeping<'_>) -> KeptInStep {
 	let at = devices.tick();
 	let library = &mut devices.libraries[device];
 	let personal = library.personal_space();
-	let keeping = Keeping::new().paced(paces, now);
 	let kept = library
 		.keep_in_step(personal, devices.folder, keeping, at, &mut devices.rng)
 		.expect("keeps in step");
@@ -1047,7 +1056,8 @@ fn paced_saves_at_random(seeds: std::ops::Range<u32>) {
 		// Every file as it is when it is recorded stays in the history.
 		let mut round = |devices: &mut Devices, device: usize, now: Instant| {
 			let was = held(devices, device);
-			let kept = paced(devices, device, &mut paces[device], now);
+			let pass = if device == THIRD { glance } else { paced };
+			let kept = pass(devices, device, &mut paces[device], now);
 			for recorded in &kept.recorded {
 				if matches!(recorded.change, Change::New | Change::Edited) {
 					saved.extend(was.get(&recorded.path).cloned());
@@ -1179,4 +1189,112 @@ fn what_is_still_being_saved_moves_once_it_rests() {
 	settle_all(&mut devices, &both);
 	assert_eq!(devices.read(DESK, "b.md"), "a, saved\n");
 	assert_eq!(devices.read(DESK, "out/b.md"), "b, saved\n");
+}
+
+#[test]
+fn passes_with_one_memory_see_what_changed_since_the_last() {
+	let files: [(&str, &[u8]); 3] = [("a.md", b"a\n"), ("b.md", b"b\n"), ("in/c.md", b"c\n")];
+	let mut devices = live("in step, remembering", 2, &[LAPTOP, DESK], &files);
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	let mut second = 0;
+	let mut look = |devices: &mut Devices| {
+		second += 60;
+		let mut kept = glance(devices, LAPTOP, &mut paces, after(start, second));
+		if !kept.resting.is_empty() {
+			assert_empty!(kept.recorded);
+			kept = glance(devices, LAPTOP, &mut paces, after(start, second + 2));
+		}
+		kept
+	};
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	// What is saved here: in a file of the same size, in a new one, and by a deletion.
+	devices.write(LAPTOP, "a.md", b"A\n");
+	assert_eq!(
+		look(&mut devices).recorded,
+		[change("a.md", Change::Edited)]
+	);
+	devices.write(LAPTOP, "in/d.md", b"d\n");
+	assert_eq!(
+		look(&mut devices).recorded,
+		[change("in/d.md", Change::New)]
+	);
+	devices.delete(LAPTOP, "b.md");
+	assert_eq!(
+		look(&mut devices).recorded,
+		[change("b.md", Change::Deleted)]
+	);
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	// What another device recorded.
+	settle_all(&mut devices, &[DESK]);
+	devices.write(DESK, "in/c.md", b"c, on the desk\n");
+	pass(&mut devices, DESK);
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	devices.sync_all();
+	assert_eq!(look(&mut devices).updated.written, ["in/c.md"]);
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	// What another program on this device recorded in the space, which this one was not told of.
+	devices.write(LAPTOP, "e.md", b"e\n");
+	devices.with_another_program(LAPTOP, |devices| {
+		let recorded = pass(devices, LAPTOP).recorded;
+		assert_eq!(recorded, [change("e.md", Change::New)]);
+	});
+	assert_eq!(look(&mut devices), KeptInStep::default());
+	devices.write(LAPTOP, "e.md", b"E\n");
+	assert_eq!(
+		look(&mut devices).recorded,
+		[change("e.md", Change::Edited)]
+	);
+}
+
+#[test]
+fn a_pass_whose_time_is_over_leaves_the_rest_to_the_next() {
+	let both = [LAPTOP, DESK];
+	let mut devices = live("in step, for a while", 2, &both, &[("stays", b"")]);
+	let names: Vec<String> = (0..5).map(|which| format!("in/{which}.md")).collect();
+	for name in &names {
+		devices.write(LAPTOP, name, name.as_bytes());
+	}
+	let for_no_time = |devices: &mut Devices, device: usize, stop: &dyn Fn() -> bool| {
+		let at = devices.tick();
+		let library = &mut devices.libraries[device];
+		let personal = library.personal_space();
+		let keeping = Keeping::new().for_at_most(Duration::ZERO, stop);
+		library
+			.keep_in_step(personal, devices.folder, keeping, at, &mut devices.rng)
+			.expect("keeps in step")
+	};
+	// Each pass records one file, however short its time.
+	for (which, name) in names.iter().enumerate() {
+		let kept = for_no_time(&mut devices, LAPTOP, &|| false);
+		assert!(kept.unfinished);
+		let recorded: Vec<&str> = (kept.recorded.iter().map(|change| &*change.path))
+			.filter(|path| !path.ends_with('/'))
+			.collect();
+		assert_eq!(recorded, [name], "pass {which}");
+	}
+	assert_eq!(pass(&mut devices, LAPTOP), KeptInStep::default());
+	devices.sync_all();
+	// Nothing is begun once the program ends.
+	let kept = for_no_time(&mut devices, DESK, &|| true);
+	assert!(kept.unfinished);
+	assert_eq!(kept.updated.written, ["in/"], "the folder alone");
+	// And each writes one.
+	let mut all_written = Vec::new();
+	for _ in &names {
+		let kept = for_no_time(&mut devices, DESK, &|| false);
+		assert_eq!(kept.updated.written.len(), 1, "{kept:?}");
+		all_written.extend(kept.updated.written);
+	}
+	all_written.sort();
+	assert_eq!(all_written, names);
+	settle_all(&mut devices, &both);
+	// A file that is read as the program ends is not recorded in part.
+	devices.write(LAPTOP, "in/0.md", b"0, edited\n");
+	let kept = for_no_time(&mut devices, LAPTOP, &|| true);
+	assert_empty!(kept.recorded);
+	assert_eq!(
+		pass(&mut devices, LAPTOP).recorded,
+		[change("in/0.md", Change::Edited)]
+	);
 }

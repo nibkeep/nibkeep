@@ -29,7 +29,7 @@ use super::history::READ_LIMIT;
 use super::index::{Arrivals, Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
 use super::layout::is_within;
 use super::locate::{Located, located};
-use super::pace::Pacing;
+use super::pace::{Pacing, Turn};
 use super::secrecy::{is_nibsecret, lines};
 use super::state::{FolderState, Heads, joined, split};
 use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
@@ -80,6 +80,9 @@ pub struct Updated {
 	/// The secret files not written, as this replica cannot read them: its secrets are
 	/// locked, or not on this device.
 	pub sealed: Vec<String>,
+	/// Whether it ended before everything that arrived was written, as the time of a pass that
+	/// keeps a live place in step was over ([`Library::keep_in_step`]).
+	pub unfinished: bool,
 }
 
 /// A file or a link of the folder to bring to the copy.
@@ -143,7 +146,8 @@ struct Changes {
 	settled: Vec<String>,
 	/// The contents of secret files that conflicts were made of.
 	sources: Vec<(EntityId, Hash)>,
-	/// Whether a copy was left whose version the index does not know.
+	/// Whether a copy was left whose version the index does not know, or that was not looked
+	/// at.
 	unknown: bool,
 }
 
@@ -390,7 +394,7 @@ impl Library {
 	) -> Result<Updated, NodeError> {
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.state_in_line(space, (folder, &root), &index, &purged)?;
+		let state = self.state_in_line_from(space, (folder, &root), &index, (&purged, pacing))?;
 		let looking = (&purged, false, pacing);
 		let compared = self.compare_due(space, (folder, &root), &state, &index, looking)?;
 		let moved_here = moves_here(&compared);
@@ -438,13 +442,7 @@ impl Library {
 		// What went elsewhere goes first, out of the way of what comes.
 		let gone = self.delete_gone(&here, &holding, (&conflicts, agreed), &mut updated)?;
 		let arranged = arrange_folders(&holding, here.resting, agreed, &mut updated);
-		index.take(
-			folder,
-			&Taking {
-				renamed: &arranged.renamed,
-				..Taking::default()
-			},
-		)?;
+		index.take_renamed(folder, &arranged.renamed)?;
 		let mut plan = plan_update(
 			&here,
 			(&holding, &gone),
@@ -456,7 +454,8 @@ impl Library {
 		}
 		let noted = note_writing(&index, folder, &plan.arriving)?;
 		let mut changes = Changes::default();
-		self.carry_out(&here, plan, cut, (&mut updated, &mut changes));
+		let ends = (cut, pacing.map(Pacing::turn));
+		self.carry_out(&here, plan, ends, (&mut updated, &mut changes));
 		if cut.is_some() {
 			return Ok(updated);
 		}
@@ -473,7 +472,7 @@ impl Library {
 					(&root, &apart),
 					&held,
 				)),
-				taken: Some(&Taken {
+				taken: (!updated.unfinished).then_some(&Taken {
 					up_to: state.read_up_to.clone(),
 					commits: BTreeSet::new(),
 				}),
@@ -489,6 +488,9 @@ impl Library {
 		}
 		if noted {
 			index.forget_writing(folder)?;
+		}
+		if let Some(pacing) = pacing {
+			self.remember_state(space, folder, state, pacing)?;
 		}
 		updated.sort();
 		Ok(updated)
@@ -562,12 +564,13 @@ impl Library {
 	}
 
 	/// Carries out a pull's plan: moves, all at once, and then what arrives at each path, which
-	/// stops once it has written as many copies as `cut` says, if it says.
+	/// stops once it has written as many copies as `cut` says, if it says, and once the `turn` is
+	/// over, but for the first copy.
 	fn carry_out(
 		&self,
 		here: &Here<'_>,
 		plan: Plan,
-		cut: Option<usize>,
+		(cut, turn): (Option<usize>, Option<Turn<'_>>),
 		(updated, changes): (&mut Updated, &mut Changes),
 	) {
 		for copy in &plan.displaced {
@@ -580,6 +583,13 @@ impl Library {
 		}
 		for mut arrival in plan.arriving {
 			if cut.is_some_and(|cut| updated.written.len() >= cut) {
+				break;
+			}
+			if turn.is_some_and(|turn| {
+				turn.is_stopped() || (!updated.written.is_empty() && turn.is_over())
+			}) {
+				updated.unfinished = true;
+				changes.unknown = true;
 				break;
 			}
 			if let Some(going) = stayed.get(&arrival.entity) {

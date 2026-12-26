@@ -21,7 +21,7 @@ use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
-use super::walk::{Found, FoundKind, Number, Walked, look, nanos, walk};
+use super::walk::{Found, FoundKind, Number, Walked, glance, look, nanos, walk};
 use super::write::{Place, aside_path};
 use super::{Change, PlaceChange, PlaceClash, PlaceConflict, Purged, layout};
 use crate::NodeError;
@@ -130,14 +130,16 @@ fn bring_back_aside(
 	}
 }
 
-/// Shows what NibKeep wrote beside copies, until it is gone or renamed, when its mark goes.
+/// Shows what NibKeep wrote beside copies, until it is gone or renamed, when its mark goes, and
+/// takes it out of what was found: one whose folder the person moved went along.
 fn show_marked(
 	marked: BTreeMap<String, String>,
 	(root, listings): (&Path, &Listings),
-	compared: &mut Compared,
+	(found, compared): (&mut BTreeMap<String, Found>, &mut Compared),
 ) {
 	for (path, why) in marked {
 		let at = compared.layout.disk(&path);
+		found.remove(&at);
 		if located_in(listings, root, &at) == Located::Absent {
 			compared.unmarked.push(path);
 		} else {
@@ -352,7 +354,7 @@ struct Against<'a> {
 	state: &'a FolderState,
 	known: bool,
 	read_at: i64,
-	hashes: &'a Hashes,
+	hashes: &'a Hashes<'a>,
 }
 
 /// A file or a link that the index holds and that is gone from its place on the disk.
@@ -409,6 +411,37 @@ impl Compared {
 			})
 			.map(|at| format!("{at}/"))
 	}
+}
+
+/// Walks the place at `root` by what its folders list of the files, and looks at each file itself
+/// that is not as the index has it by that.
+fn glance_beside(
+	entries: &BTreeMap<String, Entry>,
+	root: &Path,
+	left_out: &BTreeSet<String>,
+	apart: &[PathBuf],
+) -> Walked {
+	let mut walked = glance(root, left_out, apart);
+	let skipped = &mut walked.skipped;
+	walked.found.retain(|path, at| {
+		let is_held = entries.get(path).is_some_and(|entry| {
+			at.kind == FoundKind::File && at.size == entry.size && at.modified == entry.modified
+		});
+		if is_held {
+			return true;
+		}
+		match look(&at.on_disk) {
+			Ok(looked) => {
+				*at = looked;
+				true
+			}
+			Err(why) => {
+				skipped.push((path.clone(), why));
+				false
+			}
+		}
+	});
+	walked
 }
 
 /// Finds what changed in a live place and is not due yet, which joins those `seen`, so that
@@ -621,6 +654,8 @@ impl Library {
 		// Before anything is read: a copy changed after this is read again.
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let left_out = self.left_out(space, folder, root, index)?;
+		let mut entries = index.entries(folder)?;
+		let glances = pacing.is_some_and(Pacing::glances);
 		let Walked {
 			mut found,
 			skipped,
@@ -628,12 +663,16 @@ impl Library {
 			folders,
 			clones,
 			aside,
-		} = walk(root, &left_out, &self.apart());
+		} = if glances {
+			glance_beside(&entries, root, &left_out, &self.apart())
+		} else {
+			walk(root, &left_out, &self.apart())
+		};
 		for hidden in clones {
 			remove_stopped_clone(&hidden);
 		}
 		let listings = Listings::apart(&self.apart());
-		let hashes = Hashes::new(pacing.is_some());
+		let hashes = Hashes::new(pacing.map(Pacing::turn));
 		let layout = find_layout(
 			(folder, root),
 			state,
@@ -641,7 +680,6 @@ impl Library {
 			(&folders, &found),
 			(&listings, &hashes),
 		)?;
-		let mut entries = index.entries(folder)?;
 		let mut compared = Compared {
 			skipped,
 			repositories,
@@ -653,11 +691,8 @@ impl Library {
 			..Compared::default()
 		};
 		compared.skipped.extend(state.unshown.iter().cloned());
-		// What was written beside a copy whose folder the person moved went along.
-		for marked in index.marked(folder)?.keys() {
-			found.remove(&compared.layout.disk(marked));
-		}
-		show_marked(index.marked(folder)?, (root, &listings), &mut compared);
+		let marked = index.marked(folder)?;
+		show_marked(marked, (root, &listings), (&mut found, &mut compared));
 		// A path the space holds stays in it whatever `.nibignore` came to say, so it is looked
 		// at where the walk did not go: name by name, as its folders list them.
 		let places = compared.layout.of_space(state);
@@ -676,7 +711,8 @@ impl Library {
 		let shown = in_state.keys().map(|path| (path.clone(), None));
 		let tracked: BTreeMap<String, Option<&Entry>> = shown.chain(held).collect();
 		let conflicts = index.conflicts(folder)?;
-		let unreachable = look_tracked(
+		// What was looked at, first what cannot be reached.
+		let mut seen = look_tracked(
 			&tracked,
 			(root, &listings),
 			(purged, &left_out),
@@ -689,7 +725,6 @@ impl Library {
 			hashes: &hashes,
 		};
 		// The copies that the index holds, where their folders are now.
-		let mut seen = unreachable;
 		hold_back(pacing, (&entries, &found, state), &mut seen, &mut compared);
 		let mut gone = compare_held(&entries, &found, &against, &mut seen, &mut compared);
 		take_moved(
@@ -879,7 +914,7 @@ pub(super) fn find_layout(
 	state: &FolderState,
 	index: &Index,
 	(folders, found): (&BTreeMap<String, PathBuf>, &BTreeMap<String, Found>),
-	(listings, hashes): (&Listings, &Hashes),
+	(listings, hashes): (&Listings, &Hashes<'_>),
 ) -> Result<Layout, NodeError> {
 	let is_there = |path: &str| match located_in(listings, root, path) {
 		Located::Here(at) => fs::symlink_metadata(at).is_ok_and(|metadata| metadata.is_dir()),
@@ -1058,7 +1093,7 @@ fn compare_indexed(
 
 /// Whether what was found at a path is the copy that an entry is of, moved there: the same
 /// file by its number, or one with the same content or target.
-fn is_copy_of(entry: &Entry, (path, at): (&str, &Found), hashes: &Hashes) -> bool {
+fn is_copy_of(entry: &Entry, (path, at): (&str, &Found), hashes: &Hashes<'_>) -> bool {
 	if !same_kind(&entry.version, &at.kind) {
 		return false;
 	}

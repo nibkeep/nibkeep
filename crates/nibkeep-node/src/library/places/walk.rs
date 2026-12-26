@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use nibkeep_base::{Hash, Hasher};
 
+use super::pace::Turn;
 use super::paths::{is_reserved, relative_path};
 
 /// The name of the files that say what commits leave out.
@@ -178,6 +179,27 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 /// wrote there for other reasons, and the folders `apart`, full paths, such as the library's
 /// own, whatever its name.
 pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| look(entry.path()))
+}
+
+/// Walks the place at `root` as [`walk`] does, but takes what its folders list of each file
+/// where they list its size and time, as on Windows, rather than open every file. A listing may
+/// lag behind a file that a program keeps open, or that has several names.
+pub(crate) fn glance(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| {
+		let is_listed = cfg!(windows) && entry.file_type().is_some_and(|kind| kind.is_file());
+		match is_listed.then(|| entry.metadata()) {
+			Some(Ok(metadata)) => Ok(found_file(entry.path(), &metadata)),
+			_ => look(entry.path()),
+		}
+	})
+}
+
+fn walk_looking(
+	root: &Path,
+	(left_out, apart): (&BTreeSet<String>, &[PathBuf]),
+	look: impl Fn(&ignore::DirEntry) -> Result<Found, String>,
+) -> Walked {
 	let filter = Apart::new(root, left_out, apart);
 	let met = Arc::new(std::sync::Mutex::new(Met::default()));
 	let filter_met = Arc::clone(&met);
@@ -219,7 +241,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 				continue;
 			}
 		};
-		match (look(entry.path()), walked.found.entry(path)) {
+		match (look(&entry), walked.found.entry(path)) {
 			(Ok(found), btree_map::Entry::Vacant(vacant)) => {
 				vacant.insert(found);
 			}
@@ -358,6 +380,18 @@ pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
 	})
 }
 
+/// The file at `on_disk`, as `metadata` tells of it.
+fn found_file(on_disk: &Path, metadata: &fs::Metadata) -> Found {
+	Found {
+		on_disk: on_disk.to_path_buf(),
+		size: metadata.len(),
+		kind: FoundKind::File,
+		modified: metadata.modified().ok().and_then(nanos),
+		executable: executable(metadata),
+		identity: identity(metadata),
+	}
+}
+
 /// Opens the file that `found` says is there, as it was found: never through a link, and
 /// only if it is still the file that was found, so that a link put in its place, or in the
 /// place of a folder on its way, is not read through.
@@ -397,9 +431,9 @@ pub(crate) fn hash_found(found: &Found) -> io::Result<Hash> {
 }
 
 /// The hash of the content of the file that `found` says is there, as [`hash_found`] tells
-/// it, read as [`SavedFile`] does.
-pub(crate) fn hash_saved(found: &Found) -> io::Result<Hash> {
-	hash_of(SavedFile::new(found, open_found(found)?)?)
+/// it, read as [`SavedFile`] does, unless `turn` is stopped.
+pub(crate) fn hash_saved(found: &Found, turn: Turn<'_>) -> io::Result<Hash> {
+	hash_of(SavedFile::new(found, open_found(found)?, turn)?)
 }
 
 fn hash_of(mut content: impl Read) -> io::Result<Hash> {
@@ -411,9 +445,14 @@ fn hash_of(mut content: impl Read) -> io::Result<Hash> {
 /// A file that programs save, read whole as one of them left it, or not at all: where the
 /// system can, programs that need it go first, and reading it then fails; elsewhere it fails
 /// at the end if the file changed meanwhile. One that a program keeps open for writing is read
-/// as it is.
-#[derive(Debug)]
-pub(crate) enum SavedFile {
+/// as it is. Reading fails too once the program that keeps the place in step ends.
+pub(crate) struct SavedFile<'a> {
+	reading: Reading,
+	turn: Turn<'a>,
+}
+
+/// How a [`SavedFile`] is read.
+enum Reading {
 	/// Read out of the way of other programs.
 	#[cfg(windows)]
 	Yielding(nibkeep_drives::YieldingFile),
@@ -421,30 +460,44 @@ pub(crate) enum SavedFile {
 	Plain(File, Option<(u64, Option<SystemTime>)>),
 }
 
-impl SavedFile {
-	/// Reads `file`, which [`open_found`] opened as `found` says.
-	pub(crate) fn new(found: &Found, file: File) -> io::Result<Self> {
+impl<'a> SavedFile<'a> {
+	/// Reads `file`, which [`open_found`] opened as `found` says, unless `turn` is stopped.
+	pub(crate) fn new(found: &Found, file: File, turn: Turn<'a>) -> io::Result<Self> {
 		#[cfg(windows)]
-		{
+		let reading = {
 			let again = file.try_clone()?;
 			let yielding = nibkeep_drives::YieldingFile::new(file, &found.on_disk)?;
-			Ok(yielding.map_or(Self::Plain(again, None), Self::Yielding))
-		}
+			yielding.map_or(Reading::Plain(again, None), Reading::Yielding)
+		};
 		#[cfg(not(windows))]
-		{
+		let reading = {
 			let _ = found;
 			let was = size_and_time(&file)?;
-			Ok(Self::Plain(file, Some(was)))
+			Reading::Plain(file, Some(was))
+		};
+		Ok(Self { reading, turn })
+	}
+}
+
+impl SavedFile<'static> {
+	/// Reads `file` as it is, whatever programs do with it.
+	pub(crate) fn as_it_is(file: File) -> Self {
+		Self {
+			reading: Reading::Plain(file, None),
+			turn: Turn::default(),
 		}
 	}
 }
 
-impl Read for SavedFile {
+impl Read for SavedFile<'_> {
 	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-		match self {
+		if self.turn.is_stopped() {
+			return Err(io::Error::other("the program that reads it ends"));
+		}
+		match &mut self.reading {
 			#[cfg(windows)]
-			Self::Yielding(file) => file.read(buffer),
-			Self::Plain(file, was) => {
+			Reading::Yielding(file) => file.read(buffer),
+			Reading::Plain(file, was) => {
 				let read = file.read(buffer)?;
 				if read == 0
 					&& !buffer.is_empty()
@@ -460,12 +513,12 @@ impl Read for SavedFile {
 	}
 }
 
-impl Seek for SavedFile {
+impl Seek for SavedFile<'_> {
 	fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-		match self {
+		match &mut self.reading {
 			#[cfg(windows)]
-			Self::Yielding(file) => file.seek(to),
-			Self::Plain(file, _) => file.seek(to),
+			Reading::Yielding(file) => file.seek(to),
+			Reading::Plain(file, _) => file.seek(to),
 		}
 	}
 }

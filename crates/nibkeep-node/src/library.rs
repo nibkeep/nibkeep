@@ -12,7 +12,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{DecryptionKey, Key, KeyId, SigningKey, VerifyingKey};
 use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
-use nibkeep_log::SpaceKeys;
+use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
 use nibkeep_model::storage::{Kept, Overlay};
 use nibkeep_model::{
@@ -1460,6 +1460,11 @@ impl Library {
 		self.spaces
 			.values()
 			.try_fold(0, |sum, space| Ok(sum + space.stored.log().kept()?))
+	}
+
+	/// The last changes that the replica keeps of one space, which no other builds on.
+	pub(crate) fn heads_of(&self, space: SpaceId) -> Result<BTreeSet<ChangeId>, NodeError> {
+		Ok(self.space(space)?.stored.log().heads()?)
 	}
 
 	/// Catches up with what other programs, or other libraries of the replica open in this

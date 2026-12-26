@@ -159,14 +159,27 @@ impl Devices {
 	/// Closes a device's library and opens it again, as after a crash.
 	pub(crate) fn reopen(&mut self, device: usize) {
 		drop(self.libraries.remove(device));
+		let library = self.open(device);
+		self.libraries.insert(device, library);
+	}
+
+	fn open(&self, device: usize) -> Library {
 		let passphrase = if device == LAPTOP {
 			"correct horse"
 		} else {
 			PASSPHRASE
 		};
 		let unlocker = Unlocker::Passphrase(passphrase);
-		let library = Library::open(&self.directories[device], &unlocker).expect("opens");
-		self.libraries.insert(device, library);
+		Library::open(&self.directories[device], &unlocker).expect("opens")
+	}
+
+	/// Does something as another program on a device, which opens the library too, while the
+	/// first has it open.
+	pub(crate) fn with_another_program(&mut self, device: usize, does: impl FnOnce(&mut Self)) {
+		let other = self.open(device);
+		let first = std::mem::replace(&mut self.libraries[device], other);
+		does(self);
+		self.libraries[device] = first;
 	}
 
 	/// The folder's first commit.

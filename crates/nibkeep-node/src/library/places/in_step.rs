@@ -22,7 +22,7 @@ use super::branches::{Merge, Piece, merge};
 use super::commit::{Committing, Takes, ToRecord, emptied, replacing, with_secrets};
 use super::compare::{Compared, Pending, PendingFolder, folder_changes, secrecy};
 use super::index::{Taken, Taking, Version};
-use super::pace::{Paces, Pacing};
+use super::pace::{Limits, Paces, Pacing};
 use super::state::{FolderState, joined, split};
 use super::update::piece_found;
 use super::walk::{FoundKind, nanos};
@@ -32,10 +32,11 @@ use crate::library::Library;
 use crate::{MemberRole, NodeError};
 
 /// How to keep a live place in step.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Keeping<'a> {
 	agreed: bool,
 	paces: Option<(&'a mut Paces, Instant)>,
+	limits: Limits<'a>,
 }
 
 impl<'a> Keeping<'a> {
@@ -64,6 +65,28 @@ impl<'a> Keeping<'a> {
 		self.paces = Some((paces, now));
 		self
 	}
+
+	/// With at most `share` spent on recording what was saved, and as long on writing what
+	/// arrived, but for the first file of each, and with nothing begun once `stop` says so, when
+	/// a file being read is left too. What is left waits for the next pass
+	/// ([`KeptInStep::unfinished`]).
+	#[must_use]
+	pub fn for_at_most(mut self, share: Duration, stop: &'a dyn Fn() -> bool) -> Self {
+		self.limits.share = Some(share);
+		self.limits.stop = Some(stop);
+		self
+	}
+
+	/// Where the system lists the size and time of a folder's files with their names, as
+	/// Windows does, takes a file for unchanged by them, and opens none to look at it. That
+	/// may miss, for a while, the change of one that a program keeps open, or that has several
+	/// names. So this is for a pass after the system told of a change, with others that look
+	/// at each file now and then.
+	#[must_use]
+	pub fn glancing(mut self) -> Self {
+		self.limits.glances = true;
+		self
+	}
 }
 
 /// What keeping a live place in step did. Where it did something, that may have left more for
@@ -83,9 +106,13 @@ pub struct KeptInStep {
 	/// What stays as it is, by path, with why: what was saved and cannot be recorded, and what
 	/// the space holds and the folder does not show.
 	pub waiting: Vec<(String, String)>,
+	/// Whether its time was over before everything was recorded and written, so that another
+	/// pass goes on with the rest.
+	pub unfinished: bool,
 }
 
 /// What recording the saves of a live place did.
+#[derive(Default)]
 struct Saves {
 	/// What it recorded, as a commit lists it.
 	committed: Committed,
@@ -98,6 +125,8 @@ struct Saves {
 	/// The last changes of the space that the place is in line with once they are recorded, if
 	/// nothing is left to settle or to write; `None` if something may be.
 	up_to: Option<BTreeSet<ChangeId>>,
+	/// Whether its time was over before everything was recorded.
+	unfinished: bool,
 }
 
 /// How a pass of a live place records.
@@ -106,8 +135,8 @@ struct Passing<'a, 'p> {
 	commit: &'a Commit<'a>,
 	/// Whether the person asked for the commit, which what no commit takes then stops.
 	asked: bool,
-	/// Which saves are due, unless all are.
-	pacing: Option<&'a Pacing<'p>>,
+	/// Which saves are due, and for how long it may go on.
+	pacing: &'a Pacing<'p>,
 }
 
 /// What a live place's comparison leaves to record.
@@ -174,8 +203,9 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<KeptInStep, NodeError> {
-		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
+		self.catch_up()?;
+		self.check_not_revoked(space)?;
 		let Kept {
 			directory, mode, ..
 		} = self.kept_at(space, folder)?;
@@ -186,16 +216,14 @@ impl Library {
 		if keeping.agreed {
 			commit = commit.with_force();
 		}
-		let pacing = (keeping.paces).map(|(paces, now)| Pacing::begin(paces, now));
+		let pacing = Pacing::begin(keeping.paces, keeping.limits);
 		let how = Passing {
 			commit: &commit,
 			asked: false,
-			pacing: pacing.as_ref(),
+			pacing: &pacing,
 		};
 		let passed = self.pass(space, (folder, &directory), &how, (wall_millis, rng));
-		if let Some(pacing) = pacing {
-			pacing.end();
-		}
+		pacing.end();
 		passed.map(|(kept, _)| kept)
 	}
 
@@ -212,7 +240,7 @@ impl Library {
 		let how = Passing {
 			commit,
 			asked: true,
-			pacing: None,
+			pacing: &Pacing::begin(None, Limits::default()),
 		};
 		let (_, mut committed) =
 			self.pass(space, (folder, root), &how, (wall_millis, &mut *rng))?;
@@ -251,18 +279,17 @@ impl Library {
 				saves => break saves?,
 			}
 		};
-		if let Some(pacing) = how.pacing {
-			for recorded in &saves.committed.changes {
-				pacing.recorded(&recorded.path);
-				if let Change::Moved { from } = &recorded.change {
-					pacing.recorded(from);
-				}
+		for recorded in &saves.committed.changes {
+			how.pacing.recorded(&recorded.path);
+			if let Change::Moved { from } = &recorded.change {
+				how.pacing.recorded(from);
 			}
 		}
 		let mut kept = KeptInStep {
 			recorded: saves.committed.changes.clone(),
 			resting: saves.resting,
 			waiting: saves.waiting,
+			unfinished: saves.unfinished,
 			..KeptInStep::default()
 		};
 		if let Some(up_to) = saves.up_to {
@@ -271,14 +298,21 @@ impl Library {
 			return Ok((kept, saves.committed));
 		}
 		let index = self.index()?;
-		let mut state = self.folder_state_known(space, folder, &index)?;
+		let mut state = self.recalled_state(space, folder, &index, Some(how.pacing))?;
 		kept.settled = self.settle_clashes(space, &state, (wall_millis, &mut *rng))?;
 		if !kept.settled.is_empty() {
 			state = self.folder_state_known(space, folder, &index)?;
 		}
 		self.rename_beside(space, &state, &mut kept, (wall_millis, rng))?;
+		self.remember_state(space, folder, state, how.pacing)?;
 		let at = (folder, root.to_path_buf());
-		kept.updated = self.update_in(space, at, (true, how.pacing), (how.commit.force, None))?;
+		kept.updated = self.update_in(
+			space,
+			at,
+			(true, Some(how.pacing)),
+			(how.commit.force, None),
+		)?;
+		kept.unfinished |= kept.updated.unfinished;
 		let KeptInStep {
 			updated, waiting, ..
 		} = &mut kept;
@@ -335,25 +369,24 @@ impl Library {
 	) -> Result<Saves, NodeError> {
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.state_in_line(space, (folder, root), &index, &purged)?;
+		let recalled = (&purged, Some(pacing));
+		let state = self.state_in_line_from(space, (folder, root), &index, recalled)?;
 		let read_new = !purged.is_empty();
-		let looking = (&purged, read_new, pacing);
+		let looking = (&purged, read_new, Some(pacing));
 		let mut compared = self.compare_due(space, (folder, root), &state, &index, looking)?;
-		let resting: Vec<String> = compared.resting.iter().cloned().collect();
-		let mut waiting = Vec::new();
-		let skipped = std::mem::take(&mut compared.skipped);
+		let mut saves = Saves {
+			resting: compared.resting.iter().cloned().collect(),
+			skipped: std::mem::take(&mut compared.skipped),
+			..Saves::default()
+		};
 		self.take_compared(space, folder, &index, (&state, &compared))?;
 		let mut behind = compared.is_behind() || !index.knows(folder)? || is_unsettled(&state);
 		let up_to = |behind: bool| (!behind).then(|| state.read_up_to.clone());
 		if !self.may_record(space)? {
-			waiting.extend(all_waiting(&compared));
-			return Ok(Saves {
-				committed: Committed::default(),
-				resting,
-				waiting,
-				skipped,
-				up_to: up_to(behind),
-			});
+			saves.waiting.extend(all_waiting(&compared));
+			saves.up_to = up_to(behind);
+			self.remember_state(space, folder, state, pacing)?;
+			return Ok(saves);
 		}
 		let repositories = self.repositories_to_commit(
 			space,
@@ -381,26 +414,23 @@ impl Library {
 			(&to_save.unknown, UNKNOWN),
 			(&left, "it is a secret file, and the secrets are locked"),
 		] {
-			waiting.extend(paths.iter().map(|path| (path.clone(), why.to_owned())));
+			(saves.waiting).extend(paths.iter().map(|path| (path.clone(), why.to_owned())));
 		}
 		if files.is_empty() && to_save.folders.is_empty() && repositories.is_empty() {
 			if compared.known {
 				index.know(folder)?;
 			}
-			return Ok(Saves {
-				committed: Committed {
-					left,
-					..Committed::default()
-				},
-				resting,
-				waiting,
-				skipped,
-				up_to: up_to(behind),
-			});
+			saves.committed.left = left;
+			saves.up_to = up_to(behind);
+			self.remember_state(space, folder, state, pacing)?;
+			return Ok(saves);
 		}
+		let turn = pacing.turn();
 		let mut files = self.sealing_together(space, |library| {
-			library.seal_copies(space, files, (&purged, true), (wall_millis, &mut *rng))
+			let how = (&purged, Some(turn));
+			library.seal_copies(space, files, how, (wall_millis, &mut *rng))
 		})?;
+		saves.unfinished = turn.is_over();
 		behind |= self.doubt_saves(space, &mut files)?;
 		let place = Committing {
 			folder,
@@ -419,19 +449,13 @@ impl Library {
 		};
 		let mut written =
 			self.save_taken(space, &place, (taking, None), &index, (wall_millis, rng))?;
-		let up_to = written.up_to.take().filter(|_| !behind);
-		let mut committed = self.take_written(space, &place, written, &index)?;
+		saves.up_to = written.up_to.take().filter(|_| !behind);
+		saves.committed = self.take_written(space, &place, written, &index)?;
 		if compared.known {
 			index.know(folder)?;
 		}
-		committed.left = left;
-		Ok(Saves {
-			committed,
-			resting,
-			waiting,
-			skipped,
-			up_to,
-		})
+		saves.committed.left = left;
+		Ok(saves)
 	}
 
 	/// What a live place records of what changed in it, and what waits. A deletion of what
