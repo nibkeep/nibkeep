@@ -64,6 +64,7 @@ pub use self::repositories::{CloneFolder, GitReader, GitRepository, RecordedRepo
 use self::state::{FolderState, clash_of, joined, read_state, split};
 use super::Library;
 use super::entities::NewValue;
+use super::media;
 use crate::NodeError;
 use crate::rename::{rename_new, rename_new_soon};
 
@@ -1251,8 +1252,9 @@ impl Library {
 	}
 
 	/// Purges, for good and everywhere, the contents of the versions of an ordinary file that
-	/// a commit made secret, as [`Library::would_purge_made_secret`] finds them, once the
-	/// person agreed: the secret file at its path keeps its own sealed copy.
+	/// a commit made secret, as [`Library::would_purge_made_secret`] finds them, with what a
+	/// photo among them said of itself, once the person agreed: the secret file at its path
+	/// keeps its own sealed copy.
 	///
 	/// # Errors
 	///
@@ -1268,6 +1270,16 @@ impl Library {
 		for content in &made.purged {
 			let value = Value::content(*content);
 			self.purge(space, file, &CONTENT, Some(&value), wall_millis, rng)?;
+		}
+		if !made.purged.is_empty() {
+			let storage = self.space(space)?.stored.log().state().storage();
+			let mut said = Vec::new();
+			for field in media::ABOUT_TAKING.iter().chain(&media::ABOUT_CONTENT) {
+				said.extend(storage.of_field(file, field)?);
+			}
+			if !said.is_empty() {
+				self.purge_statements(space, &said, (&[], false), wall_millis, rng)?;
+			}
 		}
 		Ok(made)
 	}
@@ -1399,8 +1411,10 @@ impl Library {
 pub(super) struct KeptIn<'a> {
 	open: &'a super::Space,
 	top: EntityId,
-	/// The folders with a place on this device.
+	/// The folders that are such by their places on this device, and those that are none,
+	/// whatever commits name them.
 	here: BTreeSet<EntityId>,
+	not: BTreeSet<EntityId>,
 	/// Whether the folders that commits name count too.
 	named: bool,
 	/// What is known of each folder.
@@ -1413,7 +1427,7 @@ impl KeptIn<'_> {
 		if self.here.contains(&folder) {
 			return Ok(true);
 		}
-		if !self.named {
+		if !self.named || self.not.contains(&folder) {
 			return Ok(false);
 		}
 		let state = self.open.stored.log().state();
@@ -1596,22 +1610,22 @@ impl Library {
 		Ok(folders)
 	}
 
-	/// Which files and folders of a space are in a folder kept by commits: one that a commit
-	/// names, or that has a place on this device.
+	/// Which files and folders of a space are in a folder kept by commits, where each file is
+	/// the one at its path, whatever its content: one that has a place by commits on this
+	/// device, or that a commit names and that has no live place here.
 	pub(super) fn kept_by_commits(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
-		Ok(KeptIn {
-			named: true,
-			..self.placed_here(space)?
-		})
-	}
-
-	/// Which files and folders of a space are in a folder that has a place on this device.
-	fn placed_here(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
+		let places = self.places_here(space)?;
+		let (live, here) = (places.into_iter())
+			.map(|(folder, kept)| (kept.mode.is_live(), folder))
+			.partition::<Vec<_>, _>(|(is_live, _)| *is_live);
+		let folders =
+			|of: Vec<(bool, EntityId)>| of.into_iter().map(|(_, folder)| folder).collect();
 		Ok(KeptIn {
 			open: self.space(space)?,
 			top: top(space),
-			here: self.roots_here(space)?.into_keys().collect(),
-			named: false,
+			here: folders(here),
+			not: folders(live),
+			named: true,
 			known: BTreeMap::new(),
 		})
 	}
@@ -1622,11 +1636,15 @@ impl Library {
 	pub(super) fn kept_here(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
 		let places = self.places_here(space)?;
 		Ok(KeptIn {
+			open: self.space(space)?,
+			top: top(space),
 			here: (places.into_iter())
 				.filter(|(_, kept)| kept.mode != PlaceMode::OnDemand)
 				.map(|(folder, _)| folder)
 				.collect(),
-			..self.placed_here(space)?
+			not: BTreeSet::new(),
+			named: false,
+			known: BTreeMap::new(),
 		})
 	}
 
@@ -1845,7 +1863,7 @@ impl Library {
 	}
 
 	/// The index of this replica's copies of folders.
-	fn index(&self) -> Result<Index, NodeError> {
+	pub(super) fn index(&self) -> Result<Index, NodeError> {
 		Index::open(self.directory(), &self.derived_key(INDEX_CONTEXT))
 	}
 

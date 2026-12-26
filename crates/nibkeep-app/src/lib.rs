@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keyring_core::CredentialStore;
-use nibkeep_node::Library;
+use nibkeep_node::{Library, Thumbnailer};
 use serde_json::{Value as Json, json};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -70,6 +70,9 @@ pub struct App {
 	pub keystore: fn() -> Option<Arc<CredentialStore>>,
 	/// How the app reads secrets, if it does.
 	pub secrets: Option<Secrets>,
+	/// What makes thumbnails of the pictures that commits and live places recorded, while the
+	/// app syncs, if the app reads pictures.
+	pub thumbnailer: Option<fn() -> Arc<dyn Thumbnailer>>,
 	/// What the app stops and forgets of the library as it goes, locked or replaced by
 	/// another, besides what this crate stops: syncing, adding a device, joining a space.
 	pub let_go: fn(),

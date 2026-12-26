@@ -52,7 +52,6 @@ pub fn serve() -> Result<Json, Failure> {
 		return Ok(json!({"serving": false}));
 	}
 	drop(library);
-	#[cfg_attr(any(target_os = "android", target_os = "ios"), expect(unused_mut))]
 	let mut options = BackgroundOptions::new(
 		app().name,
 		NetworkOptions {
@@ -66,6 +65,7 @@ pub fn serve() -> Result<Json, Failure> {
 	{
 		options.git = Some(nibkeep_git::Git::person().into_reader());
 	}
+	options.thumbnailer = app().thumbnailer.map(|thumbnailer| thumbnailer());
 	// Without the secrets, which syncing never needs.
 	*running = Some(Background::start(
 		closed.without_secrets(),

@@ -29,7 +29,7 @@ use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
 };
-use crate::{Closed, GitReader, Library, NodeError};
+use crate::{Closed, GitReader, Library, NodeError, Thumbnailer, ThumbnailsMade};
 
 /// The file whose lock is the sync role.
 const ROLE: &str = "sync.lock";
@@ -1030,6 +1030,9 @@ pub struct Holding<'a> {
 	/// What reads the Git repositories in live places, if it has that: without it, what the
 	/// spaces record of them stays as it is.
 	pub git: Option<GitReader>,
+	/// What makes the thumbnails of the pictures that commits and live places recorded, if it
+	/// has that: without it, they wait for a program that has.
+	pub thumbnailer: Option<Arc<dyn Thumbnailer>>,
 	/// Set, it lets go of the role, once the syncs under way end.
 	pub stop: &'a AtomicBool,
 	/// The wall clock.
@@ -1116,6 +1119,9 @@ pub enum Held {
 	/// It made packs of files' old versions, or let go of what packs make spare, or why it could
 	/// not ([`Library::tend_packs`]).
 	Packed(Result<PacksTended, NodeError>),
+	/// It made thumbnails of pictures that commits and live places recorded, or why it could not
+	/// ([`Library::make_waiting_thumbnails`]).
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
 	/// It made a pass of a live place that changed something there or in the space, or that
 	/// failed: one that fails for the same reason again is not told.
 	KeptInStep(LivePass),
@@ -1200,6 +1206,8 @@ enum Finished {
 	BackedUp(Result<BackupLook, NodeError>),
 	/// A run of the work on packs.
 	Packed(Result<PacksTended, NodeError>),
+	/// A run over the pictures that waited for their thumbnails.
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
 	/// The live places, after a run of the passes due, with those to tell of, or why none could
 	/// run.
 	KeptInStep(LivePlaces, Result<Vec<LivePass>, NodeError>),
@@ -1530,6 +1538,23 @@ fn run_passes<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
+/// Makes the thumbnails that wait for it, on a library of its own
+/// ([`Library::make_waiting_thumbnails`]), until the holder stops.
+fn run_thumbnails<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	thumbnailer: &Arc<dyn Thumbnailer>,
+	(holding, ending): (&Holding<'_>, &AtomicBool),
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<ThumbnailsMade, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		library.make_thumbnails_with(Arc::clone(thumbnailer));
+		library.make_waiting_thumbnails((holding.now, &stop), &mut rng())
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
 /// Tends the packs of the replica's files, on a library of its own ([`Library::tend_packs`]),
 /// until the holder stops: a phone makes none, and a computer on its battery no large ones.
 fn run_packs<R: CryptoRng + Send + 'static>(
@@ -1594,6 +1619,8 @@ struct State {
 	packs: PacksDue,
 	/// When passes of the live places are to be made.
 	live: LiveDue,
+	/// When thumbnails are to be made of the pictures that wait for them.
+	pictures: PicturesDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -1613,6 +1640,48 @@ struct State {
 	/// When it closed its endpoint's connections, as a holder for a while does as it lets
 	/// go.
 	cut: Option<Instant>,
+}
+
+/// When the holder makes the thumbnails that wait: once what came is quiet, as the pictures of
+/// a commit or a pass are noted after its changes.
+struct PicturesDue {
+	/// Whether they are made now, on a thread of its own.
+	running: bool,
+	/// When to look whether pictures wait, if something came or a run failed.
+	look_at: Option<Instant>,
+}
+
+impl PicturesDue {
+	/// As the holder begins, which looks once for what waits from before.
+	fn new() -> Self {
+		Self {
+			running: false,
+			look_at: Some(Instant::now()),
+		}
+	}
+
+	/// Notes that changes came, after which it waits for `quiet`.
+	fn came(&mut self, quiet: Duration) {
+		self.look_at.get_or_insert(Instant::now() + quiet);
+	}
+
+	/// Whether a run begins now, as pictures wait in `library`.
+	fn begins(&mut self, library: &Library) -> bool {
+		if self.running || self.look_at.is_none_or(|at| Instant::now() < at) {
+			return false;
+		}
+		self.look_at = None;
+		self.running = library.pictures_wait().unwrap_or(false);
+		self.running
+	}
+
+	/// Notes that a run ended. One that failed is made again after `wait`.
+	fn ended(&mut self, made: &Result<ThumbnailsMade, NodeError>, wait: Duration) {
+		self.running = false;
+		if made.is_err() {
+			self.look_at = Some(Instant::now() + wait);
+		}
+	}
 }
 
 /// When the holder tends packs: once what came is quiet.
@@ -1715,6 +1784,7 @@ impl Holding<'_> {
 			backing_up: false,
 			packs: PacksDue::new(),
 			live: LiveDue::new(),
+			pictures: PicturesDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -1728,12 +1798,14 @@ impl Holding<'_> {
 }
 
 impl State {
-	/// Whether no sync, check, look for backups, work on packs or pass of live places runs.
+	/// Whether no sync, check, look for backups, work on packs or thumbnails, or pass of live
+	/// places runs.
 	const fn idle(&self) -> bool {
 		self.running == 0
 			&& !self.checking
 			&& !self.backing_up
 			&& !self.packs.running
+			&& !self.pictures.running
 			&& !self.live.is_running()
 	}
 
@@ -1760,6 +1832,17 @@ impl State {
 			scope.spawn(move || {
 				let tended = run_packs(closed, holding, ending, rng);
 				let _ = finished.send(Finished::Packed(tended));
+			});
+		}
+		// Pictures that commits and live places recorded, which wait for their thumbnails.
+		if starting
+			&& let Some(thumbnailer) = &holding.thumbnailer
+			&& self.pictures.begins(&self.watch)
+		{
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let made = run_thumbnails(closed, thumbnailer, (holding, ending), rng);
+				let _ = finished.send(Finished::MadeThumbnails(made));
 			});
 		}
 		// Live places in which something changed, or for which something came.
@@ -1940,6 +2023,7 @@ impl State {
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
 			self.packs.came();
+			self.pictures.came(holding.quiet);
 			self.live.came();
 		}
 		if let Some(network) = &self.network {
@@ -2030,6 +2114,11 @@ impl State {
 			told(Held::Packed(tended));
 			return Ok(());
 		}
+		if let Finished::MadeThumbnails(made) = ended {
+			self.pictures.ended(&made, holding.check.wait);
+			told(Held::MadeThumbnails(made));
+			return Ok(());
+		}
 		if let Finished::KeptInStep(live, passes) = ended {
 			(self.live).ended(live, passes.is_ok(), holding.check.wait);
 			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
@@ -2068,6 +2157,7 @@ impl State {
 			| Finished::Checked(_)
 			| Finished::Removed(..)
 			| Finished::Packed(_)
+			| Finished::MadeThumbnails(_)
 			| Finished::KeptInStep(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept) => {

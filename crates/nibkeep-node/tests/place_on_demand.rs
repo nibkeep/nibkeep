@@ -17,9 +17,12 @@ use nibkeep_node::{
 	Change, DeviceMarks, DeviceRole, FolderPoint, Keeping, KeptInStep, NodeError, Paces,
 	PlaceChange, PlaceMode, PlaceholderName, Written,
 };
+use nibkeep_std::{FILE, PHOTO, TAKEN};
 use nibkeep_testkit::assert_empty;
+use nibkeep_testkit::media::Photo;
 
 use crate::common::copies::{DESK, Devices, LAPTOP, new_folder, write_at};
+use crate::common::this_day;
 
 /// Folders registered for files on demand, as an app does, until the test ends.
 #[derive(Default)]
@@ -697,6 +700,42 @@ fn an_older_version_restored_there_is_recorded_without_its_content() {
 	test.pass(LAPTOP);
 	let film = fs::read(test.devices.roots[LAPTOP].join("film.mkv"));
 	assert_eq!(film.expect("reads"), [7; 5_000]);
+}
+
+#[test]
+fn a_photo_away_that_the_person_puts_in_another_folder_says_what_it_said() {
+	let mut photo = Photo {
+		make: "Apple",
+		model: "iPhone 12 Pro",
+		taken: "2020:06:19 21:04:00",
+		offset: Some("+02:00"),
+		size: (4032, 3024),
+		orientation: None,
+		place: None,
+	}
+	.jpeg();
+	photo.resize(6_000, 0);
+	let mut test = OnDemand::new("photo", &[("lake.jpg", &photo), ("in/a.txt", b"a\n")]);
+	test.show();
+	test.assert_stands_for("lake.jpg", &photo);
+	let name = PlaceholderName {
+		entity: test.devices.entity(DESK, "lake.jpg"),
+		content: Some(Hash::of(&photo)),
+	};
+	let shown = Placeholder {
+		name: &name.to_bytes(),
+		size: 6_000,
+		modified: SystemTime::now() - Duration::from_hours(1),
+	};
+	make_placeholder(&test.at("in/copy.jpg"), &shown).expect("makes it");
+	let kept = test.pass(DESK);
+	assert_eq!(kept.recorded, [change("in/copy.jpg", Change::New)]);
+	let library = &test.devices.libraries[DESK];
+	let copy = test.devices.entity(DESK, "in/copy.jpg");
+	let view = library.entity(library.personal_space(), copy, this_day());
+	let view = view.expect("reads").expect("the copy");
+	assert_eq!(view.types, [FILE, PHOTO]);
+	assert!(view.fields.iter().any(|shown| shown.field == TAKEN));
 }
 
 #[test]

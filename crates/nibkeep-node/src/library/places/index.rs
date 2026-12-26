@@ -132,6 +132,12 @@ const TABLES: &str = "
 		why TEXT NOT NULL,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS pictures (
+		number INTEGER PRIMARY KEY,
+		space BLOB NOT NULL,
+		content BLOB NOT NULL,
+		UNIQUE (space, content)
+	);
 	CREATE TABLE IF NOT EXISTS secret_versions (
 		folder BLOB NOT NULL,
 		entity BLOB NOT NULL,
@@ -450,6 +456,64 @@ impl Index {
 	/// What the index holds of a folder, by path.
 	pub(crate) fn entries(&self, folder: EntityId) -> Result<BTreeMap<String, Entry>, NodeError> {
 		self.entries_where(folder, "")
+	}
+
+	/// Notes the contents of pictures that wait for their thumbnails.
+	pub(crate) fn note_pictures(&self, space: SpaceId, contents: &[Hash]) -> Result<(), NodeError> {
+		if contents.is_empty() {
+			return Ok(());
+		}
+		let connection = self.database.connection();
+		let transaction = (connection.unchecked_transaction()).map_err(database_error)?;
+		for content in contents {
+			transaction
+				.execute(
+					"INSERT OR IGNORE INTO pictures (space, content) VALUES (?1, ?2)",
+					params![space.as_bytes().as_slice(), content.to_multihash()],
+				)
+				.map_err(database_error)?;
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Whether pictures wait for their thumbnails.
+	pub(crate) fn pictures_wait(&self) -> Result<bool, NodeError> {
+		(self.database.connection())
+			.query_row("SELECT EXISTS (SELECT 1 FROM pictures)", [], |row| {
+				row.get(0)
+			})
+			.map_err(database_error)
+	}
+
+	/// Takes out at most `most` of the pictures that wait for their thumbnails, those noted
+	/// first, by space.
+	pub(crate) fn take_pictures(
+		&self,
+		most: usize,
+	) -> Result<BTreeMap<SpaceId, Vec<Hash>>, NodeError> {
+		let connection = self.database.connection();
+		let transaction = (connection.unchecked_transaction()).map_err(database_error)?;
+		let mut taken: BTreeMap<SpaceId, Vec<Hash>> = BTreeMap::new();
+		{
+			let mut statement = transaction
+				.prepare(
+					"DELETE FROM pictures WHERE number IN
+					 (SELECT number FROM pictures ORDER BY number LIMIT ?1)
+					 RETURNING space, content",
+				)
+				.map_err(database_error)?;
+			let most = i64::try_from(most).unwrap_or(i64::MAX);
+			let mut rows = statement.query([most]).map_err(database_error)?;
+			while let Some(row) = rows.next().map_err(database_error)? {
+				let space: [u8; 16] = row.get(0).map_err(database_error)?;
+				let content: Vec<u8> = row.get(1).map_err(database_error)?;
+				if let Ok(content) = Hash::from_multihash(&content) {
+					(taken.entry(SpaceId::from_bytes(space)).or_default()).push(content);
+				}
+			}
+		}
+		transaction.commit().map_err(database_error)?;
+		Ok(taken)
 	}
 
 	/// What the index holds of a folder, by path, where the words of SQL in `also` hold too.

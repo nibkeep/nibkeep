@@ -239,6 +239,7 @@ fn run_holder(
 		appear_wait: Duration::from_millis(200),
 		check,
 		git: None,
+		thumbnailer: None,
 		stop,
 		now,
 	};

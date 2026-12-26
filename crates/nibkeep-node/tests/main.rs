@@ -54,6 +54,7 @@ mod place_links;
 mod place_live;
 #[cfg(windows)]
 mod place_on_demand;
+mod place_pictures;
 mod place_secrets;
 mod places;
 mod planner;

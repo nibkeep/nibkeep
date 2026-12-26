@@ -3918,6 +3918,20 @@ pub(crate) fn thumbnails_made(
 		value["left"] = json!(left);
 		return print_json(&value, output);
 	}
+	writeln!(output, "{}", thumbnails_text(made))?;
+	if left > 0 {
+		writeln!(
+			output,
+			"{} of the formats nib reads still {} none",
+			count(left, "picture", "pictures"),
+			if left == 1 { "has" } else { "have" }
+		)?;
+	}
+	Ok(())
+}
+
+/// What making thumbnails did, in words.
+fn thumbnails_text(made: nibkeep_node::ThumbnailsMade) -> String {
 	let mut parts = vec![format!(
 		"Made {}",
 		count(made.made, "thumbnail", "thumbnails")
@@ -3943,16 +3957,7 @@ pub(crate) fn thumbnails_made(
 	if made.linking_failed {
 		parts.push("an error of the library stopped linking copies".to_owned());
 	}
-	writeln!(output, "{}", parts.join(", "))?;
-	if left > 0 {
-		writeln!(
-			output,
-			"{} of the formats nib reads still {} none",
-			count(left, "picture", "pictures"),
-			if left == 1 { "has" } else { "have" }
-		)?;
-	}
-	Ok(())
+	parts.join(", ")
 }
 
 /// A thumbnail, for people: its size and how it was made, such as `512×384 pixels, made
@@ -7338,6 +7343,12 @@ pub(crate) fn held(
 				json,
 				output,
 			),
+		},
+		nibkeep_node::Held::MadeThumbnails(made) => match made {
+			Ok(made) if *made == nibkeep_node::ThumbnailsMade::default() => Ok(()),
+			Ok(made) => progress(&format!("{}.", thumbnails_text(*made)), json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(&format!("Making thumbnails failed: {error}."), json, output),
 		},
 		nibkeep_node::Held::KeptInStep(pass) => match live_pass_text(pass) {
 			Some(text) => progress(&text, json, output),

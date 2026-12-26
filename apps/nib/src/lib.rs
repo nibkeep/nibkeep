@@ -4661,6 +4661,7 @@ fn serve_command<E: Environment>(
 		appear_wait: Holding::APPEAR_WAIT,
 		check: nibkeep_node::Pace::DEFAULT,
 		git: Some(nibkeep_git::Git::from_template(&environment.git()).into_reader()),
+		thumbnailer: Some(Arc::new(RustDecoders)),
 		stop: &stop,
 		now: &now,
 	};
@@ -7139,9 +7140,9 @@ fn file_command<E: Environment>(
 /// the thumbnails of what it added.
 const THUMBNAIL_ROUND: usize = 64;
 
-/// What makes thumbnails in nib: decoders in memory-safe Rust for JPEG, PNG, GIF, WebP, BMP
+/// What makes thumbnails in `nib` and `nibsync`: decoders in memory-safe Rust for JPEG, PNG, GIF, WebP, BMP
 /// and TIFF ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#98-thumbnails)).
-struct RustDecoders;
+pub struct RustDecoders;
 
 impl nibkeep_node::Thumbnailer for RustDecoders {
 	fn made_with(&self) -> &str {

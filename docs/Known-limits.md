@@ -292,7 +292,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **Only `nib` stops a purge or ends a wait,** on the device itself; no app does yet.
 - **Importers** ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) leave out Takeout's favorites and the names of the people Google recognized, though its JSON files hold both. Photos in Takeout's trash or archive come in like any other, and a Live Photo comes in as two files.
 - **An edit of a file that the device keeps only in its place seals the version whole,** as an everyday device does with those over 1 MiB, because the version before is no longer there to compare with ([places](Technical-design.md#151-places)). *Mitigation:* an index of such a file's parts, by which the device finds what changed and records a recipe over blobs that others hold.
-- **Thumbnails** ([technical design](Technical-design.md#98-thumbnails)): on Android, an app makes them of the photos and videos it adds, for the formats the phone reads; on an iPhone, nothing makes them yet. `nib file thumbnails` makes them only of files' current versions, and of nothing that is kept by commits.
+- **Thumbnails** ([technical design](Technical-design.md#98-thumbnails)): on Android, an app makes them of the photos and videos it adds, for the formats the phone reads; on an iPhone, nothing makes them yet. They are made only of files' current versions.
 
 ### Live places
 

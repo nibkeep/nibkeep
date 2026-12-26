@@ -154,6 +154,7 @@ pub(crate) fn run_holder_telling(
 		appear_wait: Duration::from_millis(200),
 		check,
 		git: None,
+		thumbnailer: Some(crate::thumbnails::decoders()),
 		stop,
 		now: &clock,
 	};
@@ -379,6 +380,7 @@ fn hold_for_a_while(
 		appear_wait: Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
 		git: None,
+		thumbnailer: None,
 		stop,
 		now: &clock,
 	};
@@ -734,6 +736,7 @@ fn a_holder_updates_a_backup_that_it_finds() {
 			appear_wait: Duration::from_millis(200),
 			check: nibkeep_node::Pace::DEFAULT,
 			git: None,
+			thumbnailer: None,
 			stop: &stop,
 			now: &clock,
 		};

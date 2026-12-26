@@ -23,6 +23,7 @@ static APP: App = App {
 	name: "Example",
 	keystore: mock,
 	secrets: None,
+	thumbnailer: None,
 	let_go,
 };
 

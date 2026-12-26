@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use image::ImageFormat;
 use nibkeep_base::EntityId;
 use nibkeep_node::{Closed, FolderPoint, Held, LivePass, NodeError, Pace, PlaceMode};
 use nibkeep_testkit::TestRng;
@@ -19,6 +20,7 @@ use crate::common::{self, library, now};
 use crate::role::{
 	Stops, clock, endpoint, free_port, laptop_and_desk, run_holder_telling, wait_until,
 };
+use crate::thumbnails::picture;
 
 /// Sets how the place of `folder` keeps in step.
 fn set_mode(closed: &Closed, folder: EntityId, mode: PlaceMode, rng: &mut TestRng) {
@@ -176,7 +178,15 @@ fn a_holder_with_no_other_device_keeps_a_folder_in_step_from_when_it_is_made_liv
 		assert!(is_live());
 		wait_until("the edit from before", is_recorded);
 		save(&root, "b.md", b"b\n");
+		let photo = picture(800, 600, [220, 30, 30], ImageFormat::Jpeg);
+		save(&root, "in/beach.jpg", &photo);
 		wait_until("a new file", is_recorded);
+		// The picture gets its thumbnail, made by the holder.
+		wait_until("the thumbnail", || {
+			let library = alone.open().expect("opens");
+			let counts = library.thumbnail_counts(personal).expect("counts");
+			(counts.pictures, counts.with) == (1, 1)
+		});
 		// While its folder is away, as one on a drive, nothing counts as deleted, and that is
 		// told once.
 		let away = root.with_extension("away");

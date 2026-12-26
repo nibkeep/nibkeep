@@ -457,6 +457,7 @@ fn the_holder_of_the_sync_role_packs_and_removes_what_the_pack_replaces() {
 			..Pace::DEFAULT
 		},
 		git: None,
+		thumbnailer: None,
 		stop: &stop,
 		now: &|| at,
 	};

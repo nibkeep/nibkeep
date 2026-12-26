@@ -153,6 +153,7 @@ fn hold(closed: &Closed, port: u16, other: Option<([u8; 32], u16)>, stop: &Atomi
 		appear_wait: Duration::from_millis(200),
 		check: Pace::DEFAULT,
 		git: None,
+		thumbnailer: None,
 		stop,
 		now: &wall_millis,
 	};

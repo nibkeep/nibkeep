@@ -504,9 +504,8 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let holders = open.stored.find(&CONTENT, &Value::content(*content))?;
-		// A file in a place, or of a folder kept by commits, is the file at its path, whatever
-		// its content (technical design: files and folders), never the file of content found
-		// elsewhere.
+		// A file of a folder kept by commits is the file at its path, whatever its content
+		// (technical design: files and folders), never the file of content found elsewhere.
 		let mut kept = None;
 		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
 			if open.stored.is_gone(entity)? || !state.types(entity)?.contains(&FILE) {

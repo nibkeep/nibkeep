@@ -16,11 +16,11 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::name_of_change;
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Name, Operation, State, Statement, Value, fields};
+use nibkeep_model::{FieldName, Name, Operation, State, Statement, TypeName, Value, fields};
 use nibkeep_std::{
 	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, MODIFIED,
-	PARENT_FOLDER, PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
-	UP_TO,
+	PARENT_FOLDER, PARTS, PHOTO, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE,
+	SYMBOLIC_LINK, UP_TO, VIDEO,
 };
 use nibkeep_store::{Before, StoreError};
 use nibkeep_time::Edtf;
@@ -37,8 +37,10 @@ use super::{Change, Commit, Committed, PlaceChange, Purged, on_demand};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
-use crate::library::files::{HEAD, moment};
+use crate::library::files::{HEAD, Sniffing, moment};
+use crate::library::media::{self, MediaFacts};
 use crate::library::policies;
+use crate::library::thumbnails::is_picture;
 
 /// What a commit records first where it makes a place, once the lock is held and the types are
 /// installed.
@@ -303,6 +305,13 @@ impl Library {
 					return Err(NodeError::PlaceStale(behind));
 				}
 			}
+			let kinds: BTreeSet<TypeName> = (files.iter())
+				.filter_map(|(_, sealed)| sealed.as_ref()?.media.kind.clone())
+				.collect();
+			if !kinds.is_empty() {
+				let kinds: Vec<TypeName> = kinds.into_iter().collect();
+				library.install_standard(space, &kinds, wall_millis, rng)?;
+			}
 			let mut recording = library.record_parts(
 				space,
 				(files, &folders, &repositories),
@@ -446,6 +455,13 @@ impl Library {
 				taken: taken.as_ref(),
 			},
 		)?;
+		let pictures: Vec<Hash> = (recording.files.iter())
+			.filter(|one| !one.pending.secret)
+			.filter_map(|one| one.sealed.as_ref())
+			.filter(|sealed| sealed.media_type.as_deref().is_some_and(is_picture))
+			.map(|sealed| sealed.hash)
+			.collect();
+		index.note_pictures(space, &pictures)?;
 		index.forget_conflicts(folder, &settled)?;
 		self.note_secret_versions(space, (folder, index), secrets)?;
 		hold(index, folder, &repositories, (&after, &moved))?;
@@ -825,12 +841,19 @@ impl Library {
 			}
 			error => error,
 		})?;
+		let media_type = infer::get(&reading.head).map(|kind| kind.mime_type().to_owned());
+		let media = if !secret && media_type.as_deref().is_some_and(is_picture) {
+			media_of(&mut reading.inner).map_err(NodeError::file(&at.on_disk))?
+		} else {
+			MediaFacts::default()
+		};
 		Ok(Sealed {
 			hash,
 			size,
 			modified: metadata.modified().ok().and_then(nanos),
 			read_at,
-			media_type: infer::get(&reading.head).map(|kind| kind.mime_type().to_owned()),
+			media_type,
+			media,
 			executable_here: at.executable,
 		})
 	}
@@ -846,28 +869,42 @@ impl Library {
 		if !open.stored.is_known(&hash, &open.keys)? {
 			return Ok(None);
 		}
-		// What kind of file it is tells its bytes, or else the file that it was put there for.
-		let media_type = match on_demand::name_at(&at.on_disk) {
-			Some((name, _)) => (open
-				.stored
-				.log()
-				.state()
-				.current(name.entity, &MEDIA_TYPE)?)
-			.into_iter()
-			.find_map(|statement| match &statement.value {
-				Value::Text(media_type) => Some(media_type.clone()),
-				_ => None,
-			}),
-			None => None,
-		};
-		Ok(Some(Sealed {
+		// What kind of file it is tells its bytes, or else the file that it was put there for,
+		// which says what a picture says of itself as long as it still has that content.
+		let mut sealed = Sealed {
 			hash,
 			size: at.size,
 			modified: at.modified,
 			read_at: nanos(SystemTime::now()).unwrap_or(0),
-			media_type,
+			media_type: None,
+			media: MediaFacts::default(),
 			executable_here: at.executable,
-		}))
+		};
+		let Some((name, _)) = on_demand::name_at(&at.on_disk) else {
+			return Ok(Some(sealed));
+		};
+		let state = open.stored.log().state();
+		let first = |field: &FieldName| -> Result<Option<Value>, NodeError> {
+			let values = state.current(name.entity, field)?;
+			Ok(values
+				.into_iter()
+				.next()
+				.map(|statement| statement.value.clone()))
+		};
+		if let Some(Value::Text(media_type)) = first(&MEDIA_TYPE)? {
+			sealed.media_type = Some(media_type);
+		}
+		if matches!(first(&CONTENT)?, Some(Value::Blob { hash: held, .. }) if held == hash) {
+			let types = state.types(name.entity)?;
+			sealed.media.kind = [PHOTO, VIDEO].into_iter().find(|kind| types.contains(kind));
+			for field in media::ABOUT_TAKING.into_iter().chain(media::ABOUT_CONTENT) {
+				sealed
+					.media
+					.values
+					.extend(first(&field)?.map(|value| (field, value)));
+			}
+		}
+		Ok(Some(sealed))
 	}
 
 	/// Adds to what a commit records its new and moved folders, each after the one it is in.
@@ -1022,8 +1059,10 @@ impl Library {
 						FoundKind::File if secret => SECRET_FILE,
 						FoundKind::File => FILE,
 					};
+					let mut types = vec![kind];
+					types.extend(sealed.and_then(|sealed| sealed.media.kind.clone()));
 					let values = new_values(home, pending, (at, sealed), state);
-					let (made, new) = self.new_entity(space, &[kind], values, rng)?;
+					let (made, new) = self.new_entity(space, &types, values, rng)?;
 					operations.extend(new);
 					left = Some(made);
 				}
@@ -1623,6 +1662,8 @@ fn new_values(
 			if let Some(media_type) = &sealed.media_type {
 				values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 			}
+			let said = sealed.media.values.iter().cloned();
+			values.extend(said.map(|(field, value)| NewValue::new(field, value)));
 			if sealed.executable(at, state, pending) {
 				values.push(NewValue::new(EXECUTABLE, Value::Boolean(true)));
 			}
@@ -1670,6 +1711,7 @@ where
 				)?);
 				// The content says its length itself, which a file from before has apart.
 				operations.extend(clearing(state, entity, &SIZE)?);
+				operations.extend(saying(state, entity, &sealed.media, rng)?);
 			}
 			let media_type = sealed.media_type.clone().map(Value::Text);
 			let known = state.current(entity, &MEDIA_TYPE)?;
@@ -1693,6 +1735,71 @@ where
 	Ok(operations)
 }
 
+/// The operations that record what a new version of a photo or a video says of itself, where
+/// that is new: what it no longer says stays, and so does what a person put in place of what
+/// an earlier version said, which a program that edits the picture goes on saying.
+fn saying<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	media: &MediaFacts,
+	rng: &mut impl CryptoRng,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut operations = Vec::new();
+	if let Some(kind) = &media.kind
+		&& !state.types(entity)?.contains(kind)
+	{
+		let kind = Value::Text(kind.to_string());
+		operations.push(policies::assert(entity, fields::TYPE, kind, rng));
+	}
+	for (field, value) in &media.values {
+		let current = state.current(entity, field)?;
+		if current.iter().map(|known| &known.value).eq([value]) {
+			continue;
+		}
+		if !media::ABOUT_CONTENT.contains(field) && has_said(state, entity, (field, value))? {
+			continue;
+		}
+		operations.push(replacing(state, entity, field.clone(), value.clone(), rng)?);
+	}
+	Ok(operations)
+}
+
+/// Whether a field of an entity has or had a value.
+fn has_said<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	(field, value): (&FieldName, &Value),
+) -> Result<bool, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	for id in state.storage().of_field(entity, field)? {
+		if (state.statement(id)?).is_some_and(|statement| statement.value == *value) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// What the photo or video in `file`, read before, says of itself, or why it cannot be read
+/// again, as when another program wants to write it.
+fn media_of(file: &mut (impl Read + Seek)) -> io::Result<MediaFacts> {
+	file.rewind()?;
+	let mut reading = Sniffing {
+		inner: file,
+		size: 0,
+		failed: None,
+	};
+	let media = media::read_media_from(&mut reading);
+	match reading.failed {
+		Some(why) => Err(io::Error::other(why)),
+		None => Ok(media),
+	}
+}
+
 /// What sealing a copy into the store found.
 #[derive(Clone, Debug)]
 pub(super) struct Sealed {
@@ -1702,6 +1809,8 @@ pub(super) struct Sealed {
 	/// When it was read, before it was.
 	read_at: i64,
 	media_type: Option<String>,
+	/// What a photo or a video says of itself.
+	media: MediaFacts,
 	/// Whether the copy is executable, where the system says.
 	executable_here: Option<bool>,
 }

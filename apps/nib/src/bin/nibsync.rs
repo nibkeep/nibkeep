@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
+use nibkeep_cli::RustDecoders;
 use nibkeep_git::Git;
 use nibkeep_node::at_login::{self, ENGINE_VERSION, LoginEntry, SERVICE_PROGRAM, ServiceOptions};
 use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions};
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
 	};
 	let mut background = BackgroundOptions::new(SERVICE_PROGRAM, network);
 	background.git = Some(Git::person().into_reader());
+	background.thumbnailer = Some(Arc::new(RustDecoders));
 	let mut options = ServiceOptions::new(program, background);
 	options.entry = LoginEntry::platform();
 	// Tests keep it from the computer's keystore, as they keep apps.
