@@ -29,6 +29,7 @@ use super::history::READ_LIMIT;
 use super::index::{Arrivals, Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
 use super::layout::is_within;
 use super::locate::{Located, located};
+use super::pace::Pacing;
 use super::secrecy::{is_nibsecret, lines};
 use super::state::{FolderState, Heads, joined, split};
 use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
@@ -113,6 +114,8 @@ struct Here<'a> {
 	/// Whether the place is live, so that nobody is asked: a copy whose changes are not
 	/// recorded yet stays as it is, and nothing is left as a conflict.
 	live: bool,
+	/// What is still being saved in a live place, by path, to which nothing is brought yet.
+	resting: &'a BTreeSet<String>,
 	read_at: i64,
 }
 
@@ -372,22 +375,24 @@ impl Library {
 		let _locked = self.lock_places()?;
 		let kept = self.kept_at(space, folder)?;
 		let live = kept.mode == PlaceMode::Live;
-		self.update_in(space, (folder, kept.directory), live, (agreed, cut))
+		self.update_in(space, (folder, kept.directory), (live, None), (agreed, cut))
 	}
 
 	/// Updates the copy of a folder at `root`, `live` or by commits, as
-	/// [`Library::update_place_with`] does. The caller holds the lock of the places.
+	/// [`Library::update_place_with`] does, but brings nothing to what a pacing says is still
+	/// being saved. The caller holds the lock of the places.
 	pub(super) fn update_in(
 		&self,
 		space: SpaceId,
 		(folder, root): (EntityId, PathBuf),
-		live: bool,
+		(live, pacing): (bool, Option<&Pacing<'_>>),
 		(agreed, cut): (bool, Option<usize>),
 	) -> Result<Updated, NodeError> {
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
 		let state = self.state_in_line(space, (folder, &root), &index, &purged)?;
-		let compared = self.compare(space, (folder, &root), &state, &index, (&purged, false))?;
+		let looking = (&purged, false, pacing);
+		let compared = self.compare_due(space, (folder, &root), &state, &index, looking)?;
 		let moved_here = moves_here(&compared);
 		// A copy with none of its files is more likely a drive that is not there than one
 		// to write the whole folder into.
@@ -413,6 +418,7 @@ impl Library {
 			state: &state,
 			whole: index.knows(folder)?,
 			live,
+			resting: &compared.resting,
 			read_at: nanos(SystemTime::now()).unwrap_or(0),
 		};
 		let mut updated = Updated {
@@ -431,7 +437,7 @@ impl Library {
 		};
 		// What went elsewhere goes first, out of the way of what comes.
 		let gone = self.delete_gone(&here, &holding, (&conflicts, agreed), &mut updated)?;
-		let arranged = arrange_folders(&holding, agreed, &mut updated);
+		let arranged = arrange_folders(&holding, here.resting, agreed, &mut updated);
 		index.take(
 			folder,
 			&Taking {
@@ -527,6 +533,9 @@ impl Library {
 			}
 			let at = (holding.moved_here.get(path)).cloned();
 			let at = at.unwrap_or_else(|| holding.layout.disk(path));
+			if here.resting.contains(&at) {
+				continue;
+			}
 			if is_nibsecret(path) && !agreed {
 				updated.held.push(at);
 				continue;
@@ -692,7 +701,9 @@ impl Library {
 		arrival: &Arriving,
 		(updated, changes): (&mut Updated, &mut Changes),
 	) -> Result<(), NodeError> {
-		if nothing_new(here.state, arrival, (updated, changes)) {
+		if here.resting.contains(&arrival.at)
+			|| nothing_new(here.state, arrival, (updated, changes))
+		{
 			return Ok(());
 		}
 		let Some(mine) = self.mine(here, arrival, updated)? else {
@@ -1417,16 +1428,36 @@ impl Library {
 /// Brings the folders of a place to where the space has them, but those with a secret file in
 /// them, unless the person agreed: another device's move could put its plain copy where a web
 /// server or a sync program publishes it.
-fn arrange_folders(holding: &Holding<'_>, agreed: bool, updated: &mut Updated) -> Arranged {
+fn arrange_folders(
+	holding: &Holding<'_>,
+	resting: &BTreeSet<String>,
+	agreed: bool,
+	updated: &mut Updated,
+) -> Arranged {
 	let mut stay = BTreeSet::new();
 	if !agreed {
-		let guarded =
-			|held: &str, entry: &Entry| holding.state.is_secret(entry.entity) || is_nibsecret(held);
-		for (held, path) in guarded_moves(holding, &guarded) {
+		let holds_secret = |within: &str| {
+			(holding.entries.range(within.to_owned()..))
+				.take_while(|(file, _)| file.starts_with(within))
+				.any(|(file, entry)| {
+					holding.state.by_entity.contains_key(&entry.entity)
+						&& (holding.state.is_secret(entry.entity) || is_nibsecret(file))
+				})
+		};
+		for (held, path) in guarded_moves(holding, &holds_secret) {
 			let at = holding.layout.disk(&held);
 			updated.held.push(format!("{at}/ -> {path}/"));
 			stay.insert(held);
 		}
+	}
+	if !resting.is_empty() {
+		// One with a file that is still being saved moves once the file rests.
+		let holds_resting = |within: &str| {
+			let within = format!("{}/", holding.layout.disk(within.trim_end_matches('/')));
+			(resting.range(within.clone()..).next()).is_some_and(|path| path.starts_with(&within))
+		};
+		let moves = guarded_moves(holding, &holds_resting);
+		stay.extend(moves.into_iter().map(|(held, _)| held));
 	}
 	let arranged = arrange(holding, stay);
 	let folder = |(from, to): &(String, String)| (format!("{from}/"), format!("{to}/"));
@@ -1811,9 +1842,11 @@ fn plan_update(
 		let (held, at) = (joined(&seat.held, name), joined(&seat.disk, name));
 		let group = state.beside(entity);
 		let own = ours.get(&entity);
+		// What is still being saved stays where it is.
+		let rests = own.is_some_and(|own| here.resting.contains(&own.at));
 		if group[0] != entity {
 			plan.displaced
-				.extend(own.filter(|own| own.held != held).cloned());
+				.extend(own.filter(|own| own.held != held && !rests).cloned());
 			continue;
 		}
 		// A file whose content was purged has nothing to write: settling deletes it.
@@ -1825,7 +1858,7 @@ fn plan_update(
 			.filter_map(|other| ours.get(other))
 			.find(|copy| copy.held == held);
 		if there.is_some_and(|there| there.entry.entity != entity) {
-			plan.displaced.extend(own.cloned());
+			plan.displaced.extend(own.filter(|_| !rests).cloned());
 		}
 		let mut arrival = Arriving {
 			entity,
@@ -1862,7 +1895,7 @@ fn plan_update(
 			let present = is_there(&from.at);
 			let began = (arrival.conflict.as_ref())
 				.is_some_and(|(_, at)| !at.settled && !as_left(here.place, &copy.at, at));
-			if began {
+			if began || rests {
 				remains = true;
 			} else if copy.moved_here || !present || copy.at == at {
 				let renamed = (copy.held.clone(), held.clone(), copy.entry.clone());

@@ -22,26 +22,43 @@ use super::Change;
 use super::compare::PendingFolder;
 use super::index::{Entry, HeldFolder, Version};
 use super::state::{FolderState, joined, split};
-use super::walk::{Found, FoundKind, Number, hash_found};
+use super::walk::{Found, FoundKind, Number, hash_found, hash_saved};
 
 /// The hashes of files that were read, each once.
 #[derive(Debug, Default)]
-pub(super) struct Hashes(RefCell<BTreeMap<String, Result<Hash, String>>>);
+pub(super) struct Hashes {
+	read: RefCell<BTreeMap<String, Result<Hash, String>>>,
+	/// Whether they are read as [`walk::SavedFile`](super::walk::SavedFile) does.
+	saved: bool,
+}
 
 impl Hashes {
+	/// With none read yet: of files that programs save meanwhile, if `saved`.
+	pub(super) fn new(saved: bool) -> Self {
+		Self {
+			read: RefCell::default(),
+			saved,
+		}
+	}
+
 	/// The hash of the file found at a path, or why it cannot be read.
 	pub(super) fn of(&self, path: &str, at: &Found) -> Result<Hash, String> {
-		if let Some(known) = self.0.borrow().get(path) {
+		if let Some(known) = self.read.borrow().get(path) {
 			return known.clone();
 		}
-		let hash = hash_found(at).map_err(|error| error.to_string());
-		self.0.borrow_mut().insert(path.to_owned(), hash.clone());
+		let hash = if self.saved {
+			hash_saved(at)
+		} else {
+			hash_found(at)
+		};
+		let hash = hash.map_err(|error| error.to_string());
+		self.read.borrow_mut().insert(path.to_owned(), hash.clone());
 		hash
 	}
 
 	/// How many files were read.
 	pub(super) fn read(&self) -> usize {
-		self.0.borrow().len()
+		self.read.borrow().len()
 	}
 }
 

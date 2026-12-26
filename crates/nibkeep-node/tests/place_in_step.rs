@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::time::{Duration, Instant};
 
 use nibkeep_base::Hash;
 use nibkeep_node::{
-	Change, Commit, FolderPoint, Keeping, KeptInStep, MemberRole, NodeError, PlaceChange,
+	Change, Commit, FolderPoint, Keeping, KeptInStep, MemberRole, NodeError, Paces, PlaceChange,
 	PlaceMode, Resolution,
 };
 use nibkeep_testkit::{TestRng, assert_empty};
@@ -48,7 +49,7 @@ fn try_pass(devices: &mut Devices, device: usize) -> Result<KeptInStep, NodeErro
 	library.keep_in_step(
 		personal,
 		devices.folder,
-		&Keeping::new(),
+		Keeping::new(),
 		at,
 		&mut devices.rng,
 	)
@@ -417,7 +418,7 @@ fn a_viewer_s_place_is_written_and_what_is_saved_there_stays_there() {
 		.expect("commits");
 	at = common::sync_rounds(&mut olga, &mut vera, at + 2_000, 2) + 1_000;
 	let kept = vera
-		.keep_in_step(space, folder, &Keeping::new(), at, &mut rng)
+		.keep_in_step(space, folder, Keeping::new(), at, &mut rng)
 		.expect("keeps in step");
 	assert_empty!(kept.recorded);
 	assert_eq!(kept.updated.written, ["plan.txt"]);
@@ -549,6 +550,16 @@ fn devices_with_places_of_both_modes_end_alike_and_lose_no_text() {
 #[test]
 fn more_devices_with_places_of_both_modes_end_alike_and_lose_no_text() {
 	saves_at_random(5..6, &[LAPTOP, DESK]);
+}
+
+#[test]
+fn paced_devices_that_save_at_random_end_alike_and_lose_no_text() {
+	paced_saves_at_random(0..2);
+}
+
+#[test]
+fn more_paced_devices_that_save_at_random_end_alike_and_lose_no_text() {
+	paced_saves_at_random(2..4);
 }
 
 /// Records what a device's place holds, and takes in what arrived: by a pass where it is live,
@@ -793,4 +804,379 @@ fn a_file_whose_path_a_folder_has_gets_a_name_of_its_own() {
 	assert_eq!(files, held(&devices, DESK));
 	assert_eq!(files["trip (2)"], "a file\n");
 	assert_eq!(files["trip/plan.txt"], "in a folder\n");
+}
+
+/// When, in tests of when saves are recorded, a pass is made: some seconds after the start.
+fn after(start: Instant, seconds: u64) -> Instant {
+	start + Duration::from_secs(seconds)
+}
+
+/// One pass of a device's live place at a moment, which records only what is due.
+fn paced(devices: &mut Devices, device: usize, paces: &mut Paces, now: Instant) -> KeptInStep {
+	let at = devices.tick();
+	let library = &mut devices.libraries[device];
+	let personal = library.personal_space();
+	let keeping = Keeping::new().paced(paces, now);
+	let kept = library
+		.keep_in_step(personal, devices.folder, keeping, at, &mut devices.rng)
+		.expect("keeps in step");
+	assert_empty!(kept.waiting);
+	kept
+}
+
+#[test]
+fn a_save_is_recorded_once_the_file_rests_and_then_at_growing_gaps() {
+	let mut devices = live("in step, paced", 1, &[LAPTOP], &[("notes.md", b"0\n")]);
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	let kept = paced(&mut devices, LAPTOP, &mut paces, start);
+	assert_eq!(kept, KeptInStep::default());
+	assert_eq!(paces.next_look(), None);
+	let edited = [change("notes.md", Change::Edited)];
+	// When it is saved, or only looked at, and whether that records it.
+	for (second, saves, records) in [
+		(10, true, false),
+		(11, false, false),
+		(12, false, true),
+		(20, true, false),
+		(41, true, false),
+		// The first gap is over since 42, but the file was saved just now.
+		(42, false, false),
+		(43, false, true),
+		(44, false, false),
+	] {
+		if saves {
+			let text = format!("saved at {second}\n");
+			devices.write(LAPTOP, "notes.md", text.as_bytes());
+		}
+		let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, second));
+		if records {
+			assert_eq!(kept.recorded, edited, "at {second}");
+			assert_empty!(kept.resting);
+			assert_eq!(paces.next_look(), None);
+		} else {
+			assert_empty!(kept.recorded, "at {second}");
+			let rests = second < 43;
+			assert_eq!(kept.resting.is_empty(), !rests, "at {second}");
+			assert_eq!(paces.next_look().is_some(), rests);
+		}
+	}
+	devices.assert_clean(LAPTOP);
+}
+
+#[test]
+fn nothing_is_written_over_a_file_that_is_still_being_saved() {
+	let both = [LAPTOP, DESK];
+	let mut devices = live(
+		"in step, still saved",
+		2,
+		&both,
+		&[("notes.md", WAS), ("other.md", b"other\n")],
+	);
+	devices.write(DESK, "notes.md", THERE);
+	devices.write(DESK, "other.md", b"other, by the desk\n");
+	pass(&mut devices, DESK);
+	devices.sync_all();
+	let saved = b"one\n\ntwo\n\nthree, by the laptop\n";
+	devices.write(LAPTOP, "notes.md", saved);
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	let kept = paced(&mut devices, LAPTOP, &mut paces, start);
+	assert_eq!(kept.resting, ["notes.md"]);
+	assert_empty!(kept.updated.kept);
+	assert_eq!(
+		kept.updated.written,
+		["other.md"],
+		"what rests holds up no other"
+	);
+	assert_eq!(devices.read(LAPTOP, "notes.md").as_bytes(), saved);
+	let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, 2));
+	assert_eq!(kept.recorded, [change("notes.md", Change::Edited)]);
+	let merged = "one\n\ntwo, by the desk\n\nthree, by the laptop\n";
+	assert_eq!(devices.read(LAPTOP, "notes.md"), merged);
+	settle_all(&mut devices, &both);
+	assert_eq!(devices.read(DESK, "notes.md"), merged);
+}
+
+#[test]
+fn a_program_that_saves_by_replacing_the_file_makes_one_edit() {
+	let mut devices = live("in step, replaced", 1, &[LAPTOP], &[("notes.md", b"0\n")]);
+	let file = devices.entity(LAPTOP, "notes.md");
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	// As many editors do: a new file beside it, the old one out of the way, and the new one
+	// in its place, each step seen by a pass.
+	devices.write(LAPTOP, "notes.md~new", b"1\n");
+	let mut resting = paced(&mut devices, LAPTOP, &mut paces, start).resting;
+	assert_eq!(resting, ["notes.md~new"]);
+	devices.rename(LAPTOP, "notes.md", "notes.md~old");
+	resting = paced(&mut devices, LAPTOP, &mut paces, after(start, 1)).resting;
+	assert_eq!(resting, ["notes.md", "notes.md~new", "notes.md~old"]);
+	devices.rename(LAPTOP, "notes.md~new", "notes.md");
+	devices.delete(LAPTOP, "notes.md~old");
+	let mut recorded = Vec::new();
+	for second in 2..8 {
+		let at = after(start, second);
+		recorded.extend(paced(&mut devices, LAPTOP, &mut paces, at).recorded);
+	}
+	assert_eq!(recorded, [change("notes.md", Change::Edited)]);
+	assert_eq!(devices.entity(LAPTOP, "notes.md"), file);
+	devices.assert_clean(LAPTOP);
+}
+
+#[test]
+fn deletions_moves_and_folders_rest_too() {
+	let mut devices = live(
+		"in step, resting folders",
+		1,
+		&[LAPTOP],
+		&[
+			("a.md", b"a\n"),
+			("b.md", b"b\n"),
+			("gone/c.md", b"c\n"),
+			("d.md", b"d\n"),
+		],
+	);
+	let moving = devices.entity(LAPTOP, "b.md");
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	devices.delete(LAPTOP, "a.md");
+	devices.write(LAPTOP, "new/e.md", b"e\n");
+	fs::create_dir(devices.roots[LAPTOP].join("bare")).expect("makes the folder");
+	devices.rename(LAPTOP, "b.md", "new/b.md");
+	fs::remove_dir_all(devices.roots[LAPTOP].join("gone")).expect("deletes the folder");
+	let kept = paced(&mut devices, LAPTOP, &mut paces, start);
+	assert_empty!(kept.recorded);
+	assert_eq!(
+		kept.resting,
+		[
+			"a.md",
+			"b.md",
+			"bare/",
+			"gone/",
+			"gone/c.md",
+			"new/b.md",
+			"new/e.md"
+		]
+	);
+	// One put back is no change.
+	devices.write(LAPTOP, "a.md", b"a\n");
+	// And one moved that is saved on and on is not taken for deleted meanwhile.
+	devices.write(LAPTOP, "new/b.md", b"b, saved\n");
+	let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, 2));
+	assert_eq!(
+		kept.recorded,
+		[
+			change("bare/", Change::New),
+			change("gone/c.md", Change::Deleted),
+			change("new/e.md", Change::New),
+		]
+	);
+	assert_eq!(kept.resting, ["a.md", "b.md", "new/b.md"]);
+	let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, 4));
+	assert_eq!(kept.recorded[0], moved("b.md", "new/b.md"));
+	assert_empty!(kept.resting);
+	assert_eq!(devices.entity(LAPTOP, "new/b.md"), moving);
+	paced(&mut devices, LAPTOP, &mut paces, after(start, 60));
+	assert_eq!(paces.next_look(), None);
+	devices.assert_clean(LAPTOP);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_a_program_keeps_open_waits_until_it_is_closed_or_a_day_is_over() {
+	use std::io::Write as _;
+
+	let mut devices = live("in step, open", 1, &[LAPTOP], &[("a.md", b"a\n")]);
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	let mut open = fs::File::create(devices.roots[LAPTOP].join("video.mp4")).expect("makes");
+	open.write_all(b"the first half").expect("writes");
+	for second in [0, 2, 60, 3_600] {
+		let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, second));
+		assert_empty!(kept.recorded, "at {second}");
+		assert_eq!(kept.resting, ["video.mp4"]);
+		let next = paces.next_look().expect("still to record");
+		assert!(next > after(start, second));
+		assert!(next <= after(start, second + 600));
+	}
+	open.write_all(b", and the second").expect("writes");
+	drop(open);
+	let at = after(start, 3_610);
+	assert_empty!(paced(&mut devices, LAPTOP, &mut paces, at).recorded);
+	let new = [change("video.mp4", Change::New)];
+	let at = after(start, 3_612);
+	assert_eq!(paced(&mut devices, LAPTOP, &mut paces, at).recorded, new);
+	// A log that a program keeps open is recorded once a day, as it is then.
+	let path = devices.roots[LAPTOP].join("a.md");
+	let mut log = fs::OpenOptions::new()
+		.append(true)
+		.open(path)
+		.expect("opens");
+	log.write_all(b"a line\n").expect("writes");
+	let begun = 4_000;
+	for (hours, records) in [(0, false), (23, false), (24, true), (25, false)] {
+		let at = after(start, begun + hours * 3_600);
+		let recorded = paced(&mut devices, LAPTOP, &mut paces, at).recorded;
+		assert_eq!(recorded.len(), usize::from(records), "after {hours} hours");
+	}
+	assert_eq!(devices.read(LAPTOP, "a.md"), "a\na line\n");
+}
+
+/// Has three devices with live places save, move, delete and sync at random, as
+/// [`saves_at_random`] does, with passes that record only what is due by a clock that goes on
+/// some seconds each time, and checks that they end alike, with no text lost that rested.
+fn paced_saves_at_random(seeds: std::ops::Range<u32>) {
+	for seed in seeds {
+		let name = format!("in step at random, paced {seed}");
+		let all = [LAPTOP, DESK, THIRD];
+		let mut devices = live(
+			&name,
+			3,
+			&all,
+			&[
+				("a.md", b"one\n\ntwo\n\nthree\n"),
+				("in/b.md", b"b\n"),
+				("stays", b""),
+			],
+		);
+		let mut random = TestRng::new(&name);
+		let mut pick = |below: usize| {
+			let mut bytes = [0; 4];
+			nibkeep_crypto::rand_core::Rng::fill_bytes(&mut random, &mut bytes);
+			usize::try_from(u32::from_le_bytes(bytes)).expect("fits") % below
+		};
+		let mut paces = all.map(|_| Paces::new());
+		let mut now = Instant::now();
+		let mut saved = BTreeSet::new();
+		// Every file as it is when it is recorded stays in the history.
+		let mut round = |devices: &mut Devices, device: usize, now: Instant| {
+			let was = held(devices, device);
+			let kept = paced(devices, device, &mut paces[device], now);
+			for recorded in &kept.recorded {
+				if matches!(recorded.change, Change::New | Change::Edited) {
+					saved.extend(was.get(&recorded.path).cloned());
+				}
+			}
+			for path in &kept.resting {
+				assert_eq!(
+					held(devices, device).get(path),
+					was.get(path),
+					"{name}: {path} is being saved"
+				);
+			}
+		};
+		for step in 0..50 {
+			now += Duration::from_millis([200, 1_000, 3_000, 40_000][pick(4)]);
+			let device = all[pick(3)];
+			let mut files: Vec<String> = held(&devices, device).into_keys().collect();
+			files.retain(|path| path != "stays");
+			match (pick(10), files.is_empty()) {
+				(0..4, false) => {
+					let path = &files[pick(files.len())];
+					let text = devices.read(device, path);
+					let mut lines: Vec<&str> = text.split("\n\n").collect();
+					let said = format!("said in step {step}");
+					let line = pick(lines.len());
+					lines[line] = &said;
+					devices.write(device, path, lines.join("\n\n").as_bytes());
+				}
+				(4, false) => {
+					let path = &files[pick(files.len())];
+					let to = ["a.md", "c.md", "in/c.md", "out/a.md"][pick(4)];
+					if !devices.holds(device, to) {
+						devices.rename(device, path, to);
+					}
+				}
+				(5, false) => devices.delete(device, &files[pick(files.len())]),
+				(6, _) => {
+					let path = ["a.md", "d.md", "in/d.md"][pick(3)];
+					let text = format!("made in step {step}\n");
+					devices.write(device, path, text.as_bytes());
+				}
+				(7, _) => {
+					let (one, other) = [(0, 1), (0, 2), (1, 2)][pick(3)];
+					devices.sync(one, other);
+				}
+				_ => {}
+			}
+			round(&mut devices, device, now);
+		}
+		for _ in 0..6 {
+			now += Duration::from_mins(20);
+			for device in all {
+				round(&mut devices, device, now);
+				now += Duration::from_secs(3);
+				round(&mut devices, device, now);
+			}
+			devices.sync_all();
+		}
+		for device in all {
+			round(&mut devices, device, now);
+			devices.assert_clean(device);
+		}
+		for paces in &paces {
+			assert_eq!(paces.next_look(), None, "{name}");
+		}
+		let files = held(&devices, LAPTOP);
+		for device in [DESK, THIRD] {
+			assert_eq!(held(&devices, device), files, "{name}");
+		}
+		assert_eq!(was_held(&devices, LAPTOP, &saved), saved, "{name}");
+	}
+}
+
+#[test]
+fn a_version_says_when_its_file_was_modified_unless_that_was_just_now() {
+	let mut devices = live("in step, modified", 1, &[LAPTOP], &[("a.md", b"a\n")]);
+	// The first was written an hour before its commit; `write_at` says so.
+	devices.write(LAPTOP, "a.md", b"a, saved just now\n");
+	fs::write(devices.roots[LAPTOP].join("a.md"), b"a, saved now\n").expect("writes");
+	pass(&mut devices, LAPTOP);
+	let old = std::time::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+	fs::write(devices.roots[LAPTOP].join("a.md"), b"a, from long ago\n").expect("writes");
+	fs::File::options()
+		.write(true)
+		.open(devices.roots[LAPTOP].join("a.md"))
+		.and_then(|file| file.set_modified(old))
+		.expect("ages");
+	pass(&mut devices, LAPTOP);
+	let library = &devices.libraries[LAPTOP];
+	let file = devices.entity(LAPTOP, "a.md");
+	let content = nibkeep_std::CONTENT;
+	let history = library
+		.history(library.personal_space(), file, Some(&content))
+		.expect("reads")
+		.expect("a file");
+	let modified: Vec<Option<String>> = (history.fields[0].values.iter())
+		.map(|value| value.modified.as_ref().map(ToString::to_string))
+		.collect();
+	assert_eq!(modified.len(), 3);
+	assert!(modified[0].is_some());
+	assert_eq!(
+		modified[1..],
+		[None, Some("2026-09-21T14:13:20Z".to_owned())]
+	);
+}
+
+#[test]
+fn what_is_still_being_saved_moves_once_it_rests() {
+	let both = [LAPTOP, DESK];
+	let files: [(&str, &[u8]); 3] = [("a.md", b"a\n"), ("in/b.md", b"b\n"), ("in/c.md", b"c\n")];
+	let mut devices = live("in step, moved and saved", 2, &both, &files);
+	devices.rename(DESK, "a.md", "b.md");
+	devices.rename(DESK, "in", "out");
+	pass(&mut devices, DESK);
+	devices.sync_all();
+	devices.write(LAPTOP, "a.md", b"a, saved\n");
+	devices.write(LAPTOP, "in/b.md", b"b, saved\n");
+	let (mut paces, start) = (Paces::new(), Instant::now());
+	let kept = paced(&mut devices, LAPTOP, &mut paces, start);
+	assert_eq!(kept.resting, ["a.md", "in/b.md"]);
+	assert_empty!(kept.updated.moved);
+	assert_eq!(devices.read(LAPTOP, "a.md"), "a, saved\n");
+	assert_eq!(devices.read(LAPTOP, "in/b.md"), "b, saved\n");
+	assert_eq!(devices.read(LAPTOP, "in/c.md"), "c\n");
+	paced(&mut devices, LAPTOP, &mut paces, after(start, 2));
+	assert!(!devices.holds(LAPTOP, "a.md"));
+	assert_eq!(devices.read(LAPTOP, "b.md"), "a, saved\n");
+	assert_eq!(devices.read(LAPTOP, "out/b.md"), "b, saved\n");
+	settle_all(&mut devices, &both);
+	assert_eq!(devices.read(DESK, "b.md"), "a, saved\n");
+	assert_eq!(devices.read(DESK, "out/b.md"), "b, saved\n");
 }

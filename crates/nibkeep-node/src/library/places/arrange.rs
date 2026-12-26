@@ -230,11 +230,11 @@ fn holders(state: &FolderState, layout: &Layout) -> BTreeMap<String, String> {
 }
 
 /// The held folders that another device moved or renamed, each with its path in the space
-/// now, in which a secret file is, or a `.nibsecret` file, as `guarded` tells of a file or a
-/// link by its held path: what moves only once the person agrees.
+/// now, which `holds` says hold something that must not move, such as a secret file, by the
+/// held path of the folder, with a `/` at its end.
 pub(super) fn guarded_moves(
 	holding: &Holding<'_>,
-	guarded: &dyn Fn(&str, &Entry) -> bool,
+	holds: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
 	let (state, layout) = (holding.state, holding.layout);
 	let holders = holders(state, layout);
@@ -250,15 +250,7 @@ pub(super) fn guarded_moves(
 		{
 			continue;
 		}
-		let within = format!("{held}/");
-		let holds = holding
-			.entries
-			.range(within.clone()..)
-			.take_while(|(file, _)| file.starts_with(&within))
-			.any(|(file, entry)| {
-				state.by_entity.contains_key(&entry.entity) && guarded(file, entry)
-			});
-		if holds {
+		if holds(&format!("{held}/")) {
 			moves.push((held.clone(), path.clone()));
 		}
 	}

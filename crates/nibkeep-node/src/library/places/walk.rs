@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +36,21 @@ pub(crate) struct Found {
 	/// Which file it is, where the system says: its device and inode on Unix, by which what
 	/// is opened later is checked to be it, and not what a link put in its place.
 	pub(crate) identity: Option<(u64, u64)>,
+}
+
+#[cfg(test)]
+impl Found {
+	/// An empty file at no path, for tests of what is told without reading it.
+	pub(crate) fn nowhere() -> Self {
+		Self {
+			on_disk: PathBuf::new(),
+			kind: FoundKind::File,
+			size: 0,
+			modified: None,
+			executable: None,
+			identity: None,
+		}
+	}
 }
 
 /// A file or a link.
@@ -378,10 +393,87 @@ pub(crate) fn open_found(found: &Found) -> io::Result<File> {
 /// The hash of the content of the file that `found` says is there, read as
 /// [`open_found`] opens it.
 pub(crate) fn hash_found(found: &Found) -> io::Result<Hash> {
-	let mut file = open_found(found)?;
+	hash_of(open_found(found)?)
+}
+
+/// The hash of the content of the file that `found` says is there, as [`hash_found`] tells
+/// it, read as [`SavedFile`] does.
+pub(crate) fn hash_saved(found: &Found) -> io::Result<Hash> {
+	hash_of(SavedFile::new(found, open_found(found)?)?)
+}
+
+fn hash_of(mut content: impl Read) -> io::Result<Hash> {
 	let mut hasher = Hasher::new();
-	io::copy(&mut file, &mut hasher)?;
+	io::copy(&mut content, &mut hasher)?;
 	Ok(hasher.finalize())
+}
+
+/// A file that programs save, read whole as one of them left it, or not at all: where the
+/// system can, programs that need it go first, and reading it then fails; elsewhere it fails
+/// at the end if the file changed meanwhile. One that a program keeps open for writing is read
+/// as it is.
+#[derive(Debug)]
+pub(crate) enum SavedFile {
+	/// Read out of the way of other programs.
+	#[cfg(windows)]
+	Yielding(nibkeep_drives::YieldingFile),
+	/// Read as it is, with its size and time as reading it began, if they must stay.
+	Plain(File, Option<(u64, Option<SystemTime>)>),
+}
+
+impl SavedFile {
+	/// Reads `file`, which [`open_found`] opened as `found` says.
+	pub(crate) fn new(found: &Found, file: File) -> io::Result<Self> {
+		#[cfg(windows)]
+		{
+			let again = file.try_clone()?;
+			let yielding = nibkeep_drives::YieldingFile::new(file, &found.on_disk)?;
+			Ok(yielding.map_or(Self::Plain(again, None), Self::Yielding))
+		}
+		#[cfg(not(windows))]
+		{
+			let _ = found;
+			let was = size_and_time(&file)?;
+			Ok(Self::Plain(file, Some(was)))
+		}
+	}
+}
+
+impl Read for SavedFile {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		match self {
+			#[cfg(windows)]
+			Self::Yielding(file) => file.read(buffer),
+			Self::Plain(file, was) => {
+				let read = file.read(buffer)?;
+				if read == 0
+					&& !buffer.is_empty()
+					&& let Some(was) = was
+					&& size_and_time(file)? != *was
+				{
+					let why = "it changed while it was read";
+					return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+				}
+				Ok(read)
+			}
+		}
+	}
+}
+
+impl Seek for SavedFile {
+	fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+		match self {
+			#[cfg(windows)]
+			Self::Yielding(file) => file.seek(to),
+			Self::Plain(file, _) => file.seek(to),
+		}
+	}
+}
+
+/// A file's size and when it was modified.
+fn size_and_time(file: &File) -> io::Result<(u64, Option<SystemTime>)> {
+	let metadata = file.metadata()?;
+	Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// Which file a file is, where the system says.

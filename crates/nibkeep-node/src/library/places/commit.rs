@@ -31,7 +31,7 @@ use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
 use super::repositories::{Plan, Scope};
 use super::state::{FolderState, split};
-use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
+use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
 use super::{Change, Commit, Committed, PlaceChange, Purged};
 use crate::NodeError;
 use crate::library::Library;
@@ -220,7 +220,7 @@ impl Library {
 		let whole = whole || (commit.takes_all() && commit.force && compared.skipped.is_empty());
 		// What each change records, sealed into the store first.
 		let files = self.sealing_together(space, |library| {
-			library.seal_copies(space, chosen, &purged, (wall_millis, rng))
+			library.seal_copies(space, chosen, (&purged, false), (wall_millis, rng))
 		})?;
 		let taking = Takes {
 			files,
@@ -663,12 +663,13 @@ impl Library {
 	}
 
 	/// Seals the copies of the changes chosen into the store; a copy that changed or went since
-	/// it was looked at, or holds purged content, is left for the next commit.
+	/// it was looked at, or holds purged content, is left for the next commit. In a `live`
+	/// place, each is read as [`SavedFile`] does.
 	pub(super) fn seal_copies(
 		&mut self,
 		space: SpaceId,
 		chosen: Vec<Pending>,
-		purged: &Purged,
+		(purged, live): (&Purged, bool),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Vec<ToRecord>, NodeError> {
 		let mut files = Vec::with_capacity(chosen.len());
@@ -692,7 +693,7 @@ impl Library {
 						}
 						_ => None,
 					};
-					match self.seal_copy(space, at, (secret, before), (wall_millis, rng)) {
+					match self.seal_copy(space, at, (secret, before, live), (wall_millis, rng)) {
 						Ok(sealed) if !purged.contains(&sealed.hash, secret) => Some(sealed),
 						// A copy that changed or went since it was looked at, as an editor's
 						// files do, is left for the next commit, and so is purged content.
@@ -790,12 +791,17 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		at: &Found,
-		(secret, before): (bool, Option<Before<'_>>),
+		(secret, before, live): (bool, Option<Before<'_>>, bool),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Sealed, NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let file = open_found(at).map_err(NodeError::file(&at.on_disk))?;
 		let metadata = file.metadata().map_err(NodeError::file(&at.on_disk))?;
+		let file = if live {
+			SavedFile::new(at, file).map_err(NodeError::file(&at.on_disk))?
+		} else {
+			SavedFile::Plain(file, None)
+		};
 		let mut reading = Headed {
 			inner: file,
 			head: Vec::new(),
@@ -975,13 +981,13 @@ impl Library {
 				}
 			}
 		}
+		say_modified(sealed, &mut operations);
 		operations.extend(settling(state, pending, (existing, left), rng));
 		Ok(Some((left, operations)))
 	}
 }
 
 /// What a commit is made of, and how the place it is made in stood when it was compared.
-		say_modified(sealed, &mut operations);
 pub(super) struct Committing<'a> {
 	pub(super) folder: EntityId,
 	pub(super) commit: &'a Commit<'a>,
@@ -1653,12 +1659,6 @@ pub(super) struct Sealed {
 }
 
 impl Sealed {
-	/// Whether the version is executable: as the copy is, or where the system keeps no
-	/// executable bit, as the space has it.
-	fn executable(&self, at: &Found, state: &FolderState, pending: &Pending) -> bool {
-		self.executable_here.or(at.executable).unwrap_or_else(|| {
-			is_executable(
-				pending
 	/// When the copy was last modified, if that was more than a minute before it was read:
 	/// else the version's own time says it well enough.
 	fn modified_before(&self) -> Option<Edtf> {
@@ -1670,6 +1670,12 @@ impl Sealed {
 		moment(UNIX_EPOCH.checked_add(since)?)
 	}
 
+	/// Whether the version is executable: as the copy is, or where the system keeps no
+	/// executable bit, as the space has it.
+	fn executable(&self, at: &Found, state: &FolderState, pending: &Pending) -> bool {
+		self.executable_here.or(at.executable).unwrap_or_else(|| {
+			is_executable(
+				pending
 					.entity
 					.and_then(|entity| state.own.get(&entity))
 					.and_then(Option::as_ref),
@@ -1678,12 +1684,6 @@ impl Sealed {
 	}
 }
 
-/// A reader that keeps the first bytes it reads, which tell a media type, and counts them.
-struct Headed<R> {
-	inner: R,
-	head: Vec<u8>,
-	/// Where it reads next.
-	position: u64,
 /// Says in the version that some operations record when its file was last modified, if that
 /// was a while before.
 fn say_modified(sealed: Option<&Sealed>, operations: &mut [Operation]) {
@@ -1700,6 +1700,12 @@ fn say_modified(sealed: Option<&Sealed>, operations: &mut [Operation]) {
 	}
 }
 
+/// A reader that keeps the first bytes it reads, which tell a media type, and counts them.
+struct Headed<R> {
+	inner: R,
+	head: Vec<u8>,
+	/// Where it reads next.
+	position: u64,
 }
 
 impl<R: Read> Read for Headed<R> {

@@ -298,6 +298,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 - **Nothing keeps a live place in step by itself yet,** and `nib` has no option that makes a place live: a program asks the engine for each pass ([technical design](Technical-design.md#154-live-places)).
 - **An editor that holds an older version of a file that merges whole,** such as a picture, and saves its own changes to it, replaces what arrived meanwhile, which stays in the history alone. So does a save of an older text that also changes the lines that arrived. *Mitigation:* what the system knows of a program that has had the file open since before the arrival.
+- **On Linux, macOS and Android, a file may be recorded half-written,** if the program that writes it pauses for longer than the file must rest: 2 seconds, or a minute over 100 MB. The whole file is recorded once the program is done. *Mitigation:* on Linux, `inotify`, which reports when a writer closes a file.
 
 ### Places by commits
 

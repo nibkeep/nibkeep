@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -22,6 +22,7 @@ use super::branches::{Merge, Piece, merge};
 use super::commit::{Committing, Takes, ToRecord, emptied, replacing, with_secrets};
 use super::compare::{Compared, Pending, PendingFolder, folder_changes, secrecy};
 use super::index::{Taken, Taking, Version};
+use super::pace::{Paces, Pacing};
 use super::state::{FolderState, joined, split};
 use super::update::piece_found;
 use super::walk::{FoundKind, nanos};
@@ -31,13 +32,15 @@ use crate::library::Library;
 use crate::{MemberRole, NodeError};
 
 /// How to keep a live place in step.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Keeping {
+#[derive(Debug, Default)]
+pub struct Keeping<'a> {
 	agreed: bool,
+	paces: Option<(&'a mut Paces, Instant)>,
 }
 
-impl Keeping {
-	/// With nobody asked: what waits for the person's agreement stays as it is.
+impl<'a> Keeping<'a> {
+	/// With nobody asked: what waits for the person's agreement stays as it is. Everything
+	/// that was saved is recorded at once.
 	#[must_use]
 	pub fn new() -> Self {
 		Self::default()
@@ -49,6 +52,16 @@ impl Keeping {
 	#[must_use]
 	pub fn agreed(mut self) -> Self {
 		self.agreed = true;
+		self
+	}
+
+	/// With each save recorded when it is due at `now`, by how the files were being saved in
+	/// the passes before, which `paces` holds: nothing while a program still writes a file.
+	/// What is not due yet stays as it is ([`KeptInStep::resting`]), and
+	/// [`Paces::next_look`] says when to look again.
+	#[must_use]
+	pub fn paced(mut self, paces: &'a mut Paces, now: Instant) -> Self {
+		self.paces = Some((paces, now));
 		self
 	}
 }
@@ -65,6 +78,8 @@ pub struct KeptInStep {
 	pub renamed: Vec<(String, String)>,
 	/// What was written into the folder.
 	pub updated: Updated,
+	/// What was saved and is not due to be recorded yet, by path; a folder's ends in `/`.
+	pub resting: Vec<String>,
 	/// What stays as it is, by path, with why: what was saved and cannot be recorded, and what
 	/// the space holds and the folder does not show.
 	pub waiting: Vec<(String, String)>,
@@ -74,11 +89,25 @@ pub struct KeptInStep {
 struct Saves {
 	/// What it recorded, as a commit lists it.
 	committed: Committed,
+	/// The changes that are not due yet.
+	resting: Vec<String>,
 	/// The changes that it left, with why.
 	waiting: Vec<(String, String)>,
+	/// What could not be compared, with why, which the update tells too, if there is one.
+	skipped: Vec<(String, String)>,
 	/// The last changes of the space that the place is in line with once they are recorded, if
 	/// nothing is left to settle or to write; `None` if something may be.
 	up_to: Option<BTreeSet<ChangeId>>,
+}
+
+/// How a pass of a live place records.
+struct Passing<'a, 'p> {
+	/// What it takes, as a commit chooses.
+	commit: &'a Commit<'a>,
+	/// Whether the person asked for the commit, which what no commit takes then stops.
+	asked: bool,
+	/// Which saves are due, unless all are.
+	pacing: Option<&'a Pacing<'p>>,
 }
 
 /// What a live place's comparison leaves to record.
@@ -141,7 +170,7 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		folder: EntityId,
-		keeping: &Keeping,
+		keeping: Keeping<'_>,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<KeptInStep, NodeError> {
@@ -157,13 +186,17 @@ impl Library {
 		if keeping.agreed {
 			commit = commit.with_force();
 		}
-		let (kept, _) = self.pass(
-			space,
-			(folder, &directory),
-			(&commit, false),
-			(wall_millis, rng),
-		)?;
-		Ok(kept)
+		let pacing = (keeping.paces).map(|(paces, now)| Pacing::begin(paces, now));
+		let how = Passing {
+			commit: &commit,
+			asked: false,
+			pacing: pacing.as_ref(),
+		};
+		let passed = self.pass(space, (folder, &directory), &how, (wall_millis, rng));
+		if let Some(pacing) = pacing {
+			pacing.end();
+		}
+		passed.map(|(kept, _)| kept)
 	}
 
 	/// Commits in the live place of a folder at `root`, as [`Library::commit_place`] says:
@@ -176,12 +209,13 @@ impl Library {
 		commit: &Commit<'_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Committed, NodeError> {
-		let (_, mut committed) = self.pass(
-			space,
-			(folder, root),
-			(commit, true),
-			(wall_millis, &mut *rng),
-		)?;
+		let how = Passing {
+			commit,
+			asked: true,
+			pacing: None,
+		};
+		let (_, mut committed) =
+			self.pass(space, (folder, root), &how, (wall_millis, &mut *rng))?;
 		let heads = self.space(space)?.stored.log().heads()?;
 		if let Some((change, parts)) = self.last_own_commit(space, folder)?
 			&& (heads.iter()).all(|head| *head == change || parts.contains(head))
@@ -198,14 +232,13 @@ impl Library {
 		Ok(committed)
 	}
 
-	/// One pass of a live place: what [`Library::keep_in_step`] does, recording as `commit`
-	/// chooses, with what it recorded as a commit lists it. Where the person `asked` for the
-	/// commit, what no commit takes stops it.
+	/// One pass of a live place: what [`Library::keep_in_step`] does, with what it recorded as
+	/// a commit lists it.
 	fn pass(
 		&mut self,
 		space: SpaceId,
 		(folder, root): (EntityId, &Path),
-		(commit, asked): (&Commit<'_>, bool),
+		how: &Passing<'_, '_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<(KeptInStep, Committed), NodeError> {
 		if self.may_record(space)? {
@@ -213,19 +246,28 @@ impl Library {
 		}
 		let mut looks = 1;
 		let saves = loop {
-			let recording = (commit, asked);
-			match self.record_saves(space, (folder, root), recording, (wall_millis, &mut *rng)) {
+			match self.record_saves(space, (folder, root), how, (wall_millis, &mut *rng)) {
 				Err(NodeError::PlaceStale(_)) if looks < MOST_LOOKS => looks += 1,
 				saves => break saves?,
 			}
 		};
+		if let Some(pacing) = how.pacing {
+			for recorded in &saves.committed.changes {
+				pacing.recorded(&recorded.path);
+				if let Change::Moved { from } = &recorded.change {
+					pacing.recorded(from);
+				}
+			}
+		}
 		let mut kept = KeptInStep {
 			recorded: saves.committed.changes.clone(),
+			resting: saves.resting,
 			waiting: saves.waiting,
 			..KeptInStep::default()
 		};
 		if let Some(up_to) = saves.up_to {
 			self.in_line_up_to(space, folder, up_to)?;
+			kept.waiting.extend(saves.skipped);
 			return Ok((kept, saves.committed));
 		}
 		let index = self.index()?;
@@ -236,12 +278,14 @@ impl Library {
 		}
 		self.rename_beside(space, &state, &mut kept, (wall_millis, rng))?;
 		let at = (folder, root.to_path_buf());
-		kept.updated = self.update_in(space, at, true, (commit.force, None))?;
+		kept.updated = self.update_in(space, at, (true, how.pacing), (how.commit.force, None))?;
 		let KeptInStep {
 			updated, waiting, ..
 		} = &mut kept;
 		// What waits is told once.
-		(updated.kept).retain(|(path, _)| !waiting.iter().any(|(waits, _)| waits == path));
+		for told in [&mut updated.kept, &mut updated.skipped] {
+			told.retain(|(path, _)| !waiting.iter().any(|(waits, _)| waits == path));
+		}
 		Ok((kept, saves.committed))
 	}
 
@@ -282,22 +326,32 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		(folder, root): (EntityId, &Path),
-		(commit, asked): (&Commit<'_>, bool),
+		&Passing {
+			commit,
+			asked,
+			pacing,
+		}: &Passing<'_, '_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Saves, NodeError> {
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
 		let state = self.state_in_line(space, (folder, root), &index, &purged)?;
 		let read_new = !purged.is_empty();
-		let mut compared =
-			self.compare(space, (folder, root), &state, &index, (&purged, read_new))?;
+		let looking = (&purged, read_new, pacing);
+		let mut compared = self.compare_due(space, (folder, root), &state, &index, looking)?;
+		let resting: Vec<String> = compared.resting.iter().cloned().collect();
+		let mut waiting = Vec::new();
+		let skipped = std::mem::take(&mut compared.skipped);
 		self.take_compared(space, folder, &index, (&state, &compared))?;
 		let mut behind = compared.is_behind() || !index.knows(folder)? || is_unsettled(&state);
 		let up_to = |behind: bool| (!behind).then(|| state.read_up_to.clone());
 		if !self.may_record(space)? {
+			waiting.extend(all_waiting(&compared));
 			return Ok(Saves {
 				committed: Committed::default(),
-				waiting: all_waiting(&compared),
+				resting,
+				waiting,
+				skipped,
 				up_to: up_to(behind),
 			});
 		}
@@ -322,7 +376,6 @@ impl Library {
 		let unlocked =
 			self.secrets_for_commit(space, &to_save.files, (&state, commit), (wall_millis, rng))?;
 		let (files, left) = with_secrets(to_save.files, (&state, commit), unlocked)?;
-		let mut waiting = Vec::new();
 		for (paths, why) in [
 			(&to_save.unsettled, "it has a conflict to settle"),
 			(&to_save.unknown, UNKNOWN),
@@ -339,12 +392,14 @@ impl Library {
 					left,
 					..Committed::default()
 				},
+				resting,
 				waiting,
+				skipped,
 				up_to: up_to(behind),
 			});
 		}
 		let mut files = self.sealing_together(space, |library| {
-			library.seal_copies(space, files, &purged, (wall_millis, &mut *rng))
+			library.seal_copies(space, files, (&purged, true), (wall_millis, &mut *rng))
 		})?;
 		behind |= self.doubt_saves(space, &mut files)?;
 		let place = Committing {
@@ -372,7 +427,9 @@ impl Library {
 		committed.left = left;
 		Ok(Saves {
 			committed,
+			resting,
 			waiting,
+			skipped,
 			up_to,
 		})
 	}

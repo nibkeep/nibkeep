@@ -17,6 +17,7 @@ use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
 use super::index::{Arrivals, Entry, Index, Unsettled, Version};
 use super::layout::{Hashes, Layout, OnDisk};
 use super::locate::{Listings, Located, located_in, place_for_new};
+use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
@@ -30,7 +31,8 @@ use crate::rename::rename_new;
 
 /// Looks at the paths on the disk that the space or the index holds and that the walk did not
 /// reach, as where a `.nibignore` came to name them, name by name as their folders list them;
-/// returns the paths that cannot be told, which are neither changes nor gone.
+/// returns the paths that cannot be told, which are neither changes nor gone. Counts how many
+/// are there, or may be.
 fn look_tracked(
 	tracked: &BTreeMap<String, Option<&Entry>>,
 	(root, listings): (&Path, &Listings),
@@ -68,6 +70,9 @@ fn look_tracked(
 			}
 		}
 	}
+	compared.present = (tracked.keys())
+		.filter(|path| found.contains_key(*path) || unreachable.contains(*path))
+		.count();
 	unreachable
 }
 
@@ -309,6 +314,9 @@ pub(super) struct Compared {
 	/// Whether the index holds the whole copy, so that a path it lacks was never written
 	/// here.
 	pub(super) known: bool,
+	/// The paths of a live place where something changed that is not due to be recorded yet,
+	/// a folder's with a `/` at its end.
+	pub(super) resting: BTreeSet<String>,
 	/// How many of the space's files the copy holds, or may hold where it cannot be read:
 	/// none, when its drive is not there.
 	pub(super) present: usize,
@@ -401,6 +409,101 @@ impl Compared {
 			})
 			.map(|at| format!("{at}/"))
 	}
+}
+
+/// Finds what changed in a live place and is not due yet, which joins those `seen`, so that
+/// it is neither read nor taken for gone: a file that is gone too, while one with its number
+/// at another path is not due. Without a pacing, everything is.
+fn hold_back(
+	pacing: Option<&Pacing<'_>>,
+	(entries, found, state): (
+		&BTreeMap<String, Entry>,
+		&BTreeMap<String, Found>,
+		&FolderState,
+	),
+	seen: &mut BTreeSet<String>,
+	compared: &mut Compared,
+) {
+	let Some(pacing) = pacing else {
+		return;
+	};
+	let mut held_paths = BTreeSet::new();
+	let mut gone: Vec<(String, &Entry)> = Vec::new();
+	let mut resting = BTreeSet::new();
+	for (held, entry) in entries {
+		let path = compared.layout.disk(held);
+		if seen.contains(&path) {
+			continue;
+		}
+		let there = (found.get(&path)).filter(|_| compared.layout.is_there(split(held).0));
+		let as_held = there.is_some_and(|at| {
+			at.size == entry.size && at.modified.is_some() && at.modified == entry.modified
+		});
+		if !as_held && !pacing.is_due(&path, there) {
+			resting.insert(path.clone());
+			if Standing::of(state, held, entry).is_behind() {
+				compared.behind.insert(path.clone());
+			}
+		} else if there.is_none() {
+			gone.push((path.clone(), entry));
+		}
+		held_paths.insert(path);
+	}
+	let mut numbers = BTreeSet::new();
+	for (path, at) in found {
+		if held_paths.contains(path) || seen.contains(path) || pacing.is_due(path, Some(at)) {
+			continue;
+		}
+		if !gone.is_empty() {
+			numbers.extend(Number::of(&at.on_disk));
+		}
+		resting.insert(path.clone());
+	}
+	let moving = (gone.into_iter())
+		.filter(|(_, entry)| entry.number.is_some_and(|number| numbers.contains(&number)))
+		.map(|(path, _)| path);
+	resting.extend(moving);
+	seen.extend(resting.iter().cloned());
+	compared.resting = resting;
+}
+
+/// Leaves out the changes of a live place's folders that are not due yet. One that something
+/// due is in is due with it, and one that is gone waits for what was in it.
+fn hold_folders_back(pacing: Option<&Pacing<'_>>, compared: &mut Compared) {
+	let Some(pacing) = pacing else {
+		return;
+	};
+	let resting = &mut compared.resting;
+	let mut due: BTreeSet<String> = (compared.pending.iter().map(|pending| &pending.path))
+		.chain(&compared.repositories)
+		.cloned()
+		.collect();
+	let mut left = Vec::new();
+	// The deepest first.
+	for folder in std::mem::take(&mut compared.folders_pending)
+		.into_iter()
+		.rev()
+	{
+		let within = format!("{}/", folder.path);
+		let holds = |paths: &BTreeSet<String>| {
+			(paths.range(within.clone()..).next()).is_some_and(|path| path.starts_with(&within))
+		};
+		let is_there = folder.change != Change::Deleted;
+		let has_rested = pacing.is_folder_due(&folder.path, is_there);
+		let is_due = if is_there {
+			has_rested || holds(&due)
+		} else {
+			has_rested && !holds(resting)
+		};
+		if is_due || folder.stale {
+			due.insert(within);
+			left.push(folder);
+		} else {
+			resting.insert(within);
+		}
+	}
+	left.reverse();
+	compared.folders_pending = left;
 }
 
 /// Compares the copies that the index holds, where their folders are now, and says which are
@@ -500,6 +603,21 @@ impl Library {
 		index: &Index,
 		(purged, read_new): (&Purged, bool),
 	) -> Result<Compared, NodeError> {
+		let looking = (purged, read_new, None);
+		self.compare_due(space, (folder, root), state, index, looking)
+	}
+
+	/// Compares a live place as [`Library::compare`] does, but takes no change that is not due
+	/// yet, where a [`Pacing`] tells: such a file is neither read nor missed, and
+	/// [`Compared::resting`] lists it.
+	pub(super) fn compare_due(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		state: &FolderState,
+		index: &Index,
+		(purged, read_new, pacing): (&Purged, bool, Option<&Pacing<'_>>),
+	) -> Result<Compared, NodeError> {
 		// Before anything is read: a copy changed after this is read again.
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let left_out = self.left_out(space, folder, root, index)?;
@@ -515,7 +633,7 @@ impl Library {
 			remove_stopped_clone(&hidden);
 		}
 		let listings = Listings::apart(&self.apart());
-		let hashes = Hashes::default();
+		let hashes = Hashes::new(pacing.is_some());
 		let layout = find_layout(
 			(folder, root),
 			state,
@@ -564,10 +682,6 @@ impl Library {
 			(purged, &left_out),
 			(&mut found, &mut compared),
 		);
-		compared.present = tracked
-			.keys()
-			.filter(|path| found.contains_key(*path) || unreachable.contains(*path))
-			.count();
 		let against = Against {
 			state,
 			known: compared.known,
@@ -576,6 +690,7 @@ impl Library {
 		};
 		// The copies that the index holds, where their folders are now.
 		let mut seen = unreachable;
+		hold_back(pacing, (&entries, &found, state), &mut seen, &mut compared);
 		let mut gone = compare_held(&entries, &found, &against, &mut seen, &mut compared);
 		take_moved(
 			(&entries, &found),
@@ -599,6 +714,7 @@ impl Library {
 		pair_moves((new, gone), &against, read_new, &mut compared);
 		place_in_space(state, &mut compared);
 		compare_folders(state, &mut compared);
+		hold_folders_back(pacing, &mut compared);
 		apply_conflicts(&conflicts, state, &found, &mut compared);
 		settle_secrets_and_purges(state, purged, &mut compared);
 		// Moved, not copied: what a status lists of every file is told from it.
