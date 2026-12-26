@@ -2087,6 +2087,21 @@ impl LogFile {
 			.map_err(|error| self.failed(error))
 	}
 
+	/// Whether the header of the change with this number names a recipe that did not go for good,
+	/// whether or not this replica has it.
+	pub(crate) fn is_recipe_elsewhere(&self, n: i64) -> Result<bool, StoreError> {
+		self.connection()
+			.prepare_cached(
+				"SELECT IFNULL(
+					(SELECT sealed != x'' FROM recipes WHERE n = ?1),
+					recipe_hash IS NOT NULL
+				) FROM changes WHERE n = ?1",
+			)
+			.and_then(|mut query| query.query_row([n], |row| row.get(0)).optional())
+			.map(Option::unwrap_or_default)
+			.map_err(|error| self.failed(error))
+	}
+
 	/// Whether the recipe of the change with this number went for good, so that this replica
 	/// needs it from nobody.
 	pub(crate) fn is_recipe_gone(&self, n: i64) -> Result<bool, StoreError> {

@@ -309,6 +309,51 @@ fn something_else_does_without_what_its_own_packs_give() {
 	assert_eq!(elsewhere(&there).0.len(), here.blobs.len() - 1);
 }
 
+/// A backup that lacks the newest pack reads the versions of another device by recipes that name
+/// what an older pack gives, also once this replica let go of those recipes.
+#[test]
+fn something_else_keeps_what_recipes_gone_here_name() {
+	let mut phone = Device::new("packs elsewhere, recipes gone");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let versions = phone.edit(&mut stored, &mut file, ("the page", 40));
+	// Another device had this version when it went on.
+	let mut apart = File {
+		entity: file.entity,
+		newest: file.newest,
+	};
+	let mut go_on = |stored: &mut StoredLog, file: &mut File, what: &str| {
+		let mut content = versions.last().expect("one").clone();
+		for edit in 0..80 {
+			let line = format!("Line {} of", edit * 41 % 300);
+			content = content.replace(&line, &format!("{line} ({what} {edit})"));
+			phone.save(stored, file, content.as_bytes());
+		}
+		phone.pack(stored, file).expect("makes one");
+		phone.take_in(stored);
+		packs(stored)
+	};
+	let first = go_on(&mut stored, &mut file, "here");
+	let later = go_on(&mut stored, &mut apart, "there");
+	let there: BTreeSet<Hash> = (stored.sealed_blobs().expect("lists").into_iter())
+		.filter(|sealed| {
+			let content = stored.log().content_of_sealed(sealed).expect("is known");
+			!later.contains(&content) || first.contains(&content)
+		})
+		.collect();
+	let spare_there = |stored: &StoredLog| {
+		let is_there = |sealed: &Hash| there.contains(sealed);
+		let packs = stored.packs_elsewhere(&is_there, &phone.keys);
+		packs.spare().expect("reads").blobs
+	};
+	let before = spare_there(&stored);
+	let dropped = stored.drop_spare_recipes(&phone.keys).expect("drops");
+	assert!(dropped > 100, "of both packs, but {dropped}");
+	for (sealed, content) in spare_there(&stored) {
+		assert!(before.contains_key(&sealed), "{content} is needed there");
+	}
+}
+
 #[test]
 fn files_with_many_loose_versions_are_found_until_they_are_packed() {
 	let mut phone = Device::new("packs loose");

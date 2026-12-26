@@ -151,6 +151,20 @@ enum View<'a> {
 	Fetched,
 }
 
+/// The contents that recipes name.
+#[derive(Default)]
+struct Named {
+	contents: BTreeSet<Hash>,
+	/// Whether there are recipes that this replica cannot read, which may name any other.
+	and_more: bool,
+}
+
+impl Named {
+	fn may_name(&self, content: &Hash) -> bool {
+		self.and_more || self.contents.contains(content)
+	}
+}
+
 /// The packs of a space's files, and what this replica knows of them. It keeps what it looked
 /// up, so each is for one thing to be done.
 pub struct Packs<'a> {
@@ -158,7 +172,7 @@ pub struct Packs<'a> {
 	keys: &'a SpaceKeys,
 	view: View<'a>,
 	of_files: RefCell<BTreeMap<EntityId, Rc<[Known]>>>,
-	named: RefCell<BTreeMap<EntityId, Rc<BTreeSet<Hash>>>>,
+	named: RefCell<BTreeMap<EntityId, Rc<Named>>>,
 	/// New texts that were sealed apart, by the content of the version that each is of.
 	texts: BTreeMap<Hash, Vec<Hash>>,
 	/// Whether each entity only records where a copy of a file is.
@@ -321,18 +335,28 @@ impl Packs<'_> {
 		Ok(!stated.is_empty())
 	}
 
+	/// Whether the recipe of a version may be there: something else may hold one that this
+	/// replica let go of, or that did not come here yet.
+	fn may_have_recipe(&self, version: &Version) -> Result<bool, StoreError> {
+		let is_here = self.stored.file().recipe_len(version.number)?.is_some();
+		let elsewhere = matches!(self.view, View::Elsewhere(_));
+		Ok(is_here || (elsewhere && self.stored.file().is_recipe_elsewhere(version.number)?))
+	}
+
 	/// The contents that the recipes of a file's versions name, those that something needs.
-	fn named(&self, file: EntityId) -> Result<Rc<BTreeSet<Hash>>, StoreError> {
+	fn named(&self, file: EntityId) -> Result<Rc<Named>, StoreError> {
 		if let Some(named) = self.named.borrow().get(&file) {
 			return Ok(Rc::clone(named));
 		}
-		let mut named = BTreeSet::new();
+		let mut named = Named::default();
 		for version in self.stored.versions_of(file)? {
-			if self.stored.file().recipe_len(version.number)?.is_some()
-				&& !self.is_recipe_spare(version.change)?
-				&& let Some(recipe) = self.stored.recipe_with(version.change, self.keys)?
-			{
-				named.extend(recipe.contents().iter().copied());
+			if !self.may_have_recipe(&version)? || self.is_recipe_spare(version.change)? {
+				continue;
+			}
+			if let Some(recipe) = self.stored.recipe_with(version.change, self.keys)? {
+				(named.contents).extend(recipe.contents().iter().copied());
+			} else if self.stored.file().recipe_len(version.number)?.is_none() {
+				named.and_more = true;
 			}
 		}
 		let named = Rc::new(named);
@@ -377,7 +401,7 @@ impl Packs<'_> {
 			return Ok(false);
 		}
 		for file in files {
-			if self.named(file)?.contains(content) {
+			if self.named(file)?.may_name(content) {
 				return Ok(false);
 			}
 		}
