@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -18,10 +18,12 @@ use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Name, Operation, State, Statement, Value, fields};
 use nibkeep_std::{
-	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, PARENT_FOLDER,
-	PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, UP_TO,
+	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, MODIFIED,
+	PARENT_FOLDER, PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
+	UP_TO,
 };
 use nibkeep_store::Before;
+use nibkeep_time::Edtf;
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
 use super::index::{Arrivals, Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
@@ -34,7 +36,7 @@ use super::{Change, Commit, Committed, PlaceChange, Purged};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
-use crate::library::files::HEAD;
+use crate::library::files::{HEAD, moment};
 use crate::library::policies;
 
 /// What a commit records first where it makes a place, once the lock is held and the types are
@@ -48,6 +50,10 @@ pub(super) struct Founding {
 	/// The place, as the index keeps it.
 	pub(super) kept: Kept,
 }
+
+/// How long before a version is recorded its file may have been modified for the version's own
+/// time to say when, in nanoseconds.
+const LATELY_NANOS: i64 = 60_000_000_000;
 
 /// A change to a file or a link, with what sealing its copy found, if it was sealed.
 pub(super) type ToRecord = (Pending, Option<Sealed>);
@@ -975,6 +981,7 @@ impl Library {
 }
 
 /// What a commit is made of, and how the place it is made in stood when it was compared.
+		say_modified(sealed, &mut operations);
 pub(super) struct Committing<'a> {
 	pub(super) folder: EntityId,
 	pub(super) commit: &'a Commit<'a>,
@@ -1652,6 +1659,17 @@ impl Sealed {
 		self.executable_here.or(at.executable).unwrap_or_else(|| {
 			is_executable(
 				pending
+	/// When the copy was last modified, if that was more than a minute before it was read:
+	/// else the version's own time says it well enough.
+	fn modified_before(&self) -> Option<Edtf> {
+		let modified = self.modified?;
+		if self.read_at.saturating_sub(modified) <= LATELY_NANOS {
+			return None;
+		}
+		let since = Duration::from_nanos(u64::try_from(modified).ok()?);
+		moment(UNIX_EPOCH.checked_add(since)?)
+	}
+
 					.entity
 					.and_then(|entity| state.own.get(&entity))
 					.and_then(Option::as_ref),
@@ -1666,6 +1684,22 @@ struct Headed<R> {
 	head: Vec<u8>,
 	/// Where it reads next.
 	position: u64,
+/// Says in the version that some operations record when its file was last modified, if that
+/// was a while before.
+fn say_modified(sealed: Option<&Sealed>, operations: &mut [Operation]) {
+	let Some(modified) = sealed.and_then(Sealed::modified_before) else {
+		return;
+	};
+	for operation in operations {
+		if let Operation::Assert { statement, .. } = operation
+			&& [CONTENT, SECRET_CONTENT].contains(&statement.field)
+		{
+			let modified = Value::Date(modified.clone());
+			statement.qualifiers.insert(MODIFIED, modified);
+		}
+	}
+}
+
 }
 
 impl<R: Read> Read for Headed<R> {

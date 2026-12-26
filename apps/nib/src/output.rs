@@ -5063,6 +5063,7 @@ pub(crate) fn history(
 							"length": length_json(&value.value),
 							"valid_time": value.valid_time.as_ref().map(ToString::to_string),
 							"language": value.language,
+							"modified": value.modified.as_ref().map(ToString::to_string),
 							"recorded": moment_json(value.recorded.millis()),
 							"restated": value.restated.map(|at| moment_json(at.millis())),
 							"replaced": value.replaced.map(|at| moment_json(at.millis())),
@@ -5120,8 +5121,8 @@ pub(crate) fn history(
 	Ok(())
 }
 
-/// What `nib history` notes of a past value: its language, its valid time, a purge that
-/// stated it again, a move that carried it, a migration that moved it to its type's newer
+/// What `nib history` notes of a past value: its language, its valid time, when its file was
+/// last modified, a purge that stated it again, a move that carried it, a migration that moved it to its type's newer
 /// shape, and when it was replaced.
 fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String> {
 	let mut notes = Vec::new();
@@ -5130,6 +5131,9 @@ fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String>
 	}
 	if let Some(valid_time) = &value.valid_time {
 		notes.push(valid_time.to_string());
+	}
+	if let Some(modified) = &value.modified {
+		notes.push(format!("the file last modified {modified}"));
 	}
 	if let Some(restated) = value.restated {
 		notes.push(format!(

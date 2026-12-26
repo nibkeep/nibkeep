@@ -2419,3 +2419,20 @@ fn a_device_that_never_asked_for_the_secrets_is_told_how_to_ask() {
 		"{cloned}"
 	);
 }
+
+#[test]
+fn a_version_s_history_says_when_its_file_was_last_modified() {
+	let mut test = with_folder("place modified");
+	let history = test.json(&["history", "notes.md", "std.content"]);
+	let version = &history["fields"][0]["values"][0];
+	let modified = version["modified"].as_str().expect("an hour ago");
+	let shown = (test.nib(&["history", "notes.md", "std.content"])).expect("shows");
+	let note = format!("the file last modified {modified}");
+	assert!(shown.contains(&note), "{shown}");
+	// One saved just now needs no other time than its version's.
+	fs::write(test.here.join("notes.md"), "# Notes, edited\n").expect("writes");
+	test.nib(&["commit", "-m", "Edited"]).expect("commits");
+	let history = test.json(&["history", "notes.md", "std.content"]);
+	let version = &history["fields"][0]["values"][1];
+	assert!(version["modified"].is_null(), "{version}");
+}

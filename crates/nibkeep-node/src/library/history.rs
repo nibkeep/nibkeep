@@ -46,6 +46,9 @@ pub struct PastValue {
 	pub valid_time: Option<Edtf>,
 	/// Its language tag, if it has one.
 	pub language: Option<String>,
+	/// When the file of which it is a version was last modified, if that was some time before
+	/// it was recorded.
+	pub modified: Option<Edtf>,
 	/// When it was first recorded.
 	pub recorded: Timestamp,
 	/// When a purge stated it again, if one did.
@@ -154,6 +157,10 @@ impl Library {
 							value: statement.value.clone(),
 							valid_time: statement.qualifiers.valid_time().cloned(),
 							language: statement.qualifiers.language().map(str::to_owned),
+							modified: match statement.qualifiers.get(&fields::MODIFIED) {
+								Some(Value::Date(modified)) => Some(modified.clone()),
+								_ => None,
+							},
 							recorded: recorded.at,
 							restated: recorded.restated,
 							replaced: storage.superseded_at(id)?,
