@@ -16,6 +16,7 @@ mod git;
 mod history;
 mod index;
 mod layout;
+mod live;
 mod locate;
 mod paths;
 mod repositories;
@@ -41,8 +42,8 @@ use nibkeep_model::storage::{self, Statements as _};
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
 use nibkeep_std::{
 	CONTENT, EXECUTABLE, FILE, FOLDER, FOLDER_PLACE, GIT_REPOSITORY, LINK_TARGET, MEDIA_TYPE,
-	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_COMMITS, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF,
-	SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
+	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF, SECRET_CONTENT,
+	SECRET_FILE, SIZE, SYMBOLIC_LINK,
 };
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -59,6 +60,7 @@ use crate::rename::{rename_new, rename_new_soon};
 
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
+pub use self::live::PlaceMode;
 pub use self::paths::is_safe_path;
 pub use self::resolve::{PlaceStage, PlaceStages, Resolution, Resolved, StageHolds};
 pub use self::update::Updated;
@@ -103,6 +105,8 @@ pub struct CommittedFolder {
 	pub name: Option<String>,
 	/// Its folder on this device, if it has one.
 	pub root: Option<PathBuf>,
+	/// How that keeps in step with the space, if it has one.
+	pub mode: Option<PlaceMode>,
 }
 
 /// Where a folder is, in its space and on this device.
@@ -191,6 +195,8 @@ pub struct PlaceStatus {
 	pub folder: EntityId,
 	/// Its folder on this device.
 	pub root: PathBuf,
+	/// How it keeps in step with the space.
+	pub mode: PlaceMode,
 	/// What a commit would record, by path.
 	pub changes: Vec<PlaceChange>,
 	/// The paths that changed in the space since the copy was written, as by another device,
@@ -652,16 +658,18 @@ impl Library {
 	/// Returns an error if the library has no such space, or the space cannot be read.
 	pub fn folders_with_commits(&self, space: SpaceId) -> Result<Vec<CommittedFolder>, NodeError> {
 		let open = self.space(space)?;
-		let roots = self.roots_here(space)?;
+		let places = self.places_here(space)?;
 		let mut folders = Vec::new();
 		for folder in self.committed_folders(space)? {
 			if open.stored.is_gone(folder)? {
 				continue;
 			}
+			let kept = places.get(&folder);
 			folders.push(CommittedFolder {
 				id: folder,
 				name: self.folder_name(space, folder)?,
-				root: roots.get(&folder).cloned(),
+				root: kept.map(|kept| kept.directory.clone()),
+				mode: kept.map(|kept| kept.mode),
 			});
 		}
 		folders.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -828,14 +836,16 @@ impl Library {
 		let Some(at) = resolved(at) else {
 			return Ok(None);
 		};
-		let roots = self.roots_here(space)?;
-		let Some((&folder, root)) = roots.iter().find(|(_, root)| at.starts_with(root)) else {
+		let places = self.places_here(space)?;
+		let mut holding = places.into_iter();
+		let Some((folder, kept)) = holding.find(|(_, kept)| at.starts_with(&kept.directory)) else {
 			return Ok(None);
 		};
 		Ok(Some(CommittedFolder {
 			id: folder,
 			name: self.folder_name(space, folder)?,
-			root: Some(root.clone()),
+			root: Some(kept.directory),
+			mode: Some(kept.mode),
 		}))
 	}
 
@@ -944,7 +954,8 @@ impl Library {
 		ignored: bool,
 	) -> Result<PlaceStatus, NodeError> {
 		let _locked = self.lock_places()?;
-		let root = self.root_here(space, folder)?;
+		let kept = self.kept_at(space, folder)?;
+		let (root, mode) = (kept.directory, kept.mode);
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
 		let state = self.state_in_line(space, (folder, &root), &index, &purged)?;
@@ -1005,6 +1016,7 @@ impl Library {
 		Ok(PlaceStatus {
 			folder,
 			root,
+			mode,
 			changes,
 			secret: compared
 				.pending
@@ -1551,6 +1563,7 @@ impl Library {
 		root: &Path,
 		rng: &mut impl CryptoRng,
 	) -> Result<(Kept, Vec<nibkeep_model::Operation>), NodeError> {
+		let mode = PlaceMode::Commits;
 		let path = Value::Text(root.to_string_lossy().into_owned());
 		let (place, operations) = self.new_entity(
 			space,
@@ -1559,12 +1572,16 @@ impl Library {
 				NewValue::new(PLACE_OF, Value::Reference(folder)),
 				NewValue::new(ON_DEVICE, Value::Reference(self.info.device)),
 				NewValue::new(PATH, path),
-				NewValue::new(PLACE_MODE, Value::Text(PLACE_COMMITS.to_owned())),
+				NewValue::new(PLACE_MODE, Value::Text(mode.code().to_owned())),
 			],
 			rng,
 		)?;
-		let directory = root.to_path_buf();
-		Ok((Kept { place, directory }, operations))
+		let kept = Kept {
+			place,
+			directory: root.to_path_buf(),
+			mode,
+		};
+		Ok((kept, operations))
 	}
 
 	/// The folders of a space that commits name, or that have a place on this device.
@@ -1667,11 +1684,13 @@ impl Library {
 				continue;
 			};
 			let folder = state.canonical(folder)?;
-			if alive(folder)? {
-				let directory = PathBuf::from(path);
-				places
-					.entry(folder)
-					.or_insert_with(|| Kept { place, directory });
+			if alive(folder)? && !places.contains_key(&folder) {
+				let kept = Kept {
+					place,
+					directory: PathBuf::from(path),
+					mode: self.mode_said(space, place)?.unwrap_or_default(),
+				};
+				places.insert(folder, kept);
 			}
 		}
 		Ok(places)
@@ -1713,6 +1732,11 @@ impl Library {
 	/// The place of a folder on this device, which must be there: one that is gone, as when it
 	/// moved, is never taken for one whose files were all deleted.
 	fn root_here(&self, space: SpaceId, folder: EntityId) -> Result<PathBuf, NodeError> {
+		Ok(self.kept_at(space, folder)?.directory)
+	}
+
+	/// The place of a folder on this device, as [`Library::root_here`] says, with its mode.
+	fn kept_at(&self, space: SpaceId, folder: EntityId) -> Result<Kept, NodeError> {
 		let folder = self.space(space)?.stored.log().state().canonical(folder)?;
 		let kept = self
 			.places_here(space)?
@@ -1723,11 +1747,10 @@ impl Library {
 		if index.places()?.get(&folder) != Some(&kept) {
 			index.keep_place(folder, &kept)?;
 		}
-		let root = kept.directory;
-		if !fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
-			return Err(NodeError::PlaceGone(root));
+		if !fs::symlink_metadata(&kept.directory).is_ok_and(|metadata| metadata.is_dir()) {
+			return Err(NodeError::PlaceGone(kept.directory));
 		}
-		Ok(root)
+		Ok(kept)
 	}
 
 	/// Whether a value of a field of `entity` is one of a file, which merges as versions of

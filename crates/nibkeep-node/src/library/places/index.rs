@@ -17,6 +17,7 @@ use nibkeep_log::ChangeId;
 use nibkeep_store::EncryptedDatabase;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::live::PlaceMode;
 use super::walk::Number;
 use crate::NodeError;
 
@@ -316,6 +317,8 @@ pub(crate) struct Kept {
 	pub(crate) place: EntityId,
 	/// Where it is on this device.
 	pub(crate) directory: PathBuf,
+	/// How it keeps in step.
+	pub(crate) mode: PlaceMode,
 }
 
 /// What a place takes in at once: what it holds from now on.
@@ -913,7 +916,7 @@ impl Index {
 	pub(crate) fn places(&self) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT folder, place, path FROM places")
+			.prepare("SELECT folder, place, path, mode FROM places")
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map([], |row| {
@@ -921,33 +924,38 @@ impl Index {
 					row.get::<_, Vec<u8>>(0)?,
 					row.get::<_, Vec<u8>>(1)?,
 					row.get::<_, String>(2)?,
+					row.get::<_, String>(3)?,
 				))
 			})
 			.map_err(database_error)?;
 		let mut places = BTreeMap::new();
 		for row in rows {
-			let (folder, place, path) = row.map_err(database_error)?;
+			let (folder, place, path, mode) = row.map_err(database_error)?;
 			if let (Some(folder), Some(place)) = (entity_of(&folder), entity_of(&place)) {
-				let directory = PathBuf::from(path);
-				places.insert(folder, Kept { place, directory });
+				let kept = Kept {
+					place,
+					directory: PathBuf::from(path),
+					mode: PlaceMode::of_code(&mode),
+				};
+				places.insert(folder, kept);
 			}
 		}
 		Ok(places)
 	}
 
-	/// Records that this replica keeps `folder` in the place `kept`, by commits, if it does
-	/// not say so already.
+	/// Records that this replica keeps `folder` in the place `kept`, and how.
 	pub(crate) fn keep_place(&self, folder: EntityId, kept: &Kept) -> Result<(), NodeError> {
 		self.database
 			.connection()
 			.execute(
 				"INSERT INTO places (folder, place, path, mode, whole, recording)
-				 VALUES (?1, ?2, ?3, 'commits', 0, 0)
-				 ON CONFLICT (folder) DO UPDATE SET place = ?2, path = ?3",
+				 VALUES (?1, ?2, ?3, ?4, 0, 0)
+				 ON CONFLICT (folder) DO UPDATE SET place = ?2, path = ?3, mode = ?4",
 				params![
 					folder.as_bytes().as_slice(),
 					kept.place.as_bytes().as_slice(),
-					kept.directory.to_string_lossy()
+					kept.directory.to_string_lossy(),
+					kept.mode.code()
 				],
 			)
 			.map(drop)

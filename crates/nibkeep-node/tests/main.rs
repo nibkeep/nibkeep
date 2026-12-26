@@ -46,6 +46,7 @@ mod place_devices;
 mod place_git;
 mod place_history;
 mod place_homes;
+mod place_live;
 mod place_secrets;
 mod places;
 mod planner;
