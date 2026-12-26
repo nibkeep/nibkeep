@@ -527,7 +527,7 @@ impl LogFile {
 	pub(crate) fn open(path: &Path, space: SpaceId, storage: &Key) -> Result<Self, StoreError> {
 		let mut connection = Connection::open(path).map_err(database)?;
 		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
-		steady_plans(&connection).map_err(database)?;
+		prepare_once(&connection).map_err(database)?;
 		initialize(&mut connection)?;
 		let mode: String = connection
 			.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -570,7 +570,7 @@ impl LogFile {
 	}
 
 	/// The connection to the file.
-	fn connection(&self) -> ReentrantMutexGuard<'_, Connection> {
+	pub(crate) fn connection(&self) -> ReentrantMutexGuard<'_, Connection> {
 		self.rows.connection()
 	}
 
@@ -602,9 +602,7 @@ impl LogFile {
 		}
 		self.wrote.set(false);
 		self.first_new.set(None);
-		self.connection()
-			.execute_batch("BEGIN IMMEDIATE")
-			.map_err(|error| self.failed(error))
+		self.run("BEGIN IMMEDIATE")
 	}
 
 	/// Begins a transaction as [`LogFile::begin`] does, unless another program holds the
@@ -642,15 +640,13 @@ impl LogFile {
 	/// Begins a transaction for many small reads, which ends with [`LogFile::end_reading`]: with
 	/// one for each, the locks take longer than the reads.
 	pub(crate) fn begin_reading(&self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("BEGIN DEFERRED")
-			.map_err(|error| self.failed(error))
+		self.run("BEGIN DEFERRED")
 	}
 
 	/// Ends what [`LogFile::begin_reading`] began, if an error did not end it already.
 	pub(crate) fn end_reading(&self) {
 		if self.in_transaction() {
-			let _ = self.connection().execute_batch("COMMIT");
+			let _ = self.run("COMMIT");
 		}
 	}
 
@@ -661,41 +657,37 @@ impl LogFile {
 
 	/// Commits the transaction.
 	pub(crate) fn commit(&mut self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("COMMIT")
-			.map_err(|error| self.failed(error))
+		self.run("COMMIT")
 	}
 
 	/// Leaves out what was written since the transaction began, and ends it.
 	pub(crate) fn rollback(&mut self) -> Result<(), StoreError> {
 		self.rows.forget();
-		self.connection()
-			.execute_batch("ROLLBACK")
-			.map_err(|error| self.failed(error))
+		self.run("ROLLBACK")
 	}
 
 	/// Marks where a change of a batch begins, in the transaction that has begun, so that a
 	/// change that is refused can be left out alone.
 	pub(crate) fn savepoint(&mut self) -> Result<(), StoreError> {
 		self.wrote.set(false);
-		self.connection()
-			.execute_batch("SAVEPOINT change")
-			.map_err(|error| self.failed(error))
+		self.run("SAVEPOINT change")
 	}
 
 	/// Keeps what was written since the savepoint, in the transaction.
 	pub(crate) fn release(&mut self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("RELEASE change")
-			.map_err(|error| self.failed(error))
+		self.run("RELEASE change")
 	}
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self) -> Result<(), StoreError> {
 		self.rows.forget();
-		self.connection()
-			.execute_batch("ROLLBACK TO change; RELEASE change")
-			.map_err(|error| self.failed(error))
+		self.run("ROLLBACK TO change")?;
+		self.run("RELEASE change")
+	}
+
+	/// Runs a statement that begins or ends a transaction or a savepoint.
+	fn run(&self, sql: &str) -> Result<(), StoreError> {
+		run(&self.connection(), sql).map_err(|error| self.failed(error))
 	}
 
 	/// Runs a statement that writes, inside a transaction.
@@ -2696,7 +2688,7 @@ pub(crate) fn blob_keys_in(log: &Path, sealed: &[Hash]) -> rusqlite::Result<Vec<
 		rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
 	)?;
 	connection.busy_timeout(BUSY_TIMEOUT)?;
-	steady_plans(&connection)?;
+	prepare_once(&connection)?;
 	let mut query = connection.prepare("SELECT 1 FROM blob_keys WHERE sealed = ?1 LIMIT 1")?;
 	let mut found = Vec::new();
 	for sealed in sealed {
@@ -2829,15 +2821,32 @@ pub(crate) fn synchronize_fully(connection: &Connection) -> rusqlite::Result<()>
 	Ok(())
 }
 
-/// Has SQLite plan each statement once, whatever values are bound to it: its query planner
-/// stability guarantee. Without it, SQLite 3.54 prepares a statement again whenever a
-/// number compared with a column changes between 0 or 1 and any other, which made the
-/// state file's reads eight times slower; no statement of NibKeep needs a plan made for
-/// its values.
-pub(crate) fn steady_plans(connection: &Connection) -> rusqlite::Result<()> {
+/// How many prepared statements a connection keeps to run them again. rusqlite keeps 16, and
+/// drops the one that ran longest ago, so of a few more that run in turn it keeps none. Each
+/// change runs some 20 on the log file and up to 60 on the state file, some of them in a form
+/// for each number of fields asked for. With 16 kept, SQLite prepared most of them anew for
+/// each change, which took half of an import's time on the log file and a fifth on the state
+/// file. Statements are prepared only when they are run, so room left unused costs nothing.
+const STATEMENTS_KEPT: usize = 128;
+
+/// Has SQLite prepare each statement of a connection once, however often it runs, and whatever
+/// values are bound to it.
+///
+/// The latter is its query planner stability guarantee. Without it, SQLite 3.54 prepares a
+/// statement again whenever a number compared with a column changes between 0 or 1 and any
+/// other, which made the state file's reads eight times slower; no statement of NibKeep needs a
+/// plan made for its values.
+pub(crate) fn prepare_once(connection: &Connection) -> rusqlite::Result<()> {
+	connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
 	connection
 		.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
 		.map(|_| ())
+}
+
+/// Runs a statement that returns nothing, such as one that begins or ends a transaction or a
+/// savepoint, prepared once for all the times it runs.
+pub(crate) fn run(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
+	connection.prepare_cached(sql)?.execute([]).map(drop)
 }
 
 /// Turns a database error into a store error: a file that is not a database is not a log.

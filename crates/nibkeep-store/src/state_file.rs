@@ -53,14 +53,6 @@ const WRITING_CACHE_KIB: i64 = 128 * 1024;
 /// import above took 94 seconds with SQLite's default.
 const CHECKPOINT_PAGES: i64 = 10_000;
 
-/// How many prepared statements of the state file are kept to be run again. rusqlite keeps
-/// 16, but the file runs some 60 different statements, some in a form for each number of
-/// fields asked for, and an import of real data runs 42 of them. With 16 kept, each was
-/// prepared anew almost every time it ran: importing 66,147 entities and credits on a
-/// Windows laptop took 157 seconds rather than 126. Statements are prepared only when they
-/// are run, so room left unused costs nothing.
-const STATEMENTS_KEPT: usize = 128;
-
 /// The tables of the state file.
 ///
 /// Statements are numbered as they come, and so are entities, fields and types as the file
@@ -536,7 +528,7 @@ impl StateFile {
 	}
 
 	/// The connection to the database.
-	fn connection(&self) -> Result<&rusqlite::Connection, StoreError> {
+	pub(crate) fn connection(&self) -> Result<&rusqlite::Connection, StoreError> {
 		if self.lost.get() {
 			return Err(StoreError::State(
 				"a transaction that wrote ended in an error: the state file is built again \
@@ -802,12 +794,13 @@ impl StateFile {
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self, which: Savepoint) -> Result<(), StoreError> {
 		self.forget_numbers();
-		self.execute(which.rollback())
+		self.execute(which.rollback())?;
+		self.execute(which.release())
 	}
 
+	/// Runs a statement that begins or ends a transaction or a savepoint.
 	fn execute(&self, sql: &str) -> Result<(), StoreError> {
-		self.connection()?
-			.execute_batch(sql)
+		crate::file::run(self.connection()?, sql)
 			.map_err(|error| self.ending(database_error(error)))
 	}
 
@@ -1458,8 +1451,8 @@ impl Savepoint {
 
 	const fn rollback(self) -> &'static str {
 		match self {
-			Self::Change => "ROLLBACK TO change; RELEASE change",
-			Self::Indexes => "ROLLBACK TO indexes; RELEASE indexes",
+			Self::Change => "ROLLBACK TO change",
+			Self::Indexes => "ROLLBACK TO indexes",
 		}
 	}
 }
@@ -1577,9 +1570,6 @@ fn open_database(
 		.connection()
 		.pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES)
 		.map_err(database_error)?;
-	database
-		.connection()
-		.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
 	Ok(database)
 }
 

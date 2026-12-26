@@ -4399,3 +4399,65 @@ fn wall_now() -> u64 {
 			u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 		})
 }
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_model::Statement;
+	use nibkeep_testkit::{TestRng, millis_at};
+	use rusqlite::{Connection, StatementStatus};
+
+	use super::*;
+
+	/// How often a connection ran the statement it keeps prepared; 0 if it keeps none.
+	fn runs(connection: &Connection, sql: &str) -> i32 {
+		let statement = connection.prepare_cached(sql).expect("prepares");
+		statement.get_status(StatementStatus::Run)
+	}
+
+	#[test]
+	fn no_statement_is_prepared_anew_for_each_change() {
+		const CHANGES: usize = 20;
+		let mut rng = TestRng::new("statements kept");
+		let path = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-store-statements-{}", std::process::id()),
+		);
+		let id = rng.space_id();
+		let keys = SpaceKeys::new(0, rng.key());
+		let author = rng.signing_key();
+		let storage = nibkeep_testkit::storage_key();
+		let mut stored =
+			StoredLog::open(&path.join("log.sqlite"), id, &keys, &storage, 3_600_000, [])
+				.expect("opens");
+		let field: nibkeep_model::FieldName = "org.example.note".parse().expect("a field");
+		stored.begin_batch(&keys).expect("begins");
+		for number in 0..CHANGES {
+			let statement = Statement::new(
+				rng.statement_id(),
+				rng.entity_id(),
+				field.clone(),
+				nibkeep_model::Value::Text(format!("note {number}")),
+			);
+			let wall = millis_at("2026-12-26", 9, 0);
+			stored
+				.commit(
+					&author,
+					&keys,
+					vec![Operation::assert(statement)],
+					wall,
+					&mut rng,
+				)
+				.expect("commits");
+		}
+		stored.end_batch().expect("commits the batch");
+		// The statement that ran longest ago is dropped first, so if one is kept that runs once
+		// for each change, all that a change runs are.
+		let least = i32::try_from(CHANGES).expect("few") - 1;
+		let of_log = runs(&stored.file().connection(), "SAVEPOINT change");
+		let of_state = stored.postings().connection().expect("opens");
+		let of_state = runs(of_state, "SAVEPOINT change");
+		assert!(of_log >= least && of_state >= least, "{of_log}, {of_state}");
+		drop(stored);
+		let _ = std::fs::remove_dir_all(&path);
+	}
+}

@@ -207,7 +207,7 @@ fn settle(connection: &mut Connection) -> Result<(), StoreError> {
 	// Every transaction takes the write lock at once, waiting for it: one that read first
 	// and wrote later would fail when another connection wrote in between.
 	connection.set_transaction_behavior(TransactionBehavior::Immediate);
-	crate::file::steady_plans(connection).map_err(StoreError::Database)?;
+	crate::file::prepare_once(connection).map_err(StoreError::Database)?;
 	connection
 		.pragma_update(None, "temp_store", "MEMORY")
 		.map_err(StoreError::Database)?;
