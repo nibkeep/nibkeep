@@ -1,0 +1,147 @@
+//! What a folder shows to whoever opens it. That it lists what its contents say is checked
+//! wherever a test reads those ([`World::contents`]).
+
+use std::collections::BTreeMap;
+
+use nibkeep_files::{Folders, Kind, Listing};
+use nibkeep_model::Value;
+use nibkeep_model::storage::Infallibly as _;
+use nibkeep_std::{ALSO_IN, IN_FOLDER, SYMBOLIC_LINK};
+
+use crate::common::{Device, World, sync};
+
+/// What a folder lists on a device.
+fn listing(world: &World, device: &Device, folder: nibkeep_base::EntityId) -> Listing {
+	let state = world.state(device);
+	let here = world.here(device);
+	let folders = Folders::read(&state, world.space, &here).infallible();
+	folders.listing(folder).infallible()
+}
+
+#[test]
+fn a_folder_lists_what_is_in_it_and_how_much_is_in_its_folders() {
+	let mut world = World::new("listing");
+	let (mut laptop, mut desktop) = (Device::default(), Device::default());
+	let top = world.top();
+	let photos = world.folder(&mut laptop, "Photos", top);
+	let year = world.folder(&mut laptop, "2026", photos);
+	world.file(&mut laptop, "deep", year);
+	let one = world.file(&mut laptop, "one", photos);
+	let link = world.make(&mut laptop, &SYMBOLIC_LINK, "link", photos);
+	let gone = world.file(&mut laptop, "gone", photos);
+	let empty = world.folder(&mut laptop, "Empty", top);
+	let nameless = world.file(&mut laptop, "..", top);
+	world.record_at(&mut desktop, 5000, vec![]);
+	let twin = world.folder(&mut desktop, "Photos", top);
+	world.file(&mut desktop, "other", twin);
+	sync(&mut laptop, &mut desktop);
+	world.delete(&mut laptop, gone);
+
+	let of_top = listing(&world, &laptop, top);
+	assert_eq!(of_top.names.keys().collect::<Vec<_>>(), ["Empty", "Photos"]);
+	assert_eq!(of_top.names["Photos"].folders, [photos, twin]);
+	assert_eq!(of_top.apart, [(nameless, Kind::File)]);
+	let inside = BTreeMap::from([
+		(
+			photos,
+			BTreeMap::from([(Kind::Folder, 1), (Kind::Link, 1), (Kind::File, 1)]),
+		),
+		(twin, BTreeMap::from([(Kind::File, 1)])),
+		(empty, BTreeMap::new()),
+	]);
+	assert_eq!(of_top.inside, inside);
+
+	// Either of the two lists what is in both.
+	for folder in [photos, twin] {
+		let shown = listing(&world, &laptop, folder);
+		assert_eq!(shown.folders, [photos, twin]);
+		assert_eq!(
+			shown.names.keys().collect::<Vec<_>>(),
+			["2026", "link", "one", "other"]
+		);
+		assert_eq!(shown.names["one"].files, [(one, Kind::File)]);
+		assert_eq!(shown.names["link"].files, [(link, Kind::Link)]);
+	}
+}
+
+#[test]
+fn an_album_lists_the_files_it_shows_until_they_are_deleted() {
+	let mut world = World::new("album");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let photos = world.folder(&mut laptop, "Photos", top);
+	let album = world.folder(&mut laptop, "Album", top);
+	let old = world.folder(&mut laptop, "Old", top);
+	let [kept, taken_out, deleted, in_old] = [
+		("kept", photos),
+		("taken out", photos),
+		("deleted", photos),
+		("in old", old),
+	]
+	.map(|(name, home)| world.file(&mut laptop, name, home));
+	for file in [kept, taken_out, deleted, in_old] {
+		world.put(&mut laptop, file, ALSO_IN, Value::Reference(album));
+	}
+	let shows = |world: &World, laptop: &Device| listing(world, laptop, album).also;
+	let mut all = [kept, taken_out, deleted, in_old].map(|file| (file, Kind::File));
+	all.sort();
+	let mut shown = shows(&world, &laptop);
+	shown.sort();
+	assert_eq!(shown, all);
+
+	world.put(&mut laptop, taken_out, ALSO_IN, Value::Reference(top));
+	world.delete(&mut laptop, deleted);
+	world.delete(&mut laptop, old);
+	assert_eq!(shows(&world, &laptop), [(kept, Kind::File)]);
+	// What is in the folder itself is listed there alone.
+	world.move_to(&mut laptop, kept, album);
+	let of_album = listing(&world, &laptop, album);
+	assert!(of_album.also.is_empty());
+	assert_eq!(of_album.names["kept"].files, [(kept, Kind::File)]);
+}
+
+#[test]
+fn a_folder_of_other_records_alone_is_told_from_an_empty_one() {
+	let mut world = World::new("records");
+	let (mut laptop, mut desktop) = (Device::default(), Device::default());
+	let top = world.top();
+	let bank = world.folder(&mut laptop, "Bank", top);
+	let cards = world.folder(&mut laptop, "Cards", bank);
+	world.login(&mut laptop, bank);
+	let in_cards = world.login(&mut laptop, cards);
+	let with_file = world.folder(&mut laptop, "With a file", top);
+	world.login(&mut laptop, with_file);
+	let scan = world.file(&mut laptop, "scan", with_file);
+	let with_empty = world.folder(&mut laptop, "With an empty folder", top);
+	world.login(&mut laptop, with_empty);
+	world.folder(&mut laptop, "Empty", with_empty);
+	let of_records = |world: &World, device: &Device| -> Vec<String> {
+		(world.contents(device, top).of_records.into_iter()).collect()
+	};
+	assert_eq!(of_records(&world, &laptop), ["Bank", "Bank/Cards"]);
+
+	// A folder of the name made apart, such as on a disk, is shown as one with it, and empty.
+	world.record_at(&mut desktop, 5000, vec![]);
+	let made = world.folder(&mut desktop, "Bank", top);
+	sync(&mut laptop, &mut desktop);
+	assert_eq!(of_records(&world, &laptop), ["Bank/Cards"]);
+	world.delete(&mut laptop, made);
+	assert_eq!(of_records(&world, &laptop), ["Bank", "Bank/Cards"]);
+
+	// The last file gone, only the login is left; and with the last login gone, nothing.
+	world.delete(&mut laptop, scan);
+	assert_eq!(
+		of_records(&world, &laptop),
+		["Bank", "Bank/Cards", "With a file"]
+	);
+	world.put(&mut laptop, in_cards, IN_FOLDER, Value::Reference(bank));
+	assert_eq!(of_records(&world, &laptop), ["With a file"]);
+	// One that holds only such folders is one too.
+	let all = world.folder(&mut laptop, "Passwords", top);
+	assert_eq!(of_records(&world, &laptop), ["With a file"]);
+	world.move_to(&mut laptop, with_file, all);
+	assert_eq!(
+		of_records(&world, &laptop),
+		["Passwords", "Passwords/With a file"]
+	);
+}

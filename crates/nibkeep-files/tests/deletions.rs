@@ -4,7 +4,7 @@ use nibkeep_model::{Name, Operation, Value, fields};
 use nibkeep_std::{CONTENT, EXECUTABLE, FILE, IN_FOLDER, PARENT_FOLDER, SECRET_FILE, SIZE};
 use proptest::prelude::*;
 
-use crate::common::{Device, NOTHING, World, listed, sync};
+use crate::common::{Device, NOTHING, World, check_listing, listed, sync};
 
 #[test]
 fn deleting_a_folder_takes_what_it_holds() {
@@ -368,6 +368,7 @@ mod by_the_book {
 enum Act {
 	Folder(u8, u8),
 	File(u8, u8),
+	Login(u8),
 	Move(u8, u8),
 	Rename(u8, u8),
 	Edit(u8),
@@ -381,6 +382,7 @@ fn act() -> impl Strategy<Value = (usize, Act)> {
 	let act = prop_oneof![
 		3 => (one(), one()).prop_map(|(name, home)| Act::Folder(name, home)),
 		3 => (one(), one()).prop_map(|(name, home)| Act::File(name, home)),
+		1 => one().prop_map(Act::Login),
 		4 => (one(), one()).prop_map(|(what, home)| Act::Move(what, home)),
 		2 => (one(), one()).prop_map(|(what, name)| Act::Rename(what, name)),
 		2 => one().prop_map(Act::Edit),
@@ -423,6 +425,10 @@ proptest! {
 					let home = pick(&folders, home).expect("the top");
 					let name = names[usize::from(name) % names.len()];
 					entities.push(world.file(&mut device, name, home));
+				}
+				Act::Login(home) => {
+					let home = pick(&folders, home).expect("the top");
+					world.login(&mut device, home);
 				}
 				Act::Move(what, home) => {
 					if let (Some(what), Some(home)) = (pick(&entities, what), pick(&folders, home)) {
@@ -513,6 +519,7 @@ fn check(world: &World, device: &Device, shuffle: u64) -> Result<(), TestCaseErr
 			.collect();
 		for &folder in &at.folders {
 			let alone = folders.contents(folder).infallible();
+			check_listing(&folders.listing(folder).infallible(), &alone);
 			prop_assert_eq!(&alone.folders, &at.folders);
 			prop_assert!(!alone.deleted);
 			let held: Vec<(&str, &nibkeep_files::AtPath)> = alone

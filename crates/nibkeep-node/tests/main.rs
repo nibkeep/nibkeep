@@ -7,6 +7,7 @@ mod ai_agents_in_spaces;
 mod backups;
 mod backups_picked;
 mod batch;
+mod browse;
 mod checking;
 mod checkouts;
 mod choices;

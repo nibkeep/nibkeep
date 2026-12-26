@@ -10,6 +10,7 @@
 mod apart;
 mod arrange;
 mod branches;
+mod browse;
 mod commit;
 mod compare;
 mod diff;
@@ -50,7 +51,6 @@ use nibkeep_std::{
 	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF, SECRET_CONTENT,
 	SECRET_FILE, SIZE, SYMBOLIC_LINK,
 };
-use unicode_normalization::UnicodeNormalization as _;
 
 use self::index::{
 	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version,
@@ -68,6 +68,7 @@ use crate::NodeError;
 use crate::rename::{rename_new, rename_new_soon};
 
 pub use self::apart::SettledClash;
+pub use self::browse::{InOpenFolder, OpenFolder};
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
 pub use self::in_step::{Keeping, KeptInStep};
@@ -1187,11 +1188,7 @@ impl Library {
 			if folders.kind(file)? != Some(Kind::SecretFile) {
 				return Ok(None);
 			}
-			let name = |entity: EntityId| -> Result<String, NodeError> {
-				let name = state.last_written(entity, &fields::NAME)?;
-				let name = name.and_then(|name| name.value.as_name_text().map(str::to_owned));
-				Ok(name.unwrap_or_default().nfc().collect())
-			};
+			let name = |entity: EntityId| browse::name_of(&state, entity);
 			let mut path = name(file)?;
 			let mut folder = folders.home(file)?;
 			if folder == folders.top() {

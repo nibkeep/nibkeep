@@ -537,6 +537,29 @@ impl Index {
 		rows.collect::<Result<_, _>>().map_err(database_error)
 	}
 
+	/// The path that a place holds a file, link or folder at, if it holds it.
+	pub(crate) fn path_of(
+		&self,
+		folder: EntityId,
+		entity: EntityId,
+	) -> Result<Option<String>, NodeError> {
+		let path = (self.database.connection())
+			.query_row(
+				"SELECT path FROM entries WHERE folder = ?1 AND entity = ?2 ORDER BY path LIMIT 1",
+				params![folder.as_bytes().as_slice(), entity.as_bytes().as_slice()],
+				|row| row.get::<_, String>(0),
+			)
+			.optional()
+			.map_err(database_error)?;
+		if path.is_some() {
+			return Ok(path);
+		}
+		let mut folders = self.folders(folder)?.into_iter();
+		Ok(folders
+			.find(|(_, held)| held.entities.contains(&entity))
+			.map(|(path, _)| path))
+	}
+
 	/// The files and folders of a place on demand that are not known to carry the names of what
 	/// they hold, by path: those taken in since they were named, if ever.
 	pub(crate) fn not_named(&self, folder: EntityId) -> Result<NotNamed, NodeError> {

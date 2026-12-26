@@ -493,6 +493,10 @@ where
 {
 	let folders = Folders::read(state, reading.space, &reading.changes)?;
 	let mut contents = folders.contents(folder)?;
+	let Contents {
+		paths, of_records, ..
+	} = &mut contents;
+	paths.retain(|path, _| !of_records.contains(path));
 	leave_out_moved(state, reading, &mut contents)?;
 	let mut read = FolderState {
 		gone: contents.deleted,

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{ChangeId, EntityId, StatementId};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Value, fields, migration};
-use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SIZE};
+use nibkeep_std::{ALSO_IN, CONTENT, EXECUTABLE, IN_FOLDER, LINK_TARGET, PARENT_FOLDER, SIZE};
 use nibkeep_time::Timestamp;
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -38,6 +38,31 @@ pub struct Contents {
 	pub taken: BTreeMap<String, AtPath>,
 	/// What has no path, and why: of a folder without one, the folder alone.
 	pub apart: Vec<(EntityId, NoPath)>,
+	/// The paths of the folders that hold other records, such as logins, or such folders, and
+	/// nothing else that is there: no place writes them. Of folders shown as one, each does.
+	pub of_records: BTreeSet<String>,
+}
+
+/// What a folder shows to whoever opens it: what is in it, but not what is in the folders
+/// there ([`Folders::listing`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+	/// The folders shown as the one asked for ([`Contents::folders`]).
+	pub folders: Vec<EntityId>,
+	/// Whether the folder is deleted, and all it holds: what it held is listed then.
+	pub deleted: bool,
+	/// What is at each name in it, in composed form (NFC).
+	pub names: BTreeMap<String, AtPath>,
+	/// What has no name that a path can hold, or is in too many folders, with what it is.
+	pub apart: Vec<(EntityId, Kind)>,
+	/// What it shows besides, whose home is elsewhere, as an album shows a photo, with what it
+	/// is.
+	pub also: Vec<(EntityId, Kind)>,
+	/// How many things of each kind are in each folder there, itself: of folders shown as
+	/// one, in each of them.
+	pub inside: BTreeMap<EntityId, BTreeMap<Kind, usize>>,
+	/// The names of the folders that hold other records alone ([`Contents::of_records`]).
+	pub of_records: BTreeSet<String>,
 }
 
 /// What is at one path. A folder there goes before every file, and the first of several is
@@ -172,7 +197,188 @@ where
 				there.files.push((child.entity, child.kind));
 			}
 		}
+		if !deleted {
+			contents.of_records = self.of_records(&contents)?;
+		}
 		Ok(contents)
+	}
+
+	/// Of the folders at these paths, those of other records alone ([`Contents::of_records`]).
+	/// Only a folder with nothing in it is asked for its records.
+	fn of_records(&self, contents: &Contents) -> Result<BTreeSet<String>, C::Error> {
+		let mut of_records = BTreeSet::new();
+		// The paths and folders that hold something else, and those that hold folders of records.
+		let mut other: BTreeSet<&str> = BTreeSet::new();
+		let mut holding: BTreeSet<EntityId> = BTreeSet::new();
+		let mut with_nameless = BTreeSet::new();
+		for (entity, _) in &contents.apart {
+			with_nameless.insert(self.home(*entity)?);
+		}
+		// What is in a folder comes after it.
+		for (path, at) in contents.paths.iter().rev() {
+			let mut is_one = at.files.is_empty() && !other.contains(path.as_str());
+			for folder in &at.folders {
+				is_one = is_one
+					&& !with_nameless.contains(folder)
+					&& (holding.contains(folder) || self.holds_records(*folder)?);
+			}
+			if is_one {
+				for folder in &at.folders {
+					holding.insert(self.home(*folder)?);
+				}
+				of_records.insert(path.clone());
+			} else {
+				other.extend(path.rsplit_once('/').map(|(folder, _)| folder));
+			}
+		}
+		Ok(of_records)
+	}
+
+	/// Whether another record than those that have a home, such as a login, is in a folder,
+	/// deleted or not.
+	fn holds_records(&self, folder: EntityId) -> Result<bool, C::Error> {
+		let storage = self.state.storage();
+		for member in self.members(folder)? {
+			for recorded in storage.referring_in(member, &IN_FOLDER)? {
+				if !storage.is_superseded(recorded.statement.id)?
+					&& self.kind(recorded.statement.entity)?.is_none()
+				{
+					return Ok(true);
+				}
+			}
+		}
+		Ok(false)
+	}
+
+	/// Whether folders shown as one are of other records alone ([`Contents::of_records`]).
+	fn are_of_records(&self, folders: &[Under]) -> Result<bool, C::Error> {
+		let mut inside: BTreeMap<Option<String>, Vec<Under>> = BTreeMap::new();
+		for (folder, taken) in folders {
+			let mut holds_folders = false;
+			for child in self.children(*folder, taken)? {
+				if !self.is_there(child.entity, child.kind, &child.taken)? {
+					continue;
+				}
+				if child.kind != Kind::Folder {
+					return Ok(false);
+				}
+				holds_folders = true;
+				let same = inside.entry(child.name).or_default();
+				same.push((child.entity, child.taken));
+			}
+			if !holds_folders && !self.holds_records(*folder)? {
+				return Ok(false);
+			}
+		}
+		for folders in inside.values() {
+			if !self.are_of_records(folders)? {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
+	/// What a folder, or the top of the space, holds itself, and how much is in the folders
+	/// there. It reads nothing of what is deeper. Of a deleted folder, it lists what went with
+	/// it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn listing(&self, folder: EntityId) -> Result<Listing, C::Error> {
+		let folder = self.canonical(folder)?;
+		let depth = self.way_to(folder).len();
+		let (shown_as, deleted) = self.shown_as(folder)?;
+		let mut children = Vec::new();
+		for (folder, taken) in &shown_as {
+			for child in self.children(*folder, taken)? {
+				if deleted || self.is_there(child.entity, child.kind, &child.taken)? {
+					children.push(child);
+				}
+			}
+		}
+		children.sort_by_key(|child| child.made);
+		let mut listing = Listing {
+			folders: shown_as.into_iter().map(|(folder, _)| folder).collect(),
+			deleted,
+			..Listing::default()
+		};
+		let mut taken_by: BTreeMap<EntityId, Taken> = BTreeMap::new();
+		for child in children {
+			let (entity, kind) = (child.entity, child.kind);
+			if kind == Kind::Folder {
+				let mut inside = BTreeMap::new();
+				for (entity, kind) in self.held_in(entity)? {
+					let taken = self.taken(entity, kind, &child.taken)?;
+					if deleted || self.is_there(entity, kind, &taken)? {
+						*inside.entry(kind).or_default() += 1;
+					}
+				}
+				listing.inside.insert(entity, inside);
+				taken_by.insert(entity, child.taken.clone());
+			}
+			let Ok(name) = Found::in_folder(child, None, "", depth).path else {
+				listing.apart.push((entity, kind));
+				continue;
+			};
+			let there = listing.names.entry(name).or_default();
+			if kind == Kind::Folder {
+				there.folders.push(entity);
+			} else {
+				there.files.push((entity, kind));
+			}
+		}
+		if !deleted {
+			for (name, at) in &listing.names {
+				let mut folders = Vec::with_capacity(at.folders.len());
+				for &folder in &at.folders {
+					folders.push((folder, taken_by.remove(&folder).unwrap_or_default()));
+				}
+				if at.files.is_empty() && self.are_of_records(&folders)? {
+					listing.of_records.insert(name.clone());
+				}
+			}
+		}
+		listing.also = self.also_in(&listing.folders)?;
+		Ok(listing)
+	}
+
+	/// What these folders, shown as one, show whose home is elsewhere, and is not deleted, in
+	/// the order of their IDs.
+	fn also_in(&self, folders: &[EntityId]) -> Result<Vec<(EntityId, Kind)>, C::Error> {
+		let storage = self.state.storage();
+		let mut also = BTreeMap::new();
+		for folder in folders {
+			for member in self.members(*folder)? {
+				for recorded in storage.referring_in(member, &ALSO_IN)? {
+					let entity = self.canonical(recorded.statement.entity)?;
+					if !storage.is_superseded(recorded.statement.id)?
+						&& let Some(kind) = self.kind(entity)?
+						&& !folders.contains(&self.home(entity)?)
+						&& !self.is_gone(entity, kind)?
+					{
+						also.insert(entity, kind);
+					}
+				}
+			}
+		}
+		Ok(also.into_iter().collect())
+	}
+
+	/// Whether something is deleted, itself or with a folder that it is in.
+	fn is_gone(&self, entity: EntityId, kind: Kind) -> Result<bool, C::Error> {
+		let mut taken = Taken::new();
+		for folder in self.way_to(self.home(entity)?) {
+			taken = self.taken(folder, Kind::Folder, &taken)?;
+		}
+		let taken = self.taken(entity, kind, &taken)?;
+		Ok(!self.is_there(entity, kind, &taken)?)
+	}
+
+	/// Whether something that the deletions `taken` take is there: if there are none, or it is
+	/// a folder and they take not all that is in it.
+	fn is_there(&self, entity: EntityId, kind: Kind, taken: &Taken) -> Result<bool, C::Error> {
+		Ok(taken.is_empty() || (kind == Kind::Folder && self.is_shown(entity, taken)?))
 	}
 
 	/// The folder at a path from the top of the space, with `/` between names: of several of
