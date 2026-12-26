@@ -665,11 +665,15 @@ mod tests {
 	#[test]
 	fn a_large_file_rests_for_a_minute_where_nothing_tells_that_it_is_written() {
 		let start = Instant::now();
-		let rests = if TELLS_WRITERS { 2 } else { 60 };
-		let pace = Pace::new(Some((LARGE + 1, None)), start);
-		assert_eq!(pace.due_at(), start + Duration::from_secs(rests));
-		let pace = Pace::new(Some((LARGE, None)), start);
-		assert_eq!(pace.due_at(), start + Duration::from_secs(2));
+		let due_after = |length: u64, tells: bool| {
+			let facts = Some((length, None));
+			let mut pace = Pace::new(facts, start);
+			pace.look(facts, tells, start);
+			(pace.due_at() - start).as_secs()
+		};
+		assert_eq!(due_after(LARGE + 1, false), 60);
+		assert_eq!(due_after(LARGE + 1, true), 2);
+		assert_eq!(due_after(LARGE, false), 2);
 	}
 
 	#[test]
