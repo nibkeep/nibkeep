@@ -143,6 +143,9 @@ unicode-normalization = "0.1.25"
 # rustix also has Linux's and Apple's renames that replace nothing (technical design: places).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
+# Hearing of changes in the folders of live places on Linux and macOS (technical design: live
+# places); Windows' own call is in nibkeep-drives.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 winreg = "0.56"

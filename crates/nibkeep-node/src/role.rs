@@ -24,6 +24,7 @@ use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
+use crate::live_places::{LiveDue, LivePass, LivePlaces};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
@@ -1112,6 +1113,9 @@ pub enum Held {
 	/// It made packs of files' old versions, or let go of what packs make spare, or why it could
 	/// not ([`Library::tend_packs`]).
 	Packed(Result<PacksTended, NodeError>),
+	/// It made a pass of a live place that changed something there or in the space, or that
+	/// failed: one that fails for the same reason again is not told.
+	KeptInStep(LivePass),
 	/// It repaired a space's log file or state file that a check or a read found damaged,
 	/// or tried to ([`Library::repair_space`]): one that another program has open waits
 	/// until none does, which is told once.
@@ -1193,6 +1197,9 @@ enum Finished {
 	BackedUp(Result<BackupLook, NodeError>),
 	/// A run of the work on packs.
 	Packed(Result<PacksTended, NodeError>),
+	/// The live places, after a run of the passes due, with those to tell of, or why none could
+	/// run.
+	KeptInStep(LivePlaces, Result<Vec<LivePass>, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -1497,6 +1504,24 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
+/// Runs the passes of the live places that are due, on a library of its own.
+fn run_passes<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	live: &mut LivePlaces,
+	holding: &Holding<'_>,
+	ending: &AtomicBool,
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<Vec<LivePass>, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let began = Instant::now();
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let opened_in = began.elapsed();
+		Ok(live.pass((&mut library, opened_in), (holding.now, &stop), &mut rng()))
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
 /// Tends the packs of the replica's files, on a library of its own ([`Library::tend_packs`]),
 /// until the holder stops: a phone makes none, and a computer on its battery no large ones.
 fn run_packs<R: CryptoRng + Send + 'static>(
@@ -1559,6 +1584,8 @@ struct State {
 	backing_up: bool,
 	/// When packs are to be tended.
 	packs: PacksDue,
+	/// When passes of the live places are to be made.
+	live: LiveDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -1679,6 +1706,7 @@ impl Holding<'_> {
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
 			packs: PacksDue::new(),
+			live: LiveDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -1692,9 +1720,13 @@ impl Holding<'_> {
 }
 
 impl State {
-	/// Whether no sync, check, look for backups or work on packs runs.
+	/// Whether no sync, check, look for backups, work on packs or pass of live places runs.
 	const fn idle(&self) -> bool {
-		self.running == 0 && !self.checking && !self.backing_up && !self.packs.running
+		self.running == 0
+			&& !self.checking
+			&& !self.backing_up
+			&& !self.packs.running
+			&& !self.live.is_running()
 	}
 
 	/// Starts what the holder does besides syncing and is due, each on a thread of its own,
@@ -1720,6 +1752,14 @@ impl State {
 			scope.spawn(move || {
 				let tended = run_packs(closed, holding, ending, rng);
 				let _ = finished.send(Finished::Packed(tended));
+			});
+		}
+		// Live places in which something changed, or for which something came.
+		if starting && let Some(mut live) = self.live.begins(&self.watch) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let passes = run_passes(closed, &mut live, holding, ending, rng);
+				let _ = finished.send(Finished::KeptInStep(live, passes));
 			});
 		}
 		// A share of the replica's copies to check, when one is due.
@@ -1892,6 +1932,7 @@ impl State {
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
 			self.packs.came();
+			self.live.came();
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -1981,6 +2022,11 @@ impl State {
 			told(Held::Packed(tended));
 			return Ok(());
 		}
+		if let Finished::KeptInStep(live, passes) = ended {
+			(self.live).ended(live, passes.is_ok(), holding.check.wait);
+			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
+			return Ok(());
+		}
 		if let Finished::Checked(checked) = ended {
 			self.checking = false;
 			// After a run that ended at its time, the next waits out the rest it owes.
@@ -2002,6 +2048,7 @@ impl State {
 		self.last = Instant::now();
 		// Blobs came too, maybe, which tell nothing to the watch.
 		self.packs.came();
+		self.live.synced();
 		// What the sync brought counts as having come before its end.
 		if self.watch.catch_up()? {
 			self.holder.peers = self.watch.peers()?;
@@ -2013,6 +2060,7 @@ impl State {
 			| Finished::Checked(_)
 			| Finished::Removed(..)
 			| Finished::Packed(_)
+			| Finished::KeptInStep(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept) => {
 				self.tried.insert(answered.endpoint);

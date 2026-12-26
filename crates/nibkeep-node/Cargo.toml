@@ -54,6 +54,10 @@ directories = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+# Hearing of changes in the folders of live places.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+notify = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 file-id = { workspace = true }
 nibkeep-drives = { workspace = true }

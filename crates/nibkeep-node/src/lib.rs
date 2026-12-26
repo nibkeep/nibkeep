@@ -11,6 +11,7 @@ mod engines;
 mod error;
 mod info;
 mod library;
+mod live_places;
 mod network;
 mod place;
 pub mod plugins;
@@ -19,6 +20,7 @@ mod power;
 mod recovery_file;
 mod rename;
 mod role;
+mod watch;
 
 pub use background::{
 	Background, BackgroundOptions, BackgroundState, ask_to_sync, ask_to_sync_each,
@@ -99,6 +101,7 @@ pub use library::waiting::{
 pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
+pub use live_places::LivePass;
 pub use network::{
 	Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired, RemovalPass, Showing,
 	SyncedWith, Waiting, WrongTry, answer, answer_connection, invite, invite_closed, join,

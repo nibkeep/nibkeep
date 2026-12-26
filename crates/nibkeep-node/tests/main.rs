@@ -32,6 +32,7 @@ mod invitations;
 mod languages;
 mod leaving;
 mod linked_copies;
+mod live_places;
 mod logins;
 mod merges;
 mod migrations;

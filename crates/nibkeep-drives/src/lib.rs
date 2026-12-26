@@ -8,7 +8,7 @@
 //! which on other systems `nibkeep-node` takes from `rustix`; and the number by which a file
 //! system knows a file or a folder, which tells one that moved. And reading a file out of the
 //! way of the programs that save it ([technical design: live places]), and whether one has it
-//! open for writing. And whether the computer runs on its battery.
+//! open for writing; and hearing that something changed in a folder. And whether the computer runs on its battery.
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
@@ -23,6 +23,8 @@ mod power;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
+mod watch;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod yielding;
@@ -33,6 +35,8 @@ pub use number::file_number;
 pub use power::on_battery;
 #[cfg(windows)]
 pub use rename::rename_new;
+#[cfg(windows)]
+pub use watch::FolderWatch;
 #[cfg(windows)]
 pub use windows::partition_tables;
 #[cfg(windows)]

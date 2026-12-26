@@ -5,7 +5,8 @@
 //!
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -52,6 +53,44 @@ impl PlaceMode {
 }
 
 impl Library {
+	/// The live places of a space on this device: where each folder's is.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library does not hold the space, or its places cannot be read.
+	pub fn live_places(&self, space: SpaceId) -> Result<BTreeMap<EntityId, PathBuf>, NodeError> {
+		let places = self.places_here(space)?;
+		Ok((places.into_iter())
+			.filter(|(_, kept)| kept.mode == PlaceMode::Live)
+			.map(|(folder, kept)| (folder, kept.directory))
+			.collect())
+	}
+
+	/// Whether a folder of any space has a live place on this device, which the program that
+	/// holds the sync role keeps in step, also where the library is on no other device.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the places cannot be read.
+	pub fn has_live_places(&self) -> Result<bool, NodeError> {
+		for space in self.spaces() {
+			if !self.live_places(space)?.is_empty() {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// How the place of a folder on this device keeps in step.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device, and an
+	/// error if its places cannot be read.
+	pub fn place_mode(&self, space: SpaceId, folder: EntityId) -> Result<PlaceMode, NodeError> {
+		Ok(self.kept_at(space, folder)?.mode)
+	}
+
 	/// Sets how the place of a folder on this device keeps in step from now on. It says so in
 	/// the place's record too, for the person's other devices to show; what counts is this
 	/// replica's own word.
