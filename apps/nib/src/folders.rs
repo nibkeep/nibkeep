@@ -2386,7 +2386,8 @@ fn log_output(
 		}
 		let what = match entry.revision {
 			Some(revision) => format!("revision {}", short(revision)),
-			None => format!("change {}", entry.change.get(..8).unwrap_or(&entry.change)),
+			// One save or several, which no command takes by a name.
+			None => "saved".to_owned(),
 		};
 		let part = entry.part.map_or_else(String::new, |(arrived, parts)| {
 			format!(", {arrived} of {parts} parts so far")

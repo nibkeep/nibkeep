@@ -2525,6 +2525,14 @@ fn a_folder_is_live_from_init_or_as_mode_sets_it() {
 		.expect("commits");
 	assert!(committed.contains("notes.md"), "{committed}");
 	assert_eq!(status(&mut test), "live");
+	// What a live folder saves outside commits, the log names as saved.
+	let log = test.nib(&["log"]).expect("prints");
+	let entries: Vec<&str> = (log.lines())
+		.filter(|line| !line.is_empty() && !line.starts_with(' '))
+		.map(|line| line.split_once("  ").expect("a time").0)
+		.collect();
+	assert!(entries[0].starts_with("revision "), "{log}");
+	assert_eq!(entries[1], "saved", "{log}");
 
 	// A picture of the past is no place, so it is not live.
 	let past = [
