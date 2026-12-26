@@ -374,9 +374,7 @@ pub(crate) fn move_blobs<T: Transport, S: Side>(
 			&mut moved.sent,
 		)?;
 		read(transport, holder, space, &mut moved.received)?;
-		if !moved.received.is_empty() {
-			holder.finish_space(space)?;
-		}
+		holder.finish_space(space, false)?;
 		moved_spaces.push(moved);
 	}
 	Ok(moved_spaces)
@@ -594,10 +592,8 @@ pub(crate) fn answer_blobs<T: Transport, S: Side>(
 				take_offers(transport, holder, (space, spaces), &offers, received)?;
 			}
 			BlobMessage::Done => {
-				for synced in &moved {
-					if !synced.received.is_empty() {
-						holder.finish_space(synced.space)?;
-					}
+				for space in spaces {
+					holder.finish_space(*space, false)?;
 				}
 				BlobMessage::Done.send(transport)?;
 				return Ok(moved);

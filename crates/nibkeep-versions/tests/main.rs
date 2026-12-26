@@ -1,6 +1,8 @@
-//! Tests of recipes: their form, reading by them, and finding what changed.
+//! Tests of recipes and packs: their forms, reading by them, making them, and finding what
+//! changed.
 
 mod compare;
+mod pack;
 mod recipe;
 
 use std::io::{Cursor, Read};

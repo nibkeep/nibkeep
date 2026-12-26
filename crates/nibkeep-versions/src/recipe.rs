@@ -98,6 +98,22 @@ impl Recipe {
 		(cbor::encoded_len(&recipe.to_cbor()) <= MAX_RECIPE_LEN).then_some(recipe)
 	}
 
+	/// The recipe of these pieces, each of at least one byte, however many they are: one that a
+	/// program follows and never writes, as what a pack holds.
+	pub(crate) fn unbounded(contents: Vec<Hash>, pieces: Vec<Piece>) -> Self {
+		let ends = (pieces.iter())
+			.scan(0, |end, piece| {
+				*end += piece.length();
+				Some(*end)
+			})
+			.collect();
+		Self {
+			contents,
+			pieces,
+			ends,
+		}
+	}
+
 	/// The recipe of these parts, if it has the form of one.
 	fn checked(contents: Vec<Hash>, pieces: Vec<Piece>) -> Option<Self> {
 		if pieces.len() > MAX_PIECES {

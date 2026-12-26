@@ -113,7 +113,7 @@ pub(crate) trait Side {
 		space: SpaceId,
 		challenges: &[Challenge],
 	) -> Result<Vec<Option<[u8; 32]>>, SyncError>;
-	fn finish_space(&mut self, space: SpaceId) -> Result<(), SyncError>;
+	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), SyncError>;
 	fn pause(&mut self) -> Result<(), SyncError>;
 }
 
@@ -343,8 +343,10 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 			.map_err(SyncError::holder)
 	}
 
-	fn finish_space(&mut self, space: SpaceId) -> Result<(), SyncError> {
-		self.holder.finish_space(space).map_err(SyncError::holder)
+	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), SyncError> {
+		(self.holder)
+			.finish_space(space, blobs_follow)
+			.map_err(SyncError::holder)
 	}
 
 	fn pause(&mut self) -> Result<(), SyncError> {

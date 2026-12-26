@@ -1,5 +1,7 @@
 //! The paths of what a folder holds: names, folders of one name, and several at one path.
 
+use std::collections::BTreeMap;
+
 use nibkeep_files::{Kind, NoPath};
 use nibkeep_model::{Name, Operation, Value, fields};
 use nibkeep_std::{FILE, FOLDER};
@@ -90,6 +92,48 @@ fn a_path_leads_to_the_folder_that_is_there() {
 	] {
 		assert_eq!(world.folder_at(&laptop, path), folder, "{path}");
 	}
+}
+
+#[test]
+fn every_folder_that_is_there_has_its_path() {
+	let mut world = World::new("folder paths");
+	let (mut laptop, mut desktop) = (Device::default(), Device::default());
+	let top = world.top();
+	let work = world.folder(&mut laptop, "Work", top);
+	let source = world.folder(&mut laptop, "src", work);
+	let home = world.folder(&mut laptop, "Home", top);
+	let other_source = world.folder(&mut laptop, "src", home);
+	let nameless = world.folder(&mut laptop, "..", home);
+	let inside = world.folder(&mut laptop, "inside", nameless);
+	world.file(&mut laptop, "notes", work);
+	let old = world.folder(&mut laptop, "Old", top);
+	let in_old = world.folder(&mut laptop, "2025", old);
+	let kept = world.folder(&mut laptop, "Kept", top);
+	let in_kept = world.folder(&mut laptop, "2026", kept);
+	sync(&mut laptop, &mut desktop);
+	// A folder of the same name and place, made apart, is shown as one with the first.
+	world.record_at(&mut desktop, 5000, vec![]);
+	let twin = world.folder(&mut desktop, "Work", top);
+	// Deleted folders go with those in them, but one in which something new came apart.
+	world.delete(&mut laptop, old);
+	world.delete(&mut laptop, kept);
+	world.file(&mut desktop, "new", in_kept);
+	sync(&mut laptop, &mut desktop);
+	let path = |path: &str| Some(path.to_owned());
+	let paths = BTreeMap::from([
+		(work, path("Work")),
+		(twin, path("Work")),
+		(source, path("Work/src")),
+		(home, path("Home")),
+		(other_source, path("Home/src")),
+		(nameless, None),
+		(inside, None),
+		(kept, path("Kept")),
+		(in_kept, path("Kept/2026")),
+	]);
+	assert_eq!(world.folder_paths(&laptop), paths);
+	assert_eq!(world.folder_paths(&desktop), paths);
+	assert!(!paths.contains_key(&old) && !paths.contains_key(&in_old));
 }
 
 #[test]

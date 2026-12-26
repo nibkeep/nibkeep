@@ -5,16 +5,16 @@
 //!
 //! [specification: files and folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{AtPath, Changes, Contents, Folders, Kind, NoPath};
-use nibkeep_log::{ChangeId, History as _, Log, Status};
+use nibkeep_log::ChangeId;
 use nibkeep_model::storage::{About, Origin, Statements};
-use nibkeep_model::{FieldName, Name, Operation, State, Value, fields};
+use nibkeep_model::{FieldName, Name, State, Value, fields};
 use nibkeep_std::{CONTENT, EXECUTABLE, LINK_TARGET, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
-use nibkeep_store::{LogFile, StateFile};
+use nibkeep_store::StateFile;
 use nibkeep_time::Timestamp;
 
 use super::compare::PendingFolder;
@@ -336,118 +336,8 @@ pub(super) fn folders_between(before: &FolderState, after: &FolderState) -> Vec<
 		.collect()
 }
 
-/// What the log knows of the changes of a space, for the rules of `nibkeep-files`. What it
-/// tells is kept, as many statements came in one change.
-pub(in crate::library) struct LogChanges<'a> {
-	open: &'a Space,
-	built_on: RefCell<BTreeMap<(ChangeId, ChangeId), bool>>,
-	purges: RefCell<BTreeMap<ChangeId, Again>>,
-}
-
-/// What a purge states again, by the change that each came from: nothing for a change that is
-/// no purge, or whose payload this replica lacks.
-#[derive(Default)]
-struct Again {
-	statements: BTreeMap<StatementId, ChangeId>,
-	retractions: BTreeMap<StatementId, ChangeId>,
-}
-
-impl<'a> LogChanges<'a> {
-	/// What the log of a space that is open tells of its changes.
-	pub(in crate::library) fn of(open: &'a Space) -> Self {
-		Self {
-			open,
-			built_on: RefCell::default(),
-			purges: RefCell::default(),
-		}
-	}
-
-	pub(super) fn log(&self) -> &'a Log<StateFile, LogFile> {
-		self.open.stored.log()
-	}
-
-	/// What `of` finds in what a change states again.
-	fn again(
-		&self,
-		purge: ChangeId,
-		of: impl Fn(&Again) -> Option<ChangeId>,
-	) -> Result<Option<ChangeId>, NodeError> {
-		if let Some(again) = self.purges.borrow().get(&purge) {
-			return Ok(of(again));
-		}
-		let mut again = Again::default();
-		let is_purge = self
-			.log()
-			.change(purge)?
-			.is_some_and(|change| !change.purges().is_empty());
-		if is_purge && let Some(payload) = self.log().payload(purge, &self.open.keys)? {
-			for (from, restated) in payload.restated {
-				again
-					.statements
-					.extend(restated.sealed.keys().map(|&id| (id, from)));
-				for operation in &restated.operations {
-					match operation {
-						Operation::Assert { statement, .. } => {
-							again.statements.insert(statement.id, from);
-						}
-						Operation::Retract { statements, .. }
-						| Operation::RetractSecret { statements } => {
-							again
-								.retractions
-								.extend(statements.iter().map(|&id| (id, from)));
-						}
-						Operation::Unknown(_) => {}
-					}
-				}
-			}
-		}
-		let found = of(&again);
-		self.purges.borrow_mut().insert(purge, again);
-		Ok(found)
-	}
-}
-
-impl Changes for LogChanges<'_> {
-	type Error = NodeError;
-
-	fn builds_on(&self, later: ChangeId, earlier: ChangeId) -> Result<bool, NodeError> {
-		if later == earlier {
-			return Ok(true);
-		}
-		if let Some(&known) = self.built_on.borrow().get(&(later, earlier)) {
-			return Ok(known);
-		}
-		let builds_on = self.log().is_ancestor_of(earlier, later)?;
-		self.built_on
-			.borrow_mut()
-			.insert((later, earlier), builds_on);
-		Ok(builds_on)
-	}
-
-	fn restated_from(
-		&self,
-		purge: ChangeId,
-		statement: StatementId,
-	) -> Result<Option<ChangeId>, NodeError> {
-		self.again(purge, |again| again.statements.get(&statement).copied())
-	}
-
-	fn removal_restated_from(
-		&self,
-		purge: ChangeId,
-		statement: StatementId,
-	) -> Result<Option<ChangeId>, NodeError> {
-		self.again(purge, |again| again.retractions.get(&statement).copied())
-	}
-
-	fn next_of_author(&self, change: ChangeId, at_most: usize) -> Result<Vec<ChangeId>, NodeError> {
-		Ok(self.log().next_of_author(change, at_most)?)
-	}
-
-	fn is_awaited(&self, change: ChangeId) -> Result<bool, NodeError> {
-		Ok(self.log().history().status(change)? == Some(Status::Pending))
-	}
-}
+/// What the log knows of the changes of a space, for the rules of `nibkeep-files`.
+pub(in crate::library) type LogChanges<'a> = nibkeep_store::LogChanges<'a, NodeError>;
 
 /// What reading a state of a folder needs beside the state: the space's log as it is now, with
 /// the histories of all that a past or partial state holds, and the content of versions, for
@@ -469,7 +359,7 @@ impl Library {
 			library: self,
 			space,
 			open,
-			changes: LogChanges::of(open),
+			changes: open.stored.changes(),
 			known: BTreeMap::new(),
 		})
 	}

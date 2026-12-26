@@ -1145,6 +1145,19 @@ impl Library {
 			.map(|account| account.blobs.iter().map(|(sealed, _)| *sealed).collect()))
 	}
 
+	/// The sealed blobs of a space that the latest account of any other replica, or of a
+	/// backup, lists.
+	pub(crate) fn listed_anywhere(&self, space: SpaceId) -> Result<BTreeSet<Hash>, NodeError> {
+		let replicas = self.other_accounts(space)?.into_values();
+		let backups = self.backup_accounts(space)?.into_values();
+		Ok(replicas
+			.map(|account| account.blobs)
+			.chain(backups.map(|account| account.blobs))
+			.flatten()
+			.map(|(sealed, _)| sealed)
+			.collect())
+	}
+
 	/// How each disk of the space's other replicas that count there is marked, by its ID, as
 	/// the heads of their latest accounts say: as an archive node's, or as kept away from
 	/// home, only if every replica on it says that its device is.
@@ -1203,6 +1216,36 @@ impl Library {
 				))
 			})
 			.collect())
+	}
+
+	/// The sealed blobs that the space's other replicas hold which keep every version, by the
+	/// replicas' keys, as those of their latest accounts say that were issued at `since` or later:
+	/// the replicas on archive nodes, or all if the space has none.
+	pub(crate) fn lists_issued_since(
+		&self,
+		space: SpaceId,
+		since: u64,
+	) -> Result<BTreeMap<[u8; 32], Vec<Hash>>, NodeError> {
+		let any = !self.has_archive_node(space)?;
+		let keeps = |(head, issued): &(Head, u64)| {
+			*issued >= since && (any || head.role == DeviceRole::Archive)
+		};
+		let copies = PageKind::Copies(0).number();
+		Ok((self
+			.other_accounts_where(space, |_, page| page < copies)?
+			.into_iter())
+		.filter(|(_, account)| account.head.as_ref().is_some_and(keeps))
+		.map(|(key, account)| {
+			(
+				key,
+				account
+					.blobs
+					.into_iter()
+					.map(|(sealed, _)| sealed)
+					.collect(),
+			)
+		})
+		.collect())
 	}
 
 	/// The latest accounts of a space's other replicas that count there, of the pages that

@@ -182,7 +182,8 @@ impl Library {
 		let (content, size) =
 			self.read_content(space, (path, &resolved), kept, wall_millis, rng)?;
 		let existing = self.file_with(space, &content)?;
-		let mut stored = self.space(space)?.holds_ordinary(&content)?;
+		let mut stored =
+			kept == Kept::Store || self.holds_opened(space, (&content, false), wall_millis)?;
 		// The file it turns out to be may have a policy of its own, or be found elsewhere,
 		// so that its policy keeps it in the store after all.
 		if let Some(file) = existing
@@ -508,7 +509,7 @@ impl Library {
 		// elsewhere.
 		let mut kept = None;
 		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
-			if state.is_deleted(entity)? || !state.types(entity)?.contains(&FILE) {
+			if open.stored.is_gone(entity)? || !state.types(entity)?.contains(&FILE) {
 				return Ok(false);
 			}
 			let kept = match &mut kept {
@@ -592,7 +593,7 @@ impl Library {
 				continue;
 			};
 			let file = state.canonical(file)?;
-			if !state.is_deleted(file)? && state.types(file)?.contains(&FILE) {
+			if !open.stored.is_gone(file)? && state.types(file)?.contains(&FILE) {
 				return Ok(Some((origin, file)));
 			}
 		}

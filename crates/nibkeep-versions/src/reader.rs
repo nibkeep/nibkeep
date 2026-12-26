@@ -14,7 +14,8 @@ pub struct RecipeReader<R> {
 	recipe: Recipe,
 	/// A reader of each of the recipe's contents, with where it stands.
 	sources: Vec<(R, u64)>,
-	content: Hash,
+	/// The content's hash, unless it needs no check.
+	content: Option<Hash>,
 	position: u64,
 	/// The hash of what was read in order from the start, and how much that is.
 	hasher: Hasher,
@@ -38,6 +39,15 @@ impl<R: Read + Seek> RecipeReader<R> {
 	/// content of another length, or takes a piece from past the end of a content, and an error
 	/// if a reader fails.
 	pub fn new(recipe: Recipe, sources: Vec<R>, content: Hash, length: u64) -> io::Result<Self> {
+		Ok(Self {
+			content: Some(content),
+			..Self::unchecked(recipe, sources, length)?
+		})
+	}
+
+	/// Prepares to read what a recipe puts together, as [`RecipeReader::new`] does, whatever its
+	/// hash is.
+	pub(crate) fn unchecked(recipe: Recipe, sources: Vec<R>, length: u64) -> io::Result<Self> {
 		if recipe.length() != length || sources.len() != recipe.contents().len() {
 			return Err(damaged());
 		}
@@ -62,7 +72,7 @@ impl<R: Read + Seek> RecipeReader<R> {
 		Ok(Self {
 			recipe,
 			sources: placed,
-			content,
+			content: None,
 			position: 0,
 			hasher: Hasher::new(),
 			hashed: 0,
@@ -83,7 +93,10 @@ impl<R: Read + Seek> RecipeReader<R> {
 
 	/// Checks the hash, once all of the content was read in order.
 	fn check(&self) -> io::Result<()> {
-		if self.hashed == self.len() && self.hasher.finalize() != self.content {
+		if let Some(content) = self.content
+			&& self.hashed == self.len()
+			&& self.hasher.finalize() != content
+		{
 			return Err(damaged());
 		}
 		Ok(())

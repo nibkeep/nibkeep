@@ -385,6 +385,9 @@ impl Mailboxes for Lying {
 				if !blobs.is_empty() {
 					orders.push(Order::Release { log, blobs });
 				}
+				if !changes.is_empty() {
+					orders.push(Order::ReleaseRecipes { log, changes });
+				}
 				for order in orders {
 					number += 1;
 					by = by.or(Some(caller.key.id()));

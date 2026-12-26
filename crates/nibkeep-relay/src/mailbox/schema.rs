@@ -125,8 +125,9 @@ CREATE INDEX waiting_since ON waiting (since);
 CREATE TABLE waiting_on (log INTEGER, parent BLOB, child BLOB, PRIMARY KEY (log, parent, child)) WITHOUT ROWID;
 CREATE INDEX waiting_on_child ON waiting_on (log, child);
 CREATE TABLE payloads (log INTEGER, id BLOB, payload BLOB NOT NULL, PRIMARY KEY (log, id)) WITHOUT ROWID;
--- The sealed recipes that the headers name, each beside its change, accepted or waiting; and
--- the replicas that said that they do without one that the mailbox does not hold.
+-- The sealed recipes that the headers name, each beside its change, accepted or waiting, empty
+-- once an order released it, so that the mailbox takes it no more; and the replicas that said
+-- that they do without one that the mailbox does not hold.
 CREATE TABLE recipes (log INTEGER, id BLOB, recipe BLOB NOT NULL, PRIMARY KEY (log, id)) WITHOUT ROWID;
 CREATE TABLE does_without (log INTEGER, change BLOB, key BLOB, PRIMARY KEY (log, change, key)) WITHOUT ROWID;
 

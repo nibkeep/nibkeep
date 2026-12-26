@@ -15,7 +15,7 @@ use crate::{DEEPEST, Folders, Kind};
 
 /// The fields whose statements say what a file or folder is and where: what a deletion has
 /// to have seen of it to take it.
-const SHAPE: [FieldName; 5] = [
+pub(crate) const SHAPE: [FieldName; 5] = [
 	fields::NAME,
 	PARENT_FOLDER,
 	CONTENT,
@@ -63,11 +63,11 @@ pub enum NoPath {
 
 /// A deletion that may take what is inside what it deleted: the change that made it, or none
 /// for one that came in no change, which saw everything.
-type Deletion = Option<ChangeId>;
+pub(crate) type Deletion = Option<ChangeId>;
 
 /// The deletions that take a thing, of itself or of a folder it is in: those that saw all of
 /// it and of every folder on the way.
-type Taken = BTreeSet<Deletion>;
+pub(crate) type Taken = BTreeSet<Deletion>;
 
 /// A folder, with the deletions that take it.
 type Under = (EntityId, Taken);
@@ -190,7 +190,10 @@ where
 			for (folder, taken) in &level {
 				for &inside in self.folders_in(*folder) {
 					let child = self.child(inside, Kind::Folder, taken)?;
-					if name.is_some() && child.name == name && self.is_shown(&child)? {
+					if name.is_some()
+						&& child.name == name
+						&& self.is_shown(child.entity, &child.taken)?
+					{
 						next.push(child);
 					}
 				}
@@ -201,6 +204,33 @@ where
 				.collect();
 		}
 		Ok(level.first().map(|(folder, _)| *folder))
+	}
+
+	/// Every folder of the space that is there, with its path from the top, or none if it has
+	/// none ([`NoPath`]) or is in a folder that has none. Folders of one path are shown as one.
+	///
+	/// It reads no file, but those in a deleted folder, which stays while something in it does.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn folder_paths(&self) -> Result<BTreeMap<EntityId, Option<String>>, C::Error> {
+		let mut paths = BTreeMap::new();
+		let mut unread = vec![(self.top(), Taken::new(), Some(String::new()), 0)];
+		while let Some((folder, taken, path, depth)) = unread.pop() {
+			for &inside in self.folders_in(folder) {
+				let child = self.child(inside, Kind::Folder, &taken)?;
+				if !self.is_shown(child.entity, &child.taken)? {
+					continue;
+				}
+				let taken = child.taken.clone();
+				let path = (path.as_deref())
+					.and_then(|path| Found::in_folder(child, None, path, depth).path.ok());
+				paths.insert(inside, path.clone());
+				unread.push((inside, taken, path, depth + 1));
+			}
+		}
+		Ok(paths)
 	}
 
 	/// The folders shown as one with `folder`, each with the deletions that take it, in the
@@ -220,7 +250,7 @@ where
 				break;
 			};
 			let own = self.child(step, Kind::Folder, taken)?;
-			deleted = deleted || !self.is_shown(&own)?;
+			deleted = deleted || !self.is_shown(own.entity, &own.taken)?;
 			let mut next = Vec::new();
 			if !deleted && own.name.is_some() {
 				for (folder, taken) in &level {
@@ -229,7 +259,7 @@ where
 							continue;
 						}
 						let child = self.child(beside, Kind::Folder, taken)?;
-						if child.name == own.name && self.is_shown(&child)? {
+						if child.name == own.name && self.is_shown(child.entity, &child.taken)? {
 							next.push(child);
 						}
 					}
@@ -245,19 +275,21 @@ where
 		Ok((level, deleted))
 	}
 
-	/// Whether a folder is there: no deletion takes it, or not all that is in it.
-	fn is_shown(&self, folder: &Child) -> Result<bool, C::Error> {
-		if folder.taken.is_empty() {
+	/// Whether a folder that the deletions `taken` take is there: if there are none, or they
+	/// take not all that is in it.
+	pub(crate) fn is_shown(&self, folder: EntityId, taken: &Taken) -> Result<bool, C::Error> {
+		if taken.is_empty() {
 			return Ok(true);
 		}
-		let mut unread = vec![(folder.entity, folder.taken.clone())];
+		let mut unread = vec![(folder, taken.clone())];
 		while let Some((folder, taken)) = unread.pop() {
-			for child in self.children(folder, &taken)? {
-				if child.taken.is_empty() {
+			for (entity, kind) in self.held_in(folder)? {
+				let taken = self.taken(entity, kind, &taken)?;
+				if taken.is_empty() {
 					return Ok(true);
 				}
-				if child.kind == Kind::Folder {
-					unread.push((child.entity, child.taken));
+				if kind == Kind::Folder {
+					unread.push((entity, taken));
 				}
 			}
 		}
@@ -266,19 +298,25 @@ where
 
 	/// What is in a folder that the deletions `taken` take, itself or with a folder it is in.
 	fn children(&self, folder: EntityId, taken: &Taken) -> Result<Vec<Child>, C::Error> {
-		let mut children = Vec::new();
-		for &inside in self.folders_in(folder) {
-			children.push(self.child(inside, Kind::Folder, taken)?);
-		}
+		(self.held_in(folder)?.into_iter())
+			.map(|(entity, kind)| self.child(entity, kind, taken))
+			.collect()
+	}
+
+	/// What is in a folder, folders first, whether deletions take it or not.
+	pub(crate) fn held_in(&self, folder: EntityId) -> Result<Vec<(EntityId, Kind)>, C::Error> {
+		let mut inside: Vec<(EntityId, Kind)> = (self.folders_in(folder).iter())
+			.map(|&inside| (inside, Kind::Folder))
+			.collect();
 		for entity in self.may_be_in(folder)? {
 			if let Some(kind) = self.kind(entity)?
 				&& kind != Kind::Folder
 				&& self.home(entity)? == folder
 			{
-				children.push(self.child(entity, kind, taken)?);
+				inside.push((entity, kind));
 			}
 		}
-		Ok(children)
+		Ok(inside)
 	}
 
 	/// The entities that may be in a folder and are no folders: those that a statement,
@@ -328,7 +366,12 @@ where
 
 	/// The deletions that take something: its own, and `inherited`, those that take the
 	/// folder it is in, as far as they saw all that says what it is and where.
-	fn taken(&self, entity: EntityId, kind: Kind, inherited: &Taken) -> Result<Taken, C::Error> {
+	pub(crate) fn taken(
+		&self,
+		entity: EntityId,
+		kind: Kind,
+		inherited: &Taken,
+	) -> Result<Taken, C::Error> {
 		let storage = self.state.storage();
 		let mut deletions = inherited.clone();
 		for recorded in storage.current_of_field(entity, &fields::DELETED)? {

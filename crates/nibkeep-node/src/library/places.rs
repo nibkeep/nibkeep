@@ -105,6 +105,19 @@ pub struct CommittedFolder {
 	pub root: Option<PathBuf>,
 }
 
+/// Where a folder is, in its space and on this device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderHere {
+	/// Its path from the top of the space, with `/` between names; none if no path can hold
+	/// its name, or that of a folder it is in.
+	pub path: Option<String>,
+	/// Its own folder on this device, if it has one.
+	pub root: Option<PathBuf>,
+	/// The folder on this device of the nearest folder that it is in, or of the whole space,
+	/// if one of them has one.
+	pub within: Option<PathBuf>,
+}
+
 /// A file or a link of a folder, as the library has it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderEntry {
@@ -639,11 +652,10 @@ impl Library {
 	/// Returns an error if the library has no such space, or the space cannot be read.
 	pub fn folders_with_commits(&self, space: SpaceId) -> Result<Vec<CommittedFolder>, NodeError> {
 		let open = self.space(space)?;
-		let state = open.stored.log().state();
 		let roots = self.roots_here(space)?;
 		let mut folders = Vec::new();
 		for folder in self.committed_folders(space)? {
-			if state.is_deleted(folder)? {
+			if open.stored.is_gone(folder)? {
 				continue;
 			}
 			folders.push(CommittedFolder {
@@ -761,6 +773,46 @@ impl Library {
 			let state = read_once(stored.log().state());
 			Folders::read(&state, space, &reading.changes)?.folder_at(path)
 		})
+	}
+
+	/// Where every folder of a space is that is not deleted, itself or with a folder that it
+	/// is in. Several of one path are shown as one folder, and so are in one place.
+	pub(super) fn whereabouts(
+		&self,
+		space: SpaceId,
+	) -> Result<BTreeMap<EntityId, FolderHere>, NodeError> {
+		let reading = self.reading_folders(space)?;
+		let paths = self.space(space)?.stored.reading(|stored| {
+			let state = read_once(stored.log().state());
+			Folders::read(&state, space, &reading.changes)?.folder_paths()
+		})?;
+		let roots = self.roots_here(space)?;
+		let path_of = |folder: &EntityId| match paths.get(folder) {
+			Some(path) => path.as_deref(),
+			None => (*folder == top(space)).then_some(""),
+		};
+		let by_path: BTreeMap<&str, &PathBuf> = roots
+			.iter()
+			.filter_map(|(folder, root)| Some((path_of(folder)?, root)))
+			.collect();
+		let at = |path: &str| by_path.get(path).map(|root| (*root).clone());
+		Ok(paths
+			.iter()
+			.map(|(&folder, path)| {
+				let path = path.as_deref();
+				let whereabouts = FolderHere {
+					path: path.map(str::to_owned),
+					root: path.map_or_else(|| roots.get(&folder).cloned(), at),
+					within: path.and_then(|path| {
+						path.rmatch_indices('/')
+							.map(|(end, _)| &path[..end])
+							.chain([""])
+							.find_map(at)
+					}),
+				};
+				(folder, whereabouts)
+			})
+			.collect())
 	}
 
 	/// The folder of a space whose place on this device holds `at`, or is it, if there is one.
@@ -1117,8 +1169,9 @@ impl Library {
 	) -> Result<MadeSecret, NodeError> {
 		let mut contents: Vec<(Option<nibkeep_time::Timestamp>, Hash)> = Vec::new();
 		{
-			let state = self.space(space)?.stored.log().state();
-			if !state.is_deleted(state.canonical(file)?)? {
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
+			if !stored.is_gone(file)? {
 				return Ok(MadeSecret::default());
 			}
 			for id in state.storage().of_field(file, &CONTENT)? {
@@ -1575,9 +1628,8 @@ impl Library {
 	fn places_here(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let alive = |entity: EntityId| -> Result<bool, NodeError> {
-			Ok(!state.is_deleted(state.canonical(entity)?)?)
-		};
+		let alive =
+			|entity: EntityId| -> Result<bool, NodeError> { Ok(!open.stored.is_gone(entity)?) };
 		let mut places = BTreeMap::new();
 		let recorded = match self.index_if_any()? {
 			Some(index) => index.places()?,
@@ -1648,10 +1700,11 @@ impl Library {
 		space: SpaceId,
 		folder: EntityId,
 	) -> Result<EntityId, NodeError> {
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let folder = state.canonical(folder)?;
 		let is_folder = folder == top(space) || state.types(folder)?.contains(&FOLDER);
-		if !is_folder || state.is_deleted(folder)? {
+		if !is_folder || stored.is_gone(folder)? {
 			return Err(NodeError::NotAFolder(folder.to_string()));
 		}
 		Ok(folder)
@@ -1745,7 +1798,7 @@ impl Library {
 			}
 			for &entity in candidates {
 				let entity = state.canonical(entity)?;
-				if state.is_deleted(entity)? {
+				if open.stored.is_gone(entity)? {
 					continue;
 				}
 				let entries = (known.get(&entity).cloned())
@@ -2290,7 +2343,7 @@ impl Library {
 		let whole = || {
 			let open = self.space(space)?;
 			let state = open.stored.log().state();
-			let changes = LogChanges::of(open);
+			let changes: LogChanges<'_> = open.stored.changes();
 			let mut whole = Vec::new();
 			for entity in state.storage().ordinary().unsettled()? {
 				let commits = Commits::of(state, &changes, [entity])?;

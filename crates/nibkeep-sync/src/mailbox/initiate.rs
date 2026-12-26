@@ -279,6 +279,10 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 				blobs.sort_unstable();
 				blobs.dedup();
 			}
+			Order::ReleaseRecipes { changes, .. } => {
+				changes.sort_unstable();
+				changes.dedup();
+			}
 			Order::Purge { .. } | Order::RemoveLog { .. } | Order::Close => {}
 		}
 		match self.ask(&Request::Order(order))? {

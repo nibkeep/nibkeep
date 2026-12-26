@@ -14,17 +14,17 @@ use proptest::prelude::*;
 
 use crate::blobs::{Device, start};
 
-const CONTENT: FieldName = FieldName::from_static("std.content");
+pub(crate) const CONTENT: FieldName = FieldName::from_static("std.content");
 
 /// A file, with the content and the statement of its newest version.
-struct File {
-	entity: EntityId,
-	newest: Option<(Hash, StatementId)>,
+pub(crate) struct File {
+	pub(crate) entity: EntityId,
+	pub(crate) newest: Option<(Hash, StatementId)>,
 }
 
 impl Device {
 	/// A new file, without a version yet.
-	fn file(&mut self) -> File {
+	pub(crate) fn file(&mut self) -> File {
 		File {
 			entity: self.rng.entity_id(),
 			newest: None,
@@ -32,7 +32,7 @@ impl Device {
 	}
 
 	/// Keeps the content of a file's new version, as a program does before it commits it.
-	fn keep(&mut self, stored: &mut StoredLog, file: &File, content: &[u8]) -> Hash {
+	pub(crate) fn keep(&mut self, stored: &mut StoredLog, file: &File, content: &[u8]) -> Hash {
 		let mut reading = Cursor::new(content);
 		let kept = match file.newest {
 			None => stored.import_blob(&self.keys, reading, start(), &mut self.rng),
@@ -56,7 +56,7 @@ impl Device {
 	}
 
 	/// Commits the change that states a file's new version.
-	fn state(
+	pub(crate) fn state(
 		&mut self,
 		stored: &mut StoredLog,
 		file: &mut File,
@@ -81,7 +81,7 @@ impl Device {
 	}
 
 	/// Saves a new version of a file, and returns its change.
-	fn save(
+	pub(crate) fn save(
 		&mut self,
 		stored: &mut StoredLog,
 		file: &mut File,
@@ -93,12 +93,16 @@ impl Device {
 	}
 
 	/// The space as it is open, and then as it opens again.
-	fn now_and_later(&self, stored: StoredLog) -> impl Iterator<Item = StoredLog> {
+	pub(crate) fn now_and_later(&self, stored: StoredLog) -> impl Iterator<Item = StoredLog> {
 		std::iter::once(stored).chain(std::iter::once_with(|| self.open()))
 	}
 
 	/// Reads a content whole, as the replica holds it.
-	fn read(&self, stored: &StoredLog, content: &[u8]) -> Result<ContentReader, StoreError> {
+	pub(crate) fn read(
+		&self,
+		stored: &StoredLog,
+		content: &[u8],
+	) -> Result<ContentReader, StoreError> {
 		let hash = Hash::of(content);
 		let mut reader = stored.open_content(&hash, &self.keys)?;
 		assert_eq!(reader.len(), content.len() as u64);
@@ -109,7 +113,7 @@ impl Device {
 		Ok(reader)
 	}
 
-	fn sources(&self, stored: &StoredLog, content: &[u8]) -> BTreeSet<Hash> {
+	pub(crate) fn sources(&self, stored: &StoredLog, content: &[u8]) -> BTreeSet<Hash> {
 		stored
 			.sources_of(&Hash::of(content), &self.keys)
 			.expect("reads")
@@ -117,7 +121,7 @@ impl Device {
 }
 
 /// A page of prose with a number in each line, `lines` of them.
-fn page(lines: usize) -> String {
+pub(crate) fn page(lines: usize) -> String {
 	let mut page = String::new();
 	for line in 0..lines {
 		let times = line * 7;
@@ -484,8 +488,7 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 	let [one, two, three] = [&first, &second, &third].map(|content| Hash::of(content));
 	let left = |purged: &[usize], contents: &[Hash]| {
 		let purged: Vec<StatementId> = purged.iter().map(|index| statements[*index]).collect();
-		let contents = contents.iter().copied().collect();
-		(stored.left_without_source(&purged, &contents, &phone.keys)).expect("reads")
+		phone.left_without(&stored, &purged, contents)
 	};
 	assert_eq!(left(&[0], &[one]), BTreeSet::from([two, three]));
 	// The third takes the second's new text too, which goes with the second.
@@ -494,7 +497,10 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 	assert_eq!(left(&[0, 1, 2], &[one, two, three]), BTreeSet::new());
 	// Where another value holds the first's content, that content stays.
 	assert_eq!(left(&[0], &[]), BTreeSet::new());
-	let texts = |contents: &[Hash]| stored.log().sealed_of(contents, false).len();
+	let texts = |contents: &[Hash]| {
+		let sealed = stored.log().sealed_of(contents, false, &phone.keys);
+		sealed.expect("reads").len()
+	};
 	assert_eq!([texts(&[one]), texts(&[two]), texts(&[three])], [1, 1, 0]);
 	assert_eq!(
 		(stored.named_by_versions((file.entity, &CONTENT), &phone.keys))
@@ -565,18 +571,11 @@ fn a_version_stated_beside_a_purged_value_loses_its_recipe() {
 		.expect("commits");
 	assert!(parcel.recipe.is_some());
 	assert_eq!(
-		stored
-			.left_without_source(&[purged], &BTreeSet::new(), &phone.keys)
-			.expect("reads"),
+		phone.left_without(&stored, &[purged], &[]),
 		BTreeSet::from([hash])
 	);
 	// Another change of the same file takes nothing with it.
-	assert_eq!(
-		stored
-			.left_without_source(&[before], &BTreeSet::new(), &phone.keys)
-			.expect("reads"),
-		BTreeSet::new()
-	);
+	assert_eq!(phone.left_without(&stored, &[before], &[]), BTreeSet::new());
 }
 
 #[test]
@@ -612,7 +611,7 @@ fn a_recipe_gives_only_a_version_of_its_length() {
 	for (length, reads) in [(5_001, false), (5_000, true)] {
 		let value = Value::content_of(Hash::of(part), length);
 		let id = phone.rng.statement_id();
-		let statement = Statement::new(id, phone.rng.entity_id(), CONTENT, value);
+		let statement = Statement::new(id, file.entity, CONTENT, value);
 		let operations = vec![Operation::assert(statement)];
 		let with = (operations, Some(cbor::to_vec(&recipe)));
 		stored
@@ -663,6 +662,33 @@ fn the_sources_of_current_versions_pass_over_a_payload_that_does_not_read() {
 	assert_eq!(held.len(), 1);
 	let sources = stored.sources_of_current(&changes, &phone.keys);
 	assert_eq!(sources.expect("passes over it"), held);
+}
+
+#[test]
+fn a_recipe_that_names_a_content_of_another_file_gives_nothing() {
+	let mut phone = Device::new("versions names another");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let first = noise("first", 10_000);
+	phone.save(&mut stored, &mut file, &first);
+	let from = Piece::Taken {
+		content: 0,
+		start: 0,
+		length: 5_000,
+	};
+	let recipe = Recipe::new(&[Hash::of(&first)], [from]).expect("is one");
+	for (of, reads) in [(phone.rng.entity_id(), false), (file.entity, true)] {
+		let value = Value::content_of(Hash::of(&first[..5_000]), 5_000);
+		let statement = Statement::new(phone.rng.statement_id(), of, CONTENT, value);
+		let with = (
+			vec![Operation::assert(statement)],
+			Some(cbor::to_vec(&recipe)),
+		);
+		stored
+			.commit_with_recipe(&phone.author, &phone.keys, with, start(), &mut phone.rng)
+			.expect("commits");
+		assert_eq!(phone.read(&stored, &first[..5_000]).is_ok(), reads);
+	}
 }
 
 #[test]

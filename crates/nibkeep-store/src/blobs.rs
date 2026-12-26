@@ -123,6 +123,24 @@ pub(crate) enum Written {
 	File(TemporaryFile),
 }
 
+impl Written {
+	/// Opens it to read what was written.
+	pub(crate) fn open(&self) -> io::Result<HeldBlob> {
+		Ok(match self {
+			Self::Small(bytes) => HeldBlob::small(bytes.clone()),
+			Self::File(file) => HeldBlob::file(file.open()?),
+		})
+	}
+
+	/// How many bytes it has.
+	pub(crate) fn size(&self) -> io::Result<u64> {
+		match self {
+			Self::Small(bytes) => Ok(bytes.len() as u64),
+			Self::File(file) => Ok(fs::metadata(&file.0)?.len()),
+		}
+	}
+}
+
 /// A file being written, deleted as this goes unless it was renamed.
 pub(crate) struct TemporaryFile(PathBuf);
 

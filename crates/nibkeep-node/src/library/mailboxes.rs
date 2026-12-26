@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
+use nibkeep_base::{EntityId, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::Role as MemberRole;
@@ -716,33 +716,6 @@ impl Library {
 			}
 		}
 		Ok(ended)
-	}
-
-	/// Whether a mailbox that keeps files of up to `kept` bytes for good keeps one of these
-	/// sealed blobs of a space so, as this replica sees it: one that the space keeps a key
-	/// for, and that this replica holds with no more than `kept` bytes, or does not hold, so
-	/// that it cannot tell.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the space cannot be read, or a blob's file cannot be opened.
-	pub(crate) fn keeps_in_mailbox(
-		&self,
-		space: SpaceId,
-		sealed: &[Hash],
-		kept: u64,
-	) -> Result<bool, NodeError> {
-		let stored = &self.space(space)?.stored;
-		for each in sealed {
-			if stored.log().wrapped_blob_keys_of(each).is_empty() {
-				continue;
-			}
-			match stored.open_sealed_blob(each)? {
-				Some((size, _)) if size > kept => {}
-				_ => return Ok(true),
-			}
-		}
-		Ok(false)
 	}
 
 	/// The keys that a space lists, directly or through its groups, and neither revokes nor

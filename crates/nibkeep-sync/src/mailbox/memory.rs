@@ -274,6 +274,17 @@ impl Mailbox {
 			})
 	}
 
+	/// Whether an order that releases a change's recipe has waited its time at `now`: the
+	/// mailbox then holds it no more, and takes it from no replica again.
+	fn released(&self, log: SpaceId, change: &ChangeId, now: u64) -> bool {
+		self.orders.values().any(|ordered| match &ordered.order {
+			Order::ReleaseRecipes { log: of, changes } => {
+				*of == log && changes.contains(change) && ordered.due.is_some_and(|due| due <= now)
+			}
+			_ => false,
+		})
+	}
+
 	/// The item IDs that orders of bad items hide in `log`.
 	fn bad(&self, log: SpaceId) -> BTreeSet<[u8; 32]> {
 		self.orders
@@ -286,16 +297,18 @@ impl Mailbox {
 			.collect()
 	}
 
-	fn used(&self) -> u64 {
+	fn used(&self, now: u64) -> u64 {
 		self.logs
-			.values()
-			.map(|log| {
+			.iter()
+			.map(|(id, log)| {
 				let payloads: u64 = log
 					.changes
-					.values()
-					.map(|stored| {
+					.iter()
+					.map(|(change, stored)| {
 						let payload = stored.payload.as_ref().map_or(0, SealedPayload::byte_len);
-						let recipe = stored.recipe.as_ref().map_or(0, SealedRecipe::byte_len);
+						let recipe = (stored.recipe.as_ref())
+							.filter(|_| !self.released(*id, change, now))
+							.map_or(0, SealedRecipe::byte_len);
 						(payload + recipe) as u64
 					})
 					.sum();
@@ -314,7 +327,7 @@ impl Mailbox {
 	/// Makes room for `bytes`, deleting temporary files, the oldest first; whether they fit.
 	fn room_for(&mut self, bytes: u64, now: u64) -> bool {
 		loop {
-			if self.used().saturating_add(bytes) <= self.plan.storage.unwrap_or(0) {
+			if self.used(now).saturating_add(bytes) <= self.plan.storage.unwrap_or(0) {
 				return true;
 			}
 			let oldest = self
@@ -698,7 +711,7 @@ impl Mailboxes for MemoryMailboxes {
 		leaving.sort_unstable();
 		Ok(MailboxState {
 			storage: mailbox.plan.storage,
-			used: mailbox.used(),
+			used: mailbox.used(now),
 			wait: mailbox.wait,
 			upload,
 			uploaded: mailbox
@@ -719,7 +732,7 @@ impl Mailboxes for MemoryMailboxes {
 				.map(after_wait),
 			empties: mailbox
 				.stopped
-				.filter(|_| mailbox.used() > 0)
+				.filter(|_| mailbox.used(now) > 0)
 				.map(after_wait),
 			recovery: Some(RecoveryState {
 				keys: mailbox
@@ -900,6 +913,13 @@ impl Mailboxes for MemoryMailboxes {
 				.logs
 				.get(log)
 				.is_some_and(|held| blobs.iter().any(|sealed| held.blobs.contains_key(sealed))),
+			Order::ReleaseRecipes { log, changes } => mailbox.logs.get(log).is_some_and(|held| {
+				changes.iter().any(|change| {
+					let stored = held.changes.get(change);
+					stored.is_some_and(|stored| stored.recipe.is_some())
+						&& !mailbox.released(*log, change, now)
+				})
+			}),
 			Order::RemoveLog { log } => mailbox.logs.contains_key(log),
 			Order::Close => true,
 		};
@@ -1037,10 +1057,10 @@ impl Mailboxes for MemoryMailboxes {
 		if self.hidden(caller, log) {
 			return Ok(None);
 		}
-		Ok(self
-			.lock()
-			.log(caller, log)?
-			.changes
+		let mut inner = self.lock();
+		let now = inner.now;
+		let released = (inner.mailbox(caller.mailbox)?).released(log, &id, now);
+		Ok((inner.log(caller, log)?.changes)
 			.get_mut(&id)
 			.map(|stored| {
 				if complete {
@@ -1055,7 +1075,7 @@ impl Mailboxes for MemoryMailboxes {
 				Parcel {
 					change: stored.change.clone(),
 					payload: stored.payload.clone(),
-					recipe: stored.recipe.clone(),
+					recipe: stored.recipe.clone().filter(|_| !released),
 					keys,
 				}
 			}))

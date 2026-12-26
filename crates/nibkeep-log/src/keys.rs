@@ -398,6 +398,19 @@ pub(crate) enum KeyOf {
 	Secret,
 }
 
+impl KeyOf {
+	/// Which of several keys that open one blob counts, the higher: a secret one, as only a
+	/// replica that holds the secrets can make it; or else one that says to be of a content,
+	/// so that no key that calls it new text hides it.
+	pub(crate) const fn rank(self) -> u8 {
+		match self {
+			Self::Text(_) => 0,
+			Self::Content => 1,
+			Self::Secret => 2,
+		}
+	}
+}
+
 /// What a wrapped blob key gave when it was opened.
 pub(crate) enum Unwrapped {
 	/// The content hash of the blob, its key, and what the key says to be of.

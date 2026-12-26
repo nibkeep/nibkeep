@@ -295,6 +295,11 @@ impl LogRows {
 		*known = Some(keys);
 	}
 
+	/// The space keys that [`LogRows::learn`] took.
+	pub(crate) fn known_keys(&self) -> Option<SpaceKeys> {
+		self.keys.lock().clone()
+	}
+
 	/// Forgets what was read and kept of changes: once a part of a transaction is left out,
 	/// whose numbers other changes then get, or another program may have purged one.
 	pub(crate) fn forget(&self) {

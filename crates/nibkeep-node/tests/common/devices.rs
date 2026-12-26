@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{
 	DeviceMarks, DeviceRole, Drive, Library, NewProtection, PairingCode, PassphraseParams,
-	Removals, Removed, declare_drive,
+	Removals, Removed, Unlocker, declare_drive,
 };
 use nibkeep_testkit::TestRng;
 
@@ -31,6 +31,10 @@ pub(crate) fn on_disk(folder: &Path, disk: &str) {
 		None,
 	);
 }
+
+/// How long a replica waits before it issues its account again while its state stays the
+/// same, in milliseconds, and a little more.
+pub(crate) const ACCOUNTS_AGAIN: u64 = 61_000;
 
 /// A user's devices, each with a library on a disk of its own.
 pub(crate) struct Devices {
@@ -279,7 +283,7 @@ impl Devices {
 			.sync_records(TestRng::new(&format!("records of {device} at {at}")))
 			.expect("opens");
 		self.libraries[device]
-			.remove_proven(removals, &records, at, &mut self.rng)
+			.remove_proven(removals, &records, (at, &|| false), &mut self.rng)
 			.expect("removes")
 	}
 
@@ -319,8 +323,150 @@ impl Devices {
 			.expect("reads")
 	}
 
+	/// Closes the library of `device` while `act` works on its files, given its folder and
+	/// what unlocks it, and opens it again.
+	pub(crate) fn while_closed(
+		&mut self,
+		device: usize,
+		act: impl FnOnce(&Path, &Unlocker<'_>, &mut TestRng),
+	) {
+		self.reopened(device, |folder, unlocker, rng| {
+			act(folder, unlocker, rng);
+			folder.to_owned()
+		});
+	}
+
+	/// Closes the library of `device` and opens it again as another program would, which
+	/// knows nothing of what this one found: it remembers that by the library's folder as
+	/// named, so the folder is named another way.
+	pub(crate) fn open_as_another_program(&mut self, device: usize) {
+		self.reopened(device, |folder, _, _| {
+			folder.join("..").join(folder.file_name().expect("a name"))
+		});
+	}
+
+	/// Closes the library of `device`, and opens it again from the folder that `act` returns.
+	fn reopened(
+		&mut self,
+		device: usize,
+		act: impl FnOnce(&Path, &Unlocker<'_>, &mut TestRng) -> PathBuf,
+	) {
+		let unlocker = Unlocker::Passphrase(if device == 0 {
+			"correct horse"
+		} else {
+			"battery staple"
+		});
+		let nobody = super::user_library("Nobody", "nothing", &mut self.rng);
+		drop(std::mem::replace(&mut self.libraries[device], nobody));
+		self.folders[device] = act(&self.folders[device], &unlocker, &mut self.rng);
+		self.libraries[device] = Library::open(&self.folders[device], &unlocker).expect("opens");
+	}
+
+	/// The sealed hashes of the sealed blobs in the store of `device`, small ones too.
+	pub(crate) fn sealed(&self, device: usize) -> BTreeSet<Hash> {
+		let replica = super::replica_folder(&self.folders[device]);
+		let mut small = Vec::new();
+		// Made once the first small blob is kept.
+		if replica.join("blobs.sqlite").exists() {
+			let rows = self.small_blobs(device);
+			let mut sealed = rows.prepare("SELECT sealed FROM blobs").expect("reads");
+			let sealed = sealed
+				.query_map([], |row| row.get::<_, Vec<u8>>(0))
+				.expect("reads");
+			small.extend(
+				sealed.map(|bytes| {
+					Hash::from_multihash(&bytes.expect("reads")).expect("a sealed hash")
+				}),
+			);
+		}
+		blob_files(&self.blobs_of(device))
+			.iter()
+			.map(|file| {
+				let digest = file.file_name().and_then(|name| name.to_str());
+				format!("blake3:{}", digest.expect("a digest"))
+					.parse()
+					.expect("a sealed hash")
+			})
+			.chain(small)
+			.collect()
+	}
+
+	/// The bytes of the sealed blob `sealed` in the store of `device`.
+	pub(crate) fn sealed_bytes(&self, device: usize, sealed: &Hash) -> Vec<u8> {
+		match self.sealed_file(device, sealed) {
+			Some(file) => fs::read(file).expect("reads"),
+			None => self
+				.small_blobs(device)
+				.query_row(
+					"SELECT bytes FROM blobs WHERE sealed = ?",
+					[sealed.to_multihash()],
+					|row| row.get(0),
+				)
+				.expect("its row"),
+		}
+	}
+
+	/// Has the store of `device` lose the sealed blob `sealed`, as a disk may.
+	pub(crate) fn lose(&self, device: usize, sealed: &Hash) {
+		if let Some(file) = self.sealed_file(device, sealed) {
+			fs::remove_file(file).expect("removes");
+			return;
+		}
+		let gone = self
+			.small_blobs(device)
+			.execute(
+				"DELETE FROM blobs WHERE sealed = ?",
+				[sealed.to_multihash()],
+			)
+			.expect("deletes");
+		assert_eq!(gone, 1, "its row");
+	}
+
+	/// Flips a byte of the sealed blob `sealed` in the store of `device`, as a disk may.
+	pub(crate) fn damage(&self, device: usize, sealed: &Hash) {
+		let mut bytes = self.sealed_bytes(device, sealed);
+		let middle = bytes.len() / 2;
+		bytes[middle] ^= 1;
+		if let Some(file) = self.sealed_file(device, sealed) {
+			fs::write(file, bytes).expect("writes");
+			return;
+		}
+		self.small_blobs(device)
+			.execute(
+				"UPDATE blobs SET bytes = ? WHERE sealed = ?",
+				(bytes, sealed.to_multihash()),
+			)
+			.expect("writes");
+	}
+
+	/// The file of the sealed blob `sealed` in the store of `device`, if it is in one.
+	fn sealed_file(&self, device: usize, sealed: &Hash) -> Option<PathBuf> {
+		blob_files(&self.blobs_of(device)).into_iter().find(|file| {
+			let name = file.file_name().and_then(std::ffi::OsStr::to_str);
+			sealed.to_string().ends_with(name.expect("a digest"))
+		})
+	}
+
+	/// The folder of the blobs of `device` that are files.
+	fn blobs_of(&self, device: usize) -> PathBuf {
+		super::replica_folder(&self.folders[device]).join("blobs")
+	}
+
+	/// The database of the small blobs of `device`.
+	fn small_blobs(&self, device: usize) -> rusqlite::Connection {
+		let replica = super::replica_folder(&self.folders[device]);
+		rusqlite::Connection::open(replica.join("blobs.sqlite")).expect("opens")
+	}
+
+	/// Where the file that [`Devices::add`] added on `device` as `name` was found.
+	pub(crate) fn original(&self, device: usize, name: &str) -> PathBuf {
+		nibkeep_testkit::test_directory(env!("CARGO_TARGET_TMPDIR"))
+			.join(format!("{}, files {device} {name}", self.name))
+			.join(name)
+	}
+
 	/// The libraries of two devices, at once.
-	fn two(&mut self, a: usize, b: usize) -> (&mut Library, &mut Library) {
+	pub(crate) fn two(&mut self, a: usize, b: usize) -> (&mut Library, &mut Library) {
 		if a < b {
 			let (left, right) = self.libraries.split_at_mut(b);
 			(&mut left[a], &mut right[0])

@@ -19,7 +19,7 @@ use nibkeep_sync::{Holder, Peer, Transport, TransportError};
 
 use super::sync::{Joining, Sponsor, Syncing, endpoint_of};
 use super::taking::NewDevice;
-use super::{INFO, KEYS, Library, REPLICAS, new_replica_folder, replica_folders};
+use super::{INFO, KEYS, Library, OpenFor, REPLICAS, new_replica_folder, replica_folders};
 use crate::NodeError;
 use crate::info::{Info, write_file};
 use crate::place::{Drive, declare_drive};
@@ -360,7 +360,7 @@ impl Library {
 					// What this replica cannot save is an error of its own.
 					Err(Taking::Here(error)) => return Err(error),
 				}
-				syncing.finish_space(space)?;
+				syncing.finish_space(space, false)?;
 			}
 			drop(blobs);
 			let _ = fs::remove_dir_all(&private_blobs);
@@ -585,7 +585,7 @@ fn open_privately(
 	// Its spaces start empty, and take in what the copy's hold, checked as what another
 	// replica sends: the copy's logs, which another computer may have written, are never
 	// opened as logs of this computer's.
-	let mut library = Library::open_spaces(&folder, private_keys, compartment, true)?;
+	let mut library = Library::open_spaces(&folder, private_keys, compartment, OpenFor::TakingIn)?;
 	library.take_in_from(copy, now)?;
 	library.finish_opening()?;
 	Ok(library)

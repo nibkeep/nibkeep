@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
-use nibkeep_files::{Changes, Contents, Folders, View, top};
+use nibkeep_files::{Changes, Contents, Folders, Start, View, start_of, top};
 use nibkeep_model::storage::{Infallibly as _, Kept, Origin, Statements};
 use nibkeep_model::{
 	FieldName, Name, Operation, Qualifiers, State, Statement, TypeName, Value, fields, migration,
@@ -213,6 +213,14 @@ impl World {
 		folders.folder_at(path).infallible()
 	}
 
+	/// The folders that a device shows, with their paths from the top.
+	pub(crate) fn folder_paths(&self, of: &Device) -> BTreeMap<EntityId, Option<String>> {
+		let state = self.state(of);
+		let here = self.here(of);
+		let folders = Folders::read(&state, self.space, &here).infallible();
+		folders.folder_paths().infallible()
+	}
+
 	/// The home of something, as a device has it.
 	pub(crate) fn home(&self, of: &Device, entity: EntityId) -> EntityId {
 		let state = self.state(of);
@@ -395,6 +403,11 @@ impl Changes for Here<'_> {
 		next.sort_by_key(|&n| order(n));
 		next.truncate(at_most);
 		Ok(next.into_iter().map(World::id).collect())
+	}
+
+	fn starting(&self, start: Start) -> Result<Vec<ChangeId>, Infallible> {
+		let held = self.device.holds.iter().map(|&n| World::id(n));
+		Ok(held.filter(|&id| start_of(id) == start).collect())
 	}
 
 	fn is_awaited(&self, change: ChangeId) -> Result<bool, Infallible> {

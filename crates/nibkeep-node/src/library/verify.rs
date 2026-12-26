@@ -5,15 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_log::ChangeId;
+use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::{
-	Damage, RepairedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog, found_damaged,
-	log_path,
+	Damage, OpenedCheck, RepairedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog,
+	found_damaged, log_path,
 };
 
 use super::export::blake3_of;
+use super::opening::remember_wrong;
 use super::repair::Repair;
 use super::{Library, Space, policies};
 use crate::NodeError;
@@ -77,7 +78,7 @@ pub enum Problem {
 	/// from a replica that holds it intact.
 	DamagedBlob(Hash),
 	/// The replica's copy of a blob is intact, but its key does not open it to its content:
-	/// the key is wrong.
+	/// the key was wrong, and is dropped, so that a sync brings the right one, or another copy.
 	WrongBlobKey(Hash),
 	/// The replica's copy of a blob cannot be read, as the error says.
 	UnreadableBlob(Hash, String),
@@ -190,7 +191,7 @@ impl Library {
 				}
 			}
 			check_space(
-				&mut open.stored,
+				(&mut open.stored, &open.keys, &self.directory),
 				(&elsewhere, strays),
 				wall_millis,
 				&mut report,
@@ -296,9 +297,10 @@ fn forged_reported(stored: &StoredLog, report: &mut SpaceReport) {
 
 /// Checks a space's log file and blobs. The sealed hashes that the replica's other spaces
 /// explain are `elsewhere`; the files that no space explains, and those that are no sealed
-/// blobs, are named only where `strays` says, as all spaces share the blob directory.
+/// blobs, are named only where `strays` says, as all spaces share the blob directory. `keys`
+/// are the space's, of the library in `directory`.
 fn check_space(
-	stored: &mut StoredLog,
+	(stored, keys, directory): (&mut StoredLog, &SpaceKeys, &Path),
 	(elsewhere, strays): (&BTreeSet<Hash>, bool),
 	wall_millis: u64,
 	report: &mut SpaceReport,
@@ -351,7 +353,10 @@ fn check_space(
 			Ok(()) => {}
 			Err(StoreError::DamagedBlob) => {
 				damaged.insert(content);
-				report.problems.push(damaged_or_wrong_key(stored, &content));
+				report.problems.push(damaged_or_wrong_key(
+					(&mut *stored, keys, directory),
+					&content,
+				));
 			}
 			Err(error @ (StoreError::Io(_) | StoreError::MissingBlob)) => report
 				.problems
@@ -383,10 +388,13 @@ fn check_space(
 }
 
 /// What a copy of `content` that did not open to its content is: damaged, where a copy's
-/// bytes differ from its sealed hash, which it then moves aside; held under a wrong key,
-/// where every copy's bytes are intact; or else unreadable, as when a copy could not be read
-/// again or moved.
-fn damaged_or_wrong_key(stored: &StoredLog, content: &Hash) -> Problem {
+/// bytes differ from its sealed hash, which it then moves aside; held under a wrong key, which
+/// it then drops, where every copy's bytes are intact; or else unreadable, as when a copy could
+/// not be read again or moved, or read well the second time.
+fn damaged_or_wrong_key(
+	(stored, keys, directory): (&mut StoredLog, &SpaceKeys, &Path),
+	content: &Hash,
+) -> Problem {
 	let sealed: Vec<Hash> = stored
 		.log()
 		.blob_keys(content)
@@ -394,17 +402,21 @@ fn damaged_or_wrong_key(stored: &StoredLog, content: &Hash) -> Problem {
 		.map(|(sealed, _)| *sealed)
 		.filter(|sealed| stored.holds_sealed(sealed))
 		.collect();
-	let mut moved = false;
+	let (mut moved, mut wrong) = (false, false);
 	let mut failed = None;
 	for each in sealed {
-		match stored.check_sealed_blob(&each, &|| false) {
-			Ok(SealedCheck::Damaged) => match stored.set_aside_blob(&each) {
+		match stored.check_opened_blob(&each, keys, &|| false) {
+			Ok(OpenedCheck::Damaged) => match stored.set_aside_blob(&each) {
 				Ok(true) => moved = true,
 				Ok(false) => {}
 				Err(error) => {
 					failed = Some(format!("damaged, but it could not be moved aside: {error}"));
 				}
 			},
+			Ok(OpenedCheck::WrongKey(dropped)) => {
+				wrong = true;
+				remember_wrong(directory, &dropped);
+			}
 			Ok(_) => {}
 			Err(error) => failed = Some(error.to_string()),
 		}
@@ -412,7 +424,11 @@ fn damaged_or_wrong_key(stored: &StoredLog, content: &Hash) -> Problem {
 	match (moved, failed) {
 		(true, _) => Problem::DamagedBlob(*content),
 		(false, Some(failed)) => Problem::UnreadableBlob(*content, failed),
-		(false, None) => Problem::WrongBlobKey(*content),
+		(false, None) if wrong => Problem::WrongBlobKey(*content),
+		(false, None) => Problem::UnreadableBlob(
+			*content,
+			"it read wrong once, and not when read again".to_owned(),
+		),
 	}
 }
 
@@ -471,7 +487,7 @@ fn kept_in_place(
 ) -> Result<Option<(Hash, Vec<String>)>, NodeError> {
 	let state = open.stored.log().state();
 	let file = state.canonical(file)?;
-	if !checked.insert(file) || state.is_deleted(file)? {
+	if !checked.insert(file) || open.stored.is_gone(file)? {
 		return Ok(None);
 	}
 	let content =

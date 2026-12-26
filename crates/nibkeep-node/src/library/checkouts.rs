@@ -382,7 +382,8 @@ impl Library {
 		space: SpaceId,
 		file: EntityId,
 	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let file = state.canonical(file)?;
 		let name = state
 			.current(file, &fields::NAME)?
@@ -390,10 +391,11 @@ impl Library {
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| statement.value.as_name_text().map(str::to_owned));
 		let described = || name.clone().unwrap_or_else(|| file.to_string());
-		if !state.is_deleted(file)? && state.types(file)?.contains(&SECRET_FILE) {
+		let gone = stored.is_gone(file)?;
+		if !gone && state.types(file)?.contains(&SECRET_FILE) {
 			return Err(NodeError::SecretFile(described()));
 		}
-		if state.is_deleted(file)? || !state.types(file)?.contains(&FILE) {
+		if gone || !state.types(file)?.contains(&FILE) {
 			return Err(NodeError::NoContent(described()));
 		}
 		let content = self
@@ -564,7 +566,7 @@ impl Library {
 			CopyState::Gone => {}
 			CopyState::Unchanged => {
 				if let Some(content) = record.content
-					&& !self.held_elsewhere(space, &content, &record)?
+					&& !self.held_elsewhere(space, (&content, &record), wall_millis)?
 				{
 					let copy = File::open(&path).map_err(NodeError::file(&path))?;
 					let sealed = self.import_blob(space, copy, wall_millis, rng)?;
@@ -889,15 +891,15 @@ impl Library {
 		})
 	}
 
-	/// Whether a copy on this device other than the checkout's holds `content`: the store,
-	/// or an original whose hash still matches.
+	/// Whether a copy on this device other than the checkout's holds `content`: the store, as
+	/// opening its copy shows, or an original whose hash still matches.
 	fn held_elsewhere(
-		&self,
+		&mut self,
 		space: SpaceId,
-		content: &Hash,
-		record: &Record,
+		(content, record): (&Hash, &Record),
+		wall_millis: u64,
 	) -> Result<bool, NodeError> {
-		if self.space(space)?.holds_ordinary(content)? {
+		if self.holds_opened(space, (content, false), wall_millis)? {
 			return Ok(true);
 		}
 		for original in self.originals_here(space, content)? {

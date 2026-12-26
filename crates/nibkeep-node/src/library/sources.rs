@@ -141,7 +141,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(FOLDER.to_string()))?
 		{
 			let entity = state.canonical(entity)?;
-			if state.is_deleted(entity)?
+			if open.stored.is_gone(entity)?
 				|| first_name(state, entity)?.is_none_or(|known| known != name)
 			{
 				continue;

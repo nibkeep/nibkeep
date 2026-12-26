@@ -1090,7 +1090,7 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 		Ok(vec![None; challenges.len()])
 	}
 
-	fn finish_space(&mut self, log: SpaceId) -> Result<(), SyncError> {
+	fn finish_space(&mut self, log: SpaceId, _: bool) -> Result<(), SyncError> {
 		self.mailboxes
 			.finish_log(self.caller, log)
 			.map_err(SyncError::holder)

@@ -87,6 +87,7 @@ space ea06efa2-9411-4717-9331-af8b702456d6 Personal: 12 entities, 34 changes
     std.edit-of Reference, one, labels en "Edit of"
     std.executable Boolean, one, labels en "Executable"
     std.media-type Text, one, labels en "Media type"
+    std.pack Blob, many, labels en "Packed versions"
     std.parent-folder Reference, last writer wins, labels en "Folder"
     std.size Integer, one, labels en "Size"
   type std.film 1, labels en "Film"
@@ -310,7 +311,7 @@ space ea06efa2-9411-4717-9331-af8b702456d6 Personal: 12 entities, 34 changes
     std.notes Text, one, labels en "Notes"
     std.password Text, one, secret, labels en "Password"
     std.secret-notes Text, one, secret, labels en "Secret notes"
-  defined by 34 types and 273 fields
+  defined by 34 types and 274 fields
   entity 6e795eba-3037-41e9-a8e8-2abd96b31b9d "A Wizard of Earthsea": local.book
     local.price decimal 12.50 (9012d263-157b-45eb-a865-eb8374963d03)
     local.shelf "hall" [2026-10-12T09:23:00Z] (5f74b071-14db-4130-8342-b7cc0993f184)

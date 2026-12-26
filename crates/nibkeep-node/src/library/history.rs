@@ -5,6 +5,7 @@
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use std::collections::BTreeMap;
 
+use nibkeep_files::Gone;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, MigrationName, Qualifiers, Value, fields};
 use nibkeep_time::{Day, Edtf, Timestamp};
@@ -288,12 +289,16 @@ impl Library {
 		open.stored.reading(|stored| {
 			let log = stored.log();
 			let state = log.state_as_of(millis);
+			let changes = stored.changes::<NodeError>();
+			let gone = Gone::from(&state, space, &changes);
 			entity_view(
 				&state,
 				(&open.types, &self.languages),
 				entity,
 				day,
-				&mut |edit, removal| super::entities::knows(log, edit, removal),
+				(&|entity| gone.holds(entity), &mut |edit, removal| {
+					super::entities::knows(log, edit, removal)
+				}),
 			)
 		})
 	}
@@ -315,8 +320,10 @@ impl Library {
 		let open = self.space(space)?;
 		open.stored.reading(|stored| {
 			let state = stored.log().state_as_of(millis);
+			let changes = stored.changes::<NodeError>();
+			let gone = Gone::from(&state, space, &changes);
 			links_to(
-				&state,
+				(&state, &|entity| gone.holds(entity)),
 				&open.types,
 				&self.languages,
 				(entity, Some(day)),

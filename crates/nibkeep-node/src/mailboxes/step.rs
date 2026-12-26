@@ -15,6 +15,7 @@ use nibkeep_sync::mailbox::{
 	LeavingOwner, LogState, MailboxSession, MailboxState, MailboxSynced, Order,
 };
 
+use super::releases::PurgeWaits;
 use super::{MailboxUpkeep, Read, disagrees};
 use crate::library::mailboxes::UsedMailbox;
 use crate::role::Records;
@@ -23,15 +24,16 @@ use crate::{Library, NodeError};
 /// Brings a mailbox in step before the sync, with the state that the replica read, which this
 /// changes as it changes the mailbox: takes off the keys that the replica knows to be revoked
 /// or ended, adds the logs that the mailbox lacks, orders each purge that counts and that it
-/// has not ordered yet, as `records` say, cancels the orders that it does not agree with, and
-/// takes a revoked code off the recovery file.
+/// has not ordered yet, as `records` say, but those that it returns, which wait for packs;
+/// cancels the orders that it does not agree with, but releases, which it judges after the
+/// sync; and takes a revoked code off the recovery file.
 pub(super) fn before<T: Transport>(
 	library: &Library,
 	session: &mut MailboxSession<'_, T>,
 	(used, state, logs): (&UsedMailbox, &mut MailboxState, &BTreeSet<SpaceId>),
 	(records, at): (Option<&Records>, u64),
 	upkeep: &mut MailboxUpkeep,
-) -> Result<(), NodeError> {
+) -> Result<Vec<PurgeWaits>, NodeError> {
 	take_off(library, session, (state, logs), upkeep)?;
 	let owners = library.owner_devices()?;
 	for &log in logs {
@@ -55,7 +57,7 @@ pub(super) fn before<T: Transport>(
 		});
 		upkeep.logs.push(log);
 	}
-	orders(library, session, (used, state, logs), (records, at), upkeep)?;
+	let waiting = orders(library, session, (used, state, logs), (records, at), upkeep)?;
 	let keys = library.mailbox_recovery_keys()?;
 	if let Some(recovery) = &mut state.recovery
 		&& recovery
@@ -73,7 +75,7 @@ pub(super) fn before<T: Transport>(
 		session.set_recovery(copy)?;
 		upkeep.recovery = true;
 	}
-	Ok(())
+	Ok(waiting)
 }
 
 /// Takes the keys off the owner devices and the access lists that the replica knows to be
@@ -121,15 +123,17 @@ fn names_ended(held: &LogState, ended: &BTreeSet<KeyId>) -> bool {
 }
 
 /// Orders the purges that count and that the replica has not ordered yet, where the mailbox
-/// holds anything, and cancels the orders that it does not agree with.
+/// holds anything, and cancels the orders that it does not agree with. Returns the purges whose
+/// orders wait for packs.
 fn orders<T: Transport>(
 	library: &Library,
 	session: &mut MailboxSession<'_, T>,
 	(used, state, logs): (&UsedMailbox, &MailboxState, &BTreeSet<SpaceId>),
 	(records, at): (Option<&Records>, u64),
 	upkeep: &mut MailboxUpkeep,
-) -> Result<(), NodeError> {
+) -> Result<Vec<PurgeWaits>, NodeError> {
 	let mut read = Read::default();
+	let mut waiting = Vec::new();
 	if state.used > 0 {
 		let ordered = match records {
 			Some(records) => records.ordered(used.mailbox)?,
@@ -145,6 +149,11 @@ fn orders<T: Transport>(
 				let number = if let Some(open) = open {
 					Some(open.number)
 				} else {
+					let packs = library.order_waits_for(log, change, at)?;
+					if !packs.is_empty() {
+						waiting.push(PurgeWaits { log, change, packs });
+						continue;
+					}
 					// None while the mailbox does not hold the purge, as before the sync that
 					// brings it: it is ordered at the next.
 					let number = session.order(order.clone())?;
@@ -164,14 +173,14 @@ fn orders<T: Transport>(
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, used, &open.order, &mut read)?,
+			_ => disagrees(library, &open.order, &mut read)?,
 		};
 		if cancels {
 			session.cancel(open.number)?;
 			upkeep.cancelled.push(open.number);
 		}
 	}
-	Ok(())
+	Ok(waiting)
 }
 
 /// What a sync leaves to do to bring a mailbox in step, as a state of it and what the replica

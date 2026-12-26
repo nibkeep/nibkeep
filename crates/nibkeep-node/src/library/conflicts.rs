@@ -141,7 +141,7 @@ impl Library {
 						continue;
 					}
 					// Any other deleted entity is hidden, its conflicts with it.
-					if state.is_deleted(entity)? {
+					if open.stored.is_gone(entity)? {
 						continue;
 					}
 					let definition = open.types.field(&field);

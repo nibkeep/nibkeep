@@ -1202,6 +1202,74 @@ fn a_released_kept_file_becomes_temporary_once_the_wait_time_ends() {
 }
 
 #[test]
+fn released_recipes_go_once_the_wait_time_ends_and_leave_their_changes_complete() {
+	let mut world = World::new("mailbox release recipes", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let root = world.root.clone();
+	assert!(world.send(&owner, root.clone()));
+	let versions: Vec<Parcel> = (0..3)
+		.map(|_| world.version(&owner, &[root.id()], 500))
+		.collect();
+	let [released, cancelled, never_held] = versions.as_slice() else {
+		unreachable!("three versions");
+	};
+	assert!(world.send(&owner, released.clone()));
+	assert!(world.send(&owner, cancelled.clone()));
+	let without = Parcel {
+		recipe: None,
+		..never_held.clone()
+	};
+	assert!(world.send(&owner, without));
+	let order_of = |of: &[&Parcel]| Order::ReleaseRecipes {
+		log: world.space,
+		changes: of.iter().map(|version| version.id()).collect(),
+	};
+	let (one, two) = (
+		order_of(&[released, never_held]),
+		order_of(&[released, cancelled]),
+	);
+	assert_eq!(world.order(&order_of(&[never_held, &root])), None);
+	let number = world.order(&one).expect("an order");
+	assert_eq!(world.order(&one), Some(number), "the same order");
+	let taken_back = world.order(&two).expect("another order");
+	let used = world.state(&owner).used;
+	let recipe = |world: &mut World, version: &Parcel| {
+		let held = world.parcel(&owner, version.id(), true);
+		held.expect("holds it").recipe
+	};
+	// It hides nothing until the wait time ends.
+	for version in [released, cancelled] {
+		assert_eq!(world.listed(version.id()), Some((2, true)));
+		assert_eq!(recipe(&mut world, version), version.recipe);
+	}
+	let caller = world.caller(&owner);
+	(world.store.cancel(&caller, taken_back).expect("cancels")).expect("takes");
+	world.clock.set(start() + 30 * DAY);
+	assert_eq!(world.tick().orders, 1);
+	world.assert_counted();
+	assert!(world.state(&owner).used < used - 500);
+	world.reopen();
+	// The change stays, complete, and no replica brings its recipe back.
+	for _ in 0..2 {
+		assert_eq!(world.listed(released.id()), Some((2, true)));
+		assert_eq!(recipe(&mut world, released), None);
+		assert!(!world.send(&owner, released.clone()));
+		assert!(!world.send_without(&owner, released));
+	}
+	assert_eq!(recipe(&mut world, cancelled), cancelled.recipe);
+	// One that the mailbox did not hold is not released: it still comes.
+	assert_eq!(world.listed(never_held.id()), Some((2, false)));
+	assert!(world.send(&owner, never_held.clone()));
+	assert_eq!(recipe(&mut world, never_held), never_held.recipe);
+	assert_eq!(
+		world.order(&one),
+		Some(taken_back + 1),
+		"it holds one of them"
+	);
+	world.assert_counted();
+}
+
+#[test]
 fn a_removed_log_and_a_closed_mailbox_hold_nothing_and_the_token_opens_it_no_more() {
 	let mut world = World::new("mailbox close", Settings::default(), GIB);
 	let owner = world.owner.clone();

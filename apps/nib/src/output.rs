@@ -2226,7 +2226,9 @@ fn problem(problem: &Problem) -> String {
 			"the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact"
 		),
 		Problem::WrongBlobKey(content) => {
-			format!("the copy of blob {content} is intact, but its key does not open it")
+			format!(
+				"the copy of blob {content} is intact, but its key does not open it: the key is dropped, and the next sync brings the right one, or another copy, from a device that has it"
+			)
 		}
 		Problem::UnreadableBlob(content, error) => {
 			format!("the copy of blob {content} cannot be read: {error}")
@@ -5230,7 +5232,8 @@ pub(crate) fn languages(
 }
 
 /// Prints a list of entities: a short ID, the name and the types of each, and of those
-/// that a search found through a link, the entity it went through, which the list holds.
+/// that a search found through a link, the entity it went through, which the list holds. A
+/// folder in a list of folders goes by its path, with where this device keeps it.
 pub(crate) fn entities(
 	listed: &[Listed],
 	json: bool,
@@ -5249,7 +5252,10 @@ pub(crate) fn entities(
 	};
 	let names: Vec<_> = listed
 		.iter()
-		.map(|entity| in_row(entity.name.as_deref().unwrap_or("(no name)")))
+		.map(|entity| {
+			let path = (entity.whereabouts.as_ref()).and_then(|at| at.path.as_deref());
+			in_row(path.or(entity.name.as_deref()).unwrap_or("(no name)"))
+		})
 		.collect();
 	let width = names.iter().map(|name| name.len()).max().unwrap_or(0);
 	for (entity, name) in listed.iter().zip(&names) {
@@ -5257,9 +5263,12 @@ pub(crate) fn entities(
 		let via = entity
 			.via
 			.map_or_default(|via| format!("  (via {})", name_of(via)));
+		let here = (entity.whereabouts.as_ref())
+			.and_then(|at| at.root.as_ref())
+			.map_or_default(|root| format!("  (here in {})", root.display()));
 		writeln!(
 			output,
-			"{}  {name:<width$}  {}{via}",
+			"{}  {name:<width$}  {}{via}{here}",
 			short(entity.id),
 			types.join(", ")
 		)?;
@@ -5326,14 +5335,25 @@ fn not_looked_in(missed: &[String], output: &mut dyn Write) -> Result<(), CliErr
 }
 
 /// An entity listed, in JSON: its ID, name, types, and the entity it was found through.
+/// In a list of folders, also where each is: its path in the space, its own folder on this
+/// device, and that of the nearest folder it is in, or of the whole space.
 fn listed_json(entity: &Listed) -> serde_json::Value {
 	let types: Vec<String> = entity.types.iter().map(ToString::to_string).collect();
-	json!({
+	let mut value = json!({
 		"id": entity.id.to_string(),
 		"name": entity.name,
 		"types": types,
 		"via": entity.via.map(|via| via.to_string()),
-	})
+	});
+	if let Some(at) = &entity.whereabouts {
+		let shown = |path: &Option<std::path::PathBuf>| {
+			path.as_ref().map(|path| path.display().to_string())
+		};
+		value["path"] = json!(at.path);
+		value["root"] = json!(shown(&at.root));
+		value["within"] = json!(shown(&at.within));
+	}
+	value
 }
 
 /// Prints what `nib find` found in each space: the first entities, as [`entities_in_spaces`]
@@ -7638,6 +7658,15 @@ pub(crate) fn held(
 			progress(&format!("Small blobs: {text}."), json, output)
 		}
 		nibkeep_node::Held::Removed(pass) => removal_pass(pass, json, output),
+		nibkeep_node::Held::Packed(tended) => match tended {
+			Ok(tended) => packs_tended(tended, json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(
+				&format!("Packing old versions failed: {error}."),
+				json,
+				output,
+			),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7677,6 +7706,67 @@ fn ports_refused(
 	)
 }
 
+/// Prints what a run of the work on packs did, if it made one or failed at something.
+pub(crate) fn packs_tended(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	for failed in &tended.failed {
+		let line = format!("Packing old versions failed: {failed}.");
+		progress(&line, json, output)?;
+	}
+	if tended.made.is_empty() {
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+/// Prints what `nib space pack` did.
+pub(crate) fn space_packed(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if tended.made.is_empty() && !json {
+		writeln!(output, "Nothing to pack: no pack would save enough.")?;
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+fn packs_made(
+	packs: &[nibkeep_node::PackMade],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let made = |pack: &nibkeep_node::PackMade| {
+			json!({
+				"space": pack.space.to_string(),
+				"file": pack.file.to_string(),
+				"name": pack.name,
+				"versions": pack.versions,
+				"replaces_bytes": pack.replaces,
+				"bytes": pack.sealed,
+			})
+		};
+		let made: Vec<_> = packs.iter().map(made).collect();
+		return print_json(&json!({ "packs": made }), output);
+	}
+	for pack in packs {
+		writeln!(
+			output,
+			"Packed {} of {}: {} instead of {}.",
+			count(pack.versions, "old version", "old versions"),
+			(pack.name.clone()).unwrap_or_else(|| pack.file.to_string()),
+			amount_text(pack.sealed),
+			amount_text(pack.replaces),
+		)?;
+	}
+	Ok(())
+}
+
 /// Prints a pass of removals, when it removed something or failed: the copies of files that
 /// this device no longer keeps, removed once other devices proved theirs.
 fn removal_pass(
@@ -7711,7 +7801,7 @@ fn removal_pass(
 			output,
 		)?;
 	}
-	if removed.copies == 0 && pass.thumbnails == 0 && removed.moves == 0 {
+	if removed.copies == 0 && removed.packed == 0 && pass.thumbnails == 0 && removed.moves == 0 {
 		return Ok(());
 	}
 	if json {
@@ -7719,6 +7809,8 @@ fn removal_pass(
 			&json!({
 				"removed": removed.copies,
 				"removed_bytes": removed.bytes,
+				"packed": removed.packed,
+				"packed_bytes": removed.packed_bytes,
 				"waiting": removed.waiting,
 				"thumbnails_purged": pass.thumbnails,
 				"moves_purged": removed.moves,
@@ -7733,6 +7825,14 @@ fn removal_pass(
 			"Removed {} ({}) of files that this device no longer keeps: other devices proved they hold them.",
 			count(removed.copies, "copy", "copies"),
 			amount_text(removed.bytes)
+		)?;
+	}
+	if removed.packed > 0 {
+		writeln!(
+			output,
+			"Removed {} ({}) of old versions that packs hold now.",
+			count(removed.packed, "copy", "copies"),
+			amount_text(removed.packed_bytes)
 		)?;
 	}
 	if pass.thumbnails > 0 {
@@ -9013,6 +9113,10 @@ fn order_text(order: &nibkeep_node::mailbox::Order) -> String {
 			"release {} kept in {log}",
 			count(blobs.len(), "file", "files")
 		),
+		Order::ReleaseRecipes { log, changes } => format!(
+			"release the {} in {log}, which a pack replaced",
+			count(changes.len(), "recipe", "recipes")
+		),
 		Order::RemoveLog { log } => format!("destroy what it holds of {log}"),
 		Order::Close => "close, destroying all it holds".to_owned(),
 	}
@@ -9033,6 +9137,11 @@ fn order_json(order: &nibkeep_node::mailbox::Order) -> serde_json::Value {
 			"kind": "release",
 			"log": log.to_string(),
 			"files": blobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		}),
+		Order::ReleaseRecipes { log, changes } => json!({
+			"kind": "release_recipes",
+			"log": log.to_string(),
+			"changes": changes.iter().map(ToString::to_string).collect::<Vec<_>>(),
 		}),
 		Order::RemoveLog { log } => json!({"kind": "remove_log", "log": log.to_string()}),
 		Order::Close => json!({"kind": "close"}),
@@ -9368,6 +9477,7 @@ mod tests {
 			name: Some(name.to_owned()),
 			types: Vec::new(),
 			via: None,
+			whereabouts: None,
 		});
 		let rows = candidates(&listed, 3);
 		let rows: Vec<&str> = rows.lines().map(str::trim_end).collect();

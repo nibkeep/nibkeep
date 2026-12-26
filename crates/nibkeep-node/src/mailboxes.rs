@@ -31,8 +31,10 @@ use crate::role::Records;
 use crate::{Library, NodeError, Relay};
 
 pub(crate) mod recovering;
+mod releases;
 mod step;
 
+use releases::{Offered, Releases, disagreed};
 use step::After;
 
 /// What a sync with a mailbox did besides the sync: as an owner device, how it kept the
@@ -500,7 +502,7 @@ fn sync_mailbox(
 	let known = library.checkout_contents().unwrap_or_default();
 	let result = sync_connected(library, &mut connection, &used, with, records, now);
 	network.end_mailbox(connection);
-	let (synced, state) = result?;
+	let (synced, state, offered) = result?;
 	with.recovery = recovery_keys(&state);
 	library.settle_keys(now(), rng)?;
 	// What a restore that came brought back, and a wait that the marks changed.
@@ -510,31 +512,40 @@ fn sync_mailbox(
 			.settle_checkouts(&known, now(), rng)
 			.unwrap_or_default(),
 	);
-	// Of a mailbox of the person's own: and of none that a sync just now brought word that
-	// this device was revoked.
-	if used.own && library.check_not_revoked(library.personal_space()).is_ok() {
+	// Not once a sync just now brought word that this device was revoked.
+	if library.check_not_revoked(library.personal_space()).is_ok() {
 		// What fails here, the next sync does.
-		with.upkeep.failed = settle_mailbox(library, network, with, (&state, &synced), now)
+		let left = (&state, &synced, &offered);
+		with.upkeep.failed = settle_mailbox(library, network, with, left, records, now)
 			.err()
 			.map(|error| error.to_string());
 	}
 	Ok(synced)
 }
 
-/// What a sync with a mailbox of the person's own leaves to do, once it is done: as an owner
-/// device, brings the mailbox in step with what the sync brought, and finds who used a
-/// recovery code; as one that a younger owner device took off, takes the place back.
+/// What a sync with a mailbox leaves to do, once it is done: as an owner device, brings the
+/// mailbox in step with what the sync brought, cancels the releases that it does not agree with
+/// and orders its own, and finds who used a recovery code; as another replica, objects to such
+/// releases; as one that a younger owner device took off, takes the place back.
 fn settle_mailbox(
 	library: &mut Library,
 	network: &impl MailboxConnector,
 	with: &mut MailboxSyncedWith,
-	(state, synced): (&MailboxState, &MailboxSynced),
+	(state, synced, offered): (&MailboxState, &MailboxSynced, &Offered),
+	records: Option<&Records>,
 	now: &dyn Fn() -> u64,
 ) -> Result<(), NodeError> {
 	let used = with.mailbox.clone();
+	let logs: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
+	let judging = (&used, state, &logs);
+	let against = disagreed(library, judging, offered.lacks_some, (records, now()))?;
 	if with.upkeep.owner {
 		let mut left = None;
-		if !After::of(library, &used, state, synced)?.is_empty() {
+		let releases = match records {
+			Some(records) => Releases::of(library, judging, (against, offered), (records, now()))?,
+			None => Releases::against(against),
+		};
+		if !After::of(library, &used, state, synced)?.is_empty() || !releases.is_empty(state) {
 			let upkeep = &mut with.upkeep;
 			with_session(library, network, &used, now, |library, mut session| {
 				if session.welcome().owner {
@@ -545,6 +556,7 @@ fn settle_mailbox(
 						(&mut session, &mut state),
 						upkeep,
 					)?;
+					releases.run((&mut session, &state), (&used, records), now(), upkeep)?;
 					left = Some(state);
 				}
 				Ok(session.end()?)
@@ -555,7 +567,26 @@ fn settle_mailbox(
 		if let Some(left) = &left {
 			with.recovery = recovery_keys(left);
 		}
-	} else if let Some(off) = &mut with.notices.taken_off
+		return Ok(());
+	}
+	let own = library.own_key_id();
+	let against: Vec<u64> = (state.orders.iter())
+		.filter(|open| against.iter().any(|(number, _)| *number == open.number))
+		.filter(|open| open.due.is_some() && !open.objections.contains(&own))
+		.map(|open| open.number)
+		.collect();
+	if !against.is_empty() {
+		let objected = &mut with.upkeep.objected;
+		with_session(library, network, &used, now, |_, mut session| {
+			for number in against {
+				session.object(number)?;
+				objected.push(number);
+			}
+			Ok(session.end()?)
+		})?;
+	}
+	if used.own
+		&& let Some(off) = &mut with.notices.taken_off
 		&& off.older
 	{
 		let owners = library.owner_devices()?;
@@ -602,7 +633,8 @@ fn codes_used(library: &Library, state: &MailboxState) -> Result<Vec<CodeUsed>, 
 }
 
 /// Says hello on `connection`, reads the state, brings the mailbox in step or objects, and
-/// syncs; returns what the sync did, and the state as this left it before the sync.
+/// syncs; returns what the sync did, the state as this left it before the sync, and what the
+/// mailbox holds of the packs that it offered.
 fn sync_connected<T: Transport>(
 	library: &mut Library,
 	connection: &mut T,
@@ -610,7 +642,7 @@ fn sync_connected<T: Transport>(
 	with: &mut MailboxSyncedWith,
 	records: Option<&Records>,
 	now: &dyn Fn() -> u64,
-) -> Result<(MailboxSynced, MailboxState), NodeError> {
+) -> Result<(MailboxSynced, MailboxState, Offered), NodeError> {
 	let mut session = hello(library, connection, used.mailbox, now)?;
 	let owner = session.welcome().owner;
 	let mut state = session.state()?;
@@ -644,8 +676,9 @@ fn sync_connected<T: Transport>(
 			.iter()
 			.filter(|log| held.contains(log)),
 	);
+	let mut offered = Offered::default();
 	if with.upkeep.owner {
-		step::before(
+		offered.purges = step::before(
 			library,
 			&mut session,
 			(used, &mut state, &logs),
@@ -675,17 +708,30 @@ fn sync_connected<T: Transport>(
 			mailbox: used.mailbox,
 			logs: nothing.collect(),
 		};
-		return Ok((synced, state));
+		return Ok((synced, state, offered));
 	}
-	let kept: BTreeMap<SpaceId, u64> = logs.iter().map(|log| (*log, used.kept_of(*log))).collect();
-	let mut keeps =
-		|log: SpaceId, _: &Hash, size: u64| kept.get(&log).is_some_and(|most| size <= *most);
+	let mut kept: BTreeMap<SpaceId, (u64, BTreeSet<Hash>)> = BTreeMap::new();
+	for &log in logs.iter().filter(|log| library.holds_space(**log)) {
+		let most = used.kept_of(log);
+		kept.insert(log, (most, library.packs_of_short_versions(log, most)?));
+	}
+	if with.upkeep.owner
+		&& let Some(records) = records
+	{
+		offered.packs(library, (used, &kept), records)?;
+	}
+	let mut keeps = |log: SpaceId, sealed: &Hash, size: u64| {
+		(kept.get(&log)).is_some_and(|(most, short)| size <= *most || short.contains(sealed))
+	};
 	let mut syncing = Syncing::new(library, now);
+	syncing.offer_packs(offered.sealed());
 	let synced = session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps);
 	with.refused += syncing.refused();
+	offered.lacks_some = syncing.refused() > 0;
+	offered.there = syncing.packs_there();
 	// Saves what a sync that failed received.
 	drop(syncing);
-	Ok((synced?, state))
+	Ok((synced?, state, offered))
 }
 
 /// The owner device that took this replica off a mailbox of its person's, if `state` says
@@ -733,7 +779,7 @@ fn object<T: Transport>(
 			Order::RemoveLog { log } => taken_off && used.logs.contains(log),
 			_ => {
 				order.log().is_some_and(|log| logs.contains(&log))
-					&& disagrees(library, used, order, &mut read)?
+					&& disagrees(library, order, &mut read)?
 			}
 		};
 		if objects {
@@ -767,28 +813,19 @@ impl Read {
 
 /// Whether the replica disagrees with an order: of a purge that it holds and that keeps
 /// nothing purged, as one set aside or rejected, or one that a counting change restored, so
-/// that the mailbox would destroy for good what counts again; of bad items; or of a release
-/// of files that it keeps in the mailbox for good, as `used` says. A relay takes a purge
-/// whatever it names, so the order of one that names what the purge does not build on comes
-/// to the replica, which rejected it. NibKeep orders neither bad items nor releases, and an
-/// order of bad items that names a change that no replica holds yet hides it, and what builds
-/// on it, until it is destroyed, and is refused for good then, though a replica may get it
-/// otherwise.
-fn disagrees(
-	library: &Library,
-	used: &UsedMailbox,
-	order: &Order,
-	read: &mut Read,
-) -> Result<bool, NodeError> {
+/// that the mailbox would destroy for good what counts again; or of bad items. A relay takes a
+/// purge whatever it names, so the order of one that names what the purge does not build on
+/// comes to the replica, which rejected it. NibKeep orders no bad items, and an order of bad
+/// items that names a change that no replica holds yet hides it, and what builds on it, until
+/// it is destroyed, and is refused for good then, though a replica may get it otherwise. An
+/// order of a release is judged after the sync ([`releases::disagreed`]).
+fn disagrees(library: &Library, order: &Order, read: &mut Read) -> Result<bool, NodeError> {
 	match order {
 		Order::Purge { log, change } if library.holds_space(*log) => {
 			Ok(library.held_change(*log, *change)?.is_some()
 				&& !read.purges(library, *log)?.contains(change))
 		}
 		Order::BadItems { log, .. } => Ok(library.holds_space(*log)),
-		Order::Release { log, blobs } if library.holds_space(*log) => {
-			library.keeps_in_mailbox(*log, blobs, used.kept_of(*log))
-		}
 		_ => Ok(false),
 	}
 }

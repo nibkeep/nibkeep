@@ -101,6 +101,9 @@ pub(crate) trait Postings {
 	/// The indexed statements that show under an entity.
 	fn of_shown(&self, entity: EntityId) -> Result<Vec<(StatementId, Indexed)>, Self::Error>;
 
+	/// Whether the statements that show under an entity are marked as deleted, if any does.
+	fn marked(&self, entity: EntityId) -> Result<Option<bool>, Self::Error>;
+
 	/// Marks the statements that show under an entity as deleted, or not.
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), Self::Error>;
 
@@ -121,24 +124,29 @@ pub(crate) trait Postings {
 	fn noted_conflicts(&self) -> Result<Vec<(EntityId, FieldName)>, Self::Error>;
 }
 
-/// The entities that statements show under, and whether they are deleted, as the state
-/// says, kept for a call that indexes many statements of one entity.
+/// The entities that statements show under, and whether they are deleted, as what is
+/// indexed of them already says, which knows what went with a folder, or else the state;
+/// kept for a call that indexes many statements of one entity.
 #[derive(Default)]
 struct Shown(BTreeMap<EntityId, (EntityId, bool)>);
 
 impl Shown {
 	/// The entity that an entity's statements show under: its own, or the one it was merged
 	/// into; and whether that one is deleted.
-	fn of<S: Statements>(
+	fn of<S: Statements, P: Postings<Error = S::Error>>(
 		&mut self,
-		state: &SpaceState<S>,
+		(state, postings): (&SpaceState<S>, &P),
 		entity: EntityId,
 	) -> Result<(EntityId, bool), S::Error> {
 		if let Some(&known) = self.0.get(&entity) {
 			return Ok(known);
 		}
 		let canonical = state.canonical(entity)?;
-		let known = (canonical, state.is_deleted(canonical)?);
+		let deleted = match postings.marked(canonical)? {
+			Some(marked) => marked,
+			None => state.is_deleted(canonical)?,
+		};
+		let known = (canonical, deleted);
 		self.0.insert(entity, known);
 		Ok(known)
 	}
@@ -196,7 +204,7 @@ pub(crate) struct Indexed {
 	pub(crate) entity: EntityId,
 	/// The entity it shows under: its own, or the one that it was merged into.
 	pub(crate) shown: EntityId,
-	/// Whether that entity is deleted.
+	/// Whether that entity is gone: deleted, itself or with a folder it is in.
 	pub(crate) deleted: bool,
 	/// The words of its text, sorted, without duplicates.
 	pub(crate) words: Vec<String>,
@@ -254,7 +262,7 @@ where
 			continue;
 		}
 		add(log, postings, fields, &mut shown, &statement)?;
-		let under = shown.of(state, statement.entity)?.0;
+		let under = shown.of((state, postings), statement.entity)?.0;
 		let candidate = candidates
 			.entry((under, statement.field.clone()))
 			.or_default();
@@ -369,6 +377,18 @@ impl Touched {
 		self.field(fields, about.entity, &about.field, about.reference);
 	}
 
+	/// What was touched of what is where, or deleted.
+	fn about_folders(&self) -> nibkeep_files::Touched {
+		let merges = [&self.merged, &self.merged_into, &self.merged_under];
+		nibkeep_files::Touched {
+			entities: (self.values.iter())
+				.filter(|(_, field)| nibkeep_files::concerns(field))
+				.map(|(entity, _)| *entity)
+				.collect(),
+			merged: merges.into_iter().flatten().copied().collect(),
+		}
+	}
+
 	/// Notes a statement taken out of the indexes, as it was indexed.
 	fn indexed(&mut self, fields: Fields<'_>, indexed: &Indexed) {
 		self.field(fields, indexed.entity, &indexed.value.0, None);
@@ -384,12 +404,16 @@ impl Touched {
 /// is indexed again whenever the field changes. A merge of entities moves the statements of
 /// the entities merged to the entity they show under now, looks again at every field whose
 /// last writer wins of the entities merged together, and leaves the other statements alone.
+///
+/// An entity deleted or restored is marked as its own deletion says. Returns what the
+/// operations touched of what is where, or deleted, by which [`crate::gone::mark`] marks what
+/// goes with folders; `None` if the indexes had to be built anew.
 pub(crate) fn apply<'a, S, H, P>(
 	log: &Log<S, H>,
 	postings: &P,
 	fields: Fields<'_>,
 	operations: impl IntoIterator<Item = &'a Operation>,
-) -> Result<(), S::Error>
+) -> Result<Option<nibkeep_files::Touched>, S::Error>
 where
 	S: Statements,
 	H: History<Error = S::Error>,
@@ -459,11 +483,59 @@ where
 	if !touched.merged.is_empty()
 		&& !move_merged(log, postings, fields, &mut shown, &mut touched, &fresh)?
 	{
-		return build(log, postings, fields);
+		build(log, postings, fields)?;
+		return Ok(None);
 	}
-	// What is noted of the fields that changed is looked at again, and where merges moved
-	// statements, of every field of the entities they showed under before and show under
-	// now, under the latter alone.
+	let about_folders = touched.about_folders();
+	let values = values_to_note(state, postings, &mut touched)?;
+	// What shows under a deleted or restored entity is marked so.
+	for entity in touched.deletions {
+		let entity = state.canonical(entity)?;
+		postings.set_deleted(entity, state.is_deleted(entity)?)?;
+	}
+	// Known from before they were marked.
+	shown = Shown::default();
+	// The state holds every change applied at once, so a statement taken out here may be
+	// indexed as another entity's or field's, whose value written last is then looked at
+	// again too.
+	let mut pending: Vec<(EntityId, FieldName)> = touched.last_writer_wins.into_iter().collect();
+	let mut done = BTreeSet::new();
+	while let Some((entity, field)) = pending.pop() {
+		if !done.insert((state.canonical(entity)?, field.clone())) {
+			continue;
+		}
+		for statement in state.current(entity, &field)? {
+			if let Some(indexed) = postings.indexed(statement.id)? {
+				if indexed.entity != statement.entity || indexed.value.0 != statement.field {
+					build(log, postings, fields)?;
+					return Ok(None);
+				}
+				if fields.last_writer_wins.contains(&indexed.value.0) {
+					pending.push((indexed.entity, indexed.value.0.clone()));
+				}
+			}
+			postings.remove(statement.id)?;
+		}
+		if let Some(last) = state.last_written(entity, &field)? {
+			add(log, postings, fields, &mut shown, &last)?;
+		}
+	}
+	note_values(log, postings, fields, &mut shown, values)?;
+	Ok(Some(about_folders))
+}
+
+/// The fields, with their entities, whose notes are looked at again: those that changed, and
+/// where merges moved statements, every field of the entities they showed under before and
+/// show under now, under the latter alone. The notes under the former are taken out.
+fn values_to_note<S, P>(
+	state: &SpaceState<S>,
+	postings: &P,
+	touched: &mut Touched,
+) -> Result<BTreeSet<(EntityId, FieldName)>, S::Error>
+where
+	S: Statements,
+	P: Postings<Error = S::Error>,
+{
 	let mut values = std::mem::take(&mut touched.values);
 	for &entity in touched
 		.merged
@@ -479,36 +551,7 @@ where
 			values.insert((entity, field));
 		}
 	}
-	// What shows under a deleted or restored entity is marked so.
-	for entity in touched.deletions {
-		let entity = state.canonical(entity)?;
-		postings.set_deleted(entity, state.is_deleted(entity)?)?;
-	}
-	// The state holds every change applied at once, so a statement taken out here may be
-	// indexed as another entity's or field's, whose value written last is then looked at
-	// again too.
-	let mut pending: Vec<(EntityId, FieldName)> = touched.last_writer_wins.into_iter().collect();
-	let mut done = BTreeSet::new();
-	while let Some((entity, field)) = pending.pop() {
-		if !done.insert((state.canonical(entity)?, field.clone())) {
-			continue;
-		}
-		for statement in state.current(entity, &field)? {
-			if let Some(indexed) = postings.indexed(statement.id)? {
-				if indexed.entity != statement.entity || indexed.value.0 != statement.field {
-					return build(log, postings, fields);
-				}
-				if fields.last_writer_wins.contains(&indexed.value.0) {
-					pending.push((indexed.entity, indexed.value.0.clone()));
-				}
-			}
-			postings.remove(statement.id)?;
-		}
-		if let Some(last) = state.last_written(entity, &field)? {
-			add(log, postings, fields, &mut shown, &last)?;
-		}
-	}
-	note_values(log, postings, fields, &mut shown, values)
+	Ok(values)
 }
 
 /// Whether a field is of an entity's own record, which shows no conflict and never merges:
@@ -700,7 +743,7 @@ where
 	}
 	for &shown_under in &under {
 		for (_, indexed) in postings.of_shown(shown_under)? {
-			if shown.of(state, indexed.entity)?.0 != shown_under {
+			if shown.of((state, postings), indexed.entity)?.0 != shown_under {
 				candidates.insert(indexed.entity);
 			}
 		}
@@ -709,7 +752,7 @@ where
 	// have indexed some of an entity's statements where they show now, and not others.
 	let mut lww_fields = BTreeSet::new();
 	for candidate in candidates {
-		let (canonical, deleted) = shown.of(state, candidate)?;
+		let (canonical, deleted) = shown.of((state, postings), candidate)?;
 		for (field, ids) in state.storage().of_entity(candidate)? {
 			let last_wins = fields.last_writer_wins.contains(&field);
 			if last_wins {
@@ -894,7 +937,7 @@ where
 	words.sort_unstable();
 	words.dedup();
 	let name = fields::name_key(&statement.field, &statement.value);
-	let (shown_under, deleted) = shown.of(log.state(), statement.entity)?;
+	let (shown_under, deleted) = shown.of((log.state(), postings), statement.entity)?;
 	postings.insert(
 		statement.id,
 		&Indexed {
@@ -1168,6 +1211,15 @@ impl Postings for MemoryPostings {
 			.filter(|(_, noted)| noted.conflict)
 			.map(|(key, _)| key.clone())
 			.collect())
+	}
+
+	fn marked(&self, entity: EntityId) -> Result<Option<bool>, Self::Error> {
+		let maps = self.0.borrow();
+		let first = maps
+			.shown
+			.get(&entity)
+			.and_then(|shown| shown.iter().next());
+		Ok(first.map(|id| maps.indexed[id].deleted))
 	}
 
 	fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), Self::Error> {
@@ -1666,6 +1718,9 @@ mod tests {
 		}
 		fn of_shown(&self, entity: EntityId) -> Result<Vec<(StatementId, Indexed)>, Self::Error> {
 			self.postings.of_shown(entity)
+		}
+		fn marked(&self, entity: EntityId) -> Result<Option<bool>, Self::Error> {
+			self.postings.marked(entity)
 		}
 		fn set_deleted(&self, entity: EntityId, deleted: bool) -> Result<(), Self::Error> {
 			self.postings.set_deleted(entity, deleted)

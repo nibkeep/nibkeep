@@ -67,10 +67,11 @@ impl Library {
 		self.check_not_revoked(space)?;
 		let mut records = Vec::with_capacity(attached_to.len());
 		{
-			let state = self.space(space)?.stored.log().state();
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
 			for &record in attached_to {
 				let canonical = state.canonical(record)?;
-				if state.is_deleted(canonical)? || state.types(canonical)?.is_empty() {
+				if stored.is_gone(canonical)? || state.types(canonical)?.is_empty() {
 					return Err(NodeError::NoEntity(record.to_string()));
 				}
 				records.push(canonical);
@@ -228,7 +229,8 @@ impl Library {
 		if !self.secrets_unlocked(space) {
 			return Err(NodeError::SecretsLocked);
 		}
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let file = state.canonical(file)?;
 		let name = state
 			.current(file, &fields::NAME)?
@@ -239,7 +241,7 @@ impl Library {
 		if !state.types(file)?.contains(&SECRET_FILE) {
 			return Err(NodeError::NotSecretFile(described()));
 		}
-		if state.is_deleted(file)? {
+		if stored.is_gone(file)? {
 			return Err(NodeError::Deleted(described()));
 		}
 		let content = state

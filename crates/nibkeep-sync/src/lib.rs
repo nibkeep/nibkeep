@@ -489,6 +489,13 @@ pub mod fuzzing {
 					blobs: vec![sealed],
 				}),
 			),
+			request(
+				"release-recipes",
+				Request::Order(Order::ReleaseRecipes {
+					log,
+					changes: vec![change],
+				}),
+			),
 			request("remove-log", Request::Order(Order::RemoveLog { log })),
 			request("close", Request::Order(Order::Close)),
 			request("cancel", Request::Cancel(1)),

@@ -71,6 +71,21 @@ impl Remains {
 	}
 }
 
+/// Adds to the `statements` that go, and to their `contents`, the packs that hold what goes,
+/// also one made since the move.
+fn take_packs(
+	stored: &nibkeep_store::StoredLog,
+	statements: &mut BTreeSet<StatementId>,
+	contents: &mut BTreeSet<Hash>,
+) -> Result<(), NodeError> {
+	let going: Vec<StatementId> = statements.iter().copied().collect();
+	for (statement, pack) in super::purge::packs_going(stored, &going)? {
+		statements.insert(statement);
+		contents.extend(pack);
+	}
+	Ok(())
+}
+
 /// Leaves out of `contents`, ordinary and secret, what a statement that stays holds in a
 /// field of the same kind, of the entity left behind or another: one that none of
 /// `statements` is. A purge of content destroys only the keys of its kind, so a secret
@@ -235,13 +250,16 @@ impl Library {
 			// once the copies of that content in the new space are proven.
 			if let Some(remains) = self.remains(space, entity)?
 				&& !remains.is_empty()
-				&& self.moved_contents(now_in, &remains).is_empty()
+				&& self
+					.moved_contents((space, entity), now_in, &remains)?
+					.is_empty()
 			{
 				match self.purge_remains(space, &remains, wall_millis, rng) {
 					Ok(purged) => deleted.extend(purged),
-					// Another version, which stays, is read from what would go, and is not on this
-					// device to be sealed whole: a later sync may bring it.
-					Err(NodeError::NotHere(_)) => {}
+					// Those of one move wait, and hold up no other: for a device that can tell its
+					// content apart, or while another version, which stays, is read from what would
+					// go and is not on this device to be sealed whole, as a later sync may bring it.
+					Err(NodeError::BlobKeysDisagree(_) | NodeError::NotHere(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
@@ -280,7 +298,7 @@ impl Library {
 				if remains.is_empty() {
 					continue;
 				}
-				let contents = self.moved_contents(now_in, &remains);
+				let contents = self.moved_contents((space, entity), now_in, &remains)?;
 				if contents.is_empty() {
 					continue;
 				}
@@ -313,32 +331,50 @@ impl Library {
 		Ok(())
 	}
 
-	/// The contents that leftovers hold which moved into `now_in`, as a key of a sealed copy
-	/// there says, each with whether it is secret: those whose copies there are to be proven
-	/// before the leftovers go. What did not move, as the old versions that a move without
-	/// history leaves, goes as the mover chose.
-	fn moved_contents(&self, now_in: SpaceId, remains: &Remains) -> Vec<(Hash, bool)> {
+	/// The contents that the leftovers of an entity hold which moved into `now_in`, each with
+	/// whether it is secret: those whose copies there are to be proven before the leftovers
+	/// go. A key of a sealed copy there says so, or the new entity, which holds them now: its
+	/// keys may be gone, dropped as wrong or purged, and the leftovers be the last copy. What
+	/// did not move, as the old versions that a move without history leaves, goes as the mover
+	/// chose.
+	fn moved_contents(
+		&self,
+		(space, entity): (SpaceId, EntityId),
+		now_in: SpaceId,
+		remains: &Remains,
+	) -> Result<Vec<(Hash, bool)>, NodeError> {
 		let Some(there) = self.spaces.get(&now_in) else {
-			return Vec::new();
+			return Ok(Vec::new());
 		};
 		let log = there.stored.log();
-		remains
-			.ordinary
-			.contents
-			.iter()
-			.map(|content| (*content, false))
-			.chain(
-				remains
-					.secret
-					.contents
-					.iter()
-					.map(|content| (*content, true)),
-			)
+		let state = log.state();
+		let storage = state.storage();
+		// What the new entity holds now, by whether it is secret there.
+		let mut held_now = BTreeSet::new();
+		if let Some((_, new)) = self.moved_into(space, entity)? {
+			for field in storage.current_fields(new)? {
+				for statement in state.current(new, &field)? {
+					if let Some(content) = statement.value.as_content()
+						&& !nibkeep_std::names_content_only(&field)
+					{
+						let secret = there.stored.secret_fields().contains(&field)
+							|| storage.is_secret(statement.id)?;
+						held_now.insert((content, secret));
+					}
+				}
+			}
+		}
+		let ordinary = remains.ordinary.contents.iter().map(|each| (*each, false));
+		let secret = remains.secret.contents.iter().map(|each| (*each, true));
+		Ok(ordinary
+			.chain(secret)
 			.filter(|(content, secret)| {
-				log.blob_keys(content)
-					.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
+				held_now.contains(&(*content, *secret))
+					|| log
+						.blob_keys(content)
+						.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
 			})
-			.collect()
+			.collect())
 	}
 
 	/// Purges what this replica's move of an entity left behind, as [`Library::settle_moves`]
@@ -376,13 +412,16 @@ impl Library {
 			if part.statements.is_empty() {
 				continue;
 			}
-			deleted.extend(self.purge_statements(
-				space,
-				&part.statements,
-				(&part.contents, of_secrets),
-				wall_millis,
-				rng,
-			)?);
+			deleted.extend(
+				self.purge_statements(
+					space,
+					&part.statements,
+					(&part.contents, of_secrets),
+					wall_millis,
+					rng,
+				)?
+				.0,
+			);
 		}
 		Ok(deleted)
 	}
@@ -647,6 +686,9 @@ impl Library {
 		}
 		keep_held(storage, secret_here, &statements, &mut contents)?;
 		self.take_thumbnails_staying(space, &mut statements, &mut contents)?;
+		if matches!(purger, Purger::All) {
+			take_packs(&open.stored, &mut statements[0], &mut contents[0])?;
+		}
 		let [ordinary, secret] = statements;
 		let [ordinary_contents, secret_contents] = contents;
 		Ok(Some(Remains {
@@ -785,7 +827,8 @@ impl Library {
 		let new_state = self.space(now_in)?.stored.log().state();
 		let entity = old_state.canonical(entity)?;
 		for field in old_state.storage().current_fields(entity)? {
-			if is_mark(&field) || field == fields::DELETED {
+			// A move leaves packs behind, and carries what they hold.
+			if is_mark(&field) || [fields::DELETED, nibkeep_std::PACK].contains(&field) {
 				continue;
 			}
 			let theirs = new_state.current(new, &field)?;

@@ -154,6 +154,9 @@ pub(super) fn encode_order(order: &Order) -> Vec<u8> {
 		Order::Release { log, blobs } => vec![3_u8.to_cbor(), log.to_cbor(), blobs.to_cbor()],
 		Order::RemoveLog { log } => vec![4_u8.to_cbor(), log.to_cbor()],
 		Order::Close => vec![5_u8.to_cbor()],
+		Order::ReleaseRecipes { log, changes } => {
+			vec![6_u8.to_cbor(), log.to_cbor(), changes.to_cbor()]
+		}
 	};
 	cbor::encode(&Value::Array(value))
 }
@@ -189,6 +192,10 @@ pub(super) fn decode_order(bytes: &[u8]) -> rusqlite::Result<Order> {
 		},
 		(4, [_, log]) => Order::RemoveLog { log: read(log)? },
 		(5, [_]) => Order::Close,
+		(6, [_, log, changes]) => Order::ReleaseRecipes {
+			log: read(log)?,
+			changes: read(changes)?,
+		},
 		_ => return Err(wrong()),
 	})
 }
@@ -264,7 +271,7 @@ fn forget_does_without(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result
 	Ok(())
 }
 
-/// Whether the mailbox holds a change's recipe.
+/// Whether the mailbox holds a change's recipe, or an order released it.
 fn has_recipe(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<bool> {
 	db.prepare_cached("SELECT EXISTS (SELECT 1 FROM recipes WHERE log = ?1 AND id = ?2)")?
 		.query_row(params![log, id], |row| row.get(0))
@@ -280,8 +287,8 @@ fn does_without(db: &Connection, log: i64, id: &[u8], key: KeyId) -> rusqlite::R
 
 /// The changes of a log as it lists them to `caller`: those that no order hides, each complete
 /// once the mailbox holds its sealed payload, a key from its author or an owner device that
-/// stands, and the recipe that its header names, if it names one, or `caller` does without
-/// that.
+/// stands, and the recipe that its header names, if it names one, or an order released that,
+/// or `caller` does without it.
 fn change_holdings(
 	db: &Connection,
 	(mailbox, caller): (&[u8], KeyId),
@@ -955,7 +962,9 @@ impl Mailboxes for MailboxStore {
 				.prepare_cached("SELECT recipe FROM recipes WHERE log = ?1 AND id = ?2")?
 				.query_row(params![row.id, key], |row| row.get(0))
 				.optional()?;
-			let recipe: Option<SealedRecipe> = recipe.map(|recipe| decoded(&recipe)).transpose()?;
+			let recipe: Option<SealedRecipe> = (recipe.filter(|recipe| !recipe.is_empty()))
+				.map(|recipe| decoded(&recipe))
+				.transpose()?;
 			if complete && does_without(db, row.id, &key, caller.key.id())? {
 				noted = Some(row.id);
 			}
@@ -1482,6 +1491,10 @@ mod tests {
 			},
 			Order::RemoveLog { log },
 			Order::Close,
+			Order::ReleaseRecipes {
+				log,
+				changes: vec![ChangeId::from_hash(Hash::of(b"version"))],
+			},
 		] {
 			assert_eq!(decode_order(&encode_order(&order)).ok(), Some(order));
 		}
