@@ -70,10 +70,10 @@ pub use library::packs::{PackMade, PacksTended};
 pub use library::places::{
 	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
 	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,
-	FolderSecrets, GitRepository, InFolder, Keeping, KeptInStep, MadeSecret, Paces, PlaceChange,
-	PlaceClash, PlaceConflict, PlaceMode, PlaceStage, PlaceStages, PlaceStarted, PlaceStatus,
-	RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview,
-	ToClone, Updated, Written, is_safe_path, path_in_place,
+	FolderSecrets, GitReader, GitRepository, InFolder, Keeping, KeptInStep, MadeSecret, Paces,
+	PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage, PlaceStages, PlaceStarted,
+	PlaceStatus, RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds,
+	StartPreview, ToClone, Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,

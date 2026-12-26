@@ -30,7 +30,7 @@ use super::index::{Arrivals, Entry, HeldFolder, Index, Kept, Taken, Taking, Vers
 use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
 use super::pace::Turn;
-use super::repositories::{Plan, Scope};
+use super::repositories::{GitRepository, Plan, Scope};
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
 use super::{Change, Commit, Committed, PlaceChange, Purged};
@@ -192,10 +192,11 @@ impl Library {
 		if founding.is_none() {
 			self.take_compared(space, folder, &index, (&state, &compared))?;
 		}
+		let found = &compared.repositories;
 		let repositories = self.repositories_to_commit(
 			space,
 			(folder, root, &index),
-			(&compared.repositories, commit),
+			(found, commit.described(found), commit),
 			(&state, &compared.layout),
 			rng,
 		)?;
@@ -448,12 +449,12 @@ impl Library {
 		index.forget_conflicts(folder, &settled)?;
 		self.note_secret_versions(space, (folder, index), secrets)?;
 		hold(index, folder, &repositories, (&after, &moved))?;
+		committed.repositories = (repositories.changes.iter())
+			.map(|changed| changed.change.clone())
+			.collect();
 		if let Some(saved) = saved {
 			committed.revision = Some(saved.revision);
 			committed.parts = saved.parts;
-			committed.repositories = (repositories.changes.iter())
-				.map(|changed| changed.change.clone())
-				.collect();
 		}
 		Ok(committed)
 	}
@@ -758,23 +759,17 @@ impl Library {
 	}
 
 	/// What a commit records of the Git repositories `found` in a place's copy, of those it
-	/// chose, if `nib` read what Git says of them; nothing otherwise.
+	/// chose, if Git was read, which `described` them; nothing otherwise.
 	pub(super) fn repositories_to_commit(
 		&self,
 		space: SpaceId,
 		(folder, root, index): (EntityId, &Path, &Index),
-		(found, commit): (&[String], &Commit<'_>),
+		(found, described, commit): (&[String], Option<Vec<GitRepository>>, &Commit<'_>),
 		(state, layout): (&FolderState, &Layout),
 		rng: &mut impl CryptoRng,
 	) -> Result<Plan, NodeError> {
-		let read;
-		let described = match commit.repositories {
-			None => return Ok(Plan::default()),
-			Some(super::Repositories::Given(given)) => given,
-			Some(super::Repositories::Read(reading)) => {
-				read = reading(found);
-				read.as_slice()
-			}
+		let Some(described) = described else {
+			return Ok(Plan::default());
 		};
 		let apart = self.apart();
 		let scope = Scope {
@@ -784,7 +779,7 @@ impl Library {
 			state,
 			layout,
 		};
-		self.plan_repositories(space, (folder, index, &scope), (found, described), rng)
+		self.plan_repositories(space, (folder, index, &scope), (found, &described), rng)
 	}
 
 	/// Seals the copy that `at` found into the store, opened as it was found, never through

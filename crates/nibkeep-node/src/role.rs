@@ -29,7 +29,7 @@ use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
 };
-use crate::{Closed, Library, NodeError};
+use crate::{Closed, GitReader, Library, NodeError};
 
 /// The file whose lock is the sync role.
 const ROLE: &str = "sync.lock";
@@ -1027,6 +1027,9 @@ pub struct Holding<'a> {
 	pub appear_wait: Duration,
 	/// How it paces its checks of the replica's copies.
 	pub check: Pace,
+	/// What reads the Git repositories in live places, if it has that: without it, what the
+	/// spaces record of them stays as it is.
+	pub git: Option<GitReader>,
 	/// Set, it lets go of the role, once the syncs under way end.
 	pub stop: &'a AtomicBool,
 	/// The wall clock.
@@ -1517,7 +1520,12 @@ fn run_passes<R: CryptoRng + Send + 'static>(
 		let began = Instant::now();
 		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
 		let opened_in = began.elapsed();
-		Ok(live.pass((&mut library, opened_in), (holding.now, &stop), &mut rng()))
+		let running = (
+			holding.now as &dyn Fn() -> u64,
+			&stop as _,
+			holding.git.as_ref(),
+		);
+		Ok(live.pass((&mut library, opened_in), running, &mut rng()))
 	}))
 	.unwrap_or(Err(NodeError::Panicked))
 }

@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,9 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_log::ChangeId;
 
 use super::own::OwnPlaces;
+use super::repositories::{GitReader, GitRepository};
 use super::state::FolderState;
-use super::walk::Found;
+use super::walk::{Found, nanos};
 
 /// How long a file rests before its first save is recorded, so that a program that saves in
 /// several steps, or by putting another file in its place, is done.
@@ -57,6 +59,28 @@ pub struct Paces {
 	open: Option<BTreeSet<String>>,
 	/// What the folder held at the last pass, with what that was read from.
 	state: Option<(Basis, FolderState)>,
+	/// The Git repositories in it.
+	repositories: SeenRepositories,
+}
+
+/// What tells that Git may say something else of a repository than before: how its `HEAD`, its
+/// settings and the log of its `HEAD` are, of which one changes with the branch checked out,
+/// with the remotes and what a branch follows, and with each commit.
+type GitMark = [Facts; 3];
+
+/// The Git repositories of a place, as its passes saw them.
+#[derive(Debug, Default)]
+struct SeenRepositories {
+	/// By path, as at the last look; `None` before the first.
+	marks: Option<BTreeMap<String, GitMark>>,
+	/// Since when they are so, if that changed after the first look.
+	since: Option<Instant>,
+	/// What Git said of each, with the mark that it had then.
+	said: BTreeMap<String, (GitMark, Option<GitRepository>)>,
+	/// Whether what Git said of them as they are was recorded.
+	taken: bool,
+	/// Whether the last pass did not get to ask about each.
+	asks_on: bool,
 }
 
 /// What tells whether a folder's state is still as it was read: the changes that the library
@@ -82,9 +106,12 @@ impl Paces {
 	/// to be looked at again: `None` if nothing is left to record.
 	#[must_use]
 	pub fn next_look(&self) -> Option<Instant> {
+		let seen = &self.repositories;
+		let rested = (seen.since.filter(|_| !seen.taken)).map(|since| since + FIRST_REST);
 		(self.files.values())
 			.filter(|pace| pace.unrecorded)
 			.map(Pace::next_look)
+			.chain(rested)
 			.min()
 	}
 
@@ -351,6 +378,73 @@ impl<'a> Pacing<'a> {
 		is_due
 	}
 
+	/// What Git says of the repositories `found` in the place at `root`, if something was done
+	/// in one since that was recorded last, or one came or went, and they rest since: `git` is
+	/// asked about those alone that it may say something new of, or about all where all that was
+	/// saved is recorded at once. `None` where nothing is to be recorded yet.
+	pub(super) fn repositories(
+		&self,
+		git: &GitReader,
+		(root, found): (&Path, &[String]),
+	) -> Option<Vec<GitRepository>> {
+		let Some(paces) = &self.paces else {
+			return Some(
+				(found.iter())
+					.filter_map(|path| git.read(root, path))
+					.collect(),
+			);
+		};
+		let mut paces = paces.borrow_mut();
+		let seen = &mut paces.repositories;
+		let marks: BTreeMap<String, GitMark> = (found.iter())
+			.map(|path| (path.clone(), git_mark(&root.join(path))))
+			.collect();
+		if seen.marks.as_ref() != Some(&marks) {
+			// Those there at the first look are taken for at rest.
+			seen.since = seen.marks.is_some().then_some(self.now);
+			seen.said.retain(|path, _| marks.contains_key(path));
+			seen.marks = Some(marks);
+			seen.taken = false;
+		}
+		seen.asks_on = false;
+		let rests = (seen.since).is_some_and(|since| self.now < since + FIRST_REST);
+		if seen.taken || rests {
+			return None;
+		}
+		let turn = self.turn();
+		for (path, mark) in seen.marks.iter().flatten() {
+			if (seen.said.get(path)).is_some_and(|(before, _)| before == mark) {
+				continue;
+			}
+			if turn.is_over() {
+				seen.asks_on = true;
+				return None;
+			}
+			let said = git.read(root, path);
+			seen.said.insert(path.clone(), (*mark, said));
+		}
+		Some(
+			(seen.said.values())
+				.filter_map(|(_, said)| said.clone())
+				.collect(),
+		)
+	}
+
+	/// Whether the pass did not get to ask Git about each repository, so that another goes on.
+	pub(super) fn asks_on(&self) -> bool {
+		(self.paces.as_ref()).is_some_and(|paces| paces.borrow().repositories.asks_on)
+	}
+
+	/// Notes that what Git said of the repositories was recorded, if they rest.
+	pub(super) fn repositories_taken(&self) {
+		let Some(paces) = &self.paces else {
+			return;
+		};
+		let seen = &mut paces.borrow_mut().repositories;
+		let rests = (seen.since).is_some_and(|since| self.now < since + FIRST_REST);
+		seen.taken |= seen.marks.is_some() && !rests && !seen.asks_on;
+	}
+
 	/// Notes that the change at a path was recorded, whose path ends in `/` if it is a folder.
 	pub(super) fn recorded(&self, path: &str) {
 		let Some(paces) = &self.paces else {
@@ -379,6 +473,14 @@ impl<'a> Pacing<'a> {
 			pace.recorded.is_some() && now < pace.since + LAST_REST
 		});
 	}
+}
+
+/// How the files of the repository in `folder` are that tell of what was done in it.
+fn git_mark(folder: &Path) -> GitMark {
+	["HEAD", "config", "logs/HEAD"].map(|name| {
+		let metadata = fs::symlink_metadata(folder.join(".git").join(name)).ok()?;
+		Some((metadata.len(), metadata.modified().ok().and_then(nanos)))
+	})
 }
 
 /// Whether a program has a file open for writing, where the system tells.

@@ -52,7 +52,8 @@ pub fn serve() -> Result<Json, Failure> {
 		return Ok(json!({"serving": false}));
 	}
 	drop(library);
-	let options = BackgroundOptions::new(
+	#[cfg_attr(any(target_os = "android", target_os = "ios"), expect(unused_mut))]
+	let mut options = BackgroundOptions::new(
 		app().name,
 		NetworkOptions {
 			discovery: true,
@@ -60,6 +61,11 @@ pub fn serve() -> Result<Json, Failure> {
 			accept: true,
 		},
 	);
+	// A phone has no Git.
+	#[cfg(not(any(target_os = "android", target_os = "ios")))]
+	{
+		options.git = Some(nibkeep_git::Git::person().into_reader());
+	}
 	// Without the secrets, which syncing never needs.
 	*running = Some(Background::start(
 		closed.without_secrets(),

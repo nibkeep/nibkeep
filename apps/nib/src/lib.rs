@@ -4660,6 +4660,7 @@ fn serve_command<E: Environment>(
 		quiet: Holding::QUIET,
 		appear_wait: Holding::APPEAR_WAIT,
 		check: nibkeep_node::Pace::DEFAULT,
+		git: Some(nibkeep_git::Git::from_template(&environment.git()).into_reader()),
 		stop: &stop,
 		now: &now,
 	};

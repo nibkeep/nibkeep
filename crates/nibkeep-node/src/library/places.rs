@@ -59,7 +59,7 @@ use self::locate::{
 };
 use self::own::OwnPlaces;
 use self::pace::{Basis, Pacing};
-pub use self::repositories::{CloneFolder, GitRepository, RecordedRepository, ToClone};
+pub use self::repositories::{CloneFolder, GitReader, GitRepository, RecordedRepository, ToClone};
 use self::state::{FolderState, clash_of, joined, read_state, split};
 use super::Library;
 use super::entities::NewValue;
@@ -428,6 +428,14 @@ impl<'a> Commit<'a> {
 	) -> Self {
 		self.repositories = Some(Repositories::Read(read));
 		self
+	}
+
+	/// What Git says of the repositories `found`, if the commit was told or has what reads it.
+	fn described(&self, found: &[String]) -> Option<Vec<GitRepository>> {
+		self.repositories.map(|repositories| match repositories {
+			Repositories::Given(given) => given.to_vec(),
+			Repositories::Read(read) => read(found),
+		})
 	}
 
 	/// Only what changed at these paths of the folder, or in these folders of it; a move

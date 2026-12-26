@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_node::{GitRepository, Library, ToClone};
+use nibkeep_node::{GitReader, GitRepository, Library, ToClone};
 
 /// Clears from a command of Git the variables that would make it work on another repository
 /// than the folder it is given, as a hook or an alias of Git that runs `nib` sets them.
@@ -95,6 +95,12 @@ impl Git {
 		if let Some(parent) = folder.parent() {
 			git.env("GIT_CEILING_DIRECTORIES", parent);
 		}
+		// A program with no console of its own, as `nibsync`, would show one for each run.
+		#[cfg(windows)]
+		{
+			const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+			std::os::windows::process::CommandExt::creation_flags(&mut git, CREATE_NO_WINDOW);
+		}
 		let output = git
 			.env("GIT_OPTIONAL_LOCKS", "0")
 			.env("GIT_TERMINAL_PROMPT", "0")
@@ -117,6 +123,13 @@ impl Git {
 			.iter()
 			.filter_map(|path| self.describe_one(&root.join(path), path))
 			.collect()
+	}
+
+	/// It as what reads the repositories in live places, for the program that keeps those in
+	/// step.
+	#[must_use]
+	pub fn into_reader(self) -> GitReader {
+		GitReader::new(move |root, paths| self.describe(root, paths))
 	}
 
 	/// What Git says of the repository in `folder`, at `path` in the place: its own, never one

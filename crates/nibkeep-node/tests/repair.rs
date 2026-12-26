@@ -278,6 +278,7 @@ fn hold(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check,
+		git: None,
 		stop,
 		now: &clock,
 	};

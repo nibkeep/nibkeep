@@ -153,6 +153,7 @@ pub(crate) fn run_holder_telling(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check,
+		git: None,
 		stop,
 		now: &clock,
 	};
@@ -377,6 +378,7 @@ fn hold_for_a_while(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
+		git: None,
 		stop,
 		now: &clock,
 	};
@@ -731,6 +733,7 @@ fn a_holder_updates_a_backup_that_it_finds() {
 			quiet: Duration::from_millis(200),
 			appear_wait: Duration::from_millis(200),
 			check: nibkeep_node::Pace::DEFAULT,
+			git: None,
 			stop: &stop,
 			now: &clock,
 		};

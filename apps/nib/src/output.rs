@@ -7367,7 +7367,7 @@ fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
 		+ updated.linked.len();
 	let mut parts = Vec::new();
 	for (number, what) in [
-		(kept.recorded.len(), "recorded"),
+		(kept.recorded.len() + kept.repositories.len(), "recorded"),
 		(written, "written"),
 		(kept.settled.len(), "changed apart, kept as two files"),
 	] {

@@ -230,6 +230,7 @@ fn hold(
 		quiet: std::time::Duration::from_millis(200),
 		appear_wait: std::time::Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
+		git: None,
 		stop,
 		now: &clock,
 	};

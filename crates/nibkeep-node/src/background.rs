@@ -15,7 +15,7 @@ use nibkeep_base::EntityId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::Options;
 
-use crate::{Closed, Held, Holding, NodeError, Pace, Records, Role, hold};
+use crate::{Closed, GitReader, Held, Holding, NodeError, Pace, Records, Role, hold};
 
 /// How long the thread waits after holding the role failed, as when the library could not
 /// be opened, before it tries again.
@@ -40,6 +40,8 @@ pub struct BackgroundOptions {
 	pub appear_wait: Duration,
 	/// How it paces its checks of the replica's copies.
 	pub check: Pace,
+	/// What reads the Git repositories in live places, if it has that ([`Holding::git`]).
+	pub git: Option<GitReader>,
 }
 
 impl BackgroundOptions {
@@ -54,6 +56,7 @@ impl BackgroundOptions {
 			quiet: Holding::QUIET,
 			appear_wait: Holding::APPEAR_WAIT,
 			check: Pace::DEFAULT,
+			git: None,
 		}
 	}
 }
@@ -172,6 +175,7 @@ fn run<R: CryptoRng + Send + 'static>(
 			quiet: options.quiet,
 			appear_wait: options.appear_wait,
 			check: options.check,
+			git: options.git.clone(),
 			stop,
 			now,
 		};

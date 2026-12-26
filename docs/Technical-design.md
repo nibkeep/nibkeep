@@ -1221,7 +1221,9 @@ A place by commits works as a Git working tree does: nothing on disk changes, an
   - The hidden folder is beside the place, not at the top of the place, as the person's Git may choose a key or an account by the folder around a repository (`includeIf "gitdir:…"`). And a link put in place of a folder around it leads nowhere, as the clone moves within one folder.
   - Two devices that record a repository apart, as with two branches checked out at once, leave edits that clash: `nib status` lists the conflict, for the person to settle, and a clone meanwhile takes the side shown.
   - `nib status` names repositories that hold work their remotes lack, as Git repositories, so their commits and pushes are not taken for the folder's.
-- **A live place never writes into a repository.** It records what the repository's remotes and branch are once they rest, and nothing inside it, and clones nothing by itself.
+- **A live place never writes into a repository.** It records what the repository's remotes and branch are once they rest, and nothing inside it, and clones nothing by itself. A pinned commit follows the one checked out, as it does in a commit.
+  - Git runs for some 0.2 seconds to describe one repository on Windows, so it is asked about each once after `nibsync` or the app starts, and again only when the repository's `HEAD`, its settings or the log of its `HEAD` changed. Those files tell of a branch checked out, a remote and a commit.
+  - The program that runs the passes hands the engine what asks Git. A phone has none, and leaves what the space records of repositories as it is.
 
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="151-secrets-in-trees"></a>

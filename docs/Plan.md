@@ -53,7 +53,7 @@
 | `nibkeep-end-to-end` | Tests | The end-to-end tests of `nib`, which reach it only as a program ([technical design](Technical-design.md#18-end-to-end-tests)) | – |
 | `nibkeep-drives` | Storage | What is asked of Windows with `unsafe` code for its calls: the physical drives under a volume and their partition tables ([technical design](Technical-design.md#96-where-the-copies-are)), a rename that replaces nothing and a link to a folder ([technical design](Technical-design.md#151-places)), and reading what programs save and hearing of it ([technical design](Technical-design.md#154-live-places)) | Yes |
 | `nibkeep-thumbnails` | Storage | Thumbnails of pictures, decoded in memory-safe Rust ([technical design](Technical-design.md#98-thumbnails)) | No |
-| `nibkeep-git` | Engine | Runs the person's own Git for the repositories in the folders that NibKeep keeps, shielded from variables that point it elsewhere. `nib` uses it; the engine knows nothing of it ([technical design](Technical-design.md#156-git-repositories)) | Yes |
+| `nibkeep-git` | Engine | Runs the person's own Git for the repositories in the folders that NibKeep keeps, shielded from variables that point it elsewhere. `nib`, `nibsync` and, on a computer, `nibkeep-app` use it; the engine knows nothing of it ([technical design](Technical-design.md#156-git-repositories)) | Yes |
 | `nibkeep-import` | Engine | Importers on the engine's public API, such as for Google Takeout archives, read in place ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) | Yes |
 | `nibkeep` | Engine | NibKeep under one name: the API of `nibkeep-node` at its root, and as modules the crates whose types that API uses: `base`, `model`, `time`, `vocabulary` (`nibkeep-std`) and `crypto` | Yes |
 | `nibkeep-plugins` | Plugin host | Runs plugins, WebAssembly components, compiled or interpreted, with limits on every call, and those that read secrets in memory that is overwritten and in a helper process ([technical design](Technical-design.md#171-plugins)); their packages and approvals are `nibkeep-node`'s | Yes |
@@ -90,6 +90,7 @@ flowchart TB
     app --> node
     cli --> import
     cli --> git["nibkeep-git"]
+    app --> git
     git --> node
     import --> node
     node --> net

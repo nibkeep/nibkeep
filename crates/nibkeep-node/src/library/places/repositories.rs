@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
@@ -58,6 +59,35 @@ pub struct GitRepository {
 	pub upstream_branch: Option<String>,
 	/// The commit it has checked out, in full, which a commit records if it is pinned.
 	pub commit: Option<String>,
+}
+
+/// What asks the person's Git about the repositories in a folder, by their paths there. The
+/// engine runs no Git: a program that keeps live places in step hands it this, as
+/// `nibkeep-git` makes it.
+#[derive(Clone)]
+pub struct GitReader(Arc<Reading>);
+
+type Reading = dyn Fn(&Path, &[String]) -> Vec<GitRepository> + Send + Sync;
+
+impl GitReader {
+	/// One that reads with `read`, given the folder, and the paths in it of the folders that
+	/// hold repositories. A repository that it leaves out stays as the space records it.
+	pub fn new(
+		read: impl Fn(&Path, &[String]) -> Vec<GitRepository> + Send + Sync + 'static,
+	) -> Self {
+		Self(Arc::new(read))
+	}
+
+	/// What Git says of the repository at `path` in the folder at `root`.
+	pub(super) fn read(&self, root: &Path, path: &str) -> Option<GitRepository> {
+		(self.0)(root, &[path.to_owned()]).pop()
+	}
+}
+
+impl std::fmt::Debug for GitReader {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("GitReader").finish_non_exhaustive()
+	}
 }
 
 /// A Git repository that a folder records.

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
+use nibkeep_git::Git;
 use nibkeep_node::at_login::{self, ENGINE_VERSION, LoginEntry, SERVICE_PROGRAM, ServiceOptions};
 use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions};
 
@@ -45,8 +46,9 @@ fn main() -> ExitCode {
 		port: Some(DEFAULT_PORT),
 		accept: true,
 	};
-	let mut options =
-		ServiceOptions::new(program, BackgroundOptions::new(SERVICE_PROGRAM, network));
+	let mut background = BackgroundOptions::new(SERVICE_PROGRAM, network);
+	background.git = Some(Git::person().into_reader());
+	let mut options = ServiceOptions::new(program, background);
 	options.entry = LoginEntry::platform();
 	// Tests keep it from the computer's keystore, as they keep apps.
 	if !at_login::app::kept_away() {

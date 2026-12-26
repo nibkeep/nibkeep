@@ -23,6 +23,7 @@ use super::commit::{Committing, Takes, ToRecord, emptied, replacing, with_secret
 use super::compare::{Compared, Pending, PendingFolder, folder_changes, secrecy};
 use super::index::{Taken, Taking, Version};
 use super::pace::{Limits, Paces, Pacing};
+use super::repositories::GitReader;
 use super::state::{FolderState, joined, split};
 use super::update::piece_found;
 use super::walk::{FoundKind, nanos};
@@ -35,6 +36,7 @@ use crate::{MemberRole, NodeError};
 #[derive(Default)]
 pub struct Keeping<'a> {
 	agreed: bool,
+	git: Option<&'a GitReader>,
 	paces: Option<(&'a mut Paces, Instant)>,
 	limits: Limits<'a>,
 }
@@ -63,6 +65,16 @@ impl<'a> Keeping<'a> {
 	#[must_use]
 	pub fn paced(mut self, paces: &'a mut Paces, now: Instant) -> Self {
 		self.paces = Some((paces, now));
+		self
+	}
+
+	/// Records the Git repositories in the folder too, as `git` reads them: their remotes and
+	/// branches, and the commits of those that are pinned. With [`Keeping::paced`], it is asked
+	/// only about those in which something was done, once they rest. Without it, what the space
+	/// records of repositories stays as it is.
+	#[must_use]
+	pub fn reading_git(mut self, git: &'a GitReader) -> Self {
+		self.git = Some(git);
 		self
 	}
 
@@ -95,6 +107,8 @@ impl<'a> Keeping<'a> {
 pub struct KeptInStep {
 	/// What was saved in the folder and is recorded now, by path.
 	pub recorded: Vec<PlaceChange>,
+	/// What it recorded of Git repositories, by path.
+	pub repositories: Vec<PlaceChange>,
 	/// The files whose versions clashed, which were settled apart.
 	pub settled: Vec<SettledClash>,
 	/// The files renamed in the space, as another has their path: the path, and the new one.
@@ -137,6 +151,8 @@ struct Passing<'a, 'p> {
 	asked: bool,
 	/// Which saves are due, and for how long it may go on.
 	pacing: &'a Pacing<'p>,
+	/// What reads Git, unless the commit says it, or nothing does.
+	git: Option<&'a GitReader>,
 }
 
 /// What a live place's comparison leaves to record.
@@ -221,6 +237,7 @@ impl Library {
 			commit: &commit,
 			asked: false,
 			pacing: &pacing,
+			git: keeping.git,
 		};
 		let passed = self.pass(space, (folder, &directory), &how, (wall_millis, rng));
 		pacing.end();
@@ -241,6 +258,7 @@ impl Library {
 			commit,
 			asked: true,
 			pacing: &Pacing::begin(None, Limits::default()),
+			git: None,
 		};
 		let (_, mut committed) =
 			self.pass(space, (folder, root), &how, (wall_millis, &mut *rng))?;
@@ -285,8 +303,10 @@ impl Library {
 				how.pacing.recorded(from);
 			}
 		}
+		how.pacing.repositories_taken();
 		let mut kept = KeptInStep {
 			recorded: saves.committed.changes.clone(),
+			repositories: saves.committed.repositories.clone(),
 			resting: saves.resting,
 			waiting: saves.waiting,
 			unfinished: saves.unfinished,
@@ -364,6 +384,7 @@ impl Library {
 			commit,
 			asked,
 			pacing,
+			git,
 		}: &Passing<'_, '_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Saves, NodeError> {
@@ -388,13 +409,19 @@ impl Library {
 			self.remember_state(space, folder, state, pacing)?;
 			return Ok(saves);
 		}
+		let found = &compared.repositories;
+		let described = match git {
+			Some(git) => pacing.repositories(git, (root, found)),
+			None => commit.described(found),
+		};
 		let repositories = self.repositories_to_commit(
 			space,
 			(folder, root, &index),
-			(&compared.repositories, commit),
+			(found, described, commit),
 			(&state, &compared.layout),
 			rng,
 		)?;
+		saves.unfinished = git.is_some() && pacing.asks_on();
 		if emptied(&compared, &repositories) && !commit.force {
 			return Err(NodeError::PlaceEmptied(root.to_path_buf()));
 		}
@@ -430,7 +457,7 @@ impl Library {
 			let how = (&purged, Some(turn));
 			library.seal_copies(space, files, how, (wall_millis, &mut *rng))
 		})?;
-		saves.unfinished = turn.is_over();
+		saves.unfinished |= turn.is_over();
 		behind |= self.doubt_saves(space, &mut files)?;
 		let place = Committing {
 			folder,

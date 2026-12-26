@@ -14,7 +14,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::ChangeId;
 
 use crate::watch::Watch;
-use crate::{Keeping, KeptInStep, Library, NodeError, Paces};
+use crate::{GitReader, Keeping, KeptInStep, Library, NodeError, Paces};
 
 /// How long a pass spends on recording at most, and as long on writing, so that commands wait no
 /// longer for it, and the next can sync what it recorded.
@@ -41,6 +41,14 @@ const AFTER_FAILURE: Duration = Duration::from_mins(1);
 /// How long after the last pass of a place what its folder holds is kept for the next one:
 /// reading it anew takes a second for some 20,000 files, and keeping it, memory.
 const REMEMBERS: Duration = Duration::from_mins(2);
+
+/// What the program that runs the passes gives them: the wall clock, whether it ends, and what
+/// reads Git, if it has that.
+pub(crate) type Running<'a> = (
+	&'a dyn Fn() -> u64,
+	&'a dyn Fn() -> bool,
+	Option<&'a GitReader>,
+);
 
 /// A pass of a live place, for the program that runs it to show.
 #[derive(Debug)]
@@ -136,7 +144,7 @@ impl LivePlace {
 		&mut self,
 		(library, space, folder): (&mut Library, SpaceId, EntityId),
 		(began, opened_in): (Instant, Duration),
-		(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
+		(now, stop, git): Running<'_>,
 		rng: &mut impl CryptoRng,
 	) -> Option<Result<KeptInStep, NodeError>> {
 		// Before the pass looks at anything, so that nothing changes unseen.
@@ -155,6 +163,9 @@ impl LivePlace {
 		let mut keeping = Keeping::new()
 			.paced(&mut self.paces, began)
 			.for_at_most(SHARE, stop);
+		if let Some(git) = git {
+			keeping = keeping.reading_git(git);
+		}
 		if glances {
 			keeping = keeping.glancing();
 		} else {
@@ -230,10 +241,12 @@ impl LivePlace {
 fn did_something(kept: &KeptInStep) -> bool {
 	let updated = &kept.updated;
 	!(kept.recorded.is_empty()
+		&& kept.repositories.is_empty()
 		&& kept.settled.is_empty()
 		&& kept.renamed.is_empty()
 		&& updated.written.is_empty()
 		&& updated.moved.is_empty()
+		&& updated.linked.is_empty()
 		&& updated.deleted.is_empty()
 		&& updated.merged.is_empty())
 }
@@ -287,7 +300,7 @@ impl LivePlaces {
 	pub(crate) fn pass(
 		&mut self,
 		(library, opened_in): (&mut Library, Duration),
-		(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
+		(now, stop, git): Running<'_>,
 		rng: &mut impl CryptoRng,
 	) -> Vec<LivePass> {
 		let mut to_tell = Vec::new();
@@ -300,7 +313,7 @@ impl LivePlaces {
 				continue;
 			}
 			let at = (&mut *library, space, folder);
-			if let Some(passed) = place.pass(at, (began, opened_in), (now, stop), rng) {
+			if let Some(passed) = place.pass(at, (began, opened_in), (now, stop, git), rng) {
 				to_tell.push(LivePass {
 					space,
 					folder,
