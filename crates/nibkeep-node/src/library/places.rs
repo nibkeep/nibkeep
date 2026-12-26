@@ -20,6 +20,7 @@ mod index;
 mod layout;
 mod live;
 mod locate;
+mod on_demand;
 mod own;
 mod pace;
 mod paths;
@@ -71,6 +72,7 @@ pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
 pub use self::in_step::{Keeping, KeptInStep};
 pub use self::live::PlaceMode;
+pub use self::on_demand::PlaceholderName;
 pub use self::pace::Paces;
 pub use self::paths::is_safe_path;
 pub use self::resolve::{PlaceStage, PlaceStages, Resolution, Resolved, StageHolds};
@@ -656,7 +658,7 @@ impl Library {
 			],
 			rng,
 		)?;
-		let (kept, place) = self.new_place(space, folder, &root, rng)?;
+		let (kept, place) = self.new_place(space, (folder, PlaceMode::Commits), &root, rng)?;
 		let founding = commit::Founding {
 			folder: making,
 			place,
@@ -1112,10 +1114,11 @@ impl Library {
 			directory, mode, ..
 		} = self.kept_at(space, folder)?;
 		self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
-		let at = (folder, directory.as_path());
-		if mode == PlaceMode::Live {
+		if mode.is_live() {
+			let at = (folder, directory.as_path(), mode);
 			return self.commit_live(space, at, commit, (wall_millis, rng));
 		}
+		let at = (folder, directory.as_path());
 		self.commit_in(space, at, commit, None, (wall_millis, rng))
 	}
 
@@ -1377,7 +1380,7 @@ impl Library {
 			purged: &purged,
 			read_at: compared.read_at,
 			behind: compared.is_behind(),
-			live: mode == PlaceMode::Live,
+			live: mode.is_live(),
 		};
 		// Saved all or none, as the copy is moved already.
 		let takes = commit::Takes::moving(files, folders);
@@ -1545,16 +1548,15 @@ impl Library {
 		Ok(root)
 	}
 
-	/// The record of a new place of the folder `folder`, at `root` on this device, by commits,
-	/// as the index keeps it, and the operations that make it.
+	/// The record of a new place of the folder `folder`, at `root` on this device, of the mode
+	/// `mode`, as the index keeps it, and the operations that make it.
 	fn new_place(
 		&self,
 		space: SpaceId,
-		folder: EntityId,
+		(folder, mode): (EntityId, PlaceMode),
 		root: &Path,
 		rng: &mut impl CryptoRng,
 	) -> Result<(Kept, Vec<nibkeep_model::Operation>), NodeError> {
-		let mode = PlaceMode::Commits;
 		let path = Value::Text(root.to_string_lossy().into_owned());
 		let (place, operations) = self.new_entity(
 			space,
@@ -1602,18 +1604,32 @@ impl Library {
 	pub(super) fn kept_by_commits(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
 		Ok(KeptIn {
 			named: true,
-			..self.kept_here(space)?
+			..self.placed_here(space)?
 		})
 	}
 
 	/// Which files and folders of a space are in a folder that has a place on this device.
-	pub(super) fn kept_here(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
+	fn placed_here(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
 		Ok(KeptIn {
 			open: self.space(space)?,
 			top: top(space),
 			here: self.roots_here(space)?.into_keys().collect(),
 			named: false,
 			known: BTreeMap::new(),
+		})
+	}
+
+	/// Which files and folders of a space are in a folder whose files this device keeps
+	/// whatever their size: one that has a place here, but for a place on demand, whose files
+	/// take no space unless the person says so.
+	pub(super) fn kept_here(&self, space: SpaceId) -> Result<KeptIn<'_>, NodeError> {
+		let places = self.places_here(space)?;
+		Ok(KeptIn {
+			here: (places.into_iter())
+				.filter(|(_, kept)| kept.mode != PlaceMode::OnDemand)
+				.map(|(folder, _)| folder)
+				.collect(),
+			..self.placed_here(space)?
 		})
 	}
 
@@ -1740,6 +1756,9 @@ impl Library {
 		}
 		if !fs::symlink_metadata(&kept.directory).is_ok_and(|metadata| metadata.is_dir()) {
 			return Err(NodeError::PlaceGone(kept.directory));
+		}
+		if kept.mode == PlaceMode::OnDemand && !on_demand::is_possible_in(&kept.directory) {
+			return Err(NodeError::NotOnDemand(kept.directory));
 		}
 		Ok(kept)
 	}

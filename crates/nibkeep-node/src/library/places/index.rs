@@ -43,6 +43,7 @@ const TABLES: &str = "
 		heads BLOB NOT NULL,
 		parts BLOB NOT NULL,
 		arrivals BLOB NOT NULL,
+		named INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS folders (
@@ -51,6 +52,7 @@ const TABLES: &str = "
 		entities BLOB NOT NULL,
 		number BLOB,
 		leads_to TEXT,
+		named INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS places (
@@ -413,6 +415,9 @@ pub(crate) struct Taking<'a> {
 	pub(crate) taken: Option<&'a Taken>,
 }
 
+/// Files and folders of a place on demand, by path.
+pub(crate) type NotNamed = (BTreeMap<String, Entry>, BTreeMap<String, HeldFolder>);
+
 /// The index of a replica's places, open.
 pub(crate) struct Index {
 	database: EncryptedDatabase,
@@ -431,12 +436,21 @@ impl Index {
 
 	/// What the index holds of a folder, by path.
 	pub(crate) fn entries(&self, folder: EntityId) -> Result<BTreeMap<String, Entry>, NodeError> {
+		self.entries_where(folder, "")
+	}
+
+	/// What the index holds of a folder, by path, where the words of SQL in `also` hold too.
+	fn entries_where(
+		&self,
+		folder: EntityId,
+		also: &str,
+	) -> Result<BTreeMap<String, Entry>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare(
+			.prepare(&format!(
 				"SELECT path, entity, content, target, executable, size, modified, read_at, number,
-				 heads, parts, arrivals FROM entries WHERE folder = ?1",
-			)
+				 heads, parts, arrivals FROM entries WHERE folder = ?1{also}",
+			))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -491,9 +505,20 @@ impl Index {
 		&self,
 		folder: EntityId,
 	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
+		self.folders_where(folder, "")
+	}
+
+	/// The folders that a place holds, by path, where the words of SQL in `also` hold too.
+	fn folders_where(
+		&self,
+		folder: EntityId,
+		also: &str,
+	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1")
+			.prepare(&format!(
+				"SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1{also}"
+			))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -510,6 +535,40 @@ impl Index {
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// The files and folders of a place on demand that are not known to carry the names of what
+	/// they hold, by path: those taken in since they were named, if ever.
+	pub(crate) fn not_named(&self, folder: EntityId) -> Result<NotNamed, NodeError> {
+		let also = " AND named = 0";
+		Ok((
+			self.entries_where(folder, also)?,
+			self.folders_where(folder, also)?,
+		))
+	}
+
+	/// Says that the files and the folders at these paths carry the names of what they hold.
+	pub(crate) fn named(
+		&self,
+		folder: EntityId,
+		(files, folders): &(Vec<String>, Vec<String>),
+	) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for (table, paths) in [("entries", files), ("folders", folders)] {
+			let mut naming = transaction
+				.prepare(&format!(
+					"UPDATE {table} SET named = 1 WHERE folder = ?1 AND path = ?2"
+				))
+				.map_err(database_error)?;
+			for path in paths {
+				naming
+					.execute(params![folder.as_bytes().as_slice(), path])
+					.map_err(database_error)?;
+			}
+		}
+		transaction.commit().map_err(database_error)
 	}
 
 	/// Forgets what arrived over the copies at `paths`, before the person has an older version

@@ -324,6 +324,19 @@ impl StoredLog {
 		Ok(named)
 	}
 
+	/// Whether a replica of the space can read a content that this one may lack: an ordinary
+	/// blob key names it, or a recipe or a pack gives it. So a file with that content can be
+	/// recorded without its bytes.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn is_known(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
+		Ok(self.has_ordinary_key(content)
+			|| !self.stated_recipes(content, None, keys)?.is_empty()
+			|| self.open_from_packs(content)?.is_some())
+	}
+
 	/// Whether the replica has an ordinary blob key for a content, whether or not it holds the
 	/// sealed blob.
 	fn has_ordinary_key(&self, content: &Hash) -> bool {

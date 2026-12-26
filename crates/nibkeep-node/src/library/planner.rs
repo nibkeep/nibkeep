@@ -91,8 +91,8 @@ struct Files {
 	/// of folders with a root on it, and opened on it lately.
 	always: BTreeSet<Hash>,
 	/// The current contents that only files kept in place hold, whose originals stand for
-	/// them: no device keeps them sealed, but an everyday device those it keeps whatever the
-	/// size.
+	/// them: no device keeps them sealed, but those pinned to it or in its places, and an
+	/// everyday device those opened on it lately.
 	in_place: BTreeSet<Hash>,
 }
 
@@ -456,12 +456,17 @@ impl Library {
 			else {
 				continue;
 			};
+			let mut is_kept = || -> Result<bool, NodeError> {
+				let is_pinned = members.iter().any(|member| pinned.contains(member));
+				Ok(is_pinned || kept_here.holds(file)?)
+			};
 			let choice = policies.choose(&own_choices(state, file)?, &facts_of(state, file)?);
 			// The original stands for a content's copy only where no other version is read from
 			// that. One without a sealed copy anywhere, as most, is named by no recipe.
 			if choice.needs.kept == Kept::Store
 				|| (open.stored.log().blob_keys(&content).next().is_some()
 					&& self.named_by_file(space, &members)?.contains(&content))
+				|| (archive && is_kept()?)
 			{
 				in_store.insert(content);
 			} else {
@@ -489,10 +494,7 @@ impl Library {
 				));
 			let size = size_of(state, file)?.unwrap_or(0);
 			let lately = opened_at.is_some_and(|at| wall_millis.saturating_sub(at) < OPENED_FOR);
-			if lately
-				|| members.iter().any(|member| pinned.contains(member))
-				|| kept_here.holds(file)?
-			{
+			if lately || is_kept()? {
 				files.always.insert(content);
 			}
 			let entry = files.current.entry(content).or_insert((newest, size));

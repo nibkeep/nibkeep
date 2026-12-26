@@ -461,6 +461,9 @@ fn hold_back(
 	let Some(pacing) = pacing else {
 		return;
 	};
+	if pacing.is_on_demand() {
+		pacing.set_gone(gone_from((entries, found), &compared.layout));
+	}
 	let mut held_paths = BTreeSet::new();
 	let mut gone: Vec<(String, &Entry)> = Vec::new();
 	let mut resting = BTreeSet::new();
@@ -499,6 +502,29 @@ fn hold_back(
 	resting.extend(moving);
 	seen.extend(resting.iter().cloned());
 	compared.resting = resting;
+}
+
+/// The paths on the disk of the files that the index holds and that are neither there nor,
+/// as their numbers tell, at another path of the place.
+fn gone_from(
+	(entries, found): (&BTreeMap<String, Entry>, &BTreeMap<String, Found>),
+	layout: &Layout,
+) -> BTreeSet<String> {
+	let held: BTreeMap<String, &Entry> = (entries.iter())
+		.map(|(held, entry)| (layout.disk(held), entry))
+		.collect();
+	let mut gone: Vec<(&String, &Entry)> = (held.iter())
+		.filter(|(path, _)| !found.contains_key(*path))
+		.map(|(path, entry)| (path, *entry))
+		.collect();
+	if !gone.is_empty() {
+		let numbers: BTreeSet<Number> = (found.iter())
+			.filter(|(path, _)| !held.contains_key(*path))
+			.filter_map(|(_, at)| Number::of(&at.on_disk))
+			.collect();
+		gone.retain(|(_, entry)| (entry.number).is_none_or(|number| !numbers.contains(&number)));
+	}
+	gone.into_iter().map(|(path, _)| path.clone()).collect()
 }
 
 /// Leaves out the changes of a live place's folders that are not due yet. One that something
@@ -849,7 +875,9 @@ impl Library {
 			let unseen = (true, BTreeSet::new());
 			let change = looked.pending(Change::New, from, unseen);
 			compared.pending.push(change);
-		} else if let Some(past) = self.past_version(space, current.entity, &looked.copy)? {
+		} else if let Some(past) =
+			self.past_version(space, current.entity, (&looked.copy, looked.at.away))?
+		{
 			// The copy holds an older version: the space changed since it was written.
 			compared.behind.insert(looked.path.clone());
 			let heads = self.heads_holding(space, current.entity, &past)?;
@@ -869,12 +897,13 @@ impl Library {
 	/// one whose content the store holds: its content then, with the copy's executable bit.
 	/// A value with no content behind it, as any replica of the space may state, an AI
 	/// agent's too, or none but by a key's word, which reading the store's copy tells, makes
-	/// no copy an older version, which an update would write over beyond recall.
+	/// no copy an older version, which an update would write over beyond recall. Of a file on
+	/// demand whose content is `away` nothing would be lost, so its name is enough.
 	pub(super) fn past_version(
 		&self,
 		space: SpaceId,
 		entity: EntityId,
-		copy: &Version,
+		(copy, away): (&Version, bool),
 	) -> Result<Option<Version>, NodeError> {
 		let Version::File { content, .. } = copy else {
 			return Ok(None);
@@ -888,7 +917,8 @@ impl Library {
 			.flat_map(|field| &field.values)
 			.any(|past| past.value.as_content() == Some(*content));
 		let reads = |mut reader| io::copy(&mut reader, &mut io::sink()).is_ok();
-		let held = had && self.space(space)?.open_any(content).is_ok_and(reads);
+		// What a file on demand stands for is as the space has it, wherever its content is.
+		let held = had && (away || self.space(space)?.open_any(content).is_ok_and(reads));
 		Ok(held.then(|| copy.clone()))
 	}
 

@@ -635,6 +635,14 @@ fn mode_text(
 			output,
 			"Live, but no program syncs this library now, so nothing is recorded or written: nib sync --at-login on has one do it from every login"
 		)?,
+		(PlaceMode::OnDemand, Some(program)) => writeln!(
+			output,
+			"On demand: {program} records what you save here, and shows what your other devices record, which takes no space until you open it"
+		)?,
+		(PlaceMode::OnDemand, None) => writeln!(
+			output,
+			"On demand, but no program syncs this library now, so nothing is recorded or shown: nib sync --at-login on has one do it from every login"
+		)?,
 	}
 	Ok(())
 }
@@ -841,7 +849,7 @@ pub(crate) fn status_command<E: Environment>(
 	}
 	let repositories = repositories_here(library, (folder.id, &root), &status, environment)?;
 	status_output((&status, &repositories), (listing, json), output)?;
-	if status.mode == PlaceMode::Live && !json {
+	if status.mode.is_live() && !json {
 		mode_text(status.mode, syncs_for_all(library).as_deref(), output)?;
 	}
 	Ok(())

@@ -354,6 +354,15 @@ pub enum NodeError {
 	/// changed in it, and a pull writes what arrived.
 	#[error("the place of {0} on this device is kept by commits, not live")]
 	PlaceNotLive(String),
+	/// A folder of the disk for files that take no space until a program opens them, which no
+	/// app has registered for that with the system, or registers no more; or a system that has
+	/// no such files.
+	#[error("no app shows files on demand in {} now, so nothing in it is recorded or written", .0.display())]
+	NotOnDemand(PathBuf),
+	/// A place to keep whole on the disk, or by commits, where files have no content on the disk
+	/// yet.
+	#[error("files in {} have no content on this disk; have the app keep them here first", .0.display())]
+	PlaceOnDemand(PathBuf),
 	/// A path of a folder to settle where its copy has no conflict.
 	#[error("{0} has no conflict to settle")]
 	NothingToSettle(String),

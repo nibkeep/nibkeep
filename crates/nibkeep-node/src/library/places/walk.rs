@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use nibkeep_base::{Hash, Hasher};
 
+use super::on_demand::{content_away, is_away};
 use super::pace::Turn;
 use super::paths::{is_reserved, relative_path};
 
@@ -37,6 +38,9 @@ pub(crate) struct Found {
 	/// Which file it is, where the system says: its device and inode on Unix, by which what
 	/// is opened later is checked to be it, and not what a link put in its place.
 	pub(crate) identity: Option<(u64, u64)>,
+	/// Whether its content is not all on the disk, as of a file on demand
+	/// ([`on_demand`](super::on_demand)).
+	pub(crate) away: bool,
 }
 
 #[cfg(test)]
@@ -50,6 +54,7 @@ impl Found {
 			modified: None,
 			executable: None,
 			identity: None,
+			away: false,
 		}
 	}
 }
@@ -377,6 +382,7 @@ pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
 		modified: metadata.modified().ok().and_then(nanos),
 		executable: executable(&metadata),
 		identity: identity(&metadata),
+		away: is_away(&metadata),
 	})
 }
 
@@ -389,6 +395,7 @@ fn found_file(on_disk: &Path, metadata: &fs::Metadata) -> Found {
 		modified: metadata.modified().ok().and_then(nanos),
 		executable: executable(metadata),
 		identity: identity(metadata),
+		away: is_away(metadata),
 	}
 }
 
@@ -425,15 +432,22 @@ pub(crate) fn open_found(found: &Found) -> io::Result<File> {
 }
 
 /// The hash of the content of the file that `found` says is there, read as
-/// [`open_found`] opens it.
+/// [`open_found`] opens it; of a file on demand whose content is not on the disk, the one that
+/// it stands for, so that nothing is brought to tell.
 pub(crate) fn hash_found(found: &Found) -> io::Result<Hash> {
-	hash_of(open_found(found)?)
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(open_found(found)?),
+	}
 }
 
 /// The hash of the content of the file that `found` says is there, as [`hash_found`] tells
 /// it, read as [`SavedFile`] does, unless `turn` is stopped.
 pub(crate) fn hash_saved(found: &Found, turn: Turn<'_>) -> io::Result<Hash> {
-	hash_of(SavedFile::new(found, open_found(found)?, turn)?)
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(SavedFile::new(found, open_found(found)?, turn)?),
+	}
 }
 
 fn hash_of(mut content: impl Read) -> io::Result<Hash> {

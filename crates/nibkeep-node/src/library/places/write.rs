@@ -32,7 +32,7 @@ use super::state::{Current, folders_between, joined, split, stayed};
 use super::walk::{
 	Found, FoundKind, Number, hash_found, is_temporary, look, nanos, open_found, walk,
 };
-use super::{FolderState, MovedCopy, PLACE_TYPES};
+use super::{FolderState, MovedCopy, PLACE_TYPES, PlaceMode, on_demand};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::{
@@ -198,6 +198,52 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Written, NodeError> {
+		self.write_folder_as(
+			space,
+			(folder, PlaceMode::Commits),
+			into,
+			at,
+			(wall_millis, rng),
+		)
+	}
+
+	/// Makes a place on demand of a folder of the space at `into`: a live one, whose files take
+	/// no space on the disk until a program opens them. An app registered the folder at `into`
+	/// for that with the system, and gives the contents.
+	///
+	/// It goes into a folder that holds files too, as [`Library::write_folder`] says, and
+	/// brings nothing to tell what they are where an earlier place left them without their
+	/// content.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NotOnDemand`] if no app registered the folder at `into`, and the
+	/// errors of [`Library::write_folder`].
+	pub fn write_folder_on_demand(
+		&mut self,
+		space: SpaceId,
+		folder: EntityId,
+		into: &Path,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Written, NodeError> {
+		if !on_demand::is_possible_in(into) {
+			return Err(NodeError::NotOnDemand(into.to_path_buf()));
+		}
+		let how = (folder, PlaceMode::OnDemand);
+		self.write_folder_as(space, how, into, FolderPoint::Now, (wall_millis, rng))
+	}
+
+	/// Writes a folder as [`Library::write_folder`] says, with a place of the mode `mode` if it
+	/// becomes this device's copy.
+	fn write_folder_as(
+		&mut self,
+		space: SpaceId,
+		(folder, mode): (EntityId, PlaceMode),
+		into: &Path,
+		at: FolderPoint,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Written, NodeError> {
 		let folder = self.check_folder(space, folder)?;
 		// Taken before the copy is looked for, so that two writes of the folder as it is never
 		// both make one.
@@ -236,10 +282,12 @@ impl Library {
 			apart: &apart,
 		};
 		let is_copy = locked.is_some();
-		let (mut written, taken) = self.write_files(space, place, &state, (held, is_copy))?;
+		let on_demand = mode == PlaceMode::OnDemand;
+		let how = (held, is_copy, on_demand);
+		let (mut written, taken) = self.write_files(space, place, &state, how)?;
 		if is_copy {
 			self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
-			let (kept, operations) = self.new_place(space, folder, &root, rng)?;
+			let (kept, operations) = self.new_place(space, (folder, mode), &root, rng)?;
 			self.commit(space, operations, wall_millis, rng)?;
 			let index = self.index()?;
 			index.forget_place(folder)?;
@@ -271,13 +319,13 @@ impl Library {
 	/// Writes the folders and files of `state` at the place, as [`Library::write_folder`]
 	/// says, taking in what was there, if it `held` anything: what was written, and what the
 	/// index takes in of it. Into a copy, no secret file is written that came into the folder
-	/// from outside.
+	/// from outside; and with `on_demand`, a file is put there without its content.
 	fn write_files(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		state: &FolderState,
-		(held, is_copy): (bool, bool),
+		(held, is_copy, on_demand): (bool, bool, bool),
 	) -> Result<(Written, TakenFromSpace), NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let mut written = Written {
@@ -347,7 +395,16 @@ impl Library {
 				}
 			}
 			let content = state.content(version, state.is_secret(current.entity));
-			match self.write_new(space, place, path, &content) {
+			let shown = if on_demand {
+				self.shown_of(space, state, (path, current.entity, version))?
+			} else {
+				None
+			};
+			let made = match &shown {
+				Some(shown) => self.show_new(space, place, (path, &content), shown),
+				None => self.write_new(space, place, path, &content),
+			};
+			match made {
 				Ok(found) => {
 					written.written.push(path.clone());
 					entries.push((
@@ -433,11 +490,24 @@ impl Library {
 			return Ok(Taken::Copy(Kept::Same, Box::new(same)));
 		}
 		if !same_content(&copy, version)
-			&& let Some(past) = self.past_version(space, entity, &copy)?
+			&& let Some(past) = self.past_version(space, entity, (&copy, found.away))?
 		{
 			let heads = self.heads_holding(space, entity, &past)?;
 			let older = entry(past, found.modified, heads);
 			return Ok(Taken::Copy(Kept::Older, Box::new(older)));
+		}
+		// A file on demand that an earlier place left tells what it was edited from.
+		if let Some(content) = on_demand::version_named(&found.on_disk, entity)
+			&& let from = (Version::File {
+				content,
+				executable: super::compare::is_executable(Some(version)),
+			})
+			&& !same_content(&from, version)
+			&& let Some(from) = self.past_version(space, entity, (&from, true))?
+		{
+			let heads = self.heads_holding(space, entity, &from)?;
+			let edited = entry(from, None, heads);
+			return Ok(Taken::Copy(Kept::Differing, Box::new(edited)));
 		}
 		let edited = entry(version.clone(), None, heads.clone());
 		Ok(Taken::Copy(Kept::Differing, Box::new(edited)))
@@ -1729,15 +1799,42 @@ impl Library {
 		})
 	}
 
-	/// Writes `content` at the path `path` of the place, where nothing is: never through a
-	/// link, outside the place, or into `.nib`, a `.git` or the library's own folder. Returns
-	/// what is there then, or why nothing was written.
+	/// Writes `content` at the path `path` of the place, where nothing is, as
+	/// [`Library::place_new`] does.
 	pub(super) fn write_new(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		path: &str,
 		content: &Content<'_>,
+	) -> Result<Found, String> {
+		Self::place_new(place, path, |target| {
+			let temporary = temporary_for(target, "tree");
+			remove_leftover(&temporary);
+			let made = self
+				.write_temporary(space, content, &temporary)
+				.and_then(|()| {
+					// The copy beside its place is in the place's folder, then, and so is its
+					// place: a link that comes later leads to no such copy.
+					if !goes_through_folders(place.root, target) {
+						return Err(THROUGH_A_LINK.to_owned());
+					}
+					put_in_place(&temporary, target).map_err(|error| not_placed(&error))
+				});
+			if made.is_err() {
+				remove_leftover(&temporary);
+			}
+			made
+		})
+	}
+
+	/// Has `make` make a file or a link at the path `path` of the place, where nothing is, as
+	/// it is given on the disk: never through a link, outside the place, or into `.nib`, a
+	/// `.git` or the library's own folder. Returns what is there then, or why nothing is.
+	pub(super) fn place_new(
+		place: Place<'_>,
+		path: &str,
+		make: impl FnOnce(&Path) -> Result<(), String>,
 	) -> Result<Found, String> {
 		if !path.split('/').all(fits_this_system) {
 			return Err("this system cannot write its name".to_owned());
@@ -1746,32 +1843,16 @@ impl Library {
 			Blocked::Taken => IN_ITS_PLACE.to_owned(),
 			Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
 		};
-		let linked = || "its way goes through a link".to_owned();
 		let target = place_for_new(place.root, path, place.apart).map_err(blocked)?;
 		if let Some(parent) = target.parent() {
 			make_folders(parent).map_err(|error| error.to_string())?;
 			// What made the folders may have raced a link into them.
 			if place_for_new(place.root, path, place.apart).as_ref() != Ok(&target) {
-				return Err(linked());
+				return Err(THROUGH_A_LINK.to_owned());
 			}
 		}
 		arrive(&target);
-		let temporary = temporary_for(&target, "tree");
-		remove_leftover(&temporary);
-		let made = self
-			.write_temporary(space, content, &temporary)
-			.and_then(|()| {
-				// The copy beside its place is in the place's folder, then, and so is its place: a
-				// link that comes later leads to no such copy.
-				if !goes_through_folders(place.root, &target) {
-					return Err(linked());
-				}
-				put_in_place(&temporary, &target).map_err(|error| not_placed(&error))
-			});
-		if made.is_err() {
-			remove_leftover(&temporary);
-		}
-		made?;
+		make(&target)?;
 		look(&target)
 	}
 
@@ -1929,6 +2010,9 @@ pub(super) fn make_folders(folder: &Path) -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// Why a copy was not written where a link is on its way.
+const THROUGH_A_LINK: &str = "its way goes through a link";
 
 /// Why a copy was not written or moved where something else is.
 const IN_ITS_PLACE: &str = "something is in its place";

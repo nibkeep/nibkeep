@@ -9,7 +9,7 @@ A decision is changed here, in place, with its reasons; the page's history keeps
 - **Crates when needed.** The workspace follows the crate map of the [development plan](Plan.md#2-from-layers-to-crates), and a crate is made when a phase first needs it. Libraries live in `crates/` and are named `nibkeep-*`. The crate `nibkeep` has no code of its own: it gives the engine and its API one name. Apps live in `apps/`. The command line is the package `nibkeep-cli` in `apps/nib`, with the binaries `nib` and `nibsync`, as the name `nib` is taken on crates.io.
 - **Dependencies point down.** The crates without I/O (`nibkeep-base`, `nibkeep-time`, `nibkeep-crypto`, `nibkeep-model`, `nibkeep-governance`, `nibkeep-log`, `nibkeep-std`, `nibkeep-files`, `nibkeep-versions`, `nibkeep-sync` and `nibkeep-merge`) touch no disk, network or system clock. They take randomness and time from their caller, so they test quickly and deterministically, and build for phones. A boundary that turns out wrong is changed on purpose, not quietly.
 - **Apps use only the engine's public API,** that of `nibkeep-node`, which the crate `nibkeep` gives at its root. So an app could become a plugin ([P8](Design.md#p8-no-privileged-plugins)).
-- **`unsafe` is forbidden in the workspace,** except in a few marked crates: `nibkeep-sqlite-vfs` (the calls SQLite makes into the encrypting VFS), `nibkeep-bonjour` (Apple's DNS-SD), `nibkeep-drives` (Windows' calls that read a drive's partition table, rename without replacing, read a file out of other programs' way, hear of changes in a folder, and link to one), `nibkeep-end-to-end` (process groups, jobs, terminals and window stations), `nibkeep-generate` (the one call with which `nibkeep-bench` asks Windows for its peak memory), and `nibkeep-plugins` (loading a plugin that it compiled before). Every `unsafe` block says why it is sound.
+- **`unsafe` is forbidden in the workspace,** except in a few marked crates: `nibkeep-sqlite-vfs` (the calls SQLite makes into the encrypting VFS), `nibkeep-bonjour` (Apple's DNS-SD), `nibkeep-drives` (Windows' calls that read a drive's partition table, rename without replacing, read a file out of other programs' way, hear of changes in a folder, link to one, and make files on demand), `nibkeep-end-to-end` (process groups, jobs, terminals and window stations), `nibkeep-generate` (the one call with which `nibkeep-bench` asks Windows for its peak memory), and `nibkeep-plugins` (loading a plugin that it compiled before). Every `unsafe` block says why it is sound.
 - **Fakes** that tests of several crates share are in `nibkeep-testkit`.
 - **All packages are published** but the test and benchmark tools, `nibkeep-testkit`, `nibkeep-generate` and `nibkeep-end-to-end`, and `nibkeep-app` and `nibkeep-plugins`, while their APIs still change freely. Each published package carries copies of the workspace's two licenses, since Cargo packs only what is in a package's own folder.
 - **Files, folders and places stay in `nibkeep-node`,** as their purges must reach their copies in every program. They may move out once the engine records every plain copy NibKeep writes.
@@ -543,8 +543,8 @@ flowchart LR
 ```
 
 - **Every replica keeps every change and key,** and the blobs that no file holds as its content: thumbnails, secret files ([9.5](#95-secret-files)) and pictures in fields. They are small, or the person's most guarded files, and every device shows them.
-- **An archive node keeps every version of every file,** as blobs, recipes and packs ([15.2](#152-versions)), except the contents that only files kept in place hold ([9.3](#93-storage-policies)). So any archive node alone can serve any file and give the others back what they lose.
-- **An everyday device keeps** the files pinned to it and the files of its places ([15](#15-files-and-folders)), leaving out large ones that the place itself holds. It then keeps the newest and most lately opened other files, current versions only, as long as they fit within its size. A file opened in the last 10 minutes is kept whatever the size, so opening a file fetches it. The order is in the [storage policies specification](spec/policies.md#6-what-a-replica-keeps).
+- **An archive node keeps every version of every file,** as blobs, recipes and packs ([15.2](#152-versions)), except the contents that only files kept in place hold ([9.3](#93-storage-policies)), unless they are pinned to it or in its places. So any archive node alone can serve any file and give the others back what they lose.
+- **An everyday device keeps** the files pinned to it and the files of its places ([15](#15-files-and-folders)), but for those on demand ([15.9](#159-files-on-demand)), leaving out large ones that the place itself holds. It then keeps the newest and most lately opened other files, current versions only, as long as they fit within its size. A file opened in the last 10 minutes is kept whatever the size, so opening a file fetches it. The order is in the [storage policies specification](spec/policies.md#6-what-a-replica-keeps).
 - **While no device of a space is an archive node,** every replica keeps every blob of the space, so nobody who never marks one loses a copy. Once one is, the everyday devices keep only theirs, and the archive nodes meet the policies.
 - **A device's size** is set by the person in the personal space (`org.nibkeep.keeps-up-to`; `nib device mark --keeps SIZE`, or `--keeps default`). Without one, a computer keeps up to a tenth of its disk, and a phone keeps thumbnails alone, as its photos stay in its own gallery.
 - **Pins** are the person's too, in the personal space, so other members never see them (`org.nibkeep.pinned`; `nib file pin FILE [--device NAME]` and `nib file unpin FILE`). A file is pinned only to a device that holds its space ([13.10](#1310-devices-that-choose-their-spaces)).
@@ -1260,6 +1260,29 @@ Two versions of a text file made apart merge three ways in `nibkeep-merge`, by r
 - **The diff is the crate's own,** Myers' algorithm in linear space, as which of several shortest diffs it finds decides what merges, and must not change with another crate's version. `nib diff` and `blame` use it too.
 - **Its limits are of size, never of time.** A search of `n` tokens takes at most `max(256, √n)` rounds, past which it splits where it reached furthest, as Git's diff does, and one merge takes at most 2²⁶ steps, past which what is left is one change. So the work of a merge has a bound whatever another device wrote, and every replica finds the same.
 
+### 15.9 Files on demand
+
+A *place on demand* is a live place ([15.4](#154-live-places)) whose files take no space until a program opens them ([specification](spec/files.md#places-on-demand)). So a computer shows a whole library that is larger than its disk.
+
+```mermaid
+flowchart LR
+    space["The space:<br/>files and versions"] -->|"a pass writes placeholders,<br/>records what was saved"| folder["The folder on the disk"]
+    program["A program<br/>opens a file"] --> folder
+    folder -->|"Windows asks<br/>for the content"| app["The app that<br/>registered the folder"]
+    app -->|"from this device,<br/>or fetched from another"| folder
+```
+
+- **Two programs share the work.** The engine makes placeholders, names them, and records what changed, as in any live place, so `nibsync` keeps the folder in step also while no app runs. An app registers the folder with Windows, and gives the contents: only a connected app can. While none is, reading a file that is away fails at once.
+- **Windows' Cloud Files** are the system's part. Programs may make, read, name, move and replace placeholders in a registered folder with no app connected. The calls are in `nibkeep-drives`, which finds their library when it runs, as not every Windows has it.
+- **No pass reads a file that is away,** as that would bring its content. The name of a placeholder tells which version it is, and Windows tells whether it was edited since. A program cannot edit one before Windows brought the content.
+- **A pass writes a placeholder** where another place gets the file, so what arrives needs no content here. It replaces a file only as it was found, and never one that a program has open for writing. A file that the person keeps on this device stays kept, and gets the new content if this device holds it. If not, the app brings it.
+- **At its end a pass names what was saved,** and the index notes which files have their names, so later passes ask about no other.
+- **Deletions wait 10 seconds** after the last file went, not 2. When an app stops showing a folder, Windows first takes the files that are away, one by one, and only then says that the folder is not registered. In a trial it took 4,000 files in 1.5 seconds, and called the folder registered until the end. A pass that finds the folder not registered records nothing and says so.
+- **An app that stops showing a folder ends its place first** (`Library::end_place`). Its files are the person's own from then on.
+- **The mode changes** to or from `on-demand` only in a registered folder, and from it only once every file has its content on the disk.
+- **A folder that an earlier place showed** is taken in as it is: the names tell which files are at which versions, and nothing is read.
+- **What the disk frees** is the app's part too: which files give their space back, and when.
+
 ## 16. The engine and `nib`
 
 - **The engine is synchronous:** a `Library` opens a replica and does what programs need. `nibsync` runs a thread per library, and no async handle has been needed.
@@ -1366,7 +1389,7 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 - **Saves kept on the device.** Each save in a place is to be kept at once, encrypted, on the device that made it, whether a version is recorded or not. It needs no signature and no sync, and is a recipe over what is there. In a place by commits this is the staging area, without an `add`: a client shows the saves since the last commit, and any can be brought back. Work that is not committed never goes; of the rest, the oldest go only once they take more than a twentieth of the disk. A purge reaches them.
 - **A copy of uncommitted work for a broken disk,** sealed for the person's own devices as one record that each newer one replaces. Other members of the space never receive it.
 - **Hashes of parts for transfer.** BLAKE3 builds a blob's hash as a tree of the hashes of its parts. So a sender can give them, 32 bytes for each MiB, the receiver checks that they make the hash it knows, and then checks each part as it comes. It fetches a wrong part again alone, takes parts from several devices at once, and plays a video while it arrives.
-- **Files on demand** in a place: a file as a placeholder until it is opened, through the platform's file provider.
+- **Files on demand on other systems than Windows** ([15.9](#159-files-on-demand)), through the platform's file provider.
 - **Derived data beyond thumbnails** ([9.8](#98-thumbnails)): previews, transcodes, transcripts and extracted text, each linked to its original, with corrections kept as ordinary data.
 - **Views and collections beyond lists:** saved queries with a presentation (list, table, gallery, board, calendar, map, folder tree). Storage rules will be written as such queries too.
 - **Relays,** so that devices that never meet on one network sync, in phase 8.

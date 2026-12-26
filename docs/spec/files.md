@@ -283,9 +283,9 @@ A *place* is where a device keeps a folder of a space, or the whole space, on it
 | `std.place-of` | Reference | The folder, or the top for the whole space |
 | `std.on-device` | Reference | The device |
 | `std.path` | Text | The full path of the folder on the device |
-| `std.place-mode` | Text | A code: `live` or `commits` |
+| `std.place-mode` | Text | A code: `live`, `on-demand` or `commits` |
 
-A place counts only on the replica that recorded it. Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked.
+A place counts only on the replica that recorded it. Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked. What this section says of a live place holds for one on demand too, which [differs](#places-on-demand) in what it writes.
 
 | | `live` | `commits` |
 | --- | --- | --- |
@@ -308,6 +308,29 @@ A place counts only on the replica that recorded it. Another replica's statement
 - A place writes nothing after which its disk would have less than 1 GiB free.
 
 How a place is read and written safely is in the [technical design](../Technical-design.md#151-places). What the replica remembers of its places is in [Storage](storage.md#15-places), and is never synced.
+
+### Places on demand
+
+A place on demand is a live place whose files take no space on the disk until a program opens them. A *placeholder* stands for each: the system shows its name, size and time, and asks an app for the content when a program reads it. The app registers the folder with the system for that.
+
+- **What is a placeholder.** A replica writes a file there as one, whether or not it holds the content. It writes whole:
+  - a secret file;
+  - a text that it merged from branches, as no version holds that;
+  - a `.nibignore` or `.nibsecret` file, as programs read these unasked;
+  - a file that the person keeps on the device, if the replica holds its content.
+- **The name of a placeholder** says what it stands for, so that no program reads one to find out. It is text in three lines, with a line feed between them: `nibkeep-files/1`, the entity's ID, and the content hash of the version. The last line is empty for a folder, and for a file whose content only the disk or the space's secrets have.
+- **A file that was saved there** is a file as any, until its version is recorded. Then it gets its name, and may give its space back.
+- **A placeholder that was not edited holds the content of its name.** A replica records one at a new path, or one that names another version, without its content, if the space has an ordinary blob key, a recipe or a pack for that content. Otherwise it reads the file.
+- **What goes with the app is no deletion.** A system may take the placeholders away once no app shows the folder. So a replica records no deletion there while more files go, nor once no app has the folder registered.
+- **It asks for no content.** The files of such a place are not among those that a device keeps for its places ([Storage policies](policies.md#6-what-a-replica-keeps)).
+
+For example, the version with the content `abc` of the file `0190a5c4-7f00-7000-8000-000000000001`:
+
+```text
+nibkeep-files/1
+0190a5c4-7f00-7000-8000-000000000001
+blake3:6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+```
 
 ## 10. Test vectors
 

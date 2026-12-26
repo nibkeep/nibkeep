@@ -26,6 +26,11 @@ const FIRST_REST: Duration = Duration::from_secs(2);
 /// How long after the last save the saving counts as over, and what it left is recorded.
 const LAST_REST: Duration = Duration::from_secs(30);
 
+/// How long a place on demand goes without another file gone before those that are gone count
+/// as deleted. When an app stops showing the folder, Windows takes the files that are away one
+/// by one, some thousands in a second, and says only at the end that no app shows it.
+const GONE_REST: Duration = Duration::from_secs(10);
+
 /// The gaps between the versions of a file while saves go on. The last one stays.
 const GAPS: [Duration; 6] = [
 	Duration::from_secs(30),
@@ -61,6 +66,9 @@ pub struct Paces {
 	state: Option<(Basis, FolderState)>,
 	/// The Git repositories in it.
 	repositories: SeenRepositories,
+	/// In a place on demand, the files that were gone at the last look, by path, and since when
+	/// no more of them are.
+	gone: Option<(BTreeSet<String>, Instant)>,
 }
 
 /// What tells that Git may say something else of a repository than before: how its `HEAD`, its
@@ -196,6 +204,13 @@ impl Pace {
 		is_saved
 	}
 
+	/// Has a file that is gone from a place on demand rest since no more files are.
+	fn wait_with_others(&mut self, since: Instant) {
+		self.least_rest = GONE_REST;
+		self.since = self.since.max(since);
+		self.free = self.free.max(since);
+	}
+
 	/// When the file is due, if it stays as it is, and no program has it open for writing.
 	fn due_at(&self) -> Instant {
 		let rested = self.since + self.least_rest;
@@ -283,6 +298,8 @@ pub(super) struct Pacing<'a> {
 	paces: Option<RefCell<&'a mut Paces>>,
 	now: Instant,
 	limits: Limits<'a>,
+	/// Whether the place is one on demand.
+	on_demand: bool,
 }
 
 impl<'a> Pacing<'a> {
@@ -296,7 +313,23 @@ impl<'a> Pacing<'a> {
 			}
 			RefCell::new(paces)
 		});
-		Self { paces, now, limits }
+		Self {
+			paces,
+			now,
+			limits,
+			on_demand: false,
+		}
+	}
+
+	/// The same, in a place on demand if `on_demand` says so.
+	pub(super) const fn in_place_on_demand(mut self, on_demand: bool) -> Self {
+		self.on_demand = on_demand;
+		self
+	}
+
+	/// Whether the place is one on demand.
+	pub(super) const fn is_on_demand(&self) -> bool {
+		self.on_demand
 	}
 
 	/// Whether it takes what the folders list of the files, rather than look at each.
@@ -327,6 +360,24 @@ impl<'a> Pacing<'a> {
 		self.limits.turn()
 	}
 
+	/// Takes in which files of a place on demand are gone, by path, and moved nowhere in it,
+	/// before it is asked whether their deletions are due.
+	pub(super) fn set_gone(&self, gone: BTreeSet<String>) {
+		if let Some(paces) = &self.paces {
+			let mut paces = paces.borrow_mut();
+			let since = match &paces.gone {
+				Some((before, since)) if gone.is_subset(before) => *since,
+				_ => self.now,
+			};
+			paces.gone = Some((gone, since));
+		}
+	}
+
+	/// Whether all that was saved is recorded at once.
+	pub(super) const fn is_at_once(&self) -> bool {
+		self.paces.is_none()
+	}
+
 	/// Whether the change of a file is due to be recorded: `found` is what is there now,
 	/// if it is not gone.
 	pub(super) fn is_due(&self, path: &str, found: Option<&Found>) -> bool {
@@ -335,9 +386,16 @@ impl<'a> Pacing<'a> {
 		};
 		let facts = found.map(|found| (found.size, found.modified));
 		let mut paces = paces.borrow_mut();
-		let Paces { files, open, .. } = &mut **paces;
+		let Paces {
+			files, open, gone, ..
+		} = &mut **paces;
 		let pace = (files.entry(path.to_owned())).or_insert_with(|| Pace::new(facts, self.now));
 		let is_saved = pace.look(facts, TELLS_WRITERS || open.is_some(), self.now);
+		if let Some((gone, since)) = gone
+			&& gone.contains(path)
+		{
+			pace.wait_with_others(*since);
+		}
 		let is_due = self.now >= pace.due_at();
 		if is_due || (is_saved && pace.open.is_some()) {
 			let is_open = found.is_some_and(|found| match open {
@@ -502,6 +560,32 @@ mod tests {
 
 	fn paced(paces: &mut Paces, now: Instant) -> Pacing<'_> {
 		Pacing::begin(Some((paces, now)), Limits::default())
+	}
+
+	#[test]
+	fn files_gone_from_a_place_on_demand_wait_until_no_more_are() {
+		let start = Instant::now();
+		let mut paces = Paces::new();
+		let mut due = Vec::new();
+		// One goes each second for three minutes, and then no more.
+		for second in 0..200 {
+			let pacing = paced(&mut paces, start + Duration::from_secs(second));
+			let gone: BTreeSet<String> = (0..=second.min(180)).map(|n| n.to_string()).collect();
+			pacing.set_gone(gone.clone());
+			let now: Vec<bool> = gone.iter().map(|path| pacing.is_due(path, None)).collect();
+			pacing.end();
+			if now.contains(&true) {
+				assert!(!now.contains(&false), "all are due together");
+				due.push(second);
+			} else {
+				let next = paces.next_look().expect("they wait");
+				assert_eq!(
+					next,
+					start + Duration::from_secs(second.min(180)) + GONE_REST
+				);
+			}
+		}
+		assert_eq!(due.first(), Some(&190));
 	}
 
 	/// When, in seconds from the start, a file is recorded that is saved at these seconds, by

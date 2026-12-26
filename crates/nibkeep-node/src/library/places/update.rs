@@ -121,6 +121,8 @@ struct Here<'a> {
 	/// Whether the place is live, so that nobody is asked: a copy whose changes are not
 	/// recorded yet stays as it is, and nothing is left as a conflict.
 	live: bool,
+	/// Whether its files are on demand.
+	on_demand: bool,
 	/// What is still being saved in a live place, by path, to which nothing is brought yet.
 	resting: &'a BTreeSet<String>,
 	read_at: i64,
@@ -219,6 +221,32 @@ fn entry_now(
 		parts: here.state.parts_of(arrival.entity),
 		arrivals,
 	}
+}
+
+/// Notes that a live place holds what arrived, a `version` built on `heads`: its copy was as
+/// `mine` says before, and was written, if it says so.
+fn arrived(
+	here: &Here<'_>,
+	arrival: &Arriving,
+	(mine, wrote): (&Mine, bool),
+	(version, heads): (Version, BTreeSet<StatementId>),
+	(updated, changes): (&mut Updated, &mut Changes),
+) {
+	let merges = (here.state.branched.get(&arrival.entity)).is_some_and(|branched| !branched.clash);
+	if wrote && merges {
+		updated.merged.push(arrival.at.clone());
+	} else if wrote {
+		updated.written.push(arrival.at.clone());
+	}
+	let arrivals = match &arrival.entry {
+		Some(entry) if wrote && mine.found.is_some() => {
+			entry.arrivals.with(here.read_at, &mine.before)
+		}
+		Some(entry) if !wrote => entry.arrivals.clone(),
+		_ => Arrivals::default(),
+	};
+	let entry = entry_now(here, arrival, (version, true), (heads, arrivals));
+	changes.set.push((arrival.path.clone(), entry));
 }
 
 /// Whether a file of an unsettled conflict of files at one path is no longer there, as once
@@ -386,18 +414,22 @@ impl Library {
 	) -> Result<Updated, NodeError> {
 		let _locked = self.lock_places()?;
 		let kept = self.kept_at(space, folder)?;
-		let live = kept.mode == PlaceMode::Live;
-		self.update_in(space, (folder, kept.directory), (live, None), (agreed, cut))
+		self.update_in(
+			space,
+			(folder, kept.directory),
+			(kept.mode, None),
+			(agreed, cut),
+		)
 	}
 
-	/// Updates the copy of a folder at `root`, `live` or by commits, as
+	/// Updates the copy of a folder at `root`, kept in step as `mode` says, as
 	/// [`Library::update_place_with`] does, but brings nothing to what a pacing says is still
 	/// being saved. The caller holds the lock of the places.
 	pub(super) fn update_in(
 		&self,
 		space: SpaceId,
 		(folder, root): (EntityId, PathBuf),
-		(live, pacing): (bool, Option<&Pacing<'_>>),
+		(mode, pacing): (PlaceMode, Option<&Pacing<'_>>),
 		(agreed, cut): (bool, Option<usize>),
 	) -> Result<Updated, NodeError> {
 		let index = self.index()?;
@@ -421,7 +453,8 @@ impl Library {
 			index: &index,
 			state: &state,
 			whole: index.knows(folder)?,
-			live,
+			live: mode.is_live(),
+			on_demand: mode == PlaceMode::OnDemand,
 			resting: &compared.resting,
 			read_at: nanos(SystemTime::now()).unwrap_or(0),
 		};
@@ -849,6 +882,29 @@ impl Library {
 			updated.kept.push((arrival.at.clone(), why.to_owned()));
 			return Ok(());
 		}
+		let shown = if here.on_demand {
+			self.shown_of(here.space, state, (&arrival.at, entity, &version))?
+		} else {
+			None
+		};
+		if let Some(shown) = shown
+			&& !same
+		{
+			let content = state.content(&version, arrival.secret);
+			let made = match &mine.found {
+				Some(found) => self.show_over(here.space, (found, &content), &shown),
+				None => (self.show_new(here.space, here.place, (&arrival.at, &content), &shown))
+					.map(drop),
+			};
+			match made {
+				Ok(()) => {
+					let copy = (mine, true);
+					arrived(here, arrival, copy, (version, heads), (updated, changes));
+				}
+				Err(why) => updated.skipped.push((arrival.at.clone(), why)),
+			}
+			return Ok(());
+		}
 		let piece = if branched.is_some_and(|branched| branched.missing) {
 			None
 		} else if branched.is_some_and(|branched| branched.clash) {
@@ -869,20 +925,13 @@ impl Library {
 				return Ok(());
 			}
 		};
-		if wrote && branched.is_some_and(|branched| !branched.clash) {
-			updated.merged.push(arrival.at.clone());
-		} else if wrote {
-			updated.written.push(arrival.at.clone());
-		}
-		let arrivals = match &arrival.entry {
-			Some(entry) if wrote && mine.found.is_some() => {
-				entry.arrivals.with(here.read_at, &mine.before)
-			}
-			Some(entry) if !wrote => entry.arrivals.clone(),
-			_ => Arrivals::default(),
-		};
-		let entry = entry_now(here, arrival, (version, true), (heads, arrivals));
-		changes.set.push((arrival.path.clone(), entry));
+		arrived(
+			here,
+			arrival,
+			(mine, wrote),
+			(version, heads),
+			(updated, changes),
+		);
 		Ok(())
 	}
 
@@ -1067,7 +1116,17 @@ impl Library {
 			return;
 		}
 		let content = state.content(&version, arrival.secret);
-		match self.write_new(here.space, here.place, at, &content) {
+		let shown = if here.on_demand {
+			self.shown_of(here.space, state, (at, arrival.entity, &version))
+		} else {
+			Ok(None)
+		};
+		let made = match shown {
+			Ok(Some(shown)) => self.show_new(here.space, here.place, (at, &content), &shown),
+			Ok(None) => self.write_new(here.space, here.place, at, &content),
+			Err(error) => Err(error.to_string()),
+		};
+		match made {
 			Ok(found) => {
 				updated.written.push(at.clone());
 				changes.set.push((path.clone(), entry(&found)));
@@ -1605,7 +1664,8 @@ fn clash_of(ours: &Piece, theirs: &Piece, mergeable: bool) -> Clashed {
 
 /// What a copy holds, as a merge takes it.
 pub(super) fn piece_found(found: &Found, holds: &Version) -> Result<Piece, NodeError> {
-	if found.kind != FoundKind::File || found.size > READ_LIMIT {
+	// Nothing is brought to merge it: where files are on demand, what is away is not edited.
+	if found.kind != FoundKind::File || found.size > READ_LIMIT || found.away {
 		return Ok(Piece::whole(holds));
 	}
 	let mut bytes = Vec::new();

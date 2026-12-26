@@ -298,6 +298,7 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 
 - **An editor that holds an older version of a file that merges whole,** such as a picture, and saves its own changes to it, replaces what arrived meanwhile, which stays in the history alone. So does a save of an older text that also changes the lines that arrived. *Mitigation:* what the system knows of a program that has had the file open since before the arrival.
 - **On macOS and Android, a file may be recorded half-written,** if the program that writes it pauses for longer than the file must rest: 2 seconds, or a minute over 100 MB. The whole file is recorded once the program is done. So on Linux, where the system tells nothing of a folder, as on some network drives, or of one with more folders than its limit on watches.
+- **No command of `nib` ends a place.** The app that showed a folder [on demand](Technical-design.md#159-files-on-demand) ends its place. Where the app was removed without that, the place stays, and a command there only says that no app shows its files. *Mitigation:* a command that ends a place, and leaves the files.
 
 ### Places by commits
 

@@ -27,7 +27,7 @@ use super::repositories::GitReader;
 use super::state::{FolderState, joined, split};
 use super::update::piece_found;
 use super::walk::{FoundKind, nanos};
-use super::{Change, Commit, Committed, Kept, PLACE_TYPES, PlaceChange, PlaceMode};
+use super::{Change, Commit, Committed, Kept, PLACE_TYPES, PlaceChange, PlaceMode, on_demand};
 use super::{SettledClash, Updated};
 use crate::library::Library;
 use crate::{MemberRole, NodeError};
@@ -153,6 +153,8 @@ struct Passing<'a, 'p> {
 	pacing: &'a Pacing<'p>,
 	/// What reads Git, unless the commit says it, or nothing does.
 	git: Option<&'a GitReader>,
+	/// The place's mode, a live one.
+	mode: PlaceMode,
 }
 
 /// What a live place's comparison leaves to record.
@@ -225,19 +227,21 @@ impl Library {
 		let Kept {
 			directory, mode, ..
 		} = self.kept_at(space, folder)?;
-		if mode != PlaceMode::Live {
+		if !mode.is_live() {
 			return Err(NodeError::PlaceNotLive(directory.display().to_string()));
 		}
 		let mut commit = Commit::new(None).leaving_secrets();
 		if keeping.agreed {
 			commit = commit.with_force();
 		}
-		let pacing = Pacing::begin(keeping.paces, keeping.limits);
+		let pacing = Pacing::begin(keeping.paces, keeping.limits)
+			.in_place_on_demand(mode == PlaceMode::OnDemand);
 		let how = Passing {
 			commit: &commit,
 			asked: false,
 			pacing: &pacing,
 			git: keeping.git,
+			mode,
 		};
 		let passed = self.pass(space, (folder, &directory), &how, (wall_millis, rng));
 		pacing.end();
@@ -250,7 +254,7 @@ impl Library {
 	pub(super) fn commit_live(
 		&mut self,
 		space: SpaceId,
-		(folder, root): (EntityId, &Path),
+		(folder, root, mode): (EntityId, &Path, PlaceMode),
 		commit: &Commit<'_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Committed, NodeError> {
@@ -259,6 +263,7 @@ impl Library {
 			asked: true,
 			pacing: &Pacing::begin(None, Limits::default()),
 			git: None,
+			mode,
 		};
 		let (_, mut committed) =
 			self.pass(space, (folder, root), &how, (wall_millis, &mut *rng))?;
@@ -281,6 +286,24 @@ impl Library {
 	/// One pass of a live place: what [`Library::keep_in_step`] does, with what it recorded as
 	/// a commit lists it.
 	fn pass(
+		&mut self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		how: &Passing<'_, '_>,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<(KeptInStep, Committed), NodeError> {
+		let (mut kept, committed) =
+			self.record_and_bring(space, (folder, root), how, (wall_millis, rng))?;
+		if how.mode == PlaceMode::OnDemand {
+			let index = self.index()?;
+			kept.unfinished |=
+				self.name_what_it_holds(space, (folder, root), &index, how.pacing)?;
+		}
+		Ok((kept, committed))
+	}
+
+	/// Records what was saved in a live place, and writes what arrived.
+	fn record_and_bring(
 		&mut self,
 		space: SpaceId,
 		(folder, root): (EntityId, &Path),
@@ -329,7 +352,7 @@ impl Library {
 		kept.updated = self.update_in(
 			space,
 			at,
-			(true, Some(how.pacing)),
+			(how.mode, Some(how.pacing)),
 			(how.commit.force, None),
 		)?;
 		kept.unfinished |= kept.updated.unfinished;
@@ -385,6 +408,7 @@ impl Library {
 			asked,
 			pacing,
 			git,
+			mode,
 		}: &Passing<'_, '_>,
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Saves, NodeError> {
@@ -395,6 +419,9 @@ impl Library {
 		let read_new = !purged.is_empty();
 		let looking = (&purged, read_new, Some(pacing));
 		let mut compared = self.compare_due(space, (folder, root), &state, &index, looking)?;
+		if mode == PlaceMode::OnDemand {
+			self.check_shown(root, &compared, pacing)?;
+		}
 		let mut saves = Saves {
 			resting: compared.resting.iter().cloned().collect(),
 			skipped: std::mem::take(&mut compared.skipped),
@@ -483,6 +510,26 @@ impl Library {
 		}
 		saves.committed.left = left;
 		Ok(saves)
+	}
+
+	/// Checks that an app still shows a folder on demand, once a pass looked at it. One that
+	/// stops has the system take the files that are away, and none of that is a deletion of the
+	/// person's.
+	fn check_shown(
+		&self,
+		root: &Path,
+		compared: &Compared,
+		pacing: &Pacing<'_>,
+	) -> Result<(), NodeError> {
+		let deletes = (compared.pending.iter()).any(|each| each.change == Change::Deleted);
+		// Where a pacing waits, no deletion is due while files go.
+		let looks_twice = pacing.is_at_once() && deletes;
+		if (looks_twice && on_demand::loses_files(root, &compared.left_out, &self.apart()))
+			|| !on_demand::is_possible_in(root)
+		{
+			return Err(NodeError::NotOnDemand(root.to_path_buf()));
+		}
+		Ok(())
 	}
 
 	/// What a live place records of what changed in it, and what waits. A deletion of what

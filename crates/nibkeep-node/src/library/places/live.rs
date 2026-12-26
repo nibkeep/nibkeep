@@ -11,10 +11,11 @@ use std::path::PathBuf;
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::Value;
-use nibkeep_std::{PLACE_COMMITS, PLACE_LIVE, PLACE_MODE};
+use nibkeep_std::{PLACE_COMMITS, PLACE_LIVE, PLACE_MODE, PLACE_ON_DEMAND};
 
 use super::PLACE_TYPES;
-use super::commit::replacing;
+use super::commit::{deleting, replacing};
+use super::on_demand;
 use crate::NodeError;
 use crate::library::Library;
 
@@ -25,6 +26,9 @@ use crate::library::Library;
 pub enum PlaceMode {
 	/// By itself: every save is recorded, and what arrives is written.
 	Live,
+	/// As a live one, with files that take no space on the disk until a program opens them, in
+	/// a folder that an app registered with the system for that.
+	OnDemand,
 	/// As the person says: a commit records, and a pull writes.
 	#[default]
 	Commits,
@@ -36,6 +40,7 @@ impl PlaceMode {
 	pub const fn code(self) -> &'static str {
 		match self {
 			Self::Live => PLACE_LIVE,
+			Self::OnDemand => PLACE_ON_DEMAND,
 			Self::Commits => PLACE_COMMITS,
 		}
 	}
@@ -44,11 +49,17 @@ impl PlaceMode {
 	/// this version does not know.
 	#[must_use]
 	pub fn of_code(code: &str) -> Self {
-		if code == PLACE_LIVE {
-			Self::Live
-		} else {
-			Self::Commits
+		match code {
+			PLACE_LIVE => Self::Live,
+			PLACE_ON_DEMAND => Self::OnDemand,
+			_ => Self::Commits,
 		}
+	}
+
+	/// Whether the place keeps itself in step: it is live, on demand or not.
+	#[must_use]
+	pub const fn is_live(self) -> bool {
+		matches!(self, Self::Live | Self::OnDemand)
 	}
 }
 
@@ -61,7 +72,7 @@ impl Library {
 	pub fn live_places(&self, space: SpaceId) -> Result<BTreeMap<EntityId, PathBuf>, NodeError> {
 		let places = self.places_here(space)?;
 		Ok((places.into_iter())
-			.filter(|(_, kept)| kept.mode == PlaceMode::Live)
+			.filter(|(_, kept)| kept.mode.is_live())
 			.map(|(folder, kept)| (folder, kept.directory))
 			.collect())
 	}
@@ -99,7 +110,10 @@ impl Library {
 	///
 	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device,
 	/// [`NodeError::PlaceUnsettled`] if one is to become live while conflicts in it wait for
-	/// the person, as nobody is asked there, and an error if saving fails.
+	/// the person, as nobody is asked there, [`NodeError::NotOnDemand`] if files on demand are
+	/// asked for or given up in a folder that no app has registered for them,
+	/// [`NodeError::PlaceOnDemand`] if files in it have no content on the disk, and an error if
+	/// saving fails.
 	pub fn set_place_mode(
 		&mut self,
 		space: SpaceId,
@@ -116,7 +130,18 @@ impl Library {
 			.remove(&folder)
 			.ok_or_else(|| NodeError::NoPlaceHere(folder.to_string()))?;
 		let index = self.index()?;
-		if mode == PlaceMode::Live {
+		if mode != kept.mode && (mode == PlaceMode::OnDemand || kept.mode == PlaceMode::OnDemand) {
+			// Where its folder is registered no more, the system took the files that were away.
+			if !on_demand::is_possible_in(&kept.directory) {
+				return Err(NodeError::NotOnDemand(kept.directory));
+			}
+			if mode != PlaceMode::OnDemand
+				&& on_demand::holds_any_away(&kept.directory, &self.apart())
+			{
+				return Err(NodeError::PlaceOnDemand(kept.directory));
+			}
+		}
+		if mode.is_live() {
 			let unsettled: Vec<String> = (index.conflicts(folder)?.into_iter())
 				.filter(|(_, conflict)| !conflict.settled)
 				.map(|(path, _)| path)
@@ -134,6 +159,33 @@ impl Library {
 		}
 		kept.mode = mode;
 		index.keep_place(space, folder, &kept)
+	}
+
+	/// Ends the place of a folder on this device, and returns where it was: its record goes,
+	/// and from then on its files are the person's own, which nothing records or changes. So
+	/// what happens to them deletes nothing in the space.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device, and an
+	/// error if saving fails.
+	pub fn end_place(
+		&mut self,
+		space: SpaceId,
+		folder: EntityId,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<PathBuf, NodeError> {
+		self.check_not_revoked(space)?;
+		let _locked = self.lock_places()?;
+		let folder = self.space(space)?.stored.log().state().canonical(folder)?;
+		let kept = self
+			.places_here(space)?
+			.remove(&folder)
+			.ok_or_else(|| NodeError::NoPlaceHere(folder.to_string()))?;
+		self.commit(space, vec![deleting(kept.place, rng)], wall_millis, rng)?;
+		self.index()?.forget_place(folder)?;
+		Ok(kept.directory)
 	}
 
 	/// The mode that this replica stated in a place's record; `None` if it stated none, or

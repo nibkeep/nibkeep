@@ -51,6 +51,8 @@ mod place_homes;
 mod place_in_step;
 mod place_links;
 mod place_live;
+#[cfg(windows)]
+mod place_on_demand;
 mod place_secrets;
 mod places;
 mod planner;

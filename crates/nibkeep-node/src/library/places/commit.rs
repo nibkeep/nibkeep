@@ -22,7 +22,7 @@ use nibkeep_std::{
 	PARENT_FOLDER, PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK,
 	UP_TO,
 };
-use nibkeep_store::Before;
+use nibkeep_store::{Before, StoreError};
 use nibkeep_time::Edtf;
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
@@ -33,7 +33,7 @@ use super::pace::Turn;
 use super::repositories::{GitRepository, Plan, Scope};
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
-use super::{Change, Commit, Committed, PlaceChange, Purged};
+use super::{Change, Commit, Committed, PlaceChange, Purged, on_demand};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
@@ -794,6 +794,12 @@ impl Library {
 		(secret, before, turn): (bool, Option<Before<'_>>, Option<Turn<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Sealed, NodeError> {
+		if at.away
+			&& !secret
+			&& let Some(sealed) = self.sealed_elsewhere(space, at)?
+		{
+			return Ok(sealed);
+		}
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let file = open_found(at).map_err(NodeError::file(&at.on_disk))?;
 		let metadata = file.metadata().map_err(NodeError::file(&at.on_disk))?;
@@ -806,12 +812,19 @@ impl Library {
 			head: Vec::new(),
 			position: 0,
 		};
-		let (hash, size) = if let Some(before) = before {
-			self.keep_version(space, (&mut reading, before), wall_millis, rng)?
+		let sealed = if let Some(before) = before {
+			self.keep_version(space, (&mut reading, before), wall_millis, rng)
 		} else {
-			let hash = self.seal_blob(space, (&mut reading, secret), wall_millis, rng)?;
-			(hash, reading.position)
+			self.seal_blob(space, (&mut reading, secret), wall_millis, rng)
+				.map(|hash| (hash, reading.position))
 		};
+		let (hash, size) = sealed.map_err(|error| match error {
+			// Its content could not be brought now, as where no app gives it.
+			NodeError::Store(StoreError::Io(error)) if at.away => {
+				NodeError::file(&at.on_disk)(error)
+			}
+			error => error,
+		})?;
 		Ok(Sealed {
 			hash,
 			size,
@@ -820,6 +833,41 @@ impl Library {
 			media_type: infer::get(&reading.head).map(|kind| kind.mime_type().to_owned()),
 			executable_here: at.executable,
 		})
+	}
+
+	/// What the file on demand that `at` found stands for, as if it were read, if the space
+	/// knows that content: one that an app put there, as an older version that the person
+	/// restored, or that the person took out of the place and back.
+	fn sealed_elsewhere(&self, space: SpaceId, at: &Found) -> Result<Option<Sealed>, NodeError> {
+		let Some(hash) = on_demand::content_away(at) else {
+			return Ok(None);
+		};
+		let open = self.space(space)?;
+		if !open.stored.is_known(&hash, &open.keys)? {
+			return Ok(None);
+		}
+		// What kind of file it is tells its bytes, or else the file that it was put there for.
+		let media_type = match on_demand::name_at(&at.on_disk) {
+			Some((name, _)) => (open
+				.stored
+				.log()
+				.state()
+				.current(name.entity, &MEDIA_TYPE)?)
+			.into_iter()
+			.find_map(|statement| match &statement.value {
+				Value::Text(media_type) => Some(media_type.clone()),
+				_ => None,
+			}),
+			None => None,
+		};
+		Ok(Some(Sealed {
+			hash,
+			size: at.size,
+			modified: at.modified,
+			read_at: nanos(SystemTime::now()).unwrap_or(0),
+			media_type,
+			executable_here: at.executable,
+		}))
 	}
 
 	/// Adds to what a commit records its new and moved folders, each after the one it is in.

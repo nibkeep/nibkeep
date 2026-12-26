@@ -108,6 +108,26 @@ fn an_archive_node_keeps_every_file_but_those_kept_in_place() {
 }
 
 #[test]
+fn an_archive_node_keeps_a_file_kept_in_place_that_is_pinned_to_it() {
+	let mut devices = Devices::new("planner, archive, pinned", true);
+	let laptop = devices.pair("laptop", None);
+	let (film, content) = devices.add(laptop, "film.mkv", &bytes(3, 7_000));
+	let space = devices.personal();
+	let at = devices.tick();
+	let library = &mut devices.libraries[laptop];
+	let replaceable = library.find_policy(space, "Replaceable");
+	let replaceable = Some(replaceable.expect("installed"));
+	(library.set_policy(space, film, replaceable, at, &mut devices.rng)).expect("sets");
+	let nas = devices.device_of(0);
+	let at = devices.tick();
+	(devices.libraries[laptop].pin_file((space, film), nas, true, at, &mut devices.rng))
+		.expect("pins");
+	devices.sync(laptop, 0);
+	devices.sync(laptop, 0);
+	assert!(devices.holds(0, &content));
+}
+
+#[test]
 fn every_replica_keeps_every_thumbnail_whatever_its_size() {
 	let mut devices = Devices::new("planner, thumbnails", true);
 	let phone = devices.pair("phone", Some(0));
