@@ -38,9 +38,9 @@ mod yielding;
 
 #[cfg(windows)]
 pub use cloud::{
-	Placeholder, PlaceholderFound, is_away, is_kept_here, keep_here, make_placeholder, name_folder,
-	name_placeholder, placeholder_at, register_sync_root, replace_with_placeholder,
-	takes_placeholders, unregister_sync_root,
+	Placeholder, PlaceholderFound, is_away, is_kept_here, keep_here, make_placeholder,
+	make_placeholders, name_folder, name_placeholder, placeholder_at, register_sync_root,
+	replace_with_placeholder, takes_placeholders, unregister_sync_root,
 };
 #[cfg(windows)]
 pub use junction::link_to_folder;

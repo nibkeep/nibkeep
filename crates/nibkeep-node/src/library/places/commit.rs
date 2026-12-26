@@ -449,6 +449,7 @@ impl Library {
 			folder,
 			&Taking {
 				renamed: &moved,
+				named: &[],
 				removed: &removed,
 				set: &set,
 				folders: Some(&after.held),

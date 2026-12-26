@@ -424,6 +424,9 @@ pub(crate) struct Taking<'a> {
 	/// The folders that it holds at another path from now on, with all that is in them, before
 	/// anything else is taken in.
 	pub(crate) renamed: &'a [(String, String)],
+	/// Of a place on demand, the paths in `set` whose files carry the names of what they hold
+	/// already, so that nothing has to open them for that.
+	pub(crate) named: &'a [String],
 	/// The paths whose entries go.
 	pub(crate) removed: &'a [String],
 	/// The entries to set.
@@ -657,16 +660,7 @@ impl Index {
 			.unchecked_transaction()
 			.map_err(database_error)?;
 		for (table, paths) in [("entries", files), ("folders", folders)] {
-			let mut naming = transaction
-				.prepare(&format!(
-					"UPDATE {table} SET named = 1 WHERE folder = ?1 AND path = ?2"
-				))
-				.map_err(database_error)?;
-			for path in paths {
-				naming
-					.execute(params![folder.as_bytes().as_slice(), path])
-					.map_err(database_error)?;
-			}
+			named_in(&transaction, folder, table, paths)?;
 		}
 		transaction.commit().map_err(database_error)
 	}
@@ -1595,6 +1589,7 @@ impl Index {
 			.map_err(database_error)?;
 		renamed_in(&transaction, folder, taking.renamed)?;
 		change_in(&transaction, folder, taking.removed, taking.set)?;
+		named_in(&transaction, folder, "entries", taking.named)?;
 		if let Some(folders) = taking.folders {
 			folders_in(&transaction, folder, folders)?;
 		}
@@ -1730,6 +1725,27 @@ fn taken_in(
 		)
 		.map(drop)
 		.map_err(database_error)
+}
+
+/// Says in a transaction that what `table` has at these paths carries the names of what it
+/// holds.
+fn named_in(
+	transaction: &Transaction<'_>,
+	folder: EntityId,
+	table: &str,
+	paths: &[String],
+) -> Result<(), NodeError> {
+	let mut naming = transaction
+		.prepare(&format!(
+			"UPDATE {table} SET named = 1 WHERE folder = ?1 AND path = ?2"
+		))
+		.map_err(database_error)?;
+	for path in paths {
+		naming
+			.execute(params![folder.as_bytes().as_slice(), path])
+			.map_err(database_error)?;
+	}
+	Ok(())
 }
 
 /// Changes the entries of a folder in a transaction, as [`Index::change`] does.

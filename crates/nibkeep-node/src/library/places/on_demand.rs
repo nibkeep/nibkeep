@@ -10,7 +10,8 @@
 //! [technical design: files on demand]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#159-files-on-demand
 //! [specification: places on demand]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#places-on-demand
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,9 +28,10 @@ use super::pace::Pacing;
 use super::secrecy::is_nibsecret;
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, NIBIGNORE, glance, look};
-use super::write::{Content, Place};
+use super::write::{Content, Place, not_placed};
 use crate::NodeError;
 use crate::library::Library;
+use crate::rename::arrive;
 
 /// The name that a placeholder carries: the file that it stands for, and the content that the
 /// file had then. A folder's names the folder alone, and so does that of a file whose content
@@ -47,6 +49,10 @@ pub struct PlaceholderName {
 /// What every name starts with, so that one of another program, or of a later form, is not
 /// taken for one of these.
 const FORM: &str = "nibkeep-files/1";
+
+/// How many files are put in a folder at once at most, before it is asked whether the time is
+/// over.
+const TOGETHER: usize = 100;
 
 /// How long after a first look a second one tells whether files go from a folder right now.
 const LOOKS_AGAIN_AFTER: Duration = Duration::from_secs(1);
@@ -141,16 +147,30 @@ pub(super) fn version_named(on_disk: &Path, entity: EntityId) -> Option<Hash> {
 	name.content.filter(|_| name.entity == entity)
 }
 
-/// Makes a placeholder at `at`, where nothing is.
-fn make(at: &Path, shown: &Shown) -> io::Result<()> {
+/// Makes placeholders in the folder `folder`, each by its file name there, where nothing is.
+/// Returns how each went, in order.
+fn make_in(folder: &Path, files: &[(&OsStr, &Shown)]) -> io::Result<Vec<io::Result<()>>> {
 	#[cfg(windows)]
 	{
-		let name = shown.name.to_bytes();
-		nibkeep_drives::make_placeholder(at, &placeholder(shown, &name))
+		let names: Vec<Vec<u8>> = (files.iter())
+			.map(|(_, shown)| shown.name.to_bytes())
+			.collect();
+		let placeholders: Vec<_> = (files.iter().zip(&names))
+			.map(|((_, shown), name)| placeholder(shown, name))
+			.collect();
+		let files: Vec<_> = (files.iter().zip(&placeholders))
+			.map(|((file, _), placeholder)| (*file, placeholder))
+			.collect();
+		nibkeep_drives::make_placeholders(folder, &files)
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (at, &shown.name, shown.size, shown.modified);
+		let _ = (
+			folder,
+			files
+				.iter()
+				.map(|(_, shown)| (&shown.name, shown.size, shown.modified)),
+		);
 		Err(io::ErrorKind::Unsupported.into())
 	}
 }
@@ -333,30 +353,127 @@ impl Library {
 		(path, content): (&str, &Content<'_>),
 		shown: &Shown,
 	) -> Result<Found, String> {
-		let found = Self::place_new(place, path, |target| {
-			make(target, shown).map_err(|error| error.to_string())
-		})?;
-		if is_kept_here(&found.on_disk) && self.show_whole(space, &found, content, shown).is_ok() {
-			return look(&found.on_disk);
+		let (folder, name) = split(path);
+		let mut made = self.show_in(space, place, folder, &[(name, content, shown)]);
+		made.pop().unwrap_or_else(|| look(&place.root.join(path)))
+	}
+
+	/// Puts files on demand in the folder at the path `folder` of a place, each with its name
+	/// there, as [`Library::show_new`] does one: the way to the folder is checked, and the
+	/// system is asked, once for all. Returns what is there then of each, or why nothing is, in order.
+	fn show_in(
+		&self,
+		space: SpaceId,
+		place: Place<'_>,
+		folder: &str,
+		files: &[(&str, &Content<'_>, &Shown)],
+	) -> Vec<Result<Found, String>> {
+		let names: Vec<&str> = files.iter().map(|(name, ..)| *name).collect();
+		let (at, targets) = match Self::places_for(place, (folder, &names)) {
+			Ok(places) => places,
+			Err(why) => return files.iter().map(|_| Err(why.clone())).collect(),
+		};
+		let mut to_make = Vec::new();
+		for (target, (.., shown)) in targets.iter().zip(files) {
+			if let Ok(target) = target
+				&& let Some(name) = target.file_name()
+			{
+				arrive(target);
+				to_make.push((name, *shown));
+			}
 		}
-		Ok(found)
+		let made = match make_in(&at, &to_make) {
+			Ok(made) => made,
+			Err(error) => (to_make.iter())
+				.map(|_| Err(io::Error::new(error.kind(), error.to_string())))
+				.collect(),
+		};
+		let mut made = made.into_iter();
+		(targets.into_iter().zip(files))
+			.map(|(target, (_, content, shown))| {
+				let target = target?;
+				if let Some(Err(error)) = made.next() {
+					return Err(not_placed(&error));
+				}
+				let found = look(&target)?;
+				if is_kept_here(&target) && self.show_whole(space, &found, content, shown).is_ok() {
+					return look(&target);
+				}
+				Ok(found)
+			})
+			.collect()
+	}
+
+	/// Puts new files on demand in a place, a folder at a time ([`Library::show_in`]), each as
+	/// `what` says, by its path, file and version, and has `take` take each with what is there
+	/// then, or why nothing is, or with nothing if it is one to write whole
+	/// ([`Library::shown_of`]). It stops once it `is_over`, which is asked with whether
+	/// anything was put there yet, and returns whether it got to all.
+	pub(super) fn show_together<T>(
+		&self,
+		space: SpaceId,
+		(place, state): (Place<'_>, &FolderState),
+		(files, what): (Vec<T>, impl Fn(&T) -> (String, EntityId, Version)),
+		is_over: impl Fn(bool) -> bool,
+		mut take: impl FnMut(T, Option<Result<Found, String>>),
+	) -> bool {
+		let mut folders: BTreeMap<String, Vec<(T, String, EntityId, Version)>> = BTreeMap::new();
+		for file in files {
+			let (path, entity, version) = what(&file);
+			let folder = split(&path).0.to_owned();
+			let of_folder = folders.entry(folder).or_default();
+			of_folder.push((file, path, entity, version));
+		}
+		let mut has_begun = false;
+		for (folder, files) in folders {
+			let mut files = files.into_iter().peekable();
+			while files.peek().is_some() {
+				if is_over(has_begun) {
+					return false;
+				}
+				has_begun = true;
+				let mut together = Vec::new();
+				for (file, path, entity, version) in files.by_ref().take(TOGETHER) {
+					match self.shown_of(space, state, (&path, entity, &version)) {
+						Ok(Some(shown)) => together.push((file, path, version, shown)),
+						Ok(None) => take(file, None),
+						Err(error) => take(file, Some(Err(error.to_string()))),
+					}
+				}
+				let contents: Vec<Content<'_>> = (together.iter())
+					.map(|(_, _, version, _)| state.content(version, false))
+					.collect();
+				let shown: Vec<(&str, &Content<'_>, &Shown)> = (together.iter().zip(&contents))
+					.map(|((_, path, _, shown), content)| (split(path).1, content, shown))
+					.collect();
+				let made = self.show_in(space, place, &folder, &shown);
+				let files: Vec<T> = together.into_iter().map(|(file, ..)| file).collect();
+				for (file, made) in files.into_iter().zip(made) {
+					take(file, Some(made));
+				}
+			}
+		}
+		true
 	}
 
 	/// Has the file that `found` is stand for another version, if it is still as it was found:
 	/// with its content if the person keeps it on this device, and this device holds it.
+	/// Returns whether it is a placeholder of that version now, which so carries its name.
 	pub(super) fn show_over(
 		&self,
 		space: SpaceId,
 		(found, content): (&Found, &Content<'_>),
 		shown: &Shown,
-	) -> Result<(), String> {
+	) -> Result<bool, String> {
 		if found.kind != FoundKind::File {
 			return Err("a link is in its place".to_owned());
 		}
 		if is_kept_here(&found.on_disk) && self.show_whole(space, found, content, shown).is_ok() {
-			return Ok(());
+			return Ok(false);
 		}
-		replace(found, shown).map_err(|error| error.to_string())
+		replace(found, shown)
+			.map(|()| true)
+			.map_err(|error| error.to_string())
 	}
 
 	/// Writes the version whole over the file that `found` is, and marks it as the person had
@@ -408,8 +525,9 @@ impl Library {
 				named.1.push(path);
 			}
 		}
-		for (path, entry) in files {
-			if turn.is_over() {
+		for (at, (path, entry)) in files.into_iter().enumerate() {
+			// The first in any case, so that each pass gets on.
+			if at > 0 && turn.is_over() {
 				is_over = true;
 				break;
 			}

@@ -135,6 +135,11 @@ impl OnDemand {
 	}
 
 	fn try_show(&mut self) -> Result<Written, NodeError> {
+		self.show_within(None)
+	}
+
+	/// Shows the folder on the desk, writing for no longer than `share`, if it is given.
+	fn show_within(&mut self, share: Option<Duration>) -> Result<Written, NodeError> {
 		let at = self.devices.tick();
 		let root = self.devices.roots[DESK].clone();
 		let library = &mut self.devices.libraries[DESK];
@@ -142,7 +147,7 @@ impl OnDemand {
 		library.write_folder_on_demand(
 			personal,
 			self.devices.folder,
-			&root,
+			(&root, share),
 			at,
 			&mut self.devices.rng,
 		)
@@ -593,6 +598,68 @@ fn a_folder_that_was_shown_before_is_taken_in_as_it_is() {
 		test.devices.read(LAPTOP, "notes.md"),
 		"one, edited\ntwo\nthree, edited\n"
 	);
+}
+
+#[test]
+fn a_large_folder_is_shown_in_steps_and_nothing_in_it_counts_as_deleted() {
+	let files: [(&str, &[u8]); 4] = [
+		("a.txt", b"a"),
+		("folder/b.txt", b"b"),
+		("folder/c.txt", b"c"),
+		("notes.txt", b"notes"),
+	];
+	let mut test = OnDemand::new("in steps", &files);
+	// What was there already is taken in first, whatever the time.
+	fs::write(test.at("notes.txt"), "notes, edited before").expect("writes");
+	let written = test.show_within(Some(Duration::ZERO)).expect("begins");
+	assert!(written.unfinished);
+	assert_empty!(written.written);
+	assert_eq!(written.differing, ["notes.txt"]);
+	assert!(!test.at("folder/b.txt").exists());
+	// The passes write the rest, each at least a file.
+	let mut passes = 0;
+	loop {
+		let at = test.devices.tick();
+		let library = &mut test.devices.libraries[DESK];
+		let keeping = Keeping::new().for_at_most(Duration::ZERO, &|| false);
+		let kept = library
+			.keep_in_step(
+				library.personal_space(),
+				test.devices.folder,
+				keeping,
+				at,
+				&mut test.devices.rng,
+			)
+			.expect("keeps in step");
+		let recorded: Vec<&str> = (kept.recorded.iter())
+			.map(|change| change.path.as_str())
+			.collect();
+		assert_eq!(
+			recorded,
+			if passes == 0 {
+				vec!["notes.txt"]
+			} else {
+				vec![]
+			}
+		);
+		passes += 1;
+		if !kept.unfinished {
+			break;
+		}
+		assert!(passes < 10, "never done");
+	}
+	assert!(passes > 1);
+	test.assert_in_step();
+	for (path, content) in &files[..3] {
+		test.assert_stands_for(path, content);
+	}
+	test.devices.sync_all();
+	test.pass(LAPTOP);
+	assert_eq!(
+		test.devices.read(LAPTOP, "notes.txt"),
+		"notes, edited before"
+	);
+	assert_eq!(test.devices.read(LAPTOP, "folder/b.txt"), "b");
 }
 
 #[test]

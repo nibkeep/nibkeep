@@ -152,6 +152,8 @@ impl Updated {
 struct Changes {
 	set: Vec<(String, Entry)>,
 	removed: Vec<String>,
+	/// Of those set, the placeholders, which carry the names of what they hold.
+	named: Vec<String>,
 	/// The paths of the conflicts that are no more.
 	settled: Vec<String>,
 	/// The contents of secret files that conflicts were made of.
@@ -500,6 +502,7 @@ impl Library {
 				renamed: &[],
 				removed: &changes.removed,
 				set: &changes.set,
+				named: &changes.named,
 				folders: Some(&arranged.folders(
 					(&state, &compared.layout),
 					(&root, &apart),
@@ -652,7 +655,36 @@ impl Library {
 			changes.removed.push(from);
 			changes.set.push((to, entry));
 		}
-		for mut arrival in plan.arriving {
+		// What is new in a place on demand comes last, as there may be much of it.
+		let is_new = |arrival: &Arriving| {
+			let state = here.state;
+			here.on_demand
+				&& cut.is_none()
+				&& arrival.entry.is_none()
+				&& arrival.conflict.is_none()
+				&& !here.resting.contains(&arrival.at)
+				&& !state.branched.contains_key(&arrival.entity)
+				&& !state.clashes(arrival.entity)
+		};
+		let (new, others) = plan.arriving.into_iter().partition(is_new);
+		let ends = (cut, turn);
+		self.arrive_each(here, (others, &stayed), ends, (updated, changes));
+		if !updated.unfinished {
+			let left = self.show_arriving(here, new, turn, (updated, changes));
+			self.arrive_each(here, (left, &stayed), ends, (updated, changes));
+		}
+	}
+
+	/// Brings what arrives to each of these paths, until it ends as [`Library::carry_out`] says;
+	/// what could not move as planned has `stayed` where it was.
+	fn arrive_each(
+		&self,
+		here: &Here<'_>,
+		(arriving, stayed): (Vec<Arriving>, &BTreeMap<EntityId, &Copied>),
+		(cut, turn): (Option<usize>, Option<Turn<'_>>),
+		(updated, changes): (&mut Updated, &mut Changes),
+	) {
+		for mut arrival in arriving {
 			if cut.is_some_and(|cut| updated.written.len() >= cut) {
 				break;
 			}
@@ -673,6 +705,52 @@ impl Library {
 				updated.skipped.push((arrival.at, error.to_string()));
 			}
 		}
+	}
+
+	/// Puts the files that are `new` in a place on demand there, together, until the `turn` is
+	/// over, but for the first of them. Returns those that are to arrive by themselves: what is
+	/// no such file, and what something is in the way of.
+	fn show_arriving(
+		&self,
+		here: &Here<'_>,
+		new: Vec<Arriving>,
+		turn: Option<Turn<'_>>,
+		(updated, changes): (&mut Updated, &mut Changes),
+	) -> Vec<Arriving> {
+		let mut left = Vec::new();
+		let what =
+			|arrival: &Arriving| (arrival.at.clone(), arrival.entity, arrival.version.clone());
+		let is_over = |has_begun: bool| {
+			turn.is_some_and(|turn| turn.is_stopped() || (has_begun && turn.is_over()))
+		};
+		let to = (here.place, here.state);
+		let all = self.show_together(here.space, to, (new, what), is_over, |arrival, made| {
+			let Some(Ok(found)) = made else {
+				left.push(arrival);
+				return;
+			};
+			updated.written.push(arrival.at);
+			if found.away {
+				changes.named.push(arrival.path.clone());
+			}
+			let entry = Entry {
+				entity: arrival.entity,
+				version: arrival.version,
+				size: found.size,
+				modified: found.modified,
+				read_at: here.read_at,
+				number: Number::of(&found.on_disk),
+				heads: arrival.heads,
+				parts: here.state.parts_of(arrival.entity),
+				arrivals: Arrivals::default(),
+			};
+			changes.set.push((arrival.path, entry));
+		});
+		if !all {
+			updated.unfinished = true;
+			changes.unknown = true;
+		}
+		left
 	}
 
 	/// This copy's side of what arrives at it: what the disk holds; or of a conflict that the
@@ -894,10 +972,13 @@ impl Library {
 			let made = match &mine.found {
 				Some(found) => self.show_over(here.space, (found, &content), &shown),
 				None => (self.show_new(here.space, here.place, (&arrival.at, &content), &shown))
-					.map(drop),
+					.map(|made| made.away),
 			};
 			match made {
-				Ok(()) => {
+				Ok(is_named) => {
+					if is_named {
+						changes.named.push(arrival.path.clone());
+					}
 					let copy = (mine, true);
 					arrived(here, arrival, copy, (version, heads), (updated, changes));
 				}
@@ -1130,6 +1211,9 @@ impl Library {
 			Ok(found) => {
 				updated.written.push(at.clone());
 				changes.set.push((path.clone(), entry(&found)));
+				if found.away {
+					changes.named.push(path.clone());
+				}
 			}
 			Err(why) => updated.skipped.push((at.clone(), why)),
 		}
