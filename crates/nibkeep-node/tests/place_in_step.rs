@@ -8,9 +8,10 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use nibkeep_base::Hash;
+use nibkeep_model::{Name, Value, fields};
 use nibkeep_node::{
-	Change, Commit, FolderPoint, Keeping, KeptInStep, MemberRole, NodeError, Paces, PlaceChange,
-	PlaceMode, Resolution,
+	Change, Commit, Edit, FolderPoint, Keeping, KeptInStep, MemberRole, NodeError, Paces,
+	PlaceChange, PlaceMode, PlaceStanding, Resolution,
 };
 use nibkeep_testkit::{TestRng, assert_empty};
 
@@ -1297,4 +1298,97 @@ fn a_pass_whose_time_is_over_leaves_the_rest_to_the_next() {
 		pass(&mut devices, LAPTOP).recorded,
 		[change("in/0.md", Change::Edited)]
 	);
+}
+
+/// How the last pass of a device's live place left it.
+fn standing(devices: &Devices, device: usize) -> Option<PlaceStanding> {
+	let library = &devices.libraries[device];
+	library
+		.place_standing(library.personal_space(), devices.folder)
+		.expect("reads how the place stands")
+}
+
+/// The paths that wait in a place, as its last pass left it.
+fn waits(devices: &Devices, device: usize) -> Vec<String> {
+	let standing = standing(devices, device).expect("a pass was made");
+	assert_eq!(standing.waiting, standing.waits.len());
+	standing.waits.into_iter().map(|(path, _)| path).collect()
+}
+
+#[test]
+fn how_a_live_place_stands_is_known_to_every_program() {
+	let mut devices = live(
+		"stands",
+		1,
+		&[LAPTOP],
+		&[("a.txt", b"a\n"), ("b.txt", b"b\n")],
+	);
+	assert_eq!(standing(&devices, LAPTOP), None);
+	devices.with_another_program(LAPTOP, |devices| {
+		pass(devices, LAPTOP);
+	});
+	assert_eq!(standing(&devices, LAPTOP), Some(PlaceStanding::default()));
+
+	// A save that is not due yet.
+	let mut paces = Paces::new();
+	let start = Instant::now();
+	paced(&mut devices, LAPTOP, &mut paces, start);
+	devices.write(LAPTOP, "a.txt", b"a\nsaved\n");
+	let kept = paced(&mut devices, LAPTOP, &mut paces, after(start, 1));
+	assert_eq!(kept.resting, ["a.txt"]);
+	let resting = standing(&devices, LAPTOP).expect("a pass was made");
+	assert!(resting.goes_on && resting.failed.is_none() && resting.waiting == 0);
+	paced(&mut devices, LAPTOP, &mut paces, after(start, 60));
+	assert_eq!(standing(&devices, LAPTOP), Some(PlaceStanding::default()));
+
+	// A pass that failed, and one that went well after it.
+	let away = new_folder("stands, away");
+	fs::rename(&devices.roots[LAPTOP], &away).expect("moves the folder");
+	try_pass(&mut devices, LAPTOP).expect_err("the folder is gone");
+	let failed = standing(&devices, LAPTOP).expect("a pass was made");
+	assert!(failed.failed.is_some(), "{failed:?}");
+	fs::rename(&away, &devices.roots[LAPTOP]).expect("moves it back");
+	pass(&mut devices, LAPTOP);
+	assert_eq!(standing(&devices, LAPTOP), Some(PlaceStanding::default()));
+
+	// A place by commits stands as its commits and pulls left it.
+	let at = devices.tick();
+	let folder = devices.folder;
+	let library = &mut devices.libraries[LAPTOP];
+	let personal = library.personal_space();
+	library
+		.set_place_mode(personal, folder, PlaceMode::Commits, at, &mut devices.rng)
+		.expect("sets it");
+	assert_eq!(standing(&devices, LAPTOP), None);
+	set_live(&mut devices, LAPTOP);
+	assert_eq!(standing(&devices, LAPTOP), None);
+}
+
+#[test]
+fn what_a_place_cannot_hold_waits_in_every_pass_until_it_can() {
+	let mut devices = live("stands, waits", 2, &[LAPTOP, DESK], &[("a.txt", b"a\n")]);
+	devices.write(LAPTOP, "b.txt", b"b\n");
+	pass(&mut devices, LAPTOP);
+	let b = devices.entity(LAPTOP, "b.txt");
+	let rename = |devices: &mut Devices, name: &str| {
+		let at = devices.tick();
+		let library = &mut devices.libraries[LAPTOP];
+		let personal = library.personal_space();
+		let edits = vec![Edit::Set(fields::NAME, vec![Value::Name(Name::new(name))])];
+		library
+			.edit_entity(personal, b, edits, &common::today(), at, &mut devices.rng)
+			.expect("renames");
+		devices.sync_all();
+	};
+	rename(&mut devices, "..");
+	for _ in 0..3 {
+		try_pass(&mut devices, DESK).expect("keeps in step");
+		assert_eq!(waits(&devices, DESK), [".."]);
+	}
+	rename(&mut devices, "c.txt");
+	for _ in 0..2 {
+		try_pass(&mut devices, DESK).expect("keeps in step");
+		assert_empty!(waits(&devices, DESK));
+	}
+	assert_eq!(devices.read(DESK, "c.txt"), "b\n");
 }

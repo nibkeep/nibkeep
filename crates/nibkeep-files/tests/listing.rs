@@ -7,6 +7,7 @@ use nibkeep_files::{Folders, Kind, Listing};
 use nibkeep_model::Value;
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_std::{ALSO_IN, IN_FOLDER, SYMBOLIC_LINK};
+use nibkeep_testkit::assert_empty;
 
 use crate::common::{Device, World, sync};
 
@@ -82,21 +83,21 @@ fn an_album_lists_the_files_it_shows_until_they_are_deleted() {
 	for file in [kept, taken_out, deleted, in_old] {
 		world.put(&mut laptop, file, ALSO_IN, Value::Reference(album));
 	}
-	let shows = |world: &World, laptop: &Device| listing(world, laptop, album).also;
+	let in_album = |world: &World, laptop: &Device| listing(world, laptop, album).also;
 	let mut all = [kept, taken_out, deleted, in_old].map(|file| (file, Kind::File));
 	all.sort();
-	let mut shown = shows(&world, &laptop);
+	let mut shown = in_album(&world, &laptop);
 	shown.sort();
 	assert_eq!(shown, all);
 
 	world.put(&mut laptop, taken_out, ALSO_IN, Value::Reference(top));
 	world.delete(&mut laptop, deleted);
 	world.delete(&mut laptop, old);
-	assert_eq!(shows(&world, &laptop), [(kept, Kind::File)]);
+	assert_eq!(in_album(&world, &laptop), [(kept, Kind::File)]);
 	// What is in the folder itself is listed there alone.
 	world.move_to(&mut laptop, kept, album);
 	let of_album = listing(&world, &laptop, album);
-	assert!(of_album.also.is_empty());
+	assert_empty!(of_album.also);
 	assert_eq!(of_album.names["kept"].files, [(kept, Kind::File)]);
 }
 

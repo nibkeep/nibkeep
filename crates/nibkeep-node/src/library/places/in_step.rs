@@ -5,7 +5,7 @@
 //!
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -125,6 +125,61 @@ pub struct KeptInStep {
 	pub unfinished: bool,
 }
 
+/// How the last pass of a live place left it, whichever program made it
+/// ([`Library::place_standing`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaceStanding {
+	/// Why the pass failed, if it did.
+	pub failed: Option<String>,
+	/// Whether it left something to the next pass by itself: what is still being saved, or
+	/// what its time was over for.
+	pub goes_on: bool,
+	/// What stays as it is until something changes, by path, with why: what cannot be
+	/// recorded, and what the folder does not show of the space. At most the first 1,000.
+	pub waits: Vec<(String, String)>,
+	/// How much waits in all.
+	pub waiting: usize,
+}
+
+impl PlaceStanding {
+	/// The most that is kept of what waits: enough to show, though all of a large folder does.
+	const MOST: usize = 1_000;
+
+	fn failed(error: &NodeError) -> Self {
+		Self {
+			failed: Some(error.to_string()),
+			..Self::default()
+		}
+	}
+
+	/// How a pass left its place.
+	fn after(passed: &Result<KeptInStep, NodeError>) -> Self {
+		let kept = match passed {
+			Ok(kept) => kept,
+			Err(error) => return Self::failed(error),
+		};
+		let updated = &kept.updated;
+		let mut waits: BTreeMap<&str, &str> = BTreeMap::new();
+		for (path, why) in [&kept.waiting, &updated.skipped, &updated.kept]
+			.into_iter()
+			.flatten()
+		{
+			waits.entry(path).or_insert(why);
+		}
+		for path in &updated.held {
+			waits.entry(path).or_insert(HELD);
+		}
+		Self {
+			failed: None,
+			goes_on: kept.unfinished || !kept.resting.is_empty(),
+			waiting: waits.len(),
+			waits: (waits.into_iter().take(Self::MOST))
+				.map(|(path, why)| (path.to_owned(), why.to_owned()))
+				.collect(),
+		}
+	}
+}
+
 /// What recording the saves of a live place did.
 #[derive(Default)]
 struct Saves {
@@ -184,6 +239,9 @@ const LONGEST_HELD: Duration = Duration::from_hours(7 * 24);
 /// Why a change waits on a replica that may not write to the space.
 const READ_ONLY: &str = "this device may read the space, but not change it";
 
+/// Why something that arrived waits for the person's agreement ([`Updated::held`]).
+const HELD: &str = "it needs your agreement, as it may put a secret where others read it";
+
 /// Why a change waits whose base nobody knows.
 const UNKNOWN: &str =
 	"which version it was edited from is not known, as the index of copies was lost";
@@ -211,8 +269,8 @@ impl Library {
 	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device,
 	/// [`NodeError::PlaceNotLive`] if it has one by commits, [`NodeError::PlaceGone`] if its
 	/// place is gone, [`NodeError::PlaceEmptied`] if every file of the folder is gone from it,
-	/// as a drive that is not there leaves it, unless the person agreed, and an error if the
-	/// space or the index cannot be read or written.
+	/// as a drive that is not there leaves it, unless the person agreed, or its files are on
+	/// demand and come back, and an error if the space or the index cannot be read or written.
 	pub fn keep_in_step(
 		&mut self,
 		space: SpaceId,
@@ -224,9 +282,14 @@ impl Library {
 		let _locked = self.lock_places()?;
 		self.catch_up()?;
 		self.check_not_revoked(space)?;
+		let kept = self.kept_at(space, folder);
+		if let Err(error @ (NodeError::PlaceGone(_) | NodeError::NotOnDemand(_))) = &kept {
+			let standing = PlaceStanding::failed(error);
+			self.index()?.set_standing(folder, Some(&standing))?;
+		}
 		let Kept {
 			directory, mode, ..
-		} = self.kept_at(space, folder)?;
+		} = kept?;
 		if !mode.is_live() {
 			return Err(NodeError::PlaceNotLive(directory.display().to_string()));
 		}
@@ -245,7 +308,31 @@ impl Library {
 		};
 		let passed = self.pass(space, (folder, &directory), &how, (wall_millis, rng));
 		pacing.end();
-		passed.map(|(kept, _)| kept)
+		let passed = passed.map(|(kept, _)| kept);
+		// Where another program has the library to itself for a while, the place stands as before.
+		if !passed.as_ref().is_err_and(NodeError::in_use) {
+			let standing = PlaceStanding::after(&passed);
+			self.index()?.set_standing(folder, Some(&standing))?;
+		}
+		passed
+	}
+
+	/// How the last pass of a live place left it, whichever program made it: `None` if it had
+	/// none since it is live, or is by commits.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device, and an
+	/// error if the space or the index cannot be read.
+	pub fn place_standing(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+	) -> Result<Option<PlaceStanding>, NodeError> {
+		if !self.places_here(space)?.contains_key(&folder) {
+			return Err(NodeError::NoPlaceHere(folder.to_string()));
+		}
+		self.index()?.standing(folder)
 	}
 
 	/// Commits in the live place of a folder at `root`, as [`Library::commit_place`] says:
@@ -317,6 +404,13 @@ impl Library {
 		let saves = loop {
 			match self.record_saves(space, (folder, root), how, (wall_millis, &mut *rng)) {
 				Err(NodeError::PlaceStale(_)) if looks < MOST_LOOKS => looks += 1,
+				// The system still has the folder, so no drive is away: its files come back.
+				Err(NodeError::PlaceEmptied(_))
+					if how.mode == PlaceMode::OnDemand && !how.asked && looks < MOST_LOOKS =>
+				{
+					self.index()?.forget_copies(folder)?;
+					looks += 1;
+				}
 				saves => break saves?,
 			}
 		};

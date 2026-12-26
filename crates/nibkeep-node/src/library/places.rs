@@ -71,7 +71,7 @@ pub use self::apart::SettledClash;
 pub use self::browse::{InOpenFolder, OpenFolder};
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
-pub use self::in_step::{Keeping, KeptInStep};
+pub use self::in_step::{Keeping, KeptInStep, PlaceStanding};
 pub use self::live::PlaceMode;
 pub use self::on_demand::PlaceholderName;
 pub use self::pace::Paces;

@@ -735,3 +735,24 @@ fn a_place_becomes_one_on_demand_and_back_only_where_nothing_is_lost() {
 	test.pass(DESK);
 	test.assert_stands_for("c.txt", b"c, edited\n");
 }
+
+#[test]
+fn an_emptied_folder_gets_its_files_back() {
+	let files: [(&str, &[u8]); 2] = [("a.txt", b"a\n"), ("in/b.txt", b"b\n")];
+	let mut test = OnDemand::new("emptied", &files);
+	test.show();
+	test.pass(DESK);
+	test.devices.delete(DESK, "a.txt");
+	test.devices.remove(DESK, "in");
+	let kept = test.pass(DESK);
+	assert_empty!(kept.recorded);
+	assert_eq!(kept.updated.written, ["a.txt", "in/b.txt"]);
+	for (path, content) in files {
+		test.assert_stands_for(path, content);
+	}
+	test.assert_in_step();
+	// One of them deleted alone is gone.
+	test.devices.remove(DESK, "in");
+	let kept = test.pass(DESK);
+	assert_eq!(kept.recorded, [change("in/b.txt", Change::Deleted)]);
+}

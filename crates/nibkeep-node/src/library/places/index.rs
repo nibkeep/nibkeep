@@ -17,6 +17,7 @@ use nibkeep_log::ChangeId;
 use nibkeep_store::EncryptedDatabase;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::in_step::PlaceStanding;
 use super::live::PlaceMode;
 use super::walk::Number;
 use crate::NodeError;
@@ -114,6 +115,18 @@ const TABLES: &str = "
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS marked (
+		folder BLOB NOT NULL,
+		path TEXT NOT NULL,
+		why TEXT NOT NULL,
+		PRIMARY KEY (folder, path)
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS standing (
+		folder BLOB NOT NULL PRIMARY KEY,
+		failed TEXT,
+		goes_on INTEGER NOT NULL,
+		waiting INTEGER NOT NULL
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS waits (
 		folder BLOB NOT NULL,
 		path TEXT NOT NULL,
 		why TEXT NOT NULL,
@@ -696,12 +709,82 @@ impl Index {
 			.map_err(database_error)
 	}
 
-	/// The paths in a place that NibKeep wrote for other reasons, such as the version from
-	/// before a reverted revision, which commits leave out, each with why.
-	pub(crate) fn marked(&self, folder: EntityId) -> Result<BTreeMap<String, String>, NodeError> {
+	/// How the last pass of a live place left it, if it had one.
+	pub(crate) fn standing(&self, folder: EntityId) -> Result<Option<PlaceStanding>, NodeError> {
+		let connection = self.database.connection();
+		let mut standing = connection
+			.query_row(
+				"SELECT failed, goes_on, waiting FROM standing WHERE folder = ?1",
+				params![folder.as_bytes().as_slice()],
+				|row| {
+					Ok(PlaceStanding {
+						failed: row.get(0)?,
+						goes_on: row.get(1)?,
+						waiting: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+						waits: Vec::new(),
+					})
+				},
+			)
+			.optional()
+			.map_err(database_error)?;
+		if let Some(standing) = &mut standing {
+			standing.waits = self.reasons("waits", folder)?.into_iter().collect();
+		}
+		Ok(standing)
+	}
+
+	/// Keeps how a pass of a live place left it, or forgets how it stands. What stays the same
+	/// is not written again, as most passes change nothing.
+	pub(crate) fn set_standing(
+		&self,
+		folder: EntityId,
+		standing: Option<&PlaceStanding>,
+	) -> Result<(), NodeError> {
+		if self.standing(folder)?.as_ref() == standing {
+			return Ok(());
+		}
+		let of = folder.as_bytes().as_slice();
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for table in ["standing", "waits"] {
+			transaction
+				.execute(
+					&format!("DELETE FROM {table} WHERE folder = ?1"),
+					params![of],
+				)
+				.map_err(database_error)?;
+		}
+		if let Some(standing) = standing {
+			let waiting = i64::try_from(standing.waiting).unwrap_or(i64::MAX);
+			transaction
+				.execute(
+					"INSERT INTO standing (folder, failed, goes_on, waiting)
+					 VALUES (?1, ?2, ?3, ?4)",
+					params![of, standing.failed, standing.goes_on, waiting],
+				)
+				.map_err(database_error)?;
+			let mut insert = transaction
+				.prepare("INSERT INTO waits (folder, path, why) VALUES (?1, ?2, ?3)")
+				.map_err(database_error)?;
+			for (path, why) in &standing.waits {
+				insert
+					.execute(params![of, path, why])
+					.map_err(database_error)?;
+			}
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// The paths that a table lists for a folder's copy, each with why.
+	fn reasons(
+		&self,
+		table: &str,
+		folder: EntityId,
+	) -> Result<BTreeMap<String, String>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, why FROM marked WHERE folder = ?1")
+			.prepare(&format!("SELECT path, why FROM {table} WHERE folder = ?1"))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -709,6 +792,12 @@ impl Index {
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// The paths in a place that NibKeep wrote for other reasons, such as the version from
+	/// before a reverted revision, which commits leave out, each with why.
+	pub(crate) fn marked(&self, folder: EntityId) -> Result<BTreeMap<String, String>, NodeError> {
+		self.reasons("marked", folder)
 	}
 
 	/// Forgets marked paths, whose copies are gone.
@@ -1143,10 +1232,7 @@ impl Index {
 	/// Forgets all that a place of a folder held which this replica keeps no more, before the
 	/// folder gets another.
 	pub(crate) fn forget_place(&self, folder: EntityId) -> Result<(), NodeError> {
-		let transaction = (self.database.connection())
-			.unchecked_transaction()
-			.map_err(database_error)?;
-		for table in [
+		let tables = [
 			"entries",
 			"folders",
 			"places",
@@ -1155,9 +1241,26 @@ impl Index {
 			"stages",
 			"repositories",
 			"marked",
+			"standing",
+			"waits",
 			"secret_versions",
 			"writing",
-		] {
+		];
+		self.clear(folder, &tables)
+	}
+
+	/// Forgets the copies that a place held, which are all gone: they are written again as if
+	/// they never had been there.
+	pub(crate) fn forget_copies(&self, folder: EntityId) -> Result<(), NodeError> {
+		self.clear(folder, &["entries", "folders", "repositories"])
+	}
+
+	/// Takes all that these tables say of a folder out of them, at once.
+	fn clear(&self, folder: EntityId, tables: &[&str]) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for table in tables {
 			transaction
 				.execute(
 					&format!("DELETE FROM {table} WHERE folder = ?1"),

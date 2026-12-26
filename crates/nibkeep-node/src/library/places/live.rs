@@ -157,6 +157,9 @@ impl Library {
 			let operation = replacing(state, kept.place, PLACE_MODE, code, rng)?;
 			self.commit(space, vec![operation], wall_millis, rng)?;
 		}
+		if mode != kept.mode {
+			index.set_standing(folder, None)?;
+		}
 		kept.mode = mode;
 		index.keep_place(space, folder, &kept)
 	}

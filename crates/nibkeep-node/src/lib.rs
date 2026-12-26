@@ -72,9 +72,9 @@ pub use library::places::{
 	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,
 	FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder, Keeping, KeptInStep,
 	MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage,
-	PlaceStages, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository, Resolution,
-	Resolved, Reverted, SettledClash, StageHolds, StartPreview, ToClone, Updated, Written,
-	is_safe_path, path_in_place,
+	PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository,
+	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, ToClone, Updated,
+	Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,

@@ -323,6 +323,7 @@ A place on demand is a live place whose files take no space on the disk until a 
 - **A file that was saved there** is a file as any, until its version is recorded. Then it gets its name, and may give its space back.
 - **A placeholder that was not edited holds the content of its name.** A replica records one at a new path, or one that names another version, without its content, if the space has an ordinary blob key, a recipe or a pack for that content. Otherwise it reads the file.
 - **What goes with the app is no deletion.** A system may take the placeholders away once no app shows the folder. So a replica records no deletion there while more files go, nor once no app has the folder registered.
+- **An emptied folder deletes nothing.** Where every file is gone from a registered folder at once, the replica writes them again. A person who means to delete all of them does it in the space.
 - **It asks for no content.** The files of such a place are not among those that a device keeps for its places ([Storage policies](policies.md#6-what-a-replica-keeps)).
 
 For example, the version with the content `abc` of the file `0190a5c4-7f00-7000-8000-000000000001`:
