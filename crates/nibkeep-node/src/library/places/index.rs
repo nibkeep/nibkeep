@@ -42,6 +42,7 @@ const TABLES: &str = "
 		number BLOB,
 		heads BLOB NOT NULL,
 		parts BLOB NOT NULL,
+		arrivals BLOB NOT NULL,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS folders (
@@ -53,6 +54,7 @@ const TABLES: &str = "
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS places (
 		folder BLOB NOT NULL PRIMARY KEY,
+		space BLOB NOT NULL,
 		place BLOB NOT NULL,
 		path TEXT NOT NULL,
 		mode TEXT NOT NULL,
@@ -269,6 +271,77 @@ pub(crate) struct Entry {
 	/// The contents that its version merges, if it is the merge of branches, which no blob
 	/// holds.
 	pub(crate) parts: Vec<Hash>,
+	/// In a live place, what arrived over the copy since this device last recorded it.
+	pub(crate) arrivals: Arrivals,
+}
+
+/// The versions of a copy that what arrived was written over since this device last recorded
+/// the copy, which tell an editor that still holds one of them, and saves it
+/// ([technical design: live places]).
+///
+/// [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Arrivals {
+	/// Each version by the statements that the copy built on, with when it was written over,
+	/// in nanoseconds since 1970, the oldest first.
+	pub(crate) replaced: Vec<(i64, BTreeSet<StatementId>)>,
+	/// Whether the copy was saved from an older version, as it seemed: its merge with what had
+	/// arrived is then no arrival, so that undoing that again counts as meant.
+	pub(crate) doubted: bool,
+}
+
+impl Arrivals {
+	/// The most versions kept for a copy: the newest.
+	const MOST: usize = 16;
+
+	/// These, once something was written at `at` over the copy that built on `heads`.
+	pub(crate) fn with(&self, at: i64, heads: &BTreeSet<StatementId>) -> Self {
+		if self.doubted || heads.is_empty() {
+			return Self::default();
+		}
+		let mut replaced = self.replaced.clone();
+		replaced.push((at, heads.clone()));
+		let older = replaced.len().saturating_sub(Self::MOST);
+		replaced.drain(..older);
+		Self {
+			replaced,
+			doubted: false,
+		}
+	}
+
+	/// One byte for whether it was doubted, and then for each version when it was written over,
+	/// in 8 bytes, how many statements it built on, in 4, both big-endian, and their IDs.
+	fn to_bytes(&self) -> Vec<u8> {
+		let mut bytes = vec![u8::from(self.doubted)];
+		for (at, heads) in &self.replaced {
+			bytes.extend(at.to_be_bytes());
+			bytes.extend(u32::try_from(heads.len()).unwrap_or(0).to_be_bytes());
+			bytes.extend(ids_into(heads));
+		}
+		bytes
+	}
+
+	/// What [`Arrivals::to_bytes`] wrote; what cannot be read of it is left out.
+	fn from_bytes(bytes: &[u8]) -> Self {
+		let Some((&doubted, mut rest)) = bytes.split_first() else {
+			return Self::default();
+		};
+		let mut replaced = Vec::new();
+		while let Some((at, after)) = rest.split_first_chunk::<8>()
+			&& let Some((count, after)) = after.split_first_chunk::<4>()
+			&& let Some(length) = usize::try_from(u32::from_be_bytes(*count))
+				.ok()
+				.and_then(|count| count.checked_mul(16))
+			&& let Some((heads, after)) = after.split_at_checked(length)
+		{
+			replaced.push((i64::from_be_bytes(*at), ids_of(heads)));
+			rest = after;
+		}
+		Self {
+			replaced,
+			doubted: doubted != 0,
+		}
+	}
 }
 
 /// How long before a copy was read a change may leave its time as it was: two seconds,
@@ -359,7 +432,7 @@ impl Index {
 		let mut statement = connection
 			.prepare(
 				"SELECT path, entity, content, target, executable, size, modified, read_at, number,
-				 heads, parts FROM entries WHERE folder = ?1",
+				 heads, parts, arrivals FROM entries WHERE folder = ?1",
 			)
 			.map_err(database_error)?;
 		let rows = statement
@@ -374,7 +447,11 @@ impl Index {
 					row.get::<_, Option<i64>>(6)?,
 					row.get::<_, i64>(7)?,
 					row.get::<_, Option<Vec<u8>>>(8)?,
-					(row.get::<_, Vec<u8>>(9)?, row.get::<_, Vec<u8>>(10)?),
+					(
+						row.get::<_, Vec<u8>>(9)?,
+						row.get::<_, Vec<u8>>(10)?,
+						row.get::<_, Vec<u8>>(11)?,
+					),
 				))
 			})
 			.map_err(database_error)?;
@@ -399,6 +476,7 @@ impl Index {
 					number: number.as_deref().and_then(Number::from_bytes),
 					heads: ids_of(&on.0),
 					parts: contents_of(&on.1),
+					arrivals: Arrivals::from_bytes(&on.2),
 				},
 			);
 		}
@@ -428,6 +506,26 @@ impl Index {
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// Forgets what arrived over the copies at `paths`, before the person has an older version
+	/// written there, which is then no editor's.
+	pub(crate) fn forget_arrivals(
+		&self,
+		folder: EntityId,
+		paths: impl IntoIterator<Item = String>,
+	) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		let none = Arrivals::default().to_bytes();
+		for path in paths {
+			connection
+				.execute(
+					"UPDATE entries SET arrivals = ?3 WHERE folder = ?1 AND path = ?2",
+					params![folder.as_bytes().as_slice(), path, none],
+				)
+				.map_err(database_error)?;
+		}
+		Ok(())
 	}
 
 	/// Forgets the numbers that the file system knows the files and folders of a place by.
@@ -911,15 +1009,16 @@ impl Index {
 			.map_err(database_error)
 	}
 
-	/// The places that this replica recorded, by the folder that each keeps: which folders of
-	/// this device are its places, which no other replica can say for it.
-	pub(crate) fn places(&self) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
+	/// The places that this replica recorded of a space's folders, by the folder that each
+	/// keeps: which folders of this device are its places, which no other replica can say for
+	/// it.
+	pub(crate) fn places(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT folder, place, path, mode FROM places")
+			.prepare("SELECT folder, place, path, mode FROM places WHERE space = ?1")
 			.map_err(database_error)?;
 		let rows = statement
-			.query_map([], |row| {
+			.query_map([space.as_bytes().as_slice()], |row| {
 				Ok((
 					row.get::<_, Vec<u8>>(0)?,
 					row.get::<_, Vec<u8>>(1)?,
@@ -943,16 +1042,23 @@ impl Index {
 		Ok(places)
 	}
 
-	/// Records that this replica keeps `folder` in the place `kept`, and how.
-	pub(crate) fn keep_place(&self, folder: EntityId, kept: &Kept) -> Result<(), NodeError> {
+	/// Records that this replica keeps `folder` of a space in the place `kept`, and how.
+	pub(crate) fn keep_place(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		kept: &Kept,
+	) -> Result<(), NodeError> {
 		self.database
 			.connection()
 			.execute(
-				"INSERT INTO places (folder, place, path, mode, whole, recording)
-				 VALUES (?1, ?2, ?3, ?4, 0, 0)
-				 ON CONFLICT (folder) DO UPDATE SET place = ?2, path = ?3, mode = ?4",
+				"INSERT INTO places (folder, space, place, path, mode, whole, recording)
+				 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)
+				 ON CONFLICT (folder) DO UPDATE
+				 SET space = ?2, place = ?3, path = ?4, mode = ?5",
 				params![
 					folder.as_bytes().as_slice(),
+					space.as_bytes().as_slice(),
 					kept.place.as_bytes().as_slice(),
 					kept.directory.to_string_lossy(),
 					kept.mode.code()
@@ -1334,8 +1440,8 @@ fn change_in(
 		.prepare(
 			"INSERT OR REPLACE INTO entries
 			 (folder, path, entity, content, target, executable, size, modified, read_at, number,
-			 heads, parts)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+			 heads, parts, arrivals)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
 		)
 		.map_err(database_error)?;
 	for (path, entry) in set {
@@ -1354,6 +1460,7 @@ fn change_in(
 				entry.number.map(Number::to_bytes),
 				ids_into(&entry.heads),
 				contents_into(&entry.parts),
+				entry.arrivals.to_bytes(),
 			])
 			.map_err(database_error)?;
 	}

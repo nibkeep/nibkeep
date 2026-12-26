@@ -24,7 +24,7 @@ use nibkeep_std::{
 use nibkeep_store::Before;
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
-use super::index::{Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
+use super::index::{Arrivals, Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
 use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
 use super::repositories::{Plan, Scope};
@@ -50,7 +50,7 @@ pub(super) struct Founding {
 }
 
 /// A change to a file or a link, with what sealing its copy found, if it was sealed.
-type ToRecord = (Pending, Option<Sealed>);
+pub(super) type ToRecord = (Pending, Option<Sealed>);
 
 /// What records a change to a file or a link: the entity it leaves at its path, if it leaves
 /// one, and the operations.
@@ -58,9 +58,9 @@ type Records = (Option<EntityId>, Vec<Operation>);
 
 /// What a commit takes of what changed in a place.
 pub(super) struct Takes {
-	files: Vec<ToRecord>,
-	folders: Vec<PendingFolder>,
-	repositories: Plan,
+	pub(super) files: Vec<ToRecord>,
+	pub(super) folders: Vec<PendingFolder>,
+	pub(super) repositories: Plan,
 }
 
 impl Takes {
@@ -79,8 +79,11 @@ pub(super) struct Written {
 	recording: Recording,
 	folders: Vec<PendingFolder>,
 	repositories: Plan,
-	/// The commit, unless nothing was left to record.
+	/// The commit, unless nothing was left to record, or it was of a live place.
 	saved: Option<Saved>,
+	/// Of a live place, the last changes of the space once it was saved, if nothing came
+	/// into the space since the copy was compared.
+	pub(super) up_to: Option<BTreeSet<ChangeId>>,
 }
 
 impl Written {
@@ -229,6 +232,7 @@ impl Library {
 			purged: &purged,
 			read_at: compared.read_at,
 			behind,
+			live: false,
 		};
 		let written = self.save_taken(
 			space,
@@ -278,7 +282,7 @@ impl Library {
 			None => (None, Vec::new(), None),
 		};
 		let is_new = kept.is_some();
-		let (recording, saved) = self.batch_whole(space, |library| {
+		let (recording, saved, up_to) = self.batch_whole(space, |library| {
 			let now = if is_new {
 				None
 			} else {
@@ -304,8 +308,16 @@ impl Library {
 			if !records.is_empty() {
 				library.commit(space, records, wall_millis, rng)?;
 			}
+			if place.live {
+				// Every save is a change by itself, and no commit names them.
+				for (_, operations) in parts {
+					library.commit(space, operations, wall_millis, rng)?;
+				}
+				let heads = library.space(space)?.stored.log().heads()?;
+				return Ok((recording, None, now.is_none().then_some(heads)));
+			}
 			if parts.is_empty() {
-				return Ok((recording, None));
+				return Ok((recording, None, None));
 			}
 			if !is_new {
 				index.about_to_record(folder)?;
@@ -318,10 +330,10 @@ impl Library {
 				(parts, place.commit.cut_after),
 				(wall_millis, rng),
 			)?;
-			Ok((recording, Some(saved)))
+			Ok((recording, Some(saved), None))
 		})?;
 		if let Some(kept) = kept {
-			index.keep_place(folder, &kept)?;
+			index.keep_place(space, folder, &kept)?;
 		}
 		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
@@ -330,6 +342,7 @@ impl Library {
 			folders,
 			repositories,
 			saved,
+			up_to,
 		})
 	}
 
@@ -347,6 +360,7 @@ impl Library {
 			folders,
 			repositories,
 			saved,
+			up_to: _,
 		} = written;
 		let mut committed = Committed {
 			unprotected: unprotected(&recording.files, state, place.purged),
@@ -443,7 +457,7 @@ impl Library {
 	/// locked or not set up, the commit asks for it. Where this replica may not set them up,
 	/// as for a member who is no admin, the commit fails as setting them up does, unless it
 	/// leaves its secret files.
-	fn secrets_for_commit(
+	pub(super) fn secrets_for_commit(
 		&mut self,
 		space: SpaceId,
 		chosen: &[Pending],
@@ -644,7 +658,7 @@ impl Library {
 
 	/// Seals the copies of the changes chosen into the store; a copy that changed or went since
 	/// it was looked at, or holds purged content, is left for the next commit.
-	fn seal_copies(
+	pub(super) fn seal_copies(
 		&mut self,
 		space: SpaceId,
 		chosen: Vec<Pending>,
@@ -690,7 +704,7 @@ impl Library {
 	/// Adds, for each path that the commit makes secret where the space holds an ordinary file
 	/// whose copy is unchanged, the change that makes it a secret file; a changed copy has its
 	/// change already.
-	fn add_made_secret(
+	pub(super) fn add_made_secret(
 		&self,
 		root: &Path,
 		(state, layout, commit): (&FolderState, &Layout, &Commit<'_>),
@@ -733,7 +747,7 @@ impl Library {
 
 	/// What a commit records of the Git repositories `found` in a place's copy, of those it
 	/// chose, if `nib` read what Git says of them; nothing otherwise.
-	fn repositories_to_commit(
+	pub(super) fn repositories_to_commit(
 		&self,
 		space: SpaceId,
 		(folder, root, index): (EntityId, &Path, &Index),
@@ -863,7 +877,7 @@ impl Library {
 		// The entity it changes, if it is still in the folder.
 		let existing = pending
 			.entity
-			.filter(|entity| state.by_entity.contains_key(entity));
+			.filter(|entity| pending.gone || state.by_entity.contains_key(entity));
 		let is_link = |entity: EntityId| -> Result<bool, NodeError> {
 			Ok(space_state.types(entity)?.contains(&SYMBOLIC_LINK))
 		};
@@ -882,9 +896,10 @@ impl Library {
 		);
 		let name = split(&pending.path).1;
 		// A file deleted before at the path, of the kind that is there now: it is that file
-		// again, with its history.
+		// again, with its history; but no other at the path of one that is there.
 		let mut again = None;
 		if let Some(deleted) = state.deleted.get(&pending.in_space)
+			&& !pending.stale
 			&& state.is_secret(deleted.entity) == secret
 			&& is_link(deleted.entity)? == found_is_link
 		{
@@ -918,7 +933,9 @@ impl Library {
 			}
 			(Change::Deleted | Change::Moved { .. } | Change::Executable(_), _, _)
 			| (_, None, _) => return Ok(None),
-			(_, Some(at), Some(entity)) if same_kind && state.is_secret(entity) == secret => {
+			(_, Some(at), Some(entity))
+				if same_kind && (pending.gone || state.is_secret(entity) == secret) =>
+			{
 				let version = (at, sealed, pending);
 				operations.extend(new_version(space_state, entity, version, was, rng)?);
 			}
@@ -967,6 +984,8 @@ pub(super) struct Committing<'a> {
 	pub(super) read_at: i64,
 	/// Whether the space holds what the place has not taken in.
 	pub(super) behind: bool,
+	/// Whether it is no commit, but saves of a live place, each a change by itself.
+	pub(super) live: bool,
 }
 
 impl Recorded {
@@ -1136,7 +1155,7 @@ fn came_to(
 /// Whether a copy with none of the folder's files or repositories left is to delete some: more
 /// likely a drive that is not there, or a place emptied by mistake, than all deleted on
 /// purpose.
-fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
+pub(super) fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 	compared.present == 0
 		&& compared.repositories.is_empty()
 		&& (compared
@@ -1152,7 +1171,7 @@ fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 /// The commit's changes with what is secret settled, as the space's rules and the commit's
 /// choices say, and the paths of those of secret files left, as the secrets are locked or
 /// not on this device: refused unless the commit leaves them.
-fn with_secrets(
+pub(super) fn with_secrets(
 	chosen: Vec<Pending>,
 	(state, commit): (&FolderState, &Commit<'_>),
 	unlocked: bool,
@@ -1429,6 +1448,15 @@ fn index_entry(recorded: &Recorded, state: &FolderState, read_at: i64) -> Option
 	} else {
 		state.parts_of(entity)
 	};
+	// A save recorded is the last thing that an editor held; a move is none.
+	let arrivals = if recorded.sealed.is_some() {
+		Arrivals {
+			replaced: Vec::new(),
+			doubted: pending.doubted,
+		}
+	} else {
+		pending.arrivals.clone()
+	};
 	Some(Entry {
 		entity,
 		version,
@@ -1438,6 +1466,7 @@ fn index_entry(recorded: &Recorded, state: &FolderState, read_at: i64) -> Option
 		number: Number::of(&at.on_disk),
 		heads,
 		parts,
+		arrivals,
 	})
 }
 
@@ -1605,8 +1634,8 @@ where
 
 /// What sealing a copy into the store found.
 #[derive(Clone, Debug)]
-struct Sealed {
-	hash: Hash,
+pub(super) struct Sealed {
+	pub(super) hash: Hash,
 	size: u64,
 	modified: Option<i64>,
 	/// When it was read, before it was.

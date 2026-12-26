@@ -292,10 +292,11 @@ A place counts only on the replica that recorded it. Another replica's statement
 | A save on disk | Is recorded as a version by itself, once the file rests | Is recorded by a commit |
 | What other replicas recorded | Is written by itself | Is written when the person pulls |
 | Versions that clash | Are settled apart ([section 4](#4-versions)) | Are a conflict, for the person to settle |
-| Another file at the path | Is written beside it, with a space and `(2)` before its extension, or the first number that is free | Is a conflict |
+| Another file at the path | Gets a name of its own | Is a conflict |
 
 - Both modes write only what the replica's changes *show* ([section 8](#8-commits)), so never a part of a commit alone.
-- **What a place has taken in** is a set of changes: in a live place, all that the replica holds, once it is written; in a place by commits, those of its last pull and the commits made in it since. The place's next commit builds on these. What it has not taken in is what a deletion of a folder must not take unseen ([section 3](#3-deletions)).
+- **Files at one path in a live place.** The path's own file ([section 2](#2-where-a-file-is)) keeps its name. Each other file or link there, and each whose path a folder has, gets a name that is free in its folder, stated in a change of its own: its name with a space and `(2)` before the extension, or the first number from there on that is free. A number from 2 to 999 that its name already has there gives way to the new one. Files that are one file by section 2 get one name. So every place of the folder shows the same files, one by commits too. An editor's or an admin's replica does this, and no AI agent's. Another leaves such a file out of its place, and lists it.
+- **What a place has taken in** is a set of changes: in a live place, all that the replica held when it last brought the place in step; in a place by commits, those of its last pull and the commits made in it since. The place's next commit builds on these. What it has not taken in is what a deletion of a folder must not take unseen ([section 3](#3-deletions)).
 - A folder that is a place of its own is not written again inside another place of the device.
 - A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax.
 - A name that is empty, `.` or `..`, or that holds `/` or a zero byte, is never written, nor is one that the device's file system cannot hold or takes for another's. The replica lists these.

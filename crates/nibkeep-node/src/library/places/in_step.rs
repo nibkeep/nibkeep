@@ -1,0 +1,638 @@
+//! Keeping a live place in step with its space, one pass at a time: what programs saved in the
+//! folder is recorded first, each file by a change of its own; then what clashes is settled
+//! apart, with nobody asked; and then what arrived is written
+//! ([technical design: live places]).
+//!
+//! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_files::free_name;
+use nibkeep_log::ChangeId;
+use nibkeep_merge::Side;
+use nibkeep_model::{Name, Value, fields};
+use nibkeep_std::{SECRET_FILE, SYMBOLIC_LINK};
+use unicode_normalization::UnicodeNormalization as _;
+
+use super::branches::{Merge, Piece, merge};
+use super::commit::{Committing, Takes, ToRecord, emptied, replacing, with_secrets};
+use super::compare::{Compared, Pending, PendingFolder, folder_changes, secrecy};
+use super::index::{Taken, Taking, Version};
+use super::state::{FolderState, joined, split};
+use super::update::piece_found;
+use super::walk::{FoundKind, nanos};
+use super::{Change, Commit, Committed, Kept, PLACE_TYPES, PlaceChange, PlaceMode};
+use super::{SettledClash, Updated};
+use crate::library::Library;
+use crate::{MemberRole, NodeError};
+
+/// How to keep a live place in step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keeping {
+	agreed: bool,
+}
+
+impl Keeping {
+	/// With nobody asked: what waits for the person's agreement stays as it is.
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// With what waits for the person's agreement: that every file of the place was deleted,
+	/// what was edited from a version that this replica does not know, and what
+	/// [`Updated::held`] lists.
+	#[must_use]
+	pub fn agreed(mut self) -> Self {
+		self.agreed = true;
+		self
+	}
+}
+
+/// What keeping a live place in step did. Where it did something, that may have left more for
+/// the next pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptInStep {
+	/// What was saved in the folder and is recorded now, by path.
+	pub recorded: Vec<PlaceChange>,
+	/// The files whose versions clashed, which were settled apart.
+	pub settled: Vec<SettledClash>,
+	/// The files renamed in the space, as another has their path: the path, and the new one.
+	pub renamed: Vec<(String, String)>,
+	/// What was written into the folder.
+	pub updated: Updated,
+	/// What stays as it is, by path, with why: what was saved and cannot be recorded, and what
+	/// the space holds and the folder does not show.
+	pub waiting: Vec<(String, String)>,
+}
+
+/// What recording the saves of a live place did.
+struct Saves {
+	/// What it recorded, as a commit lists it.
+	committed: Committed,
+	/// The changes that it left, with why.
+	waiting: Vec<(String, String)>,
+	/// The last changes of the space that the place is in line with once they are recorded, if
+	/// nothing is left to settle or to write; `None` if something may be.
+	up_to: Option<BTreeSet<ChangeId>>,
+}
+
+/// What a live place's comparison leaves to record.
+#[derive(Default)]
+struct ToSave {
+	files: Vec<Pending>,
+	folders: Vec<PendingFolder>,
+	/// The paths with a conflict that a command of the person's left.
+	unsettled: Vec<String>,
+	/// The paths edited from a version that this replica does not know.
+	unknown: Vec<String>,
+}
+
+/// How often a pass looks at a place again where something came into the space, to what it was
+/// about to record, before it leaves the rest to the next pass.
+const MOST_LOOKS: usize = 3;
+
+/// The most files that one pass renames, as whoever may write to a space could make any number
+/// of one name.
+const MOST_RENAMED: usize = 1_000;
+
+/// How long after something arrived a save of the text it replaced still counts as made by an
+/// editor that had not seen it: a program may stay open for days, but a text put back a
+/// month later is one that the person wants.
+const LONGEST_HELD: Duration = Duration::from_hours(7 * 24);
+
+/// Why a change waits on a replica that may not write to the space.
+const READ_ONLY: &str = "this device may read the space, but not change it";
+
+/// Why a change waits whose base nobody knows.
+const UNKNOWN: &str =
+	"which version it was edited from is not known, as the index of copies was lost";
+
+impl Library {
+	/// Keeps the live place of a folder in step with its space, once: records what was saved in
+	/// it since the last pass, settles apart what clashes, and writes what other devices
+	/// recorded, with nobody asked.
+	///
+	/// - Each file, link and folder is recorded by a change of its own, on top of what the copy
+	///   was written from, so that what arrived meanwhile stays, and merges. What was edited
+	///   here comes back where it was deleted elsewhere, and so does what was deleted here and
+	///   edited elsewhere.
+	/// - Where an editor held an older text than the folder, and its save puts that back
+	///   wherever what arrived had changed it, the save counts as an edit of the older text.
+	///   Undoing the same once more counts as meant.
+	/// - Versions that clash become files of their own, as [`Library::settle_apart`] says, and
+	///   of files at one path, each but the first gets a name of its own.
+	/// - A copy whose changes are not recorded, whatever the reason, is never written over.
+	///
+	/// A replica that may not write to the space, as a viewer's, records nothing.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device,
+	/// [`NodeError::PlaceNotLive`] if it has one by commits, [`NodeError::PlaceGone`] if its
+	/// place is gone, [`NodeError::PlaceEmptied`] if every file of the folder is gone from it,
+	/// as a drive that is not there leaves it, unless the person agreed, and an error if the
+	/// space or the index cannot be read or written.
+	pub fn keep_in_step(
+		&mut self,
+		space: SpaceId,
+		folder: EntityId,
+		keeping: &Keeping,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<KeptInStep, NodeError> {
+		self.check_not_revoked(space)?;
+		let _locked = self.lock_places()?;
+		let Kept {
+			directory, mode, ..
+		} = self.kept_at(space, folder)?;
+		if mode != PlaceMode::Live {
+			return Err(NodeError::PlaceNotLive(directory.display().to_string()));
+		}
+		let mut commit = Commit::new(None).leaving_secrets();
+		if keeping.agreed {
+			commit = commit.with_force();
+		}
+		let (kept, _) = self.pass(
+			space,
+			(folder, &directory),
+			(&commit, false),
+			(wall_millis, rng),
+		)?;
+		Ok(kept)
+	}
+
+	/// Commits in the live place of a folder at `root`, as [`Library::commit_place`] says:
+	/// records what is not recorded yet, and names the state that this makes. The caller holds
+	/// the lock of the places.
+	pub(super) fn commit_live(
+		&mut self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		commit: &Commit<'_>,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Committed, NodeError> {
+		let (_, mut committed) = self.pass(
+			space,
+			(folder, root),
+			(commit, true),
+			(wall_millis, &mut *rng),
+		)?;
+		let heads = self.space(space)?.stored.log().heads()?;
+		if let Some((change, parts)) = self.last_own_commit(space, folder)?
+			&& (heads.iter()).all(|head| *head == change || parts.contains(head))
+		{
+			return Ok(committed);
+		}
+		let saved = self.batch_whole(space, |library| {
+			let named = (folder, commit.message, None);
+			library.save_commit(space, named, (Vec::new(), None), (wall_millis, rng))
+		})?;
+		self.settle_commits(space);
+		committed.revision = Some(saved.revision);
+		self.in_line_up_to(space, folder, BTreeSet::from([saved.change]))?;
+		Ok(committed)
+	}
+
+	/// One pass of a live place: what [`Library::keep_in_step`] does, recording as `commit`
+	/// chooses, with what it recorded as a commit lists it. Where the person `asked` for the
+	/// commit, what no commit takes stops it.
+	fn pass(
+		&mut self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		(commit, asked): (&Commit<'_>, bool),
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<(KeptInStep, Committed), NodeError> {
+		if self.may_record(space)? {
+			self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
+		}
+		let mut looks = 1;
+		let saves = loop {
+			let recording = (commit, asked);
+			match self.record_saves(space, (folder, root), recording, (wall_millis, &mut *rng)) {
+				Err(NodeError::PlaceStale(_)) if looks < MOST_LOOKS => looks += 1,
+				saves => break saves?,
+			}
+		};
+		let mut kept = KeptInStep {
+			recorded: saves.committed.changes.clone(),
+			waiting: saves.waiting,
+			..KeptInStep::default()
+		};
+		if let Some(up_to) = saves.up_to {
+			self.in_line_up_to(space, folder, up_to)?;
+			return Ok((kept, saves.committed));
+		}
+		let index = self.index()?;
+		let mut state = self.folder_state_known(space, folder, &index)?;
+		kept.settled = self.settle_clashes(space, &state, (wall_millis, &mut *rng))?;
+		if !kept.settled.is_empty() {
+			state = self.folder_state_known(space, folder, &index)?;
+		}
+		self.rename_beside(space, &state, &mut kept, (wall_millis, rng))?;
+		let at = (folder, root.to_path_buf());
+		kept.updated = self.update_in(space, at, true, (commit.force, None))?;
+		let KeptInStep {
+			updated, waiting, ..
+		} = &mut kept;
+		// What waits is told once.
+		(updated.kept).retain(|(path, _)| !waiting.iter().any(|(waits, _)| waits == path));
+		Ok((kept, saves.committed))
+	}
+
+	/// Whether this replica's changes to a space count, as an editor's or an admin's do.
+	fn may_record(&self, space: SpaceId) -> Result<bool, NodeError> {
+		Ok(matches!(
+			self.own_role(space)?,
+			MemberRole::Admin | MemberRole::Editor
+		))
+	}
+
+	/// Says in the index that a place has taken in all that the changes `up_to` build on.
+	fn in_line_up_to(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		up_to: BTreeSet<ChangeId>,
+	) -> Result<(), NodeError> {
+		let index = self.index()?;
+		let taken = Taken {
+			up_to,
+			commits: BTreeSet::new(),
+		};
+		if self.taken_in(space, folder, &index)? == taken {
+			return Ok(());
+		}
+		index.take(
+			folder,
+			&Taking {
+				taken: Some(&taken),
+				..Taking::default()
+			},
+		)
+	}
+
+	/// Records what was saved in a live place, each file by a change of its own.
+	fn record_saves(
+		&mut self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		(commit, asked): (&Commit<'_>, bool),
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Saves, NodeError> {
+		let index = self.index()?;
+		let purged = self.learn_purges(space, &index)?;
+		let state = self.state_in_line(space, (folder, root), &index, &purged)?;
+		let read_new = !purged.is_empty();
+		let mut compared =
+			self.compare(space, (folder, root), &state, &index, (&purged, read_new))?;
+		self.take_compared(space, folder, &index, (&state, &compared))?;
+		let mut behind = compared.is_behind() || !index.knows(folder)? || is_unsettled(&state);
+		let up_to = |behind: bool| (!behind).then(|| state.read_up_to.clone());
+		if !self.may_record(space)? {
+			return Ok(Saves {
+				committed: Committed::default(),
+				waiting: all_waiting(&compared),
+				up_to: up_to(behind),
+			});
+		}
+		let repositories = self.repositories_to_commit(
+			space,
+			(folder, root, &index),
+			(&compared.repositories, commit),
+			(&state, &compared.layout),
+			rng,
+		)?;
+		if emptied(&compared, &repositories) && !commit.force {
+			return Err(NodeError::PlaceEmptied(root.to_path_buf()));
+		}
+		let mut to_save = self.to_save(space, &state, &mut compared, commit.force)?;
+		if asked && !to_save.unsettled.is_empty() {
+			return Err(NodeError::PlaceUnsettled(to_save.unsettled));
+		}
+		if asked && !to_save.unknown.is_empty() {
+			return Err(NodeError::UnknownVersion(to_save.unknown));
+		}
+		self.add_made_secret(root, (&state, &compared.layout, commit), &mut to_save.files);
+		let unlocked =
+			self.secrets_for_commit(space, &to_save.files, (&state, commit), (wall_millis, rng))?;
+		let (files, left) = with_secrets(to_save.files, (&state, commit), unlocked)?;
+		let mut waiting = Vec::new();
+		for (paths, why) in [
+			(&to_save.unsettled, "it has a conflict to settle"),
+			(&to_save.unknown, UNKNOWN),
+			(&left, "it is a secret file, and the secrets are locked"),
+		] {
+			waiting.extend(paths.iter().map(|path| (path.clone(), why.to_owned())));
+		}
+		if files.is_empty() && to_save.folders.is_empty() && repositories.is_empty() {
+			if compared.known {
+				index.know(folder)?;
+			}
+			return Ok(Saves {
+				committed: Committed {
+					left,
+					..Committed::default()
+				},
+				waiting,
+				up_to: up_to(behind),
+			});
+		}
+		let mut files = self.sealing_together(space, |library| {
+			library.seal_copies(space, files, &purged, (wall_millis, &mut *rng))
+		})?;
+		behind |= self.doubt_saves(space, &mut files)?;
+		let place = Committing {
+			folder,
+			commit,
+			state: &state,
+			layout: &compared.layout,
+			purged: &purged,
+			read_at: compared.read_at,
+			behind,
+			live: true,
+		};
+		let taking = Takes {
+			files,
+			folders: to_save.folders,
+			repositories,
+		};
+		let mut written =
+			self.save_taken(space, &place, (taking, None), &index, (wall_millis, rng))?;
+		let up_to = written.up_to.take().filter(|_| !behind);
+		let mut committed = self.take_written(space, &place, written, &index)?;
+		if compared.known {
+			index.know(folder)?;
+		}
+		committed.left = left;
+		Ok(Saves {
+			committed,
+			waiting,
+			up_to,
+		})
+	}
+
+	/// What a live place records of what changed in it, and what waits. A deletion of what
+	/// changed elsewhere is no part of it, as that is written again; a file made where another
+	/// device made one is a file of its own; and an edit of what the folder no longer holds is
+	/// one of the same file, wherever that is now.
+	fn to_save(
+		&self,
+		space: SpaceId,
+		state: &FolderState,
+		compared: &mut Compared,
+		force: bool,
+	) -> Result<ToSave, NodeError> {
+		let mut to_save = ToSave::default();
+		for mut pending in std::mem::take(&mut compared.pending) {
+			if pending.unsettled {
+				to_save.unsettled.push(pending.path);
+				continue;
+			}
+			if pending.change == Change::Unknown && !force {
+				to_save.unknown.push(pending.path);
+				continue;
+			}
+			if pending.stale && pending.change == Change::Deleted {
+				continue;
+			}
+			if let Some(entity) = pending.entity {
+				let is_other = pending.stale && pending.change == Change::New;
+				if is_other || !self.takes_change(space, state, entity, &mut pending)? {
+					pending = Pending {
+						held: pending.held,
+						in_space: pending.in_space,
+						found: pending.found,
+						hash: pending.hash,
+						stale: true,
+						..Pending::new(pending.path, Change::New)
+					};
+					pending.secret = secrecy(&pending, state, &compared.rules);
+				}
+			}
+			to_save.files.push(pending);
+		}
+		to_save.folders = std::mem::take(&mut compared.folders_pending);
+		(to_save.folders).retain(|folder| !(folder.stale && folder.change == Change::Deleted));
+		Ok(to_save)
+	}
+
+	/// Whether a change found in a live place is recorded of `entity`, the file or link that
+	/// the copy was of: not where that changed elsewhere, and is of another kind than what is
+	/// there now, or went to another space. Notes in the change if the folder no longer holds
+	/// it.
+	fn takes_change(
+		&self,
+		space: SpaceId,
+		state: &FolderState,
+		entity: EntityId,
+		pending: &mut Pending,
+	) -> Result<bool, NodeError> {
+		if !pending.stale {
+			return Ok(true);
+		}
+		let types = self.space(space)?.stored.log().state().types(entity)?;
+		let is_link =
+			(pending.found.as_ref()).is_some_and(|found| matches!(found.kind, FoundKind::Link(_)));
+		if types.is_empty()
+			|| types.contains(&SYMBOLIC_LINK) != is_link
+			|| self.moved_into(space, entity)?.is_some()
+		{
+			return Ok(false);
+		}
+		if !state.by_entity.contains_key(&entity) {
+			pending.gone = true;
+			pending.secret = types.contains(&SECRET_FILE);
+		}
+		Ok(true)
+	}
+
+	/// Finds the saves among `files` of editors that still held an older version than the
+	/// copy's last, which something arrived over since, and has each build on the version that
+	/// it was made from, so that the two merge. Returns whether there were any. One that was
+	/// saved again since it was sealed is taken out, for the next pass.
+	fn doubt_saves(&self, space: SpaceId, files: &mut Vec<ToRecord>) -> Result<bool, NodeError> {
+		let now = nanos(SystemTime::now()).unwrap_or(0);
+		let longest = i64::try_from(LONGEST_HELD.as_nanos()).unwrap_or(i64::MAX);
+		let live = self.space(space)?.stored.log().state();
+		let mut any = false;
+		let mut changed = BTreeSet::new();
+		for (pending, sealed) in &mut *files {
+			let (Some(entity), Some(found), Some(sealed)) =
+				(pending.entity, &pending.found, sealed)
+			else {
+				continue;
+			};
+			let mut before = (pending.arrivals.replaced.iter())
+				.filter(|(at, _)| now.saturating_sub(*at) <= longest)
+				.peekable();
+			if pending.change != Change::Edited || before.peek().is_none() {
+				continue;
+			}
+			let holds = Version::File {
+				content: sealed.hash,
+				executable: false,
+			};
+			let Some(saved) = piece_found(found, &holds)
+				.ok()
+				.filter(|saved| saved.version == holds)
+			else {
+				changed.insert(pending.path.clone());
+				continue;
+			};
+			let mut history = self.branches(space, live, (entity, pending.secret));
+			let mut text_at = |heads| -> Result<Option<Piece>, NodeError> {
+				let versions = Self::versions_among(live, entity, heads)?;
+				if versions.is_empty() {
+					return Ok(None);
+				}
+				let shown = history.shown(&versions, Side::Base)?;
+				Ok(shown.map(|shown| shown.piece))
+			};
+			let Some(arrived) = text_at(&pending.heads)? else {
+				continue;
+			};
+			// The oldest first, as a text that puts one back puts back those since too.
+			for (_, heads) in before {
+				if let Some(was) = text_at(heads)?
+					&& puts_back(&was, &arrived, &saved)
+				{
+					pending.heads.clone_from(heads);
+					pending.doubted = true;
+					any = true;
+					break;
+				}
+			}
+		}
+		files.retain(|(pending, _)| !changed.contains(&pending.path));
+		Ok(any)
+	}
+
+	/// Renames, in the space, every file and link of a folder whose path another has, a folder
+	/// or one that was recorded before it, so that each has a path of its own on every device;
+	/// files that are one to the person get one name. On a replica that may write no change
+	/// unasked, they wait.
+	fn rename_beside(
+		&mut self,
+		space: SpaceId,
+		state: &FolderState,
+		kept: &mut KeptInStep,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<(), NodeError> {
+		let beside = beside(state);
+		if beside.is_empty() {
+			return Ok(());
+		}
+		if !self.may_write_notes(space)? {
+			(kept.waiting).extend(beside.into_iter().map(|(path, _)| {
+				let why = "another file or a folder has its path";
+				(path.to_owned(), why.to_owned())
+			}));
+			return Ok(());
+		}
+		let mut taken: BTreeSet<String> = (state.by_path.keys())
+			.chain(state.folders.keys())
+			.chain(state.sealed.keys())
+			.chain(state.repositories.values().map(|recorded| &recorded.path))
+			.map(|path| as_compared(path))
+			.collect();
+		let mut named = Vec::new();
+		for (path, files) in beside {
+			let (folder, name) = split(path);
+			let name = free_name(name, |name| {
+				!taken.contains(&as_compared(&joined(folder, name)))
+			});
+			let to = joined(folder, &name);
+			taken.insert(as_compared(&to));
+			kept.renamed.push((path.to_owned(), to));
+			named.extend(files.into_iter().map(|file| (file, name.clone())));
+		}
+		self.batch_whole(space, |library| {
+			for (file, name) in named {
+				let state = library.space(space)?.stored.log().state();
+				let name = Value::Name(Name::new(&name));
+				let operation = replacing(state, file, fields::NAME, name, rng)?;
+				library.commit(space, vec![operation], wall_millis, rng)?;
+			}
+			Ok(())
+		})
+	}
+}
+
+/// The files and links whose path another has, those alike together, by that path.
+fn beside(state: &FolderState) -> Vec<(&str, Vec<EntityId>)> {
+	let mut found = Vec::new();
+	for (path, there) in &state.rivals {
+		let mut apart: Vec<Vec<EntityId>> = Vec::new();
+		for &file in there.iter().take(MOST_RENAMED) {
+			// Of one whose content a purge took away, nothing is left to show.
+			if state.own.get(&file).is_none_or(Option::is_none) {
+				continue;
+			}
+			match (apart.iter_mut()).find(|alike| state.alike(alike[0], file)) {
+				Some(alike) => alike.push(file),
+				None => apart.push(vec![file]),
+			}
+		}
+		found.extend(
+			apart
+				.into_iter()
+				.skip(1)
+				.map(|files| (path.as_str(), files)),
+		);
+	}
+	for (path, there) in &state.hidden {
+		found.extend(there.iter().map(|&file| (path.as_str(), vec![file])));
+	}
+	found.truncate(MOST_RENAMED);
+	found
+}
+
+/// Whether something in a folder is to settle: versions that clash, or files at one path.
+fn is_unsettled(state: &FolderState) -> bool {
+	(state.branched.values()).any(|branched| branched.clash) || !beside(state).is_empty()
+}
+
+/// Every change found in a place, waiting, as this replica may not record any.
+fn all_waiting(compared: &Compared) -> Vec<(String, String)> {
+	let files: Vec<PlaceChange> = (compared.pending.iter())
+		.map(|pending| PlaceChange {
+			path: pending.path.clone(),
+			change: pending.change.clone(),
+		})
+		.collect();
+	let folders = folder_changes(&compared.folders_pending, &files);
+	let mut paths: Vec<String> = (files.into_iter().chain(folders))
+		.map(|change| change.path)
+		.collect();
+	paths.sort();
+	paths.dedup();
+	(paths.into_iter())
+		.map(|path| (path, READ_ONLY.to_owned()))
+		.collect()
+}
+
+/// A path as systems that take names for one another compare them.
+fn as_compared(path: &str) -> String {
+	path.nfc().collect::<String>().to_lowercase()
+}
+
+/// Whether what an editor saved is an edit of `was`, though the file held `arrived`: whether
+/// it has the text of `was` wherever `arrived` had changed it.
+fn puts_back(was: &Piece, arrived: &Piece, saved: &Piece) -> bool {
+	// Both sides' changes to `was` are then apart, and to go back from `arrived` to `was`
+	// takes nothing that the save did not do.
+	let apart = merge(Some(was), saved, arrived);
+	let back = merge(Some(arrived), saved, was);
+	match (apart, back) {
+		(Merge::Clean(_), Merge::Clean(back)) => {
+			back.version == saved.version && was.version != arrived.version
+		}
+		_ => false,
+	}
+}

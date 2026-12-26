@@ -61,6 +61,9 @@ pub(super) struct FolderState {
 	/// The files and links at each path that holds several, the one recorded first before
 	/// the others: the path's own.
 	pub(super) rivals: BTreeMap<String, Vec<EntityId>>,
+	/// The files and links at each path that a folder has too, which goes before them: no
+	/// place shows them, but as [`FolderState::unshown`].
+	pub(super) hidden: BTreeMap<String, Vec<EntityId>>,
 	/// The secret files, whose content only the space's secrets open.
 	pub(super) secret: BTreeSet<EntityId>,
 	/// The secret files that were made outside the folder, and which another device's change
@@ -468,6 +471,9 @@ where
 			if blocked {
 				let why = "a folder has its name, so rename one of them".to_owned();
 				read.unshown.push((path.clone(), why));
+				if kind != Kind::Repository {
+					read.hidden.entry(path.clone()).or_default().push(entity);
+				}
 			} else if kind == Kind::Repository {
 				let recorded = repositories::read_repository(state, entity, &path)?;
 				read.repositories.insert(entity, recorded);

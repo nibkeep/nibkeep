@@ -452,6 +452,16 @@ pub(super) struct Plan {
 	pub(super) forget: Vec<String>,
 }
 
+impl Plan {
+	/// Whether it changes nothing, in the space or in the index.
+	pub(super) fn is_empty(&self) -> bool {
+		self.parts.is_empty()
+			&& self.changes.is_empty()
+			&& self.hold.is_empty()
+			&& self.forget.is_empty()
+	}
+}
+
 /// Where a commit's plan of repositories looks: the copy's folder, the folders apart, the
 /// commit, which chooses the paths, what the space holds, and where its folders are on the
 /// disk.

@@ -187,15 +187,48 @@ fn size_apart(of_type: &TypeName, version: &Statement) -> Option<Value> {
 /// and it is a short word: `.bashrc` and `v1. Last one` have none.
 #[must_use]
 pub fn marked(name: &str, mark: &str) -> String {
+	let (stem, extension) = split_extension(name);
+	let room = LONGEST_NAME.saturating_sub(mark.len() + extension.len() + " ()".len());
+	format!("{} ({mark}){extension}", cut(stem, room))
+}
+
+/// The name that a file gets where another has its name in the folder: with ` (2)` before its
+/// extension, or the first number from there on whose name `is_free`, in place of such a
+/// number that the name already has, so that a third `Plan.odt` is `Plan (3).odt`.
+#[must_use]
+pub fn free_name(name: &str, is_free: impl Fn(&str) -> bool) -> String {
+	let (stem, extension) = split_extension(name);
+	let plain = format!("{}{extension}", without_number(stem));
+	(2..=u32::MAX)
+		.map(|number| marked(&plain, &number.to_string()))
+		.find(|name| is_free(name))
+		.unwrap_or_else(|| name.to_owned())
+}
+
+/// A name's part before its extension, less a number from 2 to 999 in brackets after a space.
+fn without_number(stem: &str) -> &str {
+	let numbered = stem
+		.strip_suffix(')')
+		.and_then(|rest| rest.rsplit_once(" ("))
+		.filter(|(before, number)| {
+			!before.is_empty()
+				&& (1..=3).contains(&number.len())
+				&& number.bytes().all(|byte| byte.is_ascii_digit())
+				&& !number.starts_with('0')
+				&& *number != "1"
+		});
+	numbered.map_or(stem, |(before, _)| before)
+}
+
+/// A name's part before its extension, and the extension, with its dot, as [`marked`] says.
+fn split_extension(name: &str) -> (&str, &str) {
 	let at = name.rfind('.').filter(|&at| {
 		let extension = &name[at..];
 		!name[..at].trim_matches('.').is_empty()
 			&& extension.len() <= LONGEST_EXTENSION
 			&& !extension.contains(char::is_whitespace)
 	});
-	let (stem, extension) = name.split_at(at.unwrap_or(name.len()));
-	let room = LONGEST_NAME.saturating_sub(mark.len() + extension.len() + " ()".len());
-	format!("{} ({mark}){extension}", cut(stem, room))
+	name.split_at(at.unwrap_or(name.len()))
 }
 
 /// A device's name as a file's name can hold it on every system.

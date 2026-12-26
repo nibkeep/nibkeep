@@ -1,7 +1,7 @@
 //! Versions of a file that clash, settled apart as files of their own.
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
-use nibkeep_files::{FileBeside, Folders, SETTLED_APART, SettledApart, marked};
+use nibkeep_files::{FileBeside, Folders, SETTLED_APART, SettledApart, free_name, marked};
 use nibkeep_model::migration::{self, Write};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{FieldName, Operation, Qualifiers, Value, fields};
@@ -261,6 +261,27 @@ fn a_mark_goes_before_the_extension() {
 		("a.averyveryverylongone", "a.averyveryverylongone (2)"),
 	] {
 		assert_eq!(marked(name, "2"), with);
+	}
+}
+
+#[test]
+fn a_name_that_is_taken_gets_the_first_number_that_is_free() {
+	let taken = ["plan.odt", "plan (2).odt", "plan (3).odt", "plan (5).odt"];
+	for (name, free) in [
+		("plan.odt", "plan (4).odt"),
+		("plan (2).odt", "plan (4).odt"),
+		("plan (5).odt", "plan (4).odt"),
+		("list.odt", "list (2).odt"),
+		("Makefile", "Makefile (2)"),
+		(".env", ".env (2)"),
+		// What a person put in brackets stays.
+		("report (2019).odt", "report (2019) (2).odt"),
+		("part (1).odt", "part (1) (2).odt"),
+		("part (02).odt", "part (02) (2).odt"),
+		("part(2).odt", "part(2) (2).odt"),
+		(" (2).odt", " (2) (2).odt"),
+	] {
+		assert_eq!(free_name(name, |name| !taken.contains(&name)), free);
 	}
 }
 

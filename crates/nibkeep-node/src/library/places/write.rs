@@ -19,7 +19,9 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use super::Change;
 use super::branches::{Clashed, Merge, Piece, merge};
 use super::history::{FolderPoint, READ_LIMIT};
-use super::index::{Entry, HeldFolder, Index, Taken as TakenIn, Taking, Unsettled, Version};
+use super::index::{
+	Arrivals, Entry, HeldFolder, Index, Taken as TakenIn, Taking, Unsettled, Version,
+};
 use super::layout::{Layout, is_at_or_within, is_within, on_disk, renamed};
 use super::locate::{Blocked, Located, goes_through_folders, located, place_for_new};
 use super::paths::{fits_this_system, is_reserved};
@@ -247,7 +249,7 @@ impl Library {
 				index.mark(folder, path, why)?;
 			}
 			self.note_secrets(space, (folder, &index), &state, &taken.entries)?;
-			index.keep_place(folder, &kept)?;
+			index.keep_place(space, folder, &kept)?;
 			index.know(folder)?;
 			if held {
 				written.others = self.others_in(space, folder, &root, &state)?;
@@ -349,6 +351,7 @@ impl Library {
 							number: Number::of(&found.on_disk),
 							heads,
 							parts,
+							arrivals: Arrivals::default(),
 						},
 					));
 				}
@@ -413,6 +416,7 @@ impl Library {
 			number: Number::of(&found.on_disk),
 			heads,
 			parts: Vec::new(),
+			arrivals: Arrivals::default(),
 		};
 		if &copy == version {
 			let same = entry(copy, found.modified, heads.clone());
@@ -612,6 +616,8 @@ impl Library {
 			}
 		}
 		written.sealed.sort();
+		let to_write = (plan.iter()).filter_map(|(candidate, ..)| layout.held_path(candidate));
+		index.forget_arrivals(folder, to_write)?;
 		for (candidate, version, secret, there) in plan {
 			let content = then.content(&version, secret);
 			let done = match &there {
@@ -845,6 +851,8 @@ impl Library {
 		if !behind.is_empty() {
 			return Err(NodeError::PlaceStale(behind));
 		}
+		let held = (plan.touched()).filter_map(|(entity, _)| Some(entries.get(&entity)?.0.clone()));
+		index.forget_arrivals(folder, held)?;
 		// First what is in the way goes, then the folders that moved go back, then the files,
 		// then what was deleted comes back, then edits are undone: the order in which no step
 		// meets another's.

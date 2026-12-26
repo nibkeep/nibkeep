@@ -14,7 +14,7 @@ use nibkeep_model::Value;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
 
-use super::index::{Entry, Index, Unsettled, Version};
+use super::index::{Arrivals, Entry, Index, Unsettled, Version};
 use super::layout::{Hashes, Layout, OnDisk};
 use super::locate::{Listings, Located, located_in, place_for_new};
 use super::repositories::remove_stopped_clone;
@@ -179,6 +179,14 @@ pub(super) struct Pending {
 	/// Whether it is of a secret file, or would go in as one, as the place's rules say
 	/// without what a commit chooses.
 	pub(super) secret: bool,
+	/// What arrived over the copy that it edits, in a live place.
+	pub(super) arrivals: Arrivals,
+	/// Whether its save is taken for one of an older version than the copy's last, by an
+	/// editor that still held that: `heads` are then those of the older one.
+	pub(super) doubted: bool,
+	/// Whether the folder no longer holds the file or link that it changes, deleted elsewhere
+	/// or moved out: recording it brings that back, or goes with it.
+	pub(super) gone: bool,
 }
 
 impl Pending {
@@ -199,6 +207,9 @@ impl Pending {
 			heads: BTreeSet::new(),
 			settles: None,
 			secret: false,
+			arrivals: Arrivals::default(),
+			doubted: false,
+			gone: false,
 		}
 	}
 }
@@ -812,6 +823,7 @@ impl Looked<'_> {
 			number: Number::of(&self.at.on_disk),
 			heads,
 			parts,
+			arrivals: Arrivals::default(),
 		}
 	}
 
@@ -904,7 +916,8 @@ fn compare_indexed(
 	if looked.copy == entry.version {
 		if !untouched || matches!(standing, Standing::Same(_)) || entity != entry.entity {
 			let built_on = (standing.heads(entry), entry.parts.clone());
-			let refreshed = looked.entry((entity, looked.copy.clone()), built_on);
+			let mut refreshed = looked.entry((entity, looked.copy.clone()), built_on);
+			refreshed.arrivals.clone_from(&entry.arrivals);
 			looked.refresh(refreshed, compared);
 		}
 	} else if let Some(current) = current
@@ -921,7 +934,8 @@ fn compare_indexed(
 		} else {
 			Change::Edited
 		};
-		let change = looked.pending(change, from, (refused, standing.heads(entry)));
+		let mut change = looked.pending(change, from, (refused, standing.heads(entry)));
+		change.arrivals.clone_from(&entry.arrivals);
 		compared.pending.push(change);
 	}
 }
@@ -1331,19 +1345,16 @@ fn pair_moves(
 			stale: standing.is_behind(),
 			alone: edited,
 			heads: standing.heads(&from.entry),
+			arrivals: from.entry.arrivals.clone(),
 			..Pending::new(path, Change::Moved { from: from.held })
 		};
-		if edited {
-			let version = Pending {
-				change: Change::Edited,
-				alone: false,
-				..moved.clone()
-			};
-			compared.pending.push(moved);
-			compared.pending.push(version);
-		} else {
-			compared.pending.push(moved);
-		}
+		let version = edited.then(|| Pending {
+			change: Change::Edited,
+			alone: false,
+			..moved.clone()
+		});
+		compared.pending.push(moved);
+		compared.pending.extend(version);
 	}
 	for gone in gone {
 		let standing = Standing::of(state, &gone.held, &gone.entry);

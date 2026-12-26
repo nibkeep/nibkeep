@@ -348,6 +348,10 @@ pub enum NodeError {
 		if .0.len() == 1 { "it" } else { "them" }
 	)]
 	PlaceUnsettled(Vec<String>),
+	/// A place by commits, which nothing keeps in step by itself: a commit records what
+	/// changed in it, and a pull writes what arrived.
+	#[error("the place of {0} on this device is kept by commits, not live")]
+	PlaceNotLive(String),
 	/// A path of a folder to settle where its copy has no conflict.
 	#[error("{0} has no conflict to settle")]
 	NothingToSettle(String),

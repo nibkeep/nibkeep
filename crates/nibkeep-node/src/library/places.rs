@@ -15,6 +15,7 @@ mod compare;
 mod diff;
 mod git;
 mod history;
+mod in_step;
 mod index;
 mod layout;
 mod live;
@@ -48,7 +49,9 @@ use nibkeep_std::{
 };
 use unicode_normalization::UnicodeNormalization as _;
 
-use self::index::{Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version};
+use self::index::{
+	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version,
+};
 use self::locate::{
 	Blocked, Listings, Located, goes_through_folders, located, located_in, place_for_new, respelled,
 };
@@ -62,6 +65,7 @@ use crate::rename::{rename_new, rename_new_soon};
 pub use self::apart::SettledClash;
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
+pub use self::in_step::{Keeping, KeptInStep};
 pub use self::live::PlaceMode;
 pub use self::paths::is_safe_path;
 pub use self::resolve::{PlaceStage, PlaceStages, Resolution, Resolved, StageHolds};
@@ -1053,6 +1057,10 @@ impl Library {
 	/// which names the revision. Every version is sealed into the store, whatever storage
 	/// policies say. Returns nothing if nothing changed.
 	///
+	/// In a live place, every save is recorded by itself, so a commit records what is not yet,
+	/// whatever paths it gives, as [`Library::keep_in_step`] does, and then names the state of
+	/// the folder, with no parts; it returns nothing if nothing changed since the last one.
+	///
 	/// [technical design: one entity per change]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#62-one-entity-per-change
 	///
 	/// # Errors
@@ -1078,9 +1086,15 @@ impl Library {
 	) -> Result<Committed, NodeError> {
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
-		let root = self.root_here(space, folder)?;
+		let Kept {
+			directory, mode, ..
+		} = self.kept_at(space, folder)?;
 		self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
-		self.commit_in(space, (folder, &root), commit, None, (wall_millis, rng))
+		let at = (folder, directory.as_path());
+		if mode == PlaceMode::Live {
+			return self.commit_live(space, at, commit, (wall_millis, rng));
+		}
+		self.commit_in(space, at, commit, None, (wall_millis, rng))
 	}
 
 	/// The secret files of a folder, and its ordinary files that a built-in name, or a
@@ -1236,7 +1250,8 @@ impl Library {
 	/// once, as one commit: from the path `from` in the place to `to`, which must be free, or
 	/// spell `from` in other case. Nothing is replaced, not even what another program puts
 	/// there meanwhile, but on a file system that cannot refuse to replace. Edits not
-	/// committed move with the copy, and stay to commit.
+	/// committed move with the copy, and stay to commit. In a live place it makes no commit, as
+	/// what is saved there is recorded by itself.
 	///
 	/// # Errors
 	///
@@ -1254,7 +1269,11 @@ impl Library {
 	) -> Result<Committed, NodeError> {
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
-		let root = self.root_here(space, folder)?;
+		let Kept {
+			directory: root,
+			mode,
+			..
+		} = self.kept_at(space, folder)?;
 		if !is_safe_path(to) || !to.split('/').all(paths::fits_this_system) {
 			return Err(NodeError::UnsafePath(to.to_owned()));
 		}
@@ -1332,6 +1351,7 @@ impl Library {
 			purged: &purged,
 			read_at: compared.read_at,
 			behind: compared.is_behind(),
+			live: mode == PlaceMode::Live,
 		};
 		// Saved all or none, as the copy is moved already.
 		let takes = commit::Takes::moving(files, folders);
@@ -1642,7 +1662,7 @@ impl Library {
 
 	/// The places of a space on this device, by folder. A place counts only on the replica that
 	/// recorded it, so that no other names this one's folders: as this replica's index lists
-	/// it, while the record and the folder are not deleted; or else, as after the index was
+	/// it, while neither the record nor the folder is deleted; or else, as after the index was
 	/// lost, a record for this device whose values this replica wrote, all of them.
 	fn places_here(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let open = self.space(space)?;
@@ -1651,12 +1671,12 @@ impl Library {
 			|entity: EntityId| -> Result<bool, NodeError> { Ok(!open.stored.is_gone(entity)?) };
 		let mut places = BTreeMap::new();
 		let recorded = match self.index_if_any()? {
-			Some(index) => index.places()?,
+			Some(index) => index.places(space)?,
 			None => BTreeMap::new(),
 		};
 		for (folder, kept) in recorded {
-			let in_space = !state.types(kept.place)?.is_empty();
-			if in_space && alive(kept.place)? && alive(folder)? {
+			// A viewer's record counts nowhere, so none is asked for.
+			if alive(kept.place)? && alive(folder)? {
 				places.insert(state.canonical(folder)?, kept);
 			}
 		}
@@ -1746,8 +1766,8 @@ impl Library {
 			.ok_or_else(|| NodeError::NoPlaceHere(folder.to_string()))?;
 		// An index that was lost learns of the place again.
 		let index = self.index()?;
-		if index.places()?.get(&folder) != Some(&kept) {
-			index.keep_place(folder, &kept)?;
+		if index.places(space)?.get(&folder) != Some(&kept) {
+			index.keep_place(space, folder, &kept)?;
 		}
 		if !fs::symlink_metadata(&kept.directory).is_ok_and(|metadata| metadata.is_dir()) {
 			return Err(NodeError::PlaceGone(kept.directory));
@@ -2654,13 +2674,13 @@ impl Library {
 				number: walk::Number::of(&on_disk),
 				heads: seen(entity, version),
 				parts: state.parts_of(entity),
+				arrivals: Arrivals::default(),
 			})
 		};
 		let mut removed: Vec<String> = Vec::new();
 		let mut set: BTreeMap<String, Entry> = BTreeMap::new();
 		for (path, entity, version) in &writing {
-			let recorded = entries
-				.get(path)
+			let recorded = (entries.get(path))
 				.is_some_and(|entry| entry.entity == *entity && entry.version == *version);
 			if recorded {
 				continue;
@@ -2704,6 +2724,7 @@ impl Library {
 					modified: None,
 					read_at,
 					number: entry.and_then(|entry| entry.number),
+					arrivals: Arrivals::default(),
 				};
 				set.insert(path, entry);
 			}

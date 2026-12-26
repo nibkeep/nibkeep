@@ -294,6 +294,11 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 - **An edit of a file that the device keeps only in its place seals the version whole,** as an everyday device does with those over 1 MiB, because the version before is no longer there to compare with ([places](Technical-design.md#151-places)). *Mitigation:* an index of such a file's parts, by which the device finds what changed and records a recipe over blobs that others hold.
 - **Thumbnails** ([technical design](Technical-design.md#98-thumbnails)): on Android, an app makes them of the photos and videos it adds, for the formats the phone reads; on an iPhone, nothing makes them yet. `nib file thumbnails` makes them only of files' current versions, and of nothing that is kept by commits.
 
+### Live places
+
+- **Nothing keeps a live place in step by itself yet,** and `nib` has no option that makes a place live: a program asks the engine for each pass ([technical design](Technical-design.md#154-live-places)).
+- **An editor that holds an older version of a file that merges whole,** such as a picture, and saves its own changes to it, replaces what arrived meanwhile, which stays in the history alone. So does a save of an older text that also changes the lines that arrived. *Mitigation:* what the system knows of a program that has had the file open since before the arrival.
+
 ### Places by commits
 
 - **A place inside another place is refused,** and so is a place of a folder that holds one kept on the device, or lies in one. The outer one is to have a link to the folder's own place instead ([places](Technical-design.md#151-places)), which is not built yet. Until then, a folder kept on the device that moves into another one kept there is written in both, and each copy commits for itself.

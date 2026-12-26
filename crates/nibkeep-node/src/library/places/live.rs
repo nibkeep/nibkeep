@@ -94,7 +94,7 @@ impl Library {
 			self.commit(space, vec![operation], wall_millis, rng)?;
 		}
 		kept.mode = mode;
-		index.keep_place(folder, &kept)
+		index.keep_place(space, folder, &kept)
 	}
 
 	/// The mode that this replica stated in a place's record; `None` if it stated none, or
