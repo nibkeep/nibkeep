@@ -870,7 +870,7 @@ fn files_outside_places_leave_places_alone() {
 	assert!(
 		named
 			.0
-			.contains("in a folder kept by commits; nib commit records it"),
+			.contains("in a place on this device, which records it"),
 		"{}",
 		named.0
 	);
@@ -1347,17 +1347,17 @@ fn a_folder_goes_into_another_of_the_space_and_is_found_by_its_path() {
 		.expect("adds it");
 	let log = test.nib(&["log", "--folder", "Work/site"]).expect("log");
 	assert!(log.contains("Start"), "{log}");
-	// What holds it is not kept here too, which would write it twice.
-	let refused = test.nib(&["clone", "Work"]).expect_err("refuses");
+	// What holds it has a link to it, not a second copy.
 	assert_eq!(
-		refused.to_string(),
+		test.nib(&["clone", "Work"]).expect("clones"),
 		format!(
-			"this device keeps {} by commits already, which holds the folder or is in it, and a \
-			 folder is on a device once",
+			"Wrote 0 files into {}, which is this device's copy of it\n\
+			 link      site, to the folder's own place at {}\n",
+			here.join("Work").display(),
 			here.join("site").display()
 		)
 	);
-	assert!(!here.join("Work").exists());
+	assert!(here.join("Work/site/index.html").is_file());
 }
 
 #[test]
@@ -1526,13 +1526,65 @@ fn a_whole_space_is_cloned_by_its_name() {
 	);
 	let log = test.nib(&["log", "--folder", "Household"]).expect("log");
 	assert!(log.contains("Plan"), "{log}");
-	// Nothing new goes into the space beside its copy here.
-	test.here.clone_from(&here);
+}
+
+#[test]
+fn a_folder_with_a_place_of_its_own_is_a_link_in_the_place_of_the_whole_space() {
+	let mut test = library("place links");
+	let here = test.here.clone();
+	test.nib(&["space", "new", "Household"]).expect("makes");
 	write(&here, "site/index.html", "<h1>\n");
+	test.nib(&["--space", "Household", "init", "site", "--yes"])
+		.expect("starts");
+	let site = fs::canonicalize(here.join("site")).expect("a folder");
+	let written = test.nib(&["clone", "household"]).expect("clones it");
+	let household = here.join("Household");
+	assert!(
+		written.contains("link      site, to the folder's own place at "),
+		"{written}"
+	);
+	assert_eq!(
+		fs::canonicalize(household.join("site")).expect("a link"),
+		site
+	);
+	test.here.clone_from(&household);
+	let status = test.nib(&["status"]).expect("status");
+	assert!(
+		status.starts_with(
+			"Nothing changed in the copy here\nlink      site, to the folder's own place at "
+		),
+		"{status}"
+	);
+	let shown = test.json(&["status"]);
+	assert_eq!(shown["linked"][0]["path"], "site", "{shown}");
 	assert!(matches!(
-		test.nib(&["--space", "Household", "init", "site", "--yes"]),
-		Err(CliError::Node(NodeError::OnceHere(_)))
+		test.nib(&["rm", "site"]),
+		Err(CliError::Node(NodeError::OwnPlace { .. }))
 	));
+
+	// In the link, commands work on the folder's own place.
+	write(&household, "site/index.html", "<h1>Site\n");
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		status,
+		"the folder's own place has the edit"
+	);
+	test.here = household.join("site");
+	let inside = test.nib(&["status"]).expect("status");
+	assert!(inside.contains("index.html"), "{inside}");
+	test.nib(&["commit", "-m", "Site"]).expect("commits");
+	assert!(
+		test.nib(&["log"]).expect("log").contains("Site"),
+		"it is recorded"
+	);
+
+	// The link that is gone comes with the next pull.
+	test.here.clone_from(&household);
+	let link = household.join("site");
+	(fs::remove_dir(&link).or_else(|_| fs::remove_file(&link))).expect("removes the link");
+	let pulled = test.nib(&["pull", "--no-sync"]).expect("pulls");
+	assert!(pulled.starts_with("link      site, to "), "{pulled}");
+	assert!(link.join("index.html").is_file());
 }
 
 #[test]
@@ -2418,4 +2470,82 @@ fn a_device_that_never_asked_for_the_secrets_is_told_how_to_ask() {
 		)),
 		"{cloned}"
 	);
+}
+
+#[test]
+fn a_version_s_history_says_when_its_file_was_last_modified() {
+	let mut test = with_folder("place modified");
+	let history = test.json(&["history", "notes.md", "std.content"]);
+	let version = &history["fields"][0]["values"][0];
+	let modified = version["modified"].as_str().expect("an hour ago");
+	let shown = (test.nib(&["history", "notes.md", "std.content"])).expect("shows");
+	let note = format!("the file last modified {modified}");
+	assert!(shown.contains(&note), "{shown}");
+	// One saved just now needs no other time than its version's.
+	fs::write(test.here.join("notes.md"), "# Notes, edited\n").expect("writes");
+	test.nib(&["commit", "-m", "Edited"]).expect("commits");
+	let history = test.json(&["history", "notes.md", "std.content"]);
+	let version = &history["fields"][0]["values"][1];
+	assert!(version["modified"].is_null(), "{version}");
+}
+
+#[test]
+fn a_folder_is_live_from_init_or_as_mode_sets_it() {
+	let mut test = library("place live");
+	let here = test.here.clone();
+	write(&here, "notes.md", "# Notes\n");
+	let started = test.nib(&["init", "--yes", "--live"]).expect("starts");
+	assert!(
+		started.contains("\nLive, but no program syncs this library now"),
+		"{started}"
+	);
+	let status = |test: &mut Test| {
+		let printed = test.nib(&["--json", "status"]).expect("prints");
+		let status: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+		status["mode"].as_str().expect("a mode").to_owned()
+	};
+	assert_eq!(status(&mut test), "live");
+	assert_eq!(
+		test.nib(&["status"]).expect("prints"),
+		"Nothing changed in the copy here\nLive, but no program syncs this library now, so nothing is recorded or written: nib sync --at-login on has one do it from every login\n"
+	);
+	let set = test.nib(&["mode", "commits"]).expect("sets");
+	assert!(set.starts_with("By commits: nib commit records"), "{set}");
+	assert_eq!(test.nib(&["mode"]).expect("prints"), set);
+	assert_eq!(status(&mut test), "commits");
+	let set = test.nib(&["--json", "mode", "live"]).expect("sets");
+	let set: serde_json::Value = serde_json::from_str(&set).expect("JSON");
+	assert_eq!(set["mode"], "live");
+	assert_eq!(set["synced_by"], serde_json::Value::Null);
+
+	// A commit there takes what is saved and not recorded yet, and names the state.
+	write(&here, "notes.md", "# Notes\n\nOne.\n");
+	let committed = test
+		.nib(&["commit", "--message", "The first notes"])
+		.expect("commits");
+	assert!(committed.contains("notes.md"), "{committed}");
+	assert_eq!(status(&mut test), "live");
+	// What a live folder saves outside commits, the log names as saved.
+	let log = test.nib(&["log"]).expect("prints");
+	let entries: Vec<&str> = (log.lines())
+		.filter(|line| !line.is_empty() && !line.starts_with(' '))
+		.map(|line| line.split_once("  ").expect("a time").0)
+		.collect();
+	assert!(entries[0].starts_with("revision "), "{log}");
+	assert_eq!(entries[1], "saved", "{log}");
+
+	// A picture of the past is no place, so it is not live.
+	let past = [
+		"nib",
+		"clone",
+		"notes",
+		"past",
+		"--live",
+		"--as-of",
+		"2026-01-01",
+	];
+	assert!(Cli::try_parse_from(past).is_err());
+	// Outside a place, there is no mode.
+	test.here = here.parent().expect("a folder").to_path_buf();
+	assert!(test.nib(&["mode"]).is_err());
 }

@@ -33,13 +33,14 @@ use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
+use crate::live_places::{LiveDue, LivePass, LivePlaces};
 use crate::locks::take_alone;
 use crate::mailboxes::{MailboxNotices, MailboxSyncedWith, sync_mailboxes_in};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
 };
-use crate::{Closed, Library, NodeError};
+use crate::{Closed, GitReader, Library, NodeError, Thumbnailer, ThumbnailsMade};
 
 /// The file whose lock is the sync role.
 const ROLE: &str = "sync.lock";
@@ -1660,6 +1661,12 @@ pub struct Holding<'a> {
 	pub appear_wait: Duration,
 	/// How it paces its checks of the replica's copies.
 	pub check: Pace,
+	/// What reads the Git repositories in live places, if it has that: without it, what the
+	/// spaces record of them stays as it is.
+	pub git: Option<GitReader>,
+	/// What makes the thumbnails of the pictures that commits and live places recorded, if it
+	/// has that: without it, they wait for a program that has.
+	pub thumbnailer: Option<Arc<dyn Thumbnailer>>,
 	/// Set, it lets go of the role, once the syncs under way end.
 	pub stop: &'a AtomicBool,
 	/// The wall clock.
@@ -1760,6 +1767,12 @@ pub enum Held {
 	/// It made packs of files' old versions, or let go of what packs make spare, or why it could
 	/// not ([`Library::tend_packs`]).
 	Packed(Result<PacksTended, NodeError>),
+	/// It made thumbnails of pictures that commits and live places recorded, or why it could not
+	/// ([`Library::make_waiting_thumbnails`]).
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
+	/// It made a pass of a live place that changed something there or in the space, or that
+	/// failed: one that fails for the same reason again is not told.
+	KeptInStep(LivePass),
 	/// It repaired a space's log file or state file that a check or a read found damaged,
 	/// or tried to ([`Library::repair_space`]): one that another program has open waits
 	/// until none does, which is told once.
@@ -1856,6 +1869,11 @@ enum Finished {
 	BackedUp(Result<BackupLook, NodeError>),
 	/// A run of the work on packs.
 	Packed(Result<PacksTended, NodeError>),
+	/// A run over the pictures that waited for their thumbnails.
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
+	/// The live places, after a run of the passes due, with those to tell of, or why none could
+	/// run.
+	KeptInStep(LivePlaces, Result<Vec<LivePass>, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -2311,6 +2329,46 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
+/// Runs the passes of the live places that are due, on a library of its own.
+fn run_passes<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	live: &mut LivePlaces,
+	holding: &Holding<'_>,
+	ending: &AtomicBool,
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<Vec<LivePass>, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let began = Instant::now();
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let opened_in = began.elapsed();
+		let running = (
+			holding.now as &dyn Fn() -> u64,
+			&stop as _,
+			holding.git.as_ref(),
+		);
+		Ok(live.pass((&mut library, opened_in), running, &mut rng()))
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
+/// Makes the thumbnails that wait for it, on a library of its own
+/// ([`Library::make_waiting_thumbnails`]), until the holder stops.
+fn run_thumbnails<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	thumbnailer: &Arc<dyn Thumbnailer>,
+	(holding, ending): (&Holding<'_>, &AtomicBool),
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<ThumbnailsMade, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		library.make_thumbnails_with(Arc::clone(thumbnailer));
+		library.make_waiting_thumbnails((holding.now, &stop), &mut rng())
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
 /// Tends the packs of the replica's files, on a library of its own ([`Library::tend_packs`]),
 /// until the holder stops: a phone makes none, and a computer on its battery no large ones.
 fn run_packs<R: CryptoRng + Send + 'static>(
@@ -2373,6 +2431,10 @@ struct State {
 	backing_up: bool,
 	/// When packs are to be tended.
 	packs: PacksDue,
+	/// When passes of the live places are to be made.
+	live: LiveDue,
+	/// When thumbnails are to be made of the pictures that wait for them.
+	pictures: PicturesDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -2413,6 +2475,48 @@ struct RelayWatch {
 	away_since: Option<Instant>,
 	/// What the holder told last: that it reached it, or that it did not.
 	told: Option<bool>,
+}
+
+/// When the holder makes the thumbnails that wait: once what came is quiet, as the pictures of
+/// a commit or a pass are noted after its changes.
+struct PicturesDue {
+	/// Whether they are made now, on a thread of its own.
+	running: bool,
+	/// When to look whether pictures wait, if something came or a run failed.
+	look_at: Option<Instant>,
+}
+
+impl PicturesDue {
+	/// As the holder begins, which looks once for what waits from before.
+	fn new() -> Self {
+		Self {
+			running: false,
+			look_at: Some(Instant::now()),
+		}
+	}
+
+	/// Notes that changes came, after which it waits for `quiet`.
+	fn came(&mut self, quiet: Duration) {
+		self.look_at.get_or_insert(Instant::now() + quiet);
+	}
+
+	/// Whether a run begins now, as pictures wait in `library`.
+	fn begins(&mut self, library: &Library) -> bool {
+		if self.running || self.look_at.is_none_or(|at| Instant::now() < at) {
+			return false;
+		}
+		self.look_at = None;
+		self.running = library.pictures_wait().unwrap_or(false);
+		self.running
+	}
+
+	/// Notes that a run ended. One that failed is made again after `wait`.
+	fn ended(&mut self, made: &Result<ThumbnailsMade, NodeError>, wait: Duration) {
+		self.running = false;
+		if made.is_err() {
+			self.look_at = Some(Instant::now() + wait);
+		}
+	}
 }
 
 /// When the holder tends packs: once what came is quiet.
@@ -2515,6 +2619,8 @@ impl Holding<'_> {
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
 			packs: PacksDue::new(),
+			live: LiveDue::new(),
+			pictures: PicturesDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -2532,9 +2638,15 @@ impl Holding<'_> {
 }
 
 impl State {
-	/// Whether no sync, check, look for backups or work on packs runs.
+	/// Whether no sync, check, look for backups, work on packs or thumbnails, or pass of live
+	/// places runs.
 	const fn idle(&self) -> bool {
-		self.running == 0 && !self.checking && !self.backing_up && !self.packs.running
+		self.running == 0
+			&& !self.checking
+			&& !self.backing_up
+			&& !self.packs.running
+			&& !self.pictures.running
+			&& !self.live.is_running()
 	}
 
 	/// Starts what the holder does besides syncing and is due, each on a thread of its own,
@@ -2560,6 +2672,25 @@ impl State {
 			scope.spawn(move || {
 				let tended = run_packs(closed, holding, ending, rng);
 				let _ = finished.send(Finished::Packed(tended));
+			});
+		}
+		// Pictures that commits and live places recorded, which wait for their thumbnails.
+		if starting
+			&& let Some(thumbnailer) = &holding.thumbnailer
+			&& self.pictures.begins(&self.watch)
+		{
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let made = run_thumbnails(closed, thumbnailer, (holding, ending), rng);
+				let _ = finished.send(Finished::MadeThumbnails(made));
+			});
+		}
+		// Live places in which something changed, or for which something came.
+		if starting && let Some(mut live) = self.live.begins(&self.watch) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let passes = run_passes(closed, &mut live, holding, ending, rng);
+				let _ = finished.send(Finished::KeptInStep(live, passes));
 			});
 		}
 		// A share of the replica's copies to check, when one is due.
@@ -2734,6 +2865,8 @@ impl State {
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
 			self.packs.came();
+			self.pictures.came(holding.quiet);
+			self.live.came();
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -2947,6 +3080,44 @@ impl State {
 		}
 	}
 
+	/// Notes how syncs with other replicas ended, records those that were tried, and tells of
+	/// them. `kept` is how many changes the replica kept before them.
+	fn replicas_synced(
+		&mut self,
+		synced: Vec<SyncedWith>,
+		kept: usize,
+		now: u64,
+		told: &mut dyn FnMut(Held),
+	) -> Result<(), NodeError> {
+		for with in synced {
+			if let Some(endpoint) = with.replica.endpoint
+				&& !matches!(with.synced, Err(NodeError::NotReached { .. }))
+			{
+				self.tried.insert(endpoint);
+			}
+			if !tried(&with) {
+				continue;
+			}
+			// One not reached at its addresses is away: told, as why may be the
+			// address, but not recorded as a sync that failed.
+			if matches!(with.synced, Err(NodeError::NotReached { .. })) {
+				if let Some(endpoint) = with.replica.endpoint {
+					self.holder.unreached.insert(endpoint);
+				}
+				told(Held::Synced(with));
+				continue;
+			}
+			self.reached = Some(self.last);
+			if let Some(endpoint) = with.replica.endpoint {
+				let counted = counts(&with.synced);
+				self.holder.synced(endpoint, &counted, kept);
+				self.records.record_sync(with.replica.id, now, counted)?;
+			}
+			told(Held::Synced(with));
+		}
+		Ok(())
+	}
+
 	/// Notes a sync that ended: records it, tells the program, and answers the asks it
 	/// answers.
 	fn ended(
@@ -2962,6 +3133,16 @@ impl State {
 		if let Finished::Packed(tended) = ended {
 			self.packs.ended(&tended, holding.check.wait);
 			told(Held::Packed(tended));
+			return Ok(());
+		}
+		if let Finished::MadeThumbnails(made) = ended {
+			self.pictures.ended(&made, holding.check.wait);
+			told(Held::MadeThumbnails(made));
+			return Ok(());
+		}
+		if let Finished::KeptInStep(live, passes) = ended {
+			(self.live).ended(live, passes.is_ok(), holding.check.wait);
+			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
 			return Ok(());
 		}
 		if let Finished::Checked(checked) = ended {
@@ -2986,6 +3167,7 @@ impl State {
 		self.last = Instant::now();
 		// Blobs came too, maybe, which tell nothing to the watch.
 		self.packs.came();
+		self.live.synced();
 		// What the sync brought counts as having come before its end, and what another
 		// program changed meanwhile, such as the relay that the replica states, is followed.
 		if self.watch.catch_up()? {
@@ -2998,6 +3180,8 @@ impl State {
 			| Finished::Checked(_)
 			| Finished::Removed(..)
 			| Finished::Packed(_)
+			| Finished::MadeThumbnails(_)
+			| Finished::KeptInStep(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept, _) => {
 				self.tried.insert(answered.endpoint);
@@ -3015,32 +3199,7 @@ impl State {
 				self.version = self.version.wrapping_sub(1);
 			}
 			Finished::Synced(Ok((synced, through)), kept, asked) => {
-				for with in synced {
-					if let Some(endpoint) = with.replica.endpoint
-						&& !matches!(with.synced, Err(NodeError::NotReached { .. }))
-					{
-						self.tried.insert(endpoint);
-					}
-					if !tried(&with) {
-						continue;
-					}
-					// One not reached at its addresses is away: told, as why may be the
-					// address, but not recorded as a sync that failed.
-					if matches!(with.synced, Err(NodeError::NotReached { .. })) {
-						if let Some(endpoint) = with.replica.endpoint {
-							self.holder.unreached.insert(endpoint);
-						}
-						told(Held::Synced(with));
-						continue;
-					}
-					self.reached = Some(self.last);
-					if let Some(endpoint) = with.replica.endpoint {
-						let counted = counts(&with.synced);
-						self.holder.synced(endpoint, &counted, kept);
-						self.records.record_sync(with.replica.id, now, counted)?;
-					}
-					told(Held::Synced(with));
-				}
+				self.replicas_synced(synced, kept, now, told)?;
 				// The mailboxes that failed all at once are synced at the next pass.
 				match through {
 					Ok(through) => {
@@ -3446,6 +3605,8 @@ mod tests {
 			quiet: Duration::from_millis(200),
 			appear_wait: Duration::from_millis(200),
 			check: Pace::DEFAULT,
+			git: None,
+			thumbnailer: None,
 			stop: &stop,
 			now: &now,
 		};
@@ -3500,6 +3661,8 @@ mod tests {
 			quiet: Duration::from_millis(200),
 			appear_wait: Duration::from_millis(200),
 			check: Pace::DEFAULT,
+			git: None,
+			thumbnailer: None,
 			stop: &stop,
 			now: &now,
 		};

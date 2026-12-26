@@ -240,8 +240,8 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 	(
 		"Folders",
 		&[
-			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "pull",
-			"clone",
+			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "mode",
+			"pull", "clone",
 		],
 	),
 	("Files and secrets", &["file", "policy", "secret"]),
@@ -388,6 +388,10 @@ pub enum Command {
 		/// Keeps the folder without asking.
 		#[arg(long, conflicts_with = "making")]
 		yes: bool,
+		/// Makes it a live folder instead, which records what you save by itself, and gets what
+		/// your other devices record, as nib mode live does.
+		#[arg(long, conflicts_with = "making")]
+		live: bool,
 		/// Your own name, such as `Ada Lovelace`, not the library's, which is its folder's: you
 		/// become the library's user, linked to a person of that name. Without it, your
 		/// account's name, as `whoami` prints it, and your full name for the person, if the
@@ -3503,6 +3507,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 		within,
 		message,
 		yes,
+		live,
 		..
 	} = &cli.command
 	{
@@ -3517,7 +3522,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 			.chain(here.as_deref())
 			.collect();
 		let given = cli.library.as_deref();
-		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes;
+		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes && !live;
 		let found = match library_folder_from(given, &places, environment) {
 			// A file there that names no library, as after the library's folder moved, is
 			// written again, in the current folder's library.
@@ -3834,6 +3839,7 @@ fn folder_command<E: Environment>(
 			within,
 			message,
 			yes,
+			live,
 			..
 		} => {
 			let start = folders::Start {
@@ -3841,6 +3847,7 @@ fn folder_command<E: Environment>(
 				home: within.as_deref(),
 				message: message.as_deref(),
 				yes: *yes,
+				live: *live,
 			};
 			folders::init_command(
 				library,
@@ -4941,6 +4948,8 @@ fn serve_command<E: Environment>(
 		quiet: Holding::QUIET,
 		appear_wait: Holding::APPEAR_WAIT,
 		check: nibkeep_node::Pace::DEFAULT,
+		git: Some(nibkeep_git::Git::from_template(&environment.git()).into_reader()),
+		thumbnailer: Some(Arc::new(RustDecoders)),
 		stop: &stop,
 		now: &now,
 	};
@@ -7325,7 +7334,7 @@ fn file_add_command<E: Environment>(
 			}
 			Err(error @ (NodeError::CheckedOut(_) | NodeError::InFolder(_))) => {
 				let reason = if matches!(error, NodeError::InFolder(_)) {
-					"in a folder kept by commits; nib commit records it"
+					"in a place on this device, which records it"
 				} else {
 					"a checkout; nib file checkin records its edits"
 				};
@@ -7485,9 +7494,9 @@ fn file_command<E: Environment>(
 /// the thumbnails of what it added.
 const THUMBNAIL_ROUND: usize = 64;
 
-/// What makes thumbnails in nib: decoders in memory-safe Rust for JPEG, PNG, GIF, WebP, BMP
+/// What makes thumbnails in `nib` and `nibsync`: decoders in memory-safe Rust for JPEG, PNG, GIF, WebP, BMP
 /// and TIFF ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#98-thumbnails)).
-struct RustDecoders;
+pub struct RustDecoders;
 
 impl nibkeep_node::Thumbnailer for RustDecoders {
 	fn made_with(&self) -> &str {

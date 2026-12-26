@@ -457,6 +457,15 @@ impl Devices {
 		let view = library.entity(library.personal_space(), entity, this_day());
 		view.expect("reads").expect("it is known").deleted
 	}
+
+	/// Checks what a device lists and counts as deleted, by name.
+	fn assert_restorable(&self, device: usize, expected: &[&str]) {
+		let library = &self.libraries[device];
+		let personal = library.personal_space();
+		assert_eq!(names(library.deleted(personal).expect("lists")), expected);
+		let counted = library.census(personal).expect("counts").deleted;
+		assert_eq!(counted, expected.len());
+	}
 }
 
 #[test]
@@ -471,10 +480,7 @@ fn what_went_with_a_deleted_folder_is_in_no_list() {
 		devices.assert_lists(device, &["notes.md"]);
 		assert!(devices.is_deleted(device, file));
 		// The folder stands for all that went with it, among what can be restored.
-		let library = &devices.libraries[device];
-		let personal = library.personal_space();
-		assert_eq!(names(library.deleted(personal).expect("lists")), ["docs"]);
-		assert_eq!(library.census(personal).expect("counts").deleted, 1);
+		devices.assert_restorable(device, &["docs"]);
 	}
 	// It stays so for a library opened again, and until the folder is back.
 	devices.reopen(LAPTOP);
@@ -540,16 +546,23 @@ fn what_went_with_a_folder_is_restored_by_itself() {
 	devices.sync_all();
 	devices.update(DESK);
 	assert_eq!(devices.files(DESK), ["notes.md"]);
-	// The folders on its way are back with it, and nothing else that was in them.
-	for (entity, paths) in [
-		(b, &["docs/b.md", "notes.md"][..]),
-		(old, &["docs/b.md", "docs/old/c.md", "notes.md"]),
-		(a, &["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"]),
+	devices.assert_restorable(DESK, &["b.md", "docs"]);
+	// The folders on its way are back with it, and nothing else that was in them, which can be
+	// restored by itself from then on.
+	for (entity, paths, left) in [
+		(b, &["docs/b.md", "notes.md"][..], &["a.md", "old"][..]),
+		(old, &["docs/b.md", "docs/old/c.md", "notes.md"], &["a.md"]),
+		(
+			a,
+			&["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"],
+			&[],
+		),
 	] {
 		devices.change(LAPTOP, entity, Edit::Restore);
 		devices.sync_all();
 		for device in [LAPTOP, DESK] {
 			assert!(!devices.is_deleted(device, entity));
+			devices.assert_restorable(device, left);
 			devices.update(device);
 			assert_eq!(devices.tree_paths(device), paths);
 			for path in paths {

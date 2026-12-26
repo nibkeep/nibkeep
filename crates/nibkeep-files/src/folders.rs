@@ -160,7 +160,8 @@ where
 
 	/// The folders that something in `folder` is in, from the topmost down to `folder`, and
 	/// none for the top of the space.
-	pub(crate) fn way_to(&self, folder: EntityId) -> Vec<EntityId> {
+	#[must_use]
+	pub fn way_to(&self, folder: EntityId) -> Vec<EntityId> {
 		let mut way = Vec::new();
 		let mut at = folder;
 		while let Some(&home) = self.homes.get(&at) {

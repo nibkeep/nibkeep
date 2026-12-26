@@ -14,13 +14,15 @@ use nibkeep_model::Value;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
 
-use super::index::{Entry, Index, Unsettled, Version};
+use super::index::{Arrivals, Entry, Index, Unsettled, Version};
 use super::layout::{Hashes, Layout, OnDisk};
 use super::locate::{Listings, Located, located_in, place_for_new};
+use super::own::{self, Links};
+use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
-use super::walk::{Found, FoundKind, Number, Walked, look, nanos, walk};
+use super::walk::{Found, FoundKind, Number, Walked, glance, is_passing, look, nanos, walk};
 use super::write::{Place, aside_path};
 use super::{Change, PlaceChange, PlaceClash, PlaceConflict, Purged, layout};
 use crate::NodeError;
@@ -30,7 +32,8 @@ use crate::rename::rename_new;
 
 /// Looks at the paths on the disk that the space or the index holds and that the walk did not
 /// reach, as where a `.nibignore` came to name them, name by name as their folders list them;
-/// returns the paths that cannot be told, which are neither changes nor gone.
+/// returns the paths that cannot be told, which are neither changes nor gone. Counts how many
+/// are there, or may be.
 fn look_tracked(
 	tracked: &BTreeMap<String, Option<&Entry>>,
 	(root, listings): (&Path, &Listings),
@@ -68,6 +71,9 @@ fn look_tracked(
 			}
 		}
 	}
+	compared.present = (tracked.keys())
+		.filter(|path| found.contains_key(*path) || unreachable.contains(*path))
+		.count();
 	unreachable
 }
 
@@ -80,6 +86,9 @@ fn bring_back_aside(
 	(entries, found): (&mut BTreeMap<String, Entry>, &mut BTreeMap<String, Found>),
 	compared: &mut Compared,
 ) {
+	if aside.is_empty() {
+		return;
+	}
 	let waiting: Vec<(String, String, String)> = (entries.keys())
 		.filter_map(|held| {
 			let at = compared.layout.disk(held);
@@ -125,14 +134,16 @@ fn bring_back_aside(
 	}
 }
 
-/// Shows what NibKeep wrote beside copies, until it is gone or renamed, when its mark goes.
+/// Shows what NibKeep wrote beside copies, until it is gone or renamed, when its mark goes, and
+/// takes it out of what was found: one whose folder the person moved went along.
 fn show_marked(
 	marked: BTreeMap<String, String>,
 	(root, listings): (&Path, &Listings),
-	compared: &mut Compared,
+	(found, compared): (&mut BTreeMap<String, Found>, &mut Compared),
 ) {
 	for (path, why) in marked {
 		let at = compared.layout.disk(&path);
+		found.remove(&at);
 		if located_in(listings, root, &at) == Located::Absent {
 			compared.unmarked.push(path);
 		} else {
@@ -179,6 +190,14 @@ pub(super) struct Pending {
 	/// Whether it is of a secret file, or would go in as one, as the place's rules say
 	/// without what a commit chooses.
 	pub(super) secret: bool,
+	/// What arrived over the copy that it edits, in a live place.
+	pub(super) arrivals: Arrivals,
+	/// Whether its save is taken for one of an older version than the copy's last, by an
+	/// editor that still held that: `heads` are then those of the older one.
+	pub(super) doubted: bool,
+	/// Whether the folder no longer holds the file or link that it changes, deleted elsewhere
+	/// or moved out: recording it brings that back, or goes with it.
+	pub(super) gone: bool,
 }
 
 impl Pending {
@@ -199,6 +218,9 @@ impl Pending {
 			heads: BTreeSet::new(),
 			settles: None,
 			secret: false,
+			arrivals: Arrivals::default(),
+			doubted: false,
+			gone: false,
 		}
 	}
 }
@@ -298,6 +320,9 @@ pub(super) struct Compared {
 	/// Whether the index holds the whole copy, so that a path it lacks was never written
 	/// here.
 	pub(super) known: bool,
+	/// The paths of a live place where something changed that is not due to be recorded yet,
+	/// a folder's with a `/` at its end.
+	pub(super) resting: BTreeSet<String>,
 	/// How many of the space's files the copy holds, or may hold where it cannot be read:
 	/// none, when its drive is not there.
 	pub(super) present: usize,
@@ -333,7 +358,7 @@ struct Against<'a> {
 	state: &'a FolderState,
 	known: bool,
 	read_at: i64,
-	hashes: &'a Hashes,
+	hashes: &'a Hashes<'a>,
 }
 
 /// A file or a link that the index holds and that is gone from its place on the disk.
@@ -390,6 +415,195 @@ impl Compared {
 			})
 			.map(|at| format!("{at}/"))
 	}
+}
+
+/// Walks the place at `root`, by a glance where a pacing says that this will do.
+fn walk_paced(
+	pacing: Option<&Pacing<'_>>,
+	entries: &BTreeMap<String, Entry>,
+	(root, left_out, apart): (&Path, &BTreeSet<String>, &[PathBuf]),
+) -> Walked {
+	if pacing.is_some_and(Pacing::glances) {
+		glance_beside(entries, root, left_out, apart)
+	} else {
+		walk(root, left_out, apart)
+	}
+}
+
+/// Walks the place at `root` by what its folders list of the files, and looks at each file itself
+/// that is not as the index has it by that.
+fn glance_beside(
+	entries: &BTreeMap<String, Entry>,
+	root: &Path,
+	left_out: &BTreeSet<String>,
+	apart: &[PathBuf],
+) -> Walked {
+	let mut walked = glance(root, left_out, apart);
+	let skipped = &mut walked.skipped;
+	walked.found.retain(|path, at| {
+		let is_held = entries.get(path).is_some_and(|entry| {
+			at.kind == FoundKind::File && at.size == entry.size && at.modified == entry.modified
+		});
+		if is_held {
+			return true;
+		}
+		match look(&at.on_disk) {
+			Ok(looked) => {
+				*at = looked;
+				true
+			}
+			Err(why) => {
+				skipped.push((path.clone(), why));
+				false
+			}
+		}
+	});
+	walked
+}
+
+/// Finds what changed in a live place and is not due yet, which joins those `seen`, so that
+/// it is neither read nor taken for gone: a file that is gone too, while one with its number
+/// at another path is not due. Without a pacing, everything is.
+fn hold_back(
+	pacing: Option<&Pacing<'_>>,
+	(entries, found, state): (
+		&BTreeMap<String, Entry>,
+		&BTreeMap<String, Found>,
+		&FolderState,
+	),
+	seen: &mut BTreeSet<String>,
+	compared: &mut Compared,
+) {
+	let Some(pacing) = pacing else {
+		return;
+	};
+	if pacing.is_on_demand() {
+		pacing.set_gone(gone_from((entries, found), &compared.layout));
+	}
+	let mut held_paths = BTreeSet::new();
+	let mut gone: Vec<(String, &Entry)> = Vec::new();
+	let mut resting = BTreeSet::new();
+	for (held, entry) in entries {
+		let path = compared.layout.disk(held);
+		if seen.contains(&path) {
+			continue;
+		}
+		let there = (found.get(&path)).filter(|_| compared.layout.is_there(split(held).0));
+		let as_held = there.is_some_and(|at| {
+			at.size == entry.size && at.modified.is_some() && at.modified == entry.modified
+		});
+		if !as_held && !pacing.is_due(&path, there) {
+			resting.insert(path.clone());
+			if Standing::of(state, held, entry).is_behind() {
+				compared.behind.insert(path.clone());
+			}
+		} else if there.is_none() {
+			gone.push((path.clone(), entry));
+		}
+		held_paths.insert(path);
+	}
+	let mut numbers = BTreeSet::new();
+	for (path, at) in found {
+		if held_paths.contains(path) || seen.contains(path) || pacing.is_due(path, Some(at)) {
+			continue;
+		}
+		if !gone.is_empty() {
+			numbers.extend(Number::of(&at.on_disk));
+		}
+		resting.insert(path.clone());
+	}
+	let moving = (gone.into_iter())
+		.filter(|(_, entry)| entry.number.is_some_and(|number| numbers.contains(&number)))
+		.map(|(path, _)| path);
+	resting.extend(moving);
+	seen.extend(resting.iter().cloned());
+	compared.resting = resting;
+}
+
+/// Leaves out of what a live place holds the files that programs write for a while, as their
+/// names say, but for those that the place holds or `tracked` has, by path on the disk, and one
+/// that such a file was renamed to.
+fn leave_out_passing(
+	tracked: &BTreeMap<String, Option<&Entry>>,
+	found: &mut BTreeMap<String, Found>,
+	compared: &mut Compared,
+) {
+	let is_new = |path: &str| is_passing(split(path).1) && !tracked.contains_key(path);
+	compared.skipped.retain(|(path, _)| !is_new(path));
+	if !found.keys().any(|path| is_new(path)) {
+		return;
+	}
+	let renamed: BTreeSet<Number> = (tracked.iter())
+		.filter(|(path, _)| !found.contains_key(*path))
+		.filter_map(|(_, entry)| entry.as_ref()?.number)
+		.collect();
+	found.retain(|path, at| {
+		!is_new(path)
+			|| (!renamed.is_empty()
+				&& Number::of(&at.on_disk).is_some_and(|number| renamed.contains(&number)))
+	});
+}
+
+/// The paths on the disk of the files that the index holds and that are neither there nor,
+/// as their numbers tell, at another path of the place.
+fn gone_from(
+	(entries, found): (&BTreeMap<String, Entry>, &BTreeMap<String, Found>),
+	layout: &Layout,
+) -> BTreeSet<String> {
+	let held: BTreeMap<String, &Entry> = (entries.iter())
+		.map(|(held, entry)| (layout.disk(held), entry))
+		.collect();
+	let mut gone: Vec<(&String, &Entry)> = (held.iter())
+		.filter(|(path, _)| !found.contains_key(*path))
+		.map(|(path, entry)| (path, *entry))
+		.collect();
+	if !gone.is_empty() {
+		let numbers: BTreeSet<Number> = (found.iter())
+			.filter(|(path, _)| !held.contains_key(*path))
+			.filter_map(|(_, at)| Number::of(&at.on_disk))
+			.collect();
+		gone.retain(|(_, entry)| (entry.number).is_none_or(|number| !numbers.contains(&number)));
+	}
+	gone.into_iter().map(|(path, _)| path.clone()).collect()
+}
+
+/// Leaves out the changes of a live place's folders that are not due yet. One that something
+/// due is in is due with it, and one that is gone waits for what was in it.
+fn hold_folders_back(pacing: Option<&Pacing<'_>>, compared: &mut Compared) {
+	let Some(pacing) = pacing else {
+		return;
+	};
+	let resting = &mut compared.resting;
+	let mut due: BTreeSet<String> = (compared.pending.iter().map(|pending| &pending.path))
+		.chain(&compared.repositories)
+		.cloned()
+		.collect();
+	let mut left = Vec::new();
+	// The deepest first.
+	for folder in std::mem::take(&mut compared.folders_pending)
+		.into_iter()
+		.rev()
+	{
+		let within = format!("{}/", folder.path);
+		let holds = |paths: &BTreeSet<String>| {
+			(paths.range(within.clone()..).next()).is_some_and(|path| path.starts_with(&within))
+		};
+		let is_there = folder.change != Change::Deleted;
+		let has_rested = pacing.is_folder_due(&folder.path, is_there);
+		let is_due = if is_there {
+			has_rested || holds(&due)
+		} else {
+			has_rested && !holds(resting)
+		};
+		if is_due || folder.stale {
+			due.insert(within);
+			left.push(folder);
+		} else {
+			resting.insert(within);
+		}
+	}
+	left.reverse();
+	compared.folders_pending = left;
 }
 
 /// Compares the copies that the index holds, where their folders are now, and says which are
@@ -472,6 +686,22 @@ fn place_in_space(state: &FolderState, compared: &mut Compared) {
 	}
 }
 
+/// Forgets what is gone from the copy of a folder that has a place of its own: the copy goes
+/// too, so nothing of that is a deletion.
+fn forget_leaving(state: &FolderState, compared: &mut Compared) {
+	if state.leaving.is_empty() {
+		return;
+	}
+	let forgotten = &mut compared.forgotten;
+	compared.pending.retain(|pending| {
+		let is_forgotten = pending.change == Change::Deleted && state.is_leaving(&pending.in_space);
+		if is_forgotten {
+			forgotten.extend(pending.held.clone());
+		}
+		!is_forgotten
+	});
+}
+
 impl Library {
 	/// Compares the copy of a folder at `root` with the space's state of it and the index: what
 	/// a commit would record, what changed in the space meanwhile, and the index's entries to
@@ -489,30 +719,47 @@ impl Library {
 		index: &Index,
 		(purged, read_new): (&Purged, bool),
 	) -> Result<Compared, NodeError> {
+		let looking = (purged, read_new, None);
+		self.compare_due(space, (folder, root), state, index, looking)
+	}
+
+	/// Compares a live place as [`Library::compare`] does, but takes no change that is not due
+	/// yet, where a [`Pacing`] tells: such a file is neither read nor missed, and
+	/// [`Compared::resting`] lists it.
+	pub(super) fn compare_due(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		state: &FolderState,
+		index: &Index,
+		(purged, read_new, pacing): (&Purged, bool, Option<&Pacing<'_>>),
+	) -> Result<Compared, NodeError> {
 		// Before anything is read: a copy changed after this is read again.
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let left_out = self.left_out(space, folder, root, index)?;
+		let mut entries = index.entries(folder)?;
 		let Walked {
 			mut found,
 			skipped,
 			repositories,
-			folders,
+			mut folders,
 			clones,
 			aside,
-		} = walk(root, &left_out, &self.apart());
+		} = walk_paced(pacing, &entries, (root, &left_out, &self.apart()));
 		for hidden in clones {
 			remove_stopped_clone(&hidden);
 		}
 		let listings = Listings::apart(&self.apart());
-		let hashes = Hashes::default();
+		let hashes = Hashes::new(pacing.map(Pacing::turn));
+		let there = (&mut found, &mut folders);
+		let links = own::take_links((root, &listings), (state, &index.folders(folder)?), there);
 		let layout = find_layout(
 			(folder, root),
 			state,
 			index,
-			(&folders, &found),
+			(&folders, &found, &links),
 			(&listings, &hashes),
 		)?;
-		let mut entries = index.entries(folder)?;
 		let mut compared = Compared {
 			skipped,
 			repositories,
@@ -524,39 +771,36 @@ impl Library {
 			..Compared::default()
 		};
 		compared.skipped.extend(state.unshown.iter().cloned());
-		// What was written beside a copy whose folder the person moved went along.
-		for marked in index.marked(folder)?.keys() {
-			found.remove(&compared.layout.disk(marked));
-		}
-		show_marked(index.marked(folder)?, (root, &listings), &mut compared);
+		let marked = index.marked(folder)?;
+		show_marked(marked, (root, &listings), (&mut found, &mut compared));
 		// A path the space holds stays in it whatever `.nibignore` came to say, so it is looked
 		// at where the walk did not go: name by name, as its folders list them.
 		let places = compared.layout.of_space(state);
-		if !aside.is_empty() {
-			let place = Place {
-				root,
-				apart: &self.apart(),
-			};
-			let aside = (&aside, &places, state);
-			bring_back_aside(place, aside, (&mut entries, &mut found), &mut compared);
-		}
+		own::leave_out_beside_links((state, &links), &places, &mut found, &mut compared);
+		let apart = self.apart();
+		let place = Place {
+			root,
+			apart: &apart,
+		};
+		let aside = (&aside, &places, state);
+		bring_back_aside(place, aside, (&mut entries, &mut found), &mut compared);
 		let in_state: BTreeMap<String, &Current> = (state.by_path.iter())
 			.map(|(path, current)| (layout::on_disk(&places, path), current))
 			.collect();
 		let held = (entries.iter()).map(|(held, entry)| (compared.layout.disk(held), Some(entry)));
 		let shown = in_state.keys().map(|path| (path.clone(), None));
 		let tracked: BTreeMap<String, Option<&Entry>> = shown.chain(held).collect();
+		if (index.places(space)?.get(&folder)).is_some_and(|kept| kept.mode.is_live()) {
+			leave_out_passing(&tracked, &mut found, &mut compared);
+		}
 		let conflicts = index.conflicts(folder)?;
-		let unreachable = look_tracked(
+		// What was looked at, first what cannot be reached.
+		let mut seen = look_tracked(
 			&tracked,
 			(root, &listings),
 			(purged, &left_out),
 			(&mut found, &mut compared),
 		);
-		compared.present = tracked
-			.keys()
-			.filter(|path| found.contains_key(*path) || unreachable.contains(*path))
-			.count();
 		let against = Against {
 			state,
 			known: compared.known,
@@ -564,7 +808,7 @@ impl Library {
 			hashes: &hashes,
 		};
 		// The copies that the index holds, where their folders are now.
-		let mut seen = unreachable;
+		hold_back(pacing, (&entries, &found, state), &mut seen, &mut compared);
 		let mut gone = compare_held(&entries, &found, &against, &mut seen, &mut compared);
 		take_moved(
 			(&entries, &found),
@@ -581,13 +825,12 @@ impl Library {
 			&against,
 			(&mut seen, &mut compared),
 		)?;
-		let new: Vec<(String, Found)> = (found.iter())
-			.filter(|(path, _)| !seen.contains(*path))
-			.map(|(path, at)| (path.clone(), at.clone()))
-			.collect();
+		let new = not_seen(&found, &seen);
 		pair_moves((new, gone), &against, read_new, &mut compared);
 		place_in_space(state, &mut compared);
+		forget_leaving(state, &mut compared);
 		compare_folders(state, &mut compared);
+		hold_folders_back(pacing, &mut compared);
 		apply_conflicts(&conflicts, state, &found, &mut compared);
 		settle_secrets_and_purges(state, purged, &mut compared);
 		// Moved, not copied: what a status lists of every file is told from it.
@@ -670,7 +913,9 @@ impl Library {
 			let unseen = (true, BTreeSet::new());
 			let change = looked.pending(Change::New, from, unseen);
 			compared.pending.push(change);
-		} else if let Some(past) = self.past_version(space, current.entity, &looked.copy)? {
+		} else if let Some(past) =
+			self.past_version(space, current.entity, (&looked.copy, looked.at.away))?
+		{
 			// The copy holds an older version: the space changed since it was written.
 			compared.behind.insert(looked.path.clone());
 			let heads = self.heads_holding(space, current.entity, &past)?;
@@ -690,12 +935,13 @@ impl Library {
 	/// one whose content the store holds: its content then, with the copy's executable bit.
 	/// A value with no content behind it, as any replica of the space may state, an AI
 	/// agent's too, or none but by a key's word, which reading the store's copy tells, makes
-	/// no copy an older version, which an update would write over beyond recall.
+	/// no copy an older version, which an update would write over beyond recall. Of a file on
+	/// demand whose content is `away` nothing would be lost, so its name is enough.
 	pub(super) fn past_version(
 		&self,
 		space: SpaceId,
 		entity: EntityId,
-		copy: &Version,
+		(copy, away): (&Version, bool),
 	) -> Result<Option<Version>, NodeError> {
 		let Version::File { content, .. } = copy else {
 			return Ok(None);
@@ -709,7 +955,8 @@ impl Library {
 			.flat_map(|field| &field.values)
 			.any(|past| past.value.as_content() == Some(*content));
 		let reads = |mut reader| io::copy(&mut reader, &mut io::sink()).is_ok();
-		let held = had && self.space(space)?.open_any(content).is_ok_and(reads);
+		// What a file on demand stands for is as the space has it, wherever its content is.
+		let held = had && (away || self.space(space)?.open_any(content).is_ok_and(reads));
 		Ok(held.then(|| copy.clone()))
 	}
 
@@ -751,8 +998,8 @@ pub(super) fn find_layout(
 	(folder, root): (EntityId, &Path),
 	state: &FolderState,
 	index: &Index,
-	(folders, found): (&BTreeMap<String, PathBuf>, &BTreeMap<String, Found>),
-	(listings, hashes): (&Listings, &Hashes),
+	(folders, found, links): (&BTreeMap<String, PathBuf>, &BTreeMap<String, Found>, &Links),
+	(listings, hashes): (&Listings, &Hashes<'_>),
 ) -> Result<Layout, NodeError> {
 	let is_there = |path: &str| match located_in(listings, root, path) {
 		Located::Here(at) => fs::symlink_metadata(at).is_ok_and(|metadata| metadata.is_dir()),
@@ -763,6 +1010,7 @@ pub(super) fn find_layout(
 	let there = OnDisk {
 		folders,
 		found,
+		links,
 		is_there: &is_there,
 		hashes,
 	};
@@ -771,7 +1019,7 @@ pub(super) fn find_layout(
 		let held = index.folders(folder)?;
 		let most = held.len();
 		let mut layout = Layout::find(held, &index.entries(folder)?, there);
-		layout.adopt(state, folders);
+		layout.adopt(state, (folders, links));
 		let in_line = layout.in_line(state);
 		if in_line.is_empty() || tried > most {
 			return Ok(layout);
@@ -812,6 +1060,7 @@ impl Looked<'_> {
 			number: Number::of(&self.at.on_disk),
 			heads,
 			parts,
+			arrivals: Arrivals::default(),
 		}
 	}
 
@@ -904,7 +1153,8 @@ fn compare_indexed(
 	if looked.copy == entry.version {
 		if !untouched || matches!(standing, Standing::Same(_)) || entity != entry.entity {
 			let built_on = (standing.heads(entry), entry.parts.clone());
-			let refreshed = looked.entry((entity, looked.copy.clone()), built_on);
+			let mut refreshed = looked.entry((entity, looked.copy.clone()), built_on);
+			refreshed.arrivals.clone_from(&entry.arrivals);
 			looked.refresh(refreshed, compared);
 		}
 	} else if let Some(current) = current
@@ -921,14 +1171,15 @@ fn compare_indexed(
 		} else {
 			Change::Edited
 		};
-		let change = looked.pending(change, from, (refused, standing.heads(entry)));
+		let mut change = looked.pending(change, from, (refused, standing.heads(entry)));
+		change.arrivals.clone_from(&entry.arrivals);
 		compared.pending.push(change);
 	}
 }
 
 /// Whether what was found at a path is the copy that an entry is of, moved there: the same
 /// file by its number, or one with the same content or target.
-fn is_copy_of(entry: &Entry, (path, at): (&str, &Found), hashes: &Hashes) -> bool {
+fn is_copy_of(entry: &Entry, (path, at): (&str, &Found), hashes: &Hashes<'_>) -> bool {
 	if !same_kind(&entry.version, &at.kind) {
 		return false;
 	}
@@ -1092,6 +1343,14 @@ fn with_something<'a>(compared: &Compared, new: &'a BTreeSet<String>) -> Vec<&'a
 	recorded
 }
 
+/// What is in the folder and was not looked at: the files that are new there.
+fn not_seen(found: &BTreeMap<String, Found>, seen: &BTreeSet<String>) -> Vec<(String, Found)> {
+	(found.iter())
+		.filter(|(path, _)| !seen.contains(*path))
+		.map(|(path, at)| (path.clone(), at.clone()))
+		.collect()
+}
+
 /// Finds what changed of the folders themselves: those new, moved or gone here, and those to
 /// which a pull would bring something.
 fn compare_folders(state: &FolderState, compared: &mut Compared) {
@@ -1112,11 +1371,17 @@ fn compare_folders(state: &FolderState, compared: &mut Compared) {
 			on_disk: None,
 		});
 	}
+	let mut behind = Vec::new();
 	let mut forgotten = Vec::new();
 	for held in layout.gone() {
 		match in_space(held) {
 			// Deleted there too.
 			None => forgotten.push(held.to_owned()),
+			// No deletion here takes a folder away that has a place of its own.
+			Some(now) if state.holds_own_place(now) => {
+				behind.push(layout.disk(held));
+				forgotten.push(held.to_owned());
+			}
 			Some(now) => pending.push(PendingFolder {
 				path: layout.disk(held),
 				held: Some(held.to_owned()),
@@ -1144,12 +1409,19 @@ fn compare_folders(state: &FolderState, compared: &mut Compared) {
 			.next()
 			.is_some_and(|behind| behind.starts_with(&within))
 	};
-	let mut behind = Vec::new();
-	for held in layout.held.keys().filter(|held| layout.is_there(held)) {
-		if !held.is_empty() && in_space(held).is_none_or(|now| now != held) {
+	for (held, folder) in (layout.held.iter()).filter(|(held, _)| layout.is_there(held)) {
+		let now = in_space(held);
+		let leads_elsewhere = (folder.leads_to.as_ref())
+			.is_some_and(|to| now.is_some_and(|now| state.linked.get(now) != Some(to)));
+		if leads_elsewhere || !held.is_empty() && now.is_none_or(|now| now != held) {
 			behind.push(layout.disk(held));
 		}
 	}
+	// A copy whose folder has a place of its own is behind until a link is in its stead.
+	behind.extend(state.leaving.keys().map(|path| {
+		let held = (layout.held.keys()).find(|held| in_space(held) == Some(path));
+		held.map_or_else(|| path.clone(), |held| layout.disk(held))
+	}));
 	let held: BTreeSet<EntityId> = (layout.held.values())
 		.flat_map(|folder| folder.entities.iter().copied())
 		.collect();
@@ -1331,19 +1603,16 @@ fn pair_moves(
 			stale: standing.is_behind(),
 			alone: edited,
 			heads: standing.heads(&from.entry),
+			arrivals: from.entry.arrivals.clone(),
 			..Pending::new(path, Change::Moved { from: from.held })
 		};
-		if edited {
-			let version = Pending {
-				change: Change::Edited,
-				alone: false,
-				..moved.clone()
-			};
-			compared.pending.push(moved);
-			compared.pending.push(version);
-		} else {
-			compared.pending.push(moved);
-		}
+		let version = edited.then(|| Pending {
+			change: Change::Edited,
+			alone: false,
+			..moved.clone()
+		});
+		compared.pending.push(moved);
+		compared.pending.extend(version);
 	}
 	for gone in gone {
 		let standing = Standing::of(state, &gone.held, &gone.entry);

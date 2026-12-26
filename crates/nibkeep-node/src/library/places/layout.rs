@@ -21,27 +21,46 @@ use nibkeep_base::{EntityId, Hash};
 use super::Change;
 use super::compare::PendingFolder;
 use super::index::{Entry, HeldFolder, Version};
+use super::own::Links;
+use super::pace::Turn;
 use super::state::{FolderState, joined, split};
-use super::walk::{Found, FoundKind, Number, hash_found};
+use super::walk::{Found, FoundKind, Number, hash_found, hash_saved};
 
 /// The hashes of files that were read, each once.
-#[derive(Debug, Default)]
-pub(super) struct Hashes(RefCell<BTreeMap<String, Result<Hash, String>>>);
+#[derive(Default)]
+pub(super) struct Hashes<'a> {
+	read: RefCell<BTreeMap<String, Result<Hash, String>>>,
+	/// Whose turn they are read in, as [`walk::SavedFile`](super::walk::SavedFile) does, where
+	/// programs save them meanwhile.
+	saved: Option<Turn<'a>>,
+}
 
-impl Hashes {
+impl<'a> Hashes<'a> {
+	/// With none read yet: in the turn `saved`, of files that programs save meanwhile.
+	pub(super) fn new(saved: Option<Turn<'a>>) -> Self {
+		Self {
+			read: RefCell::default(),
+			saved,
+		}
+	}
+
 	/// The hash of the file found at a path, or why it cannot be read.
 	pub(super) fn of(&self, path: &str, at: &Found) -> Result<Hash, String> {
-		if let Some(known) = self.0.borrow().get(path) {
+		if let Some(known) = self.read.borrow().get(path) {
 			return known.clone();
 		}
-		let hash = hash_found(at).map_err(|error| error.to_string());
-		self.0.borrow_mut().insert(path.to_owned(), hash.clone());
+		let hash = match self.saved {
+			Some(turn) => hash_saved(at, turn),
+			None => hash_found(at),
+		};
+		let hash = hash.map_err(|error| error.to_string());
+		self.read.borrow_mut().insert(path.to_owned(), hash.clone());
 		hash
 	}
 
 	/// How many files were read.
 	pub(super) fn read(&self) -> usize {
-		self.0.borrow().len()
+		self.read.borrow().len()
 	}
 }
 
@@ -51,10 +70,12 @@ pub(super) struct OnDisk<'a> {
 	/// The folders it went into, by path, each with its full path.
 	pub(super) folders: &'a BTreeMap<String, PathBuf>,
 	pub(super) found: &'a BTreeMap<String, Found>,
+	/// The links to folders with places of their own, which are among the folders.
+	pub(super) links: &'a Links,
 	/// Whether there is a folder at a path that the walk did not go into, as `.nibignore`
 	/// names it or it cannot be read.
 	pub(super) is_there: &'a dyn Fn(&str) -> bool,
-	pub(super) hashes: &'a Hashes,
+	pub(super) hashes: &'a Hashes<'a>,
 }
 
 /// Files on the disk of one name, each with its path, by size, and the links of that name.
@@ -151,7 +172,7 @@ pub(super) struct Layout {
 impl Layout {
 	/// Finds the folders `held` on the disk, as `there` tells what is there.
 	pub(super) fn find(
-		held: BTreeMap<String, HeldFolder>,
+		mut held: BTreeMap<String, HeldFolder>,
 		entries: &BTreeMap<String, Entry>,
 		there: OnDisk<'_>,
 	) -> Self {
@@ -202,19 +223,29 @@ impl Layout {
 				layout.on_disk.insert(path.clone(), at);
 			}
 		}
+		for (path, at) in &layout.on_disk {
+			if let Some(folder) = held.get_mut(path) {
+				folder.leads_to = there.links.get(at).cloned();
+			}
+		}
 		layout.held = held;
 		layout
 	}
 
 	/// Takes the new folders where the space has one too as held, as another device made it
 	/// there, or as the index was lost; and the folders that the space shows as one with a
-	/// held one now.
-	pub(super) fn adopt(&mut self, state: &FolderState, folders: &BTreeMap<String, PathBuf>) {
+	/// held one now. A folder where only a link to its own place would be is none of these.
+	pub(super) fn adopt(
+		&mut self,
+		state: &FolderState,
+		(folders, links): (&BTreeMap<String, PathBuf>, &Links),
+	) {
 		self.held
 			.entry(String::new())
 			.or_insert_with(|| HeldFolder {
 				entities: Vec::new(),
 				number: None,
+				leads_to: None,
 			});
 		for (path, folder) in &mut self.held {
 			let entities = state.folders.get(path);
@@ -228,12 +259,17 @@ impl Layout {
 			}
 		}
 		for at in std::mem::take(&mut self.new) {
-			let known = state.folders.get(&self.space_path(state, &at));
+			let in_space = self.space_path(state, &at);
+			let leads_to = links.get(&at).cloned();
+			let known = (state.folders.get(&in_space))
+				.filter(|_| leads_to.is_some() || !state.linked.contains_key(&in_space));
 			if let (Some(entities), Some(path)) = (known, self.held_path(&at)) {
-				let number = folders.get(&at).and_then(|on_disk| Number::of(on_disk));
-				let entities = entities.clone();
-				self.held
-					.insert(path.clone(), HeldFolder { entities, number });
+				let folder = HeldFolder {
+					entities: entities.clone(),
+					number: folders.get(&at).and_then(|on_disk| Number::of(on_disk)),
+					leads_to,
+				};
+				self.held.insert(path.clone(), folder);
 				self.on_disk.insert(path.clone(), at.clone());
 				self.held_at.insert(at, path);
 			} else {
@@ -369,7 +405,7 @@ impl Layout {
 			}
 			at = split(at).0;
 		}
-		layout.adopt(state, &folders);
+		layout.adopt(state, (&folders, &Links::new()));
 		let made = (folders.into_iter())
 			.filter(|(at, _)| layout.new.contains(at))
 			.map(|(path, on_disk)| PendingFolder {
@@ -511,7 +547,7 @@ impl Recorded<'_> {
 
 /// Whether the file found at a path holds the version of an entry, reading it only if it has
 /// the same size.
-fn holds_version(path: &str, found: &Found, entry: &Entry, hashes: &Hashes) -> bool {
+fn holds_version(path: &str, found: &Found, entry: &Entry, hashes: &Hashes<'_>) -> bool {
 	match (&entry.version, &found.kind) {
 		(Version::Link { target }, FoundKind::Link(there)) => target == there,
 		(Version::File { content, .. }, FoundKind::File) => {

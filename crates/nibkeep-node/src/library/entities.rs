@@ -14,11 +14,12 @@ use nibkeep_model::{
 	Statement, Tag, TypeName, Types, Value, content, fields, presence_on,
 };
 
-use nibkeep_std::PARENT_FOLDER;
+use nibkeep_std::{CONTENT, PARENT_FOLDER, SIZE};
 use nibkeep_store::{StateFile, StoredLog};
 use nibkeep_time::{Day, Edtf, Presence, Timestamp};
 
 use super::places::FolderHere;
+use super::policies::size_among;
 use super::{Library, policies};
 use crate::NodeError;
 
@@ -50,6 +51,14 @@ impl EntityView {
 			.iter()
 			.find(|shown| &shown.field == field)
 			.map_or(&[], |shown| shown.values.as_slice())
+	}
+
+	/// How many bytes the content of a file has, as far as the space says: its content says it,
+	/// or its size does, as of a secret file.
+	#[must_use]
+	pub fn content_size(&self) -> Option<u64> {
+		let shown = self.values(&CONTENT).iter().chain(self.values(&SIZE));
+		size_among(shown.map(|shown| &shown.value))
 	}
 }
 
@@ -782,7 +791,8 @@ impl Library {
 
 	/// The deleted entities of a space, without those that define types, ordered by name
 	/// without regard to case, unnamed ones last: those that can be restored. What went with
-	/// a deleted folder is not listed beside it, as restoring the folder brings that back.
+	/// a deleted folder is not listed beside it, as restoring the folder brings that back. Where
+	/// the folder stays, as something in it was changed since, what went with it is listed.
 	///
 	/// # Errors
 	///
@@ -1299,7 +1309,7 @@ where
 	by_parts(state, &entities, (&KINDS, part), &mut |kinds, entities| {
 		for &entity in entities {
 			let entity = kinds.canonical(entity)?;
-			if is_listed(kinds, entity, (gone, deleted))? {
+			if is_listed((state, kinds), entity, (gone, deleted))? {
 				kept.insert(entity);
 			}
 		}
@@ -1330,8 +1340,7 @@ where
 				continue;
 			}
 			if gone.contains(&entity) {
-				// What went with a folder is back with it.
-				census.deleted += usize::from(kinds.is_deleted(entity)?);
+				census.deleted += usize::from(is_restorable((state, kinds), entity, gone)?);
 			} else {
 				census.things += 1;
 				for name in kinds.types(entity)? {
@@ -1346,15 +1355,39 @@ where
 
 /// Whether an entity is listed among the deleted or the others, as `deleted` says, by what
 /// a part of the state says and whether it is among those `gone`: never one that defines
-/// types, nor one that is gone only because a folder is, which is back with that one.
-fn is_listed(
-	kinds: &State,
+/// types, nor one that is gone and is back with its folder.
+fn is_listed<S: Statements>(
+	(state, kinds): (&State<S>, &State),
 	entity: EntityId,
 	(gone, deleted): (&BTreeSet<EntityId>, bool),
-) -> Result<bool, NodeError> {
+) -> Result<bool, NodeError>
+where
+	NodeError: From<S::Error>,
+{
 	Ok(gone.contains(&entity) == deleted
-		&& (!deleted || kinds.is_deleted(entity)?)
-		&& !kept_apart(kinds, entity)?)
+		&& (!deleted || is_restorable((state, kinds), entity, gone)?)
+		&& !kept_apart::<Memory>(kinds, entity)?)
+}
+
+/// Whether an entity that is among those `gone` is to be restored by itself: it was deleted
+/// itself, or went with a folder that stays, as something else in that was changed since.
+/// Anything else is back with its folder.
+fn is_restorable<S: Statements>(
+	(state, kinds): (&State<S>, &State),
+	entity: EntityId,
+	gone: &BTreeSet<EntityId>,
+) -> Result<bool, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	if kinds.is_deleted(entity)? {
+		return Ok(true);
+	}
+	let home = state.last_written(entity, &PARENT_FOLDER)?;
+	match home.and_then(|home| home.value.as_reference()) {
+		Some(home) => Ok(!gone.contains(&state.canonical(home)?)),
+		None => Ok(false),
+	}
 }
 
 /// Whether an entity is kept apart from those listed and counted: one that defines types,
@@ -1417,7 +1450,7 @@ where
 		let mut new = Vec::new();
 		for &entity in entities {
 			let entity = part.canonical(entity)?;
-			if !seen.contains(&entity) && is_listed(part, entity, (gone, false))? {
+			if !seen.contains(&entity) && is_listed((state, part), entity, (gone, false))? {
 				seen.insert(entity);
 				new.push(entity);
 			}

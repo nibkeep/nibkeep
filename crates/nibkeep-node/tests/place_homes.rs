@@ -1,5 +1,5 @@
 //! Which folder of a space a place keeps: found by its ID, path or name, or the whole space;
-//! made in another folder; and each on a device once
+//! made in another folder; and each in one place of a device
 //! ([technical design: places by commits]).
 //!
 //! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
@@ -26,11 +26,6 @@ fn now() -> u64 {
 fn paths(library: &Library, space: SpaceId, folder: EntityId) -> BTreeSet<String> {
 	let entries = library.folder_entries(space, folder).expect("reads");
 	entries.into_iter().map(|entry| entry.path).collect()
-}
-
-/// Whether a refusal names this folder on the disk.
-fn is_kept_at<T: std::fmt::Debug>(refused: &Result<T, NodeError>, root: &Path) -> bool {
-	matches!(refused, Err(NodeError::OnceHere(kept)) if kept == root)
 }
 
 #[test]
@@ -90,7 +85,7 @@ fn a_folder_is_found_by_its_id_its_path_or_its_name_and_a_space_by_its_own() {
 }
 
 #[test]
-fn a_place_is_made_in_a_folder_of_the_space_that_this_device_does_not_keep() {
+fn a_place_is_made_in_a_folder_of_the_space() {
 	let mut rng = TestRng::new("place homes made in");
 	let (_, mut library) = library("place homes made in", &mut rng);
 	let personal = library.personal_space();
@@ -107,11 +102,16 @@ fn a_place_is_made_in_a_folder_of_the_space_that_this_device_does_not_keep() {
 		paths(&library, personal, work),
 		BTreeSet::from([format!("{name}/index.html")])
 	);
-	// In a folder that this device keeps, it would be here twice.
+	// Also in a folder that this device keeps, which has a link to it in its stead.
 	let inside = scratch("place homes made in, inside");
 	write_at(&inside, "a.txt", b"a\n");
-	let twice = start(&mut library, started.folder, &inside);
-	assert!(is_kept_at(&twice, &started.root), "{twice:?}");
+	let nested = start(&mut library, started.folder, &inside).expect("starts");
+	let status = library
+		.place_status(personal, started.folder)
+		.expect("status");
+	let path = "place homes made in, inside".to_owned();
+	assert_eq!(status.linked, [(path, nested.root)]);
+	let inside = scratch("place homes made in, a book");
 	let book = library
 		.create_entity(
 			personal,
@@ -128,7 +128,7 @@ fn a_place_is_made_in_a_folder_of_the_space_that_this_device_does_not_keep() {
 }
 
 #[test]
-fn a_folder_is_on_a_device_once() {
+fn a_folder_has_one_place_on_a_device() {
 	let mut rng = TestRng::new("place homes once");
 	let (_, mut library) = library("place homes once", &mut rng);
 	let personal = library.personal_space();
@@ -143,12 +143,27 @@ fn a_folder_is_on_a_device_once() {
 			.map(|_| into)
 	};
 	let kept = clone(&mut library, site, "site", FolderPoint::Now).expect("writes");
-	// Neither what holds it nor what it holds.
-	for folder in [top(personal), work, pages] {
-		let twice = clone(&mut library, folder, "twice", FolderPoint::Now);
-		assert!(is_kept_at(&twice, &kept), "{twice:?}");
+	let twice = clone(&mut library, site, "twice", FolderPoint::Now);
+	assert!(
+		matches!(&twice, Err(NodeError::PlaceHereAlready(there)) if *there == kept),
+		"{twice:?}"
+	);
+	// But what holds it, what it holds and what is beside it can have places too.
+	let whole = clone(&mut library, top(personal), "whole", FolderPoint::Now).expect("writes");
+	let work_here = clone(&mut library, work, "work", FolderPoint::Now).expect("writes");
+	let pages_here = clone(&mut library, pages, "pages", FolderPoint::Now).expect("writes");
+	clone(&mut library, other, "other", FolderPoint::Now).expect("writes");
+	for (folder, at) in [(top(personal), whole), (work, work_here), (site, kept)] {
+		library.update_place(personal, folder).expect("pulls");
+		for (path, own) in library
+			.place_status(personal, folder)
+			.expect("status")
+			.linked
+		{
+			assert_eq!(std::fs::read_link(at.join(path)).expect("a link"), own);
+		}
 	}
-	clone(&mut library, other, "other", FolderPoint::Now).expect("one beside it");
+	assert!(pages_here.is_dir());
 	// A picture of the past is no copy.
 	let past = FolderPoint::AsOf(now() + 2_000);
 	clone(&mut library, work, "past", past).expect("writes a picture");

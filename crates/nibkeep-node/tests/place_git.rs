@@ -8,16 +8,19 @@
 
 use crate::common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::common::{library, make_folder, now, placed, placing, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Change, Commit, Edit, FileDiff, FolderPoint, GitRepository, Library, NodeError, PairingCode,
-	PlaceChange, RecordedRepository, ToClone, before_placing_at, resolved_path,
+	Change, Commit, Edit, FileDiff, FolderPoint, GitReader, GitRepository, Keeping, Library,
+	NodeError, Paces, PairingCode, PlaceChange, PlaceMode, RecordedRepository, ToClone,
+	before_placing_at, resolved_path,
 };
 use nibkeep_testkit::TestRng;
 
@@ -133,6 +136,13 @@ impl One {
 			)
 			.expect("commits")
 			.repositories
+	}
+
+	fn set_live(&mut self) {
+		let (personal, at) = (self.library.personal_space(), self.tick());
+		self.library
+			.set_place_mode(personal, self.folder, PlaceMode::Live, at, &mut self.rng)
+			.expect("sets it live");
 	}
 
 	fn recorded(&self) -> Vec<RecordedRepository> {
@@ -1939,4 +1949,193 @@ fn what_another_replica_records_of_a_repository_forges_no_line_and_no_path() {
 			change: Change::Deleted
 		}]
 	);
+}
+
+/// What Git says of the repositories in a live place, by path, as its reader in a test has it,
+/// and how often it was asked about each.
+#[derive(Clone, Default)]
+struct Told {
+	says: Arc<Mutex<BTreeMap<String, GitRepository>>>,
+	asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Told {
+	fn reader(&self) -> GitReader {
+		let told = self.clone();
+		GitReader::new(move |_, paths| {
+			let says = told.says.lock().expect("no test failed");
+			(told.asked.lock().expect("no test failed")).extend(paths.iter().cloned());
+			(paths.iter())
+				.filter_map(|path| says.get(path).cloned())
+				.collect()
+		})
+	}
+
+	fn say(&self, repository: GitRepository) {
+		let mut says = self.says.lock().expect("no test failed");
+		says.insert(repository.path.clone(), repository);
+	}
+
+	/// What it was asked about since the last time.
+	fn asked(&self) -> Vec<String> {
+		std::mem::take(&mut *self.asked.lock().expect("no test failed"))
+	}
+}
+
+/// Writes one of the files by which Git keeps what a repository's branch, remotes and commits
+/// are, as Git does.
+fn git_writes(root: &Path, file: &str, content: &str) {
+	let path = root.join(file);
+	fs::create_dir_all(path.parent().expect("a folder")).expect("makes folders");
+	fs::write(path, content).expect("writes");
+}
+
+/// A live place that holds a repository at `proj`, kept in step as the holder of the sync role
+/// does, at the seconds told from its start.
+struct LiveGit {
+	one: One,
+	told: Told,
+	paces: Paces,
+	start: Instant,
+}
+
+impl LiveGit {
+	fn new(name: &str) -> Self {
+		let mut one = One::new(name, &[ORIGIN]);
+		one.set_live();
+		let told = Told::default();
+		told.say(described("proj", &[ORIGIN], 'a'));
+		git_writes(&one.root, "proj/.git/HEAD", "ref: refs/heads/main\n");
+		Self {
+			one,
+			told,
+			paces: Paces::new(),
+			start: Instant::now(),
+		}
+	}
+
+	/// Makes a pass, and returns what it recorded of repositories, by path, and in how many
+	/// seconds from the start the next is due.
+	fn pass(&mut self, seconds: u64) -> (Vec<PlaceChange>, Option<u64>) {
+		let git = self.told.reader();
+		let keeping = Keeping::new()
+			.paced(&mut self.paces, self.start + Duration::from_secs(seconds))
+			.reading_git(&git);
+		let one = &mut self.one;
+		let (personal, at) = (one.library.personal_space(), one.tick());
+		let kept = (one.library).keep_in_step(personal, one.folder, keeping, at, &mut one.rng);
+		let mut recorded = kept.expect("keeps in step").repositories;
+		recorded.sort_by(|a, b| a.path.cmp(&b.path));
+		let next = self.paces.next_look();
+		(recorded, next.map(|next| (next - self.start).as_secs()))
+	}
+}
+
+fn changed(path: &str, change: Change) -> PlaceChange {
+	PlaceChange {
+		path: path.to_owned(),
+		change,
+	}
+}
+
+#[test]
+fn a_live_place_records_a_repository_once_it_rests() {
+	let mut live = LiveGit::new("live git");
+	let root = live.one.root.clone();
+	// Git is asked once about one that is there, and again only once something was done in it.
+	assert_eq!(live.pass(0), (vec![], None));
+	assert_eq!(live.told.asked(), ["proj"]);
+	assert_eq!(live.pass(10), (vec![], None));
+	write(&root, "proj/code.rs", b"fn main() { run() }\n");
+	assert_eq!(live.pass(20), (vec![], None));
+	assert_eq!(live.told.asked(), [""; 0]);
+	// A branch checked out is recorded once the repository rests.
+	let mut on_branch = described("proj", &[ORIGIN], 'b');
+	on_branch.branch = Some("fix".to_owned());
+	(on_branch.upstream, on_branch.upstream_branch) = (None, None);
+	live.told.say(on_branch.clone());
+	git_writes(&root, "proj/.git/HEAD", "ref: refs/heads/fix\n");
+	assert_eq!(live.pass(30), (vec![], Some(32)));
+	git_writes(&root, "proj/.git/logs/HEAD", "checkout\n");
+	assert_eq!(live.pass(31), (vec![], Some(33)));
+	assert_eq!(live.told.asked(), [""; 0]);
+	assert_eq!(live.pass(33), (vec![changed("proj", Change::Edited)], None));
+	assert_eq!(live.told.asked(), ["proj"]);
+	assert_eq!(live.one.recorded()[0].branch.as_deref(), Some("fix"));
+	// A commit asks Git, and records nothing, as the repository is not pinned.
+	on_branch.commit = Some(commit('c'));
+	live.told.say(on_branch);
+	git_writes(&root, "proj/.git/logs/HEAD", "checkout\ncommit\n");
+	live.pass(40);
+	assert_eq!(live.pass(42), (vec![], None));
+	assert_eq!(live.told.asked(), ["proj"]);
+	// Git's own files are as Git left them, and none came.
+	let git_folder = root.join("proj/.git");
+	let mut held: Vec<String> = common::files(&git_folder)
+		.into_iter()
+		.map(|(path, content)| {
+			let path = path.strip_prefix(&git_folder).unwrap_or(&path);
+			let path = path.to_string_lossy().replace('\\', "/");
+			format!("{path}: {}", String::from_utf8_lossy(&content))
+		})
+		.collect();
+	held.sort();
+	assert_eq!(
+		held,
+		[
+			"HEAD: ref: refs/heads/fix\n",
+			"logs/HEAD: checkout\ncommit\n"
+		]
+	);
+}
+
+#[test]
+fn a_live_place_records_repositories_that_come_move_and_go() {
+	let mut live = LiveGit::new("live git moved");
+	let root = live.one.root.clone();
+	live.pass(0);
+	live.told.say(described("moved", &[ORIGIN], 'a'));
+	let other = [("origin", "https://example.com/me/other.git")];
+	live.told.say(described("other", &other, 'd'));
+	fs::rename(root.join("proj"), root.join("moved")).expect("moves");
+	repository_at(&root, "other");
+	assert_eq!(live.pass(50), (vec![], Some(52)));
+	let from = "proj".to_owned();
+	let expected = vec![
+		changed("moved", Change::Moved { from }),
+		changed("other", Change::New),
+	];
+	assert_eq!(live.pass(52), (expected, None));
+	fs::remove_dir_all(root.join("other")).expect("deletes");
+	assert_eq!(live.pass(60).0, []);
+	assert_eq!(live.pass(62).0, [changed("other", Change::Deleted)]);
+	let recorded = live.one.recorded();
+	assert_eq!(recorded.len(), 1);
+	assert_eq!(recorded[0].path, "moved");
+}
+
+#[test]
+fn a_live_place_with_no_reader_of_git_leaves_repositories_as_they_are() {
+	let mut one = One::new("live no git", &[ORIGIN]);
+	one.set_live();
+	let personal = one.library.personal_space();
+	let folder = one.folder;
+	fs::remove_dir_all(one.root.join("proj")).expect("deletes");
+	let at = one.tick();
+	let kept = one
+		.library
+		.keep_in_step(personal, folder, Keeping::new(), at, &mut one.rng)
+		.expect("keeps in step");
+	assert_eq!(kept.repositories, []);
+	assert_eq!(one.recorded().len(), 1);
+	// With one, and all recorded at once, it is gone from the space too.
+	let at = one.tick();
+	let git = Told::default().reader();
+	let keeping = Keeping::new().reading_git(&git);
+	let kept = one
+		.library
+		.keep_in_step(personal, folder, keeping, at, &mut one.rng)
+		.expect("keeps in step");
+	assert_eq!(kept.repositories.len(), 1);
+	assert_eq!(one.recorded(), []);
 }

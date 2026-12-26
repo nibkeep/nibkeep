@@ -130,6 +130,8 @@ fn hold_with(closed: &Closed, network: NetworkOptions, stop: &AtomicBool, told: 
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
+		git: None,
+		thumbnailer: None,
 		stop,
 		now: &clock,
 	};
@@ -193,6 +195,8 @@ pub(crate) fn hold_for_a_while(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_secs(3),
 		check: nibkeep_node::Pace::DEFAULT,
+		git: None,
+		thumbnailer: None,
 		stop: &stop,
 		now: &clock,
 	};

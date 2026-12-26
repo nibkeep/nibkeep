@@ -260,19 +260,24 @@ pub(crate) fn computer<'a>(user: &'a str, device: &'a str) -> NewLibrary<'a> {
 /// A new library, in a directory of its own, protected by a quick passphrase.
 pub(crate) fn library(name: &str, rng: &mut TestRng) -> (PathBuf, Library) {
 	let directory = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+	let library = library_at(&directory, rng);
+	(directory, library)
+}
+
+/// A new library in the folder `directory`.
+pub(crate) fn library_at(directory: &Path, rng: &mut TestRng) -> Library {
 	let protection = NewProtection::Passphrase(
 		"correct horse",
 		PassphraseParams::new(64, 1, 1).expect("valid"),
 	);
-	let library = Library::create(
-		&directory,
+	Library::create(
+		directory,
 		&computer("Ada", "laptop"),
 		&protection,
 		now(),
 		rng,
 	)
-	.expect("creates");
-	(directory, library)
+	.expect("creates")
 }
 
 /// Editing and viewing today, at [`now`], two hours east of UTC.

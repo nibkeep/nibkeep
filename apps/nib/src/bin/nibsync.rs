@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
+use nibkeep_cli::RustDecoders;
+use nibkeep_git::Git;
 use nibkeep_node::at_login::{self, ENGINE_VERSION, LoginEntry, SERVICE_PROGRAM, ServiceOptions};
 use nibkeep_node::pointer::LIBRARY_DATA;
 use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions, service};
@@ -49,8 +51,9 @@ fn main() -> ExitCode {
 		accept: true,
 		direct: true,
 	};
-	let mut options =
-		ServiceOptions::new(program, BackgroundOptions::new(SERVICE_PROGRAM, network));
+	let mut background = BackgroundOptions::new(SERVICE_PROGRAM, network);
+	reading_places(&mut background);
+	let mut options = ServiceOptions::new(program, background);
 	options.entry = LoginEntry::platform();
 	// Tests keep it from the computer's keystore, as they keep apps.
 	if !at_login::app::kept_away() {
@@ -68,6 +71,13 @@ fn main() -> ExitCode {
 			ExitCode::FAILURE
 		}
 	}
+}
+
+/// Gives the holder of the sync role what live places need: the person's Git, which reads the
+/// repositories in them, and what makes thumbnails of the pictures that they record.
+fn reading_places(background: &mut BackgroundOptions) {
+	background.git = Some(Git::person().into_reader());
+	background.thumbnailer = Some(Arc::new(RustDecoders));
 }
 
 /// Syncs the libraries that you turned on with nib sync --at-login on, from login, with no
@@ -137,7 +147,8 @@ fn serve_service(arguments: AsService) -> ExitCode {
 	nibkeep_node::name_program(SERVICE_PROGRAM);
 	let stop = stop_on_signals();
 	let port = (arguments.port != 0).then_some(arguments.port);
-	let options = service::Options::new(port);
+	let mut options = service::Options::new(port);
+	reading_places(&mut options.background);
 	log(&format!(
 		"{SERVICE_PROGRAM} {ENGINE_VERSION} serves the library in {}.\n",
 		folder.display()

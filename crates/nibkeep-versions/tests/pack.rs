@@ -362,29 +362,66 @@ proptest! {
 			prop_assert_eq!(given.as_ref(), Some(version));
 			prop_assert_eq!(held.length_of(&Hash::of(version)), Some(version.len() as u64));
 		}
-		// They come back by comparing too, which reads nothing but the recipes' new text.
+		// They come back by comparing too, which reads nothing but the recipes' new text, unless
+		// the file came back to a content that it had before. The pack holds that as it was made
+		// first, and the recipe may take it from elsewhere, so both places are read.
 		let mut comparing = held.comparing(Cursor::new(&pack[..]));
-		let mut new_text = 0;
+		let mut most_read = 0;
 		for (version, recipe) in &recipes {
 			prop_assert_eq!(comparing.gives(version, recipe).expect("reads"), Some(true));
-			new_text += (recipe.pieces().iter())
-				.map(|piece| match piece {
-					Piece::New(text) => text.len() as u64,
-					Piece::Taken { .. } => 0,
-				})
-				.sum::<u64>();
+			let times = versions.iter().filter(|other| Hash::of(other) == *version).count();
+			most_read += if times > 1 { 2 * recipe.length() } else { new_text(recipe) };
 		}
-		prop_assert!(comparing.bytes_read() <= new_text);
-		// No more text than the first version, and what each edit brought, with some that is too
-		// short to be found again beside each.
-		let brought: u64 = (versions.windows(2))
-			.map(|pair| {
+		prop_assert!(comparing.bytes_read() <= most_read);
+		// No more text than the first version, and what each later one brought: as it was kept, by
+		// a recipe over the last whole one, or whole, compared with the one before it.
+		let whole: u64 = (versions.windows(2).enumerate())
+			.filter(|(n, _)| (n + 1) % whole_after == 0)
+			.map(|(_, pair)| {
 				let found = compared(&pair[1], &[&pair[0]], u64::MAX).expect("found");
-				found.new_text_len() + 300
+				found.new_text_len()
 			})
 			.sum();
-		prop_assert!(text <= versions[0].len() as u64 + brought, "{} of {}", text, brought);
+		let by_recipe: u64 = recipes.iter().map(|(_, recipe)| new_text(recipe)).sum();
+		prop_assert!(text <= versions[0].len() as u64 + whole + by_recipe);
 	}
+}
+
+/// How much new text a recipe holds.
+fn new_text(recipe: &Recipe) -> u64 {
+	(recipe.pieces().iter())
+		.map(|piece| match piece {
+			Piece::New(text) => text.len() as u64,
+			Piece::Taken { .. } => 0,
+		})
+		.sum()
+}
+
+#[test]
+fn what_recipes_bring_again_is_in_a_pack_once() {
+	let (above, below) = (noise(4, 3000), noise(5, 3000));
+	let first = [&above[..], &below].concat();
+	let mut made = Made::default();
+	made.whole(&first);
+	// Someone writes on in the middle: each recipe over the first version holds all of it.
+	let written = noise(6, 2000);
+	let mut brought = 0;
+	for length in (200..=2000).step_by(200) {
+		let version = [&above[..], &written[..length], &below].concat();
+		let found = compared(&version, &[&first], u64::MAX).expect("found");
+		let recipe = found.recipe(Cursor::new(&version[..])).expect("reads");
+		let recipe = recipe.expect("a recipe");
+		brought += new_text(&recipe);
+		made.by_recipe(&version, &recipe);
+	}
+	assert_eq!(brought, 11_000);
+	assert_eq!(made.packing.text_length(), 6000 + 2000);
+	// Then an edit elsewhere, after which the recipe holds the same text again.
+	let version = [&above[..1000], b"!", &above[1000..], &written, &below].concat();
+	let found = compared(&version, &[&first], u64::MAX).expect("found");
+	let recipe = found.recipe(Cursor::new(&version[..])).expect("reads");
+	made.by_recipe(&version, &recipe.expect("a recipe"));
+	assert_eq!(made.packing.text_length(), 6000 + 2000 + 1);
 }
 
 #[test]

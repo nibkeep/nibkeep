@@ -27,7 +27,8 @@ const ASK_WAIT: Duration = Duration::from_mins(2);
 static BACKGROUND: Mutex<Option<Background>> = Mutex::new(None);
 
 /// Starts holding the sync role of the library unlocked, or waiting for it, unless it does
-/// already, or the library is on no other device: whether it does.
+/// already, or has nothing to do, as the library is on no other device and none of its folders
+/// here is live: whether it does.
 ///
 /// # Errors
 ///
@@ -45,11 +46,13 @@ pub fn serve() -> Result<Json, Failure> {
 	{
 		return Ok(json!({"serving": true}));
 	}
-	if waiting(|| closed.open())?.peers()?.is_empty() {
+	let library = waiting(|| closed.open())?;
+	if library.peers()?.is_empty() && !library.has_live_places()? {
 		*running = None;
 		return Ok(json!({"serving": false}));
 	}
-	let options = BackgroundOptions::new(
+	drop(library);
+	let mut options = BackgroundOptions::new(
 		app().name,
 		NetworkOptions {
 			discovery: true,
@@ -58,6 +61,12 @@ pub fn serve() -> Result<Json, Failure> {
 			direct: true,
 		},
 	);
+	// A phone has no Git.
+	#[cfg(not(any(target_os = "android", target_os = "ios")))]
+	{
+		options.git = Some(nibkeep_git::Git::person().into_reader());
+	}
+	options.thumbnailer = app().thumbnailer.map(|thumbnailer| thumbnailer());
 	// Without the secrets, which syncing never needs.
 	*running = Some(Background::start(
 		closed.without_secrets(),

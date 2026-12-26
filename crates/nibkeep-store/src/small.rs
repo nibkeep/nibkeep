@@ -23,7 +23,7 @@ use rusqlite::{
 };
 
 use crate::blobs::{BlobLock, ignore_missing, sync_directory};
-use crate::file::{APPLICATION_ID, steady_plans, synchronize_fully};
+use crate::file::{APPLICATION_ID, prepare_once, synchronize_fully};
 use crate::salvage::past_damage;
 
 /// The most bytes that a sealed blob kept as a row has.
@@ -389,7 +389,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
 	let other = io::Error::other::<rusqlite::Error>;
 	let mut connection = Connection::open(path).map_err(other)?;
 	connection.busy_timeout(BUSY_TIMEOUT).map_err(other)?;
-	steady_plans(&connection).map_err(other)?;
+	prepare_once(&connection).map_err(other)?;
 	if marks(&connection).map_err(other)? == (0, 0) {
 		// Before anything is written, as it counts only for an empty database.
 		connection

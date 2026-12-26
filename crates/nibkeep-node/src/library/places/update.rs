@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -25,16 +26,18 @@ use super::branches::{Clashed, Folded, Merge, Piece, VERSIONS, merge, whole};
 use super::commit::replacing;
 use super::compare::{Compared, is_executable, same_content};
 use super::history::READ_LIMIT;
-use super::index::{Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
+use super::index::{Arrivals, Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
 use super::layout::is_within;
 use super::locate::{Located, located};
+use super::own;
+use super::pace::{Pacing, Turn};
 use super::secrecy::{is_nibsecret, lines};
 use super::state::{FolderState, Heads, joined, split};
 use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
 use super::write::{
 	Content, Place, aside_path, copy_version, same_version, set_executable, undo_moves_at,
 };
-use super::{Change, CutShort};
+use super::{Change, CutShort, PlaceMode};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::sync_folder_of;
@@ -51,6 +54,9 @@ pub struct Updated {
 	/// The copies deleted, of files deleted elsewhere; and folders deleted elsewhere in which
 	/// nothing else is listed, each with a `/` after its path.
 	pub deleted: Vec<String>,
+	/// The folders with places of their own on this device to which there is a link now, by
+	/// path, each with its own place; also where a copy of the folder was before.
+	pub linked: Vec<(String, PathBuf)>,
 	/// The copies where changes made apart merged cleanly, for the person to look over:
 	/// branches of other devices, with nothing to commit, or edits not committed with what
 	/// arrived, which stay to commit.
@@ -78,6 +84,9 @@ pub struct Updated {
 	/// The secret files not written, as this replica cannot read them: its secrets are
 	/// locked, or not on this device.
 	pub sealed: Vec<String>,
+	/// Whether it ended before everything that arrived was written, as the time of a pass that
+	/// keeps a live place in step was over ([`Library::keep_in_step`]).
+	pub unfinished: bool,
 }
 
 /// A file or a link of the folder to bring to the copy.
@@ -109,8 +118,19 @@ struct Here<'a> {
 	/// Whether the index holds the whole copy: else a copy that it has no entry of may be
 	/// any version of its file.
 	whole: bool,
+	/// Whether the place is live, so that nobody is asked: a copy whose changes are not
+	/// recorded yet stays as it is, and nothing is left as a conflict.
+	live: bool,
+	/// Whether its files are on demand.
+	on_demand: bool,
+	/// What is still being saved in a live place, by path, to which nothing is brought yet.
+	resting: &'a BTreeSet<String>,
 	read_at: i64,
 }
+
+/// How often an update reads a place, whose copies of folders with places of their own turn
+/// into links, before it goes on with it as it is.
+const MOST_READS: usize = 4;
 
 impl Updated {
 	/// Puts the paths in order, each once.
@@ -132,11 +152,14 @@ impl Updated {
 struct Changes {
 	set: Vec<(String, Entry)>,
 	removed: Vec<String>,
+	/// Of those set, the placeholders, which carry the names of what they hold.
+	named: Vec<String>,
 	/// The paths of the conflicts that are no more.
 	settled: Vec<String>,
 	/// The contents of secret files that conflicts were made of.
 	sources: Vec<(EntityId, Hash)>,
-	/// Whether a copy was left whose version the index does not know.
+	/// Whether a copy was left whose version the index does not know, or that was not looked
+	/// at.
 	unknown: bool,
 }
 
@@ -174,6 +197,71 @@ struct Outcome {
 	in_space: bool,
 }
 
+/// The index's entry of a copy that something was brought to: of `version`, which it is not
+/// known to hold as it is unless `as_shown`, built on `heads`.
+fn entry_now(
+	here: &Here<'_>,
+	arrival: &Arriving,
+	(version, as_shown): (Version, bool),
+	(heads, arrivals): (BTreeSet<StatementId>, Arrivals),
+) -> Entry {
+	let now = match located(here.place.root, &arrival.at, here.place.apart) {
+		Located::Here(on_disk) => look(&on_disk).ok(),
+		Located::Absent | Located::Unknown(_) => None,
+	};
+	Entry {
+		entity: arrival.entity,
+		version,
+		size: now.as_ref().map_or(0, |now| now.size),
+		modified: now
+			.as_ref()
+			.filter(|_| as_shown)
+			.and_then(|now| now.modified),
+		read_at: here.read_at,
+		number: now.and_then(|now| Number::of(&now.on_disk)),
+		heads,
+		parts: here.state.parts_of(arrival.entity),
+		arrivals,
+	}
+}
+
+/// Notes that a live place holds what arrived, a `version` built on `heads`: its copy was as
+/// `mine` says before, and was written, if it says so.
+fn arrived(
+	here: &Here<'_>,
+	arrival: &Arriving,
+	(mine, wrote): (&Mine, bool),
+	(version, heads): (Version, BTreeSet<StatementId>),
+	(updated, changes): (&mut Updated, &mut Changes),
+) {
+	let merges = (here.state.branched.get(&arrival.entity)).is_some_and(|branched| !branched.clash);
+	if wrote && merges {
+		updated.merged.push(arrival.at.clone());
+	} else if wrote {
+		updated.written.push(arrival.at.clone());
+	}
+	let arrivals = match &arrival.entry {
+		Some(entry) if wrote && mine.found.is_some() => {
+			entry.arrivals.with(here.read_at, &mine.before)
+		}
+		Some(entry) if !wrote => entry.arrivals.clone(),
+		_ => Arrivals::default(),
+	};
+	let entry = entry_now(here, arrival, (version, true), (heads, arrivals));
+	changes.set.push((arrival.path.clone(), entry));
+}
+
+/// Whether a file of an unsettled conflict of files at one path is no longer there, as once
+/// another device renamed or deleted it.
+fn is_apart_now(state: &FolderState, arrival: &Arriving, conflict: &Unsettled) -> bool {
+	let there = state.beside(arrival.entity);
+	let mut files = conflict.others.iter().chain([&conflict.entity]);
+	!conflict.settled
+		&& conflict.clashes.files
+		&& conflict.in_space
+		&& files.any(|file| !there.contains(file))
+}
+
 /// Whether nothing arrived that the copy lacks, so that nothing is to do, but where what the
 /// space shows was recorded again, as by a device that made the same change, which the copy
 /// then builds on too.
@@ -183,7 +271,9 @@ fn nothing_new(
 	(updated, changes): (&mut Updated, &mut Changes),
 ) -> bool {
 	if let Some((kept_at, conflict)) = &arrival.conflict {
-		let nothing = arrival.heads.is_subset(&conflict.heads) && *kept_at == arrival.path;
+		let nothing = arrival.heads.is_subset(&conflict.heads)
+			&& *kept_at == arrival.path
+			&& !is_apart_now(state, arrival, conflict);
 		if nothing && !conflict.settled {
 			updated.unsettled.push(arrival.at.clone());
 		}
@@ -227,6 +317,9 @@ impl Library {
 	/// [`Library::resolve_in_folder`] settles. A commit of another device whose parts have not all
 	/// arrived is left out until they have, unless [`Library::take_commits_in_part`] took what
 	/// did. Nothing is recorded.
+	///
+	/// In a live place, where [`Library::keep_in_step`] does this by itself, a copy whose
+	/// changes are not recorded yet stays as it is, and nothing is left as a conflict.
 	///
 	/// # Errors
 	///
@@ -322,18 +415,29 @@ impl Library {
 		cut: Option<usize>,
 	) -> Result<Updated, NodeError> {
 		let _locked = self.lock_places()?;
-		let root = self.root_here(space, folder)?;
+		let kept = self.kept_at(space, folder)?;
+		self.update_in(
+			space,
+			(folder, kept.directory),
+			(kept.mode, None),
+			(agreed, cut),
+		)
+	}
+
+	/// Updates the copy of a folder at `root`, kept in step as `mode` says, as
+	/// [`Library::update_place_with`] does, but brings nothing to what a pacing says is still
+	/// being saved. The caller holds the lock of the places.
+	pub(super) fn update_in(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, PathBuf),
+		(mode, pacing): (PlaceMode, Option<&Pacing<'_>>),
+		(agreed, cut): (bool, Option<usize>),
+	) -> Result<Updated, NodeError> {
 		let index = self.index()?;
-		let purged = self.learn_purges(space, &index)?;
-		let state = self.state_in_line(space, (folder, &root), &index, &purged)?;
-		let compared = self.compare(space, (folder, &root), &state, &index, (&purged, false))?;
+		let (state, compared, turned) =
+			self.look_and_turn(space, (folder, &root), &index, pacing)?;
 		let moved_here = moves_here(&compared);
-		// A copy with none of its files is more likely a drive that is not there than one
-		// to write the whole folder into.
-		if compared.present == 0 && moved_here.is_empty() && !index.entries(folder)?.is_empty() {
-			return Err(NodeError::PlaceEmptied(root));
-		}
-		self.take_compared(space, folder, &index, (&state, &compared))?;
 		let entries = self.entries_with_heads(space, folder, &index)?;
 		let conflicts = index.conflicts(folder)?;
 		let repositories = index.repositories(folder)?;
@@ -351,13 +455,16 @@ impl Library {
 			index: &index,
 			state: &state,
 			whole: index.knows(folder)?,
+			live: mode.is_live(),
+			on_demand: mode == PlaceMode::OnDemand,
+			resting: &compared.resting,
 			read_at: nanos(SystemTime::now()).unwrap_or(0),
 		};
 		let mut updated = Updated {
 			// What this copy lacks of the secret files, with the copies it holds standing in.
 			sealed: state.sealed.keys().cloned().collect(),
 			waiting: self.cut_short(space, folder)?,
-			..Updated::default()
+			..turned
 		};
 		let holding = Holding {
 			place: here.place,
@@ -369,14 +476,8 @@ impl Library {
 		};
 		// What went elsewhere goes first, out of the way of what comes.
 		let gone = self.delete_gone(&here, &holding, (&conflicts, agreed), &mut updated)?;
-		let arranged = arrange_folders(&holding, agreed, &mut updated);
-		index.take(
-			folder,
-			&Taking {
-				renamed: &arranged.renamed,
-				..Taking::default()
-			},
-		)?;
+		let arranged = arrange_folders(&holding, here.resting, agreed, &mut updated);
+		index.take_renamed(folder, &arranged.renamed)?;
 		let mut plan = plan_update(
 			&here,
 			(&holding, &gone),
@@ -388,7 +489,8 @@ impl Library {
 		}
 		let noted = note_writing(&index, folder, &plan.arriving)?;
 		let mut changes = Changes::default();
-		self.carry_out(&here, plan, cut, (&mut updated, &mut changes));
+		let ends = (cut, pacing.map(Pacing::turn));
+		self.carry_out(&here, plan, ends, (&mut updated, &mut changes));
 		if cut.is_some() {
 			return Ok(updated);
 		}
@@ -400,12 +502,13 @@ impl Library {
 				renamed: &[],
 				removed: &changes.removed,
 				set: &changes.set,
+				named: &changes.named,
 				folders: Some(&arranged.folders(
 					(&state, &compared.layout),
 					(&root, &apart),
 					&held,
 				)),
-				taken: Some(&Taken {
+				taken: (!updated.unfinished).then_some(&Taken {
 					up_to: state.read_up_to.clone(),
 					commits: BTreeSet::new(),
 				}),
@@ -422,8 +525,49 @@ impl Library {
 		if noted {
 			index.forget_writing(folder)?;
 		}
+		if let Some(pacing) = pacing {
+			self.remember_state(space, folder, state, pacing)?;
+		}
 		updated.sort();
 		Ok(updated)
+	}
+
+	/// Reads what a place is to hold and compares it with what it holds, which its index then
+	/// has, and turns copies into links and back, as [`Library::turn_links`] says, which the
+	/// update returned lists.
+	fn look_and_turn(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		index: &Index,
+		pacing: Option<&Pacing<'_>>,
+	) -> Result<(FolderState, Compared, Updated), NodeError> {
+		let purged = self.learn_purges(space, index)?;
+		let at = (folder, root);
+		let mut turned = Updated::default();
+		let mut looks = 0;
+		loop {
+			let state = self.state_in_line_from(space, at, index, (&purged, pacing))?;
+			let compared = self.compare_due(space, at, &state, index, (&purged, false, pacing))?;
+			// A copy with none of its files is more likely a drive that is not there than one
+			// to write the whole folder into.
+			let holds = |path: &String| !compared.forgotten.contains(path);
+			if compared.present == 0
+				&& moves_here(&compared).is_empty()
+				&& index.entries(folder)?.keys().any(holds)
+			{
+				return Err(NodeError::PlaceEmptied(root.to_path_buf()));
+			}
+			self.take_compared(space, folder, index, (&state, &compared))?;
+			let held = (&state, &compared.layout);
+			looks += 1;
+			if !self.turn_links(space, (folder, root, index), held, &mut turned)?
+				|| looks == MOST_READS
+			{
+				return Ok((state, compared, turned));
+			}
+			(turned.kept, turned.skipped) = Default::default();
+		}
 	}
 
 	/// The copies that a place holds, as its index has them, each with the statements it builds
@@ -465,6 +609,9 @@ impl Library {
 			}
 			let at = (holding.moved_here.get(path)).cloned();
 			let at = at.unwrap_or_else(|| holding.layout.disk(path));
+			if here.resting.contains(&at) {
+				continue;
+			}
 			if is_nibsecret(path) && !agreed {
 				updated.held.push(at);
 				continue;
@@ -491,12 +638,13 @@ impl Library {
 	}
 
 	/// Carries out a pull's plan: moves, all at once, and then what arrives at each path, which
-	/// stops once it has written as many copies as `cut` says, if it says.
+	/// stops once it has written as many copies as `cut` says, if it says, and once the `turn` is
+	/// over, but for the first copy.
 	fn carry_out(
 		&self,
 		here: &Here<'_>,
 		plan: Plan,
-		cut: Option<usize>,
+		(cut, turn): (Option<usize>, Option<Turn<'_>>),
 		(updated, changes): (&mut Updated, &mut Changes),
 	) {
 		for copy in &plan.displaced {
@@ -507,8 +655,44 @@ impl Library {
 			changes.removed.push(from);
 			changes.set.push((to, entry));
 		}
-		for mut arrival in plan.arriving {
+		// What is new in a place on demand comes last, as there may be much of it.
+		let is_new = |arrival: &Arriving| {
+			let state = here.state;
+			here.on_demand
+				&& cut.is_none()
+				&& arrival.entry.is_none()
+				&& arrival.conflict.is_none()
+				&& !here.resting.contains(&arrival.at)
+				&& !state.branched.contains_key(&arrival.entity)
+				&& !state.clashes(arrival.entity)
+		};
+		let (new, others) = plan.arriving.into_iter().partition(is_new);
+		let ends = (cut, turn);
+		self.arrive_each(here, (others, &stayed), ends, (updated, changes));
+		if !updated.unfinished {
+			let left = self.show_arriving(here, new, turn, (updated, changes));
+			self.arrive_each(here, (left, &stayed), ends, (updated, changes));
+		}
+	}
+
+	/// Brings what arrives to each of these paths, until it ends as [`Library::carry_out`] says;
+	/// what could not move as planned has `stayed` where it was.
+	fn arrive_each(
+		&self,
+		here: &Here<'_>,
+		(arriving, stayed): (Vec<Arriving>, &BTreeMap<EntityId, &Copied>),
+		(cut, turn): (Option<usize>, Option<Turn<'_>>),
+		(updated, changes): (&mut Updated, &mut Changes),
+	) {
+		for mut arrival in arriving {
 			if cut.is_some_and(|cut| updated.written.len() >= cut) {
+				break;
+			}
+			if turn.is_some_and(|turn| {
+				turn.is_stopped() || (!updated.written.is_empty() && turn.is_over())
+			}) {
+				updated.unfinished = true;
+				changes.unknown = true;
 				break;
 			}
 			if let Some(going) = stayed.get(&arrival.entity) {
@@ -521,6 +705,52 @@ impl Library {
 				updated.skipped.push((arrival.at, error.to_string()));
 			}
 		}
+	}
+
+	/// Puts the files that are `new` in a place on demand there, together, until the `turn` is
+	/// over, but for the first of them. Returns those that are to arrive by themselves: what is
+	/// no such file, and what something is in the way of.
+	fn show_arriving(
+		&self,
+		here: &Here<'_>,
+		new: Vec<Arriving>,
+		turn: Option<Turn<'_>>,
+		(updated, changes): (&mut Updated, &mut Changes),
+	) -> Vec<Arriving> {
+		let mut left = Vec::new();
+		let what =
+			|arrival: &Arriving| (arrival.at.clone(), arrival.entity, arrival.version.clone());
+		let is_over = |has_begun: bool| {
+			turn.is_some_and(|turn| turn.is_stopped() || (has_begun && turn.is_over()))
+		};
+		let to = (here.place, here.state);
+		let all = self.show_together(here.space, to, (new, what), is_over, |arrival, made| {
+			let Some(Ok(found)) = made else {
+				left.push(arrival);
+				return;
+			};
+			updated.written.push(arrival.at);
+			if found.away {
+				changes.named.push(arrival.path.clone());
+			}
+			let entry = Entry {
+				entity: arrival.entity,
+				version: arrival.version,
+				size: found.size,
+				modified: found.modified,
+				read_at: here.read_at,
+				number: Number::of(&found.on_disk),
+				heads: arrival.heads,
+				parts: here.state.parts_of(arrival.entity),
+				arrivals: Arrivals::default(),
+			};
+			changes.set.push((arrival.path, entry));
+		});
+		if !all {
+			updated.unfinished = true;
+			changes.unknown = true;
+		}
+		left
 	}
 
 	/// This copy's side of what arrives at it: what the disk holds; or of a conflict that the
@@ -630,7 +860,9 @@ impl Library {
 		arrival: &Arriving,
 		(updated, changes): (&mut Updated, &mut Changes),
 	) -> Result<(), NodeError> {
-		if nothing_new(here.state, arrival, (updated, changes)) {
+		if here.resting.contains(&arrival.at)
+			|| nothing_new(here.state, arrival, (updated, changes))
+		{
 			return Ok(());
 		}
 		let Some(mine) = self.mine(here, arrival, updated)? else {
@@ -639,6 +871,10 @@ impl Library {
 		if arrival.entry.is_none() && arrival.conflict.is_none() && !here.whole {
 			self.arrive_unknown(here, arrival, &mine, (updated, changes));
 			return Ok(());
+		}
+		// A conflict is there only where the person's own command left it, which they settle.
+		if here.live && arrival.conflict.is_none() {
+			return self.arrive_live(here, arrival, &mine, (updated, changes));
 		}
 		let Some(mut outcome) = self.outcome(here, arrival, &mine)? else {
 			let why = "this device holds no copy of its content".to_owned();
@@ -683,27 +919,100 @@ impl Library {
 			_ => updated.written.push(arrival.at.clone()),
 		}
 		// The copy now builds on what arrived; what it holds besides is to commit.
-		let now = match located(here.place.root, &arrival.at, here.place.apart) {
-			Located::Here(on_disk) => look(&on_disk).ok(),
-			Located::Absent | Located::Unknown(_) => None,
-		};
 		let as_shown = conflict.is_none() && !mine.edited;
-		changes.set.push((
-			arrival.path.clone(),
-			Entry {
-				entity: arrival.entity,
-				version: arrival.version.clone(),
-				size: now.as_ref().map_or(0, |now| now.size),
-				modified: now
-					.as_ref()
-					.filter(|_| as_shown)
-					.and_then(|now| now.modified),
-				read_at: here.read_at,
-				number: now.and_then(|now| Number::of(&now.on_disk)),
-				heads: outcome.heads,
-				parts: here.state.parts_of(arrival.entity),
-			},
-		));
+		let built_on = (outcome.heads, Arrivals::default());
+		let entry = entry_now(here, arrival, (arrival.version.clone(), as_shown), built_on);
+		changes.set.push((arrival.path.clone(), entry));
+		Ok(())
+	}
+
+	/// Brings what the space shows of a file or a link to its copy in a live place: over a
+	/// copy that is as this device wrote or recorded it last, and over no other, which the
+	/// next pass records first. Of versions that clash and were not settled apart, as on a
+	/// viewer's device, it is the first.
+	fn arrive_live(
+		&self,
+		here: &Here<'_>,
+		arrival: &Arriving,
+		mine: &Mine,
+		(updated, changes): (&mut Updated, &mut Changes),
+	) -> Result<(), NodeError> {
+		let state = here.state;
+		let entity = arrival.entity;
+		let branched = state.branched.get(&entity);
+		let (heads, version) = if state.clashes(entity) {
+			let (heads, first) = state.first_of(entity);
+			(heads, first.unwrap_or_else(|| arrival.version.clone()))
+		} else {
+			(arrival.heads.clone(), arrival.version.clone())
+		};
+		let same = (mine.found.as_ref().zip(mine.piece.as_ref())).is_some_and(|(found, piece)| {
+			let holds = piece.version.with_bit(found.executable.unwrap_or(false));
+			same_version(found, &holds, &version)
+		});
+		let of_another = (arrival.entry.as_ref()).is_some_and(|entry| entry.entity != entity);
+		if mine.found.is_some() && !same && (mine.edited || of_another) {
+			let why = if of_another {
+				"another file has its path in the space"
+			} else {
+				"it changed here, which is not recorded yet"
+			};
+			updated.kept.push((arrival.at.clone(), why.to_owned()));
+			return Ok(());
+		}
+		let shown = if here.on_demand {
+			self.shown_of(here.space, state, (&arrival.at, entity, &version))?
+		} else {
+			None
+		};
+		if let Some(shown) = shown
+			&& !same
+		{
+			let content = state.content(&version, arrival.secret);
+			let made = match &mine.found {
+				Some(found) => self.show_over(here.space, (found, &content), &shown),
+				None => (self.show_new(here.space, here.place, (&arrival.at, &content), &shown))
+					.map(|made| made.away),
+			};
+			match made {
+				Ok(is_named) => {
+					if is_named {
+						changes.named.push(arrival.path.clone());
+					}
+					let copy = (mine, true);
+					arrived(here, arrival, copy, (version, heads), (updated, changes));
+				}
+				Err(why) => updated.skipped.push((arrival.at.clone(), why)),
+			}
+			return Ok(());
+		}
+		let piece = if branched.is_some_and(|branched| branched.missing) {
+			None
+		} else if branched.is_some_and(|branched| branched.clash) {
+			self.piece_of(here.space, &version, arrival.secret)?
+		} else {
+			self.space_piece(here, entity, &version)?
+		};
+		let Some(piece) = piece else {
+			let why = "this device holds no copy of its content".to_owned();
+			updated.skipped.push((arrival.at.clone(), why));
+			return Ok(());
+		};
+		let bit = is_executable(Some(&version));
+		let wrote = match self.write_mine(here, arrival, (mine, &Writes::Piece(piece), bit)) {
+			Ok(wrote) => wrote,
+			Err(why) => {
+				updated.skipped.push((arrival.at.clone(), why));
+				return Ok(());
+			}
+		};
+		arrived(
+			here,
+			arrival,
+			(mine, wrote),
+			(version, heads),
+			(updated, changes),
+		);
 		Ok(())
 	}
 
@@ -872,6 +1181,7 @@ impl Library {
 			} else {
 				Vec::new()
 			},
+			arrivals: Arrivals::default(),
 		};
 		if let (Some(found), Some(piece)) = (&mine.found, &mine.piece) {
 			let holds = piece.version.with_bit(found.executable.unwrap_or(false));
@@ -887,10 +1197,23 @@ impl Library {
 			return;
 		}
 		let content = state.content(&version, arrival.secret);
-		match self.write_new(here.space, here.place, at, &content) {
+		let shown = if here.on_demand {
+			self.shown_of(here.space, state, (at, arrival.entity, &version))
+		} else {
+			Ok(None)
+		};
+		let made = match shown {
+			Ok(Some(shown)) => self.show_new(here.space, here.place, (at, &content), &shown),
+			Ok(None) => self.write_new(here.space, here.place, at, &content),
+			Err(error) => Err(error.to_string()),
+		};
+		match made {
 			Ok(found) => {
 				updated.written.push(at.clone());
 				changes.set.push((path.clone(), entry(&found)));
+				if found.away {
+					changes.named.push(path.clone());
+				}
 			}
 			Err(why) => updated.skipped.push((at.clone(), why)),
 		}
@@ -924,7 +1247,7 @@ impl Library {
 	}
 
 	/// The statements among `before` that recorded versions of a file or a link.
-	fn versions_among(
+	pub(super) fn versions_among(
 		live: &SpaceState<StateFile>,
 		file: EntityId,
 		before: &BTreeSet<StatementId>,
@@ -1015,7 +1338,7 @@ impl Library {
 				Some(piece) => (piece, branched.is_some()),
 				None => return Ok(Becomes::Missing),
 			},
-			// A file that the space does not hold is where one arrives.
+			// A file that the space does not hold there is where one arrives.
 			Some(piece) if of.is_none() => {
 				if same_content(&piece.version, &version) {
 					(piece.clone(), false)
@@ -1023,6 +1346,10 @@ impl Library {
 					let Some(theirs) = self.space_piece(here, file, &version)? else {
 						return Ok(Becomes::Missing);
 					};
+					// The file of a conflict that has another path now is written there.
+					if conflict.is_some() && !mine.edited {
+						return self.beside_others(here, arrival, (file, theirs, false));
+					}
 					let found = Box::new(clash_of(piece, &theirs, true));
 					return Ok(Becomes::Clash(found, None, Vec::new()));
 				}
@@ -1292,22 +1619,51 @@ impl Library {
 /// Brings the folders of a place to where the space has them, but those with a secret file in
 /// them, unless the person agreed: another device's move could put its plain copy where a web
 /// server or a sync program publishes it.
-fn arrange_folders(holding: &Holding<'_>, agreed: bool, updated: &mut Updated) -> Arranged {
+fn arrange_folders(
+	holding: &Holding<'_>,
+	resting: &BTreeSet<String>,
+	agreed: bool,
+	updated: &mut Updated,
+) -> Arranged {
 	let mut stay = BTreeSet::new();
 	if !agreed {
-		let guarded =
-			|held: &str, entry: &Entry| holding.state.is_secret(entry.entity) || is_nibsecret(held);
-		for (held, path) in guarded_moves(holding, &guarded) {
+		let holds_secret = |within: &str| {
+			(holding.entries.range(within.to_owned()..))
+				.take_while(|(file, _)| file.starts_with(within))
+				.any(|(file, entry)| {
+					holding.state.by_entity.contains_key(&entry.entity)
+						&& (holding.state.is_secret(entry.entity) || is_nibsecret(file))
+				})
+		};
+		for (held, path) in guarded_moves(holding, &holds_secret) {
 			let at = holding.layout.disk(&held);
 			updated.held.push(format!("{at}/ -> {path}/"));
 			stay.insert(held);
 		}
 	}
+	if !resting.is_empty() {
+		// One with a file that is still being saved moves once the file rests.
+		let holds_resting = |within: &str| {
+			let within = format!("{}/", holding.layout.disk(within.trim_end_matches('/')));
+			(resting.range(within.clone()..).next()).is_some_and(|path| path.starts_with(&within))
+		};
+		let moves = guarded_moves(holding, &holds_resting);
+		stay.extend(moves.into_iter().map(|(held, _)| held));
+	}
 	let arranged = arrange(holding, stay);
 	let folder = |(from, to): &(String, String)| (format!("{from}/"), format!("{to}/"));
 	updated.moved.extend(arranged.moved.iter().map(folder));
+	updated.linked.extend(arranged.linked.iter().cloned());
 	updated.skipped.extend(arranged.skipped.iter().cloned());
 	arranged
+}
+
+/// Removes a folder, if it is empty, or a link to one, never what is behind that.
+fn remove_folder(on_disk: &Path) -> io::Result<()> {
+	fs::remove_dir(on_disk).or_else(|error| match own::leads_to(on_disk) {
+		Some(_) => fs::remove_file(on_disk),
+		None => Err(error),
+	})
 }
 
 /// Removes the folders of a place that the space shows no more, once they are empty, the
@@ -1321,7 +1677,7 @@ fn clear_folders(place: Place<'_>, arranged: &Arranged, updated: &mut Updated) {
 	let mut cleared = Vec::new();
 	for at in left {
 		if let Located::Here(on_disk) = located(place.root, at, place.apart)
-			&& fs::remove_dir(&on_disk).is_ok()
+			&& remove_folder(&on_disk).is_ok()
 		{
 			sync_folder_of(&on_disk);
 			cleared.push(at.clone());
@@ -1391,8 +1747,9 @@ fn clash_of(ours: &Piece, theirs: &Piece, mergeable: bool) -> Clashed {
 }
 
 /// What a copy holds, as a merge takes it.
-fn piece_found(found: &Found, holds: &Version) -> Result<Piece, NodeError> {
-	if found.kind != FoundKind::File || found.size > READ_LIMIT {
+pub(super) fn piece_found(found: &Found, holds: &Version) -> Result<Piece, NodeError> {
+	// Nothing is brought to merge it: where files are on demand, what is away is not edited.
+	if found.kind != FoundKind::File || found.size > READ_LIMIT || found.away {
 		return Ok(Piece::whole(holds));
 	}
 	let mut bytes = Vec::new();
@@ -1668,6 +2025,7 @@ fn plan_update(
 		Located::Unknown(_) => true,
 	};
 	let ours = copies_here(holding, gone, arranged);
+	let held_here: BTreeSet<&str> = ours.values().map(|copy| copy.held.as_str()).collect();
 	let conflicts: BTreeMap<String, &Unsettled> = (conflicts.iter())
 		.map(|(before, conflict)| (arranged.held(before), conflict))
 		.collect();
@@ -1685,9 +2043,11 @@ fn plan_update(
 		let (held, at) = (joined(&seat.held, name), joined(&seat.disk, name));
 		let group = state.beside(entity);
 		let own = ours.get(&entity);
+		// What is still being saved stays where it is.
+		let rests = own.is_some_and(|own| here.resting.contains(&own.at));
 		if group[0] != entity {
 			plan.displaced
-				.extend(own.filter(|own| own.held != held).cloned());
+				.extend(own.filter(|own| own.held != held && !rests).cloned());
 			continue;
 		}
 		// A file whose content was purged has nothing to write: settling deletes it.
@@ -1699,7 +2059,7 @@ fn plan_update(
 			.filter_map(|other| ours.get(other))
 			.find(|copy| copy.held == held);
 		if there.is_some_and(|there| there.entry.entity != entity) {
-			plan.displaced.extend(own.cloned());
+			plan.displaced.extend(own.filter(|_| !rests).cloned());
 		}
 		let mut arrival = Arriving {
 			entity,
@@ -1716,7 +2076,10 @@ fn plan_update(
 				updated.held.push(at);
 				continue;
 			}
-			arrival.conflict = conflict_at(&held);
+			// One at a copy of another file goes with that copy.
+			if !held_here.contains(held.as_str()) {
+				arrival.conflict = conflict_at(&held);
+			}
 			plan.arriving.push(arrival);
 			continue;
 		};
@@ -1733,7 +2096,7 @@ fn plan_update(
 			let present = is_there(&from.at);
 			let began = (arrival.conflict.as_ref())
 				.is_some_and(|(_, at)| !at.settled && !as_left(here.place, &copy.at, at));
-			if began {
+			if began || rests {
 				remains = true;
 			} else if copy.moved_here || !present || copy.at == at {
 				let renamed = (copy.held.clone(), held.clone(), copy.entry.clone());

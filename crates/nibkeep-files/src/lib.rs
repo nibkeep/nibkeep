@@ -6,6 +6,7 @@
 //! [`PARENT_FOLDER`](nibkeep_std::PARENT_FOLDER) names. A path is stored nowhere, so one
 //! change renames, moves or deletes a folder, however much is in it.
 
+mod apart;
 mod changes;
 mod commits;
 mod contents;
@@ -16,9 +17,10 @@ mod view;
 
 use nibkeep_base::{EntityId, SpaceId};
 
+pub use apart::{FileBeside, SETTLED_APART, SettledApart, free_name, marked};
 pub use changes::{ChangeSet, Changes, stated_by};
 pub use commits::{Commit, Commits, name_of_change, named_change};
-pub use contents::{AtPath, Contents, NoPath};
+pub use contents::{AtPath, Contents, Listing, NoPath};
 pub use folders::{Folders, Kind};
 pub use gone::{Gone, Notes, Standing, Touched, concerns, reconsider};
 pub use packs::{PackOf, Start, holding, packs_of, start_of};

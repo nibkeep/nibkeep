@@ -17,6 +17,8 @@ use nibkeep_log::ChangeId;
 use nibkeep_store::EncryptedDatabase;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::in_step::PlaceStanding;
+use super::live::PlaceMode;
 use super::walk::Number;
 use crate::NodeError;
 
@@ -41,6 +43,8 @@ const TABLES: &str = "
 		number BLOB,
 		heads BLOB NOT NULL,
 		parts BLOB NOT NULL,
+		arrivals BLOB NOT NULL,
+		named INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS folders (
@@ -48,10 +52,13 @@ const TABLES: &str = "
 		path TEXT NOT NULL,
 		entities BLOB NOT NULL,
 		number BLOB,
+		leads_to TEXT,
+		named INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS places (
 		folder BLOB NOT NULL PRIMARY KEY,
+		space BLOB NOT NULL,
 		place BLOB NOT NULL,
 		path TEXT NOT NULL,
 		mode TEXT NOT NULL,
@@ -113,6 +120,24 @@ const TABLES: &str = "
 		why TEXT NOT NULL,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS standing (
+		folder BLOB NOT NULL PRIMARY KEY,
+		failed TEXT,
+		goes_on INTEGER NOT NULL,
+		waiting INTEGER NOT NULL
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS waits (
+		folder BLOB NOT NULL,
+		path TEXT NOT NULL,
+		why TEXT NOT NULL,
+		PRIMARY KEY (folder, path)
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS pictures (
+		number INTEGER PRIMARY KEY,
+		space BLOB NOT NULL,
+		content BLOB NOT NULL,
+		UNIQUE (space, content)
+	);
 	CREATE TABLE IF NOT EXISTS secret_versions (
 		folder BLOB NOT NULL,
 		entity BLOB NOT NULL,
@@ -268,6 +293,77 @@ pub(crate) struct Entry {
 	/// The contents that its version merges, if it is the merge of branches, which no blob
 	/// holds.
 	pub(crate) parts: Vec<Hash>,
+	/// In a live place, what arrived over the copy since this device last recorded it.
+	pub(crate) arrivals: Arrivals,
+}
+
+/// The versions of a copy that what arrived was written over since this device last recorded
+/// the copy, which tell an editor that still holds one of them, and saves it
+/// ([technical design: live places]).
+///
+/// [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Arrivals {
+	/// Each version by the statements that the copy built on, with when it was written over,
+	/// in nanoseconds since 1970, the oldest first.
+	pub(crate) replaced: Vec<(i64, BTreeSet<StatementId>)>,
+	/// Whether the copy was saved from an older version, as it seemed: its merge with what had
+	/// arrived is then no arrival, so that undoing that again counts as meant.
+	pub(crate) doubted: bool,
+}
+
+impl Arrivals {
+	/// The most versions kept for a copy: the newest.
+	const MOST: usize = 16;
+
+	/// These, once something was written at `at` over the copy that built on `heads`.
+	pub(crate) fn with(&self, at: i64, heads: &BTreeSet<StatementId>) -> Self {
+		if self.doubted || heads.is_empty() {
+			return Self::default();
+		}
+		let mut replaced = self.replaced.clone();
+		replaced.push((at, heads.clone()));
+		let older = replaced.len().saturating_sub(Self::MOST);
+		replaced.drain(..older);
+		Self {
+			replaced,
+			doubted: false,
+		}
+	}
+
+	/// One byte for whether it was doubted, and then for each version when it was written over,
+	/// in 8 bytes, how many statements it built on, in 4, both big-endian, and their IDs.
+	fn to_bytes(&self) -> Vec<u8> {
+		let mut bytes = vec![u8::from(self.doubted)];
+		for (at, heads) in &self.replaced {
+			bytes.extend(at.to_be_bytes());
+			bytes.extend(u32::try_from(heads.len()).unwrap_or(0).to_be_bytes());
+			bytes.extend(ids_into(heads));
+		}
+		bytes
+	}
+
+	/// What [`Arrivals::to_bytes`] wrote; what cannot be read of it is left out.
+	fn from_bytes(bytes: &[u8]) -> Self {
+		let Some((&doubted, mut rest)) = bytes.split_first() else {
+			return Self::default();
+		};
+		let mut replaced = Vec::new();
+		while let Some((at, after)) = rest.split_first_chunk::<8>()
+			&& let Some((count, after)) = after.split_first_chunk::<4>()
+			&& let Some(length) = usize::try_from(u32::from_be_bytes(*count))
+				.ok()
+				.and_then(|count| count.checked_mul(16))
+			&& let Some((heads, after)) = after.split_at_checked(length)
+		{
+			replaced.push((i64::from_be_bytes(*at), ids_of(heads)));
+			rest = after;
+		}
+		Self {
+			replaced,
+			doubted: doubted != 0,
+		}
+	}
 }
 
 /// How long before a copy was read a change may leave its time as it was: two seconds,
@@ -296,6 +392,8 @@ pub(crate) struct HeldFolder {
 	pub(crate) entities: Vec<EntityId>,
 	/// The number that the file system knows it by, if it gives a lasting one.
 	pub(crate) number: Option<Number>,
+	/// Its own place on this device, if this one holds a link to that in its stead.
+	pub(crate) leads_to: Option<PathBuf>,
 }
 
 /// What a place has taken in ([specification: places]).
@@ -316,6 +414,8 @@ pub(crate) struct Kept {
 	pub(crate) place: EntityId,
 	/// Where it is on this device.
 	pub(crate) directory: PathBuf,
+	/// How it keeps in step.
+	pub(crate) mode: PlaceMode,
 }
 
 /// What a place takes in at once: what it holds from now on.
@@ -324,6 +424,9 @@ pub(crate) struct Taking<'a> {
 	/// The folders that it holds at another path from now on, with all that is in them, before
 	/// anything else is taken in.
 	pub(crate) renamed: &'a [(String, String)],
+	/// Of a place on demand, the paths in `set` whose files carry the names of what they hold
+	/// already, so that nothing has to open them for that.
+	pub(crate) named: &'a [String],
 	/// The paths whose entries go.
 	pub(crate) removed: &'a [String],
 	/// The entries to set.
@@ -333,6 +436,9 @@ pub(crate) struct Taking<'a> {
 	/// What it has taken in, in place of what it had.
 	pub(crate) taken: Option<&'a Taken>,
 }
+
+/// Files and folders of a place on demand, by path.
+pub(crate) type NotNamed = (BTreeMap<String, Entry>, BTreeMap<String, HeldFolder>);
 
 /// The index of a replica's places, open.
 pub(crate) struct Index {
@@ -352,12 +458,79 @@ impl Index {
 
 	/// What the index holds of a folder, by path.
 	pub(crate) fn entries(&self, folder: EntityId) -> Result<BTreeMap<String, Entry>, NodeError> {
+		self.entries_where(folder, "")
+	}
+
+	/// Notes the contents of pictures that wait for their thumbnails.
+	pub(crate) fn note_pictures(&self, space: SpaceId, contents: &[Hash]) -> Result<(), NodeError> {
+		if contents.is_empty() {
+			return Ok(());
+		}
+		let connection = self.database.connection();
+		let transaction = (connection.unchecked_transaction()).map_err(database_error)?;
+		for content in contents {
+			transaction
+				.execute(
+					"INSERT OR IGNORE INTO pictures (space, content) VALUES (?1, ?2)",
+					params![space.as_bytes().as_slice(), content.to_multihash()],
+				)
+				.map_err(database_error)?;
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Whether pictures wait for their thumbnails.
+	pub(crate) fn pictures_wait(&self) -> Result<bool, NodeError> {
+		(self.database.connection())
+			.query_row("SELECT EXISTS (SELECT 1 FROM pictures)", [], |row| {
+				row.get(0)
+			})
+			.map_err(database_error)
+	}
+
+	/// Takes out at most `most` of the pictures that wait for their thumbnails, those noted
+	/// first, by space.
+	pub(crate) fn take_pictures(
+		&self,
+		most: usize,
+	) -> Result<BTreeMap<SpaceId, Vec<Hash>>, NodeError> {
+		let connection = self.database.connection();
+		let transaction = (connection.unchecked_transaction()).map_err(database_error)?;
+		let mut taken: BTreeMap<SpaceId, Vec<Hash>> = BTreeMap::new();
+		{
+			let mut statement = transaction
+				.prepare(
+					"DELETE FROM pictures WHERE number IN
+					 (SELECT number FROM pictures ORDER BY number LIMIT ?1)
+					 RETURNING space, content",
+				)
+				.map_err(database_error)?;
+			let most = i64::try_from(most).unwrap_or(i64::MAX);
+			let mut rows = statement.query([most]).map_err(database_error)?;
+			while let Some(row) = rows.next().map_err(database_error)? {
+				let space: [u8; 16] = row.get(0).map_err(database_error)?;
+				let content: Vec<u8> = row.get(1).map_err(database_error)?;
+				if let Ok(content) = Hash::from_multihash(&content) {
+					(taken.entry(SpaceId::from_bytes(space)).or_default()).push(content);
+				}
+			}
+		}
+		transaction.commit().map_err(database_error)?;
+		Ok(taken)
+	}
+
+	/// What the index holds of a folder, by path, where the words of SQL in `also` hold too.
+	fn entries_where(
+		&self,
+		folder: EntityId,
+		also: &str,
+	) -> Result<BTreeMap<String, Entry>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare(
+			.prepare(&format!(
 				"SELECT path, entity, content, target, executable, size, modified, read_at, number,
-				 heads, parts FROM entries WHERE folder = ?1",
-			)
+				 heads, parts, arrivals FROM entries WHERE folder = ?1{also}",
+			))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -371,7 +544,11 @@ impl Index {
 					row.get::<_, Option<i64>>(6)?,
 					row.get::<_, i64>(7)?,
 					row.get::<_, Option<Vec<u8>>>(8)?,
-					(row.get::<_, Vec<u8>>(9)?, row.get::<_, Vec<u8>>(10)?),
+					(
+						row.get::<_, Vec<u8>>(9)?,
+						row.get::<_, Vec<u8>>(10)?,
+						row.get::<_, Vec<u8>>(11)?,
+					),
 				))
 			})
 			.map_err(database_error)?;
@@ -396,6 +573,7 @@ impl Index {
 					number: number.as_deref().and_then(Number::from_bytes),
 					heads: ids_of(&on.0),
 					parts: contents_of(&on.1),
+					arrivals: Arrivals::from_bytes(&on.2),
 				},
 			);
 		}
@@ -407,9 +585,20 @@ impl Index {
 		&self,
 		folder: EntityId,
 	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
+		self.folders_where(folder, "")
+	}
+
+	/// The folders that a place holds, by path, where the words of SQL in `also` hold too.
+	fn folders_where(
+		&self,
+		folder: EntityId,
+		also: &str,
+	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, entities, number FROM folders WHERE folder = ?1")
+			.prepare(&format!(
+				"SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1{also}"
+			))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -420,11 +609,80 @@ impl Index {
 					HeldFolder {
 						entities,
 						number: number.as_deref().and_then(Number::from_bytes),
+						leads_to: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
 					},
 				))
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// The path that a place holds a file, link or folder at, if it holds it.
+	pub(crate) fn path_of(
+		&self,
+		folder: EntityId,
+		entity: EntityId,
+	) -> Result<Option<String>, NodeError> {
+		let path = (self.database.connection())
+			.query_row(
+				"SELECT path FROM entries WHERE folder = ?1 AND entity = ?2 ORDER BY path LIMIT 1",
+				params![folder.as_bytes().as_slice(), entity.as_bytes().as_slice()],
+				|row| row.get::<_, String>(0),
+			)
+			.optional()
+			.map_err(database_error)?;
+		if path.is_some() {
+			return Ok(path);
+		}
+		let mut folders = self.folders(folder)?.into_iter();
+		Ok(folders
+			.find(|(_, held)| held.entities.contains(&entity))
+			.map(|(path, _)| path))
+	}
+
+	/// The files and folders of a place on demand that are not known to carry the names of what
+	/// they hold, by path: those taken in since they were named, if ever.
+	pub(crate) fn not_named(&self, folder: EntityId) -> Result<NotNamed, NodeError> {
+		let also = " AND named = 0";
+		Ok((
+			self.entries_where(folder, also)?,
+			self.folders_where(folder, also)?,
+		))
+	}
+
+	/// Says that the files and the folders at these paths carry the names of what they hold.
+	pub(crate) fn named(
+		&self,
+		folder: EntityId,
+		(files, folders): &(Vec<String>, Vec<String>),
+	) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for (table, paths) in [("entries", files), ("folders", folders)] {
+			named_in(&transaction, folder, table, paths)?;
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Forgets what arrived over the copies at `paths`, before the person has an older version
+	/// written there, which is then no editor's.
+	pub(crate) fn forget_arrivals(
+		&self,
+		folder: EntityId,
+		paths: impl IntoIterator<Item = String>,
+	) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		let none = Arrivals::default().to_bytes();
+		for path in paths {
+			connection
+				.execute(
+					"UPDATE entries SET arrivals = ?3 WHERE folder = ?1 AND path = ?2",
+					params![folder.as_bytes().as_slice(), path, none],
+				)
+				.map_err(database_error)?;
+		}
+		Ok(())
 	}
 
 	/// Forgets the numbers that the file system knows the files and folders of a place by.
@@ -509,12 +767,82 @@ impl Index {
 			.map_err(database_error)
 	}
 
-	/// The paths in a place that NibKeep wrote for other reasons, such as the version from
-	/// before a reverted revision, which commits leave out, each with why.
-	pub(crate) fn marked(&self, folder: EntityId) -> Result<BTreeMap<String, String>, NodeError> {
+	/// How the last pass of a live place left it, if it had one.
+	pub(crate) fn standing(&self, folder: EntityId) -> Result<Option<PlaceStanding>, NodeError> {
+		let connection = self.database.connection();
+		let mut standing = connection
+			.query_row(
+				"SELECT failed, goes_on, waiting FROM standing WHERE folder = ?1",
+				params![folder.as_bytes().as_slice()],
+				|row| {
+					Ok(PlaceStanding {
+						failed: row.get(0)?,
+						goes_on: row.get(1)?,
+						waiting: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+						waits: Vec::new(),
+					})
+				},
+			)
+			.optional()
+			.map_err(database_error)?;
+		if let Some(standing) = &mut standing {
+			standing.waits = self.reasons("waits", folder)?.into_iter().collect();
+		}
+		Ok(standing)
+	}
+
+	/// Keeps how a pass of a live place left it, or forgets how it stands. What stays the same
+	/// is not written again, as most passes change nothing.
+	pub(crate) fn set_standing(
+		&self,
+		folder: EntityId,
+		standing: Option<&PlaceStanding>,
+	) -> Result<(), NodeError> {
+		if self.standing(folder)?.as_ref() == standing {
+			return Ok(());
+		}
+		let of = folder.as_bytes().as_slice();
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for table in ["standing", "waits"] {
+			transaction
+				.execute(
+					&format!("DELETE FROM {table} WHERE folder = ?1"),
+					params![of],
+				)
+				.map_err(database_error)?;
+		}
+		if let Some(standing) = standing {
+			let waiting = i64::try_from(standing.waiting).unwrap_or(i64::MAX);
+			transaction
+				.execute(
+					"INSERT INTO standing (folder, failed, goes_on, waiting)
+					 VALUES (?1, ?2, ?3, ?4)",
+					params![of, standing.failed, standing.goes_on, waiting],
+				)
+				.map_err(database_error)?;
+			let mut insert = transaction
+				.prepare("INSERT INTO waits (folder, path, why) VALUES (?1, ?2, ?3)")
+				.map_err(database_error)?;
+			for (path, why) in &standing.waits {
+				insert
+					.execute(params![of, path, why])
+					.map_err(database_error)?;
+			}
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// The paths that a table lists for a folder's copy, each with why.
+	fn reasons(
+		&self,
+		table: &str,
+		folder: EntityId,
+	) -> Result<BTreeMap<String, String>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, why FROM marked WHERE folder = ?1")
+			.prepare(&format!("SELECT path, why FROM {table} WHERE folder = ?1"))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -522,6 +850,12 @@ impl Index {
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)
+	}
+
+	/// The paths in a place that NibKeep wrote for other reasons, such as the version from
+	/// before a reverted revision, which commits leave out, each with why.
+	pub(crate) fn marked(&self, folder: EntityId) -> Result<BTreeMap<String, String>, NodeError> {
+		self.reasons("marked", folder)
 	}
 
 	/// Forgets marked paths, whose copies are gone.
@@ -835,6 +1169,18 @@ impl Index {
 			.map_err(database_error)
 	}
 
+	/// Forgets the folder that a place held at a path, with nothing in it.
+	pub(crate) fn forget_folder(&self, folder: EntityId, path: &str) -> Result<(), NodeError> {
+		self.database
+			.connection()
+			.execute(
+				"DELETE FROM folders WHERE folder = ?1 AND path = ?2",
+				params![folder.as_bytes().as_slice(), path],
+			)
+			.map(drop)
+			.map_err(database_error)
+	}
+
 	/// Forgets the Git repositories that this copy held at these paths.
 	pub(crate) fn forget_repositories(
 		&self,
@@ -908,46 +1254,101 @@ impl Index {
 			.map_err(database_error)
 	}
 
-	/// The places that this replica recorded, by the folder that each keeps: which folders of
-	/// this device are its places, which no other replica can say for it.
-	pub(crate) fn places(&self) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
+	/// The places that this replica recorded of a space's folders, by the folder that each
+	/// keeps: which folders of this device are its places, which no other replica can say for
+	/// it.
+	pub(crate) fn places(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT folder, place, path FROM places")
+			.prepare("SELECT folder, place, path, mode FROM places WHERE space = ?1")
 			.map_err(database_error)?;
 		let rows = statement
-			.query_map([], |row| {
+			.query_map([space.as_bytes().as_slice()], |row| {
 				Ok((
 					row.get::<_, Vec<u8>>(0)?,
 					row.get::<_, Vec<u8>>(1)?,
 					row.get::<_, String>(2)?,
+					row.get::<_, String>(3)?,
 				))
 			})
 			.map_err(database_error)?;
 		let mut places = BTreeMap::new();
 		for row in rows {
-			let (folder, place, path) = row.map_err(database_error)?;
+			let (folder, place, path, mode) = row.map_err(database_error)?;
 			if let (Some(folder), Some(place)) = (entity_of(&folder), entity_of(&place)) {
-				let directory = PathBuf::from(path);
-				places.insert(folder, Kept { place, directory });
+				let kept = Kept {
+					place,
+					directory: PathBuf::from(path),
+					mode: PlaceMode::of_code(&mode),
+				};
+				places.insert(folder, kept);
 			}
 		}
 		Ok(places)
 	}
 
-	/// Records that this replica keeps `folder` in the place `kept`, by commits, if it does
-	/// not say so already.
-	pub(crate) fn keep_place(&self, folder: EntityId, kept: &Kept) -> Result<(), NodeError> {
+	/// Forgets all that a place of a folder held which this replica keeps no more, before the
+	/// folder gets another.
+	pub(crate) fn forget_place(&self, folder: EntityId) -> Result<(), NodeError> {
+		let tables = [
+			"entries",
+			"folders",
+			"places",
+			"taken",
+			"unsettled",
+			"stages",
+			"repositories",
+			"marked",
+			"standing",
+			"waits",
+			"secret_versions",
+			"writing",
+		];
+		self.clear(folder, &tables)
+	}
+
+	/// Forgets the copies that a place held, which are all gone: they are written again as if
+	/// they never had been there.
+	pub(crate) fn forget_copies(&self, folder: EntityId) -> Result<(), NodeError> {
+		self.clear(folder, &["entries", "folders", "repositories"])
+	}
+
+	/// Takes all that these tables say of a folder out of them, at once.
+	fn clear(&self, folder: EntityId, tables: &[&str]) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for table in tables {
+			transaction
+				.execute(
+					&format!("DELETE FROM {table} WHERE folder = ?1"),
+					params![folder.as_bytes().as_slice()],
+				)
+				.map_err(database_error)?;
+		}
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Records that this replica keeps `folder` of a space in the place `kept`, and how.
+	pub(crate) fn keep_place(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		kept: &Kept,
+	) -> Result<(), NodeError> {
 		self.database
 			.connection()
 			.execute(
-				"INSERT INTO places (folder, place, path, mode, whole, recording)
-				 VALUES (?1, ?2, ?3, 'commits', 0, 0)
-				 ON CONFLICT (folder) DO UPDATE SET place = ?2, path = ?3",
+				"INSERT INTO places (folder, space, place, path, mode, whole, recording)
+				 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)
+				 ON CONFLICT (folder) DO UPDATE
+				 SET space = ?2, place = ?3, path = ?4, mode = ?5",
 				params![
 					folder.as_bytes().as_slice(),
+					space.as_bytes().as_slice(),
 					kept.place.as_bytes().as_slice(),
-					kept.directory.to_string_lossy()
+					kept.directory.to_string_lossy(),
+					kept.mode.code()
 				],
 			)
 			.map(drop)
@@ -1156,6 +1557,21 @@ impl Index {
 		)
 	}
 
+	/// Takes in the folders of a place that were renamed.
+	pub(crate) fn take_renamed(
+		&self,
+		folder: EntityId,
+		renamed: &[(String, String)],
+	) -> Result<(), NodeError> {
+		self.take(
+			folder,
+			&Taking {
+				renamed,
+				..Taking::default()
+			},
+		)
+	}
+
 	/// Takes in what a place holds from now on, at once.
 	pub(crate) fn take(&self, folder: EntityId, taking: &Taking<'_>) -> Result<(), NodeError> {
 		if taking.renamed.is_empty()
@@ -1173,6 +1589,7 @@ impl Index {
 			.map_err(database_error)?;
 		renamed_in(&transaction, folder, taking.renamed)?;
 		change_in(&transaction, folder, taking.removed, taking.set)?;
+		named_in(&transaction, folder, "entries", taking.named)?;
 		if let Some(folders) = taking.folders {
 			folders_in(&transaction, folder, folders)?;
 		}
@@ -1229,6 +1646,10 @@ fn renamed_in(
 	Ok(())
 }
 
+/// What a row of `folders` says of the folder at its path: its entities, its number, and where
+/// a link in its stead leads.
+type FolderRow = (Vec<u8>, Option<Vec<u8>>, Option<String>);
+
 /// Sets the folders of a place in a transaction, writing only those that differ.
 fn folders_in(
 	transaction: &Transaction<'_>,
@@ -1236,30 +1657,32 @@ fn folders_in(
 	folders: &BTreeMap<String, HeldFolder>,
 ) -> Result<(), NodeError> {
 	let folder = folder.as_bytes().as_slice();
-	let mut known: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)> = {
+	let mut known: BTreeMap<String, FolderRow> = {
 		let mut reading = transaction
-			.prepare("SELECT path, entities, number FROM folders WHERE folder = ?1")
+			.prepare("SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1")
 			.map_err(database_error)?;
 		let rows = reading
 			.query_map(params![folder], |row| {
-				Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+				Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)?
 	};
 	let mut setting = transaction
 		.prepare(
-			"INSERT OR REPLACE INTO folders (folder, path, entities, number) VALUES (?1, ?2, ?3, ?4)",
+			"INSERT OR REPLACE INTO folders (folder, path, entities, number, leads_to)
+			 VALUES (?1, ?2, ?3, ?4, ?5)",
 		)
 		.map_err(database_error)?;
 	for (path, held) in folders {
 		let row = (
 			entities_into(&held.entities),
 			held.number.map(Number::to_bytes),
+			(held.leads_to.as_ref()).map(|to| to.to_string_lossy().into_owned()),
 		);
 		if known.remove(path).as_ref() != Some(&row) {
 			setting
-				.execute(params![folder, path, row.0, row.1])
+				.execute(params![folder, path, row.0, row.1, row.2])
 				.map_err(database_error)?;
 		}
 	}
@@ -1304,6 +1727,27 @@ fn taken_in(
 		.map_err(database_error)
 }
 
+/// Says in a transaction that what `table` has at these paths carries the names of what it
+/// holds.
+fn named_in(
+	transaction: &Transaction<'_>,
+	folder: EntityId,
+	table: &str,
+	paths: &[String],
+) -> Result<(), NodeError> {
+	let mut naming = transaction
+		.prepare(&format!(
+			"UPDATE {table} SET named = 1 WHERE folder = ?1 AND path = ?2"
+		))
+		.map_err(database_error)?;
+	for path in paths {
+		naming
+			.execute(params![folder.as_bytes().as_slice(), path])
+			.map_err(database_error)?;
+	}
+	Ok(())
+}
+
 /// Changes the entries of a folder in a transaction, as [`Index::change`] does.
 fn change_in(
 	transaction: &Transaction<'_>,
@@ -1326,8 +1770,8 @@ fn change_in(
 		.prepare(
 			"INSERT OR REPLACE INTO entries
 			 (folder, path, entity, content, target, executable, size, modified, read_at, number,
-			 heads, parts)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+			 heads, parts, arrivals)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
 		)
 		.map_err(database_error)?;
 	for (path, entry) in set {
@@ -1346,6 +1790,7 @@ fn change_in(
 				entry.number.map(Number::to_bytes),
 				ids_into(&entry.heads),
 				contents_into(&entry.parts),
+				entry.arrivals.to_bytes(),
 			])
 			.map_err(database_error)?;
 	}

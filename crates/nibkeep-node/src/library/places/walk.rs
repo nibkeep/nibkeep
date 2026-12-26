@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use nibkeep_base::{Hash, Hasher};
 
+use super::on_demand::{content_away, is_away};
+use super::pace::Turn;
 use super::paths::{is_reserved, relative_path};
 
 /// The name of the files that say what commits leave out.
@@ -36,6 +38,25 @@ pub(crate) struct Found {
 	/// Which file it is, where the system says: its device and inode on Unix, by which what
 	/// is opened later is checked to be it, and not what a link put in its place.
 	pub(crate) identity: Option<(u64, u64)>,
+	/// Whether its content is not all on the disk, as of a file on demand
+	/// ([`on_demand`](super::on_demand)).
+	pub(crate) away: bool,
+}
+
+#[cfg(test)]
+impl Found {
+	/// An empty file at no path, for tests of what is told without reading it.
+	pub(crate) fn nowhere() -> Self {
+		Self {
+			on_disk: PathBuf::new(),
+			kind: FoundKind::File,
+			size: 0,
+			modified: None,
+			executable: None,
+			identity: None,
+			away: false,
+		}
+	}
 }
 
 /// A file or a link.
@@ -163,6 +184,27 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 /// wrote there for other reasons, and the folders `apart`, full paths, such as the library's
 /// own, whatever its name.
 pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| look(entry.path()))
+}
+
+/// Walks the place at `root` as [`walk`] does, but takes what its folders list of each file
+/// where they list its size and time, as on Windows, rather than open every file. A listing may
+/// lag behind a file that a program keeps open, or that has several names.
+pub(crate) fn glance(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| {
+		let is_listed = cfg!(windows) && entry.file_type().is_some_and(|kind| kind.is_file());
+		match is_listed.then(|| entry.metadata()) {
+			Some(Ok(metadata)) => Ok(found_file(entry.path(), &metadata)),
+			_ => look(entry.path()),
+		}
+	})
+}
+
+fn walk_looking(
+	root: &Path,
+	(left_out, apart): (&BTreeSet<String>, &[PathBuf]),
+	look: impl Fn(&ignore::DirEntry) -> Result<Found, String>,
+) -> Walked {
 	let filter = Apart::new(root, left_out, apart);
 	let met = Arc::new(std::sync::Mutex::new(Met::default()));
 	let filter_met = Arc::clone(&met);
@@ -204,7 +246,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 				continue;
 			}
 		};
-		match (look(entry.path()), walked.found.entry(path)) {
+		match (look(&entry), walked.found.entry(path)) {
 			(Ok(found), btree_map::Entry::Vacant(vacant)) => {
 				vacant.insert(found);
 			}
@@ -308,6 +350,24 @@ pub(super) fn is_temporary(name: &str) -> bool {
 		})
 }
 
+/// Whether a file's name says that a program keeps it only for a while, or for itself: an
+/// editor's lock or swap file, a download that is not finished, a program's temporary file, and
+/// what Windows and macOS write into folders. A live place records none of these, as nobody
+/// there says what to record ([specification: places]).
+///
+/// [specification: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#9-places
+pub(super) fn is_passing(name: &str) -> bool {
+	let name = name.to_lowercase();
+	["~$", ".~lock.", ".#"]
+		.iter()
+		.any(|start| name.starts_with(start))
+		|| [".tmp", ".crdownload", ".part", ".partial"]
+			.iter()
+			.any(|end| name.ends_with(end))
+		|| (name.starts_with('.') && [".swp", ".swo"].iter().any(|end| name.ends_with(end)))
+		|| ["desktop.ini", "thumbs.db", ".ds_store"].contains(&name.as_str())
+}
+
 /// What is at `on_disk`, without following a link: a file or a link, with its size, time
 /// and executable bit, or why it is neither.
 pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
@@ -340,7 +400,21 @@ pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
 		modified: metadata.modified().ok().and_then(nanos),
 		executable: executable(&metadata),
 		identity: identity(&metadata),
+		away: is_away(&metadata),
 	})
+}
+
+/// The file at `on_disk`, as `metadata` tells of it.
+fn found_file(on_disk: &Path, metadata: &fs::Metadata) -> Found {
+	Found {
+		on_disk: on_disk.to_path_buf(),
+		size: metadata.len(),
+		kind: FoundKind::File,
+		modified: metadata.modified().ok().and_then(nanos),
+		executable: executable(metadata),
+		identity: identity(metadata),
+		away: is_away(metadata),
+	}
 }
 
 /// Opens the file that `found` says is there, as it was found: never through a link, and
@@ -376,12 +450,115 @@ pub(crate) fn open_found(found: &Found) -> io::Result<File> {
 }
 
 /// The hash of the content of the file that `found` says is there, read as
-/// [`open_found`] opens it.
+/// [`open_found`] opens it; of a file on demand whose content is not on the disk, the one that
+/// it stands for, so that nothing is brought to tell.
 pub(crate) fn hash_found(found: &Found) -> io::Result<Hash> {
-	let mut file = open_found(found)?;
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(open_found(found)?),
+	}
+}
+
+/// The hash of the content of the file that `found` says is there, as [`hash_found`] tells
+/// it, read as [`SavedFile`] does, unless `turn` is stopped.
+pub(crate) fn hash_saved(found: &Found, turn: Turn<'_>) -> io::Result<Hash> {
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(SavedFile::new(found, open_found(found)?, turn)?),
+	}
+}
+
+fn hash_of(mut content: impl Read) -> io::Result<Hash> {
 	let mut hasher = Hasher::new();
-	io::copy(&mut file, &mut hasher)?;
+	io::copy(&mut content, &mut hasher)?;
 	Ok(hasher.finalize())
+}
+
+/// A file that programs save, read whole as one of them left it, or not at all: where the
+/// system can, programs that need it go first, and reading it then fails; elsewhere it fails
+/// at the end if the file changed meanwhile. One that a program keeps open for writing is read
+/// as it is. Reading fails too once the program that keeps the place in step ends.
+pub(crate) struct SavedFile<'a> {
+	reading: Reading,
+	turn: Turn<'a>,
+}
+
+/// How a [`SavedFile`] is read.
+enum Reading {
+	/// Read out of the way of other programs.
+	#[cfg(windows)]
+	Yielding(nibkeep_drives::YieldingFile),
+	/// Read as it is, with its size and time as reading it began, if they must stay.
+	Plain(File, Option<(u64, Option<SystemTime>)>),
+}
+
+impl<'a> SavedFile<'a> {
+	/// Reads `file`, which [`open_found`] opened as `found` says, unless `turn` is stopped.
+	pub(crate) fn new(found: &Found, file: File, turn: Turn<'a>) -> io::Result<Self> {
+		#[cfg(windows)]
+		let reading = {
+			let again = file.try_clone()?;
+			let yielding = nibkeep_drives::YieldingFile::new(file, &found.on_disk)?;
+			yielding.map_or(Reading::Plain(again, None), Reading::Yielding)
+		};
+		#[cfg(not(windows))]
+		let reading = {
+			let _ = found;
+			let was = size_and_time(&file)?;
+			Reading::Plain(file, Some(was))
+		};
+		Ok(Self { reading, turn })
+	}
+}
+
+impl SavedFile<'static> {
+	/// Reads `file` as it is, whatever programs do with it.
+	pub(crate) fn as_it_is(file: File) -> Self {
+		Self {
+			reading: Reading::Plain(file, None),
+			turn: Turn::default(),
+		}
+	}
+}
+
+impl Read for SavedFile<'_> {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		if self.turn.is_stopped() {
+			return Err(io::Error::other("the program that reads it ends"));
+		}
+		match &mut self.reading {
+			#[cfg(windows)]
+			Reading::Yielding(file) => file.read(buffer),
+			Reading::Plain(file, was) => {
+				let read = file.read(buffer)?;
+				if read == 0
+					&& !buffer.is_empty()
+					&& let Some(was) = was
+					&& size_and_time(file)? != *was
+				{
+					let why = "it changed while it was read";
+					return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+				}
+				Ok(read)
+			}
+		}
+	}
+}
+
+impl Seek for SavedFile<'_> {
+	fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+		match &mut self.reading {
+			#[cfg(windows)]
+			Reading::Yielding(file) => file.seek(to),
+			Reading::Plain(file, _) => file.seek(to),
+		}
+	}
+}
+
+/// A file's size and when it was modified.
+fn size_and_time(file: &File) -> io::Result<(u64, Option<SystemTime>)> {
+	let metadata = file.metadata()?;
+	Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// Which file a file is, where the system says.

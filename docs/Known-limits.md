@@ -352,11 +352,16 @@ Relays, in phase 8, let devices that never meet on one network sync. A device st
 - **Only `nib` stops a purge or ends a wait,** on the device itself; no app does yet.
 - **Importers** ([technical design](Technical-design.md#912-importers-and-where-files-came-from)) leave out Takeout's favorites and the names of the people Google recognized, though its JSON files hold both. Photos in Takeout's trash or archive come in like any other, and a Live Photo comes in as two files.
 - **An edit of a file that the device keeps only in its place seals the version whole,** as an everyday device does with those over 1 MiB, because the version before is no longer there to compare with ([places](Technical-design.md#151-places)). *Mitigation:* an index of such a file's parts, by which the device finds what changed and records a recipe over blobs that others hold.
-- **Thumbnails** ([technical design](Technical-design.md#98-thumbnails)): on Android, an app makes them of the photos and videos it adds, for the formats the phone reads; on an iPhone, nothing makes them yet. `nib file thumbnails` makes them only of files' current versions, and of nothing that is kept by commits.
+- **Thumbnails** ([technical design](Technical-design.md#98-thumbnails)): on Android, an app makes them of the photos and videos it adds, for the formats the phone reads; on an iPhone, nothing makes them yet. They are made only of files' current versions.
+
+### Live places
+
+- **An editor that holds an older version of a file that merges whole,** such as a picture, and saves its own changes to it, replaces what arrived meanwhile, which stays in the history alone. So does a save of an older text that also changes the lines that arrived. *Mitigation:* what the system knows of a program that has had the file open since before the arrival.
+- **On macOS and Android, a file may be recorded half-written,** if the program that writes it pauses for longer than the file must rest: 2 seconds, or a minute over 100 MB. The whole file is recorded once the program is done. So on Linux, where the system tells nothing of a folder, as on some network drives, or of one with more folders than its limit on watches.
+- **No command of `nib` ends a place.** The app that showed a folder [on demand](Technical-design.md#159-files-on-demand) ends its place. Where the app was removed without that, the place stays, and a command there only says that no app shows its files. *Mitigation:* a command that ends a place, and leaves the files.
 
 ### Places by commits
 
-- **A place inside another place is refused,** and so is a place of a folder that holds one kept on the device, or lies in one. The outer one is to have a link to the folder's own place instead ([places](Technical-design.md#151-places)), which is not built yet. Until then, a folder kept on the device that moves into another one kept there is written in both, and each copy commits for itself.
 - **A revision has no name,** so lists show it by its type; `nib log` and `nib show` show its message.
 - **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
 - **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#155-places-by-commits)).

@@ -12,6 +12,7 @@ mod error;
 mod info;
 mod library;
 mod link;
+mod live_places;
 mod locks;
 mod mailboxes;
 mod network;
@@ -23,6 +24,7 @@ mod recovery_file;
 mod rename;
 mod role;
 pub mod service;
+mod watch;
 
 pub use background::{
 	Background, BackgroundOptions, BackgroundState, Told, ask_to_sync, ask_to_sync_each,
@@ -78,9 +80,11 @@ pub use library::packs::{PackMade, PacksTended};
 pub use library::places::{
 	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
 	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,
-	FolderSecrets, GitRepository, InFolder, MadeSecret, PlaceChange, PlaceClash, PlaceConflict,
-	PlaceStage, PlaceStages, PlaceStarted, PlaceStatus, RecordedRepository, Resolution, Resolved,
-	Reverted, StageHolds, StartPreview, ToClone, Updated, Written, is_safe_path, path_in_place,
+	FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder, Keeping, KeptInStep,
+	MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage,
+	PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository,
+	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, TakenAway, ToClone,
+	Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
@@ -109,6 +113,7 @@ pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
 pub use link::{Link, LinkKind, NotALink, give_guest_pass, keep_link_relay, link_with_guest};
+pub use live_places::LivePass;
 pub use mailboxes::recovering::{
 	RecoveryMailbox, RecoveryRelay, RecoverySource, join_mailboxes, read_recovery_link,
 	recovery_network,
@@ -127,6 +132,7 @@ pub use network::{
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::PassphraseParams;
+pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
 pub use nibkeep_log::list::Member;

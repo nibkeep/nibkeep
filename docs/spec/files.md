@@ -92,7 +92,7 @@ The statements that count are the current ones and those that a retraction took 
 
 So an edit, a move or a new file made apart from a deletion keeps its file, and a later change to something deleted brings it back. A deletion is therefore never in conflict with an edit.
 
-What a deletion takes is hidden wherever the space's entities are listed, searched or counted, as if it were deleted itself, and what stays is not. A list of what can be restored may show the deleted folder alone, for all that went with it.
+What a deletion takes is hidden wherever the space's entities are listed, searched or counted, as if it were deleted itself, and what stays is not. A list of what can be restored may show the deleted folder alone, for all that went with it. What went with a folder that stays is listed by itself, or nobody would find it.
 
 **Restoring one of them.** Something that went with a folder has no deletion of its own to retract. To bring it back alone, a program states again the folder it is in, `std.parent-folder`: this is newer than the deletion, so it stays, with what is in it and the folders on its way.
 
@@ -122,14 +122,19 @@ The merge is what every replica shows. It is not written until someone changes t
 **Settling apart.** Where the branches clash and nobody is asked, as in a live place ([section 9](#9-places)), a program keeps each as a file:
 
 - The version with the smallest ID stays the file's. It is stated again, in place of all the branches.
-- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with a space and `(edited on DEVICE)` before its extension, where `DEVICE` is the name of the device that made it.
+- Every other becomes a file of its own beside it, with the same home, its content, and the file's name with a space and `(edited on DEVICE)` before its extension.
+
+Versions of one content or target are one version here, the one with the smallest ID.
+
+**The name.** `DEVICE` is the name, in this space, of the device that made the version. Of a version that settling stated again, it is the device that made it first, which the note leads to. In it, control characters and `/ \ : * ? " < > |` become `-`, and it is cut to 64 bytes; a device without a name is `another device`. The extension is what follows the last dot, with the dot, if something other than dots comes before it, and if it has at most 16 bytes and no space. What comes before the extension is cut so that the whole name has at most 255 bytes.
 
 Devices that settle at once write the same, as the IDs are derived. A program writes both as a migration of the name `std.settled-apart` does, with its rules for derived IDs, IDs taken already, and notes ([Data model](model.md#12-migrations)):
 
-- The statement that the file keeps comes from all the branches: they are what it replaces, and it is the first statement written from them.
+- The statement that the file keeps comes from all the branches: they are what it replaces, and it is the first statement written from them. The second, of a secret file, is its `std.size`, that of the version it keeps. Any other file's `std.size` is taken away, as by every new version.
+- Both this statement and that of a version in another file keep the version's `std.modified`.
 - The entity of another file is made for the file, with the ID of the version it holds, in text form, as its label. Its statements come from that version alone, in this order, leaving out what the file has none of: type, name, home, media type, size, content, executable bit. They supersede nothing.
 
-The changes of the other files come before the file's own, so that a sync cut short between them leaves the clash, and not one version alone.
+The changes of the other files come before the file's own, so that a sync cut short between them leaves the clash, and not one version alone. A replica that settles such a clash writes no statement of another file again that the space holds already under its derived ID, with the same entity, field and value.
 
 An AI agent's replica settles nothing apart, as it may write no note.
 
@@ -278,27 +283,70 @@ A *place* is where a device keeps a folder of a space, or the whole space, on it
 | `std.place-of` | Reference | The folder, or the top for the whole space |
 | `std.on-device` | Reference | The device |
 | `std.path` | Text | The full path of the folder on the device |
-| `std.place-mode` | Text | A code: `live` or `commits` |
+| `std.place-mode` | Text | A code: `live`, `on-demand` or `commits` |
 
-A place counts only on the replica that recorded it. Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked.
+A place counts only on the replica that recorded it. Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked. What this section says of a live place holds for one on demand too, which [differs](#places-on-demand) in what it writes.
 
 | | `live` | `commits` |
 | --- | --- | --- |
 | A save on disk | Is recorded as a version by itself, once the file rests | Is recorded by a commit |
 | What other replicas recorded | Is written by itself | Is written when the person pulls |
 | Versions that clash | Are settled apart ([section 4](#4-versions)) | Are a conflict, for the person to settle |
-| Another file at the path | Is written beside it, with a space and `(2)` before its extension, or the first number that is free | Is a conflict |
+| Another file at the path | Gets a name of its own | Is a conflict |
 
 - Both modes write only what the replica's changes *show* ([section 8](#8-commits)), so never a part of a commit alone.
-- **What a place has taken in** is a set of changes: in a live place, all that the replica holds, once it is written; in a place by commits, those of its last pull and the commits made in it since. The place's next commit builds on these. What it has not taken in is what a deletion of a folder must not take unseen ([section 3](#3-deletions)).
-- A folder that is a place of its own is not written again inside another place of the device.
+- **Files at one path in a live place.** The path's own file ([section 2](#2-where-a-file-is)) keeps its name. Each other file or link there, and each whose path a folder has, gets a name that is free in its folder, stated in a change of its own: its name with a space and `(2)` before the extension, or the first number from there on that is free. A number from 2 to 999 that its name already has there gives way to the new one. Files that are one file by section 2 get one name. So every place of the folder shows the same files, one by commits too. An editor's or an admin's replica does this, and no AI agent's. Another leaves such a file out of its place, and lists it.
+- **What a place has taken in** is a set of changes: in a live place, all that the replica held when it last brought the place in step; in a place by commits, those of its last pull and the commits made in it since. The place's next commit builds on these. What it has not taken in is what a deletion of a folder must not take unseen ([section 3](#3-deletions)).
+- **A folder with a place of its own, in another place of the device.** A folder has one place on a device. Where the folder is in another place too, that one holds, in its stead, a link of the file system to the folder's own place: a junction on Windows, a symbolic link elsewhere.
+  - What is in the folder is recorded from its own place, and written there. The other place records nothing of it.
+  - The link is no link of the space, and is never recorded. It stands for the folder: where a person moves or renames it, the folder's home or name changes, and where those change, the link moves.
+  - A link that is gone, alone or with the folder it was in, deletes nothing. The replica makes it again. The person deletes the folder in its own place, or in the space.
+  - A place that held a copy of the folder before it got a place of its own goes on recording what was saved in the copy. Once nothing in the copy is left to record, the link takes its place.
 - A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax.
+- **A live place leaves out what programs write for a while,** as nobody there says what to record: a file that is not recorded yet and whose name, in any case,
+  - starts with `~$`, `.~lock.` or `.#`, as the lock files of office programs and editors do;
+  - ends in `.tmp`, `.part`, `.partial` or `.crdownload`, as temporary files and unfinished downloads do;
+  - starts with a full stop and ends in `.swp` or `.swo`, as Vim's do;
+  - is `desktop.ini`, `Thumbs.db` or `.DS_Store`.
+
+  A recorded file that is renamed to such a name stays recorded. A commit in a place by commits takes such files.
+- **A folder of other records alone** is not written. Such a folder holds a record of another type, such as a login, by `std.in-folder`, or another such folder, and nothing else that is there. Of folders shown as one, each is such a folder. An empty folder is written.
 - A name that is empty, `.` or `..`, or that holds `/` or a zero byte, is never written, nor is one that the device's file system cannot hold or takes for another's. The replica lists these.
 - A place never destroys the last copy of a version. Before it overwrites or deletes a copy of whose content the replica keeps no sealed copy ([Storage policies](policies.md#6-what-a-replica-keeps)), other disks prove theirs as for a removal ([Storage policies](policies.md#7-removing-copies)), or the replica seals it first.
 - A place writes nothing after which its disk would have less than 1 GiB free.
 
 How a place is read and written safely is in the [technical design](../Technical-design.md#151-places). What the replica remembers of its places is in [Storage](storage.md#15-places), and is never synced.
 
+### Places on demand
+
+A place on demand is a live place whose files take no space on the disk until a program opens them. A *placeholder* stands for each: the system shows its name, size and time, and asks an app for the content when a program reads it. The app registers the folder with the system for that.
+
+- **What is a placeholder.** A replica writes a file there as one, whether or not it holds the content. It writes whole:
+  - a secret file;
+  - a text that it merged from branches, as no version holds that;
+  - a `.nibignore` or `.nibsecret` file, as programs read these unasked;
+  - a file that the person keeps on the device, if the replica holds its content.
+- **The name of a placeholder** says what it stands for, so that no program reads one to find out. It is text in three lines, with a line feed between them: `nibkeep-files/1`, the entity's ID, and the content hash of the version. The last line is empty for a folder, and for a file whose content only the disk or the space's secrets have.
+- **A file that was saved there** is a file as any, until its version is recorded. Then it gets its name, and may give its space back.
+- **A placeholder that was not edited holds the content of its name.** A replica records one at a new path, or one that names another version, without its content, if the space has an ordinary blob key, a recipe or a pack for that content. Otherwise it reads the file.
+- **What goes with the app is no deletion.** A system may take the placeholders away once no app shows the folder. So a replica records no deletion there while more files go, nor once no app has the folder registered.
+- **An emptied folder deletes nothing.** Where every file is gone from a registered folder at once, the replica writes them again. A person who means to delete all of them does it in the space.
+- **It asks for no content.** The files of such a place are not among those that a device keeps for its places ([Storage policies](policies.md#6-what-a-replica-keeps)).
+
+For example, the version with the content `abc` of the file `0190a5c4-7f00-7000-8000-000000000001`:
+
+```text
+nibkeep-files/1
+0190a5c4-7f00-7000-8000-000000000001
+blake3:6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+```
+
 ## 10. Test vectors
 
-To be added with the first implementation: a recipe, its sealed form and the header that names it, a pack of three versions and the IDs of two versions settled apart.
+**Settling apart** ([section 4](#4-versions)). In the space whose ID's 16 bytes are 0, 1, …, 15, the file whose ID's bytes are 16, 17, …, 31 has two versions that clash, whose statements' IDs' bytes are 32, 33, …, 47 and 48, 49, …, 63. Settling them apart:
+
+- writes the file's version again as the statement `2ce6ce65-60c9-4888-949d-94e7d17ae2d8`;
+- makes the entity `81d61228-ecc9-47da-889d-6b6237c0559a` for the second version;
+- writes that entity's type as the statement `4923edd3-bc33-44bf-85f1-3449488a733d`.
+
+To be added: a recipe, its sealed form and the header that names it, and a pack of three versions.

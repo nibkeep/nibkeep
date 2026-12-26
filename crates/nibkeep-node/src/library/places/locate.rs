@@ -17,6 +17,7 @@ use std::rc::Rc;
 use unicode_normalization::UnicodeNormalization;
 
 use super::paths::is_safe_path;
+use super::state::{joined, split};
 
 /// Where a path of a folder is on the disk, as far as the disk tells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,18 +160,28 @@ pub(crate) fn place_for_new(
 	path: &str,
 	apart: &[PathBuf],
 ) -> Result<PathBuf, Blocked> {
-	if !is_safe_path(path) {
-		return Err(Blocked::Unsafe);
-	}
+	let (folder, name) = split(path);
+	let (_, mut places) = places_for_new(root, (folder, &[name]), apart)?;
+	places.pop().unwrap_or(Err(Blocked::Unsafe))
+}
+
+/// Where new files with these names in the folder at the path `folder` of a place go, each as
+/// [`place_for_new`] says, with the folder: its way is checked, and its names are read, once.
+pub(crate) fn places_for_new(
+	root: &Path,
+	(folder, names): (&str, &[&str]),
+	apart: &[PathBuf],
+) -> Result<(PathBuf, Vec<Result<PathBuf, Blocked>>), Blocked> {
 	let listings = Listings::apart(apart);
 	if holds_git(&listings, root) {
 		return Err(Blocked::Unsafe);
 	}
-	let names: Vec<&str> = path.split('/').collect();
-	let (last, folders) = names.split_last().ok_or(Blocked::Unsafe)?;
 	let mut at = root.to_path_buf();
 	let mut made = false;
-	for name in folders {
+	for name in folder.split('/').filter(|name| !name.is_empty()) {
+		if !is_safe_path(name) {
+			return Err(Blocked::Unsafe);
+		}
 		if made {
 			at.push(name);
 			continue;
@@ -198,21 +209,28 @@ pub(crate) fn place_for_new(
 			made = true;
 		}
 	}
-	if !made
-		&& listed(&listings, &at, last)
-			.map_err(|_| Blocked::Unsafe)?
-			.is_some()
-	{
-		return Err(Blocked::Taken);
-	}
-	at.push(last);
-	if apart.iter().any(|apart| at.starts_with(apart)) {
-		return Err(Blocked::Unsafe);
-	}
-	if fs::symlink_metadata(&at).is_ok() {
-		return Err(Blocked::Taken);
-	}
-	Ok(at)
+	let place = |name: &&str| {
+		if !is_safe_path(&joined(folder, name)) {
+			return Err(Blocked::Unsafe);
+		}
+		if !made
+			&& listed(&listings, &at, name)
+				.map_err(|_| Blocked::Unsafe)?
+				.is_some()
+		{
+			return Err(Blocked::Taken);
+		}
+		let at = at.join(name);
+		if apart.iter().any(|apart| at.starts_with(apart)) {
+			return Err(Blocked::Unsafe);
+		}
+		if fs::symlink_metadata(&at).is_ok() {
+			return Err(Blocked::Taken);
+		}
+		Ok(at)
+	};
+	let places = names.iter().map(place).collect();
+	Ok((at, places))
 }
 
 /// Whether the way from `root` to `at`, in it, still goes through folders alone, and no link

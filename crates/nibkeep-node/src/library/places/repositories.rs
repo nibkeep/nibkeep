@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
@@ -58,6 +59,35 @@ pub struct GitRepository {
 	pub upstream_branch: Option<String>,
 	/// The commit it has checked out, in full, which a commit records if it is pinned.
 	pub commit: Option<String>,
+}
+
+/// What asks the person's Git about the repositories in a folder, by their paths there. The
+/// engine runs no Git: a program that keeps live places in step hands it this, as
+/// `nibkeep-git` makes it.
+#[derive(Clone)]
+pub struct GitReader(Arc<Reading>);
+
+type Reading = dyn Fn(&Path, &[String]) -> Vec<GitRepository> + Send + Sync;
+
+impl GitReader {
+	/// One that reads with `read`, given the folder, and the paths in it of the folders that
+	/// hold repositories. A repository that it leaves out stays as the space records it.
+	pub fn new(
+		read: impl Fn(&Path, &[String]) -> Vec<GitRepository> + Send + Sync + 'static,
+	) -> Self {
+		Self(Arc::new(read))
+	}
+
+	/// What Git says of the repository at `path` in the folder at `root`.
+	pub(super) fn read(&self, root: &Path, path: &str) -> Option<GitRepository> {
+		(self.0)(root, &[path.to_owned()]).pop()
+	}
+}
+
+impl std::fmt::Debug for GitReader {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("GitReader").finish_non_exhaustive()
+	}
 }
 
 /// A Git repository that a folder records.
@@ -452,6 +482,16 @@ pub(super) struct Plan {
 	pub(super) forget: Vec<String>,
 }
 
+impl Plan {
+	/// Whether it changes nothing, in the space or in the index.
+	pub(super) fn is_empty(&self) -> bool {
+		self.parts.is_empty()
+			&& self.changes.is_empty()
+			&& self.hold.is_empty()
+			&& self.forget.is_empty()
+	}
+}
+
 /// Where a commit's plan of repositories looks: the copy's folder, the folders apart, the
 /// commit, which chooses the paths, what the space holds, and where its folders are on the
 /// disk.
@@ -770,13 +810,17 @@ impl Library {
 		Ok(walk(&root, &left_out, &self.apart()).repositories)
 	}
 
-	/// The repositories that a folder holds, as the space says, in the order of their paths.
+	/// The repositories that a folder holds, as the space says, in the order of their paths; not
+	/// those in folders with places of their own, if it has a place here.
 	pub(super) fn recorded_repositories(
 		&self,
 		space: SpaceId,
 		folder: EntityId,
 	) -> Result<Vec<Recorded>, NodeError> {
-		let state = self.folder_state(space, folder)?;
+		let state = match self.index_if_any()? {
+			Some(index) => self.folder_state_known(space, folder, &index)?,
+			None => self.folder_state(space, folder)?,
+		};
 		let mut recorded: Vec<Recorded> = state.repositories.into_values().collect();
 		recorded.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(recorded)
@@ -791,7 +835,7 @@ impl Library {
 		space: SpaceId,
 		(folder, root, index): (EntityId, &Path, &Index),
 	) -> Result<(Vec<Recorded>, BTreeMap<String, String>, Layout), NodeError> {
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, root), Some(index))?;
 		let layout = self.layout_here(space, (folder, root), &state, index)?;
 		let places = layout.of_space(&state);
 		let mut recorded: Vec<Recorded> = (state.repositories.into_values())
@@ -843,7 +887,7 @@ impl Library {
 		if described.is_empty() && index.repositories(folder)?.is_empty() {
 			return Ok(Vec::new());
 		}
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, &root), Some(&index))?;
 		let layout = self.layout_here(space, (folder, &root), &state, &index)?;
 		let scope = Scope {
 			root: &root,
@@ -956,6 +1000,11 @@ impl Library {
 				// A move to a place not chosen waits for a commit that chooses it.
 				(Some(_), Some(position)) => {
 					new.remove(position);
+				}
+				// What is gone from a copy that goes, as its folder has a place of its own, is
+				// deleted nowhere else.
+				(Some(recorded), None) if space_holds.is_leaving(&recorded.path) => {
+					plan.forget.push(at.clone());
 				}
 				(Some(recorded), None) if scope.commit.takes(&path) => {
 					plan.forget.push(at.clone());

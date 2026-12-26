@@ -159,6 +159,9 @@ unicode-normalization = "0.1.25"
 # rustix also has Linux's and Apple's renames that replace nothing (technical design: places).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
+# Hearing of changes in the folders of live places on Linux and macOS (technical design: live
+# places); Windows' own call is in nibkeep-drives.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 winreg = "0.56"
@@ -198,7 +201,7 @@ x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # the pseudo-console it asks on, with a clipboard of the tests' own; and the drives under a
 # volume and their partition tables, and the rename that replaces nothing, which
 # nibkeep-drives has.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

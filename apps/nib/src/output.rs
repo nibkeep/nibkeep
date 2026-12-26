@@ -3924,6 +3924,20 @@ pub(crate) fn thumbnails_made(
 		value["left"] = json!(left);
 		return print_json(&value, output);
 	}
+	writeln!(output, "{}", thumbnails_text(made))?;
+	if left > 0 {
+		writeln!(
+			output,
+			"{} of the formats nib reads still {} none",
+			count(left, "picture", "pictures"),
+			if left == 1 { "has" } else { "have" }
+		)?;
+	}
+	Ok(())
+}
+
+/// What making thumbnails did, in words.
+fn thumbnails_text(made: nibkeep_node::ThumbnailsMade) -> String {
 	let mut parts = vec![format!(
 		"Made {}",
 		count(made.made, "thumbnail", "thumbnails")
@@ -3949,16 +3963,7 @@ pub(crate) fn thumbnails_made(
 	if made.linking_failed {
 		parts.push("an error of the library stopped linking copies".to_owned());
 	}
-	writeln!(output, "{}", parts.join(", "))?;
-	if left > 0 {
-		writeln!(
-			output,
-			"{} of the formats nib reads still {} none",
-			count(left, "picture", "pictures"),
-			if left == 1 { "has" } else { "have" }
-		)?;
-	}
-	Ok(())
+	parts.join(", ")
 }
 
 /// A thumbnail, for people: its size and how it was made, such as `512×384 pixels, made
@@ -5069,6 +5074,7 @@ pub(crate) fn history(
 							"length": length_json(&value.value),
 							"valid_time": value.valid_time.as_ref().map(ToString::to_string),
 							"language": value.language,
+							"modified": value.modified.as_ref().map(ToString::to_string),
 							"recorded": moment_json(value.recorded.millis()),
 							"restated": value.restated.map(|at| moment_json(at.millis())),
 							"replaced": value.replaced.map(|at| moment_json(at.millis())),
@@ -5126,8 +5132,8 @@ pub(crate) fn history(
 	Ok(())
 }
 
-/// What `nib history` notes of a past value: its language, its valid time, a purge that
-/// stated it again, a move that carried it, a migration that moved it to its type's newer
+/// What `nib history` notes of a past value: its language, its valid time, when its file was
+/// last modified, a purge that stated it again, a move that carried it, a migration that moved it to its type's newer
 /// shape, and when it was replaced.
 fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String> {
 	let mut notes = Vec::new();
@@ -5136,6 +5142,9 @@ fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String>
 	}
 	if let Some(valid_time) = &value.valid_time {
 		notes.push(valid_time.to_string());
+	}
+	if let Some(modified) = &value.modified {
+		notes.push(format!("the file last modified {modified}"));
 	}
 	if let Some(restated) = value.restated {
 		notes.push(format!(
@@ -7593,26 +7602,9 @@ pub(crate) fn held(
 			json,
 			output,
 		),
-		nibkeep_node::Held::Relay {
-			relay,
-			reached: Ok(()),
-		} => progress(
-			&format!(
-				"Reached the relay {relay}: devices that do not find this one reach it through there."
-			),
-			json,
-			output,
-		),
-		nibkeep_node::Held::Relay {
-			relay,
-			reached: Err(why),
-		} => progress(
-			&format!(
-				"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
-			),
-			json,
-			output,
-		),
+		nibkeep_node::Held::Relay { relay, reached } => {
+			progress(&relay_text(relay, reached.as_ref()), json, output)
+		}
 		nibkeep_node::Held::Answered(answered) => self::answered(answered, json, output),
 		nibkeep_node::Held::Synced(with) => synced_with(std::slice::from_ref(with), json, output),
 		nibkeep_node::Held::Mailbox(with) => {
@@ -7667,6 +7659,16 @@ pub(crate) fn held(
 				output,
 			),
 		},
+		nibkeep_node::Held::MadeThumbnails(made) => match made {
+			Ok(made) if *made == nibkeep_node::ThumbnailsMade::default() => Ok(()),
+			Ok(made) => progress(&format!("{}.", thumbnails_text(*made)), json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(&format!("Making thumbnails failed: {error}."), json, output),
+		},
+		nibkeep_node::Held::KeptInStep(pass) => match live_pass_text(pass) {
+			Some(text) => progress(&text, json, output),
+			None => Ok(()),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7678,6 +7680,19 @@ pub(crate) fn held(
 			&format!("Syncing failed for a moment, and goes on once it can: {error}."),
 			json,
 			output,
+		),
+	}
+}
+
+/// Whether the program that holds the sync role reached its relay, and what that means for the
+/// devices that do not find this one.
+fn relay_text(relay: &str, reached: Result<&(), &String>) -> String {
+	match reached {
+		Ok(()) => format!(
+			"Reached the relay {relay}: devices that do not find this one reach it through there."
+		),
+		Err(why) => format!(
+			"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
 		),
 	}
 }
@@ -7704,6 +7719,31 @@ fn ports_refused(
 		json,
 		output,
 	)
+}
+
+/// What a pass of a live folder did, if it did something to a file.
+fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
+	let folder = pass.directory.display();
+	let kept = match &pass.passed {
+		Ok(kept) => kept,
+		Err(error) => return Some(format!("{folder} is not kept in step: {error}.")),
+	};
+	let updated = &kept.updated;
+	let written = [&updated.written, &updated.deleted, &updated.merged];
+	let written = written.into_iter().map(Vec::len).sum::<usize>()
+		+ updated.moved.len()
+		+ updated.linked.len();
+	let mut parts = Vec::new();
+	for (number, what) in [
+		(kept.recorded.len() + kept.repositories.len(), "recorded"),
+		(written, "written"),
+		(kept.settled.len(), "changed apart, kept as two files"),
+	] {
+		if number > 0 {
+			parts.push(format!("{} {what}", count(number, "change", "changes")));
+		}
+	}
+	(!parts.is_empty()).then(|| format!("{folder}: {}.", parts.join(", ")))
 }
 
 /// Prints what a run of the work on packs did, if it made one or failed at something.
