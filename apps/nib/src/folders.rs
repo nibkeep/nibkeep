@@ -16,7 +16,7 @@ use nibkeep_git::Git;
 use nibkeep_node::{
 	BlameLine, Change, Commit, Committed, CommittedFolder, DIFF_CONTEXT, FileDiff, FolderLogEntry,
 	FolderPoint, FolderSecrets, Library, NodeError, PlaceChange, PlaceClash, PlaceConflict,
-	PlaceStatus, Resolution, Reverted, SecretsState, ToClone, Updated, Written,
+	PlaceMode, PlaceStatus, Resolution, Reverted, SecretsState, ToClone, Updated, Written,
 };
 use serde_json::json;
 
@@ -288,7 +288,32 @@ pub enum FolderCommand {
 		/// Clones no Git repository, and lists those it would.
 		#[arg(long)]
 		no_clone: bool,
+		/// Makes the copy a live folder, as nib mode live does.
+		#[arg(long, conflicts_with_all = ["at", "as_of"])]
+		live: bool,
 	},
+	/// Shows or sets how the folder here keeps in step with the space.
+	///
+	/// By commits, as nib init and nib clone make it: nib commit records what you changed, and
+	/// nib pull writes what your other devices committed. Live: what you save is recorded by
+	/// itself, once the file rests, and what your other devices record is written as it
+	/// arrives, while a program syncs this library, such as nibsync from login. Files changed
+	/// apart are both kept there, one under another name. It is a setting of this device
+	/// alone: the folder may be live here, and by commits on another. Without a mode, it shows
+	/// the one it has.
+	Mode {
+		/// The mode to set.
+		mode: Option<ModeArg>,
+	},
+}
+
+/// How a folder keeps in step with its space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModeArg {
+	/// By itself: what is saved is recorded, and what arrives is written.
+	Live,
+	/// By nib commit and nib pull.
+	Commits,
 }
 
 /// Whether to clone: yes or no as the person said with --clone or --no-clone, or ask.
@@ -532,6 +557,7 @@ pub(crate) fn folder_command<E: Environment>(
 		resolve @ FolderCommand::Resolve { .. } => {
 			resolve_command(library, resolve, json, (environment, timings), output)
 		}
+		FolderCommand::Mode { mode } => mode_command(library, *mode, json, environment, output),
 		read @ (FolderCommand::Log { .. }
 		| FolderCommand::Diff { .. }
 		| FolderCommand::Blame { .. }) => {
@@ -545,6 +571,72 @@ pub(crate) fn folder_command<E: Environment>(
 			output,
 		),
 	}
+}
+
+/// Runs `nib mode`: sets how the folder here keeps in step, if one is given, and says how it
+/// does.
+fn mode_command<E: Environment>(
+	library: &mut Library,
+	mode: Option<ModeArg>,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let (folder, _) = folder_here(library, environment)?;
+	let space = library.default_space();
+	let mode = match mode {
+		Some(mode) => {
+			let mode = match mode {
+				ModeArg::Live => PlaceMode::Live,
+				ModeArg::Commits => PlaceMode::Commits,
+			};
+			let now = environment.now();
+			library.set_place_mode(space, folder.id, mode, now, environment.rng())?;
+			mode
+		}
+		None => library.place_mode(space, folder.id)?,
+	};
+	let program = syncs_for_all(library);
+	if json {
+		return print_json(
+			&json!({
+				"folder": folder.id.to_string(),
+				"mode": mode.code(),
+				"synced_by": program,
+			}),
+			output,
+		);
+	}
+	mode_text(mode, program.as_deref(), output)
+}
+
+/// The program that syncs the library for all now, which keeps its live folders in step.
+fn syncs_for_all(library: &Library) -> Option<String> {
+	let records = library.sync_records(crate::UnwrapErr(crate::SysRng)).ok()?;
+	Some(records.holder().ok()??.program)
+}
+
+/// Says how a folder keeps in step, and whether anything does it now.
+fn mode_text(
+	mode: PlaceMode,
+	program: Option<&str>,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	match (mode, program) {
+		(PlaceMode::Commits, _) => writeln!(
+			output,
+			"By commits: nib commit records what you change here, and nib pull writes what your other devices committed"
+		)?,
+		(PlaceMode::Live, Some(program)) => writeln!(
+			output,
+			"Live: {program} records what you save here, and writes what your other devices record"
+		)?,
+		(PlaceMode::Live, None) => writeln!(
+			output,
+			"Live, but no program syncs this library now, so nothing is recorded or written: nib sync --at-login on has one do it from every login"
+		)?,
+	}
+	Ok(())
 }
 
 /// Runs `nib status --secrets`: lists the folder's secret files, and its ordinary files that
@@ -572,6 +664,8 @@ pub(crate) struct Start<'a> {
 	pub(crate) message: Option<&'a str>,
 	/// Whether not to ask.
 	pub(crate) yes: bool,
+	/// Whether the folder is to be live.
+	pub(crate) live: bool,
 }
 
 /// Runs `nib init` in the library in `library_folder`: makes the folder given, or the current
@@ -746,7 +840,11 @@ pub(crate) fn status_command<E: Environment>(
 		status.clean.clear();
 	}
 	let repositories = repositories_here(library, (folder.id, &root), &status, environment)?;
-	status_output((&status, &repositories), (listing, json), output)
+	status_output((&status, &repositories), (listing, json), output)?;
+	if status.mode == PlaceMode::Live && !json {
+		mode_text(status.mode, syncs_for_all(library).as_deref(), output)?;
+	}
+	Ok(())
 }
 
 /// What `nib status` lists besides what changed: the files that did not, and what
@@ -1285,6 +1383,7 @@ fn clone_command<E: Environment>(
 		as_of,
 		clone,
 		no_clone,
+		live,
 	} = command
 	else {
 		return Ok(());
@@ -1310,6 +1409,9 @@ fn clone_command<E: Environment>(
 			json,
 			environment,
 		)?;
+		if *live {
+			library.set_place_mode(space, folder, PlaceMode::Live, now, environment.rng())?;
+		}
 		(clones, settled)
 	} else {
 		(Vec::new(), Settled::Nothing)
@@ -1753,6 +1855,39 @@ fn point_given<E: Environment>(
 	Ok(FolderPoint::Now)
 }
 
+/// Whether the person agrees that the files in `at` become a folder's copies, as `preview` says.
+/// With --json, nib runs for a program, which is not asked.
+fn agrees_to_start<E: Environment>(
+	at: &Path,
+	preview: &nibkeep_node::StartPreview,
+	json: bool,
+	environment: &mut E,
+) -> Result<bool, CliError> {
+	if json {
+		return Ok(false);
+	}
+	let repositories = if preview.repositories.is_empty() {
+		String::new()
+	} else {
+		format!(
+			", and {} recorded by their remotes",
+			count(
+				preview.repositories.len(),
+				"Git repository",
+				"Git repositories"
+			)
+		)
+	};
+	let question = format!(
+		"{} in {} ({}) become copies of a new folder of the space{repositories}: a purge of a file's content deletes its copy where it was not edited. Add the folder? [y/N] ",
+		count(preview.files, "file", "files"),
+		at.display(),
+		bytes(preview.bytes),
+	);
+	let answer = environment.ask(&question)?;
+	Ok(answer.is_some_and(|answer| matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")))
+}
+
 /// Makes `at` a place, as `nib init` in a library does: asks the person first, unless told
 /// not to, then starts the folder, and names the library in `library_folder` there, where
 /// commands in the place would not find it otherwise.
@@ -1780,36 +1915,8 @@ fn start_command<E: Environment>(
 	{
 		pointer::check_place(&root)?;
 	}
-	// With --json, nib runs for a program, which is not asked.
-	if !start.yes {
-		let repositories = if preview.repositories.is_empty() {
-			String::new()
-		} else {
-			format!(
-				", and {} recorded by their remotes",
-				count(
-					preview.repositories.len(),
-					"Git repository",
-					"Git repositories"
-				)
-			)
-		};
-		let question = format!(
-			"{} in {} ({}) become copies of a new folder of the space{repositories}: a purge of a file's content deletes its copy where it was not edited. Add the folder? [y/N] ",
-			count(preview.files, "file", "files"),
-			at.display(),
-			bytes(preview.bytes),
-		);
-		let answer = if json {
-			None
-		} else {
-			environment.ask(&question)?
-		};
-		let agreed = answer
-			.is_some_and(|answer| matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"));
-		if !agreed {
-			return Err(CliError::UnconfirmedStart);
-		}
+	if !start.yes && !agrees_to_start(at, &preview, json, environment)? {
+		return Err(CliError::UnconfirmedStart);
 	}
 	let described = Git::from_template(&environment.git()).describe(at, &preview.repositories);
 	let commit = Commit::new(start.message).with_repositories(&described);
@@ -1828,6 +1935,16 @@ fn start_command<E: Environment>(
 		started => started?,
 	};
 	let settled = settle_pointer(&started.root, library_folder, environment)?;
+	if start.live {
+		let now = environment.now();
+		library.set_place_mode(
+			space,
+			started.folder,
+			PlaceMode::Live,
+			now,
+			environment.rng(),
+		)?;
+	}
 	if json {
 		let (pointer, taken_away) = pointer_json(&settled);
 		return print_json(
@@ -1864,7 +1981,11 @@ fn start_command<E: Environment>(
 		secret_text(&started.committed, listed)?;
 		repositories_text(&started.committed.repositories, listed)
 	})?;
-	pointer_text(&settled, output)
+	pointer_text(&settled, output)?;
+	if start.live {
+		mode_text(PlaceMode::Live, syncs_for_all(library).as_deref(), output)?;
+	}
+	Ok(())
 }
 
 /// Prints what a commit did of secret files: those it sealed for the secrets, those it
@@ -1930,6 +2051,7 @@ fn status_output(
 		let mut printed = json!({
 				"folder": status.folder.to_string(),
 				"root": status.root.display().to_string(),
+				"mode": status.mode.code(),
 				"changes": changes_json(&status.changes),
 				"behind": status.behind,
 				"conflicts": conflicts_json(&status.conflicts),

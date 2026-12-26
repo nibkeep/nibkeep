@@ -171,8 +171,8 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 	(
 		"Folders",
 		&[
-			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "pull",
-			"clone",
+			"commit", "mv", "rm", "log", "diff", "blame", "restore", "revert", "resolve", "mode",
+			"pull", "clone",
 		],
 	),
 	("Files and secrets", &["file", "policy", "secret"]),
@@ -316,6 +316,10 @@ pub enum Command {
 		/// Keeps the folder without asking.
 		#[arg(long, conflicts_with = "making")]
 		yes: bool,
+		/// Makes it a live folder instead, which records what you save by itself, and gets what
+		/// your other devices record, as nib mode live does.
+		#[arg(long, conflicts_with = "making")]
+		live: bool,
 		/// Your own name, such as `Ada Lovelace`, not the library's, which is its folder's: you
 		/// become the library's user, linked to a person of that name. Without it, your
 		/// account's name, as `whoami` prints it, and your full name for the person, if the
@@ -3349,6 +3353,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 		within,
 		message,
 		yes,
+		live,
 		..
 	} = &cli.command
 	{
@@ -3363,7 +3368,7 @@ fn command_folder<E: Environment>(cli: &Cli, environment: &E) -> Result<(Found, 
 			.chain(here.as_deref())
 			.collect();
 		let given = cli.library.as_deref();
-		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes;
+		let alone = folder.is_none() && within.is_none() && message.is_none() && !yes && !live;
 		let found = match library_folder_from(given, &places, environment) {
 			// A file there that names no library, as after the library's folder moved, is
 			// written again, in the current folder's library.
@@ -3680,6 +3685,7 @@ fn folder_command<E: Environment>(
 			within,
 			message,
 			yes,
+			live,
 			..
 		} => {
 			let start = folders::Start {
@@ -3687,6 +3693,7 @@ fn folder_command<E: Environment>(
 				home: within.as_deref(),
 				message: message.as_deref(),
 				yes: *yes,
+				live: *live,
 			};
 			folders::init_command(
 				library,

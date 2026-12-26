@@ -7339,6 +7339,10 @@ pub(crate) fn held(
 				output,
 			),
 		},
+		nibkeep_node::Held::KeptInStep(pass) => match live_pass_text(pass) {
+			Some(text) => progress(&text, json, output),
+			None => Ok(()),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7347,6 +7351,29 @@ pub(crate) fn held(
 			backup_update_text(&update.backup, &update.folder, updated, json, output)
 		}
 	}
+}
+
+/// What a pass of a live folder did, if it did something to a file.
+fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
+	let folder = pass.directory.display();
+	let kept = match &pass.passed {
+		Ok(kept) => kept,
+		Err(error) => return Some(format!("{folder} is not kept in step: {error}.")),
+	};
+	let updated = &kept.updated;
+	let written = [&updated.written, &updated.deleted, &updated.merged];
+	let written = written.into_iter().map(Vec::len).sum::<usize>() + updated.moved.len();
+	let mut parts = Vec::new();
+	for (number, what) in [
+		(kept.recorded.len(), "recorded"),
+		(written, "written"),
+		(kept.settled.len(), "changed apart, kept as two files"),
+	] {
+		if number > 0 {
+			parts.push(format!("{} {what}", count(number, "change", "changes")));
+		}
+	}
+	(!parts.is_empty()).then(|| format!("{folder}: {}.", parts.join(", ")))
 }
 
 /// Prints what a run of the work on packs did, if it made one or failed at something.

@@ -2436,3 +2436,56 @@ fn a_version_s_history_says_when_its_file_was_last_modified() {
 	let version = &history["fields"][0]["values"][1];
 	assert!(version["modified"].is_null(), "{version}");
 }
+
+#[test]
+fn a_folder_is_live_from_init_or_as_mode_sets_it() {
+	let mut test = library("place live");
+	let here = test.here.clone();
+	write(&here, "notes.md", "# Notes\n");
+	let started = test.nib(&["init", "--yes", "--live"]).expect("starts");
+	assert!(
+		started.contains("\nLive, but no program syncs this library now"),
+		"{started}"
+	);
+	let status = |test: &mut Test| {
+		let printed = test.nib(&["--json", "status"]).expect("prints");
+		let status: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+		status["mode"].as_str().expect("a mode").to_owned()
+	};
+	assert_eq!(status(&mut test), "live");
+	assert_eq!(
+		test.nib(&["status"]).expect("prints"),
+		"Nothing changed in the copy here\nLive, but no program syncs this library now, so nothing is recorded or written: nib sync --at-login on has one do it from every login\n"
+	);
+	let set = test.nib(&["mode", "commits"]).expect("sets");
+	assert!(set.starts_with("By commits: nib commit records"), "{set}");
+	assert_eq!(test.nib(&["mode"]).expect("prints"), set);
+	assert_eq!(status(&mut test), "commits");
+	let set = test.nib(&["--json", "mode", "live"]).expect("sets");
+	let set: serde_json::Value = serde_json::from_str(&set).expect("JSON");
+	assert_eq!(set["mode"], "live");
+	assert_eq!(set["synced_by"], serde_json::Value::Null);
+
+	// A commit there takes what is saved and not recorded yet, and names the state.
+	write(&here, "notes.md", "# Notes\n\nOne.\n");
+	let committed = test
+		.nib(&["commit", "--message", "The first notes"])
+		.expect("commits");
+	assert!(committed.contains("notes.md"), "{committed}");
+	assert_eq!(status(&mut test), "live");
+
+	// A picture of the past is no place, so it is not live.
+	let past = [
+		"nib",
+		"clone",
+		"notes",
+		"past",
+		"--live",
+		"--as-of",
+		"2026-01-01",
+	];
+	assert!(Cli::try_parse_from(past).is_err());
+	// Outside a place, there is no mode.
+	test.here = here.parent().expect("a folder").to_path_buf();
+	assert!(test.nib(&["mode"]).is_err());
+}
