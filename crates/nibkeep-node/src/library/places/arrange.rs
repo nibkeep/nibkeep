@@ -18,6 +18,7 @@ use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{
 	Blocked, Listings, Located, holds_git, located, located_in, place_for_new, respelled,
 };
+use super::own::{is_link_to, link_to};
 use super::paths::fits_this_system;
 use super::state::{FolderState, joined, split};
 use super::walk::Number;
@@ -64,6 +65,9 @@ pub(super) struct Arranged {
 	pub(super) moved: Vec<(String, String)>,
 	/// The folders made, by path on the disk.
 	pub(super) made: Vec<String>,
+	/// The links made to folders with places of their own, by path on the disk, each with where
+	/// it leads.
+	pub(super) linked: Vec<(String, PathBuf)>,
 	/// The folders that stay as they are, or are not made, with why.
 	pub(super) skipped: Vec<(String, String)>,
 	/// The held folders that the space shows no more, or shows as one with another, by held
@@ -133,6 +137,7 @@ impl Arranged {
 					.copied()
 					.flatten()
 					.or_else(|| number(&seat.disk)),
+				leads_to: state.linked.get(path).cloned(),
 			};
 			folders.insert(seat.held.clone(), folder);
 		}
@@ -153,6 +158,7 @@ impl Arranged {
 						.copied()
 						.collect(),
 					number: folder.number,
+					leads_to: None,
 				};
 				folders.insert(now, folder);
 			}
@@ -316,7 +322,7 @@ impl Arranging<'_> {
 		};
 		let goes = joined(&above, name);
 		let Some(held) = self.holder.get(path).cloned() else {
-			return self.decide_new(goes);
+			return self.decide_new(path, goes);
 		};
 		// One that the person deleted: only the path it is held by may change.
 		let Some(at) = self.arranged.at.get(&held).cloned() else {
@@ -330,6 +336,10 @@ impl Arranging<'_> {
 				Ok(()) => return Decided::At(Some(goes)),
 				Err(why) => self.arranged.skipped.push((format!("{at}/"), why)),
 			},
+			There::Folder if self.holding.state.linked.contains_key(path) => {
+				let why = "a folder is in its place".to_owned();
+				self.arranged.skipped.push((format!("{at}/"), why));
+			}
 			There::Folder => {
 				// Its files go there one by one.
 				self.let_go(path);
@@ -342,12 +352,26 @@ impl Arranging<'_> {
 		Decided::At(Some(at))
 	}
 
-	/// Decides where a folder that the place does not hold is, which goes to `goes`.
-	fn decide_new(&mut self, goes: String) -> Decided {
+	/// Decides where the folder of the space at `path`, which the place does not hold, is: it
+	/// goes to `goes`, as a link if it has a place of its own.
+	fn decide_new(&mut self, path: &str, goes: String) -> Decided {
+		let place = self.holding.place;
+		let own = self.holding.state.linked.get(path);
 		let why = match self.there(&goes, None) {
+			There::Taken(_) if own.is_some_and(|own| is_link_to(place, &goes, own)) => {
+				return Decided::At(Some(goes));
+			}
+			There::Folder if own.is_some() => "a folder is in its place".to_owned(),
 			There::Folder => return Decided::At(Some(goes)),
 			There::Leaving => return Decided::Waits,
 			There::Taken(why) => why,
+			There::Nothing if let Some(own) = own => match link_to(place, &goes, own) {
+				Ok(()) => {
+					self.arranged.linked.push((goes.clone(), own.clone()));
+					return Decided::At(Some(goes));
+				}
+				Err(why) => why,
+			},
 			There::Nothing => match make_folder(self.holding.place, &goes) {
 				Ok(()) => {
 					self.arranged.made.push(goes.clone());

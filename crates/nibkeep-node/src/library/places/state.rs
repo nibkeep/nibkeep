@@ -7,6 +7,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_files::{AtPath, Changes, Contents, Folders, Kind, NoPath};
@@ -19,6 +20,7 @@ use nibkeep_time::Timestamp;
 
 use super::compare::PendingFolder;
 use super::index::{Entry, Version};
+use super::own::OwnPlaces;
 use super::{Change, branches, compare, is_safe_path, layout, repositories, write};
 use crate::NodeError;
 use crate::library::{Library, Space};
@@ -41,6 +43,14 @@ pub(super) struct FolderState {
 	pub(super) folders: BTreeMap<String, Vec<EntityId>>,
 	/// The path of each folder.
 	pub(super) folder_at: BTreeMap<EntityId, String>,
+	/// The folders that have places of their own on this device, by path, each with where that
+	/// is: a link stands for each in this place, and nothing here tells what is in them.
+	pub(super) linked: BTreeMap<String, PathBuf>,
+	/// Those of which this place holds a copy still, from before: what is in them is here too,
+	/// until a link takes their place.
+	pub(super) leaving: BTreeMap<String, PathBuf>,
+	/// What told so.
+	pub(super) own_places: OwnPlaces,
 	/// Whether the folder itself is deleted, with all it holds.
 	pub(super) gone: bool,
 	/// The paths whose values clash with each other.
@@ -111,6 +121,42 @@ pub(super) struct Branched {
 }
 
 impl FolderState {
+	/// Whether the folder at a path has a place of its own on this device, or holds one that has.
+	pub(super) fn holds_own_place(&self, path: &str) -> bool {
+		(self.linked.keys().chain(self.leaving.keys()))
+			.any(|own| layout::is_at_or_within(own, path))
+	}
+
+	/// Whether what is at a path goes, as its folder has a place of its own.
+	pub(super) fn is_leaving(&self, path: &str) -> bool {
+		(self.leaving.keys()).any(|own| layout::is_at_or_within(path, own))
+	}
+
+	/// The state, as of an earlier moment, without what is in the folders that have places of
+	/// their own `now`: nothing in this place brings that back.
+	pub(super) fn without_own(mut self, now: &Self) -> Self {
+		let out: Vec<String> = (now.folder_at.iter())
+			.filter(|(_, path)| now.linked.contains_key(*path))
+			.filter_map(|(folder, _)| self.folder_at.get(folder).cloned())
+			.collect();
+		if out.is_empty() {
+			return self;
+		}
+		let stays = |path: &String| !out.iter().any(|own| layout::is_within(path, own));
+		self.by_path.retain(|path, _| stays(path));
+		self.by_entity.retain(|_, path| stays(path));
+		self.folders.retain(|path, _| stays(path));
+		self.folder_at.retain(|_, path| stays(path));
+		self.deleted.retain(|path, _| stays(path));
+		self.rivals.retain(|path, _| stays(path));
+		self.hidden.retain(|path, _| stays(path));
+		self.sealed.retain(|path, _| stays(path));
+		self.repositories.retain(|_, at| stays(&at.path));
+		let shown = &self.by_entity;
+		self.own.retain(|file, _| shown.contains_key(file));
+		self
+	}
+
 	/// What a folder that a commit is about to make holds: nothing.
 	pub(super) fn of_new_folder(folder: EntityId) -> Self {
 		Self {
@@ -352,6 +398,8 @@ pub(super) struct Reading<'a> {
 	pub(super) changes: LogChanges<'a>,
 	/// The merges that this replica's copy holds, by file, which are not made again.
 	pub(super) known: BTreeMap<EntityId, &'a Entry>,
+	/// The folders with places of their own, for what a place holds.
+	pub(super) own_places: OwnPlaces,
 }
 
 impl Library {
@@ -364,6 +412,7 @@ impl Library {
 			open,
 			changes: open.stored.changes(),
 			known: BTreeMap::new(),
+			own_places: OwnPlaces::default(),
 		})
 	}
 }
@@ -447,8 +496,10 @@ where
 	leave_out_moved(state, reading, &mut contents)?;
 	let mut read = FolderState {
 		gone: contents.deleted,
+		own_places: reading.own_places.clone(),
 		..FolderState::default()
 	};
+	leave_out_linked(&mut contents, &mut read);
 	for &folder in &contents.folders {
 		read.folder_at.insert(folder, String::new());
 	}
@@ -548,6 +599,31 @@ where
 	}
 	(contents.paths).retain(|_, at| !(at.folders.is_empty() && at.files.is_empty()));
 	Ok(())
+}
+
+/// Takes out of a folder's contents what is in the folders that have places of their own, but
+/// those that the place holds copies of still, and notes both in `read`.
+fn leave_out_linked(contents: &mut Contents, read: &mut FolderState) {
+	for (path, at) in &contents.paths {
+		// Each path comes after that of the folder it is in.
+		if (read.linked.keys()).any(|folder| layout::is_within(path, folder)) {
+			continue;
+		}
+		if let Some((own, is_link)) = read.own_places.at(path, &at.folders) {
+			let own = own.to_path_buf();
+			if is_link {
+				read.linked.insert(path.clone(), own);
+			} else {
+				read.leaving.insert(path.clone(), own);
+			}
+		}
+	}
+	if !read.linked.is_empty() {
+		let is_out =
+			|path: &String| (read.linked.keys()).any(|folder| layout::is_within(path, folder));
+		contents.paths.retain(|path, _| !is_out(path));
+		contents.taken.retain(|path, _| !is_out(path));
+	}
 }
 
 /// Why something at a path that nothing may be written at is not shown.

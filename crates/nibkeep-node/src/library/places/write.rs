@@ -24,6 +24,7 @@ use super::index::{
 };
 use super::layout::{Layout, is_at_or_within, is_within, on_disk, renamed};
 use super::locate::{Blocked, Located, goes_through_folders, located, place_for_new};
+use super::own::{is_link_to, link_to};
 use super::paths::{fits_this_system, is_reserved};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
@@ -72,6 +73,9 @@ pub struct Written {
 	/// What the folder holds that the space does not, left out what `.nibignore` files name:
 	/// it stays, and the next commit takes it in.
 	pub others: Vec<String>,
+	/// The folders with places of their own on this device, by path, each with its own place,
+	/// to which there is a link in its stead.
+	pub linked: Vec<(String, PathBuf)>,
 }
 
 /// What removing files from a folder's copy did, as Git's rm does: the copies deleted, for the
@@ -167,6 +171,8 @@ impl Library {
 	/// moment, into an empty or new folder, which is a picture of the past and no copy, never
 	/// over one.
 	///
+	/// A folder in it that has a place of its own on this device is written as a link to that.
+	///
 	/// A copy goes into a folder that holds files too, and never over one of them: a file at
 	/// a path of the folder that holds the space's version counts as written; one that holds an
 	/// older version of its file, whose content the store holds, as behind, which an update
@@ -201,7 +207,6 @@ impl Library {
 			if let Some(root) = self.roots_here(space)?.remove(&folder) {
 				return Err(NodeError::PlaceHereAlready(root));
 			}
-			self.check_apart_here(space, folder)?;
 			Some(locked)
 		} else {
 			None
@@ -218,7 +223,11 @@ impl Library {
 			self.check_no_other_library(into)?;
 		}
 		let root = self.checked_new_root(into)?;
-		let state = self.folder_state_at(space, folder, at)?;
+		let state = if locked.is_some() {
+			self.place_state(space, (folder, &root), None)?
+		} else {
+			self.folder_state_at(space, folder, at)?
+		};
 		// Of an empty folder too, as a checkout whose copy was deleted is still recorded.
 		self.check_no_checkout_at(&root, &state)?;
 		let apart = self.apart();
@@ -233,6 +242,7 @@ impl Library {
 			let (kept, operations) = self.new_place(space, folder, &root, rng)?;
 			self.commit(space, operations, wall_millis, rng)?;
 			let index = self.index()?;
+			index.forget_place(folder)?;
 			index.take(
 				folder,
 				&Taking {
@@ -552,8 +562,12 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
-		let now = self.folder_state(space, folder)?;
-		let then = self.folder_state_at(space, folder, at)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
+		let then = if at == FolderPoint::Now {
+			self.place_state(space, (folder, &root), Some(&index))?
+		} else {
+			self.folder_state_at(space, folder, at)?.without_own(&now)
+		};
 		let mut layout = self.layout_here(space, (folder, &root), &now, &index)?;
 		let apart = self.apart();
 		let place = Place {
@@ -699,9 +713,16 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
-		let now = self.folder_state(space, folder)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
 		let layout = self.layout_here(space, (folder, &root), &now, &index)?;
 		let in_space = layout.of_space(&now);
+		for (path, own) in &now.linked {
+			let at = on_disk(&in_space, path);
+			if paths.iter().any(|asked| is_at_or_within(&at, asked)) {
+				let own = own.clone();
+				return Err(NodeError::OwnPlace { path: at, own });
+			}
+		}
 		let apart = self.apart();
 		let under =
 			|path: &str, candidate: &str| path.is_empty() || is_at_or_within(candidate, path);
@@ -809,7 +830,8 @@ impl Library {
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
 		let (after, before) = self.states_of_commit(space, folder, revision)?;
-		let now = self.folder_state(space, folder)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
+		let (after, before) = (after.without_own(&now), before.without_own(&now));
 		let apart = self.apart();
 		let place = Place {
 			root: &root,
@@ -1213,6 +1235,15 @@ fn make_missing(
 
 /// Makes a folder at `path` of the place, where nothing is, with those above it.
 pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
+	make_at(place, path, |target| fs::create_dir(target))
+}
+
+/// Makes what `make` does at `path` of the place, where nothing is, with the folders above it.
+pub(super) fn make_at(
+	place: Place<'_>,
+	path: &str,
+	make: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
 	if !path.split('/').all(fits_this_system) {
 		return Err("this system cannot write its name".to_owned());
 	}
@@ -1223,7 +1254,7 @@ pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
 	if let Some(above) = target.parent() {
 		make_folders(above).map_err(|error| error.to_string())?;
 	}
-	fs::create_dir(&target).map_err(|error| not_placed(&error))?;
+	make(&target).map_err(|error| not_placed(&error))?;
 	if !goes_through_folders(place.root, &target) {
 		return Err("its way goes through a link".to_owned());
 	}
@@ -1253,6 +1284,26 @@ fn make_folders_of(
 		if !path.is_empty() && !folders.contains_key(above) {
 			continue;
 		}
+		if let Some(own) = state.linked.get(path) {
+			let made = if is_link_to(place, path, own) {
+				Ok(())
+			} else {
+				link_to(place, path, own)
+			};
+			match made {
+				Ok(()) => {
+					written.linked.push((path.clone(), own.clone()));
+					let folder = HeldFolder {
+						entities: entities.clone(),
+						number: Number::of(&place.root.join(path)),
+						leads_to: Some(own.clone()),
+					};
+					folders.insert(path.clone(), folder);
+				}
+				Err(why) => written.skipped.push((format!("{path}/"), why)),
+			}
+			continue;
+		}
 		let there = match located(place.root, path, place.apart) {
 			_ if path.is_empty() => Ok(place.root.to_path_buf()),
 			Located::Here(there) if there.is_dir() => Ok(there),
@@ -1272,8 +1323,12 @@ fn make_folders_of(
 				if empty && !path.is_empty() {
 					written.written.push(within);
 				}
-				let (entities, number) = (entities.clone(), Number::of(&there));
-				folders.insert(path.clone(), HeldFolder { entities, number });
+				let folder = HeldFolder {
+					entities: entities.clone(),
+					number: Number::of(&there),
+					leads_to: None,
+				};
+				folders.insert(path.clone(), folder);
 			}
 			Err(why) => written.skipped.push((format!("{path}/"), why)),
 		}

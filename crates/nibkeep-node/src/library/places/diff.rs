@@ -278,7 +278,7 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, &root), Some(&index))?;
 		let compared = self.compare(space, (folder, &root), &state, &index, (&purged, false))?;
 		let mut diffs = Vec::new();
 		for pending in &compared.pending {

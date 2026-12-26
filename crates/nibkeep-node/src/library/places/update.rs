@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -29,6 +29,7 @@ use super::history::READ_LIMIT;
 use super::index::{Arrivals, Clashes, Entry, Index, Taken, Taking, Unsettled, Version};
 use super::layout::is_within;
 use super::locate::{Located, located};
+use super::own;
 use super::pace::{Pacing, Turn};
 use super::secrecy::{is_nibsecret, lines};
 use super::state::{FolderState, Heads, joined, split};
@@ -53,6 +54,9 @@ pub struct Updated {
 	/// The copies deleted, of files deleted elsewhere; and folders deleted elsewhere in which
 	/// nothing else is listed, each with a `/` after its path.
 	pub deleted: Vec<String>,
+	/// The folders with places of their own on this device to which there is a link now, by
+	/// path, each with its own place; also where a copy of the folder was before.
+	pub linked: Vec<(String, PathBuf)>,
 	/// The copies where changes made apart merged cleanly, for the person to look over:
 	/// branches of other devices, with nothing to commit, or edits not committed with what
 	/// arrived, which stay to commit.
@@ -121,6 +125,10 @@ struct Here<'a> {
 	resting: &'a BTreeSet<String>,
 	read_at: i64,
 }
+
+/// How often an update reads a place, whose copies of folders with places of their own turn
+/// into links, before it goes on with it as it is.
+const MOST_READS: usize = 4;
 
 impl Updated {
 	/// Puts the paths in order, each once.
@@ -393,17 +401,9 @@ impl Library {
 		(agreed, cut): (bool, Option<usize>),
 	) -> Result<Updated, NodeError> {
 		let index = self.index()?;
-		let purged = self.learn_purges(space, &index)?;
-		let state = self.state_in_line_from(space, (folder, &root), &index, (&purged, pacing))?;
-		let looking = (&purged, false, pacing);
-		let compared = self.compare_due(space, (folder, &root), &state, &index, looking)?;
+		let (state, compared, turned) =
+			self.look_and_turn(space, (folder, &root), &index, pacing)?;
 		let moved_here = moves_here(&compared);
-		// A copy with none of its files is more likely a drive that is not there than one
-		// to write the whole folder into.
-		if compared.present == 0 && moved_here.is_empty() && !index.entries(folder)?.is_empty() {
-			return Err(NodeError::PlaceEmptied(root));
-		}
-		self.take_compared(space, folder, &index, (&state, &compared))?;
 		let entries = self.entries_with_heads(space, folder, &index)?;
 		let conflicts = index.conflicts(folder)?;
 		let repositories = index.repositories(folder)?;
@@ -429,7 +429,7 @@ impl Library {
 			// What this copy lacks of the secret files, with the copies it holds standing in.
 			sealed: state.sealed.keys().cloned().collect(),
 			waiting: self.cut_short(space, folder)?,
-			..Updated::default()
+			..turned
 		};
 		let holding = Holding {
 			place: here.place,
@@ -494,6 +494,44 @@ impl Library {
 		}
 		updated.sort();
 		Ok(updated)
+	}
+
+	/// Reads what a place is to hold and compares it with what it holds, which its index then
+	/// has, and turns copies into links and back, as [`Library::turn_links`] says, which the
+	/// update returned lists.
+	fn look_and_turn(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		index: &Index,
+		pacing: Option<&Pacing<'_>>,
+	) -> Result<(FolderState, Compared, Updated), NodeError> {
+		let purged = self.learn_purges(space, index)?;
+		let at = (folder, root);
+		let mut turned = Updated::default();
+		let mut looks = 0;
+		loop {
+			let state = self.state_in_line_from(space, at, index, (&purged, pacing))?;
+			let compared = self.compare_due(space, at, &state, index, (&purged, false, pacing))?;
+			// A copy with none of its files is more likely a drive that is not there than one
+			// to write the whole folder into.
+			let holds = |path: &String| !compared.forgotten.contains(path);
+			if compared.present == 0
+				&& moves_here(&compared).is_empty()
+				&& index.entries(folder)?.keys().any(holds)
+			{
+				return Err(NodeError::PlaceEmptied(root.to_path_buf()));
+			}
+			self.take_compared(space, folder, index, (&state, &compared))?;
+			let held = (&state, &compared.layout);
+			looks += 1;
+			if !self.turn_links(space, (folder, root, index), held, &mut turned)?
+				|| looks == MOST_READS
+			{
+				return Ok((state, compared, turned));
+			}
+			(turned.kept, turned.skipped) = Default::default();
+		}
 	}
 
 	/// The copies that a place holds, as its index has them, each with the statements it builds
@@ -1472,8 +1510,17 @@ fn arrange_folders(
 	let arranged = arrange(holding, stay);
 	let folder = |(from, to): &(String, String)| (format!("{from}/"), format!("{to}/"));
 	updated.moved.extend(arranged.moved.iter().map(folder));
+	updated.linked.extend(arranged.linked.iter().cloned());
 	updated.skipped.extend(arranged.skipped.iter().cloned());
 	arranged
+}
+
+/// Removes a folder, if it is empty, or a link to one, never what is behind that.
+fn remove_folder(on_disk: &Path) -> io::Result<()> {
+	fs::remove_dir(on_disk).or_else(|error| match own::leads_to(on_disk) {
+		Some(_) => fs::remove_file(on_disk),
+		None => Err(error),
+	})
 }
 
 /// Removes the folders of a place that the space shows no more, once they are empty, the
@@ -1487,7 +1534,7 @@ fn clear_folders(place: Place<'_>, arranged: &Arranged, updated: &mut Updated) {
 	let mut cleared = Vec::new();
 	for at in left {
 		if let Located::Here(on_disk) = located(place.root, at, place.apart)
-			&& fs::remove_dir(&on_disk).is_ok()
+			&& remove_folder(&on_disk).is_ok()
 		{
 			sync_folder_of(&on_disk);
 			cleared.push(at.clone());

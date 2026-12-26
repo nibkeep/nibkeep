@@ -6978,7 +6978,7 @@ fn file_add_command<E: Environment>(
 			}
 			Err(error @ (NodeError::CheckedOut(_) | NodeError::InFolder(_))) => {
 				let reason = if matches!(error, NodeError::InFolder(_)) {
-					"in a folder kept by commits; nib commit records it"
+					"in a place on this device, which records it"
 				} else {
 					"a checkout; nib file checkin records its edits"
 				};

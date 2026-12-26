@@ -7362,7 +7362,9 @@ fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
 	};
 	let updated = &kept.updated;
 	let written = [&updated.written, &updated.deleted, &updated.merged];
-	let written = written.into_iter().map(Vec::len).sum::<usize>() + updated.moved.len();
+	let written = written.into_iter().map(Vec::len).sum::<usize>()
+		+ updated.moved.len()
+		+ updated.linked.len();
 	let mut parts = Vec::new();
 	for (number, what) in [
 		(kept.recorded.len(), "recorded"),

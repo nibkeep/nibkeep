@@ -49,6 +49,7 @@ mod place_git;
 mod place_history;
 mod place_homes;
 mod place_in_step;
+mod place_links;
 mod place_live;
 mod place_secrets;
 mod places;

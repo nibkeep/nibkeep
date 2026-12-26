@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_log::ChangeId;
 
+use super::own::OwnPlaces;
 use super::state::FolderState;
 use super::walk::Found;
 
@@ -66,6 +67,8 @@ pub(super) struct Basis {
 	pub(super) heads: BTreeMap<SpaceId, BTreeSet<ChangeId>>,
 	/// Whether the space's secrets were unlocked.
 	pub(super) unlocked: bool,
+	/// Which folders have places of their own on this device.
+	pub(super) own_places: OwnPlaces,
 }
 
 impl Paces {

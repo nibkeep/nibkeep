@@ -1431,6 +1431,7 @@ fn clone_command<E: Environment>(
 				"older": written.older,
 				"differing": written.differing,
 				"others": written.others,
+				"linked": linked_json(&written.linked),
 				"repositories": clones_json(&clones),
 				"pointer": pointer,
 				"pointer_taken_away": taken_away,
@@ -1449,6 +1450,7 @@ fn clone_command<E: Environment>(
 		count(written.written.len(), "file", "files"),
 		into.display()
 	)?;
+	linked_text(&written.linked, output)?;
 	for (path, why) in &written.skipped {
 		writeln!(output, "skipped   {path}: {why}")?;
 	}
@@ -1457,6 +1459,27 @@ fn clone_command<E: Environment>(
 	clones_text(&clones, output)?;
 	pointer_text(&settled, output)?;
 	secrets_not_given_text(library, &written.sealed, output)
+}
+
+/// The folders that a copy has links to, as they have places of their own on this device.
+fn linked_json(linked: &[(String, PathBuf)]) -> Vec<serde_json::Value> {
+	linked
+		.iter()
+		.map(|(path, own)| json!({ "path": path, "own_place": own.display().to_string() }))
+		.collect()
+}
+
+/// Lists the folders that a copy has links to, as they have places of their own on this device.
+fn linked_text(linked: &[(String, PathBuf)], output: &mut dyn Write) -> Result<(), CliError> {
+	for (path, own) in linked {
+		writeln!(
+			output,
+			"link      {}, to the folder's own place at {}",
+			shown(path),
+			own.display()
+		)?;
+	}
+	Ok(())
 }
 
 /// What was there before a folder was written, and what came of it.
@@ -1519,6 +1542,7 @@ fn folder_named_after(
 fn merge_updates(first: &mut Updated, then: Updated) {
 	first.written.extend(then.written);
 	first.moved.extend(then.moved);
+	first.linked.extend(then.linked);
 	first.deleted.extend(then.deleted);
 	first.merged.extend(then.merged);
 	first.conflicts.extend(then.conflicts);
@@ -2062,6 +2086,7 @@ fn status_output(
 				"read": status.read,
 				"repositories": changes_json(&repositories.changes),
 				"repositories_here": status.repositories,
+				"linked": linked_json(&status.linked),
 				"only_here": repositories
 					.work
 					.iter()
@@ -2108,6 +2133,7 @@ fn status_output(
 		)?;
 	}
 	conflicts_text(&status.conflicts, output)?;
+	linked_text(&status.linked, output)?;
 	for (path, why) in &status.skipped {
 		writeln!(output, "skipped   {}: {}", shown(path), shown(why))?;
 	}
@@ -2677,6 +2703,7 @@ fn updated_output(
 			&json!({
 				"written": updated.written,
 				"moved": moved,
+				"linked": linked_json(&updated.linked),
 				"deleted": updated.deleted,
 				"merged": updated.merged,
 				"conflicts": updated.conflicts,
@@ -2691,19 +2718,7 @@ fn updated_output(
 			output,
 		);
 	}
-	let nothing = updated.written.is_empty()
-		&& updated.unsettled.is_empty()
-		&& updated.moved.is_empty()
-		&& updated.deleted.is_empty()
-		&& updated.merged.is_empty()
-		&& updated.conflicts.is_empty()
-		&& updated.kept.is_empty()
-		&& updated.skipped.is_empty()
-		&& updated.waiting.is_empty()
-		&& updated.held.is_empty()
-		&& updated.sealed.is_empty()
-		&& clones.is_empty();
-	if nothing {
+	if *updated == Updated::default() && clones.is_empty() {
 		writeln!(output, "The copy here is as the space has the folder")?;
 		return Ok(());
 	}
@@ -2716,7 +2731,7 @@ fn updated_output(
 	for path in &updated.written {
 		writeln!(output, "written   {}", shown(path))?;
 	}
-
+	linked_text(&updated.linked, output)?;
 	for path in &updated.merged {
 		writeln!(output, "merged    {}", shown(path))?;
 	}

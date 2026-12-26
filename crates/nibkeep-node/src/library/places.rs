@@ -20,6 +20,7 @@ mod index;
 mod layout;
 mod live;
 mod locate;
+mod own;
 mod pace;
 mod paths;
 mod repositories;
@@ -56,6 +57,7 @@ use self::index::{
 use self::locate::{
 	Blocked, Listings, Located, goes_through_folders, located, located_in, place_for_new, respelled,
 };
+use self::own::OwnPlaces;
 use self::pace::{Basis, Pacing};
 pub use self::repositories::{CloneFolder, GitRepository, RecordedRepository, ToClone};
 use self::state::{FolderState, clash_of, joined, read_state, split};
@@ -225,6 +227,10 @@ pub struct PlaceStatus {
 	/// The folders of the copy that hold Git repositories, by their paths in it: what `nib`
 	/// asks Git about, for a commit to record.
 	pub repositories: Vec<String>,
+	/// The folders in this one that have places of their own on this device, by path, each with
+	/// its own place, to which this one has a link in its stead, or gets one by a pull. What
+	/// changes in them is theirs.
+	pub linked: Vec<(String, PathBuf)>,
 	/// The paths among the changes that are secret files, or would go in as new ones, which
 	/// a commit seals for the space's secrets ([technical design: secrets in folders]).
 	///
@@ -576,7 +582,7 @@ impl Library {
 		at: &Path,
 	) -> Result<StartPreview, NodeError> {
 		let root = self.checked_new_root(at)?;
-		self.home_for_new(space, home)?;
+		self.check_folder(space, home.unwrap_or(top(space)))?;
 		let walked = walk::walk(&root, &BTreeSet::new(), &self.apart());
 		Ok(StartPreview {
 			files: walked.found.len(),
@@ -613,8 +619,7 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// As [`Library::start_place`]; [`NodeError::NotAFolder`] if `home` is none, and
-	/// [`NodeError::OnceHere`] if this device keeps `home`, or a folder it is in, already.
+	/// As [`Library::start_place`], and [`NodeError::NotAFolder`] if `home` is none.
 	pub fn start_place_with(
 		&mut self,
 		(space, home): (SpaceId, Option<EntityId>),
@@ -626,7 +631,7 @@ impl Library {
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
 		let root = self.checked_new_root(at)?;
-		let home = self.home_for_new(space, home)?;
+		let home = self.check_folder(space, home.unwrap_or(top(space)))?;
 		self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
 		let name = root
 			.file_name()
@@ -1048,6 +1053,12 @@ impl Library {
 			cut_short: self.cut_short(space, folder)?,
 			read: compared.read,
 			repositories: compared.repositories,
+			linked: {
+				let folders = compared.layout.of_space(&state);
+				(state.linked.iter())
+					.map(|(path, own)| (layout::on_disk(&folders, path), own.clone()))
+					.collect()
+			},
 			clean,
 			ignored,
 		})
@@ -1114,14 +1125,18 @@ impl Library {
 		folder: EntityId,
 	) -> Result<FolderSecrets, NodeError> {
 		let folder = self.check_folder(space, folder)?;
-		let state = self.folder_state(space, folder)?;
-		let rules = match self.root_here(space, folder) {
+		let (state, rules) = match self.root_here(space, folder) {
 			Ok(root) => {
 				let index = self.index()?;
 				let left_out = self.left_out(space, folder, &root, &index)?;
-				secrecy::Rules::of_copy(&walk::walk(&root, &left_out, &self.apart()).found)
+				let walked = walk::walk(&root, &left_out, &self.apart());
+				let state = self.place_state(space, (folder, &root), Some(&index))?;
+				(state, secrecy::Rules::of_copy(&walked.found))
 			}
-			Err(_) => secrecy::Rules::built_in(),
+			Err(_) => (
+				self.folder_state(space, folder)?,
+				secrecy::Rules::built_in(),
+			),
 		};
 		let mut listed = FolderSecrets {
 			sealed: state.sealed.keys().cloned().collect(),
@@ -1522,63 +1537,6 @@ impl Library {
 		Ok(root)
 	}
 
-	/// The folder of a space that a new place is made in, `home` or the top, checked.
-	fn home_for_new(&self, space: SpaceId, home: Option<EntityId>) -> Result<EntityId, NodeError> {
-		let home = self.check_folder(space, home.unwrap_or(top(space)))?;
-		self.check_once_here(space, home)?;
-		Ok(home)
-	}
-
-	/// Refuses a folder of a space that is on this device with one it is in, or is itself.
-	fn check_once_here(&self, space: SpaceId, folder: EntityId) -> Result<(), NodeError> {
-		let on_the_way = self.with_its_homes(space, [folder])?.remove(&folder);
-		let here = self.roots_here(space)?;
-		match (on_the_way.iter().flatten()).find_map(|folder| here.get(folder)) {
-			Some(root) => Err(NodeError::OnceHere(root.clone())),
-			None => Ok(()),
-		}
-	}
-
-	/// Refuses a folder of a space to write here that is on this device with one it is in, or
-	/// that one kept here is in.
-	pub(super) fn check_apart_here(
-		&self,
-		space: SpaceId,
-		folder: EntityId,
-	) -> Result<(), NodeError> {
-		self.check_once_here(space, folder)?;
-		let here = self.roots_here(space)?;
-		let ways = self.with_its_homes(space, here.keys().copied())?;
-		match here.iter().find(|(kept, _)| ways[kept].contains(&folder)) {
-			Some((_, root)) => Err(NodeError::OnceHere(root.clone())),
-			None => Ok(()),
-		}
-	}
-
-	/// Each folder of a space with the folders it is in, itself first and the top last.
-	fn with_its_homes(
-		&self,
-		space: SpaceId,
-		folders: impl IntoIterator<Item = EntityId>,
-	) -> Result<BTreeMap<EntityId, Vec<EntityId>>, NodeError> {
-		let reading = self.reading_folders(space)?;
-		self.space(space)?.stored.reading(|stored| {
-			let state = read_once(stored.log().state());
-			let read = Folders::read(&state, space, &reading.changes)?;
-			let mut ways = BTreeMap::new();
-			for folder in folders {
-				let mut way = vec![folder];
-				let mut at = folder;
-				while at != read.top() {
-					at = read.home(at)?;
-					way.push(at);
-				}
-				ways.insert(folder, way);
-			}
-			Ok(ways)
-		})
-	}
-
 	/// The record of a new place of the folder `folder`, at `root` on this device, by commits,
 	/// as the index keeps it, and the operations that make it.
 	fn new_place(
@@ -1949,11 +1907,27 @@ impl Library {
 			Some(index) => index.entries(folder)?,
 			None => BTreeMap::new(),
 		};
-		self.folder_state_with(space, folder, (&entries, false))
+		self.folder_state_with(space, folder, (&entries, false), OwnPlaces::default())
 	}
 
-	/// The files and links of a folder, as [`Library::folder_state`] reads them, but for the texts
-	/// of the merges that this replica's copy holds, as its index says, which are not made
+	/// What the place of a folder at `root` is to hold, as [`Library::folder_state`] reads the
+	/// folder, but for what is in the folders with places of their own, to which it has links.
+	fn place_state(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		index: Option<&Index>,
+	) -> Result<FolderState, NodeError> {
+		let entries = match index {
+			Some(index) => index.entries(folder)?,
+			None => BTreeMap::new(),
+		};
+		let own_places = self.own_places(space, (folder, Some(root)), index)?;
+		self.folder_state_with(space, folder, (&entries, false), own_places)
+	}
+
+	/// What the place of a folder is to hold, as [`Library::place_state`] reads it, but for the
+	/// texts of the merges that this replica's copy holds, as its index says, which are not made
 	/// again: what a status and a commit need.
 	fn folder_state_known(
 		&self,
@@ -1961,7 +1935,8 @@ impl Library {
 		folder: EntityId,
 		index: &Index,
 	) -> Result<FolderState, NodeError> {
-		self.folder_state_with(space, folder, (&index.entries(folder)?, true))
+		let own_places = self.own_places(space, (folder, None), Some(index))?;
+		self.folder_state_with(space, folder, (&index.entries(folder)?, true), own_places)
 	}
 
 	fn folder_state_with(
@@ -1969,11 +1944,13 @@ impl Library {
 		space: SpaceId,
 		folder: EntityId,
 		(entries, known): (&BTreeMap<String, Entry>, bool),
+		own_places: OwnPlaces,
 	) -> Result<FolderState, NodeError> {
 		let open = self.space(space)?;
 		let mut read = open.stored.reading(|stored| {
 			let state = stored.log().state();
 			let mut reading = self.reading_folders(space)?;
+			reading.own_places = own_places;
 			if known {
 				reading = reading.knowing(entries);
 			}
@@ -2042,7 +2019,7 @@ impl Library {
 		pacing: Option<&Pacing<'_>>,
 	) -> Result<FolderState, NodeError> {
 		if let Some(pacing) = pacing
-			&& let Some(state) = pacing.recall(&self.basis(space, folder)?)
+			&& let Some(state) = pacing.recall(&self.basis(space, folder, index)?)
 		{
 			return Ok(state);
 		}
@@ -2058,15 +2035,17 @@ impl Library {
 		state: FolderState,
 		pacing: &Pacing<'_>,
 	) -> Result<(), NodeError> {
-		let basis = self.basis(space, folder)?;
-		if basis.heads.get(&space) == Some(&state.read_up_to) {
+		let basis = self.basis(space, folder, &self.index()?)?;
+		if basis.heads.get(&space) == Some(&state.read_up_to)
+			&& basis.own_places == state.own_places
+		{
 			pacing.remember(basis, state);
 		}
 		Ok(())
 	}
 
 	/// What the state of a folder is read from, as the library has it now.
-	fn basis(&self, space: SpaceId, folder: EntityId) -> Result<Basis, NodeError> {
+	fn basis(&self, space: SpaceId, folder: EntityId, index: &Index) -> Result<Basis, NodeError> {
 		let heads = (self.spaces.keys())
 			.map(|&held| Ok((held, self.heads_of(held)?)))
 			.collect::<Result<_, NodeError>>()?;
@@ -2074,6 +2053,7 @@ impl Library {
 			folder,
 			heads,
 			unlocked: self.secrets_unlocked(space),
+			own_places: self.own_places(space, (folder, None), Some(index))?,
 		})
 	}
 
@@ -2108,13 +2088,17 @@ impl Library {
 		index: &Index,
 	) -> Result<layout::Layout, NodeError> {
 		let apart = self.apart();
-		let walked = walk::walk(root, &self.left_out(space, folder, root, index)?, &apart);
+		let mut walked = walk::walk(root, &self.left_out(space, folder, root, index)?, &apart);
+		let listings = Listings::apart(&apart);
+		let there = (&mut walked.found, &mut walked.folders);
+		let held = index.folders(folder)?;
+		let links = own::take_links((root, &listings), (state, &held), there);
 		compare::find_layout(
 			(folder, root),
 			state,
 			index,
-			(&walked.folders, &walked.found),
-			(&Listings::apart(&apart), &layout::Hashes::default()),
+			(&walked.folders, &walked.found, &links),
+			(&listings, &layout::Hashes::default()),
 		)
 	}
 
@@ -2439,7 +2423,7 @@ impl Library {
 		let mut deleted = Vec::new();
 		for (folder, root) in roots {
 			if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
-				let state = self.folder_state(space, folder)?;
+				let state = self.place_state(space, (folder, &root), Some(&index))?;
 				let settling = (&purged, &state);
 				deleted.extend(self.settle_place(space, (folder, &root), &index, settling)?);
 			}

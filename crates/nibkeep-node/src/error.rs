@@ -305,22 +305,24 @@ pub enum NodeError {
 	CheckedOut(PathBuf),
 	/// A file to add that is in a place on this device, whose commits record it
 	/// (technical design: places by commits).
-	#[error("{} is in a folder kept by commits, which record it", .0.display())]
+	#[error("{} is in a place on this device, which records it", .0.display())]
 	InFolder(PathBuf),
 	/// A folder that this device keeps no copy of.
 	#[error("this device keeps no copy of the folder {0}")]
 	NoPlaceHere(String),
-	/// A folder to make a place that is in one on this device, or holds one: a place is never
-	/// inside another.
-	#[error("{} is in a folder kept by commits, or holds one, and one is never inside another", .0.display())]
+	/// A folder on the disk to make a place that is in one, or holds one: on the disk, a place
+	/// is never inside another.
+	#[error("{} is in a place on this device, or holds one, and on the disk one is never inside another", .0.display())]
 	PlaceInPlace(PathBuf),
-	/// A folder to keep on this device that is in one it keeps already, here, or holds it: a
-	/// folder is on a device once.
-	#[error(
-		"this device keeps {} by commits already, which holds the folder or is in it, and a folder is on a device once",
-		.0.display()
-	)]
-	OnceHere(PathBuf),
+	/// What holds a folder that has a place of its own on this device, at this path and there,
+	/// to delete from another place: deleting it would take it from its own place too.
+	#[error("{path} has a place of its own, {}, so delete it there", .own.display())]
+	OwnPlace {
+		/// Its path in the other place.
+		path: String,
+		/// Its own place.
+		own: PathBuf,
+	},
 	/// A folder to make a place that holds a Git repository, which commits record as a
 	/// reference to its remotes rather than file by file.
 	#[error(

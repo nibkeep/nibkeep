@@ -873,6 +873,7 @@ impl Library {
 			let made = HeldFolder {
 				entities: vec![entity],
 				number: folder.on_disk.as_deref().and_then(Number::of),
+				leads_to: None,
 			};
 			recording.made.insert(folder.path.clone(), made);
 		}

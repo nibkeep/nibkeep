@@ -50,6 +50,7 @@ const TABLES: &str = "
 		path TEXT NOT NULL,
 		entities BLOB NOT NULL,
 		number BLOB,
+		leads_to TEXT,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
 	CREATE TABLE IF NOT EXISTS places (
@@ -370,6 +371,8 @@ pub(crate) struct HeldFolder {
 	pub(crate) entities: Vec<EntityId>,
 	/// The number that the file system knows it by, if it gives a lasting one.
 	pub(crate) number: Option<Number>,
+	/// Its own place on this device, if this one holds a link to that in its stead.
+	pub(crate) leads_to: Option<PathBuf>,
 }
 
 /// What a place has taken in ([specification: places]).
@@ -490,7 +493,7 @@ impl Index {
 	) -> Result<BTreeMap<String, HeldFolder>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT path, entities, number FROM folders WHERE folder = ?1")
+			.prepare("SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1")
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map(params![folder.as_bytes().as_slice()], |row| {
@@ -501,6 +504,7 @@ impl Index {
 					HeldFolder {
 						entities,
 						number: number.as_deref().and_then(Number::from_bytes),
+						leads_to: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
 					},
 				))
 			})
@@ -936,6 +940,18 @@ impl Index {
 			.map_err(database_error)
 	}
 
+	/// Forgets the folder that a place held at a path, with nothing in it.
+	pub(crate) fn forget_folder(&self, folder: EntityId, path: &str) -> Result<(), NodeError> {
+		self.database
+			.connection()
+			.execute(
+				"DELETE FROM folders WHERE folder = ?1 AND path = ?2",
+				params![folder.as_bytes().as_slice(), path],
+			)
+			.map(drop)
+			.map_err(database_error)
+	}
+
 	/// Forgets the Git repositories that this copy held at these paths.
 	pub(crate) fn forget_repositories(
 		&self,
@@ -1040,6 +1056,34 @@ impl Index {
 			}
 		}
 		Ok(places)
+	}
+
+	/// Forgets all that a place of a folder held which this replica keeps no more, before the
+	/// folder gets another.
+	pub(crate) fn forget_place(&self, folder: EntityId) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for table in [
+			"entries",
+			"folders",
+			"places",
+			"taken",
+			"unsettled",
+			"stages",
+			"repositories",
+			"marked",
+			"secret_versions",
+			"writing",
+		] {
+			transaction
+				.execute(
+					&format!("DELETE FROM {table} WHERE folder = ?1"),
+					params![folder.as_bytes().as_slice()],
+				)
+				.map_err(database_error)?;
+		}
+		transaction.commit().map_err(database_error)
 	}
 
 	/// Records that this replica keeps `folder` of a space in the place `kept`, and how.
@@ -1358,6 +1402,10 @@ fn renamed_in(
 	Ok(())
 }
 
+/// What a row of `folders` says of the folder at its path: its entities, its number, and where
+/// a link in its stead leads.
+type FolderRow = (Vec<u8>, Option<Vec<u8>>, Option<String>);
+
 /// Sets the folders of a place in a transaction, writing only those that differ.
 fn folders_in(
 	transaction: &Transaction<'_>,
@@ -1365,30 +1413,32 @@ fn folders_in(
 	folders: &BTreeMap<String, HeldFolder>,
 ) -> Result<(), NodeError> {
 	let folder = folder.as_bytes().as_slice();
-	let mut known: BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)> = {
+	let mut known: BTreeMap<String, FolderRow> = {
 		let mut reading = transaction
-			.prepare("SELECT path, entities, number FROM folders WHERE folder = ?1")
+			.prepare("SELECT path, entities, number, leads_to FROM folders WHERE folder = ?1")
 			.map_err(database_error)?;
 		let rows = reading
 			.query_map(params![folder], |row| {
-				Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+				Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
 			})
 			.map_err(database_error)?;
 		rows.collect::<Result<_, _>>().map_err(database_error)?
 	};
 	let mut setting = transaction
 		.prepare(
-			"INSERT OR REPLACE INTO folders (folder, path, entities, number) VALUES (?1, ?2, ?3, ?4)",
+			"INSERT OR REPLACE INTO folders (folder, path, entities, number, leads_to)
+			 VALUES (?1, ?2, ?3, ?4, ?5)",
 		)
 		.map_err(database_error)?;
 	for (path, held) in folders {
 		let row = (
 			entities_into(&held.entities),
 			held.number.map(Number::to_bytes),
+			(held.leads_to.as_ref()).map(|to| to.to_string_lossy().into_owned()),
 		);
 		if known.remove(path).as_ref() != Some(&row) {
 			setting
-				.execute(params![folder, path, row.0, row.1])
+				.execute(params![folder, path, row.0, row.1, row.2])
 				.map_err(database_error)?;
 		}
 	}

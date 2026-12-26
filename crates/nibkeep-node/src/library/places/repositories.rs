@@ -780,13 +780,17 @@ impl Library {
 		Ok(walk(&root, &left_out, &self.apart()).repositories)
 	}
 
-	/// The repositories that a folder holds, as the space says, in the order of their paths.
+	/// The repositories that a folder holds, as the space says, in the order of their paths; not
+	/// those in folders with places of their own, if it has a place here.
 	pub(super) fn recorded_repositories(
 		&self,
 		space: SpaceId,
 		folder: EntityId,
 	) -> Result<Vec<Recorded>, NodeError> {
-		let state = self.folder_state(space, folder)?;
+		let state = match self.index_if_any()? {
+			Some(index) => self.folder_state_known(space, folder, &index)?,
+			None => self.folder_state(space, folder)?,
+		};
 		let mut recorded: Vec<Recorded> = state.repositories.into_values().collect();
 		recorded.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(recorded)
@@ -801,7 +805,7 @@ impl Library {
 		space: SpaceId,
 		(folder, root, index): (EntityId, &Path, &Index),
 	) -> Result<(Vec<Recorded>, BTreeMap<String, String>, Layout), NodeError> {
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, root), Some(index))?;
 		let layout = self.layout_here(space, (folder, root), &state, index)?;
 		let places = layout.of_space(&state);
 		let mut recorded: Vec<Recorded> = (state.repositories.into_values())
@@ -853,7 +857,7 @@ impl Library {
 		if described.is_empty() && index.repositories(folder)?.is_empty() {
 			return Ok(Vec::new());
 		}
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, &root), Some(&index))?;
 		let layout = self.layout_here(space, (folder, &root), &state, &index)?;
 		let scope = Scope {
 			root: &root,
@@ -966,6 +970,11 @@ impl Library {
 				// A move to a place not chosen waits for a commit that chooses it.
 				(Some(_), Some(position)) => {
 					new.remove(position);
+				}
+				// What is gone from a copy that goes, as its folder has a place of its own, is
+				// deleted nowhere else.
+				(Some(recorded), None) if space_holds.is_leaving(&recorded.path) => {
+					plan.forget.push(at.clone());
 				}
 				(Some(recorded), None) if scope.commit.takes(&path) => {
 					plan.forget.push(at.clone());

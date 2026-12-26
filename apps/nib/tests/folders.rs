@@ -870,7 +870,7 @@ fn files_outside_places_leave_places_alone() {
 	assert!(
 		named
 			.0
-			.contains("in a folder kept by commits; nib commit records it"),
+			.contains("in a place on this device, which records it"),
 		"{}",
 		named.0
 	);
@@ -1347,17 +1347,17 @@ fn a_folder_goes_into_another_of_the_space_and_is_found_by_its_path() {
 		.expect("adds it");
 	let log = test.nib(&["log", "--folder", "Work/site"]).expect("log");
 	assert!(log.contains("Start"), "{log}");
-	// What holds it is not kept here too, which would write it twice.
-	let refused = test.nib(&["clone", "Work"]).expect_err("refuses");
+	// What holds it has a link to it, not a second copy.
 	assert_eq!(
-		refused.to_string(),
+		test.nib(&["clone", "Work"]).expect("clones"),
 		format!(
-			"this device keeps {} by commits already, which holds the folder or is in it, and a \
-			 folder is on a device once",
+			"Wrote 0 files into {}, which is this device's copy of it\n\
+			 link      site, to the folder's own place at {}\n",
+			here.join("Work").display(),
 			here.join("site").display()
 		)
 	);
-	assert!(!here.join("Work").exists());
+	assert!(here.join("Work/site/index.html").is_file());
 }
 
 #[test]
@@ -1526,13 +1526,65 @@ fn a_whole_space_is_cloned_by_its_name() {
 	);
 	let log = test.nib(&["log", "--folder", "Household"]).expect("log");
 	assert!(log.contains("Plan"), "{log}");
-	// Nothing new goes into the space beside its copy here.
-	test.here.clone_from(&here);
+}
+
+#[test]
+fn a_folder_with_a_place_of_its_own_is_a_link_in_the_place_of_the_whole_space() {
+	let mut test = library("place links");
+	let here = test.here.clone();
+	test.nib(&["space", "new", "Household"]).expect("makes");
 	write(&here, "site/index.html", "<h1>\n");
+	test.nib(&["--space", "Household", "init", "site", "--yes"])
+		.expect("starts");
+	let site = fs::canonicalize(here.join("site")).expect("a folder");
+	let written = test.nib(&["clone", "household"]).expect("clones it");
+	let household = here.join("Household");
+	assert!(
+		written.contains("link      site, to the folder's own place at "),
+		"{written}"
+	);
+	assert_eq!(
+		fs::canonicalize(household.join("site")).expect("a link"),
+		site
+	);
+	test.here.clone_from(&household);
+	let status = test.nib(&["status"]).expect("status");
+	assert!(
+		status.starts_with(
+			"Nothing changed in the copy here\nlink      site, to the folder's own place at "
+		),
+		"{status}"
+	);
+	let shown = test.json(&["status"]);
+	assert_eq!(shown["linked"][0]["path"], "site", "{shown}");
 	assert!(matches!(
-		test.nib(&["--space", "Household", "init", "site", "--yes"]),
-		Err(CliError::Node(NodeError::OnceHere(_)))
+		test.nib(&["rm", "site"]),
+		Err(CliError::Node(NodeError::OwnPlace { .. }))
 	));
+
+	// In the link, commands work on the folder's own place.
+	write(&household, "site/index.html", "<h1>Site\n");
+	assert_eq!(
+		test.nib(&["status"]).expect("status"),
+		status,
+		"the folder's own place has the edit"
+	);
+	test.here = household.join("site");
+	let inside = test.nib(&["status"]).expect("status");
+	assert!(inside.contains("index.html"), "{inside}");
+	test.nib(&["commit", "-m", "Site"]).expect("commits");
+	assert!(
+		test.nib(&["log"]).expect("log").contains("Site"),
+		"it is recorded"
+	);
+
+	// The link that is gone comes with the next pull.
+	test.here.clone_from(&household);
+	let link = household.join("site");
+	(fs::remove_dir(&link).or_else(|_| fs::remove_file(&link))).expect("removes the link");
+	let pulled = test.nib(&["pull", "--no-sync"]).expect("pulls");
+	assert!(pulled.starts_with("link      site, to "), "{pulled}");
+	assert!(link.join("index.html").is_file());
 }
 
 #[test]

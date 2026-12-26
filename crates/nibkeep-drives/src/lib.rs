@@ -8,7 +8,8 @@
 //! which on other systems `nibkeep-node` takes from `rustix`; and the number by which a file
 //! system knows a file or a folder, which tells one that moved. And reading a file out of the
 //! way of the programs that save it ([technical design: live places]), and whether one has it
-//! open for writing; and hearing that something changed in a folder. And whether the computer runs on its battery.
+//! open for writing; and hearing that something changed in a folder. And a link to a folder that
+//! takes no right that a user lacks. And whether the computer runs on its battery.
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
@@ -16,6 +17,8 @@
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 //! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
+#[cfg(windows)]
+mod junction;
 #[cfg(windows)]
 mod number;
 #[cfg(windows)]
@@ -29,6 +32,8 @@ mod windows;
 #[cfg(windows)]
 mod yielding;
 
+#[cfg(windows)]
+pub use junction::link_to_folder;
 #[cfg(windows)]
 pub use number::file_number;
 #[cfg(windows)]
