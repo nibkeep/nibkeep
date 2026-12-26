@@ -173,7 +173,7 @@ fn a_small_edit_is_kept_as_a_recipe_beside_its_change() {
 		));
 		let mut reader = phone.read(&stored, second.as_bytes()).expect("opens");
 		assert!(is_recipe(&reader));
-		assert!(!stored.holds_ordinary_blob(&hash));
+		assert!(!stored.holds_ordinary_blob(&hash).expect("reads"));
 		assert_eq!(
 			phone.sources(&stored, second.as_bytes()),
 			BTreeSet::from([Hash::of(first.as_bytes())])
@@ -231,7 +231,7 @@ fn much_new_text_is_a_blob_of_its_own_that_names_its_version() {
 		second.splice(100_000..100_000, noise("second", added));
 		let hash = phone.keep(&mut stored, &file, &second);
 		assert_eq!(
-			stored.log().texts().count(),
+			stored.log().texts(&phone.keys).expect("reads").len(),
 			0,
 			"its key comes with the change"
 		);
@@ -239,16 +239,14 @@ fn much_new_text_is_a_blob_of_its_own_that_names_its_version() {
 			.state(&mut stored, &mut file, (hash, second.len()))
 			.expect("commits");
 		assert!(parcel.recipe.expect("has a recipe").byte_len() < 300);
-		let texts: Vec<(Hash, Hash)> = (stored.log().texts())
-			.map(|(sealed, version)| (*sealed, *version))
-			.collect();
+		let texts = stored.log().texts(&phone.keys).expect("reads");
 		assert_eq!(texts.len(), 1);
-		assert_eq!(texts[0].1, hash);
+		assert_eq!(texts[0].1.version(), Some(hash));
 		assert!(stored.holds_sealed(&texts[0].0), "in place");
 		// A third version is read from both.
 		let third = [&second[..], b"the end"].concat();
 		phone.save(&mut stored, &mut file, &third);
-		assert_eq!(stored.log().texts().count(), 1);
+		assert_eq!(stored.log().texts(&phone.keys).expect("reads").len(), 1);
 		for stored in phone.now_and_later(stored) {
 			for content in [&first, &second, &third] {
 				phone.read(&stored, content).expect("opens");
@@ -256,12 +254,12 @@ fn much_new_text_is_a_blob_of_its_own_that_names_its_version() {
 			assert_eq!(phone.sources(&stored, &third).len(), 2);
 			let inventory = stored.blob_inventory(&BTreeSet::new()).expect("reads");
 			assert_eq!(inventory.keyless, []);
-			let text = stored
-				.log()
-				.content_of_sealed(&texts[0].0)
-				.expect("is known");
+			let text = texts[0].1.content;
 			assert!(inventory.held.contains(&text), "a check reads it too");
-			assert!(!stored.holds_blob(&text), "it is no file's content");
+			assert!(
+				!stored.holds_blob(&text).expect("reads"),
+				"it is no file's content"
+			);
 		}
 	}
 }
@@ -287,7 +285,7 @@ fn a_version_whose_change_never_comes_leaves_nothing() {
 	drop(stored);
 	assert_eq!(being_written(), 0);
 	let stored = phone.open();
-	assert_eq!(stored.log().texts().count(), 0);
+	assert_eq!(stored.log().texts(&phone.keys).expect("reads").len(), 0);
 	for content in [&second, &third] {
 		assert!(matches!(
 			phone.read(&stored, content),
@@ -316,7 +314,7 @@ fn a_crash_between_saving_and_placing_new_text_loses_nothing() {
 	let mut second = first.clone();
 	second.extend(noise("much", 200_000));
 	phone.save(&mut stored, &mut file, &second);
-	let sealed = *stored.log().texts().next().expect("one text").0;
+	let sealed = stored.log().texts(&phone.keys).expect("reads")[0].0;
 	drop(stored);
 	// As the crash left it: the file is still among those being written, under its name.
 	let placed = nibkeep_store::place_in(&nibkeep_store::blob_directory(&phone.root), &sealed);
@@ -363,7 +361,7 @@ fn a_batch_saves_versions_with_their_new_text() {
 		}
 		if abandon {
 			stored.abandon_batch();
-			assert_eq!(stored.log().texts().count(), 0);
+			assert_eq!(stored.log().texts(&phone.keys).expect("reads").len(), 0);
 			// They are kept again, as a program that tries once more does.
 			for (file, content) in files.iter().zip(&contents) {
 				phone.keep(&mut stored, file, content);
@@ -373,7 +371,7 @@ fn a_batch_saves_versions_with_their_new_text() {
 		}
 	}
 	for stored in phone.now_and_later(stored) {
-		assert_eq!(stored.log().texts().count(), 2);
+		assert_eq!(stored.log().texts(&phone.keys).expect("reads").len(), 2);
 		for content in &contents {
 			phone.read(&stored, content).expect("opens");
 		}
@@ -404,7 +402,11 @@ fn a_content_that_the_file_had_before_is_not_kept_twice() {
 	let mut other = phone.file();
 	phone.save(&mut stored, &mut other, b"Something else.\n");
 	phone.save(&mut stored, &mut other, second.as_bytes());
-	assert!(stored.holds_ordinary_blob(&Hash::of(second.as_bytes())));
+	assert!(
+		stored
+			.holds_ordinary_blob(&Hash::of(second.as_bytes()))
+			.expect("reads")
+	);
 }
 
 #[test]
@@ -422,9 +424,7 @@ fn a_version_is_sealed_whole_where_a_recipe_would_not_do() {
 	phone.read(&stored, less).expect("opens");
 	// What the version before is read from is damaged.
 	let more = [less, b"more"].concat();
-	let sealed = *(stored.log().blob_keys(&Hash::of(less)).next())
-		.expect("has a key")
-		.0;
+	let sealed = (stored.held_copies(&Hash::of(less), false)).expect("reads")[0].0;
 	drop(stored);
 	let rows = rusqlite::Connection::open(phone.root.join("blobs.sqlite")).expect("opens");
 	let sql = "UPDATE blobs SET bytes = zeroblob(length(bytes)) WHERE sealed = ?1";
@@ -525,7 +525,7 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 			&mut phone.rng,
 		)
 		.expect("purges");
-	assert_eq!(stored.log().texts().count(), 0);
+	assert_eq!(stored.log().texts(&phone.keys).expect("reads").len(), 0);
 	assert!(!is_recipe(&phone.read(&stored, &third).expect("opens")));
 	for gone in [&first, &second] {
 		assert!(matches!(
@@ -697,9 +697,9 @@ fn another_replica_reads_a_version_once_it_has_what_the_recipe_names() {
 			laptop.read(&received, &second),
 			Err(StoreError::MissingBlob)
 		));
-		for wrapped in stored.log().wrapped_blob_keys_of(&sealed) {
+		for wrapped in (stored.log().wrapped_blob_keys_of(&sealed)).expect("reads") {
 			received
-				.receive_blob_key(sealed, wrapped.clone(), &laptop.keys)
+				.receive_blob_key(sealed, wrapped, &laptop.keys)
 				.expect("takes the key");
 		}
 		let (size, blob) = (stored.open_sealed_blob(&sealed).expect("opens")).expect("is held");

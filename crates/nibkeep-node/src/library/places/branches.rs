@@ -187,7 +187,7 @@ impl Library {
 		let held = if secret {
 			self.secrets_unlocked(space)
 				&& stored.has_secret_blob_key(content)
-				&& stored.holds_blob(content)
+				&& stored.holds_blob(content)?
 		} else {
 			open.holds_ordinary(content)?
 		};

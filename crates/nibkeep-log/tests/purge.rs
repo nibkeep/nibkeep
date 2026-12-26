@@ -929,7 +929,7 @@ fn a_secret_that_two_changes_seal_opens_and_is_purged_from_both() {
 		.expect("accepts");
 	for device in [&space.phone, &space.laptop] {
 		nibkeep_testkit::assert_empty!(texts(&device.log, ada, PASSWORD));
-		assert_eq!(device.log.wrapped_keys().count(), 0);
+		assert_eq!(device.log.wrapped_keys().infallible(), []);
 	}
 	assert_eq!(space.phone.log.state(), space.laptop.log.state());
 }
@@ -958,5 +958,5 @@ fn a_secret_sealed_twice_opens_whichever_change_and_key_come_first() {
 	desktop.log.lock_secrets();
 	desktop.log.unlock_secrets(&space.keys).expect("unlocks");
 	assert_eq!(texts(&desktop.log, ada, PASSWORD), ["hunter2"]);
-	assert_eq!(desktop.log.wrapped_keys().count(), 2);
+	assert_eq!(desktop.log.wrapped_keys().infallible().len(), 2);
 }

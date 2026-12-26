@@ -5,6 +5,7 @@
 //!
 //! The format is specified in `docs/spec/storage.md`.
 
+mod blob_keys;
 mod blobs;
 mod changes;
 mod copy;

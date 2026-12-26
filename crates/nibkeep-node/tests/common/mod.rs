@@ -170,7 +170,7 @@ pub(crate) fn plant_blob_key(
 	infected
 		.add_blob_key(claimed, sealed, key, &keys, rng)
 		.expect("wraps the key");
-	let wrapped = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+	let wrapped = (infected.wrapped_blob_keys_of(&sealed)).expect("reads")[0].clone();
 	stored
 		.receive_blob_key(sealed, wrapped, &keys)
 		.expect("keeps the key");

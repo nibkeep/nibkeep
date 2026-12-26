@@ -197,8 +197,10 @@ fn run(seed: &str, count: usize, steps: usize) -> (usize, usize) {
 		assert!(
 			replica
 				.log
-				.wrapped_blob_keys()
-				.all(|(sealed, _)| replica.blobs.contains_key(sealed))
+				.keyed_blobs()
+				.infallible()
+				.iter()
+				.all(|sealed| replica.blobs.contains_key(sealed))
 		);
 	}
 	(broken, blobs)

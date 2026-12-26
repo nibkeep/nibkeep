@@ -551,7 +551,7 @@ impl Library {
 				round.plain.read = round.plain.read.saturating_add(size);
 			} else {
 				if round.blobs.done && round.plain.done {
-					self.recheck_aside(now, stop, found);
+					self.recheck_aside(now, stop, found)?;
 					*round = self.new_round(now)?;
 				}
 				return Ok(());
@@ -576,10 +576,17 @@ impl Library {
 	/// Reads a space's log file and state file in full, as
 	/// [`nibkeep_store::StoredLog::check_log_file`] and
 	/// [`nibkeep_store::StoredLog::check_state_file`] say, and counts them in `run`; what it
-	/// finds damaged is noted for a repair. Returns whether it read them, as `stop` may say
-	/// to stop first. A space that went meanwhile is passed over.
-	fn check_files_of(&self, space: SpaceId, stop: &dyn Fn() -> bool, run: &mut CheckRun) -> bool {
-		let Some(open) = self.spaces.get(&space) else {
+	/// finds damaged is noted for a repair. In a log file that is whole, it opens the keys of
+	/// the blobs, and drops those that do not open, so that a sync brings good ones
+	/// ([`nibkeep_store::StoredLog::check_blob_keys`]). Returns whether it read the files, as
+	/// `stop` may say to stop first. A space that went meanwhile is passed over.
+	fn check_files_of(
+		&mut self,
+		space: SpaceId,
+		stop: &dyn Fn() -> bool,
+		run: &mut CheckRun,
+	) -> bool {
+		let Some(open) = self.spaces.get_mut(&space) else {
 			return true;
 		};
 		let Some(log) = open.stored.check_log_file(stop) else {
@@ -592,6 +599,10 @@ impl Library {
 			.stored
 			.check_state_file()
 			.is_ok_and(|problems| problems.is_empty());
+		if log.is_empty() {
+			// Those that cannot be dropped now are found at the next check.
+			let _ = open.stored.check_blob_keys(&open.keys);
+		}
 		run.logs += 1;
 		run.damaged_logs += usize::from(!(log.is_empty() && state));
 		true
@@ -610,7 +621,7 @@ impl Library {
 		stop: &dyn Fn() -> bool,
 		found: &mut BTreeMap<SpaceId, Found>,
 	) -> Result<Option<bool>, NodeError> {
-		let keyed = self.keeping(sealed);
+		let keyed = self.keeping(sealed)?;
 		let Some(first) = keyed.first().copied() else {
 			return Ok(None);
 		};
@@ -643,12 +654,14 @@ impl Library {
 	}
 
 	/// The spaces of the library that keep a key for a sealed blob.
-	fn keeping(&self, sealed: &Hash) -> Vec<SpaceId> {
-		self.spaces
-			.iter()
-			.filter(|(_, open)| !open.stored.log().wrapped_blob_keys_of(sealed).is_empty())
-			.map(|(id, _)| *id)
-			.collect()
+	fn keeping(&self, sealed: &Hash) -> Result<Vec<SpaceId>, NodeError> {
+		let mut keeping = Vec::new();
+		for (id, open) in &self.spaces {
+			if open.stored.log().has_blob_key(sealed)? {
+				keeping.push(*id);
+			}
+		}
+		Ok(keeping)
 	}
 
 	/// Records, at `now`, the copies kept aside that no space recorded as damaged, in each
@@ -656,12 +669,12 @@ impl Library {
 	/// and recording it. One that cannot be recorded now is recorded next time.
 	pub(crate) fn note_aside(&mut self, now: u64) {
 		for open in self.spaces.values_mut() {
-			let Ok(recorded) = open.stored.damaged_blobs() else {
+			let (Ok(recorded), Ok(aside)) =
+				(open.stored.damaged_blobs(), open.stored.aside_blobs())
+			else {
 				continue;
 			};
-			let missing: Vec<(Hash, u64)> = open
-				.stored
-				.aside_blobs()
+			let missing: Vec<(Hash, u64)> = aside
 				.into_iter()
 				.filter(|sealed| !recorded.contains_key(sealed))
 				.map(|sealed| (sealed, now))
@@ -677,13 +690,13 @@ impl Library {
 		now: u64,
 		stop: &dyn Fn() -> bool,
 		found: &mut BTreeMap<SpaceId, Found>,
-	) {
+	) -> Result<(), NodeError> {
 		let mut aside = BTreeSet::new();
 		for open in self.spaces.values() {
-			aside.extend(open.stored.aside_blobs());
+			aside.extend(open.stored.aside_blobs()?);
 		}
 		for sealed in aside {
-			let keyed = self.keeping(&sealed);
+			let keyed = self.keeping(&sealed)?;
 			let Some(open) = keyed.first().and_then(|first| self.spaces.get(first)) else {
 				continue;
 			};
@@ -693,6 +706,7 @@ impl Library {
 				}
 			}
 		}
+		Ok(())
 	}
 
 	/// A new round of checks, beginning at `now`, with how many bytes each kind of copies
@@ -862,7 +876,7 @@ impl Library {
 		let log = open.stored.log();
 		let mut damaged = Vec::new();
 		for (sealed, found) in open.stored.damaged_blobs()? {
-			if log.wrapped_blob_keys_of(&sealed).is_empty() {
+			if !log.has_blob_key(&sealed)? {
 				continue;
 			}
 			let replaced = open.stored.holds_sealed(&sealed);
@@ -899,12 +913,13 @@ impl Library {
 	fn files_reading(&self, space: SpaceId, sealed: &Hash) -> Result<Vec<EntityId>, NodeError> {
 		let open = self.space(space)?;
 		let log = open.stored.log();
-		let Some(content) = log.content_of_sealed(sealed) else {
+		let Some(key) = log.opened_blob_key(sealed, &open.keys)? else {
 			return Ok(Vec::new());
 		};
+		let content = key.content;
 		let mut files = self.files_with(space, &content)?;
 		let state = log.state();
-		let version = log.version_of_text(sealed).unwrap_or(content);
+		let version = key.version().unwrap_or(content);
 		let held: BTreeSet<EntityId> = (state.storage().holding(&version)?.iter())
 			.filter(|recorded| recorded.statement.field == CONTENT)
 			.map(|recorded| recorded.statement.entity)

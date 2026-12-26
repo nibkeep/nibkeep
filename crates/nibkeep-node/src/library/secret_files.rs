@@ -164,7 +164,7 @@ impl Library {
 		content: &Hash,
 	) -> Result<impl Read + use<>, NodeError> {
 		let stored = &self.space(space)?.stored;
-		if !stored.holds_blob(content) {
+		if !stored.holds_blob(content)? {
 			let name = name.map_or_else(|| file.to_string(), str::to_owned);
 			return Err(NodeError::NoCopyHere(name));
 		}

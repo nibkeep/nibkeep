@@ -54,13 +54,17 @@ const TABLES: &str = "
 		statement BLOB PRIMARY KEY NOT NULL,
 		change BLOB NOT NULL
 	) WITHOUT ROWID;
+	CREATE TABLE blob_keys (
+		sealed BLOB NOT NULL,
+		wrapped_key BLOB NOT NULL,
+		PRIMARY KEY (sealed, wrapped_key)
+	) WITHOUT ROWID;
 ";
 
 /// The tables whose rows are the same in both versions, but for the parts of changes in `kept`.
-const SAME: [&str; 11] = [
+const SAME: [&str; 10] = [
 	"purged",
 	"wrapped_keys",
-	"blob_keys",
 	"verified_blobs",
 	"accounts",
 	"backup_accounts",
@@ -194,6 +198,19 @@ impl Old<'_> {
 		}
 	}
 
+	/// Writes the wrapped keys of blobs, of which the table said nothing.
+	fn blob_keys(&self, from: &Connection) {
+		for mut row in rows(from, "blob_keys") {
+			row.truncate(3);
+			self.file
+				.execute(
+					"INSERT INTO blob_keys VALUES (?2, ?3)",
+					rusqlite::params_from_iter(row),
+				)
+				.expect("writes a key");
+		}
+	}
+
 	/// Copies a table whose rows are the same in both versions, but for the parts of changes.
 	fn table(&self, from: &Connection, table: &str) {
 		let made: String = from
@@ -297,6 +314,7 @@ pub(crate) fn write_as_version_1(path: &Path, space: SpaceId, keys: &SpaceKeys) 
 	for table in SAME {
 		old.table(&from, table);
 	}
+	old.blob_keys(&from);
 	drop(from);
 	old.file.execute_batch("COMMIT").expect("commits");
 	old.file.close().expect("closes");
@@ -417,7 +435,8 @@ fn version(path: &Path) -> i64 {
 }
 
 /// Every row of every table of the closed log file at `path`, but those that say which rows
-/// changed later than others, which the order of the rows of version 1 said.
+/// changed later than others, which the order of the rows of version 1 said. The keys of blobs
+/// are in the order of their blobs, without their numbers.
 fn everything(path: &Path) -> BTreeMap<String, Vec<Vec<Column>>> {
 	let connection = Connection::open(path).expect("opens");
 	let mut query = connection
@@ -432,10 +451,34 @@ fn everything(path: &Path) -> BTreeMap<String, Vec<Vec<Column>>> {
 		.into_iter()
 		.filter(|name| name != "later")
 		.map(|name| {
-			let rows = rows(&connection, &name);
+			let mut rows = rows(&connection, &name);
+			if name == "blob_keys" {
+				rows.sort_by(|one, other| match (&one[1], &other[1]) {
+					(Column::Blob(one), Column::Blob(other)) => one.cmp(other),
+					_ => panic!("a sealed hash"),
+				});
+				for row in &mut rows {
+					row.remove(0);
+				}
+			}
 			(name, rows)
 		})
 		.collect()
+}
+
+/// Has a replica keep the blobs of three contents, and that of a secret one.
+fn keep_blobs(setup: &mut Setup, stored: &mut StoredLog) -> (Vec<Hash>, Hash) {
+	let files = [&b"a small file"[..], b"another", b"a third"]
+		.into_iter()
+		.map(|content| {
+			(stored.import_blob(&setup.keys, content, start(), &mut setup.rng))
+				.expect("keeps a blob")
+		})
+		.collect();
+	let scan = stored
+		.import_secret_blob(&setup.keys, &b"a scan"[..], start(), &mut setup.rng)
+		.expect("keeps a secret blob");
+	(files, scan)
 }
 
 #[test]
@@ -459,9 +502,7 @@ fn a_log_file_of_version_1_is_written_anew_with_all_that_it_held() {
 			&mut setup.rng,
 		)
 		.expect("commits");
-	stored
-		.import_blob(&setup.keys, &b"a small file"[..], start(), &mut setup.rng)
-		.expect("keeps a blob");
+	let (files, scan) = keep_blobs(&mut setup, &mut stored);
 	stored.keep_destroyed(true);
 	let mut there = Vec::new();
 	for index in 0..5_u64 {
@@ -526,6 +567,10 @@ fn a_log_file_of_version_1_is_written_anew_with_all_that_it_held() {
 	assert!(log.is_complete(first.id()).expect("reads"));
 	assert!(log.state().statement(id).expect("reads").is_none());
 	assert_eq!(log.change_keys_of(secret.id()).expect("reads"), secret.keys);
+	for file in &files {
+		assert!(stored.holds_ordinary_blob(file).expect("reads"));
+	}
+	assert!(stored.has_secret_blob_key(&scan));
 	drop(stored);
 	assert_eq!(version(&setup.path), 2);
 	let after = everything(&setup.path);

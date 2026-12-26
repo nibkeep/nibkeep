@@ -323,13 +323,10 @@ fn check_space(
 			.extend(found.into_iter().map(Problem::StateFile)),
 		Err(error) => report.problems.push(Problem::StateFile(error.to_string())),
 	}
-	report.problems.extend(
-		stored
-			.blob_keys_dropped_at_open()
-			.iter()
-			.copied()
-			.map(Problem::BadBlobKeys),
-	);
+	match stored.check_blob_keys(keys) {
+		Ok(found) => (report.problems).extend(found.into_iter().map(Problem::BadBlobKeys)),
+		Err(error) => report.problems.push(Problem::Unchecked(error.to_string())),
+	}
 	let inventory = match stored.blob_inventory(elsewhere) {
 		Ok(inventory) => inventory,
 		Err(error) => {
@@ -369,8 +366,16 @@ fn check_space(
 	}
 	// The copies kept aside, moved by an earlier check or by this one in another space,
 	// that still read damaged: each one put back, as intact after all, is no problem.
-	for sealed in stored.aside_blobs() {
-		let content = stored.log().content_of_sealed(&sealed).unwrap_or(sealed);
+	let aside = match stored.aside_blobs() {
+		Ok(aside) => aside,
+		Err(error) => {
+			report.problems.push(Problem::Unchecked(error.to_string()));
+			return;
+		}
+	};
+	for sealed in aside {
+		let known = stored.content_of_sealed(&sealed).ok().flatten();
+		let content = known.unwrap_or(sealed);
 		if damaged.contains(&content) {
 			continue;
 		}
@@ -395,13 +400,15 @@ fn damaged_or_wrong_key(
 	(stored, keys, directory): (&mut StoredLog, &SpaceKeys, &Path),
 	content: &Hash,
 ) -> Problem {
-	let sealed: Vec<Hash> = stored
-		.log()
-		.blob_keys(content)
-		.chain(stored.log().text_keys(content))
-		.map(|(sealed, _)| *sealed)
-		.filter(|sealed| stored.holds_sealed(sealed))
-		.collect();
+	let log = stored.log();
+	let keyed = (log.blob_keys(content, keys))
+		.and_then(|own| Ok(own.into_iter().chain(log.text_keys(content, keys)?)));
+	let sealed: Vec<Hash> = match keyed {
+		Ok(keyed) => (keyed.map(|(sealed, _)| sealed))
+			.filter(|sealed| stored.holds_sealed(sealed))
+			.collect(),
+		Err(error) => return Problem::UnreadableBlob(*content, error.to_string()),
+	};
 	let (mut moved, mut wrong) = (false, false);
 	let mut failed = None;
 	for each in sealed {

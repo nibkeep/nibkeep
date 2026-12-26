@@ -293,7 +293,7 @@ pub(crate) struct LogRows {
 	read: AtomicUsize,
 	/// The space keys that open the changes' payloads, as far as the log was given them,
 	/// without any key of secrets.
-	keys: Mutex<Option<SpaceKeys>>,
+	keys: Mutex<Option<Arc<SpaceKeys>>>,
 	known: Mutex<Known>,
 }
 
@@ -345,11 +345,11 @@ impl LogRows {
 		}
 		let mut keys = keys.clone();
 		keys.forget_secrets();
-		*known = Some(keys);
+		*known = Some(Arc::new(keys));
 	}
 
 	/// The space keys that [`LogRows::learn`] took.
-	pub(crate) fn known_keys(&self) -> Option<SpaceKeys> {
+	pub(crate) fn known_keys(&self) -> Option<Arc<SpaceKeys>> {
 		self.keys.lock().clone()
 	}
 

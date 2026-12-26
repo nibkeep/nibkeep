@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
-use nibkeep_log::{ChangeId, SpaceKeys};
+use nibkeep_log::{BlobKey, ChangeId, KeyOf, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
@@ -222,7 +222,7 @@ impl StoredLog {
 		}
 		'recipes: for (_, recipe) in self.stated_recipes(content, None, keys)? {
 			for named in recipe.contents() {
-				if self.sources(named).next().is_none() && self.open_from_packs(named)?.is_none() {
+				if self.sources(named)?.is_empty() && self.open_from_packs(named)?.is_none() {
 					continue 'recipes;
 				}
 			}
@@ -238,11 +238,15 @@ impl StoredLog {
 	///
 	/// Returns an error if the files cannot be read.
 	pub fn holds_apart(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
-		if self.held_as(content, false) {
+		if self.holds_ordinary_blob(content)? {
 			return Ok(true);
 		}
-		let recipes = self.stated_recipes(content, None, keys)?;
-		Ok(recipes.iter().any(|(_, recipe)| self.can_follow(recipe)))
+		for (_, recipe) in self.stated_recipes(content, None, keys)? {
+			if self.can_follow(&recipe)? {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// The contents with sealed blobs that a content is read from: itself, if the replica has
@@ -257,9 +261,44 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<BTreeSet<Hash>, StoreError> {
-		if self.has_ordinary_key(content) {
+		if !self.ordinary_keys(content)?.is_empty() {
 			return Ok(BTreeSet::from([*content]));
 		}
+		self.other_sources_of(content, keys)
+	}
+
+	/// The sealed copies, held or not, that every replica of the space reads a content from: for
+	/// each content that [`StoredLog::sources_of`] gives, the sealed hashes of the blobs that
+	/// hold it, as far as this replica has their ordinary keys. A replica that holds one of each
+	/// can read the content.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn sealed_sources_of(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<Vec<Vec<Hash>>, StoreError> {
+		let with_texts = |content: &Hash, mut copies: Vec<(Hash, BlobKey)>| {
+			copies.extend(self.text_keys(content)?);
+			Ok(copies.into_iter().map(|(sealed, _)| sealed).collect())
+		};
+		let own = self.ordinary_keys(content)?;
+		if !own.is_empty() {
+			return Ok(vec![with_texts(content, own)?]);
+		}
+		(self.other_sources_of(content, keys)?.iter())
+			.map(|source| with_texts(source, self.ordinary_keys(source)?))
+			.collect()
+	}
+
+	/// The contents that a content without an ordinary key is read from.
+	fn other_sources_of(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
 		let recipes = self.stated_recipes(content, None, keys)?;
 		if recipes.is_empty() {
 			return Ok(self.packs_with(content)?.into_iter().take(1).collect());
@@ -332,15 +371,9 @@ impl StoredLog {
 	///
 	/// Returns an error if the files cannot be read.
 	pub fn is_known(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
-		Ok(self.has_ordinary_key(content)
+		Ok(!self.ordinary_keys(content)?.is_empty()
 			|| !self.stated_recipes(content, None, keys)?.is_empty()
 			|| self.open_from_packs(content)?.is_some())
-	}
-
-	/// Whether the replica has an ordinary blob key for a content, whether or not it holds the
-	/// sealed blob.
-	fn has_ordinary_key(&self, content: &Hash) -> bool {
-		(self.log.blob_keys(content)).any(|(sealed, _)| !self.log.is_secret_blob(sealed))
 	}
 
 	/// Opens the content with the hash `content` for reading, as every replica of the space can
@@ -357,7 +390,8 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<ContentReader, StoreError> {
-		let own = (self.held(content)).filter(|(sealed, _)| !self.log.is_secret_blob(sealed));
+		let own = self.held_as(content, false)?;
+		let holds = !own.is_empty();
 		if let Some((reader, _)) = self.open_copy(content, own)? {
 			return Ok(ContentReader::Blob(Box::new(reader)));
 		}
@@ -370,7 +404,7 @@ impl StoredLog {
 		if let Some(reader) = self.open_from_packs(content)? {
 			return Ok(ContentReader::Pack(Box::new(reader)));
 		}
-		Err(if self.held_as(content, false) {
+		Err(if holds {
 			StoreError::DamagedBlob
 		} else {
 			StoreError::MissingBlob
@@ -430,8 +464,8 @@ impl StoredLog {
 	) -> Result<bool, StoreError> {
 		for named in recipe.contents() {
 			let mut stated = self.postings().holding(named)?;
-			for (sealed, _) in self.log.text_keys(named) {
-				if let Some(version) = self.log.version_of_text(sealed) {
+			for (_, text) in self.text_keys(named)? {
+				if let Some(version) = text.version() {
 					stated.extend(self.postings().holding(&version)?);
 				}
 			}
@@ -446,36 +480,39 @@ impl StoredLog {
 	}
 
 	/// Whether the replica holds every content that a recipe names.
-	fn can_follow(&self, recipe: &Recipe) -> bool {
-		let holds = |content| self.sources(content).next().is_some();
-		recipe.contents().iter().all(holds)
+	fn can_follow(&self, recipe: &Recipe) -> Result<bool, StoreError> {
+		for content in recipe.contents() {
+			if self.sources(content)?.is_empty() {
+				return Ok(false);
+			}
+		}
+		Ok(true)
 	}
 
 	/// The sealed copies that a recipe that names a content may read it from, with their keys:
 	/// those with an ordinary key, and new text sealed apart.
-	pub(super) fn sources(&self, content: &Hash) -> impl Iterator<Item = (&Hash, &Key)> {
-		(self.log.blob_keys(content))
-			.filter(|(sealed, _)| !self.log.is_secret_blob(sealed))
-			.chain(self.log.text_keys(content))
-			.filter(|(sealed, _)| self.blobs.has(sealed))
+	pub(super) fn sources(&self, content: &Hash) -> Result<Vec<(Hash, BlobKey)>, StoreError> {
+		let mut sources = self.ordinary_keys(content)?;
+		sources.extend(self.text_keys(content)?);
+		sources.retain(|(sealed, _)| self.blobs.has(sealed));
+		Ok(sources)
 	}
 
 	/// Opens one of these sealed copies of a content, with the size of the copy: the one found
 	/// intact last of those that open. `None` if none does.
-	pub(super) fn open_copy<'k>(
+	pub(super) fn open_copy(
 		&self,
 		content: &Hash,
-		copies: impl Iterator<Item = (&'k Hash, &'k Key)>,
+		mut copies: Vec<(Hash, BlobKey)>,
 	) -> Result<Option<(BlobReader<HeldBlob>, u64)>, StoreError> {
-		let mut copies: Vec<(&Hash, &Key)> = copies.collect();
 		if copies.len() > 1 {
 			let mut checked = BTreeMap::new();
 			for (sealed, _) in &copies {
-				checked.insert(**sealed, self.file().verified(sealed)?);
+				checked.insert(*sealed, self.file().verified(sealed)?);
 			}
-			copies.sort_by_key(|(sealed, _)| std::cmp::Reverse(checked.get(*sealed).copied()));
+			copies.sort_by_key(|(sealed, _)| std::cmp::Reverse(checked.get(sealed).copied()));
 		}
-		Ok(copies.into_iter().find_map(|(sealed, key)| {
+		Ok(copies.iter().find_map(|(sealed, BlobKey { key, .. })| {
 			let blob = self.blobs.open(sealed).ok()?;
 			let size = blob.size().ok()?;
 			Some((BlobReader::new(key, *content, blob).ok()?, size))
@@ -496,7 +533,7 @@ impl StoredLog {
 		for named in recipe.contents() {
 			let source = match text.take_if(|(text, _)| text.content == *named) {
 				Some((text, blob)) => BlobReader::new(&text.key, text.content, blob).ok(),
-				None => (self.open_copy(named, self.sources(named))?).map(|(reader, _)| reader),
+				None => (self.open_copy(named, self.sources(named)?)?).map(|(reader, _)| reader),
 			};
 			sources.push(if let Some(blob) = source {
 				Source::Blob(Box::new(blob))
@@ -598,7 +635,7 @@ impl StoredLog {
 			// One that a pack stands for is gone elsewhere, or goes: a new one is made. So is one
 			// that names what only a key's word calls a content of the file.
 			let of = (found.content, found.length);
-			if self.can_follow(&recipe)
+			if self.can_follow(&recipe)?
 				&& !self.is_packed(before.entity, change)?
 				&& (self.put_together(recipe, of, None)?)
 					.is_some_and(|reader| reads_whole(reader, &|| false) == Some(true))
@@ -652,27 +689,32 @@ impl StoredLog {
 		if !stated.iter().any(is_of) {
 			return Ok(None);
 		}
-		let contents = if self.held_as(&before.content, false) {
+		let contents = if self.holds_ordinary_blob(&before.content)? {
 			vec![before.content]
 		} else {
 			let recipes = self.stated_recipes(&before.content, Some(before.entity), keys)?;
-			let Some((_, recipe)) = (recipes.into_iter()).find(|(_, recipe)| {
-				recipe.contents().len() <= MOST_BASES && self.can_follow(recipe)
-			}) else {
+			let mut named = None;
+			for (_, recipe) in recipes {
+				if recipe.contents().len() <= MOST_BASES && self.can_follow(&recipe)? {
+					named = Some(recipe.contents().to_vec());
+					break;
+				}
+			}
+			let Some(named) = named else {
 				return Ok(None);
 			};
-			recipe.contents().to_vec()
+			named
 		};
 		let mut bases = Vec::with_capacity(contents.len());
 		for content in contents {
-			let Some((reader, sealed)) = self.open_copy(&content, self.sources(&content))? else {
+			let Some((reader, sealed)) = self.open_copy(&content, self.sources(&content)?)? else {
 				return Ok(None);
 			};
 			bases.push(Compare {
 				content,
 				reader,
 				sealed,
-				is_text: !self.held_as(&content, false),
+				is_text: !self.holds_ordinary_blob(&content)?,
 			});
 		}
 		Ok(Some(bases))
@@ -794,22 +836,21 @@ impl StoredLog {
 			_ => None,
 		});
 		let Some((of, length)) = found else {
-			let of_another = operations.iter().any(|operation| match operation {
-				Operation::Assert { statement, .. } => {
-					(statement.value.as_content()).is_some_and(|content| {
-						(self.prepared.keys()).any(|(_, prepared)| *prepared == content)
-							&& !self.held_as(&content, false)
-					})
+			for operation in operations {
+				let Operation::Assert { statement, .. } = operation else {
+					continue;
+				};
+				// Prepared for another file.
+				if let Some(content) = statement.value.as_content()
+					&& (self.prepared.keys()).any(|(_, prepared)| *prepared == content)
+					&& !self.holds_ordinary_blob(&content)?
+				{
+					return Err(StoreError::MissingBlob);
 				}
-				_ => false,
-			});
-			return if of_another {
-				Err(StoreError::MissingBlob)
-			} else {
-				Ok(None)
-			};
+			}
+			return Ok(None);
 		};
-		let Some(prepared) = self.prepared.remove(&of) else {
+		let Some(prepared) = self.prepared.get(&of) else {
 			return Ok(None);
 		};
 		let text = prepared.text.as_ref();
@@ -817,12 +858,16 @@ impl StoredLog {
 			Some(staged) => staged.exists(),
 			None => self.blobs.has(&text.sealed),
 		});
-		let lacks = (prepared.recipe.contents().iter()).any(|content| {
-			text.is_none_or(|text| text.content != *content)
-				&& self.sources(content).next().is_none()
-		});
+		let mut lacks = false;
+		for content in prepared.recipe.contents() {
+			lacks |= text.is_none_or(|text| text.content != *content)
+				&& self.sources(content)?.is_empty();
+		}
 		// Nobody takes a recipe for a version of another length.
 		let differs = length.is_some_and(|length| length != prepared.recipe.length());
+		let Some(prepared) = self.prepared.remove(&of) else {
+			return Ok(None);
+		};
 		if lacks || !has_text || differs {
 			prepared.forget();
 			return Err(StoreError::MissingBlob);
@@ -857,20 +902,21 @@ impl StoredLog {
 		keys: &SpaceKeys,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), StoreError> {
-		let key = text.key.clone();
-		let added = match text.version {
-			Some(version) => {
-				(self.log).add_text_key((text.content, version), text.sealed, key, keys, rng)
-			}
-			None => (self.log).add_blob_key(text.content, text.sealed, key, keys, rng),
+		let own = BlobKey {
+			content: text.content,
+			key: text.key.clone(),
+			of: text.version.map_or(KeyOf::Content, KeyOf::Text),
 		};
-		super::logged(&mut self.log, added)
+		self.add_blob_key(text.sealed, own, keys, rng)
 	}
 
 	/// Puts new text in place if its key was saved, with its version's change; if that fails,
 	/// opening the space does it. Deletes the file of one whose change was not.
 	pub(super) fn settle_text(&self, text: &Text) {
-		let saved = self.saved_text(text);
+		let Ok(saved) = self.saved_text(text) else {
+			// Opening the space puts the file in place, or deletes it.
+			return;
+		};
 		match &text.staged {
 			Some(staged) if saved => {
 				let _ = self.blobs.place(staged, &text.sealed);
@@ -884,8 +930,8 @@ impl StoredLog {
 	}
 
 	/// Whether the log has the key of new text, as it does once its version's change is saved.
-	pub(super) fn saved_text(&self, text: &Text) -> bool {
-		!self.log.wrapped_blob_keys_of(&text.sealed).is_empty()
+	pub(super) fn saved_text(&self, text: &Text) -> Result<bool, StoreError> {
+		self.log.has_blob_key(&text.sealed)
 	}
 }
 

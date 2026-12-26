@@ -1173,7 +1173,7 @@ impl Library {
 		if self.holds_opened(to, (content, secret), wall_millis)? {
 			return Ok(());
 		}
-		let sources = self.space(from)?.stored.held_copies(content, secret);
+		let sources = self.space(from)?.stored.held_copies(content, secret)?;
 		let target = self.spaces.get_mut(&to).ok_or(NodeError::NoSpace(to))?;
 		for (sealed, key) in sources {
 			let shared = target.stored.share_blob(

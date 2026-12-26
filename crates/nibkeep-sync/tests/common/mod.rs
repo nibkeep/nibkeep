@@ -170,20 +170,15 @@ impl Holder for Replica {
 			})
 			.collect();
 		holdings.extend(
-			self.log
-				.wrapped_keys()
-				.map(|(statement, key)| Holding::RecordKey {
-					statement,
-					key: key.clone(),
-				}),
+			(self.log.wrapped_keys().infallible().into_iter())
+				.map(|(statement, key)| Holding::RecordKey { statement, key }),
 		);
 		holdings.extend(
 			self.log
 				.wrapped_blob_keys()
-				.map(|(sealed, key)| Holding::BlobKey {
-					sealed: *sealed,
-					key: key.clone(),
-				}),
+				.infallible()
+				.into_iter()
+				.map(|(sealed, key)| Holding::BlobKey { sealed, key }),
 		);
 		Ok(holdings)
 	}
@@ -200,15 +195,14 @@ impl Holder for Replica {
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
 		let wanted: Vec<Hash> = self
 			.log
-			.wrapped_blob_keys()
-			.map(|(sealed, _)| *sealed)
+			.keyed_blobs()
+			.infallible()
+			.into_iter()
 			.filter(|sealed| {
 				!self.blobs.contains_key(sealed)
 					&& !self.declines.contains(sealed)
 					&& !asked.contains(sealed)
 			})
-			.collect::<BTreeSet<Hash>>()
-			.into_iter()
 			.take(most)
 			.collect();
 		self.asks.push(wanted.len());
@@ -297,9 +291,9 @@ impl Holder for Replica {
 		key: WrappedKey,
 	) -> Result<bool, Infallible> {
 		self.received();
-		let before = self.log.wrapped_keys_of(statement).len();
+		let before = self.log.wrapped_keys_of(statement)?.len();
 		let _ = self.log.receive_wrapped_key(statement, key, &self.keys);
-		Ok(self.log.wrapped_keys_of(statement).len() > before)
+		Ok(self.log.wrapped_keys_of(statement)?.len() > before)
 	}
 
 	fn receive_blob_key(
@@ -309,9 +303,9 @@ impl Holder for Replica {
 		key: WrappedBlobKey,
 	) -> Result<bool, Infallible> {
 		self.received();
-		let before = self.log.wrapped_blob_keys_of(&sealed).to_vec();
+		let before = self.log.wrapped_blob_keys_of(&sealed).infallible();
 		let _ = self.log.receive_blob_key(sealed, key, &self.keys);
-		Ok(self.log.wrapped_blob_keys_of(&sealed) != before.as_slice())
+		Ok(self.log.wrapped_blob_keys_of(&sealed).infallible() != before)
 	}
 
 	fn receive_blob(
@@ -324,7 +318,7 @@ impl Holder for Replica {
 		// A blob takes long to come, and is saved apart, with what came before.
 		self.unsaved.store(0, Ordering::Relaxed);
 		// A blob without its key is not wanted.
-		if self.log.wrapped_blob_keys_of(&sealed).is_empty() {
+		if !self.log.has_blob_key(&sealed).infallible() {
 			return Ok(false);
 		}
 		let mut received = Vec::new();
