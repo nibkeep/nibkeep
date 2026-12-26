@@ -279,9 +279,10 @@ CREATE TABLE packs (                       -- packs that the replica read back, 
     held INTEGER NOT NULL,                 -- 1 if the replica held that copy when it looked last, otherwise 0
     whole INTEGER NOT NULL,                -- 1 if it knew a version by each change that the pack names then;
                                            -- if 0, the pack may cover more by now
-    settled INTEGER,                       -- how many versions the file had when the replica found nothing
-                                           -- spare of it; null if it did not since it read the pack back, or
-                                           -- since a purge
+    settled INTEGER,                       -- what the replica found when it looked last at what the file's
+                                           -- packs make spare: 1 no recipe but sealed blobs, 2 nothing; null
+                                           -- if it did not look since it read the pack back or since a purge,
+                                           -- and in place of 1 once any blob went
     versions BLOB NOT NULL,                -- the statements of the versions that came back, 16 bytes each, in
                                            -- ascending order
     rest BLOB NOT NULL,                    -- likewise, the other versions that the pack covers
@@ -406,7 +407,7 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **Reading.** A replica reads a change from the log file as needed, checking its tag and stored ID each time. It trusts what it decided on accepting the change, which the row records, and never rechecks that or the signature; checking the library does. A change whose tag fails means the file was damaged or tampered with, and whatever was reading it fails rather than guess. So without the replica's unlocked keys, someone who can write the file cannot add or change a change, whatever space keys they hold, even keys of earlier epochs kept by a replica removed from the space.
 
-**Opening.** Opening the log file takes the waiting changes into memory, with the wrapped keys of statements and blobs, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. The rest is read as needed, so opening takes a time that depends on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on the space's size.
+**Opening.** Opening the log file takes the waiting changes into memory, with the wrapped keys of statements and blobs, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. The rest is read as needed, so opening takes a time that depends on how many wrapped keys the space has and on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on how many changes it has.
 
 Checking the library, as `nib verify` does, also checks every change's signature, which finds even a forged one under a valid tag.
 
@@ -536,7 +537,7 @@ Sealed records keep a database from being read without its key, or changed or mo
 
 The state file keeps a space's state and search index on disk, read as needed ([technical design](../Technical-design.md#75-the-state-file)): every ordinary statement that operations asserted, which are superseded, and the indexes of the current ones, which search reads ([technical design](../Technical-design.md#76-search) says what they hold). It is an encrypted database (section 4), and nothing in it is authoritative: it can always be rebuilt from the log. Secret statements never reach it opened; a replica that opens them keeps them in memory.
 
-SQLite's `user_version` holds its format version, 7. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6). The indexes are not part of the version, as SQLite keeps every index of a file in step, whichever program writes: a program that opens a file without one of those below makes it. If it cannot, as on a full disk, it goes on without it, and the next opening tries again.
+SQLite's `user_version` holds its format version, 8. A new file has version 0 until its tables are made, in the transaction that sets it. A file of an earlier version is made anew, and one of a later version is refused (section 1.6). The indexes are not part of the version, as SQLite keeps every index of a file in step, whichever program writes: a program that opens a file without one of those below makes it. If it cannot, as on a full disk, it goes on without it, and the next opening tries again.
 
 ```sql
 CREATE TABLE entities (
@@ -569,6 +570,8 @@ CREATE INDEX statements_by_reference ON statements (field, reference)
     WHERE reference IS NOT NULL;
 CREATE INDEX statements_in_field ON statements (field) WHERE superseded IS NULL;
 CREATE INDEX statements_of_type ON statements (type) WHERE type IS NOT NULL;
+CREATE INDEX packs_of ON statements (entity) WHERE field = 1;
+CREATE INDEX versions_of ON statements (entity) WHERE field = 2;
 CREATE INDEX statements_replaced_by ON statements (replaced_by)
     WHERE replaced_by IS NOT NULL;
 CREATE TABLE contents (
@@ -658,7 +661,7 @@ CREATE INDEX noted_conflicts ON noted_values (entity, field) WHERE conflict = 1;
 
 Changes are named by their numbers in the log file ([section 2](#2-the-log-file)), whose rows there tell their times. Entities, fields, types and statements have numbers of the state file's own, given as it first took each in.
 
-- `entities` holds each entity the file holds anything of, with its ID; `fields` each field, and `types` each type that a statement gave an entity, by name. Lists of entities are ordered by ID, through this table's index of IDs.
+- `entities` holds each entity the file holds anything of, with its ID; `fields` each field, and `types` each type that a statement gave an entity, by name. A new file names two fields already, so that an index can hold the statements of each alone: `std.pack` is number 1, and `std.content` number 2. Lists of entities are ordered by ID, through this table's index of IDs.
 - `statements` holds each statement in a row numbered as it came:
   - its ID, its entity and its field;
   - for a reference, the entity it refers to, and for a value of `org.nibkeep.type`, the type;
@@ -667,7 +670,7 @@ Changes are named by their numbers in the log file ([section 2](#2-the-log-file)
   - `superseded`, null while it is current, or the change of the earliest operation about its entity, or retraction of the earlier form, that superseded it ([Data model](model.md#5-operations));
   - `replaced_by`, the statement that replaced it, by number: the first that the file took in.
 
-  Of changes that asserted it at the same time, the one with the smallest ID counts. Of two different statements with one ID, the one that counts is kept, under the first one's number ([Data model](model.md#6-current-values)). With the times of the changes, the table gives the state at any time: the statements recorded by then, less those superseded by then. The indexes find a statement by its ID, whole, as whoever makes a statement chooses its ID; an entity's statements of a field, the current ones first, so that reading them passes over none of the field's earlier values; the references of a field, and those to one entity; a field's current statements in every entity; what is of a type; and what a statement replaced.
+  Of changes that asserted it at the same time, the one with the smallest ID counts. Of two different statements with one ID, the one that counts is kept, under the first one's number ([Data model](model.md#6-current-values)). With the times of the changes, the table gives the state at any time: the statements recorded by then, less those superseded by then. The indexes find a statement by its ID, whole, as whoever makes a statement chooses its ID; an entity's statements of a field, the current ones first, so that reading them passes over none of the field's earlier values; the references of a field, and those to one entity; a field's current statements in every entity; what is of a type; the packs and the versions of each file, current or not; and what a statement replaced.
 - `contents` holds the value and qualifiers of each current statement, as the canonical CBOR array `[value, qualifiers]` ([Encoding](encoding.md)). When a statement is superseded, its row goes: its content is read from the payload of its change, in the log file, when a history or a past day shows it. So a file saved a thousand times takes a short row in `statements` for each version, and only one content. A reference, or a type, without qualifiers has no row here, as its row in `statements` says it all. With qualifiers it has one, and keeps it when it is superseded. A statement whose content a purge took from the log file since is left out of what is read.
 - `blobs` finds the statements, current or not, whose value is a blob, by the first 8 bytes of `BLAKE3-keyed-hash(key, content hash)`, as a signed big-endian integer, under a key derived with the context `nibkeep 2026-12 contents` from the one that the file's own key is sealed under. What it finds is compared with the statement's own content. As nobody else knows the key, nobody can state many hashes that all lead here to one number. So what else holds a content that a purge is to take, and which contents a file holds or held, is told without reading the other versions.
 - `asserted_again` holds the other changes that asserted a statement under an ID, besides the one in `statements`: the same statement, as devices running one migration at once do ([Data model](model.md#12-migrations)), or another, which only a faulty replica writes. A purge of the statement takes them all, so nothing asserted under its ID comes back ([Log](log.md#7-purging-values)).
@@ -753,7 +756,7 @@ A folder found is the backup only if its `backup.cbor` names it. A look waits at
 3. applies the replica's purges whose wait on the backup is over: purges the replica holds that keep an item purged by the [Log](log.md#7-purging-values), and that an update first brought to the backup as long ago as the backup's wait then, or whose wait their owner ended. What they took away (a purged change's sealed payload, recipe and keys, a purged statement's record key, a purged blob's key) is left out, and a pack that held one is written anew without it. A purged blob, in a pack or a file, goes, unless a pack of another space holds a key for it;
 4. writes, for each such space and group, a pack of the changes, ordered by depth, wrapped record keys and wrapped blob keys that the replica holds and the backup's packs lack, or hold of a change without the payload or the recipe that the replica holds; then the sealed blobs that the backup keeps ([Storage policies](policies.md#6-what-a-replica-keeps)) and lacks and the replica holds, while its drive keeps 1 GiB free after each;
 5. writes the recovery file anew, whole, where a replica would write its own anew ([Identity](identity.md#11-recovery-codes)), and deletes it where no code stands;
-6. in a space whose folder has more than 16 packs smaller than 16 MiB, merges those packs into new ones, written before the old ones are deleted, leaving out items another pack holds, changes another pack holds with their payload, and what is spare on the backup: the recipes and sealed blobs that a pack of a file's versions makes spare ([Files and folders](files.md#6-packs)) which this replica read back, and which the backup holds in a copy that was checked. It deletes the files of sealed blobs that are spare so, in any space. A blob that a pack of another space holds a key for is never spare;
+6. in a space whose folder has more than 16 packs smaller than 16 MiB, merges those packs into new ones, written before the old ones are deleted, leaving out items another pack holds, changes another pack holds with their payload, and what is spare on the backup: the recipes and sealed blobs that a pack of a file's versions makes spare ([Files and folders](files.md#6-packs)) which this replica read back, and which the backup holds in a copy that was checked. It deletes the files of sealed blobs that are spare so, in any space. A blob that a pack of another space holds a key for is never spare. Nor is a blob of a file with a version that no such pack gives and whose recipe this replica no longer has, as the recipe on the backup may name that blob;
 7. checks each blob in a file of its own last read in full 4 weeks before or more, oldest first: read in full against its sealed hash, and again before it counts as damaged. A damaged one is written again from the replica's copy, or moved to `damaged/` if the replica holds none. Each blob in a pack read in step 1 counts as checked then, as does each blob written in step 4 or written again.
 
 While a recovery code stands, or a pack read in step 1 holds the personal space, steps 2 and 4 take it as a space the record names, but write none of its sealed blobs unless the record names it. So a computer that has not yet heard of a code another put on the backup takes the code in and keeps it there.

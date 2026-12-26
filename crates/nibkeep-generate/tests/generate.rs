@@ -1,7 +1,7 @@
 //! Libraries of several rounds: what each round adds, that they are sound, and that a new
 //! replica receives them whole.
 
-use nibkeep_generate::{BOOK, PASSPHRASE, at, generate, passphrase_params};
+use nibkeep_generate::{BOOK, ManyVersions, PASSPHRASE, at, generate, passphrase_params};
 use nibkeep_node::{Joining, Library, NewProtection, Unlocker};
 use nibkeep_testkit::TestRng;
 
@@ -75,4 +75,24 @@ fn a_new_replica_receives_a_generated_library_whole_in_its_first_sync() {
 	assert!(report.is_sound(), "{report:?}");
 	let kept = library.verify(at(3, 1)).expect("verifies");
 	assert_eq!(report.spaces[0].blobs, kept.spaces[0].blobs);
+}
+
+#[test]
+fn a_file_with_many_versions_goes_from_one_device_to_the_other() {
+	let directory = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "many versions");
+	let mut file = ManyVersions::make(&directory.join("devices"), 5);
+	assert_eq!(file.versions(), 5);
+	assert!(!file.pull(), "nothing came yet");
+	file.sync();
+	assert!(file.pull());
+	file.save();
+	assert!(!file.pull(), "the edit is not committed");
+	file.commit();
+	assert!(!file.pull(), "nor synced");
+	file.sync();
+	assert!(file.pull());
+	let mut file = file.reopened();
+	assert!(file.pull(), "both are as they were");
+	assert_eq!(file.versions(), 6);
+	assert_eq!(file.tend_packs(), 0, "too few for a pack");
 }

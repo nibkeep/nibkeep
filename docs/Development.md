@@ -264,6 +264,13 @@ cargo run --release -p nibkeep-generate --bin nibkeep-bench -- --real target/ben
 cargo run --release -p nibkeep-generate --bin nibkeep-bench -- --calibrate target/bench-calibration
 ```
 
+What people do every day with a file must take as long after 20,000 versions of it as after 100 ([versions](Technical-design.md#152-versions)). With `--versions COUNT`, the program makes a file with that many versions in a folder kept by commits, on two devices. It then closes both libraries, opens them again, and times opening the library, telling what changed, committing, syncing, pulling and looking for old versions to pack. Making 20,000 versions takes some eight minutes:
+
+```sh
+cargo run --release -p nibkeep-generate --bin nibkeep-bench -- --versions 100 target/bench-versions-100
+cargo run --release -p nibkeep-generate --bin nibkeep-bench -- --versions 20000 target/bench-versions-20000
+```
+
 `scripts/bench-nib.py` measures the `nib` commands, at 10,007 and 100,007 entities of generated data by default, and prints the medians of each part that `nib --timings` reports, one line of JSON per command. It types the library's passphrase into a terminal of each process's own, a pseudoconsole on Windows, as a person would. Then it pairs an AI agent's copy of the library on the same computer and measures the same work as tool calls of `nib mcp`, which opens the library once, and a burst of a hundred new entities:
 
 ```sh

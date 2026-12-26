@@ -313,9 +313,9 @@ impl<S: Statements> Statements for Kept<'_, S> {
 			if *field == fields::MERGED_INTO {
 				return self.merges(|merges| merges.of.get(&entity));
 			}
-			let mut current = self.current(entity)?.to_vec();
-			current.retain(|recorded| recorded.statement.field == *field);
-			return Ok(current);
+			let current = self.current(entity)?;
+			let of_field = (current.iter()).filter(|recorded| recorded.statement.field == *field);
+			return Ok(of_field.cloned().collect());
 		};
 		let mut current = Vec::new();
 		for held in whole.iter() {

@@ -19,6 +19,7 @@ use super::packs::{By, Which, reads_whole};
 use crate::StoreError;
 use crate::file::Writes;
 use crate::gone::LogChanges;
+use crate::state_file::Listed;
 
 /// What goes with purges, of what versions of files are read from ([`StoredLog::going`],
 /// [`StoredLog::going_with`]).
@@ -659,7 +660,7 @@ impl StoredLog {
 			return Ok(Vec::new());
 		}
 		let changes: LogChanges<'_> = LogChanges::of(&self.log);
-		for (file, _) in self.postings().with_more_than(0, &PACK)? {
+		for (file, _) in self.postings().with_more_than(0, Listed::Packs)? {
 			for pack in packs_of(self.log.state(), &changes, file)? {
 				let mut is_apart = false;
 				for purge in pack

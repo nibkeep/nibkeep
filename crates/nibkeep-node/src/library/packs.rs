@@ -403,8 +403,7 @@ impl Library {
 	/// Lets go of the recipes of a space that packs make spare, and returns how many went.
 	fn drop_spare_recipes(&mut self, space: SpaceId) -> Result<usize, NodeError> {
 		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-		let found = open.stored.packs(&open.keys).spare()?;
-		Ok(open.stored.drop_spare_recipes(&open.keys, &found)?)
+		Ok(open.stored.drop_spare_recipes(&open.keys)?)
 	}
 }
 

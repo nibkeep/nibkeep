@@ -23,8 +23,10 @@ use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Edtf;
 
 mod real;
+mod versions;
 
 pub use real::{ImportError, Imported, Languages, RECIPE, RealData};
+pub use versions::ManyVersions;
 
 /// The passphrase of every generated library. They hold no secrets of anyone's.
 pub const PASSPHRASE: &str = "correct horse battery staple";

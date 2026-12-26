@@ -332,8 +332,36 @@ pub(crate) struct Writes {
 	/// The changes whose recipes went for good by a purge that counts no more, so that the
 	/// replica takes them again.
 	pub(crate) wanted_recipes: Vec<ChangeId>,
-	/// The packs of files that nothing is spare of any more, with how many versions each has.
-	pub(crate) settled_packs: Vec<(StatementId, u64)>,
+	/// The packs of files that the replica looked at, with what it found nothing more of.
+	pub(crate) settled_packs: Vec<(StatementId, Settled)>,
+}
+
+/// What a replica found nothing more of to do without, when it looked at a file whose old
+/// versions it reads from packs. A later version changes nothing about it, as no pack that was
+/// there before gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Settled {
+	/// No recipe of its versions is spare, but sealed blobs are, which go by themselves.
+	Recipes,
+	/// Nothing is.
+	Whole,
+}
+
+impl Settled {
+	const fn code(self) -> i64 {
+		match self {
+			Self::Recipes => 1,
+			Self::Whole => 2,
+		}
+	}
+
+	const fn from_code(code: i64) -> Option<Self> {
+		match code {
+			1 => Some(Self::Recipes),
+			2 => Some(Self::Whole),
+			_ => None,
+		}
+	}
 }
 
 /// What the replica found of a pack of a file's versions, by the statement that refers to it
@@ -350,9 +378,9 @@ pub(crate) struct PackRow {
 	/// Whether the replica knew what each change says that the pack names. If not, the pack may
 	/// cover more versions by now.
 	pub(crate) whole: bool,
-	/// How many versions the file had when its packs made nothing spare any more, if the replica
-	/// looked since it read this one back.
-	pub(crate) settled: Option<u64>,
+	/// What the replica found nothing more of that the file's packs make spare, if it looked
+	/// since it read this one back.
+	pub(crate) settled: Option<Settled>,
 	/// The versions that came back, in ascending order.
 	pub(crate) versions: BTreeSet<StatementId>,
 	/// The other versions that the pack covers.
@@ -609,6 +637,21 @@ impl LogFile {
 	/// Whether the transaction that has begun wrote anything.
 	pub(crate) fn wrote(&self) -> bool {
 		self.in_transaction() && self.wrote.get()
+	}
+
+	/// Begins a transaction for many small reads, which ends with [`LogFile::end_reading`]: with
+	/// one for each, the locks take longer than the reads.
+	pub(crate) fn begin_reading(&self) -> Result<(), StoreError> {
+		self.connection()
+			.execute_batch("BEGIN DEFERRED")
+			.map_err(|error| self.failed(error))
+	}
+
+	/// Ends what [`LogFile::begin_reading`] began, if an error did not end it already.
+	pub(crate) fn end_reading(&self) {
+		if self.in_transaction() {
+			let _ = self.connection().execute_batch("COMMIT");
+		}
 	}
 
 	/// Whether a transaction has begun and not ended.
@@ -1417,8 +1460,7 @@ impl LogFile {
 					row.sealed.map(|sealed| sealed.to_multihash()),
 					row.held,
 					row.whole,
-					row.settled
-						.map(|versions| i64::try_from(versions).unwrap_or(i64::MAX)),
+					row.settled.map(Settled::code),
 					joined(&row.versions),
 					joined(&row.rest),
 					cbor::encode(&Cbor::Array(
@@ -1429,13 +1471,17 @@ impl LogFile {
 				],
 			)?;
 		}
-		for (statement, versions) in &writes.settled_packs {
+		// The blobs that were spare may all have gone now, which the next look tells.
+		if !writes.unheld.is_empty() {
+			self.write(
+				"UPDATE packs SET settled = NULL WHERE settled = ?1",
+				[Settled::Recipes.code()],
+			)?;
+		}
+		for (statement, settled) in &writes.settled_packs {
 			self.write(
 				"UPDATE packs SET settled = ?2 WHERE statement = ?1 AND held = 1",
-				params![
-					statement.as_bytes().as_slice(),
-					i64::try_from(*versions).unwrap_or(i64::MAX)
-				],
+				params![statement.as_bytes().as_slice(), settled.code()],
 			)?;
 		}
 		let spare = writes.spare_recipes.iter().map(|change| (change, false));
@@ -1522,7 +1568,7 @@ impl LogFile {
 				sealed: (sealed.map(|sealed| self.noted(hash(&sealed)))).transpose()?,
 				held,
 				whole,
-				settled: settled.map(i64::unsigned_abs),
+				settled: settled.and_then(Settled::from_code),
 				versions: self.noted(parted(&versions))?,
 				rest: self.noted(parted(&rest))?,
 				changes: (changes.into_iter())
@@ -1544,9 +1590,9 @@ impl LogFile {
 	}
 
 	/// The packs that the replica holds and read back, by the statements that refer to them, each
-	/// with how many versions its file had when nothing was spare any more, if that is known: as
-	/// [`PackRow`] says, without what it holds of each version.
-	pub(crate) fn settled_packs(&self) -> Result<Vec<(StatementId, Option<u64>)>, StoreError> {
+	/// with what is known to be spare no more, as [`PackRow`] says, without what it holds of each
+	/// version.
+	pub(crate) fn settled_packs(&self) -> Result<Vec<(StatementId, Option<Settled>)>, StoreError> {
 		let connection = self.connection();
 		let mut query = connection
 			.prepare_cached("SELECT statement, settled FROM packs WHERE held = 1")
@@ -1561,7 +1607,7 @@ impl LogFile {
 			let (statement, settled) = row.map_err(|error| self.failed(error))?;
 			packs.push((
 				self.noted(statement_id(&statement))?,
-				settled.map(i64::unsigned_abs),
+				settled.and_then(Settled::from_code),
 			));
 		}
 		Ok(packs)

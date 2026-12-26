@@ -21,8 +21,9 @@ use super::purges::Going;
 use super::versions::{ContentReader, Text, With, stated_length};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
-use crate::file::{PackRow, Writes};
+use crate::file::{PackRow, Settled, Writes};
 use crate::gone::LogChanges;
+use crate::state_file::Listed;
 
 /// The most that is hashed to read one pack back.
 const MOST_HASHED: u64 = 64 << 30;
@@ -136,9 +137,6 @@ pub struct Spare {
 	/// The sealed blobs that nothing needs any more, of those that are there, with their
 	/// contents.
 	pub blobs: BTreeMap<Hash, Hash>,
-	/// The packs that the replica holds of files that nothing is spare of, with how many
-	/// versions each file has: [`StoredLog::drop_spare_recipes`] notes them.
-	pub(crate) settled: BTreeMap<StatementId, u64>,
 }
 
 /// Tells of sealed blobs whether something else holds them.
@@ -480,7 +478,7 @@ impl Packs<'_> {
 	pub fn longer_than(&self, most: u64) -> Result<BTreeMap<Hash, bool>, StoreError> {
 		let (mut long, mut short) = (BTreeMap::new(), BTreeSet::new());
 		let storage = self.stored.postings();
-		for (file, _) in storage.with_more_than(0, &PACK)? {
+		for (file, _) in storage.with_more_than(0, Listed::Packs)? {
 			for id in storage.of_field(file, &PACK)? {
 				let value = storage
 					.get(id)?
@@ -556,16 +554,29 @@ impl Packs<'_> {
 
 	/// What the packs of the space's files make spare, together. Of those that the replica
 	/// holds, it leaves out the files that nothing was spare of when it looked last and that got
-	/// no version or pack since, as looking at one reads all of its versions.
+	/// no pack since, nor lost anything to a purge, as looking at one reads all of its versions.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the files cannot be read.
 	pub fn spare(&self) -> Result<Spare, StoreError> {
 		let mut spare = Spare::default();
-		let is_here = matches!(self.view, View::Here);
-		let mut files: BTreeMap<EntityId, Vec<(StatementId, Option<u64>)>> = BTreeMap::new();
-		let rows = if is_here {
+		for file in self.unsettled(Settled::Whole)?.into_keys() {
+			let of_file = self.spare_in(file)?;
+			spare.recipes.extend(of_file.recipes);
+			spare.blobs.extend(of_file.blobs);
+		}
+		Ok(spare)
+	}
+
+	/// The files with packs that are there, with the statements of those packs. Of those that
+	/// the replica holds, it leaves out the files that are known to be settled so far.
+	fn unsettled(
+		&self,
+		so_far: Settled,
+	) -> Result<BTreeMap<EntityId, Vec<StatementId>>, StoreError> {
+		let mut files: BTreeMap<EntityId, (Vec<StatementId>, bool)> = BTreeMap::new();
+		let rows = if matches!(self.view, View::Here) {
 			self.stored.file().settled_packs()?
 		} else {
 			(self.stored.file().pack_rows()?.into_iter())
@@ -575,23 +586,15 @@ impl Packs<'_> {
 		};
 		for (statement, settled) in rows {
 			if let Some(stated) = self.stored.postings().get(statement)? {
-				let file = stated.statement.entity;
-				files.entry(file).or_default().push((statement, settled));
+				let (packs, is_one) = files.entry(stated.statement.entity).or_default();
+				packs.push(statement);
+				*is_one |= settled < Some(so_far);
 			}
 		}
-		for (file, packs) in files {
-			let versions = self.stored.postings().count_held(file, &CONTENT)? as u64;
-			if (packs.iter()).all(|(_, settled)| *settled == Some(versions)) {
-				continue;
-			}
-			let of_file = self.spare_in(file)?;
-			if is_here && of_file == Spare::default() {
-				(spare.settled).extend(packs.iter().map(|(statement, _)| (*statement, versions)));
-			}
-			spare.recipes.extend(of_file.recipes);
-			spare.blobs.extend(of_file.blobs);
-		}
-		Ok(spare)
+		Ok((files.into_iter())
+			.filter(|(_, (_, is_one))| *is_one)
+			.map(|(file, (packs, _))| (file, packs))
+			.collect())
 	}
 }
 
@@ -1042,7 +1045,7 @@ impl StoredLog {
 			.map(|row| (row.statement, row))
 			.collect();
 		let (mut writes, mut read) = (Writes::default(), BTreeSet::new());
-		'files: for (file, _) in self.postings().with_more_than(0, &PACK)? {
+		'files: for (file, _) in self.postings().with_more_than(0, Listed::Packs)? {
 			let changes: LogChanges<'_> = LogChanges::of(&self.log);
 			for pack in packs_of(self.log.state(), &changes, file)? {
 				let before = rows.remove(&pack.statement);
@@ -1225,34 +1228,50 @@ impl StoredLog {
 		Ok(Some(came_back))
 	}
 
-	/// Deletes the spare recipes of these, but those that something needs by now: as packs that
-	/// the replica holds give what they give. Returns how many went. It also notes the files that
-	/// nothing was spare of, so that [`Packs::spare`] leaves them out until they change.
+	/// Deletes the recipes that packs which the replica holds make spare, but those that
+	/// something needs by now. Returns how many went. It also notes the files that none was spare
+	/// of, so that it leaves them out from then on, and [`Packs::spare`] too once no blob is.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the files cannot be read or written.
-	pub fn drop_spare_recipes(
-		&mut self,
-		keys: &SpaceKeys,
-		spare: &Spare,
-	) -> Result<usize, StoreError> {
-		if spare.recipes.is_empty() && spare.settled.is_empty() {
+	pub fn drop_spare_recipes(&mut self, keys: &SpaceKeys) -> Result<usize, StoreError> {
+		let (mut recipes, mut settled_packs) = (BTreeSet::new(), Vec::new());
+		let reloads = self.reloads;
+		let packs = self.packs(keys);
+		for (file, of_file) in packs.unsettled(Settled::Recipes)? {
+			let spare = packs.spare_in(file)?;
+			if spare.recipes.is_empty() {
+				let settled = if spare.blobs.is_empty() {
+					Settled::Whole
+				} else {
+					Settled::Recipes
+				};
+				settled_packs.extend(of_file.into_iter().map(|pack| (pack, settled)));
+			}
+			recipes.extend(spare.recipes);
+		}
+		drop(packs);
+		if recipes.is_empty() && settled_packs.is_empty() {
 			return Ok(0);
 		}
 		self.commit_pending();
 		self.apart(keys, |stored| {
 			let packs = stored.packs(keys);
 			let mut spare_recipes = Vec::new();
-			for change in &spare.recipes {
+			for change in &recipes {
 				if packs.is_recipe_spare(*change.hash())? {
 					spare_recipes.push(*change);
 				}
 			}
 			let dropped = spare_recipes.len();
+			// What another program wrote since, such as a purge, may have made more spare.
+			if stored.reloads != reloads {
+				settled_packs.clear();
+			}
 			let writes = Writes {
 				spare_recipes,
-				settled_packs: spare.settled.clone().into_iter().collect(),
+				settled_packs,
 				..Writes::default()
 			};
 			stored.save(&writes, false, keys)?;
@@ -1314,9 +1333,12 @@ impl StoredLog {
 	///
 	/// Returns an error if the state file cannot be read.
 	pub fn with_versions(&self, least: usize) -> Result<Vec<(EntityId, Counts)>, StoreError> {
-		let packs: BTreeMap<EntityId, usize> =
-			(self.postings().with_more_than(0, &PACK)?.into_iter()).collect();
-		let files = self.postings().with_more_than(least, &CONTENT)?;
+		let packs: BTreeMap<EntityId, usize> = (self
+			.postings()
+			.with_more_than(0, Listed::Packs)?
+			.into_iter())
+		.collect();
+		let files = self.postings().with_more_than(least, Listed::Versions)?;
 		Ok((files.into_iter())
 			.map(|(file, versions)| {
 				let packs = packs.get(&file).copied().unwrap_or(0);

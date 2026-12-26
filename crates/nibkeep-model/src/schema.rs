@@ -899,10 +899,9 @@ fn read_type<S: Statements>(
 		.max()
 		.unwrap_or(1);
 	let mut fields: BTreeMap<FieldName, BTreeMap<EntityId, FieldDef>> = BTreeMap::new();
-	for referrer in state.referrers(entity)? {
+	for referrer in state.referrers_in(entity, &fields::FIELD_OF)? {
 		let field_entity = state.canonical(referrer.entity)?;
-		if referrer.field == fields::FIELD_OF
-			&& let Some((name, field)) = read_field(state, field_entity)?
+		if let Some((name, field)) = read_field(state, field_entity)?
 			&& !fields::is_reserved(&name)
 		{
 			fields.entry(name).or_default().insert(field_entity, field);
