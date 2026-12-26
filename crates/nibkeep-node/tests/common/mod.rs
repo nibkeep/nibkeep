@@ -21,6 +21,13 @@ use nibkeep_node::{
 };
 use nibkeep_testkit::TestRng;
 
+/// Whether the file system numbers files for good, so that one that moved is known by its
+/// number: not on Android, whose F2FS does not say when a file was made, so that a number
+/// given again cannot be told ([technical design: places]).
+///
+/// [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
+pub(crate) const FILES_HAVE_NUMBERS: bool = cfg!(not(target_os = "android"));
+
 /// Pairs a new replica in `directory`, on a device named `device`, with `sponsor`, which
 /// shows `shown`, while the new one types `typed`, over connections on localhost.
 pub(crate) fn pair_named(
