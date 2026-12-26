@@ -73,8 +73,8 @@ pub use library::places::{
 	FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder, Keeping, KeptInStep,
 	MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage,
 	PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository,
-	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, ToClone, Updated,
-	Written, is_safe_path, path_in_place,
+	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, TakenAway, ToClone,
+	Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
@@ -110,7 +110,7 @@ pub use network::{
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::PassphraseParams;
-pub use nibkeep_files::Kind;
+pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
 pub use nibkeep_log::list::Member;

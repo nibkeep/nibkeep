@@ -776,6 +776,34 @@ fn a_place_becomes_one_on_demand_and_back_only_where_nothing_is_lost() {
 }
 
 #[test]
+fn files_go_from_the_disk_with_their_folder_whether_or_not_their_content_is_there() {
+	let files: [(&str, &[u8]); 2] = [("a.txt", b"a\n"), ("in/b.txt", b"b\n")];
+	let mut test = OnDemand::new("taken away", &files);
+	test.show();
+	let library = &test.devices.libraries[DESK];
+	let place = (test.devices.roots[DESK].clone(), PlaceMode::OnDemand);
+	let places = library.places(library.personal_space()).expect("lists");
+	assert_eq!(places, [(test.devices.folder, place)].into());
+	// Both a file written here, whose content is there, and those that are away.
+	test.devices.write(DESK, "here.txt", b"here\n");
+	test.pass(DESK);
+	assert_eq!(test.away("here.txt"), None);
+	let at = test.devices.tick();
+	let library = &mut test.devices.libraries[DESK];
+	let personal = library.personal_space();
+	let taken = library
+		.take_away_place(personal, test.devices.folder, at, &mut test.devices.rng)
+		.expect("takes it away");
+	assert_eq!((taken.removed, taken.left), (3, Vec::new()));
+	assert_empty!(library.places(personal).expect("lists"));
+	assert_empty!(test.devices.files(DESK));
+	test.devices.sync_all();
+	let kept = test.pass(LAPTOP);
+	assert_empty!(kept.updated.deleted);
+	assert_eq!(kept.updated.written, ["here.txt"]);
+}
+
+#[test]
 fn an_emptied_folder_gets_its_files_back() {
 	let files: [(&str, &[u8]); 2] = [("a.txt", b"a\n"), ("in/b.txt", b"b\n")];
 	let mut test = OnDemand::new("emptied", &files);

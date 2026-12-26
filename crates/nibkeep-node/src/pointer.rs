@@ -345,6 +345,15 @@ pub fn write(root: &Path, library: &Path) -> Result<PathBuf, PointerError> {
 	Ok(file)
 }
 
+/// Deletes the `.nib` file in the folder `root` if it names the library in `library`, which
+/// keeps nothing there any more.
+pub(crate) fn take_away(root: &Path, library: &Path) {
+	if names(root, &resolved_as_far_as_it_exists(library.to_owned())) {
+		// One that stays is refused as one that leads astray, so nothing comes of it.
+		let _ = fs::remove_file(root.join(LIBRARY_DATA));
+	}
+}
+
 /// What [`settle`] did in a place.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Settled {

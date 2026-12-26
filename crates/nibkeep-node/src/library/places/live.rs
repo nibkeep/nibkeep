@@ -77,6 +77,22 @@ impl Library {
 			.collect())
 	}
 
+	/// The places of a space on this device, whether or not they are there now: where each
+	/// folder's is, and how it keeps in step.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library does not hold the space, or its places cannot be read.
+	pub fn places(
+		&self,
+		space: SpaceId,
+	) -> Result<BTreeMap<EntityId, (PathBuf, PlaceMode)>, NodeError> {
+		let places = self.places_here(space)?;
+		Ok((places.into_iter())
+			.map(|(folder, kept)| (folder, (kept.directory, kept.mode)))
+			.collect())
+	}
+
 	/// Whether a folder of any space has a live place on this device, which the program that
 	/// holds the sync role keeps in step, also where the library is on no other device.
 	///

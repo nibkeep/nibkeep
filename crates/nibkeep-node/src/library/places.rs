@@ -29,6 +29,7 @@ mod repositories;
 mod resolve;
 mod secrecy;
 mod state;
+mod taking_away;
 mod update;
 mod walk;
 mod write;
@@ -78,6 +79,7 @@ pub use self::on_demand::PlaceholderName;
 pub use self::pace::Paces;
 pub use self::paths::is_safe_path;
 pub use self::resolve::{PlaceStage, PlaceStages, Resolution, Resolved, StageHolds};
+pub use self::taking_away::TakenAway;
 pub use self::update::Updated;
 pub use self::write::{CopiesRemoved, Reverted, Written};
 

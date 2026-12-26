@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
-	FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-	FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
-	FindNextChangeNotification,
+	FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+	FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+	FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -36,11 +36,34 @@ impl FolderWatch {
 	///
 	/// What Windows says if no folder is there, or if its file system tells nothing.
 	pub fn new(path: &Path) -> io::Result<Self> {
+		Self::hearing(
+			path,
+			FILE_NOTIFY_CHANGE_FILE_NAME
+				| FILE_NOTIFY_CHANGE_DIR_NAME
+				| FILE_NOTIFY_CHANGE_SIZE
+				| FILE_NOTIFY_CHANGE_LAST_WRITE,
+		)
+	}
+
+	/// Begins to listen to the folder at `path` for what [`FolderWatch::new`] hears, and for
+	/// marks on files, such as that the person keeps one always on this device.
+	///
+	/// # Errors
+	///
+	/// As [`FolderWatch::new`].
+	pub fn with_marks(path: &Path) -> io::Result<Self> {
+		Self::hearing(
+			path,
+			FILE_NOTIFY_CHANGE_FILE_NAME
+				| FILE_NOTIFY_CHANGE_DIR_NAME
+				| FILE_NOTIFY_CHANGE_SIZE
+				| FILE_NOTIFY_CHANGE_LAST_WRITE
+				| FILE_NOTIFY_CHANGE_ATTRIBUTES,
+		)
+	}
+
+	fn hearing(path: &Path, changes: FILE_NOTIFY_CHANGE) -> io::Result<Self> {
 		let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-		let changes = FILE_NOTIFY_CHANGE_FILE_NAME
-			| FILE_NOTIFY_CHANGE_DIR_NAME
-			| FILE_NOTIFY_CHANGE_SIZE
-			| FILE_NOTIFY_CHANGE_LAST_WRITE;
 		// SAFETY: `path` ends in a zero and lives through the call, which keeps no pointer.
 		let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 1, changes) };
 		if handle == INVALID_HANDLE_VALUE || handle.is_null() {
@@ -87,6 +110,36 @@ mod tests {
 	use super::*;
 
 	const SOON: Duration = Duration::from_secs(5);
+
+	#[test]
+	fn a_mark_on_a_file_is_heard_only_if_asked_for() {
+		let folder =
+			std::env::temp_dir().join(format!("nibkeep-drives-marks-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&folder);
+		fs::create_dir_all(folder.join("in")).expect("makes the folders");
+		let file = folder.join("in/a.txt");
+		fs::write(&file, "a").expect("writes");
+		let (plain, marks) = (
+			FolderWatch::new(&folder).expect("listens"),
+			FolderWatch::with_marks(&folder).expect("listens"),
+		);
+		for watch in [&plain, &marks] {
+			while watch.changed(Duration::from_millis(300)).expect("asks") {}
+		}
+		let mut permissions = fs::metadata(&file).expect("a file").permissions();
+		permissions.set_readonly(true);
+		fs::set_permissions(&file, permissions.clone()).expect("marks it");
+		assert!(marks.changed(SOON).expect("asks"));
+		assert!(!plain.changed(Duration::from_millis(300)).expect("asks"));
+		drop((plain, marks));
+		#[expect(
+			clippy::permissions_set_readonly_false,
+			reason = "this is Windows, where it lets the file be deleted"
+		)]
+		permissions.set_readonly(false);
+		fs::set_permissions(&file, permissions).expect("unmarks it");
+		fs::remove_dir_all(&folder).expect("cleans up");
+	}
 
 	#[test]
 	fn a_change_at_any_depth_is_heard_and_reading_is_none() {

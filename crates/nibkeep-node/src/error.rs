@@ -350,6 +350,9 @@ pub enum NodeError {
 		if .0.len() == 1 { "it" } else { "them" }
 	)]
 	PlaceUnsettled(Vec<String>),
+	/// A place to take off this device while changes in it are not recorded, by path.
+	#[error("changes at {} are not recorded in the space yet", .0.join(", "))]
+	PlaceNotRecorded(Vec<String>),
 	/// A place by commits, which nothing keeps in step by itself: a commit records what
 	/// changed in it, and a pull writes what arrived.
 	#[error("the place of {0} on this device is kept by commits, not live")]

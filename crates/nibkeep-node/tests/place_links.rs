@@ -197,6 +197,24 @@ fn assert_link(at: &Path, to: &Path) {
 	assert_eq!(fs::read_link(at).expect("reads the link"), to);
 }
 
+#[test]
+fn taking_a_folder_away_takes_the_link_to_one_with_its_own_place_and_not_that() {
+	let mut nested = Nested::new("taken away");
+	let site = nested.keep(nested.site, "site");
+	let work = nested.keep(nested.work, "work");
+	nested.assert_in_step(nested.work, &[("Site", &site)]);
+	let at = nested.tick();
+	let taken = nested
+		.library
+		.take_away_place(nested.personal, nested.work, at, &mut nested.rng)
+		.expect("takes it away");
+	assert_empty!(taken.left);
+	assert_eq!(fs::read_dir(&work).expect("lists").count(), 0);
+	assert!(site.join("css/all.css").is_file());
+	nested.assert_in_step(nested.site, &[]);
+	assert_eq!(nested.paths(nested.work).len(), 3);
+}
+
 /// Removes a link to a folder, and nothing behind it.
 fn remove_link(at: &Path) {
 	assert!(is_link(at));

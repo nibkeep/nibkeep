@@ -56,6 +56,7 @@ mod place_live;
 mod place_on_demand;
 mod place_pictures;
 mod place_secrets;
+mod place_taken_away;
 mod places;
 mod planner;
 mod plugins;

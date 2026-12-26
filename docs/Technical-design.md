@@ -1284,7 +1284,7 @@ flowchart LR
 - **At its end a pass names what was saved,** and the index notes which files have their names, so later passes ask about no other.
 - **Deletions wait 10 seconds** after the last file went, not 2. When an app stops showing a folder, Windows first takes the files that are away, one by one, and only then says that the folder is not registered. In a trial it took 4,000 files in 1.5 seconds, and called the folder registered until the end. A pass that finds the folder not registered records nothing and says so.
 - **An emptied folder gets its files back,** as placeholders. Any other live place whose files are all gone waits for the person, as its drive may be away. Here Windows still knows the folder, so nothing is away, and to write the files again takes no space.
-- **An app that stops showing a folder ends its place first** (`Library::end_place`). Its files are the person's own from then on.
+- **An app takes a folder away through the library** (`Library::take_away_place`), once all in it is recorded. The library ends the place first, so that no pass takes what follows for deletions. Then it removes the files whose content it holds, and leaves what is not the space's. The app then has the system forget the folder. Where the files are to stay as the person's own, it ends the place alone (`Library::end_place`).
 - **The mode changes** to or from `on-demand` only in a registered folder, and from it only once every file has its content on the disk.
 - **A folder that an earlier place showed** is taken in as it is: the names tell which files are at which versions, and nothing is read.
 - **What the disk frees** is the app's part too: which files give their space back, and when.
