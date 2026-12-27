@@ -286,14 +286,64 @@ edited    plan.md
 
 "#]]);
 	in_folder(&desktop, &on_desktop, &["restore", "plan.md"]).ok();
+	let plan = || fs::read_to_string(on_desktop.join("plan.md")).expect("reads");
+	assert_eq!(plan(), "Plan\n");
+	// What it wrote over is kept as a save, and comes back.
+	in_folder(&desktop, &on_desktop, &["log", "--saves", "plan.md"])
+		.ok()
+		.stdout_eq(str![[r#"
+save:2  [TIME]  plan.md, 8 bytes
+
+"#]]);
+	in_folder(&desktop, &on_desktop, &["restore", "save:2"]).ok();
+	assert_eq!(plan(), "My plan\n");
+}
+
+#[test]
+#[ignore = "end-to-end: cargo end-to-end"]
+fn what_a_computer_did_not_commit_comes_back_on_the_other() {
+	let test = EndToEnd::new("drafts on the other computer");
+	let (laptop, desktop) = paired(&test);
+	let notes = laptop.library().join("notes");
+	write(&notes, "notes.md", b"# Notes\n");
+	laptop
+		.nib(&["init", "notes", "--yes", "--message", "Start"])
+		.ok();
+	synced(&laptop, &desktop).ok();
+	desktop.nib(&["clone", "notes", "notes"]).ok();
+	let on_desktop = desktop.library().join("notes");
+
+	// Edited and synced, but not committed.
+	write(&notes, "notes.md", b"# Notes\nHalf done\n");
+	write(&notes, "new.md", b"New\n");
+	in_folder(&laptop, &notes, &["status"]).ok();
+	synced(&laptop, &desktop).ok();
+
+	in_folder(&desktop, &on_desktop, &["pull"]).ok();
 	assert_eq!(
-		fs::read_to_string(on_desktop.join("plan.md")).expect("reads"),
-		"Plan\n"
+		fs::read_to_string(on_desktop.join("notes.md")).expect("reads"),
+		"# Notes\n"
 	);
-	assert_eq!(
-		fs::read_to_string(on_desktop.join("plan.md.orig")).expect("reads"),
-		"My plan\n"
-	);
+	in_folder(&desktop, &on_desktop, &["log", "--saves"])
+		.ok()
+		.stdout_eq(str![[r#"
+save:1@laptop  [TIME]  new.md, 4 bytes
+save:2@laptop  [TIME]  notes.md, 18 bytes
+
+"#]]);
+	in_folder(&desktop, &on_desktop, &["restore", "save:1@laptop"]).ok();
+	in_folder(&desktop, &on_desktop, &["restore", "save:2@laptop"]).ok();
+	assert_eq!(files(&on_desktop), files(&notes));
+
+	// Once it is committed there, nothing is left to bring back.
+	in_folder(&laptop, &notes, &["commit", "--message", "Done"]).ok();
+	synced(&laptop, &desktop).ok();
+	in_folder(&desktop, &on_desktop, &["log", "--saves"])
+		.ok()
+		.stdout_eq(str![[r#"
+No saves are kept
+
+"#]]);
 }
 
 #[test]

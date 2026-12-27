@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::time::Duration;
 
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -23,6 +24,10 @@ use crate::NodeError;
 use crate::library::places::index::SecretVersions;
 use crate::library::places::paths::is_safe_path;
 use crate::library::{Library, MAX_DRIFT_MILLIS};
+
+/// How long a sync waits for the program that works in the places, as the holder of the sync
+/// role does for a moment when it begins, before it goes on without telling of new drafts.
+const WAITS: Duration = Duration::from_secs(3);
 
 /// The context of the key that the drafts are encrypted under on this device.
 const CONTEXT: &str = "nibkeep 2026-12 kept drafts";
@@ -285,8 +290,8 @@ impl Library {
 	}
 
 	/// Tells the drafts of each space of this device anew where they changed, and settles those
-	/// that it keeps of the user's others, before the personal space syncs. A space whose
-	/// places another program works in now waits for the next sync.
+	/// that it keeps of the user's others, before the personal space syncs. While another program
+	/// works in the places for longer than [`WAITS`], they wait for the next sync.
 	pub(crate) fn refresh_drafts(
 		&self,
 		wall_millis: u64,
@@ -295,9 +300,13 @@ impl Library {
 		if !self.tells_drafts()? {
 			return Ok(());
 		}
-		for &space in self.spaces.keys() {
-			// What fails in one space keeps no other from it.
-			let _ = self.tell_own_drafts(space, wall_millis, rng);
+		if (self.has_saves() || self.has_drafts())
+			&& let Some(_locked) = self.lock_places_within(WAITS)?
+		{
+			for &space in self.spaces.keys() {
+				// What fails in one space keeps no other from it.
+				let _ = self.tell_own_drafts(space, wall_millis, rng);
+			}
 		}
 		let spaces: BTreeSet<SpaceId> = (self.records_of_drafts()?.iter())
 			.map(|kept| kept.of.space)
@@ -309,16 +318,13 @@ impl Library {
 	}
 
 	/// Issues the record of this device's own drafts in a space, if they are others than the
-	/// last one tells.
+	/// last one tells. The caller holds the lock of the places.
 	fn tell_own_drafts(
 		&self,
 		space: SpaceId,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let Some(_locked) = self.try_lock_places()? else {
-			return Ok(());
-		};
 		let Some(untold) = self.untold_drafts(space)? else {
 			return Ok(());
 		};

@@ -4,8 +4,11 @@
 //!
 //! [technical design: drafts on the person's other devices]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1511-drafts-on-the-persons-other-devices
 
+use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::VerifyingKey;
@@ -144,6 +147,23 @@ fn the_other_devices_have_what_is_not_committed_until_it_is() {
 	devices.commit(LAPTOP);
 	devices.sync(LAPTOP, DESK);
 	assert_empty!(told(&devices, DESK));
+}
+
+/// As while the holder of the sync role looks at the places, which it does as it begins.
+#[test]
+fn a_sync_waits_a_moment_for_the_program_that_works_in_the_places() {
+	let mut devices = Devices::new("drafts while a pass runs", 2, FILES);
+	save(&devices, LAPTOP, "a.md", "a, edited\n");
+	let lock = devices.libraries[LAPTOP].directory().join("places.lock");
+	let lock = File::open(lock).expect("opens");
+	lock.lock().expect("locks");
+	let pass = thread::spawn(move || {
+		thread::sleep(Duration::from_millis(400));
+		lock.unlock().expect("unlocks");
+	});
+	devices.sync(LAPTOP, DESK);
+	pass.join().expect("ends");
+	assert_eq!(told(&devices, DESK), expected(&[("a.md", "a, edited\n")]));
 }
 
 #[test]

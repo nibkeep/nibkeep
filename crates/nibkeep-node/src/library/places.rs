@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -1883,6 +1884,19 @@ impl Library {
 			Ok(()) => Ok(Some(file)),
 			Err(std::fs::TryLockError::WouldBlock) => Ok(None),
 			Err(std::fs::TryLockError::Error(error)) => Err(NodeError::file(&path)(error)),
+		}
+	}
+
+	/// Takes the lock of this replica's folders as [`Library::try_lock_places`] does, but waits
+	/// up to `most` for the program that holds it.
+	fn lock_places_within(&self, most: Duration) -> Result<Option<LockFile>, NodeError> {
+		let until = Instant::now() + most;
+		loop {
+			let locked = self.try_lock_places()?;
+			if locked.is_some() || Instant::now() >= until {
+				return Ok(locked);
+			}
+			std::thread::sleep(Duration::from_millis(20));
 		}
 	}
 

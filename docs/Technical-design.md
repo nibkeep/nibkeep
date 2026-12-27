@@ -1325,7 +1325,7 @@ flowchart LR
 ```
 
 - **One record for each space and device** ([specification](spec/log.md#12-drafts)), signed, sealed with the personal space's key, and synced with that space. A newer one replaces it, so no history of drafts builds up. Contents are sealed apart, each under a key of its own, so a new record sends only what changed. *Not chosen:* changes in the space's log, as each would stay for good, and in a shared space go to every member.
-- **When.** Each sync brings the record up to date first. The holder of the [sync role](#105-the-sync-role) syncs with the person's devices on the network once new saves rest, at most every 5 minutes. A device that is away gets the record as it appears.
+- **When.** Each sync brings the record up to date first, and waits up to 3 seconds for a program that works in the folders. The holder of the [sync role](#105-the-sync-role) syncs with the person's devices on the network once new saves rest, at most every 5 minutes. A device that is away gets the record as it appears.
 - **Whom.** Only devices that sync the space themselves are told of its drafts, and no AI agent's replica is, nor tells of any.
 - **Seen as saves are.** `nib log --saves` lists them with the device, as `save:12@laptop`, and `nib show`, `diff`, `restore` and `purge` take that name. A restore writes one into the copy of the folder that is here, for the person to commit.
 - **They go once they are committed,** as the device's next record leaves them out. One that a person deletes elsewhere comes back as long as its own device has it.
