@@ -2,7 +2,7 @@
 
 - **Version:** 3
 
-Version 3 keeps the history in much less room: a new layout of the log file (section 2) and of the state file (section 5), recipes and packs of files' versions beside whole blobs, and small blobs as rows of a database (section 3). It also keeps what a device knows of its places in a new index (section 1.5). Engines that know only version 2 can read none of it, so the version of a replica's stored files is 2 from then on (section 1.6).
+Version 3 keeps the history in much less room: a new layout of the log file (section 2) and of the state file (section 5), recipes and packs of files' versions beside whole blobs, and small blobs as rows of a database (section 3). It also keeps what a device knows of its places in a new index (section 1.5), and what programs save in them (section 1.8). Engines that know only version 2 can read none of it, so the version of a replica's stored files is 2 from then on (section 1.6).
 
 Version 2 adds the mark `damage` in a space's folder, which says that a program found the space's log file or state file damaged, for one that has the space alone to repair it (section 2). Engines of version 1 read and write what version 2 stores, and leave the mark as it is, so a replica's stored files stay at version 1 (section 1.6).
 
@@ -30,6 +30,7 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `sync.lock`, `sync.lent`, `sync.sqlite` | The replica's sync role, the network lent to pair, and what the holder records ([Sync](sync.md#5-the-sync-role)) |
 | `in-use`, `in-use.lock`, `in-use.gate` | On a drive without a journal, the guard against its removal while the replica is open (section 1.3) |
 | `places.sqlite`, `places.lock` | The index of the replica's places, and the lock that recording and writing them take (section 1.5) |
+| `saves.sqlite`, `saves/`, `saves.damaged/` | What programs saved in the replica's places, and the large contents of that, sealed, a file each; and what was moved aside as it was damaged (section 1.8) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
 | `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, and to move one aside after a check ([section 3](#3-blobs)) |
 | `blobs.damaged`, `blobs.repaired` | There from when a program found `blobs.sqlite` damaged until it is repaired, empty; and the new one that a repair writes ([section 3](#3-blobs)) |
@@ -178,11 +179,37 @@ A replica drops a space other than the personal one when the person asks on its 
 
 1. the unchanged copies of the space's checkouts on its device, as their hashes tell;
 2. under `blobs.lock` (section 3), the files of the space's sealed blobs and their damaged copies aside, except those that another space of the replica keeps a key for;
-3. the space's secrets keys, where the secrets compartment is open, else after a later sync while it is;
-4. the space's keys in the key file, which is written whole and synced ([Key file](keys.md));
-5. everything in the space's folder but `dropping`, then `dropping`, then the folder.
+3. the saves of the space's places (section 1.8);
+4. the space's secrets keys, where the secrets compartment is open, else after a later sync while it is;
+5. the space's keys in the key file, which is written whole and synced ([Key file](keys.md));
+6. everything in the space's folder but `dropping`, then `dropping`, then the folder.
 
 The keys go before the log, as a key without its log keeps the library from opening. A power cut may stop the deletion after the keys went, so a replica that opens deletes, in the same order, each folder in `spaces/` that holds `dropping` and whose space the key file holds no key of. A replica that takes the space back before it stated its choice deletes `dropping`.
+
+### 1.8 Saves
+
+A replica keeps what programs save in its places ([technical design](../Technical-design.md#1510-kept-saves)) to itself, in `saves.sqlite`, an encrypted database (section 4) under the key derived from its storage key with the context `nibkeep 2026-12 saves`, with SQLite's `user_version` 1. It is never synced, and neither names what a space holds nor is named there. A replica without it has kept no save.
+
+| Table | Content |
+| --- | --- |
+| `saves` | Each save, by a number that no other save gets: its space, the place's folder, its path in the place and, once the space has the file, its entity; when it was found; its `kind`, 0 for a file, 1 for a link and 2 for a secret file; a row of `contents`, or a link's target; the executable bit; the size and modification time of the copy, with when it was read; in `builds_on`, the hashes of the contents of the versions it was edited from, one after another; and `past`, 1 once a version was recorded after it, with the hash of the content of that version of its file, if there is one, in `became` |
+| `contents` | Each content once, by its hash: its length, how many bytes it takes, its `form`, and what the form needs. `old` is 1 only within a purge |
+| `made_of` | For each content that is not whole, the rows that it is read from |
+| `tried` | For each file, how much its old contents took when a pack of them saved too little; the next is tried at twice that |
+
+| `form` | How the content is stored |
+| --- | --- |
+| 0 | Whole, in `bytes`, up to 1 MiB |
+| 1 | Whole, as a sealed blob, compressed in blocks ([Cryptography](crypto.md#6-sealed-blobs)), in the file of `saves/` that `file` names, under the random key in `key` |
+| 2 | By the recipe in `bytes` ([Files and folders](files.md#5-where-a-content-comes-from)), over the rows of `made_of` |
+| 3 | In the pack that is its row of `made_of` ([Files and folders](files.md#6-packs)) |
+
+`bytes` starts with a byte that says how the rest is stored: 1 as one Zstandard frame, 0 as it is.
+
+- **A secret file** is kept as one HPKE message ([Cryptography](crypto.md#5-sealing-to-a-public-key)) to the replica's own secrets encryption key ([Identity](identity.md#6-secrets)), so that it can be kept while the secrets are locked and read only while they are unlocked. Its hash is that of the message, and its content is never told from another's.
+- **Writing.** Whoever writes holds `places.lock`. A file of `saves/` is on the disk before the row that names it is saved, and is deleted after the row is gone; a file that no row names is left from a crash, and is deleted.
+- **Purging.** The saves that a purge takes go in one transaction, in which every save that shares text with them is written anew without them. The database overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is.
+- **A damaged database** is moved, with `saves/`, to `saves.damaged/`, or the first free of `saves.damaged-2/` and on, and a new one is made: no save made before is known then, and nothing of any space is lost. A replica that takes in a purge, or drops a space, deletes what was moved, as nothing tells what is in it.
 
 ## 2. The log file
 

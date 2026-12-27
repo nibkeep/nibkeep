@@ -14,6 +14,7 @@ mod power_loss;
 mod purges;
 mod recipes;
 mod repair;
+mod saves;
 mod search;
 mod several;
 mod small_blobs;

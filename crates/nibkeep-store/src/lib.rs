@@ -19,6 +19,7 @@ mod lines;
 mod lock;
 mod rows;
 mod salvage;
+mod saves;
 mod small;
 mod state_file;
 mod stored;
@@ -33,6 +34,7 @@ pub use error::StoreError;
 pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use gone::LogChanges;
 pub use index::{Found, holds_words};
+pub use saves::{Keeping, Kept, Looks, Save, SaveId, Saved, SavedContent, Saves, ToKeep};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{
