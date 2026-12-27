@@ -463,7 +463,8 @@ pub enum Command {
 	/// Shows an entity, found by its ID, a prefix of its ID, or its name.
 	///
 	/// Of a folder's revision it shows what it changed too, and so it does of a save, such as
-	/// `save:12`, as nib log --saves names those that this device keeps.
+	/// `save:12`, as nib log --saves names those that this device keeps, and those of your
+	/// other devices.
 	Show {
 		/// The entity.
 		entity: String,
@@ -600,9 +601,9 @@ pub enum Command {
 	/// versions of a file by their hashes; its other versions stay. What else their changes
 	/// held stays, and what they replaced stays replaced. Without --yes, it says what it would
 	/// purge, and purges nothing. With --behind and no entity, lists what moves left behind and
-	/// asked you to purge, as an admin of its space. It also purges saves, which this device
-	/// alone keeps, by the names that nib log --saves shows; a file that still holds one is
-	/// kept again.
+	/// asked you to purge, as an admin of its space. It also purges saves, by the names that
+	/// nib log --saves shows, on this device and, as they sync, on your others; a file that
+	/// still holds one is kept again.
 	Purge {
 		/// The entity, or a save, such as `save:12`.
 		#[arg(required_unless_present = "behind")]
@@ -2829,6 +2830,11 @@ pub enum CliError {
 	/// `nib restore` given a file and a save of another.
 	#[error("{0} is of {1}")]
 	SaveOfAnother(String, String),
+	/// A save of another device, by a name that none has that told this one of any.
+	#[error(
+		"no device named {0} told this one of what it has not committed: nib log --saves lists what your others did"
+	)]
+	NoDeviceOfSaves(String),
 	/// `nib purge` given a save with something else.
 	#[error("nib purge takes saves, such as save:12, alone")]
 	PurgeOfSaves,
@@ -5806,7 +5812,7 @@ fn show_command<E: Environment>(
 ) -> Result<(), CliError> {
 	let context = unified.unwrap_or(nibkeep_node::DIFF_CONTEXT);
 	if let Some(save) = saves::named(reference) {
-		return saves::show(library, save, (context, colors, json), environment, output);
+		return saves::show(library, &save, (context, colors, json), environment, output);
 	}
 	let (space, entity) = library.locate_or_deleted(reference)?;
 	let Some(diff) = library.revision_diff_with_context(space, entity, (false, context))? else {
@@ -6037,7 +6043,7 @@ fn verify_command<E: Environment>(
 			.problems
 			.iter()
 			.any(|problem| matches!(problem, nibkeep_node::Problem::DamagedBlob(_)))
-	});
+	}) || report.saves.drafts_damaged > 0;
 	if set_aside && let Ok(records) = library.sync_records(UnwrapErr(SysRng)) {
 		let _ = records.ask(None, environment.now());
 	}
@@ -9678,8 +9684,13 @@ fn purge_or_list<E: Environment>(
 		return behind_command(library, cli, output);
 	};
 	if let Some(save) = saves::named(entity).filter(|_| !behind) {
-		let zone = environment.time_zone();
-		return saves::purge(library, (save, values, *yes), cli.json, &zone, output);
+		return saves::purge(
+			library,
+			(&save, values, *yes),
+			cli.json,
+			environment,
+			output,
+		);
 	}
 	if values.is_empty() && !behind {
 		return Err(CliError::PurgeOfNothing);

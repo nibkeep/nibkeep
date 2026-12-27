@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nibkeep_base::{Hash, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -417,6 +417,20 @@ impl<'a> Contents<'a> {
 		};
 		let reader = reader.ok_or_else(|| damaged("a pack of kept saves lacks one"))?;
 		Ok(Source::Packed(Box::new(reader)))
+	}
+
+	/// The file that holds a content whole, with its key, if one does.
+	pub(super) fn sealed_file(&self, hash: &Hash) -> Result<Option<(PathBuf, Key)>, StoreError> {
+		let Some(id) = self.id_of(hash)? else {
+			return Ok(None);
+		};
+		let stored = self.stored(id)?;
+		Ok(match (stored.form, stored.file, stored.key) {
+			(FORM_FILE, Some(file), Some(key)) => {
+				Some((self.files.join(file), Key::from_bytes(key)))
+			}
+			_ => None,
+		})
 	}
 
 	/// A reader of a content that is stored whole.

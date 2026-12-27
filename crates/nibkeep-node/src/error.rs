@@ -467,6 +467,10 @@ pub enum NodeError {
 	/// A save that this device does not keep, or no longer, or that holds no file.
 	#[error("this device keeps no save {0} of a file")]
 	NoSave(SaveId),
+	/// A save that no other device told this one of, or tells of no more, or whose content has
+	/// not come.
+	#[error("this device holds no save {0} of that other device, or its content is yet to come")]
+	NoSaveOf(SaveId),
 	/// A save of a secret file, sealed for secrets that this device set up anew since.
 	#[error("this device's secrets were set up anew since save {0} was kept, and do not open it")]
 	SealedBefore(SaveId),

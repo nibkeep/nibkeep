@@ -46,6 +46,7 @@ mod place_apart;
 mod place_conflicts;
 mod place_crashes;
 mod place_devices;
+mod place_drafts;
 mod place_git;
 mod place_history;
 mod place_homes;

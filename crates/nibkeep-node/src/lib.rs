@@ -109,7 +109,7 @@ pub use network::{
 	join_space, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
-pub use nibkeep_crypto::PassphraseParams;
+pub use nibkeep_crypto::{KeyId, PassphraseParams};
 pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;

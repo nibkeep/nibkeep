@@ -94,6 +94,9 @@ pub enum LogError {
 	/// ([`AccountPage`](crate::AccountPage)).
 	#[error("an account of copies does not read: {0}")]
 	Account(&'static str),
+	/// A record of drafts does not read ([`DraftsRecord`](crate::drafts::DraftsRecord)).
+	#[error("a record of drafts does not read: {0}")]
+	Drafts(&'static str),
 	/// The change's timestamp is too far ahead of the wall clock, or the clock has run out
 	/// of timestamps.
 	#[error(transparent)]

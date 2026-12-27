@@ -2099,6 +2099,10 @@ fn report_json(report: &Report) -> serde_json::Value {
 		"saves": {
 			"checked": report.saves.checked,
 			"damaged": report.saves.damaged.iter().map(damaged_save_json).collect::<Vec<_>>(),
+			"of_other_devices": {
+				"checked": report.saves.of_drafts,
+				"damaged": report.saves.drafts_damaged,
+			},
 			"failed": report.saves.failed,
 		},
 	})
@@ -2127,6 +2131,18 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 			output,
 			"{name}, of {}, is damaged and does not come back; nib purge {name} --yes deletes it",
 			shown(&save.path),
+		)?;
+	}
+	if report.saves.drafts_damaged > 0 {
+		writeln!(
+			output,
+			"Of what your devices have not committed, {} held here: damaged; the next sync brings {} again",
+			count(report.saves.drafts_damaged, "file", "files"),
+			if report.saves.drafts_damaged == 1 {
+				"it"
+			} else {
+				"them"
+			},
 		)?;
 	}
 	for space in &report.spaces {
@@ -8624,6 +8640,7 @@ mod tests {
 			small_blobs: vec![Problem::SmallBlobs("page 4 is never used".to_owned())],
 			repaired_blobs: Some(nibkeep_node::RepairedBlobs { kept: 9, lost: 2 }),
 			saves: nibkeep_node::SavesReport {
+				drafts_damaged: 1,
 				failed: Some("the disk is away".to_owned()),
 				..nibkeep_node::SavesReport::default()
 			},
@@ -8638,6 +8655,7 @@ Small blobs, which the spaces share: damaged
   their database is damaged: page 4 is never used
   their database was repaired: 9 blobs kept and 2 lost, which the next sync brings again from other devices that hold them
 Saves kept of places: cannot be read, the disk is away
+Of what your devices have not committed, 1 file held here: damaged; the next sync brings it again
 Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index

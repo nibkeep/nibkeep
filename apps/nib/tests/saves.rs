@@ -8,9 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use crate::common::{Test, library};
+use crate::common::{Test, library, pair_on_localhost, sync_on_localhost};
 use nibkeep_cli::CliError;
-use nibkeep_node::NodeError;
+use nibkeep_node::{Library, NodeError};
 
 /// Writes a file as if some minutes ago, so that what reads it again only because it was
 /// written a moment ago does not.
@@ -269,4 +269,115 @@ fn verify_names_a_damaged_save_and_how_it_goes() {
 	assert!(said.contains(names), "{said}");
 	test.nib(&["purge", "save:4", "--yes"]).expect("purges");
 	test.nib(&["verify"]).expect("is sound");
+}
+
+/// Another device of the person's, paired with `first` under the name `device`, with a copy of
+/// the folder that `first` made its place.
+fn paired(first: &Test, name: &str, device: &str) -> Test {
+	let open = || {
+		Library::open(&first.here.join(".nib"), &nibkeep_node::Unlocker::Keystore).expect("opens")
+	};
+	let mut second = Test::with_keystore(name);
+	pair_on_localhost(
+		&mut open(),
+		&second.here.join(".nib"),
+		(device, None),
+		&nibkeep_node::NewProtection::Keystore {
+			service: nibkeep_node::KEYSTORE_SERVICE,
+		},
+		later(),
+		&mut nibkeep_testkit::TestRng::new(name),
+	);
+	sync_on_localhost(&second, first, later);
+	let folder = first
+		.here
+		.file_name()
+		.and_then(|name| name.to_str())
+		.expect("a name")
+		.to_owned();
+	let copy = second.here.join("copy");
+	second
+		.nib(&["clone", &folder, copy.to_str().expect("UTF-8")])
+		.expect("clones");
+	second
+}
+
+/// The time at which the devices pair and sync, after what the tests did.
+fn later() -> u64 {
+	nibkeep_testkit::millis_at("2026-10-12", 11, 0)
+}
+
+#[test]
+fn what_another_device_did_not_commit_is_listed_shown_restored_and_purged() {
+	let mut laptop = with_saves("saves told laptop");
+	let mut desk = paired(&laptop, "saves told desk", "Ada's desk");
+	let library_folder = desk.here.clone();
+	desk.here = library_folder.join("copy");
+	let saves = desk.nib(&["log", "--saves"]).expect("lists");
+	// The last save of each file, and no other, by the device that the test's library is on.
+	let told = listed(&saves);
+	let device = told[0]
+		.split_once('@')
+		.and_then(|(_, rest)| rest.split_once(' '))
+		.expect("a device")
+		.0
+		.to_owned();
+	assert_eq!(
+		told,
+		[
+			format!("save:3@{device} notes.md, 16 bytes"),
+			format!("save:2@{device} docs/plan.md, 5 bytes"),
+		]
+	);
+	let json = desk.json(&["log", "--saves", "notes.md"]);
+	assert_eq!(json.as_array().expect("a list").len(), 1);
+	assert_eq!(json[0]["save"], format!("save:3@{device}"));
+	assert!(json[0]["device"].is_string(), "{json}");
+	assert_eq!(
+		laptop.json(&["log", "--saves"])[0]["device"],
+		serde_json::Value::Null
+	);
+
+	let edits = format!("save:3@{device}");
+	let shown = desk.nib(&["show", &edits]).expect("shows");
+	assert!(shown.starts_with(&edits), "{shown}");
+	assert!(shown.contains("+two\n"), "{shown}");
+	let compared = desk.nib(&["diff", &edits]).expect("compares");
+	assert!(compared.contains("-two\n"), "{compared}");
+	let restored = desk.nib(&["restore", &edits]).expect("restores");
+	assert!(restored.starts_with("restored  notes.md"), "{restored}");
+	let read = |path: &str| fs::read_to_string(library_folder.join("copy").join(path));
+	assert_eq!(read("notes.md").expect("reads"), "# Notes\none\ntwo\n");
+	// However the device's name is typed.
+	let plan = format!("save:2@{}", device.to_uppercase());
+	desk.nib(&["restore", &plan]).expect("restores");
+	assert_eq!(read("docs/plan.md").expect("reads"), "Plan\n");
+
+	let (said, refused) = desk.nib_printing(&["purge", &edits]);
+	assert!(
+		said.starts_with(&format!("Would purge {edits}, of notes.md from ")),
+		"{said}"
+	);
+	assert!(matches!(refused, Err(CliError::Unconfirmed)), "{refused:?}");
+	assert_eq!(
+		desk.nib(&["purge", &edits, "--yes"]).expect("purges"),
+		"Purged 1 save\nA device whose own copy still differs from the space tells of it again.\n"
+	);
+	let refused = desk.nib(&["show", &edits]);
+	assert!(
+		matches!(refused, Err(CliError::Node(NodeError::NoSaveOf(_)))),
+		"{refused:?}"
+	);
+	let refused = desk.nib(&["show", "save:3@phone"]);
+	assert!(
+		matches!(&refused, Err(CliError::NoDeviceOfSaves(name)) if name == "phone"),
+		"{refused:?}"
+	);
+
+	// The desk's own saves go by its name on the laptop, as a shell takes it.
+	desk.nib(&["status"]).expect("looks");
+	desk.here = library_folder;
+	sync_on_localhost(&laptop, &desk, later);
+	let saves = laptop.nib(&["log", "--saves", "docs"]).expect("lists");
+	assert!(saves.contains("@Ada-s-desk  "), "{saves}");
 }

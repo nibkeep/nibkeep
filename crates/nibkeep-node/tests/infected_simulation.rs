@@ -2008,6 +2008,18 @@ impl Holder for Infected<'_> {
 		self.syncing.introduced(peer, listings)
 	}
 
+	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), NodeError> {
+		self.syncing.agreed(peer, spaces)
+	}
+
+	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
+		self.syncing.drafts(space, id)
+	}
+
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, NodeError> {
+		self.syncing.receive_drafts(space, record)
+	}
+
 	fn prepare(&mut self, space: SpaceId) -> Result<(), NodeError> {
 		self.syncing.prepare(space)
 	}

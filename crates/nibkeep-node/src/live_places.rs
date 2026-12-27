@@ -84,6 +84,9 @@ struct WatchedPlace {
 	paces: Paces,
 	/// Whether something changed in it, or came for it, since the last pass began.
 	stirred: bool,
+	/// Of a place by commits, when a pass last may have found something new saved in it, if one
+	/// did since that was last asked.
+	saved: Option<Instant>,
 	/// The last changes that the space held as the last pass began.
 	heads: Option<BTreeSet<ChangeId>>,
 	/// Whether the last pass left something that content still to come may settle.
@@ -114,6 +117,7 @@ impl WatchedPlace {
 			listens_at: now,
 			paces: Paces::new(),
 			stirred: true,
+			saved: None,
 			heads: None,
 			lacks: false,
 			look_at: now,
@@ -162,6 +166,10 @@ impl WatchedPlace {
 		self.hear();
 		let glances = self.watch.is_some() && began < self.look_at_all;
 		let hurried = began < self.rests_until;
+		// What stirred it may be kept already, by a command that looked at it before.
+		if self.stirred && !self.mode.is_live() {
+			self.saved = Some(began);
+		}
 		self.stirred = false;
 		// What the pass records makes others, which bring another pass, for what came meanwhile.
 		self.heads = library.heads_of(space).ok();
@@ -236,6 +244,9 @@ impl WatchedPlace {
 		let did = did_something(&kept);
 		// Of a pass such as the next will be, which glances where the system tells of changes.
 		let is_quiet = !did && kept.saved.is_empty() && !kept.unfinished;
+		if !kept.saved.is_empty() && !self.mode.is_live() {
+			self.saved = Some(now);
+		}
 		if is_quiet && (glances || self.watch.is_none()) {
 			self.quiet_pass = took;
 		}
@@ -297,6 +308,15 @@ impl WatchedPlaces {
 		for place in self.0.values_mut() {
 			place.stirred |= place.lacks;
 		}
+	}
+
+	/// Whether something new may have been saved in a place by commits since this was last asked.
+	fn saves_came(&mut self) -> bool {
+		let mut came = false;
+		for place in self.0.values_mut() {
+			came |= place.saved.take().is_some();
+		}
+		came
 	}
 
 	/// Whether a pass of a place is due.
@@ -403,13 +423,15 @@ impl PassesDue {
 	}
 
 	/// Takes the places back from a run, which waits for `wait` to be tried again if it could
-	/// not be made.
-	pub(crate) fn ended(&mut self, places: WatchedPlaces, ran: bool, wait: Duration) {
+	/// not be made. Returns whether something new may have been saved in a place by commits.
+	pub(crate) fn ended(&mut self, mut places: WatchedPlaces, ran: bool, wait: Duration) -> bool {
+		let saved = places.saves_came();
 		self.places = Some(places);
 		// What came meanwhile may be newer than what the passes saw.
 		self.changed = true;
 		if !ran {
 			self.waits_until = Instant::now() + wait;
 		}
+		saved
 	}
 }

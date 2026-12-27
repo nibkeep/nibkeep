@@ -1167,6 +1167,10 @@ const BACKUP_IDLE: u64 = 86_400_000;
 /// its battery: 64 MiB, a few seconds of work.
 const PACK_ON_BATTERY: u64 = 64 << 20;
 
+/// How long after the holder told the user's other replicas of drafts it tells them of others:
+/// 5 minutes, as programs save again and again.
+const TELL_AGAIN: Duration = Duration::from_mins(5);
+
 /// How many times as long as it waits for changes to end the holder tends packs all the same,
 /// once they came: with a check's wait of 5 minutes, an hour.
 const PACKS_WAIT_TIMES: u32 = 12;
@@ -1622,6 +1626,8 @@ struct State {
 	live: PassesDue,
 	/// When thumbnails are to be made of the pictures that wait for them.
 	pictures: PicturesDue,
+	/// When the user's other replicas are to be told of drafts.
+	drafts: DraftsDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -1681,6 +1687,57 @@ impl PicturesDue {
 		self.running = false;
 		if made.is_err() {
 			self.look_at = Some(Instant::now() + wait);
+		}
+	}
+}
+
+/// When the holder tells the user's other replicas of what programs saved in places by commits
+/// ([technical design: drafts on the person's other devices]): once that is quiet, and not too
+/// often. A commit is told of as any change is.
+///
+/// [technical design: drafts on the person's other devices]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1511-drafts-on-the-persons-other-devices
+struct DraftsDue {
+	/// Since when something may have been saved that they were not told of.
+	since: Option<Instant>,
+	/// When they are told of it at the earliest.
+	at: Instant,
+}
+
+impl DraftsDue {
+	fn new() -> Self {
+		Self {
+			since: None,
+			at: Instant::now(),
+		}
+	}
+
+	/// Notes that something may have been saved.
+	fn came(&mut self) {
+		self.since.get_or_insert(Instant::now());
+	}
+
+	/// Whether they are to be told now, as `library` has drafts that they were not told of,
+	/// `quiet` after the first came.
+	fn begins(&mut self, library: &Library, quiet: Duration) -> bool {
+		let now = Instant::now();
+		if now < self.at || self.since.is_none_or(|since| now < since + quiet) {
+			return false;
+		}
+		match library.has_drafts_to_tell() {
+			// Another program works in the places.
+			Ok(None) => {
+				self.since = Some(now);
+				false
+			}
+			Ok(Some(true)) => {
+				self.since = None;
+				self.at = now + TELL_AGAIN;
+				true
+			}
+			Ok(Some(false)) | Err(_) => {
+				self.since = None;
+				false
+			}
 		}
 	}
 }
@@ -1786,6 +1843,7 @@ impl Holding<'_> {
 			packs: PacksDue::new(),
 			live: PassesDue::new(),
 			pictures: PicturesDue::new(),
+			drafts: DraftsDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -2027,6 +2085,9 @@ impl State {
 			self.pictures.came(holding.quiet);
 			self.live.came();
 		}
+		if self.drafts.begins(&self.watch, holding.quiet) {
+			self.holder.tell();
+		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
 			for (replica, present) in self.holder.look(network, Instant::now()) {
@@ -2121,7 +2182,9 @@ impl State {
 			return Ok(());
 		}
 		if let Finished::KeptInStep(live, passes) = ended {
-			(self.live).ended(live, passes.is_ok(), holding.check.wait);
+			if (self.live).ended(live, passes.is_ok(), holding.check.wait) {
+				self.drafts.came();
+			}
 			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
 			return Ok(());
 		}
@@ -2243,6 +2306,8 @@ struct Holder {
 	/// The replicas on the network, by endpoint, and when each appeared, until the holder
 	/// synced with it, or it connected.
 	present: BTreeMap<[u8; 32], Option<Instant>>,
+	/// The user's own replicas, by endpoint, that are to be told of drafts.
+	telling: BTreeSet<[u8; 32]>,
 	/// When the holder took the role, until it synced with all it found then.
 	taken: Option<Instant>,
 	quiet: Duration,
@@ -2259,6 +2324,7 @@ impl Holder {
 			grew: None,
 			synced: BTreeMap::new(),
 			present: BTreeMap::new(),
+			telling: BTreeSet::new(),
 			taken: None,
 			quiet: holding.quiet,
 			appear_wait: holding.appear_wait,
@@ -2270,6 +2336,16 @@ impl Holder {
 	/// in the next while, as discovery finds them, it connects to at once.
 	fn taken(&mut self, now: Instant) {
 		self.taken = Some(now);
+	}
+
+	/// Notes that the user's other replicas on the network are to be told of drafts; the others
+	/// hear of them as they appear.
+	fn tell(&mut self) {
+		self.telling = (self.peers.iter())
+			.filter(|peer| peer.shared.is_none() && !peer.ai_agent)
+			.filter_map(|peer| peer.endpoint)
+			.filter(|endpoint| self.present.contains_key(endpoint))
+			.collect();
 	}
 
 	/// Notes how many changes the replica keeps now. Fewer than before, as when changes
@@ -2340,8 +2416,8 @@ impl Holder {
 
 	/// The endpoints to sync with now, among those on the network: those asked for; one
 	/// that appeared, once its wait is over, which is none in the while after the role is
-	/// taken; and once the changes have been quiet a while, those that have not seen every
-	/// change.
+	/// taken; once the changes have been quiet a while, those that have not seen every
+	/// change; and those that are to be told of drafts.
 	fn due(&mut self, asked: Option<&BTreeSet<EntityId>>, now: Instant) -> Vec<[u8; 32]> {
 		let mut due = BTreeSet::new();
 		let quiet = self.grew.is_some_and(|grew| now >= grew + self.quiet);
@@ -2359,6 +2435,7 @@ impl Holder {
 			if asked.is_some_and(|asked| asked.contains(&peer.id))
 				|| appeared.is_some_and(|at| now >= at)
 				|| (quiet && behind)
+				|| self.telling.contains(&endpoint)
 			{
 				due.insert(endpoint);
 			}
@@ -2366,6 +2443,7 @@ impl Holder {
 		if quiet {
 			self.grew = None;
 		}
+		self.telling.clear();
 		for endpoint in &due {
 			if let Some(appeared) = self.present.get_mut(endpoint) {
 				*appeared = None;

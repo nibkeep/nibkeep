@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::Read as _;
 use std::path::Path;
 
 use nibkeep_base::{EntityId, Hash};
-use nibkeep_store::{Save, Saved, StoreError};
+use nibkeep_store::{Save, Saved};
 
 use crate::NodeError;
 use crate::library::Library;
@@ -188,8 +188,7 @@ impl Library {
 		(secrets, context): (bool, usize),
 	) -> Result<Vec<FileDiff>, NodeError> {
 		let _locked = self.lock_places()?;
-		let before = (self.with_saves(|saves| saves.of_folder(save.folder))?)
-			.into_iter()
+		let before = (self.own_saves_like(save)?.into_iter())
 			.find(|other| other.id < save.id && are_of_one(other, save) && other.from == save.from);
 		let version = save.from.first().map(|&content| Version::File {
 			content,
@@ -215,6 +214,15 @@ impl Library {
 			sides,
 			(secret, shown),
 		)?])
+	}
+
+	/// The saves of a save's place, the newest first: none of one that another device told of,
+	/// of which this one knows no others.
+	fn own_saves_like(&self, save: &Save) -> Result<Vec<Save>, NodeError> {
+		if save.device.is_some() {
+			return Ok(Vec::new());
+		}
+		Ok(self.with_saves(|saves| saves.of_folder(save.folder))?)
 	}
 
 	/// The copy of a save's file as it is now.
@@ -258,8 +266,7 @@ impl Library {
 		{
 			return Ok(held.clone());
 		}
-		let last = (self.with_saves(|saves| saves.of_folder(save.folder))?)
-			.into_iter()
+		let last = (self.own_saves_like(save)?.into_iter())
 			.find(|other| other.entity == Some(entity))
 			.map_or_else(|| save.path.clone(), |other| other.path);
 		Ok(match held {
@@ -276,25 +283,19 @@ impl Library {
 		save: &Save,
 		limit: u64,
 	) -> Result<Option<Vec<u8>>, NodeError> {
-		let content = match &save.saved {
+		match &save.saved {
 			Saved::Link { target } => return Ok(Some(target.clone().into_bytes())),
-			Saved::File { content, length } if *length <= limit => content,
+			Saved::File { length, .. } if *length <= limit => {}
 			Saved::File { .. } => return Ok(None),
 			Saved::Secret { .. } => {
 				let held = self.secret_in(save).ok();
 				let held = held.filter(|held| held.len() as u64 <= limit);
 				return Ok(held.map(|held| held.to_vec()));
 			}
-		};
+		}
 		let mut bytes = Vec::new();
-		let read = self.with_saves(|saves| match saves.open_content(content)? {
-			Some(mut reader) => {
-				reader.read_to_end(&mut bytes).map_err(StoreError::Io)?;
-				Ok(true)
-			}
-			None => Ok(false),
-		})?;
-		Ok(read.then_some(bytes))
+		(self.read_save(save)?.read_to_end(&mut bytes)).map_err(nibkeep_store::StoreError::Io)?;
+		Ok(Some(bytes))
 	}
 
 	/// Writes what a save holds at `temporary`, which nothing is at, checked against its hash,
@@ -313,9 +314,7 @@ impl Library {
 					.and_then(|()| set_executable(temporary, save.executable));
 			}
 		};
-		let mut reader = (self.with_saves(|saves| saves.open_content(content)))
-			.map_err(|error| error.to_string())?
-			.ok_or_else(|| "the save is not kept any more".to_owned())?;
+		let mut reader = self.read_save(save).map_err(|error| error.to_string())?;
 		let mut file = File::create_new(temporary).map_err(|error| error.to_string())?;
 		let matches =
 			copy_checked(&mut reader, &mut file, content).map_err(|error| error.to_string())?;

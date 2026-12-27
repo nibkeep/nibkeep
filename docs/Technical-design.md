@@ -725,7 +725,7 @@ One program syncs each replica: the holder of its *sync role*. Every program rea
 
 - **The role is a lock** on `sync.lock` (`flock`, `LockFileEx`), which the system releases when the holder ends, even by a crash. Only the replica that is here has a role, never a copy.
 - **Every program that keeps the replica open and unlocked** for a while takes the role or waits for it: apps, `nib sync --serve` and `nibsync`. When the holder ends, another takes over at once. A program lets go when it locks the library, and on phones when it leaves the foreground.
-- **The holder** answers every replica that connects. It connects to the others when it takes the role, when one appears, shortly after new changes, and when asked. Only new changes count, so each change sets off at most one sync with each other replica. The holder also checks the replica's copies ([9.7](#97-checking-and-repair)), removes those no longer kept ([9.9](#99-the-planner)), keeps live places in step ([15.4](#154-live-places)), and makes the thumbnails of what commits and live places recorded ([9.8](#98-thumbnails)).
+- **The holder** answers every replica that connects. It connects to the others when it takes the role, when one appears, shortly after new changes, and when asked. Only new changes count, so each change sets off at most one sync with each other replica. New drafts of what is not committed set off one with the person's own, at most every 5 minutes ([15.11](#1511-drafts-on-the-persons-other-devices)). The holder also checks the replica's copies ([9.7](#97-checking-and-repair)), removes those no longer kept ([9.9](#99-the-planner)), keeps live places in step ([15.4](#154-live-places)), and makes the thumbnails of what commits and live places recorded ([9.8](#98-thumbnails)).
 - **Other programs ask through `sync.sqlite`,** an encrypted database in the replica's folder, as files are the one channel between apps that every platform has. The holder records there who holds the role and how each other replica was last seen and synced. `nib device list` shows it.
 - **Pairing borrows the network,** as only the program the person uses may have the secrets unlocked to give. It locks `sync.lent`, and the holder stops its endpoint meanwhile. `nib init --join` needs no role.
 - **`nib sync`** asks the holder, or holds the role while it syncs. **`nib sync --serve`** takes the role and keeps it, or waits for it.
@@ -1189,7 +1189,7 @@ A live place stays in step by itself. What it writes has to be safe while progra
 
 ### 15.5 Places by commits
 
-A place by commits works as a Git working tree does: nothing on disk changes, and nothing leaves the device, until the person says so. It is for projects, whose files must not go to a forge or whose history belongs with the rest of a person's data. There are no branches, tags, stashes or locks: commits made apart are branches of each file they change, which merge as values do.
+A place by commits works as a Git working tree does: nothing on disk changes, and the space gets nothing, until the person says so. What is not committed goes to the person's own devices alone, as a copy in case this one breaks ([15.11](#1511-drafts-on-the-persons-other-devices)). It is for projects, whose files must not go to a forge or whose history belongs with the rest of a person's data. There are no branches, tags, stashes or locks: commits made apart are branches of each file they change, which merge as values do.
 
 - **`nib init`** in a library makes a folder a place by commits, after warning that its files become the space's copies, which a purge deletes where unedited. The folder it makes in the space goes to the top, or into the one that `--in` names, by its path there, its name or its ID; inside another place, it goes where that place has it. A place is never made in a folder that holds a Git repository, `.nib` or `.git`. `nib init FOLDER` looks for the library from that folder, then from the current one, as `git worktree add` does. So from the library's folder, any folder can become a place.
 - **A commit is one change that names a state** (`nib commit`): the message, the folder, what it builds on, and how many parts it has, the changes that follow it ([specification](spec/files.md#8-commits)). It lists no files, so a commit of any size takes some 700 bytes besides its versions, and `nib log` lists commits without reading them. The state is exact, even where the library already held changes that the folder did not show yet.
@@ -1295,7 +1295,7 @@ flowchart LR
 
 ### 15.10 Kept saves
 
-A program saves over what was there, and a version is recorded only by a commit, or at growing gaps in a live place. So a device keeps the saves between versions by itself, encrypted, with no signature and no sync, some hundred bytes each. In a place by commits they are what a staging area is for, without the step: the work since the last commit is there, and any of it can be brought back.
+A program saves over what was there, and a version is recorded only by a commit, or at growing gaps in a live place. So a device keeps the saves between versions by itself, encrypted and unsigned, some hundred bytes each. They stay on the device, but for the last one of each file that no commit holds yet ([15.11](#1511-drafts-on-the-persons-other-devices)). In a place by commits they are what a staging area is for, without the step: the work since the last commit is there, and any of it can be brought back.
 
 - **What is kept:** each new or edited file, a link by its target, and a copy with conflict markers; not a move or an executable bit alone, nor [what programs write for a while](#154-live-places).
   - *Unasked,* by the holder of the [sync role](#105-the-sync-role), which looks after places by commits as it does after [live ones](#154-live-places), and hears of changes there in the same way. It keeps each save once the file rested for 2 seconds and no program has it open for writing, and one that never rests once a minute. Files over 16 MB are kept at the gaps of versions, as each save of one may take gigabytes. In a place by commits it records nothing and writes nothing, and spends at most 2 seconds at a time, but for the file it is at, so that a command seldom waits. In a live place it keeps the saves between two versions, and what no version can hold, as an edit on a device that may only read the space.
@@ -1309,8 +1309,30 @@ A program saves over what was there, and a version is recorded only by a commit,
 - **Small.** A save is kept as a recipe over the last one that was kept whole, as a version is ([15.2](#152-versions)), and whole again once the recipes since take as much. Old ones go together into a pack, as in [15.3](#153-packing), once they take many times as much as the last one, as the next save is kept. A hundred edits of a text of 55 KB take some 120 KB.
 - **Room.** All saves of a device take at most a twentieth of its disk, and at most as much as they leave free; one save takes at most a tenth of that. Where room is short, the oldest past ones go first, then the older drafts of what is not committed. The last save of a file since its last version never goes.
 - **A purge reaches them.** A save goes if it holds what was purged, was edited from such a version, or became one. What others were read from it is first kept anew without it. While the secrets are locked, nothing tells what a secret file's save holds, so if one goes, all of that file do.
-- **Checked by `nib verify`,** which reads each and names those that do not come back. No other device has them, so such a save stays until `nib purge` deletes it, and the next one is kept whole.
+- **Checked by `nib verify`,** which reads each and names those that do not come back. No other device can mend one, so it stays until `nib purge` deletes it, and the next one is kept whole.
 - **They spare reading.** A copy of the size and time that it had when it was kept is known, so an edited file is not read again at each `nib status`.
+
+### 15.11 Drafts on the person's other devices
+
+Work not committed is on one disk, and a disk breaks. So each device tells the person's others of its *drafts*: the last save of each file in its places by commits that no commit holds yet. They keep them, sealed, and write them into no folder by themselves. Other members of a shared space never hear of them.
+
+```mermaid
+flowchart LR
+    folder["A place by commits<br/>on the laptop"] -->|"each save is kept"| saves["The laptop's saves"]
+    saves -->|"the last of each file,<br/>until it is committed"| record["One record per space,<br/>which a newer one replaces"]
+    record -->|"syncs of the personal space"| desk["The person's other devices"]
+    desk -->|"nib restore save:12@laptop"| copy["The desk's own copy"]
+```
+
+- **One record for each space and device** ([specification](spec/log.md#12-drafts)), signed, sealed with the personal space's key, and synced with that space. A newer one replaces it, so no history of drafts builds up. Contents are sealed apart, each under a key of its own, so a new record sends only what changed. *Not chosen:* changes in the space's log, as each would stay for good, and in a shared space go to every member.
+- **When.** Each sync brings the record up to date first. The holder of the [sync role](#105-the-sync-role) syncs with the person's devices on the network once new saves rest, at most every 5 minutes. A device that is away gets the record as it appears.
+- **Whom.** Only devices that sync the space themselves are told of its drafts, and no AI agent's replica is, nor tells of any.
+- **Seen as saves are.** `nib log --saves` lists them with the device, as `save:12@laptop`, and `nib show`, `diff`, `restore` and `purge` take that name. A restore writes one into the copy of the folder that is here, for the person to commit.
+- **They go once they are committed,** as the device's next record leaves them out. One that a person deletes elsewhere comes back as long as its own device has it.
+- **A device that is lost** is revoked, and its drafts stay, as they are what the person needs then. Another device signs the record anew, as a revoked one's signature counts no more, and leaves out what the space holds by now.
+- **Checked by `nib verify`,** as saves are. What is damaged goes, and the next sync brings it again.
+- **A purge reaches them** on each device, as it reaches [saves](#1510-kept-saves). A device has to have seen the purged version before, as nothing left tells what it held.
+- **Limits.** The drafts of a space take at most 256 MiB, edits before new files and small ones before large. None is of a secret file, as nothing yet proves to a device which keys the others hold their secrets under.
 
 ## 16. The engine and `nib`
 
@@ -1415,7 +1437,6 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 
 - **The rest of the planner** ([9.9](#99-the-planner)): removing copies whose policy needs one away from home, once relays come, but where a backup kept away is plugged in; backups on iPhones ([9.10](#910-backups)); and thin clients.
 - **Policies that keep fewer versions,** set by a person, such as for a video rendered again and again, whose every render is new from end to end. Without one, every version is kept ([15.2](#152-versions)).
-- **A copy for a broken disk** of what is not committed, which only this device has as [kept saves](#1510-kept-saves), sealed for the person's own devices as one record that each newer one replaces. Other members of the space never receive it.
 - **Hashes of parts for transfer.** BLAKE3 builds a blob's hash as a tree of the hashes of its parts. So a sender can give them, 32 bytes for each MiB, the receiver checks that they make the hash it knows, and then checks each part as it comes. It fetches a wrong part again alone, takes parts from several devices at once, and plays a video while it arrives.
 - **Files on demand on other systems than Windows** ([15.9](#159-files-on-demand)), through the platform's file provider.
 - **Derived data beyond thumbnails** ([9.8](#98-thumbnails)): previews, transcodes, transcripts and extracted text, each linked to its original, with corrections kept as ordinary data.

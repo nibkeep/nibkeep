@@ -52,27 +52,36 @@ pub enum Holding {
 		/// When it was issued, in milliseconds since 1970.
 		issued: u64,
 	},
+	/// In the personal space, a record of the drafts of one of the user's replicas, the latest
+	/// that the replica keeps of it.
+	Drafts {
+		/// The hash of its encoding.
+		id: Hash,
+		/// When it was issued, in milliseconds since 1970.
+		issued: u64,
+	},
 }
 
 impl Holding {
-	/// The item's timestamp: a change's milliseconds, a page's time of issue, and 0 for the
-	/// rest.
+	/// The item's timestamp: a change's milliseconds, a page's or record's time of issue, and 0
+	/// for the rest.
 	const fn timestamp(&self) -> u64 {
 		match self {
 			Self::Change { millis, .. } => *millis,
-			Self::Account { issued, .. } => *issued,
+			Self::Account { issued, .. } | Self::Drafts { issued, .. } => *issued,
 			_ => 0,
 		}
 	}
 
 	/// In which order items are sent: changes by depth, then wrapped record keys, wrapped
-	/// blob keys, and pages of accounts.
+	/// blob keys, pages of accounts, and records of drafts.
 	fn order(&self) -> (u8, u64) {
 		match self {
 			Self::Change { depth, .. } => (0, *depth),
 			Self::RecordKey { .. } => (1, 0),
 			Self::BlobKey { .. } => (2, 0),
 			Self::Account { .. } => (4, 0),
+			Self::Drafts { .. } => (5, 0),
 		}
 	}
 }
@@ -91,6 +100,7 @@ pub fn item_id(holding: &Holding) -> [u8; 32] {
 			Value::Array(vec![2_u8.to_cbor(), sealed.to_cbor(), key.to_cbor()])
 		}
 		Holding::Account { id, .. } => Value::Array(vec![4_u8.to_cbor(), id.to_cbor()]),
+		Holding::Drafts { id, .. } => Value::Array(vec![5_u8.to_cbor(), id.to_cbor()]),
 	};
 	let digest = Hash::of(&cbor::encode(&described));
 	digest

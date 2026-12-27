@@ -137,8 +137,10 @@ pub enum FolderCommand {
 		folder: Option<String>,
 		/// Lists instead what programs saved in the folder, or at the path, between versions:
 		/// each save that nib found as it looked, under a name such as `save:12`, which nib
-		/// show, diff, restore and purge take. This device alone keeps them, encrypted, the
-		/// oldest for as long as there is room; those of what no commit holds yet stay.
+		/// show, diff, restore and purge take. This device keeps them, encrypted, the oldest
+		/// for as long as there is room; those of what no commit holds yet stay, and your other
+		/// devices have them too, the last of each file, as they sync. What they told this one
+		/// is listed with the device, such as `save:12@laptop`.
 		#[arg(long)]
 		saves: bool,
 	},
@@ -213,7 +215,8 @@ pub enum FolderCommand {
 	/// or beside the file as NAME.orig if there is no room for one. A folder that you moved or
 	/// renamed here goes back too, with what is in it, if you name it as the space does. A save
 	/// that this device kept, such as `save:12`, as nib log --saves names it, goes back where
-	/// its file is now. It records nothing: commit what it wrote once you checked it.
+	/// its file is now; one of another device, such as `save:12@laptop`, goes into the copy
+	/// here. It records nothing: commit what it wrote once you checked it.
 	Restore {
 		/// The file or folder, as the space named it then; or a save.
 		path: PathBuf,
@@ -1307,7 +1310,7 @@ fn diff_command<E: Environment>(
 		return saves::diff(
 			library,
 			asking,
-			(save, &points[1..]),
+			(&save, &points[1..]),
 			shown,
 			printed,
 			output,
@@ -1388,16 +1391,16 @@ fn back_command<E: Environment>(
 		FolderCommand::Restore { path, at, as_of } => {
 			let save = saves::named(&path.to_string_lossy());
 			if let Some(save) = save.filter(|_| at.is_none() && as_of.is_none()) {
-				let save = library.save(save)?;
+				let save = saves::find(library, &save)?;
 				saves::unlock_for(library, &[&save], (environment, timings))?;
 				return restore_save(library, &save, json, output);
 			}
 			let (folder, root) = folder_here(library, environment)?;
 			if let Some(save) = at.as_deref().and_then(saves::named) {
-				let save = library.save(save)?;
+				let save = saves::find(library, &save)?;
 				let path = nibkeep_node::path_in_place(&root, &absolute(path, environment)?)?;
 				if !is_of(library, &save, (folder.id, &path))? {
-					let name = saves::name(save.id);
+					let name = saves::Devices::of(library)?.name(&save);
 					return Err(CliError::SaveOfAnother(name, save.path));
 				}
 				saves::unlock_for(library, &[&save], (environment, timings))?;
@@ -1475,7 +1478,7 @@ fn restore_save(
 	let written = library.restore_save(save)?;
 	let is_there = written.written.is_empty() && written.skipped.is_empty();
 	if is_there && !json {
-		let name = saves::name(save.id);
+		let name = saves::Devices::of(library)?.name(save);
 		writeln!(output, "{} is as {name} already", shown(&save.path))?;
 		return Ok(());
 	}

@@ -2,6 +2,7 @@
 
 mod blobs;
 mod common;
+mod drafts;
 mod pairing;
 mod proofs;
 mod simulation;

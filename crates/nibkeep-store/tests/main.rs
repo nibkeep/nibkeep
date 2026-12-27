@@ -5,6 +5,7 @@ mod blob_keys;
 mod blobs;
 mod common;
 mod crash;
+mod drafts;
 mod encrypted;
 mod gone;
 mod lines;

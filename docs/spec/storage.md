@@ -30,6 +30,7 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `sync.lock`, `sync.lent`, `sync.sqlite` | The replica's sync role, the network lent to pair, and what the holder records ([Sync](sync.md#5-the-sync-role)) |
 | `in-use`, `in-use.lock`, `in-use.gate` | On a drive without a journal, the guard against its removal while the replica is open (section 1.3) |
 | `places.sqlite`, `places.lock` | The index of the replica's places, and the lock that recording and writing them take (section 1.5) |
+| `drafts.sqlite`, `drafts/` | The drafts that this device and the user's others tell each other, and the large ones, sealed, a file each (section 1.9) |
 | `saves.sqlite`, `saves/`, `saves.damaged/` | What programs saved in the replica's places, and the large contents of that, sealed, a file each; and what was moved aside as it was damaged (section 1.8) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
 | `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, and to move one aside after a check ([section 3](#3-blobs)) |
@@ -210,6 +211,20 @@ A replica keeps what programs save in its places ([technical design](../Technica
 - **Writing.** Whoever writes holds `places.lock`. A file of `saves/` is on the disk before the row that names it is saved, and is deleted after the row is gone; a file that no row names is left from a crash, and is deleted after the next change that writes one.
 - **Purging.** The saves that a purge takes go in one transaction, in which every save that shares text with them is written anew without them; one that does not come back is deleted too. Of a secret file whose save goes so, those go too that the replica cannot open, as its secrets are locked. The database overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is.
 - **A damaged database** is moved, with `saves/`, to `saves.damaged/`, or the first free of `saves.damaged-2/` and on, and a new one is made: no save made before is known then, and nothing of any space is lost. A replica that takes in a purge, or drops a space, deletes what was moved, as nothing tells what is in it.
+
+### 1.9 Drafts of the user's devices
+
+The records of drafts that a replica keeps, its own and those of the user's other replicas ([Log](log.md#12-drafts)), are in `drafts.sqlite`, an encrypted database (section 4) under the key derived from its storage key with the context `nibkeep 2026-12 kept drafts`, with SQLite's `user_version` 1. A replica without it keeps none.
+
+| Table | Content |
+| --- | --- |
+| `records` | The latest record of each `space` and `replica`, by the hash of its encoding: the key of its `author`, by its ID, when it was `issued`, and its `record` as it was sent |
+| `names` | The parts that each record names, by their sealed hashes, with their sizes |
+| `parts` | The parts that the replica holds of those: the `bytes`, up to 1 MiB, or the file of `drafts/` that holds them, as `file` names it |
+| `known` | The contents that a draft holds or was edited from, by `space`, file and hash, of which the replica found a version in the space, for telling once a purge took it, as `purged` then says for good |
+| `looked` | How many changes and blobs of a `space` were purged when the replica last looked for the drafts that a purge reaches |
+
+A file of `drafts/` is on the disk before the row that names it is saved, and is deleted after the row is gone; one that no row names is left from a crash, and is deleted after the next change that writes one. A part of the replica's own that is a file of `saves/` already (section 1.8) may be a hard link to it. The database overwrites what is deleted, as `saves.sqlite` does. A damaged one is deleted with `drafts/`, as the user's other replicas tell theirs again, and this one its own.
 
 ## 2. The log file
 

@@ -24,8 +24,8 @@ use std::str::FromStr;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_crypto::{Key, KeyId};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 pub use self::contents::SavedContent;
@@ -79,6 +79,20 @@ const TABLES: &str = "
 /// Which save it is, on this device: a number that no other save gets, however many went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SaveId(i64);
+
+impl SaveId {
+	/// The save with a number, as another device tells of it.
+	#[must_use]
+	pub fn from_number(number: u64) -> Self {
+		Self(i64::try_from(number).unwrap_or(i64::MAX))
+	}
+
+	/// Its number.
+	#[must_use]
+	pub const fn number(self) -> u64 {
+		self.0.unsigned_abs()
+	}
+}
 
 impl fmt::Display for SaveId {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -155,6 +169,9 @@ pub enum Saved {
 pub struct Save {
 	/// Which one it is.
 	pub id: SaveId,
+	/// The key of the replica that keeps it, if it is another of the user's than this one,
+	/// which told of it.
+	pub device: Option<KeyId>,
 	/// The space of its place.
 	pub space: SpaceId,
 	/// The place's folder.
@@ -432,6 +449,16 @@ impl Saves {
 	/// Returns an error if the database fails, or the content cannot be read.
 	pub fn open_content(&self, content: &Hash) -> Result<Option<SavedContent>, StoreError> {
 		self.contents().open(content)
+	}
+
+	/// The file that holds a content of the saves as a sealed blob, for good, with the key that
+	/// opens it, if one does.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database fails.
+	pub fn sealed_file(&self, content: &Hash) -> Result<Option<(PathBuf, Key)>, StoreError> {
+		self.contents().sealed_file(content)
 	}
 
 	/// How many saves are kept.
@@ -882,6 +909,7 @@ fn save_of(row: &Row<'_>) -> Result<Save, StoreError> {
 		};
 		Ok(Some(Save {
 			id: SaveId(row.get(0)?),
+			device: None,
 			space: SpaceId::from_bytes(row.get(1)?),
 			folder: EntityId::from_bytes(row.get(2)?),
 			path: row.get(3)?,

@@ -7,11 +7,12 @@
 //! [technical design: kept saves]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1510-kept-saves
 
 mod back;
+mod drafts;
 mod secret;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -19,9 +20,7 @@ use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::EncryptionKey;
-use nibkeep_store::{
-	Kept, Looks, PackWhen, Save, SaveId, Saved, SavedContent, Saves, StoreError, ToKeep,
-};
+use nibkeep_store::{Kept, Looks, PackWhen, Save, SaveId, Saved, Saves, StoreError, ToKeep};
 
 use super::compare::{Compared, Pending, is_secret_there};
 use super::index::{Index, SecretVersions, Unsettled, Version, is_untouched};
@@ -268,15 +267,25 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoSave`] if it is of no file, or is not kept any more, and an error
-	/// if it cannot be read.
-	pub fn open_save(&self, save: &Save) -> Result<SavedContent, NodeError> {
+	/// Returns [`NodeError::NoSave`] if it is of no file, or is not kept any more,
+	/// [`NodeError::NoSaveOf`] if another device told of it, and what it holds has not come, and
+	/// an error if it cannot be read.
+	pub fn open_save(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
+		let _locked = self.lock_places()?;
+		self.read_save(save)
+	}
+
+	/// A reader of what a save of a file holds. The caller holds the lock of the places.
+	fn read_save(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
 		let Saved::File { content, .. } = &save.saved else {
 			return Err(NodeError::NoSave(save.id));
 		};
-		let _locked = self.lock_places()?;
-		self.with_saves(|saves| saves.open_content(content))?
-			.ok_or(NodeError::NoSave(save.id))
+		if save.device.is_some() {
+			let reader = self.open_draft(save)?;
+			return Ok(Box::new(reader.ok_or(NodeError::NoSaveOf(save.id))?));
+		}
+		let reader = self.with_saves(|saves| saves.open_content(content))?;
+		Ok(Box::new(reader.ok_or(NodeError::NoSave(save.id))?))
 	}
 
 	/// Keeps the edits that comparing a place found, but those that are kept already; returns
@@ -695,34 +704,39 @@ impl Library {
 		Ok(())
 	}
 
-	/// Reads every save that this device keeps, and tells which do not come back.
+	/// Reads every save that this device keeps, and tells which do not come back; and what it
+	/// holds of the drafts of the user's devices.
 	pub(crate) fn check_saves(&self) -> SavesReport {
-		if !self.has_saves() {
-			return SavesReport::default();
+		let mut report = SavesReport::default();
+		if self.has_saves() {
+			let checked = (self.lock_places()).and_then(|_locked| {
+				Ok(self.with_saves(|saves| Ok((saves.count()?, saves.check()?)))?)
+			});
+			match checked {
+				Ok((checked, damaged)) => (report.checked, report.damaged) = (checked, damaged),
+				Err(error) => report.failed = Some(error.to_string()),
+			}
 		}
-		let checked = (self.lock_places())
-			.and_then(|_locked| Ok(self.with_saves(|saves| Ok((saves.count()?, saves.check()?)))?));
-		match checked {
-			Ok((checked, damaged)) => SavesReport {
-				checked,
-				damaged,
-				failed: None,
-			},
-			Err(error) => SavesReport {
-				failed: Some(error.to_string()),
-				..SavesReport::default()
-			},
+		match self.check_drafts() {
+			Ok((checked, damaged)) => {
+				(report.of_drafts, report.drafts_damaged) = (checked, damaged);
+			}
+			Err(error) => {
+				report.failed.get_or_insert(error.to_string());
+			}
 		}
+		report
 	}
 
-	/// Deletes the saves of a space's places, as this device drops the space.
+	/// Deletes the saves of a space's places, and the drafts of its other devices, as this
+	/// device drops the space.
 	pub(crate) fn forget_saves(&self, space: SpaceId) -> Result<(), NodeError> {
 		let _locked = self.lock_places()?;
 		Saves::delete_set_aside(self.directory())?;
 		if self.has_saves() {
 			self.with_saves(|saves| saves.change(|keeping| keeping.forget_space(space)))?;
 		}
-		Ok(())
+		self.forget_drafts(space)
 	}
 }
 

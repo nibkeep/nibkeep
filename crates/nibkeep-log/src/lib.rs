@@ -6,6 +6,7 @@
 
 mod account;
 mod change;
+pub mod drafts;
 mod error;
 pub mod history;
 mod keys;
