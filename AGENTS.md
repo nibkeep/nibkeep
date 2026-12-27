@@ -33,7 +33,7 @@ For each change:
      cargo check --target aarch64-linux-android $PHONE_CRATES
      ```
 
-   - The iOS check of the networking crates, which needs no Xcode: `cargo check --locked --target aarch64-apple-ios -p netdev@0.46.3 -p netwatch`
+   - The iOS check of the networking crates, which needs no Xcode: `cargo check --locked --target aarch64-apple-ios -p netdev -p netwatch`
    - The minimum Rust version: `cargo +1.98 check --locked --workspace --all-targets --all-features`
    - `cargo deny check`
    - The fuzz crate: `cp Cargo.lock fuzz/Cargo.lock` (never `git add` it), then, in `fuzz/`, `cargo fmt --check`, the same `cargo clippy` as above, `cargo test`, and `cargo +nightly fuzz run -s none TARGET -- -runs=0` for each file in `fuzz/fuzz_targets`.
