@@ -362,7 +362,6 @@ Relays, in phase 8, let devices that never meet on one network sync. A device st
 ### Places by commits
 
 - **A revision has no name,** so lists show it by its type; `nib log` and `nib show` show its message.
-- **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
 - **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#155-places-by-commits)).
 - **Files added at one path apart, settled apart on two devices,** where one keeps the content of the file recorded first, take the other's choice without a clash: keeping what that file held changes nothing of it. History shows both. *Mitigation:* none planned.
 - **The library-wide `nib status` merges again the branches of a file whose branches clash, or of which this device has no copy,** reading their contents, until the file's next commit; and it reads the path of every file that a space keeps by commits, deleted ones too, to find files at one path. *Mitigation:* the merges and the files at one path kept in the state file, as derived data.
@@ -371,6 +370,8 @@ Relays, in phase 8, let devices that never meet on one network sync. A device st
 - **A Git repository with other remotes where a space records one** is taken as the space's, with nothing cloned or said, when the folder is written there, and the next commit records its remotes; something there that holds no repository is listed as not cloned. *Mitigation:* `nib clone` asks Git for each repository's remotes, and lists one that shares none with the record.
 - **An export of current values writes each branch of a file as a value of its own where both changed its content,** as contents merge whole there, where a place shows their merge by lines ([Export](spec/export.md#3-entities)). A full export holds their history, which an import builds again. *Mitigation:* the merge, as the index of its copy holds it, in the export.
 - **When a library's folder moves, the `.nib` files of its places outside it still name the old folder** ([technical design](Technical-design.md#151-places)). A command in such a place says so, and `nib init FOLDER`, run in the library's new folder, writes the file again, one place at a time. *Mitigation:* the library, opened in its new folder, writes the files of its places on this device.
+- **Your other devices get no copy of a secret file that is not committed,** nor of what exceeds 256 MiB in a space ([technical design](Technical-design.md#1511-drafts-on-the-persons-other-devices)). If the disk breaks before a commit, those edits are lost. *Mitigation:* a list of the devices' secrets keys that each device can check, so that one may seal its drafts for the others.
+- **What is not committed goes to your other devices only while two of them are online at once:** a mailbox keeps no drafts, so the work on a laptop away from home stays on its disk alone until it reaches another device ([technical design](Technical-design.md#1511-drafts-on-the-persons-other-devices)). *Mitigation:* commit, as a commit goes through the mailbox.
 
 ### Types and vocabulary
 

@@ -41,6 +41,7 @@ use crate::library::checkouts::{
 	copy_checked, put_in_place, remove_leftover, sync_folder_of, temporary_for,
 };
 use crate::rename::{arrive, rename_new};
+use nibkeep_store::{Save, SaveId};
 
 /// What writing a folder, or part of one, wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,9 +58,12 @@ pub struct Written {
 	/// ([technical design: secrets in folders](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders)).
 	pub sealed: Vec<String>,
 	/// The copies with edits not committed that a restore moved beside their paths before it
-	/// wrote there, each path with where its edits are now, as Mercurial's revert keeps them:
+	/// wrote there, as no save could keep them, each path with where its edits are now, as Mercurial's revert keeps them:
 	/// `NAME.orig`, or the first free of `NAME.orig-2` and on.
 	pub aside: Vec<(String, String)>,
+	/// The copies with edits not committed that a restore wrote over, each path with the save
+	/// that holds its edits ([`Library::saves_in_folder`]).
+	pub kept: Vec<(String, SaveId)>,
 	/// The folders that the person moved or renamed here and a restore moved back, each with
 	/// where it was and where it is now, with a `/` after each.
 	pub moved: Vec<(String, String)>,
@@ -91,8 +95,11 @@ pub struct CopiesRemoved {
 	/// deleted that held nothing, each with a `/` after its path.
 	pub removed: Vec<String>,
 	/// The paths whose copies stay, with why: one that changed meanwhile, that cannot be
-	/// reached, or that was never written here.
+	/// reached, that was never written here, or a new file that no save could be kept of.
 	pub skipped: Vec<(String, String)>,
+	/// The saves that the edits and the new files it deleted are kept as, by path
+	/// ([`Library::restore_save`] brings one back).
+	pub kept: Vec<(String, SaveId)>,
 }
 
 /// What undoing a revision wrote into the copy.
@@ -118,6 +125,8 @@ pub(super) enum Content<'a> {
 	Bytes(&'a [u8], bool),
 	Secret(&'a Version),
 	SecretBytes(&'a [u8], bool),
+	/// What a program saved, which this device kept.
+	Save(&'a Save),
 }
 
 impl<'a> Content<'a> {
@@ -651,8 +660,8 @@ impl Library {
 	/// in the folder at `path`, as it was at a point of the folder's history; as it is, a file
 	/// deleted from the space comes back too. It records nothing: committing it does, after
 	/// the person checked it. A copy with edits that are not committed, its executable bit
-	/// too, is moved beside its path first, and marked, so that no commit takes it in
-	/// ([`Written::aside`]). As the folder is, one that the person moved from `path` or from
+	/// too, is kept as a save first ([`Written::kept`]), or, where it cannot be, moved beside its
+	/// path, and marked, so that no commit takes it in ([`Written::aside`]). As the folder is, one that the person moved from `path` or from
 	/// within it goes back first, with what is in it ([`Written::moved`]); one asked for by its
 	/// path here stays there.
 	///
@@ -739,6 +748,7 @@ impl Library {
 				}
 			}
 		}
+		let kept = self.keep_copies((space, folder, &index), (&now, &layout), copies_in(&plan));
 		written.sealed.sort();
 		let to_write = (plan.iter()).filter_map(|(candidate, ..)| layout.held_path(candidate));
 		index.forget_arrivals(folder, to_write)?;
@@ -753,13 +763,12 @@ impl Library {
 						let in_space = layout.space_path(&now, name);
 						now.by_path.contains_key(&in_space)
 							|| then.by_path.contains_key(&in_space)
-							|| (layout.held_path(name))
-								.is_some_and(|held| entries.contains_key(&held))
+							|| written_at(&entries, &layout, name)
 					};
 					let edited = (candidate.as_str(), found);
 					let at = (&index, folder, place, &layout);
-					self.write_keeping_edits(space, at, (edited, &held), &content)?
-						.map(|beside| written.aside.push((candidate.clone(), beside)))
+					let content = (&content, kept.get(&candidate).copied());
+					self.write_over_edits(space, at, (edited, &held), content, &mut written)?
 				}
 			};
 			match done {
@@ -771,35 +780,44 @@ impl Library {
 		Ok(written)
 	}
 
-	/// Writes `content` at `path`, whose copy `found` has edits not committed, once the copy
-	/// is moved beside it ([`set_aside`]); where writing fails, the copy goes back. Returns
-	/// where the edits are, or why nothing was written.
-	fn write_keeping_edits(
+	/// Writes `content` at `path`, whose copy `found` has edits not committed: over it if a save
+	/// has them, `kept`, or else once the copy is moved beside it ([`set_aside`]); where writing
+	/// fails, the copy goes back. Notes where the edits are, or returns why nothing was written.
+	pub(super) fn write_over_edits(
 		&self,
 		space: SpaceId,
 		(index, folder, place, layout): (&Index, EntityId, Place<'_>, &Layout),
 		((path, found), held): ((&str, &Found), Held<'_>),
-		content: &Content<'_>,
-	) -> Result<Result<String, String>, NodeError> {
+		(content, kept): (&Content<'_>, Option<SaveId>),
+		written: &mut Written,
+	) -> Result<Result<(), String>, NodeError> {
+		if let Some(save) = kept {
+			let done = self.write_over(space, found, content);
+			if done.is_ok() {
+				written.kept.push((path.to_owned(), save));
+			}
+			return Ok(done);
+		}
 		let beside = match set_aside((index, layout), (folder, place), (path, held), found)? {
 			Ok(beside) => beside,
 			Err(why) => return Ok(Err(why)),
 		};
-		match self.write_new(space, place, path, content) {
-			Ok(_) => Ok(Ok(beside)),
-			Err(why) => {
-				bring_back((index, layout), (folder, place), (path, &beside), found)?;
-				Ok(Err(why))
-			}
+		if let Err(why) = self.write_new(space, place, path, content) {
+			bring_back((index, layout), (folder, place), (path, &beside), found)?;
+			return Ok(Err(why));
 		}
+		written.aside.push((path.to_owned(), beside));
+		Ok(Ok(()))
 	}
 
 	/// Deletes from the copy of a folder on this device the file or link at each of `paths`,
 	/// or the folder's files and links in the folder there, the whole copy for an empty path,
 	/// and the folders they leave empty, as Git's rm does: what the next commit records as
 	/// deleted. It records nothing. A copy with edits that are not committed stays, unless
-	/// `force`, and so does whatever the space does not hold; every copy is looked at before
-	/// any is deleted.
+	/// `force`, and so does what the space does not hold, unless `force` and one of `paths`
+	/// names it itself; it leaves the folders that the space holds. What `force` deletes is
+	/// kept as a save first, and a file that the space does not hold stays where none can be
+	/// kept, as nothing else has it. Every copy is looked at before any is deleted.
 	///
 	/// # Errors
 	///
@@ -846,13 +864,19 @@ impl Library {
 			files.iter().any(|candidate| under(path, candidate))
 				|| folders.iter().any(|candidate| under(path, candidate))
 		};
-		if let Some(path) = paths.iter().find(|path| !is_held(path)) {
-			return Err(NodeError::NotInFolder(path.clone()));
+		let mut new = Vec::new();
+		for path in paths.iter().filter(|path| !is_held(path)) {
+			let found = match located(&root, path, &apart) {
+				Located::Here(on_disk) if force => look(&on_disk).ok(),
+				_ => None,
+			};
+			let found = found.ok_or_else(|| NodeError::NotInFolder(path.clone()))?;
+			new.push((path.clone(), found, true));
 		}
 		let chosen: Vec<&String> = (files.iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
-		let mut emptied: Vec<&String> = (folders.into_iter())
+		let emptied: Vec<&String> = (folders.into_iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
 		let mut removed = CopiesRemoved::default();
@@ -876,37 +900,17 @@ impl Library {
 					if !unedited && !force {
 						return Err(NodeError::EditedCopy(candidate.clone()));
 					}
-					plan.push((candidate.clone(), found));
+					plan.push((candidate.clone(), found, !unedited));
 				}
 			}
 		}
-		for (candidate, found) in plan {
-			// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
-			if !still_the_copy(&found) {
-				let why = "it changed meanwhile".to_owned();
-				removed.skipped.push((candidate, why));
-				continue;
-			}
-			match fs::remove_file(&found.on_disk) {
-				Ok(()) => {
-					sync_folder_of(&found.on_disk);
-					remove_emptied(&root, &found.on_disk);
-					removed.removed.push(candidate);
-				}
-				Err(error) => removed.skipped.push((candidate, error.to_string())),
-			}
-		}
-		// The folders in what is deleted that are left empty, the innermost first.
-		emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
-		let mut cleared: Vec<&String> = Vec::new();
-		for folder in emptied {
-			if let Located::Here(on_disk) = located(&root, folder, &apart)
-				&& fs::remove_dir(&on_disk).is_ok()
-			{
-				sync_folder_of(&on_disk);
-				cleared.push(folder);
-			}
-		}
+		let at = (space, folder, &index);
+		self.delete_kept(at, (&now, &layout), &root, (plan, new), &mut removed);
+		let place = Place {
+			root: &root,
+			apart: &apart,
+		};
+		let cleared = delete_emptied(place, emptied);
 		let told: Vec<String> = (cleared.iter())
 			.filter(|folder| !cleared.iter().any(|other| is_within(folder, other)))
 			.filter(|folder| !(removed.removed.iter()).any(|path| is_within(path, folder)))
@@ -914,7 +918,37 @@ impl Library {
 			.collect();
 		removed.removed.extend(told);
 		removed.removed.sort();
+		removed.kept.sort();
 		Ok(removed)
+	}
+
+	/// Deletes the copies of a `plan` from the place `root`, those that were edited once a save
+	/// of each is kept if one can be, and then files that are `new`, which the space does not
+	/// hold: only those kept, as nothing else has them. It says in `removed` what came of each.
+	fn delete_kept(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		(state, layout): (&FolderState, &Layout),
+		root: &Path,
+		(plan, new): (ToDelete, ToDelete),
+		removed: &mut CopiesRemoved,
+	) {
+		let copies = (plan.iter())
+			.chain(&new)
+			.map(|(at, found, edited)| (at.as_str(), found, *edited));
+		let kept = self.keep_copies(at, (state, layout), copies);
+		delete_copies(root, plan, (&kept, &BTreeSet::new()), removed);
+		let (due, stay): (Vec<_>, Vec<_>) =
+			(new.into_iter()).partition(|(path, ..)| kept.contains_key(path));
+		removed.skipped.extend(stay.into_iter().map(|(path, ..)| {
+			let why = "it is new, and no save of it can be kept".to_owned();
+			(path, why)
+		}));
+		// What the space does not hold leaves the folders that it holds where they are.
+		let held = (layout.of_space(state).values())
+			.map(|folder| root.join(folder))
+			.collect();
+		delete_copies(root, due, (&kept, &held), removed);
 	}
 
 	/// Writes into the copy of a folder on this device what undoes a revision, and only that,
@@ -1507,10 +1541,11 @@ pub(super) fn aside_path(at: &str) -> String {
 }
 
 /// Removes the folders above `deleted`, below the place `root`, that its deletion left empty,
-/// from the innermost, each saved into the folder that held it.
-fn remove_emptied(root: &Path, deleted: &Path) {
+/// from the innermost, up to one of those that `stay`, each saved into the folder that held it.
+fn remove_emptied(root: &Path, deleted: &Path, stay: &BTreeSet<PathBuf>) {
 	for folder in deleted.ancestors().skip(1) {
-		if folder == root || !folder.starts_with(root) || fs::remove_dir(folder).is_err() {
+		let is_above = folder != root && folder.starts_with(root);
+		if !is_above || stay.contains(folder) || fs::remove_dir(folder).is_err() {
 			break;
 		}
 		sync_folder_of(folder);
@@ -1518,7 +1553,36 @@ fn remove_emptied(root: &Path, deleted: &Path) {
 }
 
 /// Whether the space holds a path, then or now, which no copy set aside may take.
-type Held<'a> = &'a dyn Fn(&str) -> bool;
+pub(super) type Held<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Copies to delete, each at its path, with whether it holds what no version does.
+type ToDelete = Vec<(String, Found, bool)>;
+
+/// Deletes the copies of a `plan`, each at a path, and the folders they leave empty but those
+/// that `stay`, and says of each what came of it, with the save it is `kept` as.
+fn delete_copies(
+	root: &Path,
+	plan: ToDelete,
+	(kept, stay): (&BTreeMap<String, SaveId>, &BTreeSet<PathBuf>),
+	removed: &mut CopiesRemoved,
+) {
+	for (path, found, _) in plan {
+		// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
+		if !still_the_copy(&found) {
+			(removed.skipped).push((path, "it changed meanwhile".to_owned()));
+			continue;
+		}
+		match fs::remove_file(&found.on_disk) {
+			Ok(()) => {
+				sync_folder_of(&found.on_disk);
+				remove_emptied(root, &found.on_disk, stay);
+				(removed.kept).extend(kept.get(&path).map(|save| (path.clone(), *save)));
+				removed.removed.push(path);
+			}
+			Err(error) => removed.skipped.push((path, error.to_string())),
+		}
+	}
+}
 
 /// Whether the copy that `found` is is still as it was read: the same file, of the same size
 /// and time, as a save made meanwhile replaces it.
@@ -1572,6 +1636,33 @@ fn set_aside(
 /// mark goes along with a folder that the person moves.
 fn marked_at(layout: &Layout, at: &str) -> String {
 	layout.held_path(at).unwrap_or_else(|| at.to_owned())
+}
+
+/// What a restore writes at a path: the version, whether it is of a secret file, and the copy
+/// that is there, with whether that has edits not committed.
+type ToRestore = (String, Version, bool, Option<(Found, bool)>);
+
+/// The copies that a restore writes over, each with whether it has edits.
+fn copies_in(plan: &[ToRestore]) -> impl Iterator<Item = (&str, &Found, bool)> {
+	(plan.iter()).filter_map(|(at, _, _, there)| {
+		let (found, edited) = there.as_ref()?;
+		Some((at.as_str(), found, *edited))
+	})
+}
+
+/// Deletes those of these folders that are left empty, the innermost first, and returns them.
+fn delete_emptied<'a>(place: Place<'_>, mut emptied: Vec<&'a String>) -> Vec<&'a String> {
+	emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
+	let mut cleared = Vec::new();
+	for folder in emptied {
+		if let Located::Here(on_disk) = located(place.root, folder, place.apart)
+			&& fs::remove_dir(&on_disk).is_ok()
+		{
+			sync_folder_of(&on_disk);
+			cleared.push(folder);
+		}
+	}
+	cleared
 }
 
 /// Puts back at `path` the edits that [`set_aside`] moved to `beside`, where nothing came
@@ -2005,6 +2096,7 @@ impl Library {
 				.and_then(|()| set_executable(temporary, *executable)),
 			Content::SecretBytes(bytes, executable) => bytes_into(bytes, temporary, true)
 				.and_then(|()| set_executable(temporary, *executable)),
+			Content::Save(save) => self.save_into(save, temporary),
 		}
 	}
 
@@ -2171,7 +2263,7 @@ impl Owned {
 
 /// The version that the copy at `path` on the disk last held as the index says, or else, as
 /// the space holds it.
-fn recorded_version<'a>(
+pub(super) fn recorded_version<'a>(
 	(entries, now, layout): (&'a BTreeMap<String, Entry>, &'a FolderState, &Layout),
 	path: &str,
 ) -> Option<&'a Version> {
@@ -2183,7 +2275,7 @@ fn recorded_version<'a>(
 }
 
 /// Whether the index has an entry of a copy at `path` on the disk.
-fn written_at(entries: &BTreeMap<String, Entry>, layout: &Layout, path: &str) -> bool {
+pub(super) fn written_at(entries: &BTreeMap<String, Entry>, layout: &Layout, path: &str) -> bool {
 	(layout.held_path(path)).is_some_and(|held| entries.contains_key(&held))
 }
 
@@ -2277,7 +2369,7 @@ fn same_content(a: &Version, b: &Version) -> bool {
 
 /// Writes bytes into the new file `temporary`, which only its owner may read on Unix if
 /// `private` says so, and saves it to the disk.
-fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
+pub(super) fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
 	let mut file = new_file(temporary, private).map_err(|error| error.to_string())?;
 	file.write_all(bytes)
 		.and_then(|()| file.sync_all())
@@ -2328,7 +2420,7 @@ pub(super) fn set_executable(path: &Path, executable: bool) -> Result<(), String
 
 /// Makes a symbolic link at `at` to `target`, as it was written; where the system cannot,
 /// as Windows without leave, says so.
-fn make_link(target: &str, at: &Path) -> Result<(), String> {
+pub(super) fn make_link(target: &str, at: &Path) -> Result<(), String> {
 	#[cfg(unix)]
 	{
 		std::os::unix::fs::symlink(target, at).map_err(|error| error.to_string())

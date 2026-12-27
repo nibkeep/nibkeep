@@ -130,8 +130,21 @@ pub trait Holder {
 		Ok(())
 	}
 
+	/// Learns which spaces this side and `peer` sync, before the first of them, and again
+	/// before their blobs move through `nibkeep/blob/1`, whose responder learns of all that it
+	/// shares with `peer`. Never asked with a mailbox. By default it does nothing.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), Self::Error> {
+		let _ = (peer, spaces);
+		Ok(())
+	}
+
 	/// Readies a space for its sync, before [`Holder::holdings`]: a replica brings its own
-	/// account of what it holds up to date here. One that keeps no account has nothing to do.
+	/// account of what it holds up to date here, and its records of drafts. One that keeps
+	/// neither has nothing to do.
 	///
 	/// # Errors
 	///
@@ -163,9 +176,9 @@ pub trait Holder {
 
 	/// The sealed blobs of a space that the replica asks `peer` for, at most `most` of them:
 	/// those it keeps and lacks, of which `peer`'s account lists a copy, or all of them if it
-	/// keeps no account of `peer` in the space, as of a mailbox; none of `asked`, which it
-	/// asked `peer` for before in this sync of the space. Asked once what came of the space is
-	/// saved.
+	/// keeps no account of `peer` in the space, as of a mailbox, and the parts of records of
+	/// drafts that it lacks; none of `asked`, which it asked `peer` for before in this sync of
+	/// the space. Asked once what came of the space is saved.
 	///
 	/// # Errors
 	///
@@ -468,6 +481,29 @@ pub trait Holder {
 		Ok(false)
 	}
 
+	/// The encoding of a record of drafts that the replica keeps, by the hash of its encoding;
+	/// `None` if it no longer keeps it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, Self::Error> {
+		let _ = (space, id);
+		Ok(None)
+	}
+
+	/// Takes a record of drafts from the other replica, and returns whether it kept it: only
+	/// in the personal space, one that its author signed, a replica of the user's, and later
+	/// than the one that it keeps of the same drafts.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be written.
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, Self::Error> {
+		let _ = (space, record);
+		Ok(false)
+	}
+
 	/// Saves what was received of a space, after its last item. With `blobs_follow`, blobs of
 	/// the space are still to come, through `nibkeep/blob/1` or in a mailbox's next phase:
 	/// what the replica does as a space's sync ends then waits for them, and this is called
@@ -693,6 +729,7 @@ fn initiate_with<T: Transport, H: Holder>(
 		return Err(SyncError::NotAReplica);
 	}
 	let agreed = agree_on_spaces(transport, offered)?;
+	(holder.agreed(&peer, &agreed.iter().copied().collect())).map_err(SyncError::holder)?;
 	let mode = if apart { Mode::Apart } else { Mode::Plain };
 	let mut side = WithPeer {
 		holder,
@@ -1067,6 +1104,7 @@ fn respond_with<T: Transport, H: Holder>(
 		.filter(|space| shared.contains(space))
 		.collect();
 	SyncMessage::Spaces(agreed.iter().copied().collect()).send(transport)?;
+	(holder.agreed(&peer, &agreed)).map_err(SyncError::holder)?;
 	let mut side = WithPeer {
 		holder,
 		peer: Peer::Replica(peer),
@@ -1382,6 +1420,11 @@ fn send_item<T: Transport, S: Side>(
 				SyncMessage::Item(space, Item::Account(page)).send(transport)?;
 			}
 		}
+		Holding::Drafts { id, .. } => {
+			if let Some(record) = holder.drafts(space, id)? {
+				SyncMessage::Item(space, Item::Drafts(record)).send(transport)?;
+			}
+		}
 	}
 	Ok(())
 }
@@ -1436,6 +1479,9 @@ fn receive_item<T: Transport, S: Side>(
 		}
 		Item::Account(page) => {
 			holder.receive_account(space, page)?;
+		}
+		Item::Drafts(record) => {
+			holder.receive_drafts(space, record)?;
 		}
 	}
 	Ok(())

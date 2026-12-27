@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use rusqlite::{
 
 use crate::blobs::{BlobLock, ignore_missing, sync_directory};
 use crate::file::{APPLICATION_ID, prepare_once, synchronize_fully};
+use crate::lock_file::LockFile;
 use crate::salvage::past_damage;
 
 /// The most bytes that a sealed blob kept as a row has.
@@ -85,7 +86,7 @@ struct Opened {
 	connection: Connection,
 	/// Held shared while the database is open, so that a repair waits before it puts a new one
 	/// in its place. After the connection, so that it goes after it.
-	_open: File,
+	_open: LockFile,
 }
 
 /// A small sealed blob to save.
@@ -365,13 +366,14 @@ impl Opened {
 }
 
 /// Opens the file that every program holds shared while it has the database open, or makes it.
-fn open_file(folder: &Path) -> io::Result<File> {
+fn open_file(folder: &Path) -> io::Result<LockFile> {
 	OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.open(folder.join(OPEN))
+		.map(LockFile::new)
 }
 
 /// Whether an error says that the database is damaged.

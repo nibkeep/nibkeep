@@ -27,6 +27,7 @@ mod pace;
 mod paths;
 mod repositories;
 mod resolve;
+mod saves;
 mod secrecy;
 mod state;
 mod taking_away;
@@ -40,10 +41,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_files::{Commits, Folders, Kind, View, top};
+use nibkeep_files::{Commits, View, top};
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::{self, Statements as _};
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
@@ -52,6 +54,7 @@ use nibkeep_std::{
 	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF, SECRET_CONTENT,
 	SECRET_FILE, SIZE, SYMBOLIC_LINK,
 };
+use nibkeep_store::LockFile;
 
 use self::index::{
 	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version,
@@ -62,7 +65,7 @@ use self::locate::{
 use self::own::OwnPlaces;
 use self::pace::{Basis, Pacing};
 pub use self::repositories::{CloneFolder, GitReader, GitRepository, RecordedRepository, ToClone};
-use self::state::{FolderState, clash_of, joined, read_state, split};
+use self::state::{FolderState, clash_of, read_state, split};
 use super::Library;
 use super::entities::NewValue;
 use super::media;
@@ -70,7 +73,7 @@ use crate::NodeError;
 use crate::rename::{rename_new, rename_new_soon};
 
 pub use self::apart::SettledClash;
-pub use self::browse::{InOpenFolder, OpenFolder};
+pub use self::browse::{BrowsedFolders, InOpenFolder, OpenFolder};
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
 pub use self::in_step::{Keeping, KeptInStep, PlaceStanding};
@@ -256,6 +259,9 @@ pub struct PlaceStatus {
 	/// the space holds is never listed, though a `.nibignore` came to name it; a folder left
 	/// out whole is, though the space holds files in it, which stay among the others.
 	pub ignored: Vec<String>,
+	/// The edits that this device could not keep by itself, by path, with why
+	/// ([`Library::saves_in_folder`]).
+	pub not_kept: Vec<(String, String)>,
 }
 
 /// A conflict at a path of a folder's copy, whose three stages [`Library::place_stages`] gives,
@@ -294,19 +300,6 @@ pub struct FolderSecrets {
 	/// The paths of its ordinary files that a built-in name or a `.nibsecret` file matches,
 	/// as files committed before one did: they stay ordinary until made secret.
 	pub looking_secret: Vec<String>,
-}
-
-/// Where a secret file is: the topmost folder that holds it, and its path there
-/// ([technical design: secrets in folders]).
-///
-/// [technical design: secrets in folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InFolder {
-	/// The folder.
-	pub folder: EntityId,
-	/// Its path in the folder, its last if it was deleted. None if no path that a folder on
-	/// disk may hold.
-	pub path: Option<String>,
 }
 
 /// What purging the versions of an ordinary file that a commit made secret takes, and what
@@ -807,7 +800,7 @@ impl Library {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
-			Folders::read(&state, space, &reading.changes)?.folder_at(path)
+			reading.folders(&state)?.folder_at(path)
 		})
 	}
 
@@ -820,7 +813,7 @@ impl Library {
 		let reading = self.reading_folders(space)?;
 		let paths = self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
-			Folders::read(&state, space, &reading.changes)?.folder_paths()
+			reading.folders(&state)?.folder_paths()
 		})?;
 		let roots = self.roots_here(space)?;
 		let path_of = |folder: &EntityId| match paths.get(folder) {
@@ -891,7 +884,7 @@ impl Library {
 		self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
 			let folder = state.canonical(folder)?;
-			let folders = Folders::read(&state, space, &reading.changes)?;
+			let folders = reading.folders(&state)?;
 			if !folders.is_folder(folder) {
 				return Ok(0);
 			}
@@ -995,6 +988,8 @@ impl Library {
 		if compared.known {
 			index.know(folder)?;
 		}
+		let edits = saves::edits_in(&compared);
+		let not_kept = self.keep_edits((space, folder, &index), edits, &compared);
 		let clean = compared.clean();
 		let ignored = if ignored {
 			let skipped: BTreeSet<&str> = (compared.skipped.iter())
@@ -1075,6 +1070,7 @@ impl Library {
 			},
 			clean,
 			ignored,
+			not_kept,
 		})
 	}
 
@@ -1169,45 +1165,6 @@ impl Library {
 		listed.secret.sort();
 		listed.secret.dedup();
 		Ok(listed)
-	}
-
-	/// The topmost folder that a secret file is in, and its path there, deleted or not; `None`
-	/// for one that is in no folder, as one attached to a password. It needs neither the
-	/// secrets nor a copy of the folder on this device.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the library has no such space, or the space cannot be read.
-	pub fn secret_file_in_folder(
-		&self,
-		space: SpaceId,
-		file: EntityId,
-	) -> Result<Option<InFolder>, NodeError> {
-		let reading = self.reading_folders(space)?;
-		self.space(space)?.stored.reading(|stored| {
-			let state = read_once(stored.log().state());
-			let file = state.canonical(file)?;
-			let folders = Folders::read(&state, space, &reading.changes)?;
-			if folders.kind(file)? != Some(Kind::SecretFile) {
-				return Ok(None);
-			}
-			let name = |entity: EntityId| browse::name_of(&state, entity);
-			let mut path = name(file)?;
-			let mut folder = folders.home(file)?;
-			if folder == folders.top() {
-				return Ok(None);
-			}
-			for _ in 0..nibkeep_files::DEEPEST {
-				let home = folders.home(folder)?;
-				if home == folders.top() {
-					break;
-				}
-				path = joined(&name(folder)?, &path);
-				folder = home;
-			}
-			let path = Some(path).filter(|path| is_safe_path(path));
-			Ok(Some(InFolder { folder, path }))
-		})
 	}
 
 	/// What purging the versions of an ordinary file that a commit made secret would take:
@@ -1914,13 +1871,14 @@ impl Library {
 
 	/// Takes the lock of this replica's folders if no other program holds it, until what it
 	/// returns is dropped; `None` if another holds it.
-	fn try_lock_places(&self) -> Result<Option<File>, NodeError> {
+	fn try_lock_places(&self) -> Result<Option<LockFile>, NodeError> {
 		let path = self.directory().join(LOCK);
 		let file = File::options()
 			.create(true)
 			.truncate(false)
 			.write(true)
 			.open(&path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&path))?;
 		match file.try_lock() {
 			Ok(()) => Ok(Some(file)),
@@ -1929,14 +1887,28 @@ impl Library {
 		}
 	}
 
+	/// Takes the lock of this replica's folders as [`Library::try_lock_places`] does, but waits
+	/// up to `most` for the program that holds it.
+	fn lock_places_within(&self, most: Duration) -> Result<Option<LockFile>, NodeError> {
+		let until = Instant::now() + most;
+		loop {
+			let locked = self.try_lock_places()?;
+			if locked.is_some() || Instant::now() >= until {
+				return Ok(locked);
+			}
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	}
+
 	/// Takes the lock of commits to this replica's folders, until what it returns is dropped.
-	fn lock_places(&self) -> Result<File, NodeError> {
+	fn lock_places(&self) -> Result<LockFile, NodeError> {
 		let path = self.directory().join(LOCK);
 		let file = File::options()
 			.create(true)
 			.truncate(false)
 			.write(true)
 			.open(&path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&path))?;
 		file.lock().map_err(NodeError::file(&path))?;
 		Ok(file)
@@ -2296,14 +2268,12 @@ impl Library {
 		if !(log.ordinary_blob_keys(&content, &open.keys)?).is_empty() {
 			return Ok(false);
 		}
-		for entity in state.merged(state.canonical(entity)?)? {
-			for id in state.storage().of_field(entity, &CONTENT)? {
-				if state
-					.statement(id)?
-					.is_some_and(|statement| statement.value.as_content() == Some(content))
-				{
-					return Ok(false);
-				}
+		// Not by the file's versions, of which there may be thousands.
+		let file = state.canonical(entity)?;
+		for holding in state.storage().holding(&content)? {
+			let statement = &holding.statement;
+			if statement.field == CONTENT && state.canonical(statement.entity)? == file {
+				return Ok(false);
 			}
 		}
 		Ok(true)
@@ -2322,13 +2292,14 @@ impl Library {
 	/// Purges name what they destroy by sealed hashes, so content is learned from the copies
 	/// that held it, and from the purges made here.
 	fn learn_purges(&self, space: SpaceId, index: &Index) -> Result<Purged, NodeError> {
-		let purges = self.purges_of(space)?;
+		let count = self.purges_of(space)?;
 		let roots = self.roots_here(space)?;
 		let mut secret_versions = SecretVersions::new();
 		for folder in roots.keys() {
 			secret_versions.extend(index.secret_versions(*folder)?);
 		}
-		if index.settled(space)? != Some(purges) {
+		let came = index.settled(space)? != Some(count);
+		if came {
 			let mut learned = BTreeSet::new();
 			let mut learned_secrets = BTreeSet::new();
 			let mut learn = |entity: EntityId, content: Hash, also: Option<Hash>| {
@@ -2363,13 +2334,23 @@ impl Library {
 			}
 			index.add_purged(&learned)?;
 			index.add_purged_secrets(&learned_secrets)?;
-			index.set_settled(space, purges)?;
 		}
-		Ok(Purged {
+		let purged = Purged {
 			ordinary: index.purged()?,
 			secret: index.purged_secrets()?,
 			secret_versions,
-		})
+		};
+		// If a save that a purge takes cannot be deleted now, the next look tries again.
+		if came && self.purge_saves(space, &purged).is_ok() {
+			index.set_settled(space, count)?;
+		}
+		Ok(purged)
+	}
+
+	/// Whether a purge in a space may reach something that this replica keeps of its places: it
+	/// has one, or saves of any.
+	fn has_kept(&self, space: SpaceId) -> Result<bool, NodeError> {
+		Ok(!self.roots_here(space)?.is_empty() || self.has_saves())
 	}
 
 	/// Records contents that a purge made here took away, of ordinary fields or of secret
@@ -2379,7 +2360,7 @@ impl Library {
 		space: SpaceId,
 		(contents, secret): (&BTreeSet<Hash>, bool),
 	) -> Result<(), NodeError> {
-		if contents.is_empty() || self.roots_here(space)?.is_empty() {
+		if contents.is_empty() || !self.has_kept(space)? {
 			return Ok(());
 		}
 		let _locked = self.lock_places()?;
@@ -2449,7 +2430,7 @@ impl Library {
 	/// Returns the copies it deleted.
 	pub(crate) fn settle_places_in(&self, space: SpaceId) -> Result<Vec<PathBuf>, NodeError> {
 		let roots = self.roots_here(space)?;
-		if roots.is_empty() {
+		if !self.has_kept(space)? {
 			return Ok(Vec::new());
 		}
 		let index = self.index()?;

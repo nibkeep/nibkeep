@@ -302,9 +302,7 @@ where
 		let mut near = Vec::new();
 		for &entity in asked {
 			let kind = self.alone.kind(entity)?;
-			if let Some(kind) = kind
-				&& kind != Kind::Folder
-			{
+			if kind != Some(Kind::Folder) {
 				let homes = self.homes_ever(entity)?;
 				if self.any_noted(&homes)? {
 					near.push((entity, kind, homes));
@@ -321,15 +319,20 @@ where
 		// The folders that something in them kept there, as far as was noted.
 		let mut kept_there = BTreeSet::new();
 		for (entity, kind, homes) in near {
-			let (taken, with_folder) = folders.deletions_of(entity, kind)?;
-			let by_folder = !taken.is_disjoint(&with_folder);
-			self.standing
-				.is(entity, !taken.is_empty(), by_folder.then_some(false));
-			if taken.is_empty() {
-				let way = folders.deletions_on_way_to(folders.home(entity)?)?;
-				for (folder, _) in way.into_iter().filter(|(_, taken)| !taken.is_empty()) {
-					self.standing.is(folder, false, Some(true));
+			if let Some(kind) = kind {
+				let (taken, with_folder) = folders.deletions_of(entity, kind)?;
+				let by_folder = !taken.is_disjoint(&with_folder);
+				self.standing
+					.is(entity, !taken.is_empty(), by_folder.then_some(false));
+				if taken.is_empty() {
+					let way = folders.deletions_on_way_to(folders.home(entity)?)?;
+					for (folder, _) in way.into_iter().filter(|(_, taken)| !taken.is_empty()) {
+						self.standing.is(folder, false, Some(true));
+					}
 				}
+			} else {
+				// One that is no file any more, as its type changed, keeps no folder there.
+				self.by_itself(entity)?;
 			}
 			for home in homes {
 				for folder in folders.way_to(home) {

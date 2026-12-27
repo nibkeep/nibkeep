@@ -41,6 +41,10 @@ const GAPS: [Duration; 6] = [
 	Duration::from_mins(10),
 ];
 
+/// The largest file whose every save is kept. One of a larger file is kept at the gaps of
+/// versions, as it may take gigabytes.
+const LARGEST_SAVE: u64 = 16 << 20;
+
 /// How often a file is recorded that a program keeps open for writing.
 const OPEN_GAP: Duration = Duration::from_hours(24);
 
@@ -69,6 +73,8 @@ pub struct Paces {
 	/// In a place on demand, the files that were gone at the last look, by path, and since when
 	/// no more of them are.
 	gone: Option<(BTreeSet<String>, Instant)>,
+	/// Whether saves are only kept, as in a place by commits.
+	only_keeps: bool,
 }
 
 /// What tells that Git may say something else of a repository than before: how its `HEAD`, its
@@ -110,15 +116,17 @@ impl Paces {
 		Self::default()
 	}
 
-	/// When something that rests is due to be recorded, if no program saves it again, or is
-	/// to be looked at again: `None` if nothing is left to record.
+	/// When something that rests is due to be recorded, or kept as a save, if no program saves
+	/// it again, or is to be looked at again: `None` if nothing is left to record or to keep.
 	#[must_use]
 	pub fn next_look(&self) -> Option<Instant> {
 		let seen = &self.repositories;
 		let rested = (seen.since.filter(|_| !seen.taken)).map(|since| since + FIRST_REST);
+		let to_keep = self.files.values().filter_map(Pace::next_look_to_keep);
 		(self.files.values())
-			.filter(|pace| pace.unrecorded)
+			.filter(|pace| pace.unrecorded && !self.only_keeps)
 			.map(Pace::next_look)
+			.chain(to_keep)
 			.chain(rested)
 			.min()
 	}
@@ -155,6 +163,11 @@ struct Pace {
 	/// When it was recorded last since the saving began, and how often.
 	recorded: Option<(Instant, usize)>,
 	unrecorded: bool,
+	/// When a save of it was kept last, and how often.
+	kept: Option<(Instant, usize)>,
+	/// Since when it has a save that is neither kept nor recorded, and that no program holds
+	/// back, if it has one.
+	unkept: Option<Instant>,
 	/// Whether a program had it open for writing at the last look, and when that was.
 	open: Option<Instant>,
 	/// When it was due last, and how often since it was recorded, for one that cannot be.
@@ -173,6 +186,8 @@ impl Pace {
 			free: now,
 			recorded: None,
 			unrecorded: true,
+			kept: None,
+			unkept: Some(now),
 			open: None,
 			tried: None,
 			seen: true,
@@ -200,8 +215,30 @@ impl Pace {
 			self.facts = facts;
 			self.since = now;
 			self.tried = None;
+			self.unkept.get_or_insert(now);
 		}
+		// Of one that is gone there is nothing to keep.
+		self.unkept = self.unkept.filter(|_| facts.is_some());
 		is_saved
+	}
+
+	/// Looks whether a program has the file open for writing, as `is_open` tells, where it `is_due`
+	/// or was open and saved again.
+	fn look_if_open(
+		&mut self,
+		(is_due, is_saved): (bool, bool),
+		is_open: impl FnOnce() -> bool,
+		now: Instant,
+	) {
+		if !(is_due || (is_saved && self.open.is_some())) {
+			return;
+		}
+		let is_open = is_open();
+		if !is_open && self.open.is_some() {
+			self.free = now;
+			self.unkept = self.unkept.map(|_| now);
+		}
+		self.open = is_open.then_some(now);
 	}
 
 	/// Has a file that is gone from a place on demand rest since no more files are.
@@ -213,17 +250,31 @@ impl Pace {
 
 	/// When the file is due, if it stays as it is, and no program has it open for writing.
 	fn due_at(&self) -> Instant {
+		self.due_after(self.recorded, self.free)
+	}
+
+	/// When it is due after it was taken at `last`, if it was, so many times, and has been free
+	/// to be taken since `free`.
+	fn due_after(&self, last: Option<(Instant, usize)>, free: Instant) -> Instant {
 		let rested = self.since + self.least_rest;
-		match self.recorded {
+		match last {
 			// One that never rests is due all the same.
-			None => rested.min(self.free + 2 * GAPS[0]),
+			None => rested.min(free + 2 * GAPS[0]),
 			Some((last, times)) => {
 				let gap = GAPS[times.clamp(1, GAPS.len()) - 1];
 				let stopped = self.since + LAST_REST.max(self.least_rest);
-				let never_rests = self.free.max(last) + 2 * gap;
+				let never_rests = free.max(last) + 2 * gap;
 				(last + gap).max(rested).min(stopped).min(never_rests)
 			}
 		}
+	}
+
+	/// When its save is due to be kept, if there is one that is not: once the file rests, and
+	/// that of a large one at the gaps of its versions.
+	fn due_to_keep_at(&self) -> Option<Instant> {
+		let is_large = self.facts.is_some_and(|(length, _)| length > LARGEST_SAVE);
+		let last = self.kept.max(self.recorded).filter(|_| is_large);
+		Some(self.due_after(last, self.unkept?))
 	}
 
 	/// When a file that a program has open for writing is due all the same.
@@ -231,14 +282,26 @@ impl Pace {
 		self.recorded.map_or(self.begun, |(last, _)| last) + OPEN_GAP
 	}
 
+	/// When to look again at a file that a program has open for writing. Where nothing tells
+	/// that it was closed, that is as long after the last look as a part of the time it has been
+	/// open.
+	fn next_look_if_open(&self) -> Option<Instant> {
+		let looked = self.open?;
+		let wait = (looked - self.begun) / 8;
+		let wait = wait.clamp(FIRST_REST, GAPS[GAPS.len() - 1]);
+		Some((looked + wait).min(self.due_open_at().max(looked)))
+	}
+
+	/// When to look at the file again to keep a save of it, if there is one to keep.
+	fn next_look_to_keep(&self) -> Option<Instant> {
+		let due = self.due_to_keep_at()?;
+		Some(self.next_look_if_open().unwrap_or(due))
+	}
+
 	/// When to look at the file again, though nothing says that it changed.
 	fn next_look(&self) -> Instant {
-		if let Some(looked) = self.open {
-			// Where nothing tells that it was closed, as long after as a part of the time it
-			// has been open.
-			let wait = (looked - self.begun) / 8;
-			let wait = wait.clamp(FIRST_REST, GAPS[GAPS.len() - 1]);
-			return (looked + wait).min(self.due_open_at().max(looked));
+		if let Some(next) = self.next_look_if_open() {
+			return next;
 		}
 		match self.tried {
 			// One that could not be recorded is tried again after a longer while each time.
@@ -264,8 +327,16 @@ pub(super) struct Limits<'a> {
 }
 
 impl<'a> Limits<'a> {
+	/// Of a command, which spends `share` on something.
+	pub(super) fn of_command(share: Duration) -> Self {
+		Self {
+			share: Some(share),
+			..Self::default()
+		}
+	}
+
 	/// Begins a part of the pass.
-	fn turn(self) -> Turn<'a> {
+	pub(super) fn turn(self) -> Turn<'a> {
 		Turn {
 			ends: self.share.map(|share| Instant::now() + share),
 			stop: self.stop,
@@ -300,6 +371,8 @@ pub(super) struct Pacing<'a> {
 	limits: Limits<'a>,
 	/// Whether the place is one on demand.
 	on_demand: bool,
+	/// Whether saves are only kept, and nothing is recorded.
+	only_keeps: bool,
 }
 
 impl<'a> Pacing<'a> {
@@ -318,7 +391,22 @@ impl<'a> Pacing<'a> {
 			now,
 			limits,
 			on_demand: false,
+			only_keeps: false,
 		}
+	}
+
+	/// The same, in a place by commits, where saves are only kept.
+	pub(super) fn only_keeping(mut self) -> Self {
+		self.only_keeps = true;
+		if let Some(paces) = &mut self.paces {
+			paces.get_mut().only_keeps = true;
+		}
+		self
+	}
+
+	/// Whether saves are only kept, and nothing is recorded.
+	pub(super) const fn only_keeps(&self) -> bool {
+		self.only_keeps
 	}
 
 	/// The same, in a place on demand if `on_demand` says so.
@@ -397,16 +485,8 @@ impl<'a> Pacing<'a> {
 			pace.wait_with_others(*since);
 		}
 		let is_due = self.now >= pace.due_at();
-		if is_due || (is_saved && pace.open.is_some()) {
-			let is_open = found.is_some_and(|found| match open {
-				Some(open) => open.contains(path),
-				None => is_open_for_writing(&found.on_disk),
-			});
-			if !is_open && pace.open.is_some() {
-				pace.free = self.now;
-			}
-			pace.open = is_open.then_some(self.now);
-		}
+		let is_open = || found.is_some_and(|found| is_open(path, found, open.as_ref()));
+		pace.look_if_open((is_due, is_saved), is_open, self.now);
 		// One that was just closed rests first.
 		let is_due = is_due && self.now >= pace.due_at();
 		if !is_due || (pace.open.is_some() && self.now < pace.due_open_at()) {
@@ -417,7 +497,60 @@ impl<'a> Pacing<'a> {
 			let times = pace.tried.map_or(0, |(_, times)| times);
 			pace.tried = Some((self.now, times.saturating_add(1)));
 		}
+		// A version holds it, or else the pass keeps what it could not record.
+		pace.unkept = None;
 		true
+	}
+
+	/// Whether the save of a file, `found` at a path, is due to be kept on this device: it is
+	/// neither recorded nor kept, the file rests, and no program has it open for writing.
+	pub(super) fn is_due_to_keep(&self, path: &str, found: &Found) -> bool {
+		let Some(paces) = &self.paces else {
+			return true;
+		};
+		let facts = Some((found.size, found.modified));
+		let mut paces = paces.borrow_mut();
+		let Paces { files, open, .. } = &mut **paces;
+		let pace = (files.entry(path.to_owned())).or_insert_with(|| Pace::new(facts, self.now));
+		let is_saved = pace.look(facts, TELLS_WRITERS || open.is_some(), self.now);
+		let is_due = |pace: &Pace| (pace.due_to_keep_at()).is_some_and(|due| self.now >= due);
+		let is_open = || is_open(path, found, open.as_ref());
+		pace.look_if_open((is_due(pace), is_saved), is_open, self.now);
+		is_due(pace) && (pace.open.is_none() || self.now >= pace.due_open_at())
+	}
+
+	/// Notes that the save at a path is kept, or cannot be until the file is saved again.
+	pub(super) fn kept(&self, path: &str) {
+		self.with_pace(path, |pace| {
+			if pace.unkept.take().is_some() {
+				let times = pace.kept.map_or(0, |(_, times)| times);
+				pace.kept = Some((self.now, times.saturating_add(1)));
+			}
+		});
+	}
+
+	/// Whether a file has a save that is still to be kept, as far as this pass saw.
+	pub(super) fn is_to_keep(&self, path: &str) -> bool {
+		(self.paces.as_ref()).is_some_and(|paces| {
+			(paces.borrow().files.get(path)).is_some_and(|pace| pace.unkept.is_some())
+		})
+	}
+
+	/// Notes that a program saved the file at a path as its save was being kept, so that it
+	/// rests first.
+	pub(super) fn rests_again(&self, path: &str) {
+		self.with_pace(path, |pace| {
+			pace.since = self.now;
+			pace.unkept = Some(self.now);
+		});
+	}
+
+	fn with_pace(&self, path: &str, does: impl FnOnce(&mut Pace)) {
+		if let Some(paces) = &self.paces
+			&& let Some(pace) = paces.borrow_mut().files.get_mut(path)
+		{
+			does(pace);
+		}
 	}
 
 	/// Whether the change of a folder is due: that it `is_there` now, or gone.
@@ -430,6 +563,8 @@ impl<'a> Pacing<'a> {
 		let pace =
 			(paces.files.entry(format!("{path}/"))).or_insert_with(|| Pace::new(facts, self.now));
 		pace.look(facts, true, self.now);
+		// A folder has no saves.
+		pace.unkept = None;
 		let is_due = self.now >= pace.due_at();
 		// Nothing keeps a folder's change from being recorded.
 		pace.unrecorded &= !is_due;
@@ -505,15 +640,13 @@ impl<'a> Pacing<'a> {
 
 	/// Notes that the change at a path was recorded, whose path ends in `/` if it is a folder.
 	pub(super) fn recorded(&self, path: &str) {
-		let Some(paces) = &self.paces else {
-			return;
-		};
-		if let Some(pace) = paces.borrow_mut().files.get_mut(path) {
+		self.with_pace(path, |pace| {
 			let times = pace.recorded.map_or(0, |(_, times)| times);
 			pace.recorded = Some((self.now, times.saturating_add(1)));
 			pace.unrecorded = false;
+			pace.unkept = None;
 			pace.tried = None;
-		}
+		});
 	}
 
 	/// Ends the pass: forgets the files whose saving is over, and those that have no change
@@ -528,7 +661,8 @@ impl<'a> Pacing<'a> {
 				return true;
 			}
 			pace.unrecorded = false;
-			pace.recorded.is_some() && now < pace.since + LAST_REST
+			pace.unkept = None;
+			pace.recorded.max(pace.kept).is_some() && now < pace.since + LAST_REST
 		});
 	}
 }
@@ -539,6 +673,15 @@ fn git_mark(folder: &Path) -> GitMark {
 		let metadata = fs::symlink_metadata(folder.join(".git").join(name)).ok()?;
 		Some((metadata.len(), metadata.modified().ok().and_then(nanos)))
 	})
+}
+
+/// Whether a program has the file `found` at a path open for writing: one of those that are
+/// `open`, where the system told of them.
+fn is_open(path: &str, found: &Found, open: Option<&BTreeSet<String>>) -> bool {
+	open.map_or_else(
+		|| is_open_for_writing(&found.on_disk),
+		|open| open.contains(path),
+	)
 }
 
 /// Whether a program has a file open for writing, where the system tells.
@@ -629,6 +772,40 @@ mod tests {
 		assert_eq!(recorded_at(&[10, 20]), [12, 42]);
 		// And where the gap is longer, 30 seconds after the last save.
 		assert_eq!(recorded_at(&[10, 20, 45, 60]), [12, 42, 90]);
+	}
+
+	/// When, in seconds from the start, a save is kept of a file of this length that is saved
+	/// every ten seconds for ten minutes, where nothing is recorded.
+	fn kept_at(size: u64) -> Vec<u64> {
+		let start = Instant::now();
+		let mut paces = Paces::new();
+		let mut kept = Vec::new();
+		let mut kept_as = None;
+		for second in 0..700 {
+			let pacing = paced(&mut paces, start + Duration::from_secs(second)).only_keeping();
+			let found = Found {
+				size,
+				modified: i64::try_from(second.min(600) / 10).ok(),
+				..Found::nowhere()
+			};
+			if kept_as == Some(found.modified) {
+				pacing.kept("film.mp4");
+			} else if pacing.is_due_to_keep("film.mp4", &found) {
+				pacing.kept("film.mp4");
+				kept.push(second);
+				kept_as = Some(found.modified);
+			}
+			pacing.end();
+		}
+		assert_eq!(paces.next_look(), None);
+		kept
+	}
+
+	#[test]
+	fn every_save_is_kept_but_of_a_large_file_only_some() {
+		let every: Vec<u64> = (0..=60).map(|save| save * 10 + 2).collect();
+		assert_eq!(kept_at(LARGEST_SAVE), every);
+		assert_eq!(kept_at(LARGEST_SAVE + 1), [2, 32, 92, 212, 452, 630]);
 	}
 
 	#[test]

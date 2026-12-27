@@ -19,7 +19,7 @@ use super::index::{Index, Stage, Unsettled, Version};
 use super::layout::{Layout, is_at_or_within};
 use super::locate::{Located, located};
 use super::secrecy::Rules;
-use super::walk::{look, open_found, walk};
+use super::walk::{Found, look, open_found, walk};
 use super::write::{Content, Place, copy_version, set_executable};
 use super::{FolderState, is_safe_path};
 use crate::NodeError;
@@ -254,6 +254,16 @@ impl Library {
 				}
 				_ => {}
 			}
+		}
+		if !matches!(how, Resolution::Copy { .. }) {
+			let copies: Vec<(&str, Found)> = (chosen.keys())
+				.filter_map(|at| match located(&root, at, &apart) {
+					Located::Here(on_disk) => Some((at.as_str(), look(&on_disk).ok()?)),
+					_ => None,
+				})
+				.collect();
+			let edited = copies.iter().map(|(at, found)| (*at, found, true));
+			self.keep_copies((space, folder, &index), (&state, &layout), edited);
 		}
 		let mut resolved = Resolved::default();
 		for (at, (held, mut conflict)) in chosen {

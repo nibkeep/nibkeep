@@ -54,6 +54,7 @@ mod place_apart;
 mod place_conflicts;
 mod place_crashes;
 mod place_devices;
+mod place_drafts;
 mod place_git;
 mod place_history;
 mod place_homes;
@@ -63,6 +64,9 @@ mod place_live;
 #[cfg(windows)]
 mod place_on_demand;
 mod place_pictures;
+mod place_saves;
+mod place_saves_secret;
+mod place_saves_unasked;
 mod place_secrets;
 mod place_taken_away;
 mod places;

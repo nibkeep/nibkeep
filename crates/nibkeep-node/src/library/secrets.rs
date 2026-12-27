@@ -15,6 +15,7 @@ use nibkeep_keys::{
 	CompartmentKey, KeyFile, NewProtection, Protection, SealedSecrets, SecretsKeys, SpaceKeyMap,
 	Unlocker,
 };
+use nibkeep_store::LockFile;
 
 use super::recovering::RecoveredSecrets;
 use super::secrets_keys::{fresh_number, keep_given, take_given};
@@ -1311,6 +1312,7 @@ impl Library {
 			.truncate(false)
 			.write(true)
 			.open(&lock_path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&lock_path))?;
 		lock.lock().map_err(NodeError::file(&lock_path))?;
 		let path = self.directory.join(KEYS);
@@ -1327,7 +1329,6 @@ impl Library {
 			return Err(error.into());
 		}
 		self.key_file = key_file;
-		// Closing the file releases the lock.
 		drop(lock);
 		Ok(())
 	}

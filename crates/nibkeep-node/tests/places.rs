@@ -447,13 +447,14 @@ fn status_reads_only_what_changed_and_finds_the_same_once_its_index_is_lost() {
 	];
 	assert_eq!(changes(&status.changes), expected);
 
-	// A file whose time alone changed is read, and found unchanged.
+	// A file whose time alone changed is read, and found unchanged; the edits are known by the
+	// saves that were kept of them.
 	write(&root, "file-11.txt", "Content 11\n");
 	let status = library.place_status(personal, folder).expect("status");
-	assert_eq!(status.read, 3);
+	assert_eq!(status.read, 1);
 	assert_eq!(changes(&status.changes), expected);
 	let status = library.place_status(personal, folder).expect("status");
-	assert_eq!(status.read, 2, "what was found unchanged is not read again");
+	assert_eq!(status.read, 0, "what was found unchanged is not read again");
 
 	// The index is derived: without it, every file the space holds is read. Unchanged ones
 	// are found unchanged, a new one new, and an edited one edited from a version this
@@ -487,7 +488,7 @@ fn status_reads_only_what_changed_and_finds_the_same_once_its_index_is_lost() {
 	assert_eq!(changes(&status.changes), found);
 	let status = library.place_status(personal, folder).expect("status");
 	assert_eq!(
-		status.read, 1,
+		status.read, 0,
 		"what was found unchanged is in the index again"
 	);
 	assert_eq!(changes(&status.changes), found);

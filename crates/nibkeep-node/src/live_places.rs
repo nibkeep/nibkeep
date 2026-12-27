@@ -1,7 +1,8 @@
-//! Keeping the live places of a replica in step, which the holder of the sync role does beside
-//! syncing ([technical design: live places]): it hears that something changed in one of their
-//! folders, or came into the space, and makes a pass of that place
-//! ([`Library::keep_in_step`]), and another once what is still being saved is due.
+//! Looking after the places of a replica, which the holder of the sync role does beside syncing
+//! ([technical design: live places]): it hears that something changed in the folder of a live
+//! one, or came into the space, and makes a pass of that place ([`Library::keep_in_step`]), and
+//! another once what is still being saved is due. In a place by commits, a pass only keeps
+//! what programs saved ([`Library::keep_saves`]).
 //!
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 
@@ -14,11 +15,14 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::ChangeId;
 
 use crate::watch::Watch;
-use crate::{GitReader, Keeping, KeptInStep, Library, NodeError, Paces};
+use crate::{GitReader, Keeping, KeptInStep, Library, NodeError, Paces, PlaceMode};
 
 /// How long a pass spends on recording at most, and as long on writing, so that commands wait no
 /// longer for it, and the next can sync what it recorded.
 const SHARE: Duration = Duration::from_secs(10);
+
+/// How long one spends on keeping saves in a place by commits, where a person gives commands.
+const SHARE_BY_COMMITS: Duration = Duration::from_secs(2);
 
 /// How long a place rests after a pass at least: several changes at once take one.
 const LEAST_REST: Duration = Duration::from_secs(1);
@@ -63,12 +67,14 @@ pub struct LivePass {
 	pub passed: Result<KeptInStep, NodeError>,
 }
 
-/// The live places of a replica, and how each is.
+/// The places of a replica, and how each is.
 #[derive(Default)]
-pub(crate) struct LivePlaces(BTreeMap<(SpaceId, EntityId), LivePlace>);
+pub(crate) struct WatchedPlaces(BTreeMap<(SpaceId, EntityId), WatchedPlace>);
 
-struct LivePlace {
+struct WatchedPlace {
 	directory: PathBuf,
+	/// How it keeps in step: of one by commits, saves are only kept.
+	mode: PlaceMode,
 	/// Hears of changes in it, where the system tells of them.
 	watch: Option<Watch>,
 	/// When to try to listen again, after the system refused, as where a folder holds more
@@ -78,6 +84,9 @@ struct LivePlace {
 	paces: Paces,
 	/// Whether something changed in it, or came for it, since the last pass began.
 	stirred: bool,
+	/// Of a place by commits, when a pass last may have found something new saved in it, if one
+	/// did since that was last asked.
+	saved: Option<Instant>,
 	/// The last changes that the space held as the last pass began.
 	heads: Option<BTreeSet<ChangeId>>,
 	/// Whether the last pass left something that content still to come may settle.
@@ -99,14 +108,16 @@ struct LivePlace {
 	failed: Option<String>,
 }
 
-impl LivePlace {
-	fn new(directory: PathBuf, now: Instant) -> Self {
+impl WatchedPlace {
+	fn new((directory, mode): (PathBuf, PlaceMode), now: Instant) -> Self {
 		Self {
 			directory,
+			mode,
 			watch: None,
 			listens_at: now,
 			paces: Paces::new(),
 			stirred: true,
+			saved: None,
 			heads: None,
 			lacks: false,
 			look_at: now,
@@ -155,14 +166,20 @@ impl LivePlace {
 		self.hear();
 		let glances = self.watch.is_some() && began < self.look_at_all;
 		let hurried = began < self.rests_until;
+		// What stirred it may be kept already, by a command that looked at it before.
+		if self.stirred && !self.mode.is_live() {
+			self.saved = Some(began);
+		}
 		self.stirred = false;
 		// What the pass records makes others, which bring another pass, for what came meanwhile.
 		self.heads = library.heads_of(space).ok();
 		self.paces
 			.set_open(self.watch.as_ref().and_then(Watch::open));
+		let is_live = self.mode.is_live();
+		let share = if is_live { SHARE } else { SHARE_BY_COMMITS };
 		let mut keeping = Keeping::new()
 			.paced(&mut self.paces, began)
-			.for_at_most(SHARE, stop);
+			.for_at_most(share, stop);
 		if let Some(git) = git {
 			keeping = keeping.reading_git(git);
 		}
@@ -176,9 +193,14 @@ impl LivePlace {
 			};
 			self.look_at_all = began + every;
 		}
-		let passed = library.keep_in_step(space, folder, keeping, now(), rng);
+		let passed = if is_live {
+			library.keep_in_step(space, folder, keeping, now(), rng)
+		} else {
+			library.keep_saves(space, folder, keeping)
+		};
 		let took = opened_in + began.elapsed();
 		self.passed(passed, took, (glances, hurried))
+			.filter(|_| is_live)
 	}
 
 	/// Notes how a pass went that `took` a while, which `glances` or not, and `hurried` before the
@@ -221,7 +243,11 @@ impl LivePlace {
 		self.look_at = next.map_or(self.look_at, |next| next.min(self.look_at));
 		let did = did_something(&kept);
 		// Of a pass such as the next will be, which glances where the system tells of changes.
-		if !did && !kept.unfinished && (glances || self.watch.is_none()) {
+		let is_quiet = !did && kept.saved.is_empty() && !kept.unfinished;
+		if !kept.saved.is_empty() && !self.mode.is_live() {
+			self.saved = Some(now);
+		}
+		if is_quiet && (glances || self.watch.is_none()) {
 			self.quiet_pass = took;
 		}
 		// A pass that hurried for nothing, as the file was saved again, is the last to hurry until
@@ -251,23 +277,26 @@ fn did_something(kept: &KeptInStep) -> bool {
 		&& updated.merged.is_empty())
 }
 
-impl LivePlaces {
-	/// Takes in which places of the replica are live now, and which spaces something came into
-	/// since the last pass there. A space that cannot be read keeps those it had.
+impl WatchedPlaces {
+	/// Takes in which places the replica has now, and which spaces something came into since the
+	/// last pass of a live one there. A space that cannot be read keeps those it had.
 	pub(crate) fn take_in(&mut self, library: &Library) {
 		let now = Instant::now();
 		for space in library.spaces() {
-			let (Ok(live), Ok(heads)) = (library.live_places(space), library.heads_of(space))
-			else {
+			let (Ok(places), Ok(heads)) = (library.places(space), library.heads_of(space)) else {
 				continue;
 			};
 			(self.0).retain(|(of, folder), place| {
-				*of != space || live.get(folder) == Some(&place.directory)
+				*of != space
+					|| places.get(folder).is_some_and(|(directory, mode)| {
+						(directory, mode) == (&place.directory, &place.mode)
+					})
 			});
-			for (folder, directory) in live {
+			for (folder, there) in places {
 				let place = (self.0.entry((space, folder)))
-					.or_insert_with(|| LivePlace::new(directory, now));
-				place.stirred |= place.heads.as_ref() != Some(&heads);
+					.or_insert_with(|| WatchedPlace::new(there, now));
+				// What came changes nothing in a place by commits before a pull.
+				place.stirred |= place.mode.is_live() && place.heads.as_ref() != Some(&heads);
 			}
 		}
 		let spaces = library.spaces();
@@ -279,6 +308,15 @@ impl LivePlaces {
 		for place in self.0.values_mut() {
 			place.stirred |= place.lacks;
 		}
+	}
+
+	/// Whether something new may have been saved in a place by commits since this was last asked.
+	fn saves_came(&mut self) -> bool {
+		let mut came = false;
+		for place in self.0.values_mut() {
+			came |= place.saved.take().is_some();
+		}
+		came
 	}
 
 	/// Whether a pass of a place is due.
@@ -326,11 +364,11 @@ impl LivePlaces {
 	}
 }
 
-/// When the holder of the sync role makes passes of the live places, in runs on a thread of its
+/// When the holder of the sync role makes passes of the places, in runs on a thread of its
 /// own, one at a time.
-pub(crate) struct LiveDue {
+pub(crate) struct PassesDue {
 	/// The places, but while a run has them.
-	places: Option<LivePlaces>,
+	places: Option<WatchedPlaces>,
 	/// Whether changes came into the replica since the places were listed, and whether a sync
 	/// ended, which may have brought content that they wait for.
 	changed: bool,
@@ -339,10 +377,10 @@ pub(crate) struct LiveDue {
 	waits_until: Instant,
 }
 
-impl LiveDue {
+impl PassesDue {
 	pub(crate) fn new() -> Self {
 		Self {
-			places: Some(LivePlaces::default()),
+			places: Some(WatchedPlaces::default()),
 			changed: true,
 			synced: false,
 			waits_until: Instant::now(),
@@ -366,7 +404,7 @@ impl LiveDue {
 	}
 
 	/// The places for a run, if a pass of one is due. `library` says which there are.
-	pub(crate) fn begins(&mut self, library: &Library) -> Option<LivePlaces> {
+	pub(crate) fn begins(&mut self, library: &Library) -> Option<WatchedPlaces> {
 		if Instant::now() < self.waits_until {
 			return None;
 		}
@@ -385,13 +423,15 @@ impl LiveDue {
 	}
 
 	/// Takes the places back from a run, which waits for `wait` to be tried again if it could
-	/// not be made.
-	pub(crate) fn ended(&mut self, places: LivePlaces, ran: bool, wait: Duration) {
+	/// not be made. Returns whether something new may have been saved in a place by commits.
+	pub(crate) fn ended(&mut self, mut places: WatchedPlaces, ran: bool, wait: Duration) -> bool {
+		let saved = places.saves_came();
 		self.places = Some(places);
 		// What came meanwhile may be newer than what the passes saw.
 		self.changed = true;
 		if !ran {
 			self.waits_until = Instant::now() + wait;
 		}
+		saved
 	}
 }

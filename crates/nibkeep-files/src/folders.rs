@@ -31,6 +31,12 @@ pub enum Kind {
 impl Kind {
 	/// The types of these kinds but folders.
 	pub(crate) const IN_FOLDERS: [TypeName; 4] = [FILE, SECRET_FILE, SYMBOLIC_LINK, GIT_REPOSITORY];
+
+	/// Whether it is what only folders of files hold: a file, a link or a repository, but not a
+	/// secret file, which a person may keep among passwords.
+	pub(crate) const fn is_ordinary(self) -> bool {
+		matches!(self, Self::Link | Self::File | Self::Repository)
+	}
 }
 
 /// The folders of a space, each with its home, as the statements of a state give them.
@@ -45,6 +51,8 @@ pub struct Folders<'a, S, C> {
 	homes: BTreeMap<EntityId, EntityId>,
 	/// The folders whose home each folder, or the top, is.
 	inside: BTreeMap<EntityId, Vec<EntityId>>,
+	/// What the space no longer shows, as it is in another ([`Folders::without`]).
+	pub(crate) elsewhere: BTreeSet<EntityId>,
 }
 
 /// A statement that moves an entity to a folder.
@@ -122,7 +130,27 @@ where
 			top: top(space),
 			homes: BTreeMap::new(),
 			inside: BTreeMap::new(),
+			elsewhere: BTreeSet::new(),
 		}
+	}
+
+	/// These folders without what moved to another space, `elsewhere`, and all that is in it:
+	/// no folder holds it any more.
+	#[must_use]
+	pub fn without(mut self, elsewhere: BTreeSet<EntityId>) -> Self {
+		if !elsewhere.is_empty() {
+			for inside in self.inside.values_mut() {
+				inside.retain(|folder| !elsewhere.contains(folder));
+			}
+		}
+		self.elsewhere = elsewhere;
+		self
+	}
+
+	/// The state that holds the space.
+	#[must_use]
+	pub const fn state(&self) -> &'a State<S> {
+		self.state
 	}
 
 	/// The top of the space.

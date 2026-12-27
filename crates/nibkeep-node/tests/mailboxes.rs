@@ -215,6 +215,35 @@ fn a_folders_commits_reach_the_other_device_through_a_mailbox() {
 	assert_eq!(devices.tree_paths(LAPTOP), devices.tree_paths(DESK));
 }
 
+/// What is not committed goes from device to device alone, and holds up no sync with a mailbox.
+#[test]
+fn drafts_go_to_no_mailbox() {
+	let relay = TestMailbox::start(&[35; 32]);
+	let (_, link) = mailbox_link(&relay, 1);
+	let mut devices = Devices::new("drafts and a mailbox", 2, &[("list.md", b"one\n")]);
+	let mut rng = TestRng::new("drafts and a mailbox");
+	open(&mut devices.libraries[LAPTOP], &link, 1_000, &mut rng);
+	devices.sync(LAPTOP, DESK);
+	devices.write(LAPTOP, "list.md", b"one, edited\n");
+	devices.status(LAPTOP);
+	let told = |devices: &Devices| {
+		let desk = &devices.libraries[DESK];
+		(desk.saves_on_other_devices(desk.personal_space(), devices.folder))
+			.expect("lists")
+			.len()
+	};
+	for (syncs, comes) in [(false, 0), (true, 1)] {
+		if syncs {
+			devices.sync(LAPTOP, DESK);
+		}
+		for device in [LAPTOP, DESK, LAPTOP] {
+			let at = devices.tick();
+			through_mailboxes(&mut devices.libraries[device], at);
+		}
+		assert_eq!(told(&devices), comes);
+	}
+}
+
 /// Two replicas of one user, never online at the same time once the second has learnt of
 /// the mailbox, sync a change and files through `relay`'s mailbox: a small file kept, a large
 /// one temporary, as the record says. `blob` reads a sealed blob that the mailbox holds, with

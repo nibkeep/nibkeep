@@ -13,6 +13,7 @@ mod mailboxes;
 mod mcp;
 mod output;
 mod plugins;
+mod saves;
 pub mod service;
 mod types;
 
@@ -537,6 +538,10 @@ pub enum Command {
 		language: Option<Tag>,
 	},
 	/// Shows an entity, found by its ID, a prefix of its ID, or its name.
+	///
+	/// Of a folder's revision it shows what it changed too, and so it does of a save, such as
+	/// `save:12`, as nib log --saves names those that this device keeps, and those of your
+	/// other devices.
 	Show {
 		/// The entity.
 		entity: String,
@@ -673,13 +678,14 @@ pub enum Command {
 	/// versions of a file by their hashes; its other versions stay. What else their changes
 	/// held stays, and what they replaced stays replaced. Without --yes, it says what it would
 	/// purge, and purges nothing. With --behind and no entity, lists what moves left behind and
-	/// asked you to purge, as an admin of its space.
+	/// asked you to purge, as an admin of its space. It also purges saves, by the names that
+	/// nib log --saves shows, on this device and, as they sync, on your others; a file that
+	/// still holds one is kept again.
 	Purge {
-		/// The entity.
+		/// The entity, or a save, such as `save:12`.
 		#[arg(required_unless_present = "behind")]
 		entity: Option<String>,
-		/// What to purge, as `field=value` or `field=`.
-		#[arg(required_unless_present = "behind")]
+		/// What to purge, as `field=value` or `field=`; or more saves.
 		values: Vec<String>,
 		/// Purges what a move left behind of the entity, as its mover asked: as an admin of
 		/// its space, all but the marks that lead to where it is now; as an editor, the
@@ -2963,6 +2969,25 @@ pub enum CliError {
 	/// An argument of `nib diff` that is neither a revision of the folder nor a path in it.
 	#[error("{0} is no revision of the folder, nor a path in it")]
 	NoRevisionOrPath(String),
+	/// `nib diff` given a save with anything but one other save.
+	#[error(
+		"nib diff compares a save, such as save:12, with one other save or with its file as it is now"
+	)]
+	DiffOfSaves,
+	/// `nib restore` given a file and a save of another.
+	#[error("{0} is of {1}")]
+	SaveOfAnother(String, String),
+	/// A save of another device, by a name that none has that told this one of any.
+	#[error(
+		"no device named {0} told this one of what it has not committed: nib log --saves lists what your others did"
+	)]
+	NoDeviceOfSaves(String),
+	/// `nib purge` given a save with something else.
+	#[error("nib purge takes saves, such as save:12, alone")]
+	PurgeOfSaves,
+	/// `nib purge` given an entity and none of its values.
+	#[error("say what to purge of it, as field=value or field=")]
+	PurgeOfNothing,
 	/// `nib diff` given more than two revisions.
 	#[error("nib diff compares two revisions at most, then takes paths")]
 	DiffTakesTwoRevisions,
@@ -6139,8 +6164,11 @@ fn show_command<E: Environment>(
 	environment: &E,
 	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
-	let (space, entity) = library.locate_or_deleted(reference)?;
 	let context = unified.unwrap_or(nibkeep_node::DIFF_CONTEXT);
+	if let Some(save) = saves::named(reference) {
+		return saves::show(library, &save, (context, colors, json), environment, output);
+	}
+	let (space, entity) = library.locate_or_deleted(reference)?;
 	let Some(diff) = library.revision_diff_with_context(space, entity, (false, context))? else {
 		return show_entity(
 			library,
@@ -6369,7 +6397,7 @@ fn verify_command<E: Environment>(
 			.problems
 			.iter()
 			.any(|problem| matches!(problem, nibkeep_node::Problem::DamagedBlob(_)))
-	});
+	}) || report.saves.drafts_damaged > 0;
 	if set_aside && let Ok(records) = library.sync_records(UnwrapErr(SysRng)) {
 		let _ = records.ask(None, environment.now());
 	}
@@ -10013,7 +10041,7 @@ fn purge_or_list<E: Environment>(
 		entity,
 		values,
 		yes,
-		..
+		behind,
 	} = &cli.command
 	else {
 		unreachable!("nib purge is the command");
@@ -10021,6 +10049,18 @@ fn purge_or_list<E: Environment>(
 	let Some(entity) = entity else {
 		return behind_command(library, cli, output);
 	};
+	if let Some(save) = saves::named(entity).filter(|_| !behind) {
+		return saves::purge(
+			library,
+			(&save, values, *yes),
+			cli.json,
+			environment,
+			output,
+		);
+	}
+	if values.is_empty() && !behind {
+		return Err(CliError::PurgeOfNothing);
+	}
 	let purge = (entity.as_str(), values.as_slice(), *yes);
 	purge_either(library, purge, cli.json, environment, timings, output)
 }

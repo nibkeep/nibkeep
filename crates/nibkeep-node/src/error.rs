@@ -8,7 +8,7 @@ use nibkeep_keys::KeysError;
 use nibkeep_log::LogError;
 use nibkeep_model::{DefinitionError, FieldName, TypeName};
 use nibkeep_net::NetError;
-use nibkeep_store::StoreError;
+use nibkeep_store::{SaveId, StoreError};
 use nibkeep_sync::SyncError;
 
 /// Why the engine could not do something.
@@ -357,6 +357,9 @@ pub enum NodeError {
 	/// changed in it, and a pull writes what arrived.
 	#[error("the place of {0} on this device is kept by commits, not live")]
 	PlaceNotLive(String),
+	/// A live place, whose saves are recorded as versions.
+	#[error("the place of {0} on this device is live, not by commits")]
+	PlaceLive(String),
 	/// A folder of the disk for files that take no space until a program opens them, which no
 	/// app has registered for that with the system, or registers no more; or a system that has
 	/// no such files.
@@ -461,6 +464,16 @@ pub enum NodeError {
 	/// A revision that the space does not have.
 	#[error("the folder has no revision {0}")]
 	NoRevision(String),
+	/// A save that this device does not keep, or no longer, or that holds no file.
+	#[error("this device keeps no save {0} of a file")]
+	NoSave(SaveId),
+	/// A save that no other device told this one of, or tells of no more, or whose content has
+	/// not come.
+	#[error("this device holds no save {0} of that other device, or its content is yet to come")]
+	NoSaveOf(SaveId),
+	/// A save of a secret file, sealed for secrets that this device set up anew since.
+	#[error("this device's secrets were set up anew since save {0} was kept, and do not open it")]
+	SealedBefore(SaveId),
 	/// A file of a folder whose version is no text, for what reads lines.
 	#[error("{0} is not text")]
 	NotText(String),

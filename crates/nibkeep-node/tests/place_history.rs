@@ -16,7 +16,7 @@ use nibkeep_base::EntityId;
 use nibkeep_model::{FieldName, Value, fields};
 use nibkeep_node::{
 	Change, Commit, Edit, FolderPoint, Library, NodeError, PlaceChange, before_placing_at,
-	resolved_path,
+	declare_free_space, resolved_path,
 };
 use nibkeep_std::{CONTENT, MEDIA_TYPE, PARENT_FOLDER, SIZE};
 use nibkeep_testkit::TestRng;
@@ -770,49 +770,6 @@ fn restore_writes_an_older_version_or_a_deleted_file_into_the_copy_and_records_n
 			("old.txt".to_owned(), Change::New),
 		]
 	);
-	// A copy with edits not committed keeps them beside it, as Mercurial's revert does,
-	// under a name of its own each time.
-	write(&root, "kept/keep.txt", "Keep, edited\n");
-	let restored = library
-		.restore_in_folder(personal, folder, "kept/keep.txt", FolderPoint::Now)
-		.expect("restores");
-	assert_eq!(restored.written, ["kept/keep.txt"]);
-	assert_eq!(
-		restored.aside,
-		[("kept/keep.txt".to_owned(), "kept/keep.txt.orig".to_owned())]
-	);
-	assert_eq!(read(&root, "kept/keep.txt"), "Keep\n");
-	assert_eq!(read(&root, "kept/keep.txt.orig"), "Keep, edited\n");
-	write(&root, "kept/keep.txt", "Keep, edited again\n");
-	let restored = library
-		.restore_in_folder(personal, folder, "kept/keep.txt", FolderPoint::Now)
-		.expect("restores");
-	assert_eq!(
-		restored.aside,
-		[(
-			"kept/keep.txt".to_owned(),
-			"kept/keep.txt.orig-2".to_owned()
-		)]
-	);
-	assert_eq!(read(&root, "kept/keep.txt.orig"), "Keep, edited\n");
-	assert_eq!(read(&root, "kept/keep.txt.orig-2"), "Keep, edited again\n");
-	// No commit takes in the edits set aside: the status shows them until they are gone.
-	let status = library.place_status(personal, folder).expect("status");
-	assert_eq!(
-		changes(&status.changes),
-		[
-			("notes.md".to_owned(), Change::Edited),
-			("old.txt".to_owned(), Change::New),
-		]
-	);
-	let shown: Vec<&str> = status
-		.skipped
-		.iter()
-		.map(|(path, _)| path.as_str())
-		.collect();
-	assert_eq!(shown, ["kept/keep.txt.orig", "kept/keep.txt.orig-2"]);
-	fs::remove_file(root.join("kept/keep.txt.orig")).expect("deletes");
-	fs::remove_file(root.join("kept/keep.txt.orig-2")).expect("deletes");
 	// What a revision's author had at a path is what is restored there.
 	assert!(matches!(
 		library.restore_in_folder(
@@ -1120,6 +1077,51 @@ fn an_executable_bit_taken_away_shows_in_the_log_and_reverts() {
 }
 
 #[test]
+fn edits_that_no_save_can_keep_go_beside_the_copy() {
+	let mut rng = TestRng::new("place restore aside");
+	let files: [(&str, &[u8]); 1] = [("kept/keep.txt", b"Keep\n")];
+	let (library, folder, root, _) = with_bytes("place restore aside", &files, &mut rng);
+	let personal = library.personal_space();
+	// A copy with edits not committed that no save can keep has them beside it, as Mercurial's
+	// revert does, under a name of its own each time.
+	declare_free_space(library.directory(), Some(0));
+	write(&root, "kept/keep.txt", "Keep, edited\n");
+	let restored = library
+		.restore_in_folder(personal, folder, "kept/keep.txt", FolderPoint::Now)
+		.expect("restores");
+	assert_eq!(restored.written, ["kept/keep.txt"]);
+	assert_eq!(
+		restored.aside,
+		[("kept/keep.txt".to_owned(), "kept/keep.txt.orig".to_owned())]
+	);
+	assert_eq!(read(&root, "kept/keep.txt"), "Keep\n");
+	assert_eq!(read(&root, "kept/keep.txt.orig"), "Keep, edited\n");
+	write(&root, "kept/keep.txt", "Keep, edited again\n");
+	let restored = library
+		.restore_in_folder(personal, folder, "kept/keep.txt", FolderPoint::Now)
+		.expect("restores");
+	assert_eq!(
+		restored.aside,
+		[(
+			"kept/keep.txt".to_owned(),
+			"kept/keep.txt.orig-2".to_owned()
+		)]
+	);
+	assert_eq!(read(&root, "kept/keep.txt.orig"), "Keep, edited\n");
+	assert_eq!(read(&root, "kept/keep.txt.orig-2"), "Keep, edited again\n");
+	declare_free_space(library.directory(), None);
+	// No commit takes in the edits set aside: the status shows them until they are gone.
+	let status = library.place_status(personal, folder).expect("status");
+	nibkeep_testkit::assert_empty!(status.changes);
+	let shown: Vec<&str> = status
+		.skipped
+		.iter()
+		.map(|(path, _)| path.as_str())
+		.collect();
+	assert_eq!(shown, ["kept/keep.txt.orig", "kept/keep.txt.orig-2"]);
+}
+
+#[test]
 fn edits_a_restore_keeps_never_take_a_path_of_the_folder() {
 	let mut rng = TestRng::new("place restore beside");
 	let (library, folder, root, _) = with_bytes(
@@ -1147,9 +1149,11 @@ fn edits_a_restore_keeps_never_take_a_path_of_the_folder() {
 ",
 	)
 	.expect("writes");
+	declare_free_space(library.directory(), Some(0));
 	let restored = library
 		.restore_in_folder(personal, folder, "docs", FolderPoint::Now)
 		.expect("restores");
+	declare_free_space(library.directory(), None);
 	assert_eq!(
 		restored.aside,
 		[("docs/a.txt".to_owned(), "docs/a.txt.orig-2".to_owned())]
@@ -1298,9 +1302,11 @@ fn a_restore_sets_edits_aside_onto_nothing_that_comes_there_meanwhile() {
 	before_placing_at(&place, move || {
 		fs::write(arrives, "another program's\n").expect("writes");
 	});
+	declare_free_space(library.directory(), Some(0));
 	let restored = library
 		.restore_in_folder(personal, folder, "a.txt", FolderPoint::Now)
 		.expect("restores the rest");
+	declare_free_space(library.directory(), None);
 	nibkeep_testkit::assert_empty!(restored.written);
 	assert_eq!(
 		restored.skipped,
@@ -1409,22 +1415,21 @@ fn revert_keeps_an_executable_bit_that_a_later_revision_set_and_refuses_one_not_
 		.permissions()
 		.mode();
 	assert_ne!(mode & 0o100, 0, "the later bit stays: {mode:o}");
-	// A bit not committed is an edit, which a restore keeps beside the copy, with its bit.
+	// A bit not committed is an edit, which a restore keeps as a save, with its bit.
 	commit(&mut library, folder, now() + 4_000, &mut rng);
 	fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o644)).expect("chmod");
 	let restored = library
 		.restore_in_folder(personal, folder, "run.sh", FolderPoint::Revision(edit))
 		.expect("restores");
-	assert_eq!(
-		restored.aside,
-		[("run.sh".to_owned(), "run.sh.orig".to_owned())]
-	);
 	assert_eq!(read(&root, "run.sh"), "two\n");
-	let mode = fs::metadata(root.join("run.sh.orig"))
+	let save = library.save(restored.kept[0].1).expect("is kept");
+	assert!(!save.executable, "the edit's bit stays with it");
+	library.restore_save(&save).expect("restores");
+	let mode = fs::metadata(root.join("run.sh"))
 		.expect("reads")
 		.permissions()
 		.mode();
-	assert_eq!(mode & 0o100, 0, "the edit's bit stays with it: {mode:o}");
+	assert_eq!(mode & 0o100, 0, "{mode:o}");
 }
 
 #[cfg(unix)]

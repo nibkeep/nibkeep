@@ -433,6 +433,14 @@ fn a_viewer_s_place_is_written_and_what_is_saved_there_stays_there() {
 	let read = |name: &str| fs::read_to_string(copy.join(name)).expect("reads");
 	assert_eq!(read("plan.txt"), "Olga's\n");
 	assert_eq!(read("list.txt"), "Vera's\n");
+	// No version will hold it, so it is kept as a save, once.
+	assert_eq!(kept.saved, ["list.txt"]);
+	let kept = vera
+		.keep_in_step(space, folder, Keeping::new(), at + 1_000, &mut rng)
+		.expect("keeps in step");
+	assert_empty!(kept.saved);
+	let saves = vera.saves_in_folder(space, folder).expect("lists");
+	assert_eq!((saves.len(), saves[0].is_past), (1, false));
 }
 
 #[test]

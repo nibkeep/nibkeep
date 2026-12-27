@@ -17,6 +17,7 @@ use nibkeep_testkit::TestRng;
 
 use crate::common::copies::{new_folder, scratch, write_at};
 use crate::common::{self, library, now};
+use crate::place_saves::{expected, texts};
 use crate::role::{
 	Stops, clock, endpoint, free_port, laptop_and_desk, run_holder_telling, wait_until,
 };
@@ -73,6 +74,7 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 	let ports = [free_port(), free_port()];
 	let ends = [endpoint(&laptop), endpoint(&desk)];
 	let stop = AtomicBool::new(false);
+	let tells_writers = cfg!(any(windows, target_os = "linux"));
 	let told = Mutex::new(Vec::new());
 	std::thread::scope(|scope| {
 		let _stops = Stops(&stop);
@@ -110,7 +112,7 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 		wait_until("the deletion on the desk", || {
 			!there.join("plan.md").exists()
 		});
-		if cfg!(any(windows, target_os = "linux")) {
+		if tells_writers {
 			std::thread::sleep(Duration::from_secs(3));
 			assert!(!there.join("film.mp4").exists());
 		}
@@ -120,7 +122,8 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 			holds(&there, "film.mp4", b"the first part, and the last")
 		});
 	});
-	// The program was told of each file once.
+	// The program was told of each file once, but of the film for each part where the system does
+	// not tell that it was still written.
 	let told = told.into_inner().expect("locks");
 	let mut recorded: Vec<String> = Vec::new();
 	for pass in told {
@@ -130,6 +133,9 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 		recorded.extend(paths.filter(|path| !path.ends_with('/')));
 	}
 	recorded.sort();
+	if !tells_writers {
+		recorded.dedup();
+	}
 	assert_eq!(recorded, ["film.mp4", "in/notes.md", "plan.md"]);
 }
 
@@ -150,11 +156,11 @@ fn a_holder_with_no_other_device_keeps_a_folder_in_step_from_when_it_is_made_liv
 		let status = library.place_status(personal, folder).expect("reads");
 		status.changes.is_empty()
 	};
-	let is_live = || {
+	let saves = || {
 		let library = alone.open().expect("opens");
-		library.has_live_places().expect("reads")
+		texts(&library, folder)
 	};
-	assert!(!is_live());
+	assert!(alone.open().expect("opens").has_places().expect("reads"));
 	let stop = AtomicBool::new(false);
 	let failed = Mutex::new(Vec::new());
 	std::thread::scope(|scope| {
@@ -170,13 +176,18 @@ fn a_holder_with_no_other_device_keeps_a_folder_in_step_from_when_it_is_made_liv
 				}
 			});
 		});
-		// By commits, nothing is recorded unasked.
+		// By commits, nothing is recorded unasked, but each save is kept on the device.
 		save(&root, "a.md", b"a, edited\n");
-		std::thread::sleep(Duration::from_secs(4));
+		let kept = expected(&[("a.md", "a, edited\n", false)]);
+		wait_until("the save of the edit", || saves() == kept);
+		save(&root, "a.md", b"a, edited again\n");
+		wait_until("the next save", || saves().len() == 2);
 		assert!(!is_recorded());
 		set_mode(&alone, folder, PlaceMode::Live, &mut rng);
-		assert!(is_live());
 		wait_until("the edit from before", is_recorded);
+		// A version holds the last, and the one before it stays.
+		let past = expected(&[("a.md", "a, edited\n", true)]);
+		wait_until("the save that is past", || saves() == past);
 		save(&root, "b.md", b"b\n");
 		let photo = picture(800, 600, [220, 30, 30], ImageFormat::Jpeg);
 		save(&root, "in/beach.jpg", &photo);

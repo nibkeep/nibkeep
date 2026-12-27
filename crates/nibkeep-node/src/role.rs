@@ -21,7 +21,7 @@ use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::Parcel;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
-use nibkeep_store::{Counts, EncryptedDatabase, RepairedBlobs};
+use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
@@ -33,7 +33,7 @@ use crate::library::callers::Callers;
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
-use crate::live_places::{LiveDue, LivePass, LivePlaces};
+use crate::live_places::{LivePass, PassesDue, WatchedPlaces};
 use crate::locks::take_alone;
 use crate::mailboxes::{MailboxNotices, MailboxSyncedWith, sync_mailboxes_in};
 use crate::network::{
@@ -139,16 +139,17 @@ impl Drop for FilesTaken {
 /// of when the program ends, even by a crash.
 #[derive(Debug)]
 pub struct Role {
-	_lock: File,
+	_lock: LockFile,
 }
 
-fn open_lock(path: &Path) -> Result<File, NodeError> {
+fn open_lock(path: &Path) -> Result<LockFile, NodeError> {
 	OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.open(path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(path))
 }
 
@@ -1565,7 +1566,7 @@ impl Records {
 /// lock on `sync.lent`, and the role itself if no program held it.
 #[derive(Debug)]
 pub struct Borrowed {
-	_lent: File,
+	_lent: LockFile,
 	_role: Option<Role>,
 }
 
@@ -1819,6 +1820,10 @@ const BACKUP_IDLE: u64 = 86_400_000;
 /// its battery: 64 MiB, a few seconds of work.
 const PACK_ON_BATTERY: u64 = 64 << 20;
 
+/// How long after the holder told the user's other replicas of drafts it tells them of others:
+/// 5 minutes, as programs save again and again.
+const TELL_AGAIN: Duration = Duration::from_mins(5);
+
 /// How many times as long as it waits for changes to end the holder tends packs all the same,
 /// once they came: with a check's wait of 5 minutes, an hour.
 const PACKS_WAIT_TIMES: u32 = 12;
@@ -1873,7 +1878,7 @@ enum Finished {
 	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
 	/// The live places, after a run of the passes due, with those to tell of, or why none could
 	/// run.
-	KeptInStep(LivePlaces, Result<Vec<LivePass>, NodeError>),
+	KeptInStep(WatchedPlaces, Result<Vec<LivePass>, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -2329,10 +2334,10 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
-/// Runs the passes of the live places that are due, on a library of its own.
+/// Runs the passes of the places that are due, on a library of its own.
 fn run_passes<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
-	live: &mut LivePlaces,
+	live: &mut WatchedPlaces,
 	holding: &Holding<'_>,
 	ending: &AtomicBool,
 	rng: &(dyn Fn() -> R + Sync),
@@ -2431,10 +2436,12 @@ struct State {
 	backing_up: bool,
 	/// When packs are to be tended.
 	packs: PacksDue,
-	/// When passes of the live places are to be made.
-	live: LiveDue,
+	/// When passes of the places are to be made.
+	live: PassesDue,
 	/// When thumbnails are to be made of the pictures that wait for them.
 	pictures: PicturesDue,
+	/// When the user's other replicas are to be told of drafts.
+	drafts: DraftsDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
@@ -2515,6 +2522,57 @@ impl PicturesDue {
 		self.running = false;
 		if made.is_err() {
 			self.look_at = Some(Instant::now() + wait);
+		}
+	}
+}
+
+/// When the holder tells the user's other replicas of what programs saved in places by commits
+/// ([technical design: drafts on the person's other devices]): once that is quiet, and not too
+/// often. A commit is told of as any change is.
+///
+/// [technical design: drafts on the person's other devices]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1511-drafts-on-the-persons-other-devices
+struct DraftsDue {
+	/// Since when something may have been saved that they were not told of.
+	since: Option<Instant>,
+	/// When they are told of it at the earliest.
+	at: Instant,
+}
+
+impl DraftsDue {
+	fn new() -> Self {
+		Self {
+			since: None,
+			at: Instant::now(),
+		}
+	}
+
+	/// Notes that something may have been saved.
+	fn came(&mut self) {
+		self.since.get_or_insert(Instant::now());
+	}
+
+	/// Whether they are to be told now, as `library` has drafts that they were not told of,
+	/// `quiet` after the first came.
+	fn begins(&mut self, library: &Library, quiet: Duration) -> bool {
+		let now = Instant::now();
+		if now < self.at || self.since.is_none_or(|since| now < since + quiet) {
+			return false;
+		}
+		match library.has_drafts_to_tell() {
+			// Another program works in the places.
+			Ok(None) => {
+				self.since = Some(now);
+				false
+			}
+			Ok(Some(true)) => {
+				self.since = None;
+				self.at = now + TELL_AGAIN;
+				true
+			}
+			Ok(Some(false)) | Err(_) => {
+				self.since = None;
+				false
+			}
 		}
 	}
 }
@@ -2619,8 +2677,9 @@ impl Holding<'_> {
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
 			packs: PacksDue::new(),
-			live: LiveDue::new(),
+			live: PassesDue::new(),
 			pictures: PicturesDue::new(),
+			drafts: DraftsDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -2685,7 +2744,7 @@ impl State {
 				let _ = finished.send(Finished::MadeThumbnails(made));
 			});
 		}
-		// Live places in which something changed, or for which something came.
+		// Places in which something changed, or live ones for which something came.
 		if starting && let Some(mut live) = self.live.begins(&self.watch) {
 			let finished = finished.clone();
 			scope.spawn(move || {
@@ -2867,6 +2926,9 @@ impl State {
 			self.packs.came();
 			self.pictures.came(holding.quiet);
 			self.live.came();
+		}
+		if self.drafts.begins(&self.watch, holding.quiet) {
+			self.holder.tell();
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -3141,7 +3203,9 @@ impl State {
 			return Ok(());
 		}
 		if let Finished::KeptInStep(live, passes) = ended {
-			(self.live).ended(live, passes.is_ok(), holding.check.wait);
+			if (self.live).ended(live, passes.is_ok(), holding.check.wait) {
+				self.drafts.came();
+			}
 			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
 			return Ok(());
 		}
@@ -3260,6 +3324,8 @@ struct Holder {
 	/// The replicas on the network, by endpoint, and when each appeared, until the holder
 	/// synced with it, or it connected.
 	present: BTreeMap<[u8; 32], Option<Instant>>,
+	/// The user's own replicas, by endpoint, that are to be told of drafts.
+	telling: BTreeSet<[u8; 32]>,
 	/// When the holder took the role, until it synced with all it found then.
 	taken: Option<Instant>,
 	/// When it last synced with each other replica, by endpoint, or tried to at its
@@ -3302,6 +3368,7 @@ impl Holder {
 			grew: None,
 			synced: BTreeMap::new(),
 			present: BTreeMap::new(),
+			telling: BTreeSet::new(),
 			taken: None,
 			tried: BTreeMap::new(),
 			unreached: BTreeSet::new(),
@@ -3389,6 +3456,16 @@ impl Holder {
 		self.taken = Some(now);
 	}
 
+	/// Notes that the user's other replicas on the network are to be told of drafts; the others
+	/// hear of them as they appear.
+	fn tell(&mut self) {
+		self.telling = (self.peers.iter())
+			.filter(|peer| peer.shared.is_none() && !peer.ai_agent)
+			.filter_map(|peer| peer.endpoint)
+			.filter(|endpoint| self.present.contains_key(endpoint))
+			.collect();
+	}
+
 	/// Notes how many changes the replica keeps now. Fewer than before, as when changes
 	/// that waited are rejected, no other replica has seen more.
 	fn counted(&mut self, kept: usize, now: Instant) {
@@ -3460,8 +3537,9 @@ impl Holder {
 
 	/// The endpoints to sync with now, among those on the network: those asked for; one
 	/// that appeared, once its wait is over, which is none in the while after the role is
-	/// taken; and once the changes have been quiet a while, those that have not seen every
-	/// change. And among those not on the network that state addresses ([`Self::at_addresses`]).
+	/// taken; once the changes have been quiet a while, those that have not seen every
+	/// change; and those that are to be told of drafts. And among those not on the network
+	/// that state addresses ([`Self::at_addresses`]).
 	fn due(&mut self, asked: Option<&BTreeSet<EntityId>>, now: Instant) -> Vec<[u8; 32]> {
 		let mut due = BTreeSet::new();
 		let quiet = self.grew.is_some_and(|grew| now >= grew + self.quiet);
@@ -3493,6 +3571,7 @@ impl Holder {
 			if asked.is_some_and(|asked| asked.contains(&peer.id))
 				|| appeared.is_some_and(|at| now >= at)
 				|| (quiet && behind)
+				|| self.telling.contains(&endpoint)
 			{
 				due.insert(endpoint);
 			}
@@ -3501,6 +3580,7 @@ impl Holder {
 		if quiet && !left_out {
 			self.grew = None;
 		}
+		self.telling.clear();
 		for endpoint in &due {
 			if let Some(appeared) = self.present.get_mut(endpoint) {
 				*appeared = None;

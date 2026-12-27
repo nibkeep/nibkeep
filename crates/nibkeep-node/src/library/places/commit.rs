@@ -31,9 +31,10 @@ use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
 use super::pace::Turn;
 use super::repositories::{GitRepository, Plan, Scope};
+use super::saves::Became;
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
-use super::{Change, Commit, Committed, PlaceChange, Purged, on_demand};
+use super::{Change, Commit, Committed, PlaceChange, Purged, on_demand, saves};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
@@ -208,6 +209,7 @@ impl Library {
 		}
 		// Whether the space holds what the copy lacks, which the commit then says.
 		let behind = compared.is_behind();
+		let mut edits = saves::edits_in(&compared);
 		let mut pending = std::mem::take(&mut compared.pending);
 		let folders = std::mem::take(&mut compared.folders_pending);
 		self.add_made_secret(root, (&state, &compared.layout, commit), &mut pending);
@@ -258,6 +260,18 @@ impl Library {
 		if whole {
 			index.know(folder)?;
 		}
+		// What it leaves is still the person's to commit.
+		edits.retain(|edit| {
+			!committed
+				.changes
+				.iter()
+				.any(|change| change.path == edit.path)
+		});
+		if commit.takes_all() {
+			let left = edits.iter().map(|edit| edit.path.as_str()).collect();
+			self.all_recorded_but(folder, &left);
+		}
+		self.keep_edits((space, folder, &index), edits, &compared);
 		committed.left = left;
 		Ok(committed)
 	}
@@ -456,15 +470,10 @@ impl Library {
 				taken: taken.as_ref(),
 			},
 		)?;
-		let pictures: Vec<Hash> = (recording.files.iter())
-			.filter(|one| !one.pending.secret)
-			.filter_map(|one| one.sealed.as_ref())
-			.filter(|sealed| sealed.media_type.as_deref().is_some_and(is_picture))
-			.map(|sealed| sealed.hash)
-			.collect();
-		index.note_pictures(space, &pictures)?;
+		index.note_pictures(space, &pictures(&recording.files))?;
 		index.forget_conflicts(folder, &settled)?;
 		self.note_secret_versions(space, (folder, index), secrets)?;
+		self.note_became(folder, &became(&recording.files));
 		hold(index, folder, &repositories, (&after, &moved))?;
 		committed.repositories = (repositories.changes.iter())
 			.map(|changed| changed.change.clone())
@@ -1496,6 +1505,33 @@ fn chosen(
 		}
 	}
 	Ok((chosen, folders))
+}
+
+/// The contents of the pictures that a commit recorded, but of secret files.
+fn pictures(files: &[Recorded]) -> Vec<Hash> {
+	(files.iter())
+		.filter(|one| !one.pending.secret)
+		.filter_map(|one| one.sealed.as_ref())
+		.filter(|sealed| sealed.media_type.as_deref().is_some_and(is_picture))
+		.map(|sealed| sealed.hash)
+		.collect()
+}
+
+/// What the files that a commit recorded became, by which the saves of them until then are past.
+fn became(files: &[Recorded]) -> Vec<Became> {
+	(files.iter())
+		.filter(|one| !one.pending.alone)
+		.map(|one| {
+			let sealed = one.sealed.as_ref().map(|sealed| sealed.hash);
+			Became {
+				path: one.pending.path.clone(),
+				entity: one.entity.or(one.pending.entity),
+				content: sealed.or(one.pending.hash),
+				secret: one.pending.secret,
+				was: one.made_secret,
+			}
+		})
+		.collect()
 }
 
 /// What the index holds of a path once its change is recorded, or `None` if the path holds

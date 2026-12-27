@@ -78,13 +78,13 @@ pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
 pub use library::packs::{PackMade, PacksTended};
 pub use library::places::{
-	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
-	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,
-	FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder, Keeping, KeptInStep,
-	MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage,
-	PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository,
-	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, TakenAway, ToClone,
-	Updated, Written, is_safe_path, path_in_place,
+	BlameLine, BrowsedFolders, Change, CloneFolder, Commit, Committed, CommittedFolder,
+	CopiesRemoved, CutShort, DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere,
+	FolderLogEntry, FolderPoint, FolderSecrets, GitReader, GitRepository, InOpenFolder, Keeping,
+	KeptInStep, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode,
+	PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
+	RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview,
+	TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
@@ -104,7 +104,7 @@ pub use library::taking::{Here, KnownSpace, NewDevice, SpaceHolder, SpaceRequest
 pub use library::thumbnails::{
 	MOST_PICTURE_BYTES, Thumbnail, ThumbnailCounts, ThumbnailOf, Thumbnailer, ThumbnailsMade,
 };
-pub use library::verify::{Problem, Report, SpaceReport};
+pub use library::verify::{Problem, Report, SavesReport, SpaceReport};
 pub use library::waiting::{
 	DAY, DEFAULT_WAIT_DAYS, MOST_WAIT_DAYS, WaitingCopy, WaitingOn, WaitingPurge, backup_wait_days,
 	wait_days,
@@ -131,7 +131,7 @@ pub use network::{
 	join_space_by_link, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
-pub use nibkeep_crypto::PassphraseParams;
+pub use nibkeep_crypto::{KeyId, PassphraseParams};
 pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
@@ -163,5 +163,7 @@ pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
 	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
-pub use nibkeep_store::{Damage, Repaired, RepairedBlobs, Ticks, holds_words};
+pub use nibkeep_store::{
+	Damage, Looks, Repaired, RepairedBlobs, Save, SaveId, Saved, SavedContent, Ticks, holds_words,
+};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

@@ -20,6 +20,7 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::{BlobReader, DecryptionKey, Envelope, Key, SealedMessage};
 use nibkeep_keys::KeyFile;
+use nibkeep_log::drafts::DraftsRecord;
 use nibkeep_log::{
 	AccountPage, Change, Log, Parcel, Payload, SealedPayload, SealedRecipe, SpaceKeys,
 	WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -128,6 +129,16 @@ pub fn log(data: &[u8]) {
 					"what is read writes out as it was read"
 				);
 				let _ = page.open(&space_keys());
+			}
+		}
+		Some((7, data)) => {
+			// A record of what a device has not committed, likewise.
+			if let Ok(record) = DraftsRecord::from_bytes(data) {
+				assert!(
+					record.to_bytes() == data,
+					"what is read writes out as it was read"
+				);
+				let _ = record.open(&space_keys());
 			}
 		}
 		_ => {}

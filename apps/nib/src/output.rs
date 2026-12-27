@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::escapes::{in_row, row};
 use crate::types::{kind_json, kind_text, multiplicity_json, multiplicity_text};
-use crate::{CliError, Firewall};
+use crate::{CliError, Firewall, saves};
 
 /// Prints several lines of `nib`'s own at once, as `writeln!` prints one row: what they take
 /// in is as it is, so a name or a value in them goes through [`in_row`].
@@ -2073,40 +2073,51 @@ pub(crate) fn space_renamed(
 	Ok(())
 }
 
+/// A report as JSON.
+fn report_json(report: &Report) -> serde_json::Value {
+	let spaces: Vec<serde_json::Value> = report
+		.spaces
+		.iter()
+		.map(|space| {
+			let problems: Vec<String> = space.problems.iter().map(problem).collect();
+			json!({
+				"id": space.id.to_string(),
+				"name": space.name,
+				"changes": space.changes,
+				"blobs": space.blobs,
+				"waiting": space.waiting,
+				"in_place": space.in_place,
+				"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+				"problems": problems,
+				"repaired": repair_json(space.repaired.as_ref()),
+			})
+		})
+		.collect();
+	json!({
+		"sound": report.is_sound(),
+		"spaces": spaces,
+		"small_blobs": {
+			"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
+			"repaired": report.repaired_blobs.map(|repaired| {
+				json!({ "kept": repaired.kept, "lost": repaired.lost })
+			}),
+		},
+		"saves": {
+			"checked": report.saves.checked,
+			"damaged": report.saves.damaged.iter().map(damaged_save_json).collect::<Vec<_>>(),
+			"of_other_devices": {
+				"checked": report.saves.of_drafts,
+				"damaged": report.saves.drafts_damaged,
+			},
+			"failed": report.saves.failed,
+		},
+	})
+}
+
 /// Prints what checking the library found.
 pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Result<(), CliError> {
 	if json {
-		let spaces: Vec<serde_json::Value> = report
-			.spaces
-			.iter()
-			.map(|space| {
-				let problems: Vec<String> = space.problems.iter().map(problem).collect();
-				json!({
-					"id": space.id.to_string(),
-					"name": space.name,
-					"changes": space.changes,
-					"blobs": space.blobs,
-					"waiting": space.waiting,
-					"in_place": space.in_place,
-					"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-					"problems": problems,
-					"repaired": repair_json(space.repaired.as_ref()),
-				})
-			})
-			.collect();
-		return print_json(
-			&json!({
-				"sound": report.is_sound(),
-				"spaces": spaces,
-				"small_blobs": {
-					"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
-					"repaired": report.repaired_blobs.map(|repaired| {
-						json!({ "kept": repaired.kept, "lost": repaired.lost })
-					}),
-				},
-			}),
-			output,
-		);
+		return print_json(&report_json(report), output);
 	}
 	if !report.small_blobs.is_empty() || report.repaired_blobs.is_some() {
 		writeln!(output, "Small blobs, which the spaces share: damaged")?;
@@ -2116,6 +2127,29 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 		if let Some(repaired) = &report.repaired_blobs {
 			writeln!(output, "  {}", blobs_repair_text(repaired))?;
 		}
+	}
+	if let Some(why) = &report.saves.failed {
+		writeln!(output, "Saves kept of places: cannot be read, {why}")?;
+	}
+	for save in &report.saves.damaged {
+		let name = saves::name(save.id);
+		writeln!(
+			output,
+			"{name}, of {}, is damaged and does not come back; nib purge {name} --yes deletes it",
+			shown(&save.path),
+		)?;
+	}
+	if report.saves.drafts_damaged > 0 {
+		writeln!(
+			output,
+			"Of what your devices have not committed, {} held here: damaged; the next sync brings {} again",
+			count(report.saves.drafts_damaged, "file", "files"),
+			if report.saves.drafts_damaged == 1 {
+				"it"
+			} else {
+				"them"
+			},
+		)?;
 	}
 	for space in &report.spaces {
 		let waiting = if space.waiting == 0 {
@@ -2210,6 +2244,10 @@ fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
 			json!({ "log_file": { "kept": repaired.kept, "lost": repaired.lost } })
 		}
 	}
+}
+
+fn damaged_save_json(save: &nibkeep_node::Save) -> serde_json::Value {
+	json!({ "save": saves::name(save.id), "path": save.path })
 }
 
 /// A problem that checking found, in words.
@@ -9826,6 +9864,11 @@ mod tests {
 			}],
 			small_blobs: vec![Problem::SmallBlobs("page 4 is never used".to_owned())],
 			repaired_blobs: Some(nibkeep_node::RepairedBlobs { kept: 9, lost: 2 }),
+			saves: nibkeep_node::SavesReport {
+				drafts_damaged: 1,
+				failed: Some("the disk is away".to_owned()),
+				..nibkeep_node::SavesReport::default()
+			},
 		};
 		let mut output = Vec::new();
 		report(&found, false, &mut output).expect("prints");
@@ -9836,6 +9879,8 @@ mod tests {
 Small blobs, which the spaces share: damaged
   their database is damaged: page 4 is never used
   their database was repaired: 9 blobs kept and 2 lost, which the next sync brings again from other devices that hold them
+Saves kept of places: cannot be read, the disk is away
+Of what your devices have not committed, 1 file held here: damaged; the next sync brings it again
 Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index

@@ -98,7 +98,6 @@ fn branches_that_merge_are_shown_merged_with_nothing_to_commit() {
 	assert_ne!(blamed[0].revision, blamed[4].revision);
 	assert_ne!(blamed[0].revision, blamed[2].revision);
 	// The next commit of the file records the merge, and the branches end.
-	devices.delete(DESK, "notes.md.orig");
 	devices.edit(
 		DESK,
 		"notes.md",

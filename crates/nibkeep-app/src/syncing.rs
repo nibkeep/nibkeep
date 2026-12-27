@@ -28,7 +28,8 @@ static BACKGROUND: Mutex<Option<Background>> = Mutex::new(None);
 
 /// Starts holding the sync role of the library unlocked, or waiting for it, unless it does
 /// already, or has nothing to do, as the library is on no other device and none of its folders
-/// here is live: whether it does.
+/// has a place on this one: whether it does, and in `peers` how many other replicas the library
+/// has, as the role is held for the places alone where there is none.
 ///
 /// # Errors
 ///
@@ -40,16 +41,17 @@ pub fn serve() -> Result<Json, Failure> {
 		return Err(Failure::Locked);
 	};
 	let mut running = locked(&BACKGROUND);
+	let library = waiting(|| closed.open())?;
+	let peers = library.peers()?.len();
 	if running
 		.as_ref()
 		.is_some_and(|running| running.directory() == closed.directory() && !running.ended())
 	{
-		return Ok(json!({"serving": true}));
+		return Ok(json!({"serving": true, "peers": peers}));
 	}
-	let library = waiting(|| closed.open())?;
-	if library.peers()?.is_empty() && !library.has_live_places()? {
+	if peers == 0 && !library.has_places()? {
 		*running = None;
-		return Ok(json!({"serving": false}));
+		return Ok(json!({"serving": false, "peers": 0}));
 	}
 	drop(library);
 	let mut options = BackgroundOptions::new(
@@ -77,7 +79,7 @@ pub fn serve() -> Result<Json, Failure> {
 	// A run in the background lets go of the role, which the thread takes then; after the
 	// thread is here, so that a run that starts meanwhile sees it.
 	crate::background::stop();
-	Ok(json!({"serving": true}))
+	Ok(json!({"serving": true, "peers": peers}))
 }
 
 /// Whether the app holds the sync role here, or waits for it, as while it is on a phone's

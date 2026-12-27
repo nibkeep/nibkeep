@@ -21,14 +21,15 @@ use unicode_normalization::UnicodeNormalization as _;
 use super::branches::{Merge, Piece, merge};
 use super::commit::{Committing, Takes, ToRecord, emptied, replacing, with_secrets};
 use super::compare::{Compared, Pending, PendingFolder, folder_changes, secrecy};
-use super::index::{Taken, Taking, Version};
+use super::index::{Index, Taken, Taking, Version};
 use super::pace::{Limits, Paces, Pacing};
 use super::repositories::GitReader;
+use super::saves::{FoundEdit, edits_in};
 use super::state::{FolderState, joined, split};
 use super::update::piece_found;
 use super::walk::{FoundKind, nanos};
-use super::{Change, Commit, Committed, Kept, PLACE_TYPES, PlaceChange, PlaceMode, on_demand};
-use super::{SettledClash, Updated};
+use super::{Change, Commit, Committed, Kept, PLACE_TYPES, PlaceChange, PlaceMode, Purged};
+use super::{SettledClash, Updated, on_demand};
 use crate::library::Library;
 use crate::{MemberRole, NodeError};
 
@@ -37,8 +38,8 @@ use crate::{MemberRole, NodeError};
 pub struct Keeping<'a> {
 	agreed: bool,
 	git: Option<&'a GitReader>,
-	paces: Option<(&'a mut Paces, Instant)>,
-	limits: Limits<'a>,
+	pub(super) paces: Option<(&'a mut Paces, Instant)>,
+	pub(super) limits: Limits<'a>,
 }
 
 impl<'a> Keeping<'a> {
@@ -115,6 +116,9 @@ pub struct KeptInStep {
 	pub renamed: Vec<(String, String)>,
 	/// What was written into the folder.
 	pub updated: Updated,
+	/// What was saved in the folder and no version holds, and is kept as a save on this device
+	/// now, by path.
+	pub saved: Vec<String>,
 	/// What was saved and is not due to be recorded yet, by path; a folder's ends in `/`.
 	pub resting: Vec<String>,
 	/// What stays as it is, by path, with why: what was saved and cannot be recorded, and what
@@ -185,6 +189,10 @@ impl PlaceStanding {
 struct Saves {
 	/// What it recorded, as a commit lists it.
 	committed: Committed,
+	/// The files whose saves it kept, by path, and those of which some were kept before that no
+	/// version had come after.
+	saved: Vec<String>,
+	open: BTreeSet<String>,
 	/// The changes that are not due yet.
 	resting: Vec<String>,
 	/// The changes that it left, with why.
@@ -196,6 +204,13 @@ struct Saves {
 	up_to: Option<BTreeSet<ChangeId>>,
 	/// Whether its time was over before everything was recorded.
 	unfinished: bool,
+}
+
+impl Saves {
+	/// Notes that the changes at these paths wait, and why.
+	fn waits(&mut self, paths: &[String], why: &str) {
+		(self.waiting).extend(paths.iter().map(|path| (path.clone(), why.to_owned())));
+	}
 }
 
 /// How a pass of a live place records.
@@ -414,6 +429,7 @@ impl Library {
 				saves => break saves?,
 			}
 		};
+		self.settle_saves(folder, &saves);
 		for recorded in &saves.committed.changes {
 			how.pacing.recorded(&recorded.path);
 			if let Change::Moved { from } = &recorded.change {
@@ -424,6 +440,7 @@ impl Library {
 		let mut kept = KeptInStep {
 			recorded: saves.committed.changes.clone(),
 			repositories: saves.committed.repositories.clone(),
+			saved: saves.saved,
 			resting: saves.resting,
 			waiting: saves.waiting,
 			unfinished: saves.unfinished,
@@ -519,13 +536,17 @@ impl Library {
 		let mut saves = Saves {
 			resting: compared.resting.iter().cloned().collect(),
 			skipped: std::mem::take(&mut compared.skipped),
+			open: compared.saved.keys().cloned().collect(),
 			..Saves::default()
 		};
 		self.take_compared(space, folder, &index, (&state, &compared))?;
 		let mut behind = compared.is_behind() || !index.knows(folder)? || is_unsettled(&state);
 		let up_to = |behind: bool| (!behind).then(|| state.read_up_to.clone());
+		let edits = edits_in(&compared);
 		if !self.may_record(space)? {
 			saves.waiting.extend(all_waiting(&compared));
+			let looked = (&mut compared, &purged);
+			self.keep_waiting((space, folder, &index), edits, looked, (pacing, &mut saves));
 			saves.up_to = up_to(behind);
 			self.remember_state(space, folder, state, pacing)?;
 			return Ok(saves);
@@ -557,13 +578,11 @@ impl Library {
 		let unlocked =
 			self.secrets_for_commit(space, &to_save.files, (&state, commit), (wall_millis, rng))?;
 		let (files, left) = with_secrets(to_save.files, (&state, commit), unlocked)?;
-		for (paths, why) in [
-			(&to_save.unsettled, "it has a conflict to settle"),
-			(&to_save.unknown, UNKNOWN),
-			(&left, "it is a secret file, and the secrets are locked"),
-		] {
-			(saves.waiting).extend(paths.iter().map(|path| (path.clone(), why.to_owned())));
-		}
+		saves.waits(&to_save.unsettled, "it has a conflict to settle");
+		saves.waits(&to_save.unknown, UNKNOWN);
+		saves.waits(&left, "it is a secret file, and the secrets are locked");
+		let looked = (&mut compared, &purged);
+		self.keep_waiting((space, folder, &index), edits, looked, (pacing, &mut saves));
 		if files.is_empty() && to_save.folders.is_empty() && repositories.is_empty() {
 			if compared.known {
 				index.know(folder)?;
@@ -604,6 +623,38 @@ impl Library {
 		}
 		saves.committed.left = left;
 		Ok(saves)
+	}
+
+	/// Keeps as saves what a pass of a live place does not record: of the `edits` it found,
+	/// those that wait, and what is due to be kept between two versions.
+	fn keep_waiting(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		mut edits: Vec<FoundEdit>,
+		looked: (&mut Compared, &Purged),
+		(pacing, saves): (&Pacing<'_>, &mut Saves),
+	) {
+		let waiting: BTreeSet<&String> = saves.waiting.iter().map(|(path, _)| path).collect();
+		edits.retain(|edit| waiting.contains(&edit.path));
+		let kept = self.keep_in_pass(at, edits, looked, pacing);
+		saves.saved = kept.saves.into_keys().collect();
+		saves.unfinished |= !kept.left.is_empty();
+	}
+
+	/// Notes that a live place needs none of the saves kept of its files any longer but of those
+	/// that wait, or are still being saved: every other holds what a version does.
+	fn settle_saves(&self, folder: EntityId, saves: &Saves) {
+		if saves.open.is_empty() || saves.unfinished {
+			return;
+		}
+		let not_recorded = (saves.waiting.iter().chain(&saves.skipped)).map(|(path, _)| path);
+		let left: BTreeSet<&str> = (saves.resting.iter())
+			.chain(not_recorded)
+			.map(String::as_str)
+			.collect();
+		if (saves.open.iter()).any(|path| !left.contains(path.as_str())) {
+			self.all_recorded_but(folder, &left);
+		}
 	}
 
 	/// Checks that an app still shows a folder on demand, once a pass looked at it. One that

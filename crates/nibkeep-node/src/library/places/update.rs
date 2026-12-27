@@ -37,7 +37,7 @@ use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
 use super::write::{
 	Content, Place, aside_path, copy_version, same_version, set_executable, undo_moves_at,
 };
-use super::{Change, CutShort, PlaceMode};
+use super::{Change, CutShort, PlaceMode, saves};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::sync_folder_of;
@@ -437,6 +437,9 @@ impl Library {
 		let index = self.index()?;
 		let (state, compared, turned) =
 			self.look_and_turn(space, (folder, &root), &index, pacing)?;
+		// The edits, before anything is merged into them.
+		let edits = saves::edits_in(&compared);
+		self.keep_edits((space, folder, &index), edits, &compared);
 		let moved_here = moves_here(&compared);
 		let entries = self.entries_with_heads(space, folder, &index)?;
 		let conflicts = index.conflicts(folder)?;

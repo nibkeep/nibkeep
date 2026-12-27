@@ -15,7 +15,7 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_log::ChangeId;
 use nibkeep_store::EncryptedDatabase;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, ToSql, Transaction, params};
 
 use super::in_step::PlaceStanding;
 use super::live::PlaceMode;
@@ -254,6 +254,14 @@ pub(crate) enum Version {
 }
 
 impl Version {
+	/// The hash of its content, if it is a file's.
+	pub(crate) const fn content(&self) -> Option<Hash> {
+		match self {
+			Self::File { content, .. } => Some(*content),
+			Self::Link { .. } => None,
+		}
+	}
+
 	/// The version with its executable bit as given; a link has none.
 	pub(crate) fn with_bit(&self, executable: bool) -> Self {
 		match self {
@@ -375,13 +383,18 @@ impl Entry {
 	/// reading it: of the same size and time, which were not changed shortly before it was
 	/// read.
 	pub(crate) fn untouched(&self, size: u64, modified: Option<i64>) -> bool {
-		self.size == size
-			&& modified.is_some()
-			&& self.modified == modified
-			&& self
-				.modified
-				.is_some_and(|modified| modified.saturating_add(RACY_NANOS) < self.read_at)
+		is_untouched((self.size, self.modified, self.read_at), (size, modified))
 	}
+}
+
+/// Whether a file of this size and time is as it was when it was read, without reading it: of
+/// the same size and time, which were not changed shortly before it was read.
+pub(crate) fn is_untouched(
+	(size, modified, read_at): (u64, Option<i64>, i64),
+	now: (u64, Option<i64>),
+) -> bool {
+	now == (size, modified)
+		&& modified.is_some_and(|modified| modified.saturating_add(RACY_NANOS) < read_at)
 }
 
 /// A folder that a place holds, by its path there: the path that the space had for it when the
@@ -458,7 +471,13 @@ impl Index {
 
 	/// What the index holds of a folder, by path.
 	pub(crate) fn entries(&self, folder: EntityId) -> Result<BTreeMap<String, Entry>, NodeError> {
-		self.entries_where(folder, "")
+		self.entries_where((folder, None), "")
+	}
+
+	/// What the index holds at a path of a folder.
+	pub(crate) fn entry(&self, folder: EntityId, path: &str) -> Result<Option<Entry>, NodeError> {
+		let mut entry = self.entries_where((folder, Some(path)), " AND path = ?2")?;
+		Ok(entry.remove(path))
 	}
 
 	/// Notes the contents of pictures that wait for their thumbnails.
@@ -519,10 +538,11 @@ impl Index {
 		Ok(taken)
 	}
 
-	/// What the index holds of a folder, by path, where the words of SQL in `also` hold too.
+	/// What the index holds of a folder, by path, where the words of SQL in `also` hold too,
+	/// in which `?2` is `path`.
 	fn entries_where(
 		&self,
-		folder: EntityId,
+		(folder, path): (EntityId, Option<&str>),
 		also: &str,
 	) -> Result<BTreeMap<String, Entry>, NodeError> {
 		let connection = self.database.connection();
@@ -532,8 +552,13 @@ impl Index {
 				 heads, parts, arrivals FROM entries WHERE folder = ?1{also}",
 			))
 			.map_err(database_error)?;
+		let folder = folder.as_bytes().as_slice();
+		let values: &[&dyn ToSql] = match &path {
+			Some(path) => &[&folder, path],
+			None => &[&folder],
+		};
 		let rows = statement
-			.query_map(params![folder.as_bytes().as_slice()], |row| {
+			.query_map(values, |row| {
 				Ok((
 					row.get::<_, String>(0)?,
 					row.get::<_, Vec<u8>>(1)?,
@@ -645,7 +670,7 @@ impl Index {
 	pub(crate) fn not_named(&self, folder: EntityId) -> Result<NotNamed, NodeError> {
 		let also = " AND named = 0";
 		Ok((
-			self.entries_where(folder, also)?,
+			self.entries_where((folder, None), also)?,
 			self.folders_where(folder, also)?,
 		))
 	}

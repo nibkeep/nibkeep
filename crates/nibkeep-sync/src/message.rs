@@ -73,6 +73,9 @@ pub(crate) enum Item {
 	/// `[4, space, 4, page]`: a page of a replica's account of what it holds, as its
 	/// encoding.
 	Account(Vec<u8>),
+	/// `[4, space, 5, record]`: a record of the drafts of one of the user's replicas, as its
+	/// encoding.
+	Drafts(Vec<u8>),
 }
 
 /// A message of syncing.
@@ -359,6 +362,9 @@ impl SyncMessage {
 					Item::Account(page) => {
 						items.extend([4_u8.to_cbor(), Value::Bytes(page.clone())]);
 					}
+					Item::Drafts(record) => {
+						items.extend([5_u8.to_cbor(), Value::Bytes(record.clone())]);
+					}
 				}
 				message(4, items)
 			}
@@ -606,6 +612,7 @@ fn item_of(items: &[Value]) -> Result<Item, SyncError> {
 			u64::from_cbor(size).map_err(protocol)?,
 		),
 		(4, [page]) => Item::Account(bytes_of(page)?),
+		(5, [record]) => Item::Drafts(bytes_of(record)?),
 		_ => return Err(wrong_form(4)),
 	})
 }
@@ -702,6 +709,21 @@ mod tests {
 			let items = [items.clone(), wrong].concat();
 			assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
 		}
+	}
+
+	#[test]
+	fn a_record_of_drafts_travels_as_its_encoding() {
+		let space = nibkeep_testkit::TestRng::new("a record of drafts").space_id();
+		let encoded = SyncMessage::Item(space, Item::Drafts(b"a record".to_vec())).encode();
+		let Ok(SyncMessage::Item(of, Item::Drafts(record))) = SyncMessage::decode(&encoded) else {
+			panic!("a record of drafts");
+		};
+		assert_eq!((of, record.as_slice()), (space, b"a record".as_slice()));
+		let Ok(Value::Array(mut items)) = cbor::decode(&encoded) else {
+			panic!("an array");
+		};
+		items.push(Value::Null);
+		assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
 	}
 
 	#[test]

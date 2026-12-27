@@ -441,3 +441,49 @@ A backup's head is `[disk, away, heads, damaged, unrepaired, update, waits]`:
 - how many days the backup waits before what a purge destroyed leaves it, as its record says after the update, 0 for none.
 
 Its pages of sealed blobs list the blobs that the backup holds and whose key a pack of the space holds, each with when it was last read in full. Such pages are issued, kept and passed on as a replica's own are, by author, backup and number. But a replica keeps pages of each author about at most 8 backups in a space. Of the pages about one backup that a replica keeps, of replicas that count in the space, this one included, those of the author whose head names the greatest update, or, of equal updates, was issued latest, tell of the backup.
+
+## 12. Drafts
+
+A replica's *drafts* in a space are the last saves of the paths in its places by commits there that no commit recorded yet ([Storage](storage.md#18-saves)). It tells the user's other replicas of them in one *record* for each space, which each newer one replaces, so that a person's work not committed yet outlives the disk it is on ([Technical design](../Technical-design.md#1511-drafts-on-the-persons-other-devices)). The records are in the user's personal space, whatever space they are of, so no other member of a shared space is ever sent one.
+
+A record is the CBOR array `[1, header, body, signature]`:
+
+| Item | Content |
+| --- | --- |
+| `header` | `[personal, epoch, space, replica, author, issued, parts]`: the ID of the personal space; the number of its key that seals the body; the space that the drafts are in; the ID of the key of the replica whose drafts they are, as its 32 bytes; the short key of the replica that issued the record ([Cryptography](crypto.md#4-signatures)); when it was issued, in milliseconds since 1970 (UTC); and its parts, as `[[sealed hash, size], …]`, sorted by sealed hash |
+| `body` | An envelope ([Cryptography](crypto.md#2-envelopes)) of the drafts, as `[draft, …]`, sealed with the key derived from that key of the personal space with the context `nibkeep 2026-12 drafts`, with the canonical encoding of the header as associated data |
+| `signature` | The author's Ed25519 signature, of its key's Ed25519 half alone, with the context `nibkeep drafts`, of the canonical encoding of `[header, body]` |
+
+A draft is `[number, at, folder, path, entity, executable, content, from]`, sorted by number:
+
+- `number`: the number of the save on its replica;
+- `at`: when it was found, in milliseconds since 1970;
+- `folder` and `path`: the place's folder, and the path in it;
+- `entity`: the file, or `null` for one that the space does not have;
+- `executable`: the executable bit;
+- `content`: for a file, `[0, content hash, length, sealed hash, key]`, with the part that holds it and its key; for a link, `[1, target]`;
+- `from`: the content hashes of the versions it was edited from, sorted.
+
+**Parts.** A *part* is the sealed blob ([Cryptography](crypto.md#6-sealed-blobs)) of a content that a draft holds, or several do, under a random key of its own. A draft that stays from one record to the next keeps its part, so only what changed is sent again. A part is no blob of any space: no change names it, and it goes as the last record that names it does.
+
+**What a record holds.** A record is at most 4 MiB long, and its parts take at most 256 MiB together; one that is longer or takes more does not read, nor one whose drafts name another part than its header does, or not all of them. A replica whose drafts do not fit tells those of files that the space has before new ones, and of each the smaller before the larger, as long as they fit. It tells of no secret file.
+
+**Issuing.** A replica issues its record of a space again as its drafts there change, with none left as an empty one, at least a millisecond later than the last record of its drafts that it knows. Any other of the user's replicas may issue it too: as the person deletes a draft there, and as said below. The replica whose drafts they are issues its own again if it still has a draft that this one lacks.
+
+**A revoked replica's drafts.** A device that broke is revoked, and its drafts are to stay. A replica that keeps a record whose author does not count any more, and can open it, issues it again itself, with the same drafts and parts, a millisecond later. Of a revoked replica, it leaves out the drafts whose content the space holds by now, as those of a file that the person brought back and committed. Records are passed on only while their authors count.
+
+**Taking.** A replica takes a record that another sent if:
+
+- it reads, and its signature checks;
+- it is of the replica's personal space, and of a space that the replica holds and has not left;
+- its author is a replica of the personal space that counts there, neither revoked nor an AI agent's;
+- the replica whose drafts they are is one that the personal space listed, and no AI agent's;
+- it was issued no further ahead of the wall clock of the replica's device than a change may be made ([Time](time.md#3-system-time));
+- it is later than the record of that space and replica that it keeps, if any: issued later, or at the same time with a larger hash of its encoding;
+- the replica's disk keeps 1 GiB free after it.
+
+An AI agent's replica ([Identity](identity.md#5-ai-agents)) neither issues, takes nor is sent a record.
+
+**Purges.** A purge reaches the drafts that a replica keeps, whoever's they are, as it reaches its own saves ([Storage](storage.md#18-saves)): one that holds what a purged version held, or was edited from such a version. The replica that finds one issues the record again itself without it, so its part goes there and, as they sync, on the user's other replicas. Nothing left tells what a purged version held, so a replica finds this of the versions that it knew before, and notes which of those that drafts name it knows.
+
+A replica that drops a space deletes the records of it that it keeps.

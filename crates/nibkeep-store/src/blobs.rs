@@ -21,6 +21,7 @@ use nibkeep_base::{Hash, SpaceId};
 
 use crate::error::StoreError;
 use crate::file::{blob_keys_in, kept_blobs_in};
+use crate::lock_file::LockFile;
 use crate::small::{self, RepairedBlobs, SmallBlob, SmallBlobs};
 
 /// The name of the directory of a replica's sealed blobs.
@@ -217,13 +218,7 @@ pub(crate) struct Blobs {
 }
 
 /// The replica's blob lock, held until it goes.
-pub(crate) struct BlobLock(File);
-
-impl Drop for BlobLock {
-	fn drop(&mut self) {
-		let _ = self.0.unlock();
-	}
-}
+pub(crate) struct BlobLock(#[expect(dead_code, reason = "held")] LockFile);
 
 impl Blobs {
 	/// The blobs of the space whose log file is `log`, at `spaces/<space>/log.sqlite`
@@ -981,7 +976,7 @@ pub(crate) fn lock_in(replica: &Path) -> io::Result<BlobLock> {
 		.truncate(false)
 		.open(replica.join(LOCK))?;
 	file.lock()?;
-	Ok(BlobLock(file))
+	Ok(BlobLock(LockFile::new(file)))
 }
 
 /// Of these sealed blobs, those that a space of `spaces`, but the one whose folder is named

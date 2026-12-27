@@ -54,7 +54,176 @@ pub struct InOpenFolder {
 	pub elsewhere: bool,
 }
 
+/// A space's folders, read once for all that an app asks of them at a time
+/// ([`Library::browse_folders`]).
+pub struct BrowsedFolders<'a>(&'a dyn Browse);
+
+impl BrowsedFolders<'_> {
+	/// What a folder of the space, or its top, shows, as [`Library::open_folder`] gives it.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NotAFolder`] if it is no folder, and an error if the space cannot
+	/// be read.
+	pub fn open(&self, folder: EntityId) -> Result<OpenFolder, NodeError> {
+		self.0.open(folder)
+	}
+
+	/// The folders that something is in, as [`Library::folders_above`] gives them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn above(&self, entity: EntityId) -> Result<Option<Vec<(EntityId, String)>>, NodeError> {
+		self.0.above(entity)
+	}
+
+	/// The folders that are there in a folder, or at the top of the space, each with its name,
+	/// empty if it has none: those of one name each apart, and none of the rest that
+	/// [`Self::open`] reads.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError> {
+		self.0.folders_in(folder)
+	}
+
+	/// Whether a file, link or Git repository is in a folder itself: anything but folders,
+	/// secret files and other records, such as logins.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		self.0.holds_files(folder)
+	}
+
+	/// Whether a folder, deleted or not, is one of files, now or before, at any depth, and holds
+	/// no other record: an app of such records shows it nowhere, nor among the deleted.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		self.0.is_of_files(folder)
+	}
+}
+
+/// [`BrowsedFolders`], over whatever state holds the space.
+trait Browse {
+	fn open(&self, folder: EntityId) -> Result<OpenFolder, NodeError>;
+	fn above(&self, entity: EntityId) -> Result<Option<Vec<(EntityId, String)>>, NodeError>;
+	fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError>;
+	fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError>;
+	fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError>;
+}
+
+impl<S: Statements, C: Changes> Browse for Folders<'_, S, C>
+where
+	C::Error: From<S::Error>,
+	NodeError: From<S::Error> + From<C::Error>,
+{
+	fn open(&self, folder: EntityId) -> Result<OpenFolder, NodeError> {
+		let state = self.state();
+		let folder = state.canonical(folder)?;
+		if !self.is_folder(folder) {
+			return Err(NodeError::NotAFolder(folder.to_string()));
+		}
+		let mut listing = self.listing(folder)?;
+		let mut open = OpenFolder {
+			way: way_of(state, self, folder)?,
+			folders: listing.folders,
+			deleted: listing.deleted,
+			things: Vec::new(),
+		};
+		let mut add = |(entity, others, kind): (EntityId, Vec<EntityId>, Kind),
+		               name: String,
+		               elsewhere: bool| {
+			let mut inside = BTreeMap::new();
+			for folder in others.iter().chain([&entity]) {
+				for (kind, count) in listing.inside.remove(folder).unwrap_or_default() {
+					*inside.entry(kind).or_default() += count;
+				}
+			}
+			open.things.push(InOpenFolder {
+				of_records: kind == Kind::Folder && listing.of_records.contains(&name),
+				entity,
+				others,
+				kind,
+				name,
+				inside,
+				elsewhere,
+			});
+		};
+		for (name, at) in listing.names {
+			let mut shown_as = at.folders.into_iter();
+			if let Some(first) = shown_as.next() {
+				let one = (first, shown_as.collect(), Kind::Folder);
+				add(one, name.clone(), false);
+			}
+			for (file, kind) in at.files {
+				add((file, Vec::new(), kind), name.clone(), false);
+			}
+		}
+		for (things, elsewhere) in [(listing.also, true), (listing.apart, false)] {
+			for (entity, kind) in things {
+				add(
+					(entity, Vec::new(), kind),
+					name_of(state, entity)?,
+					elsewhere,
+				);
+			}
+		}
+		Ok(open)
+	}
+
+	fn above(&self, entity: EntityId) -> Result<Option<Vec<(EntityId, String)>>, NodeError> {
+		let state = self.state();
+		let entity = state.canonical(entity)?;
+		if self.kind(entity)?.is_none() {
+			return Ok(None);
+		}
+		Ok(Some(way_of(state, self, self.home(entity)?)?))
+	}
+
+	fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError> {
+		let there = self.folders_there(folder)?.into_iter();
+		Ok(there
+			.map(|(folder, name)| (folder, name.unwrap_or_default()))
+			.collect())
+	}
+
+	fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		Ok(self.holds_files(folder)?)
+	}
+
+	fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		Ok(self.is_of_files(folder)?)
+	}
+}
+
 impl Library {
+	/// Reads the folders of a space once, for all that `look` asks of them: one look at each
+	/// folder of the space, which every [`Library::open_folder`] takes anew.
+	///
+	/// # Errors
+	///
+	/// Returns the error of `look`, and an error if the library has no such space, or the space
+	/// cannot be read.
+	pub fn browse_folders<T>(
+		&self,
+		space: SpaceId,
+		look: impl FnOnce(&BrowsedFolders<'_>) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
+		let reading = self.reading_folders(space)?;
+		self.space(space)?.stored.reading(|stored| {
+			let state = read_once(stored.log().state());
+			let folders = reading.folders(&state)?;
+			look(&BrowsedFolders(&folders))
+		})
+	}
+
 	/// What a folder of a space, or its top, shows to a person who opens it.
 	///
 	/// # Errors
@@ -62,61 +231,7 @@ impl Library {
 	/// Returns [`NodeError::NotAFolder`] if it is no folder, and an error if the library has no
 	/// such space, or the space cannot be read.
 	pub fn open_folder(&self, space: SpaceId, folder: EntityId) -> Result<OpenFolder, NodeError> {
-		let reading = self.reading_folders(space)?;
-		self.space(space)?.stored.reading(|stored| {
-			let state = read_once(stored.log().state());
-			let folders = Folders::read(&state, space, &reading.changes)?;
-			let folder = state.canonical(folder)?;
-			if !folders.is_folder(folder) {
-				return Err(NodeError::NotAFolder(folder.to_string()));
-			}
-			let mut listing = folders.listing(folder)?;
-			let mut open = OpenFolder {
-				way: way_of(&state, &folders, folder)?,
-				folders: listing.folders,
-				deleted: listing.deleted,
-				things: Vec::new(),
-			};
-			let mut add = |(entity, others, kind): (EntityId, Vec<EntityId>, Kind),
-			               name: String,
-			               elsewhere: bool| {
-				let mut inside = BTreeMap::new();
-				for folder in others.iter().chain([&entity]) {
-					for (kind, count) in listing.inside.remove(folder).unwrap_or_default() {
-						*inside.entry(kind).or_default() += count;
-					}
-				}
-				open.things.push(InOpenFolder {
-					of_records: kind == Kind::Folder && listing.of_records.contains(&name),
-					entity,
-					others,
-					kind,
-					name,
-					inside,
-					elsewhere,
-				});
-			};
-			for (name, at) in listing.names {
-				let mut shown_as = at.folders.into_iter();
-				if let Some(first) = shown_as.next() {
-					let one = (first, shown_as.collect(), Kind::Folder);
-					add(one, name.clone(), false);
-				}
-				for (file, kind) in at.files {
-					add((file, Vec::new(), kind), name.clone(), false);
-				}
-			}
-			for (things, elsewhere) in [(listing.also, true), (listing.apart, false)] {
-				for (entity, kind) in things {
-					add(
-						(entity, Vec::new(), kind),
-						name_of(&state, entity)?,
-						elsewhere,
-					);
-				}
-			}
-			Ok(open)
-		})
+		self.browse_folders(space, |folders| folders.open(folder))
 	}
 
 	/// The folders that a file, link, repository or folder of a space is in, each with its
@@ -130,16 +245,7 @@ impl Library {
 		space: SpaceId,
 		entity: EntityId,
 	) -> Result<Option<Vec<(EntityId, String)>>, NodeError> {
-		let reading = self.reading_folders(space)?;
-		self.space(space)?.stored.reading(|stored| {
-			let state = read_once(stored.log().state());
-			let folders = Folders::read(&state, space, &reading.changes)?;
-			let entity = state.canonical(entity)?;
-			if folders.kind(entity)?.is_none() {
-				return Ok(None);
-			}
-			Ok(Some(way_of(&state, &folders, folders.home(entity)?)?))
-		})
+		self.browse_folders(space, |folders| folders.above(entity))
 	}
 
 	/// Where a file or a folder of a space is on this device's disk: its own place, or where a

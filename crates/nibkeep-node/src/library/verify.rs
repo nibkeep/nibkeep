@@ -9,7 +9,7 @@ use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::{
-	Damage, OpenedCheck, RepairedBlobs, ReplicaBlobs, SealedCheck, StoreError, StoredLog,
+	Damage, OpenedCheck, RepairedBlobs, ReplicaBlobs, Save, SealedCheck, StoreError, StoredLog,
 	found_damaged, log_path,
 };
 
@@ -28,6 +28,26 @@ pub struct Report {
 	pub small_blobs: Vec<Problem>,
 	/// What a repair of that database, found damaged, made good, if one ran and succeeded.
 	pub repaired_blobs: Option<RepairedBlobs>,
+	/// What was found of the saves that this device keeps of its places.
+	pub saves: SavesReport,
+}
+
+/// What checking the kept saves found ([`Library::saves_in_folder`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavesReport {
+	/// How many were read in full, those of secret files as they are sealed.
+	pub checked: usize,
+	/// Those that do not come back as they were. No other device has them. They stay until they
+	/// are deleted ([`Library::delete_saves`]).
+	pub damaged: Vec<Save>,
+	/// How many contents were read of what the user's devices told each other that they have not
+	/// committed ([`Library::saves_on_other_devices`]).
+	pub of_drafts: usize,
+	/// How many of those were damaged. They went, and come again as this device syncs.
+	pub drafts_damaged: usize,
+	/// Why they could not be read, if they could not. If their database is damaged, it was
+	/// moved aside, and the next saves go into a new one.
+	pub failed: Option<String>,
 }
 
 /// What checking a space found.
@@ -112,7 +132,10 @@ impl Report {
 	#[must_use]
 	pub fn problems(&self) -> usize {
 		let spaces: usize = self.spaces.iter().map(|space| space.problems.len()).sum();
-		spaces + self.small_blobs.len()
+		let saves = self.saves.damaged.len()
+			+ self.saves.drafts_damaged
+			+ usize::from(self.saves.failed.is_some());
+		spaces + self.small_blobs.len() + saves
 	}
 
 	/// Whether nothing is wrong.
@@ -136,7 +159,7 @@ impl Library {
 	/// brings it again, as the regular check does ([technical design: checking and repair]).
 	/// Files that this device keeps where they were found are read there and checked against
 	/// their hashes too, and those whose size and modification time are unchanged recorded as
-	/// checked. What one check cannot finish is a problem in the report, and the other checks
+	/// checked. The saves that this device keeps of its places are read last. What one check cannot finish is a problem in the report, and the other checks
 	/// go on.
 	///
 	/// [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
@@ -216,6 +239,7 @@ impl Library {
 			spaces,
 			small_blobs,
 			repaired_blobs,
+			saves: self.check_saves(),
 		})
 	}
 
