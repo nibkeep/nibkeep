@@ -739,6 +739,7 @@ impl Library {
 				}
 			}
 		}
+		self.keep_copies((space, folder, &index), (&now, &layout), copies_in(&plan));
 		written.sealed.sort();
 		let to_write = (plan.iter()).filter_map(|(candidate, ..)| layout.held_path(candidate));
 		index.forget_arrivals(folder, to_write)?;
@@ -852,7 +853,7 @@ impl Library {
 		let chosen: Vec<&String> = (files.iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
-		let mut emptied: Vec<&String> = (folders.into_iter())
+		let emptied: Vec<&String> = (folders.into_iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
 		let mut removed = CopiesRemoved::default();
@@ -876,11 +877,13 @@ impl Library {
 					if !unedited && !force {
 						return Err(NodeError::EditedCopy(candidate.clone()));
 					}
-					plan.push((candidate.clone(), found));
+					plan.push((candidate.clone(), found, !unedited));
 				}
 			}
 		}
-		for (candidate, found) in plan {
+		let copies = (plan.iter()).map(|(at, found, edited)| (at.as_str(), found, *edited));
+		self.keep_copies((space, folder, &index), (&now, &layout), copies);
+		for (candidate, found, _) in plan {
 			// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
 			if !still_the_copy(&found) {
 				let why = "it changed meanwhile".to_owned();
@@ -896,17 +899,11 @@ impl Library {
 				Err(error) => removed.skipped.push((candidate, error.to_string())),
 			}
 		}
-		// The folders in what is deleted that are left empty, the innermost first.
-		emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
-		let mut cleared: Vec<&String> = Vec::new();
-		for folder in emptied {
-			if let Located::Here(on_disk) = located(&root, folder, &apart)
-				&& fs::remove_dir(&on_disk).is_ok()
-			{
-				sync_folder_of(&on_disk);
-				cleared.push(folder);
-			}
-		}
+		let place = Place {
+			root: &root,
+			apart: &apart,
+		};
+		let cleared = delete_emptied(place, emptied);
 		let told: Vec<String> = (cleared.iter())
 			.filter(|folder| !cleared.iter().any(|other| is_within(folder, other)))
 			.filter(|folder| !(removed.removed.iter()).any(|path| is_within(path, folder)))
@@ -1572,6 +1569,33 @@ fn set_aside(
 /// mark goes along with a folder that the person moves.
 fn marked_at(layout: &Layout, at: &str) -> String {
 	layout.held_path(at).unwrap_or_else(|| at.to_owned())
+}
+
+/// What a restore writes at a path: the version, whether it is of a secret file, and the copy
+/// that is there, with whether that has edits not committed.
+type ToRestore = (String, Version, bool, Option<(Found, bool)>);
+
+/// The copies that a restore writes over, each with whether it has edits.
+fn copies_in(plan: &[ToRestore]) -> impl Iterator<Item = (&str, &Found, bool)> {
+	(plan.iter()).filter_map(|(at, _, _, there)| {
+		let (found, edited) = there.as_ref()?;
+		Some((at.as_str(), found, *edited))
+	})
+}
+
+/// Deletes those of these folders that are left empty, the innermost first, and returns them.
+fn delete_emptied<'a>(place: Place<'_>, mut emptied: Vec<&'a String>) -> Vec<&'a String> {
+	emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
+	let mut cleared = Vec::new();
+	for folder in emptied {
+		if let Located::Here(on_disk) = located(place.root, folder, place.apart)
+			&& fs::remove_dir(&on_disk).is_ok()
+		{
+			sync_folder_of(&on_disk);
+			cleared.push(folder);
+		}
+	}
+	cleared
 }
 
 /// Puts back at `path` the edits that [`set_aside`] moved to `beside`, where nothing came

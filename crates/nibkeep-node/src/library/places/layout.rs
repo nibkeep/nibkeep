@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, Hash};
+use nibkeep_store::{Save, Saved};
 
 use super::Change;
 use super::compare::PendingFolder;
@@ -33,14 +34,19 @@ pub(super) struct Hashes<'a> {
 	/// Whose turn they are read in, as [`walk::SavedFile`](super::walk::SavedFile) does, where
 	/// programs save them meanwhile.
 	saved: Option<Turn<'a>>,
+	/// The last saves of files that were kept, by path, which tell the hash of what is still as
+	/// it was then.
+	kept: Option<&'a BTreeMap<String, Save>>,
 }
 
 impl<'a> Hashes<'a> {
-	/// With none read yet: in the turn `saved`, of files that programs save meanwhile.
-	pub(super) fn new(saved: Option<Turn<'a>>) -> Self {
+	/// With none read yet: in the turn `saved`, of files that programs save meanwhile, whose
+	/// last saves are `kept`.
+	pub(super) fn new(saved: Option<Turn<'a>>, kept: &'a BTreeMap<String, Save>) -> Self {
 		Self {
 			read: RefCell::default(),
 			saved,
+			kept: Some(kept),
 		}
 	}
 
@@ -48,6 +54,12 @@ impl<'a> Hashes<'a> {
 	pub(super) fn of(&self, path: &str, at: &Found) -> Result<Hash, String> {
 		if let Some(known) = self.read.borrow().get(path) {
 			return known.clone();
+		}
+		if let Some(save) = self.kept.and_then(|kept| kept.get(path))
+			&& let Saved::File { content, .. } = save.saved
+			&& super::saves::is_as_kept(save, at)
+		{
+			return Ok(content);
 		}
 		let hash = match self.saved {
 			Some(turn) => hash_saved(at, turn),

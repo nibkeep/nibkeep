@@ -55,6 +55,7 @@ mod place_live;
 #[cfg(windows)]
 mod place_on_demand;
 mod place_pictures;
+mod place_saves;
 mod place_secrets;
 mod place_taken_away;
 mod places;

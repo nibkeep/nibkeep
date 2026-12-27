@@ -27,6 +27,7 @@ mod pace;
 mod paths;
 mod repositories;
 mod resolve;
+mod saves;
 mod secrecy;
 mod state;
 mod taking_away;
@@ -256,6 +257,9 @@ pub struct PlaceStatus {
 	/// the space holds is never listed, though a `.nibignore` came to name it; a folder left
 	/// out whole is, though the space holds files in it, which stay among the others.
 	pub ignored: Vec<String>,
+	/// The edits that this device could not keep by itself, by path, with why
+	/// ([`Library::saves_in_folder`]).
+	pub not_kept: Vec<(String, String)>,
 }
 
 /// A conflict at a path of a folder's copy, whose three stages [`Library::place_stages`] gives,
@@ -995,6 +999,8 @@ impl Library {
 		if compared.known {
 			index.know(folder)?;
 		}
+		let edits = saves::edits_in(&compared);
+		let not_kept = self.keep_edits((space, folder, &index), edits, &compared);
 		let clean = compared.clean();
 		let ignored = if ignored {
 			let skipped: BTreeSet<&str> = (compared.skipped.iter())
@@ -1075,6 +1081,7 @@ impl Library {
 			},
 			clean,
 			ignored,
+			not_kept,
 		})
 	}
 
@@ -2322,13 +2329,14 @@ impl Library {
 	/// Purges name what they destroy by sealed hashes, so content is learned from the copies
 	/// that held it, and from the purges made here.
 	fn learn_purges(&self, space: SpaceId, index: &Index) -> Result<Purged, NodeError> {
-		let purges = self.purges_of(space)?;
+		let count = self.purges_of(space)?;
 		let roots = self.roots_here(space)?;
 		let mut secret_versions = SecretVersions::new();
 		for folder in roots.keys() {
 			secret_versions.extend(index.secret_versions(*folder)?);
 		}
-		if index.settled(space)? != Some(purges) {
+		let came = index.settled(space)? != Some(count);
+		if came {
 			let mut learned = BTreeSet::new();
 			let mut learned_secrets = BTreeSet::new();
 			let mut learn = |entity: EntityId, content: Hash, also: Option<Hash>| {
@@ -2363,13 +2371,23 @@ impl Library {
 			}
 			index.add_purged(&learned)?;
 			index.add_purged_secrets(&learned_secrets)?;
-			index.set_settled(space, purges)?;
 		}
-		Ok(Purged {
+		let purged = Purged {
 			ordinary: index.purged()?,
 			secret: index.purged_secrets()?,
 			secret_versions,
-		})
+		};
+		// If a save that a purge takes cannot be deleted now, the next look tries again.
+		if came && self.purge_saves(space, &purged).is_ok() {
+			index.set_settled(space, count)?;
+		}
+		Ok(purged)
+	}
+
+	/// Whether a purge in a space may reach something that this replica keeps of its places: it
+	/// has one, or saves of any.
+	fn has_kept(&self, space: SpaceId) -> Result<bool, NodeError> {
+		Ok(!self.roots_here(space)?.is_empty() || self.has_saves())
 	}
 
 	/// Records contents that a purge made here took away, of ordinary fields or of secret
@@ -2379,7 +2397,7 @@ impl Library {
 		space: SpaceId,
 		(contents, secret): (&BTreeSet<Hash>, bool),
 	) -> Result<(), NodeError> {
-		if contents.is_empty() || self.roots_here(space)?.is_empty() {
+		if contents.is_empty() || !self.has_kept(space)? {
 			return Ok(());
 		}
 		let _locked = self.lock_places()?;
@@ -2449,7 +2467,7 @@ impl Library {
 	/// Returns the copies it deleted.
 	pub(crate) fn settle_places_in(&self, space: SpaceId) -> Result<Vec<PathBuf>, NodeError> {
 		let roots = self.roots_here(space)?;
-		if roots.is_empty() {
+		if !self.has_kept(space)? {
 			return Ok(Vec::new());
 		}
 		let index = self.index()?;

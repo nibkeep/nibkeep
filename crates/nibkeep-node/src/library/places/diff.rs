@@ -15,7 +15,7 @@ use super::index::Version;
 use super::repositories::repositories_between;
 use super::state::{folders_between, stayed};
 use super::walk::open_found;
-use super::{Change, FolderState, GitRepository, PlaceChange};
+use super::{Change, FolderState, GitRepository, PlaceChange, saves};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -280,6 +280,11 @@ impl Library {
 		let purged = self.learn_purges(space, &index)?;
 		let state = self.place_state(space, (folder, &root), Some(&index))?;
 		let compared = self.compare(space, (folder, &root), &state, &index, (&purged, false))?;
+		self.keep_edits(
+			(space, folder, &index),
+			saves::edits_in(&compared),
+			&compared,
+		);
 		let mut diffs = Vec::new();
 		for pending in &compared.pending {
 			let base = pending.base.clone().or_else(|| {

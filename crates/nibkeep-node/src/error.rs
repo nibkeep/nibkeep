@@ -8,7 +8,7 @@ use nibkeep_keys::KeysError;
 use nibkeep_log::LogError;
 use nibkeep_model::{DefinitionError, FieldName, TypeName};
 use nibkeep_net::NetError;
-use nibkeep_store::StoreError;
+use nibkeep_store::{SaveId, StoreError};
 use nibkeep_sync::SyncError;
 
 /// Why the engine could not do something.
@@ -461,6 +461,9 @@ pub enum NodeError {
 	/// A revision that the space does not have.
 	#[error("the folder has no revision {0}")]
 	NoRevision(String),
+	/// A save that this device does not keep, or no longer, or that holds no file.
+	#[error("this device keeps no save {0} of a file")]
+	NoSave(SaveId),
 	/// A file of a folder whose version is no text, for what reads lines.
 	#[error("{0} is not text")]
 	NotText(String),

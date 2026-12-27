@@ -1213,7 +1213,7 @@ A place by commits works as a Git working tree does: nothing on disk changes, an
   - Short names work too: Mercurial's and Subversion's `st`, `ci`, `rename`, `remove`, `annotate` and `backout`, and Git's `commit -a`, `rm -r` and `diff --from A --to B`.
   - Where the systems disagree, the commonest meaning wins. `revert` undoes a revision, as in Git, and points a path to `restore`. `pull` syncs and then rebases the copy, as `git pull --rebase` does. `resolve` settles a conflict, as in Mercurial. There is one way to receive changes: `update`, which in Subversion, Mercurial and Fossil writes what arrived, fails and points to `pull --no-sync`.
   - A library is made once on each computer and holds many folders, so making a library makes no place. `nib init` makes a place where it finds a library, and a library where it finds none, as `git init` makes a repository wherever it runs, and says which it made. `--name` or `--join` makes a library; a folder, a message or `--yes` makes a place, or fails where there is no library. The two kinds never mix. `nib recovery` brings a library back.
-  - There is no `add`. A commit takes paths instead, and new files need no adding. A folder's path takes what is in it too; `nib commit --alone FOLDER` takes the change of the folder itself, as its new name, and leaves the rest. A deleted folder goes with the last of its files that a commit takes. Saves between commits are to be kept by themselves ([19](#19-decided-not-built-yet)), which is what a staging area is for, without the step.
+  - There is no `add`. A commit takes paths instead, and new files need no adding. A folder's path takes what is in it too; `nib commit --alone FOLDER` takes the change of the folder itself, as its new name, and leaves the rest. A deleted folder goes with the last of its files that a commit takes. Saves between commits are kept by themselves ([15.10](#1510-kept-saves)), which is what a staging area is for, without the step.
   - `nib status` shows a place's status in its folder. Elsewhere, or with `--library-wide`, it shows the library's, which `nib mcp serve` always asks for.
   - `add`, `checkout`, `branch`, `tag`, `stash`, `reset`, `rebase`, `fetch` and `update` fail, and say what to do instead.
 - **On computers.** `nib` does everything with places. A place on a phone, in an app's own folder, comes later.
@@ -1291,6 +1291,20 @@ flowchart LR
 - **The mode changes** to or from `on-demand` only in a registered folder, and from it only once every file has its content on the disk.
 - **A folder that an earlier place showed** is taken in as it is: the names tell which files are at which versions, and nothing is read.
 - **What the disk frees** is the app's part too: which files give their space back, and when.
+
+### 15.10 Kept saves
+
+A program saves over what was there, and a version is recorded only by a commit, or at growing gaps in a live place. So a device keeps the saves between versions by itself, encrypted, with no signature and no sync, some hundred bytes each. In a place by commits they are what a staging area is for, without the step: the work since the last commit is there, and any of it can be brought back.
+
+- **What is kept:** each new or edited file that a command finds as it looks at a place, a link by its target, and a copy with conflict markers; not a move or an executable bit alone.
+  - What `nib pull`, `restore`, `rm --force` and `resolve` are about to write over or delete is kept first, however long that takes. Otherwise a command keeps saves for a second, of files up to 16 MB, and the next one goes on with the rest.
+  - No command fails because a save cannot be kept. `nib status` says which were not, and why.
+- **Until a version holds it.** A save whose content a commit or a live place records goes, as the version has it. The saves before it are *past* from then on, and stay as long as there is room.
+- **In a store of its own** ([specification](spec/storage.md#18-saves)), which names nothing that a space holds, so no pack, purge or removal there takes a person's work along. *Not chosen:* recipes over the space's blobs. They would spare one compressed copy of each file that is being edited, but whatever drops a blob would have to ask the saves first, and a mistake there would lose what nothing else holds.
+- **Small.** A save is kept as a recipe over the last one that was kept whole, as a version is ([15.2](#152-versions)), and whole again once the recipes since take as much. Old ones go together into a pack, as in [15.3](#153-packing). A hundred edits of a text of 55 KB take some 120 KB.
+- **Room.** All saves of a device take at most a twentieth of its disk, and at most as much as they leave free; one save takes at most a tenth of that. Where room is short, the oldest past ones go first, then the older drafts of what is not committed. The last save of a file since its last version never goes.
+- **A purge reaches them.** A save goes if it holds what was purged, was edited from such a version, or became one. What others were read from it is first kept anew without it.
+- **They spare reading.** A copy of the size and time that it had when it was kept is known, so an edited file is not read again at each `nib status`.
 
 ## 16. The engine and `nib`
 

@@ -13,6 +13,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::Value;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
+use nibkeep_store::Save;
 
 use super::index::{Arrivals, Entry, Index, Unsettled, Version};
 use super::layout::{Hashes, Layout, OnDisk};
@@ -350,6 +351,8 @@ pub(super) struct Compared {
 	pub(super) rules: Rules,
 	/// Where the folders that the place holds are on the disk.
 	pub(super) layout: Layout,
+	/// The last save kept of each path since a version was recorded there.
+	pub(super) saved: BTreeMap<String, Save>,
 }
 
 /// What a path is compared with: the index's entries, the space's state, and whether the
@@ -750,7 +753,8 @@ impl Library {
 			remove_stopped_clone(&hidden);
 		}
 		let listings = Listings::apart(&self.apart());
-		let hashes = Hashes::new(pacing.map(Pacing::turn));
+		let saved = self.last_saves(folder);
+		let hashes = Hashes::new(pacing.map(Pacing::turn), &saved);
 		let there = (&mut found, &mut folders);
 		let links = own::take_links((root, &listings), (state, &index.folders(folder)?), there);
 		let layout = find_layout(
@@ -837,6 +841,7 @@ impl Library {
 		compared.found = found.into_keys().collect();
 		compared.left_out = left_out;
 		compared.read = hashes.read();
+		compared.saved = saved;
 		Ok(compared)
 	}
 
