@@ -24,6 +24,19 @@ const CHILD: &str = "NIBKEEP_SEVERAL_CHILD";
 /// How many people each program adds side by side.
 const SIDE_BY_SIDE: usize = 25;
 
+/// How many people a program that writes without a pause adds, if nothing ends it before.
+const AT_MOST: usize = 5_000;
+
+/// A child that ends with the test, also when that fails.
+struct Ended(std::process::Child);
+
+impl Drop for Ended {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
+}
+
 fn now() -> u64 {
 	millis_at("2026-10-31", 10, 0)
 }
@@ -192,6 +205,41 @@ fn another_program_writes_while_this_one_does() {
 	library.catch_up().expect("catches up");
 	assert_eq!(found(&library, "Childperson").len(), SIDE_BY_SIDE);
 	assert_eq!(found(&library, "Parentperson").len(), SIDE_BY_SIDE);
+	let report = library.verify(now()).expect("verifies");
+	assert!(report.is_sound(), "{report:?}");
+}
+
+#[test]
+#[cfg_attr(target_os = "ios", ignore = "an iOS app may not start a process")]
+fn a_program_that_writes_without_a_pause_lets_this_one_write() {
+	if let Some(directory) = std::env::var_os(CHILD) {
+		let directory = PathBuf::from(directory);
+		let mut library = open(&directory.join("library"));
+		child::note(&directory, &[0]);
+		let mut rng = TestRng::new("the busy program");
+		for number in 0..AT_MOST {
+			add_person(&mut library, &format!("Busyperson {number}"), &mut rng);
+		}
+		std::process::exit(0);
+	}
+	let directory = library("a busy program");
+	let mut rng = TestRng::new("this program, beside a busy one");
+	let test = directory.parent().expect("the test's directory");
+	let (mut library, other) = open_with_child(&directory);
+	let mut other = Ended(other);
+	for number in 0..SIDE_BY_SIDE {
+		add_person(&mut library, &format!("Patientperson {number}"), &mut rng);
+	}
+	// Neither gave up: the other still writes.
+	assert!(
+		other.0.try_wait().expect("looks").is_none(),
+		"{}",
+		child::errors_written(test)
+	);
+	drop(other);
+	library.catch_up().expect("catches up");
+	assert_eq!(found(&library, "Patientperson").len(), SIDE_BY_SIDE);
+	assert_ne!(found(&library, "Busyperson").len(), 0);
 	let report = library.verify(now()).expect("verifies");
 	assert!(report.is_sound(), "{report:?}");
 }
