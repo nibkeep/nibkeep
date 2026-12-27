@@ -15,8 +15,8 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldName, Value};
 use nibkeep_node::{
-	Change, Commit, Committed, Edit, FolderPoint, InFolder, Joining, Library, MemberRole,
-	NewProtection, NodeError, PlaceStarted, Unlocker, resolved_path,
+	Change, Commit, Committed, Edit, FolderPoint, Joining, Library, MemberRole, NewProtection,
+	NodeError, PlaceStarted, Unlocker, resolved_path,
 };
 use nibkeep_std::{CONTENT, FILE, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
 use nibkeep_testkit::TestRng;
@@ -1013,18 +1013,16 @@ fn a_secret_file_is_the_space_s_whose_commit_made_it_at_its_path_there() {
 	);
 	let personal = library.personal_space();
 	let env = at_path(&library, folder, "api/.env");
-	let in_folder = |library: &Library, file| {
-		library
-			.secret_file_in_folder(personal, file)
-			.expect("reads")
+	// The path of the folder it is in, from the top of the space.
+	let within = |library: &Library, file| {
+		let above = library.folders_above(personal, file).expect("reads");
+		let above = above.expect("a file");
+		let top = above.first().map(|(id, _)| *id);
+		assert!(top.is_none_or(|top| top == folder), "in the place's folder");
+		let names: Vec<String> = above.into_iter().skip(1).map(|(_, name)| name).collect();
+		top.map(|_| names.join("/"))
 	};
-	let at = |path: &str| {
-		Some(InFolder {
-			folder,
-			path: Some(path.to_owned()),
-		})
-	};
-	assert_eq!(in_folder(&library, env), at("api/.env"));
+	assert_eq!(within(&library, env).as_deref(), Some("api"));
 	library
 		.move_in_folder(
 			personal,
@@ -1034,14 +1032,11 @@ fn a_secret_file_is_the_space_s_whose_commit_made_it_at_its_path_there() {
 			&mut rng,
 		)
 		.expect("moves");
-	assert_eq!(in_folder(&library, env), at("server/.env"));
+	assert_eq!(within(&library, env).as_deref(), Some("server"));
 	// Its secrets locked, as on a device without them, it is in its folder all the same.
 	library.lock_secrets();
-	assert_eq!(in_folder(&library, env), at("server/.env"));
+	assert_eq!(within(&library, env).as_deref(), Some("server"));
 	library.unlock_secrets(&SECRETS).expect("unlocks");
-	// An ordinary file of the folder is none.
-	let notes = at_path(&library, folder, "notes.md");
-	assert_eq!(in_folder(&library, notes), None);
 
 	// A file of a password record is in no folder until a change puts it into one.
 	let scan = library
@@ -1054,12 +1049,13 @@ fn a_secret_file_is_the_space_s_whose_commit_made_it_at_its_path_there() {
 			&mut rng,
 		)
 		.expect("adds a secret file");
-	assert_eq!(in_folder(&library, scan.file), None);
+	assert_eq!(within(&library, scan.file), None);
 	let into = placing(folder, "scan.pdf");
 	library
 		.edit_entity(personal, scan.file, into, &today(), now() + 4_000, &mut rng)
 		.expect("moves it");
-	assert_eq!(in_folder(&library, scan.file), at("scan.pdf"));
+	assert_eq!(within(&library, scan.file).as_deref(), Some(""));
+	assert_eq!(at_path(&library, folder, "scan.pdf"), scan.file);
 }
 
 #[test]
@@ -1087,27 +1083,9 @@ fn a_secret_file_deleted_from_its_folder_is_still_the_space_s() {
 			.expect("the file")
 			.deleted
 	);
-	let in_folder =
-		|library: &Library| library.secret_file_in_folder(personal, env).expect("reads");
-	assert_eq!(
-		in_folder(&library),
-		Some(InFolder {
-			folder,
-			path: Some(".env".to_owned()),
-		})
-	);
-	// A path no folder may hold, as any replica may give it, is none.
-	library
-		.edit_entity(
-			personal,
-			env,
-			placing(folder, "../outside"),
-			&today(),
-			now() + 3_000,
-			&mut rng,
-		)
-		.expect("changes its path");
-	assert_eq!(in_folder(&library), Some(InFolder { folder, path: None }));
+	let above = library.folders_above(personal, env).expect("reads");
+	let above = above.expect("a file");
+	assert_eq!(above.first().map(|(id, _)| *id), Some(folder));
 }
 
 #[test]

@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_files::{Commits, Folders, Kind, View, top};
+use nibkeep_files::{Commits, View, top};
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::{self, Statements as _};
 use nibkeep_model::{FieldName, Name, State, TypeName, Value, fields};
@@ -64,7 +64,7 @@ use self::locate::{
 use self::own::OwnPlaces;
 use self::pace::{Basis, Pacing};
 pub use self::repositories::{CloneFolder, GitReader, GitRepository, RecordedRepository, ToClone};
-use self::state::{FolderState, clash_of, joined, read_state, split};
+use self::state::{FolderState, clash_of, read_state, split};
 use super::Library;
 use super::entities::NewValue;
 use super::media;
@@ -299,19 +299,6 @@ pub struct FolderSecrets {
 	/// The paths of its ordinary files that a built-in name or a `.nibsecret` file matches,
 	/// as files committed before one did: they stay ordinary until made secret.
 	pub looking_secret: Vec<String>,
-}
-
-/// Where a secret file is: the topmost folder that holds it, and its path there
-/// ([technical design: secrets in folders]).
-///
-/// [technical design: secrets in folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InFolder {
-	/// The folder.
-	pub folder: EntityId,
-	/// Its path in the folder, its last if it was deleted. None if no path that a folder on
-	/// disk may hold.
-	pub path: Option<String>,
 }
 
 /// What purging the versions of an ordinary file that a commit made secret takes, and what
@@ -1177,45 +1164,6 @@ impl Library {
 		listed.secret.sort();
 		listed.secret.dedup();
 		Ok(listed)
-	}
-
-	/// The topmost folder that a secret file is in, and its path there, deleted or not; `None`
-	/// for one that is in no folder, as one attached to a password. It needs neither the
-	/// secrets nor a copy of the folder on this device.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the library has no such space, or the space cannot be read.
-	pub fn secret_file_in_folder(
-		&self,
-		space: SpaceId,
-		file: EntityId,
-	) -> Result<Option<InFolder>, NodeError> {
-		let reading = self.reading_folders(space)?;
-		self.space(space)?.stored.reading(|stored| {
-			let state = read_once(stored.log().state());
-			let file = state.canonical(file)?;
-			let folders = Folders::read(&state, space, &reading.changes)?;
-			if folders.kind(file)? != Some(Kind::SecretFile) {
-				return Ok(None);
-			}
-			let name = |entity: EntityId| browse::name_of(&state, entity);
-			let mut path = name(file)?;
-			let mut folder = folders.home(file)?;
-			if folder == folders.top() {
-				return Ok(None);
-			}
-			for _ in 0..nibkeep_files::DEEPEST {
-				let home = folders.home(folder)?;
-				if home == folders.top() {
-					break;
-				}
-				path = joined(&name(folder)?, &path);
-				folder = home;
-			}
-			let path = Some(path).filter(|path| is_safe_path(path));
-			Ok(Some(InFolder { folder, path }))
-		})
 	}
 
 	/// What purging the versions of an ordinary file that a commit made secret would take:
