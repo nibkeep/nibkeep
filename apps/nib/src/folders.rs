@@ -16,7 +16,7 @@ use nibkeep_git::Git;
 use nibkeep_node::{
 	BlameLine, Change, Commit, Committed, CommittedFolder, DIFF_CONTEXT, FileDiff, FolderLogEntry,
 	FolderPoint, FolderSecrets, Library, NodeError, PlaceChange, PlaceClash, PlaceConflict,
-	PlaceMode, PlaceStatus, Resolution, Reverted, SecretsState, ToClone, Updated, Written,
+	PlaceMode, PlaceStatus, Resolution, Reverted, SaveId, SecretsState, ToClone, Updated, Written,
 };
 use serde_json::json;
 
@@ -107,7 +107,8 @@ pub enum FolderCommand {
 	/// It deletes the files at the paths given, or in the folders given, and the folders they
 	/// leave empty: the next commit records them as deleted. One with edits not committed
 	/// stays, unless --force, and so do files that the space does not hold. It records
-	/// nothing.
+	/// nothing. What --force deletes is kept as a save on this device first, which nib log
+	/// --saves lists and nib restore brings back.
 	#[command(visible_alias = "remove")]
 	Rm {
 		/// The files and folders.
@@ -116,7 +117,7 @@ pub enum FolderCommand {
 		/// Takes folders, as Git's -r; they are taken without it too.
 		#[arg(short, long)]
 		recursive: bool,
-		/// Deletes copies with edits not committed too, which are then lost.
+		/// Deletes copies with edits not committed too, and new files that you name.
 		#[arg(short, long)]
 		force: bool,
 	},
@@ -209,10 +210,10 @@ pub enum FolderCommand {
 	/// It writes the file at the path given, or what is in the folder, as it was at a
 	/// revision or as of a moment; without either, as the space has it, a file deleted
 	/// from the space too. Edits not committed there are kept first, as a save on this device,
-	/// or beside the file as NAME.orig if there is no room for one. A folder that you moved or renamed here goes
-	/// back too, with what is in it, if you name it as the space does. A save that this device
-	/// kept, such as `save:12`, as nib log --saves names it, goes back where its file is now. It
-	/// records nothing: commit what it wrote once you checked it.
+	/// or beside the file as NAME.orig if there is no room for one. A folder that you moved or
+	/// renamed here goes back too, with what is in it, if you name it as the space does. A save
+	/// that this device kept, such as `save:12`, as nib log --saves names it, goes back where
+	/// its file is now. It records nothing: commit what it wrote once you checked it.
 	Restore {
 		/// The file or folder, as the space named it then; or a save.
 		path: PathBuf,
@@ -926,12 +927,17 @@ fn rm_command<E: Environment>(
 			&json!({
 				"removed": removed.removed,
 				"skipped": skipped.collect::<Vec<_>>(),
+				"kept": kept_json(&removed.kept),
 			}),
 			output,
 		);
 	}
 	for path in &removed.removed {
-		writeln!(output, "removed   {}", shown(path))?;
+		let kept = removed.kept.iter().find(|(at, _)| at == path);
+		match kept.map(|(_, save)| saves::name(*save)) {
+			Some(save) => writeln!(output, "removed   {}, kept as {save}", shown(path))?,
+			None => writeln!(output, "removed   {}", shown(path))?,
+		}
 	}
 	for (path, why) in &removed.skipped {
 		writeln!(output, "skipped   {}: {}", shown(path), shown(why))?;
@@ -2716,6 +2722,13 @@ fn blame_output(
 	Ok(())
 }
 
+/// The saves that a command kept what it wrote over or deleted as, by path.
+fn kept_json(kept: &[(String, SaveId)]) -> Vec<serde_json::Value> {
+	(kept.iter())
+		.map(|(path, save)| json!({ "path": path, "save": saves::name(*save) }))
+		.collect()
+}
+
 /// Prints what writing wrote, each path after `word`, and what it skipped, with why.
 fn written_output(
 	written: &Written,
@@ -2734,11 +2747,6 @@ fn written_output(
 			.iter()
 			.map(|(path, to)| json!({ "path": path, "to": to }))
 			.collect();
-		let kept: Vec<serde_json::Value> = written
-			.kept
-			.iter()
-			.map(|(path, save)| json!({ "path": path, "save": saves::name(*save) }))
-			.collect();
 		let moved: Vec<serde_json::Value> = written
 			.moved
 			.iter()
@@ -2751,7 +2759,7 @@ fn written_output(
 				"skipped": skipped,
 				"sealed": written.sealed,
 				"aside": aside,
-				"kept": kept,
+				"kept": kept_json(&written.kept),
 			}),
 			output,
 		);

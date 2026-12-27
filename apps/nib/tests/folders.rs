@@ -795,8 +795,21 @@ fn rm_deletes_copies_and_the_next_commit_records_it() {
 		test.nib(&["rm", "notes.md"]),
 		Err(CliError::Node(NodeError::EditedCopy(_)))
 	));
-	test.nib(&["rm", "--force", "notes.md"]).expect("removes");
+	let removed = test.nib(&["rm", "--force", "notes.md"]).expect("removes");
+	assert_eq!(
+		removed,
+		"removed   notes.md, kept as save:1\nNothing is recorded: nib commit records it.\n"
+	);
 	assert!(!here.join("notes.md").exists());
+	// A new file goes so too, if it is named.
+	write(&here, "new.md", "never committed\n");
+	assert!(matches!(
+		test.nib(&["rm", "new.md"]),
+		Err(CliError::Node(NodeError::NotInFolder(_)))
+	));
+	let removed = test.json(&["rm", "--force", "new.md"]);
+	assert_eq!(removed["kept"][0]["save"], "save:2");
+	assert!(!here.join("new.md").exists());
 	let committed = test.nib(&["commit", "-m", "Gone"]).expect("commits");
 	assert!(committed.contains("deleted   notes.md"), "{committed}");
 	assert!(committed.contains("deleted   docs/plan.md"), "{committed}");

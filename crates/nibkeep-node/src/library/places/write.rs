@@ -95,8 +95,11 @@ pub struct CopiesRemoved {
 	/// deleted that held nothing, each with a `/` after its path.
 	pub removed: Vec<String>,
 	/// The paths whose copies stay, with why: one that changed meanwhile, that cannot be
-	/// reached, or that was never written here.
+	/// reached, that was never written here, or a new file that no save could be kept of.
 	pub skipped: Vec<(String, String)>,
+	/// The saves that the edits and the new files it deleted are kept as, by path
+	/// ([`Library::restore_save`] brings one back).
+	pub kept: Vec<(String, SaveId)>,
 }
 
 /// What undoing a revision wrote into the copy.
@@ -811,8 +814,10 @@ impl Library {
 	/// or the folder's files and links in the folder there, the whole copy for an empty path,
 	/// and the folders they leave empty, as Git's rm does: what the next commit records as
 	/// deleted. It records nothing. A copy with edits that are not committed stays, unless
-	/// `force`, and so does whatever the space does not hold; every copy is looked at before
-	/// any is deleted.
+	/// `force`, and so does what the space does not hold, unless `force` and one of `paths`
+	/// names it itself; it leaves the folders that the space holds. What `force` deletes is
+	/// kept as a save first, and a file that the space does not hold stays where none can be
+	/// kept, as nothing else has it. Every copy is looked at before any is deleted.
 	///
 	/// # Errors
 	///
@@ -859,8 +864,14 @@ impl Library {
 			files.iter().any(|candidate| under(path, candidate))
 				|| folders.iter().any(|candidate| under(path, candidate))
 		};
-		if let Some(path) = paths.iter().find(|path| !is_held(path)) {
-			return Err(NodeError::NotInFolder(path.clone()));
+		let mut new = Vec::new();
+		for path in paths.iter().filter(|path| !is_held(path)) {
+			let found = match located(&root, path, &apart) {
+				Located::Here(on_disk) if force => look(&on_disk).ok(),
+				_ => None,
+			};
+			let found = found.ok_or_else(|| NodeError::NotInFolder(path.clone()))?;
+			new.push((path.clone(), found, true));
 		}
 		let chosen: Vec<&String> = (files.iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
@@ -893,24 +904,8 @@ impl Library {
 				}
 			}
 		}
-		let copies = (plan.iter()).map(|(at, found, edited)| (at.as_str(), found, *edited));
-		self.keep_copies((space, folder, &index), (&now, &layout), copies);
-		for (candidate, found, _) in plan {
-			// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
-			if !still_the_copy(&found) {
-				let why = "it changed meanwhile".to_owned();
-				removed.skipped.push((candidate, why));
-				continue;
-			}
-			match fs::remove_file(&found.on_disk) {
-				Ok(()) => {
-					sync_folder_of(&found.on_disk);
-					remove_emptied(&root, &found.on_disk);
-					removed.removed.push(candidate);
-				}
-				Err(error) => removed.skipped.push((candidate, error.to_string())),
-			}
-		}
+		let at = (space, folder, &index);
+		self.delete_kept(at, (&now, &layout), &root, (plan, new), &mut removed);
 		let place = Place {
 			root: &root,
 			apart: &apart,
@@ -923,7 +918,37 @@ impl Library {
 			.collect();
 		removed.removed.extend(told);
 		removed.removed.sort();
+		removed.kept.sort();
 		Ok(removed)
+	}
+
+	/// Deletes the copies of a `plan` from the place `root`, those that were edited once a save
+	/// of each is kept if one can be, and then files that are `new`, which the space does not
+	/// hold: only those kept, as nothing else has them. It says in `removed` what came of each.
+	fn delete_kept(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		(state, layout): (&FolderState, &Layout),
+		root: &Path,
+		(plan, new): (ToDelete, ToDelete),
+		removed: &mut CopiesRemoved,
+	) {
+		let copies = (plan.iter())
+			.chain(&new)
+			.map(|(at, found, edited)| (at.as_str(), found, *edited));
+		let kept = self.keep_copies(at, (state, layout), copies);
+		delete_copies(root, plan, (&kept, &BTreeSet::new()), removed);
+		let (due, stay): (Vec<_>, Vec<_>) =
+			(new.into_iter()).partition(|(path, ..)| kept.contains_key(path));
+		removed.skipped.extend(stay.into_iter().map(|(path, ..)| {
+			let why = "it is new, and no save of it can be kept".to_owned();
+			(path, why)
+		}));
+		// What the space does not hold leaves the folders that it holds where they are.
+		let held = (layout.of_space(state).values())
+			.map(|folder| root.join(folder))
+			.collect();
+		delete_copies(root, due, (&kept, &held), removed);
 	}
 
 	/// Writes into the copy of a folder on this device what undoes a revision, and only that,
@@ -1516,10 +1541,11 @@ pub(super) fn aside_path(at: &str) -> String {
 }
 
 /// Removes the folders above `deleted`, below the place `root`, that its deletion left empty,
-/// from the innermost, each saved into the folder that held it.
-fn remove_emptied(root: &Path, deleted: &Path) {
+/// from the innermost, up to one of those that `stay`, each saved into the folder that held it.
+fn remove_emptied(root: &Path, deleted: &Path, stay: &BTreeSet<PathBuf>) {
 	for folder in deleted.ancestors().skip(1) {
-		if folder == root || !folder.starts_with(root) || fs::remove_dir(folder).is_err() {
+		let is_above = folder != root && folder.starts_with(root);
+		if !is_above || stay.contains(folder) || fs::remove_dir(folder).is_err() {
 			break;
 		}
 		sync_folder_of(folder);
@@ -1528,6 +1554,35 @@ fn remove_emptied(root: &Path, deleted: &Path) {
 
 /// Whether the space holds a path, then or now, which no copy set aside may take.
 pub(super) type Held<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Copies to delete, each at its path, with whether it holds what no version does.
+type ToDelete = Vec<(String, Found, bool)>;
+
+/// Deletes the copies of a `plan`, each at a path, and the folders they leave empty but those
+/// that `stay`, and says of each what came of it, with the save it is `kept` as.
+fn delete_copies(
+	root: &Path,
+	plan: ToDelete,
+	(kept, stay): (&BTreeMap<String, SaveId>, &BTreeSet<PathBuf>),
+	removed: &mut CopiesRemoved,
+) {
+	for (path, found, _) in plan {
+		// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
+		if !still_the_copy(&found) {
+			(removed.skipped).push((path, "it changed meanwhile".to_owned()));
+			continue;
+		}
+		match fs::remove_file(&found.on_disk) {
+			Ok(()) => {
+				sync_folder_of(&found.on_disk);
+				remove_emptied(root, &found.on_disk, stay);
+				(removed.kept).extend(kept.get(&path).map(|save| (path.clone(), *save)));
+				removed.removed.push(path);
+			}
+			Err(error) => removed.skipped.push((path, error.to_string())),
+		}
+	}
+}
 
 /// Whether the copy that `found` is is still as it was read: the same file, of the same size
 /// and time, as a save made meanwhile replaces it.

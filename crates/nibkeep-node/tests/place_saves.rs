@@ -193,7 +193,7 @@ fn a_restore_and_a_forced_removal_keep_the_edits_they_take() {
 		.restore_in_folder(personal, place.folder, "a.md", FolderPoint::Now)
 		.expect("restores");
 	place.write("b.md", "b, edited\n");
-	(place.library)
+	let removed = (place.library)
 		.remove_in_folder(personal, place.folder, &["b.md".to_owned()], true)
 		.expect("removes");
 	let kept = [
@@ -201,6 +201,62 @@ fn a_restore_and_a_forced_removal_keep_the_edits_they_take() {
 		("a.md", "a, edited\n", false),
 	];
 	assert_eq!(place.saves(), expected(&kept));
+	let newest = list(&place.library, place.folder)[0].id;
+	assert_eq!(removed.kept, [("b.md".to_owned(), newest)]);
+}
+
+#[test]
+fn a_new_file_named_goes_by_force_once_a_save_of_it_is_kept() {
+	let mut place = Place::new("saves of new files removed");
+	let personal = place.library.personal_space();
+	fs::create_dir(place.root.join("drafts")).expect("makes a folder");
+	place.write("drafts/new.md", "never committed\n");
+	place.write("drafts/other.md", "another\n");
+	let new = ["drafts/new.md".to_owned()];
+	let refused = (place.library).remove_in_folder(personal, place.folder, &new, false);
+	assert!(
+		matches!(refused, Err(NodeError::NotInFolder(_))),
+		"{refused:?}"
+	);
+	let removed = (place.library)
+		.remove_in_folder(personal, place.folder, &new, true)
+		.expect("removes");
+	assert_eq!(removed.removed, new);
+	assert_eq!(removed.kept.len(), 1);
+	assert!(!place.root.join("drafts/new.md").exists());
+	// Nothing goes that was not named, and what went comes back.
+	assert!(place.root.join("drafts/other.md").exists());
+	let save = list(&place.library, place.folder).remove(0);
+	place.library.restore_save(&save).expect("restores");
+	assert_eq!(place.read("drafts/new.md"), "never committed\n");
+	// A folder that it leaves empty goes too, unless the space holds the folder.
+	let both = [new[0].clone(), "drafts/other.md".to_owned()];
+	let remove = |place: &Place, paths: &[String]| {
+		(place.library)
+			.remove_in_folder(personal, place.folder, paths, true)
+			.expect("removes")
+	};
+	assert_eq!(remove(&place, &both).kept.len(), 2);
+	assert!(!place.root.join("drafts").exists());
+	fs::create_dir(place.root.join("empty")).expect("makes a folder");
+	place.commit(&Commit::new(Some("An empty folder")));
+	place.write("empty/new.md", "never committed either\n");
+	remove(&place, &["empty/new.md".to_owned()]);
+	assert!(place.root.join("empty").exists());
+}
+
+#[test]
+fn a_new_file_that_cannot_be_kept_stays() {
+	let mut place = Place::new("new files that stay");
+	let personal = place.library.personal_space();
+	// A secret file, on a device that holds no secrets to seal it for.
+	place.write(".env", "TOKEN=one\n");
+	let removed = (place.library)
+		.remove_in_folder(personal, place.folder, &[".env".to_owned()], true)
+		.expect("tells");
+	assert_eq!((removed.removed.len(), removed.kept.len()), (0, 0));
+	assert_eq!(removed.skipped[0].0, ".env");
+	assert_eq!(place.read(".env"), "TOKEN=one\n");
 }
 
 #[test]
