@@ -5,6 +5,7 @@
 //! [technical design: kept saves]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1510-kept-saves
 
 use std::fs;
+#[cfg(windows)]
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
