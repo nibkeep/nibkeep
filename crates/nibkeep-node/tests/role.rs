@@ -19,8 +19,13 @@ use nibkeep_node::{
 use nibkeep_testkit::TestRng;
 
 /// How long a test waits for what holders do: longer where nothing tells them that a file was
-/// saved, as on Android, where they look every 30 seconds.
-const PATIENCE: Duration = Duration::from_secs(if cfg!(target_os = "android") { 90 } else { 30 });
+/// saved, as on Android, where they look every 30 seconds, or that a program still writes to
+/// it, as on macOS, where they record what it holds so far, and the rest 30 seconds later.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(any(windows, target_os = "linux")) {
+	30
+} else {
+	90
+});
 
 /// Waits until `done` says so, or fails after [`PATIENCE`].
 pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
