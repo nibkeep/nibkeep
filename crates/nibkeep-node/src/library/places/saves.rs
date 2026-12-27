@@ -11,7 +11,8 @@ mod back;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::time::{Duration, Instant, SystemTime};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
@@ -19,12 +20,12 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_store::{Kept, Looks, Save, SaveId, Saved, SavedContent, Saves, StoreError, ToKeep};
 
 use super::compare::{Compared, Pending};
-use super::index::{Index, SecretVersions, Unsettled, is_untouched};
+use super::index::{Index, SecretVersions, Unsettled, Version, is_untouched};
 use super::layout::Layout;
-use super::pace::Turn;
-use super::state::FolderState;
-use super::walk::{Found, FoundKind, SavedFile, nanos, open_found};
-use super::{Change, Purged};
+use super::pace::{Limits, Pacing, Turn};
+use super::state::{FolderState, split};
+use super::walk::{Found, FoundKind, SavedFile, hash_saved, is_passing, nanos, open_found};
+use super::{Change, Keeping, KeptInStep, Purged};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -54,6 +55,63 @@ pub(super) struct FoundEdit {
 	secret: bool,
 	/// Whether it is about to be written over, so that it is kept however long that takes.
 	goes: bool,
+	/// Whether it was only seen, and not read, and the version that it may hold the same as then,
+	/// if there is one.
+	unread: bool,
+	version: Option<Version>,
+}
+
+impl FoundEdit {
+	/// One that was only seen `at` a path: of `entity`, if it is known, in the copy that the
+	/// index has at the path `held`, if it does, and as long as that was as a `version`, if so.
+	pub(super) fn seen(
+		path: String,
+		at: Found,
+		(entity, held, version): (Option<EntityId>, Option<String>, Option<Version>),
+		secret: bool,
+	) -> Self {
+		Self {
+			path,
+			found: at,
+			entity,
+			held,
+			secret,
+			goes: false,
+			unread: true,
+			version,
+		}
+	}
+}
+
+/// How long keeping goes on, and the largest file that it keeps, but for what is about to be
+/// written over.
+#[derive(Clone, Copy)]
+pub(super) struct Within<'a> {
+	pub(super) turn: Turn<'a>,
+	pub(super) largest: u64,
+}
+
+impl Within<'static> {
+	/// What a command keeps.
+	fn command() -> Self {
+		Self {
+			turn: Limits::of_command(AT_ONCE).turn(),
+			largest: LARGEST_AT_ONCE,
+		}
+	}
+}
+
+/// What came of keeping edits, by their paths.
+#[derive(Debug, Default)]
+pub(super) struct KeptEdits {
+	/// The save of each.
+	pub(super) saves: BTreeMap<String, SaveId>,
+	/// Those that could not be kept, with why.
+	pub(super) not_kept: Vec<(String, String)>,
+	/// Those that a program saved meanwhile.
+	pub(super) saved_again: BTreeSet<String>,
+	/// Those that were left as the time was over.
+	pub(super) left: BTreeSet<String>,
 }
 
 /// A file or link that a commit, or a version of a live place, recorded.
@@ -65,13 +123,13 @@ pub(super) struct Became {
 	pub(super) content: Option<Hash>,
 }
 
-/// The edits of files and links that comparing a place found, whose content is there to keep.
+/// The edits of files and links that comparing a place found, whose content is there to keep: but
+/// for new files that programs write for a while, as their names say.
 pub(super) fn edits_in(compared: &Compared) -> Vec<FoundEdit> {
-	let holds_new = |pending: &&Pending| {
-		matches!(
-			pending.change,
-			Change::New | Change::Edited | Change::Unknown
-		) || pending.unsettled
+	let holds_new = |pending: &&Pending| match pending.change {
+		Change::New => pending.stale || !is_passing(split(&pending.path).1),
+		Change::Edited | Change::Unknown => true,
+		_ => pending.unsettled,
 	};
 	(compared.pending.iter())
 		.filter(holds_new)
@@ -84,6 +142,8 @@ pub(super) fn edits_in(compared: &Compared) -> Vec<FoundEdit> {
 				held: pending.held.clone(),
 				secret: pending.secret,
 				goes: pending.stale || pending.unsettled,
+				unread: false,
+				version: None,
 			})
 		})
 		.collect()
@@ -100,7 +160,7 @@ pub(super) fn is_as_kept(save: &Save, found: &Found) -> bool {
 }
 
 /// Whether a save of what was found is kept already, as far as can be told without reading it.
-fn is_kept(save: &Save, found: &Found) -> bool {
+pub(super) fn is_kept(save: &Save, found: &Found) -> bool {
 	match (&save.saved, &found.kind) {
 		(Saved::Link { target }, FoundKind::Link(now)) => target == now,
 		(Saved::File { .. } | Saved::Secret { .. }, FoundKind::File) => is_as_kept(save, found),
@@ -216,12 +276,113 @@ impl Library {
 		edits: Vec<FoundEdit>,
 		compared: &Compared,
 	) -> Vec<(String, String)> {
+		self.keep_new(at, edits, compared, (Within::command(), None))
+			.not_kept
+	}
+
+	/// Keeps the edits that comparing a place found, but those that are kept already, `within`
+	/// some time; none that was only seen and holds what was purged, as `purged` says.
+	fn keep_new(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		edits: Vec<FoundEdit>,
+		compared: &Compared,
+		within: (Within<'_>, Option<&Purged>),
+	) -> KeptEdits {
 		let edits = (edits.into_iter())
 			.filter(|edit| {
 				!(compared.saved.get(&edit.path)).is_some_and(|save| is_kept(save, &edit.found))
 			})
 			.collect();
-		self.keep(at, edits, compared.read_at).1
+		self.keep(at, edits, compared.read_at, within)
+	}
+
+	/// Keeps what a pass of a place found due to be kept as a save, and the `edits` that it
+	/// found and cannot record, in a turn of the pass.
+	pub(super) fn keep_in_pass(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		edits: Vec<FoundEdit>,
+		(compared, purged): (&mut Compared, &Purged),
+		pacing: &Pacing<'_>,
+	) -> KeptEdits {
+		let mut edits = edits;
+		edits.append(&mut compared.to_keep);
+		if edits.is_empty() {
+			return KeptEdits::default();
+		}
+		let paths: Vec<String> = edits.iter().map(|edit| edit.path.clone()).collect();
+		let within = Within {
+			turn: pacing.turn(),
+			largest: u64::MAX,
+		};
+		let kept = self.keep_new(at, edits, compared, (within, Some(purged)));
+		for path in &paths {
+			if kept.saved_again.contains(path) {
+				pacing.rests_again(path);
+			} else if !kept.left.contains(path) {
+				pacing.kept(path);
+			}
+		}
+		kept
+	}
+
+	/// Keeps what programs saved in the place by commits of a folder, once: each save of a file
+	/// once that rests, as `keeping` paces them, until a commit records it. Nothing is
+	/// recorded, and nothing written into the folder.
+	///
+	/// Of what it returns, [`KeptInStep::saved`] says what it kept, [`KeptInStep::waiting`] what
+	/// it could not, with why, [`KeptInStep::resting`] what is still being saved, and
+	/// [`KeptInStep::unfinished`] whether its time was over first.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device,
+	/// [`NodeError::PlaceLive`] if it has a live one, [`NodeError::PlaceGone`] if its place is
+	/// gone, and an error if the space or the index cannot be read.
+	pub fn keep_saves(
+		&mut self,
+		space: SpaceId,
+		folder: EntityId,
+		keeping: Keeping<'_>,
+	) -> Result<KeptInStep, NodeError> {
+		let _locked = self.lock_places()?;
+		self.catch_up()?;
+		let kept = self.kept_at(space, folder)?;
+		let root = kept.directory;
+		if kept.mode.is_live() {
+			return Err(NodeError::PlaceLive(root.display().to_string()));
+		}
+		let pacing = Pacing::begin(keeping.paces, keeping.limits).only_keeping();
+		let saved = self.keep_saves_of(space, (folder, &root), &pacing);
+		pacing.end();
+		saved
+	}
+
+	fn keep_saves_of(
+		&self,
+		space: SpaceId,
+		(folder, root): (EntityId, &Path),
+		pacing: &Pacing<'_>,
+	) -> Result<KeptInStep, NodeError> {
+		let index = self.index()?;
+		let purged = self.learn_purges(space, &index)?;
+		let recalled = (&purged, Some(pacing));
+		let state = self.state_in_line_from(space, (folder, root), &index, recalled)?;
+		let looking = (&purged, false, Some(pacing));
+		let mut compared = self.compare_due(space, (folder, root), &state, &index, looking)?;
+		let at = (space, folder, &index);
+		let kept = self.keep_in_pass(at, Vec::new(), (&mut compared, &purged), pacing);
+		let resting = (compared.resting.into_iter()).filter(|path| pacing.is_to_keep(path));
+		let resting = resting.collect();
+		self.remember_state(space, folder, state, pacing)?;
+		Ok(KeptInStep {
+			saved: kept.saves.into_keys().collect(),
+			resting,
+			waiting: kept.not_kept,
+			unfinished: !kept.left.is_empty(),
+			..KeptInStep::default()
+		})
 	}
 
 	/// Keeps copies that are about to be written over or deleted, those that were edited, by
@@ -244,39 +405,50 @@ impl Library {
 					held: layout.held_path(path),
 					secret: entity.is_some_and(|entity| state.is_secret(entity)),
 					goes: true,
+					unread: false,
+					version: None,
 				}
 			})
 			.collect();
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
-		self.keep((space, folder, index), edits, read_at).0
+		let within = (Within::command(), None);
+		self.keep((space, folder, index), edits, read_at, within)
+			.saves
 	}
 
-	/// Keeps edits; returns the save of each by its path, and those that could not be kept,
-	/// with why.
+	/// Keeps edits `within` some time, but for those about to be written over; and none that was
+	/// only seen and holds what its version does, or what was purged, as `purged` says.
 	fn keep(
 		&self,
 		(space, folder, index): (SpaceId, EntityId, &Index),
 		mut edits: Vec<FoundEdit>,
 		read_at: i64,
-	) -> (BTreeMap<String, SaveId>, Vec<(String, String)>) {
+		(within, purged): (Within<'_>, Option<&Purged>),
+	) -> KeptEdits {
+		let mut done = KeptEdits::default();
 		edits.retain(|edit| !edit.secret);
 		if edits.is_empty() {
-			return (BTreeMap::new(), Vec::new());
+			return done;
 		}
 		// What is about to go first.
 		edits.sort_by_key(|edit| !edit.goes);
-		let ends = Instant::now() + AT_ONCE;
 		let conflicts = index.conflicts(folder).unwrap_or_default();
 		let versions = index.secret_versions(folder).unwrap_or_default();
-		let mut not_kept = Vec::new();
-		let mut held = BTreeMap::new();
 		let kept = self.with_saves(|saves| {
 			let room = self.room_for_saves(saves)?;
 			saves.change(|keeping| {
 				for edit in &edits {
-					let is_large = edit.found.size > LARGEST_AT_ONCE;
-					if !edit.goes && (is_large || Instant::now() >= ends) {
+					if !edit.goes && (edit.found.size > within.largest || within.turn.is_over()) {
+						done.left.insert(edit.path.clone());
 						continue;
+					}
+					match edit.holds_nothing_new(purged, within.turn) {
+						Ok(false) => {}
+						Ok(true) => continue,
+						Err(error) => {
+							done.failed(edit, &error, within.turn);
+							continue;
+						}
 					}
 					let from = self
 						.edited_from(space, (folder, index), (&conflicts, &versions), edit)
@@ -298,7 +470,7 @@ impl Library {
 					let kept = match &edit.found.kind {
 						FoundKind::Link(target) => keeping.keep_link(&to_keep, target),
 						FoundKind::File => open_found(&edit.found)
-							.and_then(|file| SavedFile::new(&edit.found, file, Turn::default()))
+							.and_then(|file| SavedFile::new(&edit.found, file, edit.turn(within)))
 							.map_err(StoreError::Io)
 							.and_then(|mut file| {
 								let most = room / PART_OF_ROOM;
@@ -307,17 +479,13 @@ impl Library {
 					};
 					match kept {
 						Ok(Kept::New(id) | Kept::Same(id)) => {
-							held.insert(edit.path.clone(), id);
+							done.saves.insert(edit.path.clone(), id);
 						}
 						Ok(Kept::NoRoom) => {
 							let why = "it takes more room than this device has for saves";
-							not_kept.push((edit.path.clone(), why.to_owned()));
+							done.not_kept.push((edit.path.clone(), why.to_owned()));
 						}
-						// Saved again or gone meanwhile: the next look finds what is there.
-						Err(StoreError::Io(error)) if is_passing(&error) => {}
-						Err(StoreError::Io(error)) => {
-							not_kept.push((edit.path.clone(), error.to_string()));
-						}
+						Err(StoreError::Io(error)) => done.failed(edit, &error, within.turn),
 						Err(error) => return Err(error),
 					}
 				}
@@ -327,9 +495,12 @@ impl Library {
 		if let Err(error) = kept {
 			let why = error.to_string();
 			let not_kept = (edits.into_iter()).map(|edit| (edit.path, why.clone()));
-			return (BTreeMap::new(), not_kept.collect());
+			return KeptEdits {
+				not_kept: not_kept.collect(),
+				..KeptEdits::default()
+			};
 		}
-		(held, not_kept)
+		done
 	}
 
 	/// How many bytes the saves may take together: a part of the disk, and no more than what
@@ -401,17 +572,16 @@ impl Library {
 		});
 	}
 
-	/// Notes that all of a place was recorded but the edits that are `left`.
-	pub(super) fn all_recorded_but(&self, folder: EntityId, left: &[FoundEdit]) {
+	/// Notes that all of a place was recorded but what is `left`, by path.
+	pub(super) fn all_recorded_but(&self, folder: EntityId, left: &BTreeSet<&str>) {
 		if !self.has_saves() {
 			return;
 		}
-		let left = left.iter().map(|edit| edit.path.as_str()).collect();
 		let _ = self.with_saves(|saves| {
 			if saves.last_open(folder)?.is_empty() {
 				return Ok(());
 			}
-			saves.change(|keeping| keeping.all_past(folder, &left))
+			saves.change(|keeping| keeping.all_past(folder, left))
 		});
 	}
 
@@ -464,10 +634,50 @@ impl Library {
 	}
 }
 
-/// Whether a file could not be read only as a program was saving it.
-fn is_passing(error: &io::Error) -> bool {
-	matches!(
-		error.kind(),
-		io::ErrorKind::ResourceBusy | io::ErrorKind::NotFound
-	)
+impl FoundEdit {
+	/// The turn in which it is read: what is about to be written over is read whatever stops
+	/// the rest.
+	fn turn<'a>(&self, within: Within<'a>) -> Turn<'a> {
+		if self.goes {
+			Turn::default()
+		} else {
+			within.turn
+		}
+	}
+
+	/// Whether one that was only seen holds what its version does, as one that a program saved
+	/// with nothing changed, or what was purged.
+	fn holds_nothing_new(&self, purged: Option<&Purged>, turn: Turn<'_>) -> io::Result<bool> {
+		if let FoundKind::Link(now) = &self.found.kind {
+			let version = self.version.as_ref();
+			return Ok(matches!(version, Some(Version::Link { target }) if target == now));
+		}
+		let content = self.version.as_ref().and_then(Version::content);
+		let purged = purged.filter(|purged| self.unread && !purged.is_empty());
+		if content.is_none() && purged.is_none() {
+			return Ok(false);
+		}
+		let hash = hash_saved(&self.found, turn)?;
+		let was_purged = purged.is_some_and(|purged| purged.contains(&hash, false));
+		Ok(content == Some(hash) || was_purged)
+	}
+}
+
+impl KeptEdits {
+	/// Notes that a file could not be read: as the turn was stopped, as a program was saving
+	/// it, or for good.
+	fn failed(&mut self, edit: &FoundEdit, error: &io::Error, turn: Turn<'_>) {
+		let path = edit.path.clone();
+		let is_saved = matches!(
+			error.kind(),
+			io::ErrorKind::ResourceBusy | io::ErrorKind::NotFound
+		);
+		if !edit.goes && turn.is_stopped() {
+			self.left.insert(path);
+		} else if is_saved {
+			self.saved_again.insert(path);
+		} else {
+			self.not_kept.push((path, error.to_string()));
+		}
+	}
 }

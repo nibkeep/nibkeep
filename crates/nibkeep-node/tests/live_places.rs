@@ -17,6 +17,7 @@ use nibkeep_testkit::TestRng;
 
 use crate::common::copies::{new_folder, scratch, write_at};
 use crate::common::{self, library, now};
+use crate::place_saves::{expected, texts};
 use crate::role::{
 	Stops, clock, endpoint, free_port, laptop_and_desk, run_holder_telling, wait_until,
 };
@@ -150,11 +151,11 @@ fn a_holder_with_no_other_device_keeps_a_folder_in_step_from_when_it_is_made_liv
 		let status = library.place_status(personal, folder).expect("reads");
 		status.changes.is_empty()
 	};
-	let is_live = || {
+	let saves = || {
 		let library = alone.open().expect("opens");
-		library.has_live_places().expect("reads")
+		texts(&library, folder)
 	};
-	assert!(!is_live());
+	assert!(alone.open().expect("opens").has_places().expect("reads"));
 	let stop = AtomicBool::new(false);
 	let failed = Mutex::new(Vec::new());
 	std::thread::scope(|scope| {
@@ -170,13 +171,18 @@ fn a_holder_with_no_other_device_keeps_a_folder_in_step_from_when_it_is_made_liv
 				}
 			});
 		});
-		// By commits, nothing is recorded unasked.
+		// By commits, nothing is recorded unasked, but each save is kept on the device.
 		save(&root, "a.md", b"a, edited\n");
-		std::thread::sleep(Duration::from_secs(4));
+		let kept = expected(&[("a.md", "a, edited\n", false)]);
+		wait_until("the save of the edit", || saves() == kept);
+		save(&root, "a.md", b"a, edited again\n");
+		wait_until("the next save", || saves().len() == 2);
 		assert!(!is_recorded());
 		set_mode(&alone, folder, PlaceMode::Live, &mut rng);
-		assert!(is_live());
 		wait_until("the edit from before", is_recorded);
+		// A version holds the last, and the one before it stays.
+		let past = expected(&[("a.md", "a, edited\n", true)]);
+		wait_until("the save that is past", || saves() == past);
 		save(&root, "b.md", b"b\n");
 		let photo = picture(800, 600, [220, 30, 30], ImageFormat::Jpeg);
 		save(&root, "in/beach.jpg", &photo);

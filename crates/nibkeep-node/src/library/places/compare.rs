@@ -21,6 +21,7 @@ use super::locate::{Listings, Located, located_in, place_for_new};
 use super::own::{self, Links};
 use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
+use super::saves::{FoundEdit, is_kept};
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
 use super::walk::{Found, FoundKind, Number, Walked, glance, is_passing, look, nanos, walk};
@@ -353,6 +354,8 @@ pub(super) struct Compared {
 	pub(super) layout: Layout,
 	/// The last save kept of each path since a version was recorded there.
 	pub(super) saved: BTreeMap<String, Save>,
+	/// What was saved, is not due to be recorded yet, and is due to be kept as a save.
+	pub(super) to_keep: Vec<FoundEdit>,
 }
 
 /// What a path is compared with: the index's entries, the space's state, and whether the
@@ -464,11 +467,15 @@ fn glance_beside(
 	walked
 }
 
-/// Finds what changed in a live place and is not due yet, which joins those `seen`, so that
-/// it is neither read nor taken for gone: a file that is gone too, while one with its number
-/// at another path is not due. Without a pacing, everything is.
+/// Finds what changed in a place and is not due yet, which joins those `seen`, so that it is
+/// neither read nor taken for gone: a file that is gone too, while one with its number at
+/// another path is not due. In a place by commits, whose saves are only kept, no save is due to
+/// be recorded. Without a pacing, everything is.
+///
+/// What is due to be kept as a save meanwhile joins those to keep, but for what `kept`, the
+/// last save of each path, holds already.
 fn hold_back(
-	pacing: Option<&Pacing<'_>>,
+	(pacing, kept): (Option<&Pacing<'_>>, &BTreeMap<String, Save>),
 	(entries, found, state): (
 		&BTreeMap<String, Entry>,
 		&BTreeMap<String, Found>,
@@ -483,9 +490,17 @@ fn hold_back(
 	if pacing.is_on_demand() {
 		pacing.set_gone(gone_from((entries, found), &compared.layout));
 	}
+	let is_due = |path: &str, at: Option<&Found>| {
+		if pacing.only_keeps() {
+			at.is_none()
+		} else {
+			pacing.is_due(path, at)
+		}
+	};
 	let mut held_paths = BTreeSet::new();
-	let mut gone: Vec<(String, &Entry)> = Vec::new();
+	let mut gone: BTreeMap<Number, Vec<(&String, &Entry)>> = BTreeMap::new();
 	let mut resting = BTreeSet::new();
+	let mut saved = Vec::new();
 	for (held, entry) in entries {
 		let path = compared.layout.disk(held);
 		if seen.contains(&path) {
@@ -495,32 +510,71 @@ fn hold_back(
 		let as_held = there.is_some_and(|at| {
 			at.size == entry.size && at.modified.is_some() && at.modified == entry.modified
 		});
-		if !as_held && !pacing.is_due(&path, there) {
+		if !as_held && !is_due(&path, there) {
 			resting.insert(path.clone());
 			if Standing::of(state, held, entry).is_behind() {
 				compared.behind.insert(path.clone());
 			}
-		} else if there.is_none() {
-			gone.push((path.clone(), entry));
+			saved.extend(there.map(|at| (path.clone(), at, Some((held, entry)))));
+		} else if there.is_none()
+			&& let Some(number) = entry.number
+		{
+			gone.entry(number).or_default().push((held, entry));
 		}
 		held_paths.insert(path);
 	}
-	let mut numbers = BTreeSet::new();
 	for (path, at) in found {
-		if held_paths.contains(path) || seen.contains(path) || pacing.is_due(path, Some(at)) {
+		if held_paths.contains(path) || seen.contains(path) || is_due(path, Some(at)) {
 			continue;
 		}
-		if !gone.is_empty() {
-			numbers.extend(Number::of(&at.on_disk));
-		}
 		resting.insert(path.clone());
+		let from = (!gone.is_empty())
+			.then(|| Number::of(&at.on_disk))
+			.flatten()
+			.and_then(|number| gone.get(&number));
+		let moved = from.into_iter().flatten();
+		resting.extend(moved.map(|(held, _)| compared.layout.disk(held)));
+		if from.is_some() || !is_passing(split(path).1) {
+			saved.push((
+				path.clone(),
+				at,
+				from.and_then(|from| from.first().copied()),
+			));
+		}
 	}
-	let moving = (gone.into_iter())
-		.filter(|(_, entry)| entry.number.is_some_and(|number| numbers.contains(&number)))
-		.map(|(path, _)| path);
-	resting.extend(moving);
 	seen.extend(resting.iter().cloned());
 	compared.resting = resting;
+	for (path, at, from) in saved {
+		let is_kept = at.away || kept.get(&path).is_some_and(|save| is_kept(save, at));
+		if is_kept {
+			pacing.kept(&path);
+		} else if pacing.is_due_to_keep(&path, at) {
+			let edit = edit_seen((path, at, from), state, compared);
+			compared.to_keep.push(edit);
+		}
+	}
+}
+
+/// An edit that was seen at a path of the disk, and not read: `from` is what the index holds of
+/// the copy that it was made in.
+fn edit_seen(
+	(path, at, from): (String, &Found, Option<(&String, &Entry)>),
+	state: &FolderState,
+	compared: &Compared,
+) -> FoundEdit {
+	let in_space = compared.layout.space_path(state, &path);
+	let entity = match from {
+		Some((_, entry)) => Some(entry.entity),
+		None => (state.by_path.get(&in_space)).map(|current| current.entity),
+	};
+	let file = (path.as_str(), in_space.as_str());
+	let secret = is_secret_there((file, entity, &at.kind), state, &compared.rules);
+	// One of another length holds something else for certain.
+	let version = from
+		.filter(|(_, entry)| entry.size == at.size)
+		.map(|(_, entry)| entry.version.clone());
+	let held = from.map(|(held, _)| held.clone());
+	FoundEdit::seen(path, at.clone(), (entity, held, version), secret)
 }
 
 /// Leaves out of what a live place holds the files that programs write for a while, as their
@@ -573,7 +627,7 @@ fn gone_from(
 /// Leaves out the changes of a live place's folders that are not due yet. One that something
 /// due is in is due with it, and one that is gone waits for what was in it.
 fn hold_folders_back(pacing: Option<&Pacing<'_>>, compared: &mut Compared) {
-	let Some(pacing) = pacing else {
+	let Some(pacing) = pacing.filter(|pacing| !pacing.only_keeps()) else {
 		return;
 	};
 	let resting = &mut compared.resting;
@@ -812,7 +866,12 @@ impl Library {
 			hashes: &hashes,
 		};
 		// The copies that the index holds, where their folders are now.
-		hold_back(pacing, (&entries, &found, state), &mut seen, &mut compared);
+		hold_back(
+			(pacing, &saved),
+			(&entries, &found, state),
+			&mut seen,
+			&mut compared,
+		);
 		let mut gone = compare_held(&entries, &found, &against, &mut seen, &mut compared);
 		take_moved(
 			(&entries, &found),
@@ -831,12 +890,7 @@ impl Library {
 		)?;
 		let new = not_seen(&found, &seen);
 		pair_moves((new, gone), &against, read_new, &mut compared);
-		place_in_space(state, &mut compared);
-		forget_leaving(state, &mut compared);
-		compare_folders(state, &mut compared);
-		hold_folders_back(pacing, &mut compared);
-		apply_conflicts(&conflicts, state, &found, &mut compared);
-		settle_secrets_and_purges(state, purged, &mut compared);
+		settle_changes((state, &conflicts, purged), pacing, &found, &mut compared);
 		// Moved, not copied: what a status lists of every file is told from it.
 		compared.found = found.into_keys().collect();
 		compared.left_out = left_out;
@@ -1664,21 +1718,43 @@ fn settle_secrets_and_purges(state: &FolderState, purged: &Purged, compared: &mu
 /// built-in name or a `.nibsecret` file matches its path, or a secret file of the folder had
 /// it. A link is never secret.
 pub(super) fn secrecy(pending: &Pending, state: &FolderState, rules: &Rules) -> bool {
-	if pending
-		.found
-		.as_ref()
-		.is_some_and(|found| matches!(found.kind, FoundKind::Link(_)))
-	{
+	let file = (pending.path.as_str(), pending.in_space.as_str());
+	let kind = (pending.found.as_ref()).map_or(&FoundKind::File, |found| &found.kind);
+	let is_known = (pending.entity).is_some_and(|entity| state.by_entity.contains_key(&entity));
+	(pending.change != Change::Deleted || is_known)
+		&& is_secret_there((file, pending.entity, kind), state, rules)
+}
+
+/// Whether what is at a path, on the disk and in the space, is a secret file, or would go in as
+/// one, as [`secrecy`] says.
+fn is_secret_there(
+	((path, in_space), entity, kind): ((&str, &str), Option<EntityId>, &FoundKind),
+	state: &FolderState,
+	rules: &Rules,
+) -> bool {
+	if matches!(kind, FoundKind::Link(_)) {
 		return false;
 	}
-	if let Some(entity) = pending
-		.entity
-		.filter(|entity| state.by_entity.contains_key(entity))
-	{
-		return state.is_secret(entity);
+	match entity.filter(|entity| state.by_entity.contains_key(entity)) {
+		Some(entity) => state.is_secret(entity),
+		None => rules.is_secret(path) || state.secret_paths.contains(in_space),
 	}
-	let had = state.secret_paths.contains(&pending.in_space);
-	pending.change != Change::Deleted && (rules.is_secret(&pending.path) || had)
+}
+
+/// Tells of the changes that comparing found what the space, the conflicts of the place and
+/// the purges make of them, and of its folders which changed.
+fn settle_changes(
+	(state, conflicts, purged): (&FolderState, &BTreeMap<String, Unsettled>, &Purged),
+	pacing: Option<&Pacing<'_>>,
+	found: &BTreeMap<String, Found>,
+	compared: &mut Compared,
+) {
+	place_in_space(state, compared);
+	forget_leaving(state, compared);
+	compare_folders(state, compared);
+	hold_folders_back(pacing, compared);
+	apply_conflicts(conflicts, state, found, compared);
+	settle_secrets_and_purges(state, purged, compared);
 }
 
 /// Whether a version is that of an executable file.

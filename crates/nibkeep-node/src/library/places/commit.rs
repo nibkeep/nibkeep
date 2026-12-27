@@ -268,7 +268,8 @@ impl Library {
 				.any(|change| change.path == edit.path)
 		});
 		if commit.takes_all() {
-			self.all_recorded_but(folder, &edits);
+			let left = edits.iter().map(|edit| edit.path.as_str()).collect();
+			self.all_recorded_but(folder, &left);
 		}
 		self.keep_edits((space, folder, &index), edits, &compared);
 		committed.left = left;

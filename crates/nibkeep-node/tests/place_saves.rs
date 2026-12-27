@@ -22,7 +22,7 @@ use crate::common::copies::{DESK, Devices, LAPTOP};
 use crate::common::{library, now};
 
 /// Writes a file as if some minutes ago.
-fn write_aged(path: &Path, content: &str, minutes: u64) {
+pub(crate) fn write_aged(path: &Path, content: &str, minutes: u64) {
 	fs::write(path, content).expect("writes");
 	let time = SystemTime::now() - Duration::from_mins(minutes);
 	(fs::File::options().write(true).open(path))
@@ -31,17 +31,17 @@ fn write_aged(path: &Path, content: &str, minutes: u64) {
 }
 
 /// A library with one place, of a few files that are committed.
-struct Place {
-	library: Library,
-	folder: EntityId,
-	root: PathBuf,
-	rng: TestRng,
+pub(crate) struct Place {
+	pub(crate) library: Library,
+	pub(crate) folder: EntityId,
+	pub(crate) root: PathBuf,
+	pub(crate) rng: TestRng,
 	/// How many minutes ago the last file was written.
 	ago: u64,
 }
 
 impl Place {
-	fn new(name: &str) -> Self {
+	pub(crate) fn new(name: &str) -> Self {
 		let mut rng = TestRng::new(name);
 		let (_, mut library) = library(name, &mut rng);
 		let made = nibkeep_testkit::empty_directory(
@@ -67,39 +67,39 @@ impl Place {
 	}
 
 	/// Writes a file as if some time ago, each time a minute later.
-	fn write(&mut self, path: &str, content: &str) {
+	pub(crate) fn write(&mut self, path: &str, content: &str) {
 		self.ago -= 1;
 		write_aged(&self.root.join(path), content, self.ago);
 	}
 
-	fn status(&self) -> PlaceStatus {
+	pub(crate) fn status(&self) -> PlaceStatus {
 		(self.library)
 			.place_status(self.library.personal_space(), self.folder)
 			.expect("tells")
 	}
 
-	fn commit(&mut self, commit: &Commit<'_>) {
+	pub(crate) fn commit(&mut self, commit: &Commit<'_>) {
 		let personal = self.library.personal_space();
 		self.library
 			.commit_place(personal, self.folder, commit, now(), &mut self.rng)
 			.expect("commits");
 	}
 
-	fn read(&self, path: &str) -> String {
+	pub(crate) fn read(&self, path: &str) -> String {
 		fs::read_to_string(self.root.join(path)).expect("reads")
 	}
 
-	fn saves(&self) -> Vec<(String, String, bool)> {
+	pub(crate) fn saves(&self) -> Vec<(String, String, bool)> {
 		texts(&self.library, self.folder)
 	}
 }
 
-fn list(library: &Library, folder: EntityId) -> Vec<Save> {
+pub(crate) fn list(library: &Library, folder: EntityId) -> Vec<Save> {
 	(library.saves_in_folder(library.personal_space(), folder)).expect("lists")
 }
 
 /// The path of each save, what it holds, and whether it is past, the newest first.
-fn texts(library: &Library, folder: EntityId) -> Vec<(String, String, bool)> {
+pub(crate) fn texts(library: &Library, folder: EntityId) -> Vec<(String, String, bool)> {
 	(list(library, folder).into_iter())
 		.map(|save| {
 			let mut text = String::new();
@@ -111,7 +111,7 @@ fn texts(library: &Library, folder: EntityId) -> Vec<(String, String, bool)> {
 		.collect()
 }
 
-fn expected(saves: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+pub(crate) fn expected(saves: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
 	(saves.iter())
 		.map(|&(path, text, past)| (path.to_owned(), text.to_owned(), past))
 		.collect()
@@ -278,7 +278,7 @@ fn a_purge_reaches_the_saves_around_the_version_it_takes() {
 
 impl Place {
 	/// Purges the version of `a.md` that holds `content`.
-	fn purge_version(&mut self, content: &[u8]) {
+	pub(crate) fn purge_version(&mut self, content: &[u8]) {
 		let personal = self.library.personal_space();
 		let entity = (self.library.folder_entries(personal, self.folder))
 			.expect("lists")

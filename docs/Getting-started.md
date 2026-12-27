@@ -101,7 +101,7 @@ $ nib log
 $ cd ..
 ```
 
-Between commits, `nib` keeps what you saved each time it looks at the folder, on this computer alone. `nib log --saves` lists those saves, and `nib restore save:12` brings one back.
+Between commits, `nib` keeps what you saved each time it looks at the folder, on this computer alone. While `nibsync` or an app syncs in the background, every save is kept. `nib log --saves` lists those saves, and `nib restore save:12` brings one back.
 
 For files that need no such history, such as photos, put a folder inside the library and run `nib file add FOLDER`.
 

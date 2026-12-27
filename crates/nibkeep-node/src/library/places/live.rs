@@ -93,15 +93,16 @@ impl Library {
 			.collect())
 	}
 
-	/// Whether a folder of any space has a live place on this device, which the program that
-	/// holds the sync role keeps in step, also where the library is on no other device.
+	/// Whether a folder of any space has a place on this device, live or by commits, which the
+	/// program that holds the sync role looks after: it keeps what programs save there, also
+	/// where the library is on no other device.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the places cannot be read.
-	pub fn has_live_places(&self) -> Result<bool, NodeError> {
+	pub fn has_places(&self) -> Result<bool, NodeError> {
 		for space in self.spaces() {
-			if !self.live_places(space)?.is_empty() {
+			if !self.places(space)?.is_empty() {
 				return Ok(true);
 			}
 		}

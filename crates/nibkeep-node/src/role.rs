@@ -24,7 +24,7 @@ use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
-use crate::live_places::{LiveDue, LivePass, LivePlaces};
+use crate::live_places::{LivePass, PassesDue, WatchedPlaces};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
@@ -1210,7 +1210,7 @@ enum Finished {
 	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
 	/// The live places, after a run of the passes due, with those to tell of, or why none could
 	/// run.
-	KeptInStep(LivePlaces, Result<Vec<LivePass>, NodeError>),
+	KeptInStep(WatchedPlaces, Result<Vec<LivePass>, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -1515,10 +1515,10 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
-/// Runs the passes of the live places that are due, on a library of its own.
+/// Runs the passes of the places that are due, on a library of its own.
 fn run_passes<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
-	live: &mut LivePlaces,
+	live: &mut WatchedPlaces,
 	holding: &Holding<'_>,
 	ending: &AtomicBool,
 	rng: &(dyn Fn() -> R + Sync),
@@ -1617,8 +1617,8 @@ struct State {
 	backing_up: bool,
 	/// When packs are to be tended.
 	packs: PacksDue,
-	/// When passes of the live places are to be made.
-	live: LiveDue,
+	/// When passes of the places are to be made.
+	live: PassesDue,
 	/// When thumbnails are to be made of the pictures that wait for them.
 	pictures: PicturesDue,
 	/// When to look for backups next.
@@ -1783,7 +1783,7 @@ impl Holding<'_> {
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
 			packs: PacksDue::new(),
-			live: LiveDue::new(),
+			live: PassesDue::new(),
 			pictures: PicturesDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
@@ -1845,7 +1845,7 @@ impl State {
 				let _ = finished.send(Finished::MadeThumbnails(made));
 			});
 		}
-		// Live places in which something changed, or for which something came.
+		// Places in which something changed, or live ones for which something came.
 		if starting && let Some(mut live) = self.live.begins(&self.watch) {
 			let finished = finished.clone();
 			scope.spawn(move || {

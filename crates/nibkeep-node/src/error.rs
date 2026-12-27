@@ -357,6 +357,9 @@ pub enum NodeError {
 	/// changed in it, and a pull writes what arrived.
 	#[error("the place of {0} on this device is kept by commits, not live")]
 	PlaceNotLive(String),
+	/// A live place, whose saves are recorded as versions.
+	#[error("the place of {0} on this device is live, not by commits")]
+	PlaceLive(String),
 	/// A folder of the disk for files that take no space until a program opens them, which no
 	/// app has registered for that with the system, or registers no more; or a system that has
 	/// no such files.
