@@ -325,6 +325,24 @@ proptest! {
 	}
 }
 
+#[test]
+fn a_file_that_became_something_else_keeps_no_deleted_folder() {
+	let mut space = Space::new("gone, no file any more");
+	let mut stored = space.open();
+	// A file moved into the folder after its deletion keeps it there, until it is a person.
+	for act in [
+		Act::Folder(0, 5),
+		Act::File(4, 0),
+		Act::Delete(1),
+		Act::Move(0, 0),
+		Act::Person(4),
+	] {
+		space.change(&mut stored, true, act);
+		space.check(&stored).expect("is as the folders say");
+	}
+	assert_eq!(stored.gone().expect("reads").len(), 1);
+}
+
 /// The operations that make a folder or a file.
 fn made(rng: &mut TestRng, of: &str, name: &str, home: EntityId) -> (EntityId, Vec<Operation>) {
 	let entity = rng.entity_id();
