@@ -423,8 +423,8 @@ impl StoredLog {
 		if alone && let Ok(Some(mark)) = state.mark() {
 			file.forget_later(&mark)?;
 		}
-		// Before the log is built, so that what others write meanwhile is caught up with
-		// later.
+		// Before the special fields are read, so that what others write meanwhile is caught up
+		// with later, unless building tells that it was read.
 		let seen = (file.data_version()?, state.data_version()?);
 		// The fields the indexes were built with, which the space's types made special last
 		// time, count until the space says otherwise, unless more fields are secret now.
@@ -437,8 +437,8 @@ impl StoredLog {
 		};
 		let mut log = Log::with_history(space, Clock::new(max_drift_millis), state, file);
 		log.set_secret_fields(special.secret.iter().cloned());
-		build(
-			&mut log,
+		let seen = build(
+			(&mut log, seen),
 			keys,
 			max_drift_millis,
 			&state_key,
@@ -3917,7 +3917,7 @@ impl StoredLog {
 			Err(StoreError::InUse)
 		};
 		// Before the log is built, so that what others write meanwhile is caught up with
-		// later.
+		// later, unless building tells that it was read.
 		let seen = remade.and_then(|()| {
 			Ok((
 				self.log.history().data_version()?,
@@ -3927,14 +3927,13 @@ impl StoredLog {
 		let special = &self.special;
 		let built = seen.and_then(|seen| {
 			build(
-				&mut self.log,
+				(&mut self.log, seen),
 				&keys,
 				self.max_drift_millis,
 				&self.state_key,
 				special,
 				&|| lock.alone(),
-			)?;
-			Ok(seen)
+			)
 		});
 		match built {
 			Ok(seen) => {
@@ -4100,22 +4099,23 @@ fn put_in_place(new_log: &Path, log: &Path) -> Result<(), StoreError> {
 /// built with the fields that are special now. A state file that does not match the log
 /// file, or turns out damaged on the way, is made again and takes in every change, if
 /// `may_remake` says that the program has the space alone; otherwise the build fails with
-/// [`StoreError::InUse`].
+/// [`StoreError::InUse`]. Returns the two files' counts of what other connections committed,
+/// as far as it was read, where `seen` are those from before, as [`load`] says.
 fn build(
-	log: &mut Log<StateFile, LogFile>,
+	(log, seen): (&mut Log<StateFile, LogFile>, (i64, i64)),
 	keys: &SpaceKeys,
 	max_drift_millis: u64,
 	state_key: &Key,
 	special: &SpecialFields,
 	may_remake: &dyn Fn() -> bool,
-) -> Result<(), StoreError> {
-	let attempt = |log: &mut Log<StateFile, LogFile>| -> Result<(), StoreError> {
-		load(log, keys, special.fields())?;
+) -> Result<(i64, i64), StoreError> {
+	let attempt = |log: &mut Log<StateFile, LogFile>| -> Result<(i64, i64), StoreError> {
+		let seen = load((&mut *log, seen), keys, special)?;
 		if !indexed_with(log, special)? {
 			let was = log.state().storage().ordinary().indexed_fields()?;
 			ensure_index(log, was.as_ref(), special, false)?;
 		}
-		Ok(())
+		Ok(seen)
 	};
 	match attempt(log) {
 		Err(StoreError::State(_)) if may_remake() => {
@@ -4200,26 +4200,39 @@ fn ensure_index(
 /// wrapped keys of statements into memory, resumes the clock, and has the state file catch up
 /// with the log file, in one transaction of each. Of the wrapped keys of blobs, only those that
 /// could not be opened before are read, and those of secret fields if `keys` open them.
+///
+/// Returns the two files' counts of what other connections committed. They are read under both
+/// write locks, so that a program that writes without a pause leaves nothing between them and
+/// what is read here, and another that catches up does so once. But where the special fields
+/// are not those that the state file's indexes were built with, as when another program just
+/// made a field secret, those from before, `seen`, are returned, so that it catches up again.
 fn load(
-	log: &mut Log<StateFile, LogFile>,
+	(log, seen): (&mut Log<StateFile, LogFile>, (i64, i64)),
 	keys: &SpaceKeys,
-	fields: Fields<'_>,
-) -> Result<(), StoreError> {
+	special: &SpecialFields,
+) -> Result<(i64, i64), StoreError> {
 	log.history().learn(keys);
-	if let Some(latest) = log.history().latest()? {
-		log.resume_clock(latest);
-	}
 	log.history_mut().begin()?;
-	let caught_up = log
-		.storage_mut()
-		.begin()
-		.and_then(|()| Ok(catch_up(log, keys, fields)? | open_keys(log, keys)?));
+	let caught_up = log.storage_mut().begin().and_then(|()| {
+		if let Some(latest) = log.history().latest()? {
+			log.resume_clock(latest);
+		}
+		let seen = if indexed_with(log, special)? {
+			let state = log.state().storage().ordinary();
+			(log.history().data_version()?, state.data_version()?)
+		} else {
+			seen
+		};
+		let wrote = catch_up(log, keys, special.fields())? | open_keys(log, keys)?;
+		Ok((wrote, seen))
+	});
 	let committed = match caught_up {
-		Ok(true) => log
+		Ok((true, seen)) => log
 			.history_mut()
 			.commit()
-			.and_then(|()| log.storage_mut().commit()),
-		Ok(false) => Ok(()),
+			.and_then(|()| log.storage_mut().commit())
+			.map(|()| seen),
+		Ok((false, seen)) => Ok(seen),
 		Err(error) => Err(error),
 	};
 	// Whatever happened, no transaction is left open.

@@ -70,6 +70,11 @@ impl<'a> Hashes<'a> {
 		hash
 	}
 
+	/// The last save of the file at a path, if one was kept since a version was recorded there.
+	pub(super) fn last_save(&self, path: &str) -> Option<&'a Save> {
+		self.kept?.get(path)
+	}
+
 	/// How many files were read.
 	pub(super) fn read(&self) -> usize {
 		self.read.borrow().len()

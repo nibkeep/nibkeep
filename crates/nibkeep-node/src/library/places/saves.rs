@@ -114,6 +114,8 @@ impl Within<'static> {
 pub(super) struct KeptEdits {
 	/// The save of each.
 	pub(super) saves: BTreeMap<String, SaveId>,
+	/// Those whose last save held something else, so that this one is new.
+	pub(super) new: BTreeSet<String>,
 	/// Those that could not be kept, with why.
 	pub(super) not_kept: Vec<(String, String)>,
 	/// Those that a program saved meanwhile.
@@ -399,7 +401,7 @@ impl Library {
 		let resting = resting.collect();
 		self.remember_state(space, folder, state, pacing)?;
 		Ok(KeptInStep {
-			saved: kept.saves.into_keys().collect(),
+			saved: kept.new.into_iter().collect(),
 			resting,
 			waiting: kept.not_kept,
 			unfinished: !kept.left.is_empty(),
@@ -504,8 +506,11 @@ impl Library {
 					};
 					let how = (secret_key.as_ref(), room / PART_OF_ROOM, edit.turn(within));
 					match edit.keep(keeping, &to_keep, how) {
-						Ok(Kept::New(id) | Kept::Same(id)) => {
+						Ok(kept @ (Kept::New(id) | Kept::Same(id))) => {
 							done.saves.insert(edit.path.clone(), id);
+							if matches!(kept, Kept::New(_)) {
+								done.new.insert(edit.path.clone());
+							}
 							if !within.turn.is_over() {
 								// What fails leaves the old ones as they are.
 								let when = PackWhen::OnceDue { most: within.packs };

@@ -637,7 +637,7 @@ impl Library {
 		let waiting: BTreeSet<&String> = saves.waiting.iter().map(|(path, _)| path).collect();
 		edits.retain(|edit| waiting.contains(&edit.path));
 		let kept = self.keep_in_pass(at, edits, looked, pacing);
-		saves.saved = kept.saves.into_keys().collect();
+		saves.saved = kept.new.into_iter().collect();
 		saves.unfinished |= !kept.left.is_empty();
 	}
 

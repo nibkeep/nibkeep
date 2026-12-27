@@ -17,9 +17,9 @@ use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{ERROR_NOT_A_CLOUD_FILE, HANDLE};
+use windows_sys::Win32::Foundation::{ERROR_NOT_A_CLOUD_FILE, ERROR_NOT_FOUND, HANDLE};
 use windows_sys::Win32::Storage::CloudFilters::{
 	CF_CONVERT_FLAG_ALWAYS_FULL, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAGS,
 	CF_CREATE_FLAG_NONE, CF_CREATE_FLAGS, CF_FILE_RANGE, CF_FS_METADATA, CF_IN_SYNC_STATE_IN_SYNC,
@@ -274,7 +274,8 @@ pub fn takes_placeholders(folder: &Path) -> bool {
 /// Registers a folder as a sync root of the program `provider`, so that placeholders can be made
 /// in it. An app that people see in File Explorer registers its folders through Windows' shell
 /// instead, which gives them a name and an icon there; this is for what shows nothing, such as
-/// tests.
+/// tests. Windows refuses some of the first that a computer registers, if several come at once,
+/// so one that it refuses so is tried again for a second.
 ///
 /// # Errors
 ///
@@ -290,16 +291,27 @@ pub fn register_sync_root(folder: &Path, provider: &str) -> io::Result<()> {
 	registration.ProviderVersion = version.as_ptr();
 	policies.StructSize = size_of_u32::<CF_SYNC_POLICIES>();
 	policies.Population.Primary = CF_POPULATION_POLICY_ALWAYS_FULL;
-	// SAFETY: a zero-terminated path, and structures whose sizes they say and whose texts, zero-
-	// terminated, outlive the call.
-	answered(unsafe {
-		(calls()?.register)(
-			wide(folder).as_ptr(),
-			&raw const registration,
-			&raw const policies,
-			CF_REGISTER_FLAG_NONE,
-		)
-	})
+	let (calls, folder) = (calls()?, wide(folder));
+	let mut tries = 0;
+	loop {
+		// SAFETY: a zero-terminated path, and structures whose sizes they say and whose texts,
+		// zero-terminated, outlive the call.
+		let registered = answered(unsafe {
+			(calls.register)(
+				folder.as_ptr(),
+				&raw const registration,
+				&raw const policies,
+				CF_REGISTER_FLAG_NONE,
+			)
+		});
+		let is_refused = (registered.as_ref())
+			.is_err_and(|error| error.raw_os_error() == Some(ERROR_NOT_FOUND.cast_signed()));
+		if !is_refused || tries == 20 {
+			return registered;
+		}
+		tries += 1;
+		std::thread::sleep(Duration::from_millis(50));
+	}
 }
 
 /// Ends what [`register_sync_root`] did. Placeholders whose content is not on the disk go.
@@ -656,7 +668,6 @@ fn wide(path: &Path) -> Vec<u16> {
 mod tests {
 	use std::fs;
 	use std::path::PathBuf;
-	use std::time::Duration;
 
 	use super::*;
 

@@ -580,40 +580,88 @@ fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// The number that a file system knows a file, a link or a folder by, which stays with it
-/// through renames, with when it was made, as some file systems give the number of one that is
+/// through renames, with a time of it, as some file systems give the number of one that is
 /// gone to a new one. It tells a file that moved from another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Number {
 	number: u128,
-	made: i64,
+	time: TimeOf,
 }
 
+/// The time that tells whose a file's number is, in nanoseconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TimeOf {
+	/// When it was made, which stays.
+	Made(i64),
+	/// When it was last changed, where the file system does not say when it was made. A rename
+	/// leaves it, and an edit does not.
+	Changed(i64),
+}
+
+/// What follows a number and its time in the index if that is when the file was last changed.
+const BY_CHANGE: u8 = 1;
+
 impl Number {
-	/// The number of what is at `on_disk`, if its file system gives a lasting one, and says
-	/// when it was made. Which disk it is on is no part of it, as disks' own numbers change.
+	/// The number of what is at `on_disk`, if its file system gives a lasting one and says
+	/// when it was made, or, but for a folder, whose time changes with what is in it, when it
+	/// was changed. Which disk it is on is no part of it, as disks' own numbers change.
 	pub(crate) fn of(on_disk: &Path) -> Option<Self> {
 		let metadata = fs::symlink_metadata(on_disk).ok()?;
-		let made = made(on_disk, &metadata)?;
+		let changed = || {
+			let modified = metadata.modified().ok().and_then(nanos);
+			modified.filter(|_| !metadata.is_dir()).map(TimeOf::Changed)
+		};
+		let time = (made(on_disk, &metadata).map(TimeOf::Made)).or_else(changed)?;
 		#[cfg(unix)]
 		let number = u128::from(std::os::unix::fs::MetadataExt::ino(&metadata));
 		#[cfg(windows)]
 		let number = nibkeep_drives::file_number(on_disk).ok()?;
-		Some(Self { number, made })
+		Some(Self { number, time })
+	}
+
+	/// The number of the same file as it was after an edit, `changed` then, if that is what it
+	/// goes by.
+	pub(crate) const fn changed(self, changed: i64) -> Option<Self> {
+		match self.time {
+			TimeOf::Made(_) => None,
+			TimeOf::Changed(_) => Some(Self {
+				time: TimeOf::Changed(changed),
+				..self
+			}),
+		}
+	}
+
+	/// Whether it tells for certain which file it is of, as it says when that was made.
+	pub(crate) const fn is_certain(self) -> bool {
+		matches!(self.time, TimeOf::Made(_))
 	}
 
 	/// The number as the index keeps it.
 	pub(crate) fn to_bytes(self) -> Vec<u8> {
 		let mut bytes = self.number.to_be_bytes().to_vec();
-		bytes.extend(self.made.to_be_bytes());
+		match self.time {
+			TimeOf::Made(made) => bytes.extend(made.to_be_bytes()),
+			TimeOf::Changed(changed) => {
+				bytes.extend(changed.to_be_bytes());
+				bytes.push(BY_CHANGE);
+			}
+		}
 		bytes
 	}
 
 	/// The number that the index keeps, if it is one.
 	pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-		let (number, made) = bytes.split_first_chunk::<16>()?;
+		let (number, rest) = bytes.split_first_chunk::<16>()?;
+		let (time, kind) = rest.split_first_chunk::<8>()?;
+		let time = i64::from_be_bytes(*time);
+		let time = match kind {
+			[] => TimeOf::Made(time),
+			[BY_CHANGE] => TimeOf::Changed(time),
+			_ => return None,
+		};
 		Some(Self {
 			number: u128::from_be_bytes(*number),
-			made: i64::from_be_bytes(made.try_into().ok()?),
+			time,
 		})
 	}
 }
@@ -672,6 +720,46 @@ fn error_path(error: &ignore::Error) -> Option<&Path> {
 		}
 		ignore::Error::Partial(errors) => errors.iter().find_map(error_path),
 		_ => None,
+	}
+}
+
+#[cfg(test)]
+mod number_tests {
+	use super::*;
+
+	#[test]
+	fn a_number_is_kept_with_its_time_and_goes_by_a_change_only_where_nothing_else_tells() {
+		let made = Number {
+			number: 7,
+			time: TimeOf::Made(-12),
+		};
+		let changed = Number {
+			time: TimeOf::Changed(-12),
+			..made
+		};
+		for number in [made, changed] {
+			assert_eq!(Number::from_bytes(&number.to_bytes()), Some(number));
+		}
+		assert_ne!(made, changed);
+		assert_eq!(made.to_bytes().len(), 24, "as indexes hold it already");
+		assert_eq!(Number::from_bytes(&made.to_bytes()[..20]), None);
+		assert_eq!(made.changed(5), None);
+		let after = changed.changed(5).expect("goes by the change");
+		assert_eq!(after.time, TimeOf::Changed(5));
+		assert!(made.is_certain() && !after.is_certain());
+	}
+
+	#[test]
+	fn a_file_keeps_its_number_through_a_rename() {
+		let name = format!("nibkeep-node-walk-number-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let (from, to) = (folder.join("a.txt"), folder.join("b.txt"));
+		fs::write(&from, "a").expect("writes");
+		let number = Number::of(&from).expect("has a number");
+		fs::rename(&from, &to).expect("renames");
+		assert_eq!(Number::of(&to), Some(number));
+		fs::write(&from, "another").expect("writes");
+		assert_ne!(Number::of(&from), Some(number));
 	}
 }
 
