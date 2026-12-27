@@ -1,6 +1,6 @@
 //! The contents of kept saves: how each is stored, and read back.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write as _};
@@ -12,7 +12,7 @@ use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, decompress, seal_com
 use nibkeep_versions::{
 	Added, Base, Compared, MAX_RECIPE_LEN, Pack, Packing, Recipe, RecipeReader, compare,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, Row, Statement, StatementStatus, params};
 
 use super::{PackWhen, as_kept};
 use crate::StoreError;
@@ -22,6 +22,10 @@ use crate::blobs::sync_directory;
 /// when those from before are `old`. `made_of` says what each is read from: a recipe from the
 /// contents that it names, and one in a pack from that. `tried` says how much the old contents
 /// of a file took when a pack of them saved too little.
+///
+/// `loose` has the contents of which something let go within a change, or that are new in it: only
+/// those are looked at for what nothing names, not all that are kept. `taken` counts what all
+/// contents and saves take, for the same reason.
 pub(super) const TABLES: &str = "
 	CREATE TABLE IF NOT EXISTS contents (
 		id INTEGER PRIMARY KEY,
@@ -47,6 +51,23 @@ pub(super) const TABLES: &str = "
 		takes INTEGER NOT NULL,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
+	CREATE INDEX IF NOT EXISTS contents_in_files ON contents (file) WHERE file IS NOT NULL;
+	CREATE TABLE IF NOT EXISTS loose (content INTEGER PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS taken (one INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
+	INSERT OR IGNORE INTO taken (one, bytes) VALUES (1, 0);
+	CREATE TRIGGER IF NOT EXISTS content_came AFTER INSERT ON contents BEGIN
+		INSERT OR IGNORE INTO loose (content) VALUES (NEW.id);
+		UPDATE taken SET bytes = bytes + NEW.takes;
+	END;
+	CREATE TRIGGER IF NOT EXISTS content_changed AFTER UPDATE OF takes ON contents BEGIN
+		UPDATE taken SET bytes = bytes + NEW.takes - OLD.takes;
+	END;
+	CREATE TRIGGER IF NOT EXISTS content_went AFTER DELETE ON contents BEGIN
+		UPDATE taken SET bytes = bytes - OLD.takes;
+	END;
+	CREATE TRIGGER IF NOT EXISTS source_let_go AFTER DELETE ON made_of BEGIN
+		INSERT OR IGNORE INTO loose (content) VALUES (OLD.source);
+	END;
 ";
 
 /// A content whole, in its row.
@@ -56,7 +77,7 @@ const FORM_FILE: i64 = 1;
 /// A recipe over other contents.
 const FORM_RECIPE: i64 = 2;
 /// One of those in a pack.
-const FORM_PACKED: i64 = 3;
+pub(super) const FORM_PACKED: i64 = 3;
 
 /// The longest content that is a row of the database, rather than a file of its own.
 const LARGEST_ROW: u64 = 1 << 20;
@@ -89,8 +110,8 @@ pub(super) struct Contents<'a> {
 	written: Vec<String>,
 	/// The files that nothing names once this change is saved.
 	gone: Vec<String>,
-	/// Whether something may be left that nothing names.
-	loosened: bool,
+	/// How many steps the statements took ([`Saves::steps`](super::Saves::steps)).
+	steps: &'a Cell<u64>,
 }
 
 /// A content as it is stored.
@@ -269,30 +290,15 @@ fn scaled(whole: u64, part: u64, all: u64) -> u64 {
 	u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-/// The files that contents name.
-pub(super) fn names_of(connection: &Connection) -> Result<BTreeSet<String>, StoreError> {
-	let mut statement = connection
-		.prepare("SELECT file FROM contents WHERE file IS NOT NULL")
-		.map_err(StoreError::Database)?;
-	let names = statement.query_map([], |row| row.get(0));
-	names
-		.and_then(Iterator::collect)
-		.map_err(StoreError::Database)
-}
-
 impl<'a> Contents<'a> {
-	pub(super) fn new(connection: &'a Connection, files: &'a Path) -> Self {
+	pub(super) fn new(connection: &'a Connection, files: &'a Path, steps: &'a Cell<u64>) -> Self {
 		Self {
 			connection,
 			files,
 			written: Vec::new(),
 			gone: Vec::new(),
-			loosened: false,
+			steps,
 		}
-	}
-
-	pub(super) const fn connection(&self) -> &'a Connection {
-		self.connection
 	}
 
 	/// The files that a change made, and those that go with it.
@@ -300,42 +306,89 @@ impl<'a> Contents<'a> {
 		(self.written, self.gone)
 	}
 
-	/// Notes that saves went, or something else that held a content.
-	pub(super) const fn loosen(&mut self) {
-		self.loosened = true;
+	/// Counts the steps that a statement took, and has it count anew.
+	fn count_steps(&self, statement: &Statement<'_>) {
+		let steps = statement.reset_status(StatementStatus::VmStep);
+		self.steps
+			.set(self.steps.get() + u64::try_from(steps).unwrap_or(0));
 	}
 
-	fn execute(&self, sql: &str, values: impl rusqlite::Params) -> Result<usize, StoreError> {
-		(self.connection.prepare_cached(sql))
-			.and_then(|mut statement| statement.execute(values))
-			.map_err(StoreError::Database)
+	pub(super) fn execute(
+		&self,
+		sql: &str,
+		values: impl rusqlite::Params,
+	) -> Result<usize, StoreError> {
+		let run = || {
+			let mut statement = self.connection.prepare_cached(sql)?;
+			let changed = statement.execute(values)?;
+			self.count_steps(&statement);
+			Ok(changed)
+		};
+		run().map_err(StoreError::Database)
 	}
 
-	fn number(&self, sql: &str, values: impl rusqlite::Params) -> Result<u64, StoreError> {
-		(self.connection.prepare_cached(sql))
-			.and_then(|mut statement| statement.query_row(values, |row| row.get::<_, i64>(0)))
-			.map(i64::unsigned_abs)
-			.map_err(StoreError::Database)
+	/// What a statement returns, each row as `read` reads it.
+	pub(super) fn rows<T>(
+		&self,
+		sql: &str,
+		values: impl rusqlite::Params,
+		read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+	) -> Result<Vec<T>, StoreError> {
+		let run = || {
+			let mut statement = self.connection.prepare_cached(sql)?;
+			let rows = statement
+				.query_map(values, read)?
+				.collect::<Result<_, _>>()?;
+			self.count_steps(&statement);
+			Ok(rows)
+		};
+		run().map_err(StoreError::Database)
 	}
 
-	fn ids(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<i64>, StoreError> {
-		(self.connection.prepare_cached(sql))
-			.and_then(|mut statement| statement.query_map(values, |row| row.get(0))?.collect())
-			.map_err(StoreError::Database)
+	pub(super) fn ids(
+		&self,
+		sql: &str,
+		values: impl rusqlite::Params,
+	) -> Result<Vec<i64>, StoreError> {
+		self.rows(sql, values, |row| row.get(0))
+	}
+
+	/// The number that a query returns, 0 if it returns none.
+	pub(super) fn number(
+		&self,
+		sql: &str,
+		values: impl rusqlite::Params,
+	) -> Result<u64, StoreError> {
+		let numbers = self.ids(sql, values)?;
+		Ok(numbers.first().map_or(0, |number| number.unsigned_abs()))
+	}
+
+	/// About how many bytes of the disk the saves take.
+	pub(super) fn taken(&self) -> Result<u64, StoreError> {
+		self.number("SELECT bytes FROM taken", [])
+	}
+
+	/// The files that contents name.
+	pub(super) fn file_names(&self) -> Result<BTreeSet<String>, StoreError> {
+		let names = self.rows(
+			"SELECT file FROM contents WHERE file IS NOT NULL",
+			[],
+			|row| row.get(0),
+		)?;
+		Ok(names.into_iter().collect())
 	}
 
 	/// The row of a content.
 	pub(super) fn id_of(&self, hash: &Hash) -> Result<Option<i64>, StoreError> {
-		(self.connection)
-			.prepare_cached("SELECT id FROM contents WHERE hash = ?1 AND old = 0")
-			.and_then(|mut statement| {
-				(statement.query_row([hash.to_multihash()], |row| row.get(0))).optional()
-			})
-			.map_err(StoreError::Database)
+		let ids = self.ids(
+			"SELECT id FROM contents WHERE hash = ?1 AND old = 0",
+			[hash.to_multihash()],
+		)?;
+		Ok(ids.first().copied())
 	}
 
 	fn stored(&self, id: i64) -> Result<Stored, StoreError> {
-		let read = |row: &rusqlite::Row<'_>| {
+		let read = |row: &Row<'_>| {
 			Ok((
 				row.get::<_, Vec<u8>>(0)?,
 				Stored {
@@ -350,13 +403,12 @@ impl<'a> Contents<'a> {
 				},
 			))
 		};
-		let (hash, stored) = self
-			.connection
-			.prepare_cached(
-				"SELECT hash, length, takes, form, bytes, key, file FROM contents WHERE id = ?1",
-			)
-			.and_then(|mut statement| statement.query_row([id], read).optional())
-			.map_err(StoreError::Database)?
+		let found = self.rows(
+			"SELECT hash, length, takes, form, bytes, key, file FROM contents WHERE id = ?1",
+			[id],
+			read,
+		)?;
+		let (hash, stored) = (found.into_iter().next())
 			.ok_or_else(|| damaged("a content of the kept saves is missing"))?;
 		let hash =
 			Hash::from_multihash(&hash).map_err(|_| damaged("a kept content has no hash"))?;
@@ -600,8 +652,6 @@ impl<'a> Contents<'a> {
 		if new <= MOST_INLINE {
 			return Ok(found.recipe(content)?);
 		}
-		// If nothing comes to use it.
-		self.loosened = true;
 		let text = found.new_text(content);
 		let text = self.whole((text, new), BlobBlocks::Contents, rng)?;
 		let hash = text.hash;
@@ -712,7 +762,12 @@ impl<'a> Contents<'a> {
 				new.file,
 			],
 		)?;
-		Ok(self.connection.last_insert_rowid())
+		Ok(self.last_row())
+	}
+
+	/// The row that was put into a table last.
+	pub(super) fn last_row(&self) -> i64 {
+		self.connection.last_insert_rowid()
 	}
 
 	fn make_of(&self, content: i64, source: i64) -> Result<(), StoreError> {
@@ -733,20 +788,19 @@ impl<'a> Contents<'a> {
 		Ok(())
 	}
 
-	/// Deletes the contents that no save holds, and that nothing is read from, and returns the
-	/// packs that some of them were in.
+	/// Deletes the contents that no save holds any more, and that nothing is read from, and
+	/// returns the packs that some of them were in.
 	pub(super) fn tidy(&mut self) -> Result<BTreeSet<i64>, StoreError> {
 		let mut packs = BTreeSet::new();
-		if !std::mem::take(&mut self.loosened) {
-			return Ok(packs);
-		}
 		loop {
 			let loose = self.ids(
-				"SELECT id FROM contents
+				"SELECT id FROM loose CROSS JOIN contents ON contents.id = loose.content
 					WHERE NOT EXISTS (SELECT 1 FROM saves WHERE content = contents.id)
 						AND NOT EXISTS (SELECT 1 FROM made_of WHERE source = contents.id)",
 				[],
 			)?;
+			// What goes may leave others loose.
+			self.execute("DELETE FROM loose", [])?;
 			if loose.is_empty() {
 				break;
 			}
@@ -779,7 +833,6 @@ impl<'a> Contents<'a> {
 			let held = Pack::read(&mut whole)?.map_or(0, |pack| pack.contents().count());
 			if !used.is_empty() && used.len() * 2 <= held {
 				self.pack(&used, rng)?;
-				self.loosened = true;
 				self.tidy()?;
 			}
 		}
@@ -814,7 +867,7 @@ impl<'a> Contents<'a> {
 			.map(|stored| (stored.hash, (stored.id, stored.length)))
 			.collect();
 		let new = {
-			let reading = Contents::new(self.connection, self.files);
+			let reading = Contents::new(self.connection, self.files, self.steps);
 			let slot = Slot {
 				contents: &reading,
 				open: RefCell::new(None),
@@ -845,7 +898,6 @@ impl<'a> Contents<'a> {
 			)?;
 			self.make_of(stored.id, pack)?;
 		}
-		self.loosened = true;
 		Ok(())
 	}
 
@@ -903,22 +955,19 @@ impl<'a> Contents<'a> {
 			newest_takes += self.stored(*id)?.takes;
 		}
 		stays.insert(last);
-		let old: Vec<i64> = (self.ids(
-			"SELECT content FROM saves JOIN contents ON contents.id = content
-				WHERE folder = ?1 AND path = ?2 AND kind = ?3 AND form <> ?4
+		let mut old: Vec<(i64, u64)> = self.rows(
+			"SELECT content, takes FROM saves CROSS JOIN contents ON contents.id = content
+				WHERE folder = ?1 AND path = ?2 AND to_pack = 1
 				GROUP BY content ORDER BY MIN(saves.id)",
-			params![folder, path, super::KIND_FILE, FORM_PACKED],
-		)?)
-		.into_iter()
-		.filter(|id| !stays.contains(id))
-		.collect();
+			params![folder, path],
+			|row| Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs())),
+		)?;
+		old.retain(|(id, _)| !stays.contains(id));
 		if old.len() < 2 {
 			return Ok(false);
 		}
-		let mut old_takes = 0;
-		for id in &old {
-			old_takes += self.stored(*id)?.takes;
-		}
+		let old_takes: u64 = old.iter().map(|(_, takes)| takes).sum();
+		let old: Vec<i64> = old.into_iter().map(|(id, _)| id).collect();
 		let tried = self.number(
 			"SELECT COALESCE(MAX(takes), 0) FROM tried WHERE folder = ?1 AND path = ?2",
 			params![folder, path],
@@ -939,12 +988,11 @@ impl<'a> Contents<'a> {
 		if !is_due {
 			return Ok(false);
 		}
-		let total = "SELECT COALESCE(SUM(takes), 0) FROM contents";
-		let before = self.number(total, [])?;
+		let before = self.taken()?;
 		let saves_half = self.apart(|contents| {
 			contents.pack(&old, rng)?;
 			contents.tidy()?;
-			let after = contents.number(total, [])?;
+			let after = contents.taken()?;
 			Ok((before.saturating_sub(after) >= old_takes / 2).then_some(()))
 		})?;
 		if saves_half.is_some() {
@@ -1023,8 +1071,8 @@ impl<'a> Contents<'a> {
 			};
 			let now = (self.id_of(&hash)?).ok_or_else(|| damaged("a kept save is missing"))?;
 			self.execute(
-				"UPDATE saves SET content = ?2 WHERE content = ?1",
-				[id, now],
+				"UPDATE saves SET content = ?2, to_pack = kind = ?3 WHERE content = ?1",
+				[id, now, super::KIND_FILE],
 			)?;
 			if was.form == FORM_PACKED {
 				packed.push(now);
@@ -1035,7 +1083,6 @@ impl<'a> Contents<'a> {
 		if packed.len() > 1 {
 			self.pack(&packed, rng)?;
 		}
-		self.loosened = true;
 		Ok(())
 	}
 

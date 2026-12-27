@@ -193,10 +193,14 @@ A replica keeps what programs save in its places ([technical design](../Technica
 
 | Table | Content |
 | --- | --- |
-| `saves` | Each save, by a number that no other save gets: its space, the place's folder, its path in the place and, once the space has the file, its entity; when it was found; its `kind`, 0 for a file, 1 for a link and 2 for a secret file; a row of `contents`, or a link's target; the executable bit; the size and modification time of the copy, with when it was read; in `builds_on`, the hashes of the contents of the versions it was edited from, one after another; and `past`, 1 once a version was recorded after it, with the hash of the content of that version of its file, if there is one, in `became` |
+| `saves` | Each save, by a number that no other save gets: its space, the place's folder, its path in the place and, once the space has the file, its entity; when it was found; its `kind`, 0 for a file, 1 for a link and 2 for a secret file; a row of `contents`, or a link's target; the executable bit; the size and modification time of the copy, with when it was read; in `builds_on`, the hashes of the contents of the versions it was edited from, one after another; `past`, 1 once a version was recorded after it, with the hash of the content of that version of its file, if there is one, in `became`; and `to_pack`, 1 for a file whose content is in no pack |
 | `contents` | Each content once, by its hash: its length, how many bytes it takes, its `form`, and what the form needs. `old` is 1 only within a purge |
 | `made_of` | For each content that is not whole, the rows that it is read from |
 | `tried` | For each file, how much its old contents took when a pack of them saved too little; the next is tried at twice that |
+| `loose` | Within a change, the contents that are new, or that something let go of, among which it looks for those to delete. Empty between changes |
+| `taken` | In its one row, how many bytes all contents and saves take together, a save counting 200 besides its content |
+
+The database keeps `to_pack`, `loose` and `taken` by triggers, so that no change reads what was saved long ago.
 
 | `form` | How the content is stored |
 | --- | --- |

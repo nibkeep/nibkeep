@@ -606,12 +606,12 @@ impl Library {
 		});
 		if !(go.is_empty() && became.iter().all(|one| !one.secret)) {
 			let _ = self.with_saves(|saves| {
-				let made_secret = |save: &&Save| {
-					matches!(save.saved, Saved::File { .. })
-						&& (became.iter()).any(|one| one.secret && one.is_of(save))
-				};
-				let all = saves.of_folder(folder)?;
-				go.extend(all.iter().filter(made_secret).map(|save| save.id));
+				let of_secrets = saves_of_secrets(saves, folder, became)?;
+				go.extend(
+					(of_secrets.iter())
+						.filter(|save| matches!(save.saved, Saved::File { .. }))
+						.map(|save| save.id),
+				);
 				if go.is_empty() {
 					return Ok(());
 				}
@@ -626,7 +626,7 @@ impl Library {
 		if became.iter().all(|one| !one.secret) {
 			return Vec::new();
 		}
-		let saves = self.with_saves(|saves| saves.of_folder(folder));
+		let saves = self.with_saves(|saves| saves_of_secrets(saves, folder, became));
 		(saves.unwrap_or_default().into_iter())
 			.filter(|save| !save.is_past && matches!(save.saved, Saved::Secret { .. }))
 			.filter(|save| {
@@ -738,6 +738,23 @@ impl Library {
 		}
 		self.forget_drafts(space)
 	}
+}
+
+/// The saves of the secret files among those that were recorded.
+fn saves_of_secrets(
+	saves: &Saves,
+	folder: EntityId,
+	became: &[Became],
+) -> Result<Vec<Save>, StoreError> {
+	let mut found = BTreeMap::new();
+	for one in became.iter().filter(|one| one.secret) {
+		for entity in BTreeSet::from([one.entity, one.was]) {
+			let of_file = saves.of_file(folder, &one.path, entity)?;
+			let of_file = of_file.into_iter().filter(|save| one.is_of(save));
+			found.extend(of_file.map(|save| (save.id, save)));
+		}
+	}
+	Ok(found.into_values().collect())
 }
 
 impl Became {

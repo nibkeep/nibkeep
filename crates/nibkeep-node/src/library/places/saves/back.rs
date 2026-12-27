@@ -216,13 +216,13 @@ impl Library {
 		)?])
 	}
 
-	/// The saves of a save's place, the newest first: none of one that another device told of,
-	/// of which this one knows no others.
+	/// The saves of a save's file, the newest first: none of one that another device told of, of
+	/// which this one knows no others.
 	fn own_saves_like(&self, save: &Save) -> Result<Vec<Save>, NodeError> {
 		if save.device.is_some() {
 			return Ok(Vec::new());
 		}
-		Ok(self.with_saves(|saves| saves.of_folder(save.folder))?)
+		Ok(self.with_saves(|saves| saves.of_file(save.folder, &save.path, save.entity))?)
 	}
 
 	/// The copy of a save's file as it is now.

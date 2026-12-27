@@ -2254,14 +2254,12 @@ impl Library {
 		if !(log.ordinary_blob_keys(&content, &open.keys)?).is_empty() {
 			return Ok(false);
 		}
-		for entity in state.merged(state.canonical(entity)?)? {
-			for id in state.storage().of_field(entity, &CONTENT)? {
-				if state
-					.statement(id)?
-					.is_some_and(|statement| statement.value.as_content() == Some(content))
-				{
-					return Ok(false);
-				}
+		// Not by the file's versions, of which there may be thousands.
+		let file = state.canonical(entity)?;
+		for holding in state.storage().holding(&content)? {
+			let statement = &holding.statement;
+			if statement.field == CONTENT && state.canonical(statement.entity)? == file {
+				return Ok(false);
 			}
 		}
 		Ok(true)

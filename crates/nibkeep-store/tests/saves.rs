@@ -420,6 +420,55 @@ fn many_old_saves_go_together_into_a_pack() {
 	assert_eq!(device.read(&device.list()[0]), text.concat().as_bytes());
 }
 
+/// What programs save is kept for good, so what each save, commit and look at a place reads must
+/// not grow with the saves before it.
+#[test]
+fn what_is_done_with_every_save_reads_none_of_those_before() {
+	const FILES: usize = 3;
+	let mut device = Device::new("many-before");
+	let mut texts: Vec<Vec<String>> = (0..FILES).map(|_| lines(&mut device.rng, 30)).collect();
+	let folder = device.folder;
+	let mut read = Vec::new();
+	for round in 0..200_usize {
+		let mut took = [0; 5];
+		let mut steps = device.saves.steps();
+		let mut since = |saves: &Saves| {
+			let before = std::mem::replace(&mut steps, saves.steps());
+			steps - before
+		};
+		for (number, text) in texts.iter_mut().enumerate() {
+			text[round % 30] = format!("line {round} of {number}\n");
+			device.keep(&format!("src/{number}.rs"), text.concat().as_bytes());
+		}
+		took[0] = since(&device.saves);
+		device.saves.last_open(folder).expect("lists");
+		took[1] = since(&device.saves);
+		device.saves.taken().expect("counts");
+		took[2] = since(&device.saves);
+		(device.saves)
+			.change(|keeping| {
+				for number in 0..FILES {
+					keeping.became(folder, &format!("src/{number}.rs"), None, None)?;
+				}
+				Ok(())
+			})
+			.expect("notes");
+		took[3] = since(&device.saves);
+		(device.saves)
+			.change(|keeping| keeping.all_past(folder, &BTreeSet::new()))
+			.expect("notes");
+		took[4] = since(&device.saves);
+		// Which reads those that are in no pack yet, whose number has a limit.
+		for number in 0..FILES {
+			device.pack(&format!("src/{number}.rs"), DUE);
+		}
+		read.push(took);
+	}
+	let most = |of: &[[u64; 5]]| [0, 1, 2, 3, 4].map(|what| of.iter().map(|took| took[what]).max());
+	assert!(read[50].iter().all(|&steps| steps > 0));
+	assert_eq!(most(&read[150..]), most(&read[40..90]));
+}
+
 #[test]
 fn the_oldest_go_where_room_is_short_and_the_last_of_each_file_never_does() {
 	let mut device = Device::new("room");
@@ -637,6 +686,13 @@ fn at_random(rounds: std::ops::Range<u32>) {
 			assert_eq!(&device.read(&save), content, "round {round}, save {id}");
 		}
 		assert_eq!(device.saves.check().expect("checks"), []);
+		// What each took was counted as it came and went.
+		let space = device.space;
+		assert_ne!(device.saves.taken().expect("counts"), 0);
+		(device.saves)
+			.change(|keeping| keeping.forget_space(space))
+			.expect("forgets");
+		assert_eq!(device.saves.taken().expect("counts"), 0);
 	}
 }
 

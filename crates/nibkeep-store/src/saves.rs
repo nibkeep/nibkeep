@@ -13,6 +13,7 @@
 
 mod contents;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -26,10 +27,10 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{Key, KeyId};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+use rusqlite::{ErrorCode, Row, params};
 
 pub use self::contents::SavedContent;
-use self::contents::{Contents, names_of};
+use self::contents::{Contents, FORM_PACKED};
 use crate::blobs::ignore_missing;
 use crate::{EncryptedDatabase, StoreError};
 
@@ -68,13 +69,41 @@ const TABLES: &str = "
 		read_at INTEGER NOT NULL,
 		builds_on BLOB NOT NULL,
 		became BLOB,
-		past INTEGER NOT NULL
+		past INTEGER NOT NULL,
+		to_pack INTEGER NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS saves_at ON saves (folder, path, id);
 	CREATE INDEX IF NOT EXISTS saves_by_entity ON saves (entity, id);
 	CREATE INDEX IF NOT EXISTS saves_of ON saves (content);
 	CREATE INDEX IF NOT EXISTS saves_past ON saves (past, id);
+	CREATE INDEX IF NOT EXISTS saves_open_at ON saves (folder, path, id) WHERE past = 0;
+	CREATE INDEX IF NOT EXISTS saves_open_of ON saves (folder, entity) WHERE past = 0;
+	CREATE INDEX IF NOT EXISTS saves_to_pack ON saves (folder, path, id, content)
+		WHERE to_pack = 1;
 ";
+
+/// What keeps `saves` in step with the contents: which ones a save lets go of, what all take, and
+/// `to_pack`, 1 for a save of a file whose content is in no pack yet.
+fn triggers() -> String {
+	format!(
+		"CREATE TRIGGER IF NOT EXISTS save_came AFTER INSERT ON saves BEGIN
+			UPDATE taken SET bytes = bytes + {SAVE_TAKES};
+		END;
+		CREATE TRIGGER IF NOT EXISTS save_went AFTER DELETE ON saves BEGIN
+			INSERT OR IGNORE INTO loose (content)
+				SELECT OLD.content WHERE OLD.content IS NOT NULL;
+			UPDATE taken SET bytes = bytes - {SAVE_TAKES};
+		END;
+		CREATE TRIGGER IF NOT EXISTS save_let_go AFTER UPDATE OF content ON saves BEGIN
+			INSERT OR IGNORE INTO loose (content)
+				SELECT OLD.content WHERE OLD.content IS NOT NULL;
+		END;
+		CREATE TRIGGER IF NOT EXISTS content_packed AFTER UPDATE OF form ON contents BEGIN
+			UPDATE saves SET to_pack = 0
+				WHERE content = NEW.id AND NEW.form = {FORM_PACKED};
+		END;"
+	)
+}
 
 /// Which save it is, on this device: a number that no other save gets, however many went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -224,6 +253,8 @@ pub enum Kept {
 pub struct Saves {
 	database: EncryptedDatabase,
 	files: PathBuf,
+	/// How many steps the statements took ([`Saves::steps`]).
+	steps: Cell<u64>,
 }
 
 impl Saves {
@@ -250,15 +281,25 @@ impl Saves {
 		if version < VERSION {
 			connection
 				.execute_batch(&format!(
-					"BEGIN IMMEDIATE; {TABLES} {} PRAGMA user_version = {VERSION}; COMMIT;",
-					contents::TABLES
+					"BEGIN IMMEDIATE; {TABLES} {} {} PRAGMA user_version = {VERSION}; COMMIT;",
+					contents::TABLES,
+					triggers()
 				))
 				.map_err(StoreError::Database)?;
 		}
 		Ok(Self {
 			database,
 			files: replica.join(FILES),
+			steps: Cell::new(0),
 		})
+	}
+
+	/// How many steps of SQLite's virtual machine the statements took since this was opened,
+	/// but for changes to the tables. They follow what is read and nothing else, so a test can
+	/// tell by them, on any computer, whether something reads more as saves add up.
+	#[must_use]
+	pub const fn steps(&self) -> u64 {
+		self.steps.get()
 	}
 
 	/// Whether a replica has kept any save, whose folder is given.
@@ -318,7 +359,7 @@ impl Saves {
 	}
 
 	fn contents(&self) -> Contents<'_> {
-		Contents::new(self.database.connection(), &self.files)
+		Contents::new(self.database.connection(), &self.files, &self.steps)
 	}
 
 	/// Changes the saves by `change`, all of it or nothing.
@@ -333,7 +374,7 @@ impl Saves {
 		let transaction =
 			(self.database.connection_mut().transaction()).map_err(StoreError::Database)?;
 		let mut keeping = Keeping {
-			contents: Contents::new(&transaction, &self.files),
+			contents: Contents::new(&transaction, &self.files, &self.steps),
 			purged: false,
 		};
 		let changed = change(&mut keeping).and_then(|changed| {
@@ -370,7 +411,7 @@ impl Saves {
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 			entries => entries?,
 		};
-		let named = names_of(self.database.connection())?;
+		let named = self.contents().file_names()?;
 		for entry in entries {
 			let entry = entry?;
 			if !entry
@@ -390,11 +431,7 @@ impl Saves {
 	///
 	/// Returns an error if the database fails.
 	pub fn get(&self, id: SaveId) -> Result<Option<Save>, StoreError> {
-		one(
-			self.database.connection(),
-			"WHERE saves.id = ?1",
-			params![id.0],
-		)
+		one(&self.contents(), "WHERE saves.id = ?1", params![id.0])
 	}
 
 	/// All that is kept of a place, the newest first.
@@ -404,7 +441,7 @@ impl Saves {
 	/// Returns an error if the database fails.
 	pub fn of_folder(&self, folder: EntityId) -> Result<Vec<Save>, StoreError> {
 		many(
-			self.database.connection(),
+			&self.contents(),
 			"WHERE folder = ?1 ORDER BY saves.id DESC",
 			params![folder.as_bytes()],
 		)
@@ -417,9 +454,36 @@ impl Saves {
 	/// Returns an error if the database fails.
 	pub fn of_space(&self, space: SpaceId) -> Result<Vec<Save>, StoreError> {
 		many(
-			self.database.connection(),
+			&self.contents(),
 			"WHERE space = ?1 ORDER BY saves.id DESC",
 			params![space.as_bytes()],
+		)
+	}
+
+	/// The saves of one file of a place, the newest first: those at its path, and those of its
+	/// entity wherever it was in the place.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database fails.
+	pub fn of_file(
+		&self,
+		folder: EntityId,
+		path: &str,
+		entity: Option<EntityId>,
+	) -> Result<Vec<Save>, StoreError> {
+		// The sign has the entity looked up, and not all of the place's.
+		many(
+			&self.contents(),
+			"WHERE saves.id IN (
+				SELECT id FROM saves WHERE folder = ?1 AND path = ?2
+				UNION SELECT id FROM saves WHERE entity = ?3 AND +folder = ?1
+			) ORDER BY saves.id DESC",
+			params![
+				folder.as_bytes(),
+				path,
+				entity.map(|entity| *entity.as_bytes())
+			],
 		)
 	}
 
@@ -430,10 +494,13 @@ impl Saves {
 	/// Returns an error if the database fails.
 	pub fn last_open(&self, folder: EntityId) -> Result<BTreeMap<String, Save>, StoreError> {
 		let saves = many(
-			self.database.connection(),
+			&self.contents(),
 			"WHERE saves.id IN (
-				SELECT MAX(id) FROM saves WHERE folder = ?1 GROUP BY path
-			) AND past = 0",
+				SELECT MAX(id) FROM saves WHERE folder = ?1 AND past = 0 GROUP BY path
+			) AND NOT EXISTS (
+				SELECT 1 FROM saves AS later WHERE later.folder = saves.folder
+					AND later.path = saves.path AND later.id > saves.id
+			)",
 			params![folder.as_bytes()],
 		)?;
 		Ok((saves.into_iter())
@@ -467,10 +534,8 @@ impl Saves {
 	///
 	/// Returns an error if the database fails.
 	pub fn count(&self) -> Result<usize, StoreError> {
-		let count: i64 = (self.database.connection())
-			.query_row("SELECT COUNT(*) FROM saves", [], |row| row.get(0))
-			.map_err(StoreError::Database)?;
-		Ok(usize::try_from(count).unwrap_or(0))
+		let count = self.contents().number("SELECT COUNT(*) FROM saves", [])?;
+		Ok(usize::try_from(count).unwrap_or(usize::MAX))
 	}
 
 	/// About how many bytes of the disk the saves take.
@@ -479,7 +544,7 @@ impl Saves {
 	///
 	/// Returns an error if the database fails.
 	pub fn taken(&self) -> Result<u64, StoreError> {
-		taken(self.database.connection())
+		self.contents().taken()
 	}
 
 	/// Reads every content, and returns the saves whose content does not come back.
@@ -489,7 +554,7 @@ impl Saves {
 	/// Returns an error if the database fails.
 	pub fn check(&self) -> Result<Vec<Save>, StoreError> {
 		let damaged = self.contents().damaged()?;
-		let saves = many(self.database.connection(), "ORDER BY saves.id", params![])?;
+		let saves = many(&self.contents(), "ORDER BY saves.id", params![])?;
 		Ok((saves.into_iter())
 			.filter(|save| match &save.saved {
 				Saved::File { content, .. } | Saved::Secret { sealed: content } => {
@@ -605,7 +670,7 @@ impl Keeping<'_> {
 	///
 	/// Returns an error if the database fails.
 	pub fn note_looks(&mut self, id: SaveId, looks: Looks) -> Result<(), StoreError> {
-		self.execute(
+		self.contents.execute(
 			"UPDATE saves SET size = ?2, modified = ?3, read_at = ?4 WHERE id = ?1",
 			params![id.0, as_kept(looks.size), looks.modified, looks.read_at],
 		)?;
@@ -626,23 +691,29 @@ impl Keeping<'_> {
 		entity: Option<EntityId>,
 		content: Option<&Hash>,
 	) -> Result<(), StoreError> {
-		let folder = folder.as_bytes();
 		let entity = entity.map(|entity| *entity.as_bytes());
-		let content = content.map(Hash::to_multihash);
-		if content.is_some() {
-			self.contents.loosen();
-			self.execute(
-				"DELETE FROM saves WHERE folder = ?1 AND (path = ?2 OR entity = ?3) AND past = 0
-					AND kind = 0
-					AND content = (SELECT id FROM contents WHERE hash = ?4 AND old = 0)",
-				params![folder, path, entity, content],
-			)?;
-		}
-		self.execute(
-			"UPDATE saves SET past = 1, became = ?4, entity = COALESCE(entity, ?3)
-				WHERE folder = ?1 AND (path = ?2 OR entity = ?3) AND past = 0",
-			params![folder, path, entity, content],
+		let open = self.contents.ids(
+			"SELECT id FROM saves WHERE folder = ?1 AND path = ?2 AND past = 0
+				UNION SELECT id FROM saves WHERE folder = ?1 AND entity = ?3 AND past = 0",
+			params![folder.as_bytes(), path, entity],
 		)?;
+		let held = (content.map(|content| self.contents.id_of(content)))
+			.transpose()?
+			.flatten();
+		let content = content.map(Hash::to_multihash);
+		for id in open {
+			let gone = self.contents.execute(
+				"DELETE FROM saves WHERE id = ?1 AND kind = ?2 AND content = ?3",
+				params![id, KIND_FILE, held],
+			)?;
+			if gone == 0 {
+				self.contents.execute(
+					"UPDATE saves SET past = 1, became = ?2, entity = COALESCE(entity, ?3)
+						WHERE id = ?1",
+					params![id, content, entity],
+				)?;
+			}
+		}
 		Ok(())
 	}
 
@@ -657,16 +728,14 @@ impl Keeping<'_> {
 		folder: EntityId,
 		except: &BTreeSet<&str>,
 	) -> Result<(), StoreError> {
-		let open: Vec<(i64, String)> = (self.contents.connection())
-			.prepare_cached("SELECT id, path FROM saves WHERE folder = ?1 AND past = 0")
-			.and_then(|mut statement| {
-				let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?));
-				statement.query_map([folder.as_bytes()], read)?.collect()
-			})
-			.map_err(StoreError::Database)?;
+		let open: Vec<(i64, String)> = self.contents.rows(
+			"SELECT id, path FROM saves WHERE folder = ?1 AND past = 0",
+			[folder.as_bytes()],
+			|row| Ok((row.get(0)?, row.get(1)?)),
+		)?;
 		for (id, path) in open {
 			if !except.contains(path.as_str()) {
-				self.execute("UPDATE saves SET past = 1 WHERE id = ?1", [id])?;
+				(self.contents).execute("UPDATE saves SET past = 1 WHERE id = ?1", [id])?;
 			}
 		}
 		Ok(())
@@ -679,8 +748,7 @@ impl Keeping<'_> {
 	/// Returns an error if the database fails.
 	pub fn forget_space(&mut self, space: SpaceId) -> Result<(), StoreError> {
 		self.purged = true;
-		self.contents.loosen();
-		self.execute(
+		self.contents.execute(
 			"DELETE FROM saves WHERE space = ?1",
 			params![space.as_bytes()],
 		)?;
@@ -699,17 +767,13 @@ impl Keeping<'_> {
 		self.purged = true;
 		let mut held = BTreeSet::new();
 		for id in saves {
-			let content: Option<Option<i64>> = (self.contents.connection())
-				.query_row(
-					"DELETE FROM saves WHERE id = ?1 RETURNING content",
-					params![id.0],
-					|row| row.get(0),
-				)
-				.optional()
-				.map_err(StoreError::Database)?;
-			held.extend(content.flatten());
+			let content: Vec<Option<i64>> = self.contents.rows(
+				"DELETE FROM saves WHERE id = ?1 RETURNING content",
+				[id.0],
+				|row| row.get(0),
+			)?;
+			held.extend(content.into_iter().flatten());
 		}
-		self.contents.loosen();
 		self.contents.without(&held, rng)
 	}
 
@@ -742,7 +806,7 @@ impl Keeping<'_> {
 			WHERE later.folder = this.folder AND later.path = this.path AND later.id > this.id)";
 		for which in [PAST, OPEN] {
 			loop {
-				let taken = taken(self.contents.connection())?;
+				let taken = self.contents.taken()?;
 				if taken <= most {
 					return Ok(());
 				}
@@ -758,10 +822,9 @@ impl Keeping<'_> {
 						) WHERE before < ?1
 					)"
 				);
-				if self.execute(&sql, params![as_kept(taken - most)])? == 0 {
+				if (self.contents).execute(&sql, params![as_kept(taken - most)])? == 0 {
 					break;
 				}
-				self.contents.loosen();
 				let packs = self.contents.tidy()?;
 				self.contents.shrink(&packs, rng)?;
 			}
@@ -772,9 +835,8 @@ impl Keeping<'_> {
 	/// The last save at the path of `save`, or else of its file wherever that was, with its
 	/// content.
 	fn last_of(&self, save: &ToKeep<'_>) -> Result<Option<(Save, Option<Hash>)>, StoreError> {
-		let connection = self.contents.connection();
 		let mut last = one(
-			connection,
+			&self.contents,
 			"WHERE folder = ?1 AND path = ?2 ORDER BY saves.id DESC LIMIT 1",
 			params![save.folder.as_bytes(), save.path],
 		)?;
@@ -782,7 +844,7 @@ impl Keeping<'_> {
 			&& let Some(entity) = save.entity
 		{
 			last = one(
-				connection,
+				&self.contents,
 				"WHERE entity = ?1 ORDER BY saves.id DESC LIMIT 1",
 				params![entity.as_bytes()],
 			)?;
@@ -805,10 +867,11 @@ impl Keeping<'_> {
 			Some(content) => self.contents.id_of(&content)?,
 			None => None,
 		};
-		self.execute(
+		self.contents.execute(
 			"INSERT INTO saves (space, folder, path, entity, kept_at, kind, content, target,
-				executable, size, modified, read_at, builds_on, past)
-				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)",
+				executable, size, modified, read_at, builds_on, past, to_pack)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?6 = ?14
+					AND EXISTS (SELECT 1 FROM contents WHERE id = ?7 AND form <> ?15))",
 			params![
 				save.space.as_bytes(),
 				save.folder.as_bytes(),
@@ -825,15 +888,11 @@ impl Keeping<'_> {
 				(save.from.iter())
 					.flat_map(Hash::to_multihash)
 					.collect::<Vec<u8>>(),
+				KIND_FILE,
+				FORM_PACKED,
 			],
 		)?;
-		Ok(SaveId(self.contents.connection().last_insert_rowid()))
-	}
-
-	fn execute(&self, sql: &str, values: impl rusqlite::Params) -> Result<usize, StoreError> {
-		(self.contents.connection().prepare_cached(sql))
-			.and_then(|mut statement| statement.execute(values))
-			.map_err(StoreError::Database)
+		Ok(SaveId(self.contents.last_row()))
 	}
 }
 
@@ -846,42 +905,28 @@ fn as_kept(number: u64) -> i64 {
 	i64::try_from(number).unwrap_or(i64::MAX)
 }
 
-fn taken(connection: &Connection) -> Result<u64, StoreError> {
-	let (contents, saves): (i64, i64) = connection
-		.query_row(
-			"SELECT (SELECT COALESCE(SUM(takes), 0) FROM contents), (SELECT COUNT(*) FROM saves)",
-			[],
-			|row| Ok((row.get(0)?, row.get(1)?)),
-		)
-		.map_err(StoreError::Database)?;
-	Ok(contents.unsigned_abs() + saves.unsigned_abs() * SAVE_TAKES)
-}
-
 const SELECT: &str = "SELECT saves.id, space, folder, path, entity, kept_at, kind, target,
 	executable, size, modified, read_at, builds_on, became, past, contents.hash, contents.length
 	FROM saves LEFT JOIN contents ON contents.id = saves.content ";
 
 fn many(
-	connection: &Connection,
+	contents: &Contents<'_>,
 	which: &str,
 	values: impl rusqlite::Params,
 ) -> Result<Vec<Save>, StoreError> {
-	let mut statement =
-		(connection.prepare_cached(&format!("{SELECT}{which}"))).map_err(StoreError::Database)?;
-	let mut rows = statement.query(values).map_err(StoreError::Database)?;
-	let mut saves = Vec::new();
-	while let Some(row) = rows.next().map_err(StoreError::Database)? {
-		saves.push(save_of(row)?);
-	}
-	Ok(saves)
+	let read = |row: &Row<'_>| Ok(save_of(row));
+	(contents
+		.rows(&format!("{SELECT}{which}"), values, read)?
+		.into_iter())
+	.collect()
 }
 
 fn one(
-	connection: &Connection,
+	contents: &Contents<'_>,
 	which: &str,
 	values: impl rusqlite::Params,
 ) -> Result<Option<Save>, StoreError> {
-	Ok(many(connection, which, values)?.into_iter().next())
+	Ok(many(contents, which, values)?.into_iter().next())
 }
 
 fn save_of(row: &Row<'_>) -> Result<Save, StoreError> {
