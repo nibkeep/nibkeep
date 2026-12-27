@@ -68,13 +68,13 @@ pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
 pub use library::packs::{PackMade, PacksTended};
 pub use library::places::{
-	BlameLine, Change, CloneFolder, Commit, Committed, CommittedFolder, CopiesRemoved, CutShort,
-	DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere, FolderLogEntry, FolderPoint,
-	FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder, Keeping, KeptInStep,
-	MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode, PlaceStage,
-	PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName, RecordedRepository,
-	Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview, TakenAway, ToClone,
-	Updated, Written, is_safe_path, path_in_place,
+	BlameLine, BrowsedFolders, Change, CloneFolder, Commit, Committed, CommittedFolder,
+	CopiesRemoved, CutShort, DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere,
+	FolderLogEntry, FolderPoint, FolderSecrets, GitReader, GitRepository, InFolder, InOpenFolder,
+	Keeping, KeptInStep, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict,
+	PlaceMode, PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
+	RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview,
+	TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,

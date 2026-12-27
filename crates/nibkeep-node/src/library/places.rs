@@ -72,7 +72,7 @@ use crate::NodeError;
 use crate::rename::{rename_new, rename_new_soon};
 
 pub use self::apart::SettledClash;
-pub use self::browse::{InOpenFolder, OpenFolder};
+pub use self::browse::{BrowsedFolders, InOpenFolder, OpenFolder};
 pub use self::diff::{DIFF_CONTEXT, FileDiff};
 pub use self::history::{BlameLine, FolderLogEntry, FolderPoint};
 pub use self::in_step::{Keeping, KeptInStep, PlaceStanding};

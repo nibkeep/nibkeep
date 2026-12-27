@@ -125,6 +125,12 @@ where
 		}
 	}
 
+	/// The state that holds the space.
+	#[must_use]
+	pub const fn state(&self) -> &'a State<S> {
+		self.state
+	}
+
 	/// The top of the space.
 	#[must_use]
 	pub const fn top(&self) -> EntityId {

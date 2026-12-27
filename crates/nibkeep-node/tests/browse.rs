@@ -172,6 +172,24 @@ fn a_folder_opens_with_what_its_place_holds() {
 		matches!(refused, Err(NodeError::NotAFolder(_))),
 		"{refused:?}"
 	);
+
+	// Read once for several looks, the folders show the same, and a look that fails says so.
+	let looked = library.browse_folders(personal, |folders| {
+		Ok((
+			folders.open(photos)?,
+			folders.open(year)?,
+			folders.above(a)?,
+		))
+	});
+	let (opened, in_year, above_a) = looked.expect("reads");
+	assert_eq!(opened, open);
+	assert_eq!(
+		in_year,
+		library.open_folder(personal, year).expect("opens the year")
+	);
+	assert_eq!(above_a, above(a));
+	let refused = library.browse_folders(personal, |folders| folders.open(a));
+	assert!(matches!(refused, Err(NodeError::NotAFolder(_))));
 }
 
 #[test]
