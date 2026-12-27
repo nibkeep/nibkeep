@@ -541,14 +541,28 @@ where
 	}
 
 	/// The entities that may be in a folder and are no folders: those that a statement,
-	/// current or replaced, put there; at the top, also those that none put anywhere.
+	/// current or replaced, put there; at the top, all but those that every statement put in
+	/// a folder.
 	fn may_be_in(&self, folder: EntityId) -> Result<BTreeSet<EntityId>, C::Error> {
 		let storage = self.state.storage();
 		let mut entities = BTreeSet::new();
 		if folder == self.top() {
+			// Read at once, as most of a space's files are in its folders.
+			let mut in_folders: BTreeMap<EntityId, bool> = BTreeMap::new();
+			for recorded in storage.in_field(&PARENT_FOLDER)? {
+				let Value::Reference(to) = recorded.statement.value else {
+					continue;
+				};
+				let entity = self.canonical(recorded.statement.entity)?;
+				let in_folder = in_folders.entry(entity).or_insert(true);
+				*in_folder &= self.is_folder(to) && to != self.top();
+			}
 			for kind in &Kind::IN_FOLDERS {
 				for recorded in storage.typed(kind)? {
-					entities.insert(self.canonical(recorded.statement.entity)?);
+					let entity = self.canonical(recorded.statement.entity)?;
+					if !in_folders.get(&entity).is_some_and(|in_folder| *in_folder) {
+						entities.insert(entity);
+					}
 				}
 			}
 			return Ok(entities);

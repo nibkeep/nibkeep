@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use nibkeep_files::{Folders, Kind, Listing};
-use nibkeep_model::Value;
 use nibkeep_model::storage::Infallibly as _;
-use nibkeep_std::{ALSO_IN, IN_FOLDER, SYMBOLIC_LINK};
+use nibkeep_model::{Value, fields};
+use nibkeep_std::{ALSO_IN, BOOK, IN_FOLDER, SYMBOLIC_LINK};
 use nibkeep_testkit::assert_empty;
 
 use crate::common::{Device, World, sync};
@@ -63,6 +63,42 @@ fn a_folder_lists_what_is_in_it_and_how_much_is_in_its_folders() {
 		assert_eq!(shown.names["one"].files, [(one, Kind::File)]);
 		assert_eq!(shown.names["link"].files, [(link, Kind::Link)]);
 	}
+}
+
+#[test]
+fn the_top_lists_what_came_back_to_it_and_what_no_folder_holds() {
+	let mut world = World::new("the top, listed");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let a = world.folder(&mut laptop, "a", top);
+	let b = world.folder(&mut laptop, "b", top);
+	let _in_a = world.file(&mut laptop, "in a", a);
+	let moved = world.file(&mut laptop, "from a to b", a);
+	world.move_to(&mut laptop, moved, b);
+	let back = world.file(&mut laptop, "back", a);
+	world.move_to(&mut laptop, back, top);
+	// Put into what is no folder, which a faulty replica may say.
+	let book = world.make(&mut laptop, &BOOK, "no folder", top);
+	let nowhere = world.file(&mut laptop, "nowhere", book);
+	// Two files made one: the one that is left is in a folder until the other, at the top, is
+	// merged into it.
+	let twin = world.file(&mut laptop, "twin", a);
+	let other = world.file(&mut laptop, "other", top);
+	assert_eq!(world.home(&laptop, twin), a);
+	world.put(
+		&mut laptop,
+		other,
+		fields::MERGED_INTO,
+		Value::Reference(twin),
+	);
+	assert_eq!(world.home(&laptop, twin), top);
+	let mut files: Vec<_> = (listing(&world, &laptop, top).names.into_values())
+		.flat_map(|at| at.files)
+		.collect();
+	files.sort();
+	let mut expected = [back, nowhere, twin].map(|file| (file, Kind::File));
+	expected.sort();
+	assert_eq!(files, expected);
 }
 
 #[test]
