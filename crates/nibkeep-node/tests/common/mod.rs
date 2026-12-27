@@ -21,9 +21,9 @@ use nibkeep_node::{
 };
 use nibkeep_testkit::TestRng;
 
-/// Whether the file system numbers files for good, so that one that moved is known by its
-/// number: not on Android, whose F2FS does not say when a file was made, so that a number
-/// given again cannot be told ([technical design: places]).
+/// Whether the file system says when a file was made, so that a folder that moved, and a file
+/// that moved and was edited, is known by its number: not on Android, whose F2FS does not, so
+/// that a file's number counts only as long as nobody edits it ([technical design: places]).
 ///
 /// [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
 pub(crate) const FILES_HAVE_NUMBERS: bool = cfg!(not(target_os = "android"));

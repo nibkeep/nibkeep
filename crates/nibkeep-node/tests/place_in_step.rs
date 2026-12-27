@@ -478,9 +478,6 @@ fn a_commit_in_a_live_place_names_what_it_holds_and_records_nothing_again() {
 
 #[test]
 fn what_programs_write_for_a_while_is_not_recorded() {
-	if !common::FILES_HAVE_NUMBERS {
-		return;
-	}
 	let files: [(&str, &[u8]); 2] = [("notes.md", b"one\n"), ("kept.tmp", b"kept\n")];
 	let mut devices = live("in step, passing", 2, &[LAPTOP], &files);
 	let passing = [

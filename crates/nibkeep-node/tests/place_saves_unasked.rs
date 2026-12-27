@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use nibkeep_node::{Change, Commit, Keeping, KeptInStep, NodeError, Paces, PlaceChange, PlaceMode};
 use nibkeep_testkit::assert_empty;
 
-use crate::common::now;
+use crate::common::{FILES_HAVE_NUMBERS, now};
 use crate::place_saves::{Place, expected};
 use crate::place_saves_secret::{SECRETS, all_held, with_secret};
 
@@ -137,7 +137,8 @@ fn what_holds_nothing_new_is_not_kept() {
 	assert_eq!(kept.next_look(), None);
 	assert_eq!(kept.pass(13), KeptInStep::default());
 	assert_eq!(kept.place.saves(), []);
-	// A file renamed holds what it held; what is saved into it then is of the same file.
+	// A file renamed holds what it held; what is saved into it then is of the same file, where
+	// the file system tells.
 	let of_c = kept.place.root.join("c.md");
 	fs::rename(&of_c, kept.place.root.join("d.md")).expect("renames");
 	kept.pass(20);
@@ -149,8 +150,8 @@ fn what_holds_nothing_new_is_not_kept() {
 	let save = &(kept.place.library)
 		.saves_in_folder(personal, kept.place.folder)
 		.expect("lists")[0];
-	assert!(save.entity.is_some());
-	assert_eq!(save.from.len(), 1);
+	assert_eq!(save.entity.is_some(), FILES_HAVE_NUMBERS);
+	assert_eq!(save.from.len(), usize::from(FILES_HAVE_NUMBERS));
 }
 
 #[test]

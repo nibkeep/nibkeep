@@ -367,6 +367,14 @@ struct Against<'a> {
 	hashes: &'a Hashes<'a>,
 }
 
+/// The numbers that the copy of `entry` is known by, if its file system gives one: that of the
+/// copy as the index has it, and, where a number goes by when a file was changed, that of the
+/// copy as its last `save` found it.
+fn numbers_of(entry: &Entry, save: Option<&Save>) -> impl Iterator<Item = Number> {
+	let saved = || entry.number?.changed(save?.looks.modified?);
+	entry.number.into_iter().chain(saved())
+}
+
 /// A file or a link that the index holds and that is gone from its place on the disk.
 struct Gone {
 	/// Where the place holds it.
@@ -374,6 +382,27 @@ struct Gone {
 	/// Where it would be on the disk.
 	path: String,
 	entry: Entry,
+}
+
+impl Gone {
+	/// Whether it is known by `number`, as [`numbers_of`] says.
+	fn is_known_by(&self, number: Number, hashes: &Hashes<'_>) -> bool {
+		numbers_of(&self.entry, hashes.last_save(&self.path)).any(|known| known == number)
+	}
+
+	/// The content of the copy, which was found `at` another path by its number, if it is as the
+	/// index has it. Only a number that tells for certain spares reading it.
+	fn content_at(&self, at: &Found) -> Option<Hash> {
+		let is_certain = self.entry.number.is_some_and(Number::is_certain);
+		match self.entry.version {
+			Version::File { content, .. }
+				if is_certain && self.entry.untouched(at.size, at.modified) =>
+			{
+				Some(content)
+			}
+			_ => None,
+		}
+	}
 }
 
 impl Compared {
@@ -516,10 +545,10 @@ fn hold_back(
 				compared.behind.insert(path.clone());
 			}
 			saved.extend(there.map(|at| (path.clone(), at, Some((held, entry)))));
-		} else if there.is_none()
-			&& let Some(number) = entry.number
-		{
-			gone.entry(number).or_default().push((held, entry));
+		} else if there.is_none() {
+			for number in numbers_of(entry, kept.get(&path)) {
+				gone.entry(number).or_default().push((held, entry));
+			}
 		}
 		held_paths.insert(path);
 	}
@@ -1606,7 +1635,7 @@ fn pair_moves(
 		let number = numbered.then(|| Number::of(&at.on_disk)).flatten();
 		let position = number.and_then(|number| {
 			(gone.iter()).position(|gone| {
-				gone.entry.number == Some(number) && same_kind(&gone.entry.version, &at.kind)
+				gone.is_known_by(number, against.hashes) && same_kind(&gone.entry.version, &at.kind)
 			})
 		});
 		moved.push(position.map(|position| (gone.remove(position), true)));
@@ -1614,14 +1643,7 @@ fn pair_moves(
 	let sizes: BTreeSet<u64> = gone.iter().map(|gone| gone.entry.size).collect();
 	for ((path, at), mut from) in new.into_iter().zip(moved) {
 		let wanted = from.is_some() || read_new || sizes.contains(&at.size);
-		let known = from
-			.as_ref()
-			.and_then(|(gone, _)| match gone.entry.version {
-				Version::File { content, .. } if gone.entry.untouched(at.size, at.modified) => {
-					Some(content)
-				}
-				_ => None,
-			});
+		let known = (from.as_ref()).and_then(|(gone, _)| gone.content_at(&at));
 		let copy = if wanted || matches!(at.kind, FoundKind::Link(_)) {
 			let executable = at.executable.unwrap_or(false);
 			match copy_of(&path, &at, (known, executable), against, compared) {
