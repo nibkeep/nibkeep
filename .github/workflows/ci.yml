@@ -144,7 +144,7 @@ jobs:
         if: matrix.target == 'aarch64-linux-android'
         run: |
           rustup target add aarch64-apple-ios
-          cargo check --locked --target aarch64-apple-ios -p netdev@0.46.3 -p netwatch
+          cargo check --locked --target aarch64-apple-ios -p netdev -p netwatch
 
   fuzz-seeds:
     name: Fuzz seeds
