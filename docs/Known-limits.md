@@ -302,7 +302,6 @@ Relays, in phase 8, let devices that never meet on one network sync. Until then:
 ### Places by commits
 
 - **A revision has no name,** so lists show it by its type; `nib log` and `nib show` show its message.
-- **The edits that restores keep pile up,** as `NAME.orig`, `NAME.orig-2` and on, until the person deletes them. *Mitigation:* `nib status` lists them and offers to delete them.
 - **A device that lacks the content of a branch,** as one that keeps few blobs, writes nothing of a file whose branches it cannot merge, and says so, until the content arrives ([technical design](Technical-design.md#155-places-by-commits)).
 - **Files added at one path apart, settled apart on two devices,** where one keeps the content of the file recorded first, take the other's choice without a clash: keeping what that file held changes nothing of it. History shows both. *Mitigation:* none planned.
 - **The library-wide `nib status` merges again the branches of a file whose branches clash, or of which this device has no copy,** reading their contents, until the file's next commit; and it reads the path of every file that a space keeps by commits, deleted ones too, to find files at one path. *Mitigation:* the merges and the files at one path kept in the state file, as derived data.

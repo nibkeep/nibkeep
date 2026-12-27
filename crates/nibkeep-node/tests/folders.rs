@@ -12,7 +12,7 @@ use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
 	Behind, Change, Commit, Dating, Edit, FolderPoint, Listed, MoveHistory, MoveSecrets,
-	PlaceChange, Written,
+	PlaceChange, Written, declare_free_space,
 };
 use nibkeep_std::{FILE, PARENT_FOLDER};
 use nibkeep_testkit::assert_empty;
@@ -971,10 +971,11 @@ fn restoring_a_folder_renamed_here_brings_it_back_with_what_is_in_it() {
 		back.moved,
 		[pair("papers/", "docs/"), pair("docs/older/", "docs/old/")]
 	);
-	// Its files are as the space has them, with the edits beside, and what is new stays.
+	// Its files are as the space has them, with the edits kept, and what is new stays.
 	assert_eq!(back.written, ["docs/a.md"]);
 	assert_eq!(devices.read(LAPTOP, "docs/a.md"), "a\n");
-	assert_eq!(devices.read(LAPTOP, "docs/a.md.orig"), "a, edited\n");
+	assert_eq!(back.kept.len(), 1);
+	assert_eq!(back.kept[0].0, "docs/a.md");
 	assert!(!devices.holds(LAPTOP, "papers"));
 	assert_eq!(
 		devices.status(LAPTOP).changes,
@@ -989,7 +990,10 @@ fn restoring_a_renamed_folder_by_its_name_here_leaves_it_there() {
 	let devices = Devices::new("restore by name here", 1, &DOCS);
 	devices.rename(LAPTOP, "docs", "papers");
 	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	// With no room for a save, the edits are set aside.
+	declare_free_space(devices.libraries[LAPTOP].directory(), Some(0));
 	let written = restored(&devices, "papers");
+	declare_free_space(devices.libraries[LAPTOP].directory(), None);
 	assert_eq!(written.written, ["papers/a.md"]);
 	assert_empty!(written.moved);
 	assert_eq!(devices.status(LAPTOP).changes, [moved("docs/", "papers/")]);

@@ -6,6 +6,8 @@
 //!
 //! [technical design: kept saves]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1510-kept-saves
 
+mod back;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_store::{Kept, Looks, Save, Saved, SavedContent, Saves, StoreError, ToKeep};
+use nibkeep_store::{Kept, Looks, Save, SaveId, Saved, SavedContent, Saves, StoreError, ToKeep};
 
 use super::compare::{Compared, Pending};
 use super::index::{Index, SecretVersions, Unsettled, is_untouched};
@@ -158,6 +160,38 @@ impl Library {
 		Ok(self.with_saves(|saves| saves.of_folder(folder))?)
 	}
 
+	/// One of the saves that this device keeps, of any of its places.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, and an error if the
+	/// saves cannot be read.
+	pub fn save(&self, id: SaveId) -> Result<Save, NodeError> {
+		if !self.has_saves() {
+			return Err(NodeError::NoSave(id));
+		}
+		let _locked = self.lock_places()?;
+		self.with_saves(|saves| saves.get(id))?
+			.ok_or(NodeError::NoSave(id))
+	}
+
+	/// Deletes saves for good, so that nothing on this device holds any longer what only they
+	/// held. A file that still holds it is kept again by the next look at its place.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if one of them is not kept, and deletes none then, and an
+	/// error if the saves cannot be read or written.
+	pub fn delete_saves(&self, saves: &[SaveId]) -> Result<(), NodeError> {
+		for &id in saves {
+			self.save(id)?;
+		}
+		let _locked = self.lock_places()?;
+		let mut rng = UnwrapErr(SysRng);
+		self.with_saves(|kept| kept.change(|keeping| keeping.purge(saves, &mut rng)))?;
+		Ok(())
+	}
+
 	/// A reader of what a save of a file holds.
 	///
 	/// # Errors
@@ -187,17 +221,17 @@ impl Library {
 				!(compared.saved.get(&edit.path)).is_some_and(|save| is_kept(save, &edit.found))
 			})
 			.collect();
-		self.keep(at, edits, compared.read_at)
+		self.keep(at, edits, compared.read_at).1
 	}
 
 	/// Keeps copies that are about to be written over or deleted, those that were edited, by
-	/// where each is on the disk.
+	/// where each is on the disk; returns the save of each that is kept.
 	pub(super) fn keep_copies<'a>(
 		&self,
 		(space, folder, index): (SpaceId, EntityId, &Index),
 		(state, layout): (&FolderState, &Layout),
 		copies: impl Iterator<Item = (&'a str, &'a Found, bool)>,
-	) {
+	) -> BTreeMap<String, SaveId> {
 		let edits = copies
 			.filter(|(_, _, edited)| *edited)
 			.map(|(path, found, _)| {
@@ -214,18 +248,20 @@ impl Library {
 			})
 			.collect();
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
-		self.keep((space, folder, index), edits, read_at);
+		self.keep((space, folder, index), edits, read_at).0
 	}
 
+	/// Keeps edits; returns the save of each by its path, and those that could not be kept,
+	/// with why.
 	fn keep(
 		&self,
 		(space, folder, index): (SpaceId, EntityId, &Index),
 		mut edits: Vec<FoundEdit>,
 		read_at: i64,
-	) -> Vec<(String, String)> {
+	) -> (BTreeMap<String, SaveId>, Vec<(String, String)>) {
 		edits.retain(|edit| !edit.secret);
 		if edits.is_empty() {
-			return Vec::new();
+			return (BTreeMap::new(), Vec::new());
 		}
 		// What is about to go first.
 		edits.sort_by_key(|edit| !edit.goes);
@@ -233,6 +269,7 @@ impl Library {
 		let conflicts = index.conflicts(folder).unwrap_or_default();
 		let versions = index.secret_versions(folder).unwrap_or_default();
 		let mut not_kept = Vec::new();
+		let mut held = BTreeMap::new();
 		let kept = self.with_saves(|saves| {
 			let room = self.room_for_saves(saves)?;
 			saves.change(|keeping| {
@@ -269,7 +306,9 @@ impl Library {
 							}),
 					};
 					match kept {
-						Ok(Kept::New(_) | Kept::Same(_)) => {}
+						Ok(Kept::New(id) | Kept::Same(id)) => {
+							held.insert(edit.path.clone(), id);
+						}
 						Ok(Kept::NoRoom) => {
 							let why = "it takes more room than this device has for saves";
 							not_kept.push((edit.path.clone(), why.to_owned()));
@@ -287,11 +326,10 @@ impl Library {
 		});
 		if let Err(error) = kept {
 			let why = error.to_string();
-			return (edits.into_iter())
-				.map(|edit| (edit.path, why.clone()))
-				.collect();
+			let not_kept = (edits.into_iter()).map(|edit| (edit.path, why.clone()));
+			return (BTreeMap::new(), not_kept.collect());
 		}
-		not_kept
+		(held, not_kept)
 	}
 
 	/// How many bytes the saves may take together: a part of the disk, and no more than what

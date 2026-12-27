@@ -283,7 +283,7 @@ fn a_file_that_differed_where_the_folder_was_written_is_committed_as_its_next_ve
 }
 
 #[test]
-fn a_restore_of_a_file_that_differed_where_the_folder_was_written_keeps_it_beside() {
+fn a_restore_of_a_file_that_differed_where_the_folder_was_written_keeps_it() {
 	let name = "place written over a file, restored";
 	let (_laptop, _, mut desk, folder, mut rng) = joined(name, &[("notes.md", b"notes\n")], &[]);
 	let on_desk = scratch(&format!("{name}, on desk"));
@@ -301,12 +301,10 @@ fn a_restore_of_a_file_that_differed_where_the_folder_was_written_keeps_it_besid
 	let restored = desk
 		.restore_in_folder(personal, folder, "notes.md", FolderPoint::Now)
 		.expect("restores");
-	assert_eq!(
-		restored.aside,
-		[("notes.md".to_owned(), "notes.md.orig".to_owned())]
-	);
 	assert_eq!(read(&on_desk, "notes.md"), "notes\n");
-	assert_eq!(read(&on_desk, "notes.md.orig"), "my own notes\n");
+	let save = desk.save(restored.kept[0].1).expect("is kept");
+	desk.restore_save(&save).expect("restores");
+	assert_eq!(read(&on_desk, "notes.md"), "my own notes\n");
 }
 
 /// The desk's copy of a folder that holds `files`, written where `prepare` put something

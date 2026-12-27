@@ -6,13 +6,13 @@
 //! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::common::{Reader, Test, library};
 use clap::Parser;
 use nibkeep_cli::{Cli, CliError};
-use nibkeep_node::{NodeError, before_placing_at, resolved_path};
+use nibkeep_node::{NodeError, before_placing_at, declare_free_space, resolved_path};
 
 /// Writes a file, with its folders, and makes it look written an hour ago, so that what
 /// reads it again only because it was written a moment ago does not.
@@ -1217,25 +1217,25 @@ fn restore_and_revert_write_the_copy_and_record_nothing() {
 	let status = test.nib(&["status"]).expect("status");
 	assert_eq!(status, "new       old.txt\nedited    notes.md\n");
 
-	// Restoring over edits discards them from the copy, and keeps them beside it.
+	// Restoring over edits discards them from the copy, and keeps them as a save.
 	let restored = test
 		.nib(&["restore", "notes.md", "-r", &revisions[1]])
 		.expect("restores");
+	let (save, said) = (restored.strip_prefix("restored  notes.md, your edits kept as "))
+		.and_then(|rest| rest.split_once('\n'))
+		.expect("names the save");
 	assert_eq!(
-		restored,
-		"restored  notes.md, your edits kept as notes.md.orig\nNothing is recorded: nib commit records what you keep.\n"
+		said,
+		"Nothing is recorded: nib commit records what you keep.\n"
 	);
-	assert_eq!(
-		fs::read_to_string(here.join("notes.md")).expect("reads"),
-		"one\nTWO\n"
-	);
-	assert_eq!(
-		fs::read_to_string(here.join("notes.md.orig")).expect("reads"),
-		"one\ntwo\n"
-	);
+	let read = || fs::read_to_string(here.join("notes.md")).expect("reads");
+	assert_eq!(read(), "one\nTWO\n");
+	test.nib(&["restore", save]).expect("restores");
+	assert_eq!(read(), "one\ntwo\n");
+	test.nib(&["restore", "notes.md", "-r", &revisions[1]])
+		.expect("restores");
 	let restored = test.json(&["restore", "old.txt", "--at", &revisions[0]]);
 	assert_eq!(restored["written"], serde_json::json!([]));
-	fs::remove_file(here.join("notes.md.orig")).expect("deletes");
 	fs::remove_file(here.join("old.txt")).expect("deletes");
 
 	// As Mercurial and Fossil name it; a path is for restore.
@@ -1305,10 +1305,25 @@ fn restore_brings_back_a_folder_renamed_here_and_a_status_lists_empty_ones() {
 fn a_status_says_when_nothing_waits_to_be_committed_whatever_else_it_lists() {
 	let (mut test, _) = with_two_commits("place nothing to commit");
 	let here = test.here.clone();
-	// A restore over edits keeps them beside the copy, which the status lists and no commit
-	// takes.
+	// A restore over edits that there is no room to save keeps them beside the copy, which the
+	// status lists and no commit takes.
 	write(&here, "notes.md", "mine\n");
-	test.nib(&["restore", "notes.md"]).expect("restores");
+	for replica in replicas(&here) {
+		declare_free_space(&replica, Some(0));
+	}
+	let restored = test.nib(&["restore", "notes.md"]).expect("restores");
+	assert!(
+		restored.starts_with("restored  notes.md, your edits kept as notes.md.orig\n"),
+		"{restored}"
+	);
+	let said = "not kept  notes.md, as a save on this device: ";
+	write(&here, "notes.md", "mine again\n");
+	let status = test.nib(&["status"]).expect("status");
+	assert!(status.contains(said), "{status}");
+	write(&here, "notes.md", "one\nTWO\n");
+	for replica in replicas(&here) {
+		declare_free_space(&replica, None);
+	}
 	let clean = "Nothing changed in the copy here\n\
 		skipped   notes.md.orig: NibKeep wrote it, the edits a restore took from the copy; \
 		rename it to keep it in the space\n";
@@ -1916,12 +1931,19 @@ fn status_and_diff_tell_that_the_space_s_only_repository_is_gone() {
 	);
 }
 
+/// The folders of the copies of a library, which its folder holds.
+fn replicas(library: &Path) -> Vec<PathBuf> {
+	(fs::read_dir(library.join(".nib/replicas")).expect("lists"))
+		.map(|replica| replica.expect("reads").path())
+		.collect()
+}
+
 /// The repository `proj` of a test's place gone, as on a computer that never had it: its
 /// folder, and the index of copies with it.
 fn as_never_cloned(test: &Test) {
 	fs::remove_dir_all(test.here.join("proj")).expect("deletes");
-	for replica in fs::read_dir(test.here.join(".nib/replicas")).expect("lists") {
-		let index = replica.expect("reads").path().join("places.sqlite");
+	for replica in replicas(&test.here) {
+		let index = replica.join("places.sqlite");
 		if index.exists() {
 			fs::remove_file(index).expect("loses the index");
 		}

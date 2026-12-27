@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 use nibkeep_base::{EntityId, Hash};
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Commit, FolderPoint, Library, PlaceStatus, Resolution, Save, declare_free_space, resolved_path,
+	Change, Commit, FileDiff, FolderPoint, Library, NodeError, PlaceStatus, Resolution, Save,
+	declare_free_space, resolved_path,
 };
 use nibkeep_std::CONTENT;
 use nibkeep_testkit::TestRng;
@@ -82,6 +83,10 @@ impl Place {
 		self.library
 			.commit_place(personal, self.folder, commit, now(), &mut self.rng)
 			.expect("commits");
+	}
+
+	fn read(&self, path: &str) -> String {
+		fs::read_to_string(self.root.join(path)).expect("reads")
 	}
 
 	fn saves(&self) -> Vec<(String, String, bool)> {
@@ -334,4 +339,143 @@ fn damaged_saves_stop_no_command() {
 	let kept = [("a.md", "a, edited again\n", false)];
 	assert_eq!(place.saves(), expected(&kept));
 	assert!(place.library.directory().join("saves.damaged").exists());
+}
+
+/// The save of a text, and the text of a diff without its two headers.
+fn save_of(place: &Place, text: &str) -> Save {
+	(list(&place.library, place.folder).into_iter())
+		.find(|save| {
+			let mut held = String::new();
+			(place.library.open_save(save).expect("opens"))
+				.read_to_string(&mut held)
+				.expect("reads");
+			held == text
+		})
+		.expect("is kept")
+}
+
+fn hunks(diffs: &[FileDiff]) -> Vec<(&str, &Change, String)> {
+	(diffs.iter())
+		.map(|diff| {
+			let patch = diff.patch.as_deref().unwrap_or_default();
+			let lines = patch.lines().skip(3).collect::<Vec<_>>().join("\n");
+			(diff.path.as_str(), &diff.change, lines)
+		})
+		.collect()
+}
+
+#[test]
+fn a_save_comes_back_and_what_was_there_is_kept_first() {
+	let mut place = Place::new("saves come back");
+	place.write("a.md", "a, first\n");
+	place.status();
+	place.write("a.md", "a, second\n");
+	place.status();
+	place.write("a.md", "a, third\n");
+	// The third was never looked at: bringing the first back keeps it.
+	let first = save_of(&place, "a, first\n");
+	let written = place.library.restore_save(&first).expect("restores");
+	assert_eq!(written.written, ["a.md"]);
+	assert_eq!(written.aside, []);
+	let third = save_of(&place, "a, third\n");
+	assert_eq!(written.kept, [("a.md".to_owned(), third.id)]);
+	assert_eq!(place.read("a.md"), "a, first\n");
+	assert_eq!(place.status().changes.len(), 1);
+	// Once more writes nothing, as the file holds it.
+	let again = place.library.restore_save(&first).expect("restores");
+	assert_eq!((again.written.len(), again.kept.len()), (0, 0));
+	place.library.restore_save(&third).expect("restores");
+	assert_eq!(place.read("a.md"), "a, third\n");
+}
+
+#[test]
+fn a_save_comes_back_where_its_file_is_now() {
+	let mut place = Place::new("saves of moved files");
+	let personal = place.library.personal_space();
+	place.write("a.md", "a, first\n");
+	place.status();
+	let first = save_of(&place, "a, first\n");
+	place.write("a.md", "a, final\n");
+	place.commit(&Commit::new(Some("Final")));
+	fs::create_dir(place.root.join("docs")).expect("makes");
+	fs::rename(place.root.join("a.md"), place.root.join("docs/plan.md")).expect("moves");
+	place.commit(&Commit::new(Some("Moved")));
+	assert_eq!(
+		place
+			.library
+			.restore_save(&first)
+			.expect("restores")
+			.written,
+		["docs/plan.md"]
+	);
+	assert_eq!(place.read("docs/plan.md"), "a, first\n");
+	// A file that is gone comes back, with its folder.
+	(place.library)
+		.remove_in_folder(personal, place.folder, &["docs".to_owned()], true)
+		.expect("removes");
+	assert!(!place.root.join("docs").exists());
+	place.library.restore_save(&first).expect("restores");
+	assert_eq!(place.read("docs/plan.md"), "a, first\n");
+	// So does one that the space never had.
+	place.write("new.md", "new\n");
+	place.status();
+	fs::remove_file(place.root.join("new.md")).expect("deletes");
+	let new = save_of(&place, "new\n");
+	place.library.restore_save(&new).expect("restores");
+	assert_eq!(place.read("new.md"), "new\n");
+}
+
+#[test]
+fn saves_compare_with_each_other_and_with_the_copy() {
+	let mut place = Place::new("saves compared");
+	place.write("a.md", "one\n");
+	place.status();
+	place.write("a.md", "one\ntwo\n");
+	place.status();
+	place.write("new.md", "new\n");
+	place.status();
+	place.write("a.md", "one\ntwo\nthree\n");
+	let (one, two) = (save_of(&place, "one\n"), save_of(&place, "one\ntwo\n"));
+	let library = &place.library;
+	let edited = Change::Edited;
+	let to_copy = library.save_diff((&one, None), (false, 0)).expect("tells");
+	let lines = "+two\n+three".to_owned();
+	assert_eq!(hunks(&to_copy), [("a.md", &edited, lines)]);
+	let between = library
+		.save_diff((&one, Some(&two)), (false, 0))
+		.expect("tells");
+	assert_eq!(hunks(&between), [("a.md", &edited, "+two".to_owned())]);
+	let same = library.save_diff((&two, Some(&two)), (false, 0));
+	nibkeep_testkit::assert_empty!(same.expect("tells"));
+	// What each changed: from the version, from the save before it, or from nothing.
+	let changed = library.save_change(&one, (false, 0)).expect("tells");
+	let lines = "-a.md\n+one".to_owned();
+	assert_eq!(hunks(&changed), [("a.md", &edited, lines)]);
+	let changed = library.save_change(&two, (false, 0)).expect("tells");
+	assert_eq!(hunks(&changed), [("a.md", &edited, "+two".to_owned())]);
+	let changed = library
+		.save_change(&save_of(&place, "new\n"), (false, 0))
+		.expect("tells");
+	assert_eq!(
+		hunks(&changed),
+		[("new.md", &Change::New, "+new".to_owned())]
+	);
+}
+
+#[test]
+fn a_save_can_be_deleted_for_good() {
+	let mut place = Place::new("saves deleted");
+	for text in ["one\n", "one\nhunter2\n", "one\ntwo\n"] {
+		place.write("a.md", text);
+		place.status();
+	}
+	let goes = save_of(&place, "one\nhunter2\n");
+	place.library.delete_saves(&[goes.id]).expect("deletes");
+	let kept = [("a.md", "one\ntwo\n", false), ("a.md", "one\n", false)];
+	assert_eq!(place.saves(), expected(&kept));
+	assert!(matches!(
+		place.library.save(goes.id),
+		Err(NodeError::NoSave(id)) if id == goes.id
+	));
+	assert!(place.library.delete_saves(&[goes.id]).is_err());
 }
