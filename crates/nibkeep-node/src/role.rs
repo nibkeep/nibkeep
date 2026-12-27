@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{NetError, Network, Options};
-use nibkeep_store::{Counts, EncryptedDatabase, RepairedBlobs};
+use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use rusqlite::{OptionalExtension, params};
 
 use crate::library::backups::{Backup, BackupUpdate};
@@ -68,16 +68,17 @@ const LEND_WAIT: Duration = Duration::from_mins(1);
 /// of when the program ends, even by a crash.
 #[derive(Debug)]
 pub struct Role {
-	_lock: File,
+	_lock: LockFile,
 }
 
-fn open_lock(path: &Path) -> Result<File, NodeError> {
+fn open_lock(path: &Path) -> Result<LockFile, NodeError> {
 	OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.open(path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(path))
 }
 
@@ -931,7 +932,7 @@ impl Records {
 /// lock on `sync.lent`, and the role itself if no program held it.
 #[derive(Debug)]
 pub struct Borrowed {
-	_lent: File,
+	_lent: LockFile,
 	_role: Option<Role>,
 }
 

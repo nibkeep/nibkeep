@@ -25,6 +25,7 @@ use nibkeep_governance::{
 };
 use nibkeep_keys::{KeyFile, NewProtection, ReplicaKeys};
 use nibkeep_log::ChangeId;
+use nibkeep_store::LockFile;
 
 use super::holding::HeldElsewhere;
 use super::secrets::Compartment;
@@ -140,7 +141,7 @@ pub struct Recovering<'a> {
 	/// The new replica, until the recovery finishes.
 	library: Option<Library>,
 	/// The [`RECOVERING`] mark in its folder, locked while the recovery runs.
-	mark: Option<fs::File>,
+	mark: Option<LockFile>,
 	source: Source<'a>,
 	/// The folder of the replica here that the new one replaces, which is set aside last.
 	replacing: Option<PathBuf>,
@@ -459,6 +460,7 @@ impl Library {
 		let held = fs::File::options()
 			.write(true)
 			.open(&mark)
+			.map(LockFile::new)
 			.and_then(|file| file.try_lock().map(|()| file).map_err(io::Error::other))
 			.map_err(NodeError::file(&mark))?;
 		recovering.mark = Some(held);
@@ -1229,6 +1231,7 @@ pub(crate) fn tidy(folder: &Path) {
 	}
 	let path = folder.join(RECOVERING);
 	if let Ok(mark) = fs::File::options().write(true).open(&path) {
+		let mark = LockFile::new(mark);
 		if mark.try_lock().is_err() {
 			return;
 		}
@@ -1268,6 +1271,7 @@ fn remove_cut_short(directory: &Path) -> Result<Option<EntityId>, NodeError> {
 	else {
 		return Ok(None);
 	};
+	let mark = LockFile::new(mark);
 	if mark.try_lock().is_err() {
 		return Ok(None);
 	}

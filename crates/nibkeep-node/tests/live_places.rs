@@ -74,6 +74,7 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 	let ports = [free_port(), free_port()];
 	let ends = [endpoint(&laptop), endpoint(&desk)];
 	let stop = AtomicBool::new(false);
+	let tells_writers = cfg!(any(windows, target_os = "linux"));
 	let told = Mutex::new(Vec::new());
 	std::thread::scope(|scope| {
 		let _stops = Stops(&stop);
@@ -111,7 +112,7 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 		wait_until("the deletion on the desk", || {
 			!there.join("plan.md").exists()
 		});
-		if cfg!(any(windows, target_os = "linux")) {
+		if tells_writers {
 			std::thread::sleep(Duration::from_secs(3));
 			assert!(!there.join("film.mp4").exists());
 		}
@@ -121,7 +122,8 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 			holds(&there, "film.mp4", b"the first part, and the last")
 		});
 	});
-	// The program was told of each file once.
+	// The program was told of each file once, but of the film for each part where the system does
+	// not tell that it was still written.
 	let told = told.into_inner().expect("locks");
 	let mut recorded: Vec<String> = Vec::new();
 	for pass in told {
@@ -131,6 +133,9 @@ fn live_folders_of_two_devices_follow_each_other_while_their_holders_run() {
 		recorded.extend(paths.filter(|path| !path.ends_with('/')));
 	}
 	recorded.sort();
+	if !tells_writers {
+		recorded.dedup();
+	}
 	assert_eq!(recorded, ["film.mp4", "in/notes.md", "plan.md"]);
 }
 

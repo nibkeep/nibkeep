@@ -26,6 +26,7 @@ use nibkeep_std::{
 	GIT_BRANCH, GIT_COMMIT, GIT_REMOTE, GIT_REPOSITORY, GIT_UPSTREAM, GIT_UPSTREAM_BRANCH,
 	PARENT_FOLDER,
 };
+use nibkeep_store::LockFile;
 
 use super::commit::{clearing, deleting, replacing};
 use super::git::{cloneable, is_commit, is_safe_name, recordable_address};
@@ -153,7 +154,7 @@ pub struct CloneFolder {
 	/// there.
 	made: Vec<PathBuf>,
 	/// Held while the clone runs, which tells it from one that was stopped.
-	lock: Option<File>,
+	lock: Option<LockFile>,
 }
 
 /// The name of the folder that Git clones into, in the hidden folder.
@@ -185,7 +186,7 @@ pub(super) fn remove_stopped_clone(hidden: &Path) -> bool {
 		return true;
 	}
 	let stopped = match File::options().write(true).open(hidden.join(LOCK)) {
-		Ok(lock) => lock.try_lock().is_ok(),
+		Ok(lock) => LockFile::new(lock).try_lock().is_ok(),
 		Err(error) => error.kind() == io::ErrorKind::NotFound,
 	};
 	stopped && fs::remove_dir_all(hidden).is_ok()
@@ -1441,6 +1442,7 @@ impl Library {
 		};
 		let lock = place.hidden.join(LOCK);
 		let held = File::create_new(&lock).map_err(NodeError::file(&lock))?;
+		let held = LockFile::new(held);
 		match held.try_lock() {
 			// A file system without locks tells no other program that the clone runs.
 			Ok(()) | Err(TryLockError::Error(_)) => {}

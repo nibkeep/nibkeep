@@ -331,6 +331,7 @@ Separate apps share one replica where they can reach the same folder ([apps on o
 - **Each process notices what others wrote** by SQLite's count of changes, and catches up before it writes.
 - **Nothing stays open while an app is suspended,** as iOS ends an app that holds a lock in a shared container. Apps close their connections when they leave the foreground. They end a sync first, as its batch holds the write locks for up to a second.
 - **The space lock** is held shared by every process with the space open, and exclusively to write the state file anew after a purge. The others close the space at their next transaction and open it again afterwards.
+- **A lock is let go of, not only closed.** On Linux and Android, a process that a thread starts, such as Git, holds a copy of every open file of the program until it runs its own. A lock belongs to the open file, so one whose file was only closed meanwhile stayed taken for up to 66 ms, and another program was told that the library is in use. Letting go counts for every copy.
 
 The locks are specified in [Storage](spec/storage.md#14-several-programs).
 

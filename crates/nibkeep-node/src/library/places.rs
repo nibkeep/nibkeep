@@ -53,6 +53,7 @@ use nibkeep_std::{
 	ON_DEVICE, PARENT_FOLDER, PATH, PLACE_MODE, PLACE_OF, REVISION, REVISION_OF, SECRET_CONTENT,
 	SECRET_FILE, SIZE, SYMBOLIC_LINK,
 };
+use nibkeep_store::LockFile;
 
 use self::index::{
 	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version,
@@ -1921,13 +1922,14 @@ impl Library {
 
 	/// Takes the lock of this replica's folders if no other program holds it, until what it
 	/// returns is dropped; `None` if another holds it.
-	fn try_lock_places(&self) -> Result<Option<File>, NodeError> {
+	fn try_lock_places(&self) -> Result<Option<LockFile>, NodeError> {
 		let path = self.directory().join(LOCK);
 		let file = File::options()
 			.create(true)
 			.truncate(false)
 			.write(true)
 			.open(&path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&path))?;
 		match file.try_lock() {
 			Ok(()) => Ok(Some(file)),
@@ -1937,13 +1939,14 @@ impl Library {
 	}
 
 	/// Takes the lock of commits to this replica's folders, until what it returns is dropped.
-	fn lock_places(&self) -> Result<File, NodeError> {
+	fn lock_places(&self) -> Result<LockFile, NodeError> {
 		let path = self.directory().join(LOCK);
 		let file = File::options()
 			.create(true)
 			.truncate(false)
 			.write(true)
 			.open(&path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&path))?;
 		file.lock().map_err(NodeError::file(&path))?;
 		Ok(file)
