@@ -13,6 +13,7 @@ use nibkeep_testkit::assert_empty;
 
 use crate::common::now;
 use crate::place_saves::{Place, expected};
+use crate::place_saves_secret::{SECRETS, all_held, with_secret};
 
 /// A place, with the passes that a program makes of it.
 struct Kept {
@@ -23,8 +24,12 @@ struct Kept {
 
 impl Kept {
 	fn new(name: &str) -> Self {
+		Self::of(Place::new(name))
+	}
+
+	fn of(place: Place) -> Self {
 		Self {
-			place: Place::new(name),
+			place,
 			paces: Paces::new(),
 			start: Instant::now(),
 		}
@@ -211,6 +216,38 @@ fn a_live_place_keeps_the_saves_between_two_versions() {
 	assert_eq!(kept.next_look(), None);
 	// The version that came holds the third, and the second is past.
 	assert_eq!(kept.place.saves(), expected(&[("a.md", "second\n", true)]));
+}
+
+#[test]
+fn the_edits_of_a_secret_file_are_kept_while_the_secrets_are_locked() {
+	for live in [false, true] {
+		let name = format!("saves unasked of a secret, live {live}");
+		let mut kept = Kept::of(with_secret(&name, "TOKEN=one\n"));
+		if live {
+			kept.make_live();
+		}
+		let pass = if live { Kept::live_pass } else { Kept::pass };
+		pass(&mut kept, 0);
+		kept.place.library.lock_secrets();
+		for (second, content) in [(100, "TOKEN=two\n"), (200, "TOKEN=three\n")] {
+			kept.place.write(".env", content);
+			let mut saved = Vec::new();
+			for later in 0..5 {
+				let pass = pass(&mut kept, second + later);
+				assert_empty!(pass.recorded);
+				saved.extend(pass.saved);
+			}
+			assert_eq!(saved, [".env"], "live: {live}");
+		}
+		assert!((kept.place.library).unlock_secrets(&SECRETS).is_ok());
+		assert_eq!(all_held(&kept.place), ["TOKEN=three\n", "TOKEN=two\n"]);
+		if live {
+			// Once they are unlocked, a version holds the last one.
+			let recorded = (300..305).flat_map(|second| pass(&mut kept, second).recorded);
+			assert_eq!(recorded.count(), 1);
+			assert_eq!(all_held(&kept.place), ["TOKEN=two\n"]);
+		}
+	}
 }
 
 #[test]

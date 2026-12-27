@@ -94,7 +94,7 @@ pub use library::taking::{Here, KnownSpace, NewDevice, SpaceHolder, SpaceRequest
 pub use library::thumbnails::{
 	MOST_PICTURE_BYTES, Thumbnail, ThumbnailCounts, ThumbnailOf, Thumbnailer, ThumbnailsMade,
 };
-pub use library::verify::{Problem, Report, SpaceReport};
+pub use library::verify::{Problem, Report, SavesReport, SpaceReport};
 pub use library::waiting::{
 	DAY, DEFAULT_WAIT_DAYS, MOST_WAIT_DAYS, WaitingCopy, WaitingOn, WaitingPurge, backup_wait_days,
 	wait_days,

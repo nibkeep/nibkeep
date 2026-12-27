@@ -36,7 +36,7 @@ pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use gone::LogChanges;
 pub use index::{Found, holds_words};
 pub use lock_file::LockFile;
-pub use saves::{Keeping, Kept, Looks, Save, SaveId, Saved, SavedContent, Saves, ToKeep};
+pub use saves::{Keeping, Kept, Looks, PackWhen, Save, SaveId, Saved, SavedContent, Saves, ToKeep};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{

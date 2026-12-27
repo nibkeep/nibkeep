@@ -467,6 +467,9 @@ pub enum NodeError {
 	/// A save that this device does not keep, or no longer, or that holds no file.
 	#[error("this device keeps no save {0} of a file")]
 	NoSave(SaveId),
+	/// A save of a secret file, sealed for secrets that this device set up anew since.
+	#[error("this device's secrets were set up anew since save {0} was kept, and do not open it")]
+	SealedBefore(SaveId),
 	/// A file of a folder whose version is no text, for what reads lines.
 	#[error("{0} is not text")]
 	NotText(String),

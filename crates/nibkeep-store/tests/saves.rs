@@ -8,10 +8,12 @@ use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::Rng;
-use nibkeep_store::{Kept, Looks, Save, SaveId, Saved, Saves, StoreError, ToKeep};
+use nibkeep_store::{Kept, Looks, PackWhen, Save, SaveId, Saved, Saves, StoreError, ToKeep};
 use nibkeep_testkit::TestRng;
 
 const NO_LIMIT: u64 = u64::MAX;
+
+const DUE: PackWhen = PackWhen::OnceDue { most: NO_LIMIT };
 
 /// A device with a place whose files are saved.
 struct Device {
@@ -70,6 +72,13 @@ impl Device {
 			Kept::New(id) | Kept::Same(id) => id,
 			Kept::NoRoom => panic!("there is no limit"),
 		}
+	}
+
+	fn pack(&mut self, path: &str, when: PackWhen) -> bool {
+		let (folder, rng) = (self.folder, &mut self.rng);
+		(self.saves)
+			.change(|keeping| keeping.pack((folder, path), when, rng))
+			.expect("packs")
 	}
 
 	fn list(&self) -> Vec<Save> {
@@ -255,11 +264,13 @@ fn a_large_file_is_kept_apart_and_shares_too() {
 	let list = device.list();
 	assert_eq!(device.read(&list[0]), content);
 	assert!(device.taken() < 6 << 20, "{}", device.taken());
-	// A file left by a crash goes, and those in use stay.
+	// A file left by a crash goes with the next save that writes one, and those in use stay.
 	fs::write(device.root.join("saves/left"), b"left").expect("writes");
-	device.saves.sweep().expect("sweeps");
-	assert_eq!(device.files(), 1);
-	assert_eq!(device.read(&device.list()[0]), content);
+	let other = noise(&mut device.rng, 2 << 20);
+	device.keep("another", &other);
+	assert_eq!(device.files(), 2);
+	assert_eq!(device.read(&device.list()[0]), other);
+	assert_eq!(device.read(&device.list()[1]), content);
 	// With its last save, a content goes.
 	device
 		.saves
@@ -331,9 +342,9 @@ fn with_password(name: &str) -> (Device, Vec<String>, Vec<SaveId>) {
 	let mut device = Device::new(name);
 	let mut text = lines(&mut device.rng, 400);
 	let (mut stay, mut go) = (Vec::new(), Vec::new());
-	for n in 0..60 {
-		text[n * 5] = format!("edit {n}\n");
-		let has_password = (20..30).contains(&n);
+	for n in 0..200 {
+		text[n * 2] = format!("edit {n}\n");
+		let has_password = (80..90).contains(&n);
 		if has_password {
 			text.insert(100, format!("password {n} hunter2\n"));
 		}
@@ -360,10 +371,7 @@ fn a_purge_leaves_the_other_saves_and_nothing_of_those_it_takes() {
 	for packed in [false, true] {
 		let (mut device, stay, go) = with_password(&format!("purge packed {packed}"));
 		if packed {
-			let rng = &mut device.rng;
-			(device.saves)
-				.change(|keeping| keeping.pack_all(true, rng))
-				.expect("packs");
+			assert!(device.pack("notes.md", PackWhen::Now));
 		}
 		assert!(device.saves.mentions(b"hunter2").expect("reads"));
 		purge(&mut device, &go);
@@ -391,11 +399,8 @@ fn many_old_saves_go_together_into_a_pack() {
 		kept.push(text.concat());
 	}
 	let before = device.taken();
-	let rng = &mut device.rng;
-	let packed = (device.saves)
-		.change(|keeping| keeping.pack_all(false, rng))
-		.expect("packs");
-	assert_eq!(packed, 1);
+	assert!(!device.pack("code.rs", PackWhen::OnceDue { most: 1_000 }));
+	assert!(device.pack("code.rs", DUE));
 	let after = device.taken();
 	assert!(after * 2 < before, "{before} bytes became {after}");
 	let list = device.list();
@@ -404,11 +409,7 @@ fn many_old_saves_go_together_into_a_pack() {
 		assert_eq!(device.read(save), text.as_bytes());
 	}
 	// Nothing is left to do, and the next save goes on as before.
-	let rng = &mut device.rng;
-	let again = (device.saves)
-		.change(|keeping| keeping.pack_all(false, rng))
-		.expect("packs");
-	assert_eq!(again, 0);
+	assert!(!device.pack("code.rs", DUE));
 	text[0] = "the last\n".to_owned();
 	device.keep("code.rs", text.concat().as_bytes());
 	assert!(
@@ -599,10 +600,9 @@ fn at_random(rounds: std::ops::Range<u32>) {
 			let which = usize::try_from(device.rng.next_u32() % 3).expect("fits");
 			match device.rng.next_u32() % 20 {
 				0 => {
-					let rng = &mut device.rng;
-					(device.saves)
-						.change(|keeping| keeping.pack_all(true, rng))
-						.expect("packs");
+					for which in 0..3 {
+						device.pack(&format!("file {which}"), PackWhen::Now);
+					}
 				}
 				1 | 2 if !kept.is_empty() => {
 					let mut go = Vec::new();
@@ -663,4 +663,35 @@ mod whatever_is_kept_packed_and_purged_the_rest_comes_back {
 	fn fourth() {
 		at_random(15..20);
 	}
+}
+
+#[test]
+fn a_damaged_save_stops_neither_the_next_one_nor_a_purge() {
+	let mut device = Device::new("damage of one");
+	let mut content = noise(&mut device.rng, 3 << 20);
+	device.keep("video", &content);
+	content.splice(1_000_000..1_000_000, noise(&mut device.rng, 1_000));
+	let second = device.keep("video", &content);
+	let notes = device.keep("notes.md", b"some notes\n");
+	// The first is a file of its own, from which the second is read.
+	let file = (fs::read_dir(device.root.join("saves")).expect("lists"))
+		.next()
+		.expect("a file")
+		.expect("lists")
+		.path();
+	let mut sealed = fs::read(&file).expect("reads");
+	sealed[1_500_000] ^= 1;
+	fs::write(&file, sealed).expect("damages");
+	let damaged = device.saves.check().expect("checks");
+	assert_eq!(damaged.len(), 2);
+	content.splice(2_000_000..2_000_000, noise(&mut device.rng, 1_000));
+	let third = device.keep("video", &content);
+	assert_eq!(device.saves.check().expect("checks").len(), 2);
+	assert_eq!(device.read(&device.list()[0]), content);
+	// What cannot be kept anew goes with it.
+	purge(&mut device, &[second]);
+	let left: Vec<SaveId> = device.list().iter().map(|save| save.id).collect();
+	assert_eq!(left, [third, notes]);
+	assert_eq!(device.saves.check().expect("checks"), []);
+	assert_eq!(device.read(&device.list()[0]), content);
 }

@@ -7,6 +7,7 @@
 //! [technical design: kept saves]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1510-kept-saves
 
 mod back;
+mod secret;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,17 +18,22 @@ use std::time::{Duration, SystemTime};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_store::{Kept, Looks, Save, SaveId, Saved, SavedContent, Saves, StoreError, ToKeep};
+use nibkeep_crypto::EncryptionKey;
+use nibkeep_store::{
+	Kept, Looks, PackWhen, Save, SaveId, Saved, SavedContent, Saves, StoreError, ToKeep,
+};
 
-use super::compare::{Compared, Pending};
+use super::compare::{Compared, Pending, is_secret_there};
 use super::index::{Index, SecretVersions, Unsettled, Version, is_untouched};
 use super::layout::Layout;
 use super::pace::{Limits, Pacing, Turn};
+use super::secrecy::Rules;
 use super::state::{FolderState, split};
 use super::walk::{Found, FoundKind, SavedFile, hash_saved, is_passing, nanos, open_found};
 use super::{Change, Keeping, KeptInStep, Purged};
 use crate::NodeError;
 use crate::library::Library;
+use crate::library::verify::SavesReport;
 
 /// The context of the key that the saves are encrypted under.
 const CONTEXT: &str = "nibkeep 2026-12 saves";
@@ -89,6 +95,8 @@ impl FoundEdit {
 pub(super) struct Within<'a> {
 	pub(super) turn: Turn<'a>,
 	pub(super) largest: u64,
+	/// How much of a file's old saves is put together into a pack at most.
+	pub(super) packs: u64,
 }
 
 impl Within<'static> {
@@ -97,6 +105,7 @@ impl Within<'static> {
 		Self {
 			turn: Limits::of_command(AT_ONCE).turn(),
 			largest: LARGEST_AT_ONCE,
+			packs: LARGEST_AT_ONCE,
 		}
 	}
 }
@@ -121,6 +130,9 @@ pub(super) struct Became {
 	pub(super) entity: Option<EntityId>,
 	/// The content of the version, if it is a file's.
 	pub(super) content: Option<Hash>,
+	/// Whether it is a secret file, and the ordinary one that it was, if it was made of one.
+	pub(super) secret: bool,
+	pub(super) was: Option<EntityId>,
 }
 
 /// The edits of files and links that comparing a place found, whose content is there to keep: but
@@ -315,6 +327,7 @@ impl Library {
 		let within = Within {
 			turn: pacing.turn(),
 			largest: u64::MAX,
+			packs: u64::MAX,
 		};
 		let kept = self.keep_new(at, edits, compared, (within, Some(purged)));
 		for path in &paths {
@@ -393,17 +406,23 @@ impl Library {
 		(state, layout): (&FolderState, &Layout),
 		copies: impl Iterator<Item = (&'a str, &'a Found, bool)>,
 	) -> BTreeMap<String, SaveId> {
-		let edits = copies
+		let copies: Vec<(&str, &Found)> = copies
 			.filter(|(_, _, edited)| *edited)
-			.map(|(path, found, _)| {
-				let current = state.by_path.get(&layout.space_path(state, path));
+			.map(|(path, found, _)| (path, found))
+			.collect();
+		let rules = Rules::above(&copies);
+		let edits = (copies.into_iter())
+			.map(|(path, found)| {
+				let in_space = layout.space_path(state, path);
+				let current = state.by_path.get(&in_space);
 				let entity = current.map(|current| current.entity);
+				let file = (path, in_space.as_str());
 				FoundEdit {
 					path: path.to_owned(),
 					found: found.clone(),
 					entity,
 					held: layout.held_path(path),
-					secret: entity.is_some_and(|entity| state.is_secret(entity)),
+					secret: is_secret_there((file, entity, &found.kind), state, &rules),
 					goes: true,
 					unread: false,
 					version: None,
@@ -426,10 +445,13 @@ impl Library {
 		(within, purged): (Within<'_>, Option<&Purged>),
 	) -> KeptEdits {
 		let mut done = KeptEdits::default();
-		edits.retain(|edit| !edit.secret);
 		if edits.is_empty() {
 			return done;
 		}
+		let any_secret = edits.iter().any(|edit| edit.secret);
+		let secret_key = (any_secret.then(|| self.secret_saves_key()))
+			.and_then(Result::ok)
+			.flatten();
 		// What is about to go first.
 		edits.sort_by_key(|edit| !edit.goes);
 		let conflicts = index.conflicts(folder).unwrap_or_default();
@@ -440,6 +462,10 @@ impl Library {
 				for edit in &edits {
 					if !edit.goes && (edit.found.size > within.largest || within.turn.is_over()) {
 						done.left.insert(edit.path.clone());
+						continue;
+					}
+					if let Some(why) = edit.why_not_sealed(secret_key.as_ref()) {
+						done.not_kept.push((edit.path.clone(), why.to_owned()));
 						continue;
 					}
 					match edit.holds_nothing_new(purged, within.turn) {
@@ -467,19 +493,16 @@ impl Library {
 						from: &from,
 						kept_at: u64::try_from(read_at / 1_000_000).unwrap_or(0),
 					};
-					let kept = match &edit.found.kind {
-						FoundKind::Link(target) => keeping.keep_link(&to_keep, target),
-						FoundKind::File => open_found(&edit.found)
-							.and_then(|file| SavedFile::new(&edit.found, file, edit.turn(within)))
-							.map_err(StoreError::Io)
-							.and_then(|mut file| {
-								let most = room / PART_OF_ROOM;
-								keeping.keep(&to_keep, &mut file, most, &mut UnwrapErr(SysRng))
-							}),
-					};
-					match kept {
+					let how = (secret_key.as_ref(), room / PART_OF_ROOM, edit.turn(within));
+					match edit.keep(keeping, &to_keep, how) {
 						Ok(Kept::New(id) | Kept::Same(id)) => {
 							done.saves.insert(edit.path.clone(), id);
+							if !within.turn.is_over() {
+								// What fails leaves the old ones as they are.
+								let when = PackWhen::OnceDue { most: within.packs };
+								let file = (folder, edit.path.as_str());
+								let _ = keeping.pack(file, when, &mut UnwrapErr(SysRng));
+							}
 						}
 						Ok(Kept::NoRoom) => {
 							let why = "it takes more room than this device has for saves";
@@ -545,12 +568,14 @@ impl Library {
 	}
 
 	/// Notes what a commit, or a version of a live place, recorded: the saves until then are
-	/// past, and those that hold what the version does go. If that fails, they only count as
-	/// not committed for longer.
+	/// past, and those that hold what the version does go. Of what is a secret file now, those
+	/// that were kept before anything said so go too, as only the library's key protects them.
+	/// If that fails, they only count as not committed for longer.
 	pub(super) fn note_became(&self, folder: EntityId, became: &[Became]) {
 		if became.is_empty() || !self.has_saves() {
 			return;
 		}
+		let mut go = self.sealed_as_recorded(folder, became);
 		let _ = self.with_saves(|saves| {
 			let open = saves.last_open(folder)?;
 			let entities: BTreeSet<EntityId> =
@@ -570,6 +595,41 @@ impl Library {
 				Ok(())
 			})
 		});
+		if !(go.is_empty() && became.iter().all(|one| !one.secret)) {
+			let _ = self.with_saves(|saves| {
+				let made_secret = |save: &&Save| {
+					matches!(save.saved, Saved::File { .. })
+						&& (became.iter()).any(|one| one.secret && one.is_of(save))
+				};
+				let all = saves.of_folder(folder)?;
+				go.extend(all.iter().filter(made_secret).map(|save| save.id));
+				if go.is_empty() {
+					return Ok(());
+				}
+				saves.change(|keeping| keeping.purge(&go, &mut UnwrapErr(SysRng)))
+			});
+		}
+	}
+
+	/// The saves of secret files that hold what a version recorded of them does: only opened
+	/// do they tell, as each is sealed anew. A commit of a secret file has the secrets unlocked.
+	fn sealed_as_recorded(&self, folder: EntityId, became: &[Became]) -> Vec<SaveId> {
+		if became.iter().all(|one| !one.secret) {
+			return Vec::new();
+		}
+		let saves = self.with_saves(|saves| saves.of_folder(folder));
+		(saves.unwrap_or_default().into_iter())
+			.filter(|save| !save.is_past && matches!(save.saved, Saved::Secret { .. }))
+			.filter(|save| {
+				let recorded = (became.iter())
+					.filter(|one| one.secret && one.is_of(save))
+					.find_map(|one| one.content);
+				recorded.is_some_and(|content| {
+					(self.secret_in(save)).is_ok_and(|held| Hash::of(&held) == content)
+				})
+			})
+			.map(|save| save.id)
+			.collect()
 	}
 
 	/// Notes that all of a place was recorded but what is `left`, by path.
@@ -586,7 +646,8 @@ impl Library {
 	}
 
 	/// Deletes the saves of a space that a purge reaches: those that hold what was purged, and
-	/// those that were edited from such a version, or became one.
+	/// those that were edited from such a version, or became one. Of a secret file whose save
+	/// goes so, those go too of which nothing tells what they hold, as the secrets are locked.
 	pub(super) fn purge_saves(&self, space: SpaceId, purged: &Purged) -> Result<(), NodeError> {
 		Saves::delete_set_aside(self.directory())?;
 		if !self.has_saves() {
@@ -595,12 +656,17 @@ impl Library {
 		let all = self.with_saves(|saves| saves.of_space(space))?;
 		let mut told: BTreeMap<(EntityId, Hash), bool> = BTreeMap::new();
 		let mut go = Vec::new();
+		// Of secret files, with the secrets locked: those of which nothing tells what they hold.
+		let mut untold = Vec::new();
+		let mut reached = BTreeSet::new();
 		for save in all {
 			let secret = matches!(save.saved, Saved::Secret { .. });
-			let mut goes = match &save.saved {
-				Saved::File { content, .. } => purged.contains(content, secret),
-				_ => false,
+			let holds = match &save.saved {
+				Saved::File { content, .. } => Some(*content),
+				Saved::Secret { .. } => self.secret_in(&save).ok().map(|held| Hash::of(&held)),
+				Saved::Link { .. } => None,
 			};
+			let mut goes = holds.is_some_and(|content| purged.contains(&content, secret));
 			for content in save.from.iter().chain(&save.became) {
 				goes = goes || purged.contains(content, secret);
 				if let Some(entity) = save.entity.filter(|_| !goes) {
@@ -613,14 +679,40 @@ impl Library {
 			}
 			if goes {
 				go.push(save.id);
+				reached.extend(save.entity.filter(|_| secret));
+			} else if secret && holds.is_none() {
+				untold.extend(save.entity.map(|entity| (entity, save.id)));
 			}
 		}
+		let untold = (untold.into_iter()).filter(|(entity, _)| reached.contains(entity));
+		go.extend(untold.map(|(_, id)| id));
+
 		if !go.is_empty() {
 			self.with_saves(|saves| {
 				saves.change(|keeping| keeping.purge(&go, &mut UnwrapErr(SysRng)))
 			})?;
 		}
 		Ok(())
+	}
+
+	/// Reads every save that this device keeps, and tells which do not come back.
+	pub(crate) fn check_saves(&self) -> SavesReport {
+		if !self.has_saves() {
+			return SavesReport::default();
+		}
+		let checked = (self.lock_places())
+			.and_then(|_locked| Ok(self.with_saves(|saves| Ok((saves.count()?, saves.check()?)))?));
+		match checked {
+			Ok((checked, damaged)) => SavesReport {
+				checked,
+				damaged,
+				failed: None,
+			},
+			Err(error) => SavesReport {
+				failed: Some(error.to_string()),
+				..SavesReport::default()
+			},
+		}
 	}
 
 	/// Deletes the saves of a space's places, as this device drops the space.
@@ -634,6 +726,16 @@ impl Library {
 	}
 }
 
+impl Became {
+	/// Whether a save is of the file that this became.
+	fn is_of(&self, save: &Save) -> bool {
+		match save.entity {
+			Some(entity) => Some(entity) == self.entity || Some(entity) == self.was,
+			None => save.path == self.path,
+		}
+	}
+}
+
 impl FoundEdit {
 	/// The turn in which it is read: what is about to be written over is read whatever stops
 	/// the rest.
@@ -642,6 +744,38 @@ impl FoundEdit {
 			Turn::default()
 		} else {
 			within.turn
+		}
+	}
+
+	/// Why it cannot be kept, if it is a secret file that nothing can be sealed to `key`: this
+	/// device has none, or the file is too large to be sealed whole.
+	fn why_not_sealed(&self, key: Option<&EncryptionKey>) -> Option<&'static str> {
+		if !self.secret || self.found.kind != FoundKind::File {
+			None
+		} else if key.is_none() {
+			Some("a secret file, and this device holds no secrets to seal it for")
+		} else if self.found.size > secret::LARGEST {
+			Some("a secret file of more than 16 MB")
+		} else {
+			None
+		}
+	}
+
+	/// Keeps it as `save`, unless it takes more than `most` bytes: a secret file sealed to the
+	/// key given.
+	fn keep(
+		&self,
+		keeping: &mut nibkeep_store::Keeping<'_>,
+		save: &ToKeep<'_>,
+		(secret_key, most, turn): (Option<&EncryptionKey>, u64, Turn<'_>),
+	) -> Result<Kept, StoreError> {
+		if let FoundKind::Link(target) = &self.found.kind {
+			return keeping.keep_link(save, target);
+		}
+		let mut file = SavedFile::new(&self.found, open_found(&self.found)?, turn)?;
+		match secret_key.filter(|_| self.secret) {
+			Some(key) => secret::keep(keeping, save, (file, key), most),
+			None => keeping.keep(save, &mut file, most, &mut UnwrapErr(SysRng)),
 		}
 	}
 
@@ -658,7 +792,7 @@ impl FoundEdit {
 			return Ok(false);
 		}
 		let hash = hash_saved(&self.found, turn)?;
-		let was_purged = purged.is_some_and(|purged| purged.contains(&hash, false));
+		let was_purged = purged.is_some_and(|purged| purged.contains(&hash, self.secret));
 		Ok(content == Some(hash) || was_purged)
 	}
 }

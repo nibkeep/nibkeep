@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use nibkeep_base::EntityId;
+use nibkeep_base::{EntityId, Hash};
 use nibkeep_store::{Save, Saved, StoreError};
 
 use crate::NodeError;
@@ -17,7 +17,7 @@ use crate::library::places::layout::Layout;
 use crate::library::places::locate::{Located, located};
 use crate::library::places::walk::{Found, look};
 use crate::library::places::write::{
-	Content, Place, Written, copy_version, make_link, recorded_version, same_version,
+	Content, Place, Written, bytes_into, copy_version, make_link, recorded_version, same_version,
 	set_executable, written_at,
 };
 use crate::library::places::{Change, FolderState};
@@ -29,26 +29,29 @@ struct Now {
 	found: Option<Found>,
 }
 
-/// What a save holds, as a version would.
-fn version_of(save: &Save) -> Option<Version> {
-	match &save.saved {
-		Saved::File { content, .. } => Some(Version::File {
-			content: *content,
-			executable: save.executable,
-		}),
-		Saved::Link { target } => Some(Version::Link {
-			target: target.clone(),
-		}),
-		Saved::Secret { .. } => None,
-	}
-}
-
 /// Whether two saves are of one file.
 fn are_of_one(one: &Save, other: &Save) -> bool {
 	one.path == other.path || (one.entity.is_some() && one.entity == other.entity)
 }
 
 impl Library {
+	/// What a save holds, as a version would; `None` of a secret file while the secrets are
+	/// locked.
+	fn version_of(&self, save: &Save) -> Option<Version> {
+		let content = match &save.saved {
+			Saved::Link { target } => {
+				let target = target.clone();
+				return Some(Version::Link { target });
+			}
+			Saved::File { content, .. } => *content,
+			Saved::Secret { .. } => Hash::of(&self.secret_in(save).ok()?),
+		};
+		Some(Version::File {
+			content,
+			executable: save.executable,
+		})
+	}
+
 	/// Writes a save back into its place, where its file is now, or where it was if it is
 	/// gone. Edits there that no commit recorded are first kept as a save themselves
 	/// ([`Written::kept`]), or moved beside the file if they cannot be ([`Written::aside`]).
@@ -57,10 +60,14 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::NoPlaceHere`] if its folder has no place here any more,
-	/// [`NodeError::EditedCopy`] if the copy to write over cannot be read, and an error if the
-	/// index cannot be read or written.
+	/// [`NodeError::EditedCopy`] if the copy to write over cannot be read,
+	/// [`NodeError::SecretsLocked`] if it is of a secret file and the secrets are locked, and an
+	/// error if the save or the index cannot be read, or the index cannot be written.
 	pub fn restore_save(&self, save: &Save) -> Result<Written, NodeError> {
 		let _locked = self.lock_places()?;
+		if matches!(save.saved, Saved::Secret { .. }) {
+			self.secret_in(save)?;
+		}
 		let (space, folder) = (save.space, save.folder);
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
@@ -84,7 +91,7 @@ impl Library {
 				Some(look(&on_disk).map_err(|_| NodeError::EditedCopy(path.clone()))?)
 			}
 		};
-		let version = version_of(save);
+		let version = self.version_of(save);
 		let mut edited = false;
 		if let Some(found) = &found {
 			let holds = copy_version(found);
@@ -136,7 +143,7 @@ impl Library {
 			None => Some(self.copy_of(from)?),
 		};
 		let (path, holds, side) = match (to, &now) {
-			(Some(to), _) => (&to.path, version_of(to), Side::Save(to)),
+			(Some(to), _) => (&to.path, self.version_of(to), Side::Save(to)),
 			(None, Some(Now { path, found })) => match found {
 				Some(found) => (path, copy_version(found), Side::Copy(found)),
 				None => (path, None, Side::Nothing),
@@ -146,7 +153,7 @@ impl Library {
 		let change = if matches!(side, Side::Nothing) {
 			Change::Deleted
 		} else if *path == from.path {
-			if holds.is_some() && holds == version_of(from) {
+			if holds.is_some() && holds == self.version_of(from) {
 				return Ok(Vec::new());
 			}
 			Change::Edited
@@ -262,7 +269,8 @@ impl Library {
 	}
 
 	/// What a save holds, if it is no larger than `limit`: a link's target, or the content of a
-	/// file. The caller holds the lock of the places.
+	/// file, of a secret one only with the secrets unlocked. The caller holds the lock of the
+	/// places.
 	pub(in crate::library::places) fn save_bytes(
 		&self,
 		save: &Save,
@@ -271,7 +279,12 @@ impl Library {
 		let content = match &save.saved {
 			Saved::Link { target } => return Ok(Some(target.clone().into_bytes())),
 			Saved::File { content, length } if *length <= limit => content,
-			Saved::File { .. } | Saved::Secret { .. } => return Ok(None),
+			Saved::File { .. } => return Ok(None),
+			Saved::Secret { .. } => {
+				let held = self.secret_in(save).ok();
+				let held = held.filter(|held| held.len() as u64 <= limit);
+				return Ok(held.map(|held| held.to_vec()));
+			}
 		};
 		let mut bytes = Vec::new();
 		let read = self.with_saves(|saves| match saves.open_content(content)? {
@@ -294,7 +307,11 @@ impl Library {
 		let content = match &save.saved {
 			Saved::Link { target } => return make_link(target, temporary),
 			Saved::File { content, .. } => content,
-			Saved::Secret { .. } => return Err("the secrets are locked".to_owned()),
+			Saved::Secret { .. } => {
+				let held = self.secret_in(save).map_err(|error| error.to_string())?;
+				return bytes_into(&held, temporary, true)
+					.and_then(|()| set_executable(temporary, save.executable));
+			}
 		};
 		let mut reader = (self.with_saves(|saves| saves.open_content(content)))
 			.map_err(|error| error.to_string())?

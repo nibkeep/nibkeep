@@ -1727,7 +1727,7 @@ pub(super) fn secrecy(pending: &Pending, state: &FolderState, rules: &Rules) -> 
 
 /// Whether what is at a path, on the disk and in the space, is a secret file, or would go in as
 /// one, as [`secrecy`] says.
-fn is_secret_there(
+pub(super) fn is_secret_there(
 	((path, in_space), entity, kind): ((&str, &str), Option<EntityId>, &FoundKind),
 	state: &FolderState,
 	rules: &Rules,

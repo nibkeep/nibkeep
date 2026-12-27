@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::escapes::Printer;
 use crate::folders::{at_or_under, bytes, diff_json, diff_text, moment_json};
 use crate::output::{count, moment_text, print_json, shown};
-use crate::{CliError, Environment};
+use crate::{CliError, Environment, Timings, unlock_secrets};
 
 /// The save that a reference names, as `save:12`, if it is such a name.
 pub(crate) fn named(reference: &str) -> Option<SaveId> {
@@ -122,9 +122,27 @@ pub(crate) fn show<E: Environment>(
 	diff_text(&changed, colors, output)
 }
 
+/// Unlocks the secrets, asking for their passphrase, if one of `saves` is of a secret file and
+/// they are locked; where nobody can type it, fails as they are.
+pub(crate) fn unlock_for<E: Environment>(
+	library: &mut Library,
+	saves: &[&Save],
+	(environment, timings): (&mut E, &mut Timings),
+) -> Result<(), CliError> {
+	let secret = (saves.iter()).any(|save| matches!(save.saved, Saved::Secret { .. }));
+	if !secret || library.secrets_unlocked(library.personal_space()) {
+		return Ok(());
+	}
+	match unlock_secrets(library, false, environment, timings) {
+		Err(CliError::Io(_)) => Err(NodeError::SecretsLocked.into()),
+		done => done,
+	}
+}
+
 /// Runs `nib diff` for one save, against the copy of its file as it is now, or for two.
-pub(crate) fn diff(
-	library: &Library,
+pub(crate) fn diff<E: Environment>(
+	library: &mut Library,
+	asking: (&mut E, &mut Timings),
 	(from, given): (SaveId, &[String]),
 	(secrets, context): (bool, usize),
 	(colors, json): (bool, bool),
@@ -137,6 +155,10 @@ pub(crate) fn diff(
 	};
 	let from = library.save(from)?;
 	let to = to.map(|to| library.save(to)).transpose()?;
+	if secrets {
+		let saves: Vec<&Save> = std::iter::once(&from).chain(&to).collect();
+		unlock_for(library, &saves, asking)?;
+	}
 	let diffs = library.save_diff((&from, to.as_ref()), (secrets, context))?;
 	if json {
 		return print_json(&diff_json(&diffs), output);

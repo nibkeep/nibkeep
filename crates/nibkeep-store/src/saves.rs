@@ -179,6 +179,18 @@ pub struct Save {
 	pub is_past: bool,
 }
 
+/// When the old saves of a file are put together into a pack ([`Keeping::pack`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackWhen {
+	/// Once they take many times as much as the last one, but no more than `most` bytes.
+	OnceDue {
+		/// How much is read and compressed anew at most.
+		most: u64,
+	},
+	/// Now.
+	Now,
+}
+
 /// What came of keeping a save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
@@ -313,15 +325,19 @@ impl Saves {
 		});
 		let purged = keeping.purged;
 		let (written, gone) = keeping.contents.into_files();
+		let is_written = !written.is_empty();
 		let saved = changed.and_then(|changed| {
 			transaction.commit().map_err(StoreError::Database)?;
 			Ok(changed)
 		});
 		// Of a failure, the files written go; of a change, those that nothing names any more.
-		// What stays all the same goes with the next sweep.
+		// What stays all the same goes after the next change that writes one.
 		let go = if saved.is_ok() { gone } else { written };
 		for name in go {
 			let _ = fs::remove_file(self.files.join(name));
+		}
+		if is_written && saved.is_ok() {
+			let _ = self.sweep();
 		}
 		if purged && saved.is_ok() {
 			(self.database.connection())
@@ -332,11 +348,7 @@ impl Saves {
 	}
 
 	/// Deletes the files that no content names, as a crash leaves them.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the database or the folder cannot be read.
-	pub fn sweep(&self) -> Result<(), StoreError> {
+	fn sweep(&self) -> Result<(), StoreError> {
 		let entries = match fs::read_dir(&self.files) {
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 			entries => entries?,
@@ -420,6 +432,18 @@ impl Saves {
 	/// Returns an error if the database fails, or the content cannot be read.
 	pub fn open_content(&self, content: &Hash) -> Result<Option<SavedContent>, StoreError> {
 		self.contents().open(content)
+	}
+
+	/// How many saves are kept.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database fails.
+	pub fn count(&self) -> Result<usize, StoreError> {
+		let count: i64 = (self.database.connection())
+			.query_row("SELECT COUNT(*) FROM saves", [], |row| row.get(0))
+			.map_err(StoreError::Database)?;
+		Ok(usize::try_from(count).unwrap_or(0))
 	}
 
 	/// About how many bytes of the disk the saves take.
@@ -637,11 +661,13 @@ impl Keeping<'_> {
 	}
 
 	/// Deletes saves that a purge takes, so that nothing of them is left that only they held:
-	/// the other saves of the same files are first kept anew without them.
+	/// the other saves of the same files are first kept anew without them. Of those, damaged ones
+	/// that do not come back go too, as nothing could be kept of them.
 	///
 	/// # Errors
 	///
-	/// Returns an error if a save that stays cannot be read, or the database or the disk fails.
+	/// Returns an error if a save that stays cannot be read now, or the database or the disk
+	/// fails.
 	pub fn purge(&mut self, saves: &[SaveId], rng: &mut impl CryptoRng) -> Result<(), StoreError> {
 		self.purged = true;
 		let mut held = BTreeSet::new();
@@ -660,14 +686,20 @@ impl Keeping<'_> {
 		self.contents.without(&held, rng)
 	}
 
-	/// Puts the old contents of a file's saves together into a pack, for every file where that
-	/// is due, or, with `all`, wherever it saves half; returns for how many files it did.
+	/// Puts the old contents of the saves of the file at `path` together into a pack, `when` that
+	/// is due and where it saves half; returns whether it did. If it fails, they stay as they
+	/// are.
 	///
 	/// # Errors
 	///
 	/// Returns an error if a content cannot be read, or the database or the disk fails.
-	pub fn pack_all(&mut self, all: bool, rng: &mut impl CryptoRng) -> Result<usize, StoreError> {
-		self.contents.pack_all(all, rng)
+	pub fn pack(
+		&mut self,
+		(folder, path): (EntityId, &str),
+		when: PackWhen,
+		rng: &mut impl CryptoRng,
+	) -> Result<bool, StoreError> {
+		(self.contents).pack_file((folder.as_bytes(), path), when, rng)
 	}
 
 	/// Deletes saves until the rest take at most `most` bytes: the oldest that a commit came

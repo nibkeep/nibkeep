@@ -186,3 +186,87 @@ fn purging_saves_asks_first_and_takes_only_those_named() {
 		"{refused:?}"
 	);
 }
+
+#[test]
+fn the_saves_of_a_secret_file_show_and_go_back_with_the_secrets_alone() {
+	let mut test = library("saves of a secret file");
+	let here = test.here.clone();
+	write(&here, "notes.md", "# Notes\n", 90);
+	test.nib(&["init", "--yes", "--message", "Start"])
+		.expect("starts");
+	write(&here, ".env", "TOKEN=one\n", 85);
+	// A device with no secrets has nothing to seal it for, and says so.
+	let status = test.nib(&["status"]).expect("tells");
+	assert!(
+		status.contains("not kept  .env, as a save on this device: a secret file, and this"),
+		"{status}"
+	);
+	test.passphrases = ["secrets passphrase", "secrets passphrase"].into();
+	test.nib(&["commit", "-m", "The token"]).expect("commits");
+	write(&here, ".env", "TOKEN=two\n", 80);
+	let status = test.nib(&["status"]).expect("looks");
+	assert!(!status.contains("holds no secrets"), "{status}");
+	write(&here, ".env", "TOKEN=three\n", 70);
+	test.nib(&["status"]).expect("looks");
+	let saves = test.nib(&["log", "--saves"]).expect("lists");
+	assert_eq!(
+		listed(&saves),
+		["save:2 .env, a secret file", "save:1 .env, a secret file"]
+	);
+	assert_eq!(test.json(&["log", "--saves"])[0]["secret"], true);
+	for command in [
+		&["show", "save:1"][..],
+		&["diff", "save:1"],
+		&["diff", "save:1", "save:2"],
+	] {
+		let shown = test.nib(command).expect("shows");
+		assert!(
+			shown.contains(".env") && !shown.contains("TOKEN"),
+			"{shown}"
+		);
+	}
+	test.passphrases = ["secrets passphrase"].into();
+	let shown = test
+		.nib(&["diff", "--secrets", "save:1", "-U", "0"])
+		.expect("compares");
+	assert!(shown.ends_with("\n-TOKEN=two\n+TOKEN=three\n"), "{shown}");
+	// Nobody types the passphrase: nothing is written.
+	let read = || fs::read_to_string(here.join(".env")).expect("reads");
+	let refused = test.nib(&["restore", "save:1"]);
+	assert!(
+		matches!(refused, Err(CliError::Node(NodeError::SecretsLocked))),
+		"{refused:?}"
+	);
+	assert_eq!(read(), "TOKEN=three\n");
+	test.passphrases = ["secrets passphrase"].into();
+	let restored = test.nib(&["restore", "save:1"]).expect("restores");
+	assert!(restored.starts_with("restored  .env"), "{restored}");
+	assert_eq!(read(), "TOKEN=two\n");
+}
+
+#[test]
+fn verify_names_a_damaged_save_and_how_it_goes() {
+	let mut test = with_saves("a damaged save");
+	let here = test.here.clone();
+	// Too long for a row of the database.
+	let noise: Vec<u8> = (0..400_000_u64)
+		.flat_map(|n| n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
+		.collect();
+	fs::write(here.join("noise.bin"), noise).expect("writes");
+	test.nib(&["status"]).expect("looks");
+	assert_eq!(test.json(&["verify"])["saves"]["checked"], 4);
+	let replica =
+		nibkeep_node::Library::replica_folder(&test.here.join(".nib")).expect("a replica");
+	let file = (fs::read_dir(replica.join("saves")).expect("lists"))
+		.next()
+		.expect("a file")
+		.expect("lists")
+		.path();
+	fs::remove_file(file).expect("removes");
+	let (said, failed) = test.nib_printing(&["verify"]);
+	assert!(matches!(failed, Err(CliError::Unsound(1))), "{failed:?}");
+	let names = "save:4, of noise.bin, is damaged and does not come back; nib purge save:4 --yes deletes it";
+	assert!(said.contains(names), "{said}");
+	test.nib(&["purge", "save:4", "--yes"]).expect("purges");
+	test.nib(&["verify"]).expect("is sound");
+}

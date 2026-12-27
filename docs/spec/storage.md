@@ -206,9 +206,9 @@ A replica keeps what programs save in its places ([technical design](../Technica
 
 `bytes` starts with a byte that says how the rest is stored: 1 as one Zstandard frame, 0 as it is.
 
-- **A secret file** is kept as one HPKE message ([Cryptography](crypto.md#5-sealing-to-a-public-key)) to the replica's own secrets encryption key ([Identity](identity.md#6-secrets)), so that it can be kept while the secrets are locked and read only while they are unlocked. Its hash is that of the message, and its content is never told from another's.
-- **Writing.** Whoever writes holds `places.lock`. A file of `saves/` is on the disk before the row that names it is saved, and is deleted after the row is gone; a file that no row names is left from a crash, and is deleted.
-- **Purging.** The saves that a purge takes go in one transaction, in which every save that shares text with them is written anew without them. The database overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is.
+- **A secret file** is kept as one HPKE message ([Cryptography](crypto.md#5-sealing-to-a-public-key)) to the replica's own secrets encryption key ([Identity](identity.md#6-secrets)), with the context `nibkeep 2026-12 secret saves` and the associated data `[space, folder]`, so that it can be kept while the secrets are locked and read only while they are unlocked. Its hash is that of the message, and its content is never told from another's.
+- **Writing.** Whoever writes holds `places.lock`. A file of `saves/` is on the disk before the row that names it is saved, and is deleted after the row is gone; a file that no row names is left from a crash, and is deleted after the next change that writes one.
+- **Purging.** The saves that a purge takes go in one transaction, in which every save that shares text with them is written anew without them; one that does not come back is deleted too. Of a secret file whose save goes so, those go too that the replica cannot open, as its secrets are locked. The database overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is.
 - **A damaged database** is moved, with `saves/`, to `saves.damaged/`, or the first free of `saves.damaged-2/` and on, and a new one is made: no save made before is known then, and nothing of any space is lost. A replica that takes in a purge, or drops a space, deletes what was moved, as nothing tells what is in it.
 
 ## 2. The log file

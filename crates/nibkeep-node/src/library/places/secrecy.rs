@@ -11,7 +11,7 @@ use std::io::Read;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use super::walk::{Found, FoundKind, open_found};
+use super::walk::{Found, FoundKind, look, open_found};
 
 /// The name of the files that say which other files are secret.
 pub(crate) const NIBSECRET: &str = ".nibsecret";
@@ -92,6 +92,31 @@ impl Rules {
 			built_in: matcher(BUILT_IN.iter().copied()),
 			files,
 		}
+	}
+
+	/// The built-in names and the `.nibsecret` files in the folders of these files, up to the
+	/// place's, each file by its path there: what says whether they are secret.
+	pub(crate) fn above(files: &[(&str, &Found)]) -> Self {
+		let mut found = BTreeMap::new();
+		for (path, at) in files {
+			let mut folder = *path;
+			for on_disk in at.on_disk.ancestors().skip(1) {
+				let (above, name) = match folder.rsplit_once('/') {
+					Some((above, _)) => (above, format!("{above}/{NIBSECRET}")),
+					None => ("", NIBSECRET.to_owned()),
+				};
+				if !found.contains_key(&name)
+					&& let Ok(at) = look(&on_disk.join(NIBSECRET))
+				{
+					found.insert(name, at);
+				}
+				folder = above;
+				if folder.is_empty() {
+					break;
+				}
+			}
+		}
+		Self::of_copy(&found)
 	}
 
 	/// Whether a built-in name matches a path of the folder.

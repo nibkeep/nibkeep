@@ -2314,7 +2314,7 @@ fn same_content(a: &Version, b: &Version) -> bool {
 
 /// Writes bytes into the new file `temporary`, which only its owner may read on Unix if
 /// `private` says so, and saves it to the disk.
-fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
+pub(super) fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
 	let mut file = new_file(temporary, private).map_err(|error| error.to_string())?;
 	file.write_all(bytes)
 		.and_then(|()| file.sync_all())

@@ -14,7 +14,7 @@ use nibkeep_versions::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::as_kept;
+use super::{PackWhen, as_kept};
 use crate::StoreError;
 use crate::blobs::sync_directory;
 
@@ -460,10 +460,14 @@ impl<'a> Contents<'a> {
 			&& let Some(bases) = self.bases(id)?
 		{
 			content.rewind()?;
-			match self.keep_by_recipe(content, (length, most), &bases, rng)? {
-				ByRecipe::Kept(hash) => return Ok(Some(hash)),
-				ByRecipe::NoRoom => return Ok(None),
-				ByRecipe::Not => {}
+			let by_recipe = self.apart(|contents| {
+				(contents.keep_by_recipe(content, (length, most), &bases, rng)).map(Some)
+			});
+			// Where the save before it does not come back any more, it is kept whole.
+			match by_recipe {
+				Ok(Some(ByRecipe::Kept(hash))) => return Ok(Some(hash)),
+				Ok(Some(ByRecipe::NoRoom)) => return Ok(None),
+				Ok(Some(ByRecipe::Not) | None) | Err(_) => {}
 			}
 		}
 		if length > most {
@@ -856,42 +860,21 @@ impl<'a> Contents<'a> {
 		Ok(())
 	}
 
-	/// Puts the old contents of each file together where that is due, or with `all` wherever it
-	/// saves half, and returns for how many files it did.
-	pub(super) fn pack_all(
-		&mut self,
-		all: bool,
-		rng: &mut impl CryptoRng,
-	) -> Result<usize, StoreError> {
-		self.tidy()?;
-		let files: Vec<(Vec<u8>, String, i64)> = (self.connection)
-			.prepare_cached(
-				"SELECT folder, path, MAX(saves.id) FROM saves
-					JOIN contents ON contents.id = content
-					WHERE kind = ?1 GROUP BY folder, path
-					HAVING SUM(form <> ?2) > 2",
-			)
-			.and_then(|mut statement| {
-				let values = [super::KIND_FILE, FORM_PACKED];
-				let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
-				statement.query_map(values, read)?.collect()
-			})
-			.map_err(StoreError::Database)?;
-		let mut packed = 0;
-		for (folder, path, last) in files {
-			packed += usize::from(self.pack_file((&folder, &path), last, all, rng)?);
-		}
-		Ok(packed)
-	}
-
-	fn pack_file(
+	/// Puts the old contents of a file together into a pack, `when` that is due and saves half,
+	/// and returns whether it did.
+	pub(super) fn pack_file(
 		&mut self,
 		(folder, path): (&[u8], &str),
-		last: i64,
-		all: bool,
+		when: PackWhen,
 		rng: &mut impl CryptoRng,
 	) -> Result<bool, StoreError> {
-		let [last] = self.ids("SELECT content FROM saves WHERE id = ?1", [last])?[..] else {
+		self.tidy()?;
+		let last = self.ids(
+			"SELECT content FROM saves WHERE folder = ?1 AND path = ?2 AND kind = ?3
+				ORDER BY id DESC LIMIT 1",
+			params![folder, path, super::KIND_FILE],
+		)?;
+		let [last] = last[..] else {
 			return Ok(false);
 		};
 		// What the next save is compared with stays, and what the last one is read from.
@@ -931,9 +914,15 @@ impl<'a> Contents<'a> {
 		} else {
 			TIMES
 		};
-		let is_due = old_takes >= LEAST_PACKED.max(times.saturating_mul(newest_takes))
-			&& old_takes >= tried.saturating_mul(2);
-		if !(all || is_due) {
+		let is_due = match when {
+			PackWhen::Now => true,
+			PackWhen::OnceDue { most } => {
+				old_takes >= LEAST_PACKED.max(times.saturating_mul(newest_takes))
+					&& old_takes >= tried.saturating_mul(2)
+					&& old_takes <= most
+			}
+		};
+		if !is_due {
 			return Ok(false);
 		}
 		let total = "SELECT COALESCE(SUM(takes), 0) FROM contents";
@@ -977,7 +966,7 @@ impl<'a> Contents<'a> {
 	}
 
 	/// Keeps anew, each for itself, what saves hold of all that has text in common with
-	/// `purged`, and deletes all that was there of it.
+	/// `purged`, and deletes all that was there of it, with the saves that do not come back.
 	pub(super) fn without(
 		&mut self,
 		purged: &BTreeSet<i64>,
@@ -1007,10 +996,16 @@ impl<'a> Contents<'a> {
 		let (mut before, mut packed) = (None, Vec::new());
 		for (_, id) in held {
 			let was = self.stored(id)?;
-			let mut reader = self.open_id(id)?;
-			let kept = self.keep(&mut reader, before, u64::MAX, rng)?;
-			let Some(hash) = kept.filter(|hash| *hash == was.hash) else {
-				return Err(damaged("a kept save does not come back as it was"));
+			let anew = (self.open_id(id))
+				.and_then(|mut reader| self.keep(&mut reader, before, u64::MAX, rng));
+			let kept = match anew {
+				Ok(kept) => kept.filter(|hash| *hash == was.hash),
+				Err(error) if is_lost(&error) => None,
+				Err(error) => return Err(error),
+			};
+			let Some(hash) = kept else {
+				self.execute("DELETE FROM saves WHERE content = ?1", [id])?;
+				continue;
 			};
 			let now = (self.id_of(&hash)?).ok_or_else(|| damaged("a kept save is missing"))?;
 			self.execute(
@@ -1054,6 +1049,22 @@ impl<'a> Contents<'a> {
 			}
 		}
 		Ok(false)
+	}
+}
+
+/// Whether an error says that a content is not there any more as it was, and not that it could
+/// not be read now.
+fn is_lost(error: &StoreError) -> bool {
+	match error {
+		StoreError::Io(error) => matches!(
+			error.kind(),
+			io::ErrorKind::NotFound
+				| io::ErrorKind::InvalidData
+				| io::ErrorKind::UnexpectedEof
+				| io::ErrorKind::ResourceBusy
+		),
+		StoreError::Database(_) => false,
+		_ => true,
 	}
 }
 

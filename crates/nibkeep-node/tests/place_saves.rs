@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use nibkeep_base::{EntityId, Hash};
-use nibkeep_model::Value;
+use nibkeep_crypto::rand_core::Rng as _;
+use nibkeep_model::{FieldName, Value};
 use nibkeep_node::{
 	Change, Commit, FileDiff, FolderPoint, Library, NodeError, PlaceStatus, Resolution, Save,
 	declare_free_space, resolved_path,
@@ -279,17 +280,21 @@ fn a_purge_reaches_the_saves_around_the_version_it_takes() {
 impl Place {
 	/// Purges the version of `a.md` that holds `content`.
 	pub(crate) fn purge_version(&mut self, content: &[u8]) {
+		self.purge_version_of(("a.md", &CONTENT), content);
+	}
+
+	pub(crate) fn purge_version_of(&mut self, (path, field): (&str, &FieldName), content: &[u8]) {
 		let personal = self.library.personal_space();
 		let entity = (self.library.folder_entries(personal, self.folder))
 			.expect("lists")
 			.into_iter()
-			.find(|entry| entry.path == "a.md")
+			.find(|entry| entry.path == path)
 			.expect("is there")
 			.entity;
 		let values = [Value::content_of(Hash::of(content), content.len() as u64)];
 		let rng = &mut self.rng;
 		(self.library)
-			.purge_values(personal, (entity, &CONTENT), &values, now(), rng)
+			.purge_values(personal, (entity, field), &values, now(), rng)
 			.expect("purges");
 	}
 }
@@ -339,6 +344,41 @@ fn damaged_saves_stop_no_command() {
 	let kept = [("a.md", "a, edited again\n", false)];
 	assert_eq!(place.saves(), expected(&kept));
 	assert!(place.library.directory().join("saves.damaged").exists());
+}
+
+#[test]
+fn checking_the_library_reads_the_saves_and_names_a_damaged_one() {
+	let mut place = Place::new("saves checked");
+	assert_eq!(
+		place.library.verify(now()).expect("checks").saves.checked,
+		0
+	);
+	place.write("a.md", "a, edited\n");
+	// More than the database takes itself.
+	let mut noise = vec![0; 2 << 20];
+	place.rng.fill_bytes(&mut noise);
+	fs::write(place.root.join("video"), noise).expect("writes");
+	place.status();
+	let report = place.library.verify(now()).expect("checks");
+	assert!(report.is_sound(), "{report:?}");
+	assert_eq!(report.saves.checked, 2);
+	let file = (fs::read_dir(place.library.directory().join("saves")).expect("lists"))
+		.next()
+		.expect("a file")
+		.expect("lists")
+		.path();
+	let mut sealed = fs::read(&file).expect("reads");
+	sealed[1_000_000] ^= 1;
+	fs::write(&file, sealed).expect("damages");
+	let report = place.library.verify(now()).expect("checks");
+	assert_eq!(report.problems(), 1);
+	let damaged = &report.saves.damaged;
+	assert_eq!(damaged[0].path, "video");
+	place
+		.library
+		.delete_saves(&[damaged[0].id])
+		.expect("deletes");
+	assert!(place.library.verify(now()).expect("checks").is_sound());
 }
 
 /// The save of a text, and the text of a diff without its two headers.

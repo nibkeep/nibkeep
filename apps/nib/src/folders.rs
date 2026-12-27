@@ -1297,7 +1297,15 @@ fn diff_command<E: Environment>(
 		}
 		let shown = (*secrets, unified.unwrap_or(DIFF_CONTEXT));
 		let printed = (color.colors(environment), json);
-		return saves::diff(library, (save, &points[1..]), shown, printed, output);
+		let asking = (environment, timings);
+		return saves::diff(
+			library,
+			asking,
+			(save, &points[1..]),
+			shown,
+			printed,
+			output,
+		);
 	}
 	let (folder, root) = named_or_here(library, folder.as_deref(), environment)?;
 	let space = library.default_space();
@@ -1375,6 +1383,7 @@ fn back_command<E: Environment>(
 			let save = saves::named(&path.to_string_lossy());
 			if let Some(save) = save.filter(|_| at.is_none() && as_of.is_none()) {
 				let save = library.save(save)?;
+				saves::unlock_for(library, &[&save], (environment, timings))?;
 				return restore_save(library, &save, json, output);
 			}
 			let (folder, root) = folder_here(library, environment)?;
@@ -1385,6 +1394,7 @@ fn back_command<E: Environment>(
 					let name = saves::name(save.id);
 					return Err(CliError::SaveOfAnother(name, save.path));
 				}
+				saves::unlock_for(library, &[&save], (environment, timings))?;
 				return restore_save(library, &save, json, output);
 			}
 			secrets_if_asked(library, folder.id, (environment, timings))?;

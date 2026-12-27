@@ -1527,6 +1527,8 @@ fn became(files: &[Recorded]) -> Vec<Became> {
 				path: one.pending.path.clone(),
 				entity: one.entity.or(one.pending.entity),
 				content: sealed.or(one.pending.hash),
+				secret: one.pending.secret,
+				was: one.made_secret,
 			}
 		})
 		.collect()
