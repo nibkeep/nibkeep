@@ -102,7 +102,7 @@ impl Library {
 	/// Whether a sealed copy that the replica holds with a content's own key holds it, as
 	/// reading each shows.
 	fn opens(&mut self, space: SpaceId, content: &Hash, now: u64) -> Result<bool, NodeError> {
-		let copies = self.space(space)?.stored.held_copies(content, false);
+		let copies = self.space(space)?.stored.held_copies(content, false)?;
 		let copies: Vec<Hash> = copies.into_iter().map(|(sealed, _)| sealed).collect();
 		let mut opens = false;
 		for sealed in &copies {

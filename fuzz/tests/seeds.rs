@@ -354,10 +354,9 @@ fn log_seed_parcels() -> (
 	let sealed = secrets
 		.commit(&author, &keys, vec![password], wall, &mut rng)
 		.expect("commits");
-	let record_key = secrets
-		.wrapped_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, record_key) = (secrets.wrapped_keys())
+		.expect("reads")
+		.pop()
 		.expect("a record key");
 	parcels.push(Ok(sealed.clone()));
 	let purged = *sealed
@@ -378,10 +377,9 @@ fn log_seed_parcels() -> (
 			&mut rng,
 		)
 		.expect("adds the key");
-	let blob_key = blobs
-		.wrapped_blob_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, blob_key) = (blobs.wrapped_blob_keys())
+		.expect("reads")
+		.pop()
 		.expect("a blob key");
 	parcels.push(blobs.purge_blob(&author, &keys, &content, wall, &mut rng));
 	// A change that purges another, and one that governs and purges, which is refused.

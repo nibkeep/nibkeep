@@ -188,7 +188,8 @@ impl Library {
 		}
 		let mut waits = Vec::new();
 		for pack in open.stored.packs_before(purge, &open.keys)? {
-			let copies: BTreeSet<Hash> = log.blob_keys(&pack).map(|(sealed, _)| *sealed).collect();
+			let keys = log.blob_keys(&pack, &open.keys)?;
+			let copies: BTreeSet<Hash> = keys.into_iter().map(|(sealed, _)| sealed).collect();
 			if !copies.is_empty() {
 				waits.push(copies);
 			}

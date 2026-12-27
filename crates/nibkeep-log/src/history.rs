@@ -1,7 +1,8 @@
 //! What a log's history is kept in: the changes it accepted, with their payloads and keys
 //! as far as it has them, and what they say for good, such as which change holds each sealed
-//! statement and what was purged. The log works on these lookups alone, so that the same
-//! logic reads its history from memory and from the log file on disk ([technical design: the state file]).
+//! statement and what was purged; and the wrapped keys of sealed blobs, found by what they
+//! say. The log works on these lookups alone, so that the same logic reads its history from
+//! memory and from the log file on disk ([technical design: the state file]).
 //!
 //! [technical design: the state file]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#75-the-state-file
 
@@ -13,7 +14,10 @@ use std::marker::PhantomData;
 
 use nibkeep_base::{Hash, StatementId};
 
-use crate::{Change, ChangeId, SealedPayload, SealedRecipe, WrappedChangeKey};
+use crate::keys::{Claim, Says};
+use crate::{
+	Change, ChangeId, SealedPayload, SealedRecipe, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+};
 
 /// What became of an accepted change's payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -305,6 +309,103 @@ pub trait History {
 	/// Returns an error if the storage cannot be read.
 	fn purged_blobs(&self) -> Result<Vec<Hash>, Self::Error>;
 
+	/// The wrapped keys kept for a sealed blob, in the order they were given in.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn blob_keys(&self, sealed: &Hash) -> Result<Vec<WrappedBlobKey>, Self::Error>;
+
+	/// Whether a wrapped key is kept for a sealed blob.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn has_blob_key(&self, sealed: &Hash) -> Result<bool, Self::Error> {
+		Ok(!self.blob_keys(sealed)?.is_empty())
+	}
+
+	/// Whether these are the wrapped keys kept for a sealed blob, kept with what each says
+	/// here.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn blob_keys_are(
+		&self,
+		sealed: &Hash,
+		keys: &[(WrappedBlobKey, Says)],
+	) -> Result<bool, Self::Error>;
+
+	/// The wrapped record keys kept for a secret statement.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn record_keys(&self, statement: StatementId) -> Result<Vec<WrappedKey>, Self::Error>;
+
+	/// Every wrapped record key, ordered by the ID of its statement.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn all_record_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, Self::Error>;
+
+	/// Keeps these wrapped record keys for a secret statement, in place of those before.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be written.
+	fn set_record_keys(
+		&mut self,
+		statement: StatementId,
+		keys: &[WrappedKey],
+	) -> Result<(), Self::Error>;
+
+	/// The sealed blobs with a wrapped key that says `claim`, ordered by hash. A storage may
+	/// name others beside them, so whoever asks opens the keys of each.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn blobs_claimed(&self, claim: Claim) -> Result<Vec<Hash>, Self::Error>;
+
+	/// The wrapped keys of the blobs that [`History::blobs_claimed`] gives, by blob, those of
+	/// one blob in their order.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn keys_claimed(&self, claim: Claim) -> Result<Vec<(Hash, Vec<WrappedBlobKey>)>, Self::Error> {
+		(self.blobs_claimed(claim)?.into_iter())
+			.map(|sealed| Ok((sealed, self.blob_keys(&sealed)?)))
+			.collect()
+	}
+
+	/// The sealed blobs with a wrapped key that says that they hold a content which a key of
+	/// another blob says too, ordered by hash. As [`History::blobs_claimed`], it may name others
+	/// beside them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn blobs_claimed_alike(&self) -> Result<Vec<Hash>, Self::Error>;
+
+	/// The sealed blobs that wrapped keys are kept for, ordered by hash.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn keyed_blobs(&self) -> Result<Vec<Hash>, Self::Error>;
+
+	/// Every wrapped key of a sealed blob, ordered by the blob's hash, and those of one blob
+	/// in the order they were given in.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn all_blob_keys(&self) -> Result<Vec<(Hash, WrappedBlobKey)>, Self::Error>;
+
 	/// Whether a sealed blob's key was destroyed.
 	///
 	/// # Errors
@@ -364,6 +465,18 @@ pub trait History {
 	///
 	/// Returns an error if the storage cannot be written.
 	fn purge_statement(&mut self, statement: StatementId) -> Result<(), Self::Error>;
+
+	/// Keeps these wrapped keys for a sealed blob, each with what it says, in place of those
+	/// kept before; none if there are none.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be written.
+	fn set_blob_keys(
+		&mut self,
+		sealed: Hash,
+		keys: &[(WrappedBlobKey, Says)],
+	) -> Result<(), Self::Error>;
 
 	/// Records that a sealed blob's key was destroyed.
 	///
@@ -431,6 +544,73 @@ pub fn next_of_author_one_by_one<H: History + ?Sized>(
 	Ok(next.into_iter().map(|(_, id)| id).collect())
 }
 
+/// The wrapped keys of sealed blobs, in memory, found by what they say.
+#[derive(Clone, Debug, Default)]
+pub struct BlobKeys {
+	keys: BTreeMap<Hash, Vec<(WrappedBlobKey, Says)>>,
+	claims: BTreeMap<Claim, BTreeSet<Hash>>,
+}
+
+impl BlobKeys {
+	/// The wrapped keys of a sealed blob, each with what it says.
+	#[must_use]
+	pub fn of(&self, sealed: &Hash) -> &[(WrappedBlobKey, Says)] {
+		self.keys.get(sealed).map_or(&[], Vec::as_slice)
+	}
+
+	/// Keeps these wrapped keys for a sealed blob, in place of those before.
+	pub fn set(&mut self, sealed: Hash, keys: &[(WrappedBlobKey, Says)]) {
+		for (_, says) in self.keys.remove(&sealed).unwrap_or_default() {
+			for claim in says.claims() {
+				if let Some(claimed) = self.claims.get_mut(&claim) {
+					claimed.remove(&sealed);
+					if claimed.is_empty() {
+						self.claims.remove(&claim);
+					}
+				}
+			}
+		}
+		if keys.is_empty() {
+			return;
+		}
+		for claim in keys.iter().flat_map(|(_, says)| says.claims()) {
+			self.claims.entry(claim).or_default().insert(sealed);
+		}
+		self.keys.insert(sealed, keys.to_vec());
+	}
+
+	/// The sealed blobs with a key that says `claim`, ordered by hash.
+	pub fn claimed(&self, claim: Claim) -> impl Iterator<Item = Hash> {
+		self.claims.get(&claim).into_iter().flatten().copied()
+	}
+
+	/// The sealed blobs with a key that says that they hold a content which a key of another
+	/// blob says too, ordered by hash.
+	#[must_use]
+	pub fn claimed_alike(&self) -> BTreeSet<Hash> {
+		(self.claims.iter())
+			.filter(|(claim, blobs)| matches!(claim, Claim::Content(_)) && blobs.len() > 1)
+			.flat_map(|(_, blobs)| blobs.iter().copied())
+			.collect()
+	}
+
+	/// The sealed blobs that there are keys for, ordered by hash.
+	pub fn sealed(&self) -> impl Iterator<Item = Hash> {
+		self.keys.keys().copied()
+	}
+
+	/// Every wrapped key, ordered by the sealed hash of its blob.
+	pub fn all(&self) -> impl Iterator<Item = (Hash, &WrappedBlobKey)> {
+		(self.keys.iter()).flat_map(|(sealed, keys)| keys.iter().map(|(key, _)| (*sealed, key)))
+	}
+
+	/// Whether there are none.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.keys.is_empty()
+	}
+}
+
 /// A log's history in memory. It never fails, so it takes the error type of the storage of
 /// the log's state, `E`.
 #[derive(Debug)]
@@ -442,6 +622,8 @@ pub struct MemoryHistory<E = Infallible> {
 	purged_changes: BTreeSet<ChangeId>,
 	purged_statements: BTreeSet<StatementId>,
 	purged_blobs: BTreeSet<Hash>,
+	record_keys: BTreeMap<StatementId, Vec<WrappedKey>>,
+	blob_keys: BlobKeys,
 	error: PhantomData<fn() -> E>,
 }
 
@@ -455,6 +637,8 @@ impl<E> Default for MemoryHistory<E> {
 			purged_changes: BTreeSet::new(),
 			purged_statements: BTreeSet::new(),
 			purged_blobs: BTreeSet::new(),
+			record_keys: BTreeMap::new(),
+			blob_keys: BlobKeys::default(),
 			error: PhantomData,
 		}
 	}
@@ -535,6 +719,57 @@ impl<E: Debug> History for MemoryHistory<E> {
 		Ok(self.purged_blobs.iter().copied().collect())
 	}
 
+	fn blob_keys(&self, sealed: &Hash) -> Result<Vec<WrappedBlobKey>, E> {
+		Ok((self.blob_keys.of(sealed).iter())
+			.map(|(key, _)| key.clone())
+			.collect())
+	}
+
+	fn blob_keys_are(&self, sealed: &Hash, keys: &[(WrappedBlobKey, Says)]) -> Result<bool, E> {
+		Ok(self.blob_keys.of(sealed) == keys)
+	}
+
+	fn record_keys(&self, statement: StatementId) -> Result<Vec<WrappedKey>, E> {
+		Ok(self
+			.record_keys
+			.get(&statement)
+			.cloned()
+			.unwrap_or_default())
+	}
+
+	fn all_record_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, E> {
+		Ok((self.record_keys.iter())
+			.flat_map(|(&statement, keys)| keys.iter().map(move |key| (statement, key.clone())))
+			.collect())
+	}
+
+	fn set_record_keys(&mut self, statement: StatementId, keys: &[WrappedKey]) -> Result<(), E> {
+		if keys.is_empty() {
+			self.record_keys.remove(&statement);
+		} else {
+			self.record_keys.insert(statement, keys.to_vec());
+		}
+		Ok(())
+	}
+
+	fn blobs_claimed(&self, claim: Claim) -> Result<Vec<Hash>, E> {
+		Ok(self.blob_keys.claimed(claim).collect())
+	}
+
+	fn blobs_claimed_alike(&self) -> Result<Vec<Hash>, E> {
+		Ok(self.blob_keys.claimed_alike().into_iter().collect())
+	}
+
+	fn keyed_blobs(&self) -> Result<Vec<Hash>, E> {
+		Ok(self.blob_keys.sealed().collect())
+	}
+
+	fn all_blob_keys(&self) -> Result<Vec<(Hash, WrappedBlobKey)>, E> {
+		Ok((self.blob_keys.all())
+			.map(|(sealed, key)| (sealed, key.clone()))
+			.collect())
+	}
+
 	fn is_blob_purged(&self, sealed: &Hash) -> Result<bool, E> {
 		Ok(self.purged_blobs.contains(sealed))
 	}
@@ -595,6 +830,11 @@ impl<E: Debug> History for MemoryHistory<E> {
 
 	fn purge_statement(&mut self, statement: StatementId) -> Result<(), E> {
 		self.purged_statements.insert(statement);
+		Ok(())
+	}
+
+	fn set_blob_keys(&mut self, sealed: Hash, keys: &[(WrappedBlobKey, Says)]) -> Result<(), E> {
+		self.blob_keys.set(sealed, keys);
 		Ok(())
 	}
 

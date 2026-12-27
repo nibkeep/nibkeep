@@ -17,7 +17,7 @@ use nibkeep_node::{
 use nibkeep_testkit::{TestRng, assert_empty};
 
 use crate::common::copies::{new_folder, scratch, write_at};
-use crate::common::{library, link_in_place_of, make_folder, now, placing, today};
+use crate::common::{self, library, link_in_place_of, make_folder, now, placing, today};
 
 /// A library with the folder `Work` in its space, and `Work/Site` in that, each with a file.
 struct Nested {
@@ -438,6 +438,9 @@ fn a_live_place_shows_links_too() {
 
 #[test]
 fn a_link_is_the_seat_of_its_folder_which_moves_with_it() {
+	if !common::FILES_HAVE_NUMBERS {
+		return;
+	}
 	let mut nested = Nested::new("moved");
 	let (work, site) = (nested.work, nested.site);
 	let own = nested.keep(site, "site");

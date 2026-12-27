@@ -593,7 +593,7 @@ impl Number {
 	/// when it was made. Which disk it is on is no part of it, as disks' own numbers change.
 	pub(crate) fn of(on_disk: &Path) -> Option<Self> {
 		let metadata = fs::symlink_metadata(on_disk).ok()?;
-		let made = metadata.created().ok().and_then(nanos)?;
+		let made = made(on_disk, &metadata)?;
 		#[cfg(unix)]
 		let number = u128::from(std::os::unix::fs::MetadataExt::ino(&metadata));
 		#[cfg(windows)]
@@ -616,6 +616,26 @@ impl Number {
 			made: i64::from_be_bytes(made.try_into().ok()?),
 		})
 	}
+}
+
+/// When the file system says that a file was made, in nanoseconds since 1970. Linux is asked
+/// itself, as Rust's library asks it only where it goes with the GNU C library.
+#[cfg(target_os = "linux")]
+fn made(on_disk: &Path, _: &fs::Metadata) -> Option<i64> {
+	use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+	let found = statx(CWD, on_disk, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+	if found.stx_mask & StatxFlags::BTIME.bits() == 0 {
+		return None;
+	}
+	(found.stx_btime.tv_sec.checked_mul(1_000_000_000))?
+		.checked_add(i64::from(found.stx_btime.tv_nsec))
+}
+
+/// When the file system says that a file was made, in nanoseconds since 1970.
+#[cfg(not(target_os = "linux"))]
+fn made(_: &Path, metadata: &fs::Metadata) -> Option<i64> {
+	metadata.created().ok().and_then(nanos)
 }
 
 /// Whether a file is executable, where the system says: by its owner, as Git reads it.

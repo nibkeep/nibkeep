@@ -379,7 +379,7 @@ fn blobs_saved_in_a_burst_wait_with_it() {
 	drop(stored);
 	let stored = reopened(&space, 10);
 	for blob in &blobs {
-		assert!(stored.holds_blob(blob));
+		assert!(stored.holds_blob(blob).expect("reads"));
 	}
 }
 

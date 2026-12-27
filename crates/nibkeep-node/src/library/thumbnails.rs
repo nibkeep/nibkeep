@@ -588,7 +588,7 @@ impl Library {
 					content: jpeg.0,
 					size,
 					made_with,
-					held: open.stored.holds_ordinary_blob(&jpeg.0),
+					held: open.stored.holds_ordinary_blob(&jpeg.0)?,
 				},
 			));
 		}
@@ -752,7 +752,7 @@ impl Library {
 		thumbnail: &ThumbnailOf,
 	) -> Result<Option<Vec<u8>>, NodeError> {
 		let open = self.space(space)?;
-		if !open.stored.holds_ordinary_blob(&thumbnail.content) {
+		if !open.stored.holds_ordinary_blob(&thumbnail.content)? {
 			return Ok(None);
 		}
 		self.file_content(space, &thumbnail.content, MOST_PICTURE_BYTES)

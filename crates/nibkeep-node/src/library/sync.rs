@@ -531,6 +531,9 @@ pub struct Syncing<'a> {
 	/// What the replica keeps of each space's blobs, as worked out for this sync: again only
 	/// once changes or keys came since, which may change what its files are.
 	plan: Option<BTreeMap<SpaceId, Keeps>>,
+	/// The sealed blobs, each of a space, that were found to be of contents which the plan does
+	/// not keep, so that none of their keys is opened again until there is another plan.
+	unkept: BTreeSet<(SpaceId, Hash)>,
 	/// The records of the sync role, opened once the other replica asks for proofs, which
 	/// hold what was proved, or once this one syncs with a mailbox, which hold what it is
 	/// still to offer that.
@@ -656,6 +659,7 @@ impl<'a> Syncing<'a> {
 			gathering: BTreeSet::new(),
 			blobs_came: BTreeSet::new(),
 			plan: None,
+			unkept: BTreeSet::new(),
 			records: None,
 			offers: BTreeMap::new(),
 			packs: BTreeMap::new(),
@@ -1070,6 +1074,7 @@ impl Syncing<'_> {
 		self.held(space)?;
 		if self.plan.is_none() {
 			self.plan = Some(self.library.plan((self.now)())?);
+			self.unkept.clear();
 		}
 		let keeps = self
 			.plan
@@ -1080,28 +1085,33 @@ impl Syncing<'_> {
 		let open = self.library.space(space)?;
 		let log = open.stored.log();
 		let held: BTreeSet<Hash> = open.stored.sealed_blobs()?.into_iter().collect();
-		let aside: BTreeSet<Hash> = open.stored.aside_blobs().into_iter().collect();
-		let sealed: BTreeSet<Hash> = log.wrapped_blob_keys().map(|(sealed, _)| *sealed).collect();
+		let aside: BTreeSet<Hash> = open.stored.aside_blobs()?.into_iter().collect();
 		// What a purge that is held back takes makes nothing spare.
 		let going = self.held_back.get(&space).map(|held| &held.going);
 		let packs = open.stored.packs(&open.keys).once_purged(going);
 		let mut wanted = Vec::new();
-		for sealed in sealed {
+		for sealed in log.keyed_blobs()? {
 			if held.contains(&sealed) || asked.contains(&sealed) || !lists(&sealed) {
+				continue;
+			}
+			// One whose damaged copy is kept aside comes again all the same, so that the
+			// damaged copy goes, and the copy that came then goes the planner's way.
+			let is_aside = aside.contains(&sealed);
+			if !is_aside && self.unkept.contains(&(space, sealed)) {
 				continue;
 			}
 			// A blob whose content this replica cannot tell, as a secret file's while the
 			// secrets are locked, is kept, as every secret file is.
-			let ordinary = !log.is_secret_blob(&sealed);
-			if let Some(content) = log.content_of_sealed(&sealed).filter(|_| ordinary) {
-				// One whose damaged copy is kept aside comes again all the same, so that the
-				// damaged copy goes, and the copy that came then goes the planner's way.
-				if !keeps.keeps(&content) && !aside.contains(&sealed) {
+			let key = (log.opened_blob_key(&sealed, &open.keys)?).filter(|key| !key.is_secret());
+			if let Some(key) = key {
+				let content = key.content;
+				if !keeps.keeps(&content) && !is_aside {
+					self.unkept.insert((space, sealed));
 					continue;
 				}
 				// Each copy of new text is one version's own.
-				if log.version_of_text(&sealed).is_some() {
-					if aside.contains(&sealed) || !packs.is_spare(&content)? {
+				if key.version().is_some() {
+					if is_aside || !packs.is_spare(&content)? {
 						wanted.push(sealed);
 					}
 					if wanted.len() >= most {
@@ -1113,10 +1123,8 @@ impl Syncing<'_> {
 				// that the other replica holds, unless one held here is smaller: a replica
 				// settles on the smallest, and lets a larger one that it holds go once the
 				// smaller has come.
-				let copies: Vec<Hash> = log
-					.blob_keys(&content)
-					.map(|(copy, _)| *copy)
-					.filter(|copy| !log.is_secret_blob(copy))
+				let copies: Vec<Hash> = (log.ordinary_blob_keys(&content, &open.keys)?.into_iter())
+					.map(|(copy, _)| copy)
 					.collect();
 				let first_listed = copies.iter().filter(|copy| lists(copy)).min();
 				let first_held = copies.iter().filter(|copy| held.contains(copy)).min();
@@ -1125,7 +1133,7 @@ impl Syncing<'_> {
 					continue;
 				}
 				// Nor one that only versions need which this replica reads from a pack.
-				if !aside.contains(&sealed) && packs.is_spare(&content)? {
+				if !is_aside && packs.is_spare(&content)? {
 					continue;
 				}
 			}
@@ -1359,18 +1367,12 @@ impl Holder for Syncing<'_> {
 			})
 			.collect();
 		holdings.extend(
-			log.wrapped_keys()
-				.map(|(statement, key)| Holding::RecordKey {
-					statement,
-					key: key.clone(),
-				}),
+			(log.wrapped_keys()?.into_iter())
+				.map(|(statement, key)| Holding::RecordKey { statement, key }),
 		);
 		holdings.extend(
-			log.wrapped_blob_keys()
-				.map(|(sealed, key)| Holding::BlobKey {
-					sealed: *sealed,
-					key: key.clone(),
-				}),
+			(log.wrapped_blob_keys()?.into_iter())
+				.map(|(sealed, key)| Holding::BlobKey { sealed, key }),
 		);
 		holdings.extend(
 			self.library
@@ -1500,15 +1502,14 @@ impl Holder for Syncing<'_> {
 		}
 		let held: Vec<Hash> = {
 			let stored = &self.library.space(space)?.stored;
-			challenges
-				.iter()
-				.filter(|challenge| !challenge.plain)
-				.map(|challenge| challenge.sealed)
-				.filter(|sealed| {
-					!stored.log().wrapped_blob_keys_of(sealed).is_empty()
-						&& stored.holds_sealed(sealed)
-				})
-				.collect()
+			let mut held = Vec::new();
+			for challenge in challenges.iter().filter(|challenge| !challenge.plain) {
+				let sealed = challenge.sealed;
+				if stored.log().has_blob_key(&sealed)? && stored.holds_sealed(&sealed) {
+					held.push(sealed);
+				}
+			}
+			held
 		};
 		if held.is_empty() {
 			return Ok(answers);
@@ -1694,10 +1695,10 @@ impl Holder for Syncing<'_> {
 	) -> Result<bool, NodeError> {
 		self.batch(space)?;
 		let open = self.space(space)?;
-		let before = open.stored.log().wrapped_keys_of(statement).len();
+		let before = open.stored.log().wrapped_keys_of(statement)?.len();
 		let kept = match open.stored.receive_wrapped_key(statement, key, &open.keys) {
 			Err(error) if !refused(&error) => return Err(error.into()),
-			_ => open.stored.log().wrapped_keys_of(statement).len() > before,
+			_ => open.stored.log().wrapped_keys_of(statement)?.len() > before,
 		};
 		self.came += usize::from(kept);
 		self.received_in_batch()?;
@@ -1717,21 +1718,24 @@ impl Holder for Syncing<'_> {
 		// Saved at once, under the replica's blob lock, which a batch would hold too long.
 		self.end_batch()?;
 		let open = self.space(space)?;
-		let before = open.stored.log().wrapped_blob_keys_of(&sealed).to_vec();
+		let before = open.stored.log().wrapped_blob_keys_of(&sealed)?;
 		let mut kept = match open.stored.receive_blob_key(sealed, key, &open.keys) {
 			Err(error) if !refused(&error) => return Err(error.into()),
-			_ => open.stored.log().wrapped_blob_keys_of(&sealed) != before.as_slice(),
+			_ => open.stored.log().wrapped_blob_keys_of(&sealed)? != before,
 		};
 		// A file in place that had no key may have lost it as a wrong one, which this may be
 		// again: another program found it, or this one before it started anew. So the blob is
 		// opened before the key counts, as a copy would else be taken for held, and none asked
 		// for.
-		let unchecked = (kept
+		let unchecked = if kept
 			&& before.is_empty()
 			&& open.stored.holds_sealed(&sealed)
-			&& open.stored.keyed_elsewhere(&[sealed]).is_empty())
-		.then(|| open.stored.log().content_of_sealed(&sealed))
-		.flatten();
+			&& open.stored.keyed_elsewhere(&[sealed]).is_empty()
+		{
+			open.stored.content_of_sealed(&sealed)?
+		} else {
+			None
+		};
 		if let Some(content) = unchecked {
 			let now = (self.now)();
 			let (holds, _) = self
@@ -1743,7 +1747,7 @@ impl Holder for Syncing<'_> {
 		if kept {
 			self.plan = None;
 			self.came += 1;
-			let content = (self.library.space(space)?.stored.log()).content_of_sealed(&sealed);
+			let content = (self.library.space(space)?.stored).content_of_sealed(&sealed)?;
 			self.came_into.entry(space).or_default().1.extend(content);
 		}
 		Ok(kept)
@@ -1760,13 +1764,7 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		// Keys come before blobs: a blob without one is no blob of the space, and whatever
 		// its size, none of it is written.
-		if self
-			.space(space)?
-			.stored
-			.log()
-			.wrapped_blob_keys_of(&sealed)
-			.is_empty()
-		{
+		if !(self.space(space)?.stored.log()).has_blob_key(&sealed)? {
 			return Ok(false);
 		}
 		// Nor is one that would leave the disk too full, so that another replica cannot
@@ -1866,13 +1864,7 @@ impl Holder for Syncing<'_> {
 		// A blob takes long to come, and is written apart from the log.
 		self.end_batch()?;
 		let taken = self.room_taken.remove(&sealed);
-		if self
-			.space(space)?
-			.stored
-			.log()
-			.wrapped_blob_keys_of(&sealed)
-			.is_empty()
-		{
+		if !(self.space(space)?.stored.log()).has_blob_key(&sealed)? {
 			return Ok(false);
 		}
 		// The room for a blob that it took when it was offered was counted then.

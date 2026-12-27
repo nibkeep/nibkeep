@@ -1062,13 +1062,15 @@ impl Library {
 		// aside.
 		let mut due = Vec::new();
 		for (candidate, copies) in &read {
-			let stored = &self.space(candidate.space)?.stored;
-			let log = stored.log();
-			if copies.iter().all(|sealed| {
-				stored.holds_sealed(sealed)
-					&& !log.is_secret_blob(sealed)
-					&& log.content_of_sealed(sealed) == Some(candidate.content)
-			}) {
+			let open = self.space(candidate.space)?;
+			let mut stands = true;
+			for sealed in copies {
+				stands = stands
+					&& open.stored.holds_sealed(sealed)
+					&& (open.stored.log().opened_blob_key(sealed, &open.keys)?)
+						.is_some_and(|key| !key.is_secret() && key.content == candidate.content);
+			}
+			if stands {
 				due.push((*candidate, false));
 			} else {
 				removed.waiting += 1;
@@ -1317,19 +1319,27 @@ impl Library {
 		let archive_counts = own_archive || standing.2.values().any(|marks| marks.archive);
 		let disks = self.disks_of(new_space, standing, false)?;
 		let since = wall_millis.saturating_sub(COUNTS_FOR_MILLIS);
-		let stored = &self.space(new_space)?.stored;
+		let open = self.space(new_space)?;
+		let stored = &open.stored;
 		let log = stored.log();
 		let mut proofs = Vec::new();
 		let mut put = Vec::new();
 		let mut asked = BTreeSet::new();
 		for (content, secret) in waiting.contents {
 			// Each with the content that it is to hold when opened: this one, or the pack.
-			let mut copies: Vec<(Hash, Hash)> = log
-				.blob_keys(&content)
-				.map(|(copy, _)| (*copy, content))
-				.filter(|(copy, _)| log.is_secret_blob(copy) == secret && stored.holds_sealed(copy))
+			let keyed: Vec<Hash> = if secret {
+				(log.secret_blob_keys(&content))
+					.map(|(copy, _)| *copy)
+					.collect()
+			} else {
+				(log.ordinary_blob_keys(&content, &open.keys)?.into_iter())
+					.map(|(copy, _)| copy)
+					.collect()
+			};
+			let mut copies: Vec<(Hash, Hash)> = (keyed.into_iter())
+				.filter(|copy| stored.holds_sealed(copy))
+				.map(|copy| (copy, content))
 				.collect();
-			copies.sort_unstable();
 			if !secret {
 				copies.extend(stored.packs_giving(&content)?);
 			}
@@ -1471,7 +1481,7 @@ impl Library {
 		apart: &BTreeSet<Hash>,
 	) -> Result<Vec<(Hash, Hash)>, NodeError> {
 		let stored = &self.space(space)?.stored;
-		let log = stored.log();
+		let opened = stored.opened_blob_keys()?;
 		// A space that this device drops keeps no blob, a secret one neither: one whose
 		// content cannot be read here, as while the secrets are locked, stands for its content
 		// by its sealed hash, and needs one copy elsewhere, as every replica keeps it.
@@ -1479,9 +1489,11 @@ impl Library {
 		let unkept: Vec<(Hash, Hash)> = stored
 			.sealed_blobs()?
 			.into_iter()
-			.filter(|sealed| nothing || !log.is_secret_blob(sealed))
-			.filter_map(|sealed| match log.content_of_sealed(&sealed) {
-				Some(content) => (!keeps.keeps(&content)).then_some((sealed, content)),
+			.filter_map(|sealed| match opened.get(&sealed) {
+				Some(key) if nothing || !key.is_secret() => {
+					(!keeps.keeps(&key.content)).then_some((sealed, key.content))
+				}
+				Some(_) => None,
 				None => nothing.then_some((sealed, sealed)),
 			})
 			.collect();
@@ -1521,35 +1533,21 @@ impl Library {
 	/// shows ([`Library::remove_proven`]). One that another space of the replica keeps a key
 	/// for is left out, as that space may lack the smaller copy's key.
 	fn twins(&self, space: SpaceId) -> Result<Vec<(Hash, Hash, Hash)>, NodeError> {
-		let stored = &self.space(space)?.stored;
-		let log = stored.log();
-		let held: BTreeSet<Hash> = stored
-			.sealed_blobs()?
-			.into_iter()
-			.filter(|sealed| !log.is_secret_blob(sealed))
-			.collect();
+		let open = self.space(space)?;
+		let stored = &open.stored;
 		let mut twins = Vec::new();
-		for sealed in &held {
-			// A purge of one version destroys the keys of its new text alone, so each copy of
-			// new text is a version's own.
-			if log.version_of_text(sealed).is_some() {
-				continue;
-			}
-			let Some(content) = log.content_of_sealed(sealed) else {
-				continue;
-			};
-			if let Some(smaller) = log
-				.blob_keys(&content)
-				.map(|(copy, _)| *copy)
-				.filter(|copy| copy < sealed && held.contains(copy))
-				.min()
-			{
-				twins.push((*sealed, content, smaller));
+		// New text of versions is not among them: a purge of one version destroys the keys of
+		// its new text alone, so each copy of that is a version's own.
+		for (content, sealed) in stored.log().contents_sealed_twice(&open.keys)? {
+			let mut held = (sealed.into_iter()).filter(|sealed| stored.holds_sealed(sealed));
+			if let Some(smallest) = held.next() {
+				twins.extend(held.map(|sealed| (sealed, content, smallest)));
 			}
 		}
 		if twins.is_empty() {
 			return Ok(twins);
 		}
+		twins.sort_unstable();
 		let sealed: Vec<Hash> = twins.iter().map(|(sealed, _, _)| *sealed).collect();
 		let elsewhere = stored.keyed_elsewhere(&sealed);
 		Ok(twins
@@ -1610,8 +1608,8 @@ impl Library {
 			let mut strictest: Option<Needs> = None;
 			let mut stating = state.storage().holding(&content)?;
 			let mut is_read_from = false;
-			for (sealed, _) in log.text_keys(&content) {
-				if let Some(version) = log.version_of_text(sealed) {
+			for (_, text) in log.text_keys(&content, &open.keys)? {
+				if let Some(version) = text.version() {
 					is_read_from = true;
 					stating.extend(state.storage().holding(&version)?);
 				}

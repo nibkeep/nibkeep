@@ -94,8 +94,8 @@ impl Library {
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		// Another key of the blob may have been opened since the caller looked.
-		let claim = match open.stored.log().opened_blob_key(sealed) {
-			Some((claimed, key)) if claimed == content => (*sealed, claim_of(content, key)),
+		let claim = match open.stored.log().opened_blob_key(sealed, &open.keys)? {
+			Some(known) if known.content == *content => (*sealed, claim_of(content, &known.key)),
 			_ => return Ok((Holds::Untold, 0)),
 		};
 		let known = readings()
@@ -156,7 +156,7 @@ impl Library {
 		let copies: Vec<Hash> = self
 			.space(space)?
 			.stored
-			.held_copies(content, secret)
+			.held_copies(content, secret)?
 			.into_iter()
 			.map(|(sealed, _)| sealed)
 			.collect();
@@ -195,11 +195,11 @@ impl Library {
 		let claimed = open
 			.stored
 			.log()
-			.claimed_blobs(contents, secret, &open.keys);
+			.claimed_blobs(contents, secret, &open.keys)?;
 		let mut opened = BTreeSet::new();
 		for sealed in claimed.into_keys() {
 			// Each wrong key dropped opens the next one of the blob.
-			while let Some(content) = self.space(space)?.stored.log().content_of_sealed(&sealed) {
+			while let Some(content) = self.space(space)?.stored.content_of_sealed(&sealed)? {
 				match self.blob_holds(space, (&sealed, &content), now, &|| false)? {
 					(Holds::No, _) => {}
 					(Holds::Yes, _) => {
@@ -232,7 +232,7 @@ impl Library {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let untold: BTreeSet<Hash> = log
-			.claimed_blobs(contents, secret, &open.keys)
+			.claimed_blobs(contents, secret, &open.keys)?
 			.into_iter()
 			.filter(|(sealed, disagree)| *disagree && !told(sealed))
 			.map(|(sealed, _)| sealed)

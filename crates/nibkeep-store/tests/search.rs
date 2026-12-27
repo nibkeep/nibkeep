@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::SigningKey;
-use nibkeep_log::{Parcel, SpaceKeys, WrappedKey};
+use nibkeep_log::{Parcel, SpaceKeys};
 use nibkeep_model::{FieldName, Operation, Statement, Value, fields};
 use nibkeep_store::{Found, StoredLog, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -368,12 +368,7 @@ fn statements_that_arrived_sealed_are_never_indexed() {
 
 	let mut on_reader = reader.open();
 	sync(&on_writer, &mut on_reader, &reader.keys, writer.wall);
-	let wrapped: Vec<(StatementId, WrappedKey)> = on_writer
-		.log()
-		.wrapped_keys()
-		.map(|(statement, wrapped)| (statement, wrapped.clone()))
-		.collect();
-	for (statement, wrapped) in wrapped {
+	for (statement, wrapped) in on_writer.log().wrapped_keys().expect("reads") {
 		on_reader
 			.receive_wrapped_key(statement, wrapped, &reader.keys)
 			.expect("keeps the key");

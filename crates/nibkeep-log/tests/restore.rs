@@ -421,6 +421,20 @@ fn a_restore_does_not_undo_a_purge_it_does_not_build_on() {
 	);
 }
 
+/// Has a device receive the wrapped blob keys of another.
+fn give_blob_keys(to: &mut Device, from: &Device, keys: &SpaceKeys) {
+	for (sealed, wrapped) in from.log.wrapped_blob_keys().infallible() {
+		to.log
+			.receive_blob_key(sealed, wrapped, keys)
+			.expect("takes the blob key");
+	}
+}
+
+/// How many keys a device has for a content.
+fn count_of_keys(device: &Device, content: &Hash, keys: &SpaceKeys) -> usize {
+	device.log.blob_keys(content, keys).infallible().len()
+}
+
 #[test]
 fn a_purged_secret_and_a_purged_blob_key_come_back_once_restored() {
 	let mut space = space("secret restored");
@@ -441,13 +455,7 @@ fn a_purged_secret_and_a_purged_blob_key_come_back_once_restored() {
 	space
 		.desktop
 		.receive_from(&space.phone, &space.keys, start() + 30_000);
-	for (sealed, wrapped) in space.phone.log.wrapped_blob_keys() {
-		space
-			.desktop
-			.log
-			.receive_blob_key(*sealed, wrapped.clone(), &space.keys)
-			.expect("takes the blob key");
-	}
+	give_blob_keys(&mut space.desktop, &space.phone, &space.keys);
 	assert_eq!(texts(&space.desktop.log, ada, PASSWORD), ["hunter2"]);
 	let secret = space
 		.phone
@@ -482,7 +490,7 @@ fn a_purged_secret_and_a_purged_blob_key_come_back_once_restored() {
 		kept_apart.extend(kept(&mut space.desktop));
 	}
 	nibkeep_testkit::assert_empty!(texts(&space.desktop.log, ada, PASSWORD));
-	assert_eq!(space.desktop.log.blob_keys(&content).count(), 0);
+	assert_eq!(count_of_keys(&space.desktop, &content, &space.keys), 0);
 	let kept = kept_apart;
 	assert!(kept.iter().any(
 		|(_, part)| matches!(part, Kept::RecordKeys(statement, _) if *statement == password_id)
@@ -509,21 +517,15 @@ fn a_purged_secret_and_a_purged_blob_key_come_back_once_restored() {
 		.expect("restores");
 	give_back(&mut space.desktop, &kept, &space.keys, start() + 120_000);
 	assert_eq!(texts(&space.desktop.log, ada, PASSWORD), ["hunter2"]);
-	assert_eq!(space.desktop.log.blob_keys(&content).count(), 1);
+	assert_eq!(count_of_keys(&space.desktop, &content, &space.keys), 1);
 
 	// The phone takes the restore, and the keys again from the desktop.
 	space
 		.phone
 		.receive_from(&space.desktop, &space.keys, start() + 150_000);
-	for (sealed, wrapped) in space.desktop.log.wrapped_blob_keys() {
-		space
-			.phone
-			.log
-			.receive_blob_key(*sealed, wrapped.clone(), &space.keys)
-			.expect("takes the blob key");
-	}
+	give_blob_keys(&mut space.phone, &space.desktop, &space.keys);
 	assert_eq!(texts(&space.phone.log, ada, PASSWORD), ["hunter2"]);
-	assert_eq!(space.phone.log.blob_keys(&content).count(), 1);
+	assert_eq!(count_of_keys(&space.phone, &content, &space.keys), 1);
 }
 
 #[test]

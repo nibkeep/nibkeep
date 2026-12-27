@@ -2221,9 +2221,7 @@ impl Library {
 	) -> Result<(), NodeError> {
 		let log = self.space(space)?.stored.log();
 		for (entity, content) in versions {
-			let sealed: BTreeSet<Hash> = log
-				.blob_keys(&content)
-				.filter(|(sealed, _)| log.is_secret_blob(sealed))
+			let sealed: BTreeSet<Hash> = (log.secret_blob_keys(&content))
 				.map(|(sealed, _)| *sealed)
 				.collect();
 			index.note_secret(folder, (entity, content), &sealed)?;
@@ -2272,7 +2270,8 @@ impl Library {
 		(entity, content): (EntityId, Hash),
 		secret_versions: &SecretVersions,
 	) -> Result<bool, NodeError> {
-		let log = self.space(space)?.stored.log();
+		let open = self.space(space)?;
+		let log = open.stored.log();
 		if let Some(sealed) = secret_versions.get(&(entity, content)) {
 			if sealed.is_empty() {
 				return Ok(false);
@@ -2294,10 +2293,7 @@ impl Library {
 		if was_secret {
 			return Ok(false);
 		}
-		if log
-			.blob_keys(&content)
-			.any(|(sealed, _)| !log.is_secret_blob(sealed))
-		{
+		if !(log.ordinary_blob_keys(&content, &open.keys)?).is_empty() {
 			return Ok(false);
 		}
 		for entity in state.merged(state.canonical(entity)?)? {

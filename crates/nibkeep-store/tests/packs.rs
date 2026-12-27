@@ -91,13 +91,13 @@ pub(crate) fn hand_over(
 			.receive(&parcel.expect("is there"), &to.keys, start())
 			.expect("receives");
 	}
-	for (sealed, wrapped) in from.log().wrapped_blob_keys() {
+	for (sealed, wrapped) in from.log().wrapped_blob_keys().expect("reads") {
 		stored
-			.receive_blob_key(*sealed, wrapped.clone(), &to.keys)
+			.receive_blob_key(sealed, wrapped, &to.keys)
 			.expect("takes the key");
 	}
 	for sealed in from.sealed_blobs().expect("lists") {
-		let content = from.log().content_of_sealed(&sealed).expect("is known");
+		let content = (from.content_of_sealed(&sealed).expect("reads")).expect("is known");
 		if sends(&content) {
 			let (size, blob) = (from.open_sealed_blob(&sealed).expect("opens")).expect("held");
 			stored
@@ -394,7 +394,11 @@ fn something_else_does_without_what_its_own_packs_give() {
 	};
 	assert_eq!(elsewhere(&there), ([].into(), false), "it has no pack");
 	let pack = *packs(&stored).first().expect("it is stated");
-	there.extend((stored.log().blob_keys(&pack)).map(|(sealed, _)| *sealed));
+	there.extend(
+		(stored.held_copies(&pack, false).expect("reads"))
+			.into_iter()
+			.map(|(sealed, _)| sealed),
+	);
 	assert_eq!(elsewhere(&there), (here.blobs.clone(), true));
 	let one = *here.blobs.first_key_value().expect("one is spare").0;
 	there.remove(&one);
@@ -429,7 +433,7 @@ fn something_else_keeps_what_recipes_gone_here_name() {
 	let later = go_on(&mut stored, &mut apart, "there");
 	let there: BTreeSet<Hash> = (stored.sealed_blobs().expect("lists").into_iter())
 		.filter(|sealed| {
-			let content = stored.log().content_of_sealed(sealed).expect("is known");
+			let content = (stored.content_of_sealed(sealed).expect("reads")).expect("is known");
 			!later.contains(&content) || first.contains(&content)
 		})
 		.collect();
@@ -575,7 +579,7 @@ fn of_two_packs_of_the_same_versions_one_goes() {
 		assert_eq!(packs(stored).len(), 2);
 		device.spare(stored);
 		let held: Vec<Hash> = (packs(stored).into_iter())
-			.filter(|pack| stored.holds_ordinary_blob(pack))
+			.filter(|pack| stored.holds_ordinary_blob(pack).expect("reads"))
 			.collect();
 		assert_eq!(held.len(), 1);
 		assert_eq!(device.take_in(stored), 0);
@@ -893,7 +897,11 @@ fn a_change_whose_id_a_pack_names_with_another_is_told_apart_by_its_statement() 
 	assert_ne!(stored.log().summaries().expect("reads").len(), 0, "{moved}");
 	phone.take_in(&mut stored);
 	assert_eq!(phone.spare(&mut stored), (0, 2));
-	assert!(stored.holds_ordinary_blob(&Hash::of(&versions[2])));
+	assert!(
+		stored
+			.holds_ordinary_blob(&Hash::of(&versions[2]))
+			.expect("reads")
+	);
 	for version in &versions {
 		phone.read(&stored, version).expect("opens");
 	}

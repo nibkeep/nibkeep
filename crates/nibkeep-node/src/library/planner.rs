@@ -253,7 +253,7 @@ impl Library {
 					_ => None,
 				})
 		};
-		let sealed = self.sealed_sources(space, content)?;
+		let sealed = self.space(space)?.sealed_sources(content)?;
 		let mut holders = Vec::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
 			let Some(key) = replica
@@ -418,11 +418,8 @@ impl Library {
 		if !archive {
 			files.all = open.stored.contents_held_in(&FILE, &CONTENT)?;
 			// New text of a version, which only files have, is no file's content itself.
-			let log = open.stored.log();
-			(files.all).extend(
-				log.texts()
-					.filter_map(|(sealed, _)| log.content_of_sealed(sealed)),
-			);
+			let texts = open.stored.log().texts(&open.keys)?;
+			(files.all).extend(texts.into_iter().map(|(_, text)| text.content));
 			let packs = open.stored.packs_if_fetched(&open.keys);
 			for (pack, is_wanted) in packs.longer_than(SMALL_PACK)? {
 				files.all.insert(pack);
@@ -464,7 +461,7 @@ impl Library {
 			// The original stands for a content's copy only where no other version is read from
 			// that. One without a sealed copy anywhere, as most, is named by no recipe.
 			if choice.needs.kept == Kept::Store
-				|| (open.stored.log().blob_keys(&content).next().is_some()
+				|| (!(open.stored.log().blob_keys(&content, &open.keys)?).is_empty()
 					&& self.named_by_file(space, &members)?.contains(&content))
 				|| (archive && is_kept()?)
 			{

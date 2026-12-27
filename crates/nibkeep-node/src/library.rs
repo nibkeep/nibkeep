@@ -1247,12 +1247,14 @@ impl Library {
 				continue;
 			}
 			let other = open.stored.log();
-			let mut holds = (sealed.iter())
-				.any(|sealed| !other.wrapped_blob_keys_of(sealed).is_empty())
-				|| (contents.iter())
-					.any(|content| !open.stored.held_copies(content, secret).is_empty());
+			let mut holds = false;
+			for sealed in &sealed {
+				holds = holds || other.has_blob_key(sealed)?;
+			}
 			for content in contents {
-				holds = holds || (!secret && open.holds_ordinary(content)?);
+				holds = holds
+					|| !open.stored.held_copies(content, secret)?.is_empty()
+					|| (!secret && open.holds_ordinary(content)?);
 			}
 			if holds {
 				holding.push(id);
@@ -1875,7 +1877,19 @@ impl Space {
 	/// Whether this replica can read a content now, whether it is sealed for every replica or
 	/// for the secrets.
 	pub(crate) fn holds(&self, content: &Hash) -> Result<bool, NodeError> {
-		Ok(self.stored.holds_blob(content) || self.holds_ordinary(content)?)
+		Ok(self.stored.holds_blob(content)? || self.holds_ordinary(content)?)
+	}
+
+	/// The sealed copies that every replica of the space reads a file's content from, as
+	/// [`StoredLog::sealed_sources_of`] gives them; none without a content.
+	pub(crate) fn sealed_sources(
+		&self,
+		content: Option<Hash>,
+	) -> Result<Vec<Vec<Hash>>, NodeError> {
+		Ok(content.map_or_else(
+			|| Ok(Vec::new()),
+			|content| self.stored.sealed_sources_of(&content, &self.keys),
+		)?)
 	}
 
 	/// Opens a content for reading, as every replica of the space can.
@@ -2524,7 +2538,8 @@ fn defines_types(operations: &[Operation]) -> bool {
 }
 
 /// The sealed copies of a content that these spaces hold and can read, with keys of the kind
-/// given, secret or ordinary, smallest sealed hash first, each once.
+/// given, secret or ordinary, smallest sealed hash first, each once. A space that cannot be
+/// read now gives none, as whoever asks seals the content anew without one.
 pub(crate) fn held_copies_in<'a>(
 	spaces: impl IntoIterator<Item = &'a Space>,
 	content: &Hash,
@@ -2532,7 +2547,7 @@ pub(crate) fn held_copies_in<'a>(
 ) -> Vec<(Hash, Key)> {
 	let mut copies: Vec<(Hash, Key)> = spaces
 		.into_iter()
-		.flat_map(|open| open.stored.held_copies(content, secret))
+		.flat_map(|open| (open.stored.held_copies(content, secret)).unwrap_or_default())
 		.collect();
 	copies.sort_by_key(|(sealed, _)| *sealed);
 	copies.dedup_by_key(|(sealed, _)| *sealed);

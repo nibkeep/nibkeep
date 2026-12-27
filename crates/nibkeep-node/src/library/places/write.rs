@@ -2025,7 +2025,9 @@ impl Library {
 		}
 		let open = self.space(space).map_err(|error| error.to_string())?;
 		let gone = || "this device holds no copy of its content".to_owned();
-		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content) {
+		let is_held = open.stored.has_secret_blob_key(content)
+			&& (open.stored.holds_blob(content)).map_err(|error| error.to_string())?;
+		if !is_held {
 			return Err(gone());
 		}
 		let mut reader = open.stored.open_blob(content).map_err(|_| gone())?;
@@ -2054,7 +2056,7 @@ impl Library {
 			return Ok(None);
 		}
 		let open = self.space(space)?;
-		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content) {
+		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content)? {
 			return Ok(None);
 		}
 		let reader = open.stored.open_blob(content)?;

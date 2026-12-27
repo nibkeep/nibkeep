@@ -264,12 +264,7 @@ fn import_until_killed(directory: &Path) -> ! {
 	)
 	.expect("opens the space");
 	// Every blob has its own content, so the store's keys count the blobs imported.
-	let mut imported = stored
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, _)| *sealed)
-		.collect::<BTreeSet<_>>()
-		.len();
+	let mut imported = stored.log().keyed_blobs().expect("reads").len();
 	let mut rng = TestRng::new(&format!("crash child importing {imported}"));
 	loop {
 		let wall = millis_at("2026-10-12", 10, 0) + u64::try_from(imported).expect("small");
@@ -354,7 +349,7 @@ fn a_crash_while_importing_leaves_every_blob_whole() {
 		for number in 0..=imported {
 			let content = blob_content(number);
 			let hash = Hash::of(&content);
-			if number == imported && !stored.holds_blob(&hash) {
+			if number == imported && !stored.holds_blob(&hash).expect("reads") {
 				continue;
 			}
 			let mut read = Vec::new();
@@ -371,8 +366,9 @@ fn a_crash_while_importing_leaves_every_blob_whole() {
 		others.extend(blob_files(&path.with_file_name("tmp")).1);
 		let keyed: BTreeSet<Hash> = stored
 			.log()
-			.wrapped_blob_keys()
-			.map(|(sealed, _)| *sealed)
+			.keyed_blobs()
+			.expect("reads")
+			.into_iter()
 			.collect();
 		let (small, unnamed) = small_blobs(&directory);
 		sealed.extend(small);

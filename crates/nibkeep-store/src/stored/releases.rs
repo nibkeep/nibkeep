@@ -56,11 +56,11 @@ impl Packs<'_> {
 	/// Returns an error if the files cannot be read.
 	pub fn lets_blob_go(&self, sealed: &Hash) -> Result<bool, StoreError> {
 		let log = &self.stored.log;
-		if log.wrapped_blob_keys_of(sealed).is_empty() {
+		if !log.has_blob_key(sealed)? {
 			return Ok(true);
 		}
-		match log.content_of_sealed(sealed) {
-			Some(content) if !log.is_secret_blob(sealed) => self.is_spare(&content),
+		match log.opened_blob_key(sealed, self.keys)? {
+			Some(key) if !key.is_secret() => self.is_spare(&key.content),
 			_ => Ok(false),
 		}
 	}

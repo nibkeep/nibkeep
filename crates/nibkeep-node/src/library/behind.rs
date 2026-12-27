@@ -366,15 +366,19 @@ impl Library {
 		}
 		let ordinary = remains.ordinary.contents.iter().map(|each| (*each, false));
 		let secret = remains.secret.contents.iter().map(|each| (*each, true));
-		Ok(ordinary
-			.chain(secret)
-			.filter(|(content, secret)| {
-				held_now.contains(&(*content, *secret))
-					|| log
-						.blob_keys(content)
-						.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
-			})
-			.collect())
+		let mut left = Vec::new();
+		for (content, secret) in ordinary.chain(secret) {
+			let is_held = held_now.contains(&(content, secret))
+				|| if secret {
+					log.secret_blob_keys(&content).next().is_some()
+				} else {
+					!log.ordinary_blob_keys(&content, &there.keys)?.is_empty()
+				};
+			if is_held {
+				left.push((content, secret));
+			}
+		}
+		Ok(left)
 	}
 
 	/// Purges what this replica's move of an entity left behind, as [`Library::settle_moves`]

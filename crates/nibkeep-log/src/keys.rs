@@ -322,16 +322,31 @@ impl WrappedBlobKey {
 		}
 	}
 
+	/// What this wrapped key of the blob with the sealed hash `sealed` says, as far as `keys`
+	/// open it: for a key that needs a space key that they lack, nothing yet.
+	#[must_use]
+	pub fn says(&self, space: SpaceId, sealed: &Hash, keys: &SpaceKeys) -> Says {
+		self.open(space, sealed, keys).says()
+	}
+
 	/// Unwraps the content hash and the key of the blob with the sealed hash `sealed`, if
-	/// `keys` hold the space key it needs, and for a secret blob key the secrets key too:
-	/// `None` if the replica lacks the space key, or the key does not open.
-	pub(crate) fn unwrap(
+	/// `keys` hold the space key it needs, and for a secret blob key the secrets key too.
+	pub(crate) fn open(&self, space: SpaceId, sealed: &Hash, keys: &SpaceKeys) -> Opened {
+		let Some(space_key) = keys.get(self.epoch) else {
+			return Opened::Unchecked;
+		};
+		self.open_with(space_key, space, sealed, keys)
+			.unwrap_or(Opened::Bad)
+	}
+
+	/// Unwraps it with the space key it needs; `None` if it does not open.
+	fn open_with(
 		&self,
+		space_key: &Key,
 		space: SpaceId,
 		sealed: &Hash,
 		keys: &SpaceKeys,
-	) -> Option<Unwrapped> {
-		let space_key = keys.get(self.epoch)?;
+	) -> Option<Opened> {
 		let plaintext = self
 			.envelope
 			.open(
@@ -341,16 +356,16 @@ impl WrappedBlobKey {
 			.ok()?;
 		let (secrets_epoch, inner) = match read_outer_plaintext(&plaintext)? {
 			Outer::Ordinary(content, key, version) => {
-				return Some(Unwrapped::Key {
+				return Some(Opened::Key(BlobKey {
 					content,
 					key,
 					of: version.map_or(KeyOf::Content, KeyOf::Text),
-				});
+				}));
 			}
 			Outer::Secret(secrets_epoch, inner) => (secrets_epoch, inner),
 		};
 		let Some(secrets_key) = keys.secrets(secrets_epoch) else {
-			return Some(Unwrapped::Secret);
+			return Some(Opened::Secret);
 		};
 		let plaintext = inner
 			.open(
@@ -359,11 +374,11 @@ impl WrappedBlobKey {
 			)
 			.ok()?;
 		let (content, key) = read_blob_key_plaintext(&plaintext)?;
-		Some(Unwrapped::Key {
+		Some(Opened::Key(BlobKey {
 			content,
 			key,
 			of: KeyOf::Secret,
-		})
+		}))
 	}
 
 	/// The number of the space key that wraps the blob key.
@@ -386,9 +401,46 @@ impl FromCbor for WrappedBlobKey {
 	}
 }
 
+/// The key of a sealed blob, as one of its wrapped keys gave it. All of it is what whoever
+/// wrapped the key claims, until the whole blob was read with it.
+#[derive(Clone, Debug)]
+pub struct BlobKey {
+	/// The hash of what the blob holds: of a content, or of new text.
+	pub content: Hash,
+	/// The key.
+	pub key: Key,
+	/// What it says to be of.
+	pub of: KeyOf,
+}
+
+impl BlobKey {
+	/// Whether it is a secret blob key: one of a blob of a secret field, which only a replica
+	/// that holds the secrets opens.
+	#[must_use]
+	pub fn is_secret(&self) -> bool {
+		self.of == KeyOf::Secret
+	}
+
+	/// The version that the blob holds new text of, by its content hash; `None` if the key says
+	/// that it holds a content.
+	#[must_use]
+	pub const fn version(&self) -> Option<Hash> {
+		match self.of {
+			KeyOf::Text(version) => Some(version),
+			KeyOf::Content | KeyOf::Secret => None,
+		}
+	}
+
+	/// Whether it is this key, said to be of this content.
+	#[must_use]
+	pub fn is(&self, content: &Hash, key: &Key) -> bool {
+		self.content == *content && self.key.expose_bytes() == key.expose_bytes()
+	}
+}
+
 /// What an opened blob key says to be of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyOf {
+pub enum KeyOf {
 	/// New text, sealed apart for the recipe of the version with this content hash.
 	Text(Hash),
 	/// A content that statements name.
@@ -411,13 +463,89 @@ impl KeyOf {
 	}
 }
 
-/// What a wrapped blob key gave when it was opened.
-pub(crate) enum Unwrapped {
-	/// The content hash of the blob, its key, and what the key says to be of.
-	Key { content: Hash, key: Key, of: KeyOf },
+/// What a wrapped blob key gave when it was to be opened.
+pub(crate) enum Opened {
+	/// The key of the blob.
+	Key(BlobKey),
 	/// A secret blob key, whose inner envelope needs a secrets key that the replica lacks,
 	/// so that it can be neither opened nor checked yet.
 	Secret,
+	/// Nothing yet: the replica lacks the space key it needs.
+	Unchecked,
+	/// Nothing: it does not open with the keys it names.
+	Bad,
+}
+
+impl Opened {
+	/// What a storage is told of it. Of a secret blob key, opened or not, that is only what
+	/// it is.
+	pub(crate) const fn says(&self) -> Says {
+		match self {
+			Self::Key(BlobKey { content, of, .. }) => match of {
+				KeyOf::Content => Says::Content(*content),
+				KeyOf::Text(version) => Says::Text {
+					text: *content,
+					version: *version,
+				},
+				KeyOf::Secret => Says::Secret,
+			},
+			Self::Secret => Says::Secret,
+			Self::Unchecked | Self::Bad => Says::Nothing,
+		}
+	}
+}
+
+/// What a wrapped blob key says, as far as a replica that stores it needs to know to find it
+/// again ([`crate::History::blobs_claimed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+	/// Nothing yet: the replica did not open it, as it lacks the space key it needs.
+	Nothing,
+	/// That the blob holds the content with this hash.
+	Content(Hash),
+	/// That the blob holds new text, sealed apart for the recipe of a version.
+	Text {
+		/// The hash of the text.
+		text: Hash,
+		/// The content hash of the version.
+		version: Hash,
+	},
+	/// That the blob holds a content of a secret field. Of which one, no storage learns.
+	Secret,
+}
+
+/// What sealed blobs are looked for by: what one of their wrapped keys says ([`Says`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Claim {
+	/// That it holds the content with this hash.
+	Content(Hash),
+	/// That it holds new text with this hash.
+	Text(Hash),
+	/// That it holds new text made for the version with this content hash.
+	TextOf(Hash),
+	/// That it holds new text, whichever.
+	AnyText,
+	/// That it holds a content of a secret field.
+	Secret,
+	/// Nothing yet, as the replica did not open the key.
+	Unopened,
+}
+
+impl Says {
+	/// Everything that a blob with a key that says this is found by.
+	pub fn claims(self) -> impl Iterator<Item = Claim> {
+		let claims = match self {
+			Self::Nothing => [Some(Claim::Unopened), None, None],
+			Self::Content(content) => [Some(Claim::Content(content)), None, None],
+			Self::Text { text, version } => [
+				Some(Claim::Text(text)),
+				Some(Claim::TextOf(version)),
+				Some(Claim::AnyText),
+			],
+			Self::Secret => [Some(Claim::Secret), None, None],
+		};
+		claims.into_iter().flatten()
+	}
 }
 
 /// What a wrapped blob key holds: `[content hash, blob key]` in CBOR, or `[content hash, blob

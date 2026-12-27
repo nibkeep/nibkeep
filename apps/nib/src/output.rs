@@ -2234,7 +2234,7 @@ fn problem(problem: &Problem) -> String {
 			format!("the copy of blob {content} cannot be read: {error}")
 		}
 		Problem::BadBlobKeys(sealed) => format!(
-			"bad keys of the sealed file {sealed} were found and removed when the library opened"
+			"bad keys of the sealed file {sealed} were found and removed"
 		),
 		Problem::KeylessBlob(sealed) => format!(
 			"no key opens the sealed file {sealed}; unless another device has one, its content is lost"
