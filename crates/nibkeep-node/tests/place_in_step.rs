@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::Hash;
 use nibkeep_model::{Name, Value, fields};
@@ -416,6 +416,10 @@ fn a_viewer_s_place_is_written_and_what_is_saved_there_stays_there() {
 	vera.set_place_mode(space, folder, PlaceMode::Live, at, &mut rng)
 		.expect("sets it live");
 	fs::write(copy.join("list.txt"), "Vera's\n").expect("writes");
+	// Saved moments before each pass, by its time, so that each reads it again.
+	let list = fs::File::options().write(true).open(copy.join("list.txt"));
+	let soon = SystemTime::now() + Duration::from_secs(600);
+	(list.and_then(|list| list.set_modified(soon))).expect("sets its time");
 	fs::write(root.join("plan.txt"), "Olga's\n").expect("writes");
 	fs::write(root.join("list.txt"), "Olga's\n").expect("writes");
 	olga.commit_place(space, folder, &Commit::new(None), at + 1_000, &mut rng)
