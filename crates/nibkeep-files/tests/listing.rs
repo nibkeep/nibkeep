@@ -3,16 +3,17 @@
 
 use std::collections::BTreeMap;
 
+use nibkeep_base::EntityId;
 use nibkeep_files::{Folders, Kind, Listing};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{Value, fields};
-use nibkeep_std::{ALSO_IN, BOOK, IN_FOLDER, SYMBOLIC_LINK};
+use nibkeep_std::{ALSO_IN, BOOK, IN_FOLDER, SECRET_FILE, SYMBOLIC_LINK};
 use nibkeep_testkit::assert_empty;
 
 use crate::common::{Device, World, sync};
 
 /// What a folder lists on a device.
-fn listing(world: &World, device: &Device, folder: nibkeep_base::EntityId) -> Listing {
+fn listing(world: &World, device: &Device, folder: EntityId) -> Listing {
 	let state = world.state(device);
 	let here = world.here(device);
 	let folders = Folders::read(&state, world.space, &here).infallible();
@@ -99,6 +100,77 @@ fn the_top_lists_what_came_back_to_it_and_what_no_folder_holds() {
 	let mut expected = [back, nowhere, twin].map(|file| (file, Kind::File));
 	expected.sort();
 	assert_eq!(files, expected);
+}
+
+/// What a program for records, such as logins, asks of a folder: the names of the folders in
+/// it, whether it holds files itself, and whether it is one of files.
+fn of_records(world: &World, device: &Device, folder: EntityId) -> (Vec<String>, bool, bool) {
+	let state = world.state(device);
+	let here = world.here(device);
+	let folders = Folders::read(&state, world.space, &here).infallible();
+	let there = folders.folders_there(folder).infallible().into_iter();
+	(
+		there.map(|(_, name)| name.unwrap_or_default()).collect(),
+		folders.holds_files(folder).infallible(),
+		folders.is_of_files(folder).infallible(),
+	)
+}
+
+#[test]
+fn folders_of_files_are_told_from_those_of_records() {
+	let mut world = World::new("of files");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let bank = world.folder(&mut laptop, "Bank", top);
+	world.login(&mut laptop, bank);
+	let statement = world.make(&mut laptop, &SECRET_FILE, "statement.pdf", bank);
+	let project = world.folder(&mut laptop, "project", top);
+	let read_me = world.file(&mut laptop, "README.md", project);
+	let deploy = world.folder(&mut laptop, "deploy", project);
+	world.make(&mut laptop, &SECRET_FILE, "server.key", deploy);
+	let photos = world.folder(&mut laptop, "Photos", top);
+	let year = world.folder(&mut laptop, "2026", photos);
+	let one = world.file(&mut laptop, "one.jpg", year);
+	let empty = world.folder(&mut laptop, "Empty", top);
+	let nameless = world.folder(&mut laptop, "..", empty);
+	let asked = |world: &World, laptop: &Device, folder| of_records(world, laptop, folder);
+	let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+	let of_top = asked(&world, &laptop, top).0;
+	assert_eq!(of_top, names(&["Bank", "project", "Photos", "Empty"]));
+	assert_eq!(asked(&world, &laptop, bank), (names(&[]), false, false));
+	assert_eq!(
+		asked(&world, &laptop, project),
+		(names(&["deploy"]), true, true)
+	);
+	assert_eq!(asked(&world, &laptop, deploy), (names(&[]), false, true));
+	assert_eq!(
+		asked(&world, &laptop, photos),
+		(names(&["2026"]), false, true)
+	);
+	assert_eq!(asked(&world, &laptop, year), (names(&[]), true, true));
+	assert_eq!(asked(&world, &laptop, empty), (names(&[""]), false, false));
+
+	// One with a login in it is one of records, whatever else is there.
+	world.login(&mut laptop, year);
+	assert_eq!(asked(&world, &laptop, year), (names(&[]), true, false));
+	// What is deleted is not there, but was: by itself, or with a folder that it was in.
+	world.delete(&mut laptop, one);
+	assert_eq!(
+		asked(&world, &laptop, photos),
+		(names(&["2026"]), false, true)
+	);
+	assert!(!asked(&world, &laptop, year).1);
+	world.delete(&mut laptop, nameless);
+	assert_eq!(asked(&world, &laptop, empty), (names(&[]), false, false));
+	world.delete(&mut laptop, project);
+	assert_eq!(asked(&world, &laptop, project), (names(&[]), false, true));
+	assert_eq!(asked(&world, &laptop, deploy), (names(&[]), false, true));
+	// A file edited apart from the deletion brings its folder back.
+	world.edit(&mut laptop, read_me, "edited");
+	assert_eq!(asked(&world, &laptop, project), (names(&[]), true, true));
+	world.delete(&mut laptop, statement);
+	assert_eq!(asked(&world, &laptop, bank), (names(&[]), false, false));
 }
 
 #[test]

@@ -77,12 +77,46 @@ impl BrowsedFolders<'_> {
 	pub fn above(&self, entity: EntityId) -> Result<Option<Vec<(EntityId, String)>>, NodeError> {
 		self.0.above(entity)
 	}
+
+	/// The folders that are there in a folder, or at the top of the space, each with its name,
+	/// empty if it has none: those of one name each apart, and none of the rest that
+	/// [`Self::open`] reads.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError> {
+		self.0.folders_in(folder)
+	}
+
+	/// Whether a file, link or Git repository is in a folder itself: anything but folders,
+	/// secret files and other records, such as logins.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		self.0.holds_files(folder)
+	}
+
+	/// Whether a folder, deleted or not, is one of files, now or before, at any depth, and holds
+	/// no other record: an app of such records shows it nowhere, nor among the deleted.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read.
+	pub fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		self.0.is_of_files(folder)
+	}
 }
 
 /// [`BrowsedFolders`], over whatever state holds the space.
 trait Browse {
 	fn open(&self, folder: EntityId) -> Result<OpenFolder, NodeError>;
 	fn above(&self, entity: EntityId) -> Result<Option<Vec<(EntityId, String)>>, NodeError>;
+	fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError>;
+	fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError>;
+	fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError>;
 }
 
 impl<S: Statements, C: Changes> Browse for Folders<'_, S, C>
@@ -152,6 +186,21 @@ where
 		}
 		Ok(Some(way_of(state, self, self.home(entity)?)?))
 	}
+
+	fn folders_in(&self, folder: EntityId) -> Result<Vec<(EntityId, String)>, NodeError> {
+		let there = self.folders_there(folder)?.into_iter();
+		Ok(there
+			.map(|(folder, name)| (folder, name.unwrap_or_default()))
+			.collect())
+	}
+
+	fn holds_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		Ok(self.holds_files(folder)?)
+	}
+
+	fn is_of_files(&self, folder: EntityId) -> Result<bool, NodeError> {
+		Ok(self.is_of_files(folder)?)
+	}
 }
 
 impl Library {
@@ -170,7 +219,7 @@ impl Library {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
-			let folders = Folders::read(&state, space, &reading.changes)?;
+			let folders = reading.folders(&state)?;
 			look(&BrowsedFolders(&folders))
 		})
 	}

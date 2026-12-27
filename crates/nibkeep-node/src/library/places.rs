@@ -812,7 +812,7 @@ impl Library {
 		let reading = self.reading_folders(space)?;
 		self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
-			Folders::read(&state, space, &reading.changes)?.folder_at(path)
+			reading.folders(&state)?.folder_at(path)
 		})
 	}
 
@@ -825,7 +825,7 @@ impl Library {
 		let reading = self.reading_folders(space)?;
 		let paths = self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
-			Folders::read(&state, space, &reading.changes)?.folder_paths()
+			reading.folders(&state)?.folder_paths()
 		})?;
 		let roots = self.roots_here(space)?;
 		let path_of = |folder: &EntityId| match paths.get(folder) {
@@ -896,7 +896,7 @@ impl Library {
 		self.space(space)?.stored.reading(|stored| {
 			let state = read_once(stored.log().state());
 			let folder = state.canonical(folder)?;
-			let folders = Folders::read(&state, space, &reading.changes)?;
+			let folders = reading.folders(&state)?;
 			if !folders.is_folder(folder) {
 				return Ok(0);
 			}

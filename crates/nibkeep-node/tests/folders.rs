@@ -11,8 +11,8 @@ use crate::common::{contents_with_length, placed, this_day, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Behind, Change, Commit, Dating, Edit, FolderPoint, Listed, MoveHistory, MoveSecrets,
-	PlaceChange, Written, declare_free_space,
+	Behind, Change, Commit, Dating, Edit, FolderPoint, InOpenFolder, Listed, MoveHistory,
+	MoveSecrets, PlaceChange, Written, declare_free_space,
 };
 use nibkeep_std::{FILE, PARENT_FOLDER};
 use nibkeep_testkit::assert_empty;
@@ -1124,7 +1124,16 @@ fn what_moved_to_another_space_is_no_longer_in_its_folder() {
 		let entries = library.folder_entries(personal, folder).expect("reads");
 		entries.into_iter().map(|entry| entry.path).collect()
 	};
+	// What a window shows of a folder: the names in it, and how much is in its folders.
+	let shown = |devices: &Devices, folder| -> Vec<(String, usize)> {
+		let library = &devices.libraries[LAPTOP];
+		let open = library.open_folder(personal, folder).expect("opens");
+		let held = |thing: &InOpenFolder| (thing.name.clone(), thing.inside.values().sum());
+		open.things.iter().map(held).collect()
+	};
 	assert_eq!(paths(&devices, folder), ["hut.txt"]);
+	assert_eq!(shown(&devices, folder), [("hut.txt".to_owned(), 0)]);
+	assert!(shown(&devices, top).contains(&("photos".to_owned(), 1)));
 	let library = &mut devices.libraries[LAPTOP];
 	library
 		.move_entity(
@@ -1139,4 +1148,26 @@ fn what_moved_to_another_space_is_no_longer_in_its_folder() {
 		)
 		.expect("moves it");
 	assert_empty!(paths(&devices, folder));
+	assert_empty!(shown(&devices, folder));
+	assert!(shown(&devices, top).contains(&("photos".to_owned(), 0)));
+
+	// A folder goes with all that is in it, and its path leads to where it is now.
+	let library = &mut devices.libraries[LAPTOP];
+	library
+		.move_entity(
+			personal,
+			folder,
+			shared,
+			MoveHistory::Bring,
+			Behind::Keep,
+			MoveSecrets::Bring,
+			at,
+			&mut devices.rng,
+		)
+		.expect("moves it");
+	let names = |devices: &Devices| shown(devices, top).into_iter().map(|(name, _)| name);
+	assert!(!names(&devices).any(|name| name == "photos"));
+	let library = &devices.libraries[LAPTOP];
+	let (space, _) = library.locate_folder("photos").expect("finds one");
+	assert_eq!(space, shared);
 }

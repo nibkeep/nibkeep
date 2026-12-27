@@ -422,6 +422,29 @@ impl Library {
 type Merged = (Option<Version>, Option<Vec<u8>>, Option<Branched>);
 
 impl<'a> Reading<'a> {
+	/// The folders of the space that `state` holds, without what moved to another space that
+	/// this replica holds, which is shown there ([specification: deletions]).
+	///
+	/// [specification: deletions]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
+	pub(super) fn folders<'s, S: Statements>(
+		&'s self,
+		state: &'s State<S>,
+	) -> Result<Folders<'s, S, LogChanges<'a>>, NodeError>
+	where
+		NodeError: From<S::Error>,
+	{
+		let mut moved = BTreeSet::new();
+		for recorded in state.storage().references_in(&fields::MOVED_INTO)? {
+			let entity = state.canonical(recorded.statement.entity)?;
+			if !state.current(entity, &fields::MOVED_INTO)?.is_empty()
+				&& self.library.moved_into(self.space, entity)?.is_some()
+			{
+				moved.insert(entity);
+			}
+		}
+		Ok(Folders::read(state, self.space, &self.changes)?.without(moved))
+	}
+
 	/// Takes the merges that the copy's entries hold as made already.
 	pub(super) fn knowing(mut self, entries: &'a BTreeMap<String, Entry>) -> Self {
 		self.known = entries
@@ -491,13 +514,12 @@ pub(super) fn read_state<S: Statements>(
 where
 	NodeError: From<S::Error>,
 {
-	let folders = Folders::read(state, reading.space, &reading.changes)?;
+	let folders = reading.folders(state)?;
 	let mut contents = folders.contents(folder)?;
 	let Contents {
 		paths, of_records, ..
 	} = &mut contents;
 	paths.retain(|path, _| !of_records.contains(path));
-	leave_out_moved(state, reading, &mut contents)?;
 	let mut read = FolderState {
 		gone: contents.deleted,
 		own_places: reading.own_places.clone(),
@@ -561,48 +583,6 @@ where
 	}
 	read_secret_places(state, reading, (&folders, folder), (&secrets, &mut read))?;
 	Ok(read)
-}
-
-/// Takes out of a folder's contents what moved to another space that this replica holds, which
-/// is shown there, with all that was in it ([specification: deletions]).
-///
-/// [specification: deletions]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md
-fn leave_out_moved<S: Statements>(
-	state: &State<S>,
-	reading: &Reading<'_>,
-	contents: &mut Contents,
-) -> Result<(), NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	let mut moved = BTreeSet::new();
-	for recorded in state.storage().references_in(&fields::MOVED_INTO)? {
-		let entity = state.canonical(recorded.statement.entity)?;
-		if !state.current(entity, &fields::MOVED_INTO)?.is_empty()
-			&& reading.library.moved_into(reading.space, entity)?.is_some()
-		{
-			moved.insert(entity);
-		}
-	}
-	if moved.is_empty() {
-		return Ok(());
-	}
-	let mut gone: Vec<String> = Vec::new();
-	for (path, at) in &mut contents.paths {
-		// Each path comes after that of the folder it is in.
-		if gone.iter().any(|folder| layout::is_within(path, folder)) {
-			(at.folders, at.files) = Default::default();
-			continue;
-		}
-		let was_folder = !at.folders.is_empty();
-		at.folders.retain(|folder| !moved.contains(folder));
-		at.files.retain(|(file, _)| !moved.contains(file));
-		if was_folder && at.folders.is_empty() {
-			gone.push(path.clone());
-		}
-	}
-	(contents.paths).retain(|_, at| !(at.folders.is_empty() && at.files.is_empty()));
-	Ok(())
 }
 
 /// Takes out of a folder's contents what is in the folders that have places of their own, but

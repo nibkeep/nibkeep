@@ -353,6 +353,7 @@ where
 				for recorded in storage.referring_in(member, &ALSO_IN)? {
 					let entity = self.canonical(recorded.statement.entity)?;
 					if !storage.is_superseded(recorded.statement.id)?
+						&& !self.elsewhere.contains(&entity)
 						&& let Some(kind) = self.kind(entity)?
 						&& !folders.contains(&self.home(entity)?)
 						&& !self.is_gone(entity, kind)?
@@ -382,12 +383,103 @@ where
 
 	/// Whether something is deleted, itself or with a folder that it is in.
 	fn is_gone(&self, entity: EntityId, kind: Kind) -> Result<bool, C::Error> {
-		let mut taken = Taken::new();
-		for folder in self.way_to(self.home(entity)?) {
-			taken = self.taken(folder, Kind::Folder, &taken)?;
-		}
+		let taken = self.taken_on_the_way(self.home(entity)?)?;
 		let taken = self.taken(entity, kind, &taken)?;
 		Ok(!self.is_there(entity, kind, &taken)?)
+	}
+
+	/// The deletions that take a folder, its own and those of the folders it is in.
+	fn taken_on_the_way(&self, folder: EntityId) -> Result<Taken, C::Error> {
+		let mut taken = Taken::new();
+		for step in self.way_to(folder) {
+			taken = self.taken(step, Kind::Folder, &taken)?;
+		}
+		Ok(taken)
+	}
+
+	/// The folders that are there in a folder, or at the top of the space, each with its name
+	/// if it has one, in the order they were made. It reads nothing of what else is there, so
+	/// that a program that looks for some folders alone need not read all files.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn folders_there(
+		&self,
+		folder: EntityId,
+	) -> Result<Vec<(EntityId, Option<String>)>, C::Error> {
+		let folder = self.canonical(folder)?;
+		let taken = self.taken_on_the_way(folder)?;
+		let mut there = Vec::new();
+		for &inside in self.folders_in(folder) {
+			let child = self.child(inside, Kind::Folder, &taken)?;
+			if self.is_shown(inside, &child.taken)? {
+				there.push(child);
+			}
+		}
+		there.sort_by_key(|child| child.made);
+		Ok((there.into_iter())
+			.map(|child| (child.entity, child.name))
+			.collect())
+	}
+
+	/// Whether a file, link or repository that is not deleted is in a folder itself: anything
+	/// but folders, secret files and other records.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn holds_files(&self, folder: EntityId) -> Result<bool, C::Error> {
+		let folder = self.canonical(folder)?;
+		let on_the_way = self.taken_on_the_way(folder)?;
+		for entity in self.may_be_in(folder)? {
+			if let Some(kind) = self.kind(entity)?
+				&& kind.is_ordinary()
+				&& !self.elsewhere.contains(&entity)
+				&& self.home(entity)? == folder
+				&& self.taken(entity, kind, &on_the_way)?.is_empty()
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// Whether a folder, deleted or not, is one of files: no other record, such as a login, is
+	/// in it, and a file, link or repository is in it or was, at any depth, or in a folder that
+	/// it is in. So a program for other records tells the deleted folders that are not its own.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the state or the log cannot be read.
+	pub fn is_of_files(&self, folder: EntityId) -> Result<bool, C::Error> {
+		let folder = self.canonical(folder)?;
+		if self.holds_records(folder)? {
+			return Ok(false);
+		}
+		for step in self.way_to(folder) {
+			if self.held_files(step)? {
+				return Ok(true);
+			}
+		}
+		let mut unread = self.folders_in(folder).to_vec();
+		while let Some(folder) = unread.pop() {
+			if self.held_files(folder)? {
+				return Ok(true);
+			}
+			unread.extend(self.folders_in(folder));
+		}
+		Ok(false)
+	}
+
+	/// Whether a file, link or repository is in a folder itself or was, deleted or not.
+	fn held_files(&self, folder: EntityId) -> Result<bool, C::Error> {
+		for entity in self.may_be_in(folder)? {
+			if self.kind(entity)?.is_some_and(Kind::is_ordinary) {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// Whether something that the deletions `taken` take is there: if there are none, or it is
@@ -532,6 +624,7 @@ where
 		for entity in self.may_be_in(folder)? {
 			if let Some(kind) = self.kind(entity)?
 				&& kind != Kind::Folder
+				&& !self.elsewhere.contains(&entity)
 				&& self.home(entity)? == folder
 			{
 				inside.push((entity, kind));

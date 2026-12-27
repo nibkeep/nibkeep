@@ -182,6 +182,18 @@ fn a_folder_opens_with_what_its_place_holds() {
 		))
 	});
 	let (opened, in_year, above_a) = looked.expect("reads");
+	// Its folders alone, and whether files are in it, for an app that shows no files.
+	let looked = library.browse_folders(personal, |folders| {
+		Ok((
+			folders.folders_in(photos)?,
+			folders.holds_files(photos)?,
+			folders.is_of_files(photos)?,
+		))
+	});
+	assert_eq!(
+		looked.expect("reads"),
+		(vec![(year, "2026".to_owned())], true, true)
+	);
 	assert_eq!(opened, open);
 	assert_eq!(
 		in_year,
