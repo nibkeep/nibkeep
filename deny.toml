@@ -24,12 +24,6 @@ targets = [
 # cargo-deny 0.22 and later look only at the workspace's direct ones.
 unmaintained = "all"
 ignore = [
-    # Unmaintained, not vulnerable: since zbus 6 these live inside zbus itself. They
-    # come with zbus 5, which zbus-secret-service-keyring-store 1.0.1, its latest
-    # release, still needs for the Linux keyring. Remove when it moves to zbus 6.
-    { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; the keyring store is on zbus 5" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; the keyring store is on zbus 5" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; the keyring store is on zbus 5" },
     # Unmaintained, not vulnerable: nom-exif 3.8.0, its latest release, needs it for
     # the dates of photos' metadata. Remove when nom-exif drops it.
     { id = "RUSTSEC-2026-0543", reason = "chrono: required by nom-exif, which reads photos' metadata" },
