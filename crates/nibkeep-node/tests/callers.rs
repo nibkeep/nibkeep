@@ -21,10 +21,12 @@ fn at(port: u16) -> [SocketAddr; 1] {
 	[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
 }
 
-/// A device that no space of the desk lists, a known device whose sync fails as the desk's
-/// state file cannot be opened, and the same device once it can: the first is refused before
-/// the desk opens its library, which would fail; the second is told that the sync failed,
-/// and the holder names the error.
+/// A device that no space of the desk lists, a known device whose sync fails as a lock file
+/// of the desk's space cannot be opened, and the same device once it can: the first is
+/// refused before the desk opens its library, which would fail; the second is told that the
+/// sync failed, and the holder names the error. A database would not do in the lock file's
+/// place: where the program has it open, `SQLite` may use a descriptor that a library closed
+/// before left it, and never asks the system.
 #[cfg(unix)]
 #[test]
 fn a_device_that_no_space_lists_is_refused_before_the_library_opens() {
@@ -38,10 +40,10 @@ fn a_device_that_no_space_lists_is_refused_before_the_library_opens() {
 	let (mut laptop, laptop_network) = caller(&devices.laptop);
 	let desk_endpoint = devices.desk.open().expect("opens").endpoint();
 	let personal = devices.desk.open().expect("opens").personal_space();
-	let state = crate::common::replica_folder(&devices.desk_folder)
+	let gate = crate::common::replica_folder(&devices.desk_folder)
 		.join("spaces")
 		.join(personal.to_string())
-		.join("state.sqlite");
+		.join("gate");
 	let port = free_port();
 	let stop = AtomicBool::new(false);
 	let told_here = Told::default();
@@ -50,8 +52,7 @@ fn a_device_that_no_space_lists_is_refused_before_the_library_opens() {
 		let _stops = Stops(&stop);
 		wait_until("the holder starts", || told(&told_here, "started", ""));
 		// Opened now, the desk's library would fail.
-		let before = std::fs::read(&state).expect("reads");
-		std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).expect("sets");
+		std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o000)).expect("sets");
 		let refused = call(&mut stranger, &stranger_network, (desk_endpoint, port));
 		assert!(
 			matches!(refused, Err(SyncError::Ended(Reason::Refused))),
@@ -65,9 +66,7 @@ fn a_device_that_no_space_lists_is_refused_before_the_library_opens() {
 		wait_until("the holder names the error", || {
 			told(&told_here, "refused: ", "Permission denied")
 		});
-		std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).expect("sets");
-		// The state file was not taken for damaged, nor made anew.
-		assert_eq!(std::fs::read(&state).expect("reads"), before);
+		std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o600)).expect("sets");
 		call(&mut laptop, &laptop_network, (desk_endpoint, port)).expect("syncs");
 		stop.store(true, Ordering::SeqCst);
 	});
