@@ -293,6 +293,14 @@ fn main() {
 			a_program_that_is_no_helper_fails,
 		),
 	];
+	if cfg!(target_os = "ios") {
+		// As the harness says it, which scripts/test-on-device.py reads.
+		println!(
+			"test result: ok. 0 passed; 0 failed; {} ignored, as an iOS app may not start a process",
+			tests.len()
+		);
+		return;
+	}
 	for (name, test) in tests {
 		println!("test helper::{name} ...");
 		test();

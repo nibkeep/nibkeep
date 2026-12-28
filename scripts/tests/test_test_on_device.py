@@ -34,6 +34,14 @@ class AppInfo(unittest.TestCase):
 		self.assertTrue(info["NSLocalNetworkUsageDescription"])
 
 
+class Debugger(unittest.TestCase):
+	def test_it_is_xcodes_unless_another_is_named(self):
+		xcodes = {"DEVELOPER_DIR": "/Xcode", "HOME": "/home"}
+		self.assertEqual(Ios.debugger(xcodes), (["xcrun", "lldb"], xcodes))
+		named = {**xcodes, "IOS_LLDB": "/tools/lldb"}
+		self.assertEqual(Ios.debugger(named), (["/tools/lldb"], {"HOME": "/home", "IOS_LLDB": "/tools/lldb"}))
+
+
 class Verdict(unittest.TestCase):
 	def test_tests_that_pass_pass(self):
 		self.assertEqual(Ios.verdict(0, 0, [True, True], []), (0, None))

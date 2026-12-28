@@ -13,7 +13,13 @@ use nibkeep_plugins::wasmtime::component::{ComponentNamedList, Lift, Lower};
 use nibkeep_plugins::{Error, Execution, Host, Limits, Options, Plugin, Running};
 
 /// Both ways of running a plugin, which every test tries.
+#[cfg(not(target_os = "ios"))]
 const EXECUTIONS: [Execution; 2] = [Execution::Compiled, Execution::Interpreted];
+
+/// The one way of running a plugin on iOS, which lets no app compile one, and has no room in
+/// an app's address space for the memories of several compiled ones.
+#[cfg(target_os = "ios")]
+const EXECUTIONS: [Execution; 1] = [Execution::Interpreted];
 
 /// Limits that no test's plugin reaches unless it means to.
 const LIMITS: Limits = Limits {

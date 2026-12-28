@@ -27,7 +27,9 @@ and run with Xcode's devicectl, which needs no administrator, under LLDB: iOS en
 app that has not finished launching after 20 seconds, which a test executable never does,
 except under a debugger (scripts/ios_lldb_wait.py). Over SSH, codesign cannot use
 the login keychain: scripts/ios-signing-keychain.sh makes one that the run unlocks. Needs
-the target (rustup target add aarch64-apple-ios); IOS_DEVICE picks one of several iPhones.
+the target (rustup target add aarch64-apple-ios); IOS_DEVICE picks one of several iPhones,
+and IOS_LLDB names an LLDB to use instead of Xcode's: that of Xcode 27.3 loses the app as it
+attaches, where that of the Command Line Tools 16.2 does not.
 One run at a time on an iPhone: every run installs the same app, and its tests share the
 app's temporary directory.
 
@@ -378,6 +380,15 @@ class Ios:
 			if each.get("executable", "").endswith(f"/Dinghy.app/{name}")
 		}
 
+	@staticmethod
+	def debugger(variables):
+		"""The command that starts LLDB, and its environment, from that of Xcode's tools:
+		Xcode's, or the one that IOS_LLDB names, which then takes nothing of Xcode's."""
+		named = variables.get("IOS_LLDB")
+		if not named:
+			return ["xcrun", "lldb"], variables
+		return [named], {name: value for name, value in variables.items() if name != "DEVELOPER_DIR"}
+
 	def attach(self, name, launch, earlier, log, variables):
 		"""Attaches LLDB to the suspended app whose executable is `name`, a process not
 		among `earlier`, lets it run, and returns LLDB, which stays until the app ends and
@@ -389,8 +400,9 @@ class Ios:
 		while time.monotonic() < deadline and launch.poll() is None:
 			started = self.processes(name) - earlier
 			if started:
+				debugger, variables = self.debugger(variables)
 				return subprocess.Popen(
-					["xcrun", "lldb", "--batch",
+					[*debugger, "--batch",
 						"-o", f"command script import {waiting}",
 						"-o", f"device select {signing['debugger_device']}",
 						"-o", f"device process attach --continue --pid {max(started)}",
@@ -496,7 +508,7 @@ class Ios:
 		if abandoned or status is None:
 			print(f"what LLDB said:\n{said}", file=sys.stderr)
 		if abandoned:
-			print("LLDB ended before the test app, which was ended", file=sys.stderr)
+			print("LLDB ended before the test app, which was ended; IOS_LLDB can name another LLDB", file=sys.stderr)
 			return 1
 		code, verdict = self.verdict(launched, status, summaries, arguments)
 		if verdict:
