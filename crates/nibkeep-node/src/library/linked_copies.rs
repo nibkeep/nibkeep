@@ -17,14 +17,15 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_std::{
-	CONTENT, COPY_OF, EDIT_OF, FILE, FOUND_ON, FROM_SOURCE, HEIGHT, IN_TREE,
-	MOST_PICTURE_BITS_APART, ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SIZE, SOURCE_PATH, TAKEN,
-	WIDTH,
+	CONTENT, COPY_OF, EDIT_OF, FILE, FOUND_ON, FROM_SOURCE, HEIGHT, MOST_PICTURE_BITS_APART,
+	ORIGIN, ORIGIN_OF, PATH, PICTURE_HASH, SOURCE_PATH, TAKEN, WIDTH,
 };
 use nibkeep_time::Edtf;
 
 use super::Library;
-use super::thumbnails::{blob_of, gone};
+use super::planner::gone;
+use super::policies::size_of;
+use super::thumbnails::blob_of;
 use crate::NodeError;
 
 /// The offsets from UTC, in minutes, that places use or used since cameras were digital,
@@ -153,7 +154,7 @@ impl Library {
 		let state = open.stored.log().state();
 		let (edit, original) = (state.canonical(edit)?, state.canonical(original)?);
 		for file in [edit, original] {
-			if gone(state, file)? || !state.types(file)?.contains(&FILE) {
+			if gone(&open.stored, file)? || !state.types(file)?.contains(&FILE) {
 				return Ok(false);
 			}
 		}
@@ -230,15 +231,15 @@ impl Library {
 		Ok(alike)
 	}
 
-	/// The likeness of a file: none if it is gone, a tree's, or lacks a time taken or a
-	/// thumbnail with a picture hash.
+	/// The likeness of a file: none if it is gone, in a folder kept by commits, or lacks a time
+	/// taken or a thumbnail with a picture hash.
 	fn likeness(&self, space: SpaceId, file: EntityId) -> Result<Option<Likeness>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let file = state.canonical(file)?;
-		if gone(state, file)?
+		if gone(&open.stored, file)?
 			|| !state.types(file)?.contains(&FILE)
-			|| !state.current(file, &IN_TREE)?.is_empty()
+			|| self.kept_by_commits(space)?.holds(file)?
 		{
 			return Ok(None);
 		}
@@ -283,11 +284,11 @@ impl Library {
 		let pixels = positive(integer(file, &WIDTH)?)
 			.zip(positive(integer(file, &HEIGHT)?))
 			.map(|(width, height)| width.saturating_mul(height));
-		let bytes = positive(integer(file, &SIZE)?);
+		let bytes = size_of(state, file)?.filter(|bytes| *bytes > 0);
 		let mut folders = BTreeSet::new();
 		for origin in open.stored.find(&ORIGIN_OF, &Value::Reference(file))? {
 			let origin = state.canonical(origin)?;
-			if gone(state, origin)? || !state.types(origin)?.contains(&ORIGIN) {
+			if gone(&open.stored, origin)? || !state.types(origin)?.contains(&ORIGIN) {
 				continue;
 			}
 			let reference = |field: &FieldName| -> Result<Option<EntityId>, NodeError> {
@@ -323,9 +324,9 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut files = BTreeSet::new();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
-			if !gone(state, file)? && state.types(file)?.contains(&FILE) {
+			if !gone(&open.stored, file)? && state.types(file)?.contains(&FILE) {
 				files.insert(file);
 			}
 		}

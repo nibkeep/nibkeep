@@ -49,7 +49,7 @@ impl Library {
 			let mut having = BTreeSet::new();
 			for entity in entities::with_type(&open.stored, kind)? {
 				let entity = state.canonical(entity)?;
-				if !state.is_deleted(entity)? {
+				if !open.stored.is_gone(entity)? {
 					having.insert(entity);
 				}
 			}

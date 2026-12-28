@@ -450,11 +450,11 @@ fn merge(base: Option<&Content>, ours: Content, theirs: Content, text: bool) -> 
 	}
 }
 
-/// What tells two contents apart: the value and the qualifiers, without the notes of moves
-/// and migrations, in canonical CBOR.
+/// What tells two contents apart: the value, as [`Value::to_compare`] gives it, and the
+/// qualifiers, without the notes about it, in canonical CBOR.
 fn key((value, qualifiers): &Content) -> (Vec<u8>, Vec<u8>) {
 	(
-		cbor::to_vec(value),
+		value.to_compare(),
 		cbor::to_vec(&qualifiers.without_notes()),
 	)
 }

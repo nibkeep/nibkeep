@@ -11,14 +11,14 @@
 //!
 //! [technical design: migrations]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#57-migrations
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::migration::{self, Migrating, Migration, Write};
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{MigrationName, Multiplicity, Operation, Statement, fields};
+use nibkeep_model::{FieldName, MigrationName, Multiplicity, Operation, Statement, fields};
+use nibkeep_time::Timestamp;
 
 use super::Library;
 use crate::{MemberRole, NodeError};
@@ -45,7 +45,8 @@ pub struct Migrated {
 struct Old {
 	entity: EntityId,
 	/// What the migration is given: the current statements of the old shape, but of a field
-	/// whose last writer wins only the one it shows, ordered by ID.
+	/// whose last writer wins only the one it shows, in the order they were recorded, then
+	/// by ID.
 	given: Vec<Statement>,
 	/// Every current statement of the old shape, which the migration replaces.
 	replaced: BTreeSet<StatementId>,
@@ -103,10 +104,7 @@ impl Library {
 				"move values to their type's newer shape, which writes a migration's notes",
 			));
 		}
-		if !matches!(
-			self.own_role(space)?,
-			MemberRole::Admin | MemberRole::Editor
-		) {
+		if !self.may_write_notes(space)? {
 			return Err(NodeError::MayNotMigrate);
 		}
 		// The changes it commits do not migrate again.
@@ -127,14 +125,46 @@ impl Library {
 		if self.migrations.is_empty() || self.migrating {
 			return;
 		}
-		let may = matches!(self.is_ai_agent(), Ok(false))
-			&& matches!(
-				self.own_role(space),
-				Ok(MemberRole::Admin | MemberRole::Editor)
-			);
-		if may {
+		if matches!(self.may_write_notes(space), Ok(true)) {
 			let _ = self.migrate(space, wall_millis, rng);
 		}
+	}
+
+	/// Whether this replica may write the notes of a migration in `space`: an editor's or an
+	/// admin's, and no AI agent's.
+	pub(super) fn may_write_notes(&self, space: SpaceId) -> Result<bool, NodeError> {
+		let edits = matches!(
+			self.own_role(space)?,
+			MemberRole::Admin | MemberRole::Editor
+		);
+		Ok(edits && !self.is_ai_agent()?)
+	}
+
+	/// The statement of `entity` that a migration writes, the `n`th from the same statements:
+	/// with the ID derived from them, or a random one where a replica that may write planted
+	/// something under that, and with the migration's note.
+	pub(super) fn migrated(
+		&self,
+		space: SpaceId,
+		migration: &MigrationName,
+		(entity, write, n): (EntityId, &Write, u64),
+		rng: &mut impl CryptoRng,
+	) -> Result<Statement, NodeError> {
+		let storage = self.space(space)?.stored.log().state().storage();
+		let from = || write.replaces.iter().copied();
+		let mut id = migration::statement_id(space, migration, from(), n);
+		if storage.contains(id)?
+			|| storage.superseded_at(id)?.is_some()
+			|| !storage.removals(id)?.is_empty()
+		{
+			id = StatementId::random(rng);
+		}
+		let mut qualifiers = write.qualifiers.clone();
+		if let Some(note) = migration::note(migration, from()) {
+			qualifiers.insert(fields::MIGRATED_FROM, note);
+		}
+		let statement = Statement::new(id, entity, write.field.clone(), write.value.clone());
+		Ok(statement.with_qualifiers(qualifiers))
 	}
 
 	fn migrate_all(
@@ -146,6 +176,12 @@ impl Library {
 		let migrations = self.migrations.clone();
 		let mut migrated = Vec::new();
 		for migration in &migrations {
+			if self.old_shapes(space, migration)?.is_empty() {
+				continue;
+			}
+			// What it writes is read as the newer versions of the types say, such as a field
+			// whose last writer wins, so the space learns of them first.
+			self.install_standard(space, &migration.of_types, wall_millis, rng)?;
 			let old = self.old_shapes(space, migration)?;
 			// Every entity is planned before any is written, so that a faulty migration
 			// writes nothing.
@@ -196,7 +232,8 @@ impl Library {
 		}
 		let mut old = Vec::new();
 		for entity in entities {
-			if !state.types(entity)?.contains(&migration.of_type) {
+			let types = state.types(entity)?;
+			if !migration.of_types.iter().any(|name| types.contains(name)) {
 				continue;
 			}
 			let mut given = Vec::new();
@@ -204,17 +241,10 @@ impl Library {
 			for field in &migration.replaces {
 				let current = state.current(entity, field)?;
 				replaced.extend(current.iter().map(|statement| statement.id));
-				let last_writer_wins = open.types.field(field).is_some_and(|definition| {
-					definition.multiplicity() == Multiplicity::LastWriterWins
-				});
-				if last_writer_wins {
-					given.extend(state.last_written(entity, field)?.map(Cow::into_owned));
-				} else {
-					given.extend(current.into_iter().map(Cow::into_owned));
-				}
+				given.extend(self.shown_but(space, (entity, field), &BTreeSet::new())?);
 			}
 			if !replaced.is_empty() {
-				given.sort_by_key(|statement| statement.id);
+				let given = in_order(given);
 				old.push(Old {
 					entity,
 					given,
@@ -223,6 +253,59 @@ impl Library {
 			}
 		}
 		Ok(old)
+	}
+
+	/// The current statements of an entity's field but these, with when each was recorded;
+	/// of a field whose last writer wins, only the one it shows without them.
+	fn shown_but(
+		&self,
+		space: SpaceId,
+		(entity, field): (EntityId, &FieldName),
+		but: &BTreeSet<StatementId>,
+	) -> Result<Vec<(Timestamp, Statement)>, NodeError> {
+		let open = self.space(space)?;
+		let mut current: Vec<(Timestamp, Statement)> = open
+			.stored
+			.log()
+			.state()
+			.current_recorded(entity, field)?
+			.into_iter()
+			.filter(|recorded| !but.contains(&recorded.statement.id))
+			.map(|recorded| (recorded.at, recorded.statement.into_owned()))
+			.collect();
+		let last_writer_wins = open
+			.types
+			.field(field)
+			.is_some_and(|definition| definition.multiplicity() == Multiplicity::LastWriterWins);
+		if last_writer_wins {
+			current.sort_by_key(|(at, statement)| (*at, statement.id));
+			current.drain(..current.len().saturating_sub(1));
+		}
+		Ok(current)
+	}
+
+	/// What `migration` keeps on the entity of `old` of the fields it reads: their current
+	/// statements but those that it wrote before and writes over now.
+	fn kept(
+		&self,
+		space: SpaceId,
+		migration: &Migration,
+		old: &Old,
+	) -> Result<Vec<Statement>, NodeError> {
+		if migration.reads.is_empty() {
+			return Ok(Vec::new());
+		}
+		let written_over: BTreeSet<StatementId> = self
+			.written_before(space, migration, old, &BTreeSet::from([old.entity]))?
+			.into_values()
+			.flatten()
+			.map(|(_, statement)| statement)
+			.collect();
+		let mut kept = Vec::new();
+		for field in &migration.reads {
+			kept.extend(self.shown_but(space, (old.entity, field), &written_over)?);
+		}
+		Ok(in_order(kept))
 	}
 
 	/// The operations that migrate one entity, or `None` while a field it writes is secret
@@ -234,7 +317,9 @@ impl Library {
 		old: &Old,
 		rng: &mut impl CryptoRng,
 	) -> Result<Option<Vec<Operation>>, NodeError> {
-		let migrating = Migrating::new(space, &migration.name, old.entity, &old.given);
+		let kept = self.kept(space, migration, old)?;
+		let given = (old.given.as_slice(), kept.as_slice());
+		let migrating = Migrating::new(space, &migration.name, old.entity, given);
 		let writes = (migration.run)(&migrating);
 		if !self.writes_now(space, migration, old, &writes)? {
 			return Ok(None);
@@ -253,26 +338,10 @@ impl Library {
 		let storage = open.stored.log().state().storage();
 
 		let mut operations = Vec::new();
-		let mut counts: BTreeMap<&BTreeSet<StatementId>, u64> = BTreeMap::new();
 		let mut written_over = BTreeSet::new();
 		let mut followed = BTreeSet::new();
-		for write in &writes {
-			let n = counts.entry(&write.replaces).or_insert(0);
-			let mut id =
-				migration::statement_id(space, &migration.name, write.replaces.iter().copied(), *n);
-			*n += 1;
-			// Planted under the ID it would take, as a replica that may write can.
-			if storage.contains(id)?
-				|| storage.superseded_at(id)?.is_some()
-				|| !storage.removals(id)?.is_empty()
-			{
-				id = StatementId::random(rng);
-			}
+		for (n, write) in numbered(&writes) {
 			let entity = target(write);
-			let mut qualifiers = write.qualifiers.clone();
-			if let Some(note) = migration::note(&migration.name, write.replaces.iter().copied()) {
-				qualifiers.insert(fields::MIGRATED_FROM, note);
-			}
 			let mut supersedes = BTreeSet::new();
 			if entity == old.entity {
 				supersedes.extend(write.replaces.iter().copied());
@@ -286,8 +355,7 @@ impl Library {
 					}
 				}
 			}
-			let statement = Statement::new(id, entity, write.field.clone(), write.value.clone())
-				.with_qualifiers(qualifiers);
+			let statement = self.migrated(space, &migration.name, (entity, write, n), rng)?;
 			operations.push(Operation::replace(statement, supersedes));
 		}
 		// What it replaced and wrote nothing over on the entity, and what it wrote before from
@@ -366,12 +434,15 @@ impl Library {
 				writes.iter().any(|other| {
 					other.made.as_ref() == Some(label)
 						&& other.field == fields::TYPE
-						&& other.value.as_text() == Some(migration.of_type.as_str())
+						&& migration
+							.of_types
+							.iter()
+							.any(|name| other.value.as_text() == Some(name.as_str()))
 				})
 			});
 			if migration.replaces.contains(&write.field) && migrated_again {
 				return Err(faulty(
-					"it writes to a field it replaces, on an entity of the type it migrates",
+					"it writes to a field it replaces, on an entity of a type it migrates",
 				));
 			}
 			if secret.contains(&write.field) && !self.secrets_unlocked(space) {
@@ -437,4 +508,24 @@ impl Library {
 		}
 		Ok(follows)
 	}
+}
+
+/// What a migration writes, each with how many it wrote before from the same statements.
+pub(super) fn numbered(writes: &[Write]) -> impl Iterator<Item = (u64, &Write)> {
+	let mut counts: BTreeMap<&BTreeSet<StatementId>, u64> = BTreeMap::new();
+	writes.iter().map(move |write| {
+		let count = counts.entry(&write.replaces).or_insert(0);
+		let n = *count;
+		*count += 1;
+		(n, write)
+	})
+}
+
+/// Statements in the order they were recorded, then by ID.
+fn in_order(mut statements: Vec<(Timestamp, Statement)>) -> Vec<Statement> {
+	statements.sort_by_key(|(at, statement)| (*at, statement.id));
+	statements
+		.into_iter()
+		.map(|(_, statement)| statement)
+		.collect()
 }

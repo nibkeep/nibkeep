@@ -8,13 +8,10 @@ use crate::common;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::devices::{Devices, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, bytes};
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_node::{Behind, Commit, ExportKind, MoveHistory, MoveSecrets, NodeError, TreePoint};
+use nibkeep_node::{Behind, Commit, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError};
 use nibkeep_std::CONTENT;
-
-/// After how long a device's account is issued again.
-const ACCOUNTS_AGAIN: u64 = 61_000;
 
 /// For how long a device that proved a copy holds it for the one that asked, and a little.
 const HELD: u64 = 660_000;
@@ -251,7 +248,7 @@ fn a_checkout_that_ends_seals_what_a_key_calls_garbage() {
 		.checkout(personal, photo.file, &out, at, &mut devices.rng)
 		.expect("checks out");
 	// The store lost the photo's own copy, as a disk may, and got garbage called the photo.
-	fs::remove_file(devices.sealed_file(0, &photo.sealed)).expect("removes");
+	devices.lose(0, &photo.sealed);
 	plant_garbage(&mut devices, 0, (personal, photo.content), None);
 	let at = devices.tick();
 	let ended = devices.libraries[0]
@@ -264,23 +261,23 @@ fn a_checkout_that_ends_seals_what_a_key_calls_garbage() {
 
 #[test]
 fn a_copy_of_an_older_version_that_a_key_calls_garbage_is_no_older_version() {
-	let mut devices = Devices::new("forged keys, tree", false);
+	let mut devices = Devices::new("forged keys, folder", false);
 	let laptop = devices.pair("laptop", None);
 	let personal = devices.personal();
-	let root = folder("forged keys, tree, on laptop");
+	let root = folder("forged keys, folder, on laptop");
 	fs::write(root.join("notes.md"), "first\n").expect("writes");
 	let at = devices.tick();
-	let tree = devices.libraries[laptop]
-		.start_tree(personal, &root, Some("Start"), at, &mut devices.rng)
+	let notes = devices.libraries[laptop]
+		.start_place(personal, &root, Some("Start"), at, &mut devices.rng)
 		.expect("starts")
-		.tree;
+		.folder;
 	let first = *devices.sealed(laptop).first().expect("the first version");
 	fs::write(root.join("notes.md"), "second\n").expect("writes");
 	let at = devices.tick();
 	devices.libraries[laptop]
-		.commit_tree(
+		.commit_place(
 			personal,
-			tree,
+			notes,
 			&Commit::new(Some("Second")),
 			at,
 			&mut devices.rng,
@@ -289,18 +286,25 @@ fn a_copy_of_an_older_version_that_a_key_calls_garbage_is_no_older_version() {
 	devices.sync(laptop, 0);
 	devices.sync(laptop, 0);
 	// The NAS's copy of the first version is garbage, by a key that calls it that version.
-	fs::remove_file(devices.sealed_file(0, &first)).expect("removes");
+	devices.lose(0, &first);
 	plant_garbage(&mut devices, 0, (personal, Hash::of(b"first\n")), None);
-	let here = folder("forged keys, tree, on nas");
+	let here = folder("forged keys, folder, on nas");
 	fs::write(here.join("notes.md"), "first\n").expect("writes");
 	let at = devices.tick();
 	let written = devices.libraries[0]
-		.write_tree(personal, tree, &here, TreePoint::Now, at, &mut devices.rng)
+		.write_folder(
+			personal,
+			notes,
+			&here,
+			FolderPoint::Now,
+			at,
+			&mut devices.rng,
+		)
 		.expect("writes over what is there");
 	nibkeep_testkit::assert_empty!(written.older);
 	assert_eq!(written.differing, ["notes.md"]);
 	devices.libraries[0]
-		.update_tree(personal, tree, false)
+		.update_place(personal, notes)
 		.expect("updates");
 	assert_eq!(
 		fs::read_to_string(here.join("notes.md")).expect("reads"),
@@ -312,7 +316,7 @@ fn a_copy_of_an_older_version_that_a_key_calls_garbage_is_no_older_version() {
 /// Has the closed library of `to` hold the sealed blob `sealed` of `from`, a good one, with a
 /// key of an infected device's making that calls it something else, `claimed`.
 fn plant_good(devices: &mut Devices, (from, to): (usize, usize), sealed: Hash, claimed: Hash) {
-	let blob = fs::read(devices.sealed_file(from, &sealed)).expect("reads");
+	let blob = devices.sealed_bytes(from, &sealed);
 	let (personal, key) = (devices.personal(), devices.rng.key());
 	devices.while_closed(to, |folder, unlocker, rng| {
 		common::plant_blob_key(
@@ -395,7 +399,7 @@ fn a_device_that_cannot_tell_a_photo_from_a_document_purges_neither() {
 		document_called_a_photo("forged keys, purge unheld");
 	// The NAS lost its copies, as a disk may, so that it has nothing to read.
 	for added in [&photo, &document] {
-		fs::remove_file(devices.sealed_file(0, &added.sealed)).expect("removes");
+		devices.lose(0, &added.sealed);
 	}
 	let personal = devices.personal();
 	let previewed = devices.libraries[0].purgeable(personal, photo.file, &CONTENT, None);

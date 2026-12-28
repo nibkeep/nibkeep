@@ -4,26 +4,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
+use nibkeep_files::{AtPath, Folders};
+use nibkeep_log::SpaceKeys;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Languages, State, Statement, TypeName, Types, Value};
-use nibkeep_std::CONTENT;
+use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::StoredLog;
 use nibkeep_time::Timestamp;
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use super::entities::{display_name, knows};
+use super::places::LogChanges;
 use super::{Author, Library, Space, json, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
 
 /// The version of the format of exports that this version writes; it reads every earlier
 /// one too.
-pub(crate) const VERSION: u64 = 2;
+pub(crate) const VERSION: u64 = 3;
 
 /// The types of NibKeep's own records of who uses a library, recovery codes among them: an
 /// export of current values leaves them out, a merge refuses them, and edits neither give
@@ -133,7 +136,7 @@ impl Library {
 		let path = directory.join("entities.jsonl");
 		let mut lines = Summed::create(&path).map_err(NodeError::file(&path))?;
 		let written = entities_of(
-			open,
+			(open, space),
 			stored,
 			stored.log().state(),
 			(kind, VERSION),
@@ -165,10 +168,11 @@ impl Library {
 		for hash in &written.blobs {
 			let relative = blob_path(hash);
 			let path = directory.join(&relative);
-			let copied = copy_blob(stored, hash, &path).and_then(|copied| match copied {
-				Some(sum) => Ok(Some(sum)),
-				None => copy_in_place(stored, device, hash, &path),
-			});
+			let copied =
+				copy_blob((stored, &open.keys), hash, &path).and_then(|copied| match copied {
+					Some(sum) => Ok(Some(sum)),
+					None => copy_in_place(stored, device, hash, &path),
+				});
 			match copied {
 				Ok(Some(sum)) => {
 					sums.push((relative, sum));
@@ -234,7 +238,7 @@ impl Library {
 /// each, in order, with the changes they name and who made them, as the state says. Names
 /// are in no reader's languages, so that every device writes the same.
 fn entities_of<S: Statements>(
-	open: &Space,
+	(open, space): (&Space, SpaceId),
 	stored: &StoredLog,
 	state: &State<S>,
 	form: (ExportKind, u64),
@@ -249,14 +253,54 @@ where
 		authors.of(open, stored, state, change, &languages)
 	};
 	let mut builds_on = |edit: Hash, removal: Hash| knows(stored.log(), edit, removal);
+	let whereabouts = if form.1 >= 3 {
+		whereabouts_of(open, state, space)?
+	} else {
+		BTreeMap::new()
+	};
 	write_entities(
 		state,
-		(&open.types, &languages),
+		(&open.types, &languages, &whereabouts),
 		form,
 		&mut author,
 		&mut builds_on,
 		line,
 	)
+}
+
+/// Where a file or a folder is.
+pub(crate) enum Whereabouts {
+	/// Its path from the top of the space.
+	At(String),
+	/// Nowhere: it is deleted, itself or with its folder.
+	Deleted,
+}
+
+/// Where each file and folder of a state is that has a path, or had one before it was deleted.
+fn whereabouts_of<S: Statements>(
+	open: &Space,
+	state: &State<S>,
+	space: SpaceId,
+) -> Result<BTreeMap<EntityId, Whereabouts>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let changes: LogChanges<'_> = open.stored.changes();
+	let state = super::places::read_once(state);
+	let folders = Folders::read(&state, space, &changes)?;
+	let contents = folders.contents(folders.top())?;
+	let entities = |at: AtPath| {
+		let files = at.files.into_iter().map(|(file, _)| file);
+		at.folders.into_iter().chain(files)
+	};
+	let mut found = BTreeMap::new();
+	for at in contents.taken.into_values() {
+		found.extend(entities(at).map(|entity| (entity, Whereabouts::Deleted)));
+	}
+	for (path, at) in contents.paths {
+		found.extend(entities(at).map(|entity| (entity, Whereabouts::At(path.clone()))));
+	}
+	Ok(found)
 }
 
 /// What the lines of an export's entities hold, besides themselves.
@@ -365,7 +409,7 @@ fn blobs_of(statement: &Statement) -> Vec<Hash> {
 	std::iter::once(&statement.value)
 		.chain(statement.qualifiers.iter().map(|(_, qualifier)| qualifier))
 		.filter_map(|value| match value {
-			Value::Blob(hash) => Some(*hash),
+			Value::Blob { hash, .. } => Some(*hash),
 			_ => None,
 		})
 		.collect()
@@ -417,7 +461,7 @@ fn replaced_of<S: Statements>(
 /// change builds on another, which says whether a value was edited apart from its removal.
 pub(crate) fn write_entities<S: Statements>(
 	state: &State<S>,
-	(types, languages): (&Types, &Languages),
+	(types, languages, whereabouts): (&Types, &Languages, &BTreeMap<EntityId, Whereabouts>),
 	(kind, version): (ExportKind, u64),
 	author: &mut dyn FnMut(Hash) -> Result<Option<Author>, NodeError>,
 	knows: &mut dyn FnMut(Hash, Hash) -> Result<bool, NodeError>,
@@ -459,7 +503,8 @@ where
 				{
 					written.as_of = written.as_of.max(Some(at));
 				}
-				if kind == ExportKind::Current && replaced.is_some() {
+				// What packs hold, the export holds as files of their own.
+				if field == PACK || (kind == ExportKind::Current && replaced.is_some()) {
 					continue;
 				}
 				let statement = recorded.statement;
@@ -492,7 +537,9 @@ where
 				fields.insert(field, values);
 			}
 		}
-		if fields.is_empty() || (kind == ExportKind::Current && !is_given(state, entity)?) {
+		if fields.is_empty()
+			|| (kind == ExportKind::Current && !is_given(state, whereabouts, entity)?)
+		{
 			continue;
 		}
 		if version >= 2 {
@@ -514,12 +561,17 @@ where
 			.collect();
 		// Changes are numbered as the line names them, once it is written.
 		let numbered = kind == ExportKind::Full;
-		let object = json!({
+		let mut object = json!({
 			"id": entity.to_string(),
 			"types": entity_types,
 			"name": display_name(state, types, languages, state.canonical(entity)?)?,
 			"fields": fields_of(fields, numbered.then_some(&mut changes), author)?,
 		});
+		match whereabouts.get(&entity) {
+			Some(Whereabouts::At(path)) => object["path"] = json!(path),
+			Some(Whereabouts::Deleted) => object["deleted"] = json!(true),
+			None => {}
+		}
 		line(&object.to_string()).map_err(|error| NodeError::Export(error.to_string()))?;
 		written.entities += 1;
 	}
@@ -672,13 +724,23 @@ fn fields_of(
 	Ok(written)
 }
 
-/// Whether an export of current values holds an entity: one that is not deleted, and not
-/// one of NibKeep's own records.
-fn is_given<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
+/// Whether an export of current values holds an entity: one that is not deleted, as its path
+/// says of a file or a folder, which goes with the folder it is in; and not one of NibKeep's
+/// own records.
+fn is_given<S: Statements>(
+	state: &State<S>,
+	whereabouts: &BTreeMap<EntityId, Whereabouts>,
+	entity: EntityId,
+) -> Result<bool, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	if state.is_deleted(entity)? {
+	let deleted = match whereabouts.get(&entity) {
+		Some(Whereabouts::Deleted) => true,
+		Some(Whereabouts::At(_)) => false,
+		None => state.is_deleted(entity)?,
+	};
+	if deleted {
 		return Ok(false);
 	}
 	let held = state.types(entity)?;
@@ -721,11 +783,12 @@ impl Authors {
 
 /// Copies a file that the replica holds into an export, and returns its SHA-256 sum, or
 /// `None`, leaving nothing behind, if the replica does not hold it or cannot read it.
-fn copy_blob(stored: &StoredLog, hash: &Hash, path: &Path) -> io::Result<Option<String>> {
-	if !stored.holds_ordinary_blob(hash) {
-		return Ok(None);
-	}
-	let Ok(mut reader) = stored.open_blob(hash) else {
+fn copy_blob(
+	(stored, keys): (&StoredLog, &SpaceKeys),
+	hash: &Hash,
+	path: &Path,
+) -> io::Result<Option<String>> {
+	let Ok(mut reader) = stored.open_content(hash, keys) else {
 		return Ok(None);
 	};
 	if let Some(parent) = path.parent() {
@@ -740,6 +803,22 @@ fn copy_blob(stored: &StoredLog, hash: &Hash, path: &Path) -> io::Result<Option<
 	file.finish().map(Some)
 }
 
+/// Where files that have or had a content were found on `device`: what is there now may be
+/// another content.
+pub(super) fn places_of(stored: &StoredLog, device: EntityId, content: &Hash) -> Vec<PathBuf> {
+	let state = stored.log().state();
+	let holding = state.storage().holding(content).unwrap_or_default();
+	let files: BTreeSet<EntityId> = (holding.into_iter())
+		.filter(|recorded| recorded.statement.field == CONTENT)
+		.map(|recorded| recorded.statement.entity)
+		.collect();
+	let origins = (files.into_iter()).filter_map(|file| policies::origins_of(state, file).ok());
+	(origins.flatten())
+		.filter(|(_, on, _)| *on == device)
+		.map(|(_, _, place)| PathBuf::from(place))
+		.collect()
+}
+
 /// Copies into an export a file that this device holds only where it was found: from the
 /// first place on `device` that holds its content, as its hash tells while it is copied.
 /// Returns its SHA-256 sum, or `None`, leaving nothing behind, if no place does.
@@ -749,23 +828,7 @@ fn copy_in_place(
 	hash: &Hash,
 	path: &Path,
 ) -> io::Result<Option<String>> {
-	let state = stored.log().state();
-	let Ok(files) = stored.find(&CONTENT, &Value::Blob(*hash)) else {
-		return Ok(None);
-	};
-	let mut places = Vec::new();
-	for file in files {
-		let Ok(origins) = policies::origins_of(state, file) else {
-			continue;
-		};
-		places.extend(
-			origins
-				.into_iter()
-				.filter(|(_, on, _)| *on == device)
-				.map(|(_, _, place)| place),
-		);
-	}
-	for place in places {
+	for place in places_of(stored, device, hash) {
 		let Ok(mut original) = File::open(&place) else {
 			continue;
 		};
@@ -892,7 +955,7 @@ fn readme(kind: ExportKind) -> String {
 It holds {holds}, as JSON that any program reads, and the files that its values refer to, as they were added.
 
   manifest.json    what the export holds
-  entities.jsonl   one entity per line, as JSON{changes}
+  entities.jsonl   one entity per line, as JSON, each file with its path{changes}
   files/           the files, named by their BLAKE3 hashes
   SHA256SUMS       the SHA-256 sum of every other file
 
@@ -993,7 +1056,7 @@ impl Library {
 			let then = stored.log().state_as_of(manifest.as_of);
 			let mut expected = Vec::new();
 			let written = entities_of(
-				open,
+				(open, manifest.space),
 				stored,
 				&then,
 				(manifest.kind, manifest.version),
@@ -1038,7 +1101,7 @@ impl Library {
 					}
 					// A file the export says it could not hold, the library may hold since.
 					Err(_) if manifest.missing_files.contains(hash) => {}
-					Err(_) if stored.holds_ordinary_blob(hash) => {
+					Err(_) if stored.holds_content(hash, &open.keys)? => {
 						check.problems.push(ExportProblem::MissingFile(*hash));
 					}
 					Err(_) => {}

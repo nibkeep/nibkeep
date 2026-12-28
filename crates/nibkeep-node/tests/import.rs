@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::common::{library, now, sum_again, today};
-use nibkeep_base::EntityId;
+use nibkeep_base::{EntityId, Hash};
 use nibkeep_model::{FieldDef, FieldName, Name, TypeDef, TypeName, Value, ValueKind, fields};
 use nibkeep_node::{Edit, ExportKind, Library, NodeError};
 use nibkeep_std::{AUTHOR, BOOK, PEN_NAME, USED_BY};
@@ -22,6 +22,8 @@ const OWN_RECORDS: [&str; 4] = [
 	"org.nibkeep.replica",
 	"org.nibkeep.space",
 ];
+
+const SCAN: &[u8] = b"a scan of a list";
 
 fn field(text: &str) -> FieldName {
 	text.parse().expect("a field name")
@@ -93,7 +95,7 @@ fn with_data(test: &str, rng: &mut TestRng) -> Library {
 		)
 		.expect("creates");
 	let hash = library
-		.import_blob(personal, b"a scan of a list".as_slice(), now(), rng)
+		.import_blob(personal, SCAN, now(), rng)
 		.expect("imports");
 	let note = library
 		.create_entity(
@@ -101,7 +103,10 @@ fn with_data(test: &str, rng: &mut TestRng) -> Library {
 			&[NOTE],
 			vec![
 				(field("local.title"), Value::Text("Milk".to_owned())),
-				(field("local.scan"), Value::Blob(hash)),
+				(
+					field("local.scan"),
+					Value::content_of(hash, SCAN.len() as u64),
+				),
 			],
 			now(),
 			rng,
@@ -212,6 +217,14 @@ fn an_export_imported_loses_nothing() {
 		wanted.difference(&after).collect::<Vec<_>>()
 	);
 	assert!(before.is_subset(&after));
+	// A content has its length again, which the export tells by the file alone.
+	let scan = Value::content_of(Hash::of(SCAN), SCAN.len() as u64);
+	let milk = into.find_entity(personal, "Oat milk").expect("the note");
+	let milk = into
+		.entity(personal, milk, common::this_day())
+		.expect("reads")
+		.expect("the note");
+	assert_eq!(milk.values(&field("local.scan"))[0].value, scan);
 	// It shows the imported entities, named and found as they were.
 	let book = into
 		.find_entity(personal, "Leviathan Wakes")

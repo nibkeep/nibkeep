@@ -3,10 +3,11 @@
 // Each test file uses only some of the helpers.
 #![allow(dead_code)]
 
+pub(crate) mod copies;
 pub(crate) mod devices;
 pub(crate) mod in_process;
-pub(crate) mod tree_rounds;
-pub(crate) mod tree_turns;
+pub(crate) mod place_rounds;
+pub(crate) mod place_turns;
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,13 @@ use nibkeep_node::{
 	pair_ai_agent,
 };
 use nibkeep_testkit::TestRng;
+
+/// Whether the file system says when a file was made, so that a folder that moved, and a file
+/// that moved and was edited, is known by its number: not on Android, whose F2FS does not, so
+/// that a file's number counts only as long as nobody edits it ([technical design: places]).
+///
+/// [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
+pub(crate) const FILES_HAVE_NUMBERS: bool = cfg!(not(target_os = "android"));
 
 /// Pairs a new replica in `directory`, on a device named `device`, with `sponsor`, which
 /// shows `shown`, while the new one types `typed`, over connections on localhost.
@@ -162,13 +170,13 @@ pub(crate) fn plant_blob_key(
 	infected
 		.add_blob_key(claimed, sealed, key, &keys, rng)
 		.expect("wraps the key");
-	let wrapped = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+	let wrapped = (infected.wrapped_blob_keys_of(&sealed)).expect("reads")[0].clone();
 	stored
 		.receive_blob_key(sealed, wrapped, &keys)
 		.expect("keeps the key");
 	if let Some(bytes) = bytes {
 		let kept = stored
-			.receive_sealed_blob(sealed, bytes.len() as u64, bytes)
+			.receive_sealed_blob(&keys, sealed, bytes.len() as u64, bytes)
 			.expect("keeps the blob");
 		assert!(kept, "the bytes have the sealed hash");
 	}
@@ -251,19 +259,24 @@ pub(crate) fn replica_keys(
 /// A new library, in a directory of its own, protected by a quick passphrase.
 pub(crate) fn library(name: &str, rng: &mut TestRng) -> (PathBuf, Library) {
 	let directory = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+	let library = library_at(&directory, rng);
+	(directory, library)
+}
+
+/// A new library in the folder `directory`.
+pub(crate) fn library_at(directory: &Path, rng: &mut TestRng) -> Library {
 	let protection = NewProtection::Passphrase(
 		"correct horse",
 		PassphraseParams::new(64, 1, 1).expect("valid"),
 	);
-	let library = Library::create(
-		&directory,
+	Library::create(
+		directory,
 		&NewLibrary::new("Ada", "laptop", "nib"),
 		&protection,
 		now(),
 		rng,
 	)
-	.expect("creates");
-	(directory, library)
+	.expect("creates")
 }
 
 /// Editing and viewing today, at [`now`], two hours east of UTC.
@@ -274,6 +287,45 @@ pub(crate) fn today() -> nibkeep_node::Dating {
 /// The day of [`now`], two hours east of UTC.
 pub(crate) fn this_day() -> nibkeep_time::Day {
 	today().day
+}
+
+/// The folder and the name that make the place of something, as a new entity states them.
+pub(crate) fn placed(
+	folder: nibkeep_base::EntityId,
+	name: &str,
+) -> [(nibkeep_model::FieldName, nibkeep_model::Value); 2] {
+	use nibkeep_model::{Name, Value, fields};
+	[
+		(nibkeep_std::PARENT_FOLDER, Value::Reference(folder)),
+		(fields::NAME, Value::Name(Name::new(name))),
+	]
+}
+
+/// The edits that move something into a folder, by a name.
+pub(crate) fn placing(folder: nibkeep_base::EntityId, name: &str) -> Vec<nibkeep_node::Edit> {
+	placed(folder, name)
+		.into_iter()
+		.map(|(field, value)| nibkeep_node::Edit::Set(field, vec![value]))
+		.collect()
+}
+
+/// Makes a folder in the personal space, inside another, by a change of its own.
+pub(crate) fn make_folder(
+	library: &mut Library,
+	(inside, name): (nibkeep_base::EntityId, &str),
+	at: u64,
+	rng: &mut TestRng,
+) -> nibkeep_base::EntityId {
+	let personal = library.personal_space();
+	library
+		.create_entity(
+			personal,
+			&[nibkeep_std::FOLDER],
+			placed(inside, name).into(),
+			at,
+			rng,
+		)
+		.expect("makes a folder")
 }
 
 /// The values of a field of an entity of the personal space, as the library shows them on
@@ -524,6 +576,30 @@ pub(crate) fn sync_rounds(a: &mut Library, b: &mut Library, at: u64, rounds: u64
 		second.unwrap_or_else(|error| panic!("round {round}: the second side syncs: {error}"));
 	}
 	at
+}
+
+/// Checks that every content that the entities of these types name in the personal space is
+/// recorded with its length, and returns how many those are.
+pub(crate) fn contents_with_length(library: &Library, types: &[nibkeep_model::TypeName]) -> usize {
+	let personal = library.personal_space();
+	let mut count = 0;
+	for of_type in types {
+		for listed in library.entities(personal, Some(of_type)).expect("lists") {
+			let view = library
+				.entity(personal, listed.id, this_day())
+				.expect("reads")
+				.expect("the entity");
+			for shown in view.fields.iter().flat_map(|field| &field.values) {
+				if let nibkeep_model::Value::Blob { hash, length } = &shown.value {
+					let content = library.file_content(personal, hash, u64::MAX);
+					let content = content.expect("reads").expect("held here");
+					assert_eq!(*length, Some(content.len() as u64), "{of_type}");
+					count += 1;
+				}
+			}
+		}
+	}
+	count
 }
 
 /// Writes the SHA-256 sum of a file of an export again, as someone who changed it might.

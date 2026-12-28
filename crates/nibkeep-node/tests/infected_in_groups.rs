@@ -175,6 +175,22 @@ impl Holder for Infected<'_> {
 		Ok(vec![self.space])
 	}
 
+	fn agreed(
+		&mut self,
+		peer: &nibkeep_crypto::ShortKey,
+		spaces: &BTreeSet<SpaceId>,
+	) -> Result<(), NodeError> {
+		self.syncing.agreed(peer, spaces)
+	}
+
+	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
+		self.syncing.drafts(space, id)
+	}
+
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, NodeError> {
+		self.syncing.receive_drafts(space, record)
+	}
+
 	fn holdings(&self, _: SpaceId) -> Result<Vec<Holding>, NodeError> {
 		Ok(vec![Holding::Change {
 			id: self.forged.id(),
@@ -203,7 +219,12 @@ impl Holder for Infected<'_> {
 		Ok(Vec::new())
 	}
 
-	fn parcel(&self, _: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
+	fn parcel(
+		&self,
+		_: SpaceId,
+		_: &nibkeep_crypto::ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
 		let sends = id == self.forged.id();
 		self.sent.set(self.sent.get() || sends);
 		Ok(sends.then(|| self.forged.clone()))

@@ -12,7 +12,7 @@ use crate::common::{library, now, today, values};
 use nibkeep_model::Value;
 use nibkeep_node::{FileFrom, FoundElsewhere, Kept, Library};
 use nibkeep_std::{
-	DESCRIPTION, FROM_SOURCE, IN_FOLDER, ORIGIN_OF, PATH, SOURCE_NAME, SOURCE_PATH, TAKEN,
+	DESCRIPTION, FROM_SOURCE, ORIGIN_OF, PARENT_FOLDER, PATH, SOURCE_NAME, SOURCE_PATH, TAKEN,
 };
 use nibkeep_testkit::TestRng;
 use nibkeep_testkit::media::Photo;
@@ -314,7 +314,7 @@ fn a_known_file_added_again_into_a_folder_goes_into_it() {
 		assert!(again.known);
 		assert_eq!(again.origin, None);
 		assert_eq!(
-			values(&library, added.file, &IN_FOLDER),
+			values(&library, added.file, &PARENT_FOLDER),
 			[Value::Reference(album)]
 		);
 	}

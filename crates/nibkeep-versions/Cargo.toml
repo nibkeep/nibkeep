@@ -1,0 +1,25 @@
+[package]
+autotests = false
+name = "nibkeep-versions"
+description = "How the contents of a file's versions are put together, for NibKeep: recipes, and what changed between two contents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[dependencies]
+nibkeep-base = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::common::{library, now};
 use nibkeep_base::Hash;
 use nibkeep_node::{Library, Problem, Unlocker};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, noise};
 
 /// The files under a directory, recursively.
 fn files(directory: &Path) -> Vec<PathBuf> {
@@ -51,9 +51,7 @@ fn a_damaged_blob_is_reported() {
 	let mut rng = TestRng::new("damaged blob");
 	let (directory, mut library) = library("damaged blob", &mut rng);
 	let personal = library.personal_space();
-	let content: Vec<u8> = (0..200_000_u32)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect();
+	let content = noise("a scan", 200_000);
 	let hash = library
 		.import_blob(personal, content.as_slice(), now(), &mut rng)
 		.expect("imports");
@@ -86,10 +84,20 @@ fn files_that_cannot_be_read_are_reported_and_the_rest_checked() {
 	let (directory, mut library) = library("unreadable", &mut rng);
 	let personal = library.personal_space();
 	let first = library
-		.import_blob(personal, b"a first scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a first scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let second = library
-		.import_blob(personal, b"a second scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a second scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let sealed = files(&nibkeep_store::blob_directory(&common::replica_folder(
 		&directory,
@@ -119,7 +127,12 @@ fn a_sealed_file_without_a_key_is_reported() {
 	let (directory, mut library) = library("keyless", &mut rng);
 	let personal = library.personal_space();
 	library
-		.import_blob(personal, b"a scan".as_slice(), now(), &mut rng)
+		.import_blob(
+			personal,
+			noise("a scan", 80_000).as_slice(),
+			now(),
+			&mut rng,
+		)
 		.expect("imports");
 	let sealed = files(&nibkeep_store::blob_directory(&common::replica_folder(
 		&directory,
@@ -154,37 +167,49 @@ fn a_sealed_file_without_a_key_is_reported() {
 /// stored to match. With the replica's unlocked keys, the forger also writes the tag that
 /// the replica stores the change with.
 fn forge_last_change(directory: &Path, personal: nibkeep_base::SpaceId, unlocked: bool) {
-	let log = nibkeep_store::log_path(&common::replica_folder(directory), personal);
+	let folder = common::replica_folder(directory);
+	let log = nibkeep_store::log_path(&folder, personal);
+	let key_file = nibkeep_keys::KeyFile::read(&folder.join("keys.cbor")).expect("reads the keys");
+	let compartment = key_file
+		.unlock_replica(&Unlocker::Passphrase("correct horse"))
+		.expect("unlocks");
+	let replica = key_file.replica(&compartment).expect("opens");
 	let connection = rusqlite::Connection::open(&log).expect("opens the log file");
-	let (sequence, mut change, mut tag): (i64, Vec<u8>, Vec<u8>) = connection
+	let (n, digest, mut tag): (i64, [u8; 32], Vec<u8>) = connection
 		.query_row(
-			"SELECT sequence, change, tag FROM changes ORDER BY sequence DESC LIMIT 1",
+			"SELECT n, id, tag FROM changes ORDER BY n DESC LIMIT 1",
 			[],
 			|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
 		)
 		.expect("the last change");
-	// The last byte of a change is the last byte of its signature.
-	*change.last_mut().expect("bytes") ^= 1;
-	// Its ID is the hash of all of it, and is stored with it.
-	let id = Hash::of(&change).to_multihash();
+	let (&number, key) = replica.spaces[&personal].first_key_value().expect("a key");
+	let keys = nibkeep_log::SpaceKeys::new(number, key.clone());
+	let stored =
+		nibkeep_store::StoredLog::open(&log, personal, &keys, &replica.storage, 3_600_000, [])
+			.expect("opens the log file");
+	let mut parts = stored
+		.log()
+		.change(nibkeep_log::ChangeId::from_hash(Hash::from_blake3_digest(
+			&digest,
+		)))
+		.expect("reads")
+		.expect("the last change")
+		.to_parts();
+	drop(stored);
+	*parts.signature.last_mut().expect("bytes") ^= 1;
+	let signature = parts.signature.clone();
+	let forged = nibkeep_log::Change::from_parts(personal, parts).expect("goes together");
 	if unlocked {
-		let key_file =
-			nibkeep_keys::KeyFile::read(&common::replica_folder(directory).join("keys.cbor"))
-				.expect("reads the keys");
-		let compartment = key_file
-			.unlock_replica(&Unlocker::Passphrase("correct horse"))
-			.expect("unlocks");
-		let replica = key_file.replica(&compartment).expect("opens");
 		tag = replica
 			.storage
 			.derive("nibkeep 2026-10 stored changes")
-			.tag(&change)
+			.short_tag(&nibkeep_base::cbor::to_vec(&forged))
 			.to_vec();
 	}
 	connection
 		.execute(
-			"UPDATE changes SET change = ?1, id = ?2, tag = ?3 WHERE sequence = ?4",
-			rusqlite::params![change, id, tag, sequence],
+			"UPDATE changes SET signature = ?1, id = ?2, tag = ?3 WHERE n = ?4",
+			rusqlite::params![signature, forged.id().hash().digest(), tag, n],
 		)
 		.expect("forges the signature");
 }
@@ -237,8 +262,9 @@ fn a_forged_signature_with_the_devices_own_tag_is_reported() {
 	let mut library = Library::open(&directory, &Unlocker::Passphrase("correct horse"))
 		.expect("opens despite the forged signature");
 	let report = library.verify(now()).expect("verifies");
-	assert!(matches!(
-		report.spaces[0].problems.as_slice(),
-		[Problem::ForgedChange(_)]
-	));
+	let problems = &report.spaces[0].problems;
+	assert!(
+		matches!(problems.as_slice(), [Problem::ForgedChange(_)]),
+		"{problems:?}"
+	);
 }

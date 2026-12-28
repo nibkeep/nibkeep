@@ -23,7 +23,8 @@ fn a_sound_library_is_found_sound() {
 fn a_damaged_blob_is_moved_aside_and_shown_until_it_comes_again() {
 	let mut test = library("verify damaged");
 	let scan = test.here.join("scan.png");
-	std::fs::write(&scan, vec![9; 20_000]).expect("writes");
+	// More than 64 KiB that no compression shortens, so that its sealed copy is a file.
+	std::fs::write(&scan, nibkeep_testkit::noise("scan", 100_000)).expect("writes");
 	test.nib(&["file", "add", &scan.to_string_lossy()])
 		.expect("adds");
 	// A bit flips in the one sealed copy.

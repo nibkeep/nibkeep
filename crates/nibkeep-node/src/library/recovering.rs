@@ -25,11 +25,14 @@ use nibkeep_governance::{
 };
 use nibkeep_keys::{KeyFile, NewProtection, ReplicaKeys};
 use nibkeep_log::ChangeId;
+use nibkeep_store::LockFile;
 
 use super::holding::HeldElsewhere;
 use super::secrets::Compartment;
 use super::sync::{Joining, Replica, endpoint_of};
-use super::{Found, INFO, KEYS, Library, found, new_replica_folder_marked, replica_folders};
+use super::{
+	Found, INFO, KEYS, Library, OpenFor, found, new_replica_folder_marked, replica_folders,
+};
 use crate::info::Info;
 use crate::place::same_folder;
 use crate::recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
@@ -138,7 +141,7 @@ pub struct Recovering<'a> {
 	/// The new replica, until the recovery finishes.
 	library: Option<Library>,
 	/// The [`RECOVERING`] mark in its folder, locked while the recovery runs.
-	mark: Option<fs::File>,
+	mark: Option<LockFile>,
 	source: Source<'a>,
 	/// The folder of the replica here that the new one replaces, which is set aside last.
 	replacing: Option<PathBuf>,
@@ -457,6 +460,7 @@ impl Library {
 		let held = fs::File::options()
 			.write(true)
 			.open(&mark)
+			.map(LockFile::new)
 			.and_then(|file| file.try_lock().map(|()| file).map_err(io::Error::other))
 			.map_err(NodeError::file(&mark))?;
 		recovering.mark = Some(held);
@@ -538,7 +542,9 @@ impl Library {
 			.write(&folder.join(KEYS))
 			.map_err(NodeError::from)
 			.and_then(|()| info.write(&folder.join(INFO)))
-			.and_then(|()| Self::open_spaces(&folder, key_file.clone(), compartment, true));
+			.and_then(|()| {
+				Self::open_spaces(&folder, key_file.clone(), compartment, OpenFor::TakingIn)
+			});
 		match made {
 			Ok(mut library) => {
 				// The space takes the first change that the backup's file names as its first.
@@ -1225,6 +1231,7 @@ pub(crate) fn tidy(folder: &Path) {
 	}
 	let path = folder.join(RECOVERING);
 	if let Ok(mark) = fs::File::options().write(true).open(&path) {
+		let mark = LockFile::new(mark);
 		if mark.try_lock().is_err() {
 			return;
 		}
@@ -1250,9 +1257,9 @@ pub(crate) fn tidy(folder: &Path) {
 ///
 /// # Errors
 ///
-/// Returns an error if the folder cannot be removed.
+/// Returns an error if what is here cannot be told, or the folder cannot be removed.
 fn remove_cut_short(directory: &Path) -> Result<Option<EntityId>, NodeError> {
-	let Found::Here { folder, .. } = found(directory) else {
+	let Found::Here { folder, .. } = found(directory)? else {
 		return Ok(None);
 	};
 	if !unfinished(&folder) {
@@ -1264,6 +1271,7 @@ fn remove_cut_short(directory: &Path) -> Result<Option<EntityId>, NodeError> {
 	else {
 		return Ok(None);
 	};
+	let mark = LockFile::new(mark);
 	if mark.try_lock().is_err() {
 		return Ok(None);
 	}

@@ -1,4 +1,4 @@
-//! The device's side of real power cuts: writes to a library, or to a tree with secret files,
+//! The device's side of real power cuts: writes to a library, or to a folder with secret files,
 //! until the power goes, and afterwards checks what was kept. `scripts/power-cut.py` drives
 //! it over SSH.
 //!
@@ -8,31 +8,31 @@
 //!                           on a drive without a journal, `not closed` after a cut
 //!     power-cut check --drive-checked DIR
 //!                           the same, once the drive was checked after such a cut
-//!     power-cut write-tree DIR
-//!                           in DIR, a laptop's library and copy of a tree with secret
+//!     power-cut write-place DIR
+//!                           in DIR, a laptop's library and copy of a folder with secret
 //!                           files, and a desk's: the desk edits, moves, deletes and adds
 //!                           secret files and commits, the laptop receives it in a sync,
 //!                           updates its copy, and commits its own; prints `done COMMITS KEY`,
 //!                           the laptop's commits and the number of the key its copy holds,
 //!                           after each update and commit that returns
-//!     power-cut check-tree DIR ROUND COMMITS KEY
+//!     power-cut check-place DIR ROUND COMMITS KEY
 //!                           checks both libraries and the laptop's copy against the last
 //!                           report, then updates the copy; prints `kept COMMITS KEY` and
 //!                           `sound`, or panics saying what is wrong; on a drive without a
 //!                           journal, `not closed` after a cut
-//!     power-cut check-tree --drive-checked DIR ROUND COMMITS KEY
+//!     power-cut check-place --drive-checked DIR ROUND COMMITS KEY
 //!                           the same, once the drive was checked after such a cut
 //!
 //! The libraries are protected by passphrases that only tests use, and hold no one's data.
-//! The tree's turns and checks are those of the power-cut tests with LazyFS, which creates,
+//! The folder's turns and checks are those of the power-cut tests with LazyFS, which creates,
 //! renames and deletes files at once: here a real power cut tests the saving of folders too,
 //! and cuts the desk as well.
 
 // Shared with the tests.
 #[path = "../tests/common/in_process.rs"]
 mod in_process;
-#[path = "../tests/common/tree_turns.rs"]
-mod tree_turns;
+#[path = "../tests/common/place_turns.rs"]
+mod place_turns;
 
 use std::io::Write as _;
 use std::path::Path;
@@ -45,9 +45,9 @@ use nibkeep_governance::{NAME, PERSON};
 use nibkeep_model::{Name, Value};
 use nibkeep_node::{Dating, Edit, Library, NewLibrary, NewProtection, NodeError, Unlocker};
 use nibkeep_testkit::{TestRng, millis_at};
-use tree_turns::{
-	OWN, TREE_SENTINEL, TreePlaces, check_tree_after, env_entry, env_in_tree, key_in,
-	make_tree_libraries, number_in, open_desk, open_laptop, save_folder, take_turns,
+use place_turns::{
+	OWN, PLACE_SENTINEL, TurnPlaces, check_place_after, env_entry, env_in_folder, key_in,
+	make_place_libraries, number_in, open_desk, open_laptop, save_folder, take_turns,
 };
 
 const PASSPHRASE: &str = "correct horse";
@@ -162,19 +162,19 @@ fn check(directory: &Path, drive_checked: bool) -> ExitCode {
 	}
 }
 
-/// In a tree's directory while its libraries and copies are made, and renamed `made` once
+/// In a folder's directory while its libraries and copies are made, and renamed `made` once
 /// they are, before the first turn: a directory with `making` holds what a failed start of
 /// this program left, which it makes again; one with neither must be empty.
 const MAKING: &str = "making";
 const MADE: &str = "made";
 
-/// The tree's places: all in `directory`, whose power goes with the laptop's.
-fn tree_places(directory: &Path) -> TreePlaces {
-	TreePlaces::new(directory, directory)
+/// The folder's places: all in `directory`, whose power goes with the laptop's.
+fn turn_places(directory: &Path) -> TurnPlaces {
+	TurnPlaces::new(directory, directory)
 }
 
-/// Makes the tree's libraries and copies in `places.directory`, unless they are made.
-fn make_tree(places: &TreePlaces, rng: &mut TestRng) {
+/// Makes the folder's libraries and copies in `places.directory`, unless they are made.
+fn make_tree(places: &TurnPlaces, rng: &mut TestRng) {
 	let directory = &places.directory;
 	if directory.join(MADE).exists() {
 		return;
@@ -203,29 +203,29 @@ fn make_tree(places: &TreePlaces, rng: &mut TestRng) {
 	for library in [&places.laptop, &places.desk] {
 		Library::allow_fat(library).expect("allows a drive without a journal");
 	}
-	make_tree_libraries(places, rng);
+	make_place_libraries(places, rng);
 	std::fs::rename(directory.join(MAKING), directory.join(MADE))
 		.expect("marks the libraries made");
 	save_folder(directory);
 }
 
-fn write_tree(directory: &Path) -> ! {
-	let places = tree_places(directory);
-	let mut rng = TestRng::new(&format!("power cut tree {}", now()));
+fn write_place(directory: &Path) -> ! {
+	let places = turn_places(directory);
+	let mut rng = TestRng::new(&format!("power cut folder {}", now()));
 	make_tree(&places, &mut rng);
-	// Where the last check left them: the tree at the copy's `.env`, or at the version
+	// Where the last check left them: the folder at the copy's `.env`, or at the version
 	// before, which the copy holds edited.
-	let in_tree = env_in_tree(&open_laptop(&places));
+	let in_folder = env_in_folder(&open_laptop(&places));
 	let env = std::fs::read_to_string(places.on_laptop.join(OWN[0])).expect("reads the .env");
 	let written = number_in(&env);
-	let own = if in_tree == env_entry(written) {
+	let own = if in_folder == env_entry(written) {
 		written
 	} else {
 		let before = written
 			.checked_sub(1)
-			.filter(|&before| in_tree == env_entry(before));
+			.filter(|&before| in_folder == env_entry(before));
 		before.unwrap_or_else(|| {
-			panic!("the copy holds .env {written}, and the tree neither it nor the one before")
+			panic!("the copy holds .env {written}, and the space neither it nor the one before")
 		})
 	};
 	let (_, key) = key_in(&places.on_laptop).expect("the laptop holds the key");
@@ -238,13 +238,13 @@ fn write_tree(directory: &Path) -> ! {
 	})
 }
 
-fn check_tree(
+fn check_place(
 	directory: &Path,
 	round: u64,
 	reported: (usize, usize),
 	drive_checked: bool,
 ) -> ExitCode {
-	let places = tree_places(directory);
+	let places = turn_places(directory);
 	let libraries = [("laptop", &places.laptop), ("desk", &places.desk)];
 	if drive_checked {
 		for (_, library) in libraries {
@@ -274,19 +274,19 @@ fn check_tree(
 			}
 		}
 	}
-	let (kept, held) = check_tree_after(round, &places, reported, true);
+	let (kept, held) = check_place_after(round, &places, reported, true);
 	// The desk's power went too.
 	let mut desk = open_desk(&places);
 	let personal = desk.personal_space();
-	let tree = desk.trees(personal).expect("lists trees")[0].id;
-	desk.tree_status(personal, tree)
+	let folder = desk.folders_with_commits(personal).expect("lists folders")[0].id;
+	desk.place_status(personal, folder)
 		.expect("reads the desk's status");
 	let report = desk
 		.verify(millis_at("2026-10-12", 11, 0))
 		.expect("verifies the desk's library");
 	assert!(report.is_sound(), "the desk's library: {report:?}");
 	assert!(
-		!nibkeep_testkit::holds_anywhere(&places.desk, TREE_SENTINEL.as_bytes()),
+		!nibkeep_testkit::holds_anywhere(&places.desk, PLACE_SENTINEL.as_bytes()),
 		"a secret in plain in the desk's library"
 	);
 	println!("kept {kept} {held}");
@@ -303,17 +303,17 @@ fn main() -> ExitCode {
 		[command, flag, directory] if command == "check" && flag == "--drive-checked" => {
 			check(Path::new(directory), true)
 		}
-		[command, directory] if command == "write-tree" => write_tree(Path::new(directory)),
-		[command, directory, round, commits, key] if command == "check-tree" => check_tree(
+		[command, directory] if command == "write-place" => write_place(Path::new(directory)),
+		[command, directory, round, commits, key] if command == "check-place" => check_place(
 			Path::new(directory),
 			round.parse().expect("a round"),
 			(number(commits), number(key)),
 			false,
 		),
 		[command, flag, directory, round, commits, key]
-			if command == "check-tree" && flag == "--drive-checked" =>
+			if command == "check-place" && flag == "--drive-checked" =>
 		{
-			check_tree(
+			check_place(
 				Path::new(directory),
 				round.parse().expect("a round"),
 				(number(commits), number(key)),
@@ -323,7 +323,7 @@ fn main() -> ExitCode {
 		_ => {
 			eprintln!(
 				"usage: power-cut write DIR | power-cut check [--drive-checked] DIR\n       \
-				 power-cut write-tree DIR | power-cut check-tree [--drive-checked] DIR ROUND COMMITS KEY"
+				 power-cut write-place DIR | power-cut check-place [--drive-checked] DIR ROUND COMMITS KEY"
 			);
 			ExitCode::FAILURE
 		}

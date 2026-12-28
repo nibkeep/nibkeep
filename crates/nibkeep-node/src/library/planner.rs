@@ -12,7 +12,8 @@ use nibkeep_governance::{DEVICE, PINNED};
 use nibkeep_log::DeviceRole;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{Operation, State, Statement, Value, fields};
-use nibkeep_std::{CONTENT, FILE, IN_TREE, ON_DEVICE, ROOT_OF, TAKEN, TREE_ROOT};
+use nibkeep_std::{CONTENT, FILE, TAKEN};
+use nibkeep_store::StoredLog;
 use nibkeep_time::{Day, Start};
 
 use super::Library;
@@ -22,6 +23,10 @@ use crate::{NodeError, place};
 /// What an everyday computer keeps without a size set: this share of its disk's size, a
 /// tenth.
 const SHARE_OF_DISK: u64 = 10;
+
+/// The longest pack of a file's versions that every replica keeps, by the length that its
+/// statement gives: 3 MiB, some 1 MiB sealed.
+pub(crate) const SMALL_PACK: u64 = 3 << 20;
 
 /// How long a file opened on this device is kept whatever the size: 10 minutes, so that
 /// opening it fetches it.
@@ -47,9 +52,9 @@ pub(crate) enum Keeps {
 	/// On an everyday device: the blobs of contents that no file of the space holds or held,
 	/// which every replica keeps, and those of the files' contents that it keeps.
 	Some {
-		/// Every content that a file of the space holds or held.
+		/// Every content that a file of the space holds or held, and its long packs.
 		files: BTreeSet<Hash>,
-		/// The files' contents that it keeps.
+		/// Those of them that it keeps.
 		kept: BTreeSet<Hash>,
 	},
 	/// No blob: on a device that drops the space, whose copies go as the copies elsewhere
@@ -73,17 +78,21 @@ impl Keeps {
 /// What a space's files tell the plan.
 #[derive(Default)]
 struct Files {
-	/// Every content that a file of the space holds or held.
+	/// On an everyday device, every content that a file of the space holds or held, deleted
+	/// or not, and the packs longer than every replica keeps.
 	all: BTreeSet<Hash>,
+	/// Of those packs, the ones that could make a blob spare that this replica holds, which it
+	/// keeps until they did.
+	packs: BTreeSet<Hash>,
 	/// The current content of each file that is neither deleted nor moved away, with its
 	/// size and the newest moment of the files that hold it.
 	current: BTreeMap<Hash, (Moment, u64)>,
 	/// The current contents kept whatever the size: those of files pinned to this device,
-	/// of trees with a root on it, and opened on it lately.
+	/// of folders with a root on it, and opened on it lately.
 	always: BTreeSet<Hash>,
 	/// The current contents that only files kept in place hold, whose originals stand for
-	/// them: no device keeps them sealed, but an everyday device those it keeps whatever the
-	/// size.
+	/// them: no device keeps them sealed, but those pinned to it or in its places, and an
+	/// everyday device those opened on it lately.
 	in_place: BTreeSet<Hash>,
 }
 
@@ -156,9 +165,10 @@ impl Library {
 	) -> Result<(), NodeError> {
 		// The file, and those merged into it, any of which a pin made before may name.
 		let (file, members) = {
-			let state = self.space(space)?.stored.log().state();
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
 			let file = state.canonical(file)?;
-			if pinned && (state.is_deleted(file)? || !state.types(file)?.contains(&FILE)) {
+			if pinned && (stored.is_gone(file)? || !state.types(file)?.contains(&FILE)) {
 				return Err(NodeError::NotAFile(file.to_string()));
 			}
 			(file, state.merged(file)?)
@@ -239,11 +249,11 @@ impl Library {
 				.current(file, &CONTENT)?
 				.iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(content) => Some(content),
+					Value::Blob { hash: content, .. } => Some(content),
 					_ => None,
 				})
 		};
-		let sealed: BTreeSet<Hash> = self.ordinary_sealed(space, content)?.into_iter().collect();
+		let sealed = self.space(space)?.sealed_sources(content)?;
 		let mut holders = Vec::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
 			let Some(key) = replica
@@ -263,10 +273,11 @@ impl Library {
 			}) {
 				continue;
 			}
-			if self
-				.listed_blobs(space, key)?
-				.is_some_and(|listed| !listed.is_disjoint(&sealed))
-			{
+			// One that holds all that the content is read from.
+			if !sealed.is_empty()
+				&& self.listed_blobs(space, key)?.is_some_and(|listed| {
+					(sealed.iter()).all(|copies| copies.iter().any(|copy| listed.contains(copy)))
+				}) {
 				holders.push(replica);
 			}
 		}
@@ -313,11 +324,15 @@ impl Library {
 						size: *size,
 					}),
 			);
+			let mut kept = files.packs;
+			for content in &files.always {
+				kept.extend(self.kept_for_content(space, content)?);
+			}
 			plan.insert(
 				space,
 				Keeps::Some {
 					files: files.all,
-					kept: files.always,
+					kept,
 				},
 			);
 		}
@@ -336,12 +351,52 @@ impl Library {
 					continue;
 				};
 				used = after;
+				let keeping = self.kept_for_content(each.space, &each.content)?;
 				if let Some(Keeps::Some { kept, .. }) = plan.get_mut(&each.space) {
-					kept.insert(each.content);
+					kept.extend(keeping);
 				}
 			}
 		}
 		Ok(plan)
+	}
+
+	/// Whether this replica keeps every pack of a space's files, however long, as it keeps every
+	/// version: on an archive node, or while no device of the space is one.
+	pub(super) fn keeps_every_version(&self, space: SpaceId) -> Result<bool, NodeError> {
+		let marks = self.device_marks(self.info.device)?;
+		Ok(!self.is_dropping(space)
+			&& (marks.role == DeviceRole::Archive || !self.has_archive_node(space)?))
+	}
+
+	/// The contents whose sealed blobs a replica keeps so that it can read `content`: itself,
+	/// and those that its recipe names.
+	fn kept_for_content(
+		&self,
+		space: SpaceId,
+		content: &Hash,
+	) -> Result<BTreeSet<Hash>, NodeError> {
+		let open = self.space(space)?;
+		let mut kept = open.stored.sources_of(content, &open.keys)?;
+		kept.insert(*content);
+		Ok(kept)
+	}
+
+	/// The contents that the recipes of a file's versions name, those of the files merged into
+	/// it included.
+	pub(super) fn named_by_file(
+		&self,
+		space: SpaceId,
+		members: &BTreeSet<EntityId>,
+	) -> Result<BTreeSet<Hash>, NodeError> {
+		let open = self.space(space)?;
+		let mut named = BTreeSet::new();
+		for member in members {
+			named.extend(
+				open.stored
+					.named_by_versions((*member, &CONTENT), &open.keys)?,
+			);
+		}
+		Ok(named)
 	}
 
 	/// What a space's files tell the plan: which contents only files kept in place hold; and
@@ -357,9 +412,22 @@ impl Library {
 		let state = open.stored.log().state();
 		let storage = state.storage();
 		let opened = open.stored.opened()?;
-		let trees_here = self.trees_here(space)?;
+		let mut kept_here = self.kept_here(space)?;
 		let policies = self.read_policies(space)?;
 		let mut files = Files::default();
+		if !archive {
+			files.all = open.stored.contents_held_in(&FILE, &CONTENT)?;
+			// New text of a version, which only files have, is no file's content itself.
+			let texts = open.stored.log().texts(&open.keys)?;
+			(files.all).extend(texts.into_iter().map(|(_, text)| text.content));
+			let packs = open.stored.packs_if_fetched(&open.keys);
+			for (pack, is_wanted) in packs.longer_than(SMALL_PACK)? {
+				files.all.insert(pack);
+				if is_wanted {
+					files.packs.insert(pack);
+				}
+			}
+		}
 		let (mut in_store, mut in_place) = (BTreeSet::new(), BTreeSet::new());
 		let mut seen = BTreeSet::new();
 		for file in open
@@ -371,17 +439,7 @@ impl Library {
 				continue;
 			}
 			let members = state.merged(file)?;
-			// Every content that it, or a file merged into it, holds or held.
-			for &member in &members {
-				for id in storage.of_field(member, &CONTENT)? {
-					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(content) = recorded.statement.value
-					{
-						files.all.insert(content);
-					}
-				}
-			}
-			if gone(state, file)? || !state.types(file)?.contains(&FILE) {
+			if gone(&open.stored, file)? || !state.types(file)?.contains(&FILE) {
 				continue;
 			}
 			let Some((content, statement)) =
@@ -389,14 +447,24 @@ impl Library {
 					.current(file, &CONTENT)?
 					.into_iter()
 					.find_map(|statement| match statement.value {
-						Value::Blob(content) => Some((content, statement.id)),
+						Value::Blob { hash: content, .. } => Some((content, statement.id)),
 						_ => None,
 					})
 			else {
 				continue;
 			};
+			let mut is_kept = || -> Result<bool, NodeError> {
+				let is_pinned = members.iter().any(|member| pinned.contains(member));
+				Ok(is_pinned || kept_here.holds(file)?)
+			};
 			let choice = policies.choose(&own_choices(state, file)?, &facts_of(state, file)?);
-			if choice.needs.kept == Kept::Store {
+			// The original stands for a content's copy only where no other version is read from
+			// that. One without a sealed copy anywhere, as most, is named by no recipe.
+			if choice.needs.kept == Kept::Store
+				|| (!(open.stored.log().blob_keys(&content, &open.keys)?).is_empty()
+					&& self.named_by_file(space, &members)?.contains(&content))
+				|| (archive && is_kept()?)
+			{
 				in_store.insert(content);
 			} else {
 				in_place.insert(content);
@@ -422,16 +490,8 @@ impl Library {
 					0,
 				));
 			let size = size_of(state, file)?.unwrap_or(0);
-			let mut in_tree_here = false;
-			for tree in state
-				.current(file, &IN_TREE)?
-				.iter()
-				.filter_map(|statement| statement.value.as_reference())
-			{
-				in_tree_here |= trees_here.contains(&state.canonical(tree)?);
-			}
 			let lately = opened_at.is_some_and(|at| wall_millis.saturating_sub(at) < OPENED_FOR);
-			if in_tree_here || lately || members.iter().any(|member| pinned.contains(member)) {
+			if lately || is_kept()? {
 				files.always.insert(content);
 			}
 			let entry = files.current.entry(content).or_insert((newest, size));
@@ -445,33 +505,6 @@ impl Library {
 			.current
 			.retain(|content, _| !in_place.contains(content) || always.contains(content));
 		Ok(files)
-	}
-
-	/// The trees of a space with a root on this device, not deleted.
-	fn trees_here(&self, space: SpaceId) -> Result<BTreeSet<EntityId>, NodeError> {
-		let open = self.space(space)?;
-		let state = open.stored.log().state();
-		let mut trees = BTreeSet::new();
-		for root in open
-			.stored
-			.find(&fields::TYPE, &Value::Text(TREE_ROOT.to_string()))?
-		{
-			let root = state.canonical(root)?;
-			if state.is_deleted(root)?
-				|| !state
-					.current(root, &ON_DEVICE)?
-					.iter()
-					.any(|statement| statement.value.as_reference() == Some(self.info.device))
-			{
-				continue;
-			}
-			for statement in state.current(root, &ROOT_OF)? {
-				if let Some(tree) = statement.value.as_reference() {
-					trees.insert(state.canonical(tree)?);
-				}
-			}
-		}
-		Ok(trees)
 	}
 }
 
@@ -495,10 +528,9 @@ where
 		}))
 }
 
-/// Whether an entity is gone from its space: deleted, or moved to another.
-pub(super) fn gone<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	Ok(state.is_deleted(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
+/// Whether an entity is gone from its space: deleted, itself or with a folder, or moved to
+/// another space.
+pub(super) fn gone(stored: &StoredLog, entity: EntityId) -> Result<bool, NodeError> {
+	let state = stored.log().state();
+	Ok(stored.is_gone(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
 }

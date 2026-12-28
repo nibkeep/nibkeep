@@ -15,12 +15,12 @@ use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{AWAY, WAITS};
-use nibkeep_log::BackupHead;
+use nibkeep_log::{BackupHead, BlobKey};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{
 	FieldDef, FieldName, Name, Operation, Statement, TypeDef, TypeName, Value, ValueKind, fields,
 };
-use nibkeep_std::{CONTENT, FILE};
+use nibkeep_std::{CONTENT, FILE, PACK};
 use nibkeep_sync::{
 	Holder, Holding, MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, item_id, pack_header,
 	pack_item,
@@ -281,10 +281,45 @@ impl<'a> Waits<'a> {
 	}
 }
 
+/// What packs hold beside a change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+	/// Its sealed payload and a wrapped key.
+	payload: bool,
+	/// Its sealed recipe, or its header names none.
+	recipe: bool,
+}
+
+impl Held {
+	/// Whether they hold all that a change may have.
+	const fn all(self) -> bool {
+		self.payload && self.recipe
+	}
+}
+
+/// The changes that a backup lacks, or lacks something of that the replica has, of those of a
+/// space, with what the backup's packs hold of them: parents before the changes that build on
+/// them.
+fn changes_lacking(
+	summaries: Vec<nibkeep_log::Summary>,
+	on_backup: &BTreeMap<ChangeId, Held>,
+) -> Vec<ChangeId> {
+	let mut lacking: Vec<(u64, ChangeId)> = summaries
+		.into_iter()
+		.filter(|summary| match on_backup.get(&summary.id) {
+			None => true,
+			Some(held) => !held.all() && summary.complete,
+		})
+		.map(|summary| (summary.depth, summary.id))
+		.collect();
+	lacking.sort_unstable();
+	lacking.into_iter().map(|(_, id)| id).collect()
+}
+
 /// What an entry of a pack is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum What {
-	Change { id: ChangeId, complete: bool },
+	Change { id: ChangeId, held: Held },
 	RecordKey(StatementId),
 	BlobKey(Hash),
 	Blob(Hash),
@@ -378,15 +413,18 @@ fn read_entries(space: SpaceId, path: &str, bytes: &[u8]) -> Option<PackFile> {
 		};
 		let (what, id) = match item {
 			PackItem::Change(parcel) => {
-				let complete = parcel.payload.is_some() && !parcel.keys.is_empty();
+				let held = Held {
+					payload: parcel.payload.is_some() && !parcel.keys.is_empty(),
+					recipe: parcel.recipe.is_some() || parcel.change.recipe().is_none(),
+				};
 				let id = parcel.id();
 				let holding = Holding::Change {
 					id,
 					millis: 0,
 					depth: 0,
-					complete,
+					complete: held.all(),
 				};
-				(What::Change { id, complete }, item_id(&holding))
+				(What::Change { id, held }, item_id(&holding))
 			}
 			PackItem::RecordKey(statement, key) => (
 				What::RecordKey(statement),
@@ -474,14 +512,15 @@ impl Packs {
 			.collect()
 	}
 
-	/// The changes that the packs of a space hold, each with whether one holds it with its
-	/// payload and a key.
-	fn changes(&self, space: SpaceId) -> BTreeMap<ChangeId, bool> {
-		let mut changes = BTreeMap::new();
+	/// The changes that the packs of a space hold, each with what they hold beside it.
+	fn changes(&self, space: SpaceId) -> BTreeMap<ChangeId, Held> {
+		let mut changes: BTreeMap<ChangeId, Held> = BTreeMap::new();
 		for file in self.of_space(space) {
 			for entry in &file.entries {
-				if let What::Change { id, complete } = entry.what {
-					*changes.entry(id).or_insert(false) |= complete;
+				if let What::Change { id, held } = entry.what {
+					let all = changes.entry(id).or_default();
+					all.payload |= held.payload;
+					all.recipe |= held.recipe;
 				}
 			}
 		}
@@ -601,6 +640,12 @@ type Rank = (
 	std::cmp::Reverse<Option<Moment>>,
 );
 
+/// The content that a file states of what a sealed blob with this key holds: for new text of a
+/// version, the version's, by which its file's policy is found.
+fn content_stated(key: &BlobKey) -> Hash {
+	key.version().unwrap_or(key.content)
+}
+
 /// What a backup keeps of a space's sealed blobs, and in which order an update writes them.
 struct BackupPlan {
 	/// Whether it keeps no sealed blob of the space, as of the personal space where only a
@@ -610,6 +655,8 @@ struct BackupPlan {
 	/// For each content that a file holds or held: the most copies that the policies of
 	/// its files ask for, and the newest moment of them.
 	order: BTreeMap<Hash, (u32, Option<Moment>)>,
+	/// The sealed blobs that only versions need which the replica reads from packs.
+	spare: BTreeSet<Hash>,
 }
 
 impl BackupPlan {
@@ -1242,7 +1289,7 @@ impl Library {
 			&mut done,
 		)?;
 		self.write_backup_recovery(&updating)?;
-		merge(&updating, &mut packs, &spaces, update)?;
+		self.merge_backup(&updating, &mut packs, (&spaces, update), &mut record)?;
 		self.check_backup(&updating, &mut record, update, (now, stop), &mut done)?;
 		// What the record knows, of what the backup holds now.
 		let held = packs.blobs();
@@ -1323,7 +1370,9 @@ impl Library {
 		for file in packs.of_space(space) {
 			for entry in &file.entries {
 				match &entry.what {
-					What::Change { id, complete: true } if by.changes.get(id) == Some(&purge) => {
+					What::Change { id, held }
+						if held.payload && by.changes.get(id) == Some(&purge) =>
+					{
 						restores.changes.insert(*id);
 					}
 					What::RecordKey(statement) if by.statements.get(statement) == Some(&purge) => {
@@ -1677,8 +1726,9 @@ impl Library {
 			let mut verdicts = Vec::with_capacity(file.entries.len());
 			for entry in &file.entries {
 				verdicts.push(match &entry.what {
-					What::Change { id, complete: true }
-						if log.is_change_purged(*id)?
+					What::Change { id, held }
+						if held.payload
+							&& log.is_change_purged(*id)?
 							&& waits.due(by.changes.get(id), entry.id) =>
 					{
 						Verdict::Strip
@@ -1717,6 +1767,7 @@ impl Library {
 							PackReader::item_at(file.space, encoded)
 						{
 							parcel.payload = None;
+							parcel.recipe = None;
 							parcel.keys.clear();
 							writer.push(updating, &PackItem::Change(parcel))?;
 						}
@@ -1813,39 +1864,33 @@ impl Library {
 			let on_backup = packs.ids(space);
 			let changes_on = packs.changes(space);
 			let mut writer = PackWriter::new(space, update);
-			let mut changes: Vec<(u64, ChangeId)> = log
-				.summaries()?
-				.into_iter()
-				.filter(|summary| match changes_on.get(&summary.id) {
-					None => true,
-					Some(complete) => !complete && summary.complete,
-				})
-				.map(|summary| (summary.depth, summary.id))
-				.collect();
-			changes.sort();
-			for (_, id) in changes {
-				if let Some(parcel) = log.parcel(id)? {
+			for id in changes_lacking(log.summaries()?, &changes_on) {
+				// One whose recipe is gone here for good adds nothing to what they hold.
+				let held = changes_on.get(&id).is_some_and(|held| held.payload);
+				if let Some(parcel) = log.parcel(id)?
+					&& (parcel.recipe.is_some() || !held)
+				{
 					writer.push(updating, &PackItem::Change(Box::new(parcel)))?;
 					done.written.changes += 1;
 				}
 			}
-			for (statement, key) in log.wrapped_keys() {
+			for (statement, key) in log.wrapped_keys()? {
 				let holding = Holding::RecordKey {
 					statement,
 					key: key.clone(),
 				};
 				if !on_backup.contains(&item_id(&holding)) {
-					writer.push(updating, &PackItem::RecordKey(statement, key.clone()))?;
+					writer.push(updating, &PackItem::RecordKey(statement, key))?;
 					done.written.keys += 1;
 				}
 			}
-			for (sealed, key) in log.wrapped_blob_keys() {
+			for (sealed, key) in log.wrapped_blob_keys()? {
 				let holding = Holding::BlobKey {
-					sealed: *sealed,
+					sealed,
 					key: key.clone(),
 				};
 				if !on_backup.contains(&item_id(&holding)) {
-					writer.push(updating, &PackItem::BlobKey(*sealed, key.clone()))?;
+					writer.push(updating, &PackItem::BlobKey(sealed, key))?;
 					done.written.keys += 1;
 				}
 			}
@@ -1853,12 +1898,15 @@ impl Library {
 			plan.nothing = keys_only == Some(space);
 			let mut blobs = Vec::new();
 			for sealed in open.stored.sealed_blobs()? {
-				if written_blobs.contains(&sealed) || packs.blob(&sealed).is_some() {
+				if written_blobs.contains(&sealed)
+					|| packs.blob(&sealed).is_some()
+					|| plan.spare.contains(&sealed)
+				{
 					continue;
 				}
-				if let Some(rank) =
-					plan.rank(log.is_secret_blob(&sealed), log.content_of_sealed(&sealed))
-				{
+				let key = log.opened_blob_key(&sealed, &open.keys)?;
+				let is_secret = key.as_ref().is_some_and(BlobKey::is_secret);
+				if let Some(rank) = plan.rank(is_secret, key.as_ref().map(content_stated)) {
 					blobs.push((rank, sealed));
 				}
 			}
@@ -1929,12 +1977,14 @@ impl Library {
 			}
 			let choice = rules.choose(&own_choices(state, file)?, &facts_of(state, file)?);
 			let taken = taken_of(state, file)?;
+			// The contents of its versions, and the packs that hold them.
 			let mut contents = BTreeSet::new();
 			let mut newest = taken;
 			for member in state.merged(file)? {
-				for id in storage.of_field(member, &CONTENT)? {
+				let packs = storage.of_field(member, &PACK)?;
+				for id in storage.of_field(member, &CONTENT)?.into_iter().chain(packs) {
 					if let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(content) = recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = recorded.statement.value
 					{
 						contents.insert(content);
 						if taken.is_none() {
@@ -1943,14 +1993,20 @@ impl Library {
 					}
 				}
 			}
-			if !gone(state, file)?
+			if !gone(&open.stored, file)?
 				&& let Some(current) = state.current(file, &CONTENT)?.iter().find_map(|statement| {
 					match statement.value {
-						Value::Blob(content) => Some(content),
+						Value::Blob { hash: content, .. } => Some(content),
 						_ => None,
 					}
 				}) {
-				if choice.needs.kept == Kept::Store {
+				// As the planner keeps one that another version is read from.
+				if choice.needs.kept == Kept::Store
+					|| (!(open.stored.log().blob_keys(&current, &open.keys)?).is_empty()
+						&& self
+							.named_by_file(space, &state.merged(file)?)?
+							.contains(&current))
+				{
 					in_store.insert(current);
 				} else {
 					in_place.insert(current);
@@ -1975,7 +2031,54 @@ impl Library {
 			nothing: false,
 			keeps: Keeps::AllBut(not),
 			order,
+			spare: (open.stored.packs(&open.keys).spare()?.blobs)
+				.into_keys()
+				.collect(),
 		})
+	}
+
+	/// Deletes the blob files of a backup that packs of versions on it make spare, and merges, in
+	/// each space of `spaces` whose folder has more than [`MERGE_ABOVE`] packs smaller than
+	/// [`MERGE_BELOW`], those packs into new ones, leaving out what other packs hold, and the
+	/// recipes and blobs that packs of versions make spare.
+	fn merge_backup(
+		&self,
+		updating: &Updating<'_>,
+		packs: &mut Packs,
+		(spaces, update): (&[SpaceId], u64),
+		record: &mut Record,
+	) -> Result<(), NodeError> {
+		for &space in spaces {
+			let Some(open) = self.spaces.get(&space) else {
+				merge(updating, packs, (space, update), &Given::default())?;
+				continue;
+			};
+			// Those that the backup holds, each found intact on it.
+			let there: BTreeSet<Hash> = (packs.blobs().into_keys())
+				.filter(|sealed| record.checks.get(sealed).is_some_and(|at| *at > 0))
+				.collect();
+			let is_there = |sealed: &Hash| there.contains(sealed);
+			let given = open.stored.packs_elsewhere(&is_there, &open.keys);
+			let mut spare: BTreeSet<Hash> = given.spare()?.blobs.into_keys().collect();
+			if !spare.is_empty() {
+				let keyed = packs.keyed();
+				spare.retain(|sealed| {
+					(keyed.get(sealed)).is_none_or(|spaces| spaces.iter().all(|of| *of == space))
+				});
+			}
+			for sealed in &spare {
+				if packs.blob_files.remove(sealed).is_some() {
+					updating.delete(&backup::blob_path(sealed))?;
+					record.checks.remove(sealed);
+				}
+			}
+			let given = Given {
+				packs: Some(given),
+				spare,
+			};
+			merge(updating, packs, (space, update), &given)?;
+		}
+		Ok(())
 	}
 
 	/// Checks the backup's blob files that were last read in full 4 weeks before or more,
@@ -2074,79 +2177,94 @@ fn read_item(
 	PackReader::item_at(space, &encoded).ok()
 }
 
-/// Merges, in each space of `spaces` whose folder has more than [`MERGE_ABOVE`] packs
-/// smaller than [`MERGE_BELOW`], those packs into new ones, leaving out what other packs
-/// hold.
+/// What packs of files' versions give on a backup, which is left out as its packs are merged.
+#[derive(Default)]
+struct Given<'a> {
+	/// Those packs, if the replica holds the space.
+	packs: Option<nibkeep_store::Packs<'a>>,
+	/// The sealed blobs that nothing needs beside them.
+	spare: BTreeSet<Hash>,
+}
+
+/// Merges the packs of a space as [`Library::merge_backup`] says.
 fn merge(
 	updating: &Updating<'_>,
 	packs: &mut Packs,
-	spaces: &[SpaceId],
-	update: u64,
+	(space, update): (SpaceId, u64),
+	given: &Given<'_>,
 ) -> Result<(), NodeError> {
-	for &space in spaces {
-		let small: Vec<usize> = packs
-			.files
-			.iter()
-			.enumerate()
-			.filter(|(_, file)| file.space == space && file.size < MERGE_BELOW)
-			.map(|(at, _)| at)
-			.collect();
-		if small.len() <= MERGE_ABOVE {
-			continue;
-		}
-		let mut seen: BTreeSet<[u8; 32]> = packs
-			.files
-			.iter()
-			.enumerate()
-			.filter(|(at, file)| file.space == space && !small.contains(at))
-			.flat_map(|(_, file)| file.entries.iter().map(|entry| entry.id))
-			.collect();
-		seen.extend(packs.blob_files.keys().map(blob_id));
-		let complete: BTreeSet<ChangeId> = packs
-			.changes(space)
-			.into_iter()
-			.filter(|(_, complete)| *complete)
-			.map(|(id, _)| id)
-			.collect();
-		let mut writer = PackWriter::new(space, update);
-		let mut merged = Vec::new();
-		for &at in &small {
-			let file = &packs.files[at];
-			// A pack that cannot be read now stays as it is.
-			let Ok(bytes) = updating.read(&file.path) else {
-				continue;
-			};
-			for entry in &file.entries {
-				if let What::Change {
-					id,
-					complete: false,
-				} = entry.what
-					&& complete.contains(&id)
-				{
-					continue;
-				}
-				if !seen.insert(entry.id) {
-					continue;
-				}
-				writer.push_encoded(
-					updating,
-					bytes
-						.get(entry.start..entry.start + entry.length)
-						.unwrap_or_default(),
-				)?;
-			}
-			merged.push(at);
-		}
-		let new = writer.finish(updating)?;
-		for at in merged.into_iter().rev() {
-			let old = packs.files.remove(at);
-			if !new.iter().any(|file| file.path == old.path) {
-				updating.delete(&old.path)?;
-			}
-		}
-		packs.files.extend(new);
-		packs.reindex();
+	let small: Vec<usize> = packs
+		.files
+		.iter()
+		.enumerate()
+		.filter(|(_, file)| file.space == space && file.size < MERGE_BELOW)
+		.map(|(at, _)| at)
+		.collect();
+	if small.len() <= MERGE_ABOVE {
+		return Ok(());
 	}
+	let mut seen: BTreeSet<[u8; 32]> = packs
+		.files
+		.iter()
+		.enumerate()
+		.filter(|(at, file)| file.space == space && !small.contains(at))
+		.flat_map(|(_, file)| file.entries.iter().map(|entry| entry.id))
+		.collect();
+	seen.extend(packs.blob_files.keys().map(blob_id));
+	let whole: BTreeSet<ChangeId> = packs
+		.of_space(space)
+		.flat_map(|file| &file.entries)
+		.filter_map(|entry| match entry.what {
+			What::Change { id, held } if held.all() => Some(id),
+			_ => None,
+		})
+		.collect();
+	let mut writer = PackWriter::new(space, update);
+	let mut merged = Vec::new();
+	for &at in &small {
+		let file = &packs.files[at];
+		// A pack that cannot be read now stays as it is.
+		let Ok(bytes) = updating.read(&file.path) else {
+			continue;
+		};
+		for entry in &file.entries {
+			if let What::Change { id, held } = entry.what
+				&& !held.all()
+				&& whole.contains(&id)
+			{
+				continue;
+			}
+			if let What::Blob(sealed) = entry.what
+				&& given.spare.contains(&sealed)
+			{
+				continue;
+			}
+			if !seen.insert(entry.id) {
+				continue;
+			}
+			let encoded = (bytes.get(entry.start..entry.start + entry.length)).unwrap_or_default();
+			if let (&What::Change { id, held }, Some(packs)) = (&entry.what, &given.packs)
+				&& held.recipe
+				&& packs.needs_no_recipe(id)?
+				&& let Ok(PackItem::Change(mut parcel)) = PackReader::item_at(space, encoded)
+				&& parcel.recipe.take().is_some()
+			{
+				writer.push(updating, &PackItem::Change(parcel))?;
+				continue;
+			}
+			writer.push_encoded(updating, encoded)?;
+		}
+		merged.push(at);
+	}
+	let new = writer.finish(updating)?;
+	for at in merged.into_iter().rev() {
+		let old = packs.files.remove(at);
+		if !new.iter().any(|file| file.path == old.path) {
+			updating.delete(&old.path)?;
+		}
+	}
+	packs.files.extend(new);
+	packs.reindex();
 	Ok(())
 }
 

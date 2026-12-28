@@ -157,6 +157,12 @@ impl Hash {
 		Ok(Self::new(algorithm, rest))
 	}
 
+	/// The BLAKE3 hash with this digest, for a storage that keeps the digest alone.
+	#[must_use]
+	pub fn from_blake3_digest(digest: &[u8; 32]) -> Self {
+		Self::new(HashAlgorithm::Blake3, digest)
+	}
+
 	fn from_blake3(hash: &blake3::Hash) -> Self {
 		Self::new(HashAlgorithm::Blake3, hash.as_bytes())
 	}

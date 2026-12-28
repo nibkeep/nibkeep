@@ -116,7 +116,7 @@ impl<S: Statements> State<S> {
 				self.storage.supersede(
 					Scope::named((!any_entity).then_some(statement.entity)),
 					supersedes.iter().copied(),
-					origin.shown(),
+					origin,
 				)
 			}
 			Operation::Retract { entity, statements } => {
@@ -138,17 +138,16 @@ impl<S: Statements> State<S> {
 		statements: &BTreeSet<StatementId>,
 		origin: Origin,
 	) -> Result<(), S::Error> {
-		let at = origin.shown();
 		self.storage.note_removed(
 			statements.iter().copied(),
 			Removal {
-				at,
+				at: origin.shown(),
 				scope,
 				change: origin.change,
 			},
 		)?;
 		self.storage
-			.supersede(scope, statements.iter().copied(), at)
+			.supersede(scope, statements.iter().copied(), origin)
 	}
 
 	/// The current statements of some fields, of every entity, as a state of their own in
@@ -250,7 +249,8 @@ impl<S: Statements> State<S> {
 					let origin = recorded.origin();
 					excerpt.insert(recorded.statement.into_owned(), origin);
 					if let Some(at) = self.storage.superseded_at(id)? {
-						let Ok(()) = excerpt.supersede(Scope::Entity(entity), [id], at);
+						let Ok(()) =
+							excerpt.supersede(Scope::Entity(entity), [id], Origin::new(at, None));
 					}
 				}
 				let Ok(()) = excerpt.note_replaced(id, parents);
@@ -355,8 +355,12 @@ impl<S: Statements> State<S> {
 	}
 
 	/// The current statements of an entity's field, as [`State::current`] finds them, with
-	/// when they were recorded.
-	fn current_recorded(
+	/// when they were recorded, ordered by ID.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn current_recorded(
 		&self,
 		entity: EntityId,
 		field: &FieldName,
@@ -869,8 +873,9 @@ fn place(statement: &Statement) -> Option<Place> {
 	}
 }
 
-/// The canonical encodings of a statement's value and qualifiers, without the notes about
-/// the value ([`fields::is_note`]): equal for statements that say the same.
+/// The canonical encodings of a statement's value, as [`Value::to_compare`] gives it, and of
+/// its qualifiers, without the notes about the value ([`fields::is_note`]): equal for
+/// statements that say the same.
 #[must_use]
 pub fn content(statement: &Statement) -> (Vec<u8>, Vec<u8>) {
 	let noted = statement
@@ -882,7 +887,7 @@ pub fn content(statement: &Statement) -> (Vec<u8>, Vec<u8>) {
 	} else {
 		cbor::to_vec(&statement.qualifiers)
 	};
-	(cbor::to_vec(&statement.value), qualifiers)
+	(statement.value.to_compare(), qualifiers)
 }
 
 /// Forms of one value, in several languages or scripts.

@@ -8,10 +8,11 @@ use nibkeep_model::storage::Infallibly;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::Device;
-use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
+use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey};
+use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_testkit::{TestRng, millis_at};
 
 fn start() -> u64 {
@@ -100,23 +101,16 @@ fn add_secret_blob(
 	blob
 }
 
-/// The sealed hashes and key bytes that a device has opened for some content.
-fn opened(device: &Device, content: &Hash) -> Vec<(Hash, [u8; 32])> {
-	device
-		.log
-		.blob_keys(content)
-		.map(|(sealed, key)| (*sealed, *key.expose_bytes()))
+/// The sealed hashes and key bytes that a device opens for some content.
+fn opened(device: &Device, content: &Hash, keys: &SpaceKeys) -> Vec<(Hash, [u8; 32])> {
+	(device.log.blob_keys(content, keys).infallible().into_iter())
+		.map(|(sealed, opened)| (sealed, *opened.key.expose_bytes()))
 		.collect()
 }
 
 /// Receives every wrapped blob key of `other`.
 fn receive_blob_keys(device: &mut Device, other: &Device, keys: &SpaceKeys) {
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = other
-		.log
-		.wrapped_blob_keys()
-		.map(|(sealed, wrapped)| (*sealed, wrapped.clone()))
-		.collect();
-	for (sealed, wrapped) in wrapped {
+	for (sealed, wrapped) in other.log.wrapped_blob_keys().infallible() {
 		device
 			.log
 			.receive_blob_key(sealed, wrapped, keys)
@@ -137,9 +131,9 @@ fn blob_keys_travel_wrapped_and_open_with_the_space_key() {
 	} = space("travel");
 	let blob = add_blob(&mut phone, &keys, &mut rng, b"a photo");
 	let expected = vec![(blob.sealed, *blob.key.expose_bytes())];
-	assert_eq!(opened(&phone, &blob.content), expected);
+	assert_eq!(opened(&phone, &blob.content, &keys), expected);
 
-	let wrapped = phone.log.wrapped_blob_keys_of(&blob.sealed).to_vec();
+	let wrapped = phone.log.wrapped_blob_keys_of(&blob.sealed).infallible();
 	assert_eq!(wrapped.len(), 1);
 	assert_eq!(wrapped[0].epoch(), 1, "wrapped with the newest space key");
 	let encoded = cbor::to_vec(&wrapped[0]);
@@ -154,7 +148,7 @@ fn blob_keys_travel_wrapped_and_open_with_the_space_key() {
 	);
 
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	assert_eq!(opened(&laptop, &blob.content), expected);
+	assert_eq!(opened(&laptop, &blob.content, &keys), expected);
 
 	// A wrapped key moved to another sealed hash does not open, and is dropped.
 	let elsewhere = Hash::of(b"another sealed blob");
@@ -162,7 +156,7 @@ fn blob_keys_travel_wrapped_and_open_with_the_space_key() {
 		.log
 		.receive_blob_key(elsewhere, wrapped[0].clone(), &keys)
 		.expect("takes the key");
-	assert_eq!(laptop.log.wrapped_blob_keys_of(&elsewhere), []);
+	assert_eq!(laptop.log.wrapped_blob_keys_of(&elsewhere).infallible(), []);
 
 	// A device that does not have the space key yet keeps the wrapped key, and opens it
 	// once it has the key.
@@ -171,12 +165,19 @@ fn blob_keys_travel_wrapped_and_open_with_the_space_key() {
 		add_blob(&mut phone, &first_key_only, &mut rng, b"an old photo")
 	};
 	receive_blob_keys(&mut newcomer, &phone, &newest_keys);
-	assert_eq!(newcomer.log.blob_keys(&blob.content).count(), 1);
-	assert_eq!(newcomer.log.blob_keys(&old_blob.content).count(), 0);
-	assert_eq!(newcomer.log.wrapped_blob_keys_of(&old_blob.sealed).len(), 1);
-	newcomer.log.open_blob_keys(&keys);
+	assert_eq!(opened(&newcomer, &blob.content, &keys).len(), 1);
+	assert_eq!(opened(&newcomer, &old_blob.content, &keys).len(), 0);
 	assert_eq!(
-		opened(&newcomer, &old_blob.content),
+		newcomer
+			.log
+			.wrapped_blob_keys_of(&old_blob.sealed)
+			.infallible()
+			.len(),
+		1
+	);
+	newcomer.log.open_blob_keys(&keys).expect("opens");
+	assert_eq!(
+		opened(&newcomer, &old_blob.content, &keys),
 		vec![(old_blob.sealed, *old_blob.key.expose_bytes())]
 	);
 }
@@ -209,24 +210,39 @@ fn wrapped_keys_that_cannot_be_checked_never_crowd_out_a_good_one() {
 				&mut rng,
 			)
 			.expect("adds the key");
-		let junk = other.log.wrapped_blob_keys_of(&blob.sealed)[0].clone();
+		let junk = other.log.wrapped_blob_keys_of(&blob.sealed).infallible()[0].clone();
 		assert_eq!(junk.epoch(), 0);
 		newcomer
 			.log
 			.receive_blob_key(blob.sealed, junk, &newest_keys)
 			.expect("takes the key");
 	}
-	assert_eq!(newcomer.log.wrapped_blob_keys_of(&blob.sealed).len(), 4);
-	assert_eq!(newcomer.log.blob_keys(&blob.content).count(), 0);
+	assert_eq!(
+		newcomer
+			.log
+			.wrapped_blob_keys_of(&blob.sealed)
+			.infallible()
+			.len(),
+		4
+	);
+	assert_eq!(opened(&newcomer, &blob.content, &keys).len(), 0);
 
 	receive_blob_keys(&mut newcomer, &phone, &newest_keys);
 	assert_eq!(
-		opened(&newcomer, &blob.content),
+		opened(&newcomer, &blob.content, &keys),
 		vec![(blob.sealed, *blob.key.expose_bytes())]
 	);
-	let kept = newcomer.log.wrapped_blob_keys_of(&blob.sealed);
+	let kept = newcomer.log.wrapped_blob_keys_of(&blob.sealed).infallible();
 	assert_eq!(kept.len(), 4);
-	assert!(kept.contains(&phone.log.wrapped_blob_keys_of(&blob.sealed)[0]));
+	assert!(kept.contains(&phone.log.wrapped_blob_keys_of(&blob.sealed).infallible()[0]));
+
+	// Nor do they take its place once it can open them, though they came first.
+	newcomer.log.open_blob_keys(&keys).expect("opens");
+	assert_eq!(
+		opened(&newcomer, &blob.content, &keys),
+		vec![(blob.sealed, *blob.key.expose_bytes())]
+	);
+	assert_eq!(opened(&newcomer, &Hash::of(b"one"), &keys), []);
 }
 
 #[test]
@@ -244,8 +260,10 @@ fn several_keys_for_one_content_are_kept() {
 	receive_blob_keys(&mut laptop, &phone, &keys);
 	let sealed: BTreeSet<Hash> = laptop
 		.log
-		.blob_keys(&on_phone.content)
-		.map(|(sealed, _)| *sealed)
+		.blob_keys(&on_phone.content, &keys)
+		.infallible()
+		.into_iter()
+		.map(|(sealed, _)| sealed)
 		.collect();
 	assert_eq!(sealed, BTreeSet::from([on_phone.sealed, on_laptop.sealed]));
 }
@@ -265,7 +283,7 @@ fn purging_a_blob_destroys_its_keys_everywhere() {
 	let other = add_blob(&mut phone, &keys, &mut rng, b"another photo");
 	receive_blob_keys(&mut phone, &laptop, &keys);
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	let photo_wrapped = phone.log.wrapped_blob_keys_of(&photo.sealed).to_vec();
+	let photo_wrapped = phone.log.wrapped_blob_keys_of(&photo.sealed).infallible();
 
 	assert!(matches!(
 		phone
@@ -294,12 +312,12 @@ fn purging_a_blob_destroys_its_keys_everywhere() {
 		.receive(purge.clone(), &keys, start())
 		.expect("accepts the purge");
 	for device in [&phone, &laptop] {
-		assert_eq!(device.log.blob_keys(&photo.content).count(), 0);
+		assert_eq!(opened(device, &photo.content, &keys).len(), 0);
 		for sealed in [photo.sealed, copy.sealed] {
 			assert!(device.log.is_blob_purged(&sealed).infallible());
-			assert_eq!(device.log.wrapped_blob_keys_of(&sealed), []);
+			assert_eq!(device.log.wrapped_blob_keys_of(&sealed).infallible(), []);
 		}
-		assert_eq!(device.log.blob_keys(&other.content).count(), 1);
+		assert_eq!(opened(device, &other.content, &keys).len(), 1);
 		assert!(!device.log.is_blob_purged(&other.sealed).infallible());
 	}
 
@@ -315,14 +333,20 @@ fn purging_a_blob_destroys_its_keys_everywhere() {
 			.expect("takes the key");
 	}
 	receive_blob_keys(&mut newcomer, &laptop, &keys);
-	assert_eq!(newcomer.log.blob_keys(&photo.content).count(), 0);
-	assert_eq!(newcomer.log.wrapped_blob_keys_of(&photo.sealed), []);
-	assert_eq!(newcomer.log.blob_keys(&other.content).count(), 1);
+	assert_eq!(opened(&newcomer, &photo.content, &keys).len(), 0);
+	assert_eq!(
+		newcomer
+			.log
+			.wrapped_blob_keys_of(&photo.sealed)
+			.infallible(),
+		[]
+	);
+	assert_eq!(opened(&newcomer, &other.content, &keys).len(), 1);
 
 	// Content that was purged can be added again, with a new key.
 	let again = add_blob(&mut phone, &keys, &mut rng, b"a photo");
 	assert_eq!(
-		opened(&phone, &photo.content),
+		opened(&phone, &photo.content, &keys),
 		vec![(again.sealed, *again.key.expose_bytes())]
 	);
 }
@@ -342,7 +366,7 @@ fn a_value_and_its_content_are_purged_by_one_change() {
 		&mut rng,
 		file,
 		"std.content",
-		nibkeep_model::Value::Blob(photo.content),
+		nibkeep_model::Value::content(photo.content),
 	);
 	let statement = match &content {
 		nibkeep_model::Operation::Assert { statement, .. } => statement.id,
@@ -371,7 +395,7 @@ fn a_value_and_its_content_are_purged_by_one_change() {
 		.expect("accepts the purge");
 	for device in [&phone, &laptop] {
 		assert_eq!(device.log.state().statement(statement).infallible(), None);
-		assert_eq!(device.log.blob_keys(&photo.content).count(), 0);
+		assert_eq!(opened(device, &photo.content, &keys).len(), 0);
 		assert!(device.log.is_blob_purged(&photo.sealed).infallible());
 	}
 }
@@ -415,10 +439,10 @@ fn secret_blob_keys_open_only_with_the_secrets_key() {
 	let secrets = with_secrets(&keys, &secrets_key);
 	let scan = add_secret_blob(&mut phone, &secrets, &mut rng, b"a scan", None);
 	let expected = vec![(scan.sealed, *scan.key.expose_bytes())];
-	assert_eq!(opened(&phone, &scan.content), expected);
+	assert_eq!(opened(&phone, &scan.content, &keys), expected);
 	assert!(phone.log.is_secret_blob(&scan.sealed));
 
-	let wrapped = phone.log.wrapped_blob_keys_of(&scan.sealed).to_vec();
+	let wrapped = phone.log.wrapped_blob_keys_of(&scan.sealed).infallible();
 	assert_eq!(wrapped.len(), 1);
 	assert_eq!(
 		wrapped[0].epoch(),
@@ -439,10 +463,10 @@ fn secret_blob_keys_open_only_with_the_secrets_key() {
 	// The space key alone opens nothing: the laptop keeps the key, unchecked, and passes it
 	// on.
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	laptop.log.open_blob_keys(&keys);
-	assert_eq!(laptop.log.blob_keys(&scan.content).count(), 0);
+	laptop.log.open_blob_keys(&keys).expect("opens");
+	assert_eq!(opened(&laptop, &scan.content, &keys).len(), 0);
 	assert_eq!(
-		laptop.log.wrapped_blob_keys_of(&scan.sealed),
+		laptop.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
 		wrapped.as_slice()
 	);
 	receive_blob_keys(
@@ -450,19 +474,19 @@ fn secret_blob_keys_open_only_with_the_secrets_key() {
 		&laptop,
 		&with_secrets(&newest_keys, &secrets_key),
 	);
-	assert_eq!(opened(&newcomer, &scan.content), expected);
+	assert_eq!(opened(&newcomer, &scan.content, &keys), expected);
 	assert!(newcomer.log.is_secret_blob(&scan.sealed));
 
 	// Unlocking the secrets opens it.
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
-	assert_eq!(opened(&laptop, &scan.content), expected);
+	assert_eq!(opened(&laptop, &scan.content, &keys), expected);
 
 	// The secrets key alone opens nothing either.
 	let mut secrets_only = SpaceKeys::new(7, rng.key());
 	secrets_only.insert_secrets(0, secrets_key);
 	let mut stranger = Device::new(&mut rng, newcomer.log.space());
 	receive_blob_keys(&mut stranger, &phone, &secrets_only);
-	assert_eq!(stranger.log.blob_keys(&scan.content).count(), 0);
+	assert_eq!(opened(&stranger, &scan.content, &keys).len(), 0);
 }
 
 #[test]
@@ -479,7 +503,7 @@ fn a_secret_blob_key_needs_the_secrets() {
 			.log
 			.add_secret_blob_key(Hash::of(b"a scan"), sealed, rng.key(), &keys, &mut rng);
 	assert!(matches!(added, Err(LogError::SecretsLocked)), "{added:?}");
-	assert_eq!(phone.log.wrapped_blob_keys_of(&sealed), []);
+	assert_eq!(phone.log.wrapped_blob_keys_of(&sealed).infallible(), []);
 	assert!(!phone.log.is_secret_blob(&sealed));
 }
 
@@ -497,19 +521,26 @@ fn locking_the_secrets_forgets_the_secret_blob_keys_alone() {
 	assert!(!phone.log.is_secret_blob(&photo.sealed));
 	// The same content in an ordinary field too has an ordinary key of its own.
 	let plain_scan = add_blob(&mut phone, &secrets, &mut rng, b"a scan");
-	assert_eq!(phone.log.blob_keys(&scan.content).count(), 2);
+	assert_eq!(opened(&phone, &scan.content, &keys).len(), 2);
 
 	phone.log.lock_secrets();
 	assert_eq!(
-		opened(&phone, &scan.content),
+		opened(&phone, &scan.content, &keys),
 		vec![(plain_scan.sealed, *plain_scan.key.expose_bytes())]
 	);
 	assert!(!phone.log.is_secret_blob(&scan.sealed));
-	assert_eq!(phone.log.blob_keys(&photo.content).count(), 1);
-	assert_eq!(phone.log.wrapped_blob_keys_of(&scan.sealed).len(), 1);
+	assert_eq!(opened(&phone, &photo.content, &keys).len(), 1);
+	assert_eq!(
+		phone
+			.log
+			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
+			.len(),
+		1
+	);
 
 	phone.log.unlock_secrets(&secrets).expect("unlocks");
-	assert_eq!(phone.log.blob_keys(&scan.content).count(), 2);
+	assert_eq!(opened(&phone, &scan.content, &keys).len(), 2);
 	assert!(phone.log.is_secret_blob(&scan.sealed));
 }
 
@@ -536,24 +567,31 @@ fn a_secret_blob_key_wrapped_with_another_secrets_key_is_dropped_once_it_can_be_
 		b"something else",
 		Some(scan.sealed),
 	);
-	let forged = infected.log.wrapped_blob_keys_of(&scan.sealed)[0].clone();
+	let forged = infected.log.wrapped_blob_keys_of(&scan.sealed).infallible()[0].clone();
 
 	// Without the secrets, the laptop cannot tell them apart, and keeps both.
 	receive_blob_keys(&mut laptop, &infected, &keys);
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	assert_eq!(laptop.log.wrapped_blob_keys_of(&scan.sealed).len(), 2);
+	assert_eq!(
+		laptop
+			.log
+			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
+			.len(),
+		2
+	);
 	// With them, it opens the good one, and drops the other.
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
 	assert_eq!(
-		opened(&laptop, &scan.content),
+		opened(&laptop, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 	assert_eq!(
-		laptop.log.wrapped_blob_keys_of(&scan.sealed),
-		phone.log.wrapped_blob_keys_of(&scan.sealed)
+		laptop.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
+		phone.log.wrapped_blob_keys_of(&scan.sealed).infallible()
 	);
 	assert_eq!(
-		laptop.log.blob_keys(&Hash::of(b"something else")).count(),
+		opened(&laptop, &Hash::of(b"something else"), &keys).len(),
 		0
 	);
 
@@ -562,7 +600,14 @@ fn a_secret_blob_key_wrapped_with_another_secrets_key_is_dropped_once_it_can_be_
 		.log
 		.receive_blob_key(scan.sealed, forged, &secrets)
 		.expect("takes the key");
-	assert_eq!(phone.log.wrapped_blob_keys_of(&scan.sealed).len(), 1);
+	assert_eq!(
+		phone
+			.log
+			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
+			.len(),
+		1
+	);
 }
 
 #[test]
@@ -589,10 +634,13 @@ fn forged_secret_blob_keys_never_crowd_out_a_good_one_where_the_secrets_are_unlo
 		);
 		receive_blob_keys(&mut laptop, &infected, &secrets);
 	}
-	assert_eq!(laptop.log.wrapped_blob_keys_of(&scan.sealed), []);
+	assert_eq!(
+		laptop.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
+		[]
+	);
 	receive_blob_keys(&mut laptop, &phone, &secrets);
 	assert_eq!(
-		opened(&laptop, &scan.content),
+		opened(&laptop, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 }
@@ -609,7 +657,14 @@ fn purging_secret_content_destroys_its_keys_where_the_secrets_are_locked() {
 	let secrets = with_secrets(&keys, &rng.key());
 	let scan = add_secret_blob(&mut phone, &secrets, &mut rng, b"a scan", None);
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	assert_eq!(laptop.log.wrapped_blob_keys_of(&scan.sealed).len(), 1);
+	assert_eq!(
+		laptop
+			.log
+			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
+			.len(),
+		1
+	);
 
 	let purge = phone
 		.log
@@ -622,11 +677,14 @@ fn purging_secret_content_destroys_its_keys_where_the_secrets_are_locked() {
 		.expect("accepts the purge");
 	for device in [&phone, &laptop] {
 		assert!(device.log.is_blob_purged(&scan.sealed).infallible());
-		assert_eq!(device.log.wrapped_blob_keys_of(&scan.sealed), []);
-		assert_eq!(device.log.blob_keys(&scan.content).count(), 0);
+		assert_eq!(
+			device.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
+			[]
+		);
+		assert_eq!(opened(device, &scan.content, &keys).len(), 0);
 	}
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
-	assert_eq!(laptop.log.blob_keys(&scan.content).count(), 0);
+	assert_eq!(opened(&laptop, &scan.content, &keys).len(), 0);
 }
 
 #[test]
@@ -643,7 +701,7 @@ fn forged_ordinary_keys_never_replace_a_secret_blob_key_where_the_secrets_are_lo
 	let scan = add_secret_blob(&mut phone, &secrets, &mut rng, b"a scan", None);
 	// The laptop, its secrets locked, holds the good key, which waits for them.
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	let good = phone.log.wrapped_blob_keys_of(&scan.sealed)[0].clone();
+	let good = phone.log.wrapped_blob_keys_of(&scan.sealed).infallible()[0].clone();
 	// An infected replica wraps keys of its own for the same sealed blob as ordinary blob
 	// keys, which open with the space key alone.
 	for content in [b"one", b"two", b"six", b"ten"] {
@@ -659,12 +717,13 @@ fn forged_ordinary_keys_never_replace_a_secret_blob_key_where_the_secrets_are_lo
 		laptop
 			.log
 			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
 			.contains(&good),
 		"the good key stays"
 	);
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
 	assert_eq!(
-		opened(&laptop, &scan.content),
+		opened(&laptop, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 	assert!(laptop.log.is_secret_blob(&scan.sealed));
@@ -691,23 +750,23 @@ fn a_secret_blob_key_takes_the_place_of_a_forged_ordinary_one_once_the_secrets_u
 		.expect("adds the key");
 	receive_blob_keys(&mut laptop, &infected, &keys);
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	assert_eq!(laptop.log.blob_keys(&Hash::of(b"other")).count(), 1);
-	assert_eq!(laptop.log.blob_keys(&scan.content).count(), 0);
+	assert_eq!(opened(&laptop, &Hash::of(b"other"), &keys).len(), 1);
+	assert_eq!(opened(&laptop, &scan.content, &keys).len(), 0);
 
 	// Unlocked, the secret blob key opens, in its place.
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
 	assert_eq!(
-		opened(&laptop, &scan.content),
+		opened(&laptop, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
-	assert_eq!(laptop.log.blob_keys(&Hash::of(b"other")).count(), 0);
+	assert_eq!(opened(&laptop, &Hash::of(b"other"), &keys).len(), 0);
 
 	// So it does where the secrets are unlocked as the forged key arrives.
 	let mut desk = Device::new(&mut rng, id);
 	receive_blob_keys(&mut desk, &phone, &secrets);
 	receive_blob_keys(&mut desk, &infected, &secrets);
 	assert_eq!(
-		opened(&desk, &scan.content),
+		opened(&desk, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 }
@@ -740,7 +799,7 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 		BTreeSet::from([plain.sealed])
 	);
 	assert_eq!(
-		opened(&phone, &scan.content),
+		opened(&phone, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 	let secret = phone
@@ -755,7 +814,7 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 		)
 		.expect("purges");
 	assert_eq!(secret.change.purges().blobs, BTreeSet::from([scan.sealed]));
-	assert_eq!(phone.log.blob_keys(&scan.content).count(), 0);
+	assert_eq!(opened(&phone, &scan.content, &keys).len(), 0);
 }
 
 #[test]
@@ -779,31 +838,50 @@ fn claimed_blobs_are_those_that_any_key_calls_the_content() {
 	// Whichever key came first, and so is the one opened, the document is claimed to be both.
 	receive_blob_keys(&mut phone, &newcomer, &keys);
 	receive_blob_keys(&mut laptop, &newcomer, &keys);
-	let own = phone.log.wrapped_blob_keys_of(&document.sealed).to_vec();
+	let own = phone
+		.log
+		.wrapped_blob_keys_of(&document.sealed)
+		.infallible();
 	for wrapped in own {
 		laptop
 			.log
 			.receive_blob_key(document.sealed, wrapped, &keys)
 			.expect("takes the key");
 	}
-	let of_photo = |device: &Device| device.log.claimed_blobs(&[photo.content], false, &keys);
+	let of_photo = |device: &Device| {
+		device
+			.log
+			.claimed_blobs(&[photo.content], false, &keys)
+			.infallible()
+	};
 	assert_eq!(
 		of_photo(&phone),
 		BTreeMap::from([(photo.sealed, false), (document.sealed, true)])
 	);
 	assert_eq!(of_photo(&laptop), BTreeMap::from([(document.sealed, true)]));
 	assert_eq!(
-		laptop.log.claimed_blobs(&[document.content], false, &keys),
+		laptop
+			.log
+			.claimed_blobs(&[document.content], false, &keys)
+			.infallible(),
 		BTreeMap::from([(document.sealed, true)])
 	);
 	assert_eq!(
-		phone.log.claimed_blobs(&[other.content], false, &keys),
+		phone
+			.log
+			.claimed_blobs(&[other.content], false, &keys)
+			.infallible(),
 		BTreeMap::from([(other.sealed, false)])
 	);
 
 	// Only keys of the kind asked for count, and a secret one that waits for the secrets may
 	// say anything.
-	nibkeep_testkit::assert_empty!(phone.log.claimed_blobs(&[photo.content], true, &keys));
+	nibkeep_testkit::assert_empty!(
+		phone
+			.log
+			.claimed_blobs(&[photo.content], true, &keys)
+			.infallible()
+	);
 	let secrets = with_secrets(&keys, &rng.key());
 	add_secret_blob(
 		&mut newcomer,
@@ -814,7 +892,10 @@ fn claimed_blobs_are_those_that_any_key_calls_the_content() {
 	);
 	receive_blob_keys(&mut phone, &newcomer, &keys);
 	assert_eq!(
-		phone.log.claimed_blobs(&[other.content], false, &keys),
+		phone
+			.log
+			.claimed_blobs(&[other.content], false, &keys)
+			.infallible(),
 		BTreeMap::from([(other.sealed, true)])
 	);
 }
@@ -847,17 +928,24 @@ fn a_secret_blob_key_that_opens_drops_the_ordinary_keys_forged_for_its_blob() {
 		receive_blob_keys(&mut laptop, &infected, &keys);
 	}
 	receive_blob_keys(&mut laptop, &phone, &keys);
-	assert_eq!(laptop.log.wrapped_blob_keys_of(&scan.sealed).len(), 4);
+	assert_eq!(
+		laptop
+			.log
+			.wrapped_blob_keys_of(&scan.sealed)
+			.infallible()
+			.len(),
+		4
+	);
 	// It arrives again, as it does at every sync, while the secrets are unlocked: it opens,
 	// and the forged keys go.
 	laptop.log.unlock_secrets(&secrets).expect("unlocks");
 	receive_blob_keys(&mut laptop, &phone, &secrets);
 	assert_eq!(
-		laptop.log.wrapped_blob_keys_of(&scan.sealed),
-		phone.log.wrapped_blob_keys_of(&scan.sealed)
+		laptop.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
+		phone.log.wrapped_blob_keys_of(&scan.sealed).infallible()
 	);
 	assert_eq!(
-		opened(&laptop, &scan.content),
+		opened(&laptop, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
 }
@@ -898,18 +986,273 @@ fn a_secret_blob_key_of_a_space_key_received_later_takes_the_place_of_a_forged_o
 	let newest = with_secrets(&newest_keys, &secrets_key);
 	receive_blob_keys(&mut newcomer, &infected, &newest);
 	receive_blob_keys(&mut newcomer, &phone, &newest);
-	assert_eq!(newcomer.log.blob_keys(&Hash::of(b"other")).count(), 1);
+	assert_eq!(opened(&newcomer, &Hash::of(b"other"), &keys).len(), 1);
 	// Once the older space key arrives, the good key opens, in the forged one's place.
 	newcomer
 		.log
-		.open_blob_keys(&with_secrets(&keys, &secrets_key));
+		.open_blob_keys(&with_secrets(&keys, &secrets_key))
+		.expect("opens");
 	assert_eq!(
-		opened(&newcomer, &scan.content),
+		opened(&newcomer, &scan.content, &keys),
 		vec![(scan.sealed, *scan.key.expose_bytes())]
 	);
-	assert_eq!(newcomer.log.blob_keys(&Hash::of(b"other")).count(), 0);
+	assert_eq!(opened(&newcomer, &Hash::of(b"other"), &keys).len(), 0);
 	assert_eq!(
-		newcomer.log.wrapped_blob_keys_of(&scan.sealed),
-		phone.log.wrapped_blob_keys_of(&scan.sealed)
+		newcomer.log.wrapped_blob_keys_of(&scan.sealed).infallible(),
+		phone.log.wrapped_blob_keys_of(&scan.sealed).infallible()
 	);
+}
+
+#[test]
+fn a_key_of_new_text_names_its_version_and_is_never_taken_for_a_contents() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		newest_keys,
+		mut phone,
+		mut laptop,
+		mut newcomer,
+	} = space("texts");
+	let first_key_only = SpaceKeys::new(0, keys.get(0).expect("the first key").clone());
+	let (text, version) = (Hash::of(b"a new page"), Hash::of(b"a file with a new page"));
+	let (sealed, key) = (Hash::of(b"the sealed text"), rng.key());
+	phone
+		.log
+		.add_text_key(
+			(text, version),
+			sealed,
+			key.clone(),
+			&first_key_only,
+			&mut rng,
+		)
+		.expect("adds the key");
+	// The envelope holds the text's hash, the key, and the version's hash.
+	let wrapped = phone.log.wrapped_blob_keys_of(&sealed).infallible()[0].clone();
+	let Cbor::Array(items) = wrapped.to_cbor() else {
+		panic!("an array");
+	};
+	let envelope = nibkeep_crypto::Envelope::from_cbor(&items[1]).expect("an envelope");
+	let space_key = first_key_only.get(0).expect("the first key");
+	let held = envelope
+		.open(
+			&space_key.derive("nibkeep 2026-10 blob keys"),
+			&cbor::encode(&Cbor::Array(vec![id.to_cbor(), sealed.to_cbor()])),
+		)
+		.expect("opens");
+	let expected = Cbor::Array(vec![
+		text.to_cbor(),
+		Cbor::Bytes(key.expose_bytes().to_vec()),
+		version.to_cbor(),
+	]);
+	assert_eq!(*held, cbor::encode(&expected));
+
+	receive_blob_keys(&mut laptop, &phone, &keys);
+	// One that lacks the space key keeps the key, and opens it later.
+	receive_blob_keys(&mut newcomer, &phone, &newest_keys);
+	assert_eq!(newcomer.log.texts(&newest_keys).infallible().len(), 0);
+	newcomer.log.open_blob_keys(&keys).expect("opens");
+	for device in [&phone, &laptop, &newcomer] {
+		let log = &device.log;
+		let known = log.opened_blob_key(&sealed, &keys).infallible();
+		assert_eq!(known.expect("opens").version(), Some(version));
+		for found in [log.texts(&keys), log.text_keys(&text, &keys)] {
+			let held: Vec<_> = (found.infallible().into_iter())
+				.map(|(sealed, text)| (sealed, text.version(), *text.key.expose_bytes()))
+				.collect();
+			assert_eq!(held, [(sealed, Some(version), *key.expose_bytes())]);
+		}
+		assert_eq!(
+			opened(device, &text, &keys).len(),
+			0,
+			"it is no content's key"
+		);
+	}
+
+	// The same bytes sealed as a content of their own are another blob, with a key apart.
+	let blob = add_blob(&mut laptop, &keys, &mut rng, b"a new page");
+	assert_eq!(blob.content, text);
+	assert_eq!(
+		opened(&laptop, &text, &keys),
+		[(blob.sealed, *blob.key.expose_bytes())]
+	);
+	assert_eq!(laptop.log.text_keys(&text, &keys).infallible().len(), 1);
+	let known = laptop.log.opened_blob_key(&blob.sealed, &keys);
+	assert_eq!(known.infallible().expect("opens").version(), None);
+	laptop
+		.log
+		.purge_blob(&laptop.key, &keys, &text, start(), &mut rng)
+		.expect("purges the content");
+	assert_eq!(opened(&laptop, &text, &keys), []);
+	assert_eq!(
+		laptop.log.text_keys(&text, &keys).infallible().len(),
+		1,
+		"the text stays"
+	);
+}
+
+/// The wrapped key that an infected device makes of a sealed blob, whose key it can open as
+/// any device of the space can: as `of` says, of a content, or of new text made for a version.
+fn made_by_infected(
+	(id, keys): (SpaceId, &SpaceKeys),
+	(content, version): (Hash, Option<Hash>),
+	(sealed, key): (Hash, &Key),
+	rng: &mut TestRng,
+) -> WrappedBlobKey {
+	let mut infected = Device::new(rng, id);
+	match version {
+		Some(version) => {
+			(infected.log).add_text_key((content, version), sealed, key.clone(), keys, rng)
+		}
+		None => (infected.log).add_blob_key(content, sealed, key.clone(), keys, rng),
+	}
+	.expect("wraps the key");
+	infected.log.wrapped_blob_keys_of(&sealed).infallible()[0].clone()
+}
+
+#[test]
+fn a_purge_leaves_a_document_that_a_key_calls_new_text_of_what_it_purges() {
+	// Whichever of the document's two keys came first, both give its true content and key, so
+	// that reading the blob shows nothing wrong.
+	for forged_first in [true, false] {
+		let Space {
+			mut rng,
+			id,
+			keys,
+			mut phone,
+			mut laptop,
+			..
+		} = space(&format!("a document called text {forged_first}"));
+		let note = add_blob(&mut phone, &keys, &mut rng, b"a note with a password");
+		let will = add_blob(&mut laptop, &keys, &mut rng, b"a will");
+		let states = |content: Hash, rng: &mut TestRng| {
+			let content = Value::content_of(content, 10);
+			let file = FieldName::from_static("std.content");
+			Statement::new(rng.statement_id(), rng.entity_id(), file, content)
+		};
+		let (noted, willed) = (
+			states(note.content, &mut rng),
+			states(will.content, &mut rng),
+		);
+		for statement in [&noted, &willed] {
+			let operations = vec![Operation::assert(statement.clone())];
+			phone
+				.log
+				.commit(&phone.key, &keys, operations, start(), &mut rng)
+				.expect("commits");
+		}
+		let forged = made_by_infected(
+			(id, &keys),
+			(will.content, Some(note.content)),
+			(will.sealed, &will.key),
+			&mut rng,
+		);
+		let own = laptop.log.wrapped_blob_keys_of(&will.sealed).infallible()[0].clone();
+		let mut both = [forged, own];
+		if !forged_first {
+			both.reverse();
+		}
+		for wrapped in both {
+			phone
+				.log
+				.receive_blob_key(will.sealed, wrapped, &keys)
+				.expect("takes the key");
+		}
+		let read = opened(&phone, &will.content, &keys);
+		assert_eq!(read, [(will.sealed, *will.key.expose_bytes())], "it reads");
+		let purge = phone
+			.log
+			.purge_with_blobs(
+				&phone.key,
+				&keys,
+				[noted.id],
+				(&[note.content], false),
+				start(),
+				&mut rng,
+			)
+			.expect("purges the note");
+		assert_eq!(purge.change.purges().blobs, [note.sealed].into());
+		assert_eq!(opened(&phone, &will.content, &keys), read);
+	}
+}
+
+#[test]
+fn a_purge_takes_new_text_that_a_key_calls_a_content() {
+	for forged_first in [true, false] {
+		let Space {
+			mut rng,
+			id,
+			keys,
+			mut phone,
+			mut laptop,
+			..
+		} = space(&format!("text called a content {forged_first}"));
+		let note = add_blob(&mut phone, &keys, &mut rng, b"a note with a password");
+		let (text, sealed, key) = (
+			Hash::of(b"a password"),
+			Hash::of(b"the sealed text"),
+			rng.key(),
+		);
+		laptop
+			.log
+			.add_text_key((text, note.content), sealed, key.clone(), &keys, &mut rng)
+			.expect("adds the key");
+		let forged = made_by_infected((id, &keys), (text, None), (sealed, &key), &mut rng);
+		let own = laptop.log.wrapped_blob_keys_of(&sealed).infallible()[0].clone();
+		let mut both = [forged, own];
+		if !forged_first {
+			both.reverse();
+		}
+		for wrapped in both {
+			phone
+				.log
+				.receive_blob_key(sealed, wrapped, &keys)
+				.expect("takes the key");
+		}
+		let purge = phone
+			.log
+			.purge_blob(&phone.key, &keys, &note.content, start(), &mut rng)
+			.expect("purges the note");
+		assert_eq!(purge.change.purges().blobs, [note.sealed, sealed].into());
+		assert_eq!(phone.log.wrapped_blob_keys_of(&sealed).infallible(), []);
+	}
+}
+
+#[test]
+fn a_check_opens_every_blob_key_and_drops_what_does_not_open() {
+	let Space {
+		mut phone,
+		mut newcomer,
+		keys,
+		newest_keys,
+		mut rng,
+		..
+	} = space("check of blob keys");
+	let older = SpaceKeys::new(0, keys.get(0).expect("the first key").clone());
+	let blobs = [&b"one"[..], b"two", b"three"]
+		.map(|content| add_blob(&mut phone, &older, &mut rng, content));
+	let wrapped =
+		|blob: &Blob| phone.log.wrapped_blob_keys_of(&blob.sealed).infallible()[0].clone();
+	// Keys of the older space key, which the newcomer lacks, wait: of the last two blobs, each
+	// has the key of the first, and one has its own too.
+	let kept = [
+		(&blobs[1], &blobs[0]),
+		(&blobs[1], &blobs[1]),
+		(&blobs[2], &blobs[0]),
+	];
+	for (blob, of) in kept {
+		newcomer
+			.log
+			.receive_blob_key(blob.sealed, wrapped(of), &newest_keys)
+			.expect("keeps it for later");
+	}
+	let check = |device: &Device, keys: &SpaceKeys| device.log.check_blob_keys(keys).infallible();
+	assert_eq!(check(&newcomer, &newest_keys), []);
+	let mut wrong = [blobs[1].sealed, blobs[2].sealed];
+	wrong.sort();
+	assert_eq!(check(&newcomer, &keys), wrong);
+	(newcomer.log.mend_blob_keys(&wrong, &keys)).expect("mends");
+	assert_eq!(check(&newcomer, &keys), []);
+	assert_eq!(newcomer.log.keyed_blobs().infallible(), [blobs[1].sealed]);
+	assert_eq!(opened(&newcomer, &blobs[1].content, &keys).len(), 1);
 }

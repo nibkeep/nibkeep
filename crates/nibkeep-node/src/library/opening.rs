@@ -5,6 +5,7 @@
 //! [log: blob keys]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#6-blob-keys
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -93,8 +94,8 @@ impl Library {
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		// Another key of the blob may have been opened since the caller looked.
-		let claim = match open.stored.log().opened_blob_key(sealed) {
-			Some((claimed, key)) if claimed == content => (*sealed, claim_of(content, key)),
+		let claim = match open.stored.log().opened_blob_key(sealed, &open.keys)? {
+			Some(known) if known.content == *content => (*sealed, claim_of(content, &known.key)),
 			_ => return Ok((Holds::Untold, 0)),
 		};
 		let known = readings()
@@ -140,7 +141,8 @@ impl Library {
 	/// Whether a sealed copy of `content` that the replica holds in a space, with a key of the
 	/// kind given, secret or ordinary, holds it, as reading each of them shows. Wrong keys are
 	/// dropped, and damaged copies moved aside, as [`Library::blob_holds`] says, so that the
-	/// copies left all hold it, but for those that could not be read.
+	/// copies left all hold it, but for those that could not be read. An ordinary content of
+	/// which no copy does counts too if it reads whole by a recipe or from a pack.
 	///
 	/// # Errors
 	///
@@ -154,7 +156,7 @@ impl Library {
 		let copies: Vec<Hash> = self
 			.space(space)?
 			.stored
-			.held_copies(content, secret)
+			.held_copies(content, secret)?
 			.into_iter()
 			.map(|(sealed, _)| sealed)
 			.collect();
@@ -164,6 +166,10 @@ impl Library {
 			held |= holds == Holds::Yes;
 		}
 		self.forget_read(&copies);
+		if !held && !secret {
+			let reads = |mut reader| io::copy(&mut reader, &mut io::sink()).is_ok();
+			held = self.space(space)?.open_ordinary(content).is_ok_and(reads);
+		}
 		Ok(held)
 	}
 
@@ -189,11 +195,11 @@ impl Library {
 		let claimed = open
 			.stored
 			.log()
-			.claimed_blobs(contents, secret, &open.keys);
+			.claimed_blobs(contents, secret, &open.keys)?;
 		let mut opened = BTreeSet::new();
 		for sealed in claimed.into_keys() {
 			// Each wrong key dropped opens the next one of the blob.
-			while let Some(content) = self.space(space)?.stored.log().content_of_sealed(&sealed) {
+			while let Some(content) = self.space(space)?.stored.content_of_sealed(&sealed)? {
 				match self.blob_holds(space, (&sealed, &content), now, &|| false)? {
 					(Holds::No, _) => {}
 					(Holds::Yes, _) => {
@@ -226,7 +232,7 @@ impl Library {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let untold: BTreeSet<Hash> = log
-			.claimed_blobs(contents, secret, &open.keys)
+			.claimed_blobs(contents, secret, &open.keys)?
 			.into_iter()
 			.filter(|(sealed, disagree)| *disagree && !told(sealed))
 			.map(|(sealed, _)| sealed)

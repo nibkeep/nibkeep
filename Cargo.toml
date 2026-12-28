@@ -24,6 +24,7 @@ publish = true
 nibkeep-base = { path = "crates/nibkeep-base", version = "0.4.0" }
 nibkeep-crypto = { path = "crates/nibkeep-crypto", version = "0.4.0" }
 nibkeep-drives = { path = "crates/nibkeep-drives", version = "0.4.0" }
+nibkeep-files = { path = "crates/nibkeep-files", version = "0.4.0" }
 nibkeep-git = { path = "crates/nibkeep-git", version = "0.4.0" }
 nibkeep-governance = { path = "crates/nibkeep-governance", version = "0.4.0" }
 nibkeep-import = { path = "crates/nibkeep-import", version = "0.4.0" }
@@ -42,6 +43,7 @@ nibkeep-sync = { path = "crates/nibkeep-sync", version = "0.4.0" }
 nibkeep-testkit = { path = "crates/nibkeep-testkit" }
 nibkeep-thumbnails = { path = "crates/nibkeep-thumbnails", version = "0.4.0" }
 nibkeep-time = { path = "crates/nibkeep-time", version = "0.4.0" }
+nibkeep-versions = { path = "crates/nibkeep-versions", version = "0.4.0" }
 
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 # Whether a terminal takes colors, by NO_COLOR and TERM, and Windows' console made to take
@@ -85,9 +87,9 @@ infer = { version = "0.22", default-features = false }
 # Thumbnails on computers (technical design: thumbnails): decoders in memory-safe Rust for
 # the formats every system reads alike, and a JPEG encoder; no C, and nothing else.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-# What the commits of a tree leave out: `.nibignore` files in Git's syntax for `.gitignore`,
+# What a place leaves out: `.nibignore` files in Git's syntax for `.gitignore`,
 # with negation and nested files, read under a file name of NibKeep's own, and nothing else
-# (technical design: trees).
+# (technical design: places).
 ignore = "0.4.25"
 keyring-core = "1.0"
 libc = "0.2"
@@ -104,6 +106,9 @@ netdev = { version = "0.48.1", default-features = false, features = ["gateway"] 
 negentropy = { version = "0.5.2", default-features = false }
 libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 nom-exif = "3.8"
+# The lock on a log file's connection, which the state file beside it reads through too, and
+# which a thread that holds it may take again (technical design: the state file).
+parking_lot = "0.12.5"
 rand_core = "0.10"
 rpassword = "7.5"
 rusqlite = { version = "0.41", features = ["bundled"] }
@@ -129,9 +134,12 @@ unicode-normalization = "0.1.25"
 # What the engine asks Windows and macOS of the drive that holds a library, and of the
 # computer (technical design: copies of a replica), through safe interfaces: the ID of a folder and the serial of
 # its volume, the registry, the mounted drives, and on macOS the volume that holds a folder.
-# rustix also has Linux's and Apple's renames that replace nothing (technical design: trees).
+# rustix also has Linux's and Apple's renames that replace nothing (technical design: places).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
+# Hearing of changes in the folders of live places on Linux and macOS (technical design: live
+# places); Windows' own call is in nibkeep-drives.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 winreg = "0.56"
@@ -144,6 +152,9 @@ xaes-256-gcm = { version = "0.1", default-features = false, features = ["zeroize
 secret-service = { version = "6.0", default-features = false, features = ["rt-default", "crypto-rust"] }
 zbus-secret-service-keyring-store = { version = "2.0", default-features = false, features = ["rt-default", "crypto-rust"] }
 zeroize = "1.8"
+# The compression of blobs and recipes (specification: cryptography, sealed blobs): the C
+# library, built from its source as SQLite is, without its older formats.
+zstd = { version = "0.14.5", default-features = false }
 # Google Takeout's zip archives, read in place: deflate alone, which Takeout writes.
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
 
@@ -163,7 +174,7 @@ x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # the pseudo-console it asks on, with a clipboard of the tests' own; and the drives under a
 # volume and their partition tables, and the rename that replaces nothing, which
 # nibkeep-drives has.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,989 @@
+//! Where the content of a file's version comes from: a blob of its own, or a recipe over the
+//! blobs of the versions before it (`docs/spec/files.md`, section 5). Which of the two a new
+//! version gets is decided here ([technical design: versions]).
+//!
+//! [technical design: versions]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#152-versions
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use nibkeep_base::{EntityId, Hash, StatementId, cbor};
+use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
+use nibkeep_log::{BlobKey, ChangeId, KeyOf, SpaceKeys};
+use nibkeep_model::storage::{Recorded, Statements as _};
+use nibkeep_model::{FieldName, Operation, Value};
+use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
+
+use super::StoredLog;
+use super::packs::reads_whole;
+use crate::StoreError;
+use crate::blobs::{HeldBlob, Written};
+use crate::small::SmallBlob;
+
+/// How much new text a recipe holds itself: more goes into a blob of its own, so that the log
+/// stays small.
+const MOST_NEW_TEXT: u64 = 4096;
+
+/// What a blob takes beside its content: its key, and its entry in the devices' accounts.
+const BLOB_TAKES: u64 = 190;
+
+/// What a recipe takes beside its encoding: its name in the change's header, its nonce and its
+/// tag.
+const RECIPE_TAKES: u64 = 60;
+
+/// The most contents that a new version is compared with.
+const MOST_BASES: usize = 16;
+
+/// A content longer than this is sealed whole as soon as half of it is found to be new, so that
+/// one with nothing in common with the version before is not read twice to its end.
+const LARGE: u64 = 16 << 20;
+
+/// The version that a new one of a file comes after.
+#[derive(Clone, Copy, Debug)]
+pub struct Before<'a> {
+	/// The file.
+	pub entity: EntityId,
+	/// The field that holds the file's content.
+	pub field: &'a FieldName,
+	/// The content of the version before.
+	pub content: Hash,
+}
+
+/// Reads a content from where the replica holds it: a blob of its own, a recipe, or a pack. It
+/// can start anywhere, and checks the content's hash when it reads all of it in order.
+#[derive(Debug)]
+pub enum ContentReader {
+	/// From a blob of its own.
+	Blob(Box<BlobReader<HeldBlob>>),
+	/// By a recipe, from the contents that it names.
+	Recipe(Box<RecipeReader<Source>>),
+	/// From a pack.
+	Pack(Box<RecipeReader<BlobReader<HeldBlob>>>),
+}
+
+/// Reads a content that a recipe names: from its blob, or from a pack.
+#[derive(Debug)]
+pub enum Source {
+	/// From its blob.
+	Blob(Box<BlobReader<HeldBlob>>),
+	/// From a pack.
+	Pack(Box<RecipeReader<BlobReader<HeldBlob>>>),
+}
+
+impl Read for Source {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		match self {
+			Self::Blob(reader) => reader.read(buffer),
+			Self::Pack(reader) => reader.read(buffer),
+		}
+	}
+}
+
+impl Seek for Source {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		match self {
+			Self::Blob(reader) => reader.seek(position),
+			Self::Pack(reader) => reader.seek(position),
+		}
+	}
+}
+
+impl ContentReader {
+	/// How long the content is.
+	#[must_use]
+	pub fn len(&self) -> u64 {
+		match self {
+			Self::Blob(reader) => reader.len(),
+			Self::Recipe(reader) => reader.len(),
+			Self::Pack(reader) => reader.len(),
+		}
+	}
+
+	/// Whether the content is empty.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+}
+
+impl Read for ContentReader {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		match self {
+			Self::Blob(reader) => reader.read(buffer),
+			Self::Recipe(reader) => reader.read(buffer),
+			Self::Pack(reader) => reader.read(buffer),
+		}
+	}
+}
+
+impl Seek for ContentReader {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		match self {
+			Self::Blob(reader) => reader.seek(position),
+			Self::Recipe(reader) => reader.seek(position),
+			Self::Pack(reader) => reader.seek(position),
+		}
+	}
+}
+
+/// A version of a file: the file, and the hash of the version's content.
+pub(super) type Version = (EntityId, Hash);
+
+/// What a change is committed with, beside its operations, if it states a version of a file.
+pub(super) struct With<'a> {
+	/// The encoding of the version's recipe.
+	pub(super) recipe: Option<Vec<u8>>,
+	/// The new text that was sealed for it, or the pack that the change states, whose key is
+	/// saved with the change.
+	pub(super) text: Option<&'a Text>,
+	/// What the replica must still know as it commits the change: the versions, with their
+	/// contents, that the pack holds.
+	pub(super) needs: Vec<(StatementId, Hash)>,
+}
+
+/// How the content of a new version is put together, until the change that states it is
+/// committed.
+#[derive(Debug)]
+pub(super) struct Prepared {
+	recipe: Recipe,
+	/// The version's new text, if that is a blob of its own.
+	text: Option<Text>,
+}
+
+/// New text of a version, sealed as a blob of its own, or a pack: its key is saved with the
+/// change of the version, or the one that states the pack.
+#[derive(Clone, Debug)]
+pub(super) struct Text {
+	/// The hash of the text.
+	content: Hash,
+	/// The hash of the version it is new text of; none if it is a pack.
+	version: Option<Hash>,
+	sealed: Hash,
+	key: Key,
+	/// The file that it was written to, if it is large. A small one is a row already, noted as
+	/// one whose key is not saved.
+	staged: Option<PathBuf>,
+	/// When it was sealed.
+	sealed_at: u64,
+}
+
+/// A content that a new version is compared with.
+struct Compare {
+	content: Hash,
+	reader: BlobReader<HeldBlob>,
+	/// How many bytes its sealed blob has.
+	sealed: u64,
+	/// Whether it is new text of an earlier version, sealed apart.
+	is_text: bool,
+}
+
+/// Counts the bytes that it reads.
+struct Counted<R> {
+	inner: R,
+	length: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		let read = self.inner.read(buffer)?;
+		self.length += read as u64;
+		Ok(read)
+	}
+}
+
+/// How long a value says the content is that it states, if it says so.
+pub(super) fn stated_length(value: &Value) -> Option<u64> {
+	match value {
+		Value::Blob { length, .. } => *length,
+		_ => None,
+	}
+}
+
+/// `amount` of what goes by `of`, where that is `part`.
+fn scaled(amount: u64, part: u64, of: u64) -> u64 {
+	let scaled = u128::from(amount) * u128::from(part) / u128::from(of.max(1));
+	u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+impl StoredLog {
+	/// Whether the replica can read the content with the hash `content` now, as every replica
+	/// of the space can that holds as much: from a sealed copy with an ordinary key, by a recipe
+	/// whose contents it holds in blobs or packs, or from a pack.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn holds_content(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
+		if self.holds_apart(content, keys)? || self.open_from_packs(content)?.is_some() {
+			return Ok(true);
+		}
+		'recipes: for (_, recipe) in self.stated_recipes(content, None, keys)? {
+			for named in recipe.contents() {
+				if self.sources(named)?.is_empty() && self.open_from_packs(named)?.is_none() {
+					continue 'recipes;
+				}
+			}
+			return Ok(true);
+		}
+		Ok(false)
+	}
+
+	/// Whether the replica can read a content without a pack: only the contents of old versions
+	/// are to be read from packs alone.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn holds_apart(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
+		if self.holds_ordinary_blob(content)? {
+			return Ok(true);
+		}
+		for (_, recipe) in self.stated_recipes(content, None, keys)? {
+			if self.can_follow(&recipe)? {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// The contents with sealed blobs that a content is read from: itself, if the replica has
+	/// an ordinary key for it; or else those that its recipes name, as a content that several
+	/// files hold may have several; or else a pack. None if it knows none of these.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn sources_of(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		if !self.ordinary_keys(content)?.is_empty() {
+			return Ok(BTreeSet::from([*content]));
+		}
+		self.other_sources_of(content, keys)
+	}
+
+	/// The sealed copies, held or not, that every replica of the space reads a content from: for
+	/// each content that [`StoredLog::sources_of`] gives, the sealed hashes of the blobs that
+	/// hold it, as far as this replica has their ordinary keys. A replica that holds one of each
+	/// can read the content.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn sealed_sources_of(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<Vec<Vec<Hash>>, StoreError> {
+		let with_texts = |content: &Hash, mut copies: Vec<(Hash, BlobKey)>| {
+			copies.extend(self.text_keys(content)?);
+			Ok(copies.into_iter().map(|(sealed, _)| sealed).collect())
+		};
+		let own = self.ordinary_keys(content)?;
+		if !own.is_empty() {
+			return Ok(vec![with_texts(content, own)?]);
+		}
+		(self.other_sources_of(content, keys)?.iter())
+			.map(|source| with_texts(source, self.ordinary_keys(source)?))
+			.collect()
+	}
+
+	/// The contents that a content without an ordinary key is read from.
+	fn other_sources_of(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let recipes = self.stated_recipes(content, None, keys)?;
+		if recipes.is_empty() {
+			return Ok(self.packs_with(content)?.into_iter().take(1).collect());
+		}
+		Ok(recipes
+			.iter()
+			.flat_map(|(_, recipe)| recipe.contents().iter().copied())
+			.collect())
+	}
+
+	/// Checks what a change needs that is being committed: that the replica still knows the
+	/// versions `needs` of a pack, and still holds each content that the change states of those
+	/// that it held already when they were to be imported.
+	pub(super) fn check_needs(
+		&mut self,
+		operations: &[Operation],
+		needs: &[(StatementId, Hash)],
+		keys: &SpaceKeys,
+	) -> Result<(), StoreError> {
+		for (version, content) in needs {
+			let stated = self.postings().get(*version)?;
+			if stated.and_then(|stated| stated.statement.value.as_content()) != Some(*content) {
+				return Err(StoreError::MissingBlob);
+			}
+		}
+		if self.relied.is_empty() {
+			return Ok(());
+		}
+		for operation in operations {
+			if let Operation::Assert { statement, .. } = operation
+				&& let Some(content) = statement.value.as_content()
+				&& self.relied.remove(&content)
+				&& !self.holds_apart(&content, keys)?
+			{
+				return Err(StoreError::MissingBlob);
+			}
+		}
+		Ok(())
+	}
+
+	/// The contents that the recipes of a file's versions name, `field` being the one that
+	/// holds its content: those that must keep a sealed blob while the versions are kept.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn named_by_versions(
+		&self,
+		(entity, field): (EntityId, &FieldName),
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<Hash>, StoreError> {
+		let mut named = BTreeSet::new();
+		let storage = self.postings();
+		for id in storage.of_field(entity, field)? {
+			let Some(change) = storage.get(id)?.and_then(|stated| stated.change) else {
+				continue;
+			};
+			if let Some(recipe) = self.recipe_with(change, keys)? {
+				named.extend(recipe.contents().iter().copied());
+			}
+		}
+		Ok(named)
+	}
+
+	/// Whether a replica of the space can read a content that this one may lack: an ordinary
+	/// blob key names it, or a recipe or a pack gives it. So a file with that content can be
+	/// recorded without its bytes.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the files cannot be read.
+	pub fn is_known(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
+		Ok(!self.ordinary_keys(content)?.is_empty()
+			|| !self.stated_recipes(content, None, keys)?.is_empty()
+			|| self.open_from_packs(content)?.is_some())
+	}
+
+	/// Opens the content with the hash `content` for reading, as every replica of the space can
+	/// that holds as much: from a sealed copy with an ordinary key, by a recipe, or from a pack.
+	/// The reader can start anywhere, and checks the content hash when it reads all of the
+	/// content in order.
+	///
+	/// # Errors
+	///
+	/// Returns [`StoreError::MissingBlob`] if the replica holds none of these, and an error if
+	/// what it holds is damaged.
+	pub fn open_content(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<ContentReader, StoreError> {
+		let own = self.held_as(content, false)?;
+		let holds = !own.is_empty();
+		if let Some((reader, _)) = self.open_copy(content, own)? {
+			return Ok(ContentReader::Blob(Box::new(reader)));
+		}
+		for (_, recipe) in self.stated_recipes(content, None, keys)? {
+			let length = recipe.length();
+			if let Some(reader) = self.put_together(recipe, (*content, length), None)? {
+				return Ok(ContentReader::Recipe(Box::new(reader)));
+			}
+		}
+		if let Some(reader) = self.open_from_packs(content)? {
+			return Ok(ContentReader::Pack(Box::new(reader)));
+		}
+		Err(if holds {
+			StoreError::DamagedBlob
+		} else {
+			StoreError::MissingBlob
+		})
+	}
+
+	/// The recipe that a change has, if the replica can open it and it has the form of one: one
+	/// without it holds nothing.
+	pub(super) fn recipe_with(
+		&self,
+		change: Hash,
+		keys: &SpaceKeys,
+	) -> Result<Option<Recipe>, StoreError> {
+		let encoded = self.log.recipe(ChangeId::from_hash(change), keys)?;
+		Ok(encoded.and_then(|encoded| cbor::from_slice(&encoded).ok()))
+	}
+
+	/// The recipes that the changes that state a content have, or those of them about the
+	/// entity `of`, each with its change: only those that give the length that the change
+	/// states, and name contents of the same file's versions alone.
+	pub(super) fn stated_recipes(
+		&self,
+		content: &Hash,
+		of: Option<EntityId>,
+		keys: &SpaceKeys,
+	) -> Result<Vec<(Hash, Recipe)>, StoreError> {
+		let mut recipes = Vec::new();
+		let mut changes = BTreeSet::new();
+		for stated in self.postings().holding(content)? {
+			let Some(change) = stated.change else {
+				continue;
+			};
+			if of.is_some_and(|of| stated.statement.entity != of) || !changes.insert(change) {
+				continue;
+			}
+			let Some(recipe) = self.recipe_with(change, keys)? else {
+				continue;
+			};
+			let length = stated_length(&stated.statement.value);
+			let file = (stated.statement.entity, &stated.statement.field);
+			if length.is_none_or(|length| length == recipe.length())
+				&& self.names_only_versions(&recipe, file)?
+			{
+				recipes.push((change, recipe));
+			}
+		}
+		Ok(recipes)
+	}
+
+	/// Whether a recipe names only contents of a file's versions, and new text that was sealed
+	/// for one of them, as far as the replica knows what the contents are of: a blob is kept
+	/// for the versions of its own file alone.
+	fn names_only_versions(
+		&self,
+		recipe: &Recipe,
+		(entity, field): (EntityId, &FieldName),
+	) -> Result<bool, StoreError> {
+		for named in recipe.contents() {
+			let mut stated = self.postings().holding(named)?;
+			for (_, text) in self.text_keys(named)? {
+				if let Some(version) = text.version() {
+					stated.extend(self.postings().holding(&version)?);
+				}
+			}
+			let is_of_file = |stated: &Recorded<'_>| {
+				stated.statement.entity == entity && stated.statement.field == *field
+			};
+			if !stated.is_empty() && !stated.iter().any(is_of_file) {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
+	/// Whether the replica holds every content that a recipe names.
+	fn can_follow(&self, recipe: &Recipe) -> Result<bool, StoreError> {
+		for content in recipe.contents() {
+			if self.sources(content)?.is_empty() {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
+	/// The sealed copies that a recipe that names a content may read it from, with their keys:
+	/// those with an ordinary key, and new text sealed apart.
+	pub(super) fn sources(&self, content: &Hash) -> Result<Vec<(Hash, BlobKey)>, StoreError> {
+		let mut sources = self.ordinary_keys(content)?;
+		sources.extend(self.text_keys(content)?);
+		sources.retain(|(sealed, _)| self.blobs.has(sealed));
+		Ok(sources)
+	}
+
+	/// Opens one of these sealed copies of a content, with the size of the copy: the one found
+	/// intact last of those that open. `None` if none does.
+	pub(super) fn open_copy(
+		&self,
+		content: &Hash,
+		mut copies: Vec<(Hash, BlobKey)>,
+	) -> Result<Option<(BlobReader<HeldBlob>, u64)>, StoreError> {
+		if copies.len() > 1 {
+			let mut checked = BTreeMap::new();
+			for (sealed, _) in &copies {
+				checked.insert(*sealed, self.file().verified(sealed)?);
+			}
+			copies.sort_by_key(|(sealed, _)| std::cmp::Reverse(checked.get(sealed).copied()));
+		}
+		Ok(copies.iter().find_map(|(sealed, BlobKey { key, .. })| {
+			let blob = self.blobs.open(sealed).ok()?;
+			let size = blob.size().ok()?;
+			Some((BlobReader::new(key, *content, blob).ok()?, size))
+		}))
+	}
+
+	/// A reader of a content by its recipe, from the sealed copies and the packs that the
+	/// replica holds and from `text`, new text that is not in place yet. `None` if it lacks one,
+	/// or the recipe takes from it what it does not hold.
+	fn put_together(
+		&self,
+		recipe: Recipe,
+		(content, length): (Hash, u64),
+		text: Option<(&Text, HeldBlob)>,
+	) -> Result<Option<RecipeReader<Source>>, StoreError> {
+		let mut sources = Vec::with_capacity(recipe.contents().len());
+		let mut text = text;
+		for named in recipe.contents() {
+			let source = match text.take_if(|(text, _)| text.content == *named) {
+				Some((text, blob)) => BlobReader::new(&text.key, text.content, blob).ok(),
+				None => (self.open_copy(named, self.sources(named)?)?).map(|(reader, _)| reader),
+			};
+			sources.push(if let Some(blob) = source {
+				Source::Blob(Box::new(blob))
+			} else if let Some(packed) = self.open_from_packs(named)? {
+				Source::Pack(Box::new(packed))
+			} else {
+				return Ok(None);
+			});
+		}
+		Ok(RecipeReader::new(recipe, sources, content, length).ok())
+	}
+
+	/// Keeps the content of a new version of a file, which comes after `before`, and returns
+	/// its content hash and its length. What it has in common with that version is stored once: it is kept as
+	/// a recipe, which the change that states the version saves with it, unless a blob of its
+	/// own would take less ([technical design: versions]). It is then sealed whole, as
+	/// [`StoredLog::import_blob_sharing`] seals a content.
+	///
+	/// Until that change is committed here, the replica cannot read a content kept as a recipe,
+	/// and a program that ends before then leaves nothing of it.
+	///
+	/// [technical design: versions]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#152-versions
+	///
+	/// # Errors
+	///
+	/// As [`StoredLog::import_blob`].
+	pub fn import_version(
+		&mut self,
+		keys: &SpaceKeys,
+		(content, before): (&mut (impl Read + Seek), Before<'_>),
+		elsewhere: &dyn Fn(&Hash) -> Vec<(Hash, Key)>,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(Hash, u64), StoreError> {
+		self.check_usable()?;
+		self.check_not_in_batch()?;
+		if let Some(kept) = self.prepare(keys, content, before, wall_millis, rng)? {
+			return Ok(kept);
+		}
+		content.rewind()?;
+		let mut counted = Counted {
+			inner: content,
+			length: 0,
+		};
+		let whole = (&mut counted, false);
+		let kept = self.import_from(keys, whole, elsewhere, (wall_millis, rng))?;
+		Ok((kept, counted.length))
+	}
+
+	/// Finds how a new version is put together from the one before it, and prepares its recipe.
+	/// `None` if it is to be sealed whole: a blob takes less, or what the recipe would need
+	/// cannot be read.
+	fn prepare(
+		&mut self,
+		keys: &SpaceKeys,
+		content: &mut (impl Read + Seek),
+		before: Before<'_>,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Option<(Hash, u64)>, StoreError> {
+		let Some(bases) = self.bases(&before, keys)? else {
+			return Ok(None);
+		};
+		let length = content.seek(SeekFrom::End(0))?;
+		content.rewind()?;
+		// Sealed whole, it would shrink as those before it did.
+		let plain: u64 = bases.iter().map(|base| base.reader.len()).sum();
+		let sealed: u64 = bases.iter().map(|base| base.sealed).sum();
+		let (sealed, plain) = (sealed.clamp(1, plain.max(1)), plain.max(1));
+		let most = scaled(length, sealed, plain).saturating_add(BLOB_TAKES);
+		let spent = self.spent(&before, &bases, most)?;
+		if spent.saturating_add(RECIPE_TAKES) >= most {
+			return Ok(None);
+		}
+		// What is new takes as much either way, so what is not is to make up for the rest.
+		let made_up = (spent + RECIPE_TAKES).saturating_sub(BLOB_TAKES);
+		let mut most_new = length.saturating_sub(scaled(made_up, plain, sealed));
+		if length > LARGE {
+			most_new = most_new.min(length / 2);
+		}
+		let lengths: Vec<(Hash, u64)> = (bases.iter())
+			.map(|base| (base.content, base.reader.len()))
+			.collect();
+		let bases = (bases.into_iter())
+			.map(|base| Base {
+				content: base.content,
+				reader: base.reader,
+			})
+			.collect();
+		// Whatever cannot be read now is read again as the content is sealed whole.
+		let Ok(Some(found)) = compare(&mut *content, bases, most_new) else {
+			return Ok(None);
+		};
+		if self.holds_opened(keys, &found.content, false)? {
+			self.relied.insert(found.content);
+			return Ok(Some((found.content, found.length)));
+		}
+		for (change, recipe) in self.stated_recipes(&found.content, Some(before.entity), keys)? {
+			// One that a pack stands for is gone elsewhere, or goes: a new one is made. So is one
+			// that names what only a key's word calls a content of the file.
+			let of = (found.content, found.length);
+			if self.can_follow(&recipe)?
+				&& !self.is_packed(before.entity, change)?
+				&& (self.put_together(recipe, of, None)?)
+					.is_some_and(|reader| reads_whole(reader, &|| false) == Some(true))
+			{
+				self.relied.insert(found.content);
+				return Ok(Some((found.content, found.length)));
+			}
+		}
+		let Some((prepared, blob)) = self.recipe_of(&found, content, wall_millis, rng)? else {
+			return Ok(None);
+		};
+		let named: u64 = (lengths.iter())
+			.filter(|(content, _)| prepared.recipe.contents().contains(content))
+			.map(|(_, length)| length)
+			.sum();
+		let taken: u64 = prepared.recipe.taken().iter().sum();
+		let encoded = cbor::to_vec(&prepared.recipe);
+		let recipe_takes = compress(&encoded).map_or(encoded.len(), |shorter| shorter.len()) as u64;
+		// Beside new text sealed apart, which is as long in a blob of the whole.
+		let (rest, blobs_take) = match &blob {
+			Some(_) => (found.length - found.new_text_len(), BLOB_TAKES),
+			None => (found.length, 0),
+		};
+		let whole = scaled(rest, sealed, plain).saturating_add(BLOB_TAKES);
+		let by_recipe = (spent.saturating_add(recipe_takes)).saturating_add(RECIPE_TAKES);
+		if by_recipe.saturating_add(blobs_take) >= whole || taken.saturating_mul(2) < named {
+			return Ok(None);
+		}
+		let text = match (prepared.text, blob) {
+			(Some(text), Some(blob)) => Some(self.keep_text(text, blob, keys)?),
+			_ => None,
+		};
+		let recipe = prepared.recipe;
+		self.forget_prepared((before.entity, found.content));
+		(self.prepared).insert((before.entity, found.content), Prepared { recipe, text });
+		Ok(Some((found.content, found.length)))
+	}
+
+	/// The contents that a new version is compared with, those that the version before it is
+	/// read from, opened. `None` if the replica cannot read them, or they are many.
+	fn bases(
+		&self,
+		before: &Before<'_>,
+		keys: &SpaceKeys,
+	) -> Result<Option<Vec<Compare>>, StoreError> {
+		// Only a version of this very file, whose purge looks at this file's other versions.
+		let stated = self.postings().holding(&before.content)?;
+		let is_of = |stated: &Recorded<'_>| {
+			stated.statement.entity == before.entity && stated.statement.field == *before.field
+		};
+		if !stated.iter().any(is_of) {
+			return Ok(None);
+		}
+		let contents = if self.holds_ordinary_blob(&before.content)? {
+			vec![before.content]
+		} else {
+			let recipes = self.stated_recipes(&before.content, Some(before.entity), keys)?;
+			let mut named = None;
+			for (_, recipe) in recipes {
+				if recipe.contents().len() <= MOST_BASES && self.can_follow(&recipe)? {
+					named = Some(recipe.contents().to_vec());
+					break;
+				}
+			}
+			let Some(named) = named else {
+				return Ok(None);
+			};
+			named
+		};
+		let mut bases = Vec::with_capacity(contents.len());
+		for content in contents {
+			let Some((reader, sealed)) = self.open_copy(&content, self.sources(&content)?)? else {
+				return Ok(None);
+			};
+			bases.push(Compare {
+				content,
+				reader,
+				sealed,
+				is_text: !self.holds_ordinary_blob(&content)?,
+			});
+		}
+		Ok(Some(bases))
+	}
+
+	/// How many bytes the recipes take that were made since a version of the file was sealed
+	/// whole last, with the new text that is still used, as far as it matters: no more than
+	/// `most` is counted.
+	fn spent(&self, before: &Before<'_>, bases: &[Compare], most: u64) -> Result<u64, StoreError> {
+		let mut spent: u64 = (bases.iter())
+			.filter(|base| base.is_text)
+			.map(|base| base.sealed + BLOB_TAKES)
+			.sum();
+		(self.postings()).changes_back((before.entity, before.field), &mut |change| {
+			let Some(recipe) = self.file().recipe_len(change)? else {
+				return Ok(false);
+			};
+			spent = spent.saturating_add(recipe);
+			Ok(spent < most)
+		})?;
+		Ok(spent)
+	}
+
+	/// The recipe of what was found of a new version, once the content was read back by it, with
+	/// the new text sealed as a blob if that is much. `None` if it does not give the content, as
+	/// when a file changed meanwhile, or breaks a bound that recipes have.
+	fn recipe_of(
+		&self,
+		found: &Compared,
+		content: &mut (impl Read + Seek),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Option<(Prepared, Option<Written>)>, StoreError> {
+		let (recipe, text) = if found.new_text_len() <= MOST_NEW_TEXT {
+			(found.recipe(&mut *content).unwrap_or(None), None)
+		} else {
+			let key = Key::generate(rng);
+			let mut output = self.blobs.writing();
+			let new = found.new_text(&mut *content);
+			let Ok(sealed) =
+				seal_compressed_blob(&key, BlobBlocks::Contents, new, &mut output, rng)
+			else {
+				return Ok(None);
+			};
+			let text = Text {
+				content: sealed.content,
+				version: Some(found.content),
+				sealed: sealed.sealed,
+				key,
+				staged: None,
+				sealed_at: wall_millis,
+			};
+			(
+				found.recipe_with(sealed.content),
+				Some((text, output.end()?)),
+			)
+		};
+		let Some(recipe) = recipe else {
+			return Ok(None);
+		};
+		let written = match &text {
+			Some((text, written)) => Some((text, written.open()?)),
+			None => None,
+		};
+		let reader = self.put_together(recipe.clone(), (found.content, found.length), written)?;
+		let read_back = reader.is_some_and(
+			|mut reader| matches!(io::copy(&mut reader, &mut io::sink()), Ok(read) if read == found.length),
+		);
+		if !read_back {
+			return Ok(None);
+		}
+		let (text, blob) = text.unzip();
+		Ok(Some((Prepared { recipe, text }, blob)))
+	}
+
+	/// Keeps the sealed blob of new text, whose key is saved with its version's change: a small
+	/// one as a row that is noted as without a key, and a large one as a file among those being
+	/// written, so that nothing is left of either if the change is never committed.
+	pub(super) fn keep_text(
+		&mut self,
+		mut text: Text,
+		blob: Written,
+		keys: &SpaceKeys,
+	) -> Result<Text, StoreError> {
+		match blob {
+			Written::File(file) => text.staged = Some(self.blobs.stage(&file, &text.sealed)?),
+			Written::Small(bytes) => {
+				self.blobs.gather(SmallBlob {
+					sealed: text.sealed,
+					bytes,
+					unnamed: Some(text.sealed_at),
+				});
+				self.save_if_due(keys)?;
+			}
+		}
+		Ok(text)
+	}
+
+	/// The prepared recipe of the version that a change states, if it states one, taken out.
+	///
+	/// # Errors
+	///
+	/// Returns [`StoreError::MissingBlob`] if the replica no longer holds what the recipe takes
+	/// from, as when another program purged it, or if the change states a content prepared as
+	/// a version of another file: nobody could read the version.
+	pub(super) fn take_prepared(
+		&mut self,
+		operations: &[Operation],
+	) -> Result<Option<(Version, Prepared)>, StoreError> {
+		if self.prepared.is_empty() {
+			return Ok(None);
+		}
+		let found = operations.iter().find_map(|operation| match operation {
+			Operation::Assert { statement, .. } => {
+				let of = (statement.entity, statement.value.as_content()?);
+				let length = stated_length(&statement.value);
+				self.prepared.contains_key(&of).then_some((of, length))
+			}
+			_ => None,
+		});
+		let Some((of, length)) = found else {
+			for operation in operations {
+				let Operation::Assert { statement, .. } = operation else {
+					continue;
+				};
+				// Prepared for another file.
+				if let Some(content) = statement.value.as_content()
+					&& (self.prepared.keys()).any(|(_, prepared)| *prepared == content)
+					&& !self.holds_ordinary_blob(&content)?
+				{
+					return Err(StoreError::MissingBlob);
+				}
+			}
+			return Ok(None);
+		};
+		let Some(prepared) = self.prepared.get(&of) else {
+			return Ok(None);
+		};
+		let text = prepared.text.as_ref();
+		let has_text = text.is_none_or(|text| match &text.staged {
+			Some(staged) => staged.exists(),
+			None => self.blobs.has(&text.sealed),
+		});
+		let mut lacks = false;
+		for content in prepared.recipe.contents() {
+			lacks |= text.is_none_or(|text| text.content != *content)
+				&& self.sources(content)?.is_empty();
+		}
+		// Nobody takes a recipe for a version of another length.
+		let differs = length.is_some_and(|length| length != prepared.recipe.length());
+		let Some(prepared) = self.prepared.remove(&of) else {
+			return Ok(None);
+		};
+		if lacks || !has_text || differs {
+			prepared.forget();
+			return Err(StoreError::MissingBlob);
+		}
+		Ok(Some((of, prepared)))
+	}
+
+	/// Keeps a prepared recipe again, as the change that was to state its version was refused.
+	pub(super) fn keep_prepared(&mut self, of: Version, prepared: Prepared) {
+		self.forget_prepared(of);
+		self.prepared.insert(of, prepared);
+	}
+
+	/// Drops the prepared recipe of a version, if there is one.
+	fn forget_prepared(&mut self, of: Version) {
+		if let Some(prepared) = self.prepared.remove(&of) {
+			prepared.forget();
+		}
+	}
+
+	/// Drops every prepared recipe, whose changes never came.
+	pub(super) fn forget_all_prepared(&mut self) {
+		for prepared in std::mem::take(&mut self.prepared).into_values() {
+			prepared.forget();
+		}
+	}
+
+	/// Adds the key of new text to the log, for the change being made to save.
+	pub(super) fn add_text(
+		&mut self,
+		text: &Text,
+		keys: &SpaceKeys,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), StoreError> {
+		let own = BlobKey {
+			content: text.content,
+			key: text.key.clone(),
+			of: text.version.map_or(KeyOf::Content, KeyOf::Text),
+		};
+		self.add_blob_key(text.sealed, own, keys, rng)
+	}
+
+	/// Puts new text in place if its key was saved, with its version's change; if that fails,
+	/// opening the space does it. Deletes the file of one whose change was not.
+	pub(super) fn settle_text(&self, text: &Text) {
+		let Ok(saved) = self.saved_text(text) else {
+			// Opening the space puts the file in place, or deletes it.
+			return;
+		};
+		match &text.staged {
+			Some(staged) if saved => {
+				let _ = self.blobs.place(staged, &text.sealed);
+			}
+			Some(staged) => {
+				let _ = fs::remove_file(staged);
+			}
+			None if saved => self.blobs.note_named([text.sealed]),
+			None => {}
+		}
+	}
+
+	/// Whether the log has the key of new text, as it does once its version's change is saved.
+	pub(super) fn saved_text(&self, text: &Text) -> Result<bool, StoreError> {
+		self.log.has_blob_key(&text.sealed)
+	}
+}
+
+impl Prepared {
+	/// The encoding of the recipe.
+	pub(super) fn encoded(&self) -> Vec<u8> {
+		cbor::to_vec(&self.recipe)
+	}
+
+	/// The new text that was sealed for it.
+	pub(super) const fn text(&self) -> Option<&Text> {
+		self.text.as_ref()
+	}
+
+	/// The new text that was sealed for it.
+	pub(super) fn into_text(self) -> Option<Text> {
+		self.text
+	}
+
+	/// Deletes the file of its new text. A row goes a day later, as one whose key a crash lost.
+	fn forget(self) {
+		if let Some(staged) = self.text.and_then(|text| text.staged) {
+			let _ = fs::remove_file(staged);
+		}
+	}
+}
+
+impl Text {
+	/// A pack that was sealed with `key`: its content and its sealed blob.
+	pub(super) const fn of_pack((content, sealed): (Hash, Hash), key: Key, sealed_at: u64) -> Self {
+		Self {
+			content,
+			version: None,
+			sealed,
+			key,
+			staged: None,
+			sealed_at,
+		}
+	}
+
+	/// The hash of its content.
+	pub(super) const fn content(&self) -> Hash {
+		self.content
+	}
+
+	/// The hash of its sealed blob.
+	pub(super) const fn sealed(&self) -> Hash {
+		self.sealed
+	}
+
+	/// When it was sealed.
+	pub(super) const fn sealed_at(&self) -> u64 {
+		self.sealed_at
+	}
+}

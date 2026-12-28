@@ -55,13 +55,23 @@ fn short_ids_hidden(output: &str) -> String {
 
 /// The values of a field, from the JSON of `nib show` or `nib history`.
 fn values_of(shown: &serde_json::Value, field: &str) -> Vec<serde_json::Value> {
+	of_values(shown, field, "value")
+}
+
+/// How many bytes each content that an entity shows has.
+fn lengths_of(shown: &serde_json::Value) -> Vec<serde_json::Value> {
+	of_values(shown, "std.content", "length")
+}
+
+/// What an entity as JSON says of each value of a field under a key.
+fn of_values(shown: &serde_json::Value, field: &str, key: &str) -> Vec<serde_json::Value> {
 	shown["fields"]
 		.as_array()
 		.expect("fields")
 		.iter()
 		.filter(|shown| shown["name"] == field)
 		.flat_map(|shown| shown["values"].as_array().cloned().unwrap_or_default())
-		.map(|value| value["value"].clone())
+		.map(|value| value[key].clone())
 		.collect()
 }
 
@@ -81,28 +91,18 @@ fn names_in(folder: &Path) -> Vec<String> {
 	names
 }
 
-/// The sealed blobs that a library's store holds: the files in its spaces' `blobs`, but
-/// those being written.
+/// How many sealed blobs a library's store holds.
 fn sealed_blobs(library: &Path) -> usize {
-	fn count(folder: &Path, in_blobs: bool) -> usize {
-		let Ok(entries) = fs::read_dir(folder) else {
-			return 0;
-		};
-		entries
-			.map(|entry| entry.expect("an entry").path())
-			.map(|path| {
-				let name = path
-					.file_name()
-					.map(|name| name.to_string_lossy().into_owned());
-				match (path.is_dir(), name.as_deref()) {
-					(true, Some("tmp")) if in_blobs => 0,
-					(true, name) => count(&path, in_blobs || name == Some("blobs")),
-					(false, _) => usize::from(in_blobs),
-				}
-			})
-			.sum()
-	}
-	count(&library.join(".nib"), false)
+	let replica = nibkeep_node::Library::replica_folder(&library.join(".nib")).expect("a replica");
+	let blobs = nibkeep_store::ReplicaBlobs::of(&replica);
+	(0..=u8::MAX)
+		.map(|byte| {
+			blobs
+				.starting_with(&nibkeep_base::Hash::of(b""), byte)
+				.expect("lists")
+				.len()
+		})
+		.sum()
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn an_edited_copy_checks_in_as_a_new_version() {
 	);
 	assert!(!copy.exists());
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [27]);
+	assert_eq!(lengths_of(&shown), [27]);
 	let history = test.json(&["history", "notes.txt", "std.content"]);
 	assert_eq!(values_of(&history, "std.content").len(), 2, "{history}");
 
@@ -306,7 +306,7 @@ fn an_edit_of_an_older_version_is_refused_unless_forced() {
 	.expect("checks in");
 	assert!(!second.join("notes.txt").exists());
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [6]);
+	assert_eq!(lengths_of(&shown), [6]);
 	let history = test.json(&["history", "notes.txt", "std.content"]);
 	assert_eq!(values_of(&history, "std.content").len(), 3, "{history}");
 }
@@ -445,7 +445,7 @@ fn purging_a_files_content_destroys_it_and_deletes_its_unchanged_checkouts() {
 	test.nib(&["file", "checkin", text(&second.join("notes.txt"))])
 		.expect("checks in");
 	let shown = test.json(&["show", "notes.txt"]);
-	assert_eq!(values_of(&shown, "std.size"), [6]);
+	assert_eq!(lengths_of(&shown), [6]);
 }
 
 #[test]
@@ -697,4 +697,44 @@ fn a_file_is_pinned_to_a_device_and_unpinned() {
 		test.nib(&["file", "pin", "notes.txt", "--device", "toaster"]),
 		Err(CliError::Node(NodeError::WhichDevice(_)))
 	));
+}
+
+#[test]
+fn old_versions_of_a_file_are_packed_when_asked() {
+	let mut test = library("packs when asked");
+	let files = folder("packs when asked, files");
+	let mut content = nibkeep_testkit::noise("a file", 4_500);
+	fs::write(files.join("log.bin"), &content).expect("writes");
+	test.nib(&["file", "add", text(&files.join("log.bin"))])
+		.expect("adds");
+	let personal = test.json(&["space", "list"])["spaces"][0]["id"]
+		.as_str()
+		.expect("an ID")
+		.to_owned();
+	let pack = ["space", "pack", personal.as_str()];
+	assert_eq!(
+		test.nib(&pack).expect("packs"),
+		"Nothing to pack: no pack would save enough.\n"
+	);
+	let out = folder("packs when asked, out");
+	test.nib(&["file", "checkout", "log.bin", text(&out)])
+		.expect("checks out");
+	for version in 0..30 {
+		let at = version * 900 % 4_000;
+		let new = nibkeep_testkit::noise(&format!("version {version}"), 400);
+		content[at..at + new.len()].copy_from_slice(&new);
+		fs::write(out.join("log.bin"), &content).expect("edits");
+		test.nib(&["file", "checkin", "log.bin", "--keep"])
+			.expect("checks in");
+	}
+	let said = test.nib(&pack).expect("packs");
+	assert!(
+		said.starts_with("Packed 30 old versions of log.bin: "),
+		"{said}"
+	);
+	assert_eq!(said.lines().count(), 1, "{said}");
+	// What is packed is not packed again.
+	assert_eq!(test.json(&pack)["packs"], serde_json::json!([]));
+	let verified = test.nib(&["verify"]).expect("verifies");
+	assert!(verified.contains("sound"), "{verified}");
 }

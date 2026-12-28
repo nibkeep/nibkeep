@@ -22,6 +22,7 @@ pub(crate) const fn kind_name(kind: ValueKind) -> Option<&'static str> {
 		ValueKind::Decimal => Some("decimal"),
 		ValueKind::Quantity => Some("quantity"),
 		ValueKind::Name => Some("name"),
+		ValueKind::Bytes => Some("bytes"),
 		ValueKind::Other(_) => None,
 	}
 }
@@ -36,7 +37,7 @@ pub(crate) fn value(value: &Value, into: &mut Map<String, Json>) {
 		Value::Boolean(boolean) => json!(boolean),
 		Value::Date(date) => json!(date.to_string()),
 		Value::Reference(entity) => json!(entity.to_string()),
-		Value::Blob(hash) => json!(hash.to_string()),
+		Value::Blob { hash, .. } => json!(hash.to_string()),
 		Value::Decimal(decimal) => json!(decimal.to_string()),
 		Value::Quantity(quantity) => json!({
 			"number": quantity.number().to_string(),
@@ -47,6 +48,7 @@ pub(crate) fn value(value: &Value, into: &mut Map<String, Json>) {
 				.map(|(part, text)| (part.to_owned(), json!(text)))
 				.collect(),
 		),
+		Value::Bytes(bytes) => json!(Base64UrlUnpadded::encode_string(bytes)),
 		Value::Unknown(unknown) => {
 			into.insert("kind".to_owned(), json!(unknown.kind().code()));
 			let bytes = cbor::encode(unknown.payload());
@@ -125,7 +127,10 @@ pub(crate) fn parse_value(object: &Map<String, Json>) -> Result<Value, String> {
 		"boolean" => Value::Boolean(payload.as_bool().ok_or_else(|| wrong("boolean"))?),
 		"date" => Value::Date(text()?.parse().map_err(|_| wrong("date"))?),
 		"reference" => Value::Reference(text()?.parse().map_err(|_| wrong("reference"))?),
-		"blob" => Value::Blob(text()?.parse().map_err(|_| wrong("hash"))?),
+		"blob" => Value::content(text()?.parse().map_err(|_| wrong("hash"))?),
+		"bytes" => {
+			Value::Bytes(Base64UrlUnpadded::decode_vec(text()?).map_err(|_| wrong("byte string"))?)
+		}
 		"decimal" => Value::Decimal(text()?.parse().map_err(|_| wrong("decimal"))?),
 		"quantity" => {
 			let number = payload

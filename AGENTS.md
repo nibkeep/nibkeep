@@ -41,7 +41,7 @@ For each change:
    - `mdbook build`, then `python3 scripts/check-links.py`.
    - `python3 -m unittest discover -s scripts/tests`
    - The end-to-end tests of `nib`, when a step touches `nib`, syncing or storage: `cargo end-to-end`. They need the home network's multicast, and leave each test's folders and `commands.sh`, what it ran, in `target/tmp`.
-   - Power cuts, when a step touches storage, with `NIBKEEP_LAZYFS` pointing to a build of LazyFS with `scripts/lazyfs.patch`: `NIBKEEP_POWER_LOSS_ROUNDS=60 cargo test -p nibkeep-node --test tests -- power_loss:: tree_crashes::`
+   - Power cuts, when a step touches storage, with `NIBKEEP_LAZYFS` pointing to a build of LazyFS with `scripts/lazyfs.patch`: `NIBKEEP_POWER_LOSS_ROUNDS=60 cargo test -p nibkeep-node --test tests -- power_loss:: place_crashes::`
 4. Review the change, with the `code-review` skill if you have it. Where it runs in the background, wait for its notification.
 5. Fix the findings, or give the reasons for skipping them in the short summary for the user. A finding that is a hole in the design, rather than in the change's code, is worked as section 4 says.
 6. If the change may affect performance, run benchmarks as described in the section "3. Benchmarks" and compare results.

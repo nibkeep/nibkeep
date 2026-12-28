@@ -112,7 +112,7 @@ fn an_author_stays_on_one_row_whatever_their_name() {
 	test.nib(&["init", "--name", NAME]).expect("starts");
 	let added = test.json(&["new", "person", "name=Sam"]);
 	let id = added["id"].as_str().expect("an ID").to_owned();
-	let (tree, committed) = with_file(&mut test, "one\ntwo\n", "Start");
+	let (folder, committed) = with_file(&mut test, "one\ntwo\n", "Start");
 	let commands: [&[&str]; 5] = [
 		&["status"],
 		&["history", &id],
@@ -120,7 +120,7 @@ fn an_author_stays_on_one_row_whatever_their_name() {
 		&["blame", "notes.md"],
 		&["show", &committed],
 	];
-	test.here = tree;
+	test.here = folder;
 	for command in commands {
 		for printed in printed(&mut test, command) {
 			assert!(
@@ -135,16 +135,16 @@ fn an_author_stays_on_one_row_whatever_their_name() {
 	}
 }
 
-/// Makes a tree in a folder of its own, with a file `notes.md` of `content`, committed with
+/// Makes a place of a scratch folder, with a file `notes.md` of `content`, committed with
 /// `message`; and returns the folder and the revision.
 fn with_file(test: &mut Test, content: &str, message: &str) -> (std::path::PathBuf, String) {
-	let tree = test.here.join("tree");
-	fs::create_dir_all(&tree).expect("makes the folder");
-	fs::write(tree.join("notes.md"), content).expect("writes");
-	let folder = tree.to_str().expect("Unicode").to_owned();
-	let committed = test.json(&["init", &folder, "--yes", "--message", message]);
+	let folder = test.here.join("place");
+	fs::create_dir_all(&folder).expect("makes the folder");
+	fs::write(folder.join("notes.md"), content).expect("writes");
+	let named = folder.to_str().expect("Unicode").to_owned();
+	let committed = test.json(&["init", &named, "--yes", "--message", message]);
 	let revision = committed["revision"].as_str().expect("a revision");
-	(tree, revision.to_owned())
+	(folder, revision.to_owned())
 }
 
 #[test]
@@ -152,9 +152,9 @@ fn a_text_with_lines_of_its_own_keeps_them() {
 	let mut test = library("rows texts");
 	// A file's line may hold a form feed, or a carriage return that ends no line.
 	let content = "one\n\u{c}two\rthree\n";
-	let (tree, first) = with_file(&mut test, "one\n", "Start\n\nWith one line.");
-	test.here.clone_from(&tree);
-	fs::write(tree.join("notes.md"), content).expect("writes");
+	let (folder, first) = with_file(&mut test, "one\n", "Start\n\nWith one line.");
+	test.here.clone_from(&folder);
+	fs::write(folder.join("notes.md"), content).expect("writes");
 	let second = test.json(&["commit", "--message", "More"])["revision"]
 		.as_str()
 		.expect("a revision")

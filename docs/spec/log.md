@@ -1,6 +1,8 @@
 # Log
 
-- **Version:** 4
+- **Version:** 5
+
+Version 5 adds recipes, which travel beside changes and which the header names (sections 1 and 5), and wrapped keys for new text of a version (section 6), with what a replica does so that a purge of some versions of a file leaves the others readable (section 7). The header of a change without a recipe keeps its form, and which changes count stays as it was. Engines of version 4 do not read a header that names a recipe, so no replica syncs with them ([Sync](sync.md)).
 
 Version 4 changes one rule of which changes count: an ordinary change that writes a secret in plain counts by its header, and only its payload adds nothing, where version 3 set the whole change aside (section 8, secret fields). It stores nothing new, so engines of version 3 read and write what version 4 stores. They still set such a change aside whole, so devices decide it alike only once all of them run version 4. A replica decides again the changes it set aside whenever the counting governing changes change, so one that version 3 set aside for this counts from then on.
 
@@ -18,7 +20,7 @@ A change is the CBOR array `[2, header, signature]`:
 | `header` | The array described below |
 | `signature` | The author's signature ([Cryptography](crypto.md#4-signatures)) of the canonical encoding of the header, with the context `nibkeep change`: in a change that governs the space, a signature of both halves of the author's key; in an ordinary change, an Ed25519 signature, of its Ed25519 half alone ([technical design](../Technical-design.md#41-hybrid-signatures)) |
 
-The header is the array `[space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges]`, followed by `restores` in a change that restores anything (section 7):
+The header is the array `[space, epoch, author, parents, timestamp, kind, payload hash, key hash, sealed, purges]`, followed by `restores` in a change that restores anything (section 7), or by `recipe` in an ordinary change that has a recipe (section 5), never by both:
 
 | Item | Content |
 | --- | --- |
@@ -33,10 +35,11 @@ The header is the array `[space, epoch, author, parents, timestamp, kind, payloa
 | `sealed` | The secret statements the payload seals: an array of `[id, record key hash]`, sorted by ID, without duplicates, where `record key hash` is the hash of the statement's record key (section 5) |
 | `purges` | What the change purges: the array `[changes, statements, blobs]` of the IDs of changes, the IDs of secret statements and the sealed hashes of blobs, each sorted by its bytes, without duplicates |
 | `restores` | Only in a change that restores: what it restores of what purges destroyed, an array of the same form as `purges` whose three parts are not all empty. A header with an empty `restores` is not a change's |
+| `recipe` | Only in a change that has a recipe: a byte string, the first 16 bytes of the BLAKE3 digest of the sealed recipe's canonical encoding |
 
 **Change IDs.** A change's ID is the BLAKE3 hash of its canonical encoding, written as a hash ([Encoding](encoding.md)).
 
-**Change keys.** Each change's payload (section 5) is sealed in an envelope ([Cryptography](crypto.md#2-envelopes)) with a random key of its own, the *change key*, and the associated data `[space, key hash]`. The change key is wrapped with the key derived from the space key of the change's epoch with the context `nibkeep 2026-10 change keys`, and the associated data `[space, change ID]`, so it opens for no other change. The *sealed payload* and the *wrapped change key* are each an envelope in CBOR. Neither is part of the change: both are stored and travel beside it, so purging can delete them while the change stays.
+**Change keys.** Each change's payload (section 5) is sealed in an envelope ([Cryptography](crypto.md#2-envelopes)) with a random key of its own, the *change key*, and the associated data `[space, key hash]`. The change key is wrapped with the key derived from the space key of the change's epoch with the context `nibkeep 2026-10 change keys`, and the associated data `[space, change ID]`, so it opens for no other change. The nonce of its envelope is the first 24 bytes of the digest of the change's ID, so every replica wraps it alike, and one that stores it leaves the nonce out ([Storage](storage.md#2-the-log-file)). One nonce never seals two keys, as the header holds the key's hash, and the ID covers the header. A replica also takes a key wrapped under another nonce, as every key was before version 3, and keeps it wrapped as above once it can open it. The *sealed payload* and the *wrapped change key* are each an envelope in CBOR. Neither is part of the change: both are stored and travel beside it, so purging can delete them while the change stays. So does a change's recipe, if it has one (section 5).
 
 **Key hashes.** The hash of a change key or a record key is the BLAKE3 hash, written as a hash, of the 32 bytes of the key derived from it with the context `nibkeep 2026-10 key hashes`. A key whose hash is not the one the header holds is dropped, and so is a sealed payload whose hash is not the header's. The header needs these hashes because envelopes do not commit to their key ([technical design](../Technical-design.md#61-changes)).
 
@@ -123,6 +126,13 @@ A sealed statement is asserted, and what it supersedes is retracted in `operatio
 
 A replica locks its secrets by forgetting the statements it opened, and the secrets key.
 
+**Recipes.** A change that records a version of a file may have a *recipe* beside it, which says how to put the version's content together ([Files and folders](files.md#5-where-a-content-comes-from)). The sealed recipe is an envelope ([Cryptography](crypto.md#2-envelopes)) under the key derived from the change key with the context `nibkeep 2026-12 recipes`, and the associated data `[space, key hash]`, as the payload has. It holds one byte, then the recipe's canonical encoding: `0` before the encoding as it is, or `1` before the encoding compressed, as one Zstandard frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) that states its content's size, at most 1 MiB, and names no dictionary.
+
+- A change is accepted, counts and applies without its recipe. A replica keeps only the recipe that the header names, and drops any other. The header names the recipe as it is sealed, so also a replica without the space key tells the right one.
+- A header still names a recipe that is gone. That confirms no guess of what was in it, as the envelope's random nonce went with it.
+- A replica passes on the recipe it keeps, and may drop it once it is spare ([Files and folders](files.md#6-packs)). A change has a recipe only while its sealed payload is there.
+- A purge of the change destroys the recipe with the change key, and every replica that accepts the purge deletes it with the payload.
+
 **Purging.** A change whose header names a statement in its purges destroys its record key. Every replica that accepts the change deletes the wrapped key, forgets the opened statement, and ignores the wrapped key if it ever arrives again. So the value becomes unreadable everywhere, even with the secrets key.
 
 ## 6. Blob keys
@@ -131,19 +141,22 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 
 **Wrapped blob keys.** A blob key is wrapped with the key derived from a space key with the context `nibkeep 2026-10 blob keys`, and the associated data `[space, sealed hash]`. The envelope ([Cryptography](crypto.md#2-envelopes)) holds the CBOR array `[content hash, blob key]`, so the content hash stays as secret as the content. A wrapped blob key is the CBOR array `[epoch, envelope]`, where `epoch` is the number of the space key. It is known by the sealed hash. Like a wrapped record key, it is stored and travels on its own, outside changes, so it can be destroyed.
 
+**New text of a version.** Text sealed apart for a recipe is no content that a statement names ([Files and folders](files.md#5-where-a-content-comes-from)). Its envelope holds `[content hash, blob key, version]`, where `version` is the content hash of the version it was made for. So a replica knows whose it is said to be, and destroys it with the version. As with the content hash, this is only a claim: before a replica deletes such a blob as no longer needed, it looks at the content itself ([Files and folders](files.md#6-packs)).
+
 **Secret blob keys.** The content of a secret field, such as a secret file's ([technical design](../Technical-design.md#95-secret-files)), is sealed with a blob key wrapped twice, as a secret value is (section 5). The inner envelope holds `[content hash, blob key]`, wrapped with the key derived from a secrets key with the context `nibkeep 2026-10 secret blob keys`, and the associated data `[space, sealed hash]`. The outer envelope, the wrapped blob key's, holds the CBOR array `[secrets epoch, inner envelope]` in place of `[content hash, blob key]`, where `secrets epoch` is the number of the secrets key. A hash is never an integer, so the two are told apart. Opening it takes a space key and the secrets key.
 
-**Opening.** A replica opens a wrapped blob key with the space key it names. It drops one that does not open, or holds neither a content hash and a 32-byte key nor the number of a secrets key and an envelope. It opens the inner envelope of a secret blob key while its secrets are unlocked, and drops one that does not open with the secrets key it names, or does not hold a content hash and a 32-byte key.
+**Opening.** A replica opens a wrapped blob key with the space key it names, as it receives the key and whenever it needs the blob. It drops one that does not open, or holds neither a content hash and a 32-byte key, with or without the content hash of a version, nor the number of a secrets key and an envelope. It opens the inner envelope of a secret blob key while its secrets are unlocked, and drops one that does not open with the secrets key it names, or does not hold a content hash and a 32-byte key.
 
 - While it lacks the space key or the secrets key, it keeps a few wrapped blob keys for one sealed hash, and passes them on.
 - A wrapped key it can open in part, such as a secret blob key whose secrets key it lacks, is never replaced by another; only one whose space key it lacks is.
 - A secret blob key that opens takes the place of an ordinary one opened for the same sealed hash, as only a replica that holds the secrets can make one.
+- Of two ordinary ones for the same sealed hash, one that says to be of a content takes the place of one that says to be of new text of a version, so that no key hides a content by calling it text.
 - When it locks its secrets, it forgets the secret blob keys it opened.
 
 **What a key claims.** Wrapped blob keys are not signed, and any device that holds the space key can make one for any sealed blob. So the content hash in a wrapped blob key is only a claim until the replica has read the whole sealed blob with the key and hashed its content. A replica checks a claim so before it deletes, purges or leaves unsealed anything on the strength of it:
 
 - before it removes one of two sealed blobs of one content, one that an original stands for, or what a move left behind ([Storage policies](policies.md#7-removing-copies));
-- before it leaves out a content that it is to seal, as one it holds already, in an import, a move or as a checkout ends;
+- before it leaves out a content that it is to seal, as one it holds already, in an import, a move, a new version of a file or as a checkout ends. One that it holds by a recipe or in a pack ([Files and folders](files.md#5-where-a-content-comes-from)), it reads whole that way;
 - before it purges the content (*Purging content*, section 7).
 
 What a check finds:
@@ -172,13 +185,15 @@ Any value can be purged through the key of the change that asserted it ([technic
 - What a restated operation supersedes is superseded from the purge on.
 - As of a time between a change and its purge, the space shows neither what was purged nor the rest of that change.
 
-**Purging content.** A value that refers to a blob, such as a file's content, is purged with the blob. The change that purges every value holding the content hash in a field of one kind, secret or ordinary, also names in its purges the sealed hashes of every blob key of that kind the replica has opened for it (section 6; [technical design](../Technical-design.md#92-checkouts) and [secret files](../Technical-design.md#95-secret-files)). So what a purge takes away does not depend on whether the secrets are unlocked.
+**Purging content.** A value that refers to a blob, such as a file's content, is purged with the blob. The change that purges every value holding the content hash in a field of one kind, secret or ordinary, also names in its purges the sealed hashes of every blob key of that kind the replica has opened for it (section 6; [technical design](../Technical-design.md#92-checkouts) and [secret files](../Technical-design.md#95-secret-files)). So what a purge takes away does not depend on whether the secrets are unlocked. It also names those that any of their keys calls new text made for a version with that content, and those of every pack that holds one, as [Files and folders](files.md#7-purging-versions) says. But new text that a statement states as a content too stays: which version a text was made for is only a claim, and reading the blob does not check it. A change that purges only some of the values, as those of one file where another has the same content, leaves the content's blob keys, so it stays readable through the others.
 
 The keys only claim to be of that content (section 6), so a replica first reads each sealed blob it holds that any of its keys, opened or not, says to hold the content:
 
 - It drops the keys that are wrong. So a purge leaves a blob that holds something else, and takes one that a wrong key called something else.
 - A blob that it does not hold, it purges by its key's word, as it can read nothing else.
 - It refuses the purge if the keys of a blob that it cannot read disagree on the content, and it has the blob's file, or the latest account of another replica or of a backup lists the blob (section 11). A replica that can read it purges the content.
+
+**Purging some versions of a file** may destroy what its other versions are read from. So a replica gives those another source first, whether it makes the purge or receives it, and may take in one that it received only as the sync ends ([Files and folders](files.md#7-purging-versions)).
 
 **Purging a value** means purging every change that asserted it: a text edited five times was asserted five times. A replica finds the changes it can see:
 
@@ -396,7 +411,7 @@ A page's number says what it tells:
 | --- | --- | --- |
 | The head | 0 | `[disk, role, away, heads, damaged, unrepaired, waits]`: the ID of the replica's disk in the space, as a hash; its device's role as its user marked it, `archive` or `everyday` ([Identity](identity.md#1-users-people-devices-and-replicas)); whether its device is kept away from home; the replica's heads, sorted, so the space's changes it holds are these and what they build on; how many of its copies of the space's files its checks found damaged in the 4 weeks before the page was issued, those still damaged included; how many of those are damaged still ([Technical design](../Technical-design.md#97-checking-and-repair)); and how many days its device waits before it destroys what a purge destroys, as the wait in force when the page was issued, 0 for none ([Technical design](../Technical-design.md#911-copies-that-wait)) |
 | Sealed blobs | 256 + `n` | `[[sealed hash, checked], …]`: the sealed blobs of the space that the replica holds whose sealed hash's digest starts with the byte `n`, sorted by sealed hash, each with when the replica last read it in full and found it intact, in milliseconds since 1970, or 0 if it never did |
-| Plain copies | 512 + `n` | `[[file, content, checked], …]`: the files of the space whose ID starts with the byte `n` of which the replica's device holds an unchanged plain copy, an original kept where it was found or a checkout, that its last check did not find damaged; each with the content hash of what the copy holds, and when the replica last read such a copy in full and found that content, in milliseconds since 1970, or 0 if it never did; sorted by file and content |
+| Plain copies | 512 + `n` | `[[file, content, checked], …]`: the files of the space whose ID starts with the byte `n` of which the replica's device holds an unchanged plain copy, an original kept where it was found, a checkout, or the file in a place ([Files and folders](files.md#9-places)), that its last check did not find damaged; each with the content hash of what the copy holds, and when the replica last read such a copy in full and found that content, in milliseconds since 1970, or 0 if it never did; sorted by file and content |
 
 A page longer than 4 MiB, or that lists something twice, out of order, or on another page than its first byte names, does not read.
 
@@ -426,3 +441,49 @@ A backup's head is `[disk, away, heads, damaged, unrepaired, update, waits]`:
 - how many days the backup waits before what a purge destroyed leaves it, as its record says after the update, 0 for none.
 
 Its pages of sealed blobs list the blobs that the backup holds and whose key a pack of the space holds, each with when it was last read in full. Such pages are issued, kept and passed on as a replica's own are, by author, backup and number. But a replica keeps pages of each author about at most 8 backups in a space. Of the pages about one backup that a replica keeps, of replicas that count in the space, this one included, those of the author whose head names the greatest update, or, of equal updates, was issued latest, tell of the backup.
+
+## 12. Drafts
+
+A replica's *drafts* in a space are the last saves of the paths in its places by commits there that no commit recorded yet ([Storage](storage.md#18-saves)). It tells the user's other replicas of them in one *record* for each space, which each newer one replaces, so that a person's work not committed yet outlives the disk it is on ([Technical design](../Technical-design.md#1511-drafts-on-the-persons-other-devices)). The records are in the user's personal space, whatever space they are of, so no other member of a shared space is ever sent one.
+
+A record is the CBOR array `[1, header, body, signature]`:
+
+| Item | Content |
+| --- | --- |
+| `header` | `[personal, epoch, space, replica, author, issued, parts]`: the ID of the personal space; the number of its key that seals the body; the space that the drafts are in; the ID of the key of the replica whose drafts they are, as its 32 bytes; the short key of the replica that issued the record ([Cryptography](crypto.md#4-signatures)); when it was issued, in milliseconds since 1970 (UTC); and its parts, as `[[sealed hash, size], …]`, sorted by sealed hash |
+| `body` | An envelope ([Cryptography](crypto.md#2-envelopes)) of the drafts, as `[draft, …]`, sealed with the key derived from that key of the personal space with the context `nibkeep 2026-12 drafts`, with the canonical encoding of the header as associated data |
+| `signature` | The author's Ed25519 signature, of its key's Ed25519 half alone, with the context `nibkeep drafts`, of the canonical encoding of `[header, body]` |
+
+A draft is `[number, at, folder, path, entity, executable, content, from]`, sorted by number:
+
+- `number`: the number of the save on its replica;
+- `at`: when it was found, in milliseconds since 1970;
+- `folder` and `path`: the place's folder, and the path in it;
+- `entity`: the file, or `null` for one that the space does not have;
+- `executable`: the executable bit;
+- `content`: for a file, `[0, content hash, length, sealed hash, key]`, with the part that holds it and its key; for a link, `[1, target]`;
+- `from`: the content hashes of the versions it was edited from, sorted.
+
+**Parts.** A *part* is the sealed blob ([Cryptography](crypto.md#6-sealed-blobs)) of a content that a draft holds, or several do, under a random key of its own. A draft that stays from one record to the next keeps its part, so only what changed is sent again. A part is no blob of any space: no change names it, and it goes as the last record that names it does.
+
+**What a record holds.** A record is at most 4 MiB long, and its parts take at most 256 MiB together; one that is longer or takes more does not read, nor one whose drafts name another part than its header does, or not all of them. A replica whose drafts do not fit tells those of files that the space has before new ones, and of each the smaller before the larger, as long as they fit. It tells of no secret file.
+
+**Issuing.** A replica issues its record of a space again as its drafts there change, with none left as an empty one, at least a millisecond later than the last record of its drafts that it knows. Any other of the user's replicas may issue it too: as the person deletes a draft there, and as said below. The replica whose drafts they are issues its own again if it still has a draft that this one lacks.
+
+**A revoked replica's drafts.** A device that broke is revoked, and its drafts are to stay. A replica that keeps a record whose author does not count any more, and can open it, issues it again itself, with the same drafts and parts, a millisecond later. Of a revoked replica, it leaves out the drafts whose content the space holds by now, as those of a file that the person brought back and committed. Records are passed on only while their authors count.
+
+**Taking.** A replica takes a record that another sent if:
+
+- it reads, and its signature checks;
+- it is of the replica's personal space, and of a space that the replica holds and has not left;
+- its author is a replica of the personal space that counts there, neither revoked nor an AI agent's;
+- the replica whose drafts they are is one that the personal space listed, and no AI agent's;
+- it was issued no further ahead of the wall clock of the replica's device than a change may be made ([Time](time.md#3-system-time));
+- it is later than the record of that space and replica that it keeps, if any: issued later, or at the same time with a larger hash of its encoding;
+- the replica's disk keeps 1 GiB free after it.
+
+An AI agent's replica ([Identity](identity.md#5-ai-agents)) neither issues, takes nor is sent a record.
+
+**Purges.** A purge reaches the drafts that a replica keeps, whoever's they are, as it reaches its own saves ([Storage](storage.md#18-saves)): one that holds what a purged version held, or was edited from such a version. The replica that finds one issues the record again itself without it, so its part goes there and, as they sync, on the user's other replicas. Nothing left tells what a purged version held, so a replica finds this of the versions that it knew before, and notes which of those that drafts name it knows.
+
+A replica that drops a space deletes the records of it that it keeps.

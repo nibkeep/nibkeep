@@ -565,6 +565,17 @@ impl Signature {
 		&self.ed25519
 	}
 
+	/// The signature with these bytes: the Ed25519 half's, then the ML-DSA half's; `None` if
+	/// they are not as many as a signature has.
+	#[must_use]
+	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let (ed25519, ml_dsa) = bytes.split_first_chunk()?;
+		Some(Self {
+			ed25519: *ed25519,
+			ml_dsa: Box::new(ml_dsa.try_into().ok()?),
+		})
+	}
+
 	/// The 3,309-byte ML-DSA-65 half.
 	#[must_use]
 	pub fn ml_dsa_bytes(&self) -> &[u8; ML_DSA_SIGNATURE_LEN] {
@@ -745,6 +756,12 @@ impl Ed25519Key {
 pub struct Ed25519Signature([u8; 64]);
 
 impl Ed25519Signature {
+	/// The signature with these 64 bytes.
+	#[must_use]
+	pub const fn from_bytes(bytes: [u8; 64]) -> Self {
+		Self(bytes)
+	}
+
 	/// The 64-byte Ed25519 signature.
 	#[must_use]
 	pub const fn as_bytes(&self) -> &[u8; 64] {

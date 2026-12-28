@@ -27,6 +27,10 @@ keyring-core = { workspace = true }
 serde_json = { workspace = true }
 zeroize = { workspace = true }
 
+# The person's Git, for the repositories in live places on a computer.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+nibkeep-git = { workspace = true }
+
 # The computer's keystore, which can keep a library's key, as nib's does. A phone's comes
 # from the app, which alone reaches it.
 [target.'cfg(target_os = "macos")'.dependencies]

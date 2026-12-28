@@ -9,9 +9,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::common::devices::{Devices, blob_files, bytes, damage_blobs};
-use crate::common::replica_folder;
+use crate::common::{replica_folder, today};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-use nibkeep_node::{DeviceRole, NodeError, Thumbnail, Thumbnailer};
+use nibkeep_node::{DeviceRole, Edit, NodeError, Thumbnail, Thumbnailer};
 use nibkeep_testkit::media::Photo;
 
 /// What nib makes thumbnails with.
@@ -105,6 +105,26 @@ fn an_archive_node_keeps_every_file_but_those_kept_in_place() {
 	devices.sync(laptop, 0);
 	assert!(devices.holds(0, &stored));
 	assert!(!devices.holds(0, &in_place));
+}
+
+#[test]
+fn an_archive_node_keeps_a_file_kept_in_place_that_is_pinned_to_it() {
+	let mut devices = Devices::new("planner, archive, pinned", true);
+	let laptop = devices.pair("laptop", None);
+	let (film, content) = devices.add(laptop, "film.mkv", &bytes(3, 7_000));
+	let space = devices.personal();
+	let at = devices.tick();
+	let library = &mut devices.libraries[laptop];
+	let replaceable = library.find_policy(space, "Replaceable");
+	let replaceable = Some(replaceable.expect("installed"));
+	(library.set_policy(space, film, replaceable, at, &mut devices.rng)).expect("sets");
+	let nas = devices.device_of(0);
+	let at = devices.tick();
+	(devices.libraries[laptop].pin_file((space, film), nas, true, at, &mut devices.rng))
+		.expect("pins");
+	devices.sync(laptop, 0);
+	devices.sync(laptop, 0);
+	assert!(devices.holds(0, &content));
 }
 
 #[test]
@@ -204,7 +224,7 @@ fn every_replica_receives_every_change_and_key_whatever_files_it_keeps() {
 fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 	let mut devices = Devices::new("planner, opened", true);
 	let phone = devices.pair("phone", Some(0));
-	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 20_000));
+	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 80_000));
 	devices.sync(phone, 0);
 	let space = devices.personal();
 	let folder =
@@ -233,7 +253,29 @@ fn a_file_opened_on_a_device_that_lacks_it_arrives_checked_against_its_hash() {
 	let checked_out = devices.libraries[phone]
 		.checkout(space, file, &folder, at, &mut devices.rng)
 		.expect("checks out");
-	assert_eq!(fs::read(checked_out.path).expect("reads"), bytes(6, 20_000));
+	assert_eq!(fs::read(checked_out.path).expect("reads"), bytes(6, 80_000));
+}
+
+#[test]
+fn an_everyday_device_asks_for_no_content_of_a_deleted_file() {
+	let mut devices = Devices::new("planner, deleted", true);
+	let phone = devices.pair("phone", Some(0));
+	let (file, content) = devices.add(0, "old plan.pdf", &bytes(8, 9_000));
+	let space = devices.personal();
+	let at = devices.tick();
+	devices.libraries[0]
+		.edit_entity(
+			space,
+			file,
+			vec![Edit::Delete],
+			&today(),
+			at,
+			&mut devices.rng,
+		)
+		.expect("deletes");
+	devices.sync(phone, 0);
+	assert!(!devices.holds(phone, &content));
+	assert!(devices.holds(0, &content));
 }
 
 #[test]
@@ -242,8 +284,8 @@ fn a_replica_keeps_one_sealed_copy_of_a_content() {
 	let laptop = devices.pair("laptop", None);
 	let desk = devices.pair("desk", None);
 	// Both add the same content before they sync: two sealed copies of it.
-	let (_, content) = devices.add(laptop, "same.txt", &bytes(7, 3_000));
-	let (_, again) = devices.add(desk, "same again.txt", &bytes(7, 3_000));
+	let (_, content) = devices.add(laptop, "same.txt", &bytes(7, 73_000));
+	let (_, again) = devices.add(desk, "same again.txt", &bytes(7, 73_000));
 	assert_eq!(content, again);
 	devices.sync(laptop, 0);
 	devices.sync(desk, 0);
@@ -381,7 +423,7 @@ fn of_two_thumbnails_of_a_photo_the_one_not_shown_is_purged_by_its_maker() {
 fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	let mut devices = Devices::new("planner, viewed", true);
 	let phone = devices.pair("phone", Some(0));
-	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 20_000));
+	let (file, content) = devices.add(0, "contract.pdf", &bytes(6, 80_000));
 	devices.sync(phone, 0);
 	let space = devices.personal();
 	let views =
@@ -414,7 +456,7 @@ fn a_copy_to_view_is_read_only_fetched_when_lacking_and_removed_together() {
 	let copy = devices.libraries[phone]
 		.view_copy(space, file, &views, at)
 		.expect("writes");
-	assert_eq!(fs::read(&copy).expect("reads"), bytes(6, 20_000));
+	assert_eq!(fs::read(&copy).expect("reads"), bytes(6, 80_000));
 	assert_eq!(copy.file_name().expect("a name"), "contract.pdf");
 	let within = copy
 		.parent()

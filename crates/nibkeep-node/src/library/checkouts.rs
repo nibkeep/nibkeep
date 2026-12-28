@@ -14,13 +14,16 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Operation, Value, fields};
 use nibkeep_std::{
-	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, IN_TREE, MEDIA_TYPE, MODIFIED, PATH,
-	SECRET_FILE, SIZE,
+	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, MEDIA_TYPE, MODIFIED, PATH, SECRET_FILE,
+	SIZE,
 };
+
+use nibkeep_store::Before;
 
 use super::entities::NewValue;
 use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
+use super::policies::size_of;
 use super::{Library, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
@@ -209,7 +212,7 @@ impl Library {
 	) -> Result<CheckedOut, NodeError> {
 		// Before a copy is written that could not be recorded.
 		self.check_not_revoked(space)?;
-		let (file, name, content) = self.content_of(space, file)?;
+		let (file, name, content) = self.content_to_view(space, file)?;
 		let path = place_for(place, name.as_deref())?;
 		let mut replaced = None;
 		if let Some(record) = self.record_at(space, &path)? {
@@ -363,7 +366,7 @@ impl Library {
 			Err(NodeError::NoContent(_) | NodeError::SecretFile(_)) => return Ok(false),
 			Err(error) => return Err(error),
 		};
-		if self.space(space)?.stored.holds_ordinary_blob(&content) {
+		if self.space(space)?.holds_ordinary(&content)? {
 			return Ok(true);
 		}
 		Ok(self
@@ -372,14 +375,15 @@ impl Library {
 			.any(|original| original.is_file()))
 	}
 
-	/// The file of a space to view, as the entity it is now, its name, and its current
-	/// content: any file but a secret one, a tree's too.
+	/// The file of a space to view or check out, as the entity it is now, its name, and its
+	/// current content: any file but a secret one.
 	fn content_to_view(
 		&self,
 		space: SpaceId,
 		file: EntityId,
 	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let file = state.canonical(file)?;
 		let name = state
 			.current(file, &fields::NAME)?
@@ -387,10 +391,11 @@ impl Library {
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| statement.value.as_name_text().map(str::to_owned));
 		let described = || name.clone().unwrap_or_else(|| file.to_string());
-		if !state.is_deleted(file)? && state.types(file)?.contains(&SECRET_FILE) {
+		let gone = stored.is_gone(file)?;
+		if !gone && state.types(file)?.contains(&SECRET_FILE) {
 			return Err(NodeError::SecretFile(described()));
 		}
-		if state.is_deleted(file)? || !state.types(file)?.contains(&FILE) {
+		if gone || !state.types(file)?.contains(&FILE) {
 			return Err(NodeError::NoContent(described()));
 		}
 		let content = self
@@ -483,24 +488,31 @@ impl Library {
 			size: 0,
 			failed: None,
 		};
-		let content = self.import_blob(space, &mut reading, wall_millis, rng)?;
+		let (content, length) = if let Some(current) = current {
+			let before = Before {
+				entity: record.file,
+				field: &CONTENT,
+				content: current,
+			};
+			self.keep_version(space, (&mut reading, before), wall_millis, rng)?
+		} else {
+			let content = self.import_blob(space, &mut reading, wall_millis, rng)?;
+			(content, reading.size)
+		};
 		let after = fs::metadata(path).map_err(NodeError::file(path))?;
-		if after.len() != reading.size
-			|| before.len() != reading.size
+		if after.len() != length
+			|| before.len() != length
 			|| after.modified().ok() != before.modified().ok()
 		{
 			return Err(NodeError::file(path)(io::Error::other(
 				"it changed while it was read",
 			)));
 		}
-		let size = Value::Integer(i64::try_from(reading.size).unwrap_or(i64::MAX));
+		let version = Value::content_of(content, length);
+		let size = Value::Integer(i64::try_from(length).unwrap_or(i64::MAX));
 		let modified = before.modified().ok().and_then(moment).map(Value::Date);
-		let mut operations = self.replacing(
-			space,
-			record.file,
-			vec![(CONTENT, Value::Blob(content)), (SIZE, size.clone())],
-			rng,
-		)?;
+		let mut operations =
+			self.replacing(space, record.file, vec![(CONTENT, version.clone())], rng)?;
 		operations.extend(self.replacing_or_clearing(
 			space,
 			record.file,
@@ -511,9 +523,11 @@ impl Library {
 		operations.extend(self.replacing(
 			space,
 			record.id,
-			vec![(CONTENT, Value::Blob(content)), (SIZE, size)],
+			vec![(CONTENT, version), (SIZE, size)],
 			rng,
 		)?);
+		// The file's content says its length itself, which a file from before has apart.
+		operations.extend(self.replacing_or_clearing(space, record.file, SIZE, None, rng)?);
 		operations.extend(self.replacing_or_clearing(space, record.id, MODIFIED, modified, rng)?);
 		self.commit(space, operations, wall_millis, rng)?;
 		Ok(EditsRecorded {
@@ -666,9 +680,9 @@ impl Library {
 		if !operations.is_empty() {
 			let _ = self.commit(space, operations, wall_millis, rng);
 		}
-		// The copies of trees' files are settled the same way (technical design: trees); a later
+		// The copies of folders' files are settled the same way (technical design: places by commits); a later
 		// settling ends what this one could not.
-		deleted.extend(self.settle_trees_in(space).unwrap_or_default());
+		deleted.extend(self.settle_places_in(space).unwrap_or_default());
 		Ok(deleted)
 	}
 
@@ -752,24 +766,6 @@ impl Library {
 		Ok(false)
 	}
 
-	/// The file of a space to check out, as the entity it is now, its name, and its current
-	/// content.
-	fn content_of(
-		&self,
-		space: SpaceId,
-		file: EntityId,
-	) -> Result<(EntityId, Option<String>, Hash), NodeError> {
-		let found = self.content_to_view(space, file)?;
-		// A tree's own commands write the copies of its files (technical design: trees).
-		let state = self.space(space)?.stored.log().state();
-		if !state.current(found.0, &IN_TREE)?.is_empty() {
-			return Err(NodeError::TreeFile(
-				found.1.unwrap_or_else(|| found.0.to_string()),
-			));
-		}
-		Ok(found)
-	}
-
 	/// The current content of a file of a space: of competing values, the one in the
 	/// statement with the smallest ID.
 	fn current_content(&self, space: SpaceId, file: EntityId) -> Result<Option<Hash>, NodeError> {
@@ -778,10 +774,10 @@ impl Library {
 		Ok(state
 			.current(file, &CONTENT)?
 			.iter()
-			.filter(|statement| matches!(statement.value, Value::Blob(_)))
+			.filter(|statement| matches!(statement.value, Value::Blob { .. }))
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| match statement.value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			}))
 	}
@@ -801,9 +797,7 @@ impl Library {
 		let mut written = false;
 		// A sealed copy that does not open leaves the originals to try; a secret file's copy
 		// of the same content is no file's.
-		if open.stored.holds_ordinary_blob(content)
-			&& let Ok(mut reader) = open.stored.open_blob(content)
-		{
+		if let Ok(mut reader) = open.open_ordinary(content) {
 			written = copy_checked(&mut reader, &mut copy, content)
 				.map_err(NodeError::file(temporary))?;
 		}
@@ -849,7 +843,8 @@ impl Library {
 			NewValue::new(CHECKOUT_OF, Value::Reference(file)),
 			NewValue::new(CHECKED_OUT_ON, Value::Reference(self.info.device)),
 			NewValue::new(PATH, Value::Text(path.to_string_lossy().into_owned())),
-			NewValue::new(CONTENT, Value::Blob(content)),
+			NewValue::new(CONTENT, Value::content_of(content, size)),
+			// Apart too: once the content is purged, the copy is told by its size and time.
 			NewValue::new(
 				SIZE,
 				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
@@ -936,8 +931,7 @@ impl Library {
 		limit: u64,
 	) -> Result<Option<Vec<u8>>, NodeError> {
 		let open = self.space(space)?;
-		if open.stored.holds_ordinary_blob(content)
-			&& let Ok(reader) = open.stored.open_blob(content)
+		if let Ok(reader) = open.open_ordinary(content)
 			&& let Some(bytes) = read_checked(reader, content, limit)
 		{
 			return Ok(Some(bytes));
@@ -962,7 +956,7 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut places = BTreeSet::new();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			if !state.types(file)?.contains(&FILE) {
 				continue;
 			}
@@ -1047,13 +1041,10 @@ impl Library {
 			file: state.canonical(file)?,
 			path: PathBuf::from(path),
 			content: match first(&CONTENT)? {
-				Some(Value::Blob(content)) => Some(content),
+				Some(Value::Blob { hash: content, .. }) => Some(content),
 				_ => None,
 			},
-			size: match first(&SIZE)? {
-				Some(Value::Integer(size)) => u64::try_from(size).ok(),
-				_ => None,
-			},
+			size: size_of(state, checkout)?,
 			modified: first(&MODIFIED)?,
 		}))
 	}

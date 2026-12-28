@@ -226,24 +226,45 @@ impl Copies {
 	/// This replica's disk.
 	pub(crate) const OWN: usize = 0;
 
+	/// The disks that hold a sealed copy of every content that one is read from, `sealed`
+	/// giving the sealed hashes of each one's copies, with when the copy that was checked
+	/// longest ago was.
+	fn sealed_on(&self, sealed: &[Vec<Hash>]) -> BTreeMap<usize, u64> {
+		let mut disks: Option<BTreeMap<usize, u64>> = None;
+		for copies in sealed {
+			let mut holding: BTreeMap<usize, u64> = BTreeMap::new();
+			for copy in copies {
+				for (disk, checked) in self.by_sealed.get(copy).into_iter().flatten() {
+					let latest = holding.entry(*disk).or_insert(0);
+					*latest = (*latest).max(*checked);
+				}
+			}
+			if let Some(before) = disks {
+				holding.retain(|disk, checked| {
+					let also = before.get(disk);
+					*checked = (*checked).min(also.copied().unwrap_or(0));
+					also.is_some()
+				});
+			}
+			disks = Some(holding);
+		}
+		disks.unwrap_or_default()
+	}
+
 	/// The disks that hold a copy of the content `content` of a file, whose entities, those
-	/// merged into it included, are `members`: those that hold one of its sealed hashes,
-	/// `sealed`, or an unchanged plain copy of it, each with when it last checked one.
+	/// merged into it included, are `members`: those that hold a sealed copy of each content
+	/// that it is read from, as `sealed` gives them ([`Library::sealed_sources`]), or an
+	/// unchanged plain copy of it, each with when it last checked it.
 	fn checked_on(
 		&self,
-		sealed: &[Hash],
+		sealed: &[Vec<Hash>],
 		(members, content): (&[EntityId], Option<Hash>),
 	) -> BTreeMap<usize, u64> {
-		let mut disks: BTreeMap<usize, u64> = BTreeMap::new();
+		let mut disks = self.sealed_on(sealed);
 		let mut note = |disk: usize, checked: u64| {
 			let latest = disks.entry(disk).or_insert(0);
 			*latest = (*latest).max(checked);
 		};
-		for each in sealed {
-			for (disk, checked) in self.by_sealed.get(each).into_iter().flatten() {
-				note(*disk, *checked);
-			}
-		}
 		if let Some(content) = content {
 			for member in members {
 				for (disk, checked) in self.by_copy.get(&(*member, content)).into_iter().flatten() {
@@ -259,7 +280,7 @@ impl Copies {
 	/// do not count.
 	pub(crate) fn holding(
 		&self,
-		sealed: &[Hash],
+		sealed: &[Vec<Hash>],
 		of: (&[EntityId], Option<Hash>),
 	) -> (BTreeSet<usize>, BTreeSet<usize>) {
 		let (counting, old): (Vec<_>, Vec<_>) = self
@@ -1183,6 +1204,36 @@ impl Library {
 			.collect())
 	}
 
+	/// The sealed blobs that the space's other replicas hold which keep every version, by the
+	/// replicas' keys, as those of their latest accounts say that were issued at `since` or later:
+	/// the replicas on archive nodes, or all if the space has none.
+	pub(crate) fn lists_issued_since(
+		&self,
+		space: SpaceId,
+		since: u64,
+	) -> Result<BTreeMap<[u8; 32], Vec<Hash>>, NodeError> {
+		let any = !self.has_archive_node(space)?;
+		let keeps = |(head, issued): &(Head, u64)| {
+			*issued >= since && (any || head.role == DeviceRole::Archive)
+		};
+		let copies = PageKind::Copies(0).number();
+		Ok((self
+			.other_accounts_where(space, |_, page| page < copies)?
+			.into_iter())
+		.filter(|(_, account)| account.head.as_ref().is_some_and(keeps))
+		.map(|(key, account)| {
+			(
+				key,
+				account
+					.blobs
+					.into_iter()
+					.map(|(sealed, _)| sealed)
+					.collect(),
+			)
+		})
+		.collect())
+	}
+
 	/// The latest accounts of a space's other replicas that count there, of the pages that
 	/// `keep` keeps, by their authors' keys and the pages' numbers.
 	fn other_accounts_where(
@@ -1295,23 +1346,18 @@ impl Library {
 			.current(file, &nibkeep_std::CONTENT)?
 			.iter()
 			.find_map(|statement| match statement.value {
-				Value::Blob(hash) => Some(hash),
+				Value::Blob { hash, .. } => Some(hash),
 				_ => None,
 			});
 		let members: Vec<EntityId> = state.merged(file)?.into_iter().collect();
-		let sealed = self.ordinary_sealed(space, content)?;
+		let sealed = self.space(space)?.sealed_sources(content)?;
 		let known = |checked: u64| Some(checked).filter(|checked| *checked > 0);
-		let mut found: BTreeMap<usize, CopyHeld> = BTreeMap::new();
-		for each in &sealed {
-			for (disk, checked) in copies.by_sealed.get(each).into_iter().flatten() {
-				let held = found
-					.entry(*disk)
-					.or_insert(CopyHeld::Sealed { checked: None });
-				if let CopyHeld::Sealed { checked: before } = held {
-					*before = (*before).max(known(*checked));
-				}
-			}
-		}
+		let mut found: BTreeMap<usize, CopyHeld> = (copies.sealed_on(&sealed).into_iter())
+			.map(|(disk, checked)| {
+				let checked = known(checked);
+				(disk, CopyHeld::Sealed { checked })
+			})
+			.collect();
 		if let Some(content) = content {
 			for member in &members {
 				for (disk, checked) in copies
@@ -1339,24 +1385,6 @@ impl Library {
 					.get(&disk)
 					.is_some_and(|checked| *checked >= copies.since),
 			})
-			.collect())
-	}
-
-	/// The sealed hashes of a content's copies that every replica of the space can read: the
-	/// ordinary ones whose keys this replica holds.
-	pub(crate) fn ordinary_sealed(
-		&self,
-		space: SpaceId,
-		content: Option<Hash>,
-	) -> Result<Vec<Hash>, NodeError> {
-		let Some(content) = content else {
-			return Ok(Vec::new());
-		};
-		let log = self.space(space)?.stored.log();
-		Ok(log
-			.blob_keys(&content)
-			.filter(|(sealed, _)| !log.is_secret_blob(sealed))
-			.map(|(sealed, _)| *sealed)
 			.collect())
 	}
 

@@ -125,7 +125,7 @@ impl Library {
 				_ => None,
 			};
 			let package = match values[5].as_slice() {
-				[Value::Blob(hash)] => Some(*hash),
+				[Value::Blob { hash, .. }] => Some(*hash),
 				_ => None,
 			};
 			let author = one_text(&values[3]).and_then(|text| VerifyingKey::from_text(&text));
@@ -237,6 +237,7 @@ impl Library {
 		self.install_standard(personal, &[PLUGIN_APPROVAL], wall_millis, rng)?;
 		let hash = self.import_blob(personal, Cursor::new(package), wall_millis, rng)?;
 		debug_assert_eq!(hash, read.hash, "a blob's hash is its content's");
+		let length = u64::try_from(package.len()).unwrap_or(u64::MAX);
 		let manifest = &read.manifest;
 		let mut spaces = spaces.to_vec();
 		spaces.sort_unstable();
@@ -250,7 +251,7 @@ impl Library {
 			(PLUGIN_ID, vec![Value::Text(manifest.id.clone())]),
 			(AUTHOR_KEY, vec![Value::Text(read.author.to_text())]),
 			(VERSION, vec![Value::Text(manifest.version.clone())]),
-			(PACKAGE, vec![Value::Blob(read.hash)]),
+			(PACKAGE, vec![Value::content_of(read.hash, length)]),
 			(
 				GRANTED_SPACE,
 				spaces

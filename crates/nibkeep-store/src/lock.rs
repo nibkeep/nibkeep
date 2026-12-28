@@ -19,7 +19,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::StoreError;
+use crate::{LockFile, StoreError};
 
 /// How long opening waits for another stored log that holds the space alone, as while it
 /// opens it and puts it in order, which takes a moment: as long as SQLite waits for a lock.
@@ -31,20 +31,21 @@ const OPEN_TRY: Duration = Duration::from_millis(10);
 /// A space's lock, held shared or alone.
 #[derive(Debug)]
 pub(crate) struct SpaceLock {
-	file: File,
+	file: LockFile,
 	/// The gate, which a stored log locks while it changes its lock.
-	gate: File,
+	gate: LockFile,
 	/// Whether it is held alone now.
 	alone: Cell<bool>,
 }
 
-fn open(path: &Path) -> Result<File, StoreError> {
-	Ok(OpenOptions::new()
+fn open(path: &Path) -> Result<LockFile, StoreError> {
+	let file = OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
-		.open(path)?)
+		.open(path)?;
+	Ok(LockFile::new(file))
 }
 
 /// Holds a gate locked until it goes.

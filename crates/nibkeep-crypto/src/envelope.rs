@@ -9,9 +9,11 @@ use zeroize::Zeroizing;
 use crate::format::{self, TAG_LEN};
 use crate::{CryptoError, Key};
 
-const NONCE_LEN: usize = 24;
+/// The length of an envelope's nonce.
+pub const NONCE_LEN: usize = 24;
 
-/// Data encrypted with a [`Key`], with XChaCha20-Poly1305 and a random nonce.
+/// Data encrypted with a [`Key`], with XChaCha20-Poly1305 and a nonce: a random one, but for a
+/// key that is wrapped alike by all who wrap it ([`Envelope::seal_key_at`]).
 ///
 /// Opening an envelope needs the key and the same associated data that it was sealed
 /// with. In CBOR, an envelope is the array `[1, nonce, ciphertext]`.
@@ -37,6 +39,15 @@ impl Envelope {
 	) -> Self {
 		let mut nonce = [0; NONCE_LEN];
 		rng.fill_bytes(&mut nonce);
+		Self::seal_at(key, plaintext, associated_data, nonce)
+	}
+
+	fn seal_at(
+		key: &Key,
+		plaintext: &[u8],
+		associated_data: &[u8],
+		nonce: [u8; NONCE_LEN],
+	) -> Self {
 		let payload = Payload {
 			msg: plaintext,
 			aad: associated_data,
@@ -79,7 +90,21 @@ impl Envelope {
 		Self::seal(wrapping_key, key.expose_bytes(), associated_data, rng)
 	}
 
-	/// Unwraps a key wrapped with [`Envelope::seal_key`].
+	/// Wraps `key` with `wrapping_key` under a nonce that the caller knows, so that all who
+	/// wrap the key make the same envelope, and one who stores it can leave the nonce out. Only
+	/// for a nonce that one key alone is ever wrapped under, as one that comes from what names
+	/// the key's hash: a nonce used for two keys would give both away.
+	#[must_use]
+	pub fn seal_key_at(
+		wrapping_key: &Key,
+		key: &Key,
+		associated_data: &[u8],
+		nonce: [u8; NONCE_LEN],
+	) -> Self {
+		Self::seal_at(wrapping_key, key.expose_bytes(), associated_data, nonce)
+	}
+
+	/// Unwraps a key wrapped with [`Envelope::seal_key`] or [`Envelope::seal_key_at`].
 	///
 	/// # Errors
 	///
@@ -91,6 +116,25 @@ impl Envelope {
 }
 
 impl Envelope {
+	/// The envelope with this nonce and ciphertext, or `None` if the ciphertext is too short to
+	/// be one.
+	#[must_use]
+	pub fn from_parts(nonce: [u8; NONCE_LEN], ciphertext: Vec<u8>) -> Option<Self> {
+		(ciphertext.len() >= TAG_LEN).then_some(Self { nonce, ciphertext })
+	}
+
+	/// Its nonce.
+	#[must_use]
+	pub const fn nonce(&self) -> &[u8; NONCE_LEN] {
+		&self.nonce
+	}
+
+	/// Its ciphertext, which ends with the authentication tag.
+	#[must_use]
+	pub fn ciphertext(&self) -> &[u8] {
+		&self.ciphertext
+	}
+
 	/// How many bytes it holds: its nonce and its ciphertext.
 	#[must_use]
 	pub fn byte_len(&self) -> usize {
@@ -111,13 +155,7 @@ impl FromCbor for Envelope {
 		let nonce = nonce
 			.try_into()
 			.map_err(|_| cbor::Error::Expected(EXPECTED))?;
-		if ciphertext.len() < TAG_LEN {
-			return Err(cbor::Error::Expected(EXPECTED));
-		}
-		Ok(Self {
-			nonce,
-			ciphertext: ciphertext.to_vec(),
-		})
+		Self::from_parts(nonce, ciphertext.to_vec()).ok_or(cbor::Error::Expected(EXPECTED))
 	}
 }
 

@@ -2,7 +2,7 @@
 
 - **Version:** 1
 
-Two texts made apart from one base merge three ways: the base and two sides, ours and theirs. Every replica must find the same merge of the same three texts, so the merge depends on them alone, never on time or on the device. This specification says how. A tree's update merges text files this way ([technical design](../Technical-design.md#152-merging-text)), and so does undoing a revision.
+Two texts made apart from one base merge three ways: the base and two sides, ours and theirs. Every replica must find the same merge of the same three texts, so the merge depends on them alone, never on time or on the device. This specification says how. A pull merges text files this way ([technical design](../Technical-design.md#158-merging-text)), and so does undoing a revision.
 
 ## 1. Tokens
 
@@ -52,7 +52,7 @@ their text
 - A text between markers that is not empty and does not end with a line feed gets one.
 - A marker with an empty label is the seven characters alone.
 
-A tree's files take the labels `ours`, `original` and `theirs`.
+Files in a place take the labels `ours`, `original` and `theirs`.
 
 ## 5. Test vectors
 

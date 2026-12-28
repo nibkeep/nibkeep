@@ -472,7 +472,9 @@ fn a_bad_wrapped_key_does_not_block_a_good_one() {
 			.laptop
 			.log
 			.wrapped_keys()
-			.all(|(_, key)| key != &garbage)
+			.infallible()
+			.iter()
+			.all(|(_, key)| *key != garbage)
 	);
 }
 
@@ -538,7 +540,9 @@ fn a_purged_value_is_gone_everywhere_and_what_it_replaced_stays_replaced() {
 			device
 				.log
 				.wrapped_keys()
-				.all(|(statement, _)| statement != new)
+				.infallible()
+				.iter()
+				.all(|(statement, _)| *statement != new)
 		);
 	}
 

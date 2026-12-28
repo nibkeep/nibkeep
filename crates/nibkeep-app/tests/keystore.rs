@@ -34,6 +34,7 @@ static APP: App = App {
 	name: "Example",
 	keystore: hook,
 	secrets: None,
+	thumbnailer: None,
 	let_go: || {},
 };
 

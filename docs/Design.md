@@ -93,7 +93,7 @@ These and their numbers are working targets, to be revisited with real use.
 
 - **Public publishing or social networking.** Data is shared with chosen people; publishing is an export.
 - **Internet scale.** NibKeep is for a household or an extended family: up to 20 people, 50 devices, 10 TB and 10 million entities per space.
-- **A general-purpose file system.** NibKeep is not mounted as a POSIX drive, and apps do not work on files inside it. It can keep the history of a chosen folder, as version control does, with the files left in place ([trees](Technical-design.md#15-trees)). A read-only export view may come later.
+- **A general-purpose file system.** NibKeep is not mounted as a POSIX drive, and apps do not work on files inside it. It can keep the history of a chosen folder, as version control does, or in step on several devices, as a cloud drive does, with the files left in place ([files and folders](Technical-design.md#15-files-and-folders)). A read-only export view may come later.
 - **Real-time co-editing of long documents**, as in Google Docs, at least initially.
 - **Full nodes on microcontrollers.** ESP32-class devices (about 520 KB of RAM) are thin clients.
 - **Media editing.** NibKeep stores and organizes; other apps edit photos and videos.
@@ -153,7 +153,7 @@ People do not fill in forms at a family dinner, so capture comes first and struc
 - Where data is stored means nothing. Names are labels, not identities, so they cannot collide.
 - Folders, albums and categories are *views* computed from metadata; users define many and switch freely.
 - An entity can be in any number of views and collections.
-- In a *tree*, a folder whose history NibKeep keeps, a file's path is a field like its name: build tools need it, and it can change without changing the file ([trees](Technical-design.md#15-trees)).
+- A file or folder has one *home*, the folder it is in on a disk, as build tools and other apps need paths. It is a field like its name, and can change without changing the file. Any number of albums may show the file besides ([files and folders](Technical-design.md#15-files-and-folders)).
 
 ### P7. One data model, many apps
 
@@ -350,7 +350,7 @@ flowchart LR
 
 The file's storage policy sets how many copies must exist and whether a device keeps its copy in NibKeep's store or where the file already is ([6.8](#68-device-roles-and-storage-policies)).
 
-NibKeep writes into a person's own folders only when asked, as for a checkout or a tree, and can export everything to an ordinary folder tree. Other apps reach the files as they reach a cloud drive's: a NibKeep app offers them through the platform's file provider, in every file picker and "Save to" menu ([6.11](#611-apps-on-one-library)).
+NibKeep writes into a person's own folders only when asked, as for a checkout or a folder that they keep there, and can export everything to an ordinary folder tree. Other apps reach the files as they reach a cloud drive's: a NibKeep app offers them through the platform's file provider, in every file picker and "Save to" menu ([6.11](#611-apps-on-one-library)).
 
 ### 6.5 History and deletion
 
@@ -362,7 +362,7 @@ Each space keeps an append-only log of changes, so any past state can be rebuilt
   - A space purges only its own keys. The app names the other spaces it holds that keep the content; admins of spaces it cannot see purge their own copies.
   - Unedited plain copies that NibKeep wrote are deleted; originals it knows of are listed and left in place.
 - **Archive nodes and backups wait** 30 days, unless their owner says otherwise, before destroying purged content, so no mistake or infected device can wipe data everywhere at once. Meanwhile the content is hidden, and the copy's owner can stop the purge or end the wait sooner. A purge says first which copies wait, and until when ([copies that wait](Technical-design.md#911-copies-that-wait)).
-- All metadata history and all originals are kept forever. Blob history is costly, so intermediate file versions are to be thinned out *(planned)* by storage policy, for example hourly, then daily, then weekly, as Time Machine does. Trees are exempt, and any version can be pinned.
+- All metadata history and all originals are kept forever. So is every version of a file, unless a policy that a person sets says otherwise *(planned)*, as for a video rendered again and again. Versions of one file share what they have in common, and old ones are packed together, so keeping them costs little.
 
 ### 6.6 Views and collections
 
@@ -436,7 +436,7 @@ The 3-2-1 rule is a common baseline for important data: three copies, on two kin
 - **Size is a hint, not the rule.** A downloaded film and a 4K video of a child's first steps are both large, but only the film is replaceable, so default rules look at origin. A file of unknown origin larger than 1 GiB (configurable) prompts "Can you get this again?", and the answer covers its source folder.
 - **Keeping the promise.** Each device records which blobs it holds and when it last verified them. NibKeep shows unmet policies ("312 photos have only one copy") and copies data where roles want it. Before removing a copy, it checks that enough others exist right now, not just in its records, as git-annex does.
 - **Metadata** is on every device of its space anyway, so a policy only adds where copies must be, such as outside the home.
-- **Old versions.** Originals are kept forever; the policy sets how intermediate versions are thinned ([6.5](#65-history-and-deletion)).
+- **Old versions** *(planned)*. Every version is kept; a policy may keep fewer ([6.5](#65-history-and-deletion)).
 
 ### 6.9 Secrets
 
@@ -570,7 +570,7 @@ What needs protecting: family media, personal knowledge, secrets, and the histor
 | User | Someone who uses NibKeep: with devices, in spaces, signing changes |
 | Blob | Immutable bytes identified by their BLAKE3 hash |
 | File | An entity whose versions point to blobs |
-| Tree | A folder whose files NibKeep tracks by path, with every version, as version control does |
+| Place | A folder of a space on a device's disk, kept in step by itself or by commits |
 | Derived data | Data recomputable from originals: thumbnails, indexes, embeddings |
 | View | A saved query plus a presentation (list, table, gallery, folder tree…) |
 | Collection | A hand-curated set or ordered list |

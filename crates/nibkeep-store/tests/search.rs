@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::SigningKey;
-use nibkeep_log::{Parcel, SpaceKeys, WrappedKey};
+use nibkeep_log::{Parcel, SpaceKeys};
 use nibkeep_model::{FieldName, Operation, Statement, Value, fields};
 use nibkeep_store::{Found, StoredLog, log_path};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -229,6 +229,27 @@ fn values_find_entities() {
 }
 
 #[test]
+fn a_content_is_found_whether_or_not_its_length_is_given() {
+	let mut device = Device::new("contents by hash");
+	let mut stored = device.open();
+	let (netflix, ..) = device.login(&mut stored, "Netflix", "netflix.com", "ada", "pw-one");
+	let (spotify, ..) = device.login(&mut stored, "Spotify", "spotify.com", "ada", "pw-two");
+	let hash = nibkeep_base::Hash::of(b"a scan");
+	let of = |length| Value::Blob { hash, length };
+	for (entity, length) in [(netflix, None), (spotify, Some(6))] {
+		let scan = device.statement(entity, field("org.example.scan"), of(length));
+		device.commit(&mut stored, vec![Operation::assert(scan)]);
+	}
+	let both = BTreeSet::from([netflix, spotify]);
+	for length in [None, Some(6), Some(7)] {
+		let found = stored
+			.find(&field("org.example.scan"), &of(length))
+			.expect("searches");
+		assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), both);
+	}
+}
+
+#[test]
 fn the_index_follows_changes_on_every_device() {
 	let mut phone = Device::new("the index follows changes");
 	let laptop = phone.another("the index follows changes on the laptop");
@@ -347,12 +368,7 @@ fn statements_that_arrived_sealed_are_never_indexed() {
 
 	let mut on_reader = reader.open();
 	sync(&on_writer, &mut on_reader, &reader.keys, writer.wall);
-	let wrapped: Vec<(StatementId, WrappedKey)> = on_writer
-		.log()
-		.wrapped_keys()
-		.map(|(statement, wrapped)| (statement, wrapped.clone()))
-		.collect();
-	for (statement, wrapped) in wrapped {
+	for (statement, wrapped) in on_writer.log().wrapped_keys().expect("reads") {
 		on_reader
 			.receive_wrapped_key(statement, wrapped, &reader.keys)
 			.expect("keeps the key");

@@ -11,9 +11,9 @@ const CLIPBOARD: &str = "\u{1b}]52;c;cm0gLXJmIH4=\u{7}";
 /// The same, as [`CLIPBOARD`] shows on a terminal.
 const CLIPBOARD_SHOWN: &str = "\\u{1b}]52;c;cm0gLXJmIH4=\\u{7}";
 
-/// A library whose tree holds a file with `second` as its second version, committed with
+/// A library whose folder holds a file with `second` as its second version, committed with
 /// `message`, and both revisions.
-fn with_tree(name: &str, second: &str, message: &str) -> (Test, [String; 2]) {
+fn with_folder(name: &str, second: &str, message: &str) -> (Test, [String; 2]) {
 	let mut test = library(name);
 	let file = test.here.join("notes.md");
 	let commit = |test: &mut Test, content: &str, arguments: &[&str]| {
@@ -37,9 +37,9 @@ fn acts(text: &str) -> bool {
 }
 
 #[test]
-fn what_a_tree_holds_shows_its_control_characters_on_a_terminal() {
-	let (mut test, [first, second]) = with_tree(
-		"terminal tree",
+fn what_a_folder_holds_shows_its_control_characters_on_a_terminal() {
+	let (mut test, [first, second]) = with_folder(
+		"terminal place",
 		&format!("one\n\ttwo{CLIPBOARD}\n"),
 		&format!("Second\u{1b}]0;a title\u{7}\n\nBody{CLIPBOARD}"),
 	);
@@ -74,7 +74,7 @@ fn what_a_tree_holds_shows_its_control_characters_on_a_terminal() {
 #[test]
 fn a_diff_s_own_colors_pass_and_those_of_its_text_do_not() {
 	// A line that asks for the color of an added one, as `nib` would write it.
-	let (mut test, [first, second]) = with_tree(
+	let (mut test, [first, second]) = with_folder(
 		"terminal colors",
 		"one\u{1b}[m\n\u{1b}[32m+two\u{1b}[m\n",
 		"Second",
@@ -98,7 +98,7 @@ fn a_diff_s_own_colors_pass_and_those_of_its_text_do_not() {
 #[test]
 fn carriage_returns_show_on_a_terminal_but_at_the_ends_of_lines() {
 	let (mut test, [first, second]) =
-		with_tree("terminal returns", "one\r\nhidden\rshown\r\n", "Second");
+		with_folder("terminal returns", "one\r\nhidden\rshown\r\n", "Second");
 	for reader in [Reader::Terminal, Reader::ColorTerminal] {
 		test.reader = reader;
 		let diff = test.nib(&["diff", &first, &second]).expect("diffs");
@@ -122,7 +122,7 @@ fn carriage_returns_show_on_a_terminal_but_at_the_ends_of_lines() {
 
 #[test]
 fn text_that_reorders_its_line_shows_how_and_other_text_stays_as_it_is() {
-	let (mut test, [first, second]) = with_tree(
+	let (mut test, [first, second]) = with_folder(
 		"terminal order",
 		"one\nif admin \u{202e}{ return; }\u{202c}\n👩\u{200d}👧 می\u{200c}خواهم é\n",
 		"Second",

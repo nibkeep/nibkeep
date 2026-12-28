@@ -11,13 +11,16 @@ mod engines;
 mod error;
 mod info;
 mod library;
+mod live_places;
 mod network;
 mod place;
 pub mod plugins;
 pub mod pointer;
+mod power;
 mod recovery_file;
 mod rename;
 mod role;
+mod watch;
 
 pub use background::{
 	Background, BackgroundOptions, BackgroundState, ask_to_sync, ask_to_sync_each,
@@ -63,6 +66,16 @@ pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
 pub use library::moving::{Behind, MoveHistory, MovePreview, MoveSecrets};
+pub use library::packs::{PackMade, PacksTended};
+pub use library::places::{
+	BlameLine, BrowsedFolders, Change, CloneFolder, Commit, Committed, CommittedFolder,
+	CopiesRemoved, CutShort, DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere,
+	FolderLogEntry, FolderPoint, FolderSecrets, GitReader, GitRepository, InOpenFolder, Keeping,
+	KeptInStep, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode,
+	PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
+	RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview,
+	TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
+};
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
 	Policy, PolicyCheck, PolicyCount, PolicyEdit, Rule, STORAGE_POLICY, STORAGE_RULE,
@@ -81,14 +94,7 @@ pub use library::taking::{Here, KnownSpace, NewDevice, SpaceHolder, SpaceRequest
 pub use library::thumbnails::{
 	MOST_PICTURE_BYTES, Thumbnail, ThumbnailCounts, ThumbnailOf, Thumbnailer, ThumbnailsMade,
 };
-pub use library::trees::{
-	BlameLine, Change, CloneFolder, Commit, Committed, CopiesRemoved, CutShort, DIFF_CONTEXT,
-	FileDiff, GitRepository, InTree, MadeSecret, RecordedRepository, Resolution, Resolved,
-	Reverted, StageHolds, StartPreview, ToClone, Tree, TreeChange, TreeClash, TreeConflict,
-	TreeEntry, TreeEntryKind, TreeLogEntry, TreePoint, TreeSecrets, TreeStage, TreeStages,
-	TreeStarted, TreeStatus, Updated, Written, is_safe_tree_path, tree_path_at,
-};
-pub use library::verify::{Problem, Report, SpaceReport};
+pub use library::verify::{Problem, Report, SavesReport, SpaceReport};
 pub use library::waiting::{
 	DAY, DEFAULT_WAIT_DAYS, MOST_WAIT_DAYS, WaitingCopy, WaitingOn, WaitingPurge, backup_wait_days,
 	wait_days,
@@ -96,13 +102,15 @@ pub use library::waiting::{
 pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
+pub use live_places::LivePass;
 pub use network::{
 	Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired, RemovalPass, Showing,
 	SyncedWith, Waiting, WrongTry, answer, answer_connection, invite, invite_closed, join,
 	join_space, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
-pub use nibkeep_crypto::PassphraseParams;
+pub use nibkeep_crypto::{KeyId, PassphraseParams};
+pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
 pub use nibkeep_log::list::Member;
@@ -131,5 +139,7 @@ pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unl
 pub use nibkeep_net::{
 	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
 };
-pub use nibkeep_store::{Damage, Repaired, Ticks, holds_words};
+pub use nibkeep_store::{
+	Damage, Looks, Repaired, RepairedBlobs, Save, SaveId, Saved, SavedContent, Ticks, holds_words,
+};
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

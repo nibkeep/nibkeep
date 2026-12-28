@@ -77,8 +77,20 @@ pub trait Holder {
 		Ok(())
 	}
 
+	/// Learns which spaces this side and `peer` sync, before the first of them. By default it
+	/// does nothing.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), Self::Error> {
+		let _ = (peer, spaces);
+		Ok(())
+	}
+
 	/// Readies a space for its sync, before [`Holder::holdings`]: a replica brings its own
-	/// account of what it holds up to date here. One that keeps no account has nothing to do.
+	/// account of what it holds up to date here, and its records of drafts. One that keeps
+	/// neither has nothing to do.
 	///
 	/// # Errors
 	///
@@ -115,8 +127,9 @@ pub trait Holder {
 
 	/// The sealed blobs of a space that the replica asks `peer` for, at most `most` of them:
 	/// those it keeps and lacks, of which `peer`'s account lists a copy, or all of them if it
-	/// keeps no account of `peer` in the space; none of `asked`, which it asked `peer` for
-	/// before in this sync of the space. Asked once what came of the space is saved.
+	/// keeps no account of `peer` in the space, and the parts of records of drafts that it
+	/// lacks; none of `asked`, which it asked `peer` for before in this sync of the space.
+	/// Asked once what came of the space is saved.
 	///
 	/// # Errors
 	///
@@ -192,13 +205,18 @@ pub trait Holder {
 		Ok(vec![None; challenges.len()])
 	}
 
-	/// An accepted change with its sealed payload and wrapped keys, as far as the replica
-	/// has them.
+	/// An accepted change with its sealed payload, its recipe and its wrapped keys, as far as
+	/// the replica has them and sends them to `peer`.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the data cannot be read.
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, Self::Error>;
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, Self::Error>;
 
 	/// A sealed blob that the replica holds, with its size in bytes.
 	///
@@ -285,6 +303,29 @@ pub trait Holder {
 	/// Returns an error if the data cannot be written.
 	fn receive_account(&mut self, space: SpaceId, page: Vec<u8>) -> Result<bool, Self::Error> {
 		let _ = (space, page);
+		Ok(false)
+	}
+
+	/// The encoding of a record of drafts that the replica keeps, by the hash of its encoding;
+	/// `None` if it no longer keeps it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, Self::Error> {
+		let _ = (space, id);
+		Ok(None)
+	}
+
+	/// Takes a record of drafts from the other replica, and returns whether it kept it: only
+	/// in the personal space, one that its author signed, a replica of the user's, and later
+	/// than the one that it keeps of the same drafts.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be written.
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, Self::Error> {
+		let _ = (space, record);
 		Ok(false)
 	}
 
@@ -466,6 +507,8 @@ fn initiate_with<T: Transport, H: Holder>(
 	{
 		return Err(SyncError::protocol("spaces that were not offered"));
 	}
+	let agreed: BTreeSet<SpaceId> = agreed.into_iter().collect();
+	(holder.agreed(&peer, &agreed)).map_err(SyncError::holder)?;
 	let mut spaces = Vec::new();
 	for space in agreed {
 		spaces.push(sync_space(transport, holder, (space, &peer))?);
@@ -691,6 +734,7 @@ fn respond_with<T: Transport, H: Holder>(
 		.filter(|space| shared.contains(space))
 		.collect();
 	SyncMessage::Spaces(agreed.iter().copied().collect()).send(transport)?;
+	(holder.agreed(&peer, &agreed)).map_err(SyncError::holder)?;
 	let mut synced = Synced {
 		peer,
 		spaces: Vec::new(),
@@ -931,7 +975,7 @@ fn send_item<T: Transport, H: Holder>(
 	}
 	match holding {
 		Holding::Change { id, .. } => {
-			if let Some(parcel) = holder.parcel(space, *id).map_err(SyncError::holder)? {
+			if let Some(parcel) = (holder.parcel(space, peer, *id)).map_err(SyncError::holder)? {
 				SyncMessage::Item(space, Item::Change(Box::new(parcel))).send(transport)?;
 				sent.changes += 1;
 			}
@@ -947,6 +991,11 @@ fn send_item<T: Transport, H: Holder>(
 		Holding::Account { id, .. } => {
 			if let Some(page) = holder.account(space, id).map_err(SyncError::holder)? {
 				SyncMessage::Item(space, Item::Account(page)).send(transport)?;
+			}
+		}
+		Holding::Drafts { id, .. } => {
+			if let Some(record) = holder.drafts(space, id).map_err(SyncError::holder)? {
+				SyncMessage::Item(space, Item::Drafts(record)).send(transport)?;
 			}
 		}
 	}
@@ -1020,6 +1069,11 @@ fn receive_item<T: Transport, H: Holder>(
 		Item::Account(page) => {
 			holder
 				.receive_account(space, page)
+				.map_err(SyncError::holder)?;
+		}
+		Item::Drafts(record) => {
+			holder
+				.receive_drafts(space, record)
 				.map_err(SyncError::holder)?;
 		}
 	}

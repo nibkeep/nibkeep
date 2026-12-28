@@ -67,10 +67,11 @@ impl Library {
 		self.check_not_revoked(space)?;
 		let mut records = Vec::with_capacity(attached_to.len());
 		{
-			let state = self.space(space)?.stored.log().state();
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
 			for &record in attached_to {
 				let canonical = state.canonical(record)?;
-				if state.is_deleted(canonical)? || state.types(canonical)?.is_empty() {
+				if stored.is_gone(canonical)? || state.types(canonical)?.is_empty() {
 					return Err(NodeError::NoEntity(record.to_string()));
 				}
 				records.push(canonical);
@@ -97,10 +98,10 @@ impl Library {
 		};
 		// An ordinary copy here, or a file anywhere that holds the content, as the space says.
 		let open = self.space(space)?;
-		let unprotected_copy = open.stored.holds_ordinary_blob(&content)
+		let unprotected_copy = open.holds_ordinary(&content)?
 			|| !open
 				.stored
-				.find(&CONTENT, &Value::Blob(content))?
+				.find(&CONTENT, &Value::content(content))?
 				.is_empty();
 		let media_type = infer::get(&reading.head).map(|kind| kind.mime_type().to_owned());
 		let size = reading.size;
@@ -110,7 +111,10 @@ impl Library {
 		if !name.trim().is_empty() {
 			values.push(NewValue::new(fields::NAME, Value::Name(Name::new(name))));
 		}
-		values.push(NewValue::new(SECRET_CONTENT, Value::Blob(content)));
+		values.push(NewValue::new(
+			SECRET_CONTENT,
+			Value::content_of(content, size),
+		));
 		if let Some(media_type) = &media_type {
 			values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 		}
@@ -160,7 +164,7 @@ impl Library {
 		content: &Hash,
 	) -> Result<impl Read + use<>, NodeError> {
 		let stored = &self.space(space)?.stored;
-		if !stored.holds_blob(content) {
+		if !stored.holds_blob(content)? {
 			let name = name.map_or_else(|| file.to_string(), str::to_owned);
 			return Err(NodeError::NoCopyHere(name));
 		}
@@ -225,7 +229,8 @@ impl Library {
 		if !self.secrets_unlocked(space) {
 			return Err(NodeError::SecretsLocked);
 		}
-		let state = self.space(space)?.stored.log().state();
+		let stored = &self.space(space)?.stored;
+		let state = stored.log().state();
 		let file = state.canonical(file)?;
 		let name = state
 			.current(file, &fields::NAME)?
@@ -236,16 +241,16 @@ impl Library {
 		if !state.types(file)?.contains(&SECRET_FILE) {
 			return Err(NodeError::NotSecretFile(described()));
 		}
-		if state.is_deleted(file)? {
+		if stored.is_gone(file)? {
 			return Err(NodeError::Deleted(described()));
 		}
 		let content = state
 			.current(file, &SECRET_CONTENT)?
 			.iter()
-			.filter(|statement| matches!(statement.value, Value::Blob(_)))
+			.filter(|statement| matches!(statement.value, Value::Blob { .. }))
 			.min_by_key(|statement| statement.id)
 			.and_then(|statement| match statement.value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			})
 			.ok_or_else(|| NodeError::NoContent(described()))?;

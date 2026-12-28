@@ -133,7 +133,7 @@ fn a_new_replica_records_its_version_and_the_program_that_made_it() {
 	let directory = library("new");
 	let (version, programs) = read(&engines(&directory));
 	assert_eq!(version, REPLICA_VERSION);
-	assert_eq!(REPLICA_VERSION, 1);
+	assert_eq!(REPLICA_VERSION, 2);
 	// Made at the time that the library was made at.
 	assert_eq!(
 		programs,
@@ -146,7 +146,7 @@ fn opening_records_the_program_at_most_once_a_day() {
 	let directory = library("once a day");
 	// Opened just now: opening again the same day writes nothing.
 	let today = Value::Array(vec![
-		integer(1),
+		integer(REPLICA_VERSION),
 		Value::Array(vec![entry(
 			PROGRAM,
 			REPLICA_VERSION,
@@ -162,7 +162,7 @@ fn opening_records_the_program_at_most_once_a_day() {
 	write_engines(
 		&directory,
 		&Value::Array(vec![
-			integer(1),
+			integer(REPLICA_VERSION),
 			Value::Array(vec![entry(
 				PROGRAM,
 				REPLICA_VERSION,
@@ -181,7 +181,7 @@ fn opening_records_the_program_at_most_once_a_day() {
 	write_engines(
 		&directory,
 		&Value::Array(vec![
-			integer(1),
+			integer(REPLICA_VERSION),
 			Value::Array(vec![entry(PROGRAM, REPLICA_VERSION, "0.0.1", wall())]),
 		]),
 	);
@@ -197,7 +197,7 @@ fn opening_records_the_program_at_most_once_a_day() {
 	write_engines(
 		&directory,
 		&Value::Array(vec![
-			integer(1),
+			integer(REPLICA_VERSION),
 			Value::Array(vec![entry(PROGRAM, REPLICA_VERSION, "0.0.2", wall())]),
 		]),
 	);
@@ -216,16 +216,16 @@ fn opening_keeps_the_other_programs_and_what_it_does_not_know() {
 	// this one, and an item after the programs.
 	let passwords = Value::Array(vec![
 		"Passwords".into(),
-		integer(1),
+		integer(REPLICA_VERSION),
 		"0.0.9".into(),
 		integer(5),
 		"a later item".into(),
 	]);
-	let editor = entry("Editor", 1, "0.0.8", 6);
+	let editor = entry("Editor", REPLICA_VERSION, "0.0.8", 6);
 	write_engines(
 		&directory,
 		&Value::Array(vec![
-			integer(1),
+			integer(REPLICA_VERSION),
 			Value::Array(vec![passwords.clone(), editor.clone()]),
 			"a later item".into(),
 		]),
@@ -238,7 +238,7 @@ fn opening_keeps_the_other_programs_and_what_it_does_not_know() {
 	assert_eq!(items.len(), 3, "{written:?}");
 	assert_eq!(items[2], "a later item".into());
 	let (version, programs) = read(&written);
-	assert_eq!(version, 1);
+	assert_eq!(version, REPLICA_VERSION);
 	assert_eq!(programs.len(), 3, "{programs:?}");
 	assert_eq!(programs[0], passwords, "kept as it was");
 	assert_eq!(programs[1], editor, "kept as it was");
@@ -250,12 +250,12 @@ fn opening_keeps_the_other_programs_and_what_it_does_not_know() {
 }
 
 #[test]
-fn a_replica_without_an_engines_file_is_of_the_first_version() {
+fn a_replica_without_an_engines_file_is_of_the_first_version_and_raised() {
 	let directory = library("without");
 	fs::remove_file(engines_path(&directory)).expect("removes");
 	drop(Library::open(&directory, &unlocker()).expect("opens"));
 	let (version, programs) = read(&engines(&directory));
-	assert_eq!(version, 1);
+	assert_eq!(version, REPLICA_VERSION);
 	assert_eq!(
 		programs.iter().map(untimed).collect::<Vec<_>>(),
 		[untimed(&entry(PROGRAM, REPLICA_VERSION, ENGINE_VERSION, 0))]
@@ -310,10 +310,76 @@ fn a_replica_of_a_later_version_is_neither_opened_nor_written() {
 }
 
 #[test]
+fn a_replica_of_the_version_before_waits_until_every_program_reads_this_one() {
+	let directory = library("waits");
+	let closed = Library::open(&directory, &unlocker())
+		.expect("opens")
+		.close();
+	let before = |programs: Vec<Value>| Value::Array(vec![integer(1), Value::Array(programs)]);
+	write_engines(
+		&directory,
+		&before(vec![
+			entry("Passwords", 1, "0.4.0", 5),
+			entry(PROGRAM, 1, "0.4.0", 6),
+			entry("Editor", 1, "0.4.0", 7),
+		]),
+	);
+	let untouched = files(&directory);
+	let waits = |refused: Result<(), NodeError>, older: &[&str]| {
+		assert!(
+			matches!(&refused, Err(NodeError::OlderPrograms(programs)) if programs == older),
+			"{refused:?}"
+		);
+	};
+	waits(
+		Library::protection(&directory).map(drop),
+		&["Passwords", "Editor"],
+	);
+	waits(
+		Library::open(&directory, &unlocker()).map(drop),
+		&["Passwords", "Editor"],
+	);
+	waits(closed.open().map(drop), &["Passwords", "Editor"]);
+	// Only that this program reads the new version was written, for the others to find.
+	let (version, programs) = read(&engines(&directory));
+	assert_eq!(version, 1);
+	assert_eq!(programs.len(), 3, "{programs:?}");
+	assert_eq!(
+		untimed(&programs[1]),
+		untimed(&entry(PROGRAM, REPLICA_VERSION, ENGINE_VERSION, 0))
+	);
+	let is_engines = |path: &Path| {
+		path.file_name()
+			.is_some_and(|name| name.to_string_lossy().starts_with("engines."))
+	};
+	let mut others = files(&directory);
+	others.retain(|path, _| !is_engines(path));
+	let mut were = untouched;
+	were.retain(|path, _| !is_engines(path));
+	assert_eq!(others, were, "nothing else was written");
+
+	// One is updated, and the person says that the other is gone.
+	write_engines(
+		&directory,
+		&before(vec![
+			entry("Passwords", REPLICA_VERSION, "0.5.0", 8),
+			entry("Editor", 1, "0.4.0", 7),
+		]),
+	);
+	assert!(!Library::program_gone(&directory, "Notes").expect("reads"));
+	assert!(Library::program_gone(&directory, "Editor").expect("writes"));
+	drop(Library::open(&directory, &unlocker()).expect("opens"));
+	let (version, programs) = read(&engines(&directory));
+	assert_eq!(version, REPLICA_VERSION);
+	assert_eq!(programs.len(), 2, "{programs:?}");
+	drop(closed.open().expect("opens again"));
+}
+
+#[test]
 fn a_program_that_cannot_record_itself_opens_all_the_same() {
 	let directory = library("cannot record");
 	let earlier = Value::Array(vec![
-		integer(1),
+		integer(REPLICA_VERSION),
 		Value::Array(vec![entry(
 			PROGRAM,
 			REPLICA_VERSION,

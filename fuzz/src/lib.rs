@@ -20,9 +20,10 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::{BlobReader, DecryptionKey, Envelope, Key, SealedMessage};
 use nibkeep_keys::KeyFile;
+use nibkeep_log::drafts::DraftsRecord;
 use nibkeep_log::{
-	AccountPage, Change, Log, Parcel, Payload, SealedPayload, SpaceKeys, WrappedBlobKey,
-	WrappedChangeKey, WrappedKey,
+	AccountPage, Change, Log, Parcel, Payload, SealedPayload, SealedRecipe, SpaceKeys,
+	WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_model::{
 	FieldDef, FieldName, Languages, Operation, Qualifiers, Statement, Tag, TypeDef, TypeName, Value,
@@ -87,8 +88,8 @@ pub fn cbor(data: &[u8]) {
 // new numbers, and other bytes choose nothing.
 
 /// The parts of a space's log: changes, which a log of their space then receives,
-/// payloads, and keys; and changes with their sealed payloads and wrapped keys, which a log
-/// receives and opens with [`space_keys`].
+/// payloads, and keys; and changes with their sealed payloads, recipes and wrapped keys,
+/// which a log receives and opens with [`space_keys`].
 pub fn log(data: &[u8]) {
 	match data.split_first() {
 		Some((0, data)) => {
@@ -96,6 +97,7 @@ pub fn log(data: &[u8]) {
 				let parcel = Parcel {
 					change,
 					payload: None,
+					recipe: None,
 					keys: Vec::new(),
 				};
 				receive(parcel);
@@ -129,18 +131,33 @@ pub fn log(data: &[u8]) {
 				let _ = page.open(&space_keys());
 			}
 		}
+		Some((7, data)) => {
+			// A record of what a device has not committed, likewise.
+			if let Ok(record) = DraftsRecord::from_bytes(data) {
+				assert!(
+					record.to_bytes() == data,
+					"what is read writes out as it was read"
+				);
+				let _ = record.open(&space_keys());
+			}
+		}
 		_ => {}
 	}
 }
 
-/// Reads a change with its parts: the CBOR array `[change, payload or null, [keys]]`, in
-/// which only the change must be canonical.
+/// Reads a change with its parts: the CBOR array `[change, payload or null, [keys]]`, with
+/// the recipe after the keys if it has one, in which only the change must be canonical.
 fn read_parcel(data: &[u8]) -> Option<Parcel> {
 	let cbor::Value::Array(items) = cbor::decode(data).ok()? else {
 		return None;
 	};
-	let [change, payload, keys] = items.as_slice() else {
-		return None;
+	let (change, payload, keys, recipe) = match items.as_slice() {
+		[change, payload, keys] => (change, payload, keys, None),
+		[change, payload, keys, recipe] => {
+			let recipe = SealedRecipe::from_cbor(recipe).ok()?;
+			(change, payload, keys, Some(recipe))
+		}
+		_ => return None,
 	};
 	let payload = match payload {
 		cbor::Value::Null => None,
@@ -149,6 +166,7 @@ fn read_parcel(data: &[u8]) -> Option<Parcel> {
 	Some(Parcel {
 		change: Change::from_cbor(change).ok()?,
 		payload,
+		recipe,
 		keys: Vec::from_cbor(keys).ok()?,
 	})
 }
@@ -156,14 +174,16 @@ fn read_parcel(data: &[u8]) -> Option<Parcel> {
 /// Writes a change with its parts as [`read_parcel`] reads them.
 #[must_use]
 pub fn write_parcel(parcel: &Parcel) -> Vec<u8> {
-	cbor::encode(&cbor::Value::Array(vec![
+	let mut items = vec![
 		parcel.change.to_cbor(),
 		parcel
 			.payload
 			.as_ref()
 			.map_or(cbor::Value::Null, ToCbor::to_cbor),
 		cbor::Value::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
-	]))
+	];
+	items.extend(parcel.recipe.as_ref().map(ToCbor::to_cbor));
+	cbor::encode(&cbor::Value::Array(items))
 }
 
 /// Receives a change into a log of its space, and reads its payload.
@@ -240,6 +260,41 @@ pub fn crypto(data: &[u8]) {
 			}
 		}
 		_ => {}
+	}
+}
+
+/// A pack of old versions: what it gives for a content is as long as it says, and has the
+/// content's hash or is an error. It gives each content as a recipe of its own pieces does.
+pub fn pack(data: &[u8]) {
+	use nibkeep_versions::{Pack, Piece, Recipe};
+
+	let Ok(Some(pack)) = Pack::read(Cursor::new(data)) else {
+		return;
+	};
+	let mut comparing = pack.comparing(Cursor::new(data));
+	for (content, length) in pack.contents() {
+		let Ok(Some(reader)) = pack.reader(content, Cursor::new(data)) else {
+			continue;
+		};
+		assert_eq!(reader.len(), length);
+		// One that repeats its text may be far longer than the pack.
+		if length > 1 << 20 {
+			continue;
+		}
+		let mut bytes = Vec::new();
+		if { reader }.read_to_end(&mut bytes).is_ok() {
+			assert_eq!(bytes.len() as u64, length);
+			assert!(Hash::of(&bytes) == *content, "it was checked");
+		}
+		let itself = (length > 0).then_some(Piece::Taken {
+			content: 0,
+			start: 0,
+			length,
+		});
+		let named = itself.is_some().then_some(*content);
+		let recipe = Recipe::new(named.as_slice(), itself).expect("a recipe");
+		let same = comparing.gives(content, &recipe).expect("reads");
+		assert_eq!(same, Some(true), "it is the same as itself");
 	}
 }
 

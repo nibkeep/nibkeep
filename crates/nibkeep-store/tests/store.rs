@@ -218,7 +218,7 @@ fn a_purge_removes_the_key_from_the_disk() {
 	let mut setup = setup("purge");
 	let mut stored = open(&setup).expect("opens");
 	let password = commit_login(&mut setup, &mut stored);
-	let wrapped = cbor::to_vec(&stored.log().wrapped_keys_of(password)[0]);
+	let wrapped = cbor::to_vec(&keys_of(&stored, password)[0]);
 	assert!(on_disk(&setup.path, &wrapped), "the key is stored");
 
 	stored
@@ -237,7 +237,7 @@ fn a_purge_removes_the_key_from_the_disk() {
 	drop(stored);
 	let reopened = open(&setup).expect("opens again");
 	assert!(reopened.log().is_purged(password).expect("reads"));
-	assert_eq!(reopened.log().wrapped_keys_of(password), []);
+	assert_eq!(keys_of(&reopened, password), []);
 }
 
 #[test]
@@ -351,13 +351,12 @@ fn a_tampered_change_is_detected() {
 	drop(stored);
 
 	let connection = rusqlite::Connection::open(&setup.path).expect("opens");
-	let mut change: Vec<u8> = connection
-		.query_row("SELECT change FROM changes", [], |row| row.get(0))
+	let mut signature: Vec<u8> = connection
+		.query_row("SELECT signature FROM changes", [], |row| row.get(0))
 		.expect("a change");
-	let middle = change.len() / 2;
-	change[middle] ^= 1;
+	signature[7] ^= 1;
 	connection
-		.execute("UPDATE changes SET change = ?1", [change])
+		.execute("UPDATE changes SET signature = ?1", [signature])
 		.expect("changes the change");
 	drop(connection);
 	assert!(matches!(open(&setup), Err(StoreError::Damaged(_))));
@@ -414,12 +413,43 @@ fn garbage(rng: &mut TestRng) -> WrappedKey {
 	.expect("well-formed")
 }
 
+/// The wrapped record keys that a replica has for a secret statement.
+fn keys_of(stored: &StoredLog, statement: StatementId) -> Vec<WrappedKey> {
+	stored.log().wrapped_keys_of(statement).expect("reads")
+}
+
+#[test]
+fn a_space_whose_secrets_are_locked_opens_without_reading_their_keys() {
+	let mut setup = setup("keys of secrets not read");
+	let mut stored = open(&setup).expect("opens");
+	let secret = commit_login(&mut setup, &mut stored);
+	drop(stored);
+	let connection = rusqlite::Connection::open(&setup.path).expect("opens the file");
+	connection
+		.execute("UPDATE wrapped_keys SET wrapped_key = x'ff'", [])
+		.expect("damages the key");
+	drop(connection);
+
+	let locked_keys = locked(&setup.keys);
+	let stored = StoredLog::open(
+		&setup.path,
+		setup.space,
+		&locked_keys,
+		&nibkeep_testkit::storage_key(),
+		DRIFT,
+		[password()],
+	)
+	.expect("opens");
+	let read = stored.log().wrapped_keys_of(secret);
+	assert!(matches!(read, Err(StoreError::Damaged(_))), "{read:?}");
+}
+
 #[test]
 fn bad_wrapped_keys_leave_the_disk_with_the_log() {
 	let mut setup = setup("bad keys");
 	let mut writer = open(&setup).expect("opens");
 	let secret = commit_login(&mut setup, &mut writer);
-	let good = writer.log().wrapped_keys_of(secret)[0].clone();
+	let good = keys_of(&writer, secret).remove(0);
 	let changes: Vec<Parcel> = writer.log().parcels().expect("reads");
 	drop(writer);
 
@@ -453,17 +483,14 @@ fn bad_wrapped_keys_leave_the_disk_with_the_log() {
 	stored
 		.receive_wrapped_key(secret, good.clone(), &locked_keys)
 		.expect("keeps the key");
-	assert_eq!(stored.log().wrapped_keys_of(secret).len(), 4);
+	assert_eq!(keys_of(&stored, secret).len(), 4);
 
 	// Unlocked, the device drops the garbage, from the disk too.
 	stored.unlock_secrets(&setup.keys).expect("unlocks");
-	assert_eq!(
-		stored.log().wrapped_keys_of(secret),
-		std::slice::from_ref(&good)
-	);
+	assert_eq!(keys_of(&stored, secret), std::slice::from_ref(&good));
 	drop(stored);
 	let reopened = open(&setup).expect("opens again");
-	assert_eq!(reopened.log().wrapped_keys_of(secret), [good]);
+	assert_eq!(keys_of(&reopened, secret), [good]);
 	let values: Vec<Value> = reopened
 		.log()
 		.state()
@@ -608,11 +635,7 @@ fn a_purge_that_is_set_aside_deletes_nothing() {
 			.receive(parcel, &setup.keys, start() + 10_000)
 			.expect("takes");
 	}
-	let blob_keys: Vec<_> = laptop
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, key)| (*sealed, key.clone()))
-		.collect();
+	let blob_keys: Vec<_> = laptop.log().wrapped_blob_keys().expect("reads");
 	for (sealed, key) in blob_keys {
 		phone
 			.receive_blob_key(sealed, key, &setup.keys)
@@ -647,8 +670,14 @@ fn a_purge_that_is_set_aside_deletes_nothing() {
 		.receive(&purge, &setup.keys, start() + 40_000)
 		.expect("takes the purge");
 	assert!(laptop.log().is_set_aside(purge.id()).expect("reads"));
-	assert!(laptop.holds_blob(&content), "the photo stays");
+	assert!(
+		laptop.holds_blob(&content).expect("reads"),
+		"the photo stays"
+	);
 	drop(laptop);
 	let reopened = open(&setup).expect("opens again");
-	assert!(reopened.holds_blob(&content), "and stays on the disk");
+	assert!(
+		reopened.holds_blob(&content).expect("reads"),
+		"and stays on the disk"
+	);
 }

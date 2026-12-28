@@ -317,6 +317,8 @@ fn sync_for_a_while(folder: &str, end: Instant) -> Outcome {
 		quiet: Holding::QUIET,
 		appear_wait: Holding::APPEAR_WAIT,
 		check: Pace::DEFAULT,
+		git: None,
+		thumbnailer: None,
 		stop: &STOP,
 		now: &wall_millis,
 	};

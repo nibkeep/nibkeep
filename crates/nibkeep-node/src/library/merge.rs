@@ -32,7 +32,8 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		let operations = {
-			let state = self.space(space)?.stored.log().state();
+			let stored = &self.space(space)?.stored;
+			let state = stored.log().state();
 			for entity in [from, into] {
 				if !exists(state, entity)? {
 					return Err(NodeError::NoEntity(entity.to_string()));
@@ -44,7 +45,7 @@ impl Library {
 				if OWN_RECORDS.iter().any(|own| types.contains(own)) {
 					return Err(NodeError::OwnRecord(entity.to_string()));
 				}
-				if state.is_deleted(entity)? {
+				if stored.is_gone(entity)? {
 					return Err(NodeError::Deleted(entity.to_string()));
 				}
 			}
@@ -194,6 +195,7 @@ where
 			name: own_name(state, member)?,
 			types: Vec::new(),
 			via: None,
+			whereabouts: None,
 		});
 	}
 	merged.sort_by_cached_key(|listed| {

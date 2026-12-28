@@ -11,7 +11,7 @@ use nibkeep_model::{FieldDef, FieldName, Languages, Resolution, State, TypeName,
 use nibkeep_time::Day;
 
 use super::Library;
-use super::entities::{Listed, More, Searched, defines_types, display_name, resolve};
+use super::entities::{IsGone, Listed, More, Searched, defines_types, display_name, resolve};
 use crate::NodeError;
 
 /// The entities that link to an entity through one field.
@@ -62,9 +62,9 @@ impl Library {
 		limit: usize,
 	) -> Result<Vec<Links>, NodeError> {
 		let open = self.space(space)?;
-		open.stored.reading(|_| {
+		open.stored.reading(|stored| {
 			links_to(
-				open.stored.log().state(),
+				(stored.log().state(), &|entity| Ok(stored.is_gone(entity)?)),
 				&open.types,
 				&self.languages,
 				(entity, Some(day)),
@@ -89,9 +89,9 @@ impl Library {
 		limit: usize,
 	) -> Result<Vec<Links>, NodeError> {
 		let open = self.space(space)?;
-		open.stored.reading(|_| {
+		open.stored.reading(|stored| {
 			links_to(
-				open.stored.log().state(),
+				(stored.log().state(), &|entity| Ok(stored.is_gone(entity)?)),
 				&open.types,
 				&self.languages,
 				(entity, None),
@@ -135,13 +135,14 @@ impl Library {
 		let Some(&first) = first_participants.first() else {
 			return Ok(Vec::new());
 		};
+		let is_gone: &IsGone<'_> = &|entity| Ok(open.stored.is_gone(entity)?);
 		let mut same = BTreeSet::new();
 		for statement in state.referrers(first)? {
 			if statement.field != **first_role {
 				continue;
 			}
 			let candidate = state.canonical(statement.entity)?;
-			if same.contains(&candidate) || !may_link(state, candidate, first)? {
+			if same.contains(&candidate) || !may_link((state, is_gone), candidate, first)? {
 				continue;
 			}
 			let held = state.types(candidate)?;
@@ -172,14 +173,14 @@ impl Library {
 /// Whether an entity counts as linking to another: it is not deleted, defines no types, and
 /// is not the other entity, which an entity merged into the one it referred to would be.
 pub(crate) fn may_link<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	holder: EntityId,
 	entity: EntityId,
 ) -> Result<bool, NodeError>
 where
 	NodeError: From<S::Error>,
 {
-	Ok(holder != entity && !state.is_deleted(holder)? && !defines_types(state, holder)?)
+	Ok(holder != entity && !is_gone(holder)? && !defines_types(state, holder)?)
 }
 
 /// Whether one of the statements shown refers to the entity, or to one merged into it.
@@ -250,7 +251,7 @@ where
 /// through one entity that the page ends in, and those that stand for an entity found, while
 /// the page is not full.
 pub(crate) fn searched_through<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	(types, languages): (&Types, &Languages),
 	(hits, first): (&[EntityId], usize),
 	keep: &mut Keep<'_>,
@@ -267,12 +268,13 @@ where
 			name: display_name(state, types, languages, id)?,
 			types: kinds.into_iter().collect(),
 			via,
+			whereabouts: None,
 		})
 	};
 	// Every hit is seen, so that an origin or a checkout is never found, through links
 	// either.
 	let mut seen: BTreeSet<EntityId> = hits.iter().copied().collect();
-	let by_words = found_by_words(state, hits, &mut seen)?;
+	let by_words = found_by_words((state, is_gone), hits, &mut seen)?;
 	// The first entities kept, and how many are kept in all.
 	let mut found = Vec::new();
 	let mut kept = 0_usize;
@@ -318,7 +320,7 @@ where
 		Ok(new)
 	};
 	for (hit, _) in by_words {
-		let (stand_ins, linked) = linking_for_search(state, (types, &searched), hit)?;
+		let (stand_ins, linked) = linking_for_search((state, is_gone), (types, &searched), hit)?;
 		let both: Vec<EntityId> = stand_ins.iter().chain(&linked).copied().collect();
 		let listed_before = found.len();
 		let added = add(both, hit, (&mut found, &mut kept))?;
@@ -345,7 +347,7 @@ where
 			through = ordered.into_iter().map(|(_, entity)| entity).collect();
 		}
 		for stand_in in through {
-			let (_, linked) = linking_for_search(state, (types, &searched), stand_in)?;
+			let (_, linked) = linking_for_search((state, is_gone), (types, &searched), stand_in)?;
 			add(
 				linked.into_iter().collect(),
 				stand_in,
@@ -375,7 +377,7 @@ pub(crate) type Keep<'a> = dyn FnMut(EntityId, &BTreeSet<TypeName>) -> Result<bo
 /// not seen yet nor deleted, which it then sees; never an entity that defines types, nor a
 /// thumbnail, whose media type and way of making are no words of a picture.
 fn found_by_words<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	hits: &[EntityId],
 	seen: &mut BTreeSet<EntityId>,
 ) -> Result<Vec<(EntityId, BTreeSet<TypeName>)>, NodeError>
@@ -406,7 +408,7 @@ where
 			continue;
 		};
 		for file in super::files::found_at(state, (hit, &of))? {
-			if !seen.insert(file) || state.is_deleted(file)? {
+			if !seen.insert(file) || is_gone(file)? {
 				continue;
 			}
 			let kinds = state.types(file)?;
@@ -423,7 +425,7 @@ where
 /// those that link to it otherwise. Only those fields are read, through the index of
 /// references by field.
 fn linking_for_search<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	(types, searched): (&Types, &BTreeSet<FieldName>),
 	entity: EntityId,
 ) -> Result<(BTreeSet<EntityId>, BTreeSet<EntityId>), NodeError>
@@ -438,7 +440,7 @@ where
 			.is_some_and(|definition| definition.is_stands_for());
 		for statement in state.referrers_in(entity, field)? {
 			let holder = state.canonical(statement.entity)?;
-			if !may_link(state, holder, entity)? {
+			if !may_link((state, is_gone), holder, entity)? {
 				continue;
 			}
 			if stands_for {
@@ -456,7 +458,7 @@ where
 /// without one, on any day, as [`Library::links_to_on_any_day`] says; `limit` of each field,
 /// with the participants of relationships on `day`.
 pub(crate) fn links_to<S: Statements>(
-	state: &State<S>,
+	(state, is_gone): (&State<S>, &IsGone<'_>),
 	types: &Types,
 	languages: &Languages,
 	(entity, shown): (EntityId, Option<Day>),
@@ -470,7 +472,9 @@ where
 	let mut checked: BTreeSet<(EntityId, FieldName)> = BTreeSet::new();
 	for statement in state.referrers(entity)? {
 		let holder = state.canonical(statement.entity)?;
-		if !checked.insert((holder, statement.field.clone())) || !may_link(state, holder, entity)? {
+		if !checked.insert((holder, statement.field.clone()))
+			|| !may_link((state, is_gone), holder, entity)?
+		{
 			continue;
 		}
 		// A link counts on the days its field shows it, as any value does: on any day, as

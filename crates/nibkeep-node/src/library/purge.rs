@@ -13,9 +13,10 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, Value, fields};
-use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PATH};
+use nibkeep_std::{CHECKOUT, CONTENT, FOUND_ON, ORIGIN, PACK, PATH};
 
 use super::Library;
+use super::readable::Unreadable;
 use crate::NodeError;
 
 /// What a purge takes away: the statements of the values, current or past, and how many
@@ -62,11 +63,11 @@ pub struct Purge {
 	pub thumbnails: Vec<EntityId>,
 	/// The checkouts on this device of that content, ordered by path.
 	pub checkouts: Vec<PurgedCheckout>,
-	/// The copies on this device of trees' files whose version holds that content, ordered by
-	/// path ([technical design: trees]).
+	/// The copies on this device of folders' files whose version holds that content, ordered by
+	/// path ([technical design: places by commits]).
 	///
-	/// [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
-	pub tree_copies: Vec<PurgedCheckout>,
+	/// [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
+	pub place_copies: Vec<PurgedCheckout>,
 	/// Where files with that content were found, on which device, ordered by device and
 	/// path: their originals, which a purge leaves where they are.
 	pub originals: Vec<(EntityId, String)>,
@@ -86,7 +87,7 @@ struct ContentsPurged {
 	thumbnails: BTreeSet<EntityId>,
 }
 
-/// A copy on this device of content that a purge takes away: a checkout's, or a tree's file's.
+/// A copy on this device of content that a purge takes away: a checkout's, or a folder's file's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PurgedCheckout {
 	/// Where its copy is.
@@ -124,6 +125,34 @@ impl Library {
 		field: &FieldName,
 		value: Option<&Value>,
 	) -> Result<Purge, NodeError> {
+		self.find_purge(space, entity, field, value.map(std::slice::from_ref))
+	}
+
+	/// What purging these values of an entity's field together would take away, such as some
+	/// versions of a file, as [`Library::purgeable`] says for one.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Library::purgeable`]: [`NodeError::NoValue`] too if the entity
+	/// lacks one of the values, or none is given.
+	pub fn purgeable_values(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		field: &FieldName,
+		values: &[Value],
+	) -> Result<Purge, NodeError> {
+		self.find_purge(space, entity, field, Some(values))
+	}
+
+	/// What purging these values of a field would take away, or every value.
+	fn find_purge(
+		&self,
+		space: SpaceId,
+		entity: EntityId,
+		field: &FieldName,
+		values: Option<&[Value]>,
+	) -> Result<Purge, NodeError> {
 		let open = self.space(space)?;
 		// Values written before their field was secret are plain, and show; sealed ones
 		// show only once they are unlocked.
@@ -136,17 +165,20 @@ impl Library {
 		let log = open.stored.log();
 		let state = log.state();
 		let mut statements = Vec::new();
+		let mut lacking: Vec<&Value> = values.unwrap_or_default().iter().collect();
 		for entity in state.merged(state.canonical(entity)?)? {
 			for id in state.storage().of_field(entity, field)? {
 				let Some(statement) = state.statement(id)? else {
 					continue;
 				};
-				if value.is_none_or(|value| statement.value == *value) {
+				let is_named = |value: &Value| statement.value.is_same(value);
+				if values.is_none_or(|values| values.iter().any(is_named)) {
 					statements.push(id);
+					lacking.retain(|value| !is_named(value));
 				}
 			}
 		}
-		if statements.is_empty() {
+		if statements.is_empty() || !lacking.is_empty() {
 			return Err(NodeError::NoValue(field.clone()));
 		}
 		with_migrated_from(state, &mut statements)?;
@@ -170,14 +202,7 @@ impl Library {
 		let changes = log
 			.changes_to_purge(statements.iter().copied(), &open.keys)?
 			.len();
-		let blobs = contents
-			.iter()
-			.map(|content| {
-				log.blob_keys(content)
-					.filter(|(sealed, _)| log.is_secret_blob(sealed) == of_secrets)
-					.count()
-			})
-			.sum();
+		let blobs = log.sealed_of(&contents, of_secrets, &open.keys)?.len();
 		// Secret files have no checkouts; one of the same content is a file's, which stays.
 		let holding = if of_secrets {
 			Vec::new()
@@ -190,8 +215,8 @@ impl Library {
 			deleted: false,
 		};
 		let checkouts = holding.into_iter().map(purged_copy).collect();
-		let tree_copies = self.tree_copies_holding(space, &contents, of_secrets)?;
-		let tree_copies = tree_copies.into_iter().map(purged_copy).collect();
+		let place_copies = self.place_copies_holding(space, &contents, of_secrets)?;
+		let place_copies = place_copies.into_iter().map(purged_copy).collect();
 		let purged = state.canonical(entity)?;
 		let (also, originals) = also_and_originals(state, (purged, &holders), &thumbnails)?;
 		let elsewhere = self.spaces_holding(space, &contents, of_secrets)?;
@@ -206,7 +231,7 @@ impl Library {
 			also,
 			thumbnails: thumbnails.into_iter().collect(),
 			checkouts,
-			tree_copies,
+			place_copies,
 			originals: originals.into_iter().collect(),
 			waiting: self.waiting_copies(space)?,
 		})
@@ -232,7 +257,7 @@ impl Library {
 		let mut contents = BTreeSet::new();
 		for &id in statements.iter() {
 			if let Some(statement) = state.statement(id)?
-				&& let Value::Blob(content) = statement.value
+				&& let Value::Blob { hash: content, .. } = statement.value
 				&& !nibkeep_std::names_content_only(&statement.field)
 			{
 				contents.insert(content);
@@ -250,28 +275,21 @@ impl Library {
 		let storage = state.storage();
 		let mut seen: BTreeSet<StatementId> = statements.iter().copied().collect();
 		let mut made_of = BTreeSet::new();
-		for entity in storage.described()? {
-			for (field, ids) in storage.of_entity(entity)? {
+		for content in &contents {
+			for recorded in storage.holding(content)? {
+				let (id, field) = (recorded.statement.id, &recorded.statement.field);
 				// Content in a field of the other kind is sealed apart, and stays.
-				if secret_fields.contains(&field) != of_secrets {
+				if secret_fields.contains(field) != of_secrets {
 					continue;
 				}
-				for id in ids {
-					let Some(recorded) = storage.get(id)? else {
-						continue;
-					};
-					if let Value::Blob(content) = &recorded.statement.value
-						&& contents.contains(content)
-					{
-						if nibkeep_std::names_content_only(&field) {
-							made_of.insert(entity);
-						} else {
-							holders.insert(state.canonical(entity)?);
-						}
-						if seen.insert(id) {
-							statements.push(id);
-						}
-					}
+				let entity = recorded.statement.entity;
+				if nibkeep_std::names_content_only(field) {
+					made_of.insert(entity);
+				} else {
+					holders.insert(state.canonical(entity)?);
+				}
+				if seen.insert(id) {
+					statements.push(id);
 				}
 			}
 		}
@@ -292,30 +310,25 @@ impl Library {
 					}
 					if field == CONTENT
 						&& let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(picture) = recorded.statement.value
+						&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 					{
 						pictures.insert(picture);
 					}
 				}
 			}
 		}
-		if !pictures.is_empty() {
-			for entity in storage.described()? {
-				for (field, ids) in storage.of_entity(entity)? {
-					if secret_fields.contains(&field) {
-						continue;
-					}
-					for id in ids {
-						if !theirs.contains(&id)
-							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(held) = &recorded.statement.value
-						{
-							pictures.remove(held);
-						}
-					}
-				}
+		for picture in pictures {
+			if !super::behind::is_held(storage, &picture, secret_fields, &theirs)? {
+				contents.insert(picture);
 			}
-			contents.extend(pictures);
+		}
+		if !of_secrets {
+			for (statement, pack) in packs_going(&open.stored, statements)? {
+				if seen.insert(statement) {
+					statements.push(statement);
+				}
+				contents.extend(pack);
+			}
 		}
 		Ok(ContentsPurged {
 			contents,
@@ -346,7 +359,37 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Purge, NodeError> {
-		let mut purge = self.purgeable(space, entity, field, value)?;
+		let purge = self.purgeable(space, entity, field, value)?;
+		self.purge_found(space, purge, wall_millis, rng)
+	}
+
+	/// Purges these values of an entity's field for good, in one change, as [`Library::purge`]
+	/// does with one: where they are versions of a file, those that stay get another source
+	/// once, not after each.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Library::purgeable_values`] and [`Library::purge`].
+	pub fn purge_values(
+		&mut self,
+		space: SpaceId,
+		(entity, field): (EntityId, &FieldName),
+		values: &[Value],
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Purge, NodeError> {
+		let purge = self.purgeable_values(space, entity, field, values)?;
+		self.purge_found(space, purge, wall_millis, rng)
+	}
+
+	/// Purges what was found to go with the values that a person named.
+	fn purge_found(
+		&mut self,
+		space: SpaceId,
+		mut purge: Purge,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Purge, NodeError> {
 		self.check_not_revoked(space)?;
 		self.check_not_ai_agent("purge")?;
 		let (deleted, blobs) = self.purge_statements(
@@ -356,17 +399,38 @@ impl Library {
 			wall_millis,
 			rng,
 		)?;
-		for copy in purge.checkouts.iter_mut().chain(&mut purge.tree_copies) {
+		for copy in purge.checkouts.iter_mut().chain(&mut purge.place_copies) {
 			copy.deleted = deleted.contains(&copy.path);
 		}
 		purge.blobs = blobs;
 		Ok(purge)
 	}
 
+	/// Gives each version of a file that stays another source, before a purge of statements and
+	/// contents of a space takes the one it is read from ([`Library::give_sources`]). Refuses,
+	/// before anything is sealed, a purge that would lose a version that this device cannot read.
+	fn keep_readable(
+		&mut self,
+		space: SpaceId,
+		statements: &[StatementId],
+		(contents, of_secrets): (&[Hash], bool),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		// What the packs give that came tells what the purge leaves without a source.
+		self.take_in_packs(space, (u64::MAX, &|| false))?;
+		let open = self.space(space)?;
+		// A purge of a content sealed for the secrets destroys keys of that kind alone.
+		let contents = contents.iter().copied().filter(|_| !of_secrets).collect();
+		let going = open.stored.going(statements, &contents, &open.keys)?;
+		self.give_sources(space, (&going, Unreadable::Refuse), wall_millis, rng)
+	}
+
 	/// Purges statements of a space, and the sealed copies of `contents` of the kind that
 	/// `of_secrets` says, as [`Library::purge`] does once it found them, each of which this
 	/// replica opens first if it holds it ([`Library::open_claimed`]); and returns the copies
-	/// of this device's checkouts that it deleted, and how many sealed copies it purged.
+	/// of this device's checkouts that it deleted, and how many sealed copies it purged. What
+	/// stays is readable after it ([`Library::keep_readable`]).
 	pub(crate) fn purge_statements(
 		&mut self,
 		space: SpaceId,
@@ -379,6 +443,8 @@ impl Library {
 		// What the checkouts held before, by which their hashes tell what the purge leaves
 		// unchanged.
 		let known = self.checkout_contents_in(space)?;
+		let purging = (contents, of_secrets);
+		self.keep_readable(space, statements, purging, wall_millis, rng)?;
 		let signing = &self.replica.signing;
 		let code_types = &self.code_types;
 		let open = self
@@ -398,15 +464,36 @@ impl Library {
 		if space == self.info.personal {
 			self.refresh_languages()?;
 		}
-		// The purge is done; a later settling ends what this one could not. Trees learn the
+		// The purge is done; a later settling ends what this one could not. Folders learn the
 		// content first, so that no copy of it anywhere in them is committed again.
 		let contents: BTreeSet<Hash> = contents.iter().copied().collect();
 		let _ = self.note_purged(space, (&contents, of_secrets));
+		if !of_secrets {
+			let _ = self.purge_drafts(space, &contents, rng);
+		}
+		// The state was made anew, with every commit to look at.
+		self.settle_commits(space);
 		let deleted = self
 			.settle_checkouts_in(space, &known, wall_millis, rng)
 			.unwrap_or_default();
 		Ok((deleted, purged.change.purges().blobs.len()))
 	}
+}
+
+/// The packs that go with a purge of these statements, as each holds a version that one of them
+/// states: their statements, with a pack's content unless something else states it too, which
+/// stays.
+pub(super) fn packs_going(
+	stored: &nibkeep_store::StoredLog,
+	statements: &[StatementId],
+) -> Result<Vec<(StatementId, Option<Hash>)>, NodeError> {
+	let storage = stored.log().state().storage();
+	let mut going = Vec::new();
+	for (statement, pack) in stored.packs_covering(statements)? {
+		let is_else = (storage.holding(&pack)?.iter()).any(|other| other.statement.field != PACK);
+		going.push((statement, (!is_else).then_some(pack)));
+	}
+	Ok(going)
 }
 
 /// A place where a file was found: its device, and its path there.

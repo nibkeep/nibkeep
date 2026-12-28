@@ -23,8 +23,10 @@ use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Edtf;
 
 mod real;
+mod versions;
 
 pub use real::{ImportError, Imported, Languages, RECIPE, RealData};
+pub use versions::ManyVersions;
 
 /// The passphrase of every generated library. They hold no secrets of anyone's.
 pub const PASSPHRASE: &str = "correct horse battery staple";
@@ -235,9 +237,11 @@ impl Generator<'_> {
 						.expect("a byte")
 				})
 				.collect();
-			self.library
+			let hash = self
+				.library
 				.import_blob(personal, scan.as_slice(), self.at(4), self.rng)
-				.expect("imports the scan")
+				.expect("imports the scan");
+			Value::content_of(hash, 150_000)
 		});
 		let name = Name::new(self.text("Ursula K. Le Guin"))
 			.with_part("given", "Ursula")
@@ -265,7 +269,7 @@ impl Generator<'_> {
 			(field("local.read"), Value::Boolean(true)),
 		];
 		if let Some(scan) = scan {
-			values.push((field("local.scan"), Value::Blob(scan)));
+			values.push((field("local.scan"), scan));
 		}
 		self.create(&[BOOK], values, 6);
 		author

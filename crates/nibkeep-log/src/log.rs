@@ -14,15 +14,17 @@ use nibkeep_model::{FieldName, Operation, State, Statement, fields};
 use nibkeep_time::{Clock, Timestamp};
 
 use crate::history::{Accepted, History, MemoryHistory, Status, Summary};
-use crate::keys::Unwrapped;
 use crate::payload::{Unsealed, open_sealed, seal};
 use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restores, SealedPayload,
-	SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	SealedRecipe, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
+use blob_keys::SecretBlobs;
 pub use governance::Review;
 
+mod blob_keys;
 mod governance;
+mod purging;
 
 /// How many changes may wait for their parents unless [`Log::limit_waiting`] says
 /// otherwise.
@@ -85,22 +87,9 @@ pub struct Log<S: Statements = Memory, H: History = MemoryHistory<<S as Statemen
 	storage_error: RefCell<Option<S::Error>>,
 	/// The fields whose values are secret.
 	secret_fields: BTreeSet<FieldName>,
-	/// The wrapped record keys of secret statements: a few candidates for each, until one
-	/// of them is known to be good.
-	wrapped: BTreeMap<StatementId, Vec<WrappedKey>>,
-	/// The wrapped keys of sealed blobs, by sealed hash: a few candidates for each, until
-	/// one of them is known to be good.
-	wrapped_blob_keys: BTreeMap<Hash, Vec<WrappedBlobKey>>,
-	/// The blob keys this replica has opened: by sealed hash, the content hash and the key.
-	blob_keys: BTreeMap<Hash, (Hash, Key)>,
-	/// For each content hash, the sealed hashes of the blob keys opened for it.
-	sealed_blobs: BTreeMap<Hash, BTreeSet<Hash>>,
-	/// The sealed hashes of the opened blob keys that are secret blob keys, which the
-	/// replica forgets when it locks its secrets.
-	secret_blobs: BTreeSet<Hash>,
-	/// The sealed hashes with a wrapped key in the form of a secret blob key, whose outer
-	/// layer opened: those that unlocking the secrets may open, or open anew.
-	secret_candidates: BTreeSet<Hash>,
+	/// The secret blob keys this replica has opened. The other keys of blobs, and those of
+	/// secret statements, are read from the history when they are needed.
+	secret_blobs: SecretBlobs,
 	/// Whether a purge took away operations that the state holds, or a change that counted
 	/// was set aside, so that the state is to be built again: in a fresh storage at once,
 	/// where one costs nothing, or else by the caller, which [`Log::take_stale`] tells.
@@ -195,6 +184,7 @@ pub enum Kept {
 struct Held {
 	change: Change,
 	payload: Option<SealedPayload>,
+	recipe: Option<SealedRecipe>,
 	/// A few candidates for the change's wrapped key, until one of them is known to be
 	/// good, and then that one alone.
 	keys: Vec<WrappedChangeKey>,
@@ -205,6 +195,7 @@ impl Held {
 		Parcel {
 			change: self.change.clone(),
 			payload: self.payload.clone(),
+			recipe: self.recipe.clone(),
 			keys: self.keys.clone(),
 		}
 	}
@@ -243,12 +234,14 @@ fn parcel_of(accepted: &Accepted) -> Parcel {
 	Parcel {
 		change: accepted.change.clone(),
 		payload: accepted.payload.clone(),
+		recipe: accepted.recipe.clone(),
 		keys: accepted.keys.clone(),
 	}
 }
 
 /// Opens an accepted change's payload, if it is there with a good key, and keeps that key
-/// alone. Candidate keys that are not the change's are dropped.
+/// alone, wrapped as every replica wraps it. Candidate keys that are not the change's are
+/// dropped.
 fn open_payload(accepted: &mut Accepted, keys: &SpaceKeys) -> Opened {
 	let Some(payload) = &accepted.payload else {
 		return Opened::NotYet;
@@ -257,26 +250,18 @@ fn open_payload(accepted: &mut Accepted, keys: &SpaceKeys) -> Opened {
 		return Opened::NotYet;
 	}
 	let change = &accepted.change;
-	let mut opened = Opened::NotYet;
-	accepted.keys.retain(|key| {
-		if !matches!(opened, Opened::NotYet) {
-			return false;
-		}
-		match change.open_checked(payload, key, keys) {
-			Ok(payload) => {
-				opened = Opened::Payload(payload);
-				true
-			}
+	for key in std::mem::take(&mut accepted.keys) {
+		let opened = match change.open_checked(payload, &key, keys) {
+			Ok(payload) => Opened::Payload(payload),
 			// Not the change's key.
-			Err(LogError::OtherKey) => false,
+			Err(LogError::OtherKey) => continue,
 			// The change's key, but a payload that adds nothing.
-			Err(_) => {
-				opened = Opened::Nothing;
-				true
-			}
-		}
-	});
-	opened
+			Err(_) => Opened::Nothing,
+		};
+		accepted.keys.extend(key.rewrapped(change, keys));
+		return opened;
+	}
+	Opened::NotYet
 }
 
 /// Opens an accepted change's payload with the first of its candidate keys that opens it.
@@ -284,14 +269,7 @@ fn read_payload(accepted: &Accepted, keys: &SpaceKeys) -> Result<Option<Payload>
 	let Some(payload) = &accepted.payload else {
 		return Ok(None);
 	};
-	let mut last = None;
-	for key in &accepted.keys {
-		match accepted.change.open_checked(payload, key, keys) {
-			Ok(opened) => return Ok(Some(opened)),
-			Err(error) => last = Some(error),
-		}
-	}
-	last.map_or(Ok(None), Err)
+	accepted.change.open_with_any(payload, &accepted.keys, keys)
 }
 
 /// What opening a change's payload gives.
@@ -372,12 +350,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			failed: Cell::new(false),
 			storage_error: RefCell::new(None),
 			secret_fields: BTreeSet::new(),
-			wrapped: BTreeMap::new(),
-			wrapped_blob_keys: BTreeMap::new(),
-			blob_keys: BTreeMap::new(),
-			sealed_blobs: BTreeMap::new(),
-			secret_blobs: BTreeSet::new(),
-			secret_candidates: BTreeSet::new(),
+			secret_blobs: SecretBlobs::default(),
 			stale: false,
 			governance: RefCell::new(None),
 			expects_governed: false,
@@ -412,12 +385,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			failed,
 			storage_error,
 			secret_fields: _,
-			wrapped,
-			wrapped_blob_keys,
-			blob_keys,
-			sealed_blobs,
 			secret_blobs,
-			secret_candidates,
 			stale,
 			governance,
 			expects_governed: _,
@@ -438,12 +406,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		covered.clear();
 		failed.set(false);
 		*storage_error.get_mut() = None;
-		wrapped.clear();
-		wrapped_blob_keys.clear();
-		blob_keys.clear();
-		sealed_blobs.clear();
 		secret_blobs.clear();
-		secret_candidates.clear();
 		*stale = false;
 		*governance.get_mut() = None;
 		facts.get_mut().clear();
@@ -574,20 +537,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
+		self.commit_with_recipe(author, keys, (operations, None), wall_millis, rng)
+	}
+
+	/// Makes a change as [`Log::commit`] does, with a recipe beside it, if there is one: the
+	/// encoding of how the content of the version that the operations state is put together. A
+	/// change that governs the space, or states a content as a secret value, keeps none.
+	///
+	/// # Errors
+	///
+	/// As [`Log::commit`].
+	pub fn commit_with_recipe(
+		&mut self,
+		author: &SigningKey,
+		keys: &SpaceKeys,
+		(operations, recipe): (Vec<Operation>, Option<Vec<u8>>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Parcel, LogError> {
 		self.check_storage()?;
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
-		let mut governing = 0;
-		for operation in &operations {
-			if self.read(self.governs(operation))? {
-				governing += 1;
-			}
-		}
-		let kind = match governing {
-			0 => Kind::Ordinary,
-			all if all == operations.len() => Kind::Governing,
-			_ => return Err(LogError::MixedGoverning),
-		};
+		let kind = self.kind_of(&operations)?;
 		let defends = kind == Kind::Governing && defends(&operations);
 		let first_key;
 		let keys = if kind == Kind::Governing {
@@ -650,6 +621,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		let mut record_keys = BTreeMap::new();
 		let mut wrapped = Vec::new();
+		// It would tell of a secret content to whoever can read the change.
+		let recipe = recipe.filter(|_| {
+			!(secret.iter()).any(|(statement, _)| statement.value.as_content().is_some())
+		});
 		if !secret.is_empty() {
 			let secrets_key = keys.newest_secrets().ok_or(LogError::SecretsLocked)?;
 			for (statement, superseded) in secret {
@@ -671,16 +646,34 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		};
 		let timestamp = self.clock.now(wall_millis)?;
 		let mut draft = Draft::new(heads, timestamp, payload);
+		draft.recipe = recipe;
 		draft.kind = kind;
 		draft.record_keys = record_keys;
 		let parcel = Change::create(self.space, keys, author, &draft, rng);
 		for (id, key) in wrapped {
-			self.wrapped.insert(id, vec![key]);
+			let kept = self.history.set_record_keys(id, &[key]);
+			self.read(kept)?;
 		}
 		// The change is read as every other replica reads it.
 		self.accept(held(parcel.clone()), keys)?;
 		self.check_storage()?;
 		Ok(parcel)
+	}
+
+	/// The kind of the change that these operations make: a governing one if they set fields
+	/// that govern the space, which come alone.
+	fn kind_of(&self, operations: &[Operation]) -> Result<Kind, LogError> {
+		let mut governing = 0;
+		for operation in operations {
+			if self.read(self.governs(operation))? {
+				governing += 1;
+			}
+		}
+		match governing {
+			0 => Ok(Kind::Ordinary),
+			all if all == operations.len() => Ok(Kind::Governing),
+			_ => Err(LogError::MixedGoverning),
+		}
 	}
 
 	/// Of statements that an operation about `entity` takes away, moves the secret ones of
@@ -848,6 +841,31 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.store(&accepted)?;
 		self.complete(id, keys)?;
 		Ok(true)
+	}
+
+	/// Keeps the sealed recipe of a change that the log holds, if the change's header names it,
+	/// its payload is there, and the log has no recipe of it yet. Returns whether it did.
+	fn add_recipe(&mut self, id: ChangeId, recipe: SealedRecipe) -> Result<bool, LogError> {
+		if let Some(held) = self.waiting.get_mut(&id) {
+			let keeps = held.payload.is_some()
+				&& held.recipe.is_none()
+				&& recipe.is_named(held.change.recipe());
+			if keeps {
+				held.recipe = Some(recipe);
+			}
+			return Ok(keeps);
+		}
+		let Some(accepted) = self.read(self.history.get(id))? else {
+			return Ok(false);
+		};
+		let keeps = accepted.payload.is_some()
+			&& accepted.recipe.is_none()
+			&& recipe.is_named(accepted.change.recipe());
+		if keeps {
+			let kept = self.history.keep_recipe(id, &recipe);
+			self.read(kept)?;
+		}
+		Ok(keeps)
 	}
 
 	/// Receives a wrapped key of a change that the log holds, and applies the change's
@@ -1029,10 +1047,17 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		{
 			held.payload = None;
 		}
+		// So is a recipe that its header does not name, and one without the payload, with
+		// which it comes again.
+		let named = held.change.recipe();
+		held.recipe =
+			(held.recipe).filter(|recipe| held.payload.is_some() && recipe.is_named(named));
 		if keys.get(held.change.epoch()).is_some() {
-			let change = &held.change;
-			held.keys.retain(|key| key.unwrap(change, keys).is_some());
-			held.keys.truncate(1);
+			let good = held
+				.keys
+				.iter()
+				.find_map(|key| key.rewrapped(&held.change, keys));
+			held.keys = good.into_iter().collect();
 		} else {
 			let mut distinct = Vec::new();
 			for key in held.keys.drain(..) {
@@ -1179,6 +1204,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				Err(_) => {}
 			}
 		}
+		if let Some(recipe) = parcel.recipe {
+			kept |= self.add_recipe(id, recipe)?;
+		}
 		for key in parcel.keys {
 			match self.add_change_key(id, key, keys) {
 				Ok(added) => kept |= added,
@@ -1221,6 +1249,20 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Some(accepted) => read_payload(&accepted, keys),
 			None => Ok(None),
 		}
+	}
+
+	/// The encoding of the recipe of an accepted change, decrypted with `keys`, if the change
+	/// has one and the log has it and a key for it: how the content of the version that the
+	/// change made is put together.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn recipe(&self, id: ChangeId, keys: &SpaceKeys) -> Result<Option<Vec<u8>>, S::Error> {
+		Ok(self.history.get(id)?.and_then(|accepted| {
+			let recipe = accepted.recipe.as_ref()?;
+			accepted.change.open_recipe(recipe, &accepted.keys, keys)
+		}))
 	}
 
 	/// The sealed payload that the log has for a change, accepted or waiting.
@@ -1525,13 +1567,34 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// Returns [`LogError::Storage`] if the history cannot be read.
 	pub fn is_ancestor_of(&self, ancestor: ChangeId, of: ChangeId) -> Result<bool, LogError> {
-		self.had(ancestor, of)
+		match self.read(self.history.builds_on(of, ancestor))? {
+			Some(builds_on) => Ok(builds_on),
+			None => self.had(ancestor, of),
+		}
 	}
 
-	/// The wrapped record keys this replica has for a statement.
-	#[must_use]
-	pub fn wrapped_keys_of(&self, statement: StatementId) -> &[WrappedKey] {
-		self.wrapped.get(&statement).map_or(&[], Vec::as_slice)
+	/// The accepted changes that the author of `change` made next, in the order of their times
+	/// and then of their IDs: at most `at_most`, and as many as are here.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn next_of_author(
+		&self,
+		change: ChangeId,
+		at_most: usize,
+	) -> Result<Vec<ChangeId>, LogError> {
+		self.read(self.history.next_of_author(change, at_most))
+	}
+
+	/// The wrapped record keys this replica has for a statement: a few, until one of them is
+	/// known to be good.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn wrapped_keys_of(&self, statement: StatementId) -> Result<Vec<WrappedKey>, S::Error> {
+		self.history.record_keys(statement)
 	}
 
 	/// Receives a wrapped record key of a secret statement from another replica, and opens
@@ -1540,7 +1603,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// # Errors
 	///
-	/// Returns [`LogError::Storage`] if the history cannot be read.
+	/// Returns [`LogError::Storage`] if the history cannot be read or written.
 	pub fn receive_wrapped_key(
 		&mut self,
 		statement: StatementId,
@@ -1550,18 +1613,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		if self.read(self.history.is_statement_purged(statement))? {
 			return Ok(());
 		}
-		let candidates = self.wrapped.entry(statement).or_default();
+		let mut candidates = self.read(self.history.record_keys(statement))?;
 		if !candidates.contains(&wrapped) && candidates.len() < WRAPPED_KEYS_PER_STATEMENT {
 			candidates.push(wrapped);
+			let kept = self.history.set_record_keys(statement, &candidates);
+			self.read(kept)?;
 		}
 		self.open(statement, keys, &mut BTreeMap::new())
 	}
 
-	/// The wrapped record keys this replica has, for other replicas.
-	pub fn wrapped_keys(&self) -> impl Iterator<Item = (StatementId, &WrappedKey)> {
-		self.wrapped
-			.iter()
-			.flat_map(|(&statement, keys)| keys.iter().map(move |key| (statement, key)))
+	/// The wrapped record keys this replica has, by statement, for other replicas.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn wrapped_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, S::Error> {
+		self.history.all_record_keys()
 	}
 
 	/// Opens every sealed statement that `keys` and the wrapped record keys allow, after
@@ -1569,7 +1636,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// # Errors
 	///
-	/// Returns [`LogError::Storage`] if the history cannot be read.
+	/// Returns [`LogError::Storage`] if the history cannot be read or written.
 	pub fn unlock_secrets(&mut self, keys: &SpaceKeys) -> Result<(), LogError> {
 		let sealed = self.read(self.history.sealed())?;
 		// Each change that holds sealed statements is decrypted once.
@@ -1577,20 +1644,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		for statement in sealed {
 			self.open(statement, keys, &mut payloads)?;
 		}
-		let secret: Vec<Hash> = self.secret_candidates.iter().copied().collect();
-		for sealed in secret {
-			self.open_blob_key(sealed, keys);
-		}
-		Ok(())
+		self.open_secret_blob_keys(keys)
 	}
 
 	/// Forgets the sealed statements this replica has opened, and the secret blob keys, so
 	/// that the log holds no secret values until they are unlocked again.
 	pub fn lock_secrets(&mut self) {
 		self.state.storage_mut().forget_all();
-		for sealed in std::mem::take(&mut self.secret_blobs) {
-			self.forget_blob_key(&sealed);
-		}
+		self.secret_blobs.clear();
 	}
 
 	/// Restores what purges destroyed, as `restores` names it: makes a change that restores it,
@@ -1738,13 +1799,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.payload
 			.restated
 			.retain(|_, part| !part.is_empty());
-		let blobs = contents
-			.iter()
-			.filter_map(|content| self.sealed_blobs.get(content))
-			.flatten()
-			.filter(|sealed| self.secret_blobs.contains(sealed) == of_secrets)
-			.copied()
-			.collect();
+		let blobs = self.sealed_of(contents, of_secrets, keys)?;
 		let purges = Purges {
 			changes,
 			statements: secret,
@@ -1864,351 +1919,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(self.history.holder(statement)?.is_some())
 	}
 
-	/// Adds the key of a blob that this replica sealed, wrapped with the newest space key, so
-	/// that the replica can read the blob and pass the key on. The key of a purged sealed
-	/// blob is ignored.
-	///
-	/// # Errors
-	///
-	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn add_blob_key(
-		&mut self,
-		content: Hash,
-		sealed: Hash,
-		key: Key,
-		keys: &SpaceKeys,
-		rng: &mut impl CryptoRng,
-	) -> Result<(), LogError> {
-		if self.blob_keys.contains_key(&sealed) || self.is_blob_purged_reading(&sealed)? {
-			return Ok(());
-		}
-		let wrapped = WrappedBlobKey::wrap(self.space, &sealed, &content, &key, keys, rng);
-		self.add_wrapped_blob_key(sealed, wrapped, (content, key), false);
-		Ok(())
-	}
-
-	/// Adds the key of a blob of a secret field that this replica sealed, wrapped with the
-	/// newest secrets key inside the newest space key, so that only a replica that holds the
-	/// secrets can read the blob, and every replica can pass the key on. The key of a purged
-	/// sealed blob is ignored.
-	///
-	/// # Errors
-	///
-	/// Returns [`LogError::SecretsLocked`] if `keys` hold no secrets key, and
-	/// [`LogError::Storage`] if the history cannot be read.
-	pub fn add_secret_blob_key(
-		&mut self,
-		content: Hash,
-		sealed: Hash,
-		key: Key,
-		keys: &SpaceKeys,
-		rng: &mut impl CryptoRng,
-	) -> Result<(), LogError> {
-		if keys.newest_secrets().is_none() {
-			return Err(LogError::SecretsLocked);
-		}
-		if self.blob_keys.contains_key(&sealed) || self.is_blob_purged_reading(&sealed)? {
-			return Ok(());
-		}
-		let wrapped = WrappedBlobKey::wrap_secret(self.space, &sealed, &content, &key, keys, rng)
-			.ok_or(LogError::SecretsLocked)?;
-		self.secret_candidates.insert(sealed);
-		self.add_wrapped_blob_key(sealed, wrapped, (content, key), true);
-		Ok(())
-	}
-
-	/// Keeps a blob key that this replica made, first among the wrapped keys of its blob,
-	/// opened.
-	fn add_wrapped_blob_key(
-		&mut self,
-		sealed: Hash,
-		wrapped: WrappedBlobKey,
-		opened: (Hash, Key),
-		secret: bool,
-	) {
-		let candidates = self.wrapped_blob_keys.entry(sealed).or_default();
-		candidates.insert(0, wrapped);
-		candidates.truncate(WRAPPED_KEYS_PER_BLOB);
-		self.keep_blob_key(sealed, opened, secret);
-	}
-
-	/// Keeps a blob key opened, with the content hash it claims.
-	fn keep_blob_key(&mut self, sealed: Hash, (content, key): (Hash, Key), secret: bool) {
-		self.sealed_blobs.entry(content).or_default().insert(sealed);
-		self.blob_keys.insert(sealed, (content, key));
-		if secret {
-			self.secret_blobs.insert(sealed);
-		}
-	}
-
-	/// Forgets an opened blob key, and keeps its wrapped keys.
-	fn forget_blob_key(&mut self, sealed: &Hash) {
-		self.secret_blobs.remove(sealed);
-		if let Some((content, _)) = self.blob_keys.remove(sealed)
-			&& let Some(sealed_blobs) = self.sealed_blobs.get_mut(&content)
-		{
-			sealed_blobs.remove(sealed);
-			if sealed_blobs.is_empty() {
-				self.sealed_blobs.remove(&content);
-			}
-		}
-	}
-
-	/// The sealed blobs with a wrapped key in the form of a secret blob key: those whose keys
-	/// unlocking the secrets may open or drop.
-	pub fn sealed_with_secret_keys(&self) -> impl Iterator<Item = &Hash> {
-		self.secret_candidates.iter()
-	}
-
-	/// Whether the opened key of a sealed blob is a secret blob key: one of a blob of a
-	/// secret field, which only a replica that holds the secrets opens.
-	#[must_use]
-	pub fn is_secret_blob(&self, sealed: &Hash) -> bool {
-		self.secret_blobs.contains(sealed)
-	}
-
-	/// Whether a sealed blob's key was destroyed, as the history says.
-	fn is_blob_purged_reading(&self, sealed: &Hash) -> Result<bool, LogError> {
-		self.read(self.history.is_blob_purged(sealed))
-	}
-
-	/// Receives a wrapped blob key from another replica, and opens it if `keys` hold the
-	/// space key it needs, and for a secret blob key the secrets key too. A wrapped key that
-	/// does not open with the keys it names is dropped, and a key of a purged sealed blob is
-	/// ignored. One whose space key the replica holds is kept even when the replica keeps the
-	/// most it does for one blob, in place of one whose space key it lacks, so that wrapped
-	/// keys it cannot check never crowd out a good one; a secret blob key that waits for the
-	/// secrets is never replaced, as it may be the good one. A secret blob key that opens
-	/// takes the place of an ordinary key opened for the same sealed blob: only a replica
-	/// that holds the secrets can make one, and any replica of the space an ordinary one.
-	///
-	/// # Errors
-	///
-	/// Returns [`LogError::Storage`] if the history cannot be read.
-	pub fn receive_blob_key(
-		&mut self,
-		sealed: Hash,
-		wrapped: WrappedBlobKey,
-		keys: &SpaceKeys,
-	) -> Result<(), LogError> {
-		if self.is_blob_purged_reading(&sealed)? {
-			return Ok(());
-		}
-		let checkable = keys.get(wrapped.epoch()).is_some();
-		let opened = if checkable {
-			match wrapped.unwrap(self.space, &sealed, keys) {
-				None => return Ok(()),
-				Some(Unwrapped::Secret) => {
-					self.secret_candidates.insert(sealed);
-					None
-				}
-				Some(Unwrapped::Key {
-					content,
-					key,
-					secret,
-				}) => {
-					if secret {
-						self.secret_candidates.insert(sealed);
-					}
-					Some(((content, key), secret))
-				}
-			}
-		} else {
-			None
-		};
-		let space = self.space;
-		let candidates = self.wrapped_blob_keys.entry(sealed).or_default();
-		// A secret blob key that opens shows the sealed blob to be a secret one, sealed by a
-		// replica that holds the secrets: its ordinary keys are forged.
-		if matches!(opened, Some((_, true))) {
-			candidates.retain(|candidate| {
-				!matches!(
-					candidate.unwrap(space, &sealed, keys),
-					Some(Unwrapped::Key { secret: false, .. })
-				)
-			});
-		}
-		if !candidates.contains(&wrapped) {
-			if candidates.len() < WRAPPED_KEYS_PER_BLOB {
-				candidates.push(wrapped);
-			} else if checkable
-				&& let Some(unchecked) = candidates
-					.iter()
-					.position(|candidate| keys.get(candidate.epoch()).is_none())
-			{
-				candidates[unchecked] = wrapped;
-			}
-		}
-		if let Some((opened, secret)) = opened {
-			self.prefer_blob_key(sealed, opened, secret);
-		}
-		Ok(())
-	}
-
-	/// Keeps a blob key opened for a sealed blob that has none opened yet, or, for a secret
-	/// blob key, in place of an ordinary one.
-	fn prefer_blob_key(&mut self, sealed: Hash, opened: (Hash, Key), secret: bool) {
-		if !self.blob_keys.contains_key(&sealed) {
-			self.keep_blob_key(sealed, opened, secret);
-		} else if secret && !self.secret_blobs.contains(&sealed) {
-			self.forget_blob_key(&sealed);
-			self.keep_blob_key(sealed, opened, secret);
-		}
-	}
-
-	/// Opens the wrapped blob keys that `keys` allow, for example after the replica received
-	/// an older space key, or unlocked its secrets.
-	pub fn open_blob_keys(&mut self, keys: &SpaceKeys) {
-		// Those opened with an ordinary key too, if they have other keys, which a new space
-		// key may show to be secret ones.
-		let unopened: Vec<Hash> = self
-			.wrapped_blob_keys
-			.iter()
-			.filter(|(sealed, candidates)| {
-				!self.secret_blobs.contains(*sealed)
-					&& (!self.blob_keys.contains_key(*sealed) || candidates.len() > 1)
-			})
-			.map(|(sealed, _)| *sealed)
-			.collect();
-		for sealed in unopened {
-			self.open_blob_key(sealed, keys);
-		}
-	}
-
-	/// The wrapped keys this replica has for a sealed blob.
-	#[must_use]
-	pub fn wrapped_blob_keys_of(&self, sealed: &Hash) -> &[WrappedBlobKey] {
-		self.wrapped_blob_keys
-			.get(sealed)
-			.map_or(&[], Vec::as_slice)
-	}
-
-	/// The content that the key this replica opened for a sealed blob says it seals, if it
-	/// opened one.
-	#[must_use]
-	pub fn content_of_sealed(&self, sealed: &Hash) -> Option<Hash> {
-		self.blob_keys.get(sealed).map(|(content, _)| *content)
-	}
-
-	/// The key that this replica opened for a sealed blob, with the content that it says the
-	/// blob seals, if it opened one. Both are what whoever wrapped the key claims, until the
-	/// whole blob was read with them.
-	#[must_use]
-	pub fn opened_blob_key(&self, sealed: &Hash) -> Option<(&Hash, &Key)> {
-		self.blob_keys
-			.get(sealed)
-			.map(|(content, key)| (content, key))
-	}
-
-	/// Drops the wrapped keys of a sealed blob that open to `key` and say that it seals
-	/// `content`, as reading the blob showed that it does not, and opens another of its
-	/// wrapped keys in their place, if one opens. Returns those dropped.
-	pub fn drop_blob_key(
-		&mut self,
-		sealed: &Hash,
-		(content, key): (&Hash, &Key),
-		keys: &SpaceKeys,
-	) -> Vec<WrappedBlobKey> {
-		let space = self.space;
-		let is_it = |claimed: &Hash, opened: &Key| {
-			claimed == content && opened.expose_bytes() == key.expose_bytes()
-		};
-		let mut dropped = Vec::new();
-		if let Some(candidates) = self.wrapped_blob_keys.get_mut(sealed) {
-			candidates.retain(|candidate| {
-				let wrong = matches!(
-					candidate.unwrap(space, sealed, keys),
-					Some(Unwrapped::Key { content, key, .. }) if is_it(&content, &key)
-				);
-				if wrong {
-					dropped.push(candidate.clone());
-				}
-				!wrong
-			});
-			if candidates.is_empty() {
-				self.wrapped_blob_keys.remove(sealed);
-				self.secret_candidates.remove(sealed);
-			}
-		}
-		if self
-			.blob_keys
-			.get(sealed)
-			.is_some_and(|(claimed, opened)| is_it(claimed, opened))
-		{
-			self.forget_blob_key(sealed);
-			self.open_blob_key(*sealed, keys);
-		}
-		dropped
-	}
-
-	/// The wrapped blob keys this replica has, by sealed hash, for other replicas.
-	pub fn wrapped_blob_keys(&self) -> impl Iterator<Item = (&Hash, &WrappedBlobKey)> {
-		self.wrapped_blob_keys
-			.iter()
-			.flat_map(|(sealed, keys)| keys.iter().map(move |key| (sealed, key)))
-	}
-
-	/// The keys this replica has opened for the content with the hash `content`, by the
-	/// sealed hash of the blob each key seals. There are several when replicas sealed the
-	/// same content before they learned of each other's keys.
-	///
-	/// The content hash is what the wrapped keys claim, which only reading the whole sealed
-	/// blob checks. These keys are therefore for reading, never for sealing other content.
-	pub fn blob_keys(&self, content: &Hash) -> impl Iterator<Item = (&Hash, &Key)> {
-		self.sealed_blobs
-			.get(content)
-			.into_iter()
-			.flatten()
-			.filter_map(|sealed| self.blob_keys.get(sealed).map(|(_, key)| (sealed, key)))
-	}
-
-	/// The sealed blobs that a key here says to seal one of `contents`, a secret blob key if
-	/// `secret` says so and an ordinary one otherwise, whether or not that is the key opened
-	/// for the blob; each with whether its keys disagree on what it seals, so that only
-	/// reading the blob tells. A blob with a secret blob key that waits for the secrets is
-	/// one too, as that key may say something else than its ordinary ones.
-	#[must_use]
-	pub fn claimed_blobs(
-		&self,
-		contents: &[Hash],
-		secret: bool,
-		keys: &SpaceKeys,
-	) -> BTreeMap<Hash, bool> {
-		let mut claimed: BTreeMap<Hash, bool> = contents
-			.iter()
-			.filter_map(|content| self.sealed_blobs.get(content))
-			.flatten()
-			.filter(|sealed| self.secret_blobs.contains(sealed) == secret)
-			.map(|sealed| (*sealed, !secret && self.secret_candidates.contains(sealed)))
-			.collect();
-		for (sealed, candidates) in &self.wrapped_blob_keys {
-			// The only key of a blob is the one opened.
-			if candidates.len() < 2 {
-				continue;
-			}
-			let mut said = BTreeSet::new();
-			let mut says_so = false;
-			for candidate in candidates {
-				if let Some(Unwrapped::Key {
-					content,
-					secret: kind,
-					..
-				}) = candidate.unwrap(self.space, sealed, keys)
-				{
-					says_so |= kind == secret && contents.contains(&content);
-					said.insert(content);
-				}
-			}
-			if says_so {
-				*claimed.entry(*sealed).or_default() |= said.len() > 1;
-			}
-		}
-		claimed
-	}
-
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
-	/// has opened for the content with the hash `content`. Those keys only claim to be of
-	/// that content, so whoever has the blobs opens them first ([`Log::claimed_blobs`]).
+	/// has opened for the content with the hash `content`, and for new text made for a version
+	/// with it. Those keys only claim to be of that content, so whoever has the blobs opens
+	/// them first ([`Log::claimed_blobs`]).
 	///
 	/// # Errors
 	///
@@ -2222,13 +1936,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
-		let sealed = self
-			.sealed_blobs
-			.get(content)
-			.filter(|sealed| !sealed.is_empty())
-			.ok_or(LogError::UnknownBlob)?;
+		let mut blobs = self.sealed_of([content], false, keys)?;
+		blobs.extend(self.sealed_of([content], true, keys)?);
+		if blobs.is_empty() {
+			return Err(LogError::UnknownBlob);
+		}
 		let purges = Purges {
-			blobs: sealed.clone(),
+			blobs,
 			..Purges::default()
 		};
 		self.commit_purges(author, keys, purges, Restating::default(), wall_millis, rng)
@@ -2250,11 +1964,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Returns an error if the history cannot be read.
 	pub fn purged_blobs(&self) -> Result<Vec<Hash>, S::Error> {
 		self.history.purged_blobs()
-	}
-
-	/// The content hashes of the blobs whose keys this replica has opened.
-	pub fn blobs(&self) -> impl Iterator<Item = &Hash> {
-		self.sealed_blobs.keys()
 	}
 
 	/// The current state of the space, with the secret values this replica has opened.
@@ -2731,6 +2440,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			change: held.change,
 			depth,
 			payload: held.payload,
+			recipe: held.recipe,
 			keys: held.keys,
 			status: if counts {
 				Status::Pending
@@ -2858,13 +2568,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	) -> Result<(), LogError> {
 		let purged = self.history.purge_statement(statement);
 		self.read(purged)?;
-		let wrapped = self.wrapped.remove(&statement);
-		if self.keeping
-			&& let Some(wrapped) = wrapped
-		{
-			self.destroyed
-				.kept
-				.push((by, Kept::RecordKeys(statement, wrapped)));
+		let wrapped = self.read(self.history.record_keys(statement))?;
+		if !wrapped.is_empty() {
+			let gone = self.history.set_record_keys(statement, &[]);
+			self.read(gone)?;
+			if self.keeping {
+				(self.destroyed.kept).push((by, Kept::RecordKeys(statement, wrapped)));
+			}
 		}
 		self.state.storage_mut().forget(statement);
 		self.destroyed.statements.push(statement);
@@ -3185,107 +2895,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(parcel)
 	}
 
-	/// Opens a sealed blob's key, if `keys` hold the space key that one of its wrapped keys
-	/// needs, and for a secret blob key the secrets key too; a secret blob key takes the
-	/// place of an ordinary one opened before, as [`Log::receive_blob_key`] says, and its
-	/// ordinary keys go. Wrapped keys that do not open with the keys they name are dropped,
-	/// also those after the one that opened.
-	fn open_blob_key(&mut self, sealed: Hash, keys: &SpaceKeys) {
-		if self.secret_blobs.contains(&sealed) {
-			return;
-		}
-		let space = self.space;
-		let Some(candidates) = self.wrapped_blob_keys.get(&sealed) else {
-			return;
-		};
-		let opened_ordinarily = self.blob_keys.contains_key(&sealed);
-		if opened_ordinarily && candidates.len() < 2 {
-			return;
-		}
-		// What each wrapped key gives: `None` if the replica lacks its space key.
-		let results: Vec<Option<Option<Unwrapped>>> = candidates
-			.iter()
-			.map(|candidate| {
-				keys.get(candidate.epoch())
-					.map(|_| candidate.unwrap(space, &sealed, keys))
-			})
-			.collect();
-		let secret_opened = results
-			.iter()
-			.any(|result| matches!(result, Some(Some(Unwrapped::Key { secret: true, .. }))));
-		// Those that do not open go; so do ordinary ones once a secret one opens, as only a
-		// replica that holds the secrets can make one, and the blob is a secret one.
-		let keep: Vec<bool> = results
-			.iter()
-			.map(|result| match result {
-				None | Some(Some(Unwrapped::Secret)) => true,
-				Some(None) => false,
-				Some(Some(Unwrapped::Key { secret, .. })) => *secret || !secret_opened,
-			})
-			.collect();
-		let secret_form = results.iter().any(|result| {
-			matches!(
-				result,
-				Some(Some(
-					Unwrapped::Secret | Unwrapped::Key { secret: true, .. }
-				))
-			)
-		});
-		let unchecked = results.iter().any(Option::is_none);
-		let mut opened: Option<((Hash, Key), bool)> = None;
-		for result in results {
-			if let Some(Some(Unwrapped::Key {
-				content,
-				key,
-				secret,
-			})) = result
-				&& opened.as_ref().is_none_or(|(_, taken)| secret && !taken)
-			{
-				opened = Some(((content, key), secret));
-			}
-		}
-		let candidates = self
-			.wrapped_blob_keys
-			.get_mut(&sealed)
-			.expect("its keys were just read");
-		let mut index = 0;
-		candidates.retain(|_| {
-			index += 1;
-			keep[index - 1]
-		});
-		if candidates.is_empty() {
-			self.wrapped_blob_keys.remove(&sealed);
-		}
-		// One the replica cannot check yet may still be a secret one.
-		if secret_form {
-			self.secret_candidates.insert(sealed);
-		} else if !unchecked {
-			self.secret_candidates.remove(&sealed);
-		}
-		if let Some((opened, secret)) = opened {
-			self.prefer_blob_key(sealed, opened, secret);
-		}
-	}
-
-	/// Destroys the key of a sealed blob, and remembers it, so that it is ignored if it
-	/// arrives again; what it was is kept, if the log keeps what purges destroy.
-	pub(super) fn destroy_blob_key(&mut self, sealed: Hash, by: ChangeId) -> Result<(), LogError> {
-		let purged = self.history.purge_blob(sealed);
-		self.read(purged)?;
-		let wrapped = self.wrapped_blob_keys.remove(&sealed);
-		if self.keeping
-			&& let Some(wrapped) = wrapped
-		{
-			self.destroyed
-				.kept
-				.push((by, Kept::BlobKeys(sealed, wrapped)));
-		}
-		self.secret_candidates.remove(&sealed);
-		self.forget_blob_key(&sealed);
-		self.destroyed.blobs.push(sealed);
-		Ok(())
-	}
-
 	/// Records that a change holds a sealed statement. Of several changes that hold one,
 	/// which only a faulty replica makes, the earliest counts, and of equally early ones the
 	/// smallest. Returns whether the holder changed.
@@ -3323,7 +2932,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		keys: &SpaceKeys,
 		payloads: &mut BTreeMap<ChangeId, Payload>,
 	) -> Result<(), LogError> {
-		if self.state.storage().is_open(id) || self.read(self.history.is_statement_purged(id))? {
+		if keys.newest_secrets().is_none()
+			|| self.state.storage().is_open(id)
+			|| self.read(self.history.is_statement_purged(id))?
+		{
 			return Ok(());
 		}
 		let Some(holder) = self.read(self.history.holder(id))? else {
@@ -3339,26 +2951,29 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let Some(&expected) = accepted.change.sealed().get(&id) else {
 			return Ok(());
 		};
-		let Some(candidates) = self.wrapped.get_mut(&id) else {
-			return Ok(());
-		};
+		let mut candidates = self.read(self.history.record_keys(id))?;
+		let found = candidates.len();
 		// A key that does not open is dropped. One that opens to another hash than the
 		// holder's is kept, and not used: another change may seal the statement too, as
 		// devices that run one migration at once do, and come to hold it, as an earlier one
 		// arrives.
 		let mut record_key = None;
 		candidates.retain(|candidate| {
-			if record_key.is_some() || keys.secrets(candidate.epoch()).is_none() {
+			if keys.secrets(candidate.epoch()).is_none() {
 				return true;
 			}
 			let Some(key) = candidate.unwrap(self.space, id, keys) else {
 				return false;
 			};
-			if key_hash(&key) == expected {
+			if record_key.is_none() && key_hash(&key) == expected {
 				record_key = Some(key);
 			}
 			true
 		});
+		if candidates.len() < found {
+			let kept = self.history.set_record_keys(id, &candidates);
+			self.read(kept)?;
+		}
 		let Some(record_key) = record_key else {
 			return Ok(());
 		};
@@ -3427,9 +3042,7 @@ fn keep_key(
 		return Ok(false);
 	}
 	if keys.get(change.epoch()).is_some() {
-		if key.unwrap(change, keys).is_none() {
-			return Err(LogError::OtherKey);
-		}
+		let key = key.rewrapped(change, keys).ok_or(LogError::OtherKey)?;
 		if candidates
 			.iter()
 			.any(|known| known.unwrap(change, keys).is_some())
@@ -3481,6 +3094,7 @@ fn held(parcel: Parcel) -> Held {
 	Held {
 		change: parcel.change,
 		payload: parcel.payload,
+		recipe: parcel.recipe,
 		keys: parcel.keys,
 	}
 }

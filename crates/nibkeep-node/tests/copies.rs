@@ -764,6 +764,34 @@ fn a_phones_folder_declared_through_a_link_before_it_exists_is_the_same_once_it_
 }
 
 #[test]
+fn a_library_whose_place_file_cannot_be_read_is_taken_for_no_copy() {
+	let mut rng = TestRng::new("place file unread");
+	let nib = root("place file unread").join(".nib");
+	drop(start(&nib, &mut rng));
+	// As while another program holds the file: a folder in its place does not read either.
+	let place = common::replica_folder(&nib).join("place.cbor");
+	let aside = place.with_extension("aside");
+	fs::rename(&place, &aside).expect("moves it");
+	fs::create_dir(&place).expect("makes a folder");
+	let unread = |error: Option<NodeError>| match error {
+		Some(NodeError::File { path, .. }) => assert_eq!(path, place),
+		other => panic!("{other:?}"),
+	};
+	unread(Library::open(&nib, &unlocker()).err());
+	unread(Library::replica_folder(&nib).err());
+	assert!(Library::exists(&nib));
+	// No second library is started beside it.
+	let new = NewLibrary::new("Ada", "desk", "app");
+	unread(Library::create(&nib, &new, &protection(), now(), &mut rng).err());
+	// Without the file, it is a copy that a program may still be bringing in.
+	fs::remove_dir(&place).expect("removes the folder");
+	let opened = Library::open(&nib, &unlocker());
+	assert!(matches!(opened, Err(NodeError::Copied)));
+	fs::rename(&aside, &place).expect("moves it back");
+	Library::open(&nib, &unlocker()).expect("opens");
+}
+
+#[test]
 fn a_phone_whose_id_does_not_read_takes_its_library_for_no_copy() {
 	let mut rng = TestRng::new("no phone id");
 	let root = root("no phone id");

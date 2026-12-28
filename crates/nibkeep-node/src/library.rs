@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,13 +12,16 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{DecryptionKey, Key, KeyId, SigningKey, VerifyingKey};
 use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
-use nibkeep_log::SpaceKeys;
+use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::Overlay;
+use nibkeep_model::storage::{Kept, Overlay};
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
-use nibkeep_store::{Damage, Repaired, StoreError, StoredLog, Ticks, found_damaged, log_path};
+use nibkeep_store::{
+	Before, ContentReader, Damage, Repaired, ReplicaBlobs, StoreError, StoredLog, Ticks,
+	found_damaged, log_path,
+};
 use nibkeep_time::Timestamp;
 
 use crate::engines;
@@ -59,10 +62,13 @@ pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
 pub(crate) mod opening;
+pub(crate) mod packs;
+pub(crate) mod places;
 pub(crate) mod planner;
 pub(crate) mod policies;
 pub(crate) mod protection;
 pub(crate) mod purge;
+pub(crate) mod readable;
 pub(crate) mod recovering;
 pub(crate) mod recovery;
 pub(crate) mod removal;
@@ -76,7 +82,6 @@ pub(crate) mod spaces;
 pub(crate) mod sync;
 pub(crate) mod taking;
 pub(crate) mod thumbnails;
-pub(crate) mod trees;
 pub(crate) mod verify;
 pub(crate) mod waiting;
 
@@ -213,6 +218,22 @@ pub(crate) struct Space {
 	/// Read when the space is opened, and again whenever a change touches what defines
 	/// them, as reading them goes through every definition.
 	types: Types,
+	/// Whether opening it repaired its log file, which may have lost changes.
+	repaired: bool,
+}
+
+/// What [`Library::open_spaces`] opens a replica's spaces for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenFor {
+	/// For use: it repairs first what a program found damaged, if no other program has it open,
+	/// and asks for the sync that brings back what a repair lost.
+	Use,
+	/// For a thread of the holder of the sync role: it leaves a damaged database of small blobs
+	/// to the holder, which repairs it once none of its threads runs.
+	Holder,
+	/// For the private copy of a copy of a replica, before it takes in what the copy holds: it
+	/// makes the spaces whose logs are missing.
+	TakingIn,
 }
 
 /// What a library holds, as a person would want to know.
@@ -234,9 +255,10 @@ pub struct Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateMark {
 	space: SpaceId,
-	/// The space's mark and the personal space's: the sequence and tag of the last row of
-	/// the log file that each state file covers.
-	marks: [Option<(i64, Vec<u8>)>; 2],
+	/// The space's mark and the personal space's: the number and tag of the last change of the
+	/// log file that each state file covers, and between them the number of the last note that
+	/// it covers of a change that something came to later.
+	marks: [Option<(i64, i64, Vec<u8>)>; 2],
 }
 
 /// An entity and its name.
@@ -333,7 +355,7 @@ impl Library {
 		}
 		// Copies of another library's replicas are left alone, and no library is started
 		// among them.
-		if found(directory) == Found::Copies {
+		if found(directory)? == Found::Copies {
 			return Err(NodeError::Copied);
 		}
 		let folder = new_replica_folder(directory, wall_millis, rng)?;
@@ -412,7 +434,7 @@ impl Library {
 	/// starting one, or copies of replicas made elsewhere.
 	#[must_use]
 	pub fn exists(directory: &Path) -> bool {
-		found(directory) != Found::Nothing
+		!matches!(found(directory), Ok(Found::Nothing))
 	}
 
 	/// Deletes a library's directory from this device, with the keys of its replicas that
@@ -447,9 +469,9 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns an error if the directory holds no library, only copies, or several
-	/// replicas that are here.
+	/// replicas that are here, or if the system does not let the file be read that tells.
 	pub fn replica_folder(directory: &Path) -> Result<PathBuf, NodeError> {
-		match found(directory) {
+		match found(directory)? {
 			Found::Nothing => Err(NodeError::NoLibrary),
 			Found::Here { folder, .. } => Ok(folder),
 			Found::Copies => Err(NodeError::Copied),
@@ -512,14 +534,29 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns an error if the directory holds no library, one whose start was cut short,
-	/// or only copies, or its key file is damaged, and [`NodeError::UncleanRemoval`] if its
-	/// drive must be checked before it opens, so that nothing is asked for in vain.
+	/// or only copies, or its key file is damaged; and [`NodeError::UncleanRemoval`] if its
+	/// drive must be checked before it opens, or [`NodeError::OlderPrograms`] if it waits for
+	/// other programs to be updated, so that nothing is asked for in vain.
 	pub fn protection(directory: &Path) -> Result<Protection, NodeError> {
 		let (folder, key_file) = read_key_file(directory)?;
 		if in_use::removed(&folder)? {
 			return Err(NodeError::UncleanRemoval);
 		}
+		engines::admit(&folder, wall_clock())?;
 		Ok(key_file.replica_protection().clone())
+	}
+
+	/// Says that a program that opened the library in `directory` on this device is gone from
+	/// it, by the name that [`NodeError::OlderPrograms`] tells: the library no longer waits
+	/// for it to be updated. Returns whether the program was listed. If it is there after all,
+	/// it opens the library again once it is updated.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the directory holds no replica here, or the replica's engines file
+	/// does not read or cannot be written.
+	pub fn program_gone(directory: &Path, program: &str) -> Result<bool, NodeError> {
+		engines::gone(&Self::replica_folder(directory)?, program)
 	}
 
 	/// Opens a library: unlocks the replica's keys, and opens every space.
@@ -548,7 +585,7 @@ impl Library {
 		// What a recovery in place that is done left: the old replica to set aside.
 		recovering::tidy(&folder);
 		let keys_unlocked = Instant::now();
-		let library = Self::open_unlocked(&folder, key_file, compartment)?;
+		let library = Self::open_unlocked(&folder, key_file, compartment, OpenFor::Use)?;
 		Ok((
 			library,
 			Opening {
@@ -572,6 +609,7 @@ impl Library {
 	#[must_use]
 	pub fn close(self) -> Closed {
 		Closed {
+			leaves_repairs: false,
 			directory: self.directory,
 			compartment: self.compartment,
 			secrets: self.secrets_compartment,
@@ -583,8 +621,9 @@ impl Library {
 		directory: &Path,
 		key_file: KeyFile,
 		compartment: CompartmentKey,
+		open_for: OpenFor,
 	) -> Result<Self, NodeError> {
-		let mut library = Self::open_spaces(directory, key_file, compartment, false)?;
+		let mut library = Self::open_spaces(directory, key_file, compartment, open_for)?;
 		// Once the replica is marked open, on a drive without a journal. A program that cannot
 		// write the file, as while another program holds it for a moment, opens all the same,
 		// and records itself the next time; a later version or a damaged file do not open.
@@ -596,19 +635,27 @@ impl Library {
 		Ok(library)
 	}
 
-	/// Opens a library's spaces, and with `empty`, makes those whose logs are missing, as
-	/// the private copy of a copy of a replica does before it takes in what the copy holds.
-	/// [`Library::finish_opening`] comes next, once the spaces hold their changes.
+	/// Opens a library's spaces, as `open_for` says. [`Library::finish_opening`] comes next,
+	/// once the spaces hold their changes.
 	pub(crate) fn open_spaces(
 		directory: &Path,
 		key_file: KeyFile,
 		compartment: CompartmentKey,
-		empty: bool,
+		open_for: OpenFor,
 	) -> Result<Self, NodeError> {
+		let empty = open_for == OpenFor::TakingIn;
 		let in_use = in_use::InUse::take(directory)?;
+		if !empty {
+			// Before a file of this engine's version is written.
+			engines::raise(directory, wall_clock())?;
+		}
 		let info = Info::read(&directory.join(INFO))?;
 		let replica = key_file.replica(&compartment)?;
 		let code_types = code_types();
+		let blobs = ReplicaBlobs::of(directory);
+		// A database of small blobs that another program has open is used as it is.
+		let mut repaired =
+			open_for == OpenFor::Use && blobs.found_damaged() && blobs.repair().is_ok();
 		let mut spaces = BTreeMap::new();
 		for (&id, epochs) in &replica.spaces {
 			let log = log_path(directory, id);
@@ -617,17 +664,16 @@ impl Library {
 					"the log of the space {id} is missing"
 				)));
 			}
-			spaces.insert(
-				id,
-				Space::open(&log, id, epochs, &replica.storage, &code_types)?,
-			);
+			let space = Space::open(&log, id, epochs, &replica.storage, &code_types)?;
+			repaired |= space.repaired;
+			spaces.insert(id, space);
 		}
 		if !spaces.contains_key(&info.personal) {
 			return Err(NodeError::Damaged(
 				"the keys of the personal space are missing".to_owned(),
 			));
 		}
-		Ok(Self {
+		let library = Self {
 			directory: directory.to_owned(),
 			key_file,
 			compartment,
@@ -646,7 +692,11 @@ impl Library {
 			migrations: nibkeep_std::migrations(),
 			migrating: false,
 			thumbnailer: None,
-		})
+		};
+		if repaired {
+			library.ask_for_lost();
+		}
+		Ok(library)
 	}
 
 	/// Reads what opening reads once the spaces hold their changes: the lists of languages,
@@ -895,7 +945,7 @@ impl Library {
 				.storage()
 				.ordinary()
 				.mark()?
-				.map(|mark| (mark.sequence, mark.tag)))
+				.map(|mark| (mark.change, mark.later, mark.tag)))
 		};
 		Ok(StateMark {
 			space,
@@ -1091,6 +1141,38 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Hash, NodeError> {
+		self.importing(space, secret, |target, elsewhere| {
+			let content = (content, secret);
+			let stored = &mut target.stored;
+			stored.import_blob_sharing(&target.keys, content, elsewhere, wall_millis, rng)
+		})
+	}
+
+	/// Keeps the content of a new version of a file of a space, which comes after `before`, as
+	/// a recipe or whole ([`nibkeep_store::StoredLog::import_version`]), and returns its hash
+	/// and its length. The change that states it must come next, of the same file: until then
+	/// the content cannot be read.
+	pub(crate) fn keep_version(
+		&mut self,
+		space: SpaceId,
+		version: (&mut (impl Read + Seek), Before<'_>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(Hash, u64), NodeError> {
+		self.importing(space, false, |target, elsewhere| {
+			let stored = &mut target.stored;
+			stored.import_version(&target.keys, version, elsewhere, wall_millis, rng)
+		})
+	}
+
+	/// Runs `import`, which seals content for a space with a secret key if `secret` says so,
+	/// with what finds the copies with keys of that kind that the replica's other spaces hold.
+	fn importing<T>(
+		&mut self,
+		space: SpaceId,
+		secret: bool,
+		import: impl FnOnce(&mut Space, &dyn Fn(&Hash) -> Vec<(Hash, Key)>) -> Result<T, StoreError>,
+	) -> Result<T, NodeError> {
 		// Only with another space is there a copy to take up.
 		let shares = self.spaces.len() > 1 && !self.is_ai_agent()?;
 		let mut target = self
@@ -1105,15 +1187,27 @@ impl Library {
 				Vec::new()
 			}
 		};
-		let sealed = target.stored.import_blob_sharing(
-			&target.keys,
-			(content, secret),
-			&elsewhere,
-			wall_millis,
-			rng,
-		);
+		let imported = import(&mut target, &elsewhere);
 		self.spaces.insert(space, target);
-		Ok(sealed?)
+		Ok(imported?)
+	}
+
+	/// Runs `seal`, which seals many contents as blobs of a space, and saves the small ones
+	/// together, as each save waits for the disk
+	/// ([`nibkeep_store::StoredLog::gather_blobs`]), also those sealed before it fails.
+	pub(crate) fn sealing_together<T>(
+		&mut self,
+		space: SpaceId,
+		seal: impl FnOnce(&mut Self) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.gather_blobs();
+		}
+		let sealed = seal(self);
+		if let Some(open) = self.spaces.get_mut(&space) {
+			open.stored.save_blobs(&open.keys)?;
+		}
+		sealed
 	}
 
 	/// The spaces of the replica besides `space` that keep any of these contents, ordered by
@@ -1127,28 +1221,28 @@ impl Library {
 		contents: &BTreeSet<Hash>,
 		secret: bool,
 	) -> Result<Vec<SpaceId>, NodeError> {
-		let log = self.space(space)?.stored.log();
-		let sealed: Vec<Hash> = contents
-			.iter()
-			.flat_map(|content| log.blob_keys(content))
-			.filter(|(sealed, _)| log.is_secret_blob(sealed) == secret)
-			.map(|(sealed, _)| *sealed)
-			.collect();
-		Ok(self
-			.spaces
-			.iter()
-			.filter(|(id, open)| {
-				let other = open.stored.log();
-				**id != space
-					&& (sealed
-						.iter()
-						.any(|sealed| !other.wrapped_blob_keys_of(sealed).is_empty())
-						|| contents
-							.iter()
-							.any(|content| !open.stored.held_copies(content, secret).is_empty()))
-			})
-			.map(|(id, _)| *id)
-			.collect())
+		let here = self.space(space)?;
+		let sealed = (here.stored.log()).sealed_of(contents, secret, &here.keys)?;
+		let mut holding = Vec::new();
+		for (&id, open) in &self.spaces {
+			if id == space {
+				continue;
+			}
+			let other = open.stored.log();
+			let mut holds = false;
+			for sealed in &sealed {
+				holds = holds || other.has_blob_key(sealed)?;
+			}
+			for content in contents {
+				holds = holds
+					|| !open.stored.held_copies(content, secret)?.is_empty()
+					|| (!secret && open.holds_ordinary(content)?);
+			}
+			if holds {
+				holding.push(id);
+			}
+		}
+		Ok(holding)
 	}
 
 	/// Runs `run` as a batch of changes to a space, saved together when it returns, which
@@ -1179,7 +1273,7 @@ impl Library {
 
 	/// Runs `run` as a batch of changes to a space, as [`Library::batch`] does, but saves
 	/// none of them if `run` fails: for what must be all or nothing, such as a move of files
-	/// in a tree, whose copies are moved already.
+	/// in a folder, whose copies are moved already.
 	pub(crate) fn batch_whole<T>(
 		&mut self,
 		space: SpaceId,
@@ -1370,6 +1464,11 @@ impl Library {
 			.try_fold(0, |sum, space| Ok(sum + space.stored.log().kept()?))
 	}
 
+	/// The last changes that the replica keeps of one space, which no other builds on.
+	pub(crate) fn heads_of(&self, space: SpaceId) -> Result<BTreeSet<ChangeId>, NodeError> {
+		Ok(self.space(space)?.stored.log().heads()?)
+	}
+
 	/// Catches up with what other programs, or other libraries of the replica open in this
 	/// one, wrote to it since this one last read it ([technical design: several programs on one replica]): reads again what
 	/// it keeps of each space in memory, such as its types, from each space that another
@@ -1445,6 +1544,14 @@ impl Library {
 		// away or delete the library's own records, which every replica would take.
 		if self.is_ai_agent()? {
 			self.check_ai_agents_operations(space, &operations)?;
+		}
+		let log = self.space(space)?.stored.log();
+		let mut governs = false;
+		for operation in &operations {
+			governs = governs || log.governs(operation)?;
+		}
+		if governs {
+			self.ready_for_set_aside_purges(space, wall_millis, rng);
 		}
 		let open = self
 			.spaces
@@ -1565,6 +1672,8 @@ pub struct Closed {
 	directory: PathBuf,
 	compartment: CompartmentKey,
 	secrets: Option<CompartmentKey>,
+	/// Whether opening it leaves damage that a program found to the one that repairs it.
+	leaves_repairs: bool,
 }
 
 impl Closed {
@@ -1580,8 +1689,13 @@ impl Closed {
 		// A program of a later version may have opened the library since.
 		engines::check(&self.directory)?;
 		let key_file = KeyFile::read(&self.directory.join(KEYS))?;
-		let mut library =
-			Library::open_unlocked(&self.directory, key_file, self.compartment.clone())?;
+		let open_for = if self.leaves_repairs {
+			OpenFor::Holder
+		} else {
+			OpenFor::Use
+		};
+		let compartment = self.compartment.clone();
+		let mut library = Library::open_unlocked(&self.directory, key_file, compartment, open_for)?;
 		library.secrets_compartment.clone_from(&self.secrets);
 		Ok(library)
 	}
@@ -1606,6 +1720,19 @@ impl Closed {
 			directory: self.directory.clone(),
 			compartment: self.compartment.clone(),
 			secrets: None,
+			leaves_repairs: self.leaves_repairs,
+		}
+	}
+
+	/// The library, closed, for the holder of the sync role, which opens it again and again
+	/// beside its own repairs: opening it so leaves a damaged database of small blobs to those,
+	/// so that the holder tells what they did and syncs after them.
+	pub(crate) fn leaving_repairs(&self) -> Self {
+		Self {
+			directory: self.directory.clone(),
+			compartment: self.compartment.clone(),
+			secrets: self.secrets.clone(),
+			leaves_repairs: true,
 		}
 	}
 
@@ -1723,6 +1850,43 @@ fn repair_log(
 }
 
 impl Space {
+	/// Whether this replica can read a content now as every replica of the space can, from a
+	/// sealed copy or by a recipe.
+	pub(crate) fn holds_ordinary(&self, content: &Hash) -> Result<bool, NodeError> {
+		Ok(self.stored.holds_content(content, &self.keys)?)
+	}
+
+	/// Whether this replica can read a content now, whether it is sealed for every replica or
+	/// for the secrets.
+	pub(crate) fn holds(&self, content: &Hash) -> Result<bool, NodeError> {
+		Ok(self.stored.holds_blob(content)? || self.holds_ordinary(content)?)
+	}
+
+	/// The sealed copies that every replica of the space reads a file's content from, as
+	/// [`StoredLog::sealed_sources_of`] gives them; none without a content.
+	pub(crate) fn sealed_sources(
+		&self,
+		content: Option<Hash>,
+	) -> Result<Vec<Vec<Hash>>, NodeError> {
+		Ok(content.map_or_else(
+			|| Ok(Vec::new()),
+			|content| self.stored.sealed_sources_of(&content, &self.keys),
+		)?)
+	}
+
+	/// Opens a content for reading, as every replica of the space can.
+	pub(crate) fn open_ordinary(&self, content: &Hash) -> Result<ContentReader, StoreError> {
+		self.stored.open_content(content, &self.keys)
+	}
+
+	/// Opens a content for reading, whether it is sealed for every replica or for the secrets.
+	pub(crate) fn open_any(&self, content: &Hash) -> Result<ContentReader, StoreError> {
+		(self.open_ordinary(content)).or_else(|_| {
+			let reader = self.stored.open_blob(content)?;
+			Ok(ContentReader::Blob(Box::new(reader)))
+		})
+	}
+
 	/// Opens a space of the library with its keys, and the types that NibKeep defines in
 	/// code; the space's own types then decide which fields are secret.
 	fn open(
@@ -1753,10 +1917,9 @@ impl Space {
 		storage: &Key,
 		code_types: &Types,
 	) -> Result<Self, NodeError> {
-		if found_damaged(log) == Some(Damage::Log) {
+		let mut repaired = found_damaged(log) == Some(Damage::Log)
 			// One that another program has open is opened as it is.
-			let _ = repair_log(log, id, &keys, storage, code_types);
-		}
+			&& repair_log(log, id, &keys, storage, code_types).is_ok();
 		let open = || {
 			StoredLog::open(
 				log,
@@ -1772,6 +1935,7 @@ impl Space {
 				if repair_log(log, id, &keys, storage, code_types).is_err() {
 					return Err(error.into());
 				}
+				repaired = true;
 				open()?
 			}
 			opened => opened?,
@@ -1783,6 +1947,7 @@ impl Space {
 			keys,
 			group: std::cell::Cell::new(None),
 			types: Types::new(),
+			repaired,
 		};
 		space.read_types(code_types)?;
 		Ok(space)
@@ -2030,6 +2195,7 @@ impl Space {
 			}
 		}
 		let mut types = code_types.clone();
+		let state = State::in_storage(Kept::of_current(state.storage()));
 		types.read_entities(&state, definitions)?;
 		types.mark_secret(self.secret_for_good()?);
 		Ok(types)
@@ -2041,7 +2207,7 @@ impl Space {
 	fn check_sealed_for_secrets(&self, operations: &[Operation]) -> Result<(), NodeError> {
 		for operation in operations {
 			if let Operation::Assert { statement, .. } = operation
-				&& let Value::Blob(content) = &statement.value
+				&& let Value::Blob { hash: content, .. } = &statement.value
 				&& self.stored.secret_fields().contains(&statement.field)
 				&& !self.stored.has_secret_blob_key(content)
 			{
@@ -2053,16 +2219,16 @@ impl Space {
 
 	/// Reads the types of the space again: those in code, combined with those that the space
 	/// defines. The fields that they make secret become the secret ones. The definitions are
-	/// read in one transaction: with a transaction for each query, the 2,400 queries of the
-	/// 11 types of generated data took the state file's lock 2,400 times, which made opening
-	/// a library on a Windows laptop take twice as long, 22 ms rather than 10.
+	/// read in one transaction, and each entity at once: with a query for each property of each
+	/// field, reading them was two thirds of what opening a library took.
 	fn read_types(&mut self, code_types: &Types) -> Result<(), NodeError> {
 		let marked = self.secret_for_good()?;
 		let types = self.stored.reading(|stored| -> Result<Types, NodeError> {
 			let mut types = code_types.clone();
 			let definitions =
 				stored.find(&fields::TYPE, &Value::Text(TYPE_DEFINITION.to_string()))?;
-			types.read_entities(stored.log().state(), definitions.iter().copied())?;
+			let state = State::in_storage(Kept::of_current(stored.log().state().storage()));
+			types.read_entities(&state, definitions.iter().copied())?;
 			types.mark_secret(marked);
 			Ok(types)
 		})?;
@@ -2190,11 +2356,10 @@ impl Space {
 		languages: &Languages,
 		own: &VerifyingKey,
 	) -> Result<SpaceStatus, NodeError> {
-		let state = self.stored.log().state();
 		Ok(SpaceStatus {
 			id,
 			name: self.name(languages)?,
-			entities: entities::things(state)?.len(),
+			entities: entities::things(&self.stored)?.len(),
 			changes: self.stored.log().kept()?,
 			left: self.stored.log().is_removed(own, &self.keys)?,
 		})
@@ -2355,7 +2520,8 @@ fn defines_types(operations: &[Operation]) -> bool {
 }
 
 /// The sealed copies of a content that these spaces hold and can read, with keys of the kind
-/// given, secret or ordinary, smallest sealed hash first, each once.
+/// given, secret or ordinary, smallest sealed hash first, each once. A space that cannot be
+/// read now gives none, as whoever asks seals the content anew without one.
 pub(crate) fn held_copies_in<'a>(
 	spaces: impl IntoIterator<Item = &'a Space>,
 	content: &Hash,
@@ -2363,7 +2529,7 @@ pub(crate) fn held_copies_in<'a>(
 ) -> Vec<(Hash, Key)> {
 	let mut copies: Vec<(Hash, Key)> = spaces
 		.into_iter()
-		.flat_map(|open| open.stored.held_copies(content, secret))
+		.flat_map(|open| (open.stored.held_copies(content, secret)).unwrap_or_default())
 		.collect();
 	copies.sort_by_key(|(sealed, _)| *sealed);
 	copies.dedup_by_key(|(sealed, _)| *sealed);
@@ -2390,14 +2556,19 @@ fn code_types() -> Types {
 /// with a dot are new replicas' that are not finished, or replicas set aside. A replica that
 /// a recovery brings back in place of the one here, until it is done, hides that one, so
 /// that the two count as one library.
-fn found(directory: &Path) -> Found {
-	let Some(folders) = replica_folders(directory) else {
-		return Found::Nothing;
+///
+/// # Errors
+///
+/// Returns an error if no replica is known to be here, and the system did not let the place
+/// file of one be read, as while another program holds it: that one may be here.
+fn found(directory: &Path) -> Result<Found, NodeError> {
+	let Some((folders, unread)) = judged_folders(directory) else {
+		return Ok(Found::Nothing);
 	};
 	// Not taken for copies, which an app offers to make a device from, revoking the phone's
 	// own: the phone may give its ID again.
 	if !folders.is_empty() && place::phone_without_id(&directory.join(REPLICAS)) {
-		return Found::NoPhoneId;
+		return Ok(Found::NoPhoneId);
 	}
 	let copies = folders.iter().any(|(_, here)| !here);
 	let mut here: Vec<PathBuf> = folders
@@ -2409,8 +2580,11 @@ fn found(directory: &Path) -> Found {
 		.filter_map(|folder| recovering::replaced_by(folder))
 		.collect();
 	here.retain(|folder| !replaced.contains(folder));
-	match here.len() {
-		0 if copies => Found::Copies,
+	Ok(match here.len() {
+		0 if copies => match unread {
+			Some(error) => return Err(error),
+			None => Found::Copies,
+		},
 		0 => Found::Nothing,
 		1 => {
 			let folder = here.remove(0);
@@ -2418,33 +2592,46 @@ fn found(directory: &Path) -> Found {
 			Found::Here { folder, whole }
 		}
 		_ => Found::Several(here),
-	}
+	})
 }
+
+/// The folders of replicas, each with whether the replica is here.
+type ReplicaFolders = Vec<(PathBuf, bool)>;
 
 /// The folders of the replicas in a library's directory, each with whether it is here, as
 /// its place file says, but those whose names start with a dot: `None` if the directory has
 /// no folder of replicas.
-pub(crate) fn replica_folders(directory: &Path) -> Option<Vec<(PathBuf, bool)>> {
+pub(crate) fn replica_folders(directory: &Path) -> Option<ReplicaFolders> {
+	judged_folders(directory).map(|(folders, _)| folders)
+}
+
+/// The folders of the replicas as [`replica_folders`] gives them, and the error of a place
+/// file that is there and that the system did not let be read, if any.
+fn judged_folders(directory: &Path) -> Option<(ReplicaFolders, Option<NodeError>)> {
 	let entries = fs::read_dir(directory.join(REPLICAS)).ok()?;
 	let mut folders = Vec::new();
+	let mut unread = None;
 	for entry in entries.flatten() {
 		let folder = entry.path();
 		if entry.file_name().to_string_lossy().starts_with('.') || !folder.is_dir() {
 			continue;
 		}
-		let verdict = PlaceFile::read(&folder.join(PLACE))
-			.ok()
-			.flatten()
-			.map(|place| place.verdict(&place::whereabouts(&folder), &folder));
+		let place = PlaceFile::read(&folder.join(PLACE)).unwrap_or_else(|error| {
+			if matches!(error, NodeError::File { .. }) {
+				unread = Some(error);
+			}
+			None
+		});
+		let verdict = place.map(|place| place.verdict(&place::whereabouts(&folder), &folder));
 		folders.push((folder, verdict == Some(Verdict::Here)));
 	}
 	folders.sort();
-	Some(folders)
+	Some((folders, unread))
 }
 
 /// Reads the key file of a library's replica that is here, and tells its folder.
 fn read_key_file(directory: &Path) -> Result<(PathBuf, KeyFile), NodeError> {
-	match found(directory) {
+	match found(directory)? {
 		Found::Nothing => Err(NodeError::NoLibrary),
 		Found::Here { folder, whole } => {
 			// Before any other file of the replica, which a later version may have changed:
@@ -2560,7 +2747,7 @@ fn new_replica_folder_at(
 	wall_millis: u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<PathBuf, NodeError> {
-	match found(directory) {
+	match found(directory)? {
 		Found::Here { folder, .. } if Some(folder.as_path()) == replacing => {}
 		Found::Here { .. } | Found::Several(_) => return Err(NodeError::Exists),
 		Found::NoPhoneId => return Err(NodeError::NoPhoneId),
@@ -2599,7 +2786,7 @@ fn new_replica_folder_at(
 	let _ = fs::File::open(&replicas).and_then(|replicas| replicas.sync_all());
 	// Another replica made at the same time makes two here: this one gives way. One that
 	// it replaces counts as none, as its mark names it.
-	if let Found::Several(_) = found(directory) {
+	if let Ok(Found::Several(_)) = found(directory) {
 		let _ = fs::remove_dir_all(&folder);
 		return Err(NodeError::Exists);
 	}
@@ -2943,7 +3130,7 @@ mod tests {
 			nibkeep_base::StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let committed = library.commit(personal, operations, now + 1_000, &mut rng);
 		assert!(
@@ -2997,7 +3184,7 @@ mod tests {
 			StatementId::random(&mut rng),
 			EntityId::random(&mut rng),
 			scan.clone(),
-			Value::Blob(plain),
+			Value::content(plain),
 		)));
 		let changes =
 			|library: &Library| library.status().expect("reads the status").spaces[0].changes;

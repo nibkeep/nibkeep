@@ -169,6 +169,7 @@ impl<'a> PackReader<'a> {
 				PackItem::Blob(sealed, bytes)
 			}
 			Item::Account(_) => return Err(SyncError::protocol("a page of an account in a pack")),
+			Item::Drafts(_) => return Err(SyncError::protocol("a record of drafts in a pack")),
 		};
 		Ok(Some((item, start, self.position - start)))
 	}

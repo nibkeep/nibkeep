@@ -1,5 +1,5 @@
 //! Checking a library: its log files, state files and blobs, and the files kept where they
-//! are; and repairing a damaged log file or state file.
+//! are; and repairing a damaged log file, state file or database of small blobs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -9,13 +9,14 @@ use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::{Value, fields};
 use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::{
-	Damage, OpenedCheck, SealedCheck, StoreError, StoredLog, found_damaged, log_path,
+	Damage, OpenedCheck, RepairedBlobs, ReplicaBlobs, Save, SealedCheck, StoreError, StoredLog,
+	found_damaged, log_path,
 };
 
 use super::export::blake3_of;
 use super::opening::remember_wrong;
 use super::repair::Repair;
-use super::{Library, policies};
+use super::{Library, Space, policies};
 use crate::NodeError;
 
 /// What checking a library found.
@@ -23,6 +24,30 @@ use crate::NodeError;
 pub struct Report {
 	/// Each space, the personal space first.
 	pub spaces: Vec<SpaceReport>,
+	/// What is wrong with the database of small blobs, which the spaces share, if anything.
+	pub small_blobs: Vec<Problem>,
+	/// What a repair of that database, found damaged, made good, if one ran and succeeded.
+	pub repaired_blobs: Option<RepairedBlobs>,
+	/// What was found of the saves that this device keeps of its places.
+	pub saves: SavesReport,
+}
+
+/// What checking the kept saves found ([`Library::saves_in_folder`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavesReport {
+	/// How many were read in full, those of secret files as they are sealed.
+	pub checked: usize,
+	/// Those that do not come back as they were. No other device has them. They stay until they
+	/// are deleted ([`Library::delete_saves`]).
+	pub damaged: Vec<Save>,
+	/// How many contents were read of what the user's devices told each other that they have not
+	/// committed ([`Library::saves_on_other_devices`]).
+	pub of_drafts: usize,
+	/// How many of those were damaged. They went, and come again as this device syncs.
+	pub drafts_damaged: usize,
+	/// Why they could not be read, if they could not. If their database is damaged, it was
+	/// moved aside, and the next saves go into a new one.
+	pub failed: Option<String>,
 }
 
 /// What checking a space found.
@@ -79,9 +104,10 @@ pub enum Problem {
 	UnreadableBlob(Hash, String),
 	/// Some stored keys of a sealed blob were bad, and opening the library removed them.
 	BadBlobKeys(Hash),
-	/// No key of any space of the replica opens a sealed blob, and no purge explains why:
-	/// unless another replica sends one, its content is lost. The replica's spaces share
-	/// their blob directory, so the personal space's report names these.
+	/// No key of any space of the replica opens a sealed blob, and neither a purge explains
+	/// why nor a crash as it was written: unless another replica sends one, its content is
+	/// lost. The replica's spaces share their blob directory, so the personal space's report
+	/// names these.
 	KeylessBlob(Hash),
 	/// A file in the replica's blob directory is not a sealed blob, which the personal
 	/// space's report names.
@@ -91,10 +117,13 @@ pub enum Problem {
 	/// SQLite's check of the state file, which authenticates every page, found it damaged,
 	/// or could not run. The state file holds only what is derived from the log file.
 	StateFile(String),
-	/// The log file or the state file is damaged, but another program has the space open,
-	/// and only one that has it alone repairs it.
+	/// SQLite found the database of small blobs, which the spaces share, damaged.
+	SmallBlobs(String),
+	/// The log file, the state file or the database of small blobs is damaged, but another
+	/// program has it open, and only one that has it alone repairs it.
 	RepairWaits,
-	/// The log file or the state file is damaged, and repairing it failed, as the error says.
+	/// The log file, the state file or the database of small blobs is damaged, and repairing
+	/// it failed, as the error says.
 	NotRepaired(String),
 }
 
@@ -102,7 +131,11 @@ impl Report {
 	/// How many problems checking found.
 	#[must_use]
 	pub fn problems(&self) -> usize {
-		self.spaces.iter().map(|space| space.problems.len()).sum()
+		let spaces: usize = self.spaces.iter().map(|space| space.problems.len()).sum();
+		let saves = self.saves.damaged.len()
+			+ self.saves.drafts_damaged
+			+ usize::from(self.saves.failed.is_some());
+		spaces + self.small_blobs.len() + saves
 	}
 
 	/// Whether nothing is wrong.
@@ -120,12 +153,13 @@ impl Library {
 	/// and bad stored keys removed, when the library was opened; the report names the keys
 	/// removed. A damaged log file or state file is repaired, if this program has the space
 	/// alone ([`Library::repair_space`]); what a repair of a log file lost, the next sync
-	/// brings again from other replicas. Blobs found intact are
+	/// brings again from other replicas. The database of small blobs is read in full first,
+	/// and repaired so too ([`Library::repair_small_blobs`]). Blobs found intact are
 	/// recorded as checked at `wall_millis`; a damaged copy is moved aside, so that a sync
 	/// brings it again, as the regular check does ([technical design: checking and repair]).
 	/// Files that this device keeps where they were found are read there and checked against
 	/// their hashes too, and those whose size and modification time are unchanged recorded as
-	/// checked. What one check cannot finish is a problem in the report, and the other checks
+	/// checked. The saves that this device keeps of its places are read last. What one check cannot finish is a problem in the report, and the other checks
 	/// go on.
 	///
 	/// [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
@@ -145,6 +179,7 @@ impl Library {
 		for (&id, open) in &self.spaces {
 			known.insert(id, open.stored.known_blobs());
 		}
+		let (small_blobs, repaired_blobs) = self.check_small_blobs();
 		let mut spaces = Vec::new();
 		for id in ids {
 			let (name, unnamed) = match self.space(id)?.name(&self.languages) {
@@ -190,7 +225,7 @@ impl Library {
 				spaces.push(report);
 				continue;
 			};
-			let read = check_in_place(&open.stored, self.info.device, &mut report);
+			let read = check_in_place(open, self.info.device, &mut report);
 			// Every unchanged plain copy is recorded as checked, held or not, those read
 			// above without reading them again.
 			if let Err(error) = self.check_plain_now(id, &read, wall_millis) {
@@ -200,7 +235,30 @@ impl Library {
 		}
 		// What was moved aside is recorded in every space that keeps a key for it.
 		self.note_aside(wall_millis);
-		Ok(Report { spaces })
+		Ok(Report {
+			spaces,
+			small_blobs,
+			repaired_blobs,
+			saves: self.check_saves(),
+		})
+	}
+
+	/// Reads the database of small blobs in full, and repairs it if it is damaged. Returns what
+	/// is wrong with it, and what the repair made good.
+	fn check_small_blobs(&self) -> (Vec<Problem>, Option<RepairedBlobs>) {
+		let mut problems = match ReplicaBlobs::of(self.directory()).check_database() {
+			Ok(found) => found.into_iter().map(Problem::SmallBlobs).collect(),
+			Err(error) => vec![Problem::Unchecked(error.to_string())],
+		};
+		if !self.small_blobs_damaged() {
+			return (problems, None);
+		}
+		match self.repair_small_blobs() {
+			Ok(repaired) => return (problems, Some(repaired)),
+			Err(error) if error.in_use() => problems.push(Problem::RepairWaits),
+			Err(error) => problems.push(Problem::NotRepaired(error.to_string())),
+		}
+		(problems, None)
 	}
 
 	/// Repairs a space whose log file or state file the checks found damaged, as its report
@@ -289,13 +347,10 @@ fn check_space(
 			.extend(found.into_iter().map(Problem::StateFile)),
 		Err(error) => report.problems.push(Problem::StateFile(error.to_string())),
 	}
-	report.problems.extend(
-		stored
-			.blob_keys_dropped_at_open()
-			.iter()
-			.copied()
-			.map(Problem::BadBlobKeys),
-	);
+	match stored.check_blob_keys(keys) {
+		Ok(found) => (report.problems).extend(found.into_iter().map(Problem::BadBlobKeys)),
+		Err(error) => report.problems.push(Problem::Unchecked(error.to_string())),
+	}
 	let inventory = match stored.blob_inventory(elsewhere) {
 		Ok(inventory) => inventory,
 		Err(error) => {
@@ -335,8 +390,16 @@ fn check_space(
 	}
 	// The copies kept aside, moved by an earlier check or by this one in another space,
 	// that still read damaged: each one put back, as intact after all, is no problem.
-	for sealed in stored.aside_blobs() {
-		let content = stored.log().content_of_sealed(&sealed).unwrap_or(sealed);
+	let aside = match stored.aside_blobs() {
+		Ok(aside) => aside,
+		Err(error) => {
+			report.problems.push(Problem::Unchecked(error.to_string()));
+			return;
+		}
+	};
+	for sealed in aside {
+		let known = stored.content_of_sealed(&sealed).ok().flatten();
+		let content = known.unwrap_or(sealed);
 		if damaged.contains(&content) {
 			continue;
 		}
@@ -361,12 +424,15 @@ fn damaged_or_wrong_key(
 	(stored, keys, directory): (&mut StoredLog, &SpaceKeys, &Path),
 	content: &Hash,
 ) -> Problem {
-	let sealed: Vec<Hash> = stored
-		.log()
-		.blob_keys(content)
-		.map(|(sealed, _)| *sealed)
-		.filter(|sealed| stored.holds_sealed(sealed))
-		.collect();
+	let log = stored.log();
+	let keyed = (log.blob_keys(content, keys))
+		.and_then(|own| Ok(own.into_iter().chain(log.text_keys(content, keys)?)));
+	let sealed: Vec<Hash> = match keyed {
+		Ok(keyed) => (keyed.map(|(sealed, _)| sealed))
+			.filter(|sealed| stored.holds_sealed(sealed))
+			.collect(),
+		Err(error) => return Problem::UnreadableBlob(*content, error.to_string()),
+	};
 	let (mut moved, mut wrong) = (false, false);
 	let mut failed = None;
 	for each in sealed {
@@ -401,12 +467,12 @@ fn damaged_or_wrong_key(
 /// place on `device` that an origin names, and tells whether it still holds the content.
 /// Returns the hash of each place it read.
 fn check_in_place(
-	stored: &StoredLog,
+	open: &Space,
 	device: EntityId,
 	report: &mut SpaceReport,
 ) -> BTreeMap<String, Hash> {
 	let mut read = BTreeMap::new();
-	let files = match stored.find(&fields::TYPE, &Value::Text(FILE.to_string())) {
+	let files = match (open.stored).find(&fields::TYPE, &Value::Text(FILE.to_string())) {
 		Ok(files) => files,
 		Err(error) => {
 			report.problems.push(Problem::Unchecked(error.to_string()));
@@ -415,7 +481,7 @@ fn check_in_place(
 	};
 	let mut checked = BTreeSet::new();
 	for file in files {
-		match kept_in_place(stored, device, file, &mut checked) {
+		match kept_in_place(open, device, file, &mut checked) {
 			Ok(Some((content, places))) => {
 				let mut held = false;
 				for place in places {
@@ -445,14 +511,14 @@ fn check_in_place(
 /// places there, unless the file is deleted, its content is in the store, or it was checked
 /// already, as `checked` notes.
 fn kept_in_place(
-	stored: &StoredLog,
+	open: &Space,
 	device: EntityId,
 	file: EntityId,
 	checked: &mut BTreeSet<EntityId>,
 ) -> Result<Option<(Hash, Vec<String>)>, NodeError> {
-	let state = stored.log().state();
+	let state = open.stored.log().state();
 	let file = state.canonical(file)?;
-	if !checked.insert(file) || state.is_deleted(file)? {
+	if !checked.insert(file) || open.stored.is_gone(file)? {
 		return Ok(None);
 	}
 	let content =
@@ -460,12 +526,15 @@ fn kept_in_place(
 			.current(file, &CONTENT)?
 			.iter()
 			.find_map(|statement| match statement.value {
-				Value::Blob(hash) => Some(hash),
+				Value::Blob { hash, .. } => Some(hash),
 				_ => None,
 			});
-	let Some(content) = content.filter(|content| !stored.holds_ordinary_blob(content)) else {
+	let Some(content) = content else {
 		return Ok(None);
 	};
+	if open.holds_ordinary(&content)? {
+		return Ok(None);
+	}
 	let places = policies::origins_of(state, file)?
 		.into_iter()
 		.filter(|(_, on, _)| *on == device)

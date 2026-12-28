@@ -1,17 +1,17 @@
-//! The person's own Git, run for the repositories in NibKeep's trees, with their settings and
+//! The person's own Git, run for the repositories in NibKeep's folders, with their settings and
 //! credentials: reading what a repository's remotes, branch and commit are, finding the work
 //! that only this computer holds, and cloning what other devices recorded, once the engine
 //! has said a clone may take it. The engine knows nothing of Git: `nib` and apps run
-//! it through this crate, alike ([technical design: trees]).
+//! it through this crate, alike ([technical design: places by commits]).
 //!
-//! [technical design: trees]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#15-trees
+//! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_node::{GitRepository, Library, ToClone};
+use nibkeep_node::{GitReader, GitRepository, Library, ToClone};
 
 /// Clears from a command of Git the variables that would make it work on another repository
 /// than the folder it is given, as a hook or an alias of Git that runs `nib` sets them.
@@ -95,6 +95,12 @@ impl Git {
 		if let Some(parent) = folder.parent() {
 			git.env("GIT_CEILING_DIRECTORIES", parent);
 		}
+		// A program with no console of its own, as `nibsync`, would show one for each run.
+		#[cfg(windows)]
+		{
+			const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+			std::os::windows::process::CommandExt::creation_flags(&mut git, CREATE_NO_WINDOW);
+		}
 		let output = git
 			.env("GIT_OPTIONAL_LOCKS", "0")
 			.env("GIT_TERMINAL_PROMPT", "0")
@@ -108,9 +114,9 @@ impl Git {
 			.then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 	}
 
-	/// What Git says of the repositories at `paths` in the tree at `root`: their remotes,
+	/// What Git says of the repositories at `paths` in the folder at `root`: their remotes,
 	/// branch, the remote the branch follows, and commit. One that Git cannot read is left
-	/// out, which leaves it as the tree records it.
+	/// out, which leaves it as the space records it.
 	#[must_use]
 	pub fn describe(&self, root: &Path, paths: &[String]) -> Vec<GitRepository> {
 		paths
@@ -119,9 +125,16 @@ impl Git {
 			.collect()
 	}
 
-	/// What Git says of the repository in `folder`, at `path` in the tree: its own, never
-	/// one above it, with the remotes of its own settings, each at the address it fetches
-	/// from, its first.
+	/// It as what reads the repositories in live places, for the program that keeps those in
+	/// step.
+	#[must_use]
+	pub fn into_reader(self) -> GitReader {
+		GitReader::new(move |root, paths| self.describe(root, paths))
+	}
+
+	/// What Git says of the repository in `folder`, at `path` in the place: its own, never one
+	/// above it, with the remotes of its own settings, each at the address it fetches from,
+	/// its first.
 	#[must_use]
 	pub fn describe_one(&self, folder: &Path, path: &str) -> Option<GitRepository> {
 		// A folder that holds no repository of its own is left as it is.
@@ -315,7 +328,7 @@ impl Git {
 }
 
 impl Git {
-	/// Clones a repository that the tree `tree` of `space` records, and its copy here does
+	/// Clones a repository that the folder `folder` of `space` records, and its copy here does
 	/// not hold, into the hidden folder the engine makes for it, and has the engine put the
 	/// clone in its place and record it, as `nib clone` and `nib pull` do. A clone that fails
 	/// is removed, with the folders made for it; one whose branch no remote has takes the
@@ -329,11 +342,11 @@ impl Git {
 	pub fn clone_recorded(
 		&self,
 		library: &Library,
-		(space, tree): (SpaceId, EntityId),
+		(space, folder): (SpaceId, EntityId),
 		repository: &ToClone,
 	) -> Result<(), String> {
 		let mut place = library
-			.prepare_clone(space, tree, repository)
+			.prepare_clone(space, folder, repository)
 			.map_err(|error| error.to_string())?;
 		let mut cloned = self.clone(repository, &place.folder);
 		if let Err(why) = &cloned
@@ -347,7 +360,7 @@ impl Git {
 				..repository.clone()
 			};
 			place = library
-				.prepare_clone(space, tree, repository)
+				.prepare_clone(space, folder, repository)
 				.map_err(|error| error.to_string())?;
 			cloned = self.clone(&without_branch, &place.folder);
 		}
@@ -357,7 +370,7 @@ impl Git {
 			.ok_or("Git cannot read the clone")?;
 		// Moved or deleted elsewhere meanwhile: the clone goes, and an update tells.
 		library
-			.repository_cloned(space, tree, (repository, &described), place)
+			.repository_cloned(space, folder, (repository, &described), place)
 			.map_err(|error| error.to_string())
 	}
 }

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::common::library;
 use nibkeep_testkit::media::Photo;
 
-fn folder(name: &str) -> PathBuf {
+fn scratch(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name)
 }
 
@@ -31,7 +31,7 @@ fn photo(taken: &'static str) -> Vec<u8> {
 fn files_come_from_a_named_source_and_a_takeout_with_its_albums() {
 	let mut test = library("imports");
 	// An old phone's folder, copied to the computer.
-	let phone = folder("imports, phone");
+	let phone = scratch("imports, phone");
 	fs::create_dir_all(phone.join("DCIM/Camera")).expect("makes");
 	fs::write(
 		phone.join("DCIM/Camera/IMG_2041.jpg"),
@@ -50,7 +50,7 @@ fn files_come_from_a_named_source_and_a_takeout_with_its_albums() {
 	assert_eq!(sources.as_array().map(Vec::len), Some(1), "{sources}");
 
 	// A Takeout of one album, with the same photo, and one of its own.
-	let archive = folder("imports, takeout").join("takeout-001.zip");
+	let archive = scratch("imports, takeout").join("takeout-001.zip");
 	let mut zip = zip::ZipWriter::new(File::create(&archive).expect("creates"));
 	let options = zip::write::SimpleFileOptions::default();
 	let album = "Takeout/Google Photos/Christmas 2019";
@@ -64,7 +64,7 @@ fn files_come_from_a_named_source_and_a_takeout_with_its_albums() {
 		(format!("{album}/IMG_2042.jpg"), photo("2019:12:24 19:00:00")),
 		(
 			format!("{album}/IMG_2042.jpg.json"),
-			br#"{"title":"IMG_2042.jpg","description":"The tree","photoTakenTime":{"timestamp":"1577210400"}}"#.to_vec(),
+			br#"{"title":"IMG_2042.jpg","description":"The folder","photoTakenTime":{"timestamp":"1577210400"}}"#.to_vec(),
 		),
 	] {
 		zip.start_file(path, options).expect("starts");
@@ -93,7 +93,7 @@ fn files_come_from_a_named_source_and_a_takeout_with_its_albums() {
 		"Google Photos and the album: {folders}"
 	);
 	// A file of another kind is no Takeout.
-	let other = folder("imports, other").join("notes.txt");
+	let other = scratch("imports, other").join("notes.txt");
 	fs::write(&other, b"notes").expect("writes");
 	assert!(
 		test.nib(&["import", other.to_str().expect("UTF-8")])

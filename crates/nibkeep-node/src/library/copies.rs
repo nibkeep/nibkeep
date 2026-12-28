@@ -5,7 +5,6 @@
 
 use std::convert::Infallible;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -15,12 +14,12 @@ use nibkeep_crypto::PassphraseParams;
 use nibkeep_crypto::rand_core::{CryptoRng, TryCryptoRng, TryRng};
 use nibkeep_governance::PairingCode;
 use nibkeep_keys::{KeyFile, NewProtection, Protection, Unlocker};
-use nibkeep_store::{CopiedItem, log_path, take_copied_log};
+use nibkeep_store::{CopiedBlobs, CopiedItem, log_path, take_copied_log};
 use nibkeep_sync::{Holder, Transport, TransportError};
 
 use super::sync::{Joining, Sponsor, Syncing, endpoint_of};
 use super::taking::NewDevice;
-use super::{INFO, KEYS, Library, REPLICAS, new_replica_folder, replica_folders};
+use super::{INFO, KEYS, Library, OpenFor, REPLICAS, new_replica_folder, replica_folders};
 use crate::NodeError;
 use crate::info::{Info, write_file};
 use crate::place::{Drive, declare_drive};
@@ -283,6 +282,21 @@ impl Library {
 		)
 	}
 
+	/// Syncs this replica with another in this process, without a network, as `nib sync` does
+	/// with one that it found: this one connects. Benchmarks time a sync with it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the sync fails.
+	pub fn sync_in_process(
+		&mut self,
+		other: &mut Self,
+		now: &dyn Fn() -> u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		sync_in_process(self, other, now, rng)
+	}
+
 	/// What a device made from this replica, a copy's, is to take: the spaces that it holds,
 	/// but those whose drop it stated, and, as it says, the spaces given to it later or not. A
 	/// space that it was dropping, and still holds, it takes, as its blobs whose copies
@@ -338,14 +352,17 @@ impl Library {
 				continue;
 			}
 			let mut read = false;
+			let private_blobs = private_folder(&own, "taking-in", &mut rng)?;
+			let blobs = CopiedBlobs::of(copy.clone(), private_blobs.clone());
 			for &space in spaces {
 				let log = log_path(copy, space);
 				if !log.exists() {
 					continue;
 				}
 				let private = private_folder(&own, "taking-in", &mut rng)?;
-				let took = take_copied_log(&log, &private, &mut |item| {
-					let new = take(&mut syncing, space, item, taken_as).map_err(Taking::Here)?;
+				let took = take_copied_log(&log, space, &private, &mut |item| {
+					let new = take(&mut syncing, space, (item, &blobs), taken_as)
+						.map_err(Taking::Here)?;
 					taken.items += usize::from(new);
 					Ok::<(), Taking>(())
 				});
@@ -360,6 +377,8 @@ impl Library {
 				}
 				syncing.finish_space(space)?;
 			}
+			drop(blobs);
+			let _ = fs::remove_dir_all(&private_blobs);
 			taken.copies += usize::from(read);
 		}
 		taken.refused = syncing.refused();
@@ -524,6 +543,8 @@ fn gather(root: &Path, folder: &Path, files: &mut Vec<(String, u64, u128)>) {
 					gather(root, &path, files);
 				}
 			}
+			// The database of small blobs, with its write-ahead log.
+			Ok(_) if entry.file_name().to_string_lossy().starts_with("blobs.") => {}
 			Ok(_) => {
 				let Ok(metadata) = entry.metadata() else {
 					continue;
@@ -579,7 +600,7 @@ fn open_privately(
 	// Its spaces start empty, and take in what the copy's hold, checked as what another
 	// replica sends: the copy's logs, which another computer may have written, are never
 	// opened as logs of this computer's.
-	let mut library = Library::open_spaces(&folder, private_keys, compartment, true)?;
+	let mut library = Library::open_spaces(&folder, private_keys, compartment, OpenFor::TakingIn)?;
 	library.take_in_from(copy, now)?;
 	library.finish_opening()?;
 	Ok(library)
@@ -894,12 +915,12 @@ fn remove_private_folders(own: &Path, what: &str) {
 	}
 }
 
-/// Takes in one item of a copy, as a sync takes in what another replica sends, a change as
-/// from whom `taken_as` says; whether it was new.
+/// Takes in one item of a copy, whose sealed blobs are `blobs`, as a sync takes in what
+/// another replica sends, a change as from whom `taken_as` says; whether it was new.
 fn take(
 	syncing: &mut Syncing<'_>,
 	space: SpaceId,
-	item: CopiedItem,
+	(item, blobs): (CopiedItem, &CopiedBlobs),
 	taken_as: As,
 ) -> Result<bool, NodeError> {
 	match item {
@@ -914,15 +935,17 @@ fn take(
 		}
 		CopiedItem::RecordKey(statement, key) => syncing.receive_record_key(space, statement, key),
 		CopiedItem::BlobKey(sealed, key) => syncing.receive_blob_key(space, sealed, key),
-		CopiedItem::Blob(sealed, path) => {
-			// Read from the copy's file, and checked against its sealed hash as it is
-			// written here: never linked to the copy's.
-			let Ok(file) = fs::File::open(&path) else {
+		CopiedItem::Blob(sealed) => {
+			if syncing.holds_blob(space, &sealed) {
+				return Ok(false);
+			}
+			// Checked against its sealed hash as it is written here: never linked to the
+			// copy's.
+			let Some(mut blob) = blobs.open(&sealed) else {
 				return Ok(false);
 			};
-			let size = file.metadata().map_or(0, |metadata| metadata.len());
-			let mut bytes: Box<dyn Read> = Box::new(file);
-			syncing.receive_blob(space, sealed, size, &mut bytes)
+			let size = blob.size().unwrap_or(0);
+			syncing.receive_blob(space, sealed, size, &mut blob)
 		}
 	}
 }

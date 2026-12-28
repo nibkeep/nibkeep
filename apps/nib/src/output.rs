@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use nibkeep_base::EntityId;
 use nibkeep_model::{FieldName, Labels, Languages, Multiplicity, TypeDef, Types, Value};
 use nibkeep_node::{
@@ -19,7 +20,7 @@ use serde_json::json;
 
 use crate::escapes::{in_row, row};
 use crate::types::{kind_json, kind_text, multiplicity_json, multiplicity_text};
-use crate::{CliError, Firewall};
+use crate::{CliError, Firewall, saves};
 
 /// Prints several lines of `nib`'s own at once, as `writeln!` prints one row: what they take
 /// in is as it is, so a name or a value in them goes through [`in_row`].
@@ -2066,31 +2067,83 @@ pub(crate) fn space_renamed(
 	Ok(())
 }
 
+/// A report as JSON.
+fn report_json(report: &Report) -> serde_json::Value {
+	let spaces: Vec<serde_json::Value> = report
+		.spaces
+		.iter()
+		.map(|space| {
+			let problems: Vec<String> = space.problems.iter().map(problem).collect();
+			json!({
+				"id": space.id.to_string(),
+				"name": space.name,
+				"changes": space.changes,
+				"blobs": space.blobs,
+				"waiting": space.waiting,
+				"in_place": space.in_place,
+				"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+				"problems": problems,
+				"repaired": repair_json(space.repaired.as_ref()),
+			})
+		})
+		.collect();
+	json!({
+		"sound": report.is_sound(),
+		"spaces": spaces,
+		"small_blobs": {
+			"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
+			"repaired": report.repaired_blobs.map(|repaired| {
+				json!({ "kept": repaired.kept, "lost": repaired.lost })
+			}),
+		},
+		"saves": {
+			"checked": report.saves.checked,
+			"damaged": report.saves.damaged.iter().map(damaged_save_json).collect::<Vec<_>>(),
+			"of_other_devices": {
+				"checked": report.saves.of_drafts,
+				"damaged": report.saves.drafts_damaged,
+			},
+			"failed": report.saves.failed,
+		},
+	})
+}
+
 /// Prints what checking the library found.
 pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Result<(), CliError> {
 	if json {
-		let spaces: Vec<serde_json::Value> = report
-			.spaces
-			.iter()
-			.map(|space| {
-				let problems: Vec<String> = space.problems.iter().map(problem).collect();
-				json!({
-					"id": space.id.to_string(),
-					"name": space.name,
-					"changes": space.changes,
-					"blobs": space.blobs,
-					"waiting": space.waiting,
-					"in_place": space.in_place,
-					"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-					"problems": problems,
-					"repaired": repair_json(space.repaired.as_ref()),
-				})
-			})
-			.collect();
-		return print_json(
-			&json!({ "sound": report.is_sound(), "spaces": spaces }),
+		return print_json(&report_json(report), output);
+	}
+	if !report.small_blobs.is_empty() || report.repaired_blobs.is_some() {
+		writeln!(output, "Small blobs, which the spaces share: damaged")?;
+		for found in &report.small_blobs {
+			writeln!(output, "  {}", problem(found))?;
+		}
+		if let Some(repaired) = &report.repaired_blobs {
+			writeln!(output, "  {}", blobs_repair_text(repaired))?;
+		}
+	}
+	if let Some(why) = &report.saves.failed {
+		writeln!(output, "Saves kept of places: cannot be read, {why}")?;
+	}
+	for save in &report.saves.damaged {
+		let name = saves::name(save.id);
+		writeln!(
 			output,
-		);
+			"{name}, of {}, is damaged and does not come back; nib purge {name} --yes deletes it",
+			shown(&save.path),
+		)?;
+	}
+	if report.saves.drafts_damaged > 0 {
+		writeln!(
+			output,
+			"Of what your devices have not committed, {} held here: damaged; the next sync brings {} again",
+			count(report.saves.drafts_damaged, "file", "files"),
+			if report.saves.drafts_damaged == 1 {
+				"it"
+			} else {
+				"them"
+			},
+		)?;
 	}
 	for space in &report.spaces {
 		let waiting = if space.waiting == 0 {
@@ -2164,6 +2217,18 @@ fn repair_text(repair: &nibkeep_node::Repair) -> String {
 	}
 }
 
+/// What a repair of the database of small blobs made good, in words.
+fn blobs_repair_text(repaired: &nibkeep_node::RepairedBlobs) -> String {
+	let kept = count(repaired.kept, "blob", "blobs");
+	match repaired.lost {
+		0 => format!("their database was repaired, with {kept} kept"),
+		lost => format!(
+			"their database was repaired: {kept} kept and {lost} lost, which the next sync brings again from other devices that hold {}",
+			if lost == 1 { "it" } else { "them" }
+		),
+	}
+}
+
 /// What a repair made good, in JSON.
 fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
 	match repair {
@@ -2173,6 +2238,10 @@ fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
 			json!({ "log_file": { "kept": repaired.kept, "lost": repaired.lost } })
 		}
 	}
+}
+
+fn damaged_save_json(save: &nibkeep_node::Save) -> serde_json::Value {
+	json!({ "save": saves::name(save.id), "path": save.path })
 }
 
 /// A problem that checking found, in words.
@@ -2197,7 +2266,7 @@ fn problem(problem: &Problem) -> String {
 			format!("the copy of blob {content} cannot be read: {error}")
 		}
 		Problem::BadBlobKeys(sealed) => format!(
-			"bad keys of the sealed file {sealed} were found and removed when the library opened"
+			"bad keys of the sealed file {sealed} were found and removed"
 		),
 		Problem::KeylessBlob(sealed) => format!(
 			"no key opens the sealed file {sealed}; unless another device has one, its content is lost"
@@ -2205,7 +2274,8 @@ fn problem(problem: &Problem) -> String {
 		Problem::UnknownFile(path) => format!("{} is not a sealed blob", path.display()),
 		Problem::Unchecked(error) => format!("the checks could not finish: {error}"),
 		Problem::StateFile(found) => format!("the state file is damaged: {found}"),
-		Problem::RepairWaits => "another program has the space open, so the damage waits for its repair: run `nib verify` again once none has, or the program that syncs this device repairs it when its checks find it".to_owned(),
+		Problem::SmallBlobs(found) => format!("their database is damaged: {found}"),
+		Problem::RepairWaits => "another program has it open, so the damage waits for its repair: run `nib verify` again once none has, or the program that syncs this device repairs it when its checks find it".to_owned(),
 		Problem::NotRepaired(error) => format!("repairing the damage failed: {error}"),
 		_ => "something else is wrong".to_owned(),
 	}
@@ -2243,7 +2313,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		"also": also,
 		"thumbnails": thumbnails,
 		"checkouts": copies(&purge.checkouts),
-		"tree_copies": copies(&purge.tree_copies),
+		"place_copies": copies(&purge.place_copies),
 		"originals": originals,
 		"waiting": waiting_copies_json(&purge.waiting),
 		"purged": done,
@@ -2483,7 +2553,7 @@ fn waiting_copies(
 
 /// Prints what a purge takes away, or would: how many values of the field, of them how many
 /// secret, from how many changes, and how many stored copies of the content they hold; then
-/// the thumbnails made of that content, this device's checkouts of it and copies of trees'
+/// the thumbnails made of that content, this device's checkouts of it and copies of folders'
 /// files that hold it, deleted unless edited, and the originals that stay where they are.
 pub(crate) fn purge(
 	purge: &Purge,
@@ -2548,8 +2618,8 @@ pub(crate) fn purge(
 		)?;
 	}
 	let checkouts = purge.checkouts.iter().map(|copy| ("checkout", copy));
-	let tree_copies = purge.tree_copies.iter().map(|copy| ("in tree ", copy));
-	for (kind, copy) in checkouts.chain(tree_copies) {
+	let place_copies = purge.place_copies.iter().map(|copy| ("in place", copy));
+	for (kind, copy) in checkouts.chain(place_copies) {
 		let what = match (copy.edited, done, copy.deleted) {
 			(true, _, _) => format!("edited, {kept}"),
 			(false, false, _) => "would be deleted".to_owned(),
@@ -2797,7 +2867,7 @@ pub(crate) fn entity(
 			.values
 			.iter()
 			.map(|shown| {
-				let text = value_text(&shown.value, name_of);
+				let text = value_line(&shown.value, name_of);
 				// "Date unknown" matters where the field's other values have dates.
 				let dated = field.values.iter().any(|other| other.valid_time.is_some());
 				let mut notes = Vec::new();
@@ -2889,6 +2959,7 @@ pub(crate) fn secret_values(
 					"statement": shown.statement.to_string(),
 					"kind": kind_json(shown.value.kind()),
 					"value": value_json(&shown.value),
+					"length": length_json(&shown.value),
 				})
 			})
 			.collect();
@@ -3205,6 +3276,7 @@ fn entity_json(
 						"conflict": value_conflict_json(shown.conflict.as_ref()),
 						"kind": kind_json(shown.value.kind()),
 						"value": value_json(&shown.value),
+						"length": length_json(&shown.value),
 						"valid_time": shown.valid_time.as_ref().map(ToString::to_string),
 						"presence": presence_json(shown),
 						"language": shown.language,
@@ -3884,6 +3956,20 @@ pub(crate) fn thumbnails_made(
 		value["left"] = json!(left);
 		return print_json(&value, output);
 	}
+	writeln!(output, "{}", thumbnails_text(made))?;
+	if left > 0 {
+		writeln!(
+			output,
+			"{} of the formats nib reads still {} none",
+			count(left, "picture", "pictures"),
+			if left == 1 { "has" } else { "have" }
+		)?;
+	}
+	Ok(())
+}
+
+/// What making thumbnails did, in words.
+fn thumbnails_text(made: nibkeep_node::ThumbnailsMade) -> String {
 	let mut parts = vec![format!(
 		"Made {}",
 		count(made.made, "thumbnail", "thumbnails")
@@ -3909,16 +3995,7 @@ pub(crate) fn thumbnails_made(
 	if made.linking_failed {
 		parts.push("an error of the library stopped linking copies".to_owned());
 	}
-	writeln!(output, "{}", parts.join(", "))?;
-	if left > 0 {
-		writeln!(
-			output,
-			"{} of the formats nib reads still {} none",
-			count(left, "picture", "pictures"),
-			if left == 1 { "has" } else { "have" }
-		)?;
-	}
-	Ok(())
+	parts.join(", ")
 }
 
 /// A thumbnail, for people: its size and how it was made, such as `512×384 pixels, made
@@ -5026,8 +5103,10 @@ pub(crate) fn history(
 							"statement": value.statement.to_string(),
 							"kind": kind_json(value.value.kind()),
 							"value": value_json(&value.value),
+							"length": length_json(&value.value),
 							"valid_time": value.valid_time.as_ref().map(ToString::to_string),
 							"language": value.language,
+							"modified": value.modified.as_ref().map(ToString::to_string),
 							"recorded": moment_json(value.recorded.millis()),
 							"restated": value.restated.map(|at| moment_json(at.millis())),
 							"replaced": value.replaced.map(|at| moment_json(at.millis())),
@@ -5078,15 +5157,15 @@ pub(crate) fn history(
 				"    {}  {:<width$}  {}{notes}",
 				moment_text(value.recorded.millis(), zone),
 				who(value),
-				value_text(&value.value, name_of),
+				value_line(&value.value, name_of),
 			)?;
 		}
 	}
 	Ok(())
 }
 
-/// What `nib history` notes of a past value: its language, its valid time, a purge that
-/// stated it again, a move that carried it, a migration that moved it to its type's newer
+/// What `nib history` notes of a past value: its language, its valid time, when its file was
+/// last modified, a purge that stated it again, a move that carried it, a migration that moved it to its type's newer
 /// shape, and when it was replaced.
 fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String> {
 	let mut notes = Vec::new();
@@ -5095,6 +5174,9 @@ fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String>
 	}
 	if let Some(valid_time) = &value.valid_time {
 		notes.push(valid_time.to_string());
+	}
+	if let Some(modified) = &value.modified {
+		notes.push(format!("the file last modified {modified}"));
 	}
 	if let Some(restated) = value.restated {
 		notes.push(format!(
@@ -5191,7 +5273,8 @@ pub(crate) fn languages(
 }
 
 /// Prints a list of entities: a short ID, the name and the types of each, and of those
-/// that a search found through a link, the entity it went through, which the list holds.
+/// that a search found through a link, the entity it went through, which the list holds. A
+/// folder in a list of folders goes by its path, with where this device keeps it.
 pub(crate) fn entities(
 	listed: &[Listed],
 	json: bool,
@@ -5210,7 +5293,10 @@ pub(crate) fn entities(
 	};
 	let names: Vec<_> = listed
 		.iter()
-		.map(|entity| in_row(entity.name.as_deref().unwrap_or("(no name)")))
+		.map(|entity| {
+			let path = (entity.whereabouts.as_ref()).and_then(|at| at.path.as_deref());
+			in_row(path.or(entity.name.as_deref()).unwrap_or("(no name)"))
+		})
 		.collect();
 	let width = names.iter().map(|name| name.len()).max().unwrap_or(0);
 	for (entity, name) in listed.iter().zip(&names) {
@@ -5218,9 +5304,12 @@ pub(crate) fn entities(
 		let via = entity
 			.via
 			.map_or_default(|via| format!("  (via {})", name_of(via)));
+		let here = (entity.whereabouts.as_ref())
+			.and_then(|at| at.root.as_ref())
+			.map_or_default(|root| format!("  (here in {})", root.display()));
 		writeln!(
 			output,
-			"{}  {name:<width$}  {}{via}",
+			"{}  {name:<width$}  {}{via}{here}",
 			short(entity.id),
 			types.join(", ")
 		)?;
@@ -5287,14 +5376,25 @@ fn not_looked_in(missed: &[String], output: &mut dyn Write) -> Result<(), CliErr
 }
 
 /// An entity listed, in JSON: its ID, name, types, and the entity it was found through.
+/// In a list of folders, also where each is: its path in the space, its own folder on this
+/// device, and that of the nearest folder it is in, or of the whole space.
 fn listed_json(entity: &Listed) -> serde_json::Value {
 	let types: Vec<String> = entity.types.iter().map(ToString::to_string).collect();
-	json!({
+	let mut value = json!({
 		"id": entity.id.to_string(),
 		"name": entity.name,
 		"types": types,
 		"via": entity.via.map(|via| via.to_string()),
-	})
+	});
+	if let Some(at) = &entity.whereabouts {
+		let shown = |path: &Option<std::path::PathBuf>| {
+			path.as_ref().map(|path| path.display().to_string())
+		};
+		value["path"] = json!(at.path);
+		value["root"] = json!(shown(&at.root));
+		value["within"] = json!(shown(&at.within));
+	}
+	value
 }
 
 /// Prints what `nib find` found in each space: the first entities, as [`entities_in_spaces`]
@@ -5418,11 +5518,32 @@ pub(crate) fn value_text(value: &Value, name_of: &dyn Fn(EntityId) -> Option<Str
 		Value::Boolean(false) => "no".to_owned(),
 		Value::Date(date) => date.to_string(),
 		Value::Reference(entity) => name_of(*entity).unwrap_or_else(|| short(*entity)),
-		Value::Blob(hash) => hash.to_string(),
+		Value::Blob { hash, .. } => hash.to_string(),
 		Value::Decimal(decimal) => decimal.to_string(),
 		Value::Quantity(quantity) => quantity.to_string(),
 		Value::Name(name) => name.full().to_owned(),
+		Value::Bytes(bytes) => Base64UrlUnpadded::encode_string(bytes),
 		Value::Unknown(_) => "(unreadable)".to_owned(),
+	}
+}
+
+/// A value among others of its entity: as [`value_text`] writes it, and of a content its length.
+fn value_line(value: &Value, name_of: &dyn Fn(EntityId) -> Option<String>) -> String {
+	let text = value_text(value, name_of);
+	match value {
+		Value::Blob {
+			length: Some(length),
+			..
+		} => format!("{text} ({})", rough_size(*length)),
+		_ => text,
+	}
+}
+
+/// How many bytes a value that is a content has, in JSON; null for any other value.
+fn length_json(value: &Value) -> serde_json::Value {
+	match value {
+		Value::Blob { length, .. } => json!(length),
+		_ => serde_json::Value::Null,
 	}
 }
 
@@ -5436,7 +5557,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 		Value::Boolean(boolean) => json!(boolean),
 		Value::Date(date) => json!(date.to_string()),
 		Value::Reference(entity) => json!(entity.to_string()),
-		Value::Blob(hash) => json!(hash.to_string()),
+		Value::Blob { hash, .. } => json!(hash.to_string()),
 		// Decimals are strings that keep their precision, as the encoding's JSON form says.
 		Value::Decimal(decimal) => json!(decimal.to_string()),
 		Value::Quantity(quantity) => json!({
@@ -5450,6 +5571,7 @@ fn value_json(value: &Value) -> serde_json::Value {
 				.collect();
 			serde_json::Value::Object(parts)
 		}
+		Value::Bytes(bytes) => json!(Base64UrlUnpadded::encode_string(bytes)),
 		Value::Unknown(_) => serde_json::Value::Null,
 	}
 }
@@ -6897,7 +7019,7 @@ fn paths_json(paths: &[std::path::PathBuf]) -> serde_json::Value {
 		.collect()
 }
 
-/// Says which copies of checkouts and of trees' files a sync deleted, as it brought purges
+/// Says which copies of checkouts and of folders' files a sync deleted, as it brought purges
 /// of their content.
 fn deleted_text(deleted: &[std::path::PathBuf], output: &mut dyn Write) -> Result<(), CliError> {
 	for path in deleted {
@@ -7240,7 +7362,36 @@ pub(crate) fn held(
 			};
 			progress(&text, json, output)
 		}
+		nibkeep_node::Held::RepairedSmallBlobs(repaired) => {
+			let text = match repaired {
+				Ok(repaired) => blobs_repair_text(repaired),
+				Err(error) if error.in_use() => {
+					"their database is damaged, and waits for its repair until no other program has it open".to_owned()
+				}
+				Err(error) => format!("repairing their database failed: {error}"),
+			};
+			progress(&format!("Small blobs: {text}."), json, output)
+		}
 		nibkeep_node::Held::Removed(pass) => removal_pass(pass, json, output),
+		nibkeep_node::Held::Packed(tended) => match tended {
+			Ok(tended) => packs_tended(tended, json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(
+				&format!("Packing old versions failed: {error}."),
+				json,
+				output,
+			),
+		},
+		nibkeep_node::Held::MadeThumbnails(made) => match made {
+			Ok(made) if *made == nibkeep_node::ThumbnailsMade::default() => Ok(()),
+			Ok(made) => progress(&format!("{}.", thumbnails_text(*made)), json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(&format!("Making thumbnails failed: {error}."), json, output),
+		},
+		nibkeep_node::Held::KeptInStep(pass) => match live_pass_text(pass) {
+			Some(text) => progress(&text, json, output),
+			None => Ok(()),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7249,6 +7400,92 @@ pub(crate) fn held(
 			backup_update_text(&update.backup, &update.folder, updated, json, output)
 		}
 	}
+}
+
+/// What a pass of a live folder did, if it did something to a file.
+fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
+	let folder = pass.directory.display();
+	let kept = match &pass.passed {
+		Ok(kept) => kept,
+		Err(error) => return Some(format!("{folder} is not kept in step: {error}.")),
+	};
+	let updated = &kept.updated;
+	let written = [&updated.written, &updated.deleted, &updated.merged];
+	let written = written.into_iter().map(Vec::len).sum::<usize>()
+		+ updated.moved.len()
+		+ updated.linked.len();
+	let mut parts = Vec::new();
+	for (number, what) in [
+		(kept.recorded.len() + kept.repositories.len(), "recorded"),
+		(written, "written"),
+		(kept.settled.len(), "changed apart, kept as two files"),
+	] {
+		if number > 0 {
+			parts.push(format!("{} {what}", count(number, "change", "changes")));
+		}
+	}
+	(!parts.is_empty()).then(|| format!("{folder}: {}.", parts.join(", ")))
+}
+
+/// Prints what a run of the work on packs did, if it made one or failed at something.
+pub(crate) fn packs_tended(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	for failed in &tended.failed {
+		let line = format!("Packing old versions failed: {failed}.");
+		progress(&line, json, output)?;
+	}
+	if tended.made.is_empty() {
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+/// Prints what `nib space pack` did.
+pub(crate) fn space_packed(
+	tended: &nibkeep_node::PacksTended,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if tended.made.is_empty() && !json {
+		writeln!(output, "Nothing to pack: no pack would save enough.")?;
+		return Ok(());
+	}
+	packs_made(&tended.made, json, output)
+}
+
+fn packs_made(
+	packs: &[nibkeep_node::PackMade],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let made = |pack: &nibkeep_node::PackMade| {
+			json!({
+				"space": pack.space.to_string(),
+				"file": pack.file.to_string(),
+				"name": pack.name,
+				"versions": pack.versions,
+				"replaces_bytes": pack.replaces,
+				"bytes": pack.sealed,
+			})
+		};
+		let made: Vec<_> = packs.iter().map(made).collect();
+		return print_json(&json!({ "packs": made }), output);
+	}
+	for pack in packs {
+		writeln!(
+			output,
+			"Packed {} of {}: {} instead of {}.",
+			count(pack.versions, "old version", "old versions"),
+			(pack.name.clone()).unwrap_or_else(|| pack.file.to_string()),
+			amount_text(pack.sealed),
+			amount_text(pack.replaces),
+		)?;
+	}
+	Ok(())
 }
 
 /// Prints a pass of removals, when it removed something or failed: the copies of files that
@@ -7285,7 +7522,7 @@ fn removal_pass(
 			output,
 		)?;
 	}
-	if removed.copies == 0 && pass.thumbnails == 0 && removed.moves == 0 {
+	if removed.copies == 0 && removed.packed == 0 && pass.thumbnails == 0 && removed.moves == 0 {
 		return Ok(());
 	}
 	if json {
@@ -7293,6 +7530,8 @@ fn removal_pass(
 			&json!({
 				"removed": removed.copies,
 				"removed_bytes": removed.bytes,
+				"packed": removed.packed,
+				"packed_bytes": removed.packed_bytes,
 				"waiting": removed.waiting,
 				"thumbnails_purged": pass.thumbnails,
 				"moves_purged": removed.moves,
@@ -7307,6 +7546,14 @@ fn removal_pass(
 			"Removed {} ({}) of files that this device no longer keeps: other devices proved they hold them.",
 			count(removed.copies, "copy", "copies"),
 			amount_text(removed.bytes)
+		)?;
+	}
+	if removed.packed > 0 {
+		writeln!(
+			output,
+			"Removed {} ({}) of old versions that packs hold now.",
+			count(removed.packed, "copy", "copies"),
+			amount_text(removed.packed_bytes)
 		)?;
 	}
 	if pass.thumbnails > 0 {
@@ -8083,6 +8330,7 @@ mod tests {
 			name: Some(name.to_owned()),
 			types: Vec::new(),
 			via: None,
+			whereabouts: None,
 		});
 		let rows = candidates(&listed, 3);
 		let rows: Vec<&str> = rows.lines().map(str::trim_end).collect();
@@ -8389,6 +8637,13 @@ mod tests {
 					),
 				],
 			}],
+			small_blobs: vec![Problem::SmallBlobs("page 4 is never used".to_owned())],
+			repaired_blobs: Some(nibkeep_node::RepairedBlobs { kept: 9, lost: 2 }),
+			saves: nibkeep_node::SavesReport {
+				drafts_damaged: 1,
+				failed: Some("the disk is away".to_owned()),
+				..nibkeep_node::SavesReport::default()
+			},
 		};
 		let mut output = Vec::new();
 		report(&found, false, &mut output).expect("prints");
@@ -8396,6 +8651,11 @@ mod tests {
 			String::from_utf8(output).expect("UTF-8"),
 			format!(
 				"\
+Small blobs, which the spaces share: damaged
+  their database is damaged: page 4 is never used
+  their database was repaired: 9 blobs kept and 2 lost, which the next sync brings again from other devices that hold them
+Saves kept of places: cannot be read, the disk is away
+Of what your devices have not committed, 1 file held here: damaged; the next sync brings it again
 Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index

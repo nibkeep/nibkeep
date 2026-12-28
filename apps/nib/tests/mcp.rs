@@ -181,19 +181,8 @@ fn error_text(result: &Value) -> String {
 }
 
 const TOOLS: [&str; 13] = [
-	"edit",
-	"find",
-	"history",
-	"list",
-	"merge",
-	"new",
-	"show",
-	"status",
-	"sync",
-	"tree_blame",
-	"tree_diff",
-	"tree_log",
-	"types",
+	"blame", "diff", "edit", "find", "history", "list", "log", "merge", "new", "show", "status",
+	"sync", "types",
 ];
 
 #[test]
@@ -973,21 +962,21 @@ fn nib_device_pair_takes_an_ai_agents_name() {
 }
 
 #[test]
-fn an_ai_agent_reads_a_tree_s_log_diffs_and_blame_and_writes_none_of_it() {
+fn an_ai_agent_reads_a_folder_s_log_diffs_and_blame_and_writes_none_of_it() {
 	let mut revisions = Vec::new();
-	let mut setup = Setup::with("mcp trees", |library, user, rng| {
+	let mut setup = Setup::with("mcp folders", |library, user, rng| {
 		let notes = user.join("notes");
 		std::fs::create_dir_all(&notes).expect("makes a folder");
 		std::fs::write(notes.join("plan.md"), "one\ntwo\n").expect("writes");
 		let personal = library.personal_space();
 		let started = library
-			.start_tree(personal, &notes, Some("Start"), now() + 1_000, rng)
+			.start_place(personal, &notes, Some("Start"), now() + 1_000, rng)
 			.expect("starts");
 		std::fs::write(notes.join("plan.md"), "one\nTWO\n").expect("writes");
 		let second = library
-			.commit_tree(
+			.commit_place(
 				personal,
-				started.tree,
+				started.folder,
 				&nibkeep_node::Commit::new(Some("Second")),
 				now() + 2_000,
 				rng,
@@ -1001,8 +990,8 @@ fn an_ai_agent_reads_a_tree_s_log_diffs_and_blame_and_writes_none_of_it() {
 	let log = structured(&call(
 		&mut server,
 		test,
-		"tree_log",
-		&json!({ "tree": "notes" }),
+		"log",
+		&json!({ "folder": "notes" }),
 	));
 	let messages: Vec<&Value> = log
 		.as_array()
@@ -1014,25 +1003,25 @@ fn an_ai_agent_reads_a_tree_s_log_diffs_and_blame_and_writes_none_of_it() {
 	let blame = structured(&call(
 		&mut server,
 		test,
-		"tree_blame",
-		&json!({ "tree": "notes", "path": "plan.md" }),
+		"blame",
+		&json!({ "folder": "notes", "path": "plan.md" }),
 	));
 	assert_eq!(blame[1]["text"], "TWO");
 	assert_eq!(blame[1]["revision"], revisions[1].to_string());
 	let diff = structured(&call(
 		&mut server,
 		test,
-		"tree_diff",
+		"diff",
 		&json!({
-			"tree": "notes",
+			"folder": "notes",
 			"from": revisions[0].to_string(),
 			"to": revisions[1].to_string(),
 		}),
 	));
 	let patch = diff[0]["patch"].as_str().expect("a patch");
 	assert!(patch.contains("+TWO"), "{patch}");
-	// The tree is named, as the AI agent's copy holds no folder of it.
-	let unnamed = call(&mut server, test, "tree_log", &json!({}));
+	// The folder is named, as the AI agent's device keeps no copy of it.
+	let unnamed = call(&mut server, test, "log", &json!({}));
 	assert_eq!(unnamed["isError"], true);
 }
 
@@ -1101,8 +1090,8 @@ fn the_tools_are_described_by_their_own_parameters() {
 	assert!(
 		!status["description"]
 			.as_str()
-			.is_some_and(|text| text.contains("tree's copy")),
-		"the library's status, not a tree's: {status}"
+			.is_some_and(|text| text.contains("the copy here")),
+		"the library's status, not a place's: {status}"
 	);
 	let edit = tool("edit").to_string();
 	assert!(

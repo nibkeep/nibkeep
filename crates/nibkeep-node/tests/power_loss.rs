@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::common::tree_rounds::{tree_child, tree_rounds};
-use crate::common::tree_turns::TreePlaces;
+use crate::common::place_rounds::{place_child, place_rounds};
+use crate::common::place_turns::TurnPlaces;
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_crypto::rand_core::TryRng;
 use nibkeep_governance::{NAME, PERSON};
@@ -474,25 +474,25 @@ fn power_cuts_while_receiving_lose_nothing_saved() {
 	}
 }
 
-/// The name of the test of a tree with secret files on LazyFS, which its child runs.
-const TREE_CUTS: &str = "power_cuts_in_a_tree_with_secrets_lose_nothing_committed";
+/// The name of the test of a folder with secret files on LazyFS, which its child runs.
+const PLACE_CUTS: &str = "power_cuts_in_a_tree_with_secrets_lose_nothing_committed";
 
-/// A laptop's tree with secret files on LazyFS, with power cuts. The same with crashes alone,
-/// which needs no LazyFS, runs on every system but iOS in `tree_crashes.rs`.
+/// A laptop's folder with secret files on LazyFS, with power cuts. The same with crashes alone,
+/// which needs no LazyFS, runs on every system but iOS in `place_crashes.rs`.
 #[test]
-fn power_cuts_in_a_tree_with_secrets_lose_nothing_committed() {
-	tree_child();
+fn power_cuts_in_a_folder_with_secrets_lose_nothing_committed() {
+	place_child();
 	let Some(program) = std::env::var_os("NIBKEEP_LAZYFS") else {
 		eprintln!("skipped: set NIBKEEP_LAZYFS to the LazyFS program to cut the power");
 		return;
 	};
 	let base = nibkeep_testkit::test_directory(env!("CARGO_TARGET_TMPDIR"));
-	unmount(&base.join("tree-secrets/lazyfs/mount"));
-	let directory = nibkeep_testkit::empty_directory(&base, "tree-secrets");
+	unmount(&base.join("place-secrets/lazyfs/mount"));
+	let directory = nibkeep_testkit::empty_directory(&base, "place-secrets");
 	let mut lazyfs = LazyFs::mount(Path::new(&program), &directory.join("lazyfs"));
 	let laptop = lazyfs.mount.clone();
-	let places = TreePlaces::new(&directory, &laptop);
-	tree_rounds(TREE_CUTS, ROUNDS, &places, &laptop, || lazyfs.cut_power());
+	let places = TurnPlaces::new(&directory, &laptop);
+	place_rounds(PLACE_CUTS, ROUNDS, &places, &laptop, || lazyfs.cut_power());
 }
 
 /// Set in the child of the test of deleting a dropped space, to the LazyFS mount, which

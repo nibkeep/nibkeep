@@ -1,13 +1,18 @@
 //! Repairing a space's log file or state file that a check, or a read, found damaged: a
 //! damaged log file is taken in again from what still reads of it, and a sync brings back
-//! what was lost; a damaged state file is made anew from the log file
+//! what was lost; a damaged state file is made anew from the log file. The database of small
+//! blobs that the spaces share is written anew with those that still read
 //! ([technical design: checking and repair]).
 //!
 //! [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 
+use getrandom::SysRng;
+use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::SpaceId;
 use nibkeep_log::SpaceKeys;
-use nibkeep_store::{Damage, Repaired, StoredLog, found_damaged, log_path};
+use nibkeep_store::{
+	Damage, Repaired, RepairedBlobs, ReplicaBlobs, StoredLog, found_damaged, log_path,
+};
 
 use super::{Library, Space, repair_log};
 use crate::NodeError;
@@ -39,7 +44,7 @@ impl Library {
 	/// again from what still reads of it ([`StoredLog::repair`]), and a state file is deleted
 	/// and made anew from the log file. The space is closed for it, and opened again after,
 	/// with the keys it had, its secrets' too. What a repair of a log file lost, other
-	/// replicas give again: the holder of the sync role then syncs with every replica it
+	/// replicas give again: it asks the holder of the sync role to sync with every replica it
 	/// finds.
 	///
 	/// # Errors
@@ -63,6 +68,9 @@ impl Library {
 			Damage::State => StoredLog::remove_damaged_state(&log).map(|()| Repair::State),
 		};
 		self.reopen(space, keys, keeping)?;
+		if matches!(repaired, Ok(Repair::Log(_))) {
+			self.ask_for_lost();
+		}
 		Ok(repaired?)
 	}
 
@@ -73,6 +81,39 @@ impl Library {
 			.into_iter()
 			.map(|(space, damage)| (space, self.repair_space(space, damage)))
 			.collect()
+	}
+
+	/// Whether this program or another found the database of the replica's small blobs
+	/// damaged, by checks or reads, and none repaired it yet.
+	#[must_use]
+	pub fn small_blobs_damaged(&self) -> bool {
+		ReplicaBlobs::of(&self.directory).found_damaged()
+	}
+
+	/// Writes the database of the replica's small blobs anew, with those that still read
+	/// ([`ReplicaBlobs::repair`]). What it lost, other replicas give again: it asks the holder
+	/// of the sync role to sync with every replica it finds.
+	///
+	/// # Errors
+	///
+	/// Returns [`nibkeep_store::StoreError::InUse`] if another program has the database open,
+	/// and an error if the new one cannot be written, which leaves the old one as it was.
+	pub fn repair_small_blobs(&self) -> Result<RepairedBlobs, NodeError> {
+		for open in self.spaces.values() {
+			open.stored.close_small_blobs();
+		}
+		let repaired = ReplicaBlobs::of(&self.directory).repair()?;
+		self.ask_for_lost();
+		Ok(repaired)
+	}
+
+	/// Asks the holder of the sync role, in whatever program, to sync with every replica it
+	/// finds, which brings back what a repair lost. If no program holds the role, the next to
+	/// take it does so; if the ask cannot be written, the next sync brings it.
+	pub(super) fn ask_for_lost(&self) {
+		if let Ok(records) = self.sync_records(UnwrapErr(SysRng)) {
+			let _ = records.ask(None, self.wall.get());
+		}
 	}
 
 	/// Opens a space again that a repair closed, with the keys it had, and keeping what

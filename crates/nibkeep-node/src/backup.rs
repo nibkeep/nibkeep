@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId};
+use nibkeep_store::LockFile;
 
 use crate::recovery_file::{RECOVERY_FILE, RecoveryFile};
 use crate::{NodeError, place};
@@ -823,7 +824,7 @@ pub(crate) fn find_named(
 /// goes.
 pub(crate) struct Updating<'a> {
 	files: &'a dyn BackupFolder,
-	_lock: File,
+	_lock: LockFile,
 	/// Whether the folder held the mark of an update while nobody held the lock: a drive
 	/// pulled out or that lost its power during an update.
 	pub(crate) unclean: bool,
@@ -851,6 +852,7 @@ impl<'a> Updating<'a> {
 		}
 		let lock = files
 			.open_lock(LOCK)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&files.shown(LOCK)))?;
 		match lock.try_lock() {
 			Ok(()) => {}

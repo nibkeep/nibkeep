@@ -71,6 +71,21 @@ impl Remains {
 	}
 }
 
+/// Adds to the `statements` that go, and to their `contents`, the packs that hold what goes,
+/// also one made since the move.
+fn take_packs(
+	stored: &nibkeep_store::StoredLog,
+	statements: &mut BTreeSet<StatementId>,
+	contents: &mut BTreeSet<Hash>,
+) -> Result<(), NodeError> {
+	let going: Vec<StatementId> = statements.iter().copied().collect();
+	for (statement, pack) in super::purge::packs_going(stored, &going)? {
+		statements.insert(statement);
+		contents.extend(pack);
+	}
+	Ok(())
+}
+
 /// Leaves out of `contents`, ordinary and secret, what a statement that stays holds in a
 /// field of the same kind, of the entity left behind or another: one that none of
 /// `statements` is. A purge of content destroys only the keys of its kind, so a secret
@@ -82,27 +97,43 @@ fn keep_held<S: Statements>(
 	statements: &[BTreeSet<StatementId>; 2],
 	contents: &mut [BTreeSet<Hash>; 2],
 ) -> Result<(), S::Error> {
-	if contents.iter().all(BTreeSet::is_empty) {
-		return Ok(());
-	}
-	for other in storage.described()? {
-		for (field, ids) in storage.of_entity(other)? {
-			for id in ids {
-				if statements.iter().any(|kind| kind.contains(&id)) {
+	for (kind, contents) in contents.iter_mut().enumerate() {
+		let mut held = Vec::new();
+		for &content in contents.iter() {
+			for recorded in storage.holding(&content)? {
+				let (id, field) = (recorded.statement.id, &recorded.statement.field);
+				// What a thumbnail was made of, it names without holding it.
+				if statements.iter().any(|kind| kind.contains(&id))
+					|| nibkeep_std::names_content_only(field)
+				{
 					continue;
 				}
-				// What a thumbnail was made of, it names without holding it.
-				if let Some(recorded) = storage.get(id)?
-					&& let Value::Blob(content) = &recorded.statement.value
-					&& !nibkeep_std::names_content_only(&field)
-				{
-					let kind = secret_here.contains(&field) || storage.is_secret(id)?;
-					contents[usize::from(kind)].remove(content);
+				let is_secret = secret_here.contains(field) || storage.is_secret(id)?;
+				if usize::from(is_secret) == kind {
+					held.push(content);
+					break;
 				}
 			}
 		}
+		for content in held {
+			contents.remove(&content);
+		}
 	}
 	Ok(())
+}
+
+/// Whether a statement in an ordinary field that is none of `going` holds a content, or names
+/// it.
+pub(super) fn is_held<S: Statements>(
+	storage: &S,
+	content: &Hash,
+	secret_fields: &BTreeSet<FieldName>,
+	going: &BTreeSet<StatementId>,
+) -> Result<bool, S::Error> {
+	Ok(storage.holding(content)?.iter().any(|recorded| {
+		!going.contains(&recorded.statement.id)
+			&& !secret_fields.contains(&recorded.statement.field)
+	}))
 }
 
 /// The fields whose statements a purge of what stays behind leaves: the marks.
@@ -224,10 +255,12 @@ impl Library {
 					.is_empty()
 			{
 				match self.purge_remains(space, &remains, wall_millis, rng) {
-					// Those of one move wait, for a device that can tell its content apart, and
-					// hold up no other.
-					Err(NodeError::BlobKeysDisagree(_)) => {}
-					purged => deleted.extend(purged?),
+					Ok(purged) => deleted.extend(purged),
+					// Those of one move wait, and hold up no other: for a device that can tell its
+					// content apart, or while another version, which stays, is read from what would
+					// go and is not on this device to be sealed whole, as a later sync may bring it.
+					Err(NodeError::BlobKeysDisagree(_) | NodeError::NotHere(_)) => {}
+					Err(error) => return Err(error),
 				}
 			}
 		}
@@ -321,7 +354,7 @@ impl Library {
 		if let Some((_, new)) = self.moved_into(space, entity)? {
 			for field in storage.current_fields(new)? {
 				for statement in state.current(new, &field)? {
-					if let Value::Blob(content) = statement.value
+					if let Some(content) = statement.value.as_content()
 						&& !nibkeep_std::names_content_only(&field)
 					{
 						let secret = there.stored.secret_fields().contains(&field)
@@ -333,15 +366,19 @@ impl Library {
 		}
 		let ordinary = remains.ordinary.contents.iter().map(|each| (*each, false));
 		let secret = remains.secret.contents.iter().map(|each| (*each, true));
-		Ok(ordinary
-			.chain(secret)
-			.filter(|(content, secret)| {
-				held_now.contains(&(*content, *secret))
-					|| log
-						.blob_keys(content)
-						.any(|(sealed, _)| log.is_secret_blob(sealed) == *secret)
-			})
-			.collect())
+		let mut left = Vec::new();
+		for (content, secret) in ordinary.chain(secret) {
+			let is_held = held_now.contains(&(content, secret))
+				|| if secret {
+					log.secret_blob_keys(&content).next().is_some()
+				} else {
+					!log.ordinary_blob_keys(&content, &there.keys)?.is_empty()
+				};
+			if is_held {
+				left.push((content, secret));
+			}
+		}
+		Ok(left)
 	}
 
 	/// Purges what this replica's move of an entity left behind, as [`Library::settle_moves`]
@@ -642,7 +679,7 @@ impl Library {
 					}
 					// What a thumbnail was made of, it names without holding it.
 					if matches!(purger, Purger::All)
-						&& let Value::Blob(content) = &recorded.statement.value
+						&& let Value::Blob { hash: content, .. } = &recorded.statement.value
 						&& !nibkeep_std::names_content_only(&field)
 					{
 						contents[kind].insert(*content);
@@ -653,6 +690,9 @@ impl Library {
 		}
 		keep_held(storage, secret_here, &statements, &mut contents)?;
 		self.take_thumbnails_staying(space, &mut statements, &mut contents)?;
+		if matches!(purger, Purger::All) {
+			take_packs(&open.stored, &mut statements[0], &mut contents[0])?;
+		}
 		let [ordinary, secret] = statements;
 		let [ordinary_contents, secret_contents] = contents;
 		Ok(Some(Remains {
@@ -685,7 +725,7 @@ impl Library {
 		for content in &contents[0] {
 			for thumbnail in open
 				.stored
-				.find(&nibkeep_std::THUMBNAIL_OF, &Value::Blob(*content))?
+				.find(&nibkeep_std::THUMBNAIL_OF, &Value::content(*content))?
 			{
 				if !state.current(thumbnail, &fields::MOVED_INTO)?.is_empty() {
 					continue;
@@ -697,7 +737,7 @@ impl Library {
 					for id in ids {
 						if field == nibkeep_std::CONTENT
 							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(picture) = recorded.statement.value
+							&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 						{
 							pictures.insert(picture);
 						}
@@ -746,7 +786,8 @@ impl Library {
 			.unwrap_or_default()
 			.iter()
 			.any(|(moved_field, moved_value)| {
-				moved_field == field && (*moved_value == carried || moved_value == value)
+				moved_field == field
+					&& (moved_value.is_same(&carried) || moved_value.is_same(value))
 			}))
 	}
 
@@ -790,7 +831,8 @@ impl Library {
 		let new_state = self.space(now_in)?.stored.log().state();
 		let entity = old_state.canonical(entity)?;
 		for field in old_state.storage().current_fields(entity)? {
-			if is_mark(&field) || field == fields::DELETED {
+			// A move leaves packs behind, and carries what they hold.
+			if is_mark(&field) || [fields::DELETED, nibkeep_std::PACK].contains(&field) {
 				continue;
 			}
 			let theirs = new_state.current(new, &field)?;
@@ -800,13 +842,21 @@ impl Library {
 					Value::Reference(target) => match self.moved_into(space, *target)? {
 						Some((_, moved)) => Value::Reference(moved),
 						// A folder that stays holds what moved through its mark alone.
-						None if field == nibkeep_std::IN_FOLDER => continue,
+						None if [
+							nibkeep_std::IN_FOLDER,
+							nibkeep_std::PARENT_FOLDER,
+							nibkeep_std::ALSO_IN,
+						]
+						.contains(&field) =>
+						{
+							continue;
+						}
 						None => statement.value.clone(),
 					},
 					value => value.clone(),
 				};
 				carried = true;
-				matched |= theirs.iter().any(|their| their.value == value);
+				matched |= theirs.iter().any(|their| their.value.is_same(&value));
 			}
 			if carried && !matched {
 				return Ok(false);

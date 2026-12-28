@@ -1,12 +1,12 @@
 # Cryptography
 
-- **Version:** 2
+- **Version:** 3
 
 This specification describes NibKeep's cryptographic building blocks: keys, encrypted envelopes, keys derived from passphrases, signatures, messages sealed to a public key, keys agreed from a short code, and recovery codes. The formats that use them, such as the log and invitations, fix their own context strings and associated data. The reasons for the choices are in the [technical design](../Technical-design.md#4-cryptography). Structures are written in canonical CBOR as described in [Encoding](encoding.md).
 
-XAES-256-GCM is specified here too (section 7). It encrypts the pages of the databases that stay on one device: the state file, the sync role's records and the index of trees' copies ([technical design](../Technical-design.md#4-cryptography)).
+XAES-256-GCM is specified here too (section 7). It encrypts the pages of the databases that stay on one device: the state file, the sync role's records and the index of a device's places ([technical design](../Technical-design.md#4-cryptography)).
 
-Every format starts with an integer that names its algorithms, the *suite*, so algorithms can be replaced later without guessing what old data means ([P3](../Design.md#p3-your-data-outlives-nibkeep)). Version 1 of this specification defined suite 1 of each format. Version 2 adds suite 2 of signatures, the hybrid of Ed25519 and ML-DSA-65 (section 4), which every signing key now is.
+Every format starts with an integer that names its algorithms, the *suite*, so algorithms can be replaced later without guessing what old data means ([P3](../Design.md#p3-your-data-outlives-nibkeep)). Version 1 of this specification defined suite 1 of each format. Version 2 adds suite 2 of signatures, the hybrid of Ed25519 and ML-DSA-65 (section 4), which every signing key now is. Version 3 adds suite 2 of sealed blobs, which are compressed (section 6). Engines of version 2 cannot open these.
 
 ## 1. Keys
 
@@ -14,7 +14,7 @@ A key is 32 bytes from a cryptographically secure random number generator. Space
 
 **Derived keys.** A key that serves more than one purpose is never used directly. Each purpose uses its own key, derived with BLAKE3 in key derivation mode: `BLAKE3-derive-key(context, key)`. The context is a text string that names the purpose. Context strings start with `nibkeep`, contain the month they were defined in, and name the purpose, such as `nibkeep 2026-10 record keys`. The specification of the format that uses each one fixes it.
 
-**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)).
+**Tags.** A tag shows that data comes from a holder of a key. It is `BLAKE3-keyed-hash(key, data)`, 32 bytes, with BLAKE3 in keyed mode, under a key derived for that purpose alone. Tags are compared in constant time. A replica tags what it stores with its own storage key ([Storage](storage.md#2-the-log-file)), and keeps the first 16 bytes of each tag: a guess can only be tried on the replica itself, and one in 2¹²⁸ is right.
 
 ## 2. Envelopes
 
@@ -23,12 +23,12 @@ An envelope holds data encrypted with a key. It is the CBOR array `[1, nonce, ci
 | Item | Content |
 | --- | --- |
 | `1` | Suite 1: XChaCha20-Poly1305 ([draft-irtf-cfrg-xchacha-03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03)) |
-| `nonce` | A byte string of 24 random bytes, new for every envelope |
+| `nonce` | A byte string of 24 random bytes, new for every envelope, but for the wrapped key of a change (below) |
 | `ciphertext` | A byte string: the encrypted data followed by the 16-byte authentication tag |
 
 The *associated data* is authenticated but not stored in the envelope: opening fails unless the same bytes are given again. Formats use it to tie an envelope to its place, such as the ID of the record it belongs to, so an envelope copied elsewhere does not open.
 
-Every device chooses its nonces at random, without coordination.
+Every device chooses its nonces at random, without coordination. The key of a change is the one exception: every device wraps it under a nonce that the change's ID gives, which can never be used for two keys ([Log](log.md#1-changes)).
 
 **Wrapped keys.** A key encrypted with another key is an envelope whose plaintext is the 32 bytes of the key.
 
@@ -111,7 +111,9 @@ A sealed key is a sealed message whose plaintext is the 32 bytes of the key.
 
 ## 6. Sealed blobs
 
-A blob is sealed with a key of its own, its *blob key* ([Log](log.md#6-blob-keys)). The sealed blob is the byte `0x01`, which names suite 1, then a *nonce* of 16 random bytes, new for every sealed blob, then the content in encrypted chunks:
+A blob is sealed with a key of its own, its *blob key* ([Log](log.md#6-blob-keys)). It takes one of two forms: suite 1, its content as it is, or suite 2, compressed.
+
+**As it is.** The sealed blob is the byte `0x01`, which names suite 1, then a *nonce* of 16 random bytes, new for every sealed blob, then the content in encrypted chunks:
 
 - The content is split into chunks of 65,536 bytes. The last chunk may be shorter, and it is empty only when the whole content is.
 - The chunks are encrypted with ChaCha20-Poly1305 ([RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html)), without associated data, under the key derived with the context `nibkeep 2026-10 blob chunks` from the blob key followed by the nonce. The 12-byte nonce of chunk `i`, counting from 0, is `i` as an 11-byte big-endian number, followed by the byte `0x01` for the last chunk and `0x00` for every other.
@@ -119,7 +121,19 @@ A blob is sealed with a key of its own, its *blob key* ([Log](log.md#6-blob-keys
 
 This is the payload format of [age](https://age-encryption.org/v1), with BLAKE3 in place of HKDF-SHA-256 to derive the chunks' key. Each chunk can be decrypted on its own, so a reader can start anywhere, such as in the middle of a video. A sealed blob that is cut short, extended, reordered or changed does not open: each chunk's nonce fixes its place, and the flag in the last chunk's nonce marks the end. The random nonce makes every sealed blob different, so even a blob key used twice would not encrypt two contents alike.
 
-The *content hash* of a blob is the BLAKE3 hash of its content ([Encoding](encoding.md#3-hashes)), and its *sealed hash* is the BLAKE3 hash of the sealed blob. A reader that reads a whole blob checks its content hash. One that reads only a part relies on the tags of the chunks it reads.
+**Compressed.** The sealed blob is the byte `0x02`, which names suite 2, then a *nonce* of 16 random bytes, new for every sealed blob, then the encrypted blocks, the encrypted table, and the length of the encrypted table in 4 bytes:
+
+- The content is split into *blocks* of 2ᵏ bytes, where `k` is from 16 to 22: 16 for contents, so 64 KiB, and 20 for packs, so 1 MiB ([Files and folders](files.md#6-packs)). The last block may be shorter, and none is empty.
+- Each block is stored as one Zstandard frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) of it, which names no dictionary, or as it is. A block is a frame only if the frame is shorter than the block, so the stored length tells which. A writer stores a block as it is unless the frame saves at least a twentieth.
+- The *table* is the content's length in 8 bytes, `k` in 1 byte, and the stored length of each block, before its encryption, in 3 bytes each.
+- The stored blocks and the table are encrypted with ChaCha20-Poly1305, without associated data, under the key derived with the context `nibkeep 2026-12 compressed blob` from the blob key followed by the nonce. The 12-byte nonce of block `i`, counting from 0, is `i` as an 11-byte big-endian number, followed by the byte `0x00`. The table's is the number of blocks, followed by the byte `0x01`.
+- Every number in the table, and the 4 bytes at the end, are big-endian.
+
+A reader finds the table from the end, and then any block. A blob whose table does not open, whose blocks and table do not fill it exactly, or whose block does not give exactly its share of the content does not open. A reader never takes more than a block's length out of a frame, whatever the frame says. It learns the content's length from the table alone, so where a statement gives a length too, it reads nothing of a blob whose table gives another.
+
+A writer seals a content in suite 1 if it finds that none of its blocks gets shorter. A writer that reads a long content once need not find out: it may begin in suite 2 and store every block as it is. Content of a secret field ([Log](log.md#6-blob-keys)) is always sealed in suite 1, as how well a content shrinks tells something of it, which its length alone does not.
+
+The *content hash* of a blob is the BLAKE3 hash of its content ([Encoding](encoding.md#3-hashes)), and its *sealed hash* is the BLAKE3 hash of the sealed blob. A reader that reads a whole blob checks its content hash. One that reads only a part relies on the tags of the chunks or blocks it reads.
 
 ## 7. Sealed records
 
@@ -183,10 +197,16 @@ NibKeep's tests also check this specification's formats: envelopes built from th
 01202122232425262728292a2b2c2d2e2facbab6d359b5578295540cc903d79f19081e602f479509
 ```
 
-For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the tag of `nibkeep` is, in hexadecimal:
+With the same blob key and nonce, the 82 bytes of this compressed blob hold 100 times the letter `a`, as one frame:
 
 ```text
-8f044fed0112e471ec8c97afe530b2244760017541aeec81e9976ccc89b2dae0
+02202122232425262728292a2b2c2d2e2fa45e61074f53b148374b4c723f836390854afb09dae6b6e213c94ea1016c4d632026d00b776b857caf75807fa1253df3ae597fad3396fd6deb69a50ca30000001c
+```
+
+For tags (section 1): with the storage key whose bytes are 0, 1, …, 31, derived with the context `nibkeep 2026-10 stored changes`, the first 16 bytes of the tag of `nibkeep` are, in hexadecimal:
+
+```text
+8f044fed0112e471ec8c97afe530b224
 ```
 
 For sealed records (section 7): take the key whose bytes are 0, 1, …, 31, the associated data of page 5 of a database ([Storage](storage.md#4-encrypted-databases)), which is the byte `D` followed by 5 as 8 bytes little-endian, and the nonce whose bytes are 32, 33, …, 55. The record `nibkeep` seals to these 47 bytes, in hexadecimal:

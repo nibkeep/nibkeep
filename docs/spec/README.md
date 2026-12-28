@@ -11,6 +11,7 @@ Each specification gives its version, which started at 1 ([the plan](../Plan.md#
 | [Cryptography](crypto.md) | Keys, envelopes, passphrases, signatures, and keys sealed to a public key |
 | [Data model](model.md) | Names, values, statements and qualifiers, the operations that change them, and types |
 | [Log](log.md) | Signed, encrypted changes, how they are accepted, history, and ordered lists |
+| [Files and folders](files.md) | Where files are, what deleting takes, versions and how they are stored, commits, and the places where a device keeps a folder |
 | [Merging text](merge.md) | How three texts merge, by lines and then by words, what clashes, and conflict markers |
 | [Storage](storage.md) | How a device keeps its spaces on disk |
 | [Key file](keys.md) | How a device keeps its keys at rest, and how they are unlocked |

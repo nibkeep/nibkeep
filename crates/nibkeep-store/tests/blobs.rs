@@ -18,7 +18,7 @@ use nibkeep_time::Clock;
 
 const DRIFT: u64 = 3_600_000;
 
-fn start() -> u64 {
+pub(crate) fn start() -> u64 {
 	millis_at("2026-10-12", 10, 0)
 }
 
@@ -28,19 +28,19 @@ fn directory(name: &str) -> PathBuf {
 }
 
 /// A device with a space's key, and the space's log on its disk.
-struct Device {
-	rng: TestRng,
-	keys: SpaceKeys,
-	author: SigningKey,
-	space: SpaceId,
+pub(crate) struct Device {
+	pub(crate) rng: TestRng,
+	pub(crate) keys: SpaceKeys,
+	pub(crate) author: SigningKey,
+	pub(crate) space: SpaceId,
 	/// The replica's folder.
-	root: PathBuf,
-	path: PathBuf,
+	pub(crate) root: PathBuf,
+	pub(crate) path: PathBuf,
 }
 
 impl Device {
 	/// A device of a new space.
-	fn new(name: &str) -> Self {
+	pub(crate) fn new(name: &str) -> Self {
 		let mut rng = TestRng::new(name);
 		let space = rng.space_id();
 		let keys = SpaceKeys::new(0, rng.key());
@@ -48,12 +48,12 @@ impl Device {
 	}
 
 	/// Another device of the same space.
-	fn another(&self, name: &str) -> Self {
+	pub(crate) fn another(&self, name: &str) -> Self {
 		Self::of(name, self.space, self.keys.clone(), TestRng::new(name))
 	}
 
 	/// Another space of the same replica, with a key of its own.
-	fn other_space(&self, name: &str) -> Self {
+	pub(crate) fn other_space(&self, name: &str) -> Self {
 		let mut rng = TestRng::new(name);
 		let space = rng.space_id();
 		let keys = SpaceKeys::new(0, rng.key());
@@ -67,7 +67,7 @@ impl Device {
 		}
 	}
 
-	fn of(name: &str, space: SpaceId, keys: SpaceKeys, mut rng: TestRng) -> Self {
+	pub(crate) fn of(name: &str, space: SpaceId, keys: SpaceKeys, mut rng: TestRng) -> Self {
 		let root = directory(name);
 		Self {
 			author: rng.signing_key(),
@@ -79,7 +79,7 @@ impl Device {
 		}
 	}
 
-	fn open(&self) -> StoredLog {
+	pub(crate) fn open(&self) -> StoredLog {
 		StoredLog::open(
 			&self.path,
 			self.space,
@@ -91,7 +91,7 @@ impl Device {
 		.expect("opens")
 	}
 
-	fn import(&mut self, stored: &mut StoredLog, content: &[u8]) -> Hash {
+	pub(crate) fn import(&mut self, stored: &mut StoredLog, content: &[u8]) -> Hash {
 		stored
 			.import_blob(&self.keys, content, start(), &mut self.rng)
 			.expect("imports")
@@ -99,13 +99,13 @@ impl Device {
 
 	/// The space's keys with a secrets key, as a device that holds the secrets has them while
 	/// they are unlocked.
-	fn secrets(&self) -> SpaceKeys {
+	pub(crate) fn secrets(&self) -> SpaceKeys {
 		let mut keys = self.keys.clone();
 		keys.insert_secrets(0, TestRng::new("the secrets key").key());
 		keys
 	}
 
-	fn import_secret(&mut self, stored: &mut StoredLog, content: &[u8]) -> Hash {
+	pub(crate) fn import_secret(&mut self, stored: &mut StoredLog, content: &[u8]) -> Hash {
 		stored
 			.import_secret_blob(&self.secrets(), content, start(), &mut self.rng)
 			.expect("imports")
@@ -113,7 +113,7 @@ impl Device {
 
 	/// Imports content into this space, taking up a copy that `other`, another space of
 	/// the replica, holds, if it can.
-	fn import_sharing(
+	pub(crate) fn import_sharing(
 		&mut self,
 		stored: &mut StoredLog,
 		other: &StoredLog,
@@ -123,7 +123,7 @@ impl Device {
 			.import_blob_sharing(
 				&self.keys,
 				(content, false),
-				&|content| other.held_copies(content, false),
+				&|content| other.held_copies(content, false).expect("reads"),
 				start(),
 				&mut self.rng,
 			)
@@ -132,12 +132,8 @@ impl Device {
 
 	/// Gives another device of the space the wrapped keys and the sealed blobs of this one,
 	/// as sync would.
-	fn send(&self, from: &StoredLog, to: &mut StoredLog, other: &Self) {
-		let wrapped: Vec<(Hash, WrappedBlobKey)> = from
-			.log()
-			.wrapped_blob_keys()
-			.map(|(sealed, wrapped)| (*sealed, wrapped.clone()))
-			.collect();
+	pub(crate) fn send(&self, from: &StoredLog, to: &mut StoredLog, other: &Self) {
+		let wrapped: Vec<(Hash, WrappedBlobKey)> = from.log().wrapped_blob_keys().expect("reads");
 		for (sealed, wrapped) in wrapped {
 			to.receive_blob_key(sealed, wrapped, &other.keys)
 				.expect("keeps the key");
@@ -150,17 +146,17 @@ impl Device {
 	}
 
 	/// The directory that holds the replica's sealed blobs, which its spaces share.
-	fn blobs(&self) -> PathBuf {
+	pub(crate) fn blobs(&self) -> PathBuf {
 		blob_directory(&self.root)
 	}
 
 	/// The directory of the files that the space is writing.
-	fn temporary(&self) -> PathBuf {
+	pub(crate) fn temporary(&self) -> PathBuf {
 		self.path.with_file_name("tmp")
 	}
 
 	/// The files under the blob directory, as paths relative to it.
-	fn blob_files(&self) -> Vec<PathBuf> {
+	pub(crate) fn blob_files(&self) -> Vec<PathBuf> {
 		let mut files = Vec::new();
 		let mut directories = vec![self.blobs()];
 		while let Some(directory) = directories.pop() {
@@ -180,22 +176,53 @@ impl Device {
 		files
 	}
 
+	/// How many sealed blobs the replica holds, in files and as rows.
+	pub(crate) fn copies(&self) -> usize {
+		let rows = rows(&self.root);
+		self.blob_files().len() + rows.len()
+	}
+
 	/// Everything in the space's database files.
-	fn database_bytes(&self) -> Vec<u8> {
+	pub(crate) fn database_bytes(&self) -> Vec<u8> {
 		let mut bytes = fs::read(&self.path).expect("reads the database");
 		bytes.extend(fs::read(self.path.with_extension("sqlite-wal")).unwrap_or_default());
 		bytes
 	}
 }
 
-/// Content whose bytes differ from chunk to chunk.
-fn content(len: usize) -> Vec<u8> {
-	(0..len)
-		.map(|index| u8::try_from(index % 251).expect("below 251"))
-		.collect()
+/// The sealed blobs that an ordinary key of a space says to hold a content, held or not.
+fn keyed_for(stored: &StoredLog, content: &Hash, keys: &SpaceKeys) -> Vec<Hash> {
+	let found = (stored.log().ordinary_blob_keys(content, keys)).expect("reads");
+	found.into_iter().map(|(sealed, _)| sealed).collect()
 }
 
-fn read(stored: &StoredLog, content: &Hash) -> Vec<u8> {
+/// The sealed hashes of the small blobs in a replica's database of them, with their bytes.
+pub(crate) fn rows(replica: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+	let path = replica.join("blobs.sqlite");
+	if !path.exists() {
+		return Vec::new();
+	}
+	let database = rusqlite::Connection::open(path).expect("opens");
+	let mut query = database
+		.prepare("SELECT sealed, bytes FROM blobs ORDER BY n")
+		.expect("reads");
+	let rows = query
+		.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+		.expect("reads");
+	rows.collect::<Result<_, _>>().expect("reads")
+}
+
+/// Content of its own for each `seed`, whose sealed blob is a file.
+pub(crate) fn large(seed: &str) -> Vec<u8> {
+	nibkeep_testkit::noise(seed, 70_000)
+}
+
+/// Content that gets no shorter, as a photo's.
+pub(crate) fn content(len: usize) -> Vec<u8> {
+	nibkeep_testkit::noise("content", len)
+}
+
+pub(crate) fn read(stored: &StoredLog, content: &Hash) -> Vec<u8> {
 	let mut read = Vec::new();
 	stored
 		.open_blob(content)
@@ -205,14 +232,14 @@ fn read(stored: &StoredLog, content: &Hash) -> Vec<u8> {
 	read
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
 	bytes.iter().fold(String::new(), |mut hex, byte| {
 		let _ = write!(hex, "{byte:02x}");
 		hex
 	})
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 	haystack
 		.windows(needle.len())
 		.any(|window| window == needle)
@@ -226,12 +253,12 @@ fn blobs_survive_a_restart() {
 		let mut stored = device.open();
 		let hash = device.import(&mut stored, &photo);
 		assert_eq!(hash, Hash::of(&photo));
-		assert!(stored.holds_blob(&hash));
+		assert!(stored.holds_blob(&hash).expect("reads"));
 		assert_eq!(read(&stored, &hash), photo);
 		hash
 	};
 	let stored = device.open();
-	assert!(stored.holds_blob(&hash));
+	assert!(stored.holds_blob(&hash).expect("reads"));
 	assert_eq!(read(&stored, &hash), photo);
 
 	let mut reader = stored.open_blob(&hash).expect("opens");
@@ -245,11 +272,35 @@ fn blobs_survive_a_restart() {
 	assert_eq!(part, photo[BLOB_CHUNK_LEN + 3..BLOB_CHUNK_LEN + 8]);
 
 	let unknown = Hash::of(b"never imported");
-	assert!(!stored.holds_blob(&unknown));
+	assert!(!stored.holds_blob(&unknown).expect("reads"));
 	assert!(matches!(
 		stored.open_blob(&unknown),
 		Err(StoreError::MissingBlob)
 	));
+}
+
+#[test]
+fn ordinary_content_is_compressed_and_secret_content_is_not() {
+	let mut device = Device::new("ordinary content is compressed");
+	let mut stored = device.open();
+	let text = "a line of a text\n".repeat(10_000).into_bytes();
+	let hash = device.import(&mut stored, &text);
+	let ordinary = rows(&device.root)[0].1.len();
+	assert!(
+		ordinary < text.len() / 20,
+		"{ordinary} of {} bytes",
+		text.len()
+	);
+	assert_eq!(read(&stored, &hash), text);
+	// How well a secret file shrinks would tell something of it.
+	stored.unlock_secrets(&device.secrets()).expect("unlocks");
+	device.import_secret(&mut stored, &text);
+	let secret = fs::read(device.blobs().join(&device.blob_files()[0])).expect("reads");
+	assert_eq!(
+		secret.len(),
+		text.len() + 17 + 3 * 16,
+		"its content as it is"
+	);
 }
 
 #[test]
@@ -258,24 +309,24 @@ fn identical_content_is_stored_once() {
 	let mut stored = device.open();
 	let photo = device.import(&mut stored, b"a photo");
 	assert_eq!(device.import(&mut stored, b"a photo"), photo);
-	assert_eq!(device.blob_files().len(), 1);
+	assert_eq!(device.copies(), 1);
 	let scan = device.import(&mut stored, b"a scan");
-	assert_eq!(device.blob_files().len(), 2);
+	assert_eq!(device.copies(), 2);
 
 	// A copy that the device no longer needs goes, and the key stays.
 	stored.remove_blob(&photo).expect("removes");
-	assert!(!stored.holds_blob(&photo));
-	assert!(stored.holds_blob(&scan));
-	assert_eq!(device.blob_files().len(), 1);
+	assert!(!stored.holds_blob(&photo).expect("reads"));
+	assert!(stored.holds_blob(&scan).expect("reads"));
+	assert_eq!(device.copies(), 1);
 	assert!(matches!(
 		stored.open_blob(&photo),
 		Err(StoreError::MissingBlob)
 	));
-	assert_eq!(stored.log().blob_keys(&photo).count(), 1);
+	assert_eq!(keyed_for(&stored, &photo, &device.keys).len(), 1);
 	device.import(&mut stored, b"a photo");
-	assert!(stored.holds_blob(&photo));
+	assert!(stored.holds_blob(&photo).expect("reads"));
 	assert_eq!(read(&stored, &photo), b"a photo");
-	assert_eq!(device.blob_files().len(), 2);
+	assert_eq!(device.copies(), 2);
 }
 
 #[test]
@@ -362,15 +413,11 @@ fn purged_blobs_leave_no_trace_on_disk() {
 	let photo = content(BLOB_CHUNK_LEN + 10);
 	let mut on_phone = phone.open();
 	let hash = phone.import(&mut on_phone, &photo);
-	let kept = phone.import(&mut on_phone, b"a photo to keep");
+	let kept = phone.import(&mut on_phone, &large("to keep"));
 
 	// The laptop gets the wrapped keys and a copy of the sealed blobs, as sync would give
 	// them.
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_phone
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, wrapped)| (*sealed, wrapped.clone()))
-		.collect();
+	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_phone.log().wrapped_blob_keys().expect("reads");
 	let mut on_laptop = laptop.open();
 	for (sealed, wrapped) in &wrapped {
 		on_laptop
@@ -384,11 +431,7 @@ fn purged_blobs_leave_no_trace_on_disk() {
 	}
 	assert_eq!(read(&on_laptop, &hash), photo);
 
-	let purged: Vec<Hash> = on_phone
-		.log()
-		.blob_keys(&hash)
-		.map(|(sealed, _)| *sealed)
-		.collect();
+	let purged = keyed_for(&on_phone, &hash, &phone.keys);
 	assert_eq!(purged.len(), 1);
 	let digest = hex(purged[0].digest());
 	let leftover = Path::new("blake3").join(&digest[..2]).join(&digest);
@@ -401,8 +444,8 @@ fn purged_blobs_leave_no_trace_on_disk() {
 		.expect("accepts the purge");
 	for (device, stored) in [(&phone, &on_phone), (&laptop, &on_laptop)] {
 		assert!(stored.is_shredded());
-		assert!(!stored.holds_blob(&hash));
-		assert!(stored.holds_blob(&kept));
+		assert!(!stored.holds_blob(&hash).expect("reads"));
+		assert!(stored.holds_blob(&kept).expect("reads"));
 		assert_eq!(device.blob_files().len(), 1);
 		assert!(stored.log().is_blob_purged(&purged[0]).expect("reads"));
 		let database = device.database_bytes();
@@ -428,11 +471,11 @@ fn purged_blobs_leave_no_trace_on_disk() {
 	let stored = phone.open();
 	assert!(!stale.exists());
 	assert!(!temporary.exists());
-	assert!(!stored.holds_blob(&hash));
-	assert_eq!(read(&stored, &kept), b"a photo to keep");
+	assert!(!stored.holds_blob(&hash).expect("reads"));
+	assert_eq!(read(&stored, &kept), large("to keep"));
 	let laptop_again = laptop.open();
-	assert!(!laptop_again.holds_blob(&hash));
-	assert_eq!(laptop_again.log().blob_keys(&hash).count(), 0);
+	assert!(!laptop_again.holds_blob(&hash).expect("reads"));
+	assert_eq!(keyed_for(&laptop_again, &hash, &laptop.keys), []);
 }
 
 #[test]
@@ -441,10 +484,10 @@ fn a_blob_imported_in_one_place_is_read_in_another() {
 	let mut stored = device.open();
 	let mut other = device.open();
 	let hash = device.import(&mut stored, b"a photo");
-	// The other catches up with the key that the first saved, and reads the blob.
-	assert!(!other.holds_blob(&hash));
+	// The other finds the key that the first saved in the log file, before it catches up too.
+	assert!(other.holds_blob(&hash).expect("reads"));
 	assert!(other.catch_up(&device.keys).expect("catches up"));
-	assert!(other.holds_blob(&hash));
+	assert!(other.holds_blob(&hash).expect("reads"));
 	let mut content = Vec::new();
 	other
 		.open_blob(&hash)
@@ -459,7 +502,7 @@ fn opening_finishes_a_blob_that_a_crash_interrupted() {
 	let mut device = Device::new("a crash while writing a blob");
 	let hash = {
 		let mut stored = device.open();
-		device.import(&mut stored, b"a photo")
+		device.import(&mut stored, &large("interrupted"))
 	};
 	// The crash came after the key was saved, before the file was put in place.
 	let file = device.blob_files()[0].clone();
@@ -481,7 +524,7 @@ fn opening_finishes_a_blob_that_a_crash_interrupted() {
 	assert!(placed.exists());
 	assert!(!staged.exists());
 	assert!(!unsaved.exists());
-	assert_eq!(read(&stored, &hash), b"a photo");
+	assert_eq!(read(&stored, &hash), large("interrupted"));
 }
 
 #[test]
@@ -496,11 +539,7 @@ fn of_several_copies_the_intact_one_is_read() {
 	let own = phone.blob_files()[0].clone();
 	let mut on_laptop = laptop.open();
 	laptop.import(&mut on_laptop, &photo);
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_laptop
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, wrapped)| (*sealed, wrapped.clone()))
-		.collect();
+	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_laptop.log().wrapped_blob_keys().expect("reads");
 	for (sealed, wrapped) in wrapped {
 		on_phone
 			.receive_blob_key(sealed, wrapped, &phone.keys)
@@ -530,12 +569,8 @@ fn of_several_copies_the_intact_one_is_read() {
 fn blob_keys_open_once_their_space_key_arrives() {
 	let mut phone = Device::new("keys arrive later");
 	let mut on_phone = phone.open();
-	let hash = phone.import(&mut on_phone, b"an old photo");
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_phone
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, wrapped)| (*sealed, wrapped.clone()))
-		.collect();
+	let hash = phone.import(&mut on_phone, &large("old"));
+	let wrapped: Vec<(Hash, WrappedBlobKey)> = on_phone.log().wrapped_blob_keys().expect("reads");
 
 	// A new member's device has only the space's newest key so far.
 	let newest = TestRng::new("the newest space key").key();
@@ -557,15 +592,18 @@ fn blob_keys_open_once_their_space_key_arrives() {
 	let target = newcomer.blobs().join(&file);
 	fs::create_dir_all(target.parent().expect("a directory")).expect("creates");
 	fs::copy(phone.blobs().join(&file), target).expect("copies");
-	assert!(!on_newcomer.holds_blob(&hash), "no key opens it yet");
+	assert!(
+		!on_newcomer.holds_blob(&hash).expect("reads"),
+		"no key opens it yet"
+	);
 	let inventory = on_newcomer.blob_inventory(&BTreeSet::new()).expect("lists");
 	assert_eq!((inventory.held.len(), inventory.waiting), (0, 1));
 
 	on_newcomer
 		.open_blob_keys(&all_keys)
 		.expect("opens the keys");
-	assert!(on_newcomer.holds_blob(&hash));
-	assert_eq!(read(&on_newcomer, &hash), b"an old photo");
+	assert!(on_newcomer.holds_blob(&hash).expect("reads"));
+	assert_eq!(read(&on_newcomer, &hash), large("old"));
 }
 
 #[test]
@@ -575,7 +613,7 @@ fn the_blob_directory_is_accounted_for() {
 
 	let mut phone = Device::new("inventory");
 	let mut on_phone = phone.open();
-	let hash = phone.import(&mut on_phone, b"a scan");
+	let hash = phone.import(&mut on_phone, &large("scan"));
 	let inventory = on_phone.blob_inventory(&BTreeSet::new()).expect("lists");
 	assert_eq!(inventory.held, [hash]);
 	assert_eq!(
@@ -605,8 +643,8 @@ fn the_blob_directory_is_accounted_for() {
 	assert_eq!(inventory.unknown, [phone.blobs().join("notes.txt")]);
 
 	// A key of a space key that this device does not have yet waits; once the device has
-	// it, a key that turns out to be bad leaves the disk, and opening says so.
-	let sealed = *on_phone.log().wrapped_blob_keys().next().expect("a key").0;
+	// it, a key that turns out to be bad leaves the disk as the space opens.
+	let sealed = on_phone.log().keyed_blobs().expect("reads")[0];
 	let garbage: WrappedBlobKey = cbor::from_slice(&cbor::encode(&Cbor::Array(vec![
 		7_u64.to_cbor(),
 		Envelope::seal(&phone.rng.key(), b"garbage", b"", &mut phone.rng).to_cbor(),
@@ -615,7 +653,11 @@ fn the_blob_directory_is_accounted_for() {
 	on_phone
 		.receive_blob_key(sealed, garbage, &phone.keys)
 		.expect("keeps the key for later");
-	assert_eq!(on_phone.blob_keys_dropped_at_open(), []);
+	let wrapped_for = |stored: &StoredLog| {
+		let wrapped = stored.log().wrapped_blob_keys_of(&sealed);
+		wrapped.expect("reads").len()
+	};
+	assert_eq!(wrapped_for(&on_phone), 2);
 	drop(on_phone);
 	let mut later = phone.keys.clone();
 	later.insert(7, TestRng::new("the seventh space key").key());
@@ -628,8 +670,11 @@ fn the_blob_directory_is_accounted_for() {
 		[],
 	)
 	.expect("opens");
-	assert_eq!(reopened.blob_keys_dropped_at_open(), [sealed]);
-	assert!(reopened.holds_blob(&hash), "the good key stays");
+	assert_eq!(wrapped_for(&reopened), 1);
+	assert!(
+		reopened.holds_blob(&hash).expect("reads"),
+		"the good key stays"
+	);
 }
 
 #[test]
@@ -637,7 +682,7 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 	let mut phone = Device::new("aside phone");
 	let laptop = phone.another("aside laptop");
 	let mut sent = phone.open();
-	let content = vec![4; 2 * BLOB_CHUNK_LEN + 9];
+	let content = content(2 * BLOB_CHUNK_LEN + 9);
 	let hash = phone.import(&mut sent, &content);
 	let sealed = sent.sealed_blobs().expect("lists")[0];
 	let (size, mut file) = sent
@@ -647,11 +692,7 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 	let mut bytes = Vec::new();
 	file.read_to_end(&mut bytes).expect("reads");
 	let mut received = laptop.open();
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = sent
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, key)| (*sealed, key.clone()))
-		.collect();
+	let wrapped: Vec<(Hash, WrappedBlobKey)> = sent.log().wrapped_blob_keys().expect("reads");
 	for (sealed, key) in wrapped {
 		received
 			.receive_blob_key(sealed, key, &laptop.keys)
@@ -659,7 +700,7 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 	}
 	assert!(
 		received
-			.receive_sealed_blob(sealed, size, bytes.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, bytes.as_slice())
 			.expect("keeps it")
 	);
 	assert_eq!(
@@ -693,7 +734,7 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 		.expect("records");
 	assert!(!received.holds_sealed(&sealed));
 	assert!(received.is_blob_aside(&sealed));
-	assert_eq!(received.aside_blobs(), [sealed]);
+	assert_eq!(received.aside_blobs().expect("reads"), [sealed]);
 	// Read again, the copy aside is still damaged, and stays aside.
 	assert_eq!(
 		received
@@ -703,7 +744,7 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 	);
 	assert!(received.is_blob_aside(&sealed));
 	assert_eq!(received.sealed_blobs().expect("lists"), Vec::<Hash>::new());
-	assert!(!received.holds_blob(&hash));
+	assert!(!received.holds_blob(&hash).expect("reads"));
 	assert_eq!(
 		received.damaged_blobs().expect("reads").get(&sealed),
 		Some(&6_000)
@@ -718,19 +759,19 @@ fn a_damaged_blob_is_set_aside_until_an_intact_copy_comes_again() {
 	// Other bytes are refused, and the damaged copy stays aside.
 	assert!(
 		!received
-			.receive_sealed_blob(sealed, size, stored.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, stored.as_slice())
 			.expect("reads")
 	);
 	assert!(received.is_blob_aside(&sealed));
 	// The intact copy takes its place, checked, and the damaged one goes.
 	assert!(
 		received
-			.receive_sealed_blob(sealed, size, bytes.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, bytes.as_slice())
 			.expect("keeps it")
 	);
 	assert!(received.holds_sealed(&sealed));
 	assert!(!received.is_blob_aside(&sealed));
-	assert_eq!(received.aside_blobs(), Vec::<Hash>::new());
+	assert_eq!(received.aside_blobs().expect("reads"), Vec::<Hash>::new());
 	let mut read = Vec::new();
 	received
 		.open_blob(&hash)
@@ -748,7 +789,7 @@ fn a_copy_moved_aside_after_a_bad_read_goes_back_once_it_reads_intact() {
 	let sealed = stored.sealed_blobs().expect("lists")[0];
 	// As if a bad read had taken an intact copy for a damaged one.
 	assert!(stored.set_aside_blob(&sealed).expect("moves"));
-	assert!(!stored.holds_blob(&hash));
+	assert!(!stored.holds_blob(&hash).expect("reads"));
 	assert!(matches!(
 		stored
 			.recheck_aside_blob(&sealed, &|| false)
@@ -757,7 +798,7 @@ fn a_copy_moved_aside_after_a_bad_read_goes_back_once_it_reads_intact() {
 	));
 	assert!(stored.holds_sealed(&sealed));
 	assert!(!stored.is_blob_aside(&sealed));
-	assert!(stored.holds_blob(&hash));
+	assert!(stored.holds_blob(&hash).expect("reads"));
 }
 
 /// A wrapped key, as an infected replica makes one, that says that `key` opens the sealed
@@ -772,7 +813,10 @@ fn forged_key(
 	infected
 		.add_blob_key(content, sealed, key, &device.keys, rng)
 		.expect("adds the key");
-	infected.wrapped_blob_keys_of(&sealed)[0].clone()
+	infected
+		.wrapped_blob_keys_of(&sealed)
+		.expect("reads")
+		.remove(0)
 }
 
 #[test]
@@ -781,10 +825,8 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	let mut laptop = phone.another("a wrong blob key on the laptop");
 	let mut on_laptop = laptop.open();
 	let hash = laptop.import(&mut on_laptop, &content(BLOB_CHUNK_LEN + 10));
-	let (sealed, own) = {
-		let (sealed, own) = on_laptop.log().wrapped_blob_keys().next().expect("a key");
-		(*sealed, own.clone())
-	};
+	let wrapped = on_laptop.log().wrapped_blob_keys().expect("reads");
+	let (sealed, own) = wrapped.first().expect("a key").clone();
 	let bytes = fs::read(laptop.blobs().join(&laptop.blob_files()[0])).expect("reads");
 	let go_on = || false;
 	// Its own key opens it to what it claims, unless the check is told to stop.
@@ -812,9 +854,12 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 		.receive_blob_key(sealed, forged.clone(), &phone.keys)
 		.expect("keeps the key");
 	on_phone
-		.receive_sealed_blob(sealed, bytes.len() as u64, bytes.as_slice())
+		.receive_sealed_blob(&phone.keys, sealed, bytes.len() as u64, bytes.as_slice())
 		.expect("keeps the blob");
-	assert!(on_phone.holds_blob(&claimed), "by the key's word");
+	assert!(
+		on_phone.holds_blob(&claimed).expect("reads"),
+		"by the key's word"
+	);
 	assert_eq!(
 		on_phone
 			.check_opened_blob(&sealed, &phone.keys, &go_on)
@@ -825,8 +870,11 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	// the blob is a good one, which its own key opens once it comes.
 	drop(on_phone);
 	let mut on_phone = phone.open();
-	assert!(!on_phone.holds_blob(&claimed));
-	assert_eq!(on_phone.log().wrapped_blob_keys_of(&sealed), []);
+	assert!(!on_phone.holds_blob(&claimed).expect("reads"));
+	assert_eq!(
+		on_phone.log().wrapped_blob_keys_of(&sealed).expect("reads"),
+		[]
+	);
 	assert_eq!(on_phone.sealed_blobs().expect("lists"), []);
 	assert_eq!(phone.blob_files().len(), 1);
 	on_phone
@@ -843,18 +891,24 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 			.expect("keeps the key");
 	}
 	on_tablet
-		.receive_sealed_blob(sealed, bytes.len() as u64, bytes.as_slice())
+		.receive_sealed_blob(&tablet.keys, sealed, bytes.len() as u64, bytes.as_slice())
 		.expect("keeps the blob");
-	assert!(!on_tablet.holds_blob(&hash));
+	assert!(!on_tablet.holds_blob(&hash).expect("reads"));
 	assert_eq!(
 		on_tablet
 			.check_opened_blob(&sealed, &tablet.keys, &go_on)
 			.expect("reads"),
 		OpenedCheck::WrongKey(vec![forged])
 	);
-	assert!(!on_tablet.holds_blob(&claimed));
+	assert!(!on_tablet.holds_blob(&claimed).expect("reads"));
 	assert_eq!(read(&on_tablet, &hash), content(BLOB_CHUNK_LEN + 10));
-	assert_eq!(on_tablet.log().wrapped_blob_keys_of(&sealed), [own]);
+	assert_eq!(
+		on_tablet
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads"),
+		[own]
+	);
 
 	// Bytes that differ from the sealed hash say nothing of the key.
 	let file = tablet.blobs().join(&tablet.blob_files()[0]);
@@ -867,7 +921,14 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 			.expect("reads"),
 		OpenedCheck::Damaged
 	);
-	assert_eq!(on_tablet.log().wrapped_blob_keys_of(&sealed).len(), 1);
+	assert_eq!(
+		on_tablet
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads")
+			.len(),
+		1
+	);
 	tablet.import(&mut on_tablet, b"another");
 }
 
@@ -882,9 +943,17 @@ fn plant_garbage(device: &Device, stored: &mut StoredLog, claimed: Hash, rng: &m
 		.receive_blob_key(sealed, forged, &device.keys)
 		.expect("keeps the key");
 	stored
-		.receive_sealed_blob(sealed, garbage.len() as u64, garbage.as_slice())
+		.receive_sealed_blob(
+			&device.keys,
+			sealed,
+			garbage.len() as u64,
+			garbage.as_slice(),
+		)
 		.expect("keeps the blob");
-	assert!(stored.holds_blob(&claimed), "by the key's word");
+	assert!(
+		stored.holds_blob(&claimed).expect("reads"),
+		"by the key's word"
+	);
 }
 
 #[test]
@@ -899,11 +968,17 @@ fn content_is_sealed_though_a_key_calls_garbage_that_content() {
 	plant_garbage(&personal, &mut in_personal, hash, &mut rng);
 	assert_eq!(personal.import(&mut in_personal, &photo), hash);
 	assert_eq!(read(&in_personal, &hash), photo);
-	assert_eq!(in_personal.held_copies(&hash, false).len(), 1);
+	assert_eq!(
+		in_personal.held_copies(&hash, false).expect("reads").len(),
+		1
+	);
 
 	// Another space takes up the good copy, whatever it holds itself by a key's word.
 	plant_garbage(&family, &mut in_family, hash, &mut rng);
-	let (sealed, key) = in_personal.held_copies(&hash, false).remove(0);
+	let (sealed, key) = in_personal
+		.held_copies(&hash, false)
+		.expect("reads")
+		.remove(0);
 	assert!(
 		in_family
 			.share_blob(
@@ -948,7 +1023,7 @@ fn content_is_sealed_though_a_key_calls_garbage_that_content() {
 fn a_purge_deletes_a_damaged_copy_kept_aside() {
 	let mut phone = Device::new("aside purged");
 	let mut stored = phone.open();
-	let hash = phone.import(&mut stored, &[6; 1_000]);
+	let hash = phone.import(&mut stored, &large("aside"));
 	let sealed = stored.sealed_blobs().expect("lists")[0];
 	let file = phone.blobs().join(&phone.blob_files()[0]);
 	let mut bytes = fs::read(&file).expect("reads");
@@ -996,41 +1071,37 @@ fn a_sealed_blob_travels_as_it_is_stored_and_opens_with_its_key() {
 	changed[100] ^= 1;
 	assert!(
 		!received
-			.receive_sealed_blob(sealed, size, changed.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, changed.as_slice())
 			.expect("reads")
 	);
 	assert!(
 		!received
-			.receive_sealed_blob(sealed, size, &bytes[..bytes.len() - 1])
+			.receive_sealed_blob(&laptop.keys, sealed, size, &bytes[..bytes.len() - 1])
 			.expect("reads")
 	);
 	assert_eq!(received.sealed_blobs().expect("lists"), Vec::<Hash>::new());
 	assert!(
 		received
-			.receive_sealed_blob(sealed, size, bytes.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, bytes.as_slice())
 			.expect("keeps it")
 	);
 	assert!(
 		!received
-			.receive_sealed_blob(sealed, size, bytes.as_slice())
+			.receive_sealed_blob(&laptop.keys, sealed, size, bytes.as_slice())
 			.expect("held already"),
 		"a blob it holds is kept once"
 	);
 	// Without its key the content cannot be read, nor is the blob the space's to pass on;
 	// with it, it is.
 	assert_eq!(received.sealed_blobs().expect("lists"), Vec::<Hash>::new());
-	assert!(!received.holds_blob(&hash));
-	let wrapped: Vec<(Hash, WrappedBlobKey)> = sent
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, key)| (*sealed, key.clone()))
-		.collect();
+	assert!(!received.holds_blob(&hash).expect("reads"));
+	let wrapped: Vec<(Hash, WrappedBlobKey)> = sent.log().wrapped_blob_keys().expect("reads");
 	for (sealed, key) in wrapped {
 		received
 			.receive_blob_key(sealed, key, &laptop.keys)
 			.expect("keeps the key");
 	}
-	assert!(received.holds_blob(&hash));
+	assert!(received.holds_blob(&hash).expect("reads"));
 	assert_eq!(received.sealed_blobs().expect("lists"), vec![sealed]);
 	let mut read = Vec::new();
 	received
@@ -1050,7 +1121,7 @@ fn a_secret_blob_opens_only_while_the_secrets_are_unlocked() {
 	let scan = content(BLOB_CHUNK_LEN + 10);
 	let mut on_phone = phone.open();
 	let hash = phone.import_secret(&mut on_phone, &scan);
-	assert!(on_phone.holds_blob(&hash));
+	assert!(on_phone.holds_blob(&hash).expect("reads"));
 	assert_eq!(read(&on_phone, &hash), scan);
 	let bytes = phone.database_bytes();
 	assert!(
@@ -1063,7 +1134,7 @@ fn a_secret_blob_opens_only_while_the_secrets_are_unlocked() {
 	}
 
 	on_phone.lock_secrets();
-	assert!(!on_phone.holds_blob(&hash));
+	assert!(!on_phone.holds_blob(&hash).expect("reads"));
 	assert!(matches!(
 		on_phone.open_blob(&hash),
 		Err(StoreError::MissingBlob)
@@ -1076,9 +1147,9 @@ fn a_secret_blob_opens_only_while_the_secrets_are_unlocked() {
 	// Opened again, the space holds it sealed, until the secrets are unlocked.
 	drop(on_phone);
 	let mut on_phone = phone.open();
-	assert!(!on_phone.holds_blob(&hash));
+	assert!(!on_phone.holds_blob(&hash).expect("reads"));
 	assert_eq!(
-		on_phone.log().wrapped_blob_keys().count(),
+		on_phone.log().keyed_blobs().expect("reads").len(),
 		1,
 		"the key is kept"
 	);
@@ -1097,7 +1168,7 @@ fn a_secret_blob_needs_the_secrets() {
 		"{imported:?}"
 	);
 	nibkeep_testkit::assert_empty!(phone.blob_files());
-	assert_eq!(on_phone.log().wrapped_blob_keys().count(), 0);
+	assert_eq!(on_phone.log().keyed_blobs().expect("reads").len(), 0);
 }
 
 #[test]
@@ -1107,15 +1178,15 @@ fn content_is_sealed_once_for_each_kind_of_key() {
 	let photo = phone.import(&mut on_phone, b"the same content");
 	let scan = phone.import_secret(&mut on_phone, b"the same content");
 	assert_eq!(photo, scan);
-	assert_eq!(phone.blob_files().len(), 2, "a secret copy of its own");
+	assert_eq!(phone.copies(), 2, "a secret copy of its own");
 	phone.import_secret(&mut on_phone, b"the same content");
 	phone.import(&mut on_phone, b"the same content");
-	assert_eq!(phone.blob_files().len(), 2, "stored once for each");
+	assert_eq!(phone.copies(), 2, "stored once for each");
 
 	// Content held only as a secret is sealed anew for an ordinary file.
 	let secret_first = phone.import_secret(&mut on_phone, b"a secret first");
 	phone.import(&mut on_phone, b"a secret first");
-	assert_eq!(phone.blob_files().len(), 4);
+	assert_eq!(phone.copies(), 4);
 	on_phone.lock_secrets();
 	assert_eq!(read(&on_phone, &secret_first), b"a secret first");
 }
@@ -1130,7 +1201,7 @@ fn a_secret_blob_travels_sealed_and_opens_where_the_secrets_are_unlocked() {
 	let mut on_laptop = laptop.open();
 	phone.send(&on_phone, &mut on_laptop, &laptop);
 	assert!(
-		!on_laptop.holds_blob(&hash),
+		!on_laptop.holds_blob(&hash).expect("reads"),
 		"the space key alone opens nothing"
 	);
 	assert_eq!(
@@ -1143,7 +1214,7 @@ fn a_secret_blob_travels_sealed_and_opens_where_the_secrets_are_unlocked() {
 
 	// A key that an infected replica of the space wrapped for the same sealed blob, with a
 	// secrets key it made up.
-	let sealed = *on_phone.log().wrapped_blob_keys().next().expect("a key").0;
+	let sealed = on_phone.log().keyed_blobs().expect("reads")[0];
 	let mut rng = TestRng::new("an infected device");
 	let mut made_up = phone.keys.clone();
 	made_up.insert_secrets(0, rng.key());
@@ -1157,20 +1228,40 @@ fn a_secret_blob_travels_sealed_and_opens_where_the_secrets_are_unlocked() {
 			&mut rng,
 		)
 		.expect("adds the key");
-	let forged = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+	let forged = infected
+		.wrapped_blob_keys_of(&sealed)
+		.expect("reads")
+		.remove(0);
 	on_laptop
 		.receive_blob_key(sealed, forged, &laptop.keys)
 		.expect("keeps the key");
-	assert_eq!(on_laptop.log().wrapped_blob_keys_of(&sealed).len(), 2);
+	assert_eq!(
+		on_laptop
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads")
+			.len(),
+		2
+	);
 
 	on_laptop.unlock_secrets(&phone.secrets()).expect("unlocks");
 	assert_eq!(read(&on_laptop, &hash), scan);
-	assert_eq!(on_laptop.log().wrapped_blob_keys_of(&sealed).len(), 1);
+	assert_eq!(
+		on_laptop
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads")
+			.len(),
+		1
+	);
 	drop(on_laptop);
 	let on_laptop = laptop.open();
 	assert_eq!(
-		on_laptop.log().wrapped_blob_keys_of(&sealed),
-		on_phone.log().wrapped_blob_keys_of(&sealed),
+		on_laptop
+			.log()
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads"),
+		on_phone.log().wrapped_blob_keys_of(&sealed).expect("reads"),
 		"the forged key is gone from the disk"
 	);
 }
@@ -1182,7 +1273,7 @@ fn a_secret_blob_keeps_its_key_where_forged_ordinary_keys_arrive_locked() {
 	let scan = content(BLOB_CHUNK_LEN + 10);
 	let mut on_phone = phone.open();
 	let hash = phone.import_secret(&mut on_phone, &scan);
-	let sealed = *on_phone.log().wrapped_blob_keys().next().expect("a key").0;
+	let sealed = on_phone.log().keyed_blobs().expect("reads")[0];
 	let mut on_laptop = laptop.open();
 	phone.send(&on_phone, &mut on_laptop, &laptop);
 	// An infected replica sends ordinary keys of its making for the same sealed blob, which
@@ -1193,7 +1284,10 @@ fn a_secret_blob_keeps_its_key_where_forged_ordinary_keys_arrive_locked() {
 		infected
 			.add_blob_key(Hash::of(content), sealed, rng.key(), &phone.keys, &mut rng)
 			.expect("adds the key");
-		let forged = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+		let forged = infected
+			.wrapped_blob_keys_of(&sealed)
+			.expect("reads")
+			.remove(0);
 		on_laptop
 			.receive_blob_key(sealed, forged, &laptop.keys)
 			.expect("keeps the key");
@@ -1230,11 +1324,12 @@ fn spaces_of_a_replica_keep_one_sealed_copy_of_a_content() {
 	);
 
 	// Each space lists for other replicas only the copies it keeps keys for.
-	let scan = personal.import(&mut in_personal, b"a scan of the personal space");
+	let scan = personal.import(&mut in_personal, &content(BLOB_CHUNK_LEN + 20));
 	assert_eq!(in_personal.sealed_blobs().expect("lists").len(), 2);
 	assert_eq!(in_family.sealed_blobs().expect("lists").len(), 1);
 	let personal_only = in_personal
 		.held_copies(&scan, false)
+		.expect("reads")
 		.first()
 		.expect("a copy")
 		.0;
@@ -1279,13 +1374,13 @@ fn a_purge_in_one_space_leaves_the_copy_to_the_others() {
 			&mut personal.rng,
 		)
 		.expect("purges");
-	assert!(!in_personal.holds_blob(&hash));
+	assert!(!in_personal.holds_blob(&hash).expect("reads"));
 	assert_eq!(read(&in_family, &hash), photo, "the family's key stays");
 	assert_eq!(personal.blob_files().len(), 1);
 	drop(in_personal);
 	let in_personal = personal.open();
 	assert_eq!(personal.blob_files().len(), 1, "opening keeps it too");
-	assert!(!in_personal.holds_blob(&hash));
+	assert!(!in_personal.holds_blob(&hash).expect("reads"));
 
 	// Once the last space that keeps it purges it, the file goes; and one that a crash left
 	// goes when the space is opened again.
@@ -1328,12 +1423,12 @@ fn a_space_that_purged_a_copy_seals_the_content_anew() {
 			&mut family.rng,
 		)
 		.expect("purges");
-	assert_eq!(personal.blob_files().len(), 1);
+	assert_eq!(personal.copies(), 1);
 
 	// Added to the family's space again, the photo is sealed anew there: the copy whose
 	// keys it destroyed stays the personal space's alone.
 	family.import_sharing(&mut in_family, &in_personal, b"a photo");
-	assert_eq!(personal.blob_files().len(), 2);
+	assert_eq!(personal.copies(), 2);
 	assert_ne!(
 		in_family.sealed_blobs().expect("lists"),
 		in_personal.sealed_blobs().expect("lists")
@@ -1370,11 +1465,7 @@ fn a_replica_that_waits_keeps_a_purged_blob_apart_until_restored_or_destroyed() 
 	on_desktop.keep_destroyed(true);
 	phone.send(&on_phone, &mut on_desktop, &desktop);
 	assert_eq!(read(&on_desktop, &hash), photo);
-	let sealed: Vec<Hash> = on_desktop
-		.log()
-		.blob_keys(&hash)
-		.map(|(sealed, _)| *sealed)
-		.collect();
+	let sealed = keyed_for(&on_desktop, &hash, &desktop.keys);
 	let kept_file = desktop
 		.root
 		.join("kept")
@@ -1388,7 +1479,7 @@ fn a_replica_that_waits_keeps_a_purged_blob_apart_until_restored_or_destroyed() 
 	on_desktop
 		.receive(&purge, &desktop.keys, start() + 1_000)
 		.expect("takes the purge");
-	assert!(!on_desktop.holds_blob(&hash));
+	assert!(!on_desktop.holds_blob(&hash).expect("reads"));
 	nibkeep_testkit::assert_empty!(desktop.blob_files());
 	assert!(kept_file.is_file());
 	assert_eq!(

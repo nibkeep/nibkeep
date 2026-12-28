@@ -786,7 +786,8 @@ where
 	})
 }
 
-/// The size of a file of a state, as it was recorded.
+/// How many bytes the content of a file, or of a record of where one is, has in a state: as the
+/// content says, or for one recorded without its length, the size recorded beside it.
 pub(crate) fn size_of<S: Statements>(
 	state: &State<S>,
 	file: EntityId,
@@ -794,13 +795,19 @@ pub(crate) fn size_of<S: Statements>(
 where
 	NodeError: From<S::Error>,
 {
-	Ok(state
-		.current(file, &SIZE)?
-		.iter()
-		.find_map(|statement| match statement.value {
-			Value::Integer(n) => u64::try_from(n).ok(),
-			_ => None,
-		}))
+	let contents = state.current(file, &CONTENT)?;
+	let sizes = state.current(file, &SIZE)?;
+	let values = contents.iter().chain(&sizes);
+	Ok(size_among(values.map(|statement| &statement.value)))
+}
+
+/// The size among the values of `std.content` and then of `std.size`, as [`size_of`] tells it.
+pub(super) fn size_among<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<u64> {
+	values.into_iter().find_map(|value| match value {
+		Value::Blob { length, .. } => *length,
+		Value::Integer(size) => u64::try_from(*size).ok(),
+		_ => None,
+	})
 }
 
 /// Whether a record of where a file's plain copy is, an origin or a checkout, stands in a
@@ -1491,6 +1498,17 @@ impl Library {
 		(part, without_own): (usize, bool),
 		wall_millis: u64,
 	) -> Result<PolicyCheck, NodeError> {
+		self.space(space)?
+			.stored
+			.reading(|_| self.check_policies_read(space, (part, without_own), wall_millis))
+	}
+
+	fn check_policies_read(
+		&self,
+		space: SpaceId,
+		(part, without_own): (usize, bool),
+		wall_millis: u64,
+	) -> Result<PolicyCheck, NodeError> {
 		let policies = self.read_policies(space)?;
 		let copies = self.copies_by_disk(space, wall_millis)?;
 		let open = self.space(space)?;
@@ -1511,7 +1529,6 @@ impl Library {
 		let places = places_by_file(state, &of_type(&ORIGIN)?, (&devices_needed, part))?;
 		let mut asked: Vec<FieldName> = vec![
 			fields::TYPE,
-			fields::DELETED,
 			fields::MERGED_INTO,
 			POLICY,
 			CONTENT,
@@ -1523,6 +1540,7 @@ impl Library {
 				asked.push(field);
 			}
 		}
+		let gone = open.stored.gone()?;
 		let mut seen = BTreeSet::new();
 		let mut counts: BTreeMap<Option<EntityId>, PolicyCount> = BTreeMap::new();
 		let mut checked_files = Vec::new();
@@ -1534,7 +1552,7 @@ impl Library {
 				for &file in ids {
 					let file = files.canonical(file)?;
 					if !seen.insert(file)
-						|| files.is_deleted(file)?
+						|| gone.contains(&file)
 						|| !files.types(file)?.contains(&FILE)
 					{
 						continue;
@@ -1555,13 +1573,14 @@ impl Library {
 							.current(file, &CONTENT)?
 							.iter()
 							.find_map(|statement| match statement.value {
-								Value::Blob(hash) => Some(hash),
+								Value::Blob { hash, .. } => Some(hash),
 								_ => None,
 							});
-					let stored = content.is_some_and(|hash| open.stored.holds_ordinary_blob(&hash));
+					let stored = content.map(|content| open.holds_ordinary(&content));
+					let stored = stored.transpose()?.unwrap_or(false);
 					let members: Vec<EntityId> = files.merged(file)?.into_iter().collect();
 					let in_place = copies.plain_here(&members, content);
-					let sealed = self.ordinary_sealed(space, content)?;
+					let sealed = open.sealed_sources(content)?;
 					let (mut disks, old) = copies.holding(&sealed, (&members, content));
 					if without_own && !disks.remove(&Copies::OWN) {
 						continue;
@@ -1919,13 +1938,10 @@ where
 			};
 			let modified = values(&MODIFIED)?.into_iter().next();
 			let content = values(&CONTENT)?.into_iter().find_map(|value| match value {
-				Value::Blob(content) => Some(content),
+				Value::Blob { hash: content, .. } => Some(content),
 				_ => None,
 			});
-			let size = values(&SIZE)?.into_iter().find_map(|value| match value {
-				Value::Integer(size) => u64::try_from(size).ok(),
-				_ => None,
-			});
+			let size = size_among(values(&CONTENT)?.iter().chain(&values(&SIZE)?));
 			let mut devices = Vec::new();
 			for device in values(&FOUND_ON)?.iter().filter_map(Value::as_reference) {
 				let device = if let Some(canonical) = canonical_devices.get(&device) {
@@ -2337,10 +2353,11 @@ mod tests {
 				.expect("reads")
 				.iter()
 				.find_map(|statement| match statement.value {
-					Value::Blob(hash) => Some(hash),
+					Value::Blob { hash, .. } => Some(hash),
 					_ => None,
 				});
-			let stored = content.is_some_and(|content| open.stored.holds_ordinary_blob(&content));
+			let stored = content
+				.is_some_and(|content| open.stored.holds_ordinary_blob(&content).expect("reads"));
 			let mut in_place = false;
 			for (origin, device, path) in origins_of(state, file).expect("reads") {
 				let first = |field: &FieldName| {
@@ -2355,13 +2372,10 @@ mod tests {
 					path,
 					modified: first(&MODIFIED),
 					content: match first(&CONTENT) {
-						Some(Value::Blob(content)) => Some(content),
+						Some(Value::Blob { hash: content, .. }) => Some(content),
 						_ => None,
 					},
-					size: match first(&SIZE) {
-						Some(Value::Integer(size)) => u64::try_from(size).ok(),
-						_ => None,
-					},
+					size: size_of(state, origin).expect("reads"),
 				};
 				in_place |= device == library.info.device && place.holds(content);
 			}

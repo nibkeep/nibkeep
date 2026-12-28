@@ -17,17 +17,19 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_net::{NetError, Network, Options};
-use nibkeep_store::EncryptedDatabase;
+use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use rusqlite::{OptionalExtension, params};
 
 use crate::library::backups::{Backup, BackupUpdate};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
+use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
+use crate::live_places::{LivePass, PassesDue, WatchedPlaces};
 use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
 };
-use crate::{Closed, Library, NodeError};
+use crate::{Closed, GitReader, Library, NodeError, Thumbnailer, ThumbnailsMade};
 
 /// The file whose lock is the sync role.
 const ROLE: &str = "sync.lock";
@@ -66,16 +68,17 @@ const LEND_WAIT: Duration = Duration::from_mins(1);
 /// of when the program ends, even by a crash.
 #[derive(Debug)]
 pub struct Role {
-	_lock: File,
+	_lock: LockFile,
 }
 
-fn open_lock(path: &Path) -> Result<File, NodeError> {
+fn open_lock(path: &Path) -> Result<LockFile, NodeError> {
 	OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.open(path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(path))
 }
 
@@ -226,6 +229,13 @@ CREATE TABLE IF NOT EXISTS unkept (
 	sealed BLOB PRIMARY KEY,
 	since INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS packing (
+	file BLOB PRIMARY KEY,
+	since INTEGER,
+	versions INTEGER,
+	packs INTEGER,
+	until INTEGER
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS backups (
 	backup BLOB PRIMARY KEY,
 	folder TEXT NOT NULL,
@@ -233,6 +243,24 @@ CREATE TABLE IF NOT EXISTS backups (
 	kept INTEGER
 ) WITHOUT ROWID;
 ";
+
+/// What a replica found of a file's old versions when no pack of them was due, so that it reads
+/// them again only once one can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackingLook {
+	/// How many versions and packs the file had.
+	pub(crate) counts: Counts,
+	/// How many versions it has at least once a pack can be due, if its packs stay as they are.
+	pub(crate) until: usize,
+}
+
+impl PackingLook {
+	/// Whether no pack can be due of the file as it is now: not told if it has fewer versions
+	/// or other packs, as after a purge, which may leave versions out of every pack.
+	pub(crate) fn stands(&self, now: Counts) -> bool {
+		now.packs == self.counts.packs && (self.counts.versions..self.until).contains(&now.versions)
+	}
+}
 
 /// How long a replica holds a sealed blob that it proved to another, so that it does not
 /// remove it meanwhile, and how long a mark of a blob it is removing stands at most:
@@ -679,6 +707,80 @@ impl Records {
 		Ok(())
 	}
 
+	/// What was found of the old versions of files, by the file, where no pack of them was due.
+	pub(crate) fn packing_looks(&self) -> Result<BTreeMap<EntityId, PackingLook>, NodeError> {
+		let connection = self.database.connection();
+		let mut select = connection
+			.prepare_cached(
+				"SELECT file, versions, packs, until FROM packing WHERE until IS NOT NULL",
+			)
+			.map_err(database)?;
+		let rows = select
+			.query_map([], |row| {
+				Ok((
+					row.get::<_, [u8; 16]>(0)?,
+					[row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?],
+				))
+			})
+			.map_err(database)?;
+		let mut looks = BTreeMap::new();
+		for row in rows {
+			let (file, counts) = row.map_err(database)?;
+			let [versions, packs, until] = counts.map(|count| usize::try_from(count).unwrap_or(0));
+			let look = PackingLook {
+				counts: Counts { versions, packs },
+				until,
+			};
+			looks.insert(EntityId::from_bytes(file), look);
+		}
+		Ok(looks)
+	}
+
+	/// Notes what was found of a file's old versions, where no pack of them is due.
+	pub(crate) fn note_packing_look(
+		&self,
+		file: EntityId,
+		look: PackingLook,
+	) -> Result<(), NodeError> {
+		let [versions, packs, until] = [look.counts.versions, look.counts.packs, look.until]
+			.map(|count| i64::try_from(count).unwrap_or(i64::MAX));
+		(self.database.connection())
+			.prepare_cached(
+				"INSERT OR REPLACE INTO packing (file, versions, packs, until)
+					VALUES (?1, ?2, ?3, ?4)",
+			)
+			.and_then(|mut insert| {
+				insert.execute(rusqlite::params![file.as_bytes(), versions, packs, until])
+			})
+			.map_err(database)?;
+		Ok(())
+	}
+
+	/// Forgets what is known of packing a file, as a pack of it was made.
+	pub(crate) fn forget_packing(&self, file: EntityId) -> Result<(), NodeError> {
+		(self.database.connection())
+			.execute("DELETE FROM packing WHERE file = ?1", [file.as_bytes()])
+			.map_err(database)?;
+		Ok(())
+	}
+
+	/// Since when a pack of a file is due, which it is at `at`.
+	pub(crate) fn pack_due_since(&self, file: EntityId, at: u64) -> Result<u64, NodeError> {
+		let since: i64 = (self.database.connection())
+			.prepare_cached(
+				"INSERT INTO packing (file, since) VALUES (?1, ?2)
+					ON CONFLICT (file) DO UPDATE SET since = ifnull(since, excluded.since)
+					RETURNING since",
+			)
+			.and_then(|mut insert| {
+				insert.query_row(rusqlite::params![file.as_bytes(), millis(at)], |row| {
+					row.get(0)
+				})
+			})
+			.map_err(database)?;
+		Ok(u64::try_from(since).unwrap_or(0))
+	}
+
 	/// The sealed blobs that this replica holds for others at `at`, as it proved them.
 	///
 	/// # Errors
@@ -830,7 +932,7 @@ impl Records {
 /// lock on `sync.lent`, and the role itself if no program held it.
 #[derive(Debug)]
 pub struct Borrowed {
-	_lent: File,
+	_lent: LockFile,
 	_role: Option<Role>,
 }
 
@@ -926,6 +1028,12 @@ pub struct Holding<'a> {
 	pub appear_wait: Duration,
 	/// How it paces its checks of the replica's copies.
 	pub check: Pace,
+	/// What reads the Git repositories in live places, if it has that: without it, what the
+	/// spaces record of them stays as it is.
+	pub git: Option<GitReader>,
+	/// What makes the thumbnails of the pictures that commits and live places recorded, if it
+	/// has that: without it, they wait for a program that has.
+	pub thumbnailer: Option<Arc<dyn Thumbnailer>>,
 	/// Set, it lets go of the role, once the syncs under way end.
 	pub stop: &'a AtomicBool,
 	/// The wall clock.
@@ -1009,6 +1117,15 @@ pub enum Held {
 	Removed(Result<RemovalPass, NodeError>),
 	/// It updated one of the person's backups that it found, or tried to.
 	BackedUp(BackedUp),
+	/// It made packs of files' old versions, or let go of what packs make spare, or why it could
+	/// not ([`Library::tend_packs`]).
+	Packed(Result<PacksTended, NodeError>),
+	/// It made thumbnails of pictures that commits and live places recorded, or why it could not
+	/// ([`Library::make_waiting_thumbnails`]).
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
+	/// It made a pass of a live place that changed something there or in the space, or that
+	/// failed: one that fails for the same reason again is not told.
+	KeptInStep(LivePass),
 	/// It repaired a space's log file or state file that a check or a read found damaged,
 	/// or tried to ([`Library::repair_space`]): one that another program has open waits
 	/// until none does, which is told once.
@@ -1018,6 +1135,10 @@ pub enum Held {
 		/// What the repair made good, or why it failed.
 		repaired: Result<Repair, NodeError>,
 	},
+	/// It repaired the database of small blobs, or tried to
+	/// ([`Library::repair_small_blobs`]): while another program has it open it waits, which is
+	/// told once.
+	RepairedSmallBlobs(Result<RepairedBlobs, NodeError>),
 }
 
 /// An update of a backup that the holder of the sync role found.
@@ -1041,6 +1162,18 @@ const BACKUP_AGAIN: u64 = 3_600_000;
 /// How long after its last update here the holder updates a backup that stays found, if no
 /// new change came, so that its checks go on: a day.
 const BACKUP_IDLE: u64 = 86_400_000;
+
+/// The most bytes of old versions that the holder packs for one file while the computer runs on
+/// its battery: 64 MiB, a few seconds of work.
+const PACK_ON_BATTERY: u64 = 64 << 20;
+
+/// How long after the holder told the user's other replicas of drafts it tells them of others:
+/// 5 minutes, as programs save again and again.
+const TELL_AGAIN: Duration = Duration::from_mins(5);
+
+/// How many times as long as it waits for changes to end the holder tends packs all the same,
+/// once they came: with a check's wait of 5 minutes, an hour.
+const PACKS_WAIT_TIMES: u32 = 12;
 
 /// Where the holder of the sync role found one of the person's backups on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1076,6 +1209,13 @@ enum Finished {
 	Removed(Result<RemovalPass, NodeError>, usize),
 	/// A look for the person's backups, with the updates it ran, or why it could not run.
 	BackedUp(Result<BackupLook, NodeError>),
+	/// A run of the work on packs.
+	Packed(Result<PacksTended, NodeError>),
+	/// A run over the pictures that waited for their thumbnails.
+	MadeThumbnails(Result<ThumbnailsMade, NodeError>),
+	/// The live places, after a run of the passes due, with those to tell of, or why none could
+	/// run.
+	KeptInStep(WatchedPlaces, Result<Vec<LivePass>, NodeError>),
 }
 
 /// Holds the sync role of a closed library's replica, and syncs it, as the technical design's section on the sync role
@@ -1105,7 +1245,7 @@ pub fn hold<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<(), NodeError> {
-	held(closed, role, holding, None, rng, told).map(|_| ())
+	held(&closed.leaving_repairs(), role, holding, None, rng, told).map(|_| ())
 }
 
 /// Holds the sync role as [`hold`] does, but for a while, as `until` says, as a phone's app
@@ -1129,10 +1269,18 @@ pub fn hold_until<R: CryptoRng + Send + 'static>(
 	rng: &(dyn Fn() -> R + Sync),
 	told: &mut dyn FnMut(Held),
 ) -> Result<HeldUntil, NodeError> {
-	held(closed, role, holding, Some(until), rng, told)
+	held(
+		&closed.leaving_repairs(),
+		role,
+		holding,
+		Some(until),
+		rng,
+		told,
+	)
 }
 
-/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`.
+/// Holds the sync role, as [`hold`] does, or [`hold_until`] with `until`. `closed` leaves
+/// repairs to it ([`Closed::leaving_repairs`]).
 fn held<R: CryptoRng + Send + 'static>(
 	closed: &Closed,
 	role: Role,
@@ -1158,23 +1306,9 @@ fn held<R: CryptoRng + Send + 'static>(
 				{
 					return Ok(why);
 				}
-				let starting = !stopping && (!upkeep || !state.repairing(holding, told)?);
-				// A look for the person's backups, which updates those found.
-				if upkeep && let Some(present) = state.backups_due(!starting) {
-					let finished = finished.clone();
-					scope.spawn(move || {
-						let look = run_backups(closed, holding, ending, &present, rng);
-						let _ = finished.send(Finished::BackedUp(look));
-					});
-				}
-				// A share of the replica's copies to check, when one is due.
-				if upkeep && starting && !state.checking && Instant::now() >= state.check_at {
-					state.checking = true;
-					let finished = finished.clone();
-					scope.spawn(move || {
-						let checked = run_checks(closed, holding, ending, rng);
-						let _ = finished.send(Finished::Checked(checked));
-					});
+				let starting = !stopping && (!upkeep || !state.repairing(holding, told));
+				if upkeep {
+					state.keep_up(scope, (closed, holding, ending, rng), starting, &finished);
 				}
 				let lend = state.tend_network(closed, holding, stopping, told)?;
 				state.look(holding)?;
@@ -1386,6 +1520,79 @@ fn run_removals<R: CryptoRng + Send + 'static>(
 	.unwrap_or(Err(NodeError::Panicked))
 }
 
+/// Runs the passes of the places that are due, on a library of its own.
+fn run_passes<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	live: &mut WatchedPlaces,
+	holding: &Holding<'_>,
+	ending: &AtomicBool,
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<Vec<LivePass>, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let began = Instant::now();
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let opened_in = began.elapsed();
+		let running = (
+			holding.now as &dyn Fn() -> u64,
+			&stop as _,
+			holding.git.as_ref(),
+		);
+		Ok(live.pass((&mut library, opened_in), running, &mut rng()))
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
+/// Makes the thumbnails that wait for it, on a library of its own
+/// ([`Library::make_waiting_thumbnails`]), until the holder stops.
+fn run_thumbnails<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	thumbnailer: &Arc<dyn Thumbnailer>,
+	(holding, ending): (&Holding<'_>, &AtomicBool),
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<ThumbnailsMade, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		library.make_thumbnails_with(Arc::clone(thumbnailer));
+		library.make_waiting_thumbnails((holding.now, &stop), &mut rng())
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
+/// Tends the packs of the replica's files, on a library of its own ([`Library::tend_packs`]),
+/// until the holder stops: a phone makes none, and a computer on its battery no large ones.
+fn run_packs<R: CryptoRng + Send + 'static>(
+	closed: &Closed,
+	holding: &Holding<'_>,
+	ending: &AtomicBool,
+	rng: &(dyn Fn() -> R + Sync),
+) -> Result<PacksTended, NodeError> {
+	catch_unwind(AssertUnwindSafe(|| {
+		let stop = || holding.stop.load(Ordering::SeqCst) || ending.load(Ordering::SeqCst);
+		let mut library = retry_in_use(OPEN_WAIT, || closed.open())?;
+		let records = library.sync_records(rng())?;
+		let making = if crate::place::whereabouts(&records.directory).phone {
+			None
+		} else if crate::power::on_battery() {
+			Some(PACK_ON_BATTERY)
+		} else {
+			Some(u64::MAX)
+		};
+		library.tend_packs(&records, making, (holding.now, &stop), &mut rng())
+	}))
+	.unwrap_or(Err(NodeError::Panicked))
+}
+
+/// What the holder's threads work with: the library, how the role is held, whether the holder
+/// ends, and what makes their random numbers.
+type Working<'a, R> = (
+	&'a Closed,
+	&'a Holding<'a>,
+	&'a AtomicBool,
+	&'a (dyn Fn() -> R + Sync),
+);
+
 /// The holder of the sync role as it runs.
 struct State {
 	/// A library of the replica's own, which tells when changes come into it.
@@ -1413,14 +1620,23 @@ struct State {
 	remove_at: Instant,
 	/// Whether a look for the person's backups runs, on a thread of its own.
 	backing_up: bool,
+	/// When packs are to be tended.
+	packs: PacksDue,
+	/// When passes of the places are to be made.
+	live: PassesDue,
+	/// When thumbnails are to be made of the pictures that wait for them.
+	pictures: PicturesDue,
+	/// When the user's other replicas are to be told of drafts.
+	drafts: DraftsDue,
 	/// When to look for backups next.
 	backups_at: Instant,
 	/// The backups that the last look found.
 	backups_present: BTreeSet<EntityId>,
 	/// When to try again to repair the spaces found damaged that another program had open.
 	repair_at: Instant,
-	/// The spaces whose repair waits for another program, which the program was told of.
-	repair_waits: BTreeSet<SpaceId>,
+	/// The spaces whose repair waits for another program, which the program was told of, and
+	/// `None` for the database of small blobs.
+	repair_waits: BTreeSet<Option<SpaceId>>,
 	/// When it took the role.
 	began: Instant,
 	/// The replicas, by endpoint, that a sync with ended since it took the role, whatever
@@ -1431,6 +1647,156 @@ struct State {
 	/// When it closed its endpoint's connections, as a holder for a while does as it lets
 	/// go.
 	cut: Option<Instant>,
+}
+
+/// When the holder makes the thumbnails that wait: once what came is quiet, as the pictures of
+/// a commit or a pass are noted after its changes.
+struct PicturesDue {
+	/// Whether they are made now, on a thread of its own.
+	running: bool,
+	/// When to look whether pictures wait, if something came or a run failed.
+	look_at: Option<Instant>,
+}
+
+impl PicturesDue {
+	/// As the holder begins, which looks once for what waits from before.
+	fn new() -> Self {
+		Self {
+			running: false,
+			look_at: Some(Instant::now()),
+		}
+	}
+
+	/// Notes that changes came, after which it waits for `quiet`.
+	fn came(&mut self, quiet: Duration) {
+		self.look_at.get_or_insert(Instant::now() + quiet);
+	}
+
+	/// Whether a run begins now, as pictures wait in `library`.
+	fn begins(&mut self, library: &Library) -> bool {
+		if self.running || self.look_at.is_none_or(|at| Instant::now() < at) {
+			return false;
+		}
+		self.look_at = None;
+		self.running = library.pictures_wait().unwrap_or(false);
+		self.running
+	}
+
+	/// Notes that a run ended. One that failed is made again after `wait`.
+	fn ended(&mut self, made: &Result<ThumbnailsMade, NodeError>, wait: Duration) {
+		self.running = false;
+		if made.is_err() {
+			self.look_at = Some(Instant::now() + wait);
+		}
+	}
+}
+
+/// When the holder tells the user's other replicas of what programs saved in places by commits
+/// ([technical design: drafts on the person's other devices]): once that is quiet, and not too
+/// often. A commit is told of as any change is.
+///
+/// [technical design: drafts on the person's other devices]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#1511-drafts-on-the-persons-other-devices
+struct DraftsDue {
+	/// Since when something may have been saved that they were not told of.
+	since: Option<Instant>,
+	/// When they are told of it at the earliest.
+	at: Instant,
+}
+
+impl DraftsDue {
+	fn new() -> Self {
+		Self {
+			since: None,
+			at: Instant::now(),
+		}
+	}
+
+	/// Notes that something may have been saved.
+	fn came(&mut self) {
+		self.since.get_or_insert(Instant::now());
+	}
+
+	/// Whether they are to be told now, as `library` has drafts that they were not told of,
+	/// `quiet` after the first came.
+	fn begins(&mut self, library: &Library, quiet: Duration) -> bool {
+		let now = Instant::now();
+		if now < self.at || self.since.is_none_or(|since| now < since + quiet) {
+			return false;
+		}
+		match library.has_drafts_to_tell() {
+			// Another program works in the places.
+			Ok(None) => {
+				self.since = Some(now);
+				false
+			}
+			Ok(Some(true)) => {
+				self.since = None;
+				self.at = now + TELL_AGAIN;
+				true
+			}
+			Ok(Some(false)) | Err(_) => {
+				self.since = None;
+				false
+			}
+		}
+	}
+}
+
+/// When the holder tends packs: once what came is quiet.
+struct PacksDue {
+	/// Whether they are tended now, on a thread of its own.
+	running: bool,
+	/// Since when what came waits for that, if anything did, and when it came last.
+	since: Option<Instant>,
+	last: Instant,
+	/// When to tend them though nothing comes, as the last run left something for later.
+	again: Option<Instant>,
+}
+
+impl PacksDue {
+	/// As the holder begins, which looks once for what came before.
+	fn new() -> Self {
+		let now = Instant::now();
+		Self {
+			running: false,
+			since: Some(now),
+			last: now,
+			again: None,
+		}
+	}
+
+	/// Notes that something came that packs may be made of, or that one may be.
+	fn came(&mut self) {
+		self.last = Instant::now();
+		self.since.get_or_insert(self.last);
+	}
+
+	/// Whether they are to be tended now: once nothing came for `wait`, or for some times that
+	/// long after the first of what did. If they are, it begins.
+	fn begins(&mut self, wait: Duration) -> bool {
+		if self.running {
+			return false;
+		}
+		let now = Instant::now();
+		let due = self.again.is_some_and(|at| now >= at)
+			|| self.since.is_some_and(|since| {
+				now >= self.last + wait || now >= since + wait * PACKS_WAIT_TIMES
+			});
+		if due {
+			self.running = true;
+			self.since = None;
+			self.again = None;
+		}
+		due
+	}
+
+	/// Notes that a run ended. One that failed, as another program had the library, is tried
+	/// again after `wait`.
+	fn ended(&mut self, tended: &Result<PacksTended, NodeError>, wait: Duration) {
+		self.running = false;
+		let again = (tended.as_ref()).map_or(Some(wait), |tended| tended.again);
+		self.again = again.map(|again| Instant::now() + again);
+	}
 }
 
 impl Holding<'_> {
@@ -1474,6 +1840,10 @@ impl Holding<'_> {
 			check_at: Instant::now() + holding.check.wait,
 			remove_at: Instant::now() + holding.check.wait,
 			backing_up: false,
+			packs: PacksDue::new(),
+			live: PassesDue::new(),
+			pictures: PicturesDue::new(),
+			drafts: DraftsDue::new(),
 			backups_at: Instant::now(),
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
@@ -1487,9 +1857,70 @@ impl Holding<'_> {
 }
 
 impl State {
-	/// Whether no sync, check or look for backups runs.
+	/// Whether no sync, check, look for backups, work on packs or thumbnails, or pass of live
+	/// places runs.
 	const fn idle(&self) -> bool {
-		self.running == 0 && !self.checking && !self.backing_up
+		self.running == 0
+			&& !self.checking
+			&& !self.backing_up
+			&& !self.packs.running
+			&& !self.pictures.running
+			&& !self.live.is_running()
+	}
+
+	/// Starts what the holder does besides syncing and is due, each on a thread of its own,
+	/// which says through `finished` what it did: nothing unless it is `starting` things.
+	fn keep_up<'scope, R: CryptoRng + Send + 'static>(
+		&mut self,
+		scope: &'scope std::thread::Scope<'scope, '_>,
+		(closed, holding, ending, rng): Working<'scope, R>,
+		starting: bool,
+		finished: &mpsc::Sender<Finished>,
+	) {
+		// A look for the person's backups, which updates those found.
+		if let Some(present) = self.backups_due(!starting) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let look = run_backups(closed, holding, ending, &present, rng);
+				let _ = finished.send(Finished::BackedUp(look));
+			});
+		}
+		// Packs to read back and to make, once what came is quiet.
+		if starting && self.packs.begins(holding.check.wait) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let tended = run_packs(closed, holding, ending, rng);
+				let _ = finished.send(Finished::Packed(tended));
+			});
+		}
+		// Pictures that commits and live places recorded, which wait for their thumbnails.
+		if starting
+			&& let Some(thumbnailer) = &holding.thumbnailer
+			&& self.pictures.begins(&self.watch)
+		{
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let made = run_thumbnails(closed, thumbnailer, (holding, ending), rng);
+				let _ = finished.send(Finished::MadeThumbnails(made));
+			});
+		}
+		// Places in which something changed, or live ones for which something came.
+		if starting && let Some(mut live) = self.live.begins(&self.watch) {
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let passes = run_passes(closed, &mut live, holding, ending, rng);
+				let _ = finished.send(Finished::KeptInStep(live, passes));
+			});
+		}
+		// A share of the replica's copies to check, when one is due.
+		if starting && !self.checking && Instant::now() >= self.check_at {
+			self.checking = true;
+			let finished = finished.clone();
+			scope.spawn(move || {
+				let checked = run_checks(closed, holding, ending, rng);
+				let _ = finished.send(Finished::Checked(checked));
+			});
+		}
 	}
 
 	/// Why the holder lets go of the role now, if it does: once stopped, or for a holder for
@@ -1541,48 +1972,45 @@ impl State {
 		}
 	}
 
-	/// Whether a repair is due: a check or a read, in this program or another, found a space
-	/// damaged, and the last try to repair it, if any, waited out its time. One that is due runs once the
-	/// holder is idle, and nothing new starts meanwhile.
-	fn repairing(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<bool, NodeError> {
-		let due = Instant::now() >= self.repair_at && !self.watch.damage_found().is_empty();
+	/// Whether a repair is due: a check or a read, in this program or another, found a space or
+	/// the database of small blobs damaged, and the last try to repair it, if any, waited out its
+	/// time. One that is due runs once the holder is idle, and nothing new starts meanwhile.
+	fn repairing(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) -> bool {
+		let due = Instant::now() >= self.repair_at
+			&& (self.watch.small_blobs_damaged() || !self.watch.damage_found().is_empty());
 		if due && self.idle() {
-			self.repair(holding, told)?;
+			self.repair(holding, told);
 		}
-		Ok(due)
+		due
 	}
 
-	/// Repairs the spaces found damaged, tells what each repair did, and asks for a sync
-	/// with every replica found after any that succeeded, which brings back what it lost.
-	/// Those that another program has open, or that failed, are tried again after a wait.
-	fn repair(
-		&mut self,
-		holding: &Holding<'_>,
-		told: &mut dyn FnMut(Held),
-	) -> Result<(), NodeError> {
+	/// Repairs the spaces found damaged, and the database of small blobs, and tells what each
+	/// repair did. A repair asks for a sync with every replica found, which brings back what it
+	/// lost, as another program's does. What another program has open, or a repair that failed,
+	/// is tried again after a wait.
+	fn repair(&mut self, holding: &Holding<'_>, told: &mut dyn FnMut(Held)) {
+		let blobs = (self.watch.small_blobs_damaged()).then(|| self.watch.repair_small_blobs());
 		let repairs = self.watch.repair_found();
 		self.repair_at = Instant::now() + holding.check.wait;
-		if repairs.iter().any(|(_, repaired)| repaired.is_ok()) {
-			self.records.ask(None, (holding.now)())?;
+		// A repair that waits for another program is told once, not at each try.
+		let mut is_new = |of: Option<SpaceId>, waits: bool| {
+			if waits {
+				self.repair_waits.insert(of)
+			} else {
+				self.repair_waits.remove(&of);
+				true
+			}
+		};
+		if let Some(repaired) = blobs
+			&& is_new(None, repaired.as_ref().is_err_and(NodeError::in_use))
+		{
+			told(Held::RepairedSmallBlobs(repaired));
 		}
 		for (space, repaired) in repairs {
-			// A repair that waits for another program is told once, not at each try.
-			let waits = repaired.as_ref().is_err_and(NodeError::in_use);
-			let new = if waits {
-				self.repair_waits.insert(space)
-			} else {
-				self.repair_waits.remove(&space);
-				true
-			};
-			if new {
+			if is_new(Some(space), repaired.as_ref().is_err_and(NodeError::in_use)) {
 				told(Held::Repaired { space, repaired });
 			}
 		}
-		Ok(())
 	}
 
 	/// Whether a look for the person's backups is due, not while the holder stops: if it
@@ -1653,6 +2081,12 @@ impl State {
 			self.holder.peers = self.watch.peers()?;
 			self.holder
 				.counted(self.watch.changes_kept()?, Instant::now());
+			self.packs.came();
+			self.pictures.came(holding.quiet);
+			self.live.came();
+		}
+		if self.drafts.begins(&self.watch, holding.quiet) {
+			self.holder.tell();
 		}
 		if let Some(network) = &self.network {
 			let now = (holding.now)();
@@ -1687,6 +2121,37 @@ impl State {
 		Some((due, asked))
 	}
 
+	/// Notes a pass of removals that ended, with the syncs that it began with.
+	fn removed(
+		&mut self,
+		pass: Result<RemovalPass, NodeError>,
+		kept: usize,
+		holding: &Holding<'_>,
+		told: &mut dyn FnMut(Held),
+	) -> Result<(), NodeError> {
+		let now = (holding.now)();
+		self.connecting = false;
+		// A pass that had room for no more is followed by another soon.
+		let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies + pass.removed.packed > 0);
+		self.remove_at = Instant::now()
+			+ if soon {
+				REMOVE_SOON
+			} else {
+				holding.check.wait
+			};
+		if let Ok(pass) = &pass {
+			for with in pass.synced.iter().filter(|with| tried(with)) {
+				if let Some(endpoint) = with.replica.endpoint {
+					let counted = counts(&with.synced);
+					self.holder.synced(endpoint, &counted, kept);
+					self.records.record_sync(with.replica.id, now, counted)?;
+				}
+			}
+		}
+		told(Held::Removed(pass));
+		Ok(())
+	}
+
 	/// Notes a sync that ended: records it, tells the program, and answers the asks it
 	/// answers.
 	fn ended(
@@ -1706,6 +2171,23 @@ impl State {
 			}
 			return Ok(());
 		}
+		if let Finished::Packed(tended) = ended {
+			self.packs.ended(&tended, holding.check.wait);
+			told(Held::Packed(tended));
+			return Ok(());
+		}
+		if let Finished::MadeThumbnails(made) = ended {
+			self.pictures.ended(&made, holding.check.wait);
+			told(Held::MadeThumbnails(made));
+			return Ok(());
+		}
+		if let Finished::KeptInStep(live, passes) = ended {
+			if (self.live).ended(live, passes.is_ok(), holding.check.wait) {
+				self.drafts.came();
+			}
+			(passes.into_iter().flatten()).for_each(|pass| told(Held::KeptInStep(pass)));
+			return Ok(());
+		}
 		if let Finished::Checked(checked) = ended {
 			self.checking = false;
 			// After a run that ended at its time, the next waits out the rest it owes.
@@ -1722,28 +2204,12 @@ impl State {
 		self.running -= 1;
 		let now = (holding.now)();
 		if let Finished::Removed(pass, kept) = ended {
-			self.connecting = false;
-			// A pass that had room for no more is followed by another soon.
-			let soon = matches!(&pass, Ok(pass) if pass.removed.more && pass.removed.copies > 0);
-			self.remove_at = Instant::now()
-				+ if soon {
-					REMOVE_SOON
-				} else {
-					holding.check.wait
-				};
-			if let Ok(pass) = &pass {
-				for with in pass.synced.iter().filter(|with| tried(with)) {
-					if let Some(endpoint) = with.replica.endpoint {
-						let counted = counts(&with.synced);
-						self.holder.synced(endpoint, &counted, kept);
-						self.records.record_sync(with.replica.id, now, counted)?;
-					}
-				}
-			}
-			told(Held::Removed(pass));
-			return Ok(());
+			return self.removed(pass, kept, holding, told);
 		}
 		self.last = Instant::now();
+		// Blobs came too, maybe, which tell nothing to the watch.
+		self.packs.came();
+		self.live.synced();
 		// What the sync brought counts as having come before its end.
 		if self.watch.catch_up()? {
 			self.holder.peers = self.watch.peers()?;
@@ -1754,6 +2220,9 @@ impl State {
 			Finished::Answered(None, _)
 			| Finished::Checked(_)
 			| Finished::Removed(..)
+			| Finished::Packed(_)
+			| Finished::MadeThumbnails(_)
+			| Finished::KeptInStep(..)
 			| Finished::BackedUp(_) => {}
 			Finished::Answered(Some(answered), kept) => {
 				self.tried.insert(answered.endpoint);
@@ -1837,6 +2306,8 @@ struct Holder {
 	/// The replicas on the network, by endpoint, and when each appeared, until the holder
 	/// synced with it, or it connected.
 	present: BTreeMap<[u8; 32], Option<Instant>>,
+	/// The user's own replicas, by endpoint, that are to be told of drafts.
+	telling: BTreeSet<[u8; 32]>,
 	/// When the holder took the role, until it synced with all it found then.
 	taken: Option<Instant>,
 	quiet: Duration,
@@ -1853,6 +2324,7 @@ impl Holder {
 			grew: None,
 			synced: BTreeMap::new(),
 			present: BTreeMap::new(),
+			telling: BTreeSet::new(),
 			taken: None,
 			quiet: holding.quiet,
 			appear_wait: holding.appear_wait,
@@ -1864,6 +2336,16 @@ impl Holder {
 	/// in the next while, as discovery finds them, it connects to at once.
 	fn taken(&mut self, now: Instant) {
 		self.taken = Some(now);
+	}
+
+	/// Notes that the user's other replicas on the network are to be told of drafts; the others
+	/// hear of them as they appear.
+	fn tell(&mut self) {
+		self.telling = (self.peers.iter())
+			.filter(|peer| peer.shared.is_none() && !peer.ai_agent)
+			.filter_map(|peer| peer.endpoint)
+			.filter(|endpoint| self.present.contains_key(endpoint))
+			.collect();
 	}
 
 	/// Notes how many changes the replica keeps now. Fewer than before, as when changes
@@ -1934,8 +2416,8 @@ impl Holder {
 
 	/// The endpoints to sync with now, among those on the network: those asked for; one
 	/// that appeared, once its wait is over, which is none in the while after the role is
-	/// taken; and once the changes have been quiet a while, those that have not seen every
-	/// change.
+	/// taken; once the changes have been quiet a while, those that have not seen every
+	/// change; and those that are to be told of drafts.
 	fn due(&mut self, asked: Option<&BTreeSet<EntityId>>, now: Instant) -> Vec<[u8; 32]> {
 		let mut due = BTreeSet::new();
 		let quiet = self.grew.is_some_and(|grew| now >= grew + self.quiet);
@@ -1953,6 +2435,7 @@ impl Holder {
 			if asked.is_some_and(|asked| asked.contains(&peer.id))
 				|| appeared.is_some_and(|at| now >= at)
 				|| (quiet && behind)
+				|| self.telling.contains(&endpoint)
 			{
 				due.insert(endpoint);
 			}
@@ -1960,6 +2443,7 @@ impl Holder {
 		if quiet {
 			self.grew = None;
 		}
+		self.telling.clear();
 		for endpoint in &due {
 			if let Some(appeared) = self.present.get_mut(endpoint) {
 				*appeared = None;

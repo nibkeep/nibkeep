@@ -72,6 +72,23 @@ fn a_tag_is_made_only_with_its_key_and_for_its_message() {
 }
 
 #[test]
+fn a_short_tag_is_the_beginning_of_the_tag() {
+	let key = Key::generate(&mut common::rng("short tag")).derive("nibkeep test tags");
+	let tag = key.short_tag(b"a change");
+	assert_eq!(tag, key.tag(b"a change")[..16]);
+	assert!(key.verify_short_tag(b"a change", &tag));
+	assert!(!key.verify_short_tag(b"a change!", &tag));
+	for wrong in [&tag[..15], &key.tag(b"a change")[..], &[]] {
+		assert!(!key.verify_short_tag(b"a change", wrong));
+	}
+	for at in [0, 15] {
+		let mut changed = tag;
+		changed[at] ^= 1;
+		assert!(!key.verify_short_tag(b"a change", &changed));
+	}
+}
+
+#[test]
 fn the_tag_of_a_stored_change_matches_the_specification() {
 	// docs/spec/crypto.md, section 7: the storage key whose bytes are 0, 1, …, 31, and the
 	// data `nibkeep`.
@@ -80,9 +97,9 @@ fn the_tag_of_a_stored_change_matches_the_specification() {
 	}));
 	let tag = storage
 		.derive("nibkeep 2026-10 stored changes")
-		.tag(b"nibkeep");
+		.short_tag(b"nibkeep");
 	assert_eq!(
 		tag.to_vec(),
-		common::hex("8f044fed0112e471ec8c97afe530b2244760017541aeec81e9976ccc89b2dae0")
+		common::hex("8f044fed0112e471ec8c97afe530b224")
 	);
 }

@@ -14,6 +14,18 @@ use nibkeep_time::Day;
 
 pub mod media;
 
+/// A content of `len` bytes, different for each `seed`, that no compression makes shorter, as
+/// a photo's: for tests that count on how long its sealed blob is, or change bytes in it.
+#[must_use]
+pub fn noise(seed: &str, len: usize) -> Vec<u8> {
+	let mut bytes = vec![0; len];
+	blake3::Hasher::new()
+		.update(seed.as_bytes())
+		.finalize_xof()
+		.fill(&mut bytes);
+	bytes
+}
+
 /// A random number generator with a fixed seed, so that every run of a test sees the same
 /// "random" bytes: BLAKE3's extendable output, which is as good as random for tests.
 ///

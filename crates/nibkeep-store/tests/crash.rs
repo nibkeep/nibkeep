@@ -209,14 +209,46 @@ fn a_crash_while_saving_batches_keeps_whole_batches() {
 	}
 }
 
-/// The content of the blob that the child imports as its `number`th: several chunks, and
-/// different for every number.
+/// The content of the blob that the child imports as its `number`th, different for every
+/// number: several chunks, whose sealed blob is a file, and a small one, kept as a row, in
+/// turn.
 fn blob_content(number: usize) -> Vec<u8> {
-	let mut content = u64::try_from(number).expect("small").to_le_bytes().to_vec();
-	content.extend(
-		(0..150_000).map(|index| u8::try_from((index * 31 + number * 7) % 251).expect("below 251")),
-	);
-	content
+	let len = if number.is_multiple_of(2) {
+		150_000
+	} else {
+		3_000
+	};
+	nibkeep_testkit::noise(&format!("crash {number}"), len)
+}
+
+/// The small sealed blobs of a replica, and those of them whose keys their writers had not
+/// said that they saved.
+fn small_blobs(replica: &Path) -> (Vec<Hash>, Vec<Hash>) {
+	let database =
+		rusqlite::Connection::open(replica.join("blobs.sqlite")).expect("opens the database");
+	let made: bool = database
+		.query_row(
+			"SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'blobs')",
+			[],
+			|row| row.get(0),
+		)
+		.expect("reads");
+	if !made {
+		return (Vec::new(), Vec::new());
+	}
+	let read = |sql: &str| -> Vec<Hash> {
+		let mut query = database.prepare(sql).expect("reads");
+		let sealed = query
+			.query_map([], |row| row.get::<_, Vec<u8>>(0))
+			.expect("reads");
+		sealed
+			.map(|sealed| Hash::from_multihash(&sealed.expect("reads")).expect("a hash"))
+			.collect()
+	};
+	(
+		read("SELECT sealed FROM blobs"),
+		read("SELECT sealed FROM blobs JOIN unnamed USING (n)"),
+	)
 }
 
 /// Imports blobs until the process is killed. Never returns.
@@ -232,12 +264,7 @@ fn import_until_killed(directory: &Path) -> ! {
 	)
 	.expect("opens the space");
 	// Every blob has its own content, so the store's keys count the blobs imported.
-	let mut imported = stored
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, _)| *sealed)
-		.collect::<BTreeSet<_>>()
-		.len();
+	let mut imported = stored.log().keyed_blobs().expect("reads").len();
 	let mut rng = TestRng::new(&format!("crash child importing {imported}"));
 	loop {
 		let wall = millis_at("2026-10-12", 10, 0) + u64::try_from(imported).expect("small");
@@ -322,7 +349,7 @@ fn a_crash_while_importing_leaves_every_blob_whole() {
 		for number in 0..=imported {
 			let content = blob_content(number);
 			let hash = Hash::of(&content);
-			if number == imported && !stored.holds_blob(&hash) {
+			if number == imported && !stored.holds_blob(&hash).expect("reads") {
 				continue;
 			}
 			let mut read = Vec::new();
@@ -335,13 +362,18 @@ fn a_crash_while_importing_leaves_every_blob_whole() {
 		}
 		// Every blob in place has its key, every key its blob, and nothing else is left, of
 		// what was being written either.
-		let (sealed, mut others) = blob_files(&nibkeep_store::blob_directory(&directory));
+		let (mut sealed, mut others) = blob_files(&nibkeep_store::blob_directory(&directory));
 		others.extend(blob_files(&path.with_file_name("tmp")).1);
 		let keyed: BTreeSet<Hash> = stored
 			.log()
-			.wrapped_blob_keys()
-			.map(|(sealed, _)| *sealed)
+			.keyed_blobs()
+			.expect("reads")
+			.into_iter()
 			.collect();
+		let (small, unnamed) = small_blobs(&directory);
+		sealed.extend(small);
+		// A small blob whose key the crash lost is noted as one without a key.
+		sealed.retain(|sealed| keyed.contains(sealed) || !unnamed.contains(sealed));
 		assert_eq!(sealed, keyed, "round {round}");
 		nibkeep_testkit::assert_empty!(others, "round {round}: {others:?}");
 		assert!(
@@ -589,14 +621,16 @@ fn a_crash_while_purging_leaves_nothing_purged_in_either_file() {
 		let connection = rusqlite::Connection::open(&path).expect("opens the log file");
 		for change in &purged {
 			let id = change.to_multihash();
-			let payload: Option<Vec<u8>> = connection
-				.query_row("SELECT payload FROM changes WHERE id = ?1", [&id], |row| {
-					row.get(0)
-				})
+			let (payload, key): (Option<Vec<u8>>, Option<Vec<u8>>) = connection
+				.query_row(
+					"SELECT payload, key FROM changes WHERE id = ?1",
+					[change.digest()],
+					|row| Ok((row.get(0)?, row.get(1)?)),
+				)
 				.expect("the change's row");
 			assert!(
-				payload.is_none(),
-				"round {round}: a purged payload is stored"
+				payload.is_none() && key.is_none(),
+				"round {round}: a purged payload or its key is stored"
 			);
 			let keys: i64 = connection
 				.query_row(

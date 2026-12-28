@@ -2,7 +2,7 @@
 nothing committed is lost.
 
     python3 scripts/power-cut.py USER@HOST [--rounds N] [--switch auto|URL] [--library PATH]
-        [--fsck COMMAND] [--tree]
+        [--fsck COMMAND] [--place]
 
 The device is a 64-bit ARM Linux computer reached over SSH, such as a Raspberry Pi. The
 script builds the power-cut example of nibkeep-node for it, copies it there, and in every
@@ -22,23 +22,23 @@ The library is in ~/nibkeep-power/library on the device, or where `--library` sa
 on a USB stick that the device mounts as it starts, which loses its power with the device;
 it grows from round to round.
 
-With `--tree`, the device writes to a tree with secret files instead: a laptop's library and
-copy of the tree, and a desk's, all in ~/nibkeep-power/tree, or where `--library` says. The
+With `--place`, the device writes to a place with secret files instead: a laptop's library and
+copy of the place's folder, and a desk's, all in ~/nibkeep-power/place, or where `--library` says. The
 desk edits, moves, deletes and adds secret files and commits, the laptop receives the commit,
 updates its copy and commits its own files; the device reports the laptop's commits and the
-number of the key its copy holds. A round passes if both libraries are sound, the tree keeps
+number of the key its copy holds. A round passes if both libraries are sound, the space keeps
 every commit reported, and the copy holds whole versions, a key at least as new as the one
-reported, and nothing that a commit would take for a change (`power-cut check-tree`, the
+reported, and nothing that a commit would take for a change (`power-cut check-place`, the
 checks of the power-cut tests with LazyFS). The first round that fails ends the run, as the
-next would start from a tree already found wrong.
+next would start from a place already found wrong.
 
 On a drive without a journal, as FAT and exFAT, a cut leaves the library not closed, and
 the drive is checked before it opens again (technical design: drives without a journal). There, `--fsck` gives the
 command that checks the drive on the device, as
 `sudo -n umount /mnt/stick && sudo -n fsck.exfat -y /dev/sda1; sudo -n mount /mnt/stick`;
 after each cut, the round expects the library not closed, runs the command, and checks the
-library with `power-cut check --drive-checked`, or with `--tree`, both libraries with
-`power-cut check-tree --drive-checked`. A round where a library was closed fails: the
+library with `power-cut check --drive-checked`, or with `--place`, both libraries with
+`power-cut check-place --drive-checked`. A round where a library was closed fails: the
 guard missed the cut.
 """
 
@@ -167,16 +167,16 @@ class Switch:
 
 
 class Kind:
-	"""What the device writes to, a library or a tree with secret files, and how the example
+	"""What the device writes to, a library or a place with secret files, and how the example
 	writes and checks it."""
 
-	def __init__(self, tree):
-		self.tree = tree
-		self.write = "write-tree" if tree else "write"
+	def __init__(self, place):
+		self.place = place
+		self.write = "write-place" if place else "write"
 
 	def described(self, numbers):
 		"""Two numbers, as reported or kept, said in words."""
-		if self.tree:
+		if self.place:
 			return f"{numbers[0]} commits and key {numbers[1]}"
 		return f"{numbers[0]} changes and {numbers[1]} blobs"
 
@@ -184,8 +184,8 @@ class Kind:
 		"""The example's check after a cut, against the last report; with `drive_checked`,
 		once the drive without a journal was checked."""
 		flag = "--drive-checked " if drive_checked else ""
-		if self.tree:
-			return f"check-tree {flag}{shlex.quote(library)} {round_number} {done[0]} {done[1]}"
+		if self.place:
+			return f"check-place {flag}{shlex.quote(library)} {round_number} {done[0]} {done[1]}"
 		return f"check {flag}{shlex.quote(library)}"
 
 
@@ -283,7 +283,7 @@ def main():
 	parser.add_argument(
 		"--library",
 		help="the library on the device, such as one on a USB stick that it mounts as it starts; "
-		f"by default {REMOTE}/library, or {REMOTE}/tree with --tree",
+		f"by default {REMOTE}/library, or {REMOTE}/place with --place",
 	)
 	parser.add_argument(
 		"--fsck",
@@ -291,10 +291,10 @@ def main():
 		help="on a drive without a journal, the command that checks the drive on the device after a cut",
 	)
 	parser.add_argument(
-		"--tree", action="store_true", help="write to a tree with secret files, not to a library alone"
+		"--place", action="store_true", help="write to a place with secret files, not to a library alone"
 	)
 	options = parser.parse_args()
-	library = options.library or f"{REMOTE}/{'tree' if options.tree else 'library'}"
+	library = options.library or f"{REMOTE}/{'place' if options.place else 'library'}"
 	host = options.host
 	switch = None
 	if options.switch:
@@ -310,7 +310,7 @@ def main():
 	if ssh(host, "sync").returncode != 0:
 		sys.exit(f"cannot reach {host}")
 	try:
-		run, failures = rounds(host, library, Kind(options.tree), options.rounds, switch, options.fsck)
+		run, failures = rounds(host, library, Kind(options.place), options.rounds, switch, options.fsck)
 	finally:
 		# Whatever happens, the device is left powered.
 		if switch is not None:
@@ -321,7 +321,7 @@ def main():
 
 
 def check_drive(host, library, kind, round_number, done, fsck):
-	"""After a cut on a drive without a journal: whether the library, or both of a tree's,
+	"""After a cut on a drive without a journal: whether the library, or both of a place's,
 	was left not closed, as it must be, and after the drive's check with `fsck`, what was
 	kept, and the check's report."""
 	said = check(host, kind.check(library, round_number, done))[1].strip()
@@ -334,7 +334,7 @@ def check_drive(host, library, kind, round_number, done, fsck):
 
 
 def rounds(host, library, kind, count, switch, fsck):
-	"""Runs the rounds, and returns how many ran and how many failed. A tree's first failure
+	"""Runs the rounds, and returns how many ran and how many failed. A place's first failure
 	ends them."""
 	failures = 0
 	for round_number in range(1, count + 1):
@@ -356,7 +356,7 @@ def rounds(host, library, kind, count, switch, fsck):
 		if kept is None:
 			ask(f"round {round_number} FAILED: the check found something wrong, or the library did not open:\n{report}")
 			failures += 1
-			if kind.tree:
+			if kind.place:
 				return round_number, failures
 			continue
 		changes_ok = kept[0] >= done[0]
@@ -369,7 +369,7 @@ def rounds(host, library, kind, count, switch, fsck):
 			f"kept {kind.described(kept)}; {report.strip()}")
 		if verdict == "FAILED":
 			ask(message)
-			if kind.tree:
+			if kind.place:
 				return round_number, failures
 		else:
 			say(message)

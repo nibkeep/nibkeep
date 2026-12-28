@@ -17,6 +17,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{DecryptionKey, Envelope, SigningKey, Zeroizing};
 use nibkeep_governance::{Listing, NewAgentKey, add_agent_key, replica_record};
+use nibkeep_store::LockFile;
 
 use super::Library;
 use crate::NodeError;
@@ -312,14 +313,15 @@ impl Library {
 			.map(|key| replica_record(personal, key.signing.verifying_key())))
 	}
 
-	/// Takes the lock on the file of AI agents, which closing the returned file lets go of.
-	fn lock_agents(&self) -> Result<File, NodeError> {
+	/// Takes the lock on the file of AI agents, which goes with what it returns.
+	fn lock_agents(&self) -> Result<LockFile, NodeError> {
 		let path = self.directory.join(AGENTS_LOCK);
 		let lock = File::options()
 			.create(true)
 			.truncate(false)
 			.write(true)
 			.open(&path)
+			.map(LockFile::new)
 			.map_err(NodeError::file(&path))?;
 		lock.lock().map_err(NodeError::file(&path))?;
 		Ok(lock)

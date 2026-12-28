@@ -21,14 +21,15 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{FieldName, State, Value, fields};
 use nibkeep_std::{
-	CONTENT, FILE, HEIGHT, IN_TREE, MADE_WITH, MEDIA_TYPE, PICTURE_HASH, TAKEN, THUMBNAIL,
-	THUMBNAIL_OF, WIDTH,
+	CONTENT, FILE, HEIGHT, MADE_WITH, MEDIA_TYPE, PICTURE_HASH, TAKEN, THUMBNAIL, THUMBNAIL_OF,
+	WIDTH,
 };
 use nibkeep_time::{Day, Start};
 
 use super::Library;
 use super::checkouts::{put_in_place, remove_leftover, temporary_for};
 use super::entities::NewValue;
+use super::planner::gone;
 use crate::NodeError;
 
 /// The most bytes of a picture read to make its thumbnail: larger pictures get none.
@@ -38,6 +39,9 @@ pub const MOST_PICTURE_BYTES: u64 = 256 * 1024 * 1024;
 /// takes about ten times a picture's bytes, so this keeps large pictures on many cores
 /// within about a gigabyte: a dozen photos of 12 megapixels at once, or three of 50.
 const MOST_BYTES_IN_FLIGHT: u64 = 96 * 1024 * 1024;
+
+/// How many of the pictures that wait are made into thumbnails at a time.
+const WAITING_ROUND: usize = 16;
 
 /// How long the thumbnailer may take over a picture before it is left to finish alone, and
 /// the pictures it has not made count as unreadable: a decoder that a crafted picture sends
@@ -60,6 +64,14 @@ pub trait Thumbnailer: Send + Sync {
 	/// The thumbnail of a picture, from its bytes, or `None` if it cannot read them: a JPEG
 	/// whose longer side is at most 512 pixels, upright, without metadata.
 	fn make(&self, picture: &[u8]) -> Option<Thumbnail>;
+}
+
+impl std::fmt::Debug for dyn Thumbnailer {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		(formatter.debug_tuple("Thumbnailer"))
+			.field(&self.made_with())
+			.finish()
+	}
 }
 
 /// A thumbnail that a [`Thumbnailer`] made: a JPEG, its size in pixels, and the picture
@@ -140,7 +152,7 @@ pub struct ThumbnailOf {
 /// many of those have a thumbnail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThumbnailCounts {
-	/// The files whose current content is an image or a video, but those of trees.
+	/// The files whose current content is an image or a video.
 	pub pictures: usize,
 	/// How many of them have a thumbnail.
 	pub with: usize,
@@ -170,8 +182,8 @@ impl Library {
 	}
 
 	/// Makes the thumbnails of these contents of files of a space, those that lack one, as
-	/// the device that adds a file does: each that is the current content of a file that is
-	/// not a tree's, of a media type that the thumbnailer reads, that this device holds, in
+	/// the device that adds a file does: each that is the current content of a file, of a
+	/// media type that the thumbnailer reads, that this device holds, in
 	/// the store or where it was found, unchanged, and no larger than [`MOST_PICTURE_BYTES`].
 	/// Pictures are read here and made into thumbnails on the computer's other cores, and
 	/// each thumbnail is recorded as it comes: sealed as a blob, in a change of its own. A
@@ -263,8 +275,8 @@ impl Library {
 
 	/// Records thumbnails that the program made itself, each of a content of a space, as a
 	/// phone's app does, which reads the files it adds with the phone's own decoders: each
-	/// of a content that lacks one and is the current content of a picture or a video that
-	/// is not a tree's, recorded as made with `made_with`, such as `android 1`. The others
+	/// of a content that lacks one and is the current content of a picture or a video,
+	/// recorded as made with `made_with`, such as `android 1`. The others
 	/// are left out. Nothing is recorded by an AI agent's replica, or where files' content
 	/// is secret.
 	///
@@ -379,10 +391,12 @@ impl Library {
 				..ThumbnailsMade::default()
 			});
 		}
+		let picture = self.as_stated(space, &of)?;
 		let content = self.import_blob(space, thumbnail.jpeg.as_slice(), wall_millis, rng)?;
+		let length = u64::try_from(thumbnail.jpeg.len()).unwrap_or(u64::MAX);
 		let mut values = vec![
-			NewValue::new(THUMBNAIL_OF, Value::Blob(of)),
-			NewValue::new(CONTENT, Value::Blob(content)),
+			NewValue::new(THUMBNAIL_OF, picture),
+			NewValue::new(CONTENT, Value::content_of(content, length)),
 			NewValue::new(MEDIA_TYPE, Value::Text("image/jpeg".to_owned())),
 			NewValue::new(WIDTH, Value::Integer(i64::from(thumbnail.width))),
 			NewValue::new(HEIGHT, Value::Integer(i64::from(thumbnail.height))),
@@ -400,6 +414,56 @@ impl Library {
 			made: 1,
 			..ThumbnailsMade::default()
 		})
+	}
+
+	/// Whether pictures that commits and live places recorded here wait for their thumbnails.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the index of the places cannot be read.
+	pub fn pictures_wait(&self) -> Result<bool, NodeError> {
+		self.index()?.pictures_wait()
+	}
+
+	/// Makes the thumbnails of the pictures that commits and live places recorded here since
+	/// the last call, as the holder of the sync role does, so that recording waits for none:
+	/// a round of them at a time, until `stop` says to stop. A round is let go of before it is
+	/// read, so that a picture that ends the program is tried once, not each time a program
+	/// starts. Nothing is done without a thumbnailer: they wait for a program that has one.
+	///
+	/// # Errors
+	///
+	/// As [`Library::make_thumbnails`]; the round that failed is tried again with the next
+	/// call.
+	pub fn make_waiting_thumbnails(
+		&mut self,
+		(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
+		rng: &mut impl CryptoRng,
+	) -> Result<ThumbnailsMade, NodeError> {
+		let mut made = ThumbnailsMade::default();
+		if self.thumbnailer.is_none() {
+			return Ok(made);
+		}
+		while !stop() {
+			let index = self.index()?;
+			let round = index.take_pictures(WAITING_ROUND)?;
+			if round.is_empty() {
+				break;
+			}
+			for (space, contents) in round {
+				if !self.spaces.contains_key(&space) {
+					continue;
+				}
+				match self.make_thumbnails(space, &contents, now(), rng) {
+					Ok(one) => made += one,
+					Err(error) => {
+						index.note_pictures(space, &contents)?;
+						return Err(error);
+					}
+				}
+			}
+		}
+		Ok(made)
 	}
 
 	/// Makes the thumbnails that the files of a space lack, whichever device added them, as
@@ -483,16 +547,16 @@ impl Library {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut made = Vec::new();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
-			if gone(state, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
+			if gone(&open.stored, thumbnail)? || !state.types(thumbnail)?.contains(&THUMBNAIL) {
 				continue;
 			}
 			let Some(jpeg) = state
 				.current(thumbnail, &CONTENT)?
 				.into_iter()
 				.find_map(|ours| match ours.value {
-					Value::Blob(jpeg) => Some((jpeg, ours.id)),
+					Value::Blob { hash: jpeg, .. } => Some((jpeg, ours.id)),
 					_ => None,
 				})
 			else {
@@ -524,7 +588,7 @@ impl Library {
 					content: jpeg.0,
 					size,
 					made_with,
-					held: open.stored.holds_ordinary_blob(&jpeg.0),
+					held: open.stored.holds_ordinary_blob(&jpeg.0)?,
 				},
 			));
 		}
@@ -570,7 +634,9 @@ impl Library {
 					.find(&fields::TYPE, &Value::Text(THUMBNAIL.to_string()))?
 				{
 					let thumbnail = state.canonical(thumbnail)?;
-					if gone(state, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
+					if gone(&open.stored, thumbnail)?
+						|| blob_of(state, thumbnail, &CONTENT)?.is_none()
+					{
 						continue;
 					}
 					if let Some(of) = blob_of(state, thumbnail, &THUMBNAIL_OF)? {
@@ -658,32 +724,21 @@ impl Library {
 					statements.push(id);
 					if field == CONTENT
 						&& let Some(recorded) = storage.get(id)?
-						&& let Value::Blob(picture) = recorded.statement.value
+						&& let Value::Blob { hash: picture, .. } = recorded.statement.value
 					{
 						pictures.insert(picture);
 					}
 				}
 			}
 		}
-		if !pictures.is_empty() {
-			let theirs: BTreeSet<StatementId> = statements.iter().copied().collect();
-			for entity in storage.described()? {
-				for (field, ids) in storage.of_entity(entity)? {
-					if secret_fields.contains(&field) {
-						continue;
-					}
-					for id in ids {
-						if !theirs.contains(&id)
-							&& let Some(recorded) = storage.get(id)?
-							&& let Value::Blob(held) = &recorded.statement.value
-						{
-							pictures.remove(held);
-						}
-					}
-				}
+		let theirs: BTreeSet<StatementId> = statements.iter().copied().collect();
+		let mut going = BTreeSet::new();
+		for picture in pictures {
+			if !super::behind::is_held(storage, &picture, secret_fields, &theirs)? {
+				going.insert(picture);
 			}
 		}
-		Ok((statements, pictures))
+		Ok((statements, going))
 	}
 
 	/// The JPEG of a thumbnail, from the copy this replica holds, or `None` if it holds none.
@@ -697,7 +752,7 @@ impl Library {
 		thumbnail: &ThumbnailOf,
 	) -> Result<Option<Vec<u8>>, NodeError> {
 		let open = self.space(space)?;
-		if !open.stored.holds_ordinary_blob(&thumbnail.content) {
+		if !open.stored.holds_ordinary_blob(&thumbnail.content)? {
 			return Ok(None);
 		}
 		self.file_content(space, &thumbnail.content, MOST_PICTURE_BYTES)
@@ -766,10 +821,10 @@ impl Library {
 	fn has_thumbnail(&self, space: SpaceId, content: &Hash) -> Result<bool, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::Blob(*content))? {
+		for thumbnail in open.stored.find(&THUMBNAIL_OF, &Value::content(*content))? {
 			let thumbnail = state.canonical(thumbnail)?;
 			if state.types(thumbnail)?.contains(&THUMBNAIL)
-				&& !gone(state, thumbnail)?
+				&& !gone(&open.stored, thumbnail)?
 				&& blob_of(state, thumbnail, &CONTENT)?.is_some()
 			{
 				return Ok(true);
@@ -778,17 +833,34 @@ impl Library {
 		Ok(false)
 	}
 
+	/// A content of a space as a file states it now, so with its length, if the file does.
+	fn as_stated(&self, space: SpaceId, content: &Hash) -> Result<Value, NodeError> {
+		let open = self.space(space)?;
+		let hash_alone = Value::content(*content);
+		for file in open.stored.find(&CONTENT, &hash_alone)? {
+			let mut current = open
+				.stored
+				.log()
+				.state()
+				.current(file, &CONTENT)?
+				.into_iter();
+			if let Some(stated) = current.find(|stated| stated.value.is_same(&hash_alone))
+				&& stated.value != hash_alone
+			{
+				return Ok(stated.value.clone());
+			}
+		}
+		Ok(hash_alone)
+	}
+
 	/// The media type of a content of a space, if it is the current content of a file that is
-	/// neither gone nor a tree's, and an image or a video, as the file's media type says.
+	/// not gone, and an image or a video, as the file's media type says.
 	fn picture_type(&self, space: SpaceId, content: &Hash) -> Result<Option<String>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		for file in open.stored.find(&CONTENT, &Value::Blob(*content))? {
+		for file in open.stored.find(&CONTENT, &Value::content(*content))? {
 			let file = state.canonical(file)?;
-			if !state.types(file)?.contains(&FILE)
-				|| gone(state, file)?
-				|| !state.current(file, &IN_TREE)?.is_empty()
-			{
+			if !state.types(file)?.contains(&FILE) || gone(&open.stored, file)? {
 				continue;
 			}
 			if let Some(media_type) = media_type_of(state, file)? {
@@ -809,7 +881,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(THUMBNAIL.to_string()))?
 		{
 			let thumbnail = state.canonical(thumbnail)?;
-			if gone(state, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
+			if gone(&open.stored, thumbnail)? || blob_of(state, thumbnail, &CONTENT)?.is_none() {
 				continue;
 			}
 			with.extend(blob_of(state, thumbnail, &THUMBNAIL_OF)?);
@@ -818,7 +890,7 @@ impl Library {
 	}
 
 	/// The files of a space whose current content is an image or a video, as its media type
-	/// says, but those of trees and those deleted or moved away: each content once.
+	/// says, but those deleted or moved away: each content once.
 	fn pictures(&self, space: SpaceId) -> Result<BTreeMap<Hash, Picture>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
@@ -828,7 +900,7 @@ impl Library {
 			.find(&fields::TYPE, &Value::Text(FILE.to_string()))?
 		{
 			let file = state.canonical(file)?;
-			if gone(state, file)? || !state.current(file, &IN_TREE)?.is_empty() {
+			if gone(&open.stored, file)? {
 				continue;
 			}
 			let Some((content, statement)) =
@@ -836,7 +908,7 @@ impl Library {
 					.current(file, &CONTENT)?
 					.into_iter()
 					.find_map(|statement| match statement.value {
-						Value::Blob(content) => Some((content, statement.id)),
+						Value::Blob { hash: content, .. } => Some((content, statement.id)),
 						_ => None,
 					})
 			else {
@@ -882,14 +954,6 @@ fn way_of(made_with: &str) -> u64 {
 		.unwrap_or(0)
 }
 
-/// Whether an entity is gone from its space: deleted, or moved to another.
-pub(super) fn gone<S: Statements>(state: &State<S>, entity: EntityId) -> Result<bool, NodeError>
-where
-	NodeError: From<S::Error>,
-{
-	Ok(state.is_deleted(entity)? || !state.current(entity, &fields::MOVED_INTO)?.is_empty())
-}
-
 /// A file's media type, if it is an image's or a video's.
 fn media_type_of<S: Statements>(
 	state: &State<S>,
@@ -902,7 +966,12 @@ where
 		.current(file, &MEDIA_TYPE)?
 		.first()
 		.and_then(|statement| statement.value.as_text().map(str::to_owned))
-		.filter(|media_type| media_type.starts_with("image/") || media_type.starts_with("video/")))
+		.filter(|media_type| is_picture(media_type)))
+}
+
+/// Whether a media type is that of an image or a video.
+pub(super) fn is_picture(media_type: &str) -> bool {
+	media_type.starts_with("image/") || media_type.starts_with("video/")
 }
 
 /// The first blob that an entity's field holds now.
@@ -918,7 +987,7 @@ where
 		.current(entity, field)?
 		.into_iter()
 		.find_map(|statement| match statement.value {
-			Value::Blob(content) => Some(content),
+			Value::Blob { hash: content, .. } => Some(content),
 			_ => None,
 		}))
 }

@@ -188,10 +188,10 @@ impl Statements for Failing {
 		&mut self,
 		scope: nibkeep_model::storage::Scope,
 		ids: impl IntoIterator<Item = StatementId>,
-		at: Timestamp,
+		by: Origin,
 	) -> Result<(), Self::Error> {
 		self.write()?;
-		let Ok(()) = self.memory.supersede(scope, ids, at);
+		let Ok(()) = self.memory.supersede(scope, ids, by);
 		Ok(())
 	}
 
@@ -199,6 +199,13 @@ impl Statements for Failing {
 		Ok(self
 			.memory
 			.replaced(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
+	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		Ok(self
+			.memory
+			.replaced_by(id)
 			.unwrap_or_else(|never| match never {}))
 	}
 

@@ -2,8 +2,9 @@
 //! place it was found, and what a photo or a video says of itself (`docs/Design.md`,
 //! section 6.4).
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,14 +12,14 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_model::{FieldName, Name, Operation, TypeName, Value, fields};
 use nibkeep_std::{
-	CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE, IN_FOLDER,
-	IN_TREE, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PATH, PHOTO, SIZE, SOURCE_NAME, SOURCE_PATH,
-	TAKEN, VIDEO,
+	ALSO_IN, CHECKOUT, CHECKOUT_OF, CONTENT, CREATED, FILE, FOLDER, FOUND_ON, FROM_SOURCE,
+	IN_FOLDER, MEDIA_TYPE, MODIFIED, ORIGIN, ORIGIN_OF, PARENT_FOLDER, PATH, PHOTO, SOURCE_NAME,
+	SOURCE_PATH, TAKEN, VIDEO,
 };
 use nibkeep_time::{Day, Edtf};
 
 use super::entities::NewValue;
-use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place};
+use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place, size_of};
 use super::sources::{FileFrom, FoundElsewhere};
 use super::{Library, media};
 use crate::NodeError;
@@ -433,7 +434,7 @@ impl Library {
 		types.extend(recorded.kind.clone());
 		let mut facts = Facts {
 			types: types.iter().cloned().collect(),
-			fields: [CONTENT, SIZE].into_iter().collect(),
+			fields: [CONTENT].into_iter().collect(),
 			media_type: media_type.clone(),
 			size: Some(metadata.len()),
 			places: vec![(self.info.device, found.path.clone())],
@@ -478,15 +479,13 @@ impl Library {
 				.first()
 				.map(|statement| statement.value.clone()))
 		};
-		let (Some(Value::Blob(content)), Some(Value::Integer(known_size))) =
-			(first(&CONTENT)?, first(&SIZE)?)
-		else {
+		let Some(Value::Blob { hash: content, .. }) = first(&CONTENT)? else {
 			return Ok(None);
 		};
-		if u64::try_from(known_size).ok() != Some(size) {
+		if size_of(state, origin)? != Some(size) {
 			return Ok(None);
 		}
-		let stored = self.space(space)?.stored.holds_ordinary_blob(&content);
+		let stored = self.space(space)?.holds_ordinary(&content)?;
 		Ok(Some(AddedFile {
 			file,
 			known: true,
@@ -504,13 +503,19 @@ impl Library {
 	fn file_with(&self, space: SpaceId, content: &Hash) -> Result<Option<EntityId>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
-		let holders = open.stored.find(&CONTENT, &Value::Blob(*content))?;
-		// A file of a tree is the file at its path, whatever its content (technical design:
-		// trees), never the file of content found elsewhere.
-		let is_file = |entity: EntityId| -> Result<bool, NodeError> {
-			Ok(!state.is_deleted(entity)?
-				&& state.types(entity)?.contains(&FILE)
-				&& state.current(entity, &IN_TREE)?.is_empty())
+		let holders = open.stored.find(&CONTENT, &Value::content(*content))?;
+		// A file of a folder kept by commits is the file at its path, whatever its content
+		// (technical design: files and folders), never the file of content found elsewhere.
+		let mut kept = None;
+		let mut is_file = |entity: EntityId| -> Result<bool, NodeError> {
+			if open.stored.is_gone(entity)? || !state.types(entity)?.contains(&FILE) {
+				return Ok(false);
+			}
+			let kept = match &mut kept {
+				Some(kept) => kept,
+				None => kept.insert(self.kept_by_commits(space)?),
+			};
+			Ok(!kept.holds(entity)?)
 		};
 		for &entity in &holders {
 			let entity = state.canonical(entity)?;
@@ -587,7 +592,7 @@ impl Library {
 				continue;
 			};
 			let file = state.canonical(file)?;
-			if !state.is_deleted(file)? && state.types(file)?.contains(&FILE) {
+			if !open.stored.is_gone(file)? && state.types(file)?.contains(&FILE) {
 				return Ok(Some((origin, file)));
 			}
 		}
@@ -595,7 +600,7 @@ impl Library {
 	}
 
 	/// Where the file at `path` is, as the file system resolves it, and where it was found,
-	/// as `from` says, or where it is, if it is no other's file, as a checkout or a tree's.
+	/// as `from` says, or where it is, if it is no other's file, as a checkout or a folder's.
 	fn found_where(
 		&self,
 		space: SpaceId,
@@ -633,7 +638,7 @@ impl Library {
 	}
 
 	/// What an origin records of where a file was found: the file, this device, the path,
-	/// the content and size found there, when it was changed and made there, and the source
+	/// the content found there with its size, when it was changed and made there, and the source
 	/// it came from, with its path and name there.
 	fn origin_values(
 		&self,
@@ -645,11 +650,7 @@ impl Library {
 			(ORIGIN_OF, Value::Reference(file)),
 			(FOUND_ON, Value::Reference(self.info.device)),
 			(PATH, Value::Text(found.path.clone())),
-			(CONTENT, Value::Blob(content)),
-			(
-				SIZE,
-				Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
-			),
+			(CONTENT, Value::content_of(content, size)),
 		];
 		values.extend(found.modified.clone().map(|at| (MODIFIED, Value::Date(at))));
 		values.extend(found.created.clone().map(|at| (CREATED, Value::Date(at))));
@@ -776,8 +777,12 @@ impl Library {
 			let replaceable = current.is_empty()
 				|| current
 					.iter()
-					.all(|statement| Some(&statement.value) == as_said);
-			if !replaceable || current.iter().any(|statement| statement.value == *value) {
+					.all(|statement| as_said.is_some_and(|said| statement.value.is_same(said)));
+			if !replaceable
+				|| current
+					.iter()
+					.any(|statement| statement.value.is_same(value))
+			{
 				continue;
 			}
 			operations.push(Operation::replace(
@@ -802,23 +807,28 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<Vec<Operation>, NodeError> {
 		let state = self.space(space)?.stored.log().state();
-		let current = state.current(file, &IN_FOLDER)?;
-		let mut operations = Vec::new();
-		for folder in folders {
-			if current
-				.iter()
-				.any(|statement| statement.value == Value::Reference(*folder))
-			{
-				continue;
-			}
-			operations.push(Operation::assert(nibkeep_model::Statement::new(
-				nibkeep_base::StatementId::random(rng),
-				file,
-				IN_FOLDER,
-				Value::Reference(*folder),
-			)));
-		}
-		Ok(operations)
+		let mut homes = state.current(file, &PARENT_FOLDER)?;
+		homes.extend(state.current(file, &IN_FOLDER)?);
+		let mut in_them: BTreeSet<EntityId> = homes
+			.iter()
+			.chain(&state.current(file, &ALSO_IN)?)
+			.filter_map(|statement| statement.value.as_reference())
+			.collect();
+		let lacking: Vec<EntityId> = folders
+			.iter()
+			.copied()
+			.filter(|folder| in_them.insert(*folder))
+			.collect();
+		Ok(in_folders(!homes.is_empty(), &lacking)
+			.map(|(field, value)| {
+				Operation::assert(nibkeep_model::Statement::new(
+					nibkeep_base::StatementId::random(rng),
+					file,
+					field,
+					value,
+				))
+			})
+			.collect())
 	}
 
 	/// The types of an entity of a space, ordered by name.
@@ -828,8 +838,8 @@ impl Library {
 	}
 
 	/// Refuses a file to add that is another's: a checkout's copy, which is the file it is a
-	/// copy of, whose edits checking in records; or a file in a tree's folder, whose commits
-	/// record it (technical design: trees). `resolved` is its path as the file system resolves it,
+	/// copy of, whose edits checking in records; or a file in a place, whose commits
+	/// record it (technical design: places by commits). `resolved` is its path as the file system resolves it,
 	/// and `text` that path as text.
 	fn check_not_others(
 		&self,
@@ -840,8 +850,8 @@ impl Library {
 		if self.is_checkout(space, text)? {
 			return Err(NodeError::CheckedOut(path.to_owned()));
 		}
-		if self.in_any_tree(resolved)? {
-			return Err(NodeError::InTree(path.to_owned()));
+		if self.in_any_place(resolved)? {
+			return Err(NodeError::InFolder(path.to_owned()));
 		}
 		Ok(())
 	}
@@ -905,21 +915,29 @@ fn file_values(
 	if let Some(name) = &found.name {
 		values.push((fields::NAME, Value::Name(Name::new(name))));
 	}
-	values.push((CONTENT, Value::Blob(content)));
+	values.push((CONTENT, Value::content_of(content, size)));
 	if let Some(media_type) = media_type {
 		values.push((MEDIA_TYPE, Value::Text(media_type.to_owned())));
 	}
-	values.push((
-		SIZE,
-		Value::Integer(i64::try_from(size).unwrap_or(i64::MAX)),
-	));
 	values.extend(said.iter().cloned());
-	values.extend(
-		folders
-			.iter()
-			.map(|folder| (IN_FOLDER, Value::Reference(*folder))),
-	);
+	values.extend(in_folders(false, folders));
 	values
+}
+
+/// What puts a file into folders: the first is its home, unless it has one, and the others
+/// show it too.
+fn in_folders(
+	has_home: bool,
+	folders: &[EntityId],
+) -> impl Iterator<Item = (FieldName, Value)> + '_ {
+	folders.iter().enumerate().map(move |(number, folder)| {
+		let field = if number == 0 && !has_home {
+			PARENT_FOLDER
+		} else {
+			ALSO_IN
+		};
+		(field, Value::Reference(*folder))
+	})
 }
 
 /// What `from` gives of a file in place of what it says of itself, `recorded`, the time it
@@ -1091,7 +1109,7 @@ pub(crate) fn plain(path: PathBuf) -> PathBuf {
 	path
 }
 
-/// A reader that counts the bytes it reads, and remembers why reading failed, so that an
+/// A reader that counts the bytes it reads, again those it reads again, and remembers why reading failed, so that an
 /// error of the file is told from one of the library.
 pub(crate) struct Sniffing<R> {
 	pub(crate) inner: R,
@@ -1106,6 +1124,12 @@ impl<R: Read> Read for Sniffing<R> {
 		})?;
 		self.size += read as u64;
 		Ok(read)
+	}
+}
+
+impl<R: Seek> Seek for Sniffing<R> {
+	fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+		self.inner.seek(position)
 	}
 }
 

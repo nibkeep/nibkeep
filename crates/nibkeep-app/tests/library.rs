@@ -188,7 +188,9 @@ fn library_spaces_made_show_among_the_spaces_here() {
 		.expect("listed");
 	assert_eq!(family["name"], "Family");
 	assert_eq!(family["here"], "held");
-	assert_eq!(here["takes_new_spaces"], true);
+	// A phone asks first.
+	let takes = !cfg!(any(target_os = "android", target_os = "ios"));
+	assert_eq!(here["takes_new_spaces"], takes);
 	assert_eq!(
 		ask(&json!({"op": "take_new_spaces", "takes": false})),
 		json!({})

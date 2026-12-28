@@ -5,6 +5,7 @@
 use crate::common::{Replica, sync};
 use nibkeep_base::Hash;
 use nibkeep_log::SpaceKeys;
+use nibkeep_model::storage::Infallibly;
 use nibkeep_sync::Synced;
 use nibkeep_testkit::TestRng;
 
@@ -33,11 +34,7 @@ fn blobs_received(synced: &Synced) -> usize {
 }
 
 fn keys_of(replica: &Replica) -> Vec<Hash> {
-	replica
-		.log
-		.wrapped_blob_keys()
-		.map(|(sealed, _)| *sealed)
-		.collect()
+	replica.log.keyed_blobs().infallible()
 }
 
 #[test]

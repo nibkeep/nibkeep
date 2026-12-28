@@ -11,8 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use getrandom::SysRng;
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_crypto::rand_core::CryptoRng;
+use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
 use nibkeep_crypto::{EncryptionKey, key_hash};
 use nibkeep_governance::{
 	Anchor, GroupKey, GroupRef, GroupRequest, Joining, SpaceEntry, give_space_entry, replica_record,
@@ -477,6 +478,10 @@ impl Library {
 			if let Some(open) = self.spaces.get(&group) {
 				followed.push(open.stored.log().followed(&open.keys)?);
 			}
+		}
+		if (self.space(space)?.stored.log()).would_decide_again(&followed) {
+			let now = self.wall.get();
+			self.ready_for_set_aside_purges(space, now, &mut UnwrapErr(SysRng));
 		}
 		let open = self
 			.spaces

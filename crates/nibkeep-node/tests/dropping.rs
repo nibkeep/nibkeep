@@ -3,7 +3,7 @@
 //! Critical policy asks for hold all of the space's changes, the copies elsewhere of the
 //! blobs it holds are proven, and another device that remains holds the space's secrets,
 //! where it holds them. A drop that would leave the space below its policies, or on no other
-//! device of the person's, is refused, and says what is missing; so is one while a tree's
+//! device of the person's, is refused, and says what is missing; so is one while a folder's
 //! copy, or an edited checkout, of the space is on the device. The device then states its
 //! choice, and once a device of the person's that holds the space holds it, deletes the
 //! space's files, its keys, and the blobs that no other space of the replica keeps. A space
@@ -56,7 +56,7 @@ impl Ada {
 		let project = devices.libraries[LAPTOP]
 			.create_space("Project", at, &mut devices.rng)
 			.expect("makes it");
-		let plan = add_file(&mut devices, LAPTOP, project, "plan.bin", &bytes(3, 30_000));
+		let plan = add_file(&mut devices, LAPTOP, project, "plan.bin", &bytes(3, 90_000));
 		let mut ada = Self {
 			devices,
 			project,
@@ -230,7 +230,7 @@ fn a_drop_waits_for_the_changes_and_the_proven_copies_then_deletes_once_another_
 	// A file that the personal space holds too, whose blob stays; and a checkout of the plan,
 	// unedited, which goes with the space.
 	let personal = ada.devices.personal();
-	let shared = bytes(5, 20_000);
+	let shared = bytes(5, 80_000);
 	let (_, shared_content) = add_file(&mut ada.devices, LAPTOP, personal, "copy.bin", &shared);
 	add_file(&mut ada.devices, LAPTOP, project, "shared.bin", &shared);
 	ada.sync_all();
@@ -387,7 +387,7 @@ fn a_drop_is_refused_below_the_policies_and_says_what_is_missing() {
 		LAPTOP,
 		project,
 		"late.bin",
-		&bytes(9, 10_000),
+		&bytes(9, 70_000),
 	);
 	let refused = refusals(ada.drop_on(LAPTOP));
 	assert!(
@@ -486,8 +486,8 @@ fn a_drop_waits_while_this_device_alone_holds_the_spaces_secrets() {
 }
 
 #[test]
-fn a_drop_is_refused_while_a_tree_or_an_edited_checkout_of_the_space_is_here() {
-	let mut ada = Ada::new("dropping, trees and checkouts");
+fn a_drop_is_refused_while_a_place_or_an_edited_checkout_of_the_space_is_here() {
+	let mut ada = Ada::new("dropping, places and checkouts");
 	ada.lower_critical();
 	let project = ada.project;
 	let place = nibkeep_testkit::empty_directory(
@@ -507,16 +507,16 @@ fn a_drop_is_refused_while_a_tree_or_an_edited_checkout_of_the_space_is_here() {
 	);
 	fs::remove_file(&checkout).expect("deletes");
 
-	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "dropping, a tree");
-	fs::write(folder.join("notes.txt"), b"a tree's file").expect("writes");
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "dropping, a place");
+	fs::write(folder.join("notes.txt"), b"a place's file").expect("writes");
 	let at = ada.devices.tick();
 	ada.devices.libraries[LAPTOP]
-		.start_tree(project, &folder, None, at, &mut ada.devices.rng)
+		.start_place(project, &folder, None, at, &mut ada.devices.rng)
 		.expect("starts it");
 	let refused = refusals(ada.drop_on(LAPTOP));
 	assert!(
 		refused.iter().any(
-			|refusal| matches!(refusal, DropRefusal::Tree(path) if path.ends_with("dropping, a tree"))
+			|refusal| matches!(refusal, DropRefusal::Place(path) if path.ends_with("dropping, a place"))
 		),
 		"{refused:?}"
 	);

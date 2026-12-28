@@ -9,7 +9,7 @@ type Target = (&'static str, fn(&[u8]));
 
 #[test]
 fn every_seed_passes() {
-	let targets: [Target; 9] = [
+	let targets: [Target; 10] = [
 		("cbor", nibkeep_fuzz::cbor),
 		("log", nibkeep_fuzz::log),
 		("model", nibkeep_fuzz::model),
@@ -19,6 +19,7 @@ fn every_seed_passes() {
 		("merge", nibkeep_fuzz::merge),
 		("encrypted", nibkeep_fuzz::encrypted),
 		("sync", nibkeep_fuzz::sync),
+		("pack", nibkeep_fuzz::pack),
 	];
 	let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
 	for (name, target) in targets {
@@ -65,7 +66,11 @@ fn write_seeds() {
 			cbor::to_vec(&Value::Date("2011-06~".parse().expect("a date"))),
 		),
 		(0, "reference", cbor::to_vec(&Value::Reference(entity))),
-		(0, "blob", cbor::to_vec(&Value::Blob(Hash::of(b"a scan")))),
+		(
+			0,
+			"blob",
+			cbor::to_vec(&Value::content(Hash::of(b"a scan"))),
+		),
 		(1, "statement", cbor::to_vec(&statement)),
 		(
 			2,
@@ -128,6 +133,62 @@ fn write_seeds() {
 	}
 	write_crypto_seeds();
 	write_account_seeds();
+	write_drafts_seeds();
+}
+
+/// Records of drafts, one of a file and a link, and an empty one, sealed with the space key that
+/// the log target opens them with.
+fn write_drafts_seeds() {
+	use nibkeep_base::{EntityId, Hash, SpaceId};
+	use nibkeep_crypto::{Key, SigningKey};
+	use nibkeep_log::drafts::{Draft, DraftContent, DraftPart, DraftsOf, DraftsRecord};
+	use nibkeep_testkit::TestRng;
+
+	let mut rng = TestRng::new("fuzz seeds, drafts");
+	let signing = SigningKey::from_bytes(&[8; 32]);
+	let edited = Draft {
+		number: 12,
+		at: 1_762_000_000_000,
+		folder: EntityId::from_bytes([4; 16]),
+		path: "docs/plan.md".to_owned(),
+		entity: Some(EntityId::from_bytes([3; 16])),
+		executable: false,
+		content: DraftContent::File {
+			content: Hash::of(b"a plan"),
+			length: 6,
+			part: DraftPart {
+				sealed: Hash::of(b"a sealed plan"),
+				size: 120,
+				key: Key::from_slice(&[9; 32]).expect("32 bytes"),
+			},
+		},
+		from: vec![Hash::of(b"an older plan")],
+	};
+	let link = Draft {
+		number: 13,
+		path: "current".to_owned(),
+		entity: None,
+		content: DraftContent::Link("docs/plan.md".to_owned()),
+		from: Vec::new(),
+		..edited.clone()
+	};
+	let of = DraftsOf {
+		space: SpaceId::from_bytes([5; 16]),
+		replica: signing.id(),
+	};
+	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/log");
+	for (name, drafts) in [("drafts", &[edited, link][..]), ("drafts-none", &[])] {
+		let record = DraftsRecord::issue(
+			(SpaceId::from_bytes([2; 16]), &nibkeep_fuzz::space_keys()),
+			&signing,
+			of,
+			(1_762_000_000_000, drafts),
+			&mut rng,
+		);
+		let mut seed = vec![7];
+		seed.extend(record.to_bytes());
+		fs::write(directory.join(name), seed).expect("writes the seed");
+	}
 }
 
 /// Pages of accounts of copies, of each kind, sealed with the space key that the log target
@@ -349,10 +410,9 @@ fn log_seed_parcels() -> (
 	let sealed = secrets
 		.commit(&author, &keys, vec![password], wall, &mut rng)
 		.expect("commits");
-	let record_key = secrets
-		.wrapped_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, record_key) = (secrets.wrapped_keys())
+		.expect("reads")
+		.pop()
 		.expect("a record key");
 	parcels.push(Ok(sealed.clone()));
 	let purged = *sealed
@@ -373,10 +433,9 @@ fn log_seed_parcels() -> (
 			&mut rng,
 		)
 		.expect("adds the key");
-	let blob_key = blobs
-		.wrapped_blob_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, blob_key) = (blobs.wrapped_blob_keys())
+		.expect("reads")
+		.pop()
 		.expect("a blob key");
 	parcels.push(blobs.purge_blob(&author, &keys, &content, wall, &mut rng));
 	// A change that purges another, and one that governs and purges, which is refused.
@@ -631,4 +690,39 @@ fn write_restore_seeds() {
 	let mut parcel = vec![4];
 	parcel.extend(nibkeep_fuzz::write_parcel(&restore));
 	fs::write(directory.join("restore-parcel"), parcel).expect("writes the seed");
+}
+
+/// Writes the packs of the seeds: the versions of a text, one added whole and one by its
+/// recipe, and another pack that says it holds what it does not: `cargo test -- --ignored`.
+#[test]
+#[ignore = "writes seeds once"]
+fn write_pack_seeds() {
+	use std::io::{Cursor, Read};
+
+	use nibkeep_base::Hash;
+	use nibkeep_versions::{Added, Packing, Piece, Recipe};
+
+	let first = b"The first line of a file, which stays as it was.\n".repeat(3);
+	let line = b"And one that came with the next version.\n";
+	let second = [&first[..], line].concat();
+	let whole = Piece::Taken {
+		content: 0,
+		start: 0,
+		length: first.len() as u64,
+	};
+	let recipe = Recipe::new(&[Hash::of(&first)], [whole, Piece::New(line.to_vec())]);
+	let mut packing = Packing::default();
+	let reader = Cursor::new(first.clone());
+	let added = packing.add(Hash::of(&first), reader.clone(), None);
+	assert_eq!(added.expect("reads"), Added::Held);
+	let added = packing.add_by_recipe(Hash::of(&second), &recipe.expect("a recipe"));
+	assert_eq!(added, Added::Held);
+	let mut pack = Vec::new();
+	let mut packed = packing.finish().reader(vec![reader]).expect("its source");
+	packed.read_to_end(&mut pack).expect("reads");
+	let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/pack");
+	fs::create_dir_all(&directory).expect("makes the directory");
+	fs::write(directory.join("two-versions"), &pack).expect("writes the seed");
+	*pack.last_mut().expect("a text") ^= 1;
+	fs::write(directory.join("wrong-text"), &pack).expect("writes the seed");
 }

@@ -74,13 +74,13 @@ fn scan_print(family: &mut Family, wall: u64) -> EntityId {
 			rng,
 			photo,
 			"org.nibkeep.front",
-			Value::Blob(Hash::of(b"front")),
+			Value::content(Hash::of(b"front")),
 		),
 		add(
 			rng,
 			photo,
 			"org.nibkeep.back",
-			Value::Blob(Hash::of(b"back")),
+			Value::content(Hash::of(b"back")),
 		),
 		add(rng, photo, "org.nibkeep.date-taken", date),
 	];

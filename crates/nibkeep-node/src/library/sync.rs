@@ -27,12 +27,13 @@ use nibkeep_keys::{
 };
 use nibkeep_log::{ChangeId, LogError, Parcel, Received, WrappedBlobKey, WrappedKey};
 use nibkeep_model::{Operation, Statement, Value, fields};
-use nibkeep_store::{StoreError, log_path};
+use nibkeep_store::{Going, StoreError, log_path};
 use nibkeep_sync::{Challenge, Holder, Holding, Sponsoring};
 
 use super::opening::Holds;
 use super::planner::Keeps;
-use super::removal::{Removals, answer_from_file};
+use super::readable::Unreadable;
+use super::removal::{Removals, answer_from};
 use super::secrets::SecretsState;
 use super::taking::NewDevice;
 use super::{INFO, KEYS, Library, Space, code_types, new_replica_folder};
@@ -489,9 +490,16 @@ pub struct Syncing<'a> {
 	/// The sealed blobs received, each read whole as it came, with when: checks, recorded
 	/// together as the space's sync ends.
 	received_checks: Vec<(SpaceId, Hash, u64)>,
+	/// The spaces that received blobs since the last were saved.
+	gathering: BTreeSet<SpaceId>,
+	/// The spaces that sealed blobs came into, and that were not finished since.
+	blobs_came: BTreeSet<SpaceId>,
 	/// What the replica keeps of each space's blobs, as worked out for this sync: again only
 	/// once changes or keys came since, which may change what its files are.
 	plan: Option<BTreeMap<SpaceId, Keeps>>,
+	/// The sealed blobs, each of a space, that were found to be of contents which the plan does
+	/// not keep, so that none of their keys is opened again until there is another plan.
+	unkept: BTreeSet<(SpaceId, Hash)>,
 	/// The records of the sync role, opened once the other replica asks for proofs, which
 	/// hold what was proved.
 	records: Option<Records>,
@@ -499,6 +507,25 @@ pub struct Syncing<'a> {
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
 	received: BTreeSet<SpaceId>,
+	/// Purges that take what this replica reads versions of files from, which it takes in as the
+	/// space's sync ends: what the versions are read from then comes with the blobs, or else
+	/// this replica makes it first.
+	held_back: BTreeMap<SpaceId, HeldBack>,
+	/// The changes that came into each space, and the contents that sealed copies came to be
+	/// known of, which may leave a recipe that nothing can come of.
+	came: BTreeMap<SpaceId, (BTreeSet<ChangeId>, BTreeSet<Hash>)>,
+	/// The spaces whose records of drafts this replica and the other tell each other: those
+	/// that both sync, if both are the user's own and no AI agent's.
+	tells: BTreeSet<SpaceId>,
+	/// Those of them of which a record came.
+	told: BTreeSet<SpaceId>,
+}
+
+/// The purges of a space that a sync takes in as it ends, and what they take away.
+#[derive(Default)]
+struct HeldBack {
+	purges: Vec<Parcel>,
+	going: Going,
 }
 
 /// A batch of what a sync receives of a space, saved together ([technical design: saving in
@@ -586,10 +613,17 @@ impl<'a> Syncing<'a> {
 			rng: UnwrapErr(SysRng),
 			pages: Vec::new(),
 			received_checks: Vec::new(),
+			gathering: BTreeSet::new(),
+			blobs_came: BTreeSet::new(),
 			plan: None,
+			unkept: BTreeSet::new(),
 			records: None,
 			removals: None,
 			received: BTreeSet::new(),
+			held_back: BTreeMap::new(),
+			came: BTreeMap::new(),
+			tells: BTreeSet::new(),
+			told: BTreeSet::new(),
 		}
 	}
 
@@ -758,6 +792,7 @@ impl<'a> Syncing<'a> {
 	/// Records the checks of the sealed blobs received: a check that cannot be recorded
 	/// waits for the regular check, and the sync goes on.
 	fn save_received_checks(&mut self) {
+		let _ = self.save_blobs();
 		let mut by_space: BTreeMap<SpaceId, Vec<(Hash, u64)>> = BTreeMap::new();
 		for (space, sealed, at) in std::mem::take(&mut self.received_checks) {
 			by_space.entry(space).or_default().push((sealed, at));
@@ -771,6 +806,121 @@ impl<'a> Syncing<'a> {
 }
 
 impl Syncing<'_> {
+	/// Whether the replica holds a sealed blob of a space.
+	pub(crate) fn holds_blob(&self, space: SpaceId, sealed: &Hash) -> bool {
+		(self.library.spaces.get(&space)).is_some_and(|open| open.stored.holds_sealed(sealed))
+	}
+
+	/// Saves the small blobs received since the last were saved, which are saved together
+	/// ([`nibkeep_store::StoredLog::gather_blobs`]).
+	fn save_blobs(&mut self) -> Result<(), NodeError> {
+		for space in std::mem::take(&mut self.gathering) {
+			if let Some(open) = self.library.spaces.get_mut(&space) {
+				open.stored.save_blobs(&open.keys)?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Holds a purge back until the space's sync ends, if it, or one that waits for it, takes
+	/// what this replica reads versions of files from: says so then, and whether the change is
+	/// new here. A change that governs the space waits for nothing, as it says whom to trust:
+	/// this replica gives those versions another source at once.
+	fn hold_back(&mut self, space: SpaceId, parcel: &Parcel) -> Result<Option<bool>, NodeError> {
+		if (self.held_back.get(&space))
+			.is_some_and(|held| held.purges.iter().any(|held| held.id() == parcel.id()))
+		{
+			return Ok(Some(false));
+		}
+		let open = self.library.space(space)?;
+		let Some(going) = open.stored.going_with(parcel, &open.keys)? else {
+			return Ok(None);
+		};
+		// Mostly it takes nothing that a version is read from, and the batch goes on.
+		if open.stored.left_by(&going, &open.keys)?.is_empty() {
+			return Ok(None);
+		}
+		self.end_batch()?;
+		self.save_blobs()?;
+		let now = (self.now)();
+		if !self.library.has_to_give(space, &going, now)? {
+			return Ok(None);
+		}
+		if parcel.change.kind() == nibkeep_log::Kind::Governing {
+			let going = (&going, Unreadable::LeaveOut);
+			let _ = self.library.give_sources(space, going, now, &mut self.rng);
+			return Ok(None);
+		}
+		let held_back = self.held_back.entry(space).or_default();
+		held_back.purges.push(parcel.clone());
+		held_back.going = std::mem::take(&mut held_back.going).and(going);
+		Ok(Some(true))
+	}
+
+	/// Takes in the purges of a space that were held back, once this replica gave the versions
+	/// of files that lose their source by them another one, where none came. One for which it
+	/// cannot, as the disk is full, comes again at the next sync.
+	fn take_in_held_back(&mut self, space: SpaceId) -> Result<(), NodeError> {
+		let Some(held_back) = self.held_back.remove(&space) else {
+			return Ok(());
+		};
+		self.library.take_in_packs(space, (u64::MAX, &|| false))?;
+		for parcel in held_back.purges {
+			let now = (self.now)();
+			let open = self.library.space(space)?;
+			if let Some(going) = open.stored.going_with(&parcel, &open.keys)? {
+				let going = (&going, Unreadable::LeaveOut);
+				if !self.has_room(0)?
+					|| (self.library)
+						.give_sources(space, going, now, &mut self.rng)
+						.is_err()
+				{
+					self.refused += 1;
+					continue;
+				}
+			}
+			self.take_in(space, &parcel)?;
+		}
+		self.end_batch()
+	}
+
+	/// Takes in a change that came, and returns whether it is new here.
+	fn take_in(&mut self, space: SpaceId, parcel: &Parcel) -> Result<bool, NodeError> {
+		let wall_millis = (self.now)();
+		let governs = parcel.change.kind() == nibkeep_log::Kind::Governing;
+		self.batch(space)?;
+		let open = self.space(space)?;
+		let mut alone = false;
+		let mut received = open.stored.receive(parcel, &open.keys, wall_millis);
+		// A change that governs, or that waiting changes wait for, which may govern, is
+		// received alone, as one made here that governs is made outside a batch.
+		if matches!(received, Err(StoreError::InBatch)) {
+			self.end_batch()?;
+			let open = self.space(space)?;
+			received = open.stored.receive(parcel, &open.keys, wall_millis);
+			alone = true;
+		}
+		let received = match received {
+			Ok(Received::Duplicate) => false,
+			Ok(_) => true,
+			Err(error) if refused(&error) => false,
+			Err(error) => return Err(error.into()),
+		};
+		// Who the space ended may differ once a governing change came.
+		if (governs || alone) && received {
+			self.ended.borrow_mut().remove(&space);
+		}
+		if received {
+			self.plan = None;
+			self.received.insert(space);
+			if parcel.change.recipe().is_some() {
+				self.came.entry(space).or_default().0.insert(parcel.id());
+			}
+		}
+		self.received_in_batch()?;
+		Ok(received)
+	}
+
 	/// The sealed blobs of a space that the replica keeps and lacks, of those that `lists`
 	/// says another holds, at most `most` of them, none of `asked`: of two of one content,
 	/// the one with the smallest sealed hash of those, unless one held here is smaller.
@@ -785,8 +935,10 @@ impl Syncing<'_> {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, NodeError> {
+		self.save_blobs()?;
 		if self.plan.is_none() {
 			self.plan = Some(self.library.plan((self.now)())?);
+			self.unkept.clear();
 		}
 		let keeps = self
 			.plan
@@ -797,35 +949,55 @@ impl Syncing<'_> {
 		let open = self.library.space(space)?;
 		let log = open.stored.log();
 		let held: BTreeSet<Hash> = open.stored.sealed_blobs()?.into_iter().collect();
-		let aside: BTreeSet<Hash> = open.stored.aside_blobs().into_iter().collect();
-		let sealed: BTreeSet<Hash> = log.wrapped_blob_keys().map(|(sealed, _)| *sealed).collect();
+		let aside: BTreeSet<Hash> = open.stored.aside_blobs()?.into_iter().collect();
+		// What a purge that is held back takes makes nothing spare.
+		let going = self.held_back.get(&space).map(|held| &held.going);
+		let packs = open.stored.packs(&open.keys).once_purged(going);
 		let mut wanted = Vec::new();
-		for sealed in sealed {
+		for sealed in log.keyed_blobs()? {
 			if held.contains(&sealed) || asked.contains(&sealed) || !lists(&sealed) {
+				continue;
+			}
+			// One whose damaged copy is kept aside comes again all the same, so that the
+			// damaged copy goes, and the copy that came then goes the planner's way.
+			let is_aside = aside.contains(&sealed);
+			if !is_aside && self.unkept.contains(&(space, sealed)) {
 				continue;
 			}
 			// A blob whose content this replica cannot tell, as a secret file's while the
 			// secrets are locked, is kept, as every secret file is.
-			let ordinary = !log.is_secret_blob(&sealed);
-			if let Some(content) = log.content_of_sealed(&sealed).filter(|_| ordinary) {
-				// One whose damaged copy is kept aside comes again all the same, so that the
-				// damaged copy goes, and the copy that came then goes the planner's way.
-				if !keeps.keeps(&content) && !aside.contains(&sealed) {
+			let key = (log.opened_blob_key(&sealed, &open.keys)?).filter(|key| !key.is_secret());
+			if let Some(key) = key {
+				let content = key.content;
+				if !keeps.keeps(&content) && !is_aside {
+					self.unkept.insert((space, sealed));
+					continue;
+				}
+				// Each copy of new text is one version's own.
+				if key.version().is_some() {
+					if is_aside || !packs.is_spare(&content)? {
+						wanted.push(sealed);
+					}
+					if wanted.len() >= most {
+						break;
+					}
 					continue;
 				}
 				// Of sealed copies of one content, the one with the smallest sealed hash of those
 				// that the other replica holds, unless one held here is smaller: a replica
 				// settles on the smallest, and lets a larger one that it holds go once the
 				// smaller has come.
-				let copies: Vec<Hash> = log
-					.blob_keys(&content)
-					.map(|(copy, _)| *copy)
-					.filter(|copy| !log.is_secret_blob(copy))
+				let copies: Vec<Hash> = (log.ordinary_blob_keys(&content, &open.keys)?.into_iter())
+					.map(|(copy, _)| copy)
 					.collect();
 				let first_listed = copies.iter().filter(|copy| lists(copy)).min();
 				let first_held = copies.iter().filter(|copy| held.contains(copy)).min();
 				if first_listed != Some(&sealed) || first_held.is_some_and(|first| *first < sealed)
 				{
+					continue;
+				}
+				// Nor one that only versions need which this replica reads from a pack.
+				if !is_aside && packs.is_spare(&content)? {
 					continue;
 				}
 			}
@@ -854,6 +1026,13 @@ impl Drop for Syncing<'_> {
 		}
 	}
 }
+
+/// The most bytes that a sealed pack takes which a sync reads back as it ends: 4 MiB, more
+/// than the packs that every replica keeps.
+const READ_BACK_AT_ONCE: u64 = 4 << 20;
+
+/// How long a sync reads packs back as it ends with a space: 5 seconds.
+const READ_BACK_FOR: Duration = Duration::from_secs(5);
 
 /// How much of its disk a replica keeps free when it receives blobs: 1 GiB.
 pub(crate) const MIN_FREE_BYTES: u64 = 1 << 30;
@@ -1023,8 +1202,26 @@ impl Holder for Syncing<'_> {
 		Ok(())
 	}
 
+	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), NodeError> {
+		let personal = self.library.info.personal;
+		let tells = spaces.contains(&personal)
+			&& self.library.tells_drafts()?
+			&& self.library.is_told_drafts(peer)?;
+		self.tells = if tells {
+			spaces.clone()
+		} else {
+			BTreeSet::new()
+		};
+		Ok(())
+	}
+
 	fn prepare(&mut self, space: SpaceId) -> Result<(), NodeError> {
 		self.end_batch()?;
+		// Drafts that cannot be told now are told by the next sync, as pages of accounts are.
+		if space == self.library.info.personal && !self.tells.is_empty() {
+			let wall = (self.now)();
+			let _ = self.library.refresh_drafts(wall, &mut self.rng);
+		}
 		// A replica gives an account of a space only once it counts there. Accounts only
 		// count and show copies, so one that cannot be brought up to date now, as while
 		// another program holds the log file, waits for the next sync, and this one goes on.
@@ -1052,18 +1249,12 @@ impl Holder for Syncing<'_> {
 			})
 			.collect();
 		holdings.extend(
-			log.wrapped_keys()
-				.map(|(statement, key)| Holding::RecordKey {
-					statement,
-					key: key.clone(),
-				}),
+			(log.wrapped_keys()?.into_iter())
+				.map(|(statement, key)| Holding::RecordKey { statement, key }),
 		);
 		holdings.extend(
-			log.wrapped_blob_keys()
-				.map(|(sealed, key)| Holding::BlobKey {
-					sealed: *sealed,
-					key: key.clone(),
-				}),
+			(log.wrapped_blob_keys()?.into_iter())
+				.map(|(sealed, key)| Holding::BlobKey { sealed, key }),
 		);
 		holdings.extend(
 			self.library
@@ -1071,6 +1262,11 @@ impl Holder for Syncing<'_> {
 				.into_iter()
 				.map(|(id, issued)| Holding::Account { id, issued }),
 		);
+		if space == self.library.info.personal && !self.tells.is_empty() {
+			let offered = self.library.drafts_to_offer()?;
+			holdings
+				.extend((offered.into_iter()).map(|(id, issued)| Holding::Drafts { id, issued }));
+		}
 		Ok(holdings)
 	}
 
@@ -1091,7 +1287,29 @@ impl Holder for Syncing<'_> {
 		Ok(true)
 	}
 
+	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
+		if space != self.library.info.personal {
+			return Ok(None);
+		}
+		self.library.record_of_drafts(id)
+	}
+
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, NodeError> {
+		let size = u64::try_from(record.len()).unwrap_or(u64::MAX);
+		if space != self.library.info.personal || self.tells.is_empty() || !self.has_room(size)? {
+			return Ok(false);
+		}
+		let of = self.library.take_drafts(&record, (self.now)())?;
+		self.told.extend(of);
+		Ok(of.is_some())
+	}
+
 	fn sends(&self, space: SpaceId, peer: &ShortKey, holding: &Holding) -> Result<bool, NodeError> {
+		// Only to one that has the space that the drafts are of, too.
+		if let Holding::Drafts { id, .. } = holding {
+			let of = self.library.space_of_drafts(id)?;
+			return Ok(of.is_some_and(|of| self.tells.contains(&of)));
+		}
 		// A replica whose member left or was removed, or an AI agent's where the space allows
 		// none, gets the changes that ended it and what they build on, and nothing after: no
 		// keys or files either, which it holds already or does without. A revoked one gets
@@ -1116,7 +1334,13 @@ impl Holder for Syncing<'_> {
 		}
 		let listed = self.library.listed_blobs(space, peer)?;
 		let lists = |sealed: &Hash| listed.as_ref().is_none_or(|listed| listed.contains(sealed));
-		self.wanted_among(space, &lists, asked, most)
+		let mut wanted = self.wanted_among(space, &lists, asked, most)?;
+		if space == self.library.info.personal && !self.tells.is_empty() {
+			let parts = self.library.parts_lacking()?;
+			let parts = (parts.into_iter()).filter(|part| !asked.contains(part));
+			wanted.extend(parts.take(most.saturating_sub(wanted.len())));
+		}
+		Ok(wanted)
 	}
 
 	fn sends_blobs(&self, space: SpaceId, peer: &ShortKey) -> Result<bool, NodeError> {
@@ -1176,21 +1400,20 @@ impl Holder for Syncing<'_> {
 					&& let Some(path) = originals.get(&challenge.sealed)
 					&& let Ok(mut file) = fs::File::open(path)
 				{
-					*answer = answer_from_file(challenge, &mut file).ok();
+					*answer = answer_from(challenge, &mut file).ok();
 				}
 			}
 		}
 		let held: Vec<Hash> = {
 			let stored = &self.library.space(space)?.stored;
-			challenges
-				.iter()
-				.filter(|challenge| !challenge.plain)
-				.map(|challenge| challenge.sealed)
-				.filter(|sealed| {
-					!stored.log().wrapped_blob_keys_of(sealed).is_empty()
-						&& stored.holds_sealed(sealed)
-				})
-				.collect()
+			let mut held = Vec::new();
+			for challenge in challenges.iter().filter(|challenge| !challenge.plain) {
+				let sealed = challenge.sealed;
+				if stored.log().has_blob_key(&sealed)? && stored.holds_sealed(&sealed) {
+					held.push(sealed);
+				}
+			}
+			held
 		};
 		if held.is_empty() {
 			return Ok(answers);
@@ -1211,14 +1434,27 @@ impl Holder for Syncing<'_> {
 				continue;
 			}
 			if let Some((_, mut file)) = stored.open_sealed_blob(&challenge.sealed)? {
-				*answer = answer_from_file(challenge, &mut file).ok();
+				*answer = answer_from(challenge, &mut file).ok();
 			}
 		}
 		Ok(answers)
 	}
 
-	fn parcel(&self, space: SpaceId, id: ChangeId) -> Result<Option<Parcel>, NodeError> {
-		Ok(self.library.space(space)?.stored.log().parcel(id)?)
+	fn parcel(
+		&self,
+		space: SpaceId,
+		peer: &ShortKey,
+		id: ChangeId,
+	) -> Result<Option<Parcel>, NodeError> {
+		let mut parcel = self.library.space(space)?.stored.log().parcel(id)?;
+		// One that the space ended learns of the changes that did, and no content.
+		if let Some(parcel) = &mut parcel
+			&& parcel.recipe.is_some()
+			&& self.ended(space, peer)?.is_some()
+		{
+			parcel.recipe = None;
+		}
+		Ok(parcel)
 	}
 
 	fn blob(
@@ -1226,15 +1462,18 @@ impl Holder for Syncing<'_> {
 		space: SpaceId,
 		sealed: &Hash,
 	) -> Result<Option<(u64, nibkeep_sync::BlobBytes<'_>)>, NodeError> {
-		Ok(self
-			.library
-			.space(space)?
-			.stored
-			.open_sealed_blob(sealed)?
-			.map(|(size, file)| {
-				let file: Box<dyn Read + '_> = Box::new(file);
-				(size, file)
-			}))
+		if let Some((size, file)) = (self.library.space(space)?.stored).open_sealed_blob(sealed)? {
+			return Ok(Some((size, Box::new(file))));
+		}
+		if space != self.library.info.personal || self.tells.is_empty() {
+			return Ok(None);
+		}
+		// One that cannot be read is not there: the other side asks elsewhere.
+		let part = self.library.part_bytes(sealed).ok().flatten();
+		Ok(part.map(|(size, bytes)| {
+			let bytes: Box<dyn Read + '_> = Box::new(bytes);
+			(size, bytes)
+		}))
 	}
 
 	fn receive_change(
@@ -1243,7 +1482,6 @@ impl Holder for Syncing<'_> {
 		peer: &ShortKey,
 		mut parcel: Parcel,
 	) -> Result<bool, NodeError> {
-		let wall_millis = (self.now)();
 		// Of what a replica that the space ended made itself, only what it made without
 		// knowing of that, built on changes held here, which a revocation sets aside unless
 		// one of its own of the replica that revoked it comes; what it passes on of others'
@@ -1264,16 +1502,17 @@ impl Holder for Syncing<'_> {
 				}
 			}
 		}
-		let governs = parcel.change.kind() == nibkeep_log::Kind::Governing;
 		// An ordinary change's payload, too, is refused if the disk would have too little
 		// room left after it. Its header is taken, so that the changes that build on it,
 		// such as a revocation, are not held up; the payload comes at a later sync.
 		if parcel.change.kind() == nibkeep_log::Kind::Ordinary
 			&& let Some(payload) = &parcel.payload
 		{
-			let size = u64::try_from(payload.byte_len()).unwrap_or(u64::MAX);
+			let recipe = (parcel.recipe.as_ref()).map_or(0, nibkeep_log::SealedRecipe::byte_len);
+			let size = u64::try_from(payload.byte_len() + recipe).unwrap_or(u64::MAX);
 			if !self.has_room(size)? {
 				parcel.payload = None;
+				parcel.recipe = None;
 				// A payload held already is no loss, as when a copy offers it again.
 				let log = self.library.space(space)?.stored.log();
 				if log.sealed_payload(parcel.id())?.is_none() {
@@ -1281,34 +1520,10 @@ impl Holder for Syncing<'_> {
 				}
 			}
 		}
-		self.batch(space)?;
-		let open = self.space(space)?;
-		let mut alone = false;
-		let mut received = open.stored.receive(&parcel, &open.keys, wall_millis);
-		// A change that governs, or that waiting changes wait for, which may govern, is
-		// received alone, as one made here that governs is made outside a batch.
-		if matches!(received, Err(StoreError::InBatch)) {
-			self.end_batch()?;
-			let open = self.space(space)?;
-			received = open.stored.receive(&parcel, &open.keys, wall_millis);
-			alone = true;
+		if let Some(held_back) = self.hold_back(space, &parcel)? {
+			return Ok(held_back);
 		}
-		let received = match received {
-			Ok(Received::Duplicate) => false,
-			Ok(_) => true,
-			Err(error) if refused(&error) => false,
-			Err(error) => return Err(error.into()),
-		};
-		// Who the space ended may differ once a governing change came.
-		if (governs || alone) && received {
-			self.ended.borrow_mut().remove(&space);
-		}
-		if received {
-			self.plan = None;
-			self.received.insert(space);
-		}
-		self.received_in_batch()?;
-		Ok(received)
+		self.take_in(space, &parcel)
 	}
 
 	fn receive_record_key(
@@ -1319,10 +1534,10 @@ impl Holder for Syncing<'_> {
 	) -> Result<bool, NodeError> {
 		self.batch(space)?;
 		let open = self.space(space)?;
-		let before = open.stored.log().wrapped_keys_of(statement).len();
+		let before = open.stored.log().wrapped_keys_of(statement)?.len();
 		let kept = match open.stored.receive_wrapped_key(statement, key, &open.keys) {
 			Err(error) if !refused(&error) => return Err(error.into()),
-			_ => open.stored.log().wrapped_keys_of(statement).len() > before,
+			_ => open.stored.log().wrapped_keys_of(statement)?.len() > before,
 		};
 		self.received_in_batch()?;
 		Ok(kept)
@@ -1341,21 +1556,24 @@ impl Holder for Syncing<'_> {
 		// Saved at once, under the replica's blob lock, which a batch would hold too long.
 		self.end_batch()?;
 		let open = self.space(space)?;
-		let before = open.stored.log().wrapped_blob_keys_of(&sealed).to_vec();
+		let before = open.stored.log().wrapped_blob_keys_of(&sealed)?;
 		let mut kept = match open.stored.receive_blob_key(sealed, key, &open.keys) {
 			Err(error) if !refused(&error) => return Err(error.into()),
-			_ => open.stored.log().wrapped_blob_keys_of(&sealed) != before.as_slice(),
+			_ => open.stored.log().wrapped_blob_keys_of(&sealed)? != before,
 		};
 		// A file in place that had no key may have lost it as a wrong one, which this may be
 		// again: another program found it, or this one before it started anew. So the blob is
 		// opened before the key counts, as a copy would else be taken for held, and none asked
 		// for.
-		let unchecked = (kept
+		let unchecked = if kept
 			&& before.is_empty()
 			&& open.stored.holds_sealed(&sealed)
-			&& open.stored.keyed_elsewhere(&[sealed]).is_empty())
-		.then(|| open.stored.log().content_of_sealed(&sealed))
-		.flatten();
+			&& open.stored.keyed_elsewhere(&[sealed]).is_empty()
+		{
+			open.stored.content_of_sealed(&sealed)?
+		} else {
+			None
+		};
 		if let Some(content) = unchecked {
 			let now = (self.now)();
 			let (holds, _) = self
@@ -1366,6 +1584,8 @@ impl Holder for Syncing<'_> {
 		}
 		if kept {
 			self.plan = None;
+			let content = (self.library.space(space)?.stored).content_of_sealed(&sealed)?;
+			self.came.entry(space).or_default().1.extend(content);
 		}
 		Ok(kept)
 	}
@@ -1381,14 +1601,13 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		// Keys come before blobs: a blob without one is no blob of the space, and whatever
 		// its size, none of it is written.
-		if self
-			.space(space)?
-			.stored
-			.log()
-			.wrapped_blob_keys_of(&sealed)
-			.is_empty()
-		{
-			return Ok(false);
+		if !(self.space(space)?.stored.log()).has_blob_key(&sealed)? {
+			// Or it is a part of the drafts that a device told of.
+			return Ok(space == self.library.info.personal
+				&& !self.tells.is_empty()
+				&& self.library.lacks_part(&sealed, size)?
+				&& self.has_room(size)?
+				&& self.library.take_part(&sealed, size, bytes)?);
 		}
 		// Nor is one that would leave the disk too full, so that another replica cannot
 		// fill it; the sync goes on without it.
@@ -1401,30 +1620,64 @@ impl Holder for Syncing<'_> {
 			return Ok(false);
 		}
 		let now = (self.now)();
-		let stored = &mut self.space(space)?.stored;
-		let kept = stored.receive_sealed_blob(sealed, size, bytes)?;
+		let open = self.space(space)?;
+		open.stored.gather_blobs();
+		let kept = (open.stored).receive_sealed_blob(&open.keys, sealed, size, bytes);
+		self.gathering.insert(space);
+		let kept = kept?;
 		if kept {
 			self.received_checks.push((space, sealed, now));
+			self.blobs_came.insert(space);
 		}
 		Ok(kept)
 	}
 
 	fn finish_space(&mut self, space: SpaceId) -> Result<(), NodeError> {
 		self.end_batch()?;
+		self.save_blobs()?;
 		self.save_received_checks();
+		self.take_in_held_back(space)?;
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
+		// Packs that came, or what tells of them, say which recipes this replica needs from
+		// nobody. One that cannot be read back now is by the holder of the sync role.
+		if self.blobs_came.remove(&space) || self.received.contains(&space) {
+			let began = Instant::now();
+			let stop = || began.elapsed() > READ_BACK_FOR;
+			let _ = self
+				.library
+				.take_in_packs(space, (READ_BACK_AT_ONCE, &stop));
+		}
+		if let Some((changes, contents)) = self.came.remove(&space) {
+			let open = self.space(space)?;
+			open.stored
+				.let_go_of_recipes((&changes, &contents), &open.keys)?;
+		}
+		// What came may be a purge that reaches drafts, and a record may tell of one that
+		// this replica knows of already.
+		let personal = space == self.library.info.personal;
+		let told = if personal {
+			std::mem::take(&mut self.told)
+		} else {
+			BTreeSet::new()
+		};
+		let changed = self.received.contains(&space).then_some(space);
+		for of in told.into_iter().chain(changed) {
+			let _ = self.library.settle_drafts(of, true, &mut self.rng);
+		}
 		// What came in a type's old shape, as from a device with an older program, moves to
 		// its newer one.
 		if self.received.remove(&space) {
 			let now = (self.now)();
+			self.library.settle_commits(space);
 			self.library.migrate_quietly(space, now, &mut self.rng);
 		}
 		Ok(())
 	}
 
 	fn pause(&mut self) -> Result<(), NodeError> {
-		self.end_batch()
+		self.end_batch()?;
+		self.save_blobs()
 	}
 }
 
