@@ -65,6 +65,7 @@ fn in_child(kept_away: bool) -> bool {
 }
 
 #[test]
+#[cfg_attr(target_os = "ios", ignore = "an iOS app may not start a process")]
 fn keystore_is_looked_for_until_the_app_gives_one_and_kept_then() {
 	if !in_child(false) {
 		return;
@@ -83,6 +84,7 @@ fn keystore_is_looked_for_until_the_app_gives_one_and_kept_then() {
 }
 
 #[test]
+#[cfg_attr(target_os = "ios", ignore = "an iOS app may not start a process")]
 fn keystore_is_kept_away_where_tests_say_so() {
 	if !in_child(true) {
 		return;
