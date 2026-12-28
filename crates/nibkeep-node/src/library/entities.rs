@@ -2498,7 +2498,7 @@ mod tests {
 	use nibkeep_testkit::{TestRng, millis_at};
 
 	use super::*;
-	use crate::NewLibrary;
+	use crate::{NewLibrary, Ticks};
 
 	/// A library in a directory of its own, which the test removes.
 	fn library(name: &str, now: u64, rng: &mut TestRng) -> (std::path::PathBuf, Library) {
@@ -2528,6 +2528,9 @@ mod tests {
 		let mut rng = TestRng::new("earlier values");
 		let now = millis_at("2026-10-24", 12, 0);
 		let (directory, mut library) = library("earlier-values", now, &mut rng);
+		// The edits are one burst, however slow the computer: one begun anew reads more.
+		let started = std::time::Instant::now();
+		library.set_ticks(&Ticks::from_fn(move || started));
 		let space = library.personal_space();
 		let [note, other, kept] = ["local.note", "local.other", "local.kept"]
 			.map(|field| field.parse::<FieldName>().expect("a field name"));
