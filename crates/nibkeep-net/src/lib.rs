@@ -285,8 +285,24 @@ pub enum RelayState {
 	Connecting,
 	/// It is connected, so its peers reach it there.
 	Connected,
+	/// The relay answers, but does not forward for this endpoint, with the reason that the
+	/// relay gives, as one that forwards only for the devices that its operator lists; the
+	/// endpoint tries again, as the operator may list it meanwhile.
+	Refused(String),
 	/// It is not connected, as the last try failed, with why; it tries again.
 	Failed(String),
+}
+
+/// Why an endpoint is not connected to its home relay.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RelayAway {
+	/// The relay answers, but does not forward for this endpoint, with the reason that the
+	/// relay gives.
+	#[error("it does not forward for this device: {0}")]
+	Refused(String),
+	/// The relay was not reached, with why, as far as the endpoint knows.
+	#[error("{0}")]
+	NotReached(String),
 }
 
 /// What mDNS found: each endpoint seen on the network, with what it announces.
@@ -669,9 +685,11 @@ impl Network {
 		let status = statuses.iter().find(|status| *status.url() == url);
 		let state = match status {
 			Some(status) if status.is_connected() => RelayState::Connected,
-			Some(status) => status.last_error().map_or(RelayState::Connecting, |error| {
-				RelayState::Failed(error.to_string())
-			}),
+			Some(status) => match (status.auth_denied_reason(), status.last_error()) {
+				(Some(reason), _) => RelayState::Refused(relays::reason(reason)),
+				(None, Some(error)) => RelayState::Failed(error.to_string()),
+				(None, None) => RelayState::Connecting,
+			},
 			// iroh takes a relay as its home once it has measured it: one that does not
 			// answer is never taken.
 			None => RelayState::Connecting,
@@ -684,22 +702,53 @@ impl Network {
 	/// # Errors
 	///
 	/// Returns why it is not, as the last try to reach the relay failed, if it is not by
-	/// then, or has no relay.
-	pub fn wait_for_relay(&self, timeout: Duration) -> Result<(), String> {
+	/// then, or has no relay. A relay that refuses it is waited for as long, as it may take
+	/// the endpoint meanwhile.
+	pub fn wait_for_relay(&self, timeout: Duration) -> Result<(), RelayAway> {
 		let started = Instant::now();
+		// Of the last try that ended: another may be under way when the time is up.
+		let mut why = RelayAway::NotReached("the relay did not answer in time".to_owned());
 		loop {
 			match self.relay_state() {
-				None => return Err("it has no relay".to_owned()),
+				None => return Err(RelayAway::NotReached("it has no relay".to_owned())),
 				Some((_, RelayState::Connected)) => return Ok(()),
-				Some((_, state)) if started.elapsed() >= timeout => {
-					return Err(match state {
-						RelayState::Failed(why) => why,
-						_ => "the relay did not answer in time".to_owned(),
-					});
-				}
-				Some(_) => std::thread::sleep(LOOK_EVERY),
+				Some((_, RelayState::Refused(reason))) => why = RelayAway::Refused(reason),
+				Some((_, RelayState::Failed(error))) => why = RelayAway::NotReached(error),
+				Some((_, RelayState::Connecting)) => {}
 			}
+			if started.elapsed() >= timeout {
+				return Err(why);
+			}
+			std::thread::sleep(LOOK_EVERY);
 		}
+	}
+
+	/// Asks `relay`, `https://` and a host, whether it refuses to forward for this endpoint,
+	/// for up to `timeout`: the reason that the relay gives, or `None` if it forwards, was not
+	/// reached, or does not read as a relay. A connection through a relay that refuses only
+	/// ends without an answer, and iroh tells why of the home relay alone, so this asks any
+	/// other by connecting to it once more as this endpoint. Where the relay does forward, the
+	/// endpoint's own connection to it waits aside for that moment: so this is for after a
+	/// connection through the relay failed.
+	#[must_use]
+	pub fn relay_refusal(&self, relay: &str, timeout: Duration) -> Option<String> {
+		let url = relays::parse(relay).ok()?;
+		let home = self
+			.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.as_ref()
+			.is_some_and(|(_, home)| *home == url);
+		if home {
+			return match self.relay_state() {
+				Some((_, RelayState::Refused(reason))) => Some(reason),
+				_ => None,
+			};
+		}
+		let resolver = self.endpoint.dns_resolver().ok()?.clone();
+		let secret = self.endpoint.secret_key().clone();
+		self.runtime
+			.block_on(relays::refusal(url, secret, resolver, timeout))
 	}
 
 	/// Tells the endpoint which others it knows, such as those of the replicas that its

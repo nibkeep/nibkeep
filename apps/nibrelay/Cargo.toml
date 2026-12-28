@@ -39,7 +39,7 @@ nibkeep-log = { workspace = true }
 nibkeep-testkit = { workspace = true }
 # Endpoints that reach each other through the relay.
 iroh = { workspace = true }
-iroh-relay = { workspace = true }
+iroh-relay = { workspace = true, features = ["server"] }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 

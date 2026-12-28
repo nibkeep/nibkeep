@@ -20,7 +20,7 @@ use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::Parcel;
-use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
+use nibkeep_net::{Connection, NetError, Network, Options, Protocol, RelayAway, RelayState};
 use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
@@ -1744,12 +1744,13 @@ pub enum Held {
 	/// It stopped its endpoint, as another program borrows the network.
 	Lent,
 	/// Its endpoint reached the relay that the replica states, through which other replicas
-	/// reach it, or has been away from it for a while: told as that changes.
+	/// reach it, or the relay refuses to forward for it, or it has been away from the relay
+	/// for a while: told as that changes.
 	Relay {
 		/// The relay, as the replica states it.
 		relay: String,
 		/// Whether it reached it; if not, why, as far as it knows.
-		reached: Result<(), String>,
+		reached: Result<(), RelayAway>,
 	},
 	/// It answered a sync that another replica started.
 	Answered(Answered),
@@ -2478,10 +2479,59 @@ struct State {
 struct RelayWatch {
 	/// The relay.
 	relay: Option<String>,
-	/// Since when the endpoint has been away from it.
+	/// Since when the endpoint has been away from it, with no answer.
 	away_since: Option<Instant>,
-	/// What the holder told last: that it reached it, or that it did not.
-	told: Option<bool>,
+	/// What the holder told last of it.
+	told: Option<ToldOfRelay>,
+}
+
+/// What a holder told of its relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToldOfRelay {
+	/// That it reached it.
+	Reached,
+	/// That the relay does not forward for it.
+	Refused,
+	/// That it has been away from it for a while.
+	Away,
+}
+
+impl RelayWatch {
+	/// Takes in how the endpoint stands at `now` with `relay`, which the replica states:
+	/// what to tell of it, if that changed. A relay that refuses is told at once, as it
+	/// answered, and one that does not answer once it has not for [`RELAY_PATIENCE`].
+	fn see(&mut self, relay: String, state: RelayState, now: Instant) -> Option<Held> {
+		if self.relay.as_ref() != Some(&relay) {
+			*self = Self {
+				relay: Some(relay.clone()),
+				away_since: None,
+				told: None,
+			};
+		}
+		let (tells, reached) = match state {
+			RelayState::Connected => (ToldOfRelay::Reached, Ok(())),
+			RelayState::Refused(reason) => (ToldOfRelay::Refused, Err(RelayAway::Refused(reason))),
+			RelayState::Connecting | RelayState::Failed(_) => {
+				let away_since = *self.away_since.get_or_insert(now);
+				if now.duration_since(away_since) < RELAY_PATIENCE {
+					return None;
+				}
+				let why = match state {
+					RelayState::Failed(why) => why,
+					_ => "no answer that this device trusts".to_owned(),
+				};
+				(ToldOfRelay::Away, Err(RelayAway::NotReached(why)))
+			}
+		};
+		if tells != ToldOfRelay::Away {
+			self.away_since = None;
+		}
+		if self.told == Some(tells) {
+			return None;
+		}
+		self.told = Some(tells);
+		Some(Held::Relay { relay, reached })
+	}
 }
 
 /// When the holder makes the thumbnails that wait: once what came is quiet, as the pictures of
@@ -2952,8 +3002,9 @@ impl State {
 		Ok(())
 	}
 
-	/// Tells when the endpoint reaches the relay that the replica states, and when it has
-	/// been away from it for [`RELAY_PATIENCE`], as it took it or lost it.
+	/// Tells when the endpoint reaches the relay that the replica states, when the relay
+	/// refuses it, and when it has been away from it for [`RELAY_PATIENCE`], as it took it or
+	/// lost it.
 	fn watch_relay(&mut self, told: &mut dyn FnMut(Held)) {
 		let Some((relay, state)) = self
 			.network
@@ -2963,37 +3014,8 @@ impl State {
 			self.relay = RelayWatch::default();
 			return;
 		};
-		let now = Instant::now();
-		if self.relay.relay.as_ref() != Some(&relay) {
-			self.relay = RelayWatch {
-				relay: Some(relay.clone()),
-				away_since: Some(now),
-				told: None,
-			};
-		}
-		let watch = &mut self.relay;
-		if state == nibkeep_net::RelayState::Connected {
-			watch.away_since = None;
-			if watch.told != Some(true) {
-				watch.told = Some(true);
-				told(Held::Relay {
-					relay,
-					reached: Ok(()),
-				});
-			}
-			return;
-		}
-		let away_since = *watch.away_since.get_or_insert(now);
-		if watch.told != Some(false) && now.duration_since(away_since) >= RELAY_PATIENCE {
-			watch.told = Some(false);
-			let why = match state {
-				nibkeep_net::RelayState::Failed(why) => why,
-				_ => "no answer that this device trusts".to_owned(),
-			};
-			told(Held::Relay {
-				relay,
-				reached: Err(why),
-			});
+		if let Some(held) = self.relay.see(relay, state, Instant::now()) {
+			told(held);
 		}
 	}
 
@@ -3714,6 +3736,59 @@ mod tests {
 				[Held::Synced(_), Held::Failed(NodeError::Panicked)]
 			),
 			"{held:?}"
+		);
+	}
+
+	/// What a holder tells of its relay, as its endpoint comes to stand with it in turn.
+	#[test]
+	fn a_relay_that_refuses_is_told_at_once_and_one_away_after_a_while() {
+		let start = Instant::now();
+		let at = |seconds| start + Duration::from_secs(seconds);
+		let mut watch = RelayWatch::default();
+		let mut see = |relay: &str, state: RelayState, seconds| {
+			watch
+				.see(relay.to_owned(), state, at(seconds))
+				.map(|held| match held {
+					Held::Relay { relay, reached } => (relay, reached),
+					other => panic!("{other:?}"),
+				})
+		};
+		let told = |reached| Some(("one".to_owned(), reached));
+		let refused = || RelayState::Refused("not listed".to_owned());
+		let failed = || RelayState::Failed("refused the connection".to_owned());
+		// As it starts, it waits for an answer, and tells a refusal as it comes, once.
+		assert_eq!(see("one", RelayState::Connecting, 0), None);
+		assert_eq!(
+			see("one", refused(), 1),
+			told(Err(RelayAway::Refused("not listed".to_owned())))
+		);
+		// The endpoint tries again, between tries that the relay refuses.
+		assert_eq!(see("one", RelayState::Connecting, 40), None);
+		assert_eq!(see("one", refused(), 41), None);
+		assert_eq!(see("one", RelayState::Connecting, 80), None);
+		assert_eq!(see("one", refused(), 81), None);
+		// Its operator lists it, and later takes it off.
+		assert_eq!(see("one", RelayState::Connected, 90), told(Ok(())));
+		assert_eq!(see("one", RelayState::Connected, 91), None);
+		assert_eq!(
+			see("one", refused(), 92),
+			told(Err(RelayAway::Refused("not listed".to_owned())))
+		);
+		// The relay goes away: told after a while, with why, once.
+		assert_eq!(see("one", failed(), 100), None);
+		assert_eq!(see("one", failed(), 129), None);
+		assert_eq!(
+			see("one", failed(), 130),
+			told(Err(RelayAway::NotReached(
+				"refused the connection".to_owned()
+			)))
+		);
+		assert_eq!(see("one", failed(), 200), None);
+		// Another relay is told of anew.
+		assert_eq!(see("two", RelayState::Connecting, 201), None);
+		assert_eq!(
+			see("two", RelayState::Connected, 202),
+			Some(("two".to_owned(), Ok(())))
 		);
 	}
 

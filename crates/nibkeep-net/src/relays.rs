@@ -2,9 +2,13 @@
 //! and the roots that a relay's certificate must chain to.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
+use iroh::dns::DnsResolver;
 use iroh::tls::CaTlsConfig;
-use iroh::{RelayConfig, RelayUrl};
+use iroh::{RelayConfig, RelayUrl, SecretKey};
+use iroh_relay::client::{ClientBuilder, ConnectError};
+use iroh_relay::protos::handshake;
 use rustls::pki_types::CertificateDer;
 
 use crate::NetError;
@@ -122,6 +126,38 @@ pub(crate) fn config(url: &RelayUrl) -> RelayConfig {
 		}
 	}
 	config
+}
+
+/// How many characters of a relay's reason are told: a relay may send any text.
+const LONGEST_REASON: usize = 200;
+
+/// The reason that a relay gives for refusing an endpoint, as it is told: on one line, and not
+/// longer than people read.
+pub(crate) fn reason(given: &str) -> String {
+	given
+		.chars()
+		.filter(|character| !character.is_control())
+		.take(LONGEST_REASON)
+		.collect()
+}
+
+/// Connects to the relay at `url` as the endpoint of `secret`, for up to `timeout`, and ends
+/// the connection: the reason that the relay gives if it refuses the endpoint.
+pub(crate) async fn refusal(
+	url: RelayUrl,
+	secret: SecretKey,
+	resolver: DnsResolver,
+	timeout: Duration,
+) -> Option<String> {
+	let tls = roots().client_config(nibkeep_tls::provider()).ok()?;
+	let client = ClientBuilder::new(url, secret, resolver).tls_client_config(tls);
+	match tokio::time::timeout(timeout, client.connect()).await {
+		Ok(Err(ConnectError::Handshake {
+			source: handshake::Error::ServerDeniedAuth { reason: given, .. },
+			..
+		})) => Some(reason(&given)),
+		_ => None,
+	}
 }
 
 /// Reads a relay: `https://` and a host, with a port after a colon, and nothing else.

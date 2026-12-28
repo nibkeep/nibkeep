@@ -595,6 +595,18 @@ pub enum NodeError {
 		/// Why the last of them failed.
 		why: String,
 	},
+	/// The device that a link names was not reached, and the relay that the link names does
+	/// not forward for this device, as one that forwards only for those that its operator
+	/// lists, or that a guest pass which still works lets in.
+	#[error(
+		"the relay {relay} does not forward for this device ({reason}), so it did not reach the device that shows the code: do this on that device's network, or with a new link, which may name another relay"
+	)]
+	RelayRefused {
+		/// The link's relay, for people.
+		relay: String,
+		/// The reason that the relay gives.
+		reason: String,
+	},
 	/// No replica paired before the pairing code expired.
 	#[error("no device paired before the code expired")]
 	PairingExpired,
@@ -858,6 +870,21 @@ pub enum NodeError {
 		"{0:?} is not a mailbox's link: give the link that the relay's operator gave you, which starts with nibkeep:mailbox/"
 	)]
 	NotAMailboxLink(String),
+	/// A relay, by its address, that refused the token of a mailbox's link: it expired,
+	/// another device opened the mailbox with it, the mailbox is closed, or the relay's
+	/// operator does not list its issuer, or it is not the issuer of the mailbox's plan. The
+	/// relay does not say which.
+	#[error(
+		"the relay at {0} refused this link: it may have expired, another device may have used it, its mailbox may be closed, or the relay takes no links from whoever made it; ask the relay's operator for a new one"
+	)]
+	MailboxLinkRefused(String),
+	/// A relay, by its address, that refused this device at a mailbox: it keeps no such
+	/// mailbox, as one that was closed, or the mailbox does not let the device do this, as one
+	/// that its owner's devices took off. The relay does not say which.
+	#[error(
+		"the mailbox at {0} refused this device: it may be closed, or its owner's devices may not list this one there yet, or no more"
+	)]
+	MailboxRefused(String),
 	/// A link to a relay that keeps a library for its recovery, which does not read.
 	#[error(
 		"this is not a link to bring a library back with: give the one that you wrote down with your recovery code, which starts with nibkeep:recover/"

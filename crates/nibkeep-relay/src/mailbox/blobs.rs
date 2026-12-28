@@ -37,6 +37,14 @@ impl<'a> Claim<'a> {
 		// Made only once claimed: a claim that is dropped gives the blob up.
 		claimed.then(|| Self { writing, blob })
 	}
+
+	/// Whether a claim on the blob stands.
+	fn stands(writing: &Mutex<HashSet<(i64, Vec<u8>)>>, blob: &(i64, Vec<u8>)) -> bool {
+		writing
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.contains(blob)
+	}
 }
 
 impl Drop for Claim<'_> {
@@ -322,7 +330,8 @@ pub(super) fn read<'a>(
 
 /// For each offer, the offset from which the mailbox takes the blob, as
 /// [`Mailboxes::takes_blobs`] says: the end of the part that it holds, or of a blob that it
-/// holds whole, whose label it takes alone. It plans within the
+/// holds whole, whose label it takes alone. It takes none that another connection writes, or
+/// the mover moves, as [`receive`] would drop its bytes. It plans within the
 /// sender's upload limit and the room that the mailbox has or can make, but sets nothing
 /// aside and deletes nothing: the bytes count, and make room, as they come.
 ///
@@ -351,7 +360,12 @@ pub(super) fn takes(
 		let (mut planned, mut room) = (0_u64, 0_u64);
 		let mut taken = Vec::with_capacity(offers.len());
 		for offer in offers {
-			let key = bytes(&offer.sealed);
+			let blob = (row.id, bytes(&offer.sealed));
+			if Claim::stands(&store.shared.writing, &blob) {
+				taken.push(None);
+				continue;
+			}
+			let (_, key) = blob;
 			let held = self::row(db, row.id, &key)?;
 			let part = held.map_or(0, |held| held.written);
 			if part > offer.size

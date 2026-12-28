@@ -1799,6 +1799,45 @@ fn a_blob_takes_its_size_and_label_from_the_transfer_that_completes_it() {
 }
 
 #[test]
+fn a_blob_that_a_connection_still_sends_is_not_taken_from_another() {
+	let mut world = World::new("mailbox blob claimed", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let (sent, sent_hash) = world.blob(5_000);
+	let (_, free_hash) = world.blob(3_000);
+	world.blob_key(&owner, sent_hash);
+	world.blob_key(&owner, free_hash);
+	let offers = [(sent_hash, 5_000), (free_hash, 3_000)].map(|(sealed, size)| MailboxOffer {
+		sealed,
+		size,
+		kept: true,
+	});
+	// A transfer cut after 1,200 bytes leaves a part.
+	assert!(!world.receive(&owner, &offers[0], 0, &sent[..1_200]));
+	// While one connection sends the rest, as one that was lost but did not time out yet, the
+	// replica connects anew: the mailbox takes the other blob alone, as it would drop the bytes
+	// of this one.
+	let caller = world.caller(&owner);
+	let space = world.space;
+	let mut other = world.store.clone();
+	let taken = std::cell::RefCell::new(Vec::new());
+	let mut reading = Meanwhile::new(&sent[1_200..2_000], || {
+		*taken.borrow_mut() = other.takes_blobs(&caller, space, &offers).expect("answers");
+	});
+	assert!(
+		!world
+			.store
+			.receive_blob_from(&caller, space, &offers[0], 1_200, &mut reading)
+			.expect("receives")
+	);
+	assert_eq!(*taken.borrow(), [None, Some(0)]);
+	// Once that connection ended, the blob goes on from the end of what it brought.
+	assert_eq!(world.takes_offer(&owner, &offers[0]), Some(2_000));
+	assert!(world.receive(&owner, &offers[0], 2_000, &sent[2_000..]));
+	assert_eq!(world.download(&owner, &sent_hash), Some(sent));
+	world.assert_counted();
+}
+
+#[test]
 fn a_second_transfer_of_a_blob_on_its_way_is_refused_and_the_first_goes_on() {
 	let mut world = World::new("mailbox blob twice", Settings::default(), GIB);
 	let owner = world.owner.clone();

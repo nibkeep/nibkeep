@@ -11,6 +11,7 @@ use nibkeep_cli::{Cli, System};
 const STACK: usize = 8 << 20;
 
 fn main() -> ExitCode {
+	nibkeep_cli::pass_over_missing_android_context();
 	match std::thread::Builder::new()
 		.name("nib".to_owned())
 		.stack_size(STACK)

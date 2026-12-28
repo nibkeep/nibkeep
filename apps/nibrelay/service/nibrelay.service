@@ -54,8 +54,9 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
-# The network, and the local socket of the system's DNS resolver.
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The network, the kernel's list of network interfaces, and the local socket of the system's DNS
+# resolver.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

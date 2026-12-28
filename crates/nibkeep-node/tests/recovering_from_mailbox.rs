@@ -580,6 +580,38 @@ fn a_thief_that_takes_the_new_device_off_midway_does_not_end_the_recovery() {
 	assert_eq!(person.state().orders, []);
 }
 
+/// As above, once the library is back and joins its mailbox again: the thief takes the device
+/// off in the middle of the sync that follows the code.
+#[test]
+fn a_thief_that_takes_the_device_off_midway_does_not_end_its_joining() {
+	let mut person = Person::new("joining, taken off midway");
+	let personal = person.personal;
+	assert!(person.laptop_syncs().synced.is_ok());
+	let directory = new_computer("joining, taken off midway");
+	let code = person.code.clone();
+	let connector = person.reached();
+	let (mut library, _) = person
+		.recover(&directory, &connector, &code)
+		.expect("recovers");
+	let mut store = person.relay.store.clone();
+	let thief = caller(&person.phone, person.mailbox);
+	// The device cancels it as it syncs, which only an owner device may.
+	store
+		.order(&thief, &Order::RemoveLog { log: personal })
+		.expect("orders")
+		.expect("an owner device may");
+	let connector = Interrupting {
+		connector: person.reached(),
+		relay: store,
+		thief,
+		reached: AtomicUsize::new(0),
+	};
+	let joined = person.joins(&mut library, &connector);
+	assert!(joined.synced.is_ok(), "{joined:?}");
+	assert!(connector.reached.load(Ordering::SeqCst) >= 4, "tried again");
+	assert_eq!(person.state().orders, []);
+}
+
 #[test]
 fn a_mailbox_that_fails_keeps_nothing_of_the_others_from_coming_back() {
 	let mut person = Person::new("recovered beside a broken mailbox");

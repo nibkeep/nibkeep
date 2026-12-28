@@ -231,13 +231,24 @@ fn connect_found(
 		Finding::Announced(_) => Ok(network.connect(device, protocol, CONNECT_TIMEOUT)?),
 		Finding::Link(link) => {
 			connect_by(network, device, &link.addresses, protocol).map_err(|error| match error {
-				NodeError::NotReached { addresses, why } => {
-					NodeError::LinkNotReached { addresses, why }
-				}
+				NodeError::NotReached { addresses, why } => link_not_reached(network, link)
+					.unwrap_or(NodeError::LinkNotReached { addresses, why }),
 				error => error,
 			})
 		}
 	}
+}
+
+/// How long a device that did not reach a link's endpoint asks the link's relay whether it
+/// refuses the device.
+const ASK_RELAY: Duration = Duration::from_secs(5);
+
+/// Why the endpoint of `link` was not reached, if that is as its relay does not forward for
+/// this device: a connection through such a relay ends as if the other device were away.
+fn link_not_reached(network: &Network, link: &Link) -> Option<NodeError> {
+	let relay = link.addresses.relay.as_ref()?.to_string();
+	let reason = network.relay_refusal(&relay, ASK_RELAY)?;
+	Some(NodeError::RelayRefused { relay, reason })
 }
 
 /// Checks that a link given to join is of the kind `wanted`.
@@ -750,7 +761,8 @@ pub fn join(
 /// # Errors
 ///
 /// Returns [`NodeError::OtherLink`] for a link to invite to a space,
-/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries, and
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries,
+/// [`NodeError::RelayRefused`] if that is as the link's relay refuses this device, and
 /// the other errors of [`join`].
 pub fn join_by_link(
 	directory: &Path,
@@ -1129,7 +1141,8 @@ pub fn join_space(
 /// # Errors
 ///
 /// Returns [`NodeError::OtherLink`] for a link to pair a device,
-/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries, and
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries,
+/// [`NodeError::RelayRefused`] if that is as the link's relay refuses this device, and
 /// the other errors of [`join_space`].
 pub fn join_space_by_link(
 	library: &mut Library,

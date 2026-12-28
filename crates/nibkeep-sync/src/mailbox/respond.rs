@@ -498,7 +498,8 @@ pub trait Mailboxes {
 	/// For each blob that `caller` offers, whether the mailbox asked for it or not, the offset
 	/// from which it takes it: the end of the part of it that it holds, or 0, also for a
 	/// temporary file that went; the blob's size if it holds it whole; `None` for one that it
-	/// does not take, as one that does not fit, or for which it holds no wrapped key.
+	/// does not take, as one that does not fit, for which it holds no wrapped key, or that
+	/// another connection writes.
 	///
 	/// # Errors
 	///

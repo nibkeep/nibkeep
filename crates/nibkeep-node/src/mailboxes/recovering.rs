@@ -232,6 +232,7 @@ fn may_work_again(error: &NodeError) -> bool {
 	matches!(
 		error,
 		NodeError::Sync(SyncError::Connection(_) | SyncError::Ended(Reason::Refused))
+			| NodeError::MailboxRefused(_)
 	)
 }
 
