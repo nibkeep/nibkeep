@@ -20,7 +20,7 @@ use nibkeep_net::{Connection, NetError, Network};
 use nibkeep_sync::mailbox::{
 	GuestLink, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Order, OrderState, Welcome,
 };
-use nibkeep_sync::{Counts, SpaceSynced, Transport};
+use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Transport};
 use serde_json::{Value as Json, json};
 
 use crate::library::addresses::Address;
@@ -347,6 +347,37 @@ impl MailboxConnector for Network {
 	}
 }
 
+/// Why a mailbox that does not answer may not: a network that blocks UDP may still let the
+/// device reach the others through a relay, over HTTPS, so that only its mailboxes fail.
+const NO_ANSWER: &str =
+	"no answer in time; a mailbox is reached over UDP alone, which this network may block";
+
+/// What a mailbox at `at` answered, in its own words: a relay refuses a device or what it asks
+/// with the reason of a peer that does not know it, which says nothing true of a mailbox.
+fn of_the_mailbox(at: &Address, error: NodeError) -> NodeError {
+	match error {
+		NodeError::Sync(SyncError::Ended(Reason::Refused)) => {
+			NodeError::MailboxRefused(at.to_string())
+		}
+		error => error,
+	}
+}
+
+/// Says hello with the token of `link` to the mailbox at `at`, which opens it or renews its
+/// plan.
+fn present_link<'t, T: Transport>(
+	library: &mut Library,
+	connection: &'t mut T,
+	(link, at): (&MailboxLink, &Address),
+	now: &dyn Fn() -> u64,
+) -> Result<MailboxSession<'t, T>, NodeError> {
+	let syncing = Syncing::new(library, now);
+	MailboxSession::open(connection, &syncing, &link.token).map_err(|error| match error {
+		SyncError::Ended(Reason::Refused) => NodeError::MailboxLinkRefused(at.to_string()),
+		error => error.into(),
+	})
+}
+
 /// Connects to the mailbox endpoint `relay` at `at`: looks up its host, for up to
 /// [`ADDRESS_TIMEOUT`], then connects there, through no relay, for up to as long again.
 ///
@@ -370,7 +401,7 @@ pub(crate) fn connect_mailbox(
 	match network.connect_mailbox(relay, &sockets, ADDRESS_TIMEOUT) {
 		Ok(connection) => Ok(connection),
 		Err(NetError::Refused) => Err(NetError::Refused.into()),
-		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),
+		Err(NetError::Timeout) => Err(not_reached(NO_ANSWER.to_owned())),
 		Err(error) => Err(not_reached(error.to_string())),
 	}
 }
@@ -398,7 +429,7 @@ fn with_session<C: MailboxConnector, T>(
 	let acted = hello(library, &mut connection, mailbox.mailbox, now)
 		.and_then(|session| act(library, session));
 	network.end_mailbox(connection);
-	acted
+	acted.map_err(|error| of_the_mailbox(&mailbox.at, error))
 }
 
 /// Syncs once with each mailbox that the replica uses ([`Library::mailboxes_in_use`]), one
@@ -502,7 +533,7 @@ fn sync_mailbox(
 	let known = library.checkout_contents().unwrap_or_default();
 	let result = sync_connected(library, &mut connection, &used, with, records, now);
 	network.end_mailbox(connection);
-	let (synced, state, offered) = result?;
+	let (synced, state, offered) = result.map_err(|error| of_the_mailbox(&used.at, error))?;
 	with.recovery = recovery_keys(&state);
 	library.settle_keys(now(), rng)?;
 	// What a restore that came brought back, and a wait that the marks changed.
@@ -918,8 +949,8 @@ pub fn ask_mailbox(
 /// Returns [`NodeError::NotAMailboxLink`] if the link names no address of the form that a
 /// record takes, [`NodeError::TwoMailboxes`] if the personal space names two others,
 /// [`NodeError::AiAgentMayNot`] for an AI agent's replica, [`NodeError::NotReached`] if the
-/// relay was not reached, and an error if the relay refuses the token, as one that expired, or
-/// the record cannot be saved.
+/// relay was not reached, [`NodeError::MailboxLinkRefused`] if the relay refuses the token, as
+/// one that expired, and an error if the record cannot be saved.
 pub fn open_mailbox(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -944,9 +975,7 @@ pub fn open_mailbox(
 	let mut connection = network.reach_mailbox(record.relay, &record.at)?;
 	let opened = (|| -> Result<(), NodeError> {
 		let owners = library.owner_devices()?;
-		let syncing = Syncing::new(library, now);
-		let mut session = MailboxSession::open(&mut connection, &syncing, &link.token)?;
-		drop(syncing);
+		let mut session = present_link(library, &mut connection, (link, &record.at), now)?;
 		if !session.welcome().owner {
 			return Err(NodeError::OwnersOnly("open the mailbox"));
 		}
@@ -955,7 +984,7 @@ pub fn open_mailbox(
 		Ok(())
 	})();
 	network.end_mailbox(connection);
-	opened?;
+	opened.map_err(|error| of_the_mailbox(&record.at, error))?;
 	library.name_mailbox(personal, &record, now(), rng)?;
 	Ok(record)
 }
@@ -971,8 +1000,9 @@ pub fn open_mailbox(
 ///
 /// Returns [`NodeError::WhichMailbox`] if this device uses no mailbox of the person's own
 /// that the link names, [`NodeError::OwnersOnly`] if the mailbox does not answer this
-/// replica as an owner device, [`NodeError::NotReached`] if the relay was not reached, and an
-/// error if the relay refuses the token, as one that expired or of another issuer.
+/// replica as an owner device, [`NodeError::NotReached`] if the relay was not reached, and
+/// [`NodeError::MailboxLinkRefused`] if the relay refuses the token, as one that expired or of
+/// another issuer.
 pub fn renew_mailbox(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -992,9 +1022,7 @@ pub fn renew_mailbox(
 	};
 	let mut connection = network.reach_mailbox(used.relay, &used.at)?;
 	let renewed = (|| -> Result<MailboxState, NodeError> {
-		let syncing = Syncing::new(library, now);
-		let mut session = MailboxSession::open(&mut connection, &syncing, &link.token)?;
-		drop(syncing);
+		let mut session = present_link(library, &mut connection, (link, &used.at), now)?;
 		if !session.welcome().owner {
 			return Err(NodeError::OwnersOnly("renew the mailbox's plan"));
 		}
@@ -1003,7 +1031,7 @@ pub fn renew_mailbox(
 		Ok(state)
 	})();
 	network.end_mailbox(connection);
-	renewed
+	renewed.map_err(|error| of_the_mailbox(&used.at, error))
 }
 
 /// What [`move_mailbox`] did: the spaces whose records it moved, those whose records another

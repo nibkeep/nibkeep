@@ -22,6 +22,8 @@ Your other devices learn of the mailbox as they sync with this one, then sync wi
 
 The link opens the mailbox once, until a time that the operator chose: keep it to yourself until you have used it.
 
+Devices reach a mailbox over UDP, at the port that the link names. In a network that blocks UDP, as some guest and company networks do, `nib` says that the mailbox gave no answer in time: use another network, such as your phone's ([known limits](Known-limits.md#relays)).
+
 ## Forward alone, and keep nothing
 
 An operator can also give you a link to a mailbox that keeps nothing, if you want a relay to hold none of your data, not even sealed:

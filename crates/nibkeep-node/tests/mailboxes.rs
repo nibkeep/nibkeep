@@ -13,7 +13,7 @@ use nibkeep_model::{
 	FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, ValueKind,
 };
 use nibkeep_net::testing::TestMailbox;
-use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order, Plan};
+use nibkeep_node::mailbox::{MailboxSession, MailboxState, Mailboxes as _, Order, Plan};
 use nibkeep_node::{
 	Address, DEFAULT_KEPT, ForwardsAlone, HeldUntil, Library, LinkKind, MailboxAsk, MailboxRecord,
 	MailboxSyncedWith, MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker,
@@ -1408,6 +1408,111 @@ fn a_holder_for_a_while_ends_a_call_to_a_mailbox_at_its_end() {
 	assert!(
 		took < time + Duration::from_secs(5),
 		"the call ended at the end, after {took:?}"
+	);
+}
+
+/// A mailbox is reached over UDP alone, which some networks block: where nothing answers, a
+/// device says so, as its other connections may work there.
+#[test]
+fn a_mailbox_that_does_not_answer_says_that_it_needs_udp() {
+	let mut rng = TestRng::new("a silent mailbox");
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let relay = TestMailbox::start(&[31; 32]);
+	let (_, link) = mailbox_link(&relay, 31);
+	let at: SocketAddr = relay.at().parse().expect("an address");
+	drop(relay);
+	// What a firewall that drops UDP leaves of the relay.
+	let _silent = UdpSocket::bind(at).expect("binds");
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let silent = open_mailbox(&mut phone, &network, &link, DEFAULT_KEPT, &now, &mut rng);
+	assert!(
+		matches!(&silent, Err(NodeError::NotReached { why, .. }) if why.contains("UDP")),
+		"{silent:?}"
+	);
+}
+
+/// What a relay refuses, a device tells of in the words of a mailbox: nothing of pairing or
+/// of a device that was revoked, which a relay knows nothing of.
+fn told_of_the_mailbox(refused: &NodeError, relay: &TestMailbox) {
+	let text = refused.to_string();
+	assert!(text.contains(&relay.at()), "{text}");
+	for wrong in ["paired", "revoked", "other device ended"] {
+		assert!(!text.contains(wrong), "{text}");
+	}
+}
+
+#[test]
+fn a_link_that_the_relay_refuses_is_told_as_such() {
+	let mut rng = TestRng::new("refused links");
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let mut other = user_library("Bob", "phone", &mut rng);
+	let relay = TestMailbox::start(&[32; 32]);
+	// Another relay, whose tokens this one does not take, as its operator lists no issuer.
+	let stranger = TestMailbox::start(&[33; 32]);
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let (mailbox, link) = mailbox_link(&relay, 32);
+
+	// Of an issuer that the relay does not take.
+	let unlisted = relay.link(stranger.token(mailbox, 1 << 30));
+	// Opened by another person's device.
+	let (_, taken) = mailbox_link(&relay, 33);
+	open(&mut other, &taken, DEFAULT_KEPT, &mut rng);
+	for link in [&unlisted, &taken] {
+		let refused = open_mailbox(&mut phone, &network, link, DEFAULT_KEPT, &now, &mut rng)
+			.expect_err("refuses");
+		assert!(
+			matches!(refused, NodeError::MailboxLinkRefused(_)),
+			"{refused:?}"
+		);
+		told_of_the_mailbox(&refused, &relay);
+	}
+	assert_eq!(phone.mailboxes_in_use().expect("reads"), Vec::new());
+
+	// One that expired, by the relay's clock.
+	let clock = relay.mailboxes().now();
+	relay.mailboxes().set_now(clock + 2 * DAY);
+	let expired = open_mailbox(&mut phone, &network, &link, DEFAULT_KEPT, &now, &mut rng);
+	assert!(
+		matches!(expired, Err(NodeError::MailboxLinkRefused(_))),
+		"{expired:?}"
+	);
+
+	// A renewal that the relay refuses is told alike.
+	let (_, link) = mailbox_link(&relay, 32);
+	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	let renewal = relay.link(stranger.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	let refused = renew_mailbox(&mut phone, &network, &renewal, &now).expect_err("refuses");
+	assert!(
+		matches!(refused, NodeError::MailboxLinkRefused(_)),
+		"{refused:?}"
+	);
+	told_of_the_mailbox(&refused, &relay);
+}
+
+#[test]
+fn a_mailbox_that_refuses_the_device_is_told_as_such() {
+	let mut rng = TestRng::new("a refused device");
+	let mut phone = user_library("Ada", "phone", &mut rng);
+	let relay = TestMailbox::start(&[34; 32]);
+	let (_, link) = mailbox_link(&relay, 34);
+	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
+	// The relay keeps no such mailbox, as one that was closed.
+	let gone = UsedMailbox {
+		mailbox: MailboxId::from_bytes([35; 16]),
+		..the_mailbox(&phone)
+	};
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	let refused = mailbox_state(&mut phone, &network, &gone, &now).expect_err("refuses");
+	assert!(
+		matches!(refused, NodeError::MailboxRefused(_)),
+		"{refused:?}"
+	);
+	told_of_the_mailbox(&refused, &relay);
+	let synced = nibkeep_node::sync_with_mailbox(&mut phone, &network, gone, None, &now, &mut rng);
+	assert!(
+		matches!(synced.synced, Err(NodeError::MailboxRefused(_))),
+		"{:?}",
+		synced.synced
 	);
 }
 
