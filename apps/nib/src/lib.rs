@@ -12,6 +12,7 @@ mod folders;
 mod mailboxes;
 mod mcp;
 mod output;
+mod panics;
 mod plugins;
 mod saves;
 pub mod service;
@@ -55,6 +56,7 @@ use nibkeep_node::pointer::{
 	self, Found, LIBRARY_DATA, PointerError, holds_library,
 	resolved_as_far_as_it_exists as resolved,
 };
+pub use panics::pass_over_missing_android_context;
 
 /// The service name under which the platform's keystore holds the keys of libraries.
 use nibkeep_node::KEYSTORE_SERVICE;
