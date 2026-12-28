@@ -25,7 +25,7 @@ nibkeep-tls = { workspace = true }
 # The passes and the endpoint key of mailboxes.
 getrandom = { workspace = true }
 iroh-base = { workspace = true }
-iroh-relay = { workspace = true }
+iroh-relay = { workspace = true, features = ["server"] }
 rcgen = { workspace = true, optional = true }
 # The mailboxes' database, as nibkeep-store keeps a library's: SQLite, built in.
 rusqlite = { workspace = true, features = ["array", "fallible_uint"] }

@@ -284,6 +284,89 @@ fn a_device_pairs_through_the_relay_that_a_link_names() {
 	assert!(joined.synced.spaces[0].received.changes > 0);
 }
 
+/// A relay that forwards for the listed alone: a holder that it does not list tells so.
+#[test]
+fn a_holder_tells_that_its_relay_does_not_forward_for_it() {
+	let devices = paired("refused by its relay");
+	let relay = TestRelay::listing(&[]);
+	state_on_the_desk(&devices.laptop, &devices.desk, relay.url());
+	let stop = AtomicBool::new(false);
+	let on_desk = Told::default();
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold_relayed(&devices.desk, &stop, &on_desk));
+		let _stops = Stops(&stop);
+		wait_until("the desk tells of the refusal", || {
+			told(
+				&on_desk,
+				&format!("relay {}", relay.url()),
+				"does not forward for this device: not listed on this relay",
+			)
+		});
+		stop.store(true, Ordering::SeqCst);
+	});
+}
+
+/// A new device whose link names a relay that does not list it, as with no guest pass or one
+/// that expired, learns that the relay refused it, and not that the other device is away.
+#[test]
+fn a_link_whose_relay_refuses_the_new_device_says_so() {
+	let mut rng = TestRng::new("refused by a link's relay");
+	let (_, laptop) = library("refused by a link's relay", &mut rng);
+	let relay = TestRelay::listing(&[laptop.endpoint()]);
+	let code = PairingCode::generate(&mut rng);
+	let link = laptop
+		.link_for(LinkKind::Pair, Some(relay.url().parse().expect("a relay")))
+		.expect("names it");
+	let network = laptop.network(RELAYED).expect("starts");
+	keep_link_relay(&network, &link).expect("takes it");
+	network.wait_for_relay(REACHES_RELAY).expect("is listed");
+	let directory = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		&unique_folder("refused by a link's relay"),
+	);
+	let joining = Joining::new("desk", "nib", &mut rng).expect("names");
+	let options = NetworkOptions {
+		accept: false,
+		..RELAYED
+	};
+	let joiner = joining.network(options).expect("starts");
+	let refused = nibkeep_node::join_by_link(
+		&directory,
+		joining,
+		&joiner,
+		(&code, &link),
+		&protection(),
+		&|| clock(),
+		&mut rng,
+	)
+	.err()
+	.expect("is refused");
+	assert!(
+		matches!(&refused, NodeError::RelayRefused { relay: named, .. } if named == relay.url()),
+		"{refused:?}"
+	);
+	assert!(!nibkeep_node::Library::exists(&directory));
+	// So it is for one that has a library, and joins a space.
+	let invited = laptop.link_for(
+		LinkKind::Invite,
+		Some(link.addresses.relay.expect("a relay")),
+	);
+	let mut guest = user_library("Bob", "phone", &mut rng);
+	let guests = guest.network(options).expect("starts");
+	let refused = nibkeep_node::join_space_by_link(
+		&mut guest,
+		&guests,
+		(&code, &invited.expect("names it")),
+		&|| clock(),
+		&mut rng,
+	);
+	assert!(
+		matches!(refused, Err(NodeError::RelayRefused { .. })),
+		"{:?}",
+		refused.err()
+	);
+}
+
 #[test]
 fn a_link_reaches_no_endpoint_but_its_own() {
 	let mut rng = TestRng::new("a link to another");

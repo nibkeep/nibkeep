@@ -29,6 +29,7 @@ nibkeep-relay = { workspace = true, features = ["testing"], optional = true }
 nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }
 iroh = { workspace = true }
+iroh-relay = { workspace = true }
 netdev = { workspace = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }

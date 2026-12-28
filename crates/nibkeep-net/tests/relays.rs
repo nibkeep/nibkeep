@@ -10,7 +10,7 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject as _;
 
 use nibkeep_net::testing::{REACHES_RELAY, TestRelay};
-use nibkeep_net::{NetError, Network, Options, Protocol};
+use nibkeep_net::{NetError, Network, Options, Protocol, RelayAway, RelayState};
 use nibkeep_sync::Transport;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -169,7 +169,12 @@ fn a_relay_whose_certificate_is_not_trusted_is_not_reached() {
 	let error = server
 		.wait_for_relay(Duration::from_secs(8))
 		.expect_err("never reaches it");
-	assert_ne!(error, "");
+	assert!(matches!(error, RelayAway::NotReached(_)), "{error:?}");
+	assert_ne!(error.to_string(), "");
+	// Nor does it refuse, as far as the endpoint can tell.
+	assert_eq!(server.relay_refusal(relay.url(), TIMEOUT), None);
+	let other = Network::start(&[35; 32], RELAYED).expect("starts");
+	assert_eq!(other.relay_refusal(relay.url(), TIMEOUT), None);
 }
 
 /// A program that people use trusts a test relay only where a build with debug assertions is
@@ -287,6 +292,85 @@ fn a_relay_that_refuses_the_caller_does_not_reach_the_peer() {
 			)
 			.is_err()
 	);
+}
+
+/// What a relay that lists the endpoints it forwards for says to another.
+const NOT_LISTED: &str = "not listed on this relay";
+
+/// An endpoint whose home relay does not list it learns so, and not only that it is away.
+#[test]
+fn a_home_relay_that_refuses_the_endpoint_says_so() {
+	let relay = TestRelay::listing(&[]);
+	let server = Network::start(&[36; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	let started = std::time::Instant::now();
+	while !matches!(server.relay_state(), Some((_, RelayState::Refused(_)))) {
+		assert!(
+			started.elapsed() < REACHES_RELAY,
+			"{:?}",
+			server.relay_state()
+		);
+		std::thread::sleep(Duration::from_millis(100));
+	}
+	assert_eq!(
+		server.wait_for_relay(Duration::from_millis(500)),
+		Err(RelayAway::Refused(NOT_LISTED.to_owned()))
+	);
+	assert_eq!(
+		server
+			.relay_refusal(relay.url(), Duration::from_millis(500))
+			.as_deref(),
+		Some(NOT_LISTED)
+	);
+}
+
+/// iroh tells nothing of a peer's relay that refuses the caller, so the caller asks it.
+#[test]
+fn a_peers_relay_that_refuses_the_caller_says_so_when_asked() {
+	let relay = TestRelay::listing(&[nibkeep_net::endpoint_of(&[37; 32])]);
+	let refused = Network::start(&[38; 32], RELAYED).expect("starts");
+	assert_eq!(
+		refused.relay_refusal(relay.url(), TIMEOUT).as_deref(),
+		Some(NOT_LISTED)
+	);
+	let listed = Network::start(&[37; 32], RELAYED).expect("starts");
+	assert_eq!(listed.relay_refusal(relay.url(), TIMEOUT), None);
+	// Nor does one that is not there, or no relay at all.
+	let gone = relay.url().to_owned();
+	drop(relay);
+	assert_eq!(refused.relay_refusal(&gone, TIMEOUT), None);
+	assert_eq!(refused.relay_refusal("https://0x7f.1", TIMEOUT), None);
+}
+
+/// Asking a relay leaves the endpoint's own connection to it in place: its peers reach it
+/// there before and after.
+#[test]
+fn asking_a_relay_leaves_connections_through_it() {
+	let relay = TestRelay::start();
+	let server = Network::start(&[39; 32], RELAYED).expect("starts");
+	server
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	server
+		.wait_for_relay(REACHES_RELAY)
+		.expect("reaches its relay");
+	let client = Network::start(&[40; 32], RELAYED).expect("starts");
+	for _ in 0..2 {
+		exchange(&server, &client, || {
+			client.connect_through(
+				server.endpoint(),
+				&[],
+				Some(relay.url()),
+				Protocol::Sync,
+				TIMEOUT,
+			)
+		});
+		// The client is connected to the relay as this asks, and the server as its home.
+		assert_eq!(client.relay_refusal(relay.url(), TIMEOUT), None);
+		assert_eq!(server.relay_refusal(relay.url(), TIMEOUT), None);
+	}
 }
 
 #[test]

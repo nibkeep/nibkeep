@@ -109,7 +109,7 @@ sudo -u nibkeep -H nib --library /var/lib/nibkeep/family \
     --key-file /var/lib/nibkeep/family.key device address https://relay.example.org
 ```
 
-Give the relay's port after a colon if it is not 443, such as `https://relay.example.org:8443`. The NAS keeps a connection to the relay, and your devices that do not find it at home connect to it through there. A NAS that has an address too states both, such as `device address home.example.org:53300 https://relay.example.org`, and your devices try both at once. The journal says when the service reached the relay, and when it could not for 30 seconds, with why if it knows.
+Give the relay's port after a colon if it is not 443, such as `https://relay.example.org:8443`. The NAS keeps a connection to the relay, and your devices that do not find it at home connect to it through there. A NAS that has an address too states both, such as `device address home.example.org:53300 https://relay.example.org`, and your devices try both at once. The journal says when the service reached the relay, when the relay does not forward for it, as one that forwards only for the devices that its operator lists, and when it could not reach the relay for 30 seconds, with why if it knows.
 
 The relay passes on what your devices send, sealed between them, and cannot read it. It learns the IP addresses of your devices and of the NAS, which of them talk to each other, when and how much. Choose one that you run, or whose operator you trust with that. Every member of a space that the NAS holds sees the relay too.
 

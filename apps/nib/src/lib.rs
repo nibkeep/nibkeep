@@ -3979,7 +3979,8 @@ const FIND_SPONSOR: Duration = Duration::from_mins(1);
 const RELAY_WAIT: Duration = Duration::from_secs(10);
 
 /// Has the endpoint of a device that shows a code wait at the link's relay, if there is a
-/// link, and tells if the relay does not answer: the code still works on this network.
+/// link, and tells if the relay does not answer, or does not forward for this device: the code
+/// still works on this network.
 fn wait_at_link<E: Environment>(
 	network: &nibkeep_node::Network,
 	link: Option<&nibkeep_node::Link>,
@@ -3992,11 +3993,22 @@ fn wait_at_link<E: Environment>(
 	if let Some(relay) = &link.addresses.relay
 		&& let Err(why) = network.wait_for_relay(RELAY_WAIT)
 	{
-		environment.note(&format!(
-			"the relay {relay} does not answer ({why}): a device away from this network may not reach this one through it"
-		));
+		environment.note(&relay_away_note(&relay.to_string(), &why));
 	}
 	Ok(())
+}
+
+/// What a link's relay that this device is away from means for the device that is given the
+/// link.
+fn relay_away_note(relay: &str, away: &nibkeep_node::RelayAway) -> String {
+	match away {
+		nibkeep_node::RelayAway::Refused(reason) => format!(
+			"the relay {relay} does not forward for this device ({reason}): a device away from this network cannot reach this one through it"
+		),
+		nibkeep_node::RelayAway::NotReached(why) => format!(
+			"the relay {relay} does not answer ({why}): a device away from this network may not reach this one through it"
+		),
+	}
 }
 
 /// Runs `nib device pair`: shows a code, and waits for a new device, or an AI agent's

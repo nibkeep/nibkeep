@@ -160,7 +160,7 @@ pub const CONFIRMED_KEYSTORE_SERVICE: &str = "org.nibkeep.confirmed";
 pub use nibkeep_governance::{NotACode, PairingCode};
 pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unlocker};
 pub use nibkeep_net::{
-	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
+	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS, RelayAway,
 	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
 pub use nibkeep_store::{

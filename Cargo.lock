@@ -3410,6 +3410,7 @@ name = "nibkeep-net"
 version = "0.4.0"
 dependencies = [
  "iroh",
+ "iroh-relay",
  "mdns-sd",
  "netdev",
  "nibkeep-base",

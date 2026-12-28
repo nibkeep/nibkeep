@@ -7724,12 +7724,15 @@ pub(crate) fn held(
 
 /// Whether the program that holds the sync role reached its relay, and what that means for the
 /// devices that do not find this one.
-fn relay_text(relay: &str, reached: Result<&(), &String>) -> String {
+fn relay_text(relay: &str, reached: Result<&(), &nibkeep_node::RelayAway>) -> String {
 	match reached {
 		Ok(()) => format!(
 			"Reached the relay {relay}: devices that do not find this one reach it through there."
 		),
-		Err(why) => format!(
+		Err(nibkeep_node::RelayAway::Refused(reason)) => format!(
+			"The relay {relay} does not forward for this device ({reason}): devices that do not find this one cannot reach it there until the relay's operator lets it."
+		),
+		Err(nibkeep_node::RelayAway::NotReached(why)) => format!(
 			"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
 		),
 	}

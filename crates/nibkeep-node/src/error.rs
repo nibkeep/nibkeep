@@ -595,6 +595,18 @@ pub enum NodeError {
 		/// Why the last of them failed.
 		why: String,
 	},
+	/// The device that a link names was not reached, and the relay that the link names does
+	/// not forward for this device, as one that forwards only for those that its operator
+	/// lists, or that a guest pass which still works lets in.
+	#[error(
+		"the relay {relay} does not forward for this device ({reason}), so it did not reach the device that shows the code: do this on that device's network, or with a new link, which may name another relay"
+	)]
+	RelayRefused {
+		/// The link's relay, for people.
+		relay: String,
+		/// The reason that the relay gives.
+		reason: String,
+	},
 	/// No replica paired before the pairing code expired.
 	#[error("no device paired before the code expired")]
 	PairingExpired,
