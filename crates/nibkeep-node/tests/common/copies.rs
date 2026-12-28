@@ -91,6 +91,26 @@ impl Devices {
 
 	/// A device that joins the library and clones the folder.
 	pub(crate) fn join(&mut self, device: &str) -> usize {
+		let root = new_folder(&format!("{}, on {device}", self.name));
+		let joined = self.join_without_copy(device, root.clone());
+		let at = self.tick();
+		let library = &mut self.libraries[joined];
+		let personal = library.personal_space();
+		library
+			.write_folder(
+				personal,
+				self.folder,
+				&root,
+				FolderPoint::Now,
+				at,
+				&mut self.rng,
+			)
+			.expect("clones");
+		joined
+	}
+
+	/// A device that joins the library, whose copy of the folder is to be at `root`.
+	pub(crate) fn join_without_copy(&mut self, device: &str, root: PathBuf) -> usize {
 		let directory = new_folder(&format!("{}, {device}", self.name));
 		let code = PairingCode::generate(&mut self.rng);
 		let mut joining = Joining::new(device, "nib", &mut self.rng).expect("names");
@@ -105,21 +125,8 @@ impl Devices {
 			&mut self.rng,
 		);
 		paired.expect("the laptop paired");
-		let mut library = joined.expect("the device joined").library;
-		let root = new_folder(&format!("{}, on {device}", self.name));
-		let at = self.tick();
-		let personal = library.personal_space();
-		library
-			.write_folder(
-				personal,
-				self.folder,
-				&root,
-				FolderPoint::Now,
-				at,
-				&mut self.rng,
-			)
-			.expect("clones");
-		self.libraries.push(library);
+		self.libraries
+			.push(joined.expect("the device joined").library);
 		self.directories.push(directory);
 		self.roots.push(root);
 		self.libraries.len() - 1
@@ -159,14 +166,27 @@ impl Devices {
 	/// Closes a device's library and opens it again, as after a crash.
 	pub(crate) fn reopen(&mut self, device: usize) {
 		drop(self.libraries.remove(device));
+		let library = self.open(device);
+		self.libraries.insert(device, library);
+	}
+
+	fn open(&self, device: usize) -> Library {
 		let passphrase = if device == LAPTOP {
 			"correct horse"
 		} else {
 			PASSPHRASE
 		};
 		let unlocker = Unlocker::Passphrase(passphrase);
-		let library = Library::open(&self.directories[device], &unlocker).expect("opens");
-		self.libraries.insert(device, library);
+		Library::open(&self.directories[device], &unlocker).expect("opens")
+	}
+
+	/// Does something as another program on a device, which opens the library too, while the
+	/// first has it open.
+	pub(crate) fn with_another_program(&mut self, device: usize, does: impl FnOnce(&mut Self)) {
+		let other = self.open(device);
+		let first = std::mem::replace(&mut self.libraries[device], other);
+		does(self);
+		self.libraries[device] = first;
 	}
 
 	/// The folder's first commit.

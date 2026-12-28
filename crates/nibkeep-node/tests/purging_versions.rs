@@ -9,7 +9,7 @@ use std::fs;
 
 use nibkeep_base::Hash;
 use nibkeep_model::Value;
-use nibkeep_node::{DAY, NodeError, Syncing};
+use nibkeep_node::{DAY, Library, NodeError, Syncing};
 use nibkeep_std::CONTENT;
 
 use crate::common::devices::{Devices, bytes};
@@ -33,7 +33,7 @@ fn with_versions(name: &str, versions: usize) -> (Devices, usize, File) {
 
 /// Which of the connections of a sync with blobs apart come about.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Comes {
+pub(crate) enum Comes {
 	/// That of the changes, then that of the blobs, if any are to move.
 	Both,
 	/// That of the changes alone.
@@ -44,8 +44,12 @@ enum Comes {
 /// another connection, for which each side starts anew. Returns whether blobs were to follow.
 fn sync_apart(devices: &mut Devices, a: usize, b: usize, comes: Comes) -> bool {
 	let at = devices.tick();
+	sync_two_apart(devices.two(a, b), at, comes)
+}
+
+/// As [`sync_apart`], of any two libraries.
+pub(crate) fn sync_two_apart((a, b): (&mut Library, &mut Library), at: u64, comes: Comes) -> bool {
 	let now = move || at;
-	let (a, b) = devices.two(a, b);
 	let (mut a_end, mut b_end) = pipes(a.endpoint(), b.endpoint());
 	let synced = std::thread::scope(|scope| {
 		let b = scope.spawn(|| nibkeep_sync::respond(&mut b_end, &mut Syncing::new(b, &now)));

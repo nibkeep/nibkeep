@@ -4,7 +4,7 @@
 
 Version 4 adds the folder `partial/`, the parts of sealed blobs that a transfer through `nibkeep/blob/1` left when it stopped (section 3). Engines of version 3 read and write what version 4 stores, and leave the folder as it is.
 
-Version 3 keeps the history in much less room: a new layout of the log file (section 2) and of the state file (section 5), recipes and packs of files' versions beside whole blobs, and small blobs as rows of a database (section 3). It also keeps what a device knows of its places in a new index (section 1.5). Engines that know only version 2 can read none of it, so the version of a replica's stored files is 2 from then on (section 1.6).
+Version 3 keeps the history in much less room: a new layout of the log file (section 2) and of the state file (section 5), recipes and packs of files' versions beside whole blobs, and small blobs as rows of a database (section 3). It also keeps what a device knows of its places in a new index (section 1.5), and what programs save in them (section 1.8). Engines that know only version 2 can read none of it, so the version of a replica's stored files is 2 from then on (section 1.6).
 
 Version 2 adds the mark `damage` in a space's folder, which says that a program found the space's log file or state file damaged, for one that has the space alone to repair it (section 2). Engines of version 1 read and write what version 2 stores, and leave the mark as it is, so a replica's stored files stay at version 1 (section 1.6).
 
@@ -32,6 +32,8 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `sync.lock`, `sync.lent`, `sync.sqlite` | The replica's sync role, the network lent to pair, and what the holder records ([Sync](sync.md#5-the-sync-role)) |
 | `in-use`, `in-use.lock`, `in-use.gate` | On a drive without a journal, the guard against its removal while the replica is open (section 1.3) |
 | `places.sqlite`, `places.lock` | The index of the replica's places, and the lock that recording and writing them take (section 1.5) |
+| `drafts.sqlite`, `drafts/` | The drafts that this device and the user's others tell each other, and the large ones, sealed, a file each (section 1.9) |
+| `saves.sqlite`, `saves/`, `saves.damaged/` | What programs saved in the replica's places, and the large contents of that, sealed, a file each; and what was moved aside as it was damaged (section 1.8) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
 | `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, to move one aside after a check, and to open, move or delete a part ([section 3](#3-blobs)) |
 | `blobs.damaged`, `blobs.repaired` | There from when a program found `blobs.sqlite` damaged until it is repaired, empty; and the new one that a repair writes ([section 3](#3-blobs)) |
@@ -127,7 +129,7 @@ Several programs, or parts of one such as two syncs, can have a space open at on
 
 - **Alone.** A program holds `lock` alone (exclusively) only to open the space and put it in order after a crash, deleting the files its blobs were being written to and what a repair cut short left; to make the state file anew, or delete one that cannot be used; to delete a damaged state file as it closes; and to repair a damaged log file ([section 2](#2-the-log-file)). Neither system converts a lock in place, so a program releases its shared lock before trying for `lock` alone, and takes it shared again if it fails, or once done. Every program that changes its lock holds `gate` meanwhile, so none gets `lock` alone while another is between its two locks. A program that cannot get `lock` alone leaves the space as the others keep it: it deletes no file being written, and opens a space whose state file must be made anew only once the others have closed it.
 - **Opening** waits up to five seconds for a program that holds `lock` alone.
-- **Catching up.** Each program keeps in memory what it read of the log, such as changes waiting for their parents, and wrapped keys. It notices others' writes by SQLite's count of other connections' commits to each file (`PRAGMA data_version`). Before writing a change, under the log file's write lock, it reads the log again if either count moved since it last read it, so it never writes on a state it has not seen. A program that keeps the space open does the same before reading what it keeps, such as the space's types. A field another program made secret is secret here from then on: the fields the state file's indexes were built with count, if they make more fields secret.
+- **Catching up.** Each program keeps in memory what it read of the log, such as changes waiting for their parents, and the secrets it opened. It notices others' writes by SQLite's count of other connections' commits to each file (`PRAGMA data_version`). Before writing a change, under the log file's write lock, it reads the log again if either count moved since it last read it, so it never writes on a state it has not seen. A program that keeps the space open does the same before reading what it keeps, such as the space's types. A field another program made secret is secret here from then on: the fields the state file's indexes were built with count, if they make more fields secret.
 - **Write locks.** A change takes the log file's write lock, then the state file's, waiting up to five seconds for each. The changes of a burst, which the state file holds in one transaction, commit one by one while another program has the space open, and before a change waits for the log file's write lock, so two programs never wait for each other.
 - **A purge** that makes the state file anew needs the space alone. If others have it open, the purge makes the file `remake` and waits up to ten seconds for them to close the space: a program that finds `remake` as it begins a change fails with the space in use, and closes the space, to open it again later. If they do not close it in time, the purge is saved anyway. The first program that then opens the space alone makes the state file anew and removes `remake`; until then, programs open the space only alone.
 
@@ -137,15 +139,17 @@ A replica keeps what it knows of its places ([Files and folders](files.md#9-plac
 
 | Table | Content |
 | --- | --- |
-| `places` | Each place that this replica recorded, with its folder on the device, its mode, and whether the index holds all of it, so that a path it lacks was never written here, and whether a commit of it may be saved that the index has not taken in. A place counts only while it is in this table; no other replica, nor a purge that states the place again, can change it |
+| `places` | Each place that this replica recorded, with its space, its folder on the device, its mode ([Files and folders](files.md#9-places)), and whether the index holds all of it, so that a path it lacks was never written here, and whether a commit of it may be saved that the index has not taken in. A place counts only while it is in this table; no other replica, nor a purge that states the place again, can change it |
 | `taken` | What each place has taken in ([Files and folders](files.md#9-places)), by the IDs of changes: those of its last pull that no other of them builds on, and the commits made in it since. A live place that is behind holds the changes up to which it is written |
-| `folders` | For each place and path: the folder there, by its entity, or by all of them where the space shows several as one, and the number that the file system knows it by |
-| `entries` | For each place and path: the file or link there, by its entity; for a file, the version the copy held when this replica last wrote or recorded it, a content hash and executable bit, or a link's target; the copy's size and modification time then, with when it was read, and the number that the file system knows it by; the statements the copy builds on, of its content and executable bit, and of the files alike at its path, which the next version replaces; of a version that merges branches, which nothing else holds, the contents it merges; and the version that this one replaced here, with when, to tell an editor that saves an older text over what arrived ([technical design](../Technical-design.md#154-live-places)) |
+| `folders` | For each place and path: the folder there, by its entity, or by all of them where the space shows several as one; the number that the file system knows it by; and `leads_to`, where a link to the folder's own place on this device stands there, the path of that place, or else null; and `named`, as in `entries` |
+| `entries` | For each place and path: the file or link there, by its entity; for a file, the version the copy held when this replica last wrote or recorded it, a content hash and executable bit, or a link's target; the copy's size and modification time then, with when it was read, and the number that the file system knows it by, with when the file was made, or last changed where the file system does not say; the statements the copy builds on, of its content and executable bit, and of the files alike at its path, which the next version replaces; of a version that merges branches, which nothing else holds, the contents it merges; and, in a live place, the versions that arrivals replaced since this replica last recorded the copy, the newest 16, each by the statements it built on, with when, to tell an editor that saves an older text over what arrived ([technical design](../Technical-design.md#154-live-places)), or that the last save was taken for such a one; and `named`, 1 once the file carries the name of what it holds, in a place on demand, and else 0 |
 | `shapes` | For a file of more than 1 MiB, the hashes of the parts that its content cuts into, by which a change in it is found. How they are cut is this device's own, and the table can be dropped at any time |
 | `purged` | Contents of ordinary files that this replica learned were purged, from its copies and its own purges, and that no statement of the space holds any more; no version seals them again as an ordinary file's, from any copy. A content that another file or another version still states is not here, and the copies of that one stay |
 | `purged_secrets` | The same for the contents of secret files, as a purge of one kind leaves the same content in the other |
 | `secret_versions` | For each place, the versions of its secret files that this replica wrote or recorded, by file and content hash, each with the sealed hashes of the secret blob keys it knew of that content, read while its secrets were unlocked. An entry of such a file and content is a secret file's. Its content is purged once a purge destroyed all those keys, which the replica tells even while its secrets are locked; one it knows no keys of is never taken for purged |
 | `settled` | For each space, how many purged changes and blobs it had when its places were last settled, so a sync that brings no purge settles nothing |
+| `standing`, `waits` | How the last pass of each live place left it, for any program on the device to show: why it failed, whether it left something to the next pass, and how much waits; and what waits, by path, with why, at most 1,000 of it |
+| `pictures` | The contents of pictures that commits and live places recorded here and whose thumbnails are still to be made, by space |
 | `marked` | Paths that NibKeep wrote into a place for other reasons, which are never recorded, such as the edits that a restore moved beside a copy |
 | `unsettled` | The conflicts of a place by commits, by the path where the copy is: the file, what clashes (content, files at one path, a revert), whether the person settled it, whether this side held changes not committed, whether versions in the space clash, which a commit records, whether it is of a secret file, whether a purge emptied its stages, the statements it takes in, those this side built on, the other files at the path it takes in, the contents its stages were made of, and what the copy held when it was written |
 | `stages` | For each conflict, its base, this copy's side and the other side, as Git's index keeps three stages: each a content hash and executable bit or a link's target, and, where nothing else holds it, its text; of a secret file, that text is sealed under a key derived from the space's newest secrets key with the context `nibkeep 2026-11 tree conflict stage`, after the key's epoch in 8 bytes, big-endian |
@@ -179,11 +183,55 @@ A replica drops a space other than the personal one when the person asks on its 
 
 1. the unchanged copies of the space's checkouts on its device, as their hashes tell;
 2. under `blobs.lock` (section 3), the files of the space's sealed blobs and their damaged copies aside, except those that another space of the replica keeps a key for;
-3. the space's secrets keys, where the secrets compartment is open, else after a later sync while it is;
-4. the space's keys in the key file, which is written whole and synced ([Key file](keys.md));
-5. everything in the space's folder but `dropping`, then `dropping`, then the folder.
+3. the saves of the space's places (section 1.8);
+4. the space's secrets keys, where the secrets compartment is open, else after a later sync while it is;
+5. the space's keys in the key file, which is written whole and synced ([Key file](keys.md));
+6. everything in the space's folder but `dropping`, then `dropping`, then the folder.
 
 The keys go before the log, as a key without its log keeps the library from opening. A power cut may stop the deletion after the keys went, so a replica that opens deletes, in the same order, each folder in `spaces/` that holds `dropping` and whose space the key file holds no key of. A replica that takes the space back before it stated its choice deletes `dropping`.
+
+### 1.8 Saves
+
+A replica keeps what programs save in its places ([technical design](../Technical-design.md#1510-kept-saves)) to itself, in `saves.sqlite`, an encrypted database (section 4) under the key derived from its storage key with the context `nibkeep 2026-12 saves`, with SQLite's `user_version` 1. It is never synced, and neither names what a space holds nor is named there. A replica without it has kept no save.
+
+| Table | Content |
+| --- | --- |
+| `saves` | Each save, by a number that no other save gets: its space, the place's folder, its path in the place and, once the space has the file, its entity; when it was found; its `kind`, 0 for a file, 1 for a link and 2 for a secret file; a row of `contents`, or a link's target; the executable bit; the size and modification time of the copy, with when it was read; in `builds_on`, the hashes of the contents of the versions it was edited from, one after another; `past`, 1 once a version was recorded after it, with the hash of the content of that version of its file, if there is one, in `became`; and `to_pack`, 1 for a file whose content is in no pack |
+| `contents` | Each content once, by its hash: its length, how many bytes it takes, its `form`, and what the form needs. `old` is 1 only within a purge |
+| `made_of` | For each content that is not whole, the rows that it is read from |
+| `tried` | For each file, how much its old contents took when a pack of them saved too little; the next is tried at twice that |
+| `loose` | Within a change, the contents that are new, or that something let go of, among which it looks for those to delete. Empty between changes |
+| `taken` | In its one row, how many bytes all contents and saves take together, a save counting 200 besides its content |
+
+The database keeps `to_pack`, `loose` and `taken` by triggers, so that no change reads what was saved long ago.
+
+| `form` | How the content is stored |
+| --- | --- |
+| 0 | Whole, in `bytes`, up to 1 MiB |
+| 1 | Whole, as a sealed blob, compressed in blocks ([Cryptography](crypto.md#6-sealed-blobs)), in the file of `saves/` that `file` names, under the random key in `key` |
+| 2 | By the recipe in `bytes` ([Files and folders](files.md#5-where-a-content-comes-from)), over the rows of `made_of` |
+| 3 | In the pack that is its row of `made_of` ([Files and folders](files.md#6-packs)) |
+
+`bytes` starts with a byte that says how the rest is stored: 1 as one Zstandard frame, 0 as it is.
+
+- **A secret file** is kept as one HPKE message ([Cryptography](crypto.md#5-sealing-to-a-public-key)) to the replica's own secrets encryption key ([Identity](identity.md#6-secrets)), with the context `nibkeep 2026-12 secret saves` and the associated data `[space, folder]`, so that it can be kept while the secrets are locked and read only while they are unlocked. Its hash is that of the message, and its content is never told from another's.
+- **Writing.** Whoever writes holds `places.lock`. A file of `saves/` is on the disk before the row that names it is saved, and is deleted after the row is gone; a file that no row names is left from a crash, and is deleted after the next change that writes one.
+- **Purging.** The saves that a purge takes go in one transaction, in which every save that shares text with them is written anew without them; one that does not come back is deleted too. Of a secret file whose save goes so, those go too that the replica cannot open, as its secrets are locked. The database overwrites what is deleted, and its write-ahead log is checkpointed and truncated, as a log file's is.
+- **A damaged database** is moved, with `saves/`, to `saves.damaged/`, or the first free of `saves.damaged-2/` and on, and a new one is made: no save made before is known then, and nothing of any space is lost. A replica that takes in a purge, or drops a space, deletes what was moved, as nothing tells what is in it.
+
+### 1.9 Drafts of the user's devices
+
+The records of drafts that a replica keeps, its own and those of the user's other replicas ([Log](log.md#12-drafts)), are in `drafts.sqlite`, an encrypted database (section 4) under the key derived from its storage key with the context `nibkeep 2026-12 kept drafts`, with SQLite's `user_version` 1. A replica without it keeps none.
+
+| Table | Content |
+| --- | --- |
+| `records` | The latest record of each `space` and `replica`, by the hash of its encoding: the key of its `author`, by its ID, when it was `issued`, and its `record` as it was sent |
+| `names` | The parts that each record names, by their sealed hashes, with their sizes |
+| `parts` | The parts that the replica holds of those: the `bytes`, up to 1 MiB, or the file of `drafts/` that holds them, as `file` names it |
+| `known` | The contents that a draft holds or was edited from, by `space`, file and hash, of which the replica found a version in the space, for telling once a purge took it, as `purged` then says for good |
+| `looked` | How many changes and blobs of a `space` were purged when the replica last looked for the drafts that a purge reaches |
+
+A file of `drafts/` is on the disk before the row that names it is saved, and is deleted after the row is gone; one that no row names is left from a crash, and is deleted after the next change that writes one. A part of the replica's own that is a file of `saves/` already (section 1.8) may be a hard link to it. The database overwrites what is deleted, as `saves.sqlite` does. A damaged one is deleted with `drafts/`, as the user's other replicas tell theirs again, and this one its own.
 
 ## 2. The log file
 
@@ -318,10 +366,17 @@ CREATE TABLE wrapped_keys (
 ) WITHOUT ROWID;
 
 CREATE TABLE blob_keys (
+    k INTEGER PRIMARY KEY,         -- the keys of one blob stand in the order in which they are tried
     sealed BLOB NOT NULL,          -- the blob's sealed hash, as a multihash
     wrapped_key BLOB NOT NULL,     -- the wrapped blob key, in canonical CBOR
-    PRIMARY KEY (sealed, wrapped_key)
-) WITHOUT ROWID;
+    says INTEGER NOT NULL,         -- 0 if it was not opened yet, 1 a content's, 2 new text's, 3 a secret one
+    content INTEGER,               -- the number of the content or the new text it names: below
+    version INTEGER                -- the number of the version that the new text was made for
+);
+CREATE INDEX blob_keys_by_blob ON blob_keys (substr(sealed, 3, 8));
+CREATE INDEX blob_keys_by_content ON blob_keys (content) WHERE content IS NOT NULL;
+CREATE INDEX blob_keys_by_version ON blob_keys (version) WHERE version IS NOT NULL;
+CREATE INDEX blob_keys_by_kind ON blob_keys (says) WHERE says <> 1;
 
 CREATE TABLE verified_blobs (
     sealed BLOB PRIMARY KEY,       -- the sealed hash of a blob the replica holds
@@ -395,9 +450,16 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **The change key.** The ID of a change tells the nonce that its key is wrapped with ([Log](log.md#1-changes)), so `key` holds only the ciphertext of the wrapped key's envelope, where that is the one wrapped key of the change that the replica keeps. Otherwise `key` is null, and `change_keys` holds every wrapped key of the change as it came. So it is for a change that waits for its parents, and for a key wrapped under another nonce, as earlier programs did, until the space key is there: the replica then wraps it anew, and it goes into its row.
 
+**The keys of blobs.** A replica opens the wrapped key of a blob ([Log](log.md#6-blob-keys)) when it needs the blob, so its row says what it found in the key when it took it in. `says` is the kind of the key. `content` stands for the content hash in it, and `version` for that of the version, where the key names one. Of a secret blob key, the row says no more than its kind.
+
+A hash is stood for by a number: the first 8 bytes, as a signed big-endian integer, of `BLAKE3-keyed-hash(key, kind || hash)`. The byte `kind` is 1 for a content, 2 for new text and 3 for a version, the hash is a multihash, and the key is derived from the replica's storage key with the context `nibkeep 2026-12 claims of blob keys`. With the storage key whose bytes are 0, 1, …, 31, the number of the content `nibkeep` is `-6171108828112545467`.
+
+- **A number only leads to blobs.** The replica opens the keys of each blob that it finds, and compares the hashes in them. So a wrong number may hide a copy until the next check, but never gives another content.
+- **What the table shows** to someone who has the file without the replica's keys: which blobs are of secret fields or of new text, as the length of a wrapped key shows anyway, and which blobs hold the same content. It does not show which content that is, not even to someone who guesses it, as the numbers take the storage key.
+
 **Finding a change by its ID** goes through the index of the first 8 bytes, then compares the whole ID, so changes made to start alike cost time and nothing else.
 
-**Saving.** A replica saves every change it accepts or keeps waiting, with the sealed payload, recipe and wrapped keys it keeps and what became of it, before the operation that brought it returns, one operation per transaction. A change that waits for its parents is a row of `waiting`; accepted, it moves to `changes` and gets its number. Rejected for good, it is deleted with its keys. When something of an accepted change's row changes later, as when its payload or key arrives, its operations are applied, or a decision on whether it counts changes, a row of `later` names it, so that a state file learns of it ([section 5](#5-the-state-file)). A program that opens the space alone deletes the rows of `later` that the state file covered as it was last closed. Whoever makes a log file has it number these rows from a random number below 2^40 on, by a row for `later` in SQLite's table `sqlite_sequence`: so a state file from before the log file was written anew, as by a repair, is told not to go with it. `wrapped_keys` and `blob_keys` hold exactly the wrapped keys the replica keeps: keys it drops as bad are deleted there too.
+**Saving.** A replica saves every change it accepts or keeps waiting, with the sealed payload, recipe and wrapped keys it keeps and what became of it, before the operation that brought it returns, one operation per transaction. A change that waits for its parents is a row of `waiting`; accepted, it moves to `changes` and gets its number. Rejected for good, it is deleted with its keys. When something of an accepted change's row changes later, as when its payload or key arrives, its operations are applied, or a decision on whether it counts changes, a row of `later` names it, so that a state file learns of it ([section 5](#5-the-state-file)). A program that opens the space alone deletes the rows of `later` that the state file covered as it was last closed. Whoever makes a log file has it number these rows from a random number below 2^40 on, by a row for `later` in SQLite's table `sqlite_sequence`: so a state file from before the log file was written anew, as by a repair, is told not to go with it. `wrapped_keys` and `blob_keys` hold exactly the wrapped keys the replica keeps: keys it drops as bad are deleted there too. Whatever changes the keys of a blob writes all of its rows anew.
 
 **Purging.** When a change that purges changes, statements or blobs is accepted, the sealed payloads, recipes and wrapped keys it destroys are deleted in the same transaction, and the write-ahead log is then checkpointed and truncated, so no copy remains in the files. If another program reading the database holds this up, the replica retries at each later save, and tells whether copies may remain.
 
@@ -407,13 +469,13 @@ The formats of changes, sealed payloads, recipes, wrapped change keys, wrapped k
 
 **Reading.** A replica reads a change from the log file as needed, checking its tag and stored ID each time. It trusts what it decided on accepting the change, which the row records, and never rechecks that or the signature; checking the library does. A change whose tag fails means the file was damaged or tampered with, and whatever was reading it fails rather than guess. So without the replica's unlocked keys, someone who can write the file cannot add or change a change, whatever space keys they hold, even keys of earlier epochs kept by a replica removed from the space.
 
-**Opening.** Opening the log file takes the waiting changes into memory, with the wrapped keys of statements and blobs, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. The rest is read as needed, so opening takes a time that depends on how many wrapped keys the space has and on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on how many changes it has.
+**Opening.** Opening the log file takes the waiting changes into memory, and resumes the space's clock from the latest timestamp of the heads, which no accepted change is later than, so the clock is not stored. Of the wrapped keys, it reads those of blobs that the replica could not open before. With the secrets unlocked, it opens the secret statements and the secret keys of blobs too, which stay in memory until the secrets are locked. The rest is read as needed. So with the secrets locked, opening takes a time that depends on what changed since the state file last caught up ([section 5](#5-the-state-file)), not on how much the space holds.
 
 Checking the library, as `nib verify` does, also checks every change's signature, which finds even a forged one under a valid tag.
 
 Tags vouch for each change alone, not for the log as a whole: someone who can write the file can still delete changes or put back an older copy of it, unnoticed on opening. Changes that build on a deleted one wait for it, and the replica gets it again, with every change it lacks, from the space's other replicas when it syncs.
 
-**Checking.** The holder of the sync role reads every log file in full once a round ([Sync](sync.md#5-the-sync-role)): SQLite's `PRAGMA integrity_check`; each change, built again from its row, against its tag and stored ID, which covers its payload, key and recipe where the row leaves out their hashes, and the payload and key against the hashes where it does not; a `status` from 0 to 3, `depth` one more than its deepest parent's, and every parent there with a smaller number, among the changes that its line says it builds on; and every row of `waiting`, `recipes`, `change_keys`, `wrapped_keys`, `blob_keys`, `kept`, `accounts` and `backup_accounts`, which must decode. A read that finds damage, there or anywhere else, marks the space for a repair (below).
+**Checking.** The holder of the sync role reads every log file in full once a round ([Sync](sync.md#5-the-sync-role)): SQLite's `PRAGMA integrity_check`; each change, built again from its row, against its tag and stored ID, which covers its payload, key and recipe where the row leaves out their hashes, and the payload and key against the hashes where it does not; a `status` from 0 to 3, `depth` one more than its deepest parent's, and every parent there with a smaller number, among the changes that its line says it builds on; and every row of `waiting`, `recipes`, `change_keys`, `wrapped_keys`, `blob_keys`, `kept`, `accounts` and `backup_accounts`, which must decode. In a file that is whole, it then opens every key of a blob with the keys it has. It deletes one that does not open, as a sync brings a good one, and writes anew the rows that do not say what their keys do. `nib verify` does so too, and names the blobs. A read that finds damage, there or anywhere else, marks the space for a repair (below).
 
 **Marks.** A program that finds a space's log file or state file damaged writes the file `damage` in the space's folder, so that a program that has the space alone repairs it, whichever program found it: `log` in ASCII for the log file, or `state` for the state file, which it writes only where there is no mark. A mark that says anything else, as one cut short, asks for the repair of the log file. A repair of the log file deletes the mark, and a state file made anew deletes a mark that says `state`. Where it cannot write the mark, the program keeps it in memory, for a repair of its own.
 
@@ -425,6 +487,7 @@ Tags vouch for each change alone, not for the log as a whole: someone who can wr
 - It makes the new file in `tmp/repair/` and puts it in place as a repair does, without a state file, which is made anew.
 - Every change goes in, in the order of time, with the status and depth that it had. No signature is checked again, as each tag vouches for its change.
 - The keys that the replica's space keys open are wrapped anew, so that they go into their rows.
+- `blob_keys` had the first two columns after `k` alone. Each key goes in with what it says, as far as the replica opens it.
 - The other tables are copied. A change in `kept` gets `null` for its recipe.
 
 While another program has the space open, the space does not open. If a row does not read, the file stays as it is and the space is marked for a repair, which reads both layouts, and writes the file anew from what reads.

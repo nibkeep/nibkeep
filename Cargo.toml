@@ -83,7 +83,7 @@ hpke = { version = "0.14.1", default-features = false, features = ["alloc", "cha
 icu_locale = "2.3"
 # Connections between replicas: QUIC with TLS, through the relays that replicas state, without
 # port mapping or metrics (technical design: sync between devices).
-iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 # The keys and IDs of iroh's endpoints, which a relay lists, without the rest of iroh.
 iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 # nibrelay's server: iroh's relay protocol, QUIC address discovery and certificates from
@@ -104,13 +104,7 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 # (technical design: places).
 ignore = "0.4.25"
 keyring-core = "1.0"
-# libc 0.2.190 keeps routing constants and in6_ifreq to macOS, while netdev 0.46, which
-# nibkeep-net uses itself, and netwatch 0.19, under iroh, use them on iOS too, which then does
-# not build. So libc is held at 0.2.189 on every platform, through nibkeep-net. No upstream
-# issue was found on 2026-10-27. The hold can go once `cargo check --target aarch64-apple-ios
-# -p netdev@0.46.3 -p netwatch`, which CI runs, builds with the newest libc. Meanwhile `cargo
-# update --verbose` shows crates kept back because they need a newer libc.
-libc = "=0.2.189"
+libc = "0.2"
 # The ML-KEM-768 half of TLS's key exchange, X25519MLKEM768, which ring lacks (technical
 # design: sync between devices). X-Wing's ML-KEM is this crate too.
 ml-kem = { version = "0.3.2", default-features = false, features = ["hazmat", "zeroize"] }
@@ -120,7 +114,7 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "ze
 # lookup does not offer (technical design: finding replicas).
 mdns-sd = { version = "0.21.6", default-features = false }
 # The interfaces of the home network, which replicas announce themselves on.
-netdev = { version = "0.46.3", default-features = false, features = ["gateway"] }
+netdev = { version = "0.48.1", default-features = false, features = ["gateway"] }
 negentropy = { version = "0.5.2", default-features = false }
 libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 nom-exif = "3.8"
@@ -159,6 +153,9 @@ unicode-normalization = "0.1.25"
 # rustix also has Linux's and Apple's renames that replace nothing (technical design: places).
 file-id = "0.2.3"
 md-5 = { version = "0.11", default-features = false }
+# Hearing of changes in the folders of live places on Linux and macOS (technical design: live
+# places); Windows' own call is in nibkeep-drives.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 winreg = "0.56"
@@ -168,8 +165,8 @@ uuid = "1.28"
 wasmtime = { version = "48.0.10", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
 windows-native-keyring-store = { version = "1.1", default-features = false }
 xaes-256-gcm = { version = "0.1", default-features = false, features = ["zeroize"] }
-secret-service = { version = "5.2", default-features = false, features = ["rt-async-io-crypto-rust"] }
-zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "6.0", default-features = false, features = ["rt-default", "crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0", default-features = false, features = ["rt-default", "crypto-rust"] }
 zeroize = "1.8"
 # The compression of blobs and recipes (specification: cryptography, sealed blobs): the C
 # library, built from its source as SQLite is, without its older formats.
@@ -198,7 +195,7 @@ x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # the pseudo-console it asks on, with a clipboard of the tests' own; and the drives under a
 # volume and their partition tables, and the rename that replaces nothing, which
 # nibkeep-drives has.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

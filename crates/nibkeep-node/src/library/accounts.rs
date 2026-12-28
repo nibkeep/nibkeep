@@ -1364,7 +1364,7 @@ impl Library {
 				_ => None,
 			});
 		let members: Vec<EntityId> = state.merged(file)?.into_iter().collect();
-		let sealed = self.sealed_sources(space, content)?;
+		let sealed = self.space(space)?.sealed_sources(content)?;
 		let known = |checked: u64| Some(checked).filter(|checked| *checked > 0);
 		let mut found: BTreeMap<usize, CopyHeld> = (copies.sealed_on(&sealed).into_iter())
 			.map(|(disk, checked)| {
@@ -1398,29 +1398,6 @@ impl Library {
 				counts: latest
 					.get(&disk)
 					.is_some_and(|checked| *checked >= copies.since),
-			})
-			.collect())
-	}
-
-	/// What every replica of the space reads a content from: for each content that it takes,
-	/// itself or those that its recipe names, the sealed hashes of the ordinary copies whose
-	/// keys this replica holds. A replica that holds one of each can read it.
-	pub(crate) fn sealed_sources(
-		&self,
-		space: SpaceId,
-		content: Option<Hash>,
-	) -> Result<Vec<Vec<Hash>>, NodeError> {
-		let Some(content) = content else {
-			return Ok(Vec::new());
-		};
-		let open = self.space(space)?;
-		let log = open.stored.log();
-		let sources = open.stored.sources_of(&content, &open.keys)?;
-		Ok((sources.iter())
-			.map(|source| {
-				let own = (log.blob_keys(source)).filter(|(sealed, _)| !log.is_secret_blob(sealed));
-				let copies = own.chain(log.text_keys(source));
-				copies.map(|(sealed, _)| *sealed).collect()
 			})
 			.collect())
 	}

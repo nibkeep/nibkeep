@@ -8,7 +8,7 @@ use nibkeep_keys::KeysError;
 use nibkeep_log::LogError;
 use nibkeep_model::{DefinitionError, FieldName, TypeName};
 use nibkeep_net::NetError;
-use nibkeep_store::StoreError;
+use nibkeep_store::{SaveId, StoreError};
 use nibkeep_sync::SyncError;
 
 /// Why the engine could not do something.
@@ -305,22 +305,24 @@ pub enum NodeError {
 	CheckedOut(PathBuf),
 	/// A file to add that is in a place on this device, whose commits record it
 	/// (technical design: places by commits).
-	#[error("{} is in a folder kept by commits, which record it", .0.display())]
+	#[error("{} is in a place on this device, which records it", .0.display())]
 	InFolder(PathBuf),
 	/// A folder that this device keeps no copy of.
 	#[error("this device keeps no copy of the folder {0}")]
 	NoPlaceHere(String),
-	/// A folder to make a place that is in one on this device, or holds one: a place is never
-	/// inside another.
-	#[error("{} is in a folder kept by commits, or holds one, and one is never inside another", .0.display())]
+	/// A folder on the disk to make a place that is in one, or holds one: on the disk, a place
+	/// is never inside another.
+	#[error("{} is in a place on this device, or holds one, and on the disk one is never inside another", .0.display())]
 	PlaceInPlace(PathBuf),
-	/// A folder to keep on this device that is in one it keeps already, here, or holds it: a
-	/// folder is on a device once.
-	#[error(
-		"this device keeps {} by commits already, which holds the folder or is in it, and a folder is on a device once",
-		.0.display()
-	)]
-	OnceHere(PathBuf),
+	/// What holds a folder that has a place of its own on this device, at this path and there,
+	/// to delete from another place: deleting it would take it from its own place too.
+	#[error("{path} has a place of its own, {}, so delete it there", .own.display())]
+	OwnPlace {
+		/// Its path in the other place.
+		path: String,
+		/// Its own place.
+		own: PathBuf,
+	},
 	/// A folder to make a place that holds a Git repository, which commits record as a
 	/// reference to its remotes rather than file by file.
 	#[error(
@@ -348,6 +350,25 @@ pub enum NodeError {
 		if .0.len() == 1 { "it" } else { "them" }
 	)]
 	PlaceUnsettled(Vec<String>),
+	/// A place to take off this device while changes in it are not recorded, by path.
+	#[error("changes at {} are not recorded in the space yet", .0.join(", "))]
+	PlaceNotRecorded(Vec<String>),
+	/// A place by commits, which nothing keeps in step by itself: a commit records what
+	/// changed in it, and a pull writes what arrived.
+	#[error("the place of {0} on this device is kept by commits, not live")]
+	PlaceNotLive(String),
+	/// A live place, whose saves are recorded as versions.
+	#[error("the place of {0} on this device is live, not by commits")]
+	PlaceLive(String),
+	/// A folder of the disk for files that take no space until a program opens them, which no
+	/// app has registered for that with the system, or registers no more; or a system that has
+	/// no such files.
+	#[error("no app shows files on demand in {} now, so nothing in it is recorded or written", .0.display())]
+	NotOnDemand(PathBuf),
+	/// A place to keep whole on the disk, or by commits, where files have no content on the disk
+	/// yet.
+	#[error("files in {} have no content on this disk; have the app keep them here first", .0.display())]
+	PlaceOnDemand(PathBuf),
 	/// A path of a folder to settle where its copy has no conflict.
 	#[error("{0} has no conflict to settle")]
 	NothingToSettle(String),
@@ -443,6 +464,16 @@ pub enum NodeError {
 	/// A revision that the space does not have.
 	#[error("the folder has no revision {0}")]
 	NoRevision(String),
+	/// A save that this device does not keep, or no longer, or that holds no file.
+	#[error("this device keeps no save {0} of a file")]
+	NoSave(SaveId),
+	/// A save that no other device told this one of, or tells of no more, or whose content has
+	/// not come.
+	#[error("this device holds no save {0} of that other device, or its content is yet to come")]
+	NoSaveOf(SaveId),
+	/// A save of a secret file, sealed for secrets that this device set up anew since.
+	#[error("this device's secrets were set up anew since save {0} was kept, and do not open it")]
+	SealedBefore(SaveId),
 	/// A file of a folder whose version is no text, for what reads lines.
 	#[error("{0} is not text")]
 	NotText(String),

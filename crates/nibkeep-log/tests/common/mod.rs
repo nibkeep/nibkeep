@@ -9,9 +9,7 @@ use nibkeep_crypto::{EncryptionKey, SigningKey};
 use nibkeep_governance::{Listing, encryption_key_text};
 use std::collections::BTreeSet;
 
-use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, SpaceKeys, WrappedKey,
-};
+use nibkeep_log::{Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, SpaceKeys};
 use nibkeep_model::storage::Infallibly;
 use nibkeep_model::{FieldName, Operation, Statement, Value, fields};
 use nibkeep_testkit::TestRng;
@@ -113,12 +111,7 @@ impl Device {
 
 	/// Receives the wrapped record keys of `other`.
 	pub(crate) fn receive_keys_from(&mut self, other: &Device, keys: &SpaceKeys) {
-		let wrapped: Vec<(StatementId, WrappedKey)> = other
-			.log
-			.wrapped_keys()
-			.map(|(statement, wrapped)| (statement, wrapped.clone()))
-			.collect();
-		for (statement, wrapped) in wrapped {
+		for (statement, wrapped) in other.log.wrapped_keys().infallible() {
 			self.log
 				.receive_wrapped_key(statement, wrapped, keys)
 				.expect("keeps the key");

@@ -133,6 +133,62 @@ fn write_seeds() {
 	}
 	write_crypto_seeds();
 	write_account_seeds();
+	write_drafts_seeds();
+}
+
+/// Records of drafts, one of a file and a link, and an empty one, sealed with the space key that
+/// the log target opens them with.
+fn write_drafts_seeds() {
+	use nibkeep_base::{EntityId, Hash, SpaceId};
+	use nibkeep_crypto::{Key, SigningKey};
+	use nibkeep_log::drafts::{Draft, DraftContent, DraftPart, DraftsOf, DraftsRecord};
+	use nibkeep_testkit::TestRng;
+
+	let mut rng = TestRng::new("fuzz seeds, drafts");
+	let signing = SigningKey::from_bytes(&[8; 32]);
+	let edited = Draft {
+		number: 12,
+		at: 1_762_000_000_000,
+		folder: EntityId::from_bytes([4; 16]),
+		path: "docs/plan.md".to_owned(),
+		entity: Some(EntityId::from_bytes([3; 16])),
+		executable: false,
+		content: DraftContent::File {
+			content: Hash::of(b"a plan"),
+			length: 6,
+			part: DraftPart {
+				sealed: Hash::of(b"a sealed plan"),
+				size: 120,
+				key: Key::from_slice(&[9; 32]).expect("32 bytes"),
+			},
+		},
+		from: vec![Hash::of(b"an older plan")],
+	};
+	let link = Draft {
+		number: 13,
+		path: "current".to_owned(),
+		entity: None,
+		content: DraftContent::Link("docs/plan.md".to_owned()),
+		from: Vec::new(),
+		..edited.clone()
+	};
+	let of = DraftsOf {
+		space: SpaceId::from_bytes([5; 16]),
+		replica: signing.id(),
+	};
+	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/log");
+	for (name, drafts) in [("drafts", &[edited, link][..]), ("drafts-none", &[])] {
+		let record = DraftsRecord::issue(
+			(SpaceId::from_bytes([2; 16]), &nibkeep_fuzz::space_keys()),
+			&signing,
+			of,
+			(1_762_000_000_000, drafts),
+			&mut rng,
+		);
+		let mut seed = vec![7];
+		seed.extend(record.to_bytes());
+		fs::write(directory.join(name), seed).expect("writes the seed");
+	}
 }
 
 /// Pages of accounts of copies, of each kind, sealed with the space key that the log target
@@ -354,10 +410,9 @@ fn log_seed_parcels() -> (
 	let sealed = secrets
 		.commit(&author, &keys, vec![password], wall, &mut rng)
 		.expect("commits");
-	let record_key = secrets
-		.wrapped_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, record_key) = (secrets.wrapped_keys())
+		.expect("reads")
+		.pop()
 		.expect("a record key");
 	parcels.push(Ok(sealed.clone()));
 	let purged = *sealed
@@ -378,10 +433,9 @@ fn log_seed_parcels() -> (
 			&mut rng,
 		)
 		.expect("adds the key");
-	let blob_key = blobs
-		.wrapped_blob_keys()
-		.map(|(_, key)| key.clone())
-		.next()
+	let (_, blob_key) = (blobs.wrapped_blob_keys())
+		.expect("reads")
+		.pop()
 		.expect("a blob key");
 	parcels.push(blobs.purge_blob(&author, &keys, &content, wall, &mut rng));
 	// A change that purges another, and one that governs and purges, which is refused.

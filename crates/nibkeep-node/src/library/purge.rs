@@ -468,6 +468,9 @@ impl Library {
 		// content first, so that no copy of it anywhere in them is committed again.
 		let contents: BTreeSet<Hash> = contents.iter().copied().collect();
 		let _ = self.note_purged(space, (&contents, of_secrets));
+		if !of_secrets {
+			let _ = self.purge_drafts(space, &contents, rng);
+		}
 		// The state was made anew, with every commit to look at.
 		self.settle_commits(space);
 		let deleted = self

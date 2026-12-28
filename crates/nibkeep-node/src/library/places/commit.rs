@@ -9,33 +9,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::name_of_change;
 use nibkeep_log::ChangeId;
 use nibkeep_model::storage::Statements;
-use nibkeep_model::{FieldName, Name, Operation, State, Statement, Value, fields};
+use nibkeep_model::{FieldName, Name, Operation, State, Statement, TypeName, Value, fields};
 use nibkeep_std::{
-	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, PARENT_FOLDER,
-	PARTS, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE, SYMBOLIC_LINK, UP_TO,
+	BUILDS_ON, CONTENT, EXECUTABLE, FILE, FOLDER, LINK_TARGET, MEDIA_TYPE, MESSAGE, MODIFIED,
+	PARENT_FOLDER, PARTS, PHOTO, REVISION, REVISION_OF, SECRET_CONTENT, SECRET_FILE, SIZE,
+	SYMBOLIC_LINK, UP_TO, VIDEO,
 };
-use nibkeep_store::Before;
+use nibkeep_store::{Before, StoreError};
+use nibkeep_time::Edtf;
 
 use super::compare::{Pending, PendingFolder, folder_changes, is_executable};
-use super::index::{Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
+use super::index::{Arrivals, Entry, HeldFolder, Index, Kept, Taken, Taking, Version};
 use super::layout::{Layout, is_at_or_within, is_within, renamed};
 use super::locate::{Located, located};
-use super::repositories::{Plan, Scope};
+use super::pace::Turn;
+use super::repositories::{GitRepository, Plan, Scope};
+use super::saves::Became;
 use super::state::{FolderState, split};
-use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
-use super::{Change, Commit, Committed, PlaceChange, Purged};
+use super::walk::{Found, FoundKind, Number, SavedFile, look, nanos, open_found};
+use super::{Change, Commit, Committed, PlaceChange, Purged, on_demand, saves};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::entities::NewValue;
-use crate::library::files::HEAD;
+use crate::library::files::{HEAD, Sniffing, moment};
+use crate::library::media::{self, MediaFacts};
 use crate::library::policies;
+use crate::library::thumbnails::is_picture;
 
 /// What a commit records first where it makes a place, once the lock is held and the types are
 /// installed.
@@ -49,8 +55,12 @@ pub(super) struct Founding {
 	pub(super) kept: Kept,
 }
 
+/// How long before a version is recorded its file may have been modified for the version's own
+/// time to say when, in nanoseconds.
+const LATELY_NANOS: i64 = 60_000_000_000;
+
 /// A change to a file or a link, with what sealing its copy found, if it was sealed.
-type ToRecord = (Pending, Option<Sealed>);
+pub(super) type ToRecord = (Pending, Option<Sealed>);
 
 /// What records a change to a file or a link: the entity it leaves at its path, if it leaves
 /// one, and the operations.
@@ -58,9 +68,9 @@ type Records = (Option<EntityId>, Vec<Operation>);
 
 /// What a commit takes of what changed in a place.
 pub(super) struct Takes {
-	files: Vec<ToRecord>,
-	folders: Vec<PendingFolder>,
-	repositories: Plan,
+	pub(super) files: Vec<ToRecord>,
+	pub(super) folders: Vec<PendingFolder>,
+	pub(super) repositories: Plan,
 }
 
 impl Takes {
@@ -79,8 +89,11 @@ pub(super) struct Written {
 	recording: Recording,
 	folders: Vec<PendingFolder>,
 	repositories: Plan,
-	/// The commit, unless nothing was left to record.
+	/// The commit, unless nothing was left to record, or it was of a live place.
 	saved: Option<Saved>,
+	/// Of a live place, the last changes of the space once it was saved, if nothing came
+	/// into the space since the copy was compared.
+	pub(super) up_to: Option<BTreeSet<ChangeId>>,
 }
 
 impl Written {
@@ -182,10 +195,11 @@ impl Library {
 		if founding.is_none() {
 			self.take_compared(space, folder, &index, (&state, &compared))?;
 		}
+		let found = &compared.repositories;
 		let repositories = self.repositories_to_commit(
 			space,
 			(folder, root, &index),
-			(&compared.repositories, commit),
+			(found, commit.described(found), commit),
 			(&state, &compared.layout),
 			rng,
 		)?;
@@ -195,6 +209,7 @@ impl Library {
 		}
 		// Whether the space holds what the copy lacks, which the commit then says.
 		let behind = compared.is_behind();
+		let mut edits = saves::edits_in(&compared);
 		let mut pending = std::mem::take(&mut compared.pending);
 		let folders = std::mem::take(&mut compared.folders_pending);
 		self.add_made_secret(root, (&state, &compared.layout, commit), &mut pending);
@@ -211,7 +226,7 @@ impl Library {
 		let whole = whole || (commit.takes_all() && commit.force && compared.skipped.is_empty());
 		// What each change records, sealed into the store first.
 		let files = self.sealing_together(space, |library| {
-			library.seal_copies(space, chosen, &purged, (wall_millis, rng))
+			library.seal_copies(space, chosen, (&purged, None), (wall_millis, rng))
 		})?;
 		let taking = Takes {
 			files,
@@ -229,6 +244,7 @@ impl Library {
 			purged: &purged,
 			read_at: compared.read_at,
 			behind,
+			live: false,
 		};
 		let written = self.save_taken(
 			space,
@@ -244,6 +260,18 @@ impl Library {
 		if whole {
 			index.know(folder)?;
 		}
+		// What it leaves is still the person's to commit.
+		edits.retain(|edit| {
+			!committed
+				.changes
+				.iter()
+				.any(|change| change.path == edit.path)
+		});
+		if commit.takes_all() {
+			let left = edits.iter().map(|edit| edit.path.as_str()).collect();
+			self.all_recorded_but(folder, &left);
+		}
+		self.keep_edits((space, folder, &index), edits, &compared);
 		committed.left = left;
 		Ok(committed)
 	}
@@ -278,7 +306,7 @@ impl Library {
 			None => (None, Vec::new(), None),
 		};
 		let is_new = kept.is_some();
-		let (recording, saved) = self.batch_whole(space, |library| {
+		let (recording, saved, up_to) = self.batch_whole(space, |library| {
 			let now = if is_new {
 				None
 			} else {
@@ -290,6 +318,13 @@ impl Library {
 				if !behind.is_empty() {
 					return Err(NodeError::PlaceStale(behind));
 				}
+			}
+			let kinds: BTreeSet<TypeName> = (files.iter())
+				.filter_map(|(_, sealed)| sealed.as_ref()?.media.kind.clone())
+				.collect();
+			if !kinds.is_empty() {
+				let kinds: Vec<TypeName> = kinds.into_iter().collect();
+				library.install_standard(space, &kinds, wall_millis, rng)?;
 			}
 			let mut recording = library.record_parts(
 				space,
@@ -304,8 +339,16 @@ impl Library {
 			if !records.is_empty() {
 				library.commit(space, records, wall_millis, rng)?;
 			}
+			if place.live {
+				// Every save is a change by itself, and no commit names them.
+				for (_, operations) in parts {
+					library.commit(space, operations, wall_millis, rng)?;
+				}
+				let heads = library.space(space)?.stored.log().heads()?;
+				return Ok((recording, None, now.is_none().then_some(heads)));
+			}
 			if parts.is_empty() {
-				return Ok((recording, None));
+				return Ok((recording, None, None));
 			}
 			if !is_new {
 				index.about_to_record(folder)?;
@@ -318,10 +361,10 @@ impl Library {
 				(parts, place.commit.cut_after),
 				(wall_millis, rng),
 			)?;
-			Ok((recording, Some(saved)))
+			Ok((recording, Some(saved), None))
 		})?;
 		if let Some(kept) = kept {
-			index.keep_place(folder, &kept)?;
+			index.keep_place(space, folder, &kept)?;
 		}
 		self.settle_commits(space);
 		self.migrate_quietly(space, wall_millis, rng);
@@ -330,6 +373,7 @@ impl Library {
 			folders,
 			repositories,
 			saved,
+			up_to,
 		})
 	}
 
@@ -347,6 +391,7 @@ impl Library {
 			folders,
 			repositories,
 			saved,
+			up_to: _,
 		} = written;
 		let mut committed = Committed {
 			unprotected: unprotected(&recording.files, state, place.purged),
@@ -418,21 +463,24 @@ impl Library {
 			folder,
 			&Taking {
 				renamed: &moved,
+				named: &[],
 				removed: &removed,
 				set: &set,
 				folders: Some(&after.held),
 				taken: taken.as_ref(),
 			},
 		)?;
+		index.note_pictures(space, &pictures(&recording.files))?;
 		index.forget_conflicts(folder, &settled)?;
 		self.note_secret_versions(space, (folder, index), secrets)?;
+		self.note_became(folder, &became(&recording.files));
 		hold(index, folder, &repositories, (&after, &moved))?;
+		committed.repositories = (repositories.changes.iter())
+			.map(|changed| changed.change.clone())
+			.collect();
 		if let Some(saved) = saved {
 			committed.revision = Some(saved.revision);
 			committed.parts = saved.parts;
-			committed.repositories = (repositories.changes.iter())
-				.map(|changed| changed.change.clone())
-				.collect();
 		}
 		Ok(committed)
 	}
@@ -443,7 +491,7 @@ impl Library {
 	/// locked or not set up, the commit asks for it. Where this replica may not set them up,
 	/// as for a member who is no admin, the commit fails as setting them up does, unless it
 	/// leaves its secret files.
-	fn secrets_for_commit(
+	pub(super) fn secrets_for_commit(
 		&mut self,
 		space: SpaceId,
 		chosen: &[Pending],
@@ -643,16 +691,21 @@ impl Library {
 	}
 
 	/// Seals the copies of the changes chosen into the store; a copy that changed or went since
-	/// it was looked at, or holds purged content, is left for the next commit.
-	fn seal_copies(
+	/// it was looked at, or holds purged content, is left for the next commit. In a live
+	/// place, each is read as [`SavedFile`] does, and once the `turn` is over, the rest is left
+	/// too, but for the first.
+	pub(super) fn seal_copies(
 		&mut self,
 		space: SpaceId,
 		chosen: Vec<Pending>,
-		purged: &Purged,
+		(purged, turn): (&Purged, Option<Turn<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Vec<ToRecord>, NodeError> {
 		let mut files = Vec::with_capacity(chosen.len());
 		for pending in chosen {
+			if !files.is_empty() && turn.is_some_and(|turn| turn.is_over()) {
+				break;
+			}
 			let seals = match &pending.change {
 				Change::New | Change::Edited | Change::Unknown => true,
 				// A move of a copy whose content settles a clash records that content too.
@@ -672,7 +725,7 @@ impl Library {
 						}
 						_ => None,
 					};
-					match self.seal_copy(space, at, (secret, before), (wall_millis, rng)) {
+					match self.seal_copy(space, at, (secret, before, turn), (wall_millis, rng)) {
 						Ok(sealed) if !purged.contains(&sealed.hash, secret) => Some(sealed),
 						// A copy that changed or went since it was looked at, as an editor's
 						// files do, is left for the next commit, and so is purged content.
@@ -690,7 +743,7 @@ impl Library {
 	/// Adds, for each path that the commit makes secret where the space holds an ordinary file
 	/// whose copy is unchanged, the change that makes it a secret file; a changed copy has its
 	/// change already.
-	fn add_made_secret(
+	pub(super) fn add_made_secret(
 		&self,
 		root: &Path,
 		(state, layout, commit): (&FolderState, &Layout, &Commit<'_>),
@@ -732,23 +785,17 @@ impl Library {
 	}
 
 	/// What a commit records of the Git repositories `found` in a place's copy, of those it
-	/// chose, if `nib` read what Git says of them; nothing otherwise.
-	fn repositories_to_commit(
+	/// chose, if Git was read, which `described` them; nothing otherwise.
+	pub(super) fn repositories_to_commit(
 		&self,
 		space: SpaceId,
 		(folder, root, index): (EntityId, &Path, &Index),
-		(found, commit): (&[String], &Commit<'_>),
+		(found, described, commit): (&[String], Option<Vec<GitRepository>>, &Commit<'_>),
 		(state, layout): (&FolderState, &Layout),
 		rng: &mut impl CryptoRng,
 	) -> Result<Plan, NodeError> {
-		let read;
-		let described = match commit.repositories {
-			None => return Ok(Plan::default()),
-			Some(super::Repositories::Given(given)) => given,
-			Some(super::Repositories::Read(reading)) => {
-				read = reading(found);
-				read.as_slice()
-			}
+		let Some(described) = described else {
+			return Ok(Plan::default());
 		};
 		let apart = self.apart();
 		let scope = Scope {
@@ -758,7 +805,7 @@ impl Library {
 			state,
 			layout,
 		};
-		self.plan_repositories(space, (folder, index, &scope), (found, described), rng)
+		self.plan_repositories(space, (folder, index, &scope), (found, &described), rng)
 	}
 
 	/// Seals the copy that `at` found into the store, opened as it was found, never through
@@ -770,31 +817,104 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		at: &Found,
-		(secret, before): (bool, Option<Before<'_>>),
+		(secret, before, turn): (bool, Option<Before<'_>>, Option<Turn<'_>>),
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<Sealed, NodeError> {
+		if at.away
+			&& !secret
+			&& let Some(sealed) = self.sealed_elsewhere(space, at)?
+		{
+			return Ok(sealed);
+		}
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let file = open_found(at).map_err(NodeError::file(&at.on_disk))?;
 		let metadata = file.metadata().map_err(NodeError::file(&at.on_disk))?;
+		let file = match turn {
+			Some(turn) => SavedFile::new(at, file, turn).map_err(NodeError::file(&at.on_disk))?,
+			None => SavedFile::as_it_is(file),
+		};
 		let mut reading = Headed {
 			inner: file,
 			head: Vec::new(),
 			position: 0,
 		};
-		let (hash, size) = if let Some(before) = before {
-			self.keep_version(space, (&mut reading, before), wall_millis, rng)?
+		let sealed = if let Some(before) = before {
+			self.keep_version(space, (&mut reading, before), wall_millis, rng)
 		} else {
-			let hash = self.seal_blob(space, (&mut reading, secret), wall_millis, rng)?;
-			(hash, reading.position)
+			self.seal_blob(space, (&mut reading, secret), wall_millis, rng)
+				.map(|hash| (hash, reading.position))
+		};
+		let (hash, size) = sealed.map_err(|error| match error {
+			// Its content could not be brought now, as where no app gives it.
+			NodeError::Store(StoreError::Io(error)) if at.away => {
+				NodeError::file(&at.on_disk)(error)
+			}
+			error => error,
+		})?;
+		let media_type = infer::get(&reading.head).map(|kind| kind.mime_type().to_owned());
+		let media = if !secret && media_type.as_deref().is_some_and(is_picture) {
+			media_of(&mut reading.inner).map_err(NodeError::file(&at.on_disk))?
+		} else {
+			MediaFacts::default()
 		};
 		Ok(Sealed {
 			hash,
 			size,
 			modified: metadata.modified().ok().and_then(nanos),
 			read_at,
-			media_type: infer::get(&reading.head).map(|kind| kind.mime_type().to_owned()),
+			media_type,
+			media,
 			executable_here: at.executable,
 		})
+	}
+
+	/// What the file on demand that `at` found stands for, as if it were read, if the space
+	/// knows that content: one that an app put there, as an older version that the person
+	/// restored, or that the person took out of the place and back.
+	fn sealed_elsewhere(&self, space: SpaceId, at: &Found) -> Result<Option<Sealed>, NodeError> {
+		let Some(hash) = on_demand::content_away(at) else {
+			return Ok(None);
+		};
+		let open = self.space(space)?;
+		if !open.stored.is_known(&hash, &open.keys)? {
+			return Ok(None);
+		}
+		// What kind of file it is tells its bytes, or else the file that it was put there for,
+		// which says what a picture says of itself as long as it still has that content.
+		let mut sealed = Sealed {
+			hash,
+			size: at.size,
+			modified: at.modified,
+			read_at: nanos(SystemTime::now()).unwrap_or(0),
+			media_type: None,
+			media: MediaFacts::default(),
+			executable_here: at.executable,
+		};
+		let Some((name, _)) = on_demand::name_at(&at.on_disk) else {
+			return Ok(Some(sealed));
+		};
+		let state = open.stored.log().state();
+		let first = |field: &FieldName| -> Result<Option<Value>, NodeError> {
+			let values = state.current(name.entity, field)?;
+			Ok(values
+				.into_iter()
+				.next()
+				.map(|statement| statement.value.clone()))
+		};
+		if let Some(Value::Text(media_type)) = first(&MEDIA_TYPE)? {
+			sealed.media_type = Some(media_type);
+		}
+		if matches!(first(&CONTENT)?, Some(Value::Blob { hash: held, .. }) if held == hash) {
+			let types = state.types(name.entity)?;
+			sealed.media.kind = [PHOTO, VIDEO].into_iter().find(|kind| types.contains(kind));
+			for field in media::ABOUT_TAKING.into_iter().chain(media::ABOUT_CONTENT) {
+				sealed
+					.media
+					.values
+					.extend(first(&field)?.map(|value| (field, value)));
+			}
+		}
+		Ok(Some(sealed))
 	}
 
 	/// Adds to what a commit records its new and moved folders, each after the one it is in.
@@ -843,6 +963,7 @@ impl Library {
 			let made = HeldFolder {
 				entities: vec![entity],
 				number: folder.on_disk.as_deref().and_then(Number::of),
+				leads_to: None,
 			};
 			recording.made.insert(folder.path.clone(), made);
 		}
@@ -863,7 +984,7 @@ impl Library {
 		// The entity it changes, if it is still in the folder.
 		let existing = pending
 			.entity
-			.filter(|entity| state.by_entity.contains_key(entity));
+			.filter(|entity| pending.gone || state.by_entity.contains_key(entity));
 		let is_link = |entity: EntityId| -> Result<bool, NodeError> {
 			Ok(space_state.types(entity)?.contains(&SYMBOLIC_LINK))
 		};
@@ -882,9 +1003,10 @@ impl Library {
 		);
 		let name = split(&pending.path).1;
 		// A file deleted before at the path, of the kind that is there now: it is that file
-		// again, with its history.
+		// again, with its history; but no other at the path of one that is there.
 		let mut again = None;
 		if let Some(deleted) = state.deleted.get(&pending.in_space)
+			&& !pending.stale
 			&& state.is_secret(deleted.entity) == secret
 			&& is_link(deleted.entity)? == found_is_link
 		{
@@ -918,7 +1040,9 @@ impl Library {
 			}
 			(Change::Deleted | Change::Moved { .. } | Change::Executable(_), _, _)
 			| (_, None, _) => return Ok(None),
-			(_, Some(at), Some(entity)) if same_kind && state.is_secret(entity) == secret => {
+			(_, Some(at), Some(entity))
+				if same_kind && (pending.gone || state.is_secret(entity) == secret) =>
+			{
 				let version = (at, sealed, pending);
 				operations.extend(new_version(space_state, entity, version, was, rng)?);
 			}
@@ -945,13 +1069,16 @@ impl Library {
 						FoundKind::File if secret => SECRET_FILE,
 						FoundKind::File => FILE,
 					};
+					let mut types = vec![kind];
+					types.extend(sealed.and_then(|sealed| sealed.media.kind.clone()));
 					let values = new_values(home, pending, (at, sealed), state);
-					let (made, new) = self.new_entity(space, &[kind], values, rng)?;
+					let (made, new) = self.new_entity(space, &types, values, rng)?;
 					operations.extend(new);
 					left = Some(made);
 				}
 			}
 		}
+		say_modified(sealed, &mut operations);
 		operations.extend(settling(state, pending, (existing, left), rng));
 		Ok(Some((left, operations)))
 	}
@@ -967,6 +1094,8 @@ pub(super) struct Committing<'a> {
 	pub(super) read_at: i64,
 	/// Whether the space holds what the place has not taken in.
 	pub(super) behind: bool,
+	/// Whether it is no commit, but saves of a live place, each a change by itself.
+	pub(super) live: bool,
 }
 
 impl Recorded {
@@ -1136,7 +1265,7 @@ fn came_to(
 /// Whether a copy with none of the folder's files or repositories left is to delete some: more
 /// likely a drive that is not there, or a place emptied by mistake, than all deleted on
 /// purpose.
-fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
+pub(super) fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 	compared.present == 0
 		&& compared.repositories.is_empty()
 		&& (compared
@@ -1152,7 +1281,7 @@ fn emptied(compared: &super::compare::Compared, repositories: &Plan) -> bool {
 /// The commit's changes with what is secret settled, as the space's rules and the commit's
 /// choices say, and the paths of those of secret files left, as the secrets are locked or
 /// not on this device: refused unless the commit leaves them.
-fn with_secrets(
+pub(super) fn with_secrets(
 	chosen: Vec<Pending>,
 	(state, commit): (&FolderState, &Commit<'_>),
 	unlocked: bool,
@@ -1378,6 +1507,33 @@ fn chosen(
 	Ok((chosen, folders))
 }
 
+/// The contents of the pictures that a commit recorded, but of secret files.
+fn pictures(files: &[Recorded]) -> Vec<Hash> {
+	(files.iter())
+		.filter(|one| !one.pending.secret)
+		.filter_map(|one| one.sealed.as_ref())
+		.filter(|sealed| sealed.media_type.as_deref().is_some_and(is_picture))
+		.map(|sealed| sealed.hash)
+		.collect()
+}
+
+/// What the files that a commit recorded became, by which the saves of them until then are past.
+fn became(files: &[Recorded]) -> Vec<Became> {
+	(files.iter())
+		.filter(|one| !one.pending.alone)
+		.map(|one| {
+			let sealed = one.sealed.as_ref().map(|sealed| sealed.hash);
+			Became {
+				path: one.pending.path.clone(),
+				entity: one.entity.or(one.pending.entity),
+				content: sealed.or(one.pending.hash),
+				secret: one.pending.secret,
+				was: one.made_secret,
+			}
+		})
+		.collect()
+}
+
 /// What the index holds of a path once its change is recorded, or `None` if the path holds
 /// nothing of the folder's any more.
 fn index_entry(recorded: &Recorded, state: &FolderState, read_at: i64) -> Option<Entry> {
@@ -1429,6 +1585,15 @@ fn index_entry(recorded: &Recorded, state: &FolderState, read_at: i64) -> Option
 	} else {
 		state.parts_of(entity)
 	};
+	// A save recorded is the last thing that an editor held; a move is none.
+	let arrivals = if recorded.sealed.is_some() {
+		Arrivals {
+			replaced: Vec::new(),
+			doubted: pending.doubted,
+		}
+	} else {
+		pending.arrivals.clone()
+	};
 	Some(Entry {
 		entity,
 		version,
@@ -1438,6 +1603,7 @@ fn index_entry(recorded: &Recorded, state: &FolderState, read_at: i64) -> Option
 		number: Number::of(&at.on_disk),
 		heads,
 		parts,
+		arrivals,
 	})
 }
 
@@ -1533,6 +1699,8 @@ fn new_values(
 			if let Some(media_type) = &sealed.media_type {
 				values.push(NewValue::new(MEDIA_TYPE, Value::Text(media_type.clone())));
 			}
+			let said = sealed.media.values.iter().cloned();
+			values.extend(said.map(|(field, value)| NewValue::new(field, value)));
 			if sealed.executable(at, state, pending) {
 				values.push(NewValue::new(EXECUTABLE, Value::Boolean(true)));
 			}
@@ -1580,6 +1748,7 @@ where
 				)?);
 				// The content says its length itself, which a file from before has apart.
 				operations.extend(clearing(state, entity, &SIZE)?);
+				operations.extend(saying(state, entity, &sealed.media, rng)?);
 			}
 			let media_type = sealed.media_type.clone().map(Value::Text);
 			let known = state.current(entity, &MEDIA_TYPE)?;
@@ -1603,20 +1772,98 @@ where
 	Ok(operations)
 }
 
+/// The operations that record what a new version of a photo or a video says of itself, where
+/// that is new: what it no longer says stays, and so does what a person put in place of what
+/// an earlier version said, which a program that edits the picture goes on saying.
+fn saying<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	media: &MediaFacts,
+	rng: &mut impl CryptoRng,
+) -> Result<Vec<Operation>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let mut operations = Vec::new();
+	if let Some(kind) = &media.kind
+		&& !state.types(entity)?.contains(kind)
+	{
+		let kind = Value::Text(kind.to_string());
+		operations.push(policies::assert(entity, fields::TYPE, kind, rng));
+	}
+	for (field, value) in &media.values {
+		let current = state.current(entity, field)?;
+		if current.iter().map(|known| &known.value).eq([value]) {
+			continue;
+		}
+		if !media::ABOUT_CONTENT.contains(field) && has_said(state, entity, (field, value))? {
+			continue;
+		}
+		operations.push(replacing(state, entity, field.clone(), value.clone(), rng)?);
+	}
+	Ok(operations)
+}
+
+/// Whether a field of an entity has or had a value.
+fn has_said<S: Statements>(
+	state: &State<S>,
+	entity: EntityId,
+	(field, value): (&FieldName, &Value),
+) -> Result<bool, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	for id in state.storage().of_field(entity, field)? {
+		if (state.statement(id)?).is_some_and(|statement| statement.value == *value) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// What the photo or video in `file`, read before, says of itself, or why it cannot be read
+/// again, as when another program wants to write it.
+fn media_of(file: &mut (impl Read + Seek)) -> io::Result<MediaFacts> {
+	file.rewind()?;
+	let mut reading = Sniffing {
+		inner: file,
+		size: 0,
+		failed: None,
+	};
+	let media = media::read_media_from(&mut reading);
+	match reading.failed {
+		Some(why) => Err(io::Error::other(why)),
+		None => Ok(media),
+	}
+}
+
 /// What sealing a copy into the store found.
 #[derive(Clone, Debug)]
-struct Sealed {
-	hash: Hash,
+pub(super) struct Sealed {
+	pub(super) hash: Hash,
 	size: u64,
 	modified: Option<i64>,
 	/// When it was read, before it was.
 	read_at: i64,
 	media_type: Option<String>,
+	/// What a photo or a video says of itself.
+	media: MediaFacts,
 	/// Whether the copy is executable, where the system says.
 	executable_here: Option<bool>,
 }
 
 impl Sealed {
+	/// When the copy was last modified, if that was more than a minute before it was read:
+	/// else the version's own time says it well enough.
+	fn modified_before(&self) -> Option<Edtf> {
+		let modified = self.modified?;
+		if self.read_at.saturating_sub(modified) <= LATELY_NANOS {
+			return None;
+		}
+		let since = Duration::from_nanos(u64::try_from(modified).ok()?);
+		moment(UNIX_EPOCH.checked_add(since)?)
+	}
+
 	/// Whether the version is executable: as the copy is, or where the system keeps no
 	/// executable bit, as the space has it.
 	fn executable(&self, at: &Found, state: &FolderState, pending: &Pending) -> bool {
@@ -1628,6 +1875,22 @@ impl Sealed {
 					.and_then(Option::as_ref),
 			)
 		})
+	}
+}
+
+/// Says in the version that some operations record when its file was last modified, if that
+/// was a while before.
+fn say_modified(sealed: Option<&Sealed>, operations: &mut [Operation]) {
+	let Some(modified) = sealed.and_then(Sealed::modified_before) else {
+		return;
+	};
+	for operation in operations {
+		if let Operation::Assert { statement, .. } = operation
+			&& [CONTENT, SECRET_CONTENT].contains(&statement.field)
+		{
+			let modified = Value::Date(modified.clone());
+			statement.qualifiers.insert(MODIFIED, modified);
+		}
 	}
 }
 

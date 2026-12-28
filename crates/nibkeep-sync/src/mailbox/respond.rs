@@ -946,6 +946,11 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 			.map_err(SyncError::holder)
 	}
 
+	fn drafts(&mut self, _: SpaceId, _: &Hash) -> Result<Option<Vec<u8>>, SyncError> {
+		// A mailbox keeps no records of drafts.
+		Ok(None)
+	}
+
 	fn receive_change(
 		&mut self,
 		log: SpaceId,
@@ -983,6 +988,10 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 		self.mailboxes
 			.receive_page(self.caller, log, page)
 			.map_err(SyncError::holder)
+	}
+
+	fn receive_drafts(&mut self, _: SpaceId, _: Vec<u8>) -> Result<bool, SyncError> {
+		Err(SyncError::protocol("a record of drafts to a mailbox"))
 	}
 
 	fn receive_blob(

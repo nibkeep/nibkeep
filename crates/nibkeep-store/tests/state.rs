@@ -449,8 +449,8 @@ fn rebuilt(stored: &StoredLog, space: &Space) -> Vec<Statement> {
 		log.restore(parcel, &space.keys, false)
 			.expect("takes the change");
 	}
-	for (statement, wrapped) in stored.log().wrapped_keys() {
-		log.receive_wrapped_key(statement, wrapped.clone(), &space.keys)
+	for (statement, wrapped) in stored.log().wrapped_keys().expect("reads") {
+		log.receive_wrapped_key(statement, wrapped, &space.keys)
 			.expect("keeps the key");
 	}
 	current(&log).expect("reads")

@@ -15,13 +15,12 @@ use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{AWAY, WAITS};
-use nibkeep_log::{BackupHead, Log};
+use nibkeep_log::{BackupHead, BlobKey};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{
 	FieldDef, FieldName, Name, Operation, Statement, TypeDef, TypeName, Value, ValueKind, fields,
 };
 use nibkeep_std::{CONTENT, FILE, PACK};
-use nibkeep_store::{LogFile, StateFile};
 use nibkeep_sync::{
 	Holder, Holding, MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, Peer, item_id, pack_header,
 	pack_item,
@@ -641,10 +640,10 @@ type Rank = (
 	std::cmp::Reverse<Option<Moment>>,
 );
 
-/// The content that a file states of what a sealed blob holds: for new text of a version, the
-/// version's, by which its file's policy is found.
-fn content_stated(log: &Log<StateFile, LogFile>, sealed: &Hash) -> Option<Hash> {
-	(log.version_of_text(sealed)).or_else(|| log.content_of_sealed(sealed))
+/// The content that a file states of what a sealed blob with this key holds: for new text of a
+/// version, the version's, by which its file's policy is found.
+fn content_stated(key: &BlobKey) -> Hash {
+	key.version().unwrap_or(key.content)
 }
 
 /// What a backup keeps of a space's sealed blobs, and in which order an update writes them.
@@ -1875,23 +1874,23 @@ impl Library {
 					done.written.changes += 1;
 				}
 			}
-			for (statement, key) in log.wrapped_keys() {
+			for (statement, key) in log.wrapped_keys()? {
 				let holding = Holding::RecordKey {
 					statement,
 					key: key.clone(),
 				};
 				if !on_backup.contains(&item_id(&holding)) {
-					writer.push(updating, &PackItem::RecordKey(statement, key.clone()))?;
+					writer.push(updating, &PackItem::RecordKey(statement, key))?;
 					done.written.keys += 1;
 				}
 			}
-			for (sealed, key) in log.wrapped_blob_keys() {
+			for (sealed, key) in log.wrapped_blob_keys()? {
 				let holding = Holding::BlobKey {
-					sealed: *sealed,
+					sealed,
 					key: key.clone(),
 				};
 				if !on_backup.contains(&item_id(&holding)) {
-					writer.push(updating, &PackItem::BlobKey(*sealed, key.clone()))?;
+					writer.push(updating, &PackItem::BlobKey(sealed, key))?;
 					done.written.keys += 1;
 				}
 			}
@@ -1905,9 +1904,9 @@ impl Library {
 				{
 					continue;
 				}
-				if let Some(rank) =
-					plan.rank(log.is_secret_blob(&sealed), content_stated(log, &sealed))
-				{
+				let key = log.opened_blob_key(&sealed, &open.keys)?;
+				let is_secret = key.as_ref().is_some_and(BlobKey::is_secret);
+				if let Some(rank) = plan.rank(is_secret, key.as_ref().map(content_stated)) {
 					blobs.push((rank, sealed));
 				}
 			}
@@ -2003,7 +2002,7 @@ impl Library {
 				}) {
 				// As the planner keeps one that another version is read from.
 				if choice.needs.kept == Kept::Store
-					|| (open.stored.log().blob_keys(&current).next().is_some()
+					|| (!(open.stored.log().blob_keys(&current, &open.keys)?).is_empty()
 						&& self
 							.named_by_file(space, &state.merged(file)?)?
 							.contains(&current))

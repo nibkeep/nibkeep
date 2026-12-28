@@ -906,6 +906,7 @@ impl Library {
 			Ok(found)
 		};
 		let kept = self.kept_by_commits(from)?;
+		let placed = self.roots_here(from)?;
 		let mut held = Vec::new();
 		let mut seen = BTreeSet::new();
 		let mut waiting = VecDeque::from([given]);
@@ -921,8 +922,8 @@ impl Library {
 			{
 				continue;
 			}
-			// The commits of a folder name it, and stay with it.
-			if kept.is_one(each)? {
+			// The commits of a folder name it, and stay with it, and so does its place.
+			if placed.contains_key(&each) || kept.is_one(each)? {
 				return Err(NodeError::FolderStays(each.to_string()));
 			}
 			held.push(each);
@@ -1172,7 +1173,7 @@ impl Library {
 		if self.holds_opened(to, (content, secret), wall_millis)? {
 			return Ok(());
 		}
-		let sources = self.space(from)?.stored.held_copies(content, secret);
+		let sources = self.space(from)?.stored.held_copies(content, secret)?;
 		let target = self.spaces.get_mut(&to).ok_or(NodeError::NoSpace(to))?;
 		for (sealed, key) in sources {
 			let shared = target.stored.share_blob(

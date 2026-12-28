@@ -91,8 +91,8 @@ struct Files {
 	/// of folders with a root on it, and opened on it lately.
 	always: BTreeSet<Hash>,
 	/// The current contents that only files kept in place hold, whose originals stand for
-	/// them: no device keeps them sealed, but an everyday device those it keeps whatever the
-	/// size.
+	/// them: no device keeps them sealed, but those pinned to it or in its places, and an
+	/// everyday device those opened on it lately.
 	in_place: BTreeSet<Hash>,
 }
 
@@ -253,7 +253,7 @@ impl Library {
 					_ => None,
 				})
 		};
-		let sealed = self.sealed_sources(space, content)?;
+		let sealed = self.space(space)?.sealed_sources(content)?;
 		let mut holders = Vec::new();
 		for replica in self.replicas()?.into_iter().chain(self.peers()?) {
 			let Some(key) = replica
@@ -418,11 +418,8 @@ impl Library {
 		if !archive {
 			files.all = open.stored.contents_held_in(&FILE, &CONTENT)?;
 			// New text of a version, which only files have, is no file's content itself.
-			let log = open.stored.log();
-			(files.all).extend(
-				log.texts()
-					.filter_map(|(sealed, _)| log.content_of_sealed(sealed)),
-			);
+			let texts = open.stored.log().texts(&open.keys)?;
+			(files.all).extend(texts.into_iter().map(|(_, text)| text.content));
 			let packs = open.stored.packs_if_fetched(&open.keys);
 			for (pack, is_wanted) in packs.longer_than(SMALL_PACK)? {
 				files.all.insert(pack);
@@ -456,12 +453,17 @@ impl Library {
 			else {
 				continue;
 			};
+			let mut is_kept = || -> Result<bool, NodeError> {
+				let is_pinned = members.iter().any(|member| pinned.contains(member));
+				Ok(is_pinned || kept_here.holds(file)?)
+			};
 			let choice = policies.choose(&own_choices(state, file)?, &facts_of(state, file)?);
 			// The original stands for a content's copy only where no other version is read from
 			// that. One without a sealed copy anywhere, as most, is named by no recipe.
 			if choice.needs.kept == Kept::Store
-				|| (open.stored.log().blob_keys(&content).next().is_some()
+				|| (!(open.stored.log().blob_keys(&content, &open.keys)?).is_empty()
 					&& self.named_by_file(space, &members)?.contains(&content))
+				|| (archive && is_kept()?)
 			{
 				in_store.insert(content);
 			} else {
@@ -489,10 +491,7 @@ impl Library {
 				));
 			let size = size_of(state, file)?.unwrap_or(0);
 			let lately = opened_at.is_some_and(|at| wall_millis.saturating_sub(at) < OPENED_FOR);
-			if lately
-				|| members.iter().any(|member| pinned.contains(member))
-				|| kept_here.holds(file)?
-			{
+			if lately || is_kept()? {
 				files.always.insert(content);
 			}
 			let entry = files.current.entry(content).or_insert((newest, size));

@@ -6,23 +6,29 @@
 use crate::common;
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::common::{library, now, pair_with};
 use nibkeep_governance::{NAME, PERSON};
 use nibkeep_model::{Name, Value};
 use nibkeep_node::{
-	Background, BackgroundOptions, Closed, HeldUntil, Holding, Library, NetworkOptions,
+	Background, BackgroundOptions, Closed, Held, HeldUntil, Holding, Library, NetworkOptions,
 	PairingCode, Records, Role, Until,
 };
 use nibkeep_testkit::TestRng;
 
-/// How long a test waits for what holders do.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a test waits for what holders do: longer where nothing tells them that a file was
+/// saved, as on Android, where they look every 30 seconds, or that a program still writes to
+/// it, as on macOS, where they record what it holds so far, and the rest 30 seconds later.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(any(windows, target_os = "linux")) {
+	30
+} else {
+	90
+});
 
 /// Waits until `done` says so, or fails after [`PATIENCE`].
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 	let started = Instant::now();
 	while !done() {
 		assert!(started.elapsed() < PATIENCE, "{what}: not in time");
@@ -31,7 +37,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// A library on a laptop, and one on a desk paired with it, both closed.
-fn laptop_and_desk(name: &str) -> (Closed, Closed) {
+pub(crate) fn laptop_and_desk(name: &str) -> (Closed, Closed) {
 	let mut rng = TestRng::new(name);
 	let (_, mut laptop) = library(&format!("{name} laptop"), &mut rng);
 	let desk =
@@ -74,25 +80,28 @@ fn records(closed: &Closed) -> Records {
 		.expect("records")
 }
 
-fn endpoint(closed: &Closed) -> [u8; 32] {
+pub(crate) fn endpoint(closed: &Closed) -> [u8; 32] {
 	closed.open().expect("opens").endpoint()
 }
 
 /// A UDP port that is free now, on this computer.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
 	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
 		.and_then(|socket| socket.local_addr())
 		.expect("binds")
 		.port()
 }
 
+/// How many runs the holders began.
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
 /// The clock of the holders.
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
 	now() + 120_000
 }
 
 /// Sets a flag as it goes, so that a test that fails stops the holders it started.
-struct Stops<'a>(&'a AtomicBool);
+pub(crate) struct Stops<'a>(pub(crate) &'a AtomicBool);
 
 impl Drop for Stops<'_> {
 	fn drop(&mut self) {
@@ -102,7 +111,12 @@ impl Drop for Stops<'_> {
 
 /// Holds the role of `closed` until `stop` is set, on `port`, with the other replica at
 /// `other`, if it says where.
-fn run_holder(closed: &Closed, port: u16, other: Option<([u8; 32], u16)>, stop: &AtomicBool) {
+pub(crate) fn run_holder(
+	closed: &Closed,
+	port: u16,
+	other: Option<([u8; 32], u16)>,
+	stop: &AtomicBool,
+) {
 	run_holder_checking(closed, (port, other), nibkeep_node::Pace::DEFAULT, stop);
 }
 
@@ -113,6 +127,17 @@ fn run_holder_checking(
 	(port, other): (u16, Option<([u8; 32], u16)>),
 	check: nibkeep_node::Pace,
 	stop: &AtomicBool,
+) {
+	run_holder_telling(closed, (port, other), check, stop, &mut |_| {});
+}
+
+/// Holds the role of `closed` as [`run_holder_checking`] does, and tells `told` what it did.
+pub(crate) fn run_holder_telling(
+	closed: &Closed,
+	(port, other): (u16, Option<([u8; 32], u16)>),
+	check: nibkeep_node::Pace,
+	stop: &AtomicBool,
+	told: &mut dyn FnMut(Held),
 ) {
 	let role = Role::take(closed).expect("takes").expect("free");
 	let holding = Holding {
@@ -135,6 +160,8 @@ fn run_holder_checking(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check,
+		git: None,
+		thumbnailer: Some(crate::thumbnails::decoders()),
 		stop,
 		now: &clock,
 	};
@@ -142,8 +169,12 @@ fn run_holder_checking(
 		closed,
 		role,
 		&holding,
-		&|| TestRng::new("a holder's thread"),
-		&mut |_| {},
+		// What each run makes has IDs of its own.
+		&|| {
+			let run = RUNS.fetch_add(1, Ordering::SeqCst);
+			TestRng::new(&format!("a holder's thread {run}"))
+		},
+		told,
 	)
 	.expect("holds");
 }
@@ -356,6 +387,8 @@ fn hold_for_a_while(
 		quiet: Duration::from_millis(200),
 		appear_wait: Duration::from_millis(200),
 		check: nibkeep_node::Pace::DEFAULT,
+		git: None,
+		thumbnailer: None,
 		stop,
 		now: &clock,
 	};
@@ -714,6 +747,8 @@ fn a_holder_updates_a_backup_that_it_finds() {
 			quiet: Duration::from_millis(200),
 			appear_wait: Duration::from_millis(200),
 			check: nibkeep_node::Pace::DEFAULT,
+			git: None,
+			thumbnailer: None,
 			stop: &stop,
 			now: &clock,
 		};

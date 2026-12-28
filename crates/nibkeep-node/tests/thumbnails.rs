@@ -63,7 +63,7 @@ impl Thumbnailer for Breaks {
 	}
 }
 
-fn decoders() -> Arc<dyn Thumbnailer> {
+pub(crate) fn decoders() -> Arc<dyn Thumbnailer> {
 	Arc::new(Decoders(nibkeep_thumbnails::MADE_WITH))
 }
 
@@ -79,7 +79,7 @@ fn write(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 /// A picture whose top is one colour and bottom another, in a format.
-fn picture(width: u32, height: u32, top: [u8; 3], format: ImageFormat) -> Vec<u8> {
+pub(crate) fn picture(width: u32, height: u32, top: [u8; 3], format: ImageFormat) -> Vec<u8> {
 	let picture = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |_, y| {
 		if y < height / 2 {
 			Rgb(top)
@@ -391,7 +391,7 @@ fn a_picture_that_cannot_be_read_gets_none_and_the_others_do() {
 }
 
 #[test]
-fn neither_secret_files_nor_those_kept_by_commits_get_one_nor_without_a_thumbnailer() {
+fn no_secret_file_gets_one_nor_any_without_a_thumbnailer_but_what_commits_keep_does() {
 	let test = "thumbnail never";
 	let mut rng = TestRng::new(test);
 	let (_, mut library) = library(test, &mut rng);
@@ -439,7 +439,7 @@ fn neither_secret_files_nor_those_kept_by_commits_get_one_nor_without_a_thumbnai
 		ThumbnailsMade::default()
 	);
 
-	// A folder's picture.
+	// A folder's picture, as any other.
 	let root =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{test}, place"));
 	write(
@@ -450,11 +450,12 @@ fn neither_secret_files_nor_those_kept_by_commits_get_one_nor_without_a_thumbnai
 	library
 		.start_place(space, &root, Some("Start"), now() + 5_000, &mut rng)
 		.expect("starts");
-	assert_eq!(library.missing_thumbnails(space).expect("lists"), [content]);
+	let missing = library.missing_thumbnails(space).expect("lists");
+	assert_eq!(missing.len(), 2);
 	assert_eq!(
 		library.thumbnail_counts(space).expect("counts"),
 		ThumbnailCounts {
-			pictures: 1,
+			pictures: 2,
 			with: 0
 		}
 	);

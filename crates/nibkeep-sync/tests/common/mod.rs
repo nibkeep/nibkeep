@@ -61,6 +61,11 @@ pub(crate) struct Replica {
 	/// The parts of sealed blobs that transfers through `nibkeep/blob/1` left as they
 	/// stopped.
 	pub(crate) parts: BTreeMap<Hash, Vec<u8>>,
+	/// The latest record of drafts that it keeps, with when it was issued and the hashes of its
+	/// parts.
+	pub(crate) drafts: Option<(u64, Vec<u8>, Vec<Hash>)>,
+	/// The spaces that it was told each sync is of.
+	pub(crate) agreed: Vec<BTreeSet<SpaceId>>,
 }
 
 impl Replica {
@@ -93,21 +98,37 @@ impl Replica {
 			codes: BTreeSet::new(),
 			introduced: None,
 			parts: BTreeMap::new(),
+			drafts: None,
+			agreed: Vec::new(),
 		}
+	}
+
+	/// Keeps a record of drafts, issued at `issued`, with a part of `len` bytes.
+	pub(crate) fn tell_drafts(&mut self, issued: u64, len: u8) -> Hash {
+		let part = vec![len; len.into()];
+		let sealed = Hash::of(&part);
+		let record = [&issued.to_be_bytes(), sealed.digest()].concat();
+		self.blobs.insert(sealed, part);
+		self.drafts = Some((issued, record, vec![sealed]));
+		sealed
 	}
 
 	/// The sealed blobs it keeps and lacks, sorted, none of `asked`.
 	fn lacks(&self, asked: &BTreeSet<Hash>) -> Vec<Hash> {
-		self.log
-			.wrapped_blob_keys()
-			.map(|(sealed, _)| *sealed)
+		(self.log.keyed_blobs().infallible().into_iter())
 			.filter(|sealed| {
 				!self.blobs.contains_key(sealed)
 					&& !self.declines.contains(sealed)
 					&& !asked.contains(sealed)
 			})
-			.collect::<BTreeSet<Hash>>()
-			.into_iter()
+			.collect()
+	}
+
+	/// The parts of its drafts that it lacks.
+	fn lacks_parts(&self) -> Vec<Hash> {
+		let parts = (self.drafts.iter()).flat_map(|(_, _, parts)| parts.clone());
+		parts
+			.filter(|part| !self.blobs.contains_key(part))
 			.collect()
 	}
 
@@ -176,6 +197,28 @@ impl Holder for Replica {
 		Ok(())
 	}
 
+	fn agreed(&mut self, _: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), Infallible> {
+		self.agreed.push(spaces.clone());
+		Ok(())
+	}
+
+	fn drafts(&self, _: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, Infallible> {
+		let record = (self.drafts.as_ref()).map(|(_, record, _)| record.clone());
+		Ok(record.filter(|record| Hash::of(record) == *id))
+	}
+
+	fn receive_drafts(&mut self, _: SpaceId, record: Vec<u8>) -> Result<bool, Infallible> {
+		self.received();
+		let (issued, part) = record.split_at(8);
+		let issued = u64::from_be_bytes(issued.try_into().expect("eight bytes"));
+		let later = (self.drafts.as_ref()).is_none_or(|(kept, ..)| *kept < issued);
+		if later {
+			let part = Hash::from_blake3_digest(part.try_into().expect("a hash"));
+			self.drafts = Some((issued, record, vec![part]));
+		}
+		Ok(later)
+	}
+
 	fn holdings(&self, space: SpaceId) -> Result<Vec<Holding>, Infallible> {
 		assert_eq!(space, self.space);
 		let mut holdings: Vec<Holding> = self
@@ -191,19 +234,22 @@ impl Holder for Replica {
 			})
 			.collect();
 		holdings.extend(
-			self.log
-				.wrapped_keys()
-				.map(|(statement, key)| Holding::RecordKey {
-					statement,
-					key: key.clone(),
-				}),
+			(self.log.wrapped_keys().infallible().into_iter())
+				.map(|(statement, key)| Holding::RecordKey { statement, key }),
 		);
 		holdings.extend(
 			self.log
 				.wrapped_blob_keys()
-				.map(|(sealed, key)| Holding::BlobKey {
-					sealed: *sealed,
-					key: key.clone(),
+				.infallible()
+				.into_iter()
+				.map(|(sealed, key)| Holding::BlobKey { sealed, key }),
+		);
+		holdings.extend(
+			self.drafts
+				.iter()
+				.map(|(issued, record, _)| Holding::Drafts {
+					id: Hash::of(record),
+					issued: *issued,
 				}),
 		);
 		Ok(holdings)
@@ -219,7 +265,10 @@ impl Holder for Replica {
 		assert_eq!(space, self.space);
 		// Saved before it asks, as a sync asks once what came is saved.
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
-		let wanted: Vec<Hash> = self.lacks(asked).into_iter().take(most).collect();
+		let wanted: Vec<Hash> = (self.lacks(asked).into_iter())
+			.chain((self.lacks_parts().into_iter()).filter(|part| !asked.contains(part)))
+			.take(most)
+			.collect();
 		self.asks.push(wanted.len());
 		Ok(wanted)
 	}
@@ -303,9 +352,9 @@ impl Holder for Replica {
 		key: WrappedKey,
 	) -> Result<bool, Infallible> {
 		self.received();
-		let before = self.log.wrapped_keys_of(statement).len();
+		let before = self.log.wrapped_keys_of(statement)?.len();
 		let _ = self.log.receive_wrapped_key(statement, key, &self.keys);
-		Ok(self.log.wrapped_keys_of(statement).len() > before)
+		Ok(self.log.wrapped_keys_of(statement)?.len() > before)
 	}
 
 	fn receive_blob_key(
@@ -315,9 +364,9 @@ impl Holder for Replica {
 		key: WrappedBlobKey,
 	) -> Result<bool, Infallible> {
 		self.received();
-		let before = self.log.wrapped_blob_keys_of(&sealed).to_vec();
+		let before = self.log.wrapped_blob_keys_of(&sealed).infallible();
 		let _ = self.log.receive_blob_key(sealed, key, &self.keys);
-		Ok(self.log.wrapped_blob_keys_of(&sealed) != before.as_slice())
+		Ok(self.log.wrapped_blob_keys_of(&sealed).infallible() != before)
 	}
 
 	fn receive_blob(
@@ -329,8 +378,8 @@ impl Holder for Replica {
 	) -> Result<bool, Infallible> {
 		// A blob takes long to come, and is saved apart, with what came before.
 		self.unsaved.store(0, Ordering::Relaxed);
-		// A blob without its key is not wanted.
-		if self.log.wrapped_blob_keys_of(&sealed).is_empty() {
+		// A blob without its key is not wanted, but for a part of the drafts.
+		if !self.log.has_blob_key(&sealed).infallible() && !self.lacks_parts().contains(&sealed) {
 			return Ok(false);
 		}
 		let mut received = Vec::new();
@@ -355,7 +404,9 @@ impl Holder for Replica {
 		offers: &[(Hash, u64)],
 	) -> Result<Vec<Option<u64>>, Infallible> {
 		let _ = peer;
-		let lacks: BTreeSet<Hash> = self.lacks(&BTreeSet::new()).into_iter().collect();
+		let lacks: BTreeSet<Hash> = (self.lacks(&BTreeSet::new()).into_iter())
+			.chain(self.lacks_parts())
+			.collect();
 		offers
 			.iter()
 			.map(|(sealed, _)| {
@@ -376,7 +427,9 @@ impl Holder for Replica {
 		bytes: &mut dyn Read,
 	) -> Result<bool, Infallible> {
 		self.unsaved.store(0, Ordering::Relaxed);
-		if self.log.wrapped_blob_keys_of(&sealed).is_empty() || self.blobs.contains_key(&sealed) {
+		let named =
+			self.log.has_blob_key(&sealed).infallible() || self.lacks_parts().contains(&sealed);
+		if !named || self.blobs.contains_key(&sealed) {
 			return Ok(false);
 		}
 		let part = self.parts.entry(sealed).or_default();

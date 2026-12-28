@@ -3,6 +3,7 @@
 mod blobs;
 mod blobs_apart;
 mod common;
+mod drafts;
 mod mailbox;
 mod pairing;
 mod proofs;

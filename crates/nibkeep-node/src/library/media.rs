@@ -3,6 +3,7 @@
 //! this over once there are plugins ([7.1](https://github.com/nibkeep/nibkeep/blob/main/docs/Design.md#71-plugins)).
 
 use std::fs::File;
+use std::io::{Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -24,6 +25,13 @@ const QUICKTIME_EPOCH: i64 = -2_082_844_800;
 /// that says nothing: ten years, in milliseconds.
 const LONGEST_MILLIS: u64 = 10 * 366 * 24 * 60 * 60 * 1_000;
 
+/// The fields that say of a photo or a video when and where it was taken, and by which camera.
+pub(super) const ABOUT_TAKING: [FieldName; 5] =
+	[TAKEN, CAMERA_MAKE, CAMERA_MODEL, LATITUDE, LONGITUDE];
+
+/// The fields that say how large the picture is, and how long a video lasts.
+pub(super) const ABOUT_CONTENT: [FieldName; 3] = [WIDTH, HEIGHT, DURATION];
+
 /// What a photo or a video says of itself: its type, and the values of its fields.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaFacts {
@@ -40,13 +48,15 @@ pub struct MediaFacts {
 /// reader fails on a file that may be anything.
 #[must_use]
 pub fn read_media(path: &Path) -> MediaFacts {
-	catch_unwind(AssertUnwindSafe(|| read(path))).unwrap_or_default()
+	File::open(path).map_or_default(read_media_from)
 }
 
-fn read(path: &Path) -> MediaFacts {
-	let Ok(file) = File::open(path) else {
-		return MediaFacts::default();
-	};
+/// As [`read_media`], of an open file, from where it reads next.
+pub(super) fn read_media_from(file: impl Read + Seek) -> MediaFacts {
+	catch_unwind(AssertUnwindSafe(|| read(file))).unwrap_or_default()
+}
+
+fn read(file: impl Read + Seek) -> MediaFacts {
 	let Ok(source) = MediaSource::seekable(file) else {
 		return MediaFacts::default();
 	};

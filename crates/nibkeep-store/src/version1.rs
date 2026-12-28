@@ -10,11 +10,12 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
 
-use nibkeep_base::StatementId;
 use nibkeep_base::cbor::{self, Value as Cbor};
+use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, History as _, Parcel, SealedPayload, SpaceKeys, WrappedChangeKey,
+	Accepted, Change, ChangeId, History as _, Parcel, Says, SealedPayload, SpaceKeys,
+	WrappedBlobKey, WrappedChangeKey,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, Row};
@@ -30,7 +31,7 @@ use crate::salvage::{Salvage, rows_of};
 const TOGETHER: usize = 10_000;
 
 /// The tables whose rows are as they were, besides those of what the device alone knows.
-const SAME: [&str; 3] = ["purged", "wrapped_keys", "blob_keys"];
+const SAME: [&str; 2] = ["purged", "wrapped_keys"];
 
 /// Whether the file at `path` is a log file of version 1. A file that does not say is not one:
 /// whoever opens it next tells what it is.
@@ -163,6 +164,7 @@ impl Old {
 pub(crate) fn write_anew(
 	old: &Salvage,
 	new: &mut LogFile,
+	space: SpaceId,
 	keys: &SpaceKeys,
 	storage: &Key,
 ) -> Result<(), StoreError> {
@@ -193,7 +195,43 @@ pub(crate) fn write_anew(
 		}
 		new.take_rows(table, &rows)?;
 	}
+	write_blob_keys(from, new, space, keys)?;
 	new.commit()
+}
+
+/// Writes the wrapped keys of sealed blobs, each with what it says, as far as `keys` open it, in
+/// the transaction that has begun.
+fn write_blob_keys(
+	from: &Connection,
+	new: &mut LogFile,
+	space: SpaceId,
+	keys: &SpaceKeys,
+) -> Result<(), StoreError> {
+	let mut query = from
+		.prepare("SELECT sealed, wrapped_key FROM blob_keys ORDER BY sealed")
+		.map_err(database)?;
+	let mut rows = query.query([]).map_err(database)?;
+	let mut of_one: Vec<(WrappedBlobKey, Says)> = Vec::new();
+	let mut last: Option<Hash> = None;
+	while let Some(row) = rows.next().map_err(database)? {
+		let read =
+			(|| -> rusqlite::Result<(Vec<u8>, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) })();
+		let (sealed, encoded) = read.map_err(database)?;
+		let sealed = hash(&sealed)?;
+		if let Some(last) = last.filter(|last| *last != sealed) {
+			new.set_blob_keys(last, &of_one)?;
+			of_one.clear();
+		}
+		last = Some(sealed);
+		let wrapped: WrappedBlobKey =
+			cbor::from_slice(&encoded).map_err(|_| damaged("a key of a blob does not read"))?;
+		let says = wrapped.says(space, &sealed, keys);
+		of_one.push((wrapped, says));
+	}
+	if let Some(last) = last {
+		new.set_blob_keys(last, &of_one)?;
+	}
+	Ok(())
 }
 
 /// Writes the changes, in the transaction that has begun, and in others where they are many.

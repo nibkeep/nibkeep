@@ -670,6 +670,7 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		self.delete_unedited_checkouts(space)?;
+		self.forget_saves(space)?;
 		self.space(space)?.stored.release_all_blobs()?;
 		if let Some(compartment) = self.secrets_compartment.clone() {
 			self.update_key_file(|key_file| {

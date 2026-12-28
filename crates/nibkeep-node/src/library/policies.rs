@@ -802,7 +802,7 @@ where
 }
 
 /// The size among the values of `std.content` and then of `std.size`, as [`size_of`] tells it.
-fn size_among<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<u64> {
+pub(super) fn size_among<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<u64> {
 	values.into_iter().find_map(|value| match value {
 		Value::Blob { length, .. } => *length,
 		Value::Integer(size) => u64::try_from(*size).ok(),
@@ -1498,6 +1498,17 @@ impl Library {
 		(part, without_own): (usize, bool),
 		wall_millis: u64,
 	) -> Result<PolicyCheck, NodeError> {
+		self.space(space)?
+			.stored
+			.reading(|_| self.check_policies_read(space, (part, without_own), wall_millis))
+	}
+
+	fn check_policies_read(
+		&self,
+		space: SpaceId,
+		(part, without_own): (usize, bool),
+		wall_millis: u64,
+	) -> Result<PolicyCheck, NodeError> {
 		let policies = self.read_policies(space)?;
 		let copies = self.copies_by_disk(space, wall_millis)?;
 		let open = self.space(space)?;
@@ -1569,7 +1580,7 @@ impl Library {
 					let stored = stored.transpose()?.unwrap_or(false);
 					let members: Vec<EntityId> = files.merged(file)?.into_iter().collect();
 					let in_place = copies.plain_here(&members, content);
-					let sealed = self.sealed_sources(space, content)?;
+					let sealed = open.sealed_sources(content)?;
 					let (mut disks, old) = copies.holding(&sealed, (&members, content));
 					if without_own && !disks.remove(&Copies::OWN) {
 						continue;
@@ -2345,7 +2356,8 @@ mod tests {
 					Value::Blob { hash, .. } => Some(hash),
 					_ => None,
 				});
-			let stored = content.is_some_and(|content| open.stored.holds_ordinary_blob(&content));
+			let stored = content
+				.is_some_and(|content| open.stored.holds_ordinary_blob(&content).expect("reads"));
 			let mut in_place = false;
 			for (origin, device, path) in origins_of(state, file).expect("reads") {
 				let first = |field: &FieldName| {

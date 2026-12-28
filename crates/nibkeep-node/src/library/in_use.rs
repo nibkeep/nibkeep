@@ -6,6 +6,8 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
+use nibkeep_store::LockFile;
+
 use crate::NodeError;
 use crate::place;
 
@@ -24,21 +26,22 @@ const GATE: &str = "in-use.gate";
 #[derive(Debug)]
 pub(crate) struct InUse {
 	folder: PathBuf,
-	lock: File,
+	lock: LockFile,
 }
 
-fn open(path: &Path) -> Result<File, NodeError> {
+fn open(path: &Path) -> Result<LockFile, NodeError> {
 	OpenOptions::new()
 		.create(true)
 		.truncate(false)
 		.read(true)
 		.write(true)
 		.open(path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(path))
 }
 
 /// Locks the gate of a replica's folder, until the file it returns goes.
-fn gate(folder: &Path) -> Result<File, NodeError> {
+fn gate(folder: &Path) -> Result<LockFile, NodeError> {
 	let path = folder.join(GATE);
 	let gate = open(&path)?;
 	gate.lock().map_err(NodeError::file(&path))?;

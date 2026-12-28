@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
-use nibkeep_files::{Changes, Contents, Folders, Start, View, start_of, top};
+use nibkeep_files::{
+	AtPath, Changes, Contents, Folders, Kind, Listing, Start, View, start_of, top,
+};
 use nibkeep_model::storage::{Infallibly as _, Kept, Origin, Statements};
 use nibkeep_model::{
 	FieldName, Name, Operation, Qualifiers, State, Statement, TypeName, Value, fields, migration,
 };
-use nibkeep_std::{CONTENT, FILE, FOLDER, PARENT_FOLDER};
+use nibkeep_std::{CONTENT, FILE, FOLDER, IN_FOLDER, LOGIN, PARENT_FOLDER};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -197,6 +199,7 @@ impl World {
 		let view = State::in_storage(View::new(&all, &here, holds));
 		let folders = Folders::read(&view, self.space, &here).infallible();
 		assert_eq!(folders.contents(folder).infallible(), contents);
+		check_listing(&folders.listing(folder).infallible(), &contents);
 		contents
 	}
 
@@ -282,6 +285,18 @@ impl World {
 
 	pub(crate) fn folder(&mut self, on: &mut Device, name: &str, home: EntityId) -> EntityId {
 		self.make(on, &FOLDER, name, home)
+	}
+
+	/// Makes a login in a folder, a record that has no home.
+	pub(crate) fn login(&mut self, on: &mut Device, folder: EntityId) -> EntityId {
+		let login = self.entity();
+		let operations = [
+			(fields::TYPE, Value::Text(LOGIN.to_string())),
+			(IN_FOLDER, Value::Reference(folder)),
+		]
+		.map(|(field, value)| Operation::assert(self.statement(login, field, value)));
+		self.record(on, operations.into());
+		login
 	}
 
 	pub(crate) fn file(&mut self, on: &mut Device, name: &str, home: EntityId) -> EntityId {
@@ -447,4 +462,51 @@ pub(crate) fn listed(contents: &Contents) -> Vec<String> {
 		listed.extend(at.files.iter().map(|_| path.clone()));
 	}
 	listed
+}
+
+/// Checks that a folder lists what its contents say is in it, and how much is in the folders
+/// there.
+pub(crate) fn check_listing(listing: &Listing, contents: &Contents) {
+	assert_eq!(listing.folders, contents.folders);
+	assert_eq!(listing.deleted, contents.deleted);
+	let held = if contents.deleted {
+		&contents.taken
+	} else {
+		&contents.paths
+	};
+	let own: BTreeMap<&String, &AtPath> = held
+		.iter()
+		.filter(|(path, _)| !path.contains('/'))
+		.collect();
+	assert_eq!(listing.names.iter().collect::<BTreeMap<_, _>>(), own);
+	let of_records = (contents.of_records.iter()).filter(|path| !path.contains('/'));
+	assert_eq!(
+		listing.of_records.iter().collect::<Vec<_>>(),
+		of_records.collect::<Vec<_>>()
+	);
+	for (path, at) in own {
+		// What has no path is in `apart`, which does not say in which folder it is.
+		let below = held
+			.iter()
+			.filter_map(|(other, at)| Some((other.strip_prefix(path)?.strip_prefix('/')?, at)));
+		let (mut folders, mut others) = (0, 0);
+		for (name, at) in below {
+			if !name.contains('/') {
+				folders += at.folders.len();
+				others += at.files.len();
+			}
+		}
+		let inside = |is_folder: bool| -> usize {
+			(at.folders.iter())
+				.flat_map(|folder| &listing.inside[folder])
+				.filter(|(kind, _)| (**kind == Kind::Folder) == is_folder)
+				.map(|(_, count)| count)
+				.sum()
+		};
+		if contents.apart.is_empty() {
+			assert_eq!((inside(true), inside(false)), (folders, others), "{path}");
+		} else {
+			assert!(inside(true) >= folders && inside(false) >= others, "{path}");
+		}
+	}
 }

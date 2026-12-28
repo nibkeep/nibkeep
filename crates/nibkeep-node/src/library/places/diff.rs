@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_store::Save;
 
 use super::compare::{PendingFolder, folder_changes};
 use super::history::{FolderPoint, READ_LIMIT};
@@ -15,7 +16,7 @@ use super::index::Version;
 use super::repositories::repositories_between;
 use super::state::{folders_between, stayed};
 use super::walk::open_found;
-use super::{Change, FolderState, GitRepository, PlaceChange};
+use super::{Change, FolderState, GitRepository, PlaceChange, saves};
 use crate::NodeError;
 use crate::library::Library;
 
@@ -51,15 +52,15 @@ pub struct FileDiff {
 
 /// What a diff shows of each file's lines.
 #[derive(Clone, Copy)]
-struct Shown {
+pub(super) struct Shown {
 	/// Whether the lines of secret files show, read with the secrets unlocked.
-	secrets: bool,
+	pub(super) secrets: bool,
 	/// How many unchanged lines show around each change.
-	context: usize,
+	pub(super) context: usize,
 }
 
 /// What one side of a diff holds at a path.
-enum Side<'a> {
+pub(super) enum Side<'a> {
 	/// Nothing.
 	Nothing,
 	/// A version that the library holds.
@@ -68,6 +69,8 @@ enum Side<'a> {
 	Text(&'a [u8]),
 	/// The copy on the disk, as it was found.
 	Copy(&'a super::walk::Found),
+	/// What a program saved, which this device kept.
+	Save(&'a Save),
 }
 
 /// Adds what changed of folders to the diffs of what is in them, where these do not tell it.
@@ -278,8 +281,13 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let purged = self.learn_purges(space, &index)?;
-		let state = self.folder_state(space, folder)?;
+		let state = self.place_state(space, (folder, &root), Some(&index))?;
 		let compared = self.compare(space, (folder, &root), &state, &index, (&purged, false))?;
+		self.keep_edits(
+			(space, folder, &index),
+			saves::edits_in(&compared),
+			&compared,
+		);
 		let mut diffs = Vec::new();
 		for pending in &compared.pending {
 			let base = pending.base.clone().or_else(|| {
@@ -304,7 +312,7 @@ impl Library {
 
 	/// How one file differs between two sides; of a secret file, only that it changed unless
 	/// `shown` asks for the lines of secret files.
-	fn file_diff(
+	pub(super) fn file_diff(
 		&self,
 		space: SpaceId,
 		(path, change): (String, Change),
@@ -365,6 +373,7 @@ impl Library {
 		Ok(match side {
 			Side::Nothing => Some(Vec::new()),
 			Side::Text(text) => Some(text.to_vec()),
+			Side::Save(save) => self.save_bytes(save, READ_LIMIT)?,
 			Side::Version(Version::Link { target }) => Some(target.clone().into_bytes()),
 			Side::Version(Version::File { content, .. }) => {
 				self.version_bytes(space, content, secret)?

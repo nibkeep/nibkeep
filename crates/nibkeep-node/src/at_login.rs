@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::EntityId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_keys::{KeysError, Protection, Unlocker};
+use nibkeep_store::LockFile;
 use serde_json::{Value as Json, json};
 
 pub mod app;
@@ -1138,13 +1139,14 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 	mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn open_lock(path: &Path) -> Result<File, NodeError> {
+fn open_lock(path: &Path) -> Result<LockFile, NodeError> {
 	OpenOptions::new()
 		.read(true)
 		.write(true)
 		.create(true)
 		.truncate(false)
 		.open(path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(path))
 }
 

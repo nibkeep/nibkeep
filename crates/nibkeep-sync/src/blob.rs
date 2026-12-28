@@ -318,15 +318,15 @@ fn initiate_with<T: Transport, H: Holder>(
 	if shared.is_empty() {
 		return Err(SyncError::NotAReplica);
 	}
+	let spaces: Vec<SpaceId> = (synced.spaces.iter())
+		.map(|synced| synced.space)
+		.filter(|space| shared.contains(space))
+		.collect();
+	(holder.agreed(&peer, &spaces.iter().copied().collect())).map_err(SyncError::holder)?;
 	let mut side = WithPeer {
 		holder,
 		peer: Peer::Replica(peer),
 	};
-	let spaces = synced
-		.spaces
-		.iter()
-		.map(|synced| synced.space)
-		.filter(|space| shared.contains(space));
 	let spaces = move_blobs(transport, &mut side, spaces, &synced.left, None)?;
 	BlobMessage::Done.send(transport)?;
 	match BlobMessage::receive(transport)? {
@@ -546,6 +546,7 @@ fn respond_with<T: Transport, H: Holder>(
 		return Err(SyncError::NotAReplica);
 	}
 	send_hello(transport, holder)?;
+	(holder.agreed(&peer, &shared)).map_err(SyncError::holder)?;
 	let mut side = WithPeer {
 		holder,
 		peer: Peer::Replica(peer),

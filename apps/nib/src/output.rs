@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::escapes::{in_row, row};
 use crate::types::{kind_json, kind_text, multiplicity_json, multiplicity_text};
-use crate::{CliError, Firewall};
+use crate::{CliError, Firewall, saves};
 
 /// Prints several lines of `nib`'s own at once, as `writeln!` prints one row: what they take
 /// in is as it is, so a name or a value in them goes through [`in_row`].
@@ -2073,40 +2073,51 @@ pub(crate) fn space_renamed(
 	Ok(())
 }
 
+/// A report as JSON.
+fn report_json(report: &Report) -> serde_json::Value {
+	let spaces: Vec<serde_json::Value> = report
+		.spaces
+		.iter()
+		.map(|space| {
+			let problems: Vec<String> = space.problems.iter().map(problem).collect();
+			json!({
+				"id": space.id.to_string(),
+				"name": space.name,
+				"changes": space.changes,
+				"blobs": space.blobs,
+				"waiting": space.waiting,
+				"in_place": space.in_place,
+				"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+				"problems": problems,
+				"repaired": repair_json(space.repaired.as_ref()),
+			})
+		})
+		.collect();
+	json!({
+		"sound": report.is_sound(),
+		"spaces": spaces,
+		"small_blobs": {
+			"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
+			"repaired": report.repaired_blobs.map(|repaired| {
+				json!({ "kept": repaired.kept, "lost": repaired.lost })
+			}),
+		},
+		"saves": {
+			"checked": report.saves.checked,
+			"damaged": report.saves.damaged.iter().map(damaged_save_json).collect::<Vec<_>>(),
+			"of_other_devices": {
+				"checked": report.saves.of_drafts,
+				"damaged": report.saves.drafts_damaged,
+			},
+			"failed": report.saves.failed,
+		},
+	})
+}
+
 /// Prints what checking the library found.
 pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Result<(), CliError> {
 	if json {
-		let spaces: Vec<serde_json::Value> = report
-			.spaces
-			.iter()
-			.map(|space| {
-				let problems: Vec<String> = space.problems.iter().map(problem).collect();
-				json!({
-					"id": space.id.to_string(),
-					"name": space.name,
-					"changes": space.changes,
-					"blobs": space.blobs,
-					"waiting": space.waiting,
-					"in_place": space.in_place,
-					"changed": space.changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-					"problems": problems,
-					"repaired": repair_json(space.repaired.as_ref()),
-				})
-			})
-			.collect();
-		return print_json(
-			&json!({
-				"sound": report.is_sound(),
-				"spaces": spaces,
-				"small_blobs": {
-					"problems": report.small_blobs.iter().map(problem).collect::<Vec<_>>(),
-					"repaired": report.repaired_blobs.map(|repaired| {
-						json!({ "kept": repaired.kept, "lost": repaired.lost })
-					}),
-				},
-			}),
-			output,
-		);
+		return print_json(&report_json(report), output);
 	}
 	if !report.small_blobs.is_empty() || report.repaired_blobs.is_some() {
 		writeln!(output, "Small blobs, which the spaces share: damaged")?;
@@ -2116,6 +2127,29 @@ pub(crate) fn report(report: &Report, json: bool, output: &mut dyn Write) -> Res
 		if let Some(repaired) = &report.repaired_blobs {
 			writeln!(output, "  {}", blobs_repair_text(repaired))?;
 		}
+	}
+	if let Some(why) = &report.saves.failed {
+		writeln!(output, "Saves kept of places: cannot be read, {why}")?;
+	}
+	for save in &report.saves.damaged {
+		let name = saves::name(save.id);
+		writeln!(
+			output,
+			"{name}, of {}, is damaged and does not come back; nib purge {name} --yes deletes it",
+			shown(&save.path),
+		)?;
+	}
+	if report.saves.drafts_damaged > 0 {
+		writeln!(
+			output,
+			"Of what your devices have not committed, {} held here: damaged; the next sync brings {} again",
+			count(report.saves.drafts_damaged, "file", "files"),
+			if report.saves.drafts_damaged == 1 {
+				"it"
+			} else {
+				"them"
+			},
+		)?;
 	}
 	for space in &report.spaces {
 		let waiting = if space.waiting == 0 {
@@ -2212,6 +2246,10 @@ fn repair_json(repair: Option<&nibkeep_node::Repair>) -> serde_json::Value {
 	}
 }
 
+fn damaged_save_json(save: &nibkeep_node::Save) -> serde_json::Value {
+	json!({ "save": saves::name(save.id), "path": save.path })
+}
+
 /// A problem that checking found, in words.
 fn problem(problem: &Problem) -> String {
 	match problem {
@@ -2234,7 +2272,7 @@ fn problem(problem: &Problem) -> String {
 			format!("the copy of blob {content} cannot be read: {error}")
 		}
 		Problem::BadBlobKeys(sealed) => format!(
-			"bad keys of the sealed file {sealed} were found and removed when the library opened"
+			"bad keys of the sealed file {sealed} were found and removed"
 		),
 		Problem::KeylessBlob(sealed) => format!(
 			"no key opens the sealed file {sealed}; unless another device has one, its content is lost"
@@ -3924,6 +3962,20 @@ pub(crate) fn thumbnails_made(
 		value["left"] = json!(left);
 		return print_json(&value, output);
 	}
+	writeln!(output, "{}", thumbnails_text(made))?;
+	if left > 0 {
+		writeln!(
+			output,
+			"{} of the formats nib reads still {} none",
+			count(left, "picture", "pictures"),
+			if left == 1 { "has" } else { "have" }
+		)?;
+	}
+	Ok(())
+}
+
+/// What making thumbnails did, in words.
+fn thumbnails_text(made: nibkeep_node::ThumbnailsMade) -> String {
 	let mut parts = vec![format!(
 		"Made {}",
 		count(made.made, "thumbnail", "thumbnails")
@@ -3949,16 +4001,7 @@ pub(crate) fn thumbnails_made(
 	if made.linking_failed {
 		parts.push("an error of the library stopped linking copies".to_owned());
 	}
-	writeln!(output, "{}", parts.join(", "))?;
-	if left > 0 {
-		writeln!(
-			output,
-			"{} of the formats nib reads still {} none",
-			count(left, "picture", "pictures"),
-			if left == 1 { "has" } else { "have" }
-		)?;
-	}
-	Ok(())
+	parts.join(", ")
 }
 
 /// A thumbnail, for people: its size and how it was made, such as `512×384 pixels, made
@@ -5069,6 +5112,7 @@ pub(crate) fn history(
 							"length": length_json(&value.value),
 							"valid_time": value.valid_time.as_ref().map(ToString::to_string),
 							"language": value.language,
+							"modified": value.modified.as_ref().map(ToString::to_string),
 							"recorded": moment_json(value.recorded.millis()),
 							"restated": value.restated.map(|at| moment_json(at.millis())),
 							"replaced": value.replaced.map(|at| moment_json(at.millis())),
@@ -5126,8 +5170,8 @@ pub(crate) fn history(
 	Ok(())
 }
 
-/// What `nib history` notes of a past value: its language, its valid time, a purge that
-/// stated it again, a move that carried it, a migration that moved it to its type's newer
+/// What `nib history` notes of a past value: its language, its valid time, when its file was
+/// last modified, a purge that stated it again, a move that carried it, a migration that moved it to its type's newer
 /// shape, and when it was replaced.
 fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String> {
 	let mut notes = Vec::new();
@@ -5136,6 +5180,9 @@ fn past_value_notes(value: &PastValue, zone: &jiff::tz::TimeZone) -> Vec<String>
 	}
 	if let Some(valid_time) = &value.valid_time {
 		notes.push(valid_time.to_string());
+	}
+	if let Some(modified) = &value.modified {
+		notes.push(format!("the file last modified {modified}"));
 	}
 	if let Some(restated) = value.restated {
 		notes.push(format!(
@@ -7593,26 +7640,9 @@ pub(crate) fn held(
 			json,
 			output,
 		),
-		nibkeep_node::Held::Relay {
-			relay,
-			reached: Ok(()),
-		} => progress(
-			&format!(
-				"Reached the relay {relay}: devices that do not find this one reach it through there."
-			),
-			json,
-			output,
-		),
-		nibkeep_node::Held::Relay {
-			relay,
-			reached: Err(why),
-		} => progress(
-			&format!(
-				"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
-			),
-			json,
-			output,
-		),
+		nibkeep_node::Held::Relay { relay, reached } => {
+			progress(&relay_text(relay, reached.as_ref()), json, output)
+		}
 		nibkeep_node::Held::Answered(answered) => self::answered(answered, json, output),
 		nibkeep_node::Held::Synced(with) => synced_with(std::slice::from_ref(with), json, output),
 		nibkeep_node::Held::Mailbox(with) => {
@@ -7667,6 +7697,16 @@ pub(crate) fn held(
 				output,
 			),
 		},
+		nibkeep_node::Held::MadeThumbnails(made) => match made {
+			Ok(made) if *made == nibkeep_node::ThumbnailsMade::default() => Ok(()),
+			Ok(made) => progress(&format!("{}.", thumbnails_text(*made)), json, output),
+			Err(error) if error.in_use() => Ok(()),
+			Err(error) => progress(&format!("Making thumbnails failed: {error}."), json, output),
+		},
+		nibkeep_node::Held::KeptInStep(pass) => match live_pass_text(pass) {
+			Some(text) => progress(&text, json, output),
+			None => Ok(()),
+		},
 		nibkeep_node::Held::BackedUp(update) => {
 			let updated = match &update.updated {
 				Ok(updated) => Ok(Some(updated.clone())),
@@ -7678,6 +7718,19 @@ pub(crate) fn held(
 			&format!("Syncing failed for a moment, and goes on once it can: {error}."),
 			json,
 			output,
+		),
+	}
+}
+
+/// Whether the program that holds the sync role reached its relay, and what that means for the
+/// devices that do not find this one.
+fn relay_text(relay: &str, reached: Result<&(), &String>) -> String {
+	match reached {
+		Ok(()) => format!(
+			"Reached the relay {relay}: devices that do not find this one reach it through there."
+		),
+		Err(why) => format!(
+			"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
 		),
 	}
 }
@@ -7704,6 +7757,31 @@ fn ports_refused(
 		json,
 		output,
 	)
+}
+
+/// What a pass of a live folder did, if it did something to a file.
+fn live_pass_text(pass: &nibkeep_node::LivePass) -> Option<String> {
+	let folder = pass.directory.display();
+	let kept = match &pass.passed {
+		Ok(kept) => kept,
+		Err(error) => return Some(format!("{folder} is not kept in step: {error}.")),
+	};
+	let updated = &kept.updated;
+	let written = [&updated.written, &updated.deleted, &updated.merged];
+	let written = written.into_iter().map(Vec::len).sum::<usize>()
+		+ updated.moved.len()
+		+ updated.linked.len();
+	let mut parts = Vec::new();
+	for (number, what) in [
+		(kept.recorded.len() + kept.repositories.len(), "recorded"),
+		(written, "written"),
+		(kept.settled.len(), "changed apart, kept as two files"),
+	] {
+		if number > 0 {
+			parts.push(format!("{} {what}", count(number, "change", "changes")));
+		}
+	}
+	(!parts.is_empty()).then(|| format!("{folder}: {}.", parts.join(", ")))
 }
 
 /// Prints what a run of the work on packs did, if it made one or failed at something.
@@ -9786,6 +9864,11 @@ mod tests {
 			}],
 			small_blobs: vec![Problem::SmallBlobs("page 4 is never used".to_owned())],
 			repaired_blobs: Some(nibkeep_node::RepairedBlobs { kept: 9, lost: 2 }),
+			saves: nibkeep_node::SavesReport {
+				drafts_damaged: 1,
+				failed: Some("the disk is away".to_owned()),
+				..nibkeep_node::SavesReport::default()
+			},
 		};
 		let mut output = Vec::new();
 		report(&found, false, &mut output).expect("prints");
@@ -9796,6 +9879,8 @@ mod tests {
 Small blobs, which the spaces share: damaged
   their database is damaged: page 4 is never used
   their database was repaired: 9 blobs kept and 2 lost, which the next sync brings again from other devices that hold them
+Saves kept of places: cannot be read, the disk is away
+Of what your devices have not committed, 1 file held here: damaged; the next sync brings it again
 Personal: 1 change and 2 blobs checked, 1 blob waiting for its key, damaged
   the copy of blob {content} is damaged: it is moved aside, and the next sync brings it again from a device that holds it intact
   the log file is damaged: row 3 missing from index

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value};
+use nibkeep_store::LockFile;
 
 use crate::info::write_file;
 use crate::{DAY, NodeError};
@@ -224,6 +225,7 @@ fn change(
 		.truncate(false)
 		.write(true)
 		.open(&lock_path)
+		.map(LockFile::new)
 		.map_err(NodeError::file(&lock_path))?;
 	// Held until the file is written, so that two programs never record over each other;
 	// the file is read again under it, as another may have written it meanwhile.

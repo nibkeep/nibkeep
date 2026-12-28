@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
@@ -19,9 +19,14 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use super::Change;
 use super::branches::{Clashed, Merge, Piece, merge};
 use super::history::{FolderPoint, READ_LIMIT};
-use super::index::{Entry, HeldFolder, Index, Taken as TakenIn, Taking, Unsettled, Version};
+use super::index::{
+	Arrivals, Entry, HeldFolder, Index, Taken as TakenIn, Taking, Unsettled, Version,
+};
 use super::layout::{Layout, is_at_or_within, is_within, on_disk, renamed};
-use super::locate::{Blocked, Located, goes_through_folders, located, place_for_new};
+use super::locate::{
+	Blocked, Located, goes_through_folders, located, place_for_new, places_for_new,
+};
+use super::own::{is_link_to, link_to};
 use super::paths::{fits_this_system, is_reserved};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
@@ -29,13 +34,14 @@ use super::state::{Current, folders_between, joined, split, stayed};
 use super::walk::{
 	Found, FoundKind, Number, hash_found, is_temporary, look, nanos, open_found, walk,
 };
-use super::{FolderState, MovedCopy, PLACE_TYPES};
+use super::{FolderState, MovedCopy, PLACE_TYPES, PlaceMode, on_demand};
 use crate::NodeError;
 use crate::library::Library;
 use crate::library::checkouts::{
 	copy_checked, put_in_place, remove_leftover, sync_folder_of, temporary_for,
 };
 use crate::rename::{arrive, rename_new};
+use nibkeep_store::{Save, SaveId};
 
 /// What writing a folder, or part of one, wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,9 +58,12 @@ pub struct Written {
 	/// ([technical design: secrets in folders](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders)).
 	pub sealed: Vec<String>,
 	/// The copies with edits not committed that a restore moved beside their paths before it
-	/// wrote there, each path with where its edits are now, as Mercurial's revert keeps them:
+	/// wrote there, as no save could keep them, each path with where its edits are now, as Mercurial's revert keeps them:
 	/// `NAME.orig`, or the first free of `NAME.orig-2` and on.
 	pub aside: Vec<(String, String)>,
+	/// The copies with edits not committed that a restore wrote over, each path with the save
+	/// that holds its edits ([`Library::saves_in_folder`]).
+	pub kept: Vec<(String, SaveId)>,
 	/// The folders that the person moved or renamed here and a restore moved back, each with
 	/// where it was and where it is now, with a `/` after each.
 	pub moved: Vec<(String, String)>,
@@ -70,6 +79,12 @@ pub struct Written {
 	/// What the folder holds that the space does not, left out what `.nibignore` files name:
 	/// it stays, and the next commit takes it in.
 	pub others: Vec<String>,
+	/// The folders with places of their own on this device, by path, each with its own place,
+	/// to which there is a link in its stead.
+	pub linked: Vec<(String, PathBuf)>,
+	/// Whether the time to write in was over before everything was written, so that the next
+	/// passes write the rest.
+	pub unfinished: bool,
 }
 
 /// What removing files from a folder's copy did, as Git's rm does: the copies deleted, for the
@@ -80,8 +95,11 @@ pub struct CopiesRemoved {
 	/// deleted that held nothing, each with a `/` after its path.
 	pub removed: Vec<String>,
 	/// The paths whose copies stay, with why: one that changed meanwhile, that cannot be
-	/// reached, or that was never written here.
+	/// reached, that was never written here, or a new file that no save could be kept of.
 	pub skipped: Vec<(String, String)>,
+	/// The saves that the edits and the new files it deleted are kept as, by path
+	/// ([`Library::restore_save`] brings one back).
+	pub kept: Vec<(String, SaveId)>,
 }
 
 /// What undoing a revision wrote into the copy.
@@ -107,6 +125,8 @@ pub(super) enum Content<'a> {
 	Bytes(&'a [u8], bool),
 	Secret(&'a Version),
 	SecretBytes(&'a [u8], bool),
+	/// What a program saved, which this device kept.
+	Save(&'a Save),
 }
 
 impl<'a> Content<'a> {
@@ -165,6 +185,8 @@ impl Library {
 	/// moment, into an empty or new folder, which is a picture of the past and no copy, never
 	/// over one.
 	///
+	/// A folder in it that has a place of its own on this device is written as a link to that.
+	///
 	/// A copy goes into a folder that holds files too, and never over one of them: a file at
 	/// a path of the folder that holds the space's version counts as written; one that holds an
 	/// older version of its file, whose content the store holds, as behind, which an update
@@ -190,6 +212,51 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Written, NodeError> {
+		let how = (folder, PlaceMode::Commits, None);
+		self.write_folder_as(space, how, into, at, (wall_millis, rng))
+	}
+
+	/// Makes a place on demand of a folder of the space at `into`: a live one, whose files take
+	/// no space on the disk until a program opens them. An app registered the folder at `into`
+	/// for that with the system, and gives the contents.
+	///
+	/// It goes into a folder that holds files too, as [`Library::write_folder`] says, and
+	/// brings nothing to tell what they are where an earlier place left them without their
+	/// content.
+	///
+	/// With a `share`, it writes for no longer than that, and leaves the rest to the passes
+	/// that keep the place in step ([`Written::unfinished`]), so that a large folder does not
+	/// keep others from the library meanwhile. What is there already is taken in first, whole.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NotOnDemand`] if no app registered the folder at `into`, and the
+	/// errors of [`Library::write_folder`].
+	pub fn write_folder_on_demand(
+		&mut self,
+		space: SpaceId,
+		folder: EntityId,
+		(into, share): (&Path, Option<Duration>),
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<Written, NodeError> {
+		if !on_demand::is_possible_in(into) {
+			return Err(NodeError::NotOnDemand(into.to_path_buf()));
+		}
+		let how = (folder, PlaceMode::OnDemand, share);
+		self.write_folder_as(space, how, into, FolderPoint::Now, (wall_millis, rng))
+	}
+
+	/// Writes a folder as [`Library::write_folder`] says, with a place of the mode `mode` if it
+	/// becomes this device's copy, which gets what is written within `share`, if it is given.
+	fn write_folder_as(
+		&mut self,
+		space: SpaceId,
+		(folder, mode, share): (EntityId, PlaceMode, Option<Duration>),
+		into: &Path,
+		at: FolderPoint,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<Written, NodeError> {
 		let folder = self.check_folder(space, folder)?;
 		// Taken before the copy is looked for, so that two writes of the folder as it is never
 		// both make one.
@@ -199,7 +266,6 @@ impl Library {
 			if let Some(root) = self.roots_here(space)?.remove(&folder) {
 				return Err(NodeError::PlaceHereAlready(root));
 			}
-			self.check_apart_here(space, folder)?;
 			Some(locked)
 		} else {
 			None
@@ -216,7 +282,11 @@ impl Library {
 			self.check_no_other_library(into)?;
 		}
 		let root = self.checked_new_root(into)?;
-		let state = self.folder_state_at(space, folder, at)?;
+		let state = if locked.is_some() {
+			self.place_state(space, (folder, &root), None)?
+		} else {
+			self.folder_state_at(space, folder, at)?
+		};
 		// Of an empty folder too, as a checkout whose copy was deleted is still recorded.
 		self.check_no_checkout_at(&root, &state)?;
 		let apart = self.apart();
@@ -225,18 +295,23 @@ impl Library {
 			apart: &apart,
 		};
 		let is_copy = locked.is_some();
-		let (mut written, taken) = self.write_files(space, place, &state, (held, is_copy))?;
+		let on_demand = mode == PlaceMode::OnDemand;
+		let ends = share.map(|share| Instant::now() + share);
+		let how = (held, is_copy, on_demand);
+		let (mut written, taken) = self.write_files(space, place, &state, (how, ends))?;
 		if is_copy {
 			self.install_standard(space, &PLACE_TYPES, wall_millis, rng)?;
-			let (kept, operations) = self.new_place(space, folder, &root, rng)?;
+			let (kept, operations) = self.new_place(space, (folder, mode), &root, rng)?;
 			self.commit(space, operations, wall_millis, rng)?;
 			let index = self.index()?;
+			index.forget_place(folder)?;
 			index.take(
 				folder,
 				&Taking {
 					set: &taken.entries,
+					named: &taken.named,
 					folders: Some(&taken.folders),
-					taken: Some(&TakenIn {
+					taken: (!written.unfinished).then_some(&TakenIn {
 						up_to: state.read_up_to.clone(),
 						commits: BTreeSet::new(),
 					}),
@@ -247,7 +322,7 @@ impl Library {
 				index.mark(folder, path, why)?;
 			}
 			self.note_secrets(space, (folder, &index), &state, &taken.entries)?;
-			index.keep_place(folder, &kept)?;
+			index.keep_place(space, folder, &kept)?;
 			index.know(folder)?;
 			if held {
 				written.others = self.others_in(space, folder, &root, &state)?;
@@ -259,13 +334,14 @@ impl Library {
 	/// Writes the folders and files of `state` at the place, as [`Library::write_folder`]
 	/// says, taking in what was there, if it `held` anything: what was written, and what the
 	/// index takes in of it. Into a copy, no secret file is written that came into the folder
-	/// from outside.
+	/// from outside; with `on_demand`, a file is put there without its content; and once it
+	/// `ends`, nothing more is written.
 	fn write_files(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		state: &FolderState,
-		(held, is_copy): (bool, bool),
+		((held, is_copy, on_demand), ends): ((bool, bool, bool), Option<Instant>),
 	) -> Result<(Written, TakenFromSpace), NodeError> {
 		let read_at = nanos(SystemTime::now()).unwrap_or(0);
 		let mut written = Written {
@@ -273,6 +349,7 @@ impl Library {
 			..Written::default()
 		};
 		let mut entries = Vec::new();
+		let mut new = Vec::new();
 		let mut marked = Vec::new();
 		let folders = make_folders_of(place, state, &mut written);
 		// What makes a file secret in the folder as it was: the built-in names, and its own
@@ -334,33 +411,75 @@ impl Library {
 					continue;
 				}
 			}
-			let content = state.content(version, state.is_secret(current.entity));
-			match self.write_new(space, place, path, &content) {
-				Ok(found) => {
-					written.written.push(path.clone());
-					entries.push((
-						path.clone(),
-						Entry {
-							entity: current.entity,
-							version: version.clone(),
-							size: found.size,
-							modified: found.modified,
-							read_at,
-							number: Number::of(&found.on_disk),
-							heads,
-							parts,
-						},
-					));
-				}
-				Err(why) => written.skipped.push((path.clone(), why)),
-			}
+			new.push(NewFile {
+				path,
+				entity: current.entity,
+				version: version.clone(),
+				heads,
+				parts,
+			});
 		}
-		let taken = TakenFromSpace {
+		let mut taken = TakenFromSpace {
 			entries,
+			named: Vec::new(),
 			folders,
 			marked,
 		};
+		let ends = (on_demand, ends);
+		self.write_new_files(
+			space,
+			(place, state),
+			(new, read_at),
+			ends,
+			(&mut written, &mut taken),
+		);
 		Ok((written, taken))
+	}
+
+	/// Writes files of `state` where nothing is, each at its path; and with `on_demand`, without
+	/// their contents, until the time that `ends` says, if it says one.
+	fn write_new_files(
+		&self,
+		space: SpaceId,
+		(place, state): (Place<'_>, &FolderState),
+		(new, read_at): (Vec<NewFile<'_>>, i64),
+		(on_demand, ends): (bool, Option<Instant>),
+		(written, taken): (&mut Written, &mut TakenFromSpace),
+	) {
+		let mut take = |file: NewFile<'_>, made: Result<Found, String>| {
+			let path = file.path.to_owned();
+			match made {
+				Ok(found) => {
+					written.written.push(path.clone());
+					if found.away {
+						taken.named.push(path.clone());
+					}
+					taken.entries.push((path, file.entry(&found, read_at)));
+				}
+				Err(why) => written.skipped.push((path, why)),
+			}
+		};
+		let write = |file: &NewFile<'_>| {
+			let content = state.content(&file.version, state.is_secret(file.entity));
+			self.write_new(space, place, file.path, &content)
+		};
+		if on_demand {
+			let what =
+				|file: &NewFile<'_>| (file.path.to_owned(), file.entity, file.version.clone());
+			let is_over = |_| ends.is_some_and(|ends| Instant::now() >= ends);
+			let all =
+				self.show_together(space, (place, state), (new, what), is_over, |file, made| {
+					let made = made.unwrap_or_else(|| write(&file));
+					take(file, made);
+				});
+			written.unfinished = !all;
+			written.written.sort();
+		} else {
+			for file in new {
+				let made = write(&file);
+				take(file, made);
+			}
+		}
 	}
 
 	/// What a folder that held files before a folder was written into it holds at the folder's
@@ -413,17 +532,31 @@ impl Library {
 			number: Number::of(&found.on_disk),
 			heads,
 			parts: Vec::new(),
+			arrivals: Arrivals::default(),
 		};
 		if &copy == version {
 			let same = entry(copy, found.modified, heads.clone());
 			return Ok(Taken::Copy(Kept::Same, Box::new(same)));
 		}
 		if !same_content(&copy, version)
-			&& let Some(past) = self.past_version(space, entity, &copy)?
+			&& let Some(past) = self.past_version(space, entity, (&copy, found.away))?
 		{
 			let heads = self.heads_holding(space, entity, &past)?;
 			let older = entry(past, found.modified, heads);
 			return Ok(Taken::Copy(Kept::Older, Box::new(older)));
+		}
+		// A file on demand that an earlier place left tells what it was edited from.
+		if let Some(content) = on_demand::version_named(&found.on_disk, entity)
+			&& let from = (Version::File {
+				content,
+				executable: super::compare::is_executable(Some(version)),
+			})
+			&& !same_content(&from, version)
+			&& let Some(from) = self.past_version(space, entity, (&from, true))?
+		{
+			let heads = self.heads_holding(space, entity, &from)?;
+			let edited = entry(from, None, heads);
+			return Ok(Taken::Copy(Kept::Differing, Box::new(edited)));
 		}
 		let edited = entry(version.clone(), None, heads.clone());
 		Ok(Taken::Copy(Kept::Differing, Box::new(edited)))
@@ -527,8 +660,8 @@ impl Library {
 	/// in the folder at `path`, as it was at a point of the folder's history; as it is, a file
 	/// deleted from the space comes back too. It records nothing: committing it does, after
 	/// the person checked it. A copy with edits that are not committed, its executable bit
-	/// too, is moved beside its path first, and marked, so that no commit takes it in
-	/// ([`Written::aside`]). As the folder is, one that the person moved from `path` or from
+	/// too, is kept as a save first ([`Written::kept`]), or, where it cannot be, moved beside its
+	/// path, and marked, so that no commit takes it in ([`Written::aside`]). As the folder is, one that the person moved from `path` or from
 	/// within it goes back first, with what is in it ([`Written::moved`]); one asked for by its
 	/// path here stays there.
 	///
@@ -548,8 +681,12 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
-		let now = self.folder_state(space, folder)?;
-		let then = self.folder_state_at(space, folder, at)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
+		let then = if at == FolderPoint::Now {
+			self.place_state(space, (folder, &root), Some(&index))?
+		} else {
+			self.folder_state_at(space, folder, at)?.without_own(&now)
+		};
 		let mut layout = self.layout_here(space, (folder, &root), &now, &index)?;
 		let apart = self.apart();
 		let place = Place {
@@ -611,7 +748,10 @@ impl Library {
 				}
 			}
 		}
+		let kept = self.keep_copies((space, folder, &index), (&now, &layout), copies_in(&plan));
 		written.sealed.sort();
+		let to_write = (plan.iter()).filter_map(|(candidate, ..)| layout.held_path(candidate));
+		index.forget_arrivals(folder, to_write)?;
 		for (candidate, version, secret, there) in plan {
 			let content = then.content(&version, secret);
 			let done = match &there {
@@ -623,13 +763,12 @@ impl Library {
 						let in_space = layout.space_path(&now, name);
 						now.by_path.contains_key(&in_space)
 							|| then.by_path.contains_key(&in_space)
-							|| (layout.held_path(name))
-								.is_some_and(|held| entries.contains_key(&held))
+							|| written_at(&entries, &layout, name)
 					};
 					let edited = (candidate.as_str(), found);
 					let at = (&index, folder, place, &layout);
-					self.write_keeping_edits(space, at, (edited, &held), &content)?
-						.map(|beside| written.aside.push((candidate.clone(), beside)))
+					let content = (&content, kept.get(&candidate).copied());
+					self.write_over_edits(space, at, (edited, &held), content, &mut written)?
 				}
 			};
 			match done {
@@ -641,35 +780,44 @@ impl Library {
 		Ok(written)
 	}
 
-	/// Writes `content` at `path`, whose copy `found` has edits not committed, once the copy
-	/// is moved beside it ([`set_aside`]); where writing fails, the copy goes back. Returns
-	/// where the edits are, or why nothing was written.
-	fn write_keeping_edits(
+	/// Writes `content` at `path`, whose copy `found` has edits not committed: over it if a save
+	/// has them, `kept`, or else once the copy is moved beside it ([`set_aside`]); where writing
+	/// fails, the copy goes back. Notes where the edits are, or returns why nothing was written.
+	pub(super) fn write_over_edits(
 		&self,
 		space: SpaceId,
 		(index, folder, place, layout): (&Index, EntityId, Place<'_>, &Layout),
 		((path, found), held): ((&str, &Found), Held<'_>),
-		content: &Content<'_>,
-	) -> Result<Result<String, String>, NodeError> {
+		(content, kept): (&Content<'_>, Option<SaveId>),
+		written: &mut Written,
+	) -> Result<Result<(), String>, NodeError> {
+		if let Some(save) = kept {
+			let done = self.write_over(space, found, content);
+			if done.is_ok() {
+				written.kept.push((path.to_owned(), save));
+			}
+			return Ok(done);
+		}
 		let beside = match set_aside((index, layout), (folder, place), (path, held), found)? {
 			Ok(beside) => beside,
 			Err(why) => return Ok(Err(why)),
 		};
-		match self.write_new(space, place, path, content) {
-			Ok(_) => Ok(Ok(beside)),
-			Err(why) => {
-				bring_back((index, layout), (folder, place), (path, &beside), found)?;
-				Ok(Err(why))
-			}
+		if let Err(why) = self.write_new(space, place, path, content) {
+			bring_back((index, layout), (folder, place), (path, &beside), found)?;
+			return Ok(Err(why));
 		}
+		written.aside.push((path.to_owned(), beside));
+		Ok(Ok(()))
 	}
 
 	/// Deletes from the copy of a folder on this device the file or link at each of `paths`,
 	/// or the folder's files and links in the folder there, the whole copy for an empty path,
 	/// and the folders they leave empty, as Git's rm does: what the next commit records as
 	/// deleted. It records nothing. A copy with edits that are not committed stays, unless
-	/// `force`, and so does whatever the space does not hold; every copy is looked at before
-	/// any is deleted.
+	/// `force`, and so does what the space does not hold, unless `force` and one of `paths`
+	/// names it itself; it leaves the folders that the space holds. What `force` deletes is
+	/// kept as a save first, and a file that the space does not hold stays where none can be
+	/// kept, as nothing else has it. Every copy is looked at before any is deleted.
 	///
 	/// # Errors
 	///
@@ -693,9 +841,16 @@ impl Library {
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
-		let now = self.folder_state(space, folder)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
 		let layout = self.layout_here(space, (folder, &root), &now, &index)?;
 		let in_space = layout.of_space(&now);
+		for (path, own) in &now.linked {
+			let at = on_disk(&in_space, path);
+			if paths.iter().any(|asked| is_at_or_within(&at, asked)) {
+				let own = own.clone();
+				return Err(NodeError::OwnPlace { path: at, own });
+			}
+		}
 		let apart = self.apart();
 		let under =
 			|path: &str, candidate: &str| path.is_empty() || is_at_or_within(candidate, path);
@@ -709,13 +864,19 @@ impl Library {
 			files.iter().any(|candidate| under(path, candidate))
 				|| folders.iter().any(|candidate| under(path, candidate))
 		};
-		if let Some(path) = paths.iter().find(|path| !is_held(path)) {
-			return Err(NodeError::NotInFolder(path.clone()));
+		let mut new = Vec::new();
+		for path in paths.iter().filter(|path| !is_held(path)) {
+			let found = match located(&root, path, &apart) {
+				Located::Here(on_disk) if force => look(&on_disk).ok(),
+				_ => None,
+			};
+			let found = found.ok_or_else(|| NodeError::NotInFolder(path.clone()))?;
+			new.push((path.clone(), found, true));
 		}
 		let chosen: Vec<&String> = (files.iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
-		let mut emptied: Vec<&String> = (folders.into_iter())
+		let emptied: Vec<&String> = (folders.into_iter())
 			.filter(|candidate| paths.iter().any(|path| under(path, candidate)))
 			.collect();
 		let mut removed = CopiesRemoved::default();
@@ -739,37 +900,17 @@ impl Library {
 					if !unedited && !force {
 						return Err(NodeError::EditedCopy(candidate.clone()));
 					}
-					plan.push((candidate.clone(), found));
+					plan.push((candidate.clone(), found, !unedited));
 				}
 			}
 		}
-		for (candidate, found) in plan {
-			// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
-			if !still_the_copy(&found) {
-				let why = "it changed meanwhile".to_owned();
-				removed.skipped.push((candidate, why));
-				continue;
-			}
-			match fs::remove_file(&found.on_disk) {
-				Ok(()) => {
-					sync_folder_of(&found.on_disk);
-					remove_emptied(&root, &found.on_disk);
-					removed.removed.push(candidate);
-				}
-				Err(error) => removed.skipped.push((candidate, error.to_string())),
-			}
-		}
-		// The folders in what is deleted that are left empty, the innermost first.
-		emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
-		let mut cleared: Vec<&String> = Vec::new();
-		for folder in emptied {
-			if let Located::Here(on_disk) = located(&root, folder, &apart)
-				&& fs::remove_dir(&on_disk).is_ok()
-			{
-				sync_folder_of(&on_disk);
-				cleared.push(folder);
-			}
-		}
+		let at = (space, folder, &index);
+		self.delete_kept(at, (&now, &layout), &root, (plan, new), &mut removed);
+		let place = Place {
+			root: &root,
+			apart: &apart,
+		};
+		let cleared = delete_emptied(place, emptied);
 		let told: Vec<String> = (cleared.iter())
 			.filter(|folder| !cleared.iter().any(|other| is_within(folder, other)))
 			.filter(|folder| !(removed.removed.iter()).any(|path| is_within(path, folder)))
@@ -777,7 +918,37 @@ impl Library {
 			.collect();
 		removed.removed.extend(told);
 		removed.removed.sort();
+		removed.kept.sort();
 		Ok(removed)
+	}
+
+	/// Deletes the copies of a `plan` from the place `root`, those that were edited once a save
+	/// of each is kept if one can be, and then files that are `new`, which the space does not
+	/// hold: only those kept, as nothing else has them. It says in `removed` what came of each.
+	fn delete_kept(
+		&self,
+		at: (SpaceId, EntityId, &Index),
+		(state, layout): (&FolderState, &Layout),
+		root: &Path,
+		(plan, new): (ToDelete, ToDelete),
+		removed: &mut CopiesRemoved,
+	) {
+		let copies = (plan.iter())
+			.chain(&new)
+			.map(|(at, found, edited)| (at.as_str(), found, *edited));
+		let kept = self.keep_copies(at, (state, layout), copies);
+		delete_copies(root, plan, (&kept, &BTreeSet::new()), removed);
+		let (due, stay): (Vec<_>, Vec<_>) =
+			(new.into_iter()).partition(|(path, ..)| kept.contains_key(path));
+		removed.skipped.extend(stay.into_iter().map(|(path, ..)| {
+			let why = "it is new, and no save of it can be kept".to_owned();
+			(path, why)
+		}));
+		// What the space does not hold leaves the folders that it holds where they are.
+		let held = (layout.of_space(state).values())
+			.map(|folder| root.join(folder))
+			.collect();
+		delete_copies(root, due, (&kept, &held), removed);
 	}
 
 	/// Writes into the copy of a folder on this device what undoes a revision, and only that,
@@ -803,7 +974,8 @@ impl Library {
 		let index = self.index()?;
 		let entries = index.entries(folder)?;
 		let (after, before) = self.states_of_commit(space, folder, revision)?;
-		let now = self.folder_state(space, folder)?;
+		let now = self.place_state(space, (folder, &root), Some(&index))?;
+		let (after, before) = (after.without_own(&now), before.without_own(&now));
 		let apart = self.apart();
 		let place = Place {
 			root: &root,
@@ -845,6 +1017,8 @@ impl Library {
 		if !behind.is_empty() {
 			return Err(NodeError::PlaceStale(behind));
 		}
+		let held = (plan.touched()).filter_map(|(entity, _)| Some(entries.get(&entity)?.0.clone()));
+		index.forget_arrivals(folder, held)?;
 		// First what is in the way goes, then the folders that moved go back, then the files,
 		// then what was deleted comes back, then edits are undone: the order in which no step
 		// meets another's.
@@ -1205,6 +1379,15 @@ fn make_missing(
 
 /// Makes a folder at `path` of the place, where nothing is, with those above it.
 pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
+	make_at(place, path, |target| fs::create_dir(target))
+}
+
+/// Makes what `make` does at `path` of the place, where nothing is, with the folders above it.
+pub(super) fn make_at(
+	place: Place<'_>,
+	path: &str,
+	make: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
 	if !path.split('/').all(fits_this_system) {
 		return Err("this system cannot write its name".to_owned());
 	}
@@ -1215,7 +1398,7 @@ pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
 	if let Some(above) = target.parent() {
 		make_folders(above).map_err(|error| error.to_string())?;
 	}
-	fs::create_dir(&target).map_err(|error| not_placed(&error))?;
+	make(&target).map_err(|error| not_placed(&error))?;
 	if !goes_through_folders(place.root, &target) {
 		return Err("its way goes through a link".to_owned());
 	}
@@ -1228,8 +1411,37 @@ pub(super) fn make_folder(place: Place<'_>, path: &str) -> Result<(), String> {
 #[derive(Default)]
 struct TakenFromSpace {
 	entries: Vec<(String, Entry)>,
+	/// The paths of those that are placeholders, which carry the names of what they hold.
+	named: Vec<String>,
 	folders: BTreeMap<String, HeldFolder>,
 	marked: Vec<(String, String)>,
+}
+
+/// A file of a folder to write where nothing is.
+struct NewFile<'a> {
+	path: &'a str,
+	entity: EntityId,
+	version: Version,
+	/// The statements behind the version, and the contents that it merges.
+	heads: BTreeSet<StatementId>,
+	parts: Vec<nibkeep_base::Hash>,
+}
+
+impl NewFile<'_> {
+	/// The index's entry of the copy written, which is as it was `found` then.
+	fn entry(self, found: &Found, read_at: i64) -> Entry {
+		Entry {
+			entity: self.entity,
+			version: self.version,
+			size: found.size,
+			modified: found.modified,
+			read_at,
+			number: Number::of(&found.on_disk),
+			heads: self.heads,
+			parts: self.parts,
+			arrivals: Arrivals::default(),
+		}
+	}
 }
 
 /// Makes the folders of `state` at the place, but those that are there, and returns them by
@@ -1243,6 +1455,26 @@ fn make_folders_of(
 	for (path, entities) in &state.folders {
 		let (above, _) = split(path);
 		if !path.is_empty() && !folders.contains_key(above) {
+			continue;
+		}
+		if let Some(own) = state.linked.get(path) {
+			let made = if is_link_to(place, path, own) {
+				Ok(())
+			} else {
+				link_to(place, path, own)
+			};
+			match made {
+				Ok(()) => {
+					written.linked.push((path.clone(), own.clone()));
+					let folder = HeldFolder {
+						entities: entities.clone(),
+						number: Number::of(&place.root.join(path)),
+						leads_to: Some(own.clone()),
+					};
+					folders.insert(path.clone(), folder);
+				}
+				Err(why) => written.skipped.push((format!("{path}/"), why)),
+			}
 			continue;
 		}
 		let there = match located(place.root, path, place.apart) {
@@ -1264,8 +1496,12 @@ fn make_folders_of(
 				if empty && !path.is_empty() {
 					written.written.push(within);
 				}
-				let (entities, number) = (entities.clone(), Number::of(&there));
-				folders.insert(path.clone(), HeldFolder { entities, number });
+				let folder = HeldFolder {
+					entities: entities.clone(),
+					number: Number::of(&there),
+					leads_to: None,
+				};
+				folders.insert(path.clone(), folder);
 			}
 			Err(why) => written.skipped.push((format!("{path}/"), why)),
 		}
@@ -1305,10 +1541,11 @@ pub(super) fn aside_path(at: &str) -> String {
 }
 
 /// Removes the folders above `deleted`, below the place `root`, that its deletion left empty,
-/// from the innermost, each saved into the folder that held it.
-fn remove_emptied(root: &Path, deleted: &Path) {
+/// from the innermost, up to one of those that `stay`, each saved into the folder that held it.
+fn remove_emptied(root: &Path, deleted: &Path, stay: &BTreeSet<PathBuf>) {
 	for folder in deleted.ancestors().skip(1) {
-		if folder == root || !folder.starts_with(root) || fs::remove_dir(folder).is_err() {
+		let is_above = folder != root && folder.starts_with(root);
+		if !is_above || stay.contains(folder) || fs::remove_dir(folder).is_err() {
 			break;
 		}
 		sync_folder_of(folder);
@@ -1316,7 +1553,36 @@ fn remove_emptied(root: &Path, deleted: &Path) {
 }
 
 /// Whether the space holds a path, then or now, which no copy set aside may take.
-type Held<'a> = &'a dyn Fn(&str) -> bool;
+pub(super) type Held<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Copies to delete, each at its path, with whether it holds what no version does.
+type ToDelete = Vec<(String, Found, bool)>;
+
+/// Deletes the copies of a `plan`, each at a path, and the folders they leave empty but those
+/// that `stay`, and says of each what came of it, with the save it is `kept` as.
+fn delete_copies(
+	root: &Path,
+	plan: ToDelete,
+	(kept, stay): (&BTreeMap<String, SaveId>, &BTreeSet<PathBuf>),
+	removed: &mut CopiesRemoved,
+) {
+	for (path, found, _) in plan {
+		// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
+		if !still_the_copy(&found) {
+			(removed.skipped).push((path, "it changed meanwhile".to_owned()));
+			continue;
+		}
+		match fs::remove_file(&found.on_disk) {
+			Ok(()) => {
+				sync_folder_of(&found.on_disk);
+				remove_emptied(root, &found.on_disk, stay);
+				(removed.kept).extend(kept.get(&path).map(|save| (path.clone(), *save)));
+				removed.removed.push(path);
+			}
+			Err(error) => removed.skipped.push((path, error.to_string())),
+		}
+	}
+}
 
 /// Whether the copy that `found` is is still as it was read: the same file, of the same size
 /// and time, as a save made meanwhile replaces it.
@@ -1370,6 +1636,33 @@ fn set_aside(
 /// mark goes along with a folder that the person moves.
 fn marked_at(layout: &Layout, at: &str) -> String {
 	layout.held_path(at).unwrap_or_else(|| at.to_owned())
+}
+
+/// What a restore writes at a path: the version, whether it is of a secret file, and the copy
+/// that is there, with whether that has edits not committed.
+type ToRestore = (String, Version, bool, Option<(Found, bool)>);
+
+/// The copies that a restore writes over, each with whether it has edits.
+fn copies_in(plan: &[ToRestore]) -> impl Iterator<Item = (&str, &Found, bool)> {
+	(plan.iter()).filter_map(|(at, _, _, there)| {
+		let (found, edited) = there.as_ref()?;
+		Some((at.as_str(), found, *edited))
+	})
+}
+
+/// Deletes those of these folders that are left empty, the innermost first, and returns them.
+fn delete_emptied<'a>(place: Place<'_>, mut emptied: Vec<&'a String>) -> Vec<&'a String> {
+	emptied.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
+	let mut cleared = Vec::new();
+	for folder in emptied {
+		if let Located::Here(on_disk) = located(place.root, folder, place.apart)
+			&& fs::remove_dir(&on_disk).is_ok()
+		{
+			sync_folder_of(&on_disk);
+			cleared.push(folder);
+		}
+	}
+	cleared
 }
 
 /// Puts back at `path` the edits that [`set_aside`] moved to `beside`, where nothing came
@@ -1666,9 +1959,8 @@ impl Library {
 		})
 	}
 
-	/// Writes `content` at the path `path` of the place, where nothing is: never through a
-	/// link, outside the place, or into `.nib`, a `.git` or the library's own folder. Returns
-	/// what is there then, or why nothing was written.
+	/// Writes `content` at the path `path` of the place, where nothing is, as
+	/// [`Library::place_new`] does.
 	pub(super) fn write_new(
 		&self,
 		space: SpaceId,
@@ -1676,40 +1968,77 @@ impl Library {
 		path: &str,
 		content: &Content<'_>,
 	) -> Result<Found, String> {
-		if !path.split('/').all(fits_this_system) {
-			return Err("this system cannot write its name".to_owned());
-		}
+		Self::place_new(place, path, |target| {
+			let temporary = temporary_for(target, "tree");
+			remove_leftover(&temporary);
+			let made = self
+				.write_temporary(space, content, &temporary)
+				.and_then(|()| {
+					// The copy beside its place is in the place's folder, then, and so is its
+					// place: a link that comes later leads to no such copy.
+					if !goes_through_folders(place.root, target) {
+						return Err(THROUGH_A_LINK.to_owned());
+					}
+					put_in_place(&temporary, target).map_err(|error| not_placed(&error))
+				});
+			if made.is_err() {
+				remove_leftover(&temporary);
+			}
+			made
+		})
+	}
+
+	/// Has `make` make a file or a link at the path `path` of the place, where nothing is, as
+	/// it is given on the disk: never through a link, outside the place, or into `.nib`, a
+	/// `.git` or the library's own folder. Returns what is there then, or why nothing is.
+	pub(super) fn place_new(
+		place: Place<'_>,
+		path: &str,
+		make: impl FnOnce(&Path) -> Result<(), String>,
+	) -> Result<Found, String> {
+		let (folder, name) = split(path);
+		let (_, mut targets) = Self::places_for(place, (folder, &[name]))?;
+		let target = targets
+			.pop()
+			.unwrap_or_else(|| Err(IN_ITS_PLACE.to_owned()))?;
+		arrive(&target);
+		make(&target)?;
+		look(&target)
+	}
+
+	/// Where new files with these names go in the folder at the path `folder` of the place, as
+	/// [`Library::place_new`] says, with the folder, which is made if it is not there.
+	pub(super) fn places_for(
+		place: Place<'_>,
+		(folder, names): (&str, &[&str]),
+	) -> Result<(PathBuf, Vec<Result<PathBuf, String>>), String> {
+		const NO_NAME_HERE: &str = "this system cannot write its name";
 		let blocked = |why| match why {
 			Blocked::Taken => IN_ITS_PLACE.to_owned(),
 			Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
 		};
-		let linked = || "its way goes through a link".to_owned();
-		let target = place_for_new(place.root, path, place.apart).map_err(blocked)?;
-		if let Some(parent) = target.parent() {
-			make_folders(parent).map_err(|error| error.to_string())?;
+		if !(folder.is_empty() || folder.split('/').all(fits_this_system)) {
+			return Err(NO_NAME_HERE.to_owned());
+		}
+		let find = || places_for_new(place.root, (folder, names), place.apart).map_err(blocked);
+		let (at, targets) = find()?;
+		if fs::symlink_metadata(&at).is_err() {
+			make_folders(&at).map_err(|error| error.to_string())?;
 			// What made the folders may have raced a link into them.
-			if place_for_new(place.root, path, place.apart).as_ref() != Ok(&target) {
-				return Err(linked());
+			if find()? != (at.clone(), targets.clone()) {
+				return Err(THROUGH_A_LINK.to_owned());
 			}
 		}
-		arrive(&target);
-		let temporary = temporary_for(&target, "tree");
-		remove_leftover(&temporary);
-		let made = self
-			.write_temporary(space, content, &temporary)
-			.and_then(|()| {
-				// The copy beside its place is in the place's folder, then, and so is its place: a
-				// link that comes later leads to no such copy.
-				if !goes_through_folders(place.root, &target) {
-					return Err(linked());
+		let targets = (names.iter().zip(targets))
+			.map(|(name, target)| {
+				if fits_this_system(name) {
+					target.map_err(blocked)
+				} else {
+					Err(NO_NAME_HERE.to_owned())
 				}
-				put_in_place(&temporary, &target).map_err(|error| not_placed(&error))
-			});
-		if made.is_err() {
-			remove_leftover(&temporary);
-		}
-		made?;
-		look(&target)
+			})
+			.collect();
+		Ok((at, targets))
 	}
 
 	/// Writes `content` over the copy that `found` is, if it is still that copy, as it was
@@ -1767,6 +2096,7 @@ impl Library {
 				.and_then(|()| set_executable(temporary, *executable)),
 			Content::SecretBytes(bytes, executable) => bytes_into(bytes, temporary, true)
 				.and_then(|()| set_executable(temporary, *executable)),
+			Content::Save(save) => self.save_into(save, temporary),
 		}
 	}
 
@@ -1787,7 +2117,9 @@ impl Library {
 		}
 		let open = self.space(space).map_err(|error| error.to_string())?;
 		let gone = || "this device holds no copy of its content".to_owned();
-		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content) {
+		let is_held = open.stored.has_secret_blob_key(content)
+			&& (open.stored.holds_blob(content)).map_err(|error| error.to_string())?;
+		if !is_held {
 			return Err(gone());
 		}
 		let mut reader = open.stored.open_blob(content).map_err(|_| gone())?;
@@ -1816,7 +2148,7 @@ impl Library {
 			return Ok(None);
 		}
 		let open = self.space(space)?;
-		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content) {
+		if !open.stored.has_secret_blob_key(content) || !open.stored.holds_blob(content)? {
 			return Ok(None);
 		}
 		let reader = open.stored.open_blob(content)?;
@@ -1867,11 +2199,14 @@ pub(super) fn make_folders(folder: &Path) -> io::Result<()> {
 	Ok(())
 }
 
+/// Why a copy was not written where a link is on its way.
+const THROUGH_A_LINK: &str = "its way goes through a link";
+
 /// Why a copy was not written or moved where something else is.
 const IN_ITS_PLACE: &str = "something is in its place";
 
 /// Why a copy could not be put in its place, which must be free.
-fn not_placed(error: &io::Error) -> String {
+pub(super) fn not_placed(error: &io::Error) -> String {
 	match error.kind() {
 		io::ErrorKind::AlreadyExists => IN_ITS_PLACE.to_owned(),
 		_ => error.to_string(),
@@ -1928,7 +2263,7 @@ impl Owned {
 
 /// The version that the copy at `path` on the disk last held as the index says, or else, as
 /// the space holds it.
-fn recorded_version<'a>(
+pub(super) fn recorded_version<'a>(
 	(entries, now, layout): (&'a BTreeMap<String, Entry>, &'a FolderState, &Layout),
 	path: &str,
 ) -> Option<&'a Version> {
@@ -1940,7 +2275,7 @@ fn recorded_version<'a>(
 }
 
 /// Whether the index has an entry of a copy at `path` on the disk.
-fn written_at(entries: &BTreeMap<String, Entry>, layout: &Layout, path: &str) -> bool {
+pub(super) fn written_at(entries: &BTreeMap<String, Entry>, layout: &Layout, path: &str) -> bool {
 	(layout.held_path(path)).is_some_and(|held| entries.contains_key(&held))
 }
 
@@ -2034,7 +2369,7 @@ fn same_content(a: &Version, b: &Version) -> bool {
 
 /// Writes bytes into the new file `temporary`, which only its owner may read on Unix if
 /// `private` says so, and saves it to the disk.
-fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
+pub(super) fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
 	let mut file = new_file(temporary, private).map_err(|error| error.to_string())?;
 	file.write_all(bytes)
 		.and_then(|()| file.sync_all())
@@ -2085,7 +2420,7 @@ pub(super) fn set_executable(path: &Path, executable: bool) -> Result<(), String
 
 /// Makes a symbolic link at `at` to `target`, as it was written; where the system cannot,
 /// as Windows without leave, says so.
-fn make_link(target: &str, at: &Path) -> Result<(), String> {
+pub(super) fn make_link(target: &str, at: &Path) -> Result<(), String> {
 	#[cfg(unix)]
 	{
 		std::os::unix::fs::symlink(target, at).map_err(|error| error.to_string())

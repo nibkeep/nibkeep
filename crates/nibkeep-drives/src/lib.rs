@@ -6,14 +6,23 @@
 //!
 //! And a rename that replaces nothing ([technical design: places by commits]), which Rust has not, and
 //! which on other systems `nibkeep-node` takes from `rustix`; and the number by which a file
-//! system knows a file or a folder, which tells one that moved. And whether the computer runs
-//! on its battery.
+//! system knows a file or a folder, which tells one that moved. And reading a file out of the
+//! way of the programs that save it ([technical design: live places]), and whether one has it
+//! open for writing; and hearing that something changed in a folder. And a link to a folder that
+//! takes no right that a user lacks. And whether the computer runs on its battery. And files that
+//! take no space until a program opens them ([technical design: files on demand]).
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
 //! [technical design: where the copies are]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#96-where-the-copies-are
+//! [technical design: files on demand]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#159-files-on-demand
+//! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 //! [technical design: places by commits]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#155-places-by-commits
 
+#[cfg(windows)]
+mod cloud;
+#[cfg(windows)]
+mod junction;
 #[cfg(windows)]
 mod number;
 #[cfg(windows)]
@@ -21,8 +30,20 @@ mod power;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
+mod watch;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod yielding;
 
+#[cfg(windows)]
+pub use cloud::{
+	Placeholder, PlaceholderFound, is_away, is_kept_here, keep_here, make_placeholder,
+	make_placeholders, name_folder, name_placeholder, placeholder_at, register_sync_root,
+	replace_with_placeholder, takes_placeholders, unregister_sync_root,
+};
+#[cfg(windows)]
+pub use junction::link_to_folder;
 #[cfg(windows)]
 pub use number::file_number;
 #[cfg(windows)]
@@ -30,7 +51,11 @@ pub use power::on_battery;
 #[cfg(windows)]
 pub use rename::rename_new;
 #[cfg(windows)]
+pub use watch::FolderWatch;
+#[cfg(windows)]
 pub use windows::partition_tables;
+#[cfg(windows)]
+pub use yielding::{YieldingFile, is_open_for_writing};
 
 /// A drive's partition table, by its ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

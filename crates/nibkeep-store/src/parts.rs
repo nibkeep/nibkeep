@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use nibkeep_base::Hash;
 
 use crate::blobs::{Blobs, lock_in, make_directory, staged_name};
+use crate::lock_file::LockFile;
 
 /// The directory of the parts, in a replica's folder.
 const PARTIAL: &str = "partial";
@@ -43,7 +44,7 @@ pub fn part_len(replica: &Path, sealed: &Hash) -> u64 {
 pub fn part_in_use(replica: &Path, sealed: &Hash) -> io::Result<bool> {
 	let _lock = lock_in(replica)?;
 	let file = match File::open(path_of(replica, sealed)) {
-		Ok(file) => file,
+		Ok(file) => LockFile::new(file),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
 		Err(error) => return Err(error),
 	};
@@ -90,7 +91,7 @@ pub fn drop_part(replica: &Path, sealed: &Hash) -> io::Result<bool> {
 	let _lock = lock_in(replica)?;
 	let path = path_of(replica, sealed);
 	let file = match File::open(&path) {
-		Ok(file) => file,
+		Ok(file) => LockFile::new(file),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
 		Err(error) => return Err(error),
 	};
@@ -108,7 +109,7 @@ pub fn drop_part(replica: &Path, sealed: &Hash) -> io::Result<bool> {
 pub(crate) struct Part {
 	replica: PathBuf,
 	sealed: Hash,
-	file: File,
+	file: LockFile,
 }
 
 /// What became of a blob that came after a part.
@@ -136,7 +137,8 @@ impl Part {
 			.write(true)
 			.create(true)
 			.truncate(false)
-			.open(path_of(replica, sealed))?;
+			.open(path_of(replica, sealed))
+			.map(LockFile::new)?;
 		if file.try_lock().is_err() {
 			return Ok(None);
 		}
@@ -156,17 +158,14 @@ impl Part {
 	/// Returns an error if reading `bytes` or the part fails, or writing the part does. A part
 	/// keeps what came if reading `bytes` fails, as when the transfer stops; one whose write
 	/// fails, as on a full disk, is deleted, so that it holds no room meanwhile.
-	pub(crate) fn receive(
-		mut self,
-		(size, offset): (u64, u64),
-		bytes: impl Read,
-	) -> io::Result<Came> {
-		let mut length = self.file.metadata()?.len();
+	pub(crate) fn receive(self, (size, offset): (u64, u64), bytes: impl Read) -> io::Result<Came> {
+		let mut file: &File = &self.file;
+		let mut length = file.metadata()?.len();
 		if offset != length {
 			if offset != 0 {
 				return Ok(Came::NotWritten);
 			}
-			self.file.set_len(0)?;
+			file.set_len(0)?;
 			length = 0;
 		}
 		if length > size {
@@ -176,8 +175,8 @@ impl Part {
 		// The part held already is read again, as the sealed hash is of the whole blob.
 		let mut hasher = nibkeep_base::Hasher::new();
 		let mut buffer = vec![0; CHUNK];
-		self.file.seek(SeekFrom::Start(0))?;
-		let mut held = (&mut self.file).take(length);
+		file.seek(SeekFrom::Start(0))?;
+		let mut held = file.take(length);
 		loop {
 			let count = held.read(&mut buffer)?;
 			if count == 0 {
@@ -185,7 +184,7 @@ impl Part {
 			}
 			hasher.update(&buffer[..count]);
 		}
-		self.file.seek(SeekFrom::Start(length))?;
+		file.seek(SeekFrom::Start(length))?;
 		// Written as it comes, unbuffered, so that what came stays if the transfer stops.
 		let mut bytes = bytes.take(size - length);
 		loop {
@@ -193,7 +192,7 @@ impl Part {
 			if count == 0 {
 				break;
 			}
-			if let Err(error) = self.file.write_all(&buffer[..count]) {
+			if let Err(error) = file.write_all(&buffer[..count]) {
 				return Err(self.dropped(error));
 			}
 			hasher.update(&buffer[..count]);
@@ -206,7 +205,7 @@ impl Part {
 			self.delete()?;
 			return Ok(Came::Wrong);
 		}
-		if let Err(error) = self.file.sync_all() {
+		if let Err(error) = file.sync_all() {
 			return Err(self.dropped(error));
 		}
 		Ok(Came::Whole(self))

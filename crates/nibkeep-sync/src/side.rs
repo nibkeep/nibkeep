@@ -37,6 +37,8 @@ pub(crate) trait Side {
 	/// The changes that this side is about to send a mailbox.
 	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError>;
 	fn account(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError>;
+	/// A record of drafts, which only replicas keep and send each other.
+	fn drafts(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError>;
 	/// A change that came, with whether its sender says that it does without the recipe that
 	/// the header names, as a replica says to a mailbox alone.
 	fn receive_change(
@@ -58,6 +60,7 @@ pub(crate) trait Side {
 		key: WrappedBlobKey,
 	) -> Result<bool, SyncError>;
 	fn receive_account(&mut self, space: SpaceId, page: Vec<u8>) -> Result<bool, SyncError>;
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, SyncError>;
 	/// A blob that comes within a sync, which only replicas send.
 	fn receive_blob(
 		&mut self,
@@ -162,6 +165,10 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		self.holder.account(space, id).map_err(SyncError::holder)
 	}
 
+	fn drafts(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError> {
+		self.holder.drafts(space, id).map_err(SyncError::holder)
+	}
+
 	fn receive_change(
 		&mut self,
 		space: SpaceId,
@@ -203,6 +210,15 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 	fn receive_account(&mut self, space: SpaceId, page: Vec<u8>) -> Result<bool, SyncError> {
 		self.holder
 			.receive_account(space, page)
+			.map_err(SyncError::holder)
+	}
+
+	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, SyncError> {
+		if matches!(self.peer, Peer::Mailbox(_)) {
+			return Err(SyncError::protocol("a record of drafts from a mailbox"));
+		}
+		self.holder
+			.receive_drafts(space, record)
 			.map_err(SyncError::holder)
 	}
 

@@ -34,6 +34,7 @@ mod purges;
 mod recovery;
 mod revoking;
 mod rows;
+mod saves;
 mod secret_files;
 mod secrets;
 mod spaces;

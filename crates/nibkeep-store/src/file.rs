@@ -12,14 +12,16 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_files::Start;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, ChangeParts, History, Kept, Kind, Parcel, SealedPayload,
-	SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	Accepted, BlobKeys, Change, ChangeId, ChangeParts, Claim, History, Kept, Kind, Parcel, Says,
+	SealedPayload, SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey,
+	WrappedKey,
 };
 use nibkeep_time::Timestamp;
 use parking_lot::ReentrantMutexGuard;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
+use crate::blob_keys::{CLAIMS_CONTEXT, OF_BLOB, TABLE};
 use crate::changes::LogRows;
 use crate::damage::{self, Damage};
 use crate::rows::{self, BY_ID, COLUMNS, ChangeRow, JOINED, RowChange};
@@ -47,6 +49,8 @@ pub(crate) const VERSION_1: i64 = 1;
 ///
 /// A row of `packs` is what the replica found of a pack ([`PackRow`]). The purges that wait for
 /// another source of what they leave are written by nothing yet.
+///
+/// Beside them is the table of the wrapped keys of sealed blobs ([`crate::blob_keys`]).
 const TABLES: &str = "
 	CREATE TABLE changes (
 		n INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -141,11 +145,6 @@ const TABLES: &str = "
 		statement BLOB NOT NULL,
 		wrapped_key BLOB NOT NULL,
 		PRIMARY KEY (statement, wrapped_key)
-	) WITHOUT ROWID;
-	CREATE TABLE blob_keys (
-		sealed BLOB NOT NULL,
-		wrapped_key BLOB NOT NULL,
-		PRIMARY KEY (sealed, wrapped_key)
 	) WITHOUT ROWID;
 	CREATE TABLE verified_blobs (
 		sealed BLOB PRIMARY KEY,
@@ -297,12 +296,6 @@ pub(crate) struct Writes {
 	pub(crate) completed: Vec<Parcel>,
 	/// Changes to remove: waiting changes that were rejected for good.
 	pub(crate) rejected: Vec<ChangeId>,
-	/// The wrapped keys that statements now have, replacing those stored; none for purged
-	/// statements.
-	pub(crate) wrapped_keys: Vec<(StatementId, Vec<WrappedKey>)>,
-	/// The wrapped keys that sealed blobs now have, replacing those stored; none for purged
-	/// blobs.
-	pub(crate) blob_keys: Vec<(Hash, Vec<WrappedBlobKey>)>,
 	/// When the replica last checked sealed blobs it holds, in milliseconds since 1970.
 	pub(crate) verified: Vec<(Hash, u64)>,
 	/// Sealed blobs that the replica no longer holds, whose checks are forgotten.
@@ -480,8 +473,6 @@ impl Writes {
 		self.changes.is_empty()
 			&& self.completed.is_empty()
 			&& self.rejected.is_empty()
-			&& self.wrapped_keys.is_empty()
-			&& self.blob_keys.is_empty()
 			&& self.verified.is_empty()
 			&& self.unheld.is_empty()
 			&& self.damaged.is_empty()
@@ -512,6 +503,14 @@ pub struct LogFile {
 	/// The number of the first change that the transaction that has begun accepted: what
 	/// changes of the rows from there on needs no row of `later`, as nobody has seen them.
 	first_new: Cell<Option<i64>>,
+	/// The key that the numbers are made with by which a blob is found by what its keys say.
+	claims: Key,
+	/// The wrapped keys of small blobs sealed here that wait to be saved with them.
+	gathered: BlobKeys,
+	/// Whether the keys that the log gives now wait so.
+	gathering: bool,
+	/// How many wrapped keys of blobs were read since the file was opened.
+	blob_keys_read: Cell<usize>,
 }
 
 impl std::fmt::Debug for LogFile {
@@ -527,7 +526,7 @@ impl LogFile {
 	pub(crate) fn open(path: &Path, space: SpaceId, storage: &Key) -> Result<Self, StoreError> {
 		let mut connection = Connection::open(path).map_err(database)?;
 		connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
-		steady_plans(&connection).map_err(database)?;
+		prepare_once(&connection).map_err(database)?;
 		initialize(&mut connection)?;
 		let mode: String = connection
 			.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -544,7 +543,54 @@ impl LogFile {
 			rows: Arc::new(LogRows::new(connection, path, space, tags)),
 			wrote: Cell::new(false),
 			first_new: Cell::new(None),
+			claims: storage.derive(CLAIMS_CONTEXT),
+			gathered: BlobKeys::default(),
+			gathering: false,
+			blob_keys_read: Cell::new(0),
 		})
+	}
+
+	/// The key that the numbers are made with by which a blob is found by what its keys say.
+	pub(crate) const fn claims(&self) -> &Key {
+		&self.claims
+	}
+
+	/// The wrapped keys of small blobs that wait in memory to be saved with them.
+	pub(crate) const fn gathered(&self) -> &BlobKeys {
+		&self.gathered
+	}
+
+	/// Has the wrapped keys of blobs that the log gives from now on wait in memory, until
+	/// [`LogFile::save_gathered_keys`] writes them; or no longer, if `on` is false.
+	pub(crate) const fn gather_keys(&mut self, on: bool) {
+		self.gathering = on;
+	}
+
+	/// Whether the wrapped keys of this blob wait in memory.
+	pub(crate) fn gathers(&self, sealed: &Hash) -> bool {
+		self.gathering || !self.gathered.of(sealed).is_empty()
+	}
+
+	/// Has these wrapped keys wait in memory.
+	pub(crate) fn gather(&mut self, sealed: Hash, keys: &[(WrappedBlobKey, Says)]) {
+		self.gathered.set(sealed, keys);
+	}
+
+	/// Takes the wrapped keys that wait in memory, which are then nowhere else.
+	pub(crate) fn take_gathered(&mut self) -> BlobKeys {
+		std::mem::take(&mut self.gathered)
+	}
+
+	/// How many wrapped keys of blobs were read since the file was opened: opening a space
+	/// reads none but those that it could not open before.
+	#[must_use]
+	pub const fn blob_keys_read(&self) -> usize {
+		self.blob_keys_read.get()
+	}
+
+	/// Counts a wrapped key that was read.
+	pub(crate) fn count_blob_key(&self) {
+		self.blob_keys_read.update(|read| read + 1);
 	}
 
 	/// Takes the space keys that a call gave, by which the state file reads the contents of
@@ -554,7 +600,7 @@ impl LogFile {
 	}
 
 	/// The keys that [`LogFile::learn`] took, without any key of secrets.
-	pub(crate) fn known_keys(&self) -> Option<SpaceKeys> {
+	pub(crate) fn known_keys(&self) -> Option<Arc<SpaceKeys>> {
 		self.rows.known_keys()
 	}
 
@@ -570,7 +616,7 @@ impl LogFile {
 	}
 
 	/// The connection to the file.
-	fn connection(&self) -> ReentrantMutexGuard<'_, Connection> {
+	pub(crate) fn connection(&self) -> ReentrantMutexGuard<'_, Connection> {
 		self.rows.connection()
 	}
 
@@ -580,17 +626,17 @@ impl LogFile {
 	}
 
 	/// The store error for a database error, as [`LogRows::failed`] says.
-	fn failed(&self, error: rusqlite::Error) -> StoreError {
+	pub(crate) fn failed(&self, error: rusqlite::Error) -> StoreError {
 		self.rows.failed(error)
 	}
 
 	/// The error for damage that a read found, as [`LogRows::damaged`] says.
-	fn damaged(&self, what: impl Into<String>) -> StoreError {
+	pub(crate) fn damaged(&self, what: impl Into<String>) -> StoreError {
 		self.rows.damaged(what)
 	}
 
 	/// What a read gave, as [`LogRows::noted`] says.
-	fn noted<T>(&self, read: Result<T, StoreError>) -> Result<T, StoreError> {
+	pub(crate) fn noted<T>(&self, read: Result<T, StoreError>) -> Result<T, StoreError> {
 		self.rows.noted(read)
 	}
 
@@ -602,9 +648,7 @@ impl LogFile {
 		}
 		self.wrote.set(false);
 		self.first_new.set(None);
-		self.connection()
-			.execute_batch("BEGIN IMMEDIATE")
-			.map_err(|error| self.failed(error))
+		self.run("BEGIN IMMEDIATE")
 	}
 
 	/// Begins a transaction as [`LogFile::begin`] does, unless another program holds the
@@ -642,15 +686,13 @@ impl LogFile {
 	/// Begins a transaction for many small reads, which ends with [`LogFile::end_reading`]: with
 	/// one for each, the locks take longer than the reads.
 	pub(crate) fn begin_reading(&self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("BEGIN DEFERRED")
-			.map_err(|error| self.failed(error))
+		self.run("BEGIN DEFERRED")
 	}
 
 	/// Ends what [`LogFile::begin_reading`] began, if an error did not end it already.
 	pub(crate) fn end_reading(&self) {
 		if self.in_transaction() {
-			let _ = self.connection().execute_batch("COMMIT");
+			let _ = self.run("COMMIT");
 		}
 	}
 
@@ -661,45 +703,45 @@ impl LogFile {
 
 	/// Commits the transaction.
 	pub(crate) fn commit(&mut self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("COMMIT")
-			.map_err(|error| self.failed(error))
+		self.run("COMMIT")
 	}
 
 	/// Leaves out what was written since the transaction began, and ends it.
 	pub(crate) fn rollback(&mut self) -> Result<(), StoreError> {
 		self.rows.forget();
-		self.connection()
-			.execute_batch("ROLLBACK")
-			.map_err(|error| self.failed(error))
+		self.run("ROLLBACK")
 	}
 
 	/// Marks where a change of a batch begins, in the transaction that has begun, so that a
 	/// change that is refused can be left out alone.
 	pub(crate) fn savepoint(&mut self) -> Result<(), StoreError> {
 		self.wrote.set(false);
-		self.connection()
-			.execute_batch("SAVEPOINT change")
-			.map_err(|error| self.failed(error))
+		self.run("SAVEPOINT change")
 	}
 
 	/// Keeps what was written since the savepoint, in the transaction.
 	pub(crate) fn release(&mut self) -> Result<(), StoreError> {
-		self.connection()
-			.execute_batch("RELEASE change")
-			.map_err(|error| self.failed(error))
+		self.run("RELEASE change")
 	}
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self) -> Result<(), StoreError> {
 		self.rows.forget();
-		self.connection()
-			.execute_batch("ROLLBACK TO change; RELEASE change")
-			.map_err(|error| self.failed(error))
+		self.run("ROLLBACK TO change")?;
+		self.run("RELEASE change")
+	}
+
+	/// Runs a statement that begins or ends a transaction or a savepoint.
+	fn run(&self, sql: &str) -> Result<(), StoreError> {
+		run(&self.connection(), sql).map_err(|error| self.failed(error))
 	}
 
 	/// Runs a statement that writes, inside a transaction.
-	fn write(&self, sql: &str, parameters: impl rusqlite::Params) -> Result<usize, StoreError> {
+	pub(crate) fn write(
+		&self,
+		sql: &str,
+		parameters: impl rusqlite::Params,
+	) -> Result<usize, StoreError> {
 		if !self.in_transaction() {
 			return Err(StoreError::Transaction);
 		}
@@ -899,46 +941,25 @@ impl LogFile {
 		self.commit()
 	}
 
-	/// The wrapped keys.
-	pub(crate) fn wrapped_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, StoreError> {
-		let connection = self.connection();
-		let mut query = connection
-			.prepare("SELECT statement, wrapped_key FROM wrapped_keys")
-			.map_err(|error| self.failed(error))?;
-		let rows = query
-			.query_map([], |row| {
-				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+	/// The statements and the wrapped record keys in the rows of `wrapped_keys` that a query
+	/// finds.
+	fn record_keys_in(
+		&self,
+		sql: &str,
+		parameters: impl rusqlite::Params,
+	) -> Result<Vec<(StatementId, WrappedKey)>, StoreError> {
+		let rows: Vec<(Vec<u8>, Vec<u8>)> = (self.connection().prepare_cached(sql))
+			.and_then(|mut query| {
+				(query.query_map(parameters, |row| Ok((row.get(0)?, row.get(1)?)))?).collect()
 			})
 			.map_err(|error| self.failed(error))?;
-		let mut keys = Vec::new();
-		for row in rows {
-			let (statement, encoded) = row.map_err(|error| self.failed(error))?;
-			let wrapped: WrappedKey = cbor::from_slice(&encoded)
-				.map_err(|error| self.damaged(format!("a stored key: {error}")))?;
-			keys.push((self.noted(statement_id(&statement))?, wrapped));
-		}
-		Ok(keys)
-	}
-
-	/// The wrapped blob keys, by sealed hash.
-	pub(crate) fn blob_keys(&self) -> Result<Vec<(Hash, WrappedBlobKey)>, StoreError> {
-		let connection = self.connection();
-		let mut query = connection
-			.prepare("SELECT sealed, wrapped_key FROM blob_keys")
-			.map_err(|error| self.failed(error))?;
-		let rows = query
-			.query_map([], |row| {
-				Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+		(rows.iter())
+			.map(|(statement, encoded)| {
+				let wrapped = cbor::from_slice(encoded)
+					.map_err(|error| self.damaged(format!("a stored key: {error}")))?;
+				Ok((self.noted(statement_id(statement))?, wrapped))
 			})
-			.map_err(|error| self.failed(error))?;
-		let mut keys = Vec::new();
-		for row in rows {
-			let (sealed, encoded) = row.map_err(|error| self.failed(error))?;
-			let wrapped: WrappedBlobKey = cbor::from_slice(&encoded)
-				.map_err(|error| self.damaged(format!("a stored blob key: {error}")))?;
-			keys.push((self.noted(hash(&sealed))?, wrapped));
-		}
-		Ok(keys)
+			.collect()
 	}
 
 	/// When the replica last checked a sealed blob, in milliseconds since 1970.
@@ -1332,29 +1353,6 @@ impl LogFile {
 			let id = id.hash().to_multihash();
 			self.write("DELETE FROM waiting WHERE id = ?1", params![id])?;
 			self.replace_change_keys(&id, &[])?;
-		}
-		for (statement, wrapped_keys) in &writes.wrapped_keys {
-			let statement = statement.as_bytes().as_slice();
-			self.write(
-				"DELETE FROM wrapped_keys WHERE statement = ?1",
-				params![statement],
-			)?;
-			for wrapped in wrapped_keys {
-				self.write(
-					"INSERT INTO wrapped_keys (statement, wrapped_key) VALUES (?1, ?2)",
-					params![statement, cbor::to_vec(wrapped)],
-				)?;
-			}
-		}
-		for (sealed, wrapped_keys) in &writes.blob_keys {
-			let sealed = sealed.to_multihash();
-			self.write("DELETE FROM blob_keys WHERE sealed = ?1", params![sealed])?;
-			for wrapped in wrapped_keys {
-				self.write(
-					"INSERT INTO blob_keys (sealed, wrapped_key) VALUES (?1, ?2)",
-					params![sealed, cbor::to_vec(wrapped)],
-				)?;
-			}
 		}
 		self.save_records_of_device(writes)
 	}
@@ -2005,7 +2003,11 @@ impl LogFile {
 	}
 
 	/// Whether a query with one parameter finds a row.
-	fn exists(&self, sql: &str, parameter: impl rusqlite::ToSql) -> Result<bool, StoreError> {
+	pub(crate) fn exists(
+		&self,
+		sql: &str,
+		parameter: impl rusqlite::ToSql,
+	) -> Result<bool, StoreError> {
 		self.connection()
 			.prepare_cached(sql)
 			.and_then(|mut statement| statement.exists([parameter]))
@@ -2459,6 +2461,76 @@ impl History for LogFile {
 		self.purged_hashes(PURGED_BLOB)
 	}
 
+	fn blob_keys(&self, sealed: &Hash) -> Result<Vec<WrappedBlobKey>, StoreError> {
+		self.keys_of_blob(sealed)
+	}
+
+	fn has_blob_key(&self, sealed: &Hash) -> Result<bool, StoreError> {
+		self.has_key_of_blob(sealed)
+	}
+
+	fn blob_keys_are(
+		&self,
+		sealed: &Hash,
+		keys: &[(WrappedBlobKey, Says)],
+	) -> Result<bool, StoreError> {
+		self.keys_of_blob_are(sealed, keys)
+	}
+
+	fn record_keys(&self, statement: StatementId) -> Result<Vec<WrappedKey>, StoreError> {
+		let found = self.record_keys_in(
+			"SELECT statement, wrapped_key FROM wrapped_keys WHERE statement = ?1",
+			params![statement.as_bytes().as_slice()],
+		)?;
+		Ok(found.into_iter().map(|(_, key)| key).collect())
+	}
+
+	fn all_record_keys(&self) -> Result<Vec<(StatementId, WrappedKey)>, StoreError> {
+		self.record_keys_in(
+			"SELECT statement, wrapped_key FROM wrapped_keys ORDER BY statement",
+			[],
+		)
+	}
+
+	fn set_record_keys(
+		&mut self,
+		statement: StatementId,
+		keys: &[WrappedKey],
+	) -> Result<(), StoreError> {
+		let statement = statement.as_bytes().as_slice();
+		self.write(
+			"DELETE FROM wrapped_keys WHERE statement = ?1",
+			params![statement],
+		)?;
+		for wrapped in keys {
+			self.write(
+				"INSERT INTO wrapped_keys (statement, wrapped_key) VALUES (?1, ?2)",
+				params![statement, cbor::to_vec(wrapped)],
+			)?;
+		}
+		Ok(())
+	}
+
+	fn blobs_claimed(&self, claim: Claim) -> Result<Vec<Hash>, StoreError> {
+		self.blobs_with_claim(claim)
+	}
+
+	fn keys_claimed(&self, claim: Claim) -> Result<Vec<(Hash, Vec<WrappedBlobKey>)>, StoreError> {
+		self.keys_with_claim(claim)
+	}
+
+	fn blobs_claimed_alike(&self) -> Result<Vec<Hash>, StoreError> {
+		self.blobs_with_a_claim_shared()
+	}
+
+	fn keyed_blobs(&self) -> Result<Vec<Hash>, StoreError> {
+		self.blobs_with_keys()
+	}
+
+	fn all_blob_keys(&self) -> Result<Vec<(Hash, WrappedBlobKey)>, StoreError> {
+		self.keys_of_blobs()
+	}
+
 	fn is_blob_purged(&self, sealed: &Hash) -> Result<bool, StoreError> {
 		self.exists(
 			&format!("SELECT 1 FROM purged WHERE kind = {PURGED_BLOB} AND id = ?1"),
@@ -2625,6 +2697,14 @@ impl History for LogFile {
 		self.unsettle_packs()
 	}
 
+	fn set_blob_keys(
+		&mut self,
+		sealed: Hash,
+		keys: &[(WrappedBlobKey, Says)],
+	) -> Result<(), StoreError> {
+		self.set_keys_of_blob(sealed, keys)
+	}
+
 	fn purge_blob(&mut self, sealed: Hash) -> Result<(), StoreError> {
 		self.write(
 			"INSERT OR IGNORE INTO purged (kind, id) VALUES (?1, ?2)",
@@ -2736,8 +2816,9 @@ pub(crate) fn blob_keys_in(log: &Path, sealed: &[Hash]) -> rusqlite::Result<Vec<
 		rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
 	)?;
 	connection.busy_timeout(BUSY_TIMEOUT)?;
-	steady_plans(&connection)?;
-	let mut query = connection.prepare("SELECT 1 FROM blob_keys WHERE sealed = ?1 LIMIT 1")?;
+	prepare_once(&connection)?;
+	let mut query =
+		connection.prepare(&format!("SELECT 1 FROM blob_keys WHERE {OF_BLOB} LIMIT 1"))?;
 	let mut found = Vec::new();
 	for sealed in sealed {
 		let row: Option<i64> = query
@@ -2843,7 +2924,7 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 			}
 			transaction
 				.execute_batch(&format!(
-					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {LATER_FROM}"
+					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {TABLE} {LATER_FROM}"
 				))
 				.map_err(database)?;
 		}
@@ -2869,15 +2950,32 @@ pub(crate) fn synchronize_fully(connection: &Connection) -> rusqlite::Result<()>
 	Ok(())
 }
 
-/// Has SQLite plan each statement once, whatever values are bound to it: its query planner
-/// stability guarantee. Without it, SQLite 3.54 prepares a statement again whenever a
-/// number compared with a column changes between 0 or 1 and any other, which made the
-/// state file's reads eight times slower; no statement of NibKeep needs a plan made for
-/// its values.
-pub(crate) fn steady_plans(connection: &Connection) -> rusqlite::Result<()> {
+/// How many prepared statements a connection keeps to run them again. rusqlite keeps 16, and
+/// drops the one that ran longest ago, so of a few more that run in turn it keeps none. Each
+/// change runs some 20 on the log file and up to 60 on the state file, some of them in a form
+/// for each number of fields asked for. With 16 kept, SQLite prepared most of them anew for
+/// each change, which took half of an import's time on the log file and a fifth on the state
+/// file. Statements are prepared only when they are run, so room left unused costs nothing.
+const STATEMENTS_KEPT: usize = 128;
+
+/// Has SQLite prepare each statement of a connection once, however often it runs, and whatever
+/// values are bound to it.
+///
+/// The latter is its query planner stability guarantee. Without it, SQLite 3.54 prepares a
+/// statement again whenever a number compared with a column changes between 0 or 1 and any
+/// other, which made the state file's reads eight times slower; no statement of NibKeep needs a
+/// plan made for its values.
+pub(crate) fn prepare_once(connection: &Connection) -> rusqlite::Result<()> {
+	connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
 	connection
 		.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
 		.map(|_| ())
+}
+
+/// Runs a statement that returns nothing, such as one that begins or ends a transaction or a
+/// savepoint, prepared once for all the times it runs.
+pub(crate) fn run(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
+	connection.prepare_cached(sql)?.execute([]).map(drop)
 }
 
 /// Turns a database error into a store error: a file that is not a database is not a log.

@@ -17,6 +17,7 @@ mod folders;
 mod interrupted;
 mod killed;
 mod links;
+mod live_folders;
 mod lost_phone;
 mod mailbox;
 // SIGTERM ends the service there, which Windows lacks.

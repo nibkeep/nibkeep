@@ -52,13 +52,5 @@ nibkeep-bonjour = { workspace = true }
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 mdns-sd = { workspace = true }
 
-# Not used here: it holds libc, for every platform, at a version with which netdev and
-# netwatch build for iOS (see the workspace's Cargo.toml).
-[target.'cfg(target_os = "ios")'.dependencies]
-libc = { workspace = true }
-
-[package.metadata.cargo-machete]
-ignored = ["libc"]
-
 [lints]
 workspace = true

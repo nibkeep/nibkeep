@@ -262,8 +262,9 @@ fn a_forged_signature_with_the_devices_own_tag_is_reported() {
 	let mut library = Library::open(&directory, &Unlocker::Passphrase("correct horse"))
 		.expect("opens despite the forged signature");
 	let report = library.verify(now()).expect("verifies");
-	assert!(matches!(
-		report.spaces[0].problems.as_slice(),
-		[Problem::ForgedChange(_)]
-	));
+	let problems = &report.spaces[0].problems;
+	assert!(
+		matches!(problems.as_slice(), [Problem::ForgedChange(_)]),
+		"{problems:?}"
+	);
 }

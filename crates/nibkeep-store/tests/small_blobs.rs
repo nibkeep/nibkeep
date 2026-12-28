@@ -39,7 +39,7 @@ fn unnamed(device: &Device) -> Vec<Hash> {
 
 /// The sealed hash of the copy that a space holds of a content.
 fn sealed_of(stored: &StoredLog, content: &Hash) -> Hash {
-	stored.held_copies(content, false)[0].0
+	stored.held_copies(content, false).expect("reads")[0].0
 }
 
 /// The bytes of a sealed blob that a space holds.
@@ -146,7 +146,11 @@ fn blobs_held_in_memory_are_saved_together_before_a_change_names_them() {
 	let photo = device.import(&mut stored, &large("among them"));
 	assert!(!device.root.join("blobs.sqlite").exists());
 	// Read here meanwhile, but given to no other replica, which would count on them.
-	assert!(notes.iter().all(|note| stored.holds_blob(note)));
+	assert!(
+		notes
+			.iter()
+			.all(|note| stored.holds_blob(note).expect("reads"))
+	);
 	assert_eq!(read(&stored, &notes[7]), b"note 7");
 	assert_eq!(device.import(&mut stored, b"note 7"), notes[7]);
 	let sealed = sealed_of(&stored, &notes[7]);
@@ -165,7 +169,9 @@ fn blobs_held_in_memory_are_saved_together_before_a_change_names_them() {
 		assert_eq!(read(&stored, note), format!("note {n}").as_bytes());
 		assert_eq!(stored.blob_verified(note).expect("reads"), Some(start()));
 	}
-	assert!(stored.holds_blob(&photo) && stored.holds_blob(&theirs));
+	assert!(
+		stored.holds_blob(&photo).expect("reads") && stored.holds_blob(&theirs).expect("reads")
+	);
 	// What is still in memory as a change is saved goes first.
 	stored.gather_blobs();
 	let named = device.import(&mut stored, b"named by a change");
@@ -180,8 +186,8 @@ fn blobs_held_in_memory_are_saved_together_before_a_change_names_them() {
 		.expect("purges");
 	drop(stored);
 	let stored = device.open();
-	assert!(stored.holds_blob(&named));
-	assert!(!stored.holds_blob(&notes[0]));
+	assert!(stored.holds_blob(&named).expect("reads"));
+	assert!(!stored.holds_blob(&notes[0]).expect("reads"));
 }
 
 #[test]
@@ -411,11 +417,7 @@ fn received_blobs_are_checked_and_saved_together() {
 	for n in 0..5 {
 		phone.import(&mut on_phone, format!("note {n}").as_bytes());
 	}
-	let keys: Vec<(Hash, WrappedBlobKey)> = on_phone
-		.log()
-		.wrapped_blob_keys()
-		.map(|(sealed, key)| (*sealed, key.clone()))
-		.collect();
+	let keys: Vec<(Hash, WrappedBlobKey)> = on_phone.log().wrapped_blob_keys().expect("reads");
 	let mut on_laptop = laptop.open();
 	for (sealed, key) in &keys {
 		on_laptop
@@ -496,7 +498,7 @@ fn a_database_of_a_later_version_is_refused_and_not_written() {
 		.execute_batch("PRAGMA user_version = 2")
 		.expect("marks");
 	let mut stored = device.open();
-	assert!(!stored.holds_blob(&hash));
+	assert!(!stored.holds_blob(&hash).expect("reads"));
 	let refused = stored.import_blob(&device.keys, &b"another"[..], start(), &mut device.rng);
 	assert!(matches!(refused, Err(StoreError::Io(_))), "{refused:?}");
 	assert_eq!(rows(&device.root).len(), 1);

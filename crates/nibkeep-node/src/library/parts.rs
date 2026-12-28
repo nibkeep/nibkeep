@@ -30,8 +30,10 @@ impl Library {
 			let old = now.saturating_sub(written) >= PART_KEPT;
 			let spaces = || self.spaces.values().map(|open| &open.stored);
 			let held = spaces().any(|stored| stored.holds_sealed(&sealed));
-			let keyed =
-				spaces().any(|stored| !stored.log().wrapped_blob_keys_of(&sealed).is_empty());
+			let mut keyed = false;
+			for stored in spaces() {
+				keyed = keyed || stored.log().has_blob_key(&sealed)?;
+			}
 			if (old || held || !keyed)
 				&& nibkeep_store::drop_part(replica, &sealed).map_err(NodeError::file(replica))?
 			{

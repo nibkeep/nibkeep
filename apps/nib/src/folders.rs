@@ -16,13 +16,13 @@ use nibkeep_git::Git;
 use nibkeep_node::{
 	BlameLine, Change, Commit, Committed, CommittedFolder, DIFF_CONTEXT, FileDiff, FolderLogEntry,
 	FolderPoint, FolderSecrets, Library, NodeError, PlaceChange, PlaceClash, PlaceConflict,
-	PlaceStatus, Resolution, Reverted, SecretsState, ToClone, Updated, Written,
+	PlaceMode, PlaceStatus, Resolution, Reverted, SaveId, SecretsState, ToClone, Updated, Written,
 };
 use serde_json::json;
 
 use crate::escapes::{Printer, in_row};
 use crate::output::{count, moment_text, print_json, short, shown};
-use crate::{CliError, ColorWhen, Environment, Timings, absolute, current_dir};
+use crate::{CliError, ColorWhen, Environment, Timings, absolute, current_dir, saves};
 use nibkeep_node::pointer::{self, Settled};
 
 /// The commands of places by commits, named as Git, Mercurial, Subversion, Fossil and Jujutsu
@@ -107,7 +107,8 @@ pub enum FolderCommand {
 	/// It deletes the files at the paths given, or in the folders given, and the folders they
 	/// leave empty: the next commit records them as deleted. One with edits not committed
 	/// stays, unless --force, and so do files that the space does not hold. It records
-	/// nothing.
+	/// nothing. What --force deletes is kept as a save on this device first, which nib log
+	/// --saves lists and nib restore brings back.
 	#[command(visible_alias = "remove")]
 	Rm {
 		/// The files and folders.
@@ -116,7 +117,7 @@ pub enum FolderCommand {
 		/// Takes folders, as Git's -r; they are taken without it too.
 		#[arg(short, long)]
 		recursive: bool,
-		/// Deletes copies with edits not committed too, which are then lost.
+		/// Deletes copies with edits not committed too, and new files that you name.
 		#[arg(short, long)]
 		force: bool,
 	},
@@ -125,7 +126,8 @@ pub enum FolderCommand {
 	/// The changes to the file at the path given are followed across its moves: when each
 	/// was made, by whom, and its revision's message. A change made otherwise, such as with
 	/// nib edit, is listed without one. Of a Git repository it lists the changes to what the
-	/// space records of it, and none of its own commits, which git log lists.
+	/// space records of it, and none of its own commits, which git log lists. With --saves, it
+	/// lists what programs saved between versions instead, as this device kept it.
 	Log {
 		/// The file, link or Git repository, as the space names it now.
 		path: Option<PathBuf>,
@@ -133,6 +135,14 @@ pub enum FolderCommand {
 		/// here; the path is then the folder's.
 		#[arg(long, value_name = "FOLDER")]
 		folder: Option<String>,
+		/// Lists instead what programs saved in the folder, or at the path, between versions:
+		/// each save that nib found as it looked, under a name such as `save:12`, which nib
+		/// show, diff, restore and purge take. This device keeps them, encrypted, the oldest
+		/// for as long as there is room; those of what no commit holds yet stay, and your other
+		/// devices have them too, the last of each file, as they sync. What they told this one
+		/// is listed with the device, such as `save:12@laptop`.
+		#[arg(long)]
+		saves: bool,
 	},
 	/// Shows how the copy here differs from the space, or two revisions.
 	///
@@ -142,7 +152,8 @@ pub enum FolderCommand {
 	/// takes them, only the files at or under them. A secret file shows only that it changed,
 	/// unless --secrets asks for its lines. Of a Git repository it shows what the space
 	/// records: its remotes, its branch and the commit it is pinned at. What one revision
-	/// changed, nib show shows.
+	/// changed, nib show shows. A save, such as `save:12`, is compared with its file as it is
+	/// now, or with a second save.
 	Diff {
 		/// Up to two revisions to compare, then paths: the first that is no revision of the
 		/// folder begins the paths.
@@ -200,14 +211,16 @@ pub enum FolderCommand {
 	///
 	/// It writes the file at the path given, or what is in the folder, as it was at a
 	/// revision or as of a moment; without either, as the space has it, a file deleted
-	/// from the space too. A copy with edits not committed is moved beside it first, as
-	/// NAME.orig, so that its edits are kept. A folder that you moved or renamed here goes
-	/// back too, with what is in it, if you name it as the space does. It records nothing:
-	/// commit what it wrote once you checked it.
+	/// from the space too. Edits not committed there are kept first, as a save on this device,
+	/// or beside the file as NAME.orig if there is no room for one. A folder that you moved or
+	/// renamed here goes back too, with what is in it, if you name it as the space does. A save
+	/// that this device kept, such as `save:12`, as nib log --saves names it, goes back where
+	/// its file is now; one of another device, such as `save:12@laptop`, goes into the copy
+	/// here. It records nothing: commit what it wrote once you checked it.
 	Restore {
-		/// The file or folder, as the space named it then.
+		/// The file or folder, as the space named it then; or a save.
 		path: PathBuf,
-		/// The revision whose author's folder to take it from.
+		/// The revision whose author's folder to take it from, or the save.
 		#[arg(short = 'r', long, value_name = "REVISION", conflicts_with = "as_of")]
 		at: Option<String>,
 		/// The moment as of which the library recorded it: a day, which means its end, or a
@@ -288,7 +301,32 @@ pub enum FolderCommand {
 		/// Clones no Git repository, and lists those it would.
 		#[arg(long)]
 		no_clone: bool,
+		/// Makes the copy a live folder, as nib mode live does.
+		#[arg(long, conflicts_with_all = ["at", "as_of"])]
+		live: bool,
 	},
+	/// Shows or sets how the folder here keeps in step with the space.
+	///
+	/// By commits, as nib init and nib clone make it: nib commit records what you changed, and
+	/// nib pull writes what your other devices committed. Live: what you save is recorded by
+	/// itself, once the file rests, and what your other devices record is written as it
+	/// arrives, while a program syncs this library, such as nibsync from login. Files changed
+	/// apart are both kept there, one under another name. It is a setting of this device
+	/// alone: the folder may be live here, and by commits on another. Without a mode, it shows
+	/// the one it has.
+	Mode {
+		/// The mode to set.
+		mode: Option<ModeArg>,
+	},
+}
+
+/// How a folder keeps in step with its space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModeArg {
+	/// By itself: what is saved is recorded, and what arrives is written.
+	Live,
+	/// By nib commit and nib pull.
+	Commits,
 }
 
 /// Whether to clone: yes or no as the person said with --clone or --no-clone, or ask.
@@ -532,6 +570,7 @@ pub(crate) fn folder_command<E: Environment>(
 		resolve @ FolderCommand::Resolve { .. } => {
 			resolve_command(library, resolve, json, (environment, timings), output)
 		}
+		FolderCommand::Mode { mode } => mode_command(library, *mode, json, environment, output),
 		read @ (FolderCommand::Log { .. }
 		| FolderCommand::Diff { .. }
 		| FolderCommand::Blame { .. }) => {
@@ -545,6 +584,80 @@ pub(crate) fn folder_command<E: Environment>(
 			output,
 		),
 	}
+}
+
+/// Runs `nib mode`: sets how the folder here keeps in step, if one is given, and says how it
+/// does.
+fn mode_command<E: Environment>(
+	library: &mut Library,
+	mode: Option<ModeArg>,
+	json: bool,
+	environment: &mut E,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let (folder, _) = folder_here(library, environment)?;
+	let space = library.default_space();
+	let mode = match mode {
+		Some(mode) => {
+			let mode = match mode {
+				ModeArg::Live => PlaceMode::Live,
+				ModeArg::Commits => PlaceMode::Commits,
+			};
+			let now = environment.now();
+			library.set_place_mode(space, folder.id, mode, now, environment.rng())?;
+			mode
+		}
+		None => library.place_mode(space, folder.id)?,
+	};
+	let program = syncs_for_all(library);
+	if json {
+		return print_json(
+			&json!({
+				"folder": folder.id.to_string(),
+				"mode": mode.code(),
+				"synced_by": program,
+			}),
+			output,
+		);
+	}
+	mode_text(mode, program.as_deref(), output)
+}
+
+/// The program that syncs the library for all now, which keeps its live folders in step.
+fn syncs_for_all(library: &Library) -> Option<String> {
+	let records = library.sync_records(crate::UnwrapErr(crate::SysRng)).ok()?;
+	Some(records.holder().ok()??.program)
+}
+
+/// Says how a folder keeps in step, and whether anything does it now.
+fn mode_text(
+	mode: PlaceMode,
+	program: Option<&str>,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	match (mode, program) {
+		(PlaceMode::Commits, _) => writeln!(
+			output,
+			"By commits: nib commit records what you change here, and nib pull writes what your other devices committed"
+		)?,
+		(PlaceMode::Live, Some(program)) => writeln!(
+			output,
+			"Live: {program} records what you save here, and writes what your other devices record"
+		)?,
+		(PlaceMode::Live, None) => writeln!(
+			output,
+			"Live, but no program syncs this library now, so nothing is recorded or written: nib sync --at-login on has one do it from every login"
+		)?,
+		(PlaceMode::OnDemand, Some(program)) => writeln!(
+			output,
+			"On demand: {program} records what you save here, and shows what your other devices record, which takes no space until you open it"
+		)?,
+		(PlaceMode::OnDemand, None) => writeln!(
+			output,
+			"On demand, but no program syncs this library now, so nothing is recorded or shown: nib sync --at-login on has one do it from every login"
+		)?,
+	}
+	Ok(())
 }
 
 /// Runs `nib status --secrets`: lists the folder's secret files, and its ordinary files that
@@ -572,6 +685,8 @@ pub(crate) struct Start<'a> {
 	pub(crate) message: Option<&'a str>,
 	/// Whether not to ask.
 	pub(crate) yes: bool,
+	/// Whether the folder is to be live.
+	pub(crate) live: bool,
 }
 
 /// Runs `nib init` in the library in `library_folder`: makes the folder given, or the current
@@ -746,7 +861,11 @@ pub(crate) fn status_command<E: Environment>(
 		status.clean.clear();
 	}
 	let repositories = repositories_here(library, (folder.id, &root), &status, environment)?;
-	status_output((&status, &repositories), (listing, json), output)
+	status_output((&status, &repositories), (listing, json), output)?;
+	if status.mode.is_live() && !json {
+		mode_text(status.mode, syncs_for_all(library).as_deref(), output)?;
+	}
+	Ok(())
 }
 
 /// What `nib status` lists besides what changed: the files that did not, and what
@@ -811,12 +930,17 @@ fn rm_command<E: Environment>(
 			&json!({
 				"removed": removed.removed,
 				"skipped": skipped.collect::<Vec<_>>(),
+				"kept": kept_json(&removed.kept),
 			}),
 			output,
 		);
 	}
 	for path in &removed.removed {
-		writeln!(output, "removed   {}", shown(path))?;
+		let kept = removed.kept.iter().find(|(at, _)| at == path);
+		match kept.map(|(_, save)| saves::name(*save)) {
+			Some(save) => writeln!(output, "removed   {}, kept as {save}", shown(path))?,
+			None => writeln!(output, "removed   {}", shown(path))?,
+		}
 	}
 	for (path, why) in &removed.skipped {
 		writeln!(output, "skipped   {}: {}", shown(path), shown(why))?;
@@ -1114,85 +1238,25 @@ fn read_command<E: Environment>(
 	output: &mut Printer<'_>,
 ) -> Result<(), CliError> {
 	match command {
-		FolderCommand::Log { path, folder } => {
+		FolderCommand::Log {
+			path,
+			folder,
+			saves: of_saves,
+		} => {
 			let (folder, root) = named_or_here(library, folder.as_deref(), environment)?;
 			let path = match path {
 				Some(path) => Some(path_given(path, root.as_deref(), environment)?),
 				None => None,
 			};
+			if *of_saves {
+				let of = (library.default_space(), folder, path.as_deref());
+				return saves::list(library, of, json, &environment.time_zone(), output);
+			}
 			let log = library.folder_log(library.default_space(), folder, path.as_deref())?;
 			log_output(&log, json, &environment.time_zone(), output)
 		}
-		FolderCommand::Diff {
-			given,
-			paths,
-			since,
-			until,
-			folder,
-			secrets,
-			unified,
-			color,
-		} => {
-			let (folder, root) = named_or_here(library, folder.as_deref(), environment)?;
-			let space = library.default_space();
-			if *secrets && !library.secrets_unlocked(space) {
-				secrets_for(library, (environment, timings), NodeError::SecretsLocked)?;
-			}
-			let mut revisions = Vec::new();
-			for named in [since, until].into_iter().flatten() {
-				revisions.push(revision_of(library, (space, folder), named)??);
-			}
-			let mut rest = given.as_slice();
-			while let Some((named, after)) = rest.split_first()
-				&& let Ok(revision) = revision_of(library, (space, folder), named)?
-			{
-				if revisions.len() == 2 {
-					return Err(CliError::DiffTakesTwoRevisions);
-				}
-				revisions.push(revision);
-				rest = after;
-			}
-			let between = match revisions[..] {
-				[] => None,
-				[from] => Some((FolderPoint::Revision(from), FolderPoint::Now)),
-				[from, to, ..] => Some((FolderPoint::Revision(from), FolderPoint::Revision(to))),
-			};
-			let shown = (*secrets, unified.unwrap_or(DIFF_CONTEXT));
-			let mut diffs = match (between, &root) {
-				(None, Some(root)) => {
-					copy_diff(library, (folder, root), shown, (rest, paths), environment)?
-				}
-				_ => library.folder_diff_with_context(space, folder, between, shown)?,
-			};
-			if !rest.is_empty() || !paths.is_empty() {
-				let mut chosen = Vec::new();
-				for path in paths {
-					chosen.push(path_given(path, root.as_deref(), environment)?);
-				}
-				let entries = library.folder_entries(space, folder)?;
-				let repositories = library.folder_repositories(space, folder)?;
-				for named in rest {
-					let path = path_given(Path::new(named), root.as_deref(), environment)?;
-					let on_disk = root.is_some()
-						&& fs::symlink_metadata(absolute(Path::new(named), environment)?).is_ok();
-					if !on_disk
-						&& !entries.iter().any(|entry| at_or_under(&entry.path, &path))
-						&& !repositories.iter().any(|one| at_or_under(&one.path, &path))
-						&& !diffs.iter().any(|diff| diff_at_or_under(diff, &path))
-					{
-						return Err(match revision_of(library, (space, folder), named)? {
-							Err(ambiguous @ NodeError::Ambiguous { .. }) => ambiguous.into(),
-							_ => CliError::NoRevisionOrPath(named.clone()),
-						});
-					}
-					chosen.push(path);
-				}
-				diffs.retain(|diff| chosen.iter().any(|path| diff_at_or_under(diff, path)));
-			}
-			if json {
-				return print_json(&diff_json(&diffs), output);
-			}
-			diff_text(&diffs, color.colors(environment), output)
+		diff @ FolderCommand::Diff { .. } => {
+			diff_command(library, diff, json, (environment, timings), output)
 		}
 		FolderCommand::Blame {
 			path,
@@ -1212,6 +1276,108 @@ fn read_command<E: Environment>(
 	}
 }
 
+/// Runs `nib diff`: how the folder here, or one named, differs from the space or between two
+/// revisions, or how a save differs.
+fn diff_command<E: Environment>(
+	library: &mut Library,
+	command: &FolderCommand,
+	json: bool,
+	(environment, timings): (&mut E, &mut Timings),
+	output: &mut Printer<'_>,
+) -> Result<(), CliError> {
+	let FolderCommand::Diff {
+		given,
+		paths,
+		since,
+		until,
+		folder,
+		secrets,
+		unified,
+		color,
+	} = command
+	else {
+		return Ok(());
+	};
+	let mut points: Vec<String> = [since, until].into_iter().flatten().cloned().collect();
+	points.extend(given.iter().cloned());
+	if let Some(save) = points.first().and_then(|first| saves::named(first)) {
+		if !paths.is_empty() {
+			return Err(CliError::DiffOfSaves);
+		}
+		let shown = (*secrets, unified.unwrap_or(DIFF_CONTEXT));
+		let printed = (color.colors(environment), json);
+		let asking = (environment, timings);
+		return saves::diff(
+			library,
+			asking,
+			(&save, &points[1..]),
+			shown,
+			printed,
+			output,
+		);
+	}
+	let (folder, root) = named_or_here(library, folder.as_deref(), environment)?;
+	let space = library.default_space();
+	if *secrets && !library.secrets_unlocked(space) {
+		secrets_for(library, (environment, timings), NodeError::SecretsLocked)?;
+	}
+	let mut revisions = Vec::new();
+	for named in [since, until].into_iter().flatten() {
+		revisions.push(revision_of(library, (space, folder), named)??);
+	}
+	let mut rest = given.as_slice();
+	while let Some((named, after)) = rest.split_first()
+		&& let Ok(revision) = revision_of(library, (space, folder), named)?
+	{
+		if revisions.len() == 2 {
+			return Err(CliError::DiffTakesTwoRevisions);
+		}
+		revisions.push(revision);
+		rest = after;
+	}
+	let between = match revisions[..] {
+		[] => None,
+		[from] => Some((FolderPoint::Revision(from), FolderPoint::Now)),
+		[from, to, ..] => Some((FolderPoint::Revision(from), FolderPoint::Revision(to))),
+	};
+	let shown = (*secrets, unified.unwrap_or(DIFF_CONTEXT));
+	let mut diffs = match (between, &root) {
+		(None, Some(root)) => {
+			copy_diff(library, (folder, root), shown, (rest, paths), environment)?
+		}
+		_ => library.folder_diff_with_context(space, folder, between, shown)?,
+	};
+	if !rest.is_empty() || !paths.is_empty() {
+		let mut chosen = Vec::new();
+		for path in paths {
+			chosen.push(path_given(path, root.as_deref(), environment)?);
+		}
+		let entries = library.folder_entries(space, folder)?;
+		let repositories = library.folder_repositories(space, folder)?;
+		for named in rest {
+			let path = path_given(Path::new(named), root.as_deref(), environment)?;
+			let on_disk = root.is_some()
+				&& fs::symlink_metadata(absolute(Path::new(named), environment)?).is_ok();
+			if !on_disk
+				&& !entries.iter().any(|entry| at_or_under(&entry.path, &path))
+				&& !repositories.iter().any(|one| at_or_under(&one.path, &path))
+				&& !diffs.iter().any(|diff| diff_at_or_under(diff, &path))
+			{
+				return Err(match revision_of(library, (space, folder), named)? {
+					Err(ambiguous @ NodeError::Ambiguous { .. }) => ambiguous.into(),
+					_ => CliError::NoRevisionOrPath(named.clone()),
+				});
+			}
+			chosen.push(path);
+		}
+		diffs.retain(|diff| chosen.iter().any(|path| diff_at_or_under(diff, path)));
+	}
+	if json {
+		return print_json(&diff_json(&diffs), output);
+	}
+	diff_text(&diffs, color.colors(environment), output)
+}
+
 /// Runs the commands that write a folder, or into its copy: update, restore, revert and
 /// clone, of the library in `library_folder`.
 fn back_command<E: Environment>(
@@ -1223,7 +1389,23 @@ fn back_command<E: Environment>(
 ) -> Result<(), CliError> {
 	match command {
 		FolderCommand::Restore { path, at, as_of } => {
+			let save = saves::named(&path.to_string_lossy());
+			if let Some(save) = save.filter(|_| at.is_none() && as_of.is_none()) {
+				let save = saves::find(library, &save)?;
+				saves::unlock_for(library, &[&save], (environment, timings))?;
+				return restore_save(library, &save, json, output);
+			}
 			let (folder, root) = folder_here(library, environment)?;
+			if let Some(save) = at.as_deref().and_then(saves::named) {
+				let save = saves::find(library, &save)?;
+				let path = nibkeep_node::path_in_place(&root, &absolute(path, environment)?)?;
+				if !is_of(library, &save, (folder.id, &path))? {
+					let name = saves::Devices::of(library)?.name(&save);
+					return Err(CliError::SaveOfAnother(name, save.path));
+				}
+				saves::unlock_for(library, &[&save], (environment, timings))?;
+				return restore_save(library, &save, json, output);
+			}
 			secrets_if_asked(library, folder.id, (environment, timings))?;
 			let path = nibkeep_node::path_in_place(&root, &absolute(path, environment)?)?;
 			let point = point_given(library, (at.as_deref(), *as_of), environment)?;
@@ -1268,6 +1450,48 @@ fn back_command<E: Environment>(
 	}
 }
 
+/// Whether a save is of the file at `path` in the folder's place here.
+fn is_of(
+	library: &Library,
+	save: &nibkeep_node::Save,
+	(folder, path): (EntityId, &str),
+) -> Result<bool, CliError> {
+	if save.folder != folder {
+		return Ok(false);
+	}
+	if save.path == path {
+		return Ok(true);
+	}
+	let entries = library.folder_entries(save.space, folder)?;
+	Ok(entries.iter().any(|entry| {
+		entry.path == path && save.entity.is_some_and(|entity| entity == entry.entity)
+	}))
+}
+
+/// Writes a save back into the place it is of.
+fn restore_save(
+	library: &Library,
+	save: &nibkeep_node::Save,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let written = library.restore_save(save)?;
+	let is_there = written.written.is_empty() && written.skipped.is_empty();
+	if is_there && !json {
+		let name = saves::Devices::of(library)?.name(save);
+		writeln!(output, "{} is as {name} already", shown(&save.path))?;
+		return Ok(());
+	}
+	written_output(&written, "restored ", json, output)?;
+	if !json {
+		writeln!(
+			output,
+			"Nothing is recorded: nib commit records what you keep."
+		)?;
+	}
+	Ok(())
+}
+
 /// Runs `nib clone`: writes a folder of the space, as this device's copy of it, or as a
 /// picture of the past. A copy names the library in `library_folder`, where commands in it
 /// would not find it otherwise.
@@ -1285,6 +1509,7 @@ fn clone_command<E: Environment>(
 		as_of,
 		clone,
 		no_clone,
+		live,
 	} = command
 	else {
 		return Ok(());
@@ -1310,6 +1535,9 @@ fn clone_command<E: Environment>(
 			json,
 			environment,
 		)?;
+		if *live {
+			library.set_place_mode(space, folder, PlaceMode::Live, now, environment.rng())?;
+		}
 		(clones, settled)
 	} else {
 		(Vec::new(), Settled::Nothing)
@@ -1329,6 +1557,7 @@ fn clone_command<E: Environment>(
 				"older": written.older,
 				"differing": written.differing,
 				"others": written.others,
+				"linked": linked_json(&written.linked),
 				"repositories": clones_json(&clones),
 				"pointer": pointer,
 				"pointer_taken_away": taken_away,
@@ -1347,6 +1576,7 @@ fn clone_command<E: Environment>(
 		count(written.written.len(), "file", "files"),
 		into.display()
 	)?;
+	linked_text(&written.linked, output)?;
 	for (path, why) in &written.skipped {
 		writeln!(output, "skipped   {path}: {why}")?;
 	}
@@ -1355,6 +1585,27 @@ fn clone_command<E: Environment>(
 	clones_text(&clones, output)?;
 	pointer_text(&settled, output)?;
 	secrets_not_given_text(library, &written.sealed, output)
+}
+
+/// The folders that a copy has links to, as they have places of their own on this device.
+fn linked_json(linked: &[(String, PathBuf)]) -> Vec<serde_json::Value> {
+	linked
+		.iter()
+		.map(|(path, own)| json!({ "path": path, "own_place": own.display().to_string() }))
+		.collect()
+}
+
+/// Lists the folders that a copy has links to, as they have places of their own on this device.
+fn linked_text(linked: &[(String, PathBuf)], output: &mut dyn Write) -> Result<(), CliError> {
+	for (path, own) in linked {
+		writeln!(
+			output,
+			"link      {}, to the folder's own place at {}",
+			shown(path),
+			own.display()
+		)?;
+	}
+	Ok(())
 }
 
 /// What was there before a folder was written, and what came of it.
@@ -1417,6 +1668,7 @@ fn folder_named_after(
 fn merge_updates(first: &mut Updated, then: Updated) {
 	first.written.extend(then.written);
 	first.moved.extend(then.moved);
+	first.linked.extend(then.linked);
 	first.deleted.extend(then.deleted);
 	first.merged.extend(then.merged);
 	first.conflicts.extend(then.conflicts);
@@ -1686,7 +1938,7 @@ fn revision_of(
 
 /// Whether `path` of a folder is `given`, or under it; every path is under the root, given
 /// as nothing.
-fn at_or_under(path: &str, given: &str) -> bool {
+pub(crate) fn at_or_under(path: &str, given: &str) -> bool {
 	let given = given.trim_end_matches('/');
 	given.is_empty()
 		|| path
@@ -1753,6 +2005,39 @@ fn point_given<E: Environment>(
 	Ok(FolderPoint::Now)
 }
 
+/// Whether the person agrees that the files in `at` become a folder's copies, as `preview` says.
+/// With --json, nib runs for a program, which is not asked.
+fn agrees_to_start<E: Environment>(
+	at: &Path,
+	preview: &nibkeep_node::StartPreview,
+	json: bool,
+	environment: &mut E,
+) -> Result<bool, CliError> {
+	if json {
+		return Ok(false);
+	}
+	let repositories = if preview.repositories.is_empty() {
+		String::new()
+	} else {
+		format!(
+			", and {} recorded by their remotes",
+			count(
+				preview.repositories.len(),
+				"Git repository",
+				"Git repositories"
+			)
+		)
+	};
+	let question = format!(
+		"{} in {} ({}) become copies of a new folder of the space{repositories}: a purge of a file's content deletes its copy where it was not edited. Add the folder? [y/N] ",
+		count(preview.files, "file", "files"),
+		at.display(),
+		bytes(preview.bytes),
+	);
+	let answer = environment.ask(&question)?;
+	Ok(answer.is_some_and(|answer| matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")))
+}
+
 /// Makes `at` a place, as `nib init` in a library does: asks the person first, unless told
 /// not to, then starts the folder, and names the library in `library_folder` there, where
 /// commands in the place would not find it otherwise.
@@ -1780,36 +2065,8 @@ fn start_command<E: Environment>(
 	{
 		pointer::check_place(&root)?;
 	}
-	// With --json, nib runs for a program, which is not asked.
-	if !start.yes {
-		let repositories = if preview.repositories.is_empty() {
-			String::new()
-		} else {
-			format!(
-				", and {} recorded by their remotes",
-				count(
-					preview.repositories.len(),
-					"Git repository",
-					"Git repositories"
-				)
-			)
-		};
-		let question = format!(
-			"{} in {} ({}) become copies of a new folder of the space{repositories}: a purge of a file's content deletes its copy where it was not edited. Add the folder? [y/N] ",
-			count(preview.files, "file", "files"),
-			at.display(),
-			bytes(preview.bytes),
-		);
-		let answer = if json {
-			None
-		} else {
-			environment.ask(&question)?
-		};
-		let agreed = answer
-			.is_some_and(|answer| matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"));
-		if !agreed {
-			return Err(CliError::UnconfirmedStart);
-		}
+	if !start.yes && !agrees_to_start(at, &preview, json, environment)? {
+		return Err(CliError::UnconfirmedStart);
 	}
 	let described = Git::from_template(&environment.git()).describe(at, &preview.repositories);
 	let commit = Commit::new(start.message).with_repositories(&described);
@@ -1828,6 +2085,16 @@ fn start_command<E: Environment>(
 		started => started?,
 	};
 	let settled = settle_pointer(&started.root, library_folder, environment)?;
+	if start.live {
+		let now = environment.now();
+		library.set_place_mode(
+			space,
+			started.folder,
+			PlaceMode::Live,
+			now,
+			environment.rng(),
+		)?;
+	}
 	if json {
 		let (pointer, taken_away) = pointer_json(&settled);
 		return print_json(
@@ -1864,7 +2131,11 @@ fn start_command<E: Environment>(
 		secret_text(&started.committed, listed)?;
 		repositories_text(&started.committed.repositories, listed)
 	})?;
-	pointer_text(&settled, output)
+	pointer_text(&settled, output)?;
+	if start.live {
+		mode_text(PlaceMode::Live, syncs_for_all(library).as_deref(), output)?;
+	}
+	Ok(())
 }
 
 /// Prints what a commit did of secret files: those it sealed for the secrets, those it
@@ -1904,6 +2175,64 @@ fn folder_here<E: Environment>(
 	Ok((folder, root))
 }
 
+/// A place's status, for --json.
+fn status_json(
+	(status, repositories): (&PlaceStatus, &Repositories),
+	listing: Listing,
+) -> serde_json::Value {
+	let skipped: Vec<serde_json::Value> = status
+		.skipped
+		.iter()
+		.map(|(path, why)| json!({ "path": path, "why": why }))
+		.collect();
+	let not_kept: Vec<serde_json::Value> = status
+		.not_kept
+		.iter()
+		.map(|(path, why)| json!({ "path": path, "why": why }))
+		.collect();
+	let cut_short: Vec<serde_json::Value> = status
+		.cut_short
+		.iter()
+		.map(|cut| {
+			json!({
+				"revision": cut.revision.to_string(),
+				"parts": cut.parts,
+				"made": cut.made,
+			})
+		})
+		.collect();
+	let mut printed = json!({
+			"folder": status.folder.to_string(),
+			"root": status.root.display().to_string(),
+			"mode": status.mode.code(),
+			"changes": changes_json(&status.changes),
+			"behind": status.behind,
+			"conflicts": conflicts_json(&status.conflicts),
+			"skipped": skipped,
+			"not_kept": not_kept,
+			"cut_short": cut_short,
+			"secret": status.secret,
+			"sealed": status.sealed,
+			"read": status.read,
+			"repositories": changes_json(&repositories.changes),
+			"repositories_here": status.repositories,
+			"linked": linked_json(&status.linked),
+			"only_here": repositories
+				.work
+				.iter()
+				.map(|(path, work)| json!({ "path": path, "work": work }))
+				.collect::<Vec<_>>(),
+	});
+	// Only when asked, as they hold most of a folder's paths.
+	if listing.clean {
+		printed["clean"] = json!(status.clean);
+	}
+	if listing.ignored {
+		printed["ignored"] = json!(status.ignored);
+	}
+	printed
+}
+
 /// Prints what changed in a folder's copy, and in the folder elsewhere.
 fn status_output(
 	(status, repositories): (&PlaceStatus, &Repositories),
@@ -1911,49 +2240,7 @@ fn status_output(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		let skipped: Vec<serde_json::Value> = status
-			.skipped
-			.iter()
-			.map(|(path, why)| json!({ "path": path, "why": why }))
-			.collect();
-		let cut_short: Vec<serde_json::Value> = status
-			.cut_short
-			.iter()
-			.map(|cut| {
-				json!({
-					"revision": cut.revision.to_string(),
-					"parts": cut.parts,
-					"made": cut.made,
-				})
-			})
-			.collect();
-		let mut printed = json!({
-				"folder": status.folder.to_string(),
-				"root": status.root.display().to_string(),
-				"changes": changes_json(&status.changes),
-				"behind": status.behind,
-				"conflicts": conflicts_json(&status.conflicts),
-				"skipped": skipped,
-				"cut_short": cut_short,
-				"secret": status.secret,
-				"sealed": status.sealed,
-				"read": status.read,
-				"repositories": changes_json(&repositories.changes),
-				"repositories_here": status.repositories,
-				"only_here": repositories
-					.work
-					.iter()
-					.map(|(path, work)| json!({ "path": path, "work": work }))
-					.collect::<Vec<_>>(),
-		});
-		// Only when asked, as they hold most of a folder's paths.
-		if listing.clean {
-			printed["clean"] = json!(status.clean);
-		}
-		if listing.ignored {
-			printed["ignored"] = json!(status.ignored);
-		}
-		return print_json(&printed, output);
+		return print_json(&status_json((status, repositories), listing), output);
 	}
 	// Said first, above whatever else is listed: a status that lists only what changed
 	// elsewhere, or what no commit takes, does not read as changes here.
@@ -1986,8 +2273,17 @@ fn status_output(
 		)?;
 	}
 	conflicts_text(&status.conflicts, output)?;
+	linked_text(&status.linked, output)?;
 	for (path, why) in &status.skipped {
 		writeln!(output, "skipped   {}: {}", shown(path), shown(why))?;
+	}
+	for (path, why) in &status.not_kept {
+		writeln!(
+			output,
+			"not kept  {}, as a save on this device: {}",
+			shown(path),
+			shown(why)
+		)?;
 	}
 	for cut in &status.cut_short {
 		writeln!(
@@ -2140,7 +2436,7 @@ fn revision_json(committed: &Committed) -> Option<String> {
 }
 
 /// A number of bytes, as a person reads it.
-fn bytes(bytes: u64) -> String {
+pub(crate) fn bytes(bytes: u64) -> String {
 	const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
 	if bytes < 1_000 {
 		return count(
@@ -2190,7 +2486,7 @@ fn author_json(author: Option<&nibkeep_node::Author>) -> serde_json::Value {
 }
 
 /// A moment in JSON: milliseconds since 1970, in RFC 3339, in UTC.
-fn moment_json(millis: u64) -> serde_json::Value {
+pub(crate) fn moment_json(millis: u64) -> serde_json::Value {
 	i64::try_from(millis)
 		.ok()
 		.and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
@@ -2230,7 +2526,8 @@ fn log_output(
 		}
 		let what = match entry.revision {
 			Some(revision) => format!("revision {}", short(revision)),
-			None => format!("change {}", entry.change.get(..8).unwrap_or(&entry.change)),
+			// One save or several, which no command takes by a name.
+			None => "saved".to_owned(),
 		};
 		let part = entry.part.map_or_else(String::new, |(arrived, parts)| {
 			format!(", {arrived} of {parts} parts so far")
@@ -2428,6 +2725,13 @@ fn blame_output(
 	Ok(())
 }
 
+/// The saves that a command kept what it wrote over or deleted as, by path.
+fn kept_json(kept: &[(String, SaveId)]) -> Vec<serde_json::Value> {
+	(kept.iter())
+		.map(|(path, save)| json!({ "path": path, "save": saves::name(*save) }))
+		.collect()
+}
+
 /// Prints what writing wrote, each path after `word`, and what it skipped, with why.
 fn written_output(
 	written: &Written,
@@ -2458,6 +2762,7 @@ fn written_output(
 				"skipped": skipped,
 				"sealed": written.sealed,
 				"aside": aside,
+				"kept": kept_json(&written.kept),
 			}),
 			output,
 		);
@@ -2466,8 +2771,12 @@ fn written_output(
 		writeln!(output, "moved     {to}, back from {from}")?;
 	}
 	for path in &written.written {
-		match written.aside.iter().find(|(at, _)| at == path) {
-			Some((_, beside)) => writeln!(output, "{word} {path}, your edits kept as {beside}")?,
+		let aside = (written.aside.iter())
+			.find(|(at, _)| at == path)
+			.map(|(_, beside)| beside.clone());
+		let kept = written.kept.iter().find(|(at, _)| at == path);
+		match aside.or_else(|| kept.map(|(_, save)| saves::name(*save))) {
+			Some(held) => writeln!(output, "{word} {path}, your edits kept as {held}")?,
 			None => writeln!(output, "{word} {path}")?,
 		}
 	}
@@ -2555,6 +2864,7 @@ fn updated_output(
 			&json!({
 				"written": updated.written,
 				"moved": moved,
+				"linked": linked_json(&updated.linked),
 				"deleted": updated.deleted,
 				"merged": updated.merged,
 				"conflicts": updated.conflicts,
@@ -2569,19 +2879,7 @@ fn updated_output(
 			output,
 		);
 	}
-	let nothing = updated.written.is_empty()
-		&& updated.unsettled.is_empty()
-		&& updated.moved.is_empty()
-		&& updated.deleted.is_empty()
-		&& updated.merged.is_empty()
-		&& updated.conflicts.is_empty()
-		&& updated.kept.is_empty()
-		&& updated.skipped.is_empty()
-		&& updated.waiting.is_empty()
-		&& updated.held.is_empty()
-		&& updated.sealed.is_empty()
-		&& clones.is_empty();
-	if nothing {
+	if *updated == Updated::default() && clones.is_empty() {
 		writeln!(output, "The copy here is as the space has the folder")?;
 		return Ok(());
 	}
@@ -2594,7 +2892,7 @@ fn updated_output(
 	for path in &updated.written {
 		writeln!(output, "written   {}", shown(path))?;
 	}
-
+	linked_text(&updated.linked, output)?;
 	for path in &updated.merged {
 		writeln!(output, "merged    {}", shown(path))?;
 	}

@@ -508,13 +508,16 @@ pub const FOLDER_PLACE: TypeName = TypeName::from_static("std.folder-place");
 /// space's.
 pub const PLACE_OF: FieldName = FieldName::from_static("std.place-of");
 
-/// How a place is kept: [`PLACE_LIVE`] or [`PLACE_COMMITS`], a code. One that a replica does
-/// not know counts as by commits, which writes nothing unasked.
+/// How a place is kept: [`PLACE_LIVE`], [`PLACE_ON_DEMAND`] or [`PLACE_COMMITS`], a code. One
+/// that a replica does not know counts as by commits, which writes nothing unasked.
 pub const PLACE_MODE: FieldName = FieldName::from_static("std.place-mode");
 
 /// The mode of a place whose every save is recorded, and which takes in what other replicas
 /// recorded by itself.
 pub const PLACE_LIVE: &str = "live";
+
+/// The mode of a live place whose files take no space on the disk until a program opens them.
+pub const PLACE_ON_DEMAND: &str = "on-demand";
 
 /// The mode of a place that records what a person commits, and takes in what they pull.
 pub const PLACE_COMMITS: &str = "commits";

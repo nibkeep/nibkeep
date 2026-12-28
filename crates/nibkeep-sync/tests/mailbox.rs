@@ -437,7 +437,7 @@ impl Holder for Device {
 	fn offers(&mut self, space: SpaceId, _: MailboxId) -> Result<Vec<Hash>, Infallible> {
 		let log = &self.of(space).log;
 		Ok((self.offering.iter().copied())
-			.filter(|sealed| !log.wrapped_blob_keys_of(sealed).is_empty())
+			.filter(|sealed| log.has_blob_key(sealed).infallible())
 			.collect())
 	}
 

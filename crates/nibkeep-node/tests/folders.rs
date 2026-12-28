@@ -11,8 +11,8 @@ use crate::common::{contents_with_length, placed, this_day, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
-	Behind, Change, Commit, Dating, Edit, FolderPoint, Listed, MoveHistory, MoveSecrets,
-	PlaceChange, Written,
+	Behind, Change, Commit, Dating, Edit, FolderPoint, InOpenFolder, Listed, MoveHistory,
+	MoveSecrets, PlaceChange, Written, declare_free_space,
 };
 use nibkeep_std::{FILE, PARENT_FOLDER};
 use nibkeep_testkit::assert_empty;
@@ -457,6 +457,15 @@ impl Devices {
 		let view = library.entity(library.personal_space(), entity, this_day());
 		view.expect("reads").expect("it is known").deleted
 	}
+
+	/// Checks what a device lists and counts as deleted, by name.
+	fn assert_restorable(&self, device: usize, expected: &[&str]) {
+		let library = &self.libraries[device];
+		let personal = library.personal_space();
+		assert_eq!(names(library.deleted(personal).expect("lists")), expected);
+		let counted = library.census(personal).expect("counts").deleted;
+		assert_eq!(counted, expected.len());
+	}
 }
 
 #[test]
@@ -471,10 +480,7 @@ fn what_went_with_a_deleted_folder_is_in_no_list() {
 		devices.assert_lists(device, &["notes.md"]);
 		assert!(devices.is_deleted(device, file));
 		// The folder stands for all that went with it, among what can be restored.
-		let library = &devices.libraries[device];
-		let personal = library.personal_space();
-		assert_eq!(names(library.deleted(personal).expect("lists")), ["docs"]);
-		assert_eq!(library.census(personal).expect("counts").deleted, 1);
+		devices.assert_restorable(device, &["docs"]);
 	}
 	// It stays so for a library opened again, and until the folder is back.
 	devices.reopen(LAPTOP);
@@ -540,16 +546,23 @@ fn what_went_with_a_folder_is_restored_by_itself() {
 	devices.sync_all();
 	devices.update(DESK);
 	assert_eq!(devices.files(DESK), ["notes.md"]);
-	// The folders on its way are back with it, and nothing else that was in them.
-	for (entity, paths) in [
-		(b, &["docs/b.md", "notes.md"][..]),
-		(old, &["docs/b.md", "docs/old/c.md", "notes.md"]),
-		(a, &["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"]),
+	devices.assert_restorable(DESK, &["b.md", "docs"]);
+	// The folders on its way are back with it, and nothing else that was in them, which can be
+	// restored by itself from then on.
+	for (entity, paths, left) in [
+		(b, &["docs/b.md", "notes.md"][..], &["a.md", "old"][..]),
+		(old, &["docs/b.md", "docs/old/c.md", "notes.md"], &["a.md"]),
+		(
+			a,
+			&["docs/a.md", "docs/b.md", "docs/old/c.md", "notes.md"],
+			&[],
+		),
 	] {
 		devices.change(LAPTOP, entity, Edit::Restore);
 		devices.sync_all();
 		for device in [LAPTOP, DESK] {
 			assert!(!devices.is_deleted(device, entity));
+			devices.assert_restorable(device, left);
 			devices.update(device);
 			assert_eq!(devices.tree_paths(device), paths);
 			for path in paths {
@@ -958,10 +971,11 @@ fn restoring_a_folder_renamed_here_brings_it_back_with_what_is_in_it() {
 		back.moved,
 		[pair("papers/", "docs/"), pair("docs/older/", "docs/old/")]
 	);
-	// Its files are as the space has them, with the edits beside, and what is new stays.
+	// Its files are as the space has them, with the edits kept, and what is new stays.
 	assert_eq!(back.written, ["docs/a.md"]);
 	assert_eq!(devices.read(LAPTOP, "docs/a.md"), "a\n");
-	assert_eq!(devices.read(LAPTOP, "docs/a.md.orig"), "a, edited\n");
+	assert_eq!(back.kept.len(), 1);
+	assert_eq!(back.kept[0].0, "docs/a.md");
 	assert!(!devices.holds(LAPTOP, "papers"));
 	assert_eq!(
 		devices.status(LAPTOP).changes,
@@ -976,7 +990,10 @@ fn restoring_a_renamed_folder_by_its_name_here_leaves_it_there() {
 	let devices = Devices::new("restore by name here", 1, &DOCS);
 	devices.rename(LAPTOP, "docs", "papers");
 	devices.write(LAPTOP, "papers/a.md", b"a, edited\n");
+	// With no room for a save, the edits are set aside.
+	declare_free_space(devices.libraries[LAPTOP].directory(), Some(0));
 	let written = restored(&devices, "papers");
+	declare_free_space(devices.libraries[LAPTOP].directory(), None);
 	assert_eq!(written.written, ["papers/a.md"]);
 	assert_empty!(written.moved);
 	assert_eq!(devices.status(LAPTOP).changes, [moved("docs/", "papers/")]);
@@ -1107,7 +1124,16 @@ fn what_moved_to_another_space_is_no_longer_in_its_folder() {
 		let entries = library.folder_entries(personal, folder).expect("reads");
 		entries.into_iter().map(|entry| entry.path).collect()
 	};
+	// What a window shows of a folder: the names in it, and how much is in its folders.
+	let shown = |devices: &Devices, folder| -> Vec<(String, usize)> {
+		let library = &devices.libraries[LAPTOP];
+		let open = library.open_folder(personal, folder).expect("opens");
+		let held = |thing: &InOpenFolder| (thing.name.clone(), thing.inside.values().sum());
+		open.things.iter().map(held).collect()
+	};
 	assert_eq!(paths(&devices, folder), ["hut.txt"]);
+	assert_eq!(shown(&devices, folder), [("hut.txt".to_owned(), 0)]);
+	assert!(shown(&devices, top).contains(&("photos".to_owned(), 1)));
 	let library = &mut devices.libraries[LAPTOP];
 	library
 		.move_entity(
@@ -1122,4 +1148,26 @@ fn what_moved_to_another_space_is_no_longer_in_its_folder() {
 		)
 		.expect("moves it");
 	assert_empty!(paths(&devices, folder));
+	assert_empty!(shown(&devices, folder));
+	assert!(shown(&devices, top).contains(&("photos".to_owned(), 0)));
+
+	// A folder goes with all that is in it, and its path leads to where it is now.
+	let library = &mut devices.libraries[LAPTOP];
+	library
+		.move_entity(
+			personal,
+			folder,
+			shared,
+			MoveHistory::Bring,
+			Behind::Keep,
+			MoveSecrets::Bring,
+			at,
+			&mut devices.rng,
+		)
+		.expect("moves it");
+	let names = |devices: &Devices| shown(devices, top).into_iter().map(|(name, _)| name);
+	assert!(!names(&devices).any(|name| name == "photos"));
+	let library = &devices.libraries[LAPTOP];
+	let (space, _) = library.locate_folder("photos").expect("finds one");
+	assert_eq!(space, shared);
 }

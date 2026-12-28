@@ -23,6 +23,13 @@ use nibkeep_node::{
 };
 use nibkeep_testkit::TestRng;
 
+/// Whether the file system says when a file was made, so that a folder that moved, and a file
+/// that moved and was edited, is known by its number: not on Android, whose F2FS does not, so
+/// that a file's number counts only as long as nobody edits it ([technical design: places]).
+///
+/// [technical design: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#151-places
+pub(crate) const FILES_HAVE_NUMBERS: bool = cfg!(not(target_os = "android"));
+
 /// Pairs a new replica in `directory`, on a device named `device`, with `sponsor`, which
 /// shows `shown`, while the new one types `typed`, over connections on localhost.
 pub(crate) fn pair_named(
@@ -165,7 +172,7 @@ pub(crate) fn plant_blob_key(
 	infected
 		.add_blob_key(claimed, sealed, key, &keys, rng)
 		.expect("wraps the key");
-	let wrapped = infected.wrapped_blob_keys_of(&sealed)[0].clone();
+	let wrapped = (infected.wrapped_blob_keys_of(&sealed)).expect("reads")[0].clone();
 	stored
 		.receive_blob_key(sealed, wrapped, &keys)
 		.expect("keeps the key");
@@ -260,19 +267,24 @@ pub(crate) fn computer<'a>(user: &'a str, device: &'a str) -> NewLibrary<'a> {
 /// A new library, in a directory of its own, protected by a quick passphrase.
 pub(crate) fn library(name: &str, rng: &mut TestRng) -> (PathBuf, Library) {
 	let directory = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+	let library = library_at(&directory, rng);
+	(directory, library)
+}
+
+/// A new library in the folder `directory`.
+pub(crate) fn library_at(directory: &Path, rng: &mut TestRng) -> Library {
 	let protection = NewProtection::Passphrase(
 		"correct horse",
 		PassphraseParams::new(64, 1, 1).expect("valid"),
 	);
-	let library = Library::create(
-		&directory,
+	Library::create(
+		directory,
 		&computer("Ada", "laptop"),
 		&protection,
 		now(),
 		rng,
 	)
-	.expect("creates");
-	(directory, library)
+	.expect("creates")
 }
 
 /// Editing and viewing today, at [`now`], two hours east of UTC.

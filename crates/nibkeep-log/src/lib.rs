@@ -6,6 +6,7 @@
 
 mod account;
 mod change;
+pub mod drafts;
 mod error;
 mod header;
 pub mod history;
@@ -25,8 +26,10 @@ pub use header::{
 	HeaderLog, HeaderReceived, HeaderStatus, HeaderStore, HeaderVerdict, MAX_WAIT_MILLIS,
 	MAX_WAITING_PER_UPLOADER, MemoryHeaderStore, PayloadFate, Rejection, Uploader, WaitingChange,
 };
-pub use history::{Accepted, History, MemoryHistory, Status, Summary, next_of_author_one_by_one};
-pub use keys::{SpaceKeys, WrappedBlobKey, WrappedKey};
+pub use history::{
+	Accepted, BlobKeys, History, MemoryHistory, Status, Summary, next_of_author_one_by_one,
+};
+pub use keys::{BlobKey, Claim, KeyOf, Says, SpaceKeys, WrappedBlobKey, WrappedKey};
 pub use log::{Destroyed, Forged, Kept, Log, PurgedBy, Received, Review, SpaceState};
 pub use payload::{Payload, Restated};
 pub use recipe::{MAX_RECIPE_LEN, RecipeName, SealedRecipe};

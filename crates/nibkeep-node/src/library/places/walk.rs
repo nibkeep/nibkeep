@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use nibkeep_base::{Hash, Hasher};
 
+use super::on_demand::{content_away, is_away};
+use super::pace::Turn;
 use super::paths::{is_reserved, relative_path};
 
 /// The name of the files that say what commits leave out.
@@ -36,6 +38,25 @@ pub(crate) struct Found {
 	/// Which file it is, where the system says: its device and inode on Unix, by which what
 	/// is opened later is checked to be it, and not what a link put in its place.
 	pub(crate) identity: Option<(u64, u64)>,
+	/// Whether its content is not all on the disk, as of a file on demand
+	/// ([`on_demand`](super::on_demand)).
+	pub(crate) away: bool,
+}
+
+#[cfg(test)]
+impl Found {
+	/// An empty file at no path, for tests of what is told without reading it.
+	pub(crate) fn nowhere() -> Self {
+		Self {
+			on_disk: PathBuf::new(),
+			kind: FoundKind::File,
+			size: 0,
+			modified: None,
+			executable: None,
+			identity: None,
+			away: false,
+		}
+	}
 }
 
 /// A file or a link.
@@ -163,6 +184,27 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 /// wrote there for other reasons, and the folders `apart`, full paths, such as the library's
 /// own, whatever its name.
 pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| look(entry.path()))
+}
+
+/// Walks the place at `root` as [`walk`] does, but takes what its folders list of each file
+/// where they list its size and time, as on Windows, rather than open every file. A listing may
+/// lag behind a file that a program keeps open, or that has several names.
+pub(crate) fn glance(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) -> Walked {
+	walk_looking(root, (left_out, apart), |entry| {
+		let is_listed = cfg!(windows) && entry.file_type().is_some_and(|kind| kind.is_file());
+		match is_listed.then(|| entry.metadata()) {
+			Some(Ok(metadata)) => Ok(found_file(entry.path(), &metadata)),
+			_ => look(entry.path()),
+		}
+	})
+}
+
+fn walk_looking(
+	root: &Path,
+	(left_out, apart): (&BTreeSet<String>, &[PathBuf]),
+	look: impl Fn(&ignore::DirEntry) -> Result<Found, String>,
+) -> Walked {
 	let filter = Apart::new(root, left_out, apart);
 	let met = Arc::new(std::sync::Mutex::new(Met::default()));
 	let filter_met = Arc::clone(&met);
@@ -204,7 +246,7 @@ pub(crate) fn walk(root: &Path, left_out: &BTreeSet<String>, apart: &[PathBuf]) 
 				continue;
 			}
 		};
-		match (look(entry.path()), walked.found.entry(path)) {
+		match (look(&entry), walked.found.entry(path)) {
 			(Ok(found), btree_map::Entry::Vacant(vacant)) => {
 				vacant.insert(found);
 			}
@@ -308,6 +350,24 @@ pub(super) fn is_temporary(name: &str) -> bool {
 		})
 }
 
+/// Whether a file's name says that a program keeps it only for a while, or for itself: an
+/// editor's lock or swap file, a download that is not finished, a program's temporary file, and
+/// what Windows and macOS write into folders. A live place records none of these, as nobody
+/// there says what to record ([specification: places]).
+///
+/// [specification: places]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#9-places
+pub(super) fn is_passing(name: &str) -> bool {
+	let name = name.to_lowercase();
+	["~$", ".~lock.", ".#"]
+		.iter()
+		.any(|start| name.starts_with(start))
+		|| [".tmp", ".crdownload", ".part", ".partial"]
+			.iter()
+			.any(|end| name.ends_with(end))
+		|| (name.starts_with('.') && [".swp", ".swo"].iter().any(|end| name.ends_with(end)))
+		|| ["desktop.ini", "thumbs.db", ".ds_store"].contains(&name.as_str())
+}
+
 /// What is at `on_disk`, without following a link: a file or a link, with its size, time
 /// and executable bit, or why it is neither.
 pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
@@ -340,7 +400,21 @@ pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
 		modified: metadata.modified().ok().and_then(nanos),
 		executable: executable(&metadata),
 		identity: identity(&metadata),
+		away: is_away(&metadata),
 	})
+}
+
+/// The file at `on_disk`, as `metadata` tells of it.
+fn found_file(on_disk: &Path, metadata: &fs::Metadata) -> Found {
+	Found {
+		on_disk: on_disk.to_path_buf(),
+		size: metadata.len(),
+		kind: FoundKind::File,
+		modified: metadata.modified().ok().and_then(nanos),
+		executable: executable(metadata),
+		identity: identity(metadata),
+		away: is_away(metadata),
+	}
 }
 
 /// Opens the file that `found` says is there, as it was found: never through a link, and
@@ -376,12 +450,115 @@ pub(crate) fn open_found(found: &Found) -> io::Result<File> {
 }
 
 /// The hash of the content of the file that `found` says is there, read as
-/// [`open_found`] opens it.
+/// [`open_found`] opens it; of a file on demand whose content is not on the disk, the one that
+/// it stands for, so that nothing is brought to tell.
 pub(crate) fn hash_found(found: &Found) -> io::Result<Hash> {
-	let mut file = open_found(found)?;
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(open_found(found)?),
+	}
+}
+
+/// The hash of the content of the file that `found` says is there, as [`hash_found`] tells
+/// it, read as [`SavedFile`] does, unless `turn` is stopped.
+pub(crate) fn hash_saved(found: &Found, turn: Turn<'_>) -> io::Result<Hash> {
+	match content_away(found) {
+		Some(content) => Ok(content),
+		None => hash_of(SavedFile::new(found, open_found(found)?, turn)?),
+	}
+}
+
+fn hash_of(mut content: impl Read) -> io::Result<Hash> {
 	let mut hasher = Hasher::new();
-	io::copy(&mut file, &mut hasher)?;
+	io::copy(&mut content, &mut hasher)?;
 	Ok(hasher.finalize())
+}
+
+/// A file that programs save, read whole as one of them left it, or not at all: where the
+/// system can, programs that need it go first, and reading it then fails; elsewhere it fails
+/// at the end if the file changed meanwhile. One that a program keeps open for writing is read
+/// as it is. Reading fails too once the program that keeps the place in step ends.
+pub(crate) struct SavedFile<'a> {
+	reading: Reading,
+	turn: Turn<'a>,
+}
+
+/// How a [`SavedFile`] is read.
+enum Reading {
+	/// Read out of the way of other programs.
+	#[cfg(windows)]
+	Yielding(nibkeep_drives::YieldingFile),
+	/// Read as it is, with its size and time as reading it began, if they must stay.
+	Plain(File, Option<(u64, Option<SystemTime>)>),
+}
+
+impl<'a> SavedFile<'a> {
+	/// Reads `file`, which [`open_found`] opened as `found` says, unless `turn` is stopped.
+	pub(crate) fn new(found: &Found, file: File, turn: Turn<'a>) -> io::Result<Self> {
+		#[cfg(windows)]
+		let reading = {
+			let again = file.try_clone()?;
+			let yielding = nibkeep_drives::YieldingFile::new(file, &found.on_disk)?;
+			yielding.map_or(Reading::Plain(again, None), Reading::Yielding)
+		};
+		#[cfg(not(windows))]
+		let reading = {
+			let _ = found;
+			let was = size_and_time(&file)?;
+			Reading::Plain(file, Some(was))
+		};
+		Ok(Self { reading, turn })
+	}
+}
+
+impl SavedFile<'static> {
+	/// Reads `file` as it is, whatever programs do with it.
+	pub(crate) fn as_it_is(file: File) -> Self {
+		Self {
+			reading: Reading::Plain(file, None),
+			turn: Turn::default(),
+		}
+	}
+}
+
+impl Read for SavedFile<'_> {
+	fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+		if self.turn.is_stopped() {
+			return Err(io::Error::other("the program that reads it ends"));
+		}
+		match &mut self.reading {
+			#[cfg(windows)]
+			Reading::Yielding(file) => file.read(buffer),
+			Reading::Plain(file, was) => {
+				let read = file.read(buffer)?;
+				if read == 0
+					&& !buffer.is_empty()
+					&& let Some(was) = was
+					&& size_and_time(file)? != *was
+				{
+					let why = "it changed while it was read";
+					return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+				}
+				Ok(read)
+			}
+		}
+	}
+}
+
+impl Seek for SavedFile<'_> {
+	fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+		match &mut self.reading {
+			#[cfg(windows)]
+			Reading::Yielding(file) => file.seek(to),
+			Reading::Plain(file, _) => file.seek(to),
+		}
+	}
+}
+
+/// A file's size and when it was modified.
+fn size_and_time(file: &File) -> io::Result<(u64, Option<SystemTime>)> {
+	let metadata = file.metadata()?;
+	Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// Which file a file is, where the system says.
@@ -403,42 +580,110 @@ fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// The number that a file system knows a file, a link or a folder by, which stays with it
-/// through renames, with when it was made, as some file systems give the number of one that is
+/// through renames, with a time of it, as some file systems give the number of one that is
 /// gone to a new one. It tells a file that moved from another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Number {
 	number: u128,
-	made: i64,
+	time: TimeOf,
 }
 
+/// The time that tells whose a file's number is, in nanoseconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TimeOf {
+	/// When it was made, which stays.
+	Made(i64),
+	/// When it was last changed, where the file system does not say when it was made. A rename
+	/// leaves it, and an edit does not.
+	Changed(i64),
+}
+
+/// What follows a number and its time in the index if that is when the file was last changed.
+const BY_CHANGE: u8 = 1;
+
 impl Number {
-	/// The number of what is at `on_disk`, if its file system gives a lasting one, and says
-	/// when it was made. Which disk it is on is no part of it, as disks' own numbers change.
+	/// The number of what is at `on_disk`, if its file system gives a lasting one and says
+	/// when it was made, or, but for a folder, whose time changes with what is in it, when it
+	/// was changed. Which disk it is on is no part of it, as disks' own numbers change.
 	pub(crate) fn of(on_disk: &Path) -> Option<Self> {
 		let metadata = fs::symlink_metadata(on_disk).ok()?;
-		let made = metadata.created().ok().and_then(nanos)?;
+		let changed = || {
+			let modified = metadata.modified().ok().and_then(nanos);
+			modified.filter(|_| !metadata.is_dir()).map(TimeOf::Changed)
+		};
+		let time = (made(on_disk, &metadata).map(TimeOf::Made)).or_else(changed)?;
 		#[cfg(unix)]
 		let number = u128::from(std::os::unix::fs::MetadataExt::ino(&metadata));
 		#[cfg(windows)]
 		let number = nibkeep_drives::file_number(on_disk).ok()?;
-		Some(Self { number, made })
+		Some(Self { number, time })
+	}
+
+	/// The number of the same file as it was after an edit, `changed` then, if that is what it
+	/// goes by.
+	pub(crate) const fn changed(self, changed: i64) -> Option<Self> {
+		match self.time {
+			TimeOf::Made(_) => None,
+			TimeOf::Changed(_) => Some(Self {
+				time: TimeOf::Changed(changed),
+				..self
+			}),
+		}
+	}
+
+	/// Whether it tells for certain which file it is of, as it says when that was made.
+	pub(crate) const fn is_certain(self) -> bool {
+		matches!(self.time, TimeOf::Made(_))
 	}
 
 	/// The number as the index keeps it.
 	pub(crate) fn to_bytes(self) -> Vec<u8> {
 		let mut bytes = self.number.to_be_bytes().to_vec();
-		bytes.extend(self.made.to_be_bytes());
+		match self.time {
+			TimeOf::Made(made) => bytes.extend(made.to_be_bytes()),
+			TimeOf::Changed(changed) => {
+				bytes.extend(changed.to_be_bytes());
+				bytes.push(BY_CHANGE);
+			}
+		}
 		bytes
 	}
 
 	/// The number that the index keeps, if it is one.
 	pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-		let (number, made) = bytes.split_first_chunk::<16>()?;
+		let (number, rest) = bytes.split_first_chunk::<16>()?;
+		let (time, kind) = rest.split_first_chunk::<8>()?;
+		let time = i64::from_be_bytes(*time);
+		let time = match kind {
+			[] => TimeOf::Made(time),
+			[BY_CHANGE] => TimeOf::Changed(time),
+			_ => return None,
+		};
 		Some(Self {
 			number: u128::from_be_bytes(*number),
-			made: i64::from_be_bytes(made.try_into().ok()?),
+			time,
 		})
 	}
+}
+
+/// When the file system says that a file was made, in nanoseconds since 1970. Linux is asked
+/// itself, as Rust's library asks it only where it goes with the GNU C library.
+#[cfg(target_os = "linux")]
+fn made(on_disk: &Path, _: &fs::Metadata) -> Option<i64> {
+	use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+	let found = statx(CWD, on_disk, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+	if found.stx_mask & StatxFlags::BTIME.bits() == 0 {
+		return None;
+	}
+	(found.stx_btime.tv_sec.checked_mul(1_000_000_000))?
+		.checked_add(i64::from(found.stx_btime.tv_nsec))
+}
+
+/// When the file system says that a file was made, in nanoseconds since 1970.
+#[cfg(not(target_os = "linux"))]
+fn made(_: &Path, metadata: &fs::Metadata) -> Option<i64> {
+	metadata.created().ok().and_then(nanos)
 }
 
 /// Whether a file is executable, where the system says: by its owner, as Git reads it.
@@ -475,6 +720,46 @@ fn error_path(error: &ignore::Error) -> Option<&Path> {
 		}
 		ignore::Error::Partial(errors) => errors.iter().find_map(error_path),
 		_ => None,
+	}
+}
+
+#[cfg(test)]
+mod number_tests {
+	use super::*;
+
+	#[test]
+	fn a_number_is_kept_with_its_time_and_goes_by_a_change_only_where_nothing_else_tells() {
+		let made = Number {
+			number: 7,
+			time: TimeOf::Made(-12),
+		};
+		let changed = Number {
+			time: TimeOf::Changed(-12),
+			..made
+		};
+		for number in [made, changed] {
+			assert_eq!(Number::from_bytes(&number.to_bytes()), Some(number));
+		}
+		assert_ne!(made, changed);
+		assert_eq!(made.to_bytes().len(), 24, "as indexes hold it already");
+		assert_eq!(Number::from_bytes(&made.to_bytes()[..20]), None);
+		assert_eq!(made.changed(5), None);
+		let after = changed.changed(5).expect("goes by the change");
+		assert_eq!(after.time, TimeOf::Changed(5));
+		assert!(made.is_certain() && !after.is_certain());
+	}
+
+	#[test]
+	fn a_file_keeps_its_number_through_a_rename() {
+		let name = format!("nibkeep-node-walk-number-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let (from, to) = (folder.join("a.txt"), folder.join("b.txt"));
+		fs::write(&from, "a").expect("writes");
+		let number = Number::of(&from).expect("has a number");
+		fs::rename(&from, &to).expect("renames");
+		assert_eq!(Number::of(&to), Some(number));
+		fs::write(&from, "another").expect("writes");
+		assert_ne!(Number::of(&from), Some(number));
 	}
 }
 
