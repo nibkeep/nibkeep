@@ -45,7 +45,7 @@ pub use cloud::{
 #[cfg(windows)]
 pub use junction::link_to_folder;
 #[cfg(windows)]
-pub use number::file_number;
+pub use number::{file_identity, file_number};
 #[cfg(windows)]
 pub use power::on_battery;
 #[cfg(windows)]
