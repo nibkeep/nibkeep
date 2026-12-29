@@ -14,10 +14,10 @@ use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
-	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MailboxLink, MailboxSession,
-	MailboxState, MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan, RecoveryCopy,
-	RecoveryJoin, RecoveryLink, Served, Token, Welcome, find_mailboxes, from_z_base_32,
-	present_guest, respond_mailbox, z_base_32,
+	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MOST_REQUESTS,
+	MOST_WAIT_DAYS, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Mailboxes,
+	MemoryMailboxes, Order, Plan, REQUEST_WAIT, RecoveryCopy, RecoveryJoin, RecoveryLink, Served,
+	Token, Welcome, find_mailboxes, from_z_base_32, present_guest, respond_mailbox, z_base_32,
 };
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
 use nibkeep_testkit::TestRng;
@@ -1238,6 +1238,63 @@ fn a_mailbox_forgets_that_a_replica_did_without_a_recipe_once_it_lacks_it() {
 	relay.sync(&mut rng, &mut other, mailbox);
 	relay.sync(&mut rng, &mut owner, mailbox);
 	assert_eq!(owner.held(), other.held());
+}
+
+#[test]
+fn a_replica_gives_nothing_of_a_log_that_it_only_takes_from() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("takes alone");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	let spaces = owner.spaces();
+	for (device, wall) in [(&mut owner, 1000), (&mut other, 2000)] {
+		for &space in &spaces {
+			device.write(&mut rng, space, wall);
+			device.of_mut(space).add_blob(&mut rng, 3_000);
+		}
+	}
+	relay.sync(&mut rng, &mut other, mailbox);
+	let (synced, served) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
+		session.sync(device, vec![spaces[0]], vec![spaces[1]], &mut |_, _, _| {
+			true
+		})
+	});
+	served.expect("the relay synced");
+	let synced = synced.expect("the device synced");
+	let of = |space: SpaceId| {
+		let of = synced.logs.iter().find(|log| log.space == space);
+		let of = of.expect("synced");
+		let counts = |counts: &nibkeep_sync::Counts| (counts.changes, counts.blobs);
+		(counts(&of.sent), counts(&of.received))
+	};
+	assert_eq!(of(spaces[0]), ((1, 1), (1, 1)));
+	assert_eq!(of(spaces[1]), ((0, 0), (1, 1)));
+}
+
+#[test]
+fn a_relay_waits_so_long_for_requests_and_takes_so_many() {
+	let (mut rng, relay, mut owner, _) = two_devices("requests");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let (ours, theirs) = pipes(owner.endpoint(), relay.endpoint, rng.bytes(), None);
+	let limits = theirs.limits();
+	let (asked, served) = relay.connect_over(ours, theirs, |end| {
+		let mut session = MailboxSession::hello(end, &owner, mailbox)?;
+		for _ in 0..MOST_REQUESTS {
+			session.set_wait(MOST_WAIT_DAYS)?;
+		}
+		session.state()
+	});
+	assert!(
+		matches!(asked, Err(SyncError::Ended(Reason::Busy))),
+		"{asked:?}, {served:?}"
+	);
+	assert!(matches!(served, Err(SyncError::Busy)));
+	// Each request may take a while, and all of them together no longer than a session's may.
+	let limits = limits.lock().expect("not poisoned");
+	assert_eq!(limits.len(), MOST_REQUESTS + 1);
+	assert!(limits.iter().all(|limit| *limit <= REQUEST_WAIT));
+	// A replica that asks for fewer syncs.
+	let synced = relay.sync(&mut rng, &mut owner, mailbox);
+	assert_eq!(synced.logs.len(), 2);
 }
 
 #[test]

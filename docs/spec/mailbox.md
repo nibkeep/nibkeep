@@ -41,6 +41,8 @@ Connections are those between replicas ([Sync](sync.md#1-connections)): QUIC wit
 
 The relay answers at most 64 connections at once, at most 2 from one endpoint, and, once a hello proved the replica's key (section 4), at most 4 of one key, whatever its endpoints, and at most 16 to one mailbox. At most 32 of them come from endpoints that it does not know: it knows those that the replicas which may use a mailbox last proved by a hello. It ends others with `[0, 3]` (busy).
 
+**What a connection may take.** Before the sync, or the end of a connection without one, the relay waits at most 2 minutes for each request, and 15 minutes for all of them, and answers at most 4,096: it ends with `[0, 3]` a connection that asks for more, or that asks for longer, and closes one that asks for nothing. It closes any connection after 6 hours. So a replica asks for what it needs in a row, sends at most 1,024 orders in a connection, and leaves the rest of them, and of what it had to send or take, for its next sync, which goes on from what the mailbox holds then.
+
 ## 3. Tokens and links
 
 A mailbox is opened with a *token*, which an issuer signs and the person who is to own the mailbox gets as a link. The token is the canonical encoding of `[3, issuer, relay, mailbox, serial, storage, forwards, until, ends, signature]`:

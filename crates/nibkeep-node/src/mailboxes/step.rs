@@ -12,7 +12,8 @@ use nibkeep_crypto::KeyId;
 use nibkeep_log::ChangeId;
 use nibkeep_sync::Transport;
 use nibkeep_sync::mailbox::{
-	LeavingOwner, LogState, MailboxSession, MailboxState, MailboxSynced, Order,
+	LeavingOwner, LogState, MOST_ASKED, MOST_ORDERS, MailboxSession, MailboxState, MailboxSynced,
+	Order,
 };
 
 use super::releases::PurgeWaits;
@@ -134,6 +135,7 @@ fn orders<T: Transport>(
 ) -> Result<Vec<PurgeWaits>, NodeError> {
 	let mut read = Read::default();
 	let mut waiting = Vec::new();
+	let (mut asked, mut open_now) = (0, state.orders.len());
 	if state.used > 0 {
 		let ordered = match records {
 			Some(records) => records.ordered(used.mailbox)?,
@@ -154,11 +156,18 @@ fn orders<T: Transport>(
 						waiting.push(PurgeWaits { log, change, packs });
 						continue;
 					}
+					// The mailbox takes no more orders, or so many requests, in one connection:
+					// the rest are ordered at a later sync.
+					if asked == MOST_ASKED || open_now >= MOST_ORDERS {
+						continue;
+					}
+					asked += 1;
 					// None while the mailbox does not hold the purge, as before the sync that
 					// brings it: it is ordered at the next.
 					let number = session.order(order.clone())?;
 					if let Some(number) = number {
 						upkeep.ordered.push((number, order));
+						open_now += 1;
 					}
 					number
 				};

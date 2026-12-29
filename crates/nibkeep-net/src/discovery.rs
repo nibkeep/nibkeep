@@ -25,7 +25,7 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use netdev::ipnet::Ipv4Net;
 
-use crate::{NetError, Seen};
+use crate::{Known, NetError, Seen};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use bonjour::{Discovery, start};
@@ -49,6 +49,11 @@ const MAX_ATTRIBUTE_LEN: usize = 254;
 /// How often the interfaces are looked at again, as a laptop joins another network or its
 /// address changes.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
+
+/// How many endpoints that this one does not know are noted at once. A home has a few, while
+/// one computer can announce any number of names; an endpoint that this one knows
+/// ([`crate::Network::know`]) is noted however many others are.
+const MOST_STRANGERS: usize = 256;
 
 /// Whether an interface's address is one of a home network: a private address, on an
 /// interface with a gateway, which a VPN's tunnel and a bridge of containers have not.
@@ -118,18 +123,28 @@ fn endpoint_of(fullname: &str) -> Option<EndpointId> {
 	EndpointId::from_z32(instance).ok()
 }
 
-/// What discovery took in: the endpoints it noted, and where it notes them, in `seen` with
-/// their addresses in `known`, so that connecting to them finds them.
+/// Where discovery notes the endpoints that it finds.
+#[derive(Clone)]
+pub(crate) struct Notes {
+	/// What each announces.
+	pub(crate) seen: Seen,
+	/// Their addresses, so that connecting to them finds them.
+	pub(crate) known: MemoryLookup,
+	/// The endpoints that this one knows, for which there is always room.
+	pub(crate) callers: Known,
+}
+
+/// What discovery took in: the endpoints it noted, and where it notes them.
 struct Taken<'a> {
 	found: &'a mut BTreeSet<EndpointId>,
-	seen: &'a Seen,
-	known: &'a MemoryLookup,
+	notes: &'a Notes,
 }
 
 impl Taken<'_> {
 	/// Notes the endpoint `id`, unless it is `own`, with its addresses on a home network. An
 	/// answer that names none is a stranger's, as one that came by an interface of another
-	/// network, or one of an endpoint that left the home networks, which is forgotten.
+	/// network, or one of an endpoint that left the home networks, which is forgotten. With
+	/// [`MOST_STRANGERS`] noted, one more that this endpoint does not know is passed over.
 	fn take_in(
 		&mut self,
 		(id, own): (EndpointId, EndpointId),
@@ -145,26 +160,37 @@ impl Taken<'_> {
 			self.forget(id);
 			return;
 		}
-		self.known.set_endpoint_info(EndpointAddr::from_parts(
+		if !self.found.contains(&id) && !self.has_room(id) {
+			return;
+		}
+		self.notes.known.set_endpoint_info(EndpointAddr::from_parts(
 			id,
 			addresses.into_iter().map(TransportAddr::Ip),
 		));
-		lock(self.seen).insert(*id.as_bytes(), announced.map(str::to_owned));
+		lock(&self.notes.seen).insert(*id.as_bytes(), announced.map(str::to_owned));
 		self.found.insert(id);
+	}
+
+	/// Whether there is room to note `id`, which is not noted yet.
+	fn has_room(&self, id: EndpointId) -> bool {
+		let callers = self.notes.callers.read();
+		let callers = callers.unwrap_or_else(PoisonError::into_inner);
+		let stranger = |id: &EndpointId| !callers.contains(id.as_bytes());
+		!stranger(&id) || self.found.iter().filter(|id| stranger(id)).count() < MOST_STRANGERS
 	}
 
 	fn forget(&mut self, id: EndpointId) {
 		if self.found.remove(&id) {
-			lock(self.seen).remove(id.as_bytes());
-			self.known.remove_endpoint_info(id);
+			lock(&self.notes.seen).remove(id.as_bytes());
+			self.notes.known.remove_endpoint_info(id);
 		}
 	}
 
 	/// Forgets every endpoint taken in, as when what found them ends.
 	fn forget_all(&mut self) {
 		for id in std::mem::take(self.found) {
-			lock(self.seen).remove(id.as_bytes());
-			self.known.remove_endpoint_info(id);
+			lock(&self.notes.seen).remove(id.as_bytes());
+			self.notes.known.remove_endpoint_info(id);
 		}
 	}
 }
@@ -245,6 +271,62 @@ mod tests {
 			]
 		);
 		assert_eq!(on_networks(&addresses[1..], &home), Vec::new());
+	}
+
+	#[test]
+	fn a_network_names_no_more_strangers_than_there_is_room_for() {
+		let endpoint = |n: usize| {
+			let mut secret = [7; 32];
+			secret[..8].copy_from_slice(&n.to_be_bytes());
+			iroh::SecretKey::from_bytes(&secret).public()
+		};
+		let notes = Notes {
+			seen: Seen::default(),
+			known: MemoryLookup::new(),
+			callers: Known::default(),
+		};
+		let mut found = BTreeSet::new();
+		let mut taken = Taken {
+			found: &mut found,
+			notes: &notes,
+		};
+		let home: Vec<Ipv4Net> = vec!["192.168.1.103/24".parse().expect("a network")];
+		let at = [(
+			IpAddr::V4("192.168.1.171".parse().expect("an address")),
+			53_300,
+		)];
+		let own = endpoint(0);
+		let take = |taken: &mut Taken<'_>, n: usize, announced: Option<&str>| {
+			taken.take_in((endpoint(n), own), &at, announced, &home);
+		};
+		for n in 1..=MOST_STRANGERS + 10 {
+			take(&mut taken, n, None);
+		}
+		let seen = |n: usize| lock(&notes.seen).get(endpoint(n).as_bytes()).cloned();
+		assert_eq!(lock(&notes.seen).len(), MOST_STRANGERS);
+		assert_eq!(seen(MOST_STRANGERS + 1), None);
+
+		// One that is noted already may announce something else, and one that this endpoint
+		// knows is noted all the same.
+		take(&mut taken, 1, Some("nibkeep-pair-37"));
+		assert_eq!(seen(1), Some(Some("nibkeep-pair-37".to_owned())));
+		let known = MOST_STRANGERS + 20;
+		notes
+			.callers
+			.write()
+			.expect("not poisoned")
+			.insert(*endpoint(known).as_bytes());
+		take(&mut taken, known, None);
+		assert_eq!(seen(known), Some(None));
+		take(&mut taken, MOST_STRANGERS + 2, None);
+		assert_eq!(seen(MOST_STRANGERS + 2), None);
+
+		// Once one is gone, there is room for another.
+		taken.forget(endpoint(2));
+		take(&mut taken, MOST_STRANGERS + 2, None);
+		assert_eq!(seen(MOST_STRANGERS + 2), Some(None));
+		taken.forget_all();
+		assert_eq!(lock(&notes.seen).len(), 0);
 	}
 
 	#[test]

@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nibkeep_sync::mailbox::{
-	MOST_CONNECTIONS, MOST_FROM_ONE, MOST_STRANGERS, Mailboxes, Served, respond_mailbox,
+	LONGEST_CONNECTION, MOST_CONNECTIONS, MOST_FROM_ONE, MOST_STRANGERS, Mailboxes, Served,
+	respond_mailbox,
 };
 use nibkeep_sync::{Reason, SyncError, end_message};
 
@@ -26,8 +27,8 @@ const KNOW_EVERY: Duration = Duration::from_mins(1);
 /// thread takes the connections, and answers each on a thread of its own with
 /// [`respond_mailbox`], at most [`MOST_CONNECTIONS`] at once, [`MOST_FROM_ONE`] from one
 /// endpoint and [`MOST_STRANGERS`] from endpoints that the mailboxes do not know
-/// ([`Mailboxes::known_endpoints`]). It ends others at once with `[0, 3]`, busy. It serves
-/// until it is dropped.
+/// ([`Mailboxes::known_endpoints`]). It ends others at once with `[0, 3]`, busy, and closes
+/// one that lasted for [`LONGEST_CONNECTION`]. It serves until it is dropped.
 pub struct MailboxServer {
 	/// The endpoint, until the server stops.
 	network: Option<Arc<Network>>,
@@ -237,6 +238,7 @@ fn take<M, A>(
 			.name("mailbox".to_owned())
 			.spawn(move || {
 				let mut connection = connection;
+				connection.end_by(Instant::now() + LONGEST_CONNECTION);
 				let served = respond_mailbox(&mut connection, &mut mailboxes);
 				connection.close();
 				answered(peer, &served);

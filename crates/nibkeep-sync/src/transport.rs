@@ -1,5 +1,7 @@
 //! What carries the messages between two replicas.
 
+use std::time::Duration;
+
 /// How long a message may be: 16 MiB.
 pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
@@ -20,6 +22,11 @@ pub trait Transport {
 	/// Returns an error if the connection fails or closes, or the message is longer than
 	/// [`MAX_MESSAGE_LEN`].
 	fn receive(&mut self) -> Result<Vec<u8>, TransportError>;
+
+	/// Has the next message come within `wait`, or [`Transport::receive`] fail: for one that
+	/// takes no longer from an honest side. The messages after it may take as long as any. A
+	/// transport that does not wait for long by itself, as in tests, may pass it over.
+	fn next_within(&mut self, _wait: Duration) {}
 
 	/// Whether [`Transport::receive`] would return at once: the next message has arrived, or
 	/// the connection failed. A transport that cannot tell says no, which costs only speed:
@@ -46,6 +53,10 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
 	fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
 		(**self).receive()
+	}
+
+	fn next_within(&mut self, wait: Duration) {
+		(**self).next_within(wait);
 	}
 
 	fn has_message(&mut self) -> bool {

@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519Signature, Key, ShortKey, SigningKey, seal_blob};
@@ -487,6 +488,8 @@ pub(crate) struct Pipe {
 	watched: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
 	/// How many messages it received.
 	received: usize,
+	/// How long its side let each of the messages take that were to come within some time.
+	limits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl Pipe {
@@ -502,6 +505,11 @@ impl Pipe {
 		let noted = Arc::new(AtomicUsize::new(0));
 		self.watched = Some((unsaved.clone(), noted.clone()));
 		noted
+	}
+
+	/// How long its side let each of the messages take that were to come within some time.
+	pub(crate) fn limits(&self) -> Arc<Mutex<Vec<Duration>>> {
+		self.limits.clone()
 	}
 
 	/// Notes a wait or a send while its side's holder holds what it received unsaved.
@@ -548,6 +556,10 @@ impl Transport for Pipe {
 		self.from
 			.recv()
 			.map_err(|_| TransportError("closed".to_owned()))
+	}
+
+	fn next_within(&mut self, wait: Duration) {
+		self.limits.lock().expect("not poisoned").push(wait);
 	}
 
 	fn has_message(&mut self) -> bool {
@@ -614,6 +626,7 @@ pub(crate) fn pipes_bound(
 			early: None,
 			watched: None,
 			received: 0,
+			limits: Arc::default(),
 		},
 		Pipe {
 			to: Some(to_a),
@@ -625,6 +638,7 @@ pub(crate) fn pipes_bound(
 			early: None,
 			watched: None,
 			received: 0,
+			limits: Arc::default(),
 		},
 	)
 }

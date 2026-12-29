@@ -7,14 +7,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use iroh::EndpointId;
-use iroh::address_lookup::MemoryLookup;
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use netdev::ipnet::Ipv4Net;
 
 use super::{
-	ANNOUNCED, LOOK_AGAIN, SERVICE, Taken, check_announced, endpoint_of, home_networks, lock,
+	ANNOUNCED, LOOK_AGAIN, Notes, SERVICE, Taken, check_announced, endpoint_of, home_networks, lock,
 };
-use crate::{NetError, Seen, start_error};
+use crate::{NetError, start_error};
 
 /// What announces this endpoint, and finds the others: mdns-sd's daemon on the interfaces of
 /// the home networks of now, and a thread that takes in what it finds and follows the
@@ -97,18 +96,13 @@ impl Shared {
 	/// Ends the daemon, which says goodbye on the networks it is on, forgets what it found,
 	/// and starts one on the networks of now. One that fails to start is tried again at the
 	/// next look at the interfaces.
-	fn relaunch(
-		&mut self,
-		seen: &Seen,
-		known: &MemoryLookup,
-	) -> Option<mdns_sd::Receiver<ServiceEvent>> {
+	fn relaunch(&mut self, notes: &Notes) -> Option<mdns_sd::Receiver<ServiceEvent>> {
 		if let Some(daemon) = self.daemon.take() {
 			let _ = daemon.shutdown();
 		}
 		Taken {
 			found: &mut self.found,
-			seen,
-			known,
+			notes,
 		}
 		.forget_all();
 		self.launch().unwrap_or_else(|_| {
@@ -118,7 +112,7 @@ impl Shared {
 	}
 
 	/// Notes an endpoint that the network named, as [`Taken::take_in`] does.
-	fn take_in(&mut self, service: &ResolvedService, seen: &Seen, known: &MemoryLookup) {
+	fn take_in(&mut self, service: &ResolvedService, notes: &Notes) {
 		let Some(id) = endpoint_of(service.get_fullname()) else {
 			return;
 		};
@@ -129,8 +123,7 @@ impl Shared {
 			.collect();
 		Taken {
 			found: &mut self.found,
-			seen,
-			known,
+			notes,
 		}
 		.take_in(
 			(id, self.own),
@@ -140,11 +133,10 @@ impl Shared {
 		);
 	}
 
-	fn forget(&mut self, id: EndpointId, seen: &Seen, known: &MemoryLookup) {
+	fn forget(&mut self, id: EndpointId, notes: &Notes) {
 		Taken {
 			found: &mut self.found,
-			seen,
-			known,
+			notes,
 		}
 		.forget(id);
 	}
@@ -159,14 +151,8 @@ fn interfaces(networks: &[Ipv4Net]) -> Vec<IfKind> {
 }
 
 /// Announces the endpoint `own` at `port` on the home networks, and notes the endpoints it
-/// finds there in `seen`, with their addresses in `known`, so that connecting to them finds
-/// them. Without a home network, nothing is announced, until one appears.
-pub(crate) fn start(
-	own: EndpointId,
-	port: u16,
-	seen: Seen,
-	known: MemoryLookup,
-) -> Result<Discovery, NetError> {
+/// finds there in `notes`. Without a home network, nothing is announced, until one appears.
+pub(crate) fn start(own: EndpointId, port: u16, notes: Notes) -> Result<Discovery, NetError> {
 	let mut shared = Shared {
 		own,
 		port,
@@ -182,7 +168,7 @@ pub(crate) fn start(
 	let here = shared.clone();
 	let spawned = std::thread::Builder::new()
 		.name("nibkeep-discovery".to_owned())
-		.spawn(move || follow(&here, found, &stopped, &seen, &known));
+		.spawn(move || follow(&here, found, &stopped, &notes));
 	if let Err(error) = spawned {
 		if let Some(daemon) = lock(&shared).daemon.take() {
 			let _ = daemon.shutdown();
@@ -202,8 +188,7 @@ fn follow(
 	shared: &Mutex<Shared>,
 	mut found: Option<mdns_sd::Receiver<ServiceEvent>>,
 	stopped: &mpsc::Receiver<()>,
-	seen: &Seen,
-	known: &MemoryLookup,
+	notes: &Notes,
 ) {
 	let mut looked = Instant::now();
 	loop {
@@ -230,10 +215,10 @@ fn follow(
 			return;
 		}
 		match event {
-			Some(ServiceEvent::ServiceResolved(service)) => shared.take_in(&service, seen, known),
+			Some(ServiceEvent::ServiceResolved(service)) => shared.take_in(&service, notes),
 			Some(ServiceEvent::ServiceRemoved(_, fullname)) => {
 				if let Some(id) = endpoint_of(&fullname) {
-					shared.forget(id, seen, known);
+					shared.forget(id, notes);
 				}
 			}
 			Some(_) | None => {}
@@ -243,7 +228,7 @@ fn follow(
 			let now = home_networks();
 			if now != shared.networks {
 				shared.networks = now;
-				found = shared.relaunch(seen, known);
+				found = shared.relaunch(notes);
 			}
 		}
 	}

@@ -91,6 +91,26 @@ pub const MOST_WAITING_FROM_ONE: usize = 16;
 /// message beside those places; more of them wait as those of an endpoint not known do.
 const MOST_WAITING_OF_KNOWN: usize = 4;
 
+/// How many connections may be in their handshakes at once, before their endpoints are known;
+/// others that come meanwhile get no answer, so that they try again, as QUIC does. Each takes
+/// some memory, and a caller needs to send one packet for it.
+const MOST_HANDSHAKES: usize = 512;
+
+/// How many of those come from one address at most, or through relays from one endpoint.
+const MOST_HANDSHAKES_FROM_ONE: usize = 32;
+
+/// How many handshakes there may be before a caller must show first, by a round trip, that it
+/// is at the address that its packets name: so that one computer cannot take the places of
+/// many addresses.
+const HANDSHAKES_UNPROVED: usize = 64;
+
+/// How many of them come through relays at most, where a caller shows an ID that anyone can
+/// make rather than an address.
+const MOST_RELAYED_HANDSHAKES: usize = MOST_HANDSHAKES / 2;
+
+/// How long a handshake may take: as long as the side that connects waits for one at most.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// How many bytes the first messages of connections from endpoints that this one does not
 /// know take at most, all together, while they come and until they are taken: room for the
 /// longest, so that strangers cannot fill the memory with messages.
@@ -352,6 +372,8 @@ pub struct Network {
 	callers: Known,
 	/// Its home relay, as given and as iroh takes it, which it keeps a connection to.
 	home: Mutex<Option<(String, iroh::RelayUrl)>>,
+	/// The room for the messages of all its connections, [`MESSAGES_ROOM`].
+	messages: Arc<tokio::sync::Semaphore>,
 }
 
 /// The names of the protocols that a replica's endpoint takes connections by, the earlier
@@ -377,7 +399,8 @@ fn earlier_alpns(protocol: Protocol) -> Vec<Vec<u8>> {
 /// How many connections that others opened wait to be taken.
 const WAITING_CONNECTIONS: usize = 16;
 
-/// Whose connections share the places where they wait for their first message.
+/// Whose connections share the places where they are in their handshakes, or wait for their
+/// first message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Whose {
 	/// An endpoint that this one knows.
@@ -387,6 +410,8 @@ enum Whose {
 	Address(IpAddr),
 	/// A relay, whichever: the endpoint IDs that it tells are for anyone to make.
 	Relay,
+	/// An endpoint that calls through a relay, which proved its ID to the relay.
+	Relayed([u8; 32]),
 }
 
 impl Whose {
@@ -397,6 +422,74 @@ impl Whose {
 				ip @ IpAddr::V4(_) => ip,
 			}),
 			_ => Self::Relay,
+		}
+	}
+}
+
+/// The connections in their handshakes, by whose they are.
+#[derive(Debug, Default)]
+struct Handshakes(Mutex<BTreeMap<Whose, usize>>);
+
+/// A connection's place among those in their handshakes, which it holds until its handshake
+/// ends.
+#[derive(Debug)]
+struct Handshake {
+	among: Arc<Handshakes>,
+	of: Whose,
+}
+
+/// What becomes of a connection that asks for a place among those in their handshakes.
+#[derive(Debug)]
+enum Greeted {
+	/// It has one.
+	Place(Handshake),
+	/// It may ask again once it showed that it is at its address.
+	Prove,
+	/// There is none for it.
+	Full,
+}
+
+impl Handshakes {
+	/// A place for a connection of `of`, whose address is `proved` or not.
+	fn greet(self: &Arc<Self>, of: Whose, proved: bool) -> Greeted {
+		let mut under_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let all: usize = under_way.values().sum();
+		if all >= HANDSHAKES_UNPROVED && !proved {
+			return Greeted::Prove;
+		}
+		let is_relayed = |of: &Whose| matches!(of, Whose::Relayed(_));
+		let relayed = (under_way.iter())
+			.filter(|(of, _)| is_relayed(of))
+			.map(|(_, count)| count)
+			.sum::<usize>();
+		let count = under_way.get(&of).copied().unwrap_or_default();
+		if all >= MOST_HANDSHAKES
+			|| count >= MOST_HANDSHAKES_FROM_ONE
+			|| (is_relayed(&of) && relayed >= MOST_RELAYED_HANDSHAKES)
+		{
+			return Greeted::Full;
+		}
+		under_way.insert(of, count + 1);
+		Greeted::Place(Handshake {
+			among: self.clone(),
+			of,
+		})
+	}
+}
+
+impl Drop for Handshake {
+	fn drop(&mut self) {
+		leave(&self.among.0, &self.of);
+	}
+}
+
+/// Takes one of `of` off the connections counted in `counts`.
+fn leave(counts: &Mutex<BTreeMap<Whose, usize>>, of: &Whose) {
+	let mut counts = counts.lock().unwrap_or_else(PoisonError::into_inner);
+	if let Some(count) = counts.get_mut(of) {
+		*count -= 1;
+		if *count == 0 {
+			counts.remove(of);
 		}
 	}
 }
@@ -451,22 +544,13 @@ impl WaitingPlace {
 
 impl Drop for WaitingPlace {
 	fn drop(&mut self) {
-		let mut waiting = self
-			.waiting
-			.0
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
-		if let Some(count) = waiting.get_mut(&self.of) {
-			*count -= 1;
-			if *count == 0 {
-				waiting.remove(&self.of);
-			}
-		}
+		leave(&self.waiting.0, &self.of);
 	}
 }
 
-/// Takes in the connections that others open, doing each handshake on its own, until the
-/// endpoint closes; or refuses them all, without `queue`. A connection is taken once its
+/// Takes in the connections that others open, doing each handshake on its own, at most
+/// [`MOST_HANDSHAKES`] at once, until the endpoint closes; or refuses them all, without
+/// `queue`. A connection is taken once its
 /// first message came, within [`FIRST_MESSAGE_TIMEOUT`] and no longer than its protocol's may
 /// be; one from an endpoint not `known` waits only while fewer than [`MOST_WAITING`] such do,
 /// and fewer than [`MOST_WAITING_FROM_ONE`] from its address.
@@ -475,6 +559,7 @@ async fn take_in(
 	queue: Option<tokio::sync::mpsc::Sender<Incoming>>,
 	known: Known,
 ) {
+	let handshakes = Arc::new(Handshakes::default());
 	let waiting = Arc::new(Waiting::default());
 	let room = Arc::new(tokio::sync::Semaphore::new(FIRST_ROOM as usize));
 	while let Some(incoming) = endpoint.accept().await {
@@ -482,15 +567,34 @@ async fn take_in(
 			incoming.refuse();
 			continue;
 		};
+		let from = incoming.remote_addr();
+		let address = Whose::of(&from);
+		let (caller, proved) = match &from {
+			IncomingAddr::Relay { endpoint_id, .. } => {
+				(Whose::Relayed(*endpoint_id.as_bytes()), true)
+			}
+			_ => (address, incoming.remote_addr_validated()),
+		};
+		let handshake = match handshakes.greet(caller, proved) {
+			Greeted::Place(handshake) => handshake,
+			Greeted::Prove => {
+				let _ = incoming.retry();
+				continue;
+			}
+			Greeted::Full => {
+				incoming.ignore();
+				continue;
+			}
+		};
 		let (known, waiting, room) = (known.clone(), waiting.clone(), room.clone());
 		tokio::spawn(async move {
-			let address = Whose::of(&incoming.remote_addr());
 			let Ok(accepting) = incoming.accept() else {
 				return;
 			};
-			let Ok(quic) = accepting.await else {
+			let Ok(Ok(quic)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accepting).await else {
 				return;
 			};
+			drop(handshake);
 			let named = Protocol::ALL
 				.into_iter()
 				.find(|protocol| protocol.alpn() == quic.alpn());
@@ -514,13 +618,8 @@ async fn take_in(
 				if length as usize > protocol.longest_first() {
 					return None;
 				}
-				let (first, share) = if place.is_known() {
-					let mut first = vec![0; length as usize];
-					read_part(&mut receive, &mut first, false).await.ok()?;
-					(first, None)
-				} else {
-					read_first(&mut receive, length, &room).await?
-				};
+				let room = (!place.is_known()).then_some(&room);
+				let (first, share) = read_whole(&mut receive, length, room).await.ok()?;
 				Some((send, receive, first, share))
 			})
 			.await;
@@ -537,35 +636,70 @@ async fn take_in(
 	}
 }
 
-/// How many bytes of a first message from an endpoint not known come at a time, each part
-/// taking its share of the room only once the part before it came.
-const FIRST_PART: u32 = 64 * 1024;
+/// How many bytes of a message are read or written at a time.
+const PART: u32 = 64 * 1024;
 
-/// Reads the first message, `length` bytes long, of a connection from an endpoint not known
-/// off `stream`, taking its share of `room` part by part as the bytes come: so that only
-/// what was sent takes room, not what a length announces. `None` if it fails or the room
-/// is closed.
-async fn read_first(
+/// The room that a message takes among others, until it is dropped.
+type Share = tokio::sync::OwnedSemaphorePermit;
+
+/// Reads a message, `length` bytes long, off `stream` part by part, taking its share of `room`,
+/// if it shares any, as the bytes come: so that what was sent takes memory, not what a length
+/// announces. Fails where there is no room for the next part within [`STALL_TIMEOUT`], so that
+/// messages that wait for each other's room do not wait for good.
+async fn read_whole(
 	stream: &mut RecvStream,
 	length: u32,
-	room: &Arc<tokio::sync::Semaphore>,
-) -> Option<(Vec<u8>, Option<tokio::sync::OwnedSemaphorePermit>)> {
-	let mut first = Vec::new();
-	let mut share: Option<tokio::sync::OwnedSemaphorePermit> = None;
+	room: Option<&Arc<tokio::sync::Semaphore>>,
+) -> Result<(Vec<u8>, Option<Share>), String> {
+	let mut message = Vec::new();
+	let mut share: Option<Share> = None;
 	let mut left = length;
 	while left > 0 {
-		let part = left.min(FIRST_PART);
-		let taken = room.clone().acquire_many_owned(part).await.ok()?;
-		match &mut share {
-			Some(share) => share.merge(taken),
-			None => share = Some(taken),
+		let part = left.min(PART);
+		if let Some(room) = room {
+			let taking = room.clone().acquire_many_owned(part);
+			let taken = tokio::time::timeout(STALL_TIMEOUT, taking)
+				.await
+				.map_err(|_| "too many messages came at once")?
+				.map_err(|error| error.to_string())?;
+			match &mut share {
+				Some(share) => share.merge(taken),
+				None => share = Some(taken),
+			}
 		}
-		let start = first.len();
-		first.resize(start + part as usize, 0);
-		read_part(stream, &mut first[start..], false).await.ok()?;
+		let start = message.len();
+		message.resize(start + part as usize, 0);
+		read_part(stream, &mut message[start..], false).await?;
 		left -= part;
 	}
-	Some((first, share))
+	Ok((message, share))
+}
+
+/// Writes `bytes` to `stream`, a part at a time, waiting for the other side to read each as
+/// long as it may take between two messages, and no longer than `until`.
+async fn write_whole(
+	stream: &mut SendStream,
+	bytes: &[u8],
+	until: Option<Instant>,
+) -> Result<(), String> {
+	for part in bytes.chunks(PART as usize) {
+		tokio::time::timeout(within(RECEIVE_TIMEOUT, until)?, stream.write_all(part))
+			.await
+			.map_err(|_| "the other device stopped reading")?
+			.map_err(|error| error.to_string())?;
+	}
+	Ok(())
+}
+
+/// `wait`, or what is left of it before `until`, if there is any left.
+fn within(wait: Duration, until: Option<Instant>) -> Result<Duration, String> {
+	let Some(until) = until else {
+		return Ok(wait);
+	};
+	until
+		.checked_duration_since(Instant::now())
+		.map(|left| left.min(wait))
+		.ok_or_else(|| "the connection lasted as long as it may".to_owned())
 }
 
 /// Reads `buffer` whole off `stream`, waiting at most [`STALL_TIMEOUT`] for each part of it,
@@ -717,12 +851,12 @@ impl Network {
 			// The port it took, which is another than the one asked for if that was taken.
 			let port =
 				port.ok_or_else(|| NetError::Start("no IPv4 socket to announce".to_owned()))?;
-			Some(discovery::start(
-				endpoint.id(),
-				port,
-				seen.clone(),
-				known.clone(),
-			)?)
+			let notes = discovery::Notes {
+				seen: seen.clone(),
+				known: known.clone(),
+				callers: known_endpoints.clone(),
+			};
+			Some(discovery::start(endpoint.id(), port, notes)?)
 		} else {
 			None
 		};
@@ -737,6 +871,7 @@ impl Network {
 			port_refused,
 			callers: known_endpoints,
 			home: Mutex::new(None),
+			messages: Arc::new(tokio::sync::Semaphore::new(MESSAGES_ROOM as usize)),
 		})
 	}
 
@@ -869,7 +1004,8 @@ impl Network {
 	/// library syncs with: a few connections from each of them wait for their first message
 	/// however many others do, while one from an endpoint not among them waits only while
 	/// fewer than [`MOST_WAITING`] such do, and fewer than [`MOST_WAITING_FROM_ONE`] from its
-	/// address, and is closed at once otherwise.
+	/// address, and is closed at once otherwise. And each is noted once it announces itself on
+	/// the home network, however many others do.
 	pub fn know(&self, endpoints: BTreeSet<[u8; 32]>) {
 		*self.callers.write().unwrap_or_else(PoisonError::into_inner) = endpoints;
 	}
@@ -1108,12 +1244,7 @@ impl Network {
 			.await
 			.map_err(|_| NetError::Timeout)?
 		})?;
-		Connection::new(
-			self.runtime.clone(),
-			self.endpoint(),
-			(quic, send, receive),
-			protocol,
-		)
+		Connection::new(self, (quic, send, receive), protocol)
 	}
 
 	/// Connects to a relay's mailbox endpoint, `relay`, at these addresses, through no relay,
@@ -1175,12 +1306,7 @@ impl Network {
 		})?;
 		accepted
 			.map(|(quic, send, receive, protocol, first)| {
-				let mut connection = Connection::new(
-					self.runtime.clone(),
-					self.endpoint(),
-					(quic, send, receive),
-					protocol,
-				)?;
+				let mut connection = Connection::new(self, (quic, send, receive), protocol)?;
 				connection.pending = Some(first);
 				Ok(connection)
 			})
@@ -1245,6 +1371,11 @@ pub struct Connection {
 	failure: Option<String>,
 	/// How long the next message may take, if less than any ([`Connection::answer_within`]).
 	answer_within: Option<Duration>,
+	/// When the connection ends at the latest, if ever ([`Connection::end_by`]).
+	until: Option<Instant>,
+	/// The room of the message that was taken last, which this side works on until it asks for
+	/// the next.
+	taken: Option<Shares>,
 }
 
 /// What reads a connection's messages off its stream, which stops once this goes, so that
@@ -1257,20 +1388,31 @@ impl Drop for Reader {
 	}
 }
 
-/// How many bytes of messages that came wait to be taken, at most: room for the longest.
+/// How many bytes of messages one connection holds, at most, from their first byte until this
+/// side asks for the message after them: room for the longest.
 const RECEIVED_ROOM: u32 = 32 * 1024 * 1024;
 
 const _: () = assert!(MAX_MESSAGE_LEN <= RECEIVED_ROOM as usize);
 
-/// A message that came, and the room it takes until it is taken.
-type Received = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
+/// How many bytes of messages all the connections of an endpoint hold so at most: room for
+/// a few that send as fast as they can, or for many that send short messages, on a small
+/// server too.
+const MESSAGES_ROOM: u32 = 4 * RECEIVED_ROOM;
+
+/// The room that a message takes in its connection, and among those of all the endpoint's.
+type Shares = (Share, Option<Share>);
+
+/// A message that came, and the room it takes.
+type Received = (Vec<u8>, Shares);
 
 /// Reads messages off `stream` as they come, into `received`, while they take no more than
 /// `room`, until the stream ends or fails. A message's first byte may take as long as the
-/// other side takes to begin it; the rest of it comes without a pause of [`STALL_TIMEOUT`].
+/// other side takes to begin it; the rest of it comes without a pause of [`STALL_TIMEOUT`],
+/// and takes its share of `all`, the room of all the endpoint's connections, as it comes.
 async fn read_messages(
 	mut stream: RecvStream,
 	room: Arc<tokio::sync::Semaphore>,
+	all: Arc<tokio::sync::Semaphore>,
 	received: tokio::sync::mpsc::UnboundedSender<Result<Received, String>>,
 ) {
 	loop {
@@ -1292,12 +1434,14 @@ async fn read_messages(
 		else {
 			return;
 		};
-		let mut message = vec![0; length as usize];
-		if let Err(error) = read_part(&mut stream, &mut message, false).await {
-			let _ = received.send(Err(error));
-			return;
-		}
-		if received.send(Ok((message, share))).is_err() {
+		let (message, of_all) = match read_whole(&mut stream, length, Some(&all)).await {
+			Ok(whole) => whole,
+			Err(error) => {
+				let _ = received.send(Err(error));
+				return;
+			}
+		};
+		if received.send(Ok((message, (share, of_all)))).is_err() {
 			return;
 		}
 	}
@@ -1305,18 +1449,19 @@ async fn read_messages(
 
 impl Connection {
 	fn new(
-		runtime: Arc<Runtime>,
-		own: [u8; 32],
+		network: &Network,
 		(quic, send, receive): (Quic, SendStream, RecvStream),
 		protocol: Protocol,
 	) -> Result<Self, NetError> {
+		let (runtime, own) = (network.runtime.clone(), network.endpoint());
 		let mut binding = [0; 32];
 		quic.export_keying_material(&mut binding, BINDING, b"")
 			.map_err(|_| NetError::Connect("cannot bind to the connection".to_owned()))?;
 		let peer = *quic.remote_id().as_bytes();
 		let (sender, received) = tokio::sync::mpsc::unbounded_channel();
 		let room = Arc::new(tokio::sync::Semaphore::new(RECEIVED_ROOM as usize));
-		let reader = Reader(runtime.spawn(read_messages(receive, room, sender)));
+		let all = network.messages.clone();
+		let reader = Reader(runtime.spawn(read_messages(receive, room, all, sender)));
 		let mut connection = Self {
 			runtime,
 			quic,
@@ -1331,6 +1476,8 @@ impl Connection {
 			paths: BTreeSet::new(),
 			failure: None,
 			answer_within: None,
+			until: None,
+			taken: None,
 		};
 		connection.note_paths();
 		Ok(connection)
@@ -1371,6 +1518,12 @@ impl Connection {
 	/// as long as any. A first message that came with the connection is not the next.
 	pub const fn answer_within(&mut self, wait: Duration) {
 		self.answer_within = Some(wait);
+	}
+
+	/// Has the connection last until `until` at most: a message that is received or sent then,
+	/// or later, fails.
+	pub const fn end_by(&mut self, until: Instant) {
+		self.until = Some(until);
 	}
 
 	/// The other side's endpoint ID.
@@ -1440,8 +1593,8 @@ impl Transport for Connection {
 			.ok_or_else(|| TransportError("a message too long to send".to_owned()))?;
 		let runtime = self.runtime.clone();
 		let sent = runtime.block_on(async {
-			self.send.write_all(&length.to_be_bytes()).await?;
-			self.send.write_all(message).await
+			write_whole(&mut self.send, &length.to_be_bytes(), self.until).await?;
+			write_whole(&mut self.send, message, self.until).await
 		});
 		match sent {
 			Ok(()) => Ok(()),
@@ -1456,14 +1609,21 @@ impl Transport for Connection {
 		if let Some(failure) = &self.failure {
 			return Err(self.failed(failure));
 		}
+		self.taken = None;
 		let runtime = self.runtime.clone();
 		let wait = self.answer_within.take().unwrap_or(RECEIVE_TIMEOUT);
 		let received = runtime.block_on(async {
+			let wait = within(wait, self.until)?;
 			match tokio::time::timeout(wait, self.received.recv()).await {
-				Ok(Some(Ok((message, _share)))) => Ok(message),
+				Ok(Some(Ok((message, shares)))) => {
+					self.taken = Some(shares);
+					Ok(message)
+				}
 				Ok(Some(Err(error))) => Err(error),
 				Ok(None) => Err("the other device closed the connection".to_owned()),
-				Err(_) => Err("the other device stopped answering".to_owned()),
+				Err(_) => Err(within(wait, self.until)
+					.err()
+					.unwrap_or_else(|| "the other device stopped answering".to_owned())),
 			}
 		});
 		self.note_paths();
@@ -1472,6 +1632,10 @@ impl Transport for Connection {
 			self.failure = Some(error);
 			failed
 		})
+	}
+
+	fn next_within(&mut self, wait: Duration) {
+		self.answer_within(wait);
 	}
 
 	fn has_message(&mut self) -> bool {
@@ -1534,8 +1698,10 @@ mod tests {
 	use nibkeep_sync::Transport as _;
 
 	use super::{
-		IncomingAddr, MOST_WAITING, MOST_WAITING_FROM_ONE, MOST_WAITING_OF_KNOWN, NEWER, NetError,
-		Network, Options, Protocol, Waiting, Whose, alpns, newer, presets,
+		Connection, Greeted, HANDSHAKES_UNPROVED, Handshakes, IncomingAddr, Instant, MESSAGES_ROOM,
+		MOST_HANDSHAKES, MOST_HANDSHAKES_FROM_ONE, MOST_RELAYED_HANDSHAKES, MOST_WAITING,
+		MOST_WAITING_FROM_ONE, MOST_WAITING_OF_KNOWN, NEWER, NetError, Network, Options, PART,
+		Protocol, Waiting, Whose, alpns, newer, presets,
 	};
 
 	const TIMEOUT: Duration = Duration::from_secs(20);
@@ -1554,6 +1720,124 @@ mod tests {
 	/// Where a connection from `address` comes from.
 	fn from(address: &str) -> Whose {
 		Whose::of(&IncomingAddr::Ip(address.parse().expect("an address")))
+	}
+
+	/// A connection from one endpoint to another, both on this computer: the side that
+	/// connected, and the other, which took its first message.
+	fn connected(client: &Network, server: &Network) -> (Connection, Connection) {
+		let mut ours = client
+			.connect_at(
+				server.endpoint(),
+				&server.local_addresses(),
+				Protocol::Sync,
+				TIMEOUT,
+			)
+			.expect("connects");
+		ours.send(b"first").expect("sends");
+		let mut theirs =
+			(server.accept(Some(TIMEOUT)).expect("takes connections")).expect("one came");
+		assert_eq!(theirs.receive().expect("the first message"), b"first");
+		(ours, theirs)
+	}
+
+	/// Waits until `is_so`, for up to [`TIMEOUT`].
+	fn wait_until(is_so: impl Fn() -> bool) {
+		let started = Instant::now();
+		while !is_so() {
+			assert!(started.elapsed() < TIMEOUT, "not in time");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	#[test]
+	fn a_message_takes_room_among_all_as_its_bytes_come() {
+		let (client, server) = (network(50), network(51));
+		let (mut ours, mut theirs) = connected(&client, &server);
+		let taken = || MESSAGES_ROOM as usize - server.messages.available_permits();
+		let write = |ours: &mut Connection, bytes: &[u8]| {
+			let runtime = ours.runtime.clone();
+			(runtime.block_on(ours.send.write_all(bytes))).expect("sends");
+		};
+		// The longest message announced takes the room of the part that is awaited.
+		let part = PART as usize;
+		let length = 4 * part + 1;
+		write(
+			&mut ours,
+			&u32::try_from(length).expect("short").to_be_bytes(),
+		);
+		wait_until(|| taken() == part);
+		write(&mut ours, &vec![7; 2 * part]);
+		wait_until(|| taken() == 3 * part);
+		write(&mut ours, &vec![7; 2 * part + 1]);
+		wait_until(|| taken() == length);
+		// It keeps its room while this side works on it, until it asks for the next.
+		assert_eq!(theirs.receive().expect("a message"), vec![7; length]);
+		assert_eq!(taken(), length);
+		ours.send(b"next").expect("sends");
+		assert_eq!(theirs.receive().expect("a message"), b"next");
+		assert_eq!(taken(), 4);
+		drop(theirs);
+		wait_until(|| taken() == 0);
+	}
+
+	#[test]
+	fn a_connection_lasts_no_longer_than_it_may() {
+		let (client, server) = (network(52), network(53));
+		let ended = "the connection lasted as long as it may";
+		// While it waits for a message.
+		let (_ours, mut theirs) = connected(&client, &server);
+		theirs.end_by(Instant::now() + Duration::from_millis(200));
+		let error = theirs.receive().expect_err("no message").to_string();
+		assert!(error.contains(ended), "{error}");
+		// While it sends to a side that takes no more, as that one works on what came.
+		let (_ours, mut theirs) = connected(&client, &server);
+		theirs.end_by(Instant::now() + Duration::from_secs(1));
+		let started = Instant::now();
+		let message = vec![0; 1024 * 1024];
+		let error = loop {
+			if let Err(error) = theirs.send(&message) {
+				break error;
+			}
+			assert!(started.elapsed() < TIMEOUT, "it still sends");
+		};
+		assert!(started.elapsed() < TIMEOUT, "{error}");
+	}
+
+	#[test]
+	fn handshakes_have_so_many_places_and_one_address_a_share_of_them() {
+		let handshakes = std::sync::Arc::new(Handshakes::default());
+		let address = |n: usize| from(&format!("192.0.2.{n}:1000"));
+		let place = |of: Whose, proved: bool| match handshakes.greet(of, proved) {
+			Greeted::Place(place) => Ok(place),
+			greeted => Err(greeted),
+		};
+		let mut held = Vec::new();
+		for n in 0..HANDSHAKES_UNPROVED {
+			held.push(place(address(n / MOST_HANDSHAKES_FROM_ONE), false).expect("a place"));
+		}
+		// With many under way, a caller shows first that it is at its address.
+		assert!(matches!(place(address(9), false), Err(Greeted::Prove)));
+		held.push(place(address(9), true).expect("a place"));
+		// One address has its share alone.
+		assert!(matches!(place(address(0), true), Err(Greeted::Full)));
+		// Those through relays leave room for the others.
+		let relayed = |n: usize| {
+			let mut endpoint = [0; 32];
+			endpoint[..8].copy_from_slice(&n.to_be_bytes());
+			Whose::Relayed(endpoint)
+		};
+		for n in 0..MOST_RELAYED_HANDSHAKES {
+			held.push(place(relayed(n), true).expect("a place"));
+		}
+		assert!(matches!(place(relayed(1000), true), Err(Greeted::Full)));
+		for n in 0..MOST_HANDSHAKES - held.len() {
+			held.push(place(address(10 + n / MOST_HANDSHAKES_FROM_ONE), true).expect("a place"));
+		}
+		assert!(matches!(place(address(200), true), Err(Greeted::Full)));
+		held.pop();
+		held.push(place(address(200), true).expect("a place"));
+		drop(held);
+		assert!(handshakes.0.lock().expect("no panic").is_empty());
 	}
 
 	#[test]
