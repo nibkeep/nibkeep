@@ -35,9 +35,10 @@ pub(crate) struct Found {
 	pub(crate) modified: Option<i64>,
 	/// Whether it is executable, where the system says.
 	pub(crate) executable: Option<bool>,
-	/// Which file it is, where the system says: its device and inode on Unix, by which what
-	/// is opened later is checked to be it, and not what a link put in its place.
-	pub(crate) identity: Option<(u64, u64)>,
+	/// Which file it is, where the system says, by which what is at its path later is checked
+	/// to be it, and not what a link put in its place. On Windows, the lists of a folder do not
+	/// say it ([`glance`]).
+	pub(crate) identity: Option<Identity>,
 	/// Whether its content is not all on the disk, as of a file on demand
 	/// ([`on_demand`](super::on_demand)).
 	pub(crate) away: bool,
@@ -58,6 +59,10 @@ impl Found {
 		}
 	}
 }
+
+/// Which file a file is: its device and its inode on Unix, and on Windows the serial number of
+/// its volume and the file's number there.
+pub(crate) type Identity = (u64, u128);
 
 /// A file or a link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,7 +365,7 @@ pub(super) fn is_passing(name: &str) -> bool {
 /// What is at `on_disk`, without following a link: a file or a link, with its size, time
 /// and executable bit, or why it is neither.
 pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
-	let metadata = fs::symlink_metadata(on_disk).map_err(|error| error.to_string())?;
+	let (metadata, identity) = told_of(on_disk).map_err(|error| error.to_string())?;
 	let kind = if metadata.file_type().is_symlink() {
 		let target = fs::read_link(on_disk).map_err(|error| error.to_string())?;
 		let target = target
@@ -388,9 +393,34 @@ pub(crate) fn look(on_disk: &Path) -> Result<Found, String> {
 		kind,
 		modified: metadata.modified().ok().and_then(nanos),
 		executable: executable(&metadata),
-		identity: identity(&metadata),
+		identity,
 		away: is_away(&metadata),
 	})
+}
+
+/// What the file system tells of what is at `on_disk`, without following a link, and which file
+/// it is, where the system says, both of one file.
+fn told_of(on_disk: &Path) -> io::Result<(fs::Metadata, Option<Identity>)> {
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::OpenOptionsExt;
+		// As `fs::symlink_metadata` opens it: with no right to its content, and with
+		// FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT, for a folder, and for a
+		// link itself.
+		let opened = File::options()
+			.access_mode(0)
+			.custom_flags(0x0200_0000 | 0x0020_0000)
+			.open(on_disk);
+		if let Ok(file) = opened {
+			let metadata = file.metadata()?;
+			let identity = identity_of(&file, &metadata);
+			return Ok((metadata, identity));
+		}
+		// One that a program lets no other open is told of by its folder's list.
+	}
+	let metadata = fs::symlink_metadata(on_disk)?;
+	let identity = identity(&metadata);
+	Ok((metadata, identity))
 }
 
 /// The file at `on_disk`, as `metadata` tells of it.
@@ -431,7 +461,7 @@ pub(crate) fn open_found(found: &Found) -> io::Result<File> {
 		return Err(io::Error::other("it is no longer a file"));
 	}
 	if let Some(was) = found.identity
-		&& identity(&metadata) != Some(was)
+		&& identity_of(&file, &metadata) != Some(was)
 	{
 		return Err(io::Error::other("another file took its place"));
 	}
@@ -550,16 +580,30 @@ fn size_and_time(file: &File) -> io::Result<(u64, Option<SystemTime>)> {
 	Ok((metadata.len(), metadata.modified().ok()))
 }
 
-/// Which file a file is, where the system says.
+/// Which file the open `file` is, of which `metadata` tells, where the system says.
+fn identity_of(file: &File, metadata: &fs::Metadata) -> Option<Identity> {
+	#[cfg(windows)]
+	{
+		let _ = metadata;
+		nibkeep_drives::file_identity(file).ok()
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = file;
+		identity(metadata)
+	}
+}
+
+/// Which file a file is, where what `metadata` tells of it says so.
 #[cfg_attr(
 	unix,
 	expect(clippy::unnecessary_wraps, reason = "Windows says nothing")
 )]
-fn identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+fn identity(metadata: &fs::Metadata) -> Option<Identity> {
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::MetadataExt;
-		Some((metadata.dev(), metadata.ino()))
+		Some((metadata.dev(), u128::from(metadata.ino())))
 	}
 	#[cfg(not(unix))]
 	{
@@ -749,6 +793,55 @@ mod number_tests {
 		assert_eq!(Number::of(&to), Some(number));
 		fs::write(&from, "another").expect("writes");
 		assert_ne!(Number::of(&from), Some(number));
+	}
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod swapped {
+	use super::super::write::still_the_copy;
+	use super::*;
+
+	/// A folder with `in/notes.txt` and `other/notes.txt`, which only their content and their
+	/// numbers tell apart: of one size, and changed at one moment.
+	fn two_alike(name: &str) -> PathBuf {
+		let name = format!("nibkeep-node-walk-{name}-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let at = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+		for (within, content) in [("in", "mine"), ("other", "them")] {
+			fs::create_dir(folder.join(within)).expect("makes a folder");
+			let file = folder.join(within).join("notes.txt");
+			fs::write(&file, content).expect("writes");
+			let file = File::options().write(true).open(file).expect("opens");
+			file.set_modified(at).expect("sets the time");
+		}
+		folder
+	}
+
+	#[test]
+	fn a_file_put_in_another_s_place_is_neither_read_nor_taken_for_it() {
+		let folder = two_alike("another file");
+		let file = folder.join("in").join("notes.txt");
+		let found = look(&file).expect("a file");
+		assert!(still_the_copy(&found));
+		assert!(hash_found(&found).is_ok());
+		fs::rename(folder.join("other").join("notes.txt"), &file).expect("replaces it");
+		assert!(!still_the_copy(&found));
+		assert!(open_found(&found).is_err());
+	}
+
+	#[test]
+	fn a_link_put_in_the_place_of_a_folder_on_the_way_leads_to_no_file_found() {
+		let folder = two_alike("linked folder");
+		let found = look(&folder.join("in").join("notes.txt")).expect("a file");
+		fs::rename(folder.join("in"), folder.join("was in")).expect("moves the folder");
+		let (at, to) = (folder.join("in"), folder.join("other"));
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(to, at).expect("links");
+		#[cfg(windows)]
+		nibkeep_drives::link_to_folder(&at, &to).expect("links");
+		assert!(!still_the_copy(&found));
+		assert!(open_found(&found).is_err());
+		assert!(hash_found(&found).is_err());
 	}
 }
 

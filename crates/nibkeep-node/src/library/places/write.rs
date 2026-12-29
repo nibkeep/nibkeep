@@ -1559,8 +1559,9 @@ fn delete_copies(
 	removed: &mut CopiesRemoved,
 ) {
 	for (path, found, _) in plan {
-		// Deleted only if it is still the copy read, as a save made meanwhile replaces it.
-		if !still_the_copy(&found) {
+		// Deleted only if it is still the copy read, as a save made meanwhile replaces it, and
+		// in the place, as a link may have come in place of a folder on its way.
+		if !still_the_copy(&found) || !goes_through_folders(root, &found.on_disk) {
 			(removed.skipped).push((path, "it changed meanwhile".to_owned()));
 			continue;
 		}
@@ -1576,11 +1577,13 @@ fn delete_copies(
 	}
 }
 
-/// Whether the copy that `found` is is still as it was read: the same file, of the same size
-/// and time, as a save made meanwhile replaces it.
+/// Whether the copy that `found` is is still as it was read: the same file, where the system
+/// said which it was, of the same size and time, as a save made meanwhile replaces it.
 pub(super) fn still_the_copy(found: &Found) -> bool {
 	look(&found.on_disk).is_ok_and(|now| {
-		now.identity == found.identity && now.size == found.size && now.modified == found.modified
+		(found.identity.is_none() || now.identity == found.identity)
+			&& now.size == found.size
+			&& now.modified == found.modified
 	})
 }
 
