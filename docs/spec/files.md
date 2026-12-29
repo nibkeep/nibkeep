@@ -329,6 +329,7 @@ A place on demand is a live place whose files take no space on the disk until a 
   - a secret file;
   - a text that it merged from branches, as no version holds that;
   - a `.nibignore` or `.nibsecret` file, as programs read these unasked;
+  - an empty file, as it has no content to ask for; one whose hash is not that of nothing is not empty, whatever length its version states;
   - a file that the person keeps on the device, if the replica holds its content.
 - **The name of a placeholder** says what it stands for, so that no program reads one to find out. It is text in three lines, with a line feed between them: `nibkeep-files/1`, the entity's ID, and the content hash of the version. The last line is empty for a folder, and for a file whose content only the disk or the space's secrets have.
 - **A file that was saved there** is a file as any, until its version is recorded. Then it gets its name, and may give its space back.

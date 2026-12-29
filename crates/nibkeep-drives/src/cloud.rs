@@ -395,7 +395,8 @@ impl Answer {
 	}
 }
 
-/// Makes a placeholder at `at`, where nothing is: at once, or not at all.
+/// Makes a placeholder at `at`, where nothing is: at once, or not at all. An empty one is on the
+/// disk, as there is nothing to bring.
 ///
 /// # Errors
 ///
@@ -418,6 +419,48 @@ pub fn make_placeholders(
 	folder: &Path,
 	placeholders: &[(&OsStr, &Placeholder<'_>)],
 ) -> io::Result<Vec<io::Result<()>>> {
+	let away: Vec<&(&OsStr, &Placeholder<'_>)> = (placeholders.iter())
+		.filter(|(_, placeholder)| placeholder.size > 0)
+		.collect();
+	// First, as where Windows refuses them all, none is made, no empty one either.
+	let mut answers = make_away(folder, &away)?.into_iter();
+	Ok((placeholders.iter())
+		.map(|(file, placeholder)| {
+			if placeholder.size == 0 {
+				make_empty(&folder.join(file), placeholder)
+			} else {
+				(answers.next()).unwrap_or_else(|| Err(io::Error::other("Windows gave no answer")))
+			}
+		})
+		.collect())
+}
+
+/// Makes an empty file at `at`, where nothing is, with its name and time as its content's: a
+/// placeholder whose content is on the disk, as Windows has one that it makes itself wait for
+/// the app that provides its content, though there is none.
+fn make_empty(at: &Path, placeholder: &Placeholder<'_>) -> io::Result<()> {
+	let file = OpenOptions::new()
+		.access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE)
+		.write(true)
+		.create_new(true)
+		.open(at)?;
+	let made = (file.set_modified(placeholder.modified))
+		.and_then(|()| convert(&file, placeholder.name, CF_CONVERT_FLAG_MARK_IN_SYNC));
+	drop(file);
+	if made.is_err() {
+		let _ = std::fs::remove_file(at);
+	}
+	made
+}
+
+/// Makes placeholders of content that is away, as [`make_placeholders`] does.
+fn make_away(
+	folder: &Path,
+	placeholders: &[&(&OsStr, &Placeholder<'_>)],
+) -> io::Result<Vec<io::Result<()>>> {
+	if placeholders.is_empty() {
+		return Ok(Vec::new());
+	}
 	let files: Vec<Vec<u16>> = (placeholders.iter())
 		.map(|(file, _)| file.encode_wide().chain([0]).collect())
 		.collect();
@@ -458,17 +501,24 @@ pub fn make_placeholders(
 
 /// Makes the file at `at` a placeholder for other content, which takes no space from then on:
 /// only if it is of the size and time that it was `seen` with, and no program has it open for
-/// writing. It stays the same file, kept on the device or not as the person asked.
+/// writing. It stays the same file, kept on the device or not as the person asked. The content is
+/// not empty, as Windows takes a size of 0 as one to leave as it is: an empty file is written.
 ///
 /// # Errors
 ///
-/// `ResourceBusy` if the file changed since, and what Windows says if a program has it open for
-/// writing, or its folder takes no placeholders.
+/// `InvalidInput` if the content is empty, `ResourceBusy` if the file changed since, and what
+/// Windows says if a program has it open for writing, or its folder takes no placeholders.
 pub fn replace_with_placeholder(
 	at: &Path,
 	seen: (u64, Option<SystemTime>),
 	placeholder: &Placeholder<'_>,
 ) -> io::Result<()> {
+	if placeholder.size == 0 {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"an empty file is written, not shown",
+		));
+	}
 	let file = OpenOptions::new()
 		.access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE)
 		.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
@@ -821,6 +871,54 @@ mod tests {
 		replace_with_placeholder(&at, stamp(&at), &shown).expect("replaces it");
 		assert_eq!(placeholder_at(&at).expect("looks"), Some(named(b"three")));
 		assert_eq!(stamp(&at), (70, Some(moment())));
+		assert!(is_away(&fs::symlink_metadata(&at).expect("a file")));
+	}
+
+	#[test]
+	fn an_empty_file_is_never_away() {
+		let root = Root::new("empty");
+		let shown = |name, size| Placeholder {
+			name,
+			size,
+			modified: moment(),
+		};
+		let (one, empty, two) = (shown(b"one", 7), shown(b"empty", 0), shown(b"two", 8));
+		fs::write(root.at("taken.txt"), "notes").expect("writes");
+		let made = make_placeholders(
+			&root.0,
+			&[
+				("one.txt".as_ref(), &one),
+				("empty.txt".as_ref(), &empty),
+				("taken.txt".as_ref(), &empty),
+				("two.txt".as_ref(), &two),
+			],
+		)
+		.expect("makes them");
+		let made: Vec<Result<(), io::ErrorKind>> = (made.into_iter())
+			.map(|made| made.map_err(|error| error.kind()))
+			.collect();
+		let taken = Err(io::ErrorKind::AlreadyExists);
+		assert_eq!(made, [Ok(()), Ok(()), taken, Ok(())]);
+		for (name, size) in [("one", 7), ("empty", 0), ("two", 8)] {
+			let at = root.at(&format!("{name}.txt"));
+			assert_eq!(stamp(&at), (size, Some(moment())), "{name}");
+			let found = placeholder_at(&at).expect("looks");
+			assert_eq!(found, Some(named(name.as_bytes())), "{name}");
+			let metadata = fs::symlink_metadata(&at).expect("a file");
+			assert_eq!(is_away(&metadata), size > 0, "{name}");
+		}
+		// Nobody provides any content here.
+		assert_eq!(fs::read(root.at("empty.txt")).expect("reads"), b"");
+		assert_eq!(fs::read(root.at("taken.txt")).expect("reads"), b"notes");
+		// Windows would leave the size as it is.
+		let at = root.at("one.txt");
+		let refused = replace_with_placeholder(&at, stamp(&at), &empty).expect_err("refused");
+		assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+		assert_eq!(placeholder_at(&at).expect("looks"), Some(named(b"one")));
+		// An empty one becomes one with content again.
+		let at = root.at("empty.txt");
+		replace_with_placeholder(&at, stamp(&at), &two).expect("replaces it");
+		assert_eq!(stamp(&at), (8, Some(moment())));
 		assert!(is_away(&fs::symlink_metadata(&at).expect("a file")));
 	}
 

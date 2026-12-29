@@ -290,7 +290,7 @@ impl Library {
 	/// What a placeholder at `path` of a place on demand is to show of a version of `entity`;
 	/// `None` if the file is written whole: a link, a secret file, a text merged here that no
 	/// blob holds, a file that programs read unasked, and one of whose version the space does
-	/// not say the size.
+	/// not say the size, or says that it is empty though its hash is not that of nothing.
 	pub(super) fn shown_of(
 		&self,
 		space: SpaceId,
@@ -322,6 +322,11 @@ impl Library {
 			if hash != *content {
 				continue;
 			}
+			let size = match (size, *content == Hash::of(&[])) {
+				(_, true) => 0,
+				(0, false) => continue,
+				(size, false) => size,
+			};
 			let said = match statement.qualifiers.get(&fields::MODIFIED) {
 				Some(Value::Date(said)) => said.local_seconds(),
 				_ => None,
@@ -396,7 +401,12 @@ impl Library {
 					return Err(not_placed(&error));
 				}
 				let found = look(&target)?;
-				if is_kept_here(&target) && self.show_whole(space, &found, content, shown).is_ok() {
+				if shown.size > 0
+					&& is_kept_here(&target)
+					&& self
+						.show_whole(space, &found, content, (shown, true))
+						.is_ok()
+				{
 					return look(&target);
 				}
 				Ok(found)
@@ -457,7 +467,8 @@ impl Library {
 	}
 
 	/// Has the file that `found` is stand for another version, if it is still as it was found:
-	/// with its content if the person keeps it on this device, and this device holds it.
+	/// with its content if the person keeps it on this device, and this device holds it, or if
+	/// it is empty: Windows takes a size of 0 as one to leave as it is, and nothing is to come.
 	/// Returns whether it is a placeholder of that version now, which so carries its name.
 	pub(super) fn show_over(
 		&self,
@@ -468,7 +479,16 @@ impl Library {
 		if found.kind != FoundKind::File {
 			return Err("a link is in its place".to_owned());
 		}
-		if is_kept_here(&found.on_disk) && self.show_whole(space, found, content, shown).is_ok() {
+		let is_kept = is_kept_here(&found.on_disk);
+		if shown.size == 0 {
+			let nothing = Content::bytes(&[], false, false);
+			return (self.show_whole(space, found, &nothing, (shown, is_kept))).map(|()| false);
+		}
+		if is_kept
+			&& self
+				.show_whole(space, found, content, (shown, true))
+				.is_ok()
+		{
 			return Ok(false);
 		}
 		replace(found, shown)
@@ -477,18 +497,19 @@ impl Library {
 	}
 
 	/// Writes the version whole over the file that `found` is, and marks it as the person had
-	/// it: always kept on this device.
+	/// it, if `is_kept`: always kept on this device.
 	fn show_whole(
 		&self,
 		space: SpaceId,
 		found: &Found,
 		content: &Content<'_>,
-		shown: &Shown,
+		(shown, is_kept): (&Shown, bool),
 	) -> Result<(), String> {
 		self.write_over(space, found, content)?;
 		// Without its name and its mark it is a file as any, which the next pass names.
 		if let Ok(now) = look(&found.on_disk)
 			&& name_file(&now, &shown.name, false).is_ok()
+			&& is_kept
 		{
 			keep_here(&found.on_disk);
 		}
