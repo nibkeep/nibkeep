@@ -715,6 +715,43 @@ fn an_autostart_entry_through_a_link_or_with_an_exec_that_does_not_read() {
 	);
 }
 
+#[test]
+fn an_autostart_entry_names_no_program_whose_path_holds_a_control_character() {
+	let folder = directory("the autostart entry's lines");
+	let file = folder.join("nibsync.desktop");
+	let entry = LoginEntry::autostart(file.clone());
+	let named = PathBuf::from("/opt/nibkeep/nibsync");
+	// Nor one that is not Unicode, which the entry could name only as another.
+	#[cfg(unix)]
+	let not_unicode = {
+		use std::os::unix::ffi::OsStrExt;
+		Some(std::ffi::OsStr::from_bytes(b"/opt/\xff/nibsync").into())
+	};
+	#[cfg(not(unix))]
+	let not_unicode = None;
+	let refused: Vec<PathBuf> = [
+		"/opt/a\nHidden=true\nExec=other/nibsync",
+		"/opt/a\rb/nibsync",
+		"/opt/a\u{1b}b/nibsync",
+	]
+	.into_iter()
+	.map(PathBuf::from)
+	.chain(not_unicode)
+	.collect();
+	for program in &refused {
+		entry.make(program).expect_err("no new entry");
+		assert!(!file.exists(), "{program:?}");
+	}
+	// One that is there stays as it is.
+	entry.make(&named).expect("makes");
+	let text = std::fs::read_to_string(&file).expect("reads");
+	for program in &refused {
+		entry.make(program).expect_err("not made to start it");
+		entry.point(program).expect_err("nor pointed at it");
+		assert_eq!(std::fs::read_to_string(&file).expect("reads"), text);
+	}
+}
+
 /// Removes the tests' keys from the registry as it goes, even when a test fails.
 #[cfg(windows)]
 struct TestKeys;

@@ -1340,8 +1340,8 @@ impl LoginEntry {
 						return Ok(autostart::state(text.as_deref()));
 					}
 					(EntryState::Missing, _) if !new => return Ok(EntryState::Missing),
-					(EntryState::Missing, _) | (_, None) => autostart::new(program),
-					(_, Some(text)) => autostart::pointed(text, program),
+					(EntryState::Missing, _) | (_, None) => autostart::new(program)?,
+					(_, Some(text)) => autostart::pointed(text, program)?,
 				};
 				// Through a link, as a program that manages dotfiles makes, to its file.
 				let target = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
@@ -1408,12 +1408,12 @@ mod autostart {
 		}
 	}
 
-	/// A new entry that starts `program`, on.
-	pub(super) fn new(program: &Path) -> String {
-		format!(
+	/// A new entry that starts `program`, on; an error if no entry can name it.
+	pub(super) fn new(program: &Path) -> Result<String, NodeError> {
+		Ok(format!(
 			"[Desktop Entry]\nType=Application\nName={ENTRY_NAME}\nComment=Syncs your NibKeep libraries with your other devices while you are logged in\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-			exec(program)
-		)
+			exec(program)?
+		))
 	}
 
 	/// The lines of an entry, each with whether it is in the group `[Desktop Entry]`, after
@@ -1433,9 +1433,10 @@ mod autostart {
 	}
 
 	/// The entry `text`, starting `program` instead, and nothing else changed: its `Exec`
-	/// replaced, or added after the group's header if it has none.
-	pub(super) fn pointed(text: &str, program: &Path) -> String {
-		let exec = format!("Exec={}\n", exec(program));
+	/// replaced, or added after the group's header if it has none; an error if no entry can
+	/// name it.
+	pub(super) fn pointed(text: &str, program: &Path) -> Result<String, NodeError> {
+		let exec = format!("Exec={}\n", exec(program)?);
 		let has_exec = lines(text).any(|(entry, line)| entry && key(line) == Some("Exec"));
 		let mut pointed = String::new();
 		for (entry, line) in lines(text) {
@@ -1449,7 +1450,7 @@ mod autostart {
 				pointed.push_str(&exec);
 			}
 		}
-		pointed
+		Ok(pointed)
 	}
 
 	/// What the entry says: missing if there is no file, or no group `[Desktop Entry]`; off
@@ -1484,17 +1485,25 @@ mod autostart {
 
 	/// `program` as the value of `Exec`: quoted, with the characters that quotes reserve
 	/// escaped, then with the backslashes of a string value escaped, and `%` doubled, as
-	/// field codes take it.
-	fn exec(program: &Path) -> String {
+	/// field codes take it. A path that is not Unicode, or holds a control character, such as
+	/// the end of a line, which would begin another key, is refused.
+	fn exec(program: &Path) -> Result<String, NodeError> {
+		let named = program
+			.to_str()
+			.filter(|path| !path.contains(char::is_control))
+			.ok_or_else(|| {
+				let why = "no login entry can name it, as its path is not Unicode or holds a control character";
+				NodeError::file(program)(io::Error::new(io::ErrorKind::InvalidInput, why))
+			})?;
 		let mut quoted = String::from("\"");
-		for character in program.to_string_lossy().chars() {
+		for character in named.chars() {
 			if matches!(character, '"' | '`' | '$' | '\\') {
 				quoted.push('\\');
 			}
 			quoted.push(character);
 		}
 		quoted.push('"');
-		quoted.replace('\\', "\\\\").replace('%', "%%")
+		Ok(quoted.replace('\\', "\\\\").replace('%', "%%"))
 	}
 
 	/// The program of an `Exec` value: its first argument.
