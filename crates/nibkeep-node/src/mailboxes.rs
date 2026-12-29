@@ -26,7 +26,7 @@ use serde_json::{Value as Json, json};
 use crate::library::addresses::Address;
 use crate::library::mailboxes::{MailboxRecord, UsedMailbox};
 use crate::library::sync::Syncing;
-use crate::network::{ADDRESS_TIMEOUT, look_up};
+use crate::network::{ADDRESS_TIMEOUT, At, look_up};
 use crate::role::Records;
 use crate::{Library, NodeError, Relay};
 
@@ -394,7 +394,7 @@ pub(crate) fn connect_mailbox(
 		addresses: at.to_string(),
 		why,
 	};
-	let (sockets, why) = look_up(network, std::slice::from_ref(at));
+	let (sockets, why) = look_up(network, std::slice::from_ref(at), At::Relay);
 	if sockets.is_empty() {
 		return Err(not_reached(why));
 	}
