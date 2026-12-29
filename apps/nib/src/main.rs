@@ -32,7 +32,7 @@ fn nib() -> ExitCode {
 	let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 	// A relay that tests run, which only a build with debug assertions trusts.
 	if let Err(error) = nibkeep_node::trust_test_relay_from_environment() {
-		eprintln!("nib: {error}");
+		eprintln!("nib: {}", nibkeep_cli::printable(&error.to_string()));
 		return ExitCode::FAILURE;
 	}
 	let mut system = System::new();
