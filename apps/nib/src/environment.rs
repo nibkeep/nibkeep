@@ -1,6 +1,7 @@
 //! What commands need from the world: randomness, the time, passphrases, keystores and the
 //! clipboard.
 
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -406,10 +407,7 @@ impl Environment for System {
 	}
 
 	fn ai_client(&self, program: &str) -> Option<std::process::Command> {
-		let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-		let found = std::env::split_paths(&std::env::var_os("PATH")?)
-			.map(|folder| folder.join(&name))
-			.find(|path| path.is_file())?;
+		let found = program_in(&std::env::var_os("PATH")?, program)?;
 		Some(std::process::Command::new(found))
 	}
 
@@ -559,6 +557,49 @@ pub fn platform_keystore() -> bool {
 	false
 }
 
+/// The program `program` in the folders of `path`, the variable `PATH`: in the first that is
+/// named in full and holds it. An empty or relative entry means whatever folder `nib` runs in,
+/// which may be one that another device filled, so it is passed over.
+fn program_in(path: &OsStr, program: &str) -> Option<PathBuf> {
+	let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+	std::env::split_paths(path)
+		.filter(|folder| folder.is_absolute())
+		.map(|folder| folder.join(&name))
+		.find(|path| path.is_file())
+}
+
 /// Clears from a command of Git the variables that would make it work on another repository
 /// than the folder it is given, as a hook or an alias of Git that runs `nib` sets them.
 pub use nibkeep_git::clear_variables as clear_git_variables;
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+
+	use super::program_in;
+
+	#[test]
+	fn a_program_is_never_found_in_the_folder_that_nib_runs_in() {
+		let folder = std::env::temp_dir().join(format!("nib-program-in-{}", std::process::id()));
+		std::fs::create_dir_all(&folder).expect("makes a folder");
+		let named = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+		std::fs::write(folder.join(named("claude")), "").expect("writes");
+		let path = |entries: &[PathBuf]| std::env::join_paths(entries).expect("a path");
+		let found = program_in(&path(&[PathBuf::new(), folder.clone()]), "claude");
+		assert_eq!(found, Some(folder.join(named("claude"))));
+
+		// Tests run in the package's folder: a program there is one of the current folder's.
+		let here = std::env::current_exe().expect("this program");
+		let root = std::env::current_dir().expect("a folder");
+		let up: PathBuf = root.ancestors().skip(1).map(|_| "..").collect();
+		let within = here.parent().and_then(|at| at.strip_prefix("/").ok());
+		if let (Some(within), Some(name)) =
+			(within, here.file_stem().and_then(|name| name.to_str()))
+		{
+			let relative = up.join(within);
+			assert!(relative.join(name).is_file(), "{}", relative.display());
+			assert_eq!(program_in(&path(&[relative]), name), None);
+		}
+		std::fs::remove_dir_all(folder).expect("deletes");
+	}
+}
