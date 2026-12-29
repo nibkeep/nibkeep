@@ -9,7 +9,10 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{EncryptionKey, KeyId, RecoveryCode, Signature, VerifyingKey};
+use nibkeep_crypto::{
+	Ed25519Key, Ed25519Signature, Ed25519SigningKey, EncryptionKey, Key, KeyId, RecoveryCode,
+	ShortKey, Signature, SigningKey, VerifyingKey, Zeroizing,
+};
 use nibkeep_model::{Operation, Statement, Value, fields};
 
 use crate::encryption_hash;
@@ -204,10 +207,11 @@ pub fn state_recovery_code(
 /// change and its first key's hash, which a recovery file's entry for the code names. A
 /// recovery takes what an entry names only where the code signed it, so a device that writes
 /// a recovery file, as one updating a backup, can make it name no other member, first change
-/// or first key. In text, the canonical encoding of `[space, member, root, key hash, recovery
-/// key, signature]` in base64url without padding, where the signature, with the context
-/// `nibkeep recovery entry`, is the recovery key's of the canonical encoding of `[space,
-/// member, root, key hash]`.
+/// or first key. With it goes the code's file key, which the code signed then too
+/// ([`RecoveryFileKey`]). In text, the canonical encoding of `[space, member, root, key hash,
+/// recovery key, signature, file key, file key signature]` in base64url without padding, where
+/// the signature, with the context `nibkeep recovery entry`, is the recovery key's of the
+/// canonical encoding of `[space, member, root, key hash]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryEntry {
 	/// The personal space.
@@ -220,21 +224,42 @@ pub struct RecoveryEntry {
 	pub hash: Hash,
 	/// The code's recovery key.
 	pub key: VerifyingKey,
-	/// The recovery key's signature of the rest.
+	/// The recovery key's signature of the space, the member, the first change and the hash.
 	pub signature: Signature,
+	/// The code's file key, as the recovery key signed it.
+	pub file_key: RecoveryFileKey,
 }
 
 /// The context of a recovery key's signature of the personal space's entry for its code.
 const ENTRIES: &str = "nibkeep recovery entry";
 
+/// Whether the recovery key `key` signed, by `signature`, an entry of `space` for `member`,
+/// whose first change is `root` and whose first key's hash is `hash`.
+#[must_use]
+pub fn signed_recovery_entry(
+	key: &VerifyingKey,
+	(space, member, root): (SpaceId, EntityId, Hash),
+	hash: Hash,
+	signature: &Signature,
+) -> bool {
+	key.verify(
+		ENTRIES,
+		&entry_signed((space, member, root), hash),
+		signature,
+	)
+	.is_ok()
+}
+
 impl RecoveryEntry {
 	/// The entry of `space`, whose first change is `root` and first key's hash `hash`, for
-	/// `code` named for `member`, signed with the code's recovery key.
+	/// `code` named for `member`, with the file key `file_key`, both signed with the code's
+	/// recovery key.
 	#[must_use]
 	pub fn sign(
 		code: &RecoveryCode,
 		(space, member, root): (SpaceId, EntityId, Hash),
 		hash: Hash,
+		file_key: Ed25519Key,
 	) -> Self {
 		let signing = code.signing_key();
 		let signature = signing.sign(ENTRIES, &entry_signed((space, member, root), hash));
@@ -245,19 +270,16 @@ impl RecoveryEntry {
 			hash,
 			key: signing.verifying_key(),
 			signature,
+			file_key: RecoveryFileKey::sign(&signing, file_key),
 		}
 	}
 
-	/// Whether the recovery key signed it.
+	/// Whether the recovery key signed it, and the file key.
 	#[must_use]
 	pub fn verifies(&self) -> bool {
-		self.key
-			.verify(
-				ENTRIES,
-				&entry_signed((self.space, self.member, self.root), self.hash),
-				&self.signature,
-			)
-			.is_ok()
+		let of = (self.space, self.member, self.root);
+		signed_recovery_entry(&self.key, of, self.hash, &self.signature)
+			&& self.file_key.verifies(&self.key.short())
 	}
 
 	/// The code's record in the space, for the member: [`recovery_record`].
@@ -299,18 +321,30 @@ impl ToCbor for RecoveryEntry {
 			self.hash.to_cbor(),
 			self.key.to_cbor(),
 			self.signature.to_cbor(),
+			self.file_key.key.to_cbor(),
+			self.file_key.signature.to_cbor(),
 		])
 	}
 }
 
 impl FromCbor for RecoveryEntry {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		const EXPECTED: &str =
-			"a recovery entry: [space, member, root, key hash, recovery key, signature]";
+		const EXPECTED: &str = "a recovery entry: [space, member, root, key hash, recovery key, \
+			signature, file key, file key signature]";
 		let Cbor::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
-		let [space, member, root, hash, key, signature] = items.as_slice() else {
+		let [
+			space,
+			member,
+			root,
+			hash,
+			key,
+			signature,
+			file_key,
+			file_key_signature,
+		] = items.as_slice()
+		else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
 		Ok(Self {
@@ -320,8 +354,65 @@ impl FromCbor for RecoveryEntry {
 			hash: Hash::from_cbor(hash)?,
 			key: VerifyingKey::from_cbor(key)?,
 			signature: Signature::from_cbor(signature)?,
+			file_key: RecoveryFileKey {
+				key: Ed25519Key::from_cbor(file_key)?,
+				signature: Ed25519Signature::from_cbor(file_key_signature)?,
+			},
 		})
 	}
+}
+
+/// A code's *file key*: the Ed25519 key with which its person's devices sign the recovery files
+/// that mailboxes keep for the code, as the code itself signed it, once, as it was named. The
+/// code is on paper, and a device writes the file anew long after; so a relay takes a file for a
+/// recovery key only from who has the file key ([Mailboxes, section
+/// 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#8-recovery-through-a-mailbox)).
+/// Whoever has it can do nothing else for the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryFileKey {
+	/// The key.
+	pub key: Ed25519Key,
+	/// The signature of it by the Ed25519 half of the code's recovery key, with the context
+	/// `nibkeep 2026-12 recovery file key`: of the canonical encoding of `[file key]`.
+	pub signature: Ed25519Signature,
+}
+
+/// The context of a recovery key's signature of its code's file key.
+const FILE_KEYS: &str = "nibkeep 2026-12 recovery file key";
+
+/// The context of the key from which a personal space's file keys are derived.
+const FILE_KEY_SECRETS: &str = "nibkeep 2026-12 recovery file key secrets";
+
+impl RecoveryFileKey {
+	/// The file key `key` of the code whose recovery key is `recovery`, signed with that.
+	#[must_use]
+	pub fn sign(recovery: &SigningKey, key: Ed25519Key) -> Self {
+		let signature = recovery.sign_ed25519(FILE_KEYS, &file_key_signed(&key));
+		Self { key, signature }
+	}
+
+	/// Whether the recovery key `recovery` signed it.
+	#[must_use]
+	pub fn verifies(&self, recovery: &ShortKey) -> bool {
+		recovery
+			.verify(FILE_KEYS, &file_key_signed(&self.key), &self.signature)
+			.is_ok()
+	}
+}
+
+/// What a recovery key signs of its code's file key.
+fn file_key_signed(key: &Ed25519Key) -> Vec<u8> {
+	cbor::to_vec(&Cbor::Array(vec![key.to_cbor()]))
+}
+
+/// The file key, to sign with, of the code whose recovery key has the ID `recovery`, in the
+/// personal space whose first key is `first`, so that every device of the person has it and
+/// none stores it: its secret is the BLAKE3 keyed hash of the recovery key's ID, with the key
+/// derived from the first key with the context `nibkeep 2026-12 recovery file key secrets`.
+#[must_use]
+pub fn recovery_file_signing_key(first: &Key, recovery: impl Into<KeyId>) -> Ed25519SigningKey {
+	let secrets = first.derive(FILE_KEY_SECRETS);
+	Ed25519SigningKey::from_bytes(&Zeroizing::new(secrets.tag(recovery.into().as_bytes())))
 }
 
 /// The operation that states the personal space's entry for a recovery code, signed by the
@@ -685,7 +776,10 @@ mod tests {
 		let (space, member) = ids(&mut rng);
 		let root = Hash::of(b"the first change");
 		let hash = Hash::of(b"the first key");
-		let entry = RecoveryEntry::sign(&code, (space, member, root), hash);
+		let first = Key::generate(&mut rng);
+		let recovery = code.signing_key().verifying_key();
+		let file_key = recovery_file_signing_key(&first, &recovery).verifying_key();
+		let entry = RecoveryEntry::sign(&code, (space, member, root), hash, file_key);
 		assert!(entry.verifies());
 		assert_eq!(
 			entry.record(),
@@ -718,6 +812,14 @@ mod tests {
 		assert!(!forged.verifies());
 		let mut forged = entry.clone();
 		forged.signature = RecoveryStatement::sign(&code, member, maker()).signature;
+		assert!(!forged.verifies());
+		// Nor a file key that the code did not sign.
+		let mut forged = entry.clone();
+		forged.file_key.key =
+			recovery_file_signing_key(&first, KeyId::from_bytes([1; 32])).verifying_key();
+		assert!(!forged.verifies());
+		let mut forged = entry.clone();
+		forged.file_key = RecoveryFileKey::sign(&other.signing_key(), file_key);
 		assert!(!forged.verifies());
 		let Operation::Assert {
 			statement: asserted,

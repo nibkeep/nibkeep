@@ -407,7 +407,9 @@ pub mod fuzzing {
 		use nibkeep_crypto::{Ed25519SigningKey, KeyId};
 
 		use crate::mailbox::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
-		use crate::mailbox::{FoundMailbox, GuestPass, Order, RecoveryCopy, Token, Welcome};
+		use crate::mailbox::{
+			FoundMailbox, GuestPass, Order, RecoverySigner, SignedRecovery, Token, Welcome,
+		};
 
 		let signing = nibkeep_crypto::SigningKey::from_bytes(&[6; 32]);
 		let relay = Ed25519SigningKey::from_bytes(&[7; 32]);
@@ -508,10 +510,14 @@ pub mod fuzzing {
 			request("guest-pass", Request::GuestPass),
 			request(
 				"set-recovery",
-				Request::SetRecovery(Some(RecoveryCopy {
-					keys: vec![key, other],
-					file: b"recovery".to_vec(),
-				})),
+				Request::SetRecovery(Some(SignedRecovery::sign(
+					(relay.verifying_key().as_bytes(), mailbox),
+					&[8, 9].map(|n| {
+						let code = nibkeep_crypto::SigningKey::from_bytes(&[n; 32]);
+						RecoverySigner::of(&code, Ed25519SigningKey::from_bytes(&[n; 32]))
+					}),
+					b"recovery".to_vec(),
+				))),
 			),
 			request("no-recovery", Request::SetRecovery(None)),
 			request("sync", Request::Sync(vec![log])),

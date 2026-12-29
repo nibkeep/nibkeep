@@ -782,6 +782,7 @@ fn only_a_members_own_replicas_state_and_revoke_its_recovery_codes() {
 			Hash::of(b"a first change"),
 		),
 		Hash::of(b"a first key"),
+		nibkeep_crypto::Ed25519SigningKey::from_bytes(&[7; 32]).verifying_key(),
 	);
 	let entry = |family: &mut Family, by: usize| {
 		let operation = state_recovery_entry(&signed, &mut family.rng);

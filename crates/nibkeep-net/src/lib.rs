@@ -967,10 +967,10 @@ impl Network {
 		}
 	}
 
-	/// Asks `relay`, `https://` and a host, whether it refuses to forward for this endpoint,
-	/// for up to `timeout`: the reason that the relay gives, or `None` if it forwards, was not
-	/// reached, or is none that [`Network::connect_through`] takes. A connection through a relay that refuses only
-	/// ends without an answer, and iroh tells why of the home relay alone, so this asks any
+	/// Asks `relay`, `https://` and a host, whether it refuses to forward for this endpoint, for up
+	/// to `timeout`: the reason that the relay gives, or `None` if it forwards, was not reached, or
+	/// is none that [`Network::connect_through`] takes. A connection through a relay that refuses
+	/// only ends without an answer, and iroh tells why of the home relay alone, so this asks any
 	/// other by connecting to it once more as this endpoint. Where the relay does forward, the
 	/// endpoint's own connection to it waits aside for that moment: so this is for after a
 	/// connection through the relay failed.

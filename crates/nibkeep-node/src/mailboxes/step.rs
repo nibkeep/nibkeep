@@ -13,12 +13,13 @@ use nibkeep_log::ChangeId;
 use nibkeep_sync::Transport;
 use nibkeep_sync::mailbox::{
 	LeavingOwner, LogState, MOST_ASKED, MOST_ORDERS, MailboxSession, MailboxState, MailboxSynced,
-	Order,
+	Order, SignedRecovery,
 };
 
 use super::releases::PurgeWaits;
 use super::{MailboxUpkeep, Read, disagrees, logs_there};
 use crate::library::mailboxes::UsedMailbox;
+use crate::library::recovery::MailboxRecoveryKeys;
 use crate::role::Records;
 use crate::{Library, NodeError};
 
@@ -60,23 +61,43 @@ pub(super) fn before<T: Transport>(
 	}
 	let waiting = orders(library, session, (used, state, logs), (records, at), upkeep)?;
 	let keys = library.mailbox_recovery_keys()?;
-	if let Some(recovery) = &mut state.recovery
-		&& recovery
-			.keys
-			.iter()
-			.any(|key| keys.revoked.contains(key) && !keys.standing.contains(key))
-	{
-		let copy = if state.storage.is_some() {
-			library.mailbox_recovery_copy()?
-		} else {
-			None
-		};
-		recovery.keys = copy.as_ref().map_or_default(|copy| copy.keys.clone());
-		recovery.by = copy.as_ref().map(|_| library.own_key_id());
+	if names_revoked(state, &keys) {
+		let copy = recovery_copy(library, session, state)?;
+		if let Some(recovery) = &mut state.recovery {
+			recovery.keys = copy.as_ref().map_or_default(SignedRecovery::keys);
+			recovery.by = copy.as_ref().map(|_| library.own_key_id());
+		}
 		session.set_recovery(copy)?;
 		upkeep.recovery = true;
 	}
 	Ok(waiting)
+}
+
+/// Whether a mailbox takes a recovery file: one whose plan ended or keeps nothing takes none.
+fn keeps_recovery(state: &MailboxState) -> bool {
+	state.storage.is_some() && !state.ended()
+}
+
+/// Whether the recovery file of a mailbox whose state is `state` is for a recovery key that
+/// the personal space revokes, as `keys` say.
+fn names_revoked(state: &MailboxState, keys: &MailboxRecoveryKeys) -> bool {
+	state.recovery.as_ref().is_some_and(|recovery| {
+		(recovery.keys.iter()).any(|key| keys.revoked.contains(key) && !keys.standing.contains(key))
+	})
+}
+
+/// The recovery file to set in a mailbox whose state is `state`; `None` to take away the one
+/// there: where no code stands, and where the mailbox takes no other, so that the file goes
+/// with the codes that stand too, until its plan is renewed.
+fn recovery_copy<T: Transport>(
+	library: &Library,
+	session: &MailboxSession<'_, T>,
+	state: &MailboxState,
+) -> Result<Option<SignedRecovery>, NodeError> {
+	if !keeps_recovery(state) {
+		return Ok(None);
+	}
+	library.mailbox_recovery_copy(&session.relay(), session.welcome().mailbox)
 }
 
 /// Takes the keys off the owner devices and the access lists that the replica knows to be
@@ -246,12 +267,12 @@ impl After {
 			lists.push((log, first, list));
 		}
 		let keys = library.mailbox_recovery_keys()?;
-		// A mailbox that keeps nothing keeps no file either.
-		let recovery = state.storage.is_some()
-			&& state.recovery.as_ref().is_some_and(|recovery| {
-				recovery.keys != keys.standing
-					|| recovery.by.is_some_and(|by| !owners.contains(&by))
-			});
+		let recovery = names_revoked(state, &keys)
+			|| keeps_recovery(state)
+				&& state.recovery.as_ref().is_some_and(|recovery| {
+					recovery.keys != keys.standing
+						|| recovery.by.is_some_and(|by| !owners.contains(&by))
+				});
 		let sets = sets_owners(library.own_key_id(), &state.owners, &owners)
 			|| makes_final(library, &state.leaving)?;
 		Ok(Self {
@@ -285,9 +306,9 @@ impl After {
 			}
 		}
 		if self.recovery {
-			let copy = library.mailbox_recovery_copy()?;
+			let copy = recovery_copy(library, session, state)?;
 			if let Some(recovery) = &mut state.recovery {
-				recovery.keys = copy.as_ref().map_or_default(|copy| copy.keys.clone());
+				recovery.keys = copy.as_ref().map_or_default(SignedRecovery::keys);
 			}
 			session.set_recovery(copy)?;
 			upkeep.recovery = true;

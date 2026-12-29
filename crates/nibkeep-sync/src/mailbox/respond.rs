@@ -699,6 +699,17 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		},
 	})
 	.send(transport)?;
+	let logs = answer_requests(transport, mailboxes, &caller)?;
+	Ok(Served::Mailbox { caller, logs })
+}
+
+/// Answers the requests of `caller`, whose hello the relay answered, and its sync, if it
+/// syncs, until it ends: what the sync did.
+fn answer_requests<T: Transport, M: Mailboxes>(
+	transport: &mut T,
+	mailboxes: &mut M,
+	caller: &Caller,
+) -> Result<Vec<SpaceSynced>, SyncError> {
 	let started = Instant::now();
 	let mut asked = 0;
 	loop {
@@ -709,30 +720,30 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		transport.next_within(left.min(REQUEST_WAIT));
 		let request = Request::receive(transport)?;
 		// Who may do what is asked anew for each request, as one may change it.
-		let access = mailboxes
-			.access(&caller)
-			.map_err(SyncError::holder)?
-			.ok_or(SyncError::NotAllowed(
-				"a replica that may no longer use the mailbox",
-			))?;
+		let access =
+			mailboxes
+				.access(caller)
+				.map_err(SyncError::holder)?
+				.ok_or(SyncError::NotAllowed(
+					"a replica that may no longer use the mailbox",
+				))?;
 		let answer = match request {
-			Request::Sync(logs) => {
-				let logs = sync(transport, mailboxes, &caller, &access, &logs)?;
-				return Ok(Served::Mailbox { caller, logs });
-			}
+			Request::Sync(logs) => return sync(transport, mailboxes, caller, &access, &logs),
 			Request::End => {
 				Answer::Done(8).send(transport)?;
-				return Ok(Served::Mailbox {
-					caller,
-					logs: Vec::new(),
-				});
+				return Ok(Vec::new());
 			}
 			request => {
 				asked += 1;
 				if asked > MOST_REQUESTS {
 					return Err(SyncError::Busy);
 				}
-				answer(mailboxes, &caller, &access, request)?
+				answer(
+					mailboxes,
+					(caller, &transport.own_endpoint()),
+					&access,
+					request,
+				)?
 			}
 		};
 		answer.send(transport)?;
@@ -813,10 +824,11 @@ fn checked(
 	})
 }
 
-/// Answers a request but the sync's, if `caller` may make it.
+/// Answers a request but the sync's, if `caller` may make it, on the relay whose mailbox
+/// endpoint is `relay`.
 fn answer<M: Mailboxes>(
 	mailboxes: &mut M,
-	caller: &Caller,
+	(caller, relay): (&Caller, &[u8; 32]),
 	access: &Access,
 	request: Request,
 ) -> Result<Answer, SyncError> {
@@ -894,8 +906,14 @@ fn answer<M: Mailboxes>(
 			}
 			Answer::Pass(decided(mailboxes.guest_pass(caller).map_err(holder)?)?)
 		}
-		Request::SetRecovery(copy) => {
+		Request::SetRecovery(signed) => {
 			owner()?;
+			let copy = match signed {
+				Some(signed) => Some(signed.verified((relay, caller.mailbox)).ok_or(
+					SyncError::NotAllowed("a recovery file that its recovery keys did not sign"),
+				)?),
+				None => None,
+			};
 			decided(
 				mailboxes
 					.set_recovery(caller, copy.as_ref())

@@ -25,8 +25,9 @@ pub use groups::{
 pub use invitation::{InvitationGrant, InvitationRequest, Offer};
 pub use listing::{Listing, device_record, encryption_hash, replica_record, space_names_record};
 pub use recovery::{
-	RecoveryEntry, RecoveryListing, RecoveryStatement, list_by_recovery_code, recovery_record,
-	revoke_recovery_code, state_recovery_code, state_recovery_entry,
+	RecoveryEntry, RecoveryFileKey, RecoveryListing, RecoveryStatement, list_by_recovery_code,
+	recovery_file_signing_key, recovery_record, revoke_recovery_code, signed_recovery_entry,
+	state_recovery_code, state_recovery_entry,
 };
 
 pub use revocation::{

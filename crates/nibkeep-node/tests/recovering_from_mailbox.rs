@@ -916,6 +916,45 @@ fn a_code_names_the_mailboxes_that_bring_the_library_back() {
 }
 
 #[test]
+fn a_revoked_code_leaves_a_mailbox_whose_plan_ended() {
+	let mut person = Person::new("a code revoked after the plan");
+	let newer = RecoveryCode::generate(&mut person.rng);
+	let sync = |person: &mut Person| {
+		let synced = person.laptop_syncs();
+		assert!(synced.synced.is_ok(), "{synced:?}");
+	};
+	// Whether the code finds the mailbox, and whether the newer one does.
+	let old = person.code.clone();
+	let found = |person: &Person| {
+		[&old, &newer].map(|code| {
+			let found = person.relay.store.clone().find(&code.signing_key().id());
+			!found.expect("finds").is_empty()
+		})
+	};
+	assert_eq!(found(&person), [true, false]);
+	let ended = Plan {
+		ends: Some(person.later(1_000)),
+		..Plan::lasting(1 << 30)
+	};
+	let set = person.relay.store.set_plan(person.mailbox, &ended);
+	assert!(set.expect("sets"));
+	// A newer code replaces the old one, as no backup waits for it. The file goes, as the
+	// mailbox takes no other, and the sync does not fail over it.
+	let at = person.later(1_000);
+	person
+		.laptop
+		.add_recovery_code(&newer, false, at, &mut person.rng)
+		.expect("names the code");
+	sync(&mut person);
+	assert_eq!(found(&person), [false, false]);
+	// A new plan takes the file for the code that stands.
+	let set = (person.relay.store).set_plan(person.mailbox, &Plan::lasting(1 << 30));
+	assert!(set.expect("sets"));
+	sync(&mut person);
+	assert_eq!(found(&person), [false, true]);
+}
+
+#[test]
 fn the_link_that_opened_the_mailbox_names_its_relay_as_well() {
 	let link = RecoveryLink {
 		relay: [7; 32],

@@ -1466,7 +1466,8 @@ mod tests {
 		let (root, hash) = (Hash::of(b"the first change"), Hash::of(b"the first key"));
 		let space = statements.space;
 		let entry = |code: &nibkeep_crypto::RecoveryCode, space, member| {
-			RecoveryEntry::sign(code, (space, member, root), hash)
+			let file_key = nibkeep_crypto::Ed25519SigningKey::from_bytes(&[7; 32]);
+			RecoveryEntry::sign(code, (space, member, root), hash, file_key.verifying_key())
 		};
 		let state = |statements: &mut Statements, counts, entry: &RecoveryEntry| {
 			statements.state(

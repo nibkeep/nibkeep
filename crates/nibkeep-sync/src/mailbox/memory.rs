@@ -831,7 +831,11 @@ impl Mailboxes for MemoryMailboxes {
 		copy: Option<&RecoveryCopy>,
 	) -> Result<Decided<()>, MemoryError> {
 		let mut inner = self.lock();
+		let now = inner.now;
 		let mailbox = inner.mailbox(caller.mailbox)?;
+		if copy.is_some() && !mailbox.plan.takes(now) {
+			return Ok(Err(Refusal::NotAllowed));
+		}
 		let by = caller.key.id();
 		let before = std::mem::take(&mut mailbox.recovery_first);
 		for key in copy.iter().flat_map(|copy| &copy.keys) {

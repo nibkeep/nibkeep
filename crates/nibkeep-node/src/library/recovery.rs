@@ -8,16 +8,16 @@ use std::collections::BTreeSet;
 
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{DecryptionKey, KeyId, RecoveryCode, VerifyingKey, key_hash};
 use nibkeep_governance::{
 	Code, RECOVERY_CODE, RecoveryEntry, RecoveryStatement, Roster, SPACE_ENTRY, SpaceEntry,
-	recovery_record, state_recovery_code, state_recovery_entry,
+	recovery_file_signing_key, recovery_record, state_recovery_code, state_recovery_entry,
 };
 use nibkeep_keys::SpaceKeyMap;
 use nibkeep_model::{Name, Value, fields};
-use nibkeep_sync::mailbox::{MOST_RECOVERY_KEYS, RecoveryCopy};
+use nibkeep_sync::mailbox::{MOST_RECOVERY_KEYS, RecoverySigner, SignedRecovery};
 
 use super::Library;
 use super::policies::assert;
@@ -367,13 +367,18 @@ impl Library {
 		})
 	}
 
-	/// What a mailbox of the person's is to keep for a recovery, sealed anew: the recovery
-	/// file, and the IDs of the recovery keys that open it; `None` while no code stands.
+	/// What the mailbox `mailbox` of the person's, at the relay whose mailbox endpoint is
+	/// `relay`, is to keep for a recovery, sealed anew: the recovery file, signed there for
+	/// each recovery key that opens it with its code's file key; `None` while no code stands.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the personal space cannot be read.
-	pub(crate) fn mailbox_recovery_copy(&self) -> Result<Option<RecoveryCopy>, NodeError> {
+	pub(crate) fn mailbox_recovery_copy(
+		&self,
+		relay: &[u8; 32],
+		mailbox: MailboxId,
+	) -> Result<Option<SignedRecovery>, NodeError> {
 		let roster = self.roster(self.info.personal)?;
 		let Some((first, hash, root)) = self.what_codes_sign()? else {
 			return Ok(None);
@@ -382,15 +387,16 @@ impl Library {
 		if codes.is_empty() {
 			return Ok(None);
 		}
-		let mut keys: Vec<KeyId> = codes
+		let signers: Vec<RecoverySigner> = codes
 			.iter()
-			.map(|(code, _)| code.statement.key.id())
+			.map(|(code, entry)| RecoverySigner {
+				recovery: code.statement.key.short(),
+				file_key: entry.file_key,
+				signing: recovery_file_signing_key(&first, code.statement.key.id()),
+			})
 			.collect();
-		keys.sort_unstable();
-		Ok(Some(RecoveryCopy {
-			keys,
-			file: self.sealed_to(&codes, &first, (hash, root)).to_bytes(),
-		}))
+		let file = self.sealed_to(&codes, &first, (hash, root)).to_bytes();
+		Ok(Some(SignedRecovery::sign((relay, mailbox), &signers, file)))
 	}
 
 	/// The short name of the person's code with the recovery key `key`, if it stands.
@@ -591,12 +597,20 @@ impl Library {
 				let name = RecoveryCode::name_of(&stated.key);
 				// The code signs, once, what the personal space's entry for it names, which
 				// each recovery file then carries: no device can write another for it.
-				let Some((_, hash, root)) = self.what_codes_sign()? else {
+				let Some((first, hash, root)) = self.what_codes_sign()? else {
 					return Err(NodeError::Damaged(
 						"the personal space has no first key or first change".to_owned(),
 					));
 				};
-				let entry = RecoveryEntry::sign(code, (personal, self.info.user, root), hash);
+				// And its file key, with which the person's devices then sign that file for
+				// the relays of their mailboxes.
+				let file_key = recovery_file_signing_key(&first, stated.key.id());
+				let entry = RecoveryEntry::sign(
+					code,
+					(personal, self.info.user, root),
+					hash,
+					file_key.verifying_key(),
+				);
 				let operations = vec![
 					state_recovery_code(personal, &stated, rng),
 					state_recovery_entry(&entry, rng),

@@ -9,7 +9,7 @@ use nibkeep_crypto::{KeyId, SigningKey};
 
 use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
 use super::respond::{RECOVERY_HELLO, RECOVERY_JOIN, merged, recovery_join_message};
-use super::{FoundMailbox, GuestPass, MailboxState, Order, RecoveryCopy, Token, Welcome};
+use super::{FoundMailbox, GuestPass, MailboxState, Order, SignedRecovery, Token, Welcome};
 use crate::blob::{BlobMessage, move_blobs};
 use crate::session::{HELLO, Mode, agree_on_spaces, end, hello_message, sync_spaces};
 use crate::side::{Side as _, WithPeer};
@@ -170,6 +170,12 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		&self.welcome
 	}
 
+	/// The endpoint ID of the relay's mailbox endpoint, which the connection proved.
+	#[must_use]
+	pub fn relay(&self) -> [u8; 32] {
+		self.transport.peer_endpoint()
+	}
+
 	/// `[20]`: the mailbox's state, as the replica may see it.
 	///
 	/// # Errors
@@ -229,26 +235,20 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		self.done(&Request::SetOwners(owners))
 	}
 
-	/// `[30]`, as an owner device: sets the mailbox's recovery file, whose keys it sorts, or
-	/// takes it away.
+	/// `[30]`, as an owner device: sets the mailbox's recovery file, signed for this mailbox and
+	/// [`MailboxSession::relay`], or takes it away.
 	///
 	/// # Errors
 	///
-	/// As [`MailboxSession::set_log`]; also if there are too many keys, or none, or the file is
-	/// too large, which the relay would take as a break of the protocol.
-	pub fn set_recovery(&mut self, copy: Option<RecoveryCopy>) -> Result<(), SyncError> {
-		let copy = copy.map(|mut copy| {
-			copy.keys.sort_unstable();
-			copy.keys.dedup();
-			copy
-		});
-		if copy.as_ref().is_some_and(|copy| {
-			!(1..=super::MOST_RECOVERY_KEYS).contains(&copy.keys.len())
-				|| copy.file.len() > super::MOST_RECOVERY_FILE
-		}) {
+	/// As [`MailboxSession::set_log`]; the relay ends alike with `[0, 2]` a file that was signed
+	/// for another mailbox or relay, or whose recovery keys did not sign their file keys, and any
+	/// file for a mailbox whose plan ended or keeps nothing. Also if there are too many keys, or
+	/// none, or the file is too large, which the relay would take as a break of the protocol.
+	pub fn set_recovery(&mut self, signed: Option<SignedRecovery>) -> Result<(), SyncError> {
+		if signed.as_ref().is_some_and(|signed| !signed.is_in_bounds()) {
 			return Err(SyncError::protocol("a recovery file out of bounds"));
 		}
-		self.done(&Request::SetRecovery(copy))
+		self.done(&Request::SetRecovery(signed))
 	}
 
 	/// `[23]`, as a replica that may use `log`: adds `key` to its access list until an owner
