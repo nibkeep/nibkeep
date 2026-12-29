@@ -1378,7 +1378,8 @@ impl Mailboxes for MemoryMailboxes {
 				.logs
 				.get(&log)
 				.ok_or_else(|| MemoryError("no such log".to_owned()))?;
-			if !held.keyed(&offer.sealed) {
+			// No sealed blob is empty.
+			if offer.size == 0 || !held.keyed(&offer.sealed) {
 				taken.push(None);
 				continue;
 			}
@@ -1439,7 +1440,7 @@ impl Mailboxes for MemoryMailboxes {
 			}
 			return Ok(true);
 		}
-		if !held.keyed(&offer.sealed) {
+		if offer.size == 0 || !held.keyed(&offer.sealed) {
 			return Ok(false);
 		}
 		// The label is the first offer's.

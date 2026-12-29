@@ -383,7 +383,9 @@ pub(super) fn takes(
 			let (_, key) = blob;
 			let held = self::row(db, row.id, &key)?;
 			let part = held.map_or(0, |held| held.written);
-			if part > offer.size
+			// No sealed blob is empty.
+			if offer.size == 0
+				|| part > offer.size
 				|| held.is_some_and(|held| held.whole && held.size != offer.size)
 				|| hidden(db, mailbox, log, Hide::Blob, &key)?
 				|| !keyed(db, mailbox, (log, row.id), &key)?
@@ -460,7 +462,7 @@ impl Transfer<'_> {
 	/// another wrote, nor gives the blob a size or a label. Of a blob that is whole, it takes
 	/// the label.
 	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
-		if !self.taken(db, now)? {
+		if self.offer.size == 0 || !self.taken(db, now)? {
 			return Ok(Some(Step::Stop(false)));
 		}
 		match self::row(db, self.row, &self.key)? {
