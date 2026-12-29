@@ -776,8 +776,9 @@ pub(crate) enum Mode {
 	/// The peer is a mailbox: blobs move in the next phase, which nothing announces, and the
 	/// mailbox is put no challenges.
 	Mailbox,
-	/// The peer is a mailbox that takes nothing in this space, as one whose plan ended: as
-	/// [`Mode::Mailbox`], but the initiator sends it no item.
+	/// The peer is a mailbox that takes nothing in this space, as one whose plan ended, or
+	/// that this side gives nothing of it: as [`Mode::Mailbox`], but the initiator sends it no
+	/// item, and offers it no blob that it asks for.
 	Taking,
 }
 
@@ -895,7 +896,7 @@ fn sync_space<T: Transport, S: Side>(
 		}
 		if mode == Mode::Plain {
 			send_blobs(transport, holder, space, &wanted, &mut synced.sent)?;
-		} else {
+		} else if mode != Mode::Taking {
 			left.extend(wanted.iter().copied());
 		}
 		SyncMessage::Sent(space).send(transport)?;

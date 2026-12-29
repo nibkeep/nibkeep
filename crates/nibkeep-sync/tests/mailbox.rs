@@ -161,7 +161,7 @@ impl Relay {
 	fn sync(&self, rng: &mut TestRng, device: &mut Device, mailbox: MailboxId) -> MailboxSynced {
 		let (synced, served) = self.session(rng, device, mailbox, |session, device| {
 			let logs = device.spaces();
-			session.sync(device, logs, &mut |_, _, size| size <= KEPT)
+			session.sync(device, logs, Vec::new(), &mut |_, _, size| size <= KEPT)
 		});
 		served.expect("the relay synced");
 		synced.expect("the device synced")
@@ -1317,7 +1317,7 @@ fn a_replica_offers_a_mailbox_blobs_that_it_did_not_ask_for() {
 	relay.mailboxes.set_upload(1 << 20);
 	let (synced, _) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
 		let logs = device.spaces();
-		session.sync(device, logs, &mut |_, _, _| true)
+		session.sync(device, logs, Vec::new(), &mut |_, _, _| true)
 	});
 	synced.expect("synced");
 	assert!(!kept(&large));
@@ -1328,7 +1328,9 @@ fn a_replica_offers_a_mailbox_blobs_that_it_did_not_ask_for() {
 	owner.offering = [large, small].into();
 	let (synced, served) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
 		let logs = device.spaces();
-		session.sync(device, logs, &mut |_, sealed, _| *sealed == large)
+		session.sync(device, logs, Vec::new(), &mut |_, sealed, _| {
+			*sealed == large
+		})
 	});
 	assert_eq!(
 		totals(&synced.expect("synced")),
@@ -1364,7 +1366,7 @@ fn a_blob_that_stopped_going_to_a_mailbox_goes_on_from_its_part() {
 	relay.mailboxes.stop_blobs_after(Some(100_000));
 	let (synced, served) = relay.session(&mut rng, &mut owner, mailbox, |session, device| {
 		let logs = device.spaces();
-		session.sync(device, logs, &mut |_, _, _| true)
+		session.sync(device, logs, Vec::new(), &mut |_, _, _| true)
 	});
 	assert!(
 		matches!(
@@ -1402,7 +1404,7 @@ fn a_mailbox_that_stops_in_the_middle_of_a_blob_leaves_a_part_that_goes_on() {
 	relay.mailboxes.stop_blobs_after(Some(MIB as u64));
 	let (synced, served) = relay.session(&mut rng, &mut other, mailbox, |session, device| {
 		let logs = device.spaces();
-		session.sync(device, logs, &mut |_, _, _| true)
+		session.sync(device, logs, Vec::new(), &mut |_, _, _| true)
 	});
 	assert!(
 		matches!(
@@ -1441,7 +1443,7 @@ fn a_connection_cut_in_the_middle_of_a_blob_leaves_a_part_at_the_mailbox() {
 		let (synced, served) = relay.connect_over(ours, theirs, |end| {
 			let session = MailboxSession::hello(end, &owner, mailbox)?;
 			let logs = owner.spaces();
-			session.sync(&mut owner, logs, &mut |_, _, _| true)
+			session.sync(&mut owner, logs, Vec::new(), &mut |_, _, _| true)
 		});
 		assert!(
 			synced.is_err() && served.is_err(),
@@ -2091,7 +2093,7 @@ fn a_key_removed_in_the_middle_of_a_connection_changes_nothing_from_then_on() {
 		assert_eq!(session.welcome().takes.len(), 2);
 		relay.own(&mut other, mailbox, vec![owner.id()], &mut owner);
 		let logs = stolen.spaces();
-		session.sync(stolen, logs, &mut |_, _, _| true)
+		session.sync(stolen, logs, Vec::new(), &mut |_, _, _| true)
 	});
 	synced.expect("the sync runs, and nothing is taken");
 	assert_eq!(relay.mailboxes.changes(mailbox, space), []);

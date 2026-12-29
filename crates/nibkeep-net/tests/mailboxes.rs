@@ -140,7 +140,7 @@ fn a_replica_opens_a_mailbox_at_its_endpoint_and_syncs_there() {
 	let pass = session.guest_pass().expect("a pass");
 	let space = holder.space;
 	let synced = session
-		.sync(&mut holder, vec![space], &mut |_, _, _| true)
+		.sync(&mut holder, vec![space], Vec::new(), &mut |_, _, _| true)
 		.expect("syncs");
 	assert_eq!(synced.mailbox, token.mailbox);
 	assert_eq!(synced.logs.len(), 1);

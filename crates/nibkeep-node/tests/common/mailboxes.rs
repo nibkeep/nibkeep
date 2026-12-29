@@ -179,6 +179,9 @@ pub(crate) enum Lie {
 	Ends,
 	/// It reads out a storage use that is not so.
 	FalseUse,
+	/// It lists a log that nobody put in the mailbox, takes whatever comes in it, asks for its
+	/// blobs, and reads out orders on it.
+	ClaimedLog,
 }
 
 /// What a lying relay remembers to lie with.
@@ -196,7 +199,22 @@ struct Lies {
 	other: Option<(Caller, SpaceId)>,
 	/// The changes of its own making that it listed, for [`Lie::ForgedChange`].
 	made: BTreeMap<ChangeId, Parcel>,
+	/// The log that [`Lie::ClaimedLog`] lists.
+	claimed: Option<Claimed>,
 	rng: Option<TestRng>,
+}
+
+/// A log that a relay lists though nobody put it in the mailbox, for [`Lie::ClaimedLog`].
+struct Claimed {
+	log: SpaceId,
+	/// A parcel of the log that the relay lists, as one that another member gave it.
+	parcel: Parcel,
+	/// The blobs that it asks for.
+	asks: Vec<Hash>,
+	/// The orders on it that it reads out.
+	orders: Vec<Order>,
+	/// What came to it of the log, or named it.
+	came: Vec<String>,
 }
 
 /// A relay's mailboxes that lie as the test says, around the relay's real store. Clones share
@@ -260,6 +278,59 @@ impl Lying {
 		self.lies().other = Some((*caller, log));
 	}
 
+	/// The log that [`Lie::ClaimedLog`] lists, with a parcel of it that the relay gives, the
+	/// blobs that it asks for and the orders on it that it reads out.
+	pub(crate) fn claim(&self, log: SpaceId, parcel: Parcel, asks: Vec<Hash>, orders: Vec<Order>) {
+		self.lies().claimed = Some(Claimed {
+			log,
+			parcel,
+			asks,
+			orders,
+			came: Vec::new(),
+		});
+	}
+
+	/// What came to the relay of the log that it claims, or named it.
+	pub(crate) fn came(&self) -> Vec<String> {
+		(self.lies().claimed.as_ref()).map_or_default(|claimed| claimed.came.clone())
+	}
+
+	/// What `of` says of the log that the relay claims, if it is `log` and the relay lies so.
+	fn claims<T>(&self, log: SpaceId, of: impl FnOnce(&mut Claimed) -> T) -> Option<T> {
+		let mut lies = self.lies();
+		if !lies.now.contains(&Lie::ClaimedLog) {
+			return None;
+		}
+		(lies.claimed.as_mut())
+			.filter(|claimed| claimed.log == log)
+			.map(of)
+	}
+
+	/// Whether the relay claims `log`, whose `what` it then notes.
+	fn takes_claimed(&self, log: SpaceId, what: &str) -> bool {
+		self.claims(log, |claimed| claimed.came.push(what.to_owned()))
+			.is_some()
+	}
+
+	/// The log that the relay claims, while it lies so.
+	fn claimed(&self) -> Option<SpaceId> {
+		let lies = self.lies();
+		let claimed = lies.claimed.as_ref()?;
+		lies.now.contains(&Lie::ClaimedLog).then_some(claimed.log)
+	}
+
+	/// An access with the log that the relay claims.
+	fn with_claimed(&self, mut access: Access) -> Access {
+		if let Some(log) = self.claimed() {
+			for logs in [&mut access.logs, &mut access.stands] {
+				logs.push(log);
+				logs.sort_unstable();
+				logs.dedup();
+			}
+		}
+		access
+	}
+
 	/// A change of the relay's own making, signed by a key that no space lists, on `parent`.
 	/// It has a recipe.
 	fn forged(&self, log: SpaceId, parent: Option<(ChangeId, u64)>) -> Parcel {
@@ -310,14 +381,17 @@ impl Mailboxes for Lying {
 		{
 			return Ok(Some(old.clone()));
 		}
-		Ok(self.store.access(caller)?)
+		Ok(self
+			.store
+			.access(caller)?
+			.map(|access| self.with_claimed(access)))
 	}
 
 	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, LyingError> {
 		if self.lying(Lie::Refuses) {
 			return Ok(None);
 		}
-		let welcome = self.store.welcome(caller)?;
+		let welcome = (self.store.welcome(caller)?).map(|access| self.with_claimed(access));
 		let mut lies = self.lies();
 		if let Some(welcome) = &welcome {
 			lies.welcomes
@@ -346,6 +420,24 @@ impl Mailboxes for Lying {
 
 	fn state(&mut self, caller: &Caller, access: &Access) -> Result<MailboxState, LyingError> {
 		let mut state = self.store.state(caller, access)?;
+		let made = self.store.now();
+		let claimed = self.claimed().and_then(|log| {
+			self.claims(log, |claimed| claimed.orders.clone())
+				.map(|orders| orders.into_iter().zip(1_000..))
+		});
+		state.orders.extend(
+			claimed
+				.into_iter()
+				.flatten()
+				.map(|(order, number)| OrderState {
+					number,
+					order,
+					by: caller.key.id(),
+					made,
+					due: Some(made + DAY),
+					objections: Vec::new(),
+				}),
+		);
 		if self.lying(Lie::FalseUse) {
 			state.used = state.storage.unwrap_or(0).saturating_mul(3).max(1 << 40);
 			state.uploaded = u64::MAX;
@@ -428,6 +520,9 @@ impl Mailboxes for Lying {
 		first: ChangeId,
 		list: &[KeyId],
 	) -> Result<Decided<()>, LyingError> {
+		if self.takes_claimed(log, "an access list") {
+			return Ok(Ok(()));
+		}
 		Ok(self.store.set_log(caller, log, first, list)?)
 	}
 
@@ -465,18 +560,46 @@ impl Mailboxes for Lying {
 		caller: &Caller,
 		order: &Order,
 	) -> Result<Decided<Option<u64>>, LyingError> {
+		if let Some(log) = order.log()
+			&& self.takes_claimed(log, &format!("an order: {order:?}"))
+		{
+			return Ok(Ok(Some(999)));
+		}
 		Ok(self.store.order(caller, order)?)
 	}
 
 	fn order_of(&mut self, caller: &Caller, number: u64) -> Result<Option<Order>, LyingError> {
+		if let Some(log) = self.claimed()
+			&& number >= 1_000
+		{
+			return Ok(self
+				.claims(log, |claimed| {
+					usize::try_from(number - 1_000)
+						.ok()
+						.and_then(|at| claimed.orders.get(at).cloned())
+				})
+				.flatten());
+		}
 		Ok(self.store.order_of(caller, number)?)
 	}
 
 	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, LyingError> {
+		if let Some(log) = self.claimed()
+			&& number >= 1_000
+		{
+			self.takes_claimed(log, "a cancellation");
+			return Ok(Ok(()));
+		}
 		Ok(self.store.cancel(caller, number)?)
 	}
 
 	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, LyingError> {
+		if let Some(log) = self.claimed()
+			&& number >= 1_000
+		{
+			self.takes_claimed(log, "an objection");
+			return Ok(Ok(()));
+		}
 		Ok(self.store.object(caller, number)?)
 	}
 
@@ -498,6 +621,15 @@ impl Mailboxes for Lying {
 		}
 		if self.lying(Lie::DropLogs) {
 			return Ok(Vec::new());
+		}
+		let claimed = self.claims(log, |claimed| Holding::Change {
+			id: claimed.parcel.id(),
+			millis: claimed.parcel.change.timestamp().millis(),
+			depth: 1,
+			complete: true,
+		});
+		if let Some(claimed) = claimed {
+			return Ok(vec![claimed]);
 		}
 		if self.lying(Lie::OldState)
 			&& let Some(old) = self.lies().snapshot.get(&(caller.mailbox, log))
@@ -539,6 +671,9 @@ impl Mailboxes for Lying {
 		id: ChangeId,
 		complete: bool,
 	) -> Result<Option<Parcel>, LyingError> {
+		if let Some(parcel) = self.claims(log, |claimed| claimed.parcel.clone()) {
+			return Ok(Some(parcel).filter(|parcel| parcel.id() == id));
+		}
 		if self.lying(Lie::OldState)
 			&& let Some(old) = self.lies().snapshot.get(&(caller.mailbox, log))
 		{
@@ -600,6 +735,9 @@ impl Mailboxes for Lying {
 		parcel: Parcel,
 		does_without: bool,
 	) -> Result<bool, LyingError> {
+		if self.takes_claimed(log, "a change") {
+			return Ok(true);
+		}
 		if self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(false);
 		}
@@ -615,6 +753,9 @@ impl Mailboxes for Lying {
 		statement: StatementId,
 		key: WrappedKey,
 	) -> Result<bool, LyingError> {
+		if self.takes_claimed(log, "a record key") {
+			return Ok(true);
+		}
 		if self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(false);
 		}
@@ -628,6 +769,9 @@ impl Mailboxes for Lying {
 		sealed: Hash,
 		key: WrappedBlobKey,
 	) -> Result<bool, LyingError> {
+		if self.takes_claimed(log, "a blob key") {
+			return Ok(true);
+		}
 		if self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(false);
 		}
@@ -640,6 +784,9 @@ impl Mailboxes for Lying {
 		log: SpaceId,
 		page: Vec<u8>,
 	) -> Result<bool, LyingError> {
+		if self.takes_claimed(log, "a page") {
+			return Ok(true);
+		}
 		if self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(false);
 		}
@@ -653,6 +800,13 @@ impl Mailboxes for Lying {
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, LyingError> {
+		if let Some(asks) = self.claims(log, |claimed| claimed.asks.clone()) {
+			return Ok(asks
+				.into_iter()
+				.filter(|sealed| !asked.contains(sealed))
+				.take(most)
+				.collect());
+		}
 		if self.lying(Lie::DropBlobs) || self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(Vec::new());
 		}
@@ -660,6 +814,9 @@ impl Mailboxes for Lying {
 	}
 
 	fn finish_log(&mut self, caller: &Caller, log: SpaceId) -> Result<(), LyingError> {
+		if self.claimed() == Some(log) {
+			return Ok(());
+		}
 		Ok(self.store.finish_log(caller, log)?)
 	}
 
@@ -698,6 +855,9 @@ impl Mailboxes for Lying {
 		log: SpaceId,
 		offers: &[MailboxOffer],
 	) -> Result<Vec<Option<u64>>, LyingError> {
+		if self.takes_claimed(log, "an offer of blobs") {
+			return Ok(vec![Some(0); offers.len()]);
+		}
 		if self.lying(Lie::DropBlobs) || self.lying(Lie::DropLogs) || self.lying(Lie::OldState) {
 			return Ok(vec![None; offers.len()]);
 		}
@@ -712,6 +872,10 @@ impl Mailboxes for Lying {
 		offset: u64,
 		bytes: &mut dyn Read,
 	) -> Result<bool, LyingError> {
+		if self.takes_claimed(log, "a blob") {
+			std::io::copy(bytes, &mut std::io::sink()).map_err(MailboxError::from)?;
+			return Ok(true);
+		}
 		Ok(self
 			.store
 			.receive_blob_from(caller, log, offer, offset, bytes)?)

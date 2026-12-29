@@ -3054,7 +3054,7 @@ impl Run {
 			}
 			let made = ask(&mut session, &request, personal, first)?;
 			let mut keeps = |_: SpaceId, _: &Hash, size: u64| size <= DEFAULT_KEPT;
-			let synced = session.sync(&mut holder, vec![personal], &mut keeps)?;
+			let synced = session.sync(&mut holder, vec![personal], Vec::new(), &mut keeps)?;
 			Ok((made, synced))
 		});
 		drop(holder);
