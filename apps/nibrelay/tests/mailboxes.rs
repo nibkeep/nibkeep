@@ -149,7 +149,7 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	assert_eq!(link.at, format!("localhost:{port}"));
 	assert_eq!(link.token.plan, Plan::lasting(3 << 29));
 	assert!(link.token.verify());
-	assert_eq!(link.token.issuer, link.relay);
+	assert_eq!([link.token.issuer, link.token.relay], [link.relay; 2]);
 	let told = String::from_utf8_lossy(&made.stderr);
 	assert!(
 		told.starts_with("A link for a mailbox of 1.5 GiB with forwarding, without end, "),
@@ -192,6 +192,27 @@ fn a_relay_with_mailboxes_makes_links_that_open_them_and_lists_them() {
 	restarts_as_it_was(running, &arguments, &endpoint);
 }
 
+/// A token that names another relay renews no plan here, though the relay's own key signed it.
+fn a_token_for_another_relay_renews_nothing(
+	folder: &str,
+	relay: &Ed25519SigningKey,
+	mailbox: MailboxId,
+) {
+	let plan = Plan::lasting(3 << 30);
+	let elsewhere = Token::sign_plan(relay, &[9; 32], mailbox, 3, plan, u64::MAX);
+	let refused = run_with_input(
+		&["mailbox", "renew", "--mailboxes", folder],
+		&[],
+		&elsewhere.to_text(),
+	);
+	assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+	assert_eq!(
+		String::from_utf8_lossy(&refused.stdout),
+		format!("{mailbox}: the token is for another relay\n"),
+		"{refused:?}"
+	);
+}
+
 /// The operator renews the plan of `mailbox` with a later token, sets it, lists its use, and
 /// lists a service's key as an issuer, while the relay runs.
 fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
@@ -201,6 +222,7 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 		.try_into()
 		.expect("32 bytes");
 	let relay = Ed25519SigningKey::from_bytes(&secret);
+	let endpoint = *relay.verifying_key().as_bytes();
 	// 2100-01-01 at midnight in UTC.
 	let ends = 4_102_444_800_000;
 	let plan = Plan {
@@ -208,7 +230,7 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 		forwards: false,
 		ends: Some(ends),
 	};
-	let later = Token::sign_plan(&relay, mailbox, 2, plan, u64::MAX);
+	let later = Token::sign_plan(&relay, &endpoint, mailbox, 2, plan, u64::MAX);
 	let input = format!("{}\n\nnot a token\n{}\n", later.to_text(), later.to_text());
 	let renewed = run_with_input(&["mailbox", "renew", "--mailboxes", &folder], &[], &input);
 	assert_eq!(renewed.status.code(), Some(1), "{renewed:?}");
@@ -226,9 +248,11 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 		"{renewed:?}"
 	);
 
+	a_token_for_another_relay_renews_nothing(&folder, &relay, mailbox);
+
 	// A token of another key renews nothing: its issuer is not listed.
 	let other = Ed25519SigningKey::from_bytes(&[9; 32]);
-	let foreign = Token::sign_plan(&other, mailbox, 3, plan, u64::MAX);
+	let foreign = Token::sign_plan(&other, &endpoint, mailbox, 3, plan, u64::MAX);
 	let refused = run_with_input(
 		&["mailbox", "renew", "--mailboxes", &folder],
 		&[],

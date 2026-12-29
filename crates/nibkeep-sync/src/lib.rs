@@ -184,6 +184,7 @@ pub mod fuzzing {
 		};
 		let forwarding = Token::sign_plan(
 			relay,
+			&link.relay,
 			token.mailbox,
 			2,
 			Plan::forwarding(),

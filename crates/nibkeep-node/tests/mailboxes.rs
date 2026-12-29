@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nibkeep_base::{Hash, MailboxId, SpaceId, StatementId};
+use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_model::{
 	FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, ValueKind,
 };
 use nibkeep_net::testing::TestMailbox;
-use nibkeep_node::mailbox::{MailboxSession, MailboxState, Mailboxes as _, Order, Plan};
+use nibkeep_node::mailbox::{MailboxSession, MailboxState, Mailboxes as _, Order, Plan, Token};
 use nibkeep_node::{
 	Address, DEFAULT_KEPT, ForwardsAlone, HeldUntil, Library, LinkKind, MailboxAsk, MailboxRecord,
 	MailboxSyncedWith, MemberRole, NetworkOptions, NodeError, PlanEnded, Relay, Syncing, Unlocker,
@@ -1447,13 +1448,25 @@ fn a_link_that_the_relay_refuses_is_told_as_such() {
 	let mut phone = user_library("Ada", "phone", &mut rng);
 	let mut other = user_library("Bob", "phone", &mut rng);
 	let relay = TestMailbox::start(&[32; 32]);
-	// Another relay, whose tokens this one does not take, as its operator lists no issuer.
-	let stranger = TestMailbox::start(&[33; 32]);
-	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
 	let (mailbox, link) = mailbox_link(&relay, 32);
+	// A service, whose tokens the relay does not take, as its operator lists no issuer.
+	let stranger = Ed25519SigningKey::from_bytes(&[33; 32]);
+	let of_the_stranger = |serial, storage| {
+		let plan = Plan::lasting(storage);
+		let token = Token::sign_plan(
+			&stranger,
+			&relay.endpoint(),
+			mailbox,
+			serial,
+			plan,
+			u64::MAX,
+		);
+		relay.link(token)
+	};
+	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
 
 	// Of an issuer that the relay does not take.
-	let unlisted = relay.link(stranger.token(mailbox, 1 << 30));
+	let unlisted = of_the_stranger(1, 1 << 30);
 	// Opened by another person's device.
 	let (_, taken) = mailbox_link(&relay, 33);
 	open(&mut other, &taken, DEFAULT_KEPT, &mut rng);
@@ -1480,7 +1493,7 @@ fn a_link_that_the_relay_refuses_is_told_as_such() {
 	// A renewal that the relay refuses is told alike.
 	let (_, link) = mailbox_link(&relay, 32);
 	open(&mut phone, &link, DEFAULT_KEPT, &mut rng);
-	let renewal = relay.link(stranger.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	let renewal = of_the_stranger(2, 2 << 30);
 	let refused = renew_mailbox(&mut phone, &network, &renewal, &now).expect_err("refuses");
 	assert!(
 		matches!(refused, NodeError::MailboxLinkRefused(_)),
@@ -1735,13 +1748,27 @@ fn a_mailbox_moved_to_another_relay_is_synced_there_once_its_records_name_it() {
 	// The laptop, which syncs only with the mailbox, learns of the move at the old relay.
 	through_mailboxes(&mut laptop, now() + 5_000);
 	assert_eq!(the_mailbox(&laptop).relay, new.endpoint());
-	// A renewal link that still names the old relay renews the plan at the new one, which
-	// takes the old relay's tokens.
-	let renewal = old.link(old.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	// The new relay takes the tokens of the plan's issuer, but only those that are for itself:
+	// a renewal link for the old relay renews nothing any more, and the phone says so.
+	let issuer = Ed25519SigningKey::from_bytes(&[22; 32]);
+	assert_eq!(issuer.verifying_key().as_bytes(), &old.endpoint());
 	assert!(store.trust(&old.endpoint()).expect("lists"));
+	let outdated = old.link(old.plan_token(mailbox, 2, Plan::lasting(3 << 30)));
+	let renewal = new.link(Token::sign_plan(
+		&issuer,
+		&new.endpoint(),
+		mailbox,
+		2,
+		Plan::lasting(2 << 30),
+		u64::MAX,
+	));
 	// From then on both sync at the new one, as the old one keeps the mailbox no more.
 	drop(old);
 	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
+	assert!(matches!(
+		renew_mailbox(&mut phone, &network, &outdated, &now),
+		Err(NodeError::WhichMailbox(_))
+	));
 	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
 	assert_eq!(state.storage, Some(2 << 30));
 	drop(network);

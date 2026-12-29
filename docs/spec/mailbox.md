@@ -1,12 +1,14 @@
 # Mailboxes
 
-- **Version:** 4
+- **Version:** 5
 
 Version 2 gives each mailbox a plan, which its token sets and a newer token renews: its storage limit, whether the relay forwards for its replicas, and when it ends (section 3). Tokens may be signed by keys that the relay's operator trusts, besides the relay's own. Its tokens and its state are of another form than version 1's, which no release had, so the protocol keeps its name.
 
 Version 3 takes the rights to change anything from a replica's key as soon as an owner device takes it off, and orders the owner devices by age, so that of two that take each other off the older stays (section 5); lets a plan forward alone, with a mailbox that keeps nothing (section 3); and keeps a recovery file, by which a new replica whose person has a recovery code becomes an owner device (section 8). Its tokens, its state, its answer to a hello and the order of the owner devices are of another form than version 2's, which no release had either, so the protocol keeps its name again.
 
 Version 4 takes the recipes of files' versions ([Files and folders](files.md#5-where-a-content-comes-from)). A change is complete only with the recipe that its header names, and an order releases the recipes that a pack replaced (sections 5 and 6). A replica may offer a blob that the relay did not ask for, which keeps a temporary file for longer or brings back one that went (sections 4 and 5). No release had version 3, so the protocol keeps its name once more.
+
+Version 5 has a token name the relay that it is for, so that it opens or renews a mailbox there alone (section 3). Its tokens are of another form than version 4's, which no release had, so the protocol keeps its name again.
 
 This specification describes mailboxes: stores on a relay, which hold no keys, where replicas leave the sealed changes and blobs of their spaces for each other, so that replicas that are never online at the same time still sync. It gives the protocol `nibkeep/mailbox/1`, what a mailbox takes and keeps, and what it destroys and when. What replicas do with a mailbox is in [Sync](sync.md#8-mailboxes), and where a space names its mailbox is in [Identity](identity.md#12-mailboxes). The [technical design](../Technical-design.md#109-mailboxes) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md).
 
@@ -41,23 +43,24 @@ The relay answers at most 64 connections at once, at most 2 from one endpoint, a
 
 ## 3. Tokens and links
 
-A mailbox is opened with a *token*, which an issuer signs and the person who is to own the mailbox gets as a link. The token is the canonical encoding of `[2, issuer, mailbox, serial, storage, forwards, until, ends, signature]`:
+A mailbox is opened with a *token*, which an issuer signs and the person who is to own the mailbox gets as a link. The token is the canonical encoding of `[3, issuer, relay, mailbox, serial, storage, forwards, until, ends, signature]`:
 
 | Item | Content |
 | --- | --- |
-| `2` | The token's version |
+| `3` | The token's version |
 | `issuer` | The public Ed25519 key, 32 bytes, that signs the token: the relay's endpoint key, or a key that the relay's operator lists as an issuer |
+| `relay` | The endpoint ID, 32 bytes, of the relay that the token is for |
 | `mailbox` | The mailbox ID, which the issuer draws for a new mailbox |
 | `serial` | A number that orders the issuer's tokens for the mailbox: a later token has a higher one |
 | `storage` | The mailbox's storage limit, in bytes, or `null` for a mailbox that keeps nothing |
 | `forwards` | `true` if the relay forwards for the mailbox's replicas where it forwards only for those listed (section 7). A token whose `storage` is `null` and whose `forwards` is `false` gives nothing, and does not read |
 | `until` | The milliseconds since 1970 after which the token works no more |
 | `ends` | The milliseconds since 1970 at which the mailbox's plan ends, or `null` for a plan without end |
-| `signature` | An Ed25519 signature ([Cryptography](crypto.md#4-signatures)) by the issuer, with the context `nibkeep 2026-12 mailbox token`, of the canonical encoding of `[2, issuer, mailbox, serial, storage, forwards, until, ends]` |
+| `signature` | An Ed25519 signature ([Cryptography](crypto.md#4-signatures)) by the issuer, with the context `nibkeep 2026-12 mailbox token`, of the canonical encoding of `[3, issuer, relay, mailbox, serial, storage, forwards, until, ends]` |
 
-The link is `nibkeep:mailbox/ENDPOINT?at=ENTRY&token=TOKEN`: `ENDPOINT` is the relay's endpoint ID in z-base-32, in lowercase, as in a pairing link ([Sync](sync.md#2-pairing)); `ENTRY` is the host and port of the relay's endpoint, an address as a replica states one ([Sync](sync.md#1-connections)), percent-encoded where a URI's query needs it; `TOKEN` is the token in base64url without padding. A reader skips other parameters.
+The link is `nibkeep:mailbox/ENDPOINT?at=ENTRY&token=TOKEN`: `ENDPOINT` is the relay's endpoint ID, the token's `relay`, in z-base-32, in lowercase, as in a pairing link ([Sync](sync.md#2-pairing)); `ENTRY` is the host and port of the relay's endpoint, an address as a replica states one ([Sync](sync.md#1-connections)), percent-encoded where a URI's query needs it; `TOKEN` is the token in base64url without padding. A reader skips other parameters.
 
-**Which tokens work.** The relay takes a token whose issuer is its own endpoint key or one that its operator lists, whose signature checks, whose time `until` has not passed, and whose plan has not ended. Its operator may list keys of a service that sells plans, which signs tokens for the people who pay, so that the relay checks a token by itself and the service sees no connection.
+**Which tokens work.** The relay takes a token whose `relay` is its own endpoint ID, whose issuer is its own endpoint key or one that its operator lists, whose signature checks, whose time `until` has not passed, and whose plan has not ended. Its operator may list keys of a service that sells plans, which signs tokens for the people who pay, so that the relay checks a token by itself and the service sees no connection. Several relays may list one issuer: a token works at the one that it names alone, so that a plan paid for once opens no mailbox at the others. Once a mailbox moved to another relay, only a token for that relay renews its plan.
 
 **Opening.** A token is a secret until it is used: whoever presents it first becomes the mailbox's owner. A token for a mailbox that the relay does not keep, and did not close, opens it for the replica that presents it, which becomes its first owner device. The mailbox's plan is then the token's: its storage limit, whether the relay forwards for its replicas, and its end; the relay keeps the token's issuer and serial with the plan.
 

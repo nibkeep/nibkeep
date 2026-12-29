@@ -991,15 +991,15 @@ pub fn open_mailbox(
 
 /// Renews the plan of a mailbox of the person's own with the token that `link` carries, as
 /// the relay's operator or a service that sells plans gives it: presents it to the mailbox
-/// as an owner device, where this device uses it, whichever relay the link names, and reads
-/// the mailbox's state then. The relay renews the plan if the
+/// as an owner device, and reads the mailbox's state then. The relay renews the plan if the
 /// plan's issuer signed the token and its serial is higher; a token that it already took
 /// changes nothing.
 ///
 /// # Errors
 ///
 /// Returns [`NodeError::WhichMailbox`] if this device uses no mailbox of the person's own
-/// that the link names, [`NodeError::OwnersOnly`] if the mailbox does not answer this
+/// that the link names, or uses it at another relay than the one that the token is for, as
+/// after a move, [`NodeError::OwnersOnly`] if the mailbox does not answer this
 /// replica as an owner device, [`NodeError::NotReached`] if the relay was not reached, and
 /// [`NodeError::MailboxLinkRefused`] if the relay refuses the token, as one that expired or of
 /// another issuer.
@@ -1009,7 +1009,6 @@ pub fn renew_mailbox(
 	link: &MailboxLink,
 	now: &dyn Fn() -> u64,
 ) -> Result<MailboxState, NodeError> {
-	// By its ID alone: the link may name the relay where the mailbox was before a move.
 	let Some(used) = library
 		.mailboxes_in_use()?
 		.into_iter()
@@ -1020,6 +1019,13 @@ pub fn renew_mailbox(
 			link.token.mailbox
 		)));
 	};
+	if link.token.relay != used.relay {
+		return Err(NodeError::WhichMailbox(format!(
+			"the link renews your mailbox {} at another relay than {}, where you use it: if the \
+			 mailbox moved, ask whoever gave you the link for one for the new relay",
+			used.mailbox, used.at
+		)));
+	}
 	let mut connection = network.reach_mailbox(used.relay, &used.at)?;
 	let renewed = (|| -> Result<MailboxState, NodeError> {
 		let mut session = present_link(library, &mut connection, (link, &used.at), now)?;

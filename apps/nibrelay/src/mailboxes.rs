@@ -416,12 +416,10 @@ fn link(folder: &Path, plan: Plan, days: u16, at: Option<String>) -> Result<(), 
 	getrandom::fill(&mut bytes).map_err(|error| Fault::Failed(error.to_string()))?;
 	let key = Ed25519SigningKey::from_bytes(&secret);
 	let expires = now().saturating_add(u64::from(days) * DAY);
-	let token = Token::sign_plan(&key, MailboxId::from_random_bytes(bytes), 1, plan, expires);
-	let link = MailboxLink {
-		relay: *key.verifying_key().as_bytes(),
-		at,
-		token,
-	};
+	let relay = *key.verifying_key().as_bytes();
+	let mailbox = MailboxId::from_random_bytes(bytes);
+	let token = Token::sign_plan(&key, &relay, mailbox, 1, plan, expires);
+	let link = MailboxLink { relay, at, token };
 	println!("{link}");
 	line(&format!(
 		"A link for a mailbox of {}, which opens one until {} UTC. Whoever uses it first owns the mailbox: give it to its owner alone.",
@@ -560,6 +558,10 @@ fn renew(folder: &Path, input: impl std::io::BufRead) -> Result<(), Fault> {
 			Renewal::NotWorking => {
 				refused += 1;
 				"the token does not work: its issuer is not listed, its signature does not check, or its time is over".to_owned()
+			}
+			Renewal::OtherRelay => {
+				refused += 1;
+				"the token is for another relay".to_owned()
 			}
 			Renewal::OtherIssuer => {
 				refused += 1;

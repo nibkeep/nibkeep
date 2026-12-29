@@ -524,7 +524,14 @@ where
 		forwards: true,
 		ends: Some(ends),
 	};
-	let token = Token::sign_plan(&f.relay, f.mailbox, 2, plan, start() + 20 * DAY);
+	let token = Token::sign_plan(
+		&f.relay,
+		f.relay.verifying_key().as_bytes(),
+		f.mailbox,
+		2,
+		plan,
+		start() + 20 * DAY,
+	);
 	note(
 		"renew by a replica that is no owner",
 		format!("{:?}", mailboxes.open(&token, &listed_one)),
@@ -579,7 +586,14 @@ where
 		"ended gives",
 		format!("{:?}", listed(mailboxes, &owner, f.space)),
 	);
-	let later = Token::sign_plan(&f.relay, f.mailbox, 3, Plan::lasting(1 << 30), ends + DAY);
+	let later = Token::sign_plan(
+		&f.relay,
+		f.relay.verifying_key().as_bytes(),
+		f.mailbox,
+		3,
+		Plan::lasting(1 << 30),
+		ends + DAY,
+	);
 	note("renewed", format!("{:?}", mailboxes.open(&later, &owner)));
 	note("renewed state", plan_state(mailboxes, &listed_one));
 }
@@ -754,7 +768,14 @@ where
 		format!("{held:?}")
 	};
 	let mut renew = |mailboxes: &mut M, serial, plan| {
-		let token = Token::sign_plan(&f.relay, f.mailbox, serial, plan, from + 60 * DAY);
+		let token = Token::sign_plan(
+			&f.relay,
+			f.relay.verifying_key().as_bytes(),
+			f.mailbox,
+			serial,
+			plan,
+			from + 60 * DAY,
+		);
 		note("renew", format!("{:?}", mailboxes.open(&token, &owner)));
 	};
 	renew(mailboxes, 4, Plan::forwarding());
@@ -774,6 +795,7 @@ where
 	note("emptied", holds(mailboxes));
 	let token = Token::sign_plan(
 		&f.relay,
+		f.relay.verifying_key().as_bytes(),
 		f.mailbox,
 		5,
 		Plan::lasting(1 << 30),

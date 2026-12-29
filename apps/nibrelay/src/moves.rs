@@ -154,7 +154,7 @@ pub(crate) fn run(
 			if let Some((issuer, false)) = issuer {
 				let _ = write!(
 					text,
-					" Its plan is of tokens of {}, which this relay does not take: list that key with `nibrelay mailbox issuer add`, so that its tokens renew the plan here, or set the plan with `nibrelay mailbox plan`.",
+					" Its plan is of tokens of {}, which this relay does not take: if a service signs them, list that key with `nibrelay mailbox issuer add`, so that the tokens that it signs for this relay renew the plan, or else set the plan with `nibrelay mailbox plan`.",
 					z_base_32(&issuer)
 				);
 			}

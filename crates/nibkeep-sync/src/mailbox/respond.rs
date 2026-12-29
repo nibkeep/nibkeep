@@ -214,8 +214,8 @@ pub trait Mailboxes {
 		Ok(false)
 	}
 
-	/// Whether `token`, whose issuer the relay trusts and whose signature and time checked,
-	/// works for `caller` ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)):
+	/// Whether `token`, which is for this relay, whose issuer the relay trusts and whose
+	/// signature and time checked, works for `caller` ([Mailboxes, section 3](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#3-tokens-and-links)):
 	/// it opens a mailbox that the relay does not keep and did not close, for the replica
 	/// that presents it, which becomes its first owner device, with the token's plan; and it
 	/// works for an owner device of a mailbox that the relay keeps, if its issuer is the
@@ -618,6 +618,7 @@ fn respond_with<T: Transport, M: Mailboxes>(
 			let trusted = token.issuer == transport.own_endpoint()
 				|| mailboxes.trusts(&token.issuer).map_err(SyncError::holder)?;
 			let works = trusted
+				&& token.relay == transport.own_endpoint()
 				&& token.verify()
 				&& token.works_at(mailboxes.now())
 				&& mailboxes.open(&token, &caller).map_err(SyncError::holder)?;
