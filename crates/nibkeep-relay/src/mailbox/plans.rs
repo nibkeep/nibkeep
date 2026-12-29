@@ -44,6 +44,8 @@ pub enum Renewal {
 	/// The token does not work: its issuer is neither the relay's endpoint key nor one that
 	/// the operator lists, its signature does not check, its time passed, or its plan ended.
 	NotWorking,
+	/// The token is for another relay.
+	OtherRelay,
 	/// Another issuer signs the mailbox's plan.
 	OtherIssuer,
 }
@@ -301,6 +303,9 @@ impl MailboxStore {
 			let trusted = token.issuer == *relay || trusts(db, &token.issuer)?;
 			if !(trusted && token.verify() && token.works_at(now)) {
 				return Ok(Renewal::NotWorking);
+			}
+			if token.relay != *relay {
+				return Ok(Renewal::OtherRelay);
 			}
 			let mailbox = token.mailbox.as_bytes();
 			let Some(row) = plan(db, mailbox)? else {

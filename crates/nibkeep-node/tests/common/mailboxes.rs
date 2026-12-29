@@ -62,7 +62,14 @@ impl Relay {
 	/// A token for `mailbox` of `plan`, with `serial`, that expires a day after the relay's
 	/// clock.
 	pub(crate) fn plan_token(&self, mailbox: MailboxId, serial: u64, plan: Plan) -> Token {
-		Token::sign_plan(&self.key, mailbox, serial, plan, self.clock.now() + DAY)
+		Token::sign_plan(
+			&self.key,
+			&self.endpoint(),
+			mailbox,
+			serial,
+			plan,
+			self.clock.now() + DAY,
+		)
 	}
 
 	/// The link that gives `token`, at [`AT`].

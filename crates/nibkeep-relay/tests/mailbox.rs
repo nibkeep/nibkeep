@@ -2657,6 +2657,7 @@ impl World {
 	fn plan_token(&self, serial: u64, plan: Plan) -> Token {
 		Token::sign_plan(
 			&self.relay,
+			&self.relay_key(),
 			self.mailbox,
 			serial,
 			plan,
@@ -2721,8 +2722,24 @@ fn a_listed_issuers_tokens_work_but_renew_no_plan_of_another_issuer() {
 	// Another issuer signs no token of the plan's, listed or not.
 	let other = Ed25519SigningKey::from_bytes(&world.rng.bytes());
 	let issuer = *other.verifying_key().as_bytes();
-	let foreign = Token::sign_plan(&other, world.mailbox, 9, Plan::lasting(GIB), start() + DAY);
 	let relay = world.relay_key();
+	let signed = |key: &Ed25519SigningKey, relay: &[u8; 32]| {
+		Token::sign_plan(
+			key,
+			relay,
+			world.mailbox,
+			9,
+			Plan::lasting(9 * GIB),
+			start() + DAY,
+		)
+	};
+	let foreign = signed(&other, &relay);
+	// Nor does the plan's own issuer, in a token for another relay.
+	let elsewhere = signed(&world.relay, &issuer);
+	assert_eq!(
+		world.store.renew(&elsewhere, &relay).expect("renews"),
+		Renewal::OtherRelay
+	);
 	assert_eq!(
 		world.store.renew(&foreign, &relay).expect("renews"),
 		Renewal::NotWorking
@@ -2759,6 +2776,7 @@ fn a_listed_issuers_tokens_work_but_renew_no_plan_of_another_issuer() {
 	// A token of a mailbox that none opened renews nothing.
 	let unknown = Token::sign_plan(
 		&world.relay,
+		&relay,
 		MailboxId::from_bytes([3; 16]),
 		2,
 		Plan::lasting(GIB),

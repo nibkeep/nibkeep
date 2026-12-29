@@ -871,9 +871,9 @@ pub enum NodeError {
 	)]
 	NotAMailboxLink(String),
 	/// A relay, by its address, that refused the token of a mailbox's link: it expired,
-	/// another device opened the mailbox with it, the mailbox is closed, or the relay's
-	/// operator does not list its issuer, or it is not the issuer of the mailbox's plan. The
-	/// relay does not say which.
+	/// another device opened the mailbox with it, the mailbox is closed, it is for another
+	/// relay, or the relay's operator does not list its issuer, or it is not the issuer of the
+	/// mailbox's plan. The relay does not say which.
 	#[error(
 		"the relay at {0} refused this link: it may have expired, another device may have used it, its mailbox may be closed, or the relay takes no links from whoever made it; ask the relay's operator for a new one"
 	)]

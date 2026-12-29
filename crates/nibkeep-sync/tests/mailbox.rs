@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519Signature, Ed25519SigningKey, KeyId, ShortKey, SigningKey};
 use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
@@ -583,13 +584,20 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 	let relay = Relay::new(&mut rng);
 	let token = relay.token(&mut rng);
 	assert!(token.verify());
-	assert_eq!(token.issuer, relay.endpoint);
+	assert_eq!(
+		(token.issuer, token.relay),
+		(relay.endpoint, relay.endpoint)
+	);
 	assert_eq!(Token::from_bytes(&token.to_bytes()), Some(token));
-	// Another issuer, or any other term, does not check.
+	// Another issuer, another relay, or any other term, does not check.
 	let other = Relay::new(&mut rng);
 	for changed in [
 		Token {
 			issuer: other.endpoint,
+			..token
+		},
+		Token {
+			relay: other.endpoint,
 			..token
 		},
 		Token { serial: 2, ..token },
@@ -625,6 +633,7 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 	// A plan with an end reads back, and a token works until its time and its plan's end.
 	let ending = Token::sign_plan(
 		&other.key,
+		&relay.endpoint,
 		token.mailbox,
 		7,
 		Plan {
@@ -635,6 +644,10 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 		token.until,
 	);
 	assert!(ending.verify());
+	assert_eq!(
+		(ending.issuer, ending.relay),
+		(other.endpoint, relay.endpoint)
+	);
 	assert_eq!(Token::from_bytes(&ending.to_bytes()), Some(ending));
 	assert!(ending.works_at(token.until - DAY));
 	assert!(!ending.works_at(token.until - DAY / 2));
@@ -642,6 +655,17 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 	// As text, as a link carries it.
 	assert_eq!(Token::from_text(&token.to_text()), Some(token));
 	assert_eq!(Token::from_text("not a token"), None);
+	// One of the version before, which names no relay, does not read.
+	let Ok(Cbor::Array(mut items)) = cbor::decode(&token.to_bytes()) else {
+		panic!("a token is an array");
+	};
+	items[0] = 2_u8.to_cbor();
+	assert_eq!(
+		Token::from_bytes(&cbor::encode(&Cbor::Array(items.clone()))),
+		None
+	);
+	items.remove(2);
+	assert_eq!(Token::from_bytes(&cbor::encode(&Cbor::Array(items))), None);
 }
 
 #[test]
@@ -1626,7 +1650,14 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 		ends: Some(ends),
 	};
 	let token = |serial, storage, ends| {
-		Token::sign_plan(&issuer, mailbox, serial, plan(storage, ends), now + DAY)
+		Token::sign_plan(
+			&issuer,
+			&relay.endpoint,
+			mailbox,
+			serial,
+			plan(storage, ends),
+			now + DAY,
+		)
 	};
 	// An issuer that the relay does not list opens nothing.
 	let first_token = token(1, 1 << 30, now + 30 * DAY);
@@ -1663,6 +1694,7 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 	));
 	let own = Token::sign_plan(
 		&relay.key,
+		&relay.endpoint,
 		mailbox,
 		9,
 		plan(9 << 30, now + 90 * DAY),
@@ -1679,6 +1711,7 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 	// A token whose plan ended opens no mailbox.
 	let ended = Token::sign_plan(
 		&issuer,
+		&relay.endpoint,
 		MailboxId::from_random_bytes(rng.bytes()),
 		1,
 		plan(1 << 30, now),
@@ -1691,11 +1724,58 @@ fn a_token_of_an_issuer_that_the_relay_trusts_opens_a_mailbox_and_renews_its_pla
 }
 
 #[test]
+fn a_token_works_only_at_the_relay_that_it_names() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("one relay");
+	let second = Relay::new(&mut rng);
+	let issuer = Ed25519SigningKey::from_bytes(&rng.bytes());
+	for relay in [&relay, &second] {
+		relay.mailboxes.trust(*issuer.verifying_key().as_bytes());
+	}
+	let mailbox = MailboxId::from_random_bytes(rng.bytes());
+	let now = relay.mailboxes.now();
+	let token = |relay: &Relay, serial, storage| {
+		Token::sign_plan(
+			&issuer,
+			&relay.endpoint,
+			mailbox,
+			serial,
+			Plan::lasting(storage),
+			now + DAY,
+		)
+	};
+	let paid = token(&relay, 1, 1 << 30);
+	present(&relay, &mut rng, &mut owner, &paid).expect("opened");
+	// Both relays trust the issuer, but the plan is for the first alone: the second opens no
+	// mailbox for the device that has one there, nor for another.
+	for device in [&mut owner, &mut other] {
+		assert!(matches!(
+			present(&second, &mut rng, device, &paid),
+			Err(SyncError::Ended(Reason::Refused))
+		));
+	}
+	assert_eq!(second.mailboxes.plan(mailbox), None);
+	// Nor does a later token for the second renew the plan at the first.
+	assert!(matches!(
+		present(&relay, &mut rng, &mut owner, &token(&second, 2, 2 << 30)),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+	assert_eq!(relay.mailboxes.plan(mailbox), Some(Plan::lasting(1 << 30)));
+	// A relay's own key signs for no other relay either, where the other lists it.
+	second.mailboxes.trust(relay.endpoint);
+	let own = relay.token(&mut rng);
+	assert!(matches!(
+		present(&second, &mut rng, &mut other, &own),
+		Err(SyncError::Ended(Reason::Refused))
+	));
+}
+
+#[test]
 fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes() {
 	let (mut rng, relay, mut owner, mut other) = two_devices("plan ended");
 	let now = relay.mailboxes.now();
 	let token = Token::sign_plan(
 		&relay.key,
+		&relay.endpoint,
 		MailboxId::from_random_bytes(rng.bytes()),
 		1,
 		Plan {
@@ -1759,8 +1839,16 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 		ends: Some(ends),
 	};
 	let mailbox = MailboxId::from_random_bytes(rng.bytes());
-	let token =
-		|serial, ends, until| Token::sign_plan(&relay.key, mailbox, serial, plan(ends), until);
+	let token = |serial, ends, until| {
+		Token::sign_plan(
+			&relay.key,
+			&relay.endpoint,
+			mailbox,
+			serial,
+			plan(ends),
+			until,
+		)
+	};
 	open_with(
 		&relay,
 		&mut rng,
@@ -2047,7 +2135,8 @@ fn a_mailbox_that_keeps_nothing_has_its_replicas_forwarded_for_and_takes_nothing
 	let (mut rng, relay, mut owner, mut other) = two_devices("forwards alone");
 	let now = relay.mailboxes.now();
 	let id = MailboxId::from_random_bytes(rng.bytes());
-	let token = |serial, plan| Token::sign_plan(&relay.key, id, serial, plan, now + DAY);
+	let token =
+		|serial, plan| Token::sign_plan(&relay.key, &relay.endpoint, id, serial, plan, now + DAY);
 	open_with(&relay, &mut rng, &mut owner, &token(1, Plan::forwarding()));
 	relay.list(&mut rng, &mut owner, id, &[other.id()]);
 	let space = owner.spaces()[0];
@@ -2198,6 +2287,7 @@ fn a_recovery_code_works_past_the_plans_end_and_an_order_to_close() {
 	let code = rng.signing_key();
 	let token = Token::sign_plan(
 		&relay.key,
+		&relay.endpoint,
 		MailboxId::from_random_bytes(rng.bytes()),
 		1,
 		Plan {

@@ -142,6 +142,8 @@ Left the new records at the old relay too, for your devices that sync only throu
 
 It checks that the mailbox answers there first. Your other devices, and the members of the spaces that you share through it, sync with it there from their next sync. A space where another admin put your mailbox names the old relay until that admin moves it too, with the same command.
 
+A link that renews the plan works only at the relay that it was made for: after a move, ask for a new one.
+
 ## Pair and invite through the relay
 
 A relay that forwards only for the devices that its operator lists refuses a new device. A link to pair a device, or to invite someone to a space, carries a *guest pass* for an hour when its relay also keeps a mailbox that you use: the new device shows the pass to the relay, which then forwards for it. So `nib device pair --link` and `nib space invite --link` work through such a relay without asking its operator first ([Getting started](Getting-started.md#pair-away-from-home)).
