@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::entities::{display_name, knows};
 use super::places::LogChanges;
-use super::{Author, Library, Space, json, policies};
+use super::{Author, Library, Space, json};
 use crate::NodeError;
 use crate::rename::rename_new;
 
@@ -97,10 +97,9 @@ impl Library {
 		));
 		let _ = fs::remove_dir_all(&partial);
 		fs::create_dir_all(&partial).map_err(NodeError::file(&partial))?;
-		let device = self.info.device;
 		let written = open
 			.stored
-			.reading(|stored| Self::write_export(open, stored, (space, device), &partial, kind));
+			.reading(|stored| self.write_export(open, stored, space, &partial, kind));
 		let moved = written.and_then(|exported| {
 			if directory.exists() {
 				fs::remove_dir(directory).map_err(NodeError::file(directory))?;
@@ -122,13 +121,13 @@ impl Library {
 		moved
 	}
 
-	/// Writes an export of a space into a new, empty directory. The files that this device,
-	/// `device`, holds only where they were found are read from there, and checked against
-	/// their hashes.
+	/// Writes an export of a space into a new, empty directory. The files that this device
+	/// holds only where it found them are read from there, and checked against their hashes.
 	fn write_export(
+		&self,
 		open: &Space,
 		stored: &StoredLog,
-		(space, device): (SpaceId, EntityId),
+		space: SpaceId,
 		directory: &Path,
 		kind: ExportKind,
 	) -> Result<Exported, NodeError> {
@@ -171,7 +170,7 @@ impl Library {
 			let copied =
 				copy_blob((stored, &open.keys), hash, &path).and_then(|copied| match copied {
 					Some(sum) => Ok(Some(sum)),
-					None => copy_in_place(stored, device, hash, &path),
+					None => copy_in_place(&self.places_found(stored, space, hash), hash, &path),
 				});
 			match copied {
 				Ok(Some(sum)) => {
@@ -803,33 +802,34 @@ fn copy_blob(
 	file.finish().map(Some)
 }
 
-/// Where files that have or had a content were found on `device`: what is there now may be
-/// another content.
-pub(super) fn places_of(stored: &StoredLog, device: EntityId, content: &Hash) -> Vec<PathBuf> {
-	let state = stored.log().state();
-	let holding = state.storage().holding(content).unwrap_or_default();
-	let files: BTreeSet<EntityId> = (holding.into_iter())
-		.filter(|recorded| recorded.statement.field == CONTENT)
-		.map(|recorded| recorded.statement.entity)
-		.collect();
-	let origins = (files.into_iter()).filter_map(|file| policies::origins_of(state, file).ok());
-	(origins.flatten())
-		.filter(|(_, on, _)| *on == device)
-		.map(|(_, _, place)| PathBuf::from(place))
-		.collect()
+impl Library {
+	/// Where this device found files that have or had a content: what is there now may be
+	/// another content.
+	pub(super) fn places_found(
+		&self,
+		stored: &StoredLog,
+		space: SpaceId,
+		content: &Hash,
+	) -> Vec<PathBuf> {
+		let state = stored.log().state();
+		let holding = state.storage().holding(content).unwrap_or_default();
+		let files: BTreeSet<EntityId> = (holding.into_iter())
+			.filter(|recorded| recorded.statement.field == CONTENT)
+			.map(|recorded| recorded.statement.entity)
+			.collect();
+		(files.into_iter())
+			.filter_map(|file| self.found_here(space, file).ok())
+			.flatten()
+			.collect()
+	}
 }
 
 /// Copies into an export a file that this device holds only where it was found: from the
-/// first place on `device` that holds its content, as its hash tells while it is copied.
+/// first of `places` that holds its content, as its hash tells while it is copied.
 /// Returns its SHA-256 sum, or `None`, leaving nothing behind, if no place does.
-fn copy_in_place(
-	stored: &StoredLog,
-	device: EntityId,
-	hash: &Hash,
-	path: &Path,
-) -> io::Result<Option<String>> {
-	for place in places_of(stored, device, hash) {
-		let Ok(mut original) = File::open(&place) else {
+fn copy_in_place(places: &[PathBuf], hash: &Hash, path: &Path) -> io::Result<Option<String>> {
+	for place in places {
+		let Ok(mut original) = File::open(place) else {
 			continue;
 		};
 		if let Some(parent) = path.parent() {

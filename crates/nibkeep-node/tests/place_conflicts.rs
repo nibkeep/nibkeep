@@ -144,15 +144,14 @@ fn a_diff_of_an_edited_copy_of_a_merge_shows_the_edit_alone() {
 
 #[test]
 fn an_index_that_was_lost_finds_a_copy_of_a_merge_unchanged() {
-	let devices = edited_apart(
+	let mut devices = edited_apart(
 		"lost index of a merge",
 		2,
 		b"one, the laptop's\n\ntwo\n\nthree\n",
 		b"one\n\ntwo\n\nthree, the desk's\n",
 	);
 	devices.update(DESK);
-	std::fs::remove_file(devices.libraries[DESK].directory().join("places.sqlite"))
-		.expect("loses it");
+	devices.lose_index(DESK);
 	devices.assert_clean(DESK);
 }
 

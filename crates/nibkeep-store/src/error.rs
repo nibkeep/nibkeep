@@ -87,4 +87,19 @@ impl StoreError {
 			_ => false,
 		}
 	}
+
+	/// Whether the error says that an encrypted database is damaged: what is there is no
+	/// database, SQLite found it damaged, or a page of it does not decrypt.
+	#[must_use]
+	pub fn is_database_damage(&self) -> bool {
+		let Self::Database(error) = self else {
+			return false;
+		};
+		error.sqlite_error().is_some_and(|error| {
+			matches!(
+				error.code,
+				ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+			) || error.extended_code == rusqlite::ffi::SQLITE_IOERR_DATA
+		})
+	}
 }

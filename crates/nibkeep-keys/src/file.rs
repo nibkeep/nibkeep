@@ -430,6 +430,13 @@ impl KeyFile {
 	/// thrown away, such as one whose library was never finished. A file protected by
 	/// passphrases uses none.
 	pub fn discard(self) {
+		self.discard_of(|_| true);
+	}
+
+	/// Deletes the keystore keys that the file's compartments use, as [`KeyFile::discard`]
+	/// does, but only those of a service that `is_ours` names: a file read from a folder could
+	/// name any program's.
+	pub fn discard_of(self, is_ours: impl Fn(&str) -> bool) {
 		let entries = [Some(self.replica), self.secrets]
 			.into_iter()
 			.flatten()
@@ -437,7 +444,8 @@ impl KeyFile {
 				Protection::Keystore { service, account } => Some((service, account)),
 				Protection::Passphrase { .. } => None,
 			})
-			.chain(self.obsolete);
+			.chain(self.obsolete)
+			.filter(|(service, _)| is_ours(service));
 		for (service, account) in entries {
 			let _ = keyring_core::Entry::new(&service, &account)
 				.and_then(|entry| entry.delete_credential());

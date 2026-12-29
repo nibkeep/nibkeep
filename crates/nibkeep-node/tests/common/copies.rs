@@ -170,6 +170,27 @@ impl Devices {
 		self.libraries.insert(device, library);
 	}
 
+	/// Closes a device's library, deletes the index of its places, as a damaged disk or a
+	/// person may, and opens it again.
+	pub(crate) fn lose_index(&mut self, device: usize) {
+		let index = self.libraries[device].directory().join("places.sqlite");
+		self.while_closed(device, || {
+			for end in ["", "-wal", "-shm"] {
+				let file = PathBuf::from(format!("{}{end}", index.display()));
+				let _ = fs::remove_file(&file);
+				assert!(!file.exists(), "it is open somewhere");
+			}
+		});
+	}
+
+	/// Does something while a device's library is closed, and opens it again.
+	pub(crate) fn while_closed(&mut self, device: usize, does: impl FnOnce()) {
+		drop(self.libraries.remove(device));
+		does();
+		let library = self.open(device);
+		self.libraries.insert(device, library);
+	}
+
 	fn open(&self, device: usize) -> Library {
 		let passphrase = if device == LAPTOP {
 			"correct horse"

@@ -4,6 +4,8 @@
 //! ([`crate::keystore`]). A library is a folder that holds `.nib`, as `nib` keeps it, so
 //! that apps and `nib` use the same libraries.
 
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,8 +14,9 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::EntityId;
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_node::{
-	CONFIRMED_KEYSTORE_SERVICE, Joining, KEYSTORE_SERVICE, KeysError, Library, NetworkOptions,
-	NewLibrary, NewProtection, NodeError, PairingCode, Protection, Unlocker,
+	CONFIRMED_KEYSTORE_SERVICE, Joining, KEYSTORE_SERVICE, KeysError, Library, LockFile,
+	NetworkOptions, NewLibrary, NewProtection, NodeError, PairingCode, Protection,
+	REPLACED_LIBRARY, Unlocker,
 };
 use serde_json::{Value as Json, json};
 
@@ -25,9 +28,20 @@ use crate::{Failure, app, clock, syncing, take, wall_millis, wipe};
 /// The folder in a library's folder that holds what the library keeps.
 const LIBRARY_DATA: &str = ".nib";
 
-/// Where, in a library's folder, the library that joining another replaces waits until the
-/// new one is joined: it goes then, and comes back if joining fails.
-const REPLACED: &str = ".nib.replaced";
+/// The file in a library's directory that says that it is joined in place of the one set aside
+/// beside it, in [`REPLACED_LIBRARY`]: empty while joining, when that one comes back if joining
+/// is cut short, and [`JOINED`] once joined, when that one goes. The program that joins holds
+/// it locked. A folder of that name alone says nothing, as anything can bring one, such as an
+/// archive unpacked there.
+const REPLACES: &str = "replaces";
+
+/// What [`REPLACES`] holds once the library is joined.
+const JOINED: &[u8] = b"joined";
+
+/// Held while a library is joined in place of another, so that a look of this program at its
+/// folder meanwhile does not take that for one cut short, as the lock of [`REPLACES`] tells
+/// other programs.
+static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// How long joining looks for the device that shows the code; tests look less.
 const FIND_SPONSOR: Duration = if cfg!(any(test, feature = "testing")) {
@@ -533,26 +547,35 @@ pub fn join_library(
 	let made = to_make(folder);
 	std::fs::create_dir_all(folder)
 		.map_err(|error| Failure::Request(format!("the folder cannot be made: {error}")))?;
-	let replaced = Path::new(folder).join(REPLACED);
-	if replacing {
+	let replaced = Path::new(folder).join(REPLACED_LIBRARY);
+	let _replacing = replacing.then(|| REPLACING.lock());
+	let note = if replacing {
 		// Nothing of the app's writes into the library as it moves aside.
 		syncing::let_go_of(&directory);
-		std::fs::rename(&directory, &replaced).map_err(|error| {
+		let note = set_aside(&directory, &replaced).map_err(|error| {
 			Failure::Request(format!(
-				"the library here cannot be set aside to join another: {error}"
+				"the library here cannot be set aside, as {}, to join another: {error}",
+				replaced.display()
 			))
 		})?;
-	}
+		Some(note)
+	} else {
+		None
+	};
 	let joined = join_into(&directory, (&code, link, device), &protection, secrets);
-	if joined.is_err() {
-		// What a failed join leaves of the library goes with it.
-		remove_empty(&directory, &made);
-		if replacing {
+	match (&joined, note) {
+		(Err(_), Some(note)) => {
+			drop(note);
 			restore_replaced(&directory, &replaced);
 		}
-	} else if replacing {
-		// Should it not go now, the next look at the folder removes it.
-		let _ = Library::discard(&replaced);
+		// What a failed join leaves of the library goes with it.
+		(Err(_), None) => remove_empty(&directory, &made),
+		(Ok(_), Some(note)) => {
+			let said = say_joined(&note);
+			drop(note);
+			has_replaced((&directory, &replaced), said.is_ok());
+		}
+		(Ok(_), None) => {}
 	}
 	joined
 }
@@ -611,27 +634,111 @@ fn join_into(
 	Ok(library)
 }
 
+/// Sets the library in `directory` aside at `replaced`, where nothing may be, and says in a new
+/// `directory`, for the library to be joined there, that it replaces that one. Returns the note
+/// that says so, locked.
+fn set_aside(directory: &Path, replaced: &Path) -> std::io::Result<LockFile> {
+	if std::fs::symlink_metadata(replaced).is_ok() {
+		return Err(std::io::ErrorKind::AlreadyExists.into());
+	}
+	std::fs::rename(directory, replaced)?;
+	let said = std::fs::create_dir(directory).and_then(|()| {
+		let note = LockFile::new(File::create_new(directory.join(REPLACES))?);
+		// A file system without locks tells no other program that this one joins.
+		let _ = note.try_lock();
+		note.sync_all()?;
+		Ok(note)
+	});
+	if said.is_err() {
+		// Only what was made here goes: another program that looked in between may have brought
+		// the library back already.
+		let _ = std::fs::remove_file(directory.join(REPLACES));
+		bring_back(directory, replaced);
+	}
+	said
+}
+
+/// Says in the note `note` that the library beside it is joined, on the disk for good.
+fn say_joined(note: &File) -> std::io::Result<()> {
+	let mut note = note;
+	note.write_all(JOINED)?;
+	note.sync_all()
+}
+
+/// Ends replacing the library set aside at `replaced` by the one now joined in `directory`.
+/// `is_said` is whether the note says that it is joined: only then may the old one go. Else the
+/// note goes, as an empty one would have the next look take the new library for one not joined:
+/// then both stay.
+fn has_replaced((directory, replaced): (&Path, &Path), is_said: bool) {
+	if is_said {
+		// Should it not go now, the next look at the folder removes it.
+		discard_replaced(directory, replaced);
+	} else {
+		let _ = std::fs::remove_file(directory.join(REPLACES));
+	}
+}
+
+/// Removes the library set aside at `replaced`, which the one in `directory` replaces, with
+/// its keys in the keystore, and then the note that says so.
+fn discard_replaced(directory: &Path, replaced: &Path) {
+	if Library::discard(replaced).is_ok() {
+		let _ = std::fs::remove_file(directory.join(REPLACES));
+	}
+}
+
 /// Brings back the library that joining another set aside, as joining failed: what that
 /// left goes first, with any keys it put in the keystore.
 fn restore_replaced(directory: &Path, replaced: &Path) {
-	if directory.exists() && !Library::exists(directory) {
-		let _ = Library::discard(directory);
-	}
+	let _ = Library::discard(directory);
 	let _ = std::fs::rename(replaced, directory);
 }
 
+/// Moves the library set aside at `replaced` back to `directory`, if nothing but an empty folder
+/// is there.
+fn bring_back(directory: &Path, replaced: &Path) {
+	let _ = std::fs::remove_dir(directory);
+	if std::fs::symlink_metadata(directory).is_err() {
+		let _ = std::fs::rename(replaced, directory);
+	}
+}
+
+/// What the note in `directory` says, if there is one, or `None` if a program holds it, which
+/// joins the library there.
+fn noted(directory: &Path) -> Option<std::io::Result<Vec<u8>>> {
+	let note = match File::options()
+		.read(true)
+		.write(true)
+		.open(directory.join(REPLACES))
+	{
+		Ok(note) => LockFile::new(note),
+		Err(error) => return Some(Err(error)),
+	};
+	if matches!(note.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+		return None;
+	}
+	let mut said = Vec::new();
+	Some((&*note).read_to_end(&mut said).map(|_| said))
+}
+
 /// Finishes replacing the library in a folder, which a crash or a failed removal cut short:
-/// the library set aside goes once a new one is in its place, and comes back if none is.
+/// the library set aside goes if the one that says that it replaces it was joined, and comes
+/// back if joining was cut short. Nothing changes while a program joins there. A folder of its
+/// name that no library here says it replaces, and a link of that name, stay as they are.
 fn finish_replacing(folder: &str) {
-	let replaced = Path::new(folder).join(REPLACED);
-	if !replaced.exists() {
+	let Ok(_replacing) = REPLACING.try_lock() else {
+		return;
+	};
+	let replaced = Path::new(folder).join(REPLACED_LIBRARY);
+	if !std::fs::symlink_metadata(&replaced).is_ok_and(|found| found.is_dir()) {
 		return;
 	}
 	let directory = data(folder);
-	if Library::exists(&directory) {
-		let _ = Library::discard(&replaced);
-	} else {
-		restore_replaced(&directory, &replaced);
+	match noted(&directory) {
+		None => {}
+		Some(Ok(said)) if said == JOINED => discard_replaced(&directory, &replaced),
+		Some(Ok(_)) => restore_replaced(&directory, &replaced),
+		// Cut short before the new library's directory was made, or its note.
+		Some(Err(_)) => bring_back(&directory, &replaced),
 	}
 }
 
@@ -760,4 +867,65 @@ pub fn protect(library: &mut Library, protect: &Protect<'_>) -> Result<Json, Fai
 	let protection = protect.new_protection()?;
 	library.protect(&protection, &mut UnwrapErr(SysRng))?;
 	Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+
+	use super::*;
+
+	/// A folder with a library set aside, `old`, and one being joined in its place, `new`: only
+	/// files here, as nothing opens them. With the note, which says that it joins.
+	fn replacing(name: &str) -> (PathBuf, PathBuf, PathBuf, LockFile) {
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), name);
+		let (directory, replaced) = (folder.join(LIBRARY_DATA), folder.join(REPLACED_LIBRARY));
+		std::fs::create_dir(&directory).expect("makes a folder");
+		std::fs::write(directory.join("old"), "").expect("writes");
+		let note = set_aside(&directory, &replaced).expect("sets it aside");
+		std::fs::write(directory.join("new"), "").expect("writes");
+		(folder, directory, replaced, note)
+	}
+
+	// In one test, as looks at a folder leave it alone while another test's holds the lock.
+	#[test]
+	fn a_library_joined_in_place_of_another_goes_only_if_joining_was_cut_short() {
+		// While a program joins, another's look changes nothing; once it was killed, the next
+		// brings the old library back.
+		let (folder, directory, replaced, note) = replacing("nibkeep-app-replacing-cut");
+		let text = folder.to_str().expect("UTF-8");
+		finish_replacing(text);
+		assert!(directory.join("new").exists() && replaced.join("old").exists());
+		drop(note);
+		finish_replacing(text);
+		assert!(directory.join("old").exists() && !replaced.exists());
+		assert!(!directory.join("new").exists());
+
+		// Joined, and said so.
+		let (_folder, directory, replaced, note) = replacing("nibkeep-app-replacing-joined");
+		say_joined(&note).expect("writes");
+		drop(note);
+		has_replaced((&directory, &replaced), true);
+		assert!(directory.join("new").exists() && !replaced.exists());
+		assert!(!directory.join(REPLACES).exists());
+
+		// Joined, but the disk was full, so that the note does not say it: both stay, however
+		// often the app looks.
+		let (folder, directory, replaced, note) = replacing("nibkeep-app-replacing-full");
+		drop(note);
+		has_replaced((&directory, &replaced), false);
+		finish_replacing(folder.to_str().expect("UTF-8"));
+		assert!(directory.join("new").exists() && replaced.join("old").exists());
+	}
+
+	#[test]
+	fn a_library_brought_back_meanwhile_stays() {
+		// Another program looked between the move and the new library's folder.
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), "nibkeep-app-back");
+		let (directory, replaced) = (folder.join(LIBRARY_DATA), folder.join(REPLACED_LIBRARY));
+		std::fs::create_dir(&directory).expect("makes a folder");
+		std::fs::write(directory.join("old"), "").expect("writes");
+		bring_back(&directory, &replaced);
+		assert!(directory.join("old").exists());
+	}
 }

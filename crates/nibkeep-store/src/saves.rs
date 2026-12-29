@@ -27,7 +27,7 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{Key, KeyId};
-use rusqlite::{ErrorCode, Row, params};
+use rusqlite::{Row, params};
 
 pub use self::contents::SavedContent;
 use self::contents::{Contents, FORM_PACKED};
@@ -311,14 +311,7 @@ impl Saves {
 	/// Whether an error says that the saves are damaged.
 	#[must_use]
 	pub fn is_damage(error: &StoreError) -> bool {
-		match error {
-			StoreError::Damaged(_) => true,
-			StoreError::Database(error) => matches!(
-				error.sqlite_error_code(),
-				Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-			),
-			_ => false,
-		}
+		matches!(error, StoreError::Damaged(_)) || error.is_database_damage()
 	}
 
 	/// Moves damaged saves aside, in the replica's folder, so that new ones can be kept.

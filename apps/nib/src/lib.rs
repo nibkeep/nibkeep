@@ -8365,7 +8365,7 @@ fn backups_to_update(
 		(Some(reference), None) => {
 			let backup = library.find_backup(reference)?;
 			let found = library
-				.find_backups(remembered)?
+				.find_backups_to_update(remembered)?
 				.into_iter()
 				.find(|(known, _)| known.id == backup.id)
 				.ok_or_else(|| {
@@ -8376,7 +8376,7 @@ fn backups_to_update(
 				})?;
 			vec![found]
 		}
-		(None, None) => library.find_backups(remembered)?,
+		(None, None) => library.find_backups_to_update(remembered)?,
 	})
 }
 

@@ -19,6 +19,7 @@ use nibkeep_std::{
 use nibkeep_time::{Day, Edtf};
 
 use super::entities::NewValue;
+use super::noted::PlainFile;
 use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place, size_of};
 use super::sources::{FileFrom, FoundElsewhere};
 use super::{Library, media};
@@ -226,10 +227,8 @@ impl Library {
 			self.name_source(space, &found, from, wall_millis, rng)?;
 			None
 		} else {
-			// What was found there stays what the origin says, whatever versions the file
-			// gets later.
-			let values = self.origin_values(file, (&found, from), (content, size));
-			let (origin, made) = self.new_entity(space, &[ORIGIN], new_values(values), rng)?;
+			let (origin, made) =
+				self.new_origin(space, file, (&found, from), (content, size), rng)?;
 			operations.extend(made);
 			Some(origin)
 		};
@@ -563,7 +562,8 @@ impl Library {
 	}
 
 	/// An origin that says this device found a file at this path, as last changed at the
-	/// same moment, and the file, if neither is deleted.
+	/// same moment, and the file, if neither is deleted. Only one that this replica recorded
+	/// ([`noted`](super::noted)).
 	fn known_origin(
 		&self,
 		space: SpaceId,
@@ -591,6 +591,9 @@ impl Library {
 			let Some(Value::Reference(file)) = values(&ORIGIN_OF)?.first().cloned() else {
 				continue;
 			};
+			if !self.has_found_at(space, origin, &found.path)? {
+				continue;
+			}
 			let file = state.canonical(file)?;
 			if !open.stored.is_gone(file)? && state.types(file)?.contains(&FILE) {
 				return Ok(Some((origin, file)));
@@ -635,6 +638,27 @@ impl Library {
 		resolved.starts_with(temporary)
 			&& !fs::canonicalize(&self.directory)
 				.is_ok_and(|library| library.starts_with(temporary))
+	}
+
+	/// A new origin of a file, of where it was found, and what makes it, for one change, after
+	/// this replica noted that it found the file there. What was found there stays what the
+	/// origin says, whatever versions the file gets later.
+	fn new_origin(
+		&mut self,
+		space: SpaceId,
+		file: EntityId,
+		(found, from): (&Found, &FileFrom),
+		(content, size): (Hash, u64),
+		rng: &mut impl CryptoRng,
+	) -> Result<(EntityId, Vec<Operation>), NodeError> {
+		self.note_found(PlainFile {
+			path: &found.path,
+			content: Some(content),
+			size: Some(size),
+			modified: found.modified.clone().map(Value::Date).as_ref(),
+		})?;
+		let values = self.origin_values(file, (found, from), (content, size));
+		self.new_entity(space, &[ORIGIN], new_values(values), rng)
 	}
 
 	/// What an origin records of where a file was found: the file, this device, the path,

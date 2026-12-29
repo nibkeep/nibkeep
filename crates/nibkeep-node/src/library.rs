@@ -64,6 +64,7 @@ pub(crate) mod members;
 pub(crate) mod merge;
 pub(crate) mod migrating;
 pub(crate) mod moving;
+pub(crate) mod noted;
 pub(crate) mod opening;
 pub(crate) mod packs;
 pub(crate) mod parts;
@@ -134,8 +135,11 @@ pub struct Library {
 	languages: Languages,
 	/// The statements of the personal space that hold the lists of languages.
 	language_statements: BTreeSet<StatementId>,
+	/// The list of the plain files that this replica noted itself, open from its first use
+	/// ([`noted`]).
+	pub(crate) noting: std::cell::RefCell<noted::Noting>,
 	/// The guard of a replica on a drive without a journal, which goes last, once the spaces
-	/// are closed (technical design: drives without a journal).
+	/// and the list of plain files are closed (technical design: drives without a journal).
 	#[expect(dead_code, reason = "held for what it does as it goes")]
 	pub(crate) in_use: Option<in_use::InUse>,
 	/// The latest wall clock time, in milliseconds, that the library was given: the
@@ -423,6 +427,7 @@ impl Library {
 				in_use,
 				wall: std::cell::Cell::new(wall_clock()),
 				accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+				noting: std::cell::RefCell::default(),
 				acting: None,
 				migrations: nibkeep_std::migrations(),
 				migrating: false,
@@ -456,7 +461,7 @@ impl Library {
 	}
 
 	/// Deletes a library's directory from this device, with the keys of its replicas that
-	/// the platform's keystore keeps: for one that the person replaces, as a phone's app,
+	/// the platform's keystore keeps under NibKeep's services: for one that the person replaces, as a phone's app,
 	/// which keeps one library, does as it joins another. No program may have it open.
 	/// What other devices hold of it stays there.
 	///
@@ -471,7 +476,9 @@ impl Library {
 			.flatten()
 		{
 			if let Ok(key_file) = KeyFile::read(&entry.path().join(KEYS)) {
-				key_file.discard();
+				key_file.discard_of(|service| {
+					[crate::KEYSTORE_SERVICE, crate::CONFIRMED_KEYSTORE_SERVICE].contains(&service)
+				});
 			}
 		}
 		match fs::remove_dir_all(directory) {
@@ -706,6 +713,7 @@ impl Library {
 			in_use,
 			wall: std::cell::Cell::new(wall_clock()),
 			accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+			noting: std::cell::RefCell::default(),
 			acting: None,
 			migrations: nibkeep_std::migrations(),
 			migrating: false,
@@ -1322,10 +1330,15 @@ impl Library {
 			}
 			return Err(error);
 		}
+		self.begin_noting();
 		let ran = catch_unwind(AssertUnwindSafe(|| run(self)));
+		let noted = self.save_noted();
+		self.end_noting();
+		let is_noted = noted.is_ok();
+		let ran = ran.map(|ran| ran.and_then(|done| noted.map(|()| done)));
 		let ended = match (&ran, self.spaces.get_mut(&space)) {
 			(Ok(Ok(_)), Some(open)) => open.stored.end_batch(),
-			(Ok(Err(_)), Some(open)) if !whole => open.stored.end_batch(),
+			(Ok(Err(_)), Some(open)) if !whole && is_noted => open.stored.end_batch(),
 			(_, Some(open)) => {
 				open.stored.abandon_batch();
 				Err(StoreError::BatchLost)

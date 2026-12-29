@@ -23,7 +23,7 @@ use nibkeep_store::Before;
 use super::entities::NewValue;
 use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
-use super::policies::size_of;
+use super::noted::{PlainFile, Written};
 use super::{Library, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
@@ -105,7 +105,7 @@ pub struct Ended {
 
 /// What a checkout records, as the state says.
 #[derive(Clone, Debug)]
-struct Record {
+pub(super) struct Record {
 	id: EntityId,
 	file: EntityId,
 	path: PathBuf,
@@ -511,6 +511,12 @@ impl Library {
 		let version = Value::content_of(content, length);
 		let size = Value::Integer(i64::try_from(length).unwrap_or(i64::MAX));
 		let modified = before.modified().ok().and_then(moment).map(Value::Date);
+		self.note_written(PlainFile {
+			path: &path.to_string_lossy(),
+			content: Some(content),
+			size: Some(length),
+			modified: modified.as_ref(),
+		})?;
 		let mut operations =
 			self.replacing(space, record.file, vec![(CONTENT, version.clone())], rng)?;
 		operations.extend(self.replacing_or_clearing(
@@ -647,6 +653,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Vec<PathBuf>, NodeError> {
+		self.list_own(space)?;
 		let mut deleted = Vec::new();
 		let mut operations = Vec::new();
 		for record in self.records(space)? {
@@ -839,6 +846,12 @@ impl Library {
 		(wall_millis, rng): (u64, &mut impl CryptoRng),
 	) -> Result<EntityId, NodeError> {
 		self.install_standard(space, &[CHECKOUT], wall_millis, rng)?;
+		self.note_written(PlainFile {
+			path: &path.to_string_lossy(),
+			content: Some(content),
+			size: Some(size),
+			modified: modified.as_ref(),
+		})?;
 		let mut values = vec![
 			NewValue::new(CHECKOUT_OF, Value::Reference(file)),
 			NewValue::new(CHECKED_OUT_ON, Value::Reference(self.info.device)),
@@ -946,8 +959,8 @@ impl Library {
 		Ok(None)
 	}
 
-	/// The paths on this device where files of a space whose content is `content` were
-	/// found, each once.
+	/// The paths on this device where it found files of a space whose content is `content`, each
+	/// once ([`Library::found_here`]).
 	pub(crate) fn originals_here(
 		&self,
 		space: SpaceId,
@@ -960,11 +973,7 @@ impl Library {
 			if !state.types(file)?.contains(&FILE) {
 				continue;
 			}
-			for (_, device, place) in policies::origins_of(state, file)? {
-				if device == self.info.device {
-					places.insert(PathBuf::from(place));
-				}
-			}
+			places.extend(self.found_here(space, file)?);
 		}
 		Ok(places.into_iter().collect())
 	}
@@ -1012,8 +1021,15 @@ impl Library {
 	}
 
 	/// What a checkout of a space records, if it is one on this device that is neither
-	/// deleted nor moved to another space with its file, where it is recorded then.
-	fn record_of(&self, space: SpaceId, checkout: EntityId) -> Result<Option<Record>, NodeError> {
+	/// deleted nor moved to another space with its file, where it is recorded then: one of a
+	/// copy that this replica wrote itself, as it noted ([`noted`](super::noted)). A size and
+	/// time that it did not note are left out, so that only its hash tells whether the copy is
+	/// unchanged.
+	pub(super) fn record_of(
+		&self,
+		space: SpaceId,
+		checkout: EntityId,
+	) -> Result<Option<Record>, NodeError> {
 		let state = self.space(space)?.stored.log().state();
 		let checkout = state.canonical(checkout)?;
 		if !super::policies::stands_here(state, checkout)?
@@ -1036,16 +1052,24 @@ impl Library {
 		if state.canonical(on)? != self.info.device {
 			return Ok(None);
 		}
+		let said = self.said_of(space, checkout)?;
+		let copy = PlainFile {
+			path: &path,
+			content: said.content,
+			size: said.size,
+			modified: said.modified.as_ref(),
+		};
+		let Some(written) = self.has_written(space, copy)? else {
+			return Ok(None);
+		};
+		let is_whole = written == Written::Whole;
 		Ok(Some(Record {
 			id: checkout,
 			file: state.canonical(file)?,
 			path: PathBuf::from(path),
-			content: match first(&CONTENT)? {
-				Some(Value::Blob { hash: content, .. }) => Some(content),
-				_ => None,
-			},
-			size: size_of(state, checkout)?,
-			modified: first(&MODIFIED)?,
+			content: said.content,
+			size: said.size,
+			modified: said.modified.filter(|_| is_whole),
 		}))
 	}
 }

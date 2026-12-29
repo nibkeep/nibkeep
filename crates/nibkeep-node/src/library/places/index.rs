@@ -21,6 +21,7 @@ use super::in_step::PlaceStanding;
 use super::live::PlaceMode;
 use super::walk::Number;
 use crate::NodeError;
+use crate::library::noted::Noted;
 
 /// The file of the index, in the replica's folder.
 pub(crate) const INDEX: &str = "places.sqlite";
@@ -157,7 +158,44 @@ const TABLES: &str = "
 		executable INTEGER NOT NULL,
 		PRIMARY KEY (folder, path)
 	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS listed (
+		space BLOB NOT NULL,
+		what TEXT NOT NULL,
+		PRIMARY KEY (space, what)
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS placing (
+		folder BLOB NOT NULL PRIMARY KEY,
+		space BLOB NOT NULL,
+		place BLOB NOT NULL,
+		path TEXT NOT NULL,
+		mode TEXT NOT NULL
+	) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS noted (
+		file BLOB NOT NULL PRIMARY KEY
+	) WITHOUT ROWID;
 ";
+
+/// What of a space the index lists all of, as this replica noted it, so that no record of the
+/// space's adds to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+	/// Its places on this device.
+	Places,
+	/// The plain files that this device found.
+	Found,
+	/// The plain copies that this device wrote.
+	Written,
+}
+
+impl Listed {
+	const fn code(self) -> &'static str {
+		match self {
+			Self::Places => "places",
+			Self::Found => "found",
+			Self::Written => "written",
+		}
+	}
+}
 
 /// What clashes in a conflict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -467,6 +505,24 @@ impl Index {
 			.execute_batch(TABLES)
 			.map_err(database_error)?;
 		Ok(Self { database })
+	}
+
+	/// Whether an error says that the index is damaged, not only that it cannot be used now.
+	pub(crate) fn is_damage(error: &NodeError) -> bool {
+		matches!(error, NodeError::Store(error) if error.is_database_damage())
+	}
+
+	/// Deletes the index in the replica's folder `folder`, a damaged one, as all that it holds
+	/// is derived.
+	pub(crate) fn delete(folder: &Path) -> std::io::Result<()> {
+		// The database last: without it, there is no index.
+		for end in ["-wal", "-shm", ""] {
+			match std::fs::remove_file(folder.join(format!("{INDEX}{end}"))) {
+				Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+				_ => {}
+			}
+		}
+		Ok(())
 	}
 
 	/// What the index holds of a folder, by path.
@@ -1283,9 +1339,26 @@ impl Index {
 	/// keeps: which folders of this device are its places, which no other replica can say for
 	/// it.
 	pub(crate) fn places(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
+		self.places_in("places", space)
+	}
+
+	/// The places of a space that this replica was about to record ([`Index::about_to_place`])
+	/// and did not take in, as one that a program is recording now, or was when it stopped.
+	pub(crate) fn placing(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
+		self.places_in("placing", space)
+	}
+
+	/// The places of a space in one of the tables that hold them.
+	fn places_in(
+		&self,
+		table: &str,
+		space: SpaceId,
+	) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let connection = self.database.connection();
 		let mut statement = connection
-			.prepare("SELECT folder, place, path, mode FROM places WHERE space = ?1")
+			.prepare(&format!(
+				"SELECT folder, place, path, mode FROM {table} WHERE space = ?1"
+			))
 			.map_err(database_error)?;
 		let rows = statement
 			.query_map([space.as_bytes().as_slice()], |row| {
@@ -1310,6 +1383,106 @@ impl Index {
 			}
 		}
 		Ok(places)
+	}
+
+	/// Whether the index lists all of a space's `what`.
+	pub(crate) fn lists(&self, space: SpaceId, what: Listed) -> Result<bool, NodeError> {
+		self.database
+			.connection()
+			.prepare_cached("SELECT 1 FROM listed WHERE space = ?1 AND what = ?2")
+			.and_then(|mut statement| {
+				statement.exists(params![space.as_bytes().as_slice(), what.code()])
+			})
+			.map_err(database_error)
+	}
+
+	/// Lists the places of a space, `found` besides those that the index has, and that these are
+	/// all: from then on, a record of the space's makes no place here.
+	pub(crate) fn list_places(
+		&self,
+		space: SpaceId,
+		found: &[(EntityId, Kept)],
+	) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		for (folder, kept) in found {
+			transaction
+				.execute(
+					"INSERT OR IGNORE INTO places (folder, space, place, path, mode, whole, recording)
+					 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+					params![
+						folder.as_bytes().as_slice(),
+						space.as_bytes().as_slice(),
+						kept.place.as_bytes().as_slice(),
+						kept.directory.to_string_lossy(),
+						kept.mode.code()
+					],
+				)
+				.map_err(database_error)?;
+			placed_in(&transaction, *folder)?;
+		}
+		listed_in(&transaction, space, Listed::Places)?;
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Notes a place of a folder that is about to be recorded, which the index takes in once it
+	/// is ([`Index::keep_place`]): should a crash come between, the note tells that the record
+	/// is this replica's own.
+	pub(crate) fn about_to_place(
+		&self,
+		space: SpaceId,
+		folder: EntityId,
+		kept: &Kept,
+	) -> Result<(), NodeError> {
+		self.database
+			.connection()
+			.execute(
+				"INSERT OR REPLACE INTO placing (folder, space, place, path, mode)
+				 VALUES (?1, ?2, ?3, ?4, ?5)",
+				params![
+					folder.as_bytes().as_slice(),
+					space.as_bytes().as_slice(),
+					kept.place.as_bytes().as_slice(),
+					kept.directory.to_string_lossy(),
+					kept.mode.code()
+				],
+			)
+			.map(drop)
+			.map_err(database_error)
+	}
+
+	/// Whether this replica noted a plain file.
+	pub(crate) fn is_noted(&self, file: Noted) -> Result<bool, NodeError> {
+		self.database
+			.connection()
+			.prepare_cached("SELECT 1 FROM noted WHERE file = ?1")
+			.and_then(|mut statement| statement.exists([file.as_slice()]))
+			.map_err(database_error)
+	}
+
+	/// Notes plain files that this replica found or wrote.
+	pub(crate) fn note(&self, files: &[Noted]) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		noted_in(&transaction, files)?;
+		transaction.commit().map_err(database_error)
+	}
+
+	/// Notes the plain files that this replica found in a space, or wrote, as `what` says, and
+	/// that these are all of them: from then on, a record of the space's adds none.
+	pub(crate) fn list_plain_files(
+		&self,
+		(space, what): (SpaceId, Listed),
+		files: &[Noted],
+	) -> Result<(), NodeError> {
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		noted_in(&transaction, files)?;
+		listed_in(&transaction, space, what)?;
+		transaction.commit().map_err(database_error)
 	}
 
 	/// Forgets all that a place of a folder held which this replica keeps no more, before the
@@ -1361,8 +1534,10 @@ impl Index {
 		folder: EntityId,
 		kept: &Kept,
 	) -> Result<(), NodeError> {
-		self.database
-			.connection()
+		let transaction = (self.database.connection())
+			.unchecked_transaction()
+			.map_err(database_error)?;
+		transaction
 			.execute(
 				"INSERT INTO places (folder, space, place, path, mode, whole, recording)
 				 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)
@@ -1376,8 +1551,9 @@ impl Index {
 					kept.mode.code()
 				],
 			)
-			.map(drop)
-			.map_err(database_error)
+			.map_err(database_error)?;
+		placed_in(&transaction, folder)?;
+		transaction.commit().map_err(database_error)
 	}
 
 	/// Marks a path that NibKeep wrote into a place for another reason, such as the
@@ -1910,4 +2086,39 @@ fn entity_of(bytes: &[u8]) -> Option<EntityId> {
 /// The error of a database that fails.
 fn database_error(error: rusqlite::Error) -> NodeError {
 	NodeError::Store(nibkeep_store::StoreError::Database(error))
+}
+
+/// Forgets that a place of a folder was about to be recorded, as the index has it now.
+fn placed_in(transaction: &Transaction<'_>, folder: EntityId) -> Result<(), NodeError> {
+	transaction
+		.execute(
+			"DELETE FROM placing WHERE folder = ?1",
+			params![folder.as_bytes().as_slice()],
+		)
+		.map(drop)
+		.map_err(database_error)
+}
+
+/// Writes that the index lists all of a space's `what`.
+fn listed_in(transaction: &Transaction<'_>, space: SpaceId, what: Listed) -> Result<(), NodeError> {
+	transaction
+		.execute(
+			"INSERT OR IGNORE INTO listed (space, what) VALUES (?1, ?2)",
+			params![space.as_bytes().as_slice(), what.code()],
+		)
+		.map(drop)
+		.map_err(database_error)
+}
+
+/// Writes plain files that this replica noted.
+fn noted_in(transaction: &Transaction<'_>, files: &[Noted]) -> Result<(), NodeError> {
+	let mut statement = transaction
+		.prepare_cached("INSERT OR IGNORE INTO noted (file) VALUES (?1)")
+		.map_err(database_error)?;
+	for file in files {
+		statement
+			.execute([file.as_slice()])
+			.map_err(database_error)?;
+	}
+	Ok(())
 }

@@ -40,16 +40,20 @@ fn found(
 	library: &Library,
 	remembered: &BTreeMap<EntityId, (PathBuf, Option<u64>)>,
 ) -> Result<BTreeMap<EntityId, PathBuf>, Failure> {
-	let folders: BTreeMap<EntityId, PathBuf> = remembered
-		.iter()
-		.filter(|(_, (folder, _))| folder.is_absolute())
-		.map(|(backup, (folder, _))| (*backup, folder.clone()))
-		.collect();
 	Ok(library
-		.find_backups(&folders)?
+		.find_backups(&by_path(remembered))?
 		.into_iter()
 		.map(|(backup, folder)| (backup.id, folder))
 		.collect())
+}
+
+/// The folders where this device found backups last by a path.
+fn by_path(remembered: &BTreeMap<EntityId, (PathBuf, Option<u64>)>) -> BTreeMap<EntityId, PathBuf> {
+	remembered
+		.iter()
+		.filter(|(_, (folder, _))| folder.is_absolute())
+		.map(|(backup, (folder, _))| (*backup, folder.clone()))
+		.collect()
 }
 
 /// The backup that the request names by its ID in `id`.
@@ -222,7 +226,11 @@ pub fn add_backup(request: &Json) -> Result<Json, Failure> {
 pub fn update_backup(request: &Json) -> Result<Json, Failure> {
 	let (backup, folder) = with_open(|library| {
 		let backup = backup_of(library, request)?;
-		let folder = found(library, &remembered(library)?)?.remove(&backup.id);
+		let folder = library
+			.find_backups_to_update(&by_path(&remembered(library)?))?
+			.into_iter()
+			.find(|(found, _)| found.id == backup.id)
+			.map(|(_, folder)| folder);
 		Ok((backup, folder))
 	})?;
 	let Some(folder) = folder else {

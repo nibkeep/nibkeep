@@ -16,7 +16,7 @@ use nibkeep_store::{
 use super::export::blake3_of;
 use super::opening::remember_wrong;
 use super::repair::Repair;
-use super::{Library, Space, policies};
+use super::{Library, Space};
 use crate::NodeError;
 
 /// What checking a library found.
@@ -221,11 +221,11 @@ impl Library {
 			);
 			self.repair_reported(id, &mut report);
 			// A space that could not be opened again after its repair is checked no further.
-			let Some(open) = self.spaces.get_mut(&id) else {
+			let Some(open) = self.spaces.get(&id) else {
 				spaces.push(report);
 				continue;
 			};
-			let read = check_in_place(open, self.info.device, &mut report);
+			let read = self.check_in_place(id, open, &mut report);
 			// Every unchanged plain copy is recorded as checked, held or not, those read
 			// above without reading them again.
 			if let Err(error) = self.check_plain_now(id, &read, wall_millis) {
@@ -463,82 +463,81 @@ fn damaged_or_wrong_key(
 	}
 }
 
-/// Checks the files of a space that this device keeps only where it found them: reads each
-/// place on `device` that an origin names, and tells whether it still holds the content.
-/// Returns the hash of each place it read.
-fn check_in_place(
-	open: &Space,
-	device: EntityId,
-	report: &mut SpaceReport,
-) -> BTreeMap<String, Hash> {
-	let mut read = BTreeMap::new();
-	let files = match (open.stored).find(&fields::TYPE, &Value::Text(FILE.to_string())) {
-		Ok(files) => files,
-		Err(error) => {
-			report.problems.push(Problem::Unchecked(error.to_string()));
-			return read;
-		}
-	};
-	let mut checked = BTreeSet::new();
-	for file in files {
-		match kept_in_place(open, device, file, &mut checked) {
-			Ok(Some((content, places))) => {
-				let mut held = false;
-				for place in places {
-					let found = blake3_of(Path::new(&place));
-					if found.as_ref().is_ok_and(|found| *found == content) {
-						held = true;
-					} else {
-						report.changed.push(PathBuf::from(&place));
-					}
-					if let Ok(found) = found {
-						read.insert(place, found);
-					}
-				}
-				report.in_place += usize::from(held);
-			}
-			Ok(None) => {}
+impl Library {
+	/// Checks the files of a space that this device keeps only where it found them: reads each
+	/// place where it found one, and tells whether it still holds the content. Returns the hash
+	/// of each place it read.
+	fn check_in_place(
+		&self,
+		space: SpaceId,
+		open: &Space,
+		report: &mut SpaceReport,
+	) -> BTreeMap<String, Hash> {
+		let mut read = BTreeMap::new();
+		let files = match (open.stored).find(&fields::TYPE, &Value::Text(FILE.to_string())) {
+			Ok(files) => files,
 			Err(error) => {
 				report.problems.push(Problem::Unchecked(error.to_string()));
 				return read;
 			}
+		};
+		let mut checked = BTreeSet::new();
+		for file in files {
+			match self.kept_in_place(space, open, file, &mut checked) {
+				Ok(Some((content, places))) => {
+					let mut held = false;
+					for place in places {
+						let found = blake3_of(&place);
+						if found.as_ref().is_ok_and(|found| *found == content) {
+							held = true;
+						} else {
+							report.changed.push(place.clone());
+						}
+						if let Ok(found) = found {
+							read.insert(place.to_string_lossy().into_owned(), found);
+						}
+					}
+					report.in_place += usize::from(held);
+				}
+				Ok(None) => {}
+				Err(error) => {
+					report.problems.push(Problem::Unchecked(error.to_string()));
+					return read;
+				}
+			}
 		}
+		read
 	}
-	read
-}
 
-/// The content of a file that this device, `device`, keeps only where it found it, and the
-/// places there, unless the file is deleted, its content is in the store, or it was checked
-/// already, as `checked` notes.
-fn kept_in_place(
-	open: &Space,
-	device: EntityId,
-	file: EntityId,
-	checked: &mut BTreeSet<EntityId>,
-) -> Result<Option<(Hash, Vec<String>)>, NodeError> {
-	let state = open.stored.log().state();
-	let file = state.canonical(file)?;
-	if !checked.insert(file) || open.stored.is_gone(file)? {
-		return Ok(None);
+	/// The content of a file that this device keeps only where it found it, and the places
+	/// there, unless the file is deleted, its content is in the store, or it was checked
+	/// already, as `checked` notes.
+	fn kept_in_place(
+		&self,
+		space: SpaceId,
+		open: &Space,
+		file: EntityId,
+		checked: &mut BTreeSet<EntityId>,
+	) -> Result<Option<(Hash, Vec<PathBuf>)>, NodeError> {
+		let state = open.stored.log().state();
+		let file = state.canonical(file)?;
+		if !checked.insert(file) || open.stored.is_gone(file)? {
+			return Ok(None);
+		}
+		let content =
+			state
+				.current(file, &CONTENT)?
+				.iter()
+				.find_map(|statement| match statement.value {
+					Value::Blob { hash, .. } => Some(hash),
+					_ => None,
+				});
+		let Some(content) = content else {
+			return Ok(None);
+		};
+		if open.holds_ordinary(&content)? {
+			return Ok(None);
+		}
+		Ok(Some((content, self.found_here(space, file)?)))
 	}
-	let content =
-		state
-			.current(file, &CONTENT)?
-			.iter()
-			.find_map(|statement| match statement.value {
-				Value::Blob { hash, .. } => Some(hash),
-				_ => None,
-			});
-	let Some(content) = content else {
-		return Ok(None);
-	};
-	if open.holds_ordinary(&content)? {
-		return Ok(None);
-	}
-	let places = policies::origins_of(state, file)?
-		.into_iter()
-		.filter(|(_, on, _)| *on == device)
-		.map(|(_, _, place)| place)
-		.collect();
-	Ok(Some((content, places)))
 }

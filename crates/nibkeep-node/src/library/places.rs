@@ -17,7 +17,7 @@ mod diff;
 mod git;
 mod history;
 mod in_step;
-mod index;
+pub(crate) mod index;
 mod layout;
 mod live;
 mod locate;
@@ -57,7 +57,7 @@ use nibkeep_std::{
 use nibkeep_store::LockFile;
 
 use self::index::{
-	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, SecretVersions, Taken, Taking, Version,
+	Arrivals, Entry, INDEX_CONTEXT, Index, Kept, Listed, SecretVersions, Taken, Taking, Version,
 };
 use self::locate::{
 	Blocked, Listings, Located, goes_through_folders, located, located_in, place_for_new, respelled,
@@ -80,7 +80,7 @@ pub use self::in_step::{Keeping, KeptInStep, PlaceStanding};
 pub use self::live::PlaceMode;
 pub use self::on_demand::PlaceholderName;
 pub use self::pace::Paces;
-pub use self::paths::is_safe_path;
+pub use self::paths::{REPLACED_LIBRARY, is_safe_path};
 pub use self::resolve::{PlaceStage, PlaceStages, Resolution, Resolved, StageHolds};
 pub use self::taking_away::TakenAway;
 pub use self::update::Updated;
@@ -1544,6 +1544,7 @@ impl Library {
 			directory: root.to_path_buf(),
 			mode,
 		};
+		self.index()?.about_to_place(space, folder, &kept)?;
 		Ok((kept, operations))
 	}
 
@@ -1621,29 +1622,56 @@ impl Library {
 
 	/// The places of a space on this device, by folder. A place counts only on the replica that
 	/// recorded it, so that no other names this one's folders: as this replica's index lists
-	/// it, while neither the record nor the folder is deleted; or else, as after the index was
-	/// lost, a record for this device whose values this replica wrote, all of them.
-	fn places_here(&self, space: SpaceId) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
+	/// it, or was about to as a program stopped, while neither the record nor the folder is
+	/// deleted. A space whose places the index
+	/// does not list yet, as after it was lost, is listed once, by the records for this device
+	/// whose values this replica stated itself, all of them ([`Library::is_own_word`]).
+	pub(super) fn places_here(
+		&self,
+		space: SpaceId,
+	) -> Result<BTreeMap<EntityId, Kept>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let alive =
 			|entity: EntityId| -> Result<bool, NodeError> { Ok(!open.stored.is_gone(entity)?) };
 		let mut places = BTreeMap::new();
-		let recorded = match self.index_if_any()? {
-			Some(index) => index.places(space)?,
-			None => BTreeMap::new(),
-		};
+		let (has_index, recorded, placing, is_listed) = self.with_noted(|index| {
+			Ok(match index {
+				Some(index) => (
+					true,
+					index.places(space)?,
+					index.placing(space)?,
+					index.lists(space, Listed::Places)?,
+				),
+				None => (false, BTreeMap::new(), BTreeMap::new(), false),
+			})
+		})?;
 		for (folder, kept) in recorded {
 			// A viewer's record counts nowhere, so none is asked for.
 			if alive(kept.place)? && alive(folder)? {
 				places.insert(state.canonical(folder)?, kept);
 			}
 		}
-		let this_replica = self.replica.signing.id();
-		for place in open
-			.stored
-			.find(&ON_DEVICE, &Value::Reference(self.info.device))?
-		{
+		let mut found = Vec::new();
+		for (folder, mut kept) in placing {
+			let is_recorded = !state.current(kept.place, &PATH)?.is_empty();
+			let folder = state.canonical(folder)?;
+			if is_recorded && alive(kept.place)? && alive(folder)? && !places.contains_key(&folder)
+			{
+				kept.mode = self.mode_said(space, kept.place)?.unwrap_or(kept.mode);
+				found.push((folder, kept.clone()));
+				places.insert(folder, kept);
+			}
+		}
+		if is_listed && found.is_empty() {
+			return Ok(places);
+		}
+		let stated = if is_listed {
+			Vec::new()
+		} else {
+			(open.stored).find(&ON_DEVICE, &Value::Reference(self.info.device))?
+		};
+		for place in stated {
 			let place = state.canonical(place)?;
 			if state.is_deleted(place)? || !state.types(place)?.contains(&FOLDER_PLACE) {
 				continue;
@@ -1654,7 +1682,7 @@ impl Library {
 				let mut current = state.current(place, field)?;
 				current.sort_by_key(|statement| statement.id);
 				for statement in &current {
-					own &= open.stored.log().author_of(statement.id)? == Some(this_replica);
+					own &= self.is_own_word(space, statement.id)?;
 				}
 				let first = current.first().map(|statement| statement.value.clone());
 				values.insert(field.clone(), first);
@@ -1671,8 +1699,14 @@ impl Library {
 					directory: PathBuf::from(path),
 					mode: self.mode_said(space, place)?.unwrap_or_default(),
 				};
+				found.push((folder, kept.clone()));
 				places.insert(folder, kept);
 			}
+		}
+		// What a batch records is not saved yet. A list that cannot be written now is made
+		// again the next time.
+		if !open.stored.in_batch() && (has_index || !found.is_empty()) {
+			let _ = (self.index()).and_then(|index| index.list_places(space, &found));
 		}
 		Ok(places)
 	}
@@ -1821,14 +1855,29 @@ impl Library {
 		})
 	}
 
-	/// The index of this replica's copies of folders.
-	pub(super) fn index(&self) -> Result<Index, NodeError> {
-		Index::open(self.directory(), &self.derived_key(INDEX_CONTEXT))
+	/// The index of this replica's copies of folders. One that is damaged is deleted and made
+	/// again, as all that it holds is derived.
+	pub(crate) fn index(&self) -> Result<Index, NodeError> {
+		let key = self.derived_key(INDEX_CONTEXT);
+		let open = || Index::open(self.directory(), &key);
+		match open() {
+			Err(error) if Index::is_damage(&error) => {}
+			opened => return opened,
+		}
+		// One that another program made again does not read either, while the old one is open.
+		self.close_noted();
+		match open() {
+			Err(error) if Index::is_damage(&error) => {}
+			opened => return opened,
+		}
+		let path = self.directory().join(index::INDEX);
+		Index::delete(self.directory()).map_err(NodeError::file(&path))?;
+		open()
 	}
 
 	/// The index of this replica's copies of folders, if it has one, as a replica that holds
 	/// no copy, such as an AI agent's, has not.
-	fn index_if_any(&self) -> Result<Option<Index>, NodeError> {
+	pub(crate) fn index_if_any(&self) -> Result<Option<Index>, NodeError> {
 		if fs::symlink_metadata(self.directory().join(index::INDEX)).is_err() {
 			return Ok(None);
 		}
@@ -2960,11 +3009,14 @@ fn unsettled<'a>(changes: &'a LogChanges<'_>) -> Result<Commits<'a, LogChanges<'
 #[cfg(test)]
 mod tests {
 	use std::fs;
+	use std::path::PathBuf;
 
 	use nibkeep_crypto::PassphraseParams;
 	use nibkeep_testkit::TestRng;
 
-	use crate::{Commit, Library, NewLibrary, NewProtection};
+	use super::PlaceMode;
+	use super::index::Listed;
+	use crate::{Commit, Library, NewLibrary, NewProtection, Unlocker};
 
 	const NOW: u64 = 1_790_000_000_000;
 
@@ -3022,6 +3074,52 @@ mod tests {
 		let (early, late) = (most(&read[9..29]), most(&read[39..59]));
 		assert_eq!(late, early, "a status, a commit and a pull");
 		drop(library);
+		let _ = fs::remove_dir_all(&directory);
+	}
+
+	/// A place whose record is saved counts though the program stopped before the index had it,
+	/// also if another program listed the space's places in between; one whose record was never
+	/// saved does not.
+	#[test]
+	fn a_place_counts_from_its_record_on() {
+		let mut rng = TestRng::new("place cut short");
+		let directory = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-place-cut-short-{}", std::process::id()),
+		);
+		let passphrase = PassphraseParams::new(64, 1, 1).expect("valid");
+		let protection = NewProtection::Passphrase("correct horse", passphrase);
+		let new = NewLibrary::new("Ada", "laptop", "nib");
+		let at = directory.join("library");
+		let mut library = Library::create(&at, &new, &protection, NOW, &mut rng).expect("creates");
+		let personal = library.personal_space();
+		let kept = directory.join("kept");
+		fs::create_dir_all(&kept).expect("makes a folder");
+		fs::write(kept.join("a.txt"), "a").expect("writes");
+		let folder = (library.start_place(personal, &kept, None, NOW, &mut rng))
+			.expect("starts")
+			.folder;
+		let index = library.index().expect("opens");
+		index.forget_place(folder).expect("forgets");
+		let root = directory.join("copy");
+		let how = (folder, PlaceMode::Commits);
+		let (_, operations) = (library.new_place(personal, how, &root, &mut rng)).expect("notes");
+		let places = |library: &Library| -> Vec<PathBuf> {
+			let places = library.places_here(personal).expect("reads");
+			places.into_values().map(|kept| kept.directory).collect()
+		};
+		assert_eq!(places(&library), Vec::<PathBuf>::new(), "not recorded yet");
+		let is_listed = index.lists(personal, Listed::Places).expect("reads");
+		assert!(is_listed, "as another program that looked would have it");
+		(library.commit(personal, operations, NOW, &mut rng)).expect("saves");
+		drop((index, library));
+		let unlocker = Unlocker::Passphrase("correct horse");
+		let library = Library::open(&at, &unlocker).expect("opens");
+		assert_eq!(places(&library), [root]);
+		let index = library.index().expect("opens");
+		assert_eq!(index.places(personal).expect("reads").len(), 1, "taken in");
+		nibkeep_testkit::assert_empty!(index.placing(personal).expect("reads"));
+		drop((index, library));
 		let _ = fs::remove_dir_all(&directory);
 	}
 }

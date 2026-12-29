@@ -77,7 +77,8 @@ impl PluginApproval {
 impl Library {
 	/// The approvals of plugins that the personal space holds, for the app `app` or for every
 	/// app, ordered by app and name. An approval that is revoked or was ever deleted, or whose
-	/// values do not read as one, as when two devices wrote a field apart, is left out.
+	/// values do not read as one, as when two devices wrote a field apart, is left out, and so is
+	/// one that a purge stated again, whose signature no longer tells who approved.
 	///
 	/// # Errors
 	///
@@ -96,18 +97,17 @@ impl Library {
 			}
 			let mut here = true;
 			let mut by_ai_agent = false;
+			let mut is_restated = false;
 			let mut values: Vec<Vec<Value>> = Vec::with_capacity(FIELDS.len());
 			for field in &FIELDS {
 				let current = state.current(entity, field)?;
 				for statement in &current {
 					let signer = open.stored.log().author_of(statement.id)?;
 					here &= signer == Some(own);
-					if self
+					is_restated |= self.is_restated(personal, statement.id)?;
+					by_ai_agent |= self
 						.author_of(personal, statement.id)?
-						.is_some_and(|author| author.ai_agent.is_some())
-					{
-						by_ai_agent = true;
-					}
+						.is_some_and(|author| author.ai_agent.is_some());
 				}
 				values.push(
 					current
@@ -115,6 +115,9 @@ impl Library {
 						.map(|statement| statement.value.clone())
 						.collect(),
 				);
+			}
+			if is_restated {
+				continue;
 			}
 			let one_text = |values: &[Value]| match values {
 				[Value::Text(text)] => Some(text.clone()),

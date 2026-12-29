@@ -177,6 +177,29 @@ impl InFileSystem {
 			.filter(|name| !name.is_empty())
 			.fold(self.folder.clone(), |at, name| at.join(name))
 	}
+
+	/// The path in the file system of a path in the folder, to read, write or delete there:
+	/// refused where the way goes through a link or is one. A backup holds none, and whoever
+	/// had the drive may have put one there, to files of this computer.
+	fn reach(&self, path: &str) -> io::Result<PathBuf> {
+		let mut at = self.folder.clone();
+		for name in path.split('/').filter(|name| !name.is_empty()) {
+			at.push(name);
+			match fs::symlink_metadata(&at) {
+				Ok(there) if there.file_type().is_symlink() => {
+					return Err(io::Error::other(format!(
+						"{} is a link, and a backup holds none",
+						at.display()
+					)));
+				}
+				Ok(_) => {}
+				// Nothing is below what is not there.
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(at)
+	}
 }
 
 impl BackupFolder for InFileSystem {
@@ -186,7 +209,7 @@ impl BackupFolder for InFileSystem {
 
 	fn list(&self, folder: &str) -> io::Result<Vec<(String, Option<u64>)>> {
 		let mut entries = Vec::new();
-		for entry in fs::read_dir(self.at(folder))?.flatten() {
+		for entry in fs::read_dir(self.reach(folder)?)?.flatten() {
 			let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
 				continue;
 			};
@@ -199,11 +222,11 @@ impl BackupFolder for InFileSystem {
 	}
 
 	fn open(&self, file: &str) -> io::Result<File> {
-		File::open(self.at(file))
+		File::open(self.reach(file)?)
 	}
 
 	fn create(&self, file: &str) -> io::Result<File> {
-		let at = self.at(file);
+		let at = self.reach(file)?;
 		if let Some(parent) = at.parent() {
 			fs::create_dir_all(parent)?;
 		}
@@ -220,27 +243,27 @@ impl BackupFolder for InFileSystem {
 			.write(true)
 			.create(true)
 			.truncate(false)
-			.open(self.at(file))
+			.open(self.reach(file)?)
 	}
 
 	fn put(&self, file: &str, folder: &str) -> io::Result<()> {
-		let from = self.at(file);
+		let from = self.reach(file)?;
 		let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-		let into = self.at(folder);
+		let into = self.reach(folder)?;
 		fs::create_dir_all(&into)?;
 		// A rename replaces in one step.
 		fs::rename(&from, into.join(name))
 	}
 
 	fn remove(&self, file: &str) -> io::Result<()> {
-		match fs::remove_file(self.at(file)) {
+		match fs::remove_file(self.reach(file)?) {
 			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
 			done => done,
 		}
 	}
 
 	fn exists(&self, file: &str) -> bool {
-		self.at(file).exists()
+		self.reach(file).is_ok_and(|at| at.exists())
 	}
 
 	fn sync_folder(&self, folder: &str) {
@@ -505,6 +528,27 @@ impl Record {
 	}
 }
 
+/// Whether a name in `tmp/` is one that an update writes there: a pack's, a blob's, or that of
+/// a file written anew.
+fn is_staged(name: &str) -> bool {
+	let digest = name
+		.strip_suffix(PACK)
+		.and_then(|name| name.strip_suffix('.'))
+		.unwrap_or(name);
+	REPLACED.contains(&name)
+		|| (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// The path below a drive that a backup's record says its folder has, with `/` between names,
+/// as this system writes it: `None` for one that leads elsewhere, as a full path or one through
+/// `..` does. Any of the person's devices writes the record, and this computer looks there.
+pub(crate) fn below_a_drive(recorded: &str) -> Option<PathBuf> {
+	let path = PathBuf::from(recorded.replace('/', std::path::MAIN_SEPARATOR_STR));
+	let is_below =
+		(path.components()).all(|component| matches!(component, std::path::Component::Normal(_)));
+	(is_below && !recorded.is_empty()).then_some(path)
+}
+
 /// A file's bytes in a backup's folder.
 fn read_all(files: &dyn BackupFolder, file: &str) -> io::Result<Vec<u8>> {
 	let mut bytes = Vec::new();
@@ -767,31 +811,32 @@ static SLOW: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 /// How long a mount where a look did not end in time is left out of looks.
 const SLOW_FOR: Duration = Duration::from_mins(10);
 
-/// Of `candidates`, each a mount's folder (or the folder itself), a folder there and the
-/// backup it may hold, those whose folder names that backup, in their order; looked at on a
-/// thread of their own, for at most `within`, so that a network share that does not answer
+/// What `look` finds in each of `candidates`, each a mount's folder (or a folder itself) and
+/// what to look at there, in their order; looked at on a thread of their own, for at most
+/// `within`, so that a network share that does not answer
 /// never holds up the caller: one found slow is left out of looks for a while.
-pub(crate) fn find_named(
-	candidates: Vec<(PathBuf, PathBuf, EntityId)>,
+fn look_within<T: Clone + Send + 'static, F: Send + 'static>(
+	candidates: Vec<(PathBuf, T)>,
 	within: Duration,
-) -> Vec<(EntityId, PathBuf)> {
+	look: impl Fn(&T) -> F + Send + 'static,
+) -> Vec<(T, F)> {
 	let now = Instant::now();
-	let candidates: Vec<(PathBuf, PathBuf, EntityId)> = {
+	let candidates: Vec<(PathBuf, T)> = {
 		let mut slow = SLOW
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
 		slow.retain(|_, since| now.duration_since(*since) < SLOW_FOR);
 		candidates
 			.into_iter()
-			.filter(|(root, _, _)| !slow.contains_key(root))
+			.filter(|(root, _)| !slow.contains_key(root))
 			.collect()
 	};
 	let (sender, results) = std::sync::mpsc::channel();
 	let looked = candidates.clone();
 	std::thread::spawn(move || {
-		for (at, (_, folder, backup)) in looked.into_iter().enumerate() {
-			let named = named_at(&folder) == Some(backup);
-			if sender.send((at, named)).is_err() {
+		for (at, (_, there)) in looked.into_iter().enumerate() {
+			let seen = look(&there);
+			if sender.send((at, seen)).is_err() {
 				return;
 			}
 		}
@@ -804,21 +849,51 @@ pub(crate) fn find_named(
 			break;
 		};
 		match results.recv_timeout(left) {
-			Ok((at, named)) => {
+			Ok((at, seen)) => {
 				answered = at + 1;
-				if named && let Some((_, folder, backup)) = candidates.get(at) {
-					found.push((*backup, folder.clone()));
+				if let Some((_, there)) = candidates.get(at) {
+					found.push((there.clone(), seen));
 				}
 			}
 			Err(_) => break,
 		}
 	}
-	if let Some((root, _, _)) = candidates.get(answered) {
+	if let Some((root, _)) = candidates.get(answered) {
 		SLOW.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.insert(root.clone(), Instant::now());
 	}
 	found
+}
+
+/// Of `candidates`, each a mount's folder (or the folder itself), a folder there and the
+/// backup it may hold, those whose folder names that backup, in their order, as far as they
+/// answer within `within`.
+pub(crate) fn find_named(
+	candidates: Vec<(PathBuf, PathBuf, EntityId)>,
+	within: Duration,
+) -> Vec<(EntityId, PathBuf)> {
+	let candidates = (candidates.into_iter())
+		.map(|(root, folder, backup)| (root, (folder, backup)))
+		.collect();
+	look_within(candidates, within, |(folder, backup)| {
+		named_at(folder) == Some(*backup)
+	})
+	.into_iter()
+	.filter(|(_, is_named)| *is_named)
+	.map(|((folder, backup), _)| (backup, folder))
+	.collect()
+}
+
+/// Folders as the file system resolves them, links and all, those that answer within `within`.
+pub(crate) fn resolve_within(folders: &[PathBuf], within: Duration) -> Vec<PathBuf> {
+	let candidates = (folders.iter())
+		.map(|folder| (folder.clone(), folder.clone()))
+		.collect();
+	look_within(candidates, within, |folder| fs::canonicalize(folder).ok())
+		.into_iter()
+		.filter_map(|(_, resolved)| resolved)
+		.collect()
 }
 
 /// A backup's folder, held by an update: locked, and marked as being updated, until it
@@ -883,10 +958,10 @@ impl<'a> Updating<'a> {
 				}
 			}
 		}
-		// What a pulled drive left half written.
+		// What a pulled drive left half written, by the names that an update writes there.
 		if let Ok(entries) = files.list(TMP) {
-			for (name, _) in entries {
-				let _ = files.remove(&joined(TMP, &name));
+			for (name, _) in entries.iter().filter(|(name, _)| is_staged(name)) {
+				let _ = files.remove(&joined(TMP, name));
 			}
 		}
 		Ok(Some(Self {
@@ -1188,12 +1263,73 @@ mod tests {
 	}
 
 	#[test]
+	fn a_folder_that_does_not_answer_holds_no_look_up_for_long() {
+		let folder = |name: &str| PathBuf::from(format!("/no answer/{name}"));
+		let candidates: Vec<(PathBuf, PathBuf)> = ["usb", "nas", "disk"]
+			.map(|name| (folder(name), folder(name)))
+			.into();
+		let nas = folder("nas");
+		let look = move |at: &PathBuf| {
+			if *at == nas {
+				std::thread::sleep(Duration::from_secs(60));
+			}
+		};
+		let began = Instant::now();
+		let within = Duration::from_millis(500);
+		let seen = look_within(candidates.clone(), within, look.clone());
+		assert_eq!(seen, [(folder("usb"), ())], "what answered before it");
+		// The next look leaves it out.
+		let seen = look_within(candidates, Duration::from_secs(20), look);
+		assert_eq!(seen, [(folder("usb"), ()), (folder("disk"), ())]);
+		assert!(began.elapsed() < Duration::from_secs(20));
+	}
+
+	#[test]
 	fn a_mount_point_reads_with_its_escapes() {
 		assert_eq!(
 			unescape_mount("/run/media/ada/My\\040Stick"),
 			"/run/media/ada/My Stick"
 		);
 		assert_eq!(unescape_mount("/plain"), "/plain");
+	}
+
+	#[test]
+	fn a_recorded_folder_is_below_a_drive() {
+		assert_eq!(
+			below_a_drive("Backups/NibKeep"),
+			Some(Path::new("Backups").join("NibKeep"))
+		);
+		for elsewhere in [
+			"",
+			"/",
+			"/home/ada",
+			"//nas/share",
+			"../Documents",
+			"a/../../b",
+		] {
+			assert_eq!(below_a_drive(elsewhere), None, "{elsewhere:?}");
+		}
+		#[cfg(windows)]
+		for elsewhere in [
+			r"C:\Users\Ada",
+			"C:/Users/Ada",
+			"C:Ada",
+			r"\\nas\share",
+			r"\Users",
+		] {
+			assert_eq!(below_a_drive(elsewhere), None, "{elsewhere:?}");
+		}
+	}
+
+	#[test]
+	fn an_update_cleans_only_what_updates_write() {
+		let digest = "ab".repeat(32);
+		for staged in [&digest, &format!("{digest}.pack"), RECORD, RECOVERY_FILE] {
+			assert!(is_staged(staged), "{staged}");
+		}
+		for other in ["thesis.txt", "ab.pack", ".pack", "record.cbor.old"] {
+			assert!(!is_staged(other), "{other}");
+		}
 	}
 
 	#[test]
