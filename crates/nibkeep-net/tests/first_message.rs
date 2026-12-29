@@ -84,7 +84,8 @@ fn a_connection_without_its_first_message_in_time_is_closed_and_never_taken() {
 #[test]
 fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() {
 	let server = Network::start(&[33; 32], Options::LOCAL).expect("starts");
-	// One of its addresses alone, so that every connection comes from one address too.
+	// One of its addresses alone, and an endpoint of its own for each connection, as one that
+	// connected before learns the server's other addresses, and may come from another itself.
 	let mut addresses = server.local_addresses();
 	addresses.retain(|address| address.ip() == Ipv4Addr::LOCALHOST);
 	assert_eq!(addresses.len(), 1);
@@ -92,14 +93,16 @@ fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() 
 	server.know(BTreeSet::from([known.endpoint()]));
 	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
 	let (stalled, closed) = runtime.block_on(async {
-		let stranger = raw(&[35; 32]).await;
+		let mut strangers = Vec::new();
 		let mut stalled = Vec::new();
 		let mut closed = Vec::new();
-		for _ in 0..MOST_WAITING_FROM_ONE + 4 {
+		for secret in (100..).take(MOST_WAITING_FROM_ONE + 4) {
+			let stranger = raw(&[secret; 32]).await;
 			match stall(&stranger, &server, &addresses).await {
 				Ok(stalling) => stalled.push(stalling),
 				Err(why) => closed.push(why),
 			}
+			strangers.push(stranger);
 		}
 		// Those over the limit are closed at once; the others wait.
 		let waits: Vec<_> = stalled
@@ -119,7 +122,7 @@ fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() 
 				closed.push(why);
 			}
 		}
-		(stalled, closed)
+		((strangers, stalled), closed)
 	});
 	assert_eq!(closed.len(), 4, "{closed:?}");
 	assert!(
