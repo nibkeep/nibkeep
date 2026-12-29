@@ -173,9 +173,13 @@ fn a_first_message_longer_than_its_protocol_needs_is_not_taken() {
 			let mut connection = client
 				.connect_at(server.endpoint(), &addresses, protocol, TIMEOUT)
 				.expect("connects");
-			connection
-				.send(&vec![0; length])
-				.expect("sends, or finds out later");
+			// The server closes one too long once it read the length, maybe while the rest of the
+			// message is still being sent.
+			let sent = connection.send(&vec![0; length]);
+			assert!(
+				sent.is_ok() || !taken,
+				"{protocol:?}, {length} bytes: {sent:?}"
+			);
 			let wait = if taken {
 				TIMEOUT
 			} else {
