@@ -78,6 +78,51 @@ fn it_tells_its_version() {
 	assert_eq!(refused.code(), Some(2));
 }
 
+/// What a program says of a failure holds no character that a terminal would act on.
+#[test]
+fn what_failed_shows_its_control_characters() {
+	let test = Test::new("control characters");
+	let shown = "\\u{1b}[31m";
+	let nib = PathBuf::from(env!("CARGO_BIN_EXE_nib"));
+	for (program, arguments) in [(built(), &[][..]), (nib, &["status"][..])] {
+		let ran = Command::new(&program)
+			.args(arguments)
+			.current_dir(&test.here)
+			.env("NIBKEEP_TEST_RELAY", "https://localhost gone\u{1b}[31m")
+			.env("NIBKEEP_LIBRARY", &test.here)
+			.env("NIBKEEP_STATE", test.here.join("state"))
+			.env("NIBKEEP_NO_KEYSTORE", "1")
+			.env("NIBKEEP_NO_LOGIN_ENTRY", "1")
+			.stdin(Stdio::null())
+			.output()
+			.expect("runs");
+		assert_eq!(ran.status.code(), Some(1), "{program:?}");
+		let said = String::from_utf8(ran.stderr).expect("UTF-8");
+		assert!(
+			said.contains(&format!("cannot read gone{shown}: ")),
+			"{said:?}"
+		);
+		assert!(!said.contains('\u{1b}') && said.ends_with('\n'), "{said:?}");
+	}
+	// A folder of state that is a file.
+	#[cfg(unix)]
+	{
+		let state = test.here.join("state\u{1b}[31m");
+		std::fs::write(&state, "").expect("writes");
+		let ran = Command::new(built())
+			.env("NIBKEEP_STATE", &state)
+			.env("NIBKEEP_NO_KEYSTORE", "1")
+			.env("NIBKEEP_NO_LOGIN_ENTRY", "1")
+			.stdin(Stdio::null())
+			.output()
+			.expect("runs");
+		assert_eq!(ran.status.code(), Some(1));
+		let said = String::from_utf8(ran.stderr).expect("UTF-8");
+		assert!(said.contains(&format!("state{shown}")), "{said:?}");
+		assert!(!said.contains('\u{1b}') && said.ends_with('\n'), "{said:?}");
+	}
+}
+
 #[test]
 fn of_two_copies_the_one_the_list_names_runs() {
 	// A library that is not here, which a copy keeps listed, and tries again now and then.

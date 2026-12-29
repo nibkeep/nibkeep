@@ -25,7 +25,7 @@ use nibkeep_node::{BackgroundOptions, DEFAULT_PORT, NetworkOptions, service};
 fn main() -> ExitCode {
 	// A relay that tests run, which only a build with debug assertions trusts.
 	if let Err(error) = nibkeep_node::trust_test_relay_from_environment() {
-		eprintln!("{SERVICE_PROGRAM}: {error}");
+		say_failed(&error.to_string());
 		return ExitCode::FAILURE;
 	}
 	let mut arguments = std::env::args_os().skip(1);
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
 	nibkeep_node::name_program(SERVICE_PROGRAM);
 	let (Some(settings), Ok(program)) = (at_login::settings_folder(), std::env::current_exe())
 	else {
-		eprintln!("{SERVICE_PROGRAM}: there is no home folder here");
+		say_failed("there is no home folder here");
 		return ExitCode::FAILURE;
 	};
 	let stop = stop_on_signals();
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
 	match at_login::serve_at_login(&settings, &options, now, || UnwrapErr(SysRng), &stop) {
 		Ok(_) => ExitCode::SUCCESS,
 		Err(error) => {
-			eprintln!("{SERVICE_PROGRAM}: {error}");
+			say_failed(&error.to_string());
 			ExitCode::FAILURE
 		}
 	}
@@ -120,15 +120,15 @@ fn serve_service(arguments: AsService) -> ExitCode {
 		.library
 		.or_else(|| std::env::var_os("NIBKEEP_LIBRARY").map(PathBuf::from));
 	let (Some(library), Some(key_file)) = (given(library), given(arguments.key_file)) else {
-		eprintln!(
-			"{SERVICE_PROGRAM}: --service needs the library, with --library FOLDER or NIBKEEP_LIBRARY, and its key file, with --key-file FILE or NIBKEEP_KEY_FILE"
+		say_failed(
+			"--service needs the library, with --library FOLDER or NIBKEEP_LIBRARY, and its key file, with --key-file FILE or NIBKEEP_KEY_FILE",
 		);
 		return ExitCode::from(2);
 	};
 	let folder = match std::path::absolute(&library) {
 		Ok(folder) => folder,
 		Err(error) => {
-			eprintln!("{SERVICE_PROGRAM}: {}: {error}", library.display());
+			say_failed(&format!("{}: {error}", library.display()));
 			return ExitCode::FAILURE;
 		}
 	};
@@ -136,10 +136,7 @@ fn serve_service(arguments: AsService) -> ExitCode {
 	let key = match nibkeep_cli::read_key_file(&key_file) {
 		Ok(key) => key,
 		Err(error) => {
-			eprintln!(
-				"{SERVICE_PROGRAM}: {}",
-				nibkeep_cli::printable(&error.to_string())
-			);
+			say_failed(&error.to_string());
 			return ExitCode::FAILURE;
 		}
 	};
@@ -168,8 +165,13 @@ fn serve_service(arguments: AsService) -> ExitCode {
 	}
 }
 
+/// Says on standard error why the program ends, as [`log`] writes it.
+fn say_failed(why: &str) {
+	log(&format!("{SERVICE_PROGRAM}: {why}\n"));
+}
+
 /// Writes lines to standard error at once, with what another device wrote, such as its
-/// name, unable to change what a terminal shows.
+/// name, and what a path or an error holds, unable to change what a terminal shows.
 fn log(text: &str) {
 	if !text.is_empty() {
 		eprint!("{}", nibkeep_cli::printable(text));
