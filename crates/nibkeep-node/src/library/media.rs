@@ -194,7 +194,8 @@ fn moment(value: &EntryValue, offset: Option<&str>) -> Option<Edtf> {
 	format!("{local}{zone}").parse().ok()
 }
 
-/// The minutes of an offset from UTC as EXIF writes it, such as `+01:00` or `-04:30`.
+/// The minutes of an offset from UTC as EXIF writes it, such as `+01:00` or `-04:30`: a sign,
+/// and hours and minutes in digits alone.
 fn offset_minutes(text: &str) -> Option<i32> {
 	let text = text.trim_end_matches('\0').trim();
 	let (sign, rest) = match text.as_bytes().first()? {
@@ -202,8 +203,13 @@ fn offset_minutes(text: &str) -> Option<i32> {
 		b'-' => (-1, &text[1..]),
 		_ => return None,
 	};
+	// Reading a number takes a sign of its own, which no digit is.
+	let number = |digits: &str| -> Option<i32> {
+		let only_digits = digits.bytes().all(|byte| byte.is_ascii_digit());
+		only_digits.then(|| digits.parse().ok()).flatten()
+	};
 	let (hours, minutes) = rest.split_once(':')?;
-	let (hours, minutes): (i32, i32) = (hours.parse().ok()?, minutes.parse().ok()?);
+	let (hours, minutes) = (number(hours)?, number(minutes)?);
 	(hours <= 14 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
@@ -269,6 +275,20 @@ mod tests {
 		assert_eq!(offset_minutes("+00:00\0"), Some(0));
 		assert_eq!(offset_minutes("01:00"), None);
 		assert_eq!(offset_minutes("+25:00"), None);
+		// A second sign, or a number too large, is no offset.
+		for wrong in [
+			"+-1:00",
+			"--1:00",
+			"++1:00",
+			"+01:-30",
+			"+01:+30",
+			"+-2147483648:00",
+			"+99999999999:00",
+			"+:30",
+			"+01:",
+		] {
+			assert_eq!(offset_minutes(wrong), None, "{wrong}");
+		}
 	}
 
 	#[test]
