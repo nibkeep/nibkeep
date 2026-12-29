@@ -58,7 +58,10 @@ use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_key
 use nibkeep_base::cbor::{self, ToCbor as _};
 use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
-use nibkeep_crypto::{DecryptionKey, Key, KeyId, PassphraseParams, ShortKey, VerifyingKey};
+use nibkeep_crypto::{
+	DecryptionKey, Ed25519SigningKey, Key, KeyId, PassphraseParams, ShortKey, SigningKey,
+	VerifyingKey,
+};
 use nibkeep_governance::{RecoveryListing, SealedSecretsKey};
 use nibkeep_log::{
 	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
@@ -66,7 +69,7 @@ use nibkeep_log::{
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
 	Access, Caller, MOST_IN_ORDER, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
-	Plan, RecoveryCopy, Token,
+	Plan, RecoverySigner, SignedRecovery, Token,
 };
 use nibkeep_node::{
 	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
@@ -2779,10 +2782,7 @@ impl Run {
 			64..66 => Request::Recovery(if self.draw(2) == 0 {
 				None
 			} else {
-				Some(RecoveryCopy {
-					keys: vec![self.rng.signing_key().id()],
-					file: b"a file that nobody opens".to_vec(),
-				})
+				Some(Box::new(self.rng.signing_key()))
 			}),
 			66..70 => {
 				// Mostly the owners as they stand, with a key of its own making; now and then
@@ -3238,7 +3238,8 @@ enum Request {
 	AddKey(KeyId),
 	Owners(Vec<KeyId>),
 	List(Vec<KeyId>),
-	Recovery(Option<RecoveryCopy>),
+	/// It sets a recovery file that nobody opens, for a recovery key of its own making.
+	Recovery(Option<Box<SigningKey>>),
 	Pass,
 	Fill,
 	/// It presents a token of the person's mailbox, of the serial that opened it and a
@@ -3426,8 +3427,13 @@ fn ask<T: nibkeep_sync::Transport>(
 			}
 			None
 		}
-		Request::Recovery(copy) => {
-			session.set_recovery(copy.clone())?;
+		Request::Recovery(code) => {
+			let at = (&session.relay(), session.welcome().mailbox);
+			let signed = code.as_ref().map(|code| {
+				let signer = RecoverySigner::of(code, Ed25519SigningKey::from_bytes(&[7; 32]));
+				SignedRecovery::sign(at, &[signer], b"a file that nobody opens".to_vec())
+			});
+			session.set_recovery(signed)?;
 			None
 		}
 		Request::Pass => {

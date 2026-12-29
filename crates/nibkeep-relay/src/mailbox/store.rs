@@ -727,8 +727,13 @@ impl Mailboxes for MailboxStore {
 		caller: &Caller,
 		copy: Option<&RecoveryCopy>,
 	) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
 		self.write_as_owner(caller, |db, _| {
-			recovery::set(db, caller.mailbox.as_bytes(), caller.key.id(), copy)?;
+			let mailbox = caller.mailbox.as_bytes();
+			if copy.is_some() && !plans::takes(db, mailbox, now)? {
+				return Ok(Err(Refusal::NotAllowed));
+			}
+			recovery::set(db, mailbox, caller.key.id(), copy)?;
 			Ok(Ok(()))
 		})
 	}

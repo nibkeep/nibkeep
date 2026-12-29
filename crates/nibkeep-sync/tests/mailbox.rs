@@ -14,10 +14,11 @@ use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
-	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MOST_REQUESTS,
-	MOST_WAIT_DAYS, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Mailboxes,
-	MemoryMailboxes, Order, Plan, REQUEST_WAIT, RecoveryCopy, RecoveryJoin, RecoveryLink, Served,
-	Token, Welcome, find_mailboxes, from_z_base_32, present_guest, respond_mailbox, z_base_32,
+	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MOST_RECOVERY_FILE,
+	MOST_RECOVERY_KEYS, MOST_REQUESTS, MOST_WAIT_DAYS, MailboxLink, MailboxSession, MailboxState,
+	MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan, REQUEST_WAIT, RecoveryJoin,
+	RecoveryLink, RecoverySigner, Served, SignedRecovery, Token, Welcome, find_mailboxes,
+	from_z_base_32, present_guest, respond_mailbox, z_base_32,
 };
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
 use nibkeep_testkit::TestRng;
@@ -215,12 +216,10 @@ impl Relay {
 		codes: &[&SigningKey],
 		file: &[u8],
 	) {
-		let copy = RecoveryCopy {
-			keys: codes.iter().map(|code| code.short_key().id()).collect(),
-			file: file.to_vec(),
-		};
+		let signers: Vec<RecoverySigner> = codes.iter().map(|code| signer(code)).collect();
 		let (set, served) = self.session(rng, owner, mailbox, |mut session, _| {
-			session.set_recovery(Some(copy))?;
+			let at = (&session.relay(), mailbox);
+			session.set_recovery(Some(SignedRecovery::sign(at, &signers, file.to_vec())))?;
 			session.end()
 		});
 		served.expect("the relay answered");
@@ -2384,32 +2383,84 @@ fn a_recovery_code_works_past_the_plans_end_and_an_order_to_close() {
 fn a_recovery_file_has_its_limits() {
 	let (mut rng, relay, mut owner, _) = two_devices("recovery limits");
 	let mailbox = relay.opened(&mut rng, &mut owner);
-	let copy = |keys: usize, bytes: usize| RecoveryCopy {
-		keys: (0..keys)
-			.map(|n| KeyId::from_bytes([u8::try_from(n).expect("few"); 32]))
-			.collect(),
-		file: vec![1; bytes],
+	let signers: Vec<RecoverySigner> = (0..=MOST_RECOVERY_KEYS)
+		.map(|_| signer(&rng.signing_key()))
+		.collect();
+	let copy = |relay: &[u8; 32], keys: usize, bytes: usize| {
+		SignedRecovery::sign((relay, mailbox), &signers[..keys], vec![1; bytes])
 	};
-	let most = copy(
-		nibkeep_sync::mailbox::MOST_RECOVERY_KEYS,
-		nibkeep_sync::mailbox::MOST_RECOVERY_FILE,
-	);
-	for wrong in [
-		copy(0, 1),
-		copy(most.keys.len() + 1, 1),
-		copy(1, most.file.len() + 1),
+	for (keys, bytes) in [
+		(0, 1),
+		(MOST_RECOVERY_KEYS + 1, 1),
+		(1, MOST_RECOVERY_FILE + 1),
 	] {
 		let (set, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+			let wrong = copy(&session.relay(), keys, bytes);
 			session.set_recovery(Some(wrong))
 		});
 		assert!(matches!(set, Err(SyncError::Protocol(_))), "{set:?}");
 	}
 	let (set, _) = relay.session(&mut rng, &mut owner, mailbox, |mut session, _| {
+		let most = copy(&session.relay(), MOST_RECOVERY_KEYS, MOST_RECOVERY_FILE);
 		session.set_recovery(Some(most.clone()))?;
 		let state = session.state()?;
 		session.end()?;
-		Ok(state)
+		Ok((state, most.keys()))
 	});
-	let recovery = set.expect("at the limits").recovery.expect("an owner's");
-	assert_eq!(recovery.keys, most.keys);
+	let (state, keys) = set.expect("at the limits");
+	assert_eq!(state.recovery.expect("an owner's").keys, keys);
+}
+
+#[test]
+fn a_mailbox_keeps_a_recovery_file_only_for_codes_that_signed_it() {
+	let (mut rng, relay, mut owner, _) = two_devices("signed recovery");
+	let mailbox = relay.opened(&mut rng, &mut owner);
+	let (code, others) = (rng.signing_key(), rng.signing_key());
+	let mut set = |rng: &mut TestRng, sign: &dyn Fn(&[u8; 32]) -> SignedRecovery| {
+		let (set, _) = relay.session(rng, &mut owner, mailbox, |mut session, _| {
+			let signed = sign(&session.relay());
+			session.set_recovery(Some(signed))?;
+			session.end()
+		});
+		set
+	};
+	let refused = |set: Result<(), SyncError>| {
+		assert!(
+			matches!(set, Err(SyncError::Ended(Reason::Refused))),
+			"{set:?}"
+		);
+	};
+	let file = || b"file".to_vec();
+	// Another person's code, whose ID and key the device knows, with a file key of its own.
+	let borrowed = || RecoverySigner {
+		recovery: others.short_key(),
+		..signer(&code)
+	};
+	refused(set(&mut rng, &|relay| {
+		SignedRecovery::sign((relay, mailbox), &[borrowed()], file())
+	}));
+	refused(set(&mut rng, &|relay| {
+		SignedRecovery::sign((relay, mailbox), &[signer(&code), borrowed()], file())
+	}));
+	// A file that a device signed for another mailbox, or another relay.
+	refused(set(&mut rng, &|relay| {
+		let other = MailboxId::from_bytes([9; 16]);
+		SignedRecovery::sign((relay, other), &[signer(&code)], file())
+	}));
+	refused(set(&mut rng, &|_| {
+		SignedRecovery::sign((&[9; 32], mailbox), &[signer(&code)], file())
+	}));
+	assert!(relay.find(&mut rng, &others).is_err());
+	assert!(relay.find(&mut rng, &code).is_err());
+	set(&mut rng, &|relay| {
+		SignedRecovery::sign((relay, mailbox), &[signer(&code)], file())
+	})
+	.expect("the code signed it");
+	assert_eq!(relay.find(&mut rng, &code).expect("finds").len(), 1);
+	assert!(relay.find(&mut rng, &others).is_err());
+}
+
+/// What signs a recovery file for `code`, with a file key that it signed.
+fn signer(code: &SigningKey) -> RecoverySigner {
+	RecoverySigner::of(code, Ed25519SigningKey::from_bytes(&[7; 32]))
 }

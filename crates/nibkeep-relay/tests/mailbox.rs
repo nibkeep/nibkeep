@@ -3514,6 +3514,36 @@ fn a_thief_takes_no_recovery_key_away_by_taking_devices_off() {
 	);
 }
 
+#[test]
+fn a_mailbox_that_takes_nothing_takes_no_recovery_file_but_gives_it_up() {
+	let ended = |world: &World| Plan {
+		ends: Some(world.clock.now() + 1),
+		..Plan::lasting(GIB)
+	};
+	for plan in [&ended, &|_: &World| Plan::forwarding()] as [&dyn Fn(&World) -> Plan; 2] {
+		let mut world = World::new("recovery without a plan", Settings::default(), GIB);
+		let owner = world.owner.clone();
+		let code = KeyId::from_bytes([8; 32]);
+		world.set_recovery(&owner, &[code]);
+		let plan = plan(&world);
+		assert!(world.store.set_plan(world.mailbox, &plan).expect("sets"));
+		world.clock.advance(2);
+		let caller = world.caller(&owner);
+		let copy = RecoveryCopy {
+			keys: vec![code, KeyId::from_bytes([9; 32])],
+			file: b"another".to_vec(),
+		};
+		let set = world.store.set_recovery(&caller, Some(&copy));
+		assert_eq!(set.expect("answers"), Err(Refusal::NotAllowed));
+		assert_eq!(world.store.find(&copy.keys[1]).expect("finds"), []);
+		let found = world.store.find(&code).expect("finds");
+		assert_eq!(found[0].file, b"file");
+		let taken = world.store.set_recovery(&caller, None);
+		assert_eq!(taken.expect("answers"), Ok(()));
+		assert_eq!(world.store.find(&code).expect("finds"), []);
+	}
+}
+
 impl World {
 	/// Sets the recovery file as `by`, an owner device, with `keys` that open it.
 	fn set_recovery(&mut self, by: &Device, keys: &[KeyId]) {

@@ -16,6 +16,7 @@ mod link;
 mod memory;
 pub(crate) mod message;
 mod owners;
+mod recovery;
 mod respond;
 
 pub use initiate::{MailboxSession, MailboxSynced, find_mailboxes, present_guest};
@@ -30,6 +31,7 @@ pub use message::{
 	OrderState, RecoveryCopy, RecoveryJoin, RecoveryState, Welcome,
 };
 pub use owners::{OwnerDevice, OwnerDevices, Removal};
+pub use recovery::{RecoverySigner, SignedRecovery};
 pub use respond::{
 	Access, Caller, Decided, MailboxOffer, Mailboxes, Refusal, Served, respond_mailbox,
 };

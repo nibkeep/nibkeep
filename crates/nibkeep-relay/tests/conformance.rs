@@ -789,6 +789,18 @@ where
 			mailboxes.receive_change(&owner, f.space, f.waiting.clone(), false)
 		),
 	);
+	let copy = RecoveryCopy {
+		keys: vec![f.added.id()],
+		file: b"file".to_vec(),
+	};
+	note(
+		"no file",
+		format!("{:?}", mailboxes.set_recovery(&owner, Some(&copy))),
+	);
+	note(
+		"no file",
+		format!("{:?}", mailboxes.set_recovery(&owner, None)),
+	);
 	at(from + 30 * DAY);
 	note("emptied", format!("{:?}", mailboxes.access(&listed_one)));
 	note("emptied", state(mailboxes, &owner));

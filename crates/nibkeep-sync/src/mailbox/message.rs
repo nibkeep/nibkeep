@@ -10,7 +10,8 @@ use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 
 use super::{
 	MOST_ADDED, MOST_FOUND, MOST_IN_ORDER, MOST_JOINS, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS,
-	MOST_ORDERS, MOST_OWNERS, MOST_RECOVERY_FILE, MOST_RECOVERY_KEYS, MOST_WAIT_DAYS, Token,
+	MOST_ORDERS, MOST_OWNERS, MOST_RECOVERY_FILE, MOST_RECOVERY_KEYS, MOST_WAIT_DAYS,
+	SignedRecovery, Token,
 };
 use crate::message::{end_message, kind_and_items, message, protocol, reason_of, wrong_form};
 use crate::{Reason, SyncError, Transport};
@@ -864,7 +865,7 @@ pub(crate) enum Request {
 	GuestPass,
 	/// `[30, keys, file]`: sets the recovery file, with the IDs of the recovery keys that open
 	/// it, or takes it away.
-	SetRecovery(Option<RecoveryCopy>),
+	SetRecovery(Option<SignedRecovery>),
 	/// `[2, logs]`: begins the sync of these logs.
 	Sync(Vec<SpaceId>),
 	/// `[8]`: ends without a sync.
@@ -906,10 +907,7 @@ impl Request {
 			}
 			Self::SetWait(days) => message(kind, vec![days.to_cbor()]),
 			Self::SetRecovery(None) => message(kind, vec![Value::Array(Vec::new()), Value::Null]),
-			Self::SetRecovery(Some(copy)) => message(
-				kind,
-				vec![copy.keys.to_cbor(), Value::Bytes(copy.file.clone())],
-			),
+			Self::SetRecovery(Some(signed)) => message(kind, signed.to_items()),
 			Self::Sync(logs) => message(kind, vec![logs.to_cbor()]),
 		}
 	}
@@ -941,13 +939,7 @@ impl Request {
 			(29, []) => Self::GuestPass,
 			(30, [Value::Array(none), Value::Null]) if none.is_empty() => Self::SetRecovery(None),
 			(30, [keys, Value::Bytes(file)]) => {
-				if file.len() > MOST_RECOVERY_FILE {
-					return Err(SyncError::protocol("a recovery file that is too large"));
-				}
-				Self::SetRecovery(Some(RecoveryCopy {
-					keys: sorted(keys, 1, MOST_RECOVERY_KEYS, "recovery keys", key)?,
-					file: file.clone(),
-				}))
+				Self::SetRecovery(Some(SignedRecovery::from_items(keys, file)?))
 			}
 			(2, [logs]) => Self::Sync(sorted(logs, 0, MOST_LOGS, "logs", space_of)?),
 			(8, []) => Self::End,
@@ -1110,7 +1102,7 @@ fn sorted<T: Ord>(
 
 /// A list of at most `most` values, each read by `read`, sorted by `by` and without two of
 /// the same.
-fn sorted_by<T, K: Ord>(
+pub(super) fn sorted_by<T, K: Ord>(
 	value: &Value,
 	most: usize,
 	what: &str,
@@ -1136,7 +1128,7 @@ mod tests {
 	use nibkeep_base::{ChangeId, Hash, SpaceId};
 	use nibkeep_crypto::KeyId;
 
-	use super::{Answer, Request};
+	use super::{Answer, MailboxId, Request, SignedRecovery};
 	use crate::message::message;
 
 	fn keys(count: u8) -> Vec<KeyId> {
@@ -1349,32 +1341,46 @@ mod tests {
 
 	#[test]
 	fn a_recovery_file_comes_with_its_keys_or_goes_without_any() {
-		use crate::mailbox::{MOST_RECOVERY_FILE, RecoveryCopy};
-		let set = |keys: Vec<KeyId>, file: Value| message(30, vec![keys.to_cbor(), file]);
+		use nibkeep_crypto::{Ed25519SigningKey, SigningKey};
+
+		use crate::mailbox::{MOST_RECOVERY_FILE, RecoverySigner};
+		let at = (&[1; 32], MailboxId::from_bytes([2; 16]));
 		let file = |len: usize| Value::Bytes(vec![7; len]);
+		let signers: Vec<RecoverySigner> = (0..17)
+			.map(|n| {
+				let code = SigningKey::from_bytes(&[n; 32]);
+				RecoverySigner::of(&code, Ed25519SigningKey::from_bytes(&[n; 32]))
+			})
+			.collect();
+		let signed = SignedRecovery::sign(at, &signers, vec![7; MOST_RECOVERY_FILE]);
+		let [Value::Array(all), _] = &signed.to_items()[..] else {
+			panic!("the keys and the file");
+		};
+		let set = |keys: Vec<Value>, file: Value| message(30, vec![Value::Array(keys), file]);
 		assert_eq!(
 			Request::decode(&set(Vec::new(), Value::Null)).ok(),
 			Some(Request::SetRecovery(None))
 		);
-		let most = Request::SetRecovery(Some(RecoveryCopy {
-			keys: keys(16),
-			file: vec![7; MOST_RECOVERY_FILE],
-		}));
+		let most = SignedRecovery::sign(at, &signers[..16], vec![7; MOST_RECOVERY_FILE]);
+		let most = Request::SetRecovery(Some(most));
 		assert_eq!(Request::decode(&most.encode()).ok(), Some(most));
 		assert!(
-			Request::decode(&set(keys(1), Value::Null)).is_err(),
+			Request::decode(&set(all[..1].to_vec(), Value::Null)).is_err(),
 			"no file"
 		);
 		assert!(
 			Request::decode(&set(Vec::new(), file(9))).is_err(),
 			"no key"
 		);
-		assert!(Request::decode(&set(keys(17), file(9))).is_err(), "17 keys");
 		assert!(
-			Request::decode(&set(keys(1), file(MOST_RECOVERY_FILE + 1))).is_err(),
+			Request::decode(&set(all.clone(), file(9))).is_err(),
+			"17 keys"
+		);
+		assert!(
+			Request::decode(&set(all[..1].to_vec(), file(MOST_RECOVERY_FILE + 1))).is_err(),
 			"too large"
 		);
-		let mut unsorted = keys(2);
+		let mut unsorted = all[..2].to_vec();
 		unsorted.reverse();
 		assert!(
 			Request::decode(&set(unsorted, file(9))).is_err(),

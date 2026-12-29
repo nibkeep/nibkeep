@@ -12,7 +12,7 @@ use std::path::Path;
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::{Key, RecoveryCode, Signature, key_hash};
-use nibkeep_governance::{RecoveryEntry, SpaceEntry, recovery_record};
+use nibkeep_governance::{SpaceEntry, recovery_record, signed_recovery_entry};
 use nibkeep_log::ChangeId;
 
 use crate::NodeError;
@@ -27,8 +27,9 @@ const SUITE: u8 = 1;
 /// record, `[record, entry, signature]`, the code's record in the personal space, the
 /// personal space's entry for it, as the personal space gives a space to a replica, and the
 /// code's signature of what the entry names, which the personal space states on the code's
-/// record ([`RecoveryEntry`]); and the BLAKE3 hash of the canonical encoding of `codes`, so
-/// that a file damaged on its drive reads as damaged, and is written again.
+/// record ([`RecoveryEntry`](nibkeep_governance::RecoveryEntry)); and the BLAKE3 hash of the
+/// canonical encoding of `codes`, so that a file damaged on its drive reads as damaged, and is
+/// written again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryFile {
 	entries: Vec<(EntityId, SpaceEntry, Signature)>,
@@ -108,17 +109,10 @@ impl RecoveryFile {
 			if recovery_record(entry.space, entry.member, &key) != *record {
 				continue;
 			}
-			let signed = RecoveryEntry {
-				space: entry.space,
-				member: entry.member,
-				root: entry.root,
-				hash: entry.hash,
-				key: key.clone(),
-				signature: signature.clone(),
-			};
+			let named = (entry.space, entry.member, entry.root);
 			// An entry that the code signed and that does not open was sealed to it anew by
 			// someone else, as the file's check rules out a damaged drive.
-			if signed.verifies()
+			if signed_recovery_entry(&key, named, entry.hash, signature)
 				&& let Some(opened) = entry.open(&decryption, *record)
 				&& key_hash(&opened) == entry.hash
 			{
@@ -194,6 +188,7 @@ impl FromCbor for RecoveryFile {
 #[cfg(test)]
 mod tests {
 	use nibkeep_crypto::key_hash;
+	use nibkeep_governance::RecoveryEntry;
 	use nibkeep_testkit::TestRng;
 
 	use super::*;
@@ -235,6 +230,16 @@ mod tests {
 		}
 	}
 
+	/// What `code` signs of a personal space as it is named, with a file key of its own.
+	fn signed_by(
+		code: &RecoveryCode,
+		named: (SpaceId, EntityId, nibkeep_base::Hash),
+		hash: nibkeep_base::Hash,
+	) -> RecoveryEntry {
+		let file_key = nibkeep_crypto::Ed25519SigningKey::from_bytes(&[7; 32]);
+		RecoveryEntry::sign(code, named, hash, file_key.verifying_key())
+	}
+
 	/// An entry for `code` named for `member` in `space`, whose first change is `root` and
 	/// first key `first`, on the code's record, with the code's signature.
 	fn signed_entry(
@@ -251,7 +256,7 @@ mod tests {
 			(first, key_hash(first)),
 			rng,
 		);
-		let signed = RecoveryEntry::sign(code, (space, member, root), key_hash(first));
+		let signed = signed_by(code, (space, member, root), key_hash(first));
 		(record, entry, signed.signature)
 	}
 
@@ -287,8 +292,8 @@ mod tests {
 			));
 			// Nor does another code's signature of the same entry pass.
 			let other = RecoveryCode::generate(&mut rng);
-			let signed =
-				RecoveryEntry::sign(&other, (entry.space, entry.member, entry.root), entry.hash);
+			let named = (entry.space, entry.member, entry.root);
+			let signed = signed_by(&other, named, entry.hash);
 			let file = RecoveryFile::new(vec![(record, entry, signed.signature)]);
 			assert!(matches!(
 				file.open(&code),
