@@ -17,17 +17,17 @@ use nibkeep_sync::mailbox::{
 };
 
 use super::releases::PurgeWaits;
-use super::{MailboxUpkeep, Read, disagrees};
+use super::{MailboxUpkeep, Read, disagrees, logs_there};
 use crate::library::mailboxes::UsedMailbox;
 use crate::role::Records;
 use crate::{Library, NodeError};
 
 /// Brings a mailbox in step before the sync, with the state that the replica read, which this
-/// changes as it changes the mailbox: takes off the keys that the replica knows to be revoked
-/// or ended, adds the logs that the mailbox lacks, orders each purge that counts and that it
-/// has not ordered yet, as `records` say, but those that it returns, which wait for packs;
-/// cancels the orders that it does not agree with, but releases, which it judges after the
-/// sync; and takes a revoked code off the recovery file.
+/// changes as it changes the mailbox, for `logs`, those that its records put there: takes off
+/// the keys that the replica knows to be revoked or ended, adds the logs that the mailbox
+/// lacks, orders each purge that counts and that it has not ordered yet, as `records` say, but
+/// those that it returns, which wait for packs; cancels the orders that it does not agree with,
+/// but releases, which it judges after the sync; and takes a revoked code off the recovery file.
 pub(super) fn before<T: Transport>(
 	library: &Library,
 	session: &mut MailboxSession<'_, T>,
@@ -182,7 +182,10 @@ fn orders<T: Transport>(
 			Order::RemoveLog { log } => used.logs.contains(log),
 			// The replica syncs with it as a space that it holds names it.
 			Order::Close => true,
-			_ => disagrees(library, &open.order, &mut read)?,
+			order => {
+				order.log().is_none_or(|log| logs.contains(&log))
+					&& disagrees(library, order, &mut read)?
+			}
 		};
 		if cancels {
 			session.cancel(open.number)?;
@@ -216,11 +219,12 @@ impl After {
 		synced: &MailboxSynced,
 	) -> Result<Self, NodeError> {
 		let owners = library.owner_devices()?;
-		let unnamed = unnamed_logs(library, used, state, synced)?;
+		let named = logs_there(library, used)?;
+		let unnamed = unnamed_logs(library, &named, state, synced);
 		let mut lists = Vec::new();
 		let logs: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
 		for log in logs {
-			if unnamed.contains(&log) {
+			if !named.contains(&log) {
 				continue;
 			}
 			let Ok(Some(first)) = library.first_change(log) else {
@@ -329,23 +333,18 @@ fn sets_owners(own: KeyId, stated: &[KeyId], owners: &[KeyId]) -> bool {
 }
 
 /// The logs that the mailbox holds and the replica holds and is listed in, that no space that
-/// it holds names any more, as it now knows, and that no order removes yet, as `state` says.
+/// it holds names any more, as they are not among `named`, and that no order removes yet, as
+/// `state` says.
 /// Only of the logs that `synced` synced, so that the replica knows what the mailbox held of
 /// them, and that it holds a first change of: a space that it learned of in that sync, as
 /// through the personal space's log, it holds empty, and its records, which may name the
 /// mailbox, come at the next.
 fn unnamed_logs(
 	library: &Library,
-	used: &UsedMailbox,
+	named: &BTreeSet<SpaceId>,
 	state: &MailboxState,
 	synced: &MailboxSynced,
-) -> Result<Vec<SpaceId>, NodeError> {
-	let named: BTreeSet<SpaceId> = library
-		.mailboxes_in_use()?
-		.into_iter()
-		.filter(|now| now.relay == used.relay && now.mailbox == used.mailbox)
-		.flat_map(|now| now.logs)
-		.collect();
+) -> Vec<SpaceId> {
 	let removing: BTreeSet<SpaceId> = state
 		.orders
 		.iter()
@@ -356,7 +355,7 @@ fn unnamed_logs(
 		.collect();
 	let held: BTreeSet<SpaceId> = library.held_spaces().into_iter().collect();
 	let synced: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
-	Ok(state
+	state
 		.logs
 		.iter()
 		.map(|held| held.log)
@@ -368,7 +367,7 @@ fn unnamed_logs(
 				&& library.holds_space(*log)
 				&& matches!(library.first_change(*log), Ok(Some(_)))
 		})
-		.collect())
+		.collect()
 }
 
 #[cfg(test)]

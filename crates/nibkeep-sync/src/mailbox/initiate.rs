@@ -353,7 +353,8 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	/// `holder` keeps and lacks ([`Holder::wanted_blobs`], with [`Peer::Mailbox`]). Of `logs`,
 	/// the relay syncs those that the replica may use. In those in which the mailbox takes
 	/// nothing that the replica sends, as the answer to its hello says, it only takes: it sends
-	/// no item, and offers no blob
+	/// no item, and offers no blob, nor one that the relay asks for; and so in `taken`, logs
+	/// that the replica syncs too and does not give this mailbox, whatever the answer says
 	/// ([Sync, section 8](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
 	/// The connection then ends.
 	///
@@ -365,12 +366,15 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 	pub fn sync<H: Holder>(
 		self,
 		holder: &mut H,
-		logs: Vec<SpaceId>,
+		mut logs: Vec<SpaceId>,
+		taken: Vec<SpaceId>,
 		keeps: &mut Keeps<'_>,
 	) -> Result<MailboxSynced, SyncError> {
-		let takes: BTreeSet<SpaceId> = self.welcome.takes.iter().copied().collect();
+		let open: BTreeSet<SpaceId> = self.welcome.takes.iter().copied().collect();
+		let taken: BTreeSet<SpaceId> = taken.into_iter().collect();
+		logs.extend(&taken);
 		self.sync_in(holder, logs, keeps, |log| {
-			if takes.contains(&log) {
+			if open.contains(&log) && !taken.contains(&log) {
 				Mode::Mailbox
 			} else {
 				Mode::Taking

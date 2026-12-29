@@ -835,7 +835,7 @@ impl Relay {
 		self.session(network, device, mailbox, None, |session, device| {
 			let logs = device.spaces.keys().copied().collect();
 			session
-				.sync(device, logs, &mut |_, _, _| true)
+				.sync(device, logs, Vec::new(), &mut |_, _, _| true)
 				.expect("syncs")
 		})
 	}

@@ -567,7 +567,10 @@ fn settle_mailbox(
 	now: &dyn Fn() -> u64,
 ) -> Result<(), NodeError> {
 	let used = with.mailbox.clone();
-	let logs: BTreeSet<SpaceId> = synced.logs.iter().map(|log| log.space).collect();
+	let named = logs_there(library, &used)?;
+	let logs: BTreeSet<SpaceId> = (synced.logs.iter().map(|log| log.space))
+		.filter(|log| named.contains(log))
+		.collect();
 	let judging = (&used, state, &logs);
 	let against = disagreed(library, judging, offered.lacks_some, (records, now()))?;
 	if with.upkeep.owner {
@@ -633,6 +636,17 @@ fn settle_mailbox(
 	Ok(())
 }
 
+/// The logs that the records which the library holds now put in the mailbox `used`: a sync may
+/// have brought some, or taken some away.
+fn logs_there(library: &Library, used: &UsedMailbox) -> Result<BTreeSet<SpaceId>, NodeError> {
+	Ok(library
+		.mailboxes_in_use()?
+		.into_iter()
+		.filter(|now| now.relay == used.relay && now.mailbox == used.mailbox)
+		.flat_map(|now| now.logs)
+		.collect())
+}
+
 /// The IDs of the recovery keys whose codes open the recovery file of a mailbox whose state
 /// is `state`: none where its plan keeps nothing. `None` where it does not tell, as to one
 /// that is no owner device.
@@ -696,17 +710,15 @@ fn sync_connected<T: Transport>(
 			)
 		})
 		.collect();
-	// The logs of the spaces that name it, and of their groups; and any other that it holds
-	// and that the mailbox lets it use, so that it learns there of a space's record that
-	// names the mailbox, or of its own listing, before another device tells it.
+	// The logs of the spaces that name it, and of their groups: only of these does the relay
+	// get anything, or hear what the replica thinks of an order.
 	let mut logs: BTreeSet<SpaceId> = used.logs.iter().copied().collect();
-	logs.extend(
-		session
-			.welcome()
-			.logs
-			.iter()
-			.filter(|log| held.contains(log)),
-	);
+	// Any other that it holds and that the mailbox lets it use it only takes, so that it learns
+	// there of a space's record that names the mailbox, or of its own listing, before another
+	// device tells it: a relay may list a space that nobody put there.
+	let taken: Vec<SpaceId> = (session.welcome().logs.iter().copied())
+		.filter(|log| held.contains(log) && !logs.contains(log))
+		.collect();
 	let mut offered = Offered::default();
 	if with.upkeep.owner {
 		offered.purges = step::before(
@@ -730,7 +742,7 @@ fn sync_connected<T: Transport>(
 	// hello told the relay whom to forward for.
 	if state.used == 0 && session.welcome().takes.is_empty() {
 		session.end()?;
-		let nothing = logs.into_iter().map(|space| SpaceSynced {
+		let nothing = logs.into_iter().chain(taken).map(|space| SpaceSynced {
 			space,
 			sent: Counts::default(),
 			received: Counts::default(),
@@ -756,7 +768,7 @@ fn sync_connected<T: Transport>(
 	};
 	let mut syncing = Syncing::new(library, now);
 	syncing.offer_packs(offered.sealed());
-	let synced = session.sync(&mut syncing, logs.into_iter().collect(), &mut keeps);
+	let synced = session.sync(&mut syncing, logs.into_iter().collect(), taken, &mut keeps);
 	with.refused += syncing.refused();
 	offered.lacks_some = syncing.refused() > 0;
 	offered.there = syncing.packs_there();

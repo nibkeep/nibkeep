@@ -8,15 +8,16 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
+use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
+use nibkeep_model::{FieldName, Value};
 use nibkeep_net::testing::TestMailbox;
-use nibkeep_node::mailbox::{Caller, MailboxLink};
+use nibkeep_node::mailbox::{Caller, MailboxLink, Order};
 use nibkeep_node::{
 	DEFAULT_KEPT, Library, MailboxConnector, MailboxSyncedWith, NetworkOptions, Syncing,
 	open_mailbox, sync_with_mailboxes,
 };
 use nibkeep_relay::testing::{TestClock, mailboxes};
-use nibkeep_sync::{Holder as _, Holding};
+use nibkeep_sync::{Holder as _, Holding, Peer};
 use nibkeep_testkit::TestRng;
 
 use crate::common::devices::bytes;
@@ -229,43 +230,66 @@ fn synced_once<C: MailboxConnector>(
 }
 
 fn note(library: &mut Library, text: &str, at: u64, rng: &mut TestRng) {
-	let personal = library.personal_space();
+	note_in(library, library.personal_space(), text, at, rng);
+}
+
+/// Adds a note to a space; its entity.
+fn note_in(
+	library: &mut Library,
+	space: SpaceId,
+	text: &str,
+	at: u64,
+	rng: &mut TestRng,
+) -> EntityId {
 	library
 		.create_entity(
-			personal,
+			space,
 			&["local.note".parse().expect("a type")],
 			vec![(
 				"local.title".parse().expect("a field"),
-				nibkeep_model::Value::Text(text.to_owned()),
+				Value::Text(text.to_owned()),
 			)],
 			at,
 			rng,
 		)
-		.expect("makes a note");
+		.expect("makes a note")
 }
 
 /// Adds a file of `size` bytes made from `seed` to the personal space; returns its content's
 /// hash.
-fn add_file(library: &mut Library, (seed, size): (u8, usize), at: u64, rng: &mut TestRng) -> Hash {
+fn add_file(library: &mut Library, seeded: (u8, usize), at: u64, rng: &mut TestRng) -> Hash {
+	add_file_in(library, library.personal_space(), seeded, at, rng)
+}
+
+fn add_file_in(
+	library: &mut Library,
+	space: SpaceId,
+	(seed, size): (u8, usize),
+	at: u64,
+	rng: &mut TestRng,
+) -> Hash {
 	let folder = nibkeep_testkit::empty_directory(
 		env!("CARGO_TARGET_TMPDIR"),
 		&unique_folder("lying relay's files"),
 	);
 	let path = folder.join(format!("file {seed}.bin"));
 	fs::write(&path, bytes(seed, size)).expect("writes");
-	let personal = library.personal_space();
 	library
-		.add_file(personal, &path, at, rng)
+		.add_file(space, &path, at, rng)
 		.expect("adds")
 		.content
 }
 
 /// The changes of the personal space that a library holds.
 fn changes(library: &mut Library) -> BTreeSet<ChangeId> {
-	let personal = library.personal_space();
+	changes_of(library, library.personal_space())
+}
+
+/// The changes of a space that a library holds.
+fn changes_of(library: &mut Library, space: SpaceId) -> BTreeSet<ChangeId> {
 	let now = || 0;
 	Syncing::new(library, &now)
-		.holdings(personal)
+		.holdings(space)
 		.expect("lists")
 		.into_iter()
 		.filter_map(|holding| match holding {
@@ -376,6 +400,104 @@ fn devices_take_nothing_forged_from_a_relay_that_lies_and_converge_once_it_is_ho
 		assert_eq!(person.readable(Device::Phone), all, "{lie:?}");
 		assert_eq!(person.readable(Device::Laptop), all, "{lie:?}");
 	}
+}
+
+/// A relay lists a space that the person holds and did not put in its mailbox, with a change of
+/// it that another device made: the phone takes that, and gives the relay nothing of the space.
+/// Once the person puts it there, as another device's record says, the phone gives it too.
+#[test]
+fn a_device_gives_a_relay_nothing_of_a_space_that_its_person_did_not_put_there() {
+	let mut person = Person::new("a relay that claims a space");
+	let mut rng = TestRng::new("a space claimed");
+	let at = person.later();
+	let trip = (person.laptop)
+		.create_space("Trip", at, &mut rng)
+		.expect("makes");
+	for at in at + 1..at + 5 {
+		let (first, second) = sync_in_memory(&mut person.laptop, &mut person.phone, at, (3, 4));
+		first.expect("syncs");
+		second.expect("syncs");
+	}
+	// The phone holds a file, and a purge, that the mailbox could ask for and be told of.
+	let at = person.later();
+	let file = add_file_in(&mut person.phone, trip, (7, 700), at, &mut rng);
+	let title: FieldName = "local.title".parse().expect("a field");
+	let secret = Value::Text("a note to purge".to_owned());
+	let entity = note_in(&mut person.phone, trip, "a note to purge", at + 1, &mut rng);
+	(person.phone)
+		.purge(trip, entity, &title, Some(&secret), at + 2, &mut rng)
+		.expect("purges");
+	let sealed: Vec<Hash> = Syncing::new(&mut person.phone, &|| 0)
+		.holdings(trip)
+		.expect("lists")
+		.into_iter()
+		.filter_map(|holding| match holding {
+			Holding::BlobKey { sealed, .. } => Some(sealed),
+			_ => None,
+		})
+		.collect::<BTreeSet<Hash>>()
+		.into_iter()
+		.collect();
+	assert_ne!(sealed, [] as [Hash; 0]);
+	// The laptop's own change, which the phone lacks, as the relay may have it.
+	let before = changes_of(&mut person.laptop, trip);
+	note_in(
+		&mut person.laptop,
+		trip,
+		"from the laptop",
+		at + 3,
+		&mut rng,
+	);
+	let (own, mailbox) = (changes_of(&mut person.laptop, trip), person.mailbox);
+	let made = *own.difference(&before).next().expect("one");
+	let parcel = Syncing::new(&mut person.laptop, &|| 0)
+		.parcel(trip, &Peer::Mailbox(mailbox), made)
+		.expect("reads")
+		.expect("held");
+	let held = changes_of(&mut person.phone, trip);
+	let change = *held.first().expect("a first change");
+	person.lying.claim(
+		trip,
+		parcel,
+		sealed.clone(),
+		vec![
+			Order::Purge { log: trip, change },
+			Order::Release {
+				log: trip,
+				blobs: sealed,
+			},
+		],
+	);
+	person.lying.tell(&[Lie::ClaimedLog]);
+	for _ in 0..2 {
+		let synced = person.sync(Device::Phone);
+		assert!(synced.synced.is_ok(), "{synced:?}");
+		assert_eq!(person.lying.came(), Vec::<String>::new());
+	}
+	let now = changes_of(&mut person.phone, trip);
+	assert!(now.contains(&made) && held.is_subset(&now));
+
+	// The laptop puts the space in the mailbox. The phone learns it there, and gives what it
+	// holds of the space from the next sync on.
+	person.lying.tell(&[]);
+	let record = (person.laptop)
+		.named_mailboxes(person.personal)
+		.expect("reads")
+		.remove(0)
+		.record;
+	let at = person.later();
+	(person.laptop)
+		.name_mailbox(trip, &record, at, &mut rng)
+		.expect("names");
+	for device in [Device::Laptop, Device::Phone, Device::Phone, Device::Laptop] {
+		assert!(person.sync(device).synced.is_ok());
+	}
+	assert_eq!(
+		changes_of(&mut person.laptop, trip),
+		changes_of(&mut person.phone, trip)
+	);
+	let read = (person.laptop).file_content(trip, &file, 1 << 20);
+	assert_eq!(read.expect("reads"), Some(bytes(7, 700)));
 }
 
 /// The same over localhost, through the relay's mailbox server: the phone sends what it

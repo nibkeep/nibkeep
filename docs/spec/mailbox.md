@@ -237,6 +237,7 @@ A device that sends `[5]` again while it has the code does the same again, which
 A relay holds no key of a space, so it cannot read or forge a change, a payload, a key or a blob: what it sends is what replicas made, or is refused. A relay that lies can still:
 
 - withhold what it holds, or send it late, so that replicas that sync only through it lag;
+- list a log that nobody put in the mailbox, whose ID it knows, and learn from the sync whether the replica holds it, and which changes, keys and pages the replica lacks or holds, by their items, but nothing of what they hold, as the replica only takes from such a log ([Sync](sync.md#8-mailboxes));
 - send what it holds to anyone, sealed;
 - keep what it should destroy, or destroy what it should keep.
 
