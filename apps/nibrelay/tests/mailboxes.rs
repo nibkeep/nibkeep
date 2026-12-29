@@ -316,7 +316,48 @@ fn plans_are_renewed_and_set(mailboxes: &Path, mailbox: MailboxId) {
 	);
 	assert_eq!(again.status.code(), Some(2), "{again:?}");
 
+	an_end_set_by_hand_stands_until_the_operator_renews(&folder, &relay, mailbox);
 	plans_are_set_and_use_listed(&folder, mailbox);
+}
+
+/// The operator ends the plan of `mailbox`, which a token on the command line renews.
+fn an_end_set_by_hand_stands_until_the_operator_renews(
+	folder: &str,
+	relay: &Ed25519SigningKey,
+	mailbox: MailboxId,
+) {
+	let id = mailbox.to_string();
+	let set = |arguments: &[&str]| {
+		let arguments = [
+			&["mailbox", "plan", &id, "--mailboxes", folder][..],
+			arguments,
+		];
+		let set = run(&arguments.concat(), &[]);
+		assert_eq!(set.status.code(), Some(0), "{set:?}");
+		String::from_utf8_lossy(&set.stderr).into_owned()
+	};
+	assert!(set(&["--ends", "now"]).contains("This end stands: "));
+	assert!(!set(&["--storage", "2GiB"]).contains("This end stands: "));
+	let endpoint = *relay.verifying_key().as_bytes();
+	let later = Token::sign_plan(
+		relay,
+		&endpoint,
+		mailbox,
+		4,
+		Plan::lasting(2 << 30),
+		u64::MAX,
+	);
+	let renewed = run_with_input(
+		&["mailbox", "renew", "--mailboxes", folder],
+		&[],
+		&later.to_text(),
+	);
+	assert_eq!(renewed.status.code(), Some(0), "{renewed:?}");
+	assert_eq!(
+		String::from_utf8_lossy(&renewed.stdout),
+		format!("{mailbox}: renewed: 2 GiB with forwarding, without end\n")
+	);
+	assert!(!set(&["--ends", "never"]).contains("This end stands: "));
 }
 
 /// A link of a plan that only forwards, and one of a plan without forwarding, which ends on a

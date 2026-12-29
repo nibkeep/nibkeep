@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 5;
+pub(super) const VERSION: i64 = 6;
 
 /// The tables, as one script.
 const TABLES: &str = "
@@ -20,6 +20,8 @@ CREATE TABLE mailboxes (
 	storage INTEGER,
 	forwards INTEGER NOT NULL,
 	ends INTEGER,
+	-- Whether the operator set the end by hand, which no token that a device presents changes.
+	set_end INTEGER NOT NULL DEFAULT 0,
 	-- Since when the plan keeps nothing, while the mailbox holds what came under the plan
 	-- before it.
 	stopped INTEGER,

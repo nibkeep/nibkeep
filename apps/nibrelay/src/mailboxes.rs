@@ -235,7 +235,8 @@ pub(crate) enum MailboxCommand {
 	/// Lists the mailboxes that links opened, with their plans and use, on standard output.
 	List,
 	/// Sets a mailbox's plan: what is not given stays. A later token of the plan's issuer
-	/// still renews it.
+	/// still renews it, but where --ends set its end: that end stands until `nibrelay mailbox
+	/// renew` takes a later token, or --ends sets another.
 	Plan {
 		/// The mailbox's ID, as `nibrelay mailbox list` gives it.
 		mailbox: MailboxId,
@@ -245,7 +246,8 @@ pub(crate) enum MailboxCommand {
 		#[arg(long, value_name = "SIZE|none", value_parser = parse_storage)]
 		storage: Option<Storage>,
 		/// The day on which the plan ends, at midnight in UTC, such as 2027-12-31; `now`, to
-		/// end it now; or `never`.
+		/// end it now; or `never`. A token that a device presents does not change a day set
+		/// here, nor `now`, whenever it was signed.
 		#[arg(long, value_name = "DAY", value_parser = parse_end)]
 		ends: Option<End>,
 		/// Whether the relay forwards for the mailbox's replicas.
@@ -501,12 +503,22 @@ fn set_plan(
 	if !plan.gives_something() {
 		return Err(gives_nothing());
 	}
-	if !store.set_plan(mailbox, &plan)? {
+	let set = if ends.is_some() {
+		store.set_plan(mailbox, &plan)?
+	} else {
+		store.set_terms(mailbox, plan.storage, plan.forwards)?
+	};
+	if !set {
 		return Err(Fault::Settings(format!(
 			"the relay keeps no mailbox {mailbox}"
 		)));
 	}
 	line(&format!("The plan of {mailbox} is {}.", plan_text(&plan)));
+	if ends.is_some() && plan.ends.is_some() {
+		line(
+			"This end stands: only `nibrelay mailbox renew`, with a later token, or another --ends changes it.",
+		);
+	}
 	let empties = store
 		.mailboxes()?
 		.into_iter()

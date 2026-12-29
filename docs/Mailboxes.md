@@ -130,6 +130,8 @@ $ nib mailbox renew 'nibkeep:mailbox/…'
 The plan of your mailbox 5b0c… has 50 GiB of storage, forwarding, and ends 2028-03-01 00:00 UTC.
 ```
 
+It shows the plan as it is afterwards. A link does not change an end that the operator set by hand, such as one that they moved to now: ask them to renew the plan on the relay.
+
 ## When it moves
 
 The relay's operator can move your mailbox to another relay, with all it holds. It keeps its ID, and the operator tells you its new place: the relay's endpoint ID, and the host and port of its mailboxes. On one of your devices:
