@@ -128,6 +128,7 @@ This is the payload format of [age](https://age-encryption.org/v1), with BLAKE3 
 - The *table* is the content's length in 8 bytes, `k` in 1 byte, and the stored length of each block, before its encryption, in 3 bytes each.
 - The stored blocks and the table are encrypted with ChaCha20-Poly1305, without associated data, under the key derived with the context `nibkeep 2026-12 compressed blob` from the blob key followed by the nonce. The 12-byte nonce of block `i`, counting from 0, is `i` as an 11-byte big-endian number, followed by the byte `0x00`. The table's is the number of blocks, followed by the byte `0x01`.
 - Every number in the table, and the 4 bytes at the end, are big-endian.
+- The encrypted table is at most 256 MiB, which is enough for a content of 5.8 TB in blocks of 64 KiB. A writer makes no longer one, and a reader opens none, as it makes room for the table before it can check it.
 
 A reader finds the table from the end, and then any block. A blob whose table does not open, whose blocks and table do not fill it exactly, or whose block does not give exactly its share of the content does not open. A reader never takes more than a block's length out of a frame, whatever the frame says. It learns the content's length from the table alone, so where a statement gives a length too, it reads nothing of a blob whose table gives another.
 
