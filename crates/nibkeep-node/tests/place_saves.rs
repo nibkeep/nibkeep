@@ -576,35 +576,52 @@ fn a_save_can_be_deleted_for_good() {
 	assert!(place.library.delete_saves(&[goes.id]).is_err());
 }
 
+/// Not of another space, which it does not keep, nor of the personal one: what the person has
+/// not committed is theirs alone.
 #[test]
-fn an_ai_client_gets_no_save_of_a_space_that_it_does_not_keep() {
-	let mut rng = TestRng::new("place saves of another space");
-	let (_, mut library) = library("place saves of another space", &mut rng);
+fn an_ai_client_gets_no_save() {
+	let mut rng = TestRng::new("place saves of an AI client");
+	let (_, mut library) = library("place saves of an AI client", &mut rng);
 	let shared = library
 		.create_space("Family", now(), &mut rng)
 		.expect("makes a space");
-	let made = nibkeep_testkit::empty_directory(
-		env!("CARGO_TARGET_TMPDIR"),
-		"place saves of another space, place",
-	);
-	let root = resolved_path(&made).expect("resolves");
-	write_aged(&root.join("a.md"), "a\n", 700);
-	let folder = library
-		.start_place(shared, &root, Some("Start"), now() + 1_000, &mut rng)
-		.expect("starts")
-		.folder;
-	write_aged(&root.join("diary.md"), "not for agents\n", 60);
-	library.place_status(shared, folder).expect("tells");
-	let save = library.saves_in_folder(shared, folder).expect("lists")[0].clone();
+	let mut saves = Vec::new();
+	for space in [library.personal_space(), shared] {
+		let made = nibkeep_testkit::empty_directory(
+			env!("CARGO_TARGET_TMPDIR"),
+			&format!("place saves of an AI client, place {}", saves.len()),
+		);
+		let root = resolved_path(&made).expect("resolves");
+		write_aged(&root.join("a.md"), "a\n", 700);
+		let folder = library
+			.start_place(space, &root, Some("Start"), now() + 1_000, &mut rng)
+			.expect("starts")
+			.folder;
+		write_aged(&root.join("diary.md"), "not for agents\n", 60);
+		library.place_status(space, folder).expect("tells");
+		let save = library.saves_in_folder(space, folder).expect("lists")[0].clone();
+		library.save_change(&save, (false, 3)).expect("tells");
+		saves.push((folder, save));
+	}
 	library.enable_ai_agents(&mut rng).expect("allows");
 	library
 		.act_as_ai_agent("a client", now() + 3_000, &mut rng)
 		.expect("acts");
-	let none = |error| matches!(error, NodeError::NoSave(id) if id == save.id);
-	assert!(library.save(save.id).is_err_and(none));
-	assert!(library.delete_saves(&[save.id]).is_err_and(none));
-	// Nor does one that the program holds from before open.
-	assert!(library.open_save(&save).is_err_and(none));
-	assert!(library.save_change(&save, (false, 3)).is_err());
-	assert!(library.restore_save(&save).is_err());
+	let may_not = |error| matches!(error, NodeError::AiAgentMayNot(_));
+	for (folder, save) in &saves {
+		let (space, shown) = (save.space, (false, 3));
+		assert!((library.saves_in_folder(space, *folder)).is_err_and(may_not));
+		assert!(library.save(save.id).is_err_and(may_not));
+		assert!(library.delete_saves(&[save.id]).is_err_and(may_not));
+		// Nor does one that the program holds from before open.
+		assert!(library.open_save(save).is_err_and(may_not));
+		assert!(library.save_change(save, shown).is_err_and(may_not));
+		assert!((library.save_diff((save, None), shown)).is_err_and(may_not));
+		assert!((library.save_diff((save, Some(save)), shown)).is_err_and(may_not));
+		assert!(library.restore_save(save).is_err_and(may_not));
+		assert!((library.saves_on_other_devices(space, *folder)).is_err_and(may_not));
+	}
+	assert!(library.devices_with_saves().is_err_and(may_not));
+	let device = (library.replicas().expect("lists")[0].signing.clone()).expect("has one");
+	assert!((library.save_of(device.id(), saves[0].1.id)).is_err_and(may_not));
 }
