@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobReader, KeyId};
-use nibkeep_log::BlobKey;
+use nibkeep_log::{BlobKey, SaidOfBlob};
 use nibkeep_model::storage::Statements;
 use nibkeep_std::{CONTENT, FILE, PACK};
 use nibkeep_store::HeldBlob;
@@ -1426,9 +1426,15 @@ impl Library {
 					.map(|(copy, _)| *copy)
 					.collect()
 			} else {
-				(log.ordinary_blob_keys(&content, &open.keys)?.into_iter())
-					.map(|(copy, _)| copy)
-					.collect()
+				let mut keyed = Vec::new();
+				for (copy, _) in log.ordinary_blob_keys(&content, &open.keys)? {
+					// Not one that another key counts for, as opening it tells of that key.
+					let counts = log.blob_key_as(&copy, false, &open.keys)?;
+					if counts.is_some_and(|key| key.content == content) && !keyed.contains(&copy) {
+						keyed.push(copy);
+					}
+				}
+				keyed
 			};
 			let mut copies: Vec<(Hash, Hash)> = (keyed.into_iter())
 				.filter(|copy| stored.holds_sealed(copy))
@@ -1565,23 +1571,24 @@ impl Library {
 	}
 
 	/// The sealed blobs of a space that this replica holds and does not keep, with their
-	/// contents: ordinary ones, whose contents it can tell, or any where it keeps nothing of
-	/// the space, and that no other space of the replica keeps a key for. Those of `apart` go
-	/// another way.
+	/// contents: ordinary ones, whose contents all their keys tell alike, or any where it keeps
+	/// nothing of the space, and that no other space of the replica keeps a key for. Those of
+	/// `apart` go another way.
 	fn unkept(
 		&self,
 		space: SpaceId,
 		keeps: &Keeps,
 		apart: &BTreeSet<Hash>,
 	) -> Result<Vec<(Hash, Hash)>, NodeError> {
-		let stored = &self.space(space)?.stored;
+		let open = self.space(space)?;
+		let stored = &open.stored;
 		// Of a blob with keys of both kinds, the secret one, which comes last.
 		let opened: BTreeMap<Hash, BlobKey> = stored.opened_blob_keys()?.into_iter().collect();
 		// A space that this device drops keeps no blob, a secret one neither: one whose
 		// content cannot be read here, as while the secrets are locked, stands for its content
 		// by its sealed hash, and needs one copy elsewhere, as every replica keeps it.
 		let nothing = *keeps == Keeps::Nothing;
-		let unkept: Vec<(Hash, Hash)> = stored
+		let mut unkept: Vec<(Hash, Hash)> = stored
 			.sealed_blobs()?
 			.into_iter()
 			.filter_map(|sealed| match opened.get(&sealed) {
@@ -1592,6 +1599,16 @@ impl Library {
 				None => nothing.then_some((sealed, sealed)),
 			})
 			.collect();
+		if !nothing {
+			let mut told = Vec::with_capacity(unkept.len());
+			for (sealed, content) in unkept {
+				let said = stored.log().said_of_blob(&sealed, &open.keys)?;
+				if matches!(said, SaidOfBlob::One(_)) {
+					told.push((sealed, content));
+				}
+			}
+			unkept = told;
+		}
 		if unkept.is_empty() {
 			return Ok(unkept);
 		}

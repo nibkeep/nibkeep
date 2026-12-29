@@ -136,6 +136,41 @@ fn counting_as(candidates: &[Candidate], secret: bool) -> Option<&BlobKey> {
 	)
 }
 
+/// What the wrapped keys of a sealed blob say of it together ([`Log::said_of_blob`]).
+#[derive(Clone, Debug)]
+pub enum SaidOfBlob {
+	/// All say the same, as this one does.
+	One(BlobKey),
+	/// They name several contents or blob keys, none of them as a secret, and reading the blob
+	/// tells which is right ([`Log::prove_blob_key`]). This one counts until then.
+	Several(BlobKey),
+	/// The replica cannot tell, nor would reading the blob: it lacks what opens one of them, or
+	/// has as many as it keeps of a kind, so that it may have left out the blob's own; or they
+	/// differ in what the content is of; or there is none.
+	Untold,
+}
+
+/// What these wrapped keys of a blob say together.
+fn said_together(candidates: &[Candidate]) -> SaidOfBlob {
+	let keys: Vec<&BlobKey> = candidates.iter().filter_map(Candidate::key).collect();
+	let secret = keys.iter().filter(|key| key.is_secret()).count();
+	let most = secret.max(keys.len() - secret);
+	let Some(first) = counting(keys.iter().copied()) else {
+		return SaidOfBlob::Untold;
+	};
+	if keys.len() < candidates.len() || most >= WRAPPED_KEYS_PER_BLOB {
+		return SaidOfBlob::Untold;
+	}
+	let agree = |key: &&BlobKey| key.is(&first.content, &first.key);
+	if !keys.iter().all(agree) && secret == 0 {
+		SaidOfBlob::Several(first.clone())
+	} else if (keys.iter()).all(|key| agree(key) && key.of == first.of) {
+		SaidOfBlob::One(first.clone())
+	} else {
+		SaidOfBlob::Untold
+	}
+}
+
 /// What the history is told of a blob's wrapped keys.
 fn stored(candidates: &[Candidate]) -> Vec<(WrappedBlobKey, Says)> {
 	(candidates.iter())
@@ -459,10 +494,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// The key of a sealed blob, as [`Log::blob_key_as`] opens it: the secret one, if the
-	/// replica opened one, and else the ordinary one. A blob may have both, one of which is
-	/// forged, until one is proven ([`Log::prove_blob_key`]), and is taken for a secret one
-	/// until then. So this is for what must take no secret for ordinary content; what looks for
-	/// a content asks for the keys of that ([`Log::blob_keys`]).
+	/// replica opened one, and else the ordinary one, unless a secret one waits for the secrets.
+	/// A blob may have both, one of which is forged, until one is proven
+	/// ([`Log::prove_blob_key`]), and is taken for a secret one until then. So this is for what
+	/// must take no secret for ordinary content; what looks for a content asks for the keys of
+	/// that ([`Log::blob_keys`]).
 	///
 	/// # Errors
 	///
@@ -475,7 +511,22 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		if let Some(secret) = self.blob_key_as(sealed, true, keys)? {
 			return Ok(Some(secret));
 		}
-		self.blob_key_as(sealed, false, keys)
+		let candidates = self.candidates(sealed, keys)?;
+		if (candidates.iter()).any(|known| known.is_secret() == Some(true)) {
+			return Ok(None);
+		}
+		Ok(counting_as(&candidates, false).cloned())
+	}
+
+	/// What the wrapped keys of a sealed blob say of it together. As any device of the space can
+	/// make a key that says anything, a replica that lets a blob go without reading it, or has
+	/// something else let it go, does so only where all say the same.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn said_of_blob(&self, sealed: &Hash, keys: &SpaceKeys) -> Result<SaidOfBlob, S::Error> {
+		Ok(said_together(&self.candidates(sealed, keys)?))
 	}
 
 	/// The content that the key of a sealed blob says it seals, as [`Log::opened_blob_key`]
@@ -543,9 +594,30 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(found)
 	}
 
+	/// The sealed blobs with a key that `is_it` looks for, whether or not another counts, of
+	/// those that the history names for `claim`, ordered by hash.
+	fn said(
+		&self,
+		claim: Claim,
+		keys: &SpaceKeys,
+		is_it: impl Fn(&BlobKey) -> bool,
+	) -> Result<Vec<(Hash, BlobKey)>, S::Error> {
+		let mut found = Vec::new();
+		for (sealed, wrapped) in self.history.keys_claimed(claim)? {
+			let candidates = self.opened(&sealed, wrapped, keys);
+			let said = candidates.iter().filter_map(Candidate::key);
+			found.extend(
+				said.filter(|key| is_it(key))
+					.map(|key| (sealed, key.clone())),
+			);
+		}
+		Ok(found)
+	}
+
 	/// The ordinary keys that `keys` open for the content with the hash `content`, by the
 	/// sealed hash of the blob each key seals. There are several when replicas sealed the
-	/// same content before they learned of each other's keys.
+	/// same content before they learned of each other's keys. A blob is among them also where
+	/// another key of it says something else, so that no key hides a content.
 	///
 	/// The content hash is what the wrapped keys claim, which only reading the whole sealed
 	/// blob checks. These keys are therefore for reading, never for sealing other content.
@@ -558,14 +630,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<Vec<(Hash, BlobKey)>, S::Error> {
-		self.claimed(Claim::Content(*content), keys, |key| {
+		self.said(Claim::Content(*content), keys, |key| {
 			key.of == KeyOf::Content && key.content == *content
 		})
 	}
 
 	/// The contents that `keys` open the ordinary keys of two sealed blobs or more for, each
-	/// with the sealed hashes of those blobs, in ascending order: none for which this replica
-	/// opened a secret blob key too.
+	/// with the sealed hashes of those blobs, in ascending order: none that has a secret blob
+	/// key too, opened or not, nor one that a key calls new text with that content.
 	///
 	/// # Errors
 	///
@@ -576,9 +648,15 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	) -> Result<BTreeMap<Hash, Vec<Hash>>, S::Error> {
 		let mut contents: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
 		for sealed in self.history.blobs_claimed_alike()? {
-			if let Some(key) = self.opened_blob_key(&sealed, keys)?
+			let candidates = self.candidates(&sealed, keys)?;
+			if let Some(key) = counting_as(&candidates, false)
 				&& key.of == KeyOf::Content
-			{
+				&& !(candidates.iter()).any(|known| {
+					known.is_secret() == Some(true)
+						|| (known.key()).is_some_and(|it| {
+							it.version().is_some() && it.is(&key.content, &key.key)
+						})
+				}) {
 				contents.entry(key.content).or_default().push(sealed);
 			}
 		}
@@ -614,7 +692,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// The keys that `keys` open for new text with the content hash `text`, sealed apart for
-	/// the recipe of a version, by the sealed hash of the blob each key seals.
+	/// the recipe of a version, by the sealed hash of the blob each key seals: also where
+	/// another key says that the blob holds a content of its own, so that none hides new text.
 	///
 	/// # Errors
 	///
@@ -624,13 +703,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		text: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<Vec<(Hash, BlobKey)>, S::Error> {
-		self.claimed(Claim::Text(*text), keys, |key| {
+		self.said(Claim::Text(*text), keys, |key| {
 			key.version().is_some() && key.content == *text
 		})
 	}
 
 	/// The keys that `keys` open for new text made for the version with the content hash
-	/// `version`, by the sealed hash of its blob. As with a content hash, that is only a claim.
+	/// `version`, by the sealed hash of its blob, as [`Log::text_keys`] gives them. As with a
+	/// content hash, that is only a claim.
 	///
 	/// # Errors
 	///
@@ -640,7 +720,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		version: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<Vec<(Hash, BlobKey)>, S::Error> {
-		self.claimed(Claim::TextOf(*version), keys, |key| {
+		self.said(Claim::TextOf(*version), keys, |key| {
 			key.version() == Some(*version)
 		})
 	}
@@ -723,8 +803,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(sealed);
 		}
 		for content in &contents {
-			let ordinary = self.read(self.ordinary_blob_keys(content, keys))?;
-			sealed.extend(ordinary.into_iter().map(|(blob, _)| blob));
+			let ordinary = self.claimed(Claim::Content(**content), keys, |key| {
+				key.of == KeyOf::Content && key.content == **content
+			});
+			sealed.extend(self.read(ordinary)?.into_iter().map(|(blob, _)| blob));
 			let texts = self.read(self.history.blobs_claimed(Claim::TextOf(**content)))?;
 			for blob in texts {
 				let candidates = self.read(self.candidates(&blob, keys))?;

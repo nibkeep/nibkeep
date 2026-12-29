@@ -15,7 +15,7 @@ use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{AWAY, WAITS};
-use nibkeep_log::{BackupHead, BlobKey};
+use nibkeep_log::{BackupHead, BlobKey, SaidOfBlob};
 use nibkeep_model::storage::Statements;
 use nibkeep_model::{
 	FieldDef, FieldName, Name, Operation, Statement, TypeDef, TypeName, Value, ValueKind, fields,
@@ -1992,9 +1992,13 @@ impl Library {
 				{
 					continue;
 				}
-				let key = log.opened_blob_key(&sealed, &open.keys)?;
-				let is_secret = key.as_ref().is_some_and(BlobKey::is_secret);
-				if let Some(rank) = plan.rank(is_secret, key.as_ref().map(content_stated)) {
+				// One whose keys disagree is kept, as one whose content cannot be told.
+				let said = match log.said_of_blob(&sealed, &open.keys)? {
+					SaidOfBlob::One(key) => Some(key),
+					SaidOfBlob::Several(_) | SaidOfBlob::Untold => None,
+				};
+				let is_secret = said.as_ref().is_some_and(BlobKey::is_secret);
+				if let Some(rank) = plan.rank(is_secret, said.as_ref().map(content_stated)) {
 					blobs.push((rank, sealed));
 				}
 			}

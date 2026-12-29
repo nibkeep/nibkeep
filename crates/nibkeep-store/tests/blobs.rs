@@ -804,16 +804,28 @@ fn a_copy_moved_aside_after_a_bad_read_goes_back_once_it_reads_intact() {
 
 /// A wrapped key, as an infected replica makes one, that says that `key` opens the sealed
 /// blob `sealed` of the device's space to `content`.
-fn forged_key(
+pub(crate) fn forged_key(
 	device: &Device,
 	(sealed, content): (Hash, Hash),
 	key: nibkeep_crypto::Key,
 	rng: &mut TestRng,
 ) -> WrappedBlobKey {
+	forged_text_key(device, (sealed, content, None), key, rng)
+}
+
+/// The same, or one that says that the content is new text made for a version.
+pub(crate) fn forged_text_key(
+	device: &Device,
+	(sealed, content, version): (Hash, Hash, Option<Hash>),
+	key: nibkeep_crypto::Key,
+	rng: &mut TestRng,
+) -> WrappedBlobKey {
 	let mut infected = Log::new(device.space, Clock::new(DRIFT));
-	infected
-		.add_blob_key(content, sealed, key, &device.keys, rng)
-		.expect("adds the key");
+	match version {
+		Some(version) => infected.add_text_key((content, version), sealed, key, &device.keys, rng),
+		None => infected.add_blob_key(content, sealed, key, &device.keys, rng),
+	}
+	.expect("adds the key");
 	infected
 		.wrapped_blob_keys_of(&sealed)
 		.expect("reads")
@@ -887,7 +899,8 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 		.expect("keeps the key");
 	assert_eq!(read(&on_phone, &hash), content(BLOB_CHUNK_LEN + 10));
 
-	// With both keys, the forged one first, dropping it opens the blob's own.
+	// With both keys, the forged one first, the blob reads with its own all the same, and a
+	// check drops the forged one.
 	let mut tablet = phone.another("a wrong blob key on the tablet");
 	let mut on_tablet = tablet.open();
 	for wrapped in [&forged, &own] {
@@ -898,7 +911,7 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	on_tablet
 		.receive_sealed_blob(&tablet.keys, sealed, bytes.len() as u64, bytes.as_slice())
 		.expect("keeps the blob");
-	assert!(!on_tablet.holds_blob(&hash).expect("reads"));
+	assert_eq!(read(&on_tablet, &hash), content(BLOB_CHUNK_LEN + 10));
 	assert_eq!(
 		on_tablet
 			.check_opened_blob((&sealed, false), &tablet.keys, &go_on)

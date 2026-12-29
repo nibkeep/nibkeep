@@ -109,9 +109,10 @@ impl Library {
 		}
 		let all = self.keeps_every_version(space)?;
 		let keeps = |length: Option<u64>| all || length.is_some_and(|length| length <= SMALL_PACK);
+		let own = self.replica.signing.verifying_key().id();
 		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
 		open.stored
-			.take_in_packs(&open.keys, &keeps, (most, stop))?;
+			.take_in_packs((own, &open.keys), &keeps, (most, stop))?;
 		Ok(())
 	}
 

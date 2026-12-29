@@ -11,7 +11,9 @@ use crate::common::Device;
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
-use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey};
+use nibkeep_log::{
+	LogError, Purges, SaidOfBlob, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_testkit::{TestRng, millis_at};
 
@@ -1337,4 +1339,193 @@ fn a_key_forged_as_a_secret_one_does_not_take_the_place_of_a_blobs_own() {
 	assert_eq!(ordinary(&phone), own);
 	phone.log.unlock_secrets(&secrets).expect("unlocks");
 	assert_eq!(ordinary(&phone), own);
+}
+
+#[test]
+fn what_a_blob_holds_is_told_only_where_all_its_keys_say_the_same() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		newest_keys,
+		mut phone,
+		mut laptop,
+		mut newcomer,
+	} = space("keys that agree");
+	let secrets = with_secrets(&keys, &rng.key());
+	let [note, other, version] = [
+		add_blob(&mut phone, &keys, &mut rng, b"a note"),
+		add_blob(&mut laptop, &keys, &mut rng, b"a packed page"),
+		add_blob(&mut laptop, &keys, &mut rng, b"a version"),
+	];
+	let said = |device: &Device, blob: &Blob, keys: &SpaceKeys| {
+		device.log.said_of_blob(&blob.sealed, keys).infallible()
+	};
+	let is_of = |said: &SaidOfBlob, blob: &Blob| matches!(said, SaidOfBlob::One(key) if key.is(&blob.content, &blob.key));
+	assert!(is_of(&said(&phone, &note, &keys), &note));
+	assert!(matches!(said(&phone, &other, &keys), SaidOfBlob::Untold));
+
+	// One that names another content, or another key: reading the blob tells.
+	let forge = |of: (Hash, Option<Hash>), key: &Key, rng: &mut TestRng| {
+		made_by_infected((id, &keys), of, (note.sealed, key), rng)
+	};
+	for (content, key) in [
+		(other.content, &note.key),
+		(note.content, &other.key),
+		(other.content, &other.key),
+	] {
+		let forged = forge((content, None), key, &mut rng);
+		let own = phone.log.wrapped_blob_keys_of(&note.sealed).infallible();
+		(phone.log.receive_blob_key(note.sealed, forged, &keys)).expect("takes the key");
+		assert!(matches!(said(&phone, &note, &keys), SaidOfBlob::Several(_)));
+		let right = (&note.content, &note.key);
+		let dropped = phone.log.prove_blob_key(&note.sealed, right, &keys);
+		assert_eq!(dropped.expect("drops it").len(), 1);
+		let left = phone.log.wrapped_blob_keys_of(&note.sealed).infallible();
+		assert_eq!(left, own);
+		assert!(is_of(&said(&phone, &note, &keys), &note));
+	}
+
+	// One that calls it new text of a version, which reading does not tell.
+	let as_text = forge((note.content, Some(version.content)), &note.key, &mut rng);
+	receive_blob_keys(&mut laptop, &phone, &keys);
+	(laptop.log.receive_blob_key(note.sealed, as_text, &keys)).expect("takes the key");
+	assert!(matches!(said(&laptop, &note, &keys), SaidOfBlob::Untold));
+
+	// One that this replica cannot open: a secret one that waits for the secrets, or one with
+	// a space key that it lacks.
+	let mut infected = Device::new(&mut rng, id);
+	add_secret_blob(
+		&mut infected,
+		&secrets,
+		&mut rng,
+		b"a packed page",
+		Some(note.sealed),
+	);
+	let secret = infected.log.wrapped_blob_keys_of(&note.sealed).infallible();
+	let mut other_phone = Device::new(&mut rng, id);
+	receive_blob_keys(&mut other_phone, &phone, &keys);
+	(other_phone
+		.log
+		.receive_blob_key(note.sealed, secret[0].clone(), &keys))
+	.expect("takes it");
+	assert!(matches!(
+		said(&other_phone, &note, &keys),
+		SaidOfBlob::Untold
+	));
+	let recent = add_blob(&mut newcomer, &newest_keys, &mut rng, b"a recent note");
+	assert!(is_of(&said(&newcomer, &recent, &newest_keys), &recent));
+	let first_key_only = SpaceKeys::new(0, keys.get(0).expect("the first key").clone());
+	let old = made_by_infected(
+		(id, &first_key_only),
+		(other.content, None),
+		(recent.sealed, &recent.key),
+		&mut rng,
+	);
+	(newcomer
+		.log
+		.receive_blob_key(recent.sealed, old, &newest_keys))
+	.expect("keeps it");
+	assert!(matches!(
+		said(&newcomer, &recent, &newest_keys),
+		SaidOfBlob::Untold
+	));
+
+	// As many as it keeps, which may have left the blob's own no room.
+	for added in 1..=4 {
+		assert_eq!(is_of(&said(&phone, &note, &keys), &note), added < 4);
+		let again = forge((note.content, None), &note.key, &mut rng);
+		(phone.log.receive_blob_key(note.sealed, again, &keys)).expect("takes the key");
+	}
+	assert!(matches!(said(&phone, &note, &keys), SaidOfBlob::Untold));
+}
+
+#[test]
+fn a_blob_with_a_secret_key_that_waits_is_taken_for_no_ordinary_content() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		mut phone,
+		mut laptop,
+		..
+	} = space("a secret key that waits");
+	let secrets = with_secrets(&keys, &rng.key());
+	let page = add_blob(&mut laptop, &keys, &mut rng, b"a packed page");
+	let deed = add_secret_blob(&mut phone, &secrets, &mut rng, b"a deed", None);
+	let forged = made_by_infected(
+		(id, &keys),
+		(page.content, None),
+		(deed.sealed, &rng.key()),
+		&mut rng,
+	);
+	receive_blob_keys(&mut phone, &laptop, &secrets);
+	(phone.log.receive_blob_key(deed.sealed, forged, &secrets)).expect("takes the key");
+	let of = |device: &Device, keys: &SpaceKeys| {
+		let known = device.log.opened_blob_key(&deed.sealed, keys).infallible();
+		known.map(|key| (key.content, key.is_secret()))
+	};
+	assert_eq!(of(&phone, &secrets), Some((deed.content, true)));
+	phone.log.lock_secrets();
+	for keys in [&keys, &secrets] {
+		assert_eq!(of(&phone, keys), None);
+		assert_eq!(phone.log.content_of_sealed(&deed.sealed, keys), Ok(None));
+		// Nor is it a second copy of that content.
+		let twice = phone.log.contents_sealed_twice(keys).infallible();
+		assert_eq!(twice, BTreeMap::new());
+	}
+}
+
+#[test]
+fn no_key_hides_new_text_by_calling_its_blob_a_content() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		mut phone,
+		mut laptop,
+		..
+	} = space("hidden text");
+	let page = add_blob(&mut laptop, &keys, &mut rng, b"a packed page");
+	let (text, version) = (Hash::of(b"a new line"), Hash::of(b"a page with a new line"));
+	let (sealed, key) = (Hash::of(b"the sealed line"), rng.key());
+	(phone.log)
+		.add_text_key((text, version), sealed, key.clone(), &keys, &mut rng)
+		.expect("adds the key");
+	let forged = made_by_infected((id, &keys), (page.content, None), (sealed, &key), &mut rng);
+	(phone.log.receive_blob_key(sealed, forged, &keys)).expect("takes the key");
+	for found in [
+		phone.log.text_keys(&text, &keys),
+		phone.log.texts_of(&version, &keys),
+	] {
+		let found: Vec<_> = (found.infallible().into_iter())
+			.map(|(sealed, key)| (sealed, key.content, key.version()))
+			.collect();
+		assert_eq!(found, [(sealed, text, Some(version))]);
+	}
+}
+
+#[test]
+fn new_text_that_a_key_calls_a_content_too_is_no_second_copy_of_it() {
+	let Space {
+		mut rng,
+		id,
+		keys,
+		mut phone,
+		mut laptop,
+		..
+	} = space("text called a content");
+	let line = add_blob(&mut laptop, &keys, &mut rng, b"a new line");
+	let version = Hash::of(b"a page with a new line");
+	let (sealed, key) = (Hash::of(b"the sealed line"), rng.key());
+	let of = (line.content, version);
+	(phone
+		.log
+		.add_text_key(of, sealed, key.clone(), &keys, &mut rng))
+	.expect("adds the key");
+	receive_blob_keys(&mut phone, &laptop, &keys);
+	let forged = made_by_infected((id, &keys), (line.content, None), (sealed, &key), &mut rng);
+	(phone.log.receive_blob_key(sealed, forged, &keys)).expect("takes the key");
+	let twice = phone.log.contents_sealed_twice(&keys).infallible();
+	assert_eq!(twice, BTreeMap::new());
 }

@@ -152,7 +152,7 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 - It keeps a few wrapped blob keys for one sealed hash, and passes them on: up to four ordinary ones and four secret ones, so that whoever forges keys of one kind keeps out none of the other. It cannot tell the kind of one whose space key it lacks, and keeps such a one only while it has fewer than four in all.
 - A wrapped key it can open in part, such as a secret blob key whose secrets key it lacks, is never replaced by another; only one whose space key it lacks is.
 - An ordinary key and a secret one stand beside each other for one sealed hash, as either may be false, until the replica has read the whole blob with one of them (below). Until then, it reads the blob with the first that opens it, the secret one first.
-- Of two ordinary ones for the same sealed hash, one that says to be of a content takes the place of one that says to be of new text of a version, so that no key hides a content by calling it text.
+- Of two ordinary ones for the same sealed hash, one that says to be of a content comes before one that says to be of new text of a version, so that no key hides a content by calling it text. But a replica that looks for a content, or for new text, finds the blob by any key that says so.
 - When it locks its secrets, it forgets the secret blob keys it opened.
 
 **What a key claims.** Wrapped blob keys are not signed, and any device that holds the space key can make one for any sealed blob. So the content hash in a wrapped blob key is only a claim until the replica has read the whole sealed blob with the key and hashed its content. A replica checks a claim so before it deletes, purges or leaves unsealed anything on the strength of it:
@@ -160,6 +160,14 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 - before it removes one of two sealed blobs of one content, one that an original stands for, or what a move left behind ([Storage policies](policies.md#7-removing-copies));
 - before it leaves out a content that it is to seal, as one it holds already, in an import, a move, a new version of a file or as a checkout ends. One that it holds by a recipe or in a pack ([Files and folders](files.md#5-where-a-content-comes-from)), it reads whole that way;
 - before it purges the content (*Purging content*, section 7).
+
+**Keys that disagree.** The keys of a sealed blob *disagree* if two of them that the replica opened name another content or another blob key, or one calls new text what the other calls a content. A replica cannot tell what they say together if it cannot open one of them, as a secret one while its secrets are locked, or if it holds four of one kind, as it may have left out the blob's own. In each of these cases a replica goes by none of the keys where it lets something go, until it has read the blob:
+
+- it does not count the blob as spare ([Files and folders](files.md#6-packs)), nor as one that it no longer keeps ([Storage policies](policies.md#7-removing-copies));
+- it takes no version to lose its source because a purge names the blob (section 7);
+- it orders no mailbox to release the blob, and cancels an order to ([Synchronization](sync.md#8-mailboxes)).
+
+So whoever adds a false key can keep a blob in place longer, but has none deleted.
 
 What a check finds:
 
