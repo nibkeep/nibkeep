@@ -880,7 +880,18 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				signers.push(Some(purged));
 			}
 			for &statement in &named.statements {
-				signers.push(self.read(self.history.holder(statement))?);
+				// Whose it is, by the changes that it builds on and that could seal it: one of
+				// somebody who may not write says nothing of it.
+				let mut sealing = Vec::new();
+				for holder in self.holders_known(statement, change)? {
+					if self.could_edit(holder, view)? {
+						sealing.push(Some(holder));
+					}
+				}
+				if sealing.is_empty() {
+					return Ok(Role::Admin);
+				}
+				signers.extend(sealing);
 			}
 		}
 		for signer in signers {
@@ -897,6 +908,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			if !signers.is_some_and(|signers| signers.is_same_person(standing)) {
 				return Ok(Role::Admin);
 			}
+			need = need.max(Role::Editor);
+		}
+		// What it seals, its header says, whether its payload can be read or not.
+		if !change.sealed().is_empty() {
 			need = need.max(Role::Editor);
 		}
 		let Some(payload) = payload else {
@@ -936,6 +951,18 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			need = need.max(Role::Editor);
 		}
 		Ok(need)
+	}
+
+	/// Whether an accepted change's author had an editor's role by what it builds on.
+	fn could_edit(&self, id: ChangeId, view: &View) -> Result<bool, LogError> {
+		let Some(change) = self.read(self.history.change(id))?.map(Cow::into_owned) else {
+			return Ok(false);
+		};
+		let known = self.known_by(&change, view)?;
+		let moment = (change.timestamp(), change.purges_or_restores());
+		Ok(view
+			.standing(change.author().as_bytes(), &known, moment, |_| true)
+			.is_some_and(|standing| standing.by_ancestors >= Role::Editor))
 	}
 
 	/// Whether the space's first change governs it, the governing changes that the replica
@@ -1160,6 +1187,25 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// counts purges it too.
 	pub(super) fn govern(&mut self, keys: &SpaceKeys) -> Result<(), LogError> {
 		let before = self.governance(keys)?.clone();
+		self.govern_from(&before, keys)
+	}
+
+	/// Decides again which of all the changes count, in a governed space, as one does whose
+	/// changes were decided by the rules of an earlier version ([`RULES`]). A space with
+	/// groups follows them first ([`Log::follow`]).
+	///
+	/// [`RULES`]: crate::RULES
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read or written.
+	pub fn decide_again(&mut self, keys: &SpaceKeys) -> Result<(), LogError> {
+		self.governance(keys)?;
+		self.govern_from(&Governance::default(), keys)
+	}
+
+	/// Decides again which changes count, where those that did were decided by `before`.
+	fn govern_from(&mut self, before: &Governance, keys: &SpaceKeys) -> Result<(), LogError> {
 		let (governed, facts, statuses) = self.read_facts(keys)?;
 		let ancestry = self.fact_ancestry(&facts)?;
 		let counting = if governed {
@@ -1180,7 +1226,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			&self.following,
 		);
 		*self.governance.borrow_mut() = Some(after.clone());
-		let unchanged = before == after;
+		let unchanged = *before == after;
 		for fact in &facts {
 			match (counting.contains(&fact.id()), statuses[&fact.id()]) {
 				(true, Status::Pending | Status::SetAside) => {
@@ -1198,7 +1244,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		// Whether an ordinary change counts depends on what the counting governing changes
 		// say alone.
 		if !unchanged {
-			self.decide_again(&before, &after, keys)?;
+			self.decide_changed(before, &after, keys)?;
 		}
 		if self.stale
 			&& let Some(fresh) = self.state.storage().ordinary().empty_like()
@@ -1211,7 +1257,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Decides again which ordinary changes count, of those that `after` may decide
 	/// otherwise than `before`: those set aside, those accepted or no longer, and those of the
 	/// keys that may count less, or of every key when the space came to be governed.
-	fn decide_again(
+	fn decide_changed(
 		&mut self,
 		before: &Governance,
 		after: &Governance,
@@ -1235,7 +1281,19 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 			_ => true,
 		};
-		let newly_governed = before.governed() != after.governed() || groups_changed;
+		// What makes an entity a member's record for the changes that build on it, which nothing
+		// does yet if it was just taken in.
+		let records_changed = match (before.view(), after.view()) {
+			(Some(before), Some(after)) => {
+				let heads = self.read(self.history.heads())?;
+				after
+					.naming_records_unlike(before)
+					.any(|naming| !heads.contains(&naming))
+			}
+			_ => false,
+		};
+		let newly_governed =
+			before.governed() != after.governed() || groups_changed || records_changed;
 		// In a space with members, a purge's signer's member is found through the signer's
 		// listing: once one stops counting, every purge is decided again.
 		let purges_again = after
@@ -1293,7 +1351,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		// counted again until none does.
 		while recount {
 			recount = false;
-			for id in self.recount_purges(keys)? {
+			for id in self.recount_purges()? {
 				recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
 			}
 		}
@@ -1392,7 +1450,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				};
 				self.set_status(id, status)?;
 				let recount = self.take_in_header(&accepted.change, false)?;
-				self.hold_sealed(&accepted.change)?;
 				self.complete(id, keys)?;
 				Ok(recount)
 			}
@@ -1403,7 +1460,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					self.stale = true;
 				}
 				let header = &accepted.change;
-				Ok(header.purges_or_seals())
+				Ok(header.purges_or_restores())
 			}
 		}
 	}
@@ -1520,7 +1577,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut recount = true;
 		while recount {
 			recount = false;
-			for id in self.recount_purges(keys)? {
+			for id in self.recount_purges()? {
 				recount |= self.decide_change(id, (&governance, false), &mut ancestors, keys)?;
 			}
 		}
@@ -1572,16 +1629,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// Counts again what the changes that count purge, after one that purged was set aside,
 	/// or one that restores came to count or stopped: what a counting change purges stays
-	/// purged unless a counting change that builds on it restores it, what none of them
-	/// purges so is no longer purged, and which change holds each sealed statement is
-	/// decided again among those that count. What comes to be purged again, as after a
+	/// purged unless a counting change that builds on it restores it, and what none of them
+	/// purges so is no longer purged. What comes to be purged again, as after a
 	/// change that restored it was set aside, is destroyed again. Returns the changes that
 	/// are no longer purged, which may count or not.
-	fn recount_purges(&mut self, keys: &SpaceKeys) -> Result<Vec<ChangeId>, LogError> {
+	fn recount_purges(&mut self) -> Result<Vec<ChangeId>, LogError> {
 		let mut purging: Vec<(ChangeId, Purges)> = Vec::new();
 		let mut all_restoring = BTreeSet::new();
 		let mut restoring: Vec<(ChangeId, Restores)> = Vec::new();
-		let mut sealing: Vec<(ChangeId, bool, Timestamp, Vec<StatementId>)> = Vec::new();
 		for id in self.read(self.history.ids())? {
 			// The header and the status are enough: the payload is not read.
 			let (Some(change), Some(status)) = (
@@ -1590,19 +1645,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			) else {
 				continue;
 			};
-			let set_aside = status == Status::SetAside;
 			if !change.restores().is_empty() {
 				all_restoring.insert(id);
 			}
-			if !change.sealed().is_empty() {
-				sealing.push((
-					id,
-					set_aside,
-					change.timestamp(),
-					change.sealed().keys().copied().collect(),
-				));
-			}
-			if set_aside {
+			if status == Status::SetAside {
 				continue;
 			}
 			if !change.purges().is_empty() {
@@ -1655,27 +1701,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			if !self.read(self.history.is_blob_purged(&sealed))? {
 				self.destroy_blob_key(sealed, by)?;
 				self.destroyed.restored.blobs.remove(&sealed);
-			}
-		}
-		// Of the changes that seal a statement, whether they count or not, one that counts and
-		// was not purged comes first, then the earliest, then the smallest, as when they
-		// arrive.
-		let mut holders: BTreeMap<StatementId, (bool, Timestamp, ChangeId)> = BTreeMap::new();
-		for (id, set_aside, timestamp, sealed) in sealing {
-			let order = (set_aside || changes.contains_key(&id), timestamp, id);
-			for statement in sealed {
-				let best = holders.entry(statement).or_insert(order);
-				if order < *best {
-					*best = order;
-				}
-			}
-		}
-		for (statement, (_, _, holder)) in holders {
-			if self.read(self.history.holder(statement))? != Some(holder) {
-				let held = self.history.set_holder(statement, holder);
-				self.read(held)?;
-				self.state.storage_mut().forget(statement);
-				self.open(statement, keys, &mut BTreeMap::new())?;
 			}
 		}
 		Ok(unpurged)

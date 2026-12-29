@@ -144,7 +144,7 @@ impl Family {
 
 	/// Device `by` names `code` for `member`, on that member's record for it.
 	fn name_code(&mut self, by: usize, member: usize, code: &RecoveryCode) -> Parcel {
-		let stated = RecoveryStatement::sign(code, self.members[member]);
+		let stated = RecoveryStatement::sign(code, self.members[member], self.devices[by].key.id());
 		let operation = state_recovery_code(self.id, &stated, &mut self.rng);
 		self.commit(by, vec![operation])
 	}

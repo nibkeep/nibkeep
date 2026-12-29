@@ -692,16 +692,17 @@ fn a_removed_members_recovery_code_is_given_no_key_made_after() {
 	let cy_member = member(&ada, space, "Cy");
 	// Bea's device names a code of hers in the space, as a later version does by itself.
 	let code = nibkeep_crypto::RecoveryCode::generate(&mut rng);
-	let stated = nibkeep_governance::RecoveryStatement::sign(&code, bea_member);
-	let operation = nibkeep_governance::state_recovery_code(space, &stated, &mut rng);
-	let bea = others.remove(0);
-	let folder = bea.directory().to_owned();
-	let directory = folder.ancestors().nth(2).expect("a library").to_owned();
-	drop(bea);
 	let nibkeep_node::NewProtection::Passphrase(passphrase, _) = common::protection() else {
 		unreachable!("a passphrase");
 	};
 	let unlocker = nibkeep_node::Unlocker::Passphrase(passphrase);
+	let bea = others.remove(0);
+	let maker = common::signing_key(&bea, &unlocker);
+	let stated = nibkeep_governance::RecoveryStatement::sign(&code, bea_member, maker);
+	let operation = nibkeep_governance::state_recovery_code(space, &stated, &mut rng);
+	let folder = bea.directory().to_owned();
+	let directory = folder.ancestors().nth(2).expect("a library").to_owned();
+	drop(bea);
 	at += 1_000;
 	common::forge(
 		&directory,

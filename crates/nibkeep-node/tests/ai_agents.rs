@@ -576,3 +576,276 @@ fn an_ai_agent_migrates_nothing() {
 	devices.add(AGENT, "Caliban's War");
 	assert_eq!(devices.books(AGENT), ["Caliban's War", "Leviathan Wakes"]);
 }
+
+impl Devices {
+	/// Pairs another device of the user with the laptop, and returns its place among the
+	/// devices.
+	fn pair(&mut self, seed: &str, name: &str) -> usize {
+		let directory = Self::new_directory(&format!("{seed} {name}"));
+		let code = PairingCode::generate(&mut self.rng);
+		let (paired, joined) = pair_named(
+			&mut self.libraries[LAPTOP],
+			&directory,
+			name,
+			(&code, &code),
+			&mut self.rng,
+		);
+		paired.expect("paired");
+		self.libraries.push(joined.expect("joined").library);
+		self.directories.push(directory);
+		self.libraries.len() - 1
+	}
+
+	/// The replica of a device, as the laptop lists it.
+	fn replica(&self, device: usize) -> EntityId {
+		(self.libraries[device]
+			.replicas()
+			.expect("lists")
+			.into_iter())
+		.find(|replica| replica.this)
+		.expect("its own")
+		.id
+	}
+
+	/// What the passphrase of a device's library is.
+	const fn unlocker(device: usize) -> nibkeep_node::Unlocker<'static> {
+		nibkeep_node::Unlocker::Passphrase(if device == LAPTOP {
+			"correct horse"
+		} else {
+			"battery staple"
+		})
+	}
+
+	/// The keys of the personal space that a device holds, and its replica's.
+	fn keys(&self, device: usize) -> (nibkeep_keys::ReplicaKeys, nibkeep_log::SpaceKeys) {
+		let personal = self.libraries[LAPTOP].personal_space();
+		common::replica_keys(&self.directories[device], &Self::unlocker(device), personal)
+	}
+
+	/// Saves a key of the personal space under a number in the key file of a device, which
+	/// holds it once it opens again.
+	fn save_key(&mut self, device: usize, number: u64, key: &nibkeep_crypto::Key) {
+		let personal = self.libraries[LAPTOP].personal_space();
+		let path = common::replica_folder(&self.directories[device]).join("keys.cbor");
+		let mut key_file = nibkeep_keys::KeyFile::read(&path).expect("reads");
+		let compartment = (key_file.unlock_replica(&Self::unlocker(device))).expect("unlocks");
+		let mut keys = key_file.replica(&compartment).expect("opens");
+		let held = keys.spaces.get_mut(&personal).expect("its keys");
+		held.insert(number, key.clone());
+		(key_file.set_replica(&keys, &compartment, &mut self.rng)).expect("seals");
+		key_file.write(&path).expect("writes");
+	}
+
+	/// Commits operations to the personal space on a device as one turned against its user
+	/// could, at the time `at`.
+	fn forge(&mut self, device: usize, operations: Vec<nibkeep_model::Operation>, at: u64) {
+		let personal = self.libraries[LAPTOP].personal_space();
+		let directory = self.directories[device].clone();
+		let unlocker = Self::unlocker(device);
+		drop(self.libraries.remove(device));
+		common::forge(
+			&directory,
+			&unlocker,
+			(personal, operations),
+			(None, at),
+			&mut self.rng,
+		);
+		let library = Library::open(&directory, &unlocker).expect("opens");
+		self.libraries.insert(device, library);
+	}
+
+	/// The statement that seals a key of the personal space, under a number, to the replica of
+	/// `device`, naming `hash` as its hash.
+	fn give_key(
+		&mut self,
+		device: usize,
+		(number, key, hash): (u64, &nibkeep_crypto::Key, nibkeep_base::Hash),
+	) -> nibkeep_model::Operation {
+		let personal = self.libraries[LAPTOP].personal_space();
+		let record = self.replica(device);
+		let to = self.keys(device).0.decryption.encryption_key();
+		let sealed = nibkeep_governance::SealedSpaceKey::seal(
+			&to,
+			personal,
+			record,
+			(number, key, hash),
+			&mut self.rng,
+		);
+		nibkeep_governance::give_key(record, &sealed, &mut self.rng)
+	}
+
+	/// The number of the key that a device writes with in the personal space.
+	fn writes_with(&self, device: usize) -> u64 {
+		let library = &self.libraries[device];
+		library
+			.space_key_numbers(library.personal_space())
+			.expect("numbers")
+			.1
+	}
+
+	/// The numbers of the keys of the personal space that a recovery code opens, and of those
+	/// that it lacks, as the laptop checks it.
+	fn opened_by(&self, code: &nibkeep_crypto::RecoveryCode) -> (Vec<u64>, Vec<u64>) {
+		let check = self.libraries[LAPTOP].check_recovery_code(code);
+		let keys = check.expect("checks").spaces.remove(0);
+		(keys.opens, keys.lacks)
+	}
+}
+
+#[test]
+fn an_ai_agent_that_names_a_new_key_first_keeps_it_from_nobody() {
+	let seed = "agent names a key first";
+	let mut devices = Devices::new(seed, true);
+	let phone = devices.pair(seed, "phone");
+	devices.synced(LAPTOP, DESK);
+	devices.synced(LAPTOP, AGENT);
+	let code = nibkeep_crypto::RecoveryCode::generate(&mut devices.rng);
+	let at = devices.tick();
+	devices.libraries[LAPTOP]
+		.add_recovery_code(&code, false, at, &mut devices.rng)
+		.expect("names the code");
+	let (early, phones) = (devices.tick(), devices.replica(phone));
+	devices.tick();
+	let at = devices.tick();
+	devices.libraries[LAPTOP]
+		.revoke(&[phones], at, &mut devices.rng)
+		.expect("revokes");
+	devices.add(LAPTOP, "Caliban's War");
+	let number = devices.writes_with(LAPTOP);
+	assert_ne!(number, 0);
+	// The hash stands in the change that gave the key, which the agent reads. It states the
+	// key's number and hash before that change, by the clock, sealing nothing of use.
+	let hash = nibkeep_crypto::key_hash(devices.keys(LAPTOP).1.get(number).expect("the key"));
+	let nothing = nibkeep_crypto::Key::generate(&mut devices.rng);
+	let named = devices.give_key(AGENT, (number, &nothing, hash));
+	devices.forge(AGENT, vec![named], early);
+	devices.synced(AGENT, LAPTOP);
+	devices.synced(DESK, LAPTOP);
+	devices.synced(DESK, LAPTOP);
+
+	assert_eq!(devices.writes_with(DESK), number);
+	assert_eq!(devices.books(DESK), ["Caliban's War", "Leviathan Wakes"]);
+	assert_eq!(devices.writes_with(LAPTOP), number);
+	assert_eq!(devices.opened_by(&code), (vec![number], vec![]));
+}
+
+/// Has the desk, which turned against its user, seal a key of its own to the phone under the
+/// number of a key of the personal space, which the laptop wrote a book with, naming the
+/// key's hash or the one that `named` gives, and date that before the laptop's key; then
+/// syncs the phone with the desk, which has the laptop's key too if `told` says so, and with
+/// the laptop, and returns what books it shows.
+fn books_beside_a_false_key(
+	devices: &mut Devices,
+	(phone, number): (usize, u64),
+	(early, told): (u64, bool),
+	named: Option<nibkeep_base::Hash>,
+) -> Vec<String> {
+	if told {
+		devices.synced(LAPTOP, DESK);
+	}
+	let false_key = nibkeep_crypto::Key::generate(&mut devices.rng);
+	let hash = named.unwrap_or_else(|| nibkeep_crypto::key_hash(&false_key));
+	let given = devices.give_key(phone, (number, &false_key, hash));
+	devices.forge(DESK, vec![given], early);
+	devices.synced(DESK, phone);
+	// The phone writes nothing with a key that another may take the place of.
+	devices.add(phone, "Abaddon's Gate");
+	for _ in 0..3 {
+		devices.synced(LAPTOP, phone);
+	}
+	assert_eq!(devices.books(LAPTOP), devices.books(phone));
+	devices.books(phone)
+}
+
+#[test]
+fn a_false_key_under_the_number_of_another_is_not_taken_for_it() {
+	// Both keys come at once, or the false one first.
+	for told in [true, false] {
+		let seed = &format!("false key {told}");
+		let mut devices = Devices::new(seed, true);
+		let phone = devices.pair(seed, "phone");
+		let tablet = devices.pair(seed, "tablet");
+		devices.synced(LAPTOP, DESK);
+		devices.synced(LAPTOP, phone);
+		let early = devices.tick();
+		devices.tick();
+		let (at, tablets) = (devices.tick(), devices.replica(tablet));
+		devices.libraries[LAPTOP]
+			.revoke(&[tablets], at, &mut devices.rng)
+			.expect("revokes");
+		devices.add(LAPTOP, "Caliban's War");
+		let number = devices.writes_with(LAPTOP);
+		assert_eq!(
+			books_beside_a_false_key(&mut devices, (phone, number), (early, told), None),
+			["Abaddon's Gate", "Caliban's War", "Leviathan Wakes"],
+			"the desk was told: {told}"
+		);
+	}
+}
+
+/// Devices whose laptop gave the personal space a key under the number 7, as an earlier
+/// version drew one, and wrote a book with it, which the phone has not heard of; with the
+/// phone and a time before that.
+fn with_a_drawn_number(seed: &str) -> (Devices, usize, u64) {
+	let mut devices = Devices::new(seed, true);
+	let phone = devices.pair(seed, "phone");
+	devices.synced(LAPTOP, DESK);
+	devices.synced(LAPTOP, phone);
+	// The laptop, as an earlier version, gives the space a new key under a number that has
+	// nothing to do with it.
+	let key = nibkeep_crypto::Key::generate(&mut devices.rng);
+	devices.save_key(LAPTOP, 7, &key);
+	let hash = nibkeep_crypto::key_hash(&key);
+	let given = [LAPTOP, DESK, phone].map(|device| devices.give_key(device, (7, &key, hash)));
+	let early = devices.tick();
+	devices.tick();
+	let at = devices.tick();
+	devices.forge(LAPTOP, given.into(), at);
+	// And writes a book with it, before it has a newer version.
+	let at = devices.tick();
+	let book = EntityId::random(&mut devices.rng);
+	let written = [
+		(fields::TYPE, Value::Text(devices.book.to_string())),
+		(fields::NAME, Value::Name(Name::new("Caliban's War"))),
+	]
+	.map(|(field, value)| {
+		let id = nibkeep_base::StatementId::random(&mut devices.rng);
+		nibkeep_model::Operation::assert(nibkeep_model::Statement::new(id, book, field, value))
+	});
+	assert_eq!(devices.keys(LAPTOP).1.newest().0, 7);
+	devices.forge(LAPTOP, written.into(), at);
+	(devices, phone, early)
+}
+
+#[test]
+fn of_two_keys_under_a_number_that_earlier_versions_drew_the_one_that_reads_more_is_taken() {
+	let (mut devices, phone, early) = with_a_drawn_number("false key, drawn number");
+	// The desk, which turned against its user, gives a key of its own before the laptop's, and
+	// both reach the phone at once.
+	let false_key = nibkeep_crypto::Key::generate(&mut devices.rng);
+	let hash = nibkeep_crypto::key_hash(&false_key);
+	let given = devices.give_key(phone, (7, &false_key, hash));
+	devices.forge(DESK, vec![given], early);
+	devices.synced(DESK, LAPTOP);
+	devices.synced(LAPTOP, phone);
+	assert!(devices.keys(phone).1.get(7).is_some());
+	assert_eq!(devices.books(phone), ["Caliban's War", "Leviathan Wakes"]);
+	devices.synced(LAPTOP, DESK);
+	// Nothing is written with a key under such a number from then on.
+	for device in [LAPTOP, DESK, phone] {
+		assert_ne!(devices.writes_with(device), 7, "device {device}");
+	}
+}
+
+#[test]
+fn a_hash_that_fits_a_drawn_number_and_is_no_keys_hides_no_key() {
+	let (mut devices, phone, early) = with_a_drawn_number("made-up hash, drawn number");
+	let mut digest = [9; 32];
+	digest[..8].copy_from_slice(&7_u64.to_le_bytes());
+	let made_up = nibkeep_base::Hash::from_blake3_digest(&digest);
+	assert_eq!(nibkeep_crypto::key_number(&made_up), 7);
+	assert_eq!(
+		books_beside_a_false_key(&mut devices, (phone, 7), (early, true), Some(made_up)),
+		["Abaddon's Gate", "Caliban's War", "Leviathan Wakes"]
+	);
+}

@@ -628,7 +628,7 @@ fn a_device_that_a_group_lists_by_a_code_counts_in_the_space_by_its_own_anchor()
 	);
 	let code = RecoveryCode::generate(&mut families.rng);
 	let (group, son) = (families.group.id, families.group.members[SON]);
-	let stated = RecoveryStatement::sign(&code, son);
+	let stated = RecoveryStatement::sign(&code, son, families.devices[1].key.id());
 	let naming = state_recovery_code(group, &stated, &mut families.rng);
 	families.commit(Which::Group, 1, vec![naming]);
 	families.sync_all();
@@ -1192,4 +1192,70 @@ fn keeping_oneself_out_needs_no_new_key_while_one_stays_a_member() {
 		.removals(&families.space.keys)
 		.expect("reads");
 	assert!(!removals.contains(&pointless.id()));
+}
+
+/// Has device `by` say, on a person's own record in the space, that it is the household's.
+fn call_a_member_the_group(families: &mut Families, by: usize, person: usize) -> Parcel {
+	let record = families.space.members[person];
+	let group = GroupRef {
+		group: families.group.id,
+		root: families.group.root.expect("founded"),
+		key: nibkeep_crypto::key_hash(families.group.keys.space_keys().next().expect("a key").1),
+	};
+	let addition = families.rng.statement_id();
+	families.addition = Some((record, addition));
+	let making = Statement::new(
+		addition,
+		record,
+		fields::GROUP,
+		Value::Text(group.to_text()),
+	);
+	families.commit(Which::Space, by, vec![Operation::assert(making)])
+}
+
+#[test]
+fn a_viewer_makes_no_member_a_group() {
+	let mut families = Families::new("a viewer's group", &[MOTHER, SON, GRANDMA, COUSIN]);
+	families.invite(Which::Space, 0, 1, EDITOR);
+	families.invite(Which::Space, 0, 2, VIEWER);
+	families.invite(Which::Group, 0, 2, ADMIN);
+	families.invite(Which::Group, 2, 3, EDITOR);
+	families.sync_all();
+	// The grandmother, a viewer, says that the son's record is a group's of which she is an
+	// admin, and has the group agree.
+	let making = call_a_member_the_group(&mut families, 2, SON);
+	families.sync_all();
+	families.agree(2);
+	families.anchor(2);
+	families.sync_all();
+	let viewers = families.caption(2, "by the viewer");
+	let outsiders = families.caption(3, "by someone whom nobody invited");
+	let sons = families.caption(1, "by the son");
+	families.sync_all();
+	assert!(!families.counts(&making));
+	assert!(!families.counts(&viewers));
+	assert!(!families.counts(&outsiders));
+	assert!(families.counts(&sons));
+	assert_eq!(families.captions(0), ["by the son"]);
+	// Nor does it keep the son from what only a person can be.
+	let promoting = families.give_role(Which::Space, 0, SON, ADMIN);
+	families.sync_all();
+	assert!(families.counts(&promoting));
+}
+
+#[test]
+fn an_admin_makes_no_member_a_group_either() {
+	let mut families = Families::new("an admin's group", &[MOTHER, SON, GRANDMA]);
+	families.invite(Which::Space, 0, 1, EDITOR);
+	families.invite(Which::Space, 0, 2, VIEWER);
+	families.invite(Which::Group, 0, 2, EDITOR);
+	families.sync_all();
+	let making = call_a_member_the_group(&mut families, 0, SON);
+	families.agree(0);
+	families.anchor(0);
+	families.sync_all();
+	let viewers = families.caption(2, "by the viewer");
+	families.sync_all();
+	assert!(!families.counts(&making));
+	assert!(!families.counts(&viewers));
 }

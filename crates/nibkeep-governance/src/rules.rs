@@ -15,11 +15,13 @@ use nibkeep_time::Timestamp;
 use crate::{Anchor, Choice, GroupRef, Joining, Listing, RecoveryListing, RecoveryStatement};
 
 pub use groups::{Followed, Reach};
+use possible::never_counting;
 use roles::{Kept, Members, Touch, Verdict};
 pub use roles::{Role, Standing, View};
 
 mod claims;
 mod groups;
+mod possible;
 mod roles;
 
 /// How many times the anchors taken to count are decided again, at most, until those that
@@ -671,12 +673,12 @@ impl Governance {
 		let members = facts.iter().any(Fact::founds_members);
 		let reach = ancestors.filter(|_| members).and_then(|ancestors| {
 			let mut reach = Reach::new(space, facts, ancestors, following)?;
-			let anchors = facts
+			let deciding = facts
 				.iter()
-				.filter(|fact| counting.contains(&fact.id) && reach.is_anchor(&fact.id))
+				.filter(|fact| counting.contains(&fact.id) && reach.is_deciding(&fact.id))
 				.map(|fact| fact.id)
 				.collect();
-			reach.assume(anchors, following, &mut BTreeMap::new());
+			reach.assume(deciding, following, &mut BTreeMap::new());
 			Some(reach)
 		});
 		let Listings {
@@ -980,18 +982,16 @@ enum Label {
 	SetAside,
 }
 
-/// When each key was first listed, the member its first listing named, and which keys are
-/// AI agents', from `facts` in their order, whether they count or not, so that what decides
-/// it depends on no change that it decides. A listing gives a key its time only if its author had one before it, back to the
-/// space's first change, which lists its own author: a key that nobody listed, or that lists
-/// itself, cannot make a key older by a listing it dates early. A record made for a member
-/// through a group gives the key it names its time and the record as its member the same
-/// way, as that member's replica lists itself there. A key is an AI agent's if the listing
-/// that gave it its time marks the replica it lists the key for as one; an AI agent's key
-/// lists nothing.
+/// When each key was first listed, and which keys are AI agents', from `facts` in their order,
+/// whether they count or not, so that what decides it depends on no change that it decides. A
+/// listing gives a key its time only if its author had one before it, back to the space's
+/// first change, which lists its own author: a key that nobody listed, or that lists itself,
+/// cannot make a key older by a listing it dates early. A record made for a member through a
+/// group gives the key it names its time the same way, as that member's replica lists itself
+/// there. A key is an AI agent's if the listing that gave it its time marks the replica it
+/// lists the key for as one; an AI agent's key lists nothing.
 fn listings(facts: &[Fact]) -> Listings {
 	let mut first_listed: BTreeMap<KeyBytes, (Timestamp, ChangeId)> = BTreeMap::new();
-	let mut first_owner: BTreeMap<KeyBytes, EntityId> = BTreeMap::new();
 	let mut ai_agents = BTreeSet::new();
 	let mut through_code = BTreeSet::new();
 	// The codes that changes before, by keys listed before them, name.
@@ -1012,7 +1012,6 @@ fn listings(facts: &[Fact]) -> Listings {
 			&& named.contains(&by_code.code)
 		{
 			first_listed.insert(fact.author, fact.order);
-			first_owner.insert(fact.author, by_code.owner);
 			through_code.insert(fact.author);
 			author_listed = true;
 		}
@@ -1022,12 +1021,9 @@ fn listings(facts: &[Fact]) -> Listings {
 		named.extend(fact.codes.iter().copied());
 		// A key listed by one listed through a code is listed through a code too.
 		let lister_through_code = through_code.contains(&fact.author);
-		for (index, (replica, key)) in fact.lists.iter().enumerate() {
+		for (replica, key) in &fact.lists {
 			if (fact.root || *key != fact.author) && !first_listed.contains_key(key) {
 				first_listed.insert(*key, fact.order);
-				if let Some(owner) = fact.owners[index] {
-					first_owner.insert(*key, owner);
-				}
 				if fact.marks.contains(replica) {
 					ai_agents.insert(*key);
 				}
@@ -1036,10 +1032,9 @@ fn listings(facts: &[Fact]) -> Listings {
 				}
 			}
 		}
-		for (record, key) in &fact.made_for {
+		for (_, key) in &fact.made_for {
 			if !first_listed.contains_key(key) {
 				first_listed.insert(*key, fact.order);
-				first_owner.insert(*key, *record);
 				if lister_through_code {
 					through_code.insert(*key);
 				}
@@ -1048,17 +1043,15 @@ fn listings(facts: &[Fact]) -> Listings {
 	}
 	Listings {
 		first_listed,
-		first_owner,
 		ai_agents,
 		through_code,
 	}
 }
 
-/// When each key was first listed, the owner its first listing named, which keys are AI
-/// agents', and which were listed through a recovery code, as [`listings`] finds them.
+/// When each key was first listed, which keys are AI agents', and which were listed through a
+/// recovery code, as [`listings`] finds them.
 struct Listings {
 	first_listed: BTreeMap<KeyBytes, (Timestamp, ChangeId)>,
-	first_owner: BTreeMap<KeyBytes, EntityId>,
 	ai_agents: BTreeSet<KeyBytes>,
 	/// The keys that a code listed, or that a key listed through a code listed, back along
 	/// who listed whom: of two replicas that revoke each other, one listed so loses to one
@@ -1071,7 +1064,8 @@ struct Listings {
 /// only ordinary ones are. An AI agent's governing change never counts. In a space with
 /// members, where `ancestors` says which facts each builds on, a change counts only if its
 /// author's role allows it, and none counts that leaves the space without a direct admin;
-/// and, where it follows the groups `groups`, by what they give at every level.
+/// and, where it follows the groups `groups`, by what they give at every level. Of changes
+/// that wait for each other, the one of the author who comes first counts.
 ///
 /// # Errors
 ///
@@ -1086,13 +1080,12 @@ pub fn decide<E>(
 	// first stays.
 	let Listings {
 		first_listed,
-		first_owner,
 		ai_agents,
 		through_code,
 	} = listings(facts);
-	// In a space that follows groups, the anchors that count decide what the groups give,
-	// which decides which anchors count: those taken to count are decided again until they
-	// are those that do.
+	// In a space that follows groups, the anchors that count, and the changes that make the
+	// groups' records, decide what the groups give, which decides which of them count: those
+	// taken to count are decided again until they are those that do.
 	let mut reach = match (ancestors, groups) {
 		(Some(ancestors), Some(following)) => {
 			Reach::new(space, facts, ancestors, following).map(|reach| (reach, following))
@@ -1102,11 +1095,16 @@ pub fn decide<E>(
 	// What each group's rules decide among the changes that the anchors name, found once.
 	let mut decided = BTreeMap::new();
 	if let Some((reach, following)) = &mut reach {
-		let anchors = reach.complete_anchors();
-		reach.assume(anchors, following, &mut decided);
+		let deciding = reach.could_decide();
+		reach.assume(deciding, following, &mut decided);
 	}
-	// Once the rounds run out, fewer anchors are taken each time, which ends, and those not
-	// taken are set aside: so the anchors that count are always those taken.
+	// Those that could never count, in a space with members.
+	let never = ancestors.map_or_default(|ancestors| {
+		let in_groups = reach.as_ref().map(|(reach, _)| reach.in_groups());
+		never_counting((space, facts), ancestors, &ai_agents, in_groups)
+	});
+	// Once the rounds run out, fewer are taken each time, which ends, and those not taken are
+	// set aside: so those that count are always those taken.
 	let mut not_taken: BTreeSet<usize> = BTreeSet::new();
 	let attackers = attackers(facts, (&first_listed, &through_code), &mut had)?;
 	let (vouchers, code_attackers) = by_code(facts, &mut had)?;
@@ -1125,15 +1123,14 @@ pub fn decide<E>(
 		round += 1;
 		let members = ancestors.map(|ancestors| {
 			Members::new(
-				facts,
-				ancestors,
-				&first_owner,
+				(facts, ancestors),
+				&never,
 				(space, reach.as_ref().map(|(reach, _)| reach)),
 			)
 		});
 		// Changes that would leave the space without a direct admin are set aside, one at a
 		// time, and the rest decided again.
-		let mut refused: BTreeSet<usize> = not_taken.clone();
+		let mut refused: BTreeSet<usize> = not_taken.union(&never).copied().collect();
 		let labels = loop {
 			let labels = label(
 				facts,
@@ -1141,6 +1138,7 @@ pub fn decide<E>(
 				(&listings, &attackers),
 				(&vouchers, &code_attackers),
 				members.as_ref(),
+				|author| Order::of(author, &first_listed, &through_code),
 			);
 			if let Some(members) = &members
 				&& let Some(leaving) = members.leaving_no_admin(&labels)
@@ -1157,7 +1155,7 @@ pub fn decide<E>(
 			.map(|(fact, _)| fact.id)
 			.collect();
 		if let Some((reach, following)) = &mut reach
-			&& let Some(taken) = next_anchors(facts, reach, &counting, round, &mut not_taken)
+			&& let Some(taken) = next_deciding(facts, reach, &counting, round, &mut not_taken)
 		{
 			reach.assume(taken, following, &mut decided);
 			continue;
@@ -1249,34 +1247,34 @@ fn by_code<E>(
 	Ok((vouchers, code_attackers))
 }
 
-/// The anchors to take to count next, after a round of deciding a space's changes, with
-/// `reach` taking those it took, of which those in `counting` count: `None` if they are
-/// those taken. Before [`ANCHOR_ROUNDS`] rounds, those that counted; after, those that
-/// counted and were taken, which are fewer each time, with the others put in `not_taken`, to
-/// be set aside.
-fn next_anchors(
+/// The anchors and the makings of groups' records to take to count next, after a round of
+/// deciding a space's changes, with `reach` taking those it took, of which those in `counting`
+/// count: `None` if they are those taken. Before [`ANCHOR_ROUNDS`] rounds, those that counted;
+/// after, those that counted and were taken, which are fewer each time, with the others put in
+/// `not_taken`, to be set aside.
+fn next_deciding(
 	facts: &[Fact],
 	reach: &Reach,
 	counting: &BTreeSet<ChangeId>,
 	round: usize,
 	not_taken: &mut BTreeSet<usize>,
 ) -> Option<BTreeSet<ChangeId>> {
-	let anchors: BTreeSet<ChangeId> = counting
+	let deciding: BTreeSet<ChangeId> = counting
 		.iter()
-		.filter(|change| reach.is_anchor(change))
+		.filter(|change| reach.is_deciding(change))
 		.copied()
 		.collect();
-	if anchors == *reach.counting() {
+	if deciding == *reach.counting() {
 		return None;
 	}
 	if round < ANCHOR_ROUNDS {
-		return Some(anchors);
+		return Some(deciding);
 	}
-	let fewer: BTreeSet<ChangeId> = anchors.intersection(reach.counting()).copied().collect();
+	let fewer: BTreeSet<ChangeId> = deciding.intersection(reach.counting()).copied().collect();
 	*not_taken = facts
 		.iter()
 		.enumerate()
-		.filter(|(_, fact)| reach.is_anchor(&fact.id) && !fewer.contains(&fact.id))
+		.filter(|(_, fact)| reach.is_deciding(&fact.id) && !fewer.contains(&fact.id))
 		.map(|(at, _)| at)
 		.collect();
 	Some(fewer)
@@ -1291,12 +1289,19 @@ fn next_anchors(
 /// `attackers` which revocations set it aside; `vouchers` which facts it builds on name the
 /// code it lists its author by, and `code_attackers` which revocations of that code do not
 /// build on it.
+///
+/// Facts may wait for each other, as where one that revokes a key waits for what a key that it
+/// listed did. Then, of those that wait only for others that would set them aside, the one by
+/// the author who comes first counts, a space's members by when they became admins, and keys as
+/// `order` says; and the rest is decided from there. So something is always decided, and nobody
+/// who comes later, such as one who was removed, keeps what the others decide from counting.
 fn label(
 	facts: &[Fact],
 	(ai_agents, refused): (&BTreeSet<KeyBytes>, &BTreeSet<usize>),
 	(listings, attackers): (&[Vec<usize>], &[BTreeSet<usize>]),
 	(vouchers, code_attackers): (&[Vec<usize>], &[Vec<usize>]),
 	members: Option<&Members<'_>>,
+	order: impl Fn(&KeyBytes) -> Order,
 ) -> Vec<Label> {
 	if let Some(members) = members {
 		members.forget_decided();
@@ -1312,9 +1317,10 @@ fn label(
 			}
 		})
 		.collect();
-	let mut changed = true;
-	while changed {
-		changed = false;
+	loop {
+		let mut changed = false;
+		// Those that nothing but what would set them aside keeps from counting.
+		let mut waiting: Vec<usize> = Vec::new();
 		for index in 0..facts.len() {
 			if labels[index] != Label::Undecided {
 				continue;
@@ -1331,17 +1337,22 @@ fn label(
 				&& code_attackers[index]
 					.iter()
 					.all(|&at| labels[at] == Label::SetAside);
-			let may_be_by_code = vouchers[index]
+			let code_revoked = code_attackers[index]
 				.iter()
-				.any(|&at| labels[at] != Label::SetAside)
-				&& !code_attackers[index]
+				.any(|&at| labels[at] == Label::Counts);
+			let may_be_by_code = !code_revoked
+				&& vouchers[index]
+					.iter()
+					.any(|&at| labels[at] != Label::SetAside);
+			let named_by_code = !code_revoked
+				&& vouchers[index]
 					.iter()
 					.any(|&at| labels[at] == Label::Counts);
-			let listed = lists_itself
-				|| by_code
+			let listed_before = lists_itself
 				|| listings[index]
 					.iter()
 					.any(|&at| labels[at] == Label::Counts);
+			let listed = listed_before || by_code;
 			let may_be_listed = lists_itself
 				|| may_be_by_code
 				|| listings[index]
@@ -1375,13 +1386,56 @@ fn label(
 			} else if !may_be_listed || revoked || refused {
 				Label::SetAside
 			} else {
+				if (listed_before || named_by_code) && allowed {
+					waiting.push(index);
+				}
 				continue;
 			};
 			labels[index] = label;
 			changed = true;
 		}
+		if changed {
+			continue;
+		}
+		let first = waiting.into_iter().min_by_key(|&index| {
+			let member = members.map(|members| members.seniority_of_author(index, &labels));
+			(member, order(&facts[index].author), index)
+		});
+		if let Some(first) = first {
+			labels[first] = Label::Counts;
+		} else if let Some(index) = labels.iter().position(|label| *label == Label::Undecided) {
+			// What all that it builds on leaves undecided, as whether a claim that made its
+			// author an admin was rejected, does not count.
+			labels[index] = Label::SetAside;
+		} else {
+			return labels;
+		}
 	}
-	labels
+}
+
+/// How a key comes among others, for which of two changes that set each other aside counts:
+/// those that were listed come first, then those not listed through a recovery code, and then
+/// those listed earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+	unlisted: bool,
+	through_code: bool,
+	listed: Option<(Timestamp, ChangeId)>,
+}
+
+impl Order {
+	fn of(
+		key: &KeyBytes,
+		first_listed: &BTreeMap<KeyBytes, (Timestamp, ChangeId)>,
+		through_code: &BTreeSet<KeyBytes>,
+	) -> Self {
+		let listed = first_listed.get(key).copied();
+		Self {
+			unlisted: listed.is_none(),
+			through_code: through_code.contains(key),
+			listed,
+		}
+	}
 }
 
 /// A group that a space's governing changes add, as `Log::groups` gives it.

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobReader, KeyId};
+use nibkeep_log::BlobKey;
 use nibkeep_model::storage::Statements;
 use nibkeep_std::{CONTENT, FILE, PACK};
 use nibkeep_store::HeldBlob;
@@ -1100,8 +1101,11 @@ impl Library {
 			return Ok(Holds::Untold);
 		}
 		for sealed in copies {
-			let (holds, bytes) =
-				self.blob_holds(space, (sealed, content), opened.now, opened.stop)?;
+			let open = self.space(space)?;
+			let ordinary = (open.stored.log().blob_key_as(sealed, false, &open.keys)?)
+				.is_some_and(|key| key.content == *content);
+			let claim = (sealed, content, !ordinary);
+			let (holds, bytes) = self.blob_holds(space, claim, opened.now, opened.stop)?;
 			opened.bytes = opened.bytes.saturating_add(bytes);
 			if holds == Holds::No {
 				opened.dropped.insert(space);
@@ -1571,7 +1575,8 @@ impl Library {
 		apart: &BTreeSet<Hash>,
 	) -> Result<Vec<(Hash, Hash)>, NodeError> {
 		let stored = &self.space(space)?.stored;
-		let opened = stored.opened_blob_keys()?;
+		// Of a blob with keys of both kinds, the secret one, which comes last.
+		let opened: BTreeMap<Hash, BlobKey> = stored.opened_blob_keys()?.into_iter().collect();
 		// A space that this device drops keeps no blob, a secret one neither: one whose
 		// content cannot be read here, as while the secrets are locked, stands for its content
 		// by its sealed hash, and needs one copy elsewhere, as every replica keeps it.

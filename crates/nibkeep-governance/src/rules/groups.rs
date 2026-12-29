@@ -27,6 +27,7 @@ use std::convert::Infallible;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 
+use super::possible::InGroups;
 use super::roles::{Role, View};
 use super::{Fact, KeyBytes, decide, listings};
 use crate::{GroupRef, Joining};
@@ -169,6 +170,9 @@ impl Followed {
 			for key in &fact.revokes {
 				decided.revocations.push((fact.id, *key));
 			}
+			if !fact.group_records.is_empty() {
+				decided.makings.insert(fact.id);
+			}
 		}
 		decided
 	}
@@ -198,6 +202,8 @@ pub struct Decided {
 	withdrawals: Vec<(ChangeId, Joining)>,
 	/// The revocations that count, with their changes.
 	revocations: Vec<(ChangeId, KeyBytes)>,
+	/// The changes that count and make records of groups inside the group.
+	makings: BTreeSet<ChangeId>,
 	/// The keys that are AI agents' in the group, which count in a space only where they are
 	/// listed themselves.
 	ai_agents: BTreeSet<KeyBytes>,
@@ -418,7 +424,7 @@ pub enum Ends {
 /// What the groups that a space follows give in it, for one decision: what each governing
 /// change of the space knows of them through its own anchors, the space's records of groups,
 /// and, for the anchors taken to count, what each group's rules decide among the group
-/// changes they name.
+/// changes they name. A record is a group's only by a change taken to count that makes it so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reach {
 	space: SpaceId,
@@ -433,8 +439,10 @@ pub struct Reach {
 	records: Records,
 	/// For each governing change of the space, those it builds on.
 	ancestors: BTreeMap<ChangeId, BTreeSet<ChangeId>>,
-	/// The anchors taken to count.
+	/// The anchors, and the changes that make records of groups, taken to count.
 	counting: BTreeSet<ChangeId>,
+	/// The members of the groups that it follows whose records list each key, counting or not.
+	in_groups: InGroups,
 	/// For each group, the changes that the counting anchors name, with their ancestors, and
 	/// what its rules decide among them.
 	groups: BTreeMap<SpaceId, (BTreeSet<ChangeId>, Decided)>,
@@ -482,6 +490,7 @@ impl Reach {
 			records: BTreeMap::new(),
 			ancestors: BTreeMap::new(),
 			counting: BTreeSet::new(),
+			in_groups: InGroups::new(),
 			groups: BTreeMap::new(),
 			known_keys: BTreeSet::new(),
 			roots: following
@@ -533,6 +542,11 @@ impl Reach {
 		for (group, followed) in following {
 			let mut records = Records::new();
 			for fact in &followed.facts {
+				for ((_, key), owner) in fact.lists.iter().zip(&fact.owners) {
+					if let Some(owner) = owner {
+						(self.in_groups.entry(*key).or_default()).insert((*group, *owner));
+					}
+				}
 				for (record, inner, addition) in &fact.group_records {
 					records
 						.entry(*record)
@@ -573,15 +587,45 @@ impl Reach {
 			.collect();
 	}
 
-	/// The anchors that can count: those whose every named change the replica holds of a
-	/// group it follows.
+	/// What can count of what decides what the groups give: the anchors whose every named
+	/// change the replica holds of a group it follows, and the changes that make records of
+	/// groups.
 	#[must_use]
-	pub fn complete_anchors(&self) -> BTreeSet<ChangeId> {
+	pub fn could_decide(&self) -> BTreeSet<ChangeId> {
 		self.knows
 			.iter()
 			.filter(|(_, knows)| knows.is_some())
 			.map(|(anchor, _)| *anchor)
+			.chain(self.makings().filter(|making| !self.is_incomplete(making)))
 			.collect()
+	}
+
+	/// The governing changes of the space that make records of groups, counting or not.
+	fn makings(&self) -> impl Iterator<Item = ChangeId> + '_ {
+		(self.records.values().flatten()).map(|(.., change)| *change)
+	}
+
+	/// Whether a governing change of the space decides what the groups give, if it counts: an
+	/// anchor, or one that makes a group's record.
+	#[must_use]
+	pub fn is_deciding(&self, change: &ChangeId) -> bool {
+		self.is_anchor(change) || self.makings().any(|making| making == *change)
+	}
+
+	/// The members of the groups that the space follows whose records list each key, by any of
+	/// the groups' changes.
+	pub(super) fn in_groups(&self) -> &InGroups {
+		&self.in_groups
+	}
+
+	/// The first of the changes that make a record of the space a group's that is taken to
+	/// count and that `made(change)` takes.
+	fn making<'r>(
+		&self,
+		makings: &'r [(GroupRef, StatementId, ChangeId)],
+		mut made: impl FnMut(&ChangeId) -> bool,
+	) -> Option<&'r (GroupRef, StatementId, ChangeId)> {
+		(makings.iter()).find(|(.., change)| self.counting.contains(change) && made(change))
 	}
 
 	/// Whether a governing change of the space anchors, and names a change that the replica
@@ -596,8 +640,8 @@ impl Reach {
 		self.knows.contains_key(change)
 	}
 
-	/// Takes `counting` to be the anchors that count, and decides each group's changes by its
-	/// rules among those that they name.
+	/// Takes `counting` to be the anchors and the makings of groups' records that count, and
+	/// decides each group's changes by its rules among those that the anchors name.
 	pub fn assume(
 		&mut self,
 		counting: BTreeSet<ChangeId>,
@@ -643,7 +687,7 @@ impl Reach {
 			&& named(self) == named(other)
 	}
 
-	/// The anchors taken to count.
+	/// The anchors, and the changes that make records of groups, taken to count.
 	#[must_use]
 	pub fn counting(&self) -> &BTreeSet<ChangeId> {
 		&self.counting
@@ -691,7 +735,7 @@ impl Reach {
 	}
 
 	/// The groups in the space at a change whose knowledge is `knowledge`, with their records
-	/// there, if the change builds on a governing change that makes the record, as
+	/// there, if the change builds on a counting governing change that makes the record, as
 	/// `made(change)` says: each group whose record a known change makes, by the first such
 	/// change, and that agrees, by the group changes the change knows, to that record's
 	/// addition and the space's first change.
@@ -705,8 +749,7 @@ impl Reach {
 		};
 		let mut groups = Vec::new();
 		for (record, makings) in &self.records {
-			let Some((group, addition, _)) = makings.iter().find(|(.., change)| made(change))
-			else {
+			let Some((group, addition, _)) = self.making(makings, &mut made) else {
 				continue;
 			};
 			// A record names the group's first change, so that no other log is taken for it.
@@ -780,9 +823,9 @@ impl Reach {
 
 	/// The routes from the space into the groups `groups` that are in it at a change whose
 	/// knowledge is `knowledge`, and into the groups inside them at every level: each group
-	/// inside a group that a route reaches, whose record there a group change that the change
-	/// knows makes, by the first such change, that names the first change of the group's log
-	/// that the replica follows, that agrees, by the group changes it knows, to that addition
+	/// inside a group that a route reaches, whose record there a counting group change that the
+	/// change knows makes, by the first such change, that names the first change of the group's
+	/// log that the replica follows, that agrees, by the group changes it knows, to that addition
 	/// and the first change of the group it is inside, and whose record has a role there, by
 	/// those changes. With them, each key that a counting listing among the group changes the
 	/// change knows lists, in a group they reach, the latest, with its member there and that
@@ -808,8 +851,9 @@ impl Reach {
 				let known = knowledge.get(&container)?;
 				let (_, decided) = self.groups.get(&container)?;
 				let root = self.roots.get(&container).copied().flatten()?;
-				let (inner, addition, _) =
-					makings.iter().find(|(.., change)| known.contains(change))?;
+				let (inner, addition, _) = makings.iter().find(|(.., change)| {
+					known.contains(change) && decided.makings.contains(change)
+				})?;
 				if self.roots.get(&inner.group).copied().flatten() != Some(inner.root) {
 					return None;
 				}
@@ -1048,9 +1092,9 @@ impl Reach {
 	}
 
 	/// What the routes from the space to the groups `targets` pass through, by every record of a
-	/// group that the space's governing changes make, and every one that the group changes that
-	/// the counting anchors name make, naming the first change of the group's log that the
-	/// replica follows, whatever roles and agreements say: the groups in the space, the records
+	/// group that the space's counting governing changes make, and every one that the counting
+	/// group changes that the counting anchors name make, naming the first change of the
+	/// group's log that the replica follows, whatever roles and agreements say: the groups in the space, the records
 	/// of groups inside groups, and each group with what it joined. A route to a group passes
 	/// it only at its end; where other groups hold each other, it takes the records of the
 	/// cycle that a walk to the group may pass too, as finding only those on routes that pass
@@ -1061,7 +1105,7 @@ impl Reach {
 			.records
 			.iter()
 			.filter_map(|(record, makings)| {
-				let (group, addition, _) = makings.first()?;
+				let (group, addition, _) = self.making(makings, |_| true)?;
 				Some(Top {
 					group: group.group,
 					record: *record,
@@ -1070,9 +1114,9 @@ impl Reach {
 			})
 			.collect();
 		let (_, hops) = self.walk(tops.iter().map(|top| top.group), |container, _, makings| {
-			let (named, _) = self.groups.get(&container)?;
+			let (_, decided) = self.groups.get(&container)?;
 			let (inner, addition, _) =
-				makings.iter().find(|(.., change)| named.contains(change))?;
+				(makings.iter()).find(|(.., change)| decided.makings.contains(change))?;
 			(self.roots.get(&inner.group).copied().flatten() == Some(inner.root)).then_some((
 				inner.group,
 				*addition,
@@ -1135,26 +1179,26 @@ impl Reach {
 			.collect()
 	}
 
-	/// The space's records of each group that a key is listed in, by every change that makes
-	/// one.
+	/// The space's records of a group, by every counting change that makes one.
 	#[must_use]
 	pub fn records_of_group(&self, group: &SpaceId) -> Vec<EntityId> {
 		self.records
 			.iter()
-			.filter(|(_, makings)| makings.iter().any(|(made, ..)| made.group == *group))
+			.filter(|(_, makings)| {
+				(self.making(makings, |_| true)).is_some_and(|(made, ..)| made.group == *group)
+			})
 			.map(|(record, _)| *record)
 			.collect()
 	}
 
 	/// The space's records of groups, each with the group and the statement that adds it, by
-	/// the first change that makes it.
+	/// the first counting change that makes it.
 	#[must_use]
 	pub fn group_records(&self) -> Vec<(EntityId, GroupRef, StatementId)> {
 		self.records
 			.iter()
 			.filter_map(|(record, makings)| {
-				makings
-					.first()
+				self.making(makings, |_| true)
 					.map(|(group, addition, _)| (*record, *group, *addition))
 			})
 			.collect()

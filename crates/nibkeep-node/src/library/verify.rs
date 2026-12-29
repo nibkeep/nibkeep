@@ -427,28 +427,28 @@ fn damaged_or_wrong_key(
 	let log = stored.log();
 	let keyed = (log.blob_keys(content, keys))
 		.and_then(|own| Ok(own.into_iter().chain(log.text_keys(content, keys)?)));
-	let sealed: Vec<Hash> = match keyed {
-		Ok(keyed) => (keyed.map(|(sealed, _)| sealed))
-			.filter(|sealed| stored.holds_sealed(sealed))
+	let claims: Vec<(Hash, bool)> = match keyed {
+		Ok(keyed) => (keyed.map(|(sealed, key)| (sealed, key.is_secret())))
+			.filter(|(sealed, _)| stored.holds_sealed(sealed))
 			.collect(),
 		Err(error) => return Problem::UnreadableBlob(*content, error.to_string()),
 	};
 	let (mut moved, mut wrong) = (false, false);
 	let mut failed = None;
-	for each in sealed {
-		match stored.check_opened_blob(&each, keys, &|| false) {
-			Ok(OpenedCheck::Damaged) => match stored.set_aside_blob(&each) {
+	for (sealed, secret) in claims {
+		match stored.check_opened_blob((&sealed, secret), keys, &|| false) {
+			Ok(OpenedCheck::Damaged) => match stored.set_aside_blob(&sealed) {
 				Ok(true) => moved = true,
 				Ok(false) => {}
 				Err(error) => {
 					failed = Some(format!("damaged, but it could not be moved aside: {error}"));
 				}
 			},
-			Ok(OpenedCheck::WrongKey(dropped)) => {
-				wrong = true;
+			Ok(OpenedCheck::WrongKey(dropped) | OpenedCheck::Holds { dropped, .. }) => {
+				wrong |= !dropped.is_empty();
 				remember_wrong(directory, &dropped);
 			}
-			Ok(_) => {}
+			Ok(OpenedCheck::Unread) => {}
 			Err(error) => failed = Some(error.to_string()),
 		}
 	}

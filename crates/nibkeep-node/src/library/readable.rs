@@ -15,7 +15,6 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_store::Going;
 
 use super::Library;
-use super::opening::Holds;
 use crate::{MemberRole, NodeError};
 
 /// What a replica does with a version that nothing would give any more, and that it cannot read
@@ -106,8 +105,7 @@ impl Library {
 		let copies: Vec<Hash> = copies.into_iter().map(|(sealed, _)| sealed).collect();
 		let mut opens = false;
 		for sealed in &copies {
-			let (holds, _) = self.blob_holds(space, (sealed, content), now, &|| false)?;
-			opens |= holds == Holds::Yes;
+			opens |= self.blob_opens(space, (sealed, content, false), now)?;
 		}
 		self.forget_read(&copies);
 		Ok(opens)

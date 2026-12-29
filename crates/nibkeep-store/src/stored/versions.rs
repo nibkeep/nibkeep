@@ -17,8 +17,8 @@ use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
-use super::StoredLog;
 use super::packs::reads_whole;
+use super::{StoredLog, opens};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::small::SmallBlob;
@@ -546,13 +546,14 @@ impl StoredLog {
 	}
 
 	/// Opens one of these sealed copies of a content, with the size of the copy: the one found
-	/// intact last of those that open. `None` if none does.
+	/// intact last of those that its key opens. `None` if none does.
 	pub(super) fn open_copy(
 		&self,
 		content: &Hash,
 		mut copies: Vec<(Hash, BlobKey)>,
 	) -> Result<Option<(BlobReader<HeldBlob>, u64)>, StoreError> {
-		if copies.len() > 1 {
+		let several = copies.len() > 1;
+		if several {
 			let mut checked = BTreeMap::new();
 			for (sealed, _) in &copies {
 				checked.insert(*sealed, self.file().verified(sealed)?);
@@ -562,7 +563,11 @@ impl StoredLog {
 		Ok(copies.iter().find_map(|(sealed, BlobKey { key, .. })| {
 			let blob = self.blobs.open(sealed).ok()?;
 			let size = blob.size().ok()?;
-			Some((BlobReader::new(key, *content, blob).ok()?, size))
+			let mut reader = BlobReader::new(key, *content, blob).ok()?;
+			if several {
+				opens(&mut reader).ok()?;
+			}
+			Some((reader, size))
 		}))
 	}
 

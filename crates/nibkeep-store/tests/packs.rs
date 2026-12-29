@@ -43,8 +43,8 @@ impl Device {
 		assert_eq!(recipes, spare.recipes.len());
 		let sealed: Vec<Hash> = spare.blobs.into_keys().collect();
 		for sealed in &sealed {
-			let holds = stored.check_opened_blob(sealed, &self.keys, ON);
-			assert!(matches!(holds.expect("reads"), OpenedCheck::Holds(_)));
+			let holds = stored.check_opened_blob((sealed, false), &self.keys, ON);
+			assert!(matches!(holds.expect("reads"), OpenedCheck::Holds { .. }));
 		}
 		let gone = stored.remove_spare_blobs(&self.keys, &sealed);
 		assert_eq!(gone.expect("removes"), sealed);

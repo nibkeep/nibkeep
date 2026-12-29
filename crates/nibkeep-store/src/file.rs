@@ -12,9 +12,9 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_files::Start;
 use nibkeep_log::{
-	Accepted, BlobKeys, Change, ChangeId, ChangeParts, Claim, History, Kept, Kind, Parcel, Says,
-	SealedPayload, SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey, WrappedChangeKey,
-	WrappedKey,
+	Accepted, BlobKeys, Change, ChangeId, ChangeParts, Claim, History, Kept, Kind, Parcel, RULES,
+	Says, SealedPayload, SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey,
+	WrappedChangeKey, WrappedKey,
 };
 use nibkeep_time::Timestamp;
 use parking_lot::ReentrantMutexGuard;
@@ -35,6 +35,25 @@ const VERSION: i64 = 2;
 
 /// The version before it, whose files are written anew ([`crate::version1`]).
 pub(crate) const VERSION_1: i64 = 1;
+
+/// The table of the changes that seal each secret statement, by their headers.
+const HOLDERS: &str = "
+	CREATE TABLE holders (
+		statement BLOB NOT NULL,
+		n INTEGER NOT NULL,
+		PRIMARY KEY (statement, n)
+	) WITHOUT ROWID";
+
+/// Notes that a change holds a sealed statement.
+const HOLDS: &str = "INSERT INTO holders (statement, n) VALUES (?1, ?2)";
+
+/// The table of the version of the log's rules by which the changes were decided
+/// ([`nibkeep_log::RULES`]), which a file made before it was kept gets when it is opened.
+const RULES_TABLE: &str = "
+	CREATE TABLE IF NOT EXISTS rules (
+		only INTEGER PRIMARY KEY CHECK (only = 0),
+		version INTEGER NOT NULL
+	)";
 
 /// The tables of a log file.
 ///
@@ -132,10 +151,6 @@ const TABLES: &str = "
 	CREATE TABLE heads (
 		n INTEGER PRIMARY KEY
 	);
-	CREATE TABLE holders (
-		statement BLOB PRIMARY KEY NOT NULL,
-		n INTEGER NOT NULL
-	) WITHOUT ROWID;
 	CREATE TABLE purged (
 		kind INTEGER NOT NULL,
 		id BLOB NOT NULL,
@@ -734,6 +749,56 @@ impl LogFile {
 	/// Runs a statement that begins or ends a transaction or a savepoint.
 	fn run(&self, sql: &str) -> Result<(), StoreError> {
 		run(&self.connection(), sql).map_err(|error| self.failed(error))
+	}
+
+	/// The version of the log's rules by which the statuses of the changes were decided: 0 if
+	/// the file does not say, as one written by a program from before it did.
+	pub(crate) fn rules(&self) -> Result<u32, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT version FROM rules")
+			.and_then(|mut query| query.query_row([], |row| row.get(0)).optional())
+			.map(Option::unwrap_or_default)
+			.map_err(|error| self.failed(error))
+	}
+
+	/// Notes by which version of the log's rules the statuses are decided, in the transaction
+	/// that has begun.
+	pub(crate) fn set_rules(&self, version: u32) -> Result<(), StoreError> {
+		self.write(
+			"INSERT OR REPLACE INTO rules (only, version) VALUES (0, ?1)",
+			[version],
+		)
+		.map(drop)
+	}
+
+	/// Writes anew which changes hold each sealed statement, from the changes' headers, in the
+	/// transaction that has begun: a file from before every one of them was kept has one for
+	/// each statement.
+	pub(crate) fn write_holders_anew(&self) -> Result<(), StoreError> {
+		self.write("DROP TABLE holders", [])?;
+		self.write(HOLDERS, [])?;
+		let sealing: Vec<(i64, Vec<StatementId>)> = {
+			let connection = self.connection();
+			let mut query = connection
+				.prepare("SELECT n, rest FROM changes WHERE rest IS NOT NULL")
+				.map_err(|error| self.failed(error))?;
+			let mut rows = query.query([]).map_err(|error| self.failed(error))?;
+			let mut sealing = Vec::new();
+			while let Some(row) = rows.next().map_err(|error| self.failed(error))? {
+				let read = (|| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))();
+				let (n, rest) = read.map_err(|error| self.failed(error))?;
+				let sealed = ChangeParts::sealed_in(&rest)
+					.map_err(|error| self.damaged(format!("a stored change: {error}")))?;
+				sealing.push((n, sealed));
+			}
+			sealing
+		};
+		for (n, sealed) in sealing {
+			for statement in sealed {
+				self.write(HOLDS, params![statement.as_bytes().as_slice(), n])?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Runs a statement that writes, inside a transaction.
@@ -2387,8 +2452,8 @@ impl History for LogFile {
 		Ok(purging)
 	}
 
-	fn holder(&self, statement: StatementId) -> Result<Option<ChangeId>, StoreError> {
-		let holder: Option<Vec<u8>> = self
+	fn holders(&self, statement: StatementId) -> Result<Vec<ChangeId>, StoreError> {
+		let holders: Vec<Vec<u8>> = self
 			.connection()
 			.prepare_cached(
 				"SELECT coalesce(c.id, x'') FROM holders h LEFT JOIN changes c ON c.n = h.n
@@ -2396,19 +2461,22 @@ impl History for LogFile {
 			)
 			.and_then(|mut query| {
 				query
-					.query_row([statement.as_bytes().as_slice()], |row| row.get(0))
-					.optional()
+					.query_map([statement.as_bytes().as_slice()], |row| row.get(0))?
+					.collect()
 			})
 			.map_err(|error| self.failed(error))?;
-		holder
-			.map(|holder| self.noted(rows::change_id(&holder)))
-			.transpose()
+		let mut changes = Vec::new();
+		for holder in holders {
+			changes.push(self.noted(rows::change_id(&holder))?);
+		}
+		changes.sort_unstable();
+		Ok(changes)
 	}
 
 	fn sealed(&self) -> Result<Vec<StatementId>, StoreError> {
 		let connection = self.connection();
 		let mut query = connection
-			.prepare_cached("SELECT statement FROM holders ORDER BY statement")
+			.prepare_cached("SELECT DISTINCT statement FROM holders ORDER BY statement")
 			.map_err(|error| self.failed(error))?;
 		let rows = query
 			.query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -2610,6 +2678,9 @@ impl History for LogFile {
 			self.write("DELETE FROM heads WHERE n = ?1", [parent])?;
 		}
 		self.write("INSERT INTO heads (n) VALUES (?1)", [n])?;
+		for statement in change.sealed().keys() {
+			self.write(HOLDS, params![statement.as_bytes().as_slice(), n])?;
+		}
 		// It waits no longer, if it did.
 		let encoded = id.hash().to_multihash();
 		self.write("DELETE FROM waiting WHERE id = ?1", [&encoded])?;
@@ -2656,17 +2727,6 @@ impl History for LogFile {
 		self.write_recipe(n, recipe)?;
 		self.write("UPDATE changes SET recipe_hash = NULL WHERE n = ?1", [n])?;
 		self.note_later(n)
-	}
-
-	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), StoreError> {
-		let Some(n) = self.number_of(change)? else {
-			return Err(self.damaged("the change that holds a sealed statement is missing"));
-		};
-		self.write(
-			"INSERT OR REPLACE INTO holders (statement, n) VALUES (?1, ?2)",
-			params![statement.as_bytes().as_slice(), n],
-		)?;
-		Ok(())
 	}
 
 	fn purge_change(&mut self, id: ChangeId) -> Result<(), StoreError> {
@@ -2914,7 +2974,7 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 		.query_row("PRAGMA user_version", [], |row| row.get(0))
 		.map_err(database)?;
 	match (application_id, version) {
-		(APPLICATION_ID, VERSION) => {}
+		(APPLICATION_ID, VERSION) => transaction.execute_batch(RULES_TABLE).map_err(database)?,
 		(0, 0) => {
 			let objects: i64 = transaction
 				.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
@@ -2924,7 +2984,7 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 			}
 			transaction
 				.execute_batch(&format!(
-					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {TABLE} {LATER_FROM}"
+					"PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {VERSION}; {TABLES} {HOLDERS}; {RULES_TABLE}; INSERT INTO rules (only, version) VALUES (0, {RULES}); {TABLE} {LATER_FROM}"
 				))
 				.map_err(database)?;
 		}

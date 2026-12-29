@@ -1,6 +1,8 @@
 # Storage
 
-- **Version:** 4
+- **Version:** 5
+
+Version 5 keeps, for each sealed statement, every change that seals it, and by which version of the log's rules a replica decided which changes count (section 2). A program that finds either missing in a log file writes both, and decides the changes again, as it first opens the space.
 
 Version 4 adds the folder `partial/`, the parts of sealed blobs that a transfer through `nibkeep/blob/1` left when it stopped (section 3). Engines of version 3 read and write what version 4 stores, and leave the folder as it is.
 
@@ -354,9 +356,17 @@ CREATE TABLE heads (
 );
 
 CREATE TABLE holders (
-    statement BLOB PRIMARY KEY NOT NULL,  -- a sealed statement's ID: 16 bytes
-    n INTEGER NOT NULL                    -- the change that holds it ([Log](log.md#5-payloads-and-secret-fields))
+    statement BLOB NOT NULL,       -- a sealed statement's ID: 16 bytes
+    n INTEGER NOT NULL,            -- an accepted change that seals it, as its header says
+                                   -- ([Log](log.md#5-payloads-and-secret-fields))
+    PRIMARY KEY (statement, n)
 ) WITHOUT ROWID;
+
+CREATE TABLE rules (
+    only INTEGER PRIMARY KEY CHECK (only = 0),
+    version INTEGER NOT NULL       -- the version of the log's rules by which the replica decided which
+                                   -- changes count, 6 now; 0, or no row, where it is not known
+);
 
 CREATE TABLE purged (
     kind INTEGER NOT NULL,         -- 0 a change, 1 a secret statement, 2 a sealed blob
@@ -487,10 +497,12 @@ Tags vouch for each change alone, not for the log as a whole: someone who can wr
 **Repair.** A damaged log file is repaired by a program that holds `lock` alone (section 1.4), which never waits for it: the holder of the sync role, `nib verify`, and a program whose opening meets the damage, or finds the space marked, before it opens the space; opening then fails if it meets the damage. It reads the old file through a connection of its own, each row of `changes` as the first after the number of the one before, so that damage in one part leaves the others readable: past a search that fails, the next starts one number further, and after 10,000 in a row that fail, twice as far each time. It takes each change that it can build again into a new log file. The change's tag need not check, as the log checks its signature. A change whose parent's row is lost cannot be built, as it needs the parent's ID, nor can one whose payload is damaged, as it needs the payload's hash: both come again from another replica. The new file is made in `tmp/repair/spaces/<space>/` in the space's folder: a layout of a replica's own, so that nothing done there touches the replica's blobs. The changes go in in the order of their timestamps, those that waited last, each as a sync takes a change from another replica, but as if the clock were at least at the change's own time, with its sealed payload, recipe and keys; the log checks all of each again, its signature too, and decides again what became of it. Then the wrapped keys of statements and blobs that decode, and the rows of `verified_blobs`, `accounts`, `backup_accounts`, `damaged_blobs`, `place_checks`, `opened`, `kept`, `unfinished` and `waits` that read, each row in a savepoint of its own. A change gets a new number there, so what names one by its number, as `unfinished` does, names it by the new one, and `packs` starts empty. The new file leaves write-ahead logging, and is synchronized; the old file's write-ahead log is checkpointed and truncated, or the repair fails. Then the state file is deleted, with the old file's `-shm`, the new log file renamed over the old, and the state file built beside it renamed into place, the folder synchronized after each step. A crash leaves the old log file, with or without its state file, or the new one, and the next program that opens the space alone deletes `tmp/repair/`. A row that does not read, or holds a change that does not decode or that the log refuses, is lost to this replica, which gets it again from the space's other replicas when it syncs.
 
 <!-- markdownlint-disable-next-line MD033 -->
-<a id="log-file-version-1"></a>**From version 1.** Version 1 of the log file held each change whole, as its canonical encoding beside a 32-byte tag, in a table `changes` whose rows moved to the end when they changed. Its tables `heads` and `holders` named changes by their IDs. Its other tables are those above. A program that opens the space alone, once every program that opens the replica reads the later version (section 1.6), writes the file anew:
+<a id="log-file-version-1"></a>**From version 1.** Version 1 of the log file held each change whole, as its canonical encoding beside a 32-byte tag, in a table `changes` whose rows moved to the end when they changed. Its table `heads` named changes by their IDs, and its table `holders` one change for each sealed statement. It had no table `rules`. Its other tables are those above. A program that opens the space alone, once every program that opens the replica reads the later version (section 1.6), writes the file anew:
 
 - It makes the new file in `tmp/repair/` and puts it in place as a repair does, without a state file, which is made anew.
 - Every change goes in, in the order of time, with the status and depth that it had. No signature is checked again, as each tag vouches for its change.
+- `holders` gets every change that seals a statement, by the changes' headers.
+- `rules` says 0, as earlier rules decided the statuses. So the replica decides again which changes count as it opens the space.
 - The keys that the replica's space keys open are wrapped anew, so that they go into their rows.
 - `blob_keys` had the first two columns after `k` alone. Each key goes in with what it says, as far as the replica opens it.
 - The other tables are copied. A change in `kept` gets `null` for its recipe.

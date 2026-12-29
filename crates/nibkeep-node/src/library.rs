@@ -738,12 +738,51 @@ impl Library {
 		// Each space follows its groups before it takes or makes a change; one that cannot keeps
 		// the library from opening no more than any unreadable space does, and the next sync
 		// tries again. Then the groups say which first change each space that lacks one takes.
+		let outdated = self.outdated_spaces();
+		for &space in &outdated {
+			self.ready_for_set_aside_purges(
+				space,
+				now,
+				&mut nibkeep_crypto::rand_core::UnwrapErr(getrandom::SysRng),
+			);
+		}
 		let _ = self.follow_all_groups();
+		// An update may have changed the rules of which changes count: each space that follows
+		// its groups decides by them, whatever keeps another from it.
+		if !outdated.is_empty() {
+			for space in outdated {
+				if self.follow_groups(space).is_ok() {
+					let _ = self.decide_again(space);
+				}
+			}
+			// What the groups agreed to was decided again too.
+			let _ = self.follow_all_groups();
+		}
 		let _ = self.expect_roots_from_groups();
 		self.choose_writing_keys()?;
 		// What a restore brought back whose giving back a crash cut short.
 		let _ = self.take_back_restored(now, true);
 		Ok(())
+	}
+
+	/// The spaces whose changes the rules of an earlier version decided.
+	fn outdated_spaces(&self) -> Vec<SpaceId> {
+		(self.spaces.iter())
+			.filter(|(_, open)| open.stored.is_outdated().unwrap_or(false))
+			.map(|(&space, _)| space)
+			.collect()
+	}
+
+	/// Decides again which changes of a space count, by the rules of today. If it cannot, as
+	/// on a full disk, the next opening tries again.
+	fn decide_again(&mut self, space: SpaceId) -> Result<(), NodeError> {
+		let open = self
+			.spaces
+			.get_mut(&space)
+			.ok_or(NodeError::NoSpace(space))?;
+		let keys = open.keys.clone();
+		open.stored.decide_again(&keys)?;
+		self.read_again(space)
 	}
 
 	/// Reads the times that tell bursts of changes apart from `ticks`, in every space it has

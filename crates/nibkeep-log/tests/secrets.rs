@@ -627,3 +627,132 @@ fn a_secret_value_is_sealed_with_the_secrets_key_chosen_not_the_highest_number()
 		Some(u64::MAX)
 	);
 }
+
+#[test]
+fn a_change_that_names_a_secret_without_its_value_hides_it_from_nobody() {
+	let mut space = space("a secret named");
+	let password = create_login(&mut space);
+	let wall = start() + 5_000;
+	(space.archive).receive_from(&space.phone, &space.archive_keys, wall);
+	(space.laptop).receive_from(&space.phone, &space.keys, wall);
+	let first = (space.phone.log.parcels().infallible().into_iter())
+		.map(|parcel| parcel.change)
+		.find(|change| change.parents().is_empty())
+		.expect("the first change");
+	// The device that holds no secrets names it, in a change dated before the one that has it.
+	let mut draft = Draft::new(
+		[first.id()],
+		Timestamp::new(start() + 1, 0),
+		Payload::default(),
+	);
+	draft.record_keys = [(password, nibkeep_base::Hash::of(b"none"))].into();
+	let forged = Change::create(
+		space.phone.log.space(),
+		&space.archive_keys,
+		&space.archive.key,
+		&draft,
+		&mut space.rng,
+	);
+	for device in [&mut space.phone, &mut space.laptop] {
+		(device.log.receive(forged.clone(), &space.keys, wall)).expect("takes it");
+		assert_eq!(values(device, space.login, PASSWORD), ["hunter2"]);
+		device.log.lock_secrets();
+		device.log.unlock_secrets(&space.keys).expect("unlocks");
+		assert_eq!(values(device, space.login, PASSWORD), ["hunter2"]);
+	}
+	// A device that has that change before the password's opens the password too.
+	let mut tablet = Device::new(&mut space.rng, space.phone.log.space());
+	tablet.log.set_secret_fields([field(PASSWORD)]);
+	tablet.receive_from(&space.archive, &space.keys, wall);
+	(tablet.log.receive(forged, &space.keys, wall)).expect("takes it");
+	tablet.receive_from(&space.phone, &space.keys, wall);
+	assert_eq!(values(&tablet, space.login, PASSWORD), ["hunter2"]);
+}
+
+#[test]
+fn keys_that_open_no_secret_do_not_keep_out_the_one_that_does() {
+	let mut space = space("keys before");
+	let password = create_login(&mut space);
+	let wall = start() + 5_000;
+	let good = (space.phone.log.wrapped_keys_of(password).infallible()).remove(0);
+	let mut tablet = Device::new(&mut space.rng, space.phone.log.space());
+	tablet.log.set_secret_fields([field(PASSWORD)]);
+	for parcel in space.phone.log.parcels().infallible() {
+		(tablet.log.receive(parcel, &space.keys, wall)).expect("takes it");
+	}
+	// A device that holds no secrets sends keys that say to open with keys nobody has.
+	for epoch in 100_u64..120 {
+		let garbage = Envelope::seal(&space.rng.key(), b"garbage", b"", &mut space.rng);
+		let garbage = Cbor::Array(vec![epoch.to_cbor(), garbage.to_cbor()]);
+		let garbage = cbor::from_slice(&cbor::encode(&garbage)).expect("well-formed");
+		(tablet
+			.log
+			.receive_wrapped_key(password, garbage, &space.keys))
+		.expect("takes it");
+	}
+	(tablet.log.receive_wrapped_key(password, good, &space.keys)).expect("takes it");
+	assert_eq!(values(&tablet, space.login, PASSWORD), ["hunter2"]);
+}
+
+#[test]
+fn two_purges_of_one_changes_values_at_the_same_time_count_everywhere() {
+	let mut space = space("two purges");
+	let login = space.login;
+	let username = set(
+		&mut space.rng,
+		&space.phone.log,
+		login,
+		USERNAME,
+		text("ada"),
+	);
+	let password = set(
+		&mut space.rng,
+		&space.phone.log,
+		login,
+		PASSWORD,
+		text("hunter2"),
+	);
+	let of = |operation: &Operation| match operation {
+		Operation::Assert { statement, .. } => statement.id,
+		_ => unreachable!("they assert"),
+	};
+	let (username_id, password_id) = (of(&username), of(&password));
+	(space.phone).commit(
+		&space.keys,
+		vec![username, password],
+		start(),
+		&mut space.rng,
+	);
+	let wall = start() + 5_000;
+	space.laptop.receive_from(&space.phone, &space.keys, wall);
+	let mut tablet = Device::new(&mut space.rng, space.phone.log.space());
+	tablet.log.set_secret_fields([field(PASSWORD)]);
+	tablet.receive_from(&space.phone, &space.keys, wall);
+	// The phone purges the username, and so states the password again; the laptop, which does
+	// not know, purges the password, and goes on.
+	let mut purge = |device: &mut Device, id, at| {
+		(device.log)
+			.purge(&device.key, &space.keys, [id], at, &mut space.rng)
+			.expect("purges")
+	};
+	let first = purge(&mut space.phone, username_id, wall + 1_000);
+	let second = purge(&mut space.laptop, password_id, wall + 2_000);
+	let note = common::add(&mut space.rng, login, "org.example.note", text("since"));
+	let after = (space.laptop).commit(&space.keys, vec![note], wall + 3_000, &mut space.rng);
+	let wall = wall + 4_000;
+	for parcel in [&second, &after] {
+		(space.phone.log.receive(parcel.clone(), &space.keys, wall)).expect("the phone takes it");
+	}
+	(space.laptop.log.receive(first.clone(), &space.keys, wall)).expect("the laptop takes it");
+	for parcel in [second, after, first] {
+		(tablet.log.receive(parcel, &space.keys, wall)).expect("the tablet takes it");
+	}
+	for device in [&space.phone, &space.laptop, &tablet] {
+		assert_eq!(values(device, login, PASSWORD), Vec::<String>::new());
+		assert_eq!(values(device, login, USERNAME), Vec::<String>::new());
+		assert_eq!(
+			common::texts(&device.log, login, "org.example.note"),
+			["since"]
+		);
+	}
+}

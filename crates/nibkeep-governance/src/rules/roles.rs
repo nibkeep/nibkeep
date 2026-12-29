@@ -259,10 +259,8 @@ pub(super) struct Members<'a> {
 	facts: &'a [Fact],
 	/// For each fact, the facts it builds on, by index: all come before it.
 	ancestors: &'a [BTreeSet<usize>],
-	/// When each member became an admin: the order of the earliest change that made them
-	/// one, whose author was an admin before it, back to the space's first change, whether
-	/// those changes count or not.
-	admin_since: BTreeMap<EntityId, (Timestamp, ChangeId)>,
+	/// When each member became an admin.
+	admin_since: BTreeMap<EntityId, AdminSince>,
 	/// What the groups that the space follows give in it, if it follows any.
 	reach: Option<&'a Reach>,
 	/// The space.
@@ -291,51 +289,79 @@ struct ThroughGroups {
 	routes: Routes,
 }
 
-impl<'a> Members<'a> {
-	/// For `facts` in their order, each of which builds on those `ancestors` names, with the
-	/// member that the first listing of each key names, as [`super::listings`] finds it. A
-	/// later listing that names another member, as when a member comes back, changes a key's
-	/// member for seniority only if its author had become an admin before it.
-	pub(super) fn new(
-		facts: &'a [Fact],
-		ancestors: &'a [BTreeSet<usize>],
-		first_owner: &BTreeMap<KeyBytes, EntityId>,
-		(space, reach): (SpaceId, Option<&'a Reach>),
-	) -> Self {
-		let mut admin_since: BTreeMap<EntityId, (Timestamp, ChangeId)> = BTreeMap::new();
-		let mut owner = first_owner.clone();
-		for fact in facts {
-			// A claimant becomes an admin no earlier than 60 days after the claim, when it
-			// may be settled: junior to every admin before, and earlier than those they make.
-			for (record, _) in &fact.claims {
-				let settled = after(fact.order.0, 2 * WAIT_MILLIS);
-				admin_since.entry(*record).or_insert((settled, fact.id));
+/// How a member comes among others: whether they never became an admin, and when they did.
+pub(super) type Seniority = (bool, Option<AdminSince>);
+
+/// When a member became an admin: whether by their own claim alone, or by the word of one who
+/// was, and since when. Whoever an admin promoted comes before everyone who only claimed the
+/// role, however the claim is dated.
+type AdminSince = (bool, (Timestamp, ChangeId));
+
+/// When each member became an admin, for which of two who lower each other stays: the earliest
+/// of `facts`, but those in `never`, which could never count, that made them one, whose author
+/// was an admin before it, back to the space's first change, whether those changes count or
+/// not. A key's member is the one that its first listing names; a later one that names another,
+/// as when a member comes back, changes that only if its author had become an admin before it.
+fn admins_since(facts: &[Fact], never: &BTreeSet<usize>) -> BTreeMap<EntityId, AdminSince> {
+	let mut admin_since: BTreeMap<EntityId, AdminSince> = BTreeMap::new();
+	let mut owner: BTreeMap<KeyBytes, EntityId> = BTreeMap::new();
+	for (at, fact) in facts.iter().enumerate() {
+		if never.contains(&at) {
+			continue;
+		}
+		if let Some(by_code) = fact.by_code {
+			owner.entry(fact.author).or_insert(by_code.owner);
+		}
+		let author = if fact.root {
+			fact.owner_of(&fact.author)
+		} else {
+			owner.get(&fact.author).copied()
+		};
+		// A claimant becomes an admin no earlier than 60 days after the claim, when it may be
+		// settled: earlier than those they make.
+		for (record, _) in &fact.claims {
+			if author == Some(*record) {
+				let since = (true, (after(fact.order.0, 2 * WAIT_MILLIS), fact.id));
+				let earliest = admin_since.entry(*record).or_insert(since);
+				*earliest = since.min(*earliest);
 			}
-			let author = if fact.root {
-				fact.owner_of(&fact.author)
-			} else {
-				owner.get(&fact.author).copied()
-			};
-			let was_admin = fact.root
-				|| author.is_some_and(|author| {
-					admin_since
-						.get(&author)
-						.is_some_and(|&since| since < fact.order)
-				});
-			if !was_admin {
-				continue;
+		}
+		let authors_since = author.and_then(|author| admin_since.get(&author).copied());
+		let by_claim = match authors_since {
+			_ if fact.root => Some(false),
+			Some((by_claim, since)) if since < fact.order => Some(by_claim),
+			_ => None,
+		};
+		if let Some(by_claim) = by_claim {
+			for (member, _) in fact.roles.iter().filter(|(_, role)| *role == Role::Admin) {
+				let since = (by_claim, fact.order);
+				let earliest = admin_since.entry(*member).or_insert(since);
+				*earliest = since.min(*earliest);
 			}
-			for (member, role) in &fact.roles {
-				if *role == Role::Admin {
-					admin_since.entry(*member).or_insert(fact.order);
-				}
-			}
-			for (index, (_, key)) in fact.lists.iter().enumerate() {
-				if let Some(listed) = fact.owners[index] {
-					owner.insert(*key, listed);
+		}
+		for ((_, key), listed) in fact.lists.iter().zip(&fact.owners) {
+			if let Some(listed) = *listed {
+				let member = owner.entry(*key).or_insert(listed);
+				if by_claim.is_some() {
+					*member = listed;
 				}
 			}
 		}
+		for (record, key) in &fact.made_for {
+			owner.entry(*key).or_insert(*record);
+		}
+	}
+	admin_since
+}
+
+impl<'a> Members<'a> {
+	/// For `facts` in their order, each of which builds on those `ancestors` names, of which
+	/// those in `never` could never count.
+	pub(super) fn new(
+		(facts, ancestors): (&'a [Fact], &'a [BTreeSet<usize>]),
+		never: &BTreeSet<usize>,
+		(space, reach): (SpaceId, Option<&'a Reach>),
+	) -> Self {
 		let mut revoking: BTreeMap<KeyBytes, Vec<usize>> = BTreeMap::new();
 		for (at, fact) in facts.iter().enumerate() {
 			for key in &fact.revokes {
@@ -345,7 +371,7 @@ impl<'a> Members<'a> {
 		Self {
 			facts,
 			ancestors,
-			admin_since,
+			admin_since: admins_since(facts, never),
 			reach,
 			space,
 			revoking,
@@ -374,9 +400,17 @@ impl<'a> Members<'a> {
 
 	/// When a member became an admin, for comparing two admins: a member with no such time,
 	/// as one made one by a change whose author's member is unknown, comes after every other.
-	fn seniority(&self, member: EntityId) -> (bool, Option<(Timestamp, ChangeId)>) {
+	fn seniority(&self, member: EntityId) -> Seniority {
 		let since = self.admin_since.get(&member).copied();
 		(since.is_none(), since)
+	}
+
+	/// The seniority of fact `at`'s author's member, if they are decided to be one.
+	pub(super) fn seniority_of_author(&self, at: usize, labels: &[Label]) -> Seniority {
+		match self.who(&self.facts[at].author, at, labels) {
+			Who::Person(person) => self.seniority(person.member),
+			Who::Undecided | Who::Nobody => (true, None),
+		}
 	}
 
 	/// Forgets the people found for facts, as the labels they were decided by are to be
@@ -873,12 +907,21 @@ impl<'a> Members<'a> {
 		})
 	}
 
-	/// Whether a record is a group's, by fact `at` or a fact it builds on.
-	fn is_group_record(&self, record: EntityId, at: usize) -> bool {
-		self.facts[at].makes_group_record(record)
-			|| self.ancestors[at]
-				.iter()
-				.any(|&earlier| self.facts[earlier].makes_group_record(record))
+	/// Whether a record is a group's by a counting fact that fact `at` builds on: `None` while
+	/// one that would make it so is undecided.
+	fn is_group_record(&self, record: EntityId, at: usize, labels: &[Label]) -> Option<bool> {
+		let mut undecided = false;
+		for &earlier in &self.ancestors[at] {
+			if !self.facts[earlier].makes_group_record(record) {
+				continue;
+			}
+			match labels[earlier] {
+				Label::Counts => return Some(true),
+				Label::Undecided => undecided = true,
+				Label::SetAside => {}
+			}
+		}
+		(!undecided).then_some(false)
 	}
 
 	/// What fact `at` needs of its author's role, who is `person`.
@@ -928,8 +971,27 @@ impl<'a> Members<'a> {
 		}
 		// A group is never an admin of a space.
 		for (given, role) in &fact.roles {
-			if *role == Role::Admin && self.is_group_record(*given, at) {
+			if *role != Role::Admin {
+				continue;
+			}
+			if fact.makes_group_record(*given) {
 				return Need::Never;
+			}
+			match self.is_group_record(*given, at, labels) {
+				None => return Need::Undecided,
+				Some(true) => return Need::Never,
+				Some(false) => {}
+			}
+		}
+		// A group has a record of its own, never a member's.
+		for (record, ..) in &fact.group_records {
+			if self.is_new(*record, at) && !fact.users.contains(record) {
+				continue;
+			}
+			match self.is_group_record(*record, at, labels) {
+				None => return Need::Undecided,
+				Some(false) => return Need::Never,
+				Some(true) => {}
 			}
 		}
 		// An AI agent's replica is listed only where the space allows AI agents.
@@ -1223,9 +1285,8 @@ pub struct View {
 	roles: Vec<(ChangeId, EntityId, Role)>,
 	/// For each governing change that the replica can read, those it builds on.
 	ancestors: BTreeMap<ChangeId, BTreeSet<ChangeId>>,
-	/// For each governing change that the replica can read, counting or not, the records
-	/// of members and of replicas and their devices that it names: by user IDs, roles and
-	/// listings.
+	/// For each counting governing change that names any, the records of members and of
+	/// replicas and their devices that it names: by user IDs, roles and listings.
 	records: BTreeMap<ChangeId, BTreeSet<EntityId>>,
 	/// Whether counting changes say that the space allows AI agents, in their order.
 	ai_allowed: Vec<(ChangeId, bool)>,
@@ -1297,16 +1358,18 @@ impl View {
 			..Self::default()
 		};
 		for fact in facts {
-			let records = view.records.entry(fact.id).or_default();
-			records.extend(fact.lists.iter().map(|(record, _)| *record));
-			records.extend(fact.devices.iter().copied());
-			records.extend(fact.roles.iter().map(|(member, _)| *member));
-			records.extend(fact.users.iter().copied());
-			records.extend(fact.group_records.iter().map(|(record, ..)| *record));
 			view.listed_keys
 				.insert(fact.id, fact.lists.iter().map(|(_, key)| *key).collect());
 		}
 		for fact in facts.iter().filter(|fact| counting.contains(&fact.id)) {
+			let mut records: BTreeSet<EntityId> = fact.devices.iter().copied().collect();
+			records.extend(fact.lists.iter().map(|(record, _)| *record));
+			records.extend(fact.roles.iter().map(|(member, _)| *member));
+			records.extend(fact.users.iter().copied());
+			records.extend(fact.group_records.iter().map(|(record, ..)| *record));
+			if !records.is_empty() {
+				view.records.insert(fact.id, records);
+			}
 			for (index, (record, key)) in fact.lists.iter().enumerate() {
 				if let Some(owner) = fact.owners[index] {
 					view.listings
@@ -1792,8 +1855,8 @@ impl View {
 	}
 
 	/// Whether an entity is the record of a member, or of a listed replica or its device, by
-	/// the governing changes `known`, counting or not: so that whose an entity is does not
-	/// depend on what a change does not build on.
+	/// the counting ones of the governing changes `known`: one that does not count, such as a
+	/// viewer's that gives an entry a role, keeps no editor from changing the entry.
 	#[must_use]
 	pub fn is_record(&self, entity: &EntityId, known: &BTreeSet<ChangeId>) -> bool {
 		known.iter().any(|change| {
@@ -2126,6 +2189,19 @@ impl View {
 		self.roles != before.roles
 			|| self.keep_outs != before.keep_outs
 			|| summaries(self) != summaries(before)
+	}
+
+	/// The counting changes that name records of members, by which others may not change them,
+	/// that name none in `before`, and those that name some there and none here: what they
+	/// need of a member's role to change may differ for the changes that build on these.
+	pub fn naming_records_unlike(&self, before: &Self) -> impl Iterator<Item = ChangeId> {
+		let named: BTreeSet<ChangeId> = self.records.keys().copied().collect();
+		let named_before = before.records.keys().copied().collect();
+		named
+			.symmetric_difference(&named_before)
+			.copied()
+			.collect::<Vec<_>>()
+			.into_iter()
 	}
 
 	/// Whether a listing that counted in `before` counts no longer.

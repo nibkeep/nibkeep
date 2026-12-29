@@ -651,3 +651,49 @@ fn a_group_inside_a_group_whose_record_has_no_role_there_gives_nothing() {
 	assert!(!listed.contains(&nested.devices[1].key.id()));
 	assert!(listed.contains(&nested.devices[2].key.id()));
 }
+
+#[test]
+fn a_viewer_of_a_group_makes_none_of_its_members_a_group() {
+	let mut nested = Nested::new("a viewer's group inside", &[MOTHER, SON, GRANDMA, FATHER]);
+	nested.invite(FAMILY, 0, 2, VIEWER);
+	nested.invite(HOUSEHOLD, 0, 3, EDITOR);
+	nested.invite(HOUSEHOLD, 0, 2, VIEWER);
+	nested.invite(KIDS, 0, 2, "admin");
+	nested.invite(KIDS, 2, 1, EDITOR);
+	nested.add_group(FAMILY, HOUSEHOLD, 0, EDITOR);
+	nested.agree(HOUSEHOLD, FAMILY, 0);
+	nested.sync_all();
+	// The grandmother, a viewer of the household, says that the father's record there is the
+	// kids', of whom she is an admin.
+	let world = &nested.worlds[KIDS];
+	let group = GroupRef {
+		group: world.id,
+		root: world.root.expect("founded"),
+		key: nibkeep_crypto::key_hash(world.keys.space_keys().next().expect("a key").1),
+	};
+	let (addition, record) = (
+		nested.rng.statement_id(),
+		nested.worlds[HOUSEHOLD].members[FATHER],
+	);
+	nested
+		.additions
+		.insert((HOUSEHOLD, KIDS), (record, addition));
+	let making = Statement::new(
+		addition,
+		record,
+		fields::GROUP,
+		Value::Text(group.to_text()),
+	);
+	nested.commit(HOUSEHOLD, 2, vec![Operation::assert(making)]);
+	nested.agree(KIDS, HOUSEHOLD, 2);
+	nested.sync_all();
+	nested.anchor(HOUSEHOLD, KIDS, 0);
+	nested.anchor(FAMILY, KIDS, 0);
+	nested.anchor(FAMILY, HOUSEHOLD, 0);
+	nested.sync_all();
+	let sons = nested.caption(1, "by the son");
+	let fathers = nested.caption(3, "by the father");
+	nested.sync_all();
+	assert!(!nested.counts(&sons));
+	assert!(nested.counts(&fathers));
+}

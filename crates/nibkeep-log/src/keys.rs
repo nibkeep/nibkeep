@@ -23,10 +23,10 @@ const BLOB_KEYS_CONTEXT: &str = "nibkeep 2026-10 blob keys";
 const SECRET_BLOB_KEYS_CONTEXT: &str = "nibkeep 2026-10 secret blob keys";
 
 /// The keys of a space that a replica has, by their numbers: 0 for a space's first key, and
-/// a random one for each key that a rotation brings, so that two rotations made at once
-/// differ; the numbers do not tell which key is newer. New changes use the newest key whose
-/// rotation counts, which the replica chooses; older changes keep the key they were made
-/// with.
+/// one from its hash for each key that a rotation brings ([`nibkeep_crypto::key_number`]), so
+/// that two rotations made at once differ; the numbers do not tell which key is newer. New
+/// changes use the newest key whose rotation counts, which the replica chooses; older changes
+/// keep the key they were made with.
 ///
 /// Besides the space keys, a replica that the person chose holds the space's secrets keys
 /// while its secrets are unlocked.
@@ -56,7 +56,7 @@ impl SpaceKeys {
 	/// Wraps new changes and blob keys with the key of this number from now on, or with the
 	/// one of the highest number if `None` or if there is no key of this number. A replica
 	/// writes with the newest key whose rotation counts, which a key it got may not be, and
-	/// which the numbers, random ones, do not tell.
+	/// which the numbers do not tell.
 	pub fn write_with(&mut self, epoch: Option<u64>) {
 		self.writing = epoch;
 	}
@@ -72,6 +72,17 @@ impl SpaceKeys {
 	/// The numbers of the space keys, in order.
 	pub fn epochs(&self) -> impl Iterator<Item = u64> + '_ {
 		self.keys.keys().copied()
+	}
+
+	/// Whether two spaces' keys hold the same space keys under the same numbers.
+	#[must_use]
+	pub fn has_same_space_keys(&self, other: &Self) -> bool {
+		self.keys.len() == other.keys.len()
+			&& (self.keys.iter().zip(&other.keys)).all(
+				|((epoch, key), (other_epoch, other_key))| {
+					epoch == other_epoch && key.same_as(other_key)
+				},
+			)
 	}
 
 	/// The space keys with their numbers, in order.
@@ -130,7 +141,7 @@ impl SpaceKeys {
 	/// Seals new secret values with the secrets key of this number from now on, or with the
 	/// one of the highest number if `None` or if there is no key of this number. A replica
 	/// seals with the newest secrets key whose rotation knew of every departure, which the
-	/// numbers, random ones, do not tell.
+	/// numbers do not tell.
 	pub fn write_secrets_with(&mut self, epoch: Option<u64>) {
 		self.secrets_writing = epoch;
 	}
@@ -469,9 +480,9 @@ pub enum KeyOf {
 }
 
 impl KeyOf {
-	/// Which of several keys that open one blob counts, the higher: a secret one, as only a
-	/// replica that holds the secrets can make it; or else one that says to be of a content,
-	/// so that no key that calls it new text hides it.
+	/// Which of several keys of one kind that open one blob counts, the higher: one that says to
+	/// be of a content, so that no key that calls it new text hides it. A secret one is a kind
+	/// of its own.
 	pub(crate) const fn rank(self) -> u8 {
 		match self {
 			Self::Text(_) => 0,

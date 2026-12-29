@@ -74,10 +74,11 @@ pub(crate) enum Holds {
 }
 
 impl Library {
-	/// Whether the replica's copy of a sealed blob of a space holds `content`, as its key
-	/// claims, and how many bytes were read for it at least: none if this program read it
-	/// before. A key found wrong is dropped, as [`nibkeep_store::StoredLog::check_opened_blob`]
-	/// says, and a damaged copy moved aside, noted at `now`, so that a sync brings it again.
+	/// Whether the replica's copy of a sealed blob of a space holds `content`, as its key of the
+	/// kind given, secret or ordinary, claims, and how many bytes were read for it at least:
+	/// none if this program read it before. Keys found wrong are dropped, as
+	/// [`nibkeep_store::StoredLog::check_opened_blob`] says, and a damaged copy moved aside,
+	/// noted at `now`, so that a sync brings it again.
 	///
 	/// # Errors
 	///
@@ -85,7 +86,7 @@ impl Library {
 	pub(crate) fn blob_holds(
 		&mut self,
 		space: SpaceId,
-		(sealed, content): (&Hash, &Hash),
+		(sealed, content, secret): (&Hash, &Hash, bool),
 		now: u64,
 		stop: &dyn Fn() -> bool,
 	) -> Result<(Holds, u64), NodeError> {
@@ -94,15 +95,23 @@ impl Library {
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		// Another key of the blob may have been opened since the caller looked.
-		let claim = match open.stored.log().opened_blob_key(sealed, &open.keys)? {
-			Some(known) if known.content == *content => (*sealed, claim_of(content, &known.key)),
+		let key = match (open.stored.log()).blob_key_as(sealed, secret, &open.keys)? {
+			Some(known) if known.content == *content => known.key,
 			_ => return Ok((Holds::Untold, 0)),
 		};
+		let claim = (*sealed, claim_of(content, &key));
 		let known = readings()
 			.get(&self.directory)
 			.and_then(|readings| readings.read.get(&claim).copied());
 		match known {
-			Some(true) => return Ok((Holds::Yes, 0)),
+			Some(true) => {
+				// A key that says something else may have come since.
+				let dropped = open
+					.stored
+					.prove_blob_key(sealed, (content, &key), &open.keys)?;
+				remember_wrong(&self.directory, &dropped);
+				return Ok((Holds::Yes, 0));
+			}
 			Some(false) => return Ok((Holds::Untold, 0)),
 			None => {}
 		}
@@ -111,8 +120,10 @@ impl Library {
 			Ok(Some((size, _))) => size,
 			Ok(None) | Err(_) => 0,
 		};
-		let holds = match open.stored.check_opened_blob(sealed, &open.keys, stop) {
-			Ok(OpenedCheck::Holds(_)) => {
+		let checked = (open.stored).check_opened_blob((sealed, secret), &open.keys, stop);
+		let holds = match checked {
+			Ok(OpenedCheck::Holds { dropped, .. }) => {
+				remember_wrong(&self.directory, &dropped);
 				self.remember_read(claim, true);
 				Holds::Yes
 			}
@@ -162,8 +173,7 @@ impl Library {
 			.collect();
 		let mut held = false;
 		for sealed in &copies {
-			let (holds, _) = self.blob_holds(space, (sealed, content), now, &|| false)?;
-			held |= holds == Holds::Yes;
+			held |= self.blob_opens(space, (sealed, content, secret), now)?;
 		}
 		self.forget_read(&copies);
 		if !held && !secret {
@@ -171,6 +181,27 @@ impl Library {
 			held = self.space(space)?.open_ordinary(content).is_ok_and(reads);
 		}
 		Ok(held)
+	}
+
+	/// Whether the replica's copy of a sealed blob holds `content`, as [`Library::blob_holds`]
+	/// tells of each of its keys of the kind given that claims so, until one is right.
+	///
+	/// # Errors
+	///
+	/// As [`Library::blob_holds`].
+	pub(crate) fn blob_opens(
+		&mut self,
+		space: SpaceId,
+		claim: (&Hash, &Hash, bool),
+		now: u64,
+	) -> Result<bool, NodeError> {
+		loop {
+			match self.blob_holds(space, claim, now, &|| false)? {
+				// Its wrong key is dropped, and another counts in its place.
+				(Holds::No, _) => {}
+				(holds, _) => return Ok(holds == Holds::Yes),
+			}
+		}
 	}
 
 	/// Opens the sealed blobs of a space that keys here say to hold one of `contents`, of the
@@ -199,8 +230,8 @@ impl Library {
 		let mut opened = BTreeSet::new();
 		for sealed in claimed.into_keys() {
 			// Each wrong key dropped opens the next one of the blob.
-			while let Some(content) = self.space(space)?.stored.content_of_sealed(&sealed)? {
-				match self.blob_holds(space, (&sealed, &content), now, &|| false)? {
+			while let Some((content, secret)) = self.claimed_of(space, &sealed)? {
+				match self.blob_holds(space, (&sealed, &content, secret), now, &|| false)? {
 					(Holds::No, _) => {}
 					(Holds::Yes, _) => {
 						opened.insert(sealed);
@@ -212,6 +243,22 @@ impl Library {
 		}
 		self.forget_read(&opened.iter().copied().collect::<Vec<Hash>>());
 		self.check_claims_agree(space, (contents, secret), |sealed| opened.contains(sealed))
+	}
+
+	/// What the key of a sealed blob says it holds, and whether it is a secret one: the secret
+	/// key, if this replica opened one, and else the ordinary one.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the library lacks the space, or it cannot be read.
+	pub(crate) fn claimed_of(
+		&self,
+		space: SpaceId,
+		sealed: &Hash,
+	) -> Result<Option<(Hash, bool)>, NodeError> {
+		let open = self.space(space)?;
+		let key = open.stored.log().opened_blob_key(sealed, &open.keys)?;
+		Ok(key.map(|key| (key.content, key.is_secret())))
 	}
 
 	/// Refuses a purge of `contents` of a space where the keys of a sealed blob disagree on

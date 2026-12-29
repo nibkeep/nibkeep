@@ -16,10 +16,10 @@ use crate::{
 	SIGNING_KEY, SPACE_KEY, SealedSecretsKey, SealedSpaceKey,
 };
 
-/// Where a key was first given out: the earliest statement of its number and hash that the
-/// replica can read, whether or not its change counts. Only a key whose rotation a member's
-/// replica made, by the changes it builds on, is given out, and only one whose rotation
-/// builds on every departure is written with
+/// Where a key was given out: a statement of its number and hash that the replica can read,
+/// whether or not its change counts. The key's rotation is the earliest that a member's
+/// replica made, by the changes it builds on: only a key that has one is given out, and only
+/// one whose rotation builds on every departure is written with
 /// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#13-sharing)).
 #[derive(Clone, Copy, Debug)]
 pub struct Rotation {
@@ -69,7 +69,8 @@ pub struct Code {
 	/// The member, the recovery key, and the encryption keys that the recovery key signed.
 	pub statement: RecoveryStatement,
 	/// The ID of the key that signed the change that states it: the replica that made the
-	/// code, in the space where it was made, or carried it there.
+	/// code, in the space where it was made, or carried it there. A statement by the maker
+	/// that the code signed goes before any other, however early that one is dated.
 	pub author: KeyId,
 	/// The change that states it.
 	pub change: ChangeId,
@@ -83,6 +84,18 @@ pub struct Code {
 }
 
 impl Code {
+	/// The ID of the key of the replica that made the code, where a statement of its own names
+	/// the code in this space: the maker that the code signed, or for one that an earlier
+	/// version made, which signed none, the author of its first statement. `None` where only
+	/// other replicas name it, as one that carried it there, or one that says of a code of its
+	/// own making that another made it.
+	#[must_use]
+	pub fn maker(&self) -> Option<KeyId> {
+		(self.statement.maker)
+			.is_none_or(|maker| maker == self.author)
+			.then_some(self.author)
+	}
+
 	/// Whether no counting change revokes the code.
 	#[must_use]
 	pub fn stands(&self) -> bool {
@@ -121,14 +134,15 @@ pub struct Roster {
 	/// The secrets keys that statements seal to each replica, whether their changes count or
 	/// not.
 	secrets_given: BTreeMap<EntityId, Vec<SecretsGift>>,
-	/// Where each key but key 0 was first given out, by its number and hash: a statement of
-	/// a number with another hash is of another key, which has a rotation of its own.
-	rotations: BTreeMap<(u64, Hash), Rotation>,
-	/// Where each secrets key was first given out, by its number and hash, as for space keys.
-	secrets_rotations: BTreeMap<(u64, Hash), Rotation>,
+	/// Where each key but key 0 was given out, by its number and hash, in the order of the
+	/// changes: a statement of a number with another hash is of another key, which has a
+	/// rotation of its own.
+	rotations: BTreeMap<(u64, Hash), Vec<Rotation>>,
+	/// Where each secrets key was given out, by its number and hash, as for space keys.
+	secrets_rotations: BTreeMap<(u64, Hash), Vec<Rotation>>,
 	/// The members' recovery codes, by their records: the earliest counting statement of
-	/// each, on the record derived from the space, the member and the recovery key, with
-	/// encryption keys that the recovery key signed.
+	/// each by its maker, or else by anyone, on the record derived from the space, the member
+	/// and the recovery key, with encryption keys and a maker that the recovery key signed.
 	codes: BTreeMap<EntityId, Code>,
 }
 
@@ -188,14 +202,11 @@ impl Roster {
 				}
 			} else if statement.field == SECRETS_KEY {
 				if let Some(sealed) = SealedSecretsKey::from_text(text) {
-					roster
+					let stated = roster
 						.secrets_rotations
 						.entry((sealed.epoch, sealed.hash))
-						.or_insert(Rotation {
-							at: governing.timestamp,
-							change: governing.change,
-							counts: governing.counts,
-						});
+						.or_default();
+					note_rotation(stated, governing);
 					roster
 						.secrets_given
 						.entry(statement.entity)
@@ -210,16 +221,12 @@ impl Roster {
 			} else if statement.field == SPACE_KEY
 				&& let Some(sealed) = SealedSpaceKey::from_text(text)
 			{
-				if sealed.epoch != 0 && !roster.rotations.contains_key(&(sealed.epoch, sealed.hash))
-				{
-					roster.rotations.insert(
-						(sealed.epoch, sealed.hash),
-						Rotation {
-							at: governing.timestamp,
-							change: governing.change,
-							counts: governing.counts,
-						},
-					);
+				if sealed.epoch != 0 {
+					let stated = roster
+						.rotations
+						.entry((sealed.epoch, sealed.hash))
+						.or_default();
+					note_rotation(stated, governing);
 				}
 				roster
 					.given
@@ -288,7 +295,9 @@ impl Roster {
 		let counting = || statements.iter().filter(|governing| governing.counts);
 		for governing in counting() {
 			let statement = &governing.statement;
-			if statement.field != RECOVERY_KEY || self.codes.contains_key(&statement.entity) {
+			if statement.field != RECOVERY_KEY
+				|| (self.codes.get(&statement.entity)).is_some_and(|named| named.maker().is_some())
+			{
 				continue;
 			}
 			let Some(stated) = statement
@@ -299,6 +308,11 @@ impl Roster {
 				continue;
 			};
 			if stated.record(space) != statement.entity || !stated.verifies() {
+				continue;
+			}
+			// Another replica's statement of it stands until its maker's comes.
+			if self.codes.contains_key(&statement.entity) && stated.maker != Some(governing.author)
+			{
 				continue;
 			}
 			self.codes.insert(
@@ -547,11 +561,11 @@ impl Roster {
 		self.own_key.get(&replica)
 	}
 
-	/// The rotation of a secrets key's number that names this hash, if the replica can read
-	/// one.
+	/// The statements of the secrets key with this number and hash that the replica can read,
+	/// in the order of their changes: the first that a member's replica made is its rotation.
 	#[must_use]
-	pub fn secrets_rotation(&self, epoch: u64, hash: &Hash) -> Option<&Rotation> {
-		self.secrets_rotations.get(&(epoch, *hash))
+	pub fn secrets_rotations(&self, epoch: u64, hash: &Hash) -> &[Rotation] {
+		(self.secrets_rotations.get(&(epoch, *hash))).map_or(&[], Vec::as_slice)
 	}
 
 	/// Every secrets key number that statements name.
@@ -601,10 +615,11 @@ impl Roster {
 		}
 	}
 
-	/// The rotation of a key's number that names this hash, if the replica can read one.
+	/// The statements of the key with this number and hash that the replica can read, in the
+	/// order of their changes: the first that a member's replica made is its rotation.
 	#[must_use]
-	pub fn rotation(&self, epoch: u64, hash: &Hash) -> Option<&Rotation> {
-		self.rotations.get(&(epoch, *hash))
+	pub fn rotations(&self, epoch: u64, hash: &Hash) -> &[Rotation] {
+		(self.rotations.get(&(epoch, *hash))).map_or(&[], Vec::as_slice)
 	}
 
 	/// Every key number the space knows of.
@@ -613,6 +628,17 @@ impl Roster {
 		let mut numbers: BTreeSet<u64> = self.rotations.keys().map(|(epoch, _)| *epoch).collect();
 		numbers.extend(self.given.values().flatten().map(|gift| gift.sealed.epoch));
 		numbers
+	}
+}
+
+/// Adds a statement of a key to those before, once for each change.
+fn note_rotation(stated: &mut Vec<Rotation>, governing: &GoverningStatement) {
+	if stated.last().map(|last| last.change) != Some(governing.change) {
+		stated.push(Rotation {
+			at: governing.timestamp,
+			change: governing.change,
+			counts: governing.counts,
+		});
 	}
 }
 
@@ -1352,21 +1378,24 @@ mod tests {
 				(record, SPACE_KEY, Value::Text(sealed.to_text())),
 			);
 		}
-		// The rotation is the earliest statement, whose change does not count: whether it is
-		// given out is for the replica to decide, by who made it.
+		// Every statement is there, the earliest first, whose change does not count: which one
+		// is the rotation is for the replica to decide, by who made each.
 		let roster = statements.roster();
-		let rotation = roster.rotation(7, &hash).expect("a rotation");
-		assert_eq!(rotation.change, roster.given_to(record)[0].change);
-		assert_eq!(roster.given_to(record).len(), 2);
+		let given = roster.given_to(record);
+		let stated: Vec<(ChangeId, bool)> = (roster.rotations(7, &hash).iter())
+			.map(|rotation| (rotation.change, rotation.counts))
+			.collect();
+		assert_eq!(stated, [(given[0].change, false), (given[1].change, true)]);
 	}
 
-	/// A statement of a code of `member`, made by `author`, on the code's record.
+	/// A statement of a code of `member`, made by `maker`, on the code's record.
 	fn code_statement(
 		statements: &Statements,
 		code: &nibkeep_crypto::RecoveryCode,
 		member: EntityId,
+		maker: &VerifyingKey,
 	) -> (EntityId, FieldName, Value) {
-		let stated = RecoveryStatement::sign(code, member);
+		let stated = RecoveryStatement::sign(code, member, maker.id());
 		(
 			stated.record(statements.space),
 			RECOVERY_KEY,
@@ -1380,7 +1409,7 @@ mod tests {
 		let laptop = key(&mut statements.rng);
 		let user = EntityId::random(&mut statements.rng);
 		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
-		let named = code_statement(&statements, &code, user);
+		let named = code_statement(&statements, &code, user, &laptop);
 		let record = named.0;
 		// A statement whose change does not count names nothing.
 		statements.state(&laptop, false, named.clone());
@@ -1388,7 +1417,10 @@ mod tests {
 		let change = statements.state(&laptop, true, named);
 		let roster = statements.roster();
 		let found = roster.code(record).expect("the code");
-		assert_eq!(found.statement, RecoveryStatement::sign(&code, user));
+		assert_eq!(
+			found.statement,
+			RecoveryStatement::sign(&code, user, laptop.id())
+		);
 		assert_eq!((found.author, found.change), (laptop.id(), change));
 		assert!(found.stands());
 		assert_eq!(roster.codes().count(), 1);
@@ -1404,13 +1436,13 @@ mod tests {
 		let user = EntityId::random(&mut statements.rng);
 		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
 		let other = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
-		let (record, field, value) = code_statement(&statements, &code, user);
+		let (record, field, value) = code_statement(&statements, &code, user, &laptop);
 		// On a record that is not the one derived from the space, the member and the key.
 		let elsewhere = EntityId::random(&mut statements.rng);
 		statements.state(&laptop, true, (elsewhere, field.clone(), value));
 		// With an encryption key that the recovery key did not sign.
-		let mut planted = RecoveryStatement::sign(&code, user);
-		planted.encryption = RecoveryStatement::sign(&other, user).encryption;
+		let mut planted = RecoveryStatement::sign(&code, user, laptop.id());
+		planted.encryption = RecoveryStatement::sign(&other, user, laptop.id()).encryption;
 		statements.state(
 			&laptop,
 			true,
@@ -1428,7 +1460,7 @@ mod tests {
 		let user = EntityId::random(&mut statements.rng);
 		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
 		let other = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
-		let named = code_statement(&statements, &code, user);
+		let named = code_statement(&statements, &code, user, &laptop);
 		let record = named.0;
 		statements.state(&laptop, true, named);
 		let (root, hash) = (Hash::of(b"the first change"), Hash::of(b"the first key"));
@@ -1478,8 +1510,8 @@ mod tests {
 		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
 		let recovery_key = Value::Text(code.signing_key().verifying_key().to_text());
 		// Leo copied Olga's code onto a record of his own.
-		let olgas = code_statement(&statements, &code, olga);
-		let leos = code_statement(&statements, &code, leo);
+		let olgas = code_statement(&statements, &code, olga, &laptop);
+		let leos = code_statement(&statements, &code, leo, &laptop);
 		let (olgas_record, leos_record) = (olgas.0, leos.0);
 		statements.state(&laptop, true, olgas);
 		statements.state(&laptop, true, leos);
@@ -1511,12 +1543,36 @@ mod tests {
 	}
 
 	#[test]
+	fn only_the_replica_whose_key_a_code_signed_passes_for_its_maker() {
+		let mut statements = Statements::new("a code's maker");
+		let (laptop, phone) = (key(&mut statements.rng), key(&mut statements.rng));
+		let user = EntityId::random(&mut statements.rng);
+		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
+		let named = code_statement(&statements, &code, user, &laptop);
+		let record = named.0;
+		// The phone states the laptop's code before the laptop does: it names the code, as one
+		// that carries it into a space does, and is not its maker.
+		let first = statements.state(&phone, true, named.clone());
+		let roster = statements.roster();
+		let found = roster.code(record).unwrap();
+		assert_eq!((found.author, found.change), (phone.id(), first));
+		assert_eq!(found.maker(), None);
+		// The laptop's own statement goes before it, and stays.
+		let own = statements.state(&laptop, true, named.clone());
+		statements.state(&phone, true, named);
+		let roster = statements.roster();
+		let found = roster.code(record).unwrap();
+		assert_eq!((found.author, found.change), (laptop.id(), own));
+		assert_eq!(found.maker(), Some(laptop.id()));
+	}
+
+	#[test]
 	fn the_first_counting_statement_of_a_code_is_the_one_that_names_it() {
 		let mut statements = Statements::new("stated twice");
 		let (laptop, phone) = (key(&mut statements.rng), key(&mut statements.rng));
 		let user = EntityId::random(&mut statements.rng);
 		let code = nibkeep_crypto::RecoveryCode::generate(&mut statements.rng);
-		let named = code_statement(&statements, &code, user);
+		let named = code_statement(&statements, &code, user, &laptop);
 		let record = named.0;
 		let first = statements.state(&laptop, true, named.clone());
 		statements.state(&phone, true, named);

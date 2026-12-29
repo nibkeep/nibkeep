@@ -161,7 +161,7 @@ impl StoredLog {
 		};
 		for sealed in &going.sealed {
 			let Some(key) =
-				(log.opened_blob_key(sealed, keys)?).filter(|key| key.of == KeyOf::Content)
+				(log.blob_key_as(sealed, false, keys)?).filter(|key| key.of == KeyOf::Content)
 			else {
 				continue;
 			};
@@ -266,7 +266,7 @@ impl StoredLog {
 	) -> Result<BTreeSet<(EntityId, FieldName)>, StoreError> {
 		let mut contents = going.contents.clone();
 		for sealed in &going.sealed {
-			let key = self.log.opened_blob_key(sealed, &*self.known_keys()?)?;
+			let key = (self.log).blob_key_as(sealed, false, &*self.known_keys()?)?;
 			contents.extend(key.and_then(|key| key.version()));
 		}
 		let mut files = BTreeSet::new();

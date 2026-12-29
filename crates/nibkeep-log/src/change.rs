@@ -923,6 +923,15 @@ impl ChangeParts {
 	pub fn purges_in(rest: &[u8]) -> Result<Purges, cbor::Error> {
 		read_rest(Some(rest)).map(|(_, purges, _)| purges)
 	}
+
+	/// The statements that the change with these parts seals.
+	///
+	/// # Errors
+	///
+	/// Returns an error if [`ChangeParts::rest`] does not have its form.
+	pub fn sealed_in(rest: &[u8]) -> Result<Vec<StatementId>, cbor::Error> {
+		read_rest(Some(rest)).map(|(sealed, ..)| sealed.into_keys().collect())
+	}
 }
 
 /// What a header holds besides what every change has: the statements it seals, what it purges,

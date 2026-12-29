@@ -10,10 +10,17 @@
 //!
 //! [technical design: groups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#138-groups
 
-use crate::common::{invite_member, now, sync_in_memory, user_library};
+use std::path::Path;
+
+use crate::common::{
+	forge, invite_member, now, own_key, replica_folder, replica_keys, sync_in_memory, user_library,
+};
 use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_crypto::KeyId;
+use nibkeep_governance::{GroupRef, add_group};
 use nibkeep_model::{Name, TypeName, Value};
-use nibkeep_node::{Library, MemberRole, NodeError};
+use nibkeep_node::{Library, MemberRole, NodeError, Syncing, Unlocker};
+use nibkeep_sync::Holder as _;
 use nibkeep_testkit::TestRng;
 
 /// Syncs `a` and `b` back and forth `rounds` times, from `at` on; returns the time after.
@@ -833,4 +840,167 @@ fn syncing_with_a_group_in_a_space_settles() {
 		before,
 		"a sync with nothing new adds no change"
 	);
+}
+
+/// The unlocker of the tests' libraries.
+const UNLOCKER: Unlocker<'static> = Unlocker::Passphrase("battery staple");
+
+/// Closes `library` and opens it again after `closed` ran on its folder.
+fn while_closed<T>(library: &mut Option<Library>, closed: impl FnOnce(&Path) -> T) -> T {
+	let folder = {
+		let open = library.take().expect("open");
+		open.library_directory().expect("a library").to_owned()
+	};
+	let result = closed(&folder);
+	*library = Some(Library::open(&folder, &UNLOCKER).expect("opens"));
+	result
+}
+
+/// Has a log's file say that the ordinary changes of `author` do not count, as rules that let
+/// none of them count would leave them.
+fn set_aside_changes_of(log: &rusqlite::Connection, author: &KeyId) {
+	let aside = (log)
+		.execute(
+			"UPDATE changes SET status = 3 WHERE kind = 0 AND line IN
+			 (SELECT line FROM lines JOIN authors ON a = author WHERE id = ?1)",
+			[author.as_bytes().as_slice()],
+		)
+		.expect("sets aside");
+	assert!(aside > 0);
+}
+
+#[test]
+fn after_an_update_every_space_decides_again_which_changes_count() {
+	let mut rng = TestRng::new("groups and an update");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	families.sync_all(2);
+	let at = families.at;
+	note(&mut families.sam, family, "School photos", at, &mut rng).expect("Sam adds");
+	families.at += 1_000;
+	families.sync_all(2);
+	// Gran's copies, as rules that let nothing of Sam's count would leave them.
+	let spaces = [families.gran.personal_space(), household, family];
+	let sam = own_key(&families.sam).id();
+	let mut gran = Some(families.gran);
+	let logs = while_closed(&mut gran, |folder| {
+		spaces.map(|space| {
+			let log = nibkeep_store::log_path(&replica_folder(folder), space);
+			let connection = rusqlite::Connection::open(&log).expect("opens");
+			(connection.execute("DELETE FROM rules", [])).expect("forgets the rules");
+			if space == family {
+				set_aside_changes_of(&connection, &sam);
+			}
+			let state = log.with_file_name("state.sqlite");
+			std::fs::remove_file(state).expect("removes what is made from it");
+			log
+		})
+	});
+	let gran = gran.expect("open");
+	assert_eq!(found(&gran, family, "photos"), ["School photos"]);
+	drop(gran);
+	for log in logs {
+		let connection = rusqlite::Connection::open(log).expect("opens");
+		let rules: u32 = (connection)
+			.query_row("SELECT version FROM rules", [], |row| row.get(0))
+			.expect("says by which rules");
+		assert_eq!(rules, nibkeep_log::RULES);
+	}
+}
+
+#[test]
+fn a_space_that_cannot_decide_again_keeps_no_other_from_it() {
+	let mut rng = TestRng::new("a space that cannot decide again");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	families.sync_all(2);
+	let at = families.at;
+	note(&mut families.sam, family, "School photos", at, &mut rng).expect("Sam adds");
+	families.at += 1_000;
+	families.sync_all(2);
+	let spaces = [families.gran.personal_space(), household, family];
+	let sam = own_key(&families.sam).id();
+	let mut gran = Some(families.gran);
+	let logs = while_closed(&mut gran, |folder| {
+		spaces.map(|space| {
+			let log = nibkeep_store::log_path(&replica_folder(folder), space);
+			let connection = rusqlite::Connection::open(&log).expect("opens");
+			(connection.execute("DELETE FROM rules", [])).expect("forgets the rules");
+			if space == family {
+				set_aside_changes_of(&connection, &sam);
+				// What it decides anew cannot be written, as on a disk that fails there.
+				(connection)
+					.execute_batch(
+						"CREATE TRIGGER fails BEFORE UPDATE ON changes
+						 BEGIN SELECT RAISE(ABORT, 'the disk fails'); END;",
+					)
+					.expect("fails from now on");
+			}
+			log
+		})
+	});
+	let gran = gran.expect("open");
+	assert!(gran.spaces().contains(&family), "the space itself opens");
+	drop(gran);
+	let decided = logs.map(|log| {
+		let connection = rusqlite::Connection::open(log).expect("opens");
+		(connection)
+			.query_row("SELECT count(*) FROM rules", [], |row| row.get::<_, u32>(0))
+			.expect("says whether it decided")
+	});
+	assert_eq!(decided, [1, 1, 0]);
+}
+
+/// What a record of `space` as a group names: its first change and its first key's hash, as a
+/// replica that holds the space in `folder` knows them.
+fn named_as_group(folder: &Path, space: SpaceId) -> GroupRef {
+	let (replica, keys) = replica_keys(folder, &UNLOCKER, space);
+	let path = nibkeep_store::log_path(&replica_folder(folder), space);
+	let stored = nibkeep_store::StoredLog::open(&path, space, &keys, &replica.storage, 600_000, [])
+		.expect("opens the log");
+	let (_, first) = (keys.space_keys().find(|(epoch, _)| *epoch == 0)).expect("the first key");
+	GroupRef {
+		group: space,
+		root: stored.log().root().expect("reads").expect("a first change"),
+		key: nibkeep_crypto::key_hash(first),
+	}
+}
+
+#[test]
+fn a_space_that_a_member_of_another_calls_a_group_is_not_shared_with_them() {
+	for role in [MemberRole::Viewer, MemberRole::Admin] {
+		let mut rng = TestRng::new("not a group");
+		let mut mona = user_library("Mona", "laptop", &mut rng);
+		let mut max = user_library("Max", "phone", &mut rng);
+		let at = now() + 100_000;
+		let trip = mona.create_space("Trip", at, &mut rng).expect("makes");
+		let diary = (mona.create_space("Diary", at + 100, &mut rng)).expect("makes");
+		// A group of hers, which did not agree to join anything.
+		let club = (mona.create_group("Club", at + 200, &mut rng)).expect("makes");
+		let personal = mona.personal_space();
+		invite_member(&mut mona, (trip, role), &mut max, at + 2_000);
+		let at = sync_rounds(&mut mona, &mut max, at + 4_000, 2);
+		let not_shared = [diary, club, personal];
+		let (mut mona, mut max) = (Some(mona), Some(max));
+		let named = while_closed(&mut mona, |folder| {
+			not_shared.map(|space| named_as_group(folder, space))
+		});
+		while_closed(&mut max, |folder| {
+			for (named, at) in named.into_iter().zip(at + 1_000..) {
+				let record = EntityId::random(&mut rng);
+				let (operations, _) = add_group(record, named, "editor", &mut rng);
+				forge(folder, &UNLOCKER, (trip, operations), (None, at), &mut rng);
+			}
+		});
+		let (mut mona, mut max) = (mona.expect("open"), max.expect("open"));
+		let at = sync_rounds(&mut mona, &mut max, at + 2_000, 2);
+		let theirs = own_key(&max);
+		let wall = move || at;
+		let shared = (Syncing::new(&mut mona, &wall).spaces_with(&theirs.short())).expect("tells");
+		assert_eq!(shared, [trip], "{role:?}");
+		for space in not_shared {
+			let listed = mona.access_list(space, &[]).expect("lists");
+			assert!(!listed.contains(&theirs.id()), "{role:?}");
+		}
+	}
 }

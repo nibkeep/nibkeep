@@ -11,11 +11,11 @@ use std::io::{self, Read as _};
 use std::path::Path;
 
 use nibkeep_base::cbor::{self, Value as Cbor};
-use nibkeep_base::{Hash, SpaceId, StatementId};
+use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
 use nibkeep_log::{
-	Accepted, Change, ChangeId, History as _, Parcel, Says, SealedPayload, SpaceKeys,
-	WrappedBlobKey, WrappedChangeKey,
+	Accepted, Change, History as _, Parcel, Says, SealedPayload, SpaceKeys, WrappedBlobKey,
+	WrappedChangeKey,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, Row};
@@ -23,7 +23,7 @@ use rusqlite::{Connection, OpenFlags, Row};
 use crate::StoreError;
 use crate::file::{
 	APPLICATION_ID, BUSY_TIMEOUT, DEVICE_TABLES, LogFile, TAG_CONTEXT, VERSION_1, Writes, database,
-	hash, payload_from, statement_id, status_from,
+	hash, payload_from, status_from,
 };
 use crate::salvage::{Salvage, rows_of};
 
@@ -172,17 +172,8 @@ pub(crate) fn write_anew(
 	let from = old.connection();
 	new.begin()?;
 	write_changes(from, new, keys, &tags)?;
-	let mut query = from
-		.prepare("SELECT statement, change FROM holders")
-		.map_err(database)?;
-	let mut holders = query.query([]).map_err(database)?;
-	while let Some(row) = holders.next().map_err(database)? {
-		let read =
-			(|| -> rusqlite::Result<(Vec<u8>, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) })();
-		let (statement, change) = read.map_err(database)?;
-		let statement: StatementId = statement_id(&statement)?;
-		new.set_holder(statement, ChangeId::from_hash(hash(&change)?))?;
-	}
+	// Earlier rules decided which of them count.
+	new.set_rules(0)?;
 	for table in SAME.into_iter().chain(DEVICE_TABLES) {
 		let (mut rows, error) = rows_of(from, table);
 		if let Some(error) = error {

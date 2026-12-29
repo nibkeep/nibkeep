@@ -8,9 +8,11 @@ use crate::common;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::devices::{ACCOUNTS_AGAIN, Devices, bytes};
+use crate::common::devices::{ACCOUNTS_AGAIN, Devices, MARKS_STAND, bytes};
 use nibkeep_base::{EntityId, Hash, SpaceId};
-use nibkeep_node::{Behind, Commit, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError};
+use nibkeep_node::{
+	Behind, Commit, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError, Problem,
+};
 use nibkeep_std::CONTENT;
 
 /// For how long a device that proved a copy holds it for the one that asked, and a little.
@@ -467,6 +469,9 @@ fn an_original_stands_for_no_sealed_copy_that_a_key_alone_calls_its_content() {
 	devices.libraries[laptop]
 		.set_policy(personal, film, Some(replaceable), at, &mut devices.rng)
 		.expect("sets");
+	// Which counts for removals once the laptop has known it for 30 days.
+	assert_eq!(devices.remove(laptop).copies, 0);
+	devices.advance(MARKS_STAND);
 	// The laptop has a document of the NAS's, whose only key there calls it the film.
 	let document = add_stored(&mut devices, 0, "will.pdf", &bytes(11, 4_000));
 	plant_good(&mut devices, (0, laptop), document.sealed, content);
@@ -476,4 +481,63 @@ fn an_original_stands_for_no_sealed_copy_that_a_key_alone_calls_its_content() {
 	let left = devices.sealed(laptop);
 	assert!(!left.contains(&films), "the original stands for the film");
 	assert!(left.contains(&document.sealed), "the document went");
+}
+
+#[test]
+fn a_photo_that_a_key_calls_a_secret_reads_until_a_check_shows_the_key_wrong() {
+	const SECRETS: &str = "the secrets' own";
+	let mut devices = Devices::new("photo called a secret", false);
+	let personal = devices.personal();
+	let photo = add_stored(&mut devices, 0, "photo.jpg", &bytes(7, 3_000));
+	let protection = nibkeep_node::NewProtection::Passphrase(
+		SECRETS,
+		nibkeep_crypto::PassphraseParams::new(64, 1, 1).expect("valid"),
+	);
+	let at = devices.tick();
+	devices.libraries[0]
+		.set_up_secrets(&protection, at, &mut devices.rng)
+		.expect("sets the secrets up");
+	// An infected device that holds the secrets makes a key of nothing for the photo, as the
+	// sync with it brings it.
+	let forged = devices.rng.key();
+	devices.while_closed(0, |folder, unlocker, rng| {
+		let (replica, mut keys) = common::replica_keys(folder, unlocker, personal);
+		let key_file =
+			nibkeep_keys::KeyFile::read(&common::replica_folder(folder).join("keys.cbor"))
+				.expect("reads");
+		let key = (key_file.unlock_secrets(&nibkeep_node::Unlocker::Passphrase(SECRETS)))
+			.expect("unlocks");
+		for (&epoch, secrets) in &key_file.secrets(&key).expect("opens").spaces[&personal] {
+			keys.insert_secrets(epoch, secrets.clone());
+		}
+		let mut infected = nibkeep_log::Log::new(personal, nibkeep_time::Clock::new(600_000));
+		infected
+			.add_secret_blob_key(photo.content, photo.sealed, forged, &keys, rng)
+			.expect("wraps the key");
+		let wrapped = (infected.wrapped_blob_keys_of(&photo.sealed)).expect("reads")[0].clone();
+		nibkeep_store::StoredLog::open(
+			&nibkeep_store::log_path(&common::replica_folder(folder), personal),
+			personal,
+			&keys,
+			&replica.storage,
+			600_000,
+			[],
+		)
+		.expect("opens the log")
+		.receive_blob_key(photo.sealed, wrapped, &keys)
+		.expect("keeps the key");
+	});
+	let unlocker = nibkeep_node::Unlocker::Passphrase(SECRETS);
+	(devices.libraries[0].unlock_secrets(&unlocker)).expect("unlocks");
+	assert!(reads(&devices, 0, (personal, photo.content)));
+
+	let mut found = Vec::new();
+	for _ in 0..2 {
+		let at = devices.tick();
+		let report = devices.libraries[0].verify(at).expect("verifies");
+		found.push(report.spaces[0].problems.clone());
+		assert!(reads(&devices, 0, (personal, photo.content)));
+	}
+	assert_eq!(found, [vec![Problem::WrongBlobKey(photo.content)], vec![]]);
+	assert_eq!(purge(&mut devices, 0, photo.file).expect("purges"), 1);
 }

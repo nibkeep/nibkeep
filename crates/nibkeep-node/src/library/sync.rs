@@ -385,9 +385,7 @@ impl Library {
 				continue;
 			};
 			let hash = nibkeep_crypto::key_hash(key);
-			if let Some(rotation) = roster.rotation(*epoch, &hash)
-				&& makers.made(rotation.change)?
-			{
+			if (makers.rotation(roster.rotations(*epoch, &hash))?).is_some() {
 				granted.push(SealedSpaceKey {
 					epoch: *epoch,
 					hash,
@@ -1804,23 +1802,28 @@ impl Holder for Syncing<'_> {
 			&& open.stored.holds_sealed(&sealed)
 			&& open.stored.keyed_elsewhere(&[sealed]).is_empty()
 		{
-			open.stored.content_of_sealed(&sealed)?
+			self.library.claimed_of(space, &sealed)?
 		} else {
 			None
 		};
-		if let Some(content) = unchecked {
+		if let Some((content, secret)) = unchecked {
 			let now = (self.now)();
-			let (holds, _) = self
-				.library
-				.blob_holds(space, (&sealed, &content), now, &|| false)?;
+			let (holds, _) =
+				self.library
+					.blob_holds(space, (&sealed, &content, secret), now, &|| false)?;
 			kept = holds != Holds::No;
 			self.library.forget_read(&[sealed]);
 		}
 		if kept {
 			self.plan = None;
 			self.came += 1;
-			let content = (self.library.space(space)?.stored).content_of_sealed(&sealed)?;
-			self.came_into.entry(space).or_default().1.extend(content);
+			let open = self.library.space(space)?;
+			let mut contents = Vec::new();
+			for secret in [false, true] {
+				let key = (open.stored.log()).blob_key_as(&sealed, secret, &open.keys)?;
+				contents.extend(key.map(|key| key.content));
+			}
+			self.came_into.entry(space).or_default().1.extend(contents);
 		}
 		Ok(kept)
 	}

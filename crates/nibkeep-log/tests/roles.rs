@@ -738,7 +738,8 @@ fn only_a_members_own_replicas_state_and_revoke_its_recovery_codes() {
 	let code = RecoveryCode::generate(&mut family.rng);
 	let recovery_key = code.signing_key().verifying_key();
 	let stating = |family: &mut Family, by: usize, member: usize| {
-		let stated = RecoveryStatement::sign(&code, family.members[member]);
+		let stated =
+			RecoveryStatement::sign(&code, family.members[member], family.devices[by].key.id());
 		let operation = state_recovery_code(family.id, &stated, &mut family.rng);
 		family.commit(by, vec![operation])
 	};
@@ -764,7 +765,10 @@ fn only_a_members_own_replicas_state_and_revoke_its_recovery_codes() {
 	assert_eq!(standing(&family, SISTER), Some(true));
 	// Nor does she state it on a record that is not hers for it.
 	let elsewhere = family.rng.entity_id();
-	let text = Value::Text(RecoveryStatement::sign(&code, family.members[SISTER]).to_text());
+	let text = Value::Text(
+		RecoveryStatement::sign(&code, family.members[SISTER], family.devices[2].key.id())
+			.to_text(),
+	);
 	let operation = family.assert(elsewhere, fields::RECOVERY_KEY, text);
 	let misplaced = family.commit(2, vec![operation]);
 	family.sync_all();
@@ -1357,4 +1361,197 @@ fn only_an_admin_takes_the_secrets_from_itself_which_sets_them_up() {
 	assert!(!family.counts(&editors_setup));
 	assert!(family.counts(&asking));
 	assert!(family.counts(&admins_setup));
+}
+
+/// A change that device `by` makes as if it knew of no more than `parent`.
+fn forged(family: &mut Family, by: usize, parent: ChangeId, operations: Vec<Operation>) -> Parcel {
+	let (wall, keys) = (family.tick(), family.keys.clone());
+	let on = (nibkeep_log::Kind::Governing, [parent].into());
+	family.devices[by].forge(&keys, on, operations, wall, &mut family.rng)
+}
+
+/// The operations that give members roles.
+fn giving(family: &mut Family, roles: &[(usize, &str)]) -> Vec<Operation> {
+	(roles.iter())
+		.map(|&(member, role)| {
+			let record = family.members[member];
+			family.assert(record, fields::ROLE, Value::Text(role.to_owned()))
+		})
+		.collect()
+}
+
+#[test]
+fn a_removed_viewer_does_not_undo_their_removal() {
+	let mut family = Family::new("an undone removal", &[FOUNDER, PARTNER, SISTER]);
+	family.invite(0, 1, EDITOR);
+	let invitation = family.invite(0, 2, VIEWER);
+	family.sync_all();
+	let removal = family.give_role(0, SISTER, "none");
+	// The sister lists her own device anew, as if she did not know, and by that listing takes
+	// the founder's role: that change waits for the listing, which waits for the removal.
+	let listing = family.listing(2);
+	let listed = forged(&mut family, 2, invitation.id(), listing);
+	let lowering = giving(&mut family, &[(FOUNDER, "none")]);
+	let undoing = forged(&mut family, 2, listed.id(), lowering);
+	family.sync_all();
+	assert!(family.counts(&removal));
+	assert!(!family.counts(&listed));
+	assert!(!family.counts(&undoing));
+	// And the founder decides on.
+	let later = family.give_role(0, PARTNER, VIEWER);
+	family.sync_all();
+	assert!(family.counts(&later));
+}
+
+#[test]
+fn a_viewer_does_not_undo_what_was_decided_since_their_invitation() {
+	let mut family = Family::new("an undone space", &[FOUNDER, PARTNER, SISTER]);
+	let invitation = family.invite(0, 2, VIEWER);
+	let partners = family.invite(0, 1, EDITOR);
+	family.sync_all();
+	let (caption, _) = family.caption(1, "by the partner");
+	// The sister leaves in two changes that do not know of each other, one of which takes the
+	// founder's role too.
+	let leaving = giving(&mut family, &[(SISTER, "none")]);
+	let left = forged(&mut family, 2, invitation.id(), leaving);
+	let listing = family.listing(2);
+	let listed = forged(&mut family, 2, invitation.id(), listing);
+	let both = giving(&mut family, &[(SISTER, "none"), (FOUNDER, "none")]);
+	let undoing = forged(&mut family, 2, listed.id(), both);
+	family.sync_all();
+	assert!(family.counts(&partners));
+	assert!(family.counts(&caption));
+	assert!(family.counts(&left), "anyone may leave");
+	assert!(!family.counts(&listed));
+	assert!(!family.counts(&undoing));
+	assert_eq!(family.captions(), ["by the partner"]);
+}
+
+#[test]
+fn a_removed_admin_does_not_undo_their_removal_by_a_device_that_they_list() {
+	// Device 3 is the partner's second.
+	let mut family = Family::new("an admin's helper", &[FOUNDER, PARTNER, SISTER, PARTNER]);
+	family.invite(0, 1, ADMIN);
+	family.invite(0, 2, EDITOR);
+	family.sync_all();
+	let known = family.caption(0, "before").0;
+	family.sync_all();
+	assert!(family.counts(&known));
+	let promoted = family.give_role(0, SISTER, VIEWER);
+	family.sync_all();
+	let removal = family.give_role(0, PARTNER, "none");
+	let listing = family.listing(3);
+	let helper = forged(&mut family, 1, promoted.id(), listing);
+	family.sync(1, 3);
+	let lowering = giving(&mut family, &[(FOUNDER, "none")]);
+	let undoing = forged(&mut family, 3, helper.id(), lowering);
+	family.sync_all();
+	assert!(family.counts(&removal));
+	assert!(!family.counts(&helper));
+	assert!(!family.counts(&undoing));
+}
+
+#[test]
+fn only_a_real_promotion_makes_an_admin_the_senior_of_two() {
+	let mut family = family("false seniority");
+	let first = (family.devices[0].log.parcels().infallible().into_iter())
+		.find(|parcel| parcel.change.parents().is_empty())
+		.expect("the first change");
+	family.give_role(0, PARTNER, ADMIN);
+	family.sync_all();
+	family.give_role(0, SISTER, ADMIN);
+	family.sync_all();
+	let by_partner = family.give_role(1, SISTER, "none");
+	// The sister, an admin after the partner, claims to have been one since the first change,
+	// and that the partner only claimed to be one.
+	let mut at = first.change.timestamp().millis();
+	for member in [SISTER, PARTNER] {
+		at += 1;
+		let record = family.members[member];
+		let claim = family.assert(record, fields::CLAIM, Value::Boolean(true));
+		let payload = nibkeep_log::Payload::from(vec![claim]);
+		let timestamp = nibkeep_time::Timestamp::new(at, 0);
+		let mut draft = nibkeep_log::Draft::new([first.id()], timestamp, payload);
+		draft.kind = nibkeep_log::Kind::Governing;
+		let (wall, keys) = (family.tick(), family.keys.clone());
+		let key = &family.devices[2].key;
+		let claim = nibkeep_log::Change::create(family.id, &keys, key, &draft, &mut family.rng);
+		let log = &mut family.devices[2].log;
+		log.receive(claim, &keys, wall).expect("takes it in");
+	}
+	let by_sister = family.give_role(2, PARTNER, "none");
+	family.sync_all();
+	assert!(family.counts(&by_partner));
+	assert!(!family.counts(&by_sister));
+}
+
+#[test]
+fn a_viewer_makes_nothing_a_members_record_that_editors_cannot_change() {
+	let mut family = family("a false record");
+	// The sister gives the photo a role, as if it were a member.
+	let photo = family.photo;
+	let role = family.assert(photo, fields::ROLE, Value::Text(VIEWER.to_owned()));
+	let user = family.assert(photo, fields::USER_ID, Value::Text("nobody".to_owned()));
+	let naming = family.commit(2, vec![role, user]);
+	family.sync_all();
+	let (caption, _) = family.caption(1, "by the partner");
+	family.sync_all();
+	assert!(!family.counts(&naming));
+	assert!(family.counts(&caption));
+}
+
+#[test]
+fn a_viewer_who_names_a_secret_hides_it_from_nobody_and_keeps_nobody_from_purging_it() {
+	const PASSWORD: &str = "org.example.password";
+	let mut family = Family::new("a viewer names a secret", &[FOUNDER, PARTNER, SISTER]);
+	let secrets = family.rng.key();
+	family.keys.insert_secrets(0, secrets);
+	for device in &mut family.devices {
+		device.log.set_secret_fields([common::field(PASSWORD)]);
+	}
+	family.invite(0, 1, EDITOR);
+	let invitation = family.invite(0, 2, VIEWER);
+	family.sync_all();
+	let login = family.rng.entity_id();
+	let statement = Statement::new(
+		family.rng.statement_id(),
+		login,
+		common::field(PASSWORD),
+		text("hunter2"),
+	);
+	let id = statement.id;
+	family.commit(1, vec![Operation::assert(statement)]);
+	family.sync_all();
+	// Dated right after the sister's invitation, long before the password.
+	let mut draft = nibkeep_log::Draft::new(
+		[invitation.id()],
+		nibkeep_time::Timestamp::new(invitation.change.timestamp().millis() + 1, 0),
+		nibkeep_log::Payload::default(),
+	);
+	draft.record_keys = [(id, nibkeep_base::Hash::of(b"none"))].into();
+	let (wall, keys) = (family.tick(), family.keys.clone());
+	let forged = nibkeep_log::Change::create(
+		family.id,
+		&keys,
+		&family.devices[2].key,
+		&draft,
+		&mut family.rng,
+	);
+	for device in &mut family.devices {
+		(device.log.receive(forged.clone(), &keys, wall)).expect("takes it");
+		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
+	}
+	assert!(!family.counts(&forged));
+	// Whoever wrote it purges it as before, also once the sister's change is built on.
+	let wall = family.tick();
+	let partner = &mut family.devices[1];
+	let purge = (partner
+		.log
+		.purge(&partner.key, &keys, [id], wall, &mut family.rng))
+	.expect("purges");
+	family.sync_all();
+	assert!(family.counts(&purge));
+	for device in &family.devices {
+		assert_eq!(texts(&device.log, login, PASSWORD), Vec::<String>::new());
+	}
 }
