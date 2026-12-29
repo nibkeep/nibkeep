@@ -19,8 +19,8 @@ use nibkeep_relay::mailbox::{self, MailboxStore, Renewal, Settings, Ticked};
 use nibkeep_relay::testing::{FakeBucket, TestClock, mailboxes};
 use nibkeep_sync::mailbox::{
 	Access, Caller, GuestPass, JOIN_LIFETIME, Leaving, LeavingOwner, MOST_JOINS, MOST_OF_ONE_KEY,
-	MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order,
-	PASS_LIFETIME, Plan, RecoveryCopy, RecoveryJoin, Refusal, Token,
+	MOST_OF_ONE_MAILBOX, MOST_ORDERS, MOST_OWNERS, MOST_PASSES, MailboxOffer, MailboxState,
+	Mailboxes, Order, PASS_LIFETIME, Plan, RecoveryCopy, RecoveryJoin, Refusal, Token,
 };
 use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
@@ -1411,12 +1411,21 @@ fn the_relay_forwards_for_the_endpoints_that_proved_a_listed_key() {
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
 	assert!(world.store.forwards(&replica.endpoint).expect("reads"));
 	assert!(!world.store.forwards(&outsider.endpoint).expect("reads"));
+	// It knows the same ones, so that strangers do not keep them out.
+	assert_eq!(
+		world.store.known_endpoints().expect("reads"),
+		BTreeSet::from([owner.endpoint, replica.endpoint])
+	);
 	// Off the list, the replica's endpoint is forwarded for no more, though it says hello.
 	world.set_list(&[]);
 	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
 	let caller = world.caller(&replica);
 	assert!(world.store.welcome(&caller).expect("welcomes").is_some());
 	assert!(!world.store.forwards(&replica.endpoint).expect("reads"));
+	assert_eq!(
+		world.store.known_endpoints().expect("reads"),
+		BTreeSet::from([owner.endpoint])
+	);
 	world.reopen();
 	assert!(world.store.forwards(&owner.endpoint).expect("reads"));
 }
@@ -2473,6 +2482,81 @@ fn one_key_holds_four_connections_at_most_whatever_its_endpoints() {
 }
 
 #[test]
+fn one_mailbox_holds_sixteen_connections_at_most_whatever_its_keys() {
+	let mut world = World::new("mailbox entered", Settings::default(), GIB);
+	let mut held = Vec::new();
+	for _ in 0..MOST_OF_ONE_MAILBOX {
+		let device = world.device();
+		let mut store = world.store.clone();
+		assert!(store.enter(&world.caller(&device)).expect("enters"));
+		held.push(store);
+	}
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	let mut one_more = world.store.clone();
+	assert!(!one_more.enter(&caller).expect("enters"));
+	// Another mailbox has places of its own; and one that ends gives its place back.
+	let elsewhere = Caller {
+		mailbox: MailboxId::from_random_bytes(world.rng.bytes()),
+		..caller
+	};
+	assert!(world.store.clone().enter(&elsewhere).expect("enters"));
+	held.pop();
+	assert!(one_more.enter(&caller).expect("enters"));
+}
+
+#[test]
+fn headers_and_keys_take_a_mailbox_only_a_little_over_its_storage_limit() {
+	const LIMIT: u64 = 1 << 20;
+	// Beside the limit there is room for the log's first change, which was not sent.
+	const MOST: u64 = 2 * LIMIT + 16 * 1024;
+	let mut world = World::new("mailbox over its limit", Settings::default(), LIMIT);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	// Headers of some 370 KB, by the parents that they name.
+	let mut headers = 0_u64;
+	let mut refused = None;
+	for _ in 0..10 {
+		let parents: Vec<ChangeId> = (0..10_000)
+			.map(|_| ChangeId::from_hash(Hash::of(&world.rng.bytes::<32>())))
+			.collect();
+		let mut change = world.change(&owner, &parents, Purges::default());
+		change.payload = None;
+		let bytes = cbor::to_vec(&change.change).len() as u64;
+		if world.send(&owner, change.clone()) {
+			assert!(refused.is_none());
+			headers += bytes;
+		} else {
+			refused = Some(change);
+		}
+	}
+	let refused = refused.expect("the mailbox is full");
+	assert!((LIMIT..=MOST).contains(&headers), "{headers}");
+	world.assert_counted();
+	// The keys take the rest of it, and then none is taken either.
+	let mut keys = 0_u64;
+	loop {
+		let statement = StatementId::from_bytes(world.rng.bytes());
+		let key: WrappedKey = world.wrapped();
+		let bytes = cbor::to_vec(&key).len() as u64;
+		if !world
+			.store
+			.receive_record_key(&caller, world.space, statement, key)
+			.expect("receives")
+		{
+			break;
+		}
+		keys += bytes;
+		assert!(headers + keys <= MOST, "{headers} and {keys}");
+	}
+	world.assert_counted();
+	// A larger plan takes what the full mailbox did not.
+	let token = world.plan_token(2, Plan::lasting(GIB));
+	assert!(world.store.open(&token, &caller).expect("renews"));
+	assert!(world.send(&owner, refused));
+}
+
+#[test]
 fn the_waiting_changes_of_an_added_key_count_against_the_replica_that_added_it() {
 	let mut world = World::new("mailbox added waiting", Settings::default(), GIB);
 	let listed = world.device();
@@ -3093,6 +3177,125 @@ fn a_mailbox_keeps_a_recovery_file_that_makes_owner_devices() {
 	world.clock.advance(1);
 	world.tick();
 	assert_eq!(world.state(&owner).recovery.expect("its").joins, []);
+}
+
+#[test]
+fn a_removed_owner_device_does_not_come_back_by_a_recovery_key_that_it_set() {
+	let mut world = World::new("mailbox recovery stolen", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let stolen = world.device();
+	world.set_owners(&[&owner, &stolen]);
+	let (code, its_own) = (KeyId::from_bytes([8; 32]), KeyId::from_bytes([9; 32]));
+	let kept = |world: &mut World| {
+		let owner = world.owner.clone();
+		let recovery = world.state(&owner).recovery.expect("an owner's");
+		(recovery.keys, recovery.by)
+	};
+	// All that the stolen device alone gave goes with it.
+	world.set_recovery(&stolen, &[code, its_own]);
+	world.set_owners(&[&owner]);
+	assert_eq!(kept(&mut world), (vec![], None));
+	// A key that another gave before it stays, and its own goes.
+	world.set_recovery(&owner, &[code]);
+	world.set_owners(&[&owner, &stolen]);
+	world.set_recovery(&stolen, &[code, its_own]);
+	world.set_owners(&[&owner]);
+	assert_eq!(kept(&mut world), (vec![code], Some(stolen.id())));
+	let another = world.device();
+	for device in [&stolen, &another] {
+		assert_eq!(
+			world.recover(device, its_own),
+			Err(Refusal::NotAllowed),
+			"by the key that went"
+		);
+	}
+	assert_eq!(world.store.find(&its_own).expect("looks"), []);
+	// The file that a device sets which stands stays, whoever else goes.
+	world.set_recovery(&owner, &[code]);
+	world.set_owners(&[&owner, &another]);
+	world.set_owners(&[&owner]);
+	world.reopen();
+	assert_eq!(kept(&mut world), (vec![code], Some(owner.id())));
+}
+
+/// The other way round: the person's computer gave the code, and is lost with a phone, which a
+/// thief uses. The device that comes back by the code takes both off, and the thief takes it
+/// off in turn, as the older of the two: the code brings it back each time.
+#[test]
+fn a_thief_takes_no_recovery_key_away_by_taking_devices_off() {
+	let mut world = World::new("mailbox recovery thief", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let thief = world.device();
+	world.set_owners(&[&owner, &thief]);
+	let code = KeyId::from_bytes([8; 32]);
+	world.set_recovery(&owner, &[code]);
+	let back = world.device();
+	for _ in 0..3 {
+		assert_eq!(world.recover(&back, code), Ok(()));
+		for (by, stands) in [(&back, &back), (&thief, &thief)] {
+			let caller = world.caller(by);
+			world
+				.store
+				.set_owners(&caller, &[stands.id()])
+				.expect("sets")
+				.expect("may");
+			if by.id() == back.id() {
+				world.set_recovery(&back, &[code]);
+			}
+		}
+	}
+	assert_eq!(world.recover(&back, code), Ok(()));
+	// Once the relay forgot the computer, the device that stands and gave the file vouches for
+	// the code.
+	let caller = world.caller(&back);
+	world
+		.store
+		.set_owners(&caller, &[back.id()])
+		.expect("sets")
+		.expect("may");
+	world.set_recovery(&back, &[code]);
+	world.clock.advance(31 * DAY);
+	world.tick();
+	assert_eq!(world.recover(&back, code), Ok(()));
+	// And where none does, the code opens nothing.
+	let caller = world.caller(&back);
+	let other = world.device();
+	world
+		.store
+		.set_owners(&caller, &[back.id(), other.id()])
+		.expect("sets")
+		.expect("may");
+	world.set_recovery(&other, &[KeyId::from_bytes([9; 32])]);
+	world
+		.store
+		.set_owners(&caller, &[back.id()])
+		.expect("sets")
+		.expect("may");
+	assert_eq!(
+		world.recover(&other, KeyId::from_bytes([9; 32])),
+		Err(Refusal::NotAllowed)
+	);
+}
+
+impl World {
+	/// Sets the recovery file as `by`, an owner device, with `keys` that open it.
+	fn set_recovery(&mut self, by: &Device, keys: &[KeyId]) {
+		let copy = RecoveryCopy {
+			keys: keys.to_vec(),
+			file: b"file".to_vec(),
+		};
+		let caller = self.caller(by);
+		self.store
+			.set_recovery(&caller, Some(&copy))
+			.expect("sets")
+			.expect("takes");
+	}
+
+	/// What the mailbox answers `device`, which asks to become an owner device by `code`.
+	fn recover(&mut self, device: &Device, code: KeyId) -> Result<(), Refusal> {
+		let caller = self.caller(device);
+		self.store.recover(&caller, &code).expect("asks")
+	}
 }
 
 #[test]

@@ -92,9 +92,17 @@ pub const PASS_LIFETIME: u64 = 3_600_000;
 /// How many connections the relay answers at once at most.
 pub const MOST_CONNECTIONS: usize = 64;
 
+/// How many of those come at most from endpoints that no replica of a mailbox proved
+/// ([`Mailboxes::known_endpoints`]), so that others always find a place.
+pub const MOST_STRANGERS: usize = 32;
+
 /// How many connections from one endpoint the relay answers at once at most.
 pub const MOST_FROM_ONE: usize = 2;
 
 /// How many connections of one replica's key the relay answers at once at most, once their
 /// hellos proved it, whatever their endpoints.
 pub const MOST_OF_ONE_KEY: usize = 4;
+
+/// How many connections to one mailbox the relay answers at once at most, once it let them
+/// in, so that one mailbox's replicas do not take every place.
+pub const MOST_OF_ONE_MAILBOX: usize = 16;

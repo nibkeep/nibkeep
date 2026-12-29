@@ -193,6 +193,21 @@ pub(super) fn fits(db: &Connection, mailbox: &[u8], bytes: u64) -> rusqlite::Res
 	Ok(evictable.iter().map(|candidate| candidate.3).sum::<u64>() >= over)
 }
 
+/// Whether `bytes` more of a change's header or of a wrapped key may come into a mailbox:
+/// these come also while it is full, so that its log stays whole, but take it over its
+/// storage limit by an eighth of that at most, or by 1 MiB where that is more.
+pub(super) fn fits_beside(db: &Connection, mailbox: &[u8], bytes: u64) -> rusqlite::Result<bool> {
+	const LEAST: u64 = 1 << 20;
+	let (over, evictable) = over_by(db, mailbox, bytes)?;
+	if over <= LEAST {
+		return Ok(true);
+	}
+	let storage: u64 = db
+		.prepare_cached("SELECT IFNULL(storage, 0) FROM mailboxes WHERE mailbox = ?1")?
+		.query_row([mailbox], |row| row.get(0))?;
+	Ok(over <= storage / 8 || evictable.iter().map(|candidate| candidate.3).sum::<u64>() >= over)
+}
+
 /// Makes room for `bytes` more in a mailbox, deleting temporary files, the oldest first, that
 /// no order hides; whether they fit. It deletes none if deleting all would not do. Called
 /// only for bytes that came and count, so that nothing goes for room that is never taken.

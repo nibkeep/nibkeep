@@ -168,6 +168,30 @@ pub trait Mailboxes {
 		Ok(true)
 	}
 
+	/// Whether `caller`, which may use the mailbox, may hold this connection to it: the relay
+	/// answers at most [`MOST_OF_ONE_MAILBOX`] of one mailbox at once. A store that counts
+	/// them holds the place as for [`Mailboxes::connect`]. Always by default.
+	///
+	/// [`MOST_OF_ONE_MAILBOX`]: super::MOST_OF_ONE_MAILBOX
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store fails.
+	fn enter(&mut self, _caller: &Caller) -> Result<bool, Self::Error> {
+		Ok(true)
+	}
+
+	/// The endpoints that the replicas which may use a mailbox now last proved by a hello:
+	/// those that the relay knows, whose connections strangers do not keep out. None by
+	/// default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn known_endpoints(&mut self) -> Result<BTreeSet<[u8; 32]>, Self::Error> {
+		Ok(BTreeSet::new())
+	}
+
 	/// As [`Mailboxes::access`], once a hello checked: the store notes here the endpoint that
 	/// `caller`'s key uses, for the relay's forwarding. Calls `access` by default.
 	///
@@ -615,6 +639,9 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		.ok_or(SyncError::NotAllowed(
 			"a replica that may not use the mailbox",
 		))?;
+	if !mailboxes.enter(&caller).map_err(SyncError::holder)? {
+		return Err(SyncError::Busy);
+	}
 	HelloAnswer::Welcome(Welcome {
 		mailbox: caller.mailbox,
 		owner: access.owner,

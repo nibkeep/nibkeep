@@ -14,7 +14,7 @@ use nibkeep_crypto::{
 };
 use nibkeep_time::Timestamp;
 
-use crate::keys::{associated_data, change_keys_key};
+use crate::keys::{LONGEST_WRAPPED, associated_data, change_keys_key};
 use crate::{LogError, MAX_RECIPE_LEN, Payload, RecipeName, SealedRecipe, SpaceKeys};
 
 /// The suite of the change format in version 3 of the specification, whose changes name their
@@ -258,7 +258,13 @@ impl ToCbor for WrappedChangeKey {
 
 impl FromCbor for WrappedChangeKey {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		Envelope::from_cbor(value).map(Self)
+		let envelope = Envelope::from_cbor(value)?;
+		if envelope.byte_len() > LONGEST_WRAPPED {
+			return Err(cbor::Error::Expected(
+				"the wrapped key of a change: an envelope, no longer than one of a key",
+			));
+		}
+		Ok(Self(envelope))
 	}
 }
 

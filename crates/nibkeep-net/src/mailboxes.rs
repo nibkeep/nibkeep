@@ -6,9 +6,11 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nibkeep_sync::mailbox::{MOST_CONNECTIONS, MOST_FROM_ONE, Mailboxes, Served, respond_mailbox};
+use nibkeep_sync::mailbox::{
+	MOST_CONNECTIONS, MOST_FROM_ONE, MOST_STRANGERS, Mailboxes, Served, respond_mailbox,
+};
 use nibkeep_sync::{Reason, SyncError, end_message};
 
 use crate::{LOOK_EVERY, NetError, Network, start_error};
@@ -17,10 +19,15 @@ use crate::{LOOK_EVERY, NetError, Network, start_error};
 /// closed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often the server asks the mailboxes anew which endpoints they know.
+const KNOW_EVERY: Duration = Duration::from_mins(1);
+
 /// Serves a relay's mailboxes at its mailbox endpoint ([`Network::start_mailboxes`]): a
 /// thread takes the connections, and answers each on a thread of its own with
-/// [`respond_mailbox`], at most [`MOST_CONNECTIONS`] at once and [`MOST_FROM_ONE`] from one
-/// endpoint. It ends others at once with `[0, 3]`, busy. It serves until it is dropped.
+/// [`respond_mailbox`], at most [`MOST_CONNECTIONS`] at once, [`MOST_FROM_ONE`] from one
+/// endpoint and [`MOST_STRANGERS`] from endpoints that the mailboxes do not know
+/// ([`Mailboxes::known_endpoints`]). It ends others at once with `[0, 3]`, busy. It serves
+/// until it is dropped.
 pub struct MailboxServer {
 	/// The endpoint, until the server stops.
 	network: Option<Arc<Network>>,
@@ -29,40 +36,53 @@ pub struct MailboxServer {
 	answering: Arc<Answering>,
 }
 
-/// The connections being answered: how many in all, and from each endpoint.
+/// The connections being answered.
 #[derive(Default)]
 struct Answering {
-	counts: Mutex<(usize, BTreeMap<[u8; 32], usize>)>,
+	counts: Mutex<AnsweringCounts>,
 	/// Told each time a connection ends.
 	ended: Condvar,
+}
+
+/// How many connections are being answered.
+#[derive(Default)]
+struct AnsweringCounts {
+	/// All of them.
+	all: usize,
+	/// Those from endpoints that the mailboxes did not know as they came.
+	strangers: usize,
+	/// Those from each endpoint.
+	from: BTreeMap<[u8; 32], usize>,
 }
 
 /// A connection's place among those being answered, which it holds until it ends.
 struct Place {
 	answering: Arc<Answering>,
 	peer: [u8; 32],
+	is_known: bool,
 }
 
 impl Place {
-	/// A place for a connection from `peer`, if there is one.
-	fn take(answering: &Arc<Answering>, peer: [u8; 32]) -> Option<Self> {
+	/// A place for a connection from `peer`, which the mailboxes know or not, if there is one.
+	fn take(answering: &Arc<Answering>, peer: [u8; 32], is_known: bool) -> Option<Self> {
 		let mut counts = answering
 			.counts
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
-		let (all, from) = &mut *counts;
-		let of_peer = from.entry(peer).or_default();
-		if *all >= MOST_CONNECTIONS || *of_peer >= MOST_FROM_ONE {
-			if *of_peer == 0 {
-				from.remove(&peer);
-			}
+		let of_peer = counts.from.get(&peer).copied().unwrap_or_default();
+		if counts.all >= MOST_CONNECTIONS
+			|| of_peer >= MOST_FROM_ONE
+			|| (!is_known && counts.strangers >= MOST_STRANGERS)
+		{
 			return None;
 		}
-		*all += 1;
-		*of_peer += 1;
+		counts.all += 1;
+		counts.strangers += usize::from(!is_known);
+		counts.from.insert(peer, of_peer + 1);
 		Some(Self {
 			answering: answering.clone(),
 			peer,
+			is_known,
 		})
 	}
 }
@@ -74,12 +94,12 @@ impl Drop for Place {
 			.counts
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
-		let (all, from) = &mut *counts;
-		*all -= 1;
-		if let Some(of_peer) = from.get_mut(&self.peer) {
+		counts.all -= 1;
+		counts.strangers -= usize::from(!self.is_known);
+		if let Some(of_peer) = counts.from.get_mut(&self.peer) {
 			*of_peer -= 1;
 			if *of_peer == 0 {
-				from.remove(&self.peer);
+				counts.from.remove(&self.peer);
 			}
 		}
 		self.answering.ended.notify_all();
@@ -149,7 +169,7 @@ impl MailboxServer {
 			.counts
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.0
+			.all
 	}
 
 	/// Stops: it takes no more connections, closes the endpoint, which ends those being
@@ -174,7 +194,7 @@ impl Drop for MailboxServer {
 		let _ = self
 			.answering
 			.ended
-			.wait_timeout_while(counts, STOP_TIMEOUT, |(all, _)| *all > 0);
+			.wait_timeout_while(counts, STOP_TIMEOUT, |counts| counts.all > 0);
 	}
 }
 
@@ -190,7 +210,16 @@ fn take<M, A>(
 	M: Mailboxes + Clone + Send + 'static,
 	A: Fn([u8; 32], &Result<Served, SyncError>) + Send + Sync + 'static,
 {
+	let mut asking = mailboxes.clone();
+	let mut asked: Option<Instant> = None;
 	while !stop.load(Ordering::Relaxed) {
+		if asked.is_none_or(|asked| asked.elapsed() >= KNOW_EVERY) {
+			// Where the mailboxes cannot be read, those known before stay so.
+			if let Ok(known) = asking.known_endpoints() {
+				network.know(known);
+			}
+			asked = Some(Instant::now());
+		}
 		let connection = match network.accept(Some(LOOK_EVERY)) {
 			Ok(Some(connection)) => connection,
 			Ok(None) => continue,
@@ -198,7 +227,7 @@ fn take<M, A>(
 			Err(_) => return,
 		};
 		let peer = connection.peer();
-		let Some(place) = Place::take(answering, peer) else {
+		let Some(place) = Place::take(answering, peer, network.knows(&peer)) else {
 			connection.end_with(&end_message(Reason::Busy));
 			continue;
 		};
@@ -213,5 +242,41 @@ fn take<M, A>(
 				answered(peer, &served);
 				drop(place);
 			});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use nibkeep_sync::mailbox::{MOST_CONNECTIONS, MOST_FROM_ONE, MOST_STRANGERS};
+
+	use super::{Answering, Place};
+
+	fn peer(number: usize) -> [u8; 32] {
+		[u8::try_from(number).expect("a small number"); 32]
+	}
+
+	#[test]
+	fn strangers_leave_places_for_endpoints_known() {
+		let answering = Arc::new(Answering::default());
+		let mut held: Vec<_> = (0..MOST_STRANGERS)
+			.map(|number| Place::take(&answering, peer(number), false).expect("a place"))
+			.collect();
+		assert!(Place::take(&answering, peer(100), false).is_none());
+		for number in MOST_STRANGERS..MOST_CONNECTIONS {
+			held.push(Place::take(&answering, peer(number), true).expect("a place"));
+		}
+		assert!(Place::take(&answering, peer(100), true).is_none());
+		held.truncate(MOST_STRANGERS - 1);
+		assert!(Place::take(&answering, peer(100), false).is_some());
+		// One endpoint has its share alone, known or not.
+		let same: Vec<_> = (0..MOST_FROM_ONE)
+			.map(|_| Place::take(&answering, peer(101), true).expect("a place"))
+			.collect();
+		assert!(Place::take(&answering, peer(101), true).is_none());
+		drop((held, same));
+		let counts = answering.counts.lock().expect("no panic");
+		assert_eq!((counts.all, counts.strangers, counts.from.len()), (0, 0, 0));
 	}
 }

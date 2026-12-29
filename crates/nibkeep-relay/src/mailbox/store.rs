@@ -13,16 +13,16 @@ use nibkeep_log::{
 };
 use nibkeep_sync::mailbox::{
 	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, LeavingOwner, LogState, MOST_LOGS,
-	MOST_OF_ONE_KEY, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, PASS_LIFETIME,
-	RecoveryCopy, Refusal, Token,
+	MOST_OF_ONE_KEY, MOST_OF_ONE_MAILBOX, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes,
+	Order, PASS_LIFETIME, RecoveryCopy, Refusal, Token,
 };
 use nibkeep_sync::{BlobBytes, Holding, item_id};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{SqlHeaderStore, bytes, decoded};
 use super::{
-	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, Work, add_used, hidden,
-	hidden_all, key_id, keys, log_row, orders, plans, recount, recovery, space_id,
+	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, Of, Place, Work, add_used,
+	hidden, hidden_all, key_id, keys, log_row, orders, plans, recount, recovery, space_id,
 };
 
 /// The item ID of a change, complete or not.
@@ -453,26 +453,23 @@ impl Mailboxes for MailboxStore {
 	}
 
 	fn connect(&mut self, caller: &Caller) -> Result<bool, MailboxError> {
-		if self.place.is_some() {
-			return Ok(true);
+		if self.place.is_none() {
+			let of = Of::Key(caller.key.id());
+			self.place = Place::take(&self.shared, of, MOST_OF_ONE_KEY);
 		}
-		let key = caller.key.id();
-		let mut connected = self
-			.shared
-			.connected
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		let count = connected.entry(key).or_default();
-		if *count >= MOST_OF_ONE_KEY {
-			return Ok(false);
+		Ok(self.place.is_some())
+	}
+
+	fn enter(&mut self, caller: &Caller) -> Result<bool, MailboxError> {
+		if self.entered.is_none() {
+			let of = Of::Mailbox(caller.mailbox);
+			self.entered = Place::take(&self.shared, of, MOST_OF_ONE_MAILBOX);
 		}
-		*count += 1;
-		drop(connected);
-		self.place = Some(super::Place {
-			shared: self.shared.clone(),
-			key,
-		});
-		Ok(true)
+		Ok(self.entered.is_some())
+	}
+
+	fn known_endpoints(&mut self) -> Result<BTreeSet<[u8; 32]>, MailboxError> {
+		self.standing_endpoints()
 	}
 
 	fn access(&mut self, caller: &Caller) -> Result<Option<Access>, MailboxError> {
@@ -1081,6 +1078,11 @@ impl Mailboxes for MailboxStore {
 			let content_hidden = hidden(db, mailbox, log, Hide::Content, &key)?;
 			let mut header_log =
 				HeaderLog::with_store(log, row.first, MAX_DRIFT, SqlHeaderStore::new(db, row.id));
+			// A header may take the mailbox a little over its storage limit, but no further.
+			if header_log.header(id)?.is_none() && !super::blobs::fits_beside(db, mailbox, header)?
+			{
+				return Ok(false);
+			}
 			let has_payload = header_log.store().has_payload(id)?;
 			let mut payload = parcel.payload.filter(|payload| {
 				!content_hidden && !has_payload && payload.hash() == *parcel.change.payload_hash()
@@ -1110,36 +1112,15 @@ impl Mailboxes for MailboxStore {
 				super::blobs::room_for(self, db, work, mailbox, payload_bytes)?;
 				count_upload(db, mailbox, payer, payload_bytes, now)?;
 			}
-			// The first key that each replica gives is kept, and none of its later ones.
-			let mut kept_key = false;
 			let holds = taken || received.verdict == HeaderVerdict::Held;
-			if holds
-				&& !content_hidden
-				&& let Some(wrapped) = parcel.keys.first()
-			{
-				let encoded = cbor::to_vec(wrapped);
-				let had: bool = db
-					.prepare_cached(
-						"SELECT EXISTS (SELECT 1 FROM change_keys
-							WHERE log = ?1 AND change = ?2 AND by = ?3)",
-					)?
-					.query_row(params![row.id, key, uploader.as_bytes()], |row| row.get(0))?;
-				let bytes = size(&encoded);
-				if !had && may_upload(db, mailbox, payer, bytes, (limit, now))? {
-					db.prepare_cached(
-						"INSERT INTO change_keys (log, change, by, key) VALUES (?1, ?2, ?3, ?4)",
-					)?
-					.execute(params![
-						row.id,
-						key,
-						uploader.as_bytes(),
-						encoded
-					])?;
-					delta += signed(bytes);
-					count_upload(db, mailbox, payer, bytes, now)?;
-					kept_key = true;
+			let key_bytes = match parcel.keys.first() {
+				Some(wrapped) if holds && !content_hidden => {
+					keep_change_key(db, caller, (row.id, &key), wrapped, (payer, limit, now))?
 				}
-			}
+				_ => None,
+			};
+			let kept_key = key_bytes.is_some();
+			delta += signed(key_bytes.unwrap_or_default());
 			// What the log rejected with it goes, keys and recipes too.
 			for (rejected, _) in &received.rejected {
 				delta -= drop_beside(db, row.id, *rejected)?;
@@ -1375,8 +1356,8 @@ impl Mailboxes for MailboxStore {
 impl MailboxStore {
 	/// Takes a wrapped record or blob key, unless an order hides it, by what it wraps the key
 	/// of or by its item, or `caller`'s upload limit does not allow it. `insert` keeps it, and
-	/// says how many bytes it took if it was new. Keys take little room: the storage limit
-	/// does not hold them back.
+	/// says how many bytes it took if it was new. A key may take the mailbox a little over its
+	/// storage limit, as a change's header may ([`super::blobs::fits_beside`]).
 	fn receive_key(
 		&self,
 		caller: &Caller,
@@ -1403,7 +1384,9 @@ impl MailboxStore {
 			let Some(length) = insert(db, row.id)? else {
 				return Ok(false);
 			};
-			if !may_upload(db, mailbox, payer, length, (limit, now))? {
+			if !may_upload(db, mailbox, payer, length, (limit, now))?
+				|| !super::blobs::fits_beside(db, mailbox, length)?
+			{
 				undo_key(db, row.id, &item)?;
 				return Ok(false);
 			}
@@ -1412,6 +1395,37 @@ impl MailboxStore {
 			Ok(true)
 		})
 	}
+}
+
+/// Keeps the wrapped key of a change, by its log's row and its ID, that `caller` gave, where
+/// there is room for it: the first that each replica gives, and none of its later ones. How
+/// many bytes it took, if it was kept, which the caller counts as used.
+fn keep_change_key(
+	db: &Connection,
+	caller: &Caller,
+	(log, change): (i64, &[u8]),
+	wrapped: &WrappedChangeKey,
+	(payer, limit, now): (KeyId, u64, u64),
+) -> rusqlite::Result<Option<u64>> {
+	let mailbox = caller.mailbox.as_bytes();
+	let by = caller.key.id();
+	let had: bool = db
+		.prepare_cached(
+			"SELECT EXISTS (SELECT 1 FROM change_keys WHERE log = ?1 AND change = ?2 AND by = ?3)",
+		)?
+		.query_row(params![log, change, by.as_bytes()], |row| row.get(0))?;
+	let encoded = cbor::to_vec(wrapped);
+	let bytes = size(&encoded);
+	if had
+		|| !may_upload(db, mailbox, payer, bytes, (limit, now))?
+		|| !super::blobs::fits_beside(db, mailbox, bytes)?
+	{
+		return Ok(None);
+	}
+	db.prepare_cached("INSERT INTO change_keys (log, change, by, key) VALUES (?1, ?2, ?3, ?4)")?
+		.execute(params![log, change, by.as_bytes(), encoded])?;
+	count_upload(db, mailbox, payer, bytes, now)?;
+	Ok(Some(bytes))
 }
 
 /// Deletes a key just inserted, by its item, from either table.

@@ -718,6 +718,17 @@ where
 		"removed",
 		format!("{:?}", mailboxes.set_owners(&owner, &[f.owner.id()])),
 	);
+	note("back", format!("{:?}", mailboxes.recover(&new, &code)));
+	note(
+		"its own",
+		format!("{:?}", mailboxes.set_recovery(&new, Some(&copy))),
+	);
+	note(
+		"removed",
+		format!("{:?}", mailboxes.set_owners(&owner, &[f.owner.id()])),
+	);
+	note("removed", state(mailboxes, &owner));
+	note("not back", format!("{:?}", mailboxes.recover(&new, &code)));
 	note(
 		"no more",
 		format!("{:?}", mailboxes.set_recovery(&owner, None)),

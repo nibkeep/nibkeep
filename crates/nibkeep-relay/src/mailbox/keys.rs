@@ -1,6 +1,7 @@
 //! Owner devices and access lists: the keys that may use a mailbox, and those removed, which
 //! may read and object until the wait time has passed (section 5 of the specification).
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use nibkeep_crypto::KeyId;
@@ -8,7 +9,7 @@ use nibkeep_sync::mailbox::{Leaving, MOST_LISTED, OwnerDevice, OwnerDevices, Rem
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 
-use super::{key_id, plans};
+use super::{key_id, plans, recovery};
 
 /// The owner devices of a mailbox, the oldest first, with those removed.
 pub(super) fn owners(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<OwnerDevices> {
@@ -123,8 +124,8 @@ pub(super) fn list(db: &Connection, log: i64) -> rusqlite::Result<(Vec<KeyId>, V
 }
 
 /// Takes away what hung on keys of a mailbox that no longer stand there: the keys that they
-/// added, but in a log whose list names the adder, and then the guest passes that nobody
-/// presented.
+/// added, but in a log whose list names the adder, then the guest passes that nobody
+/// presented, and the recovery keys by which one could make itself an owner device again.
 pub(super) fn drop_dependent(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<()> {
 	db.prepare_cached(
 		"DELETE FROM added WHERE log IN (SELECT id FROM logs WHERE mailbox = ?1)
@@ -142,7 +143,7 @@ pub(super) fn drop_dependent(db: &Connection, mailbox: &[u8]) -> rusqlite::Resul
 			WHERE l.mailbox = ?1)",
 	)?
 	.execute([mailbox])?;
-	Ok(())
+	recovery::keep_standing(db, mailbox)
 }
 
 /// Whether `key` stands in the log of row `log`: it is an owner device of the mailbox, or the
@@ -195,8 +196,13 @@ pub(super) fn forget_unused(db: &Connection) -> rusqlite::Result<()> {
 /// Forgets every removed key whose time came by `now`, and sets the shorter wait times whose
 /// time came.
 pub(super) fn forget(db: &Connection, now: u64) -> rusqlite::Result<()> {
-	db.prepare_cached("DELETE FROM owners WHERE until <= ?1")?
-		.execute([now])?;
+	let forgot: BTreeSet<Vec<u8>> = db
+		.prepare_cached("DELETE FROM owners WHERE until <= ?1 RETURNING mailbox")?
+		.query_map([now], |row| row.get(0))?
+		.collect::<rusqlite::Result<_>>()?;
+	for mailbox in forgot {
+		recovery::keep_standing(db, &mailbox)?;
+	}
 	db.prepare_cached("DELETE FROM listed WHERE until <= ?1")?
 		.execute([now])?;
 	db.prepare_cached(

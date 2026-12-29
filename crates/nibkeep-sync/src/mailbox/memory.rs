@@ -84,6 +84,8 @@ struct Mailbox {
 	owners: OwnerDevices,
 	opened: u64,
 	recovery: Option<(RecoveryCopy, KeyId)>,
+	/// The owner device that gave each of the recovery keys first.
+	recovery_first: BTreeMap<KeyId, KeyId>,
 	/// The replicas that a recovery key made owner devices, the newest first.
 	joins: Vec<RecoveryJoin>,
 	wait: u32,
@@ -170,7 +172,9 @@ impl Inner {
 					log.empty();
 				}
 			}
-			mailbox.owners.forget(now);
+			if mailbox.owners.forget(now) {
+				mailbox.keep_recovery();
+			}
 			for log in mailbox.logs.values_mut() {
 				log.removed.retain(|_, (until, _)| *until > now);
 			}
@@ -237,6 +241,29 @@ impl Mailbox {
 		for log in self.logs.values_mut() {
 			let Log { list, added, .. } = log;
 			added.retain(|by, _| self.owners.stands(by) || list.contains(by));
+		}
+	}
+
+	/// Takes away the recovery keys where neither the device that gave the key first nor the
+	/// one that set the file may set the owner devices, and with the last one the file.
+	fn keep_recovery(&mut self) {
+		let Some((copy, by)) = &mut self.recovery else {
+			return;
+		};
+		let (owners, first) = (&self.owners, &mut self.recovery_first);
+		copy.keys.retain(|key| {
+			if first.get(key).is_some_and(|first| owners.may_set(first)) {
+				return true;
+			}
+			if owners.may_set(by) {
+				first.insert(*key, *by);
+				return true;
+			}
+			first.remove(key);
+			false
+		});
+		if copy.keys.is_empty() {
+			self.recovery = None;
 		}
 	}
 
@@ -621,6 +648,7 @@ impl Mailboxes for MemoryMailboxes {
 				owners: OwnerDevices::opened_by(key),
 				opened: now,
 				recovery: None,
+				recovery_first: BTreeMap::new(),
 				joins: Vec::new(),
 				wait,
 				logs: BTreeMap::new(),
@@ -792,6 +820,7 @@ impl Mailboxes for MemoryMailboxes {
 		let until = mailbox.until(now);
 		mailbox.owners.set(caller.key.id(), owners, until);
 		mailbox.drop_added();
+		mailbox.keep_recovery();
 		inner.drop_passes(id);
 		Ok(Ok(()))
 	}
@@ -801,8 +830,16 @@ impl Mailboxes for MemoryMailboxes {
 		caller: &Caller,
 		copy: Option<&RecoveryCopy>,
 	) -> Result<Decided<()>, MemoryError> {
-		self.lock().mailbox(caller.mailbox)?.recovery =
-			copy.map(|copy| (copy.clone(), caller.key.id()));
+		let mut inner = self.lock();
+		let mailbox = inner.mailbox(caller.mailbox)?;
+		let by = caller.key.id();
+		let before = std::mem::take(&mut mailbox.recovery_first);
+		for key in copy.iter().flat_map(|copy| &copy.keys) {
+			let first = before.get(key).copied();
+			let first = first.filter(|first| mailbox.owners.may_set(first));
+			mailbox.recovery_first.insert(*key, first.unwrap_or(by));
+		}
+		mailbox.recovery = copy.map(|copy| (copy.clone(), by));
 		Ok(Ok(()))
 	}
 
