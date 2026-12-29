@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 
 use crate::common::{TIMEOUT, library, now, pair_with, sync_in_memory};
 use nibkeep_base::EntityId;
+use nibkeep_model::{Name, Value, fields};
 use nibkeep_node::{
-	CopyState, Library, NetworkOptions, PairingCode, answer, resolved_path, sync_with_others,
+	CopyState, Edit, Library, NetworkOptions, NodeError, PairingCode, answer, resolved_path,
+	sync_with_others,
 };
 use nibkeep_std::CONTENT;
 use nibkeep_testkit::TestRng;
@@ -228,6 +230,57 @@ fn a_file_synced_from_another_device_checks_out_there_and_its_edits_come_back() 
 	// The desk's checkout ended, and the laptop's is the only one, on the laptop alone.
 	nibkeep_testkit::assert_empty!(desk.checkouts(personal).expect("lists"));
 	assert_eq!(laptop.checkouts(personal).expect("lists").len(), 1);
+}
+
+#[test]
+fn a_file_whose_name_windows_reads_as_another_path_is_checked_out_nowhere_there() {
+	let mut rng = TestRng::new("checkouts odd names");
+	let (mut laptop, _desk, file) = paired_with_a_file("checkouts odd names", &mut rng);
+	let personal = laptop.personal_space();
+	let out = folder("checkouts odd names, out");
+	fs::write(out.join("notes.txt"), "Mine.\n").expect("writes");
+	let mut at = now() + 100_000;
+	for name in ["C:nibkeep-odd.txt", "notes.txt:hidden", "NUL.txt", "end."] {
+		at += 1_000;
+		let named = vec![Edit::Set(fields::NAME, vec![Value::Name(Name::new(name))])];
+		laptop
+			.edit_entity(personal, file, named, &common::today(), at, &mut rng)
+			.expect("renames");
+		let checked_out = laptop.checkout(personal, file, &out, at + 500, &mut rng);
+		if cfg!(windows) {
+			let refused = matches!(&checked_out, Err(NodeError::NotAFileName(of)) if of == name);
+			assert!(refused, "{name}: {checked_out:?}");
+		} else {
+			assert_eq!(checked_out.expect("checks out").path, out.join(name));
+		}
+		// A copy to view goes by a name that every system takes.
+		let view = laptop
+			.view_copy(personal, file, &out, at + 600)
+			.expect("views");
+		assert!(view.starts_with(&out), "{name}: {}", view.display());
+		assert_eq!(read(&view), "Milk, eggs, bread.\n");
+	}
+	assert_eq!(read(&out.join("notes.txt")), "Mine.\n");
+}
+
+#[test]
+fn a_file_named_as_git_s_or_nibkeep_s_own_is_checked_out_into_no_folder() {
+	let mut rng = TestRng::new("checkouts own names");
+	let (mut laptop, _desk, file) = paired_with_a_file("checkouts own names", &mut rng);
+	let personal = laptop.personal_space();
+	let out = folder("checkouts own names, out");
+	let mut at = now() + 100_000;
+	for name in [".git", ".nib", ".GIT", "GIT~1", ".nib."] {
+		at += 1_000;
+		let named = vec![Edit::Set(fields::NAME, vec![Value::Name(Name::new(name))])];
+		laptop
+			.edit_entity(personal, file, named, &common::today(), at, &mut rng)
+			.expect("renames");
+		let checked_out = laptop.checkout(personal, file, &out, at + 500, &mut rng);
+		let refused = matches!(&checked_out, Err(NodeError::NotAFileName(of)) if of == name);
+		assert!(refused, "{name}: {checked_out:?}");
+		assert_eq!(fs::read_dir(&out).expect("lists").count(), 0, "{name}");
+	}
 }
 
 #[test]

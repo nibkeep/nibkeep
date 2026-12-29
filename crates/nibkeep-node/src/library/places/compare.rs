@@ -25,12 +25,10 @@ use super::saves::{FoundEdit, is_kept};
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
 use super::walk::{Found, FoundKind, Number, Walked, glance, is_passing, look, nanos, walk};
-use super::write::{Place, aside_path};
+use super::write::{Place, aside_path, rename_within};
 use super::{Change, PlaceChange, PlaceClash, PlaceConflict, Purged, layout};
 use crate::NodeError;
 use crate::library::Library;
-use crate::library::checkouts::sync_folder_of;
-use crate::rename::rename_new;
 
 /// Looks at the paths on the disk that the space or the index holds and that the walk did not
 /// reach, as where a `.nibignore` came to name them, name by name as their folders list them;
@@ -110,13 +108,7 @@ fn bring_back_aside(
 		let went = goes.into_iter().find(|(_, to)| {
 			let source = place.root.join(&aside_at);
 			let target = place_for_new(place.root, to, place.apart);
-			target.is_ok_and(|target| {
-				let went = rename_new(&source, &target).is_ok();
-				if went {
-					sync_folder_of(&target);
-				}
-				went
-			})
+			target.is_ok_and(|target| rename_within(place.root, &source, &target).is_ok())
 		});
 		let Some((now, to)) = went else {
 			let why = "a pull that was cut short left it aside, and something is in its place";

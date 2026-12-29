@@ -24,10 +24,10 @@ use super::index::{
 };
 use super::layout::{Layout, is_at_or_within, is_within, on_disk, renamed};
 use super::locate::{
-	Blocked, Located, goes_through_folders, located, place_for_new, places_for_new,
+	Blocked, IN_ITS_PLACE, Located, goes_through_folders, located, place_for_new, places_for_new,
 };
 use super::own::{is_link_to, link_to};
-use super::paths::{ASIDE, fits_this_system, is_reserved, is_temporary};
+use super::paths::{ASIDE, is_reserved, is_temporary};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
 use super::state::{Current, folders_between, joined, split, stayed};
@@ -1386,13 +1386,7 @@ pub(super) fn make_at(
 	path: &str,
 	make: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
-	if !path.split('/').all(fits_this_system) {
-		return Err("this system cannot write its name".to_owned());
-	}
-	let target = place_for_new(place.root, path, place.apart).map_err(|why| match why {
-		Blocked::Taken => IN_ITS_PLACE.to_owned(),
-		Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
-	})?;
+	let target = place_for_new(place.root, path, place.apart).map_err(Blocked::why)?;
 	if let Some(above) = target.parent() {
 		make_folders(above).map_err(|error| error.to_string())?;
 	}
@@ -2010,31 +2004,17 @@ impl Library {
 		place: Place<'_>,
 		(folder, names): (&str, &[&str]),
 	) -> Result<(PathBuf, Vec<Result<PathBuf, String>>), String> {
-		const NO_NAME_HERE: &str = "this system cannot write its name";
-		let blocked = |why| match why {
-			Blocked::Taken => IN_ITS_PLACE.to_owned(),
-			Blocked::Unsafe => "its way goes through a link, or into the library".to_owned(),
-		};
-		if !(folder.is_empty() || folder.split('/').all(fits_this_system)) {
-			return Err(NO_NAME_HERE.to_owned());
-		}
-		let find = || places_for_new(place.root, (folder, names), place.apart).map_err(blocked);
-		let (at, targets) = find()?;
+		let find = || places_for_new(place.root, (folder, names), place.apart);
+		let (at, targets) = find().map_err(Blocked::why)?;
 		if fs::symlink_metadata(&at).is_err() {
 			make_folders(&at).map_err(|error| error.to_string())?;
 			// What made the folders may have raced a link into them.
-			if find()? != (at.clone(), targets.clone()) {
+			if find().map_err(Blocked::why)? != (at.clone(), targets.clone()) {
 				return Err(THROUGH_A_LINK.to_owned());
 			}
 		}
-		let targets = (names.iter().zip(targets))
-			.map(|(name, target)| {
-				if fits_this_system(name) {
-					target.map_err(blocked)
-				} else {
-					Err(NO_NAME_HERE.to_owned())
-				}
-			})
+		let targets = (targets.into_iter())
+			.map(|target| target.map_err(|why| why.why().to_owned()))
 			.collect();
 		Ok((at, targets))
 	}
@@ -2200,9 +2180,6 @@ pub(super) fn make_folders(folder: &Path) -> io::Result<()> {
 /// Why a copy was not written where a link is on its way.
 const THROUGH_A_LINK: &str = "its way goes through a link";
 
-/// Why a copy was not written or moved where something else is.
-const IN_ITS_PLACE: &str = "something is in its place";
-
 /// Why a copy could not be put in its place, which must be free.
 pub(super) fn not_placed(error: &io::Error) -> String {
 	match error.kind() {
@@ -2214,8 +2191,10 @@ pub(super) fn not_placed(error: &io::Error) -> String {
 /// Moves what is at `temporary`, beside a copy, to the path `to` of the folder, which must be
 /// free: never through a link, into the library, nor onto something.
 fn move_into_place(place: Place<'_>, temporary: &Path, to: &str) -> Result<(), String> {
-	let blocked = |_| IN_ITS_PLACE.to_owned();
-	let target = place_for_new(place.root, to, place.apart).map_err(blocked)?;
+	let target = place_for_new(place.root, to, place.apart).map_err(|why| match why {
+		Blocked::Unwritable => why.why(),
+		Blocked::Taken | Blocked::Unsafe => IN_ITS_PLACE,
+	})?;
 	if let Some(parent) = target.parent() {
 		make_folders(parent).map_err(|error| error.to_string())?;
 	}
@@ -2223,13 +2202,19 @@ fn move_into_place(place: Place<'_>, temporary: &Path, to: &str) -> Result<(), S
 	if place_for_new(place.root, to, place.apart).as_ref() != Ok(&target) {
 		return Err(IN_ITS_PLACE.to_owned());
 	}
-	rename_new(temporary, &target).map_err(|error| not_placed(&error))?;
-	// A link that came in place of a folder on its way took it elsewhere.
-	if !goes_through_folders(place.root, &target) {
-		let _ = rename_new(&target, temporary);
-		return Err(IN_ITS_PLACE.to_owned());
+	rename_within(place.root, temporary, &target).map_err(|error| not_placed(&error))
+}
+
+/// Renames what is at `source` to `target` in the place `root`, where nothing is, and saves the
+/// folder that holds it then; back again if a link that came in place of a folder on its way
+/// took it elsewhere, as if something were in its place.
+pub(super) fn rename_within(root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+	rename_new(source, target)?;
+	if !goes_through_folders(root, target) {
+		let _ = rename_new(target, source);
+		return Err(io::ErrorKind::AlreadyExists.into());
 	}
-	sync_folder_of(&target);
+	sync_folder_of(target);
 	Ok(())
 }
 

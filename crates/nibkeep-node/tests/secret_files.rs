@@ -406,6 +406,33 @@ fn a_secret_file_has_no_checkouts_and_its_saved_copies_are_not_recorded() {
 }
 
 #[test]
+fn a_secret_file_whose_name_windows_reads_as_another_path_is_saved_nowhere_there() {
+	let mut rng = TestRng::new("secret files odd names");
+	let (directory, mut library, login) = with_secrets("secret files odd names", &mut rng);
+	let added = add_scan(&mut library, &[login], now() + 1_000, &mut rng);
+	let personal = library.personal_space();
+	let folder = directory.join("saved");
+	std::fs::create_dir(&folder).expect("makes a folder");
+	std::fs::write(folder.join("notes.txt"), "Mine.\n").expect("writes");
+	let mut at = now() + 2_000;
+	for name in ["C:nibkeep-odd.pdf", "notes.txt:hidden", "NUL.pdf", "end."] {
+		at += 1_000;
+		let named = Value::Name(nibkeep_model::Name::new(name));
+		let named = vec![Edit::Set(nibkeep_model::fields::NAME, vec![named])];
+		library
+			.edit_entity(personal, added.file, named, &today(), at, &mut rng)
+			.expect("renames");
+		let saved = library.save_secret_file(personal, added.file, &folder);
+		if cfg!(windows) {
+			let refused = matches!(&saved, Err(NodeError::NotAFileName(of)) if of == name);
+			assert!(refused, "{name}: {saved:?}");
+		} else {
+			assert_eq!(saved.expect("saves"), folder.join(name));
+		}
+	}
+}
+
+#[test]
 fn a_device_without_the_secrets_holds_a_secret_file_sealed_until_it_is_given_them() {
 	let mut rng = TestRng::new("secret file elsewhere");
 	let (_, mut laptop, login) = with_secrets("secret file elsewhere laptop", &mut rng);

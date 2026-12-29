@@ -915,6 +915,56 @@ fn a_clone_is_never_made_through_a_link_nor_into_git_s_folders() {
 	}
 }
 
+/// Names that Linux and macOS take, and Windows reads as another path: a drive's own folder in
+/// place of the place's, a part of another file, a device, and a name without its end.
+const ODD_NAMES: [&str; 5] = [
+	"C:nibkeep-odd-clone",
+	"in/C:nibkeep-odd-clone",
+	"notes.md:hidden",
+	"NUL",
+	"end.",
+];
+
+#[test]
+fn a_repository_whose_name_windows_reads_as_another_path_is_not_cloned_there() {
+	let mut one = One::new("place git odd names", &[ORIGIN]);
+	let personal = one.library.personal_space();
+	let at = now() + 4_000;
+	let inside = make_folder(&mut one.library, (one.folder, "in"), at, &mut one.rng);
+	for path in ODD_NAMES {
+		let (home, name) = match path.split_once('/') {
+			Some((_, name)) => (inside, name),
+			None => (one.folder, path),
+		};
+		let [home, name] = placed(home, name);
+		let remote = Value::Text("origin https://example.com/x.git".to_owned());
+		one.library
+			.create_entity(
+				personal,
+				&[nibkeep_std::GIT_REPOSITORY],
+				vec![home, name, (nibkeep_std::GIT_REMOTE, remote)],
+				now() + 5_000,
+				&mut one.rng,
+			)
+			.expect("records");
+	}
+	let to_clone = one
+		.library
+		.repositories_to_clone(personal, one.folder)
+		.expect("lists");
+	// Each is told, with why it cannot be cloned here, if it cannot.
+	for path in ODD_NAMES {
+		let to = to_clone
+			.iter()
+			.find(|to| to.path == path)
+			.unwrap_or_else(|| panic!("{path} is listed: {to_clone:?}"));
+		let why = cfg!(windows).then_some("this system cannot write its name");
+		assert_eq!(to.refused.as_deref(), why, "{path}");
+		let place = one.library.prepare_clone(personal, one.folder, to);
+		assert_eq!(place.is_err(), cfg!(windows), "{path}: {place:?}");
+	}
+}
+
 #[test]
 fn a_repository_added_elsewhere_is_listed_after_an_update_and_one_deleted_elsewhere_stays() {
 	let mut two = Two::new("place git elsewhere", &[ORIGIN]);
