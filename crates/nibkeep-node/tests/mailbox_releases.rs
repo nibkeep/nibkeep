@@ -5,6 +5,7 @@
 //!
 //! [Sync, section 8]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use nibkeep_base::{ChangeId, Hash, MailboxId};
@@ -20,7 +21,7 @@ use nibkeep_sync::{Holder as _, Holding};
 use nibkeep_testkit::TestRng;
 
 use crate::common::devices::{Devices, bytes};
-use crate::common::now;
+use crate::common::{now, plant_blob_key};
 use crate::mailboxes::{mailbox_link, open, through_mailboxes};
 use crate::packs::edit;
 use crate::versions::File;
@@ -159,7 +160,8 @@ impl Person {
 	fn blobs_there(&mut self) -> usize {
 		let personal = self.devices.personal();
 		let (_, blobs) = self.known(0);
-		(blobs.iter())
+		// One may have several keys.
+		(blobs.iter().collect::<BTreeSet<_>>().into_iter())
 			.filter(|sealed| {
 				let held = self.store.blob(self.mailbox, personal, sealed);
 				held.expect("reads").is_some()
@@ -240,6 +242,50 @@ fn a_mailbox_lets_go_of_what_a_pack_replaced_and_a_new_device_reads_every_versio
 	assert_eq!(file.held_on(&person.devices, phone), all());
 	assert_eq!(person.releases(phone), (0, 0));
 	assert_eq!(person.devices.blobs(phone), 2);
+}
+
+/// A device that may only read the space makes keys that call a photo, and what the newest
+/// version is read from, versions that the pack gives. Neither the mailbox nor the NAS lets
+/// them go.
+#[test]
+fn a_mailbox_keeps_what_forged_keys_call_a_packed_version() {
+	let mut person = Person::new("releases, forged keys", &["laptop"], DEFAULT_KEPT);
+	let laptop = 1;
+	let photo = bytes(9, 3_000);
+	let (_, content) = person.devices.add(0, "photo.jpg", &photo);
+	let of_photo = person.devices.sealed(0);
+	let mut file = File::new(&mut person.devices, 0, "forged keys.bin", bytes(1, 4_500));
+	edit(&mut person.devices, &mut file, VERSIONS);
+	for device in [0, laptop] {
+		person.sync(device);
+	}
+	let before = person.blobs_there();
+	assert_eq!(person.devices.tend(0).made.len(), 1);
+	let needed: Vec<Hash> = person.devices.sealed(0).into_iter().collect();
+	let personal = person.devices.personal();
+	let claimed = [0, 1].map(|version: usize| Hash::of(&file.versions[version]));
+	person.devices.while_closed(0, |folder, unlocker, rng| {
+		for &sealed in &needed {
+			for claimed in claimed {
+				let key = rng.key();
+				let forged = (claimed, key);
+				plant_blob_key(folder, unlocker, personal, (sealed, None), forged, rng);
+			}
+		}
+	});
+	assert!(of_photo.iter().all(|sealed| needed.contains(sealed)));
+	person.releases(0);
+	person.sync(laptop);
+	person.devices.advance(WAIT);
+	for device in [0, laptop, 0] {
+		person.sync(device);
+		person.devices.tend(device);
+	}
+	assert_eq!(person.blobs_there(), before + 1, "all, with the pack");
+	let phone = person.newcomer();
+	assert_eq!(file.held_on(&person.devices, phone), all());
+	let read = person.devices.libraries[phone].file_content(personal, &content, u64::MAX);
+	assert_eq!(read.expect("reads"), Some(photo));
 }
 
 #[test]

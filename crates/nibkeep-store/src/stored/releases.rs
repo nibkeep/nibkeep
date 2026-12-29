@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
-use nibkeep_log::SpaceKeys;
+use nibkeep_log::{SaidOfBlob, SpaceKeys};
 use nibkeep_model::Operation;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, PACK};
@@ -49,7 +49,8 @@ impl Packs<'_> {
 	}
 
 	/// Whether nothing needs a sealed blob, as far as this replica can tell: a pack gives the
-	/// versions that it was there for, or a purge took them.
+	/// versions that it was there for, or a purge took them. Not so where its keys disagree on
+	/// what it holds.
 	///
 	/// # Errors
 	///
@@ -59,8 +60,8 @@ impl Packs<'_> {
 		if !log.has_blob_key(sealed)? {
 			return Ok(true);
 		}
-		match log.opened_blob_key(sealed, self.keys)? {
-			Some(key) if !key.is_secret() => self.is_spare(&key.content),
+		match log.said_of_blob(sealed, self.keys)? {
+			SaidOfBlob::One(key) if !key.is_secret() => self.is_spare(&key.content),
 			_ => Ok(false),
 		}
 	}

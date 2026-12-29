@@ -148,6 +148,8 @@ A replica reads a content from any of these that it holds:
 
 Whichever it reads, it checks the whole content against the hash that the version states. Only a reader that reads a part of a blob relies on the blob's own tags ([Cryptography](crypto.md#6-sealed-blobs)). A source that does not give the content counts as holding nothing.
 
+Any device that may edit the space can state a content beside a recipe, or in a pack, that gives something else. So a replica goes by a pack that it read back before it goes by a recipe. Where several recipes may give the content, or packs that it did not read back yet, it reads each whole and takes the first that gives the content. It may bound that work. Then it takes one that it did not check, and a reader of the whole content finds out.
+
 **Recipes.** A recipe says how a content is put together. It is the CBOR array `[contents, pieces]`:
 
 | Item | Content |
@@ -189,7 +191,7 @@ A pack of another number than `1`, or whose array or lists do not read so, holds
 
 A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](crypto.md#6-sealed-blobs)). Its wrapped key is saved in the transaction that saves the change that states it.
 
-**Reading a pack back.** A replica that holds a pack finds out once which of the versions that it covers *come back* from it: those for which it gives a content with the length and the hash that the version states. Where the replica holds a recipe of the version and the blobs that it names, and found once that these hold the contents that their keys claim, it may compare the two piece by piece instead of hashing the version. It hashes at most 64 GiB for one pack, and may bound the work of comparing as well. A version that did not come back, or was not looked at, keeps its other sources on that replica, whatever the pack's statement says.
+**Reading a pack back.** A replica that holds a pack finds out once which of the versions that it covers *come back* from it: those for which it gives a content with the length and the hash that the version states. Where the replica recorded the version itself, holds its recipe and the blobs that this names, and found once that these hold the contents that their keys claim, it may compare the two piece by piece instead of hashing the version. It hashes a version that another device recorded, as that device's recipe may give something else. It hashes at most 64 GiB for one pack, and may bound the work of comparing as well. A version that did not come back, or was not looked at, keeps its other sources on that replica, whatever the pack's statement says.
 
 **What a pack makes spare.** On a replica that holds a pack and read it back, these are *spare*:
 
@@ -197,7 +199,7 @@ A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](cryp
 - a blob that was there for such versions alone: it holds the content of one, or new text made for one;
 - a pack, if some versions came back from it, and each of them also came back from a pack that goes before it, for every file that states it. Packs of a file go in the order of how many versions they cover, most first, then of their content hashes, smallest first.
 
-But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. What an origin or a checkout says that a plain copy held, or a thumbnail that it was made of, only names a content, and needs none. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
+But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. What an origin or a checkout says that a plain copy held, or a thumbnail that it was made of, only names a content, and needs none. Nor is one whose keys disagree on what it holds. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
 
 A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back.
 
@@ -219,6 +221,8 @@ A person may also purge some versions of a file and keep the others, as after a 
 
 - one pack for the old versions of a file, in a change that comes before the purge. It may hold versions that another pack covers too;
 - a blob for a version that is current or the only one, or whose content something else than a file's version states.
+
+A recipe that takes nothing from what the purge destroys counts as a source only once the replica read the version whole by it, as another device may have stated the version beside a recipe that gives something else. The replica may bound that work, and then makes a source.
 
 Text that another version also holds is not only in what was purged, so it stays.
 

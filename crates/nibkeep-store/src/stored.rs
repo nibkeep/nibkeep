@@ -15,7 +15,7 @@ use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_co
 use nibkeep_files::Touched;
 use nibkeep_log::{
 	BlobKey, ChangeId, History, Kept, KeyOf, Kind, Log, LogError, Parcel, Payload, RULES, Received,
-	SealedPayload, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	SaidOfBlob, SealedPayload, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, TypeName, Value, fields};
@@ -2347,6 +2347,18 @@ impl StoredLog {
 	/// Returns an error if the log file cannot be read.
 	pub fn content_of_sealed(&self, sealed: &Hash) -> Result<Option<Hash>, StoreError> {
 		self.log.content_of_sealed(sealed, &*self.known_keys()?)
+	}
+
+	/// Whether all keys of a sealed blob say that it holds this content, and none that it is a
+	/// secret.
+	fn is_said_to_hold(
+		&self,
+		sealed: &Hash,
+		content: &Hash,
+		keys: &SpaceKeys,
+	) -> Result<bool, StoreError> {
+		let said = self.log.said_of_blob(sealed, keys)?;
+		Ok(matches!(said, SaidOfBlob::One(key) if !key.is_secret() && key.content == *content))
 	}
 
 	/// The ordinary keys of a content, by the sealed hash of the blob of each, held or not.

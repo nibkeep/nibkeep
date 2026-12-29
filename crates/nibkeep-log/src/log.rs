@@ -19,6 +19,7 @@ use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restores, SealedPayload,
 	SealedRecipe, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
+pub use blob_keys::SaidOfBlob;
 use blob_keys::SecretBlobs;
 pub use governance::Review;
 

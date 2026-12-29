@@ -257,7 +257,11 @@ impl Library {
 		sealed: &Hash,
 	) -> Result<Option<(Hash, bool)>, NodeError> {
 		let open = self.space(space)?;
-		let key = open.stored.log().opened_blob_key(sealed, &open.keys)?;
+		let log = open.stored.log();
+		let key = match log.blob_key_as(sealed, true, &open.keys)? {
+			None => log.blob_key_as(sealed, false, &open.keys)?,
+			secret => secret,
+		};
 		Ok(key.map(|key| (key.content, key.is_secret())))
 	}
 

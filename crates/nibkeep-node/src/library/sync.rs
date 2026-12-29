@@ -25,7 +25,7 @@ use nibkeep_governance::{
 use nibkeep_keys::{
 	CompartmentKey, KeyFile, NewProtection, ReplicaKeys, SealedSecrets, SecretsKeys, SpaceKeyMap,
 };
-use nibkeep_log::{ChangeId, LogError, Parcel, Received, WrappedBlobKey, WrappedKey};
+use nibkeep_log::{ChangeId, LogError, Parcel, Received, SaidOfBlob, WrappedBlobKey, WrappedKey};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_store::{Going, PartBytes, StoreError, log_path};
 use nibkeep_sync::{Challenge, Holder, Holding, Peer, Sponsoring};
@@ -1121,9 +1121,10 @@ impl Syncing<'_> {
 				continue;
 			}
 			// A blob whose content this replica cannot tell, as a secret file's while the
-			// secrets are locked, is kept, as every secret file is.
-			let key = (log.opened_blob_key(&sealed, &open.keys)?).filter(|key| !key.is_secret());
-			if let Some(key) = key {
+			// secrets are locked, or one whose keys disagree, is kept, as every secret file is.
+			if let SaidOfBlob::One(key) = log.said_of_blob(&sealed, &open.keys)?
+				&& !key.is_secret()
+			{
 				let content = key.content;
 				if !keeps.keeps(&content) && !is_aside {
 					self.unkept.insert((space, sealed));

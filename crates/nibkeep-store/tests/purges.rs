@@ -8,7 +8,7 @@ use nibkeep_log::History as _;
 use nibkeep_store::{StoreError, StoredLog};
 
 use crate::blobs::{Device, start};
-use crate::packs::{hand_over, packs};
+use crate::packs::{hand_over, packs, state_falsely};
 use crate::versions::{File, page};
 
 impl Device {
@@ -161,6 +161,35 @@ fn versions_read_from_a_purged_blob_go_into_a_pack_and_the_newest_is_sealed_whol
 	assert_eq!(read(&phone, &stored, &versions), all_but(5, &[0]));
 	// A pack, and the newest version.
 	assert_eq!(stored.sealed_blobs().expect("lists").len(), 2);
+}
+
+/// What another file's recipe and pack say that they give is no source of a version that a
+/// purge takes the source of.
+#[test]
+fn a_version_that_only_another_file_says_it_gives_gets_a_source() {
+	for reads_back in [false, true] {
+		let mut phone = Device::new(&format!("purges false {reads_back}"));
+		let mut stored = phone.open();
+		let (_, versions, statements) = edited(&mut phone, &mut stored, 5);
+		let mut laptop = phone.another(&format!("purges false {reads_back}, infected"));
+		let mut there = laptop.open();
+		hand_over(&stored, (&laptop, &mut there), |_| true);
+		for before in [true, false] {
+			let than = (before, statements[2]);
+			state_falsely(&mut laptop, &mut there, versions[2].as_bytes(), than);
+		}
+		hand_over(&there, (&phone, &mut stored), |_| true);
+		if reads_back {
+			phone.take_in(&mut stored);
+		}
+		let contents = [hash(&versions[0])];
+		let left = phone.left_without(&stored, &statements[..1], &contents);
+		let going = (stored.going(&statements[..1], &contents.into(), &phone.keys)).expect("reads");
+		let to_come = (stored.left_by(&going, &phone.keys).expect("reads")).to_come;
+		let needing: BTreeSet<Hash> = left.union(&to_come).copied().collect();
+		assert_eq!(needing, versions[1..].iter().map(|it| hash(it)).collect());
+		assert_eq!(left.contains(&hash(&versions[2])), reads_back);
+	}
 }
 
 /// The changes that state versions.

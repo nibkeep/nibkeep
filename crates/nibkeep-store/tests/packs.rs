@@ -11,7 +11,7 @@ use nibkeep_testkit::noise;
 use nibkeep_versions::Packing;
 use proptest::prelude::*;
 
-use crate::blobs::{Device, start};
+use crate::blobs::{Device, forged_key, forged_text_key, start};
 use crate::versions::{CONTENT, File, page};
 
 /// Whether a device keeps a pack, whatever its length.
@@ -31,7 +31,11 @@ impl Device {
 
 	pub(crate) fn take_in(&self, stored: &mut StoredLog) -> usize {
 		(stored
-			.take_in_packs(&self.keys, KEEPS, (u64::MAX, ON))
+			.take_in_packs(
+				(self.author.verifying_key().id(), &self.keys),
+				KEEPS,
+				(u64::MAX, ON),
+			)
 			.expect("reads"))
 		.len()
 	}
@@ -262,6 +266,225 @@ fn a_replica_judges_what_goes_by_the_packs_that_it_may_lack() {
 	assert_eq!(agrees(&there, false), [true]);
 }
 
+/// The blobs that the packs in a mailbox or on a backup make spare there, and those of `sealed`
+/// that this replica agrees to let go, as if each were there.
+fn goes_elsewhere(
+	(device, stored): (&Device, &StoredLog),
+	sealed: &[Hash],
+) -> (BTreeSet<Hash>, BTreeSet<Hash>) {
+	let mut spare = BTreeSet::new();
+	for packs in [
+		stored.packs_in_mailbox(&|_| true, &device.keys),
+		stored.packs_elsewhere(&|_| true, &device.keys),
+	] {
+		spare.extend(packs.spare().expect("reads").blobs.into_keys());
+	}
+	let packs = stored.packs_supposing(&|_| true, &device.keys);
+	let agreed = (sealed.iter().copied())
+		.filter(|sealed| packs.lets_blob_go(sealed).expect("reads"))
+		.collect();
+	(spare, agreed)
+}
+
+/// States a file of `device` whose second version, an old one, has the hash of `claimed` and the bytes of
+/// something else as long, by its recipe and by a pack of the file: as an infected device that
+/// may edit the space can. The statement of that version comes `before` this one, or after it.
+pub(crate) fn state_falsely(
+	device: &mut Device,
+	stored: &mut StoredLog,
+	claimed: &[u8],
+	(before, than): (bool, StatementId),
+) {
+	use nibkeep_versions::{Piece, Recipe};
+	let mut file = device.file();
+	let garbage = noise(&format!("garbage {before}"), claimed.len());
+	let mut changes = vec![device.save(stored, &mut file, &garbage).id()];
+	let from = Piece::Taken {
+		content: 0,
+		start: 0,
+		length: claimed.len() as u64,
+	};
+	let recipe = Recipe::new(&[Hash::of(&garbage)], [from]).expect("is one");
+	let id = loop {
+		let id = device.rng.statement_id();
+		if (id < than) == before {
+			break id;
+		}
+	};
+	let value = Value::content_of(Hash::of(claimed), claimed.len() as u64);
+	let version = Statement::new(id, file.entity, CONTENT, value);
+	let (_, first) = file.newest.expect("was saved");
+	let with = (
+		vec![Operation::replace(version, [first])],
+		Some(nibkeep_base::cbor::to_vec(&recipe)),
+	);
+	let stated =
+		stored.commit_with_recipe(&device.author, &device.keys, with, start(), &mut device.rng);
+	changes.push(stated.expect("commits").id());
+	let newest = noise(&format!("newest {before}"), 100);
+	file.newest = Some((Hash::of(claimed), id));
+	let kept = device.import(stored, &newest);
+	(device.state(stored, &mut file, (kept, newest.len()))).expect("commits");
+	let mut packing = Packing::default();
+	let of = || std::io::Cursor::new(garbage.clone());
+	(packing.add(Hash::of(&garbage), of(), None)).expect("adds");
+	packing.add_by_recipe(Hash::of(claimed), &recipe);
+	let mut pack = Vec::new();
+	let mut reader = packing.finish().reader(vec![of()]).expect("reads");
+	std::io::Read::read_to_end(&mut reader, &mut pack).expect("reads");
+	let value = Value::content_of(device.import(stored, &pack), pack.len() as u64);
+	let holds = nibkeep_files::holding(changes);
+	let statement = Statement::new(device.rng.statement_id(), file.entity, PACK, value)
+		.with_qualifiers(Qualifiers::new().with(HOLDS, holds));
+	let operations = vec![Operation::assert(statement)];
+	(stored.commit(
+		&device.author,
+		&device.keys,
+		operations,
+		start(),
+		&mut device.rng,
+	))
+	.expect("commits");
+}
+
+/// Files of an infected device's say that their recipes and packs give a version of another
+/// file, which this replica reads by a recipe. It reads the version all the same, whether or not
+/// it read the packs back, and lets nothing go for them.
+#[test]
+fn a_version_reads_whatever_another_file_says_gives_it() {
+	let mut phone = Device::new("packs false");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let versions = phone.edit(&mut stored, &mut file, ("the page", 60));
+	let ids = contents_stated(&stored, file.entity);
+	let mut laptop = phone.another("packs false, infected");
+	let mut there = laptop.open();
+	hand_over(&stored, (&laptop, &mut there), |_| true);
+	let version = versions[2].as_bytes();
+	for before in [true, false] {
+		state_falsely(&mut laptop, &mut there, version, (before, ids[2]));
+	}
+	for reads_back in [false, true] {
+		hand_over(&there, (&phone, &mut stored), |_| true);
+		if reads_back {
+			assert_eq!(phone.take_in(&mut stored), 2);
+			assert_eq!(stored.packs_giving(&Hash::of(version)).expect("reads"), []);
+		}
+		for version in &versions {
+			phone.read(&stored, version.as_bytes()).expect("opens");
+		}
+	}
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	phone.spare(&mut stored);
+	for stored in phone.now_and_later(stored) {
+		for version in &versions {
+			phone.read(&stored, version.as_bytes()).expect("opens");
+		}
+	}
+}
+
+/// Any device of a space makes a key that says anything of any blob. So a blob goes from
+/// nowhere, unread, on the word of one key of several.
+#[test]
+fn a_blob_whose_keys_disagree_goes_from_nowhere() {
+	let mut phone = Device::new("packs and forged keys");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let versions = phone.edit(&mut stored, &mut file, ("the page", 60));
+	// Another file, whose only version is read from new text of its own beside its first one.
+	let mut other = phone.file();
+	let first = noise("another file", 90_000);
+	phone.save(&mut stored, &mut other, &first);
+	let line = noise("its new line", 40_000);
+	let mut second = first.clone();
+	second.splice(50_000..50_000, line.iter().copied());
+	phone.save(&mut stored, &mut other, &second);
+	let mut note = phone.file();
+	phone.save(&mut stored, &mut note, b"a note");
+	phone.pack(&mut stored, &file).expect("makes one");
+	phone.take_in(&mut stored);
+	let (spare, _) = goes_elsewhere((&phone, &stored), &[]);
+	let &gone = spare.first().expect("one goes");
+	let sealed_of = |stored: &StoredLog, content: &[u8]| {
+		let keys = (stored.log()).ordinary_blob_keys(&Hash::of(content), &phone.keys);
+		keys.expect("reads")[0].clone()
+	};
+	let texts = (stored.log().texts_of(&Hash::of(&second), &phone.keys)).expect("reads");
+	let [(text, text_key)] = &texts[..] else {
+		panic!("one new text: {texts:?}");
+	};
+	let (whole, whole_key) = sealed_of(&stored, &first);
+	let (noted, _) = sealed_of(&stored, b"a note");
+	let needed = [*text, whole, noted];
+	let nothing = BTreeSet::new();
+	assert_eq!(
+		goes_elsewhere((&phone, &stored), &needed),
+		(spare.clone(), nothing.clone())
+	);
+
+	// They say that the pack gives what these blobs hold.
+	let packed = Hash::of(versions[0].as_bytes());
+	let mut rng = nibkeep_testkit::TestRng::new("packs and forged keys, forged");
+	let mut forged = Vec::new();
+	for sealed in needed {
+		let key = forged_key(&phone, (sealed, packed), rng.key(), &mut rng);
+		forged.push((sealed, key));
+	}
+	let whole_text = (*text, text_key.content);
+	let key = forged_key(&phone, whole_text, text_key.key.clone(), &mut rng);
+	forged.push((*text, key));
+	let of = |of: &Hash, content| (*of, content, Some(packed));
+	let text_of = |sealed: &Hash, key: &nibkeep_log::BlobKey, rng: &mut _| {
+		forged_text_key(&phone, of(sealed, key.content), key.key.clone(), rng)
+	};
+	forged.push((*text, text_of(text, text_key, &mut rng)));
+	forged.push((whole, text_of(&whole, &whole_key, &mut rng)));
+	for forged_first in [false, true] {
+		for (sealed, wrapped) in &forged {
+			let laptop = phone.another(&format!("packs and forged keys, laptop {forged_first}"));
+			let mut there = laptop.open();
+			if forged_first {
+				(there.receive_blob_key(*sealed, wrapped.clone(), &laptop.keys)).expect("takes it");
+			}
+			hand_over(&stored, (&laptop, &mut there), |_| true);
+			(there.receive_blob_key(*sealed, wrapped.clone(), &laptop.keys)).expect("takes it");
+			laptop.take_in(&mut there);
+			assert_eq!(
+				goes_elsewhere((&laptop, &there), &needed),
+				(spare.clone(), nothing.clone())
+			);
+			let here = there.packs(&laptop.keys).spare().expect("reads").blobs;
+			assert!(!here.contains_key(sealed), "nor from here");
+			let removed = there.remove_spare_blobs(&laptop.keys, &needed);
+			assert_eq!(removed.expect("removes none"), []);
+			for content in [&first[..], &second, b"a note"] {
+				laptop.read(&there, content).expect("opens");
+			}
+		}
+	}
+
+	// Nor one that goes otherwise, while a key of it says something else, or a secret one may.
+	let secrets = phone.secrets();
+	let mut infected = nibkeep_log::Log::new(phone.space, nibkeep_time::Clock::new(3_600_000));
+	(infected.add_secret_blob_key(packed, gone, rng.key(), &secrets, &mut rng)).expect("adds it");
+	let secret = infected
+		.wrapped_blob_keys_of(&gone)
+		.expect("reads")
+		.remove(0);
+	let other = forged_key(&phone, (gone, Hash::of(&first)), rng.key(), &mut rng);
+	for (name, wrapped) in [("secret", secret), ("another", other)] {
+		let laptop = phone.another(&format!("packs and forged keys, {name}"));
+		let mut there = laptop.open();
+		hand_over(&stored, (&laptop, &mut there), |_| true);
+		laptop.take_in(&mut there);
+		assert!((goes_elsewhere((&laptop, &there), &[gone]).1).contains(&gone));
+		(there.receive_blob_key(gone, wrapped, &laptop.keys)).expect("takes it");
+		let (goes, agreed) = goes_elsewhere((&laptop, &there), &[gone]);
+		assert!(!goes.contains(&gone) && agreed.is_empty(), "{name}");
+	}
+}
+
 #[test]
 fn later_versions_get_a_pack_of_their_own() {
 	let mut phone = Device::new("packs several");
@@ -328,7 +551,11 @@ fn a_replica_that_comes_later_needs_no_recipes_once_it_has_the_pack() {
 		!packs.contains(content)
 	});
 	let short = |length: Option<u64>| length.is_some_and(|length| length < made.length);
-	let read = received.take_in_packs(&tablet.keys, &short, (u64::MAX, ON));
+	let read = received.take_in_packs(
+		(tablet.author.verifying_key().id(), &tablet.keys),
+		&short,
+		(u64::MAX, ON),
+	);
 	assert_eq!(read.expect("reads").len(), 0);
 	assert_eq!(incomplete(&received), 0, "it asks nobody for the recipes");
 	assert_eq!(tablet.spare(&mut received), (0, 0));
@@ -361,7 +588,11 @@ fn a_long_pack_is_fetched_while_it_could_make_a_blob_spare() {
 	assert_eq!(longer(&received, made.length - 1), [(pack, true)].into());
 	assert_eq!(laptop.spare(&mut received), (0, 0), "it has none yet");
 	hand_over(&stored, (&laptop, &mut received), |_| true);
-	let whole = received.take_in_packs(&laptop.keys, KEEPS, (made.length / 100, ON));
+	let whole = received.take_in_packs(
+		(laptop.author.verifying_key().id(), &laptop.keys),
+		KEEPS,
+		(made.length / 100, ON),
+	);
 	assert_eq!(whole.expect("reads").len(), 0, "it is left for later");
 	assert_eq!(longer(&received, 0), [(pack, true)].into());
 	assert_eq!(laptop.take_in(&mut received), 1);
@@ -892,7 +1123,11 @@ fn a_pack_that_is_stopped_leaves_nothing() {
 	assert_eq!(stored.log().summaries().expect("reads").len(), changes);
 	phone.pack(&mut stored, &file).expect("makes one");
 	let stop = || true;
-	let read = stored.take_in_packs(&phone.keys, KEEPS, (u64::MAX, &stop));
+	let read = stored.take_in_packs(
+		(phone.author.verifying_key().id(), &phone.keys),
+		KEEPS,
+		(u64::MAX, &stop),
+	);
 	assert_eq!(read.expect("stops").len(), 0);
 	assert_eq!(phone.take_in(&mut stored), 1);
 	phone.spare(&mut stored);

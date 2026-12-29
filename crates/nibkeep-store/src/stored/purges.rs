@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::{Changes as _, PackOf, Start, packs_of, start_of};
-use nibkeep_log::{History as _, KeyOf, Parcel, Payload, SpaceKeys};
+use nibkeep_log::{History as _, KeyOf, Parcel, Payload, SaidOfBlob, SpaceKeys};
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, Statement};
 use nibkeep_std::{CONTENT, PACK};
 use nibkeep_versions::Pack;
 
 use super::StoredLog;
-use super::packs::{By, Which, reads_whole};
+use super::packs::{By, Which, proves};
+use super::versions::MOST_PROVEN;
 use crate::StoreError;
 use crate::file::Writes;
 use crate::gone::LogChanges;
@@ -44,6 +45,11 @@ impl Going {
 		self.contents.extend(other.contents);
 		self.sealed.extend(other.sealed);
 		self
+	}
+
+	/// Whether it takes a sealed blob.
+	pub(super) fn takes(&self, sealed: &Hash) -> bool {
+		self.sealed.contains(sealed)
 	}
 }
 
@@ -160,10 +166,11 @@ impl StoredLog {
 			sealed,
 		};
 		for sealed in &going.sealed {
-			let Some(key) =
-				(log.blob_key_as(sealed, false, keys)?).filter(|key| key.of == KeyOf::Content)
-			else {
-				continue;
+			// A key that another contradicts tells nothing: a content that it alone names would
+			// lose what it is read from.
+			let key = match log.said_of_blob(sealed, keys)? {
+				SaidOfBlob::One(key) if key.of == KeyOf::Content => key,
+				_ => continue,
 			};
 			let copies = self.ordinary_copies(&key.content)?;
 			if copies.iter().all(|copy| going.sealed.contains(copy)) {
@@ -224,19 +231,23 @@ impl StoredLog {
 		candidates.extend(packed.iter().copied());
 		let waiting: BTreeSet<Hash> = self.log.contents_waiting(&PACK, keys);
 		let mut left = Left::default();
+		// What it may still read, to find what gives a content.
+		let mut reads = MOST_PROVEN;
 		for content in candidates {
 			// One of which a sealed copy of its own goes is purged itself: what else states it
 			// has the copies that the purge does not name.
-			let is_purged = going.contents.contains(&content)
-				|| (self.ordinary_copies(&content)?.iter())
-					.any(|sealed| going.sealed.contains(sealed));
+			let mut is_purged = going.contents.contains(&content);
+			for sealed in self.ordinary_copies(&content)? {
+				is_purged |= going.sealed.contains(&sealed)
+					&& self.is_said_to_hold(&sealed, &content, keys)?;
+			}
 			if is_purged || !self.is_stated_beyond(&content, going)? {
 				continue;
 			}
 			let is_packed = packed.contains(&content);
-			let source = match self.source_left(&content, going, is_packed, keys)? {
+			let source = match self.source_left(&content, (going, is_packed), keys, &mut reads)? {
 				Some(Source::ToCome | Source::None)
-					if self.is_in_waiting(&content, &waiting, going)? =>
+					if self.is_in_waiting(&content, &waiting, going, &mut reads)? =>
 				{
 					None
 				}
@@ -305,7 +316,7 @@ impl StoredLog {
 		for id in self.postings().of_field(file, &PACK)? {
 			let stated = self.postings().get(id)?;
 			if let Some(pack) = stated.and_then(|stated| stated.statement.value.as_content())
-				&& (going.statements.contains(&id) || going.contents.contains(&pack))
+				&& (going.contents.contains(&pack) || !self.is_pack_left(id, &pack, going)?)
 			{
 				gone.insert(pack);
 			}
@@ -329,15 +340,18 @@ impl StoredLog {
 	}
 
 	/// What a content that stays is read from once a purge took what it takes: `None` if it
-	/// takes nothing of that.
+	/// takes nothing of that. A recipe counts only once it was read whole, as any device of the
+	/// space may state the content beside one that gives something else: one that would take
+	/// more than `reads` bytes, which this lowers, does not count.
 	fn source_left(
 		&self,
 		content: &Hash,
-		going: &Going,
-		is_packed: bool,
+		(going, is_packed): (&Going, bool),
 		keys: &SpaceKeys,
+		reads: &mut u64,
 	) -> Result<Option<Source>, StoreError> {
 		let (mut loses, mut here, mut known) = (false, false, false);
+		let mut to_read = Vec::new();
 		let mut is_own_here = false;
 		for sealed in self.ordinary_copies(content)? {
 			is_own_here |= self.blobs.has(&sealed);
@@ -375,7 +389,7 @@ impl StoredLog {
 				}
 			}
 			match source {
-				Source::Here => here = true,
+				Source::Here => to_read.push(recipe),
 				Source::ByKey | Source::ToCome => known = true,
 				Source::None => loses = true,
 			}
@@ -389,7 +403,13 @@ impl StoredLog {
 				known = true;
 			}
 		}
-		Ok(loses.then_some(if here {
+		if !loses {
+			return Ok(None);
+		}
+		for recipe in to_read {
+			here = here || self.gives_without(recipe, *content, (going, &mut *reads))?;
+		}
+		Ok(Some(if here {
 			Source::Here
 		} else if is_own_here {
 			Source::ByKey
@@ -416,20 +436,24 @@ impl StoredLog {
 	}
 
 	/// Whether a content comes back from one of the packs `waiting` that the replica holds: those
-	/// that changes state which wait for the purge.
+	/// that changes state which wait for the purge. It reads no more than `reads` bytes, which it
+	/// lowers.
 	fn is_in_waiting(
 		&self,
 		content: &Hash,
 		waiting: &BTreeSet<Hash>,
 		going: &Going,
+		reads: &mut u64,
 	) -> Result<bool, StoreError> {
 		for pack in waiting {
 			let is_here = |sealed: &Hash| !going.sealed.contains(sealed) && self.blobs.has(sealed);
 			if self.ordinary_copies(pack)?.iter().any(is_here)
-				&& let Some(reader) = self.open_packed((pack, None), (content, None))?
-				&& reads_whole(reader, &|| false) == Some(true)
+				&& let Some(mut reader) = self.open_packed((pack, None), (content, None))?
 			{
-				return Ok(true);
+				let length = reader.len();
+				if proves(&mut reader, length, reads) == Some(true) {
+					return Ok(true);
+				}
 			}
 		}
 		Ok(false)
