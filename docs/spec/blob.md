@@ -17,7 +17,7 @@ The side that connects with the ALPN `nibkeep/blob/1` is the *initiator*, the ot
 | `[2, space, reads]` | Reads of the space's sealed blobs: `reads` is an array of 1 to 1,024 `[sealed hash, offset, length]`, where `offset` is the first byte to read, and `length` how many, or `null` for all to the blob's end |
 | `[3, sealed hash, size]` | One blob that follows: its whole size in bytes, then its bytes in messages `[7, bytes]`; `size` is `null` for a blob that does not follow |
 | `[4, space]` | The end of the blobs that follow for one message of reads or offers |
-| `[5, space, offers]` | Offers of the space's sealed blobs: `offers` is an array of 1 to 1,024 `[sealed hash, size]` |
+| `[5, space, offers]` | Offers of the space's sealed blobs: `offers` is an array of 1 to 1,024 `[sealed hash, size]`, each size at least 1 |
 | `[6, space, offsets]` | The answer to offers: for each, in their order, the offset from which the responder takes the blob, or `null` if it does not take it |
 | `[7, bytes]` | Bytes of a blob, at most 1 MiB in one message, and at least 1 byte |
 | `[8, space, kept]` | How many of the blobs that followed an answer to offers the responder kept |

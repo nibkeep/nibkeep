@@ -1697,6 +1697,31 @@ fn blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connectio
 }
 
 #[test]
+fn a_mailbox_takes_no_empty_blob_and_notes_none() {
+	let mut world = World::new("mailbox empty blob", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let empty = MailboxOffer {
+		sealed: Hash::of(b""),
+		size: 0,
+		kept: true,
+	};
+	world.blob_key(&owner, empty.sealed);
+	assert_eq!(world.takes_offer(&owner, &empty), None);
+	// Nor from a replica that sends it all the same.
+	assert!(!world.receive(&owner, &empty, 0, &[]));
+	let caller = world.caller(&owner);
+	let wanted = world
+		.store
+		.wanted_blobs(&caller, world.space, &BTreeSet::new(), 10)
+		.expect("lists");
+	assert_eq!(wanted, [empty.sealed], "it holds nothing of it");
+	// No part of it waits either, which would keep out one of another size.
+	let other = MailboxOffer { size: 10, ..empty };
+	assert_eq!(world.takes_offer(&owner, &other), Some(0));
+	world.assert_counted();
+}
+
+#[test]
 fn a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone() {
 	let settings = Settings {
 		upload: 10_000,

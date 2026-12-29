@@ -138,6 +138,11 @@ impl BlobMessage {
 			Value::Null => Ok(None),
 			value => number(value).map(Some),
 		};
+		// A sealed blob holds a tag at least, so none is empty.
+		let whole = |value: &Value| match number(value)? {
+			0 => Err(SyncError::protocol("an offer of an empty blob")),
+			size => Ok(size),
+		};
 		let at_once = |count: usize| (1..=BLOBS_AT_ONCE).contains(&count);
 		Ok(match (kind, items.as_slice()) {
 			(0, [reason]) => Self::End(reason_of(reason)?),
@@ -172,12 +177,12 @@ impl BlobMessage {
 						Value::Array(offer) => match offer.as_slice() {
 							[hash, size] => Ok(Offered {
 								sealed: sealed(hash)?,
-								size: number(size)?,
+								size: whole(size)?,
 								kept: None,
 							}),
 							[hash, size, Value::Bool(kept)] => Ok(Offered {
 								sealed: sealed(hash)?,
-								size: number(size)?,
+								size: whole(size)?,
 								kept: Some(*kept),
 							}),
 							_ => Err(wrong_form(5)),
@@ -571,13 +576,19 @@ pub(crate) fn answer_blobs<T: Transport, S: Side>(
 	mailbox: bool,
 ) -> Result<Vec<SpaceSynced>, SyncError> {
 	let mut moved: Vec<SpaceSynced> = Vec::new();
+	// Of a space that it does not share with the initiator, nothing moves, and nothing is kept.
+	let mut nothing = Counts::default();
 	loop {
 		match next_message(transport, holder)? {
 			BlobMessage::Read(space, reads) => {
 				// Only of a space that it shares with the initiator, as a peer that the space did
 				// not end.
 				let gives = spaces.contains(&space) && holder.sends_blobs(space)?;
-				let sent = &mut of_space(&mut moved, space).sent;
+				let sent = if gives {
+					&mut of_space(&mut moved, space).sent
+				} else {
+					&mut nothing
+				};
 				for read in reads {
 					answer_read(transport, holder, (space, gives), read, sent)?;
 				}
@@ -589,7 +600,11 @@ pub(crate) fn answer_blobs<T: Transport, S: Side>(
 						"offers labelled where they are not, or not where they are",
 					));
 				}
-				let received = &mut of_space(&mut moved, space).received;
+				let received = if spaces.contains(&space) {
+					&mut of_space(&mut moved, space).received
+				} else {
+					&mut nothing
+				};
 				take_offers(transport, holder, (space, spaces), &offers, received)?;
 			}
 			BlobMessage::Done => {
@@ -738,6 +753,23 @@ mod tests {
 			assert!(BlobMessage::decode(&offers).is_err());
 			let offsets = BlobMessage::Offsets(space, vec![None; count]).encode();
 			assert!(BlobMessage::decode(&offsets).is_err());
+		}
+	}
+
+	#[test]
+	fn an_offer_of_an_empty_blob_breaks_the_protocol() {
+		// A sealed blob holds a tag at least.
+		let space = SpaceId::from_bytes([1; 16]);
+		for (size, reads) in [(0, false), (1, true)] {
+			for kept in [None, Some(false), Some(true)] {
+				let offer = Offered {
+					sealed: Hash::of(b"sealed"),
+					size,
+					kept,
+				};
+				let encoded = BlobMessage::Offer(space, vec![offer]).encode();
+				assert_eq!(BlobMessage::decode(&encoded).is_ok(), reads, "{size}");
+			}
 		}
 	}
 

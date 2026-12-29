@@ -206,19 +206,21 @@ fn a_peer_that_is_no_replica_is_refused() {
 	);
 }
 
-#[test]
-fn a_read_with_a_length_gets_those_bytes_and_one_past_the_end_none() {
-	let (mut rng, a, mut b) = two("lengths");
-	let sealed = b.add_blob(&mut rng, 5_000);
-	let size = sealed_len(&b, &sealed);
-	let blob = b.blobs[&sealed].clone();
+/// Has `ask`, in place of `a`, connect to `b` and say hello as `a` does, then send what it
+/// likes; and returns how `b`'s side went.
+fn asked_by_hand(
+	rng: &mut TestRng,
+	a: &Replica,
+	b: &mut Replica,
+	ask: impl FnOnce(&mut crate::common::Pipe),
+) -> Result<Synced, SyncError> {
 	let b_endpoint = b.endpoint;
 	let binding: [u8; 32] = rng.bytes();
 	let (mut a_end, b_end) = pipes(a.endpoint, b.endpoint, binding, None);
 	std::thread::scope(|scope| {
 		let responder = scope.spawn(|| {
 			let mut b_end = b_end;
-			nibkeep_sync::respond_blobs(&mut b_end, &mut b)
+			nibkeep_sync::respond_blobs(&mut b_end, b)
 		});
 		// A hello as a sync's, without listings.
 		let signed = cbor::encode(&Value::Array(vec![
@@ -232,67 +234,125 @@ fn a_read_with_a_length_gets_those_bytes_and_one_past_the_end_none() {
 			a.key.sign_ed25519("nibkeep sync hello", &signed).to_cbor(),
 		]);
 		a_end.send(&cbor::encode(&hello)).expect("sends");
-		let answer = |end: &mut crate::common::Pipe| {
-			let Value::Array(items) =
-				cbor::decode(&end.receive().expect("receives")).expect("CBOR")
-			else {
-				panic!("an array");
-			};
-			items
-		};
 		assert_eq!(
 			answer(&mut a_end)[0],
 			1_u8.to_cbor(),
 			"the responder's hello"
 		);
+		ask(&mut a_end);
+		drop(a_end);
+		responder.join().expect("the responder ran")
+	})
+}
+
+/// The items of the next message that came to `end`.
+fn answer(end: &mut crate::common::Pipe) -> Vec<Value> {
+	let Value::Array(items) = cbor::decode(&end.receive().expect("receives")).expect("CBOR") else {
+		panic!("an array");
+	};
+	items
+}
+
+fn send(end: &mut crate::common::Pipe, items: Vec<Value>) {
+	end.send(&cbor::encode(&Value::Array(items)))
+		.expect("sends");
+}
+
+#[test]
+fn a_read_with_a_length_gets_those_bytes_and_one_past_the_end_none() {
+	let (mut rng, a, mut b) = two("lengths");
+	let sealed = b.add_blob(&mut rng, 5_000);
+	let size = sealed_len(&b, &sealed);
+	let blob = b.blobs[&sealed].clone();
+	let space = a.space;
+	let responded = asked_by_hand(&mut rng, &a, &mut b, |a_end| {
 		let read =
 			|offset: u64, len: Value| Value::Array(vec![sealed.to_cbor(), offset.to_cbor(), len]);
-		let reads = Value::Array(vec![
-			2_u8.to_cbor(),
-			a.space.to_cbor(),
-			Value::Array(vec![
-				read(100, 7_u64.to_cbor()),
-				read(size, Value::Null),
-				read(size - 3, Value::Null),
-			]),
-		]);
-		a_end.send(&cbor::encode(&reads)).expect("sends");
-		// Seven bytes from 100.
-		assert_eq!(
-			answer(&mut a_end),
-			[3_u8.to_cbor(), sealed.to_cbor(), size.to_cbor()]
+		let reads = vec![
+			read(100, 7_u64.to_cbor()),
+			read(size, Value::Null),
+			read(size - 3, Value::Null),
+		];
+		send(
+			a_end,
+			vec![2_u8.to_cbor(), space.to_cbor(), Value::Array(reads)],
 		);
+		let follows = [3_u8.to_cbor(), sealed.to_cbor(), size.to_cbor()];
+		// Seven bytes from 100.
+		assert_eq!(answer(a_end), follows);
 		assert_eq!(
-			answer(&mut a_end),
+			answer(a_end),
 			[7_u8.to_cbor(), Value::Bytes(blob[100..107].to_vec())]
 		);
 		// None from the end.
-		assert_eq!(
-			answer(&mut a_end),
-			[3_u8.to_cbor(), sealed.to_cbor(), size.to_cbor()]
-		);
+		assert_eq!(answer(a_end), follows);
 		// The last three.
+		assert_eq!(answer(a_end), follows);
 		assert_eq!(
-			answer(&mut a_end),
-			[3_u8.to_cbor(), sealed.to_cbor(), size.to_cbor()]
-		);
-		assert_eq!(
-			answer(&mut a_end),
+			answer(a_end),
 			[
 				7_u8.to_cbor(),
 				Value::Bytes(blob[blob.len() - 3..].to_vec())
 			]
 		);
-		assert_eq!(answer(&mut a_end), [4_u8.to_cbor(), a.space.to_cbor()]);
-		a_end
-			.send(&cbor::encode(&Value::Array(vec![9_u8.to_cbor()])))
-			.expect("sends");
-		assert_eq!(answer(&mut a_end), [9_u8.to_cbor()]);
-		responder
-			.join()
-			.expect("the responder ran")
-			.expect("it answered");
+		assert_eq!(answer(a_end), [4_u8.to_cbor(), space.to_cbor()]);
+		send(a_end, vec![9_u8.to_cbor()]);
+		assert_eq!(answer(a_end), [9_u8.to_cbor()]);
 	});
+	responded.expect("it answered");
+}
+
+#[test]
+fn a_responder_counts_only_the_spaces_that_it_syncs() {
+	let (mut rng, a, mut b) = two("other spaces");
+	let held = b.add_blob(&mut rng, 1_000);
+	let others: Vec<_> = (0..20).map(|_| rng.space_id()).collect();
+	let shared = a.space;
+	let responded = asked_by_hand(&mut rng, &a, &mut b, |a_end| {
+		// Of a space that it does not share, it gives and takes nothing, and goes on.
+		for space in &others {
+			let read = Value::Array(vec![held.to_cbor(), 0_u8.to_cbor(), Value::Null]);
+			send(
+				a_end,
+				vec![2_u8.to_cbor(), space.to_cbor(), Value::Array(vec![read])],
+			);
+			assert_eq!(answer(a_end), [3_u8.to_cbor(), held.to_cbor(), Value::Null]);
+			assert_eq!(answer(a_end), [4_u8.to_cbor(), space.to_cbor()]);
+			let offer = Value::Array(vec![Hash::of(b"offered").to_cbor(), 7_u8.to_cbor()]);
+			send(
+				a_end,
+				vec![5_u8.to_cbor(), space.to_cbor(), Value::Array(vec![offer])],
+			);
+			assert_eq!(
+				answer(a_end),
+				[
+					6_u8.to_cbor(),
+					space.to_cbor(),
+					Value::Array(vec![Value::Null])
+				]
+			);
+			send(a_end, vec![4_u8.to_cbor(), space.to_cbor()]);
+			assert_eq!(
+				answer(a_end),
+				[8_u8.to_cbor(), space.to_cbor(), 0_u8.to_cbor()]
+			);
+		}
+		let read = Value::Array(vec![held.to_cbor(), 0_u8.to_cbor(), 1_u8.to_cbor()]);
+		send(
+			a_end,
+			vec![2_u8.to_cbor(), shared.to_cbor(), Value::Array(vec![read])],
+		);
+		for kind in [3_u8, 7, 4] {
+			assert_eq!(answer(a_end)[0], kind.to_cbor());
+		}
+		send(a_end, vec![9_u8.to_cbor()]);
+		assert_eq!(answer(a_end), [9_u8.to_cbor()]);
+	});
+	// What it keeps of the exchange grows with the spaces it shares, not with those named.
+	let counted: Vec<_> = (responded.expect("it answered").spaces.iter())
+		.map(|synced| synced.space)
+		.collect();
+	assert_eq!(counted, [shared]);
 }
 
 #[test]
