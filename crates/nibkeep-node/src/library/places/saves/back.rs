@@ -61,9 +61,11 @@ impl Library {
 	///
 	/// Returns [`NodeError::NoPlaceHere`] if its folder has no place here any more,
 	/// [`NodeError::EditedCopy`] if the copy to write over cannot be read,
-	/// [`NodeError::SecretsLocked`] if it is of a secret file and the secrets are locked, and an
-	/// error if the save or the index cannot be read, or the index cannot be written.
+	/// [`NodeError::SecretsLocked`] if it is of a secret file and the secrets are locked,
+	/// [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if the
+	/// save or the index cannot be read, or the index cannot be written.
 	pub fn restore_save(&self, save: &Save) -> Result<Written, NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		if matches!(save.saved, Saved::Secret { .. }) {
 			self.secret_in(save)?;
@@ -131,12 +133,14 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::NoPlaceHere`] if the copy is asked for and there is none here any
-	/// more, and an error if a save cannot be read.
+	/// more, [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if a
+	/// save cannot be read.
 	pub fn save_diff(
 		&self,
 		(from, to): (&Save, Option<&Save>),
 		(secrets, context): (bool, usize),
 	) -> Result<Vec<FileDiff>, NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		let now = match to {
 			Some(_) => None,
@@ -181,12 +185,14 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns an error if a save or the space cannot be read.
+	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
+	/// a save or the space cannot be read.
 	pub fn save_change(
 		&self,
 		save: &Save,
 		(secrets, context): (bool, usize),
 	) -> Result<Vec<FileDiff>, NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		let before = (self.own_saves_like(save)?.into_iter())
 			.find(|other| other.id < save.id && are_of_one(other, save) && other.from == save.from);

@@ -8,6 +8,7 @@
 use crate::common;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::common::Test;
 use clap::Parser;
@@ -1141,10 +1142,9 @@ fn the_tools_are_described_by_their_own_parameters() {
 	);
 }
 
-#[test]
-fn nib_mcp_works_on_the_persons_library_as_the_client_once_allowed() {
-	let mut setup = Setup::new("mcp on the person's library");
-	let file = user_passphrase(&setup);
+/// `nib mcp` on the user's own library, once AI agents were allowed there.
+fn serves_the_person(setup: &mut Setup) -> McpServer {
+	let file = user_passphrase(setup);
 	let (user, file) = (path(&setup.user).to_owned(), path(&file).to_owned());
 	let printed = setup
 		.test
@@ -1162,7 +1162,7 @@ fn nib_mcp_works_on_the_persons_library_as_the_client_once_allowed() {
 		printed.contains("/opt/nib/bin/nib mcp serve --library") && printed.contains("mcpServers"),
 		"{printed}"
 	);
-	let mut server = McpServer::open(
+	McpServer::open(
 		&cli(&[
 			"--library",
 			&user,
@@ -1175,7 +1175,13 @@ fn nib_mcp_works_on_the_persons_library_as_the_client_once_allowed() {
 		]),
 		&mut setup.test,
 	)
-	.expect("serves");
+	.expect("serves")
+}
+
+#[test]
+fn nib_mcp_works_on_the_persons_library_as_the_client_once_allowed() {
+	let mut setup = Setup::new("mcp on the person's library");
+	let mut server = serves_the_person(&mut setup);
 	let test = &mut setup.test;
 	let added = structured(&call(
 		&mut server,
@@ -1237,6 +1243,48 @@ fn nib_mcp_works_on_the_persons_library_as_the_client_once_allowed() {
 			.any(|agent| agent.name.as_deref() == Some("a test") && agent.device == own.device),
 		"the client's key, on the person's device: {replicas:?}"
 	);
+}
+
+/// What the person's programs saved, and no commit recorded.
+#[test]
+fn nib_mcp_reads_no_save_of_the_persons() {
+	let mut save = String::new();
+	let mut setup = Setup::with("mcp and saves", |library, user, rng| {
+		let (letters, personal) = (user.join("Letters"), library.personal_space());
+		std::fs::create_dir_all(&letters).expect("makes a folder");
+		let folder = library
+			.start_place(personal, &letters, Some("Start"), now() + 1_000, rng)
+			.expect("starts")
+			.folder;
+		let letter = letters.join("letter.md");
+		std::fs::write(&letter, "a draft\n").expect("writes");
+		let rested = std::time::SystemTime::now() - Duration::from_mins(1);
+		(std::fs::File::options().write(true).open(&letter))
+			.and_then(|file| file.set_modified(rested))
+			.expect("ages");
+		library.place_status(personal, folder).expect("tells");
+		let saves = library.saves_in_folder(personal, folder).expect("lists");
+		save = format!("save:{}", saves[0].id);
+	});
+	let mut server = serves_the_person(&mut setup);
+	for (tool, arguments) in [
+		("show", json!({ "entity": save })),
+		("show", json!({ "entity": format!("{save}@laptop") })),
+		("diff", json!({ "folder": "Letters", "from": save })),
+		(
+			"diff",
+			json!({ "folder": "Letters", "from": save, "to": save }),
+		),
+	] {
+		let refused = call(&mut server, &mut setup.test, tool, &arguments);
+		assert_eq!(refused["isError"], true, "{tool}: {refused}");
+		let said = refused.to_string();
+		assert!(
+			said.contains("may not read or change kept saves"),
+			"{tool}: {said}"
+		);
+		assert!(!said.contains("draft"), "{tool}: {said}");
+	}
 }
 
 #[cfg(unix)]

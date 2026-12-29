@@ -272,6 +272,15 @@ impl Library {
 		self.acting.as_ref().map(|acting| acting.name.as_str())
 	}
 
+	/// Refuses, with [`NodeError::AiAgentMayNot`], if the library acts as an AI client: what the
+	/// person's programs saved and no commit recorded is in no space that the client may read.
+	pub(crate) fn check_reads_saves(&self) -> Result<(), NodeError> {
+		if self.acting.is_some() {
+			return Err(NodeError::AiAgentMayNot("read or change kept saves"));
+		}
+		Ok(())
+	}
+
 	/// The key that signs this library's changes: the AI client's that it acts as, or else
 	/// this replica's own.
 	pub(crate) fn author_key(&self) -> &SigningKey {

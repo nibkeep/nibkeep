@@ -219,12 +219,14 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the folder is unknown, or the saves cannot be read.
+	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
+	/// the folder is unknown, or the saves cannot be read.
 	pub fn saves_in_folder(
 		&self,
 		space: SpaceId,
 		folder: EntityId,
 	) -> Result<Vec<Save>, NodeError> {
+		self.check_reads_saves()?;
 		let folder = self.space(space)?.stored.log().state().canonical(folder)?;
 		if !self.has_saves() {
 			return Ok(Vec::new());
@@ -238,9 +240,10 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, or is of a space that
-	/// this library does not have open, as one that an AI client may not read; and an error if
-	/// the saves cannot be read.
+	/// this library does not have open, [`NodeError::AiAgentMayNot`] if the library acts as an
+	/// AI client, and an error if the saves cannot be read.
 	pub fn save(&self, id: SaveId) -> Result<Save, NodeError> {
+		self.check_reads_saves()?;
 		if !self.has_saves() {
 			return Err(NodeError::NoSave(id));
 		}
@@ -255,9 +258,11 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoSave`] if one of them is not kept, and deletes none then, and an
-	/// error if the saves cannot be read or written.
+	/// Returns [`NodeError::NoSave`] if one of them is not kept, and deletes none then,
+	/// [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if the
+	/// saves cannot be read or written.
 	pub fn delete_saves(&self, saves: &[SaveId]) -> Result<(), NodeError> {
+		self.check_reads_saves()?;
 		for &id in saves {
 			self.save(id)?;
 		}
@@ -273,8 +278,10 @@ impl Library {
 	///
 	/// Returns [`NodeError::NoSave`] if it is of no file, is not kept any more, or is of a space
 	/// that this library does not have open, [`NodeError::NoSaveOf`] if another device told of
-	/// it, and what it holds has not come, and an error if it cannot be read.
+	/// it, and what it holds has not come, [`NodeError::AiAgentMayNot`] if the library acts as
+	/// an AI client, and an error if it cannot be read.
 	pub fn open_save(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		self.read_save(save)
 	}
