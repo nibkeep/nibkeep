@@ -323,6 +323,7 @@ An entity found through a link comes after those found by their own words, and s
 
 **Where files were found.** An origin (`std.origin`) records where a file was found, with the content found there and its size, which later versions of the file do not change. It has no name of its own: people look for the file, not for the record.
 
+- An origin counts as a file on a device only for the replica that recorded it there, as any replica could name another's device in one ([Storage](storage.md#15-places)). The others show it, and take the device's word for its copies.
 - A search whose words an origin holds, such as the name of a folder in its path, finds the file instead, in the origin's place, unless the file is deleted. An origin is never found itself.
 - As for any entity, the words must all be the origin's: a search for a folder and the camera that took a photo finds neither.
 - A source (`std.source`) is a record with a name and a description, such as an old phone or Google Photos. An origin of a file imported from a source names it (`std.from-source`, whose reverse name is `std.found-there`). The origin also holds the file's path in the source (`std.source-path`, a code, with `/` between folders), and its name there where it differs (`std.source-name`), as when an archive cut it short ([technical design](../Technical-design.md#912-importers-and-where-files-came-from)).
@@ -335,7 +336,7 @@ An entity found through a link comes after those found by their own words, and s
 
 **Covers.** A picture of a cover refers to the editions whose cover it shows by `std.cover-of` (reverse name `std.covers`), as the picture comes later. A book has no cover of its own, as each edition has its own. Apps show a book with the cover of one of its editions.
 
-**Where files were checked out.** A checkout (`std.checkout`) records a plain copy of a file that NibKeep wrote on request: the file, the device, the path, the content written, and the copy's size and modification time when it was written ([technical design](../Technical-design.md#92-checkouts)). A checkout is not a place where the file was found. A purge deletes a checkout's copy, but leaves the file that an origin names as it is. Searches treat a checkout as an origin: its words find the file, and it is never found itself.
+**Where files were checked out.** A checkout (`std.checkout`) records a plain copy of a file that NibKeep wrote on request: the file, the device, the path, the content written, and the copy's size and modification time when it was written ([technical design](../Technical-design.md#92-checkouts)). A checkout is not a place where the file was found. It counts, as an origin does, only for the replica that recorded it. A purge deletes a checkout's copy, but leaves the file that an origin names as it is. Searches treat a checkout as an origin: its words find the file, and it is never found itself.
 
 **Thumbnails.** A thumbnail (`std.thumbnail`) is a small picture of a photo or a video ([technical design](../Technical-design.md#98-thumbnails)). It holds:
 

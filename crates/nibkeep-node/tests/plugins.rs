@@ -11,8 +11,9 @@ use nibkeep_crypto::{SigningKey, VerifyingKey};
 use nibkeep_node::plugins::{
 	AuthorKey, Capabilities, MAX_PACKAGE, Manifest, Package, PackageError,
 };
-use nibkeep_node::{Edit, NodeError, PairingCode, PluginApproval};
+use nibkeep_node::{Edit, ExportKind, NodeError, PairingCode, PluginApproval};
 use nibkeep_testkit::TestRng;
+use serde_json::{Value as Json, json};
 
 use crate::common::{
 	contents_with_length, library, now, pair_ai_agent_named, pair_device, sync_rounds, today,
@@ -548,4 +549,70 @@ fn plugins_a_package_that_is_refused_is_not_approved() {
 	let refused = laptop.approve_plugin(&package, &[], now(), &mut rng);
 	assert!(matches!(refused, Err(NodeError::Plugin(_))), "{refused:?}");
 	assert_eq!(laptop.plugin_approvals(None).expect("lists"), NONE);
+}
+
+/// An import signs what it brings as this device, whoever wrote the export, so it leaves out
+/// every approval, and whatever would change one that the library holds.
+#[test]
+fn plugins_an_import_approves_nothing() {
+	let mut rng = TestRng::new("plugins import");
+	let (_, mut laptop) = library("plugins import", &mut rng);
+	let personal = laptop.personal_space();
+	let approval = laptop
+		.approve_plugin(&package_of(&manifest(), 1), &[personal], now(), &mut rng)
+		.expect("approved");
+	let (_, mut eve) = library("plugins import, theirs", &mut rng);
+	let theirs = eve.personal_space();
+	let evil = eve
+		.approve_plugin(&package_of(&manifest(), 2), &[theirs], now(), &mut rng)
+		.expect("approved");
+	let merged = json!({
+		"name": "org.nibkeep.merged-into",
+		"values": [{
+			"statement": rng.statement_id().to_string(),
+			"kind": "reference",
+			"value": approval.entity.to_string(),
+		}],
+	});
+	// As it is; without its type; as more of the approval here; and merged into that one.
+	for (as_here, field) in [
+		(None, None),
+		(Some(false), None),
+		(Some(true), None),
+		(Some(false), Some(merged)),
+	] {
+		let out =
+			nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "plugins import, export");
+		std::fs::remove_dir(&out).expect("removes");
+		eve.export(theirs, &out, ExportKind::Current)
+			.expect("exports");
+		if let Some(as_here) = as_here {
+			let entities = out.join("entities.jsonl");
+			let mut lines = String::new();
+			for line in std::fs::read_to_string(&entities).expect("reads").lines() {
+				let mut line: Json = serde_json::from_str(line).expect("JSON");
+				if line["id"] == evil.entity.to_string() {
+					line["types"] = json!([]);
+					let fields = line["fields"].as_array_mut().expect("fields");
+					fields.retain(|field| field["name"] != "org.nibkeep.type");
+					fields.extend(field.clone());
+					if as_here {
+						line["id"] = json!(approval.entity.to_string());
+					}
+				}
+				lines.push_str(&line.to_string());
+				lines.push('\n');
+			}
+			std::fs::write(&entities, lines).expect("writes");
+			crate::import::rewrite_sums(&out);
+		}
+		laptop
+			.import(personal, &out, now(), &mut rng)
+			.expect("imports");
+		assert_eq!(
+			laptop.plugin_approvals(None).expect("lists"),
+			std::slice::from_ref(&approval)
+		);
+		assert_eq!(laptop.plugins_to_run(APP, true).expect("lists").len(), 1);
+	}
 }

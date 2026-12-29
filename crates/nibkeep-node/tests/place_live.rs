@@ -3,10 +3,8 @@
 //!
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
 
-use std::fs;
-
 use nibkeep_model::Value;
-use nibkeep_node::{Dating, Edit, Library, NodeError, PlaceMode, Resolution};
+use nibkeep_node::{Dating, Edit, NodeError, PlaceMode, Resolution};
 use nibkeep_testkit::assert_empty;
 
 use crate::common::copies::{DESK, Devices, LAPTOP};
@@ -33,10 +31,6 @@ fn mode(devices: &Devices, device: usize) -> PlaceMode {
 	mode
 }
 
-fn lose_index(library: &Library) {
-	fs::remove_file(library.directory().join("places.sqlite")).expect("loses the index");
-}
-
 #[test]
 fn a_place_is_live_once_it_is_set_so_on_its_device_alone() {
 	let mut devices = Devices::new("modes", 2, &[("a.txt", b"a")]);
@@ -50,12 +44,12 @@ fn a_place_is_live_once_it_is_set_so_on_its_device_alone() {
 	devices.reopen(LAPTOP);
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Live);
 	// Once the index is lost, the place's own record says how it is kept.
-	lose_index(&devices.libraries[LAPTOP]);
+	devices.lose_index(LAPTOP);
 	devices.reopen(LAPTOP);
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Live);
 	set_mode(&mut devices, LAPTOP, PlaceMode::Commits).expect("sets it back");
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Commits);
-	lose_index(&devices.libraries[LAPTOP]);
+	devices.lose_index(LAPTOP);
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Commits);
 }
 
@@ -104,11 +98,11 @@ fn no_other_replica_makes_a_place_live() {
 		.expect("the desk says so");
 	devices.sync_all();
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Commits);
-	lose_index(&devices.libraries[LAPTOP]);
+	devices.lose_index(LAPTOP);
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Commits);
 	// The laptop's own word replaces it.
 	set_mode(&mut devices, LAPTOP, PlaceMode::Live).expect("sets it live");
-	lose_index(&devices.libraries[LAPTOP]);
+	devices.lose_index(LAPTOP);
 	assert_eq!(mode(&devices, LAPTOP), PlaceMode::Live);
 }
 

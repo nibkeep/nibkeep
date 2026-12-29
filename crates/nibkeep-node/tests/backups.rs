@@ -225,14 +225,15 @@ fn a_drive_pulled_out_loses_at_most_the_file_being_written() {
 	let first = update(&mut devices, 0, &backup, &folder);
 	assert!(!first.unclean);
 	assert_eq!(first.checked, 0, "written just now: {first:?}");
-	// Pulled out while it wrote a file: the mark stays, and a file half written.
+	// Pulled out while it wrote a file: the mark stays, and a pack half written.
+	let half = (folder.join("tmp")).join(format!("{}.pack", "ab".repeat(32)));
 	fs::write(folder.join("in-use"), b"").expect("writes");
 	fs::create_dir_all(folder.join("tmp")).expect("makes");
-	fs::write(folder.join("tmp").join("half"), b"half a pa").expect("writes");
+	fs::write(&half, b"half a pa").expect("writes");
 	let after = update(&mut devices, 0, &backup, &folder);
 	assert!(after.unclean, "{after:?}");
 	// The half-written file is gone, and every copy is read back before it counts.
-	assert!(!folder.join("tmp").join("half").exists());
+	assert!(!half.exists());
 	assert_eq!(after.checked, 1, "{after:?}");
 	assert!(!folder.join("in-use").exists());
 }

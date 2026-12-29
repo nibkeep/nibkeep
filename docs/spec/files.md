@@ -285,7 +285,7 @@ A *place* is where a device keeps a folder of a space, or the whole space, on it
 | `std.path` | Text | The full path of the folder on the device |
 | `std.place-mode` | Text | A code: `live`, `on-demand` or `commits` |
 
-A place counts only on the replica that recorded it. Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked. What this section says of a live place holds for one on demand too, which [differs](#places-on-demand) in what it writes.
+A place counts only on the replica that recorded it, which keeps a list of its own ([Storage](storage.md#15-places)). Another replica's statements, or a purge that states one again, never make a replica read or write a folder. A mode that a replica does not know counts as `commits`, which writes nothing unasked. What this section says of a live place holds for one on demand too, which [differs](#places-on-demand) in what it writes.
 
 | | `live` | `commits` |
 | --- | --- | --- |
@@ -311,7 +311,7 @@ A place counts only on the replica that recorded it. Another replica's statement
 
   A recorded file that is renamed to such a name stays recorded. A commit in a place by commits takes such files.
 - **A folder of other records alone** is not written. Such a folder holds a record of another type, such as a login, by `std.in-folder`, or another such folder, and nothing else that is there. Of folders shown as one, each is such a folder. An empty folder is written.
-- A name that is empty, `.` or `..`, or that holds `/` or a zero byte, is never written, nor is one that the device's file system cannot hold or takes for another's. The replica lists these.
+- A name that is empty, `.` or `..`, or that holds `/` or a zero byte, is never written, nor is one that the device's file system cannot hold or takes for another's. Nor are the names that NibKeep gives its own files and folders beside a person's: `.nib.replaced`, and `.nib-`, a word, `-` and 16 hexadecimal digits, in any spelling that a file system takes for them. The replica lists these.
 - A place never destroys the last copy of a version. Before it overwrites or deletes a copy of whose content the replica keeps no sealed copy ([Storage policies](policies.md#6-what-a-replica-keeps)), other disks prove theirs as for a removal ([Storage policies](policies.md#7-removing-copies)), or the replica seals it first.
 - A place writes nothing after which its disk would have less than 1 GiB free.
 

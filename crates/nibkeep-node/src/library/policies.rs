@@ -1614,7 +1614,7 @@ impl Library {
 	}
 
 	/// The originals of a space's files on this device, each with its place and the content
-	/// and size its origin recorded.
+	/// and size its origin recorded: those that this replica found itself, as it noted.
 	///
 	/// # Errors
 	///
@@ -1642,6 +1642,15 @@ impl Library {
 				let (Some(content), Some(size)) = (place.content, place.size) else {
 					continue;
 				};
+				let noted = super::noted::PlainFile {
+					path: &place.path,
+					content: Some(content),
+					size: Some(size),
+					modified: place.modified.as_ref(),
+				};
+				if !self.has_found(space, noted)? {
+					continue;
+				}
 				let untouched = place.holds(Some(content));
 				found.push(super::checking::PlainPlace {
 					file,

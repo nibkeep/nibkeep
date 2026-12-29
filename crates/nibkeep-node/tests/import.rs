@@ -551,7 +551,7 @@ fn exports_that_do_not_hold_together_are_refused() {
 }
 
 /// Writes the sums of an export again, as someone who changed it might.
-fn rewrite_sums(directory: &Path) {
+pub(crate) fn rewrite_sums(directory: &Path) {
 	use sha2::{Digest, Sha256};
 	use std::fmt::Write as _;
 	let mut sums = String::new();

@@ -28,6 +28,7 @@ use nibkeep_sync::{
 
 use super::Library;
 use super::accounts::disk_id;
+use super::files::plain;
 use super::holding::HeldElsewhere;
 use super::planner::{Keeps, Moment, gone, moment, taken_of};
 use super::policies::{Kept, answer_policy, default_policies, facts_of, first_name, own_choices};
@@ -685,6 +686,13 @@ impl BackupPlan {
 	}
 }
 
+/// The part of a full path that is there: itself, or the nearest folder above it.
+fn existing_of(folder: &Path) -> &Path {
+	(folder.ancestors())
+		.find(|ancestor| ancestor.exists())
+		.unwrap_or(folder)
+}
+
 impl Library {
 	/// The person's backups, as their personal space records them, by name.
 	///
@@ -815,25 +823,8 @@ impl Library {
 		let spaces = self.chosen_spaces(&new.spaces)?;
 		self.check_backup_policies(&spaces, &new.policies)?;
 		let folder = std::path::absolute(folder).map_err(NodeError::file(folder))?;
-		let existing = folder
-			.ancestors()
-			.find(|ancestor| ancestor.exists())
-			.unwrap_or(&folder);
-		// Compared as the file system resolves them, links and all.
-		let resolved = fs::canonicalize(existing)
-			.map_err(NodeError::file(existing))?
-			.join(folder.strip_prefix(existing).unwrap_or(Path::new("")));
-		// The library's directory holds `replicas/`, which holds this replica's folder.
-		let root = self.directory.ancestors().nth(2).unwrap_or(&self.directory);
-		let library = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-		if resolved.components().any(|part| part.as_os_str() == ".nib")
-			|| resolved.starts_with(&library)
-		{
-			return Err(NodeError::BackupFolder(format!(
-				"{} is in a library; a backup is a folder of its own",
-				folder.display()
-			)));
-		}
+		self.check_backup_apart(&folder)?;
+		let existing = existing_of(&folder);
 		if place::whereabouts(existing).drive.cloud {
 			return Err(NodeError::BackupFolder(format!(
 				"{} is in a cloud drive's folder, which may keep its files in the cloud; backups do not support such folders yet",
@@ -852,6 +843,61 @@ impl Library {
 			let _ = fs::remove_dir(&folder);
 		}
 		added
+	}
+
+	/// Refuses a folder for a backup that lies in a library, or in a folder that a space of this
+	/// replica keeps on this device: what is there may come from any device that writes in the
+	/// space, and a backup written there would go into the space.
+	fn check_backup_apart(&self, folder: &Path) -> Result<(), NodeError> {
+		self.check_apart_from(&self.kept_roots()?, folder)
+	}
+
+	/// The folders that the spaces of this replica keep on this device, as recorded and as the
+	/// file system resolves them, but for one that does not answer in time, as on a network
+	/// share whose server went away: no backup that answers is there.
+	fn kept_roots(&self) -> Result<Vec<PathBuf>, NodeError> {
+		let mut roots = Vec::new();
+		for &space in self.spaces.keys() {
+			let places = self.places_here(space)?.into_values();
+			roots.extend(places.map(|kept| kept.directory));
+		}
+		if !roots.is_empty() {
+			let resolved = backup::resolve_within(&roots, FIND_WITHIN);
+			roots.extend(resolved.into_iter().map(plain));
+		}
+		Ok(roots)
+	}
+
+	/// Refuses a folder for a backup as [`Library::check_backup_apart`] does, with the folders
+	/// that spaces keep, `roots`.
+	fn check_apart_from(&self, roots: &[PathBuf], folder: &Path) -> Result<(), NodeError> {
+		let folder = std::path::absolute(folder).map_err(NodeError::file(folder))?;
+		let existing = existing_of(&folder);
+		// Compared as the file system resolves them, links and all, and as it is named.
+		let resolved = fs::canonicalize(existing)
+			.map_err(NodeError::file(existing))?
+			.join(folder.strip_prefix(existing).unwrap_or(Path::new("")));
+		let resolved = [plain(resolved), plain(folder.clone())];
+		// The library's directory holds `replicas/`, which holds this replica's folder.
+		let root = self.directory.ancestors().nth(2).unwrap_or(&self.directory);
+		let library = plain(fs::canonicalize(root).unwrap_or_else(|_| root.to_owned()));
+		if resolved.iter().any(|folder| {
+			folder.components().any(|part| part.as_os_str() == ".nib")
+				|| folder.starts_with(&library)
+		}) {
+			return Err(NodeError::BackupFolder(format!(
+				"{} is in a library; a backup is a folder of its own",
+				folder.display()
+			)));
+		}
+		match (roots.iter()).find(|root| resolved.iter().any(|folder| folder.starts_with(root))) {
+			Some(root) => Err(NodeError::BackupFolder(format!(
+				"{} is in {}, a folder that the library keeps; a backup is a folder of its own",
+				folder.display(),
+				root.display()
+			))),
+			None => Ok(()),
+		}
 	}
 
 	/// Makes a backup as [`Library::add_backup`] does, in a folder reached through the
@@ -1057,7 +1103,8 @@ impl Library {
 
 	/// The person's backups that hold a space of this replica's and are reachable from this
 	/// computer, each with its folder: at its path under each folder that a drive or share is
-	/// mounted at, and where `remembered` says this computer found it last.
+	/// mounted at, and where `remembered` says this computer found it last; never in a library,
+	/// nor in a folder that a space keeps on this device.
 	///
 	/// # Errors
 	///
@@ -1066,6 +1113,36 @@ impl Library {
 		&self,
 		remembered: &BTreeMap<EntityId, PathBuf>,
 	) -> Result<Vec<(Backup, PathBuf)>, NodeError> {
+		Ok((self.look_for_backups(remembered)?.into_iter())
+			.filter(|(_, _, is_apart)| *is_apart)
+			.map(|(backup, folder, _)| (backup, folder))
+			.collect())
+	}
+
+	/// The person's backups to update on this computer, as [`Library::find_backups`] finds
+	/// them, and those found only where no backup may be, in a library or in a folder that a
+	/// space keeps: [`Library::update_backup`] refuses these and says why, so that a backup
+	/// made there before is not left behind without a word.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub fn find_backups_to_update(
+		&self,
+		remembered: &BTreeMap<EntityId, PathBuf>,
+	) -> Result<Vec<(Backup, PathBuf)>, NodeError> {
+		Ok((self.look_for_backups(remembered)?.into_iter())
+			.map(|(backup, folder, _)| (backup, folder))
+			.collect())
+	}
+
+	/// The backups that this computer reaches, each with its folder and whether that is apart
+	/// from libraries and the folders that spaces keep: the first such folder, or else the
+	/// first.
+	fn look_for_backups(
+		&self,
+		remembered: &BTreeMap<EntityId, PathBuf>,
+	) -> Result<Vec<(Backup, PathBuf, bool)>, NodeError> {
 		let mounts = backup::mounts();
 		let mut backups = Vec::new();
 		let mut candidates = Vec::new();
@@ -1076,8 +1153,7 @@ impl Library {
 			if let Some(folder) = remembered.get(&backup.id) {
 				candidates.push((folder.clone(), folder.clone(), backup.id));
 			}
-			if !backup.folder.is_empty() {
-				let path = backup.folder.replace('/', std::path::MAIN_SEPARATOR_STR);
+			if let Some(path) = backup::below_a_drive(&backup.folder) {
 				candidates.extend(
 					mounts
 						.iter()
@@ -1087,14 +1163,23 @@ impl Library {
 			backups.push(backup);
 		}
 		let named = backup::find_named(candidates, FIND_WITHIN);
+		if named.is_empty() {
+			return Ok(Vec::new());
+		}
+		let roots = self.kept_roots()?;
+		let named: Vec<(EntityId, PathBuf, bool)> = (named.into_iter())
+			.map(|(id, folder)| {
+				let is_apart = self.check_apart_from(&roots, &folder).is_ok();
+				(id, folder, is_apart)
+			})
+			.collect();
 		Ok(backups
 			.into_iter()
 			.filter_map(|backup| {
-				let folder = named
-					.iter()
-					.find(|(id, _)| *id == backup.id)
-					.map(|(_, folder)| folder.clone())?;
-				Some((backup, folder))
+				let mut there = named.iter().filter(|(id, _, _)| *id == backup.id);
+				let first = there.clone().next()?;
+				let (_, folder, is_apart) = there.find(|(_, _, apart)| *apart).unwrap_or(first);
+				Some((backup, folder.clone(), *is_apart))
 			})
 			.collect())
 	}
@@ -1160,8 +1245,9 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NotTheBackup`] if the folder is not the backup, and an error if
-	/// the library or the backup cannot be read or written.
+	/// Returns [`NodeError::NotTheBackup`] if the folder is not the backup,
+	/// [`NodeError::BackupFolder`] if it lies in a library or in a folder that a space keeps on
+	/// this device, and an error if the library or the backup cannot be read or written.
 	pub fn update_backup(
 		&mut self,
 		backup: &Backup,
@@ -1169,6 +1255,7 @@ impl Library {
 		now: &dyn Fn() -> u64,
 		stop: &dyn Fn() -> bool,
 	) -> Result<Option<BackupUpdate>, NodeError> {
+		self.check_backup_apart(folder)?;
 		self.update_backup_in(backup, &InFileSystem::new(folder), now, stop)
 	}
 
@@ -1197,6 +1284,7 @@ impl Library {
 		(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
 		ending: &BTreeSet<ChangeId>,
 	) -> Result<Option<BackupUpdate>, NodeError> {
+		self.check_backup_apart(folder)?;
 		self.update_backup_through(backup, &InFileSystem::new(folder), (now, stop), ending)
 	}
 

@@ -14,8 +14,8 @@ use nibkeep_base::{EntityId, Hash, Hasher, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_store::Going;
 
+use super::Library;
 use super::opening::Holds;
-use super::{Library, export};
 use crate::{MemberRole, NodeError};
 
 /// What a replica does with a version that nothing would give any more, and that it cannot read
@@ -297,8 +297,7 @@ impl Library {
 		let open = self.space(space)?;
 		let mut places: BTreeSet<PathBuf> = BTreeSet::new();
 		for content in contents {
-			let of_originals = export::places_of(&open.stored, self.info.device, content);
-			places.extend(of_originals);
+			places.extend(self.places_found(&open.stored, space, content));
 		}
 		for (copy, edited) in self.place_copies_holding(space, contents, false)? {
 			if !edited {

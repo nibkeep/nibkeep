@@ -580,6 +580,13 @@ fn damaged_saves_are_moved_aside() {
 	device.keep("a", &large);
 	let (root, key) = (device.root.clone(), TestRng::new("saves key").key());
 	drop(device);
+	// Past its first page, which still opens.
+	let mut bytes = fs::read(root.join("saves.sqlite")).expect("reads");
+	bytes[4096..].fill(7);
+	fs::write(root.join("saves.sqlite"), bytes).expect("damages");
+	let read = Saves::open(&root, &key).and_then(|saves| saves.taken());
+	let error = read.expect_err("is damaged");
+	assert!(Saves::is_damage(&error), "{error}");
 	fs::write(root.join("saves.sqlite"), vec![7; 20_000]).expect("damages");
 	let error = Saves::open(&root, &key).expect_err("is damaged");
 	assert!(Saves::is_damage(&error), "{error}");

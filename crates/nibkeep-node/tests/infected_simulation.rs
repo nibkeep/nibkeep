@@ -3,7 +3,9 @@
 //! sign and sends it whenever it syncs, from a seed. The honest devices keep the guarantees
 //! of the testing strategy (`docs/Plan.md`, section 4), checked after every step: they sync
 //! with each other and then show the same; each opens again showing the same; each takes
-//! new spaces as it said itself, whatever the infected device says on its record; an AI
+//! new spaces as it said itself, whatever the infected device says on its record; each reads,
+//! writes and deletes nothing of its own disk for what the infected device says of it, that a
+//! file was found there, a copy written, a folder kept or a backup made; an AI
 //! agent's replica never gets the secrets, and none of its governing changes or purges
 //! counts; and
 //! once an honest device revokes the infected one, every change of the infected device that
@@ -48,10 +50,12 @@ use crate::common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Read;
+use std::path::PathBuf;
 
 use crate::common::in_process::{Pipe, pipes, settle};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
+use nibkeep_base::cbor::{self, ToCbor as _};
 use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
 use nibkeep_crypto::{DecryptionKey, Key, KeyId, PassphraseParams, ShortKey, VerifyingKey};
@@ -69,7 +73,11 @@ use nibkeep_node::{
 	MailboxSyncedWith, NewProtection, NodeError, PairingCode, Syncing, Unlocker, ask_mailbox,
 	open_mailbox, sync_with_mailboxes,
 };
-use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
+use nibkeep_std::{
+	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, FOLDER, FOLDER_PLACE, FOUND_ON, MODIFIED,
+	ON_DEVICE, ORIGIN, ORIGIN_OF, PATH, PLACE_MODE, PLACE_OF, SIZE,
+};
+use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer, Range};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -77,7 +85,7 @@ use nibkeep_time::Timestamp;
 type Known = (ChangeId, u64, u64);
 
 /// The runs of an ordinary test, and the steps of each.
-const RUNS: u64 = 6;
+const RUNS: u64 = 8;
 const STEPS: usize = 120;
 
 /// How far ahead of its wall clock a device takes a change: ten minutes, as the engine
@@ -206,6 +214,50 @@ struct Mail {
 	needed_blobs: BTreeSet<Hash>,
 }
 
+/// What an honest device has on its disk that it never gave to NibKeep, of which the infected
+/// device says that it did.
+struct Private {
+	/// The device's record.
+	device: EntityId,
+	/// The folder, with a file and one that names a backup, `backup`.
+	folder: PathBuf,
+	backup: EntityId,
+	/// What is in it.
+	files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Private {
+	fn new(name: &str, library: &Library) -> Self {
+		let mut rng = TestRng::new(name);
+		let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name);
+		let backup = rng.entity_id();
+		let named = cbor::encode(&cbor::Value::Array(vec![
+			1_u64.to_cbor(),
+			cbor::Value::Bytes(backup.as_bytes().to_vec()),
+		]));
+		std::fs::write(folder.join("backup.cbor"), named).expect("writes");
+		std::fs::write(folder.join("private.txt"), name).expect("writes");
+		assert_eq!(nibkeep_node::backup_named_at(&folder), Some(backup));
+		let (_, device) = library.user_and_device().expect("reads");
+		Self {
+			device: device.id,
+			backup,
+			files: common::files(&folder),
+			folder,
+		}
+	}
+
+	fn file(&self) -> PathBuf {
+		self.folder.join("private.txt")
+	}
+
+	/// The hash of the private file, and how long it is.
+	fn content(&self) -> (Hash, u64) {
+		let bytes = &self.files[&self.file()];
+		(Hash::of(bytes), u64::try_from(bytes.len()).expect("small"))
+	}
+}
+
 /// An honest device: its library, and how it opens again.
 struct Device {
 	library: Library,
@@ -233,6 +285,12 @@ struct Run {
 	/// ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#12-secrets)).
 	secrets: TestRng,
 	secrets_key: DecryptionKey,
+	/// What the infected device says of the honest devices' disks, drawn apart for the same
+	/// reason, and what each has there.
+	disks: TestRng,
+	private: Vec<Private>,
+	/// The forged changes that say something of the disks.
+	of_disks: BTreeSet<ChangeId>,
 	/// How many secrets keys of its making it gave its own record: an honest device shows
 	/// no more there, as none gives it one.
 	gifts_to_itself: usize,
@@ -275,7 +333,8 @@ struct Run {
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 33] = [
+const SITUATIONS: [&str; 34] = [
+	"what a forged change says of the devices' disks counted",
 	"a forged change counted",
 	"a forged change was set aside",
 	"a forged change was not taken",
@@ -363,6 +422,8 @@ impl Run {
 			)
 			.expect("asks");
 		let mail = open_the_mailbox(&name, &mut laptop, &mut rng);
+		let private = [("laptop", &laptop), ("phone", &phone)]
+			.map(|(device, library)| Private::new(&format!("{name}, {device} private"), library));
 		let mut run = Self {
 			seed,
 			infection,
@@ -374,6 +435,9 @@ impl Run {
 			secrets_key: DecryptionKey::generate(&mut TestRng::new(&format!(
 				"{name}, secrets key"
 			))),
+			disks: TestRng::new(&format!("{name}, disks")),
+			private: private.into(),
+			of_disks: BTreeSet::new(),
 			gifts_to_itself: 0,
 			rng,
 			honest: vec![
@@ -1026,6 +1090,7 @@ impl Run {
 		for (id, fate) in fates {
 			self.fate(id, fate);
 		}
+		self.check_disk(device, &counted);
 		let name = self.honest[device].name;
 		self.check_secrets_held(device);
 		// Whatever the infected device says on its record, an honest device takes new spaces
@@ -1090,6 +1155,69 @@ impl Run {
 				self.honest[revocation.by].name
 			);
 		}
+	}
+
+	/// Whatever the infected device says of an honest device's disk, that device has no copy nor
+	/// folder there that it did not write or keep itself, and what it has there stays.
+	fn check_disk(&mut self, device: usize, counted: &[(ChangeId, Shape, bool)]) {
+		if counted.iter().any(|(id, _, _)| self.of_disks.contains(id)) {
+			self.saw("what a forged change says of the devices' disks counted");
+		}
+		let personal = self.personal();
+		let now = self.at;
+		let library = &mut self.honest[device].library;
+		let checkouts = library.checkouts(personal).expect("reads");
+		let places = library.places(personal).expect("reads");
+		// As every sync ends. A device that was revoked may write nothing.
+		let deleted = library
+			.settle_checkouts(&BTreeMap::new(), now, &mut self.disks)
+			.unwrap_or_default();
+		let private = &self.private[device];
+		let name = self.honest[device].name;
+		check!(
+			self,
+			checkouts.is_empty() && places.is_empty() && deleted.is_empty(),
+			"the {name} takes another device's word for its disk: {checkouts:?}, {places:?}, {deleted:?}"
+		);
+		check!(
+			self,
+			common::files(&private.folder) == private.files,
+			"what the {name} never gave to NibKeep changed"
+		);
+	}
+
+	/// Nor does it look for a backup there, or tell anyone what a file there holds.
+	fn check_disk_unread(&mut self, device: usize) {
+		let personal = self.personal();
+		let now = self.at;
+		let peer = self.keys[2].short();
+		let (content, size) = self.private[device].content();
+		let library = &mut self.honest[device].library;
+		let found = library.find_backups(&BTreeMap::new()).expect("looks");
+		let challenge = Challenge {
+			sealed: content,
+			key: [7; 32],
+			ranges: vec![Range {
+				offset: 0,
+				len: u32::try_from(size).expect("small"),
+			}],
+			plain: true,
+		};
+		let time = || now;
+		let answers = Syncing::new(library, &time)
+			.prove(personal, &peer, std::slice::from_ref(&challenge))
+			.unwrap_or_default();
+		let name = self.honest[device].name;
+		check!(
+			self,
+			found.is_empty(),
+			"the {name} found a backup: {found:?}"
+		);
+		check!(
+			self,
+			answers.iter().all(Option::is_none),
+			"the {name} read a file that it never gave to NibKeep"
+		);
 	}
 
 	/// Whatever the infected device says of the secrets, an honest device shows the laptop
@@ -1388,6 +1516,77 @@ impl Run {
 		operations
 	}
 
+	/// What the infected device says of the honest devices' disks, as they would say it: that
+	/// each found its private file there, wrote it as a copy, one that holds it or, every other
+	/// time, one that a purge emptied, keeps its folder, and that a backup is in it.
+	fn of_disks(&mut self) -> Vec<Operation> {
+		let emptied = self.forged.len() % 2 == 1;
+		(0..self.private.len())
+			.flat_map(|device| self.of_disk(device, emptied))
+			.collect()
+	}
+
+	/// What [`Run::of_disks`] says of one device's disk.
+	fn of_disk(&mut self, device: usize, emptied: bool) -> Vec<Operation> {
+		let private = &self.private[device];
+		let (hash, size) = private.content();
+		let content = Value::content_of(hash, size);
+		let text = |path: &std::path::Path| Value::Text(path.display().to_string());
+		let kind = |kind: &TypeName| (fields::TYPE, Value::Text(kind.to_string()));
+		let device = Value::Reference(private.device);
+		let [file, folder, origin, checkout, place] =
+			std::array::from_fn(|_| self.disks.entity_id());
+		let plain = [
+			(PATH, text(&private.file())),
+			(MODIFIED, common::modified_of(&private.file())),
+			(SIZE, Value::Integer(i64::try_from(size).expect("small"))),
+		];
+		let mut of_checkout = vec![
+			kind(&CHECKOUT),
+			(CHECKOUT_OF, Value::Reference(file)),
+			(CHECKED_OUT_ON, device.clone()),
+		];
+		if !emptied {
+			of_checkout.push((CONTENT, content.clone()));
+		}
+		of_checkout.extend(plain.clone());
+		let mut of_origin = vec![
+			kind(&ORIGIN),
+			(ORIGIN_OF, Value::Reference(file)),
+			(FOUND_ON, device.clone()),
+			(CONTENT, content.clone()),
+		];
+		of_origin.extend(plain);
+		let of_place = vec![
+			kind(&FOLDER_PLACE),
+			(PLACE_OF, Value::Reference(folder)),
+			(ON_DEVICE, device),
+			(PATH, text(&private.folder)),
+			(PLACE_MODE, Value::Text("live".to_owned())),
+		];
+		let space = self.infected.personal_space().to_string();
+		let of_backup = vec![
+			(fields::TYPE, Value::Text("org.nibkeep.backup".to_owned())),
+			(field("org.nibkeep.backup-folder"), text(&private.folder)),
+			(field("org.nibkeep.backup-space"), Value::Text(space)),
+		];
+		[
+			(file, vec![kind(&FILE), (CONTENT, content)]),
+			(folder, vec![kind(&FOLDER)]),
+			(origin, of_origin),
+			(checkout, of_checkout),
+			(place, of_place),
+			(private.backup, of_backup),
+		]
+		.into_iter()
+		.flat_map(|(entity, says)| says.into_iter().map(move |says| (entity, says)))
+		.map(|(entity, (field, value))| {
+			let id = self.disks.statement_id();
+			Operation::assert(Statement::new(id, entity, field, value))
+		})
+		.collect()
+	}
+
 	/// A password that the infected device writes plainly, a fifth of the time, on a login
 	/// or on something new, drawn from a stream of its own.
 	fn plain_password(&mut self) -> Option<Operation> {
@@ -1539,7 +1738,7 @@ impl Run {
 		known: &[(ChangeId, u64, u64)],
 	) -> Purges {
 		let mut purges = Purges::default();
-		if !self.chance(40) {
+		if !self.chance(60) {
 			return purges;
 		}
 		let ids: BTreeSet<ChangeId> = known.iter().map(|(id, _, _)| *id).collect();
@@ -1632,6 +1831,10 @@ impl Run {
 		};
 		let mut operations = self.forged_operations(governs, &purges, &known);
 		operations.extend(governs.then(|| self.secrets_operation()));
+		let of_disks = !governs && purges.is_empty();
+		if of_disks {
+			operations.extend(self.of_disks());
+		}
 		let revokes = self.revoked_in(&operations);
 		let mut draft = Draft::new(
 			parents.iter().copied(),
@@ -1689,6 +1892,9 @@ impl Run {
 		let fits = fits(governs, &draft);
 		for device in revokes {
 			self.revoking[device].insert(parcel.id());
+		}
+		if of_disks {
+			self.of_disks.insert(parcel.id());
 		}
 		self.forged.push(Forged {
 			parcel,
@@ -1974,6 +2180,7 @@ impl Run {
 		// Else the infected device revoked both honest ones before either revoked it, as a
 		// device of the person's may.
 		for device in 0..self.honest.len() {
+			self.check_disk_unread(device);
 			let now = self.tick();
 			let report = self.honest[device].library.verify(now);
 			match report {
@@ -1999,6 +2206,7 @@ impl Run {
 			.chain([&self.infected])
 			.map(|library| library.library_directory().expect("a library").to_owned())
 			.chain([self.mail.relay.store.folder().to_owned()])
+			.chain(self.private.iter().map(|private| private.folder.clone()))
 			.collect()
 	}
 }

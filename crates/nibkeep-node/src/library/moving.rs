@@ -24,7 +24,7 @@ use nibkeep_std::{
 };
 use nibkeep_time::Timestamp;
 
-use super::export::OWN_RECORDS;
+use super::export::{OWN_RECORDS, blake3_of};
 use super::links::Links;
 use super::planner::gone;
 use super::{Library, held_copies_in};
@@ -204,6 +204,8 @@ impl Library {
 		self.check_not_group(to)?;
 		// What other programs wrote, so that nothing moved since, or edited, is missed.
 		self.catch_up()?;
+		// It signs what it brings, whoever wrote it.
+		self.list_own(to)?;
 		let taken = self.to_move((from, to), entity, (history, secrets))?;
 		// What would fail later, before anything is written; and where its secret values go.
 		self.check_contents_here((from, to), &taken)?;
@@ -616,7 +618,8 @@ impl Library {
 	/// that holds `to`, by the choices of a replica on it that is not revoked, and whose
 	/// content, if they recorded one, the move `taken` takes anyway, ordered by ID: where
 	/// those files' plain copies are, which the other space then knows of, and which their
-	/// device keeps checking there. Those of other devices, as other members', which this
+	/// device keeps checking there. Those of this device only if this replica noted them
+	/// ([`noted`](super::noted)), as the move signs what it brings. Those of other devices, as other members', which this
 	/// replica cannot tell, or the user's that do not hold `to`, stay, and are purged with what
 	/// the move leaves behind; so are those of a version that the move leaves.
 	fn plain_copies_moving(
@@ -653,7 +656,11 @@ impl Library {
 					Value::Blob { hash: content, .. } => Some(content),
 					_ => None,
 				});
-			if devices.contains(&personal.canonical(device)?)
+			let device = personal.canonical(device)?;
+			if device == self.info.device && !self.is_noted_copy(from, record)? {
+				continue;
+			}
+			if devices.contains(&device)
 				&& content.is_none_or(|content| taken.contents.contains_key(&content))
 			{
 				moving_along.push(record);
@@ -1223,7 +1230,10 @@ impl Library {
 			} else {
 				let mut sealed = None;
 				for original in &originals {
-					if let Ok(file) = File::open(original) {
+					// One that changed since is not what moves, and is not to be sealed there.
+					if blake3_of(original).is_ok_and(|found| found == *content)
+						&& let Ok(file) = File::open(original)
+					{
 						sealed = Some(target.stored.import_blob_sharing(
 							&target.keys,
 							(file, secret),

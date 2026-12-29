@@ -439,6 +439,8 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(Vec<PathBuf>, usize), NodeError> {
+		// It signs the rest of the changes that it empties, whoever made them.
+		self.list_own(space)?;
 		self.open_claimed(space, (contents, of_secrets), wall_millis)?;
 		// What the checkouts held before, by which their hashes tell what the purge leaves
 		// unchanged.

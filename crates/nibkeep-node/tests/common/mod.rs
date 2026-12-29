@@ -637,6 +637,16 @@ pub(crate) fn sum_again(directory: &Path, path: &str) {
 	std::fs::write(directory.join("SHA256SUMS"), sums).expect("writes");
 }
 
+/// When a file was modified, as a record of it says.
+pub(crate) fn modified_of(path: &Path) -> nibkeep_model::Value {
+	let at = (std::fs::metadata(path).and_then(|metadata| metadata.modified())).expect("a time");
+	let since = at.duration_since(std::time::UNIX_EPOCH).expect("since");
+	let millis = u64::try_from(since.as_millis()).expect("fits");
+	let day = nibkeep_time::Day::from_unix_millis(millis, 0).expect("a day");
+	let second = nibkeep_time::Day::second_of_day(millis, 0);
+	nibkeep_model::Value::Date(nibkeep_time::Edtf::moment(day, second, 0).expect("a moment"))
+}
+
 /// Puts a link to the folder `to` at `at`, in place of the empty folder there: on Windows a
 /// junction, which takes no right that a user lacks.
 pub(crate) fn link_in_place_of(at: &Path, to: &Path) {

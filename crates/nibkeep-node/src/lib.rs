@@ -83,8 +83,8 @@ pub use library::places::{
 	FolderLogEntry, FolderPoint, FolderSecrets, GitReader, GitRepository, InOpenFolder, Keeping,
 	KeptInStep, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode,
 	PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
-	RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds, StartPreview,
-	TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
+	REPLACED_LIBRARY, RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds,
+	StartPreview, TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
 };
 pub use library::policies::{
 	CheckedFile, Choice, ChosenBy, Conditions, Folder, Kept, Lacks, Needs, NewRule, POLICY, Place,
@@ -164,6 +164,7 @@ pub use nibkeep_net::{
 	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
 pub use nibkeep_store::{
-	Damage, Looks, Repaired, RepairedBlobs, Save, SaveId, Saved, SavedContent, Ticks, holds_words,
+	Damage, LockFile, Looks, Repaired, RepairedBlobs, Save, SaveId, Saved, SavedContent, Ticks,
+	holds_words,
 };
 pub use nibkeep_sync::{Counts, Reason, SpaceSynced, SyncError, Synced};

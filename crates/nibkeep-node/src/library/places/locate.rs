@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::paths::is_safe_path;
+use super::paths::{is_aside, is_safe_path};
 use super::state::{joined, split};
 
 /// Where a path of a folder is on the disk, as far as the disk tells.
@@ -101,7 +101,7 @@ pub(crate) fn located(root: &Path, path: &str, apart: &[PathBuf]) -> Located {
 /// Where the path `path` of the place `root` is on the disk, with the folders listed in
 /// `listings`, as the disk was when they were first listed.
 pub(crate) fn located_in(listings: &Listings, root: &Path, path: &str) -> Located {
-	if !is_safe_path(path) {
+	if !is_safe_path(path) && !is_aside(path) {
 		return Located::Absent;
 	}
 	// The inside of a Git repository is Git's: a folder neither writes nor deletes there.

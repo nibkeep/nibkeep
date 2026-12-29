@@ -27,13 +27,11 @@ use super::locate::{
 	Blocked, Located, goes_through_folders, located, place_for_new, places_for_new,
 };
 use super::own::{is_link_to, link_to};
-use super::paths::{fits_this_system, is_reserved};
+use super::paths::{ASIDE, fits_this_system, is_reserved, is_temporary};
 use super::repositories::repositories_between;
 use super::secrecy::Rules;
 use super::state::{Current, folders_between, joined, split, stayed};
-use super::walk::{
-	Found, FoundKind, Number, hash_found, is_temporary, look, nanos, open_found, walk,
-};
+use super::walk::{Found, FoundKind, Number, hash_found, look, nanos, open_found, walk};
 use super::{FolderState, MovedCopy, PLACE_TYPES, PlaceMode, on_demand};
 use crate::NodeError;
 use crate::library::Library;
@@ -1530,7 +1528,7 @@ pub(super) fn aside_for(source: &Path) -> PathBuf {
 	hasher.update(b"moved aside\0");
 	hasher.update(name.unwrap_or_default());
 	let digest = hasher.finalize().to_hex();
-	source.with_file_name(format!(".nib-tree-{}", &digest[..16]))
+	source.with_file_name(format!("{ASIDE}{}", &digest[..16]))
 }
 
 /// Where, in a place's folder, the copy at the path `at` is while it is aside.

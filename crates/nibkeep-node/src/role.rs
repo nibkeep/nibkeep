@@ -2263,7 +2263,7 @@ fn run_backups<R: CryptoRng + Send + 'static>(
 			present: BTreeSet::new(),
 			updates: Vec::new(),
 		};
-		for (backup, folder) in library.find_backups(&remembered)? {
+		for (backup, folder) in library.find_backups_to_update(&remembered)? {
 			look.present.insert(backup.id);
 			let now = (holding.now)();
 			let kept = library.changes_kept()?;

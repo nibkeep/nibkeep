@@ -17,7 +17,7 @@ use nibkeep_base::{Hash, Hasher};
 
 use super::on_demand::{content_away, is_away};
 use super::pace::Turn;
-use super::paths::{is_reserved, relative_path};
+use super::paths::{is_reserved, is_temporary, relative_aside, relative_path};
 
 /// The name of the files that say what commits leave out.
 pub(crate) const NIBIGNORE: &str = ".nibignore";
@@ -122,7 +122,7 @@ impl Apart {
 	fn leaves_out(&self, entry: &ignore::DirEntry, met: Option<&std::sync::Mutex<Met>>) -> bool {
 		let name = entry.file_name().to_string_lossy();
 		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
-		if is_reserved(&name) || is_temporary(&name) {
+		if is_reserved(&name) {
 			if let Some(Ok(mut met)) = met.map(std::sync::Mutex::lock) {
 				let path = entry.path().to_path_buf();
 				if is_folder && name.starts_with(".nib-clone-") {
@@ -264,7 +264,9 @@ fn walk_looking(
 	let in_folder = |met: &PathBuf| relative_path(met.strip_prefix(root).ok()?).ok();
 	walked.repositories = met.repositories.iter().filter_map(in_folder).collect();
 	walked.repositories.sort();
-	walked.aside = met.aside.iter().filter_map(in_folder).collect();
+	walked.aside = (met.aside.iter())
+		.filter_map(|met| relative_aside(met.strip_prefix(root).ok()?))
+		.collect();
 	walked
 }
 
@@ -335,19 +337,6 @@ pub(crate) fn is_bare(folder: &Path) -> bool {
 	fs::symlink_metadata(folder.join("HEAD")).is_ok_and(|metadata| metadata.is_file())
 		&& fs::symlink_metadata(folder.join("objects")).is_ok_and(|metadata| metadata.is_dir())
 		&& fs::symlink_metadata(folder.join("refs")).is_ok_and(|metadata| metadata.is_dir())
-}
-
-/// Whether a name is that of what NibKeep writes beside a copy or a clone before it puts it
-/// in place, as `.nib-tree-`, `.nib-checkout-` or `.nib-clone-` and sixteen hexadecimal
-/// digits, which a crash may leave behind.
-pub(super) fn is_temporary(name: &str) -> bool {
-	[".nib-tree-", ".nib-checkout-", ".nib-clone-"]
-		.iter()
-		.any(|start| {
-			name.strip_prefix(start).is_some_and(|digest| {
-				digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-			})
-		})
 }
 
 /// Whether a file's name says that a program keeps it only for a while, or for itself: an

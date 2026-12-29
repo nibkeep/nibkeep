@@ -13,6 +13,7 @@ use nibkeep_log::History as _;
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, State, Statement, TypeName, Types, Value, fields};
+use nibkeep_std::{CHECKED_OUT_ON, FOUND_ON, ON_DEVICE, PLUGIN_APPROVAL};
 use nibkeep_time::Timestamp;
 use serde_json::Value as Json;
 
@@ -27,6 +28,9 @@ use crate::NodeError;
 /// How many entities' changes an import saves in one batch.
 const BATCH: usize = 1_000;
 
+/// The fields that say on which device something is.
+const OF_DEVICE: &[FieldName] = &[FOUND_ON, CHECKED_OUT_ON, ON_DEVICE];
+
 /// What an import brought in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Imported {
@@ -38,7 +42,8 @@ pub struct Imported {
 	/// How many statements it replaced, as the export shows them replaced.
 	pub replaced: usize,
 	/// How many entities it left out: NibKeep's own records of users, devices, replicas and
-	/// spaces.
+	/// spaces, plugins' approvals, and what says where this device found files, wrote copies or
+	/// keeps folders.
 	pub skipped: usize,
 	/// How many files it added.
 	pub files: usize,
@@ -147,8 +152,9 @@ impl Line {
 impl Library {
 	/// Imports an export into a space, as `docs/spec/export.md` says: its files, and each of
 	/// its statements that the space lacks, with their IDs, replaced as the export shows them;
-	/// never NibKeep's own records of users, devices, replicas and spaces, nor the fields that
-	/// govern a space. Importing an export again adds nothing. Changes are saved in batches.
+	/// never NibKeep's own records of users, devices, replicas and spaces, nor plugins'
+	/// approvals, nor what says that something is on this device, nor the fields that govern
+	/// a space. Importing an export again adds nothing. Changes are saved in batches.
 	///
 	/// # Errors
 	///
@@ -220,6 +226,7 @@ impl Library {
 				"its manifest counts another number of entities".to_owned(),
 			));
 		}
+		self.list_own(space)?;
 		let (files, lengths) = self.sealing_together(space, |library| {
 			library.import_files(space, directory, &manifest, wall_millis, rng)
 		})?;
@@ -535,6 +542,49 @@ impl Library {
 		Ok(())
 	}
 
+	/// Whether a line of an export says something of this device that counts only where this
+	/// replica said it: where it found a file, wrote a copy or keeps a folder, or that it
+	/// approved a plugin; or adds to a record of the space's that an import may not write,
+	/// whatever the line calls it. An import signs what it brings, whoever wrote the export.
+	fn is_of_this_device(&self, space: SpaceId, line: &Line) -> Result<bool, NodeError> {
+		let state = self.space(space)?.stored.log().state();
+		let is_kept = |entity: EntityId| -> Result<bool, NodeError> {
+			let kinds = state.current(state.canonical(entity)?, &fields::TYPE)?;
+			Ok(kinds.iter().any(|kind| {
+				let kind = kind.value.as_text();
+				kind == Some(PLUGIN_APPROVAL.as_str())
+					|| OWN_RECORDS.iter().any(|own| kind == Some(own.as_str()))
+			}))
+		};
+		if is_kept(line.entity)? {
+			return Ok(true);
+		}
+		for held in &line.held {
+			let (field, value) = (&held.statement.field, &held.statement.value);
+			if *field == fields::TYPE && value.as_text() == Some(PLUGIN_APPROVAL.as_str()) {
+				return Ok(true);
+			}
+			let Some(named) = value.as_reference() else {
+				continue;
+			};
+			if *field == fields::MERGED_INTO && is_kept(named)?
+				|| OF_DEVICE.contains(field) && state.canonical(named)? == self.info.device
+			{
+				return Ok(true);
+			}
+		}
+		for field in OF_DEVICE {
+			for device in state.current(line.entity, field)? {
+				if let Some(device) = device.value.as_reference()
+					&& state.canonical(device)? == self.info.device
+				{
+					return Ok(true);
+				}
+			}
+		}
+		Ok(false)
+	}
+
 	/// What the space lacks of a line of an export, counted in `imported`: the assertions of
 	/// the statements it does not hold, each replacing what the export says it replaced, and
 	/// a retraction of those that the export shows replaced and the space does not, unless
@@ -549,7 +599,7 @@ impl Library {
 		imported: &mut Imported,
 	) -> Result<Lacking, NodeError> {
 		let mut lacking = Lacking::default();
-		if line.own_record {
+		if line.own_record || self.is_of_this_device(space, line)? {
 			imported.skipped += 1;
 			return Ok(lacking);
 		}

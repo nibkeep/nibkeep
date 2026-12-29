@@ -30,6 +30,8 @@ mod groups;
 mod history;
 mod homes;
 mod import;
+mod infected_backups;
+mod infected_files;
 mod infected_in_groups;
 mod infected_mailbox;
 mod infected_simulation;

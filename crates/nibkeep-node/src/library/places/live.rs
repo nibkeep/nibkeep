@@ -215,11 +215,10 @@ impl Library {
 		space: SpaceId,
 		place: EntityId,
 	) -> Result<Option<PlaceMode>, NodeError> {
-		let log = self.space(space)?.stored.log();
-		let this_replica = self.replica.signing.id();
+		let state = self.space(space)?.stored.log().state();
 		let mut said = BTreeSet::new();
-		for statement in log.state().current(place, &PLACE_MODE)? {
-			if log.author_of(statement.id)? != Some(this_replica) {
+		for statement in state.current(place, &PLACE_MODE)? {
+			if !self.is_own_word(space, statement.id)? {
 				return Ok(None);
 			}
 			said.insert(statement.value.as_text().map(PlaceMode::of_code));

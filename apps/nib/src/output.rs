@@ -3503,7 +3503,7 @@ pub(crate) fn imported(
 	}
 	write!(
 		output,
-		"Imported from {}: {} added and {} replaced, of {}, and {}; left out {} of users, devices, replicas and spaces",
+		"Imported from {}: {} added and {} replaced, of {}, and {}; left out {} that only a library itself makes, such as of its devices",
 		folder.display(),
 		count(imported.added, "value", "values"),
 		count(imported.replaced, "value", "values"),
@@ -9602,7 +9602,7 @@ mod tests {
 		};
 		assert_eq!(
 			printed(&report, false),
-			"Imported from export: 5 values added and 0 values replaced, of 3 entities, and 0 files; left out 0 records of users, devices, replicas and spaces\n"
+			"Imported from export: 5 values added and 0 values replaced, of 3 entities, and 0 files; left out 0 records that only a library itself makes, such as of its devices\n"
 		);
 		report.types_left_out = vec![
 			"local.note".parse().expect("a name"),
@@ -9610,7 +9610,7 @@ mod tests {
 		];
 		assert!(
 			printed(&report, false).ends_with(
-				"left out 0 records of users, devices, replicas and spaces, and the export's definitions of local.note, local.recipe, which the library defines otherwise\n"
+				"left out 0 records that only a library itself makes, such as of its devices, and the export's definitions of local.note, local.recipe, which the library defines otherwise\n"
 			)
 		);
 		let json: serde_json::Value = serde_json::from_str(&printed(&report, true)).expect("JSON");

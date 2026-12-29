@@ -179,11 +179,20 @@ impl Drop for CloneFolder {
 }
 
 /// Removes the hidden folder `hidden` of a clone that was stopped, if there is one; `false` if
-/// it is still there, as its clone runs, the file system does not tell, or a program holds a
-/// file in it. The caller holds the lock of the places.
+/// it is still there, as its clone runs, the file system does not tell, a program holds a
+/// file in it, or it holds what no clone put there: its name alone does not make a folder one
+/// to delete. The caller holds the lock of the places.
 pub(super) fn remove_stopped_clone(hidden: &Path) -> bool {
 	if !fs::symlink_metadata(hidden).is_ok_and(|metadata| metadata.is_dir()) {
 		return true;
+	}
+	let is_of_a_clone = fs::read_dir(hidden).is_ok_and(|mut entries| {
+		entries.all(|entry| {
+			entry.is_ok_and(|entry| entry.file_name() == CLONE || entry.file_name() == LOCK)
+		})
+	});
+	if !is_of_a_clone {
+		return false;
 	}
 	let stopped = match File::options().write(true).open(hidden.join(LOCK)) {
 		Ok(lock) => LockFile::new(lock).try_lock().is_ok(),
@@ -1249,8 +1258,12 @@ impl Library {
 	}
 
 	/// Whether a person's replica made a statement: one that the space lists and has not
-	/// revoked, and no AI agent's. One it cannot tell is not trusted.
+	/// revoked, and no AI agent's. One it cannot tell is not trusted, as one that a purge stated
+	/// again, which the purger signed, whoever made it.
 	fn made_by_person(&self, space: SpaceId, statement: StatementId) -> bool {
+		if self.is_restated(space, statement).unwrap_or(true) {
+			return false;
+		}
 		let Ok(open) = self.space(space) else {
 			return false;
 		};
