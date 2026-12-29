@@ -19,7 +19,7 @@ use crate::blob::answer_blobs;
 use crate::message::SyncMessage;
 use crate::session::{HELLO, answer_spaces, end, hello_message};
 use crate::side::{Offered, Side};
-use crate::{BlobBytes, Challenge, Counts, Holding, SpaceSynced, SyncError, Transport};
+use crate::{BlobBytes, Challenge, Counts, Holding, Listed, SpaceSynced, SyncError, Transport};
 
 /// The context of a recovery key's signature in a hello that looks for mailboxes.
 pub(crate) const RECOVERY_HELLO: &str = "nibkeep 2026-12 recovery hello";
@@ -404,6 +404,31 @@ pub trait Mailboxes {
 	///
 	/// Returns an error if the store cannot be read.
 	fn holdings(&mut self, caller: &Caller, log: SpaceId) -> Result<Vec<Holding>, Self::Error>;
+
+	/// What [`Mailboxes::holdings`] says, as a sync lists it: a store may name wrapped keys by
+	/// their items' IDs alone, which [`Mailboxes::key`] then reads as a sync sends them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn listed(&mut self, caller: &Caller, log: SpaceId) -> Result<Listed, Self::Error> {
+		Ok(self.holdings(caller, log)?.into())
+	}
+
+	/// The wrapped key that [`Mailboxes::listed`] named by the ID of its item, if the log still
+	/// holds it and no order hides it now.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn key(
+		&mut self,
+		_caller: &Caller,
+		_log: SpaceId,
+		_item: &[u8; 32],
+	) -> Result<Option<Holding>, Self::Error> {
+		Ok(None)
+	}
 
 	/// A change that the log holds and `caller` asks for, with its sealed payload and its
 	/// recipe if the mailbox holds them, and every wrapped key that it holds for it.
@@ -977,9 +1002,15 @@ impl<M: Mailboxes> Side for MailboxSide<'_, M> {
 		Ok(())
 	}
 
-	fn holdings(&mut self, log: SpaceId) -> Result<Vec<Holding>, SyncError> {
+	fn listed(&mut self, log: SpaceId) -> Result<Listed, SyncError> {
 		self.mailboxes
-			.holdings(self.caller, log)
+			.listed(self.caller, log)
+			.map_err(SyncError::holder)
+	}
+
+	fn key(&mut self, log: SpaceId, item: &[u8; 32]) -> Result<Option<Holding>, SyncError> {
+		self.mailboxes
+			.key(self.caller, log, item)
 			.map_err(SyncError::holder)
 	}
 

@@ -59,6 +59,11 @@ pub const WAIT_DAYS: u32 = 30;
 /// first upload of many GiB takes as many days.
 pub const UPLOAD: u64 = 1 << 30;
 
+/// How many times what one replica may upload in a day a mailbox takes in a day from all of
+/// them: enough for a family's phones and computers on a busy day, whatever keys an owner
+/// device lists after each other.
+pub const MOST_LIMITS: u64 = 8;
+
 /// How far ahead of the relay's clock a change's time may be: 10 minutes, as on a replica.
 pub const MAX_DRIFT: u64 = 600_000;
 
@@ -210,6 +215,10 @@ impl std::fmt::Debug for MailboxStore {
 
 struct Shared {
 	db: Mutex<Connection>,
+	/// A connection of its own for what the relay's ports ask of each device that calls
+	/// ([`MailboxStore::forwards`]), which reads alone, so that neither those calls nor the
+	/// mailboxes' syncs wait for each other: in SQLite's WAL, a reader waits for no writer.
+	reading: Mutex<Connection>,
 	folder: PathBuf,
 	settings: Settings,
 	clock: Clock,
@@ -306,15 +315,19 @@ impl MailboxStore {
 		#[cfg(unix)]
 		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 		drop(options.open(&path)?);
-		let mut db = Connection::open(path)?;
+		let mut db = Connection::open(&path)?;
 		db.busy_timeout(BUSY_TIMEOUT)?;
 		rusqlite::vtab::array::load_module(&db)?;
 		let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
 		db.pragma_update(None, "synchronous", "NORMAL")?;
 		schema::prepare(&mut db)?.map_err(MailboxError::Version)?;
+		let reading = Connection::open(path)?;
+		reading.busy_timeout(BUSY_TIMEOUT)?;
+		reading.pragma_update(None, "query_only", true)?;
 		Ok(Self {
 			shared: Arc::new(Shared {
 				db: Mutex::new(db),
+				reading: Mutex::new(reading),
 				folder: folder.to_owned(),
 				settings,
 				clock,
@@ -397,8 +410,13 @@ impl MailboxStore {
 	/// Returns an error if the database cannot be read.
 	pub fn forwards(&self, endpoint: &[u8; 32]) -> Result<bool, MailboxError> {
 		let now = self.time();
-		self.read(|db| {
-			Ok(db.query_row(
+		let db = self
+			.shared
+			.reading
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		Ok(db
+			.prepare_cached(
 				"SELECT EXISTS (SELECT 1 FROM guests WHERE endpoint = ?1 AND until >= ?2)
 				OR EXISTS (SELECT 1 FROM endpoints AS e WHERE e.endpoint = ?1 AND (
 					EXISTS (SELECT 1 FROM owners AS o JOIN mailboxes AS m USING (mailbox)
@@ -411,10 +429,8 @@ impl MailboxStore {
 					OR EXISTS (SELECT 1 FROM added AS a JOIN logs AS l ON l.id = a.log
 						JOIN mailboxes AS m ON m.mailbox = l.mailbox
 						WHERE a.key = e.key AND m.forwards AND (m.ends IS NULL OR m.ends > ?2))))",
-				params![endpoint.as_slice(), now],
-				|row| row.get(0),
-			)?)
-		})
+			)?
+			.query_row(params![endpoint.as_slice(), now], |row| row.get(0))?)
 	}
 
 	/// The endpoints that the replicas which may use a mailbox now last proved by a hello.

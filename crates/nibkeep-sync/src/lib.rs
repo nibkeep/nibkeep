@@ -29,7 +29,7 @@ pub use pair::{Joined, Sponsored, Sponsoring, join, joined, refuse, sponsor};
 pub use proof::{
 	CHALLENGES_AT_ONCE, Challenge, MOST_RANGE_LEN, MOST_RANGES, RANGE_LEN, RANGES, Range,
 };
-pub use reconcile::{Holding, item_id};
+pub use reconcile::{Holding, Listed, item_id};
 pub use session::{
 	BlobBytes, Counts, Holder, Peer, SpaceSynced, Synced, hello_of, initiate, initiate_apart,
 	respond,
@@ -300,7 +300,8 @@ pub mod fuzzing {
 					id: Hash::of(&[byte]),
 					issued: u64::from(byte),
 				})
-				.collect()
+				.collect::<Vec<_>>()
+				.into()
 		};
 		if let Ok(mut responder) = Reconciling::new(holdings()) {
 			let _ = responder.respond(bytes);
@@ -325,7 +326,8 @@ pub mod fuzzing {
 					id: Hash::of(&[byte]),
 					issued: u64::from(byte),
 				})
-				.collect(),
+				.collect::<Vec<_>>()
+				.into(),
 		)
 		.expect("a set");
 		initiator.initiate().expect("a message")
