@@ -744,13 +744,7 @@ impl Mailboxes for MailboxStore {
 	}
 
 	fn order_of(&mut self, caller: &Caller, number: u64) -> Result<Option<Order>, MailboxError> {
-		self.read(|db| {
-			let encoded: Option<Vec<u8>> = db
-				.prepare_cached("SELECT encoded FROM orders WHERE mailbox = ?1 AND number = ?2")?
-				.query_row(params![caller.mailbox.as_bytes(), number], |row| row.get(0))
-				.optional()?;
-			Ok(encoded.map(|encoded| decode_order(&encoded)).transpose()?)
-		})
+		self.read(|db| Ok(orders::order(db, caller.mailbox.as_bytes(), number)?))
 	}
 
 	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
@@ -761,7 +755,17 @@ impl Mailboxes for MailboxStore {
 	}
 
 	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MailboxError> {
+		let now = self.time();
 		self.write(|db, _| {
+			let Some(access) = access(db, caller, now)? else {
+				return Ok(Err(Refusal::NotAllowed));
+			};
+			let Some(order) = orders::order(db, caller.mailbox.as_bytes(), number)? else {
+				return Ok(Ok(()));
+			};
+			if !access.may_object(&order) {
+				return Ok(Err(Refusal::NotAllowed));
+			}
 			orders::object(db, caller.mailbox.as_bytes(), number, caller.key.id())?;
 			Ok(Ok(()))
 		})
@@ -812,6 +816,10 @@ impl Mailboxes for MailboxStore {
 		let now = self.time();
 		self.write(|db, _| {
 			let mailbox = caller.mailbox.as_bytes();
+			// A key that no longer stands gets none.
+			if access(db, caller, now)?.is_none_or(|access| !access.stands()) {
+				return Ok(Err(Refusal::NotAllowed));
+			}
 			// A mailbox ordered closed gives none.
 			let closing: bool = db
 				.prepare_cached(

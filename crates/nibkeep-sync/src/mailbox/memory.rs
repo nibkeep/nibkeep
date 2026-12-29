@@ -993,6 +993,12 @@ impl Mailboxes for MemoryMailboxes {
 	}
 
 	fn object(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, MemoryError> {
+		let access = self.access(caller)?.unwrap_or_default();
+		if let Some(order) = self.order_of(caller, number)?
+			&& !access.may_object(&order)
+		{
+			return Ok(Err(Refusal::NotAllowed));
+		}
 		if let Some(ordered) = self.lock().mailbox(caller.mailbox)?.orders.get_mut(&number) {
 			if ordered.objections.len() < MOST_OBJECTIONS {
 				ordered.objections.insert(caller.key.id());
@@ -1029,6 +1035,9 @@ impl Mailboxes for MemoryMailboxes {
 	}
 
 	fn guest_pass(&mut self, caller: &Caller) -> Result<Decided<GuestPass>, MemoryError> {
+		if !self.access(caller)?.unwrap_or_default().stands() {
+			return Ok(Err(Refusal::NotAllowed));
+		}
 		let mut inner = self.lock();
 		let now = inner.now;
 		// A mailbox ordered closed gives none, nor one whose plan does not forward or ended.

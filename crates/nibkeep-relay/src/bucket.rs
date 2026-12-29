@@ -281,8 +281,15 @@ impl BucketKeys {
 	/// lines; it never quotes the file.
 	pub fn read(path: &Path) -> Result<Self, String> {
 		let shown = path.display();
-		let metadata = std::fs::metadata(path)
-			.map_err(|error| format!("cannot read the bucket's keys in {shown}: {error}"))?;
+		let cannot = |error| format!("cannot read the bucket's keys in {shown}: {error}");
+		let no_file = || format!("{shown} is no file");
+		// Opening a pipe would wait for its other end.
+		if !std::fs::metadata(path).map_err(cannot)?.is_file() {
+			return Err(no_file());
+		}
+		// Of the file once open, so that what is read is what was looked at.
+		let mut file = std::fs::File::open(path).map_err(cannot)?;
+		let metadata = file.metadata().map_err(cannot)?;
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt as _;
@@ -293,12 +300,10 @@ impl BucketKeys {
 			}
 		}
 		if !metadata.is_file() {
-			return Err(format!("{shown} is no file"));
+			return Err(no_file());
 		}
-		let text = Zeroizing::new(
-			std::fs::read_to_string(path)
-				.map_err(|error| format!("cannot read the bucket's keys in {shown}: {error}"))?,
-		);
+		let mut text = Zeroizing::new(String::new());
+		file.read_to_string(&mut text).map_err(cannot)?;
 		let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
 		let (Some(id), Some(secret), None) = (lines.next(), lines.next(), lines.next()) else {
 			return Err(format!(

@@ -77,6 +77,22 @@ pub struct Access {
 	pub takes: bool,
 }
 
+impl Access {
+	/// Whether its key stands: it is an owner device's, or a log names it, so that it may have
+	/// a guest pass.
+	#[must_use]
+	pub const fn stands(&self) -> bool {
+		self.owner || !self.stands.is_empty()
+	}
+
+	/// Whether it may object to `order`: it may read the order's log, or the order closes the
+	/// mailbox.
+	#[must_use]
+	pub fn may_object(&self, order: &Order) -> bool {
+		order.log().is_none_or(|log| self.logs.contains(&log))
+	}
+}
+
 /// Why a mailbox does not do what a replica asked, which ends the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -312,8 +328,9 @@ pub trait Mailboxes {
 	/// Returns an error if the store cannot be read or written.
 	fn cancel(&mut self, caller: &Caller, number: u64) -> Result<Decided<()>, Self::Error>;
 
-	/// `[26]`, from a replica that may use the order's log, or any for an order to close the
-	/// mailbox: objects to an open or stopped order, which stops it. The mailbox names
+	/// `[26]`, from a replica that may read the order's log, or any for an order to close the
+	/// mailbox: objects to an open or stopped order, which stops it, and refuses a replica that
+	/// may not, as its access may have changed since the responder looked. The mailbox names
 	/// [`MOST_OBJECTIONS`](super::MOST_OBJECTIONS) objections of an order at most.
 	///
 	/// # Errors
@@ -337,8 +354,8 @@ pub trait Mailboxes {
 	/// Returns an error if the store cannot be read or written.
 	fn set_wait(&mut self, caller: &Caller, days: u32) -> Result<Decided<()>, Self::Error>;
 
-	/// `[29]`: a new guest pass, 16 random bytes, for an hour; [`Refusal::Busy`] if the
-	/// mailbox has 16 that have not expired.
+	/// `[29]`: a new guest pass, 16 random bytes, for an hour, for a replica whose key still
+	/// stands; [`Refusal::Busy`] if the mailbox has 16 that have not expired.
 	///
 	/// # Errors
 	///
@@ -813,7 +830,7 @@ fn answer<M: Mailboxes>(
 		Request::Object(number) => {
 			// An objection to no open or stopped order changes nothing.
 			if let Some(order) = mailboxes.order_of(caller, number).map_err(holder)? {
-				if order.log().is_some_and(|log| !access.logs.contains(&log)) {
+				if !access.may_object(&order) {
 					return Err(SyncError::NotAllowed("an objection on a log not listed"));
 				}
 				decided(mailboxes.object(caller, number).map_err(holder)?)?;
@@ -831,7 +848,7 @@ fn answer<M: Mailboxes>(
 			Answer::Done(28)
 		}
 		Request::GuestPass => {
-			if !access.owner && access.stands.is_empty() {
+			if !access.stands() {
 				return Err(SyncError::NotAllowed("a guest pass for a removed key"));
 			}
 			Answer::Pass(decided(mailboxes.guest_pass(caller).map_err(holder)?)?)
