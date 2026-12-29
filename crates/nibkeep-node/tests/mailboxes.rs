@@ -1572,13 +1572,18 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	through_mailboxes(&mut phone, now() + 3_000);
 
 	// The plan ends: the phone's sync sends nothing, and tells when the mailbox goes.
-	let ends = clock.now();
+	let ends = clock.now() + 1_000;
 	let ended = Plan {
 		storage: Some(1 << 30),
 		forwards: true,
 		ends: Some(ends),
 	};
-	assert!(store.set_plan(mailbox, &ended).expect("sets"));
+	let ending = relay.plan_token(mailbox, 2, ended);
+	assert_eq!(
+		store.renew(&ending, &relay.endpoint()).expect("renews"),
+		nibkeep_relay::mailbox::Renewal::Renewed
+	);
+	clock.advance(1_000);
 	let late = add_book(
 		&mut phone,
 		personal,
@@ -1605,12 +1610,12 @@ fn a_mailbox_whose_plan_ended_is_only_taken_from_until_a_link_renews_it() {
 	// A link of the relay's renews the plan; one of a mailbox that the phone does not use
 	// renews none.
 	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
-	let other = relay.link(relay.plan_token(MailboxId::from_bytes([9; 16]), 2, ended));
+	let other = relay.link(relay.plan_token(MailboxId::from_bytes([9; 16]), 3, ended));
 	assert!(matches!(
 		renew_mailbox(&mut phone, &network, &other, &now),
 		Err(NodeError::WhichMailbox(_))
 	));
-	let renewal = relay.link(relay.plan_token(mailbox, 2, Plan::lasting(2 << 30)));
+	let renewal = relay.link(relay.plan_token(mailbox, 3, Plan::lasting(2 << 30)));
 	let state = renew_mailbox(&mut phone, &network, &renewal, &now).expect("renews");
 	assert_eq!(
 		(state.storage, state.forwards, state.ends, state.destroys),

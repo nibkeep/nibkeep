@@ -50,9 +50,11 @@ pub enum Renewal {
 	OtherIssuer,
 }
 
-/// A mailbox's plan, and the issuer and serial of its latest token.
+/// A mailbox's plan, whether the operator set its end by hand, and the issuer and serial of
+/// its latest token.
 pub(super) struct PlanRow {
 	pub(super) plan: Plan,
+	pub(super) set_end: bool,
 	pub(super) issuer: Vec<u8>,
 	pub(super) serial: u64,
 }
@@ -60,7 +62,8 @@ pub(super) struct PlanRow {
 /// A mailbox's plan, if the relay keeps the mailbox.
 pub(super) fn plan(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<Option<PlanRow>> {
 	db.prepare_cached(
-		"SELECT storage, forwards, ends, issuer, serial FROM mailboxes WHERE mailbox = ?1",
+		"SELECT storage, forwards, ends, set_end, issuer, serial FROM mailboxes
+		WHERE mailbox = ?1",
 	)?
 	.query_row([mailbox], |row| {
 		Ok(PlanRow {
@@ -69,8 +72,9 @@ pub(super) fn plan(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<Option<P
 				forwards: row.get(1)?,
 				ends: row.get(2)?,
 			},
-			issuer: row.get(3)?,
-			serial: row.get(4)?,
+			set_end: row.get(3)?,
+			issuer: row.get(4)?,
+			serial: row.get(5)?,
 		})
 	})
 	.optional()
@@ -88,17 +92,18 @@ pub(super) const fn destroys(since: u64, wait: u32) -> u64 {
 	since.saturating_add(wait as u64 * DAY)
 }
 
-/// Sets a mailbox's plan at `now`, and the serial of its latest token; and notes since when
-/// the plan keeps nothing, where the one before it kept what came.
+/// Sets a mailbox's plan at `now`, whether the operator set its end by hand, and the serial
+/// of its latest token; and notes since when the plan keeps nothing, where the one before it
+/// kept what came.
 fn set(
 	db: &Connection,
 	mailbox: &[u8],
 	plan: &Plan,
-	serial: u64,
+	(set_end, serial): (bool, u64),
 	now: u64,
 ) -> rusqlite::Result<()> {
 	db.prepare_cached(
-		"UPDATE mailboxes SET storage = ?2, forwards = ?3, ends = ?4, serial = ?5,
+		"UPDATE mailboxes SET storage = ?2, forwards = ?3, ends = ?4, serial = ?5, set_end = ?7,
 			stopped = CASE WHEN ?2 IS NOT NULL THEN NULL WHEN storage IS NOT NULL THEN ?6
 				ELSE stopped END
 		WHERE mailbox = ?1",
@@ -109,7 +114,8 @@ fn set(
 		plan.forwards,
 		plan.ends,
 		serial,
-		now
+		now,
+		set_end
 	])?;
 	Ok(())
 }
@@ -162,12 +168,13 @@ pub(super) fn open(db: &Connection, token: &Token, key: KeyId, now: u64) -> rusq
 		return Ok(false);
 	}
 	if let Some(row) = plan(db, mailbox)? {
-		// For an owner device, a token of the plan's issuer: a later one renews it.
+		// For an owner device, a token of the plan's issuer: a later one renews it, unless the
+		// operator set the plan's end, as it may have been signed before.
 		if row.issuer != token.issuer || !keys::owners(db, mailbox)?.stands(&key) {
 			return Ok(false);
 		}
-		if token.serial > row.serial {
-			set(db, mailbox, &token.plan, token.serial, now)?;
+		if token.serial > row.serial && !row.set_end {
+			set(db, mailbox, &token.plan, (false, token.serial), now)?;
 		}
 		return Ok(true);
 	}
@@ -292,7 +299,8 @@ impl MailboxStore {
 
 	/// Renews a mailbox's plan with a token that the operator gives the relay, as a service
 	/// that sells plans sends them, by the rule that holds for a token that an owner device
-	/// presents: `relay` is the relay's endpoint key.
+	/// presents, but also where the operator set the plan's end: `relay` is the relay's
+	/// endpoint key.
 	///
 	/// # Errors
 	///
@@ -317,14 +325,16 @@ impl MailboxStore {
 			if token.serial <= row.serial {
 				return Ok(Renewal::Current);
 			}
-			set(db, mailbox, &token.plan, token.serial, now)?;
+			set(db, mailbox, &token.plan, (false, token.serial), now)?;
 			Ok(Renewal::Renewed)
 		})
 	}
 
-	/// Sets a mailbox's plan directly, as the operator may: its serial stays, so that a later
-	/// token of its issuer still renews it. `false` if the relay keeps no such mailbox, or the
-	/// plan gives nothing.
+	/// Sets a mailbox's plan directly, as the operator may. If it has an end, that end stands:
+	/// a token that an owner device presents renews the plan no more, whenever it was signed,
+	/// until the operator gives the relay a later token ([`MailboxStore::renew`]) or sets a
+	/// plan without an end. Its serial stays, so that later tokens of its issuer renew it then.
+	/// `false` if the relay keeps no such mailbox, or the plan gives nothing.
 	///
 	/// # Errors
 	///
@@ -338,7 +348,39 @@ impl MailboxStore {
 			let Some(row) = self::plan(db, mailbox.as_bytes())? else {
 				return Ok(false);
 			};
-			set(db, mailbox.as_bytes(), plan, row.serial, now)?;
+			let set_end = plan.ends.is_some();
+			set(db, mailbox.as_bytes(), plan, (set_end, row.serial), now)?;
+			Ok(true)
+		})
+	}
+
+	/// Sets the storage limit of a mailbox's plan and whether it forwards, as
+	/// [`MailboxStore::set_plan`] does, and leaves its end as a token or the operator set it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the database cannot be written.
+	pub fn set_terms(
+		&self,
+		mailbox: MailboxId,
+		storage: Option<u64>,
+		forwards: bool,
+	) -> Result<bool, MailboxError> {
+		let now = self.time();
+		self.write(|db, _| {
+			let Some(row) = self::plan(db, mailbox.as_bytes())? else {
+				return Ok(false);
+			};
+			let plan = Plan {
+				storage,
+				forwards,
+				..row.plan
+			};
+			if !plan.gives_something() {
+				return Ok(false);
+			}
+			let end = (row.set_end, row.serial);
+			set(db, mailbox.as_bytes(), &plan, end, now)?;
 			Ok(true)
 		})
 	}

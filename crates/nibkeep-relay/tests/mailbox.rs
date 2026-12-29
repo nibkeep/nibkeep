@@ -3028,6 +3028,79 @@ fn a_renewal_before_the_mailbox_goes_brings_it_back() {
 }
 
 #[test]
+fn a_plan_that_the_operator_ended_takes_no_token_of_a_device() {
+	let mut world = World::new("mailbox ended by hand", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	let relay = world.relay_key();
+	let plan = |world: &World| world.store.plan(world.mailbox).expect("reads");
+	let running = Plan {
+		storage: Some(GIB),
+		forwards: true,
+		ends: Some(start() + 300 * DAY),
+	};
+	// Tokens signed before the operator ends the plan, of higher serials than the plan's.
+	let [second, third, fourth] = [2, 3, 4].map(|serial| world.plan_token(serial, running));
+	let ended = Plan {
+		ends: Some(world.clock.now()),
+		..running
+	};
+	assert!(world.store.set_plan(world.mailbox, &ended).expect("sets"));
+	// They work as a hello, and renew nothing, also once the relay restarted.
+	assert!(world.store.open(&second, &caller).expect("says hello"));
+	assert_eq!(plan(&world), Some(ended));
+	world.reopen();
+	assert!(world.store.open(&third, &caller).expect("says hello"));
+	assert_eq!(plan(&world), Some(ended));
+	assert!(world.state(&owner).ended());
+	// Nor do they where the operator changes another of the plan's terms.
+	let larger = Plan {
+		storage: Some(2 * GIB),
+		..ended
+	};
+	let set = (world.store).set_terms(world.mailbox, larger.storage, larger.forwards);
+	assert!(set.expect("sets"));
+	assert!(world.store.open(&third, &caller).expect("says hello"));
+	assert_eq!(plan(&world), Some(larger));
+	// A token that the operator gives the relay does, and those of devices after it.
+	assert_eq!(
+		world.store.renew(&second, &relay).expect("renews"),
+		Renewal::Renewed
+	);
+	assert_eq!(plan(&world), Some(running));
+	let shorter = Plan {
+		ends: Some(start() + 200 * DAY),
+		..running
+	};
+	let fifth = world.plan_token(5, shorter);
+	assert!(world.store.open(&fifth, &caller).expect("renews"));
+	assert_eq!(plan(&world), Some(shorter));
+	assert_eq!(
+		world.store.renew(&fourth, &relay).expect("renews"),
+		Renewal::Current
+	);
+	// A day that the operator sets stands as well. Those of devices work again once the
+	// operator sets a plan without an end.
+	assert!(world.store.set_plan(world.mailbox, &running).expect("sets"));
+	let between = world.plan_token(5, Plan::lasting(GIB));
+	assert!(world.store.open(&between, &caller).expect("says hello"));
+	assert_eq!(plan(&world), Some(running));
+	let lasting = Plan::lasting(GIB);
+	assert!(world.store.set_plan(world.mailbox, &lasting).expect("sets"));
+	let sixth = world.plan_token(6, shorter);
+	assert!(world.store.open(&sixth, &caller).expect("renews"));
+	assert_eq!(plan(&world), Some(shorter));
+	// An end that a token set is not the operator's, though they change the plan's other terms.
+	world.clock.set(start() + 200 * DAY);
+	let set = (world.store).set_terms(world.mailbox, Some(GIB / 2), true);
+	assert!(set.expect("sets"));
+	assert!(world.state(&owner).ended());
+	let seventh = world.plan_token(7, running);
+	assert!(world.store.open(&seventh, &caller).expect("renews"));
+	assert_eq!(plan(&world), Some(running));
+}
+
+#[test]
 fn a_plan_without_forwarding_gives_no_guest_pass_and_forwards_for_none() {
 	let mut world = World::new("mailbox no forwarding", Settings::default(), GIB);
 	let owner = world.owner.clone();
