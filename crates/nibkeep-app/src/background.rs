@@ -22,7 +22,7 @@ use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::EntityId;
 use nibkeep_node::{
 	DEFAULT_PORT, Held, HeldUntil, Holding, KEYSTORE_SERVICE, Library, NetworkOptions, NodeError,
-	Pace, Protection, Role, Unlocker, Until,
+	Pace, Protection, Role, Unlocker, Until, resolved_path,
 };
 use serde_json::{Value as Json, json};
 
@@ -153,15 +153,15 @@ pub fn turn(folder: &str, on: bool) -> Result<Json, Failure> {
 	state(folder)
 }
 
-/// Puts the key of the library unlocked in the keystore, once the request's `passphrase`,
-/// typed by the person, opens the library in its `folder`, as it must not be done by
+/// Puts the key of the library unlocked, the one in the request's `folder`, in the keystore,
+/// once its `passphrase`, typed by the person, opens that library, as it must not be done by
 /// someone who only has the phone: syncing in the background needs it there, as nobody is
 /// there to type the passphrase.
 ///
 /// # Errors
 ///
-/// A wrong passphrase, [`Failure::Locked`] if the library is locked, and where there is no
-/// keystore here, or the engine fails.
+/// A wrong passphrase, [`Failure::Locked`] if the library in `folder` is locked, also while
+/// another is unlocked, and where there is no keystore here, or the engine fails.
 pub fn keep_key_in_keystore(request: &mut Json) -> Result<Json, Failure> {
 	let passphrase = take(request, "passphrase");
 	let directory = data(&take(request, "folder"));
@@ -180,9 +180,23 @@ pub fn keep_key_in_keystore(request: &mut Json) -> Result<Json, Failure> {
 	}
 	.new_protection()?;
 	with_open(|library| {
+		if !library
+			.library_directory()
+			.is_some_and(|unlocked| same_folder(unlocked, &directory))
+		{
+			return Err(Failure::Locked);
+		}
 		library.protect(&protection, &mut UnwrapErr(SysRng))?;
 		Ok(json!({}))
 	})
+}
+
+/// Whether two paths are of one folder that is there, however each is written.
+fn same_folder(one: &Path, other: &Path) -> bool {
+	match (resolved_path(one), resolved_path(other)) {
+		(Ok(one), Ok(other)) => one == other,
+		_ => false,
+	}
 }
 
 /// How a run went, for the status file and the app.

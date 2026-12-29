@@ -72,6 +72,41 @@ fn background_sync_runs_only_by_the_keystore_while_the_switch_is_on() {
 }
 
 #[test]
+fn the_passphrase_of_another_library_puts_no_key_in_the_keystore() {
+	let _turn = turn();
+	let make = |name: &str, passphrase: &str| {
+		let folder = folder_text(name);
+		let made = ask(&json!({
+			"op": "create_library", "folder": folder, "user": "Alex", "device": "laptop",
+			"passphrase": passphrase,
+		}));
+		assert_eq!(made, json!({}), "made");
+		folder
+	};
+	let keep = |folder: &str, passphrase: &str| {
+		ask(&json!({
+			"op": "keep_key_in_keystore", "folder": folder, "passphrase": passphrase,
+		}))
+	};
+	let in_keystore = |folder: &str| {
+		ask(&json!({"op": "background_sync_state", "folder": folder}))["keystore"] == true
+	};
+	let other = make("background, another", "another horse");
+	// The one unlocked from here on.
+	let unlocked = make("background, unlocked", "correct horse");
+	let refused = keep(&other, "another horse");
+	assert_eq!(refused["kind"], "locked", "{refused}");
+	assert!(!in_keystore(&unlocked) && !in_keystore(&other));
+	// The same folder, written another way, is the same library.
+	let same = Path::new(&unlocked)
+		.join("..")
+		.join(Path::new(&unlocked).file_name().expect("a name of its own"));
+	let kept = keep(same.to_str().expect("UTF-8"), "correct horse");
+	assert_eq!(kept, json!({}));
+	assert!(in_keystore(&unlocked) && !in_keystore(&other));
+}
+
+#[test]
 fn a_library_on_no_other_device_syncs_in_the_background_with_its_mailbox() {
 	let _turn = turn();
 	let relay = TestMailbox::start(&[52; 32]);
