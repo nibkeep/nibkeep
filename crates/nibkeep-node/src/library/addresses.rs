@@ -83,6 +83,14 @@ impl Address {
 		}
 	}
 
+	/// The host's IP address, where it is written as one.
+	pub(crate) const fn ip(&self) -> Option<IpAddr> {
+		match &self.host {
+			Host::Ip(ip) => Some(*ip),
+			Host::Name(_) => None,
+		}
+	}
+
 	/// The socket addresses that the host stands for: an IP address itself, or what the
 	/// system's resolver gives for a name.
 	///

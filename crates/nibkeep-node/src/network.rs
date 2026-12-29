@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::PairingCode;
 use nibkeep_keys::NewProtection;
-use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
+use nibkeep_net::{Connection, NetError, Network, Options, Protocol, is_of_another_device};
 use nibkeep_sync::{Counts, Reason, SyncError, Synced};
 
 use crate::library::members::{Acceptor, Invitee, Inviter};
@@ -38,6 +38,11 @@ pub const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a lookup of a host looks whether the endpoint was closed meanwhile.
 const CLOSED_CHECK: Duration = Duration::from_millis(100);
+
+/// How many hosts' names this program looks up at once. Each takes a thread for as long as the
+/// system's resolver does, also after the connection that asked gave up on it, and anyone may
+/// state names whose servers never answer.
+const MOST_LOOKUPS: usize = 32;
 
 /// How long a sponsor waits for the new replica's first sync, after pairing.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_mins(2);
@@ -1401,7 +1406,7 @@ pub(crate) fn connect_by(
 			.join(", "),
 		why,
 	};
-	let (sockets, why) = look_up(network, &addresses.direct);
+	let (sockets, why) = look_up(network, &addresses.direct, At::Peer);
 	let relay = addresses.relay.as_ref().map(ToString::to_string);
 	if sockets.is_empty() && relay.is_none() {
 		return Err(not_reached(why));
@@ -1417,21 +1422,84 @@ pub(crate) fn connect_by(
 	}
 }
 
-/// The addresses that the entries' hosts give, each looked up on a thread of its own, as the
-/// system's resolver may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last
-/// entry that gave none failed. It gives none, at once, when `network` is closed, as a
-/// holder of the sync role does that lets go.
+/// Whose addresses are looked up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum At {
+	/// A peer's, as it or a link states them.
+	Peer,
+	/// A relay's, for its mailboxes.
+	Relay,
+}
+
+impl At {
+	/// Whether this device connects to `ip`, which `address` gave: to one that may be another
+	/// device's, on a home network, a VPN or the Internet, as whoever states an address may
+	/// state any. A relay's server that runs a replica too may find its own name at this very
+	/// computer, as the system's list of hosts has it there. A build with debug assertions
+	/// connects to this computer too, as tests do.
+	fn connects(self, address: &crate::Address, ip: IpAddr) -> bool {
+		is_of_another_device(ip)
+			|| (ip.to_canonical().is_loopback()
+				&& (LOOPBACK || (self == Self::Relay && address.ip().is_none())))
+	}
+}
+
+/// Whether devices state addresses of this computer for one another, as they do in tests.
+const LOOPBACK: bool = cfg!(debug_assertions) && !cfg!(test);
+
+/// How many lookups are under way, of at most [`MOST_LOOKUPS`].
+struct Lookups(AtomicUsize);
+
+/// The lookups of this program.
+static LOOKUPS: Lookups = Lookups(AtomicUsize::new(0));
+
+/// A lookup under way.
+struct Lookup(&'static Lookups);
+
+impl Lookups {
+	/// Begins one, if there is a place.
+	fn begin(&'static self) -> Option<Lookup> {
+		self.0
+			.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+				(count < MOST_LOOKUPS).then_some(count + 1)
+			})
+			.ok()
+			.map(|_| Lookup(self))
+	}
+}
+
+impl Drop for Lookup {
+	fn drop(&mut self) {
+		self.0.0.fetch_sub(1, Ordering::SeqCst);
+	}
+}
+
+/// The addresses that the entries' hosts give, but those that lead to no other device
+/// ([`At::connects`]), each name looked up on a thread of its own, as the system's resolver
+/// may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last entry that gave none
+/// failed. It gives none, at once, when `network` is closed, as a holder of the sync role does
+/// that lets go.
 pub(crate) fn look_up(
 	network: &Network,
 	addresses: &[crate::Address],
+	at: At,
 ) -> (Vec<SocketAddr>, String) {
-	look_up_until(addresses, crate::Address::resolve, &|| network.is_closed())
+	look_up_until(
+		(addresses, at),
+		(&LOOKUPS, crate::Address::resolve),
+		&|| network.is_closed(),
+	)
 }
 
-/// Looks the addresses up with `resolve`, as [`look_up`] does, until `closed` says so.
+/// How the socket addresses of an address's host are found, as [`crate::Address::resolve`]
+/// finds them.
+type Resolve = fn(&crate::Address) -> std::io::Result<Vec<SocketAddr>>;
+
+/// Looks the addresses up with `resolve`, as [`look_up`] does, where `lookups` have a place for
+/// each name, until `closed` says so.
 fn look_up_until(
-	addresses: &[crate::Address],
-	resolve: fn(&crate::Address) -> std::io::Result<Vec<SocketAddr>>,
+	(addresses, at): (&[crate::Address], At),
+	(lookups, resolve): (&'static Lookups, Resolve),
 	closed: &dyn Fn() -> bool,
 ) -> (Vec<SocketAddr>, String) {
 	let ended = || (Vec::new(), "this device ended the sync".to_owned());
@@ -1439,15 +1507,27 @@ fn look_up_until(
 		return ended();
 	}
 	let (send, receive) = mpsc::channel();
+	let mut resolved: Vec<Option<std::io::Result<Vec<SocketAddr>>>> =
+		addresses.iter().map(|_| None).collect();
 	for (n, address) in addresses.iter().enumerate() {
+		if address.ip().is_some() {
+			resolved[n] = Some(resolve(address));
+			continue;
+		}
+		let Some(lookup) = lookups.begin() else {
+			resolved[n] = Some(Err(std::io::Error::other(
+				"too many names are being looked up",
+			)));
+			continue;
+		};
 		let (send, address) = (send.clone(), address.clone());
 		std::thread::spawn(move || {
-			let _ = send.send((n, resolve(&address)));
+			let result = resolve(&address);
+			drop(lookup);
+			let _ = send.send((n, result));
 		});
 	}
 	drop(send);
-	let mut resolved: Vec<Option<std::io::Result<Vec<SocketAddr>>>> =
-		addresses.iter().map(|_| None).collect();
 	let until = Instant::now() + ADDRESS_TIMEOUT;
 	while let Some(left) = until.checked_duration_since(Instant::now()) {
 		match receive.recv_timeout(left.min(CLOSED_CHECK)) {
@@ -1464,7 +1544,9 @@ fn look_up_until(
 			Some(Ok(found)) if found.is_empty() => why = format!("{address} has no address"),
 			Some(Ok(found)) => {
 				for socket in found {
-					if !sockets.contains(&socket) {
+					if !at.connects(address, socket.ip()) {
+						why = format!("{address} leads to no other device");
+					} else if !sockets.contains(&socket) {
 						sockets.push(socket);
 					}
 				}
@@ -1938,8 +2020,6 @@ fn answer_blobs(
 
 #[cfg(test)]
 mod tests {
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
 	use super::*;
 
 	/// A resolver that takes longer than a test waits.
@@ -1953,13 +2033,76 @@ mod tests {
 		let addresses = ["nas.example.org:53300".parse().expect("an address")];
 		let started = Instant::now();
 		// Closed already, then while the lookup is under way.
-		let (sockets, _) = look_up_until(&addresses, slow, &|| true);
+		let (sockets, _) = look_up_until((&addresses, At::Peer), (&LOOKUPS, slow), &|| true);
 		assert_eq!(sockets, []);
 		let looks = AtomicUsize::new(0);
 		let closed = || looks.fetch_add(1, Ordering::SeqCst) > 1;
-		let (sockets, why) = look_up_until(&addresses, slow, &closed);
+		let (sockets, why) = look_up_until((&addresses, At::Peer), (&LOOKUPS, slow), &closed);
 		assert_eq!(sockets, []);
 		assert_eq!(why, "this device ended the sync");
 		assert!(started.elapsed() < ADDRESS_TIMEOUT / 2);
+	}
+
+	#[test]
+	fn a_device_connects_only_to_addresses_that_may_be_another_devices() {
+		/// A resolver that finds each name at this computer, its link, and a home's network.
+		fn many(address: &crate::Address) -> std::io::Result<Vec<SocketAddr>> {
+			if address.ip().is_some() {
+				return address.resolve();
+			}
+			Ok(["127.0.1.1", "169.254.169.254", "::1", "192.168.1.10"]
+				.map(|ip| SocketAddr::new(ip.parse().expect("an address"), address.port()))
+				.to_vec())
+		}
+		let look = |entry: &str, at| {
+			let address = [entry.parse().expect("an address")];
+			let (sockets, why) = look_up_until((&address, at), (&LOOKUPS, many), &|| false);
+			let ips: Vec<String> = (sockets.iter())
+				.map(|socket| socket.ip().to_string())
+				.collect();
+			(ips, why)
+		};
+		let none = |entry: &str| (Vec::new(), format!("{entry} leads to no other device"));
+		for entry in [
+			"127.0.0.1:53300",
+			"169.254.169.254:80",
+			"0.0.0.0:53300",
+			"[::1]:53300",
+			"[fe80::1]:53300",
+			"[::ffff:127.0.0.1]:53300",
+			"224.0.0.251:5353",
+			"255.255.255.255:9",
+		] {
+			let shown = entry.parse::<crate::Address>().expect("reads").to_string();
+			assert_eq!(look(entry, At::Peer), none(&shown));
+			assert_eq!(look(entry, At::Relay), none(&shown));
+		}
+		assert_eq!(look("192.168.1.7:53300", At::Peer).0, ["192.168.1.7"]);
+		assert_eq!(look("[fd12::7]:53300", At::Peer).0, ["fd12::7"]);
+		assert_eq!(look("nas.example.org:53300", At::Peer).0, ["192.168.1.10"]);
+		// A relay's own server finds its name at itself.
+		assert_eq!(
+			look("relay.example.org:53340", At::Relay).0,
+			["127.0.1.1", "::1", "192.168.1.10"]
+		);
+	}
+
+	#[test]
+	fn names_that_nobody_answers_for_take_so_many_threads() {
+		static OF_THIS_TEST: Lookups = Lookups(AtomicUsize::new(0));
+		let names: Vec<crate::Address> = (0..MOST_LOOKUPS + 8)
+			.map(|n| format!("nas{n}.example.org:53300").parse().expect("reads"))
+			.collect();
+		let looks = AtomicUsize::new(0);
+		let closed = || looks.fetch_add(1, Ordering::SeqCst) > 1;
+		let _ = look_up_until((&names, At::Peer), (&OF_THIS_TEST, slow), &closed);
+		assert_eq!(OF_THIS_TEST.0.load(Ordering::SeqCst), MOST_LOOKUPS);
+		let more = ["other.example.org:53300".parse().expect("reads")];
+		let (sockets, why) = look_up_until((&more, At::Peer), (&OF_THIS_TEST, slow), &|| false);
+		assert_eq!(sockets, []);
+		assert_eq!(
+			why,
+			"other.example.org:53300: too many names are being looked up"
+		);
 	}
 }

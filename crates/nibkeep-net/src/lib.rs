@@ -15,12 +15,14 @@
 
 mod discovery;
 mod mailboxes;
+mod reach;
 mod relays;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 pub use discovery::home_interfaces;
 pub use mailboxes::MailboxServer;
+pub use reach::is_of_another_device;
 pub use relays::{
 	TEST_RELAY_VARIABLE, trust_test_relay, trust_test_relay_from_environment,
 	trust_test_relay_given,
@@ -967,14 +969,14 @@ impl Network {
 
 	/// Asks `relay`, `https://` and a host, whether it refuses to forward for this endpoint,
 	/// for up to `timeout`: the reason that the relay gives, or `None` if it forwards, was not
-	/// reached, or does not read as a relay. A connection through a relay that refuses only
+	/// reached, or is none that [`Network::connect_through`] takes. A connection through a relay that refuses only
 	/// ends without an answer, and iroh tells why of the home relay alone, so this asks any
 	/// other by connecting to it once more as this endpoint. Where the relay does forward, the
 	/// endpoint's own connection to it waits aside for that moment: so this is for after a
 	/// connection through the relay failed.
 	#[must_use]
 	pub fn relay_refusal(&self, relay: &str, timeout: Duration) -> Option<String> {
-		let url = relays::parse(relay).ok()?;
+		let url = relays::stated(relay)?;
 		let home = self
 			.home
 			.lock()
@@ -1187,7 +1189,9 @@ impl Network {
 	/// Connects to an endpoint at these addresses and through its relay, `https://` and a
 	/// host, all at once: the relay forwards what QUIC sends, sealed, and iroh makes the
 	/// connection direct where it can. A relay that does not read as one is passed over, as
-	/// an entry of another form is, and the addresses are tried all the same.
+	/// an entry of another form is, and one at an address that no public authority signs a
+	/// certificate for, such as one of a private network or of this computer, and the
+	/// addresses are tried all the same.
 	///
 	/// # Errors
 	///
@@ -1201,7 +1205,7 @@ impl Network {
 		timeout: Duration,
 	) -> Result<Connection, NetError> {
 		let id = EndpointId::from_bytes(&peer).map_err(connect_error)?;
-		let relay = relay.and_then(|relay| relays::parse(relay).ok());
+		let relay = relay.and_then(relays::stated);
 		let addresses = addresses
 			.iter()
 			.copied()

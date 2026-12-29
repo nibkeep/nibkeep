@@ -12,6 +12,7 @@ use iroh_relay::protos::handshake;
 use rustls::pki_types::CertificateDer;
 
 use crate::NetError;
+use crate::reach::is_public;
 
 /// A relay that tests run, which endpoints trust beside the public roots.
 struct TestRelay {
@@ -189,6 +190,26 @@ pub(crate) fn parse(text: &str) -> Result<RelayUrl, NetError> {
 	Ok(url)
 }
 
+/// The relay that another device states as `text`, if this endpoint connects to it: one that
+/// reads as a relay, and whose host may have a certificate that a public authority signed,
+/// without which no relay forwards for anyone. An address of a private network, of this
+/// computer or of its link has none, nor does `localhost`; but a relay that tests run is
+/// trusted at any.
+pub(crate) fn stated(text: &str) -> Option<RelayUrl> {
+	let url = parse(text).ok()?;
+	let host = url.host_str()?;
+	let certified = ip_of(host).map_or_else(
+		|| {
+			let name = host.trim_end_matches('.').to_ascii_lowercase();
+			name != "localhost" && !name.ends_with(".localhost")
+		},
+		is_public,
+	);
+	let tests = TEST_RELAYS.lock().unwrap_or_else(PoisonError::into_inner);
+	let is_test = tests.iter().any(|relay| relay.url == url);
+	(certified || is_test).then_some(url)
+}
+
 /// The host of a relay's text after `https://`: an IPv6 address with its brackets, or what
 /// comes before the port.
 fn written_host(rest: &str) -> &str {
@@ -206,4 +227,37 @@ fn ip_of(host: &str) -> Option<std::net::IpAddr> {
 		.unwrap_or(host)
 		.parse()
 		.ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::stated;
+
+	#[test]
+	fn a_stated_relay_is_at_a_host_that_may_have_a_public_certificate() {
+		for relay in [
+			"https://localhost:1",
+			"https://LOCALHOST",
+			"https://relay.localhost",
+			"https://127.0.0.1:8443",
+			"https://[::1]:8443",
+			"https://[::ffff:127.0.0.1]",
+			"https://169.254.169.254",
+			"https://192.168.1.10",
+			"https://10.0.0.1:443",
+			"https://[fd12::1]",
+			"https://0.0.0.0",
+			"http://relay.example.org",
+		] {
+			assert_eq!(stated(relay), None, "{relay}");
+		}
+		for relay in [
+			"https://relay.example.org",
+			"https://relay.example.org:8443",
+			"https://203.0.113.7",
+			"https://[2001:db8::7]:8443",
+		] {
+			assert!(stated(relay).is_some(), "{relay}");
+		}
+	}
 }
