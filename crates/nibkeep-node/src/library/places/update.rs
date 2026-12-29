@@ -31,7 +31,7 @@ use super::layout::is_within;
 use super::locate::{Located, located};
 use super::own;
 use super::pace::{Pacing, Turn};
-use super::secrecy::{is_nibsecret, lines};
+use super::secrecy::{could_expose, is_nibsecret};
 use super::state::{FolderState, Heads, joined, split};
 use super::walk::{Found, FoundKind, Number, look, nanos, open_found};
 use super::write::{
@@ -76,8 +76,8 @@ pub struct Updated {
 	/// What changed elsewhere that waits for the person to agree before it is written: moves
 	/// of secret files, and of folders with one in them, as `FROM -> TO`, and secret files that
 	/// came into the folder from outside it, by path, which could put a plain copy where
-	/// something publishes it; and `.nibsecret` files that lose lines, by path, which could make
-	/// new files ordinary ([technical design: secrets in folders]).
+	/// something publishes it; and `.nibsecret` files whose change, as a line that is gone or an
+	/// exception, could make new files ordinary, by path ([technical design: secrets in folders]).
 	///
 	/// [technical design: secrets in folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders
 	pub held: Vec<String>,
@@ -118,14 +118,14 @@ struct Here<'a> {
 	/// Whether the index holds the whole copy: else a copy that it has no entry of may be
 	/// any version of its file.
 	whole: bool,
-	/// Whether the place is live, so that nobody is asked: a copy whose changes are not
-	/// recorded yet stays as it is, and nothing is left as a conflict.
-	live: bool,
-	/// Whether its files are on demand.
-	on_demand: bool,
+	/// How the place is kept in step. In a live one nobody is asked: a copy whose changes are
+	/// not recorded yet stays as it is, and nothing is left as a conflict.
+	mode: PlaceMode,
 	/// What is still being saved in a live place, by path, to which nothing is brought yet.
 	resting: &'a BTreeSet<String>,
 	read_at: i64,
+	/// Whether the person agreed to what could expose a secret.
+	agreed: bool,
 }
 
 /// How often an update reads a place, whose copies of folders with places of their own turn
@@ -458,10 +458,10 @@ impl Library {
 			index: &index,
 			state: &state,
 			whole: index.knows(folder)?,
-			live: mode.is_live(),
-			on_demand: mode == PlaceMode::OnDemand,
+			mode,
 			resting: &compared.resting,
 			read_at: nanos(SystemTime::now()).unwrap_or(0),
+			agreed,
 		};
 		let mut updated = Updated {
 			// What this copy lacks of the secret files, with the copies it holds standing in.
@@ -481,15 +481,12 @@ impl Library {
 		let gone = self.delete_gone(&here, &holding, (&conflicts, agreed), &mut updated)?;
 		let arranged = arrange_folders(&holding, here.resting, agreed, &mut updated);
 		index.take_renamed(folder, &arranged.renamed)?;
-		let mut plan = plan_update(
+		let plan = plan_update(
 			&here,
 			(&holding, &gone),
 			(&arranged, &conflicts),
 			(agreed, &mut updated),
 		);
-		if !agreed {
-			self.hold_back(&here, &mut plan, &mut updated)?;
-		}
 		let noted = note_writing(&index, folder, &plan.arriving)?;
 		let mut changes = Changes::default();
 		let ends = (cut, pacing.map(Pacing::turn));
@@ -661,7 +658,7 @@ impl Library {
 		// What is new in a place on demand comes last, as there may be much of it.
 		let is_new = |arrival: &Arriving| {
 			let state = here.state;
-			here.on_demand
+			here.mode == PlaceMode::OnDemand
 				&& cut.is_none()
 				&& arrival.entry.is_none()
 				&& arrival.conflict.is_none()
@@ -872,11 +869,10 @@ impl Library {
 			return Ok(());
 		};
 		if arrival.entry.is_none() && arrival.conflict.is_none() && !here.whole {
-			self.arrive_unknown(here, arrival, &mine, (updated, changes));
-			return Ok(());
+			return self.arrive_unknown(here, arrival, &mine, (updated, changes));
 		}
 		// A conflict is there only where the person's own command left it, which they settle.
-		if here.live && arrival.conflict.is_none() {
+		if here.mode.is_live() && arrival.conflict.is_none() {
 			return self.arrive_live(here, arrival, &mine, (updated, changes));
 		}
 		let Some(mut outcome) = self.outcome(here, arrival, &mine)? else {
@@ -884,6 +880,9 @@ impl Library {
 			updated.skipped.push((arrival.at.clone(), why));
 			return Ok(());
 		};
+		if is_held_back(here, arrival, (&mine, &outcome.holds), updated) {
+			return Ok(());
+		}
 		let from_bit = is_executable(mine.from.as_ref());
 		let space_bit = is_executable(Some(&arrival.version));
 		let copy_bit = mine.executable.unwrap_or(from_bit);
@@ -963,7 +962,7 @@ impl Library {
 			updated.kept.push((arrival.at.clone(), why.to_owned()));
 			return Ok(());
 		}
-		let shown = if here.on_demand {
+		let shown = if here.mode == PlaceMode::OnDemand {
 			self.shown_of(here.space, state, (&arrival.at, entity, &version))?
 		} else {
 			None
@@ -1001,8 +1000,12 @@ impl Library {
 			updated.skipped.push((arrival.at.clone(), why));
 			return Ok(());
 		};
+		let holds = Writes::Piece(piece);
+		if is_held_back(here, arrival, (mine, &holds), updated) {
+			return Ok(());
+		}
 		let bit = is_executable(Some(&version));
-		let wrote = match self.write_mine(here, arrival, (mine, &Writes::Piece(piece), bit)) {
+		let wrote = match self.write_mine(here, arrival, (mine, &holds, bit)) {
 			Ok(wrote) => wrote,
 			Err(why) => {
 				updated.skipped.push((arrival.at.clone(), why));
@@ -1161,7 +1164,7 @@ impl Library {
 		arrival: &Arriving,
 		mine: &Mine,
 		(updated, changes): (&mut Updated, &mut Changes),
-	) {
+	) -> Result<(), NodeError> {
 		let state = here.state;
 		let (path, at) = (&arrival.path, &arrival.at);
 		// Of what clashes, the first, as a clone writes it: the next update brings the rest.
@@ -1197,10 +1200,17 @@ impl Library {
 					.to_owned();
 				updated.kept.push((at.clone(), why));
 			}
-			return;
+			return Ok(());
+		}
+		if is_nibsecret(at)
+			&& let Some(piece) = self.piece_of(here.space, &version, arrival.secret)?
+			&& is_held_back(here, arrival, (mine, &Writes::Piece(piece)), updated)
+		{
+			changes.unknown = true;
+			return Ok(());
 		}
 		let content = state.content(&version, arrival.secret);
-		let shown = if here.on_demand {
+		let shown = if here.mode == PlaceMode::OnDemand {
 			self.shown_of(here.space, state, (at, arrival.entity, &version))
 		} else {
 			Ok(None)
@@ -1220,6 +1230,7 @@ impl Library {
 			}
 			Err(why) => updated.skipped.push((at.clone(), why)),
 		}
+		Ok(())
 	}
 
 	/// What the space shows of a file or a link, as a merge takes it; `None` if this device
@@ -1453,14 +1464,7 @@ impl Library {
 		(mine, holds, bit): (&Mine, &Writes, bool),
 	) -> Result<bool, String> {
 		let version = holds.version(bit);
-		let text = match holds {
-			Writes::Marked(text)
-			| Writes::Piece(Piece {
-				text: Some(text), ..
-			}) => Some(text),
-			Writes::Piece(_) => None,
-		};
-		let content = match text {
+		let content = match holds.text() {
 			Some(text) => Content::bytes(text, bit, arrival.secret),
 			None => Content::of(&version, arrival.secret),
 		};
@@ -1570,53 +1574,39 @@ impl Library {
 		updated.kept.push((at.to_owned(), why));
 		Ok(())
 	}
+}
 
-	/// Holds back, until the person agrees, `.nibsecret` files that lose lines elsewhere, which
-	/// could make new files ordinary, and so expose a secret. Any replica of the space can make
-	/// such a change, an AI agent's too. What it holds back stays as the copy has it.
-	fn hold_back(
-		&self,
-		here: &Here<'_>,
-		plan: &mut Plan,
-		updated: &mut Updated,
-	) -> Result<(), NodeError> {
-		let mut held: BTreeSet<EntityId> = BTreeSet::new();
-		for arrival in &plan.arriving {
-			if !is_nibsecret(&arrival.path) {
-				continue;
-			}
-			let Some(entry) = &arrival.entry else {
-				continue;
-			};
-			if same_content(&entry.version, &arrival.version) {
-				continue;
-			}
-			let mine = Mine {
-				piece: None,
-				executable: None,
-				edited: false,
-				before: entry.heads.clone(),
-				from: Some(entry.version.clone()),
-				from_parts: Vec::new(),
-				found: None,
-			};
-			let text =
-				|piece: Option<Piece>| piece.and_then(|piece| piece.text).unwrap_or_default();
-			let was = text(self.base_piece(here, arrival, &mine)?);
-			let becomes = text(self.space_piece(here, arrival.entity, &arrival.version)?);
-			let was = String::from_utf8_lossy(&was);
-			let becomes = String::from_utf8_lossy(&becomes);
-			if !lines(&was).is_subset(&lines(&becomes)) {
-				updated.held.push(arrival.at.clone());
-				held.insert(arrival.entity);
-			}
-		}
-		plan.arriving
-			.retain(|arrival| !held.contains(&arrival.entity));
-		updated.held.sort();
-		updated.held.dedup();
-		Ok(())
+/// Whether what a `.nibsecret` file here is to hold, as `holds` says, waits until the person
+/// agrees, which `updated` then says: where it could make new files ordinary that what is there
+/// makes secret, or holds no text that this device can read, to tell. Any replica of the space
+/// can make such a change, an AI agent's too. What is there stays as it is.
+fn is_held_back(
+	here: &Here<'_>,
+	arrival: &Arriving,
+	(mine, holds): (&Mine, &Writes),
+	updated: &mut Updated,
+) -> bool {
+	if here.agreed || !(is_nibsecret(&arrival.path) || is_nibsecret(&arrival.at)) {
+		return false;
 	}
+	let there = mine.piece.as_ref().filter(|_| mine.found.is_some());
+	if there.is_some_and(|there| same_content(&there.version, &holds.version(false))) {
+		return false;
+	}
+	let was = match there {
+		Some(there) => there.text.as_deref(),
+		None => Some([].as_slice()),
+	};
+	let is_safe = was.zip(holds.text()).is_some_and(|(was, becomes)| {
+		!could_expose(
+			&String::from_utf8_lossy(was),
+			&String::from_utf8_lossy(becomes),
+		)
+	});
+	if !is_safe {
+		updated.held.push(arrival.at.clone());
+	}
+	!is_safe
 }
 
 /// Brings the folders of a place to where the space has them, but those with a secret file in
@@ -1727,6 +1717,14 @@ impl Writes {
 				content: Hash::of(text),
 				executable,
 			},
+		}
+	}
+
+	/// Its text, if it is one.
+	fn text(&self) -> Option<&[u8]> {
+		match self {
+			Self::Piece(piece) => piece.text.as_deref(),
+			Self::Marked(text) => Some(text),
 		}
 	}
 }
@@ -2010,6 +2008,15 @@ fn copies_here(
 		.collect()
 }
 
+/// Whether a copy is at a path on the disk, as far as can be told: no folder.
+fn is_there(here: &Here<'_>, at: &str) -> bool {
+	match located(here.place.root, at, here.place.apart) {
+		Located::Here(on_disk) => look(&on_disk).is_ok(),
+		Located::Absent => false,
+		Located::Unknown(_) => true,
+	}
+}
+
 /// What changed elsewhere, file by file, once the folders are where the space has them: of
 /// the copies that the place holds, but those that are `gone`. A secret file moves only once
 /// the person agreed, and until then, what is new of it goes to its copy where it is; and so
@@ -2021,12 +2028,6 @@ fn plan_update(
 	(agreed, updated): (bool, &mut Updated),
 ) -> Plan {
 	let state = here.state;
-	// Whether a copy is at a path on the disk, as far as can be told: no folder.
-	let is_there = |at: &str| match located(here.place.root, at, here.place.apart) {
-		Located::Here(on_disk) => look(&on_disk).is_ok(),
-		Located::Absent => false,
-		Located::Unknown(_) => true,
-	};
 	let ours = copies_here(holding, gone, arranged);
 	let held_here: BTreeSet<&str> = ours.values().map(|copy| copy.held.as_str()).collect();
 	let conflicts: BTreeMap<String, &Unsettled> = (conflicts.iter())
@@ -2093,10 +2094,10 @@ fn plan_update(
 		if !remains {
 			// One that made way for a folder waits aside.
 			let aside = aside_path(&copy.at);
-			if is_there(&aside) {
+			if is_there(here, &aside) {
 				from.at = aside;
 			}
-			let present = is_there(&from.at);
+			let present = is_there(here, &from.at);
 			let began = (arrival.conflict.as_ref())
 				.is_some_and(|(_, at)| !at.settled && !as_left(here.place, &copy.at, at));
 			if began || rests {
@@ -2107,7 +2108,8 @@ fn plan_update(
 				if copy.moved_here {
 					arrival.at.clone_from(&copy.at);
 				}
-			} else if !agreed && (arrival.secret || is_nibsecret(&copy.held)) {
+			} else if !agreed && (arrival.secret || is_nibsecret(&copy.held) || is_nibsecret(&held))
+			{
 				updated.held.push(format!("{} -> {at}", copy.at));
 				remains = true;
 			} else {

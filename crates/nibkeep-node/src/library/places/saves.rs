@@ -237,14 +237,16 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, and an error if the
-	/// saves cannot be read.
+	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, or is of a space that
+	/// this library does not have open, as one that an AI client may not read; and an error if
+	/// the saves cannot be read.
 	pub fn save(&self, id: SaveId) -> Result<Save, NodeError> {
 		if !self.has_saves() {
 			return Err(NodeError::NoSave(id));
 		}
 		let _locked = self.lock_places()?;
 		self.with_saves(|saves| saves.get(id))?
+			.filter(|save| self.spaces.contains_key(&save.space))
 			.ok_or(NodeError::NoSave(id))
 	}
 
@@ -269,9 +271,9 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoSave`] if it is of no file, or is not kept any more,
-	/// [`NodeError::NoSaveOf`] if another device told of it, and what it holds has not come, and
-	/// an error if it cannot be read.
+	/// Returns [`NodeError::NoSave`] if it is of no file, is not kept any more, or is of a space
+	/// that this library does not have open, [`NodeError::NoSaveOf`] if another device told of
+	/// it, and what it holds has not come, and an error if it cannot be read.
 	pub fn open_save(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
 		let _locked = self.lock_places()?;
 		self.read_save(save)
@@ -282,6 +284,9 @@ impl Library {
 		let Saved::File { content, .. } = &save.saved else {
 			return Err(NodeError::NoSave(save.id));
 		};
+		if !self.spaces.contains_key(&save.space) {
+			return Err(NodeError::NoSave(save.id));
+		}
 		if save.device.is_some() {
 			let reader = self.open_draft(save)?;
 			return Ok(Box::new(reader.ok_or(NodeError::NoSaveOf(save.id))?));

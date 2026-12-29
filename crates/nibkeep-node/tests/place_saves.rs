@@ -575,3 +575,36 @@ fn a_save_can_be_deleted_for_good() {
 	));
 	assert!(place.library.delete_saves(&[goes.id]).is_err());
 }
+
+#[test]
+fn an_ai_client_gets_no_save_of_a_space_that_it_does_not_keep() {
+	let mut rng = TestRng::new("place saves of another space");
+	let (_, mut library) = library("place saves of another space", &mut rng);
+	let shared = library
+		.create_space("Family", now(), &mut rng)
+		.expect("makes a space");
+	let made = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		"place saves of another space, place",
+	);
+	let root = resolved_path(&made).expect("resolves");
+	write_aged(&root.join("a.md"), "a\n", 700);
+	let folder = library
+		.start_place(shared, &root, Some("Start"), now() + 1_000, &mut rng)
+		.expect("starts")
+		.folder;
+	write_aged(&root.join("diary.md"), "not for agents\n", 60);
+	library.place_status(shared, folder).expect("tells");
+	let save = library.saves_in_folder(shared, folder).expect("lists")[0].clone();
+	library.enable_ai_agents(&mut rng).expect("allows");
+	library
+		.act_as_ai_agent("a client", now() + 3_000, &mut rng)
+		.expect("acts");
+	let none = |error| matches!(error, NodeError::NoSave(id) if id == save.id);
+	assert!(library.save(save.id).is_err_and(none));
+	assert!(library.delete_saves(&[save.id]).is_err_and(none));
+	// Nor does one that the program holds from before open.
+	assert!(library.open_save(&save).is_err_and(none));
+	assert!(library.save_change(&save, (false, 3)).is_err());
+	assert!(library.restore_save(&save).is_err());
+}

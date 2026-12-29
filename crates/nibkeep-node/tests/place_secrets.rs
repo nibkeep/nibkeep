@@ -10,13 +10,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::common::copies::{DESK, Devices, LAPTOP};
 use crate::common::{library, make_folder, now, placing, this_day, today};
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::{FieldName, Value};
 use nibkeep_node::{
 	Change, Commit, Committed, Edit, FolderPoint, Joining, Library, MemberRole, NewProtection,
-	NodeError, PlaceStarted, Unlocker, resolved_path,
+	NodeError, PlaceStarted, Unlocker, Updated, resolved_path,
 };
 use nibkeep_std::{CONTENT, FILE, PARENT_FOLDER, SECRET_CONTENT, SECRET_FILE};
 use nibkeep_testkit::TestRng;
@@ -676,6 +677,122 @@ fn a_line_taken_out_of_nibsecret_elsewhere_is_written_only_once_agreed() {
 		.expect("updates");
 	assert_eq!(updated.written, [".nibsecret"]);
 	assert_eq!(read(&root, ".nibsecret"), "*.secret\n");
+}
+
+/// The rules of the folder that [`rules_change`] starts with.
+const RULES: &str = "!example.tfvars\n*.tfvars\n";
+
+/// What a pull on the laptop does once the desk's commit gave a `.nibsecret` file at `path`
+/// what it `becomes`, in a folder with [`RULES`].
+fn rules_change(name: &str, path: &str, becomes: &str) -> (Devices, Updated) {
+	let files: &[(&str, &[u8])] = &[(".nibsecret", RULES.as_bytes()), ("sub/a.txt", b"a")];
+	let mut devices = Devices::with_secrets(&format!("rules, {name}"), 2, files);
+	devices.edit(DESK, path, becomes.as_bytes());
+	devices.sync_all();
+	let updated = devices.update(LAPTOP);
+	(devices, updated)
+}
+
+#[test]
+fn a_change_of_nibsecret_elsewhere_that_could_make_a_file_ordinary_waits_for_a_yes() {
+	for (name, path, becomes) in [
+		("a line gone", ".nibsecret", "*.tfvars\n"),
+		(
+			"an exception",
+			".nibsecret",
+			"!example.tfvars\n*.tfvars\n!prod.tfvars\n",
+		),
+		(
+			"the lines turned round",
+			".nibsecret",
+			"*.tfvars\n!example.tfvars\n",
+		),
+		(
+			"a new file with an exception",
+			"sub/.nibsecret",
+			"*.key\n!prod.tfvars\n",
+		),
+	] {
+		let (devices, updated) = rules_change(name, path, becomes);
+		assert_eq!(updated.held, [path], "{name}");
+		assert_eq!(devices.read(LAPTOP, ".nibsecret"), RULES, "{name}");
+		assert!(!devices.holds(LAPTOP, "sub/.nibsecret"), "{name}");
+		// It waits at every pull, until the person agrees.
+		assert_eq!(devices.update(LAPTOP).held, [path], "{name}");
+		let personal = devices.libraries[LAPTOP].personal_space();
+		let agreed = devices.libraries[LAPTOP]
+			.update_place_agreeing(personal, devices.folder)
+			.expect("updates");
+		assert_eq!(agreed.written, [path], "{name}");
+		assert_eq!(devices.read(LAPTOP, path), becomes, "{name}");
+	}
+}
+
+#[test]
+fn a_change_of_nibsecret_elsewhere_that_only_makes_more_secret_is_written() {
+	for (name, path, becomes) in [
+		(
+			"lines more",
+			".nibsecret",
+			"# Ours\n*.pass\n!example.tfvars\n\n*.tfvars\n*.seed\n",
+		),
+		("a new file", "sub/.nibsecret", "*.pass\n"),
+	] {
+		let (devices, updated) = rules_change(name, path, becomes);
+		assert_eq!(updated.held, [""; 0], "{name}");
+		assert_eq!(updated.written, [path], "{name}");
+		assert_eq!(devices.read(LAPTOP, path), becomes, "{name}");
+	}
+}
+
+#[test]
+fn a_file_moved_or_added_elsewhere_to_be_a_nibsecret_waits_for_a_yes() {
+	let files: &[(&str, &[u8])] = &[
+		(".nibsecret", RULES.as_bytes()),
+		("notes.txt", b"!prod.tfvars\n"),
+		("sub/a.txt", b"a"),
+	];
+	let mut devices = Devices::with_secrets("rules, a file moved", 2, files);
+	devices.rename(DESK, "notes.txt", "sub/.nibsecret");
+	devices.commit(DESK);
+	devices.sync_all();
+	assert_eq!(devices.update(LAPTOP).held, ["notes.txt -> sub/.nibsecret"]);
+	assert!(!devices.holds(LAPTOP, "sub/.nibsecret"));
+
+	// One of each device at a path: the conflict's lines are not written unasked either.
+	let files: &[(&str, &[u8])] = &[(".nibsecret", RULES.as_bytes()), ("sub/a.txt", b"a")];
+	let mut devices = Devices::with_secrets("rules, two files", 2, files);
+	devices.edit(LAPTOP, "sub/.nibsecret", b"*.pass\n");
+	devices.edit(DESK, "sub/.nibsecret", b"!prod.tfvars\n");
+	devices.sync_all();
+	assert_eq!(devices.update(LAPTOP).held, ["sub/.nibsecret"]);
+	assert_eq!(devices.read(LAPTOP, "sub/.nibsecret"), "*.pass\n");
+}
+
+#[test]
+fn a_nibsecret_that_cannot_be_read_makes_every_new_file_beside_and_below_it_secret() {
+	let padded = format!("{RULES}{}", "# padding\n".repeat(7_000));
+	for (name, holds) in [
+		("too long", padded.as_bytes()),
+		("no text", b"!example.tfvars\n*.tfvars\n\xff\n".as_slice()),
+	] {
+		let files: &[(&str, &[u8])] = &[("sub/.nibsecret", RULES.as_bytes()), ("a.txt", b"a")];
+		let mut devices = Devices::with_secrets(&format!("rules, {name}"), 2, files);
+		devices.edit(DESK, "sub/.nibsecret", holds);
+		devices.sync_all();
+		devices.update(LAPTOP);
+		let personal = devices.libraries[LAPTOP].personal_space();
+		devices.libraries[LAPTOP]
+			.update_place_agreeing(personal, devices.folder)
+			.expect("updates");
+		devices.write(LAPTOP, "sub/deeper/prod.tfvars", b"password = 1");
+		devices.write(LAPTOP, "beside.txt", b"ordinary");
+		devices.commit(LAPTOP);
+		let secrets = devices.libraries[LAPTOP]
+			.folder_secrets(personal, devices.folder)
+			.expect("lists");
+		assert_eq!(secrets.secret, ["sub/deeper/prod.tfvars"], "{name}");
+	}
 }
 
 #[test]

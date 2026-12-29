@@ -74,6 +74,9 @@ impl Library {
 		let Saved::Secret { sealed } = &save.saved else {
 			return Err(NodeError::NoSave(save.id));
 		};
+		if !self.spaces.contains_key(&save.space) {
+			return Err(NodeError::NoSave(save.id));
+		}
 		let compartment = self.open_compartment()?;
 		let key = (self.key_file_on_disk()?.secrets(&compartment)?).decryption;
 		let message = self

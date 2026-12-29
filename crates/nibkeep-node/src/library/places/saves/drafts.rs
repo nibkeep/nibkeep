@@ -738,7 +738,8 @@ impl Library {
 		Ok(saves)
 	}
 
-	/// The devices that told this one of drafts, by the keys of their replicas, but itself.
+	/// The devices that told this one of drafts of a space that this library has open, by the
+	/// keys of their replicas, but itself.
 	///
 	/// # Errors
 	///
@@ -746,6 +747,7 @@ impl Library {
 	pub fn devices_with_saves(&self) -> Result<BTreeSet<KeyId>, NodeError> {
 		let own = self.replica.signing.id();
 		Ok((self.records_of_drafts()?.into_iter())
+			.filter(|kept| self.spaces.contains_key(&kept.of.space))
 			.map(|kept| kept.of.replica)
 			.filter(|replica| *replica != own)
 			.collect())
@@ -755,11 +757,12 @@ impl Library {
 	///
 	/// # Errors
 	///
-	/// Returns [`NodeError::NoSaveOf`] if it told of none such, or tells of it no more, and an
-	/// error if the drafts cannot be read.
+	/// Returns [`NodeError::NoSaveOf`] if it told of none such, or tells of it no more, or it is
+	/// of a space that this library does not have open, and an error if the drafts cannot be
+	/// read.
 	pub fn save_of(&self, device: KeyId, id: SaveId) -> Result<Save, NodeError> {
 		for kept in self.records_of_drafts()? {
-			if kept.of.replica != device {
+			if kept.of.replica != device || !self.spaces.contains_key(&kept.of.space) {
 				continue;
 			}
 			let of = kept.of;

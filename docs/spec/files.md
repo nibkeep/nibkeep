@@ -43,7 +43,7 @@ A secret file's content is in `std.secret-content`, a secret field ([Data model]
 - An entity that any statement, current or past, gave the type `std.secret-file` is a secret file for good, whatever its types are now.
 - A new file is secret, unless the person names it as ordinary, if:
   - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`;
-  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding;
+  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
   - or a secret file has or had its path.
 
 ### Git repositories
