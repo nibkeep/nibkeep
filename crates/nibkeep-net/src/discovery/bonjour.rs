@@ -8,12 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
-use iroh::address_lookup::MemoryLookup;
 use netdev::ipnet::Ipv4Net;
 use nibkeep_bonjour::{Bonjour, Event, Service};
 
-use super::{ANNOUNCED, KIND, LOOK_AGAIN, Taken, check_announced, home_networks, lock};
-use crate::{NetError, Seen, start_error};
+use super::{ANNOUNCED, KIND, LOOK_AGAIN, Notes, Taken, check_announced, home_networks, lock};
+use crate::{NetError, start_error};
 
 /// How soon Bonjour may start again after it last started, so that one that fails at once,
 /// as after a conflict of names, is not started again and again.
@@ -71,14 +70,8 @@ impl Shared {
 }
 
 /// Announces the endpoint `own` at `port`, and notes the endpoints it finds on home
-/// networks in `seen`, with their addresses in `known`, so that connecting to them finds
-/// them.
-pub(crate) fn start(
-	own: EndpointId,
-	port: u16,
-	seen: Seen,
-	known: MemoryLookup,
-) -> Result<Discovery, NetError> {
+/// networks in `notes`.
+pub(crate) fn start(own: EndpointId, port: u16, notes: Notes) -> Result<Discovery, NetError> {
 	let mut shared = Shared {
 		own,
 		port,
@@ -94,7 +87,7 @@ pub(crate) fn start(
 	let here = shared.clone();
 	std::thread::Builder::new()
 		.name("nibkeep-discovery".to_owned())
-		.spawn(move || follow(&here, events, &stopped, &seen, &known))
+		.spawn(move || follow(&here, events, &stopped, &notes))
 		.map_err(start_error)?;
 	Ok(Discovery {
 		shared,
@@ -110,8 +103,7 @@ fn follow(
 	shared: &Mutex<Shared>,
 	mut events: Option<mpsc::Receiver<Event>>,
 	stopped: &mpsc::Receiver<()>,
-	seen: &Seen,
-	known: &MemoryLookup,
+	notes: &Notes,
 ) {
 	let mut found = BTreeSet::new();
 	let mut looked = Instant::now();
@@ -138,8 +130,7 @@ fn follow(
 		}
 		let mut taken = Taken {
 			found: &mut found,
-			seen,
-			known,
+			notes,
 		};
 		match event {
 			Some(Event::Found(service)) => take_in(&service, &shared, &mut taken),

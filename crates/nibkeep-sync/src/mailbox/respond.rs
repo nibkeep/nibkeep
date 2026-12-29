@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::time::Instant;
 
 use nibkeep_base::cbor::{self, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
@@ -11,7 +12,8 @@ use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
 
 use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
 use super::{
-	FoundMailbox, GuestPass, MOST_FOUND, MailboxState, Order, RecoveryCopy, Token, Welcome,
+	FoundMailbox, GuestPass, MOST_FOUND, MOST_REQUESTS, MailboxState, Order, REQUEST_WAIT,
+	REQUESTS_TIME, RecoveryCopy, Token, Welcome,
 };
 use crate::blob::answer_blobs;
 use crate::message::SyncMessage;
@@ -583,7 +585,8 @@ pub trait Mailboxes {
 /// Returns an error if the connection fails, the replica breaks the protocol or ends the
 /// connection, the relay refuses it ([`SyncError::NotAllowed`], [`SyncError::Busy`]), or the
 /// store cannot be read or written. It tells the replica why it ends, as `[0, reason]`. What
-/// was received before is kept.
+/// was received before is kept. It takes at most [`MOST_REQUESTS`] requests, each within
+/// [`REQUEST_WAIT`] and all within [`REQUESTS_TIME`], and is busy for a replica that has more.
 pub fn respond_mailbox<T: Transport, M: Mailboxes>(
 	transport: &mut T,
 	mailboxes: &mut M,
@@ -671,7 +674,14 @@ fn respond_with<T: Transport, M: Mailboxes>(
 		},
 	})
 	.send(transport)?;
+	let started = Instant::now();
+	let mut asked = 0;
 	loop {
+		// A replica that asks now and then, and never syncs, would hold its place for good.
+		let left = REQUESTS_TIME
+			.checked_sub(started.elapsed())
+			.ok_or(SyncError::Busy)?;
+		transport.next_within(left.min(REQUEST_WAIT));
 		let request = Request::receive(transport)?;
 		// Who may do what is asked anew for each request, as one may change it.
 		let access = mailboxes
@@ -692,7 +702,13 @@ fn respond_with<T: Transport, M: Mailboxes>(
 					logs: Vec::new(),
 				});
 			}
-			request => answer(mailboxes, &caller, &access, request)?,
+			request => {
+				asked += 1;
+				if asked > MOST_REQUESTS {
+					return Err(SyncError::Busy);
+				}
+				answer(mailboxes, &caller, &access, request)?
+			}
 		};
 		answer.send(transport)?;
 	}

@@ -8,6 +8,8 @@
 //! looks for the mailboxes that a recovery code opens with [`find_mailboxes`]. The sync of logs is a sync's, and the blobs move as through
 //! `nibkeep/blob/1`, by the code that replicas share.
 
+use std::time::Duration;
+
 mod initiate;
 mod link;
 #[cfg(any(test, feature = "testing"))]
@@ -106,3 +108,22 @@ pub const MOST_OF_ONE_KEY: usize = 4;
 /// How many connections to one mailbox the relay answers at once at most, once it let them
 /// in, so that one mailbox's replicas do not take every place.
 pub const MOST_OF_ONE_MAILBOX: usize = 16;
+
+/// How many requests a replica makes in one connection at most, before its sync or its end:
+/// several for each log of a full mailbox, and as many orders as one asks for in a connection
+/// ([`MOST_ASKED`]).
+pub const MOST_REQUESTS: usize = 4096;
+
+/// How many orders a replica asks for in one connection at most; the rest wait for its next.
+pub const MOST_ASKED: usize = 1024;
+
+/// How long the relay waits for a replica's next request, which takes the replica no more than
+/// to read its own records.
+pub const REQUEST_WAIT: Duration = Duration::from_mins(2);
+
+/// How long a connection's requests take at most, all together, before its sync or its end.
+pub const REQUESTS_TIME: Duration = Duration::from_mins(15);
+
+/// How long the relay answers one connection at most. A replica with more to move connects
+/// again, and goes on where it was.
+pub const LONGEST_CONNECTION: Duration = Duration::from_hours(6);

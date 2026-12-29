@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_log::ChangeId;
 use nibkeep_sync::Transport;
-use nibkeep_sync::mailbox::{MOST_IN_ORDER, MailboxSession, MailboxState, Order};
+use nibkeep_sync::mailbox::{MOST_ASKED, MOST_IN_ORDER, MailboxSession, MailboxState, Order};
 
 use super::MailboxUpkeep;
 use crate::library::mailboxes::UsedMailbox;
@@ -314,7 +314,8 @@ impl Releases {
 			return Ok(());
 		};
 		let mut count = orders.len();
-		for (log, change) in self.purges {
+		// More of them wait for a later sync, as a connection takes so many requests.
+		for (log, change) in self.purges.into_iter().take(MOST_ASKED) {
 			let order = Order::Purge { log, change };
 			if !orders.values().any(|open| **open == order) {
 				let Some(number) = session.order(order.clone())? else {
