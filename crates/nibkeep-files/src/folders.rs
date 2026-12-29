@@ -100,20 +100,17 @@ where
 				}
 			}
 		}
-		// How many folders are in each, by then: one that holds none can be moved anywhere.
-		let mut held: BTreeMap<EntityId, usize> = BTreeMap::new();
+		let mut held = Held::default();
 		for moved in folders.in_order(moves)? {
 			let to = folders.folder_or_top(moved.to);
-			let holds = held.get(&moved.entity).copied().unwrap_or(0) > 0;
-			if !folders.may_move(moved.entity, to, holds) {
+			let below = held.below(moved.entity);
+			if !folders.may_move(moved.entity, to, below) {
 				continue;
 			}
-			if let Some(from) = folders.homes.insert(moved.entity, to)
-				&& let Some(count) = held.get_mut(&from)
-			{
-				*count = count.saturating_sub(1);
+			if let Some(from) = folders.homes.insert(moved.entity, to) {
+				held.change(&folders.homes, from, (Some(below), None));
 			}
-			*held.entry(to).or_default() += 1;
+			held.change(&folders.homes, to, (None, Some(below)));
 		}
 		for (&folder, &home) in &folders.homes {
 			folders.inside.entry(home).or_default().push(folder);
@@ -385,23 +382,71 @@ where
 		Ok(())
 	}
 
-	/// Whether a folder, which holds folders if `holds`, may move to the folder `to`: not into
-	/// itself or into one inside it, nor into one that is too deep.
-	fn may_move(&self, folder: EntityId, to: EntityId, holds: bool) -> bool {
+	/// Whether a folder, which holds folders to `below` levels, may move to the folder `to`:
+	/// not into itself or into one inside it, nor to where it, or a folder inside it, would be
+	/// in one that is too deep.
+	fn may_move(&self, folder: EntityId, to: EntityId, below: usize) -> bool {
 		if to == folder {
 			return false;
 		}
 		let mut at = to;
-		let mut deep = 0;
+		let mut deep = below;
 		while let Some(&home) = self.homes.get(&at) {
 			if home != self.top {
 				deep += 1;
 			}
-			if (holds && home == folder) || deep > DEEPEST {
+			if (below > 0 && home == folder) || deep > DEEPEST {
 				return false;
 			}
 			at = home;
 		}
 		true
+	}
+}
+
+/// What each folder holds as the moves are taken in turn, so that how deep the folders in one
+/// go is known without a walk through them: to how many levels the folders in it hold folders,
+/// none for one that holds none, with how many of them do. The top has no entry.
+#[derive(Default)]
+struct Held(BTreeMap<EntityId, BTreeMap<usize, usize>>);
+
+impl Held {
+	/// To how many levels a folder holds folders.
+	fn below(&self, folder: EntityId) -> usize {
+		let deepest = self.0.get(&folder).and_then(BTreeMap::last_key_value);
+		deepest.map_or(0, |(below, _)| below + 1)
+	}
+
+	/// Notes that a folder in `home` that held folders to so many levels now does to so many
+	/// others, or came or went, where there is no number; and so on in the folders that `home`
+	/// is in, as `homes` gives them, up to one that holds folders to as many levels as before.
+	fn change(
+		&mut self,
+		homes: &BTreeMap<EntityId, EntityId>,
+		home: EntityId,
+		(mut was, mut now): (Option<usize>, Option<usize>),
+	) {
+		let mut at = home;
+		// The top has no home.
+		while let Some(&above) = homes.get(&at) {
+			if was == now {
+				return;
+			}
+			let before = self.below(at);
+			let levels = self.0.entry(at).or_default();
+			if let Some(now) = now {
+				*levels.entry(now).or_default() += 1;
+			}
+			if let Some(was) = was
+				&& let Some(count) = levels.get_mut(&was)
+			{
+				*count = count.saturating_sub(1);
+				if *count == 0 {
+					levels.remove(&was);
+				}
+			}
+			(was, now) = (Some(before), Some(self.below(at)));
+			at = above;
+		}
 	}
 }

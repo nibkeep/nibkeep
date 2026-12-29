@@ -462,3 +462,79 @@ fn edits_past_the_most_that_merge_clash_whole() {
 	let clash = value.clash.as_ref().expect("a clash");
 	assert_eq!((&clash.base, &clash.text), (&None, &None));
 }
+
+#[test]
+fn values_edited_apart_are_told_from_each_other_however_many() {
+	// Two values, each edited in turn many times and then apart, and one that is alone. Every
+	// edit builds on all those before it, so that a walk for each would take their square.
+	let mut operations = vec![
+		set(1, 1, NOTE, text("one"), &[]),
+		set(2, 1, NOTE, text("two"), &[]),
+		set(3, 1, NOTE, text("three"), &[]),
+	];
+	let mut last = [1, 2];
+	for n in 4..2_004 {
+		let of = usize::from(n % 2 == 1);
+		operations.push(set(n, 1, NOTE, text(&format!("{n}")), &[last[of]]));
+		last[of] = n;
+	}
+	for n in 2_004..4_004 {
+		let of = usize::from(n % 2 == 1);
+		operations.push(set(n, 1, NOTE, text(&format!("{n}")), &[last[of]]));
+	}
+	let state = applied(&operations);
+	let many = one_text().many();
+	let values = values(&state, NOTE, &many);
+	let heads: Vec<usize> = values.iter().map(|value| value.heads.len()).collect();
+	assert_eq!(heads, [1, 1_000, 1_000]);
+	for (value, of) in values[1..].iter().zip([0, 1]) {
+		let all = (2_004..4_004).filter(|n| n % 2 == of);
+		assert_eq!(value.heads, all.map(statement_id).collect::<Vec<_>>());
+	}
+}
+
+#[test]
+fn a_removal_behind_many_edits_is_looked_at_once() {
+	// A value edited in turn many times and then apart, whose first statement was removed.
+	let mut operations = vec![set(1, 1, NOTE, text("1"), &[])];
+	for n in 2..4_002 {
+		operations.push(set(
+			n,
+			1,
+			NOTE,
+			text(&format!("{n}")),
+			&[(n - 1).min(2_001)],
+		));
+	}
+	let mut state = applied(&operations);
+	let removal = Operation::retract(entity(1), ids(&[1]));
+	state
+		.apply_in(&removal, at(5_000), Some(change(1)))
+		.infallible();
+	assert_eq!(unseen(&state, false), ids(&[1]));
+}
+
+#[test]
+fn a_removal_that_all_of_many_edits_know_of_is_looked_for_behind_few() {
+	let mut state = applied(&[set(1, 1, NOTE, text("1"), &[])]);
+	for n in 2..102 {
+		let edit = set(n, 1, NOTE, text(&format!("{n}")), &[1]);
+		state
+			.apply_in(&edit, at(u64::from(n)), Some(change(2)))
+			.infallible();
+	}
+	let removal = Operation::retract(entity(1), ids(&[1]));
+	state
+		.apply_in(&removal, at(5_000), Some(change(1)))
+		.infallible();
+	let value = values(&state, NOTE, &one_text()).remove(0);
+	assert_eq!(value.heads.len(), 100);
+	assert!(value.clash.is_some(), "more than 16 edits clash whole");
+	let mut asked = 0;
+	let removed = state.unseen_removals::<Infallible>(&value, &mut |_, _| {
+		asked += 1;
+		Ok(true)
+	});
+	nibkeep_testkit::assert_empty!(removed.infallible());
+	assert_eq!(asked, 16);
+}

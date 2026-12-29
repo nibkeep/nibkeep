@@ -1,6 +1,9 @@
 //! The decoder rejects every input that is not the canonical encoding of a value.
 
-use nibkeep_base::cbor::{DecodeError, DecodeErrorKind, MAX_DEPTH, decode};
+use nibkeep_base::cbor::{
+	BYTES_AN_ITEM, DecodeError, DecodeErrorKind, FREE_ITEMS, MAX_DEPTH, Value, decode,
+	decode_first, decode_small, encode,
+};
 
 /// Bytes from hexadecimal text; spaces are ignored.
 fn hex(text: &str) -> Vec<u8> {
@@ -156,6 +159,53 @@ fn nesting_is_limited() {
 	let nested = |levels: usize| format!("{}00", "81".repeat(levels));
 	assert!(decode(&hex(&nested(MAX_DEPTH))).is_ok());
 	rejects_with(&nested(MAX_DEPTH + 1), &DecodeErrorKind::TooDeep);
+}
+
+/// An array of `count` items, each `item`, encoded.
+fn array_of(count: usize, item: &Value) -> Vec<u8> {
+	encode(&Value::Array(vec![item.clone(); count]))
+}
+
+#[test]
+fn small_items_are_limited_in_number() {
+	let zero = Value::Integer(0_u8.into());
+	// The array itself is an item, and its header of 5 bytes allows one more.
+	let most = FREE_ITEMS + FREE_ITEMS / (BYTES_AN_ITEM - 1) - 8;
+	assert!(decode(&array_of(most, &zero)).is_ok());
+	let too_many = array_of(2 * FREE_ITEMS, &zero);
+	for error in [
+		decode(&too_many).expect_err("too many items"),
+		decode_first(&too_many).expect_err("too many items"),
+	] {
+		assert_eq!(error.kind(), &DecodeErrorKind::TooManyItems);
+		assert!(error.offset() < most + 16, "{}", error.offset());
+	}
+	// The keys of a map count too.
+	let mut map = vec![0xba];
+	map.extend(u32::try_from(FREE_ITEMS).expect("fits").to_be_bytes());
+	for key in 0..u32::try_from(FREE_ITEMS).expect("fits") {
+		map.extend(encode(&Value::Integer(key.into())));
+		map.push(0);
+	}
+	assert!(decode(&map).is_ok(), "five bytes for two items");
+}
+
+#[test]
+fn items_as_long_as_those_of_the_formats_are_not_limited() {
+	let id = Value::Uuid([7; 16]);
+	let count = 2 * FREE_ITEMS;
+	let Ok(Value::Array(items)) = decode(&array_of(count, &id)) else {
+		panic!("an array of IDs");
+	};
+	assert_eq!(items.len(), count);
+}
+
+#[test]
+fn a_small_value_is_limited_whatever_its_length() {
+	let id = Value::Uuid([7; 16]);
+	assert!(decode_small(&array_of(9, &id), 10).is_ok());
+	let error = decode_small(&array_of(10, &id), 10).expect_err("eleven items");
+	assert_eq!(error.kind(), &DecodeErrorKind::TooManyItems);
 }
 
 #[test]

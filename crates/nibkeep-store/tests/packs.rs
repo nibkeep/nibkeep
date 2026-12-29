@@ -659,6 +659,47 @@ fn a_pack_that_does_not_give_a_version_makes_nothing_of_it_spare() {
 }
 
 #[test]
+fn a_version_whose_recipe_gives_another_length_is_left_out_of_a_pack() {
+	let mut phone = Device::new("packs other length");
+	let mut stored = phone.open();
+	let mut file = phone.file();
+	let before = phone.edit(&mut stored, &mut file, ("the page", 5));
+	// As an infected device would record it, which wants no pack of the file to be made.
+	let first = Hash::of(before[0].as_bytes());
+	let from = nibkeep_versions::Piece::Taken {
+		content: 0,
+		start: 0,
+		length: 5_000,
+	};
+	let recipe = nibkeep_versions::Recipe::new(&[first], [from]).expect("is one");
+	let hash = Hash::of(&before[0].as_bytes()[..5_000]);
+	let (_, newest) = file.newest.expect("was saved");
+	let wrong = Statement::new(
+		phone.rng.statement_id(),
+		file.entity,
+		CONTENT,
+		Value::content_of(hash, 5_001),
+	);
+	file.newest = Some((hash, wrong.id));
+	let with = (
+		vec![Operation::replace(wrong, [newest])],
+		Some(nibkeep_base::cbor::to_vec(&recipe)),
+	);
+	stored
+		.commit_with_recipe(&phone.author, &phone.keys, with, start(), &mut phone.rng)
+		.expect("commits");
+	let mut after = phone.edit(&mut stored, &mut file, ("another page", 5));
+	after.extend(phone.edit(&mut stored, &mut file, ("a third page", 1)));
+	let made = phone.pack(&mut stored, &file).expect("makes one");
+	assert_eq!(made.versions, 5 + 5);
+	assert_eq!(phone.take_in(&mut stored), 1);
+	phone.spare(&mut stored);
+	for version in before.iter().chain(&after) {
+		phone.read(&stored, version.as_bytes()).expect("opens");
+	}
+}
+
+#[test]
 fn what_something_else_needs_stays() {
 	let mut phone = Device::new("packs needed");
 	let mut stored = phone.open();

@@ -41,6 +41,13 @@ const MOST_BASES: usize = 16;
 /// one with nothing in common with the version before is not read twice to its end.
 const LARGE: u64 = 16 << 20;
 
+/// Whether a new version of `length` bytes is compared with a content of `base` bytes. A recipe
+/// takes at least half of what it names, so one more than twice as long gives nothing. Nor is it
+/// read: a little that is sealed may be a content of terabytes.
+const fn may_give_enough(base: u64, length: u64) -> bool {
+	base / 2 <= length
+}
+
 /// The version that a new one of a file comes after.
 #[derive(Clone, Copy, Debug)]
 pub struct Before<'a> {
@@ -497,7 +504,7 @@ impl StoredLog {
 	/// Whether a recipe names only contents of a file's versions, and new text that was sealed
 	/// for one of them, as far as the replica knows what the contents are of: a blob is kept
 	/// for the versions of its own file alone.
-	fn names_only_versions(
+	pub(super) fn names_only_versions(
 		&self,
 		recipe: &Recipe,
 		(entity, field): (EntityId, &FieldName),
@@ -640,7 +647,7 @@ impl StoredLog {
 		let length = content.seek(SeekFrom::End(0))?;
 		content.rewind()?;
 		// Sealed whole, it would shrink as those before it did.
-		let plain: u64 = bases.iter().map(|base| base.reader.len()).sum();
+		let plain = (bases.iter()).fold(0, |sum: u64, base| sum.saturating_add(base.reader.len()));
 		let sealed: u64 = bases.iter().map(|base| base.sealed).sum();
 		let (sealed, plain) = (sealed.clamp(1, plain.max(1)), plain.max(1));
 		let most = scaled(length, sealed, plain).saturating_add(BLOB_TAKES);
@@ -653,6 +660,11 @@ impl StoredLog {
 		let mut most_new = length.saturating_sub(scaled(made_up, plain, sealed));
 		if length > LARGE {
 			most_new = most_new.min(length / 2);
+		}
+		let mut bases = bases;
+		bases.retain(|base| may_give_enough(base.reader.len(), length));
+		if bases.is_empty() {
+			return Ok(None);
 		}
 		let lengths: Vec<(Hash, u64)> = (bases.iter())
 			.map(|base| (base.content, base.reader.len()))
@@ -1025,5 +1037,18 @@ impl Text {
 	/// When it was sealed.
 	pub(super) const fn sealed_at(&self) -> u64 {
 		self.sealed_at
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::may_give_enough;
+
+	#[test]
+	fn a_content_much_longer_than_the_new_version_is_not_read_for_it() {
+		assert!(may_give_enough(0, 0));
+		assert!(may_give_enough(2_000, 1_000));
+		assert!(!may_give_enough(2_002, 1_000));
+		assert!(!may_give_enough(u64::MAX, 1 << 40));
 	}
 }

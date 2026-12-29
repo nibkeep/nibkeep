@@ -1,7 +1,8 @@
 //! Two libraries on this computer, over connections on localhost: one pairs a new replica,
 //! which gets everything the library holds, files too; a change made on either reaches the
 //! other; a code takes three tries, and a wrong one adds no replica and makes no library; and
-//! a new replica tries each device that announces the first two digits of its code; and a
+//! a new replica tries each device that announces the first two digits of its code, but no
+//! more than three that have another code, nor for long those that never answer; and a
 //! replica whose record another device of the user's no longer types as a replica's states
 //! its endpoint once, not at every sync.
 
@@ -367,17 +368,23 @@ fn a_new_replica_tries_each_device_that_announces_the_digits_of_its_code() {
 	let (_, other) = library("same digits, other", &mut rng);
 	let one_network = one.network(NetworkOptions::LOCAL).expect("starts");
 	let other_network = other.network(NetworkOptions::LOCAL).expect("starts");
-	// The new replica tries the devices in the order of their endpoints: the one that shows
-	// its code comes second.
-	let mut sponsors = [(one, one_network), (other, other_network)];
-	sponsors.sort_by_key(|(_, network)| network.endpoint());
-	let [(mut first, first_network), (mut second, second_network)] = sponsors;
+	let (mut first, first_network) = (one, one_network);
+	let (mut second, second_network) = (other, other_network);
 	let first_code: PairingCode = "37-111-111".parse().expect("a code");
 	let second_code: PairingCode = "37-222-222".parse().expect("a code");
 	assert_eq!(first_code.announcement(), second_code.announcement());
 	let desk_directory = new_folder("same digits desk");
 	let heard = Heard::default();
-	let wrong_try = |error: &NodeError, left| hear(&heard, error, left);
+	let (joining, desk_network) = joiner("desk", &[(&first_network, &first_code)], &mut rng);
+	// The new replica finds the device that shows its code once it tried the other.
+	let wrong_try = |error: &NodeError, left| {
+		hear(&heard, error, left);
+		desk_network.remember(
+			second_network.endpoint(),
+			&second_network.local_addresses(),
+			Some(&second_code.announcement()),
+		);
+	};
 	let (first_paired, second_paired, joined) = std::thread::scope(|scope| {
 		let first_paired = scope.spawn(|| {
 			pair(
@@ -402,15 +409,16 @@ fn a_new_replica_tries_each_device_that_announces_the_digits_of_its_code() {
 				&mut TestRng::new("same digits, second sponsor"),
 			)
 		});
-		let desk = joiner(
-			"desk",
-			&[
-				(&first_network, &first_code),
-				(&second_network, &second_code),
-			],
+		let joined = join(
+			&desk_directory,
+			joining,
+			&desk_network,
+			&second_code,
+			&common::protection(),
+			TIMEOUT,
+			&|| now() + 60_000,
 			&mut rng,
 		);
-		let joined = join_as(&desk_directory, desk, &second_code, &mut rng);
 		(
 			first_paired.join().expect("the first sponsor ran"),
 			second_paired.join().expect("the second sponsor ran"),
@@ -427,6 +435,156 @@ fn a_new_replica_tries_each_device_that_announces_the_digits_of_its_code() {
 	);
 	assert_eq!(heard.into_inner().expect("not poisoned"), [(true, 2)]);
 	assert_eq!(first.replicas().expect("lists").len(), 1);
+}
+
+/// A device on the network that announces the digits of a code that it does not have, and
+/// guesses it: a sponsor that never gets to grant anything.
+struct Guesser;
+
+impl nibkeep_sync::Sponsoring for Guesser {
+	type Error = std::io::Error;
+
+	fn grant<R: nibkeep_crypto::rand_core::CryptoRng>(
+		&mut self,
+		_: &nibkeep_governance::JoinRequest,
+		_: &[u8; 32],
+		_: &mut R,
+	) -> Result<nibkeep_governance::Grant, Self::Error> {
+		Err(std::io::Error::other("it guessed the code"))
+	}
+
+	fn record<R: nibkeep_crypto::rand_core::CryptoRng>(
+		&mut self,
+		_: &[String],
+		_: &mut R,
+	) -> Result<(), Self::Error> {
+		Err(std::io::Error::other("it guessed the code"))
+	}
+}
+
+#[test]
+fn a_code_that_a_person_typed_is_guessed_three_times_at_most() {
+	let mut rng = TestRng::new("strangers");
+	let typed: PairingCode = "37-482-177".parse().expect("a code");
+	let strangers: Vec<Network> = (1..=8)
+		.map(|byte| Network::start(&[byte; 32], NetworkOptions::LOCAL).expect("starts"))
+		.collect();
+	let announcing: Vec<(&Network, &PairingCode)> =
+		strangers.iter().map(|network| (network, &typed)).collect();
+	let guesses = std::sync::atomic::AtomicUsize::new(0);
+	let done = AtomicBool::new(false);
+	let joined = std::thread::scope(|scope| {
+		for (index, network) in strangers.iter().enumerate() {
+			let (guesses, done) = (&guesses, &done);
+			scope.spawn(move || {
+				let mut rng = TestRng::new(&format!("guesser {index}"));
+				let guess: PairingCode = format!("37-482-20{index}").parse().expect("a code");
+				while !done.load(Ordering::Relaxed) {
+					let Ok(Some(mut connection)) = network.accept(Some(Duration::from_millis(50)))
+					else {
+						continue;
+					};
+					guesses.fetch_add(1, Ordering::Relaxed);
+					let sponsored =
+						nibkeep_sync::sponsor(&mut connection, &mut Guesser, &guess, &mut rng);
+					assert!(matches!(sponsored, Err(SyncError::WrongCode)));
+				}
+			});
+		}
+		let desk = joiner("guessed desk", &announcing, &mut rng);
+		let joined = join_as(&new_folder("guessed desk"), desk, &typed, &mut rng);
+		done.store(true, Ordering::Relaxed);
+		joined
+	});
+	assert!(joined.is_err_and(|error| error.is_wrong_code()));
+	assert_eq!(guesses.into_inner(), nibkeep_node::CODE_TRIES);
+}
+
+#[test]
+fn devices_that_announce_a_code_and_never_answer_do_not_hold_up_the_joiner() {
+	let mut rng = TestRng::new("silent sponsors");
+	let typed: PairingCode = "37-482-177".parse().expect("a code");
+	let silent: Vec<Network> = (11..=16)
+		.map(|byte| Network::start(&[byte; 32], NetworkOptions::LOCAL).expect("starts"))
+		.collect();
+	let announcing: Vec<(&Network, &PairingCode)> =
+		silent.iter().map(|network| (network, &typed)).collect();
+	let (joining, network) = joiner("patient desk", &announcing, &mut rng);
+	let started = std::time::Instant::now();
+	let joined = join(
+		&new_folder("patient desk"),
+		joining,
+		&network,
+		&typed,
+		&common::protection(),
+		Duration::from_secs(1),
+		&|| now() + 60_000,
+		&mut rng,
+	);
+	assert!(joined.is_err());
+	// One try, which ends after 25 seconds, and a few to close.
+	assert!(
+		started.elapsed() < Duration::from_secs(40),
+		"{:?}",
+		started.elapsed()
+	);
+}
+
+#[test]
+fn a_device_that_tries_a_code_and_falls_silent_does_not_keep_out_the_right_one() {
+	let mut rng = TestRng::new("silent joiner");
+	let (_, mut laptop) = library("silent joiner laptop", &mut rng);
+	let sponsor_network = laptop.network(NetworkOptions::LOCAL).expect("starts");
+	let code: PairingCode = "37-482-177".parse().expect("a code");
+	let guess: PairingCode = "37-482-178".parse().expect("a code");
+	let heard = Heard::default();
+	let wrong_try = |error: &NodeError, left| hear(&heard, error, left);
+	let (paired, joined) = std::thread::scope(|scope| {
+		let (stranger, stranger_network) =
+			joiner("stranger", &[(&sponsor_network, &code)], &mut rng);
+		drop(stranger);
+		let mut connection = stranger_network
+			.connect(
+				sponsor_network.endpoint(),
+				nibkeep_net::Protocol::Pair,
+				TIMEOUT,
+			)
+			.expect("connects");
+		// The joiner's first message, of SPAKE2, and then nothing until the sponsor ends it.
+		let (_, guessed) =
+			nibkeep_governance::Pairing::start(nibkeep_governance::Side::Joiner, &guess, &mut rng);
+		let first = nibkeep_base::cbor::encode(&nibkeep_base::cbor::Value::Array(vec![
+			nibkeep_base::cbor::Value::Integer(1_u8.into()),
+			nibkeep_base::cbor::Value::Bytes(guessed),
+		]));
+		nibkeep_sync::Transport::send(&mut connection, &first).expect("sends");
+		let silent =
+			scope.spawn(
+				move || {
+					while nibkeep_sync::Transport::receive(&mut connection).is_ok() {}
+				},
+			);
+		let paired = scope.spawn(|| {
+			pair(
+				&mut laptop,
+				&sponsor_network,
+				&code,
+				Showing {
+					timeout: Duration::from_mins(2),
+					wrong_try: &wrong_try,
+				},
+				&|| now() + 60_000,
+				&mut TestRng::new("silent joiner sponsor"),
+			)
+		});
+		let desk = joiner("desk", &[(&sponsor_network, &code)], &mut rng);
+		let joined = join_as(&new_folder("silent joiner desk"), desk, &code, &mut rng);
+		silent.join().expect("the stranger ran");
+		(paired.join().expect("the sponsor ran"), joined)
+	});
+	joined.expect("joins at its first try");
+	assert_eq!(paired.expect("pairs").device, "desk");
+	assert_eq!(heard.into_inner().expect("not poisoned"), [(false, 2)]);
 }
 
 #[test]

@@ -7,10 +7,8 @@
 
 use std::path::{Component, Path};
 
+use nibkeep_files::LONGEST_PATH;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
-
-/// How long a path in a folder may be, in bytes: longer than any system's limit.
-const MAX_PATH: usize = 4_096;
 
 /// Whether a path is one that a place may hold, and so one that writing it may write:
 /// relative, with `/` between its folders, in composed form, at most 4,096 bytes, with no
@@ -20,7 +18,10 @@ const MAX_PATH: usize = 4_096;
 /// which it may move or delete later by its name.
 #[must_use]
 pub fn is_safe_path(path: &str) -> bool {
-	!path.is_empty() && path.len() <= MAX_PATH && is_nfc(path) && path.split('/').all(is_safe_name)
+	!path.is_empty()
+		&& path.len() <= LONGEST_PATH
+		&& is_nfc(path)
+		&& path.split('/').all(is_safe_name)
 }
 
 /// Whether a name of a file or a folder may be in such a path, as [`is_safe_path`] says.

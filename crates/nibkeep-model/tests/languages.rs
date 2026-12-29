@@ -127,6 +127,28 @@ fn tags_are_read_without_regard_to_case_and_others_refused() {
 }
 
 #[test]
+fn a_tag_longer_than_any_real_one_is_none() {
+	// Tags of private subtags, which may be as many as the tag has room for.
+	let of_length = |length: usize| {
+		let mut text = "en-x".to_owned();
+		while text.len() + 9 <= length {
+			text.push_str("-abcdefgh");
+		}
+		if text.len() < length {
+			text.push('-');
+			text.push_str(&"a".repeat(length - text.len()));
+		}
+		assert_eq!(text.len(), length);
+		text
+	};
+	assert!(Tag::parse(&of_length(255)).is_some());
+	assert!(Tag::parse(&of_length(256)).is_none());
+	// Read before it is looked at, one of half a megabyte takes seconds.
+	assert!(Tag::parse(&of_length(500_000)).is_none());
+	assert!(of_length(256).parse::<Languages>().is_err());
+}
+
+#[test]
 fn ranges_match_by_language_and_likely_script() {
 	let ranked = languages("en, *-Latn, ru");
 	assert_eq!(ranked.to_string(), "en, *-Latn, ru");

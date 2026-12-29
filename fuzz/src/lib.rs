@@ -271,7 +271,7 @@ pub fn pack(data: &[u8]) {
 	let Ok(Some(pack)) = Pack::read(Cursor::new(data)) else {
 		return;
 	};
-	let mut comparing = pack.comparing(Cursor::new(data));
+	let mut comparing = pack.comparing(Cursor::new(data), (u64::MAX, &|| false));
 	for (content, length) in pack.contents() {
 		let Ok(Some(reader)) = pack.reader(content, Cursor::new(data)) else {
 			continue;

@@ -998,6 +998,41 @@ impl Records {
 		Ok(())
 	}
 
+	/// Notes, before a pack of a file is made, what stands if this program does not live to say
+	/// what came of it: so nothing that ends the program does so again at each of its starts.
+	pub(crate) fn note_packing_begun(
+		&self,
+		file: EntityId,
+		look: PackingLook,
+	) -> Result<(), NodeError> {
+		self.set_packing_look(file, Some(look))
+	}
+
+	/// Takes back [`Records::note_packing_begun`], as the pack is to be tried again.
+	pub(crate) fn forget_packing_begun(&self, file: EntityId) -> Result<(), NodeError> {
+		self.set_packing_look(file, None)
+	}
+
+	/// Notes what was found of a file's old versions, or nothing, and leaves since when a pack
+	/// of it is due.
+	fn set_packing_look(&self, file: EntityId, look: Option<PackingLook>) -> Result<(), NodeError> {
+		let [versions, packs, until] = [
+			look.map(|look| look.counts.versions),
+			look.map(|look| look.counts.packs),
+			look.map(|look| look.until),
+		]
+		.map(|count| count.map(|count| i64::try_from(count).unwrap_or(i64::MAX)));
+		(self.database.connection())
+			.prepare_cached(
+				"UPDATE packing SET versions = ?2, packs = ?3, until = ?4 WHERE file = ?1",
+			)
+			.and_then(|mut update| {
+				update.execute(rusqlite::params![file.as_bytes(), versions, packs, until])
+			})
+			.map_err(database)?;
+		Ok(())
+	}
+
 	/// Forgets what is known of packing a file, as a pack of it was made.
 	pub(crate) fn forget_packing(&self, file: EntityId) -> Result<(), NodeError> {
 		(self.database.connection())

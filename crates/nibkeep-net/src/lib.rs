@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
 	ConnectError, ConnectOptions, ConnectingError, Connection as Quic, ConnectionError,
-	QuicTransportConfig, RecvStream, SendStream, TransportErrorCode, presets,
+	IncomingAddr, QuicTransportConfig, RecvStream, SendStream, TransportErrorCode, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
 use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
@@ -82,6 +82,14 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many connections from endpoints that this one does not know may wait for their first
 /// message at once; others that come meanwhile are closed at once.
 pub const MOST_WAITING: usize = 64;
+
+/// How many of those places connections from one address take at most, or all those that
+/// come through relays, which tell no address: so that one computer cannot hold them all.
+pub const MOST_WAITING_FROM_ONE: usize = 16;
+
+/// How many connections from one endpoint that this one knows may wait for their first
+/// message beside those places; more of them wait as those of an endpoint not known do.
+const MOST_WAITING_OF_KNOWN: usize = 4;
 
 /// How many bytes the first messages of connections from endpoints that this one does not
 /// know take at most, all together, while they come and until they are taken: room for the
@@ -133,6 +141,16 @@ impl Protocol {
 			Self::Sync => &[b"nibkeep/sync/3", b"nibkeep/sync/2"],
 			Self::Invite => &[b"nibkeep/invite/3", b"nibkeep/invite/2"],
 			Self::Blob | Self::Mailbox => &[],
+		}
+	}
+
+	/// How long the first message of a connection may be, which anyone may send. Only a
+	/// sync's is long, as its hello may carry listings by a recovery code; the others hold a
+	/// few keys, signatures and IDs.
+	const fn longest_first(self) -> usize {
+		match self {
+			Self::Sync => MAX_MESSAGE_LEN,
+			Self::Pair | Self::Invite | Self::Blob | Self::Mailbox => 64 * 1024,
 		}
 	}
 
@@ -359,16 +377,105 @@ fn earlier_alpns(protocol: Protocol) -> Vec<Vec<u8>> {
 /// How many connections that others opened wait to be taken.
 const WAITING_CONNECTIONS: usize = 16;
 
+/// Whose connections share the places where they wait for their first message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Whose {
+	/// An endpoint that this one knows.
+	Known([u8; 32]),
+	/// An IPv4 address, or the first 64 bits of an IPv6 one, as one home or computer has all
+	/// that begin alike.
+	Address(IpAddr),
+	/// A relay, whichever: the endpoint IDs that it tells are for anyone to make.
+	Relay,
+}
+
+impl Whose {
+	fn of(address: &IncomingAddr) -> Self {
+		match address {
+			IncomingAddr::Ip(address) => Self::Address(match address.ip().to_canonical() {
+				IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64))),
+				ip @ IpAddr::V4(_) => ip,
+			}),
+			_ => Self::Relay,
+		}
+	}
+}
+
+/// The connections that wait for their first message, by whose they are.
+#[derive(Debug, Default)]
+struct Waiting(Mutex<BTreeMap<Whose, usize>>);
+
+/// A connection's place among those waiting, which it holds until it is taken or closed.
+#[derive(Debug)]
+struct WaitingPlace {
+	waiting: Arc<Waiting>,
+	of: Whose,
+}
+
+impl Waiting {
+	/// A place for a connection of the endpoint `known`, if this one knows it, from
+	/// `address`; `None` if there is none left for it.
+	fn place(self: &Arc<Self>, known: Option<[u8; 32]>, address: Whose) -> Option<WaitingPlace> {
+		let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let count = |of: &Whose| waiting.get(of).copied().unwrap_or_default();
+		let known = known
+			.map(Whose::Known)
+			.filter(|of| count(of) < MOST_WAITING_OF_KNOWN);
+		let of = if let Some(known) = known {
+			known
+		} else {
+			let strangers: usize = waiting
+				.iter()
+				.filter(|(of, _)| !matches!(of, Whose::Known(_)))
+				.map(|(_, count)| count)
+				.sum();
+			if strangers >= MOST_WAITING || count(&address) >= MOST_WAITING_FROM_ONE {
+				return None;
+			}
+			address
+		};
+		*waiting.entry(of).or_default() += 1;
+		Some(WaitingPlace {
+			waiting: self.clone(),
+			of,
+		})
+	}
+}
+
+impl WaitingPlace {
+	/// Whether it is one of the places of endpoints known.
+	const fn is_known(&self) -> bool {
+		matches!(self.of, Whose::Known(_))
+	}
+}
+
+impl Drop for WaitingPlace {
+	fn drop(&mut self) {
+		let mut waiting = self
+			.waiting
+			.0
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		if let Some(count) = waiting.get_mut(&self.of) {
+			*count -= 1;
+			if *count == 0 {
+				waiting.remove(&self.of);
+			}
+		}
+	}
+}
+
 /// Takes in the connections that others open, doing each handshake on its own, until the
 /// endpoint closes; or refuses them all, without `queue`. A connection is taken once its
-/// first message came, within [`FIRST_MESSAGE_TIMEOUT`]; one from an endpoint not `known`
-/// waits only while fewer than [`MOST_WAITING`] such do.
+/// first message came, within [`FIRST_MESSAGE_TIMEOUT`] and no longer than its protocol's may
+/// be; one from an endpoint not `known` waits only while fewer than [`MOST_WAITING`] such do,
+/// and fewer than [`MOST_WAITING_FROM_ONE`] from its address.
 async fn take_in(
 	endpoint: Endpoint,
 	queue: Option<tokio::sync::mpsc::Sender<Incoming>>,
 	known: Known,
 ) {
-	let waiting = Arc::new(tokio::sync::Semaphore::new(MOST_WAITING));
+	let waiting = Arc::new(Waiting::default());
 	let room = Arc::new(tokio::sync::Semaphore::new(FIRST_ROOM as usize));
 	while let Some(incoming) = endpoint.accept().await {
 		let Some(queue) = queue.clone() else {
@@ -377,6 +484,7 @@ async fn take_in(
 		};
 		let (known, waiting, room) = (known.clone(), waiting.clone(), room.clone());
 		tokio::spawn(async move {
+			let address = Whose::of(&incoming.remote_addr());
 			let Ok(accepting) = incoming.accept() else {
 				return;
 			};
@@ -396,23 +504,22 @@ async fn take_in(
 				.read()
 				.unwrap_or_else(PoisonError::into_inner)
 				.contains(&peer);
-			let place = if is_known {
-				None
-			} else if let Ok(place) = waiting.try_acquire_owned() {
-				Some(place)
-			} else {
+			let Some(place) = waiting.place(is_known.then_some(peer), address) else {
 				quic.close(NOT_TAKEN.into(), b"too many connections wait");
 				return;
 			};
 			let first = tokio::time::timeout(FIRST_MESSAGE_TIMEOUT, async {
 				let (send, mut receive) = quic.accept_bi().await.ok()?;
 				let length = read_length(&mut receive, false).await.ok()??;
-				let (first, share) = if place.is_some() {
-					read_first(&mut receive, length, &room).await?
-				} else {
+				if length as usize > protocol.longest_first() {
+					return None;
+				}
+				let (first, share) = if place.is_known() {
 					let mut first = vec![0; length as usize];
 					read_part(&mut receive, &mut first, false).await.ok()?;
 					(first, None)
+				} else {
+					read_first(&mut receive, length, &room).await?
 				};
 				Some((send, receive, first, share))
 			})
@@ -759,11 +866,21 @@ impl Network {
 	}
 
 	/// Tells the endpoint which others it knows, such as those of the replicas that its
-	/// library syncs with: a connection from one of them waits for its first message however
-	/// many others do, while one from an endpoint not among them waits only while fewer than
-	/// [`MOST_WAITING`] such do, and is closed at once otherwise.
+	/// library syncs with: a few connections from each of them wait for their first message
+	/// however many others do, while one from an endpoint not among them waits only while
+	/// fewer than [`MOST_WAITING`] such do, and fewer than [`MOST_WAITING_FROM_ONE`] from its
+	/// address, and is closed at once otherwise.
 	pub fn know(&self, endpoints: BTreeSet<[u8; 32]>) {
 		*self.callers.write().unwrap_or_else(PoisonError::into_inner) = endpoints;
+	}
+
+	/// Whether `endpoint` is one of those that it was told of ([`Network::know`]).
+	#[must_use]
+	pub fn knows(&self, endpoint: &[u8; 32]) -> bool {
+		self.callers
+			.read()
+			.unwrap_or_else(PoisonError::into_inner)
+			.contains(endpoint)
 	}
 
 	/// The IPv4 port it takes connections on.
@@ -836,8 +953,8 @@ impl Network {
 	}
 
 	/// Waits up to `timeout` for an endpoint that announces `text`, other than those in
-	/// `except`, and returns the one with the lowest ID among those found, so that one that
-	/// tries them in turn tries each once.
+	/// `except`, and returns all those found by then, at least one, sorted by their IDs. An
+	/// endpoint chooses its ID, so one that tries them chooses among them by chance.
 	///
 	/// # Errors
 	///
@@ -847,13 +964,16 @@ impl Network {
 		text: &str,
 		except: &BTreeSet<[u8; 32]>,
 		timeout: Duration,
-	) -> Result<[u8; 32], NetError> {
+	) -> Result<Vec<[u8; 32]>, NetError> {
 		self.wait(timeout, |seen| {
-			seen.iter()
-				.find(|(endpoint, announced)| {
+			let found: Vec<[u8; 32]> = seen
+				.iter()
+				.filter(|(endpoint, announced)| {
 					announced.as_deref() == Some(text) && !except.contains(*endpoint)
 				})
 				.map(|(endpoint, _)| *endpoint)
+				.collect();
+			(!found.is_empty()).then_some(found)
 		})
 		.ok_or(NetError::Timeout)
 	}
@@ -1123,6 +1243,8 @@ pub struct Connection {
 	paths: BTreeSet<String>,
 	/// Why reading failed, once it did, for every later read.
 	failure: Option<String>,
+	/// How long the next message may take, if less than any ([`Connection::answer_within`]).
+	answer_within: Option<Duration>,
 }
 
 /// What reads a connection's messages off its stream, which stops once this goes, so that
@@ -1208,6 +1330,7 @@ impl Connection {
 			peer,
 			paths: BTreeSet::new(),
 			failure: None,
+			answer_within: None,
 		};
 		connection.note_paths();
 		Ok(connection)
@@ -1241,6 +1364,13 @@ impl Connection {
 	#[must_use]
 	pub const fn protocol(&self) -> Protocol {
 		self.protocol
+	}
+
+	/// Has the next message come within `wait`, or the connection fails: for an answer that
+	/// the other side gives at once, where no person decides. The messages after it may take
+	/// as long as any. A first message that came with the connection is not the next.
+	pub const fn answer_within(&mut self, wait: Duration) {
+		self.answer_within = Some(wait);
 	}
 
 	/// The other side's endpoint ID.
@@ -1327,8 +1457,9 @@ impl Transport for Connection {
 			return Err(self.failed(failure));
 		}
 		let runtime = self.runtime.clone();
+		let wait = self.answer_within.take().unwrap_or(RECEIVE_TIMEOUT);
 		let received = runtime.block_on(async {
-			match tokio::time::timeout(RECEIVE_TIMEOUT, self.received.recv()).await {
+			match tokio::time::timeout(wait, self.received.recv()).await {
 				Ok(Some(Ok((message, _share)))) => Ok(message),
 				Ok(Some(Err(error))) => Err(error),
 				Ok(None) => Err("the other device closed the connection".to_owned()),
@@ -1402,7 +1533,10 @@ mod tests {
 	use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 	use nibkeep_sync::Transport as _;
 
-	use super::{NEWER, NetError, Network, Options, Protocol, alpns, newer, presets};
+	use super::{
+		IncomingAddr, MOST_WAITING, MOST_WAITING_FROM_ONE, MOST_WAITING_OF_KNOWN, NEWER, NetError,
+		Network, Options, Protocol, Waiting, Whose, alpns, newer, presets,
+	};
 
 	const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1415,6 +1549,62 @@ mod tests {
 		let id = EndpointId::from_bytes(&of.endpoint()).expect("an ID");
 		let addresses = of.local_addresses().into_iter().map(TransportAddr::Ip);
 		EndpointAddr::from_parts(id, addresses)
+	}
+
+	/// Where a connection from `address` comes from.
+	fn from(address: &str) -> Whose {
+		Whose::of(&IncomingAddr::Ip(address.parse().expect("an address")))
+	}
+
+	#[test]
+	fn one_address_takes_a_share_of_the_places_where_strangers_wait() {
+		let waiting = std::sync::Arc::new(Waiting::default());
+		let mut held: Vec<_> = (0..MOST_WAITING_FROM_ONE)
+			.map(|_| {
+				waiting
+					.place(None, from("192.0.2.1:1000"))
+					.expect("a place")
+			})
+			.collect();
+		// Another port, or the address as IPv6 writes it, is the same address.
+		for same in ["192.0.2.1:1001", "[::ffff:192.0.2.1]:1000"] {
+			assert!(waiting.place(None, from(same)).is_none(), "{same}");
+		}
+		// Another address has places, and an IPv6 network has those of one.
+		let shares = MOST_WAITING / MOST_WAITING_FROM_ONE;
+		for share in 1..shares {
+			for place in 0..MOST_WAITING_FROM_ONE {
+				let address = format!("[2001:db8:0:{share}::{place:x}]:1000");
+				held.push(waiting.place(None, from(&address)).expect("a place"));
+			}
+			let more = format!("[2001:db8:0:{share}:ffff::]:1000");
+			assert!(waiting.place(None, from(&more)).is_none(), "{more}");
+		}
+		// All places are taken now, but for endpoints known, each of which has a few.
+		assert!(waiting.place(None, from("192.0.2.2:1000")).is_none());
+		let known: Vec<_> = (0..MOST_WAITING_OF_KNOWN)
+			.map(|_| {
+				waiting
+					.place(Some([1; 32]), from("192.0.2.1:1000"))
+					.expect("a place")
+			})
+			.collect();
+		assert!(known.iter().all(super::WaitingPlace::is_known));
+		assert!(
+			waiting
+				.place(Some([1; 32]), from("192.0.2.1:1000"))
+				.is_none()
+		);
+		assert!(
+			waiting
+				.place(Some([2; 32]), from("192.0.2.1:1000"))
+				.is_some()
+		);
+		// A place that ends is free again, and nothing stays once all did.
+		held.pop();
+		assert!(waiting.place(None, from("192.0.2.2:1000")).is_some());
+		drop((held, known));
+		assert!(waiting.0.lock().expect("no panic").is_empty());
 	}
 
 	#[test]

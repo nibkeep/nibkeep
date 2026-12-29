@@ -4,6 +4,8 @@
 //!
 //! [technical design: packing]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#153-packing
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -163,6 +165,44 @@ fn old_versions_go_into_a_pack_once_enough_is_stored_twice() {
 	assert_eq!(tended.made.len(), 1, "{tended:?}");
 	devices.remove(0);
 	assert_eq!(devices.blobs(0), 3);
+	assert_eq!(file.held_on(&devices, 0).len(), 2 * VERSIONS);
+}
+
+#[test]
+fn a_pack_that_ended_the_program_is_not_begun_again_at_once() {
+	let mut devices = Devices::new("packs begun", true);
+	let mut file = edited(&mut devices, 0, "begun.bin");
+	let at = devices.tick();
+	// Asked to stop as it makes the pack, or ended by it: `asked` counts the looks.
+	let tend = |devices: &mut Devices, ends: usize, how: fn() -> bool| {
+		let records = devices.libraries[0]
+			.sync_records(TestRng::new(&format!("packs that end {ends}")))
+			.expect("opens");
+		let asked = Cell::new(0);
+		let stop = || {
+			asked.set(asked.get() + 1);
+			asked.get() > ends && how()
+		};
+		let (library, rng) = (&mut devices.libraries[0], &mut devices.rng);
+		let run =
+			AssertUnwindSafe(|| library.tend_packs(&records, Some(u64::MAX), (&|| at, &stop), rng));
+		let ended = catch_unwind(run).ok();
+		(
+			ended.map(|tended| tended.expect("tends packs")),
+			asked.get(),
+		)
+	};
+	let (stopped, _) = tend(&mut devices, 20, || true);
+	assert_eq!(stopped, Some(PacksTended::default()));
+	let (ended, asked) = tend(&mut devices, 20, || panic!("the program ends"));
+	assert_eq!((ended, asked), (None, 21), "it was due still, and it began");
+	let (left, asked) = tend(&mut devices, usize::MAX, || false);
+	assert_eq!(left, Some(PacksTended::default()));
+	assert!(asked < 20, "it does not begin: {asked}");
+
+	// With twice as many versions it does, and so it does when a person asks.
+	edit(&mut devices, &mut file, 2 * VERSIONS);
+	assert_eq!(devices.tend(0).made.len(), 1);
 	assert_eq!(file.held_on(&devices, 0).len(), 2 * VERSIONS);
 }
 

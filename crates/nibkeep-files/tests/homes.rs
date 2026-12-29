@@ -274,3 +274,62 @@ fn no_folder_moves_into_one_that_is_too_deep() {
 	let deepest = format!("{}d", "d/".repeat(DEEPEST));
 	assert!(contents.paths.contains_key(&deepest));
 }
+
+#[test]
+fn no_folder_moves_to_where_what_it_holds_is_too_deep() {
+	let mut world = World::new("too deep below");
+	let mut infected = Device::default();
+	let top = world.top();
+	// Each new folder at the top takes in all those before it.
+	let mut holder = world.folder(&mut infected, "d", top);
+	let lowest = holder;
+	for _ in 0..=DEEPEST {
+		let next = world.folder(&mut infected, "d", top);
+		world.move_to(&mut infected, holder, next);
+		holder = next;
+	}
+	// The lowest is in as many folders as may be, and what holds it goes into none.
+	let next = world.folder(&mut infected, "e", top);
+	world.move_to(&mut infected, holder, next);
+	assert_eq!(world.home(&infected, holder), top);
+	assert_eq!(
+		world.contents(&infected, top).apart,
+		[(lowest, NoPath::Depth)]
+	);
+	assert_eq!(world.folder_paths(&infected)[&lowest], None);
+	// Once the lowest is elsewhere, it does.
+	world.move_to(&mut infected, lowest, top);
+	world.move_to(&mut infected, holder, next);
+	assert_eq!(world.home(&infected, holder), next);
+	// Now nothing goes into the deepest, until all of it is back at the top.
+	let state = world.state(&infected);
+	let here = world.here(&infected);
+	let folders = Folders::read(&state, world.space, &here).infallible();
+	let deepest = folders.folder_at(&format!("e{}", "/d".repeat(DEEPEST + 1)));
+	let deepest = deepest.infallible().expect("the deepest folder");
+	assert_eq!(folders.way_to(deepest).len(), DEEPEST + 2);
+	world.move_to(&mut infected, lowest, deepest);
+	assert_eq!(world.home(&infected, lowest), top);
+	world.move_to(&mut infected, holder, top);
+	assert_eq!(world.home(&infected, holder), top);
+	world.move_to(&mut infected, lowest, deepest);
+	assert_eq!(world.home(&infected, lowest), deepest);
+}
+
+#[test]
+fn folders_of_records_that_go_too_deep_are_listed() {
+	let mut world = World::new("records too deep");
+	let mut infected = Device::default();
+	let top = world.top();
+	let mut at = top;
+	for _ in 0..=DEEPEST {
+		at = world.folder(&mut infected, "d", at);
+	}
+	world.login(&mut infected, at);
+	let of_records = |world: &World, device: &Device| world.contents(device, top).of_records;
+	assert_eq!(of_records(&world, &infected).len(), DEEPEST + 1);
+	// One that is too deep has no path, so the folder that holds it is not of records alone.
+	let lowest = world.folder(&mut infected, "d", at);
+	world.login(&mut infected, lowest);
+	nibkeep_testkit::assert_empty!(of_records(&world, &infected));
+}

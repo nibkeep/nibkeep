@@ -155,7 +155,7 @@ fn endpoints_find_each_other_by_what_they_announce() {
 	let found = other
 		.find_announcing("nibkeep-pair-42", &BTreeSet::new(), TIMEOUT)
 		.expect("finds it");
-	assert_eq!(found, one.endpoint());
+	assert_eq!(found, [one.endpoint()]);
 	std::thread::scope(|scope| {
 		let accepted = scope.spawn(|| {
 			let mut connection = one.accept(Some(TIMEOUT)).expect("accepts").expect("one");
@@ -163,7 +163,7 @@ fn endpoints_find_each_other_by_what_they_announce() {
 			connection.close();
 		});
 		let mut connection = other
-			.connect(found, Protocol::Pair, TIMEOUT)
+			.connect(found[0], Protocol::Pair, TIMEOUT)
 			.expect("connects through discovery");
 		connection.send(b"found").expect("sends");
 		connection.close();
@@ -320,12 +320,12 @@ fn a_search_for_what_others_announce_passes_by_those_tried() {
 		looking.remember(*endpoint, &[], Some("nibkeep-pair-42"));
 	}
 	let mut tried = BTreeSet::new();
-	for endpoint in &found {
-		let next = looking
+	for (index, endpoint) in found.iter().enumerate() {
+		let left = looking
 			.find_announcing("nibkeep-pair-42", &tried, TIMEOUT)
 			.expect("finds one");
-		assert_eq!(next, *endpoint, "the lowest ID first");
-		tried.insert(next);
+		assert_eq!(left, found[index..], "all those not tried");
+		tried.insert(*endpoint);
 	}
 	assert!(matches!(
 		looking.find_announcing("nibkeep-pair-42", &tried, Duration::from_millis(200)),

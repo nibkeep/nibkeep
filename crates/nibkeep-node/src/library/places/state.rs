@@ -578,6 +578,7 @@ where
 		let why = match why {
 			NoPath::Name => UNSAFE,
 			NoPath::Depth => "it is in too many folders",
+			NoPath::Length => "its path is too long",
 		};
 		read.unshown.push((name, why.to_owned()));
 	}

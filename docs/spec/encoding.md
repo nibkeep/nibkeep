@@ -28,6 +28,7 @@ These are the core deterministic encoding requirements of RFC 8949, section 4.2.
 2. Lengths are always definite.
 3. The keys of a map are unique and sorted by the bytewise order of their encodings.
 4. A decoder rejects nesting deeper than 64 levels, and any bytes after the top-level data item.
+5. A decoder rejects a data item that comes after 262,144 others, plus one for each 4 bytes before it. Arrays, maps and the keys of maps are items too; a tag and its content are one. So a value takes memory in proportion to its encoding.
 
 A decoder rejects every input that breaks a rule, so the bytes it accepts are exactly the encoding of the value it returns.
 

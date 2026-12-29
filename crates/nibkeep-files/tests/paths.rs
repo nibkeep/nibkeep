@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nibkeep_files::{Kind, NoPath};
+use nibkeep_files::{Kind, LONGEST_PATH, NoPath};
 use nibkeep_model::{Name, Operation, Value, fields};
 use nibkeep_std::{FILE, FOLDER};
 
@@ -220,6 +220,46 @@ fn what_no_path_can_hold_is_listed_apart() {
 	world.file(&mut desktop, "new", inside);
 	sync(&mut laptop, &mut desktop);
 	assert_eq!(world.contents(&laptop, top).apart, apart);
+}
+
+#[test]
+fn what_would_have_too_long_a_path_is_listed_apart() {
+	let mut world = World::new("long paths");
+	let mut laptop = Device::default();
+	let top = world.top();
+	let name = "n".repeat(LONGEST_PATH - 5);
+	let folder = world.folder(&mut laptop, &name, top);
+	world.file(&mut laptop, "four", folder);
+	let five = world.file(&mut laptop, "fiver", folder);
+	let below = world.folder(&mut laptop, "sub", folder);
+	let deeper = world.file(&mut laptop, "f", below);
+	// Its bytes count in composed form, in which it is a path.
+	let whole = world.file(&mut laptop, &"e\u{301}".repeat(LONGEST_PATH / 2), top);
+	let longer = world.file(&mut laptop, &"x".repeat(LONGEST_PATH + 1), top);
+	let contents = world.contents(&laptop, top);
+	let apart = [five, deeper, longer].map(|entity| (entity, NoPath::Length));
+	assert_eq!(contents.apart, apart);
+	assert_eq!(contents.paths.len(), 4);
+	assert_eq!(
+		contents.paths[&"é".repeat(LONGEST_PATH / 2)].files[0].0,
+		whole
+	);
+	// From the folder itself, their paths are short.
+	assert_eq!(
+		listed(&world.contents(&laptop, folder)),
+		["fiver", "four", "sub/", "sub/f"]
+	);
+	// The folders in one with too long a name have no path from the top either.
+	let huge = world.folder(&mut laptop, &"h".repeat(1_000_000), top);
+	let inside = world.folder(&mut laptop, "inside", huge);
+	for n in 0..300 {
+		world.file(&mut laptop, &format!("{n}"), inside);
+	}
+	let contents = world.contents(&laptop, top);
+	assert_eq!(contents.apart.last(), Some(&(huge, NoPath::Length)));
+	assert_eq!(contents.paths.len(), 4);
+	let paths = world.folder_paths(&laptop);
+	assert_eq!((&paths[&huge], &paths[&inside]), (&None, &None));
 }
 
 #[test]

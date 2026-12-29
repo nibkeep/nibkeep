@@ -11,6 +11,10 @@ use crate::pack::{MAX_CONTENTS, MAX_LISTS_LEN, start_of};
 use crate::pieces::Pieces;
 use crate::{Base, Piece, Recipe, RecipeReader, compare};
 
+/// The most pieces that the contents of a pack have together, as it is made: the memory that
+/// they take is 192 MiB. What is left goes into the next.
+const MOST_PIECES: usize = 1 << 23;
+
 /// How much two new texts have in common at least, at their starts and ends, to be taken as one
 /// and the same but for what is between.
 const LEAST_IN_COMMON: usize = 8;
@@ -20,8 +24,8 @@ const LEAST_IN_COMMON: usize = 8;
 pub enum Added {
 	/// The pack holds it.
 	Held,
-	/// It cannot: what was read is not the content, or the recipe names one that the pack does
-	/// not hold.
+	/// It cannot: what was read is not the content, the recipe names one that the pack does not
+	/// hold, or the content would have more pieces than one may.
 	Not,
 	/// The pack has no room for its pieces, or for more contents.
 	Full,
@@ -44,6 +48,8 @@ pub struct Packing {
 	sources: Vec<Hash>,
 	text: Vec<Piece>,
 	text_length: u64,
+	/// How many pieces the contents have together.
+	pieces: usize,
 	/// The new text of the recipe added last.
 	literals: Literals,
 }
@@ -172,6 +178,9 @@ impl Packing {
 					pieces.extend(self.contents[number].1.slice(start, length));
 				}
 			}
+			if pieces.too_many() {
+				return Ok(Added::Not);
+			}
 		}
 		let added = self.keep(content, pieces, length);
 		if added == Added::Held && !text.is_empty() {
@@ -205,9 +214,12 @@ impl Packing {
 					start,
 					length: taken,
 				} => {
+					// A recipe may take all of a content with as many pieces as one may have,
+					// again and again: it stops at the first piece too many, or that the content
+					// has not.
 					let before = pieces.length();
 					pieces.extend(self.contents[numbers[*content]].1.slice(*start, *taken));
-					if pieces.length() - before != *taken {
+					if pieces.too_many() || pieces.length() - before != *taken {
 						return Added::Not;
 					}
 				}
@@ -229,6 +241,9 @@ impl Packing {
 						literal.extend(there.slice(there.length() - end as u64, end as u64));
 					}
 					pieces.extend(literal.ranges().iter().copied());
+					if pieces.too_many() {
+						return Added::Not;
+					}
 					literals.push(after, bytes, literal);
 				}
 			}
@@ -244,7 +259,8 @@ impl Packing {
 	/// Keeps a content with its pieces, with which the text is `text_length` long, if there is
 	/// room.
 	fn keep(&mut self, content: Hash, pieces: Pieces, text_length: u64) -> Added {
-		if pieces.too_many() || self.contents.len() == MAX_CONTENTS {
+		let together = self.pieces + pieces.ranges().len();
+		if self.contents.len() == MAX_CONTENTS || together > MOST_PIECES {
 			return Added::Full;
 		}
 		let held = self.lists.len();
@@ -257,6 +273,7 @@ impl Packing {
 		self.numbers.insert(content, self.contents.len());
 		self.contents.push((content, pieces));
 		self.text_length = text_length;
+		self.pieces = together;
 		Added::Held
 	}
 

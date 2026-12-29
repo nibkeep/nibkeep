@@ -14,7 +14,7 @@ use nibkeep_log::{BlobKey, SpaceKeys};
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{Operation, Qualifiers, Statement, Value, fields};
 use nibkeep_std::{CHECKOUT, CONTENT, HOLDS, ORIGIN, PACK};
-use nibkeep_versions::{Added, Base, Pack, Packing, RecipeReader};
+use nibkeep_versions::{Added, Base, Pack, Packing, Recipe, RecipeReader};
 
 use super::StoredLog;
 use super::purges::Going;
@@ -25,8 +25,43 @@ use crate::file::{PackRow, Settled, Writes};
 use crate::gone::LogChanges;
 use crate::state_file::Listed;
 
-/// The most that is hashed to read one pack back.
+/// The most that is hashed to read one pack back, and to make one. Comparing the pack with
+/// recipes takes at most as much work again.
 const MOST_HASHED: u64 = 64 << 30;
+
+/// How a pack being made takes a version that is sealed whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+	/// Compared with the version before it, which is read whole for that.
+	WithBefore,
+	/// Compared with none, as the version before it is too long.
+	Alone,
+	/// Not, but the next pack has room for it.
+	InTheNext,
+	/// In no pack.
+	Never,
+}
+
+/// How a version of `length` bytes is added to a pack that may read `left` more, which what is
+/// read is taken from: the version, and the one of `before` bytes that it is compared with.
+/// A recipe may state any length, so that one counts as well.
+fn room_for(left: &mut u64, length: u64, before: Option<u64>) -> Room {
+	let both = length.saturating_add(before.unwrap_or(0));
+	let (reads, room) = if length > MOST_HASHED {
+		return Room::Never;
+	} else if both <= MOST_HASHED {
+		(both, Room::WithBefore)
+	} else {
+		(length, Room::Alone)
+	};
+	match left.checked_sub(reads) {
+		Some(rest) => {
+			*left = rest;
+			room
+		}
+		None => Room::InTheNext,
+	}
+}
 
 /// How much is read at a time.
 const READ_LEN: usize = 256 * 1024;
@@ -35,6 +70,7 @@ const READ_LEN: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Version {
 	statement: StatementId,
+	file: EntityId,
 	/// The change that the statement is recorded by, and its number.
 	change: Hash,
 	number: i64,
@@ -792,6 +828,7 @@ impl StoredLog {
 			let order = (number, carried_at, recorded.statement.id);
 			let version = Version {
 				statement: recorded.statement.id,
+				file,
 				change,
 				number,
 				content,
@@ -802,6 +839,22 @@ impl StoredLog {
 		}
 		versions.sort_unstable_by_key(|(order, _)| *order);
 		Ok(versions.into_iter().map(|(_, version)| version).collect())
+	}
+
+	/// The recipe that the change of a version has, if it could give the version, as far as
+	/// can be told without following it: it gives the length that the version states, and names
+	/// contents of the same file's versions alone, as for every reader.
+	fn recipe_for(
+		&self,
+		version: &Version,
+		keys: &SpaceKeys,
+	) -> Result<Option<Recipe>, StoreError> {
+		let Some(recipe) = self.recipe_with(version.change, keys)? else {
+			return Ok(None);
+		};
+		let could = (version.length).is_none_or(|length| length == recipe.length())
+			&& self.names_only_versions(&recipe, (version.file, &CONTENT))?;
+		Ok(could.then_some(recipe))
 	}
 
 	/// The contents that a change states, each with the statement, in fields of any kind: none
@@ -1170,7 +1223,7 @@ impl StoredLog {
 		let Ok(Some(pack)) = Pack::read(&mut reader) else {
 			return Ok(Some(came_back));
 		};
-		let mut comparing = pack.comparing(compared);
+		let mut comparing = pack.comparing(compared, (MOST_HASHED, stop));
 		// Which contents the pack gives, as they were hashed.
 		let mut hashed: BTreeMap<Hash, bool> = BTreeMap::new();
 		let mut left = MOST_HASHED;
@@ -1201,7 +1254,7 @@ impl StoredLog {
 			let recipe = if self.holds_ordinary_blob(&version.content)? {
 				None
 			} else {
-				self.recipe_with(version.change, keys)?
+				self.recipe_for(version, keys)?
 			};
 			if let Some(recipe) = recipe {
 				let mut named = true;
@@ -1214,6 +1267,9 @@ impl StoredLog {
 				if named && matches!(comparing.gives(&version.content, &recipe), Ok(Some(true))) {
 					came_back.insert(version.statement);
 					continue;
+				}
+				if stop() {
+					return Ok(None);
 				}
 			}
 			match hash(&version.content) {
@@ -1623,6 +1679,8 @@ impl StoredLog {
 		let (mut replaces, mut whole, mut length_before) = (0_u64, 0, 0_u64);
 		// The content that was added last, with which one that is sealed whole is compared.
 		let mut last: Option<Hash> = None;
+		// A recipe may give a content of any length from a little, and so may a compressed blob.
+		let mut left = MOST_HASHED;
 		for version in versions {
 			if version.is_current
 				|| kept.contains(&version.content)
@@ -1635,24 +1693,17 @@ impl StoredLog {
 			let recipe = if these.is_some() || self.holds_ordinary_blob(&version.content)? {
 				None
 			} else {
-				self.recipe_with(version.change, keys)?
+				self.recipe_for(&version, keys)?
 			};
 			let mut added = Added::Not;
 			if let Some(recipe) = &recipe {
 				if recipe.contents().iter().any(|named| kept.contains(named)) {
 					continue;
 				}
-				for named in recipe.contents() {
-					// New text that was sealed apart goes in as a content of its own.
-					if !packing.holds(named)
-						&& !self.text_keys(named)?.is_empty()
-						&& let Some(reader) = self.open_source(named, keys)?
-					{
-						length_before = length_before.saturating_add(reader.len());
-						replaces += self.sealed_size(named)?.map_or(0, |(_, size)| size);
-						packing.add(*named, Until { reader, stop }, None)?;
-					}
-				}
+				let (length, sealed) =
+					self.add_new_texts(&mut packing, recipe, keys, (&mut left, stop))?;
+				length_before = length_before.saturating_add(length);
+				replaces += sealed;
 				added = packing.add_by_recipe(version.content, recipe);
 				if added == Added::Held {
 					let recipe = self.file().recipe_len(version.number)?;
@@ -1665,12 +1716,22 @@ impl StoredLog {
 				};
 				let length = reader.len();
 				let before = match last {
-					Some(content) => self.open_source(&content, keys)?.map(|reader| Base {
-						content,
-						reader: Until { reader, stop },
-					}),
+					Some(content) => {
+						(self.open_source(&content, keys)?).map(|reader| (content, reader))
+					}
 					None => None,
 				};
+				let before_length = before.as_ref().map(|(_, reader)| reader.len());
+				let before = match room_for(&mut left, length, before_length) {
+					Room::WithBefore => before,
+					Room::Alone => None,
+					Room::InTheNext => break,
+					Room::Never => continue,
+				};
+				let before = before.map(|(content, reader)| Base {
+					content,
+					reader: Until { reader, stop },
+				});
 				added = packing.add(version.content, Until { reader, stop }, before)?;
 				if added == Added::Held {
 					length_before = length_before.saturating_add(length);
@@ -1698,6 +1759,32 @@ impl StoredLog {
 			versions: held,
 			replaces,
 		})
+	}
+
+	/// Adds the new texts that a recipe names, each sealed apart, to a pack as contents of their
+	/// own: those that it does not hold yet, and that take no more than `left` bytes together,
+	/// which they are taken from. Returns how long they are, and how much they take sealed.
+	fn add_new_texts(
+		&self,
+		packing: &mut Packing,
+		recipe: &Recipe,
+		keys: &SpaceKeys,
+		(left, stop): (&mut u64, &dyn Fn() -> bool),
+	) -> Result<(u64, u64), StoreError> {
+		let (mut length, mut sealed) = (0_u64, 0);
+		for named in recipe.contents() {
+			if !packing.holds(named)
+				&& !self.text_keys(named)?.is_empty()
+				&& let Some(reader) = self.open_source(named, keys)?
+				&& let Some(rest) = left.checked_sub(reader.len())
+			{
+				*left = rest;
+				length = length.saturating_add(reader.len());
+				sealed += self.sealed_size(named)?.map_or(0, |(_, size)| size);
+				packing.add(*named, Until { reader, stop }, None)?;
+			}
+		}
+		Ok((length, sealed))
 	}
 
 	/// The contents of the versions of a file that these packs of it cover, by the packs'
@@ -1803,4 +1890,29 @@ enum TakenIn {
 	Unknown,
 	/// It found this.
 	Found(PackRow),
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{MOST_HASHED, Room, room_for};
+
+	#[test]
+	fn a_pack_reads_only_so_much_with_the_versions_that_it_compares_with() {
+		let mut left = MOST_HASHED;
+		assert_eq!(room_for(&mut left, 10, None), Room::WithBefore);
+		assert_eq!(room_for(&mut left, 20, Some(10)), Room::WithBefore);
+		assert_eq!(left, MOST_HASHED - 40);
+		// A recipe may state a version of any length.
+		for before in [MOST_HASHED, u64::MAX] {
+			assert_eq!(room_for(&mut left, 5, Some(before)), Room::Alone);
+		}
+		assert_eq!(left, MOST_HASHED - 50);
+		assert_eq!(
+			room_for(&mut left, 5, Some(MOST_HASHED - 50)),
+			Room::InTheNext
+		);
+		assert_eq!(room_for(&mut left, MOST_HASHED, None), Room::InTheNext);
+		assert_eq!(room_for(&mut left, MOST_HASHED + 1, None), Room::Never);
+		assert_eq!(left, MOST_HASHED - 50);
+	}
 }

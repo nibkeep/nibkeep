@@ -5,7 +5,7 @@
 //! [data model: current values]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/model.md#6-current-values
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 
@@ -219,7 +219,8 @@ impl<S: Statements> State<S> {
 	/// the value, or the value is removed. A retraction that could not supersede the
 	/// statement, as one that names another entity, is passed over, and so is one whose change
 	/// replaced the statement with another of the value's entity and field: that is an edit,
-	/// as a secret edit retracts what it replaces beside it.
+	/// as a secret edit retracts what it replaces beside it. Of more than 16 edits, which clash
+	/// whole, it looks at the first 16.
 	///
 	/// # Errors
 	///
@@ -237,54 +238,65 @@ impl<S: Statements> State<S> {
 		}
 		let fields = [field.clone()];
 		let history = self.history(entity, &fields);
-		let mut graph = history.graph(value.heads.iter().copied())?;
-		let mut removed = BTreeSet::new();
+		let graph = history.graph(value.heads.iter().copied())?;
+		// The changes that took away each statement behind the edits, of the few that any did:
+		// asked once of each, however many edits build on it.
+		let mut removals: BTreeMap<StatementId, Vec<Option<Hash>>> = BTreeMap::new();
 		// Read once there is a retraction that counts.
 		let mut edits = None;
-		for &head in &value.heads {
+		for &behind in graph.keys() {
+			let Some(statement) = self.storage().get(behind)? else {
+				continue;
+			};
+			let secret = self.storage().is_secret(behind)?;
+			for removal in self.storage().removals(behind)? {
+				if !removal
+					.scope
+					.covers(Some(statement.statement.entity), secret)
+				{
+					continue;
+				}
+				// Whether it was an edit is asked before whether a change builds on it: each
+				// edit of a secret value makes a retraction, and the other may take a walk
+				// through all the changes between them.
+				if edits.is_none() {
+					edits = Some(self.edits(entity, field)?);
+				}
+				let edited = removal.change.is_some_and(|change| {
+					edits
+						.as_ref()
+						.and_then(|edits| edits.get(&behind))
+						.is_some_and(|changes| changes.contains(&change))
+				});
+				if !edited {
+					removals.entry(behind).or_default().push(removal.change);
+				}
+			}
+		}
+		let mut removed = BTreeSet::new();
+		for &head in value.heads.iter().take(MOST_EDITS) {
+			if removals.is_empty() {
+				break;
+			}
 			let Some(edit) = self.storage().get(head)? else {
 				continue;
 			};
 			let edit = edit.change;
-			let ancestors = ancestors(&mut graph, head);
-			for ancestor in ancestors {
-				if removed.contains(&ancestor) {
-					continue;
-				}
-				let Some(statement) = self.storage().get(ancestor)? else {
-					continue;
-				};
-				let secret = self.storage().is_secret(ancestor)?;
-				for removal in self.storage().removals(ancestor)? {
-					if !removal
-						.scope
-						.covers(Some(statement.statement.entity), secret)
-					{
-						continue;
-					}
-					// Whether it was an edit is asked first: each edit of a secret value makes
-					// a retraction, and whether a change builds on another may take a walk
-					// through all the changes between them.
-					if edits.is_none() {
-						edits = Some(self.edits(entity, field)?);
-					}
-					let edited = removal.change.is_some_and(|change| {
-						edits
-							.as_ref()
-							.and_then(|edits| edits.get(&ancestor))
-							.is_some_and(|changes| changes.contains(&change))
-					});
-					if edited {
-						continue;
-					}
-					let knew = match (edit, removal.change) {
+			for ancestor in ancestors(&graph, head) {
+				let mut unseen = false;
+				for &removal in removals.get(&ancestor).into_iter().flatten() {
+					let knew = match (edit, removal) {
 						(Some(edit), Some(removal)) => edit == removal || builds_on(edit, removal)?,
 						(edit, removal) => edit == removal,
 					};
 					if !knew {
-						removed.insert(ancestor);
+						unseen = true;
 						break;
 					}
+				}
+				if unseen {
+					removals.remove(&ancestor);
+					removed.insert(ancestor);
 				}
 			}
 		}
@@ -370,7 +382,7 @@ impl<S: Statements> State<S> {
 }
 
 /// The statements that `head` builds on in `graph`, which holds them all, itself left out.
-fn ancestors(graph: &mut Graph, head: StatementId) -> BTreeSet<StatementId> {
+fn ancestors(graph: &Graph, head: StatementId) -> BTreeSet<StatementId> {
 	let mut found = BTreeSet::new();
 	let mut waiting: Vec<StatementId> = graph.get(&head).cloned().unwrap_or_default();
 	while let Some(id) = waiting.pop() {
@@ -383,7 +395,7 @@ fn ancestors(graph: &mut Graph, head: StatementId) -> BTreeSet<StatementId> {
 
 /// The statements, by their places in `statements`, in groups that share history: two that
 /// build on a statement in common are in one group. Groups and their members are ordered
-/// as `statements` are.
+/// as `statements` are. It takes one walk through the history, however many build on it.
 fn sharing(graph: &Graph, statements: &[Cow<'_, Statement>]) -> Vec<Vec<usize>> {
 	let mut group: Vec<usize> = (0..statements.len()).collect();
 	let find = |group: &mut Vec<usize>, mut at: usize| {
@@ -393,18 +405,21 @@ fn sharing(graph: &Graph, statements: &[Cow<'_, Statement>]) -> Vec<Vec<usize>> 
 		}
 		at
 	};
-	// Each statement of the history, with the first head that builds on it.
+	// Each statement of the history, with the first head that builds on it. What that one
+	// builds on in turn was reached with it, by a head of its group: so a walk ends there.
 	let mut first: BTreeMap<StatementId, usize> = BTreeMap::new();
-	let mut graph = graph.clone();
+	let mut waiting: Vec<StatementId> = Vec::new();
 	for (index, statement) in statements.iter().enumerate() {
-		for ancestor in ancestors(&mut graph, statement.id) {
-			match first.get(&ancestor) {
-				Some(&other) => {
-					let (one, two) = (find(&mut group, index), find(&mut group, other));
+		waiting.extend(graph.get(&statement.id).into_iter().flatten());
+		while let Some(ancestor) = waiting.pop() {
+			match first.entry(ancestor) {
+				btree_map::Entry::Occupied(other) => {
+					let (one, two) = (find(&mut group, index), find(&mut group, *other.get()));
 					group[one.max(two)] = one.min(two);
 				}
-				None => {
-					first.insert(ancestor, index);
+				btree_map::Entry::Vacant(reached) => {
+					reached.insert(index);
+					waiting.extend(graph.get(&ancestor).into_iter().flatten());
 				}
 			}
 		}

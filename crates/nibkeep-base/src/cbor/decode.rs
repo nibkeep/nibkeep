@@ -8,6 +8,21 @@ use super::{Integer, Map, MapKey, TAG_DECIMAL, TAG_UUID, Value, major, simple};
 /// The deepest nesting of arrays and maps that [`decode`] accepts.
 pub const MAX_DEPTH: usize = 64;
 
+/// How many data items a value may hold whatever its length. Past them, [`decode`] accepts
+/// one more for each [`BYTES_AN_ITEM`] bytes before it, so that the memory a value takes stays
+/// in proportion to its encoding: an item takes some 50 bytes, and may be encoded in one.
+///
+/// A key of a map is an item, and so is each array and map itself.
+pub const FREE_ITEMS: usize = 256 * 1024;
+
+/// How many bytes come before each data item past the first [`FREE_ITEMS`], on average. What
+/// NibKeep writes takes more, as nearly every array of its formats holds an ID or a hash.
+pub const BYTES_AN_ITEM: usize = 4;
+
+/// The most items that room is reserved for before they are read; a longer array or map
+/// grows as they come, so that a count alone takes no memory.
+const RESERVED: usize = 1024;
+
 /// Decodes a value from its canonical encoding.
 ///
 /// # Errors
@@ -17,16 +32,17 @@ pub const MAX_DEPTH: usize = 64;
 /// ends early or continues after the value, or it uses a part of CBOR that canonical CBOR
 /// leaves out, such as floating-point numbers.
 pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
-	let mut decoder = Decoder { bytes, position: 0 };
-	let value = decoder.value(0)?;
-	if decoder.position == bytes.len() {
-		Ok(value)
-	} else {
-		Err(DecodeError::new(
-			decoder.position,
-			DecodeErrorKind::TrailingBytes,
-		))
-	}
+	Decoder::new(bytes, FREE_ITEMS, BYTES_AN_ITEM).whole()
+}
+
+/// Decodes a value as [`decode`] does, but one of at most `most` data items, whatever its
+/// length: for what a stranger sends, whose form is known to be small.
+///
+/// # Errors
+///
+/// Returns an error as [`decode`] does, and if the value holds more items.
+pub fn decode_small(bytes: &[u8], most: usize) -> Result<Value, DecodeError> {
+	Decoder::new(bytes, most, usize::MAX).whole()
 }
 
 /// Decodes the first value of a sequence of values ([RFC 8742]), each in its canonical
@@ -38,7 +54,7 @@ pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
 ///
 /// Returns an error if `bytes` does not start with the canonical encoding of a value.
 pub fn decode_first(bytes: &[u8]) -> Result<(Value, usize), DecodeError> {
-	let mut decoder = Decoder { bytes, position: 0 };
+	let mut decoder = Decoder::new(bytes, FREE_ITEMS, BYTES_AN_ITEM);
 	let value = decoder.value(0)?;
 	Ok((value, decoder.position))
 }
@@ -102,6 +118,8 @@ pub enum DecodeErrorKind {
 	InvalidTagContent,
 	/// Arrays and maps are nested more than [`MAX_DEPTH`] levels deep.
 	TooDeep,
+	/// There are more data items than the bytes before them allow ([`FREE_ITEMS`]).
+	TooManyItems,
 }
 
 impl fmt::Display for DecodeErrorKind {
@@ -121,6 +139,7 @@ impl fmt::Display for DecodeErrorKind {
 			Self::UnsupportedTag => "unsupported tag",
 			Self::InvalidTagContent => "invalid tag content",
 			Self::TooDeep => "nesting too deep",
+			Self::TooManyItems => "too many data items",
 		})
 	}
 }
@@ -128,13 +147,46 @@ impl fmt::Display for DecodeErrorKind {
 struct Decoder<'a> {
 	bytes: &'a [u8],
 	position: usize,
+	/// How many data items were begun.
+	items: usize,
+	/// How many there may be whatever the position.
+	free: usize,
+	/// How many bytes before it each further one takes.
+	bytes_an_item: usize,
 }
 
 impl<'a> Decoder<'a> {
+	fn new(bytes: &'a [u8], free: usize, bytes_an_item: usize) -> Self {
+		Self {
+			bytes,
+			position: 0,
+			items: 0,
+			free,
+			bytes_an_item,
+		}
+	}
+
+	/// Reads one value, which must be all there is.
+	fn whole(mut self) -> Result<Value, DecodeError> {
+		let value = self.value(0)?;
+		if self.position == self.bytes.len() {
+			Ok(value)
+		} else {
+			Err(DecodeError::new(
+				self.position,
+				DecodeErrorKind::TrailingBytes,
+			))
+		}
+	}
+
 	/// Reads the data item at the current position. `depth` is the number of arrays and
 	/// maps around it.
 	fn value(&mut self, depth: usize) -> Result<Value, DecodeError> {
 		let start = self.position;
+		if self.items >= self.free.saturating_add(start / self.bytes_an_item) {
+			return Err(DecodeError::new(start, DecodeErrorKind::TooManyItems));
+		}
+		self.items += 1;
 		let initial = self.byte()?;
 		let (major, info) = (initial >> 5, initial & 0x1f);
 		match major {
@@ -162,7 +214,7 @@ impl<'a> Decoder<'a> {
 				let argument = self.argument(info, start)?;
 				Self::enter(depth, start)?;
 				let count = self.count(argument, start)?;
-				let mut items = Vec::with_capacity(count);
+				let mut items = Vec::with_capacity(count.min(RESERVED));
 				for _ in 0..count {
 					items.push(self.value(depth + 1)?);
 				}
@@ -183,7 +235,7 @@ impl<'a> Decoder<'a> {
 	}
 
 	fn map(&mut self, count: usize, depth: usize) -> Result<Value, DecodeError> {
-		let mut entries: Vec<(MapKey, Value)> = Vec::with_capacity(count);
+		let mut entries: Vec<(MapKey, Value)> = Vec::with_capacity(count.min(RESERVED));
 		for _ in 0..count {
 			let key_start = self.position;
 			let key = self.map_key()?;
@@ -340,8 +392,7 @@ impl<'a> Decoder<'a> {
 	}
 
 	/// Checks that `count` items can follow: each takes at least one byte, so a count
-	/// larger than the rest of the input cannot be right. This also keeps the decoder from
-	/// reserving memory for a count that the input could never fill.
+	/// larger than the rest of the input cannot be right.
 	fn count(&self, count: u64, start: usize) -> Result<usize, DecodeError> {
 		usize::try_from(count)
 			.ok()
