@@ -283,6 +283,19 @@ fn forget(db: &Connection, mailbox: &[u8], number: u64) -> rusqlite::Result<bool
 	Ok(removed > 0)
 }
 
+/// An open or stopped order of a mailbox.
+pub(super) fn order(
+	db: &Connection,
+	mailbox: &[u8],
+	number: u64,
+) -> rusqlite::Result<Option<Order>> {
+	db.prepare_cached("SELECT encoded FROM orders WHERE mailbox = ?1 AND number = ?2")?
+		.query_row(params![mailbox, number], |row| row.get::<_, Vec<u8>>(0))
+		.optional()?
+		.map(|encoded| decode_order(&encoded))
+		.transpose()
+}
+
 /// Records an objection, which stops the order. An order names at most
 /// [`MOST_OBJECTIONS`] keys; later objections stop it all the same.
 pub(super) fn object(

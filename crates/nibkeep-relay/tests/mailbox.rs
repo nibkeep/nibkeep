@@ -2206,6 +2206,50 @@ fn what_hangs_on_a_removed_key_goes_with_it() {
 }
 
 #[test]
+fn a_key_that_no_longer_stands_gets_no_pass_and_stops_no_order_of_a_log_it_cannot_read() {
+	let mut world = World::new("mailbox standing", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let (listed, outsider) = (world.device(), world.device());
+	world.set_list(&[&listed]);
+	assert!(world.send(&owner, world.root.clone()));
+	let log = world.space;
+	let number = world.order(&Order::RemoveLog { log }).expect("an order");
+	let caller = world.caller(&listed);
+	// Its key goes after the protocol looked, and before the store writes.
+	let access = world.access(&listed).expect("listed");
+	assert_eq!(access.stands, [log]);
+	world.set_list(&[]);
+	assert_eq!(
+		world.store.guest_pass(&caller).expect("asks"),
+		Err(Refusal::NotAllowed)
+	);
+	// A key removed still objects, as it may read the log; one that never could does not.
+	let stranger = world.caller(&outsider);
+	assert_eq!(
+		world.store.object(&stranger, number).expect("objects"),
+		Err(Refusal::NotAllowed)
+	);
+	assert_eq!(world.state(&owner).orders[0].objections, []);
+	assert_eq!(
+		world.store.object(&caller, number).expect("objects"),
+		Ok(())
+	);
+	assert_eq!(world.state(&owner).orders[0].objections, [listed.id()]);
+	// An order that is gone meanwhile stays gone.
+	let by_owner = world.caller(&owner);
+	world
+		.store
+		.cancel(&by_owner, number)
+		.expect("cancels")
+		.expect("takes");
+	assert_eq!(
+		world.store.object(&caller, number).expect("objects"),
+		Ok(())
+	);
+	assert_eq!(world.state(&owner).orders, []);
+}
+
+#[test]
 fn a_guest_pass_goes_with_the_key_or_the_log_that_let_it_be_asked() {
 	let settings = Settings {
 		wait: 1,
