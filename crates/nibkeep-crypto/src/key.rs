@@ -20,6 +20,18 @@ pub fn key_hash(key: &Key) -> Hash {
 	Hash::of(key.derive(KEY_HASHES_CONTEXT).expose_bytes())
 }
 
+/// The number of a space key or a secrets key with this hash ([`key_hash`]): the digest's first
+/// eight bytes, as a little-endian number. So the number that a wrapped key names says which
+/// key it needs, and nobody can give out another key under that number, as they would have to
+/// find one whose hash starts with the same eight bytes.
+///
+/// A space's first key has the number 0, and earlier versions drew the numbers of the others at
+/// random.
+#[must_use]
+pub fn key_number(hash: &Hash) -> u64 {
+	(hash.digest().iter().take(8).rev()).fold(0, |number, byte| (number << 8) | u64::from(*byte))
+}
+
 /// A 256-bit key for encrypting envelopes, such as a space key or the key of a single
 /// record.
 ///
@@ -139,5 +151,17 @@ impl ZeroizeOnDrop for Key {}
 impl fmt::Debug for Key {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("Key(..)")
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_keys_number_is_the_first_eight_bytes_of_its_hash() {
+		let digest: [u8; 32] = std::array::from_fn(|index| u8::try_from(index + 1).expect("small"));
+		let hash = Hash::from_blake3_digest(&digest);
+		assert_eq!(key_number(&hash), 0x0807_0605_0403_0201);
 	}
 }

@@ -260,12 +260,14 @@ pub trait History {
 	/// Returns an error if the storage cannot be read.
 	fn purging(&self) -> Result<Vec<ChangeId>, Self::Error>;
 
-	/// The accepted change that holds a sealed statement.
+	/// The accepted changes whose headers say that they seal a statement, counting or not and
+	/// purged or not, ordered by ID: one, but where a purge states it again, devices ran one
+	/// migration at once, or a replica names a statement that is not its own.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the storage cannot be read.
-	fn holder(&self, statement: StatementId) -> Result<Option<ChangeId>, Self::Error>;
+	fn holders(&self, statement: StatementId) -> Result<Vec<ChangeId>, Self::Error>;
 
 	/// The sealed statements, ordered by ID.
 	///
@@ -444,13 +446,6 @@ pub trait History {
 	/// Returns an error if the storage cannot be written.
 	fn keep_recipe(&mut self, id: ChangeId, recipe: &SealedRecipe) -> Result<(), Self::Error>;
 
-	/// Records the change that holds a sealed statement.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the storage cannot be written.
-	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), Self::Error>;
-
 	/// Records that a change's key and payload were destroyed, and drops them, with its recipe.
 	/// The change then adds nothing, unless it is set aside, which it stays.
 	///
@@ -618,7 +613,7 @@ pub struct MemoryHistory<E = Infallible> {
 	accepted: BTreeMap<ChangeId, Accepted>,
 	governing: BTreeSet<ChangeId>,
 	heads: BTreeSet<ChangeId>,
-	holders: BTreeMap<StatementId, ChangeId>,
+	holders: BTreeMap<StatementId, BTreeSet<ChangeId>>,
 	purged_changes: BTreeSet<ChangeId>,
 	purged_statements: BTreeSet<StatementId>,
 	purged_blobs: BTreeSet<Hash>,
@@ -691,8 +686,10 @@ impl<E: Debug> History for MemoryHistory<E> {
 			.collect())
 	}
 
-	fn holder(&self, statement: StatementId) -> Result<Option<ChangeId>, E> {
-		Ok(self.holders.get(&statement).copied())
+	fn holders(&self, statement: StatementId) -> Result<Vec<ChangeId>, E> {
+		Ok((self.holders.get(&statement).into_iter().flatten())
+			.copied()
+			.collect())
 	}
 
 	fn sealed(&self) -> Result<Vec<StatementId>, E> {
@@ -783,6 +780,9 @@ impl<E: Debug> History for MemoryHistory<E> {
 		if accepted.change.kind() == crate::Kind::Governing {
 			self.governing.insert(id);
 		}
+		for &statement in accepted.change.sealed().keys() {
+			self.holders.entry(statement).or_default().insert(id);
+		}
 		self.accepted.insert(id, accepted.clone());
 		Ok(())
 	}
@@ -806,11 +806,6 @@ impl<E: Debug> History for MemoryHistory<E> {
 		if let Some(accepted) = self.accepted.get_mut(&id) {
 			accepted.recipe = Some(recipe.clone());
 		}
-		Ok(())
-	}
-
-	fn set_holder(&mut self, statement: StatementId, change: ChangeId) -> Result<(), E> {
-		self.holders.insert(statement, change);
 		Ok(())
 	}
 

@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_log::BlobKey;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, FILE};
 use nibkeep_store::{PlaceCheck, ReplicaBlobs, SealedCheck, hash_file};
@@ -912,10 +913,28 @@ impl Library {
 	/// aside: as it is that content, or its recipe names it.
 	fn files_reading(&self, space: SpaceId, sealed: &Hash) -> Result<Vec<EntityId>, NodeError> {
 		let open = self.space(space)?;
+		let mut files = Vec::new();
+		for secret in [false, true] {
+			if let Some(key) = (open.stored.log()).blob_key_as(sealed, secret, &open.keys)? {
+				for file in self.files_reading_with(space, &key)? {
+					if !files.contains(&file) {
+						files.push(file);
+					}
+				}
+			}
+		}
+		Ok(files)
+	}
+
+	/// The files of a space whose current content is read from a sealed blob with this key, as
+	/// [`Library::files_reading`] gives them.
+	fn files_reading_with(
+		&self,
+		space: SpaceId,
+		key: &BlobKey,
+	) -> Result<Vec<EntityId>, NodeError> {
+		let open = self.space(space)?;
 		let log = open.stored.log();
-		let Some(key) = log.opened_blob_key(sealed, &open.keys)? else {
-			return Ok(Vec::new());
-		};
 		let content = key.content;
 		let mut files = self.files_with(space, &content)?;
 		let state = log.state();

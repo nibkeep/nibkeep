@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{DecryptionKey, EncryptionKey, Key, VerifyingKey, key_hash};
-use nibkeep_governance::{Code, Role, Roster, SealedSpaceKey};
+use nibkeep_crypto::{DecryptionKey, EncryptionKey, Key, VerifyingKey, key_hash, key_number};
+use nibkeep_governance::{Code, Role, Roster, Rotation, SealedSpaceKey};
 use nibkeep_log::ChangeId;
 use nibkeep_time::Timestamp;
 
@@ -576,7 +576,8 @@ impl Library {
 
 	/// Has a space write with the newest key that this replica holds and that is safe: whose
 	/// rotation a member's replica made, by the changes it builds on, and builds on every
-	/// counting revocation and every departure, so that whoever made it knew of each; the
+	/// counting revocation and every departure, so that whoever made it knew of each, and whose
+	/// number is the one of its hash, so that no other key can take its place; the
 	/// newest is the one whose rotation came last, by time and then by ID, key 0's being the
 	/// space's first change. Returns whether one is safe; if none is, it writes with the
 	/// newest, until a new key is made.
@@ -607,15 +608,21 @@ impl Library {
 		let mut makers = Makers::of(open);
 		let mut candidates: Vec<((Timestamp, ChangeId), u64)> = Vec::new();
 		let mut counting: BTreeSet<ChangeId> = BTreeSet::new();
+		// The numbers that an earlier version drew at random.
+		let mut drawn: BTreeSet<u64> = BTreeSet::new();
 		for (epoch, key) in open.keys.space_keys() {
 			if epoch == 0 {
 				candidates.push(((first.timestamp(), root), epoch));
-			} else if let Some(rotation) = roster.rotation(epoch, &key_hash(key))
-				&& makers.made(rotation.change)?
-			{
-				candidates.push(((rotation.at, rotation.change), epoch));
-				if rotation.counts {
-					counting.insert(rotation.change);
+			} else {
+				let hash = key_hash(key);
+				if let Some(rotation) = makers.rotation(roster.rotations(epoch, &hash))? {
+					candidates.push(((rotation.at, rotation.change), epoch));
+					if rotation.counts {
+						counting.insert(rotation.change);
+					}
+					if key_number(&hash) != epoch {
+						drawn.insert(epoch);
+					}
 				}
 			}
 		}
@@ -632,7 +639,7 @@ impl Library {
 		// The newest first: it is usually the safe one, and the walks are few.
 		let mut writing = None;
 		for &((_, rotation), epoch) in &candidates {
-			if log.builds_on_all(rotation, &departures)? {
+			if !drawn.contains(&epoch) && log.builds_on_all(rotation, &departures)? {
 				writing = Some(epoch);
 				break;
 			}
@@ -661,11 +668,14 @@ impl Library {
 	/// where a member's replica made the statement and the key's rotation, by the changes
 	/// each builds on, whether they count or not, and their hashes are those that the
 	/// rotations name; saves them, and reads what they open. So it takes a key that a member
-	/// made while being removed, with which others may have written. Where a counting
-	/// statement names a number, only such statements give it, as the others give each key
-	/// again where it counts; a number that only statements that do not count name is taken
-	/// only if they agree on its key, so that someone who left cannot plant a key of their
-	/// own under the number of another.
+	/// made while being removed, with which others may have written. A key whose number is the
+	/// one of its hash is the only one of that number, so that nobody can plant a key of their
+	/// own under it, and it takes the place of one held under it; a statement that opens to
+	/// no key of the hash it names keeps no other out. Of a number that an earlier
+	/// version drew at random, where a counting statement names it, only such statements give
+	/// it, as the others give each key again where it counts, and of several keys the one that
+	/// opens the most of the changes that wait for it is taken; one that only statements that
+	/// do not count name is taken only if they agree on its key.
 	fn take_keys(
 		&mut self,
 		space: SpaceId,
@@ -694,7 +704,8 @@ impl Library {
 	}
 
 	/// The keys of a space that statements seal to the record `record`, of numbers this
-	/// replica lacks, that open with `decryption`, as [`Library::take_keys`] says.
+	/// replica lacks, or holds another key under than the one of that number, that open with
+	/// `decryption`, as [`Library::take_keys`] says.
 	fn keys_sealed_to(
 		&self,
 		space: SpaceId,
@@ -702,20 +713,23 @@ impl Library {
 		(record, decryption): (EntityId, &DecryptionKey),
 	) -> Result<Vec<(u64, Key)>, NodeError> {
 		let open = self.space(space)?;
-		let held: BTreeSet<u64> = open.keys.epochs().collect();
+		// Whether each number held is the one of its key's hash.
+		let held: std::collections::BTreeMap<u64, bool> = (open.keys.space_keys())
+			.map(|(epoch, key)| (epoch, epoch == 0 || key_number(&key_hash(key)) == epoch))
+			.collect();
 		let mut makers = Makers::of(open);
 		// The statements that may give each number, with whether they and the rotation count.
 		let mut candidates: std::collections::BTreeMap<u64, Vec<(&SealedSpaceKey, bool)>> =
 			std::collections::BTreeMap::new();
 		for gift in roster.given_to(record) {
 			let sealed = &gift.sealed;
-			if held.contains(&sealed.epoch) {
+			let numbered = key_number(&sealed.hash) == sealed.epoch;
+			if (held.get(&sealed.epoch)).is_some_and(|held| *held || !numbered) {
 				continue;
 			}
-			let Some(rotation) = roster.rotation(sealed.epoch, &sealed.hash) else {
-				continue;
-			};
-			if !makers.made(gift.change)? || !makers.made(rotation.change)? {
+			if !makers.made(gift.change)?
+				|| (makers.rotation(roster.rotations(sealed.epoch, &sealed.hash))?).is_none()
+			{
 				continue;
 			}
 			candidates
@@ -725,6 +739,20 @@ impl Library {
 		}
 		let mut taken: Vec<(u64, Key)> = Vec::new();
 		for (epoch, mut gifts) in candidates {
+			let opens = |sealed: &SealedSpaceKey| {
+				(sealed.open(decryption, space, record)).filter(|key| key_hash(key) == sealed.hash)
+			};
+			// The key of that number, if a statement opens to it. One that names a hash that
+			// fits the number, and seals no key of that hash, keeps no other key out.
+			let numbered = |sealed: &SealedSpaceKey| key_number(&sealed.hash) == epoch;
+			if let Some(key) = (gifts.iter())
+				.filter(|(sealed, _)| numbered(sealed))
+				.find_map(|(sealed, _)| opens(sealed))
+			{
+				taken.push((epoch, key));
+				continue;
+			}
+			gifts.retain(|(sealed, _)| !numbered(sealed));
 			if gifts.iter().any(|(_, counts)| *counts) {
 				gifts.retain(|(_, counts)| *counts);
 			} else if gifts
@@ -733,14 +761,30 @@ impl Library {
 			{
 				continue;
 			}
+			let mut opened: std::collections::BTreeMap<Hash, Key> =
+				std::collections::BTreeMap::new();
+			let mut order = Vec::new();
 			for (sealed, _) in gifts {
-				if let Some(key) = sealed
-					.open(decryption, space, record)
-					.filter(|key| key_hash(key) == sealed.hash)
+				if !opened.contains_key(&sealed.hash)
+					&& let Some(key) = opens(sealed)
 				{
-					taken.push((epoch, key));
-					break;
+					opened.insert(sealed.hash, key);
+					order.push(sealed.hash);
 				}
+			}
+			// Several only under a number drawn at random: the first of those that open most.
+			let mut best: Option<(usize, Hash)> = None;
+			if order.len() > 1 {
+				for hash in &order {
+					let opens = open.stored.log().opened_with(epoch, &opened[hash])?;
+					if best.is_none_or(|(most, _)| opens > most) {
+						best = Some((opens, *hash));
+					}
+				}
+			}
+			let chosen = best.map_or_else(|| order.first().copied(), |(_, hash)| Some(hash));
+			if let Some(key) = chosen.and_then(|hash| opened.remove(&hash)) {
+				taken.push((epoch, key));
 			}
 		}
 		Ok(taken)
@@ -797,9 +841,7 @@ impl Library {
 		let mut given: Vec<(u64, &Key, Hash)> = Vec::new();
 		for (epoch, key) in open.keys.space_keys() {
 			let hash = key_hash(key);
-			if let Some(rotation) = roster.rotation(epoch, &hash)
-				&& makers.made(rotation.change)?
-			{
+			if (makers.rotation(roster.rotations(epoch, &hash))?).is_some() {
 				given.push((epoch, key, hash));
 			}
 		}
@@ -916,8 +958,8 @@ impl Library {
 	}
 
 	/// Gives a space a new key, sealed to every replica that remains, this one included, and
-	/// revokes the keys of `revoking` in the same change. The key's number is a random one
-	/// that no key of the space has, so that keys made at the same time differ. The key is
+	/// revokes the keys of `revoking` in the same change. The key's number is the one of its
+	/// hash ([`key_number`]), so that keys made at the same time differ. The key is
 	/// saved before the change that gives it out.
 	pub(crate) fn rotate(
 		&mut self,
@@ -946,16 +988,7 @@ impl Library {
 		// Every number the space knows: the keys held, and those that statements name.
 		let mut known: BTreeSet<u64> = open.keys.epochs().collect();
 		known.extend(roster.numbers());
-		let epoch = loop {
-			let mut random = [0; 8];
-			rng.fill_bytes(&mut random);
-			let epoch = u64::from_le_bytes(random);
-			if !known.contains(&epoch) {
-				break epoch;
-			}
-		};
-		let key = Key::generate(rng);
-		let hash = key_hash(&key);
+		let (epoch, key, hash) = fresh_key(&known, rng);
 		let mut operations = nibkeep_governance::revoke(revoking, rng);
 		for (record, key) in codes {
 			operations.push(nibkeep_governance::revoke_recovery_code(*record, key, rng));
@@ -1034,6 +1067,33 @@ impl<'a> Makers<'a> {
 		let made = self.stored.log().author_was_a_member(change, self.keys)?;
 		self.found.insert(change, made);
 		Ok(made)
+	}
+
+	/// The rotation of a key, of the statements of it, in the order of their changes: the
+	/// first that a member's replica made, so that nobody else's statement of a key keeps it
+	/// from being given out, however early they date it. `None` if no member's replica made
+	/// one, and the key is given out by nobody.
+	pub(super) fn rotation(&mut self, stated: &[Rotation]) -> Result<Option<Rotation>, NodeError> {
+		for rotation in stated {
+			if self.made(rotation.change)? {
+				return Ok(Some(*rotation));
+			}
+		}
+		Ok(None)
+	}
+}
+
+/// A new space key or secrets key, with its number, the one of its hash ([`key_number`]),
+/// which is none of `known`, and its hash.
+pub(super) fn fresh_key(known: &BTreeSet<u64>, rng: &mut impl CryptoRng) -> (u64, Key, Hash) {
+	loop {
+		let key = Key::generate(rng);
+		let hash = key_hash(&key);
+		let number = key_number(&hash);
+		// 0 is the number of a space's first key.
+		if number != 0 && !known.contains(&number) {
+			return (number, key, hash);
+		}
 	}
 }
 

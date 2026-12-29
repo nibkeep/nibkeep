@@ -2477,3 +2477,33 @@ fn changes_that_come_before_the_first_change_are_refused_until_it_lists_their_ke
 	assert!(!log.contains(outsiders.id()).infallible());
 	assert!(log.missing().infallible().is_empty());
 }
+
+#[test]
+fn a_stolen_device_does_not_undo_its_revocation_through_a_device_that_it_lists() {
+	let mut space = Space::new("a stolen device's helper", 3);
+	let listing = space.listing(1);
+	let listed = space.commit(0, listing);
+	space.sync(0, 1);
+	let revoking = space.revoking(1);
+	let revocation = space.commit(0, revoking);
+	let note = space.note("by the laptop, since");
+	let since = space.commit(0, note);
+	// The phone, which does not say that it knows, lists the tablet, and the tablet revokes
+	// the laptop: the revocation, the listing and the tablet's change wait for each other.
+	let (wall, keys) = (space.tick(), space.keys.clone());
+	let listing = space.listing(2);
+	let governing = |parent: &Parcel| (nibkeep_log::Kind::Governing, [parent.id()].into());
+	let helper = space.devices[1].forge(&keys, governing(&listed), listing, wall, &mut space.rng);
+	space.sync(1, 2);
+	let revoking = space.revoking(0);
+	let undoing = space.devices[2].forge(&keys, governing(&helper), revoking, wall, &mut space.rng);
+	for (from, to) in [(2, 0), (0, 1), (0, 2), (1, 2), (2, 1)] {
+		space.sync(from, to);
+	}
+	for device in 0..3 {
+		assert!(!space.set_aside(device, revocation.id()), "on {device}");
+		assert!(!space.set_aside(device, since.id()), "on {device}");
+		assert!(space.set_aside(device, helper.id()), "on {device}");
+		assert!(space.set_aside(device, undoing.id()), "on {device}");
+	}
+}

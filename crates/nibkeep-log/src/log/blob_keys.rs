@@ -68,26 +68,54 @@ impl Candidate {
 			Opened::Secret | Opened::Unchecked | Opened::Bad => None,
 		}
 	}
+
+	/// Whether it is a secret blob key, opened or not. `None` if the replica cannot tell.
+	fn is_secret(&self) -> Option<bool> {
+		match &self.opened {
+			Opened::Key(key) => Some(key.is_secret()),
+			Opened::Secret => Some(true),
+			Opened::Unchecked | Opened::Bad => None,
+		}
+	}
 }
 
-/// Drops those that do not open, and once a secret one opened, the ordinary ones: only a
-/// replica that holds the secrets can make one, so it shows the blob to be a secret one, and
-/// they are forged. Those that cannot be opened yet go last, so that none of them takes the
-/// place of one that opened before it.
+/// Drops those that do not open. Those that cannot be opened yet go last, so that none of them
+/// takes the place of one that opened before it.
 fn settle(candidates: &mut Vec<Candidate>) {
-	let is_secret = (candidates.iter())
-		.filter_map(Candidate::key)
-		.any(BlobKey::is_secret);
-	candidates.retain(|candidate| match &candidate.opened {
-		Opened::Key(key) => key.is_secret() || !is_secret,
-		Opened::Secret | Opened::Unchecked => true,
-		Opened::Bad => false,
-	});
+	candidates.retain(|candidate| !matches!(candidate.opened, Opened::Bad));
 	candidates.sort_by_key(|candidate| matches!(candidate.opened, Opened::Unchecked));
 }
 
-/// The key of a blob that counts, of those that its wrapped keys gave: the first of those that
-/// rank highest ([`KeyOf::rank`]).
+/// Whether there is room for the last of these, which came last, once those make room for it
+/// that the replica cannot check: [`WRAPPED_KEYS_PER_BLOB`] ordinary keys have places of their
+/// own, and so do as many secret ones, so that whoever forges keys of one kind keeps out none
+/// of the other. Keys that it cannot check have the places that both leave of the first few.
+fn make_room(candidates: &mut Vec<Candidate>) -> bool {
+	let Some(kind) = candidates.last().map(Candidate::is_secret) else {
+		return true;
+	};
+	let of_its_kind = (candidates.iter())
+		.filter(|candidate| candidate.is_secret() == kind)
+		.count();
+	if of_its_kind > WRAPPED_KEYS_PER_BLOB {
+		return false;
+	}
+	while candidates.len() > WRAPPED_KEYS_PER_BLOB {
+		let unchecked =
+			(candidates.iter()).position(|known| matches!(known.opened, Opened::Unchecked));
+		match unchecked {
+			Some(_) if kind.is_none() => return false,
+			Some(unchecked) => {
+				candidates.remove(unchecked);
+			}
+			None => break,
+		}
+	}
+	true
+}
+
+/// The key of a blob that counts, of those of one kind that its wrapped keys gave: the first of
+/// those that rank highest ([`KeyOf::rank`]).
 fn counting<'a>(keys: impl IntoIterator<Item = &'a BlobKey>) -> Option<&'a BlobKey> {
 	let mut counting: Option<&BlobKey> = None;
 	for key in keys {
@@ -96,6 +124,16 @@ fn counting<'a>(keys: impl IntoIterator<Item = &'a BlobKey>) -> Option<&'a BlobK
 		}
 	}
 	counting
+}
+
+/// The key that counts of the secret ones that these wrapped keys gave, or of the ordinary
+/// ones.
+fn counting_as(candidates: &[Candidate], secret: bool) -> Option<&BlobKey> {
+	counting(
+		(candidates.iter())
+			.filter_map(Candidate::key)
+			.filter(|key| key.is_secret() == secret),
+	)
 }
 
 /// What the history is told of a blob's wrapped keys.
@@ -173,7 +211,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// Wraps a blob key that this replica made, and keeps it, first among the wrapped keys of
-	/// its blob, unless one of those opens.
+	/// its blob, unless one of its kind opens.
 	fn add_own_key(
 		&mut self,
 		sealed: Hash,
@@ -185,7 +223,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(());
 		}
 		let mut candidates = self.read(self.candidates(&sealed, keys))?;
-		if self.is_secret_blob(&sealed) || candidates.iter().any(|known| known.key().is_some()) {
+		if counting_as(&candidates, own.is_secret()).is_some() {
 			return Ok(());
 		}
 		let (content, key) = (&own.content, &own.key);
@@ -198,8 +236,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			WrappedBlobKey::wrap(self.space, &sealed, own, keys, rng)
 		};
 		let opened = Opened::Key(own);
-		candidates.insert(0, Candidate { wrapped, opened });
-		candidates.truncate(WRAPPED_KEYS_PER_BLOB);
+		candidates.push(Candidate { wrapped, opened });
+		// Kept in any case, as none of its kind opens, and nobody else may have it yet.
+		make_room(&mut candidates);
+		candidates.rotate_right(1);
 		self.keep_candidates(sealed, candidates)
 	}
 
@@ -234,8 +274,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		settle(&mut candidates);
 		let kept = self.history.set_blob_keys(sealed, &stored(&candidates));
 		self.read(kept)?;
-		let key = counting(candidates.iter().filter_map(Candidate::key));
-		self.secret_blobs.set(sealed, key);
+		(self.secret_blobs).set(sealed, counting_as(&candidates, true));
 		Ok(())
 	}
 
@@ -250,8 +289,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let kept = self.history.set_blob_keys(sealed, &stored);
 			self.read(kept)?;
 		}
-		let key = counting(candidates.iter().filter_map(Candidate::key));
-		self.secret_blobs.set(sealed, key);
+		(self.secret_blobs).set(sealed, counting_as(&candidates, true));
 		Ok(())
 	}
 
@@ -313,7 +351,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(())
 	}
 
-	/// Whether the opened key of a sealed blob is a secret blob key: one of a blob of a
+	/// Whether this replica opened a secret blob key for a sealed blob: one of a blob of a
 	/// secret field, which only a replica that holds the secrets opens, while they are
 	/// unlocked.
 	#[must_use]
@@ -327,9 +365,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// ignored. One whose space key the replica holds is kept even when the replica keeps the
 	/// most it does for one blob, in place of one whose space key it lacks, so that wrapped
 	/// keys it cannot check never crowd out a good one; a secret blob key that waits for the
-	/// secrets is never replaced, as it may be the good one. A secret blob key that opens
-	/// takes the place of an ordinary key opened for the same sealed blob: only a replica
-	/// that holds the secrets can make one, and any replica of the space an ordinary one.
+	/// secrets is never replaced, as it may be the good one. Ordinary and secret keys of one
+	/// blob are kept beside each other, as either may be forged, until the replica has read
+	/// the whole blob with one of them ([`Log::prove_blob_key`]).
 	///
 	/// # Errors
 	///
@@ -348,22 +386,18 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(());
 		}
 		let opened = wrapped.open(self.space, &sealed, keys);
-		let checkable = match opened {
-			Opened::Bad => return Ok(()),
-			Opened::Unchecked => false,
-			Opened::Key(_) | Opened::Secret => true,
-		};
-		candidates.push(Candidate { wrapped, opened });
 		// Which may make room.
 		settle(&mut candidates);
-		if candidates.len() > WRAPPED_KEYS_PER_BLOB {
-			let unchecked = (candidates.iter())
-				.position(|known| matches!(known.opened, Opened::Unchecked))
-				.filter(|_| checkable);
-			let Some(unchecked) = unchecked else {
-				return Ok(());
-			};
-			candidates.remove(unchecked);
+		candidates.push(Candidate { wrapped, opened });
+		let bad = matches!(
+			candidates.last(),
+			Some(Candidate {
+				opened: Opened::Bad,
+				..
+			})
+		);
+		if bad || !make_room(&mut candidates) {
+			return Ok(());
 		}
 		self.keep_candidates(sealed, candidates)
 	}
@@ -405,21 +439,30 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.history.all_blob_keys()
 	}
 
-	/// The key of a sealed blob that counts, of those that these wrapped keys gave: a secret
-	/// one only while it is in memory, as the secrets are unlocked.
-	fn counting_here(&self, sealed: &Hash, candidates: &[Candidate]) -> Option<BlobKey> {
-		if let Some(secret) = self.secret_blobs.keys.get(sealed) {
-			return Some(secret.clone());
+	/// The key of a sealed blob of the kind given: the secret one that this replica opened with
+	/// the secrets, while they are unlocked, or the ordinary one that `keys` open. It is what
+	/// whoever wrapped it claims, until the whole blob was read with it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn blob_key_as(
+		&self,
+		sealed: &Hash,
+		secret: bool,
+		keys: &SpaceKeys,
+	) -> Result<Option<BlobKey>, S::Error> {
+		if secret {
+			return Ok(self.secret_blobs.keys.get(sealed).cloned());
 		}
-		let ordinary = (candidates.iter())
-			.filter_map(Candidate::key)
-			.filter(|key| !key.is_secret());
-		counting(ordinary).cloned()
+		Ok(counting_as(&self.candidates(sealed, keys)?, false).cloned())
 	}
 
-	/// The key of a sealed blob that `keys` open, or that this replica opened with the secrets,
-	/// while they are unlocked. It is what whoever wrapped it claims, until the whole blob was
-	/// read with it.
+	/// The key of a sealed blob, as [`Log::blob_key_as`] opens it: the secret one, if the
+	/// replica opened one, and else the ordinary one. A blob may have both, one of which is
+	/// forged, until one is proven ([`Log::prove_blob_key`]), and is taken for a secret one
+	/// until then. So this is for what must take no secret for ordinary content; what looks for
+	/// a content asks for the keys of that ([`Log::blob_keys`]).
 	///
 	/// # Errors
 	///
@@ -429,10 +472,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		sealed: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<Option<BlobKey>, S::Error> {
-		if let Some(secret) = self.secret_blobs.keys.get(sealed) {
-			return Ok(Some(secret.clone()));
+		if let Some(secret) = self.blob_key_as(sealed, true, keys)? {
+			return Ok(Some(secret));
 		}
-		Ok(self.counting_here(sealed, &self.candidates(sealed, keys)?))
+		self.blob_key_as(sealed, false, keys)
 	}
 
 	/// The content that the key of a sealed blob says it seals, as [`Log::opened_blob_key`]
@@ -449,18 +492,19 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok((self.opened_blob_key(sealed, keys)?).map(|key| key.content))
 	}
 
-	/// The key of every sealed blob, as [`Log::opened_blob_key`] opens it, by sealed hash: for
-	/// what looks at all of them, as it reads them in one go.
+	/// The ordinary key of every sealed blob that has one which `keys` open, as
+	/// [`Log::blob_key_as`] opens it, by sealed hash: for what looks at all of them, as it reads
+	/// them in one go.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the history cannot be read.
-	pub fn opened_blob_keys(&self, keys: &SpaceKeys) -> Result<BTreeMap<Hash, BlobKey>, S::Error> {
-		let mut opened = self.secret_blobs.keys.clone();
+	pub fn all_ordinary_blob_keys(
+		&self,
+		keys: &SpaceKeys,
+	) -> Result<BTreeMap<Hash, BlobKey>, S::Error> {
+		let mut opened: BTreeMap<Hash, BlobKey> = BTreeMap::new();
 		for (sealed, wrapped) in self.history.all_blob_keys()? {
-			if self.is_secret_blob(&sealed) {
-				continue;
-			}
 			// The keys of one blob come in order, so the first that ranks highest stays.
 			if let Opened::Key(key) = wrapped.open(self.space, &sealed, keys)
 				&& !key.is_secret()
@@ -472,7 +516,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(opened)
 	}
 
-	/// The sealed blobs whose key that counts is one that `is_it` looks for, of those that the
+	/// The secret blob keys that this replica opened, by sealed hash: none while the secrets
+	/// are locked.
+	#[must_use]
+	pub const fn all_secret_blob_keys(&self) -> &BTreeMap<Hash, BlobKey> {
+		&self.secret_blobs.keys
+	}
+
+	/// The sealed blobs whose ordinary key is one that `is_it` looks for, of those that the
 	/// history names for `claim`, ordered by hash.
 	fn claimed(
 		&self,
@@ -482,14 +533,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	) -> Result<Vec<(Hash, BlobKey)>, S::Error> {
 		let mut found = Vec::new();
 		for (sealed, wrapped) in self.history.keys_claimed(claim)? {
-			let key = match self.secret_blobs.keys.get(&sealed) {
-				Some(secret) => Some(secret.clone()),
-				None => self.counting_here(&sealed, &self.opened(&sealed, wrapped, keys)),
-			};
-			if let Some(key) = key
-				&& is_it(&key)
+			let candidates = self.opened(&sealed, wrapped, keys);
+			if let Some(key) = counting_as(&candidates, false)
+				&& is_it(key)
 			{
-				found.push((sealed, key));
+				found.push((sealed, key.clone()));
 			}
 		}
 		Ok(found)
@@ -516,7 +564,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// The contents that `keys` open the ordinary keys of two sealed blobs or more for, each
-	/// with the sealed hashes of those blobs, in ascending order.
+	/// with the sealed hashes of those blobs, in ascending order: none for which this replica
+	/// opened a secret blob key too.
 	///
 	/// # Errors
 	///
@@ -628,6 +677,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(wrong.into_iter().map(|known| known.wrapped).collect())
 	}
 
+	/// Drops the wrapped keys of a sealed blob that open to another key than `key`, or say that
+	/// it seals another content than `content`, as reading the whole blob with `key` showed what
+	/// it holds. Returns those dropped.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read or written.
+	pub fn prove_blob_key(
+		&mut self,
+		sealed: &Hash,
+		(content, key): (&Hash, &Key),
+		keys: &SpaceKeys,
+	) -> Result<Vec<WrappedBlobKey>, LogError> {
+		let candidates = self.read(self.candidates(sealed, keys))?;
+		let (wrong, others): (Vec<Candidate>, Vec<Candidate>) = (candidates.into_iter())
+			.partition(|known| known.key().is_some_and(|known| !known.is(content, key)));
+		if !wrong.is_empty() {
+			self.keep_candidates(*sealed, others)?;
+		}
+		Ok(wrong.into_iter().map(|known| known.wrapped).collect())
+	}
+
 	/// The sealed blobs that go with a purge of these contents: those whose keys this replica
 	/// has opened for one of them, secret or ordinary as `of_secrets` says, and beside
 	/// ordinary ones, those that any of their keys calls new text made for a version with one
@@ -657,10 +728,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let texts = self.read(self.history.blobs_claimed(Claim::TextOf(**content)))?;
 			for blob in texts {
 				let candidates = self.read(self.candidates(&blob, keys))?;
-				let Some(held) = self
-					.counting_here(&blob, &candidates)
-					.map(|key| key.content)
-				else {
+				let Some(held) = counting_as(&candidates, false).map(|key| key.content) else {
 					continue;
 				};
 				let is_text = (candidates.iter())
@@ -680,9 +748,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// The sealed blobs that a key here says to seal one of `contents`, a secret blob key if
 	/// `secret` says so and an ordinary one otherwise, or new text made for a version with one
 	/// of them, whether or not that is the key that counts for the blob; each with whether its
-	/// keys disagree on what it seals, so that only reading the blob tells. The keys of a blob
-	/// disagree too while a secret blob key of it waits for the secrets, as that key may say
-	/// something else than its ordinary ones.
+	/// keys disagree on what it seals, or on whether that is a secret, so that only reading the
+	/// blob tells. The keys of a blob disagree too while a secret blob key of it waits for the
+	/// secrets, as that key may say something else than its ordinary ones.
 	///
 	/// # Errors
 	///
@@ -707,9 +775,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		for sealed in blobs {
 			let candidates = self.candidates(&sealed, keys)?;
-			let said: BTreeSet<Hash> = (candidates.iter())
+			let said: BTreeSet<(Hash, bool)> = (candidates.iter())
 				.filter_map(Candidate::key)
-				.map(|key| key.content)
+				.map(|key| (key.content, key.is_secret()))
 				.collect();
 			let says_so = |key: &BlobKey| match key.of {
 				KeyOf::Text(version) => !secret && contents.contains(&version),

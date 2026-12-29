@@ -309,7 +309,11 @@ fn nobody_names_another_members_code_in_a_space_reached_through_a_group() {
 		.mona
 		.find_member(household, "Sam")
 		.expect("a member");
-	let stated = nibkeep_governance::RecoveryStatement::sign(&code, sam);
+	let stated = nibkeep_governance::RecoveryStatement::sign(
+		&code,
+		sam,
+		common::signing_key(&families.fred, &UNLOCKER),
+	);
 	let operation = nibkeep_governance::state_recovery_code(family, &stated, &mut rng);
 	let directory = families
 		.fred

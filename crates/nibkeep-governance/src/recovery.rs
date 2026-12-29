@@ -36,13 +36,14 @@ pub fn recovery_record(space: SpaceId, member: EntityId, key: impl Into<KeyId>) 
 }
 
 /// A recovery code as a space names it: the member it is of, its recovery key, and the two
-/// encryption keys that the recovery key signed once, as the code was made, so that keys
-/// are sealed only to encryption keys that the code itself named. In text, the canonical
-/// encoding of `[member, key, encryption, secrets encryption, signature]` in base64url
+/// encryption keys and its maker's key, which the recovery key signed once, as the code was
+/// made: so keys are sealed only to encryption keys that the code itself named, and no other
+/// replica of the user passes for the one that made it. In text, the canonical
+/// encoding of `[member, key, encryption, secrets encryption, maker, signature]` in base64url
 /// without padding, where the signature, with the context `nibkeep recovery key`, is of the
-/// canonical encoding of the two encryption keys' hashes, `[encryption, secrets
-/// encryption]`. The signature names no space and no member, as it binds only keys to a
-/// key.
+/// canonical encoding of `[encryption, secrets encryption, maker]`: the two encryption keys'
+/// hashes and the ID of the maker's key. A code that an earlier version made has no maker in
+/// either. The signature names no space and no member, as it binds only keys to a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryStatement {
 	/// The member whose code it is.
@@ -53,23 +54,29 @@ pub struct RecoveryStatement {
 	pub encryption: EncryptionKey,
 	/// The encryption key that secrets keys are sealed to.
 	pub secrets_encryption: EncryptionKey,
-	/// The recovery key's signature of the two encryption keys.
+	/// The key of the replica that made the code; none in a statement that an earlier version
+	/// made.
+	pub maker: Option<KeyId>,
+	/// The recovery key's signature of the two encryption keys and the maker's key.
 	pub signature: Signature,
 }
 
 impl RecoveryStatement {
-	/// The statement of `code` for `member`, signed with the code's recovery key.
+	/// The statement of `code` for `member`, made by the replica with the key `maker`, signed
+	/// with the code's recovery key.
 	#[must_use]
-	pub fn sign(code: &RecoveryCode, member: EntityId) -> Self {
+	pub fn sign(code: &RecoveryCode, member: EntityId, maker: impl Into<KeyId>) -> Self {
 		let signing = code.signing_key();
 		let encryption = code.decryption_key().encryption_key();
 		let secrets_encryption = code.secrets_decryption_key().encryption_key();
-		let signature = signing.sign(KEYS, &signed(&encryption, &secrets_encryption));
+		let maker = Some(maker.into());
+		let signature = signing.sign(KEYS, &signed(&encryption, &secrets_encryption, maker));
 		Self {
 			member,
 			key: signing.verifying_key(),
 			encryption,
 			secrets_encryption,
+			maker,
 			signature,
 		}
 	}
@@ -83,13 +90,13 @@ impl RecoveryStatement {
 		}
 	}
 
-	/// Whether the recovery key signed the two encryption keys.
+	/// Whether the recovery key signed the two encryption keys and the maker's key.
 	#[must_use]
 	pub fn verifies(&self) -> bool {
 		self.key
 			.verify(
 				KEYS,
-				&signed(&self.encryption, &self.secrets_encryption),
+				&signed(&self.encryption, &self.secrets_encryption, self.maker),
 				&self.signature,
 			)
 			.is_ok()
@@ -115,35 +122,55 @@ impl RecoveryStatement {
 	}
 }
 
-/// What a recovery key signs: the hashes of its code's two encryption keys.
-fn signed(encryption: &EncryptionKey, secrets_encryption: &EncryptionKey) -> Vec<u8> {
-	let hashes: [Hash; 2] = [
-		encryption_hash(&encryption.to_bytes()),
-		encryption_hash(&secrets_encryption.to_bytes()),
+/// What a recovery key signs: the hashes of its code's two encryption keys, and the ID of its
+/// maker's key, but in a statement that an earlier version made.
+fn signed(
+	encryption: &EncryptionKey,
+	secrets_encryption: &EncryptionKey,
+	maker: Option<KeyId>,
+) -> Vec<u8> {
+	let mut items = vec![
+		encryption_hash(&encryption.to_bytes()).to_cbor(),
+		encryption_hash(&secrets_encryption.to_bytes()).to_cbor(),
 	];
-	cbor::to_vec(&Cbor::Array(hashes.iter().map(ToCbor::to_cbor).collect()))
+	items.extend(maker.map(|maker| maker.to_cbor()));
+	cbor::to_vec(&Cbor::Array(items))
 }
 
 impl ToCbor for RecoveryStatement {
 	fn to_cbor(&self) -> Cbor {
-		Cbor::Array(vec![
+		let mut items = vec![
 			self.member.to_cbor(),
 			self.key.to_cbor(),
 			self.encryption.to_cbor(),
 			self.secrets_encryption.to_cbor(),
-			self.signature.to_cbor(),
-		])
+		];
+		items.extend(self.maker.map(|maker| maker.to_cbor()));
+		items.push(self.signature.to_cbor());
+		Cbor::Array(items)
 	}
 }
 
 impl FromCbor for RecoveryStatement {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
 		const EXPECTED: &str =
-			"a recovery code: [member, key, encryption, secrets encryption, signature]";
+			"a recovery code: [member, key, encryption, secrets encryption, maker, signature]";
 		let Cbor::Array(items) = value else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
-		let [member, key, encryption, secrets_encryption, signature] = items.as_slice() else {
+		// An earlier version's names no maker.
+		let (
+			[
+				member,
+				key,
+				encryption,
+				secrets_encryption,
+				maker @ ..,
+				signature,
+			],
+			5 | 6,
+		) = (items.as_slice(), items.len())
+		else {
 			return Err(cbor::Error::Expected(EXPECTED));
 		};
 		Ok(Self {
@@ -151,6 +178,7 @@ impl FromCbor for RecoveryStatement {
 			key: VerifyingKey::from_cbor(key)?,
 			encryption: EncryptionKey::from_cbor(encryption)?,
 			secrets_encryption: EncryptionKey::from_cbor(secrets_encryption)?,
+			maker: maker.first().map(KeyId::from_cbor).transpose()?,
 			signature: Signature::from_cbor(signature)?,
 		})
 	}
@@ -497,12 +525,17 @@ mod tests {
 		(SpaceId::random(rng), EntityId::random(rng))
 	}
 
+	/// The key of the replica that makes a code.
+	fn maker() -> KeyId {
+		SigningKey::generate(&mut TestRng::new("a code's maker")).id()
+	}
+
 	#[test]
 	fn a_statement_verifies_and_survives_its_text_form() {
 		let mut rng = TestRng::new("a recovery statement");
 		let code = RecoveryCode::generate(&mut rng);
 		let (_, member) = ids(&mut rng);
-		let statement = RecoveryStatement::sign(&code, member);
+		let statement = RecoveryStatement::sign(&code, member, SigningKey::generate(&mut rng).id());
 		assert!(statement.verifies());
 		assert_eq!(statement.key, code.signing_key().verifying_key());
 		assert_eq!(
@@ -513,13 +546,52 @@ mod tests {
 	}
 
 	#[test]
+	fn a_statement_of_an_earlier_version_reads_and_nobody_makes_one_of_a_newer_code() {
+		let mut rng = TestRng::new("an earlier recovery statement");
+		let code = RecoveryCode::generate(&mut rng);
+		let (_, member) = ids(&mut rng);
+		let [maker, other] = [(); 2].map(|()| SigningKey::generate(&mut rng).id());
+		let statement = RecoveryStatement::sign(&code, member, maker);
+		// Another maker, or none, as an earlier version's: the code signed neither.
+		for planted in [Some(other), None] {
+			let mut planted_here = statement.clone();
+			planted_here.maker = planted;
+			assert!(!planted_here.verifies());
+			assert_eq!(
+				RecoveryStatement::from_text(&planted_here.to_text()),
+				Some(planted_here)
+			);
+		}
+		// What an earlier version signed and wrote: the keys alone.
+		let mut earlier = statement;
+		earlier.maker = None;
+		let hashes = [&earlier.encryption, &earlier.secrets_encryption]
+			.map(|key| encryption_hash(&key.to_bytes()).to_cbor());
+		earlier.signature =
+			(code.signing_key()).sign(KEYS, &cbor::to_vec(&Cbor::Array(hashes.into())));
+		let Cbor::Array(items) = earlier.to_cbor() else {
+			panic!("not an array");
+		};
+		assert_eq!(items.len(), 5);
+		let read = RecoveryStatement::from_text(&earlier.to_text()).expect("reads");
+		assert!(read.verifies());
+		assert_eq!(read, earlier);
+		// Neither fewer nor more than the two forms have.
+		for length in [4, 7] {
+			let mut items = items.clone();
+			items.resize(length, Cbor::Null);
+			assert!(RecoveryStatement::from_cbor(&Cbor::Array(items)).is_err());
+		}
+	}
+
+	#[test]
 	fn no_other_encryption_key_passes_for_the_codes() {
 		let mut rng = TestRng::new("another encryption key");
 		let code = RecoveryCode::generate(&mut rng);
 		let other = RecoveryCode::generate(&mut rng);
 		let (_, member) = ids(&mut rng);
-		let statement = RecoveryStatement::sign(&code, member);
-		let other = RecoveryStatement::sign(&other, member);
+		let statement = RecoveryStatement::sign(&code, member, maker());
+		let other = RecoveryStatement::sign(&other, member, maker());
 		// A replica that puts a key of its own in a code's statement has nothing sealed to it.
 		let mut planted = statement.clone();
 		planted.encryption = other.encryption.clone();
@@ -543,7 +615,7 @@ mod tests {
 		let code = RecoveryCode::generate(&mut rng);
 		let (personal, user) = ids(&mut rng);
 		let (family, member) = ids(&mut rng);
-		let statement = RecoveryStatement::sign(&code, user);
+		let statement = RecoveryStatement::sign(&code, user, maker());
 		let carried = statement.for_member(member);
 		assert!(carried.verifies());
 		assert_eq!(carried.signature, statement.signature);
@@ -576,7 +648,7 @@ mod tests {
 		assert_eq!(listing.recovery_key, code.signing_key().verifying_key());
 		assert_eq!(
 			listing.code_record(),
-			RecoveryStatement::sign(&code, owner).record(space)
+			RecoveryStatement::sign(&code, owner, maker()).record(space)
 		);
 		assert_eq!(
 			RecoveryListing::from_text(&listing.to_text()),
@@ -617,7 +689,7 @@ mod tests {
 		assert!(entry.verifies());
 		assert_eq!(
 			entry.record(),
-			RecoveryStatement::sign(&code, member).record(space)
+			RecoveryStatement::sign(&code, member, maker()).record(space)
 		);
 		assert_eq!(
 			RecoveryEntry::from_text(&entry.to_text()),
@@ -645,7 +717,7 @@ mod tests {
 		forged.key = other.signing_key().verifying_key();
 		assert!(!forged.verifies());
 		let mut forged = entry.clone();
-		forged.signature = RecoveryStatement::sign(&code, member).signature;
+		forged.signature = RecoveryStatement::sign(&code, member, maker()).signature;
 		assert!(!forged.verifies());
 		let Operation::Assert {
 			statement: asserted,
@@ -663,7 +735,7 @@ mod tests {
 		let mut rng = TestRng::new("stating a code");
 		let code = RecoveryCode::generate(&mut rng);
 		let (space, member) = ids(&mut rng);
-		let statement = RecoveryStatement::sign(&code, member);
+		let statement = RecoveryStatement::sign(&code, member, maker());
 		let Operation::Assert {
 			statement: asserted,
 			supersedes,

@@ -10,14 +10,14 @@ use std::collections::BTreeSet;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{EncryptionKey, Key, KeyId, RecoveryCode, VerifyingKey, key_hash};
+use nibkeep_crypto::{EncryptionKey, Key, KeyId, RecoveryCode, VerifyingKey, key_hash, key_number};
 use nibkeep_governance::{Roster, SealedSecretsKey, recovery_record};
 use nibkeep_keys::{SecretsKeys, SpaceKeyMap};
 use nibkeep_log::ChangeId;
 use nibkeep_time::Timestamp;
 
 use super::Library;
-use super::revocation::Makers;
+use super::revocation::{Makers, fresh_key};
 use crate::NodeError;
 
 /// A secrets key that a statement seals to this replica's record in a space, which it takes
@@ -71,8 +71,11 @@ struct GivenOut {
 
 /// Takes into `keys` the secrets keys of `given` that open with their secrets decryption key
 /// and whose hashes are those stated: those that the replica asked gave, and those whose
-/// links a key of `keys` checks, as one taken here may. Returns how many it took.
+/// links a key of `keys` checks, as one taken here may. A key whose number is the one of its
+/// hash is the only one of that number, and takes the place of any other; a statement that
+/// opens to no key of the hash it names keeps none out. Returns how many it took.
 pub(super) fn take_given(given: &[Given], keys: &mut SecretsKeys) -> usize {
+	let numbered = |epoch: u64, hash: &Hash| key_number(hash) == epoch;
 	let mut taken = 0;
 	loop {
 		let mut opened = Vec::new();
@@ -80,7 +83,11 @@ pub(super) fn take_given(given: &[Given], keys: &mut SecretsKeys) -> usize {
 			let held = |space: SpaceId, epoch: u64| {
 				keys.spaces.get(&space).and_then(|held| held.get(&epoch))
 			};
-			if held(gift.space, gift.sealed.epoch).is_some() {
+			let epoch = gift.sealed.epoch;
+			let is_own = numbered(epoch, &gift.sealed.hash);
+			if (held(gift.space, epoch))
+				.is_some_and(|held| !is_own || numbered(epoch, &key_hash(held)))
+			{
 				continue;
 			}
 			let link = &gift.sealed.link;
@@ -102,10 +109,10 @@ pub(super) fn take_given(given: &[Given], keys: &mut SecretsKeys) -> usize {
 		}
 		let before = taken;
 		for (space, epoch, key) in opened {
-			if let std::collections::btree_map::Entry::Vacant(vacant) =
-				keys.spaces.entry(space).or_default().entry(epoch)
-			{
-				vacant.insert(key);
+			let held = keys.spaces.entry(space).or_default();
+			let is_own = numbered(epoch, &key_hash(&key));
+			if (held.get(&epoch)).is_none_or(|held| is_own && !numbered(epoch, &key_hash(held))) {
+				held.insert(epoch, key);
 				taken += 1;
 			}
 		}
@@ -153,17 +160,6 @@ pub(super) fn keep_given(given: &[Given], held: &SpaceKeyMap) -> SpaceKeyMap {
 		}
 		for (space, epoch, key) in more {
 			kept.entry(space).or_default().insert(epoch, key);
-		}
-	}
-}
-
-/// A random number for a new secrets key, which no key of `known` has, so that two keys
-/// made at the same time differ.
-pub(super) fn fresh_number(known: &BTreeSet<u64>, rng: &mut impl CryptoRng) -> u64 {
-	loop {
-		let epoch = rng.next_u64();
-		if !known.contains(&epoch) {
-			return epoch;
 		}
 	}
 }
@@ -251,24 +247,27 @@ impl Library {
 		let key = code.signing_key().verifying_key();
 		let recipient =
 			nibkeep_governance::secrets_recipient(&code.secrets_decryption_key().encryption_key());
-		// The code's record for the person in the personal space, whose first statement is
-		// its maker's: a statement copied onto a record for another member, as its signature
-		// allows, makes nobody its maker.
+		// The code's record for the person in the personal space, which its maker stated: a
+		// statement copied onto a record for another member, as its signature allows, makes
+		// nobody its maker.
 		let own = recovery_record(self.info.personal, self.info.user, &key);
 		let mut given = Vec::new();
 		for (&space, roster) in rosters {
 			let mut makers = Makers::of(self.space(space)?);
 			for named in roster.codes().filter(|named| named.statement.key == key) {
-				let maker = space == self.info.personal
-					&& named.record == own
-					&& roster.replica_of(named.author).is_some_and(|maker| {
-						roster.own_key_of(maker).map(VerifyingKey::id) == Some(named.author)
+				let maker = (named.maker())
+					.filter(|_| space == self.info.personal && named.record == own)
+					.filter(|maker| {
+						(roster.replica_of(*maker))
+							.and_then(|replica| roster.own_key_of(replica))
+							.map(VerifyingKey::id)
+							== Some(*maker)
 					});
 				for gift in roster.secrets_gifts(named.record) {
 					if gift.sealed.recipient != recipient {
 						continue;
 					}
-					let asked = maker && gift.counts && gift.author == named.author;
+					let asked = gift.counts && Some(gift.author) == maker;
 					let made = !asked && self.linked_and_made(space, roster, &mut makers, gift)?;
 					given.push(Given {
 						space,
@@ -314,10 +313,9 @@ impl Library {
 		let link = &gift.sealed.link;
 		Ok((link.space == space || link.space == self.info.personal)
 			&& makers.made(gift.change)?
-			&& match roster.secrets_rotation(gift.sealed.epoch, &gift.sealed.hash) {
-				Some(rotation) => makers.made(rotation.change)?,
-				None => false,
-			})
+			&& makers
+				.rotation(roster.secrets_rotations(gift.sealed.epoch, &gift.sealed.hash))?
+				.is_some())
 	}
 
 	/// The departures after which a space's secrets need a new key: every counting change
@@ -353,7 +351,8 @@ impl Library {
 	/// Has a space seal new secret values with the newest secrets key that this replica
 	/// holds and that is safe: whose rotation a member's replica made, by the changes it
 	/// builds on, and builds on every departure after which the secrets need a new key, so
-	/// that whoever made it knew of each; the newest is the one whose rotation came last, by
+	/// that whoever made it knew of each, and whose number is the one of its hash, as for
+	/// space keys; the newest is the one whose rotation came last, by
 	/// time and then by ID. Until one is safe, it seals with the newest whose rotation counts.
 	/// Returns whether one is safe, or none needs to be, as no replica that held the secrets
 	/// departed and no key it holds has a rotation, as one set up before records said so.
@@ -370,25 +369,30 @@ impl Library {
 		let mut makers = Makers::of(open);
 		let mut candidates: Vec<((Timestamp, ChangeId), u64)> = Vec::new();
 		let mut counting: BTreeSet<ChangeId> = BTreeSet::new();
+		// The numbers that an earlier version drew at random.
+		let mut drawn: BTreeSet<u64> = BTreeSet::new();
 		// Keys that no statement names, as one set up before the records said so.
 		let mut unstated = Vec::new();
 		for (epoch, key) in open.keys.secrets_keys() {
-			match roster.secrets_rotation(epoch, &key_hash(key)) {
-				Some(rotation) if makers.made(rotation.change)? => {
-					candidates.push(((rotation.at, rotation.change), epoch));
-					if rotation.counts {
-						counting.insert(rotation.change);
-					}
+			let hash = key_hash(key);
+			let stated = roster.secrets_rotations(epoch, &hash);
+			if let Some(rotation) = makers.rotation(stated)? {
+				candidates.push(((rotation.at, rotation.change), epoch));
+				if rotation.counts {
+					counting.insert(rotation.change);
 				}
-				Some(_) => {}
-				None => unstated.push(epoch),
+				if key_number(&hash) != epoch {
+					drawn.insert(epoch);
+				}
+			} else if stated.is_empty() {
+				unstated.push(epoch);
 			}
 		}
 		candidates.sort_by(|a, b| b.cmp(a));
 		let departures = self.secrets_departures(space, roster)?;
 		let mut writing = None;
 		for &((_, rotation), epoch) in &candidates {
-			if log.builds_on_all(rotation, &departures)? {
+			if !drawn.contains(&epoch) && log.builds_on_all(rotation, &departures)? {
 				writing = Some(epoch);
 				break;
 			}
@@ -804,9 +808,7 @@ impl Library {
 		let mut given = Vec::new();
 		for (epoch, key) in open.keys.secrets_keys() {
 			let hash = key_hash(key);
-			if let Some(rotation) = roster.secrets_rotation(epoch, &hash)
-				&& makers.made(rotation.change)?
-			{
+			if let Some(rotation) = makers.rotation(roster.secrets_rotations(epoch, &hash))? {
 				given.push(GivenOut {
 					rotation: (rotation.at, rotation.change),
 					epoch,
@@ -901,9 +903,7 @@ impl Library {
 				.flatten()
 				.map(|(epoch, _)| *epoch),
 		);
-		let epoch = fresh_number(&known, rng);
-		let key = Key::generate(rng);
-		let hash = key_hash(&key);
+		let (epoch, key, hash) = fresh_key(&known, rng);
 		self.update_key_file(|key_file| {
 			let mut keys = key_file.secrets(&compartment)?;
 			keys.spaces
@@ -948,11 +948,11 @@ impl Library {
 		self.give_secrets_to_holders(space, (&roster, personal.as_ref()), wall_millis, rng)
 	}
 
-	/// Gives a space a new secrets key, whose number is a random one that no secrets key of
-	/// the space has: saved in the secrets compartment first, then given to this replica,
-	/// linked with the key it sealed with until now, and to the replicas known to hold the
-	/// secrets, as [`Library::give_secrets_to_holders`] links them, in one change that
-	/// governs the space. New secret values are sealed with it.
+	/// Gives a space a new secrets key, whose number is the one of its hash: saved in the
+	/// secrets compartment first, then given to this replica, linked with the key it sealed
+	/// with until now, and to the replicas known to hold the secrets, as
+	/// [`Library::give_secrets_to_holders`] links them, in one change that governs the space.
+	/// New secret values are sealed with it.
 	fn new_secrets_key(
 		&mut self,
 		space: SpaceId,
@@ -970,13 +970,11 @@ impl Library {
 		let open = self.space(space)?;
 		let mut known: BTreeSet<u64> = open.keys.secrets_keys().map(|(epoch, _)| epoch).collect();
 		known.extend(roster.secrets_numbers());
-		let epoch = fresh_number(&known, rng);
 		let previous = open
 			.keys
 			.newest_secrets()
 			.map(|(epoch, key)| (epoch, key.clone()));
-		let key = Key::generate(rng);
-		let hash = key_hash(&key);
+		let (epoch, key, hash) = fresh_key(&known, rng);
 		// Saved before it is given, as space keys are.
 		self.update_key_file(|key_file| {
 			let mut keys = key_file.secrets(&compartment)?;
@@ -1045,4 +1043,81 @@ fn linked_gift(
 		rng,
 	);
 	nibkeep_governance::give_secrets_key(holder.replica, &sealed, rng)
+}
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_crypto::DecryptionKey;
+	use nibkeep_testkit::TestRng;
+
+	use super::*;
+
+	/// A secrets key given to `replica` under `epoch`, whose statement names `hash`.
+	fn given(
+		(space, replica, to): (SpaceId, EntityId, &DecryptionKey),
+		(epoch, key, hash): (u64, &Key, Hash),
+		asked: bool,
+		rng: &mut TestRng,
+	) -> Given {
+		Given {
+			space,
+			replica,
+			sealed: SealedSecretsKey::seal(
+				&to.encryption_key(),
+				space,
+				replica,
+				(epoch, key, hash),
+				(space, epoch, key),
+				rng,
+			),
+			asked,
+			made: true,
+		}
+	}
+
+	#[test]
+	fn a_number_gives_its_own_key_and_a_made_up_hash_that_fits_it_none() {
+		let mut rng = TestRng::new("numbers of secrets keys");
+		let decryption = DecryptionKey::generate(&mut rng);
+		let to = (
+			SpaceId::random(&mut rng),
+			EntityId::random(&mut rng),
+			&decryption,
+		);
+		let nothing = || SecretsKeys {
+			spaces: SpaceKeyMap::new(),
+			decryption: decryption.clone(),
+		};
+		// A key under a number that an earlier version drew, and a statement of a hash that
+		// fits the number and is no key's.
+		let (drawn, other) = (Key::generate(&mut rng), Key::generate(&mut rng));
+		let mut digest = [9; 32];
+		digest[..8].copy_from_slice(&7_u64.to_le_bytes());
+		let made_up = Hash::from_blake3_digest(&digest);
+		for asked in [true, false] {
+			let gifts = [
+				given(to, (7, &other, made_up), asked, &mut rng),
+				given(to, (7, &drawn, key_hash(&drawn)), true, &mut rng),
+			];
+			let mut keys = nothing();
+			assert_eq!(take_given(&gifts, &mut keys), 1, "asked: {asked}");
+			assert!(keys.spaces[&to.0][&7].same_as(&drawn));
+		}
+		// Of a key whose number is the one of its hash, and another under it, the first, in
+		// whichever order they come.
+		let own = Key::generate(&mut rng);
+		let number = key_number(&key_hash(&own));
+		let gifts = [
+			given(to, (number, &other, key_hash(&other)), true, &mut rng),
+			given(to, (number, &own, key_hash(&own)), true, &mut rng),
+		];
+		let mut keys = nothing();
+		take_given(&gifts, &mut keys);
+		assert!(keys.spaces[&to.0][&number].same_as(&own));
+		let mut keys = nothing();
+		take_given(&gifts[..1], &mut keys);
+		assert!(keys.spaces[&to.0][&number].same_as(&other));
+		take_given(&gifts, &mut keys);
+		assert!(keys.spaces[&to.0][&number].same_as(&own));
+	}
 }

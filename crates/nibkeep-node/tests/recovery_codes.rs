@@ -333,15 +333,16 @@ fn a_code_named_for_another_member_is_listed_and_revoked_all_the_same() {
 	let library = &devices.libraries[LAPTOP];
 	let personal = library.personal_space();
 	let code = RecoveryCode::generate(&mut devices.rng);
+	let unlocker = nibkeep_node::Unlocker::Passphrase("correct horse");
 	let stated = nibkeep_governance::RecoveryStatement::sign(
 		&code,
 		nibkeep_base::EntityId::random(&mut devices.rng),
+		common::signing_key(library, &unlocker),
 	);
 	let operation = nibkeep_governance::state_recovery_code(personal, &stated, &mut devices.rng);
 	let directory = devices.directories[LAPTOP].clone();
 	let closed = devices.libraries.remove(LAPTOP);
 	drop(closed);
-	let unlocker = nibkeep_node::Unlocker::Passphrase("correct horse");
 	common::forge(
 		&directory,
 		&unlocker,

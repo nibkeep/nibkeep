@@ -1,6 +1,8 @@
 # Log
 
-- **Version:** 5
+- **Version:** 6
+
+Version 6 changes which changes count, so that nobody can keep the changes of others from being decided, and every replica that holds the same changes decides them alike. Governing changes that could never count are set aside first, and of changes that wait for each other, the one of the author who comes first counts (section 8). Only counting changes make a record a member's (section 8) or a group's (section 9), and whoever was made an admin comes before everyone who claimed the role (section 10). The headers that a change builds on say which changes seal a statement (sections 5 and 8), and a replica keeps a secret blob key beside an ordinary one until it has read the blob (section 6). A new space key's number comes from its hash (section 1). It stores nothing new in a change. Engines of versions 3 to 5 decide some of these changes otherwise, so devices decide alike only once all of them run version 6. A replica decides all changes of a space again, once, as it first opens the space with this version.
 
 Version 5 adds recipes, which travel beside changes and which the header names (sections 1 and 5), and wrapped keys for new text of a version (section 6), with what a replica does so that a purge of some versions of a file leaves the others readable (section 7). The header of a change without a recipe keeps its form, and which changes count stays as it was. Engines of version 4 do not read a header that names a recipe, so no replica syncs with them ([Sync](sync.md)).
 
@@ -25,7 +27,7 @@ The header is the array `[space, epoch, author, parents, timestamp, kind, payloa
 | Item | Content |
 | --- | --- |
 | `space` | The ID of the space |
-| `epoch` | The number of the space key that wraps the change's key: 0 for the space's first key, a random number for each new key ([Identity](identity.md#4-revoking-replicas)). New changes use the newest key, but governing changes use key 0 (section 8). Replicas keep older keys to read older changes |
+| `epoch` | The number of the space key that wraps the change's key: 0 for the space's first key, and for each new key a number from its hash ([Identity](identity.md#4-revoking-replicas)). New changes use the newest key, but governing changes use key 0 (section 8). Replicas keep older keys to read older changes |
 | `author` | The key of the replica that made the change: in a change that governs the space, its verifying key; in an ordinary change, its short key ([Cryptography](crypto.md#4-signatures)). Either names the key by its ID, as the rules below do |
 | `parents` | The IDs of the changes the author's log ended with, its *heads*, when the author made the change; but a governing change that revokes a replica or sets a role leaves out what builds on a governing change whose payload the author has not read (section 8). Sorted by their bytes, without duplicates |
 | `timestamp` | The system time of the change ([Time](time.md#3-system-time)) |
@@ -65,7 +67,7 @@ A replica accepts a change from another replica after checking, in this order, t
 
 Whether an accepted change counts depends on whether its author may write to the space (section 8).
 
-A change waits until all its parents are accepted. A replica may limit how many changes wait, and refuse more until their parents arrive. Once its parents are accepted, the change's timestamp must be later than theirs, the changes it purges must be its ancestors and of kind `0`, and the statements it purges must be sealed in its ancestors (section 5). A change that fails these checks is rejected for good, with every change that builds on it. The checks depend only on the headers of the change and of those it builds on, so every replica decides the same, and none needs to ask for such changes again.
+A change waits until all its parents are accepted. A replica may limit how many changes wait, and refuse more until their parents arrive. Once its parents are accepted, the change's timestamp must be later than theirs, the changes it purges must be its ancestors and of kind `0`, and the statements it purges must be sealed in its ancestors, as their headers say (section 5), whatever else seals them. A change that fails these checks is rejected for good, with every change that builds on it. The checks depend only on the headers of the change and of those it builds on, so every replica decides the same, and none needs to ask for such changes again.
 
 A change is accepted on its header alone, and every replica acts at once on what its header says: the statements it seals and what it purges. The change's operations, and each sealed statement the replica can open (section 5), are applied once its sealed payload and a wrapped key that opens to its change key are both there, in either order, with the change's timestamp as the time they were recorded ([Data model](model.md#6-current-values)). Until then the change adds nothing else. A payload that opens adds nothing, for good, if it does not have the form of section 5, seals other statements than the header names, does not fit the change's kind, or states again what came from a change it does not build on (section 7). It also adds nothing while it writes a secret in plain (section 8). The replica's clock takes a change's timestamp into account only once the change is accepted. Whatever order changes, payloads and keys arrive in, every replica decides the same.
 
@@ -121,8 +123,8 @@ A sealed statement is asserted, and what it supersedes is retracted in `operatio
 
 - A sealed statement that does not open with its record key, or does not have its ID, is ignored.
 - A replica may keep a few wrapped keys for one statement, such as keys wrapped with different secrets keys. It drops those that do not open with the secrets key they name.
-- One that opens to a key whose hash differs from the one in the header of the change that holds the statement is kept, and never opens it: another change may seal the statement too, and come to hold it.
-- If several changes seal the same statement, the earliest counts, and of equally early ones the smallest. Devices that run one migration at once do this ([Data model](model.md#12-migrations)); otherwise only a faulty replica does.
+- One that opens to a key whose hash no header of a change that seals the statement names is kept, and opens nothing: another change may seal the statement too, and is still to come. Where there is no room for another key, one whose hash such a header names takes the place of those whose hash none does.
+- Several changes may seal one statement, as their headers say: devices that run one migration at once do this ([Data model](model.md#12-migrations)), and so does a purge that states a value again; otherwise only a faulty replica does. The statement opens from the first of them, by timestamp and then by ID, that counts and that the replica can open it from. So a change that names a statement without sealing a value for it hides nothing.
 
 A replica locks its secrets by forgetting the statements it opened, and the secrets key.
 
@@ -147,9 +149,9 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 
 **Opening.** A replica opens a wrapped blob key with the space key it names, as it receives the key and whenever it needs the blob. It drops one that does not open, or holds neither a content hash and a 32-byte key, with or without the content hash of a version, nor the number of a secrets key and an envelope. It opens the inner envelope of a secret blob key while its secrets are unlocked, and drops one that does not open with the secrets key it names, or does not hold a content hash and a 32-byte key.
 
-- While it lacks the space key or the secrets key, it keeps a few wrapped blob keys for one sealed hash, and passes them on.
+- It keeps a few wrapped blob keys for one sealed hash, and passes them on: up to four ordinary ones and four secret ones, so that whoever forges keys of one kind keeps out none of the other. It cannot tell the kind of one whose space key it lacks, and keeps such a one only while it has fewer than four in all.
 - A wrapped key it can open in part, such as a secret blob key whose secrets key it lacks, is never replaced by another; only one whose space key it lacks is.
-- A secret blob key that opens takes the place of an ordinary one opened for the same sealed hash, as only a replica that holds the secrets can make one.
+- An ordinary key and a secret one stand beside each other for one sealed hash, as either may be false, until the replica has read the whole blob with one of them (below). Until then, it reads the blob with the first that opens it, the secret one first.
 - Of two ordinary ones for the same sealed hash, one that says to be of a content takes the place of one that says to be of new text of a version, so that no key hides a content by calling it text.
 - When it locks its secrets, it forgets the secret blob keys it opened.
 
@@ -162,6 +164,7 @@ Every blob in a space is sealed with a key of its own, its *blob key* ([Cryptogr
 What a check finds:
 
 - When a sealed blob whose bytes have its sealed hash does not open with the key to the content claimed, the replica drops that wrapped key. It opens another that it has for the sealed hash, if one opens.
+- When a sealed blob opens with a key to the content claimed, the replica drops its other opened keys for the sealed hash that name another content or another blob key: they were false.
 - Without another, it counts the blob as no copy of the content, and asks for another sealed blob of it.
 - It keeps the blob's file: the false key may have been made for a good blob, whose own key is still to come.
 - It may refuse the dropped key when another replica offers it again. A key that comes for a blob whose file is in place, but which no space of the replica has a key for, counts only once the blob was opened with it.
@@ -246,12 +249,14 @@ In a space with members, the statement that names the code counts only from a re
 **Roles.** In a space with members, a change also counts only if its author's role at the change allows it ([technical design](../Technical-design.md#13-sharing)):
 
 - *Whose key it is.* A key's member at a change is the owner that the latest counting listing of the key, among the governing changes the change builds on, names. A change whose author no such listing names has no member, and counts for nothing, so a replica writes in such a space only once it holds its own listing. The space's first change lists its own author. A change that lists its author by a recovery code is the listing owner's, with that member's role at the change, an admin's too.
-- *A member's records* at a change are the member's own record, and the records of the replicas that counting listings among the governing changes it builds on list for the member, with their devices' records, derived from the space and the key's ID ([Identity](identity.md#8-spaces-of-ones-own)). *Members' records* at a change are those that the governing changes it builds on, counting or not, name by user IDs, roles and listings.
+- *A member's records* at a change are the member's own record, and the records of the replicas that counting listings among the governing changes it builds on list for the member, with their devices' records, derived from the space and the key's ID ([Identity](identity.md#8-spaces-of-ones-own)). *Members' records* at a change are those that the counting governing changes it builds on name by user IDs, roles, listings and as groups' records (section 9). One that does not count, such as a viewer's that gives an entry a role, makes no record a member's.
 - *The role at a change.* Counting governing changes that the change builds on give the member roles, as statements of `org.nibkeep.role` on the member's record: `admin`, `editor`, `viewer`, or `none` for one who left or was removed. The role is the lowest of those that no other of them builds on, lowered by each counting governing change that gives the member a lower role and is concurrent with the change.
 - *Ordinary changes.*
   - A viewer's role allows operations on the member's own records.
-  - An editor's also allows operations on every other entity but other members' records; purges of changes whose authors' members at them were the member, and of statements sealed in such changes; and sealed statements, whose entities only those who open them see, and retractions of secret statements, which take away nothing else, whatever their IDs are ([Data model](model.md#5-operations)).
+  - An editor's also allows operations on every other entity but other members' records; purges of changes whose authors' members at them were the member, and of statements that such changes alone seal; and sealed statements, whose entities only those who open them see, and retractions of secret statements, which take away nothing else, whatever their IDs are ([Data model](model.md#5-operations)).
   - An admin's allows anything, purges of other changes, of statements sealed in them and of blobs included.
+  - Which changes seal a statement is told by the headers of the changes that the purge builds on, those left out whose author had no editor's or admin's role by what they build on. With none left, purging the statement needs an admin.
+  - What a change seals needs an editor by its header alone, whether its payload can be read or not.
   - What a change restores needs what a purge of it would.
   - Each operation is judged by the entity it names ([Data model](model.md#5-operations)). One that names none, is of an unknown kind, or is of the earlier form that supersedes something, needs an admin.
 - *Governing changes.*
@@ -264,7 +269,7 @@ In a space with members, the statement that names the code counts only from a re
   - The space's first change counts by its listing alone.
 - *Never without an admin.*
   - Of two concurrent governing changes that lower each other's authors' roles below what they need, the one whose author became an admin later sets nothing aside.
-  - When someone became an admin is the earliest governing change, by timestamp and then by ID, that gives their record `admin` and whose author's member had become one before it, back to the first change, whether those changes count or not. For this, a key's member is the owner that its first listing names, or that a later listing names whose author had become an admin before it, as when a member comes back. A record made for a member through a group (section 9) is the first listing of the key it names, made by its author. Someone whose time is unknown became an admin after everyone else.
+  - When someone became an admin is the earliest governing change, by timestamp and then by ID, that gives their record `admin` and whose author's member had become one before it, back to the first change, whether those changes count or not, but for those that could never count (below). For this, a key's member is the owner that its first listing names, or that a later listing names whose author had become an admin before it, as when a member comes back. A record made for a member through a group (section 9) is the first listing of the key it names, made by its author. Someone whose time is unknown became an admin after everyone else. Who claimed the role comes after everyone whom these changes alone made one (section 10).
   - Then, of the counting governing changes, one that leaves the space with members and no admin, by the counting ones it builds on and its own statements, does not count. If those that count leave none only together, the latest that took the role from an admin does not count. Each time one is set aside, the others are decided again.
 - *Acceptance.* In a space with members, an acceptance counts only from an admin, and an accepted change counts only if, by the governing changes it builds on, the role that its author's member had allows it, the space allows AI agents where its author is one, and its author's choice holds the space. Acceptance lifts only what a lower role, a removal, a revocation, a stop to AI agents or a choice not to hold the space that the change did not know of set aside.
 
@@ -276,7 +281,15 @@ Of two concurrent governing changes that each revoke the other's author, the one
 - Another change that lists its own author does not count for this. But one that lists it by a code gets the time of a governing change before it that names the code for the listing's owner, if that change's author was listed before that change.
 - A key is listed through a code if the change that gave it its time lists it by a code, or is by a key listed through a code.
 
-Changes that these rules leave undecided, which only rings of three or more such revocations do, do not count.
+**What could never count.** In a space with members, a governing change that could not count, however the others are decided, is set aside before any other is decided. So nobody keeps what others wrote undecided with changes such as a viewer's that gives roles. A replica goes through the governing changes by timestamp and then by ID, and takes what those before say, but those that could never count. By those of them that a change builds on, it could count only if its author's key is no AI agent's, and:
+
+- *its author could be somebody:* one lists the author's key for an owner, one names the recovery code that the change lists its author by, or any change of a group that the space follows (section 9) lists the key. Where the space follows groups, the author's records are all those that such listings join by a key on two of them;
+- *what is a member's own could be the author's:* each replica that it lists or revokes, each record that it claims the admin role for (section 10), and each recovery code that it names or revokes. A replica may also be listed for a member whom the change itself makes by a user ID, or on a record that one of them made for a member through a group; and
+- *the author could have the role* that what the change holds needs, whoever its author is: one of them gives a record of the author's that role or a higher one, the author could be a member through a group, for an editor's role, or a claim on a record of the author's was made at least 30 days before the change.
+
+The space's first change is never set aside so.
+
+**Changes that wait for each other.** Whether a change counts may wait for others: those that list its author, revoke its author's key, or lower its author's role. They may wait for it in turn, as where three replicas revoke each other in a ring. Once no more can be decided otherwise, a replica takes the changes that nothing but undecided changes could set aside: their authors are listed by a counting change, or by a code that one names, and their roles allow them. Of those, one counts: in a space with members, the one of the author whose member became an admin first, as above; else, or where that is the same, the one by a key that was not listed through a recovery code, then by the key listed first, and then the earliest. The rest is decided from there, as often as needed. Where no such change is left, the earliest that is undecided does not count.
 
 **AI agents.** A key is an AI agent's if the governing change by which it was listed, as the rule for revocations defines it, asserts `org.nibkeep.ai-agent`, with the value `true`, on the record it lists the key for, whether that change counts or not.
 
@@ -303,12 +316,12 @@ In a space without members, the personal space too, choices count for nothing.
 
 **Setting aside.**
 
-- Which accepted change holds a sealed statement is recorded whether it counts or not, one that counts first.
+- Which accepted changes seal a statement is recorded by their headers, whether they count or not.
 - A change that restores, set aside, restores nothing: what it restored is purged again, and destroyed again where it came back.
 - A change that counted and is set aside is taken out of the state, which is built again without it.
 - A replica deletes from its storage only what counting purges destroyed. A set-aside purge deletes nothing, and one that comes to count deletes then.
 - A purge of a set-aside change leaves it set aside.
-- What a set-aside change's header purged is no longer purged, unless a counting change purges it too. A change whose key and payload it destroyed is pending again, and takes them from another replica that has them. A statement or a blob whose key it destroyed takes its wrapped key from another replica. Which change holds a sealed statement is decided again among those that count.
+- What a set-aside change's header purged is no longer purged, unless a counting change purges it too. A change whose key and payload it destroyed is pending again, and takes them from another replica that has them. A statement or a blob whose key it destroyed takes its wrapped key from another replica. A sealed statement is opened again from the first change that counts (section 5).
 - A set-aside change that comes to count is taken in as if it had just been accepted.
 
 **Every replica reads every governing change.** A governing change is wrapped with the space key of number 0, which every replica holds (section 2). A replica builds a governing change that revokes a replica or sets a role on no governing change whose payload it has not read, and on no change that builds on one. Its other changes build on every change it holds. The [technical design](../Technical-design.md#11-revocation-and-new-keys) gives the reasons for both rules.
@@ -319,12 +332,12 @@ A governing change whose payload the replica cannot read yet lists and revokes n
 
 A group is a space with members and no data of its own, with the roles and rules of section 8 ([Technical design](../Technical-design.md#138-groups)). A space that a group is in follows the group's governing changes, which the replica keeps in a log of the group's own and decides by the group's own rules. They take effect in the space at the space's own governing changes that name them, its *anchors*.
 
-A replica follows, for good, each group whose record a governing change of the space, or of a group it follows, makes. Where a record in the space, or in a group it follows, names such a group, the replica takes the changes of the keys that the group's governing changes list, counting or not, but AI agents' keys, as it does for the keys the space lists (section 8).
+A replica follows, for good, each group whose record a governing change of the space, or of a group it follows, makes. Where a record in the space, or in a group it follows, names such a group, the replica takes the changes of the keys that the group's governing changes list, counting or not, but AI agents' keys, as it does for the keys the space lists (section 8). Whoever adds groups to a space could name any other space as one, whose changes its members would then get. So a replica that holds the space named follows it, and sends its log along, only if it is a group that agreed: not its personal space, but a space whose first change is the one named and makes it a group, with a counting agreement (below) to that addition, withdrawn since or not. The agreement may not have come yet to a replica that is not in the group, or is no longer, and holds its log through this addition alone: that one follows it all the same.
 
 **Statements.**
 
 - In the space, `org.nibkeep.group` on a member's record says which group the record is: the canonical encoding of `[group, root, key]` in base64url without padding. `root` is the ID of the group's first change, and `key` the hash of its first key, computed as the hash of a change key is ([section 1](#1-changes)), which the log leaves to the replicas. That statement is the group's *addition*.
-- A record is a group's at a change if a governing change that the change builds on, or the change itself, states one on it, whether that change counts or not. Making one needs an admin, as making a member's record does.
+- A record is a group's at a change if a counting governing change that the change builds on, or the change itself, states one on it. Making one needs an admin, as making a member's record does. It counts only on a record that is new at the change or is a group's already, as a group has a record of its own and never a member's.
 - A role on a group's record is the group's role in the space. `admin` there counts for nothing, as a group is never an admin.
 - `org.nibkeep.anchor` is an anchor: `[group, changes]`, the group's governing changes that it names, by convention those that no other of them builds on. Every member may state one, on any entity, by convention the group's record. An anchor that names a change the replica holds as no governing change of a group it follows cannot count yet.
 - In the group, `org.nibkeep.joined` is the group's agreement to join a space, `[space, root, addition]`: the space, its first change, and the statement ID of the addition there. `org.nibkeep.withdrawn`, in the same form, withdraws it for good. Both need an admin of the group, as statements that section 8 gives no other role.
@@ -334,7 +347,7 @@ A replica follows, for good, each group whose record a governing change of the s
 
 **A group in the space.** At a change, a group is in the space if:
 
-- a change that it builds on, or the change itself, makes the group's record, the first such change naming its addition;
+- a counting change that it builds on, or the change itself, makes the group's record, the first such change naming its addition;
 - the record names the first change of the group's log that the replica follows;
 - a counting agreement that the change knows names that addition and the space's first change; and
 - no counting withdrawal that it knows withdraws it.
@@ -349,7 +362,7 @@ The group's role there is its record's, by the rules of section 8.
 
 **Groups inside groups.** A group in the space, or inside one, at every level, may have groups in it, as a space does. The space knows each group at every level through its own anchors alone. At a change, a group is inside a group that is in the space, or inside one that is, if:
 
-- a change of the outer group that the change knows makes the inner group's record, the first such change naming its addition;
+- a counting change of the outer group that the change knows makes the inner group's record, the first such change naming its addition;
 - the record names the first change of the inner group's log that the replica follows;
 - the outer group's counting changes that the change knows give the record a role other than `none`; and
 - a counting agreement of the inner group that the change knows names that addition and the outer group's first change, and no counting withdrawal that it knows withdraws it.
@@ -379,7 +392,7 @@ Every group's changes are decided by its rules among those that the counting anc
 
 A group change that revokes the change's key lowers every path, unless one of its first anchors builds on the change. A change is set aside if every path that allowed it is lowered. A removed member's own anchor keeps nothing, as it knows the removal and counts for nothing.
 
-**Which anchors count.** Which anchors count decides what the groups give, which decides which anchors count. A replica takes every anchor that can count to count, decides, and decides again with those that counted, until they are those taken. After eight rounds, it takes only those that counted and were taken, which are fewer each time, and sets aside the anchors it does not take, until those that count are those taken. Every replica that holds the same changes decides the same.
+**Which anchors count.** Which anchors count decides what the groups give, which decides which anchors count, and so do the changes that make groups' records. A replica takes every anchor and every such change that can count to count, decides, and decides again with those that counted, until they are those taken. After eight rounds, it takes only those that counted and were taken, which are fewer each time, and sets aside those it does not take, until those that count are those taken. Every replica that holds the same changes decides the same.
 
 ## 10. Claims to the admin role
 
@@ -393,7 +406,7 @@ In a space with members ([Technical design](../Technical-design.md#139-claims-to
 
 **Taking effect.** At a change of the claimant, a counting claim that the change builds on makes their record an admin's if the record's role there is an editor's, and the change is timestamped at least 30 days after the earliest change that sees the claim and that the change builds on or is. Until 60 days after that change, the role allows no acceptance, rejection of a claim, `admin` given to anyone, lower role given to an admin by the change's ancestors, or, in an ordinary change, purge or restore.
 
-So a claimant lowered below an editor, or removed, gets nothing from the claim, also where the change did not know of it. The claim gives nothing at any change if a counting change withdraws it, or if a counting rejection of it is seen at or before 60 days after the claim was first seen, however the rejection is dated. A change withdraws it if it retracts or replaces the claim's statement by an operation scoped to the claimant's record, which needs the claimant or an admin, or of the earlier form that reaches any entity, which needs an admin ([Data model](model.md#5-operations)): one scoped to another entity, such as its author's own record, which any member may touch, withdraws nothing, as it removes nothing from the state. For seniority (section 8), the claimant became an admin 60 days after the claim, the earliest it can be settled, so they are junior to every admin before, and those they make get later times.
+So a claimant lowered below an editor, or removed, gets nothing from the claim, also where the change did not know of it. The claim gives nothing at any change if a counting change withdraws it, or if a counting rejection of it is seen at or before 60 days after the claim was first seen, however the rejection is dated. A change withdraws it if it retracts or replaces the claim's statement by an operation scoped to the claimant's record, which needs the claimant or an admin, or of the earlier form that reaches any entity, which needs an admin ([Data model](model.md#5-operations)): one scoped to another entity, such as its author's own record, which any member may touch, withdraws nothing, as it removes nothing from the state. For seniority (section 8), a claim that a key of the claimant's own member made has them become an admin 60 days after it, the earliest it can be settled. They, and whoever only they made an admin, come after everyone whom the first change or an admin made by it, back along who made whom, made one, however the claim is dated.
 
 ## 11. Accounts of copies
 

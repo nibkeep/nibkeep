@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::slice;
 
 use nibkeep_base::cbor;
 use nibkeep_base::{Hash, SpaceId};
@@ -829,16 +830,23 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	let (sealed, own) = wrapped.first().expect("a key").clone();
 	let bytes = fs::read(laptop.blobs().join(&laptop.blob_files()[0])).expect("reads");
 	let go_on = || false;
+	let kept = |stored: &StoredLog| {
+		let kept = stored.log().wrapped_blob_keys_of(&sealed);
+		kept.expect("reads")
+	};
 	// Its own key opens it to what it claims, unless the check is told to stop.
 	assert_eq!(
 		on_laptop
-			.check_opened_blob(&sealed, &laptop.keys, &go_on)
+			.check_opened_blob((&sealed, false), &laptop.keys, &go_on)
 			.expect("reads"),
-		OpenedCheck::Holds(hash)
+		OpenedCheck::Holds {
+			content: hash,
+			dropped: Vec::new()
+		}
 	);
 	assert_eq!(
 		on_laptop
-			.check_opened_blob(&sealed, &laptop.keys, &|| true)
+			.check_opened_blob((&sealed, false), &laptop.keys, &|| true)
 			.expect("reads"),
 		OpenedCheck::Unread
 	);
@@ -862,7 +870,7 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	);
 	assert_eq!(
 		on_phone
-			.check_opened_blob(&sealed, &phone.keys, &go_on)
+			.check_opened_blob((&sealed, false), &phone.keys, &go_on)
 			.expect("reads"),
 		OpenedCheck::WrongKey(vec![forged.clone()])
 	);
@@ -871,10 +879,7 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	drop(on_phone);
 	let mut on_phone = phone.open();
 	assert!(!on_phone.holds_blob(&claimed).expect("reads"));
-	assert_eq!(
-		on_phone.log().wrapped_blob_keys_of(&sealed).expect("reads"),
-		[]
-	);
+	assert_eq!(kept(&on_phone), []);
 	assert_eq!(on_phone.sealed_blobs().expect("lists"), []);
 	assert_eq!(phone.blob_files().len(), 1);
 	on_phone
@@ -896,19 +901,13 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	assert!(!on_tablet.holds_blob(&hash).expect("reads"));
 	assert_eq!(
 		on_tablet
-			.check_opened_blob(&sealed, &tablet.keys, &go_on)
+			.check_opened_blob((&sealed, false), &tablet.keys, &go_on)
 			.expect("reads"),
 		OpenedCheck::WrongKey(vec![forged])
 	);
 	assert!(!on_tablet.holds_blob(&claimed).expect("reads"));
 	assert_eq!(read(&on_tablet, &hash), content(BLOB_CHUNK_LEN + 10));
-	assert_eq!(
-		on_tablet
-			.log()
-			.wrapped_blob_keys_of(&sealed)
-			.expect("reads"),
-		[own]
-	);
+	assert_eq!(kept(&on_tablet), [own]);
 
 	// Bytes that differ from the sealed hash say nothing of the key.
 	let file = tablet.blobs().join(&tablet.blob_files()[0]);
@@ -917,18 +916,11 @@ fn a_blob_is_read_with_its_key_and_a_wrong_key_is_dropped() {
 	fs::write(&file, damaged).expect("damages");
 	assert_eq!(
 		on_tablet
-			.check_opened_blob(&sealed, &tablet.keys, &go_on)
+			.check_opened_blob((&sealed, false), &tablet.keys, &go_on)
 			.expect("reads"),
 		OpenedCheck::Damaged
 	);
-	assert_eq!(
-		on_tablet
-			.log()
-			.wrapped_blob_keys_of(&sealed)
-			.expect("reads")
-			.len(),
-		1
-	);
+	assert_eq!(kept(&on_tablet).len(), 1);
 	tablet.import(&mut on_tablet, b"another");
 }
 
@@ -1813,4 +1805,109 @@ fn the_rest_of_a_small_part_makes_a_row() {
 	assert_eq!(received.sealed_part_len(&sealed), 0);
 	let file = nibkeep_store::place_in(&blob_directory(&laptop.root), &sealed);
 	assert!(!file.exists(), "a row, not a file");
+}
+
+/// A wrapped key, as an infected replica that holds the secrets makes one, that says that `key`
+/// opens the sealed blob `sealed` of the device's space to `content`, which is a secret.
+fn forged_secret_key(
+	device: &Device,
+	(sealed, content): (Hash, Hash),
+	key: nibkeep_crypto::Key,
+	rng: &mut TestRng,
+) -> WrappedBlobKey {
+	let mut infected = Log::new(device.space, Clock::new(DRIFT));
+	infected
+		.add_secret_blob_key(content, sealed, key, &device.secrets(), rng)
+		.expect("adds the key");
+	(infected.wrapped_blob_keys_of(&sealed).expect("reads")).remove(0)
+}
+
+#[test]
+fn content_reads_with_its_own_key_beside_one_forged_as_a_secret_key() {
+	let mut device = Device::new("a forged secret blob key");
+	let secrets = device.secrets();
+	let mut stored = device.open();
+	let photo = content(BLOB_CHUNK_LEN + 10);
+	let hash = device.import(&mut stored, &photo);
+	let (sealed, own) = stored.log().wrapped_blob_keys().expect("reads").remove(0);
+	stored.unlock_secrets(&secrets).expect("unlocks");
+	let mut rng = TestRng::new("forged secret blob keys");
+	// One says that it holds the photo, and the other that it holds something else.
+	for claimed in [hash, Hash::of(b"something else")] {
+		let key = rng.key();
+		let forged = forged_secret_key(&device, (sealed, claimed), key, &mut rng);
+		stored
+			.receive_blob_key(sealed, forged.clone(), &secrets)
+			.expect("keeps the key");
+		assert_eq!(read(&stored, &hash), photo);
+		assert!(stored.holds_ordinary_blob(&hash).expect("reads"));
+
+		// Reading the blob with its own key shows the other to be wrong.
+		let checked = stored
+			.check_opened_blob((&sealed, false), &secrets, &|| false)
+			.expect("reads");
+		assert_eq!(
+			checked,
+			OpenedCheck::Holds {
+				content: hash,
+				dropped: vec![forged.clone()]
+			}
+		);
+		assert_eq!(
+			stored.log().wrapped_blob_keys_of(&sealed).expect("reads"),
+			slice::from_ref(&own)
+		);
+
+		// So does reading it with the forged one.
+		stored
+			.receive_blob_key(sealed, forged.clone(), &secrets)
+			.expect("keeps the key");
+		let checked = stored
+			.check_opened_blob((&sealed, true), &secrets, &|| false)
+			.expect("reads");
+		assert_eq!(checked, OpenedCheck::WrongKey(vec![forged]));
+		assert_eq!(read(&stored, &hash), photo);
+	}
+
+	// And what was dropped stays so once the log is opened again.
+	drop(stored);
+	let stored = device.open();
+	assert_eq!(
+		stored.log().wrapped_blob_keys_of(&sealed).expect("reads"),
+		[own]
+	);
+	assert_eq!(read(&stored, &hash), photo);
+}
+
+#[test]
+fn a_secret_blob_reads_beside_a_key_that_says_it_is_an_ordinary_one() {
+	let mut device = Device::new("a secret blob called ordinary");
+	let secrets = device.secrets();
+	let mut stored = device.open();
+	stored.unlock_secrets(&secrets).expect("unlocks");
+	let scan = content(BLOB_CHUNK_LEN + 10);
+	let hash = device.import_secret(&mut stored, &scan);
+	let (sealed, own) = stored.log().wrapped_blob_keys().expect("reads").remove(0);
+	let mut rng = TestRng::new("a secret blob called ordinary, keys");
+	let key = rng.key();
+	let forged = forged_key(&device, (sealed, hash), key, &mut rng);
+	stored
+		.receive_blob_key(sealed, forged.clone(), &secrets)
+		.expect("keeps the key");
+	assert_eq!(read(&stored, &hash), scan);
+	assert!(stored.has_secret_blob_key(&hash));
+	assert_eq!(
+		stored
+			.check_opened_blob((&sealed, true), &secrets, &|| false)
+			.expect("reads"),
+		OpenedCheck::Holds {
+			content: hash,
+			dropped: vec![forged]
+		}
+	);
+	assert!(!stored.holds_ordinary_blob(&hash).expect("reads"));
+	assert_eq!(
+		stored.log().wrapped_blob_keys_of(&sealed).expect("reads"),
+		[own]
+	);
 }

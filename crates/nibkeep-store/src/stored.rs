@@ -14,7 +14,7 @@ use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_compressed_blob};
 use nibkeep_files::Touched;
 use nibkeep_log::{
-	BlobKey, ChangeId, History, Kept, KeyOf, Kind, Log, LogError, Parcel, Payload, Received,
+	BlobKey, ChangeId, History, Kept, KeyOf, Kind, Log, LogError, Parcel, Payload, RULES, Received,
 	SealedPayload, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_model::storage::Statements as _;
@@ -321,8 +321,14 @@ pub enum SealedCheck {
 /// What reading a sealed blob in full with its key found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenedCheck {
-	/// It holds the content that its key claims, which this is.
-	Holds(Hash),
+	/// It holds the content that its key claims.
+	Holds {
+		/// The content.
+		content: Hash,
+		/// The other wrapped keys of the blob, which say something else and so are wrong: they
+		/// were dropped.
+		dropped: Vec<WrappedBlobKey>,
+	},
 	/// Its bytes are intact, and hold another content than its key claims, or none: these
 	/// wrapped keys, which say so, were dropped.
 	WrongKey(Vec<WrappedBlobKey>),
@@ -980,6 +986,37 @@ impl StoredLog {
 		})
 	}
 
+	/// Whether the rules of an earlier version decided which of the space's changes count, so
+	/// that they are to be decided again ([`StoredLog::decide_again`]).
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log file cannot be read.
+	pub fn is_outdated(&self) -> Result<bool, StoreError> {
+		Ok(self.file().rules()? != RULES)
+	}
+
+	/// Decides again which of all the changes count, by the rules of today, and saves it, with
+	/// what it changed: once after an update that changed the rules, when the space follows its
+	/// groups.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Log::decide_again`], or an error if saving fails.
+	pub fn decide_again(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		self.check_not_in_batch()?;
+		self.changing(keys, |stored| {
+			stored.file().write_holders_anew()?;
+			let decided = stored.log.decide_again(keys);
+			let applied = stored.log.take_applied();
+			decided?;
+			stored.file().set_rules(RULES)?;
+			let purged_blobs = stored.save_destroyed(&mut Writes::default(), &applied, keys)?;
+			stored.remove_blob_files(&purged_blobs);
+			Ok(())
+		})
+	}
+
 	/// Saves a change whose payload or key the log kept, and what applying it changed, in a
 	/// transaction of the state file.
 	fn save_part(
@@ -1301,7 +1338,10 @@ impl StoredLog {
 	///
 	/// Returns an error if the directory cannot be read.
 	pub fn blob_inventory(&self, elsewhere: &BTreeSet<Hash>) -> Result<BlobInventory, StoreError> {
-		let readable = self.opened_blob_keys()?;
+		let mut readable: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+		for (sealed, key) in self.opened_blob_keys()? {
+			readable.entry(sealed).or_default().push(key.content);
+		}
 		let wrapped: BTreeSet<Hash> = self.log.keyed_blobs()?.into_iter().collect();
 		let purged: BTreeSet<Hash> = self.log.purged_blobs()?.into_iter().collect();
 		let mut inventory = BlobInventory::default();
@@ -1312,9 +1352,7 @@ impl StoredLog {
 		for file in all {
 			match file {
 				Ok(sealed) => match readable.get(&sealed) {
-					Some(key) => {
-						held.insert(key.content);
-					}
+					Some(contents) => held.extend(contents),
 					None if wrapped.contains(&sealed) => inventory.waiting += 1,
 					None if purged.contains(&sealed)
 						|| elsewhere.contains(&sealed)
@@ -1506,8 +1544,8 @@ impl StoredLog {
 		of_type: &TypeName,
 		field: &FieldName,
 	) -> Result<BTreeSet<Hash>, StoreError> {
-		let contents = (self.opened_blob_keys()?.into_values())
-			.filter(|key| !key.is_secret())
+		let contents = (self.log.all_ordinary_blob_keys(&*self.known_keys()?)?)
+			.into_values()
 			.map(|key| key.content)
 			.collect();
 		self.postings().held_in(contents, (of_type, field))
@@ -2192,8 +2230,8 @@ impl StoredLog {
 			// Not if another key was opened for the blob before, which claims something else.
 			let taken = stored
 				.log
-				.opened_blob_key(&sealed, keys)?
-				.is_some_and(|opened| opened.is(content, key) && opened.is_secret() == secret);
+				.blob_key_as(&sealed, secret, keys)?
+				.is_some_and(|opened| opened.is(content, key));
 			if !taken {
 				return Ok(false);
 			}
@@ -2286,15 +2324,20 @@ impl StoredLog {
 		self.file().known_keys().ok_or(StoreError::Broken)
 	}
 
-	/// The key of every sealed blob of the space that the replica can read now, by sealed hash:
-	/// for what looks at all of them, as it reads them in one go, some microseconds for each.
-	/// What a key says to hold is only a claim ([`Log::opened_blob_key`]).
+	/// The keys of every sealed blob of the space that the replica can read now, each with the
+	/// sealed hash: for what looks at all of them, as it reads them in one go, some microseconds
+	/// for each. A blob may have an ordinary one and a secret one, until one of them is proven
+	/// ([`StoredLog::check_opened_blob`]). What a key says to hold is only a claim
+	/// ([`Log::blob_key_as`]).
 	///
 	/// # Errors
 	///
 	/// Returns an error if the log file cannot be read.
-	pub fn opened_blob_keys(&self) -> Result<BTreeMap<Hash, BlobKey>, StoreError> {
-		self.log.opened_blob_keys(&*self.known_keys()?)
+	pub fn opened_blob_keys(&self) -> Result<Vec<(Hash, BlobKey)>, StoreError> {
+		let ordinary = self.log.all_ordinary_blob_keys(&*self.known_keys()?)?;
+		let secret =
+			(self.log.all_secret_blob_keys().iter()).map(|(sealed, key)| (*sealed, key.clone()));
+		Ok(ordinary.into_iter().chain(secret).collect())
 	}
 
 	/// The content that the key of a sealed blob says it seals, if the replica can read it now.
@@ -2342,8 +2385,10 @@ impl StoredLog {
 		secret: bool,
 	) -> Result<bool, StoreError> {
 		for (sealed, _) in self.held_as(content, secret)? {
-			match self.check_opened_blob(&sealed, keys, &|| false) {
-				Ok(OpenedCheck::Holds(held)) if held == *content => return Ok(true),
+			match self.check_opened_blob((&sealed, secret), keys, &|| false) {
+				Ok(OpenedCheck::Holds { content: held, .. }) if held == *content => {
+					return Ok(true);
+				}
 				Ok(_) | Err(StoreError::Io(_)) => {}
 				Err(error) => return Err(error),
 			}
@@ -2352,15 +2397,30 @@ impl StoredLog {
 	}
 
 	/// Opens the content with the hash `content` for reading, from a sealed copy that the
-	/// replica holds. The reader can start anywhere, and checks the content hash when it
-	/// reads all of the content in order.
+	/// replica holds: with several, or several keys that say to be of it, the first that opens.
+	/// The reader can start anywhere, and checks the content hash when it reads all of the
+	/// content in order.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the replica holds no copy, or the copy is damaged.
 	pub fn open_blob(&self, content: &Hash) -> Result<BlobReader<HeldBlob>, StoreError> {
-		let copy = self.checked_last(content)?.ok_or(StoreError::MissingBlob)?;
-		BlobReader::new(&copy.key, *content, self.blobs.open(&copy.sealed)?).map_err(blob_error)
+		let copies = self.checked_last(content)?;
+		let mut failed = None;
+		for copy in &copies {
+			let opened = self.blobs.open(&copy.sealed).and_then(|file| {
+				let mut reader = BlobReader::new(&copy.key, *content, file)?;
+				if copies.len() > 1 {
+					opens(&mut reader)?;
+				}
+				Ok(reader)
+			});
+			match opened {
+				Ok(reader) => return Ok(reader),
+				Err(error) => failed = failed.or(Some(error)),
+			}
+		}
+		Err(failed.map_or(StoreError::MissingBlob, blob_error))
 	}
 
 	/// Reads every sealed copy of the content that the replica holds in full, also if it is
@@ -2411,7 +2471,8 @@ impl StoredLog {
 	///
 	/// Returns an error if the database fails.
 	pub fn blob_verified(&self, content: &Hash) -> Result<Option<u64>, StoreError> {
-		Ok(self.checked_last(content)?.and_then(|copy| copy.verified))
+		let copies = self.checked_last(content)?;
+		Ok(copies.first().and_then(|copy| copy.verified))
 	}
 
 	/// When the replica last read each sealed blob of the space in full and found it intact,
@@ -2678,9 +2739,11 @@ impl StoredLog {
 		Ok(self.blobs.move_to_row(sealed)?)
 	}
 
-	/// Reads the replica's copy of a sealed blob in full with the key that it opened for it,
-	/// and tells whether it holds the content that the key claims, as nothing else shows it
-	/// ([log: blob keys]). A key found wrong is dropped, and another of the blob's keys opened
+	/// Reads the replica's copy of a sealed blob in full with the key of the kind given,
+	/// secret or ordinary, that it opened for it, and tells whether it holds the content that
+	/// the key claims, as nothing else shows it ([log: blob keys]). If it does, the other keys
+	/// of the blob that say something else are wrong, and are dropped, so that none stays beside
+	/// the one that is right. A key found wrong is dropped, and another of the blob's keys opened
 	/// in its place, if one opens. Without another, the blob is none of the space's any more,
 	/// but its file stays: the key may have come from an infected device, and the blob be a
 	/// good one, whose own key is still to come. The blob is read again before its key is
@@ -2695,18 +2758,21 @@ impl StoredLog {
 	/// the key, or if saving fails.
 	pub fn check_opened_blob(
 		&mut self,
-		sealed: &Hash,
+		(sealed, secret): (&Hash, bool),
 		keys: &SpaceKeys,
 		stop: &dyn Fn() -> bool,
 	) -> Result<OpenedCheck, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
-		let Some(BlobKey { content, key, .. }) = self.log.opened_blob_key(sealed, keys)? else {
+		let Some(BlobKey { content, key, .. }) = self.log.blob_key_as(sealed, secret, keys)? else {
 			return Ok(OpenedCheck::Unread);
 		};
 		for last in [false, true] {
 			match self.read_opened(sealed, (content, &key), stop) {
-				Ok(true) => return Ok(OpenedCheck::Holds(content)),
+				Ok(true) => {
+					let dropped = self.prove_blob_key(sealed, (&content, &key), keys)?;
+					return Ok(OpenedCheck::Holds { content, dropped });
+				}
 				Ok(false) => return Ok(OpenedCheck::Unread),
 				Err(error) if error.kind() == io::ErrorKind::NotFound => {
 					return Ok(OpenedCheck::Unread);
@@ -2737,6 +2803,34 @@ impl StoredLog {
 			Ok(dropped)
 		})?;
 		Ok(OpenedCheck::WrongKey(dropped))
+	}
+
+	/// Drops the wrapped keys of a sealed blob that say something else than that `key` opens it
+	/// to `content`, as reading it whole showed ([`Log::prove_blob_key`]). Returns them.
+	///
+	/// # Errors
+	///
+	/// Returns an error if a batch is open, or if saving fails.
+	pub fn prove_blob_key(
+		&mut self,
+		sealed: &Hash,
+		(content, key): (&Hash, &Key),
+		keys: &SpaceKeys,
+	) -> Result<Vec<WrappedBlobKey>, StoreError> {
+		// Mostly the only one.
+		if self.log.wrapped_blob_keys_of(sealed)?.len() < 2 {
+			return Ok(Vec::new());
+		}
+		self.check_usable()?;
+		self.check_not_in_batch()?;
+		self.apart(keys, |stored| {
+			let dropped = stored.log.prove_blob_key(sealed, (content, key), keys);
+			let dropped = logged(&mut stored.log, dropped)?;
+			if !dropped.is_empty() {
+				stored.save(&Writes::default(), false, keys)?;
+			}
+			Ok(dropped)
+		})
 	}
 
 	/// Reads a sealed blob to its end with a key, which checks that it holds `content`:
@@ -3258,31 +3352,29 @@ impl StoredLog {
 		Ok(())
 	}
 
-	/// The sealed copy of some content that the replica found intact most recently, or else
-	/// the first one it holds.
-	fn checked_last(&self, content: &Hash) -> Result<Option<HeldCopy>, StoreError> {
-		let mut last: Option<HeldCopy> = None;
+	/// The sealed copies of some content that the replica holds, those that it found intact
+	/// most recently first, and else in the order of [`StoredLog::held`].
+	fn checked_last(&self, content: &Hash) -> Result<Vec<HeldCopy>, StoreError> {
+		let mut copies = Vec::new();
 		for (sealed, key) in self.held(content)? {
-			let verified = self.file().verified(&sealed)?;
-			if last.as_ref().is_none_or(|last| verified > last.verified) {
-				last = Some(HeldCopy {
-					sealed,
-					key: key.key,
-					verified,
-				});
-			}
+			copies.push(HeldCopy {
+				sealed,
+				key: key.key,
+				verified: self.file().verified(&sealed)?,
+			});
 		}
-		Ok(last)
+		copies.sort_by_key(|copy| std::cmp::Reverse(copy.verified));
+		Ok(copies)
 	}
 
 	/// The sealed copies of some content that the replica holds, secret or not, with their
-	/// keys, ordered by sealed hash.
+	/// keys, ordered by sealed hash, and of one blob the ordinary key first.
 	fn held(&self, content: &Hash) -> Result<Vec<(Hash, BlobKey)>, StoreError> {
 		let mut held = self.held_as(content, false)?;
 		let secret = self.held_as(content, true)?;
 		if !secret.is_empty() {
 			held.extend(secret);
-			held.sort_unstable_by_key(|(sealed, _)| *sealed);
+			held.sort_by_key(|(sealed, _)| *sealed);
 		}
 		Ok(held)
 	}
@@ -4414,6 +4506,13 @@ fn logged<T>(
 		LogError::Storage => log.storage_error().unwrap_or(StoreError::Broken),
 		error => StoreError::Log(error),
 	})
+}
+
+/// Checks that the key of a sealed copy opens its start, which a wrong key does not, and leaves
+/// the reader at the start.
+fn opens(reader: &mut BlobReader<HeldBlob>) -> io::Result<()> {
+	let _ = reader.read(&mut [0])?;
+	io::Seek::rewind(reader)
 }
 
 /// The error for a sealed copy that does not read back.

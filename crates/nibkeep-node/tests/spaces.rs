@@ -839,3 +839,36 @@ fn a_move_takes_no_secret_values_while_the_secrets_are_locked() {
 		Err(nibkeep_node::NodeError::MoveNeedsSecrets)
 	));
 }
+
+#[test]
+fn what_the_rules_of_an_earlier_version_decided_is_decided_again_when_the_library_opens() {
+	let mut rng = TestRng::new("earlier rules");
+	let (folder, mut library) = library("spaces, earlier rules", &mut rng);
+	let personal = library.personal_space();
+	let trip = (library.create_space("Trip", now(), &mut rng)).expect("makes");
+	for space in [personal, trip] {
+		note(&mut library, space, "Packing list", now(), &mut rng);
+	}
+	drop(library);
+	// An earlier version, which said nothing of its rules, set the notes aside.
+	for space in [personal, trip] {
+		let log = nibkeep_store::log_path(&common::replica_folder(&folder), space);
+		let connection = rusqlite::Connection::open(&log).expect("opens the log file");
+		let changed = connection
+			.execute(
+				"UPDATE changes SET status = 3 WHERE n = (SELECT max(n) FROM changes)",
+				[],
+			)
+			.expect("writes");
+		assert_eq!(changed, 1);
+		connection
+			.execute_batch("DROP TABLE rules")
+			.expect("writes");
+		drop(connection);
+		let _ = std::fs::remove_file(log.with_file_name("state.sqlite"));
+	}
+	let library = Library::open(&folder, &Unlocker::Passphrase("correct horse")).expect("opens");
+	for space in [personal, trip] {
+		assert_eq!(found(&library, space, "packing"), ["Packing list"]);
+	}
+}

@@ -18,7 +18,8 @@ use nibkeep_keys::{
 use nibkeep_store::LockFile;
 
 use super::recovering::RecoveredSecrets;
-use super::secrets_keys::{fresh_number, keep_given, take_given};
+use super::revocation::fresh_key;
+use super::secrets_keys::{keep_given, take_given};
 use super::{INFO, KEYS, Library};
 use crate::NodeError;
 use crate::info::Info;
@@ -192,12 +193,11 @@ impl Library {
 		self.check_own_key()?;
 		let decryption = DecryptionKey::generate(rng);
 		let rosters = self.rosters()?;
-		// The personal space's, of a random number, as new keys have, so that two set up at the
-		// same time differ; another space's are set up there, by an admin.
+		// The personal space's; another space's are set up there, by an admin.
 		let personal = self.info.personal;
-		let epoch = fresh_number(&rosters[&personal].secrets_numbers(), rng);
+		let (epoch, key, _) = fresh_key(&rosters[&personal].secrets_numbers(), rng);
 		let keys = SecretsKeys {
-			spaces: BTreeMap::from([(personal, BTreeMap::from([(epoch, Key::generate(rng))]))]),
+			spaces: BTreeMap::from([(personal, BTreeMap::from([(epoch, key)]))]),
 			decryption: decryption.clone(),
 		};
 		// Sealed before the key file is locked, as deriving a key from a passphrase, or a

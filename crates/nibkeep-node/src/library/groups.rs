@@ -386,7 +386,9 @@ impl Library {
 
 	/// The groups that a space's governing changes add, and, at every level, those that the
 	/// governing changes of each of them whose log this replica holds add, but the space
-	/// itself: what the space follows.
+	/// itself: what the space follows, and whose logs the space's replicas get with it. A
+	/// group is one only by its own log, as [`Library::is_added`] says: whoever adds groups to
+	/// a space could name any other space as one.
 	pub(crate) fn inner_groups(&self, space: SpaceId) -> Result<BTreeSet<SpaceId>, NodeError> {
 		let mut found = BTreeSet::new();
 		let mut to_visit = vec![space];
@@ -394,14 +396,59 @@ impl Library {
 			let Some(open) = self.spaces.get(&at) else {
 				continue;
 			};
-			for group in open.stored.log().groups(&open.keys)? {
-				let group = group.group.group;
-				if group != space && found.insert(group) {
+			for added in open.stored.log().groups(&open.keys)? {
+				let group = added.group.group;
+				if group != space && !found.contains(&group) && self.is_added(at, &added)? {
+					found.insert(group);
 					to_visit.push(group);
 				}
 			}
 		}
 		Ok(found)
+	}
+
+	/// Whether a group that a space's or a group's governing changes add, `added`, is one that
+	/// agreed to it, by the group's own log: a group, whose first change is the one that the
+	/// addition names, one of whose admins agreed to this addition, whether they withdrew
+	/// since or not, as what its members did there before is still decided by its log. Never
+	/// the personal space.
+	///
+	/// A replica that holds nothing of the group yet follows it for what comes. Nor may the
+	/// agreement have come yet to one that is not in the group, or no longer, and has the
+	/// group's log through this addition alone.
+	fn is_added(
+		&self,
+		container: SpaceId,
+		added: &nibkeep_governance::SpaceGroup,
+	) -> Result<bool, NodeError> {
+		let group = added.group.group;
+		if group == self.info.personal {
+			return Ok(false);
+		}
+		let Some(open) = self.spaces.get(&group) else {
+			return Ok(true);
+		};
+		let log = open.stored.log();
+		let Some(root) = log.root()? else {
+			return Ok(true);
+		};
+		if root != added.group.root || !open.is_group()? {
+			return Ok(false);
+		}
+		let container_root = self.space(container)?.stored.log().root()?;
+		let (agreed, _) = self.joinings(group)?;
+		let is_agreed = agreed.iter().any(|joining| {
+			joining.space == container
+				&& Some(joining.root) == container_root
+				&& joining.addition == added.addition
+		});
+		if is_agreed || (agreed.iter()).any(|joining| self.spaces.contains_key(&joining.space)) {
+			return Ok(is_agreed);
+		}
+		let own = self.own_key_id();
+		Ok(!log.is_listed(own, &open.keys)?
+			|| log.is_revoked(own, &open.keys)?
+			|| log.is_removed(own, &open.keys)?)
 	}
 
 	/// A group's members, with their roles and names there, but the groups inside it.
@@ -458,17 +505,18 @@ impl Library {
 	pub(crate) fn follow_all_groups(&mut self) -> Result<(), NodeError> {
 		let spaces: Vec<SpaceId> = self.spaces.keys().copied().collect();
 		for space in spaces {
-			if space != self.info.personal {
-				self.follow_groups(space)?;
-			}
+			self.follow_groups(space)?;
 		}
 		Ok(())
 	}
 
 	/// Follows the groups that a space's governing changes add, and those inside them at every
 	/// level, as this replica's copies of their logs say; a group whose log it lacks is
-	/// followed with nothing.
-	fn follow_groups(&mut self, space: SpaceId) -> Result<(), NodeError> {
+	/// followed with nothing. The personal space has none.
+	pub(super) fn follow_groups(&mut self, space: SpaceId) -> Result<(), NodeError> {
+		if space == self.info.personal {
+			return Ok(());
+		}
 		let groups = self.inner_groups(space)?;
 		if groups.is_empty() {
 			return Ok(());

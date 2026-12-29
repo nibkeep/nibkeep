@@ -340,7 +340,7 @@ impl LogRows {
 	/// statements are read.
 	pub(crate) fn learn(&self, keys: &SpaceKeys) {
 		let mut known = self.keys.lock();
-		if (known.as_ref()).is_some_and(|known| known.epochs().eq(keys.epochs())) {
+		if (known.as_ref()).is_some_and(|known| known.has_same_space_keys(keys)) {
 			return;
 		}
 		let mut keys = keys.clone();

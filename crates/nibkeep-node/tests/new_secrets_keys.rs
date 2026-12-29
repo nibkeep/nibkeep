@@ -223,15 +223,12 @@ impl Devices {
 	}
 
 	/// Has a device that holds no secrets make up some of its own, as an infected one could,
-	/// by writing its key file: a secrets key of number `epoch` and a key to receive with,
+	/// by writing its key file: a secrets key with its number and a key to receive with,
 	/// which it returns. It then says that it holds them, as it unlocks them.
-	fn make_up_secrets(
-		&mut self,
-		device: usize,
-		epoch: u64,
-	) -> (Key, nibkeep_crypto::DecryptionKey) {
+	fn make_up_secrets(&mut self, device: usize) -> (u64, Key, nibkeep_crypto::DecryptionKey) {
 		let personal = self.libraries[device].personal_space();
 		let made_up = Key::generate(&mut self.rng);
+		let epoch = nibkeep_crypto::key_number(&nibkeep_crypto::key_hash(&made_up));
 		let decryption = nibkeep_crypto::DecryptionKey::generate(&mut self.rng);
 		let path = common::replica_folder(&self.directories[device]).join("keys.cbor");
 		let mut key_file = KeyFile::read(&path).expect("reads");
@@ -247,7 +244,7 @@ impl Devices {
 			.expect("seals");
 		key_file.write(&path).expect("writes");
 		self.unlock(device);
-		(made_up, decryption)
+		(epoch, made_up, decryption)
 	}
 
 	/// Has a device commit `operations` to its personal space, as an infected one could by
@@ -517,8 +514,7 @@ fn a_device_that_never_held_the_secrets_cannot_give_a_key_of_its_own_making() {
 	// The phone, infected, makes up secrets of its own by writing its key file, and says it
 	// holds them. It gives the desk its key, sealed to the desk's secrets key, linked with
 	// that key itself, and once more claiming a link with the key the desk holds.
-	let made_up_epoch = 7;
-	let (made_up, phone_decryption) = devices.make_up_secrets(PHONE, made_up_epoch);
+	let (made_up_epoch, made_up, phone_decryption) = devices.make_up_secrets(PHONE);
 	let desk_encryption = devices.compartment(DESK).decryption.encryption_key();
 	let hash = nibkeep_crypto::key_hash(&made_up);
 	let gift = |link_epoch: u64, rng: &mut TestRng| {

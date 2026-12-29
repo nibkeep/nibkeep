@@ -84,6 +84,11 @@ impl Laptop {
 		self.at
 	}
 
+	/// The ID of its replica's signing key.
+	fn key(&self) -> nibkeep_crypto::KeyId {
+		common::signing_key(&self.library, &Unlocker::Passphrase("correct horse"))
+	}
+
 	/// Sets a login's password, with the secrets unlocked.
 	fn set_password(&mut self, space: SpaceId, login: EntityId, password: &str) {
 		let at = self.tick();
@@ -481,8 +486,8 @@ fn make_up_secrets(
 ) {
 	let personal = laptop.library.personal_space();
 	let made_up = Key::generate(&mut laptop.rng);
-	let epoch = 7;
 	let hash = key_hash(&made_up);
+	let epoch = nibkeep_crypto::key_number(&hash);
 	let decryption = DecryptionKey::generate(&mut laptop.rng);
 	let to_desk = SealedSecretsKey::seal(
 		&decryption.encryption_key(),
@@ -561,7 +566,8 @@ fn a_codes_statement_copied_onto_another_record_makes_nobody_its_maker() {
 	let named = laptop.library.recovery_codes().expect("lists")[0].record;
 	// What the copy holds: the code's signature names only its keys, so it is the same as
 	// the code's own statement for that member.
-	let copied = RecoveryStatement::sign(&code, EntityId::random(&mut laptop.rng));
+	let maker = laptop.key();
+	let copied = RecoveryStatement::sign(&code, EntityId::random(&mut laptop.rng), maker);
 	let record = copied.record(personal);
 	assert_ne!(record, named);
 	let encryption = copied.secrets_encryption.clone();
@@ -612,4 +618,102 @@ fn the_secrets_passphrase_is_never_the_librarys_and_a_failed_recovery_leaves_not
 		.finish(recovering, Some(&protected(NEW_SECRETS)))
 		.expect("recovers");
 	assert_eq!(library.secrets_state().expect("reads"), SecretsState::Here);
+}
+
+#[test]
+fn a_device_that_states_a_code_before_its_maker_does_not_become_its_maker() {
+	let mut laptop = Laptop::new("recovering, a code stated again");
+	let (personal, login) = (laptop.library.personal_space(), laptop.login);
+	let user = laptop.library.user_and_device().expect("reads").0.id;
+	let (directory, desk) = pair_desk(&mut laptop);
+	let early = laptop.tick();
+	laptop.tick();
+	let code = laptop.make_code(true);
+	let named = laptop.library.recovery_codes().expect("lists")[0].clone();
+	assert!(named.holds_secrets);
+	// The desk, infected, states the code once more, as every device can read its statement,
+	// dates that before the laptop's, and gives the code a key of its own making.
+	let copied = RecoveryStatement::sign(&code, user, laptop.key());
+	assert_eq!(copied.record(personal), named.record);
+	let made_up = Key::generate(&mut laptop.rng);
+	let hash = key_hash(&made_up);
+	let number = nibkeep_crypto::key_number(&hash);
+	let sealed = SealedSecretsKey::seal(
+		&copied.secrets_encryption,
+		personal,
+		named.record,
+		(number, &made_up, hash),
+		(personal, number, &made_up),
+		&mut laptop.rng,
+	);
+	let operations = vec![
+		nibkeep_governance::state_recovery_code(personal, &copied, &mut laptop.rng),
+		nibkeep_governance::give_secrets_key(named.record, &sealed, &mut laptop.rng),
+	];
+	let unlocker = Unlocker::Passphrase("battery staple");
+	common::forge(
+		&directory,
+		&unlocker,
+		(personal, operations),
+		(None, early),
+		&mut laptop.rng,
+	);
+	let mut desks = Library::open(&directory, &unlocker).expect("opens");
+	let at = laptop.tick();
+	let (first, second) = common::sync_in_memory(&mut desks, &mut laptop.library, at, (1, 0));
+	first.expect("the desk syncs");
+	second.expect("the laptop syncs");
+
+	// The code is the laptop's still, and brings back what the laptop gave it.
+	let listed = laptop.library.recovery_codes().expect("lists")[0].clone();
+	assert_eq!(listed.made_by, named.made_by);
+	assert_ne!(listed.made_by, Some(desk));
+	assert!(listed.holds_secrets);
+	let folder = laptop.backup();
+	let (_, recovering) = laptop
+		.start_recovery(&folder, &code)
+		.expect("starts recovering");
+	assert!(recovering.holds_secrets());
+	let (library, _) = laptop
+		.finish(recovering, Some(&protected(NEW_SECRETS)))
+		.expect("recovers");
+	assert_eq!(passwords(&library, personal, login), ["hunter2"]);
+}
+
+#[test]
+fn a_code_that_says_another_device_made_it_is_listed_as_the_one_that_stated_it() {
+	let mut laptop = Laptop::new("recovering, a code said to be the laptop's");
+	let personal = laptop.library.personal_space();
+	let user = laptop.library.user_and_device().expect("reads").0.id;
+	let (directory, desk) = pair_desk(&mut laptop);
+	// The desk, infected, makes a code of its own, which signs that the laptop made it.
+	let code = RecoveryCode::generate(&mut laptop.rng);
+	let stated = RecoveryStatement::sign(&code, user, laptop.key());
+	let operation = nibkeep_governance::state_recovery_code(personal, &stated, &mut laptop.rng);
+	let unlocker = Unlocker::Passphrase("battery staple");
+	let at = laptop.tick();
+	common::forge(
+		&directory,
+		&unlocker,
+		(personal, vec![operation]),
+		(None, at),
+		&mut laptop.rng,
+	);
+	let mut desks = Library::open(&directory, &unlocker).expect("opens");
+	let at = laptop.tick();
+	let (first, second) = common::sync_in_memory(&mut desks, &mut laptop.library, at, (1, 0));
+	first.expect("the desk syncs");
+	second.expect("the laptop syncs");
+	let listed = laptop.library.recovery_codes().expect("lists");
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].made_by, Some(desk));
+	// The person who types it on the laptop does not make it the laptop's to give secrets to.
+	let at = laptop.tick();
+	let given = (laptop.library).add_recovery_code(&code, true, at, &mut laptop.rng);
+	assert!(
+		matches!(given, Err(NodeError::RecoveryCodeMadeElsewhere)),
+		"{:?}",
+		given.err()
+	);
+	assert!(!laptop.library.recovery_codes().expect("lists")[0].holds_secrets);
 }

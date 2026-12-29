@@ -481,6 +481,20 @@ fn keep_blobs(setup: &mut Setup, stored: &mut StoredLog) -> (Vec<Hash>, Hash) {
 	(files, scan)
 }
 
+/// Has the rules of today decide which changes count in a space whose log file says that earlier
+/// ones did, and checks that they decide as `before` held it, and that it is not asked again.
+fn decide_as_before(setup: &Setup, before: &BTreeMap<String, Vec<Vec<Column>>>) {
+	let mut stored = setup.open().expect("opens again");
+	assert!(stored.is_outdated().expect("reads"));
+	stored.decide_again(&setup.keys).expect("decides");
+	assert!(!stored.is_outdated().expect("reads"));
+	drop(stored);
+	let again = everything(&setup.path);
+	for table in ["changes", "holders", "purged", "rules"] {
+		assert_eq!(again[table], before[table], "{table}");
+	}
+}
+
 #[test]
 fn a_log_file_of_version_1_is_written_anew_with_all_that_it_held() {
 	let mut setup = Setup::new("version 1, all");
@@ -574,10 +588,12 @@ fn a_log_file_of_version_1_is_written_anew_with_all_that_it_held() {
 	drop(stored);
 	assert_eq!(version(&setup.path), 2);
 	let after = everything(&setup.path);
-	for (table, rows) in &before {
+	for (table, rows) in before.iter().filter(|(table, _)| *table != "rules") {
 		assert_eq!(&after[table], rows, "{table}");
 	}
 	assert!(!setup.path.with_file_name("tmp").join("repair").exists());
+
+	decide_as_before(&setup, &before);
 
 	// What waits goes on waiting for what it lacks, and is taken in with it.
 	let mut stored = setup.open().expect("opens again");

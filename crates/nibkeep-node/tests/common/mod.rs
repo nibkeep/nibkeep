@@ -258,6 +258,17 @@ pub(crate) fn replica_keys(
 	(replica, keys)
 }
 
+/// The ID of the signing key of a library's replica, whose key file `unlocker` opens, by
+/// which a recovery code names it as its maker.
+pub(crate) fn signing_key(
+	library: &Library,
+	unlocker: &nibkeep_node::Unlocker<'_>,
+) -> nibkeep_crypto::KeyId {
+	let directory = library.library_directory().expect("a library");
+	let (replica, _) = replica_keys(directory, unlocker, library.personal_space());
+	replica.signing.id()
+}
+
 /// A new library of a computer, also where the tests run on a phone: it takes a space given
 /// to it later at once.
 pub(crate) fn computer<'a>(user: &'a str, device: &'a str) -> NewLibrary<'a> {

@@ -24,7 +24,7 @@ pub use blob::{
 };
 pub use envelope::{Envelope, NONCE_LEN};
 pub use error::CryptoError;
-pub use key::{Key, key_hash};
+pub use key::{Key, key_hash, key_number};
 pub use page::{PAGE_NONCE_LEN, PAGE_TAG_LEN, PageCipher, RECORD_OVERHEAD};
 pub use pake::{Pake, PakeSide};
 pub use passphrase::PassphraseParams;

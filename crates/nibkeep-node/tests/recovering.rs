@@ -513,7 +513,11 @@ fn a_recovery_file_that_names_what_the_code_never_signed_brings_nothing_back() {
 	// space's first key, which it holds, to the code anew.
 	let personal = devices.personal();
 	let made_up = EntityId::random(&mut devices.rng);
-	let copy = RecoveryStatement::sign(&code, person).for_member(made_up);
+	let maker = common::signing_key(
+		&devices.libraries[0],
+		&Unlocker::Passphrase("correct horse"),
+	);
+	let copy = RecoveryStatement::sign(&code, person, maker).for_member(made_up);
 	let operation = state_recovery_code(personal, &copy, &mut devices.rng);
 	let directory = devices.folders[laptop].clone();
 	drop(devices.libraries.remove(laptop));

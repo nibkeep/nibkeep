@@ -193,13 +193,16 @@ impl Library {
 							&code.statement.secrets_encryption,
 						);
 						// Given by the replica that made it, as a recovery takes them.
-						let by_maker = made_by.is_some_and(|maker| {
-							roster.own_key_of(maker).map(VerifyingKey::id) == Some(code.author)
+						let maker = code.maker().filter(|maker| {
+							(roster.replica_of(*maker))
+								.and_then(|replica| roster.own_key_of(replica))
+								.map(VerifyingKey::id)
+								== Some(*maker)
 						});
-						by_maker
+						maker.is_some()
 							&& roster.secrets_gifts(code.record).iter().any(|gift| {
 								gift.counts
-									&& gift.author == code.author
+									&& Some(gift.author) == maker
 									&& gift.sealed.recipient == recipient
 									&& held.contains(&(gift.sealed.epoch, gift.sealed.hash))
 							})
@@ -569,7 +572,8 @@ impl Library {
 			return Err(NodeError::SecretsLocked);
 		}
 		let personal = self.info.personal;
-		let stated = RecoveryStatement::sign(code, self.info.user);
+		let own = self.replica.signing.id();
+		let stated = RecoveryStatement::sign(code, self.info.user, own);
 		let record = stated.record(personal);
 		match self.roster(personal)?.code(record) {
 			Some(named) if !named.stands() => {
@@ -579,7 +583,7 @@ impl Library {
 			}
 			// What another device gave it, a device that recovers with it could not tell from
 			// a key of someone's own making.
-			Some(named) if secrets && named.author != self.replica.signing.id() => {
+			Some(named) if secrets && named.maker() != Some(own) => {
 				return Err(NodeError::RecoveryCodeMadeElsewhere);
 			}
 			Some(_) => {}
@@ -720,9 +724,9 @@ impl Library {
 		})
 	}
 
-	/// The keys of `space` that this replica holds and that were given out, by whether the
-	/// statements on a code's record there seal them to the code, so that they open with its
-	/// decryption key to the keys held.
+	/// The keys of `space` that this replica holds, but its first, by whether the statements on
+	/// a code's record there seal them to the code, so that they open with its decryption key
+	/// to the keys held: also one that no member's replica gave out, which the code lacks.
 	fn code_keys(
 		&self,
 		space: SpaceId,
@@ -741,22 +745,24 @@ impl Library {
 		};
 		for (epoch, held) in open.keys.space_keys() {
 			let hash = key_hash(held);
-			// Only a key whose rotation a member's replica made is given out; the first key
-			// never is.
-			let Some(rotation) = roster.rotation(epoch, &hash).filter(|_| epoch != 0) else {
-				continue;
-			};
-			if !makers.made(rotation.change)? {
+			// The first key is never given out: a code gets it another way.
+			if epoch == 0 {
 				continue;
 			}
-			let opens = roster.given_to(record).iter().any(|gift| {
-				gift.sealed.epoch == epoch
-					&& gift.sealed.hash == hash
-					&& gift
-						.sealed
-						.open(decryption, space, record)
-						.is_some_and(|opened| opened.same_as(held))
-			});
+			let given_out = (makers.rotation(roster.rotations(epoch, &hash))?).is_some();
+			let mut opens = false;
+			for gift in roster.given_to(record) {
+				// As a recovery with the code takes it.
+				opens = opens
+					|| (given_out
+						&& gift.sealed.epoch == epoch
+						&& gift.sealed.hash == hash
+						&& makers.made(gift.change)?
+						&& gift
+							.sealed
+							.open(decryption, space, record)
+							.is_some_and(|opened| opened.same_as(held)));
+			}
 			if opens {
 				keys.opens.push(epoch);
 			} else {
@@ -766,9 +772,9 @@ impl Library {
 		Ok(keys)
 	}
 
-	/// The secrets keys of `space` that this replica holds, unlocked, and that were given out,
-	/// by whether a recovery with the code takes them, as `opened` has them: those it opens,
-	/// and those it lacks.
+	/// The secrets keys of `space` that this replica holds, unlocked, and that were stated, by
+	/// whether a recovery with the code takes them, as `opened` has them: those it opens, and
+	/// those it lacks.
 	fn code_secrets(
 		&self,
 		space: SpaceId,
@@ -776,14 +782,10 @@ impl Library {
 		opened: &SpaceKeyMap,
 	) -> Result<(Vec<u64>, Vec<u64>), NodeError> {
 		let open = self.space(space)?;
-		let mut makers = Makers::of(open);
 		let (mut opens, mut lacks) = (Vec::new(), Vec::new());
 		for (epoch, held) in open.keys.secrets_keys() {
 			let hash = key_hash(held);
-			let Some(rotation) = roster.secrets_rotation(epoch, &hash) else {
-				continue;
-			};
-			if !makers.made(rotation.change)? {
+			if roster.secrets_rotations(epoch, &hash).is_empty() {
 				continue;
 			}
 			let taken = opened

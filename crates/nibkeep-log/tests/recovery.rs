@@ -139,7 +139,7 @@ impl Space {
 	/// The governing operations that name `code` for the user.
 	fn naming(&mut self, code: &RecoveryCode) -> Vec<Operation> {
 		let space = self.devices[0].log.space();
-		let statement = RecoveryStatement::sign(code, self.user);
+		let statement = RecoveryStatement::sign(code, self.user, self.devices[0].key.id());
 		vec![state_recovery_code(space, &statement, &mut self.rng)]
 	}
 

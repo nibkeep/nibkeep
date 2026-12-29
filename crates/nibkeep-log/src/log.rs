@@ -30,6 +30,13 @@ mod purging;
 /// otherwise.
 const DEFAULT_WAITING_LIMIT: usize = 100_000;
 
+/// The version of the log's specification by whose rules this engine decides which changes
+/// count. A replica whose changes were decided by earlier ones decides them all again
+/// ([`Log::decide_again`]).
+///
+/// [`Log::decide_again`]: crate::Log::decide_again
+pub const RULES: u32 = 6;
+
 /// How many different wrapped keys a replica keeps for one statement, while it cannot tell
 /// which of them are good.
 const WRAPPED_KEYS_PER_STATEMENT: usize = 4;
@@ -961,6 +968,32 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.check_storage()
 	}
 
+	/// How many of the accepted changes that the replica cannot read yet `key` opens, as the
+	/// space key with the number `epoch`: so that of two keys given under one number, the one
+	/// that others wrote with is told from the one that nobody did.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the history cannot be read.
+	pub fn opened_with(&self, epoch: u64, key: &Key) -> Result<usize, S::Error> {
+		let keys = SpaceKeys::new(epoch, key.clone());
+		let mut opened = 0;
+		for id in self.history.pending()? {
+			if let Some(accepted) = self.history.get(id)?
+				&& accepted.change.epoch() == epoch
+				&& let Some(payload) = &accepted.payload
+				&& (accepted.keys.iter()).any(|wrapped| {
+					accepted
+						.change
+						.open_checked(payload, wrapped, &keys)
+						.is_ok()
+				}) {
+				opened += 1;
+			}
+		}
+		Ok(opened)
+	}
+
 	/// The changes, accepted or waiting, whose signatures are not valid, or that the
 	/// history cannot read, with why, ordered by ID: none, unless the storage that the log
 	/// read them from was damaged or tampered with. One that cannot be read does not keep
@@ -1630,10 +1663,24 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(());
 		}
 		let mut candidates = self.read(self.history.record_keys(statement))?;
-		if !candidates.contains(&wrapped) && candidates.len() < WRAPPED_KEYS_PER_STATEMENT {
-			candidates.push(wrapped);
-			let kept = self.history.set_record_keys(statement, &candidates);
-			self.read(kept)?;
+		if !candidates.contains(&wrapped) {
+			// One that a change names the hash of takes the place of those that none does, so
+			// that others sent before it, however many, do not keep it out.
+			if candidates.len() >= WRAPPED_KEYS_PER_STATEMENT {
+				let named = self.named_record_keys(statement)?;
+				let is_named = |key: &WrappedKey| {
+					key.unwrap(self.space, statement, keys)
+						.is_some_and(|key| named.contains(&key_hash(&key)))
+				};
+				if is_named(&wrapped) {
+					candidates.retain(is_named);
+				}
+			}
+			if candidates.len() < WRAPPED_KEYS_PER_STATEMENT {
+				candidates.push(wrapped);
+				let kept = self.history.set_record_keys(statement, &candidates);
+				self.read(kept)?;
+			}
 		}
 		self.open(statement, keys, &mut BTreeMap::new())
 	}
@@ -1704,7 +1751,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 		}
 		for &statement in &restores.statements {
-			if self.read(self.history.holder(statement))?.is_none() {
+			if self.read(self.history.holders(statement))?.is_empty() {
 				return Err(LogError::InvalidPurge);
 			}
 		}
@@ -1772,10 +1819,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut secret = BTreeSet::new();
 		let mut ordinary = BTreeSet::new();
 		for statement in statements {
-			if self.read(self.history.holder(statement))?.is_some() {
-				secret.insert(statement);
-			} else {
+			if self.read(self.history.holders(statement))?.is_empty() {
 				ordinary.insert(statement);
+			} else {
+				secret.insert(statement);
 			}
 		}
 		let changes = self.asserting(&ordinary, keys)?;
@@ -1840,7 +1887,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	) -> Result<BTreeSet<ChangeId>, LogError> {
 		let mut ordinary = BTreeSet::new();
 		for statement in statements {
-			if self.read(self.history.holder(statement))?.is_none() {
+			if self.read(self.history.holders(statement))?.is_empty() {
 				ordinary.insert(statement);
 			}
 		}
@@ -1932,7 +1979,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// Returns an error if the history cannot be read.
 	pub fn is_sealed(&self, statement: StatementId) -> Result<bool, S::Error> {
-		Ok(self.history.holder(statement)?.is_some())
+		Ok(!self.history.holders(statement)?.is_empty())
 	}
 
 	/// Purges a blob: makes a change that destroys, everywhere, every key that this replica
@@ -2142,15 +2189,40 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				}
 			}
 			for &statement in &named.statements {
-				let Some(holder) = self.read(self.history.holder(statement))? else {
-					return Err(LogError::InvalidPurge);
-				};
-				if !self.is_ancestor(holder, change)? {
+				if self.holders_known(statement, change)?.is_empty() {
 					return Err(LogError::InvalidPurge);
 				}
 			}
 		}
 		Ok(())
+	}
+
+	/// The changes that seal a statement, by their headers, of those that a change whose
+	/// parents are all accepted builds on: the same ones on every replica that has it,
+	/// whatever else seals the statement.
+	pub(super) fn holders_known(
+		&self,
+		statement: StatementId,
+		change: &Change,
+	) -> Result<Vec<ChangeId>, LogError> {
+		let mut known = Vec::new();
+		for holder in self.read(self.history.holders(statement))? {
+			if self.is_ancestor(holder, change)? {
+				known.push(holder);
+			}
+		}
+		Ok(known)
+	}
+
+	/// The hashes of a sealed statement's record key that the changes that seal it name.
+	fn named_record_keys(&self, statement: StatementId) -> Result<BTreeSet<Hash>, LogError> {
+		let mut named = BTreeSet::new();
+		for holder in self.read(self.history.holders(statement))? {
+			if let Some(change) = self.read(self.history.change(holder))? {
+				named.extend(change.sealed().get(&statement).copied());
+			}
+		}
+		Ok(named)
 	}
 
 	/// Whether a payload that opened has the form that its change may add: it fits the
@@ -2477,13 +2549,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let added = self.history.add(&accepted);
 		self.read(added)?;
 		if !counts {
-			self.hold_sealed(&accepted.change)?;
 			return Ok(());
 		}
-		// What it purges goes first: a statement that it states again from a change it
-		// purges is held by it.
 		let recount = self.take_in_header(&accepted.change, true)?;
-		self.hold_sealed(&accepted.change)?;
 		if recount {
 			self.recount_purges_and_decide(keys)?;
 		}
@@ -2607,28 +2675,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(())
 	}
 
-	/// Records which accepted change holds each statement that a change seals, counting or
-	/// not: of several, one that counts comes first, so that a purge of a statement is
-	/// decided alike whether its change counts or not.
-	fn hold_sealed(&mut self, change: &Change) -> Result<(), LogError> {
-		let mut moved = Vec::new();
-		for &statement in change.sealed().keys() {
-			if self.hold(statement, change.id())? {
-				moved.push(statement);
-			}
-		}
-		// Statements opened from another change than the one that now holds them are
-		// opened again, once this change can be read.
-		for &statement in &moved {
-			self.state.storage_mut().forget(statement);
-		}
-		Ok(())
-	}
-
 	/// Destroys the key and the payload of a change, and remembers it, so that they are
-	/// ignored if they arrive again. The statements it sealed are forgotten, and are held by
-	/// the purge that states them again, if one does. If the state holds its operations, it
-	/// is stale.
+	/// ignored if they arrive again. The statements it sealed are forgotten, and are opened
+	/// from the purge that states them again, if one does. If the state holds its operations,
+	/// it is stale.
 	pub(super) fn destroy_change(&mut self, id: ChangeId, by: ChangeId) -> Result<(), LogError> {
 		if self.read(self.history.is_change_purged(id))? {
 			return Ok(());
@@ -2858,7 +2908,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				// What its header purged was taken in as it was accepted: an AI agent's change
 				// never purges, but this one may have.
 				let header = &accepted.change;
-				if header.purges_or_restores() || !header.sealed().is_empty() {
+				if header.purges_or_restores() {
 					self.recount_purges_and_decide(keys)?;
 				}
 				return Ok(());
@@ -2880,15 +2930,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		accepted.status = Status::Applied;
 		self.store(&accepted)?;
-		let mut held_here = Vec::new();
-		for (&statement, _) in payload.all_sealed() {
-			if self.read(self.history.holder(statement))? == Some(id) {
-				held_here.push(statement);
-			}
-		}
+		let sealed: Vec<StatementId> = payload.all_sealed().map(|(&id, _)| id).collect();
 		// The change's own payload is at hand for opening its sealed statements.
 		let mut payloads = BTreeMap::from([(id, payload)]);
-		for statement in held_here {
+		for statement in sealed {
 			self.open(statement, keys, &mut payloads)?;
 		}
 		if !covered && let Some(payload) = payloads.remove(&id) {
@@ -2921,34 +2966,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(parcel)
 	}
 
-	/// Records that a change holds a sealed statement. Of several changes that hold one,
-	/// which only a faulty replica makes, the earliest counts, and of equally early ones the
-	/// smallest. Returns whether the holder changed.
-	fn hold(&mut self, statement: StatementId, change: ChangeId) -> Result<bool, LogError> {
-		// A change that holds it and was not purged comes first.
-		let order = |log: &Self, id: ChangeId| -> Result<_, LogError> {
-			Ok((
-				log.read(log.history.is_change_purged(id))?
-					|| log.read(log.history.status(id))? == Some(Status::SetAside),
-				log.read(log.history.change(id))?
-					.map(|change| change.timestamp()),
-				id,
-			))
-		};
-		if let Some(holder) = self.read(self.history.holder(statement))?
-			&& order(self, holder)? <= order(self, change)?
-		{
-			return Ok(false);
-		}
-		let held = self.history.set_holder(statement, change);
-		self.read(held)?;
-		Ok(true)
-	}
-
-	/// Opens a sealed statement and applies it, if this replica has the change that holds
-	/// it with its payload and key, a good wrapped record key and the secrets key. Wrapped
-	/// record keys that do not open with the secrets key they name, or are not the keys
-	/// whose hashes the holder's header holds, are dropped.
+	/// Opens a sealed statement and applies it, from the first of the changes that seal it, by
+	/// their timestamps and then their IDs, that counts and opens: one whose payload and key
+	/// this replica has, with a good wrapped record key and the secrets key. So a change that
+	/// names the statement without sealing a value for it hides nothing. One opened from a
+	/// later change is opened again from an earlier one, once that can be read. Wrapped record
+	/// keys that do not open with the secrets key they name are dropped.
 	///
 	/// `payloads` holds the decrypted payloads of changes that hold sealed statements, which
 	/// it takes in as it reads them, so that a change is decrypted once for many statements.
@@ -2958,32 +2981,51 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		keys: &SpaceKeys,
 		payloads: &mut BTreeMap<ChangeId, Payload>,
 	) -> Result<(), LogError> {
-		if keys.newest_secrets().is_none()
-			|| self.state.storage().is_open(id)
-			|| self.read(self.history.is_statement_purged(id))?
-		{
+		if keys.newest_secrets().is_none() || self.read(self.history.is_statement_purged(id))? {
 			return Ok(());
 		}
-		let Some(holder) = self.read(self.history.holder(id))? else {
-			return Ok(());
-		};
-		let Some(accepted) = self.read(self.history.get(holder))?.map(Cow::into_owned) else {
-			return Ok(());
-		};
-		// A payload that adds nothing reveals nothing either.
-		if accepted.status != Status::Applied {
+		let sealing = self.read(self.history.holders(id))?;
+		if sealing.len() == 1 && self.state.storage().is_open(id) {
 			return Ok(());
 		}
-		let Some(&expected) = accepted.change.sealed().get(&id) else {
+		let mut holders = Vec::new();
+		for holder in sealing {
+			// A payload that adds nothing reveals nothing either.
+			if let Some(accepted) = self.read(self.history.get(holder))?
+				&& accepted.status == Status::Applied
+			{
+				holders.push(accepted.into_owned());
+			}
+		}
+		holders.sort_by_key(|held| (held.change.timestamp(), held.change.id()));
+		if holders.is_empty() {
 			return Ok(());
-		};
+		}
+		let record_keys = self.record_keys(id, keys)?;
+		for held in &holders {
+			if let Some(opened) = self.unseal(id, held, (&record_keys, keys), payloads)? {
+				let storage = self.state.storage_mut();
+				storage.forget(id);
+				storage.open(&opened.statement, opened.origin);
+				storage.open_replaced(id, opened.replaced);
+				break;
+			}
+		}
+		Ok(())
+	}
+
+	/// The record keys of a sealed statement that its wrapped ones open to with `keys`, by
+	/// their hashes. Wrapped ones that do not open with the secrets key they name are dropped.
+	/// One whose hash no change names is kept, and not used: another change may seal the
+	/// statement too, as devices that run one migration at once do, and arrive later.
+	fn record_keys(
+		&mut self,
+		id: StatementId,
+		keys: &SpaceKeys,
+	) -> Result<BTreeMap<Hash, Key>, LogError> {
 		let mut candidates = self.read(self.history.record_keys(id))?;
 		let found = candidates.len();
-		// A key that does not open is dropped. One that opens to another hash than the
-		// holder's is kept, and not used: another change may seal the statement too, as
-		// devices that run one migration at once do, and come to hold it, as an earlier one
-		// arrives.
-		let mut record_key = None;
+		let mut opened = BTreeMap::new();
 		candidates.retain(|candidate| {
 			if keys.secrets(candidate.epoch()).is_none() {
 				return true;
@@ -2991,30 +3033,42 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			let Some(key) = candidate.unwrap(self.space, id, keys) else {
 				return false;
 			};
-			if record_key.is_none() && key_hash(&key) == expected {
-				record_key = Some(key);
-			}
+			opened.insert(key_hash(&key), key);
 			true
 		});
 		if candidates.len() < found {
 			let kept = self.history.set_record_keys(id, &candidates);
 			self.read(kept)?;
 		}
-		let Some(record_key) = record_key else {
-			return Ok(());
+		Ok(opened)
+	}
+
+	/// Opens a statement as the change `held` seals it, if one of `record_keys` is the one
+	/// whose hash the change's header names, and opens what its payload, read with `keys`,
+	/// seals.
+	fn unseal(
+		&self,
+		id: StatementId,
+		held: &Accepted,
+		(record_keys, keys): (&BTreeMap<Hash, Key>, &SpaceKeys),
+		payloads: &mut BTreeMap<ChangeId, Payload>,
+	) -> Result<Option<OpenedSecret>, LogError> {
+		let change = &held.change;
+		let Some(record_key) = (change.sealed().get(&id)).and_then(|hash| record_keys.get(hash))
+		else {
+			return Ok(None);
 		};
-		let timestamp = accepted.change.timestamp();
-		let hash = *holder.hash();
 		// The payload is read again, as the log does not keep it opened.
-		let payload = match payloads.entry(holder) {
+		let payload = match payloads.entry(change.id()) {
 			btree_map::Entry::Occupied(known) => known.into_mut(),
 			btree_map::Entry::Vacant(unknown) => {
-				let Ok(Some(payload)) = read_payload(&accepted, keys) else {
-					return Ok(());
+				let Ok(Some(payload)) = read_payload(held, keys) else {
+					return Ok(None);
 				};
 				unknown.insert(payload)
 			}
 		};
+		let (timestamp, hash) = (change.timestamp(), *change.id().hash());
 		// A statement that a purge states again counts from the change it came from.
 		let (envelope, operations, origin) = if let Some(envelope) = payload.sealed.get(&id) {
 			(
@@ -3028,13 +3082,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				.iter()
 				.find(|(_, restated)| restated.sealed.contains_key(&id))
 			else {
-				return Ok(());
+				return Ok(None);
 			};
 			let Some(at) = self
 				.read(self.history.change(source))?
 				.map(|source| source.timestamp())
 			else {
-				return Ok(());
+				return Ok(None);
 			};
 			let origin = Origin::restated(at, timestamp, Some(hash));
 			(restated.sealed.get(&id), &restated.operations, origin)
@@ -3042,18 +3096,27 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let Some(Unsealed {
 			statement,
 			superseded,
-		}) = envelope.and_then(|envelope| open_sealed(self.space, id, envelope, &record_key))
+		}) = envelope.and_then(|envelope| open_sealed(self.space, id, envelope, record_key))
 		else {
-			return Ok(());
+			return Ok(None);
 		};
 		// One sealed in the earlier form, alone, replaced what its part of the change
 		// retracts, as what it supersedes is retracted beside it.
 		let replaced = superseded.unwrap_or_else(|| retracted(operations));
-		let storage = self.state.storage_mut();
-		storage.open(&statement, origin);
-		storage.open_replaced(id, replaced);
-		Ok(())
+		Ok(Some(OpenedSecret {
+			statement,
+			origin,
+			replaced,
+		}))
 	}
+}
+
+/// A sealed statement that a change's payload opened to, with where it comes from and what it
+/// replaced.
+struct OpenedSecret {
+	statement: Statement,
+	origin: Origin,
+	replaced: BTreeSet<StatementId>,
 }
 
 /// Keeps a wrapped key of a change among its candidates, as [`Log::receive_change_key`]
